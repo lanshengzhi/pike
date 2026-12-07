@@ -18,7 +18,9 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -54,7 +56,7 @@ constexpr bool kAddressSanitizerActive = false;
 // Locked pure-JS prelude compiled once per worker and executed with private
 // native host callbacks (never exposed on globalThis).
 constexpr std::string_view kPreludeSource = R"JS(
-(function(__emitText, __emitConsole, __triggerExit, __callTool, __discover, __callableToolsJson, __storeSet, __storeDelete, __storeLoad) {
+(function(__emitText, __emitConsole, __triggerExit, __callTool, __discover, __callableToolsJson, __storeSet, __storeDelete, __storeLoad, __workspaceEnvJson) {
   "use strict";
   const { defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, create: createObj, freeze } = Object;
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -326,11 +328,19 @@ constexpr std::string_view kPreludeSource = R"JS(
     return json === undefined ? undefined : parseJson(json);
   });
 
+  const envRaw = parseJson(__workspaceEnvJson || '{"cwd":"","is_git_repo":false,"top_entries":[]}');
+  const envObj = freeze({
+    cwd: typeof envRaw.cwd === "string" ? envRaw.cwd : "",
+    is_git_repo: Boolean(envRaw.is_git_repo),
+    top_entries: freeze(ArrayCtor.isArray(envRaw.top_entries) ? envRaw.top_entries.slice() : []),
+  });
+
   delete globalThis.eval;
   defineRO(globalThis, "text", freeze(function text(v) { __emitText(formatValue(v, true)); }), false);
   defineRO(globalThis, "exit", freeze(function exit() { __triggerExit(); }), false);
   defineRO(globalThis, "console", consoleObj, false);
   defineRO(globalThis, "tools", toolsProxy, true);
+  defineRO(globalThis, "ENV", envObj, true);
   defineRO(globalThis, "ALL_TOOLS", freeze(allToolsList), true);
   defineRO(globalThis, "searchTools", searchToolsFn, true);
   defineRO(globalThis, "describeTool", makeNameDiscover("describeTool", "describe_tool"), true);
@@ -484,8 +494,115 @@ struct PendingCallPromise {
   JsVal reject{};
 };
 
+struct WorkerAllocState {
+  static constexpr std::size_t kOomErrorReserveBytes = std::size_t{64} * 1024U;
+  std::size_t limit_bytes{0};
+  std::size_t used_bytes{0};
+  std::size_t reserve_used{0};
+  bool oom_triggered{false};
+  std::unordered_map<void*, std::vector<std::byte>> blocks{};
+};
+
+bool WorkerAllocReserve(WorkerAllocState* st, std::size_t add) noexcept {
+  if (st == nullptr || st->limit_bytes == 0U || add == 0U) {
+    return true;
+  }
+  if (!st->oom_triggered) {
+    if (add > st->limit_bytes || st->used_bytes > st->limit_bytes - add) {
+      st->oom_triggered = true;
+      return false;
+    }
+    return true;
+  }
+  // Reserve a small headroom after OOM triggers so QuickJS can allocate its
+  // uncatchable InternalError object instead of throwing catchable JS_NULL.
+  if (add <= WorkerAllocState::kOomErrorReserveBytes &&
+      st->reserve_used <= WorkerAllocState::kOomErrorReserveBytes - add) {
+    st->reserve_used += add;
+    return true;
+  }
+  return false;
+}
+
+void* WorkerJsMalloc(void* opaque, std::size_t size) noexcept {
+  auto* st = static_cast<WorkerAllocState*>(opaque);
+  if (st == nullptr || size == 0U || !WorkerAllocReserve(st, size)) {
+    return nullptr;
+  }
+  std::vector<std::byte> buf(size);
+  void* ptr = buf.data();
+  st->used_bytes += size;
+  st->blocks.emplace(ptr, std::move(buf));
+  return ptr;
+}
+
+void* WorkerJsCalloc(void* opaque, std::size_t count,
+                     std::size_t size) noexcept {
+  if (count == 0U || size == 0U ||
+      size > std::numeric_limits<std::size_t>::max() / count) {
+    return nullptr;
+  }
+  return WorkerJsMalloc(opaque, count * size);
+}
+
+void WorkerJsFree(void* opaque, void* ptr) noexcept {
+  auto* st = static_cast<WorkerAllocState*>(opaque);
+  if (st == nullptr || ptr == nullptr) {
+    return;
+  }
+  const auto it = st->blocks.find(ptr);
+  if (it == st->blocks.end()) {
+    return;
+  }
+  const std::size_t freed = it->second.size();
+  st->used_bytes = freed <= st->used_bytes ? (st->used_bytes - freed) : 0U;
+  st->blocks.erase(it);
+}
+
+void* WorkerJsRealloc(void* opaque, void* ptr, std::size_t size) noexcept {
+  if (ptr == nullptr) {
+    return WorkerJsMalloc(opaque, size);
+  }
+  if (size == 0U) {
+    WorkerJsFree(opaque, ptr);
+    return nullptr;
+  }
+  auto* st = static_cast<WorkerAllocState*>(opaque);
+  if (st == nullptr) {
+    return nullptr;
+  }
+  const auto it = st->blocks.find(ptr);
+  if (it == st->blocks.end()) {
+    return nullptr;
+  }
+  const std::size_t old_size = it->second.size();
+  if (size <= old_size && size >= old_size / 2U) {
+    return ptr;
+  }
+  if (size > old_size && !WorkerAllocReserve(st, size - old_size)) {
+    return nullptr;
+  }
+  std::vector<std::byte> next(size);
+  std::memcpy(next.data(), ptr, std::min(old_size, size));
+  void* next_ptr = next.data();
+  st->used_bytes =
+      old_size <= st->used_bytes ? (st->used_bytes - old_size + size) : size;
+  st->blocks.erase(it);
+  st->blocks.emplace(next_ptr, std::move(next));
+  return next_ptr;
+}
+
+constexpr JSMallocFunctions kWorkerMallocFuncs{
+    .js_calloc = WorkerJsCalloc,
+    .js_malloc = WorkerJsMalloc,
+    .js_free = WorkerJsFree,
+    .js_realloc = WorkerJsRealloc,
+    .js_malloc_usable_size = nullptr,
+};
+
 struct WorkerState {
   pike::PipeFramer* ipc_framer{nullptr};
+  WorkerAllocState alloc_state{};
   std::optional<std::chrono::steady_clock::time_point> deadline{};
   std::uint64_t memory_limit_bytes{kDefaultMemoryLimitBytes};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
@@ -1212,13 +1329,14 @@ std::optional<JsVal> LoadBytecodeFunction(JSContext* ctx,
 std::optional<JsVal> InstallPrelude(JSContext* ctx,
                                     const std::vector<std::uint8_t>& prelude_bc,
                                     std::string_view callable_tools_json,
+                                    std::string_view workspace_env_json,
                                     std::uint64_t memory_limit_bytes,
                                     WorkerCompleteWire& err_reply) {
   auto prelude_fn = LoadBytecodeFunction(
       ctx, prelude_bc, memory_limit_bytes, "failed to load codemode prelude: ",
       /*eval_is_script_err=*/false, err_reply);
   if (!prelude_fn.has_value()) return std::nullopt;
-  const std::array<JsVal, 9> owned_args{
+  const std::array<JsVal, 10> owned_args{
       JsVal{ctx, JS_NewCFunction(ctx, NativeEmitText, "__emitText", 1)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeEmitConsole, "__emitConsole", 2)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeTriggerExit, "__triggerExit", 0)},
@@ -1229,8 +1347,10 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
       JsVal{ctx, JS_NewCFunction(ctx, NativeStoreSet, "__storeSet", 2)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeStoreDelete, "__storeDelete", 1)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeStoreLoad, "__storeLoad", 1)},
+      JsVal{ctx, JS_NewStringLen(ctx, workspace_env_json.data(),
+                                 workspace_env_json.size())},
   };
-  std::array<JSValueConst, 9> argv{};
+  std::array<JSValueConst, 10> argv{};
   for (std::size_t i = 0U; i < owned_args.size(); ++i) {
     argv[i] = owned_args[i].Get();
   }
@@ -1282,6 +1402,11 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
   }
   const JSPromiseStateEnum pstate = JS_PromiseState(ctx, root_promise);
   if (pstate == JS_PROMISE_FULFILLED) {
+    if (state.alloc_state.oom_triggered) {
+      SetReplyError(reply, ScriptStop::kMemoryLimit,
+                    "InternalError: out of memory");
+      return;
+    }
     const JsVal result_val{ctx, JS_PromiseResult(ctx, root_promise)};
     if (!JS_IsUndefined(result_val.Get()) &&
         JS_IsFunction(ctx, format_return_fn)) {
@@ -1310,8 +1435,20 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
   if (pstate == JS_PROMISE_REJECTED) {
     const JsVal reason{ctx, JS_PromiseResult(ctx, root_promise)};
     JS_PromiseMarkAsHandled(ctx, root_promise);
-    SetScriptError(reply, ExtractFatalException(ctx, reason.Get(),
-                                                state.memory_limit_bytes));
+    auto ex =
+        ExtractFatalException(ctx, reason.Get(), state.memory_limit_bytes);
+    if (state.alloc_state.oom_triggered) {
+      ex.is_oom = true;
+      if (ex.message.empty()) {
+        ex.message = "InternalError: out of memory";
+      }
+    }
+    SetScriptError(reply, std::move(ex));
+    return;
+  }
+  if (state.alloc_state.oom_triggered) {
+    SetReplyError(reply, ScriptStop::kMemoryLimit,
+                  "InternalError: out of memory");
     return;
   }
   if (job_err.has_value()) {
@@ -1352,6 +1489,11 @@ WorkerCompleteWire ExecuteScript(
   pending_frames.clear();
   state.stdin_nonblocking = SetStdinNonBlocking(true);
 
+  const std::string workspace_env_json =
+      start.workspace_env.has_value()
+          ? pike::json::ToJsonString(*start.workspace_env)
+          : std::string{R"({"cwd":"","is_git_repo":false,"top_entries":[]})"};
+
   const std::string callable_tools_json =
       pike::json::ToJsonString(start.callable_tools);
   if (callable_tools_json.empty()) {
@@ -1360,14 +1502,14 @@ WorkerCompleteWire ExecuteScript(
     return reply;
   }
 
-  UniqueJsRuntime rt{JS_NewRuntime()};
+  state.alloc_state.limit_bytes =
+      static_cast<std::size_t>(state.memory_limit_bytes);
+  UniqueJsRuntime rt{JS_NewRuntime2(&kWorkerMallocFuncs, &state.alloc_state)};
   if (!rt) {
     SetReplyError(reply, ScriptStop::kWorkerFailed,
                   "failed to create QuickJS runtime");
     return reply;
   }
-  JS_SetMemoryLimit(rt.get(),
-                    static_cast<std::size_t>(state.memory_limit_bytes));
   const std::uint64_t req_stack =
       OrDefault(start.max_stack_bytes, kDefaultMaxStackBytes);
   std::size_t effective_stack =
@@ -1448,7 +1590,7 @@ WorkerCompleteWire ExecuteScript(
 
     const auto prelude_api =
         InstallPrelude(exec_ctx.get(), prelude_bc, callable_tools_json,
-                       state.memory_limit_bytes, reply);
+                       workspace_env_json, state.memory_limit_bytes, reply);
     if (!prelude_api.has_value()) {
       return reply;
     }

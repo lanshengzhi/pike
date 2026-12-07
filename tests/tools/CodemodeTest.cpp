@@ -145,13 +145,25 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
         bs_on->description,
         {"Codemode: `tools.bash(args)` resolves to", "output", "exit_code",
          "execution_stop", "truncated", "spill_path?", "wall_time_ms"});
-    for (std::string_view t : {"edit", "write", "grep", "find"}) {
+    for (std::string_view t : {"edit", "write"}) {
       CAPTURE(t);
       const auto s = FindToolSchema(h.pipeline, t);
       REQUIRE(s.has_value());
       CheckHas(s->description, "Codemode: `tools." + std::string{t} +
                                    "(args)` resolves to a string.");
     }
+    const auto fn_on = FindToolSchema(h.pipeline, "find");
+    REQUIRE(fn_on.has_value());
+    CheckContainsAll(
+        fn_on->description,
+        {"Codemode: `tools.find(args)` resolves to", "structured: true",
+         "files", "rel_path", "total", "truncated"});
+    const auto gp_on = FindToolSchema(h.pipeline, "grep");
+    REQUIRE(gp_on.has_value());
+    CheckContainsAll(
+        gp_on->description,
+        {"Codemode: `tools.grep(args)` resolves to", "structured: true",
+         "matches", "files_matched", "total_matches", "truncated"});
     const auto acme_on = FindToolSchema(h.pipeline, "acme.widget-inspect");
     REQUIRE(acme_on.has_value());
     CheckContainsAll(acme_on->description,
@@ -1867,4 +1879,122 @@ TEST_CASE("Codemode default limits allow high fan-out and long timeouts") {
   const auto after_err = h.Code("return 'recovered';");
   REQUIRE(after_err.success);
   CheckHas(after_err.content, "recovered");
+}
+
+TEST_CASE(
+    "Codemode structured search, batch IO, ENV, grouped errors, and auto-store "
+    "overflow") {
+  ToolHarness h{};
+  h.Write(".gitignore", "build/\n");
+  h.Write("build/ignored.hpp", "SENTINEL_TOKEN\n");
+  h.Write("packages/p1/a.hpp", "int a = 1;\n// SENTINEL_TOKEN\n");
+  h.Write("packages/p2/b.hpp", "int b = 2;\n// SENTINEL_TOKEN\nint c = 3;\n");
+  h.Write("packages/p1/README.md", "# P1\nHello\n");
+  h.Write("packages/p2/README.md", "# P2\nWorld\n");
+
+  SUBCASE(
+      "structured find/grep return workspace paths and respect .gitignore") {
+    // Direct model calls still reject structured: true on find/grep.
+    const auto bad_find =
+        h.Call("find", R"({"pattern":"*.hpp","structured":true})");
+    CHECK_FALSE(bad_find.success);
+    CHECK(bad_find.error.code == ErrorCode::kToolValidationFailed);
+    const auto bad_grep =
+        h.Call("grep", R"({"pattern":"SENTINEL","structured":true})");
+    CHECK_FALSE(bad_grep.success);
+    CHECK(bad_grep.error.code == ErrorCode::kToolValidationFailed);
+
+    const auto out = h.CodeJson(R"JS(
+      const f = await tools.find({ path: "packages", pattern: "**/*.hpp", structured: true });
+      const gLit = await tools.grep({ pattern: "SENTINEL_TOKEN", path: "packages", structured: true });
+      const gRe = await tools.grep({ pattern: "SENTINEL_[A-Z]+", path: "packages", structured: true });
+      const rm = await tools.read_many({ paths: f.files.map(x => x.path) });
+      return {
+        root: f.root,
+        paths: f.files.map(x => x.path),
+        relPaths: f.files.map(x => x.rel_path),
+        totalFiles: f.total,
+        litPaths: gLit.matches.map(m => `${m.path}:${m.line}`),
+        litFilesMatched: gLit.files_matched,
+        reTotal: gRe.total_matches,
+        rmOk: rm.ok_count,
+        rmErr: rm.error_count,
+        rmLines: rm.files.map(x => x.total_lines),
+        envGit: ENV.is_git_repo,
+        envHasPackages: ENV.top_entries.includes("packages/"),
+        envFrozen: Object.isFrozen(ENV) && Object.isFrozen(ENV.top_entries),
+      };
+    )JS");
+    CHECK(out.GetString("root") == "packages");
+    CHECK(out.GetUint64("totalFiles") == 2U);
+    CHECK(out.GetUint64("litFilesMatched") == 2U);
+    CHECK(out.GetUint64("reTotal") == 2U);
+    CHECK(out.GetUint64("rmOk") == 2U);
+    CHECK(out.GetUint64("rmErr") == 0U);
+    CHECK(out.GetBool("envGit") == false);
+    CHECK(out.GetBool("envHasPackages") == true);
+    CHECK(out.GetBool("envFrozen") == true);
+    const auto* paths = out.Find("paths");
+    REQUIRE(paths != nullptr);
+    REQUIRE(paths->IsArray());
+    REQUIRE(paths->AsArray()->size() == 2U);
+    REQUIRE((*paths->AsArray())[0].AsString() != nullptr);
+    REQUIRE((*paths->AsArray())[1].AsString() != nullptr);
+    CHECK(*(*paths->AsArray())[0].AsString() == "packages/p1/a.hpp");
+    CHECK(*(*paths->AsArray())[1].AsString() == "packages/p2/b.hpp");
+    const auto* rm_lines = out.Find("rmLines");
+    REQUIRE(rm_lines != nullptr);
+    REQUIRE(rm_lines->IsArray());
+    REQUIRE(rm_lines->AsArray()->size() == 2U);
+    CHECK((*rm_lines->AsArray())[0].AsUint64() == 2U);
+    CHECK((*rm_lines->AsArray())[1].AsUint64() == 3U);
+  }
+
+  SUBCASE("edit_many is atomic by default and succeeds across multiple files") {
+    // Atomic rollback: second file fails match -> first file stays untouched.
+    const auto fail_atomic = h.Code(R"JS(
+      return await tools.edit_many({
+        files: [
+          { path: "packages/p1/README.md", edits: [{ old_text: "Hello", new_text: "Hello!" }] },
+          { path: "packages/p2/README.md", edits: [{ old_text: "MISSING_TEXT", new_text: "X" }] },
+        ],
+      });
+    )JS");
+    CHECK_FALSE(fail_atomic.success);
+    CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello\n");
+
+    const auto ok_edit = h.CodeJson(R"JS(
+      return await tools.edit_many({
+        files: [
+          { path: "packages/p1/README.md", edits: [{ old_text: "Hello", new_text: "Hello_V2" }] },
+          { path: "packages/p2/README.md", edits: [{ old_text: "World", new_text: "World_V2" }] },
+        ],
+      });
+    )JS");
+    CHECK(ok_edit.GetUint64("total_files") == 2U);
+    CHECK(ok_edit.GetUint64("total_edits") == 2U);
+    CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V2\n");
+    CHECK(h.ReadDisk("packages/p2/README.md") == "# P2\nWorld_V2\n");
+  }
+
+  SUBCASE(
+      "grouped error summary collapses repeated errors and overflow "
+      "auto-stores JSON") {
+    const auto fanout_err = h.Code(
+        "await Promise.all(Array.from({length: 30}, (_, i) => "
+        "tools.read({path: `missing_dir/f_${i}.hpp`})));"
+        "return 'unreachable';");
+    CHECK_FALSE(fanout_err.success);
+    CheckHas(fanout_err.content, "x read [error, first #");
+
+    // Truncated JSON return automatically saves to Script Store `_overflow`.
+    const auto big = h.Code(
+        "return Array.from({length: 80}, (_, i) => ({id: i, pad: "
+        "'x'.repeat(80)}));",
+        "cm_ovf", std::nullopt, std::uint64_t{60U});
+    REQUIRE(big.success);
+    CheckHas(big.content, "load(\"_overflow\")");
+    REQUIRE(big.codemode_store_writes.contains("_overflow"));
+    REQUIRE(big.codemode_store_writes.at("_overflow").has_value());
+  }
 }

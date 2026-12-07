@@ -713,12 +713,14 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                                  impl->loop, impl->procs,
                                  std::get<detail::GrepParams>(call.args),
                                  call.resolved_path, std::move(finish),
-                                 impl->config.offload_pool)
+                                 impl->config.offload_pool,
+                                 impl->config.workspace_root)
                            : detail::StartFind(
                                  impl->loop,
                                  std::get<detail::FindParams>(call.args),
                                  call.resolved_path, std::move(finish),
-                                 impl->config.offload_pool);
+                                 impl->config.offload_pool,
+                                 impl->config.workspace_root);
           },
           std::move(token));
       if (Impl* cur = owner.Get();

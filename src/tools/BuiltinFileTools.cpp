@@ -3,6 +3,8 @@
 #include "ReadKernel.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/Json.hpp"
+#include "pike/support/PathUtils.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 #include "pike/support/Utf8.hpp"
@@ -24,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1608,6 +1611,198 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
     summary += "\n" + diff;
   }
   return OkOutcome(request, std::move(summary));
+}
+
+ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
+                            const ReadManyArgs& args,
+                            const std::string& workspace_root,
+                            pike::CancelToken cancel_token) {
+  const read_kernel::StopCheck stop = [cancel_token]() noexcept {
+    return cancel_token.IsCancelled();
+  };
+  if (read_kernel::IsStopped(stop)) {
+    return FailOutcome(request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                "Operation aborted"));
+  }
+  const std::uint64_t line_limit =
+      args.limit.value_or(read_kernel::kDefaultLineLimit);
+  std::uint64_t ok_count = 0U;
+  std::uint64_t error_count = 0U;
+
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Key("files");
+  w.BeginArray();
+  for (const std::string& raw_path : args.paths) {
+    if (read_kernel::IsStopped(stop)) {
+      return FailOutcome(request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                  "Operation aborted"));
+    }
+    const auto resolved = pike::ResolvePathToCwd(raw_path, workspace_root);
+    if (!resolved.has_value()) {
+      ++error_count;
+      w.BeginObject();
+      w.Field("path", raw_path);
+      w.Field("ok", false);
+      w.Field("error", resolved.error().message);
+      w.EndObject();
+      continue;
+    }
+    const read_kernel::ReadRequest kernel_req{
+        .display_path = raw_path,
+        .offset = 1,
+        .limit = line_limit,
+    };
+    auto projected = read_kernel::ReadFromPath(
+        *resolved, kernel_req,
+        read_kernel::ReadCapabilities{.image_input = false}, stop);
+    if (!projected.has_value()) {
+      ++error_count;
+      const pike::Error err =
+          read_kernel::RenderReadError(projected.error(), raw_path);
+      w.BeginObject();
+      w.Field("path", raw_path);
+      w.Field("ok", false);
+      w.Field("error", err.message);
+      w.EndObject();
+      continue;
+    }
+    auto rendered = read_kernel::RenderScriptReadJson(*projected, kernel_req);
+    if (!rendered.has_value() || rendered->size() < 2U ||
+        rendered->front() != '{') {
+      ++error_count;
+      w.BeginObject();
+      w.Field("path", raw_path);
+      w.Field("ok", false);
+      w.Field("error", rendered.has_value() ? std::string{"invalid read json"}
+                                            : rendered.error().message);
+      w.EndObject();
+      continue;
+    }
+    ++ok_count;
+    std::string entry;
+    entry.reserve(rendered->size() + 12U);
+    entry.append(R"({"ok":true,)");
+    entry.append(rendered->data() + 1U, rendered->size() - 1U);
+    w.Elem(pike::json::RawJson{std::move(entry)});
+  }
+  w.EndArray();
+  w.Field("ok_count", ok_count);
+  w.Field("error_count", error_count);
+  w.EndObject();
+  return OkOutcome(request, w.Finish());
+}
+
+ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
+                            const EditManyArgs& args,
+                            const std::string& workspace_root,
+                            std::size_t max_read_bytes) {
+  struct PlannedFileEdit {
+    std::string display_path{};
+    std::string write_target{};
+    std::string updated{};
+    std::optional<DeviceInode> identity{};
+    std::size_t edit_count{0};
+  };
+
+  std::vector<PlannedFileEdit> plans;
+  plans.reserve(args.files.size());
+  std::unordered_set<std::string> seen_targets;
+
+  struct FailedFileEdit {
+    std::string path{};
+    std::string error{};
+  };
+  std::vector<FailedFileEdit> failures;
+
+  for (const EditManyFileEntry& entry : args.files) {
+    auto resolved = pike::ResolvePathToCwd(entry.path, workspace_root);
+    if (!resolved.has_value()) {
+      if (args.atomic) {
+        return FailOutcome(request, std::move(resolved.error()));
+      }
+      failures.push_back({entry.path, resolved.error().message});
+      continue;
+    }
+    auto write_target = ResolveSymlinkChainForWrite(*resolved);
+    if (!write_target.has_value()) {
+      if (args.atomic) {
+        return FailOutcome(request, std::move(write_target.error()));
+      }
+      failures.push_back({entry.path, write_target.error().message});
+      continue;
+    }
+    if (!seen_targets.insert(*write_target).second) {
+      return FailOutcome(
+          request,
+          pike::MakeError(pike::ErrorCode::kToolValidationFailed,
+                          "edit_many: duplicate target path '" + entry.path +
+                              "'; combine edits for the same file"));
+    }
+    auto snapshot = ReadWholeFile(*write_target, max_read_bytes, std::nullopt);
+    if (!snapshot.has_value()) {
+      if (args.atomic) {
+        return FailOutcome(request, std::move(snapshot.error()));
+      }
+      failures.push_back({entry.path, snapshot.error().message});
+      continue;
+    }
+    auto planned = BuildEditPlan(snapshot->data, entry.edits, entry.path);
+    if (!planned.has_value()) {
+      if (args.atomic) {
+        return FailOutcome(request, std::move(planned.error()));
+      }
+      failures.push_back({entry.path, planned.error().message});
+      continue;
+    }
+    plans.push_back(PlannedFileEdit{
+        .display_path = entry.path,
+        .write_target = std::move(*write_target),
+        .updated = std::move(planned->updated),
+        .identity = snapshot->identity,
+        .edit_count = planned->edit_count,
+    });
+  }
+
+  std::uint64_t total_edits = 0U;
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Key("edited");
+  w.BeginArray();
+  std::uint64_t edited_files = 0U;
+  for (const PlannedFileEdit& p : plans) {
+    if (const pike::Status st = WriteFileAtomicallyWithIdentity(
+            p.write_target, p.updated, 0644, p.identity);
+        !st.has_value()) {
+      if (args.atomic) {
+        return FailOutcome(request, st.error());
+      }
+      failures.push_back({p.display_path, st.error().message});
+      continue;
+    }
+    ++edited_files;
+    total_edits += static_cast<std::uint64_t>(p.edit_count);
+    w.BeginObject();
+    w.Field("path", p.display_path);
+    w.Field("edits", static_cast<std::uint64_t>(p.edit_count));
+    w.EndObject();
+  }
+  w.EndArray();
+  w.Field("total_files", edited_files);
+  w.Field("total_edits", total_edits);
+  if (!failures.empty()) {
+    w.Key("errors");
+    w.BeginArray();
+    for (const FailedFileEdit& f : failures) {
+      w.BeginObject();
+      w.Field("path", f.path);
+      w.Field("error", f.error);
+      w.EndObject();
+    }
+    w.EndArray();
+  }
+  w.EndObject();
+  return OkOutcome(request, w.Finish());
 }
 
 }  // namespace pike::tools::detail

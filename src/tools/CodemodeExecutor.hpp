@@ -35,6 +35,7 @@ struct NestedCallHost {
 
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
+  std::optional<WorkspaceEnvWire> workspace_env{};
   std::size_t max_concurrent_nested_calls{kDefaultMaxConcurrentNestedCalls};
   std::size_t max_tool_calls{kDefaultMaxToolCalls};
   std::function<bool(std::string_view tool_name)> is_read_only{};

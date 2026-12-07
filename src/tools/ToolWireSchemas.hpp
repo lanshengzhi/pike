@@ -80,12 +80,14 @@ struct GrepParams {
   bool literal{false};
   std::uint64_t context{0};
   std::uint64_t limit{kDefaultGrepLimit};
+  bool structured{false};
 };
 
 struct FindParams {
   std::string pattern{};
   std::optional<std::string> path{};
   std::uint64_t limit{kDefaultFindLimit};
+  bool structured{false};
 };
 
 struct LsParams {
@@ -116,6 +118,8 @@ using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
 [[nodiscard]] std::string_view BashParametersSchema(
     bool background_tasks_enabled) noexcept;
 [[nodiscard]] std::string_view NestedReadParametersSchema() noexcept;
+[[nodiscard]] std::string_view NestedGrepParametersSchema() noexcept;
+[[nodiscard]] std::string_view NestedFindParametersSchema() noexcept;
 [[nodiscard]] std::string_view CodemodeFreeformLarkGrammar() noexcept;
 [[nodiscard]] bool IsCoreBuiltinToolName(
     std::string_view name, bool background_tasks_enabled = false) noexcept;
@@ -130,6 +134,7 @@ using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
 struct BuiltinValidationOptions {
   bool background_tasks_enabled{false};
   bool allow_structured_read{false};
+  bool allow_structured_search{false};
 };
 
 [[nodiscard]] pike::Result<ValidatedArgs> ValidateBuiltinArguments(
@@ -178,17 +183,41 @@ struct ReadExecutionOptions {
     const std::string& resolved, std::size_t max_read_bytes,
     std::optional<DeviceInode> authorized_identity);
 
+struct ReadManyArgs {
+  std::vector<std::string> paths{};
+  std::optional<std::uint64_t> limit{};
+};
+
+struct EditManyFileEntry {
+  std::string path{};
+  std::vector<EditPair> edits{};
+};
+
+struct EditManyArgs {
+  std::vector<EditManyFileEntry> files{};
+  bool atomic{true};
+};
+
+[[nodiscard]] ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
+                                          const ReadManyArgs& args,
+                                          const std::string& workspace_root,
+                                          pike::CancelToken cancel_token = {});
+[[nodiscard]] ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
+                                          const EditManyArgs& args,
+                                          const std::string& workspace_root,
+                                          std::size_t max_read_bytes);
+
 [[nodiscard]] pike::Result<std::string> ExecuteLs(
     const std::string& resolved_dir, std::uint64_t limit);
 [[nodiscard]] pike::AsyncOp StartGrep(
     pike::EventLoop& loop, pike::ProcDriver& procs, const GrepParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
-    pike::OffloadPool* offload_pool = nullptr);
+    pike::OffloadPool* offload_pool = nullptr, std::string workspace_root = {});
 [[nodiscard]] pike::AsyncOp StartFind(
     pike::EventLoop& loop, const FindParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
-    pike::OffloadPool* offload_pool = nullptr);
+    pike::OffloadPool* offload_pool = nullptr, std::string workspace_root = {});
 
 }  // namespace pike::tools::detail

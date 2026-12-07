@@ -5,6 +5,9 @@
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/StringUtils.hpp"
 
+#include <dirent.h>
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -49,9 +52,40 @@ constexpr std::string_view kNestedReadReturnType =
     "truncated: boolean; "
     "entries?: Array<{ name: string; is_dir: boolean; }>; }";
 constexpr std::string_view kNestedReadDescription =
-    "Read a file or directory. With `structured: true`, returns raw `lines` "
-    "or `entries` (`{name,is_dir}`), totals, `next_offset`, and `truncated`; "
-    "otherwise returns formatted text with `N\xE2\x86\x92` line prefixes.";
+    "Read a file or directory (`structured: true` returns raw "
+    "`lines`/`entries` "
+    "& exact `total_lines`).";
+constexpr std::string_view kNestedFindReturnType =
+    "string | { root: string; files: Array<{ path: string; rel_path: string; "
+    "is_dir: boolean; size_bytes: number; }>; total: number; "
+    "truncated: boolean; }";
+constexpr std::string_view kNestedFindDescription =
+    "Find files by glob (respects .gitignore). Use `structured: true` for "
+    "workspace-relative `path`s directly usable in read/edit.";
+constexpr std::string_view kNestedGrepReturnType =
+    "string | { matches: Array<{ path: string; line: number; text: string; "
+    "is_context?: boolean; }>; files_matched: number; total_matches: number; "
+    "truncated: boolean; }";
+constexpr std::string_view kNestedGrepDescription =
+    "Search file contents (respects .gitignore). Use `structured: true` for "
+    "workspace-relative `{path, line, text}` matches.";
+constexpr std::string_view kReadManyDescription =
+    "Batch-read multiple files in one call; returns structured lines and exact "
+    "`total_lines` per file.";
+constexpr std::string_view kReadManySchema =
+    R"({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":0}},"required":["paths"],"additionalProperties":false})";
+constexpr std::string_view kReadManyReturnType =
+    "{ files: Array<{ ok: boolean; path: string; kind?: string; "
+    "lines?: string[]; total_lines?: number; truncated?: boolean; "
+    "error?: string; }>; ok_count: number; error_count: number; }";
+constexpr std::string_view kEditManyDescription =
+    "Batch-edit multiple files in one call (`atomic: true` by default; "
+    "validates all files before writing any).";
+constexpr std::string_view kEditManySchema =
+    R"({"type":"object","properties":{"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}},"atomic":{"type":"boolean"}},"required":["files"],"additionalProperties":false})";
+constexpr std::string_view kEditManyReturnType =
+    "{ edited: Array<{ path: string; edits: number; }>; total_files: number; "
+    "total_edits: number; errors?: Array<{ path: string; error: string; }>; }";
 
 struct ToolMetadataView {
   std::string_view raw_name{};
@@ -766,12 +800,22 @@ std::string RenderSchemaNode(pike::json::View schema,
 
 std::string RenderJsonSchemaAsTypeScript(
     std::string_view schema_json,
-    std::size_t max_chars = kDefaultInputSchemaMaxChars) {
+    std::size_t max_chars = kDefaultInputSchemaMaxChars, bool compact = false) {
   if (pike::TrimAscii(schema_json).empty()) {
     return "unknown";
   }
   const auto doc = pike::json::ParseDoc(schema_json);
   if (!doc.has_value()) {
+    return "unknown";
+  }
+  if (compact) {
+    SchemaRenderContext ctx{.root = doc->Root(),
+                            .include_tags = false,
+                            .include_descriptions = false};
+    std::string rendered = RenderSchemaNode(doc->Root(), ctx);
+    if (max_chars == 0U || rendered.size() <= max_chars) {
+      return rendered;
+    }
     return "unknown";
   }
   static constexpr std::array<std::pair<bool, bool>, 3> kPasses{
@@ -789,21 +833,23 @@ std::string RenderJsonSchemaAsTypeScript(
 }
 
 std::string RenderToolSignature(const ToolMetadataView& tool,
-                                std::size_t input_max_chars) {
+                                std::size_t input_max_chars,
+                                bool compact = false) {
   const std::string ident =
       codemode::NormalizeCodemodeIdentifier(tool.raw_name);
-  const std::string input = pike::TrimAscii(tool.input_schema_json).empty()
-                                ? std::string{"unknown"}
-                                : RenderJsonSchemaAsTypeScript(
-                                      tool.input_schema_json, input_max_chars);
+  const std::string input =
+      pike::TrimAscii(tool.input_schema_json).empty()
+          ? std::string{"unknown"}
+          : RenderJsonSchemaAsTypeScript(tool.input_schema_json,
+                                         input_max_chars, compact);
   std::string ret = "string";
   if (tool.return_type_override.has_value() &&
       !tool.return_type_override->empty()) {
     ret.assign(*tool.return_type_override);
   } else if (tool.output_schema_json.has_value() &&
              !pike::TrimAscii(*tool.output_schema_json).empty()) {
-    ret =
-        RenderJsonSchemaAsTypeScript(*tool.output_schema_json, input_max_chars);
+    ret = RenderJsonSchemaAsTypeScript(*tool.output_schema_json,
+                                       input_max_chars, compact);
   }
   return ident + "(args: " + input + "): Promise<" + ret + ">;";
 }
@@ -853,23 +899,60 @@ bool ToolMatchesNamespace(const ToolMetadataView& tool,
 template <typename ImplT>
 std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
                                                 std::string_view raw_name) {
+  if (raw_name == "read_many") {
+    return ToolMetadataView{
+        .raw_name = "read_many",
+        .namespace_name = "builtin",
+        .description = kReadManyDescription,
+        .input_schema_json = kReadManySchema,
+        .return_type_override = kReadManyReturnType,
+        .exposure = ToolExposure::kDirect,
+        .read_only = true,
+        .is_builtin = true,
+    };
+  }
+  if (raw_name == "edit_many") {
+    return ToolMetadataView{
+        .raw_name = "edit_many",
+        .namespace_name = "builtin",
+        .description = kEditManyDescription,
+        .input_schema_json = kEditManySchema,
+        .return_type_override = kEditManyReturnType,
+        .exposure = ToolExposure::kDirect,
+        .read_only = false,
+        .is_builtin = true,
+    };
+  }
   if (const detail::ToolSpec* spec = impl.FindBuiltin(raw_name)) {
     const bool is_bash = spec->kind == detail::ToolKind::kBash;
     const bool is_read = spec->kind == detail::ToolKind::kRead;
+    const bool is_find = spec->kind == detail::ToolKind::kFind;
+    const bool is_grep = spec->kind == detail::ToolKind::kGrep;
+    std::string_view desc = spec->description;
+    std::string_view schema = impl.ParametersSchemaFor(*spec);
+    std::optional<std::string_view> ret{"string"};
+    if (is_bash) {
+      schema = detail::BashParametersSchema(false);
+      ret = kNestedBashReturnType;
+    } else if (is_read) {
+      desc = kNestedReadDescription;
+      schema = detail::NestedReadParametersSchema();
+      ret = kNestedReadReturnType;
+    } else if (is_find) {
+      desc = kNestedFindDescription;
+      schema = detail::NestedFindParametersSchema();
+      ret = kNestedFindReturnType;
+    } else if (is_grep) {
+      desc = kNestedGrepDescription;
+      schema = detail::NestedGrepParametersSchema();
+      ret = kNestedGrepReturnType;
+    }
     return ToolMetadataView{
         .raw_name = spec->name,
         .namespace_name = "builtin",
-        .description = is_read ? kNestedReadDescription : spec->description,
-        .input_schema_json =
-            is_bash ? detail::BashParametersSchema(false)
-                    : (is_read ? detail::NestedReadParametersSchema()
-                               : impl.ParametersSchemaFor(*spec)),
-        .return_type_override =
-            is_bash
-                ? std::optional<std::string_view>{kNestedBashReturnType}
-                : (is_read
-                       ? std::optional<std::string_view>{kNestedReadReturnType}
-                       : std::optional<std::string_view>{"string"}),
+        .description = desc,
+        .input_schema_json = schema,
+        .return_type_override = ret,
         .exposure = spec->exposure,
         .read_only = spec->read_only,
         .is_builtin = true,
@@ -910,6 +993,12 @@ pike::Status CheckNestedVisibility(const ImplT& impl, std::string_view name) {
   }
   if (impl.IsExcludedBySelection(name)) {
     return fail("is excluded by tool selection");
+  }
+  if (name == "read_many") {
+    return CheckNestedVisibility(impl, "read");
+  }
+  if (name == "edit_many") {
+    return CheckNestedVisibility(impl, "edit");
   }
   const auto view = ResolveToolView(impl, name);
   if (!view.has_value()) {
@@ -954,6 +1043,8 @@ std::vector<ToolMetadataView> CollectCallableToolViews(const ImplT& impl) {
   for (const std::string& name : impl.active_tools) {
     try_add(name);
   }
+  try_add("read_many");
+  try_add("edit_many");
   for (const std::unique_ptr<DynamicTool>& dyn : impl.dynamic_tools) {
     if (dyn->exposure == ToolExposure::kDeferred) {
       try_add(dyn->schema.name);
@@ -1188,6 +1279,253 @@ codemode::HostReply MapBashOutcomeForScript(
       outcome.stop);
 }
 
+pike::Result<detail::ReadManyArgs> ParseReadManyArgs(
+    std::string_view arguments) {
+  PIKE_ASSIGN_OR_RETURN(auto doc, pike::json::ParseDoc(arguments));
+  const pike::json::View root = doc.Root();
+  if (!root.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "read_many: arguments must be a JSON object");
+  }
+  detail::ReadManyArgs out{};
+  for (auto it = root.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    const pike::json::View val = it.Value();
+    if (key == "paths") {
+      if (!val.IsArray()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "read_many: paths must be an array of strings");
+      }
+      for (auto ait = val.ArrayIter(); ait.Next();) {
+        const auto s = ait.Value().AsString();
+        if (!s.has_value() || !pike::HasNonWhitespace(*s)) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "read_many: each path must be a non-empty string");
+        }
+        out.paths.emplace_back(*s);
+      }
+    } else if (key == "limit") {
+      const auto n = val.AsUint64();
+      if (!n.has_value()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "read_many: limit must be a non-negative integer");
+      }
+      out.limit = n;
+    } else {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "read_many: unknown argument '" + std::string{key} + "'");
+    }
+  }
+  if (out.paths.empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "read_many: paths must not be empty");
+  }
+  return out;
+}
+
+pike::Result<detail::EditManyFileEntry> ParseEditManyFileEntry(
+    pike::json::View fv) {
+  if (!fv.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "edit_many: each file entry must be an object");
+  }
+  detail::EditManyFileEntry fe{};
+  for (auto fkit = fv.ObjectIter(); fkit.Next();) {
+    const std::string_view fkey = fkit.Key();
+    const pike::json::View fval = fkit.Value();
+    if (fkey == "path") {
+      const auto p = fval.AsString();
+      if (!p.has_value() || p->empty()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit_many: file path must be a non-empty string");
+      }
+      fe.path = std::string{*p};
+    } else if (fkey == "edits") {
+      if (!fval.IsArray()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit_many: edits must be an array");
+      }
+      for (auto eit = fval.ArrayIter(); eit.Next();) {
+        const pike::json::View ev = eit.Value();
+        if (!ev.IsObject()) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "edit_many: each edit must be an object");
+        }
+        const auto ot = ev.GetString("old_text");
+        const auto nt = ev.GetString("new_text");
+        if (!ot.has_value() || ot->empty() || !nt.has_value()) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "edit_many: each edit requires non-empty old_text "
+                            "and new_text strings");
+        }
+        fe.edits.push_back(detail::EditPair{
+            .old_text = std::string{*ot},
+            .new_text = std::string{*nt},
+        });
+      }
+    } else {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "edit_many: unknown file field '" + std::string{fkey} + "'");
+    }
+  }
+  if (fe.path.empty() || fe.edits.empty()) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "edit_many: each file entry requires path and non-empty edits");
+  }
+  return fe;
+}
+
+pike::Result<detail::EditManyArgs> ParseEditManyArgs(
+    std::string_view arguments) {
+  PIKE_ASSIGN_OR_RETURN(auto doc, pike::json::ParseDoc(arguments));
+  const pike::json::View root = doc.Root();
+  if (!root.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "edit_many: arguments must be a JSON object");
+  }
+  detail::EditManyArgs out{};
+  for (auto it = root.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    const pike::json::View val = it.Value();
+    if (key == "atomic") {
+      const auto b = val.AsBool();
+      if (!b.has_value()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit_many: atomic must be a boolean");
+      }
+      out.atomic = *b;
+    } else if (key == "files") {
+      if (!val.IsArray()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit_many: files must be an array");
+      }
+      for (auto fit = val.ArrayIter(); fit.Next();) {
+        PIKE_ASSIGN_OR_RETURN(auto fe, ParseEditManyFileEntry(fit.Value()));
+        out.files.push_back(std::move(fe));
+      }
+    } else {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "edit_many: unknown argument '" + std::string{key} + "'");
+    }
+  }
+  if (out.files.empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "edit_many: files must not be empty");
+  }
+  return out;
+}
+
+codemode::WorkspaceEnvWire BuildWorkspaceEnv(
+    const std::string& workspace_root) {
+  codemode::WorkspaceEnvWire env{};
+  env.cwd = workspace_root;
+  if (workspace_root.empty()) {
+    return env;
+  }
+  std::string cur = workspace_root;
+  for (int depth = 0; depth < 32 && !cur.empty(); ++depth) {
+    struct stat st{};
+    const std::string git_path = cur == "/" ? "/.git" : (cur + "/.git");
+    if (::stat(git_path.c_str(), &st) == 0) {
+      env.is_git_repo = true;
+      break;
+    }
+    if (cur == "/") break;
+    const std::size_t slash = cur.rfind('/');
+    if (slash == std::string::npos) break;
+    cur = slash == 0U ? std::string{"/"} : cur.substr(0, slash);
+  }
+  DIR* dir = ::opendir(workspace_root.c_str());
+  if (dir != nullptr) {
+    constexpr std::size_t kMaxTopEntries = 40U;
+    std::vector<std::string> entries;
+    while (struct dirent* ent = ::readdir(dir)) {
+      const std::string_view name{ent->d_name};
+      if (name == "." || name == "..") continue;
+      bool is_dir = (ent->d_type == DT_DIR);
+      if (ent->d_type == DT_UNKNOWN) {
+        struct stat st{};
+        const std::string full =
+            workspace_root == "/" ? ("/" + std::string{name})
+                                  : (workspace_root + "/" + std::string{name});
+        if (::stat(full.c_str(), &st) == 0) {
+          is_dir = S_ISDIR(st.st_mode);
+        }
+      }
+      entries.push_back(is_dir ? (std::string{name} + "/") : std::string{name});
+    }
+    ::closedir(dir);
+    std::sort(entries.begin(), entries.end());
+    if (entries.size() > kMaxTopEntries) {
+      entries.resize(kMaxTopEntries);
+    }
+    env.top_entries = std::move(entries);
+  }
+  return env;
+}
+
+template <typename WorkFn>
+pike::Task<ToolOutcome> RunOffloadOrSync(pike::OffloadPool* pool,
+                                         ToolCallRequest req, WorkFn work,
+                                         pike::CancelToken token) {
+  if (pool != nullptr) {
+    auto off = co_await pool->Run(std::move(work), token);
+    co_return off.has_value()
+        ? std::move(*off)
+        : detail::FailOutcome(req, std::move(off.error()));
+  }
+  auto sync = work();
+  co_return sync.has_value()
+      ? std::move(*sync)
+      : detail::FailOutcome(req, std::move(sync.error()));
+}
+
+pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
+    ToolCallRequest req, std::string ws_root, std::size_t max_read,
+    pike::OffloadPool* pool, pike::CancelToken token) {
+  ToolOutcome outcome{};
+  if (req.name == "read_many") {
+    auto parsed = ParseReadManyArgs(req.arguments);
+    if (!parsed.has_value()) {
+      co_return codemode::HostReply{.ok = false,
+                                    .value = parsed.error().message};
+    }
+    outcome = co_await RunOffloadOrSync(
+        pool, req,
+        [req, args = std::move(*parsed), ws_root = std::move(ws_root),
+         stop = token]() -> pike::Result<ToolOutcome> {
+          return detail::ExecuteReadMany(req, args, ws_root, stop);
+        },
+        token);
+  } else {
+    auto parsed = ParseEditManyArgs(req.arguments);
+    if (!parsed.has_value()) {
+      co_return codemode::HostReply{.ok = false,
+                                    .value = parsed.error().message};
+    }
+    outcome = co_await RunOffloadOrSync(
+        pool, req,
+        [req, args = std::move(*parsed), ws_root = std::move(ws_root),
+         max_read]() -> pike::Result<ToolOutcome> {
+          return detail::ExecuteEditMany(req, args, ws_root, max_read);
+        },
+        token);
+  }
+  if (outcome.success) {
+    co_return codemode::HostReply{
+        .ok = true, .is_json = true, .value = std::move(outcome.content)};
+  }
+  co_return codemode::HostReply{
+      .ok = false,
+      .value = !outcome.error.message.empty()
+                   ? std::move(outcome.error.message)
+                   : ("tool '" + req.name + "' failed")};
+}
+
 template <typename ImplT>
 pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     pike::WeakHandle<ImplT> owner, ToolCallRequest req, BashSessionEnv bash_env,
@@ -1207,12 +1545,21 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     co_return err_reply(vis.error().message);
   }
 
+  if (req.name == "read_many" || req.name == "edit_many") {
+    co_return co_await ExecuteBatchFileToolCoroutine(
+        std::move(req), impl->config.workspace_root,
+        impl->config.max_read_bytes, impl->config.offload_pool,
+        std::move(token));
+  }
+
   detail::ValidatedCall validated{};
   bool has_output_schema = false;
   if (const detail::ToolSpec* spec = impl->FindBuiltin(req.name)) {
-    auto checked = detail::ValidateBuiltinArguments(
-        spec->kind, req,
-        {.background_tasks_enabled = false, .allow_structured_read = true});
+    auto checked =
+        detail::ValidateBuiltinArguments(spec->kind, req,
+                                         {.background_tasks_enabled = false,
+                                          .allow_structured_read = true,
+                                          .allow_structured_search = true});
     if (!checked.has_value()) {
       co_return err_reply(checked.error().message);
     }
@@ -1277,12 +1624,18 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
       validated.spec != nullptr &&
       validated.spec->kind == detail::ToolKind::kRead &&
       std::get<detail::ReadArgs>(validated.args).structured;
+  const bool structured_search =
+      validated.spec != nullptr &&
+      ((validated.spec->kind == detail::ToolKind::kFind &&
+        std::get<detail::FindParams>(validated.args).structured) ||
+       (validated.spec->kind == detail::ToolKind::kGrep &&
+        std::get<detail::GrepParams>(validated.args).structured));
   ToolOutcome outcome = co_await ImplT::RunToolBody(
       owner, validated, bash_env,
       {.supports_image_input = false, .structured_content = structured_read},
       std::move(token));
 
-  if (structured_read && outcome.success) {
+  if ((structured_read || structured_search) && outcome.success) {
     co_return codemode::HostReply{
         .ok = true, .is_json = true, .value = std::move(outcome.content)};
   }
@@ -1383,6 +1736,16 @@ std::string FormatCodemodeReturnHint(const ToolMetadataView& tool) {
       return "`{ output, exit_code, execution_stop, truncated, spill_path?, "
              "wall_time_ms }`";
     }
+    if (tool.raw_name == "find") {
+      return "a string (default) or `{ root, files: [{ path, rel_path, "
+             "is_dir, size_bytes }], total, truncated }` with "
+             "`structured: true`";
+    }
+    if (tool.raw_name == "grep") {
+      return "a string (default) or `{ matches: [{ path, line, text }], "
+             "files_matched, total_matches, truncated }` with "
+             "`structured: true`";
+    }
     return "a string";
   }
   if (!tool.output_schema_json.has_value() ||
@@ -1436,59 +1799,68 @@ std::string ToolPipeline::Impl::DecorateDescriptionForCodemode(
 
 std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   std::string out =
-      "Execute JavaScript inside a stateless, process-isolated QuickJS "
-      "sandbox with top-level await and return. Emit results via text(value), "
-      "console.{log,info,warn,error,debug}, or top-level return, and terminate "
-      "early with exit(). No direct filesystem, network, timer, or "
-      "module-import access is available inside the sandbox. Each call runs "
-      "in a fresh worker with a frozen globalThis; use local variables "
-      "(const/let) rather than assigning properties on globalThis. "
+      "Run JS in a stateless QuickJS sandbox (top-level await/return; frozen "
+      "globalThis, use const/let; emit via return, text(v), console.*, "
+      "exit()). "
       "Optional first line: `// @options: {\"max_output_tokens\": 12500, "
-      "\"timeout_ms\": 120000}`.\n\n"
-      "Callable session tools (active direct and deferred MCP tools) are "
-      "mounted on `tools` (`tools.<jsName>` and `tools[\"<raw>\"]`). "
-      "Scripts can discover and call deferred tools directly without a prior "
-      "top-level `tool_search`:\n"
+      "\"timeout_ms\": 60000}`.\n"
+      "Tools are `await tools.<jsName>(args)` / `tools[\"<raw>\"]` (direct + "
+      "deferred MCP). Prefer structured tools over `bash`: "
+      "`find`/`grep`/`read` with `structured: true` return workspace paths "
+      "(respecting `.gitignore`) and raw lines/exact `total_lines` (default "
+      "`read` returns `N\xE2\x86\x92` text); `read_many`/`edit_many` batch "
+      "files in 1 call; inspect `ENV` instead of probing git/pwd/ls. Combine "
+      "discover/read/edit/verify in one script; use `store()`/`load()` across "
+      "turns.\n"
       "```ts\n"
-      "declare const ALL_TOOLS: ReadonlyArray<{\n"
-      "  readonly name: string;\n"
-      "  readonly js_name: string;\n"
-      "  readonly namespace: string;\n"
-      "  readonly description: string;\n"
-      "  readonly exposure: \"direct\" | \"deferred\";\n"
-      "  readonly read_only: boolean;\n"
+      "declare const ENV: { readonly cwd: string; readonly is_git_repo: "
+      "boolean; "
+      "readonly top_entries: readonly string[]; };\n"
+      "declare const ALL_TOOLS: ReadonlyArray<{ readonly name: string; "
+      "readonly "
+      "js_name: string; readonly namespace: string; readonly description: "
+      "string; "
+      "readonly exposure: \"direct\" | \"deferred\"; readonly read_only: "
+      "boolean; "
       "}>;\n"
-      "declare function searchTools(query: string, options?: { limit?: number; "
+      "declare function searchTools(q: string, opts?: { limit?: number; "
       "namespace?: string; }): Promise<Array<{ name: string; js_name: string; "
       "namespace: string; description: string; exposure: \"direct\" | "
-      "\"deferred\"; read_only: boolean; score: number; }>>;\n"
+      "\"deferred\"; "
+      "read_only: boolean; score: number; }>>;\n"
       "declare function describeTool(name: string): Promise<string>;\n"
       "declare function describeNamespace(name: string): Promise<string>;\n"
-      "declare function batch<T, R>(items: readonly T[], fn: (item: T, index: "
-      "number) => Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
+      "declare function batch<T, R>(items: readonly T[], fn: (item: T, i: "
+      "number) "
+      "=> Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
       "declare function parallel<T>(tasks: ReadonlyArray<(() => Promise<T> | "
-      "T) | Promise<T> | T>, concurrency?: number): Promise<T[]>;\n"
+      "T) "
+      "| Promise<T> | T>, concurrency?: number): Promise<T[]>;\n"
       "declare function store(key: string, value: unknown): void;\n"
       "declare function load(key: string): unknown;\n"
       "```\n"
-      "Use `store(key, value)` / `load(key)` for small branch-scoped JSON "
-      "state persisted across completed runs (`store(key, undefined)` deletes "
-      "a key; caps: 256 KiB per value, 1 MiB total).";
+      "`store`/`load` persist branch-scoped JSON across completed runs "
+      "(`store(k, undefined)` deletes; 256 KiB/value, 1 MiB total).";
 
   if (config.codemode.mode != CodemodeMode::kOnly) {
     return out;
   }
 
   std::vector<ToolMetadataView> direct_tools;
-  for (const std::string& name : active_tools) {
+  auto push_inline = [&](std::string_view name) {
     if (!CheckNestedVisibility(*this, name).has_value()) {
-      continue;
+      return;
     }
     if (const auto view = ResolveToolView(*this, name);
         view.has_value() && !view->IsDeferred()) {
       direct_tools.push_back(*view);
     }
+  };
+  for (const std::string& name : active_tools) {
+    push_inline(name);
   }
+  push_inline("read_many");
+  push_inline("edit_many");
   if (direct_tools.empty()) {
     return out;
   }
@@ -1501,32 +1873,32 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   }
 
   std::string block =
-      "\n\nDirect tools available on `tools`:\n```ts\n"
+      "\n\nTools on `tools`:\n```ts\n"
       "declare const tools: {\n";
   std::size_t used_tokens = 0U;
   std::size_t omitted = 0U;
-  bool has_direct_read = false;
-  constexpr std::size_t kPerToolCap = 2'000U;
+  constexpr std::size_t kPerToolCap = 1'600U;
   for (std::size_t i = 0U; i < direct_tools.size(); ++i) {
     std::string member;
-    if (const std::string summary =
-            detail::FirstLine(direct_tools[i].description);
-        !summary.empty()) {
-      member.append(kIndent);
-      member += "// " + SanitizeSingleLineComment(summary) + "\n";
+    if (!direct_tools[i].is_builtin) {
+      if (const std::string summary =
+              detail::FirstLine(direct_tools[i].description);
+          !summary.empty()) {
+        member.append(kIndent);
+        member += "// " + SanitizeSingleLineComment(summary) + "\n";
+      }
     }
     member.append(kIndent);
-    member += IndentMultiline(RenderToolSignature(direct_tools[i], kPerToolCap),
-                              kIndent);
+    member += IndentMultiline(
+        RenderToolSignature(direct_tools[i], kPerToolCap,
+                            /*compact=*/direct_tools[i].is_builtin),
+        kIndent);
     member.push_back('\n');
     const std::size_t member_tokens =
         (member.size() + kCharsPerToken - 1U) / kCharsPerToken;
     if (used_tokens + member_tokens > config.codemode.inline_budget) {
       omitted = direct_tools.size() - i;
       break;
-    }
-    if (direct_tools[i].is_builtin && direct_tools[i].raw_name == "read") {
-      has_direct_read = true;
     }
     block += member;
     used_tokens += member_tokens;
@@ -1538,12 +1910,6 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
              "describeTool(name).\n";
   }
   block += "};\n```";
-  if (has_direct_read) {
-    block +=
-        "\n\n`tools.read`: use `structured: true` for raw `lines` or directory "
-        "`entries`, totals, `next_offset`, and `truncated`; by default it "
-        "returns `File:`/`Directory:` text with `N\xE2\x86\x92` line prefixes.";
-  }
   return out + block;
 }
 
@@ -1567,6 +1933,7 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
   return codemode::NestedCallHost{
       .callable_tools = std::move(entries),
       .initial_store = std::move(initial_store),
+      .workspace_env = BuildWorkspaceEnv(config.workspace_root),
       .max_concurrent_nested_calls =
           config.codemode.max_concurrent_nested_calls,
       .max_tool_calls = config.codemode.max_tool_calls,

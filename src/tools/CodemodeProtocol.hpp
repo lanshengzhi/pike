@@ -126,6 +126,22 @@ struct CallableToolEntryWire {
   }
 };
 
+struct WorkspaceEnvWire {
+  std::string cwd{};
+  bool is_git_repo{false};
+  std::vector<std::string> top_entries{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = WorkspaceEnvWire;
+    return std::tuple{
+        Field("cwd", &T::cwd),
+        Field("is_git_repo", &T::is_git_repo),
+        Field("top_entries", &T::top_entries),
+    };
+  }
+};
+
 struct HostStartScriptWire {
   std::string type{"start"};
   std::string code{};
@@ -138,6 +154,7 @@ struct HostStartScriptWire {
   bool persistent{false};
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
+  std::optional<WorkspaceEnvWire> workspace_env{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -154,6 +171,7 @@ struct HostStartScriptWire {
         Field("persistent", &T::persistent),
         Field("callable_tools", &T::callable_tools),
         Field("initial_store", &T::initial_store, {.omit_empty = true}),
+        Field("workspace_env", &T::workspace_env),
     };
   }
 };

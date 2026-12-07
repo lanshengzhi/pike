@@ -136,6 +136,10 @@ struct JsonStruct<pike::tools::detail::GrepParams> {
               {.description = "Maximum number of matches to return "
                               "(default: 100)",
                .minimum = 1}),
+        Field("structured", &T::structured,
+              {.description =
+                   "Return structured JSON with workspace-relative paths and "
+                   "line numbers instead of formatted text (default: false)"}),
     };
   }
 };
@@ -157,6 +161,11 @@ struct JsonStruct<pike::tools::detail::FindParams> {
         Field("limit", &T::limit,
               {.description = "Maximum number of results (default: 1000)",
                .minimum = 1}),
+        Field("structured", &T::structured,
+              {.description =
+                   "Return structured JSON with workspace-relative paths "
+                   "(directly usable in read/edit) and file sizes "
+                   "(default: false)"}),
     };
   }
 };
@@ -527,7 +536,8 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "file paths and line numbers. Respects .gitignore. Output is "
               "truncated to 100 matches or 50KB (whichever is hit first). Long "
               "lines are truncated to 500 chars.",
-          .parameters_schema = CachedSchema<GrepParams>(),
+          .parameters_schema =
+              CachedSchema<GrepParams, ExcludeStructuredField>(),
       },
       {
           .name = "find",
@@ -540,7 +550,8 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "Search for files by glob pattern. Returns matching file paths "
               "relative to the search directory. Respects .gitignore. Output "
               "is truncated to 1000 results or 50KB (whichever is hit first).",
-          .parameters_schema = CachedSchema<FindParams>(),
+          .parameters_schema =
+              CachedSchema<FindParams, ExcludeStructuredField>(),
       },
       {
           .name = "ls",
@@ -626,6 +637,14 @@ std::string_view BashParametersSchema(bool background_tasks_enabled) noexcept {
 
 std::string_view NestedReadParametersSchema() noexcept {
   return CachedSchema<ReadArgs>();
+}
+
+std::string_view NestedGrepParametersSchema() noexcept {
+  return CachedSchema<GrepParams>();
+}
+
+std::string_view NestedFindParametersSchema() noexcept {
+  return CachedSchema<FindParams>();
 }
 
 std::string_view CodemodeFreeformLarkGrammar() noexcept {
@@ -732,14 +751,22 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kGrep: {
-      PIKE_ASSIGN_OR_RETURN(auto args,
-                            ParseArgs<GrepParams>(call.name, call.arguments));
+      const pike::json::DecodePolicy policy{.include_root_field =
+                                                options.allow_structured_search
+                                                    ? nullptr
+                                                    : ExcludeStructuredField};
+      PIKE_ASSIGN_OR_RETURN(
+          auto args, ParseArgs<GrepParams>(call.name, call.arguments, policy));
       PIKE_TRY(CheckNonEmpty(call.name, "pattern", args.pattern));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kFind: {
-      PIKE_ASSIGN_OR_RETURN(auto args,
-                            ParseArgs<FindParams>(call.name, call.arguments));
+      const pike::json::DecodePolicy policy{.include_root_field =
+                                                options.allow_structured_search
+                                                    ? nullptr
+                                                    : ExcludeStructuredField};
+      PIKE_ASSIGN_OR_RETURN(
+          auto args, ParseArgs<FindParams>(call.name, call.arguments, policy));
       PIKE_TRY(CheckNonEmpty(call.name, "pattern", args.pattern));
       return ValidatedArgs{std::move(args)};
     }

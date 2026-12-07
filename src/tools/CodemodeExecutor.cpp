@@ -94,6 +94,7 @@ struct ScriptRunResult {
 struct RenderOptions {
   bash_kernel::BashBudget output_budget{};
   bash_kernel::RollingSpillConfig spill_config{};
+  std::map<std::string, std::string> initial_store{};
 };
 
 struct CallCounts {
@@ -195,6 +196,26 @@ void AppendSection(std::string& out, std::string_view section) {
   out.append(section);
 }
 
+std::string NormalizeErrorBucket(std::string_view err) {
+  std::string out;
+  out.reserve(std::min<std::size_t>(err.size(), 96U));
+  bool in_single_quote = false;
+  for (std::size_t i = 0U; i < err.size() && out.size() < 96U; ++i) {
+    const char ch = err[i];
+    if (ch == '\'') {
+      if (!in_single_quote) {
+        out.append("'...'");
+      }
+      in_single_quote = !in_single_quote;
+      continue;
+    }
+    if (!in_single_quote) {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
 std::string FormatExecutedCallsSummary(const ScriptRunResult& result,
                                        const CallCounts& counts) {
   if (result.calls.empty()) {
@@ -214,20 +235,61 @@ std::string FormatExecutedCallsSummary(const ScriptRunResult& result,
     out += ", " + std::to_string(counts.cancelled) + " cancelled";
   }
   out += ")";
-  const std::size_t shown =
-      std::min(result.calls.size(), kMaxListedNestedCalls);
-  for (std::size_t i = 0U; i < shown; ++i) {
-    const NestedCallSummary& call = result.calls[i];
-    out += "\n- #" + std::to_string(call.call_id) + " " + call.name + " [" +
-           std::string{NestedCallStatusName(call.status)} + ", " +
-           std::to_string(call.duration_ms.value_or(0U)) + "ms]";
+
+  // Group repeated identical (name, status, error pattern) calls so high
+  // fan-out error bursts stay compact in conversation history.
+  struct CallGroup {
+    std::string name{};
+    NestedCallStatus status{NestedCallStatus::kOk};
+    std::uint64_t first_id{0};
+    std::uint64_t first_ms{0};
+    std::string first_error{};
+    std::size_t count{0};
+  };
+  std::vector<CallGroup> groups;
+  std::unordered_map<std::string, std::size_t> group_idx;
+  for (const NestedCallSummary& call : result.calls) {
+    std::string key = call.name;
+    key.push_back('\x1f');
+    key.append(NestedCallStatusName(call.status));
     if (call.error.has_value() && !call.error->empty()) {
-      out += ": " + *call.error;
+      key.push_back('\x1f');
+      key.append(NormalizeErrorBucket(*call.error));
+    }
+    if (auto it = group_idx.find(key); it != group_idx.end()) {
+      ++groups[it->second].count;
+    } else {
+      group_idx.emplace(std::move(key), groups.size());
+      groups.push_back(CallGroup{
+          .name = call.name,
+          .status = call.status,
+          .first_id = call.call_id,
+          .first_ms = call.duration_ms.value_or(0U),
+          .first_error = call.error.value_or(std::string{}),
+          .count = 1U,
+      });
     }
   }
-  if (result.calls.size() > shown) {
-    out += "\n- ... (" + std::to_string(result.calls.size() - shown) +
-           " more calls omitted)";
+
+  const std::size_t shown = std::min(groups.size(), kMaxListedNestedCalls);
+  for (std::size_t i = 0U; i < shown; ++i) {
+    const CallGroup& g = groups[i];
+    if (g.count == 1U) {
+      out += "\n- #" + std::to_string(g.first_id) + " " + g.name + " [" +
+             std::string{NestedCallStatusName(g.status)} + ", " +
+             std::to_string(g.first_ms) + "ms]";
+    } else {
+      out += "\n- " + std::to_string(g.count) + "x " + g.name + " [" +
+             std::string{NestedCallStatusName(g.status)} + ", first #" +
+             std::to_string(g.first_id) + "]";
+    }
+    if (!g.first_error.empty()) {
+      out += ": " + g.first_error;
+    }
+  }
+  if (groups.size() > shown) {
+    out += "\n- ... (" + std::to_string(groups.size() - shown) +
+           " more call groups omitted)";
   }
   return out;
 }
@@ -356,6 +418,37 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
   };
 
   const bool ok = result.stop == ScriptStop::kCompleted;
+  std::map<std::string, std::optional<std::string>> committed_store_writes =
+      ok ? result.store_writes
+         : std::map<std::string, std::optional<std::string>>{};
+  std::string overflow_store_notice;
+  if (ok && shaped.truncated && result.text_items.empty() &&
+      result.console_entries.empty() && result.return_value.has_value() &&
+      !result.return_value->empty() &&
+      (result.return_value->front() == '{' ||
+       result.return_value->front() == '[') &&
+      result.return_value->size() <= kMaxStoreValueBytes &&
+      pike::json::ParseDoc(*result.return_value).has_value()) {
+    constexpr std::string_view kOverflowKey = "_overflow";
+    std::map<std::string, std::string> projected_store = options.initial_store;
+    for (const auto& [k, v] : committed_store_writes) {
+      if (v.has_value()) {
+        projected_store[k] = *v;
+      } else {
+        projected_store.erase(k);
+      }
+    }
+    projected_store[std::string{kOverflowKey}] = *result.return_value;
+    std::size_t total_store_bytes = 0U;
+    for (const auto& [k, v] : projected_store) {
+      total_store_bytes += k.size() + v.size();
+    }
+    if (total_store_bytes <= kMaxStoreTotalBytes) {
+      committed_store_writes[std::string{kOverflowKey}] = *result.return_value;
+      overflow_store_notice =
+          "[Full JSON return saved to Script Store: load(\"_overflow\")]";
+    }
+  }
   const std::string_view stop_name = ScriptStopName(result.stop);
   std::string body = ok ? ("[codemode completed in " +
                            std::to_string(result.wall_time_ms) + "ms]")
@@ -366,6 +459,7 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
     AppendSection(body, shaped.body.empty() ? std::string_view{"(no output)"}
                                             : std::string_view{shaped.body});
     append_notices(body);
+    AppendSection(body, overflow_store_notice);
   } else {
     std::string diag;
     if (result.error_message.has_value() && !result.error_message->empty()) {
@@ -404,9 +498,7 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
       .raw_byte_size = static_cast<std::size_t>(shaped.total_bytes),
       .error = std::move(err),
       .error_presentation = ToolErrorPresentation::kToolRenderedBody,
-      .codemode_store_writes =
-          ok ? result.store_writes
-             : std::map<std::string, std::optional<std::string>>{},
+      .codemode_store_writes = std::move(committed_store_writes),
   };
 }
 
@@ -1243,6 +1335,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
               .file_stem =
                   bash_kernel::SanitizeSpillSegment(request.id, "codemode"),
           },
+      .initial_store = host.initial_store,
   };
 
   const auto started_at = pike::EventLoop::Now();
@@ -1250,6 +1343,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   std::vector<CallableToolEntryWire> callable_tools = host.callable_tools;
   std::map<std::string, std::string> initial_store =
       std::move(host.initial_store);
+  std::optional<WorkspaceEnvWire> workspace_env = std::move(host.workspace_env);
 
   auto session = std::make_shared<RunSession>(
       lifetime_.Weak(), request, effective_timeout_ms, args.timeout_ms,
@@ -1354,6 +1448,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
           .persistent = true,
           .callable_tools = std::move(callable_tools),
           .initial_store = std::move(initial_store),
+          .workspace_env = std::move(workspace_env),
       },
       "failed to serialize codemode start message");
 
