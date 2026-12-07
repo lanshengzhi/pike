@@ -206,8 +206,12 @@ _Avoid_: embedded plugin VM, persistent script session, raw eval call
 The closed terminal outcome of a single Script Execution, kept distinct from assistant-turn `stop_reason`, Page Stop, and Execution Stop.
 _Avoid_: stop_reason, execution_stop, generic script failure
 
+**Script Store**:
+The branch-scoped key-value JSON state persisted as **Conversation Records** across **Script Executions**, committed only when a run ends in `completed` and reconstructed along the active branch from its root.
+_Avoid_: VM heap state, global cache, temp file store
+
 **Tool Schema**:
-The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
+The model-facing declaration of a tool's name, description, and input shape (either a JSON schema derived from a **Wire Struct** or received from a remote server, or a grammar-constrained freeform input for supported **Provider Adapters**), carried in every **Inference Request**.
 _Avoid_: Function signature, JSON blob, tool descriptor
 
 **Tool Exposure**:
