@@ -183,10 +183,24 @@ int main(int argc, char** argv) {
       return DispatchTui(plan);
     case pike::cli::CliAction::kPrint:
       return DispatchPrint(plan, env.stdin_tty);
-    case pike::cli::CliAction::kRpc:
-      return pike::cli::RunRpcMode(pike::cli::RpcOptions{
+    case pike::cli::CliAction::kRpc: {
+      pike::cli::RpcOptions rpc_opts{
           .runtime = std::move(plan.runtime),
-      });
+      };
+      if (plan.daemon_mode != pike::cli::DaemonRoutingMode::kOff) {
+        if (const auto rc = pike::cli::TryRunRpcViaDaemon(
+                rpc_opts,
+                pike::cli::DaemonRouteOptions{
+                    .mode = plan.daemon_mode,
+                    .socket_path = std::move(plan.daemon_socket),
+                    .session_key = std::move(plan.daemon_key),
+                });
+            rc.has_value()) {
+          return *rc;
+        }
+      }
+      return pike::cli::RunRpcMode(rpc_opts);
+    }
     case pike::cli::CliAction::kAgents:
       return pike::cli::RunAgentsMode(pike::cli::AgentsOptions{
           .runtime = std::move(plan.runtime),

@@ -2,6 +2,7 @@
 
 #include "CliUtils.hpp"
 #include "JsonEventStream.hpp"
+#include "pike/cli/RpcMode.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
@@ -90,6 +91,7 @@ struct DaemonRequestWire {
   std::string session_name{};
   bool has_runtime_flags{false};
   std::optional<bool> offline{};
+  std::optional<bool> background_tasks{};
   std::vector<std::string> tools{};
   std::vector<std::string> exclude_tools{};
   std::optional<bool> no_builtin_tools{};
@@ -126,6 +128,7 @@ struct DaemonRequestWire {
         Field("session_name", &T::session_name),
         Field("has_runtime_flags", &T::has_runtime_flags),
         Field("offline", &T::offline),
+        Field("background_tasks", &T::background_tasks),
         Field("tools", &T::tools),
         Field("exclude_tools", &T::exclude_tools),
         Field("no_builtin_tools", &T::no_builtin_tools),
@@ -366,24 +369,25 @@ bool HasNonEmptyEnv(const char* name) noexcept {
   return v != nullptr && v[0] != '\0';
 }
 
-std::optional<std::string> FindDaemonBypassReason(const PrintOptions& options) {
-  if (!options.runtime.api_key_override.empty()) return "--api-key";
+std::optional<std::string> FindDaemonBypassReason(
+    const pike::frontend::SessionChannel::Options& runtime) {
+  if (!runtime.api_key_override.empty()) return "--api-key";
   if (HasNonEmptyEnv("PIKE_MOCK_SSE")) return "PIKE_MOCK_SSE";
   if (HasNonEmptyEnv("PIKE_MOCK_SSE_DIR")) return "PIKE_MOCK_SSE_DIR";
   if (HasNonEmptyEnv("PIKE_TRACE")) return "PIKE_TRACE";
-  if (options.runtime.resources.system_prompt.has_value()) {
+  if (runtime.resources.system_prompt.has_value()) {
     return "--system-prompt";
   }
-  if (!options.runtime.resources.append_system_prompt.empty()) {
+  if (!runtime.resources.append_system_prompt.empty()) {
     return "--append-system-prompt";
   }
-  if (!options.runtime.resources.additional_skill_paths.empty()) {
+  if (!runtime.resources.additional_skill_paths.empty()) {
     return "--skill";
   }
-  if (!options.runtime.resources.additional_prompt_template_paths.empty()) {
+  if (!runtime.resources.additional_prompt_template_paths.empty()) {
     return "--prompt-template";
   }
-  if (!options.runtime.resources.additional_theme_paths.empty()) {
+  if (!runtime.resources.additional_theme_paths.empty()) {
     return "--theme";
   }
   return std::nullopt;
@@ -401,6 +405,22 @@ std::string ResolveClientCwd(std::string_view override_cwd) {
   return {};
 }
 
+pike::Status EnableNonBlockingFd(int fd, std::string_view label) {
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      pike::StrCat({"fcntl(", label, ", F_GETFL) failed: ",
+                                    std::strerror(errno)}));
+  }
+  if ((flags & O_NONBLOCK) == 0 &&
+      ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      pike::StrCat({"fcntl(", label, ", F_SETFL) failed: ",
+                                    std::strerror(errno)}));
+  }
+  return pike::Ok();
+}
+
 pike::Status EnableNonBlockingStdout(int fd) {
   struct stat st{};
   if (::fstat(fd, &st) != 0) {
@@ -409,19 +429,7 @@ pike::Status EnableNonBlockingStdout(int fd) {
         std::string{"fstat(stdout) failed: "} + std::strerror(errno));
   }
   if (S_ISREG(st.st_mode)) return pike::Ok();
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags < 0) {
-    return pike::Fail(
-        pike::ErrorCode::kIoError,
-        std::string{"fcntl(stdout, F_GETFL) failed: "} + std::strerror(errno));
-  }
-  if ((flags & O_NONBLOCK) == 0 &&
-      ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-    return pike::Fail(
-        pike::ErrorCode::kIoError,
-        std::string{"fcntl(stdout, F_SETFL) failed: "} + std::strerror(errno));
-  }
-  return pike::Ok();
+  return EnableNonBlockingFd(fd, "stdout");
 }
 
 struct ScopedSignalFd {
@@ -593,30 +601,72 @@ pike::Result<std::string> SendOneLineOnConnectedFd(
   return std::move(*response);
 }
 
+void WriteDaemonSessionRuntimeFields(
+    pike::json::Writer& w,
+    const pike::frontend::SessionChannel::Options& runtime,
+    std::string_view session_key) {
+  const std::string cwd = ResolveClientCwd(runtime.session.cwd);
+  if (!session_key.empty()) w.Field("key", session_key);
+  if (!cwd.empty()) w.Field("cwd", cwd);
+  if (!runtime.provider_override.empty()) {
+    w.Field("provider", runtime.provider_override);
+  }
+  if (!runtime.model_pattern.empty()) {
+    w.Field("model", runtime.model_pattern);
+  }
+  if (!runtime.model_scope_patterns.empty()) {
+    w.StrArrayField("models", runtime.model_scope_patterns);
+  }
+  if (runtime.thinking_level.has_value()) {
+    w.Field("thinking", pike::ai::ThinkingLevelName(*runtime.thinking_level));
+  }
+  w.Field("session_mode", SessionOpenModeName(runtime.session.mode));
+  if (!runtime.session.session_arg.empty()) {
+    const std::string arg =
+        runtime.session.session_arg.ends_with(".jsonl")
+            ? pike::config::ResolvePath(runtime.session.session_arg)
+            : runtime.session.session_arg;
+    w.Field("session_arg", arg);
+  }
+  if (!runtime.session.session_id.empty()) {
+    w.Field("session_id", runtime.session.session_id);
+  }
+  if (!runtime.session.session_dir.empty()) {
+    w.Field("session_dir",
+            pike::config::ResolvePath(runtime.session.session_dir));
+  }
+  if (!runtime.session.name.empty()) {
+    w.Field("session_name", runtime.session.name);
+  }
+  w.Field("has_runtime_flags", true);
+  w.Field("offline", runtime.offline);
+  w.Field("background_tasks", runtime.background_tasks_enabled);
+  if (!runtime.tools.tools.empty()) {
+    w.StrArrayField("tools", runtime.tools.tools);
+  }
+  if (!runtime.tools.exclude_tools.empty()) {
+    w.StrArrayField("exclude_tools", runtime.tools.exclude_tools);
+  }
+  w.Field("no_builtin_tools", runtime.tools.no_builtin_tools);
+  w.Field("no_tools", runtime.tools.no_tools);
+  w.Field("no_mcp", runtime.tools.no_mcp);
+  if (runtime.resources.project_trust_override.has_value()) {
+    w.Field("project_trust", *runtime.resources.project_trust_override);
+  }
+  w.Field("no_context_files", runtime.resources.no_context_files);
+  w.Field("no_skills", runtime.resources.no_skills);
+  w.Field("no_prompt_templates", runtime.resources.no_prompt_templates);
+  w.Field("no_themes", runtime.resources.no_themes);
+}
+
 std::string BuildDaemonPrintRunRequest(const PrintOptions& options,
                                        std::string_view session_key) {
   const bool json_mode = options.output_mode == PrintOutputMode::kJson;
-  const std::string cwd = ResolveClientCwd(options.runtime.session.cwd);
   pike::json::Writer w;
   w.BeginObject();
   w.Field("id", "run");
   w.Field("type", "daemon_run");
   w.Field("stream_events", json_mode);
-  if (!session_key.empty()) w.Field("key", session_key);
-  if (!cwd.empty()) w.Field("cwd", cwd);
-  if (!options.runtime.provider_override.empty()) {
-    w.Field("provider", options.runtime.provider_override);
-  }
-  if (!options.runtime.model_pattern.empty()) {
-    w.Field("model", options.runtime.model_pattern);
-  }
-  if (!options.runtime.model_scope_patterns.empty()) {
-    w.StrArrayField("models", options.runtime.model_scope_patterns);
-  }
-  if (options.runtime.thinking_level.has_value()) {
-    w.Field("thinking",
-            pike::ai::ThinkingLevelName(*options.runtime.thinking_level));
-  }
   w.StrArrayField("prompts", options.prompts);
   if (!options.initial_images.empty()) {
     w.BeginArray("images");
@@ -628,42 +678,18 @@ std::string BuildDaemonPrintRunRequest(const PrintOptions& options,
     }
     w.EndArray();
   }
-  w.Field("session_mode", SessionOpenModeName(options.runtime.session.mode));
-  if (!options.runtime.session.session_arg.empty()) {
-    const std::string arg =
-        options.runtime.session.session_arg.ends_with(".jsonl")
-            ? pike::config::ResolvePath(options.runtime.session.session_arg)
-            : options.runtime.session.session_arg;
-    w.Field("session_arg", arg);
-  }
-  if (!options.runtime.session.session_id.empty()) {
-    w.Field("session_id", options.runtime.session.session_id);
-  }
-  if (!options.runtime.session.session_dir.empty()) {
-    w.Field("session_dir",
-            pike::config::ResolvePath(options.runtime.session.session_dir));
-  }
-  if (!options.runtime.session.name.empty()) {
-    w.Field("session_name", options.runtime.session.name);
-  }
-  w.Field("has_runtime_flags", true);
-  w.Field("offline", options.runtime.offline);
-  if (!options.runtime.tools.tools.empty()) {
-    w.StrArrayField("tools", options.runtime.tools.tools);
-  }
-  if (!options.runtime.tools.exclude_tools.empty()) {
-    w.StrArrayField("exclude_tools", options.runtime.tools.exclude_tools);
-  }
-  w.Field("no_builtin_tools", options.runtime.tools.no_builtin_tools);
-  w.Field("no_tools", options.runtime.tools.no_tools);
-  w.Field("no_mcp", options.runtime.tools.no_mcp);
-  if (options.runtime.resources.project_trust_override.has_value()) {
-    w.Field("project_trust", *options.runtime.resources.project_trust_override);
-  }
-  w.Field("no_context_files", options.runtime.resources.no_context_files);
-  w.Field("no_skills", options.runtime.resources.no_skills);
-  w.Field("no_prompt_templates", options.runtime.resources.no_prompt_templates);
-  w.Field("no_themes", options.runtime.resources.no_themes);
+  WriteDaemonSessionRuntimeFields(w, options.runtime, session_key);
+  w.EndObject();
+  return w.Finish();
+}
+
+std::string BuildDaemonAttachRpcRequest(const RpcOptions& options,
+                                        std::string_view session_key) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("id", "attach");
+  w.Field("type", "daemon_attach_rpc");
+  WriteDaemonSessionRuntimeFields(w, options.runtime, session_key);
   w.EndObject();
   return w.Finish();
 }
@@ -735,8 +761,19 @@ struct DaemonServer::Impl {
         .max_outbound_bytes = daemon_detail::kMaxDaemonOutboundBytes,
         .skip_empty_lines = true,
     }};
-    bool write_armed{false};
+    std::uint32_t epoll_mask{EPOLLIN | EPOLLRDHUP};
     bool close_after_flush{false};
+    bool rpc_passthrough{false};
+    bool rpc_eof_received{false};
+    bool rpc_ephemeral_session{false};
+    bool rpc_write_failed{false};
+    bool close_scheduled{false};
+    std::string rpc_session_key{};
+    // Declared LAST so reverse destruction cancels the timer and unsubscribes
+    // RpcSessionHost before any other ClientConn state; `clients` itself is
+    // declared after `sessions` in `DaemonServer::Impl`.
+    std::unique_ptr<RpcSessionHost> rpc_host{};
+    pike::ScopedLoopTimer close_timer{};
   };
 
   Impl(pike::EventLoop& event_loop, Options opts)
@@ -903,6 +940,10 @@ struct DaemonServer::Impl {
     }
     for (auto& [cid, client] : clients) {
       (void)cid;
+      client->close_timer.Cancel();
+      if (client->rpc_host) {
+        client->rpc_host->SetOnIdle({});
+      }
       if (client->fd.Valid()) {
         (void)loop.RemoveFd(client->fd.Get());
         client->fd.Close();
@@ -979,13 +1020,26 @@ struct DaemonServer::Impl {
   void CloseClient(std::uint64_t cid) {
     const auto it = clients.find(cid);
     if (it == clients.end()) return;
-    if (it->second->fd.Valid()) {
-      (void)loop.RemoveFd(it->second->fd.Get());
-      it->second->fd.Close();
-    }
+    std::unique_ptr<ClientConn> closing = std::move(it->second);
     clients.erase(it);
+    closing->close_timer.Cancel();
+    if (closing->fd.Valid()) {
+      (void)loop.RemoveFd(closing->fd.Get());
+      closing->fd.Close();
+    }
 
     const auto weak = lifetime.Weak();
+    if (closing->rpc_host) {
+      closing->rpc_host->SetOnIdle({});
+      closing->rpc_host->RequestShutdown();
+      closing->rpc_host.reset();
+      if (!weak.Alive()) return;
+    }
+
+    const std::string rpc_key = std::move(closing->rpc_session_key);
+    const bool rpc_ephemeral = closing->rpc_ephemeral_session;
+    closing.reset();
+
     std::vector<std::string> affected_keys;
     for (const auto& [k, s] : sessions) {
       if ((s->active_run.has_value() && s->active_run->client_id == cid) ||
@@ -999,7 +1053,8 @@ struct DaemonServer::Impl {
       if (sit == sessions.end()) continue;
       ResidentSession& sess = *sit->second;
       const bool ephemeral =
-          sess.active_run.has_value() && sess.active_run->close_after_run;
+          (sess.active_run.has_value() && sess.active_run->close_after_run) ||
+          (rpc_ephemeral && key == rpc_key);
       sess.next_prompt_timer.Cancel();
       sess.active_run.reset();
       sess.attached_client_id.reset();
@@ -1030,13 +1085,48 @@ struct DaemonServer::Impl {
     }
   }
 
+  void ScheduleClientClose(std::uint64_t cid, bool abort_io) {
+    const auto it = clients.find(cid);
+    if (it == clients.end()) return;
+    ClientConn& client = *it->second;
+    if (abort_io) {
+      client.rpc_write_failed = true;
+      client.framer.ClearOutbound();
+      if (client.fd.Valid()) {
+        (void)loop.RemoveFd(client.fd.Get());
+        client.fd.Close();
+      }
+    }
+    if (client.close_scheduled) return;
+    client.close_scheduled = true;
+    const auto weak = lifetime.Weak();
+    client.close_timer.ScheduleAfter(
+        loop, std::chrono::milliseconds{0}, [weak, cid]() {
+          if (Impl* self = weak.Get(); self != nullptr) {
+            self->CloseClient(cid);
+          }
+        });
+  }
+
+  void MaybeFinishRpcClient(std::uint64_t cid) {
+    const auto it = clients.find(cid);
+    if (it == clients.end()) return;
+    ClientConn& client = *it->second;
+    if (!client.rpc_passthrough) return;
+    if (!client.rpc_eof_received && !client.close_after_flush) return;
+    if (client.framer.HasPendingWrite()) return;
+    if (client.rpc_host && !client.rpc_host->IsIdle()) return;
+    ScheduleClientClose(cid, /*abort_io=*/false);
+  }
+
   void UpdateClientInterest(ClientConn& client) {
     if (!client.fd.Valid()) return;
     const bool want_write = client.framer.HasPendingWrite();
-    if (want_write == client.write_armed) return;
-    client.write_armed = want_write;
-    const std::uint32_t mask =
-        EPOLLIN | EPOLLRDHUP | (want_write ? EPOLLOUT : 0U);
+    const bool want_read = !client.rpc_eof_received;
+    const std::uint32_t mask = (want_read ? (EPOLLIN | EPOLLRDHUP) : 0U) |
+                               (want_write ? EPOLLOUT : 0U);
+    if (mask == client.epoll_mask) return;
+    client.epoll_mask = mask;
     (void)loop.ModifyFd(client.fd.Get(), mask);
   }
 
@@ -1053,6 +1143,27 @@ struct DaemonServer::Impl {
     FlushClient(cid);
   }
 
+  void SendRpcLine(std::uint64_t cid, std::string_view line) {
+    const auto it = clients.find(cid);
+    if (it == clients.end()) return;
+    ClientConn& client = *it->second;
+    if (client.rpc_write_failed || !client.fd.Valid()) return;
+    if (!client.framer.EnqueueLine(line).has_value()) {
+      ScheduleClientClose(cid, /*abort_io=*/true);
+      return;
+    }
+    const auto res = client.framer.FlushToFd(client.fd.Get());
+    if (!res.has_value()) {
+      ScheduleClientClose(cid, /*abort_io=*/true);
+      return;
+    }
+    UpdateClientInterest(client);
+    if (!client.framer.HasPendingWrite() &&
+        (client.close_after_flush || client.rpc_eof_received)) {
+      MaybeFinishRpcClient(cid);
+    }
+  }
+
   void FlushClient(std::uint64_t cid) {
     const auto it = clients.find(cid);
     if (it == clients.end()) return;
@@ -1064,8 +1175,16 @@ struct DaemonServer::Impl {
       return;
     }
     UpdateClientInterest(client);
-    if (!client.framer.HasPendingWrite() && client.close_after_flush) {
-      CloseClient(cid);
+    if (!client.framer.HasPendingWrite()) {
+      if (client.rpc_passthrough) {
+        if (client.close_after_flush) {
+          CloseClient(cid);
+        } else if (client.rpc_eof_received) {
+          MaybeFinishRpcClient(cid);
+        }
+      } else if (client.close_after_flush) {
+        CloseClient(cid);
+      }
     }
   }
 
@@ -1078,50 +1197,114 @@ struct DaemonServer::Impl {
     }
   }
 
-  void OnClientEvent(std::uint64_t cid, std::uint32_t events) {
+  void OnRpcClientReadEof(std::uint64_t cid) {
+    const auto weak = lifetime.Weak();
     const auto it = clients.find(cid);
     if (it == clients.end()) return;
-    ClientConn* client = it->second.get();
+    ClientConn& client = *it->second;
+    if (client.rpc_eof_received) return;
+
+    std::string_view pending = client.framer.PendingInboundView();
+    if (!pending.empty() && pending.back() == '\r') pending.remove_suffix(1);
+    if (!pending.empty()) {
+      const std::string trailing{pending};
+      client.framer.ClearInbound();
+      if (client.rpc_host) {
+        client.rpc_host->HandleLine(trailing);
+        if (!weak.Alive()) return;
+      }
+    }
+
+    const auto it2 = clients.find(cid);
+    if (it2 == clients.end()) return;
+    it2->second->rpc_eof_received = true;
+    UpdateClientInterest(*it2->second);
+    if (it2->second->rpc_host) {
+      it2->second->rpc_host->RequestShutdown();
+      if (!weak.Alive()) return;
+    }
+    MaybeFinishRpcClient(cid);
+  }
+
+  void DispatchClientLine(std::uint64_t cid, std::string_view line) {
+    const auto lit = clients.find(cid);
+    if (lit == clients.end()) return;
+    if (lit->second->rpc_passthrough) {
+      if (lit->second->rpc_host) {
+        lit->second->rpc_host->HandleLine(line);
+      }
+      return;
+    }
+    HandleRequestLine(cid, line);
+  }
+
+  void ReadClientSocket(std::uint64_t cid) {
+    const auto weak = lifetime.Weak();
+    std::array<char, daemon_detail::kSocketReadChunkBytes> buf{};
+    for (;;) {
+      const auto cur = clients.find(cid);
+      if (cur == clients.end() || !cur->second->fd.Valid() ||
+          cur->second->rpc_eof_received) {
+        return;
+      }
+      const ssize_t n = ::read(cur->second->fd.Get(), buf.data(), buf.size());
+      if (n > 0) {
+        std::vector<std::string> lines;
+        const auto feed = cur->second->framer.Feed(
+            std::string_view{buf.data(), static_cast<std::size_t>(n)},
+            [&lines](std::string_view line) { lines.emplace_back(line); });
+        if (!feed.has_value()) {
+          SendLine(cid,
+                   daemon_detail::MakeErrorResponse(std::nullopt, "parse",
+                                                    feed.error().message),
+                   /*close_after=*/true);
+          return;
+        }
+        for (const std::string& line : lines) {
+          DispatchClientLine(cid, line);
+          if (!weak.Alive() || !clients.contains(cid)) return;
+        }
+        continue;
+      }
+      if (n == 0) {
+        if (cur->second->rpc_passthrough) {
+          OnRpcClientReadEof(cid);
+        } else {
+          CloseClient(cid);
+        }
+        return;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+      CloseClient(cid);
+      return;
+    }
+  }
+
+  void OnClientEvent(std::uint64_t cid, std::uint32_t events) {
+    const auto weak = lifetime.Weak();
+    if (!clients.contains(cid)) return;
 
     if ((events & EPOLLOUT) != 0U) {
       FlushClient(cid);
-      if (!clients.contains(cid)) return;
+      if (!weak.Alive() || !clients.contains(cid)) return;
     }
     if ((events & EPOLLIN) != 0U) {
-      std::array<char, daemon_detail::kSocketReadChunkBytes> buf{};
-      for (;;) {
-        const ssize_t n = ::read(client->fd.Get(), buf.data(), buf.size());
-        if (n > 0) {
-          std::vector<std::string> lines;
-          const auto feed = client->framer.Feed(
-              std::string_view{buf.data(), static_cast<std::size_t>(n)},
-              [&lines](std::string_view line) { lines.emplace_back(line); });
-          if (!feed.has_value()) {
-            SendLine(cid,
-                     daemon_detail::MakeErrorResponse(std::nullopt, "parse",
-                                                      feed.error().message),
-                     /*close_after=*/true);
-            return;
-          }
-          for (const std::string& line : lines) {
-            if (!clients.contains(cid)) return;
-            HandleRequestLine(cid, line);
-          }
-          if (!clients.contains(cid)) return;
-          continue;
-        }
-        if (n == 0) {
-          CloseClient(cid);
-          return;
-        }
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        CloseClient(cid);
-        return;
-      }
+      ReadClientSocket(cid);
+      if (!weak.Alive() || !clients.contains(cid)) return;
     }
-    if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0U) {
+    const auto it_tail = clients.find(cid);
+    if (it_tail == clients.end()) return;
+    if ((events & (EPOLLERR | EPOLLHUP)) != 0U) {
       CloseClient(cid);
+      return;
+    }
+    if ((events & EPOLLRDHUP) != 0U) {
+      if (it_tail->second->rpc_passthrough) {
+        OnRpcClientReadEof(cid);
+      } else {
+        CloseClient(cid);
+      }
     }
   }
 
@@ -1174,6 +1357,11 @@ struct DaemonServer::Impl {
     }
     if (req.offline.has_value()) {
       opts.offline = opts.offline || *req.offline;
+    }
+    if (req.background_tasks.has_value()) {
+      opts.background_tasks_enabled = *req.background_tasks;
+    } else if (req.type == "daemon_attach_rpc") {
+      opts.background_tasks_enabled = true;
     }
     if (req.has_runtime_flags) {
       opts.tools.tools = req.tools;
@@ -1579,8 +1767,17 @@ struct DaemonServer::Impl {
       return;
     }
     const auto weak = lifetime.Weak();
-    if (it->second->active_run.has_value()) {
-      (void)it->second->channel->Submit(
+    if (it->second->attached_client_id.has_value() &&
+        !it->second->active_run.has_value()) {
+      // Attached RPC client holds a reference to this SessionChannel; close it
+      // before erasing the session to guarantee RAII safety.
+      const std::uint64_t attached_cid = *it->second->attached_client_id;
+      CloseClient(attached_cid);
+      if (!weak.Alive()) return;
+    }
+    if (const auto it_run = sessions.find(req.key);
+        it_run != sessions.end() && it_run->second->active_run.has_value()) {
+      (void)it_run->second->channel->Submit(
           pike::session::SessionCommand{pike::session::InterruptRun{}});
       if (!weak.Alive()) return;
     }
@@ -1710,6 +1907,109 @@ struct DaemonServer::Impl {
     }
   }
 
+  void HandleDaemonAttachRpc(std::uint64_t cid,
+                             const daemon_detail::DaemonRequestWire& req) {
+    const auto client_it = clients.find(cid);
+    if (client_it == clients.end()) return;
+    const bool ephemeral = req.key.empty();
+    const std::string key =
+        ephemeral ? ("__ephemeral_" + std::to_string(++next_ephemeral_id))
+                  : req.key;
+    bool reused = false;
+    auto sess = OpenOrReuseSession(key, req, reused);
+    if (!sess.has_value()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_attach_rpc", sess.error().Format(),
+                        "startup"));
+      return;
+    }
+    if (reused) {
+      if (const auto v = ValidateAndApplyReuse(**sess, req); !v.has_value()) {
+        SendLine(cid, daemon_detail::MakeErrorResponse(
+                          req.id, "daemon_attach_rpc", v.error().Format()));
+        return;
+      }
+    } else if ((*sess)->active_run.has_value() ||
+               (*sess)->attached_client_id.has_value() ||
+               (*sess)->channel->Snapshot().status ==
+                   pike::session::SessionStatus::kRunning) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_attach_rpc",
+                        "session '" + key +
+                            "' is busy (already attached to another client)"));
+      return;
+    }
+
+    std::vector<std::string> warnings;
+    if (!reused) {
+      warnings = daemon_detail::CollectStartupWarnings(*(*sess)->channel);
+    }
+
+    // Upgrade the client framer to unbounded RPC limits (matching local
+    // ReactorLineWriter so large `get_messages` responses never truncate or
+    // drop under backpressure) while preserving any pipelined buffered bytes.
+    ClientConn& client = *client_it->second;
+    const std::string leftover_in{client.framer.PendingInboundView()};
+    const std::string leftover_out{client.framer.PendingWriteView()};
+    client.framer = pike::PipeFramer{pike::PipeFramerLimits{
+        .max_inbound_line_bytes = std::numeric_limits<std::size_t>::max(),
+        .max_outbound_bytes = std::numeric_limits<std::size_t>::max(),
+        .skip_empty_lines = true,
+    }};
+    if (!leftover_in.empty()) {
+      (void)client.framer.Feed(leftover_in, [](std::string_view) {});
+    }
+    if (!leftover_out.empty()) {
+      std::string_view rem = leftover_out;
+      while (!rem.empty()) {
+        const std::size_t nl = rem.find('\n');
+        if (nl == std::string_view::npos) {
+          (void)client.framer.EnqueueLine(rem);
+          break;
+        }
+        (void)client.framer.EnqueueLine(rem.substr(0, nl));
+        rem.remove_prefix(nl + 1U);
+      }
+    }
+
+    (*sess)->attached_client_id = cid;
+    client.rpc_passthrough = true;
+    client.rpc_ephemeral_session = ephemeral;
+    client.rpc_session_key = key;
+
+    const auto& snap = (*sess)->channel->Snapshot();
+    const std::string ack = daemon_detail::MakeOkResponse(
+        req.id, "daemon_attach_rpc", [&](pike::json::Writer& w) {
+          w.Field("key", key);
+          w.Field("session_id", snap.session_id);
+          w.Field("cwd", snap.cwd);
+          w.Field("model", snap.model);
+          w.Field("reused", reused);
+          if (!warnings.empty()) {
+            w.StrArrayField("warnings", warnings);
+          }
+        });
+    const auto weak = lifetime.Weak();
+    SendLine(cid, ack);
+    if (!weak.Alive()) return;
+    const auto post_it = clients.find(cid);
+    const auto post_sess = sessions.find(key);
+    if (post_it == clients.end() || post_sess == sessions.end()) return;
+
+    post_it->second->rpc_host = std::make_unique<RpcSessionHost>(
+        *post_sess->second->channel, [weak, cid](std::string_view out_line) {
+          if (Impl* self = weak.Get(); self != nullptr) {
+            self->SendRpcLine(cid, out_line);
+          }
+        });
+    post_it->second->rpc_host->SetOnIdle([weak, cid]() {
+      if (Impl* self = weak.Get(); self != nullptr) {
+        self->MaybeFinishRpcClient(cid);
+      }
+    });
+    post_it->second->rpc_host->Start();
+  }
+
   void HandleRequestLine(std::uint64_t cid, std::string_view line) {
     ++requests_handled;
     daemon_detail::DaemonRequestWire req;
@@ -1804,6 +2104,11 @@ struct DaemonServer::Impl {
 
     if (req.type == "daemon_run") {
       HandleDaemonRun(cid, req);
+      return;
+    }
+
+    if (req.type == "daemon_attach_rpc") {
+      HandleDaemonAttachRpc(cid, req);
       return;
     }
 
@@ -2345,6 +2650,559 @@ class PrintDaemonStreamClient {
   std::optional<pike::Error> io_err_{};
 };
 
+constexpr std::size_t kBridgeHighWaterBytes = std::size_t{256} * 1024U;
+constexpr std::size_t kBridgeLowWaterBytes = std::size_t{64} * 1024U;
+
+class ByteQueue {
+ public:
+  void Append(std::string_view data) {
+    if (data.empty()) return;
+    if (offset_ > 0U && offset_ == buf_.size()) {
+      buf_.clear();
+      offset_ = 0U;
+    }
+    buf_.append(data);
+  }
+
+  [[nodiscard]] std::size_t PendingBytes() const noexcept {
+    return buf_.size() - offset_;
+  }
+
+  [[nodiscard]] bool Empty() const noexcept { return PendingBytes() == 0U; }
+
+  [[nodiscard]] std::string_view View() const noexcept {
+    return std::string_view{buf_}.substr(offset_);
+  }
+
+  void Consume(std::size_t bytes) noexcept {
+    const std::size_t avail = PendingBytes();
+    offset_ += bytes < avail ? bytes : avail;
+    if (offset_ >= buf_.size()) {
+      buf_.clear();
+      offset_ = 0U;
+      return;
+    }
+    if (offset_ >= 4096U && offset_ * 2U >= buf_.size()) {
+      buf_.erase(0U, offset_);
+      offset_ = 0U;
+    }
+  }
+
+  void Clear() noexcept {
+    buf_.clear();
+    offset_ = 0U;
+  }
+
+  [[nodiscard]] pike::Result<bool> FlushToFd(int fd) {
+    while (!Empty()) {
+      const std::string_view v = View();
+      const ssize_t n = ::write(fd, v.data(), v.size());
+      if (n > 0) {
+        Consume(static_cast<std::size_t>(n));
+        continue;
+      }
+      if (n == 0) return false;
+      const int err = errno;
+      if (err == EINTR) continue;
+      if (err == EAGAIN || err == EWOULDBLOCK) return false;
+      return pike::Fail(pike::ErrorCode::kIoError, std::strerror(err))
+          .WithSysOrHttpCode(err);
+    }
+    return true;
+  }
+
+ private:
+  std::string buf_{};
+  std::size_t offset_{0U};
+};
+
+class RpcDaemonBridgeClient {
+ public:
+  RpcDaemonBridgeClient(pike::EventLoop& l, pike::UniqueFd sock_fd)
+      : loop_(l), fd_(std::move(sock_fd)) {}
+
+  int Run(std::string_view attach_req_json) {
+    ScopedSignalFd sig_guard{loop_};
+    if (const auto sig_st = sig_guard.Install([this](int signo) {
+          caught_signal_ = signo;
+          AbortAll();
+          if (active_op_ != 0U) loop_.Complete(active_op_);
+        });
+        !sig_st.has_value()) {
+      detail::EmitErr("Error: " + sig_st.error().message);
+      return 1;
+    }
+
+    const std::optional<int> handshake_err = PerformHandshake(attach_req_json);
+    if (handshake_err.has_value()) {
+      sig_guard.Close();
+      return *handshake_err;
+    }
+    if (caught_signal_ != 0) {
+      sig_guard.Close();
+      return 128 + caught_signal_;
+    }
+
+    const int rc = RunBridgeLoop();
+    AbortAll();
+    sig_guard.Close();
+    return rc;
+  }
+
+ private:
+  bool ReadHandshakeChunk(std::string& ack_buf,
+                          std::optional<std::string>& ack_line,
+                          std::optional<pike::Error>& err) {
+    std::array<char, kSocketReadChunkBytes> chunk{};
+    for (;;) {
+      const ssize_t n = ::read(fd_.Get(), chunk.data(), chunk.size());
+      if (n > 0) {
+        ack_buf.append(chunk.data(), static_cast<std::size_t>(n));
+        const std::size_t nl = ack_buf.find('\n');
+        if (nl == std::string::npos) continue;
+        std::string line = ack_buf.substr(0, nl);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (nl + 1U < ack_buf.size()) {
+          to_stdout_.Append(std::string_view{ack_buf}.substr(nl + 1U));
+        }
+        ack_line = std::move(line);
+        return true;
+      }
+      if (n == 0) {
+        err =
+            pike::MakeError(pike::ErrorCode::kIoError,
+                            "pike daemon closed connection during RPC attach");
+        return true;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
+      err = pike::MakeError(pike::ErrorCode::kIoError,
+                            std::string{"read() from daemon socket failed: "} +
+                                std::strerror(errno));
+      return true;
+    }
+  }
+
+  static std::optional<int> InterpretAttachAck(std::string_view ack_line) {
+    const auto doc = pike::json::ParseDoc(ack_line);
+    if (!doc.has_value() || !doc->Root().IsObject()) {
+      detail::EmitErr("Error: invalid JSON response from pike daemon");
+      return 1;
+    }
+    const auto root = doc->Root();
+    if (!root.GetBool("success").value_or(false)) {
+      detail::EmitErr(std::string{
+          root.GetString("error").value_or("daemon RPC attach failed")});
+      return root.GetString("error_phase") == "startup" ? 2 : 1;
+    }
+    const auto warns = root.Find("data").Find("warnings");
+    if (warns.IsArray()) {
+      for (auto it = warns.ArrayIter(); it.Next();) {
+        if (const auto s = it.Value().AsString();
+            s.has_value() && !s->empty()) {
+          detail::EmitErr(pike::StrCat({"Warning: ", *s}));
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::optional<int> PerformHandshake(std::string_view attach_req_json) {
+    to_sock_.Append(attach_req_json);
+    to_sock_.Append("\n");
+
+    const pike::OpId op = loop_.CreateOp();
+    active_op_ = op;
+    std::string ack_buf;
+    std::optional<std::string> ack_line;
+    std::optional<pike::Error> err;
+    bool write_armed = true;
+
+    auto flush = [&]() {
+      if (to_sock_.Empty() || !fd_.Valid()) return;
+      const auto res = to_sock_.FlushToFd(fd_.Get());
+      if (!res.has_value()) {
+        if (!err.has_value()) err = res.error();
+        loop_.Complete(op);
+        return;
+      }
+      if (to_sock_.Empty() && write_armed) {
+        write_armed = false;
+        (void)loop_.ModifyFd(fd_.Get(), EPOLLIN | EPOLLRDHUP);
+      }
+    };
+
+    const auto reg = loop_.RegisterFd(
+        fd_.Get(), EPOLLIN | EPOLLOUT | EPOLLRDHUP, [&](std::uint32_t events) {
+          if (ack_line.has_value() || err.has_value() || caught_signal_ != 0) {
+            return;
+          }
+          if ((events & EPOLLOUT) != 0U) {
+            flush();
+            if (err.has_value()) return;
+          }
+          if ((events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) != 0U) {
+            if (ReadHandshakeChunk(ack_buf, ack_line, err)) {
+              loop_.Complete(op);
+              return;
+            }
+          }
+          if ((events & EPOLLERR) != 0U && !ack_line.has_value()) {
+            err = pike::MakeError(pike::ErrorCode::kIoError,
+                                  "daemon socket error during RPC attach");
+            loop_.Complete(op);
+          }
+        });
+    if (!reg.has_value()) {
+      detail::EmitErr("Error: " + reg.error().message);
+      return 1;
+    }
+
+    flush();
+    if (!ack_line.has_value() && !err.has_value() && caught_signal_ == 0) {
+      const auto wait =
+          loop_.RunUntil(op, pike::EventLoop::Now() + std::chrono::seconds{30});
+      if (!wait.has_value() && !ack_line.has_value() && !err.has_value() &&
+          caught_signal_ == 0) {
+        err = pike::MakeError(pike::ErrorCode::kTimeout,
+                              "timed out waiting for pike daemon RPC attach");
+      }
+    }
+    if (fd_.Valid()) (void)loop_.RemoveFd(fd_.Get());
+    active_op_ = 0U;
+
+    if (caught_signal_ != 0) return 128 + caught_signal_;
+    if (err.has_value()) {
+      detail::EmitErr(pike::FormatError(*err));
+      return 1;
+    }
+    if (!ack_line.has_value()) {
+      detail::EmitErr("Error: pike daemon returned no RPC attach response");
+      return 1;
+    }
+    return InterpretAttachAck(*ack_line);
+  }
+
+  int RunBridgeLoop() {
+    if (const auto nb = EnableNonBlockingStdout(STDOUT_FILENO);
+        !nb.has_value()) {
+      detail::EmitErr("Error: failed to initialize stdout: " +
+                      nb.error().message);
+      return 1;
+    }
+
+    struct stat st{};
+    if (::fstat(STDIN_FILENO, &st) != 0) {
+      detail::EmitErr(std::string{"Error: fstat(stdin) failed: "} +
+                      std::strerror(errno));
+      return 1;
+    }
+
+    done_op_ = loop_.CreateOp();
+    active_op_ = done_op_;
+
+    if (!S_ISREG(st.st_mode)) {
+      if (const auto nb = EnableNonBlockingFd(STDIN_FILENO, "stdin");
+          !nb.has_value()) {
+        detail::EmitErr("Error: " + nb.error().message);
+        return 1;
+      }
+      const auto reg_in =
+          loop_.RegisterFd(STDIN_FILENO, EPOLLIN | EPOLLHUP | EPOLLERR,
+                           [this](std::uint32_t) { OnStdinReady(); });
+      if (reg_in.has_value()) {
+        stdin_registered_ = true;
+      } else if (reg_in.error().sys_or_http_code != EPERM) {
+        detail::EmitErr("Error: failed to watch stdin: " +
+                        reg_in.error().message);
+        return 1;
+      }
+    }
+
+    if (!stdin_registered_) {
+      if (auto all = detail::ReadAllFromFd(STDIN_FILENO, "stdin")) {
+        to_sock_.Append(*all);
+        stdin_eof_ = true;
+      } else {
+        detail::EmitErr("Error: " + all.error().message);
+        return 1;
+      }
+    }
+
+    sock_mask_ = DesiredSocketMask();
+    const auto reg_sock = loop_.RegisterFd(
+        fd_.Get(), sock_mask_,
+        [this](std::uint32_t events) { OnSocketEvent(events); });
+    if (!reg_sock.has_value()) {
+      detail::EmitErr("Error: " + reg_sock.error().message);
+      return 1;
+    }
+    sock_registered_ = true;
+
+    FlushSocketOut();
+    if (!IsDone()) FlushStdout();
+    if (!IsDone()) MaybeComplete();
+
+    if (!IsDone()) {
+      const pike::Status wait = loop_.RunUntil(
+          done_op_, pike::EventLoop::Now() + std::chrono::hours{24});
+      if (!wait.has_value() && !IsDone()) {
+        detail::EmitErr(pike::FormatError(wait.error()));
+        io_failed_ = true;
+      }
+    }
+    active_op_ = 0U;
+
+    if (caught_signal_ != 0) return 128 + caught_signal_;
+    return io_failed_ ? 1 : 0;
+  }
+
+  [[nodiscard]] bool IsDone() const noexcept {
+    return caught_signal_ != 0 || io_failed_ ||
+           (sock_read_eof_ && to_stdout_.Empty());
+  }
+
+  void MaybeComplete() {
+    if (IsDone() && done_op_ != 0U) {
+      loop_.Complete(done_op_);
+    }
+  }
+
+  [[nodiscard]] std::uint32_t DesiredSocketMask() const noexcept {
+    std::uint32_t mask = 0U;
+    if (!sock_read_eof_ && !sock_read_paused_) {
+      mask |= EPOLLIN | EPOLLRDHUP;
+    }
+    if (!sock_half_closed_ && !to_sock_.Empty()) {
+      mask |= EPOLLOUT;
+    }
+    return mask;
+  }
+
+  void UpdateSocketInterest() {
+    if (!sock_registered_ || !fd_.Valid()) return;
+    const std::uint32_t want = DesiredSocketMask();
+    if (want == sock_mask_) return;
+    sock_mask_ = want;
+    (void)loop_.ModifyFd(fd_.Get(), want);
+  }
+
+  void DisarmStdin() noexcept {
+    if (stdin_registered_) {
+      (void)loop_.RemoveFd(STDIN_FILENO);
+      stdin_registered_ = false;
+    }
+    stdin_paused_ = false;
+  }
+
+  void DisarmStdout() noexcept {
+    if (stdout_watch_armed_) {
+      (void)loop_.RemoveFd(STDOUT_FILENO);
+      stdout_watch_armed_ = false;
+    }
+  }
+
+  void CloseSocket() noexcept {
+    if (sock_registered_ && fd_.Valid()) {
+      (void)loop_.RemoveFd(fd_.Get());
+      sock_registered_ = false;
+    }
+    fd_.Close();
+  }
+
+  void AbortAll() noexcept {
+    DisarmStdin();
+    DisarmStdout();
+    CloseSocket();
+  }
+
+  void FailIo(std::string_view msg) {
+    if (!io_failed_) {
+      io_failed_ = true;
+      detail::EmitErr(msg);
+    }
+    to_sock_.Clear();
+    to_stdout_.Clear();
+    AbortAll();
+    MaybeComplete();
+  }
+
+  void OnStdinReady() {
+    if (IsDone() || stdin_eof_ || sock_half_closed_) return;
+    std::array<char, kSocketReadChunkBytes> buf{};
+    for (;;) {
+      if (to_sock_.PendingBytes() >= kBridgeHighWaterBytes) {
+        if (stdin_registered_) {
+          (void)loop_.RemoveFd(STDIN_FILENO);
+          stdin_registered_ = false;
+          stdin_paused_ = true;
+        }
+        return;
+      }
+      const ssize_t n = ::read(STDIN_FILENO, buf.data(), buf.size());
+      if (n > 0) {
+        to_sock_.Append(
+            std::string_view{buf.data(), static_cast<std::size_t>(n)});
+        FlushSocketOut();
+        if (IsDone() || sock_half_closed_) return;
+        continue;
+      }
+      if (n == 0) {
+        stdin_eof_ = true;
+        DisarmStdin();
+        FlushSocketOut();
+        return;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+      FailIo(std::string{"Error: failed to read stdin: "} +
+             std::strerror(errno));
+      return;
+    }
+  }
+
+  void FlushSocketOut() {
+    if (IsDone() || sock_half_closed_ || !fd_.Valid()) return;
+    if (!to_sock_.Empty()) {
+      const auto res = to_sock_.FlushToFd(fd_.Get());
+      if (!res.has_value()) {
+        const std::int64_t err = res.error().sys_or_http_code;
+        if (err == EPIPE || err == ECONNRESET) {
+          // Peer closed read side; stop sending and drain any remaining
+          // daemon responses from the socket receive buffer.
+          sock_half_closed_ = true;
+          to_sock_.Clear();
+          DisarmStdin();
+          UpdateSocketInterest();
+          return;
+        }
+        FailIo("Error: failed to write daemon socket: " + res.error().message);
+        return;
+      }
+    }
+    if (stdin_paused_ && !stdin_eof_ && !sock_read_eof_ &&
+        to_sock_.PendingBytes() < kBridgeLowWaterBytes) {
+      const auto reg =
+          loop_.RegisterFd(STDIN_FILENO, EPOLLIN | EPOLLHUP | EPOLLERR,
+                           [this](std::uint32_t) { OnStdinReady(); });
+      if (!reg.has_value()) {
+        FailIo("Error: failed to resume stdin watch: " + reg.error().message);
+        return;
+      }
+      stdin_paused_ = false;
+      stdin_registered_ = true;
+    }
+    if (stdin_eof_ && to_sock_.Empty() && !sock_half_closed_ && fd_.Valid()) {
+      (void)::shutdown(fd_.Get(), SHUT_WR);
+      sock_half_closed_ = true;
+    }
+    UpdateSocketInterest();
+  }
+
+  void ReadFromSocket() {
+    if (IsDone() || sock_read_eof_ || !fd_.Valid()) return;
+    std::array<char, kSocketReadChunkBytes> buf{};
+    for (;;) {
+      if (to_stdout_.PendingBytes() >= kBridgeHighWaterBytes) {
+        sock_read_paused_ = true;
+        UpdateSocketInterest();
+        return;
+      }
+      const ssize_t n = ::read(fd_.Get(), buf.data(), buf.size());
+      if (n > 0) {
+        to_stdout_.Append(
+            std::string_view{buf.data(), static_cast<std::size_t>(n)});
+        FlushStdout();
+        if (IsDone()) return;
+        continue;
+      }
+      if (n == 0) {
+        sock_read_eof_ = true;
+        DisarmStdin();
+        CloseSocket();
+        MaybeComplete();
+        return;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+      FailIo(std::string{"Error: read() from daemon socket failed: "} +
+             std::strerror(errno));
+      return;
+    }
+  }
+
+  void FlushStdout() {
+    if (IsDone()) return;
+    if (!to_stdout_.Empty()) {
+      const auto res = to_stdout_.FlushToFd(STDOUT_FILENO);
+      if (!res.has_value()) {
+        FailIo("Error: failed to write stdout: " + res.error().message);
+        return;
+      }
+      if (*res) {
+        DisarmStdout();
+      } else if (!stdout_watch_armed_) {
+        const auto reg = loop_.RegisterFd(
+            STDOUT_FILENO, EPOLLOUT | EPOLLERR | EPOLLHUP,
+            [this](std::uint32_t ev) {
+              if ((ev & EPOLLERR) != 0U) {
+                FailIo("Error: failed to write stdout: stream error");
+                return;
+              }
+              FlushStdout();
+            });
+        if (!reg.has_value()) {
+          FailIo("Error: failed to watch stdout: " + reg.error().message);
+          return;
+        }
+        stdout_watch_armed_ = true;
+      }
+    }
+    if (sock_read_paused_ && !sock_read_eof_ && fd_.Valid() &&
+        to_stdout_.PendingBytes() < kBridgeLowWaterBytes) {
+      sock_read_paused_ = false;
+      UpdateSocketInterest();
+      ReadFromSocket();
+      if (IsDone()) return;
+    }
+    MaybeComplete();
+  }
+
+  void OnSocketEvent(std::uint32_t events) {
+    if (IsDone()) return;
+    if ((events & EPOLLOUT) != 0U) {
+      FlushSocketOut();
+      if (IsDone()) return;
+    }
+    if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U &&
+        !sock_read_paused_ && !sock_read_eof_ && fd_.Valid()) {
+      ReadFromSocket();
+      if (IsDone()) return;
+    }
+    if ((events & EPOLLERR) != 0U && !IsDone()) {
+      FailIo("Error: daemon socket error");
+    }
+  }
+
+  pike::EventLoop& loop_;
+  pike::UniqueFd fd_{};
+  pike::OpId active_op_{0U};
+  pike::OpId done_op_{0U};
+  ByteQueue to_sock_{};
+  ByteQueue to_stdout_{};
+  std::uint32_t sock_mask_{0U};
+  bool stdin_registered_{false};
+  bool stdin_paused_{false};
+  bool stdin_eof_{false};
+  bool stdout_watch_armed_{false};
+  bool sock_registered_{false};
+  bool sock_half_closed_{false};
+  bool sock_read_eof_{false};
+  bool sock_read_paused_{false};
+  bool io_failed_{false};
+  int caught_signal_{0};
+};
+
 }  // namespace daemon_detail
 
 std::optional<int> TryRunPrintViaDaemon(const PrintOptions& options,
@@ -2358,7 +3216,8 @@ std::optional<int> TryRunPrintViaDaemon(const PrintOptions& options,
     detail::EmitErr(pike::StrCat({"Error: ", msg}));
     return 2;
   };
-  if (const auto bypass = daemon_detail::FindDaemonBypassReason(options)) {
+  if (const auto bypass =
+          daemon_detail::FindDaemonBypassReason(options.runtime)) {
     return fallback_or_fail(
         pike::StrCat({"daemon routing cannot be used with ", *bypass,
                       " (use --no-daemon or --daemon=auto)"}));
@@ -2379,6 +3238,41 @@ std::optional<int> TryRunPrintViaDaemon(const PrintOptions& options,
       daemon_detail::BuildDaemonPrintRunRequest(options, route.session_key);
   daemon_detail::PrintDaemonStreamClient client{
       loop, std::move(*fd_res), options.output_mode == PrintOutputMode::kJson};
+  return client.Run(req_json);
+}
+
+std::optional<int> TryRunRpcViaDaemon(const RpcOptions& options,
+                                      const DaemonRouteOptions& route) {
+  if (route.mode == DaemonRoutingMode::kOff) {
+    return std::nullopt;
+  }
+  const bool require = route.mode == DaemonRoutingMode::kRequire;
+  auto fallback_or_fail = [&](std::string_view msg) -> std::optional<int> {
+    if (!require) return std::nullopt;
+    detail::EmitErr(pike::StrCat({"Error: ", msg}));
+    return 2;
+  };
+  if (const auto bypass =
+          daemon_detail::FindDaemonBypassReason(options.runtime)) {
+    return fallback_or_fail(
+        pike::StrCat({"daemon routing cannot be used with ", *bypass,
+                      " (use --no-daemon or --daemon=auto)"}));
+  }
+
+  const std::string socket_path = route.socket_path.empty()
+                                      ? ResolveDefaultDaemonSocketPath()
+                                      : route.socket_path;
+  (void)::signal(SIGPIPE, SIG_IGN);
+  pike::EventLoop loop;
+  auto fd_res = daemon_detail::ConnectAndVerifyDaemonProfile(
+      loop, socket_path, options.runtime.resources.config_dir);
+  if (!fd_res.has_value()) {
+    return fallback_or_fail(fd_res.error().message);
+  }
+
+  const std::string req_json =
+      daemon_detail::BuildDaemonAttachRpcRequest(options, route.session_key);
+  daemon_detail::RpcDaemonBridgeClient client{loop, std::move(*fd_res)};
   return client.Run(req_json);
 }
 

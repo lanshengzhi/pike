@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/cli/PrintMode.hpp"
+#include "pike/cli/RpcMode.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
@@ -86,6 +87,14 @@ class DaemonServer {
 // in-process.
 [[nodiscard]] std::optional<int> TryRunPrintViaDaemon(
     const PrintOptions& options, const DaemonRouteOptions& route);
+
+// Attempts to route a `--mode rpc` invocation through an already-running
+// Resident Daemon via `daemon_attach_rpc` according to `route.mode` and
+// ADR-0001 bypass rules. Returns an exit code when the daemon handled the
+// session (or when `kRequire` failed fast), or `std::nullopt` when execution
+// should fall back in-process.
+[[nodiscard]] std::optional<int> TryRunRpcViaDaemon(
+    const RpcOptions& options, const DaemonRouteOptions& route);
 
 [[nodiscard]] std::string FormatDaemonHelp();
 
