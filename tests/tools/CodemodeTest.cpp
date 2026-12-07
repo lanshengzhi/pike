@@ -90,13 +90,20 @@ void WaitPidThen(EventLoop& loop, const std::string& pf,
 
 TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
   SUBCASE("schema, selection filters, and invalid argument rejection") {
-    ToolHarness h;
-    CHECK(h.pipeline.HasTool("codemode"));
-    for (std::string_view t : {"codemode", "read", "bash", "edit", "write"}) {
+    using S = std::vector<std::string>;
+    ToolHarness def;
+    CHECK(def.pipeline.HasTool("codemode"));
+    CHECK_FALSE(def.HasActive("codemode"));
+    CHECK_FALSE(FindToolSchema(def.pipeline, "codemode").has_value());
+    for (std::string_view t :
+         {"read", "bash", "edit", "write", "grep", "find"}) {
       CAPTURE(t);
-      CHECK(h.HasActive(t));
+      CHECK(def.HasActive(t));
     }
     CHECK_FALSE(BuiltinToolPromptSnippet("codemode").empty());
+
+    ToolHarness h{{.selection = {.cli_tools = S{"+codemode"}}}};
+    CHECK(h.HasActive("codemode"));
     const auto sc = FindToolSchema(h.pipeline, "codemode");
     REQUIRE(sc.has_value());
     CHECK_FALSE(sc->description.empty());
@@ -117,15 +124,23 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     REQUIRE(req[0].AsString() != nullptr);
     CHECK(*req[0].AsString() == "code");
 
-    using S = std::vector<std::string>;
+    ToolHarness cfg_opt_in{
+        {.selection = {.settings_default_tools = S{"+codemode"}}}};
+    CHECK(cfg_opt_in.HasActive("codemode"));
+    CHECK(FindToolSchema(cfg_opt_in.pipeline, "codemode").has_value());
+
     for (const auto& [lbl, sel] :
          std::vector<std::pair<const char*, ToolSelectionOptions>>{
-             {"exclude_tools", {.exclude_tools = {"codemode"}}},
+             {"exclude_tools",
+              {.exclude_tools = {"codemode"},
+               .settings_default_tools = S{"+codemode"}}},
              {"no_builtin_tools", {.no_builtin_tools = true}},
              {"no_builtin+star",
               {.no_builtin_tools = true, .cli_tools = S{"*"}}},
              {"no_tools", {.no_tools = true}},
-             {"cli_minus", {.cli_tools = S{"-codemode"}}},
+             {"cli_minus",
+              {.cli_tools = S{"-codemode"},
+               .settings_default_tools = S{"+codemode"}}},
              {"settings_default",
               {.settings_default_tools = S{"read", "bash"}}}}) {
       CAPTURE(lbl);
