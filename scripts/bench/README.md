@@ -18,13 +18,19 @@ From the repository root:
 python3 scripts/bench/run_bench.py --suite offline -- --no-build
 
 # PTY: cold start, 200/400 tok/s ANSI+CPU, resize PSS swing, keystroke bytes.
-python3 scripts/bench/run_bench.py --suite tui --compare scripts/bench/baselines/v9.json
+python3 scripts/bench/run_bench.py --suite tui --compare scripts/bench/baselines/v12.json
 
-# Real JSONL cold-load and peak PSS. IDs real_20mb/real_46mb/real_139mb match v9.json.
-python3 scripts/bench/run_bench.py --suite jsonl --compare scripts/bench/baselines/v9.json -- \
+# Real JSONL cold-load and peak PSS. IDs real_20mb/real_46mb/real_139mb match v12.json.
+python3 scripts/bench/run_bench.py --suite jsonl --compare scripts/bench/baselines/v12.json -- \
   --sample real_20mb=/path/to/20mb.jsonl \
   --sample real_46mb=/path/to/46mb.jsonl \
   --sample real_139mb=/path/to/139mb.jsonl
+
+# Offline cold vs --daemon warm-start latency and PSS (-p, --mode json, --mode rpc).
+python3 scripts/bench/run_bench.py --suite daemon --compare scripts/bench/baselines/v12.json
+
+# Offline native grep/find tool execution latency on a deterministic generated fixture.
+python3 scripts/bench/run_bench.py --suite search --compare scripts/bench/baselines/v12.json
 
 # Core offline scenarios: process startup, 10/20-way RPC concurrency, abort cleanup.
 python3 scripts/bench/run_bench.py --suite core
@@ -33,7 +39,7 @@ python3 scripts/bench/run_bench.py --suite core
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode
 ```
 
-`--suite all` runs `offline,tui,jsonl,core,tools` serially. For `all`, provide JSONL inputs through `PIKE_BENCH_JSONL_MANIFEST`; that JSON file is a list of `{ "id": "real_20mb", "src": "/path/to/file.jsonl" }` objects. Do not commit manifests containing private paths.
+`--suite all` runs `offline,tui,jsonl,daemon,search,core,tools` serially. For `all`, provide JSONL inputs through `PIKE_BENCH_JSONL_MANIFEST`; that JSON file is a list of `{ "id": "real_20mb", "src": "/path/to/file.jsonl" }` objects. Do not commit manifests containing private paths.
 
 Each harness also supports direct execution and `--help`, for example:
 
@@ -48,4 +54,4 @@ Core `s1`-`s3` and tools `t1`/`c1` are agent/LLM comparisons rather than hermeti
 
 `--compare` recursively compares shared numeric leaves in the selected suite output. Baseline metrics are lower-is-better. A result more than `--threshold-pct` (default 10%) and `--threshold-abs` above its baseline prints `REGRESSION` and exits 1; no shared metrics exits 2. Harness failures propagate their own nonzero status.
 
-`baselines/v9.json` contains only Pike aggregate medians from the pre-suite v9 TUI and real-JSONL summaries. `baselines/v10.json` is the first baseline produced by these checked-in harnesses; prefer it for CI because the earlier harness differed in HOME isolation and provider setup. Both contain aggregate medians only: no session content, individual runs, sample basenames, or local paths. Timing and PSS measurements remain host/kernel/load sensitive; use a controlled idle host and choose a suitable CI threshold.
+`baselines/v9.json` contains only Pike aggregate medians from the pre-suite v9 TUI and real-JSONL summaries. `baselines/v10.json` is the first baseline produced by these checked-in harnesses; `baselines/v11.json` updated TUI and JSONL medians; `baselines/v12.json` adds the offline cold-vs-`--daemon` warm-start (`daemon`) and native `grep`/`find` (`search`) suites alongside refreshed Phase 3 `tui` and `jsonl` medians. All baselines contain aggregate medians only: no session content, individual runs, sample basenames, or local paths. Timing and PSS measurements remain host/kernel/load sensitive; use a controlled idle host and choose a suitable CI threshold.

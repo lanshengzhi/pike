@@ -18,7 +18,7 @@ try:
 except ImportError:  # Direct execution: python3 scripts/bench/run_bench.py
     from common import REPO_ROOT, default_pi_bin, default_pike_bin
 
-SUITES = ("offline", "tui", "jsonl", "core", "tools", "all")
+SUITES = ("offline", "tui", "jsonl", "daemon", "search", "core", "tools", "all")
 
 
 @dataclass(frozen=True)
@@ -99,6 +99,7 @@ def suite_command(suite: str, args: argparse.Namespace, output_dir: Path) -> tup
                    "--json-out", str(summary_path)]
     else:
         script = {"tui": "bench_tui.py", "jsonl": "bench_jsonl.py",
+                  "daemon": "bench_daemon.py", "search": "bench_search.py",
                   "core": "bench_core.py", "tools": "bench_tools.py"}[suite]
         command = [sys.executable, str(REPO_ROOT / "scripts" / "bench" / script), *common]
         if suite in ("core", "tools"):

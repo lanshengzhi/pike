@@ -1,0 +1,181 @@
+{
+  "schema_version": 3,
+  "tui": {
+    "u1_cold_start": {
+      "pike": {
+        "median": {
+          "cold_start_ms": 6.06
+        }
+      }
+    },
+    "u2_streaming": {
+      "200_tok_s": {
+        "pike": {
+          "median": {
+            "total_ansi_bytes": 96101.0,
+            "self_cpu_ms": 245.0
+          }
+        }
+      },
+      "400_tok_s": {
+        "pike": {
+          "median": {
+            "total_ansi_bytes": 72474.0,
+            "self_cpu_ms": 175.0
+          }
+        }
+      }
+    },
+    "u3_resize_storm": {
+      "pike": {
+        "median": {
+          "history_load_ms": 9.75,
+          "self_cpu_ms": 20.0,
+          "pss_swing_mib": 0.23
+        }
+      }
+    },
+    "u4_keystroke_echo": {
+      "pike": {
+        "median": {
+          "avg_bytes_per_key": 40.7,
+          "echo_p50_ms": 0.26
+        }
+      }
+    }
+  },
+  "jsonl": {
+    "samples": {
+      "real_20mb": {
+        "profiles": {
+          "pike": {
+            "median": {
+              "cold_load_ready_ms": 21.09,
+              "peak_pss_mb": 39.71
+            }
+          }
+        }
+      },
+      "real_46mb": {
+        "profiles": {
+          "pike": {
+            "median": {
+              "cold_load_ready_ms": 33.23,
+              "peak_pss_mb": 10.14
+            }
+          }
+        }
+      },
+      "real_139mb": {
+        "profiles": {
+          "pike": {
+            "median": {
+              "cold_load_ready_ms": 30.84,
+              "peak_pss_mb": 8.76,
+              "load_cpu_ms": 20.0
+            }
+          }
+        }
+      }
+    }
+  },
+  "daemon": {
+    "modes": {
+      "print": {
+        "cold": {
+          "median": {
+            "end_to_end_ms": 7.75,
+            "peak_pss_mb": 6.12
+          }
+        },
+        "daemon_warm": {
+          "median": {
+            "end_to_end_ms": 5.04,
+            "client_peak_pss_mb": 2.15,
+            "daemon_pss_mb": 6.24
+          }
+        }
+      },
+      "json": {
+        "cold": {
+          "median": {
+            "first_event_ms": 5.9,
+            "end_to_end_ms": 7.23,
+            "peak_pss_mb": 6.15
+          }
+        },
+        "daemon_warm": {
+          "median": {
+            "first_event_ms": 4.09,
+            "end_to_end_ms": 5.07,
+            "client_peak_pss_mb": 2.12,
+            "daemon_pss_mb": 6.34
+          }
+        }
+      },
+      "rpc": {
+        "cold": {
+          "median": {
+            "ready_ms": 5.67,
+            "end_to_end_ms": 6.73,
+            "steady_pss_mb": 6.25
+          }
+        },
+        "daemon_warm": {
+          "median": {
+            "ready_ms": 4.12,
+            "end_to_end_ms": 5.09,
+            "client_pss_mb": 2.12,
+            "daemon_pss_mb": 5.88
+          }
+        }
+      }
+    }
+  },
+  "search": {
+    "cases": {
+      "grep_literal": {
+        "median": {
+          "tool_exec_ms": 3.68,
+          "turn_e2e_ms": 4.76
+        }
+      },
+      "grep_regex": {
+        "median": {
+          "tool_exec_ms": 8.32,
+          "turn_e2e_ms": 9.74
+        }
+      },
+      "grep_glob_filtered": {
+        "median": {
+          "tool_exec_ms": 2.16,
+          "turn_e2e_ms": 3.25
+        }
+      },
+      "grep_limit_100": {
+        "median": {
+          "tool_exec_ms": 0.89,
+          "turn_e2e_ms": 2.04
+        }
+      },
+      "find_ext": {
+        "median": {
+          "tool_exec_ms": 1.5,
+          "turn_e2e_ms": 2.61
+        }
+      },
+      "find_nested_glob": {
+        "median": {
+          "tool_exec_ms": 2.13,
+          "turn_e2e_ms": 3.21
+        }
+      },
+      "find_all": {
+        "median": {
+          "tool_exec_ms": 2.84,
+          "turn_e2e_ms": 4.63
+        }
+      }
+    }
+  }
+}
