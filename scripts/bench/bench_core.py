@@ -1509,6 +1509,57 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def seed_offline_agent_configs(tmp_root: Path) -> None:
+    """Seed isolated agent directories with an offline loopback provider for m0/x1/x2."""
+    os.environ.setdefault("BENCH_API_KEY", "bench-dummy")
+    pike_cfg = {
+        "default_model": f"{PROVIDER}/{MODEL}",
+        "providers": {
+            PROVIDER: {
+                "protocol": "openai_chat_completions",
+                "base_url": "http://127.0.0.1:1/v1",
+                "api_key_env": "BENCH_API_KEY",
+                "models": [
+                    {
+                        "id": MODEL,
+                        "name": MODEL,
+                        "context_window": 128000,
+                        "max_output_tokens": 16384,
+                        "input_modalities": ["text"],
+                        "reasoning_levels": ["low", "medium", "high"],
+                    }
+                ],
+            }
+        },
+    }
+    (tmp_root / "pike-agent" / "config.json").write_text(
+        json.dumps(pike_cfg, indent=2), encoding="utf-8"
+    )
+    pi_models = {
+        "providers": {
+            PROVIDER: {
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "api": "openai-completions",
+                "apiKey": "BENCH_API_KEY",
+                "models": [
+                    {
+                        "id": MODEL,
+                        "name": MODEL,
+                        "reasoning": True,
+                        "input": ["text"],
+                        "contextWindow": 128000,
+                        "maxTokens": 16384,
+                    }
+                ],
+            }
+        }
+    }
+    for name in ("pi-clean-agent", "pi-default-agent"):
+        (tmp_root / name / "models.json").write_text(
+            json.dumps(pi_models, indent=2), encoding="utf-8"
+        )
+
+
 def main(argv=None) -> None:
     global TMP_ROOT, WORKTREE_PREFIX
     args = parse_args(argv)
@@ -1518,6 +1569,8 @@ def main(argv=None) -> None:
     for name in ("pike-agent", "pi-clean-agent", "pi-default-agent"):
         (TMP_ROOT / name).mkdir(exist_ok=True)
     isolate_home(TMP_ROOT)
+    if args.scenario in ("offline", "m0", "x1", "x2"):
+        seed_offline_agent_configs(TMP_ROOT)
     WORKTREE_PREFIX = str(TMP_ROOT / "worktree")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     try:
