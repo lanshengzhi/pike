@@ -67,6 +67,8 @@ struct ToolPipeline::Impl {
   [[nodiscard]] bool IsExcludedByCliTools(
       std::string_view name, bool enforce_positive_allowlist) const;
   [[nodiscard]] bool IsActiveTool(std::string_view name) const;
+  [[nodiscard]] bool IsCodemodeActive() const;
+  [[nodiscard]] bool IsCodemodeOnlyActive() const;
   void SetActiveTools(std::vector<std::string> names);
   void SyncPromotedTools(std::span<const std::string> names);
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ActivateTools(
@@ -77,6 +79,8 @@ struct ToolPipeline::Impl {
 
   // Codemode bridging (ToolPipelineCodemode.cpp)
   [[nodiscard]] std::string BuildCodemodeToolDescription() const;
+  [[nodiscard]] std::string DecorateDescriptionForCodemode(
+      std::string_view raw_name, std::string_view base_description) const;
   [[nodiscard]] codemode::NestedCallHost BuildCodemodeHost(
       std::string parent_call_id, BashSessionEnv bash_env,
       std::map<std::string, std::string> initial_store = {});

@@ -99,17 +99,129 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
          {"read", "bash", "edit", "write", "grep", "find"}) {
       CAPTURE(t);
       CHECK(def.HasActive(t));
+      const auto s = FindToolSchema(def.pipeline, t);
+      REQUIRE(s.has_value());
+      CheckLacks(s->description, "Codemode:");
     }
     CHECK_FALSE(BuiltinToolPromptSnippet("codemode").empty());
 
-    ToolHarness h{{.selection = {.cli_tools = S{"+codemode"}}}};
+    // Inactive codemode with mode = kOnly leaves direct tools untouched.
+    ToolHarness inactive_only{{.codemode = {.mode = CodemodeMode::kOnly}}};
+    CHECK_FALSE(inactive_only.HasActive("codemode"));
+    CHECK(FindToolSchema(inactive_only.pipeline, "read").has_value());
+    CHECK(FindToolSchema(inactive_only.pipeline, "bash").has_value());
+    CheckLacks(FindToolSchema(inactive_only.pipeline, "read")->description,
+               "Codemode:");
+
+    ToolHarness h{{.bash = {.background_tasks_enabled = true},
+                   .selection = {.cli_tools = S{"+codemode"}}}};
+    h.Register(MakeStaticDynamicTool(
+        "acme.widget-inspect", "ok", ToolExposure::kDirect, true, std::nullopt,
+        "Inspect widget status.", R"({"type":"object"})",
+        R"({"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer"}},"required":["id"]})"));
+    h.Register(MakeStaticDynamicTool("plain_direct", "ok",
+                                     ToolExposure::kDirect, true, std::nullopt,
+                                     "Plain direct tool."));
+    h.Register(MakeStaticDynamicTool("model_only_ctrl", "ok",
+                                     ToolExposure::kModelOnly, true,
+                                     std::nullopt, "Model-only control tool."));
+    const std::string mo_name = "model_only_ctrl";
+    (void)h.pipeline.ActivateTools(std::span<const std::string>{&mo_name, 1U});
     CHECK(h.HasActive("codemode"));
     const auto sc = FindToolSchema(h.pipeline, "codemode");
     REQUIRE(sc.has_value());
     CHECK_FALSE(sc->description.empty());
-    CheckContainsAll(sc->description,
-                     {"structured: true", "lines", "entries", "next_offset",
-                      "truncated", "N\xE2\x86\x92"});
+    CheckLacks(sc->description, "Codemode:");
+    // Mode = "on": callable direct tools carry concise Codemode: call hints.
+    const auto rd_on = FindToolSchema(h.pipeline, "read");
+    REQUIRE(rd_on.has_value());
+    CheckContainsAll(
+        rd_on->description,
+        {"Codemode: `tools.read(args)` resolves to", "structured: true",
+         "lines", "entries", "next_offset", "truncated"});
+    const auto bs_on = FindToolSchema(h.pipeline, "bash");
+    REQUIRE(bs_on.has_value());
+    CheckContainsAll(
+        bs_on->description,
+        {"Codemode: `tools.bash(args)` resolves to", "output", "exit_code",
+         "execution_stop", "truncated", "spill_path?", "wall_time_ms"});
+    for (std::string_view t : {"edit", "write", "grep", "find"}) {
+      CAPTURE(t);
+      const auto s = FindToolSchema(h.pipeline, t);
+      REQUIRE(s.has_value());
+      CheckHas(s->description, "Codemode: `tools." + std::string{t} +
+                                   "(args)` resolves to a string.");
+    }
+    const auto acme_on = FindToolSchema(h.pipeline, "acme.widget-inspect");
+    REQUIRE(acme_on.has_value());
+    CheckContainsAll(acme_on->description,
+                     {"Codemode: `tools.acme_widget_inspect(args)` resolves to",
+                      "id", "count?"});
+    const auto plain_on = FindToolSchema(h.pipeline, "plain_direct");
+    REQUIRE(plain_on.has_value());
+    CheckHas(plain_on->description,
+             "Codemode: `tools.plain_direct(args)` resolves to a string.");
+    // Model-only tools (bash_stop, model_only_ctrl) never receive Codemode:
+    // hints and cannot be called from scripts.
+    const auto bstop_on = FindToolSchema(h.pipeline, "bash_stop");
+    REQUIRE(bstop_on.has_value());
+    CheckLacks(bstop_on->description, "Codemode:");
+    const auto mo_on = FindToolSchema(h.pipeline, "model_only_ctrl");
+    REQUIRE(mo_on.has_value());
+    CheckLacks(mo_on->description, "Codemode:");
+    const auto bstop_res = h.CodeJson(R"JS(
+      let blocked = false;
+      try { await tools.bash_stop({ id: "bg_1" }); } catch (e) { blocked = /Unknown tool|model-only/i.test(String(e)); }
+      let descRejected = false;
+      try { await describeTool("bash_stop"); } catch (_) { descRejected = true; }
+      return { blocked, descRejected, inAll: ALL_TOOLS.some(t => t.name === "bash_stop") };
+    )JS");
+    CHECK(bstop_res.GetBool("blocked") == true);
+    CHECK(bstop_res.GetBool("descRejected") == true);
+    CHECK(bstop_res.GetBool("inAll") == false);
+
+    // Mode = "only": callable direct tools omitted from top-level ToolSchemas,
+    // listed inside codemode's description, while model-only tools stay
+    // declared directly and scripts can still invoke hidden direct tools.
+    ToolHarness only_h{{.bash = {.background_tasks_enabled = true},
+                        .codemode = {.mode = CodemodeMode::kOnly},
+                        .selection = {.implicit_activate_codemode = true}}};
+    only_h.Register(MakeStaticDynamicTool(
+        "direct_dyn_only", "dyn-reply", ToolExposure::kDirect, true,
+        std::nullopt, "Direct dynamic tool."));
+    only_h.Register(
+        MakeStaticDynamicTool("model_only_ctrl", "ok", ToolExposure::kModelOnly,
+                              true, std::nullopt, "Model-only control tool."));
+    (void)only_h.pipeline.ActivateTools(
+        std::span<const std::string>{&mo_name, 1U});
+    CHECK(only_h.HasActive("codemode"));
+    const auto only_schemas = only_h.pipeline.ToolSchemas();
+    CHECK(FindToolSchema(only_h.pipeline, "codemode").has_value());
+    CHECK(FindToolSchema(only_h.pipeline, "bash_stop").has_value());
+    CHECK(FindToolSchema(only_h.pipeline, "model_only_ctrl").has_value());
+    CHECK(only_schemas.size() == 3U);
+    for (std::string_view hidden_direct :
+         {"read", "bash", "edit", "write", "grep", "find", "direct_dyn_only"}) {
+      CAPTURE(hidden_direct);
+      CHECK(only_h.HasActive(hidden_direct));
+      CHECK_FALSE(FindToolSchema(only_h.pipeline, hidden_direct).has_value());
+    }
+    const auto sc_only = FindToolSchema(only_h.pipeline, "codemode");
+    REQUIRE(sc_only.has_value());
+    CheckContainsAll(
+        sc_only->description,
+        {"read(", "bash(", "direct_dyn_only(", "structured: true", "lines",
+         "entries", "next_offset", "truncated", "N\xE2\x86\x92"});
+    CheckContainsNone(sc_only->description, {"bash_stop(", "model_only_ctrl("});
+    only_h.Write("mode_only.txt", "hello-only");
+    const auto only_run = only_h.CodeJson(R"JS(
+      const txt = await tools.read({ path: "mode_only.txt", structured: true });
+      const dyn = await tools.direct_dyn_only({});
+      return { line: txt.lines[0], dyn };
+    )JS");
+    CHECK(only_run.GetString("line") == "hello-only");
+    CHECK(only_run.GetString("dyn") == "dyn-reply");
+
     const auto p = ParseJson(sc->parameters_json);
     CHECK(p.GetString("type") == "object");
     CHECK(p.GetBool("additionalProperties") == false);
@@ -151,7 +263,17 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
               {.cli_tools = S{"-codemode"},
                .settings_default_tools = S{"+codemode"}}},
              {"settings_default",
-              {.settings_default_tools = S{"read", "bash"}}}}) {
+              {.settings_default_tools = S{"read", "bash"}}},
+             {"implicit_blocked_no_tools",
+              {.no_tools = true, .implicit_activate_codemode = true}},
+             {"implicit_blocked_no_builtin",
+              {.no_builtin_tools = true, .implicit_activate_codemode = true}},
+             {"implicit_blocked_exclude",
+              {.exclude_tools = {"codemode"},
+               .implicit_activate_codemode = true}},
+             {"implicit_blocked_cli_minus",
+              {.cli_tools = S{"-codemode"},
+               .implicit_activate_codemode = true}}}) {
       CAPTURE(lbl);
       ToolHarness fh{{.selection = sel}};
       CHECK_FALSE(fh.HasActive("codemode"));

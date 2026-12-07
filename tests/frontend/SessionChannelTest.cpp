@@ -547,3 +547,225 @@ TEST_CASE("SessionChannel: catalog discovery, 0644 fail-closed, ETag, reload") {
     s2.Reset();
   }
 }
+
+TEST_CASE(
+    "SessionChannel: codemode mode on/only, CLI precedence, and Genesis "
+    "freeze") {
+  auto find_tool = [](const std::vector<ai::ToolSchema>& tools,
+                      std::string_view name) -> const ai::ToolSchema* {
+    const auto it = std::ranges::find(tools, name, &ai::ToolSchema::name);
+    return it != tools.end() ? &*it : nullptr;
+  };
+  auto find_genesis = [](const session::ReadModelBase& snap)
+      -> const session::SessionGenesisRecord* {
+    const auto* e = FindRecord<session::SessionGenesisRecord>(
+        snap, [](const auto&) { return true; });
+    return (e && e->record)
+               ? &std::get<session::SessionGenesisRecord>(*e->record)
+               : nullptr;
+  };
+
+  SUBCASE(
+      "default opt-in, settings vs CLI precedence, and implicit activation") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws", agent = dir.Path() + "/agent";
+    CreateDirectories(ws);
+    CreateDirectories(agent);
+    const std::string mcp_path = agent + "/mcp.json";
+    REQUIRE(TryWriteFile(
+        mcp_path, MakeFakeProjectMcpJson("demo", "structured", "deferred")));
+    MockProviderEnvironment env{ws, agent, {.mcp_config = mcp_path}};
+
+    // 1. Default: codemode inactive, no Codemode: hints on direct tools.
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory()});
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "default"}).has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") == nullptr);
+      const auto* rd = find_tool(reqs[0].tools, "read");
+      REQUIRE(rd != nullptr);
+      CheckLacks(rd->description, "Codemode:");
+    }
+
+    // 2. Settings codemode.mode = "only" alone keeps codemode opt-in
+    // (inactive).
+    REQUIRE(
+        TryWriteFile(agent + "/config.json",
+                     R"({"codemode":{"mode":"only","inline_budget":250}})"));
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory()});
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "settings-only-inactive"})
+              .has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") == nullptr);
+      const auto* rd = find_tool(reqs[0].tools, "read");
+      REQUIRE(rd != nullptr);
+      CheckLacks(rd->description, "Codemode:");
+    }
+
+    // 3. Settings default_tools +codemode with codemode.mode = "only" and
+    // inline_budget applies mode = "only", preserves model-only bash_stop,
+    // omits deferred MCP from inline declarations.
+    REQUIRE(TryWriteFile(
+        agent + "/config.json",
+        R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":250}})"));
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
+                        .background_tasks_enabled = true});
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "settings-only-active"})
+              .has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      const auto* cm = find_tool(reqs[0].tools, "codemode");
+      REQUIRE(cm != nullptr);
+      CheckHas(cm->description, "more direct tool(s) omitted");
+      CheckLacks(cm->description, "mcp__demo__structured_ok");
+      CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "tool_search") != nullptr);
+      for (std::string_view hidden : {"read", "bash", "edit", "write", "grep",
+                                      "find", "mcp__demo__structured_ok"}) {
+        CAPTURE(hidden);
+        CHECK(find_tool(reqs[0].tools, hidden) == nullptr);
+      }
+    }
+
+    // 4. CLI --codemode-mode on overrides settings codemode.mode = "only".
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
+                        .tools = {.codemode_mode = "on"},
+                        .background_tasks_enabled = true});
+      REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "cli-overrides-on"})
+                  .has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
+      const auto* rd = find_tool(reqs[0].tools, "read");
+      const auto* bs = find_tool(reqs[0].tools, "bash");
+      const auto* bstop = find_tool(reqs[0].tools, "bash_stop");
+      REQUIRE(rd != nullptr);
+      REQUIRE(bs != nullptr);
+      REQUIRE(bstop != nullptr);
+      CheckHas(rd->description, "Codemode: `tools.read(args)` resolves to");
+      CheckHas(bs->description, "Codemode: `tools.bash(args)` resolves to");
+      CheckLacks(bstop->description, "Codemode:");
+    }
+
+    // 5. CLI --codemode-mode only implicitly activates codemode without
+    // --tools +codemode, unless disabled by --no-tools, --no-builtin-tools,
+    // or --exclude-tools.
+    REQUIRE(TryWriteFile(agent + "/config.json", "{}"));
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
+                        .tools = {.codemode_mode = "only"},
+                        .background_tasks_enabled = true});
+      REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "implicit-only"})
+                  .has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      const auto* cm = find_tool(reqs[0].tools, "codemode");
+      REQUIRE(cm != nullptr);
+      CheckContainsAll(cm->description, {"read(", "bash("});
+      CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "read") == nullptr);
+      CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
+    }
+    for (const auto& [lbl, flags] :
+         std::vector<std::pair<const char*, SessionChannel::ToolFlags>>{
+             {"no_tools", {.codemode_mode = "only", .no_tools = true}},
+             {"no_builtin_tools",
+              {.codemode_mode = "only", .no_builtin_tools = true}},
+             {"exclude_tools",
+              {.exclude_tools = {"codemode"}, .codemode_mode = "only"}}}) {
+      CAPTURE(lbl);
+      auto ch =
+          OpenCh({.session = SessionOpenSpec::InMemory(), .tools = flags});
+      CHECK_FALSE(ContainsName(ch->ActiveToolNames(), "codemode"));
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "blocked"}).has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") == nullptr);
+    }
+  }
+
+  SUBCASE("Session Genesis freezes codemode.mode across mid-session /reload") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws", agent = dir.Path() + "/agent";
+    CreateDirectories(ws);
+    CreateDirectories(agent);
+    MockProviderEnvironment env{ws, agent};
+
+    // Start in mode = "on", mutate config.json to mode = "only", reload.
+    REQUIRE(TryWriteFile(
+        agent + "/config.json",
+        R"({"default_tools":["+codemode"],"codemode":{"mode":"on","inline_budget":3000}})"));
+    {
+      auto ch = OpenCh(
+          {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "turn 1"}).has_value());
+      const auto* g1_ptr = find_genesis(ch->Snapshot());
+      REQUIRE(g1_ptr != nullptr);
+      const session::SessionGenesisRecord g1 = *g1_ptr;
+      const auto reqs1 = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs1.size() == 1U);
+      const ai::InferenceRequest req0 = reqs1[0];
+      CHECK(find_tool(req0.tools, "read") != nullptr);
+      CHECK(find_tool(req0.tools, "codemode") != nullptr);
+
+      REQUIRE(TryWriteFile(
+          agent + "/config.json",
+          R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":0}})"));
+      REQUIRE(ch->Submit(session::ReloadResources{}).has_value());
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "turn 2"}).has_value());
+      const auto reqs2 = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs2.size() == 2U);
+      CHECK(GenesisIds(ch->Snapshot()).size() == 1U);
+      REQUIRE(find_genesis(ch->Snapshot()) != nullptr);
+      CHECK(*find_genesis(ch->Snapshot()) == g1);
+      CHECK(reqs2[1].system == req0.system);
+      CHECK(reqs2[1].tools == req0.tools);
+    }
+
+    // Start in mode = "only", mutate config.json to mode = "on", reload.
+    REQUIRE(TryWriteFile(
+        agent + "/config.json",
+        R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":1500}})"));
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
+                        .tools = {.no_mcp = true},
+                        .background_tasks_enabled = true});
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "turn 1"}).has_value());
+      const auto* g1_ptr = find_genesis(ch->Snapshot());
+      REQUIRE(g1_ptr != nullptr);
+      const session::SessionGenesisRecord g1 = *g1_ptr;
+      const auto reqs1 = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs1.size() == 1U);
+      const ai::InferenceRequest req0 = reqs1[0];
+      CHECK(find_tool(req0.tools, "read") == nullptr);
+      CHECK(find_tool(req0.tools, "codemode") != nullptr);
+      CHECK(find_tool(req0.tools, "bash_stop") != nullptr);
+
+      REQUIRE(TryWriteFile(
+          agent + "/config.json",
+          R"({"default_tools":["+codemode"],"codemode":{"mode":"on","inline_budget":5000}})"));
+      REQUIRE(ch->Submit(session::ReloadResources{}).has_value());
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "turn 2"}).has_value());
+      const auto reqs2 = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs2.size() == 2U);
+      CHECK(GenesisIds(ch->Snapshot()).size() == 1U);
+      REQUIRE(find_genesis(ch->Snapshot()) != nullptr);
+      CHECK(*find_genesis(ch->Snapshot()) == g1);
+      CHECK(reqs2[1].system == req0.system);
+      CHECK(reqs2[1].tools == req0.tools);
+    }
+  }
+}

@@ -159,6 +159,10 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
       m("--exclude-tools", "-xt", "LIST",
         "Exclude tools from the active set (comma-separated)",
         t ? &t->exclude_tools : nullptr),
+      v("--codemode-mode", "", "MODE",
+        "Set codemode tool exposure mode: on (default) or only (implicitly "
+        "activates codemode)",
+        t ? &t->codemode_mode : nullptr),
       b("--no-builtin-tools", "-nbt",
         "Disable built-in tools while keeping MCP/dynamic tools",
         t ? &t->no_builtin_tools : nullptr),
@@ -303,6 +307,12 @@ Status ValidateOptions(RawCliOptions& o,
       *o.tui_mode_arg != "regular") {
     return BadArg(StrCat({"Error: Invalid --tui-mode \"", *o.tui_mode_arg,
                           "\". Valid values: fullscreen, regular"}));
+  }
+  if (o.tool_flags.codemode_mode && *o.tool_flags.codemode_mode != "on" &&
+      *o.tool_flags.codemode_mode != "only") {
+    return BadArg(
+        StrCat({"Error: Invalid --codemode-mode \"",
+                *o.tool_flags.codemode_mode, "\". Valid values: on, only"}));
   }
   if (o.thinking_arg) {
     thinking = pike::ai::ParseThinkingLevel(*o.thinking_arg);

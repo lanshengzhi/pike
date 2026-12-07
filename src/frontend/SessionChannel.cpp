@@ -245,10 +245,25 @@ struct SessionChannel::Impl {
     sel.exclude_tools = SplitCsvTokens(options.tools.exclude_tools);
     sel.settings_default_tools =
         initial_resources.settings.merged.default_tools;
+    const std::string_view effective_codemode_mode =
+        options.tools.codemode_mode.has_value()
+            ? std::string_view{*options.tools.codemode_mode}
+            : std::string_view{initial_resources.settings.merged.codemode.mode};
+    const pike::tools::CodemodeMode resolved_codemode_mode =
+        effective_codemode_mode == "only" ? pike::tools::CodemodeMode::kOnly
+                                          : pike::tools::CodemodeMode::kOn;
+    sel.implicit_activate_codemode = options.tools.codemode_mode.has_value() &&
+                                     *options.tools.codemode_mode == "only";
 
     return pike::tools::ToolPipeline::Config{
         .workspace_root = std::string{session_cwd},
         .bash = {.background_tasks_enabled = options.background_tasks_enabled},
+        .codemode =
+            {
+                .mode = resolved_codemode_mode,
+                .inline_budget =
+                    initial_resources.settings.merged.codemode.inline_budget,
+            },
         .artifacts_dir = artifacts_dir,
         .selection = std::move(sel),
         .offload_pool = offload_pool.get(),

@@ -244,3 +244,92 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   CHECK(ds[2].kind == "resources_reload");
   CHECK(ContainsName(ds[2].removed_tools, "mcp__srv_direct__echo"));
 }
+
+TEST_CASE(
+    "Script Execution cache stability: mode=only hides direct tools and keeps "
+    "Genesis stable") {
+  const std::string code =
+      "const f=await tools.read({path:'hello.txt',structured:true});"
+      "const hits=await searchTools('structured object',{namespace:'demo'});"
+      "const res=await tools.mcp__demo__structured_ok({});"
+      "return {line:f.lines[0],found:hits.map(h=>h.name),sum:res.sum};";
+  EventLoop loop{};
+  TempDir ws{}, cfg_dir{};
+  WriteFile(ws.Path() + "/hello.txt", "mode-only-content\n");
+  std::unique_ptr<OffloadPool> pool{*OffloadPool::CreateInline(loop)};
+  ToolPipeline pipeline(
+      loop, {.workspace_root = ws.Path(),
+             .bash = {.background_tasks_enabled = true},
+             .codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 3'000U},
+             .selection = {.implicit_activate_codemode = true},
+             .offload_pool = pool.get()});
+  ModelRuntime adapter = ModelRuntime::CreateMock(
+      {.turns = {ToolTurn({CodemodeCall("cm_only_1", code)}),
+                 TextTurn("mode-only done"),
+                 ToolTurn({MakeToolCall("ts_only_1", "tool_search",
+                                        R"({"query":"structured object"})")}),
+                 TextTurn("after search")}});
+  SessionMcpAttachment mcp(
+      loop, {.mode = SessionMcpMode::kExplicitOnly},
+      {MakeFakeStdioMcpServer("demo", "structured", ToolExposure::kDeferred)});
+  SessionCoordinator::Config sc{.model = "mock-model",
+                                .provider = "mock",
+                                .user_bash_working_directory = ws.Path(),
+                                .mcp_runtime = &mcp.Port(),
+                                .offload_pool = pool.get()};
+  sc.resources = config::ResourceLoaderOptions{.cwd = ws.Path(),
+                                               .config_dir = cfg_dir.Path(),
+                                               .project_trust_override = false};
+  auto coord = OpenInMemorySession(loop, adapter, pipeline, "cm-cache-only",
+                                   std::move(sc));
+  mcp.BindSession(*coord, pipeline, ws.Path());
+  REQUIRE(mcp.Start(false, true).has_value());
+  REQUIRE(WaitForMcpStartup(loop, mcp).has_value());
+
+  REQUIRE(PromptSync(loop, *coord, "run mode-only script").has_value());
+  REQUIRE(CountGenesis(coord->Snapshot()) == 1U);
+  const auto* g1 = FindGenesis(coord->Snapshot());
+  REQUIRE(g1 != nullptr);
+  const SessionGenesisRecord frozen = *g1;
+  CHECK(FindSchema(frozen.frozen_tools, "codemode") != nullptr);
+  CHECK(FindSchema(frozen.frozen_tools, "bash_stop") != nullptr);
+  CHECK(FindSchema(frozen.frozen_tools, "tool_search") != nullptr);
+  for (std::string_view hidden : {"read", "bash", "edit", "write", "grep",
+                                  "find", "mcp__demo__structured_ok"}) {
+    CAPTURE(hidden);
+    CHECK(FindSchema(frozen.frozen_tools, hidden) == nullptr);
+  }
+  const auto* fcm = FindSchema(frozen.frozen_tools, "codemode");
+  REQUIRE(fcm != nullptr);
+  CheckContainsAll(fcm->description, {"read(", "bash("});
+  CheckLacks(fcm->description, "mcp__demo__structured_ok");
+  CheckContainsAll(frozen.frozen_system_prompt,
+                   {"- codemode:", "- bash_stop:"});
+  CheckContainsNone(frozen.frozen_system_prompt, {"- read:", "- bash:"});
+
+  const auto* cm = FindToolRecord(coord->Snapshot(), "cm_only_1");
+  REQUIRE(cm != nullptr);
+  CHECK(cm->success);
+  CheckContainsAll(cm->content, {"mode-only-content",
+                                 "mcp__demo__structured_ok", "\"sum\": 7"});
+
+  const auto r1 = adapter.Inference().RecordedRequests();
+  REQUIRE(r1.size() == 2U);
+  const InferenceRequest req0 = r1[0], req1 = r1[1];
+  CHECK(req0.system == req1.system);
+  CHECK(req0.tools == req1.tools);
+
+  // Even after tool_search in mode = "only", deferred tools do not leak into
+  // top-level Tool Schemas and Session Genesis stays frozen.
+  REQUIRE(PromptSync(loop, *coord, "search in mode-only").has_value());
+  CHECK(CountGenesis(coord->Snapshot()) == 1U);
+  CHECK(*FindGenesis(coord->Snapshot()) == frozen);
+  const auto r2 = adapter.Inference().RecordedRequests();
+  REQUIRE(r2.size() == 4U);
+  CHECK(r2[2].system == req0.system);
+  CHECK(r2[2].tools == req0.tools);
+  CHECK(r2[3].system == req0.system);
+  CHECK(r2[3].tools == req0.tools);
+  CHECK(CollectDeltas(coord->Snapshot()).empty());
+  coord.reset();
+}
