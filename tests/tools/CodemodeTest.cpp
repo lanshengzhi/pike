@@ -1254,3 +1254,282 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     CheckHas(r4.content, "0");
   }
 }
+
+TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
+  SUBCASE("schema advertises store/load and globals are frozen") {
+    using S = std::vector<std::string>;
+    ToolHarness h{{.selection = {.cli_tools = S{"+codemode"}}}};
+    const auto sc = FindToolSchema(h.pipeline, "codemode");
+    REQUIRE(sc.has_value());
+    CheckContainsAll(
+        sc->description,
+        {"declare function store(key: string, value: unknown): void;",
+         "declare function load(key: string): unknown;"});
+
+    const auto r = h.Code(
+        "const storeDesc = Object.getOwnPropertyDescriptor(globalThis, "
+        "'store');"
+        "const loadDesc = Object.getOwnPropertyDescriptor(globalThis, 'load');"
+        "return {"
+        "  storeFrozen: Object.isFrozen(store) && !storeDesc.writable && "
+        "!storeDesc.configurable,"
+        "  loadFrozen: Object.isFrozen(load) && !loadDesc.writable && "
+        "!loadDesc.configurable,"
+        "  missing: load('absent') === undefined"
+        "};",
+        "cm_store_frozen");
+    REQUIRE(r.success);
+    const auto v = ParseJson(StripCodemodeHeader(r.content));
+    CHECK(v.GetBool("storeFrozen") == true);
+    CHECK(v.GetBool("loadFrozen") == true);
+    CHECK(v.GetBool("missing") == true);
+    CHECK(r.codemode_store_writes.empty());
+  }
+
+  SUBCASE(
+      "intra-script deep clone, initial_store, null vs undefined delete, "
+      "exit(), and warm worker isolation") {
+    ToolHarness h;
+    ToolBatchContext ctx{};
+    ctx.codemode_store = {
+        {"existing", R"({"count":1})"},
+        {"to_delete", R"("bye")"},
+        {"unchanged", R"(42)"},
+    };
+
+    const auto r1 = h.Call(
+        "codemode",
+        MakeCodeArgs(
+            "const e1 = load('existing');"
+            "e1.count = 999;"
+            "const e2 = load('existing');"
+            "store('existing', {count: e2.count + 1});"
+            "store('null_val', null);"
+            "store('to_delete', undefined);"
+            "store('temp', [1,2,3]);"
+            "const tempCopy = load('temp');"
+            "store('temp', undefined);"
+            "store('never_existed', undefined);"
+            "return {"
+            "  cloned: e2.count === 1,"
+            "  updated: load('existing').count === 2,"
+            "  nullValIsNull: load('null_val') === null,"
+            "  deletedIsUndef: load('to_delete') === undefined,"
+            "  tempWasSeen: Array.isArray(tempCopy) && tempCopy.length === 3,"
+            "  tempNowUndef: load('temp') === undefined,"
+            "  unchanged: load('unchanged')"
+            "};"),
+        "cm_store_ops", ctx);
+    CAPTURE(r1.content);
+    REQUIRE(r1.success);
+    const auto v1 = ParseJson(StripCodemodeHeader(r1.content));
+    CHECK(v1.GetBool("cloned") == true);
+    CHECK(v1.GetBool("updated") == true);
+    CHECK(v1.GetBool("nullValIsNull") == true);
+    CHECK(v1.GetBool("deletedIsUndef") == true);
+    CHECK(v1.GetBool("tempWasSeen") == true);
+    CHECK(v1.GetBool("tempNowUndef") == true);
+    CHECK(v1.GetInt64("unchanged") == 42);
+
+    // Only changed keys relative to initial_store appear in writes delta.
+    REQUIRE(r1.codemode_store_writes.size() == 3U);
+    CHECK(r1.codemode_store_writes.at("existing") ==
+          std::optional<std::string>{R"({"count":2})"});
+    CHECK(r1.codemode_store_writes.at("null_val") ==
+          std::optional<std::string>{"null"});
+    CHECK_FALSE(r1.codemode_store_writes.at("to_delete").has_value());
+
+    // Warm worker reuse without initial_store must NOT leak previous keys.
+    const auto r_iso = h.Code(
+        "return {existing: load('existing') === undefined, "
+        "nullVal: load('null_val') === undefined};",
+        "cm_store_iso");
+    REQUIRE(r_iso.success);
+    const auto v_iso = ParseJson(StripCodemodeHeader(r_iso.content));
+    CHECK(v_iso.GetBool("existing") == true);
+    CHECK(v_iso.GetBool("nullVal") == true);
+    CHECK(r_iso.codemode_store_writes.empty());
+
+    // Early exit() completes with ScriptStop::kCompleted and keeps writes.
+    const auto r_exit = h.Code(
+        "store('from_exit', {ok: true}); text('before-exit'); exit(); "
+        "store('after_exit', 1);",
+        "cm_store_exit");
+    REQUIRE(r_exit.success);
+    CheckHas(r_exit.content, "before-exit");
+    REQUIRE(r_exit.codemode_store_writes.size() == 1U);
+    CHECK(r_exit.codemode_store_writes.at("from_exit") ==
+          std::optional<std::string>{R"({"ok":true})"});
+  }
+
+  SUBCASE("sequential codemode calls in one batch share store writes") {
+    ToolHarness h;
+    ToolBatchContext ctx{};
+    ctx.codemode_store = {{"seed", "10"}};
+    const auto outs = h.Batch(
+        {
+            {.id = "cm_b1",
+             .name = "codemode",
+             .arguments = MakeCodeArgs(
+                 "store('step1', load('seed') + 5); store('seed', undefined); "
+                 "return 'one';")},
+            {.id = "cm_b2",
+             .name = "codemode",
+             .arguments =
+                 MakeCodeArgs("const s1 = load('step1');"
+                              "const seedGone = load('seed') === undefined;"
+                              "store('step2', s1 * 2);"
+                              "return {s1, seedGone, step2: load('step2')};")},
+        },
+        ctx);
+    REQUIRE(outs.size() == 2U);
+    REQUIRE(outs[0].success);
+    REQUIRE(outs[1].success);
+    REQUIRE(outs[0].codemode_store_writes.size() == 2U);
+    CHECK(outs[0].codemode_store_writes.at("step1") ==
+          std::optional<std::string>{"15"});
+    CHECK_FALSE(outs[0].codemode_store_writes.at("seed").has_value());
+
+    const auto v2 = ParseJson(StripCodemodeHeader(outs[1].content));
+    CHECK(v2.GetInt64("s1") == 15);
+    CHECK(v2.GetBool("seedGone") == true);
+    CHECK(v2.GetInt64("step2") == 30);
+    REQUIRE(outs[1].codemode_store_writes.size() == 1U);
+    CHECK(outs[1].codemode_store_writes.at("step2") ==
+          std::optional<std::string>{"30"});
+  }
+
+  SUBCASE(
+      "key validation, non-JSON rejection, and 256 KiB / 1 MiB UTF-8 caps") {
+    ToolHarness h;
+    const auto r = h.Code(
+        "function catchName(fn) {"
+        "  try { fn(); return 'ok'; }"
+        "  catch (e) { return e.name + ':' + e.message; }"
+        "}"
+        "store('keep', 'original');"
+        "const badEmptyKey = catchName(() => store('', 1));"
+        "const badNumKey = catchName(() => store(123, 1));"
+        "const badLoadKey = catchName(() => load(''));"
+        "const badFn = catchName(() => store('keep', () => {}));"
+        "const badSym = catchName(() => store('keep', Symbol('s')));"
+        "const badBigInt = catchName(() => store('keep', 1n));"
+        "const cyc = {}; cyc.self = cyc;"
+        "const badCyc = catchName(() => store('keep', cyc));"
+        // Exact 256 KiB serialized JSON: '"' + 262142 chars + '"' == 262144.
+        "const exact256k = 'a'.repeat(262142);"
+        "store('ok256', exact256k);"
+        "const over256k = catchName(() => store('ok256', 'a'.repeat(262143)));"
+        // Multibyte UTF-8: 90,000 euro signs = 90,000 UTF-16 chars < 262144,
+        // but 270,002 UTF-8 bytes > 262144.
+        "const overUtf8 = catchName(() => store('euro', "
+        "'\\u20ac'.repeat(90000)));"
+        // Fill near 1 MiB total (4 * 260000 = 1,040,000 + small keys <
+        // 1,048,576).
+        "store('ok256', undefined);"
+        "store('keep', undefined);"
+        "store('k1', 'b'.repeat(259996));"
+        "store('k2', 'b'.repeat(259996));"
+        "store('k3', 'b'.repeat(259996));"
+        "store('k4', 'b'.repeat(259996));"
+        // Over 1 MiB fails without mutating store.
+        "const overTotal = catchName(() => store('k5', 'c'.repeat(20000)));"
+        // Updating existing key in place within 1 MiB succeeds.
+        "store('k4', 'd'.repeat(259996));"
+        // Deleting a key frees budget immediately for a new key.
+        "store('k1', undefined);"
+        "store('k5', 'e'.repeat(100000));"
+        "return {"
+        "  badEmptyKey, badNumKey, badLoadKey, badFn, badSym, badBigInt, "
+        "badCyc,"
+        "  over256k, overUtf8, overTotal,"
+        "  k4Prefix: load('k4').slice(0, 3),"
+        "  k5Len: load('k5').length,"
+        "  k1Gone: load('k1') === undefined"
+        "};",
+        "cm_store_caps");
+    CAPTURE(r.content);
+    REQUIRE(r.success);
+    const auto v = ParseJson(StripCodemodeHeader(r.content));
+    CheckHas(*v.GetString("badEmptyKey"), "TypeError:");
+    CheckHas(*v.GetString("badNumKey"), "TypeError:");
+    CheckHas(*v.GetString("badLoadKey"), "TypeError:");
+    CheckHas(*v.GetString("badFn"), "TypeError:");
+    CheckHas(*v.GetString("badSym"), "TypeError:");
+    CheckHas(*v.GetString("badBigInt"), "TypeError:");
+    CheckHas(*v.GetString("badCyc"), "TypeError:");
+    CheckContainsAll(*v.GetString("over256k"), {"RangeError:", "256 KiB"});
+    CheckContainsAll(*v.GetString("overUtf8"), {"RangeError:", "256 KiB"});
+    CheckContainsAll(*v.GetString("overTotal"), {"RangeError:", "1 MiB"});
+    CHECK(v.GetString("k4Prefix") == "ddd");
+    CHECK(v.GetInt64("k5Len") == 100000);
+    CHECK(v.GetBool("k1Gone") == true);
+    CHECK(r.codemode_store_writes.contains("k5"));
+    CHECK_FALSE(r.codemode_store_writes.contains("k1"));
+  }
+
+  SUBCASE("non-completed ScriptStop paths discard all store writes") {
+    ToolHarness h{{.codemode = {
+                       .max_tool_calls = 1U,
+                       .memory_limit_bytes = std::uint64_t{4} * 1024U * 1024U,
+                   }}};
+    h.Register(MakeStaticDynamicTool("ping", "pong"));
+    h.Register(MakeDelayedTool(h.loop, "slow_tool", 10s, "late", true, true));
+
+    const auto r_err = h.Code(
+        "store('x', 1); throw new Error('boom-after-store');", "cm_s_err");
+    CheckStop(r_err, ErrorCode::kToolExecutionFailed, "script_error");
+    CHECK(r_err.codemode_store_writes.empty());
+
+    const auto r_to = h.Code("store('x', 1); while (true) {}", "cm_s_to", 120U);
+    CheckStop(r_to, ErrorCode::kTimeout, "timed_out");
+    CHECK(r_to.codemode_store_writes.empty());
+
+    const auto r_stall =
+        h.Code("store('x', 1); await new Promise(() => {});", "cm_s_stall");
+    CheckStop(r_stall, ErrorCode::kToolExecutionFailed, "stalled");
+    CHECK(r_stall.codemode_store_writes.empty());
+
+    const auto r_oom =
+        h.Code("store('x', 1); const b = new Uint8Array(16 * 1024 * 1024);",
+               "cm_s_oom");
+    CheckStop(r_oom, ErrorCode::kToolExecutionFailed, "memory_limit");
+    CHECK(r_oom.codemode_store_writes.empty());
+
+    const auto r_lim =
+        h.Code("store('x', 1); await tools.ping({}); await tools.ping({});",
+               "cm_s_lim");
+    CheckStop(r_lim, ErrorCode::kToolExecutionFailed, "call_limit_exceeded");
+    CHECK(r_lim.codemode_store_writes.empty());
+
+    // Abort mid-execution via batch cancellation.
+    std::vector<ToolProgressUpdate> upd;
+    h.pipeline.SetProgressObserver([&](const auto& u) { upd.push_back(u); });
+    std::vector<ToolOutcome> outs;
+    const auto dop = h.loop.CreateOp();
+    const std::vector<ToolCallRequest> calls{{
+        .id = "cm_s_abort",
+        .name = "codemode",
+        .arguments =
+            MakeCodeArgs("store('x', 1); await tools.slow_tool({k:1});"),
+    }};
+    const auto bop = h.pipeline.StartBatch(calls, [&](auto res) {
+      outs = std::move(res);
+      h.loop.Complete(dop);
+    });
+    const auto dl = EventLoop::Now() + 5s;
+    auto cw = std::make_shared<std::function<void()>>();
+    *cw = [&] {
+      if (!upd.empty() || EventLoop::Now() >= dl) {
+        (void)h.pipeline.Cancel(bop);
+        return;
+      }
+      (void)h.loop.ScheduleTimerAfter(5ms, *cw);
+    };
+    (void)h.loop.ScheduleTimerAfter(5ms, *cw);
+    REQUIRE(h.loop.RunUntil(dop, EventLoop::Now() + 5s).has_value());
+    REQUIRE(outs.size() == 1U);
+    CheckStop(outs[0], ErrorCode::kCancelled, "aborted");
+    CHECK(outs[0].codemode_store_writes.empty());
+  }
+}

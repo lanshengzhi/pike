@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,6 +32,8 @@ inline constexpr std::uint64_t kNestedBashMaxOutputBytes =
     std::uint64_t{1024} * 1024U;
 inline constexpr std::size_t kMaxIpcFrameBytes =
     std::size_t{32} * 1024U * 1024U;
+inline constexpr std::size_t kMaxStoreValueBytes = std::size_t{256} * 1024U;
+inline constexpr std::size_t kMaxStoreTotalBytes = std::size_t{1024} * 1024U;
 
 [[nodiscard]] constexpr std::uint64_t OrDefault(
     std::uint64_t value, std::uint64_t fallback) noexcept {
@@ -134,6 +137,7 @@ struct HostStartScriptWire {
   std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
   bool persistent{false};
   std::vector<CallableToolEntryWire> callable_tools{};
+  std::map<std::string, std::string> initial_store{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -149,6 +153,7 @@ struct HostStartScriptWire {
         Field("max_tool_calls", &T::max_tool_calls),
         Field("persistent", &T::persistent),
         Field("callable_tools", &T::callable_tools),
+        Field("initial_store", &T::initial_store, {.omit_empty = true}),
     };
   }
 };
@@ -249,6 +254,7 @@ struct WorkerCompleteWire {
   std::optional<std::string> error_message{};
   std::optional<std::string> error_stack{};
   bool output_truncated_in_worker{false};
+  std::map<std::string, std::optional<std::string>> store_writes{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -261,6 +267,7 @@ struct WorkerCompleteWire {
         Field("error_message", &T::error_message),
         Field("error_stack", &T::error_stack),
         Field("output_truncated_in_worker", &T::output_truncated_in_worker),
+        Field("store_writes", &T::store_writes, {.omit_empty = true}),
     };
   }
 };

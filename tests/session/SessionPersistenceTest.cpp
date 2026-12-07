@@ -309,7 +309,13 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
         {"r11", cmp},
         {"r12", LabelRecord{"r3", "checkpoint"}},
         {"r13", SessionInfoRecord{"full-roundtrip"}},
-        {"r14", custom},
+        {"r14", CodemodeStoreRecord{.writes =
+                                        {
+                                            {"cursor", R"({"page":2})"},
+                                            {"explicit_null", "null"},
+                                            {"deleted_key", std::nullopt},
+                                        }}},
+        {"r15", custom},
     };
     std::string body =
         EncodeSessionHeaderJson("sess-all", "2026-01-01T00:00:00.000Z",
@@ -560,10 +566,20 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     push("tl0", ThinkingLevelChangeRecord{"low"});
     push("si0", SessionInfoRecord{"initial-title"});
     push("lbl0", LabelRecord{"g0", "genesis-mark"});
+    push("cs0", CodemodeStoreRecord{
+                    .writes = {{"pre_key", R"("from-before-compaction")"},
+                               {"deleted_pre", "123"}}});
+    push("cs1", CodemodeStoreRecord{.writes = {{"deleted_pre", std::nullopt},
+                                               {"null_pre", "null"}}});
+    body += EncodeSessionEntryJson(
+                "cs_off", "off_delta", "2026-01-01T00:00:00.800Z",
+                CodemodeStoreRecord{.writes = {{"pre_key", R"("wrong-branch")"},
+                                               {"off_only", "true"}}}) +
+            "\n";
 
     const std::string payload(16384U, 'x');
     std::string first_kept_id;
-    std::size_t total_records = 6U;
+    std::size_t total_records = 9U;
     for (int i = 0; i < 72; ++i) {
       const std::string uid = "u" + std::to_string(i);
       const std::string aid = "a" + std::to_string(i);
@@ -643,6 +659,31 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
         lazy_snap, [](const auto&) { return true; });
     REQUIRE(gen_rec != nullptr);
     CHECK(gen_rec->id == "g0");
+
+    // Pre-compaction CodemodeStoreRecords on the active branch must survive
+    // lazy load (off-lineage CodemodeStoreRecord must remain excluded).
+    const auto* cs0_rec = FindRecord<CodemodeStoreRecord>(
+        lazy_snap,
+        [](const auto& cs) { return cs.writes.contains("pre_key"); });
+    REQUIRE(cs0_rec != nullptr);
+    CHECK(cs0_rec->id == "cs0");
+    CHECK(
+        std::get<CodemodeStoreRecord>(*cs0_rec->record).writes.at("pre_key") ==
+        std::optional<std::string>{R"("from-before-compaction")"});
+    const auto* cs1_rec = FindRecord<CodemodeStoreRecord>(
+        lazy_snap,
+        [](const auto& cs) { return cs.writes.contains("null_pre"); });
+    REQUIRE(cs1_rec != nullptr);
+    CHECK(cs1_rec->id == "cs1");
+    CHECK(
+        std::get<CodemodeStoreRecord>(*cs1_rec->record).writes.at("null_pre") ==
+        std::optional<std::string>{"null"});
+    CHECK_FALSE(std::get<CodemodeStoreRecord>(*cs1_rec->record)
+                    .writes.at("deleted_pre")
+                    .has_value());
+    CHECK(FindRecord<CodemodeStoreRecord>(lazy_snap, [](const auto& cs) {
+            return cs.writes.contains("off_only");
+          }) == nullptr);
 
     const auto* last_asst = FindRecord<AssistantTurnRecord>(
         lazy_snap, [](const auto& a) { return a.text == "final answer"; });

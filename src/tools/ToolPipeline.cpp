@@ -252,7 +252,8 @@ template <typename ImplT>
 pike::Task<ToolOutcome> ExecuteSingleCall(
     pike::WeakHandle<ImplT> owner, const detail::ValidatedCall& call,
     const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
-    pike::CancelToken token) {
+    pike::CancelToken token,
+    const std::map<std::string, std::string>* codemode_store = nullptr) {
   const ToolCallRequest req = call.request;
   auto* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) co_return CancelledOutcome(req);
@@ -261,10 +262,10 @@ pike::Task<ToolOutcome> ExecuteSingleCall(
   }
   if (!owner.Alive()) co_return CancelledOutcome(req);
   ToolOutcome outcome =
-      token.IsCancelled()
-          ? CancelledOutcome(req)
-          : co_await ImplT::RunToolBody(owner, call, bash_env,
-                                        std::move(read_options), token);
+      token.IsCancelled() ? CancelledOutcome(req)
+                          : co_await ImplT::RunToolBody(owner, call, bash_env,
+                                                        std::move(read_options),
+                                                        token, codemode_store);
   if (auto* cur = owner.Get(); cur != nullptr && cur->config.observer) {
     cur->config.observer(req, ToolPipeline::ExecutionPhase::kFinished);
   }
@@ -559,7 +560,8 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
     const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
-    pike::CancelToken token) {
+    pike::CancelToken token,
+    const std::map<std::string, std::string>* codemode_store) {
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
     co_return CancelledOutcome(call.request);
@@ -632,11 +634,16 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     case detail::ToolKind::kCodemode:
       co_return co_await AwaitOwnedAsyncTool(
           std::move(owner), call.request,
-          [&call, parent_id = call.request.id, bash_env](
-              Impl& cur, SingleToolCallback done) -> pike::AsyncOp {
+          [&call, parent_id = call.request.id, bash_env,
+           initial_store = codemode_store != nullptr
+                               ? *codemode_store
+                               : std::map<std::string, std::string>{}](
+              Impl& cur, SingleToolCallback done) mutable -> pike::AsyncOp {
             return cur.codemode_executor.StartScript(
                 call.request, std::get<detail::CodemodeArgs>(call.args),
-                bash_env.session_id, cur.BuildCodemodeHost(parent_id, bash_env),
+                bash_env.session_id,
+                cur.BuildCodemodeHost(parent_id, bash_env,
+                                      std::move(initial_store)),
                 std::move(done));
           },
           std::move(token), pike::AsyncCancelMode::kGracefulSettle);
@@ -746,6 +753,20 @@ std::vector<BatchStep> BuildBatchSchedule(
   return schedule;
 }
 
+void ApplyCodemodeStoreWrites(std::map<std::string, std::string>& store,
+                              const ToolOutcome& outcome) {
+  if (!outcome.success || outcome.codemode_store_writes.empty()) {
+    return;
+  }
+  for (const auto& [k, v] : outcome.codemode_store_writes) {
+    if (v.has_value()) {
+      store.insert_or_assign(k, *v);
+    } else {
+      store.erase(k);
+    }
+  }
+}
+
 }  // namespace
 
 pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
@@ -781,6 +802,8 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
                                       : impl->config.bash_session_env;
   const detail::ReadExecutionOptions read_options{
       .supports_image_input = context.supports_image_input};
+  std::map<std::string, std::string> codemode_store =
+      std::move(context.codemode_store);
 
   for (const BatchStep& step : schedule) {
     Impl* cur = owner.Get();
@@ -803,8 +826,9 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
     }
     if (!step.read_group) {
       if (const auto& opt = validated[step.begin]; opt.has_value()) {
-        outcomes[step.begin] = co_await ExecuteSingleCall(owner, *opt, bash_env,
-                                                          read_options, token);
+        outcomes[step.begin] = co_await ExecuteSingleCall(
+            owner, *opt, bash_env, read_options, token, &codemode_store);
+        ApplyCodemodeStoreWrites(codemode_store, outcomes[step.begin]);
       }
       continue;
     }

@@ -1090,7 +1090,7 @@ struct SessionCoordinator::Impl::PromptRun
     std::vector<ConversationRecord> batch_records;
     batch_records.reserve(batch.size());
     for (std::size_t i = 0; i < batch.size(); ++i) {
-      const pike::tools::ToolOutcome outcome =
+      pike::tools::ToolOutcome outcome =
           i < executed.size()
               ? std::move(executed[i])
               : pike::tools::ToolOutcome{
@@ -1119,6 +1119,11 @@ struct SessionCoordinator::Impl::PromptRun
         rec.error_message = outcome.error.message;
       }
       batch_records.push_back(std::move(rec));
+      if (outcome.success && !outcome.codemode_store_writes.empty()) {
+        batch_records.push_back(CodemodeStoreRecord{
+            .writes = std::move(outcome.codemode_store_writes),
+        });
+      }
     }
     if (const auto st = FlushPendingAndAppend(*host, batch_records); !st) {
       Finish(*host, std::unexpected(st.error()));

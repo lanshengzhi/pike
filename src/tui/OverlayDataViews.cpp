@@ -1093,6 +1093,11 @@ void PopulateTreeNodeRecord(
             n.display_text = preview(r.content);
             n.timestamp_ms = r.timestamp_ms;
           },
+          [&](const pike::session::CodemodeStoreRecord& r) {
+            n.role_tag = "store";
+            n.display_text = std::to_string(r.writes.size()) +
+                             (r.writes.size() == 1U ? " key" : " keys");
+          },
       },
       *rec.record);
 }

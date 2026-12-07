@@ -387,6 +387,7 @@ std::string ExtractSearchableText(const ConversationRecord& record) {
                  [](const ThinkingLevelChangeRecord&) {},
                  [](const UsageRecord&) {},
                  [](const LabelRecord&) {},
+                 [](const CodemodeStoreRecord&) {},
              },
              record);
   return out;
@@ -1557,6 +1558,28 @@ std::vector<const HistoryEntry*> ConversationHistory::BranchLineage(
 
 std::vector<const HistoryEntry*> ConversationHistory::ActiveLineage() const {
   return BranchLineage(active_cursor_);
+}
+
+std::map<std::string, std::string> ConversationHistory::CollectCodemodeStore()
+    const {
+  std::map<std::string, std::string> store;
+  for (const HistoryEntry* entry : ActiveLineage()) {
+    if (!entry || !entry->record) {
+      continue;
+    }
+    const auto* rec = std::get_if<CodemodeStoreRecord>(entry->record.get());
+    if (!rec) {
+      continue;
+    }
+    for (const auto& [key, value] : rec->writes) {
+      if (value.has_value()) {
+        store.insert_or_assign(key, *value);
+      } else {
+        store.erase(key);
+      }
+    }
+  }
+  return store;
 }
 
 Lineage ConversationHistory::LineageIds() const {

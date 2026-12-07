@@ -19,8 +19,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -52,7 +54,7 @@ constexpr bool kAddressSanitizerActive = false;
 // Locked pure-JS prelude compiled once per worker and executed with private
 // native host callbacks (never exposed on globalThis).
 constexpr std::string_view kPreludeSource = R"JS(
-(function(__emitText, __emitConsole, __triggerExit, __callTool, __discover, __callableToolsJson) {
+(function(__emitText, __emitConsole, __triggerExit, __callTool, __discover, __callableToolsJson, __storeSet, __storeDelete, __storeLoad) {
   "use strict";
   const { defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, create: createObj, freeze } = Object;
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -296,6 +298,34 @@ constexpr std::string_view kPreludeSource = R"JS(
     return batchFn(tasks, (task) => (typeof task === "function" ? task() : task), concurrency);
   });
 
+  const storeFn = freeze(function store(key, value) {
+    if (typeof key !== "string" || key.length === 0) {
+      throw new TypeErrorCtor("store() key must be a non-empty string");
+    }
+    if (value === undefined) {
+      __storeDelete(key);
+      return;
+    }
+    let json;
+    try {
+      json = stringify(value);
+    } catch (err) {
+      throw new TypeErrorCtor("store(" + stringify(key) + ") value is not JSON-serializable: " + formatValue(err, false));
+    }
+    if (typeof json !== "string") {
+      throw new TypeErrorCtor("store(" + stringify(key) + ") value is not JSON-serializable");
+    }
+    __storeSet(key, json);
+  });
+
+  const loadFn = freeze(function load(key) {
+    if (typeof key !== "string" || key.length === 0) {
+      throw new TypeErrorCtor("load() key must be a non-empty string");
+    }
+    const json = __storeLoad(key);
+    return json === undefined ? undefined : parseJson(json);
+  });
+
   delete globalThis.eval;
   defineRO(globalThis, "text", freeze(function text(v) { __emitText(formatValue(v, true)); }), false);
   defineRO(globalThis, "exit", freeze(function exit() { __triggerExit(); }), false);
@@ -307,6 +337,8 @@ constexpr std::string_view kPreludeSource = R"JS(
   defineRO(globalThis, "describeNamespace", makeNameDiscover("describeNamespace", "describe_namespace"), true);
   defineRO(globalThis, "batch", batchFn, true);
   defineRO(globalThis, "parallel", parallelFn, true);
+  defineRO(globalThis, "store", storeFn, true);
+  defineRO(globalThis, "load", loadFn, true);
 
   // Override-mistake-safe prototype hardening & full global lockdown.
   const overrideProps = [
@@ -467,6 +499,10 @@ struct WorkerState {
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_calls{};
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_discovers{};
   std::deque<std::string> pending_host_frames{};
+  std::map<std::string, std::string> initial_store{};
+  std::map<std::string, std::string> current_store{};
+  std::size_t current_store_bytes{0};
+  std::set<std::string> touched_store_keys{};
   bool stdin_nonblocking{false};
   bool output_truncated{false};
   bool output_truncated_notified{false};
@@ -680,6 +716,117 @@ JSValue NativeTriggerExit(JSContext* ctx, JSValueConst, int, JSValueConst*) {
     state->exited_early = true;
   }
   return ThrowUncatchableError(ctx);
+}
+
+JSValue NativeStoreSet(JSContext* ctx, JSValueConst, int argc,
+                       JSValueConst* argv) {
+  auto* state = static_cast<WorkerState*>(JS_GetContextOpaque(ctx));
+  if (state == nullptr || argc < 2) {
+    return JS_ThrowTypeError(ctx, "store: invalid arguments");
+  }
+  const JsCString key{ctx, argv[0]};
+  const JsCString json{ctx, argv[1]};
+  if (!key.Valid() || !json.Valid()) {
+    return JS_EXCEPTION;
+  }
+  const std::string_view key_sv = key.View();
+  const std::string_view json_sv = json.View();
+  if (json_sv.size() > kMaxStoreValueBytes) {
+    const std::string key_preview{
+        key_sv.substr(0, std::min<std::size_t>(key_sv.size(), 64U))};
+    return JS_ThrowRangeError(
+        ctx,
+        "store(\"%s\") value is %zu bytes of serialized JSON, exceeding "
+        "the %zu byte (256 KiB) per-value limit",
+        key_preview.c_str(), json_sv.size(), kMaxStoreValueBytes);
+  }
+  std::string key_str{key_sv};
+  std::size_t prev_bytes = 0U;
+  if (const auto it = state->current_store.find(key_str);
+      it != state->current_store.end()) {
+    prev_bytes = it->first.size() + it->second.size();
+  }
+  const std::size_t base_bytes = state->current_store_bytes >= prev_bytes
+                                     ? (state->current_store_bytes - prev_bytes)
+                                     : 0U;
+  if (key_sv.size() > kMaxStoreTotalBytes ||
+      json_sv.size() > kMaxStoreTotalBytes - key_sv.size() ||
+      (key_sv.size() + json_sv.size()) > kMaxStoreTotalBytes - base_bytes) {
+    const std::string key_preview{
+        key_sv.substr(0, std::min<std::size_t>(key_sv.size(), 64U))};
+    return JS_ThrowRangeError(
+        ctx,
+        "store is full: storing \"%s\" (%zu bytes) would exceed the %zu "
+        "byte (1 MiB) total store limit. Delete unused keys with "
+        "store(key, undefined).",
+        key_preview.c_str(), key_sv.size() + json_sv.size(),
+        kMaxStoreTotalBytes);
+  }
+  state->current_store_bytes = base_bytes + key_sv.size() + json_sv.size();
+  state->current_store.insert_or_assign(key_str, std::string{json_sv});
+  state->touched_store_keys.insert(std::move(key_str));
+  return JS_UNDEFINED;
+}
+
+JSValue NativeStoreDelete(JSContext* ctx, JSValueConst, int argc,
+                          JSValueConst* argv) {
+  auto* state = static_cast<WorkerState*>(JS_GetContextOpaque(ctx));
+  if (state == nullptr || argc < 1) {
+    return JS_ThrowTypeError(ctx, "store: invalid key");
+  }
+  const JsCString key{ctx, argv[0]};
+  if (!key.Valid()) {
+    return JS_EXCEPTION;
+  }
+  std::string key_str{key.View()};
+  if (const auto it = state->current_store.find(key_str);
+      it != state->current_store.end()) {
+    const std::size_t entry_bytes = it->first.size() + it->second.size();
+    state->current_store_bytes =
+        state->current_store_bytes >= entry_bytes
+            ? (state->current_store_bytes - entry_bytes)
+            : 0U;
+    state->current_store.erase(it);
+  }
+  state->touched_store_keys.insert(std::move(key_str));
+  return JS_UNDEFINED;
+}
+
+JSValue NativeStoreLoad(JSContext* ctx, JSValueConst, int argc,
+                        JSValueConst* argv) {
+  auto* state = static_cast<WorkerState*>(JS_GetContextOpaque(ctx));
+  if (state == nullptr || argc < 1) {
+    return JS_ThrowTypeError(ctx, "load: invalid key");
+  }
+  const JsCString key{ctx, argv[0]};
+  if (!key.Valid()) {
+    return JS_EXCEPTION;
+  }
+  const auto it = state->current_store.find(std::string{key.View()});
+  if (it == state->current_store.end()) {
+    return JS_UNDEFINED;
+  }
+  return JS_NewStringLen(ctx, it->second.data(), it->second.size());
+}
+
+void PopulateStoreWritesOnCompleted(const WorkerState& state,
+                                    WorkerCompleteWire& reply) {
+  reply.store_writes.clear();
+  if (ParseScriptStopName(reply.script_stop) != ScriptStop::kCompleted) {
+    return;
+  }
+  for (const std::string& key : state.touched_store_keys) {
+    const auto cur_it = state.current_store.find(key);
+    const auto init_it = state.initial_store.find(key);
+    if (cur_it != state.current_store.end()) {
+      if (init_it == state.initial_store.end() ||
+          cur_it->second != init_it->second) {
+        reply.store_writes.emplace(key, cur_it->second);
+      }
+    } else if (init_it != state.initial_store.end()) {
+      reply.store_writes.emplace(key, std::nullopt);
+    }
+  }
 }
 
 template <typename WireT>
@@ -1069,7 +1216,7 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
       ctx, prelude_bc, memory_limit_bytes, "failed to load codemode prelude: ",
       /*eval_is_script_err=*/false, err_reply);
   if (!prelude_fn.has_value()) return std::nullopt;
-  const std::array<JsVal, 6> owned_args{
+  const std::array<JsVal, 9> owned_args{
       JsVal{ctx, JS_NewCFunction(ctx, NativeEmitText, "__emitText", 1)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeEmitConsole, "__emitConsole", 2)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeTriggerExit, "__triggerExit", 0)},
@@ -1077,8 +1224,11 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
       JsVal{ctx, JS_NewCFunction(ctx, NativeDiscover, "__discover", 2)},
       JsVal{ctx, JS_NewStringLen(ctx, callable_tools_json.data(),
                                  callable_tools_json.size())},
+      JsVal{ctx, JS_NewCFunction(ctx, NativeStoreSet, "__storeSet", 2)},
+      JsVal{ctx, JS_NewCFunction(ctx, NativeStoreDelete, "__storeDelete", 1)},
+      JsVal{ctx, JS_NewCFunction(ctx, NativeStoreLoad, "__storeLoad", 1)},
   };
-  std::array<JSValueConst, 6> argv{};
+  std::array<JSValueConst, 9> argv{};
   for (std::size_t i = 0U; i < owned_args.size(); ++i) {
     argv[i] = owned_args[i].Get();
   }
@@ -1187,6 +1337,11 @@ WorkerCompleteWire ExecuteScript(
   state.max_output_items =
       OrDefault(start.max_output_items, kDefaultWorkerMaxOutputItems);
   state.max_tool_calls = OrDefault(start.max_tool_calls, kDefaultMaxToolCalls);
+  state.initial_store = start.initial_store;
+  state.current_store = start.initial_store;
+  for (const auto& [k, v] : state.current_store) {
+    state.current_store_bytes += k.size() + v.size();
+  }
   state.pending_host_frames = std::move(pending_frames);
   pending_frames.clear();
   state.stdin_nonblocking = SetStdinNonBlocking(true);
@@ -1305,6 +1460,7 @@ WorkerCompleteWire ExecuteScript(
         SetScriptError(reply, ExtractCurrentException(
                                   exec_ctx.get(), state.memory_limit_bytes));
       }
+      PopulateStoreWritesOnCompleted(state, reply);
       return reply;
     }
 
@@ -1357,6 +1513,7 @@ WorkerCompleteWire ExecuteScript(
     FinalizeRootPromise(exec_ctx.get(), root_promise.Get(),
                         format_return_fn.Get(), std::move(job_err), state,
                         start.timeout_ms, reply);
+    PopulateStoreWritesOnCompleted(state, reply);
   }
   pending_frames = std::move(state.pending_host_frames);
   return reply;

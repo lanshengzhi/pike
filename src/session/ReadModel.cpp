@@ -559,6 +559,7 @@ SessionStats ComputeSessionStats(
             [](const ThinkingLevelChangeRecord&) {},
             [](const LabelRecord&) {},
             [](const SessionInfoRecord&) {},
+            [](const CodemodeStoreRecord&) {},
         },
         *entry.record);
   }

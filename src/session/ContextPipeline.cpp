@@ -56,6 +56,7 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
           [](const CompactionBoundaryRecord&) { return false; },
           [](const LabelRecord&) { return false; },
           [](const SessionInfoRecord&) { return false; },
+          [](const CodemodeStoreRecord&) { return false; },
       },
       record);
 }
@@ -219,6 +220,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
           [](const UsageRecord&) {},
           [](const LabelRecord&) {},
           [](const SessionInfoRecord&) {},
+          [](const CodemodeStoreRecord&) {},
       },
       record);
   return msg;
@@ -644,6 +646,7 @@ std::string RenderRecord(const ConversationRecord& record,
           [](const UsageRecord&) {},
           [](const LabelRecord&) {},
           [](const SessionInfoRecord&) {},
+          [](const CodemodeStoreRecord&) {},
       },
       record);
   return TruncateUtf8(text, max_record_bytes);

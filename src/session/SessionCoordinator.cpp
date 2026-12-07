@@ -718,6 +718,7 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   return {
       .bash_session_env = BuildBashSessionEnv(),
       .supports_image_input = info && info->SupportsImageInput(),
+      .codemode_store = history.CollectCodemodeStore(),
   };
 }
 

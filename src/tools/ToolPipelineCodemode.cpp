@@ -1341,7 +1341,12 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
       "number) => Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
       "declare function parallel<T>(tasks: ReadonlyArray<(() => Promise<T> | "
       "T) | Promise<T> | T>, concurrency?: number): Promise<T[]>;\n"
-      "```";
+      "declare function store(key: string, value: unknown): void;\n"
+      "declare function load(key: string): unknown;\n"
+      "```\n"
+      "Use `store(key, value)` / `load(key)` for small branch-scoped JSON "
+      "state persisted across completed runs (`store(key, undefined)` deletes "
+      "a key; caps: 256 KiB per value, 1 MiB total).";
 
   std::vector<ToolMetadataView> direct_tools;
   for (const std::string& name : active_tools) {
@@ -1398,7 +1403,8 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
 }
 
 codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
-    std::string parent_call_id, BashSessionEnv bash_env) {
+    std::string parent_call_id, BashSessionEnv bash_env,
+    std::map<std::string, std::string> initial_store) {
   const auto views = CollectCallableToolViews(*this);
   std::vector<codemode::CallableToolEntryWire> entries;
   entries.reserve(views.size());
@@ -1415,6 +1421,7 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
   const auto weak = lifetime.Weak();
   return codemode::NestedCallHost{
       .callable_tools = std::move(entries),
+      .initial_store = std::move(initial_store),
       .max_concurrent_nested_calls =
           config.codemode.max_concurrent_nested_calls,
       .max_tool_calls = config.codemode.max_tool_calls,
