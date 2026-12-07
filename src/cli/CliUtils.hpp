@@ -162,6 +162,7 @@ enum class ArgKind : std::uint8_t {
   kFlag = 0,
   kValue,
   kOptionalValue,
+  kOptionalEqualsValue,
   kMultiValue
 };
 enum class ArgErrorStyle : std::uint8_t { kTopLevel = 0, kSubcommand };
@@ -268,6 +269,10 @@ inline pike::Result<bool> TryMatchArgSpec(
         } else if (spec.callback) {
           PIKE_TRY(spec.callback({}));
         }
+      } else if (spec.kind == ArgKind::kOptionalEqualsValue) {
+        if (spec.callback) {
+          PIKE_TRY(spec.callback({}));
+        }
       } else {
         if (i + 1 >= args.size()) {
           return pike::Fail(
@@ -285,6 +290,14 @@ inline pike::Result<bool> TryMatchArgSpec(
         arg.size() > spec.long_name.size() &&
         arg[spec.long_name.size()] == '=') {
       const std::string_view val = arg.substr(spec.long_name.size() + 1);
+      if (spec.kind == ArgKind::kOptionalEqualsValue && val.empty()) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            cfg.error_style == ArgErrorStyle::kTopLevel
+                ? pike::StrCat(
+                      {"Error: Option '", spec.long_name, "' requires a value"})
+                : pike::StrCat({"Error: missing value for ", spec.long_name}));
+      }
       if (spec.flag_target) *spec.flag_target = true;
       if (spec.kind != ArgKind::kOptionalValue || !val.empty() ||
           spec.callback) {

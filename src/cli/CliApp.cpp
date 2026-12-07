@@ -33,7 +33,8 @@ struct RawCliOptions {
       model_arg{}, api_key_arg{}, thinking_arg{}, tui_mode_arg{},
       use_theme_arg{}, list_models_search{}, session_arg{}, session_id{},
       session_dir{}, fork_arg{}, session_name{}, system_prompt_arg{},
-      max_concurrency_arg{};
+      max_concurrency_arg{}, daemon_socket_arg{}, daemon_key_arg{};
+  std::optional<DaemonRoutingMode> explicit_daemon_mode{};
   std::vector<std::string> models_args{}, prompt_parts{};
   bool print_flag{false}, list_models_flag{false}, list_models_refresh{false},
       list_models_all{false}, offline_flag{false}, verbose_flag{false},
@@ -43,6 +44,20 @@ struct RawCliOptions {
   pike::frontend::SessionChannel::ToolFlags tool_flags{};
   std::size_t agent_max_concurrency{4};
 };
+
+std::optional<DaemonRoutingMode> ParseDaemonModeValue(
+    std::string_view raw) noexcept {
+  if (pike::EqualsIgnoreCaseAscii(raw, "auto")) {
+    return DaemonRoutingMode::kAuto;
+  }
+  if (pike::EqualsIgnoreCaseAscii(raw, "on")) {
+    return DaemonRoutingMode::kRequire;
+  }
+  if (pike::EqualsIgnoreCaseAscii(raw, "off")) {
+    return DaemonRoutingMode::kOff;
+  }
+  return std::nullopt;
+}
 
 std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
   auto b = [&](std::string_view l, std::string_view s, std::string_view d,
@@ -181,6 +196,42 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
           "Trust project-local configuration and resources for this run"),
       ArgSpec::FlagCb("--no-approve", trust(false), "-na",
                       "Ignore project-local files for this run"),
+      ArgSpec{
+          .long_name = "--daemon",
+          .value_name = "auto|on|off",
+          .description =
+              "Route headless runs via running daemon (default: off; bare "
+              "--daemon means auto)",
+          .kind = ArgKind::kOptionalEqualsValue,
+          .callback = [o](std::string_view val) -> Status {
+            if (!o) return Ok();
+            if (val.empty()) {
+              o->explicit_daemon_mode = DaemonRoutingMode::kAuto;
+              return Ok();
+            }
+            const auto parsed = ParseDaemonModeValue(val);
+            if (!parsed) {
+              return Fail(ErrorCode::kInvalidArgument,
+                          StrCat({"Error: Invalid --daemon \"", val,
+                                  "\". Valid values: auto, on, off"}));
+            }
+            o->explicit_daemon_mode = parsed;
+            return Ok();
+          },
+      },
+      ArgSpec::FlagCb(
+          "--no-daemon",
+          [o](std::string_view) -> Status {
+            if (o) o->explicit_daemon_mode = DaemonRoutingMode::kOff;
+            return Ok();
+          },
+          "", "Force in-process execution (overrides PIKE_DAEMON)"),
+      v("--daemon-socket", "", "PATH",
+        "Unix socket path for resident daemon routing",
+        o ? &o->daemon_socket_arg : nullptr),
+      v("--daemon-key", "", "KEY",
+        "Named resident daemon session key (requires a live daemon)",
+        o ? &o->daemon_key_arg : nullptr),
   };
 }
 
@@ -204,11 +255,13 @@ Status ValidateOptions(RawCliOptions& o,
     return BadArg("Error: Option '--agent-dir' requires a directory");
   }
   for (const auto& [name, val] : std::array<
-           std::pair<std::string_view, const std::optional<std::string>*>, 4>{
+           std::pair<std::string_view, const std::optional<std::string>*>, 6>{
            {{"--provider", &o.provider_arg},
             {"--api-key", &o.api_key_arg},
             {"--fork", &o.fork_arg},
-            {"--session", &o.session_arg}}}) {
+            {"--session", &o.session_arg},
+            {"--daemon-socket", &o.daemon_socket_arg},
+            {"--daemon-key", &o.daemon_key_arg}}}) {
     if (*val && (*val)->empty()) {
       return BadArg(StrCat({"Error: Option '", name, "' requires a value"}));
     }
@@ -399,6 +452,60 @@ std::string OneLinePreview(std::string_view text, std::size_t max_chars) {
   return out;
 }
 
+pike::session::SessionOpenSpec BuildSessionOpenSpec(const RawCliOptions& o) {
+  using Mode = pike::session::SessionOpenSpec::Mode;
+  Mode mode = Mode::kNew;
+  if (o.no_session) {
+    mode = Mode::kInMemory;
+  } else if (o.fork_arg) {
+    mode = Mode::kFork;
+  } else if (o.session_arg) {
+    mode = Mode::kOpen;
+  } else if (o.continue_session) {
+    mode = Mode::kContinue;
+  } else if (o.session_id) {
+    mode = Mode::kSessionId;
+  }
+  return {
+      .mode = mode,
+      .session_arg =
+          o.fork_arg ? *o.fork_arg : o.session_arg.value_or(std::string{}),
+      .session_id = o.session_id.value_or(""),
+      .name = o.session_name.value_or(""),
+      .session_dir = o.session_dir.value_or(""),
+  };
+}
+
+Result<DaemonRoutingMode> ResolveDaemonRouting(const RawCliOptions& o,
+                                               const CliEnvironment& env,
+                                               bool is_tui, bool is_agents) {
+  if (is_tui || is_agents) {
+    if (o.explicit_daemon_mode == DaemonRoutingMode::kRequire ||
+        o.daemon_key_arg.has_value()) {
+      return BadArg(
+          StrCat({"Error: --daemon=on and --daemon-key cannot be used in ",
+                  is_tui ? "interactive TUI" : "--mode agents", " mode"}));
+    }
+    return DaemonRoutingMode::kOff;
+  }
+  DaemonRoutingMode mode = DaemonRoutingMode::kOff;
+  if (o.explicit_daemon_mode.has_value()) {
+    mode = *o.explicit_daemon_mode;
+  } else if (!env.env_daemon.empty()) {
+    const auto parsed_env = ParseDaemonModeValue(env.env_daemon);
+    if (!parsed_env) {
+      return BadArg(StrCat({"Error: Invalid PIKE_DAEMON \"", env.env_daemon,
+                            "\". Valid values: auto, on, off"}));
+    }
+    mode = *parsed_env;
+  }
+  if (o.daemon_key_arg.has_value() &&
+      o.explicit_daemon_mode != DaemonRoutingMode::kOff) {
+    mode = DaemonRoutingMode::kRequire;
+  }
+  return mode;
+}
+
 }  // namespace cli_app_detail
 
 std::string FormatPikeVersion() { return StrCat({"pike ", pike::kVersion}); }
@@ -430,11 +537,12 @@ std::string FormatPikeHelp() {
   }
   for (const auto& s : specs) {
     if (s.kind != ArgKind::kFlag) {
-      const bool opt = s.kind == ArgKind::kOptionalValue;
-      detail::AppendHelpRow(
-          out,
-          StrCat({fmt(s), opt ? " [" : " <", s.value_name, opt ? "]" : ">"}),
-          s.description);
+      const std::string left = s.kind == ArgKind::kOptionalEqualsValue
+                                   ? StrCat({fmt(s), "[=", s.value_name, "]"})
+                               : s.kind == ArgKind::kOptionalValue
+                                   ? StrCat({fmt(s), " [", s.value_name, "]"})
+                                   : StrCat({fmt(s), " <", s.value_name, ">"});
+      detail::AppendHelpRow(out, left, s.description);
     }
   }
   out += "\nSubcommands:\n";
@@ -545,6 +653,12 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   PIKE_TRY(cli_app_detail::ValidateOptions(o, thinking));
 
   if (o.list_models_flag) {
+    if (o.explicit_daemon_mode == DaemonRoutingMode::kRequire ||
+        o.daemon_key_arg.has_value()) {
+      return cli_app_detail::BadArg(
+          "Error: --daemon=on and --daemon-key cannot be used with "
+          "--list-models");
+    }
     CliPlan plan{.action = CliAction::kModels,
                  .agent_dir = std::move(o.agent_dir),
                  .list_models_refresh = o.list_models_refresh,
@@ -580,20 +694,11 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     return fail_resume(explicit_non_interactive ? "print" : "non-interactive");
   }
 
-  using Mode = pike::session::SessionOpenSpec::Mode;
-  pike::session::SessionOpenSpec spec{
-      .mode = o.no_session         ? Mode::kInMemory
-              : o.fork_arg         ? Mode::kFork
-              : o.session_arg      ? Mode::kOpen
-              : o.continue_session ? Mode::kContinue
-              : o.session_id       ? Mode::kSessionId
-                                   : Mode::kNew,
-      .session_arg =
-          o.fork_arg ? *o.fork_arg : o.session_arg.value_or(std::string{}),
-      .session_id = o.session_id.value_or(""),
-      .name = o.session_name.value_or(""),
-      .session_dir = o.session_dir.value_or(""),
-  };
+  PIKE_ASSIGN_OR_RETURN(
+      const DaemonRoutingMode daemon_mode,
+      cli_app_detail::ResolveDaemonRouting(o, env, is_tui, is_agents));
+
+  pike::session::SessionOpenSpec spec = cli_app_detail::BuildSessionOpenSpec(o);
   if (o.system_prompt_arg)
     o.resources.system_prompt = std::move(*o.system_prompt_arg);
 
@@ -632,6 +737,11 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   }
   plan.offline = offline;
   plan.verbose = o.verbose_flag;
+  plan.daemon_mode = daemon_mode;
+  if (daemon_mode != DaemonRoutingMode::kOff) {
+    plan.daemon_socket = o.daemon_socket_arg.value_or("");
+    plan.daemon_key = o.daemon_key_arg.value_or("");
+  }
   return plan;
 }
 

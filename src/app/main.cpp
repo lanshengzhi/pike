@@ -56,13 +56,26 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
     return 0;
   }
 
-  return pike::cli::RunPrintMode(pike::cli::PrintOptions{
+  pike::cli::PrintOptions print_opts{
       .output_mode = plan.json_mode ? pike::cli::PrintOutputMode::kJson
                                     : pike::cli::PrintOutputMode::kText,
       .prompts = std::move(built->prompts),
       .initial_images = std::move(built->initial_images),
       .runtime = std::move(plan.runtime),
-  });
+  };
+  if (plan.daemon_mode != pike::cli::DaemonRoutingMode::kOff) {
+    if (const auto rc = pike::cli::TryRunPrintViaDaemon(
+            print_opts,
+            pike::cli::DaemonRouteOptions{
+                .mode = plan.daemon_mode,
+                .socket_path = std::move(plan.daemon_socket),
+                .session_key = std::move(plan.daemon_key),
+            });
+        rc.has_value()) {
+      return *rc;
+    }
+  }
+  return pike::cli::RunPrintMode(print_opts);
 }
 
 int DispatchTui(pike::cli::CliPlan& plan) {
@@ -94,11 +107,13 @@ int main(int argc, char** argv) {
   ::setenv("PIKE_CODING_AGENT", "true", 1);
 
   const char* env_offline = std::getenv("PIKE_OFFLINE");
+  const char* env_daemon = std::getenv("PIKE_DAEMON");
   const pike::cli::CliEnvironment env{
       .stdin_tty = ::isatty(STDIN_FILENO) != 0,
       .stdout_tty = ::isatty(STDOUT_FILENO) != 0,
       .env_offline =
           env_offline != nullptr ? std::string_view{env_offline} : "",
+      .env_daemon = env_daemon != nullptr ? std::string_view{env_daemon} : "",
   };
 
   auto parsed = pike::cli::ParsePikeCli(argc, argv, env);

@@ -1,16 +1,30 @@
 #pragma once
 
+#include "pike/cli/PrintMode.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 
 namespace pike::cli {
+
+enum class DaemonRoutingMode : std::uint8_t {
+  kOff = 0,
+  kAuto,
+  kRequire,
+};
+
+struct DaemonRouteOptions {
+  DaemonRoutingMode mode{DaemonRoutingMode::kOff};
+  std::string socket_path{};
+  std::string session_key{};
+};
 
 // Resolves the default Unix domain socket path for `pike daemon` from
 // `PIKE_DAEMON_SOCKET`, `XDG_RUNTIME_DIR`, or the Pike state directory.
@@ -64,6 +78,14 @@ class DaemonServer {
 [[nodiscard]] pike::Result<std::string> SendDaemonRequest(
     std::string_view socket_path, std::string_view request_json,
     std::uint64_t timeout_ms = 60'000U);
+
+// Attempts to route a `-p` / `--mode json` invocation through an
+// already-running Resident Daemon according to `route.mode` and ADR-0001 bypass
+// rules. Returns an exit code when the daemon handled the run (or when
+// `kRequire` failed fast), or `std::nullopt` when execution should fall back
+// in-process.
+[[nodiscard]] std::optional<int> TryRunPrintViaDaemon(
+    const PrintOptions& options, const DaemonRouteOptions& route);
 
 [[nodiscard]] std::string FormatDaemonHelp();
 

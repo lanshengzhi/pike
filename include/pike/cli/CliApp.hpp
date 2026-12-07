@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/cli/DaemonCommand.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/Result.hpp"
@@ -34,6 +35,7 @@ struct CliEnvironment {
   bool stdin_tty{false};
   bool stdout_tty{false};
   std::string_view env_offline{};
+  std::string_view env_daemon{};
 };
 
 // Parsed and validated execution plan for one `pike` invocation.
@@ -93,6 +95,12 @@ struct CliPlan {
   // Process-wide flags.
   bool offline{false};
   bool verbose{false};
+
+  // Opt-in headless daemon routing policy (`--daemon[=auto|on|off]`,
+  // `--no-daemon`, `--daemon-socket`, `--daemon-key`, `PIKE_DAEMON`).
+  DaemonRoutingMode daemon_mode{DaemonRoutingMode::kOff};
+  std::string daemon_socket{};
+  std::string daemon_key{};
 };
 
 // Parses and validates a `pike` command line (`args[0]` is `argv[0]`).

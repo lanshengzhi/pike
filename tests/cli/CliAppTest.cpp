@@ -318,4 +318,137 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
       CheckErr(ParsePikeCli(args), pike::ErrorCode::kInvalidArgument);
     }
   }
+
+  SUBCASE("daemon routing flags, PIKE_DAEMON env, and non-routed modes") {
+    const CliEnvironment tty{.stdin_tty = true, .stdout_tty = true};
+
+    // Default mode is kOff when neither --daemon nor PIKE_DAEMON is set.
+    auto def = Parse({"pike", "-p", "hello"});
+    REQUIRE(def.has_value());
+    CHECK(def->action == CliAction::kPrint);
+    CHECK(def->daemon_mode == DaemonRoutingMode::kOff);
+    CHECK(def->daemon_socket.empty());
+    CHECK(def->daemon_key.empty());
+
+    // Bare --daemon maps to kAuto and must NOT swallow positional prompt text.
+    auto bare = Parse({"pike", "-p", "--daemon", "hello", "world"});
+    REQUIRE(bare.has_value());
+    CHECK(bare->action == CliAction::kPrint);
+    CHECK(bare->daemon_mode == DaemonRoutingMode::kAuto);
+    CHECK(bare->prompt_parts == S{"hello", "world"});
+
+    // Explicit --daemon=auto|on|off and --no-daemon (last flag wins).
+    auto d_auto = Parse({"pike", "-p", "--daemon=auto", "hi"});
+    REQUIRE(d_auto.has_value());
+    CHECK(d_auto->daemon_mode == DaemonRoutingMode::kAuto);
+    CHECK(d_auto->prompt_parts == S{"hi"});
+
+    auto d_on = Parse({"pike", "--mode", "json", "--daemon=on", "hi"});
+    REQUIRE(d_on.has_value());
+    CHECK(d_on->action == CliAction::kPrint);
+    CHECK(d_on->json_mode);
+    CHECK(d_on->daemon_mode == DaemonRoutingMode::kRequire);
+    CHECK(d_on->prompt_parts == S{"hi"});
+
+    auto d_off = Parse({"pike", "-p", "--daemon=on", "--daemon=off", "hi"});
+    REQUIRE(d_off.has_value());
+    CHECK(d_off->daemon_mode == DaemonRoutingMode::kOff);
+
+    auto no_d =
+        Parse({"pike", "-p", "--no-daemon", "hi"}, {.env_daemon = "on"});
+    REQUIRE(no_d.has_value());
+    CHECK(no_d->daemon_mode == DaemonRoutingMode::kOff);
+
+    // PIKE_DAEMON env var applies to routed modes (-p, --mode json, --mode
+    // rpc).
+    auto env_auto = Parse({"pike", "-p", "hi"}, {.env_daemon = "auto"});
+    REQUIRE(env_auto.has_value());
+    CHECK(env_auto->daemon_mode == DaemonRoutingMode::kAuto);
+
+    auto env_on = Parse({"pike", "--mode", "rpc"}, {.env_daemon = "on"});
+    REQUIRE(env_on.has_value());
+    CHECK(env_on->action == CliAction::kRpc);
+    CHECK(env_on->daemon_mode == DaemonRoutingMode::kRequire);
+
+    auto env_off = Parse({"pike", "-p", "hi"}, {.env_daemon = "off"});
+    REQUIRE(env_off.has_value());
+    CHECK(env_off->daemon_mode == DaemonRoutingMode::kOff);
+
+    // --daemon-socket and --daemon-key; --daemon-key requires a live daemon
+    // unless explicitly forced off via --no-daemon or --daemon=off.
+    auto with_key = Parse({"pike", "-p", "--daemon-socket", "/tmp/d.sock",
+                           "--daemon-key", "work-1", "hi"});
+    REQUIRE(with_key.has_value());
+    CHECK(with_key->daemon_mode == DaemonRoutingMode::kRequire);
+    CHECK(with_key->daemon_socket == "/tmp/d.sock");
+    CHECK(with_key->daemon_key == "work-1");
+    CHECK(with_key->prompt_parts == S{"hi"});
+
+    auto auto_with_key =
+        Parse({"pike", "-p", "--daemon=auto", "--daemon-key=work-2", "hi"});
+    REQUIRE(auto_with_key.has_value());
+    CHECK(auto_with_key->daemon_mode == DaemonRoutingMode::kRequire);
+    CHECK(auto_with_key->daemon_key == "work-2");
+
+    auto forced_off_key =
+        Parse({"pike", "-p", "--no-daemon", "--daemon-key", "work-3", "hi"});
+    REQUIRE(forced_off_key.has_value());
+    CHECK(forced_off_key->daemon_mode == DaemonRoutingMode::kOff);
+
+    auto forced_off_eq_key =
+        Parse({"pike", "-p", "--daemon=off", "--daemon-key", "work-4", "hi"});
+    REQUIRE(forced_off_eq_key.has_value());
+    CHECK(forced_off_eq_key->daemon_mode == DaemonRoutingMode::kOff);
+
+    // PIKE_DAEMON is silently ignored on non-routed modes (TUI, --mode agents,
+    // --list-models, subcommands).
+    const CliEnvironment tty_env_on{
+        .stdin_tty = true, .stdout_tty = true, .env_daemon = "on"};
+    auto tui_env = Parse({"pike"}, tty_env_on);
+    REQUIRE(tui_env.has_value());
+    CHECK(tui_env->action == CliAction::kTui);
+    CHECK(tui_env->daemon_mode == DaemonRoutingMode::kOff);
+
+    auto agents_env = Parse({"pike", "--mode", "agents"}, tty_env_on);
+    REQUIRE(agents_env.has_value());
+    CHECK(agents_env->action == CliAction::kAgents);
+    CHECK(agents_env->daemon_mode == DaemonRoutingMode::kOff);
+
+    auto models_env = Parse({"pike", "--list-models"}, tty_env_on);
+    REQUIRE(models_env.has_value());
+    CHECK(models_env->action == CliAction::kModels);
+    CHECK(models_env->daemon_mode == DaemonRoutingMode::kOff);
+
+    for (const auto& sub : std::vector<std::vector<std::string_view>>{
+             {"pike", "daemon", "status"},
+             {"pike", "session", "list"},
+             {"pike", "provider", "list"},
+             {"pike", "mcp", "list"}}) {
+      CAPTURE(sub);
+      auto r = ParsePikeCli(sub, tty_env_on);
+      REQUIRE(r.has_value());
+      CHECK(r->daemon_mode == DaemonRoutingMode::kOff);
+    }
+
+    // Explicit --daemon=on or --daemon-key fails validation on non-routed
+    // modes.
+    for (const auto& bad : std::vector<std::vector<std::string_view>>{
+             {"pike", "--daemon=on"},
+             {"pike", "--daemon-key", "k1"},
+             {"pike", "--mode", "agents", "--daemon=on"},
+             {"pike", "--mode", "agents", "--daemon-key", "k1"},
+             {"pike", "--list-models", "--daemon=on"},
+             {"pike", "--list-models", "--daemon-key", "k1"},
+             {"pike", "-p", "--daemon=bogus", "hi"},
+             {"pike", "-p", "--daemon=", "hi"},
+             {"pike", "-p", "--daemon-socket=", "hi"},
+             {"pike", "-p", "--daemon-key=", "hi"}}) {
+      CAPTURE(bad);
+      CheckErr(ParsePikeCli(bad, tty), pike::ErrorCode::kInvalidArgument);
+    }
+
+    // Invalid PIKE_DAEMON fails on routed modes.
+    CheckErr(Parse({"pike", "-p", "hi"}, {.env_daemon = "bogus"}),
+             pike::ErrorCode::kInvalidArgument);
+  }
 }

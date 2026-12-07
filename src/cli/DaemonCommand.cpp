@@ -1,6 +1,8 @@
 #include "pike/cli/DaemonCommand.hpp"
 
 #include "CliUtils.hpp"
+#include "JsonEventStream.hpp"
+#include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -12,6 +14,7 @@
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/PipeFramer.hpp"
+#include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -47,18 +50,56 @@ namespace pike::cli {
 namespace daemon_detail {
 
 constexpr std::size_t kMaxDaemonFrameBytes = std::size_t{16} * 1024U * 1024U;
+constexpr std::size_t kMaxDaemonOutboundBytes = std::size_t{64} * 1024U * 1024U;
 constexpr std::size_t kSocketReadChunkBytes = 16384U;
 constexpr int kListenBacklog = 64;
+
+struct DaemonImageWire {
+  std::string data{};
+  std::string mime_type{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = DaemonImageWire;
+    return std::tuple{
+        Field("data", &T::data),
+        Field("mime_type", &T::mime_type),
+    };
+  }
+};
 
 struct DaemonRequestWire {
   std::optional<std::string> id{};
   std::string type{};
   std::string key{};
   std::string cwd{};
+  std::string provider{};
   std::string model{};
+  std::vector<std::string> models{};
+  std::optional<std::string> thinking{};
   std::string prompt{};
+  std::vector<std::string> prompts{};
+  std::vector<DaemonImageWire> images{};
   bool in_memory{true};
   bool force{false};
+  bool stream_events{false};
+  std::optional<std::string> session_mode{};
+  std::string session_arg{};
+  std::string session_id{};
+  std::string session_dir{};
+  std::string session_name{};
+  bool has_runtime_flags{false};
+  std::optional<bool> offline{};
+  std::vector<std::string> tools{};
+  std::vector<std::string> exclude_tools{};
+  std::optional<bool> no_builtin_tools{};
+  std::optional<bool> no_tools{};
+  std::optional<bool> no_mcp{};
+  std::optional<bool> project_trust{};
+  std::optional<bool> no_context_files{};
+  std::optional<bool> no_skills{};
+  std::optional<bool> no_prompt_templates{};
+  std::optional<bool> no_themes{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -68,13 +109,77 @@ struct DaemonRequestWire {
         Field("type", &T::type),
         Field("key", &T::key),
         Field("cwd", &T::cwd),
+        Field("provider", &T::provider),
         Field("model", &T::model),
+        Field("models", &T::models),
+        Field("thinking", &T::thinking),
         Field("prompt", &T::prompt),
+        Field("prompts", &T::prompts),
+        Field("images", &T::images),
         Field("in_memory", &T::in_memory),
         Field("force", &T::force),
+        Field("stream_events", &T::stream_events),
+        Field("session_mode", &T::session_mode),
+        Field("session_arg", &T::session_arg),
+        Field("session_id", &T::session_id),
+        Field("session_dir", &T::session_dir),
+        Field("session_name", &T::session_name),
+        Field("has_runtime_flags", &T::has_runtime_flags),
+        Field("offline", &T::offline),
+        Field("tools", &T::tools),
+        Field("exclude_tools", &T::exclude_tools),
+        Field("no_builtin_tools", &T::no_builtin_tools),
+        Field("no_tools", &T::no_tools),
+        Field("no_mcp", &T::no_mcp),
+        Field("project_trust", &T::project_trust),
+        Field("no_context_files", &T::no_context_files),
+        Field("no_skills", &T::no_skills),
+        Field("no_prompt_templates", &T::no_prompt_templates),
+        Field("no_themes", &T::no_themes),
     };
   }
 };
+
+std::string_view FinishReasonName(pike::ai::FinishReason reason) noexcept {
+  switch (reason) {
+    case pike::ai::FinishReason::kStop:
+      return "stop";
+    case pike::ai::FinishReason::kLength:
+      return "length";
+    case pike::ai::FinishReason::kToolCalls:
+      return "tool_calls";
+    case pike::ai::FinishReason::kContentFilter:
+      return "content_filter";
+  }
+  return "stop";
+}
+
+pike::Result<pike::session::SessionOpenSpec::Mode> ParseSessionOpenMode(
+    std::string_view raw) {
+  using Mode = pike::session::SessionOpenSpec::Mode;
+  if (raw == "new") return Mode::kNew;
+  if (raw == "continue") return Mode::kContinue;
+  if (raw == "open") return Mode::kOpen;
+  if (raw == "fork") return Mode::kFork;
+  if (raw == "session_id") return Mode::kSessionId;
+  if (raw == "in_memory") return Mode::kInMemory;
+  return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                    "invalid session_mode '" + std::string{raw} + "'");
+}
+
+std::vector<std::string> CollectStartupWarnings(
+    const pike::frontend::SessionChannel& channel) {
+  std::vector<std::string> warnings;
+  for (const auto& d : channel.StartupDiagnostics()) {
+    if (!d.empty()) warnings.push_back(d);
+  }
+  for (const auto& d : channel.Snapshot().resources.diagnostics) {
+    if (d.scope == "compaction" && !d.message.empty()) {
+      warnings.push_back(d.message);
+    }
+  }
+  return warnings;
+}
 
 constexpr pike::json::DecodePolicy kDaemonDecodePolicy{
     .unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
@@ -146,8 +251,8 @@ pike::Status EnsureParentDirectory(std::string_view socket_path) {
 }
 
 std::string MakeErrorResponse(const std::optional<std::string>& id,
-                              std::string_view command,
-                              std::string_view error) {
+                              std::string_view command, std::string_view error,
+                              std::string_view error_phase = {}) {
   pike::json::Writer w;
   w.BeginObject();
   if (id.has_value()) w.Field("id", *id);
@@ -155,6 +260,16 @@ std::string MakeErrorResponse(const std::optional<std::string>& id,
   w.Field("command", command);
   w.Field("success", false);
   w.Field("error", error);
+  if (!error_phase.empty()) w.Field("error_phase", error_phase);
+  w.EndObject();
+  return w.Finish();
+}
+
+std::string MakeWarningLine(std::string_view message) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", "daemon_warning");
+  w.Field("message", message);
   w.EndObject();
   return w.Finish();
 }
@@ -218,6 +333,341 @@ pike::Result<pike::UniqueFd> ConnectUnixSocket(
   return fd;
 }
 
+std::string ResolveCurrentAgentDir(std::string_view override_dir = {}) {
+  if (const auto dir = pike::config::ResolveConfigDir(override_dir);
+      dir.has_value() && !dir->empty()) {
+    return pike::config::CanonicalizePath(*dir);
+  }
+  return {};
+}
+
+std::string_view SessionOpenModeName(
+    pike::session::SessionOpenSpec::Mode mode) noexcept {
+  using Mode = pike::session::SessionOpenSpec::Mode;
+  switch (mode) {
+    case Mode::kNew:
+      return "new";
+    case Mode::kContinue:
+      return "continue";
+    case Mode::kOpen:
+      return "open";
+    case Mode::kFork:
+      return "fork";
+    case Mode::kSessionId:
+      return "session_id";
+    case Mode::kInMemory:
+      return "in_memory";
+  }
+  return "new";
+}
+
+bool HasNonEmptyEnv(const char* name) noexcept {
+  const char* v = std::getenv(name);
+  return v != nullptr && v[0] != '\0';
+}
+
+std::optional<std::string> FindDaemonBypassReason(const PrintOptions& options) {
+  if (!options.runtime.api_key_override.empty()) return "--api-key";
+  if (HasNonEmptyEnv("PIKE_MOCK_SSE")) return "PIKE_MOCK_SSE";
+  if (HasNonEmptyEnv("PIKE_MOCK_SSE_DIR")) return "PIKE_MOCK_SSE_DIR";
+  if (HasNonEmptyEnv("PIKE_TRACE")) return "PIKE_TRACE";
+  if (options.runtime.resources.system_prompt.has_value()) {
+    return "--system-prompt";
+  }
+  if (!options.runtime.resources.append_system_prompt.empty()) {
+    return "--append-system-prompt";
+  }
+  if (!options.runtime.resources.additional_skill_paths.empty()) {
+    return "--skill";
+  }
+  if (!options.runtime.resources.additional_prompt_template_paths.empty()) {
+    return "--prompt-template";
+  }
+  if (!options.runtime.resources.additional_theme_paths.empty()) {
+    return "--theme";
+  }
+  return std::nullopt;
+}
+
+std::string ResolveClientCwd(std::string_view override_cwd) {
+  if (!override_cwd.empty()) {
+    return pike::config::ResolvePath(override_cwd);
+  }
+  std::error_code ec;
+  const auto cur = std::filesystem::current_path(ec);
+  if (!ec && !cur.empty()) {
+    return pike::config::ResolvePath(cur.string());
+  }
+  return {};
+}
+
+pike::Status EnableNonBlockingStdout(int fd) {
+  struct stat st{};
+  if (::fstat(fd, &st) != 0) {
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        std::string{"fstat(stdout) failed: "} + std::strerror(errno));
+  }
+  if (S_ISREG(st.st_mode)) return pike::Ok();
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        std::string{"fcntl(stdout, F_GETFL) failed: "} + std::strerror(errno));
+  }
+  if ((flags & O_NONBLOCK) == 0 &&
+      ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        std::string{"fcntl(stdout, F_SETFL) failed: "} + std::strerror(errno));
+  }
+  return pike::Ok();
+}
+
+struct ScopedSignalFd {
+  pike::EventLoop& loop;
+  pike::UniqueFd fd{};
+  sigset_t saved_mask{};
+  bool has_saved_mask{false};
+  bool registered{false};
+
+  explicit ScopedSignalFd(pike::EventLoop& l) noexcept : loop(l) {}
+
+  ~ScopedSignalFd() { Close(); }
+
+  ScopedSignalFd(const ScopedSignalFd&) = delete;
+  ScopedSignalFd& operator=(const ScopedSignalFd&) = delete;
+  ScopedSignalFd(ScopedSignalFd&&) = delete;
+  ScopedSignalFd& operator=(ScopedSignalFd&&) = delete;
+
+  pike::Status Install(std::function<void(int)> on_signal) {
+    sigset_t mask{};
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    if (::sigprocmask(SIG_BLOCK, &mask, &saved_mask) != 0) {
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          std::string{"sigprocmask() failed: "} + std::strerror(errno));
+    }
+    has_saved_mask = true;
+    const int sfd = ::signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (sfd < 0) {
+      Close();
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          std::string{"signalfd() failed: "} + std::strerror(errno));
+    }
+    fd.Reset(sfd);
+    const pike::Status reg = loop.RegisterFd(
+        fd.Get(), EPOLLIN, [this, cb = std::move(on_signal)](std::uint32_t) {
+          struct signalfd_siginfo info{};
+          int last_sig = 0;
+          while (::read(fd.Get(), &info, sizeof(info)) > 0) {
+            last_sig = static_cast<int>(info.ssi_signo);
+          }
+          if (last_sig != 0 && cb) {
+            auto local_cb = cb;
+            local_cb(last_sig);
+          }
+        });
+    if (!reg.has_value()) {
+      Close();
+      return reg;
+    }
+    registered = true;
+    return pike::Ok();
+  }
+
+  void Close() noexcept {
+    if (registered && fd.Valid()) {
+      (void)loop.RemoveFd(fd.Get());
+      registered = false;
+    }
+    fd.Close();
+    if (has_saved_mask) {
+      (void)::sigprocmask(SIG_SETMASK, &saved_mask, nullptr);
+      has_saved_mask = false;
+    }
+  }
+};
+
+pike::Result<std::string> SendOneLineOnConnectedFd(
+    pike::EventLoop& loop, int fd, std::string_view request_json,
+    pike::EventLoop::Deadline deadline) {
+  pike::PipeFramer framer{pike::PipeFramerLimits{
+      .max_inbound_line_bytes = kMaxDaemonFrameBytes,
+      .max_outbound_bytes = kMaxDaemonOutboundBytes,
+      .skip_empty_lines = true,
+  }};
+  PIKE_TRY(framer.EnqueueLine(request_json));
+
+  const pike::OpId op = loop.CreateOp();
+  std::optional<std::string> response;
+  std::optional<pike::Error> io_err;
+  bool write_armed = true;
+
+  auto fail_io = [&](pike::Error err) {
+    if (!io_err.has_value()) io_err = std::move(err);
+    loop.Complete(op);
+  };
+
+  auto flush_out = [&]() {
+    if (!framer.HasPendingWrite()) return;
+    const auto res = framer.FlushToFd(fd);
+    if (!res.has_value()) {
+      fail_io(res.error());
+      return;
+    }
+    if (!framer.HasPendingWrite() && write_armed) {
+      write_armed = false;
+      (void)loop.ModifyFd(fd, EPOLLIN | EPOLLRDHUP);
+    }
+  };
+
+  PIKE_TRY(loop.RegisterFd(
+      fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, [&](std::uint32_t events) {
+        if (response.has_value() || io_err.has_value()) return;
+        if ((events & EPOLLOUT) != 0U) {
+          flush_out();
+          if (io_err.has_value()) return;
+        }
+        if ((events & EPOLLIN) != 0U) {
+          std::array<char, kSocketReadChunkBytes> buf{};
+          for (;;) {
+            const ssize_t n = ::read(fd, buf.data(), buf.size());
+            if (n > 0) {
+              const auto feed = framer.Feed(
+                  std::string_view{buf.data(), static_cast<std::size_t>(n)},
+                  [&response](std::string_view line) {
+                    if (!response.has_value()) response = std::string{line};
+                  });
+              if (!feed.has_value()) {
+                fail_io(feed.error());
+                return;
+              }
+              if (response.has_value()) {
+                loop.Complete(op);
+                return;
+              }
+              continue;
+            }
+            if (n == 0) {
+              fail_io(pike::MakeError(
+                  pike::ErrorCode::kIoError,
+                  "pike daemon closed connection before responding"));
+              return;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            fail_io(pike::MakeError(
+                pike::ErrorCode::kIoError,
+                std::string{"read() from daemon socket failed: "} +
+                    std::strerror(errno)));
+            return;
+          }
+        }
+        if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0U &&
+            !response.has_value()) {
+          fail_io(pike::MakeError(
+              pike::ErrorCode::kIoError,
+              "pike daemon closed connection before responding"));
+        }
+      }));
+
+  flush_out();
+  if (!io_err.has_value() && !response.has_value()) {
+    const pike::Status wait = loop.RunUntil(op, deadline);
+    if (!wait.has_value() && !io_err.has_value() && !response.has_value()) {
+      io_err = pike::MakeError(pike::ErrorCode::kTimeout,
+                               "timed out waiting for pike daemon response");
+    }
+  }
+  (void)loop.RemoveFd(fd);
+
+  if (io_err.has_value()) return std::unexpected(std::move(*io_err));
+  if (!response.has_value()) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "pike daemon returned no response");
+  }
+  return std::move(*response);
+}
+
+std::string BuildDaemonPrintRunRequest(const PrintOptions& options,
+                                       std::string_view session_key) {
+  const bool json_mode = options.output_mode == PrintOutputMode::kJson;
+  const std::string cwd = ResolveClientCwd(options.runtime.session.cwd);
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("id", "run");
+  w.Field("type", "daemon_run");
+  w.Field("stream_events", json_mode);
+  if (!session_key.empty()) w.Field("key", session_key);
+  if (!cwd.empty()) w.Field("cwd", cwd);
+  if (!options.runtime.provider_override.empty()) {
+    w.Field("provider", options.runtime.provider_override);
+  }
+  if (!options.runtime.model_pattern.empty()) {
+    w.Field("model", options.runtime.model_pattern);
+  }
+  if (!options.runtime.model_scope_patterns.empty()) {
+    w.StrArrayField("models", options.runtime.model_scope_patterns);
+  }
+  if (options.runtime.thinking_level.has_value()) {
+    w.Field("thinking",
+            pike::ai::ThinkingLevelName(*options.runtime.thinking_level));
+  }
+  w.StrArrayField("prompts", options.prompts);
+  if (!options.initial_images.empty()) {
+    w.BeginArray("images");
+    for (const auto& img : options.initial_images) {
+      w.BeginObject();
+      w.Field("data", img.data);
+      w.Field("mime_type", img.mime_type);
+      w.EndObject();
+    }
+    w.EndArray();
+  }
+  w.Field("session_mode", SessionOpenModeName(options.runtime.session.mode));
+  if (!options.runtime.session.session_arg.empty()) {
+    const std::string arg =
+        options.runtime.session.session_arg.ends_with(".jsonl")
+            ? pike::config::ResolvePath(options.runtime.session.session_arg)
+            : options.runtime.session.session_arg;
+    w.Field("session_arg", arg);
+  }
+  if (!options.runtime.session.session_id.empty()) {
+    w.Field("session_id", options.runtime.session.session_id);
+  }
+  if (!options.runtime.session.session_dir.empty()) {
+    w.Field("session_dir",
+            pike::config::ResolvePath(options.runtime.session.session_dir));
+  }
+  if (!options.runtime.session.name.empty()) {
+    w.Field("session_name", options.runtime.session.name);
+  }
+  w.Field("has_runtime_flags", true);
+  w.Field("offline", options.runtime.offline);
+  if (!options.runtime.tools.tools.empty()) {
+    w.StrArrayField("tools", options.runtime.tools.tools);
+  }
+  if (!options.runtime.tools.exclude_tools.empty()) {
+    w.StrArrayField("exclude_tools", options.runtime.tools.exclude_tools);
+  }
+  w.Field("no_builtin_tools", options.runtime.tools.no_builtin_tools);
+  w.Field("no_tools", options.runtime.tools.no_tools);
+  w.Field("no_mcp", options.runtime.tools.no_mcp);
+  if (options.runtime.resources.project_trust_override.has_value()) {
+    w.Field("project_trust", *options.runtime.resources.project_trust_override);
+  }
+  w.Field("no_context_files", options.runtime.resources.no_context_files);
+  w.Field("no_skills", options.runtime.resources.no_skills);
+  w.Field("no_prompt_templates", options.runtime.resources.no_prompt_templates);
+  w.Field("no_themes", options.runtime.resources.no_themes);
+  w.EndObject();
+  return w.Finish();
+}
+
 }  // namespace daemon_detail
 
 std::string ResolveDefaultDaemonSocketPath() {
@@ -240,18 +690,41 @@ struct DaemonServer::Impl {
     std::optional<std::string> request_id{};
     std::string session_key{};
     bool close_after_run{false};
+    bool stream_events{false};
+    std::vector<std::string> prompts{};
+    std::size_t next_prompt_index{0};
+    std::vector<std::string> warnings{};
+    detail::JsonEventEmitter emitter{};
     std::uint64_t turns{0};
     pike::ai::TokenUsage usage{};
     std::string text{};
+    pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
+  };
+
+  struct SessionCreationProfile {
+    std::string canonical_cwd{};
+    std::string canonical_session_dir{};
+    std::string session_arg{};
+    bool persisted{false};
+    bool has_runtime_flags{false};
+    pike::frontend::SessionChannel::ToolFlags tools{};
+    std::optional<bool> project_trust_override{};
+    bool no_context_files{false};
+    bool no_skills{false};
+    bool no_prompt_templates{false};
+    bool no_themes{false};
   };
 
   struct ResidentSession {
     std::string key{};
     std::string cwd{};
     std::string model{};
+    SessionCreationProfile creation{};
+    std::optional<std::uint64_t> attached_client_id{};
+    std::optional<PendingRun> active_run{};
     std::unique_ptr<pike::frontend::SessionChannel> channel{};
     pike::session::ReadModelSubscription subscription{};
-    std::optional<PendingRun> active_run{};
+    pike::ScopedLoopTimer next_prompt_timer{};
   };
 
   struct ClientConn {
@@ -259,7 +732,7 @@ struct DaemonServer::Impl {
     pike::UniqueFd fd{};
     pike::PipeFramer framer{pike::PipeFramerLimits{
         .max_inbound_line_bytes = daemon_detail::kMaxDaemonFrameBytes,
-        .max_outbound_bytes = daemon_detail::kMaxDaemonFrameBytes,
+        .max_outbound_bytes = daemon_detail::kMaxDaemonOutboundBytes,
         .skip_empty_lines = true,
     }};
     bool write_armed{false};
@@ -267,7 +740,11 @@ struct DaemonServer::Impl {
   };
 
   Impl(pike::EventLoop& event_loop, Options opts)
-      : loop(event_loop), options(std::move(opts)), lifetime(this) {
+      : loop(event_loop),
+        options(std::move(opts)),
+        resolved_agent_dir(daemon_detail::ResolveCurrentAgentDir(
+            options.runtime.resources.config_dir)),
+        lifetime(this) {
     if (options.socket_path.empty()) {
       options.socket_path = ResolveDefaultDaemonSocketPath();
     }
@@ -507,6 +984,47 @@ struct DaemonServer::Impl {
       it->second->fd.Close();
     }
     clients.erase(it);
+
+    const auto weak = lifetime.Weak();
+    std::vector<std::string> affected_keys;
+    for (const auto& [k, s] : sessions) {
+      if ((s->active_run.has_value() && s->active_run->client_id == cid) ||
+          s->attached_client_id == cid) {
+        affected_keys.push_back(k);
+      }
+    }
+    for (const std::string& key : affected_keys) {
+      if (!weak.Alive()) return;
+      const auto sit = sessions.find(key);
+      if (sit == sessions.end()) continue;
+      ResidentSession& sess = *sit->second;
+      const bool ephemeral =
+          sess.active_run.has_value() && sess.active_run->close_after_run;
+      sess.next_prompt_timer.Cancel();
+      sess.active_run.reset();
+      sess.attached_client_id.reset();
+      if (sess.channel->Snapshot().status ==
+          pike::session::SessionStatus::kRunning) {
+        (void)sess.channel->Submit(
+            pike::session::SessionCommand{pike::session::InterruptRun{}});
+        if (!weak.Alive()) return;
+      }
+      if (ephemeral) {
+        if (in_session_event_key == key) {
+          if (const auto sit2 = sessions.find(key); sit2 != sessions.end()) {
+            sit2->second->next_prompt_timer.ScheduleAfter(
+                loop, std::chrono::milliseconds{0}, [weak, key]() {
+                  if (Impl* self = weak.Get(); self != nullptr) {
+                    self->sessions.erase(key);
+                  }
+                });
+          }
+        } else {
+          sessions.erase(key);
+        }
+      }
+    }
+
     if (shutdown_requested && clients.empty()) {
       CompleteStop();
     }
@@ -607,30 +1125,88 @@ struct DaemonServer::Impl {
     }
   }
 
-  pike::Result<ResidentSession*> OpenOrReuseSession(const std::string& key,
-                                                    const std::string& cwd,
-                                                    const std::string& model,
-                                                    bool in_memory,
-                                                    bool& out_reused) {
+  pike::Result<ResidentSession*> OpenOrReuseSession(
+      const std::string& key, const daemon_detail::DaemonRequestWire& req,
+      bool& out_reused) {
     if (const auto it = sessions.find(key); it != sessions.end()) {
       out_reused = true;
       return it->second.get();
     }
     out_reused = false;
     auto opts = options.runtime;
-    opts.session =
-        in_memory ? pike::session::SessionOpenSpec::InMemory()
-                  : pike::session::SessionOpenSpec{
-                        .mode = pike::session::SessionOpenSpec::Mode::kNew};
+    if (req.session_mode.has_value()) {
+      PIKE_ASSIGN_OR_RETURN(
+          opts.session.mode,
+          daemon_detail::ParseSessionOpenMode(*req.session_mode));
+      opts.session.session_arg = req.session_arg;
+      opts.session.session_id = req.session_id;
+      opts.session.session_dir = req.session_dir;
+      opts.session.name = req.session_name;
+    } else {
+      opts.session =
+          req.in_memory
+              ? pike::session::SessionOpenSpec::InMemory()
+              : pike::session::SessionOpenSpec{
+                    .mode = pike::session::SessionOpenSpec::Mode::kNew};
+    }
     opts.prepare_exec_catalog = false;
     opts.async_mcp_startup = true;
-    if (!cwd.empty()) {
-      opts.session.cwd = cwd;
-      opts.resources.cwd = cwd;
+    if (!req.cwd.empty()) {
+      opts.session.cwd = req.cwd;
+      opts.resources.cwd = req.cwd;
     }
-    if (!model.empty()) {
-      opts.model_pattern = model;
+    if (!req.provider.empty()) {
+      opts.provider_override = req.provider;
     }
+    if (!req.model.empty()) {
+      opts.model_pattern = req.model;
+    }
+    if (!req.models.empty()) {
+      opts.model_scope_patterns = req.models;
+    }
+    if (req.thinking.has_value()) {
+      const auto lvl = pike::ai::ParseThinkingLevel(*req.thinking);
+      if (!lvl.has_value()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "invalid thinking level '" + *req.thinking + "'");
+      }
+      opts.thinking_level = lvl;
+    }
+    if (req.offline.has_value()) {
+      opts.offline = opts.offline || *req.offline;
+    }
+    if (req.has_runtime_flags) {
+      opts.tools.tools = req.tools;
+      opts.tools.exclude_tools = req.exclude_tools;
+      opts.tools.no_builtin_tools = req.no_builtin_tools.value_or(false);
+      opts.tools.no_tools = req.no_tools.value_or(false);
+      opts.tools.no_mcp = req.no_mcp.value_or(false);
+      opts.resources.project_trust_override = req.project_trust;
+      opts.resources.no_context_files = req.no_context_files.value_or(false);
+      opts.resources.no_skills = req.no_skills.value_or(false);
+      opts.resources.no_prompt_templates =
+          req.no_prompt_templates.value_or(false);
+      opts.resources.no_themes = req.no_themes.value_or(false);
+    }
+
+    const SessionCreationProfile creation{
+        .canonical_cwd = {},
+        .canonical_session_dir =
+            req.session_dir.empty()
+                ? std::string{}
+                : pike::config::CanonicalizePath(req.session_dir),
+        .session_arg = req.session_arg,
+        .persisted = opts.session.mode !=
+                     pike::session::SessionOpenSpec::Mode::kInMemory,
+        .has_runtime_flags = req.has_runtime_flags,
+        .tools = opts.tools,
+        .project_trust_override = opts.resources.project_trust_override,
+        .no_context_files = opts.resources.no_context_files,
+        .no_skills = opts.resources.no_skills,
+        .no_prompt_templates = opts.resources.no_prompt_templates,
+        .no_themes = opts.resources.no_themes,
+    };
+
     if (shared_http == nullptr) {
       PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
                             pike::HttpClient::Create(loop));
@@ -643,6 +1219,9 @@ struct DaemonServer::Impl {
     sess->key = key;
     sess->cwd = ch->Snapshot().cwd;
     sess->model = ch->Snapshot().model;
+    sess->creation = creation;
+    sess->creation.canonical_cwd = pike::config::CanonicalizePath(sess->cwd);
+    sess->creation.persisted = ch->Snapshot().persisted;
     sess->channel = std::move(ch);
     ResidentSession* raw = sess.get();
     const auto weak = lifetime.Weak();
@@ -656,52 +1235,478 @@ struct DaemonServer::Impl {
     return raw;
   }
 
-  void OnSessionEvent(const std::string& key,
-                      const pike::session::ReadModelEvent& event) {
+  pike::Status ValidateAndApplyReuse(
+      ResidentSession& sess, const daemon_detail::DaemonRequestWire& req) {
+    if (sess.active_run.has_value() || sess.attached_client_id.has_value() ||
+        sess.channel->Snapshot().status ==
+            pike::session::SessionStatus::kRunning) {
+      return pike::Fail(pike::ErrorCode::kBusy,
+                        "session '" + sess.key +
+                            "' is busy (already attached to another client)");
+    }
+
+    if (!req.cwd.empty()) {
+      const std::string req_cwd = pike::config::CanonicalizePath(req.cwd);
+      if (req_cwd != sess.creation.canonical_cwd) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key + "' cwd mismatch (session='" +
+                sess.creation.canonical_cwd + "', request='" + req_cwd + "')");
+      }
+    }
+
+    const auto& snap = sess.channel->Snapshot();
+    if (req.session_mode.has_value()) {
+      PIKE_ASSIGN_OR_RETURN(
+          const auto req_mode,
+          daemon_detail::ParseSessionOpenMode(*req.session_mode));
+      using Mode = pike::session::SessionOpenSpec::Mode;
+      if (req_mode == Mode::kFork) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "keyed session '" + sess.key +
+                              "' cannot be reused with explicit --fork target");
+      }
+      if (req_mode == Mode::kOpen && req.session_arg != snap.session_id &&
+          req.session_arg != sess.creation.session_arg) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key + "' --session target mismatch");
+      }
+      if (req_mode == Mode::kSessionId && req.session_id != snap.session_id) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key + "' --session-id mismatch");
+      }
+      if (req_mode == Mode::kInMemory && snap.persisted) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "keyed session '" + sess.key +
+                              "' is persisted and cannot be reused with "
+                              "--no-session");
+      }
+    }
+    if (!req.session_dir.empty()) {
+      const std::string req_sdir =
+          pike::config::CanonicalizePath(req.session_dir);
+      const std::string sess_sdir =
+          !sess.creation.canonical_session_dir.empty()
+              ? sess.creation.canonical_session_dir
+          : !sess.channel->SessionDir().empty()
+              ? pike::config::CanonicalizePath(sess.channel->SessionDir())
+              : std::string{};
+      if (req_sdir != sess_sdir) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key + "' --session-dir mismatch");
+      }
+    }
+
+    if (req.has_runtime_flags) {
+      const auto& c = sess.creation;
+      if (req.tools != c.tools.tools) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "keyed session '" + sess.key +
+                              "' tool configuration mismatch (--tools)");
+      }
+      if (req.exclude_tools != c.tools.exclude_tools) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key +
+                "' tool configuration mismatch (--exclude-tools)");
+      }
+      if (req.no_builtin_tools.value_or(false) != c.tools.no_builtin_tools) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key +
+                "' tool configuration mismatch (--no-builtin-tools)");
+      }
+      if (req.no_tools.value_or(false) != c.tools.no_tools) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "keyed session '" + sess.key +
+                              "' tool configuration mismatch (--no-tools)");
+      }
+      if (req.no_mcp.value_or(false) != c.tools.no_mcp) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "keyed session '" + sess.key +
+                              "' MCP configuration mismatch (--no-mcp)");
+      }
+      if (req.project_trust != c.project_trust_override) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key +
+                "' Project Trust mismatch (--approve/--no-approve)");
+      }
+      if (req.no_context_files.value_or(false) != c.no_context_files) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key +
+                "' resource configuration mismatch (--no-context-files)");
+      }
+      if (req.no_skills.value_or(false) != c.no_skills) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key +
+                "' resource configuration mismatch (--no-skills)");
+      }
+      if (req.no_prompt_templates.value_or(false) != c.no_prompt_templates) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key +
+                "' resource configuration mismatch (--no-prompt-templates)");
+      }
+      if (req.no_themes.value_or(false) != c.no_themes) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "keyed session '" + sess.key +
+                "' resource configuration mismatch (--no-themes)");
+      }
+    }
+
+    std::optional<pike::ai::ThinkingLevel> parsed_thinking;
+    if (req.thinking.has_value()) {
+      parsed_thinking = pike::ai::ParseThinkingLevel(*req.thinking);
+      if (!parsed_thinking.has_value()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "invalid thinking level '" + *req.thinking + "'");
+      }
+    }
+
+    if (!req.model.empty()) {
+      std::string pattern = req.model;
+      if (!req.provider.empty() && pattern.find('/') == std::string::npos) {
+        pattern = req.provider + "/" + pattern;
+      }
+      PIKE_ASSIGN_OR_RETURN(const pike::ai::ResolvedSelection sel,
+                            sess.channel->Models().Catalog().ResolveSelection(
+                                pike::ai::SelectionSpec{
+                                    .model_pattern = pattern,
+                                    .explicit_thinking = parsed_thinking,
+                                    .provider_hint = req.provider,
+                                }));
+      if (!sel.model_key.empty()) {
+        PIKE_TRY(sess.channel->SwitchModel(sel.model_key));
+        sess.model = sess.channel->Snapshot().model;
+      }
+      if (sel.thinking_level.has_value()) {
+        PIKE_TRY(sess.channel->Submit(pike::session::SessionCommand{
+            pike::session::SetThinkingLevel{.level = *sel.thinking_level}}));
+      }
+    } else if (parsed_thinking.has_value()) {
+      PIKE_TRY(sess.channel->Submit(pike::session::SessionCommand{
+          pike::session::SetThinkingLevel{.level = *parsed_thinking}}));
+    }
+
+    if (!req.session_name.empty() && req.session_name != snap.session_name) {
+      PIKE_TRY(sess.channel->Submit(pike::session::SessionCommand{
+          pike::session::SetSessionName{.name = req.session_name}}));
+    }
+    return pike::Ok();
+  }
+
+  void SubmitNextBatchPrompt(const std::string& key) {
+    const auto weak = lifetime.Weak();
     const auto it = sessions.find(key);
     if (it == sessions.end()) return;
     ResidentSession& sess = *it->second;
     if (!sess.active_run.has_value()) return;
+    if (sess.active_run->next_prompt_index >= sess.active_run->prompts.size()) {
+      return;
+    }
+    const std::string prompt =
+        sess.active_run->prompts[sess.active_run->next_prompt_index++];
+    const auto submitted = sess.channel->Submit(pike::session::SessionCommand{
+        pike::session::SubmitPrompt{.prompt = prompt, .reject_if_busy = true}});
+    if (!weak.Alive()) return;
+    if (!submitted.has_value()) {
+      const auto it2 = sessions.find(key);
+      if (it2 == sessions.end()) return;
+      auto& active = it2->second->active_run;
+      if (!active.has_value()) return;
+      PendingRun run = std::move(*active);
+      active.reset();
+      it2->second->attached_client_id.reset();
+      SendLine(run.client_id,
+               daemon_detail::MakeErrorResponse(run.request_id, "daemon_run",
+                                                submitted.error().Format()));
+      if (!weak.Alive()) return;
+      if (run.close_after_run) {
+        sessions.erase(key);
+      }
+    }
+  }
+
+  void OnSessionEvent(const std::string& key,
+                      const pike::session::ReadModelEvent& event) {
+    const auto weak = lifetime.Weak();
+    const std::string prev_event_key = in_session_event_key;
+    in_session_event_key = key;
+    auto restore_event_key = [&]() {
+      if (weak.Alive()) in_session_event_key = prev_event_key;
+    };
+    auto lookup = [&]() -> ResidentSession* {
+      const auto it = sessions.find(key);
+      return it != sessions.end() ? it->second.get() : nullptr;
+    };
+    ResidentSession* sess = lookup();
+    if (sess == nullptr || !sess->active_run.has_value()) {
+      restore_event_key();
+      return;
+    }
+    const std::uint64_t run_client_id = sess->active_run->client_id;
+
+    if (sess->active_run->stream_events) {
+      std::vector<std::string> lines;
+      sess->active_run->emitter.OnEvent(event, sess->channel->Snapshot(), lines,
+                                        sess->channel->Models().Catalog());
+      for (const std::string& line : lines) {
+        SendLine(run_client_id, line);
+        if (!weak.Alive()) return;
+        sess = lookup();
+        if (sess == nullptr || !sess->active_run.has_value() ||
+            sess->active_run->client_id != run_client_id) {
+          restore_event_key();
+          return;
+        }
+      }
+    }
+
     const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
-    if (patch == nullptr) return;
+    if (patch == nullptr) {
+      restore_event_key();
+      return;
+    }
+    if (std::holds_alternative<pike::session::PromptAdmitted>(patch->payload)) {
+      sess->active_run->text.clear();
+      restore_event_key();
+      return;
+    }
     if (const auto* appended =
             std::get_if<pike::session::RecordAppended>(&patch->payload)) {
       if (const auto* turn = std::get_if<pike::session::AssistantTurnRecord>(
               &appended->record)) {
-        ++sess.active_run->turns;
-        sess.active_run->text = turn->text;
-        if (turn->usage)
-          daemon_detail::AddUsage(sess.active_run->usage, *turn->usage);
+        ++sess->active_run->turns;
+        sess->active_run->text = turn->text;
+        if (turn->usage) {
+          daemon_detail::AddUsage(sess->active_run->usage, *turn->usage);
+        }
       }
+      restore_event_key();
       return;
     }
     const auto* finished =
         std::get_if<pike::session::RunFinished>(&patch->payload);
-    if (finished == nullptr) return;
+    if (finished == nullptr) {
+      restore_event_key();
+      return;
+    }
 
-    PendingRun run = std::move(*sess.active_run);
-    sess.active_run.reset();
-    const auto snap = sess.channel->Snapshot();
+    sess->active_run->finish_reason = finished->finish_reason;
+    if (finished->outcome == pike::session::RunOutcome::kCompleted &&
+        sess->active_run->next_prompt_index <
+            sess->active_run->prompts.size()) {
+      sess->next_prompt_timer.ScheduleAfter(
+          loop, std::chrono::milliseconds{0}, [weak, key]() {
+            if (Impl* self = weak.Get(); self != nullptr) {
+              self->SubmitNextBatchPrompt(key);
+            }
+          });
+      restore_event_key();
+      return;
+    }
+
+    PendingRun run = std::move(*sess->active_run);
+    sess->active_run.reset();
+    sess->attached_client_id.reset();
+    const auto snap = sess->channel->Snapshot();
     const std::string_view status =
         finished->outcome == pike::session::RunOutcome::kCompleted ? "completed"
         : finished->outcome == pike::session::RunOutcome::kAborted ? "aborted"
                                                                    : "error";
+    std::string error_text = finished->error_message;
+    if (finished->outcome == pike::session::RunOutcome::kError) {
+      if (const auto last_err = sess->channel->LastRunError()) {
+        error_text = pike::FormatError(*last_err);
+      } else if (!finished->error_code.empty()) {
+        error_text = pike::StrCat(
+            {"Error[", finished->error_code, "]: ", finished->error_message});
+      }
+    }
     const std::string resp = daemon_detail::MakeOkResponse(
         run.request_id, "daemon_run", [&](pike::json::Writer& w) {
           w.Field("key", run.session_key);
           w.Field("session_id", snap.session_id);
           w.Field("status", status);
+          w.Field("finish_reason",
+                  daemon_detail::FinishReasonName(run.finish_reason));
           w.Field("turns", run.turns);
           w.Field("text", run.text);
           w.Key("usage");
           pike::session::WriteTokenUsageJson(w, run.usage, true);
-          if (!finished->error_message.empty()) {
-            w.Field("error", finished->error_message);
+          if (!error_text.empty()) {
+            w.Field("error", error_text);
+          }
+          if (!finished->error_code.empty()) {
+            w.Field("error_code", finished->error_code);
+          }
+          if (!run.stream_events && !run.warnings.empty()) {
+            w.StrArrayField("warnings", run.warnings);
           }
         });
     SendLine(run.client_id, resp);
+    if (!weak.Alive()) return;
+    restore_event_key();
     if (run.close_after_run) {
       sessions.erase(key);
+    }
+  }
+
+  void HandleCloseSession(std::uint64_t cid,
+                          const daemon_detail::DaemonRequestWire& req) {
+    const auto it = sessions.find(req.key);
+    if (it == sessions.end()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_close_session",
+                        "unknown daemon session key '" + req.key + "'"));
+      return;
+    }
+    if ((it->second->active_run.has_value() ||
+         it->second->attached_client_id.has_value()) &&
+        !req.force) {
+      SendLine(cid,
+               daemon_detail::MakeErrorResponse(
+                   req.id, "daemon_close_session",
+                   "session '" + req.key +
+                       "' has a run in flight (pass force: true to abort)"));
+      return;
+    }
+    const auto weak = lifetime.Weak();
+    if (it->second->active_run.has_value()) {
+      (void)it->second->channel->Submit(
+          pike::session::SessionCommand{pike::session::InterruptRun{}});
+      if (!weak.Alive()) return;
+    }
+    if (const auto it2 = sessions.find(req.key); it2 != sessions.end()) {
+      auto& active = it2->second->active_run;
+      if (active.has_value()) {
+        PendingRun run = std::move(*active);
+        active.reset();
+        it2->second->attached_client_id.reset();
+        const auto snap = it2->second->channel->Snapshot();
+        SendLine(run.client_id,
+                 daemon_detail::MakeOkResponse(
+                     run.request_id, "daemon_run", [&](pike::json::Writer& w) {
+                       w.Field("key", run.session_key);
+                       w.Field("session_id", snap.session_id);
+                       w.Field("status", "aborted");
+                       w.Field("finish_reason", "stop");
+                       w.Field("turns", run.turns);
+                       w.Field("text", run.text);
+                       w.Key("usage");
+                       pike::session::WriteTokenUsageJson(w, run.usage, true);
+                       w.Field("error", "Request aborted");
+                     }));
+        if (!weak.Alive()) return;
+      }
+      sessions.erase(req.key);
+    }
+    SendLine(cid, daemon_detail::MakeOkResponse(
+                      req.id, "daemon_close_session",
+                      [&](pike::json::Writer& w) { w.Field("key", req.key); }));
+  }
+
+  void HandleDaemonRun(std::uint64_t cid,
+                       const daemon_detail::DaemonRequestWire& req) {
+    std::vector<std::string> batch_prompts = req.prompts;
+    if (batch_prompts.empty() && !req.prompt.empty()) {
+      batch_prompts.push_back(req.prompt);
+    }
+    if (batch_prompts.empty()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_run",
+                        "daemon_run requires non-empty 'prompt' or 'prompts'"));
+      return;
+    }
+    const bool ephemeral = req.key.empty();
+    const std::string key =
+        ephemeral ? ("__ephemeral_" + std::to_string(++next_ephemeral_id))
+                  : req.key;
+    bool reused = false;
+    auto sess = OpenOrReuseSession(key, req, reused);
+    if (!sess.has_value()) {
+      SendLine(cid,
+               daemon_detail::MakeErrorResponse(
+                   req.id, "daemon_run", sess.error().Format(), "startup"));
+      return;
+    }
+    if (reused) {
+      if (const auto v = ValidateAndApplyReuse(**sess, req); !v.has_value()) {
+        SendLine(cid, daemon_detail::MakeErrorResponse(req.id, "daemon_run",
+                                                       v.error().Format()));
+        return;
+      }
+    } else if ((*sess)->active_run.has_value() ||
+               (*sess)->attached_client_id.has_value() ||
+               (*sess)->channel->Snapshot().status ==
+                   pike::session::SessionStatus::kRunning) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_run",
+                        "session '" + key +
+                            "' is busy (already attached to another client)"));
+      return;
+    }
+
+    std::vector<std::string> warnings;
+    if (!reused) {
+      warnings = daemon_detail::CollectStartupWarnings(*(*sess)->channel);
+    }
+    if (req.stream_events) {
+      const auto weak = lifetime.Weak();
+      for (const std::string& w : warnings) {
+        SendLine(cid, daemon_detail::MakeWarningLine(w));
+        if (!weak.Alive() || !clients.contains(cid)) {
+          if (ephemeral) sessions.erase(key);
+          return;
+        }
+      }
+      const auto& snap = (*sess)->channel->Snapshot();
+      if (snap.persisted) {
+        SendLine(cid, pike::session::EncodeSessionHeaderJson(
+                          snap.session_id, snap.session_timestamp, snap.cwd,
+                          snap.parent_session));
+        if (!weak.Alive() || !clients.contains(cid)) {
+          if (ephemeral) sessions.erase(key);
+          return;
+        }
+      }
+    }
+
+    std::vector<pike::ai::ImageBlock> first_images;
+    first_images.reserve(req.images.size());
+    for (const auto& img : req.images) {
+      first_images.push_back({.data = img.data, .mime_type = img.mime_type});
+    }
+    const std::string first_prompt = batch_prompts[0];
+    (*sess)->attached_client_id = cid;
+    (*sess)->active_run = PendingRun{
+        .client_id = cid,
+        .request_id = req.id,
+        .session_key = key,
+        .close_after_run = ephemeral,
+        .stream_events = req.stream_events,
+        .prompts = std::move(batch_prompts),
+        .next_prompt_index = 1U,
+        .warnings = std::move(warnings),
+    };
+    const auto submitted =
+        (*sess)->channel->Submit(pike::session::SessionCommand{
+            pike::session::SubmitPrompt{.prompt = first_prompt,
+                                        .images = std::move(first_images),
+                                        .reject_if_busy = true}});
+    if (!submitted.has_value()) {
+      (*sess)->active_run.reset();
+      (*sess)->attached_client_id.reset();
+      if (ephemeral) sessions.erase(key);
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_run", submitted.error().Format()));
     }
   }
 
@@ -726,6 +1731,7 @@ struct DaemonServer::Impl {
                           w.Field("clients", st.connected_clients);
                           w.Field("requests_handled", st.requests_handled);
                           w.Field("socket", options.socket_path);
+                          w.Field("agent_dir", resolved_agent_dir);
                         }));
       return;
     }
@@ -764,13 +1770,19 @@ struct DaemonServer::Impl {
         return;
       }
       bool reused = false;
-      auto sess = OpenOrReuseSession(req.key, req.cwd, req.model, req.in_memory,
-                                     reused);
+      auto sess = OpenOrReuseSession(req.key, req, reused);
       if (!sess.has_value()) {
         SendLine(cid,
                  daemon_detail::MakeErrorResponse(req.id, "daemon_open_session",
                                                   sess.error().Format()));
         return;
+      }
+      if (reused) {
+        if (const auto v = ValidateAndApplyReuse(**sess, req); !v.has_value()) {
+          SendLine(cid, daemon_detail::MakeErrorResponse(
+                            req.id, "daemon_open_session", v.error().Format()));
+          return;
+        }
       }
       const auto snap = (*sess)->channel->Snapshot();
       SendLine(cid,
@@ -786,73 +1798,12 @@ struct DaemonServer::Impl {
     }
 
     if (req.type == "daemon_close_session") {
-      const auto it = sessions.find(req.key);
-      if (it == sessions.end()) {
-        SendLine(cid, daemon_detail::MakeErrorResponse(
-                          req.id, "daemon_close_session",
-                          "unknown daemon session key '" + req.key + "'"));
-        return;
-      }
-      if (it->second->active_run.has_value() && !req.force) {
-        SendLine(cid,
-                 daemon_detail::MakeErrorResponse(
-                     req.id, "daemon_close_session",
-                     "session '" + req.key +
-                         "' has a run in flight (pass force: true to abort)"));
-        return;
-      }
-      if (it->second->active_run.has_value()) {
-        (void)it->second->channel->Submit(
-            pike::session::SessionCommand{pike::session::InterruptRun{}});
-      }
-      sessions.erase(it);
-      SendLine(cid,
-               daemon_detail::MakeOkResponse(
-                   req.id, "daemon_close_session",
-                   [&](pike::json::Writer& w) { w.Field("key", req.key); }));
+      HandleCloseSession(cid, req);
       return;
     }
 
     if (req.type == "daemon_run") {
-      if (req.prompt.empty()) {
-        SendLine(cid, daemon_detail::MakeErrorResponse(
-                          req.id, "daemon_run",
-                          "daemon_run requires non-empty 'prompt'"));
-        return;
-      }
-      const bool ephemeral = req.key.empty();
-      const std::string key =
-          ephemeral ? ("__ephemeral_" + std::to_string(++next_ephemeral_id))
-                    : req.key;
-      bool reused = false;
-      auto sess =
-          OpenOrReuseSession(key, req.cwd, req.model, req.in_memory, reused);
-      if (!sess.has_value()) {
-        SendLine(cid, daemon_detail::MakeErrorResponse(req.id, "daemon_run",
-                                                       sess.error().Format()));
-        return;
-      }
-      if ((*sess)->active_run.has_value()) {
-        SendLine(cid, daemon_detail::MakeErrorResponse(
-                          req.id, "daemon_run",
-                          "session '" + key + "' already has a run in flight"));
-        return;
-      }
-      (*sess)->active_run = PendingRun{
-          .client_id = cid,
-          .request_id = req.id,
-          .session_key = key,
-          .close_after_run = ephemeral,
-      };
-      const auto submitted = (*sess)->channel->Submit(
-          pike::session::SessionCommand{pike::session::SubmitPrompt{
-              .prompt = req.prompt, .reject_if_busy = true}});
-      if (!submitted.has_value()) {
-        (*sess)->active_run.reset();
-        if (ephemeral) sessions.erase(key);
-        SendLine(cid, daemon_detail::MakeErrorResponse(
-                          req.id, "daemon_run", submitted.error().Format()));
-      }
+      HandleDaemonRun(cid, req);
       return;
     }
 
@@ -873,6 +1824,7 @@ struct DaemonServer::Impl {
 
   pike::EventLoop& loop;
   Options options;
+  std::string resolved_agent_dir{};
   pike::LifetimeOwner<Impl> lifetime;
   pike::UniqueFd listen_fd{};
   pike::UniqueFd signal_fd{};
@@ -886,11 +1838,12 @@ struct DaemonServer::Impl {
   std::uint64_t next_client_id{0};
   std::uint64_t next_ephemeral_id{0};
   std::uint64_t requests_handled{0};
-  std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};
-  // Declared before sessions so every ResidentSession tears down before the
-  // shared HTTP/2 + TLS connection pool is released.
+  std::string in_session_event_key{};
+  // Declared in strict RAII teardown order (reverse destruction):
+  // clients -> sessions -> shared_http.
   std::unique_ptr<pike::HttpClient> shared_http{};
   std::unordered_map<std::string, std::unique_ptr<ResidentSession>> sessions{};
+  std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};
 };
 
 DaemonServer::DaemonServer(pike::EventLoop& loop, Options options)
@@ -1019,6 +1972,414 @@ pike::Result<std::string> SendDaemonRequest(std::string_view socket_path,
                       "pike daemon returned no response");
   }
   return std::move(*response);
+}
+
+namespace daemon_detail {
+
+pike::Result<pike::UniqueFd> ConnectAndVerifyDaemonProfile(
+    pike::EventLoop& loop, std::string_view socket_path,
+    std::string_view config_dir_override) {
+  PIKE_ASSIGN_OR_RETURN(
+      pike::UniqueFd fd,
+      ConnectUnixSocket(loop, socket_path,
+                        pike::EventLoop::Now() + std::chrono::seconds{2}));
+  PIKE_ASSIGN_OR_RETURN(
+      const std::string ping_res,
+      SendOneLineOnConnectedFd(
+          loop, fd.Get(), R"({"id":"ping","type":"daemon_ping"})",
+          pike::EventLoop::Now() + std::chrono::seconds{5}));
+  const auto ping_doc = pike::json::ParseDoc(ping_res);
+  if (!ping_doc.has_value() || !ping_doc->Root().IsObject() ||
+      !ping_doc->Root().GetBool("success").value_or(false)) {
+    return pike::Fail(pike::ErrorCode::kIoError, "pike daemon ping failed");
+  }
+  const std::string daemon_agent_raw{
+      ping_doc->Root().Find("data").GetString("agent_dir").value_or("")};
+  const std::string daemon_agent_dir =
+      daemon_agent_raw.empty()
+          ? std::string{}
+          : pike::config::CanonicalizePath(daemon_agent_raw);
+  const std::string client_agent_dir =
+      ResolveCurrentAgentDir(config_dir_override);
+  if (daemon_agent_dir.empty() || daemon_agent_dir != client_agent_dir) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        pike::StrCat({"pike daemon profile mismatch (daemon agent_dir='",
+                      daemon_agent_dir, "', client agent_dir='",
+                      client_agent_dir, "')"}));
+  }
+  return fd;
+}
+
+class PrintDaemonStreamClient {
+ public:
+  PrintDaemonStreamClient(pike::EventLoop& l, pike::UniqueFd sock_fd,
+                          bool json_output)
+      : loop_(l), fd_(std::move(sock_fd)), json_mode_(json_output) {}
+
+  int Run(std::string_view req_json) {
+    if (json_mode_) {
+      if (const auto nb = EnableNonBlockingStdout(STDOUT_FILENO);
+          !nb.has_value()) {
+        detail::EmitErr("Error: failed to initialize stdout: " +
+                        nb.error().message);
+        return 1;
+      }
+    }
+    if (const auto enq = sock_framer_.EnqueueLine(req_json); !enq.has_value()) {
+      detail::EmitErr("Error: " + enq.error().message);
+      return 1;
+    }
+
+    op_ = loop_.CreateOp();
+    ScopedSignalFd sig_guard{loop_};
+    if (const auto sig_st = sig_guard.Install([this](int signo) {
+          caught_signal_ = signo;
+          CloseSocket();
+          loop_.Complete(op_);
+        });
+        !sig_st.has_value()) {
+      detail::EmitErr("Error: " + sig_st.error().message);
+      return 1;
+    }
+
+    const auto reg_sock = loop_.RegisterFd(
+        fd_.Get(), EPOLLIN | EPOLLOUT | EPOLLRDHUP,
+        [this](std::uint32_t events) { OnSocketEvent(events); });
+    if (!reg_sock.has_value()) {
+      detail::EmitErr("Error: " + reg_sock.error().message);
+      return 1;
+    }
+
+    FlushSocketOut();
+    if (!IsDone()) {
+      const pike::Status wait =
+          loop_.RunUntil(op_, pike::EventLoop::Now() + std::chrono::hours{24});
+      if (!wait.has_value() && !IsDone()) {
+        io_err_ = wait.error();
+      }
+    }
+    CloseSocket();
+    sig_guard.Close();
+    DrainStdout();
+    return FinishExitCode();
+  }
+
+ private:
+  [[nodiscard]] bool IsDone() const noexcept {
+    return final_response_.has_value() || io_err_.has_value() ||
+           caught_signal_ != 0 || stdout_write_failed_;
+  }
+
+  void CloseSocket() noexcept {
+    if (fd_.Valid()) {
+      (void)loop_.RemoveFd(fd_.Get());
+      fd_.Close();
+    }
+  }
+
+  void DisarmStdoutWatch() noexcept {
+    if (stdout_watch_armed_) {
+      (void)loop_.RemoveFd(STDOUT_FILENO);
+      stdout_watch_armed_ = false;
+    }
+  }
+
+  void FailIo(pike::Error err) {
+    if (!io_err_.has_value()) io_err_ = std::move(err);
+    loop_.Complete(op_);
+  }
+
+  void FailStdout(std::string_view msg) {
+    stdout_write_failed_ = true;
+    stdout_framer_.ClearOutbound();
+    DisarmStdoutWatch();
+    detail::EmitErr(pike::StrCat({"Error: failed to write stdout: ", msg}));
+    CloseSocket();
+    loop_.Complete(op_);
+  }
+
+  void FlushStdout() {
+    if (!json_mode_ || stdout_write_failed_ ||
+        !stdout_framer_.HasPendingWrite()) {
+      return;
+    }
+    const auto res = stdout_framer_.FlushToFd(STDOUT_FILENO);
+    if (!res.has_value()) {
+      FailStdout(res.error().message);
+      return;
+    }
+    if (*res) {
+      DisarmStdoutWatch();
+      return;
+    }
+    if (!stdout_watch_armed_) {
+      const auto reg =
+          loop_.RegisterFd(STDOUT_FILENO, EPOLLOUT | EPOLLERR | EPOLLHUP,
+                           [this](std::uint32_t ev) {
+                             if ((ev & EPOLLERR) != 0U) {
+                               FailStdout("stream error");
+                               return;
+                             }
+                             FlushStdout();
+                           });
+      if (!reg.has_value()) {
+        FailStdout(reg.error().message);
+        return;
+      }
+      stdout_watch_armed_ = true;
+    }
+  }
+
+  void FlushSocketOut() {
+    if (!fd_.Valid() || !sock_framer_.HasPendingWrite()) return;
+    const auto res = sock_framer_.FlushToFd(fd_.Get());
+    if (!res.has_value()) {
+      FailIo(res.error());
+      return;
+    }
+    if (!sock_framer_.HasPendingWrite() && sock_write_armed_) {
+      sock_write_armed_ = false;
+      (void)loop_.ModifyFd(fd_.Get(), EPOLLIN | EPOLLRDHUP);
+    }
+  }
+
+  void HandleDaemonLine(std::string_view line) {
+    if (IsDone()) return;
+    const auto doc = pike::json::ParseDoc(line);
+    if (doc.has_value() && doc->Root().IsObject()) {
+      const auto type = doc->Root().GetString("type");
+      if (type == "response" &&
+          doc->Root().GetString("command") == "daemon_run") {
+        final_response_ = std::string{line};
+        loop_.Complete(op_);
+        return;
+      }
+      if (type == "daemon_warning") {
+        if (const auto msg = doc->Root().GetString("message");
+            msg.has_value() && !msg->empty()) {
+          detail::EmitErr(pike::StrCat({"Warning: ", *msg}));
+        }
+        return;
+      }
+    }
+    if (json_mode_) {
+      if (const auto enq = stdout_framer_.EnqueueLine(line); !enq.has_value()) {
+        FailStdout(enq.error().message);
+        return;
+      }
+      FlushStdout();
+    }
+  }
+
+  void OnSocketEvent(std::uint32_t events) {
+    if (IsDone()) return;
+    if ((events & EPOLLOUT) != 0U) {
+      FlushSocketOut();
+      if (IsDone()) return;
+    }
+    if ((events & EPOLLIN) != 0U && fd_.Valid()) {
+      ReadSocketLoop();
+      if (IsDone()) return;
+    }
+    if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0U && !IsDone()) {
+      FailIo(pike::MakeError(
+          pike::ErrorCode::kIoError,
+          "pike daemon closed connection before completing run"));
+    }
+  }
+
+  void ReadSocketLoop() {
+    std::array<char, kSocketReadChunkBytes> buf{};
+    for (;;) {
+      const ssize_t n = ::read(fd_.Get(), buf.data(), buf.size());
+      if (n > 0) {
+        const auto feed = sock_framer_.Feed(
+            std::string_view{buf.data(), static_cast<std::size_t>(n)},
+            [this](std::string_view line) { HandleDaemonLine(line); });
+        if (!feed.has_value()) {
+          FailIo(feed.error());
+          return;
+        }
+        if (IsDone()) return;
+        continue;
+      }
+      if (n == 0) {
+        FailIo(pike::MakeError(
+            pike::ErrorCode::kIoError,
+            "pike daemon closed connection before completing run"));
+        return;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+      FailIo(pike::MakeError(pike::ErrorCode::kIoError,
+                             std::string{"read() from daemon socket failed: "} +
+                                 std::strerror(errno)));
+      return;
+    }
+  }
+
+  void DrainStdout() {
+    DisarmStdoutWatch();
+    if (!json_mode_ || !stdout_framer_.HasPendingWrite() ||
+        stdout_write_failed_ || caught_signal_ != 0) {
+      return;
+    }
+    const pike::OpId drain_op = loop_.CreateOp();
+    const auto dreg = loop_.RegisterFd(
+        STDOUT_FILENO, EPOLLOUT | EPOLLERR | EPOLLHUP,
+        [this, drain_op](std::uint32_t ev) {
+          if ((ev & EPOLLERR) != 0U) {
+            stdout_write_failed_ = true;
+            loop_.Complete(drain_op);
+            return;
+          }
+          const auto fl = stdout_framer_.FlushToFd(STDOUT_FILENO);
+          if (!fl.has_value()) {
+            stdout_write_failed_ = true;
+            detail::EmitErr("Error: failed to write stdout: " +
+                            fl.error().message);
+            loop_.Complete(drain_op);
+            return;
+          }
+          if (*fl) loop_.Complete(drain_op);
+        });
+    if (!dreg.has_value()) {
+      stdout_write_failed_ = true;
+      return;
+    }
+    const auto drained = loop_.RunUntil(
+        drain_op, pike::EventLoop::Now() + std::chrono::seconds{30});
+    (void)loop_.RemoveFd(STDOUT_FILENO);
+    if (!drained.has_value()) stdout_write_failed_ = true;
+  }
+
+  [[nodiscard]] int FinishExitCode() const {
+    if (caught_signal_ != 0) return 128 + caught_signal_;
+    if (stdout_write_failed_) return 1;
+    if (io_err_.has_value()) {
+      detail::EmitErr(pike::FormatError(*io_err_));
+      return 1;
+    }
+    if (!final_response_.has_value()) {
+      detail::EmitErr("Error: pike daemon returned no response");
+      return 1;
+    }
+    return InterpretDaemonRunResponse(*final_response_, json_mode_);
+  }
+
+  static int InterpretDaemonRunResponse(std::string_view response_json,
+                                        bool json_mode) {
+    const auto doc = pike::json::ParseDoc(response_json);
+    if (!doc.has_value() || !doc->Root().IsObject()) {
+      detail::EmitErr("Error: invalid JSON response from pike daemon");
+      return 1;
+    }
+    const auto root = doc->Root();
+    if (!root.GetBool("success").value_or(false)) {
+      detail::EmitErr(std::string{
+          root.GetString("error").value_or("daemon request failed")});
+      return root.GetString("error_phase") == "startup" ? 2 : 1;
+    }
+    const auto data = root.Find("data");
+    if (const auto warns = data.Find("warnings"); warns.IsArray()) {
+      for (auto it = warns.ArrayIter(); it.Next();) {
+        if (const auto s = it.Value().AsString();
+            s.has_value() && !s->empty()) {
+          detail::EmitErr(pike::StrCat({"Warning: ", *s}));
+        }
+      }
+    }
+    const std::string_view status = data.GetString("status").value_or("error");
+    const std::string_view finish_reason =
+        data.GetString("finish_reason").value_or("stop");
+    if (status == "aborted") {
+      const std::string_view err = data.GetString("error").value_or("");
+      detail::EmitErr(err.empty() ? std::string_view{"Request aborted"} : err);
+      return 1;
+    }
+    if (status != "completed") {
+      const std::string_view err = data.GetString("error").value_or("");
+      const std::string_view code =
+          data.GetString("error_code").value_or("Internal");
+      detail::EmitErr(!err.empty()
+                          ? err
+                          : std::string_view{pike::StrCat(
+                                {"Error[", code, "]: prompt run failed"})});
+      return 1;
+    }
+    if (json_mode) {
+      return finish_reason == "length" ? 1 : 0;
+    }
+    if (const auto text = data.GetString("text");
+        text.has_value() && !text->empty()) {
+      detail::EmitOut(*text);
+      std::fflush(stdout);
+    }
+    if (finish_reason == "length") {
+      detail::EmitErr(
+          "Warning: response truncated: the model reached its output token "
+          "limit (finish reason: length)");
+      return 1;
+    }
+    return 0;
+  }
+
+  pike::EventLoop& loop_;
+  pike::UniqueFd fd_{};
+  bool json_mode_{false};
+  pike::OpId op_{0};
+  pike::PipeFramer stdout_framer_{pike::PipeFramerLimits{
+      .max_outbound_bytes = std::numeric_limits<std::size_t>::max(),
+  }};
+  pike::PipeFramer sock_framer_{pike::PipeFramerLimits{
+      .max_inbound_line_bytes = kMaxDaemonOutboundBytes,
+      .max_outbound_bytes = kMaxDaemonOutboundBytes,
+      .skip_empty_lines = true,
+  }};
+  bool stdout_watch_armed_{false};
+  bool stdout_write_failed_{false};
+  bool sock_write_armed_{true};
+  int caught_signal_{0};
+  std::optional<std::string> final_response_{};
+  std::optional<pike::Error> io_err_{};
+};
+
+}  // namespace daemon_detail
+
+std::optional<int> TryRunPrintViaDaemon(const PrintOptions& options,
+                                        const DaemonRouteOptions& route) {
+  if (route.mode == DaemonRoutingMode::kOff) {
+    return std::nullopt;
+  }
+  const bool require = route.mode == DaemonRoutingMode::kRequire;
+  auto fallback_or_fail = [&](std::string_view msg) -> std::optional<int> {
+    if (!require) return std::nullopt;
+    detail::EmitErr(pike::StrCat({"Error: ", msg}));
+    return 2;
+  };
+  if (const auto bypass = daemon_detail::FindDaemonBypassReason(options)) {
+    return fallback_or_fail(
+        pike::StrCat({"daemon routing cannot be used with ", *bypass,
+                      " (use --no-daemon or --daemon=auto)"}));
+  }
+
+  const std::string socket_path = route.socket_path.empty()
+                                      ? ResolveDefaultDaemonSocketPath()
+                                      : route.socket_path;
+  (void)::signal(SIGPIPE, SIG_IGN);
+  pike::EventLoop loop;
+  auto fd_res = daemon_detail::ConnectAndVerifyDaemonProfile(
+      loop, socket_path, options.runtime.resources.config_dir);
+  if (!fd_res.has_value()) {
+    return fallback_or_fail(fd_res.error().message);
+  }
+
+  const std::string req_json =
+      daemon_detail::BuildDaemonPrintRunRequest(options, route.session_key);
+  daemon_detail::PrintDaemonStreamClient client{
+      loop, std::move(*fd_res), options.output_mode == PrintOutputMode::kJson};
+  return client.Run(req_json);
 }
 
 std::string FormatDaemonHelp() {

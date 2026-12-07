@@ -2,12 +2,21 @@
 #include "TestDsl.hpp"
 #include "pike/cli/CliApp.hpp"
 #include "pike/cli/DaemonCommand.hpp"
+#include "pike/config/AgentPaths.hpp"
+#include "pike/support/ImageUtils.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -18,15 +27,147 @@ using namespace pike::cli;
 using namespace pike::test;
 using namespace pike::test::sse;
 
-testing::HttpResponseScript DaemonTextResponse(std::string_view text) {
+testing::HttpResponseScript DaemonTextResponse(
+    std::string_view text, std::string_view stop_reason = "end_turn") {
   return StreamBuilder{}
       .AnthropicMessageStart(17)
       .AnthropicText(0, text)
       .Event("content_block_stop", R"({"type":"content_block_stop","index":0})")
-      .AnthropicMessageDelta("end_turn", 9)
+      .AnthropicMessageDelta(stop_reason, 9)
       .AnthropicMessageStop()
       .Response();
 }
+
+// Sends one NDJSON line over AF_UNIX on `loop` (so LoopbackHttpServer keeps
+// pumping) and reads all NDJSON lines until a `type == "response"` line
+// arrives.
+std::vector<std::string> SendDaemonStreamingRequestOnLoop(
+    EventLoop& loop, std::string_view sock_path,
+    std::string_view request_json) {
+  UniqueFd fd{::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+  REQUIRE(fd.Valid());
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  REQUIRE(sock_path.size() < sizeof(addr.sun_path));
+  std::memcpy(addr.sun_path, sock_path.data(), sock_path.size());
+  const int rc = ::connect(fd.Get(), reinterpret_cast<const sockaddr*>(&addr),
+                           sizeof(addr));
+  REQUIRE((rc == 0 || errno == EINPROGRESS));
+  std::string out = std::string{request_json} + "\n";
+  std::string in_buf;
+  std::vector<std::string> collected;
+  const OpId done = loop.CreateOp();
+  REQUIRE(
+      loop.RegisterFd(
+              fd.Get(), EPOLLIN | EPOLLOUT | EPOLLRDHUP,
+              [&](std::uint32_t ev) {
+                if ((ev & EPOLLOUT) != 0U && !out.empty()) {
+                  const ssize_t n = ::write(fd.Get(), out.data(), out.size());
+                  if (n > 0) out.erase(0, static_cast<std::size_t>(n));
+                  if (out.empty()) {
+                    (void)loop.ModifyFd(fd.Get(), EPOLLIN | EPOLLRDHUP);
+                  }
+                }
+                if ((ev & EPOLLIN) != 0U) {
+                  char buf[4096];
+                  for (;;) {
+                    const ssize_t n = ::read(fd.Get(), buf, sizeof(buf));
+                    if (n > 0) {
+                      in_buf.append(buf, static_cast<std::size_t>(n));
+                      std::size_t nl = 0;
+                      while ((nl = in_buf.find('\n')) != std::string::npos) {
+                        std::string line = in_buf.substr(0, nl);
+                        in_buf.erase(0, nl + 1);
+                        if (line.empty()) continue;
+                        collected.push_back(line);
+                        if (ParseJson(line).GetString("type") == "response") {
+                          loop.Complete(done);
+                          return;
+                        }
+                      }
+                      continue;
+                    }
+                    if (n == 0) {
+                      loop.Complete(done);
+                      return;
+                    }
+                    break;
+                  }
+                }
+                if ((ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0U &&
+                    !loop.IsComplete(done)) {
+                  loop.Complete(done);
+                }
+              })
+          .has_value());
+  REQUIRE(loop.RunUntil(done, EventLoop::Now() + 10s).has_value());
+  (void)loop.RemoveFd(fd.Get());
+  return collected;
+}
+
+struct RunningTestDaemon {
+  EventLoop& loop;
+  ProcDriver procs;
+  std::string sock{};
+  OpId op{0};
+  bool exited{false};
+  int exit_code{-1};
+  std::string stderr_text{};
+
+  RunningTestDaemon(EventLoop& l, const IsolatedCliEnv& cli,
+                    std::vector<std::string> extra_args = {})
+      : loop(l), procs(l), sock(cli.Root() + "/daemon.sock") {
+    ProcDriver::SpawnConfig cfg{};
+    cfg.working_directory = cli.Root();
+    for (const std::string& kv : cli.Env()) {
+      if (const auto eq = kv.find('='); eq != std::string::npos) {
+        cfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+      }
+    }
+    cfg.retain_output = false;
+    std::vector<std::string> argv{PikeBin(),  "daemon", "start",
+                                  "--socket", sock,     "--offline"};
+    argv.insert(argv.end(), extra_args.begin(), extra_args.end());
+    auto spawned = procs.Spawn(
+        std::move(argv), std::move(cfg),
+        [this](ProcDriver::Stream stream, std::string_view data) {
+          if (stream == ProcDriver::Stream::kStderr) {
+            stderr_text.append(data);
+          }
+        },
+        [this](OpId, const ProcDriver::Outcome& outcome) {
+          exited = true;
+          exit_code = outcome.exit_code;
+        });
+    REQUIRE(spawned.has_value());
+    op = *spawned;
+    const auto deadline = EventLoop::Now() + 5s;
+    std::error_code ec;
+    while (!std::filesystem::exists(sock, ec) && !exited &&
+           EventLoop::Now() < deadline) {
+      REQUIRE(PumpLoopFor(loop, 15ms, 1s).has_value());
+    }
+    REQUIRE_FALSE(exited);
+    REQUIRE(std::filesystem::exists(sock, ec));
+  }
+
+  void Stop(const IsolatedCliEnv& cli) {
+    if (exited) return;
+    const auto stop = RunPikeOnLoop(loop, {"daemon", "stop", "--socket", sock},
+                                    cli.Env(), cli.Root());
+    CHECK(stop.exit_code == 0);
+    REQUIRE(loop.RunUntil(op, EventLoop::Now() + 5s).has_value());
+    CHECK(exited);
+    CHECK(exit_code == 0);
+  }
+
+  ~RunningTestDaemon() {
+    if (!exited) {
+      (void)procs.CancelAll();
+      (void)loop.RunUntil(op, EventLoop::Now() + 2s);
+    }
+  }
+};
 
 }  // namespace
 
@@ -144,7 +285,7 @@ TEST_CASE("Daemon E2E: start, status, warm multi-turn exec, sessions, stop") {
   REQUIRE_FALSE(daemon_exited);
   REQUIRE(std::filesystem::exists(sock, ec));
 
-  // 1. Status ping
+  // 1. Status ping (and verify resolved agent_dir via SendDaemonRequest)
   const auto st =
       RunPikeOnLoop(loop, {"daemon", "status", "--socket", sock, "--json"},
                     cli.Env(), cli.Root());
@@ -152,6 +293,17 @@ TEST_CASE("Daemon E2E: start, status, warm multi-turn exec, sessions, stop") {
   const auto st_json = ParseJson(st.stdout_text);
   CHECK(st_json.GetBool("success") == true);
   CHECK(JsonPath(st_json, "data").GetUint64("sessions") == 0U);
+  const std::string expected_agent_dir =
+      pike::config::CanonicalizePath(cli.ConfigDir());
+  CHECK(JsonPath(st_json, "data").GetString("agent_dir") == expected_agent_dir);
+
+  const auto ping_raw =
+      SendDaemonRequest(sock, R"({"id":"ping-1","type":"daemon_ping"})", 5000);
+  REQUIRE(ping_raw.has_value());
+  const auto ping_json = ParseJson(*ping_raw);
+  CHECK(ping_json.GetBool("success") == true);
+  CHECK(JsonPath(ping_json, "data").GetString("agent_dir") ==
+        expected_agent_dir);
 
   // 2. First turn on named warm session `work-1`
   const auto run1 = RunPikeOnLoop(loop,
@@ -213,4 +365,879 @@ TEST_CASE("Daemon E2E: start, status, warm multi-turn exec, sessions, stop") {
   CHECK(daemon_stderr.empty());
   CHECK(llm_requests == 3U);
   CHECK_FALSE(std::filesystem::exists(sock, ec));
+}
+
+TEST_CASE(
+    "DaemonServer: extended daemon_run multi-prompt, images, streaming, and "
+    "finish_reason") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  std::vector<std::string> seen_requests;
+  testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (!req.starts_with("POST ")) return JsonResponse("{}", 404);
+        seen_requests.emplace_back(req);
+        if (req.find("truncate-me") != std::string_view::npos) {
+          return DaemonTextResponse("cut-short", "max_tokens");
+        }
+        if (req.find("second-prompt") != std::string_view::npos) {
+          return DaemonTextResponse("reply-two");
+        }
+        return DaemonTextResponse("reply-one");
+      }};
+  REQUIRE(server.ok());
+  cli.WriteConfig(
+      R"({"providers":{"local":{"protocol":"anthropic_messages","base_url":")" +
+      server.BaseUrl() +
+      R"(","models":[{"id":"one","context_window":200000,"input_modalities":["text","image"]}]}}})");
+
+  RunningTestDaemon daemon{
+      loop,
+      cli,
+      {"--provider", "local", "--model", "local/one", "--no-mcp", "--no-tools",
+       "--no-context-files", "--no-skills", "--no-prompt-templates",
+       "--no-themes"}};
+
+  // 1. Multi-prompt + @image attachment + stream_events: true.
+  const std::string png = Make2x2Png();
+  const std::string png_b64 = Base64Encode(std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(png.data()), png.size()));
+
+  json::Writer req1;
+  req1.BeginObject();
+  req1.Field("id", "r1");
+  req1.Field("type", "daemon_run");
+  req1.Field("cwd", cli.Root());
+  req1.Field("stream_events", true);
+  req1.Field("session_mode", "in_memory");
+  req1.StrArrayField("prompts",
+                     std::vector<std::string>{"first-prompt", "second-prompt"});
+  req1.BeginArray("images");
+  req1.BeginObject();
+  req1.Field("data", png_b64);
+  req1.Field("mime_type", "image/png");
+  req1.EndObject();
+  req1.EndArray();
+  req1.EndObject();
+
+  const auto lines =
+      SendDaemonStreamingRequestOnLoop(loop, daemon.sock, req1.Finish());
+
+  REQUIRE(lines.size() >= 4U);
+  const auto final_resp = ParseJson(lines.back());
+  CHECK(final_resp.GetString("type") == "response");
+  CHECK(final_resp.GetBool("success") == true);
+  CHECK(JsonPath(final_resp, "data").GetString("status") == "completed");
+  CHECK(JsonPath(final_resp, "data").GetString("finish_reason") == "stop");
+  CHECK(JsonPath(final_resp, "data").GetString("text") == "reply-two");
+  CHECK(JsonPath(final_resp, "data").GetUint64("turns") == 2U);
+
+  // Verify incremental JSONL agent events were streamed before the final
+  // response.
+  bool saw_agent_start = false;
+  bool saw_text_delta = false;
+  bool saw_agent_settled = false;
+  for (std::size_t i = 0; i + 1 < lines.size(); ++i) {
+    const auto ev = ParseJson(lines[i]);
+    const auto t = ev.GetString("type");
+    saw_agent_start |= (t == "agent_start");
+    saw_agent_settled |= (t == "agent_settled");
+    if (t == "message_update") {
+      const auto* ame = ev.Find("assistantMessageEvent");
+      if (ame && ame->GetString("type") == "text_delta") {
+        saw_text_delta = true;
+      }
+    }
+  }
+  CHECK(saw_agent_start);
+  CHECK(saw_text_delta);
+  CHECK(saw_agent_settled);
+
+  // Verify image was attached to prompt 0 (request 0), NOT prompt 1 (request
+  // 1).
+  REQUIRE(seen_requests.size() == 2U);
+  CheckHas(seen_requests[0], png_b64);
+  CheckLacks(seen_requests[1], "truncate-me");
+  CheckHas(seen_requests[1], "second-prompt");
+
+  // 2. Length truncation reports finish_reason == "length".
+  json::Writer req2;
+  req2.BeginObject();
+  req2.Field("id", "r2");
+  req2.Field("type", "daemon_run");
+  req2.Field("cwd", cli.Root());
+  req2.Field("prompt", "truncate-me");
+  req2.EndObject();
+  const auto trunc_lines =
+      SendDaemonStreamingRequestOnLoop(loop, daemon.sock, req2.Finish());
+  REQUIRE(trunc_lines.size() == 1U);
+  const auto trunc_resp = ParseJson(trunc_lines.back());
+  CHECK(trunc_resp.GetBool("success") == true);
+  CHECK(JsonPath(trunc_resp, "data").GetString("status") == "completed");
+  CHECK(JsonPath(trunc_resp, "data").GetString("finish_reason") == "length");
+  CHECK(JsonPath(trunc_resp, "data").GetString("text") == "cut-short");
+
+  daemon.Stop(cli);
+}
+
+TEST_CASE(
+    "DaemonServer: exclusivity, keyed model/thinking switch, drift rejection, "
+    "and disconnect cleanup") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  std::vector<std::string> seen_requests;
+  bool slow_request_started = false;
+  testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (!req.starts_with("POST ")) return JsonResponse("{}", 404);
+        seen_requests.emplace_back(req);
+        if (req.find("slow-turn") != std::string_view::npos) {
+          slow_request_started = true;
+          return StreamBuilder{}
+              .AnthropicMessageStart(10)
+              .AnthropicText(0, "working")
+              .Event("content_block_stop",
+                     R"({"type":"content_block_stop","index":0})")
+              .AnthropicMessageDelta("end_turn", 5)
+              .AnthropicMessageStop()
+              .Response({0, 0, 1500, 0, 0});
+        }
+        return DaemonTextResponse("ok-turn");
+      }};
+  REQUIRE(server.ok());
+  cli.WriteConfig(
+      R"({"providers":{"local":{"protocol":"anthropic_messages","base_url":")" +
+      server.BaseUrl() +
+      R"(","models":[)"
+      R"({"id":"one","context_window":200000,"reasoning_levels":["low","medium","high"]},)"
+      R"({"id":"two","context_window":200000,"reasoning_levels":["low","medium","high"]})"
+      R"(]}}})");
+
+  const std::string alt_cwd = cli.Root() + "/alt_ws";
+  CreateDirectories(alt_cwd);
+
+  RunningTestDaemon daemon{
+      loop,
+      cli,
+      {"--provider", "local", "--model", "local/one", "--no-mcp", "--no-tools",
+       "--no-context-files", "--no-skills", "--no-prompt-templates",
+       "--no-themes"}};
+
+  auto run_req = [&](std::string_view json_str) {
+    return SendDaemonStreamingRequestOnLoop(loop, daemon.sock, json_str);
+  };
+
+  // 1. Create keyed session `k1` with persisted mode and --no-tools + --no-mcp.
+  auto make_k1_req = [&](std::string_view prompt,
+                         const std::function<void(json::Writer&)>& extra = {}) {
+    json::Writer w;
+    w.BeginObject();
+    w.Field("id", "req");
+    w.Field("type", "daemon_run");
+    w.Field("key", "k1");
+    w.Field("cwd", cli.Root());
+    w.Field("session_mode", "new");
+    w.Field("has_runtime_flags", true);
+    w.Field("no_tools", true);
+    w.Field("no_mcp", true);
+    w.Field("no_context_files", true);
+    w.Field("no_skills", true);
+    w.Field("no_prompt_templates", true);
+    w.Field("no_themes", true);
+    w.Field("prompt", prompt);
+    if (extra) extra(w);
+    w.EndObject();
+    return w.Finish();
+  };
+
+  const auto r_init = run_req(make_k1_req("turn-1"));
+  REQUIRE(r_init.size() == 1U);
+  const auto init_json = ParseJson(r_init[0]);
+  CHECK(init_json.GetBool("success") == true);
+  const auto sid1_view = JsonPath(init_json, "data").GetString("session_id");
+  REQUIRE(sid1_view.has_value());
+  const std::string sid1{*sid1_view};
+
+  // 2. Reuse `k1` with --model local/two and --thinking high: switches cleanly.
+  const auto r_switch = run_req(make_k1_req("turn-2", [](json::Writer& w) {
+    w.Field("model", "local/two");
+    w.Field("thinking", "high");
+  }));
+  REQUIRE(r_switch.size() == 1U);
+  CHECK(ParseJson(r_switch[0]).GetBool("success") == true);
+  CHECK(JsonPath(ParseJson(r_switch[0]), "data").GetString("session_id") ==
+        sid1);
+  REQUIRE(seen_requests.size() >= 2U);
+  CheckHas(seen_requests.back(), R"("model":"two")");
+  CheckHas(seen_requests.back(), R"("thinking")");
+
+  // 3. Keyed drift rejection: cwd mismatch, explicit session targets, and
+  // creation-time tool/trust/resource mismatches must fail explicitly.
+  auto check_drift_rejected = [&](std::string_view label,
+                                  std::string_view raw_json) {
+    CAPTURE(label);
+    const auto lines = run_req(raw_json);
+    REQUIRE(lines.size() == 1U);
+    const auto resp = ParseJson(lines[0]);
+    CHECK(resp.GetBool("success") == false);
+    CHECK_FALSE(resp.GetString("error").value_or("").empty());
+  };
+
+  // cwd mismatch
+  {
+    json::Writer w;
+    w.BeginObject();
+    w.Field("id", "d1");
+    w.Field("type", "daemon_run");
+    w.Field("key", "k1");
+    w.Field("cwd", alt_cwd);
+    w.Field("has_runtime_flags", true);
+    w.Field("no_tools", true);
+    w.Field("no_mcp", true);
+    w.Field("no_context_files", true);
+    w.Field("no_skills", true);
+    w.Field("no_prompt_templates", true);
+    w.Field("no_themes", true);
+    w.Field("prompt", "drift-cwd");
+    w.EndObject();
+    check_drift_rejected("cwd mismatch", w.Finish());
+  }
+  // --no-session mismatch on persisted keyed session
+  check_drift_rejected("no-session mismatch", [&]() {
+    json::Writer w;
+    w.BeginObject();
+    w.Field("id", "d2");
+    w.Field("type", "daemon_run");
+    w.Field("key", "k1");
+    w.Field("cwd", cli.Root());
+    w.Field("session_mode", "in_memory");
+    w.Field("has_runtime_flags", true);
+    w.Field("no_tools", true);
+    w.Field("no_mcp", true);
+    w.Field("no_context_files", true);
+    w.Field("no_skills", true);
+    w.Field("no_prompt_templates", true);
+    w.Field("no_themes", true);
+    w.Field("prompt", "drift-mem");
+    w.EndObject();
+    return w.Finish();
+  }());
+  // --fork mismatch
+  check_drift_rejected("fork mismatch", [&]() {
+    json::Writer w;
+    w.BeginObject();
+    w.Field("id", "d3");
+    w.Field("type", "daemon_run");
+    w.Field("key", "k1");
+    w.Field("cwd", cli.Root());
+    w.Field("session_mode", "fork");
+    w.Field("session_arg", "other");
+    w.Field("has_runtime_flags", true);
+    w.Field("no_tools", true);
+    w.Field("no_mcp", true);
+    w.Field("no_context_files", true);
+    w.Field("no_skills", true);
+    w.Field("no_prompt_templates", true);
+    w.Field("no_themes", true);
+    w.Field("prompt", "drift-fork");
+    w.EndObject();
+    return w.Finish();
+  }());
+  // tool flag mismatch (no_tools=false vs true)
+  check_drift_rejected("tool flag mismatch", [&]() {
+    json::Writer w;
+    w.BeginObject();
+    w.Field("id", "d4");
+    w.Field("type", "daemon_run");
+    w.Field("key", "k1");
+    w.Field("cwd", cli.Root());
+    w.Field("has_runtime_flags", true);
+    w.Field("no_tools", false);
+    w.Field("no_mcp", true);
+    w.Field("no_context_files", true);
+    w.Field("no_skills", true);
+    w.Field("no_prompt_templates", true);
+    w.Field("no_themes", true);
+    w.Field("prompt", "drift-tools");
+    w.EndObject();
+    return w.Finish();
+  }());
+  // project_trust mismatch
+  check_drift_rejected("trust mismatch",
+                       make_k1_req("drift-trust", [](json::Writer& w) {
+                         w.Field("project_trust", true);
+                       }));
+
+  // 4. Single-client exclusivity + keyed disconnect cleanup:
+  // Start a slow run on `k1`, verify a second client targeting `k1` is
+  // rejected, then drop the first client's socket and verify `k1` is
+  // interrupted and kept warm for a subsequent turn.
+  {
+    slow_request_started = false;
+    UniqueFd c1{
+        ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+    REQUIRE(c1.Valid());
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, daemon.sock.data(), daemon.sock.size());
+    const int rc = ::connect(c1.Get(), reinterpret_cast<const sockaddr*>(&addr),
+                             sizeof(addr));
+    REQUIRE((rc == 0 || errno == EINPROGRESS));
+    const std::string wire = make_k1_req("slow-turn") + "\n";
+    REQUIRE(::write(c1.Get(), wire.data(), wire.size()) ==
+            static_cast<ssize_t>(wire.size()));
+
+    const auto wait_deadline = EventLoop::Now() + 3s;
+    while (!slow_request_started && EventLoop::Now() < wait_deadline) {
+      REQUIRE(PumpLoopFor(loop, 15ms, 1s).has_value());
+    }
+    REQUIRE(slow_request_started);
+
+    // Concurrent client targeting `k1` must be rejected cleanly.
+    const auto busy_lines = run_req(make_k1_req("concurrent-turn"));
+    REQUIRE(busy_lines.size() == 1U);
+    CHECK(ParseJson(busy_lines[0]).GetBool("success") == false);
+    CheckHas(ParseJson(busy_lines[0]).GetString("error").value_or(""), "busy");
+
+    // Disconnect client 1 abruptly while run is in flight.
+    c1.Close();
+    REQUIRE(PumpLoopFor(loop, 100ms, 1s).has_value());
+
+    // `k1` must still be alive/warm and accept a new turn cleanly.
+    const auto after_drop = run_req(make_k1_req("after-disconnect"));
+    REQUIRE(after_drop.size() == 1U);
+    CHECK(ParseJson(after_drop[0]).GetBool("success") == true);
+    CHECK(JsonPath(ParseJson(after_drop[0]), "data").GetString("session_id") ==
+          sid1);
+  }
+
+  // 5. Ephemeral disconnect cleanup: drop socket mid-run -> ephemeral session
+  // is interrupted and immediately destroyed (sessions count stays 1, only
+  // `k1`).
+  {
+    slow_request_started = false;
+    UniqueFd c2{
+        ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+    REQUIRE(c2.Valid());
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, daemon.sock.data(), daemon.sock.size());
+    const int rc = ::connect(c2.Get(), reinterpret_cast<const sockaddr*>(&addr),
+                             sizeof(addr));
+    REQUIRE((rc == 0 || errno == EINPROGRESS));
+    json::Writer ew;
+    ew.BeginObject();
+    ew.Field("id", "eph-drop");
+    ew.Field("type", "daemon_run");
+    ew.Field("cwd", cli.Root());
+    ew.Field("prompt", "slow-turn");
+    ew.EndObject();
+    const std::string wire = ew.Finish() + "\n";
+    REQUIRE(::write(c2.Get(), wire.data(), wire.size()) ==
+            static_cast<ssize_t>(wire.size()));
+
+    const auto wait_deadline = EventLoop::Now() + 3s;
+    while (!slow_request_started && EventLoop::Now() < wait_deadline) {
+      REQUIRE(PumpLoopFor(loop, 15ms, 1s).has_value());
+    }
+    REQUIRE(slow_request_started);
+
+    c2.Close();
+    REQUIRE(PumpLoopFor(loop, 100ms, 1s).has_value());
+
+    const auto st = RunPikeOnLoop(
+        loop, {"daemon", "status", "--socket", daemon.sock, "--json"},
+        cli.Env(), cli.Root());
+    CHECK(st.exit_code == 0);
+    CHECK(JsonPath(ParseJson(st.stdout_text), "data").GetUint64("sessions") ==
+          1U);
+  }
+
+  daemon.Stop(cli);
+}
+
+TEST_CASE(
+    "Daemon E2E: transparent -p and --mode json routing, fallback, bypass, "
+    "and lifecycle") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  std::vector<std::string> seen_requests;
+  bool slow_started = false;
+  testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (req.starts_with("GET ")) return JsonResponse(R"({"data":[]})", 200);
+        if (!req.starts_with("POST ")) return JsonResponse("{}", 404);
+        seen_requests.emplace_back(req);
+        if (req.find("trigger-error") != std::string_view::npos) {
+          return JsonResponse(
+              R"({"error":{"type":"invalid_request_error","message":"boom"}})",
+              400);
+        }
+        if (req.find("trigger-truncate") != std::string_view::npos) {
+          return DaemonTextResponse("partial-out", "max_tokens");
+        }
+        if (req.find("stream-slow") != std::string_view::npos) {
+          slow_started = true;
+          return StreamBuilder{}
+              .AnthropicMessageStart(10)
+              .AnthropicText(0, "chunk-one")
+              .AnthropicText(0, "chunk-two")
+              .Event("content_block_stop",
+                     R"({"type":"content_block_stop","index":0})")
+              .AnthropicMessageDelta("end_turn", 5)
+              .AnthropicMessageStop()
+              .Response({0, 0, 500, 0, 0, 0});
+        }
+        if (req.find("resume-after-sigint") != std::string_view::npos) {
+          return DaemonTextResponse("routed-ok");
+        }
+        if (req.find("sigint-slow") != std::string_view::npos) {
+          slow_started = true;
+          return StreamBuilder{}
+              .AnthropicMessageStart(10)
+              .AnthropicText(0, "working")
+              .Event("content_block_stop",
+                     R"({"type":"content_block_stop","index":0})")
+              .AnthropicMessageDelta("end_turn", 5)
+              .AnthropicMessageStop()
+              .Response({0, 0, 1500, 0, 0});
+        }
+        if (req.find("second-part") != std::string_view::npos) {
+          return DaemonTextResponse("multi-final");
+        }
+        return DaemonTextResponse("routed-ok");
+      }};
+  REQUIRE(server.ok());
+  cli.WriteConfig(
+      R"({"default_model":"local/one","providers":{"local":{"protocol":"anthropic_messages","base_url":")" +
+      server.BaseUrl() +
+      R"(","models":[)"
+      R"({"id":"one","context_window":200000,"input_modalities":["text","image"],"reasoning_levels":["low","medium","high"]},)"
+      R"({"id":"two","context_window":200000,"input_modalities":["text","image"],"reasoning_levels":["low","medium","high"]})"
+      R"(]}}})");
+
+  RunningTestDaemon daemon{
+      loop,
+      cli,
+      {"--provider", "local", "--model", "local/one", "--no-mcp", "--no-tools",
+       "--no-context-files", "--no-skills", "--no-prompt-templates",
+       "--no-themes"}};
+
+  auto daemon_requests = [&]() -> std::uint64_t {
+    const auto st = RunPikeOnLoop(
+        loop, {"daemon", "status", "--socket", daemon.sock, "--json"},
+        cli.Env(), cli.Root());
+    REQUIRE(st.exit_code == 0);
+    return JsonPath(ParseJson(st.stdout_text), "data")
+        .GetUint64("requests_handled")
+        .value_or(0U);
+  };
+
+  auto daemon_sessions = [&]() -> std::uint64_t {
+    const auto st = RunPikeOnLoop(
+        loop, {"daemon", "status", "--socket", daemon.sock, "--json"},
+        cli.Env(), cli.Root());
+    REQUIRE(st.exit_code == 0);
+    return JsonPath(ParseJson(st.stdout_text), "data")
+        .GetUint64("sessions")
+        .value_or(0U);
+  };
+
+  SUBCASE("-p multi-prompt, @image, exit codes, and --mode json live stream") {
+    // Default (off): does not touch daemon.
+    const std::uint64_t before_off = daemon_requests();
+    const auto r_off = RunPikeOnLoop(
+        loop, {"-p", "--no-session", "--no-mcp", "--no-tools", "hello-off"},
+        cli.Env(), cli.Root());
+    CHECK(r_off.exit_code == 0);
+    CHECK(r_off.stdout_text == "routed-ok\n");
+    CHECK(daemon_requests() == before_off + 1U);  // only the status ping
+
+    // Bare --daemon routes through daemon (requests_handled advances by
+    // ping + run + our status ping = +3).
+    const std::uint64_t before_auto = daemon_requests();
+    const auto r_auto =
+        RunPikeOnLoop(loop,
+                      {"-p", "--daemon", "--daemon-socket", daemon.sock,
+                       "--no-session", "--no-mcp", "--no-tools", "hello-auto"},
+                      cli.Env(), cli.Root());
+    CHECK(r_auto.exit_code == 0);
+    CHECK(r_auto.stdout_text == "routed-ok\n");
+    CHECK(r_auto.stderr_text.empty());
+    CHECK(daemon_requests() >= before_auto + 3U);
+
+    // Multi-prompt + @image through daemon.
+    WriteFile(cli.Root() + "/dot.png", Make2x2Png());
+    seen_requests.clear();
+    const auto r_multi = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon=on", "--daemon-socket", daemon.sock, "--no-session",
+         "--no-mcp", "--no-tools", "@dot.png", "first-part", "second-part"},
+        cli.Env(), cli.Root());
+    CHECK(r_multi.exit_code == 0);
+    CHECK(r_multi.stdout_text == "multi-final\n");
+    REQUIRE(seen_requests.size() == 2U);
+    CheckHas(seen_requests[0], "image/png");
+    CheckHas(seen_requests[1], "second-part");
+
+    // Exit codes: error (exit 1) and length truncation (exit 1 + partial text).
+    const auto r_err = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon=on", "--daemon-socket", daemon.sock, "--no-session",
+         "--no-mcp", "--no-tools", "trigger-error"},
+        cli.Env({"PIKE_RECOVERY_MAX_RETRIES=0"}), cli.Root());
+    CHECK(r_err.exit_code == 1);
+    CHECK_FALSE(r_err.stderr_text.empty());
+
+    const auto r_trunc = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon=on", "--daemon-socket", daemon.sock, "--no-session",
+         "--no-mcp", "--no-tools", "trigger-truncate"},
+        cli.Env(), cli.Root());
+    CHECK(r_trunc.exit_code == 1);
+    CHECK(r_trunc.stdout_text == "partial-out\n");
+    CheckHas(r_trunc.stderr_text, "truncated");
+
+    // Forwarded --tools and --session-id honored identically through daemon.
+    seen_requests.clear();
+    const auto r_fwd =
+        RunPikeOnLoop(loop,
+                      {"--mode", "json", "--daemon=on", "--daemon-socket",
+                       daemon.sock, "--no-mcp", "--tools", "read",
+                       "--session-id", "custom.daemon.sid", "forwarded-flags"},
+                      cli.Env(), cli.Root());
+    CHECK(r_fwd.exit_code == 0);
+    const auto fwd_docs = ParseJsonLines(r_fwd.stdout_text);
+    REQUIRE_FALSE(fwd_docs.empty());
+    CHECK(fwd_docs[0].GetString("type") == "session");
+    CHECK(fwd_docs[0].GetString("id") == "custom.daemon.sid");
+    REQUIRE(seen_requests.size() == 1U);
+    CheckHas(seen_requests[0], R"("name":"read")");
+    CheckLacks(seen_requests[0], R"("name":"write")");
+
+    // Aborted run via force-closing keyed session mid-flight exits non-zero
+    // (1).
+    {
+      slow_started = false;
+      ProcDriver drv{loop};
+      ProcDriver::SpawnConfig cfg{};
+      cfg.working_directory = cli.Root();
+      for (const std::string& kv : cli.Env()) {
+        if (const auto eq = kv.find('='); eq != std::string::npos) {
+          cfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        }
+      }
+      int ab_rc = -1;
+      std::string ab_err;
+      auto ab_op = drv.Spawn(
+          {PikeBin(), "-p", "--daemon-key", "k-abort", "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-tools",
+           "sigint-slow"},
+          std::move(cfg),
+          [&](ProcDriver::Stream s, std::string_view d) {
+            if (s == ProcDriver::Stream::kStderr) ab_err.append(d);
+          },
+          [&](OpId, const ProcDriver::Outcome& o) { ab_rc = o.exit_code; });
+      REQUIRE(ab_op.has_value());
+      const auto dl = EventLoop::Now() + 3s;
+      while (!slow_started && EventLoop::Now() < dl) {
+        REQUIRE(PumpLoopFor(loop, 15ms, 1s).has_value());
+      }
+      REQUIRE(slow_started);
+      const auto close_lines = SendDaemonStreamingRequestOnLoop(
+          loop, daemon.sock,
+          R"({"id":"cls","type":"daemon_close_session","key":"k-abort","force":true})");
+      REQUIRE(close_lines.size() == 1U);
+      CHECK(ParseJson(close_lines[0]).GetBool("success") == true);
+      REQUIRE(loop.RunUntil(*ab_op, EventLoop::Now() + 5s).has_value());
+      CHECK(ab_rc == 1);
+      CHECK_FALSE(ab_err.empty());
+    }
+
+    // --mode json incremental streaming: verify first JSONL events arrive on
+    // stdout BEFORE the 500ms delayed second chunk finishes!
+    slow_started = false;
+    ProcDriver drv{loop};
+    ProcDriver::SpawnConfig cfg{};
+    cfg.working_directory = cli.Root();
+    for (const std::string& kv : cli.Env()) {
+      if (const auto eq = kv.find('='); eq != std::string::npos) {
+        cfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+      }
+    }
+    std::string streamed_out;
+    bool child_exited = false;
+    int child_rc = -1;
+    bool saw_chunk_one_while_running = false;
+    auto op = drv.Spawn(
+        {PikeBin(), "--mode", "json", "--daemon=on", "--daemon-socket",
+         daemon.sock, "--no-mcp", "--no-tools", "stream-slow"},
+        std::move(cfg),
+        [&](ProcDriver::Stream stream, std::string_view data) {
+          if (stream == ProcDriver::Stream::kStdout) {
+            streamed_out.append(data);
+            if (!child_exited &&
+                streamed_out.find("chunk-one") != std::string::npos &&
+                streamed_out.find("chunk-two") == std::string::npos) {
+              saw_chunk_one_while_running = true;
+            }
+          }
+        },
+        [&](OpId, const ProcDriver::Outcome& o) {
+          child_exited = true;
+          child_rc = o.exit_code;
+        });
+    REQUIRE(op.has_value());
+    REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 10s).has_value());
+    CHECK(child_rc == 0);
+    CHECK(saw_chunk_one_while_running);
+    const auto docs = ParseJsonLines(streamed_out);
+    REQUIRE(docs.size() >= 5U);
+    CHECK(docs[0].GetString("type") == "session");
+    CHECK(std::ranges::any_of(docs, [](const auto& d) {
+      return d.GetString("type") == "agent_settled";
+    }));
+  }
+
+  SUBCASE(
+      "auto fallback (unreachable + every bypass trigger) and require "
+      "fail-fast") {
+    const std::string missing_sock = cli.Root() + "/missing.sock";
+
+    // Unreachable socket: auto silently falls back without spawning a daemon;
+    // require and --daemon-key fail fast.
+    const auto fb =
+        RunPikeOnLoop(loop,
+                      {"-p", "--daemon=auto", "--daemon-socket", missing_sock,
+                       "--no-session", "--no-mcp", "--no-tools", "fallback-ok"},
+                      cli.Env(), cli.Root());
+    CHECK(fb.exit_code == 0);
+    CHECK(fb.stdout_text == "routed-ok\n");
+    CHECK(fb.stderr_text.empty());
+    std::error_code ec;
+    CHECK_FALSE(std::filesystem::exists(missing_sock, ec));
+
+    const auto req_fail =
+        RunPikeOnLoop(loop,
+                      {"-p", "--daemon=on", "--daemon-socket", missing_sock,
+                       "--no-session", "fail-req"},
+                      cli.Env(), cli.Root());
+    CHECK(req_fail.exit_code != 0);
+    CHECK_FALSE(req_fail.stderr_text.empty());
+
+    const auto key_fail =
+        RunPikeOnLoop(loop,
+                      {"-p", "--daemon-key", "k-missing", "--daemon-socket",
+                       missing_sock, "fail-key"},
+                      cli.Env(), cli.Root());
+    CHECK(key_fail.exit_code != 0);
+    CHECK_FALSE(key_fail.stderr_text.empty());
+
+    // --no-daemon overrides PIKE_DAEMON=on.
+    const auto no_d = RunPikeOnLoop(
+        loop,
+        {"-p", "--no-daemon", "--daemon-socket", missing_sock, "--no-session",
+         "--no-mcp", "--no-tools", "local-override"},
+        cli.Env({"PIKE_DAEMON=on"}), cli.Root());
+    CHECK(no_d.exit_code == 0);
+    CHECK(no_d.stdout_text == "routed-ok\n");
+
+    // Prepare bypass fixtures.
+    const std::string mock_dir = cli.Root() + "/mock_sse_dir";
+    CreateDirectories(mock_dir);
+    WriteFile(mock_dir + "/turn-0.sse", ChatTurn("mock-dir-ans"));
+    const std::string skill_file = cli.Root() + "/extra-skill.md";
+    WriteFile(skill_file, "---\ndescription: extra\n---\nBody.\n");
+    const std::string tmpl_file = cli.Root() + "/extra-tmpl.md";
+    WriteFile(tmpl_file, "Template $1\n");
+    const std::string theme_file = cli.Root() + "/extra-theme.json";
+    WriteFile(theme_file, R"({"name":"extra"})");
+    const std::string alt_agent = cli.Root() + "/alt_agent";
+    CreateDirectories(alt_agent);
+    WriteFile(
+        alt_agent + "/config.json",
+        R"({"default_model":"local/two","providers":{"local":{"protocol":"anthropic_messages","base_url":")" +
+            server.BaseUrl() +
+            R"(","models":[{"id":"two","context_window":200000}]}}})");
+    const std::string trace_path = cli.Root() + "/trace.jsonl";
+
+    struct BypassCase {
+      const char* name;
+      std::vector<std::string> extra_args;
+      std::vector<std::string> extra_env;
+    };
+    const std::vector<BypassCase> cases{
+        {"--api-key", {"--model", "local/one", "--api-key", "sk-secret"}, {}},
+        {"PIKE_MOCK_SSE", {}, {"PIKE_MOCK_SSE=" + HelloFixturePath()}},
+        {"PIKE_MOCK_SSE_DIR", {}, {"PIKE_MOCK_SSE_DIR=" + mock_dir}},
+        {"PIKE_TRACE", {}, {"PIKE_TRACE=" + trace_path}},
+        {"mismatched --agent-dir", {"--agent-dir", alt_agent}, {}},
+        {"--system-prompt", {"--system-prompt", "CUSTOM"}, {}},
+        {"--append-system-prompt", {"--append-system-prompt", "APPEND"}, {}},
+        {"--skill", {"--skill", skill_file}, {}},
+        {"--prompt-template", {"--prompt-template", tmpl_file}, {}},
+        {"--theme", {"--theme", theme_file}, {}},
+    };
+    for (const auto& bc : cases) {
+      CAPTURE(bc.name);
+      // auto mode -> silent local fallback (exit 0, daemon never runs prompt).
+      const std::uint64_t before_auto = daemon_requests();
+      std::vector<std::string> auto_args{
+          "-p",           "--daemon=auto", "--daemon-socket", daemon.sock,
+          "--no-session", "--no-mcp",      "--no-tools"};
+      auto_args.insert(auto_args.end(), bc.extra_args.begin(),
+                       bc.extra_args.end());
+      auto_args.emplace_back("bypass-auto");
+      const auto r_a =
+          RunPikeOnLoop(loop, auto_args, cli.Env(bc.extra_env), cli.Root());
+      CHECK(r_a.exit_code == 0);
+      // At most +2 (1 status ping + 1 daemon_ping for agent-dir check; never
+      // +3 for ping+run+status).
+      CHECK(daemon_requests() <= before_auto + 2U);
+
+      // require mode -> fail fast (non-zero, clear stderr).
+      std::vector<std::string> req_args{
+          "-p",           "--daemon=on", "--daemon-socket", daemon.sock,
+          "--no-session", "--no-mcp",    "--no-tools"};
+      req_args.insert(req_args.end(), bc.extra_args.begin(),
+                      bc.extra_args.end());
+      req_args.emplace_back("bypass-require");
+      const auto r_r =
+          RunPikeOnLoop(loop, req_args, cli.Env(bc.extra_env), cli.Root());
+      CHECK(r_r.exit_code != 0);
+      CHECK_FALSE(r_r.stderr_text.empty());
+    }
+  }
+
+  SUBCASE(
+      "keyed exclusion, model/thinking switch, drift rejection, and SIGINT "
+      "cleanup") {
+    const std::string alt_cwd = cli.Root() + "/alt_dir";
+    CreateDirectories(alt_cwd);
+
+    // 1. Create keyed session via CLI.
+    const auto k_init =
+        RunPikeOnLoop(loop,
+                      {"-p", "--daemon-key", "cli-k1", "--daemon-socket",
+                       daemon.sock, "--no-mcp", "--no-tools", "turn-1"},
+                      cli.Env(), cli.Root());
+    CHECK(k_init.exit_code == 0);
+    CHECK(k_init.stdout_text == "routed-ok\n");
+
+    // 2. Model + thinking switch on keyed session via CLI.
+    seen_requests.clear();
+    const auto k_sw =
+        RunPikeOnLoop(loop,
+                      {"-p", "--daemon-key", "cli-k1", "--daemon-socket",
+                       daemon.sock, "--no-mcp", "--no-tools", "--model",
+                       "local/two", "--thinking", "high", "turn-2"},
+                      cli.Env(), cli.Root());
+    CHECK(k_sw.exit_code == 0);
+    REQUIRE(seen_requests.size() == 1U);
+    CheckHas(seen_requests[0], R"("model":"two")");
+    CheckHas(seen_requests[0], R"("thinking")");
+
+    // 3. Drift rejection via CLI (cwd, --no-session, --tools, --approve).
+    CHECK(RunPikeOnLoop(loop,
+                        {"-p", "--daemon-key", "cli-k1", "--daemon-socket",
+                         daemon.sock, "--no-mcp", "--no-tools", "drift-cwd"},
+                        cli.Env(), alt_cwd)
+              .exit_code != 0);
+    CHECK(RunPikeOnLoop(
+              loop,
+              {"-p", "--daemon-key", "cli-k1", "--daemon-socket", daemon.sock,
+               "--no-session", "--no-mcp", "--no-tools", "drift-mem"},
+              cli.Env(), cli.Root())
+              .exit_code != 0);
+    CHECK(RunPikeOnLoop(
+              loop,
+              {"-p", "--daemon-key", "cli-k1", "--daemon-socket", daemon.sock,
+               "--no-mcp", "--tools", "read", "drift-tools"},
+              cli.Env(), cli.Root())
+              .exit_code != 0);
+    CHECK(RunPikeOnLoop(
+              loop,
+              {"-p", "--daemon-key", "cli-k1", "--daemon-socket", daemon.sock,
+               "--no-mcp", "--no-tools", "--approve", "drift-trust"},
+              cli.Env(), cli.Root())
+              .exit_code != 0);
+
+    // 4. Single-client exclusion + SIGINT on keyed session keeps it warm.
+    {
+      slow_started = false;
+      ProcDriver drv{loop};
+      ProcDriver::SpawnConfig cfg{};
+      cfg.working_directory = cli.Root();
+      for (const std::string& kv : cli.Env()) {
+        if (const auto eq = kv.find('='); eq != std::string::npos) {
+          cfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        }
+      }
+      int c1_rc = 0;
+      auto op1 = drv.Spawn(
+          {PikeBin(), "-p", "--daemon-key", "cli-k1", "--daemon-socket",
+           daemon.sock, "--no-mcp", "--no-tools", "sigint-slow"},
+          std::move(cfg), {},
+          [&](OpId, const ProcDriver::Outcome& o) { c1_rc = o.exit_code; });
+      REQUIRE(op1.has_value());
+      const auto dl = EventLoop::Now() + 3s;
+      while (!slow_started && EventLoop::Now() < dl) {
+        REQUIRE(PumpLoopFor(loop, 15ms, 1s).has_value());
+      }
+      REQUIRE(slow_started);
+
+      // Concurrent client on same key must be rejected.
+      const auto busy =
+          RunPikeOnLoop(loop,
+                        {"-p", "--daemon-key", "cli-k1", "--daemon-socket",
+                         daemon.sock, "--no-mcp", "--no-tools", "concurrent"},
+                        cli.Env(), cli.Root());
+      CHECK(busy.exit_code != 0);
+      CheckHas(busy.stderr_text, "busy");
+
+      // Send SIGINT to c1; daemon interrupts run and keeps `cli-k1` warm.
+      REQUIRE(drv.Cancel(*op1));
+      REQUIRE(loop.RunUntil(*op1, EventLoop::Now() + 5s).has_value());
+      REQUIRE(PumpLoopFor(loop, 100ms, 1s).has_value());
+      CHECK(daemon_sessions() == 1U);
+
+      const auto after = RunPikeOnLoop(
+          loop,
+          {"-p", "--daemon-key", "cli-k1", "--daemon-socket", daemon.sock,
+           "--no-mcp", "--no-tools", "resume-after-sigint"},
+          cli.Env(), cli.Root());
+      CHECK(after.exit_code == 0);
+      CHECK(after.stdout_text == "routed-ok\n");
+    }
+
+    // 5. Ephemeral client killed mid-run: interrupted & destroyed (sessions ==
+    // 1).
+    {
+      slow_started = false;
+      ProcDriver drv{loop};
+      ProcDriver::SpawnConfig cfg{};
+      cfg.working_directory = cli.Root();
+      for (const std::string& kv : cli.Env()) {
+        if (const auto eq = kv.find('='); eq != std::string::npos) {
+          cfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        }
+      }
+      auto op2 = drv.Spawn(
+          {PikeBin(), "-p", "--daemon=on", "--daemon-socket", daemon.sock,
+           "--no-session", "--no-mcp", "--no-tools", "sigint-slow"},
+          std::move(cfg), {}, [](OpId, const ProcDriver::Outcome&) {});
+      REQUIRE(op2.has_value());
+      const auto dl = EventLoop::Now() + 3s;
+      while (!slow_started && EventLoop::Now() < dl) {
+        REQUIRE(PumpLoopFor(loop, 15ms, 1s).has_value());
+      }
+      REQUIRE(slow_started);
+      REQUIRE(drv.Cancel(*op2));
+      REQUIRE(loop.RunUntil(*op2, EventLoop::Now() + 5s).has_value());
+      REQUIRE(PumpLoopFor(loop, 100ms, 1s).has_value());
+      CHECK(daemon_sessions() == 1U);
+    }
+  }
+
+  daemon.Stop(cli);
 }
