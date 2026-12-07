@@ -38,10 +38,12 @@ python3 scripts/bench/run_bench.py --suite codemode
 # Core offline scenarios: process startup, 10/20-way RPC concurrency, abort cleanup.
 python3 scripts/bench/run_bench.py --suite core
 
-# Synthetic 10/20 MiB JSONL plus tool-boundary & codemode multi-tool live scenarios (T1/C1-C3 need an online provider).
+# Synthetic 10/20 MiB JSONL plus tool-boundary & codemode multi-tool live scenarios (T1/C1-C4 need an online provider).
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode
-# Run only the live codemode scenarios (C1 bulk read, C2 multi-tool cross-reference, C3 search->batch edit->verify):
-python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode -- --only codemode
+# Run only the live codemode parity scenarios (C1-C3 7-arm Pike/Pi matrix + C4 multi-turn Script Store store/load):
+python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode -- --only codemode --protocol openai_responses
+# Run only the C4 multi-turn Script Store verification scenario:
+python3 scripts/bench/run_bench.py --suite tools -- --only c4 --protocol openai_responses
 ```
 
 `--suite all` runs `offline,tui,jsonl,daemon,search,codemode,core,tools` serially. For `all`, provide JSONL inputs through `PIKE_BENCH_JSONL_MANIFEST`; that JSON file is a list of `{ "id": "real_20mb", "src": "/path/to/file.jsonl" }` objects. Do not commit manifests containing private paths.
@@ -53,7 +55,7 @@ python3 scripts/bench/bench_core.py --scenario x1 --help
 python3 scripts/bench/bench_tools.py --only l1 --help
 ```
 
-Core `s1`-`s3` and tools `t1`/`c1`-`c3` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and `c1` expects the relevant opencode source tree via `--work-repo` (`c2` and `c3` use self-contained generated fixtures). Core's default `offline` scenario excludes them. Override the private provider/model with `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL` and `PIKE_BENCH_THINKING` instead of editing the harnesses.
+Core `s1`-`s3` and tools `t1`/`c1`-`c4` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and `c1` expects the relevant opencode source tree via `--work-repo` (`c2`, `c3`, and `c4` use self-contained generated fixtures). Core's default `offline` scenario excludes them. Override the private provider/model/protocol with `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING`, and `PIKE_BENCH_PROTOCOL` (or `--protocol`, which updates only the isolated temp config copies) instead of editing the harnesses. For Pi 1.8.0 codemode arms, `bench_tools.py` passes `-e builtin:codemode --tools +codemode` and writes per-arm `codemode.mode` (`"on"` / `"only"`) into the isolated temporary `pi-agent/settings.json`.
 
 ## Baseline comparison
 
