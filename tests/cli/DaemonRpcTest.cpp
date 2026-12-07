@@ -834,6 +834,17 @@ TEST_CASE(
     check_drift({"--no-mcp", "--tools", "read"}, cli.Root());
     check_drift({"--no-mcp", "--no-tools", "--approve"}, cli.Root());
     check_drift({"--no-mcp", "--no-tools", "--no-context-files"}, cli.Root());
+
+    // Cross-mode tool-exposure drift: keyed session created via --mode rpc
+    // (background_tasks=true) must reject reuse via -p
+    // (background_tasks=false).
+    const auto print_cross = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon-key", "rpc-k1", "--daemon-socket", daemon.sock,
+         "--no-mcp", "--no-tools", "drift-cross-mode"},
+        cli.Env(), cli.Root());
+    CHECK(print_cross.exit_code != 0);
+    CheckHas(print_cross.stderr_text, "background");
   }
 
   SUBCASE(
@@ -1303,28 +1314,31 @@ TEST_CASE(
     CHECK_FALSE(has_key(daemon.sock, "k2"));
     CHECK(has_key(daemon.sock, "k3"));
 
-    // 4. Attach RPC client to k1 (older) while k3 (newer) is detached.
-    // Creating k4 must skip attached k1 and evict detached k3 instead.
-    RpcClient attached_k1(
-        {"--mode", "rpc", "--daemon-key", "k1", "--daemon-socket", daemon.sock,
-         "--no-session", "--no-mcp", "--no-tools", "--no-context-files",
-         "--no-skills", "--no-prompt-templates", "--no-themes"},
+    // 4. Attach an RPC client on `k-att` (evicts older `k1`, leaving `k3` and
+    // `k-att`), then refresh `k3` so `k-att` is strictly older than `k3`.
+    // Creating `k4` must skip attached `k-att` and evict detached `k3` instead.
+    RpcClient attached_k(
+        {"--mode", "rpc", "--daemon-key", "k-att", "--daemon-socket",
+         daemon.sock, "--no-session", "--no-mcp", "--no-tools",
+         "--no-context-files", "--no-skills", "--no-prompt-templates",
+         "--no-themes"},
         cli.Env(), cli.Root(), &loop);
-    CHECK(attached_k1.Request(R"({"id":"s1","type":"get_state"})", "s1")
+    CHECK(attached_k.Request(R"({"id":"s1","type":"get_state"})", "s1")
               .GetBool("success") == true);
 
-    // Refresh k3 so k3 is strictly newer than k1 before creating k4.
+    // Refresh k3 so k3 is strictly newer than attached k-att before creating
+    // k4.
     CHECK(run_keyed("k3", "t5").exit_code == 0);
 
     CHECK(run_keyed("k4", "t6").exit_code == 0);
     CHECK(list_session_keys(daemon.sock).size() == 2U);
-    CHECK(has_key(daemon.sock, "k1"));
+    CHECK(has_key(daemon.sock, "k-att"));
     CHECK_FALSE(has_key(daemon.sock, "k3"));
     CHECK(has_key(daemon.sock, "k4"));
-    CHECK(attached_k1.Request(R"({"id":"s2","type":"get_state"})", "s2")
+    CHECK(attached_k.Request(R"({"id":"s2","type":"get_state"})", "s2")
               .GetBool("success") == true);
 
-    attached_k1.CloseCleanly();
+    attached_k.CloseCleanly();
     daemon.Stop(cli);
   }
 

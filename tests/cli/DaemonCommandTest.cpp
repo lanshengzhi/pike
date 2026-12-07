@@ -1357,6 +1357,69 @@ TEST_CASE(
               cli.Env(), cli.Root())
               .exit_code != 0);
 
+    // 3b. Forked keyed session must reject reuse targeting the parent session
+    // via --session <parent> (fork source must not leak into session_arg).
+    {
+      const auto parent_run =
+          RunPikeOnLoop(loop,
+                        {"-p", "--session-id", "parent-fork-sid", "--no-mcp",
+                         "--no-tools", "parent-turn"},
+                        cli.Env(), cli.Root());
+      REQUIRE(parent_run.exit_code == 0);
+
+      const auto fork_init = RunPikeOnLoop(
+          loop,
+          {"-p", "--daemon-key", "cli-k-fork", "--daemon-socket", daemon.sock,
+           "--fork", "parent-fork-sid", "--no-mcp", "--no-tools", "fork-turn"},
+          cli.Env(), cli.Root());
+      REQUIRE(fork_init.exit_code == 0);
+
+      const auto reuse_parent_session =
+          RunPikeOnLoop(loop,
+                        {"-p", "--daemon-key", "cli-k-fork", "--daemon-socket",
+                         daemon.sock, "--session", "parent-fork-sid",
+                         "--no-mcp", "--no-tools", "wrong-session"},
+                        cli.Env(), cli.Root());
+      CHECK(reuse_parent_session.exit_code != 0);
+      CheckHas(reuse_parent_session.stderr_text, "--session");
+
+      const auto reuse_fork = RunPikeOnLoop(
+          loop,
+          {"-p", "--daemon-key", "cli-k-fork", "--daemon-socket", daemon.sock,
+           "--fork", "parent-fork-sid", "--no-mcp", "--no-tools", "wrong-fork"},
+          cli.Env(), cli.Root());
+      CHECK(reuse_fork.exit_code != 0);
+      CheckHas(reuse_fork.stderr_text, "--fork");
+
+      // Reusing the forked keyed session normally (without drifted target)
+      // still succeeds; then close it so later session-count checks see only
+      // `cli-k1`.
+      const auto reuse_ok =
+          RunPikeOnLoop(loop,
+                        {"-p", "--daemon-key", "cli-k-fork", "--daemon-socket",
+                         daemon.sock, "--no-mcp", "--no-tools", "fork-turn-2"},
+                        cli.Env(), cli.Root());
+      CHECK(reuse_ok.exit_code == 0);
+      const auto close_fork = SendDaemonStreamingRequestOnLoop(
+          loop, daemon.sock,
+          R"({"id":"cf","type":"daemon_close_session","key":"cli-k-fork"})");
+      REQUIRE(close_fork.size() == 1U);
+      CHECK(ParseJson(close_fork[0]).GetBool("success") == true);
+    }
+
+    // 3c. Cross-mode tool-exposure drift: keyed session created via -p
+    // (background_tasks=false) must reject reuse via --mode rpc
+    // (background_tasks=true).
+    {
+      const auto rpc_cross = RunPikeOnLoop(
+          loop,
+          {"--mode", "rpc", "--daemon-key", "cli-k1", "--daemon-socket",
+           daemon.sock, "--no-mcp", "--no-tools"},
+          cli.Env(), cli.Root());
+      CHECK(rpc_cross.exit_code != 0);
+      CheckHas(rpc_cross.stderr_text, "background");
+    }
+
     // 4. Single-client exclusion + SIGINT on keyed session keeps it warm.
     {
       slow_started = false;
