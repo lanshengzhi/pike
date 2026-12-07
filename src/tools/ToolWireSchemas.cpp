@@ -218,7 +218,7 @@ struct JsonStruct<pike::tools::detail::CodemodeArgs> {
                .minimum = 1}),
         Field("max_output_tokens", &T::max_output_tokens,
               {.description = "Optional estimated output token budget override "
-                              "(default: 12500)",
+                              "(default: 4000)",
                .minimum = 1}),
     };
   }

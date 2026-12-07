@@ -18,7 +18,7 @@ namespace pike::tools::codemode {
 
 inline constexpr std::uint64_t kDefaultTimeoutMs = 0U;
 inline constexpr std::uint64_t kMaxTimeoutMs = 2'147'483'647U;
-inline constexpr std::uint64_t kDefaultMaxOutputTokens = 12'500U;
+inline constexpr std::uint64_t kDefaultMaxOutputTokens = 4'000U;
 inline constexpr std::uint64_t kDefaultMemoryLimitBytes =
     std::uint64_t{256} * 1024U * 1024U;
 inline constexpr std::uint64_t kDefaultMaxStackBytes =

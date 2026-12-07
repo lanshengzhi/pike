@@ -1996,5 +1996,8 @@ TEST_CASE(
     CheckHas(big.content, "load(\"_overflow\")");
     REQUIRE(big.codemode_store_writes.contains("_overflow"));
     REQUIRE(big.codemode_store_writes.at("_overflow").has_value());
+    // Large arrays use 1-element-per-line compact JSON (much smaller than
+    // 2-space pretty JSON while staying under per-line caps).
+    CHECK(big.codemode_store_writes.at("_overflow")->size() < 9000U);
   }
 }

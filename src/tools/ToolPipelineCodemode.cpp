@@ -1800,47 +1800,40 @@ std::string ToolPipeline::Impl::DecorateDescriptionForCodemode(
 std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   std::string out =
       "Run JS in a stateless QuickJS sandbox (top-level await/return; frozen "
-      "globalThis, use const/let; emit via return, text(v), console.*, "
-      "exit()). "
-      "Optional first line: `// @options: {\"max_output_tokens\": 12500, "
-      "\"timeout_ms\": 60000}`.\n"
-      "Tools are `await tools.<jsName>(args)` / `tools[\"<raw>\"]` (direct + "
-      "deferred MCP). Prefer structured tools over `bash`: "
-      "`find`/`grep`/`read` with `structured: true` return workspace paths "
-      "(respecting `.gitignore`) and raw lines/exact `total_lines` (default "
-      "`read` returns `N\xE2\x86\x92` text); `read_many`/`edit_many` batch "
-      "files in 1 call; inspect `ENV` instead of probing git/pwd/ls. Combine "
-      "discover/read/edit/verify in one script; use `store()`/`load()` across "
-      "turns.\n"
+      "globalThis, use const/let; emit via return, text(v), console.*, exit(); "
+      "optional line 1: `// @options: {\"max_output_tokens\": 4000, "
+      "\"timeout_ms\": 60000}`).\n"
+      "Call tools via `await tools.<jsName>(args)` / `tools[\"<raw>\"]` "
+      "(direct + deferred MCP):\n"
+      "- `find`/`grep` with `structured: true` respect `.gitignore` even when "
+      "`!ENV.is_git_repo` and return workspace paths — check `ENV` instead of "
+      "probing git/pwd/ls.\n"
+      "- For multi-file reads or line counts, use `read_many` (`{paths}`) (1 "
+      "call for N files) or `read` with `structured: true` for raw `lines` & "
+      "exact `total_lines` (NEVER count lines on default `read` strings, "
+      "which prepend a `File:` header + `N\xE2\x86\x92` prefixes).\n"
+      "- Filter/aggregate in JS and return only compact results (never dump "
+      "raw file lists); chain discover+read or edit_many+verify in 1 script; "
+      "use `store(k, v)`/`load(k)` (branch-scoped JSON, 256 KiB/key, 1 MiB "
+      "total, `undefined` deletes) across turns.\n"
       "```ts\n"
+      "type ToolInfo = { readonly name: string; readonly js_name: string; "
+      "readonly namespace: string; readonly description: string; readonly "
+      "exposure: \"direct\" | \"deferred\"; readonly read_only: boolean; };\n"
       "declare const ENV: { readonly cwd: string; readonly is_git_repo: "
-      "boolean; "
-      "readonly top_entries: readonly string[]; };\n"
-      "declare const ALL_TOOLS: ReadonlyArray<{ readonly name: string; "
-      "readonly "
-      "js_name: string; readonly namespace: string; readonly description: "
-      "string; "
-      "readonly exposure: \"direct\" | \"deferred\"; readonly read_only: "
-      "boolean; "
-      "}>;\n"
+      "boolean; readonly top_entries: readonly string[]; };\n"
+      "declare const ALL_TOOLS: readonly ToolInfo[];\n"
       "declare function searchTools(q: string, opts?: { limit?: number; "
-      "namespace?: string; }): Promise<Array<{ name: string; js_name: string; "
-      "namespace: string; description: string; exposure: \"direct\" | "
-      "\"deferred\"; "
-      "read_only: boolean; score: number; }>>;\n"
+      "namespace?: string; }): Promise<Array<ToolInfo & { score: number; }>>;\n"
       "declare function describeTool(name: string): Promise<string>;\n"
       "declare function describeNamespace(name: string): Promise<string>;\n"
       "declare function batch<T, R>(items: readonly T[], fn: (item: T, i: "
-      "number) "
-      "=> Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
+      "number) => Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
       "declare function parallel<T>(tasks: ReadonlyArray<(() => Promise<T> | "
-      "T) "
-      "| Promise<T> | T>, concurrency?: number): Promise<T[]>;\n"
+      "T) | Promise<T> | T>, concurrency?: number): Promise<T[]>;\n"
       "declare function store(key: string, value: unknown): void;\n"
       "declare function load(key: string): unknown;\n"
-      "```\n"
-      "`store`/`load` persist branch-scoped JSON across completed runs "
-      "(`store(k, undefined)` deletes; 256 KiB/value, 1 MiB total).";
+      "```";
 
   if (config.codemode.mode != CodemodeMode::kOnly) {
     return out;
@@ -1856,11 +1849,20 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
       direct_tools.push_back(*view);
     }
   };
+  bool added_read_many = false;
+  bool added_edit_many = false;
   for (const std::string& name : active_tools) {
     push_inline(name);
+    if (name == "read" && !added_read_many) {
+      push_inline("read_many");
+      added_read_many = true;
+    } else if (name == "edit" && !added_edit_many) {
+      push_inline("edit_many");
+      added_edit_many = true;
+    }
   }
-  push_inline("read_many");
-  push_inline("edit_many");
+  if (!added_read_many) push_inline("read_many");
+  if (!added_edit_many) push_inline("edit_many");
   if (direct_tools.empty()) {
     return out;
   }

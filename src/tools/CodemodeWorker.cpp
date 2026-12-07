@@ -85,6 +85,32 @@ constexpr std::string_view kPreludeSource = R"JS(
     try { return StringCtor(value); } catch (_err) { return "[Unprintable]"; }
   }
 
+  function formatCompactMultiline(value, depth) {
+    if (ArrayCtor.isArray(value)) {
+      if (value.length === 0) return "[]";
+      const rows = [];
+      for (let i = 0; i < value.length; ++i) {
+        const s = safeStringify(value[i], 0);
+        rows.push(s === undefined ? "null" : s);
+      }
+      return "[\n" + rows.join(",\n") + "\n]";
+    }
+    const keys = Object.keys(value);
+    if (keys.length === 0) return "{}";
+    const rows = [];
+    for (let i = 0; i < keys.length; ++i) {
+      const k = keys[i], v = value[k];
+      if (v === undefined) continue;
+      let sv = safeStringify(v, 0);
+      if (sv === undefined) continue;
+      if (sv.length > 1200 && depth < 2 && v !== null && typeof v === "object") {
+        sv = formatCompactMultiline(v, depth + 1);
+      }
+      rows.push(stringify(k) + ":" + sv);
+    }
+    return "{\n" + rows.join(",\n") + "\n}";
+  }
+
   function formatValue(value, pretty) {
     const t = typeof value;
     if (t === "string") return value;
@@ -92,7 +118,10 @@ constexpr std::string_view kPreludeSource = R"JS(
     if (value === null) return "null";
     if (t !== "object") return StringCtor(value);
     if (value instanceof ErrorCtor) return StringCtor(value.stack || value);
-    return safeStringify(value, pretty ? 2 : 0);
+    if (!pretty) return safeStringify(value, 0);
+    const compact = safeStringify(value, 0);
+    if (compact.length <= 2048) return safeStringify(value, 2);
+    return formatCompactMultiline(value, 0);
   }
 
   const consoleObj = {};
