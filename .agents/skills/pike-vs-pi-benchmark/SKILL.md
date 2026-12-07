@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Run when asked to compare this Pike against the locally installed Pi on a target repository — performance, memory, CPU, turns, TUI rendering, cache, or "does Pike beat Pi" questions.
 
-The repo-tracked harnesses under `scripts/bench/` are the executable source of truth. This skill supplies the run order, the scenario catalogue, and the interpretation rules. See [REFERENCE.md](REFERENCE.md) for scenario definitions, pitfalls, and the v10 sanity numbers before interpreting any result.
+The repo-tracked harnesses under `scripts/bench/` are the executable source of truth. This skill supplies the run order, the scenario catalogue, and the interpretation rules. See [REFERENCE.md](REFERENCE.md) for scenario definitions, pitfalls, and the v12 sanity numbers before interpreting any result.
 
 ## 1. Pin both binaries
 
@@ -17,9 +17,9 @@ Record, into the result header:
 - `git -C <pike-repo> rev-parse --short HEAD`
 - `build/release/pike --version`
 - `pi --version`
-- exact model id and thinking level used for both arms
+- exact provider, model id, thinking level, aligned wire protocol, and active tool set (`codemode` is off by default; opt in via `--tools +codemode` only for scripted-aggregation scenarios)
 
-Completion: the header contains all four values and both `--version` commands returned 0.
+Completion: the header contains every pinned value and both `--version` commands returned 0.
 
 ## 2. Verify the candidate
 
@@ -31,29 +31,31 @@ Completion: the gate printed `PASS` with case/assertion counts, and `build/relea
 
 ```sh
 python3 scripts/bench/run_bench.py --suite offline
-python3 scripts/bench/run_bench.py --suite tui   --compare scripts/bench/baselines/v10.json
-python3 scripts/bench/run_bench.py --suite jsonl --compare scripts/bench/baselines/v10.json -- \
+python3 scripts/bench/run_bench.py --suite tui    --compare scripts/bench/baselines/v12.json
+python3 scripts/bench/run_bench.py --suite jsonl  --compare scripts/bench/baselines/v12.json -- \
   --sample real_20mb=/path/to/20mb.jsonl \
   --sample real_46mb=/path/to/46mb.jsonl \
   --sample real_139mb=/path/to/139mb.jsonl
+python3 scripts/bench/run_bench.py --suite daemon --compare scripts/bench/baselines/v12.json
+python3 scripts/bench/run_bench.py --suite search --compare scripts/bench/baselines/v12.json
 python3 scripts/bench/run_bench.py --suite core
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo
 ```
 
-Set `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING` to the same values pinned in step 1. Supply JSONL samples through `PIKE_BENCH_JSONL_MANIFEST` or `--sample` — never commit manifests containing home paths. Read `scripts/bench/README.md` for each harness's own flags.
+Set `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING` to the same values pinned in step 1. Supply JSONL samples through `PIKE_BENCH_JSONL_MANIFEST` or `--sample` — keep private paths out of committed manifests. Read `scripts/bench/README.md` for each harness's own flags.
 
-Completion: every selected suite wrote `build/bench/<suite>/summary.json`, the runner exited 0, and no profile reported `all_ok: false`. On exit 1/2/3, fix the harness or environment before continuing; never compare incomplete results.
+Completion: every selected suite wrote `build/bench/<suite>/summary.json`, the runner exited 0, and no profile reported `all_ok: false`. On exit 1/2/3, fix the harness or environment before continuing; compare only complete runs.
 
 ## 4. Run the target-repo scenarios
 
-Pick the scenarios from [REFERENCE.md](REFERENCE.md) that match the request. Drive each arm through `pike --mode rpc` and `pi --mode rpc` with byte-identical prompts, in a disposable worktree of the target repo. For every scenario capture:
+Pick the scenarios from [REFERENCE.md](REFERENCE.md) that match the request. Drive each arm — Pike cold (`--no-daemon`), Pike `--daemon=on` warm (when daemon routing is in scope), and Pi clean — through `--mode rpc` (or `-p --mode json` for single-shot S1/search-edit runs) with byte-identical prompts in disposable worktrees of the target repo. For every scenario capture:
 
-- LLM turns, tool mix (`read`/`edit`/`bash`/`codemode`), and tool errors
-- Self CPU, peak/steady PSS, wall time
-- first-turn input/cache-read tokens for cache scenarios
+- LLM turns, tool mix (`read`/`edit`/`bash`/`grep`/`find`, plus `codemode` when explicitly opted in), and tool errors
+- Self CPU, peak/steady PSS (for `--daemon`, report client and resident daemon PSS/CPU separately and verify `requests_handled` increments via `pike daemon status --json`), wall time, and TTFT
+- first-turn input/cache-read tokens and overall cache-hit % for cache scenarios
 - correctness gate (hidden tests, compile result, or exact answer count)
 
-Completion: both arms have a complete record for every selected scenario, and every correctness gate passed.
+Completion: every selected arm has a complete record for every selected scenario, daemon routing was verified without bypass where used, and every correctness gate passed.
 
 ## 5. Compare against the baseline
 
@@ -63,12 +65,12 @@ Completion: the regression list is empty (or every regression is explained in th
 
 ## 6. Report
 
-Build an HTML comparison with `html_preview` then `html_render`: one panel per axis, Pike and Pi side by side with the ratio, plus a short "remaining gaps" section. Include measured numbers, not adjectives. Name the raw `summary.json` paths and the pinned versions. State limitations (host load, scripted vs live evidence, provider-side cache behaviour) next to the number they qualify.
+Build an HTML comparison with `html_preview` then `html_render`: one panel per axis, Pike (cold / `--daemon`) and Pi side by side with ratios, plus a short "remaining gaps" section. Include measured numbers, not adjectives. Name the raw `summary.json` paths and the pinned versions. State limitations (host load, scripted vs live evidence, model/protocol alignment, provider-side cache behaviour) next to the number they qualify.
 
 Completion: the visual was rendered above the reply, and the reply names the raw result paths and the repo state (branch, commits, pushed or not).
 
 ## 7. Clean up
 
-Remove every `/tmp/pike-bench-*` / `/tmp/pike-pi-*` directory, verify the target repo and Pike checkout are clean, and leave `~/.pike` / `~/.pi` untouched.
+Stop any test resident daemon (`pike daemon stop --daemon-socket <sock>`), remove every `/tmp/pike-bench-*` / `/tmp/pike-pi-*` directory and disposable worktree, verify the target repo and Pike checkout are clean, and leave `~/.pike` / `~/.pi` untouched.
 
-Completion: no temporary dirs remain, both repos report a clean tree, and no push or PR was made unless the user asked for one.
+Completion: no test daemon or temporary dirs remain, both repos report a clean tree, and no push or PR was made unless the user asked for one.
