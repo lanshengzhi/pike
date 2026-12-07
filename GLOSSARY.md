@@ -256,6 +256,18 @@ _Avoid_: Multi-channel event stream, push-only tool delta
 The single in-process frontend seam owning the session runtime lifecycle through which interactive and headless frontends observe the Read Model, submit Session Commands, and manage active model selection.
 _Avoid_: Direct coordinator reference in UI, duplicated client facade, Session Transport
 
+**Resident Daemon**:
+A long-lived local host that keeps multiple **Session Channels** warm across separate headless invocations.
+_Avoid_: background server, sidecar, daemon proxy
+
+**Resident Session**:
+A **Session Channel** hosted inside a **Resident Daemon** with single-client exclusive attachment, either keyed (retained across invocations until closed or evicted while **Quiescent** and detached) or ephemeral (scoped to one invocation and reaped on completion or client disconnect).
+_Avoid_: cached session, warm worker, daemon slot
+
+**Daemon Routing**:
+The client-side policy deciding whether a headless invocation connects to an already-running **Resident Daemon** or runs in-process, never spawning an implicit background daemon.
+_Avoid_: auto-daemon, transparent proxy, daemon autostart
+
 **Terminal Port**:
 The single terminal and OS host seam beneath an interactive TUI session—shared by the live TTY runtime and virtual test terminals—that emits rendered terminal bytes, reports dimensions, and delegates host OS interactions without exposing POSIX TTY mechanics.
 _Avoid_: Direct TTY handle, UI test hook, renderer callback bag, duplicate TerminalHost
