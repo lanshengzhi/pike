@@ -104,13 +104,15 @@ struct SamplingParameters {
   bool operator==(const SamplingParameters&) const = default;
 };
 
-// Product-neutral descriptor of one tool the model may call, in JSON-Schema
-// shape (OpenAI function-calling compatible). `parameters_json` holds a
-// complete JSON Schema object for the arguments.
+// Product-neutral descriptor of one tool the model may call. `parameters_json`
+// holds a complete JSON Schema object for function-calling arguments;
+// `openai_lark_grammar`, when present, enables grammar-constrained freeform
+// custom-tool input on supporting OpenAI Responses Provider Adapters.
 struct ToolSchema {
   std::string name{};
   std::string description{};
   std::string parameters_json{};
+  std::optional<std::string> openai_lark_grammar{};
   bool operator==(const ToolSchema&) const = default;
 };
 
