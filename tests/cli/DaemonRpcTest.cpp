@@ -6,6 +6,7 @@
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/UniqueFd.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -978,4 +979,464 @@ TEST_CASE(
   }
 
   daemon.Stop(cli);
+}
+
+TEST_CASE("Daemon E2E: idle TTL expiration and Quiescent-only eviction") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  bool slow_started = false;
+  bool bg_launched = false;
+  testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (req.starts_with("GET ")) return JsonResponse(R"({"data":[]})", 200);
+        if (!req.starts_with("POST ")) return JsonResponse("{}", 404);
+        if (!bg_launched &&
+            req.find("launch-bg-job") != std::string_view::npos) {
+          bg_launched = true;
+          return RpcDaemonBashToolResponse(
+              "call_bg_ttl",
+              R"({"command":"echo ttl-bg-started; sleep 30","background":true})");
+        }
+        if (req.find("slow-queue-turn") != std::string_view::npos) {
+          slow_started = true;
+          return StreamBuilder{}
+              .AnthropicMessageStart(10)
+              .AnthropicText(0, "holding")
+              .Event("content_block_stop",
+                     R"({"type":"content_block_stop","index":0})")
+              .AnthropicMessageDelta("end_turn", 5)
+              .AnthropicMessageStop()
+              .Response({0, 0, 15000, 0, 0});
+        }
+        return RpcDaemonTextResponse("ttl-ok");
+      }};
+  REQUIRE(server.ok());
+  cli.WriteConfig(
+      R"({"default_model":"local/one","providers":{"local":{"protocol":"anthropic_messages","base_url":")" +
+      server.BaseUrl() +
+      R"(","models":[{"id":"one","context_window":200000}]}}})");
+
+  auto list_session_keys = [&](const std::string& sock) {
+    const auto ls =
+        RunPikeOnLoop(loop, {"daemon", "sessions", "--socket", sock, "--json"},
+                      cli.Env(), cli.Root());
+    REQUIRE(ls.exit_code == 0);
+    const auto doc = ParseJson(ls.stdout_text);
+    const auto* arr = JsonPath(doc, "data").GetArray("sessions");
+    std::vector<std::string> keys;
+    if (arr != nullptr) {
+      for (const auto& item : *arr) {
+        if (auto k = item.GetString("key"); k.has_value()) {
+          keys.emplace_back(*k);
+        }
+      }
+    }
+    return keys;
+  };
+  auto has_key = [&](const std::string& sock, std::string_view key) {
+    const auto keys = list_session_keys(sock);
+    return std::ranges::find(keys, key) != keys.end();
+  };
+
+  SUBCASE(
+      "detached Quiescent keyed session expires while attached stays live") {
+    RunningRpcTestDaemon daemon{
+        loop,
+        cli,
+        {"--idle-ttl", "200ms", "--provider", "local", "--model", "local/one",
+         "--no-mcp", "--no-tools", "--no-context-files", "--no-skills",
+         "--no-prompt-templates", "--no-themes"}};
+
+    // 1. Keep `k-attached` attached via RPC (Quiescent, but attached).
+    RpcClient attached(
+        {"--mode", "rpc", "--daemon-key", "k-attached", "--daemon-socket",
+         daemon.sock, "--no-session", "--no-mcp", "--no-tools"},
+        cli.Env(), cli.Root(), &loop);
+    const auto st0 =
+        attached.Request(R"({"id":"st0","type":"get_state"})", "st0");
+    CHECK(st0.GetBool("success") == true);
+
+    // 2. Create detached Quiescent keyed session `k-idle`.
+    const auto r_idle = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon-key", "k-idle", "--daemon-socket", daemon.sock,
+         "--no-session", "--no-mcp", "--no-tools", "hello-idle"},
+        cli.Env(), cli.Root());
+    CHECK(r_idle.exit_code == 0);
+    CHECK(has_key(daemon.sock, "k-idle"));
+    CHECK(has_key(daemon.sock, "k-attached"));
+
+    // 3. `k-idle` must be automatically reaped after TTL expiry, while
+    // `k-attached` remains live and responsive.
+    REQUIRE(PumpUntil(
+        loop, [&] { return !has_key(daemon.sock, "k-idle"); }, 4000ms));
+    CHECK(has_key(daemon.sock, "k-attached"));
+    const auto st1 =
+        attached.Request(R"({"id":"st1","type":"get_state"})", "st1");
+    CHECK(st1.GetBool("success") == true);
+
+    // 4. Once `k-attached` detaches, it becomes eligible and expires after TTL.
+    attached.CloseCleanly();
+    REQUIRE(PumpUntil(
+        loop, [&] { return !has_key(daemon.sock, "k-attached"); }, 4000ms));
+
+    daemon.Stop(cli);
+  }
+
+  SUBCASE(
+      "detached session with Background Job or queued prompt is not evicted "
+      "until Quiescent") {
+    RunningRpcTestDaemon daemon{
+        loop,
+        cli,
+        {"--idle-ttl", "200ms", "--provider", "local", "--model", "local/one",
+         "--no-mcp", "--no-context-files", "--no-skills",
+         "--no-prompt-templates", "--no-themes"}};
+
+    // 1. Launch a Background Job on keyed session `k-bg`, wait for foreground
+    // turn to settle, then detach the RPC client while the Background Job runs.
+    {
+      bg_launched = false;
+      RpcClient bg_client(
+          {"--mode", "rpc", "--daemon-key", "k-bg", "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-context-files",
+           "--no-skills", "--no-prompt-templates", "--no-themes"},
+          cli.Env(), cli.Root(), &loop);
+      bg_client.SendLine(
+          R"({"id":"bg-p","type":"prompt","message":"launch-bg-job"})");
+      const auto docs = bg_client.ReadUntilType("agent_settled", 10000);
+      CHECK(std::ranges::any_of(docs, [](const auto& d) {
+        return d.GetString("type") == "background_job_started";
+      }));
+      bg_client.CloseCleanly();
+    }
+
+    // 2. Also create a detached session `k-queued` with a queued follow-up left
+    // behind after interrupting an in-flight run.
+    {
+      slow_started = false;
+      RpcClient q_client(
+          {"--mode", "rpc", "--daemon-key", "k-queued", "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-tools",
+           "--no-context-files", "--no-skills", "--no-prompt-templates",
+           "--no-themes"},
+          cli.Env(), cli.Root(), &loop);
+      q_client.SendLine(
+          R"({"id":"qp1","type":"prompt","message":"slow-queue-turn"})");
+      REQUIRE(PumpUntil(loop, [&] { return slow_started; }, 3000ms));
+      const auto q_ack = q_client.Request(
+          R"({"id":"qf1","type":"follow_up","message":"pending-work"})", "qf1");
+      CHECK(q_ack.GetBool("success") == true);
+      const auto [rc, err] = q_client.CloseStdinAndWait();
+      INFO("stderr=" << err);
+      CHECK(rc == 0);
+    }
+
+    // 3. Create a Quiescent detached witness session `k-witness` AFTER both
+    // `k-bg` and `k-queued` have detached, and wait for `k-witness` to expire.
+    // Its expiration proves the idle TTL sweep fired past the TTL window.
+    const auto r_wit = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon-key", "k-witness", "--daemon-socket", daemon.sock,
+         "--no-session", "--no-mcp", "--no-tools", "--no-context-files",
+         "--no-skills", "--no-prompt-templates", "--no-themes", "witness"},
+        cli.Env(), cli.Root());
+    CHECK(r_wit.exit_code == 0);
+    REQUIRE(PumpUntil(
+        loop, [&] { return !has_key(daemon.sock, "k-witness"); }, 4000ms));
+
+    // Neither `k-bg` (running Background Job) nor `k-queued` (queued message)
+    // may be evicted while non-Quiescent.
+    CHECK(has_key(daemon.sock, "k-bg"));
+    CHECK(has_key(daemon.sock, "k-queued"));
+
+    // 4. Stop the Background Job on `k-bg` and detach -> now Quiescent, so TTL
+    // reaps `k-bg`.
+    {
+      RpcClient bg_stop(
+          {"--mode", "rpc", "--daemon-key", "k-bg", "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-context-files",
+           "--no-skills", "--no-prompt-templates", "--no-themes"},
+          cli.Env(), cli.Root(), &loop);
+      bg_stop.SendLine(
+          R"({"id":"stop1","type":"stop_background_job","job_id":"bg_1"})");
+      const auto sdocs =
+          bg_stop.ReadUntilType("background_job_finished", 10000);
+      CHECK_FALSE(sdocs.empty());
+      bg_stop.CloseCleanly();
+    }
+    REQUIRE(
+        PumpUntil(loop, [&] { return !has_key(daemon.sock, "k-bg"); }, 4000ms));
+
+    // 5. Clear the queued message on `k-queued` and detach -> now Quiescent, so
+    // TTL reaps `k-queued`.
+    {
+      RpcClient q_clear({"--mode", "rpc", "--daemon-key", "k-queued",
+                         "--daemon-socket", daemon.sock, "--no-session",
+                         "--no-mcp", "--no-tools", "--no-context-files",
+                         "--no-skills", "--no-prompt-templates", "--no-themes"},
+                        cli.Env(), cli.Root(), &loop);
+      const auto clr =
+          q_clear.Request(R"({"id":"cq","type":"clear_queue"})", "cq");
+      CHECK(clr.GetBool("success") == true);
+      q_clear.CloseCleanly();
+    }
+    REQUIRE(PumpUntil(
+        loop, [&] { return !has_key(daemon.sock, "k-queued"); }, 4000ms));
+
+    daemon.Stop(cli);
+  }
+
+  SUBCASE("--idle-ttl 0 disables idle expiration") {
+    RunningRpcTestDaemon daemon{
+        loop,
+        cli,
+        {"--idle-ttl", "0", "--provider", "local", "--model", "local/one",
+         "--no-mcp", "--no-tools", "--no-context-files", "--no-skills",
+         "--no-prompt-templates", "--no-themes"}};
+
+    const auto ping_raw = SendDaemonRequest(
+        daemon.sock, R"({"id":"p","type":"daemon_ping"})", 5000);
+    REQUIRE(ping_raw.has_value());
+    CHECK(JsonPath(ParseJson(*ping_raw), "data").GetInt64("idle_ttl_ms") == 0);
+
+    const auto r = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon-key", "k-keep", "--daemon-socket", daemon.sock,
+         "--no-session", "--no-mcp", "--no-tools", "keep-alive"},
+        cli.Env(), cli.Root());
+    CHECK(r.exit_code == 0);
+    REQUIRE(PumpLoopFor(loop, 250ms, 1s).has_value());
+    CHECK(has_key(daemon.sock, "k-keep"));
+
+    daemon.Stop(cli);
+  }
+}
+
+TEST_CASE(
+    "Daemon E2E: --max-sessions Quiescent-only LRU eviction and busy "
+    "rejection") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  bool bg_launched = false;
+  testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (req.starts_with("GET ")) return JsonResponse(R"({"data":[]})", 200);
+        if (!req.starts_with("POST ")) return JsonResponse("{}", 404);
+        if (!bg_launched &&
+            req.find("launch-cap-bg") != std::string_view::npos) {
+          bg_launched = true;
+          return RpcDaemonBashToolResponse(
+              "call_bg_cap",
+              R"({"command":"echo cap-bg-started; sleep 30","background":true})");
+        }
+        return RpcDaemonTextResponse("cap-ok");
+      }};
+  REQUIRE(server.ok());
+  cli.WriteConfig(
+      R"({"default_model":"local/one","providers":{"local":{"protocol":"anthropic_messages","base_url":")" +
+      server.BaseUrl() +
+      R"(","models":[{"id":"one","context_window":200000}]}}})");
+
+  auto list_session_keys = [&](const std::string& sock) {
+    const auto ls =
+        RunPikeOnLoop(loop, {"daemon", "sessions", "--socket", sock, "--json"},
+                      cli.Env(), cli.Root());
+    REQUIRE(ls.exit_code == 0);
+    const auto doc = ParseJson(ls.stdout_text);
+    const auto* arr = JsonPath(doc, "data").GetArray("sessions");
+    std::vector<std::string> keys;
+    if (arr != nullptr) {
+      for (const auto& item : *arr) {
+        if (auto k = item.GetString("key"); k.has_value()) {
+          keys.emplace_back(*k);
+        }
+      }
+    }
+    return keys;
+  };
+  auto has_key = [&](const std::string& sock, std::string_view key) {
+    const auto keys = list_session_keys(sock);
+    return std::ranges::find(keys, key) != keys.end();
+  };
+
+  SUBCASE(
+      "LRU eviction evicts oldest idle detached session and skips attached") {
+    RunningRpcTestDaemon daemon{
+        loop,
+        cli,
+        {"--max-sessions", "2", "--idle-ttl", "0", "--provider", "local",
+         "--model", "local/one", "--no-mcp", "--no-tools", "--no-context-files",
+         "--no-skills", "--no-prompt-templates", "--no-themes"}};
+
+    const auto ping_raw = SendDaemonRequest(
+        daemon.sock, R"({"id":"p","type":"daemon_ping"})", 5000);
+    REQUIRE(ping_raw.has_value());
+    CHECK(JsonPath(ParseJson(*ping_raw), "data").GetUint64("max_sessions") ==
+          2U);
+
+    auto run_keyed = [&](std::string_view key, std::string_view prompt) {
+      return RunPikeOnLoop(
+          loop,
+          {"-p", "--daemon-key", std::string{key}, "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-tools",
+           "--no-context-files", "--no-skills", "--no-prompt-templates",
+           "--no-themes", std::string{prompt}},
+          cli.Env(), cli.Root());
+    };
+
+    // 1. Fill both slots: k1 (older), then k2 (newer).
+    CHECK(run_keyed("k1", "t1").exit_code == 0);
+    CHECK(run_keyed("k2", "t2").exit_code == 0);
+    CHECK(list_session_keys(daemon.sock).size() == 2U);
+
+    // 2. Reusing k1 refreshes its recency without evicting k2.
+    CHECK(run_keyed("k1", "t3").exit_code == 0);
+    CHECK(list_session_keys(daemon.sock).size() == 2U);
+    CHECK(has_key(daemon.sock, "k1"));
+    CHECK(has_key(daemon.sock, "k2"));
+
+    // 3. Creating k3 must evict k2 (least recently used), keeping k1 and k3.
+    CHECK(run_keyed("k3", "t4").exit_code == 0);
+    CHECK(list_session_keys(daemon.sock).size() == 2U);
+    CHECK(has_key(daemon.sock, "k1"));
+    CHECK_FALSE(has_key(daemon.sock, "k2"));
+    CHECK(has_key(daemon.sock, "k3"));
+
+    // 4. Attach RPC client to k1 (older) while k3 (newer) is detached.
+    // Creating k4 must skip attached k1 and evict detached k3 instead.
+    RpcClient attached_k1(
+        {"--mode", "rpc", "--daemon-key", "k1", "--daemon-socket", daemon.sock,
+         "--no-session", "--no-mcp", "--no-tools", "--no-context-files",
+         "--no-skills", "--no-prompt-templates", "--no-themes"},
+        cli.Env(), cli.Root(), &loop);
+    CHECK(attached_k1.Request(R"({"id":"s1","type":"get_state"})", "s1")
+              .GetBool("success") == true);
+
+    // Refresh k3 so k3 is strictly newer than k1 before creating k4.
+    CHECK(run_keyed("k3", "t5").exit_code == 0);
+
+    CHECK(run_keyed("k4", "t6").exit_code == 0);
+    CHECK(list_session_keys(daemon.sock).size() == 2U);
+    CHECK(has_key(daemon.sock, "k1"));
+    CHECK_FALSE(has_key(daemon.sock, "k3"));
+    CHECK(has_key(daemon.sock, "k4"));
+    CHECK(attached_k1.Request(R"({"id":"s2","type":"get_state"})", "s2")
+              .GetBool("success") == true);
+
+    attached_k1.CloseCleanly();
+    daemon.Stop(cli);
+  }
+
+  SUBCASE(
+      "busy-cap rejection when all slots are attached or running a Background "
+      "Job") {
+    RunningRpcTestDaemon daemon{
+        loop,
+        cli,
+        {"--max-sessions", "1", "--idle-ttl", "0", "--provider", "local",
+         "--model", "local/one", "--no-mcp", "--no-context-files",
+         "--no-skills", "--no-prompt-templates", "--no-themes"}};
+
+    // 1. Attached RPC client holds the single slot -> new keyed, ephemeral, and
+    // RPC attach requests are rejected with an explicit busy error.
+    {
+      RpcClient attached(
+          {"--mode", "rpc", "--daemon-key", "k-att", "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-tools",
+           "--no-context-files", "--no-skills", "--no-prompt-templates",
+           "--no-themes"},
+          cli.Env(), cli.Root(), &loop);
+      CHECK(attached.Request(R"({"id":"st","type":"get_state"})", "st")
+                .GetBool("success") == true);
+
+      const auto keyed_busy = RunPikeOnLoop(
+          loop,
+          {"-p", "--daemon-key", "k-other", "--daemon-socket", daemon.sock,
+           "--no-session", "--no-mcp", "--no-tools", "blocked-keyed"},
+          cli.Env(), cli.Root());
+      CHECK(keyed_busy.exit_code != 0);
+      CheckHas(keyed_busy.stderr_text, "Busy");
+      CheckHas(keyed_busy.stderr_text, "max_sessions");
+
+      const auto eph_busy = RunPikeOnLoop(
+          loop,
+          {"-p", "--daemon=on", "--daemon-socket", daemon.sock, "--no-session",
+           "--no-mcp", "--no-tools", "blocked-ephemeral"},
+          cli.Env(), cli.Root());
+      CHECK(eph_busy.exit_code != 0);
+      CheckHas(eph_busy.stderr_text, "Busy");
+
+      const auto rpc_busy = RunPikeOnLoop(
+          loop,
+          {"--mode", "rpc", "--daemon-key", "k-rpc2", "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-tools"},
+          cli.Env(), cli.Root());
+      CHECK(rpc_busy.exit_code != 0);
+      CheckHas(rpc_busy.stderr_text, "Busy");
+
+      // Original attached session remains live and unaffected.
+      CHECK(has_key(daemon.sock, "k-att"));
+      CHECK(attached.Request(R"({"id":"st2","type":"get_state"})", "st2")
+                .GetBool("success") == true);
+      attached.CloseCleanly();
+    }
+
+    // 2. Once `k-att` detaches and is Quiescent, attaching `k-bg` evicts it.
+    // Launch a Background Job on `k-bg` and detach: while the Background Job
+    // runs, `k-bg` is non-Quiescent so new session creation must fail busy.
+    {
+      bg_launched = false;
+      RpcClient bg_client(
+          {"--mode", "rpc", "--daemon-key", "k-bg", "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-context-files",
+           "--no-skills", "--no-prompt-templates", "--no-themes"},
+          cli.Env(), cli.Root(), &loop);
+      bg_client.SendLine(
+          R"({"id":"p-bg","type":"prompt","message":"launch-cap-bg"})");
+      const auto docs = bg_client.ReadUntilType("agent_settled", 10000);
+      CHECK(std::ranges::any_of(docs, [](const auto& d) {
+        return d.GetString("type") == "background_job_started";
+      }));
+      bg_client.CloseCleanly();
+    }
+
+    CHECK(list_session_keys(daemon.sock) == std::vector<std::string>{"k-bg"});
+
+    const auto bg_blocked = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon-key", "k-blocked", "--daemon-socket", daemon.sock,
+         "--no-session", "--no-mcp", "--no-tools", "blocked-by-bg"},
+        cli.Env(), cli.Root());
+    CHECK(bg_blocked.exit_code != 0);
+    CheckHas(bg_blocked.stderr_text, "Busy");
+    CHECK(has_key(daemon.sock, "k-bg"));
+
+    // 3. Stop the Background Job and detach -> `k-bg` becomes Quiescent and can
+    // now be evicted by a new session.
+    {
+      RpcClient bg_stop(
+          {"--mode", "rpc", "--daemon-key", "k-bg", "--daemon-socket",
+           daemon.sock, "--no-session", "--no-mcp", "--no-context-files",
+           "--no-skills", "--no-prompt-templates", "--no-themes"},
+          cli.Env(), cli.Root(), &loop);
+      bg_stop.SendLine(
+          R"({"id":"stop1","type":"stop_background_job","job_id":"bg_1"})");
+      const auto sdocs =
+          bg_stop.ReadUntilType("background_job_finished", 10000);
+      CHECK_FALSE(sdocs.empty());
+      bg_stop.CloseCleanly();
+    }
+
+    const auto after_bg = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon-key", "k-after-bg", "--daemon-socket", daemon.sock,
+         "--no-session", "--no-mcp", "--no-tools", "now-evictable"},
+        cli.Env(), cli.Root());
+    CHECK(after_bg.exit_code == 0);
+    CHECK(list_session_keys(daemon.sock) ==
+          std::vector<std::string>{"k-after-bg"});
+
+    daemon.Stop(cli);
+  }
 }

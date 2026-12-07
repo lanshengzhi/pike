@@ -6,6 +6,8 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -36,9 +38,18 @@ struct DaemonRouteOptions {
 class DaemonServer {
  public:
   struct Options {
+    static constexpr std::chrono::milliseconds kDefaultIdleTtl{
+        std::chrono::minutes{30}};
+    static constexpr std::size_t kDefaultMaxSessions{16U};
+
     std::string socket_path{};
     pike::frontend::SessionChannel::Options runtime{};
     bool install_signal_handlers{false};
+    // Idle expiration timeout for detached, Quiescent keyed Resident Sessions.
+    // Zero disables TTL expiration.
+    std::chrono::milliseconds idle_ttl{kDefaultIdleTtl};
+    // Maximum total hosted Resident Sessions concurrently (must be >= 1).
+    std::size_t max_sessions{kDefaultMaxSessions};
   };
 
   struct Stats {
@@ -95,6 +106,14 @@ class DaemonServer {
 // should fall back in-process.
 [[nodiscard]] std::optional<int> TryRunRpcViaDaemon(
     const RpcOptions& options, const DaemonRouteOptions& route);
+
+struct DaemonStartPlan {
+  bool help_requested{false};
+  DaemonServer::Options options{};
+};
+
+[[nodiscard]] pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
+    std::span<const std::string_view> args, bool env_offline = false);
 
 [[nodiscard]] std::string FormatDaemonHelp();
 

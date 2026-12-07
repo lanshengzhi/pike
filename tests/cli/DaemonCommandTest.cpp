@@ -8,6 +8,7 @@
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/UniqueFd.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -196,6 +197,129 @@ TEST_CASE("Daemon CLI parsing and --warm-cache validation") {
   CheckErr(warm_bad, ErrorCode::kInvalidArgument);
 }
 
+TEST_CASE("Daemon start CLI parsing: --idle-ttl and --max-sessions") {
+  // Top-level ParsePikeCli forwards `daemon start` governance flags verbatim.
+  const auto cli_ok = ParsePikeCli(std::vector<std::string_view>{
+      "pike", "daemon", "start", "--idle-ttl", "45s", "--max-sessions", "8"});
+  REQUIRE(cli_ok.has_value());
+  CHECK(cli_ok->action == CliAction::kDaemon);
+  CHECK(cli_ok->daemon_args == std::vector<std::string>{"start", "--idle-ttl",
+                                                        "45s", "--max-sessions",
+                                                        "8"});
+
+  // Defaults: 30m idle TTL and 16 max sessions.
+  const auto defaults = ParseDaemonStartArgs({});
+  REQUIRE(defaults.has_value());
+  CHECK_FALSE(defaults->help_requested);
+  CHECK(defaults->options.idle_ttl == std::chrono::minutes{30});
+  CHECK(defaults->options.max_sessions == 16U);
+
+  // Help mentions governance flags.
+  CheckHas(FormatDaemonHelp(), "--idle-ttl");
+  CheckHas(FormatDaemonHelp(), "--max-sessions");
+
+  // Valid durations and zero disabling TTL.
+  struct TtlCase {
+    std::string_view raw;
+    std::chrono::milliseconds expected;
+  };
+  for (const TtlCase& tc : std::vector<TtlCase>{
+           {"0", 0ms},
+           {"0ms", 0ms},
+           {"0s", 0ms},
+           {"0m", 0ms},
+           {"0h", 0ms},
+           {"250ms", 250ms},
+           {"5s", 5000ms},
+           {"30m", 1'800'000ms},
+           {"2h", 7'200'000ms},
+           {"1m30s", 90'000ms},
+           {"1h2m3s4ms", 3'723'004ms},
+       }) {
+    CAPTURE(tc.raw);
+    const std::vector<std::string_view> args{"--idle-ttl", tc.raw};
+    const auto parsed = ParseDaemonStartArgs(args);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->options.idle_ttl == tc.expected);
+  }
+
+  // Equals-form flags and positive --max-sessions.
+  {
+    const std::vector<std::string_view> args{"--idle-ttl=15s",
+                                             "--max-sessions=1"};
+    const auto parsed = ParseDaemonStartArgs(args);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->options.idle_ttl == 15000ms);
+    CHECK(parsed->options.max_sessions == 1U);
+  }
+  {
+    const std::vector<std::string_view> args{"--max-sessions", "64"};
+    const auto parsed = ParseDaemonStartArgs(args);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->options.max_sessions == 64U);
+  }
+
+  // Malformed --idle-ttl values must be rejected.
+  for (const std::string_view bad : std::vector<std::string_view>{
+           "",
+           "-1s",
+           "-0",
+           "+5s",
+           "30",
+           "10m5",
+           "5d",
+           "5sec",
+           "ms",
+           "1.5s",
+           "abc",
+           " 10s",
+           "10s ",
+           "99999999999999999999h",
+       }) {
+    CAPTURE(bad);
+    const std::vector<std::string_view> args{"--idle-ttl", bad};
+    CheckErr(ParseDaemonStartArgs(args), ErrorCode::kInvalidArgument);
+  }
+
+  // Missing value for --idle-ttl / --max-sessions.
+  CheckErr(ParseDaemonStartArgs(std::vector<std::string_view>{"--idle-ttl"}),
+           ErrorCode::kInvalidArgument);
+  CheckErr(
+      ParseDaemonStartArgs(std::vector<std::string_view>{"--max-sessions"}),
+      ErrorCode::kInvalidArgument);
+
+  // Zero, negative, and malformed --max-sessions values must be rejected.
+  for (const std::string_view bad : std::vector<std::string_view>{
+           "",
+           "0",
+           "-1",
+           "+4",
+           "1.5",
+           "16x",
+           "abc",
+           " 4",
+           "4 ",
+           "99999999999999999999999999",
+       }) {
+    CAPTURE(bad);
+    const std::vector<std::string_view> args{"--max-sessions", bad};
+    CheckErr(ParseDaemonStartArgs(args), ErrorCode::kInvalidArgument);
+  }
+
+  // DaemonServer::Start also rejects invalid programmatic options.
+  {
+    TempDir dir;
+    EventLoop loop;
+    DaemonServer bad_ttl{
+        loop, {.socket_path = dir.Path() + "/a.sock", .idle_ttl = -1ms}};
+    CheckErr(bad_ttl.Start(), ErrorCode::kInvalidArgument);
+
+    DaemonServer bad_cap{
+        loop, {.socket_path = dir.Path() + "/b.sock", .max_sessions = 0U}};
+    CheckErr(bad_cap.Start(), ErrorCode::kInvalidArgument);
+  }
+}
+
 TEST_CASE("DaemonServer: lifecycle, duplicate detection, and stale socket") {
   TempDir dir;
   EventLoop loop;
@@ -219,6 +343,77 @@ TEST_CASE("DaemonServer: lifecycle, duplicate detection, and stale socket") {
   CHECK_FALSE(server.IsRunning());
   std::error_code ec;
   CHECK_FALSE(std::filesystem::exists(sock, ec));
+}
+
+TEST_CASE(
+    "DaemonServer: in-process idle TTL sweep, LRU cap, and armed-timer "
+    "teardown") {
+  IsolatedCliEnv cli;
+  ScopedEnv cfg_env{"PIKE_CONFIG_DIR", cli.ConfigDir()};
+  ScopedEnv data_env{"PIKE_DATA_DIR", cli.DataDir()};
+  ScopedEnv state_env{"PIKE_STATE_DIR", cli.StateDir()};
+  cli.WriteConfig(R"({"providers":{}})");
+
+  EventLoop loop;
+  const std::string sock = cli.Root() + "/inproc.sock";
+  DaemonServer::Options opts{};
+  opts.socket_path = sock;
+  opts.idle_ttl = 150ms;
+  opts.max_sessions = 2U;
+  opts.runtime.offline = true;
+  opts.runtime.tools.no_tools = true;
+  opts.runtime.tools.no_mcp = true;
+  opts.runtime.resources.config_dir = cli.ConfigDir();
+  opts.runtime.resources.no_context_files = true;
+  opts.runtime.resources.no_skills = true;
+  opts.runtime.resources.no_prompt_templates = true;
+  opts.runtime.resources.no_themes = true;
+
+  DaemonServer server{loop, std::move(opts)};
+  REQUIRE(server.Start().has_value());
+
+  auto open_key = [&](std::string_view key) {
+    json::Writer w;
+    w.BeginObject();
+    w.Field("id", "open");
+    w.Field("type", "daemon_open_session");
+    w.Field("key", key);
+    w.Field("cwd", cli.Root());
+    w.EndObject();
+    const auto lines = SendDaemonStreamingRequestOnLoop(loop, sock, w.Finish());
+    REQUIRE(lines.size() == 1U);
+    return ParseJson(lines[0]);
+  };
+
+  // Fill cap=2, refresh s1, then open s3 -> evicts s2 (LRU).
+  CHECK(open_key("s1").GetBool("success") == true);
+  CHECK(open_key("s2").GetBool("success") == true);
+  CHECK(open_key("s1").GetBool("success") == true);
+  CHECK(open_key("s3").GetBool("success") == true);
+  CHECK(server.CurrentStats().active_sessions == 2U);
+
+  const auto ls = SendDaemonStreamingRequestOnLoop(
+      loop, sock, R"({"id":"ls","type":"daemon_list_sessions"})");
+  REQUIRE(ls.size() == 1U);
+  const auto ls_doc = ParseJson(ls[0]);
+  const auto& arr = RequireArray(JsonPath(ls_doc, "data"), "sessions", 2U);
+  std::vector<std::string> keys;
+  for (const auto& item : arr) {
+    keys.emplace_back(item.GetString("key").value_or(""));
+  }
+  CHECK(std::ranges::find(keys, "s1") != keys.end());
+  CHECK(std::ranges::find(keys, "s3") != keys.end());
+  CHECK(std::ranges::find(keys, "s2") == keys.end());
+
+  // Wait for idle TTL sweep to reap both sessions cleanly.
+  REQUIRE(PumpUntil(
+      loop, [&] { return server.CurrentStats().active_sessions == 0U; },
+      3000ms));
+
+  // Open a session so idle_sweep_timer is armed, then destroy server directly
+  // (exercises RAII timer + session teardown under ASan/UBSan).
+  CHECK(open_key("s-teardown").GetBool("success") == true);
+  CHECK(server.CurrentStats().active_sessions == 1U);
 }
 
 TEST_CASE("Daemon E2E: start, status, warm multi-turn exec, sessions, stop") {

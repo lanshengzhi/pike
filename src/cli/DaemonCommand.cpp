@@ -20,6 +20,7 @@
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -54,6 +55,61 @@ constexpr std::size_t kMaxDaemonFrameBytes = std::size_t{16} * 1024U * 1024U;
 constexpr std::size_t kMaxDaemonOutboundBytes = std::size_t{64} * 1024U * 1024U;
 constexpr std::size_t kSocketReadChunkBytes = 16384U;
 constexpr int kListenBacklog = 64;
+constexpr std::uint64_t kMaxIdleTtlMs =
+    std::uint64_t{100} * 365U * 24U * 60U * 60U * 1000U;
+
+[[nodiscard]] pike::Result<std::chrono::milliseconds> ParseIdleTtlDuration(
+    std::string_view raw) {
+  auto fail = [&]() {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "Error: invalid --idle-ttl duration '" + std::string{raw} +
+            "' (expected positive duration with unit ms/s/m/h, e.g. 30m, "
+            "500ms, 10s, 2h, or 0 to disable)");
+  };
+  if (raw.empty()) return fail();
+  if (raw == "0") return std::chrono::milliseconds{0};
+
+  std::size_t pos = 0;
+  std::uint64_t total_ms = 0;
+  while (pos < raw.size()) {
+    const std::size_t num_start = pos;
+    while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
+      ++pos;
+    }
+    if (pos == num_start || pos >= raw.size()) return fail();
+
+    std::uint64_t value = 0;
+    const auto parsed_num = detail::ParseUnsignedInt<std::uint64_t>(
+        raw.substr(num_start, pos - num_start));
+    if (!parsed_num.has_value()) return fail();
+    value = *parsed_num;
+
+    const std::size_t unit_start = pos;
+    while (pos < raw.size() && raw[pos] >= 'a' && raw[pos] <= 'z') {
+      ++pos;
+    }
+    const std::string_view unit = raw.substr(unit_start, pos - unit_start);
+    std::uint64_t mult = 0;
+    if (unit == "ms") {
+      mult = 1U;
+    } else if (unit == "s") {
+      mult = 1'000U;
+    } else if (unit == "m") {
+      mult = 60'000U;
+    } else if (unit == "h") {
+      mult = 3'600'000U;
+    } else {
+      return fail();
+    }
+
+    if (value > kMaxIdleTtlMs / mult) return fail();
+    const std::uint64_t part_ms = value * mult;
+    if (part_ms > kMaxIdleTtlMs - total_ms) return fail();
+    total_ms += part_ms;
+  }
+  return std::chrono::milliseconds{static_cast<std::int64_t>(total_ms)};
+}
 
 struct DaemonImageWire {
   std::string data{};
@@ -745,6 +801,9 @@ struct DaemonServer::Impl {
     std::string key{};
     std::string cwd{};
     std::string model{};
+    bool ephemeral{false};
+    pike::EventLoop::Deadline last_activity_at{pike::EventLoop::Now()};
+    std::uint64_t last_activity_seq{0};
     SessionCreationProfile creation{};
     std::optional<std::uint64_t> attached_client_id{};
     std::optional<PendingRun> active_run{};
@@ -800,6 +859,16 @@ struct DaemonServer::Impl {
   pike::Status Start() {
     if (running) {
       return pike::Ok();
+    }
+    if (options.idle_ttl < std::chrono::milliseconds{0} ||
+        static_cast<std::uint64_t>(options.idle_ttl.count()) >
+            daemon_detail::kMaxIdleTtlMs) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "daemon idle_ttl must be non-negative");
+    }
+    if (options.max_sessions == 0U) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "daemon max_sessions must be at least 1");
     }
     (void)::signal(SIGPIPE, SIG_IGN);
     PIKE_TRY(daemon_detail::EnsureParentDirectory(options.socket_path));
@@ -902,6 +971,8 @@ struct DaemonServer::Impl {
   void RequestShutdown() {
     if (shutdown_requested) return;
     shutdown_requested = true;
+    idle_sweep_deadline.reset();
+    idle_sweep_timer.Cancel();
     if (listen_fd.Valid()) {
       (void)loop.RemoveFd(listen_fd.Get());
       listen_fd.Close();
@@ -926,6 +997,8 @@ struct DaemonServer::Impl {
 
   void Stop() {
     running = false;
+    idle_sweep_deadline.reset();
+    idle_sweep_timer.Cancel();
     if (signal_fd.Valid()) {
       (void)loop.RemoveFd(signal_fd.Get());
       signal_fd.Close();
@@ -1017,6 +1090,93 @@ struct DaemonServer::Impl {
     }
   }
 
+  void TouchSession(ResidentSession& sess) noexcept {
+    sess.last_activity_at = pike::EventLoop::Now();
+    sess.last_activity_seq = ++next_activity_seq;
+  }
+
+  [[nodiscard]] static bool IsEvictable(const ResidentSession& sess) noexcept {
+    if (sess.ephemeral) return false;
+    if (sess.attached_client_id.has_value()) return false;
+    if (sess.active_run.has_value()) return false;
+    if (sess.channel == nullptr) return false;
+    return sess.channel->Snapshot().quiescent();
+  }
+
+  void EraseSession(const std::string& key) {
+    const auto it = sessions.find(key);
+    if (it == sessions.end()) return;
+    auto doomed = std::move(it->second);
+    sessions.erase(it);
+    doomed->subscription.Reset();
+    doomed->next_prompt_timer.Cancel();
+    doomed.reset();
+  }
+
+  void ScheduleIdleSweep() {
+    if (!running || shutdown_requested ||
+        options.idle_ttl <= std::chrono::milliseconds{0}) {
+      idle_sweep_deadline.reset();
+      idle_sweep_timer.Cancel();
+      return;
+    }
+    std::optional<pike::EventLoop::Deadline> earliest_expiry;
+    for (const auto& [k, s] : sessions) {
+      (void)k;
+      if (!IsEvictable(*s)) continue;
+      const auto expiry = s->last_activity_at + options.idle_ttl;
+      if (!earliest_expiry.has_value() || expiry < *earliest_expiry) {
+        earliest_expiry = expiry;
+      }
+    }
+    if (!earliest_expiry.has_value()) {
+      idle_sweep_deadline.reset();
+      idle_sweep_timer.Cancel();
+      return;
+    }
+    if (idle_sweep_timer.Active() && idle_sweep_deadline.has_value() &&
+        *idle_sweep_deadline == *earliest_expiry) {
+      return;
+    }
+    idle_sweep_deadline = *earliest_expiry;
+    const auto weak = lifetime.Weak();
+    idle_sweep_timer.Schedule(loop, *earliest_expiry, [weak]() {
+      if (Impl* self = weak.Get(); self != nullptr) {
+        self->idle_sweep_deadline.reset();
+        self->SweepIdleSessions();
+      }
+    });
+  }
+
+  void SweepIdleSessions() {
+    if (!running || shutdown_requested ||
+        options.idle_ttl <= std::chrono::milliseconds{0}) {
+      return;
+    }
+    const auto now = pike::EventLoop::Now();
+    std::vector<std::string> expired_keys;
+    for (const auto& [k, s] : sessions) {
+      if (in_session_event_key == k || !IsEvictable(*s)) continue;
+      if (now - s->last_activity_at >= options.idle_ttl) {
+        expired_keys.push_back(k);
+      }
+    }
+    const auto weak = lifetime.Weak();
+    for (const std::string& key : expired_keys) {
+      if (!weak.Alive()) return;
+      if (in_session_event_key == key) continue;
+      const auto it = sessions.find(key);
+      if (it == sessions.end() || !IsEvictable(*it->second)) continue;
+      if (pike::EventLoop::Now() - it->second->last_activity_at <
+          options.idle_ttl) {
+        continue;
+      }
+      EraseSession(key);
+    }
+    if (!weak.Alive()) return;
+    ScheduleIdleSweep();
+  }
+
   void CloseClient(std::uint64_t cid) {
     const auto it = clients.find(cid);
     if (it == clients.end()) return;
@@ -1053,11 +1213,13 @@ struct DaemonServer::Impl {
       if (sit == sessions.end()) continue;
       ResidentSession& sess = *sit->second;
       const bool ephemeral =
+          sess.ephemeral ||
           (sess.active_run.has_value() && sess.active_run->close_after_run) ||
           (rpc_ephemeral && key == rpc_key);
       sess.next_prompt_timer.Cancel();
       sess.active_run.reset();
       sess.attached_client_id.reset();
+      TouchSession(sess);
       if (sess.channel->Snapshot().status ==
           pike::session::SessionStatus::kRunning) {
         (void)sess.channel->Submit(
@@ -1070,14 +1232,19 @@ struct DaemonServer::Impl {
             sit2->second->next_prompt_timer.ScheduleAfter(
                 loop, std::chrono::milliseconds{0}, [weak, key]() {
                   if (Impl* self = weak.Get(); self != nullptr) {
-                    self->sessions.erase(key);
+                    self->EraseSession(key);
+                    self->ScheduleIdleSweep();
                   }
                 });
           }
         } else {
-          sessions.erase(key);
+          EraseSession(key);
         }
       }
+    }
+
+    if (weak.Alive()) {
+      ScheduleIdleSweep();
     }
 
     if (shutdown_requested && clients.empty()) {
@@ -1308,9 +1475,42 @@ struct DaemonServer::Impl {
     }
   }
 
+  pike::Status EnsureCapacityForNewSession() {
+    const auto weak = lifetime.Weak();
+    bool evicted = false;
+    while (sessions.size() >= options.max_sessions) {
+      std::string victim_key;
+      std::uint64_t oldest_seq = std::numeric_limits<std::uint64_t>::max();
+      for (const auto& [k, s] : sessions) {
+        if (in_session_event_key == k || !IsEvictable(*s)) continue;
+        if (victim_key.empty() || s->last_activity_seq < oldest_seq) {
+          victim_key = k;
+          oldest_seq = s->last_activity_seq;
+        }
+      }
+      if (victim_key.empty()) {
+        if (evicted) ScheduleIdleSweep();
+        return pike::Fail(
+            pike::ErrorCode::kBusy,
+            pike::StrCat({"daemon session capacity reached (max_sessions=",
+                          std::to_string(options.max_sessions),
+                          "; all hosted sessions are busy, attached, or "
+                          "non-quiescent)"}));
+      }
+      EraseSession(victim_key);
+      evicted = true;
+      if (!weak.Alive()) {
+        return pike::Fail(pike::ErrorCode::kCancelled,
+                          "daemon server stopped during session eviction");
+      }
+    }
+    if (evicted) ScheduleIdleSweep();
+    return pike::Ok();
+  }
+
   pike::Result<ResidentSession*> OpenOrReuseSession(
       const std::string& key, const daemon_detail::DaemonRequestWire& req,
-      bool& out_reused) {
+      bool ephemeral, bool& out_reused) {
     if (const auto it = sessions.find(key); it != sessions.end()) {
       out_reused = true;
       return it->second.get();
@@ -1377,6 +1577,8 @@ struct DaemonServer::Impl {
       opts.resources.no_themes = req.no_themes.value_or(false);
     }
 
+    PIKE_TRY(EnsureCapacityForNewSession());
+
     const SessionCreationProfile creation{
         .canonical_cwd = {},
         .canonical_session_dir =
@@ -1407,6 +1609,8 @@ struct DaemonServer::Impl {
     sess->key = key;
     sess->cwd = ch->Snapshot().cwd;
     sess->model = ch->Snapshot().model;
+    sess->ephemeral = ephemeral;
+    TouchSession(*sess);
     sess->creation = creation;
     sess->creation.canonical_cwd = pike::config::CanonicalizePath(sess->cwd);
     sess->creation.persisted = ch->Snapshot().persisted;
@@ -1420,6 +1624,7 @@ struct DaemonServer::Impl {
           }
         });
     sessions.emplace(key, std::move(sess));
+    ScheduleIdleSweep();
     return raw;
   }
 
@@ -1612,13 +1817,15 @@ struct DaemonServer::Impl {
       PendingRun run = std::move(*active);
       active.reset();
       it2->second->attached_client_id.reset();
+      TouchSession(*it2->second);
       SendLine(run.client_id,
                daemon_detail::MakeErrorResponse(run.request_id, "daemon_run",
                                                 submitted.error().Format()));
       if (!weak.Alive()) return;
       if (run.close_after_run) {
-        sessions.erase(key);
+        EraseSession(key);
       }
+      ScheduleIdleSweep();
     }
   }
 
@@ -1635,8 +1842,20 @@ struct DaemonServer::Impl {
       return it != sessions.end() ? it->second.get() : nullptr;
     };
     ResidentSession* sess = lookup();
-    if (sess == nullptr || !sess->active_run.has_value()) {
+    if (sess == nullptr) {
       restore_event_key();
+      return;
+    }
+    const bool is_patch =
+        std::holds_alternative<pike::session::ReadModelPatch>(event);
+    if (is_patch) {
+      TouchSession(*sess);
+    }
+    if (!sess->active_run.has_value()) {
+      restore_event_key();
+      if (is_patch) {
+        ScheduleIdleSweep();
+      }
       return;
     }
     const std::uint64_t run_client_id = sess->active_run->client_id;
@@ -1704,6 +1923,7 @@ struct DaemonServer::Impl {
     PendingRun run = std::move(*sess->active_run);
     sess->active_run.reset();
     sess->attached_client_id.reset();
+    TouchSession(*sess);
     const auto snap = sess->channel->Snapshot();
     const std::string_view status =
         finished->outcome == pike::session::RunOutcome::kCompleted ? "completed"
@@ -1743,8 +1963,9 @@ struct DaemonServer::Impl {
     if (!weak.Alive()) return;
     restore_event_key();
     if (run.close_after_run) {
-      sessions.erase(key);
+      EraseSession(key);
     }
+    ScheduleIdleSweep();
   }
 
   void HandleCloseSession(std::uint64_t cid,
@@ -1803,7 +2024,8 @@ struct DaemonServer::Impl {
                      }));
         if (!weak.Alive()) return;
       }
-      sessions.erase(req.key);
+      EraseSession(req.key);
+      ScheduleIdleSweep();
     }
     SendLine(cid, daemon_detail::MakeOkResponse(
                       req.id, "daemon_close_session",
@@ -1827,11 +2049,13 @@ struct DaemonServer::Impl {
         ephemeral ? ("__ephemeral_" + std::to_string(++next_ephemeral_id))
                   : req.key;
     bool reused = false;
-    auto sess = OpenOrReuseSession(key, req, reused);
+    auto sess = OpenOrReuseSession(key, req, ephemeral, reused);
     if (!sess.has_value()) {
-      SendLine(cid,
-               daemon_detail::MakeErrorResponse(
-                   req.id, "daemon_run", sess.error().Format(), "startup"));
+      const std::string_view phase = sess.error().code == pike::ErrorCode::kBusy
+                                         ? std::string_view{}
+                                         : std::string_view{"startup"};
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_run", sess.error().Format(), phase));
       return;
     }
     if (reused) {
@@ -1860,7 +2084,10 @@ struct DaemonServer::Impl {
       for (const std::string& w : warnings) {
         SendLine(cid, daemon_detail::MakeWarningLine(w));
         if (!weak.Alive() || !clients.contains(cid)) {
-          if (ephemeral) sessions.erase(key);
+          if (ephemeral) {
+            EraseSession(key);
+            ScheduleIdleSweep();
+          }
           return;
         }
       }
@@ -1870,7 +2097,10 @@ struct DaemonServer::Impl {
                           snap.session_id, snap.session_timestamp, snap.cwd,
                           snap.parent_session));
         if (!weak.Alive() || !clients.contains(cid)) {
-          if (ephemeral) sessions.erase(key);
+          if (ephemeral) {
+            EraseSession(key);
+            ScheduleIdleSweep();
+          }
           return;
         }
       }
@@ -1883,6 +2113,7 @@ struct DaemonServer::Impl {
     }
     const std::string first_prompt = batch_prompts[0];
     (*sess)->attached_client_id = cid;
+    TouchSession(**sess);
     (*sess)->active_run = PendingRun{
         .client_id = cid,
         .request_id = req.id,
@@ -1893,6 +2124,7 @@ struct DaemonServer::Impl {
         .next_prompt_index = 1U,
         .warnings = std::move(warnings),
     };
+    ScheduleIdleSweep();
     const auto submitted =
         (*sess)->channel->Submit(pike::session::SessionCommand{
             pike::session::SubmitPrompt{.prompt = first_prompt,
@@ -1901,7 +2133,12 @@ struct DaemonServer::Impl {
     if (!submitted.has_value()) {
       (*sess)->active_run.reset();
       (*sess)->attached_client_id.reset();
-      if (ephemeral) sessions.erase(key);
+      if (ephemeral) {
+        EraseSession(key);
+      } else {
+        TouchSession(**sess);
+      }
+      ScheduleIdleSweep();
       SendLine(cid, daemon_detail::MakeErrorResponse(
                         req.id, "daemon_run", submitted.error().Format()));
     }
@@ -1916,11 +2153,14 @@ struct DaemonServer::Impl {
         ephemeral ? ("__ephemeral_" + std::to_string(++next_ephemeral_id))
                   : req.key;
     bool reused = false;
-    auto sess = OpenOrReuseSession(key, req, reused);
+    auto sess = OpenOrReuseSession(key, req, ephemeral, reused);
     if (!sess.has_value()) {
-      SendLine(cid, daemon_detail::MakeErrorResponse(
-                        req.id, "daemon_attach_rpc", sess.error().Format(),
-                        "startup"));
+      const std::string_view phase = sess.error().code == pike::ErrorCode::kBusy
+                                         ? std::string_view{}
+                                         : std::string_view{"startup"};
+      SendLine(cid,
+               daemon_detail::MakeErrorResponse(req.id, "daemon_attach_rpc",
+                                                sess.error().Format(), phase));
       return;
     }
     if (reused) {
@@ -1973,6 +2213,8 @@ struct DaemonServer::Impl {
     }
 
     (*sess)->attached_client_id = cid;
+    TouchSession(**sess);
+    ScheduleIdleSweep();
     client.rpc_passthrough = true;
     client.rpc_ephemeral_session = ephemeral;
     client.rpc_session_key = key;
@@ -2032,33 +2274,44 @@ struct DaemonServer::Impl {
                           w.Field("requests_handled", st.requests_handled);
                           w.Field("socket", options.socket_path);
                           w.Field("agent_dir", resolved_agent_dir);
+                          w.Field("idle_ttl_ms", static_cast<std::int64_t>(
+                                                     options.idle_ttl.count()));
+                          w.Field("max_sessions", options.max_sessions);
                         }));
       return;
     }
 
     if (req.type == "daemon_list_sessions") {
-      SendLine(cid,
-               daemon_detail::MakeOkResponse(
-                   req.id, "daemon_list_sessions", [&](pike::json::Writer& w) {
-                     w.BeginArray("sessions");
-                     for (const auto& [k, s] : sessions) {
-                       if (s->channel->Snapshot().has_deferred_prefix) {
-                         (void)s->channel->EnsureFullHistoryLoaded();
-                       }
-                       const auto snap = s->channel->Snapshot();
-                       w.BeginObject();
-                       w.Field("key", k);
-                       w.Field("session_id", snap.session_id);
-                       w.Field("cwd", snap.cwd);
-                       w.Field("model", snap.model);
-                       w.Field("is_streaming",
-                               snap.status ==
-                                   pike::session::SessionStatus::kRunning);
-                       w.Field("message_count", snap.records.size());
-                       w.EndObject();
-                     }
-                     w.EndArray();
-                   }));
+      SendLine(
+          cid,
+          daemon_detail::MakeOkResponse(
+              req.id, "daemon_list_sessions", [&](pike::json::Writer& w) {
+                w.BeginArray("sessions");
+                for (const auto& [k, s] : sessions) {
+                  if (s->channel->Snapshot().has_deferred_prefix) {
+                    (void)s->channel->EnsureFullHistoryLoaded();
+                  }
+                  const auto snap = s->channel->Snapshot();
+                  const auto idle_ms = std::max<std::int64_t>(
+                      0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                             pike::EventLoop::Now() - s->last_activity_at)
+                             .count());
+                  w.BeginObject();
+                  w.Field("key", k);
+                  w.Field("session_id", snap.session_id);
+                  w.Field("cwd", snap.cwd);
+                  w.Field("model", snap.model);
+                  w.Field(
+                      "is_streaming",
+                      snap.status == pike::session::SessionStatus::kRunning);
+                  w.Field("attached", s->attached_client_id.has_value());
+                  w.Field("quiescent", snap.quiescent());
+                  w.Field("idle_ms", idle_ms);
+                  w.Field("message_count", snap.records.size());
+                  w.EndObject();
+                }
+                w.EndArray();
+              }));
       return;
     }
 
@@ -2070,7 +2323,7 @@ struct DaemonServer::Impl {
         return;
       }
       bool reused = false;
-      auto sess = OpenOrReuseSession(req.key, req, reused);
+      auto sess = OpenOrReuseSession(req.key, req, /*ephemeral=*/false, reused);
       if (!sess.has_value()) {
         SendLine(cid,
                  daemon_detail::MakeErrorResponse(req.id, "daemon_open_session",
@@ -2083,7 +2336,9 @@ struct DaemonServer::Impl {
                             req.id, "daemon_open_session", v.error().Format()));
           return;
         }
+        TouchSession(**sess);
       }
+      ScheduleIdleSweep();
       const auto snap = (*sess)->channel->Snapshot();
       SendLine(cid,
                daemon_detail::MakeOkResponse(
@@ -2142,13 +2397,16 @@ struct DaemonServer::Impl {
   pike::EventLoop::Deadline started_at{};
   std::uint64_t next_client_id{0};
   std::uint64_t next_ephemeral_id{0};
+  std::uint64_t next_activity_seq{0};
   std::uint64_t requests_handled{0};
   std::string in_session_event_key{};
+  std::optional<pike::EventLoop::Deadline> idle_sweep_deadline{};
   // Declared in strict RAII teardown order (reverse destruction):
-  // clients -> sessions -> shared_http.
+  // idle_sweep_timer -> clients -> sessions -> shared_http.
   std::unique_ptr<pike::HttpClient> shared_http{};
   std::unordered_map<std::string, std::unique_ptr<ResidentSession>> sessions{};
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};
+  pike::ScopedLoopTimer idle_sweep_timer{};
 };
 
 DaemonServer::DaemonServer(pike::EventLoop& loop, Options options)
@@ -3278,67 +3536,111 @@ std::optional<int> TryRunRpcViaDaemon(const RpcOptions& options,
 
 std::string FormatDaemonHelp() {
   return "Usage:\n"
-         "  pike daemon start [--socket <path>] [RUNTIME OPTIONS]\n"
+         "  pike daemon start [--socket <path>] [--idle-ttl <duration|0>] "
+         "[--max-sessions <n>] [RUNTIME OPTIONS]\n"
          "  pike daemon status [--socket <path>] [--json]\n"
          "  pike daemon stop [--socket <path>]\n"
          "  pike daemon sessions [--socket <path>] [--json]\n"
          "  pike daemon exec [--socket <path>] [--key <key>] [--cwd <dir>] "
-         "[--model <pattern>] [--json] <prompt...>\n";
+         "[--model <pattern>] [--json] <prompt...>\n"
+         "\n"
+         "Start governance options:\n"
+         "  --idle-ttl <duration|0>   Expire idle detached Quiescent keyed "
+         "sessions (default: 30m; 0 disables)\n"
+         "  --max-sessions <n>        Maximum concurrently hosted sessions "
+         "(default: 16; positive integer)\n";
+}
+
+pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
+    std::span<const std::string_view> args, bool env_offline) {
+  DaemonStartPlan plan{};
+  plan.options.install_signal_handlers = true;
+  plan.options.runtime.offline = env_offline;
+  std::optional<std::string> thinking_arg;
+  std::optional<std::string> idle_ttl_arg;
+  std::optional<std::string> max_sessions_arg;
+
+  const std::array<detail::ArgSpec, 14> specs = {{
+      detail::ArgSpec::Str("--socket", &plan.options.socket_path),
+      detail::ArgSpec::Opt("--idle-ttl", &idle_ttl_arg),
+      detail::ArgSpec::Opt("--max-sessions", &max_sessions_arg),
+      detail::ArgSpec::Str("--provider",
+                           &plan.options.runtime.provider_override),
+      detail::ArgSpec::Str("--model", &plan.options.runtime.model_pattern),
+      detail::ArgSpec::Str("--api-key", &plan.options.runtime.api_key_override),
+      detail::ArgSpec::Opt("--thinking", &thinking_arg),
+      detail::ArgSpec::Flag("--offline", &plan.options.runtime.offline),
+      detail::ArgSpec::Flag("--no-tools", &plan.options.runtime.tools.no_tools,
+                            "-nt"),
+      detail::ArgSpec::Flag("--no-mcp", &plan.options.runtime.tools.no_mcp),
+      detail::ArgSpec::Flag("--no-context-files",
+                            &plan.options.runtime.resources.no_context_files,
+                            "-nc"),
+      detail::ArgSpec::Flag("--no-skills",
+                            &plan.options.runtime.resources.no_skills, "-ns"),
+      detail::ArgSpec::Flag("--no-prompt-templates",
+                            &plan.options.runtime.resources.no_prompt_templates,
+                            "-np"),
+      detail::ArgSpec::Flag("--no-themes",
+                            &plan.options.runtime.resources.no_themes),
+  }};
+  PIKE_ASSIGN_OR_RETURN(
+      const auto parsed,
+      detail::ParseArgs(args, specs,
+                        {.error_style = detail::ArgErrorStyle::kSubcommand}));
+  if (parsed.help_requested) {
+    plan.help_requested = true;
+    return plan;
+  }
+  if (!parsed.positionals.empty()) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "Error: 'pike daemon start' accepts no positional arguments");
+  }
+  if (thinking_arg.has_value()) {
+    const auto lvl = pike::ai::ParseThinkingLevel(*thinking_arg);
+    if (!lvl.has_value()) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "Error: invalid thinking level '" + *thinking_arg + "'");
+    }
+    plan.options.runtime.thinking_level = lvl;
+  }
+  if (idle_ttl_arg.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(plan.options.idle_ttl,
+                          daemon_detail::ParseIdleTtlDuration(*idle_ttl_arg));
+  }
+  if (max_sessions_arg.has_value()) {
+    const auto cap = detail::ParseUnsignedInt<std::size_t>(*max_sessions_arg);
+    if (!cap.has_value() || *cap == 0U) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "Error: invalid --max-sessions value '" +
+                            *max_sessions_arg +
+                            "' (expected positive integer >= 1)");
+    }
+    plan.options.max_sessions = *cap;
+  }
+  return plan;
 }
 
 namespace {
 
 int RunDaemonStart(std::span<const std::string_view> tail) {
-  DaemonServer::Options opts{};
-  opts.install_signal_handlers = true;
-  std::optional<std::string> thinking_arg;
   const char* env_offline = std::getenv("PIKE_OFFLINE");
-  opts.runtime.offline =
+  const bool offline =
       env_offline != nullptr && detail::IsTruthyEnvFlag(env_offline);
-
-  const std::array<detail::ArgSpec, 12> specs = {{
-      detail::ArgSpec::Str("--socket", &opts.socket_path),
-      detail::ArgSpec::Str("--provider", &opts.runtime.provider_override),
-      detail::ArgSpec::Str("--model", &opts.runtime.model_pattern),
-      detail::ArgSpec::Str("--api-key", &opts.runtime.api_key_override),
-      detail::ArgSpec::Opt("--thinking", &thinking_arg),
-      detail::ArgSpec::Flag("--offline", &opts.runtime.offline),
-      detail::ArgSpec::Flag("--no-tools", &opts.runtime.tools.no_tools, "-nt"),
-      detail::ArgSpec::Flag("--no-mcp", &opts.runtime.tools.no_mcp),
-      detail::ArgSpec::Flag("--no-context-files",
-                            &opts.runtime.resources.no_context_files, "-nc"),
-      detail::ArgSpec::Flag("--no-skills", &opts.runtime.resources.no_skills,
-                            "-ns"),
-      detail::ArgSpec::Flag("--no-prompt-templates",
-                            &opts.runtime.resources.no_prompt_templates, "-np"),
-      detail::ArgSpec::Flag("--no-themes", &opts.runtime.resources.no_themes),
-  }};
-  auto parsed = detail::ParseArgs(
-      tail, specs, {.error_style = detail::ArgErrorStyle::kSubcommand});
-  if (!parsed.has_value()) {
-    detail::EmitErr(parsed.error().message);
+  auto plan = ParseDaemonStartArgs(tail, offline);
+  if (!plan.has_value()) {
+    detail::EmitErr(plan.error().message);
     return 2;
   }
-  if (parsed->help_requested) {
+  if (plan->help_requested) {
     detail::EmitOut(FormatDaemonHelp());
     return 0;
   }
-  if (!parsed->positionals.empty()) {
-    detail::EmitErr(
-        "Error: 'pike daemon start' accepts no positional arguments");
-    return 2;
-  }
-  if (thinking_arg.has_value()) {
-    const auto lvl = pike::ai::ParseThinkingLevel(*thinking_arg);
-    if (!lvl.has_value()) {
-      detail::EmitErr("Error: invalid thinking level '" + *thinking_arg + "'");
-      return 2;
-    }
-    opts.runtime.thinking_level = lvl;
-  }
 
   pike::EventLoop loop;
-  DaemonServer server{loop, std::move(opts)};
+  DaemonServer server{loop, std::move(plan->options)};
   if (const auto st = server.Start(); !st.has_value()) {
     detail::EmitErr(pike::FormatError(st.error()));
     return 1;
