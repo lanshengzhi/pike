@@ -33,7 +33,8 @@ struct RawCliOptions {
       model_arg{}, api_key_arg{}, thinking_arg{}, tui_mode_arg{},
       use_theme_arg{}, list_models_search{}, session_arg{}, session_id{},
       session_dir{}, fork_arg{}, session_name{}, system_prompt_arg{},
-      max_concurrency_arg{}, daemon_socket_arg{}, daemon_key_arg{};
+      max_concurrency_arg{}, daemon_socket_arg{}, daemon_key_arg{},
+      codemode_mode_arg{};
   std::optional<DaemonRoutingMode> explicit_daemon_mode{};
   std::vector<std::string> models_args{}, prompt_parts{};
   bool print_flag{false}, list_models_flag{false}, list_models_refresh{false},
@@ -162,7 +163,7 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
       v("--codemode-mode", "", "MODE",
         "Set codemode tool exposure mode: on (default) or only (implicitly "
         "activates codemode)",
-        t ? &t->codemode_mode : nullptr),
+        o ? &o->codemode_mode_arg : nullptr),
       b("--no-builtin-tools", "-nbt",
         "Disable built-in tools while keeping MCP/dynamic tools",
         t ? &t->no_builtin_tools : nullptr),
@@ -308,11 +309,14 @@ Status ValidateOptions(RawCliOptions& o,
     return BadArg(StrCat({"Error: Invalid --tui-mode \"", *o.tui_mode_arg,
                           "\". Valid values: fullscreen, regular"}));
   }
-  if (o.tool_flags.codemode_mode && *o.tool_flags.codemode_mode != "on" &&
-      *o.tool_flags.codemode_mode != "only") {
-    return BadArg(
-        StrCat({"Error: Invalid --codemode-mode \"",
-                *o.tool_flags.codemode_mode, "\". Valid values: on, only"}));
+  if (o.codemode_mode_arg) {
+    const auto parsed_cm = pike::tools::ParseCodemodeMode(*o.codemode_mode_arg);
+    if (!parsed_cm) {
+      return BadArg(
+          StrCat({"Error: Invalid --codemode-mode \"", *o.codemode_mode_arg,
+                  "\". Valid values: on, only"}));
+    }
+    o.tool_flags.codemode_mode = parsed_cm;
   }
   if (o.thinking_arg) {
     thinking = pike::ai::ParseThinkingLevel(*o.thinking_arg);

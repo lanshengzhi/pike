@@ -409,6 +409,34 @@ pike::Status ParseAndApplyCodemodeOptions(CodemodeArgs& args) {
   return pike::Ok();
 }
 
+bool LooksLikeMalformedJsonObject(std::string_view raw) noexcept {
+  const std::string_view trimmed = pike::TrimAscii(raw);
+  if (!trimmed.starts_with('{')) {
+    return false;
+  }
+  if (trimmed.starts_with("{\"")) {
+    return true;
+  }
+  const std::string_view rest = pike::TrimAscii(trimmed.substr(1U));
+  if (!rest.starts_with('"')) {
+    return false;
+  }
+  bool escaped = false;
+  for (std::size_t i = 1U; i < rest.size(); ++i) {
+    const char c = rest[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c == '\\') {
+      escaped = true;
+    } else if (c == '"') {
+      return pike::TrimAscii(rest.substr(i + 1U)).starts_with(':');
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
@@ -604,12 +632,27 @@ std::string_view NestedReadParametersSchema() noexcept {
 std::string_view CodemodeFreeformLarkGrammar() noexcept {
   static constexpr std::string_view kGrammar =
       "start: options_source | plain_source\n"
-      "options_source: OPTIONS_LINE NEWLINE SOURCE\n"
-      "plain_source: SOURCE\n"
+      "options_source: options_line NEWLINE plain_source\n"
+      "plain_source: (HWS? NEWLINE)* HWS? CODE_LINE (NEWLINE HWS? "
+      "CODE_LINE?)*\n"
       "\n"
-      "OPTIONS_LINE: /[ \\t]*\\/\\/ @options:[^\\r\\n]*/\n"
+      "options_line: HWS? OPTIONS_PREFIX HWS? options_json HWS?\n"
+      "options_json: \"{\" HWS? (option_entry (HWS? \",\" HWS? option_entry)* "
+      "HWS?)? \"}\"\n"
+      "option_entry: OPTION_KEY HWS? \":\" HWS? POS_INT\n"
+      "\n"
+      "OPTIONS_PREFIX: \"// @options:\"\n"
+      "OPTION_KEY: /\"(timeout_ms|max_output_tokens)\"/\n"
+      "POS_INT: /[1-9][0-9]{0,9}/\n"
+      "HWS: /[ \\t]+/\n"
       "NEWLINE: /\\r?\\n/\n"
-      "SOURCE: /[\\s\\S]+/\n";
+      "CODE_LINE: /([^ \\t\\r\\n\\/]|\\/[^\\/\\r\\n]|\\/\\/[^ \\r\\n]|"
+      "\\/\\/ [^@\\r\\n]|\\/\\/ @[^o\\r\\n]|\\/\\/ @o[^p\\r\\n]|"
+      "\\/\\/ @op[^t\\r\\n]|\\/\\/ @opt[^i\\r\\n]|\\/\\/ @opti[^o\\r\\n]|"
+      "\\/\\/ @optio[^n\\r\\n]|\\/\\/ @option[^s\\r\\n]|"
+      "\\/\\/ @options[^:\\r\\n])[^\\r\\n]*|\\/|\\/\\/|\\/\\/ |\\/\\/ @|"
+      "\\/\\/ @o|\\/\\/ @op|\\/\\/ @opt|\\/\\/ @opti|\\/\\/ @optio|"
+      "\\/\\/ @option|\\/\\/ @options/\n";
   return kGrammar;
 }
 
@@ -723,10 +766,18 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
                           "codemode: code must not be empty");
       }
       CodemodeArgs args{};
-      if (auto doc = pike::json::ParseDoc(call.arguments);
-          doc.has_value() && doc->Root().IsObject()) {
+      if (auto doc = pike::json::ParseDoc(call.arguments); doc.has_value()) {
+        if (!doc->Root().IsObject()) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "codemode: arguments must be a JSON object");
+        }
         PIKE_ASSIGN_OR_RETURN(
             args, ParseArgs<CodemodeArgs>(call.name, call.arguments));
+      } else if (LooksLikeMalformedJsonObject(call.arguments)) {
+        return pike::Fail(
+            pike::ErrorCode::kToolValidationFailed,
+            "codemode: arguments are not valid JSON for the tool schema: " +
+                doc.error().message);
       } else {
         args.code = call.arguments;
       }

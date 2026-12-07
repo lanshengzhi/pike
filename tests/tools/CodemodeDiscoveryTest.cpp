@@ -349,15 +349,23 @@ TEST_CASE(
     CHECK(db.size() < 16'000U);
     CheckHas(db, "direct_bulk_tool_0");
     CheckLacks(db, "direct_bulk_tool_59");
-    CheckHas(db, "more direct tool(s) omitted");
 
-    // Small custom inline_budget truncates much earlier.
+    // Small custom inline_budget truncates much earlier, listing fewer direct
+    // tools than the default budget.
+    auto count_direct_decls = [](std::string_view desc) {
+      std::size_t count = 0U;
+      for (std::string_view sig :
+           {"read(", "bash(", "edit(", "write(", "grep(", "find("}) {
+        if (desc.find(sig) != std::string_view::npos) ++count;
+      }
+      return count;
+    };
     ToolHarness h_small{
         {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 250U},
          .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
     const std::string ds = desc_of(h_small.pipeline);
     CHECK(ds.size() < d0.size());
-    CheckHas(ds, "more direct tool(s) omitted");
+    CHECK(count_direct_decls(ds) < count_direct_decls(d0));
 
     // inline_budget = 0 omits inline tool declarations entirely.
     ToolHarness h_zero{

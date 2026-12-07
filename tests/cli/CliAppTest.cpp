@@ -154,11 +154,13 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     auto cm_on = Parse({"pike", "-p", "--codemode-mode", "on", "hi"});
     REQUIRE(cm_on.has_value());
     CHECK(cm_on->runtime.tools.codemode_mode ==
-          std::optional<std::string>{"on"});
+          std::optional<pike::tools::CodemodeMode>{
+              pike::tools::CodemodeMode::kOn});
     auto cm_only = Parse({"pike", "-p", "--codemode-mode=only", "hi"});
     REQUIRE(cm_only.has_value());
     CHECK(cm_only->runtime.tools.codemode_mode ==
-          std::optional<std::string>{"only"});
+          std::optional<pike::tools::CodemodeMode>{
+              pike::tools::CodemodeMode::kOnly});
     CHECK(r->runtime.resources.no_context_files);
     CHECK(r->runtime.resources.project_trust_override ==
           std::optional<bool>{true});

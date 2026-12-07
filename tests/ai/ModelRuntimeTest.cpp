@@ -1138,12 +1138,27 @@ TEST_CASE(
 
   const std::string kGrammar =
       "start: options_source | plain_source\n"
-      "options_source: OPTIONS_LINE NEWLINE SOURCE\n"
-      "plain_source: SOURCE\n"
+      "options_source: options_line NEWLINE plain_source\n"
+      "plain_source: (HWS? NEWLINE)* HWS? CODE_LINE (NEWLINE HWS? "
+      "CODE_LINE?)*\n"
       "\n"
-      "OPTIONS_LINE: /[ \\t]*\\/\\/ @options:[^\\r\\n]*/\n"
+      "options_line: HWS? OPTIONS_PREFIX HWS? options_json HWS?\n"
+      "options_json: \"{\" HWS? (option_entry (HWS? \",\" HWS? option_entry)* "
+      "HWS?)? \"}\"\n"
+      "option_entry: OPTION_KEY HWS? \":\" HWS? POS_INT\n"
+      "\n"
+      "OPTIONS_PREFIX: \"// @options:\"\n"
+      "OPTION_KEY: /\"(timeout_ms|max_output_tokens)\"/\n"
+      "POS_INT: /[1-9][0-9]{0,9}/\n"
+      "HWS: /[ \\t]+/\n"
       "NEWLINE: /\\r?\\n/\n"
-      "SOURCE: /[\\s\\S]+/\n";
+      "CODE_LINE: /([^ \\t\\r\\n\\/]|\\/[^\\/\\r\\n]|\\/\\/[^ \\r\\n]|"
+      "\\/\\/ [^@\\r\\n]|\\/\\/ @[^o\\r\\n]|\\/\\/ @o[^p\\r\\n]|"
+      "\\/\\/ @op[^t\\r\\n]|\\/\\/ @opt[^i\\r\\n]|\\/\\/ @opti[^o\\r\\n]|"
+      "\\/\\/ @optio[^n\\r\\n]|\\/\\/ @option[^s\\r\\n]|"
+      "\\/\\/ @options[^:\\r\\n])[^\\r\\n]*|\\/|\\/\\/|\\/\\/ |\\/\\/ @|"
+      "\\/\\/ @o|\\/\\/ @op|\\/\\/ @opt|\\/\\/ @opti|\\/\\/ @optio|"
+      "\\/\\/ @option|\\/\\/ @options/\n";
   const ToolSchema read_tool{
       .name = "read",
       .description = "Read a file",

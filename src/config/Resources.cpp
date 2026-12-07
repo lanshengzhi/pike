@@ -840,11 +840,6 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
         !has_tool("ls")) {
       add_rule("Use bash for file operations like ls, rg, find");
     }
-    if (has_tool("codemode")) {
-      add_rule(
-          "Use codemode to batch independent tool calls, chain them, or filter "
-          "large output instead of many separate calls");
-    }
     if (tools.size() > 1U) {
       add_rule(
           "Batch independent tool calls in parallel in one turn, and chain "

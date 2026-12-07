@@ -96,6 +96,24 @@ enum class CodemodeMode : std::uint8_t {
   kOnly,
 };
 
+[[nodiscard]] constexpr std::string_view CodemodeModeName(
+    CodemodeMode mode) noexcept {
+  switch (mode) {
+    case CodemodeMode::kOn:
+      return "on";
+    case CodemodeMode::kOnly:
+      return "only";
+  }
+  return "on";
+}
+
+[[nodiscard]] constexpr std::optional<CodemodeMode> ParseCodemodeMode(
+    std::string_view name) noexcept {
+  if (name == "on") return CodemodeMode::kOn;
+  if (name == "only") return CodemodeMode::kOnly;
+  return std::nullopt;
+}
+
 struct CodemodeConfig {
   // Exposure mode when `codemode` is active (`kOn`: direct tools stay declared
   // with `Codemode:` hints; `kOnly`: callable direct tools are hidden from

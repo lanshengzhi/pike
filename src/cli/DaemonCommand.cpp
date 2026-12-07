@@ -706,7 +706,8 @@ void WriteDaemonSessionRuntimeFields(
     w.StrArrayField("exclude_tools", runtime.tools.exclude_tools);
   }
   if (runtime.tools.codemode_mode.has_value()) {
-    w.Field("codemode_mode", *runtime.tools.codemode_mode);
+    w.Field("codemode_mode",
+            pike::tools::CodemodeModeName(*runtime.tools.codemode_mode));
   }
   w.Field("no_builtin_tools", runtime.tools.no_builtin_tools);
   w.Field("no_tools", runtime.tools.no_tools);
@@ -1585,7 +1586,16 @@ struct DaemonServer::Impl {
     if (req.has_runtime_flags) {
       opts.tools.tools = req.tools;
       opts.tools.exclude_tools = req.exclude_tools;
-      opts.tools.codemode_mode = req.codemode_mode;
+      if (req.codemode_mode.has_value()) {
+        const auto parsed_cm =
+            pike::tools::ParseCodemodeMode(*req.codemode_mode);
+        if (!parsed_cm.has_value()) {
+          return pike::Fail(
+              pike::ErrorCode::kInvalidArgument,
+              "invalid codemode mode '" + *req.codemode_mode + "'");
+        }
+        opts.tools.codemode_mode = parsed_cm;
+      }
       opts.tools.no_builtin_tools = req.no_builtin_tools.value_or(false);
       opts.tools.no_tools = req.no_tools.value_or(false);
       opts.tools.no_mcp = req.no_mcp.value_or(false);
@@ -1670,7 +1680,15 @@ struct DaemonServer::Impl {
                         "keyed session '" + sess.key +
                             "' tool configuration mismatch (--exclude-tools)");
     }
-    if (req.codemode_mode != c.tools.codemode_mode) {
+    std::optional<pike::tools::CodemodeMode> req_codemode_mode;
+    if (req.codemode_mode.has_value()) {
+      req_codemode_mode = pike::tools::ParseCodemodeMode(*req.codemode_mode);
+      if (!req_codemode_mode.has_value()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "invalid codemode mode '" + *req.codemode_mode + "'");
+      }
+    }
+    if (req_codemode_mode != c.tools.codemode_mode) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "keyed session '" + sess.key +
                             "' tool configuration mismatch (--codemode-mode)");

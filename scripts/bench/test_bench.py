@@ -785,6 +785,78 @@ class CodemodeBenchUnitTest(unittest.TestCase):
             finally:
                 bench_tools.TMP_ROOT = orig_tmp_root
 
+    def test_run_rpc_multi_turn_scenario_delegates_to_bench_core(self):
+        from unittest import mock
+        try:
+            from bench import bench_tools
+        except ImportError:
+            from scripts.bench import bench_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sdir = tmp_path / "sessions" / "c4_arm"
+            sdir.mkdir(parents=True)
+            sess_file = sdir / "2026-12-07_abc.jsonl"
+            sess_file.write_text(json.dumps({"type": "session", "id": "abc"}) + "\n", encoding="utf-8")
+            orig_tmp_root = bench_tools.TMP_ROOT
+            bench_tools.TMP_ROOT = tmp_path
+            try:
+                fake_core_result = {
+                    "scenario": "c4_arm1",
+                    "profile": "pike",
+                    "ok_init": True,
+                    "rpc_ready_ms": 12.3,
+                    "rc": 0,
+                    "timed_out": False,
+                    "total_wall_s": 1.5,
+                    "proc": {"self_peak_pss_mb": 9.2},
+                    "idle_checkpoints": [],
+                    "turns": [
+                        {
+                            "user_turn": 1,
+                            "completed": True,
+                            "wall_s": 0.7,
+                            "answer_chars": 5,
+                            "answer_path": str(tmp_path / "t1.md"),
+                            "self_cpu_ms": 1.0,
+                            "child_cpu_ms": 0.0,
+                            "agent": {"turns": 1},
+                        }
+                    ],
+                    "overall_agent": {"turns": 1},
+                    "stderr_len": 0,
+                    "log_path": str(tmp_path / "c4_arm1.jsonl"),
+                }
+                with mock.patch.object(
+                    bench_tools, "_run_rpc_multiturn_core", return_value=fake_core_result
+                ) as mocked:
+                    out = bench_tools.run_rpc_multi_turn_scenario(
+                        scenario_id="c4_arm1",
+                        profile="pike",
+                        prompts=["p1"],
+                        cwd=str(tmp_path),
+                        session_dir=sdir,
+                        timeout_per_turn_s=60,
+                        extra_args=["--tools", "+codemode"],
+                    )
+                mocked.assert_called_once()
+                kwargs = mocked.call_args.kwargs
+                self.assertEqual(kwargs["session_dir"], sdir)
+                self.assertEqual(kwargs["file_stem"], "c4_arm1")
+                self.assertIs(kwargs["event_parser"], bench_tools.parse_jsonl_events)
+                self.assertFalse(kwargs["record_idle_checkpoints"])
+                self.assertIn("--tools", kwargs["cmd"])
+                self.assertIn("+codemode", kwargs["cmd"])
+                self.assertEqual(out["ready_ok"], True)
+                self.assertEqual(out["ready_ms"], 12.3)
+                self.assertEqual(out["wall_s"], 1.5)
+                self.assertEqual(out["session_path"], str(sess_file))
+                self.assertEqual(out["agent"], {"turns": 1})
+                self.assertEqual(len(out["turns"]), 1)
+                self.assertEqual(out["turns"][0]["answer_chars"], 5)
+            finally:
+                bench_tools.TMP_ROOT = orig_tmp_root
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1622,33 +1622,42 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
     return pike::Ok();
   }
 
-  pike::Status HandleFunctionCallArgsDelta(pike::json::View obj) {
+  pike::Status AppendToolCallDelta(pike::json::View obj, bool is_custom,
+                                   std::string_view label) {
     const auto idx =
         static_cast<std::size_t>(FindInt64(obj, "output_index").value_or(0));
     const auto p = FindStr(obj, "delta");
     if (!p) return pike::Ok();
-    PIKE_TRY(ConsumeToolBytes(p->size(),
-                              "OpenAI Responses function_call arguments"));
+    PIKE_TRY(ConsumeToolBytes(p->size(), label));
     auto& fc = calls_[idx];
+    if (is_custom) fc.is_custom = true;
     fc.args += *p;
     Emit(ToolCallDelta{
         .index = idx, .id = fc.id, .name = fc.name, .arguments_fragment = *p});
     return pike::Ok();
   }
 
-  pike::Status HandleCustomToolCallInputDelta(pike::json::View obj) {
-    const auto idx =
-        static_cast<std::size_t>(FindInt64(obj, "output_index").value_or(0));
-    const auto p = FindStr(obj, "delta");
-    if (!p) return pike::Ok();
-    PIKE_TRY(
-        ConsumeToolBytes(p->size(), "OpenAI Responses custom_tool_call input"));
-    auto& fc = calls_[idx];
-    fc.is_custom = true;
-    fc.args += *p;
-    Emit(ToolCallDelta{
-        .index = idx, .id = fc.id, .name = fc.name, .arguments_fragment = *p});
+  pike::Status ApplyFinalToolPayload(PendingCall& fc, pike::json::View src,
+                                     std::string_view field,
+                                     std::string_view label) {
+    if (auto payload = FindStr(src, field); payload && !payload->empty()) {
+      const std::size_t extra = payload->size() > fc.args.size()
+                                    ? (payload->size() - fc.args.size())
+                                    : 0U;
+      PIKE_TRY(ConsumeToolBytes(extra, label));
+      fc.args = std::move(*payload);
+    }
     return pike::Ok();
+  }
+
+  pike::Status HandleFunctionCallArgsDelta(pike::json::View obj) {
+    return AppendToolCallDelta(obj, /*is_custom=*/false,
+                               "OpenAI Responses function_call arguments");
+  }
+
+  pike::Status HandleCustomToolCallInputDelta(pike::json::View obj) {
+    return AppendToolCallDelta(obj, /*is_custom=*/true,
+                               "OpenAI Responses custom_tool_call input");
   }
 
   pike::Status HandleCustomToolCallInputDone(pike::json::View obj) {
@@ -1656,14 +1665,8 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
         static_cast<std::size_t>(FindInt64(obj, "output_index").value_or(0));
     auto& fc = calls_[idx];
     fc.is_custom = true;
-    if (auto inp = FindStr(obj, "input"); inp && !inp->empty()) {
-      const std::size_t extra =
-          inp->size() > fc.args.size() ? (inp->size() - fc.args.size()) : 0U;
-      PIKE_TRY(
-          ConsumeToolBytes(extra, "OpenAI Responses custom_tool_call input"));
-      fc.args = std::move(*inp);
-    }
-    return pike::Ok();
+    return ApplyFinalToolPayload(fc, obj, "input",
+                                 "OpenAI Responses custom_tool_call input");
   }
 
   pike::Status HandleOutputItemDone(pike::json::View obj) {
@@ -1679,36 +1682,20 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
       }
       return pike::Ok();
     }
-    if (itype == "function_call") {
+    if (itype == "function_call" || itype == "custom_tool_call") {
+      const bool is_custom = (itype == "custom_tool_call");
       auto& fc = calls_[idx];
-      if (auto cid = FindStr(it, "call_id")) fc.id = std::move(*cid);
-      if (auto nm = FindStr(it, "name")) fc.name = std::move(*nm);
-      if (auto args = FindStr(it, "arguments"); args && !args->empty()) {
-        const std::size_t extra = args->size() > fc.args.size()
-                                      ? (args->size() - fc.args.size())
-                                      : 0U;
-        PIKE_TRY(ConsumeToolBytes(extra,
-                                  "OpenAI Responses function_call arguments"));
-        fc.args = std::move(*args);
-      }
-      completed_tools_.push_back(FinalizePendingCall(fc));
-      calls_.erase(idx);
-    } else if (itype == "custom_tool_call") {
-      auto& fc = calls_[idx];
-      fc.is_custom = true;
-      if (auto cid = FindStr(it, "call_id"))
+      if (is_custom) fc.is_custom = true;
+      if (auto cid = FindStr(it, "call_id")) {
         fc.id = std::move(*cid);
-      else if (fc.id.empty()) {
+      } else if (is_custom && fc.id.empty()) {
         if (auto id = FindStr(it, "id")) fc.id = std::move(*id);
       }
       if (auto nm = FindStr(it, "name")) fc.name = std::move(*nm);
-      if (auto inp = FindStr(it, "input"); inp && !inp->empty()) {
-        const std::size_t extra =
-            inp->size() > fc.args.size() ? (inp->size() - fc.args.size()) : 0U;
-        PIKE_TRY(
-            ConsumeToolBytes(extra, "OpenAI Responses custom_tool_call input"));
-        fc.args = std::move(*inp);
-      }
+      PIKE_TRY(ApplyFinalToolPayload(
+          fc, it, is_custom ? "input" : "arguments",
+          is_custom ? "OpenAI Responses custom_tool_call input"
+                    : "OpenAI Responses function_call arguments"));
       completed_tools_.push_back(FinalizePendingCall(fc));
       calls_.erase(idx);
     }

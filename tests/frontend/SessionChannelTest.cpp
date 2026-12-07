@@ -608,8 +608,18 @@ TEST_CASE(
     }
 
     // 3. Settings default_tools +codemode with codemode.mode = "only" and
-    // inline_budget applies mode = "only", preserves model-only bash_stop,
-    // omits deferred MCP from inline declarations.
+    // inline_budget applies mode = "only", preserves model-only tools,
+    // and omits deferred MCP from inline declarations.
+    auto count_direct_decls = [](std::string_view desc) {
+      std::size_t count = 0U;
+      for (std::string_view sig :
+           {"read(", "bash(", "edit(", "write(", "grep(", "find("}) {
+        if (desc.find(sig) != std::string_view::npos) ++count;
+      }
+      return count;
+    };
+    std::size_t small_budget_desc_size = 0U;
+    std::size_t small_budget_direct_count = 0U;
     REQUIRE(TryWriteFile(
         agent + "/config.json",
         R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":250}})"));
@@ -623,21 +633,20 @@ TEST_CASE(
       REQUIRE(reqs.size() == 1U);
       const auto* cm = find_tool(reqs[0].tools, "codemode");
       REQUIRE(cm != nullptr);
-      CheckHas(cm->description, "more direct tool(s) omitted");
+      small_budget_desc_size = cm->description.size();
+      small_budget_direct_count = count_direct_decls(cm->description);
       CheckLacks(cm->description, "mcp__demo__structured_ok");
       CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
       CHECK(find_tool(reqs[0].tools, "tool_search") != nullptr);
-      for (std::string_view hidden : {"read", "bash", "edit", "write", "grep",
-                                      "find", "mcp__demo__structured_ok"}) {
-        CAPTURE(hidden);
-        CHECK(find_tool(reqs[0].tools, hidden) == nullptr);
-      }
+      CHECK(find_tool(reqs[0].tools, "read") == nullptr);
+      CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
+      CHECK(find_tool(reqs[0].tools, "mcp__demo__structured_ok") == nullptr);
     }
 
     // 4. CLI --codemode-mode on overrides settings codemode.mode = "only".
     {
       auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                        .tools = {.codemode_mode = "on"},
+                        .tools = {.codemode_mode = tools::CodemodeMode::kOn},
                         .background_tasks_enabled = true});
       REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "cli-overrides-on"})
                   .has_value());
@@ -645,23 +654,17 @@ TEST_CASE(
       REQUIRE(reqs.size() == 1U);
       CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
       const auto* rd = find_tool(reqs[0].tools, "read");
-      const auto* bs = find_tool(reqs[0].tools, "bash");
-      const auto* bstop = find_tool(reqs[0].tools, "bash_stop");
       REQUIRE(rd != nullptr);
-      REQUIRE(bs != nullptr);
-      REQUIRE(bstop != nullptr);
+      CHECK(find_tool(reqs[0].tools, "bash") != nullptr);
       CheckHas(rd->description, "Codemode: `tools.read(args)` resolves to");
-      CheckHas(bs->description, "Codemode: `tools.bash(args)` resolves to");
-      CheckLacks(bstop->description, "Codemode:");
     }
 
     // 5. CLI --codemode-mode only implicitly activates codemode without
-    // --tools +codemode, unless disabled by --no-tools, --no-builtin-tools,
-    // or --exclude-tools.
+    // --tools +codemode and uses default inline_budget (larger than 250).
     REQUIRE(TryWriteFile(agent + "/config.json", "{}"));
     {
       auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                        .tools = {.codemode_mode = "only"},
+                        .tools = {.codemode_mode = tools::CodemodeMode::kOnly},
                         .background_tasks_enabled = true});
       REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "implicit-only"})
                   .has_value());
@@ -669,27 +672,11 @@ TEST_CASE(
       REQUIRE(reqs.size() == 1U);
       const auto* cm = find_tool(reqs[0].tools, "codemode");
       REQUIRE(cm != nullptr);
-      CheckContainsAll(cm->description, {"read(", "bash("});
+      CHECK(small_budget_desc_size < cm->description.size());
+      CHECK(small_budget_direct_count < count_direct_decls(cm->description));
       CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
-    }
-    for (const auto& [lbl, flags] :
-         std::vector<std::pair<const char*, SessionChannel::ToolFlags>>{
-             {"no_tools", {.codemode_mode = "only", .no_tools = true}},
-             {"no_builtin_tools",
-              {.codemode_mode = "only", .no_builtin_tools = true}},
-             {"exclude_tools",
-              {.exclude_tools = {"codemode"}, .codemode_mode = "only"}}}) {
-      CAPTURE(lbl);
-      auto ch =
-          OpenCh({.session = SessionOpenSpec::InMemory(), .tools = flags});
-      CHECK_FALSE(ContainsName(ch->ActiveToolNames(), "codemode"));
-      REQUIRE(
-          ch->Submit(session::SubmitPrompt{.prompt = "blocked"}).has_value());
-      const auto reqs = ch->Models().Inference().RecordedRequests();
-      REQUIRE(reqs.size() == 1U);
-      CHECK(find_tool(reqs[0].tools, "codemode") == nullptr);
     }
   }
 

@@ -40,9 +40,14 @@ THINKING = os.environ.get("PIKE_BENCH_THINKING", "high")
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
 
-def common_args(profile: str, mode: str, no_session: bool = True) -> list[str]:
+def common_args(
+    profile: str,
+    mode: str,
+    no_session: bool = True,
+    session_dir: str | None = None,
+) -> list[str]:
     base_model = ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING]
-    sess = ["--no-session"] if no_session else []
+    sess = ["--no-session"] if no_session else (["--session-dir", session_dir] if session_dir else [])
     if profile == "pike":
         return [
             PIKE_BIN,
@@ -671,11 +676,36 @@ def run_rpc_multiturn_scenario(
     prompts: list[str],
     cwd: str,
     timeout_per_turn_s: int = 240,
+    *,
+    session_dir: Path | None = None,
+    extra_args: list[str] | None = None,
+    cmd: list[str] | None = None,
+    out_dir: Path | None = None,
+    file_stem: str | None = None,
+    sample_interval_s: float = 0.05,
+    record_idle_checkpoints: bool = True,
+    event_parser=None,
 ) -> dict[str, Any]:
-    cmd = common_args(profile, mode="rpc", no_session=True)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = OUT_DIR / f"{scenario_id}_{profile}.jsonl"
-    err_path = OUT_DIR / f"{scenario_id}_{profile}.err"
+    if session_dir is not None:
+        if session_dir.exists():
+            shutil.rmtree(session_dir)
+        session_dir.mkdir(parents=True, exist_ok=True)
+    if cmd is None:
+        cmd = [
+            *common_args(
+                profile,
+                mode="rpc",
+                no_session=(session_dir is None),
+                session_dir=str(session_dir) if session_dir is not None else None,
+            ),
+            *(extra_args or []),
+        ]
+    target_out_dir = out_dir or OUT_DIR
+    target_out_dir.mkdir(parents=True, exist_ok=True)
+    stem = file_stem or f"{scenario_id}_{profile}"
+    parser = event_parser or parse_jsonl_events
+    log_path = target_out_dir / f"{stem}.jsonl"
+    err_path = target_out_dir / f"{stem}.err"
 
     t0 = time.perf_counter()
     proc = subprocess.Popen(
@@ -687,7 +717,7 @@ def run_rpc_multiturn_scenario(
         bufsize=0,
     )
     assert proc.stdin and proc.stdout and proc.stderr
-    sampler = ProcSampler(proc.pid, interval_s=0.05, record_timeline=True)
+    sampler = ProcSampler(proc.pid, interval_s=sample_interval_s, record_timeline=True)
     sampler.phase = "startup"
     sampler.start()
 
@@ -711,87 +741,105 @@ def run_rpc_multiturn_scenario(
         collected: list[tuple[float, dict[str, Any]]] = []
         deadline = time.perf_counter() + timeout_s
         while time.perf_counter() < deadline:
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                raw_lines.append(line)
+                now = time.perf_counter() - t0
+                try:
+                    evt = json.loads(line.decode("utf-8", errors="replace"))
+                    collected.append((now, evt))
+                    if predicate(evt):
+                        return True, collected
+                except json.JSONDecodeError:
+                    pass
             r, _, _ = select.select([proc.stdout], [], [], 0.2)
             if r:
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
                     return False, collected
                 buf += chunk
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    raw_lines.append(line)
-                    now = time.perf_counter() - t0
-                    try:
-                        evt = json.loads(line.decode("utf-8", errors="replace"))
-                        collected.append((now, evt))
-                        if predicate(evt):
-                            return True, collected
-                    except json.JSONDecodeError:
-                        pass
             elif proc.poll() is not None:
                 return False, collected
         return False, collected
 
-    proc.stdin.write((json.dumps({"id": "state-0", "type": "get_state"}) + "\n").encode())
-    proc.stdin.flush()
-    ok_init, _ = read_until(lambda e: e.get("type") == "response" and e.get("id") == "state-0", 30.0)
+    ok_init = False
+    try:
+        proc.stdin.write((json.dumps({"id": "state-0", "type": "get_state"}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        ok_init, _ = read_until(lambda e: e.get("type") == "response" and e.get("id") == "state-0", 30.0)
+    except OSError:
+        ok_init = False
     ready_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-    sampler.phase = "idle_0"
-    time.sleep(0.4)
     idle_rss_checkpoints: list[dict[str, Any]] = []
-    st0 = read_proc_status(proc.pid)
-    idle_rss_checkpoints.append({
-        "phase": "idle_0",
-        "rss_mb": round(st0.get("VmRSS", 0) / 1024, 2),
-        "pss_mb": round((read_proc_pss_kb(proc.pid) or 0) / 1024, 2),
-        "threads": st0.get("Threads", 0),
-        "fds": count_fds(proc.pid),
-    })
+    if record_idle_checkpoints and ok_init:
+        sampler.phase = "idle_0"
+        time.sleep(0.4)
+        st0 = read_proc_status(proc.pid)
+        idle_rss_checkpoints.append({
+            "phase": "idle_0",
+            "rss_mb": round(st0.get("VmRSS", 0) / 1024, 2),
+            "pss_mb": round((read_proc_pss_kb(proc.pid) or 0) / 1024, 2),
+            "threads": st0.get("Threads", 0),
+            "fds": count_fds(proc.pid),
+        })
 
     turn_results: list[dict[str, Any]] = []
     all_events: list[tuple[float, dict[str, Any]]] = []
+    timed_out = False
 
-    for idx, prompt in enumerate(prompts, start=1):
-        sampler.phase = f"turn_{idx}"
-        turn_t0 = time.perf_counter()
-        cpu_before = read_proc_stat(proc.pid) or (0.0, 0.0, 0.0, 0.0)
+    if ok_init:
+        for idx, prompt in enumerate(prompts, start=1):
+            sampler.phase = f"turn_{idx}"
+            turn_t0 = time.perf_counter()
+            cpu_before = read_proc_stat(proc.pid) or (0.0, 0.0, 0.0, 0.0)
 
-        req = {"id": f"prompt-{idx}", "type": "prompt", "message": prompt}
-        proc.stdin.write((json.dumps(req) + "\n").encode())
-        proc.stdin.flush()
+            req = {"id": f"prompt-{idx}", "type": "prompt", "message": prompt}
+            try:
+                proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            except OSError:
+                timed_out = True
+                break
 
-        ok_turn, evts = read_until(lambda e: e.get("type") == "agent_settled", timeout_per_turn_s)
-        turn_wall_s = time.perf_counter() - turn_t0
-        cpu_after = read_proc_stat(proc.pid) or cpu_before
-        all_events.extend(evts)
+            ok_turn, evts = read_until(lambda e: e.get("type") == "agent_settled", timeout_per_turn_s)
+            turn_wall_s = time.perf_counter() - turn_t0
+            cpu_after = read_proc_stat(proc.pid) or cpu_before
+            all_events.extend(evts)
+            if not ok_turn:
+                timed_out = True
 
-        rel_offset = turn_t0 - t0
-        rel_evts = [(max(0.0, ts - rel_offset), e) for ts, e in evts]
-        parsed = parse_jsonl_events(rel_evts)
-        (OUT_DIR / f"{scenario_id}_{profile}_turn{idx}.answer.md").write_text(
-            parsed["final_text"], encoding="utf-8"
-        )
+            rel_offset = turn_t0 - t0
+            rel_evts = [(max(0.0, ts - rel_offset), e) for ts, e in evts]
+            parsed = parser(rel_evts)
+            ans_path = target_out_dir / f"{stem}_turn{idx}.answer.md"
+            ans_path.write_text(parsed["final_text"], encoding="utf-8")
 
-        turn_results.append({
-            "user_turn": idx,
-            "completed": ok_turn,
-            "wall_s": round(turn_wall_s, 2),
-            "self_cpu_ms": round(((cpu_after[0] + cpu_after[1]) - (cpu_before[0] + cpu_before[1])) * 1000, 1),
-            "child_cpu_ms": round(((cpu_after[2] + cpu_after[3]) - (cpu_before[2] + cpu_before[3])) * 1000, 1),
-            "agent": {k: v for k, v in parsed.items() if k != "final_text"},
-        })
+            turn_results.append({
+                "user_turn": idx,
+                "completed": ok_turn,
+                "wall_s": round(turn_wall_s, 2),
+                "answer_chars": len(parsed["final_text"]),
+                "answer_path": str(ans_path),
+                "self_cpu_ms": round(((cpu_after[0] + cpu_after[1]) - (cpu_before[0] + cpu_before[1])) * 1000, 1),
+                "child_cpu_ms": round(((cpu_after[2] + cpu_after[3]) - (cpu_before[2] + cpu_before[3])) * 1000, 1),
+                "agent": {k: v for k, v in parsed.items() if k != "final_text"},
+            })
 
-        sampler.phase = f"idle_{idx}"
-        time.sleep(0.5)
-        sti = read_proc_status(proc.pid)
-        idle_rss_checkpoints.append({
-            "phase": f"idle_{idx}",
-            "rss_mb": round(sti.get("VmRSS", 0) / 1024, 2),
-            "pss_mb": round((read_proc_pss_kb(proc.pid) or 0) / 1024, 2),
-            "threads": sti.get("Threads", 0),
-            "fds": count_fds(proc.pid),
-        })
+            if not ok_turn:
+                break
+
+            if record_idle_checkpoints:
+                sampler.phase = f"idle_{idx}"
+                time.sleep(0.5)
+                sti = read_proc_status(proc.pid)
+                idle_rss_checkpoints.append({
+                    "phase": f"idle_{idx}",
+                    "rss_mb": round(sti.get("VmRSS", 0) / 1024, 2),
+                    "pss_mb": round((read_proc_pss_kb(proc.pid) or 0) / 1024, 2),
+                    "threads": sti.get("Threads", 0),
+                    "fds": count_fds(proc.pid),
+                })
 
     try:
         proc.stdin.close()
@@ -805,23 +853,27 @@ def run_rpc_multiturn_scenario(
     err_thread.join(timeout=2.0)
 
     log_path.write_bytes(b"\n".join(raw_lines) + b"\n")
-    err_path.write_text(b"".join(stderr_chunks).decode("utf-8", errors="replace"), encoding="utf-8")
-    (OUT_DIR / f"{scenario_id}_{profile}.timeline.json").write_text(
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    err_path.write_text(stderr_text, encoding="utf-8")
+    (target_out_dir / f"{stem}.timeline.json").write_text(
         json.dumps(sampler.timeline), encoding="utf-8"
     )
 
-    overall_parsed = parse_jsonl_events(all_events)
+    overall_parsed = parser(all_events)
     return {
         "scenario": scenario_id,
         "profile": profile,
         "ok_init": ok_init,
         "rpc_ready_ms": ready_ms,
         "rc": proc.returncode,
+        "timed_out": timed_out,
         "total_wall_s": round(total_wall_s, 2),
         "proc": sampler.summary(total_wall_s),
         "idle_checkpoints": idle_rss_checkpoints,
         "turns": turn_results,
         "overall_agent": {k: v for k, v in overall_parsed.items() if k != "final_text"},
+        "stderr_len": len(stderr_text),
+        "log_path": str(log_path),
     }
 
 

@@ -239,8 +239,14 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     CheckContainsAll(
         *sc->openai_lark_grammar,
         {"start: options_source | plain_source",
-         "options_source: OPTIONS_LINE NEWLINE SOURCE", "plain_source: SOURCE",
-         R"(OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/)"});
+         "options_source: options_line NEWLINE plain_source",
+         "plain_source: (HWS? NEWLINE)* HWS? CODE_LINE (NEWLINE HWS? "
+         "CODE_LINE?)*",
+         R"(OPTIONS_PREFIX: "// @options:")",
+         R"LARK(OPTION_KEY: /"(timeout_ms|max_output_tokens)"/)LARK",
+         "POS_INT: /[1-9][0-9]{0,9}/", "CODE_LINE:"});
+    CheckLacks(*sc->openai_lark_grammar, "plain_source: SOURCE");
+    CheckLacks(*sc->openai_lark_grammar, R"(SOURCE: /[\s\S]+/)");
     const auto read_sc = FindToolSchema(h.pipeline, "read");
     REQUIRE(read_sc.has_value());
     CHECK_FALSE(read_sc->openai_lark_grammar.has_value());
@@ -1669,10 +1675,13 @@ TEST_CASE("Codemode: raw JS input and strict // @options: validation") {
   SUBCASE("valid raw JS and first-line // @options: execute and apply limits") {
     ToolHarness h{{.bash_session_env = {.session_id = "sess-opts-1"}}, true};
 
-    // Plain raw JS (not JSON-wrapped).
+    // Plain raw JS (not JSON-wrapped), including a leading block statement.
     const auto plain = h.CodeRaw("const a = 40;\nreturn { answer: a + 2 };");
     REQUIRE(plain.success);
     CheckHas(plain.content, "\"answer\": 42");
+    const auto block_js = h.CodeRaw("{ const b = 7; return b * 6; }");
+    REQUIRE(block_js.success);
+    CheckHas(block_js.content, "42");
 
     // Raw JS with leading spaces/tabs and CRLF on // @options: line applies
     // timeout_ms.
@@ -1758,6 +1767,24 @@ TEST_CASE("Codemode: raw JS input and strict // @options: validation") {
       const auto json_out = h.Code(src);
       CHECK_FALSE(json_out.success);
       CHECK(json_out.error.code == ErrorCode::kToolValidationFailed);
+    }
+
+    // Non-object JSON and malformed JSON object payloads must fail fast
+    // instead of falling through to raw-JS execution.
+    for (const auto& [label, bad_json] :
+         std::vector<std::pair<const char*, std::string>>{
+             {"truncated_json_object", R"({"code":"return 1)"},
+             {"spaced_truncated_json_object", R"(  { "code": "return 1)"},
+             {"json_array", "[1,2]"},
+             {"json_string", R"("foo")"},
+             {"json_number", "123"},
+             {"json_bool", "true"},
+             {"json_null", "null"},
+         }) {
+      CAPTURE(label);
+      const auto bad_out = h.CodeRaw(bad_json);
+      CHECK_FALSE(bad_out.success);
+      CHECK(bad_out.error.code == ErrorCode::kToolValidationFailed);
     }
 
     // Explicit conflict between JSON field and // @options: field.

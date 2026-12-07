@@ -9,6 +9,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>
 #include <functional>
@@ -52,7 +53,7 @@ class SessionChannel {
     // `--exclude-tools` / `-xt` values (comma-separated exclusions).
     std::vector<std::string> exclude_tools{};
     // `--codemode-mode <on|only>` explicit CLI override.
-    std::optional<std::string> codemode_mode{};
+    std::optional<pike::tools::CodemodeMode> codemode_mode{};
     // `--no-builtin-tools` / `-nbt`.
     bool no_builtin_tools{false};
     // `--no-tools` / `-nt`.
