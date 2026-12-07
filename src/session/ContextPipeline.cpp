@@ -290,7 +290,8 @@ std::string ComputePrefixRoutingKey(
   std::size_t reserve_bytes = system.size() + 32;
   for (const pike::ai::ToolSchema& t : tools) {
     reserve_bytes +=
-        t.name.size() + t.description.size() + t.parameters_json.size() + 48;
+        t.name.size() + t.description.size() + t.parameters_json.size() +
+        (t.openai_lark_grammar ? t.openai_lark_grammar->size() : 0U) + 64;
   }
   std::string canonical;
   canonical.reserve(reserve_bytes);
@@ -299,6 +300,9 @@ std::string ComputePrefixRoutingKey(
     append_field(canonical, "tn", t.name);
     append_field(canonical, "td", t.description);
     append_field(canonical, "tp", t.parameters_json);
+    if (t.openai_lark_grammar.has_value() && !t.openai_lark_grammar->empty()) {
+      append_field(canonical, "tg", *t.openai_lark_grammar);
+    }
   }
   return "pike-p-" + pike::Sha256Hex(canonical).substr(0, 32);
 }

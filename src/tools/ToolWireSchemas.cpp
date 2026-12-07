@@ -280,6 +280,135 @@ pike::Status CheckNonEmpty(std::string_view tool, std::string_view field,
   return pike::Ok();
 }
 
+constexpr std::string_view kCodemodeOptionsPrefix = "// @options:";
+constexpr std::uint64_t kMaxCodemodeOptionInt = 2'147'483'647U;
+
+std::string_view TrimLeadingLineWhitespace(std::string_view sv) noexcept {
+  while (!sv.empty() &&
+         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+          sv.front() == '\v' || sv.front() == '\f')) {
+    sv.remove_prefix(1U);
+  }
+  return sv;
+}
+
+pike::Status ParseAndApplyCodemodeOptions(CodemodeArgs& args) {
+  if (!pike::HasNonWhitespace(args.code)) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "codemode: code must not be empty");
+  }
+  const std::string_view source{args.code};
+  const std::size_t first_nl = source.find('\n');
+  if (first_nl != std::string_view::npos) {
+    std::size_t pos = first_nl + 1U;
+    std::size_t line_no = 2U;
+    while (pos <= source.size()) {
+      const std::size_t nl = source.find('\n', pos);
+      const std::string_view line = nl == std::string_view::npos
+                                        ? source.substr(pos)
+                                        : source.substr(pos, nl - pos);
+      if (TrimLeadingLineWhitespace(line).starts_with(kCodemodeOptionsPrefix)) {
+        return pike::Fail(
+            pike::ErrorCode::kToolValidationFailed,
+            "codemode: // @options: directive must be on the first line "
+            "(found on line " +
+                std::to_string(line_no) + ")");
+      }
+      if (nl == std::string_view::npos) {
+        break;
+      }
+      pos = nl + 1U;
+      ++line_no;
+    }
+  }
+
+  std::string_view first_line =
+      first_nl == std::string_view::npos ? source : source.substr(0U, first_nl);
+  if (!first_line.empty() && first_line.back() == '\r') {
+    first_line.remove_suffix(1U);
+  }
+  const std::string_view trimmed_first = TrimLeadingLineWhitespace(first_line);
+  if (!trimmed_first.starts_with(kCodemodeOptionsPrefix)) {
+    return pike::Ok();
+  }
+
+  const std::string_view remaining = first_nl == std::string_view::npos
+                                         ? std::string_view{}
+                                         : source.substr(first_nl);
+  if (!pike::HasNonWhitespace(remaining)) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "codemode: // @options: directive must be followed by "
+                      "JavaScript source on subsequent lines");
+  }
+
+  const std::string_view payload =
+      pike::TrimAscii(trimmed_first.substr(kCodemodeOptionsPrefix.size()));
+  if (payload.empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "codemode: // @options: must be a JSON object with "
+                      "supported fields max_output_tokens and timeout_ms");
+  }
+  auto doc = pike::json::ParseDoc(payload);
+  if (!doc.has_value()) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "codemode: // @options: must be valid JSON: " + doc.error().message);
+  }
+  const pike::json::View root = doc->Root();
+  if (!root.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "codemode: // @options: must be a JSON object");
+  }
+
+  std::optional<std::uint64_t> directive_timeout_ms;
+  std::optional<std::uint64_t> directive_max_output_tokens;
+  for (auto it = root.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    const pike::json::View val = it.Value();
+    if (key != "timeout_ms" && key != "max_output_tokens") {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "codemode: // @options: only supports "
+                        "max_output_tokens and timeout_ms; got '" +
+                            std::string{key} + "'");
+    }
+    const auto n = val.AsUint64();
+    if (!n.has_value() || *n < 1U || *n > kMaxCodemodeOptionInt) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "codemode: // @options: field '" + std::string{key} +
+                            "' must be an integer between 1 and 2147483647");
+    }
+    if (key == "timeout_ms") {
+      directive_timeout_ms = n;
+    } else {
+      directive_max_output_tokens = n;
+    }
+  }
+
+  if (directive_timeout_ms.has_value()) {
+    if (args.timeout_ms.has_value() &&
+        *args.timeout_ms != *directive_timeout_ms) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "codemode: conflicting timeout_ms between JSON "
+                        "arguments and // @options: directive");
+    }
+    args.timeout_ms = directive_timeout_ms;
+  }
+  if (directive_max_output_tokens.has_value()) {
+    if (args.max_output_tokens.has_value() &&
+        *args.max_output_tokens != *directive_max_output_tokens) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "codemode: conflicting max_output_tokens between JSON "
+                        "arguments and // @options: directive");
+    }
+    args.max_output_tokens = directive_max_output_tokens;
+  }
+
+  // Keep the leading newline after line 1 so line numbers in codemode.js stack
+  // traces align with the submitted source.
+  args.code = std::string{remaining};
+  return pike::Ok();
+}
+
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
@@ -472,6 +601,18 @@ std::string_view NestedReadParametersSchema() noexcept {
   return CachedSchema<ReadArgs>();
 }
 
+std::string_view CodemodeFreeformLarkGrammar() noexcept {
+  static constexpr std::string_view kGrammar =
+      "start: options_source | plain_source\n"
+      "options_source: OPTIONS_LINE NEWLINE SOURCE\n"
+      "plain_source: SOURCE\n"
+      "\n"
+      "OPTIONS_LINE: /[ \\t]*\\/\\/ @options:[^\\r\\n]*/\n"
+      "NEWLINE: /\\r?\\n/\n"
+      "SOURCE: /[\\s\\S]+/\n";
+  return kGrammar;
+}
+
 bool IsCoreBuiltinToolName(std::string_view name,
                            bool background_tasks_enabled) noexcept {
   const ToolSpec* spec = FindTool(name, background_tasks_enabled);
@@ -577,12 +718,19 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kCodemode: {
-      PIKE_ASSIGN_OR_RETURN(auto args,
-                            ParseArgs<CodemodeArgs>(call.name, call.arguments));
-      if (!pike::HasNonWhitespace(args.code)) {
+      if (!pike::HasNonWhitespace(call.arguments)) {
         return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                           "codemode: code must not be empty");
       }
+      CodemodeArgs args{};
+      if (auto doc = pike::json::ParseDoc(call.arguments);
+          doc.has_value() && doc->Root().IsObject()) {
+        PIKE_ASSIGN_OR_RETURN(
+            args, ParseArgs<CodemodeArgs>(call.name, call.arguments));
+      } else {
+        args.code = call.arguments;
+      }
+      PIKE_TRY(ParseAndApplyCodemodeOptions(args));
       return ValidatedArgs{std::move(args)};
     }
   }

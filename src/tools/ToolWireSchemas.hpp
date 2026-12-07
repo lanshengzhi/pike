@@ -116,6 +116,7 @@ using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
 [[nodiscard]] std::string_view BashParametersSchema(
     bool background_tasks_enabled) noexcept;
 [[nodiscard]] std::string_view NestedReadParametersSchema() noexcept;
+[[nodiscard]] std::string_view CodemodeFreeformLarkGrammar() noexcept;
 [[nodiscard]] bool IsCoreBuiltinToolName(
     std::string_view name, bool background_tasks_enabled = false) noexcept;
 [[nodiscard]] bool IsMcpToolName(std::string_view name) noexcept;

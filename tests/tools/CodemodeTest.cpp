@@ -123,6 +123,15 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     const auto& req = RequireArray(p, "required", 1U);
     REQUIRE(req[0].AsString() != nullptr);
     CHECK(*req[0].AsString() == "code");
+    REQUIRE(sc->openai_lark_grammar.has_value());
+    CheckContainsAll(
+        *sc->openai_lark_grammar,
+        {"start: options_source | plain_source",
+         "options_source: OPTIONS_LINE NEWLINE SOURCE", "plain_source: SOURCE",
+         R"(OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/)"});
+    const auto read_sc = FindToolSchema(h.pipeline, "read");
+    REQUIRE(read_sc.has_value());
+    CHECK_FALSE(read_sc->openai_lark_grammar.has_value());
 
     ToolHarness cfg_opt_in{
         {.selection = {.settings_default_tools = S{"+codemode"}}}};
@@ -1531,5 +1540,117 @@ TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
     REQUIRE(outs.size() == 1U);
     CheckStop(outs[0], ErrorCode::kCancelled, "aborted");
     CHECK(outs[0].codemode_store_writes.empty());
+  }
+}
+
+TEST_CASE("Codemode: raw JS input and strict // @options: validation") {
+  SUBCASE("valid raw JS and first-line // @options: execute and apply limits") {
+    ToolHarness h{{.bash_session_env = {.session_id = "sess-opts-1"}}, true};
+
+    // Plain raw JS (not JSON-wrapped).
+    const auto plain = h.CodeRaw("const a = 40;\nreturn { answer: a + 2 };");
+    REQUIRE(plain.success);
+    CheckHas(plain.content, "\"answer\": 42");
+
+    // Raw JS with leading spaces/tabs and CRLF on // @options: line applies
+    // timeout_ms.
+    const auto timed =
+        h.CodeRaw("  \t// @options: {\"timeout_ms\": 150}\r\nwhile (true) {}");
+    CheckStop(timed, ErrorCode::kTimeout, "timed_out");
+    CHECK(ToolDetails(timed).GetUint64("effective_timeout_ms") == 150U);
+
+    // Raw JS with // @options: max_output_tokens applies output budget.
+    const auto capped = h.CodeRaw(
+        "// @options: {\"max_output_tokens\": 40}\n"
+        "return 'X'.repeat(4000);");
+    REQUIRE(capped.success);
+    CHECK(ToolDetails(capped).GetBool("truncated") == true);
+
+    // JSON-wrapped raw source (OpenAI Responses custom_tool_call contract)
+    // parses // @options: and preserves line numbers in error traces.
+    const auto wrapped_err = h.Code(
+        "// @options: {\"timeout_ms\": 5000}\n"
+        "throw new Error('line2-boom');");
+    CheckStop(wrapped_err, ErrorCode::kToolExecutionFailed, "script_error",
+              {"line2-boom"});
+    CheckCleanFrames(wrapped_err.content, "codemode.js:2");
+
+    // Complementary JSON object + // @options: fields merge cleanly.
+    const auto merged = h.CodeRaw(
+        R"({"code":"// @options: {\"max_output_tokens\": 40}\nreturn 'Y'.repeat(4000);","timeout_ms":5000})");
+    REQUIRE(merged.success);
+    CHECK(ToolDetails(merged).GetBool("truncated") == true);
+  }
+
+  SUBCASE("invalid // @options: fails fast without spawning a worker") {
+    ToolHarness h;
+    std::size_t executions = 0U;
+    h.pipeline.SetExecutionObserver([&](const auto&, Phase ph) {
+      if (ph == Phase::kStarted) ++executions;
+    });
+
+    const std::vector<std::pair<const char*, std::string>> bad_raw_cases = {
+        {"empty", ""},
+        {"whitespace_only", "   \n\t\r\n  "},
+        {"misplaced_after_code",
+         "const x = 1;\n// @options: {\"timeout_ms\": 1000}\nreturn x;"},
+        {"misplaced_after_blank_line",
+         "\n// @options: {\"timeout_ms\": 1000}\nreturn 1;"},
+        {"duplicate_options_line",
+         "// @options: {\"timeout_ms\": 1000}\nconst x = 1;\n  // @options: "
+         "{\"max_output_tokens\": 100}\nreturn x;"},
+        {"empty_payload", "// @options:\nreturn 1;"},
+        {"whitespace_payload", "// @options:   \nreturn 1;"},
+        {"malformed_json", "// @options: {timeout_ms: 1000}\nreturn 1;"},
+        {"array_json", "// @options: [1, 2]\nreturn 1;"},
+        {"scalar_json", "// @options: 123\nreturn 1;"},
+        {"null_json", "// @options: null\nreturn 1;"},
+        {"unknown_key", "// @options: {\"foo\": 1}\nreturn 1;"},
+        {"timeout_zero", "// @options: {\"timeout_ms\": 0}\nreturn 1;"},
+        {"timeout_negative", "// @options: {\"timeout_ms\": -1}\nreturn 1;"},
+        {"timeout_float", "// @options: {\"timeout_ms\": 1.5}\nreturn 1;"},
+        {"timeout_string", "// @options: {\"timeout_ms\": \"100\"}\nreturn 1;"},
+        {"timeout_bool", "// @options: {\"timeout_ms\": true}\nreturn 1;"},
+        {"timeout_null", "// @options: {\"timeout_ms\": null}\nreturn 1;"},
+        {"timeout_too_large",
+         "// @options: {\"timeout_ms\": 2147483648}\nreturn 1;"},
+        {"tokens_zero", "// @options: {\"max_output_tokens\": 0}\nreturn 1;"},
+        {"tokens_negative",
+         "// @options: {\"max_output_tokens\": -5}\nreturn 1;"},
+        {"tokens_float",
+         "// @options: {\"max_output_tokens\": 10.5}\nreturn 1;"},
+        {"tokens_string",
+         "// @options: {\"max_output_tokens\": \"50\"}\nreturn 1;"},
+        {"no_body_after_options", "// @options: {\"timeout_ms\": 1000}"},
+        {"blank_body_after_options",
+         "// @options: {\"timeout_ms\": 1000}\n   \n\t "},
+    };
+
+    for (const auto& [label, src] : bad_raw_cases) {
+      CAPTURE(label);
+      const auto raw_out = h.CodeRaw(src);
+      CHECK_FALSE(raw_out.success);
+      CHECK(raw_out.error.code == ErrorCode::kToolValidationFailed);
+
+      // Same invalid source wrapped in JSON {"code": ...} must also fail fast.
+      const auto json_out = h.Code(src);
+      CHECK_FALSE(json_out.success);
+      CHECK(json_out.error.code == ErrorCode::kToolValidationFailed);
+    }
+
+    // Explicit conflict between JSON field and // @options: field.
+    const auto conflict_to = h.CodeRaw(
+        R"({"code":"// @options: {\"timeout_ms\": 100}\nreturn 1;","timeout_ms":5000})");
+    CHECK_FALSE(conflict_to.success);
+    CHECK(conflict_to.error.code == ErrorCode::kToolValidationFailed);
+
+    const auto conflict_tok = h.CodeRaw(
+        R"({"code":"// @options: {\"max_output_tokens\": 50}\nreturn 1;","max_output_tokens":100})");
+    CHECK_FALSE(conflict_tok.success);
+    CHECK(conflict_tok.error.code == ErrorCode::kToolValidationFailed);
+
+    // No worker was ever started during any validation failure.
+    CHECK(executions == 0U);
+    CHECK(FindWorkerPid() == -1);
   }
 }
