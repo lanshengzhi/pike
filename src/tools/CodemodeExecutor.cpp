@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -87,6 +88,7 @@ struct ScriptRunResult {
   bool output_truncated_in_worker{false};
   std::string worker_stderr{};
   std::vector<NestedCallSummary> calls{};
+  std::map<std::string, std::optional<std::string>> store_writes{};
 };
 
 struct RenderOptions {
@@ -402,6 +404,9 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
       .raw_byte_size = static_cast<std::size_t>(shaped.total_bytes),
       .error = std::move(err),
       .error_presentation = ToolErrorPresentation::kToolRenderedBody,
+      .codemode_store_writes =
+          ok ? result.store_writes
+             : std::map<std::string, std::optional<std::string>>{},
   };
 }
 
@@ -555,6 +560,9 @@ struct CodemodeExecutor::RunSession
       result.stop = *override_stop;
       result.error_message = std::move(override_error);
       result.error_stack.reset();
+    }
+    if (result.stop != ScriptStop::kCompleted) {
+      result.store_writes.clear();
     }
     const auto now = pike::EventLoop::Now();
     result.wall_time_ms = ElapsedMs(started_at, now);
@@ -968,6 +976,11 @@ struct CodemodeExecutor::RunSession
       result.error_stack = std::move(parsed->error_stack);
       result.output_truncated_in_worker = result.output_truncated_in_worker ||
                                           parsed->output_truncated_in_worker;
+      if (result.stop == ScriptStop::kCompleted) {
+        result.store_writes = std::move(parsed->store_writes);
+      } else {
+        result.store_writes.clear();
+      }
       AbortNestedCalls();
       const bool can_reuse =
           worker_pipe != nullptr && worker_pipe->alive && !cancelled &&
@@ -1230,6 +1243,8 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   const std::uint64_t effective_max_calls =
       OrDefault(host.max_tool_calls, kDefaultMaxToolCalls);
   std::vector<CallableToolEntryWire> callable_tools = host.callable_tools;
+  std::map<std::string, std::string> initial_store =
+      std::move(host.initial_store);
 
   auto session = std::make_shared<RunSession>(
       lifetime_.Weak(), request, effective_timeout_ms, args.timeout_ms,
@@ -1331,6 +1346,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
           .max_tool_calls = effective_max_calls,
           .persistent = true,
           .callable_tools = std::move(callable_tools),
+          .initial_store = std::move(initial_store),
       },
       "failed to serialize codemode start message");
 

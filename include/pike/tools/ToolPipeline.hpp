@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -138,6 +139,7 @@ struct CodemodeConfig {
 struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
+  std::map<std::string, std::string> codemode_store{};
 
   bool operator==(const ToolBatchContext&) const = default;
 };
@@ -189,6 +191,7 @@ struct ToolOutcome {
   pike::Error error{};  // Meaningful only when success == false.
   ToolErrorPresentation error_presentation{
       ToolErrorPresentation::kFrameworkPrefix};
+  std::map<std::string, std::optional<std::string>> codemode_store_writes{};
 };
 
 struct DynamicToolResult {

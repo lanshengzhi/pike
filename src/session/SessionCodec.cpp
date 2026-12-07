@@ -284,6 +284,14 @@ struct JsonStruct<pike::session::SessionInfoRecord> {
 };
 
 template <>
+struct JsonStruct<pike::session::CodemodeStoreRecord> {
+  static constexpr auto Fields() noexcept {
+    return std::make_tuple(
+        Field("writes", &pike::session::CodemodeStoreRecord::writes));
+  }
+};
+
+template <>
 struct JsonStruct<pike::session::UserBashRecord> {
   static constexpr bool kAllowNonSnakeCase =
       true;  // Frozen JSONL camelCase format.
@@ -951,6 +959,7 @@ bool WriteMessageObject(pike::json::Writer& writer,
           [](const UsageRecord&) { return false; },
           [](const LabelRecord&) { return false; },
           [](const SessionInfoRecord&) { return false; },
+          [](const CodemodeStoreRecord&) { return false; },
       },
       record);
 }
@@ -1257,6 +1266,9 @@ std::optional<ConversationRecord> DecodeEntry(pike::json::View e,
   if (type == SessionInfoRecord::kKind) {
     return DecodeWireRecord<SessionInfoRecord>(e);
   }
+  if (type == CodemodeStoreRecord::kKind) {
+    return DecodeWireRecord<CodemodeStoreRecord>(e);
+  }
   if (type == LabelRecord::kKind) {
     LabelRecord rec{};
     (void)pike::json::FromJson(e, rec, kLenientPolicy);
@@ -1436,7 +1448,8 @@ constexpr std::size_t kStreamReadChunkBytes = std::size_t{256} * 1024U;
          type == UsageRecord::kKind ||
          type == CompactionBoundaryRecord::kKind ||
          type == BranchSummaryRecord::kKind ||
-         type == SessionInfoRecord::kKind || type == LabelRecord::kKind;
+         type == SessionInfoRecord::kKind || type == LabelRecord::kKind ||
+         type == CodemodeStoreRecord::kKind;
 }
 
 // Extracts the value of the leading top-level `"type":"..."` field without
@@ -1841,6 +1854,7 @@ enum class LazyEntryKind : std::uint8_t {
   kUser = 8,
   kToolResult = 9,
   kAssistant = 10,
+  kCodemodeStore = 11,
 };
 
 struct LazyLineEntry {
@@ -1916,6 +1930,7 @@ struct LazyIndexScan {
   }
   if (type == "session_info") return LazyEntryKind::kSessionInfo;
   if (type == "label") return LazyEntryKind::kLabel;
+  if (type == CodemodeStoreRecord::kKind) return LazyEntryKind::kCodemodeStore;
   if (type == "custom_message" || type == "branch_summary" || type == "usage") {
     return LazyEntryKind::kOther;
   }
@@ -2189,7 +2204,7 @@ void PopulateLazyCompactionPlan(const LazyIndexScan& scan,
   std::vector<std::size_t> pre_window_positions;
   for (std::size_t i = 0; i < kept_start; ++i) {
     const LazyEntryKind k = scan.entries[lineage[i]].kind;
-    if (k == LazyEntryKind::kSystem) {
+    if (k == LazyEntryKind::kSystem || k == LazyEntryKind::kCodemodeStore) {
       pre_window_positions.push_back(i);
     } else if (k == LazyEntryKind::kModelChange ||
                k == LazyEntryKind::kThinkingLevelChange ||
@@ -2961,7 +2976,8 @@ void WriteSessionEntryJson(pike::json::Writer& writer, std::string_view id,
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
                              std::is_same_v<T, UsageRecord> ||
                              std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord>) {
+                             std::is_same_v<T, SessionInfoRecord> ||
+                             std::is_same_v<T, CodemodeStoreRecord>) {
           WriteEntryEnvelope(writer, T::kKind, id, parent_id, ts);
           pike::json::ToJsonFields(writer, rec);
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {

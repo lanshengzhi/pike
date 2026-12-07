@@ -24,6 +24,7 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -333,6 +334,7 @@ class ConversationHistory {
   [[nodiscard]] std::vector<const HistoryEntry*> BranchLineage(
       std::string_view from_id) const;
   [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
+  [[nodiscard]] std::map<std::string, std::string> CollectCodemodeStore() const;
   [[nodiscard]] SessionContextSettings ContextSettings() const;
   [[nodiscard]] const std::vector<HistoryEntry>& entries() const noexcept {
     return entries_;

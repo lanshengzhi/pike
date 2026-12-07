@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -33,6 +34,7 @@ struct NestedCallHost {
   using NestedCompletionCallback = std::move_only_function<void(HostReply)>;
 
   std::vector<CallableToolEntryWire> callable_tools{};
+  std::map<std::string, std::string> initial_store{};
   std::size_t max_concurrent_nested_calls{kDefaultMaxConcurrentNestedCalls};
   std::size_t max_tool_calls{kDefaultMaxToolCalls};
   std::function<bool(std::string_view tool_name)> is_read_only{};

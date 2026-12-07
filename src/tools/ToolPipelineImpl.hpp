@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -81,7 +82,8 @@ struct ToolPipeline::Impl {
   [[nodiscard]] std::string DecorateDescriptionForCodemode(
       std::string_view raw_name, std::string_view base_description) const;
   [[nodiscard]] codemode::NestedCallHost BuildCodemodeHost(
-      std::string parent_call_id, BashSessionEnv bash_env);
+      std::string parent_call_id, BashSessionEnv bash_env,
+      std::map<std::string, std::string> initial_store = {});
 
   // Execution (ToolPipeline.cpp)
   [[nodiscard]] pike::Status ResolveCallTargets(
@@ -89,7 +91,8 @@ struct ToolPipeline::Impl {
   [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
       pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
       const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
-      pike::CancelToken token);
+      pike::CancelToken token,
+      const std::map<std::string, std::string>* codemode_store = nullptr);
   [[nodiscard]] static pike::Task<std::vector<ToolOutcome>> RunBatchCore(
       pike::WeakHandle<Impl> owner, std::vector<ToolCallRequest> calls,
       ToolBatchContext context, pike::CancelToken token);

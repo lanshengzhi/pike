@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -186,12 +187,21 @@ struct SessionInfoRecord {
   bool operator==(const SessionInfoRecord&) const = default;
 };
 
+struct CodemodeStoreRecord {
+  static constexpr std::string_view kKind = "codemode_store";
+  // Delta of Script Store keys written (`value.has_value()`, raw JSON text)
+  // or deleted via `store(key, undefined)` (`!value.has_value()`).
+  std::map<std::string, std::optional<std::string>> writes{};
+  bool operator==(const CodemodeStoreRecord&) const = default;
+};
+
 using ConversationRecord =
     std::variant<SessionGenesisRecord, RuntimeContextDeltaRecord,
                  UserPromptRecord, AssistantTurnRecord, ToolExecutionRecord,
                  UserBashRecord, CustomMessageRecord, ModelChangeRecord,
                  ThinkingLevelChangeRecord, UsageRecord, BranchSummaryRecord,
-                 CompactionBoundaryRecord, LabelRecord, SessionInfoRecord>;
+                 CompactionBoundaryRecord, LabelRecord, SessionInfoRecord,
+                 CodemodeStoreRecord>;
 
 namespace variant_detail {
 
