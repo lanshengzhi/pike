@@ -17,7 +17,7 @@ Record, into the result header:
 - `git -C <pike-repo> rev-parse --short HEAD`
 - `build/release/pike --version`
 - `pi --version`
-- exact provider, model id, thinking level, aligned wire protocol, and active tool set (`codemode` is off by default for standard arms; opt in via `--tools +codemode` for the dedicated multi-tool aggregation suite and `C1`–`C3` arms)
+- exact provider, model id, thinking level, aligned wire protocol (use `--protocol openai_responses` / `PIKE_BENCH_PROTOCOL=openai_responses` on OpenAI/Codex models so isolated Pike and Pi configs both exercise Freeform Lark grammar), and active tool set (`codemode` is off by default for standard arms; opt in via `--tools +codemode` or `--codemode-mode only` for the dedicated multi-tool aggregation suite and `C1`–`C4` arms)
 
 Completion: the header contains every pinned value and both `--version` commands returned 0.
 
@@ -41,19 +41,19 @@ python3 scripts/bench/run_bench.py --suite search --compare scripts/bench/baseli
 python3 scripts/bench/run_bench.py --suite codemode
 python3 scripts/bench/run_bench.py --suite core
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo
-# Or run only the live multi-tool codemode scenarios (C1-C3):
-python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only codemode
+# Or run only the live multi-tool codemode & Script Store parity scenarios (C1-C4):
+python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only codemode --protocol openai_responses
 ```
 
-Set `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING` to the same values pinned in step 1. Supply JSONL samples through `PIKE_BENCH_JSONL_MANIFEST` or `--sample` — keep private paths out of committed manifests. Read `scripts/bench/README.md` for each harness's own flags.
+Set `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING` (and optionally `PIKE_BENCH_PROTOCOL`) to the same values pinned in step 1. Supply JSONL samples through `PIKE_BENCH_JSONL_MANIFEST` or `--sample` — keep private paths out of committed manifests. Read `scripts/bench/README.md` for each harness's own flags.
 
 Completion: every selected suite wrote `build/bench/<suite>/summary.json`, the runner exited 0, and no profile reported `all_ok: false`. On exit 1/2/3, fix the harness or environment before continuing; compare only complete runs.
 
 ## 4. Run the target-repo scenarios
 
-Pick the scenarios from [REFERENCE.md](REFERENCE.md) that match the request. Drive each arm — Pike cold (`--no-daemon`), Pike `--daemon=on` warm (when daemon routing is in scope), Pike `--tools +codemode` (both unguided and guided arms for multi-tool aggregation `C1`–`C3`), and Pi clean — through `--mode rpc` (or `-p --mode json` for single-shot S1/search-edit/`C1`–`C3` runs) with byte-identical prompts in disposable worktrees of the target repo. For every scenario capture:
+Pick the scenarios from [REFERENCE.md](REFERENCE.md) that match the request. Drive each arm — Pike cold (`--no-daemon`), Pike `--daemon=on` warm (when daemon routing is in scope), Pike codemode (`--tools +codemode --codemode-mode on` unguided/guided and `--codemode-mode only`), Pi clean default, and Pi codemode (`-e builtin:codemode --tools +codemode` with isolated `settings.json` `codemode.mode` `on`/`only`) — through `--mode rpc` (for S3/`C4` multi-turn sessions) or `-p --mode json` (for single-shot S1/search-edit/`C1`–`C3` runs) with byte-identical prompts in disposable worktrees of the target repo. For every scenario capture:
 
-- LLM turns, tool mix (`read`/`edit`/`bash`/`grep`/`find`, plus `codemode` call count and natural vs guided trigger rate on `C1`–`C3`), and tool errors
+- LLM turns, tool mix (`read`/`edit`/`bash`/`grep`/`find`, plus `codemode` call count, natural trigger rate in unguided `mode=on`, deterministic routing in `mode=only`, and Script Store persistence/zero-rescan reuse in `C4`), and tool errors
 - Self CPU, peak/steady PSS (for `--daemon`, report client and resident daemon PSS/CPU separately and verify `requests_handled` increments via `pike daemon status --json`), wall time, and TTFT
 - first-turn input/cache-read tokens and overall cache-hit % for cache scenarios
 - correctness gate (hidden tests, compile result, or exact answer count)

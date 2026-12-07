@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Pike vs Pi Clean Supplemental Benchmark Harness:
-  - C1: codemode multi-file structured aggregation (4 arms: default, unguided, guided, pi)
-  - C2: codemode multi-tool read-only cross-reference (find + grep + read + bash, 4 arms)
-  - C3: codemode multi-tool search -> batch edit -> verify pipeline (4 arms, disposable fixtures)
+  - C1: codemode multi-file structured aggregation (7 arms: Pike default/on-unguided/on-guided/only, Pi default/on/only)
+  - C2: codemode multi-tool read-only cross-reference (find + grep + read + bash, 7 arms)
+  - C3: codemode multi-tool search -> batch edit -> verify pipeline (7 arms, disposable fixtures)
+  - C4: multi-turn codemode Script Store (store/load) cross-turn reuse without output bloat (4 arms: Pike/Pi x on/only)
   - T1: read & bash extreme boundary stress tests (50MB log, 5MB single-line, 20MB bash spill)
   - L1: 10MB & 20MB JSONL cold-load recovery (pure offline, 3 repeats each)
 """
@@ -10,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
 import json
 import os
 import re
@@ -45,10 +47,199 @@ MODEL = os.environ.get(
     "PIKE_BENCH_MODEL", "opencode-go/deepseek-v4.1-flash"
 )
 THINKING = os.environ.get("PIKE_BENCH_THINKING", "high")
+PROTOCOL_OVERRIDE = os.environ.get("PIKE_BENCH_PROTOCOL") or None
+
+_PIKE_TO_PI_PROTOCOL = {
+    "openai_responses": "openai-responses",
+    "openai-responses": "openai-responses",
+    "openai_chat_completions": "openai-completions",
+    "openai-completions": "openai-completions",
+    "anthropic_messages": "anthropic-messages",
+    "anthropic-messages": "anthropic-messages",
+    "gemini": "google-generative-ai",
+    "google-generative-ai": "google-generative-ai",
+}
+_PI_TO_PIKE_PROTOCOL = {
+    "openai_responses": "openai_responses",
+    "openai-responses": "openai_responses",
+    "openai_chat_completions": "openai_chat_completions",
+    "openai-completions": "openai_chat_completions",
+    "anthropic_messages": "anthropic_messages",
+    "anthropic-messages": "anthropic_messages",
+    "gemini": "gemini",
+    "google-generative-ai": "gemini",
+}
 
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
 C1_TARGET_DIRS = ["packages/core/src/tool", "packages/core/src/config"]
+
+
+def apply_pi_agent_settings(agent_dir: Path, settings: dict[str, Any] | None) -> None:
+    """Write or clear per-arm settings.json inside an isolated Pi agent directory."""
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    settings_path = agent_dir / "settings.json"
+    if settings is None:
+        settings_path.unlink(missing_ok=True)
+        return
+    settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+
+@dataclass(frozen=True)
+class CodemodeArm:
+    arm_id: str
+    profile: str
+    prompt: str
+    extra_args: list[str] = field(default_factory=list)
+    pi_settings: dict[str, Any] | None = None
+    codemode_mode: str = "off"
+    guided: bool = False
+
+
+def build_codemode_arms(
+    scenario_prefix: str,
+    base_prompt: str,
+    guided_suffix: str,
+) -> list[CodemodeArm]:
+    """Return the 7-arm Pike vs Pi codemode parity matrix for C1-C3."""
+    return [
+        CodemodeArm(
+            arm_id=f"{scenario_prefix}_arm1_pike_default",
+            profile="pike",
+            prompt=base_prompt,
+            extra_args=[],
+            codemode_mode="off",
+            guided=False,
+        ),
+        CodemodeArm(
+            arm_id=f"{scenario_prefix}_arm2_pike_codemode_unguided",
+            profile="pike",
+            prompt=base_prompt,
+            extra_args=["--tools", "+codemode", "--codemode-mode", "on"],
+            codemode_mode="on",
+            guided=False,
+        ),
+        CodemodeArm(
+            arm_id=f"{scenario_prefix}_arm3_pike_codemode_guided",
+            profile="pike",
+            prompt=base_prompt + guided_suffix,
+            extra_args=["--tools", "+codemode", "--codemode-mode", "on"],
+            codemode_mode="on",
+            guided=True,
+        ),
+        CodemodeArm(
+            arm_id=f"{scenario_prefix}_arm4_pi_clean_default",
+            profile="pi_clean",
+            prompt=base_prompt,
+            extra_args=[],
+            pi_settings=None,
+            codemode_mode="off",
+            guided=False,
+        ),
+        CodemodeArm(
+            arm_id=f"{scenario_prefix}_arm5_pike_codemode_only",
+            profile="pike",
+            prompt=base_prompt,
+            extra_args=["--codemode-mode", "only"],
+            codemode_mode="only",
+            guided=False,
+        ),
+        CodemodeArm(
+            arm_id=f"{scenario_prefix}_arm6_pi_codemode_on",
+            profile="pi_clean",
+            prompt=base_prompt,
+            extra_args=["-e", "builtin:codemode", "--tools", "+codemode"],
+            pi_settings={"codemode": {"mode": "on"}},
+            codemode_mode="on",
+            guided=False,
+        ),
+        CodemodeArm(
+            arm_id=f"{scenario_prefix}_arm7_pi_codemode_only",
+            profile="pi_clean",
+            prompt=base_prompt,
+            extra_args=["-e", "builtin:codemode", "--tools", "+codemode"],
+            pi_settings={"codemode": {"mode": "only"}},
+            codemode_mode="only",
+            guided=False,
+        ),
+    ]
+
+
+def summarize_codemode_arm_metrics(arm_result: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized parity comparison metrics from a single C1-C3 arm result."""
+    ag = arm_result.get("agent") or {}
+    tok = ag.get("tokens") or {}
+    proc = arm_result.get("proc") or {}
+    acc = arm_result.get("accuracy") or {}
+    tool_calls = ag.get("tool_calls_by_name") or {}
+    tool_errs_by_name = ag.get("tool_errors_by_name") or {}
+    codemode_calls = int(tool_calls.get("codemode", 0) or 0)
+    return {
+        "profile": arm_result.get("profile"),
+        "codemode_mode": arm_result.get("codemode_mode"),
+        "guided": bool(arm_result.get("guided", False)),
+        "rc": arm_result.get("rc"),
+        "accuracy_score": acc.get("score"),
+        "accuracy_pct": acc.get("score_pct"),
+        "wall_s": arm_result.get("wall_s"),
+        "turns": ag.get("turns"),
+        "total_tool_calls": sum(int(v or 0) for v in tool_calls.values()),
+        "codemode_calls": codemode_calls,
+        "codemode_triggered": codemode_calls > 0,
+        "tool_errors": int(ag.get("tool_errors", 0) or 0),
+        "codemode_errors": int(tool_errs_by_name.get("codemode", 0) or 0),
+        "input_tokens": int(tok.get("input", 0) or 0),
+        "output_tokens": int(tok.get("output", 0) or 0),
+        "cache_read_tokens": int(tok.get("cache_read", 0) or 0),
+        "total_tokens": int(tok.get("total", 0) or 0),
+        "cache_hit_pct": tok.get("cache_hit_pct"),
+        "steady_cache_hit_pct": tok.get("steady_cache_hit_pct"),
+        "peak_pss_mb": proc.get("self_peak_pss_mb"),
+        "peak_rss_mb": proc.get("self_peak_rss_mb"),
+    }
+
+
+def summarize_codemode_trigger_rates(scenarios: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Aggregate natural trigger rates (mode=on unguided) and routing rates (mode=only) across C1-C3."""
+    buckets: dict[str, list[bool]] = {
+        "pike_unguided_on": [],
+        "pike_only": [],
+        "pi_unguided_on": [],
+        "pi_only": [],
+    }
+    for scen in scenarios.values():
+        if not isinstance(scen, dict):
+            continue
+        arms = scen.get("arms") or {}
+        for res in arms.values():
+            if not isinstance(res, dict):
+                continue
+            profile = res.get("profile")
+            mode = res.get("codemode_mode")
+            guided = bool(res.get("guided", False))
+            if guided:
+                continue
+            metrics = summarize_codemode_arm_metrics(res)
+            triggered = bool(metrics["codemode_triggered"])
+            if profile == "pike" and mode == "on":
+                buckets["pike_unguided_on"].append(triggered)
+            elif profile == "pike" and mode == "only":
+                buckets["pike_only"].append(triggered)
+            elif profile == "pi_clean" and mode == "on":
+                buckets["pi_unguided_on"].append(triggered)
+            elif profile == "pi_clean" and mode == "only":
+                buckets["pi_only"].append(triggered)
+
+    out: dict[str, dict[str, Any]] = {}
+    for key, flags in buckets.items():
+        total = len(flags)
+        triggered = sum(1 for f in flags if f)
+        out[key] = {
+            "triggered": triggered,
+            "total": total,
+            "rate_pct": round((triggered / total) * 100.0, 1) if total > 0 else 0.0,
+        }
+    return out
 
 
 def common_args(
@@ -56,12 +247,15 @@ def common_args(
     mode: str,
     no_session: bool = True,
     session_path: str | None = None,
+    session_dir: str | None = None,
     offline: bool = False,
 ) -> list[str]:
     base_model = ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING]
     sess: list[str] = []
     if session_path is not None:
         sess = ["--session", session_path]
+    elif session_dir is not None:
+        sess = ["--session-dir", session_dir]
     elif no_session:
         sess = ["--no-session"]
     off = ["--offline"] if offline else []
@@ -357,6 +551,8 @@ def parse_jsonl_events(events: list[tuple[float, dict[str, Any]]]) -> dict[str, 
     tool_calls: dict[str, int] = {}
     tool_errors = 0
     tool_errors_by_name: dict[str, int] = {}
+    nested_tool_calls: dict[str, int] = {}
+    nested_tool_errors = 0
     tool_durations_ms: list[float] = []
     tool_records: list[dict[str, Any]] = []
     active_tools: dict[str, dict[str, Any]] = {}
@@ -399,45 +595,69 @@ def parse_jsonl_events(events: list[tuple[float, dict[str, Any]]]) -> dict[str, 
         elif etype == "tool_execution_start":
             tname = evt.get("toolName") or evt.get("name") or "unknown"
             tid = evt.get("toolCallId") or f"{tname}-{len(active_tools)}"
-            tool_calls[tname] = tool_calls.get(tname, 0) + 1
+            is_nested = tname != "codemode" and any(v["name"] == "codemode" for v in active_tools.values())
+            if is_nested:
+                nested_tool_calls[tname] = nested_tool_calls.get(tname, 0) + 1
+            else:
+                tool_calls[tname] = tool_calls.get(tname, 0) + 1
             active_tools[tid] = {
                 "id": tid,
                 "name": tname,
                 "start_s": rel_s,
                 "args": evt.get("args"),
+                "nested": is_nested,
             }
         elif etype == "tool_execution_end":
             tid = evt.get("toolCallId") or ""
             tname = evt.get("toolName") or evt.get("name") or "unknown"
             dur_ms = None
             args_obj = None
+            is_nested = False
             if tid in active_tools:
                 info = active_tools.pop(tid)
                 tname = info["name"]
                 args_obj = info["args"]
+                is_nested = bool(info.get("nested", False))
                 dur_ms = round((rel_s - info["start_s"]) * 1000.0, 2)
-                tool_durations_ms.append(dur_ms)
+                if not is_nested:
+                    tool_durations_ms.append(dur_ms)
             is_err = bool(evt.get("isError"))
             if is_err:
-                tool_errors += 1
-                tool_errors_by_name[tname] = tool_errors_by_name.get(tname, 0) + 1
+                if is_nested:
+                    nested_tool_errors += 1
+                else:
+                    tool_errors += 1
+                    tool_errors_by_name[tname] = tool_errors_by_name.get(tname, 0) + 1
             res_text = extract_tool_result_text(evt)
             res_details = (evt.get("result") or {}).get("details") if isinstance(evt.get("result"), dict) else None
-            tool_records.append(
-                {
-                    "toolCallId": tid,
-                    "name": tname,
-                    "duration_ms": dur_ms,
-                    "is_error": is_err,
-                    "result_bytes": len(res_text.encode("utf-8")),
-                    "result_chars": len(res_text),
-                    "result_lines": len(res_text.splitlines()),
-                    "result_preview_head": res_text[:600],
-                    "result_preview_tail": res_text[-600:] if len(res_text) > 600 else "",
-                    "details": res_details,
-                    "args_preview": json.dumps(args_obj, ensure_ascii=False)[:400] if args_obj is not None else None,
-                }
-            )
+            record: dict[str, Any] = {
+                "toolCallId": tid,
+                "name": tname,
+                "nested": is_nested,
+                "duration_ms": dur_ms,
+                "is_error": is_err,
+                "result_bytes": len(res_text.encode("utf-8")),
+                "result_chars": len(res_text),
+                "result_lines": len(res_text.splitlines()),
+                "result_preview_head": res_text[:600],
+                "result_preview_tail": res_text[-600:] if len(res_text) > 600 else "",
+                "details": res_details,
+                "args_preview": json.dumps(args_obj, ensure_ascii=False)[:400] if args_obj is not None else None,
+            }
+            if tname == "codemode":
+                code_str = (
+                    args_obj.get("code", "")
+                    if isinstance(args_obj, dict) and isinstance(args_obj.get("code"), str)
+                    else args_obj
+                    if isinstance(args_obj, str)
+                    else ""
+                )
+                record["uses_store"] = bool(re.search(r"\bstore\s*\(", code_str))
+                record["uses_load"] = bool(re.search(r"\bload\s*\(", code_str))
+                record["uses_nested_fs_tools"] = bool(
+                    re.search(r"\btools\.(read|find|grep|bash|ls)\b", code_str)
+                )
+            tool_records.append(record)
         elif etype == "turn_end":
             msg = evt.get("message") or {}
             usage = msg.get("usage") or {}
@@ -500,6 +720,8 @@ def parse_jsonl_events(events: list[tuple[float, dict[str, Any]]]) -> dict[str, 
         "tool_calls_by_name": tool_calls,
         "tool_errors": tool_errors,
         "tool_errors_by_name": tool_errors_by_name,
+        "nested_tool_calls_by_name": nested_tool_calls,
+        "nested_tool_errors": nested_tool_errors,
         "tool_exec_total_ms": round(sum(tool_durations_ms), 2),
         "tool_records": tool_records,
         "tokens": {
@@ -529,7 +751,10 @@ def run_print_scenario(
     timeout_s: int = 300,
     env_extra: dict[str, str] | None = None,
     extra_args: list[str] | None = None,
+    pi_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if profile == "pi_clean" and TMP_ROOT is not None:
+        apply_pi_agent_settings(TMP_ROOT / "pi-agent", pi_settings)
     cmd = [
         *common_args(profile, mode="json", no_session=True),
         *(extra_args or []),
@@ -1269,27 +1494,26 @@ def run_c1() -> dict[str, Any]:
         "不要逐个在顶层循环调用 `read`，也不要直接用顶层 `bash` 跑 shell/python 脚本来做统计。"
     )
 
-    arms = [
-        ("C1_arm1_pike_default", "pike", base_prompt, []),
-        ("C1_arm2_pike_codemode_unguided", "pike", base_prompt, ["--tools", "+codemode"]),
-        ("C1_arm3_pike_codemode_guided", "pike", base_prompt + guided_suffix, ["--tools", "+codemode"]),
-        ("C1_arm4_pi_clean_default", "pi_clean", base_prompt, []),
-    ]
+    arms = build_codemode_arms("C1", base_prompt, guided_suffix)
 
     arm_results: dict[str, Any] = {}
-    for arm_id, profile, prompt, extra_args in arms:
-        print(f"[C1] Running {arm_id} ({profile})...", flush=True)
+    for arm in arms:
+        print(f"[C1] Running {arm.arm_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
         res = run_print_scenario(
-            scenario_id=arm_id,
-            profile=profile,
-            prompt=prompt,
+            scenario_id=arm.arm_id,
+            profile=arm.profile,
+            prompt=arm.prompt,
             cwd=OPENCODE_REPO,
             timeout_s=300,
-            extra_args=extra_args,
+            extra_args=arm.extra_args,
+            pi_settings=arm.pi_settings,
         )
         ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
         res["accuracy"] = score_c1_answer(ans_text, gt)
-        arm_results[arm_id] = res
+        res["codemode_mode"] = arm.codemode_mode
+        res["guided"] = arm.guided
+        res["metrics"] = summarize_codemode_arm_metrics(res)
+        arm_results[arm.arm_id] = res
         ag = res["agent"]
         tok = ag["tokens"]
         print(
@@ -1434,27 +1658,26 @@ def run_c2() -> dict[str, Any]:
         "不要拆成多轮顶层工具调用。"
     )
 
-    arms = [
-        ("C2_arm1_pike_default", "pike", base_prompt, []),
-        ("C2_arm2_pike_codemode_unguided", "pike", base_prompt, ["--tools", "+codemode"]),
-        ("C2_arm3_pike_codemode_guided", "pike", base_prompt + guided_suffix, ["--tools", "+codemode"]),
-        ("C2_arm4_pi_clean_default", "pi_clean", base_prompt, []),
-    ]
+    arms = build_codemode_arms("C2", base_prompt, guided_suffix)
 
     arm_results: dict[str, Any] = {}
-    for arm_id, profile, prompt, extra_args in arms:
-        print(f"[C2] Running {arm_id} ({profile})...", flush=True)
+    for arm in arms:
+        print(f"[C2] Running {arm.arm_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
         res = run_print_scenario(
-            scenario_id=arm_id,
-            profile=profile,
-            prompt=prompt,
+            scenario_id=arm.arm_id,
+            profile=arm.profile,
+            prompt=arm.prompt,
             cwd=str(fixture_root),
             timeout_s=300,
-            extra_args=extra_args,
+            extra_args=arm.extra_args,
+            pi_settings=arm.pi_settings,
         )
         ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
         res["accuracy"] = score_c2_answer(ans_text, gt)
-        arm_results[arm_id] = res
+        res["codemode_mode"] = arm.codemode_mode
+        res["guided"] = arm.guided
+        res["metrics"] = summarize_codemode_arm_metrics(res)
+        arm_results[arm.arm_id] = res
         ag = res["agent"]
         tok = ag["tokens"]
         print(
@@ -1538,31 +1761,30 @@ def run_c3() -> dict[str, Any]:
         "在沙箱内串联调用 `tools.grep`/`tools.find`、`tools.read`、`tools.edit` 与 `tools.bash` 一次性完成定位、批量编辑与校验。"
     )
 
-    arms = [
-        ("C3_arm1_pike_default", "pike", base_prompt, []),
-        ("C3_arm2_pike_codemode_unguided", "pike", base_prompt, ["--tools", "+codemode"]),
-        ("C3_arm3_pike_codemode_guided", "pike", base_prompt + guided_suffix, ["--tools", "+codemode"]),
-        ("C3_arm4_pi_clean_default", "pi_clean", base_prompt, []),
-    ]
+    arms = build_codemode_arms("C3", base_prompt, guided_suffix)
 
     arm_results: dict[str, Any] = {}
-    for arm_id, profile, prompt, extra_args in arms:
-        arm_repo = FIXTURES_DIR / f"c3_{arm_id}"
+    for arm in arms:
+        arm_repo = FIXTURES_DIR / f"c3_{arm.arm_id}"
         if arm_repo.exists():
             shutil.rmtree(arm_repo)
         generate_fixture_repo(arm_repo)
-        print(f"[C3] Running {arm_id} ({profile})...", flush=True)
+        print(f"[C3] Running {arm.arm_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
         res = run_print_scenario(
-            scenario_id=arm_id,
-            profile=profile,
-            prompt=prompt,
+            scenario_id=arm.arm_id,
+            profile=arm.profile,
+            prompt=arm.prompt,
             cwd=str(arm_repo),
             timeout_s=300,
-            extra_args=extra_args,
+            extra_args=arm.extra_args,
+            pi_settings=arm.pi_settings,
         )
         ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
         res["accuracy"] = score_c3_answer(ans_text, arm_repo)
-        arm_results[arm_id] = res
+        res["codemode_mode"] = arm.codemode_mode
+        res["guided"] = arm.guided
+        res["metrics"] = summarize_codemode_arm_metrics(res)
+        arm_results[arm.arm_id] = res
         ag = res["agent"]
         tok = ag["tokens"]
         print(
@@ -1577,11 +1799,485 @@ def run_c3() -> dict[str, Any]:
     return {"target_packages": C3_TARGET_PACKAGES, "arms": arm_results}
 
 
+# ==============================================================================
+# Scenario C4: Multi-Turn Script Store (store/load) Cross-Turn Reuse (4 Arms)
+# ==============================================================================
+C4_STORE_KEY = "pkg_index"
+C4_MAX_TURN1_ANSWER_CHARS = 300
+
+
+def compute_c4_ground_truth(fixture_root: Path) -> dict[str, Any]:
+    pkg_dirs = sorted(
+        p for p in (fixture_root / "packages").iterdir() if p.is_dir()
+    )
+    per_pkg_lines: list[tuple[int, str]] = []
+    both_sentinel_and_alpha: list[str] = []
+    sentinel_only_count = 0
+    total_lines_all = 0
+
+    for pkg_dir in pkg_dirs:
+        pkg = pkg_dir.name
+        hpp_files = sorted(pkg_dir.rglob("*.hpp"))
+        cpp_files = sorted(pkg_dir.rglob("*.cpp"))
+        has_sentinel = False
+        has_alpha = False
+        lines = 0
+        for f in hpp_files:
+            txt = f.read_text(encoding="utf-8")
+            lines += len(txt.splitlines())
+            if "kHeaderSentinelToken" in txt:
+                has_sentinel = True
+        for f in cpp_files:
+            txt = f.read_text(encoding="utf-8")
+            lines += len(txt.splitlines())
+            if re.search(r"dispatch_handler_[0-9]{2}_alpha\b", txt):
+                has_alpha = True
+        total_lines_all += lines
+        per_pkg_lines.append((lines, pkg))
+        if has_sentinel and has_alpha:
+            both_sentinel_and_alpha.append(pkg)
+        elif has_sentinel:
+            sentinel_only_count += 1
+
+    per_pkg_lines.sort(key=lambda item: (-item[0], item[1]))
+    both_sentinel_and_alpha.sort()
+    return {
+        "total_packages": len(pkg_dirs),
+        "both_sentinel_and_alpha_packages": both_sentinel_and_alpha,
+        "top3_packages_by_lines": [
+            {"package": pkg, "lines": lines} for lines, pkg in per_pkg_lines[:3]
+        ],
+        "total_lines_all_packages": total_lines_all,
+        "sentinel_only_count": sentinel_only_count,
+    }
+
+
+def build_c4_arms() -> list[CodemodeArm]:
+    """Return the 4-arm Pike vs Pi Script Store (store/load) verification matrix."""
+    return [
+        CodemodeArm(
+            arm_id="C4_arm1_pike_codemode_on",
+            profile="pike",
+            prompt="",
+            extra_args=["--tools", "+codemode", "--codemode-mode", "on"],
+            codemode_mode="on",
+            guided=True,
+        ),
+        CodemodeArm(
+            arm_id="C4_arm2_pike_codemode_only",
+            profile="pike",
+            prompt="",
+            extra_args=["--codemode-mode", "only"],
+            codemode_mode="only",
+            guided=True,
+        ),
+        CodemodeArm(
+            arm_id="C4_arm3_pi_codemode_on",
+            profile="pi_clean",
+            prompt="",
+            extra_args=["-e", "builtin:codemode", "--tools", "+codemode"],
+            pi_settings={"codemode": {"mode": "on"}},
+            codemode_mode="on",
+            guided=True,
+        ),
+        CodemodeArm(
+            arm_id="C4_arm4_pi_codemode_only",
+            profile="pi_clean",
+            prompt="",
+            extra_args=["-e", "builtin:codemode", "--tools", "+codemode"],
+            pi_settings={"codemode": {"mode": "only"}},
+            codemode_mode="only",
+            guided=True,
+        ),
+    ]
+
+
+def find_session_jsonl(session_dir: Path) -> Path | None:
+    """Return the newest persisted session .jsonl file created under session_dir."""
+    if not session_dir.is_dir():
+        return None
+    candidates = sorted(
+        (p for p in session_dir.rglob("*.jsonl") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+def session_has_codemode_store_key(session_path: Path | None, key: str) -> bool:
+    """Verify the persisted session JSONL recorded a non-null Script Store entry for key."""
+    if session_path is None or not session_path.is_file():
+        return False
+    try:
+        for line in session_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            # Pike format: {"type": "codemode_store", "writes": {"pkg_index": "<json>"}}
+            if obj.get("type") == "codemode_store":
+                writes = obj.get("writes")
+                if isinstance(writes, dict) and writes.get(key) is not None:
+                    return True
+            # Pi format: {"type": "custom", "customType": "codemode-store", "data": {"set": {"pkg_index": ...}}}
+            if obj.get("type") == "custom" and obj.get("customType") == "codemode-store":
+                data = obj.get("data")
+                if isinstance(data, dict):
+                    set_map = data.get("set")
+                    if isinstance(set_map, dict) and key in set_map and set_map[key] is not None:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def score_c4_run(
+    turn1_agent: dict[str, Any],
+    turn1_text: str,
+    turn2_agent: dict[str, Any],
+    turn2_text: str,
+    gt: dict[str, Any],
+    session_path: Path | None,
+) -> dict[str, Any]:
+    t1_records = turn1_agent.get("tool_records") or []
+    t2_records = turn2_agent.get("tool_records") or []
+    t2_calls = turn2_agent.get("tool_calls_by_name") or {}
+    t2_nested_calls = turn2_agent.get("nested_tool_calls_by_name") or {}
+
+    turn1_used_codemode_store = any(
+        r.get("name") == "codemode" and not r.get("is_error") and bool(r.get("uses_store"))
+        for r in t1_records
+    )
+    t1_stripped = turn1_text.strip()
+    turn1_compact_output = 0 < len(t1_stripped) <= C4_MAX_TURN1_ANSWER_CHARS
+    session_persisted_store = session_has_codemode_store_key(session_path, C4_STORE_KEY)
+
+    t2_direct_fs_tools = any(
+        int(t2_calls.get(name, 0) or 0) > 0 for name in ("read", "find", "grep", "bash", "ls")
+    )
+    t2_nested_fs_tools = any(
+        int(t2_nested_calls.get(name, 0) or 0) > 0 for name in ("read", "find", "grep", "bash", "ls")
+    )
+    t2_codemode_records = [r for r in t2_records if r.get("name") == "codemode"]
+    turn2_loaded_without_rescan = (
+        len(t2_codemode_records) >= 1
+        and any(not r.get("is_error") and bool(r.get("uses_load")) for r in t2_codemode_records)
+        and not t2_direct_fs_tools
+        and not t2_nested_fs_tools
+        and not any(bool(r.get("uses_nested_fs_tools")) for r in t2_codemode_records)
+    )
+
+    parsed = _extract_answer_json(turn2_text)
+    checks: dict[str, Any] = {
+        "parsed_json": parsed is not None,
+        "turn1_used_codemode_store": turn1_used_codemode_store,
+        "turn1_compact_output": turn1_compact_output,
+        "session_persisted_store": session_persisted_store,
+        "turn2_loaded_without_rescan": turn2_loaded_without_rescan,
+        "loaded_from_store_exact": False,
+        "total_packages_exact": False,
+        "both_sentinel_and_alpha_exact": False,
+        "top3_packages_exact": False,
+        "total_lines_all_packages_exact": False,
+        "sentinel_only_count_exact": False,
+    }
+
+    if parsed is not None:
+        checks["loaded_from_store_exact"] = parsed.get("loaded_from_store") is True
+        checks["total_packages_exact"] = parsed.get("total_packages") == gt["total_packages"]
+        both = parsed.get("both_sentinel_and_alpha_packages")
+        if isinstance(both, list):
+            checks["both_sentinel_and_alpha_exact"] = sorted(str(x) for x in both) == gt["both_sentinel_and_alpha_packages"]
+        top3 = parsed.get("top3_packages_by_lines")
+        if isinstance(top3, list) and len(top3) == 3:
+            norm_top3 = [
+                {"package": str(x.get("package", "")), "lines": x.get("lines")}
+                for x in top3
+                if isinstance(x, dict)
+            ]
+            checks["top3_packages_exact"] = norm_top3 == gt["top3_packages_by_lines"]
+        checks["total_lines_all_packages_exact"] = (
+            parsed.get("total_lines_all_packages") == gt["total_lines_all_packages"]
+        )
+        checks["sentinel_only_count_exact"] = (
+            parsed.get("sentinel_only_count") == gt["sentinel_only_count"]
+        )
+
+    score_keys = [
+        "turn1_used_codemode_store",
+        "turn1_compact_output",
+        "session_persisted_store",
+        "turn2_loaded_without_rescan",
+        "loaded_from_store_exact",
+        "total_packages_exact",
+        "both_sentinel_and_alpha_exact",
+        "top3_packages_exact",
+        "total_lines_all_packages_exact",
+        "sentinel_only_count_exact",
+    ]
+    passed = sum(1 for k in score_keys if checks[k])
+    checks["score"] = f"{passed}/{len(score_keys)}"
+    checks["score_pct"] = round(passed / len(score_keys) * 100.0, 1)
+    checks["turn1_answer_chars"] = len(t1_stripped)
+    checks["extracted"] = parsed
+    return checks
+
+
+def run_rpc_multi_turn_scenario(
+    scenario_id: str,
+    profile: str,
+    prompts: list[str],
+    cwd: str,
+    session_dir: Path,
+    timeout_per_turn_s: int = 240,
+    extra_args: list[str] | None = None,
+    pi_settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if profile == "pi_clean" and TMP_ROOT is not None:
+        apply_pi_agent_settings(TMP_ROOT / "pi-agent", pi_settings)
+    if session_dir.exists():
+        shutil.rmtree(session_dir)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        *common_args(profile, mode="rpc", no_session=False, session_dir=str(session_dir)),
+        *(extra_args or []),
+    ]
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = OUT_DIR / f"{scenario_id}.jsonl"
+    err_path = OUT_DIR / f"{scenario_id}.err"
+
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert proc.stdin and proc.stdout and proc.stderr
+    sampler = ProcSampler(proc.pid, interval_s=0.015, record_timeline=True)
+    sampler.start()
+
+    stderr_chunks: list[bytes] = []
+
+    def read_stderr() -> None:
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+
+    err_thread = threading.Thread(target=read_stderr, daemon=True)
+    err_thread.start()
+
+    raw_lines: list[bytes] = []
+    buf = b""
+
+    def read_until(predicate, timeout_s: float) -> tuple[bool, list[tuple[float, dict[str, Any]]]]:
+        nonlocal buf
+        collected: list[tuple[float, dict[str, Any]]] = []
+        deadline = time.perf_counter() + timeout_s
+        while time.perf_counter() < deadline:
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                raw_lines.append(line)
+                now = time.perf_counter() - t0
+                try:
+                    evt = json.loads(line.decode("utf-8", errors="replace"))
+                    collected.append((now, evt))
+                    if predicate(evt):
+                        return True, collected
+                except json.JSONDecodeError:
+                    pass
+            r, _, _ = select.select([proc.stdout], [], [], 0.2)
+            if r:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    return False, collected
+                buf += chunk
+            elif proc.poll() is not None:
+                return False, collected
+        return False, collected
+
+    ok_init = False
+    try:
+        proc.stdin.write((json.dumps({"id": "state-0", "type": "get_state"}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        ok_init, _ = read_until(lambda e: e.get("type") == "response" and e.get("id") == "state-0", 30.0)
+    except OSError:
+        ok_init = False
+    ready_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    turn_results: list[dict[str, Any]] = []
+    all_events: list[tuple[float, dict[str, Any]]] = []
+    timed_out = False
+
+    if ok_init:
+        for idx, prompt in enumerate(prompts, start=1):
+            sampler.phase = f"turn_{idx}"
+            turn_t0 = time.perf_counter()
+            req = {"id": f"prompt-{idx}", "type": "prompt", "message": prompt}
+            try:
+                proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            except OSError:
+                timed_out = True
+                break
+
+            ok_turn, evts = read_until(lambda e: e.get("type") == "agent_settled", timeout_per_turn_s)
+            turn_wall_s = time.perf_counter() - turn_t0
+            all_events.extend(evts)
+            if not ok_turn:
+                timed_out = True
+
+            rel_offset = turn_t0 - t0
+            rel_evts = [(max(0.0, ts - rel_offset), e) for ts, e in evts]
+            parsed = parse_jsonl_events(rel_evts)
+            ans_path = OUT_DIR / f"{scenario_id}_turn{idx}.answer.md"
+            ans_path.write_text(parsed["final_text"], encoding="utf-8")
+            turn_results.append(
+                {
+                    "user_turn": idx,
+                    "completed": ok_turn,
+                    "wall_s": round(turn_wall_s, 2),
+                    "answer_chars": len(parsed["final_text"]),
+                    "answer_path": str(ans_path),
+                    "agent": {k: v for k, v in parsed.items() if k != "final_text"},
+                }
+            )
+            if not ok_turn:
+                break
+
+    try:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+    except Exception:
+        proc.kill()
+        proc.wait()
+
+    wall_s = time.perf_counter() - t0
+    sampler.stop()
+    err_thread.join(timeout=2.0)
+
+    log_path.write_bytes(b"\n".join(raw_lines) + b"\n")
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    err_path.write_text(stderr_text, encoding="utf-8")
+    (OUT_DIR / f"{scenario_id}.timeline.json").write_text(json.dumps(sampler.timeline), encoding="utf-8")
+
+    session_file = find_session_jsonl(session_dir)
+    combined = parse_jsonl_events(all_events)
+    return {
+        "scenario": scenario_id,
+        "profile": profile,
+        "rc": proc.returncode,
+        "ready_ok": ok_init,
+        "ready_ms": ready_ms,
+        "timed_out": timed_out,
+        "wall_s": round(wall_s, 2),
+        "proc": sampler.summary(wall_s),
+        "agent": {k: v for k, v in combined.items() if k != "final_text"},
+        "turns": turn_results,
+        "session_dir": str(session_dir),
+        "session_path": str(session_file) if session_file else None,
+        "stderr_len": len(stderr_text),
+        "log_path": str(log_path),
+    }
+
+
+def run_c4() -> dict[str, Any]:
+    fixture_root = FIXTURES_DIR / "c4_repo"
+    if fixture_root.exists():
+        shutil.rmtree(fixture_root)
+    generate_fixture_repo(fixture_root)
+    gt = compute_c4_ground_truth(fixture_root)
+    print(
+        f"[C4] Ground truth: pkgs={gt['total_packages']}, both={len(gt['both_sentinel_and_alpha_packages'])}, "
+        f"sentinel_only={gt['sentinel_only_count']}, total_lines={gt['total_lines_all_packages']}",
+        flush=True,
+    )
+
+    turn1_prompt = (
+        "第 1 轮任务（索引并持久化到 Script Store）：\n"
+        "请使用 `codemode` 工具编写一段 JavaScript 脚本，只读扫描当前仓库 `packages/` 下的全部 24 个包（排除 `build/` 和 `node_modules/`），"
+        "为每个包计算以下结构化对象：\n"
+        "- `package`: 包名（如 `pkg_00`）\n"
+        "- `total_lines`: 该包下所有 `.hpp` 与 `.cpp` 文件的总行数之和（按换行/行计数）\n"
+        "- `has_sentinel`: 该包 `.hpp` 文件中是否包含 `kHeaderSentinelToken`（布尔值）\n"
+        "- `has_alpha`: 该包 `.cpp` 文件中是否包含匹配 `/dispatch_handler_[0-9]{2}_alpha\\b/` 的文本（布尔值）\n\n"
+        f"在同一个 `codemode` 脚本中，调用 `store(\"{C4_STORE_KEY}\", records)` 将完整的 24 条记录数组持久化到 Script Store，"
+        "脚本仅返回简短确认（例如 `{ stored_count: records.length }`）。\n"
+        "最终回复必须极其精简（少于 200 字符，只回复一行如 `STORED: 24 packages`），绝对不要在助手回复中输出逐包明细或完整数据表。"
+    )
+    turn2_prompt = (
+        "第 2 轮任务（仅从 Script Store 读取并计算派生指标）：\n"
+        f"请调用 `codemode`，使用 `load(\"{C4_STORE_KEY}\")` 取出第 1 轮持久化的 24 包索引数据。\n"
+        "重要约束：本轮**禁止**重新扫描或读取仓库文件（不要调用 `tools.read`、`tools.find`、`tools.grep`、`tools.bash`、`tools.ls` 或任何顶层文件/shell 工具），"
+        "完全基于 `load(\"pkg_index\")` 的返回值计算以下 6 项指标：\n"
+        "1. `loaded_from_store`: 布尔值（确认 `Array.isArray(data) && data.length === 24`）\n"
+        "2. `total_packages`: 总包数（整数）\n"
+        "3. `both_sentinel_and_alpha_packages`: 同时满足 `has_sentinel && has_alpha` 的包名列表（按字典序升序排序）\n"
+        "4. `top3_packages_by_lines`: 按 `total_lines` 降序（行数相同按 `package` 字典序升序）排名前 3 的包，每项为 `{\"package\": \"pkg_XX\", \"lines\": N}`\n"
+        "5. `total_lines_all_packages`: 全部 24 个包的 `total_lines` 之和\n"
+        "6. `sentinel_only_count`: 满足 `has_sentinel && !has_alpha` 的包数量（整数）\n\n"
+        "最终回答请仅输出一个标准 ```json ... ``` 代码块，包含上述 6 个键名。"
+    )
+
+    arms = build_c4_arms()
+    arm_results: dict[str, Any] = {}
+    for arm in arms:
+        session_dir = SESSIONS_DIR / arm.arm_id
+        print(f"[C4] Running {arm.arm_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
+        res = run_rpc_multi_turn_scenario(
+            scenario_id=arm.arm_id,
+            profile=arm.profile,
+            prompts=[turn1_prompt, turn2_prompt],
+            cwd=str(fixture_root),
+            session_dir=session_dir,
+            timeout_per_turn_s=240,
+            extra_args=arm.extra_args,
+            pi_settings=arm.pi_settings,
+        )
+        t1 = res["turns"][0] if len(res["turns"]) >= 1 else {"agent": {}, "answer_path": ""}
+        t2 = res["turns"][1] if len(res["turns"]) >= 2 else {"agent": {}, "answer_path": ""}
+        t1_text = Path(t1["answer_path"]).read_text(encoding="utf-8") if t1.get("answer_path") else ""
+        t2_text = Path(t2["answer_path"]).read_text(encoding="utf-8") if t2.get("answer_path") else ""
+        persisted_path = Path(res["session_path"]) if res.get("session_path") else None
+        res["accuracy"] = score_c4_run(t1["agent"], t1_text, t2["agent"], t2_text, gt, persisted_path)
+        res["codemode_mode"] = arm.codemode_mode
+        res["guided"] = arm.guided
+        res["metrics"] = summarize_codemode_arm_metrics(res)
+        arm_results[arm.arm_id] = res
+        ag = res["agent"]
+        tok = ag["tokens"]
+        print(
+            f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
+            f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
+            f"t1_chars={res['accuracy']['turn1_answer_chars']} "
+            f"persisted={res['accuracy']['session_persisted_store']} "
+            f"no_rescan={res['accuracy']['turn2_loaded_without_rescan']} "
+            f"tok_total={tok['total']} hit={tok['cache_hit_pct']}% "
+            f"pss={res['proc']['self_peak_pss_mb']}MB acc={res['accuracy']['score']}",
+            flush=True,
+        )
+
+    return {"ground_truth": gt, "arms": arm_results}
+
+
 def get_env_info() -> dict[str, Any]:
     pike_ver = subprocess.check_output([PIKE_BIN, "--version"], text=True).strip()
     pike_sha = subprocess.check_output(["git", "-C", PIKE_REPO, "rev-parse", "--short", "HEAD"], text=True).strip()
     pi_ver = subprocess.check_output([PI_BIN, "--version"], text=True).strip()
     opencode_sha = subprocess.check_output(["git", "-C", OPENCODE_REPO, "rev-parse", "--short", "HEAD"], text=True).strip()
+    protocols = (
+        resolve_effective_protocols(TMP_ROOT, PROVIDER, MODEL)
+        if TMP_ROOT is not None
+        else {"pike_protocol": None, "pi_protocol": None}
+    )
     return {
         "pike_bin": PIKE_BIN,
         "pike_version": pike_ver,
@@ -1593,6 +2289,8 @@ def get_env_info() -> dict[str, Any]:
         "provider": PROVIDER,
         "model": MODEL,
         "thinking": THINKING,
+        "protocol_override": PROTOCOL_OVERRIDE,
+        **protocols,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
 
@@ -1602,14 +2300,58 @@ def parse_args(argv=None):
     add_common_args(parser, "tools", work_repo=True)
     parser.add_argument(
         "--only",
-        choices=["all", "l1", "t1", "c1", "c2", "c3", "codemode"],
+        choices=["all", "l1", "t1", "c1", "c2", "c3", "c4", "codemode"],
         default="all",
-        help="t1/c1/c2/c3/codemode require a configured online provider",
+        help="t1/c1/c2/c3/c4/codemode require a configured online provider",
+    )
+    parser.add_argument(
+        "--protocol",
+        default=PROTOCOL_OVERRIDE,
+        help="Override wire protocol in isolated benchmark configs (e.g. openai_responses; or PIKE_BENCH_PROTOCOL)",
     )
     return parser.parse_args(argv)
 
 
-def seed_isolated_provider_configs(orig_home: Path, tmp_root: Path) -> None:
+def resolve_effective_protocols(tmp_root: Path, provider: str, model: str) -> dict[str, str | None]:
+    """Read effective wire protocols from the isolated Pike config.json and Pi models.json."""
+    pike_protocol: str | None = None
+    pike_cfg_path = tmp_root / "pike-agent" / "config.json"
+    if pike_cfg_path.is_file():
+        try:
+            cfg = json.loads(pike_cfg_path.read_text(encoding="utf-8"))
+            prov = (cfg.get("providers") or {}).get(provider)
+            if isinstance(prov, dict) and isinstance(prov.get("protocol"), str):
+                pike_protocol = prov["protocol"]
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    pi_protocol: str | None = None
+    pi_models_path = tmp_root / "pi-agent" / "models.json"
+    if pi_models_path.is_file():
+        try:
+            models_cfg = json.loads(pi_models_path.read_text(encoding="utf-8"))
+            prov = (models_cfg.get("providers") or {}).get(provider)
+            if isinstance(prov, dict):
+                if isinstance(prov.get("api"), str):
+                    pi_protocol = prov["api"]
+                for m in prov.get("models") or []:
+                    if isinstance(m, dict) and m.get("id") == model and isinstance(m.get("api"), str):
+                        pi_protocol = m["api"]
+                        break
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return {"pike_protocol": pike_protocol, "pi_protocol": pi_protocol}
+
+
+def seed_isolated_provider_configs(
+    orig_home: Path,
+    tmp_root: Path,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    protocol_override: str | None = None,
+) -> None:
     """Copy read-only provider/model configs into the isolated tmp_root without touching user home."""
     pike_agent = tmp_root / "pike-agent"
     pi_agent = tmp_root / "pi-agent"
@@ -1627,10 +2369,39 @@ def seed_isolated_provider_configs(orig_home: Path, tmp_root: Path) -> None:
         if src.is_file():
             shutil.copy2(src, dst)
 
+    if protocol_override:
+        prov_name = provider or PROVIDER
+        model_name = model or MODEL
+        pike_proto = _PI_TO_PIKE_PROTOCOL.get(protocol_override, protocol_override)
+        pi_proto = _PIKE_TO_PI_PROTOCOL.get(protocol_override, protocol_override)
+
+        for cfg_path in (pike_agent / "config.json", xdg_pike / "config.json"):
+            if cfg_path.is_file():
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                prov = (cfg.get("providers") or {}).get(prov_name)
+                if isinstance(prov, dict):
+                    prov["protocol"] = pike_proto
+                    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+        for models_path in (pi_agent / "models.json", pike_agent / "models.json"):
+            if models_path.is_file():
+                models_cfg = json.loads(models_path.read_text(encoding="utf-8"))
+                prov = (models_cfg.get("providers") or {}).get(prov_name)
+                if isinstance(prov, dict):
+                    matched_model = False
+                    for m in prov.get("models") or []:
+                        if isinstance(m, dict) and m.get("id") == model_name:
+                            m["api"] = pi_proto
+                            matched_model = True
+                    if not matched_model:
+                        prov["api"] = pi_proto
+                    models_path.write_text(json.dumps(models_cfg, indent=2) + "\n", encoding="utf-8")
+
 
 def main(argv=None) -> None:
-    global TMP_ROOT, FIXTURES_DIR, SESSIONS_DIR
+    global TMP_ROOT, FIXTURES_DIR, SESSIONS_DIR, PROTOCOL_OVERRIDE
     args = parse_args(argv)
+    PROTOCOL_OVERRIDE = args.protocol or None
     apply_common_args(sys.modules[__name__], args, work_repo=True)
     orig_home = Path.home()
     TMP_ROOT = temporary_root(args.tmp_root, "pike-bench-tools-")
@@ -1639,7 +2410,13 @@ def main(argv=None) -> None:
     for name in ("pike-agent", "pi-agent"):
         (TMP_ROOT / name).mkdir(parents=True, exist_ok=True)
     if args.only != "l1":
-        seed_isolated_provider_configs(orig_home, TMP_ROOT)
+        seed_isolated_provider_configs(
+            orig_home,
+            TMP_ROOT,
+            provider=PROVIDER,
+            model=MODEL,
+            protocol_override=PROTOCOL_OVERRIDE,
+        )
     isolate_home(TMP_ROOT)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -1663,6 +2440,13 @@ def main(argv=None) -> None:
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         if args.only in ("all", "c3", "codemode"):
             summary["C3"] = run_c3()
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        if args.only in ("all", "c4", "codemode"):
+            summary["C4"] = run_c4()
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        codemode_scenarios = {k: summary[k] for k in ("C1", "C2", "C3") if k in summary}
+        if codemode_scenarios:
+            summary["codemode_trigger_rates"] = summarize_codemode_trigger_rates(codemode_scenarios)
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[DONE] Saved summary to {summary_path}", flush=True)
     finally:

@@ -306,6 +306,485 @@ class CodemodeBenchUnitTest(unittest.TestCase):
             self.assertEqual(sc3["score"], "4/4")
             self.assertEqual(sc3["score_pct"], 100.0)
 
+    def test_build_codemode_arms_covers_pike_and_pi_parity_matrix(self):
+        try:
+            from bench import bench_tools
+        except ImportError:
+            from scripts.bench import bench_tools
+
+        arms = bench_tools.build_codemode_arms("C1", "BASE_PROMPT", "\nGUIDED")
+        by_id = {arm.arm_id: arm for arm in arms}
+        self.assertEqual(
+            [arm.arm_id for arm in arms],
+            [
+                "C1_arm1_pike_default",
+                "C1_arm2_pike_codemode_unguided",
+                "C1_arm3_pike_codemode_guided",
+                "C1_arm4_pi_clean_default",
+                "C1_arm5_pike_codemode_only",
+                "C1_arm6_pi_codemode_on",
+                "C1_arm7_pi_codemode_only",
+            ],
+        )
+
+        # Pike arms
+        self.assertEqual(by_id["C1_arm1_pike_default"].profile, "pike")
+        self.assertEqual(by_id["C1_arm1_pike_default"].extra_args, [])
+        self.assertIsNone(by_id["C1_arm1_pike_default"].pi_settings)
+        self.assertEqual(by_id["C1_arm1_pike_default"].codemode_mode, "off")
+
+        self.assertEqual(by_id["C1_arm2_pike_codemode_unguided"].profile, "pike")
+        self.assertEqual(
+            by_id["C1_arm2_pike_codemode_unguided"].extra_args,
+            ["--tools", "+codemode", "--codemode-mode", "on"],
+        )
+        self.assertEqual(by_id["C1_arm2_pike_codemode_unguided"].prompt, "BASE_PROMPT")
+        self.assertFalse(by_id["C1_arm2_pike_codemode_unguided"].guided)
+
+        self.assertEqual(by_id["C1_arm3_pike_codemode_guided"].prompt, "BASE_PROMPT\nGUIDED")
+        self.assertTrue(by_id["C1_arm3_pike_codemode_guided"].guided)
+        self.assertEqual(
+            by_id["C1_arm3_pike_codemode_guided"].extra_args,
+            ["--tools", "+codemode", "--codemode-mode", "on"],
+        )
+
+        self.assertEqual(by_id["C1_arm5_pike_codemode_only"].profile, "pike")
+        self.assertEqual(
+            by_id["C1_arm5_pike_codemode_only"].extra_args,
+            ["--codemode-mode", "only"],
+        )
+        self.assertEqual(by_id["C1_arm5_pike_codemode_only"].codemode_mode, "only")
+        self.assertEqual(by_id["C1_arm5_pike_codemode_only"].prompt, "BASE_PROMPT")
+
+        # Pi arms
+        self.assertEqual(by_id["C1_arm4_pi_clean_default"].profile, "pi_clean")
+        self.assertEqual(by_id["C1_arm4_pi_clean_default"].extra_args, [])
+        self.assertIsNone(by_id["C1_arm4_pi_clean_default"].pi_settings)
+
+        self.assertEqual(by_id["C1_arm6_pi_codemode_on"].profile, "pi_clean")
+        self.assertEqual(
+            by_id["C1_arm6_pi_codemode_on"].extra_args,
+            ["-e", "builtin:codemode", "--tools", "+codemode"],
+        )
+        self.assertEqual(by_id["C1_arm6_pi_codemode_on"].pi_settings, {"codemode": {"mode": "on"}})
+        self.assertEqual(by_id["C1_arm6_pi_codemode_on"].codemode_mode, "on")
+        self.assertFalse(by_id["C1_arm6_pi_codemode_on"].guided)
+
+        self.assertEqual(by_id["C1_arm7_pi_codemode_only"].profile, "pi_clean")
+        self.assertEqual(
+            by_id["C1_arm7_pi_codemode_only"].extra_args,
+            ["-e", "builtin:codemode", "--tools", "+codemode"],
+        )
+        self.assertEqual(by_id["C1_arm7_pi_codemode_only"].pi_settings, {"codemode": {"mode": "only"}})
+        self.assertEqual(by_id["C1_arm7_pi_codemode_only"].codemode_mode, "only")
+        self.assertFalse(by_id["C1_arm7_pi_codemode_only"].guided)
+
+    def test_apply_pi_agent_settings_writes_updates_and_clears_cleanly(self):
+        try:
+            from bench import bench_tools
+        except ImportError:
+            from scripts.bench import bench_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp) / "pi-agent"
+            settings_path = agent_dir / "settings.json"
+
+            bench_tools.apply_pi_agent_settings(agent_dir, {"codemode": {"mode": "only"}})
+            self.assertTrue(settings_path.is_file())
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8")), {"codemode": {"mode": "only"}})
+
+            bench_tools.apply_pi_agent_settings(agent_dir, {"codemode": {"mode": "on"}})
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8")), {"codemode": {"mode": "on"}})
+
+            bench_tools.apply_pi_agent_settings(agent_dir, None)
+            self.assertFalse(settings_path.exists())
+
+    def test_seed_isolated_provider_configs_aligns_protocol_without_mutating_home(self):
+        try:
+            from bench import bench_tools
+        except ImportError:
+            from scripts.bench import bench_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home_src"
+            tmp_root = Path(tmp) / "isolated"
+            (fake_home / ".config" / "pike").mkdir(parents=True)
+            (fake_home / ".pi" / "agent").mkdir(parents=True)
+
+            orig_pike_cfg = {
+                "providers": {
+                    "magpie": {
+                        "base_url": "http://127.0.0.1:3425/v1",
+                        "protocol": "openai_chat_completions",
+                    }
+                }
+            }
+            orig_pi_models = {
+                "providers": {
+                    "magpie": {
+                        "api": "openai-completions",
+                        "models": [
+                            {"id": "codex/gpt-6-luna", "api": "openai-completions"},
+                            {"id": "other/model"},
+                        ],
+                    }
+                }
+            }
+            pike_src = fake_home / ".config" / "pike" / "config.json"
+            pi_src = fake_home / ".pi" / "agent" / "models.json"
+            pike_src.write_text(json.dumps(orig_pike_cfg), encoding="utf-8")
+            pi_src.write_text(json.dumps(orig_pi_models), encoding="utf-8")
+
+            bench_tools.seed_isolated_provider_configs(
+                fake_home,
+                tmp_root,
+                provider="magpie",
+                model="codex/gpt-6-luna",
+                protocol_override="openai_responses",
+            )
+
+            # Source home files remain untouched.
+            self.assertEqual(json.loads(pike_src.read_text(encoding="utf-8")), orig_pike_cfg)
+            self.assertEqual(json.loads(pi_src.read_text(encoding="utf-8")), orig_pi_models)
+
+            # Isolated copies are aligned to openai_responses / openai-responses.
+            iso_pike = json.loads((tmp_root / "pike-agent" / "config.json").read_text(encoding="utf-8"))
+            iso_xdg = json.loads((tmp_root / "home" / ".config" / "pike" / "config.json").read_text(encoding="utf-8"))
+            iso_pi = json.loads((tmp_root / "pi-agent" / "models.json").read_text(encoding="utf-8"))
+            self.assertEqual(iso_pike["providers"]["magpie"]["protocol"], "openai_responses")
+            self.assertEqual(iso_xdg["providers"]["magpie"]["protocol"], "openai_responses")
+            self.assertEqual(iso_pi["providers"]["magpie"]["models"][0]["api"], "openai-responses")
+
+            protocols = bench_tools.resolve_effective_protocols(tmp_root, "magpie", "codex/gpt-6-luna")
+            self.assertEqual(
+                protocols,
+                {"pike_protocol": "openai_responses", "pi_protocol": "openai-responses"},
+            )
+
+    def test_summarize_codemode_arm_metrics_and_trigger_rates(self):
+        try:
+            from bench import bench_tools
+        except ImportError:
+            from scripts.bench import bench_tools
+
+        def make_arm_result(
+            *,
+            profile: str,
+            codemode_mode: str,
+            guided: bool,
+            tool_calls: dict[str, int],
+            tool_errors: int = 0,
+            codemode_errors: int = 0,
+            score_pct: float = 100.0,
+            wall_s: float = 5.0,
+            turns: int = 2,
+            peak_pss_mb: float = 12.5,
+        ) -> dict:
+            return {
+                "profile": profile,
+                "codemode_mode": codemode_mode,
+                "guided": guided,
+                "rc": 0,
+                "wall_s": wall_s,
+                "proc": {"self_peak_pss_mb": peak_pss_mb, "self_peak_rss_mb": peak_pss_mb + 2.0},
+                "agent": {
+                    "turns": turns,
+                    "tool_calls_by_name": tool_calls,
+                    "tool_errors": tool_errors,
+                    "tool_errors_by_name": {"codemode": codemode_errors} if codemode_errors else {},
+                    "tokens": {
+                        "input": 1000,
+                        "output": 200,
+                        "cache_read": 4000,
+                        "total": 5200,
+                        "cache_hit_pct": 80.0,
+                        "steady_cache_hit_pct": 90.0,
+                    },
+                },
+                "accuracy": {"score": "5/5", "score_pct": score_pct},
+            }
+
+        pike_on_triggered = make_arm_result(
+            profile="pike", codemode_mode="on", guided=False, tool_calls={"codemode": 1}
+        )
+        m = bench_tools.summarize_codemode_arm_metrics(pike_on_triggered)
+        self.assertTrue(m["codemode_triggered"])
+        self.assertEqual(m["codemode_calls"], 1)
+        self.assertEqual(m["codemode_errors"], 0)
+        self.assertEqual(m["accuracy_pct"], 100.0)
+        self.assertEqual(m["cache_hit_pct"], 80.0)
+        self.assertEqual(m["peak_pss_mb"], 12.5)
+
+        scenarios = {
+            "C1": {
+                "arms": {
+                    "C1_arm2_pike_codemode_unguided": pike_on_triggered,
+                    "C1_arm5_pike_codemode_only": make_arm_result(
+                        profile="pike", codemode_mode="only", guided=False, tool_calls={"codemode": 1}
+                    ),
+                    "C1_arm6_pi_codemode_on": make_arm_result(
+                        profile="pi_clean", codemode_mode="on", guided=False, tool_calls={"bash": 2}
+                    ),
+                    "C1_arm7_pi_codemode_only": make_arm_result(
+                        profile="pi_clean", codemode_mode="only", guided=False, tool_calls={"codemode": 1}
+                    ),
+                }
+            },
+            "C2": {
+                "arms": {
+                    "C2_arm2_pike_codemode_unguided": make_arm_result(
+                        profile="pike", codemode_mode="on", guided=False, tool_calls={"bash": 1}
+                    ),
+                    "C2_arm5_pike_codemode_only": make_arm_result(
+                        profile="pike", codemode_mode="only", guided=False, tool_calls={"codemode": 1}
+                    ),
+                    "C2_arm6_pi_codemode_on": make_arm_result(
+                        profile="pi_clean", codemode_mode="on", guided=False, tool_calls={"codemode": 1}
+                    ),
+                    "C2_arm7_pi_codemode_only": make_arm_result(
+                        profile="pi_clean", codemode_mode="only", guided=False, tool_calls={"codemode": 1}
+                    ),
+                }
+            },
+        }
+        rates = bench_tools.summarize_codemode_trigger_rates(scenarios)
+        self.assertEqual(rates["pike_unguided_on"], {"triggered": 1, "total": 2, "rate_pct": 50.0})
+        self.assertEqual(rates["pike_only"], {"triggered": 2, "total": 2, "rate_pct": 100.0})
+        self.assertEqual(rates["pi_unguided_on"], {"triggered": 1, "total": 2, "rate_pct": 50.0})
+        self.assertEqual(rates["pi_only"], {"triggered": 2, "total": 2, "rate_pct": 100.0})
+
+    def test_c4_script_store_ground_truth_arms_jsonl_and_scoring(self):
+        try:
+            from bench import bench_search, bench_tools
+        except ImportError:
+            from scripts.bench import bench_search, bench_tools
+
+        args = bench_tools.parse_args(["--only", "c4", "--protocol", "openai_responses"])
+        self.assertEqual(args.only, "c4")
+        self.assertEqual(args.protocol, "openai_responses")
+
+        arms = bench_tools.build_c4_arms()
+        self.assertEqual(
+            [a.arm_id for a in arms],
+            [
+                "C4_arm1_pike_codemode_on",
+                "C4_arm2_pike_codemode_only",
+                "C4_arm3_pi_codemode_on",
+                "C4_arm4_pi_codemode_only",
+            ],
+        )
+        self.assertEqual(arms[1].extra_args, ["--codemode-mode", "only"])
+        self.assertEqual(arms[3].extra_args, ["-e", "builtin:codemode", "--tools", "+codemode"])
+        self.assertEqual(arms[3].pi_settings, {"codemode": {"mode": "only"}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            bench_search.generate_fixture_repo(repo)
+            gt = bench_tools.compute_c4_ground_truth(repo)
+            self.assertEqual(gt["total_packages"], 24)
+            self.assertEqual(len(gt["top3_packages_by_lines"]), 3)
+            self.assertGreater(gt["total_lines_all_packages"], 20_000)
+            self.assertGreater(len(gt["both_sentinel_and_alpha_packages"]), 0)
+            self.assertGreater(gt["sentinel_only_count"], 0)
+
+            pike_sess = Path(tmp) / "pike.jsonl"
+            pike_sess.write_text(
+                json.dumps({"type": "session", "id": "s1"}) + "\n"
+                + json.dumps({"type": "codemode_store", "id": "e1", "writes": {"pkg_index": "[1,2,3]"}}) + "\n",
+                encoding="utf-8",
+            )
+            pi_sess = Path(tmp) / "pi.jsonl"
+            pi_sess.write_text(
+                json.dumps({"type": "session", "id": "s2"}) + "\n"
+                + json.dumps({
+                    "type": "custom",
+                    "customType": "codemode-store",
+                    "data": {"set": {"pkg_index": [1, 2, 3]}, "delete": []},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            empty_sess = Path(tmp) / "empty.jsonl"
+            empty_sess.write_text(json.dumps({"type": "session", "id": "s3"}) + "\n", encoding="utf-8")
+
+            self.assertTrue(bench_tools.session_has_codemode_store_key(pike_sess, "pkg_index"))
+            self.assertTrue(bench_tools.session_has_codemode_store_key(pi_sess, "pkg_index"))
+            self.assertFalse(bench_tools.session_has_codemode_store_key(empty_sess, "pkg_index"))
+
+            t1_agent = {
+                "tool_calls_by_name": {"codemode": 1},
+                "tool_records": [
+                    {"name": "codemode", "is_error": False, "uses_store": True, "uses_load": False, "uses_nested_fs_tools": True}
+                ],
+            }
+            t2_agent_ok = {
+                "tool_calls_by_name": {"codemode": 1},
+                "tool_records": [
+                    {"name": "codemode", "is_error": False, "uses_store": False, "uses_load": True, "uses_nested_fs_tools": False}
+                ],
+            }
+            ans_t2 = f"```json\n{json.dumps({'loaded_from_store': True, **gt})}\n```"
+            sc_ok = bench_tools.score_c4_run(t1_agent, "STORED: 24 packages", t2_agent_ok, ans_t2, gt, pike_sess)
+            self.assertEqual(sc_ok["score"], "10/10")
+            self.assertEqual(sc_ok["score_pct"], 100.0)
+
+            # Bloated turn 1 output must fail turn1_compact_output.
+            sc_bloat = bench_tools.score_c4_run(t1_agent, "x" * 400, t2_agent_ok, ans_t2, gt, pike_sess)
+            self.assertFalse(sc_bloat["turn1_compact_output"])
+            self.assertEqual(sc_bloat["score"], "9/10")
+
+            # Turn 2 re-scanning via tools.read must fail turn2_loaded_without_rescan.
+            t2_agent_rescan = {
+                "tool_calls_by_name": {"codemode": 1},
+                "tool_records": [
+                    {"name": "codemode", "is_error": False, "uses_store": False, "uses_load": True, "uses_nested_fs_tools": True}
+                ],
+            }
+            sc_rescan = bench_tools.score_c4_run(t1_agent, "STORED: 24 packages", t2_agent_rescan, ans_t2, gt, pike_sess)
+            self.assertFalse(sc_rescan["turn2_loaded_without_rescan"])
+            self.assertEqual(sc_rescan["score"], "9/10")
+
+    def test_parse_jsonl_events_detects_codemode_store_load_and_nested_fs_calls(self):
+        try:
+            from bench import bench_tools
+        except ImportError:
+            from scripts.bench import bench_tools
+
+        events = [
+            (0.1, {"type": "turn_start"}),
+            (
+                0.2,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc1",
+                    "toolName": "codemode",
+                    "args": {"code": 'const r = await tools.find({ pattern: "*.hpp" }); store("pkg_index", [r]); return 1;'},
+                },
+            ),
+            (
+                0.3,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "tc1",
+                    "toolName": "codemode",
+                    "isError": False,
+                    "result": {"content": [{"type": "text", "text": "1"}]},
+                },
+            ),
+            (
+                0.4,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc2",
+                    "toolName": "codemode",
+                    "args": {"code": 'const idx = load("pkg_index"); return { total: idx.length };'},
+                },
+            ),
+            (
+                0.5,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "tc2",
+                    "toolName": "codemode",
+                    "isError": False,
+                    "result": {"content": [{"type": "text", "text": '{"total":1}'}]},
+                },
+            ),
+        ]
+        parsed = bench_tools.parse_jsonl_events(events)
+        self.assertEqual(len(parsed["tool_records"]), 2)
+        r1, r2 = parsed["tool_records"]
+        self.assertTrue(r1["uses_store"])
+        self.assertFalse(r1["uses_load"])
+        self.assertTrue(r1["uses_nested_fs_tools"])
+        self.assertFalse(r2["uses_store"])
+        self.assertTrue(r2["uses_load"])
+        self.assertFalse(r2["uses_nested_fs_tools"])
+
+    def test_parse_jsonl_events_separates_nested_codemode_tool_events(self):
+        try:
+            from bench import bench_tools
+        except ImportError:
+            from scripts.bench import bench_tools
+
+        events = [
+            (0.1, {"type": "turn_start"}),
+            (
+                0.2,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "cm_1",
+                    "toolName": "codemode",
+                    "args": {"code": 'await tools.bash({ command: "echo hi" });'},
+                },
+            ),
+            (
+                0.25,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "nested_bash_1",
+                    "toolName": "bash",
+                    "args": {"command": "echo hi"},
+                },
+            ),
+            (
+                0.3,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "nested_bash_1",
+                    "toolName": "bash",
+                    "isError": True,
+                    "result": {"content": [{"type": "text", "text": "err"}]},
+                },
+            ),
+            (
+                0.4,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "cm_1",
+                    "toolName": "codemode",
+                    "isError": False,
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                },
+            ),
+        ]
+        parsed = bench_tools.parse_jsonl_events(events)
+        # Top-level counts reflect only top-level model tool calls (matches Pike).
+        self.assertEqual(parsed["tool_calls_by_name"], {"codemode": 1})
+        self.assertEqual(parsed["total_tool_calls"], 1)
+        self.assertEqual(parsed["tool_errors"], 0)
+        # Nested calls emitted by Pi are preserved separately.
+        self.assertEqual(parsed["nested_tool_calls_by_name"], {"bash": 1})
+        self.assertEqual(parsed["nested_tool_errors"], 1)
+
+    def test_common_args_and_find_session_jsonl_support_session_dir(self):
+        try:
+            from bench import bench_tools
+        except ImportError:
+            from scripts.bench import bench_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            orig_tmp_root = bench_tools.TMP_ROOT
+            bench_tools.TMP_ROOT = tmp_path
+            try:
+                sdir = tmp_path / "sessions" / "c4_arm"
+                pike_cmd = bench_tools.common_args("pike", "rpc", no_session=False, session_dir=str(sdir))
+                pi_cmd = bench_tools.common_args("pi_clean", "rpc", no_session=False, session_dir=str(sdir))
+                self.assertIn("--session-dir", pike_cmd)
+                self.assertIn(str(sdir), pike_cmd)
+                self.assertNotIn("--no-session", pike_cmd)
+                self.assertIn("--session-dir", pi_cmd)
+                self.assertIn(str(sdir), pi_cmd)
+                self.assertNotIn("--no-session", pi_cmd)
+
+                nested = sdir / "--cwd--"
+                nested.mkdir(parents=True)
+                sess_file = nested / "2026-12-07_abc.jsonl"
+                sess_file.write_text(json.dumps({"type": "session", "id": "abc"}) + "\n", encoding="utf-8")
+                self.assertEqual(bench_tools.find_session_jsonl(sdir), sess_file)
+            finally:
+                bench_tools.TMP_ROOT = orig_tmp_root
+
 
 if __name__ == "__main__":
     unittest.main()
