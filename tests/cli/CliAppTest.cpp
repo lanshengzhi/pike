@@ -31,7 +31,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
         h->output,
         {"Usage:", "--version", "--provider", "--model", "--api-key", "--print",
          "--mode", "--list-models", "--agent-dir", "--fork", "--approve",
-         "Subcommands:", "provider", "mcp", "session"});
+         "--codemode-mode", "Subcommands:", "provider", "mcp", "session"});
     CheckContainsNone(h->output,
                       {"--export", "--json", "pike exec", "--connect"});
 
@@ -148,7 +148,17 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     CHECK(r->runtime.resources.additional_skill_paths == S{"a", "b"});
     CHECK(r->runtime.tools.tools == S{"read,bash"});
     CHECK(r->runtime.tools.exclude_tools == S{"write"});
+    CHECK_FALSE(r->runtime.tools.codemode_mode.has_value());
     CHECK(r->runtime.tools.no_mcp);
+
+    auto cm_on = Parse({"pike", "-p", "--codemode-mode", "on", "hi"});
+    REQUIRE(cm_on.has_value());
+    CHECK(cm_on->runtime.tools.codemode_mode ==
+          std::optional<std::string>{"on"});
+    auto cm_only = Parse({"pike", "-p", "--codemode-mode=only", "hi"});
+    REQUIRE(cm_only.has_value());
+    CHECK(cm_only->runtime.tools.codemode_mode ==
+          std::optional<std::string>{"only"});
     CHECK(r->runtime.resources.no_context_files);
     CHECK(r->runtime.resources.project_trust_override ==
           std::optional<bool>{true});
@@ -291,6 +301,10 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
              {"pike", "--refresh"},
              {"pike", "--tui-mode", "mini"},
              {"pike", "--tui-mode="},
+             {"pike", "--codemode-mode"},
+             {"pike", "--codemode-mode="},
+             {"pike", "--codemode-mode", "invalid"},
+             {"pike", "--codemode-mode", "ONLY"},
              {"pike", "--thinking", "ultra"},
              {"pike", "--thinking="},
              {"pike", "--fork", "a", "--session", "b"},

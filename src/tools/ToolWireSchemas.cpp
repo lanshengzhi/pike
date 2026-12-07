@@ -323,7 +323,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .name = "bash_stop",
           .kind = ToolKind::kBashStop,
           .read_only = false,
-          .exposure = ToolExposure::kDirect,
+          .exposure = ToolExposure::kModelOnly,
           .default_active = true,
           .requires_background_tasks = true,
           .prompt_snippet = "Stop a running background bash job",

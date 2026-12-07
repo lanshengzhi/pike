@@ -164,15 +164,33 @@ pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
 }
 
 template <typename ImplT>
+bool ShouldDeclareTopLevel(const ImplT& impl, ToolExposure exposure) noexcept {
+  if (exposure == ToolExposure::kHidden) return false;
+  if (!impl.IsCodemodeOnlyActive()) return true;
+  return exposure == ToolExposure::kModelOnly;
+}
+
+template <typename ImplT>
 pike::ai::ToolSchema BuildBuiltinSchema(const ImplT& impl,
                                         const detail::ToolSpec& spec) {
+  std::string description =
+      spec.kind == detail::ToolKind::kCodemode
+          ? impl.BuildCodemodeToolDescription()
+          : impl.DecorateDescriptionForCodemode(spec.name, spec.description);
   return pike::ai::ToolSchema{
       .name = std::string{spec.name},
-      .description = spec.kind == detail::ToolKind::kCodemode
-                         ? impl.BuildCodemodeToolDescription()
-                         : std::string{spec.description},
+      .description = std::move(description),
       .parameters_json = std::string{impl.ParametersSchemaFor(spec)},
   };
+}
+
+template <typename ImplT>
+pike::ai::ToolSchema BuildDynamicSchema(const ImplT& impl,
+                                        const DynamicTool& dyn) {
+  pike::ai::ToolSchema schema = dyn.schema;
+  schema.description = impl.DecorateDescriptionForCodemode(
+      dyn.schema.name, dyn.schema.description);
+  return schema;
 }
 
 template <typename ImplT>
@@ -380,6 +398,14 @@ bool ToolPipeline::Impl::IsActiveTool(std::string_view name) const {
          active_tools.end();
 }
 
+bool ToolPipeline::Impl::IsCodemodeActive() const {
+  return IsActiveTool("codemode");
+}
+
+bool ToolPipeline::Impl::IsCodemodeOnlyActive() const {
+  return config.codemode.mode == CodemodeMode::kOnly && IsCodemodeActive();
+}
+
 void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
   active_tools.clear();
   promoted_tools.clear();
@@ -428,12 +454,16 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
       active_tools.push_back(name);
       existing.insert(name);
-      added.push_back(BuildBuiltinSchema(*this, *spec));
+      if (ShouldDeclareTopLevel(*this, spec->exposure)) {
+        added.push_back(BuildBuiltinSchema(*this, *spec));
+      }
     } else if (const DynamicTool* dyn = FindDynamic(name);
                dyn != nullptr && dyn->exposure != ToolExposure::kHidden) {
       active_tools.push_back(name);
       existing.insert(name);
-      added.push_back(dyn->schema);
+      if (ShouldDeclareTopLevel(*this, dyn->exposure)) {
+        added.push_back(BuildDynamicSchema(*this, *dyn));
+      }
     }
   }
   if (!added.empty() && config.tools_activated_observer) {
@@ -499,6 +529,11 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
   } else {
     result = std::move(base);
   }
+  if (selection.implicit_activate_codemode && !selection.no_builtin_tools &&
+      !IsExcludedByCliTools("codemode", /*enforce_positive_allowlist=*/false) &&
+      std::find(result.begin(), result.end(), "codemode") == result.end()) {
+    result.emplace_back("codemode");
+  }
   std::erase_if(result, [this](const std::string& name) {
     return IsExcludedBySelection(name);
   });
@@ -510,10 +545,12 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
   schemas.reserve(active_tools.size());
   for (const std::string& name : active_tools) {
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
-      schemas.push_back(BuildBuiltinSchema(*this, *spec));
+      if (ShouldDeclareTopLevel(*this, spec->exposure)) {
+        schemas.push_back(BuildBuiltinSchema(*this, *spec));
+      }
     } else if (const DynamicTool* dyn = FindDynamic(name);
-               dyn != nullptr && dyn->exposure != ToolExposure::kHidden) {
-      schemas.push_back(dyn->schema);
+               dyn != nullptr && ShouldDeclareTopLevel(*this, dyn->exposure)) {
+      schemas.push_back(BuildDynamicSchema(*this, *dyn));
     }
   }
   return schemas;

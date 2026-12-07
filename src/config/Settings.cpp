@@ -49,6 +49,7 @@ constexpr std::array<std::string_view, 3> kScrollbar = {"auto", "always",
                                                         "hidden"};
 constexpr std::array<std::string_view, 3> kCacheScope = {"prefix", "session",
                                                          "off"};
+constexpr std::array<std::string_view, 2> kCodemodeMode = {"on", "only"};
 
 bool OneOf(std::string_view v, std::span<const std::string_view> set) noexcept {
   return std::ranges::find(set, v) != set.end();
@@ -120,6 +121,29 @@ pike::Status WheelLines(pike::json::View val, std::string& dst) {
   }
   return pike::Fail(pike::ErrorCode::kInvalidArgument,
                     "expected number or string");
+}
+
+pike::Status CodemodeModeValue(pike::json::View val, std::string& dst) {
+  const auto s = val.AsString();
+  if (!s || !OneOf(*s, kCodemodeMode)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected 'on' or 'only'");
+  }
+  dst = std::string{*s};
+  return pike::Ok();
+}
+
+pike::Status NonNegInt(pike::json::View val, std::size_t& dst) {
+  const auto u = val.AsUint64();
+  if (!u) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected a non-negative integer");
+  }
+  constexpr auto kMaxU =
+      static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+  dst = *u >= kMaxU ? std::numeric_limits<std::size_t>::max()
+                    : static_cast<std::size_t>(*u);
+  return pike::Ok();
 }
 
 pike::Status IdleTimeout(pike::json::View val,
@@ -267,6 +291,17 @@ struct JsonStruct<c::RetrySettings> {
 };
 
 template <>
+struct JsonStruct<c::CodemodeSettings> {
+  static constexpr auto Fields() noexcept {
+    using T = c::CodemodeSettings;
+    return std::tuple{
+        Field("mode", &T::mode, &c::CodemodeModeValue),
+        Field("inline_budget", &T::inline_budget, &c::NonNegInt),
+    };
+  }
+};
+
+template <>
 struct JsonStruct<c::TerminalSettings> {
   static constexpr auto Fields() noexcept {
     using T = c::TerminalSettings;
@@ -359,6 +394,7 @@ struct JsonStruct<c::Settings> {
         Field("providers", &T::providers),
         Field("compaction", &T::compaction),
         Field("retry", &T::retry),
+        Field("codemode", &T::codemode),
         Field("tui", &T::tui),
         Field("skill_dirs", &T::skill_dirs),
         Field("prompt_dirs", &T::prompt_dirs),

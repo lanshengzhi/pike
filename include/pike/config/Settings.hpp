@@ -111,6 +111,14 @@ struct RetrySettings {
   bool operator==(const RetrySettings&) const = default;
 };
 
+struct CodemodeSettings {
+  std::string mode{"on"};  // "on" | "only"
+  std::size_t inline_budget{
+      3000};  // estimated tokens (~4 chars/token); 0 = off
+
+  bool operator==(const CodemodeSettings&) const = default;
+};
+
 struct TerminalSettings {
   bool show_images{true};
   std::uint32_t image_width_cells{60};
@@ -177,6 +185,7 @@ struct Settings {
   std::map<std::string, ProviderEndpointConfig> providers{};
   CompactionSettings compaction{};
   RetrySettings retry{};
+  CodemodeSettings codemode{};
   TuiSettings tui{};
   std::vector<std::string> skill_dirs{};
   std::vector<std::string> prompt_dirs{};

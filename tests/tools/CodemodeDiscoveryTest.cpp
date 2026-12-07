@@ -259,40 +259,114 @@ TEST_CASE(
     CheckAllBoolFieldsTrue(RequireField(p, "bad"), 4U);
   }
 
-  SUBCASE("codemode Tool Schema stays bounded and omits deferred tools") {
-    ToolHarness h{
+  SUBCASE(
+      "codemode Tool Schema respects mode, inline_budget, and omits deferred "
+      "tools") {
+    // Mode = "on": codemode description stays compact (direct tools carry
+    // their own schemas + Codemode: hints) and never lists deferred tools.
+    ToolHarness h_on{
         {.selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
-    auto desc = [&] {
-      const auto s = FindToolSchema(h.pipeline, "codemode");
+    auto desc_of = [](ToolPipeline& pipe) {
+      const auto s = FindToolSchema(pipe, "codemode");
       return s ? s->description : std::string{};
     };
-    const std::string d0 = desc();
+    const std::string d_on0 = desc_of(h_on.pipeline);
+    REQUIRE(!d_on0.empty());
+    CheckContainsAll(d_on0, {"ALL_TOOLS", "searchTools", "describeTool",
+                             "describeNamespace"});
+    CheckContainsNone(d_on0,
+                      {"declare const tools:", "mcp__demo__structured_ok"});
+    {
+      McpConfig cfg;
+      cfg.servers = {MakeFakeStdioMcpServer("demo", "structured",
+                                            ToolExposure::kDeferred)};
+      auto host = StartMcpHostSync(h_on.loop, h_on.pipeline, cfg);
+      REQUIRE(host.has_value());
+      CHECK(desc_of(h_on.pipeline) == d_on0);
+      CheckLacks(desc_of(h_on.pipeline), "mcp__demo__structured_ok");
+      REQUIRE(
+          h_on.Call("tool_search", R"({"query":"structured object"})", "ts_on")
+              .success);
+      CHECK(h_on.HasActive("mcp__demo__structured_ok"));
+      CHECK(desc_of(h_on.pipeline) == d_on0);
+      CheckLacks(desc_of(h_on.pipeline), "mcp__demo__structured_ok");
+      const auto promoted =
+          FindToolSchema(h_on.pipeline, "mcp__demo__structured_ok");
+      REQUIRE(promoted.has_value());
+      CheckHas(promoted->description,
+               "Codemode: `tools.mcp__demo__structured_ok(args)` resolves to");
+      host->Stop();
+    }
+
+    // Mode = "only": direct tools are hidden from top-level schemas and listed
+    // inside codemode's description up to inline_budget; deferred tools stay
+    // omitted from BOTH top-level schemas and codemode's inline list.
+    ToolHarness h_only{
+        {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 3'000U},
+         .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
+    const std::string d0 = desc_of(h_only.pipeline);
     REQUIRE(!d0.empty());
     CheckContainsAll(d0, {"ALL_TOOLS", "searchTools", "describeTool",
-                          "describeNamespace", "read", "bash"});
-    McpConfig cfg;
-    cfg.servers = {
-        MakeFakeStdioMcpServer("demo", "structured", ToolExposure::kDeferred)};
-    auto host = StartMcpHostSync(h.loop, h.pipeline, cfg);
-    REQUIRE(host.has_value());
-    CHECK(desc() == d0);
-    CheckLacks(desc(), "mcp__demo__structured_ok");
-    REQUIRE(h.Call("tool_search", R"({"query":"structured object"})", "ts_1")
-                .success);
-    CHECK(h.HasActive("mcp__demo__structured_ok"));
-    CHECK(desc() == d0);
-    CheckLacks(desc(), "mcp__demo__structured_ok");
-    host->Stop();
+                          "describeNamespace", "read(", "bash("});
+    CHECK_FALSE(FindToolSchema(h_only.pipeline, "read").has_value());
+    CHECK_FALSE(FindToolSchema(h_only.pipeline, "bash").has_value());
+    {
+      McpConfig cfg;
+      cfg.servers = {MakeFakeStdioMcpServer("demo", "structured",
+                                            ToolExposure::kDeferred)};
+      auto host = StartMcpHostSync(h_only.loop, h_only.pipeline, cfg);
+      REQUIRE(host.has_value());
+      CHECK(desc_of(h_only.pipeline) == d0);
+      CheckLacks(desc_of(h_only.pipeline), "mcp__demo__structured_ok");
+      CHECK_FALSE(FindToolSchema(h_only.pipeline, "mcp__demo__structured_ok")
+                      .has_value());
+      // Activating a deferred tool in mode = "only" must NOT leak it as a
+      // top-level schema or add it to codemode's inline list.
+      std::vector<pike::ai::ToolSchema> observer_added;
+      h_only.pipeline.SetToolsActivatedObserver(
+          [&](std::vector<pike::ai::ToolSchema> added) {
+            observer_added.insert(observer_added.end(), added.begin(),
+                                  added.end());
+          });
+      REQUIRE(h_only
+                  .Call("tool_search", R"({"query":"structured object"})",
+                        "ts_only")
+                  .success);
+      CHECK(observer_added.empty());
+      CHECK_FALSE(FindToolSchema(h_only.pipeline, "mcp__demo__structured_ok")
+                      .has_value());
+      CHECK(desc_of(h_only.pipeline) == d0);
+      CheckLacks(desc_of(h_only.pipeline), "mcp__demo__structured_ok");
+      host->Stop();
+    }
 
-    for (int i = 0; i < 40; ++i)
-      h.Register(MakeStaticDynamicTool(
+    for (int i = 0; i < 60; ++i)
+      h_only.Register(MakeStaticDynamicTool(
           "direct_bulk_tool_" + std::to_string(i), "ok", ToolExposure::kDirect,
           true, std::nullopt, "Bulk direct tool " + std::to_string(i),
           R"({"type":"object","properties":{"alpha":{"type":"string","description":"Alpha param"},"beta":{"type":"integer","minimum":1,"maximum":100,"description":"Beta param"}}})"));
-    const std::string db = desc();
-    CHECK(db.size() < 9'000U);
+    const std::string db = desc_of(h_only.pipeline);
+    CHECK(db.size() < 16'000U);
     CheckHas(db, "direct_bulk_tool_0");
-    CheckLacks(db, "direct_bulk_tool_39");
+    CheckLacks(db, "direct_bulk_tool_59");
+    CheckHas(db, "more direct tool(s) omitted");
+
+    // Small custom inline_budget truncates much earlier.
+    ToolHarness h_small{
+        {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 250U},
+         .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
+    const std::string ds = desc_of(h_small.pipeline);
+    CHECK(ds.size() < d0.size());
+    CheckHas(ds, "more direct tool(s) omitted");
+
+    // inline_budget = 0 omits inline tool declarations entirely.
+    ToolHarness h_zero{
+        {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 0U},
+         .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
+    const std::string dz = desc_of(h_zero.pipeline);
+    CheckLacks(dz, "declare const tools:");
+    CheckLacks(dz, "read(");
+    CheckContainsAll(dz, {"ALL_TOOLS", "searchTools", "describeTool"});
   }
 
   SUBCASE("positive --tools allowlist and constraint tags / escaping") {
