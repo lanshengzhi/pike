@@ -254,6 +254,7 @@ struct WorkerCompleteWire {
   std::optional<std::string> error_message{};
   std::optional<std::string> error_stack{};
   bool output_truncated_in_worker{false};
+  bool keep_alive{false};
   std::map<std::string, std::optional<std::string>> store_writes{};
 
   static constexpr auto JsonFields() noexcept {
@@ -267,6 +268,7 @@ struct WorkerCompleteWire {
         Field("error_message", &T::error_message),
         Field("error_stack", &T::error_stack),
         Field("output_truncated_in_worker", &T::output_truncated_in_worker),
+        Field("keep_alive", &T::keep_alive),
         Field("store_writes", &T::store_writes, {.omit_empty = true}),
     };
   }

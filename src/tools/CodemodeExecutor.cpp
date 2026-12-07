@@ -961,6 +961,9 @@ struct CodemodeExecutor::RunSession
       return;
     }
     if (*frame_type == "complete") {
+      if (has_complete) {
+        return;
+      }
       auto parsed = pike::json::FromJson<WorkerCompleteWire>(root);
       if (!parsed.has_value()) {
         FailTransport("codemode worker sent malformed completion frame");
@@ -983,9 +986,10 @@ struct CodemodeExecutor::RunSession
       }
       AbortNestedCalls();
       const bool can_reuse =
-          worker_pipe != nullptr && worker_pipe->alive && !cancelled &&
-          !host_timed_out && !call_limit_exceeded && transport_error.empty() &&
-          !stdin_closed && in_flight_calls == 0U && !framer.HasPendingWrite() &&
+          parsed->keep_alive && worker_pipe != nullptr && worker_pipe->alive &&
+          !cancelled && !host_timed_out && !call_limit_exceeded &&
+          transport_error.empty() && !stdin_closed && in_flight_calls == 0U &&
+          !framer.HasPendingWrite() &&
           (result.stop == ScriptStop::kCompleted ||
            result.stop == ScriptStop::kScriptError);
       if (can_reuse) {

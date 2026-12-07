@@ -1852,4 +1852,19 @@ TEST_CASE("Codemode default limits allow high fan-out and long timeouts") {
   const auto long_det = ToolDetails(long_to);
   CHECK(long_det.GetUint64("effective_timeout_ms") == 900'000U);
   CHECK(long_det.GetBool("timeout_clamped") == false);
+
+  // Early Promise.all rejection while many nested tool results are still
+  // arriving must report kScriptError (never clobbering it with kWorkerFailed /
+  // "invalid start frame" on warm-worker loop reuse), and the next script must
+  // run cleanly.
+  const auto fanout_err = h.Code(
+      "await Promise.all(Array.from({length: 60}, (_, i) => "
+      "tools.read({path: `missing_dir/file_${i}.hpp`})));"
+      "return 'unreachable';");
+  CheckStop(fanout_err, ErrorCode::kToolExecutionFailed, "script_error",
+            {"missing_dir/file_"});
+  CheckLacks(fanout_err.content, "invalid start frame");
+  const auto after_err = h.Code("return 'recovered';");
+  REQUIRE(after_err.success);
+  CheckHas(after_err.content, "recovered");
 }

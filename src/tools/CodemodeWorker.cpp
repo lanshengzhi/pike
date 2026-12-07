@@ -1326,7 +1326,9 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
 WorkerCompleteWire ExecuteScript(
     const HostStartScriptWire& start, pike::PipeFramer& ipc_framer,
     std::deque<std::string>& pending_frames,
-    std::optional<std::vector<std::uint8_t>>& cached_prelude_bc) {
+    std::optional<std::vector<std::uint8_t>>& cached_prelude_bc,
+    bool& clean_for_reuse) {
+  clean_for_reuse = false;
   WorkerCompleteWire reply{};
   WorkerState state{};
   state.ipc_framer = &ipc_framer;
@@ -1410,6 +1412,9 @@ WorkerCompleteWire ExecuteScript(
                         state.memory_limit_bytes, compile_err);
   if (!user_bc.has_value()) {
     SetScriptError(reply, std::move(compile_err));
+    clean_for_reuse = state.pending_host_frames.empty() && !state.cancelled &&
+                      !state.timed_out && !state.call_limit_exceeded;
+    pending_frames = std::move(state.pending_host_frames);
     return reply;
   }
 
@@ -1425,16 +1430,21 @@ WorkerCompleteWire ExecuteScript(
     // Clear pending promise handles before exec_ctx is freed.
     struct Guard {
       WorkerState& st;
-      explicit Guard(WorkerState& state_ref) noexcept : st(state_ref) {}
+      bool& reusable;
+      Guard(WorkerState& state_ref, bool& clean_ref) noexcept
+          : st(state_ref), reusable(clean_ref) {}
       Guard(const Guard&) = delete;
       Guard& operator=(const Guard&) = delete;
       Guard(Guard&&) = delete;
       Guard& operator=(Guard&&) = delete;
       ~Guard() noexcept {
+        reusable = st.pending_calls.empty() && st.pending_discovers.empty() &&
+                   st.pending_host_frames.empty() && !st.cancelled &&
+                   !st.timed_out && !st.call_limit_exceeded;
         st.pending_calls.clear();
         st.pending_discovers.clear();
       }
-    } const pending_guard{state};
+    } const pending_guard{state, clean_for_reuse};
 
     const auto prelude_api =
         InstallPrelude(exec_ctx.get(), prelude_bc, callable_tools_json,
@@ -1559,15 +1569,17 @@ int RunCodemodeWorkerProcess() noexcept {
       return 2;
     }
     handled_any = true;
-    const WorkerCompleteWire result =
-        ExecuteScript(*start, ipc_framer, pending_frames, cached_prelude_bc);
+    bool clean_for_reuse = false;
+    WorkerCompleteWire result = ExecuteScript(
+        *start, ipc_framer, pending_frames, cached_prelude_bc, clean_for_reuse);
+    const ScriptStop stop = ParseScriptStopName(result.script_stop);
+    const bool keep_alive =
+        start->persistent && clean_for_reuse &&
+        (stop == ScriptStop::kCompleted || stop == ScriptStop::kScriptError);
+    result.keep_alive = keep_alive;
     if (!EmitWireFrame(ipc_framer, result)) {
       return 0;
     }
-    const ScriptStop stop = ParseScriptStopName(result.script_stop);
-    const bool keep_alive =
-        start->persistent &&
-        (stop == ScriptStop::kCompleted || stop == ScriptStop::kScriptError);
     if (!keep_alive) {
       return 0;
     }
