@@ -16,18 +16,18 @@
 
 namespace pike::tools::codemode {
 
-inline constexpr std::uint64_t kDefaultTimeoutMs = 120'000U;
-inline constexpr std::uint64_t kMaxTimeoutMs = 600'000U;
+inline constexpr std::uint64_t kDefaultTimeoutMs = 0U;
+inline constexpr std::uint64_t kMaxTimeoutMs = 2'147'483'647U;
 inline constexpr std::uint64_t kDefaultMaxOutputTokens = 12'500U;
 inline constexpr std::uint64_t kDefaultMemoryLimitBytes =
-    std::uint64_t{128} * 1024U * 1024U;
+    std::uint64_t{256} * 1024U * 1024U;
 inline constexpr std::uint64_t kDefaultMaxStackBytes =
     std::uint64_t{512} * 1024U;
 inline constexpr std::uint64_t kDefaultWorkerMaxOutputChars =
     std::uint64_t{16} * 1024U * 1024U;
 inline constexpr std::uint64_t kDefaultWorkerMaxOutputItems = 100'000U;
-inline constexpr std::size_t kDefaultMaxConcurrentNestedCalls = 8U;
-inline constexpr std::size_t kDefaultMaxToolCalls = 200U;
+inline constexpr std::size_t kDefaultMaxConcurrentNestedCalls = 0U;
+inline constexpr std::size_t kDefaultMaxToolCalls = 0U;
 inline constexpr std::uint64_t kNestedBashMaxOutputBytes =
     std::uint64_t{1024} * 1024U;
 inline constexpr std::size_t kMaxIpcFrameBytes =

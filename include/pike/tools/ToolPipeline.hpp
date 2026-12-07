@@ -125,20 +125,19 @@ struct CodemodeConfig {
   std::size_t inline_budget{3'000U};
   // Maximum concurrent in-flight nested tool calls per Script Execution
   // (`read_only` calls run concurrently up to this cap; non-`read_only` calls
-  // serialize on the host). Zero falls back to the default (8).
-  std::size_t max_concurrent_nested_calls{8U};
+  // serialize on the host). Zero disables the concurrency cap.
+  std::size_t max_concurrent_nested_calls{0U};
   // Maximum total nested tool calls allowed per Script Execution before
-  // terminating with `ScriptStop::kCallLimitExceeded`. Zero falls back to the
-  // default (200).
-  std::size_t max_tool_calls{200U};
+  // terminating with `ScriptStop::kCallLimitExceeded`. Zero disables the cap.
+  std::size_t max_tool_calls{0U};
   // Default wall-clock deadline in milliseconds when `timeout_ms` is omitted
-  // (clamped to `max_timeout_ms`). Zero falls back to 120,000 ms.
-  std::uint64_t default_timeout_ms{120'000U};
+  // (clamped to `max_timeout_ms`). Zero disables the default timeout.
+  std::uint64_t default_timeout_ms{0U};
   // Upper clamp for per-call `timeout_ms` in milliseconds. Zero falls back to
-  // 600,000 ms (600s).
-  std::uint64_t max_timeout_ms{600'000U};
-  // QuickJS heap memory cap in bytes per worker. Zero falls back to 128 MiB.
-  std::uint64_t memory_limit_bytes{std::uint64_t{128} * 1024U * 1024U};
+  // 2,147,483,647 ms (INT32_MAX).
+  std::uint64_t max_timeout_ms{2'147'483'647U};
+  // QuickJS heap memory cap in bytes per worker. Zero falls back to 256 MiB.
+  std::uint64_t memory_limit_bytes{std::uint64_t{256} * 1024U * 1024U};
   // QuickJS max C stack size in bytes per worker. Zero falls back to 512 KiB
   // (worker preserves safe headroom under ASan builds).
   std::uint64_t max_stack_bytes{std::uint64_t{512} * 1024U};

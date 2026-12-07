@@ -486,7 +486,7 @@ struct PendingCallPromise {
 
 struct WorkerState {
   pike::PipeFramer* ipc_framer{nullptr};
-  std::chrono::steady_clock::time_point deadline{};
+  std::optional<std::chrono::steady_clock::time_point> deadline{};
   std::uint64_t memory_limit_bytes{kDefaultMemoryLimitBytes};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
@@ -611,7 +611,8 @@ bool ShouldInterrupt(WorkerState& state) {
       state.timed_out) {
     return true;
   }
-  if (std::chrono::steady_clock::now() >= state.deadline) {
+  if (state.deadline.has_value() &&
+      std::chrono::steady_clock::now() >= *state.deadline) {
     state.timed_out = true;
     return true;
   }
@@ -856,7 +857,8 @@ JSValue NativeCallTool(JSContext* ctx, JSValueConst, int argc,
   if (state == nullptr || argc < 2) {
     return JS_ThrowTypeError(ctx, "invalid nested tool call invocation");
   }
-  if (state->tool_calls_started >= state->max_tool_calls) {
+  if (state->max_tool_calls > 0U &&
+      state->tool_calls_started >= state->max_tool_calls) {
     state->call_limit_exceeded = true;
     return ThrowUncatchableError(ctx);
   }
@@ -1328,15 +1330,17 @@ WorkerCompleteWire ExecuteScript(
   WorkerCompleteWire reply{};
   WorkerState state{};
   state.ipc_framer = &ipc_framer;
-  state.deadline = std::chrono::steady_clock::now() +
-                   std::chrono::milliseconds{start.timeout_ms};
+  if (start.timeout_ms > 0U) {
+    state.deadline = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds{start.timeout_ms};
+  }
   state.memory_limit_bytes =
       OrDefault(start.memory_limit_bytes, kDefaultMemoryLimitBytes);
   state.max_output_chars =
       OrDefault(start.max_output_chars, kDefaultWorkerMaxOutputChars);
   state.max_output_items =
       OrDefault(start.max_output_items, kDefaultWorkerMaxOutputItems);
-  state.max_tool_calls = OrDefault(start.max_tool_calls, kDefaultMaxToolCalls);
+  state.max_tool_calls = start.max_tool_calls;
   state.initial_store = start.initial_store;
   state.current_store = start.initial_store;
   for (const auto& [k, v] : state.current_store) {
@@ -1494,7 +1498,8 @@ WorkerCompleteWire ExecuteScript(
       if (state.pending_calls.empty() && state.pending_discovers.empty()) {
         break;
       }
-      if (std::chrono::steady_clock::now() >= state.deadline) {
+      if (state.deadline.has_value() &&
+          std::chrono::steady_clock::now() >= *state.deadline) {
         state.timed_out = true;
         break;
       }

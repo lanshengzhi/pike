@@ -497,9 +497,8 @@ struct CodemodeExecutor::RunSession
         started_at(start_time),
         render_options(std::move(render_opts)),
         host(std::move(call_host)),
-        max_concurrent(OrDefault(host.max_concurrent_nested_calls,
-                                 kDefaultMaxConcurrentNestedCalls)),
-        max_total_calls(OrDefault(host.max_tool_calls, kDefaultMaxToolCalls)),
+        max_concurrent(host.max_concurrent_nested_calls),
+        max_total_calls(host.max_tool_calls),
         on_complete(std::move(cb)) {
     result.effective_timeout_ms = eff_timeout_ms;
     result.requested_timeout_ms = req_timeout_ms;
@@ -750,7 +749,7 @@ struct CodemodeExecutor::RunSession
     if (finished || script_settled || cancelled || call_limit_exceeded) {
       return;
     }
-    if (total_calls_seen >= max_total_calls) {
+    if (max_total_calls > 0U && total_calls_seen >= max_total_calls) {
       call_limit_exceeded = true;
       script_settled = true;
       AbortNestedCalls();
@@ -791,7 +790,8 @@ struct CodemodeExecutor::RunSession
            !cancelled && !call_limit_exceeded) {
       const QueuedCall& next = pending_queue.front();
       if (next.read_only
-              ? (exclusive_in_flight || in_flight_calls >= max_concurrent)
+              ? (exclusive_in_flight ||
+                 (max_concurrent > 0U && in_flight_calls >= max_concurrent))
               : (in_flight_calls > 0U)) {
         break;
       }
@@ -1194,12 +1194,14 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
                                             std::string session_id,
                                             NestedCallHost host,
                                             CompletionCallback on_complete) {
-  const std::uint64_t default_timeout_ms =
-      OrDefault(config_.default_timeout_ms, kDefaultTimeoutMs);
+  const std::uint64_t default_timeout_ms = config_.default_timeout_ms;
   const std::uint64_t max_timeout_ms =
       OrDefault(config_.max_timeout_ms, kMaxTimeoutMs);
+  const std::uint64_t requested_or_default =
+      args.timeout_ms.value_or(default_timeout_ms);
   const std::uint64_t effective_timeout_ms =
-      std::min(args.timeout_ms.value_or(default_timeout_ms), max_timeout_ms);
+      requested_or_default > 0U ? std::min(requested_or_default, max_timeout_ms)
+                                : 0U;
   const bool timeout_clamped =
       args.timeout_ms.has_value() && *args.timeout_ms > max_timeout_ms;
 
@@ -1240,8 +1242,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   };
 
   const auto started_at = pike::EventLoop::Now();
-  const std::uint64_t effective_max_calls =
-      OrDefault(host.max_tool_calls, kDefaultMaxToolCalls);
+  const std::uint64_t effective_max_calls = host.max_tool_calls;
   std::vector<CallableToolEntryWire> callable_tools = host.callable_tools;
   std::map<std::string, std::string> initial_store =
       std::move(host.initial_store);
@@ -1322,13 +1323,15 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
 
   session->worker_pipe = pipe;
   session->op = pipe->op;
-  session->timeout_timer.ScheduleAfter(
-      loop_, std::chrono::milliseconds{effective_timeout_ms},
-      [weak_session = std::weak_ptr<RunSession>{session}]() {
-        if (auto s = weak_session.lock()) {
-          s->OnTimeout();
-        }
-      });
+  if (effective_timeout_ms > 0U) {
+    session->timeout_timer.ScheduleAfter(
+        loop_, std::chrono::milliseconds{effective_timeout_ms},
+        [weak_session = std::weak_ptr<RunSession>{session}]() {
+          if (auto s = weak_session.lock()) {
+            s->OnTimeout();
+          }
+        });
+  }
 
   session->SendWire(
       HostStartScriptWire{

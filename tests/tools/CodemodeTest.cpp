@@ -1803,3 +1803,53 @@ TEST_CASE("Codemode: raw JS input and strict // @options: validation") {
     CHECK(FindWorkerPid() == -1);
   }
 }
+
+TEST_CASE("Codemode default limits allow high fan-out and long timeouts") {
+  const CodemodeConfig defaults{};
+  CHECK(defaults.max_tool_calls == 0U);
+  CHECK(defaults.max_concurrent_nested_calls == 0U);
+  CHECK(defaults.default_timeout_ms == 0U);
+  CHECK(defaults.max_timeout_ms == 2'147'483'647U);
+  CHECK(defaults.memory_limit_bytes == std::uint64_t{256} * 1024U * 1024U);
+
+  ToolHarness h{};
+  std::size_t in_flight = 0U;
+  std::size_t max_in_flight = 0U;
+  std::size_t total_calls = 0U;
+  h.Register(MakeDelayedTool(
+      h.loop, "ro_probe", 5ms, "ok", true, false,
+      [&](const auto&) {
+        ++total_calls;
+        max_in_flight = std::max(max_in_flight, ++in_flight);
+      },
+      [&](const auto&) { --in_flight; }, [&] { --in_flight; }));
+
+  // Unlimited concurrent read-only calls (> 8) and > 200 total nested calls
+  // succeed under default config, with no default timeout armed.
+  const auto res = h.Code(
+      "const wave = await Promise.all(Array.from({length: 12}, () => "
+      "tools.ro_probe({})));"
+      "let count = wave.length;"
+      "for (let b = 0; b < 10; ++b) {"
+      "  const batch = await Promise.all(Array.from({length: 20}, () => "
+      "  tools.ro_probe({})));"
+      "  count += batch.length;"
+      "}"
+      "return { count };");
+  REQUIRE(res.success);
+  CHECK(total_calls == 212U);
+  CHECK(max_in_flight >= 12U);
+  const auto det = ToolDetails(res);
+  CHECK(det.GetUint64("effective_timeout_ms") == 0U);
+  CHECK(det.GetBool("timeout_clamped") == false);
+
+  // Explicit timeout_ms above the old 600s cap is not clamped under the
+  // INT32_MAX upper bound.
+  const auto long_to =
+      h.Code("return 'unclamped';", "cm_long", std::uint64_t{900'000U});
+  REQUIRE(long_to.success);
+  CheckLacks(long_to.content, "timeout clamped");
+  const auto long_det = ToolDetails(long_to);
+  CHECK(long_det.GetUint64("effective_timeout_ms") == 900'000U);
+  CHECK(long_det.GetBool("timeout_clamped") == false);
+}

@@ -204,9 +204,8 @@ struct JsonStruct<pike::tools::detail::CodemodeArgs> {
                    "body (top-level await and return supported)",
                .required = true}),
         Field("timeout_ms", &T::timeout_ms,
-              {.description =
-                   "Optional wall-clock timeout in milliseconds (default: "
-                   "120000, clamped max: 600000)",
+              {.description = "Optional wall-clock timeout in milliseconds "
+                              "(default: none)",
                .minimum = 1}),
         Field("max_output_tokens", &T::max_output_tokens,
               {.description = "Optional estimated output token budget override "
