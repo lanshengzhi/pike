@@ -145,8 +145,16 @@ The session state in which the session is Settled (no active Prompt Run and no q
 _Avoid_: turn-settled, blocked idle
 
 **Plan Mode**:
-A read-only session planning state, orthogonal to **Execution Policy**, that constrains an active **Prompt Run** to inspect context and propose a plan without mutating workspace state.
-_Avoid_: dry-run mode, read-only runtime, planning sandbox
+A read-only session planning state, orthogonal to **Execution Policy**, that constrains an active **Prompt Run** to inspect context and emit a **Proposed Plan** without mutating workspace state.
+_Avoid_: dry-run mode, read-only runtime, planning sandbox, interaction mode
+
+**Task Checklist**:
+An ordered, branch-scoped snapshot of work steps (`pending`, `in_progress`, `completed`) maintained by the model across modes and projected in the **Read Model** to track multi-step progress.
+_Avoid_: plan steps, disk task store, background job list
+
+**Proposed Plan**:
+A structured Markdown plan artifact emitted by the model and projected in the **Read Model** for operator review without mutating workspace state.
+_Avoid_: plan file, scratchpad markdown, task checklist
 
 **Interaction Request**:
 A cancelable mid-run pause initiated by **Headless Core** during an active **Prompt Run**, projected in the **Read Model**, that awaits a structured response from the operator (via an interactive frontend or an **External Host**) before resuming.
