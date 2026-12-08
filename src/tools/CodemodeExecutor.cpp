@@ -197,21 +197,143 @@ void AppendSection(std::string& out, std::string_view section) {
 }
 
 std::string NormalizeErrorBucket(std::string_view err) {
+  constexpr std::size_t kMaxBucketLen = 96U;
   std::string out;
-  out.reserve(std::min<std::size_t>(err.size(), 96U));
-  bool in_single_quote = false;
-  for (std::size_t i = 0U; i < err.size() && out.size() < 96U; ++i) {
+  out.reserve(std::min<std::size_t>(err.size(), kMaxBucketLen));
+  const auto is_space = [](char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+  };
+  const auto ends_with_path_prefix = [](std::string_view prefix) noexcept {
+    return prefix.ends_with("Path not found: ") ||
+           prefix.ends_with("path not found: ");
+  };
+
+  std::size_t i = 0U;
+  while (i < err.size() && out.size() < kMaxBucketLen) {
     const char ch = err[i];
-    if (ch == '\'') {
-      if (!in_single_quote) {
-        out.append("'...'");
+    if (ch == '\'' || ch == '"') {
+      const char quote = ch;
+      out.push_back(quote);
+      out.append("...");
+      out.push_back(quote);
+      ++i;
+      while (i < err.size() && err[i] != quote) {
+        ++i;
       }
-      in_single_quote = !in_single_quote;
+      if (i < err.size()) {
+        ++i;
+      }
       continue;
     }
-    if (!in_single_quote) {
+    if (is_space(ch)) {
       out.push_back(ch);
+      ++i;
+      continue;
     }
+    if (ends_with_path_prefix(out)) {
+      out.append("<path>");
+      while (i < err.size() && err[i] != '\n' && err[i] != '\r') {
+        ++i;
+      }
+      continue;
+    }
+    const std::size_t tok_start = i;
+    while (i < err.size() && !is_space(err[i]) && err[i] != '\'' &&
+           err[i] != '"') {
+      ++i;
+    }
+    std::string_view tok = err.substr(tok_start, i - tok_start);
+    std::string_view trailing;
+    while (!tok.empty() && (tok.back() == ':' || tok.back() == ',' ||
+                            tok.back() == ')' || tok.back() == ';')) {
+      trailing = err.substr(tok_start + tok.size() - 1U, trailing.size() + 1U);
+      tok.remove_suffix(1U);
+    }
+    if (tok.find('/') != std::string_view::npos) {
+      out.append("<path>");
+      out.append(trailing);
+    } else {
+      out.append(err.substr(tok_start, i - tok_start));
+    }
+  }
+  if (out.size() > kMaxBucketLen) {
+    out.resize(kMaxBucketLen);
+  }
+  return out;
+}
+
+void AppendJsonSchemaSummary(pike::json::View v, std::size_t depth,
+                             std::string& out, std::size_t max_chars) {
+  if (out.size() >= max_chars) {
+    return;
+  }
+  if (!v || v.IsNull()) {
+    out.append("null");
+    return;
+  }
+  if (v.IsBool()) {
+    out.append("boolean");
+    return;
+  }
+  if (v.IsNumber()) {
+    out.append("number");
+    return;
+  }
+  if (v.IsString()) {
+    out.append("string");
+    return;
+  }
+  if (v.IsArray()) {
+    const std::size_t n = v.Size();
+    out.append("Array<");
+    out.append(std::to_string(n));
+    out.push_back('>');
+    if (n > 0U && depth < 2U && out.size() < max_chars) {
+      out.append(" of ");
+      AppendJsonSchemaSummary(v.At(0U), depth + 1U, out, max_chars);
+    }
+    return;
+  }
+  if (v.IsObject()) {
+    constexpr std::size_t kMaxSummaryKeys = 8U;
+    out.push_back('{');
+    std::size_t shown = 0U;
+    std::size_t total = 0U;
+    for (auto it = v.ObjectIter(); it.Next();) {
+      ++total;
+      if (shown >= kMaxSummaryKeys || out.size() >= max_chars) {
+        continue;
+      }
+      if (shown > 0U) {
+        out.append(", ");
+      }
+      out.append(it.Key());
+      if (depth < 2U) {
+        out.append(": ");
+        AppendJsonSchemaSummary(it.Value(), depth + 1U, out, max_chars);
+      }
+      ++shown;
+    }
+    if (total > shown) {
+      if (shown > 0U) {
+        out.append(", ");
+      }
+      out.append("+");
+      out.append(std::to_string(total - shown));
+      out.append(" more");
+    }
+    out.push_back('}');
+  }
+}
+
+std::string SummarizeJsonSchema(pike::json::View root) {
+  constexpr std::size_t kMaxSchemaSummaryChars = 320U;
+  std::string out;
+  out.reserve(128U);
+  AppendJsonSchemaSummary(root, 0U, out, kMaxSchemaSummaryChars);
+  if (out.size() > kMaxSchemaSummaryChars) {
+    out.resize(kMaxSchemaSummaryChars - 3U);
+    out.append("...");
   }
   return out;
 }
@@ -236,8 +358,9 @@ std::string FormatExecutedCallsSummary(const ScriptRunResult& result,
   }
   out += ")";
 
-  // Group repeated identical (name, status, error pattern) calls so high
-  // fan-out error bursts stay compact in conversation history.
+  // Group repeated failed/cancelled calls with the same (name, status, error
+  // pattern) so high-fan-out error bursts stay compact in history, while
+  // keeping successful (`ok`) calls ungrouped with their individual timings.
   struct CallGroup {
     std::string name{};
     NestedCallStatus status{NestedCallStatus::kOk};
@@ -249,6 +372,17 @@ std::string FormatExecutedCallsSummary(const ScriptRunResult& result,
   std::vector<CallGroup> groups;
   std::unordered_map<std::string, std::size_t> group_idx;
   for (const NestedCallSummary& call : result.calls) {
+    if (call.status == NestedCallStatus::kOk) {
+      groups.push_back(CallGroup{
+          .name = call.name,
+          .status = call.status,
+          .first_id = call.call_id,
+          .first_ms = call.duration_ms.value_or(0U),
+          .first_error = {},
+          .count = 1U,
+      });
+      continue;
+    }
     std::string key = call.name;
     key.push_back('\x1f');
     key.append(NestedCallStatusName(call.status));
@@ -422,31 +556,39 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
       ok ? result.store_writes
          : std::map<std::string, std::optional<std::string>>{};
   std::string overflow_store_notice;
-  if (ok && shaped.truncated && result.text_items.empty() &&
-      result.console_entries.empty() && result.return_value.has_value() &&
+  if (ok && shaped.truncated && result.return_value.has_value() &&
       !result.return_value->empty() &&
       (result.return_value->front() == '{' ||
        result.return_value->front() == '[') &&
-      result.return_value->size() <= kMaxStoreValueBytes &&
-      pike::json::ParseDoc(*result.return_value).has_value()) {
-    constexpr std::string_view kOverflowKey = "_overflow";
-    std::map<std::string, std::string> projected_store = options.initial_store;
-    for (const auto& [k, v] : committed_store_writes) {
-      if (v.has_value()) {
-        projected_store[k] = *v;
-      } else {
-        projected_store.erase(k);
+      result.return_value->size() <= kMaxStoreValueBytes) {
+    if (auto parsed_overflow = pike::json::ParseDoc(*result.return_value);
+        parsed_overflow.has_value()) {
+      constexpr std::string_view kOverflowKey = "_overflow";
+      std::map<std::string, std::string> projected_store =
+          options.initial_store;
+      for (const auto& [k, v] : committed_store_writes) {
+        if (v.has_value()) {
+          projected_store[k] = *v;
+        } else {
+          projected_store.erase(k);
+        }
       }
-    }
-    projected_store[std::string{kOverflowKey}] = *result.return_value;
-    std::size_t total_store_bytes = 0U;
-    for (const auto& [k, v] : projected_store) {
-      total_store_bytes += k.size() + v.size();
-    }
-    if (total_store_bytes <= kMaxStoreTotalBytes) {
-      committed_store_writes[std::string{kOverflowKey}] = *result.return_value;
-      overflow_store_notice =
-          "[Full JSON return saved to Script Store: load(\"_overflow\")]";
+      projected_store[std::string{kOverflowKey}] = *result.return_value;
+      std::size_t total_store_bytes = 0U;
+      for (const auto& [k, v] : projected_store) {
+        total_store_bytes += k.size() + v.size();
+      }
+      if (total_store_bytes <= kMaxStoreTotalBytes) {
+        committed_store_writes[std::string{kOverflowKey}] =
+            *result.return_value;
+        const std::string schema_summary =
+            SummarizeJsonSchema(parsed_overflow->Root());
+        overflow_store_notice =
+            "[Full JSON return (" +
+            std::to_string(result.return_value->size()) +
+            " bytes) saved to Script Store: load(\"_overflow\") | schema: " +
+            schema_summary + "]";
+      }
     }
   }
   const std::string_view stop_name = ScriptStopName(result.stop);

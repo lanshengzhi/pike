@@ -224,6 +224,56 @@ struct JsonStruct<pike::tools::detail::CodemodeArgs> {
   }
 };
 
+template <>
+struct JsonStruct<pike::tools::detail::ReadManyArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::ReadManyArgs;
+    return std::tuple{
+        Field(
+            "paths", &T::paths,
+            {.description = "Non-empty list of file or directory paths to read",
+             .required = true,
+             .min_items = 1}),
+        Field("limit", &T::limit,
+              {.description =
+                   "Optional maximum number of lines to return per file",
+               .minimum = 0}),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::detail::EditManyFileEntry> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::EditManyFileEntry;
+    return std::tuple{
+        Field("path", &T::path,
+              {.description = "Path to the file to edit (relative or absolute)",
+               .required = true}),
+        Field("edits", &T::edits,
+              {.description = "One or more targeted replacements for this file",
+               .required = true,
+               .min_items = 1}),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::detail::EditManyArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::EditManyArgs;
+    return std::tuple{
+        Field("files", &T::files,
+              {.description = "Non-empty list of per-file edit entries",
+               .required = true,
+               .min_items = 1}),
+        Field("atomic", &T::atomic,
+              {.description = "Abort and roll back all files if any edit fails "
+                              "(default: true)"}),
+    };
+  }
+};
+
 }  // namespace pike::json
 
 namespace pike::tools::detail {
@@ -240,6 +290,9 @@ static_assert(pike::json::IsValidWireStruct<FindParams>());
 static_assert(pike::json::IsValidWireStruct<LsParams>());
 static_assert(pike::json::IsValidWireStruct<ToolSearchArgs>());
 static_assert(pike::json::IsValidWireStruct<CodemodeArgs>());
+static_assert(pike::json::IsValidWireStruct<ReadManyArgs>());
+static_assert(pike::json::IsValidWireStruct<EditManyFileEntry>());
+static_assert(pike::json::IsValidWireStruct<EditManyArgs>());
 
 constexpr bool ExcludeBackgroundField(std::string_view key) noexcept {
   return key != "background";
@@ -647,6 +700,14 @@ std::string_view NestedFindParametersSchema() noexcept {
   return CachedSchema<FindParams>();
 }
 
+std::string_view NestedReadManyParametersSchema() noexcept {
+  return CachedSchema<ReadManyArgs>();
+}
+
+std::string_view NestedEditManyParametersSchema() noexcept {
+  return CachedSchema<EditManyArgs>();
+}
+
 std::string_view CodemodeFreeformLarkGrammar() noexcept {
   static constexpr std::string_view kGrammar =
       "start: options_source | plain_source\n"
@@ -812,6 +873,42 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     }
   }
   return pike::Fail(pike::ErrorCode::kInternal, "unreachable tool kind");
+}
+
+pike::Result<ReadManyArgs> ValidateReadManyArguments(
+    std::string_view arguments) {
+  PIKE_ASSIGN_OR_RETURN(auto args,
+                        ParseArgs<ReadManyArgs>("read_many", arguments));
+  for (std::size_t i = 0U; i < args.paths.size(); ++i) {
+    if (!pike::HasNonWhitespace(args.paths[i])) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "read_many: paths[" + std::to_string(i) +
+                            "] must be a non-empty string");
+    }
+  }
+  return args;
+}
+
+pike::Result<EditManyArgs> ValidateEditManyArguments(
+    std::string_view arguments) {
+  PIKE_ASSIGN_OR_RETURN(auto args,
+                        ParseArgs<EditManyArgs>("edit_many", arguments));
+  for (std::size_t i = 0U; i < args.files.size(); ++i) {
+    if (args.files[i].path.empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit_many: files[" + std::to_string(i) +
+                            "].path must be a non-empty string");
+    }
+    for (std::size_t j = 0U; j < args.files[i].edits.size(); ++j) {
+      if (args.files[i].edits[j].old_text.empty()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit_many: files[" + std::to_string(i) + "].edits[" +
+                              std::to_string(j) +
+                              "].old_text must be a non-empty string");
+      }
+    }
+  }
+  return args;
 }
 
 pike::Status ValidateJsonObject(std::string_view raw_json, pike::ErrorCode code,

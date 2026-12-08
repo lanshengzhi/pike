@@ -2,17 +2,20 @@
 
 #include "pike/support/UniqueFd.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace pike {
 namespace {
@@ -284,6 +287,59 @@ Result<std::string> ReadSecureRegularFile(const std::string& path,
   }
   (void)fd.Close();
   return content;
+}
+
+WorkspaceSnapshot InspectWorkspaceSnapshot(std::string_view cwd,
+                                           std::size_t max_entries) {
+  WorkspaceSnapshot snap{};
+  if (cwd.empty()) {
+    return snap;
+  }
+  const std::string root{cwd};
+
+  std::string cur = root;
+  for (int depth = 0; depth < 32 && !cur.empty(); ++depth) {
+    struct stat st{};
+    const std::string git_path = cur == "/" ? "/.git" : (cur + "/.git");
+    if (::stat(git_path.c_str(), &st) == 0) {
+      snap.is_git_repo = true;
+      break;
+    }
+    if (cur == "/") break;
+    const std::size_t slash = cur.rfind('/');
+    if (slash == std::string::npos) break;
+    cur = slash == 0U ? std::string{"/"} : cur.substr(0, slash);
+  }
+
+  DIR* dir = ::opendir(root.c_str());
+  if (dir == nullptr) {
+    return snap;
+  }
+  snap.readable = true;
+  std::vector<std::string> entries;
+  while (struct dirent* ent = ::readdir(dir)) {
+    const std::string_view name{ent->d_name};
+    if (name == "." || name == "..") continue;
+    bool is_dir = (ent->d_type == DT_DIR);
+    if (ent->d_type == DT_UNKNOWN) {
+      struct stat st{};
+      const std::string full = root == "/" ? ("/" + std::string{name})
+                                           : (root + "/" + std::string{name});
+      if (::stat(full.c_str(), &st) == 0) {
+        is_dir = S_ISDIR(st.st_mode);
+      }
+    }
+    entries.push_back(is_dir ? (std::string{name} + "/") : std::string{name});
+  }
+  ::closedir(dir);
+
+  std::sort(entries.begin(), entries.end());
+  if (entries.size() > max_entries) {
+    snap.entries_truncated = true;
+    entries.resize(max_entries);
+  }
+  snap.top_entries = std::move(entries);
+  return snap;
 }
 
 }  // namespace pike

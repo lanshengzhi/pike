@@ -2,9 +2,11 @@
 
 #include "pike/support/Result.hpp"
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <vector>
 
 namespace pike {
 
@@ -53,5 +55,18 @@ struct AtomicWriteOptions {
 // not exist.
 [[nodiscard]] Result<std::string> ReadSecureRegularFile(
     const std::string& path, std::string_view label = "file");
+
+struct WorkspaceSnapshot {
+  bool readable{false};
+  bool is_git_repo{false};
+  std::vector<std::string> top_entries{};
+  bool entries_truncated{false};
+};
+
+// Inspects `cwd` for a git repository (walking up to 32 ancestors for `.git`)
+// and returns sorted top-level directory entries (with trailing `/` on
+// subdirectories), capped at `max_entries`.
+[[nodiscard]] WorkspaceSnapshot InspectWorkspaceSnapshot(
+    std::string_view cwd, std::size_t max_entries);
 
 }  // namespace pike

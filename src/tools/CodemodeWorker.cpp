@@ -85,30 +85,61 @@ constexpr std::string_view kPreludeSource = R"JS(
     try { return StringCtor(value); } catch (_err) { return "[Unprintable]"; }
   }
 
-  function formatCompactMultiline(value, depth) {
-    if (ArrayCtor.isArray(value)) {
-      if (value.length === 0) return "[]";
+  function unwrapToJson(value) {
+    if (value !== null && typeof value === "object" && typeof value.toJSON === "function") {
+      try { return value.toJSON(); } catch (_err) {}
+    }
+    return value;
+  }
+
+  function formatCompactMultiline(value, depth, seen) {
+    value = unwrapToJson(value);
+    if (value === null || typeof value !== "object") {
+      return safeStringify(value, 0);
+    }
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    try {
+      if (ArrayCtor.isArray(value)) {
+        if (value.length === 0) return "[]";
+        const rows = [];
+        for (let i = 0; i < value.length; ++i) {
+          const unwrapped = unwrapToJson(value[i]);
+          if (unwrapped === undefined || typeof unwrapped === "function" || typeof unwrapped === "symbol") {
+            rows.push("null");
+            continue;
+          }
+          let s = safeStringify(unwrapped, 0);
+          if (s === undefined) s = "null";
+          if (s.length > 1200 && depth < 4 && unwrapped !== null && typeof unwrapped === "object") {
+            s = formatCompactMultiline(unwrapped, depth + 1, seen);
+          }
+          rows.push(s);
+        }
+        return "[\n" + rows.join(",\n") + "\n]";
+      }
+      const keys = Object.keys(value);
+      if (keys.length === 0) return "{}";
       const rows = [];
-      for (let i = 0; i < value.length; ++i) {
-        const s = safeStringify(value[i], 0);
-        rows.push(s === undefined ? "null" : s);
+      for (let i = 0; i < keys.length; ++i) {
+        const k = keys[i], v = value[k];
+        if (v === undefined) continue;
+        const unwrapped = unwrapToJson(v);
+        if (unwrapped === undefined || typeof unwrapped === "function" || typeof unwrapped === "symbol") {
+          continue;
+        }
+        let sv = safeStringify(unwrapped, 0);
+        if (sv === undefined) continue;
+        if (sv.length > 1200 && depth < 4 && unwrapped !== null && typeof unwrapped === "object") {
+          sv = formatCompactMultiline(unwrapped, depth + 1, seen);
+        }
+        rows.push(stringify(k) + ":" + sv);
       }
-      return "[\n" + rows.join(",\n") + "\n]";
+      if (rows.length === 0) return "{}";
+      return "{\n" + rows.join(",\n") + "\n}";
+    } finally {
+      seen.delete(value);
     }
-    const keys = Object.keys(value);
-    if (keys.length === 0) return "{}";
-    const rows = [];
-    for (let i = 0; i < keys.length; ++i) {
-      const k = keys[i], v = value[k];
-      if (v === undefined) continue;
-      let sv = safeStringify(v, 0);
-      if (sv === undefined) continue;
-      if (sv.length > 1200 && depth < 2 && v !== null && typeof v === "object") {
-        sv = formatCompactMultiline(v, depth + 1);
-      }
-      rows.push(stringify(k) + ":" + sv);
-    }
-    return "{\n" + rows.join(",\n") + "\n}";
   }
 
   function formatValue(value, pretty) {
@@ -121,7 +152,7 @@ constexpr std::string_view kPreludeSource = R"JS(
     if (!pretty) return safeStringify(value, 0);
     const compact = safeStringify(value, 0);
     if (compact.length <= 2048) return safeStringify(value, 2);
-    return formatCompactMultiline(value, 0);
+    return formatCompactMultiline(value, 0, new SetCtor());
   }
 
   const consoleObj = {};
@@ -1154,22 +1185,29 @@ std::string FilterStackTrace(std::string_view raw) {
 }
 
 ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
-                                         std::uint64_t memory_limit_bytes) {
+                                         WorkerAllocState& alloc_state) {
   ExtractedException out{};
-  JSRuntime* rt = JS_GetRuntime(ctx);
   const bool is_null_exc = JS_IsNull(exc);
   const bool is_uncatchable = JS_IsUncatchableError(exc);
+  const bool oom_triggered = alloc_state.oom_triggered;
+  const bool near_memory_limit =
+      oom_triggered ||
+      (alloc_state.limit_bytes > 0U &&
+       alloc_state.used_bytes * 10U >= alloc_state.limit_bytes * 7U);
 
-  bool near_memory_limit = false;
-  if (rt != nullptr && memory_limit_bytes > 0U) {
-    JSMemoryUsage usage{};
-    JS_ComputeMemoryUsage(rt, &usage);
-    const auto used = usage.malloc_size > 0
-                          ? static_cast<std::uint64_t>(usage.malloc_size)
-                          : 0U;
-    near_memory_limit = (used * 10U >= memory_limit_bytes * 7U);
-    JS_SetMemoryLimit(rt, 0U);
-  }
+  struct SuspendLimitGuard {
+    WorkerAllocState& st;
+    std::size_t saved_limit{0};
+    explicit SuspendLimitGuard(WorkerAllocState& s) noexcept
+        : st(s), saved_limit(s.limit_bytes) {
+      st.limit_bytes = 0U;
+    }
+    SuspendLimitGuard(const SuspendLimitGuard&) = delete;
+    SuspendLimitGuard& operator=(const SuspendLimitGuard&) = delete;
+    SuspendLimitGuard(SuspendLimitGuard&&) = delete;
+    SuspendLimitGuard& operator=(SuspendLimitGuard&&) = delete;
+    ~SuspendLimitGuard() noexcept { st.limit_bytes = saved_limit; }
+  } const suspend_limit{alloc_state};
 
   {
     const JsCString msg{ctx, exc};
@@ -1201,12 +1239,12 @@ ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
     }
   }
 
-  if (rt != nullptr && memory_limit_bytes > 0U) {
-    JS_SetMemoryLimit(rt, static_cast<std::size_t>(memory_limit_bytes));
-  }
-  if (is_null_exc && near_memory_limit) {
+  if (oom_triggered || (is_null_exc && near_memory_limit)) {
     out.is_oom = true;
-    out.message = "InternalError: out of memory";
+    if (out.message.empty() || out.message == "null" ||
+        out.message == "Uncaught JavaScript exception") {
+      out.message = "InternalError: out of memory";
+    }
   } else if (LooksLikeOom(out.message) &&
              (is_uncatchable ||
               out.message.find("InternalError") != std::string::npos ||
@@ -1217,23 +1255,29 @@ ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
 }
 
 ExtractedException ExtractCurrentException(JSContext* ctx,
-                                           std::uint64_t memory_limit_bytes) {
+                                           WorkerAllocState& alloc_state) {
   const JsVal exc{ctx, JS_GetException(ctx)};
-  return ExtractFatalException(ctx, exc.Get(), memory_limit_bytes);
+  return ExtractFatalException(ctx, exc.Get(), alloc_state);
 }
 
 std::optional<std::vector<std::uint8_t>> CompileToBytecode(
     JSRuntime* rt, std::string_view source, const char* filename,
-    std::uint64_t memory_limit_bytes, ExtractedException& err) {
+    WorkerAllocState& alloc_state, ExtractedException& err) {
   UniqueJsContext compile_ctx{JS_NewContextRaw(rt)};
   if (!compile_ctx) {
-    err.message = "failed to allocate QuickJS compiler context";
+    err.is_oom = alloc_state.oom_triggered;
+    err.message = alloc_state.oom_triggered
+                      ? "InternalError: out of memory"
+                      : "failed to allocate QuickJS compiler context";
     return std::nullopt;
   }
   if (JS_AddIntrinsicBaseObjects(compile_ctx.get()) < 0 ||
       JS_AddIntrinsicEval(compile_ctx.get()) < 0 ||
       JS_AddIntrinsicBigInt(compile_ctx.get()) < 0) {
-    err.message = "failed to initialize QuickJS compiler context";
+    err.is_oom = alloc_state.oom_triggered;
+    err.message = alloc_state.oom_triggered
+                      ? "InternalError: out of memory"
+                      : "failed to initialize QuickJS compiler context";
     return std::nullopt;
   }
   JS_AddIntrinsicRegExpCompiler(compile_ctx.get());
@@ -1243,14 +1287,14 @@ std::optional<std::vector<std::uint8_t>> CompileToBytecode(
       JS_Eval(compile_ctx.get(), source.data(), source.size(), filename,
               JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY)};
   if (JS_IsException(compiled.Get())) {
-    err = ExtractCurrentException(compile_ctx.get(), memory_limit_bytes);
+    err = ExtractCurrentException(compile_ctx.get(), alloc_state);
     return std::nullopt;
   }
   std::size_t bc_len = 0U;
   std::uint8_t* raw_bc = JS_WriteObject(compile_ctx.get(), &bc_len,
                                         compiled.Get(), JS_WRITE_OBJ_BYTECODE);
   if (raw_bc == nullptr) {
-    err = ExtractCurrentException(compile_ctx.get(), memory_limit_bytes);
+    err = ExtractCurrentException(compile_ctx.get(), alloc_state);
     return std::nullopt;
   }
   std::vector<std::uint8_t> bytes(raw_bc, raw_bc + bc_len);
@@ -1330,7 +1374,7 @@ bool ApplyInterruptStop(WorkerCompleteWire& reply, const WorkerState& state,
 
 std::optional<JsVal> LoadBytecodeFunction(JSContext* ctx,
                                           const std::vector<std::uint8_t>& bc,
-                                          std::uint64_t memory_limit_bytes,
+                                          WorkerAllocState& alloc_state,
                                           std::string_view load_prefix,
                                           bool eval_is_script_err,
                                           WorkerCompleteWire& reply) {
@@ -1338,12 +1382,12 @@ std::optional<JsVal> LoadBytecodeFunction(JSContext* ctx,
             JS_ReadObject(ctx, bc.data(), bc.size(), JS_READ_OBJ_BYTECODE)};
   if (JS_IsException(obj.Get())) {
     SetWorkerOrOomError(reply, load_prefix,
-                        ExtractCurrentException(ctx, memory_limit_bytes));
+                        ExtractCurrentException(ctx, alloc_state));
     return std::nullopt;
   }
   JsVal fn{ctx, JS_EvalFunction(ctx, obj.Release())};
   if (JS_IsException(fn.Get())) {
-    auto ex = ExtractCurrentException(ctx, memory_limit_bytes);
+    auto ex = ExtractCurrentException(ctx, alloc_state);
     if (eval_is_script_err) {
       SetScriptError(reply, std::move(ex));
     } else {
@@ -1359,10 +1403,10 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
                                     const std::vector<std::uint8_t>& prelude_bc,
                                     std::string_view callable_tools_json,
                                     std::string_view workspace_env_json,
-                                    std::uint64_t memory_limit_bytes,
+                                    WorkerAllocState& alloc_state,
                                     WorkerCompleteWire& err_reply) {
   auto prelude_fn = LoadBytecodeFunction(
-      ctx, prelude_bc, memory_limit_bytes, "failed to load codemode prelude: ",
+      ctx, prelude_bc, alloc_state, "failed to load codemode prelude: ",
       /*eval_is_script_err=*/false, err_reply);
   if (!prelude_fn.has_value()) return std::nullopt;
   const std::array<JsVal, 10> owned_args{
@@ -1387,7 +1431,7 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
                                  static_cast<int>(argv.size()), argv.data())};
   if (JS_IsException(prelude_api.Get())) {
     SetWorkerOrOomError(err_reply, "failed to initialize codemode prelude: ",
-                        ExtractCurrentException(ctx, memory_limit_bytes));
+                        ExtractCurrentException(ctx, alloc_state));
     return std::nullopt;
   }
   return prelude_api;
@@ -1407,7 +1451,7 @@ std::optional<ExtractedException> DrainMicrotasks(JSRuntime* rt,
     const int rc = JS_ExecutePendingJob(rt, &job_ctx);
     if (rc < 0) {
       if (job_ctx != nullptr) {
-        return ExtractCurrentException(job_ctx, state.memory_limit_bytes);
+        return ExtractCurrentException(job_ctx, state.alloc_state);
       }
       break;
     }
@@ -1443,8 +1487,12 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
       const JsVal formatted{
           ctx, JS_Call(ctx, format_return_fn, JS_UNDEFINED, 1, &arg)};
       if (JS_IsException(formatted.Get())) {
-        SetScriptError(reply,
-                       ExtractCurrentException(ctx, state.memory_limit_bytes));
+        SetScriptError(reply, ExtractCurrentException(ctx, state.alloc_state));
+        return;
+      }
+      if (state.alloc_state.oom_triggered) {
+        SetReplyError(reply, ScriptStop::kMemoryLimit,
+                      "InternalError: out of memory");
         return;
       }
       if (JS_IsString(formatted.Get())) {
@@ -1464,15 +1512,8 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
   if (pstate == JS_PROMISE_REJECTED) {
     const JsVal reason{ctx, JS_PromiseResult(ctx, root_promise)};
     JS_PromiseMarkAsHandled(ctx, root_promise);
-    auto ex =
-        ExtractFatalException(ctx, reason.Get(), state.memory_limit_bytes);
-    if (state.alloc_state.oom_triggered) {
-      ex.is_oom = true;
-      if (ex.message.empty()) {
-        ex.message = "InternalError: out of memory";
-      }
-    }
-    SetScriptError(reply, std::move(ex));
+    SetScriptError(reply,
+                   ExtractFatalException(ctx, reason.Get(), state.alloc_state));
     return;
   }
   if (state.alloc_state.oom_triggered) {
@@ -1561,7 +1602,7 @@ WorkerCompleteWire ExecuteScript(
   if (!cached_prelude_bc.has_value()) {
     auto compiled =
         CompileToBytecode(rt.get(), kPreludeSource, kPreludeFilename,
-                          state.memory_limit_bytes, compile_err);
+                          state.alloc_state, compile_err);
     if (!compiled.has_value()) {
       SetWorkerOrOomError(reply, "failed to compile codemode prelude: ",
                           std::move(compile_err));
@@ -1578,13 +1619,13 @@ WorkerCompleteWire ExecuteScript(
   wrapped_code.append("\n})");
 
   compile_err = {};
-  const auto user_bc =
-      CompileToBytecode(rt.get(), wrapped_code, kScriptFilename,
-                        state.memory_limit_bytes, compile_err);
+  const auto user_bc = CompileToBytecode(
+      rt.get(), wrapped_code, kScriptFilename, state.alloc_state, compile_err);
   if (!user_bc.has_value()) {
     SetScriptError(reply, std::move(compile_err));
     clean_for_reuse = state.pending_host_frames.empty() && !state.cancelled &&
-                      !state.timed_out && !state.call_limit_exceeded;
+                      !state.timed_out && !state.call_limit_exceeded &&
+                      !state.alloc_state.oom_triggered;
     pending_frames = std::move(state.pending_host_frames);
     return reply;
   }
@@ -1611,7 +1652,8 @@ WorkerCompleteWire ExecuteScript(
       ~Guard() noexcept {
         reusable = st.pending_calls.empty() && st.pending_discovers.empty() &&
                    st.pending_host_frames.empty() && !st.cancelled &&
-                   !st.timed_out && !st.call_limit_exceeded;
+                   !st.timed_out && !st.call_limit_exceeded &&
+                   !st.alloc_state.oom_triggered;
         st.pending_calls.clear();
         st.pending_discovers.clear();
       }
@@ -1619,7 +1661,7 @@ WorkerCompleteWire ExecuteScript(
 
     const auto prelude_api =
         InstallPrelude(exec_ctx.get(), prelude_bc, callable_tools_json,
-                       workspace_env_json, state.memory_limit_bytes, reply);
+                       workspace_env_json, state.alloc_state, reply);
     if (!prelude_api.has_value()) {
       return reply;
     }
@@ -1628,7 +1670,7 @@ WorkerCompleteWire ExecuteScript(
         JS_GetPropertyStr(exec_ctx.get(), prelude_api->Get(), "formatReturn")};
 
     const auto user_fn = LoadBytecodeFunction(
-        exec_ctx.get(), *user_bc, state.memory_limit_bytes,
+        exec_ctx.get(), *user_bc, state.alloc_state,
         "failed to load script bytecode: ", /*eval_is_script_err=*/true, reply);
     if (!user_fn.has_value()) {
       reply.exited_early = state.exited_early;
@@ -1642,10 +1684,17 @@ WorkerCompleteWire ExecuteScript(
       reply.exited_early = state.exited_early;
       reply.output_truncated_in_worker = state.output_truncated;
       if (!ApplyInterruptStop(reply, state, start.timeout_ms)) {
-        SetScriptError(reply, ExtractCurrentException(
-                                  exec_ctx.get(), state.memory_limit_bytes));
+        SetScriptError(
+            reply, ExtractCurrentException(exec_ctx.get(), state.alloc_state));
       }
       PopulateStoreWritesOnCompleted(state, reply);
+      return reply;
+    }
+    if (state.alloc_state.oom_triggered) {
+      reply.exited_early = state.exited_early;
+      reply.output_truncated_in_worker = state.output_truncated;
+      SetReplyError(reply, ScriptStop::kMemoryLimit,
+                    "InternalError: out of memory");
       return reply;
     }
 

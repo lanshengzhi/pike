@@ -120,6 +120,8 @@ using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
 [[nodiscard]] std::string_view NestedReadParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedGrepParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedFindParametersSchema() noexcept;
+[[nodiscard]] std::string_view NestedReadManyParametersSchema() noexcept;
+[[nodiscard]] std::string_view NestedEditManyParametersSchema() noexcept;
 [[nodiscard]] std::string_view CodemodeFreeformLarkGrammar() noexcept;
 [[nodiscard]] bool IsCoreBuiltinToolName(
     std::string_view name, bool background_tasks_enabled = false) noexcept;
@@ -197,6 +199,11 @@ struct EditManyArgs {
   std::vector<EditManyFileEntry> files{};
   bool atomic{true};
 };
+
+[[nodiscard]] pike::Result<ReadManyArgs> ValidateReadManyArguments(
+    std::string_view arguments);
+[[nodiscard]] pike::Result<EditManyArgs> ValidateEditManyArguments(
+    std::string_view arguments);
 
 [[nodiscard]] ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
                                           const ReadManyArgs& args,

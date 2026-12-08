@@ -7,6 +7,7 @@
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -36,6 +37,28 @@ namespace detail {
       nl == std::string_view::npos ? text : text.substr(0, nl);
   if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
   return std::string{line};
+}
+
+[[nodiscard]] inline ToolOutcome CancelledOutcome(const ToolCallRequest& req) {
+  return FailOutcome(
+      req, pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
+}
+
+[[nodiscard]] inline ToolOutcome UnwrapOffloadedOutcome(
+    const ToolCallRequest& req, pike::Result<ToolOutcome> res) {
+  if (res.has_value()) return std::move(*res);
+  return res.error().code == pike::ErrorCode::kCancelled
+             ? CancelledOutcome(req)
+             : FailOutcome(req, std::move(res.error()));
+}
+
+template <typename WorkFn>
+[[nodiscard]] inline pike::Task<ToolOutcome> RunMaybeOffloaded(
+    pike::OffloadPool* pool, ToolCallRequest req, pike::CancelToken token,
+    WorkFn work) {
+  if (pool == nullptr) co_return UnwrapOffloadedOutcome(req, work());
+  co_return UnwrapOffloadedOutcome(
+      req, co_await pool->Run(std::move(work), std::move(token)));
 }
 
 }  // namespace detail

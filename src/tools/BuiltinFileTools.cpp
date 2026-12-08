@@ -1700,6 +1700,7 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
   struct PlannedFileEdit {
     std::string display_path{};
     std::string write_target{};
+    std::string original{};
     std::string updated{};
     std::optional<DeviceInode> identity{};
     std::size_t edit_count{0};
@@ -1758,6 +1759,7 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
     plans.push_back(PlannedFileEdit{
         .display_path = entry.path,
         .write_target = std::move(*write_target),
+        .original = std::move(snapshot->data),
         .updated = std::move(planned->updated),
         .identity = snapshot->identity,
         .edit_count = planned->edit_count,
@@ -1770,12 +1772,30 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
   w.Key("edited");
   w.BeginArray();
   std::uint64_t edited_files = 0U;
-  for (const PlannedFileEdit& p : plans) {
+  for (std::size_t i = 0U; i < plans.size(); ++i) {
+    const PlannedFileEdit& p = plans[i];
     if (const pike::Status st = WriteFileAtomicallyWithIdentity(
             p.write_target, p.updated, 0644, p.identity);
         !st.has_value()) {
       if (args.atomic) {
-        return FailOutcome(request, st.error());
+        std::string rollback_notes;
+        for (std::size_t j = i; j > 0U; --j) {
+          const PlannedFileEdit& prev = plans[j - 1U];
+          if (const pike::Status rb = WriteFileAtomicallyWithIdentity(
+                  prev.write_target, prev.original, 0644, std::nullopt);
+              !rb.has_value()) {
+            if (!rollback_notes.empty()) {
+              rollback_notes += "; ";
+            }
+            rollback_notes +=
+                prev.display_path + " (" + rb.error().message + ")";
+          }
+        }
+        pike::Error err = st.error();
+        if (!rollback_notes.empty()) {
+          err.message += "; rollback failed for: " + rollback_notes;
+        }
+        return FailOutcome(request, std::move(err));
       }
       failures.push_back({p.display_path, st.error().message});
       continue;

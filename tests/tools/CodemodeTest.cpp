@@ -1,5 +1,6 @@
 #include "TestDsl.hpp"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -1975,25 +1976,141 @@ TEST_CASE(
     CHECK(ok_edit.GetUint64("total_edits") == 2U);
     CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V2\n");
     CHECK(h.ReadDisk("packages/p2/README.md") == "# P2\nWorld_V2\n");
+
+    // Wire Struct validation rejects unknown keys inside edit_many edits[]
+    // and empty paths in read_many.
+    const auto bad_extra_key = h.Code(R"JS(
+      return await tools.edit_many({
+        files: [
+          { path: "packages/p1/README.md", edits: [{ old_text: "Hello_V2", new_text: "X", extra: 1 }] },
+        ],
+      });
+    )JS");
+    CHECK_FALSE(bad_extra_key.success);
+    CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V2\n");
+
+    const auto bad_empty_paths = h.Code(R"JS(
+      return await tools.read_many({ paths: [] });
+    )JS");
+    CHECK_FALSE(bad_empty_paths.success);
+
+    // Phase-2 atomic rollback: if writing the second file fails after the
+    // first file was already written, the first file is restored.
+    if (::geteuid() != 0) {
+      h.Write("ro_dir/second.txt", "before_2\n");
+      const std::string ro_dir = h.Path("ro_dir");
+      struct ChmodRestore {
+        std::string dir;
+        explicit ChmodRestore(std::string d) : dir(std::move(d)) {}
+        ChmodRestore(const ChmodRestore&) = delete;
+        ChmodRestore& operator=(const ChmodRestore&) = delete;
+        ChmodRestore(ChmodRestore&&) = delete;
+        ChmodRestore& operator=(ChmodRestore&&) = delete;
+        ~ChmodRestore() noexcept { (void)::chmod(dir.c_str(), 0755); }
+      } const restore_guard{ro_dir};
+      REQUIRE(::chmod(ro_dir.c_str(), 0555) == 0);
+
+      const auto fail_phase2 = h.Code(R"JS(
+        return await tools.edit_many({
+          files: [
+            { path: "packages/p1/README.md", edits: [{ old_text: "Hello_V2", new_text: "Hello_V3" }] },
+            { path: "ro_dir/second.txt", edits: [{ old_text: "before_2", new_text: "after_2" }] },
+          ],
+        });
+      )JS");
+      CHECK_FALSE(fail_phase2.success);
+      CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V2\n");
+      CHECK(h.ReadDisk("ro_dir/second.txt") == "before_2\n");
+    }
   }
 
   SUBCASE(
-      "grouped error summary collapses repeated errors and overflow "
-      "auto-stores JSON") {
-    const auto fanout_err = h.Code(
-        "await Promise.all(Array.from({length: 30}, (_, i) => "
-        "tools.read({path: `missing_dir/f_${i}.hpp`})));"
-        "return 'unreachable';");
-    CHECK_FALSE(fanout_err.success);
-    CheckHas(fanout_err.content, "x read [error, first #");
+      "structured grep stays valid JSON when spillover_threshold_bytes is "
+      "exceeded") {
+    ToolHarness sh{{.spillover_threshold_bytes = 128U}, /*with_art=*/true};
+    std::string body;
+    for (int i = 0; i < 30; ++i) {
+      body += "line_" + std::to_string(i) + "_SPILL_NEEDLE_" +
+              std::string(40, 'z') + "\n";
+    }
+    sh.Write("big.txt", body);
 
-    // Truncated JSON return automatically saves to Script Store `_overflow`.
+    const auto res = sh.CodeJson(R"JS(
+      const g = await tools.grep({ pattern: "SPILL_NEEDLE", path: "big.txt", structured: true });
+      return {
+        isObj: typeof g === "object" && g !== null,
+        total: g.total_matches,
+        firstLine: g.matches[0].line,
+      };
+    )JS");
+    CHECK(res.GetBool("isObj") == true);
+    CHECK(res.GetUint64("total") == 30U);
+    CHECK(res.GetUint64("firstLine") == 1U);
+  }
+
+  SUBCASE(
+      "compact multiline JSON stays under per-line cap and honors toJSON()") {
+    const auto nested = h.Code(R"JS(
+      return Array.from({length: 3}, (_, i) => ({
+        id: i,
+        items: Array.from({length: 30}, (_, j) => ({ idx: j, val: "v".repeat(60) })),
+      }));
+    )JS",
+                               "cm_nested", std::nullopt, std::uint64_t{8000U});
+    REQUIRE(nested.success);
+    std::size_t max_line = 0U;
+    for (std::size_t pos = 0U; pos < nested.content.size();) {
+      const std::size_t nl = nested.content.find('\n', pos);
+      const std::size_t end =
+          nl == std::string::npos ? nested.content.size() : nl;
+      max_line = std::max(max_line, end - pos);
+      pos = nl == std::string::npos ? nested.content.size() : nl + 1U;
+    }
+    CHECK(max_line <= 2000U);
+
+    const auto with_tojson = h.CodeJson(R"JS(
+      const custom = {
+        secret: "hidden",
+        toJSON() { return { tag: "from_tojson", items: Array.from({length: 10}, (_, i) => ({ i, s: "p".repeat(120) })) }; },
+      };
+      return {
+        custom,
+        dt: new Date("2026-01-02T03:04:05.000Z"),
+        extra: Array.from({length: 10}, (_, i) => "q".repeat(120)),
+      };
+    )JS");
+    REQUIRE(with_tojson.Find("custom") != nullptr);
+    CHECK(with_tojson.Find("custom")->GetString("tag") == "from_tojson");
+    CHECK(with_tojson.Find("custom")->Find("secret") == nullptr);
+    CHECK(with_tojson.GetString("dt") == "2026-01-02T03:04:05.000Z");
+  }
+
+  SUBCASE(
+      "grouped error summary collapses repeated errors (including unquoted "
+      "paths), preserves ok calls, and overflow includes schema summary") {
+    const auto fanout_err = h.Code(R"JS(
+      await tools.read({ path: "packages/p1/README.md" });
+      await tools.read({ path: "packages/p2/README.md" });
+      await Promise.all(Array.from({length: 10}, (_, i) =>
+        tools.find({ path: `missing_dir_${i}`, pattern: "*" })));
+      return "unreachable";
+    )JS");
+    CHECK_FALSE(fanout_err.success);
+    // Successful calls stay individual with durations.
+    CheckContainsAll(fanout_err.content, {"#1 read [ok, ", "#2 read [ok, ",
+                                          "10x find [error, first #"});
+
+    // Truncated JSON return automatically saves to Script Store `_overflow`
+    // with a compact schema summary even when console.log also ran.
     const auto big = h.Code(
+        "console.log('preparing'); "
         "return Array.from({length: 80}, (_, i) => ({id: i, pad: "
         "'x'.repeat(80)}));",
         "cm_ovf", std::nullopt, std::uint64_t{60U});
     REQUIRE(big.success);
-    CheckHas(big.content, "load(\"_overflow\")");
+    CheckContainsAll(big.content,
+                     {"load(\"_overflow\")",
+                      "schema: Array<80> of {id: number, pad: string}"});
     REQUIRE(big.codemode_store_writes.contains("_overflow"));
     REQUIRE(big.codemode_store_writes.at("_overflow").has_value());
     // Large arrays use 1-element-per-line compact JSON (much smaller than

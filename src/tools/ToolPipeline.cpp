@@ -86,10 +86,8 @@ std::vector<std::string> ResolveDefaultTools(
   return pike::config::ApplyToolModifiers(explicit_base, entries);
 }
 
-ToolOutcome CancelledOutcome(const ToolCallRequest& req) {
-  return detail::FailOutcome(
-      req, pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
-}
+using detail::CancelledOutcome;
+using detail::RunMaybeOffloaded;
 
 std::vector<ToolOutcome> CancelledOutcomes(
     std::span<const ToolCallRequest> calls) {
@@ -97,14 +95,6 @@ std::vector<ToolOutcome> CancelledOutcomes(
   out.reserve(calls.size());
   for (const ToolCallRequest& req : calls) out.push_back(CancelledOutcome(req));
   return out;
-}
-
-ToolOutcome UnwrapOffloadedOutcome(const ToolCallRequest& req,
-                                   pike::Result<ToolOutcome> res) {
-  if (res.has_value()) return std::move(*res);
-  return res.error().code == pike::ErrorCode::kCancelled
-             ? CancelledOutcome(req)
-             : detail::FailOutcome(req, std::move(res.error()));
 }
 
 ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
@@ -151,16 +141,6 @@ auto AwaitOwnedAsyncTool(
       std::move(owner), std::forward<StartFn>(start_fn),
       [request = std::move(request)]() { return CancelledOutcome(request); },
       std::move(token), cancel_mode);
-}
-
-template <typename WorkFn>
-pike::Task<ToolOutcome> RunMaybeOffloaded(pike::OffloadPool* pool,
-                                          ToolCallRequest req,
-                                          pike::CancelToken token,
-                                          WorkFn work) {
-  if (pool == nullptr) co_return UnwrapOffloadedOutcome(req, work());
-  co_return UnwrapOffloadedOutcome(
-      req, co_await pool->Run(std::move(work), std::move(token)));
 }
 
 template <typename ImplT>
@@ -692,6 +672,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind: {
       const bool is_grep = (call.spec->kind == detail::ToolKind::kGrep);
+      const bool structured_grep =
+          is_grep && std::get<detail::GrepParams>(call.args).structured;
       const ToolCallRequest req = call.request;
       const std::string session_id_copy = bash_env.session_id;
       ToolOutcome outcome = co_await AwaitAsyncTool(
@@ -724,7 +706,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           },
           std::move(token));
       if (Impl* cur = owner.Get();
-          cur != nullptr && outcome.success && is_grep) {
+          cur != nullptr && outcome.success && is_grep && !structured_grep) {
         bash_kernel::MaybeSpillToolOutput(outcome, outcome.content, cur->config,
                                           session_id_copy);
       }

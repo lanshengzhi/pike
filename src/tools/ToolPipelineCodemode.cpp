@@ -1,12 +1,10 @@
 #include "ToolPipelineImpl.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/StringUtils.hpp"
-
-#include <dirent.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
@@ -72,8 +70,6 @@ constexpr std::string_view kNestedGrepDescription =
 constexpr std::string_view kReadManyDescription =
     "Batch-read multiple files in one call; returns structured lines and exact "
     "`total_lines` per file.";
-constexpr std::string_view kReadManySchema =
-    R"({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":0}},"required":["paths"],"additionalProperties":false})";
 constexpr std::string_view kReadManyReturnType =
     "{ files: Array<{ ok: boolean; path: string; kind?: string; "
     "lines?: string[]; total_lines?: number; truncated?: boolean; "
@@ -81,11 +77,55 @@ constexpr std::string_view kReadManyReturnType =
 constexpr std::string_view kEditManyDescription =
     "Batch-edit multiple files in one call (`atomic: true` by default; "
     "validates all files before writing any).";
-constexpr std::string_view kEditManySchema =
-    R"({"type":"object","properties":{"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}},"atomic":{"type":"boolean"}},"required":["files"],"additionalProperties":false})";
 constexpr std::string_view kEditManyReturnType =
     "{ edited: Array<{ path: string; edits: number; }>; total_files: number; "
     "total_edits: number; errors?: Array<{ path: string; error: string; }>; }";
+
+enum class NestedOnlyToolKind : std::uint8_t {
+  kReadMany = 0,
+  kEditMany,
+};
+
+struct NestedOnlyBuiltinDesc {
+  std::string_view name;
+  NestedOnlyToolKind kind;
+  std::string_view parent_tool;
+  std::string_view description;
+  std::string_view (*schema_fn)() noexcept;
+  std::string_view return_type;
+  bool read_only;
+};
+
+constexpr std::array<NestedOnlyBuiltinDesc, 2> kNestedOnlyBuiltins{{
+    {
+        .name = "read_many",
+        .kind = NestedOnlyToolKind::kReadMany,
+        .parent_tool = "read",
+        .description = kReadManyDescription,
+        .schema_fn = &detail::NestedReadManyParametersSchema,
+        .return_type = kReadManyReturnType,
+        .read_only = true,
+    },
+    {
+        .name = "edit_many",
+        .kind = NestedOnlyToolKind::kEditMany,
+        .parent_tool = "edit",
+        .description = kEditManyDescription,
+        .schema_fn = &detail::NestedEditManyParametersSchema,
+        .return_type = kEditManyReturnType,
+        .read_only = false,
+    },
+}};
+
+const NestedOnlyBuiltinDesc* FindNestedOnlyBuiltin(
+    std::string_view name) noexcept {
+  for (const NestedOnlyBuiltinDesc& desc : kNestedOnlyBuiltins) {
+    if (desc.name == name) {
+      return &desc;
+    }
+  }
+  return nullptr;
+}
 
 struct ToolMetadataView {
   std::string_view raw_name{};
@@ -899,27 +939,15 @@ bool ToolMatchesNamespace(const ToolMetadataView& tool,
 template <typename ImplT>
 std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
                                                 std::string_view raw_name) {
-  if (raw_name == "read_many") {
+  if (const NestedOnlyBuiltinDesc* nested = FindNestedOnlyBuiltin(raw_name)) {
     return ToolMetadataView{
-        .raw_name = "read_many",
+        .raw_name = nested->name,
         .namespace_name = "builtin",
-        .description = kReadManyDescription,
-        .input_schema_json = kReadManySchema,
-        .return_type_override = kReadManyReturnType,
+        .description = nested->description,
+        .input_schema_json = nested->schema_fn(),
+        .return_type_override = nested->return_type,
         .exposure = ToolExposure::kDirect,
-        .read_only = true,
-        .is_builtin = true,
-    };
-  }
-  if (raw_name == "edit_many") {
-    return ToolMetadataView{
-        .raw_name = "edit_many",
-        .namespace_name = "builtin",
-        .description = kEditManyDescription,
-        .input_schema_json = kEditManySchema,
-        .return_type_override = kEditManyReturnType,
-        .exposure = ToolExposure::kDirect,
-        .read_only = false,
+        .read_only = nested->read_only,
         .is_builtin = true,
     };
   }
@@ -994,11 +1022,8 @@ pike::Status CheckNestedVisibility(const ImplT& impl, std::string_view name) {
   if (impl.IsExcludedBySelection(name)) {
     return fail("is excluded by tool selection");
   }
-  if (name == "read_many") {
-    return CheckNestedVisibility(impl, "read");
-  }
-  if (name == "edit_many") {
-    return CheckNestedVisibility(impl, "edit");
+  if (const NestedOnlyBuiltinDesc* nested = FindNestedOnlyBuiltin(name)) {
+    return CheckNestedVisibility(impl, nested->parent_tool);
   }
   const auto view = ResolveToolView(impl, name);
   if (!view.has_value()) {
@@ -1043,8 +1068,9 @@ std::vector<ToolMetadataView> CollectCallableToolViews(const ImplT& impl) {
   for (const std::string& name : impl.active_tools) {
     try_add(name);
   }
-  try_add("read_many");
-  try_add("edit_many");
+  for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
+    try_add(nested.name);
+  }
   for (const std::unique_ptr<DynamicTool>& dyn : impl.dynamic_tools) {
     if (dyn->exposure == ToolExposure::kDeferred) {
       try_add(dyn->schema.name);
@@ -1279,241 +1305,54 @@ codemode::HostReply MapBashOutcomeForScript(
       outcome.stop);
 }
 
-pike::Result<detail::ReadManyArgs> ParseReadManyArgs(
-    std::string_view arguments) {
-  PIKE_ASSIGN_OR_RETURN(auto doc, pike::json::ParseDoc(arguments));
-  const pike::json::View root = doc.Root();
-  if (!root.IsObject()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read_many: arguments must be a JSON object");
-  }
-  detail::ReadManyArgs out{};
-  for (auto it = root.ObjectIter(); it.Next();) {
-    const std::string_view key = it.Key();
-    const pike::json::View val = it.Value();
-    if (key == "paths") {
-      if (!val.IsArray()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "read_many: paths must be an array of strings");
-      }
-      for (auto ait = val.ArrayIter(); ait.Next();) {
-        const auto s = ait.Value().AsString();
-        if (!s.has_value() || !pike::HasNonWhitespace(*s)) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "read_many: each path must be a non-empty string");
-        }
-        out.paths.emplace_back(*s);
-      }
-    } else if (key == "limit") {
-      const auto n = val.AsUint64();
-      if (!n.has_value()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "read_many: limit must be a non-negative integer");
-      }
-      out.limit = n;
-    } else {
-      return pike::Fail(
-          pike::ErrorCode::kToolValidationFailed,
-          "read_many: unknown argument '" + std::string{key} + "'");
-    }
-  }
-  if (out.paths.empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read_many: paths must not be empty");
-  }
-  return out;
-}
-
-pike::Result<detail::EditManyFileEntry> ParseEditManyFileEntry(
-    pike::json::View fv) {
-  if (!fv.IsObject()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "edit_many: each file entry must be an object");
-  }
-  detail::EditManyFileEntry fe{};
-  for (auto fkit = fv.ObjectIter(); fkit.Next();) {
-    const std::string_view fkey = fkit.Key();
-    const pike::json::View fval = fkit.Value();
-    if (fkey == "path") {
-      const auto p = fval.AsString();
-      if (!p.has_value() || p->empty()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "edit_many: file path must be a non-empty string");
-      }
-      fe.path = std::string{*p};
-    } else if (fkey == "edits") {
-      if (!fval.IsArray()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "edit_many: edits must be an array");
-      }
-      for (auto eit = fval.ArrayIter(); eit.Next();) {
-        const pike::json::View ev = eit.Value();
-        if (!ev.IsObject()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "edit_many: each edit must be an object");
-        }
-        const auto ot = ev.GetString("old_text");
-        const auto nt = ev.GetString("new_text");
-        if (!ot.has_value() || ot->empty() || !nt.has_value()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "edit_many: each edit requires non-empty old_text "
-                            "and new_text strings");
-        }
-        fe.edits.push_back(detail::EditPair{
-            .old_text = std::string{*ot},
-            .new_text = std::string{*nt},
-        });
-      }
-    } else {
-      return pike::Fail(
-          pike::ErrorCode::kToolValidationFailed,
-          "edit_many: unknown file field '" + std::string{fkey} + "'");
-    }
-  }
-  if (fe.path.empty() || fe.edits.empty()) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        "edit_many: each file entry requires path and non-empty edits");
-  }
-  return fe;
-}
-
-pike::Result<detail::EditManyArgs> ParseEditManyArgs(
-    std::string_view arguments) {
-  PIKE_ASSIGN_OR_RETURN(auto doc, pike::json::ParseDoc(arguments));
-  const pike::json::View root = doc.Root();
-  if (!root.IsObject()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "edit_many: arguments must be a JSON object");
-  }
-  detail::EditManyArgs out{};
-  for (auto it = root.ObjectIter(); it.Next();) {
-    const std::string_view key = it.Key();
-    const pike::json::View val = it.Value();
-    if (key == "atomic") {
-      const auto b = val.AsBool();
-      if (!b.has_value()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "edit_many: atomic must be a boolean");
-      }
-      out.atomic = *b;
-    } else if (key == "files") {
-      if (!val.IsArray()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "edit_many: files must be an array");
-      }
-      for (auto fit = val.ArrayIter(); fit.Next();) {
-        PIKE_ASSIGN_OR_RETURN(auto fe, ParseEditManyFileEntry(fit.Value()));
-        out.files.push_back(std::move(fe));
-      }
-    } else {
-      return pike::Fail(
-          pike::ErrorCode::kToolValidationFailed,
-          "edit_many: unknown argument '" + std::string{key} + "'");
-    }
-  }
-  if (out.files.empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "edit_many: files must not be empty");
-  }
-  return out;
-}
-
 codemode::WorkspaceEnvWire BuildWorkspaceEnv(
     const std::string& workspace_root) {
+  constexpr std::size_t kMaxTopEntries = 40U;
   codemode::WorkspaceEnvWire env{};
   env.cwd = workspace_root;
   if (workspace_root.empty()) {
     return env;
   }
-  std::string cur = workspace_root;
-  for (int depth = 0; depth < 32 && !cur.empty(); ++depth) {
-    struct stat st{};
-    const std::string git_path = cur == "/" ? "/.git" : (cur + "/.git");
-    if (::stat(git_path.c_str(), &st) == 0) {
-      env.is_git_repo = true;
-      break;
-    }
-    if (cur == "/") break;
-    const std::size_t slash = cur.rfind('/');
-    if (slash == std::string::npos) break;
-    cur = slash == 0U ? std::string{"/"} : cur.substr(0, slash);
-  }
-  DIR* dir = ::opendir(workspace_root.c_str());
-  if (dir != nullptr) {
-    constexpr std::size_t kMaxTopEntries = 40U;
-    std::vector<std::string> entries;
-    while (struct dirent* ent = ::readdir(dir)) {
-      const std::string_view name{ent->d_name};
-      if (name == "." || name == "..") continue;
-      bool is_dir = (ent->d_type == DT_DIR);
-      if (ent->d_type == DT_UNKNOWN) {
-        struct stat st{};
-        const std::string full =
-            workspace_root == "/" ? ("/" + std::string{name})
-                                  : (workspace_root + "/" + std::string{name});
-        if (::stat(full.c_str(), &st) == 0) {
-          is_dir = S_ISDIR(st.st_mode);
-        }
-      }
-      entries.push_back(is_dir ? (std::string{name} + "/") : std::string{name});
-    }
-    ::closedir(dir);
-    std::sort(entries.begin(), entries.end());
-    if (entries.size() > kMaxTopEntries) {
-      entries.resize(kMaxTopEntries);
-    }
-    env.top_entries = std::move(entries);
-  }
+  pike::WorkspaceSnapshot snap =
+      pike::InspectWorkspaceSnapshot(workspace_root, kMaxTopEntries);
+  env.is_git_repo = snap.is_git_repo;
+  env.top_entries = std::move(snap.top_entries);
   return env;
 }
 
-template <typename WorkFn>
-pike::Task<ToolOutcome> RunOffloadOrSync(pike::OffloadPool* pool,
-                                         ToolCallRequest req, WorkFn work,
-                                         pike::CancelToken token) {
-  if (pool != nullptr) {
-    auto off = co_await pool->Run(std::move(work), token);
-    co_return off.has_value()
-        ? std::move(*off)
-        : detail::FailOutcome(req, std::move(off.error()));
-  }
-  auto sync = work();
-  co_return sync.has_value()
-      ? std::move(*sync)
-      : detail::FailOutcome(req, std::move(sync.error()));
-}
-
 pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
-    ToolCallRequest req, std::string ws_root, std::size_t max_read,
-    pike::OffloadPool* pool, pike::CancelToken token) {
+    NestedOnlyToolKind kind, ToolCallRequest req, std::string ws_root,
+    std::size_t max_read, pike::OffloadPool* pool, pike::CancelToken token) {
   ToolOutcome outcome{};
-  if (req.name == "read_many") {
-    auto parsed = ParseReadManyArgs(req.arguments);
-    if (!parsed.has_value()) {
-      co_return codemode::HostReply{.ok = false,
-                                    .value = parsed.error().message};
+  switch (kind) {
+    case NestedOnlyToolKind::kReadMany: {
+      auto parsed = detail::ValidateReadManyArguments(req.arguments);
+      if (!parsed.has_value()) {
+        co_return codemode::HostReply{.ok = false,
+                                      .value = parsed.error().message};
+      }
+      outcome = co_await detail::RunMaybeOffloaded(
+          pool, req, token,
+          [req, args = std::move(*parsed), ws_root = std::move(ws_root),
+           stop = token]() -> pike::Result<ToolOutcome> {
+            return detail::ExecuteReadMany(req, args, ws_root, stop);
+          });
+      break;
     }
-    outcome = co_await RunOffloadOrSync(
-        pool, req,
-        [req, args = std::move(*parsed), ws_root = std::move(ws_root),
-         stop = token]() -> pike::Result<ToolOutcome> {
-          return detail::ExecuteReadMany(req, args, ws_root, stop);
-        },
-        token);
-  } else {
-    auto parsed = ParseEditManyArgs(req.arguments);
-    if (!parsed.has_value()) {
-      co_return codemode::HostReply{.ok = false,
-                                    .value = parsed.error().message};
+    case NestedOnlyToolKind::kEditMany: {
+      auto parsed = detail::ValidateEditManyArguments(req.arguments);
+      if (!parsed.has_value()) {
+        co_return codemode::HostReply{.ok = false,
+                                      .value = parsed.error().message};
+      }
+      outcome = co_await detail::RunMaybeOffloaded(
+          pool, req, token,
+          [req, args = std::move(*parsed), ws_root = std::move(ws_root),
+           max_read]() -> pike::Result<ToolOutcome> {
+            return detail::ExecuteEditMany(req, args, ws_root, max_read);
+          });
+      break;
     }
-    outcome = co_await RunOffloadOrSync(
-        pool, req,
-        [req, args = std::move(*parsed), ws_root = std::move(ws_root),
-         max_read]() -> pike::Result<ToolOutcome> {
-          return detail::ExecuteEditMany(req, args, ws_root, max_read);
-        },
-        token);
   }
   if (outcome.success) {
     co_return codemode::HostReply{
@@ -1545,9 +1384,9 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     co_return err_reply(vis.error().message);
   }
 
-  if (req.name == "read_many" || req.name == "edit_many") {
+  if (const NestedOnlyBuiltinDesc* nested = FindNestedOnlyBuiltin(req.name)) {
     co_return co_await ExecuteBatchFileToolCoroutine(
-        std::move(req), impl->config.workspace_root,
+        nested->kind, std::move(req), impl->config.workspace_root,
         impl->config.max_read_bytes, impl->config.offload_pool,
         std::move(token));
   }
@@ -1850,20 +1689,21 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
       direct_tools.push_back(*view);
     }
   };
-  bool added_read_many = false;
-  bool added_edit_many = false;
+  std::unordered_set<std::string_view> added_nested;
   for (const std::string& name : active_tools) {
     push_inline(name);
-    if (name == "read" && !added_read_many) {
-      push_inline("read_many");
-      added_read_many = true;
-    } else if (name == "edit" && !added_edit_many) {
-      push_inline("edit_many");
-      added_edit_many = true;
+    for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
+      if (nested.parent_tool == name &&
+          added_nested.insert(nested.name).second) {
+        push_inline(nested.name);
+      }
     }
   }
-  if (!added_read_many) push_inline("read_many");
-  if (!added_edit_many) push_inline("edit_many");
+  for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
+    if (added_nested.insert(nested.name).second) {
+      push_inline(nested.name);
+    }
+  }
   if (direct_tools.empty()) {
     return out;
   }
