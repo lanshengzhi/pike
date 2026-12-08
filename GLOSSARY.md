@@ -35,7 +35,7 @@ _Avoid_: Macro, canned message
 ### Conversation, Context, and Inference
 
 **Conversation Record**:
-A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, user prompts, assistant turns, tool executions, user shell executions, branch summaries, and compaction boundaries.
+A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, context handoffs, user prompts, assistant turns, tool executions, user shell executions, branch summaries, branch heads, and compaction boundaries.
 _Avoid_: Provider message, wire payload, raw JSON line
 
 **Session Genesis**:
@@ -57,6 +57,10 @@ _Avoid_: History deletion, assistant-text copy
 **Compaction Boundary**:
 A Conversation Record that carries the replacement summary, the first-kept record identity, and the retained-suffix size so repeated compaction and resume rebuild the same model-visible context.
 _Avoid_: Session reset, checkpoints directory
+
+**Context Handoff**:
+An atomic **Conversation Record** injected by an **External Host** carrying prior cross-session or cross-runtime conversation history and framing context, compiled by the **Context Compiler** into multi-turn model messages after frozen **Session Genesis** without polluting the operator's first prompt.
+_Avoid_: Inline prompt prefix, synthetic assistant turn, raw transcript dump
 
 **Inference Request**:
 The standardized, product-neutral model input consisting of system instructions, model messages, tool schemas, sampling parameters, session identity, and Cache Plan sent to a Provider Adapter.
@@ -109,8 +113,8 @@ The session-lifetime owner responsible for command admission, active branch sele
 _Avoid_: UI controller
 
 **Prompt Run**:
-The single-request lifecycle object governing one admitted user prompt from initial model streaming through tool batches, structured recovery, queued message injection, and terminal completion.
-_Avoid_: raw agent loop, Turn Engine
+The single-request lifecycle object governing one admitted user prompt from initial model streaming through tool batches, structured recovery, queued message injection, and terminal completion, anchored by a durable identity for **External Host** turn correlation, rollback, and fork boundaries.
+_Avoid_: raw agent loop, Turn Engine, provider turn
 
 **Aborted**:
 The terminal outcome of a Prompt Run that ended because the operator interrupted it — distinct from Error, which reports a failure. An aborted run is not a failure.
@@ -267,6 +271,10 @@ _Avoid_: Error suppression, per-frame retry mode
 **Conversation History**:
 The in-memory branched tree of Conversation Records and active cursor for a session, distinct from its persistent storage encoding.
 _Avoid_: Database table, log file handle
+
+**Branch Head**:
+An append-only **Conversation Record** in the **Session Store** recording the active branch cursor so in-place branch switches and rollbacks survive reload and eviction without creating separate session files.
+_Avoid_: File fork, destructive truncation, implicit EOF leaf
 
 **Session Store**:
 The append-only JSONL persistence store that commits branched Conversation Histories per workspace and supports session discovery, search, rename, delete, fork, clone, and portable export/import.
