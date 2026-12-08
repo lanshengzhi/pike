@@ -92,7 +92,7 @@ _Avoid_: Confidence score, implicit fallback
 
 **Provider Adapter**:
 The internal pure-streaming wire-protocol seam inside the Model Runtime (implemented by each native protocol and the internal Mock Adapter) that streams an Inference Request and emits normalized events and a terminal outcome without carrying catalog or selection state.
-_Avoid_: External proxy daemon, session manager, catalog-bearing adapter
+_Avoid_: External proxy daemon, session manager, catalog-bearing adapter, coding-agent provider
 
 **Mock Adapter**:
 The built-in deterministic internal Provider Adapter mounted via `Model Runtime`'s mock factory to replay recorded streams or scripted turns and errors without network access.
@@ -144,11 +144,31 @@ _Avoid_: Idle, finished flag, fully drained
 The session state in which the session is Settled (no active Prompt Run and no queued messages) and no Background Jobs are running, distinct from Settled so interactive input stays unlocked while background commands execute.
 _Avoid_: turn-settled, blocked idle
 
+**Plan Mode**:
+A read-only session planning state, orthogonal to **Execution Policy**, that constrains an active **Prompt Run** to inspect context and propose a plan without mutating workspace state.
+_Avoid_: dry-run mode, read-only runtime, planning sandbox
+
+**Interaction Request**:
+A cancelable mid-run pause initiated by **Headless Core** during an active **Prompt Run**, projected in the **Read Model**, that awaits a structured response from the operator (via an interactive frontend or an **External Host**) before resuming.
+_Avoid_: user prompt, callback hook, extension UI event
+
+**Structured Question**:
+An **Interaction Request** initiated by the model to gather structured choices or short answers from the operator without colliding with top-level user messages.
+_Avoid_: user prompt, elicitation callback, freeform chat reply
+
 ### Tools and MCP
 
 **Tool Pipeline**:
 The ordered validation, path-resolution, scheduling, execution, and result-normalization sequence applied to every tool call batch.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
+
+**Execution Policy**:
+The session-scoped authorization rule governing whether each **Tool Pipeline** call (including nested calls inside **Script Execution**) runs automatically, requires **Tool Approval**, or is denied — strictly distinct from startup **Project Trust** and **Plan Mode**.
+_Avoid_: RuntimeMode, permission mode, workspace sandbox, Project Trust
+
+**Tool Approval**:
+An **Interaction Request** raised by the **Tool Pipeline** before executing a direct or nested **Script Execution** tool call so the operator or an **External Host** can allow or deny that action.
+_Avoid_: Project Trust, workspace trust, sandbox prompt
 
 **Read Projection**:
 The literal, deterministic text page, directory listing, or validated image produced by a single `read` invocation alongside its structured file metadata and continuation coordinates.
@@ -257,11 +277,19 @@ The complete, self-sufficient, frontend-independent projection of session state,
 _Avoid_: Multi-channel event stream, push-only tool delta
 
 **Session Channel**:
-The single in-process frontend seam owning the session runtime lifecycle through which interactive and headless frontends observe the Read Model, submit Session Commands, and manage active model selection.
+The single in-process frontend seam owning the session runtime lifecycle through which built-in interactive frontends and the **Host Protocol** endpoint observe the **Read Model**, submit **Session Commands**, and manage active model selection.
 _Avoid_: Direct coordinator reference in UI, duplicated client facade, Session Transport
 
+**External Host**:
+An out-of-process embedding application (such as a desktop workbench, IDE, or orchestrator) that drives Pike's **Headless Core** over the **Host Protocol**, presents the **Read Model**, and mediates operator responses to **Interaction Requests**.
+_Avoid_: Provider, agent provider, provider host, agent client, bare Host
+
+**Host Protocol**:
+The out-of-process, transport-agnostic bidirectional protocol connecting an **External Host** to a **Session Channel** (directly or through a **Resident Daemon**) to exchange **Session Commands**, **Read Model** projections, and **Interaction Requests**.
+_Avoid_: RPC mode, provider API, agent protocol, Session Channel
+
 **Resident Daemon**:
-A long-lived local host that keeps multiple **Session Channels** warm across separate headless invocations.
+A long-lived local process that keeps multiple **Session Channels** warm across separate headless invocations.
 _Avoid_: background server, sidecar, daemon proxy
 
 **Resident Session**:
