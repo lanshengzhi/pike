@@ -284,6 +284,10 @@ _Avoid_: Caller-drained async channel, scattered queries, embedded SQL database
 The canonical `.jsonl` file path identifying a persisted session across workspaces and session directories.
 _Avoid_: Raw database filename, synthetic hash locator
 
+**Media Blob Store**:
+The content-addressed local binary store that deduplicates and persists operator-attached image and document bytes separately from the **Session Store** so **Conversation Records** and **Read Model** projections carry only lightweight media references.
+_Avoid_: Inline base64 journal, attachment cache, temp upload folder
+
 **Session Command**:
 An explicit intent submitted by a frontend to the Session Coordinator to mutate session state or start/cancel work.
 _Avoid_: Direct state mutation, shared mutable pointer
