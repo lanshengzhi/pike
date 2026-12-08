@@ -219,7 +219,7 @@ The closed terminal or handoff outcome of a single Command Execution, kept disti
 _Avoid_: stop_reason, raw exit status
 
 **Background Job**:
-A session-scoped Command Execution that has detached from its originating foreground tool call to continue running asynchronously within the session runtime, waking the Session Coordinator with a synthetic completion notification when finished.
+A session-scoped **Command Execution** that has detached from its originating foreground tool call to continue running asynchronously within the session runtime, notifying the **Session Coordinator** upon completion to trigger either an autonomous synthetic wakeup or an **External Host**-managed completion delivery.
 _Avoid_: detached daemon, background worker thread, polled task
 
 **Orphaned Pipe**:
