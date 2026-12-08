@@ -39,12 +39,12 @@ A domain fact recorded in an ongoing session history, including session genesis,
 _Avoid_: Provider message, wire payload, raw JSON line
 
 **Session Genesis**:
-The Conversation Record written once at the start of a session that freezes its directory-independent initial system prompt and declared tool schemas so subsequent turns preserve an append-only prefix. Per-run working directory context is not frozen here.
+The Conversation Record written once at the start of a session that freezes its directory-independent initial system prompt (including host-supplied static instructions) and immutable declared tool schemas so subsequent turns preserve a strictly append-only prefix. Per-session uncached suffix context lives outside this frozen prefix.
 _Avoid_: Mutable system message, retroactive header edit
 
 **Runtime Context Delta**:
-A Conversation Record capturing mid-session resource updates or newly activated tools without mutating earlier frozen context. Per-run working directory context is instead appended as an uncached system suffix, outside the frozen Session Genesis prefix.
-_Avoid_: Retroactive system rewrite, in-place history edit
+An append-only Conversation Record capturing mid-session context reminders, state transitions (such as Plan Mode toggles or MCP topology changes), or background-job wakeups at the message tail without mutating frozen **Session Genesis** instructions or declared **Tool Schemas**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
+_Avoid_: Retroactive system rewrite, in-place history edit, mid-session tool-list mutation
 
 **Context Compiler**:
 The stateless policy step that selects, orders, formats, and plans cache breakpoints across a branch's Conversation Records into the strictly append-only model-visible window for a single inference call.
@@ -235,7 +235,7 @@ The model-facing declaration of a tool's name, description, and input shape (eit
 _Avoid_: Function signature, JSON blob, tool descriptor
 
 **Tool Exposure**:
-The visibility policy governing whether a registered tool is declared directly to the model, deferred until discovered via tool search (or inside Script Execution), restricted to direct model calls only (`model-only`, preventing nested script recursion), or hidden.
+The visibility policy governing whether a registered tool is declared directly to the model, deferred until discovered via `tool_search` and invoked via fixed `tool_call` (or inside **Script Execution**) without mutating frozen **Session Genesis** declarations, restricted to direct model calls only (`model-only`, preventing nested script recursion), or hidden.
 _Avoid_: Tool filter, MCP visibility
 
 **Wire Struct**:
