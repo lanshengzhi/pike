@@ -64,6 +64,16 @@ void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
   }
 }
 
+bool HasCommittedGenesis(const ReadModelBase& base) {
+  for (const ReadRecord* rec : ActiveLineageRecords(base)) {
+    if (rec->record &&
+        std::holds_alternative<SessionGenesisRecord>(*rec->record)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void AppendRecord(ReadModelBase& base, std::string record_id,
                   std::string parent_id, ConversationRecord record,
                   std::string timestamp = {},
@@ -227,10 +237,14 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
               for (const ReadRecord* r : active) {
                 next.lineage.push_back(r->id);
               }
+              next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
             } else {
               next.active_cursor = v.record_id;
               rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
                                       v.timestamp, v.turn_id);
+              if (std::holds_alternative<SessionGenesisRecord>(v.record)) {
+                next.has_committed_genesis = true;
+              }
             }
             if (std::holds_alternative<CompactionBoundaryRecord>(v.record)) {
               next.recovery.phase = RecoveryPhase::kIdle;
@@ -289,6 +303,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [&](const BranchSwitched& v) {
             next.active_cursor = v.active_cursor;
             next.lineage = v.lineage;
+            next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
           },
           [&](const InterruptRequested&) { next.interrupt_requested = true; },
           [&](const RecoveryRetryScheduled& v) {
@@ -375,6 +390,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.records = v.records;
             next.unsupported_record_count = v.unsupported_record_count;
             next.has_deferred_prefix = v.has_deferred_prefix;
+            next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
             next.labels = v.labels;
             next.prompt.clear();
             clear_transient();
@@ -393,6 +409,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.records = v.records;
             next.unsupported_record_count = v.unsupported_record_count;
             next.has_deferred_prefix = false;
+            next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
             next.labels = v.labels;
           },
           [&](const SessionExported& v) {

@@ -255,9 +255,17 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
     for (
         const char* top :
         {R"({"mcp_servers":{"bad name":{"command":"x"}}})",
-         R"({"mcp_servers":{"my-srv":{"command":"a"},"my_srv":{"command":"b"}}})",
+         R"({"mcp_servers":{"my.srv":{"command":"a"},"my_srv":{"command":"b"}}})",
          R"({"mcp_servers":[]})"})
       check_err(top, ErrorCode::kInvalidArgument);
+    // Hyphenated server names preserve hyphens in their namespace and do not
+    // collide with underscored siblings.
+    WriteFile(
+        path,
+        R"({"mcp_servers":{"my-srv":{"command":"a"},"my_srv":{"command":"b"}}})");
+    const auto distinct_ns = LoadMcpConfigFile(path);
+    REQUIRE(distinct_ns.has_value());
+    CHECK(distinct_ns->servers.size() == 2U);
     const std::string oa =
         R"({"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t",)";
     for (

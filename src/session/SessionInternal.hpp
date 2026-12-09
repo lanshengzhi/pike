@@ -567,7 +567,6 @@ struct SessionCoordinator::Impl {
   [[nodiscard]] std::vector<QueuedPrompt> TakeQueuedPrompts(
       PromptDelivery delivery);
   [[nodiscard]] pike::tools::ToolBatchContext BeginToolBatch();
-  [[nodiscard]] std::vector<pike::ai::ToolSchema> TakePendingToolsAdded();
   void OnPromptRunFinished(const void* run_ptr,
                            std::optional<pike::Error> error);
 
@@ -583,7 +582,6 @@ struct SessionCoordinator::Impl {
   void FinishConstruction();
   void AttachPipelineObservers();
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
-  void SyncActiveToolsFromHistory();
   void SyncRuntimeWorkspace(std::string_view cwd);
   void EnsureResourceLoader();
   void ApplySettingsToRuntime(const pike::config::Settings& merged);
@@ -661,13 +659,13 @@ struct SessionCoordinator::Impl {
   pike::ActiveTaskSlot active_branch_summary{};
   pike::ActiveTaskSlot active_reload{};
   pike::ActiveTaskSlot active_mcp{};
-  std::vector<pike::ai::ToolSchema> pending_tools_added{};
   std::unordered_map<std::string,
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
   std::uint64_t next_bg_stop_id{1};
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_bg_stop_ops{};
+  bool cached_suffix_initialized{false};
   std::string cached_suffix_cwd{};
   std::string cached_system_suffix{};
 };

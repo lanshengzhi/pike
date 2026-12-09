@@ -340,26 +340,6 @@ pike::ai::InferenceRequest CompileEntries(
     req.system.assign(system_prompt.data(), system_prompt.size());
     append_tools(options.fallback_tools);
   }
-  for (const detail::LineageEntry& entry : entries) {
-    if (const auto* delta =
-            std::get_if<RuntimeContextDeltaRecord>(entry.record)) {
-      if (!delta->removed_tools.empty()) {
-        std::unordered_set<std::string_view> drop;
-        for (const std::string& name : delta->removed_tools) {
-          if (!name.empty()) {
-            drop.insert(name);
-            active_tools.erase(name);
-          }
-        }
-        if (!drop.empty()) {
-          std::erase_if(req.tools, [&](const pike::ai::ToolSchema& s) {
-            return drop.contains(s.name);
-          });
-        }
-      }
-      append_tools(delta->added_tools);
-    }
-  }
 
   const std::size_t count = entries.size();
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
@@ -741,9 +721,6 @@ std::size_t EstimateRecordTokens(const ConversationRecord& record) {
     total += CountImageTokens(user->content_blocks);
   } else if (const auto* tool = std::get_if<ToolExecutionRecord>(&record)) {
     total += CountImageTokens(tool->content_blocks);
-  } else if (const auto* delta =
-                 std::get_if<RuntimeContextDeltaRecord>(&record)) {
-    total += EstimateToolSchemasTokens(delta->added_tools);
   } else if (const auto* asst = std::get_if<AssistantTurnRecord>(&record);
              asst && asst->stop_reason != "aborted" &&
              asst->stop_reason != "error") {
@@ -782,9 +759,6 @@ std::optional<std::size_t> EstimateAnchoredContextTokens(
       const ConversationRecord& rec = *entries[j].record;
       if (detail::IsVisibleContent(rec)) {
         trailing += EstimateRecordTokens(rec);
-      } else if (const auto* delta =
-                     std::get_if<RuntimeContextDeltaRecord>(&rec)) {
-        trailing += EstimateToolSchemasTokens(delta->added_tools);
       }
     }
     return static_cast<std::size_t>(measured) + trailing;

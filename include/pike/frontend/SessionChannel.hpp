@@ -100,6 +100,12 @@ class SessionChannel {
     // TTL for the on-disk Model Catalog cache (`model-catalog-cache.json`).
     std::chrono::seconds catalog_cache_ttl{
         pike::ai::ModelRuntime::kDefaultCacheTtl};
+    // Layer 1 static host instructions frozen into Session Genesis under
+    // `<host_instructions>`.
+    std::string host_instructions{};
+    // Layer 2 session-static uncached suffix appended after `<cwd>` in
+    // `InferenceRequest::system_suffix` (excluded from Cache Routing Key).
+    std::string host_system_suffix{};
     // Optional non-owning HttpClient on the same EventLoop (only valid with
     // OpenOnLoop). When provided, reuses its HTTP/2 + TLS connection pool
     // instead of creating a per-session HttpClient. Caller must keep it alive

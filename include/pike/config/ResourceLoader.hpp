@@ -47,6 +47,8 @@ struct ResourceLoaderOptions {
   // Skills CLI flags.
   bool no_skills{false};
   std::vector<std::string> additional_skill_paths{};
+  // Skill names excluded from loaded resources and Session Genesis `<skills>`.
+  std::vector<std::string> disabled_skills{};
   // Prompt Templates CLI flags.
   bool no_prompt_templates{false};
   std::vector<std::string> additional_prompt_template_paths{};

@@ -202,6 +202,7 @@ struct ToolOutcome {
   bool success{false};
   std::string content{};  // Normalized result text (diagnostic detail on fail).
   std::vector<pike::ai::ContentBlock> content_blocks{};
+  std::optional<std::string> resolved_arguments_json{};
   std::optional<std::string> structured_json{};
   std::optional<std::string> spilled_output_path{};
   std::size_t raw_byte_size{0};
@@ -255,8 +256,6 @@ class ToolPipeline {
       std::function<void(const ToolCallRequest&, ExecutionPhase)>;
   using OutputObserver = std::function<void(const ToolOutputChunk&)>;
   using ProgressObserver = std::function<void(const ToolProgressUpdate&)>;
-  using ToolsActivatedObserver =
-      std::function<void(std::vector<pike::ai::ToolSchema>)>;
   using BackgroundJobStartedObserver =
       std::function<void(const BackgroundJobSnapshot&)>;
   using BackgroundJobCompletedObserver =
@@ -276,7 +275,6 @@ class ToolPipeline {
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ProgressObserver progress_observer{};
-    ToolsActivatedObserver tools_activated_observer{};
     BackgroundJobStartedObserver background_job_started_observer{};
     BackgroundJobCompletedObserver background_job_completed_observer{};
     pike::OffloadPool* offload_pool{nullptr};
@@ -298,7 +296,6 @@ class ToolPipeline {
   void SetActiveTools(std::vector<std::string> names);
   std::vector<pike::ai::ToolSchema> ActivateTools(
       std::span<const std::string> names);
-  void SyncPromotedTools(std::span<const std::string> names);
   void ConfigureToolSelection(const ToolSelectionOptions& options);
   void ApplyMcpAutoActivation(bool has_deferred_mcp);
 
@@ -324,7 +321,6 @@ class ToolPipeline {
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
   void SetProgressObserver(ProgressObserver observer);
-  void SetToolsActivatedObserver(ToolsActivatedObserver observer);
   void SetBackgroundJobStartedObserver(BackgroundJobStartedObserver observer);
   void SetBackgroundJobCompletedObserver(
       BackgroundJobCompletedObserver observer);

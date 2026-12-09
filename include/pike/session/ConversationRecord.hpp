@@ -42,16 +42,14 @@ struct SessionGenesisRecord {
   bool operator==(const SessionGenesisRecord&) const = default;
 };
 
-// Append-only mid-session context or tool-set delta (e.g., `tool_search`
-// activating deferred MCP tools or `/reload` injecting a `<system_reminder>`)
-// that preserves strict prefix monotonicity.
+// Append-only mid-session context reminder at the message tail (e.g., `/reload`
+// or background-job wakeup injecting a `<system_reminder>`) without mutating
+// frozen Session Genesis instructions or declared Tool Schemas.
 struct RuntimeContextDeltaRecord {
   static constexpr std::string_view kKind = "runtime_context_delta";
   std::string kind{};
   std::string content{};
-  std::vector<pike::ai::ToolSchema> added_tools{};
   std::int64_t timestamp_ms{0};
-  std::vector<std::string> removed_tools{};
   // Optional strictly body-free structured JSON metadata (e.g. BashDetailsWire
   // for background job completions).
   std::string details_json{};

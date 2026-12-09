@@ -11,6 +11,7 @@
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/Overloaded.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -137,6 +138,7 @@ void RebuildSystemPromptForSnapshot(
   config.system_prompt_sections = pike::config::BuildSystemPromptSections({
       .custom_prompt = snapshot.system_prompt,
       .append_system_prompt = JoinNonEmpty(snapshot.append_system_prompt),
+      .host_instructions = config.host_instructions,
       .selected_tools = std::move(selected_tools),
       .tool_snippets = std::move(tool_snippets),
       .has_mcp_tools =
@@ -255,6 +257,21 @@ ReadModelBase BuildInitialReadModel(
       RebuildSystemPromptForSnapshot(config, pipeline, *snapshot);
       current_resources = std::move(*snapshot);
     }
+  } else if (const std::string_view host_inst =
+                 pike::TrimAscii(config.host_instructions);
+             !host_inst.empty()) {
+    if (config.system_prompt_sections.empty()) {
+      if (!config.system_prompt.empty()) {
+        config.system_prompt_sections.push_back(
+            {.name = "preamble", .text = config.system_prompt});
+      }
+      config.system_prompt_sections.push_back(
+          {.name = "host_instructions",
+           .text = "<host_instructions>\n" + std::string{host_inst} +
+                   "\n</host_instructions>"});
+      config.system_prompt = pike::config::RenderSystemPromptSections(
+          config.system_prompt_sections);
+    }
   }
 
   const SessionContextSettings ctx = history.ContextSettings();
@@ -281,6 +298,11 @@ ReadModelBase BuildInitialReadModel(
   base.records = ProjectRecords(history);
   base.unsupported_record_count = history.unsupported_record_count();
   base.has_deferred_prefix = history.has_deferred_prefix();
+  base.has_committed_genesis = std::ranges::any_of(
+      history.ActiveLineage(), [](const HistoryEntry* entry) {
+        return entry != nullptr && entry->record &&
+               std::holds_alternative<SessionGenesisRecord>(*entry->record);
+      });
   base.labels = ProjectLabels(history);
   if (current_resources) {
     base.resources = ProjectResources(*current_resources, 0);
@@ -705,7 +727,6 @@ void SessionCoordinator::Impl::FinishConstruction() {
     }
   });
   AttachPipelineObservers();
-  SyncActiveToolsFromHistory();
 }
 
 void SessionCoordinator::Impl::SyncRuntimeWorkspace(std::string_view cwd) {
@@ -718,18 +739,12 @@ void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
 }
 
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
-  pending_tools_added.clear();
   const auto info = models.Catalog().ResolveModel(config.model);
   return {
       .bash_session_env = BuildBashSessionEnv(),
       .supports_image_input = info && info->SupportsImageInput(),
       .codemode_store = history.CollectCodemodeStore(),
   };
-}
-
-std::vector<pike::ai::ToolSchema>
-SessionCoordinator::Impl::TakePendingToolsAdded() {
-  return std::exchange(pending_tools_added, {});
 }
 
 void SessionCoordinator::Impl::OnPromptRunFinished(
@@ -776,13 +791,6 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
             self && self->broker.State().status != SessionStatus::kClosed) {
           self->Publish(ToolProgressUpdated{.tool_call_id = u.tool_call_id,
                                             .progress_json = u.progress_json});
-        }
-      });
-  pipeline.SetToolsActivatedObserver(
-      [weak](const std::vector<pike::ai::ToolSchema>& added) {
-        if (Impl* self = weak.Get(); self && !added.empty()) {
-          self->pending_tools_added.insert(self->pending_tools_added.end(),
-                                           added.begin(), added.end());
         }
       });
   pipeline.SetBackgroundJobStartedObserver(
@@ -891,29 +899,6 @@ pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
           std::string{pike::ai::ThinkingLevelName(config.thinking)},
       .provider = (info && !info->provider.empty()) ? info->provider : "",
   };
-}
-
-void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
-  std::vector<std::string> to_activate;
-  for (const HistoryEntry* entry : history.ActiveLineage()) {
-    if (!entry) {
-      continue;
-    }
-    if (const auto* delta =
-            std::get_if<RuntimeContextDeltaRecord>(entry->record.get())) {
-      for (const std::string& removed : delta->removed_tools) {
-        std::erase(to_activate, removed);
-      }
-      for (const auto& schema : delta->added_tools) {
-        if (!schema.name.empty() &&
-            std::find(to_activate.begin(), to_activate.end(), schema.name) ==
-                to_activate.end()) {
-          to_activate.push_back(schema.name);
-        }
-      }
-    }
-  }
-  pipeline.SyncPromotedTools(to_activate);
 }
 
 const std::vector<pike::config::SystemPromptSection>*
@@ -1173,7 +1158,6 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       next_cwd != previous_cwd) {
     SyncRuntimeWorkspace(next_cwd);
   }
-  SyncActiveToolsFromHistory();
 }
 
 Result<void> SessionCoordinator::Impl::EnsureFullHistoryLoaded() {
@@ -1611,12 +1595,22 @@ std::string FormatWorkspaceSystemSuffix(const std::string& cwd) {
 
 std::string SessionCoordinator::Impl::EffectiveWorkspaceSystemSuffix() {
   const std::string_view cwd = history.cwd();
-  if (cwd.empty()) return {};
-  if (cached_suffix_cwd == cwd && !cached_system_suffix.empty()) {
+  const std::string_view host_suffix =
+      pike::TrimAscii(config.host_system_suffix);
+  if (cwd.empty() && host_suffix.empty()) return {};
+  if (cached_suffix_initialized && cached_suffix_cwd == cwd) {
     return cached_system_suffix;
   }
   cached_suffix_cwd.assign(cwd);
-  cached_system_suffix = FormatWorkspaceSystemSuffix(cached_suffix_cwd);
+  std::string suffix = cwd.empty()
+                           ? std::string{}
+                           : FormatWorkspaceSystemSuffix(cached_suffix_cwd);
+  if (!host_suffix.empty()) {
+    if (!suffix.empty()) suffix += "\n\n";
+    suffix.append(host_suffix);
+  }
+  cached_system_suffix = std::move(suffix);
+  cached_suffix_initialized = true;
   return cached_system_suffix;
 }
 
@@ -1920,7 +1914,6 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     if (!weak.Alive()) {
       return Ok();
     }
-    SyncActiveToolsFromHistory();
     if (!summary.empty()) {
       const bool from_model = usage.has_value();
       PIKE_TRY(CommitRecord(BranchSummaryRecord{

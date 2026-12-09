@@ -21,6 +21,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -858,6 +859,11 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
   if (!options.append_system_prompt.empty()) {
     push_tagged("addendum", options.append_system_prompt);
   }
+  if (const std::string_view host_inst =
+          pike::TrimAscii(options.host_instructions);
+      !host_inst.empty()) {
+    push_tagged("host_instructions", std::string{host_inst});
+  }
   if (!options.context_files.empty()) {
     const std::string resolved_cwd = ResolvePath(options.cwd);
     std::string ctx = "Project-specific instructions and guidelines:";
@@ -1325,6 +1331,19 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
            next.cwd, next.config_dir, next.trust.trusted),
        .explicit_skill_paths = options_.additional_skill_paths});
   next.skills = std::move(skills_res.skills);
+  if (!options_.disabled_skills.empty()) {
+    std::unordered_set<std::string_view> disabled;
+    disabled.reserve(options_.disabled_skills.size());
+    for (const std::string& raw : options_.disabled_skills) {
+      if (const std::string_view name = pike::TrimAscii(raw); !name.empty()) {
+        disabled.insert(name);
+      }
+    }
+    if (!disabled.empty()) {
+      std::erase_if(next.skills,
+                    [&](const Skill& s) { return disabled.contains(s.name); });
+    }
+  }
 
   auto prompts_res = LoadPromptTemplates(
       {.cwd = next.cwd,

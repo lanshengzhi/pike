@@ -5,6 +5,7 @@
 #include "pike/support/StringUtils.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -12,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -198,6 +200,45 @@ struct JsonStruct<pike::tools::detail::ToolSearchArgs> {
               {.description = "Maximum number of tools to return. "
                               "Defaults to 8.",
                .minimum = 1}),
+    };
+  }
+};
+
+template <>
+struct JsonValueCodec<pike::tools::detail::JsonObjectArg> {
+  static Status Decode(View view, pike::tools::detail::JsonObjectArg& out) {
+    if (!view.IsObject()) {
+      return Fail(ErrorCode::kInvalidArgument, "expected a JSON object");
+    }
+    out.raw_json = view.AsRawJson();
+    return Ok();
+  }
+  static void Encode(Writer& writer,
+                     const pike::tools::detail::JsonObjectArg& value) {
+    writer.Elem(
+        RawJson{value.raw_json.empty() ? std::string{"{}"} : value.raw_json});
+  }
+  static void WriteSchema(Writer& writer, const FieldOptions& opts) {
+    writer.Field("type", "object");
+    writer.Field("additionalProperties", true);
+    if (!opts.description.empty()) {
+      writer.Field("description", opts.description);
+    }
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::detail::ToolCallArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::ToolCallArgs;
+    return std::tuple{
+        Field("name", &T::name,
+              {.description = "Exact qualified name of the deferred tool to "
+                              "invoke (as returned by tool_search).",
+               .required = true}),
+        Field("arguments", &T::arguments,
+              {.description = "JSON object of arguments matching the target "
+                              "tool's inputSchema (defaults to {})."}),
     };
   }
 };
@@ -501,7 +542,7 @@ bool LooksLikeMalformedJsonObject(std::string_view raw) noexcept {
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
-  static const std::array<ToolSpec, 10> kSpecs{{
+  static const std::array<ToolSpec, 11> kSpecs{{
       {
           .name = "read",
           .kind = ToolKind::kRead,
@@ -622,19 +663,36 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
       {
           .name = "tool_search",
           .kind = ToolKind::kToolSearch,
+          .read_only = true,
+          .exposure = ToolExposure::kModelOnly,
+          .default_active = false,
+          .prompt_snippet =
+              "Search deferred tools and inspect their full input schemas",
+          .description =
+              "# Tool discovery\n\nSearches over deferred tool metadata with "
+              "BM25 and returns matching tools with their full JSON "
+              "`inputSchema` inline.\n\nSome tools, such as MCP server tools, "
+              "are deferred rather than declared upfront. Use `tool_search` to "
+              "discover them, then invoke any returned tool via "
+              "`tool_call({ name, arguments })`.",
+          .parameters_schema = CachedSchema<ToolSearchArgs>(),
+      },
+      {
+          .name = "tool_call",
+          .kind = ToolKind::kToolCall,
           .read_only = false,
           .exposure = ToolExposure::kModelOnly,
           .default_active = false,
-          .prompt_snippet = "Search deferred tools and activate matching tools",
+          .prompt_snippet =
+              "Invoke a deferred tool by exact qualified name with validated "
+              "JSON arguments",
           .description =
-              "# Tool discovery\n\nSearches over deferred tool metadata with "
-              "BM25 and exposes matching tools for the next model "
-              "call.\n\nSome "
-              "of the tools, such as tools of MCP servers, may not have been "
-              "provided to you upfront, and you should use this tool "
-              "(`tool_search`) to search for the required tools. For MCP tool "
-              "discovery, always use `tool_search`.",
-          .parameters_schema = CachedSchema<ToolSearchArgs>(),
+              "Invoke a deferred tool discovered via `tool_search` by its "
+              "exact qualified name (e.g. `mcp__server__tool`). Arguments are "
+              "validated against the target tool's `inputSchema` before "
+              "execution; on invalid parameters, the error includes the "
+              "expected `inputSchema`.",
+          .parameters_schema = CachedSchema<ToolCallArgs>(),
       },
       {
           .name = "codemode",
@@ -738,7 +796,8 @@ std::string_view CodemodeFreeformLarkGrammar() noexcept {
 bool IsCoreBuiltinToolName(std::string_view name,
                            bool background_tasks_enabled) noexcept {
   const ToolSpec* spec = FindTool(name, background_tasks_enabled);
-  return spec != nullptr && spec->kind != ToolKind::kToolSearch;
+  return spec != nullptr && spec->kind != ToolKind::kToolSearch &&
+         spec->kind != ToolKind::kToolCall;
 }
 
 bool IsMcpToolName(std::string_view name) noexcept {
@@ -847,6 +906,13 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       }
       return ValidatedArgs{std::move(args)};
     }
+    case ToolKind::kToolCall: {
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<ToolCallArgs>(call.name, call.arguments));
+      PIKE_TRY(CheckNonEmpty(call.name, "name", args.name, /*trim=*/true));
+      args.name = std::string{pike::TrimAscii(args.name)};
+      return ValidatedArgs{std::move(args)};
+    }
     case ToolKind::kCodemode: {
       if (!pike::HasNonWhitespace(call.arguments)) {
         return pike::Fail(pike::ErrorCode::kToolValidationFailed,
@@ -929,6 +995,424 @@ pike::Status ValidateDynamicArgumentsJson(std::string_view tool_name,
       pike::ErrorCode::kToolValidationFailed,
       std::string{tool_name} + ": arguments are not valid JSON: ",
       std::string{tool_name} + ": arguments must be a JSON object");
+}
+
+namespace {
+
+constexpr std::size_t kMaxSchemaValidationDepth = 32U;
+
+std::optional<pike::json::View> ResolveInternalRef(pike::json::View root,
+                                                   std::string_view ref) {
+  if (!ref.starts_with("#/")) {
+    return std::nullopt;
+  }
+  pike::json::View cur = root;
+  std::string_view rest = ref.substr(2U);
+  while (!rest.empty()) {
+    const std::size_t slash = rest.find('/');
+    const std::string_view raw_seg =
+        slash == std::string_view::npos ? rest : rest.substr(0U, slash);
+    rest = slash == std::string_view::npos ? std::string_view{}
+                                           : rest.substr(slash + 1U);
+    std::string seg;
+    seg.reserve(raw_seg.size());
+    for (std::size_t i = 0U; i < raw_seg.size(); ++i) {
+      if (raw_seg[i] == '~' && i + 1U < raw_seg.size()) {
+        if (raw_seg[i + 1U] == '1') {
+          seg.push_back('/');
+          ++i;
+          continue;
+        }
+        if (raw_seg[i + 1U] == '0') {
+          seg.push_back('~');
+          ++i;
+          continue;
+        }
+      }
+      seg.push_back(raw_seg[i]);
+    }
+    if (!cur.IsObject()) {
+      return std::nullopt;
+    }
+    cur = cur.Find(seg);
+    if (!cur) {
+      return std::nullopt;
+    }
+  }
+  return cur;
+}
+
+bool MatchesJsonType(pike::json::View val, std::string_view expected) noexcept {
+  if (expected == "null") return val.IsNull();
+  if (expected == "boolean") return val.IsBool();
+  if (expected == "string") return val.IsString();
+  if (expected == "array") return val.IsArray();
+  if (expected == "object") return val.IsObject();
+  if (expected == "number") return val.IsNumber();
+  if (expected == "integer") {
+    if (val.IsInt() || val.IsUint()) return true;
+    if (const auto d = val.AsDouble();
+        d.has_value() && std::isfinite(*d) && std::trunc(*d) == *d) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+std::string_view ActualJsonTypeName(pike::json::View val) noexcept {
+  if (val.IsNull()) return "null";
+  if (val.IsBool()) return "boolean";
+  if (val.IsInt() || val.IsUint()) return "integer";
+  if (val.IsNumber()) return "number";
+  if (val.IsString()) return "string";
+  if (val.IsArray()) return "array";
+  if (val.IsObject()) return "object";
+  return "unknown";
+}
+
+bool JsonViewsEqual(pike::json::View a, pike::json::View b,
+                    std::size_t depth = 0U) {
+  if (depth > kMaxSchemaValidationDepth) return false;
+  if (a.IsNull() && b.IsNull()) return true;
+  if (a.IsBool() && b.IsBool()) return a.AsBool() == b.AsBool();
+  if (a.IsNumber() && b.IsNumber()) {
+    if (a.IsInt() && b.IsInt()) return a.AsInt64() == b.AsInt64();
+    if (a.IsUint() && b.IsUint()) return a.AsUint64() == b.AsUint64();
+    return a.AsDouble() == b.AsDouble();
+  }
+  if (a.IsString() && b.IsString()) return a.AsString() == b.AsString();
+  if (a.IsArray() && b.IsArray()) {
+    if (a.Size() != b.Size()) return false;
+    for (std::size_t i = 0U; i < a.Size(); ++i) {
+      if (!JsonViewsEqual(a.At(i), b.At(i), depth + 1U)) return false;
+    }
+    return true;
+  }
+  if (a.IsObject() && b.IsObject()) {
+    if (a.Size() != b.Size()) return false;
+    for (auto it = a.ObjectIter(); it.Next();) {
+      const pike::json::View bv = b.Find(it.Key());
+      if (!bv || !JsonViewsEqual(it.Value(), bv, depth + 1U)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+pike::Status SchemaFail(std::string_view tool_name, std::string_view path,
+                        const std::string& msg) {
+  std::string loc = path.empty()
+                        ? std::string{tool_name}
+                        : (std::string{tool_name} + "." + std::string{path});
+  return pike::Fail(pike::ErrorCode::kToolValidationFailed, loc + ": " + msg);
+}
+
+struct SchemaValidationCtx {
+  std::string_view tool_name{};
+  pike::json::View root_schema{};
+  std::unordered_set<std::string_view> active_refs{};
+};
+
+pike::Status ValidateViewAgainstSchema(SchemaValidationCtx& ctx,
+                                       pike::json::View schema,
+                                       pike::json::View value,
+                                       std::string_view path,
+                                       std::size_t depth);
+
+pike::Status ValidateTypeConstraint(const SchemaValidationCtx& ctx,
+                                    pike::json::View schema,
+                                    pike::json::View value,
+                                    std::string_view path) {
+  const pike::json::View type_v = schema.Find("type");
+  if (!type_v) return pike::Ok();
+  if (const auto expected = type_v.AsString()) {
+    if (!MatchesJsonType(value, *expected)) {
+      return SchemaFail(ctx.tool_name, path,
+                        "expected type '" + std::string{*expected} +
+                            "', got '" +
+                            std::string{ActualJsonTypeName(value)} + "'");
+    }
+    return pike::Ok();
+  }
+  if (!type_v.IsArray()) return pike::Ok();
+  bool matched = false;
+  std::string allowed;
+  for (auto it = type_v.ArrayIter(); it.Next();) {
+    if (const auto s = it.Value().AsString()) {
+      if (!allowed.empty()) allowed += "|";
+      allowed += *s;
+      if (MatchesJsonType(value, *s)) matched = true;
+    }
+  }
+  if (!matched && !allowed.empty()) {
+    return SchemaFail(ctx.tool_name, path,
+                      "expected type '" + allowed + "', got '" +
+                          std::string{ActualJsonTypeName(value)} + "'");
+  }
+  return pike::Ok();
+}
+
+pike::Status ValidateScalarConstraints(const SchemaValidationCtx& ctx,
+                                       pike::json::View schema,
+                                       pike::json::View value,
+                                       std::string_view path) {
+  if (const pike::json::View const_v = schema.Find("const");
+      const_v && !JsonViewsEqual(value, const_v)) {
+    return SchemaFail(ctx.tool_name, path,
+                      "value does not match const " + const_v.AsRawJson());
+  }
+  if (const pike::json::View enum_v = schema.Find("enum");
+      enum_v && enum_v.IsArray()) {
+    bool found = false;
+    for (auto it = enum_v.ArrayIter(); it.Next();) {
+      if (JsonViewsEqual(value, it.Value())) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return SchemaFail(ctx.tool_name, path,
+                        "value is not one of allowed enum values");
+    }
+  }
+  if (value.IsNumber()) {
+    const double num = value.AsDouble().value_or(0.0);
+    if (const auto min_v = schema.GetDouble("minimum");
+        min_v.has_value() && num < *min_v) {
+      return SchemaFail(ctx.tool_name, path,
+                        "value is below minimum " + std::to_string(*min_v));
+    }
+    if (const auto max_v = schema.GetDouble("maximum");
+        max_v.has_value() && num > *max_v) {
+      return SchemaFail(ctx.tool_name, path,
+                        "value exceeds maximum " + std::to_string(*max_v));
+    }
+    if (const auto emin_v = schema.GetDouble("exclusiveMinimum");
+        emin_v.has_value() && num <= *emin_v) {
+      return SchemaFail(
+          ctx.tool_name, path,
+          "value must be greater than " + std::to_string(*emin_v));
+    }
+    if (const auto emax_v = schema.GetDouble("exclusiveMaximum");
+        emax_v.has_value() && num >= *emax_v) {
+      return SchemaFail(ctx.tool_name, path,
+                        "value must be less than " + std::to_string(*emax_v));
+    }
+  }
+  if (const auto str = value.AsString()) {
+    if (const auto min_l = schema.GetUint64("minLength");
+        min_l.has_value() && str->size() < *min_l) {
+      return SchemaFail(
+          ctx.tool_name, path,
+          "string length is below minLength " + std::to_string(*min_l));
+    }
+    if (const auto max_l = schema.GetUint64("maxLength");
+        max_l.has_value() && str->size() > *max_l) {
+      return SchemaFail(
+          ctx.tool_name, path,
+          "string length exceeds maxLength " + std::to_string(*max_l));
+    }
+  }
+  return pike::Ok();
+}
+
+pike::Status ValidateArrayConstraints(SchemaValidationCtx& ctx,
+                                      pike::json::View schema,
+                                      pike::json::View value,
+                                      std::string_view path,
+                                      std::size_t depth) {
+  if (!value.IsArray()) return pike::Ok();
+  if (const auto min_i = schema.GetUint64("minItems");
+      min_i.has_value() && value.Size() < *min_i) {
+    return SchemaFail(
+        ctx.tool_name, path,
+        "array has fewer than minItems " + std::to_string(*min_i));
+  }
+  if (const auto max_i = schema.GetUint64("maxItems");
+      max_i.has_value() && value.Size() > *max_i) {
+    return SchemaFail(ctx.tool_name, path,
+                      "array has more than maxItems " + std::to_string(*max_i));
+  }
+  const pike::json::View items_schema = schema.Find("items");
+  if (!items_schema || (!items_schema.IsObject() && !items_schema.IsBool())) {
+    return pike::Ok();
+  }
+  std::size_t idx = 0U;
+  for (auto it = value.ArrayIter(); it.Next(); ++idx) {
+    const std::string item_path =
+        std::string{path} + "[" + std::to_string(idx) + "]";
+    PIKE_TRY(ValidateViewAgainstSchema(ctx, items_schema, it.Value(), item_path,
+                                       depth + 1U));
+  }
+  return pike::Ok();
+}
+
+pike::Status ValidateObjectConstraints(SchemaValidationCtx& ctx,
+                                       pike::json::View schema,
+                                       pike::json::View value,
+                                       std::string_view path,
+                                       std::size_t depth) {
+  if (!value.IsObject()) return pike::Ok();
+  if (const pike::json::View req_v = schema.Find("required");
+      req_v && req_v.IsArray()) {
+    for (auto it = req_v.ArrayIter(); it.Next();) {
+      if (const auto req_key = it.Value().AsString();
+          req_key.has_value() && !value.Contains(*req_key)) {
+        return SchemaFail(
+            ctx.tool_name, path,
+            "missing required property '" + std::string{*req_key} + "'");
+      }
+    }
+  }
+  const pike::json::View props = schema.Find("properties");
+  const pike::json::View add_props = schema.Find("additionalProperties");
+  const bool has_pattern_props = schema.Find("patternProperties").IsObject();
+  for (auto it = value.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    const std::string child_path =
+        path.empty() ? std::string{key}
+                     : (std::string{path} + "." + std::string{key});
+    if (props && props.IsObject()) {
+      if (const pike::json::View prop_schema = props.Find(key)) {
+        PIKE_TRY(ValidateViewAgainstSchema(ctx, prop_schema, it.Value(),
+                                           child_path, depth + 1U));
+        continue;
+      }
+    }
+    if (has_pattern_props || !add_props) continue;
+    if (add_props.IsBool()) {
+      if (!add_props.AsBool().value_or(true)) {
+        return SchemaFail(ctx.tool_name, path,
+                          "unexpected property '" + std::string{key} + "'");
+      }
+    } else if (add_props.IsObject()) {
+      PIKE_TRY(ValidateViewAgainstSchema(ctx, add_props, it.Value(), child_path,
+                                         depth + 1U));
+    }
+  }
+  return pike::Ok();
+}
+
+pike::Status ValidateCombinators(SchemaValidationCtx& ctx,
+                                 pike::json::View schema,
+                                 pike::json::View value, std::string_view path,
+                                 std::size_t depth) {
+  if (const pike::json::View all_of = schema.Find("allOf");
+      all_of && all_of.IsArray()) {
+    for (auto it = all_of.ArrayIter(); it.Next();) {
+      PIKE_TRY(
+          ValidateViewAgainstSchema(ctx, it.Value(), value, path, depth + 1U));
+    }
+  }
+  if (const pike::json::View any_of = schema.Find("anyOf");
+      any_of && any_of.IsArray() && any_of.Size() > 0U) {
+    bool any_ok = false;
+    for (auto it = any_of.ArrayIter(); it.Next();) {
+      if (ValidateViewAgainstSchema(ctx, it.Value(), value, path, depth + 1U)
+              .has_value()) {
+        any_ok = true;
+        break;
+      }
+    }
+    if (!any_ok) {
+      return SchemaFail(ctx.tool_name, path,
+                        "value did not match any allowed schema in anyOf");
+    }
+  }
+  if (const pike::json::View one_of = schema.Find("oneOf");
+      one_of && one_of.IsArray() && one_of.Size() > 0U) {
+    std::size_t matched = 0U;
+    for (auto it = one_of.ArrayIter(); it.Next();) {
+      if (ValidateViewAgainstSchema(ctx, it.Value(), value, path, depth + 1U)
+              .has_value()) {
+        ++matched;
+      }
+    }
+    if (matched != 1U) {
+      return SchemaFail(ctx.tool_name, path,
+                        matched == 0U
+                            ? "value did not match any allowed schema in oneOf"
+                            : "value matched multiple schemas in oneOf");
+    }
+  }
+  return pike::Ok();
+}
+
+class RefCycleGuard {
+ public:
+  RefCycleGuard(std::unordered_set<std::string_view>& set,
+                std::string_view key) noexcept
+      : set_(set), key_(key) {}
+  ~RefCycleGuard() { set_.erase(key_); }
+  RefCycleGuard(const RefCycleGuard&) = delete;
+  RefCycleGuard& operator=(const RefCycleGuard&) = delete;
+  RefCycleGuard(RefCycleGuard&&) = delete;
+  RefCycleGuard& operator=(RefCycleGuard&&) = delete;
+
+ private:
+  std::unordered_set<std::string_view>& set_;
+  std::string_view key_;
+};
+
+pike::Status ValidateViewAgainstSchema(SchemaValidationCtx& ctx,
+                                       pike::json::View schema,
+                                       pike::json::View value,
+                                       std::string_view path,
+                                       std::size_t depth) {
+  if (depth > kMaxSchemaValidationDepth) return pike::Ok();
+  if (schema.IsBool()) {
+    return schema.AsBool().value_or(true)
+               ? pike::Ok()
+               : SchemaFail(ctx.tool_name, path,
+                            "value is disallowed by schema");
+  }
+  if (!schema.IsObject()) return pike::Ok();
+  if (const auto ref = schema.GetString("$ref");
+      ref.has_value() && !ref->empty() && ctx.active_refs.insert(*ref).second) {
+    const RefCycleGuard guard{ctx.active_refs, *ref};
+    if (const auto target = ResolveInternalRef(ctx.root_schema, *ref)) {
+      PIKE_TRY(
+          ValidateViewAgainstSchema(ctx, *target, value, path, depth + 1U));
+    }
+  }
+  PIKE_TRY(ValidateTypeConstraint(ctx, schema, value, path));
+  PIKE_TRY(ValidateScalarConstraints(ctx, schema, value, path));
+  PIKE_TRY(ValidateArrayConstraints(ctx, schema, value, path, depth));
+  PIKE_TRY(ValidateObjectConstraints(ctx, schema, value, path, depth));
+  return ValidateCombinators(ctx, schema, value, path, depth);
+}
+
+}  // namespace
+
+pike::Status ValidateDynamicArgumentsAgainstSchema(
+    std::string_view tool_name, std::string_view raw_arguments,
+    std::string_view schema_json) {
+  const std::string_view args_text =
+      raw_arguments.empty() ? std::string_view{"{}"} : raw_arguments;
+  auto args_doc = pike::json::ParseDoc(args_text);
+  if (!args_doc.has_value()) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        std::string{tool_name} +
+            ": arguments are not valid JSON: " + args_doc.error().message);
+  }
+  if (!args_doc->Root().IsObject()) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        std::string{tool_name} + ": arguments must be a JSON object");
+  }
+  if (schema_json.empty()) {
+    return pike::Ok();
+  }
+  auto schema_doc = pike::json::ParseDoc(schema_json);
+  if (!schema_doc.has_value() || !schema_doc->Root().IsObject()) {
+    return pike::Ok();
+  }
+  SchemaValidationCtx ctx{.tool_name = tool_name,
+                          .root_schema = schema_doc->Root()};
+  return ValidateViewAgainstSchema(ctx, schema_doc->Root(), args_doc->Root(),
+                                   "", 0U);
 }
 
 pike::Status ValidateDynamicParametersSchema(std::string_view tool_name,

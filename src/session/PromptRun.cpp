@@ -252,68 +252,6 @@ std::string FormatSystemPromptSectionDeltas(
   return out;
 }
 
-struct ActiveLineageToolState {
-  std::vector<std::string> ordered_names{};
-  std::unordered_set<std::string> active_set{};
-
-  void AddTools(const std::vector<pike::ai::ToolSchema>& tools) {
-    for (const auto& t : tools) {
-      if (!t.name.empty() && active_set.insert(t.name).second) {
-        ordered_names.push_back(t.name);
-      }
-    }
-  }
-  void RemoveTools(const std::vector<std::string>& removed) {
-    for (const std::string& name : removed) {
-      if (active_set.erase(name) > 0) {
-        std::erase(ordered_names, name);
-      }
-    }
-  }
-};
-
-ActiveLineageToolState CollectActiveLineageTools(
-    const std::vector<const HistoryEntry*>& lineage) {
-  ActiveLineageToolState state;
-  bool saw_genesis = false;
-  for (const HistoryEntry* entry : lineage) {
-    if (!entry) {
-      continue;
-    }
-    if (const auto* g =
-            std::get_if<SessionGenesisRecord>(entry->record.get())) {
-      if (!saw_genesis) {
-        saw_genesis = true;
-        state.AddTools(g->frozen_tools);
-      }
-    } else if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
-                   entry->record.get())) {
-      state.RemoveTools(d->removed_tools);
-      state.AddTools(d->added_tools);
-    }
-  }
-  return state;
-}
-
-std::vector<std::string> ComputeRemovedTools(
-    const ActiveLineageToolState& lineage_tools,
-    const std::vector<pike::ai::ToolSchema>& current_tools) {
-  std::unordered_set<std::string_view> current_names;
-  current_names.reserve(current_tools.size());
-  for (const auto& t : current_tools) {
-    if (!t.name.empty()) {
-      current_names.insert(t.name);
-    }
-  }
-  std::vector<std::string> removed;
-  for (const std::string& prev : lineage_tools.ordered_names) {
-    if (!current_names.contains(prev)) {
-      removed.push_back(prev);
-    }
-  }
-  return removed;
-}
-
 struct StreamedTurn {
   struct PendingToolSlot {
     std::size_t call_index{0};
@@ -690,7 +628,6 @@ struct SessionCoordinator::Impl::PromptRun
       }
     }
 
-    const auto current_tools = host.pipeline.ToolSchemas();
     const std::string effective_system =
         !host.config.system_prompt.empty()
             ? host.config.system_prompt
@@ -700,21 +637,11 @@ struct SessionCoordinator::Impl::PromptRun
       pending_genesis_sections = host.config.system_prompt_sections;
       pending_genesis = SessionGenesisRecord{
           .frozen_system_prompt = effective_system,
-          .frozen_tools = current_tools,
+          .frozen_tools = host.pipeline.ToolSchemas(),
           .timestamp_ms = detail::NowMs(),
       };
       return;
     }
-
-    const auto lineage_tools = prun_detail::CollectActiveLineageTools(lineage);
-    std::vector<pike::ai::ToolSchema> newly_added;
-    for (const auto& t : current_tools) {
-      if (!t.name.empty() && !lineage_tools.active_set.contains(t.name)) {
-        newly_added.push_back(t);
-      }
-    }
-    auto newly_removed =
-        prun_detail::ComputeRemovedTools(lineage_tools, current_tools);
 
     std::string delta_content;
     if (!host.config.system_prompt_sections.empty()) {
@@ -734,14 +661,11 @@ struct SessionCoordinator::Impl::PromptRun
       delta_content = effective_system;
     }
 
-    if (!delta_content.empty() || !newly_added.empty() ||
-        !newly_removed.empty()) {
+    if (!delta_content.empty()) {
       pending_delta = RuntimeContextDeltaRecord{
           .kind = "resources_reload",
           .content = std::move(delta_content),
-          .added_tools = std::move(newly_added),
           .timestamp_ms = detail::NowMs(),
-          .removed_tools = std::move(newly_removed),
       };
     }
   }
@@ -1103,7 +1027,8 @@ struct SessionCoordinator::Impl::PromptRun
       ToolExecutionRecord rec{
           .tool_call_id = outcome.tool_call_id,
           .tool_name = outcome.name,
-          .arguments_json = batch[i].arguments,
+          .arguments_json =
+              outcome.resolved_arguments_json.value_or(batch[i].arguments),
           .success = outcome.success,
           .content = normalized,
           .content_blocks = outcome.content_blocks,
@@ -1127,24 +1052,6 @@ struct SessionCoordinator::Impl::PromptRun
     if (const auto st = FlushPendingAndAppend(*host, batch_records); !st) {
       Finish(*host, std::unexpected(st.error()));
       co_return false;
-    }
-
-    auto added_tools = host->TakePendingToolsAdded();
-    auto removed_tools = prun_detail::ComputeRemovedTools(
-        prun_detail::CollectActiveLineageTools(host->history.ActiveLineage()),
-        host->pipeline.ToolSchemas());
-    if (!added_tools.empty() || !removed_tools.empty()) {
-      if (const auto st =
-              Commit(*host,
-                     RuntimeContextDeltaRecord{
-                         .kind = "tool_search",
-                         .added_tools = std::move(added_tools),
-                         .timestamp_ms = detail::NowMs(),
-                         .removed_tools = std::move(removed_tools)});
-          !st) {
-        Finish(*host, std::unexpected(st.error()));
-        co_return false;
-      }
     }
     co_return true;
   }

@@ -33,6 +33,7 @@ enum class ToolKind : std::uint8_t {
   kFind,
   kLs,
   kToolSearch,
+  kToolCall,
   kCodemode,
 };
 
@@ -100,15 +101,26 @@ struct ToolSearchArgs {
   std::uint64_t limit{kDefaultToolSearchLimit};
 };
 
+struct JsonObjectArg {
+  std::string raw_json{"{}"};
+  bool operator==(const JsonObjectArg&) const = default;
+};
+
+struct ToolCallArgs {
+  std::string name{};
+  std::optional<JsonObjectArg> arguments{};
+};
+
 struct CodemodeArgs {
   std::string code{};
   std::optional<std::uint64_t> timeout_ms{};
   std::optional<std::uint64_t> max_output_tokens{};
 };
 
-using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
-                                   BashStopArgs, GrepParams, FindParams,
-                                   LsParams, ToolSearchArgs, CodemodeArgs>;
+using ValidatedArgs =
+    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, BashStopArgs,
+                 GrepParams, FindParams, LsParams, ToolSearchArgs, ToolCallArgs,
+                 CodemodeArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view> DefaultActiveToolNames(
@@ -146,6 +158,10 @@ struct BuiltinValidationOptions {
 [[nodiscard]] pike::Status ValidateDynamicArgumentsJson(
     std::string_view tool_name, std::string_view arguments);
 
+[[nodiscard]] pike::Status ValidateDynamicArgumentsAgainstSchema(
+    std::string_view tool_name, std::string_view arguments,
+    std::string_view schema_json);
+
 [[nodiscard]] pike::Status ValidateDynamicParametersSchema(
     std::string_view tool_name, std::string_view schema_json);
 
@@ -162,6 +178,7 @@ struct ValidatedCall {
   ValidatedArgs args{ReadArgs{}};
   std::string resolved_path{};
   std::optional<DeviceInode> authorized_identity{};
+  bool is_unwrapped_tool_call{false};
 };
 
 struct ReadExecutionOptions {

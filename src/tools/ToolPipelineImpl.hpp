@@ -93,7 +93,6 @@ struct ToolPipeline::Impl {
   [[nodiscard]] bool IsCodemodeActive() const;
   [[nodiscard]] bool IsCodemodeOnlyActive() const;
   void SetActiveTools(std::vector<std::string> names);
-  void SyncPromotedTools(std::span<const std::string> names);
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ActivateTools(
       std::span<const std::string> names);
   void RecomputeActiveTools();
@@ -133,7 +132,6 @@ struct ToolPipeline::Impl {
   std::optional<pike::Error> config_error;
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};
-  std::unordered_set<std::string> promoted_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
   std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
   pike::LifetimeOwner<Impl> lifetime{this};

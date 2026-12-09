@@ -65,7 +65,7 @@ std::string SanitizeIdentifierChars(std::string_view text) {
   out.reserve(text.size());
   for (const char c : text) {
     const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '_';
+                    (c >= '0' && c <= '9') || c == '_' || c == '-';
     out.push_back(ok ? c : '_');
   }
   return out;

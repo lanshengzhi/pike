@@ -423,6 +423,8 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
 
   session_config.resources = options.resources;
   session_config.resources->cwd = options.session.cwd;
+  session_config.host_instructions = options.host_instructions;
+  session_config.host_system_suffix = options.host_system_suffix;
   session_config.user_bash_working_directory = options.session.cwd;
   session_config.offload_pool = impl->offload_pool.get();
 

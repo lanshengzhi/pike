@@ -288,12 +288,10 @@ TEST_CASE(
     const std::vector<SeedEntry> entries{
         {"r1", gen, "turn-1"},
         {"r2",
-         RuntimeContextDeltaRecord{"tool_activation",
-                                   "activated mcp tool",
-                                   {ts},
-                                   1700000002000,
-                                   {"legacy_tool"},
-                                   R"({"source":"mcp"})"},
+         RuntimeContextDeltaRecord{.kind = "resources_reload",
+                                   .content = "updated mcp summary",
+                                   .timestamp_ms = 1700000002000,
+                                   .details_json = R"({"source":"mcp"})"},
          "turn-1"},
         {"r3", up, "turn-1"},
         {"r4",
@@ -608,8 +606,9 @@ TEST_CASE(
     // SessionInfoRecord must also survive lazy load intact.
     body += EncodeSessionEntryJson(
                 "off_delta", "", "2026-01-01T00:00:00.500Z",
-                RuntimeContextDeltaRecord{
-                    "skill", "off-branch delta", {}, 1700000000000}) +
+                RuntimeContextDeltaRecord{.kind = "skill",
+                                          .content = "off-branch delta",
+                                          .timestamp_ms = 1700000000000}) +
             "\n";
     push("g0",
          SessionGenesisRecord{
@@ -670,8 +669,9 @@ TEST_CASE(
                      .kept_record_count = 6,
                      .tokens_before = 90000,
                  });
-    push("rcd1", RuntimeContextDeltaRecord{
-                     "skill", "post-compaction delta", {}, 1700000090000});
+    push("rcd1", RuntimeContextDeltaRecord{.kind = "skill",
+                                           .content = "post-compaction delta",
+                                           .timestamp_ms = 1700000090000});
     // Off-lineage rename recorded later in file order must still win while
     // keeping a_after as the active branch leaf.
     body += EncodeSessionEntryJson("si_off", "off_delta",

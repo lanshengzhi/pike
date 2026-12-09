@@ -109,6 +109,7 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     REQUIRE(host.has_value());
     CHECK(host->ServerCount() == 2);
     CHECK(FindToolSchema(h.pipeline, "tool_search").has_value());
+    CHECK(FindToolSchema(h.pipeline, "tool_call").has_value());
     CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__cm__echo").has_value());
     CHECK(h.pipeline.HasTool("list_mcp_resources"));
     CHECK(h.pipeline.HasTool("read_mcp_resource"));
@@ -133,12 +134,39 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     CheckHas(ro[2].content, "Hello from MCP resource!");
     CHECK_FALSE(ro[3].success);
 
-    CHECK(h.Call("tool_search", R"({"query":"mcp__cm__echo"})", "ts").success);
-    CHECK(FindToolSchema(h.pipeline, "mcp__cm__echo").has_value());
+    const auto ts_out =
+        h.Call("tool_search", R"({"query":"mcp__cm__echo"})", "ts");
+    REQUIRE(ts_out.success);
+    CheckContainsAll(ts_out.content, {"mcp__cm__echo", "inputSchema"});
+    CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__cm__echo").has_value());
+    const auto tc_out = h.Call(
+        "tool_call",
+        R"({"name":"mcp__cm__echo","arguments":{"text":"via-tool-call"}})",
+        "tc");
+    REQUIRE(tc_out.success);
+    CHECK(tc_out.name == "mcp__cm__echo");
+    CheckHas(tc_out.content, "via-tool-call");
     REQUIRE(host->SetServerExposure("def", ToolExposure::kDirect).has_value());
     CHECK(FindToolSchema(h.pipeline, "mcp__def__echo").has_value());
     REQUIRE(host->DisableServer("def").has_value());
     CHECK_FALSE(h.pipeline.HasTool("mcp__def__echo"));
+  }
+
+  SUBCASE("hyphenated MCP server names preserve hyphens in qualified tools") {
+    FakeMcpHttpServer srv{h.loop};
+    REQUIRE(srv.ok());
+    srv.RequireBearer("top-secret-bearer");
+    auto def = MakeHttpMcpServer("t3-code", srv.McpUrl());
+    def.http.headers.emplace_back("Authorization", "Bearer top-secret-bearer");
+    def.exposure = ToolExposure::kDeferred;
+    auto host = start(CfgOf({def}));
+    REQUIRE(host.has_value());
+    CHECK(h.pipeline.HasTool("mcp__t3-code__echo"));
+    CHECK_FALSE(h.pipeline.HasTool("mcp__t3_code__echo"));
+    const std::string sec = host->RenderMcpServersSection();
+    CheckContainsAll(sec, {"- t3-code", "`mcp__t3-code`"});
+    CheckContainsNone(sec, {"top-secret-bearer", srv.McpUrl(), "http://"});
+    host->Stop();
   }
 }
 
