@@ -1142,15 +1142,26 @@ struct McpHost::Impl {
       return pike::AsyncOp{.op = batch->op};
     }
 
-    auto cancel_fn = [weak, batch, settle]() {
+    auto cancel_fn = [weak, batch]() {
       if (batch->done) return;
+      batch->done = true;
+      auto cb = std::move(batch->on_complete);
+      const pike::OpId op_id = batch->op;
+      pike::EventLoop* loop_ptr = batch->loop;
       if (Impl* live = weak.Get()) {
+        live->RemoveActiveOp(batch->track_id);
         for (ServerEntry* ep : batch->launched) {
-          if (live->ContainsEntry(ep)) ep->connect_slot.Cancel();
+          if (Impl* cur = weak.Get();
+              cur != nullptr && cur->ContainsEntry(ep)) {
+            ep->connect_slot.Cancel();
+          }
         }
-        live->RebuildResourceToolsAndAutoActivation();
+        if (Impl* cur = weak.Get()) {
+          cur->RebuildResourceToolsAndAutoActivation();
+        }
       }
-      settle(Fail(ErrorCode::kCancelled, "Operation aborted"));
+      if (cb) cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
+      if (op_id != 0) loop_ptr->Complete(op_id);
     };
     auto shared_cancel =
         std::make_shared<std::move_only_function<void()>>(std::move(cancel_fn));
