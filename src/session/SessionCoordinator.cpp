@@ -8,6 +8,7 @@
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
 #include "pike/session/SessionMcpAttachment.hpp"
+#include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/Overloaded.hpp"
@@ -409,6 +410,7 @@ ReadModelBase BuildInitialReadModel(
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
   base.active_background_jobs = pipeline.ActiveBackgroundJobs();
+  base.execution_policy = config.execution_policy;
   const TurnTelemetryOptions tel_opts =
       ResolveTelemetryOptions(config, models, current_resources, std::nullopt);
   base.context_occupancy = ComputeContextOccupancy(base, tel_opts);
@@ -585,6 +587,8 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                              std::is_same_v<T, StopBackgroundJob> ||
                              std::is_same_v<T, SetThinkingLevel> ||
                              std::is_same_v<T, SetCachePolicy> ||
+                             std::is_same_v<T, SetExecutionPolicy> ||
+                             std::is_same_v<T, ResolveInteraction> ||
                              std::is_same_v<T, SetQueueMode> ||
                              std::is_same_v<T, SetAutoCompaction> ||
                              std::is_same_v<T, SetAutoRetry> ||
@@ -927,6 +931,34 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
           self->HandleBackgroundJobCompleted(completed);
         }
       });
+  pipeline.SetExecutionPolicy(config.execution_policy);
+  if (config.allow_interactions) {
+    auto request_approval = [](pike::WeakHandle<Impl> owner,
+                               pike::tools::ToolApprovalRequest request,
+                               pike::CancelToken token)
+        -> pike::Task<pike::Result<pike::tools::ToolApprovalDecision>> {
+      co_return co_await pike::AwaitAsyncOp<
+          pike::Result<pike::tools::ToolApprovalDecision>>(
+          std::move(owner),
+          [req = std::move(request)](
+              Impl& cur, std::move_only_function<void(
+                             pike::Result<pike::tools::ToolApprovalDecision>)>
+                             done) mutable -> pike::AsyncOp {
+            return cur.StartToolApproval(std::move(req), std::move(done));
+          },
+          []() -> pike::Result<pike::tools::ToolApprovalDecision> {
+            return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
+          },
+          std::move(token));
+    };
+    pipeline.SetApprovalHandler(
+        [weak, request_approval](pike::tools::ToolApprovalRequest request,
+                                 pike::CancelToken token) {
+          return request_approval(weak, std::move(request), std::move(token));
+        });
+  } else {
+    pipeline.SetApprovalHandler({});
+  }
 }
 
 void SessionCoordinator::Impl::EnqueueSyntheticFollowUp(
@@ -1341,6 +1373,8 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
 
 void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
+  CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed, true);
+  pipeline.ClearSessionGrants();
   const std::string previous_cwd = broker.State().cwd;
   prompt_sections_by_record_id.clear();
   cached_suffix_cwd.clear();
@@ -1874,6 +1908,282 @@ Result<void> SessionCoordinator::Impl::SubmitSetCachePolicy(
   return Ok();
 }
 
+pike::AsyncOp SessionCoordinator::Impl::StartToolApproval(
+    pike::tools::ToolApprovalRequest request,
+    std::move_only_function<
+        void(pike::Result<pike::tools::ToolApprovalDecision>)>
+        on_complete) {
+  auto entry = std::make_shared<PendingApprovalEntry>();
+  entry->seq = next_interaction_seq++;
+  entry->tool_call_id = !request.parent_tool_call_id.empty()
+                            ? request.parent_tool_call_id
+                            : request.tool_call_id;
+  entry->request = std::move(request);
+  entry->complete = std::move(on_complete);
+  approval_queue.push_back(entry);
+
+  const auto weak = lifetime.Weak();
+  if (approval_queue.size() == 1U) {
+    AdvanceApprovalQueue();
+  }
+  if (!weak.Alive() || entry->settled) {
+    return {};
+  }
+  return pike::AsyncOp{
+      .op = entry->seq,
+      .cancel =
+          [weak, entry]() {
+            if (entry->settled) {
+              return;
+            }
+            entry->settled = true;
+            entry->complete = {};
+            Impl* self = weak.Get();
+            if (self == nullptr) {
+              return;
+            }
+            std::erase(self->approval_queue, entry);
+            if (entry->opened) {
+              self->Publish(InteractionResolved{
+                  .interaction_id = entry->interaction_id,
+                  .reason = InteractionCloseReason::kInterrupted,
+              });
+              if (!weak.Alive()) {
+                return;
+              }
+            }
+            self->AdvanceApprovalQueue();
+          },
+  };
+}
+
+void SessionCoordinator::Impl::AdvanceApprovalQueue() {
+  if (advancing_approval_queue) {
+    return;
+  }
+  advancing_approval_queue = true;
+  const auto weak = lifetime.Weak();
+
+  while (weak.Alive() && !approval_queue.empty()) {
+    std::shared_ptr<PendingApprovalEntry> front = approval_queue.front();
+    if (front->settled) {
+      approval_queue.pop_front();
+      continue;
+    }
+    if (front->opened) {
+      break;
+    }
+    const pike::tools::PolicyDisposition disp =
+        pipeline.EvaluateApprovalRequest(front->request);
+    if (disp == pike::tools::PolicyDisposition::kAllow) {
+      approval_queue.pop_front();
+      front->settled = true;
+      if (auto cb = std::move(front->complete)) {
+        cb(pike::tools::ToolApprovalDecision{
+            .kind = pike::tools::ToolApprovalDecisionKind::kAccept});
+      }
+      continue;
+    }
+    if (disp == pike::tools::PolicyDisposition::kDeny) {
+      approval_queue.pop_front();
+      front->settled = true;
+      if (auto cb = std::move(front->complete)) {
+        cb(pike::Fail(pike::ErrorCode::kPermissionDenied,
+                      "Tool '" + front->request.tool_name +
+                          "' is denied by execution policy."));
+      }
+      continue;
+    }
+    front->interaction_id = "int_" + std::to_string(next_interaction_id++);
+    front->turn_id = broker.State().active_turn_id;
+    front->opened = true;
+    Publish(InteractionOpened{
+        .interaction =
+            PendingInteraction{
+                .interaction_id = front->interaction_id,
+                .turn_id = front->turn_id,
+                .tool_call_id = front->tool_call_id,
+                .payload = ToolApprovalInteraction{.request = front->request},
+            },
+    });
+    if (!weak.Alive()) {
+      return;
+    }
+    if (front->settled) {
+      continue;
+    }
+    break;
+  }
+  if (weak.Alive()) {
+    advancing_approval_queue = false;
+  }
+}
+
+void SessionCoordinator::Impl::ReevaluateOpenApproval() {
+  const auto weak = lifetime.Weak();
+  if (approval_queue.empty()) {
+    return;
+  }
+  std::shared_ptr<PendingApprovalEntry> front = approval_queue.front();
+  if (front->settled || !front->opened) {
+    AdvanceApprovalQueue();
+    return;
+  }
+  const pike::tools::PolicyDisposition disp =
+      pipeline.EvaluateApprovalRequest(front->request);
+  if (disp == pike::tools::PolicyDisposition::kAsk) {
+    return;
+  }
+  approval_queue.pop_front();
+  front->settled = true;
+  auto cb = std::move(front->complete);
+  if (disp == pike::tools::PolicyDisposition::kAllow) {
+    Publish(InteractionResolved{
+        .interaction_id = front->interaction_id,
+        .reason = InteractionCloseReason::kPolicyChanged,
+        .resolution =
+            ToolApprovalResolution{
+                .decision =
+                    {.kind = pike::tools::ToolApprovalDecisionKind::kAccept},
+            },
+    });
+    if (!weak.Alive()) {
+      if (cb) {
+        cb(pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
+      }
+      return;
+    }
+    if (cb) {
+      cb(pike::tools::ToolApprovalDecision{
+          .kind = pike::tools::ToolApprovalDecisionKind::kAccept});
+    }
+  } else {
+    Publish(InteractionResolved{
+        .interaction_id = front->interaction_id,
+        .reason = InteractionCloseReason::kPolicyChanged,
+        .resolution = std::nullopt,
+    });
+    if (!weak.Alive()) {
+      if (cb) {
+        cb(pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
+      }
+      return;
+    }
+    if (cb) {
+      cb(pike::Fail(pike::ErrorCode::kPermissionDenied,
+                    "Tool '" + front->request.tool_name +
+                        "' denied by updated execution policy."));
+    }
+  }
+  if (weak.Alive()) {
+    AdvanceApprovalQueue();
+  }
+}
+
+void SessionCoordinator::Impl::CancelAllPendingInteractions(
+    InteractionCloseReason reason, bool publish) {
+  const auto weak = lifetime.Weak();
+  auto pending = std::move(approval_queue);
+  approval_queue.clear();
+  for (std::shared_ptr<PendingApprovalEntry>& entry : pending) {
+    if (!entry || entry->settled) {
+      continue;
+    }
+    entry->settled = true;
+    auto cb = std::move(entry->complete);
+    if (publish && entry->opened && weak.Alive()) {
+      Publish(InteractionResolved{
+          .interaction_id = entry->interaction_id,
+          .reason = reason,
+      });
+    }
+    if (cb) {
+      cb(pike::Fail(pike::ErrorCode::kCancelled, "interaction cancelled"));
+    }
+  }
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSetExecutionPolicy(
+    const SetExecutionPolicy& command) {
+  const auto weak = lifetime.Weak();
+  config.execution_policy = command.policy;
+  pipeline.SetExecutionPolicy(command.policy);
+  Publish(ExecutionPolicyChanged{.policy = command.policy});
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  ReevaluateOpenApproval();
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
+    const ResolveInteraction& command) {
+  if (command.interaction_id.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "interaction_id must not be empty");
+  }
+  if (approval_queue.empty() || !approval_queue.front()->opened ||
+      approval_queue.front()->settled ||
+      approval_queue.front()->interaction_id != command.interaction_id) {
+    return Fail(ErrorCode::kNotFound, "no pending interaction with id '" +
+                                          command.interaction_id + "'");
+  }
+  const auto* approval_res =
+      std::get_if<ToolApprovalResolution>(&command.resolution);
+  if (approval_res == nullptr) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "resolution payload kind does not match pending interaction");
+  }
+
+  const auto weak = lifetime.Weak();
+  std::shared_ptr<PendingApprovalEntry> front = approval_queue.front();
+  approval_queue.pop_front();
+  front->settled = true;
+  auto cb = std::move(front->complete);
+
+  const pike::tools::ToolApprovalDecision decision = approval_res->decision;
+  if (decision.kind ==
+      pike::tools::ToolApprovalDecisionKind::kAcceptForSession) {
+    if (!decision.session_grants.empty()) {
+      pipeline.AddSessionGrants(decision.session_grants);
+    } else {
+      pipeline.AddSessionGrants(front->request.proposed_session_grants);
+    }
+  }
+
+  const InteractionCloseReason close_reason =
+      decision.kind == pike::tools::ToolApprovalDecisionKind::kCancel
+          ? InteractionCloseReason::kInterrupted
+          : InteractionCloseReason::kResponded;
+  Publish(InteractionResolved{
+      .interaction_id = front->interaction_id,
+      .reason = close_reason,
+      .resolution = command.resolution,
+  });
+  if (!weak.Alive()) {
+    if (cb) {
+      cb(pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
+    }
+    return Ok();
+  }
+
+  if (decision.kind == pike::tools::ToolApprovalDecisionKind::kCancel) {
+    (void)SubmitInterruptRun(InterruptRun{});
+    if (cb) {
+      cb(decision);
+    }
+    return Ok();
+  }
+
+  if (cb) {
+    cb(decision);
+  }
+  if (weak.Alive()) {
+    AdvanceApprovalQueue();
+  }
+  return Ok();
+}
+
 CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
   std::string provider = config.provider;
   std::string model_id = config.model;
@@ -2202,6 +2512,10 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
     return Ok();
   }
   Publish(InterruptRequested{});
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  CancelAllPendingInteractions(InteractionCloseReason::kInterrupted, true);
   if (!weak.Alive()) {
     return Ok();
   }
@@ -2554,6 +2868,12 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           [&](const SwitchModel& c) { return SubmitSwitchModel(c); },
           [&](const SetThinkingLevel& c) { return SubmitSetThinkingLevel(c); },
           [&](const SetCachePolicy& c) { return SubmitSetCachePolicy(c); },
+          [&](const SetExecutionPolicy& c) {
+            return SubmitSetExecutionPolicy(c);
+          },
+          [&](const ResolveInteraction& c) {
+            return SubmitResolveInteraction(c);
+          },
           [&](const CompactSession& c) { return SubmitCompact(c); },
           [&](const SetAutoCompaction& c) -> Result<void> {
             const auto weak = lifetime.Weak();
@@ -2644,6 +2964,12 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           },
           [&](const CloseSession&) -> Result<void> {
             const auto weak = lifetime.Weak();
+            CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
+                                         true);
+            if (!weak.Alive()) {
+              return Ok();
+            }
+            pipeline.ClearSessionGrants();
             TerminateBackgroundJobsForLeave("session_closed", true);
             if (weak.Alive()) {
               history.ReleaseLock();
@@ -2706,6 +3032,9 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->catalog_subscription.Reset();
   impl_->pipeline.SetBackgroundJobStartedObserver({});
   impl_->pipeline.SetBackgroundJobCompletedObserver({});
+  impl_->pipeline.SetApprovalHandler({});
+  impl_->CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
+                                      false);
   impl_->TerminateBackgroundJobsForLeave("session_teardown", false);
   impl_->ShutdownActiveRun();
   impl_->active_user_bash.Cancel();

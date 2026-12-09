@@ -5,7 +5,9 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/Interaction.hpp"
 #include "pike/session/PromptQueue.hpp"
+#include "pike/tools/ExecutionPolicy.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -212,6 +214,22 @@ struct UpdateUserSettings {
   pike::config::UserSettingsPatch patch{};
 };
 
+// Hot-switches the declarative Execution Policy anytime (including mid-run)
+// with zero Session Genesis or <system_reminder> KV-cache perturbation. Clears
+// all ephemeral session grants and immediately re-evaluates pending approvals.
+struct SetExecutionPolicy {
+  static constexpr std::string_view kKind = "set_execution_policy";
+  pike::tools::ExecutionPolicy policy{};
+};
+
+// Resolves one open Interaction Request (such as a Tool Approval) by
+// `interaction_id`. Allowed anytime while the session is open.
+struct ResolveInteraction {
+  static constexpr std::string_view kKind = "resolve_interaction";
+  std::string interaction_id{};
+  InteractionResolutionPayload resolution{};
+};
+
 struct CloseSession {
   static constexpr std::string_view kKind = "close_session";
 };
@@ -219,12 +237,13 @@ struct CloseSession {
 using SessionCommand =
     std::variant<SubmitPrompt, InterruptRun, ResumeRun, SwitchBranch,
                  RunUserBash, AbortUserBash, StopBackgroundJob, SwitchModel,
-                 SetThinkingLevel, SetCachePolicy, CompactSession,
-                 SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
-                 AppendBranchSummary, ClearQueuedPrompts, NewSession,
-                 ResumeSession, SetSessionName, SetEntryLabel, ForkSession,
-                 CloneSession, ImportSession, ExportSession, SetProjectTrust,
-                 ReloadResources, ManageMcp, UpdateUserSettings, CloseSession>;
+                 SetThinkingLevel, SetCachePolicy, SetExecutionPolicy,
+                 ResolveInteraction, CompactSession, SetAutoCompaction,
+                 SetQueueMode, SetAutoRetry, AbortRetry, AppendBranchSummary,
+                 ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
+                 SetEntryLabel, ForkSession, CloneSession, ImportSession,
+                 ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
+                 UpdateUserSettings, CloseSession>;
 
 inline constexpr auto kSessionCommandKinds =
     variant_detail::MakeVariantKinds<SessionCommand>(

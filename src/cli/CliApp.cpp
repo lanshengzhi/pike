@@ -737,6 +737,8 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
       .background_tasks_enabled = is_tui || is_rpc,
       .offline = offline,
       .prepare_exec_catalog = !is_tui,
+      .execution_policy = pike::tools::ExecutionPolicy::FullAccess(),
+      .allow_interactions = is_tui || is_rpc,
   };
   plan.prompt_parts = std::move(o.prompt_parts);
   if (is_tui) {

@@ -380,6 +380,8 @@ Status RegisterServerTools(ToolPipeline& pipeline, McpToolSource& source,
         .exposure =
             ResolveMcpToolExposure(def.exposure, def.tool_exposure, tool.name),
         .tool_namespace = std::move(ns_info),
+        .mcp_server = server,
+        .mcp_tool_name = tool.name,
         .output_schema_json =
             tool.output_schema_json.empty()
                 ? std::nullopt
@@ -454,6 +456,7 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
                "Optionally filter by server name and paginate with cursor.",
            .parameters_json = list_schema},
       .exposure = exposure,
+      .read_only = true,
       .start =
           [&loop, shared](const ToolCallRequest& req,
                           DynamicTool::CompletionCallback cb) {
@@ -485,6 +488,7 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
                      "MCP servers.",
                  .parameters_json = list_schema},
       .exposure = exposure,
+      .read_only = true,
       .start =
           [&loop, shared](const ToolCallRequest& req,
                           DynamicTool::CompletionCallback cb) {
@@ -520,6 +524,7 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
                "Read a specific MCP resource by server name and resource URI.",
            .parameters_json = read_schema},
       .exposure = exposure,
+      .read_only = true,
       .start =
           [shared](const ToolCallRequest& req,
                    DynamicTool::CompletionCallback cb) {

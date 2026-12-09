@@ -1,0 +1,248 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pike::tools {
+
+enum class PolicyDisposition : std::uint8_t {
+  kAllow = 0,
+  kAsk,
+  kDeny,
+};
+
+[[nodiscard]] constexpr std::string_view PolicyDispositionName(
+    PolicyDisposition disposition) noexcept {
+  switch (disposition) {
+    case PolicyDisposition::kAllow:
+      return "allow";
+    case PolicyDisposition::kAsk:
+      return "ask";
+    case PolicyDisposition::kDeny:
+      return "deny";
+  }
+  return "deny";
+}
+
+[[nodiscard]] constexpr std::optional<PolicyDisposition> ParsePolicyDisposition(
+    std::string_view name) noexcept {
+  if (name == "allow") return PolicyDisposition::kAllow;
+  if (name == "ask") return PolicyDisposition::kAsk;
+  if (name == "deny") return PolicyDisposition::kDeny;
+  return std::nullopt;
+}
+
+enum class ToolCategory : std::uint8_t {
+  kReadWorkspace = 0,
+  kReadOutsideWorkspace,
+  kEditWorkspace,
+  kEditOutsideWorkspace,
+  kBash,
+  kMcpReadOnly,
+  kMcpMutating,
+  kOtherDynamic,
+  kAutoAllowed,
+};
+
+[[nodiscard]] constexpr std::string_view ToolCategoryName(
+    ToolCategory category) noexcept {
+  switch (category) {
+    case ToolCategory::kReadWorkspace:
+      return "read_workspace";
+    case ToolCategory::kReadOutsideWorkspace:
+      return "read_outside_workspace";
+    case ToolCategory::kEditWorkspace:
+      return "edit_workspace";
+    case ToolCategory::kEditOutsideWorkspace:
+      return "edit_outside_workspace";
+    case ToolCategory::kBash:
+      return "bash";
+    case ToolCategory::kMcpReadOnly:
+      return "mcp_read_only";
+    case ToolCategory::kMcpMutating:
+      return "mcp_mutating";
+    case ToolCategory::kOtherDynamic:
+      return "other_dynamic";
+    case ToolCategory::kAutoAllowed:
+      return "auto_allowed";
+  }
+  return "other_dynamic";
+}
+
+// Per-MCP-server declarative authorization rule. Specific tool rules take
+// precedence over server-level read_only / mutating overrides, which in turn
+// take precedence over ExecutionPolicy's default mcp_read_only / mcp_mutating
+// dispositions.
+struct McpServerPolicyRule {
+  std::optional<PolicyDisposition> read_only{};
+  std::optional<PolicyDisposition> mutating{};
+  // Keyed by unqualified MCP tool name (preferred) or qualified tool name.
+  std::map<std::string, PolicyDisposition> tool_rules{};
+
+  bool operator==(const McpServerPolicyRule&) const = default;
+};
+
+// Host-neutral declarative Execution Policy governing Tool Pipeline calls
+// (direct, deferred `tool_call`, and nested `codemode` calls). Strictly
+// orthogonal to startup Project Trust and Plan Mode.
+struct ExecutionPolicy {
+  PolicyDisposition read_workspace{PolicyDisposition::kAllow};
+  PolicyDisposition read_outside_workspace{PolicyDisposition::kAllow};
+  PolicyDisposition edit_workspace{PolicyDisposition::kAllow};
+  PolicyDisposition edit_outside_workspace{PolicyDisposition::kAllow};
+  PolicyDisposition bash{PolicyDisposition::kAllow};
+  PolicyDisposition mcp_read_only{PolicyDisposition::kAllow};
+  PolicyDisposition mcp_mutating{PolicyDisposition::kAllow};
+  PolicyDisposition other_dynamic{PolicyDisposition::kAllow};
+  // Additional allowed roots beyond the session workspace root
+  // (`[cwd, ...extra_roots]`). Every root is canonicalized via realpath;
+  // invalid roots are ignored (fail closed).
+  std::vector<std::string> extra_roots{};
+  // Per-MCP-server and per-tool authorization overrides.
+  std::map<std::string, McpServerPolicyRule> mcp_server_rules{};
+  // Top-level per-tool overrides (e.g., qualified MCP tool names). Cannot
+  // override universal auto-allowed tools (`tool_search`, `bash_stop`).
+  std::map<std::string, PolicyDisposition> tool_rules{};
+  // Informational preset label ("full_access" | "auto_accept_edits" |
+  // "approval_required" | custom). Evaluation depends solely on the
+  // declarative fields above.
+  std::string preset{};
+
+  [[nodiscard]] static ExecutionPolicy FullAccess(
+      std::vector<std::string> extra_roots = {}) {
+    ExecutionPolicy p{};
+    p.extra_roots = std::move(extra_roots);
+    p.preset = "full_access";
+    return p;
+  }
+
+  [[nodiscard]] static ExecutionPolicy AutoAcceptEdits(
+      std::vector<std::string> extra_roots = {}) {
+    ExecutionPolicy p{};
+    p.read_workspace = PolicyDisposition::kAllow;
+    p.read_outside_workspace = PolicyDisposition::kAsk;
+    p.edit_workspace = PolicyDisposition::kAllow;
+    p.edit_outside_workspace = PolicyDisposition::kAsk;
+    p.bash = PolicyDisposition::kAsk;
+    p.mcp_read_only = PolicyDisposition::kAllow;
+    p.mcp_mutating = PolicyDisposition::kAsk;
+    p.other_dynamic = PolicyDisposition::kAsk;
+    p.extra_roots = std::move(extra_roots);
+    p.preset = "auto_accept_edits";
+    return p;
+  }
+
+  [[nodiscard]] static ExecutionPolicy ApprovalRequired(
+      std::vector<std::string> extra_roots = {}) {
+    ExecutionPolicy p{};
+    p.read_workspace = PolicyDisposition::kAllow;
+    p.read_outside_workspace = PolicyDisposition::kAsk;
+    p.edit_workspace = PolicyDisposition::kAsk;
+    p.edit_outside_workspace = PolicyDisposition::kAsk;
+    p.bash = PolicyDisposition::kAsk;
+    p.mcp_read_only = PolicyDisposition::kAsk;
+    p.mcp_mutating = PolicyDisposition::kAsk;
+    p.other_dynamic = PolicyDisposition::kAsk;
+    p.extra_roots = std::move(extra_roots);
+    p.preset = "approval_required";
+    return p;
+  }
+
+  bool operator==(const ExecutionPolicy&) const = default;
+};
+
+enum class SessionGrantKind : std::uint8_t {
+  kWorkspaceEdits = 0,
+  kOutsideReadDir,
+  kOutsideEditDir,
+  kBash,
+  kMcpTool,
+  kMcpServerReadOnly,
+  kDynamicTool,
+};
+
+// Narrow, ephemeral session-scoped grant recorded by `accept_for_session` and
+// automatically cleared whenever Execution Policy changes or the session
+// resets.
+struct SessionGrant {
+  SessionGrantKind kind{SessionGrantKind::kWorkspaceEdits};
+  // Canonical parent directory for kOutsideReadDir / kOutsideEditDir.
+  std::string directory{};
+  // MCP server name for kMcpTool / kMcpServerReadOnly.
+  std::string mcp_server{};
+  // Tool name for kMcpTool / kDynamicTool.
+  std::string tool_name{};
+  // Self-describing human-readable label for UI / External Host presentation.
+  std::string label{};
+
+  bool operator==(const SessionGrant&) const = default;
+};
+
+enum class ToolApprovalDecisionKind : std::uint8_t {
+  kAccept = 0,
+  kAcceptForSession,
+  kDecline,
+  kCancel,
+};
+
+[[nodiscard]] constexpr std::string_view ToolApprovalDecisionKindName(
+    ToolApprovalDecisionKind kind) noexcept {
+  switch (kind) {
+    case ToolApprovalDecisionKind::kAccept:
+      return "accept";
+    case ToolApprovalDecisionKind::kAcceptForSession:
+      return "accept_for_session";
+    case ToolApprovalDecisionKind::kDecline:
+      return "decline";
+    case ToolApprovalDecisionKind::kCancel:
+      return "cancel";
+  }
+  return "decline";
+}
+
+struct ToolApprovalDecision {
+  ToolApprovalDecisionKind kind{ToolApprovalDecisionKind::kDecline};
+  // Optional operator feedback attached when `kind == kDecline`.
+  std::string feedback{};
+  // Optional explicit grants for `kAcceptForSession` (defaults to the request's
+  // `proposed_session_grants` when empty).
+  std::vector<SessionGrant> session_grants{};
+
+  bool operator==(const ToolApprovalDecision&) const = default;
+};
+
+struct ToolApprovalRequest {
+  std::string tool_call_id{};
+  // Parent `codemode` tool_call_id when `nested_in_codemode` is true.
+  std::string parent_tool_call_id{};
+  std::string tool_name{};
+  std::string arguments_json{};
+  ToolCategory category{ToolCategory::kOtherDynamic};
+  bool nested_in_codemode{false};
+  bool unwrapped_tool_call{false};
+  // Target paths evaluated up front (canonicalized when resolvable; raw
+  // resolved path when canonicalization failed closed).
+  std::vector<std::string> target_paths{};
+  // Subset of `target_paths` falling outside allowed roots (including symlink
+  // escapes and unresolvable targets).
+  std::vector<std::string> outside_root_paths{};
+  // True when `target_paths` includes at least one path inside allowed roots.
+  bool touches_workspace{false};
+  // Command string for `bash`.
+  std::string command{};
+  // Resolved MCP server and raw tool name for MCP tools.
+  std::optional<std::string> mcp_server{};
+  std::optional<std::string> mcp_tool_name{};
+  bool read_only{false};
+  // Narrow self-describing session grants proposed for `accept_for_session`.
+  std::vector<SessionGrant> proposed_session_grants{};
+  std::string reason{};
+
+  bool operator==(const ToolApprovalRequest&) const = default;
+};
+
+}  // namespace pike::tools

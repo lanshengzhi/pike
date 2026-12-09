@@ -465,7 +465,11 @@ int RunPrintMode(const PrintOptions& options) {
     detail::EmitErr("Error: no prompt provided");
     return 2;
   }
-  auto ch_res = headless_detail::OpenHeadlessRuntime(options.runtime);
+  pike::frontend::SessionChannel::Options runtime_opts = options.runtime;
+  // Batch CLI runs (`-p`, `--mode json`) have no interactive operator loop and
+  // must fail closed if an `ask` policy rule fires.
+  runtime_opts.allow_interactions = false;
+  auto ch_res = headless_detail::OpenHeadlessRuntime(runtime_opts);
   if (!ch_res) {
     detail::EmitErr(pike::FormatError(ch_res.error()));
     return 2;

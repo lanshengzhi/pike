@@ -544,6 +544,19 @@ struct SessionCoordinator::Impl {
 
   struct PromptRun;
 
+  struct PendingApprovalEntry {
+    std::uint64_t seq{0};
+    std::string interaction_id{};
+    std::string turn_id{};
+    std::string tool_call_id{};
+    pike::tools::ToolApprovalRequest request{};
+    std::move_only_function<void(
+        pike::Result<pike::tools::ToolApprovalDecision>)>
+        complete{};
+    bool opened{false};
+    bool settled{false};
+  };
+
   Impl(pike::EventLoop& loop_ref, pike::ai::ModelRuntime& models_ref,
        pike::tools::ToolPipeline& pipeline_ref, std::unique_ptr<Owned> owned_in,
        SessionCoordinator::Config cfg);
@@ -636,6 +649,17 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
+  Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
+  Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
+  pike::AsyncOp StartToolApproval(
+      pike::tools::ToolApprovalRequest request,
+      std::move_only_function<
+          void(pike::Result<pike::tools::ToolApprovalDecision>)>
+          on_complete);
+  void AdvanceApprovalQueue();
+  void ReevaluateOpenApproval();
+  void CancelAllPendingInteractions(InteractionCloseReason reason,
+                                    bool publish);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitUserBash(const RunUserBash& command);
   Result<void> SubmitStopBackgroundJob(const StopBackgroundJob& command);
@@ -680,6 +704,10 @@ struct SessionCoordinator::Impl {
       prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
   std::uint64_t next_bg_stop_id{1};
+  std::uint64_t next_interaction_seq{1};
+  std::uint64_t next_interaction_id{1};
+  std::deque<std::shared_ptr<PendingApprovalEntry>> approval_queue{};
+  bool advancing_approval_queue{false};
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_bg_stop_ops{};
   bool cached_suffix_initialized{false};
   std::string cached_suffix_cwd{};

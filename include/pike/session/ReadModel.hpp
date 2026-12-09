@@ -11,10 +11,12 @@
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/Interaction.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/BackgroundJob.hpp"
+#include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/McpHost.hpp"
 
 #include <cstddef>
@@ -93,6 +95,7 @@ struct ActiveToolExecution {
   std::string stdout_tail{};
   std::string stderr_tail{};
   std::string progress_json{};
+  std::optional<std::string> awaiting_interaction_id{};
   bool operator==(const ActiveToolExecution&) const = default;
 };
 
@@ -228,6 +231,12 @@ struct ReadModelBase {
   std::string streaming_reasoning{};
   std::vector<ActiveToolExecution> active_tools{};
   std::vector<ActiveBackgroundJob> active_background_jobs{};
+  // Active declarative Execution Policy governing Tool Pipeline calls.
+  // Strictly orthogonal to Project Trust (`resources.project_trusted`).
+  pike::tools::ExecutionPolicy execution_policy{};
+  // Open Interaction Requests awaiting operator / External Host resolution
+  // (FIFO-serialized for Tool Approvals).
+  std::vector<PendingInteraction> pending_interactions{};
   ReadRecoveryState recovery{};
   // Steering/Follow-Up messages accepted but not yet injected into the active
   // (or next) Prompt Run, in submission order. This is the authoritative queue
@@ -563,6 +572,30 @@ struct TurnTelemetryUpdated {
   bool operator==(const TurnTelemetryUpdated&) const = default;
 };
 
+// Published whenever Execution Policy is hot-switched via SetExecutionPolicy.
+struct ExecutionPolicyChanged {
+  static constexpr std::string_view kKind = "execution_policy_changed";
+  pike::tools::ExecutionPolicy policy{};
+  bool operator==(const ExecutionPolicyChanged&) const = default;
+};
+
+// Published when an Interaction Request enters `pending_interactions` and
+// awaits operator / External Host resolution.
+struct InteractionOpened {
+  static constexpr std::string_view kKind = "interaction_opened";
+  PendingInteraction interaction{};
+  bool operator==(const InteractionOpened&) const = default;
+};
+
+// Published when an open Interaction Request is resolved or cancelled.
+struct InteractionResolved {
+  static constexpr std::string_view kKind = "interaction_resolved";
+  std::string interaction_id{};
+  InteractionCloseReason reason{InteractionCloseReason::kResponded};
+  std::optional<InteractionResolutionPayload> resolution{};
+  bool operator==(const InteractionResolved&) const = default;
+};
+
 struct SessionClosed {
   static constexpr std::string_view kKind = "session_closed";
   bool operator==(const SessionClosed&) const = default;
@@ -577,7 +610,8 @@ using ReadModelPatchPayload = std::variant<
     RecoveryRetryCountdown, RecoveryRetryStarted, CompactionStarted,
     CompactionFinished, SessionSettingsChanged, RunFinished, SessionReplaced,
     SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
-    TurnTelemetryUpdated, SessionClosed>;
+    TurnTelemetryUpdated, ExecutionPolicyChanged, InteractionOpened,
+    InteractionResolved, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(
