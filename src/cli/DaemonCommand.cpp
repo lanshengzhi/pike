@@ -5,6 +5,7 @@
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/cli/HostProtocol.hpp"
+#include "pike/cli/ProbeCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/SessionSpec.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -145,6 +146,8 @@ struct DaemonRequestWire {
   std::vector<std::string> prompts{};
   std::vector<DaemonImageWire> images{};
   bool force{false};
+  bool refresh{false};
+  std::optional<bool> project_trust_override{};
   bool stream_events{false};
   // Shorthand session fields for `pike daemon exec` / control requests when
   // `session_spec` is omitted:
@@ -192,6 +195,8 @@ struct DaemonRequestWire {
         Field("prompts", &T::prompts),
         Field("images", &T::images),
         Field("force", &T::force),
+        Field("refresh", &T::refresh),
+        Field("project_trust_override", &T::project_trust_override),
         Field("stream_events", &T::stream_events),
         Field("cwd", &T::cwd),
         Field("provider", &T::provider),
@@ -365,6 +370,21 @@ std::string MakeOkResponse(const std::optional<std::string>& id,
     fn(w);
     w.EndObject();
   }
+  w.EndObject();
+  return w.Finish();
+}
+
+template <typename WireT>
+std::string MakeOkStructResponse(const std::optional<std::string>& id,
+                                 std::string_view command, const WireT& data) {
+  pike::json::Writer w;
+  w.BeginObject();
+  if (id.has_value()) w.Field("id", *id);
+  w.Field("type", "response");
+  w.Field("command", command);
+  w.Field("success", true);
+  w.Key("data");
+  pike::json::ToJson(w, data);
   w.EndObject();
   return w.Finish();
 }
@@ -1082,6 +1102,7 @@ struct DaemonServer::Impl {
       }
     }
     clients.clear();
+    CancelAllPendingProbes();
     sessions.clear();
     shared_http.reset();
     if (socket_bound) {
@@ -1263,6 +1284,8 @@ struct DaemonServer::Impl {
     }
 
     const auto weak = lifetime.Weak();
+    CancelClientProbes(cid);
+    if (!weak.Alive()) return;
     if (closing->host_endpoint) {
       closing->host_endpoint->SetOnIdle({});
       closing->host_endpoint->RequestShutdown();
@@ -2692,6 +2715,16 @@ struct DaemonServer::Impl {
       return;
     }
 
+    if (req.type == "daemon_probe") {
+      HandleDaemonProbe(cid, req);
+      return;
+    }
+
+    if (req.type == "daemon_workspace_snapshot") {
+      HandleDaemonWorkspaceSnapshot(cid, req);
+      return;
+    }
+
     if (req.type == "daemon_shutdown") {
       SendLine(cid,
                daemon_detail::MakeOkResponse(
@@ -2705,6 +2738,164 @@ struct DaemonServer::Impl {
     SendLine(cid, daemon_detail::MakeErrorResponse(
                       req.id, req.type.empty() ? "unknown" : req.type,
                       "unsupported daemon command '" + req.type + "'"));
+  }
+
+  struct PendingProbeOp {
+    std::uint64_t client_id{0};
+    pike::CancelSource cancel{};
+    pike::AsyncOp task_op{};
+  };
+
+  pike::Status EnsureSharedHttp() {
+    if (shared_http != nullptr) {
+      return pike::Ok();
+    }
+    PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
+                          pike::HttpClient::Create(loop));
+    shared_http = std::make_unique<pike::HttpClient>(std::move(created_http));
+    return pike::Ok();
+  }
+
+  void CancelAllPendingProbes() {
+    auto ops = std::move(pending_probes);
+    pending_probes.clear();
+    for (auto& [_, entry] : ops) {
+      entry.cancel.Cancel();
+      entry.task_op.Cancel();
+    }
+  }
+
+  void CancelClientProbes(std::uint64_t cid) {
+    std::vector<PendingProbeOp> doomed;
+    for (auto it = pending_probes.begin(); it != pending_probes.end();) {
+      if (it->second.client_id == cid) {
+        doomed.push_back(std::move(it->second));
+        it = pending_probes.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto& entry : doomed) {
+      entry.cancel.Cancel();
+      entry.task_op.Cancel();
+    }
+  }
+
+  void HandleDaemonProbe(std::uint64_t cid,
+                         const daemon_detail::DaemonRequestWire& req) {
+    if (const pike::Status http_st = EnsureSharedHttp(); !http_st.has_value()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_probe", http_st.error().Format(), {},
+                        ErrorCodeSnakeName(http_st.error().code)));
+      return;
+    }
+
+    ProbeOptions probe_opts{
+        .cwd = req.cwd,
+        .config_dir = options.runtime.resources.config_dir,
+        .refresh = req.refresh,
+        .offline = req.offline.value_or(options.runtime.offline),
+        .project_trust_override = req.project_trust_override,
+    };
+
+    const std::uint64_t op_id = ++next_probe_op_id;
+    auto& slot = pending_probes[op_id];
+    slot.client_id = cid;
+    pike::CancelToken token = slot.cancel.Token();
+
+    const auto weak = lifetime.Weak();
+    const std::optional<std::string> req_id = req.id;
+    pike::AsyncOp started = pike::StartTask(
+        loop, RunProbeAsync(*shared_http, std::move(probe_opts), token),
+        [weak, op_id, cid, req_id](pike::Result<ProbeResultWire> res) {
+          Impl* self = weak.Get();
+          if (self == nullptr) return;
+          pike::AsyncOp completed_op;
+          if (const auto it = self->pending_probes.find(op_id);
+              it != self->pending_probes.end()) {
+            completed_op = std::move(it->second.task_op);
+            self->pending_probes.erase(it);
+          }
+          if (!self->clients.contains(cid)) return;
+          if (!res.has_value()) {
+            self->SendLine(cid,
+                           daemon_detail::MakeErrorResponse(
+                               req_id, "daemon_probe", res.error().Format(), {},
+                               ErrorCodeSnakeName(res.error().code)));
+            return;
+          }
+          self->SendLine(cid, daemon_detail::MakeOkStructResponse(
+                                  req_id, "daemon_probe", *res));
+        });
+    if (weak.Alive()) {
+      if (const auto it = pending_probes.find(op_id);
+          it != pending_probes.end()) {
+        it->second.task_op = std::move(started);
+      }
+    }
+  }
+
+  void HandleDaemonWorkspaceSnapshot(
+      std::uint64_t cid, const daemon_detail::DaemonRequestWire& req) {
+    if (req.cwd.empty()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_workspace_snapshot",
+                        "daemon_workspace_snapshot requires non-empty 'cwd'",
+                        {}, "invalid_argument"));
+      return;
+    }
+    if (const pike::Status http_st = EnsureSharedHttp(); !http_st.has_value()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_workspace_snapshot",
+                        http_st.error().Format(), {},
+                        ErrorCodeSnakeName(http_st.error().code)));
+      return;
+    }
+
+    WorkspaceSnapshotOptions ws_opts{
+        .cwd = req.cwd,
+        .config_dir = options.runtime.resources.config_dir,
+        .refresh = req.refresh,
+        .offline = req.offline.value_or(options.runtime.offline),
+        .project_trust_override = req.project_trust_override,
+    };
+
+    const std::uint64_t op_id = ++next_probe_op_id;
+    auto& slot = pending_probes[op_id];
+    slot.client_id = cid;
+    pike::CancelToken token = slot.cancel.Token();
+
+    const auto weak = lifetime.Weak();
+    const std::optional<std::string> req_id = req.id;
+    pike::AsyncOp started = pike::StartTask(
+        loop,
+        RunWorkspaceSnapshotAsync(*shared_http, std::move(ws_opts), token),
+        [weak, op_id, cid, req_id](pike::Result<ProbeWorkspaceWire> res) {
+          Impl* self = weak.Get();
+          if (self == nullptr) return;
+          pike::AsyncOp completed_op;
+          if (const auto it = self->pending_probes.find(op_id);
+              it != self->pending_probes.end()) {
+            completed_op = std::move(it->second.task_op);
+            self->pending_probes.erase(it);
+          }
+          if (!self->clients.contains(cid)) return;
+          if (!res.has_value()) {
+            self->SendLine(cid, daemon_detail::MakeErrorResponse(
+                                    req_id, "daemon_workspace_snapshot",
+                                    res.error().Format(), {},
+                                    ErrorCodeSnakeName(res.error().code)));
+            return;
+          }
+          self->SendLine(cid, daemon_detail::MakeOkStructResponse(
+                                  req_id, "daemon_workspace_snapshot", *res));
+        });
+    if (weak.Alive()) {
+      if (const auto it = pending_probes.find(op_id);
+          it != pending_probes.end()) {
+        it->second.task_op = std::move(started);
+      }
+    }
   }
 
   pike::EventLoop& loop;
@@ -2724,13 +2915,15 @@ struct DaemonServer::Impl {
   std::uint64_t next_client_id{0};
   std::uint64_t next_ephemeral_id{0};
   std::uint64_t next_activity_seq{0};
+  std::uint64_t next_probe_op_id{0};
   std::uint64_t requests_handled{0};
   std::string in_session_event_key{};
   std::optional<pike::EventLoop::Deadline> idle_sweep_deadline{};
   // Declared in strict RAII teardown order (reverse destruction):
-  // idle_sweep_timer -> clients -> sessions -> shared_http.
+  // idle_sweep_timer -> clients -> pending_probes -> sessions -> shared_http.
   std::unique_ptr<pike::HttpClient> shared_http{};
   std::unordered_map<std::string, std::unique_ptr<ResidentSession>> sessions{};
+  std::unordered_map<std::uint64_t, PendingProbeOp> pending_probes{};
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};
   pike::ScopedLoopTimer idle_sweep_timer{};
 };

@@ -7,6 +7,6 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${PIKE_BUILD_DIR:-${REPO_ROOT}/build/dev}"
 
-cmake --build "${BUILD_DIR}" --target pike pike_fake_mcp_server pike_tests
+cmake --build "${BUILD_DIR}" --target pike pike_fake_mcp_server pike_fake_mcp_http_server pike_tests
 PIKE_UPDATE_GOLDEN=1 "${BUILD_DIR}/pike_tests" --test-case="*Host Protocol Golden*"
-echo "Updated Host Protocol golden fixtures under ${REPO_ROOT}/tests/fixtures/host_protocol/"
+echo "Updated Host Protocol and Probe golden fixtures under ${REPO_ROOT}/tests/fixtures/host_protocol/"

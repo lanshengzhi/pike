@@ -536,6 +536,7 @@ std::string FormatPikeHelp() {
       "  pike --list-models [SEARCH] [--offline] [--refresh] [--all]\n"
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
       "  pike daemon <start|status|stop|sessions|exec> [OPTIONS]\n"
+      "  pike probe [OPTIONS]\n"
       "  pike provider <list|add|remove|login|logout|test>\n"
       "  pike mcp <add|remove|list|login|logout>\n\n"
       "Options:\n"
@@ -567,6 +568,9 @@ std::string FormatPikeHelp() {
       out, "daemon",
       "Run or query resident Unix-socket daemon (start|status|stop|sessions|"
       "exec)");
+  detail::AppendHelpRow(
+      out, "probe",
+      "Emit offline-first JSON health, provider, and Model Catalog probe");
   detail::AppendHelpRow(
       out, "provider",
       "Manage LLM providers and credentials (list|add|remove|login|logout|"
@@ -610,19 +614,22 @@ Result<std::optional<CliPlan>> TryParseLeadingSubcommand(
     }
     ++i;
   }
-  if (i >= args.size() || (args[i] != "mcp" && args[i] != "provider" &&
-                           args[i] != "session" && args[i] != "daemon")) {
+  if (i >= args.size() ||
+      (args[i] != "mcp" && args[i] != "provider" && args[i] != "probe" &&
+       args[i] != "session" && args[i] != "daemon")) {
     return std::optional<CliPlan>{std::nullopt};
   }
   const std::string_view sub = args[i];
   const auto tail = args.subspan(i + 1);
-  if (sub == "mcp" || sub == "provider" || sub == "daemon") {
+  if (sub == "mcp" || sub == "provider" || sub == "probe" || sub == "daemon") {
     CliPlan plan{.action = sub == "mcp"        ? CliAction::kMcp
                            : sub == "provider" ? CliAction::kProvider
+                           : sub == "probe"    ? CliAction::kProbe
                                                : CliAction::kDaemon,
                  .agent_dir = std::move(leading_agent_dir)};
     auto& target_args = sub == "mcp"        ? plan.mcp_args
                         : sub == "provider" ? plan.provider_args
+                        : sub == "probe"    ? plan.probe_args
                                             : plan.daemon_args;
     target_args.assign(tail.begin(), tail.end());
     return std::optional<CliPlan>{std::move(plan)};

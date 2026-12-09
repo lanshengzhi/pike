@@ -22,7 +22,8 @@ bool PathExists(const std::string& p) {
   return std::filesystem::exists(p, ec);
 }
 
-ToolCallRequest Req(std::string id, std::string name, std::string args = "{}") {
+ToolCallRequest EpReq(std::string id, std::string name,
+                      std::string args = "{}") {
   return {.id = std::move(id),
           .name = std::move(name),
           .arguments = std::move(args)};
@@ -72,15 +73,15 @@ TEST_CASE(
 
     // Workspace and extra_root reads auto-allow without prompting.
     auto r_in = ExecuteBatchSync(
-        loop, pipe, Reqs{Req("r1", "read", R"({"path":"in.txt"})")});
+        loop, pipe, Reqs{EpReq("r1", "read", R"({"path":"in.txt"})")});
     REQUIRE(r_in.size() == 1U);
     CHECK(r_in[0].success);
     CHECK(prompts.empty());
 
     auto r_extra = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("r2", "read",
-                 R"({"path":")" + extra.Path() + R"(/extra.txt"})")});
+        Reqs{EpReq("r2", "read",
+                   R"({"path":")" + extra.Path() + R"(/extra.txt"})")});
     REQUIRE(r_extra.size() == 1U);
     CHECK(r_extra[0].success);
     CHECK(prompts.empty());
@@ -88,8 +89,8 @@ TEST_CASE(
     // Outside-workspace read prompts with kReadOutsideWorkspace.
     auto r_out = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("r3", "read",
-                 R"({"path":")" + outside.Path() + R"(/out.txt"})")});
+        Reqs{EpReq("r3", "read",
+                   R"({"path":")" + outside.Path() + R"(/out.txt"})")});
     REQUIRE(r_out.size() == 1U);
     CHECK(r_out[0].success);
     REQUIRE(prompts.size() == 1U);
@@ -101,7 +102,7 @@ TEST_CASE(
     prompts.clear();
     auto w1 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("w1", "write", R"({"path":"w.txt","content":"one"})")});
+        Reqs{EpReq("w1", "write", R"({"path":"w.txt","content":"one"})")});
     REQUIRE(w1.size() == 1U);
     CHECK(w1[0].success);
     REQUIRE(prompts.size() == 1U);
@@ -111,14 +112,14 @@ TEST_CASE(
     pipe.SetExecutionPolicy(ExecutionPolicy::AutoAcceptEdits({extra.Path()}));
     auto w2 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("w2", "write", R"({"path":"w.txt","content":"two"})")});
+        Reqs{EpReq("w2", "write", R"({"path":"w.txt","content":"two"})")});
     REQUIRE(w2.size() == 1U);
     CHECK(w2[0].success);
     CHECK(prompts.empty());
 
     // Bash still prompts in AutoAcceptEdits, auto-allows in FullAccess.
     auto b1 = ExecuteBatchSync(
-        loop, pipe, Reqs{Req("b1", "bash", R"({"command":"echo ok"})")});
+        loop, pipe, Reqs{EpReq("b1", "bash", R"({"command":"echo ok"})")});
     REQUIRE(b1.size() == 1U);
     CHECK(b1[0].success);
     REQUIRE(prompts.size() == 1U);
@@ -128,7 +129,7 @@ TEST_CASE(
     prompts.clear();
     pipe.SetExecutionPolicy(ExecutionPolicy::FullAccess());
     auto b2 = ExecuteBatchSync(
-        loop, pipe, Reqs{Req("b2", "bash", R"({"command":"echo full"})")});
+        loop, pipe, Reqs{EpReq("b2", "bash", R"({"command":"echo full"})")});
     REQUIRE(b2.size() == 1U);
     CHECK(b2[0].success);
     CHECK(prompts.empty());
@@ -160,7 +161,7 @@ TEST_CASE(
 
     // Direct symlink read fails closed as kPermissionDenied.
     auto r1 = ExecuteBatchSync(
-        loop, pipe, Reqs{Req("s1", "read", R"({"path":"escape_file.txt"})")});
+        loop, pipe, Reqs{EpReq("s1", "read", R"({"path":"escape_file.txt"})")});
     REQUIRE(r1.size() == 1U);
     CHECK_FALSE(r1[0].success);
     CHECK(r1[0].error.code == ErrorCode::kPermissionDenied);
@@ -168,8 +169,8 @@ TEST_CASE(
     // Non-existent child under escaped directory symlink fails closed.
     auto w1 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("s2", "write",
-                 R"({"path":"escape_dir/new_escape.txt","content":"pwn"})")});
+        Reqs{EpReq("s2", "write",
+                   R"({"path":"escape_dir/new_escape.txt","content":"pwn"})")});
     REQUIRE(w1.size() == 1U);
     CHECK_FALSE(w1[0].success);
     CHECK(w1[0].error.code == ErrorCode::kPermissionDenied);
@@ -178,8 +179,8 @@ TEST_CASE(
     // Dangling symlink pointing outside fails closed.
     auto w2 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("s3", "write",
-                 R"({"path":"dangling_link.txt","content":"pwn"})")});
+        Reqs{EpReq("s3", "write",
+                   R"({"path":"dangling_link.txt","content":"pwn"})")});
     REQUIRE(w2.size() == 1U);
     CHECK_FALSE(w2[0].success);
     CHECK(w2[0].error.code == ErrorCode::kPermissionDenied);
@@ -291,13 +292,13 @@ TEST_CASE(
 
   // tool_search and bash_stop ALWAYS auto-allow even when all categories deny.
   auto ts = ExecuteBatchSync(
-      loop, pipe, Reqs{Req("ts1", "tool_search", R"({"query":"tasks"})")});
+      loop, pipe, Reqs{EpReq("ts1", "tool_search", R"({"query":"tasks"})")});
   REQUIRE(ts.size() == 1U);
   CHECK(ts[0].success);
   CHECK(prompts.empty());
 
   auto bs = ExecuteBatchSync(
-      loop, pipe, Reqs{Req("bs1", "bash_stop", R"({"id":"bg_999"})")});
+      loop, pipe, Reqs{EpReq("bs1", "bash_stop", R"({"id":"bg_999"})")});
   REQUIRE(bs.size() == 1U);
   // Fails with kNotFound (ran past the gate!), NOT kPermissionDenied.
   CHECK(bs[0].error.code == ErrorCode::kNotFound);
@@ -307,8 +308,8 @@ TEST_CASE(
   // before hitting the gate.
   auto d_ro = ExecuteBatchSync(
       loop, pipe,
-      Reqs{Req("tc1", "tool_call",
-               R"({"name":"mcp__t3-code__list_tasks","arguments":{}})")});
+      Reqs{EpReq("tc1", "tool_call",
+                 R"({"name":"mcp__t3-code__list_tasks","arguments":{}})")});
   REQUIRE(d_ro.size() == 1U);
   CHECK(d_ro[0].success);
   CHECK(ro_calls == 1);
@@ -316,8 +317,8 @@ TEST_CASE(
 
   auto d_del = ExecuteBatchSync(
       loop, pipe,
-      Reqs{Req("tc2", "tool_call",
-               R"({"name":"mcp__t3-code__delegate_task","arguments":{}})")});
+      Reqs{EpReq("tc2", "tool_call",
+                 R"({"name":"mcp__t3-code__delegate_task","arguments":{}})")});
   REQUIRE(d_del.size() == 1U);
   CHECK(d_del[0].success);
   CHECK(delegate_calls == 1);
@@ -325,8 +326,8 @@ TEST_CASE(
 
   auto d_mut = ExecuteBatchSync(
       loop, pipe,
-      Reqs{Req("tc3", "tool_call",
-               R"({"name":"mcp__t3-code__mutate_state","arguments":{}})")});
+      Reqs{EpReq("tc3", "tool_call",
+                 R"({"name":"mcp__t3-code__mutate_state","arguments":{}})")});
   REQUIRE(d_mut.size() == 1U);
   CHECK(d_mut[0].success);
   CHECK(mutate_calls == 1);
@@ -339,8 +340,8 @@ TEST_CASE(
 
   auto d_deny = ExecuteBatchSync(
       loop, pipe,
-      Reqs{Req("tc4", "tool_call",
-               R"({"name":"mcp__t3-code__dangerous_op","arguments":{}})")});
+      Reqs{EpReq("tc4", "tool_call",
+                 R"({"name":"mcp__t3-code__dangerous_op","arguments":{}})")});
   REQUIRE(d_deny.size() == 1U);
   CHECK_FALSE(d_deny[0].success);
   CHECK(d_deny[0].error.code == ErrorCode::kPermissionDenied);
@@ -360,7 +361,8 @@ TEST_CASE(
 
     auto out = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("w1", "write", R"({"path":"blocked.txt","content":"nope"})")});
+        Reqs{EpReq("w1", "write",
+                   R"({"path":"blocked.txt","content":"nope"})")});
     REQUIRE(out.size() == 1U);
     CHECK_FALSE(out[0].success);
     CHECK(out[0].error.code == ErrorCode::kPermissionDenied);
@@ -386,8 +388,8 @@ TEST_CASE(
 
     auto out = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("w1", "write", R"({"path":"foo.txt","content":"1"})"),
-             Req("w2", "write", R"({"path":"baz.txt","content":"2"})")});
+        Reqs{EpReq("w1", "write", R"({"path":"foo.txt","content":"1"})"),
+             EpReq("w2", "write", R"({"path":"baz.txt","content":"2"})")});
     REQUIRE(out.size() == 2U);
     // Only w1 prompted; w2 was skipped without prompting or executing.
     CHECK(prompts.size() == 1U);
@@ -427,7 +429,8 @@ TEST_CASE(
     // kOutsideReadDir(ext1).
     auto r1 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("r1", "read", R"({"path":")" + ext1.Path() + R"(/a.txt"})")});
+        Reqs{
+            EpReq("r1", "read", R"({"path":")" + ext1.Path() + R"(/a.txt"})")});
     REQUIRE(r1.size() == 1U);
     CHECK(r1[0].success);
     CHECK(prompts.size() == 1U);
@@ -435,7 +438,8 @@ TEST_CASE(
     // Second outside read in same parent dir ext1 auto-allows!
     auto r2 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("r2", "read", R"({"path":")" + ext1.Path() + R"(/b.txt"})")});
+        Reqs{
+            EpReq("r2", "read", R"({"path":")" + ext1.Path() + R"(/b.txt"})")});
     REQUIRE(r2.size() == 1U);
     CHECK(r2[0].success);
     CHECK(prompts.size() == 1U);
@@ -443,7 +447,8 @@ TEST_CASE(
     // Outside read in DIFFERENT dir ext2 still prompts (narrow scope!).
     auto r3 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("r3", "read", R"({"path":")" + ext2.Path() + R"(/c.txt"})")});
+        Reqs{
+            EpReq("r3", "read", R"({"path":")" + ext2.Path() + R"(/c.txt"})")});
     REQUIRE(r3.size() == 1U);
     CHECK(r3[0].success);
     CHECK(prompts.size() == 2U);
@@ -452,7 +457,8 @@ TEST_CASE(
     pipe.SetExecutionPolicy(ExecutionPolicy::ApprovalRequired());
     auto r4 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("r4", "read", R"({"path":")" + ext1.Path() + R"(/a.txt"})")});
+        Reqs{
+            EpReq("r4", "read", R"({"path":")" + ext1.Path() + R"(/a.txt"})")});
     REQUIRE(r4.size() == 1U);
     CHECK(r4[0].success);
     CHECK(prompts.size() == 3U);
@@ -509,8 +515,8 @@ TEST_CASE(
         "/ext2.txt\"]}); return r.ok_count;";
     auto rm_out = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("cm_rm", "codemode",
-                 R"({"code":)" + pike::json::QuoteString(rm_code) + "}")});
+        Reqs{EpReq("cm_rm", "codemode",
+                   R"({"code":)" + pike::json::QuoteString(rm_code) + "}")});
     REQUIRE(rm_out.size() == 1U);
     CHECK(rm_out[0].success);
     CHECK(rm_out[0].content.find("3") != std::string::npos);
@@ -531,8 +537,8 @@ TEST_CASE(
         R"(return r.files_edited;)";
     auto em_out = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("cm_em", "codemode",
-                 R"({"code":)" + pike::json::QuoteString(em_code) + "}")});
+        Reqs{EpReq("cm_em", "codemode",
+                   R"({"code":)" + pike::json::QuoteString(em_code) + "}")});
     REQUIRE(em_out.size() == 1U);
     CHECK(em_out[0].success);
     REQUIRE(prompts.size() == 1U);
@@ -553,7 +559,7 @@ TEST_CASE(
         R"({path:"sneaky.txt", edits:[{old_text:"ext1", new_text:"PWNED"}]}]});)";
     auto esc_out = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req(
+        Reqs{EpReq(
             "cm_esc", "codemode",
             R"({"code":)" + pike::json::QuoteString(escape_em_code) + "}")});
     REQUIRE(esc_out.size() == 1U);
@@ -587,9 +593,9 @@ TEST_CASE(
         R"(await tools.write({path:"paused.txt", content:"survived"}); return "ok";)";
     auto out = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("cm_timer", "codemode",
-                 R"({"code":)" + pike::json::QuoteString(code) +
-                     R"(,"timeout_ms":250})")});
+        Reqs{EpReq("cm_timer", "codemode",
+                   R"({"code":)" + pike::json::QuoteString(code) +
+                       R"(,"timeout_ms":250})")});
     REQUIRE(out.size() == 1U);
     CHECK(out[0].success);
     CHECK(out[0].content.find("ok") != std::string::npos);
@@ -624,8 +630,9 @@ TEST_CASE(
         R"( catch (e) { return "caught:" + e.message; })";
     auto c1 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("cm_d1", "codemode",
-                 R"({"code":)" + pike::json::QuoteString(caught_code) + "}")});
+        Reqs{
+            EpReq("cm_d1", "codemode",
+                  R"({"code":)" + pike::json::QuoteString(caught_code) + "}")});
     REQUIRE(c1.size() == 1U);
     CHECK(c1[0].success);
     CHECK(c1[0].content.find("caught:") != std::string::npos);
@@ -636,9 +643,9 @@ TEST_CASE(
         R"(await tools.write({path:"y.txt", content:"1"}); return "ran";)";
     auto c2 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{
-            Req("cm_d2", "codemode",
-                R"({"code":)" + pike::json::QuoteString(uncaught_code) + "}")});
+        Reqs{EpReq(
+            "cm_d2", "codemode",
+            R"({"code":)" + pike::json::QuoteString(uncaught_code) + "}")});
     REQUIRE(c2.size() == 1U);
     CHECK_FALSE(c2[0].success);
 
@@ -646,8 +653,9 @@ TEST_CASE(
     next_feedback = "stop and ask before writing";
     auto c3 = ExecuteBatchSync(
         loop, pipe,
-        Reqs{Req("cm_d3", "codemode",
-                 R"({"code":)" + pike::json::QuoteString(caught_code) + "}")});
+        Reqs{
+            EpReq("cm_d3", "codemode",
+                  R"({"code":)" + pike::json::QuoteString(caught_code) + "}")});
     REQUIRE(c3.size() == 1U);
     CHECK_FALSE(c3[0].success);
     CHECK(c3[0].error.code == ErrorCode::kPermissionDenied);

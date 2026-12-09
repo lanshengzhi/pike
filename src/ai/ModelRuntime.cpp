@@ -77,6 +77,13 @@ DeclaredModelEntry ConvertDeclaredModel(
         .cache_write_per_million = src.pricing->cache_write_per_million,
         .cache_write_1h_per_million = src.pricing->cache_write_1h_per_million};
   }
+  if (src.prompt_cache && (src.prompt_cache->short_ttl_seconds.has_value() ||
+                           src.prompt_cache->long_ttl_seconds.has_value())) {
+    out.prompt_cache = PromptCacheMetadata{
+        .short_ttl_seconds = src.prompt_cache->short_ttl_seconds,
+        .long_ttl_seconds = src.prompt_cache->long_ttl_seconds,
+    };
+  }
   return out;
 }
 
