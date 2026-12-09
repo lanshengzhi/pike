@@ -180,6 +180,13 @@ struct TuiSettings {
 struct Settings {
   std::optional<std::string> default_model{};
   std::optional<std::string> default_thinking{};
+  // Optional default prompt-cache retention policy: "short" (default),
+  // "long", or "none".
+  std::optional<std::string> cache_retention{};
+  // Optional default prompt-cache routing scope: "prefix", "session", or
+  // "off". Per-provider `providers.<name>.prompt_cache_scope` and explicit
+  // session overrides take precedence over this fallback.
+  std::optional<std::string> prompt_cache_scope{};
   std::optional<std::vector<std::string>> default_tools{};
   std::vector<std::string> enabled_models{};
   std::map<std::string, ProviderEndpointConfig> providers{};

@@ -114,6 +114,35 @@ enum class CodemodeMode : std::uint8_t {
   return std::nullopt;
 }
 
+// Tri-state session-level codemode policy (`off` | `on` | `only`) used by
+// SessionSpec / SessionChannel::Options.
+enum class CodemodePolicy : std::uint8_t {
+  kOff = 0,
+  kOn,
+  kOnly,
+};
+
+[[nodiscard]] constexpr std::string_view CodemodePolicyName(
+    CodemodePolicy policy) noexcept {
+  switch (policy) {
+    case CodemodePolicy::kOff:
+      return "off";
+    case CodemodePolicy::kOn:
+      return "on";
+    case CodemodePolicy::kOnly:
+      return "only";
+  }
+  return "off";
+}
+
+[[nodiscard]] constexpr std::optional<CodemodePolicy> ParseCodemodePolicy(
+    std::string_view name) noexcept {
+  if (name == "off") return CodemodePolicy::kOff;
+  if (name == "on") return CodemodePolicy::kOn;
+  if (name == "only") return CodemodePolicy::kOnly;
+  return std::nullopt;
+}
+
 struct CodemodeConfig {
   // Exposure mode when `codemode` is active (`kOn`: direct tools stay declared
   // with `Codemode:` hints; `kOnly`: callable direct tools are hidden from

@@ -1084,7 +1084,8 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::UserBashFinished> ||
                 std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
                 std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
-                std::is_same_v<T, pike::session::RecoveryRetryStarted>) {
+                std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+                std::is_same_v<T, pike::session::TurnTelemetryUpdated>) {
               return false;
             } else {
               static_assert(false, "Unhandled ReadModelPatch payload type");

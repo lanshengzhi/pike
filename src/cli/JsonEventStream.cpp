@@ -551,6 +551,7 @@ void JsonEventEmitter::OnEvent(
             std::is_same_v<T, pike::session::SessionExported> ||
             std::is_same_v<T, pike::session::ResourcesReloaded> ||
             std::is_same_v<T, pike::session::McpStateUpdated> ||
+            std::is_same_v<T, pike::session::TurnTelemetryUpdated> ||
             std::is_same_v<T, pike::session::SessionClosed>) {
         } else {
           static_assert(false, "unhandled read model patch");

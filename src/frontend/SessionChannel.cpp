@@ -245,13 +245,29 @@ struct SessionChannel::Impl {
     sel.exclude_tools = SplitCsvTokens(options.tools.exclude_tools);
     sel.settings_default_tools =
         initial_resources.settings.merged.default_tools;
-    const pike::tools::CodemodeMode resolved_codemode_mode =
+    pike::tools::CodemodeMode resolved_codemode_mode =
         options.tools.codemode_mode.value_or(
             pike::tools::ParseCodemodeMode(
                 initial_resources.settings.merged.codemode.mode)
                 .value_or(pike::tools::CodemodeMode::kOn));
     sel.implicit_activate_codemode =
         options.tools.codemode_mode == pike::tools::CodemodeMode::kOnly;
+    if (options.codemode.has_value()) {
+      switch (*options.codemode) {
+        case pike::tools::CodemodePolicy::kOff:
+          sel.implicit_activate_codemode = false;
+          sel.exclude_tools.emplace_back("codemode");
+          break;
+        case pike::tools::CodemodePolicy::kOn:
+          resolved_codemode_mode = pike::tools::CodemodeMode::kOn;
+          sel.implicit_activate_codemode = true;
+          break;
+        case pike::tools::CodemodePolicy::kOnly:
+          resolved_codemode_mode = pike::tools::CodemodeMode::kOnly;
+          sel.implicit_activate_codemode = true;
+          break;
+      }
+    }
 
     return pike::tools::ToolPipeline::Config{
         .workspace_root = std::string{session_cwd},
@@ -409,6 +425,8 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   if (selection.thinking_level.has_value()) {
     session_config.thinking = *selection.thinking_level;
   }
+  session_config.cache_retention = options.cache_retention;
+  session_config.prompt_cache_scope = options.prompt_cache_scope;
 
   const bool offline = impl->model_runtime->Catalog().IsOffline();
   PIKE_ASSIGN_OR_RETURN(impl->offload_pool,

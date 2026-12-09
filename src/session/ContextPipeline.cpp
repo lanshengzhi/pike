@@ -377,8 +377,12 @@ pike::ai::InferenceRequest CompileEntries(
   }
 
   req.cache.retention = options.cache_retention;
-  req.cache.cache_system = true;
-  req.cache.cache_tools = !req.tools.empty();
+  req.cache.scope_override = options.cache_scope_override;
+  req.cache.cache_system =
+      options.cache_retention != pike::ai::CacheRetention::kNone;
+  req.cache.cache_tools =
+      options.cache_retention != pike::ai::CacheRetention::kNone &&
+      !req.tools.empty();
   if (options.cache_retention != pike::ai::CacheRetention::kNone) {
     if (options.cache_scope == pike::ai::PromptCacheScope::kPrefix) {
       req.cache.routing_key = ComputePrefixRoutingKey(req.system, req.tools);

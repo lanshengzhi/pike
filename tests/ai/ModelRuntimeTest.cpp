@@ -1501,8 +1501,85 @@ TEST_CASE("ModelRuntime::FromConfig: cost source and pricing fallback") {
        .pricing = ModelPricing{.input_per_million = 2.0,
                                .output_per_million = 10.0,
                                .cache_read_per_million = 0.5,
-                               .cache_write_per_million = 4.0}}};
+                               .cache_write_per_million = 4.0,
+                               .cache_write_1h_per_million = 8.0}}};
   ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+  SUBCASE(
+      "Anthropic streaming parses cache_creation.ephemeral_1h_input_tokens "
+      "without losing 5m counts") {
+    // 1. Mixed 5m + 1h writes reported in message_start, output_tokens updated
+    //    in message_delta (cache_creation omitted in message_delta).
+    reply =
+        sse::StreamBuilder{}
+            .Event(
+                "message_start",
+                R"({"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":1,"cache_read_input_tokens":200,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200}}}})")
+            .Event(
+                "content_block_start",
+                R"({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})")
+            .Event(
+                "content_block_delta",
+                R"({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}})")
+            .Event("content_block_stop",
+                   R"({"type":"content_block_stop","index":0})")
+            .Event(
+                "message_delta",
+                R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}})")
+            .Event("message_stop", R"({"type":"message_stop"})")
+            .Response();
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt, {.model = "ant/priced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    CHECK(col.usage->input == 1000);
+    CHECK(col.usage->output == 50);
+    CHECK(col.usage->cache_read == 200);
+    CHECK(col.usage->cache_write == 300);
+    CHECK(col.usage->cache_write_1h == std::optional<std::int64_t>{200});
+    CHECK(col.usage->total_tokens == 1550);
+    REQUIRE(col.usage->cost.has_value());
+    // 1000*2 + 50*10 + 200*0.5 + (100*4 + 200*8) = 2000 + 500 + 100 + 2000
+    // = 4600 / 1e6 = 0.0046
+    CHECK(col.usage->cost->cache_write == doctest::Approx(0.0020));
+    CHECK(col.usage->cost->total == doctest::Approx(0.0046));
+
+    // 2. cache_creation breakdown without top-level cache_creation_input_tokens
+    //    preserves both 5m and 1h write counts in cache_write and
+    //    cache_write_1h.
+    reply =
+        sse::StreamBuilder{}
+            .Event(
+                "message_start",
+                R"({"type":"message_start","message":{"usage":{"input_tokens":400,"output_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":120,"ephemeral_1h_input_tokens":80}}}})")
+            .Event(
+                "message_delta",
+                R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}})")
+            .Event("message_stop", R"({"type":"message_stop"})")
+            .Response();
+    col = {};
+    REQUIRE(StreamSync(loop, rt, {.model = "ant/priced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    CHECK(col.usage->cache_write == 200);
+    CHECK(col.usage->cache_write_1h == std::optional<std::int64_t>{80});
+    CHECK(col.usage->total_tokens == 620);
+
+    // 3. 5m-only write does not set a positive cache_write_1h count.
+    reply =
+        sse::StreamBuilder{}
+            .Event(
+                "message_start",
+                R"({"type":"message_start","message":{"usage":{"input_tokens":400,"output_tokens":0,"cache_creation_input_tokens":150,"cache_creation":{"ephemeral_5m_input_tokens":150,"ephemeral_1h_input_tokens":0}}}})")
+            .Event(
+                "message_delta",
+                R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}})")
+            .Event("message_stop", R"({"type":"message_stop"})")
+            .Response();
+    col = {};
+    REQUIRE(StreamSync(loop, rt, {.model = "ant/priced"}, &col).has_value());
+    REQUIRE(col.usage.has_value());
+    CHECK(col.usage->cache_write == 150);
+    CHECK(col.usage->cache_write_1h.value_or(0) == 0);
+  }
 
   SUBCASE("known prices estimate every token component") {
     reply =
@@ -2023,6 +2100,37 @@ TEST_CASE("ModelRuntime::FromConfig: auth, concurrency, prompt_cache_scope") {
     REQUIRE(reqs.size() == 2);
     CHECK_FALSE(ParseJson(reqs[0].body).Contains("prompt_cache_key"));
     CHECK_FALSE(ParseJson(reqs[1].body).Contains("prompt_cache_key"));
+
+    // Explicit CachePlan::scope_override overrides a route's kOff default,
+    // and OpenAI Responses emits prompt_cache_retention: "24h" for kLong even
+    // when routing_key is omitted (scope_override == kOff).
+    reqs.clear();
+    {
+      InferenceRequest r = UReq("resp_off/m");
+      r.cache.retention = CacheRetention::kLong;
+      r.cache.routing_key = "pike-p-override";
+      r.cache.scope_override = PromptCacheScope::kPrefix;
+      REQUIRE(StreamSync(loop, rt, r).has_value());
+    }
+    {
+      InferenceRequest r = UReq("resp_off/m");
+      r.cache.retention = CacheRetention::kLong;
+      r.cache.scope_override = PromptCacheScope::kOff;
+      REQUIRE(StreamSync(loop, rt, r).has_value());
+    }
+    {
+      InferenceRequest r = UReq("local_a/m");
+      r.cache.routing_key = "pike-p-blocked";
+      r.cache.scope_override = PromptCacheScope::kOff;
+      REQUIRE(StreamSync(loop, rt, r).has_value());
+    }
+    REQUIRE(reqs.size() == 3);
+    CHECK(ParseJson(reqs[0].body).GetString("prompt_cache_key") ==
+          "pike-p-override");
+    CHECK(ParseJson(reqs[0].body).GetString("prompt_cache_retention") == "24h");
+    CHECK_FALSE(ParseJson(reqs[1].body).Contains("prompt_cache_key"));
+    CHECK(ParseJson(reqs[1].body).GetString("prompt_cache_retention") == "24h");
+    CHECK_FALSE(ParseJson(reqs[2].body).Contains("prompt_cache_key"));
   }
 }
 

@@ -47,6 +47,8 @@ constexpr std::array<std::string_view, 2> kExitOutput = {"transcript",
                                                          "resume_hint"};
 constexpr std::array<std::string_view, 3> kScrollbar = {"auto", "always",
                                                         "hidden"};
+constexpr std::array<std::string_view, 3> kCacheRetention = {"short", "long",
+                                                             "none"};
 constexpr std::array<std::string_view, 3> kCacheScope = {"prefix", "session",
                                                          "off"};
 constexpr std::array<std::string_view, 2> kCodemodeMode = {"on", "only"};
@@ -389,6 +391,8 @@ struct JsonStruct<c::Settings> {
     return std::tuple{
         Field("default_model", &T::default_model),
         Field("default_thinking", &T::default_thinking),
+        Field("cache_retention", &T::cache_retention),
+        Field("prompt_cache_scope", &T::prompt_cache_scope),
         Field("default_tools", &T::default_tools),
         Field("enabled_models", &T::enabled_models),
         Field("providers", &T::providers),
@@ -433,30 +437,46 @@ std::string_view StripFieldPrefix(std::string_view msg,
   return msg;
 }
 
+void SanitizeOptionalEnum(std::optional<std::string>& field,
+                          std::span<const std::string_view> allowed,
+                          std::string_view key, std::string_view expected_desc,
+                          const std::string* path, std::string_view scope_label,
+                          std::vector<ResourceDiagnostic>* diags) {
+  if (!field) {
+    return;
+  }
+  std::string norm = pike::ToLowerAscii(*field);
+  if (OneOf(norm, allowed)) {
+    field = std::move(norm);
+    return;
+  }
+  if (diags != nullptr && path != nullptr) {
+    EmitDiag(*diags, DiagnosticSeverity::kWarning, *path,
+             "invalid " + std::string{scope_label} + " config.json key '" +
+                 std::string{key} + "': expected " +
+                 std::string{expected_desc});
+  }
+  field.reset();
+}
+
 void SanitizeSettings(Settings& s, const std::string* path,
                       std::string_view scope_label,
                       std::vector<ResourceDiagnostic>* diags) {
   if (s.http_proxy && s.http_proxy->empty()) s.http_proxy.reset();
+  SanitizeOptionalEnum(s.cache_retention, kCacheRetention, "cache_retention",
+                       "'short', 'long', or 'none'", path, scope_label, diags);
+  SanitizeOptionalEnum(s.prompt_cache_scope, kCacheScope, "prompt_cache_scope",
+                       "'prefix', 'session', or 'off'", path, scope_label,
+                       diags);
   std::erase_if(s.compaction.model_overrides, [](const auto& kv) {
     return !kv.second.reserve_tokens && !kv.second.keep_recent_tokens;
   });
   for (auto& [pname, cfg] : s.providers) {
     if (cfg.protocol.empty()) cfg.protocol = "anthropic_messages";
-    if (cfg.prompt_cache_scope) {
-      std::string norm = pike::ToLowerAscii(*cfg.prompt_cache_scope);
-      if (OneOf(norm, kCacheScope)) {
-        cfg.prompt_cache_scope = std::move(norm);
-      } else {
-        if (diags != nullptr && path != nullptr) {
-          EmitDiag(*diags, DiagnosticSeverity::kWarning, *path,
-                   "invalid " + std::string{scope_label} +
-                       " config.json key 'providers." + pname +
-                       ".prompt_cache_scope': expected 'prefix', 'session', or "
-                       "'off'");
-        }
-        cfg.prompt_cache_scope.reset();
-      }
-    }
+    SanitizeOptionalEnum(cfg.prompt_cache_scope, kCacheScope,
+                         "providers." + pname + ".prompt_cache_scope",
+                         "'prefix', 'session', or 'off'", path, scope_label,
+                         diags);
     for (std::size_t model_index = 0; model_index < cfg.models.size();
          ++model_index) {
       DeclaredModelConfig& m = cfg.models[model_index];

@@ -755,7 +755,6 @@ TEST_CASE(
       CHECK(reqs2[1].tools == req0.tools);
     }
   }
-
   SUBCASE("SessionChannel forwards three-layer host context and genesis flag") {
     TempDir dir;
     const std::string ws = dir.Path() + "/ws", agent = dir.Path() + "/agent";
@@ -786,6 +785,94 @@ TEST_CASE(
     CheckContainsNone(reqs[0].system, {"blocked-skill", "<runtime_info>", ws});
     CheckContainsAll(reqs[0].system_suffix,
                      {"<cwd>", ws, "<runtime_info>channel=ok</runtime_info>"});
+  }
+
+  SUBCASE(
+      "SessionChannel::Options codemode (off|on|only) and cache policy "
+      "plumbing") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws", agent = dir.Path() + "/agent";
+    CreateDirectories(ws);
+    CreateDirectories(agent);
+    MockProviderEnvironment env{ws, agent};
+
+    // 1. config.json enables +codemode in "only" mode and sets
+    //    cache_retention="long" + prompt_cache_scope="session".
+    REQUIRE(TryWriteFile(
+        agent + "/config.json",
+        R"({"default_tools":["+codemode"],"codemode":{"mode":"only"},"cache_retention":"long","prompt_cache_scope":"session"})"));
+
+    // 1a. Omitted SessionChannel::Options inherits config.json cache policy,
+    //     while codemode=kOff explicitly disables codemode.
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-off"),
+                        .tools = {.no_mcp = true},
+                        .codemode = tools::CodemodePolicy::kOff});
+      CHECK(ch->Snapshot().cache_retention == "long");
+      CHECK(ch->Snapshot().prompt_cache_scope == "session");
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "cm-off"}).has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") == nullptr);
+      const auto* rd = find_tool(reqs[0].tools, "read");
+      REQUIRE(rd != nullptr);
+      CheckLacks(rd->description, "Codemode:");
+      CHECK(reqs[0].cache.retention == ai::CacheRetention::kLong);
+      CHECK(reqs[0].cache.routing_key == "sess-cm-off");
+
+      // Hot-switch via SetCachePolicy takes effect on the next inference call.
+      REQUIRE(ch->Submit(session::SetCachePolicy{
+                             .cache_retention = ai::CacheRetention::kNone,
+                             .prompt_cache_scope = ai::PromptCacheScope::kOff})
+                  .has_value());
+      CHECK(ch->Snapshot().cache_retention == "none");
+      CHECK(ch->Snapshot().prompt_cache_scope == "off");
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "cm-off-2"}).has_value());
+      const auto reqs2 = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs2.size() == 2U);
+      CHECK(reqs2[1].cache.retention == ai::CacheRetention::kNone);
+      CHECK(reqs2[1].cache.routing_key.empty());
+    }
+
+    // 2. Empty config.json + explicit codemode=kOn activates codemode with
+    //    direct tools + Codemode hints, and explicit cache_retention/scope.
+    REQUIRE(TryWriteFile(agent + "/config.json", "{}"));
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-on"),
+                        .tools = {.no_mcp = true},
+                        .cache_retention = ai::CacheRetention::kLong,
+                        .prompt_cache_scope = ai::PromptCacheScope::kPrefix,
+                        .codemode = tools::CodemodePolicy::kOn});
+      CHECK(ch->Snapshot().cache_retention == "long");
+      CHECK(ch->Snapshot().prompt_cache_scope == "prefix");
+      REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "cm-on"}).has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
+      const auto* rd = find_tool(reqs[0].tools, "read");
+      REQUIRE(rd != nullptr);
+      CheckHas(rd->description, "Codemode:");
+      CHECK(reqs[0].cache.retention == ai::CacheRetention::kLong);
+      CHECK(reqs[0].cache.routing_key.starts_with("pike-p-"));
+    }
+
+    // 3. Explicit codemode=kOnly activates codemode in kOnly exposure.
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-only"),
+                        .tools = {.no_mcp = true},
+                        .codemode = tools::CodemodePolicy::kOnly,
+                        .background_tasks_enabled = true});
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "cm-only"}).has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "read") == nullptr);
+      CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
+    }
   }
 }
 

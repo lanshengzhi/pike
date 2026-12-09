@@ -712,8 +712,9 @@ struct SessionCoordinator::Impl::PromptRun
         .fallback_tools = host.pipeline.ToolSchemas(),
         .session_id = std::string{host.history.session_id()},
         .system_suffix = host.EffectiveWorkspaceSystemSuffix(),
-        .cache_retention = pike::ai::CacheRetention::kShort,
+        .cache_retention = host.EffectiveCacheRetention(),
         .cache_scope = host.EffectivePromptCacheScope(),
+        .cache_scope_override = host.config.prompt_cache_scope,
     };
     pike::ai::InferenceRequest req;
     if (!extra.empty()) {
@@ -979,6 +980,9 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(*host, std::unexpected(err));
           co_return false;
         }
+        // Refresh request before retrying so mid-run SetThinkingLevel /
+        // SetCachePolicy updates apply immediately to the next inference call.
+        current_request = BuildTurnRequest(*host);
         continue;
       }
       if (decision.action == prun_detail::RecoveryAction::kCompact) {
@@ -1262,6 +1266,14 @@ struct SessionCoordinator::Impl::PromptRun
     host.Publish(finish_patch);
   }
 };
+
+std::optional<pike::ai::CacheRetention>
+SessionCoordinator::Impl::ActiveRunCacheRetention() const noexcept {
+  if (active_run) {
+    return active_run->current_request.cache.retention;
+  }
+  return std::nullopt;
+}
 
 void SessionCoordinator::Impl::StartPromptRun(
     std::string turn_id, std::string_view user_prompt,
