@@ -1913,18 +1913,19 @@ pike::AsyncOp SessionCoordinator::Impl::StartToolApproval(
     std::move_only_function<
         void(pike::Result<pike::tools::ToolApprovalDecision>)>
         on_complete) {
-  auto entry = std::make_shared<PendingApprovalEntry>();
+  auto entry = std::make_shared<PendingInteractionEntry>();
+  entry->kind = PendingInteractionEntry::Kind::kToolApproval;
   entry->seq = next_interaction_seq++;
   entry->tool_call_id = !request.parent_tool_call_id.empty()
                             ? request.parent_tool_call_id
                             : request.tool_call_id;
-  entry->request = std::move(request);
-  entry->complete = std::move(on_complete);
-  approval_queue.push_back(entry);
+  entry->approval_request = std::move(request);
+  entry->approval_complete = std::move(on_complete);
+  interaction_queue.push_back(entry);
 
   const auto weak = lifetime.Weak();
-  if (approval_queue.size() == 1U) {
-    AdvanceApprovalQueue();
+  if (interaction_queue.size() == 1U) {
+    AdvanceInteractionQueue();
   }
   if (!weak.Alive() || entry->settled) {
     return {};
@@ -1937,12 +1938,12 @@ pike::AsyncOp SessionCoordinator::Impl::StartToolApproval(
               return;
             }
             entry->settled = true;
-            entry->complete = {};
+            entry->approval_complete = {};
             Impl* self = weak.Get();
             if (self == nullptr) {
               return;
             }
-            std::erase(self->approval_queue, entry);
+            std::erase(self->interaction_queue, entry);
             if (entry->opened) {
               self->Publish(InteractionResolved{
                   .interaction_id = entry->interaction_id,
@@ -1952,60 +1953,141 @@ pike::AsyncOp SessionCoordinator::Impl::StartToolApproval(
                 return;
               }
             }
-            self->AdvanceApprovalQueue();
+            self->AdvanceInteractionQueue();
           },
   };
 }
 
-void SessionCoordinator::Impl::AdvanceApprovalQueue() {
-  if (advancing_approval_queue) {
+pike::AsyncOp SessionCoordinator::Impl::StartMcpElicitation(
+    pike::tools::McpElicitationRequest request,
+    pike::tools::McpElicitationCallback on_complete) {
+  if (!config.allow_interactions) {
+    if (on_complete) {
+      on_complete(pike::Fail(
+          pike::ErrorCode::kPermissionDenied,
+          "MCP elicitation is disabled in non-interactive sessions"));
+    }
+    return {};
+  }
+  if (broker.State().status == SessionStatus::kClosed) {
+    if (on_complete) {
+      on_complete(pike::Fail(pike::ErrorCode::kCancelled, "session closed"));
+    }
+    return {};
+  }
+
+  auto entry = std::make_shared<PendingInteractionEntry>();
+  entry->kind = PendingInteractionEntry::Kind::kMcpElicitation;
+  entry->seq = next_interaction_seq++;
+  entry->tool_call_id = request.tool_call_id;
+  entry->elicitation_request = std::move(request);
+  entry->elicitation_complete = std::move(on_complete);
+  interaction_queue.push_back(entry);
+
+  const auto weak = lifetime.Weak();
+  if (interaction_queue.size() == 1U) {
+    AdvanceInteractionQueue();
+  }
+  if (!weak.Alive() || entry->settled) {
+    return {};
+  }
+  return pike::AsyncOp{
+      .op = entry->seq,
+      .cancel =
+          [weak, entry]() {
+            if (entry->settled) {
+              return;
+            }
+            entry->settled = true;
+            entry->elicitation_complete = {};
+            Impl* self = weak.Get();
+            if (self == nullptr) {
+              return;
+            }
+            std::erase(self->interaction_queue, entry);
+            if (entry->opened) {
+              self->Publish(InteractionResolved{
+                  .interaction_id = entry->interaction_id,
+                  .reason = InteractionCloseReason::kInterrupted,
+              });
+              if (!weak.Alive()) {
+                return;
+              }
+            }
+            self->AdvanceInteractionQueue();
+          },
+  };
+}
+
+void SessionCoordinator::Impl::AdvanceInteractionQueue() {
+  if (advancing_interaction_queue) {
     return;
   }
-  advancing_approval_queue = true;
+  advancing_interaction_queue = true;
   const auto weak = lifetime.Weak();
 
-  while (weak.Alive() && !approval_queue.empty()) {
-    std::shared_ptr<PendingApprovalEntry> front = approval_queue.front();
+  while (weak.Alive() && !interaction_queue.empty()) {
+    std::shared_ptr<PendingInteractionEntry> front = interaction_queue.front();
     if (front->settled) {
-      approval_queue.pop_front();
+      interaction_queue.pop_front();
       continue;
     }
     if (front->opened) {
       break;
     }
-    const pike::tools::PolicyDisposition disp =
-        pipeline.EvaluateApprovalRequest(front->request);
-    if (disp == pike::tools::PolicyDisposition::kAllow) {
-      approval_queue.pop_front();
-      front->settled = true;
-      if (auto cb = std::move(front->complete)) {
-        cb(pike::tools::ToolApprovalDecision{
-            .kind = pike::tools::ToolApprovalDecisionKind::kAccept});
+    if (front->kind == PendingInteractionEntry::Kind::kToolApproval) {
+      const pike::tools::PolicyDisposition disp =
+          pipeline.EvaluateApprovalRequest(front->approval_request);
+      if (disp == pike::tools::PolicyDisposition::kAllow) {
+        interaction_queue.pop_front();
+        front->settled = true;
+        if (auto cb = std::move(front->approval_complete)) {
+          cb(pike::tools::ToolApprovalDecision{
+              .kind = pike::tools::ToolApprovalDecisionKind::kAccept});
+        }
+        continue;
       }
-      continue;
-    }
-    if (disp == pike::tools::PolicyDisposition::kDeny) {
-      approval_queue.pop_front();
-      front->settled = true;
-      if (auto cb = std::move(front->complete)) {
-        cb(pike::Fail(pike::ErrorCode::kPermissionDenied,
-                      "Tool '" + front->request.tool_name +
-                          "' is denied by execution policy."));
+      if (disp == pike::tools::PolicyDisposition::kDeny) {
+        interaction_queue.pop_front();
+        front->settled = true;
+        if (auto cb = std::move(front->approval_complete)) {
+          cb(pike::Fail(pike::ErrorCode::kPermissionDenied,
+                        "Tool '" + front->approval_request.tool_name +
+                            "' is denied by execution policy."));
+        }
+        continue;
       }
-      continue;
+      front->interaction_id = "int_" + std::to_string(next_interaction_id++);
+      front->turn_id = broker.State().active_turn_id;
+      front->opened = true;
+      Publish(InteractionOpened{
+          .interaction =
+              PendingInteraction{
+                  .interaction_id = front->interaction_id,
+                  .turn_id = front->turn_id,
+                  .tool_call_id = front->tool_call_id,
+                  .payload =
+                      ToolApprovalInteraction{.request =
+                                                  front->approval_request},
+              },
+      });
+    } else {
+      // MCP elicitation/create MUST NEVER be auto-approved by Pike.
+      front->interaction_id = "int_" + std::to_string(next_interaction_id++);
+      front->turn_id = broker.State().active_turn_id;
+      front->opened = true;
+      Publish(InteractionOpened{
+          .interaction =
+              PendingInteraction{
+                  .interaction_id = front->interaction_id,
+                  .turn_id = front->turn_id,
+                  .tool_call_id = front->tool_call_id,
+                  .payload =
+                      McpElicitationInteraction{.request =
+                                                    front->elicitation_request},
+              },
+      });
     }
-    front->interaction_id = "int_" + std::to_string(next_interaction_id++);
-    front->turn_id = broker.State().active_turn_id;
-    front->opened = true;
-    Publish(InteractionOpened{
-        .interaction =
-            PendingInteraction{
-                .interaction_id = front->interaction_id,
-                .turn_id = front->turn_id,
-                .tool_call_id = front->tool_call_id,
-                .payload = ToolApprovalInteraction{.request = front->request},
-            },
-    });
     if (!weak.Alive()) {
       return;
     }
@@ -2015,28 +2097,32 @@ void SessionCoordinator::Impl::AdvanceApprovalQueue() {
     break;
   }
   if (weak.Alive()) {
-    advancing_approval_queue = false;
+    advancing_interaction_queue = false;
   }
 }
 
 void SessionCoordinator::Impl::ReevaluateOpenApproval() {
   const auto weak = lifetime.Weak();
-  if (approval_queue.empty()) {
+  if (interaction_queue.empty()) {
     return;
   }
-  std::shared_ptr<PendingApprovalEntry> front = approval_queue.front();
+  std::shared_ptr<PendingInteractionEntry> front = interaction_queue.front();
   if (front->settled || !front->opened) {
-    AdvanceApprovalQueue();
+    AdvanceInteractionQueue();
+    return;
+  }
+  if (front->kind != PendingInteractionEntry::Kind::kToolApproval) {
+    // Policy changes never auto-approve or auto-resolve MCP elicitations.
     return;
   }
   const pike::tools::PolicyDisposition disp =
-      pipeline.EvaluateApprovalRequest(front->request);
+      pipeline.EvaluateApprovalRequest(front->approval_request);
   if (disp == pike::tools::PolicyDisposition::kAsk) {
     return;
   }
-  approval_queue.pop_front();
+  interaction_queue.pop_front();
   front->settled = true;
-  auto cb = std::move(front->complete);
+  auto cb = std::move(front->approval_complete);
   if (disp == pike::tools::PolicyDisposition::kAllow) {
     Publish(InteractionResolved{
         .interaction_id = front->interaction_id,
@@ -2071,34 +2157,40 @@ void SessionCoordinator::Impl::ReevaluateOpenApproval() {
     }
     if (cb) {
       cb(pike::Fail(pike::ErrorCode::kPermissionDenied,
-                    "Tool '" + front->request.tool_name +
+                    "Tool '" + front->approval_request.tool_name +
                         "' denied by updated execution policy."));
     }
   }
   if (weak.Alive()) {
-    AdvanceApprovalQueue();
+    AdvanceInteractionQueue();
   }
 }
 
 void SessionCoordinator::Impl::CancelAllPendingInteractions(
     InteractionCloseReason reason, bool publish) {
   const auto weak = lifetime.Weak();
-  auto pending = std::move(approval_queue);
-  approval_queue.clear();
-  for (std::shared_ptr<PendingApprovalEntry>& entry : pending) {
+  auto pending = std::move(interaction_queue);
+  interaction_queue.clear();
+  for (std::shared_ptr<PendingInteractionEntry>& entry : pending) {
     if (!entry || entry->settled) {
       continue;
     }
     entry->settled = true;
-    auto cb = std::move(entry->complete);
+    auto approval_cb = std::move(entry->approval_complete);
+    auto elicitation_cb = std::move(entry->elicitation_complete);
     if (publish && entry->opened && weak.Alive()) {
       Publish(InteractionResolved{
           .interaction_id = entry->interaction_id,
           .reason = reason,
       });
     }
-    if (cb) {
-      cb(pike::Fail(pike::ErrorCode::kCancelled, "interaction cancelled"));
+    if (approval_cb) {
+      approval_cb(
+          pike::Fail(pike::ErrorCode::kCancelled, "interaction cancelled"));
+    }
+    if (elicitation_cb) {
+      elicitation_cb(
+          pike::Fail(pike::ErrorCode::kCancelled, "interaction cancelled"));
     }
   }
 }
@@ -2122,12 +2214,57 @@ Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
     return Fail(ErrorCode::kInvalidArgument,
                 "interaction_id must not be empty");
   }
-  if (approval_queue.empty() || !approval_queue.front()->opened ||
-      approval_queue.front()->settled ||
-      approval_queue.front()->interaction_id != command.interaction_id) {
+  if (interaction_queue.empty() || !interaction_queue.front()->opened ||
+      interaction_queue.front()->settled ||
+      interaction_queue.front()->interaction_id != command.interaction_id) {
     return Fail(ErrorCode::kNotFound, "no pending interaction with id '" +
                                           command.interaction_id + "'");
   }
+
+  std::shared_ptr<PendingInteractionEntry> front = interaction_queue.front();
+  if (front->kind == PendingInteractionEntry::Kind::kMcpElicitation) {
+    const auto* elic_res =
+        std::get_if<McpElicitationResolution>(&command.resolution);
+    if (elic_res == nullptr) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "resolution payload kind does not match pending interaction");
+    }
+    const pike::tools::McpElicitationResponse response = elic_res->response;
+    if (response.action == pike::tools::McpElicitationAction::kAccept &&
+        response.content_json.has_value() && !response.content_json->empty()) {
+      auto parsed =
+          pike::json::ParseDoc(pike::TrimAscii(*response.content_json));
+      if (!parsed.has_value() || !parsed->Root().IsObject()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "mcp_elicitation content_json must be a valid JSON object");
+      }
+    }
+
+    const auto weak = lifetime.Weak();
+    interaction_queue.pop_front();
+    front->settled = true;
+    auto cb = std::move(front->elicitation_complete);
+
+    Publish(InteractionResolved{
+        .interaction_id = front->interaction_id,
+        .reason = InteractionCloseReason::kResponded,
+        .resolution = command.resolution,
+    });
+    if (!weak.Alive()) {
+      if (cb) {
+        cb(pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
+      }
+      return Ok();
+    }
+    if (cb) {
+      cb(response);
+    }
+    if (weak.Alive()) {
+      AdvanceInteractionQueue();
+    }
+    return Ok();
+  }
+
   const auto* approval_res =
       std::get_if<ToolApprovalResolution>(&command.resolution);
   if (approval_res == nullptr) {
@@ -2136,10 +2273,9 @@ Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
   }
 
   const auto weak = lifetime.Weak();
-  std::shared_ptr<PendingApprovalEntry> front = approval_queue.front();
-  approval_queue.pop_front();
+  interaction_queue.pop_front();
   front->settled = true;
-  auto cb = std::move(front->complete);
+  auto cb = std::move(front->approval_complete);
 
   const pike::tools::ToolApprovalDecision decision = approval_res->decision;
   if (decision.kind ==
@@ -2147,7 +2283,8 @@ Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
     if (!decision.session_grants.empty()) {
       pipeline.AddSessionGrants(decision.session_grants);
     } else {
-      pipeline.AddSessionGrants(front->request.proposed_session_grants);
+      pipeline.AddSessionGrants(
+          front->approval_request.proposed_session_grants);
     }
   }
 
@@ -2179,7 +2316,7 @@ Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
     cb(decision);
   }
   if (weak.Alive()) {
-    AdvanceApprovalQueue();
+    AdvanceInteractionQueue();
   }
   return Ok();
 }
@@ -3156,6 +3293,7 @@ struct SessionMcpAttachment::Impl {
   pike::EventLoop& loop;
   SessionMcpOptions options;
   SessionCoordinator* coordinator{nullptr};
+  pike::tools::McpElicitationHandler on_elicitation{};
   pike::tools::ToolPipeline* pipeline{nullptr};
   std::string workspace_root{};
   std::string config_dir{};
@@ -3220,6 +3358,7 @@ struct SessionMcpAttachment::Impl {
     FinishStartup(Fail(ErrorCode::kCancelled,
                        "MCP host stopped before startup finished"));
     mcp_host.Stop();
+    on_elicitation = {};
     pipeline = nullptr;
     coordinator = nullptr;
   }
@@ -3354,6 +3493,7 @@ struct SessionMcpAttachment::Impl {
         },
         {.shared_http = options.shared_http,
          .on_oauth = options.on_oauth,
+         .on_elicitation = on_elicitation,
          .fail_fast = fail_fast});
     if (weak.Alive()) {
       sync_start_error = nullptr;
@@ -3437,7 +3577,9 @@ struct SessionMcpAttachment::Impl {
           self->mcp_host = std::move(*res);
           done(self->mcp_host.ToolCount());
         },
-        {.shared_http = options.shared_http, .on_oauth = options.on_oauth});
+        {.shared_http = options.shared_http,
+         .on_oauth = options.on_oauth,
+         .on_elicitation = on_elicitation});
     if (!weak.Alive() || !reload_slot.IsCurrent(gen) || !op.cancel) {
       return {};
     }
@@ -3576,6 +3718,25 @@ void SessionMcpAttachment::BindSession(SessionCoordinator& coordinator,
                                        std::string default_workspace_root) {
   const auto& snap = coordinator.Snapshot();
   impl_->coordinator = &coordinator;
+  if (coordinator.impl_->config.allow_interactions) {
+    const auto coord_weak = coordinator.impl_->lifetime.Weak();
+    impl_->on_elicitation =
+        [coord_weak](
+            pike::tools::McpElicitationRequest req,
+            pike::tools::McpElicitationCallback on_complete) -> pike::AsyncOp {
+      SessionCoordinator::Impl* cur = coord_weak.Get();
+      if (cur == nullptr) {
+        if (on_complete) {
+          on_complete(
+              pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
+        }
+        return {};
+      }
+      return cur->StartMcpElicitation(std::move(req), std::move(on_complete));
+    };
+  } else {
+    impl_->on_elicitation = {};
+  }
   impl_->pipeline = &pipeline;
   if (!snap.cwd.empty()) {
     impl_->workspace_root = snap.cwd;
