@@ -9,6 +9,7 @@
 #include "pike/support/Task.hpp"
 #include "pike/support/Version.hpp"
 #include "pike/tools/McpConfig.hpp"
+#include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <array>
@@ -487,11 +488,16 @@ struct StartedMcpClient {
     pike::EventLoop& loop, McpServerConfig config,
     std::move_only_function<void(McpResult<void>)> on_complete);
 
+using McpHeadersUpdatedCallback =
+    std::function<void(std::vector<std::pair<std::string, std::string>>)>;
+
 [[nodiscard]] StartedMcpClient StartMcpHttpClient(
     pike::EventLoop& loop, pike::HttpClient& transport,
     McpHttpServerConfig config,
     McpOAuthSession::AuthorizationPresenter presenter,
-    std::move_only_function<void(McpResult<void>)> on_complete);
+    std::move_only_function<void(McpResult<void>)> on_complete,
+    McpAuthRefreshCallback on_auth_refresh = {},
+    McpHeadersUpdatedCallback on_headers_updated = {});
 
 [[nodiscard]] std::string McpNamespace(std::string_view server);
 [[nodiscard]] std::string McpServerSummary(std::string_view description,

@@ -8,6 +8,7 @@
 #include "pike/session/Interaction.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -160,6 +161,16 @@ struct ManageMcp {
   std::string status_message{};
 };
 
+// Server-keyed incremental MCP reconciliation (`Upsert` / `Remove` /
+// `Reconnect`) for memory-only host-injected servers. Updates only changed
+// servers: pure credential/URL rotation reconnects in place with zero
+// RuntimeContextDelta and zero KV-cache perturbation; topology drift emits a
+// tail `<system_reminder>` without mutating frozen Session Genesis tools.
+struct ReconcileMcpServers {
+  static constexpr std::string_view kKind = "reconcile_mcp_servers";
+  std::vector<pike::tools::McpReconcileOp> operations{};
+};
+
 struct AbortUserBash {
   static constexpr std::string_view kKind = "abort_user_bash";
 };
@@ -243,7 +254,7 @@ using SessionCommand =
                  ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
                  SetEntryLabel, ForkSession, CloneSession, ImportSession,
                  ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
-                 UpdateUserSettings, CloseSession>;
+                 ReconcileMcpServers, UpdateUserSettings, CloseSession>;
 
 inline constexpr auto kSessionCommandKinds =
     variant_detail::MakeVariantKinds<SessionCommand>(

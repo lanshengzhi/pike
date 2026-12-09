@@ -173,6 +173,9 @@ class McpRuntimePort {
       std::move_only_function<void(pike::Result<std::size_t>)>;
   using ManageCallback =
       std::move_only_function<void(pike::Result<std::string>)>;
+  using ReconcileCallback = std::move_only_function<void(
+      pike::Result<pike::tools::McpReconcileResult>)>;
+  using ReadinessCallback = std::move_only_function<void(pike::Status)>;
 
   virtual ~McpRuntimePort() = default;
 
@@ -180,6 +183,12 @@ class McpRuntimePort {
   SnapshotServers() const = 0;
   [[nodiscard]] virtual std::string RenderServersSection() const = 0;
   [[nodiscard]] virtual bool HasTools() const noexcept = 0;
+
+  // Awaits any in-flight initial MCP startup before Session Genesis freezes.
+  // Invokes `done` synchronously and returns an empty AsyncOp when startup has
+  // already settled. Cancelling the returned AsyncOp cancels only this waiter.
+  [[nodiscard]] virtual pike::AsyncOp StartWaitReady(
+      ReadinessCallback done) = 0;
 
   // Starts an async MCP reload for `project_trusted`. Returns a cancellation
   // handle when the reload completes asynchronously, or an empty function when
@@ -192,6 +201,12 @@ class McpRuntimePort {
   // synchronously.
   [[nodiscard]] virtual std::move_only_function<void()> StartManage(
       const ManageMcp& command, ManageCallback done) = 0;
+
+  // Starts server-keyed incremental MCP reconciliation (`Upsert` / `Remove` /
+  // `Reconnect`). Returns a cancellation handle when running asynchronously,
+  // or empty when `done` ran synchronously.
+  [[nodiscard]] virtual std::move_only_function<void()> StartReconcile(
+      const ReconcileMcpServers& command, ReconcileCallback done) = 0;
 };
 
 // Session-lifetime owner of command admission, active branch selection,
