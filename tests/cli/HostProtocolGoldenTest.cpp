@@ -377,6 +377,7 @@ TEST_CASE(
     w.Field("prompt_cache_scope", "session");
   });
   REQUIRE(ParseJson(client.WaitResponse("cp-1")).GetBool("success") == true);
+  (void)client.WaitPatch("session_settings_changed");
 
   client.SendRequest("p-1", "submit_prompt", [](json::Writer& w) {
     w.Field("prompt", "Read sample.txt");
@@ -446,6 +447,7 @@ TEST_CASE(
     w.EndObject();
   });
   REQUIRE(ParseJson(client.WaitResponse("ep-1")).GetBool("success") == true);
+  (void)client.WaitPatch("execution_policy_changed");
 
   client.SendRequest("p-1", "submit_prompt", [](json::Writer& w) {
     w.Field("prompt", "Run approved bash, declined bash, and elicitation.");
