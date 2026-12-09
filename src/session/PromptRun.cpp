@@ -612,10 +612,13 @@ struct SessionCoordinator::Impl::PromptRun
                                 g->frozen_system_prompt);
       } else if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
                      entry->record.get());
-                 d && d->kind == "resources_reload" && !d->content.empty()) {
+                 d &&
+                 (d->kind == "resources_reload" ||
+                  d->kind == "mcp_topology_changed") &&
+                 !d->content.empty()) {
         if (const auto* cached = host.FindPromptSections(entry->id)) {
           sections = *cached;
-        } else {
+        } else if (d->kind == "resources_reload") {
           prun_detail::ApplyPromptDeltaContentToSections(sections, d->content);
         }
       }
@@ -1081,9 +1084,68 @@ struct SessionCoordinator::Impl::PromptRun
     co_return true;
   }
 
+  static bool HasCommittedGenesis(const Host& host) {
+    for (const HistoryEntry* entry : host.history.ActiveLineage()) {
+      if (entry != nullptr && entry->record != nullptr &&
+          std::holds_alternative<SessionGenesisRecord>(*entry->record)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  pike::Task<bool> AwaitPreGenesisMcpBarrier() {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (HasCommittedGenesis(*host) || host->config.mcp_runtime == nullptr) {
+      co_return true;
+    }
+    (void)co_await pike::AwaitAsyncOp<pike::Status>(
+        [host](McpRuntimePort::ReadinessCallback cb) {
+          return host->config.mcp_runtime->StartWaitReady(std::move(cb));
+        },
+        []() -> pike::Status {
+          return pike::Fail(pike::ErrorCode::kCancelled,
+                            "prompt run interrupted");
+        },
+        run_cancel.Token());
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (host->IsInterruptRequested() || run_cancel.IsCancelled()) {
+      Finish(*host,
+             pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+      co_return false;
+    }
+    host->RebuildSystemPromptSections();
+    co_return true;
+  }
+
+  bool FlushPendingMcpTopologyDeltas(Host& host) {
+    auto mcp_deltas = host.TakePendingMcpTopologyDeltas();
+    for (auto& [delta, secs] : mcp_deltas) {
+      auto committed_id = host.CommitRecord(delta, turn_id);
+      if (!committed_id) {
+        Finish(host, std::unexpected(committed_id.error()));
+        return false;
+      }
+      ++committed_records;
+      if (!committed_id->empty() && !secs.empty()) {
+        host.RecordPromptSections(std::move(*committed_id), std::move(secs));
+      }
+    }
+    return true;
+  }
+
   pike::Task<void> RunCoroutine() {
     auto self = shared_from_this();
     (void)self;
+    if (!(co_await AwaitPreGenesisMcpBarrier())) {
+      co_return;
+    }
     Host* host = host_handle.Get();
     if (!host || finished) {
       co_return;
@@ -1135,6 +1197,9 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(*host, std::unexpected(compact_st.error()));
           co_return;
         }
+      }
+      if (!FlushPendingMcpTopologyDeltas(*host)) {
+        co_return;
       }
       if (!(co_await StreamTurnWithRecovery())) {
         co_return;

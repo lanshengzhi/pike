@@ -590,6 +590,11 @@ struct SessionCoordinator::Impl {
       std::vector<pike::config::SystemPromptSection> sections);
   [[nodiscard]] std::vector<QueuedPrompt> TakeQueuedPrompts(
       PromptDelivery delivery);
+  [[nodiscard]] std::vector<
+      std::pair<RuntimeContextDeltaRecord,
+                std::vector<pike::config::SystemPromptSection>>>
+  TakePendingMcpTopologyDeltas();
+  [[nodiscard]] bool HasCommittedGenesis() const noexcept;
   [[nodiscard]] pike::tools::ToolBatchContext BeginToolBatch();
   void OnPromptRunFinished(const void* run_ptr,
                            std::optional<pike::Error> error);
@@ -683,6 +688,8 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitSetProjectTrust(const SetProjectTrust& command);
   Result<void> SubmitReloadResources(const ReloadResources& command);
   Result<void> SubmitManageMcp(const ManageMcp& command);
+  Result<void> SubmitReconcileMcpServers(const ReconcileMcpServers& command);
+  void StartNextReconcile();
   Result<void> SubmitUpdateUserSettings(const UpdateUserSettings& command);
   static void FinalizeUserBash(pike::WeakHandle<Impl> weak,
                                UserBashRecord record,
@@ -710,6 +717,11 @@ struct SessionCoordinator::Impl {
   pike::ActiveTaskSlot active_branch_summary{};
   pike::ActiveTaskSlot active_reload{};
   pike::ActiveTaskSlot active_mcp{};
+  pike::ActiveTaskSlot active_reconcile{};
+  std::deque<ReconcileMcpServers> pending_reconciles{};
+  std::vector<std::pair<RuntimeContextDeltaRecord,
+                        std::vector<pike::config::SystemPromptSection>>>
+      pending_mcp_topology_deltas{};
   std::unordered_map<std::string,
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};

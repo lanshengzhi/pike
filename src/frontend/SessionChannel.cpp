@@ -271,7 +271,11 @@ struct SessionChannel::Impl {
 
     return pike::tools::ToolPipeline::Config{
         .workspace_root = std::string{session_cwd},
-        .bash = {.background_tasks_enabled = options.background_tasks_enabled},
+        .bash =
+            {
+                .background_tasks_enabled = options.background_tasks_enabled,
+                .shell_env = options.shell_env,
+            },
         .codemode =
             {
                 .mode = resolved_codemode_mode,
@@ -452,12 +456,18 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
       impl->loop,
       impl->BuildToolConfig(options, initial_resources, options.session.cwd));
 
+  const pike::session::SessionMcpMode resolved_mcp_mode =
+      options.mcp_mode.value_or(
+          impl->no_mcp ? (options.explicit_mcp_servers.empty()
+                              ? pike::session::SessionMcpMode::kDisabled
+                              : pike::session::SessionMcpMode::kExplicitOnly)
+                       : pike::session::SessionMcpMode::kDiscoverConfig);
   const auto weak = impl->lifetime.Weak();
   pike::session::SessionMcpOptions mcp_opts{
-      .mode = impl->no_mcp ? pike::session::SessionMcpMode::kExplicitOnly
-                           : pike::session::SessionMcpMode::kDiscoverConfig,
+      .mode = resolved_mcp_mode,
       .shared_http = impl->http_client,
       .on_oauth = impl->on_oauth,
+      .on_auth_refresh = std::move(options.on_mcp_auth_refresh),
       .default_config_dir = impl->config_dir,
       .on_diagnostic =
           [weak](std::string msg) {
@@ -467,7 +477,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
           },
   };
   impl->mcp = std::make_unique<pike::session::SessionMcpAttachment>(
-      impl->loop, std::move(mcp_opts));
+      impl->loop, std::move(mcp_opts), std::move(options.explicit_mcp_servers));
 
   if (initial_resources.cwd == options.session.cwd) {
     session_config.initial_resources = std::move(initial_resources);

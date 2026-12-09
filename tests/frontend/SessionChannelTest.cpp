@@ -357,13 +357,18 @@ TEST_CASE(
     REQUIRE(TryWriteFile(mcp, MakeGatedMcpJson("demo", gate)));
     auto ch = OpenCh(
         {.session = SessionOpenSpec::InMemory(), .async_mcp_startup = true});
-    CHECK(ch->Snapshot().mcp_servers.empty());
+    REQUIRE(ch->Snapshot().mcp_servers.size() == 1);
+    CHECK(ch->Snapshot().mcp_servers[0].name == "demo");
+    CHECK(ch->Snapshot().mcp_servers[0].state ==
+          tools::McpServerState::kConnecting);
     CHECK(TotalMcpTools(ch->Snapshot()) == 0);
     REQUIRE(SubmitChannelAndWaitPatch<session::McpStateUpdated>(
                 *ch, session::ManageMcp{.action = session::McpAction::kDisable,
                                         .server = "demo"})
                 .has_value());
-    CHECK(ch->Snapshot().mcp_servers.empty());
+    REQUIRE(ch->Snapshot().mcp_servers.size() == 1);
+    CHECK(ch->Snapshot().mcp_servers[0].state ==
+          tools::McpServerState::kConnecting);
     REQUIRE(TryWriteFile(gate, "go\n"));
     REQUIRE(PumpUntil(ch->Loop(), [&] {
       const auto& s = ch->Snapshot().mcp_servers;
@@ -375,7 +380,9 @@ TEST_CASE(
     REQUIRE(TryWriteFile(mcp, MakeFakeProjectMcpJson("hang", "slow-init")));
     auto ch2 = OpenCh(
         {.session = SessionOpenSpec::InMemory(), .async_mcp_startup = true});
-    CHECK(ch2->Snapshot().mcp_servers.empty());
+    REQUIRE(ch2->Snapshot().mcp_servers.size() == 1);
+    CHECK(ch2->Snapshot().mcp_servers[0].state ==
+          tools::McpServerState::kConnecting);
     REQUIRE(TryWriteFile(mcp, MakeFakeProjectMcpJson("fast", "normal")));
     CHECK(SubmitChannelAndWaitPatch<session::ResourcesReloaded>(
               *ch2, session::ReloadResources{})

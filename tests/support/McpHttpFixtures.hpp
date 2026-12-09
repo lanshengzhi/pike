@@ -212,6 +212,7 @@ class FakeMcpHttpServer {
     std::string server_name{"fake-http-mcp"}, server_version{"9.9.9"},
         session_id{"session-1"}, bearer_token{};
     bool require_bearer{false}, require_protocol_version{true};
+    int auth_error_status{401};
     std::size_t sse_chunk_size{0};
     bool paged_tools{false};
     bool annotated_tools{false};
@@ -225,9 +226,10 @@ class FakeMcpHttpServer {
 
   [[nodiscard]] bool ok() const { return srv_.ok(); }
   [[nodiscard]] std::string McpUrl() const { return srv_.BaseUrl() + "/mcp"; }
-  void RequireBearer(std::string tok) {
+  void RequireBearer(std::string tok, int status = 401) {
     cfg_.require_bearer = true;
     cfg_.bearer_token = std::move(tok);
+    cfg_.auth_error_status = status;
   }
   void ExpireSession() { cfg_.session_id = "session-2"; }
   [[nodiscard]] std::size_t CountRpcMethod(std::string_view m) const {
@@ -253,10 +255,13 @@ class FakeMcpHttpServer {
     reqs_.emplace_back(ParseRecordedRequest(raw));
     const auto& req = reqs_.back();
     if (cfg_.require_bearer &&
-        req.Header("authorization") != "Bearer " + cfg_.bearer_token)
+        req.Header("authorization") != "Bearer " + cfg_.bearer_token) {
+      const char* text =
+          cfg_.auth_error_status == 403 ? "Forbidden" : "Unauthorized";
       return pike::test::sse::JsonResponse(
           R"({"error":"invalid_token","error_description":"missing or invalid bearer token"})",
-          401, {{"WWW-Authenticate", "Bearer"}}, "Unauthorized");
+          cfg_.auth_error_status, {{"WWW-Authenticate", "Bearer"}}, text);
+    }
     if (req.method == "DELETE")
       return (!cfg_.session_id.empty() &&
               req.Header("mcp-session-id") != cfg_.session_id)

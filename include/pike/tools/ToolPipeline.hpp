@@ -57,10 +57,22 @@ struct BashSessionEnv {
   bool operator==(const BashSessionEnv&) const = default;
 };
 
+// Session-scoped shell environment overlay applied strictly in memory to that
+// session's Command Execution (`bash`) child processes. Never persisted to
+// disk, JSONL Session Store, ReadModel snapshots, or system prompt summaries.
+struct ShellEnv {
+  std::vector<std::pair<std::string, std::string>> env_overrides{};
+  std::vector<std::string> path_prepend{};
+  bool operator==(const ShellEnv&) const = default;
+};
+
 struct BashConfig {
   // Gates advertisement and acceptance of `bash`'s `background` parameter
   // and the companion `bash_stop` tool.
   bool background_tasks_enabled{false};
+  // Session-scoped environment overrides and PATH prefix applied exclusively to
+  // Command Execution child processes spawned by this pipeline.
+  ShellEnv shell_env{};
   // Effective foreground timeout for bash calls that pass no explicit
   // `timeout`. Defaults to 120s; zero explicitly disables the default.
   std::chrono::milliseconds default_timeout{std::chrono::seconds{120}};

@@ -487,12 +487,17 @@ struct StartedMcpClient {
     std::move_only_function<void(McpResult<void>)> on_complete,
     McpElicitationHandler on_elicitation = {});
 
+using McpHeadersUpdatedCallback =
+    std::function<void(std::vector<std::pair<std::string, std::string>>)>;
+
 [[nodiscard]] StartedMcpClient StartMcpHttpClient(
     pike::EventLoop& loop, pike::HttpClient& transport,
     McpHttpServerConfig config,
     McpOAuthSession::AuthorizationPresenter presenter,
     std::move_only_function<void(McpResult<void>)> on_complete,
-    McpElicitationHandler on_elicitation = {});
+    McpElicitationHandler on_elicitation = {},
+    McpAuthRefreshCallback on_auth_refresh = {},
+    McpHeadersUpdatedCallback on_headers_updated = {});
 
 [[nodiscard]] std::string McpNamespace(std::string_view server);
 [[nodiscard]] std::string McpServerSummary(std::string_view description,

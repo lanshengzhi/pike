@@ -97,7 +97,10 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
     CHECK(std::ranges::none_of(
         h.pipeline->ActiveToolNames(),
         [](const std::string& n) { return n.starts_with("mcp__hang__"); }));
-    CHECK(h.coordinator->Snapshot().mcp_servers.empty());
+    REQUIRE(h.coordinator->Snapshot().mcp_servers.size() == 1);
+    CHECK(h.coordinator->Snapshot().mcp_servers[0].name == "hang");
+    CHECK(h.coordinator->Snapshot().mcp_servers[0].state ==
+          McpServerState::kConnecting);
     h.Reset();
     w.Cancel();
   }

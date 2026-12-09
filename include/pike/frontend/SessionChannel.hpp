@@ -6,9 +6,11 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/McpConfig.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>
@@ -87,10 +89,29 @@ class SessionChannel {
     // Takes precedence over `tools.codemode_mode` and config.json codemode
     // settings.
     std::optional<pike::tools::CodemodePolicy> codemode{};
-    // When true (interactive TUI), Open() returns immediately without blocking
-    // on MCP server initialization and projects MCP readiness/diagnostics into
-    // the active session ReadModel once complete.
+    // When true (interactive TUI / External Host attach), Open() returns
+    // immediately without blocking on MCP server initialization and projects
+    // live per-server MCP status (`connecting` | `ready` | `auth_required` |
+    // `error`) into the active session ReadModel; turn 1 awaits MCP readiness
+    // inside a bounded cancellable pre-genesis barrier before freezing Session
+    // Genesis.
     bool async_mcp_startup{false};
+    // Optional explicit MCP mode (`kDiscoverConfig` | `kExplicitOnly` |
+    // `kDisabled`). When nullopt, defaults to `kDiscoverConfig` (or
+    // `kDisabled` / `kExplicitOnly` when `tools.no_mcp` is true).
+    std::optional<pike::session::SessionMcpMode> mcp_mode{};
+    // Strictly memory-only host-injected MCP servers (HTTP with custom headers
+    // and/or stdio with env, exposure, tool_exposure, description). Never
+    // persisted to mcp.json, JSONL v4 Session Store, ReadModel snapshots, or
+    // `<mcp_servers>` prompt summaries.
+    std::vector<pike::tools::McpServerDefinition> explicit_mcp_servers{};
+    // Optional cancellable host-request hook invoked when a non-OAuth
+    // host-injected HTTP MCP server returns HTTP 401 or 403.
+    pike::tools::McpAuthRefreshCallback on_mcp_auth_refresh{};
+    // Session-scoped shell environment overlay (`env_overrides` +
+    // `path_prepend`) applied strictly in memory to this session's Command
+    // Execution (`bash`) child processes.
+    pike::tools::ShellEnv shell_env{};
     // Gates `bash` auto-backgrounding, explicit `background: true`, and
     // `bash_stop` tool exposure. Defaults to false (one-shot `--mode print` /
     // `--mode json`); interactive TUI and `--mode rpc` enable it.

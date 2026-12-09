@@ -35,6 +35,7 @@ struct SessionMcpOptions {
   SessionMcpMode mode{SessionMcpMode::kDisabled};
   pike::HttpClient* shared_http{nullptr};
   pike::tools::McpOAuthPromptCallback on_oauth{};
+  pike::tools::McpAuthRefreshCallback on_auth_refresh{};
   std::string default_config_dir{};
   std::function<void(std::string)> on_diagnostic{};
 };

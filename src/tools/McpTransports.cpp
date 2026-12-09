@@ -568,11 +568,15 @@ class McpHttpClient final : public McpToolSource {
  public:
   McpHttpClient(pike::EventLoop& loop, pike::HttpClient& transport,
                 McpOAuthSession::AuthorizationPresenter presenter,
-                McpElicitationHandler on_elicitation = {})
+                McpElicitationHandler on_elicitation = {},
+                McpAuthRefreshCallback on_auth_refresh = {},
+                McpHeadersUpdatedCallback on_headers_updated = {})
       : McpToolSource(loop, McpViolationPolicy::kTolerate),
         transport_(transport),
         presenter_(std::move(presenter)),
-        elicitation_handler_(std::move(on_elicitation)) {}
+        elicitation_handler_(std::move(on_elicitation)),
+        auth_refresh_(std::move(on_auth_refresh)),
+        on_headers_updated_(std::move(on_headers_updated)) {}
   McpHttpClient(const McpHttpClient&) = delete;
   McpHttpClient& operator=(const McpHttpClient&) = delete;
   McpHttpClient(McpHttpClient&&) = delete;
@@ -982,23 +986,10 @@ class McpHttpClient final : public McpToolSource {
       if (resp->http_status != 401 && resp->http_status != 403) {
         co_return std::move(*resp);
       }
-      if (self->oauth_session_ == nullptr) {
-        co_return std::unexpected(self->peer_.Error(
-            McpErrorKind::kAuthRequired,
-            "MCP server requires OAuth authorization but no OAuth endpoints "
-            "are configured"));
-      }
-      if (auth_retried) {
-        co_return std::unexpected(self->oauth_session_->AuthRequiredError(
-            "MCP server rejected the access token after re-authentication"));
-      }
-      auth_retried = true;
-      auto rec = co_await pike::AwaitAsyncOp<McpResult<void>>(
-          [self](McpOAuthSession::RecoverCallback cb) {
-            return self->oauth_session_->StartRecoverFromUnauthorized(
-                std::move(cb));
-          });
+      auto rec =
+          co_await RecoverUnauthorized(owner, resp->http_status, auth_retried);
       if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
+      auth_retried = true;
     }
   }
   std::vector<pike::HttpHeader> BuildHeaders(
@@ -1084,24 +1075,84 @@ class McpHttpClient final : public McpToolSource {
       if (resp->http_status != 401 && resp->http_status != 403) {
         co_return std::move(*resp);
       }
-      if (self->oauth_session_ == nullptr) {
-        co_return std::unexpected(self->peer_.Error(
-            McpErrorKind::kAuthRequired,
-            "MCP server requires OAuth authorization but no OAuth endpoints "
-            "are configured"));
+      auto rec =
+          co_await RecoverUnauthorized(owner, resp->http_status, auth_retried);
+      if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
+      auth_retried = true;
+    }
+  }
+
+  static pike::Task<McpResult<void>> RecoverUnauthorized(
+      pike::WeakHandle<McpHttpClient> owner, long failed_status,
+      bool auth_retried) {
+    McpHttpClient* self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+    if (self->oauth_session_ == nullptr) {
+      if (!self->auth_refresh_) {
+        McpProtocolError err =
+            self->peer_.Error(McpErrorKind::kAuthRequired,
+                              "MCP server requires authorization (HTTP " +
+                                  std::to_string(failed_status) + ")");
+        err.http_status = failed_status;
+        co_return std::unexpected(std::move(err));
       }
       if (auth_retried) {
-        co_return std::unexpected(self->oauth_session_->AuthRequiredError(
-            "MCP server rejected the access token after re-authentication"));
+        McpProtocolError err = self->peer_.Error(
+            McpErrorKind::kAuthRequired,
+            "MCP server rejected refreshed credentials (HTTP " +
+                std::to_string(failed_status) + ")");
+        err.http_status = failed_status;
+        co_return std::unexpected(std::move(err));
       }
-      auth_retried = true;
-      auto rec = co_await pike::AwaitAsyncOp<McpResult<void>>(
-          [self](McpOAuthSession::RecoverCallback cb) {
-            return self->oauth_session_->StartRecoverFromUnauthorized(
-                std::move(cb));
-          });
-      if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
+      auto refresh_cb = self->auth_refresh_;
+      const McpAuthRefreshRequest refresh_req{
+          .server_name = self->config_.name,
+          .http_status = failed_status,
+      };
+      auto refreshed =
+          co_await pike::AwaitAsyncOp<Result<McpAuthRefreshResponse>>(
+              [cb = std::move(refresh_cb), req = refresh_req](
+                  auto done) mutable { return cb(req, std::move(done)); });
+      self = owner.Get();
+      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+      if (!refreshed.has_value()) {
+        if (refreshed.error().code == ErrorCode::kCancelled) {
+          co_return std::unexpected(
+              self->peer_.Error(McpErrorKind::kCancelled, "Operation aborted"));
+        }
+        McpProtocolError err = self->peer_.Error(McpErrorKind::kAuthRequired,
+                                                 refreshed.error().message);
+        err.http_status = failed_status;
+        co_return std::unexpected(std::move(err));
+      }
+      if (!refreshed->refreshed) {
+        McpProtocolError err =
+            self->peer_.Error(McpErrorKind::kAuthRequired,
+                              !refreshed->error_message.empty()
+                                  ? refreshed->error_message
+                                  : "MCP server requires authentication");
+        err.http_status = failed_status;
+        co_return std::unexpected(std::move(err));
+      }
+      self->config_.headers = refreshed->headers;
+      if (auto on_hdrs = self->on_headers_updated_) {
+        on_hdrs(refreshed->headers);
+      }
+      self = owner.Get();
+      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+      co_return McpResult<void>{};
     }
+    if (auth_retried) {
+      co_return std::unexpected(self->oauth_session_->AuthRequiredError(
+          "MCP server rejected the access token after re-authentication"));
+    }
+    auto rec = co_await pike::AwaitAsyncOp<McpResult<void>>(
+        [self](McpOAuthSession::RecoverCallback cb) {
+          return self->oauth_session_->StartRecoverFromUnauthorized(
+              std::move(cb));
+        });
+    if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
+    co_return McpResult<void>{};
   }
 
   McpResult<McpIncoming> DecodeExchangeReply(
@@ -1305,6 +1356,8 @@ class McpHttpClient final : public McpToolSource {
   pike::HttpClient& transport_;
   McpOAuthSession::AuthorizationPresenter presenter_{};
   McpElicitationHandler elicitation_handler_{};
+  McpAuthRefreshCallback auth_refresh_{};
+  McpHeadersUpdatedCallback on_headers_updated_{};
   McpHttpServerConfig config_{};
   std::unique_ptr<McpOAuthSession> oauth_session_{};
   std::string session_id_{};
@@ -1334,9 +1387,12 @@ StartedMcpClient StartMcpHttpClient(
     McpHttpServerConfig config,
     McpOAuthSession::AuthorizationPresenter presenter,
     std::move_only_function<void(McpResult<void>)> on_complete,
-    McpElicitationHandler on_elicitation) {
+    McpElicitationHandler on_elicitation,
+    McpAuthRefreshCallback on_auth_refresh,
+    McpHeadersUpdatedCallback on_headers_updated) {
   auto client = std::make_unique<McpHttpClient>(
-      loop, transport, std::move(presenter), std::move(on_elicitation));
+      loop, transport, std::move(presenter), std::move(on_elicitation),
+      std::move(on_auth_refresh), std::move(on_headers_updated));
   pike::AsyncOp op = client->Start(std::move(config), std::move(on_complete));
   return {.client = std::move(client), .op = std::move(op)};
 }
