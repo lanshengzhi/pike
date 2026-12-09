@@ -106,7 +106,7 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
         "Set thinking level: off, minimal, low, medium, high, xhigh, max",
         o ? &o->thinking_arg : nullptr),
       v("--mode", "", "MODE",
-        "Output/interaction mode: text (default), json, rpc, or agents",
+        "Output/interaction mode: text (default), json, host, or agents",
         o ? &o->mode_arg : nullptr),
       v("--max-concurrency", "", "N",
         "Maximum simultaneous tasks for --mode agents (default: 4)",
@@ -272,11 +272,11 @@ Status ValidateOptions(RawCliOptions& o,
     }
   }
   if (o.mode_arg && *o.mode_arg != "text" && *o.mode_arg != "json" &&
-      *o.mode_arg != "rpc" && *o.mode_arg != "agents") {
+      *o.mode_arg != "host" && *o.mode_arg != "agents") {
     return BadArg(StrCat({"Error: Invalid --mode \"", *o.mode_arg,
-                          "\". Valid values: text, json, rpc, agents"}));
+                          "\". Valid values: text, json, host, agents"}));
   }
-  if (o.print_flag && (o.mode_arg == "rpc" || o.mode_arg == "agents")) {
+  if (o.print_flag && (o.mode_arg == "host" || o.mode_arg == "agents")) {
     return BadArg("Error: --print cannot be combined with --mode " +
                   *o.mode_arg);
   }
@@ -532,7 +532,7 @@ std::string FormatPikeHelp() {
       "Usage:\n"
       "  pike [OPTIONS] [--] [@files...] [prompt...]\n"
       "  pike -p [OPTIONS] [--] [@files...] <prompt...>\n"
-      "  pike --mode <text|json|rpc|agents> [OPTIONS] [prompt...]\n"
+      "  pike --mode <text|json|host|agents> [OPTIONS] [prompt...]\n"
       "  pike --list-models [SEARCH] [--offline] [--refresh] [--all]\n"
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
       "  pike daemon <start|status|stop|sessions|exec> [OPTIONS]\n"
@@ -686,10 +686,10 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     return plan;
   }
 
-  const bool is_rpc = o.mode_arg == "rpc";
+  const bool is_host = o.mode_arg == "host";
   const bool is_agents = o.mode_arg == "agents";
   const bool explicit_non_interactive = o.print_flag || o.mode_arg.has_value();
-  const bool is_tui = !is_rpc && !is_agents && !explicit_non_interactive &&
+  const bool is_tui = !is_host && !is_agents && !explicit_non_interactive &&
                       env.stdin_tty && env.stdout_tty;
   auto fail_resume = [](std::string_view label) {
     return cli_app_detail::BadArg(StrCat(
@@ -697,11 +697,11 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
          "<path|id> or --continue in ",
          label, " mode"}));
   };
-  if (is_rpc || is_agents) {
-    if (o.resume_picker) return fail_resume(is_rpc ? "rpc" : "agents");
+  if (is_host || is_agents) {
+    if (o.resume_picker) return fail_resume(is_host ? "host" : "agents");
     if (!o.prompt_parts.empty()) {
       return cli_app_detail::BadArg(
-          std::string{"Error: --mode "} + (is_rpc ? "rpc" : "agents") +
+          std::string{"Error: --mode "} + (is_host ? "host" : "agents") +
           " reads tasks from stdin and does not accept positional prompts");
     }
   } else if (!is_tui && o.resume_picker) {
@@ -717,7 +717,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     o.resources.system_prompt = std::move(*o.system_prompt_arg);
 
   CliPlan plan;
-  plan.action = is_rpc      ? CliAction::kRpc
+  plan.action = is_host     ? CliAction::kHost
                 : is_agents ? CliAction::kAgents
                 : is_tui    ? CliAction::kTui
                             : CliAction::kPrint;
@@ -733,12 +733,12 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
       .model_pattern = o.model_arg.value_or(""),
       .model_scope_patterns = std::move(o.models_args),
       .thinking_level = thinking,
-      .async_mcp_startup = is_tui,
-      .background_tasks_enabled = is_tui || is_rpc,
+      .async_mcp_startup = is_tui || is_host,
+      .background_tasks_enabled = is_tui || is_host,
       .offline = offline,
-      .prepare_exec_catalog = !is_tui,
+      .prepare_exec_catalog = !is_tui && !is_host,
       .execution_policy = pike::tools::ExecutionPolicy::FullAccess(),
-      .allow_interactions = is_tui || is_rpc,
+      .allow_interactions = is_tui || is_host,
   };
   plan.prompt_parts = std::move(o.prompt_parts);
   if (is_tui) {
@@ -747,7 +747,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     plan.open_resume_picker = o.resume_picker;
   } else {
     plan.json_mode = o.mode_arg == "json";
-    plan.explicit_non_interactive = is_rpc || explicit_non_interactive;
+    plan.explicit_non_interactive = is_host || explicit_non_interactive;
     plan.has_session_selection_flag =
         o.session_arg || o.fork_arg || o.continue_session || o.session_id;
   }

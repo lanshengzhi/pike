@@ -160,7 +160,9 @@ ReadResources ProjectResources(const pike::config::ResourceSnapshot& snap,
   return {
       .config_dir = snap.config_dir,
       .project_trusted = snap.trust.trusted,
+      .project_trust_state = snap.trust.state,
       .has_trust_requiring_resources = snap.trust.has_trust_requiring_resources,
+      .detected_local_resources = snap.trust.detected_local_resources,
       .enable_skill_commands = snap.settings.merged.tui.enable_skill_commands,
       .reload_generation = reload_generation,
       .context_files = snap.context_files,
@@ -2674,21 +2676,24 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
     return Ok();
   }
   CancelInFlightMcpWork();
-  if (!weak.Alive() || broker.State().status != SessionStatus::kRunning) {
-    return Ok();
-  }
-  Publish(InterruptRequested{});
   if (!weak.Alive()) {
     return Ok();
+  }
+  if (broker.State().status == SessionStatus::kRunning) {
+    Publish(InterruptRequested{});
+    if (!weak.Alive()) {
+      return Ok();
+    }
+    CancelActiveRun();
+    if (!weak.Alive()) {
+      return Ok();
+    }
+    (void)pipeline.CancelActive();
+    if (!weak.Alive()) {
+      return Ok();
+    }
   }
   CancelAllPendingInteractions(InteractionCloseReason::kInterrupted, true);
-  if (!weak.Alive()) {
-    return Ok();
-  }
-  CancelActiveRun();
-  if (weak.Alive()) {
-    (void)pipeline.CancelActive();
-  }
   return Ok();
 }
 

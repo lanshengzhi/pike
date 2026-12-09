@@ -1,13 +1,14 @@
 #include "pike/cli/AgentsMode.hpp"
 #include "pike/cli/CliApp.hpp"
 #include "pike/cli/DaemonCommand.hpp"
+#include "pike/cli/HostProtocol.hpp"
 #include "pike/cli/ListModelsCommand.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
 #include "pike/cli/ProviderCommand.hpp"
-#include "pike/cli/RpcMode.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/frontend/SessionSpec.hpp"
 #include "pike/tools/CodemodeWorker.hpp"
 #include "pike/tui/TuiApp.hpp"
 
@@ -183,13 +184,13 @@ int main(int argc, char** argv) {
       return DispatchTui(plan);
     case pike::cli::CliAction::kPrint:
       return DispatchPrint(plan, env.stdin_tty);
-    case pike::cli::CliAction::kRpc: {
-      pike::cli::RpcOptions rpc_opts{
-          .runtime = std::move(plan.runtime),
+    case pike::cli::CliAction::kHost: {
+      pike::cli::HostOptions host_opts{
+          .spec = pike::frontend::SessionSpec::FromChannelOptions(plan.runtime),
       };
       if (plan.daemon_mode != pike::cli::DaemonRoutingMode::kOff) {
-        if (const auto rc = pike::cli::TryRunRpcViaDaemon(
-                rpc_opts,
+        if (const auto rc = pike::cli::TryRunHostViaDaemon(
+                host_opts,
                 pike::cli::DaemonRouteOptions{
                     .mode = plan.daemon_mode,
                     .socket_path = std::move(plan.daemon_socket),
@@ -199,7 +200,7 @@ int main(int argc, char** argv) {
           return *rc;
         }
       }
-      return pike::cli::RunRpcMode(rpc_opts);
+      return pike::cli::RunHostMode(host_opts);
     }
     case pike::cli::CliAction::kAgents:
       return pike::cli::RunAgentsMode(pike::cli::AgentsOptions{

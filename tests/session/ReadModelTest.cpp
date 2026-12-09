@@ -653,4 +653,33 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     CHECK(replaced.last_turn_id.empty());
     CHECK_FALSE(replaced.last_prompt_dropped);
   }
+
+  SUBCASE("live AssistantToolCallDelta accumulates and clears on turn commit") {
+    ReadModelBase base;
+    const std::vector<ReadModelPatch> ps{
+        {1, PromptAdmitted{.prompt = "call tool", .turn_id = "turn-tc"}},
+        {2, AssistantToolCallDelta{.index = 0,
+                                   .id = "tc_1",
+                                   .name = "read",
+                                   .arguments_delta = R"({"pa)"}},
+        {3, AssistantToolCallDelta{.index = 0,
+                                   .arguments_delta = R"(th":"a.txt"})"}},
+        {4, AssistantToolCallDelta{.index = 1,
+                                   .id = "tc_2",
+                                   .name = "grep",
+                                   .arguments_delta = R"({"pattern":"x"})"}},
+    };
+    const auto mid = ApplyReadModelPatches(base, ps);
+    REQUIRE(mid.has_value());
+    REQUIRE(mid->streaming_tool_calls.size() == 2U);
+    CHECK(mid->streaming_tool_calls[0].id == "tc_1");
+    CHECK(mid->streaming_tool_calls[0].name == "read");
+    CHECK(mid->streaming_tool_calls[0].arguments_json == R"({"path":"a.txt"})");
+    CHECK(mid->streaming_tool_calls[1].id == "tc_2");
+    CHECK(mid->streaming_tool_calls[1].name == "grep");
+
+    const auto committed = ApplyReadModelPatch(
+        *mid, {5, RecordAppended{"a1", "", AssistantTurnRecord{.text = "ok"}}});
+    CHECK(committed.streaming_tool_calls.empty());
+  }
 }

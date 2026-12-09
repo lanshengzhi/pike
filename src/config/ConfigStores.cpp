@@ -303,15 +303,20 @@ std::string EncodeCredentials(const CredentialMap& providers) {
 
 // ---- Project Trust ----
 
-bool HasTrustRequiringProjectResources(std::string_view cwd) {
+std::vector<std::string> DetectTrustRequiringProjectResources(
+    std::string_view cwd) {
   namespace fs = std::filesystem;
+  std::vector<std::string> detected;
   const std::string user_agents = CanonicalizePath(UserAgentsSkillsDir());
   std::string current = stores_detail::NormalizeCwd(cwd);
+  const std::string root_cwd = current;
   std::error_code ec;
   const std::string config_dir = ProjectConfigDir(current);
   for (std::string_view entry : stores_detail::kTrustResources) {
     ec.clear();
-    if (fs::exists(fs::path{config_dir} / entry, ec) && !ec) return true;
+    if (fs::exists(fs::path{config_dir} / entry, ec) && !ec) {
+      detected.push_back(".pike/" + std::string{entry});
+    }
   }
   while (true) {
     const std::string agents_skills =
@@ -319,12 +324,18 @@ bool HasTrustRequiringProjectResources(std::string_view cwd) {
     ec.clear();
     if ((user_agents.empty() || agents_skills != user_agents) &&
         fs::exists(fs::path{agents_skills}, ec) && !ec) {
-      return true;
+      detected.push_back(current == root_cwd ? std::string{".agents/skills"}
+                                             : agents_skills);
     }
     const std::string parent = stores_detail::ParentDir(current);
-    if (parent == current) return false;
+    if (parent == current) break;
     current = parent;
   }
+  return detected;
+}
+
+bool HasTrustRequiringProjectResources(std::string_view cwd) {
+  return !DetectTrustRequiringProjectResources(cwd).empty();
 }
 
 std::optional<std::string> GetProjectTrustParentPath(std::string_view cwd) {
@@ -438,8 +449,10 @@ pike::Status ProjectTrustStore::SetMany(
 ResolvedProjectTrust ResolveProjectTrust(
     const ResolveProjectTrustOptions& options) {
   ResolvedProjectTrust result;
+  result.detected_local_resources =
+      DetectTrustRequiringProjectResources(options.cwd);
   result.has_trust_requiring_resources =
-      HasTrustRequiringProjectResources(options.cwd);
+      !result.detected_local_resources.empty();
 
   const ProjectTrustStore store{options.config_dir};
   if (auto entry = store.GetEntry(options.cwd); !entry.has_value()) {
@@ -453,25 +466,48 @@ ResolvedProjectTrust ResolveProjectTrust(
     result.matched_trust_path = (*entry)->path;
   }
 
+  auto state_for = [](bool trusted_flag) -> std::string {
+    return trusted_flag ? "trusted" : "untrusted";
+  };
+
   if (options.trust_override.has_value()) {
     result.trusted = *options.trust_override;
+    result.state = state_for(result.trusted);
     return result;
   }
   if (!result.has_trust_requiring_resources) {
     result.trusted = (result.saved_decision != TrustDecision::kUntrusted);
+    const bool explicit_trusted =
+        result.saved_decision == TrustDecision::kTrusted ||
+        (result.saved_decision == TrustDecision::kUndecided &&
+         options.default_project_trust == DefaultProjectTrust::kAlways);
+    const bool explicit_untrusted =
+        result.saved_decision == TrustDecision::kUntrusted ||
+        (result.saved_decision == TrustDecision::kUndecided &&
+         options.default_project_trust == DefaultProjectTrust::kNever);
+    if (explicit_trusted) {
+      result.state = "trusted";
+    } else if (explicit_untrusted) {
+      result.state = "untrusted";
+    } else {
+      result.state = "undecided";
+    }
     return result;
   }
   if (result.saved_decision != TrustDecision::kUndecided) {
     result.trusted = (result.saved_decision == TrustDecision::kTrusted);
+    result.state = state_for(result.trusted);
     return result;
   }
   if (options.default_project_trust != DefaultProjectTrust::kAsk) {
     result.trusted =
         (options.default_project_trust == DefaultProjectTrust::kAlways);
+    result.state = state_for(result.trusted);
     return result;
   }
   if (!options.has_ui || !options.prompt) {
     result.trusted = false;
+    result.state = "undecided";
     return result;
   }
 
@@ -479,6 +515,7 @@ ResolvedProjectTrust ResolveProjectTrust(
       options.prompt(options.cwd, GetProjectTrustOptions(options.cwd, true));
   if (!selected.has_value()) {
     result.trusted = false;
+    result.state = "undecided";
     return result;
   }
   if (!selected->updates.empty()) {
@@ -496,6 +533,7 @@ ResolvedProjectTrust ResolveProjectTrust(
     }
   }
   result.trusted = selected->trusted;
+  result.state = state_for(result.trusted);
   return result;
 }
 

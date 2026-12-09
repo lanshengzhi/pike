@@ -72,7 +72,9 @@ struct ReadLabel {
 struct ReadResources {
   std::string config_dir{};
   bool project_trusted{true};
+  std::string project_trust_state{"undecided"};
   bool has_trust_requiring_resources{false};
+  std::vector<std::string> detected_local_resources{};
   bool enable_skill_commands{true};
   std::uint64_t reload_generation{0};
   std::vector<pike::config::ContextFile> context_files{};
@@ -83,6 +85,16 @@ struct ReadResources {
   pike::config::Settings settings{};
   std::vector<pike::config::ResourceDiagnostic> diagnostics{};
   bool operator==(const ReadResources&) const = default;
+};
+
+// Live state of one in-flight assistant tool-call declaration streaming from
+// the active Provider Adapter before the AssistantTurnRecord commits.
+struct StreamingToolCall {
+  std::size_t index{0};
+  std::string id{};
+  std::string name{};
+  std::string arguments_json{};
+  bool operator==(const StreamingToolCall&) const = default;
 };
 
 // Live state of one in-flight tool execution. Output tails are byte-bounded
@@ -226,9 +238,11 @@ struct ReadModelBase {
   // True when the most recently finished Prompt Run ended before its
   // UserPromptRecord committed.
   bool last_prompt_dropped{false};
-  // In-flight assistant text/reasoning of the active turn.
+  // In-flight assistant text/reasoning/tool-call declarations of the active
+  // turn.
   std::string streaming_text{};
   std::string streaming_reasoning{};
+  std::vector<StreamingToolCall> streaming_tool_calls{};
   std::vector<ActiveToolExecution> active_tools{};
   std::vector<ActiveBackgroundJob> active_background_jobs{};
   // Active declarative Execution Policy governing Tool Pipeline calls.
@@ -320,6 +334,15 @@ struct AssistantReasoningDelta {
   static constexpr std::string_view kKind = "assistant_reasoning_delta";
   std::string text{};
   bool operator==(const AssistantReasoningDelta&) const = default;
+};
+
+struct AssistantToolCallDelta {
+  static constexpr std::string_view kKind = "assistant_tool_call_delta";
+  std::size_t index{0};
+  std::string id{};
+  std::string name{};
+  std::string arguments_delta{};
+  bool operator==(const AssistantToolCallDelta&) const = default;
 };
 
 struct RecordAppended {
@@ -603,15 +626,15 @@ struct SessionClosed {
 
 using ReadModelPatchPayload = std::variant<
     PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
-    AssistantReasoningDelta, RecordAppended, ToolStarted, ToolOutputDelta,
-    ToolProgressUpdated, ToolPhaseChanged, ToolCompleted, BackgroundJobStarted,
-    BackgroundJobFinished, UserBashOutputDelta, UserBashFinished,
-    BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
-    RecoveryRetryCountdown, RecoveryRetryStarted, CompactionStarted,
-    CompactionFinished, SessionSettingsChanged, RunFinished, SessionReplaced,
-    SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
-    TurnTelemetryUpdated, ExecutionPolicyChanged, InteractionOpened,
-    InteractionResolved, SessionClosed>;
+    AssistantReasoningDelta, AssistantToolCallDelta, RecordAppended,
+    ToolStarted, ToolOutputDelta, ToolProgressUpdated, ToolPhaseChanged,
+    ToolCompleted, BackgroundJobStarted, BackgroundJobFinished,
+    UserBashOutputDelta, UserBashFinished, BranchSwitched, InterruptRequested,
+    RecoveryRetryScheduled, RecoveryRetryCountdown, RecoveryRetryStarted,
+    CompactionStarted, CompactionFinished, SessionSettingsChanged, RunFinished,
+    SessionReplaced, SessionHistoryHydrated, SessionExported, ResourcesReloaded,
+    McpStateUpdated, TurnTelemetryUpdated, ExecutionPolicyChanged,
+    InteractionOpened, InteractionResolved, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(

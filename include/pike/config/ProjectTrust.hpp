@@ -43,11 +43,16 @@ struct ProjectTrustOption {
   bool operator==(const ProjectTrustOption&) const = default;
 };
 
-// Returns true when `cwd` has project-local resources gated by Project Trust:
-//   - `<cwd>/.pike/{config.json, mcp.json, skills, prompts, themes,
-//                   SYSTEM.md, APPEND_SYSTEM.md}`
+// Returns sorted relative/canonical descriptors of project-local resources
+// gated by Project Trust (empty when none exist):
+//   - `.pike/{config.json, mcp.json, skills, prompts, themes,
+//             SYSTEM.md, APPEND_SYSTEM.md}`
 //   - `<dir>/.agents/skills` in `cwd` or any ancestor directory, excluding
 //     `$HOME/.agents/skills` (which is always a trusted user resource).
+[[nodiscard]] std::vector<std::string> DetectTrustRequiringProjectResources(
+    std::string_view cwd);
+
+// Returns true when `cwd` has project-local resources gated by Project Trust.
 [[nodiscard]] bool HasTrustRequiringProjectResources(std::string_view cwd);
 
 // Returns the canonical parent folder of `cwd`, or std::nullopt at `/`.
@@ -102,6 +107,10 @@ struct ResolvedProjectTrust {
   bool trusted{false};
   bool has_trust_requiring_resources{false};
   TrustDecision saved_decision{TrustDecision::kUndecided};
+  // Effective three-valued Project Trust state: "trusted", "untrusted", or
+  // "undecided" (when no override/saved decision exists under default `ask`).
+  std::string state{"undecided"};
+  std::vector<std::string> detected_local_resources{};
   std::string matched_trust_path{};
   std::vector<ResourceDiagnostic> diagnostics{};
 };
