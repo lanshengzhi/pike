@@ -697,7 +697,6 @@ TEST_CASE(
     w.Field("model", "mock/mock-golden");
     w.Field("no_builtin_tools", true);
     w.Field("mcp_mode", "explicit_only");
-    w.Field("async_mcp_startup", true);
     w.BeginArray("explicit_mcp_servers");
     w.BeginObject();
     w.Field("name", "ephem");

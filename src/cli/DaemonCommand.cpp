@@ -470,7 +470,6 @@ pike::frontend::SessionSpec ResolveRequestSessionSpec(
   if (req.thinking.has_value()) spec.thinking = req.thinking;
   if (req.offline.has_value()) spec.offline = *req.offline;
   spec.background_tasks = req.background_tasks.value_or(is_host_attach);
-  spec.async_mcp_startup = is_host_attach;
   spec.allow_interactions = is_host_attach;
   if (req.history_projection.has_value()) {
     spec.history_projection = *req.history_projection;
@@ -478,7 +477,9 @@ pike::frontend::SessionSpec ResolveRequestSessionSpec(
   if (req.has_runtime_flags) {
     spec.tools = req.tools;
     spec.exclude_tools = req.exclude_tools;
-    spec.codemode_mode = req.codemode_mode;
+    if (req.codemode_mode.has_value() && !spec.codemode.has_value()) {
+      spec.codemode = req.codemode_mode;
+    }
     spec.no_builtin_tools = req.no_builtin_tools.value_or(false);
     spec.no_tools = req.no_tools.value_or(false);
     spec.no_mcp = req.no_mcp.value_or(false);
@@ -2781,22 +2782,16 @@ struct DaemonServer::Impl {
     }
   }
 
-  void HandleDaemonProbe(std::uint64_t cid,
-                         const daemon_detail::DaemonRequestWire& req) {
+  template <typename ResultT, typename TaskFactory>
+  void LaunchDaemonProbeTask(std::uint64_t cid,
+                             const std::optional<std::string>& req_id,
+                             std::string command, TaskFactory&& make_task) {
     if (const pike::Status http_st = EnsureSharedHttp(); !http_st.has_value()) {
       SendLine(cid, daemon_detail::MakeErrorResponse(
-                        req.id, "daemon_probe", http_st.error().Format(), {},
+                        req_id, command, http_st.error().Format(), {},
                         ErrorCodeSnakeName(http_st.error().code)));
       return;
     }
-
-    ProbeOptions probe_opts{
-        .cwd = req.cwd,
-        .config_dir = options.runtime.resources.config_dir,
-        .refresh = req.refresh,
-        .offline = req.offline.value_or(options.runtime.offline),
-        .project_trust_override = req.project_trust_override,
-    };
 
     const std::uint64_t op_id = ++next_probe_op_id;
     auto& slot = pending_probes[op_id];
@@ -2804,73 +2799,13 @@ struct DaemonServer::Impl {
     pike::CancelToken token = slot.cancel.Token();
 
     const auto weak = lifetime.Weak();
-    const std::optional<std::string> req_id = req.id;
-    pike::AsyncOp started = pike::StartTask(
-        loop, RunProbeAsync(*shared_http, std::move(probe_opts), token),
-        [weak, op_id, cid, req_id](pike::Result<ProbeResultWire> res) {
-          Impl* self = weak.Get();
-          if (self == nullptr) return;
-          pike::AsyncOp completed_op;
-          if (const auto it = self->pending_probes.find(op_id);
-              it != self->pending_probes.end()) {
-            completed_op = std::move(it->second.task_op);
-            self->pending_probes.erase(it);
-          }
-          if (!self->clients.contains(cid)) return;
-          if (!res.has_value()) {
-            self->SendLine(cid,
-                           daemon_detail::MakeErrorResponse(
-                               req_id, "daemon_probe", res.error().Format(), {},
-                               ErrorCodeSnakeName(res.error().code)));
-            return;
-          }
-          self->SendLine(cid, daemon_detail::MakeOkStructResponse(
-                                  req_id, "daemon_probe", *res));
-        });
-    if (weak.Alive()) {
-      if (const auto it = pending_probes.find(op_id);
-          it != pending_probes.end()) {
-        it->second.task_op = std::move(started);
-      }
-    }
-  }
-
-  void HandleDaemonWorkspaceSnapshot(
-      std::uint64_t cid, const daemon_detail::DaemonRequestWire& req) {
-    if (req.cwd.empty()) {
-      SendLine(cid, daemon_detail::MakeErrorResponse(
-                        req.id, "daemon_workspace_snapshot",
-                        "daemon_workspace_snapshot requires non-empty 'cwd'",
-                        {}, "invalid_argument"));
-      return;
-    }
-    if (const pike::Status http_st = EnsureSharedHttp(); !http_st.has_value()) {
-      SendLine(cid, daemon_detail::MakeErrorResponse(
-                        req.id, "daemon_workspace_snapshot",
-                        http_st.error().Format(), {},
-                        ErrorCodeSnakeName(http_st.error().code)));
-      return;
-    }
-
-    WorkspaceSnapshotOptions ws_opts{
-        .cwd = req.cwd,
-        .config_dir = options.runtime.resources.config_dir,
-        .refresh = req.refresh,
-        .offline = req.offline.value_or(options.runtime.offline),
-        .project_trust_override = req.project_trust_override,
-    };
-
-    const std::uint64_t op_id = ++next_probe_op_id;
-    auto& slot = pending_probes[op_id];
-    slot.client_id = cid;
-    pike::CancelToken token = slot.cancel.Token();
-
-    const auto weak = lifetime.Weak();
-    const std::optional<std::string> req_id = req.id;
+    auto done = std::make_shared<bool>(false);
     pike::AsyncOp started = pike::StartTask(
         loop,
-        RunWorkspaceSnapshotAsync(*shared_http, std::move(ws_opts), token),
-        [weak, op_id, cid, req_id](pike::Result<ProbeWorkspaceWire> res) {
+        std::forward<TaskFactory>(make_task)(*shared_http, std::move(token)),
+        [weak, op_id, cid, req_id, command = std::move(command),
+         done](pike::Result<ResultT> res) {
+          *done = true;
           Impl* self = weak.Get();
           if (self == nullptr) return;
           pike::AsyncOp completed_op;
@@ -2882,20 +2817,65 @@ struct DaemonServer::Impl {
           if (!self->clients.contains(cid)) return;
           if (!res.has_value()) {
             self->SendLine(cid, daemon_detail::MakeErrorResponse(
-                                    req_id, "daemon_workspace_snapshot",
-                                    res.error().Format(), {},
+                                    req_id, command, res.error().Format(), {},
                                     ErrorCodeSnakeName(res.error().code)));
             return;
           }
-          self->SendLine(cid, daemon_detail::MakeOkStructResponse(
-                                  req_id, "daemon_workspace_snapshot", *res));
+          self->SendLine(
+              cid, daemon_detail::MakeOkStructResponse(req_id, command, *res));
         });
     if (weak.Alive()) {
       if (const auto it = pending_probes.find(op_id);
           it != pending_probes.end()) {
         it->second.task_op = std::move(started);
+        return;
       }
     }
+    if (!*done) {
+      started.Cancel();
+    }
+  }
+
+  void HandleDaemonProbe(std::uint64_t cid,
+                         const daemon_detail::DaemonRequestWire& req) {
+    ProbeOptions probe_opts{
+        .cwd = req.cwd,
+        .config_dir = options.runtime.resources.config_dir,
+        .refresh = req.refresh,
+        .offline = req.offline.value_or(options.runtime.offline),
+        .project_trust_override = req.project_trust_override,
+    };
+    LaunchDaemonProbeTask<ProbeResultWire>(
+        cid, req.id, "daemon_probe",
+        [probe_opts = std::move(probe_opts)](pike::HttpClient& http,
+                                             pike::CancelToken token) mutable {
+          return RunProbeAsync(http, std::move(probe_opts), std::move(token));
+        });
+  }
+
+  void HandleDaemonWorkspaceSnapshot(
+      std::uint64_t cid, const daemon_detail::DaemonRequestWire& req) {
+    if (req.cwd.empty()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_workspace_snapshot",
+                        "daemon_workspace_snapshot requires non-empty 'cwd'",
+                        {}, "invalid_argument"));
+      return;
+    }
+    WorkspaceSnapshotOptions ws_opts{
+        .cwd = req.cwd,
+        .config_dir = options.runtime.resources.config_dir,
+        .refresh = req.refresh,
+        .offline = req.offline.value_or(options.runtime.offline),
+        .project_trust_override = req.project_trust_override,
+    };
+    LaunchDaemonProbeTask<ProbeWorkspaceWire>(
+        cid, req.id, "daemon_workspace_snapshot",
+        [ws_opts = std::move(ws_opts)](pike::HttpClient& http,
+                                       pike::CancelToken token) mutable {
+          return RunWorkspaceSnapshotAsync(http, std::move(ws_opts),
+                                           std::move(token));
+        });
   }
 
   pike::EventLoop& loop;

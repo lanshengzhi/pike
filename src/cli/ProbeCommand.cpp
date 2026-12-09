@@ -871,7 +871,7 @@ pike::Task<pike::Result<ProbeResultWire>> RunProbeAsync(
   if (!options.cwd.empty()) {
     auto ws_res = co_await probe_detail::EvaluateWorkspaceSnapshot(
         http, dirs, options.cwd, options.project_trust_override,
-        /*refresh=*/false, offline, options.cold_probe_timeout, stored_keys,
+        options.refresh, offline, options.cold_probe_timeout, stored_keys,
         out.models, out.default_model, out.enabled_models, std::move(token));
     if (!ws_res.has_value()) {
       co_return std::unexpected(std::move(ws_res.error()));
@@ -924,6 +924,8 @@ pike::Task<pike::Result<ProbeWorkspaceWire>> RunWorkspaceSnapshotAsync(
       user_default_model, loaded_user.user.enabled_models, std::move(token));
 }
 
+namespace {
+
 std::string FormatProbeHelp() {
   return "Usage:\n"
          "  pike probe --json [--refresh] [--offline] [--cwd <dir>]\n\n"
@@ -938,6 +940,8 @@ std::string FormatProbeHelp() {
          "skills, slash commands, and catalog diff\n"
          "  -h, --help          Show this help message and exit\n";
 }
+
+}  // namespace
 
 int RunProbeCommand(std::span<const std::string_view> args) {
   bool json_mode = false;

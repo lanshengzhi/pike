@@ -790,6 +790,8 @@ class McpHttpClient final : public McpToolSource {
         CancelIfAlive<void>(weak));
     if (!*done && op.cancel && weak.Alive() && !peer_.Ended()) {
       active_reply_ops_.emplace(reply_id, std::move(op));
+    } else if (!*done && op.cancel) {
+      op.Cancel();
     }
   }
 
@@ -935,11 +937,11 @@ class McpHttpClient final : public McpToolSource {
     };
   }
 
-  static pike::Task<McpResult<ExchangeHttpResponse>> PostExchangeWithAuthRetry(
+  template <typename ResponseT, typename StartHttpFn>
+  static pike::Task<McpResult<ResponseT>> PostJsonWithAuthRetry(
       pike::WeakHandle<McpHttpClient> owner, std::string body,
       std::chrono::milliseconds timeout, bool with_session,
-      bool with_protocol_version, std::int64_t request_id,
-      std::string tool_call_id) {
+      bool with_protocol_version, StartHttpFn start_http) {
     bool auth_retried = false;
     for (;;) {
       McpHttpClient* self = owner.Get();
@@ -970,12 +972,11 @@ class McpHttpClient final : public McpToolSource {
           .connect_timeout = timeout,
           .total_timeout = timeout,
       };
-      auto resp = co_await pike::AwaitAsyncOp<Result<ExchangeHttpResponse>>(
-          [self, owner, req = std::move(req), max_bytes, request_id,
-           tool_call_id](auto cb) mutable {
-            return self->StartStreamingHttp(owner, std::move(req), max_bytes,
-                                            request_id, tool_call_id,
-                                            std::move(cb));
+      auto resp = co_await pike::AwaitAsyncOp<Result<ResponseT>>(
+          [self, owner, req = std::move(req), max_bytes,
+           &start_http](auto cb) mutable {
+            return start_http(self, owner, std::move(req), max_bytes,
+                              std::move(cb));
           });
       self = owner.Get();
       if (self == nullptr) co_return std::unexpected(TransportCancelledError());
@@ -991,6 +992,23 @@ class McpHttpClient final : public McpToolSource {
       if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
       auth_retried = true;
     }
+  }
+
+  static pike::Task<McpResult<ExchangeHttpResponse>> PostExchangeWithAuthRetry(
+      pike::WeakHandle<McpHttpClient> owner, std::string body,
+      std::chrono::milliseconds timeout, bool with_session,
+      bool with_protocol_version, std::int64_t request_id,
+      std::string tool_call_id) {
+    co_return co_await PostJsonWithAuthRetry<ExchangeHttpResponse>(
+        std::move(owner), std::move(body), timeout, with_session,
+        with_protocol_version,
+        [request_id, tool_call_id = std::move(tool_call_id)](
+            McpHttpClient* self, pike::WeakHandle<McpHttpClient> cur_owner,
+            pike::HttpRequest req, std::size_t max_bytes, auto cb) {
+          return self->StartStreamingHttp(std::move(cur_owner), std::move(req),
+                                          max_bytes, request_id, tool_call_id,
+                                          std::move(cb));
+        });
   }
   std::vector<pike::HttpHeader> BuildHeaders(
       bool is_post, bool with_session, bool with_protocol_version,
@@ -1030,56 +1048,15 @@ class McpHttpClient final : public McpToolSource {
       pike::WeakHandle<McpHttpClient> owner, std::string body,
       std::chrono::milliseconds timeout, bool with_session,
       bool with_protocol_version) {
-    bool auth_retried = false;
-    for (;;) {
-      McpHttpClient* self = owner.Get();
-      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
-      std::string auth;
-      if (self->oauth_session_ != nullptr) {
-        auto header = co_await pike::AwaitAsyncOp<McpResult<std::string>>(
-            [self](McpOAuthSession::BearerCallback cb) {
-              return self->oauth_session_->StartPrepareBearerHeader(
-                  std::move(cb));
-            });
-        self = owner.Get();
-        if (self == nullptr)
-          co_return std::unexpected(TransportCancelledError());
-        if (!header.has_value()) {
-          co_return std::unexpected(std::move(header.error()));
-        }
-        auth = std::move(*header);
-      }
-      const std::size_t max_bytes = std::min<std::size_t>(
-          self->config_.max_response_bytes, kHardMaxHttpResponseBytes);
-      pike::HttpRequest req{
-          .method = "POST",
-          .url = self->config_.url,
-          .headers = self->BuildHeaders(true, with_session,
-                                        with_protocol_version, auth),
-          .body = body,
-          .connect_timeout = timeout,
-          .total_timeout = timeout,
-      };
-      auto resp = co_await pike::AwaitAsyncOp<Result<pike::HttpResponse>>(
-          [self, owner, req = std::move(req), max_bytes](auto cb) mutable {
-            return detail::StartBufferedHttp(self->transport_, owner,
-                                             std::move(req), max_bytes,
-                                             std::move(cb));
-          });
-      self = owner.Get();
-      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
-      if (!resp.has_value()) {
-        co_return std::unexpected(
-            MapHttpTransportError(self->peer_, resp.error()));
-      }
-      if (resp->http_status != 401 && resp->http_status != 403) {
-        co_return std::move(*resp);
-      }
-      auto rec =
-          co_await RecoverUnauthorized(owner, resp->http_status, auth_retried);
-      if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
-      auth_retried = true;
-    }
+    co_return co_await PostJsonWithAuthRetry<pike::HttpResponse>(
+        std::move(owner), std::move(body), timeout, with_session,
+        with_protocol_version,
+        [](McpHttpClient* self, pike::WeakHandle<McpHttpClient> cur_owner,
+           pike::HttpRequest req, std::size_t max_bytes, auto cb) {
+          return detail::StartBufferedHttp(self->transport_,
+                                           std::move(cur_owner), std::move(req),
+                                           max_bytes, std::move(cb));
+        });
   }
 
   static pike::Task<McpResult<void>> RecoverUnauthorized(

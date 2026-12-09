@@ -1,6 +1,7 @@
 #include "pike/cli/HostProtocol.hpp"
 
 #include "CliUtils.hpp"
+#include "StdoutLineWriter.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelMessage.hpp"
@@ -1095,132 +1096,44 @@ pike::Result<pike::config::QueueDeliveryMode> ParseQueueDeliveryMode(
                         "' (expected one_at_a_time or all)");
 }
 
-void IgnoreSigpipe() noexcept { (void)::signal(SIGPIPE, SIG_IGN); }
-
-pike::Status EnableNonBlockingFd(int fd, std::string_view label) {
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags < 0) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      pike::StrCat({"fcntl(", label, ", F_GETFL) failed: ",
-                                    std::strerror(errno)}));
+std::string EncodeHostOkResponse(
+    const std::optional<std::string>& id, std::string_view command,
+    const std::function<void(pike::json::Writer&)>& write_data = {}) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", "response");
+  if (id.has_value()) w.Field("id", *id);
+  w.Field("command", command);
+  w.Field("success", true);
+  if (write_data) {
+    w.BeginObject("data");
+    write_data(w);
+    w.EndObject();
   }
-  if ((flags & O_NONBLOCK) == 0 &&
-      ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      pike::StrCat({"fcntl(", label, ", F_SETFL) failed: ",
-                                    std::strerror(errno)}));
-  }
-  return pike::Ok();
+  w.EndObject();
+  return w.Finish();
 }
 
-class StdoutLineWriter {
- public:
-  StdoutLineWriter(pike::EventLoop& loop, int fd,
-                   std::function<void()> on_drained,
-                   std::function<void(std::string_view)> on_error)
-      : loop_(loop),
-        fd_(fd),
-        on_drained_(std::move(on_drained)),
-        on_error_(std::move(on_error)) {
-    struct stat st{};
-    if (::fstat(fd_, &st) != 0) {
-      failed_ = true;
-      init_error_ =
-          std::string{"fstat(stdout) failed: "} + std::strerror(errno);
-      return;
-    }
-    if (!S_ISREG(st.st_mode)) {
-      if (const auto nb = EnableNonBlockingFd(fd_, "stdout"); !nb.has_value()) {
-        failed_ = true;
-        init_error_ = nb.error().message;
-      }
-    }
+std::string EncodeHostErrorResponse(
+    const std::optional<std::string>& id, std::string_view command,
+    std::string_view error_code, std::string_view error,
+    const std::function<void(pike::json::Writer&)>& write_data = {}) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", "response");
+  if (id.has_value()) w.Field("id", *id);
+  w.Field("command", command);
+  w.Field("success", false);
+  w.Field("error_code", error_code);
+  w.Field("error", error);
+  if (write_data) {
+    w.BeginObject("data");
+    write_data(w);
+    w.EndObject();
   }
-
-  ~StdoutLineWriter() { Disarm(); }
-  StdoutLineWriter(const StdoutLineWriter&) = delete;
-  StdoutLineWriter& operator=(const StdoutLineWriter&) = delete;
-  StdoutLineWriter(StdoutLineWriter&&) = delete;
-  StdoutLineWriter& operator=(StdoutLineWriter&&) = delete;
-
-  [[nodiscard]] bool Failed() const noexcept { return failed_; }
-  [[nodiscard]] const std::string& InitError() const noexcept {
-    return init_error_;
-  }
-  [[nodiscard]] bool HasPending() const noexcept {
-    return framer_.HasPendingWrite();
-  }
-
-  void WriteLine(std::string_view line) {
-    if (failed_) return;
-    if (const auto st = framer_.EnqueueLine(line); !st.has_value()) {
-      Fail(st.error().message);
-      return;
-    }
-    Flush();
-  }
-
-  void Flush() {
-    if (failed_ || !framer_.HasPendingWrite()) return;
-    const auto res = framer_.FlushToFd(fd_);
-    if (!res.has_value()) {
-      Fail(res.error().message);
-      return;
-    }
-    if (*res) {
-      Disarm();
-      if (on_drained_) {
-        auto cb = on_drained_;
-        cb();
-      }
-      return;
-    }
-    if (!armed_) {
-      const auto reg = loop_.RegisterFd(fd_, EPOLLOUT | EPOLLERR | EPOLLHUP,
-                                        [this](std::uint32_t ev) {
-                                          if ((ev & EPOLLERR) != 0U) {
-                                            Fail("stdout stream error");
-                                            return;
-                                          }
-                                          Flush();
-                                        });
-      if (!reg.has_value()) {
-        Fail(reg.error().message);
-        return;
-      }
-      armed_ = true;
-    }
-  }
-
- private:
-  void Disarm() noexcept {
-    if (armed_) {
-      (void)loop_.RemoveFd(fd_);
-      armed_ = false;
-    }
-  }
-
-  void Fail(std::string_view msg) {
-    failed_ = true;
-    framer_.ClearOutbound();
-    Disarm();
-    if (on_error_) {
-      auto cb = on_error_;
-      cb(msg);
-    }
-  }
-
-  pike::EventLoop& loop_;
-  int fd_{-1};
-  pike::PipeFramer framer_{pike::PipeFramerLimits{
-      .max_outbound_bytes = std::numeric_limits<std::size_t>::max(),
-  }};
-  bool armed_{false};
-  bool failed_{false};
-  std::string init_error_{};
-  std::function<void()> on_drained_{};
-  std::function<void(std::string_view)> on_error_{};
-};
+  w.EndObject();
+  return w.Finish();
+}
 
 }  // namespace host_detail
 
@@ -1658,45 +1571,6 @@ std::string EncodeHostPatchEvent(const pike::session::ReadModelPatch& patch) {
   return w.Finish();
 }
 
-std::string EncodeHostOkResponse(
-    const std::optional<std::string>& id, std::string_view command,
-    const std::function<void(pike::json::Writer&)>& write_data) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", "response");
-  if (id.has_value()) w.Field("id", *id);
-  w.Field("command", command);
-  w.Field("success", true);
-  if (write_data) {
-    w.BeginObject("data");
-    write_data(w);
-    w.EndObject();
-  }
-  w.EndObject();
-  return w.Finish();
-}
-
-std::string EncodeHostErrorResponse(
-    const std::optional<std::string>& id, std::string_view command,
-    std::string_view error_code, std::string_view error,
-    const std::function<void(pike::json::Writer&)>& write_data) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", "response");
-  if (id.has_value()) w.Field("id", *id);
-  w.Field("command", command);
-  w.Field("success", false);
-  w.Field("error_code", error_code);
-  w.Field("error", error);
-  if (write_data) {
-    w.BeginObject("data");
-    write_data(w);
-    w.EndObject();
-  }
-  w.EndObject();
-  return w.Finish();
-}
-
 // ---- HostSessionEndpoint ----
 
 struct HostSessionEndpoint::Impl {
@@ -1751,6 +1625,8 @@ struct HostSessionEndpoint::Impl {
 
   void FlushDeferredEmits() {
     const auto weak = lifetime.Weak();
+    const bool prev_emitting = emitting;
+    emitting = true;
     while (!deferred_emits.empty()) {
       auto batch = std::move(deferred_emits);
       deferred_emits.clear();
@@ -1759,19 +1635,20 @@ struct HostSessionEndpoint::Impl {
         if (!weak.Alive()) return;
       }
     }
+    emitting = prev_emitting;
   }
 
   void SendOk(const std::optional<std::string>& id, std::string_view cmd,
               const std::function<void(pike::json::Writer&)>& write_data = {}) {
-    EmitLineDirect(EncodeHostOkResponse(id, cmd, write_data));
+    EmitLineDirect(host_detail::EncodeHostOkResponse(id, cmd, write_data));
   }
 
   void SendError(
       const std::optional<std::string>& id, std::string_view cmd,
       pike::ErrorCode code, std::string_view msg,
       const std::function<void(pike::json::Writer&)>& write_data = {}) {
-    EmitLineDirect(EncodeHostErrorResponse(id, cmd, ErrorCodeSnakeName(code),
-                                           msg, write_data));
+    EmitLineDirect(host_detail::EncodeHostErrorResponse(
+        id, cmd, ErrorCodeSnakeName(code), msg, write_data));
   }
 
   void SendError(const std::optional<std::string>& id, std::string_view cmd,
@@ -2026,10 +1903,10 @@ struct HostSessionEndpoint::Impl {
                   PendingAsyncRequest req = std::move(*it);
                   pending_user_bash.erase(it);
                   if (!fin.persist_error.empty()) {
-                    out_lines.push_back(EncodeHostErrorResponse(
+                    out_lines.push_back(host_detail::EncodeHostErrorResponse(
                         req.id, req.command, "io_error", fin.persist_error));
                   } else {
-                    out_lines.push_back(EncodeHostOkResponse(
+                    out_lines.push_back(host_detail::EncodeHostOkResponse(
                         req.id, req.command, [&](pike::json::Writer& w) {
                           w.Field("command", fin.record.command);
                           w.Field("output", fin.record.output);
@@ -2046,13 +1923,13 @@ struct HostSessionEndpoint::Impl {
                   PendingAsyncRequest req = std::move(pending_compacts.front());
                   pending_compacts.erase(pending_compacts.begin());
                   if (!fin.success) {
-                    out_lines.push_back(EncodeHostErrorResponse(
+                    out_lines.push_back(host_detail::EncodeHostErrorResponse(
                         req.id, req.command,
                         fin.aborted ? "cancelled" : "internal",
                         fin.error_message.empty() ? "compaction failed"
                                                   : fin.error_message));
                   } else {
-                    out_lines.push_back(EncodeHostOkResponse(
+                    out_lines.push_back(host_detail::EncodeHostOkResponse(
                         req.id, req.command, [&](pike::json::Writer& w) {
                           w.Field("summary", fin.summary);
                           w.Field("first_kept_record_id",
@@ -2153,14 +2030,17 @@ struct HostSessionEndpoint::Impl {
         }
         dec = std::move(*dec_res);
       }
+      const auto weak = lifetime.Weak();
+      const auto req_id = env.id;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::ResolveInteraction{
               .interaction_id = entry->interaction_id,
               .resolution =
                   pike::session::ToolApprovalResolution{.decision = dec},
           }});
+      if (!weak.Alive()) return;
       if (!st.has_value()) {
-        SendError(env.id, "host_response", st.error());
+        SendError(req_id, "host_response", st.error());
       }
       return;
     }
@@ -2185,14 +2065,17 @@ struct HostSessionEndpoint::Impl {
         }
         resp = std::move(*resp_res);
       }
+      const auto weak = lifetime.Weak();
+      const auto req_id = env.id;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::ResolveInteraction{
               .interaction_id = entry->interaction_id,
               .resolution =
                   pike::session::McpElicitationResolution{.response = resp},
           }});
+      if (!weak.Alive()) return;
       if (!st.has_value()) {
-        SendError(env.id, "host_response", st.error());
+        SendError(req_id, "host_response", st.error());
       }
     }
   }
@@ -3607,7 +3490,7 @@ class StdioHostRunner {
       return false;
     }
     if (S_ISREG(stdin_st.st_mode)) return true;
-    if (const auto nb = EnableNonBlockingFd(STDIN_FILENO, "stdin");
+    if (const auto nb = detail::EnableNonBlockingFd(STDIN_FILENO, "stdin");
         !nb.has_value()) {
       detail::EmitErr("Error: failed to initialize stdin: " +
                       nb.error().message);
@@ -3669,14 +3552,14 @@ class StdioHostRunner {
       .max_outbound_bytes = std::numeric_limits<std::size_t>::max(),
       .skip_empty_lines = true,
   }};
-  StdoutLineWriter writer_;
+  detail::StdoutLineWriter writer_;
   std::unique_ptr<HostSessionEndpoint> endpoint_;
 };
 
 }  // namespace host_detail
 
 int RunHostMode(const HostOptions& options) {
-  host_detail::IgnoreSigpipe();
+  detail::IgnoreSigpipe();
 
   struct AuthRouter {
     HostSessionEndpoint* endpoint{nullptr};
@@ -3697,8 +3580,11 @@ int RunHostMode(const HostOptions& options) {
     return router->endpoint->RequestMcpAuthRefresh(req, std::move(cb));
   };
 
-  auto ch_res = pike::frontend::OpenSessionChannelFromSpec(options.spec, {}, {},
-                                                           std::move(auth_cb));
+  pike::frontend::SessionChannel::Options base{};
+  base.async_mcp_startup = true;
+  base.prepare_exec_catalog = false;
+  auto ch_res = pike::frontend::OpenSessionChannelFromSpec(
+      options.spec, base, {}, std::move(auth_cb));
   if (!ch_res.has_value()) {
     detail::EmitErr(pike::FormatError(ch_res.error()));
     return 2;

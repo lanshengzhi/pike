@@ -184,8 +184,10 @@ pike::Result<pike::tools::ExecutionPolicy> DecodeExecutionPolicySpec(
     } else if (*spec.preset == "approval_required") {
       policy = pike::tools::ExecutionPolicy::ApprovalRequired();
     } else {
-      policy = pike::tools::ExecutionPolicy::FullAccess();
-      policy.preset = *spec.preset;
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "invalid execution_policy preset '" + *spec.preset +
+                            "' (expected full_access, auto_accept_edits, or "
+                            "approval_required)");
     }
   }
   auto apply_disp = [](const std::optional<std::string>& raw,
@@ -429,14 +431,13 @@ SessionSpec SessionSpec::FromChannelOptions(
   if (options.codemode.has_value()) {
     spec.codemode =
         std::string{pike::tools::CodemodePolicyName(*options.codemode)};
+  } else if (options.tools.codemode_mode.has_value()) {
+    spec.codemode = std::string{
+        pike::tools::CodemodeModeName(*options.tools.codemode_mode)};
   }
 
   spec.tools = options.tools.tools;
   spec.exclude_tools = options.tools.exclude_tools;
-  if (options.tools.codemode_mode.has_value()) {
-    spec.codemode_mode = std::string{
-        pike::tools::CodemodeModeName(*options.tools.codemode_mode)};
-  }
   spec.no_builtin_tools = options.tools.no_builtin_tools;
   spec.no_tools = options.tools.no_tools;
   spec.no_mcp = options.tools.no_mcp;
@@ -473,9 +474,6 @@ SessionSpec SessionSpec::FromChannelOptions(
     spec.shell_env.env_overrides.emplace(k, v);
   }
   spec.shell_env.path_prepend = options.shell_env.path_prepend;
-
-  spec.async_mcp_startup = options.async_mcp_startup;
-  spec.prepare_exec_catalog = options.prepare_exec_catalog;
   return spec;
 }
 
@@ -547,16 +545,7 @@ pike::Result<SessionChannel::Options> SessionSpec::ToChannelOptions(
 
   opts.tools.tools = tools;
   opts.tools.exclude_tools = exclude_tools;
-  if (codemode_mode.has_value()) {
-    const auto parsed = pike::tools::ParseCodemodeMode(*codemode_mode);
-    if (!parsed.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "invalid codemode_mode '" + *codemode_mode + "'");
-    }
-    opts.tools.codemode_mode = parsed;
-  } else {
-    opts.tools.codemode_mode.reset();
-  }
+  opts.tools.codemode_mode.reset();
   opts.tools.no_builtin_tools = no_builtin_tools;
   opts.tools.no_tools = no_tools;
   opts.tools.no_mcp = no_mcp;
@@ -599,9 +588,6 @@ pike::Result<SessionChannel::Options> SessionSpec::ToChannelOptions(
     opts.shell_env.env_overrides.emplace_back(k, v);
   }
   opts.shell_env.path_prepend = shell_env.path_prepend;
-
-  opts.async_mcp_startup = async_mcp_startup;
-  opts.prepare_exec_catalog = prepare_exec_catalog;
   return opts;
 }
 

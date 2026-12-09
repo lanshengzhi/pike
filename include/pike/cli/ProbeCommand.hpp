@@ -364,8 +364,6 @@ RunWorkspaceSnapshotAsync(pike::HttpClient& http,
                           WorkspaceSnapshotOptions options,
                           pike::CancelToken token = {});
 
-[[nodiscard]] std::string FormatProbeHelp();
-
 // CLI entry point for `pike probe --json [--refresh] [--offline] [--cwd
 // <dir>]`.
 int RunProbeCommand(std::span<const std::string_view> args);

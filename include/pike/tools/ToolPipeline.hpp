@@ -346,7 +346,8 @@ class ToolPipeline {
   std::vector<pike::ai::ToolSchema> ActivateTools(
       std::span<const std::string> names);
   void ConfigureToolSelection(const ToolSelectionOptions& options);
-  void ApplyMcpAutoActivation(bool has_deferred_mcp);
+  void ApplyMcpAutoActivation(bool has_deferred_mcp,
+                              bool respect_allowlist = false);
 
   [[nodiscard]] pike::OpId StartBatch(std::span<const ToolCallRequest> calls,
                                       ToolBatchContext context,
@@ -376,7 +377,6 @@ class ToolPipeline {
   void SetApprovalHandler(ToolApprovalHandler handler);
 
   void SetExecutionPolicy(ExecutionPolicy policy);
-  [[nodiscard]] const ExecutionPolicy& GetExecutionPolicy() const noexcept;
   void AddSessionGrants(std::span<const SessionGrant> grants);
   void ClearSessionGrants();
   [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(

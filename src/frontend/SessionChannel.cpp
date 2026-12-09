@@ -464,6 +464,12 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
                               ? pike::session::SessionMcpMode::kDisabled
                               : pike::session::SessionMcpMode::kExplicitOnly)
                        : pike::session::SessionMcpMode::kDiscoverConfig);
+  if (resolved_mcp_mode != pike::session::SessionMcpMode::kDisabled) {
+    // Keep `tool_search` + `tool_call` available in turn-1 Session Genesis on
+    // MCP-capable sessions even if 0 servers connect initially (e.g., timeout,
+    // undecided `.pike/mcp.json`, or later `reconcile_mcp_servers`).
+    impl->pipeline->ApplyMcpAutoActivation(true, /*respect_allowlist=*/true);
+  }
   const auto weak = impl->lifetime.Weak();
   pike::session::SessionMcpOptions mcp_opts{
       .mode = resolved_mcp_mode,

@@ -63,17 +63,6 @@ void WriteHostTokenUsageJson(pike::json::Writer& writer,
 [[nodiscard]] std::string EncodeHostPatchEvent(
     const pike::session::ReadModelPatch& patch);
 
-// Encodes a snake_case Host Protocol success `response` frame.
-[[nodiscard]] std::string EncodeHostOkResponse(
-    const std::optional<std::string>& id, std::string_view command,
-    const std::function<void(pike::json::Writer&)>& write_data = {});
-
-// Encodes a snake_case Host Protocol error `response` frame.
-[[nodiscard]] std::string EncodeHostErrorResponse(
-    const std::optional<std::string>& id, std::string_view command,
-    std::string_view error_code, std::string_view error,
-    const std::function<void(pike::json::Writer&)>& write_data = {});
-
 struct HostOptions {
   pike::frontend::SessionSpec spec{};
 };

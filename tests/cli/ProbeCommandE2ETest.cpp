@@ -725,5 +725,32 @@ TEST_CASE(
     const auto saved_still = trust_store.Get(ws_override);
     REQUIRE(saved_still.has_value());
     CHECK(*saved_still == pike::config::TrustDecision::kTrusted);
+
+    // `pike probe --json --refresh --cwd <trusted-ws>` passes refresh=true
+    // through to trusted workspace providers (hitting GET /v1/models).
+    const std::string ws_refresh = cli.Root() + "/ws-refresh";
+    CreateDirectories(ws_refresh + "/.pike");
+    WriteFile(
+        ws_refresh + "/.pike/config.json",
+        R"({"providers":{"ws_live":{"protocol":"openai_chat_completions","base_url":")" +
+            srv.BaseUrl() + R"(/v1"}}})");
+    REQUIRE(trust_store.Set(ws_refresh, pike::config::TrustDecision::kTrusted)
+                .has_value());
+    const int hits_before = http_hits;
+    const RunResult r_ref = RunPikeOnLoop(
+        loop, {"probe", "--json", "--refresh", "--cwd", ws_refresh}, cli.Env(),
+        cli.Root());
+    REQUIRE(r_ref.exit_code == 0);
+    // Both user provider `gw` and workspace provider `ws_live` should be
+    // refreshed (at least 2 hits total, proving workspace refresh=true).
+    CHECK(http_hits >= hits_before + 2);
+    const auto j_ref = ParseJson(r_ref.stdout_text);
+    const auto ws_ref = RequireField(j_ref, "workspace");
+    REQUIRE(ws_ref.Contains("workspace_models"));
+    bool saw_ws_live = false;
+    for (const auto& m : RequireArray(ws_ref, "workspace_models")) {
+      if (m.GetString("key") == "ws_live/live-m1") saw_ws_live = true;
+    }
+    CHECK(saw_ws_live);
   }
 }

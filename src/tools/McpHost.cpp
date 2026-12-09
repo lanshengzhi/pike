@@ -821,10 +821,17 @@ struct McpHost::Impl {
   Result<pike::AsyncOp> StartServerClient(
       pike::EventLoop& loop, ServerEntry& entry,
       std::move_only_function<void(McpResult<void>)> on_started) {
+    const auto weak = lifetime.Weak();
+    ServerEntry* entry_ptr = &entry;
     if (entry.def.transport == McpTransport::kStdio) {
       auto started = StartMcpStdioClient(loop, entry.def.stdio,
                                          std::move(on_started), on_elicitation);
-      entry.client = std::move(started.client);
+      if (Impl* self = weak.Get();
+          self != nullptr && self->ContainsEntry(entry_ptr)) {
+        entry_ptr->client = std::move(started.client);
+      } else {
+        started.op.Cancel();
+      }
       return std::move(started.op);
     }
     PIKE_ASSIGN_OR_RETURN(pike::HttpClient * http, EnsureHttpClient(loop));
@@ -834,8 +841,6 @@ struct McpHost::Impl {
         !entry.def.http.oauth.has_value() && static_cast<bool>(on_auth_refresh);
     McpAuthRefreshCallback refresh_hook =
         allow_host_refresh ? on_auth_refresh : McpAuthRefreshCallback{};
-    const auto weak = lifetime.Weak();
-    ServerEntry* entry_ptr = &entry;
     McpHeadersUpdatedCallback on_hdrs =
         allow_host_refresh
             ? McpHeadersUpdatedCallback{[weak, entry_ptr](
@@ -855,7 +860,12 @@ struct McpHost::Impl {
         },
         std::move(on_started), on_elicitation, std::move(refresh_hook),
         std::move(on_hdrs));
-    entry.client = std::move(started.client);
+    if (Impl* self = weak.Get();
+        self != nullptr && self->ContainsEntry(entry_ptr)) {
+      entry_ptr->client = std::move(started.client);
+    } else {
+      started.op.Cancel();
+    }
     return std::move(started.op);
   }
 
@@ -935,6 +945,19 @@ struct McpHost::Impl {
     ToolExposure widest = ToolExposure::kHidden;
     for (const auto& ep : entries) {
       const ServerEntry& e = *ep;
+      if (e.def.enabled) {
+        if (e.def.exposure == ToolExposure::kDeferred) {
+          has_deferred = true;
+        } else {
+          for (const auto& [tool_name, exp] : e.def.tool_exposure) {
+            (void)tool_name;
+            if (exp == ToolExposure::kDeferred) {
+              has_deferred = true;
+              break;
+            }
+          }
+        }
+      }
       if (e.snapshot.state != McpServerState::kConnected ||
           e.client == nullptr || !e.client->Running()) {
         continue;
@@ -1044,8 +1067,9 @@ struct McpHost::Impl {
       }
       return;
     }
-    if (weak.Alive() && ContainsEntry(entry_ptr) &&
-        entry_ptr->connect_slot.IsCurrent(gen)) {
+    if (Impl* self = weak.Get(); self != nullptr &&
+                                 self->ContainsEntry(entry_ptr) &&
+                                 entry_ptr->connect_slot.IsCurrent(gen)) {
       entry_ptr->connect_slot.AttachOp(gen, std::move(*started));
     } else {
       started->Cancel();
@@ -1071,6 +1095,73 @@ struct McpHost::Impl {
     old_entries.clear();
   }
 
+  struct BatchState {
+    std::size_t remaining{0};
+    bool done{false};
+    pike::OpId op{0};
+    std::uint64_t track_id{0};
+    pike::EventLoop* loop{nullptr};
+    std::move_only_function<void(Status)> on_complete{};
+    std::vector<ServerEntry*> launched{};
+  };
+
+  static void SettleBatch(const pike::WeakHandle<Impl>& weak,
+                          const std::shared_ptr<BatchState>& batch, Status st) {
+    if (batch->done) return;
+    batch->done = true;
+    if (Impl* cur = weak.Get()) {
+      cur->RemoveActiveOp(batch->track_id);
+    }
+    auto cb = std::move(batch->on_complete);
+    const pike::OpId op_id = batch->op;
+    pike::EventLoop* loop_ptr = batch->loop;
+    if (cb) cb(std::move(st));
+    if (op_id != 0) loop_ptr->Complete(op_id);
+  }
+
+  static void CancelBatch(const pike::WeakHandle<Impl>& weak,
+                          const std::shared_ptr<BatchState>& batch) {
+    if (batch->done) return;
+    batch->done = true;
+    auto cb = std::move(batch->on_complete);
+    const pike::OpId op_id = batch->op;
+    pike::EventLoop* loop_ptr = batch->loop;
+    if (Impl* live = weak.Get()) {
+      live->RemoveActiveOp(batch->track_id);
+      for (ServerEntry* ep : batch->launched) {
+        if (Impl* cur = weak.Get(); cur != nullptr && cur->ContainsEntry(ep)) {
+          ep->connect_slot.Cancel();
+        }
+      }
+      if (Impl* cur = weak.Get()) {
+        cur->RebuildResourceToolsAndAutoActivation();
+      }
+    }
+    if (cb) cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
+    if (op_id != 0) loop_ptr->Complete(op_id);
+  }
+
+  static void CompleteBatchEntry(const pike::WeakHandle<Impl>& weak,
+                                 const std::shared_ptr<BatchState>& batch,
+                                 bool batch_fail_fast, Status st) {
+    if (batch->done) return;
+    if (!st.has_value() && batch_fail_fast) {
+      if (Impl* live = weak.Get()) {
+        live->RemoveActiveOp(batch->track_id);
+        live->Stop();
+      }
+      SettleBatch(weak, batch, std::move(st));
+      return;
+    }
+    if (batch->remaining > 0) --batch->remaining;
+    if (batch->remaining == 0) {
+      if (Impl* live = weak.Get()) {
+        live->RebuildResourceToolsAndAutoActivation();
+      }
+      SettleBatch(weak, batch, Ok());
+    }
+  }
+
   pike::AsyncOp LaunchEntryBatch(
       std::vector<ServerEntry*> targets, bool batch_fail_fast,
       std::move_only_function<void(Status)> on_complete) {
@@ -1079,16 +1170,6 @@ struct McpHost::Impl {
       RebuildResourceToolsAndAutoActivation();
       return detail::CompleteNow<Status>(lp, on_complete, Ok());
     }
-
-    struct BatchState {
-      std::size_t remaining{0};
-      bool done{false};
-      pike::OpId op{0};
-      std::uint64_t track_id{0};
-      pike::EventLoop* loop{nullptr};
-      std::move_only_function<void(Status)> on_complete{};
-      std::vector<ServerEntry*> launched{};
-    };
 
     auto batch = std::make_shared<BatchState>();
     batch->remaining = targets.size();
@@ -1099,83 +1180,39 @@ struct McpHost::Impl {
     batch->launched = std::move(targets);
 
     const auto weak = lifetime.Weak();
-    auto settle = [weak, batch](Status st) {
-      if (batch->done) return;
-      batch->done = true;
-      if (Impl* cur = weak.Get()) {
-        cur->RemoveActiveOp(batch->track_id);
-      }
-      auto cb = std::move(batch->on_complete);
-      const pike::OpId op_id = batch->op;
-      pike::EventLoop* loop_ptr = batch->loop;
-      if (cb) cb(std::move(st));
-      if (op_id != 0) loop_ptr->Complete(op_id);
-    };
-
     for (ServerEntry* ep : batch->launched) {
       Impl* cur = weak.Get();
-      if (cur == nullptr || batch->done || !cur->ContainsEntry(ep)) break;
+      if (cur == nullptr || batch->done) break;
+      if (!cur->ContainsEntry(ep)) {
+        CompleteBatchEntry(weak, batch, /*batch_fail_fast=*/false, Ok());
+        continue;
+      }
       cur->StartEntryConnect(
-          *ep, [weak, batch, settle, batch_fail_fast](Status st) mutable {
+          *ep, [weak, batch, batch_fail_fast](Status st) mutable {
             auto batch_ref = std::move(batch);
-            auto finish = std::move(settle);
-            if (batch_ref->done) return;
-            if (!st.has_value() && batch_fail_fast) {
-              if (Impl* live = weak.Get()) {
-                live->RemoveActiveOp(batch_ref->track_id);
-                live->Stop();
-              }
-              finish(std::move(st));
-              return;
-            }
-            if (batch_ref->remaining > 0) --batch_ref->remaining;
-            if (batch_ref->remaining == 0) {
-              if (Impl* live = weak.Get()) {
-                live->RebuildResourceToolsAndAutoActivation();
-              }
-              finish(Ok());
-            }
+            CompleteBatchEntry(weak, batch_ref, batch_fail_fast, std::move(st));
           });
     }
 
+    if (!batch->done && !weak.Alive()) {
+      SettleBatch(weak, batch,
+                  Fail(ErrorCode::kCancelled, "Operation aborted"));
+    }
     if (batch->done) {
       return pike::AsyncOp{.op = batch->op};
     }
 
-    auto cancel_fn = [weak, batch]() {
-      if (batch->done) return;
-      batch->done = true;
-      auto cb = std::move(batch->on_complete);
-      const pike::OpId op_id = batch->op;
-      pike::EventLoop* loop_ptr = batch->loop;
-      if (Impl* live = weak.Get()) {
-        live->RemoveActiveOp(batch->track_id);
-        for (ServerEntry* ep : batch->launched) {
-          if (Impl* cur = weak.Get();
-              cur != nullptr && cur->ContainsEntry(ep)) {
-            ep->connect_slot.Cancel();
-          }
-        }
-        if (Impl* cur = weak.Get()) {
-          cur->RebuildResourceToolsAndAutoActivation();
-        }
-      }
-      if (cb) cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
-      if (op_id != 0) loop_ptr->Complete(op_id);
+    auto shared_cancel = std::make_shared<std::move_only_function<void()>>(
+        [weak, batch]() { CancelBatch(weak, batch); });
+    auto run_cancel = [shared_cancel]() {
+      if (auto fn = std::move(*shared_cancel)) fn();
     };
-    auto shared_cancel =
-        std::make_shared<std::move_only_function<void()>>(std::move(cancel_fn));
     if (Impl* cur = weak.Get()) {
-      cur->TrackActiveOp(batch->track_id, [shared_cancel]() {
-        if (auto fn = std::move(*shared_cancel)) fn();
-      });
+      cur->TrackActiveOp(batch->track_id, run_cancel);
     }
     return pike::AsyncOp{
         .op = batch->op,
-        .cancel =
-            [shared_cancel]() {
-              if (auto fn = std::move(*shared_cancel)) fn();
-            },
+        .cancel = std::move(run_cancel),
     };
   }
 
@@ -1210,7 +1247,8 @@ struct McpHost::Impl {
   }
 
   bool ApplyReconcileOp(McpReconcileOp& op, McpReconcileResult& result,
-                        std::vector<ServerEntry*>& to_connect) {
+                        std::vector<ServerEntry*>& to_connect,
+                        bool force_explicit_scope) {
     auto queue_connect = [&](ServerEntry* ep) {
       if (std::ranges::find(to_connect, ep) == to_connect.end()) {
         to_connect.push_back(ep);
@@ -1264,9 +1302,11 @@ struct McpHost::Impl {
             def.http.name = op.server_name;
           }
         }
-        def.scope = McpConfigScope::kExplicit;
-        def.source_path.clear();
-        def.override_path.clear();
+        if (force_explicit_scope) {
+          def.scope = McpConfigScope::kExplicit;
+          def.source_path.clear();
+          def.override_path.clear();
+        }
         const std::string name = def.Name();
 
         ServerEntry* existing = FindEntryByName(name);
@@ -1338,6 +1378,86 @@ struct McpHost::Impl {
     out.topology_summary = std::move(summary);
   }
 
+  pike::AsyncOp RunReconcileOps(
+      std::vector<McpReconcileOp> operations, bool force_explicit_scope,
+      bool validate_ops,
+      std::move_only_function<void(Result<McpReconcileResult>)> on_complete) {
+    pike::EventLoop& lp = *event_loop;
+    const auto weak = lifetime.Weak();
+
+    if (validate_ops) {
+      if (const Status valid = ValidateReconcileOps(operations);
+          !valid.has_value()) {
+        return detail::CompleteNow<Result<McpReconcileResult>>(
+            lp, on_complete, std::unexpected(valid.error()));
+      }
+    }
+
+    const TopologySignature before_sig =
+        CaptureTopologySignature(RenderMcpServersSection());
+
+    McpReconcileResult result{};
+    std::vector<ServerEntry*> to_connect;
+    bool state_mutated = false;
+    for (McpReconcileOp& op : operations) {
+      if (ApplyReconcileOp(op, result, to_connect, force_explicit_scope)) {
+        state_mutated = true;
+      }
+    }
+
+    RebuildResourceToolsAndAutoActivation();
+    if (to_connect.empty()) {
+      FinalizeReconcileTopology(before_sig, result);
+      if (state_mutated) {
+        NotifyStateChanged();
+        if (!weak.Alive()) {
+          if (on_complete) {
+            on_complete(Fail(ErrorCode::kCancelled, "Operation aborted"));
+          }
+          return {};
+        }
+      }
+      return detail::CompleteNow<Result<McpReconcileResult>>(lp, on_complete,
+                                                             std::move(result));
+    }
+
+    if (state_mutated) {
+      NotifyStateChanged();
+      if (!weak.Alive()) {
+        if (on_complete) {
+          on_complete(Fail(ErrorCode::kCancelled, "Operation aborted"));
+        }
+        return {};
+      }
+    }
+
+    auto state =
+        std::make_shared<std::pair<TopologySignature, McpReconcileResult>>(
+            before_sig, std::move(result));
+    auto done_cb = std::make_shared<
+        std::move_only_function<void(Result<McpReconcileResult>)>>(
+        std::move(on_complete));
+
+    return LaunchEntryBatch(
+        std::move(to_connect), /*batch_fail_fast=*/false,
+        [weak, state, done_cb](Status st) mutable {
+          auto cb = std::move(*done_cb);
+          if (!cb) return;
+          if (!st.has_value()) {
+            cb(std::unexpected(std::move(st.error())));
+            return;
+          }
+          Impl* live = weak.Get();
+          if (live == nullptr) {
+            cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
+            return;
+          }
+          live->FinalizeReconcileTopology(state->first, state->second);
+          live->NotifyStateChanged();
+          cb(std::move(state->second));
+        });
+  }
+
   void Stop() noexcept {
     lifetime.Invalidate();
     StopEntries();
@@ -1395,6 +1515,11 @@ pike::AsyncOp McpHost::StartInitialServers(
     if (server.enabled) enabled_targets.push_back(entry.get());
     impl.entries.push_back(std::move(entry));
   }
+
+  // Activate `tool_search` + `tool_call` up front for configured deferred
+  // servers so turn-1 Session Genesis includes them even if startup times out
+  // or fails.
+  impl.RebuildResourceToolsAndAutoActivation();
 
   // Project initial `connecting` / `disabled` states immediately.
   impl.NotifyStateChanged();
@@ -1619,79 +1744,43 @@ pike::AsyncOp McpHost::StartReconcile(
     }
     return {};
   }
-  Impl& impl = *impl_;
-  pike::EventLoop& lp = *impl.event_loop;
-  const auto weak = impl.lifetime.Weak();
+  return impl_->RunReconcileOps(std::move(operations),
+                                /*force_explicit_scope=*/true,
+                                /*validate_ops=*/true, std::move(on_complete));
+}
 
-  if (const Status valid = impl.ValidateReconcileOps(operations);
-      !valid.has_value()) {
-    return detail::CompleteNow<Result<McpReconcileResult>>(
-        lp, on_complete, std::unexpected(valid.error()));
-  }
-
-  const TopologySignature before_sig =
-      impl.CaptureTopologySignature(impl.RenderMcpServersSection());
-
-  McpReconcileResult result{};
-  std::vector<Impl::ServerEntry*> to_connect;
-  bool state_mutated = false;
-  for (McpReconcileOp& op : operations) {
-    if (impl.ApplyReconcileOp(op, result, to_connect)) {
-      state_mutated = true;
+pike::AsyncOp McpHost::StartReconcileConfig(
+    const McpConfig& config,
+    std::move_only_function<void(Result<McpReconcileResult>)> on_complete) {
+  if (!impl_ || impl_->pipeline == nullptr || impl_->event_loop == nullptr) {
+    if (on_complete) {
+      on_complete(Fail(ErrorCode::kInvalidArgument, "MCP host is not active"));
     }
+    return {};
   }
-
-  if (to_connect.empty()) {
-    impl.RebuildResourceToolsAndAutoActivation();
-    impl.FinalizeReconcileTopology(before_sig, result);
-    if (state_mutated) {
-      impl.NotifyStateChanged();
-      if (!weak.Alive()) {
-        if (on_complete) {
-          on_complete(Fail(ErrorCode::kCancelled, "Operation aborted"));
-        }
-        return {};
-      }
-    }
-    return detail::CompleteNow<Result<McpReconcileResult>>(lp, on_complete,
-                                                           std::move(result));
-  }
-
-  if (state_mutated) {
-    impl.NotifyStateChanged();
-    if (!weak.Alive()) {
-      if (on_complete) {
-        on_complete(Fail(ErrorCode::kCancelled, "Operation aborted"));
-      }
-      return {};
-    }
-  }
-
-  auto state =
-      std::make_shared<std::pair<TopologySignature, McpReconcileResult>>(
-          before_sig, std::move(result));
-  auto done_cb = std::make_shared<
-      std::move_only_function<void(Result<McpReconcileResult>)>>(
-      std::move(on_complete));
-
-  return impl.LaunchEntryBatch(
-      std::move(to_connect), /*batch_fail_fast=*/false,
-      [weak, state, done_cb](Status st) mutable {
-        auto cb = std::move(*done_cb);
-        if (!cb) return;
-        if (!st.has_value()) {
-          cb(std::unexpected(std::move(st.error())));
-          return;
-        }
-        Impl* live = weak.Get();
-        if (live == nullptr) {
-          cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
-          return;
-        }
-        live->FinalizeReconcileTopology(state->first, state->second);
-        live->NotifyStateChanged();
-        cb(std::move(state->second));
+  std::vector<McpReconcileOp> ops;
+  ops.reserve(impl_->entries.size() + config.servers.size());
+  for (const auto& ep : impl_->entries) {
+    const std::string& cur_name = ep->def.Name();
+    const bool kept = std::ranges::any_of(
+        config.servers, [&](const auto& d) { return d.Name() == cur_name; });
+    if (!kept) {
+      ops.push_back(McpReconcileOp{
+          .kind = McpReconcileOpKind::kRemove,
+          .server_name = cur_name,
       });
+    }
+  }
+  for (const McpServerDefinition& srv : config.servers) {
+    ops.push_back(McpReconcileOp{
+        .kind = McpReconcileOpKind::kUpsert,
+        .server_name = srv.Name(),
+        .server = srv,
+    });
+  }
+  return impl_->RunReconcileOps(std::move(ops),
+                                /*force_explicit_scope=*/false,
+                                /*validate_ops=*/false, std::move(on_complete));
 }
 
 }  // namespace pike::tools

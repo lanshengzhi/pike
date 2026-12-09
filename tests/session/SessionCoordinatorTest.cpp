@@ -1011,9 +1011,13 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
       const std::string gate = ws.Path() + "/initialize.gate",
                         rdy = ws.Path() + "/initialize.pid";
       WriteFile(gate, "open");
+      const bool is_reload_case =
+          cmd.has_value() && std::holds_alternative<ReloadResources>(*cmd);
       SessionMcpAttachment mcp{
           loop,
-          {.mode = SessionMcpMode::kExplicitOnly},
+          {.mode = is_reload_case ? SessionMcpMode::kDiscoverConfig
+                                  : SessionMcpMode::kExplicitOnly,
+           .default_config_dir = cd.Path()},
           {MakeFakeStdioMcpServer("demo", "gate-init", ToolExposure::kDirect,
                                   {gate, rdy})}};
       auto owned = OpenInMemorySession(
@@ -1028,8 +1032,9 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
       REQUIRE(mcp.Start(false, true).has_value());
       auto conn = [&] {
         const auto& s = c.Snapshot().mcp_servers;
-        return s.size() == 1 && s[0].name == "demo" &&
-               s[0].state == McpServerState::kConnected && s[0].tool_count == 2;
+        return !s.empty() && std::ranges::all_of(s, [](const auto& srv) {
+          return srv.state == McpServerState::kConnected && srv.tool_count == 2;
+        });
       };
       REQUIRE(PumpUntil(loop, conn));
       const auto servers = c.Snapshot().mcp_servers;
@@ -1058,6 +1063,16 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
         return;
       }
       REQUIRE(::unlink(rdy.c_str()) == 0);
+      if (is_reload_case) {
+        // Add a new gated user-config MCP server so incremental reload launches
+        // it while leaving the unchanged connected `demo` server untouched.
+        WriteFile(cd.Path() + "/mcp.json",
+                  R"({"mcp_servers":{"reloaded":{"command":)" +
+                      json::QuoteString(FakeMcpServerBin()) +
+                      R"(,"args":["gate-init",)" + json::QuoteString(gate) +
+                      "," + json::QuoteString(rdy) +
+                      R"(],"exposure":"direct"}}})");
+      }
       const auto before = c.Snapshot();
       const auto pbefore = stream.Captured().patches.size();
       REQUIRE(c.Submit(*cmd).has_value());
@@ -1070,9 +1085,13 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
         CHECK_FALSE(c.HasActiveWork());
       }
       REQUIRE(WaitForPidDead(loop, pid));
-      CHECK(stream.Captured().patches.size() == pbefore);
+      if (!is_reload_case) {
+        CHECK(stream.Captured().patches.size() == pbefore);
+      }
       if (!destroy) {
-        CHECK(c.Snapshot() == before);
+        if (!is_reload_case) {
+          CHECK(c.Snapshot() == before);
+        }
         VerifyPatchesMatchSnapshot(stream, c.Snapshot());
         WriteFile(gate, "open");
         REQUIRE(c.Submit(ReloadResources{}).has_value());

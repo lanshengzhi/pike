@@ -1043,3 +1043,142 @@ TEST_CASE(
     }
   }
 }
+
+TEST_CASE(
+    "Ephemeral MCP: post-genesis SetProjectTrust preserves host-injected "
+    "servers and deferred tool_call stays available after failed turn-1 MCP") {
+  TempDir dir;
+  const std::string ws = dir.Path() + "/ws";
+  const std::string agent = dir.Path() + "/agent";
+  const std::string sse_dir = dir.Path() + "/sse";
+  const std::string pid_file = dir.Path() + "/t3_code.pid";
+  const std::string gate_file = dir.Path() + "/t3_code.gate";
+  for (const auto& d : {ws, agent, sse_dir}) CreateDirectories(d);
+  REQUIRE(TryWriteFile(gate_file, "open"));
+
+  // Undecided project MCP server (deferred) in <ws>/.pike/mcp.json.
+  REQUIRE(TryWriteFileWithParents(
+      ws + "/.pike/mcp.json",
+      MakeFakeProjectMcpJson("proj_def", "normal", "deferred")));
+
+  // Turn 1: simple text turn (freezes Session Genesis while proj_def is
+  // untrusted and broken_def has failed).
+  // Turn 2 (after SetProjectTrust): model calls tool_call for proj_def!
+  REQUIRE(TryWriteFile(sse_dir + "/turn-0.sse", MakeTextSse("genesis ok")));
+  REQUIRE(TryWriteFile(
+      sse_dir + "/turn-1.sse",
+      MakeToolUseSse(
+          "tc_proj", "tool_call",
+          R"({"name":"mcp__proj_def__echo","arguments":{"text":"post-trust"}})")));
+  REQUIRE(TryWriteFile(sse_dir + "/turn-2.sse", MakeTextSse("called ok")));
+
+  MockProviderEnvironment env{
+      ws, agent, {.sse = std::nullopt, .sse_directory = sse_dir}};
+  EventLoop loop;
+
+  // Host-injected `t3-code` stdio server writes its PID once on start so we can
+  // verify SetProjectTrust never restarts or tears it down.
+  McpServerDefinition t3_srv = MakeFakeStdioMcpServer(
+      "t3-code", "gate-init", ToolExposure::kDirect, {gate_file, pid_file});
+  // Also include a broken deferred server so turn 1 freezes with 0 connected
+  // deferred servers.
+  McpServerDefinition broken_def;
+  broken_def.transport = McpTransport::kStdio;
+  broken_def.stdio.name = "broken_def";
+  broken_def.exposure = ToolExposure::kDeferred;
+
+  SessionChannel::Options opts;
+  opts.session = SessionOpenSpec::InMemory("trust-preserve-t3");
+  opts.session.cwd = ws;
+  opts.async_mcp_startup = true;
+  opts.mcp_mode = SessionMcpMode::kDiscoverConfig;
+  opts.explicit_mcp_servers = {t3_srv, broken_def};
+  auto ch_res = SessionChannel::OpenOnLoop(loop, std::move(opts));
+  REQUIRE(ch_res.has_value());
+  auto& ch = **ch_res;
+
+  // Wait for t3-code to connect and broken_def to fail.
+  REQUIRE(PumpUntil(
+      loop,
+      [&] {
+        const auto& srvs = ch.Snapshot().mcp_servers;
+        bool t3_ready = false;
+        bool broken_failed = false;
+        for (const auto& s : srvs) {
+          if (s.name == "t3-code" && s.state == McpServerState::kConnected) {
+            t3_ready = true;
+          }
+          if (s.name == "broken_def" && s.state == McpServerState::kFailed) {
+            broken_failed = true;
+          }
+        }
+        return t3_ready && broken_failed;
+      },
+      5s));
+  const std::string initial_t3_pid = ReadFile(pid_file);
+  REQUIRE_FALSE(initial_t3_pid.empty());
+
+  // Turn 1 freezes Session Genesis with 0 connected deferred servers.
+  REQUIRE(ch.Submit(SubmitPrompt{.prompt = "turn 1"}).has_value());
+  REQUIRE(PumpUntil(
+      loop,
+      [&] {
+        return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 1;
+      },
+      5s));
+  // Verify frozen_tools STILL contains both tool_search and tool_call!
+  const auto* genesis_rec = FindRecord<SessionGenesisRecord>(
+      ch.Snapshot(), [](const auto&) { return true; });
+  REQUIRE(genesis_rec != nullptr);
+  const auto& genesis = std::get<SessionGenesisRecord>(*genesis_rec->record);
+  CHECK(std::ranges::any_of(genesis.frozen_tools, [](const auto& t) {
+    return t.name == "tool_search";
+  }));
+  CHECK(std::ranges::any_of(genesis.frozen_tools, [](const auto& t) {
+    return t.name == "tool_call";
+  }));
+
+  // Remove gate file so if t3-code were erroneously restarted, it would hang!
+  REQUIRE(::unlink(gate_file.c_str()) == 0);
+
+  // Post-genesis SetProjectTrust(kTrust) must incrementally connect proj_def
+  // WITHOUT stopping or restarting t3-code.
+  REQUIRE(ch.Submit(SetProjectTrust{.action = ProjectTrustAction::kTrust})
+              .has_value());
+  REQUIRE(PumpUntil(
+      loop,
+      [&] {
+        bool proj_ready = false;
+        bool t3_ready = false;
+        for (const auto& s : ch.Snapshot().mcp_servers) {
+          if (s.name == "proj_def" && s.state == McpServerState::kConnected) {
+            proj_ready = true;
+          }
+          if (s.name == "t3-code" && s.state == McpServerState::kConnected) {
+            t3_ready = true;
+          }
+        }
+        return ch.Snapshot().resources.project_trusted && proj_ready &&
+               t3_ready;
+      },
+      5s));
+  // Same PID proves t3-code was never torn down or restarted.
+  CHECK(ReadFile(pid_file) == initial_t3_pid);
+
+  // Turn 2 invokes newly trusted deferred proj_def tool via genesis tool_call!
+  REQUIRE(ch.Submit(SubmitPrompt{.prompt = "call proj_def"}).has_value());
+  REQUIRE(PumpUntil(
+      loop,
+      [&] {
+        return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 2;
+      },
+      5s));
+  const auto* tr_rec = FindRecord<ToolExecutionRecord>(
+      ch.Snapshot(),
+      [](const ToolExecutionRecord& r) { return r.tool_call_id == "tc_proj"; });
+  REQUIRE(tr_rec != nullptr);
+  const auto& tr = std::get<ToolExecutionRecord>(*tr_rec->record);
+  CHECK(tr.success);
+  CHECK(tr.tool_name == "mcp__proj_def__echo");
+  CheckHas(tr.content, "post-trust");
+}

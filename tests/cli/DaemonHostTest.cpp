@@ -453,7 +453,6 @@ TEST_CASE(
     w.Field("cwd", cli.Root());
     w.Field("provider", "mock");
     w.Field("mcp_mode", "explicit_only");
-    w.Field("async_mcp_startup", true);
     w.Field("host_instructions", "Use ephemeral tools carefully.");
     w.Field("host_system_suffix", "HOST_SUFFIX_MARKER");
     w.BeginObject("shell_env");

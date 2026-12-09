@@ -213,7 +213,6 @@ struct SessionSpec {
   // Tool & execution flags:
   std::vector<std::string> tools{};
   std::vector<std::string> exclude_tools{};
-  std::optional<std::string> codemode_mode{};
   bool no_builtin_tools{false};
   bool no_tools{false};
   bool no_mcp{false};
@@ -244,9 +243,7 @@ struct SessionSpec {
   std::string host_system_suffix{};
   ShellEnvSpec shell_env{};
 
-  // Startup & initial ReadModel projection:
-  bool async_mcp_startup{false};
-  bool prepare_exec_catalog{false};
+  // Initial ReadModel projection:
   std::string history_projection{"full"};
 
   static constexpr auto JsonFields() noexcept {
@@ -270,7 +267,6 @@ struct SessionSpec {
         Field("codemode", &T::codemode),
         Field("tools", &T::tools, {.omit_empty = true}),
         Field("exclude_tools", &T::exclude_tools, {.omit_empty = true}),
-        Field("codemode_mode", &T::codemode_mode),
         Field("no_builtin_tools", &T::no_builtin_tools),
         Field("no_tools", &T::no_tools),
         Field("no_mcp", &T::no_mcp),
@@ -300,8 +296,6 @@ struct SessionSpec {
         Field("host_system_suffix", &T::host_system_suffix,
               {.omit_empty = true}),
         Field("shell_env", &T::shell_env),
-        Field("async_mcp_startup", &T::async_mcp_startup),
-        Field("prepare_exec_catalog", &T::prepare_exec_catalog),
         Field("history_projection", &T::history_projection),
     };
   }

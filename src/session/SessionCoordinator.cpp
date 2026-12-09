@@ -3425,6 +3425,7 @@ struct SessionMcpAttachment::Impl {
   ReadModelSubscription lifecycle_sub{};
   pike::LifetimeOwner<Impl> lifetime{this};
   bool stopped{false};
+  bool host_active{false};
   PortImpl port{*this};
 
   Impl(pike::EventLoop& loop_ref, SessionMcpOptions opts,
@@ -3475,9 +3476,31 @@ struct SessionMcpAttachment::Impl {
     FinishStartup(Fail(ErrorCode::kCancelled,
                        "MCP host stopped before startup finished"));
     mcp_host.Stop();
+    host_active = false;
     on_elicitation = {};
     pipeline = nullptr;
     coordinator = nullptr;
+  }
+
+  void EnsureLiveHost(bool fail_fast) {
+    if (host_active || pipeline == nullptr) {
+      return;
+    }
+    const auto weak = lifetime.Weak();
+    mcp_host = pike::tools::McpHost::Create(
+        loop, *pipeline,
+        {.shared_http = options.shared_http,
+         .on_oauth = options.on_oauth,
+         .on_auth_refresh = options.on_auth_refresh,
+         .on_state_changed =
+             [weak, fail_fast]() {
+               if (Impl* self = weak.Get(); self && !self->stopped) {
+                 self->SyncMcpStateToCoordinator(!fail_fast);
+               }
+             },
+         .on_elicitation = on_elicitation,
+         .fail_fast = fail_fast});
+    host_active = true;
   }
 
   Result<pike::tools::McpConfig> BuildMcpConfig(bool project_trusted) const {
@@ -3539,6 +3562,12 @@ struct SessionMcpAttachment::Impl {
       last_startup_status = Ok();
       return Ok();
     }
+    const std::size_t active_before = pipeline->ActiveToolNames().size();
+    pipeline->ApplyMcpAutoActivation(true, /*respect_allowlist=*/true);
+    if (pipeline->ActiveToolNames().size() != active_before &&
+        coordinator != nullptr) {
+      SyncMcpStateToCoordinator(false);
+    }
     const auto weak = lifetime.Weak();
     if (startup_slot.Active()) {
       startup_slot.Cancel();
@@ -3590,6 +3619,7 @@ struct SessionMcpAttachment::Impl {
              },
          .on_elicitation = on_elicitation,
          .fail_fast = fail_fast});
+    host_active = true;
     if (cfg->servers.empty()) {
       last_startup_status = Ok();
       return Ok();
@@ -3607,6 +3637,7 @@ struct SessionMcpAttachment::Impl {
           if (!self->coordinator ||
               self->coordinator->Snapshot().status == SessionStatus::kClosed) {
             self->mcp_host.Stop();
+            self->host_active = false;
             self->FinishStartup(Fail(
                 ErrorCode::kCancelled,
                 self->coordinator ? "session closed" : "session detached"));
@@ -3691,7 +3722,6 @@ struct SessionMcpAttachment::Impl {
       FinishStartup(
           Fail(ErrorCode::kCancelled, "MCP startup superseded by reload"));
     }
-    mcp_host.Stop();
     if (IsMcpDisabled() || !pipeline || stopped) {
       done(std::size_t{0});
       return {};
@@ -3701,21 +3731,14 @@ struct SessionMcpAttachment::Impl {
       done(std::unexpected(std::move(cfg.error())));
       return {};
     }
-    if (cfg->servers.empty()) {
-      done(std::size_t{0});
-      return {};
-    }
+    EnsureLiveHost(/*fail_fast=*/false);
     const std::uint64_t gen = reload_slot.Begin();
     const auto weak = lifetime.Weak();
-    pike::AsyncOp op = pike::tools::McpHost::Start(
-        loop, *pipeline, *cfg,
-        [weak, gen,
-         done = std::move(done)](Result<pike::tools::McpHost> res) mutable {
+    pike::AsyncOp op = mcp_host.StartReconcileConfig(
+        *cfg, [weak, gen, done = std::move(done)](
+                  Result<pike::tools::McpReconcileResult> res) mutable {
           Impl* self = weak.Get();
           if (!self || !self->reload_slot.IsCurrent(gen) || self->stopped) {
-            if (res) {
-              res->Stop();
-            }
             return;
           }
           self->reload_slot.Clear(gen);
@@ -3723,14 +3746,13 @@ struct SessionMcpAttachment::Impl {
             done(std::unexpected(std::move(res.error())));
             return;
           }
-          self->mcp_host = std::move(*res);
           done(self->mcp_host.ToolCount());
-        },
-        {.shared_http = options.shared_http,
-         .on_oauth = options.on_oauth,
-         .on_auth_refresh = options.on_auth_refresh,
-         .on_elicitation = on_elicitation});
-    if (!weak.Alive() || !reload_slot.IsCurrent(gen) || !op.cancel) {
+        });
+    if (!weak.Alive() || !reload_slot.IsCurrent(gen)) {
+      op.Cancel();
+      return {};
+    }
+    if (!op.cancel) {
       return {};
     }
     reload_slot.AttachOp(gen, std::move(op));
@@ -3837,7 +3859,11 @@ struct SessionMcpAttachment::Impl {
                           server + "'"));
             },
             enable);
-        if (!weak.Alive() || !reconnect_slot.IsCurrent(gen) || !op.cancel) {
+        if (!weak.Alive() || !reconnect_slot.IsCurrent(gen)) {
+          op.Cancel();
+          return {};
+        }
+        if (!op.cancel) {
           return {};
         }
         reconnect_slot.AttachOp(gen, std::move(op));
@@ -3890,20 +3916,8 @@ struct SessionMcpAttachment::Impl {
     }
     // Lazily initialize McpHost if the session started with 0 servers.
     const auto weak = lifetime.Weak();
-    if (mcp_host.ServerSnapshots().empty() && !startup_slot.Active()) {
-      mcp_host = pike::tools::McpHost::Create(
-          loop, *pipeline,
-          {.shared_http = options.shared_http,
-           .on_oauth = options.on_oauth,
-           .on_auth_refresh = options.on_auth_refresh,
-           .on_state_changed =
-               [weak]() {
-                 if (Impl* self = weak.Get(); self && !self->stopped) {
-                   self->SyncMcpStateToCoordinator(true);
-                 }
-               },
-           .on_elicitation = on_elicitation,
-           .fail_fast = false});
+    if (!host_active && !startup_slot.Active()) {
+      EnsureLiveHost(/*fail_fast=*/false);
     }
     const std::uint64_t gen = reconcile_slot.Begin();
     pike::AsyncOp op = mcp_host.StartReconcile(
@@ -3919,7 +3933,11 @@ struct SessionMcpAttachment::Impl {
           self->reconcile_slot.Clear(gen);
           if (cb) cb(std::move(res));
         });
-    if (!weak.Alive() || !reconcile_slot.IsCurrent(gen) || !op.cancel) {
+    if (!weak.Alive() || !reconcile_slot.IsCurrent(gen)) {
+      op.Cancel();
+      return {};
+    }
+    if (!op.cancel) {
       return {};
     }
     reconcile_slot.AttachOp(gen, std::move(op));

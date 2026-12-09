@@ -793,4 +793,41 @@ TEST_CASE(
     REQUIRE(PumpUntil(h.loop, [&]() { return !outcomes.empty(); }, 5s));
     CHECK_FALSE(outcomes[0].success);
   }
+
+  SUBCASE(
+      "mid-batch synchronous destruction settles on_complete with "
+      "kCancelled") {
+    std::optional<McpHost> host;
+    int notify_count = 0;
+    host.emplace(McpHost::Create(h.loop, h.pipeline,
+                                 {.on_state_changed =
+                                      [&]() {
+                                        ++notify_count;
+                                        // Notification 1 is
+                                        // StartInitialServers' initial state
+                                        // broadcast; notification 2 fires
+                                        // synchronously when `sync_fail` fails
+                                        // inside LaunchEntryBatch while
+                                        // `second_srv` is still unstarted.
+                                        if (notify_count == 2) {
+                                          host.reset();
+                                        }
+                                      },
+                                  .fail_fast = false}));
+
+    McpServerDefinition broken;
+    broken.transport = McpTransport::kStdio;
+    broken.stdio.name = "sync_fail";
+    McpServerDefinition second = Stdio("second_srv", "normal");
+
+    std::optional<Status> settled;
+    AsyncOp op = host->StartInitialServers(
+        CfgOf({broken, second}), [&](Status st) { settled = std::move(st); });
+    if (!settled.has_value() && op.op != 0) {
+      (void)h.loop.RunUntil(op.op, EventLoop::Now() + 2s);
+    }
+    REQUIRE(settled.has_value());
+    CHECK_FALSE(settled->has_value());
+    CHECK(settled->error().code == ErrorCode::kCancelled);
+  }
 }

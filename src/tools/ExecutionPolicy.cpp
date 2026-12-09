@@ -522,10 +522,16 @@ PolicyDisposition EvaluatePathRequest(
     const ToolApprovalRequest& request, PolicyDisposition inside_disp,
     PolicyDisposition outside_disp, SessionGrantKind outside_grant_kind,
     std::optional<SessionGrantKind> inside_grant_kind) {
+  bool tool_rule_asks = false;
   if (const auto top_it = policy.tool_rules.find(request.tool_name);
-      top_it != policy.tool_rules.end() &&
-      top_it->second == PolicyDisposition::kDeny) {
-    return PolicyDisposition::kDeny;
+      top_it != policy.tool_rules.end()) {
+    const PolicyDisposition rule = top_it->second;
+    if (rule == PolicyDisposition::kDeny || rule == PolicyDisposition::kAllow) {
+      return rule;
+    }
+    tool_rule_asks = true;
+    inside_disp = PolicyDisposition::kAsk;
+    outside_disp = PolicyDisposition::kAsk;
   }
   const bool has_inside = request.touches_workspace;
   const bool has_outside = !request.outside_root_paths.empty();
@@ -541,6 +547,9 @@ PolicyDisposition EvaluatePathRequest(
       has_outside && outside_disp == PolicyDisposition::kAsk &&
       !AllOutsidePathsCovered(request.outside_root_paths, session_grants,
                               outside_grant_kind);
+  if (tool_rule_asks && !has_inside && !has_outside) {
+    return PolicyDisposition::kAsk;
+  }
   return (inside_uncovered || outside_uncovered) ? PolicyDisposition::kAsk
                                                  : PolicyDisposition::kAllow;
 }

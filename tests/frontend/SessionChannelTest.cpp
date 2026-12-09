@@ -1076,4 +1076,14 @@ TEST_CASE(
     CHECK(cli::RunPrintMode(popts) == 0);
     CHECK_FALSE(std::filesystem::exists(ws + "/blocked.txt", ec));
   }
+
+  SUBCASE(
+      "DecodeExecutionPolicySpec rejects unknown preset with "
+      "kInvalidArgument") {
+    frontend::ExecutionPolicySpec bad{};
+    bad.preset = "not_a_real_preset";
+    const auto res = frontend::DecodeExecutionPolicySpec(bad);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ErrorCode::kInvalidArgument);
+  }
 }

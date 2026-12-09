@@ -303,6 +303,14 @@ class McpHost {
       std::vector<McpReconcileOp> operations,
       std::move_only_function<void(Result<McpReconcileResult>)> on_complete);
 
+  // Incrementally reconciles the live server set against a complete desired
+  // `McpConfig` (removing servers absent from `config`, upserting changed or
+  // disconnected servers while preserving scope/source metadata, and leaving
+  // unchanged connected servers untouched).
+  [[nodiscard]] pike::AsyncOp StartReconcileConfig(
+      const McpConfig& config,
+      std::move_only_function<void(Result<McpReconcileResult>)> on_complete);
+
  private:
   struct Impl;
   explicit McpHost(std::unique_ptr<Impl> impl) noexcept;

@@ -1340,9 +1340,6 @@ void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
   impl_->session_grants.clear();
   impl_->RecomputeAllowedRoots();
 }
-const ExecutionPolicy& ToolPipeline::GetExecutionPolicy() const noexcept {
-  return impl_->execution_policy;
-}
 void ToolPipeline::AddSessionGrants(std::span<const SessionGrant> grants) {
   detail::AppendUniqueSessionGrants(impl_->session_grants, grants);
 }
@@ -1441,15 +1438,17 @@ void ToolPipeline::ConfigureToolSelection(const ToolSelectionOptions& options) {
   impl_->selection = options;
   impl_->RecomputeActiveTools();
 }
-void ToolPipeline::ApplyMcpAutoActivation(bool has_deferred_mcp) {
-  if (!impl_->selection.no_tools && has_deferred_mcp) {
+void ToolPipeline::ApplyMcpAutoActivation(bool has_deferred_mcp,
+                                          bool respect_allowlist) {
+  if (!impl_->selection.no_tools && has_deferred_mcp &&
+      (!respect_allowlist || !impl_->selection.no_builtin_tools)) {
     std::vector<std::string> to_activate;
     if (!impl_->IsExcludedBySelection("tool_search") &&
-        !impl_->IsExcludedByCliTools("tool_search", false)) {
+        !impl_->IsExcludedByCliTools("tool_search", respect_allowlist)) {
       to_activate.emplace_back("tool_search");
     }
     if (!impl_->IsExcludedBySelection("tool_call") &&
-        !impl_->IsExcludedByCliTools("tool_call", false)) {
+        !impl_->IsExcludedByCliTools("tool_call", respect_allowlist)) {
       to_activate.emplace_back("tool_call");
     }
     if (!to_activate.empty()) {
