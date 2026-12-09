@@ -102,6 +102,9 @@ class EventLoop {
   // still held.
   [[nodiscard]] Status RunUntil(OpId target, Deadline deadline);
 
+  // True while a RunUntil() pump is actively executing on this reactor.
+  [[nodiscard]] bool IsPumping() const noexcept { return pumping_; }
+
   // ---- Diagnostics ----
   // Renders the reactor's live state as a deterministic, human-readable
   // listing, suitable for bug reports and test assertions:

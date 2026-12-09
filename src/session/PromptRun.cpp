@@ -958,6 +958,14 @@ struct SessionCoordinator::Impl::PromptRun
             } else if (const auto* r =
                            std::get_if<pike::ai::ReasoningDelta>(&event)) {
               live->Publish(AssistantReasoningDelta{.text = r->text});
+            } else if (const auto* tc =
+                           std::get_if<pike::ai::ToolCallDelta>(&event)) {
+              live->Publish(AssistantToolCallDelta{
+                  .index = tc->index,
+                  .id = tc->id,
+                  .name = tc->name,
+                  .arguments_delta = tc->arguments_fragment,
+              });
             }
             self->streamed.ApplyEvent(event);
           },

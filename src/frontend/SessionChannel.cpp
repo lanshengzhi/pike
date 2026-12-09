@@ -157,7 +157,8 @@ struct SessionChannel::Impl {
   }
 
   pike::Status RunPrepareForExecutionSync(const Options& options) {
-    if (!options.prepare_exec_catalog || model_runtime == nullptr) {
+    if (!options.prepare_exec_catalog || model_runtime == nullptr ||
+        loop.IsPumping()) {
       return pike::Ok();
     }
     std::optional<pike::Status> exec_res;
@@ -193,10 +194,11 @@ struct SessionChannel::Impl {
     if (mcp == nullptr || coordinator == nullptr) {
       return pike::Ok();
     }
+    const bool effective_async = async_startup || loop.IsPumping();
     const bool project_trusted =
         coordinator->Snapshot().resources.project_trusted;
-    PIKE_TRY(mcp->Start(project_trusted, /*fail_fast=*/!async_startup));
-    if (async_startup) {
+    PIKE_TRY(mcp->Start(project_trusted, /*fail_fast=*/!effective_async));
+    if (effective_async) {
       return pike::Ok();
     }
 

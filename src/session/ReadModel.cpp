@@ -82,6 +82,7 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
   if (std::holds_alternative<AssistantTurnRecord>(record)) {
     base.streaming_text.clear();
     base.streaming_reasoning.clear();
+    base.streaming_tool_calls.clear();
   } else if (const auto* info = std::get_if<SessionInfoRecord>(&record)) {
     base.session_name = info->name.value_or("");
   } else if (const auto* lbl = std::get_if<LabelRecord>(&record)) {
@@ -299,6 +300,22 @@ ContextOccupancy BuildContextOccupancyFromRecord(
   return occ;
 }
 
+void ApplyAssistantToolCallDelta(ReadModelBase& next,
+                                 const AssistantToolCallDelta& v) {
+  for (StreamingToolCall& tc : next.streaming_tool_calls) {
+    if (tc.index == v.index) {
+      if (tc.id.empty() && !v.id.empty()) tc.id = v.id;
+      if (tc.name.empty() && !v.name.empty()) tc.name = v.name;
+      tc.arguments_json += v.arguments_delta;
+      return;
+    }
+  }
+  next.streaming_tool_calls.push_back({.index = v.index,
+                                       .id = v.id,
+                                       .name = v.name,
+                                       .arguments_json = v.arguments_delta});
+}
+
 }  // namespace rm_detail
 
 // ---- RunOutcome -------------------------------------------------------------
@@ -341,6 +358,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
   auto clear_transient = [&]() {
     next.streaming_text.clear();
     next.streaming_reasoning.clear();
+    next.streaming_tool_calls.clear();
     next.active_tools.clear();
     next.pending_interactions.clear();
   };
@@ -368,6 +386,9 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [&](const AssistantTextDelta& v) { next.streaming_text += v.text; },
           [&](const AssistantReasoningDelta& v) {
             next.streaming_reasoning += v.text;
+          },
+          [&](const AssistantToolCallDelta& v) {
+            rm_detail::ApplyAssistantToolCallDelta(next, v);
           },
           [&](const RecordAppended& v) {
             if (const auto* bh = std::get_if<BranchHeadRecord>(&v.record)) {
@@ -458,6 +479,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.recovery.error_code = v.error_code;
             next.streaming_text.clear();
             next.streaming_reasoning.clear();
+            next.streaming_tool_calls.clear();
           },
           [&](const RecoveryRetryCountdown& v) {
             if (next.recovery.phase == RecoveryPhase::kRetryScheduled) {

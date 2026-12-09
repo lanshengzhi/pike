@@ -29,7 +29,7 @@ namespace pike::frontend {
 
 // Single in-process frontend seam and RAII composition root shared by all
 // interactive and headless frontends (`pike_tui`, `-p`, `--mode json`,
-// `--mode rpc`).
+// `--mode host`).
 //
 // Owns (or shares via OpenOnLoop) the single-threaded EventLoop, plus the
 // HttpClient, ModelRuntime, OffloadPool, ToolPipeline, SessionMcpAttachment,
@@ -114,7 +114,7 @@ class SessionChannel {
     pike::tools::ShellEnv shell_env{};
     // Gates `bash` auto-backgrounding, explicit `background: true`, and
     // `bash_stop` tool exposure. Defaults to false (one-shot `--mode print` /
-    // `--mode json`); interactive TUI and `--mode rpc` enable it.
+    // `--mode json`); interactive TUI and `--mode host` enable it.
     bool background_tasks_enabled{false};
     // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
     // refresh operations and keeps startup/refresh deterministic.

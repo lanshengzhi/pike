@@ -58,7 +58,7 @@ struct CodemodeProgressWire {
 // Strictly body-free terminal SSOT wire struct serialized via `pike::json` into
 // `ToolOutcome::structured_json` -> `ToolExecutionRecord::details_json`,
 // persisted across JSONL Session Store save/reopen, and consumed directly by
-// frontends (`RenderCodemodeCard`, `--mode json`, `--mode rpc`).
+// frontends (`RenderCodemodeCard`, `--mode json`, `--mode host`).
 struct CodemodeDetailsWire {
   std::string script_stop{"completed"};
   std::uint64_t wall_time_ms{0};

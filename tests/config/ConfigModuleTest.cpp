@@ -554,6 +554,14 @@ TEST_CASE("Project Trust: hierarchy, overrides, lock contention, malformed") {
   WriteFileWithParents(proj + "/.pike/config.json",
                        R"({"default_model":"gpt-5"})");
   CHECK(HasTrustRequiringProjectResources(proj));
+  CHECK(DetectTrustRequiringProjectResources(proj) ==
+        std::vector<std::string>{".pike/config.json"});
+  const auto headless_trust =
+      ResolveProjectTrust({.cwd = proj, .config_dir = cdir, .has_ui = false});
+  CHECK_FALSE(headless_trust.trusted);
+  CHECK(headless_trust.state == "undecided");
+  CHECK(headless_trust.detected_local_resources ==
+        std::vector<std::string>{".pike/config.json"});
 
   struct TC {
     std::string_view lbl;

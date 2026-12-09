@@ -1421,57 +1421,6 @@ inline void VerifyReadToolDetails(std::string_view cid, const json::Value& det,
   }
 }
 
-inline void VerifyCodemodeEventStream(
-    std::span<const json::Value> docs, std::string_view cid,
-    std::initializer_list<std::string_view> forbidden,
-    bool check_lines = false) {
-  std::vector<std::string> started, ended;
-  std::vector<tools::codemode::CodemodeProgressWire> prog;
-  std::optional<tools::codemode::CodemodeDetailsWire> term;
-  for (const auto& d : docs) {
-    const auto ty = d.GetString("type");
-    REQUIRE(ty.has_value());
-    if (*ty == "tool_execution_start") {
-      REQUIRE(d.GetString("toolName").has_value());
-      started.emplace_back(*d.GetString("toolName"));
-    } else if (*ty == "tool_execution_update") {
-      CheckStrFields(d, {{"toolCallId", cid}, {"toolName", "codemode"}});
-      const auto& p = RequireField(d, "partialResult");
-      REQUIRE(p.IsObject());
-      CHECK(RequireArray(p, "content").empty());
-      const auto& dv = RequireField(p, "details");
-      CheckContainsNone(json::Write(dv), forbidden);
-      prog.push_back(ParseCodemodeProgressValue(dv));
-    } else if (*ty == "tool_execution_end") {
-      REQUIRE(d.GetString("toolName").has_value());
-      ended.emplace_back(*d.GetString("toolName"));
-      CHECK(d.GetString("toolCallId") == cid);
-      CHECK(d.GetBool("isError") == false);
-      const auto& dv = JsonPath(d, "result", "details");
-      CheckContainsNone(json::Write(dv), forbidden);
-      term = ParseCodemodeDetailsValue(dv);
-    }
-  }
-  CHECK(started == std::vector<std::string>{"codemode"});
-  CHECK(ended == std::vector<std::string>{"codemode"});
-  REQUIRE(prog.size() >= 2U);
-  const auto& last = prog.back();
-  CHECK(last.nested_calls_total == 2U);
-  CHECK(last.nested_calls_running == 0U);
-  CHECK(last.nested_calls_ok == 2U);
-  REQUIRE(last.calls.size() == 2U);
-  CHECK(last.calls[0].name == "read");
-  CHECK(last.calls[1].name == "bash");
-  REQUIRE(term.has_value());
-  CHECK(term->script_stop == "completed");
-  CHECK(term->nested_calls_total == 2U);
-  CHECK(term->nested_calls_ok == 2U);
-  if (check_lines) CHECK(term->budget_used.lines >= 1U);
-  REQUIRE(term->calls.size() == 2U);
-  CHECK(term->calls[0].name == "read");
-  CHECK(term->calls[1].name == "bash");
-}
-
 // ---- 8. VirtualTerminal & TuiHarness (Public Seam) ----
 
 class VirtualTerminal final : public tui::TerminalPort {

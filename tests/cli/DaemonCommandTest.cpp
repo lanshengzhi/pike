@@ -627,26 +627,29 @@ TEST_CASE(
   CHECK(JsonPath(final_resp, "data").GetString("text") == "reply-two");
   CHECK(JsonPath(final_resp, "data").GetUint64("turns") == 2U);
 
-  // Verify incremental JSONL agent events were streamed before the final
-  // response.
-  bool saw_agent_start = false;
+  // Verify incremental snake_case Host Protocol events were streamed before the
+  // final response.
+  bool saw_snapshot = false;
+  bool saw_prompt_admitted = false;
   bool saw_text_delta = false;
-  bool saw_agent_settled = false;
+  bool saw_run_finished = false;
   for (std::size_t i = 0; i + 1 < lines.size(); ++i) {
     const auto ev = ParseJson(lines[i]);
-    const auto t = ev.GetString("type");
-    saw_agent_start |= (t == "agent_start");
-    saw_agent_settled |= (t == "agent_settled");
-    if (t == "message_update") {
-      const auto* ame = ev.Find("assistantMessageEvent");
-      if (ame && ame->GetString("type") == "text_delta") {
-        saw_text_delta = true;
-      }
+    if (ev.GetString("type") != "event") continue;
+    const auto ev_name = ev.GetString("event");
+    saw_snapshot |= (ev_name == "snapshot");
+    if (ev_name == "patch") {
+      const auto* p = ev.Find("patch");
+      const auto k = p ? p->GetString("kind") : std::nullopt;
+      saw_prompt_admitted |= (k == "prompt_admitted");
+      saw_text_delta |= (k == "assistant_text_delta");
+      saw_run_finished |= (k == "run_finished");
     }
   }
-  CHECK(saw_agent_start);
+  CHECK(saw_snapshot);
+  CHECK(saw_prompt_admitted);
   CHECK(saw_text_delta);
-  CHECK(saw_agent_settled);
+  CHECK(saw_run_finished);
 
   // Verify image was attached to prompt 0 (request 0), NOT prompt 1 (request
   // 1).
@@ -1104,8 +1107,10 @@ TEST_CASE(
     CHECK(r_fwd.exit_code == 0);
     const auto fwd_docs = ParseJsonLines(r_fwd.stdout_text);
     REQUIRE_FALSE(fwd_docs.empty());
-    CHECK(fwd_docs[0].GetString("type") == "session");
-    CHECK(fwd_docs[0].GetString("id") == "custom.daemon.sid");
+    CHECK(fwd_docs[0].GetString("type") == "event");
+    CHECK(fwd_docs[0].GetString("event") == "snapshot");
+    CHECK(RequireField(fwd_docs[0], "snapshot").GetString("session_id") ==
+          "custom.daemon.sid");
     REQUIRE(seen_requests.size() == 1U);
     CheckHas(seen_requests[0], R"("name":"read")");
     CheckLacks(seen_requests[0], R"("name":"write")");
@@ -1187,16 +1192,19 @@ TEST_CASE(
     CHECK(child_rc == 0);
     CHECK(saw_chunk_one_while_running);
     const auto docs = ParseJsonLines(streamed_out);
-    REQUIRE(docs.size() >= 5U);
-    CHECK(docs[0].GetString("type") == "session");
+    REQUIRE(docs.size() >= 4U);
+    CHECK(docs[0].GetString("type") == "event");
+    CHECK(docs[0].GetString("event") == "snapshot");
     CHECK(std::ranges::any_of(docs, [](const auto& d) {
-      return d.GetString("type") == "agent_settled";
+      const auto* p = d.Find("patch");
+      return d.GetString("event") == "patch" && p &&
+             p->GetString("kind") == "run_finished";
     }));
   }
 
   SUBCASE(
-      "auto fallback (unreachable + every bypass trigger) and require "
-      "fail-fast") {
+      "auto fallback (unreachable + mismatched --agent-dir), unified "
+      "SessionSpec forwarding, and require fail-fast") {
     const std::string missing_sock = cli.Root() + "/missing.sock";
 
     // Unreachable socket: auto silently falls back without spawning a daemon;
@@ -1237,16 +1245,8 @@ TEST_CASE(
     CHECK(no_d.exit_code == 0);
     CHECK(no_d.stdout_text == "routed-ok\n");
 
-    // Prepare bypass fixtures.
-    const std::string mock_dir = cli.Root() + "/mock_sse_dir";
-    CreateDirectories(mock_dir);
-    WriteFile(mock_dir + "/turn-0.sse", ChatTurn("mock-dir-ans"));
-    const std::string skill_file = cli.Root() + "/extra-skill.md";
-    WriteFile(skill_file, "---\ndescription: extra\n---\nBody.\n");
-    const std::string tmpl_file = cli.Root() + "/extra-tmpl.md";
-    WriteFile(tmpl_file, "Template $1\n");
-    const std::string theme_file = cli.Root() + "/extra-theme.json";
-    WriteFile(theme_file, R"({"name":"extra"})");
+    // Profile isolation (--agent-dir mismatch): auto falls back locally,
+    // require fails fast.
     const std::string alt_agent = cli.Root() + "/alt_agent";
     CreateDirectories(alt_agent);
     WriteFile(
@@ -1254,54 +1254,42 @@ TEST_CASE(
         R"({"default_model":"local/two","providers":{"local":{"protocol":"anthropic_messages","base_url":")" +
             server.BaseUrl() +
             R"(","models":[{"id":"two","context_window":200000}]}}})");
-    const std::string trace_path = cli.Root() + "/trace.jsonl";
-
-    struct BypassCase {
-      const char* name;
-      std::vector<std::string> extra_args;
-      std::vector<std::string> extra_env;
-    };
-    const std::vector<BypassCase> cases{
-        {"--api-key", {"--model", "local/one", "--api-key", "sk-secret"}, {}},
-        {"PIKE_MOCK_SSE", {}, {"PIKE_MOCK_SSE=" + HelloFixturePath()}},
-        {"PIKE_MOCK_SSE_DIR", {}, {"PIKE_MOCK_SSE_DIR=" + mock_dir}},
-        {"PIKE_TRACE", {}, {"PIKE_TRACE=" + trace_path}},
-        {"mismatched --agent-dir", {"--agent-dir", alt_agent}, {}},
-        {"--system-prompt", {"--system-prompt", "CUSTOM"}, {}},
-        {"--append-system-prompt", {"--append-system-prompt", "APPEND"}, {}},
-        {"--skill", {"--skill", skill_file}, {}},
-        {"--prompt-template", {"--prompt-template", tmpl_file}, {}},
-        {"--theme", {"--theme", theme_file}, {}},
-    };
-    for (const auto& bc : cases) {
-      CAPTURE(bc.name);
-      // auto mode -> silent local fallback (exit 0, daemon never runs prompt).
+    {
       const std::uint64_t before_auto = daemon_requests();
-      std::vector<std::string> auto_args{
-          "-p",           "--daemon=auto", "--daemon-socket", daemon.sock,
-          "--no-session", "--no-mcp",      "--no-tools"};
-      auto_args.insert(auto_args.end(), bc.extra_args.begin(),
-                       bc.extra_args.end());
-      auto_args.emplace_back("bypass-auto");
-      const auto r_a =
-          RunPikeOnLoop(loop, auto_args, cli.Env(bc.extra_env), cli.Root());
+      const auto r_a = RunPikeOnLoop(
+          loop,
+          {"-p", "--daemon=auto", "--daemon-socket", daemon.sock, "--agent-dir",
+           alt_agent, "--no-session", "--no-mcp", "--no-tools", "profile-auto"},
+          cli.Env(), cli.Root());
       CHECK(r_a.exit_code == 0);
-      // At most +2 (1 status ping + 1 daemon_ping for agent-dir check; never
-      // +3 for ping+run+status).
       CHECK(daemon_requests() <= before_auto + 2U);
 
-      // require mode -> fail fast (non-zero, clear stderr).
-      std::vector<std::string> req_args{
-          "-p",           "--daemon=on", "--daemon-socket", daemon.sock,
-          "--no-session", "--no-mcp",    "--no-tools"};
-      req_args.insert(req_args.end(), bc.extra_args.begin(),
-                      bc.extra_args.end());
-      req_args.emplace_back("bypass-require");
       const auto r_r =
-          RunPikeOnLoop(loop, req_args, cli.Env(bc.extra_env), cli.Root());
+          RunPikeOnLoop(loop,
+                        {"-p", "--daemon=on", "--daemon-socket", daemon.sock,
+                         "--agent-dir", alt_agent, "--no-session", "--no-mcp",
+                         "--no-tools", "profile-require"},
+                        cli.Env(), cli.Root());
       CHECK(r_r.exit_code != 0);
       CHECK_FALSE(r_r.stderr_text.empty());
     }
+
+    // Unified SessionSpec forwards --system-prompt and --append-system-prompt
+    // directly through the Resident Daemon (no legacy bypass list).
+    seen_requests.clear();
+    const std::uint64_t before_spec = daemon_requests();
+    const auto r_spec = RunPikeOnLoop(
+        loop,
+        {"-p", "--daemon=on", "--daemon-socket", daemon.sock, "--no-session",
+         "--no-mcp", "--no-tools", "--system-prompt", "UNIFIED_SYS_PROMPT",
+         "--append-system-prompt", "UNIFIED_APPEND_PROMPT", "spec-fwd"},
+        cli.Env(), cli.Root());
+    CHECK(r_spec.exit_code == 0);
+    CHECK(r_spec.stdout_text == "routed-ok\n");
+    CHECK(daemon_requests() >= before_spec + 3U);
+    REQUIRE(seen_requests.size() == 1U);
+    CheckHas(seen_requests[0], "UNIFIED_SYS_PROMPT");
+    CheckHas(seen_requests[0], "UNIFIED_APPEND_PROMPT");
   }
 
   SUBCASE(
@@ -1316,6 +1304,7 @@ TEST_CASE(
                       {"-p", "--daemon-key", "cli-k1", "--daemon-socket",
                        daemon.sock, "--no-mcp", "--no-tools", "turn-1"},
                       cli.Env(), cli.Root());
+    CAPTURE(k_init.stderr_text);
     CHECK(k_init.exit_code == 0);
     CHECK(k_init.stdout_text == "routed-ok\n");
 
@@ -1408,16 +1397,16 @@ TEST_CASE(
     }
 
     // 3c. Cross-mode tool-exposure drift: keyed session created via -p
-    // (background_tasks=false) must reject reuse via --mode rpc
+    // (background_tasks=false) must reject reuse via --mode host
     // (background_tasks=true).
     {
-      const auto rpc_cross = RunPikeOnLoop(
+      const auto host_cross = RunPikeOnLoop(
           loop,
-          {"--mode", "rpc", "--daemon-key", "cli-k1", "--daemon-socket",
+          {"--mode", "host", "--daemon-key", "cli-k1", "--daemon-socket",
            daemon.sock, "--no-mcp", "--no-tools"},
           cli.Env(), cli.Root());
-      CHECK(rpc_cross.exit_code != 0);
-      CheckHas(rpc_cross.stderr_text, "background");
+      CHECK(host_cross.exit_code != 0);
+      CheckHas(host_cross.stderr_text, "background");
     }
 
     // 4. Single-client exclusion + SIGINT on keyed session keeps it warm.

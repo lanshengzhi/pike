@@ -123,6 +123,42 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
           first.blocks);
   }
 
+  SUBCASE("publishes live AssistantToolCallDelta patches before turn commit") {
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {ToolTurn({ToolCallDelta{0, "c_live", "bash", R"({"com)"},
+                             ToolCallDelta{0, "", "", R"(mand":"true"})"},
+                             MakeToolCall("c_live", "bash",
+                                          R"({"command":"true"})")}),
+                   TextTurn("done")}},
+        "s-live-tcd",
+        {.model = "mock"}};
+    std::vector<AssistantToolCallDelta> deltas;
+    bool saw_before_commit = false;
+    bool committed = false;
+    auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
+      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+        if (const auto* d = std::get_if<AssistantToolCallDelta>(&p->payload)) {
+          deltas.push_back(*d);
+          if (!committed) saw_before_commit = true;
+        } else if (const auto* r = std::get_if<RecordAppended>(&p->payload)) {
+          if (std::holds_alternative<AssistantTurnRecord>(r->record)) {
+            committed = true;
+          }
+        }
+      }
+    });
+    REQUIRE(PromptSync(loop, run.coordinator, "run").has_value());
+    REQUIRE(deltas.size() == 2U);
+    CHECK(saw_before_commit);
+    CHECK(deltas[0].id == "c_live");
+    CHECK(deltas[0].name == "bash");
+    CHECK(deltas[0].arguments_delta == R"({"com)");
+    CHECK(deltas[1].arguments_delta == R"(mand":"true"})");
+    CHECK(run.coordinator.Snapshot().streaming_tool_calls.empty());
+  }
+
   SUBCASE("vision gate allows images only for vision-capable models") {
     auto has_img = [](const InferenceRequest& r) {
       return std::ranges::any_of(r.messages, [](const auto& m) {

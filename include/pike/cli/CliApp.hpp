@@ -25,7 +25,7 @@ enum class CliAction : std::uint8_t {
   kModels,
   kTui,
   kPrint,
-  kRpc,
+  kHost,
   kAgents,
 };
 
@@ -69,7 +69,7 @@ struct CliPlan {
   bool list_models_refresh{false};
   bool list_models_all{false};
 
-  // kTui / kPrint / kRpc: validated runtime and session configuration.
+  // kTui / kPrint / kHost: validated runtime and session configuration.
   pike::frontend::SessionChannel::Options runtime{};
 
   // kAgents: maximum number of independent Prompt Runs in flight.

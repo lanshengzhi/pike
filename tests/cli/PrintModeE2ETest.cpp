@@ -34,10 +34,14 @@ TEST_CASE("Print mode E2E: prompts, streams, errors, @files, and truncation") {
     CHECK(built_in.stderr_text.empty());
     CHECK(std::ranges::any_of(
         ParseJsonLines(built_in.stdout_text), [](const auto& ev) {
-          if (ev.GetString("type") != "message_update") return false;
-          const auto* u = ev.Find("assistantMessageEvent");
-          const auto d = u ? u->GetString("delta") : std::nullopt;
-          return u && u->GetString("type") == "text_delta" && d && !d->empty();
+          if (ev.GetString("type") != "event" ||
+              ev.GetString("event") != "patch") {
+            return false;
+          }
+          const auto* p = ev.Find("patch");
+          const auto t = p ? p->GetString("text") : std::nullopt;
+          return p && p->GetString("kind") == "assistant_text_delta" && t &&
+                 !t->empty();
         }));
 
     auto check_usage = [](const RunResult& r) {
@@ -237,11 +241,17 @@ TEST_CASE("Print mode E2E: tools loop, MCP stdio/HTTP+OAuth, and resources") {
     CHECK(ReadFile(fx.workspace.Path() + "/note.txt") == "hello world\n");
     const auto evs = ParseJsonLines(res.stdout_text);
     std::vector<std::string> done;
-    for (const auto& ev : evs)
-      if (ev.GetString("type") == "tool_execution_end") {
-        CHECK(ev.GetBool("isError") == false);
-        done.emplace_back(ev.GetString("toolCallId").value_or(""));
+    for (const auto& ev : evs) {
+      if (ev.GetString("type") == "event" && ev.GetString("event") == "patch") {
+        const auto* p = ev.Find("patch");
+        if (p && p->GetString("kind") == "tool_completed") {
+          const auto* rec = p->Find("record");
+          REQUIRE(rec != nullptr);
+          CHECK(rec->GetBool("success") == true);
+          done.emplace_back(p->GetString("tool_call_id").value_or(""));
+        }
       }
+    }
     CHECK(done == std::vector<std::string>{"c_rd", "c_ed", "c_sh"});
     const auto r0 = ReadJsonFile(fx.captures.Path() + "/request-0.json");
     const auto r3 = ReadJsonFile(fx.captures.Path() + "/request-3.json");
@@ -259,10 +269,11 @@ TEST_CASE("Print mode E2E: tools loop, MCP stdio/HTTP+OAuth, and resources") {
     CheckHas(m3[2].GetString("content").value_or(""), "hello pike");
     CHECK(m3[6].GetString("content") == "pike|true");
     CHECK(std::ranges::any_of(evs, [](const auto& ev) {
-      const auto* u = ev.Find("assistantMessageEvent");
-      return ev.GetString("type") == "message_update" && u &&
-             u->GetString("type") == "text_delta" &&
-             u->GetString("delta") == "Note fixed.";
+      const auto* p = ev.Find("patch");
+      return ev.GetString("type") == "event" &&
+             ev.GetString("event") == "patch" && p &&
+             p->GetString("kind") == "assistant_text_delta" &&
+             p->GetString("text") == "Note fixed.";
     }));
   }
 
@@ -412,15 +423,16 @@ TEST_CASE("Print mode E2E: tools loop, MCP stdio/HTTP+OAuth, and resources") {
 }
 
 TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
-  SUBCASE("persisted session header, body-free read details, and errors") {
+  SUBCASE("persisted snapshot, body-free read details, and errors") {
     const auto r =
         RunPike({"--mode", "json", "say hello"},
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
     CHECK(r.exit_code == 0);
     const auto docs = ParseJsonLines(r.stdout_text);
-    REQUIRE(docs.size() >= 7);
-    CHECK(docs[0].GetString("type") == "session");
-    CHECK(docs[0].GetUint64("version") == 4U);
+    REQUIRE(docs.size() >= 4);
+    CHECK(docs[0].GetString("type") == "event");
+    CHECK(docs[0].GetString("event") == "snapshot");
+    CHECK(RequireField(docs[0], "snapshot").GetBool("persisted") == true);
 
     E2eWorkspace fx;
     WriteFile(fx.workspace.Path() + "/hello.txt", "secret-body\nline2\n");
@@ -445,40 +457,33 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
     CHECK(rd.exit_code == 0);
     const auto rdocs = ParseJsonLines(rd.stdout_text);
     REQUIRE_FALSE(rdocs.empty());
-    CHECK(rdocs[0].GetString("type") != "session");
-    bool saw_start = false, saw_tcs = false, saw_tce = false,
-         saw_settled = false;
+    CHECK(rdocs[0].GetString("event") == "snapshot");
+    CHECK(RequireField(rdocs[0], "snapshot").GetBool("persisted") == false);
+    bool saw_admitted = false, saw_tcd = false, saw_finished = false;
     int verified = 0;
     for (const auto& d : rdocs) {
-      const auto t = d.GetString("type");
-      REQUIRE(t.has_value());
-      saw_start |= (*t == "agent_start");
-      saw_settled |= (*t == "agent_settled");
-      if (*t == "message_update") {
-        const auto at =
-            RequireField(d, "assistantMessageEvent").GetString("type");
-        saw_tcs |= (at == "toolcall_start");
-        saw_tce |= (at == "toolcall_end");
-      } else if (*t == "tool_execution_end") {
-        VerifyReadToolDetails(*d.GetString("toolCallId"),
-                              JsonPath(d, "result", "details"), "tc_txt",
-                              "secret-body", 2);
+      if (d.GetString("type") != "event" || d.GetString("event") != "patch") {
+        continue;
+      }
+      const auto& p = RequireField(d, "patch");
+      const auto k = p.GetString("kind");
+      REQUIRE(k.has_value());
+      saw_admitted |= (*k == "prompt_admitted");
+      saw_tcd |= (*k == "assistant_tool_call_delta");
+      saw_finished |= (*k == "run_finished");
+      if (*k == "tool_completed") {
+        const auto& rec = RequireField(p, "record");
+        const auto det_str = rec.GetString("details_json");
+        REQUIRE(det_str.has_value());
+        VerifyReadToolDetails(*p.GetString("tool_call_id"), ParseJson(*det_str),
+                              "tc_txt", "secret-body", 2);
         ++verified;
-      } else if (*t == "message_end") {
-        const auto& m = RequireField(d, "message");
-        if (m.GetString("role") == "toolResult") {
-          VerifyReadToolDetails(*m.GetString("toolCallId"),
-                                RequireField(m, "details"), "tc_txt",
-                                "secret-body", 2);
-          ++verified;
-        }
       }
     }
-    CHECK(saw_start);
-    CHECK(saw_tcs);
-    CHECK(saw_tce);
-    CHECK(saw_settled);
-    CHECK(verified == 4);
+    CHECK(saw_admitted);
+    CHECK(saw_tcd);
+    CHECK(saw_finished);
+    CHECK(verified == 2);
 
     const auto err = RunPike(
         {"--no-session", "--mode", "json", "fail"},
@@ -503,17 +508,22 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
     CHECK(r.exit_code == 0);
     CHECK(r.stderr_text.empty());
     bool saw = false;
-    for (const auto& d : ParseJsonLines(r.stdout_text))
-      if (d.GetString("type") == "tool_execution_end" &&
-          d.GetString("toolCallId") == "tc_cm") {
-        saw = true;
-        CHECK(d.GetBool("isError") == false);
-        const auto& ro = RequireField(d, "result");
-        CheckContainsAll(*RequireArray(ro, "content")[0].GetString("text"),
-                         {"42", "<console_output>", "e2e-log"});
-        CHECK(RequireField(ro, "details").GetString("script_stop") ==
-              "completed");
+    for (const auto& d : ParseJsonLines(r.stdout_text)) {
+      if (d.GetString("type") != "event" || d.GetString("event") != "patch") {
+        continue;
       }
+      const auto& p = RequireField(d, "patch");
+      if (p.GetString("kind") == "tool_completed" &&
+          p.GetString("tool_call_id") == "tc_cm") {
+        saw = true;
+        const auto& rec = RequireField(p, "record");
+        CHECK(rec.GetBool("success") == true);
+        CheckContainsAll(*rec.GetString("content"),
+                         {"42", "<console_output>", "e2e-log"});
+        CHECK(ParseJson(*rec.GetString("details_json"))
+                  .GetString("script_stop") == "completed");
+      }
+    }
     CHECK(saw);
 
     auto has_tool = [](const pike::json::Value& req, std::string_view name) {
@@ -578,12 +588,36 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
         fx.workspace.Path());
     CHECK(prog.exit_code == 0);
     CHECK(prog.stderr_text.empty());
-    VerifyCodemodeEventStream(
-        ParseJsonLines(prog.stdout_text), "tc_cm_prog",
-        {"SECRET_JSON_STREAM_DISK_BODY", "FINAL_SCRIPT_VALUE"}, true);
+    bool saw_prog = false, saw_done = false;
+    for (const auto& d : ParseJsonLines(prog.stdout_text)) {
+      if (d.GetString("type") != "event" || d.GetString("event") != "patch") {
+        continue;
+      }
+      const auto& p = RequireField(d, "patch");
+      const auto k = p.GetString("kind");
+      if (k == "tool_progress_updated" &&
+          p.GetString("tool_call_id") == "tc_cm_prog") {
+        saw_prog = true;
+        const std::string_view pj = p.GetString("progress_json").value_or("");
+        CheckLacks(pj, "SECRET_JSON_STREAM_DISK_BODY");
+        CheckLacks(pj, "FINAL_SCRIPT_VALUE");
+      } else if (k == "tool_completed" &&
+                 p.GetString("tool_call_id") == "tc_cm_prog") {
+        saw_done = true;
+        const auto& rec = RequireField(p, "record");
+        CheckContainsAll(
+            *rec.GetString("content"),
+            {"FINAL_SCRIPT_VALUE", "SECRET_JSON_STREAM_DISK_BODY"});
+        const std::string_view det = rec.GetString("details_json").value_or("");
+        CheckLacks(det, "SECRET_JSON_STREAM_DISK_BODY");
+      }
+    }
+    CHECK(saw_prog);
+    CHECK(saw_done);
   }
 
-  SUBCASE("message_start wire api resolved from ModelRuntime catalog") {
+  SUBCASE(
+      "assistant record provider/model resolved from ModelRuntime catalog") {
     IsolatedCliEnv cli;
     EventLoop loop;
     testing::LoopbackHttpServer srv{
@@ -610,13 +644,17 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
     REQUIRE(r.exit_code == 0);
     const auto evs = ParseJsonLines(r.stdout_text);
     const auto it = std::ranges::find_if(evs, [](const auto& ev) {
-      const auto* m = ev.Find("message");
-      return ev.GetString("type") == "message_start" && m &&
-             m->GetString("role") == "assistant";
+      if (ev.GetString("type") != "event" || ev.GetString("event") != "patch") {
+        return false;
+      }
+      const auto* p = ev.Find("patch");
+      const auto* rec = p ? p->Find("record") : nullptr;
+      return p && p->GetString("kind") == "record_appended" && rec &&
+             rec->GetString("type") == "assistant";
     });
     REQUIRE(it != evs.end());
-    const auto& msg = RequireField(*it, "message");
-    CHECK(msg.GetString("api") == "anthropic-messages");
-    CHECK(msg.GetString("provider") == "local_anth");
+    const auto& rec = RequireField(RequireField(*it, "patch"), "record");
+    CHECK(rec.GetString("provider") == "local_anth");
+    CHECK(rec.GetString("model") == "local_anth/claude-local");
   }
 }

@@ -1074,6 +1074,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             if constexpr (
                 std::is_same_v<T, pike::session::AssistantTextDelta> ||
                 std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
+                std::is_same_v<T, pike::session::AssistantToolCallDelta> ||
                 std::is_same_v<T, pike::session::ToolOutputDelta> ||
                 std::is_same_v<T, pike::session::ToolProgressUpdated> ||
                 std::is_same_v<T, pike::session::ToolPhaseChanged> ||

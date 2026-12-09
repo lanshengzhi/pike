@@ -30,7 +30,7 @@ enum class ProviderProtocol : std::uint8_t {
 [[nodiscard]] std::optional<ProviderProtocol> ParseProviderProtocol(
     std::string_view value) noexcept;
 
-// Wire API identifier emitted by `--mode json` / `--mode rpc` model payloads
+// Wire API identifier emitted by `--mode json` / `--mode host` model payloads
 // (`"anthropic-messages"`, `"openai-responses"`, `"google-generative-ai"`,
 // `"openai-completions"`).
 [[nodiscard]] std::string_view ProtocolWireApiName(
