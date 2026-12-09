@@ -28,6 +28,8 @@ struct HttpResponseScript {
   bool hang{false};
   bool send_100_continue_first{false};
   bool keep_alive{false};
+  bool keep_open_after_chunks{false};
+  std::string stream_tag{};
 };
 
 // Single-threaded HTTP/1.1 loopback peer driven by EventLoop.
@@ -82,6 +84,18 @@ class LoopbackHttpServer {
   }
   [[nodiscard]] std::size_t ConnectionCount() const { return conns_.size(); }
   [[nodiscard]] std::size_t TotalAcceptCount() const { return total_accepts_; }
+
+  bool PushToStream(std::string_view tag, std::string chunk, bool close_after) {
+    for (auto it = conns_.begin(); it != conns_.end(); ++it) {
+      if (it->second.script.stream_tag == tag) {
+        it->second.script.keep_open_after_chunks = !close_after;
+        it->second.pending_write += std::move(chunk);
+        PumpWrite(it);
+        return true;
+      }
+    }
+    return false;
+  }
 
  private:
   struct Connection {
@@ -222,6 +236,9 @@ class LoopbackHttpServer {
   void ScheduleNextChunk(ConnIt it) {
     auto& c = it->second;
     if (c.next_chunk >= c.script.chunks.size()) {
+      if (c.script.keep_open_after_chunks) {
+        return;
+      }
       if (c.script.keep_alive) {
         c.responded = false;
         c.next_chunk = 0U;

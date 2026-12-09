@@ -223,6 +223,11 @@ McpResult<McpToolsPage> ParseToolsListResult(std::string_view result_json) {
     if (const View out = item.Find("outputSchema"); out.IsObject()) {
       desc.output_schema_json = out.AsRawJson();
     }
+    if (const View ann = item.Find("annotations"); ann.IsObject()) {
+      if (const View ro = ann.Find("readOnlyHint"); ro && !ro.IsNull()) {
+        desc.read_only = ro.AsBool().value_or(false);
+      }
+    }
     page.tools.push_back(std::move(desc));
   }
   return page;
@@ -442,7 +447,99 @@ McpResult<McpReadResourceResult> ParseReadResourceResult(
   return McpReadResourceResult{.contents = std::move(parsed->first)};
 }
 
+McpResult<McpElicitationRequest> ParseElicitationCreateParams(
+    std::string_view server_name, std::string tool_call_id,
+    std::string_view params_json) {
+  if (params_json.empty()) {
+    return std::unexpected(
+        ProtocolError("elicitation/create is missing \"params\""));
+  }
+  auto doc = ParseObjectDoc(params_json, "elicitation/create params");
+  if (!doc.has_value()) {
+    return std::unexpected(std::move(doc.error()));
+  }
+  const View root = doc->Root();
+  const View msg_v = root.Find("message");
+  if (!msg_v || msg_v.IsNull()) {
+    return std::unexpected(
+        ProtocolError("elicitation/create params is missing \"message\""));
+  }
+  const auto msg = msg_v.AsString();
+  if (!msg.has_value()) {
+    return std::unexpected(
+        ProtocolError("elicitation/create \"message\" must be a string"));
+  }
+  McpElicitationRequest req{
+      .server_name = std::string{server_name},
+      .tool_call_id = std::move(tool_call_id),
+      .message = std::string{*msg},
+      .params_json = std::string{params_json},
+  };
+  if (const View schema_v = root.Find("requestedSchema");
+      schema_v && !schema_v.IsNull()) {
+    if (!schema_v.IsObject()) {
+      return std::unexpected(ProtocolError(
+          "elicitation/create \"requestedSchema\" must be a JSON object"));
+    }
+    req.requested_schema_json = schema_v.AsRawJson();
+  }
+  return req;
+}
+
+McpResult<std::string> EncodeMcpElicitationResult(
+    McpIdKind id_kind, std::string_view id,
+    const McpElicitationResponse& response) {
+  std::string content_raw;
+  if (response.action == McpElicitationAction::kAccept &&
+      response.content_json.has_value() && !response.content_json->empty()) {
+    auto doc = ParseObjectDoc(*response.content_json, "elicitation content");
+    if (!doc.has_value()) {
+      return std::unexpected(std::move(doc.error()));
+    }
+    content_raw = doc->Root().AsRawJson();
+  }
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("jsonrpc", "2.0");
+  if (id_kind == McpIdKind::kString) {
+    w.Field("id", id);
+  } else if (id_kind == McpIdKind::kNumber) {
+    w.RawField("id", id);
+  } else {
+    w.NullField("id");
+  }
+  w.BeginObject("result");
+  w.Field("action", McpElicitationActionName(response.action));
+  if (!content_raw.empty()) {
+    w.RawField("content", content_raw);
+  }
+  w.EndObject();
+  w.EndObject();
+  return w.Finish();
+}
+
 }  // namespace
+
+std::string EncodeMcpInitializeParams(bool advertise_elicitation) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("protocolVersion", kMcpProtocolVersion);
+  w.BeginObject("capabilities");
+  w.BeginObject("roots");
+  w.Field("listChanged", true);
+  w.EndObject();
+  if (advertise_elicitation) {
+    w.BeginObject("elicitation");
+    w.EndObject();
+  }
+  w.EndObject();
+  w.BeginObject("clientInfo");
+  w.Field("name", "pike");
+  w.Field("version", pike::kVersion);
+  w.EndObject();
+  w.EndObject();
+  return w.Finish();
+}
 
 bool IsMcpUiResource(std::string_view uri,
                      std::string_view mime_type) noexcept {
@@ -677,12 +774,10 @@ McpResult<McpIncoming> McpPeer::MatchResponse(std::int64_t pending_id,
   return frame;
 }
 
-pike::AsyncOp McpPeer::StartRequest(std::string_view method,
-                                    std::string_view params,
-                                    McpRequestKind kind,
-                                    std::chrono::milliseconds timeout,
-                                    const McpExchange& exchange,
-                                    McpExchangeCallback on_complete) {
+pike::AsyncOp McpPeer::StartRequest(
+    std::string_view method, std::string_view params, McpRequestKind kind,
+    std::chrono::milliseconds timeout, const McpExchange& exchange,
+    McpExchangeCallback on_complete, std::string_view tool_call_id) {
   auto fail = [&](McpProtocolError err) -> pike::AsyncOp {
     if (on_complete) {
       on_complete(std::unexpected(std::move(err)));
@@ -701,7 +796,7 @@ pike::AsyncOp McpPeer::StartRequest(std::string_view method,
   if (!frame.has_value()) {
     return fail(Attribute(std::move(frame.error())));
   }
-  return exchange(id, kind, method, *frame, timeout,
+  return exchange(id, kind, method, *frame, timeout, tool_call_id,
                   [this, cb = std::move(on_complete)](
                       McpResult<McpIncoming> reply) mutable {
                     if (!cb) return;
@@ -713,14 +808,65 @@ pike::AsyncOp McpPeer::StartRequest(std::string_view method,
                   });
 }
 
+pike::AsyncOp McpPeer::HandleServerRequest(
+    McpIncoming frame, std::string tool_call_id,
+    std::move_only_function<void(McpResult<std::string>)> send_reply) {
+  auto reply_error = [&](int code, std::string_view message) -> pike::AsyncOp {
+    if (send_reply) {
+      send_reply(
+          EncodeMcpErrorResponse(frame.id_kind, frame.id, code, message));
+    }
+    return {};
+  };
+  McpElicitationHandler handler = elicitation_handler_;
+  if (frame.method != "elicitation/create" || !handler) {
+    return reply_error(
+        kMcpMethodNotFound,
+        "method '" + frame.method + "' is not supported by this client");
+  }
+  auto parsed = ParseElicitationCreateParams(
+      server_name_, std::move(tool_call_id), frame.params_json);
+  if (!parsed.has_value()) {
+    return reply_error(kMcpInvalidParams, parsed.error().message);
+  }
+  return handler(
+      std::move(*parsed),
+      [id_kind = frame.id_kind, id = std::move(frame.id),
+       cb = std::move(send_reply)](Result<McpElicitationResponse> res) mutable {
+        if (!cb) return;
+        if (!res.has_value()) {
+          if (res.error().code == ErrorCode::kCancelled) {
+            cb(EncodeMcpElicitationResult(
+                id_kind, id,
+                McpElicitationResponse{.action =
+                                           McpElicitationAction::kCancel}));
+            return;
+          }
+          cb(EncodeMcpErrorResponse(id_kind, id, kMcpInternalError,
+                                    res.error().message));
+          return;
+        }
+        auto encoded = EncodeMcpElicitationResult(id_kind, id, *res);
+        if (!encoded.has_value()) {
+          cb(EncodeMcpErrorResponse(id_kind, id, kMcpInternalError,
+                                    encoded.error().message));
+          return;
+        }
+        cb(std::move(*encoded));
+      });
+}
+
 pike::Task<McpResult<void>> McpPeer::InitializeHandshake(
     pike::WeakHandle<McpPeer> peer, McpExchange exchange, McpNotify notify,
     std::chrono::milliseconds initialize_timeout) {
   McpPeer* self = peer.Get();
   if (self == nullptr) co_return std::unexpected(AbortedPeerError());
+  const std::string init_params =
+      EncodeMcpInitializeParams(self->SupportsElicitation());
   auto reply = co_await pike::AwaitAsyncOp<McpResult<McpIncoming>>(
-      [self, &exchange, initialize_timeout](McpExchangeCallback cb) {
-        return self->StartRequest("initialize", kMcpInitializeParams,
+      [self, &exchange, initialize_timeout,
+       &init_params](McpExchangeCallback cb) {
+        return self->StartRequest("initialize", init_params,
                                   McpRequestKind::kInitialize,
                                   initialize_timeout, exchange, std::move(cb));
       });
@@ -798,7 +944,8 @@ pike::Task<McpResult<void>> McpPeer::InitializeAndDiscover(
 template <typename T, typename ParseFn>
 pike::AsyncOp McpToolSource::StartParsedOp(
     std::string_view method, std::string_view params, ParseFn&& parse,
-    std::move_only_function<void(McpResult<T>)> on_complete) {
+    std::move_only_function<void(McpResult<T>)> on_complete,
+    std::string_view tool_call_id) {
   const pike::OpId op = loop_.CreateOp();
   const McpExchange exchange = MakeExchange();
   pike::EventLoop& lp = loop_;
@@ -817,13 +964,15 @@ pike::AsyncOp McpToolSource::StartParsedOp(
           }
         }
         lp.Complete(op);
-      });
+      },
+      tool_call_id);
   return pike::AsyncOp{.op = op, .cancel = std::move(inner.cancel)};
 }
 
 pike::AsyncOp McpToolSource::StartCallTool(std::string_view tool_name,
                                            std::string_view arguments_json,
-                                           CallToolCallback on_complete) {
+                                           CallToolCallback on_complete,
+                                           std::string_view tool_call_id) {
   auto fail = [&](McpProtocolError err) {
     return detail::CompleteNow<McpResult<McpCallResult>>(
         loop_, on_complete, std::unexpected(std::move(err)));
@@ -847,8 +996,9 @@ pike::AsyncOp McpToolSource::StartCallTool(std::string_view tool_name,
   w.Field("name", tool_name);
   w.RawField("arguments", raw_args);
   w.EndObject();
-  return StartParsedOp<McpCallResult>(
-      "tools/call", w.Finish(), &ParseCallToolResult, std::move(on_complete));
+  return StartParsedOp<McpCallResult>("tools/call", w.Finish(),
+                                      &ParseCallToolResult,
+                                      std::move(on_complete), tool_call_id);
 }
 
 pike::AsyncOp McpToolSource::StartListResources(

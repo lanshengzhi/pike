@@ -362,6 +362,7 @@ class SessionCoordinator {
 
  private:
   friend class ReadModelSubscription;
+  friend class SessionMcpAttachment;
 
   struct Impl;
   struct PassKey {

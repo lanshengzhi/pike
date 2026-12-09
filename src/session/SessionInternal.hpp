@@ -544,15 +544,23 @@ struct SessionCoordinator::Impl {
 
   struct PromptRun;
 
-  struct PendingApprovalEntry {
+  struct PendingInteractionEntry {
+    enum class Kind : std::uint8_t {
+      kToolApproval = 0,
+      kMcpElicitation,
+    };
+
+    Kind kind{Kind::kToolApproval};
     std::uint64_t seq{0};
     std::string interaction_id{};
     std::string turn_id{};
     std::string tool_call_id{};
-    pike::tools::ToolApprovalRequest request{};
+    pike::tools::ToolApprovalRequest approval_request{};
     std::move_only_function<void(
         pike::Result<pike::tools::ToolApprovalDecision>)>
-        complete{};
+        approval_complete{};
+    pike::tools::McpElicitationRequest elicitation_request{};
+    pike::tools::McpElicitationCallback elicitation_complete{};
     bool opened{false};
     bool settled{false};
   };
@@ -661,7 +669,10 @@ struct SessionCoordinator::Impl {
       std::move_only_function<
           void(pike::Result<pike::tools::ToolApprovalDecision>)>
           on_complete);
-  void AdvanceApprovalQueue();
+  pike::AsyncOp StartMcpElicitation(
+      pike::tools::McpElicitationRequest request,
+      pike::tools::McpElicitationCallback on_complete);
+  void AdvanceInteractionQueue();
   void ReevaluateOpenApproval();
   void CancelAllPendingInteractions(InteractionCloseReason reason,
                                     bool publish);
@@ -718,8 +729,8 @@ struct SessionCoordinator::Impl {
   std::uint64_t next_bg_stop_id{1};
   std::uint64_t next_interaction_seq{1};
   std::uint64_t next_interaction_id{1};
-  std::deque<std::shared_ptr<PendingApprovalEntry>> approval_queue{};
-  bool advancing_approval_queue{false};
+  std::deque<std::shared_ptr<PendingInteractionEntry>> interaction_queue{};
+  bool advancing_interaction_queue{false};
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_bg_stop_ops{};
   bool cached_suffix_initialized{false};
   std::string cached_suffix_cwd{};

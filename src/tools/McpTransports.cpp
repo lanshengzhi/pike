@@ -86,9 +86,11 @@ McpProtocolError MapHttpTransportError(const McpPeer& peer,
 
 class McpStdioClient final : public McpToolSource {
  public:
-  explicit McpStdioClient(pike::EventLoop& loop)
+  explicit McpStdioClient(pike::EventLoop& loop,
+                          McpElicitationHandler on_elicitation = {})
       : McpToolSource(loop, McpViolationPolicy::kEnd),
         procs_(loop),
+        elicitation_handler_(std::move(on_elicitation)),
         stop_timer_(loop) {}
   McpStdioClient(const McpStdioClient&) = delete;
   McpStdioClient& operator=(const McpStdioClient&) = delete;
@@ -99,6 +101,7 @@ class McpStdioClient final : public McpToolSource {
     lifetime_.Invalidate();
     stop_timer_.Cancel();
     peer_.MarkEnded();
+    CancelAllServerOps();
     FailAllPending(peer_.Error(McpErrorKind::kTransportClosed,
                                "MCP stdio client stopped"));
     if (server_op_ != 0 && !server_exited_) (void)procs_.Cancel(server_op_);
@@ -134,6 +137,7 @@ class McpStdioClient final : public McpToolSource {
     config_ = std::move(new_config);
     request_timeout_ = config_.request_timeout;
     peer_.Reset(config_.name, McpViolationPolicy::kEnd);
+    peer_.SetElicitationHandler(elicitation_handler_);
     const std::size_t scaled =
         config_.max_frame_bytes > (kHardMaxOutboundBufferBytes / 2)
             ? kHardMaxOutboundBufferBytes
@@ -200,9 +204,13 @@ class McpStdioClient final : public McpToolSource {
   }
 
   void Stop() override {
+    const auto weak = lifetime_.Weak();
     peer_.MarkEnded();
+    CancelAllServerOps();
+    if (!weak.Alive()) return;
     FailAllPending(peer_.Error(McpErrorKind::kTransportClosed,
                                "MCP stdio client stopped"));
+    if (!weak.Alive()) return;
     if (server_op_ == 0 || server_exited_) {
       server_op_ = 0;
       return;
@@ -213,7 +221,6 @@ class McpStdioClient final : public McpToolSource {
       (void)procs_.CloseStdin(op);
     }
     if (!stop_timer_.Active()) {
-      const auto weak = lifetime_.Weak();
       stop_timer_.ScheduleAfter(std::chrono::milliseconds{200}, [weak, op]() {
         if (McpStdioClient* self = weak.Get(); self != nullptr &&
                                                !self->server_exited_ &&
@@ -229,11 +236,32 @@ class McpStdioClient final : public McpToolSource {
   struct PendingRequest {
     std::int64_t id{0};
     std::string method{};
+    std::string tool_call_id{};
     pike::OpId op{0};
     pike::ScopedLoopTimer timer{};
     McpExchangeCallback on_complete{};
     bool done{false};
   };
+
+  void CancelAllServerOps() {
+    auto ops = std::move(active_server_ops_);
+    active_server_ops_.clear();
+    for (auto& [id, op] : ops) {
+      (void)id;
+      op.Cancel();
+    }
+  }
+
+  std::string ResolveActiveToolCallId() const {
+    std::string found;
+    for (const auto& [id, req] : pending_requests_) {
+      (void)id;
+      if (!req || req->done || req->tool_call_id.empty()) continue;
+      if (!found.empty() && found != req->tool_call_id) return {};
+      found = req->tool_call_id;
+    }
+    return found;
+  }
 
   void ResolvePending(const std::shared_ptr<PendingRequest>& req,
                       McpResult<McpIncoming> result) {
@@ -250,11 +278,12 @@ class McpStdioClient final : public McpToolSource {
   McpExchange MakeExchange() override {
     return [this](std::int64_t id, McpRequestKind, std::string_view method,
                   std::string_view frame, std::chrono::milliseconds timeout,
+                  std::string_view tool_call_id,
                   McpExchangeCallback on_complete) -> pike::AsyncOp {
       const pike::OpId op = loop_.CreateOp();
       auto req = std::make_shared<PendingRequest>(PendingRequest{
-          id, std::string{method}, op, pike::ScopedLoopTimer{loop_},
-          std::move(on_complete), false});
+          id, std::string{method}, std::string{tool_call_id}, op,
+          pike::ScopedLoopTimer{loop_}, std::move(on_complete), false});
       const auto weak = lifetime_.Weak();
       req->timer.ScheduleAfter(timeout, [weak, req, timeout]() {
         if (McpStdioClient* self = weak.Get(); self != nullptr && !req->done) {
@@ -345,6 +374,8 @@ class McpStdioClient final : public McpToolSource {
   void FailClient(McpProtocolError error) {
     const auto weak = lifetime_.Weak();
     peer_.Fail(std::move(error));
+    CancelAllServerOps();
+    if (!weak.Alive()) return;
     FailAllPending(TerminalErrorOrFallback());
     if (weak.Alive() && server_op_ != 0 && !server_exited_) {
       (void)procs_.Cancel(server_op_);
@@ -397,9 +428,12 @@ class McpStdioClient final : public McpToolSource {
   }
 
   void OnServerExit(const ProcDriver::Outcome& outcome) {
+    const auto weak = lifetime_.Weak();
     server_exited_ = true;
     stop_timer_.Cancel();
     peer_.MarkEnded();
+    CancelAllServerOps();
+    if (!weak.Alive()) return;
     std::string msg = outcome.reason == ProcDriver::ExitReason::kSpawnFailed
                           ? "failed to spawn MCP server '" + config_.name +
                                 "': " + ExitDescription(outcome)
@@ -413,13 +447,36 @@ class McpStdioClient final : public McpToolSource {
   void OnFrame(McpIncoming frame) {
     if (peer_.Ended() || frame.kind == McpIncoming::Kind::kNotification) return;
     if (frame.kind == McpIncoming::Kind::kRequest) {
-      auto reply = EncodeMcpErrorResponse(
-          frame.id_kind, frame.id, kMcpMethodNotFound,
-          "method '" + frame.method + "' is not supported by this client");
-      if (!reply.has_value()) {
-        FailClient(peer_.RejectIncoming(std::move(reply.error())));
-      } else {
-        (void)QueueOutbound(*reply);
+      const auto weak = lifetime_.Weak();
+      const std::uint64_t op_id = next_server_op_id_++;
+      auto settled = std::make_shared<bool>(false);
+      pike::AsyncOp op = peer_.HandleServerRequest(
+          std::move(frame), ResolveActiveToolCallId(),
+          [weak, op_id, settled](McpResult<std::string> reply) mutable {
+            if (*settled) return;
+            *settled = true;
+            McpStdioClient* self = weak.Get();
+            if (self == nullptr) return;
+            pike::AsyncOp owned_op{};
+            if (const auto it = self->active_server_ops_.find(op_id);
+                it != self->active_server_ops_.end()) {
+              owned_op = std::move(it->second);
+              self->active_server_ops_.erase(it);
+            }
+            if (self->peer_.Ended()) return;
+            if (!reply.has_value()) {
+              self->FailClient(
+                  self->peer_.RejectIncoming(std::move(reply.error())));
+            } else {
+              (void)self->QueueOutbound(*reply);
+            }
+          });
+      if (!*settled && op.cancel) {
+        if (weak.Alive() && !peer_.Ended()) {
+          active_server_ops_.emplace(op_id, std::move(op));
+        } else {
+          op.Cancel();
+        }
       }
       return;
     }
@@ -489,6 +546,7 @@ class McpStdioClient final : public McpToolSource {
 
   ProcDriver procs_;
   McpServerConfig config_{};
+  McpElicitationHandler elicitation_handler_{};
   std::vector<std::string> stderr_lines_{};
   std::string stderr_buffer_{};
   pike::PipeFramer framer_{};
@@ -499,6 +557,8 @@ class McpStdioClient final : public McpToolSource {
   std::unordered_map<std::int64_t, std::shared_ptr<PendingRequest>>
       pending_requests_{};
   std::unordered_set<std::int64_t> abandoned_ids_{};
+  std::unordered_map<std::uint64_t, pike::AsyncOp> active_server_ops_{};
+  std::uint64_t next_server_op_id_{1};
   pike::LifetimeOwner<McpStdioClient> lifetime_{this};
 };
 
@@ -508,11 +568,13 @@ class McpHttpClient final : public McpToolSource {
  public:
   McpHttpClient(pike::EventLoop& loop, pike::HttpClient& transport,
                 McpOAuthSession::AuthorizationPresenter presenter,
+                McpElicitationHandler on_elicitation = {},
                 McpAuthRefreshCallback on_auth_refresh = {},
                 McpHeadersUpdatedCallback on_headers_updated = {})
       : McpToolSource(loop, McpViolationPolicy::kTolerate),
         transport_(transport),
         presenter_(std::move(presenter)),
+        elicitation_handler_(std::move(on_elicitation)),
         auth_refresh_(std::move(on_auth_refresh)),
         on_headers_updated_(std::move(on_headers_updated)) {}
   McpHttpClient(const McpHttpClient&) = delete;
@@ -559,6 +621,7 @@ class McpHttpClient final : public McpToolSource {
     config_ = std::move(cfg);
     request_timeout_ = config_.request_timeout;
     peer_.Reset(config_.name, McpViolationPolicy::kTolerate);
+    peer_.SetElicitationHandler(elicitation_handler_);
     session_id_.clear();
     oauth_session_.reset();
     initialized_ = false;
@@ -581,9 +644,354 @@ class McpHttpClient final : public McpToolSource {
     session_id_.clear();
     peer_.MarkEnded();
     initialized_ = false;
+    CancelAllInFlight();
   }
 
  private:
+  struct ExchangeHttpResponse {
+    long http_status{0};
+    std::vector<pike::HttpHeader> headers{};
+    std::string body{};
+    bool truncated{false};
+    bool is_sse{false};
+    bool sse_overflow{false};
+    std::optional<McpIncoming> matched_sse_response{};
+  };
+
+  struct StreamExchangeState {
+    ExchangeHttpResponse resp{};
+    std::string expected_id{};
+    std::string tool_call_id{};
+    std::size_t max_bytes{0};
+    std::optional<pike::SseParser> sse_parser{};
+    std::vector<McpIncoming> queued_requests{};
+    pike::ScopedLoopTimer drain_timer;
+    std::vector<std::uint64_t> owned_server_op_ids{};
+    pike::OpId http_op{0};
+    bool done{false};
+    std::move_only_function<void(Result<ExchangeHttpResponse>)> on_complete{};
+
+    explicit StreamExchangeState(pike::EventLoop& loop) : drain_timer(loop) {}
+  };
+
+  void CancelServerOps(const std::vector<std::uint64_t>& ids) {
+    std::vector<pike::AsyncOp> to_cancel;
+    to_cancel.reserve(ids.size());
+    for (const std::uint64_t id : ids) {
+      if (const auto it = active_server_ops_.find(id);
+          it != active_server_ops_.end()) {
+        to_cancel.push_back(std::move(it->second));
+        active_server_ops_.erase(it);
+      }
+    }
+    for (pike::AsyncOp& op : to_cancel) {
+      op.Cancel();
+    }
+  }
+
+  void CancelAllInFlight() {
+    auto srv_ops = std::move(active_server_ops_);
+    active_server_ops_.clear();
+    auto reply_ops = std::move(active_reply_ops_);
+    active_reply_ops_.clear();
+    auto http_ops = std::move(active_http_ops_);
+    active_http_ops_.clear();
+    pike::HttpClient& transport_ref = transport_;
+    for (auto& [id, op] : srv_ops) {
+      (void)id;
+      op.Cancel();
+    }
+    for (auto& [id, op] : reply_ops) {
+      (void)id;
+      op.Cancel();
+    }
+    for (const pike::OpId op : http_ops) {
+      (void)transport_ref.Cancel(op);
+    }
+  }
+
+  static void DrainQueuedServerRequests(
+      pike::WeakHandle<McpHttpClient> owner,
+      const std::shared_ptr<StreamExchangeState>& state) {
+    auto batch = std::exchange(state->queued_requests, {});
+    for (McpIncoming& frame : batch) {
+      McpHttpClient* self = owner.Get();
+      if (self == nullptr || self->peer_.Ended() || state->done) return;
+      const std::uint64_t op_id = self->next_server_op_id_++;
+      auto settled = std::make_shared<bool>(false);
+      pike::AsyncOp op = self->peer_.HandleServerRequest(
+          std::move(frame), state->tool_call_id,
+          [owner, state, op_id, settled](McpResult<std::string> reply) mutable {
+            if (*settled) return;
+            *settled = true;
+            McpHttpClient* cur = owner.Get();
+            if (cur == nullptr) return;
+            pike::AsyncOp owned_op{};
+            if (const auto it = cur->active_server_ops_.find(op_id);
+                it != cur->active_server_ops_.end()) {
+              owned_op = std::move(it->second);
+              cur->active_server_ops_.erase(it);
+            }
+            std::erase(state->owned_server_op_ids, op_id);
+            if (cur->peer_.Ended() || state->done || !reply.has_value()) return;
+            cur->StartSendServerReply(std::move(*reply));
+          });
+      if (!*settled && op.cancel) {
+        self = owner.Get();
+        if (self != nullptr && !self->peer_.Ended() && !state->done) {
+          self->active_server_ops_.emplace(op_id, std::move(op));
+          state->owned_server_op_ids.push_back(op_id);
+        } else {
+          op.Cancel();
+        }
+      }
+    }
+  }
+
+  static pike::Task<McpResult<void>> RunSendReply(
+      pike::WeakHandle<McpHttpClient> owner, std::string frame) {
+    McpHttpClient* self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+    auto resp = co_await PostWithAuthRetry(
+        owner, std::move(frame), self->config_.request_timeout, true, true);
+    if (!resp.has_value()) co_return std::unexpected(std::move(resp.error()));
+    co_return McpResult<void>{};
+  }
+
+  template <typename T>
+  auto CancelIfAlive(pike::WeakHandle<McpHttpClient> weak) {
+    return [weak = std::move(weak)]() -> std::optional<McpResult<T>> {
+      McpHttpClient* s = weak.Get();
+      return s == nullptr
+                 ? std::nullopt
+                 : std::optional<McpResult<T>>{std::unexpected(s->peer_.Error(
+                       McpErrorKind::kCancelled, "Operation aborted"))};
+    };
+  }
+
+  void StartSendServerReply(std::string frame) {
+    if (peer_.Ended()) return;
+    const auto weak = lifetime_.Weak();
+    const std::uint64_t reply_id = next_reply_op_id_++;
+    auto done = std::make_shared<bool>(false);
+    pike::AsyncOp op = detail::LaunchCancelableTask<McpResult<void>>(
+        loop_, RunSendReply(weak, std::move(frame)),
+        [weak, reply_id, done](McpResult<void>) {
+          *done = true;
+          McpHttpClient* cur = weak.Get();
+          if (cur == nullptr) return;
+          pike::AsyncOp owned{};
+          if (const auto it = cur->active_reply_ops_.find(reply_id);
+              it != cur->active_reply_ops_.end()) {
+            owned = std::move(it->second);
+            cur->active_reply_ops_.erase(it);
+          }
+        },
+        CancelIfAlive<void>(weak));
+    if (!*done && op.cancel && weak.Alive() && !peer_.Ended()) {
+      active_reply_ops_.emplace(reply_id, std::move(op));
+    }
+  }
+
+  static void HandleStreamSseEvent(
+      const pike::WeakHandle<McpHttpClient>& owner,
+      const std::weak_ptr<StreamExchangeState>& weak_state,
+      const pike::SseParser::Event& ev) {
+    const auto cur_state = weak_state.lock();
+    if (!cur_state || cur_state->done || ev.data.empty()) return;
+    auto f = DecodeMcpFrame(ev.data);
+    if (!f.has_value()) return;
+    if (f->kind == McpIncoming::Kind::kResponse &&
+        f->id_kind != McpIdKind::kNone && f->id == cur_state->expected_id &&
+        !cur_state->resp.matched_sse_response.has_value()) {
+      cur_state->resp.matched_sse_response = std::move(*f);
+      return;
+    }
+    if (f->kind != McpIncoming::Kind::kRequest) return;
+    cur_state->queued_requests.push_back(std::move(*f));
+    if (!cur_state->drain_timer.Active()) {
+      cur_state->drain_timer.ScheduleAfter(
+          std::chrono::milliseconds{0}, [owner, cur_state]() {
+            DrainQueuedServerRequests(owner, cur_state);
+          });
+    }
+  }
+
+  static void HandleStreamHeaders(
+      const pike::WeakHandle<McpHttpClient>& owner,
+      const std::shared_ptr<StreamExchangeState>& state, long status,
+      std::span<const pike::HttpHeader> headers) {
+    if (state->done) return;
+    state->resp.http_status = status;
+    state->resp.headers.assign(headers.begin(), headers.end());
+    if (status < 200 || status >= 300) return;
+    const auto ct = pike::FindHttpHeader(state->resp.headers, "content-type");
+    if (!ct.has_value() || pike::ToLowerAscii(*ct).find("text/event-stream") ==
+                               std::string::npos) {
+      return;
+    }
+    state->resp.is_sse = true;
+    const std::weak_ptr<StreamExchangeState> weak_state = state;
+    state->sse_parser.emplace(
+        [owner, weak_state](const pike::SseParser::Event& ev) {
+          HandleStreamSseEvent(owner, weak_state, ev);
+        },
+        state->max_bytes);
+  }
+
+  static void HandleStreamBody(
+      const std::shared_ptr<StreamExchangeState>& state,
+      std::string_view chunk) {
+    if (state->done) return;
+    if (state->resp.is_sse) {
+      if (state->sse_parser.has_value() && !state->sse_parser->Feed(chunk)) {
+        state->resp.sse_overflow = true;
+      }
+      return;
+    }
+    if (state->max_bytes > 0 && state->resp.body.size() >= state->max_bytes) {
+      state->resp.truncated = true;
+      return;
+    }
+    if (state->max_bytes > 0 &&
+        chunk.size() > state->max_bytes - state->resp.body.size()) {
+      state->resp.body.append(
+          chunk.substr(0U, state->max_bytes - state->resp.body.size()));
+      state->resp.truncated = true;
+      return;
+    }
+    state->resp.body.append(chunk);
+  }
+
+  pike::AsyncOp StartStreamingHttp(
+      pike::WeakHandle<McpHttpClient> owner, pike::HttpRequest req,
+      std::size_t max_bytes, std::int64_t request_id, std::string tool_call_id,
+      std::move_only_function<void(Result<ExchangeHttpResponse>)> on_complete) {
+    auto state = std::make_shared<StreamExchangeState>(loop_);
+    state->expected_id = std::to_string(request_id);
+    state->tool_call_id = std::move(tool_call_id);
+    state->max_bytes = max_bytes;
+    state->on_complete = std::move(on_complete);
+
+    pike::HttpClient::Handlers handlers;
+    handlers.on_headers =
+        [owner, state](long status, std::span<const pike::HttpHeader> headers) {
+          HandleStreamHeaders(owner, state, status, headers);
+        };
+    handlers.on_body = [state](std::string_view chunk) {
+      HandleStreamBody(state, chunk);
+    };
+    handlers.on_complete = [owner, state](pike::OpId op,
+                                          const pike::HttpTransferResult& res) {
+      if (state->done) return;
+      state->done = true;
+      state->drain_timer.Cancel();
+      state->queued_requests.clear();
+      if (state->resp.is_sse && state->sse_parser.has_value() &&
+          !state->sse_parser->Complete()) {
+        state->resp.sse_overflow = true;
+      }
+      state->sse_parser.reset();
+      if (McpHttpClient* cur = owner.Get()) {
+        cur->active_http_ops_.erase(op);
+        auto ids = std::exchange(state->owned_server_op_ids, {});
+        cur->CancelServerOps(ids);
+      }
+      if (auto cb = std::move(state->on_complete)) {
+        if (!res.ok()) {
+          cb(std::unexpected(res.error));
+        } else {
+          cb(std::move(state->resp));
+        }
+      }
+    };
+
+    auto started = transport_.Start(std::move(req), std::move(handlers));
+    if (!started.has_value()) {
+      state->done = true;
+      if (auto cb = std::move(state->on_complete)) {
+        cb(std::unexpected(std::move(started.error())));
+      }
+      return {};
+    }
+    state->http_op = *started;
+    if (!state->done) {
+      active_http_ops_.insert(state->http_op);
+    }
+    return pike::AsyncOp{
+        .op = state->http_op,
+        .cancel =
+            [owner, state]() {
+              state->drain_timer.Cancel();
+              state->queued_requests.clear();
+              if (McpHttpClient* cur = owner.Get()) {
+                auto ids = std::exchange(state->owned_server_op_ids, {});
+                cur->CancelServerOps(ids);
+                if (!state->done) {
+                  (void)cur->transport_.Cancel(state->http_op);
+                }
+              }
+            },
+    };
+  }
+
+  static pike::Task<McpResult<ExchangeHttpResponse>> PostExchangeWithAuthRetry(
+      pike::WeakHandle<McpHttpClient> owner, std::string body,
+      std::chrono::milliseconds timeout, bool with_session,
+      bool with_protocol_version, std::int64_t request_id,
+      std::string tool_call_id) {
+    bool auth_retried = false;
+    for (;;) {
+      McpHttpClient* self = owner.Get();
+      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+      std::string auth;
+      if (self->oauth_session_ != nullptr) {
+        auto header = co_await pike::AwaitAsyncOp<McpResult<std::string>>(
+            [self](McpOAuthSession::BearerCallback cb) {
+              return self->oauth_session_->StartPrepareBearerHeader(
+                  std::move(cb));
+            });
+        self = owner.Get();
+        if (self == nullptr)
+          co_return std::unexpected(TransportCancelledError());
+        if (!header.has_value()) {
+          co_return std::unexpected(std::move(header.error()));
+        }
+        auth = std::move(*header);
+      }
+      const std::size_t max_bytes = std::min<std::size_t>(
+          self->config_.max_response_bytes, kHardMaxHttpResponseBytes);
+      pike::HttpRequest req{
+          .method = "POST",
+          .url = self->config_.url,
+          .headers = self->BuildHeaders(true, with_session,
+                                        with_protocol_version, auth),
+          .body = body,
+          .connect_timeout = timeout,
+          .total_timeout = timeout,
+      };
+      auto resp = co_await pike::AwaitAsyncOp<Result<ExchangeHttpResponse>>(
+          [self, owner, req = std::move(req), max_bytes, request_id,
+           tool_call_id](auto cb) mutable {
+            return self->StartStreamingHttp(owner, std::move(req), max_bytes,
+                                            request_id, tool_call_id,
+                                            std::move(cb));
+          });
+      self = owner.Get();
+      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+      if (!resp.has_value()) {
+        co_return std::unexpected(
+            MapHttpTransportError(self->peer_, resp.error()));
+      }
+      if (resp->http_status != 401 && resp->http_status != 403) {
+        co_return std::move(*resp);
+      }
+      auto rec =
+          co_await RecoverUnauthorized(owner, resp->http_status, auth_retried);
+      if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
+      auth_retried = true;
+    }
+  }
   std::vector<pike::HttpHeader> BuildHeaders(
       bool is_post, bool with_session, bool with_protocol_version,
       std::string_view auth_header) const {
@@ -667,82 +1075,89 @@ class McpHttpClient final : public McpToolSource {
       if (resp->http_status != 401 && resp->http_status != 403) {
         co_return std::move(*resp);
       }
-      const long failed_status = resp->http_status;
-      if (self->oauth_session_ == nullptr) {
-        if (!self->auth_refresh_) {
-          McpProtocolError err =
-              self->peer_.Error(McpErrorKind::kAuthRequired,
-                                "MCP server requires authorization (HTTP " +
-                                    std::to_string(failed_status) + ")");
-          err.http_status = failed_status;
-          co_return std::unexpected(std::move(err));
-        }
-        if (auth_retried) {
-          McpProtocolError err = self->peer_.Error(
-              McpErrorKind::kAuthRequired,
-              "MCP server rejected refreshed credentials (HTTP " +
-                  std::to_string(failed_status) + ")");
-          err.http_status = failed_status;
-          co_return std::unexpected(std::move(err));
-        }
-        auth_retried = true;
-        auto refresh_cb = self->auth_refresh_;
-        const McpAuthRefreshRequest refresh_req{
-            .server_name = self->config_.name,
-            .http_status = failed_status,
-        };
-        auto refreshed =
-            co_await pike::AwaitAsyncOp<Result<McpAuthRefreshResponse>>(
-                [cb = std::move(refresh_cb), req = refresh_req](
-                    auto done) mutable { return cb(req, std::move(done)); });
-        self = owner.Get();
-        if (self == nullptr)
-          co_return std::unexpected(TransportCancelledError());
-        if (!refreshed.has_value()) {
-          if (refreshed.error().code == ErrorCode::kCancelled) {
-            co_return std::unexpected(self->peer_.Error(
-                McpErrorKind::kCancelled, "Operation aborted"));
-          }
-          McpProtocolError err = self->peer_.Error(McpErrorKind::kAuthRequired,
-                                                   refreshed.error().message);
-          err.http_status = failed_status;
-          co_return std::unexpected(std::move(err));
-        }
-        if (!refreshed->refreshed) {
-          McpProtocolError err =
-              self->peer_.Error(McpErrorKind::kAuthRequired,
-                                !refreshed->error_message.empty()
-                                    ? refreshed->error_message
-                                    : "MCP server requires authentication");
-          err.http_status = failed_status;
-          co_return std::unexpected(std::move(err));
-        }
-        self->config_.headers = refreshed->headers;
-        if (auto on_hdrs = self->on_headers_updated_) {
-          on_hdrs(refreshed->headers);
-        }
-        self = owner.Get();
-        if (self == nullptr)
-          co_return std::unexpected(TransportCancelledError());
-        continue;
-      }
-      if (auth_retried) {
-        co_return std::unexpected(self->oauth_session_->AuthRequiredError(
-            "MCP server rejected the access token after re-authentication"));
-      }
-      auth_retried = true;
-      auto rec = co_await pike::AwaitAsyncOp<McpResult<void>>(
-          [self](McpOAuthSession::RecoverCallback cb) {
-            return self->oauth_session_->StartRecoverFromUnauthorized(
-                std::move(cb));
-          });
+      auto rec =
+          co_await RecoverUnauthorized(owner, resp->http_status, auth_retried);
       if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
+      auth_retried = true;
     }
   }
 
-  McpResult<McpIncoming> DecodeReply(const pike::HttpResponse& response,
-                                     std::int64_t request_id,
-                                     std::string_view method) {
+  static pike::Task<McpResult<void>> RecoverUnauthorized(
+      pike::WeakHandle<McpHttpClient> owner, long failed_status,
+      bool auth_retried) {
+    McpHttpClient* self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+    if (self->oauth_session_ == nullptr) {
+      if (!self->auth_refresh_) {
+        McpProtocolError err =
+            self->peer_.Error(McpErrorKind::kAuthRequired,
+                              "MCP server requires authorization (HTTP " +
+                                  std::to_string(failed_status) + ")");
+        err.http_status = failed_status;
+        co_return std::unexpected(std::move(err));
+      }
+      if (auth_retried) {
+        McpProtocolError err = self->peer_.Error(
+            McpErrorKind::kAuthRequired,
+            "MCP server rejected refreshed credentials (HTTP " +
+                std::to_string(failed_status) + ")");
+        err.http_status = failed_status;
+        co_return std::unexpected(std::move(err));
+      }
+      auto refresh_cb = self->auth_refresh_;
+      const McpAuthRefreshRequest refresh_req{
+          .server_name = self->config_.name,
+          .http_status = failed_status,
+      };
+      auto refreshed =
+          co_await pike::AwaitAsyncOp<Result<McpAuthRefreshResponse>>(
+              [cb = std::move(refresh_cb), req = refresh_req](
+                  auto done) mutable { return cb(req, std::move(done)); });
+      self = owner.Get();
+      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+      if (!refreshed.has_value()) {
+        if (refreshed.error().code == ErrorCode::kCancelled) {
+          co_return std::unexpected(
+              self->peer_.Error(McpErrorKind::kCancelled, "Operation aborted"));
+        }
+        McpProtocolError err = self->peer_.Error(McpErrorKind::kAuthRequired,
+                                                 refreshed.error().message);
+        err.http_status = failed_status;
+        co_return std::unexpected(std::move(err));
+      }
+      if (!refreshed->refreshed) {
+        McpProtocolError err =
+            self->peer_.Error(McpErrorKind::kAuthRequired,
+                              !refreshed->error_message.empty()
+                                  ? refreshed->error_message
+                                  : "MCP server requires authentication");
+        err.http_status = failed_status;
+        co_return std::unexpected(std::move(err));
+      }
+      self->config_.headers = refreshed->headers;
+      if (auto on_hdrs = self->on_headers_updated_) {
+        on_hdrs(refreshed->headers);
+      }
+      self = owner.Get();
+      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
+      co_return McpResult<void>{};
+    }
+    if (auth_retried) {
+      co_return std::unexpected(self->oauth_session_->AuthRequiredError(
+          "MCP server rejected the access token after re-authentication"));
+    }
+    auto rec = co_await pike::AwaitAsyncOp<McpResult<void>>(
+        [self](McpOAuthSession::RecoverCallback cb) {
+          return self->oauth_session_->StartRecoverFromUnauthorized(
+              std::move(cb));
+        });
+    if (!rec.has_value()) co_return std::unexpected(std::move(rec.error()));
+    co_return McpResult<void>{};
+  }
+
+  McpResult<McpIncoming> DecodeExchangeReply(
+      const ExchangeHttpResponse& response, std::int64_t request_id,
+      std::string_view method) {
     if (response.http_status == 202) {
       return std::unexpected(
           peer_.Error(McpErrorKind::kProtocolError,
@@ -760,32 +1175,20 @@ class McpHttpClient final : public McpToolSource {
     }
     const std::size_t max_bytes = std::min<std::size_t>(
         config_.max_response_bytes, kHardMaxHttpResponseBytes);
-    if (response.truncated || response.body.size() > max_bytes) {
+    if (!response.is_sse &&
+        (response.truncated || response.body.size() > max_bytes)) {
       return std::unexpected(peer_.Error(
           McpErrorKind::kProtocolError,
           "MCP response exceeded " + std::to_string(max_bytes) + " bytes"));
     }
     std::optional<McpIncoming> matched;
-    const auto ct = pike::FindHttpHeader(response.headers, "content-type");
-    if (ct.has_value() &&
-        ct->find("text/event-stream") != std::string_view::npos) {
-      const std::string expected_id = std::to_string(request_id);
-      pike::SseParser parser{
-          [&](const pike::SseParser::Event& ev) {
-            if (matched.has_value() || ev.data.empty()) return;
-            if (auto f = DecodeMcpFrame(ev.data);
-                f.has_value() && f->kind == McpIncoming::Kind::kResponse &&
-                f->id_kind != McpIdKind::kNone && f->id == expected_id) {
-              matched = std::move(*f);
-            }
-          },
-          max_bytes};
-      if ((!parser.Feed(response.body) || !parser.Complete()) &&
-          !matched.has_value()) {
+    if (response.is_sse) {
+      if (response.sse_overflow && !response.matched_sse_response.has_value()) {
         return std::unexpected(peer_.Error(
             McpErrorKind::kProtocolError,
             "MCP SSE event exceeded " + std::to_string(max_bytes) + " bytes"));
       }
+      matched = response.matched_sse_response;
     } else {
       auto frame = DecodeMcpFrame(response.body);
       if (!frame.has_value()) {
@@ -810,14 +1213,15 @@ class McpHttpClient final : public McpToolSource {
 
   static pike::Task<McpResult<McpIncoming>> RunExchange(
       pike::WeakHandle<McpHttpClient> owner, std::int64_t id, bool is_init,
-      std::string method, std::string frame,
-      std::chrono::milliseconds timeout) {
+      std::string method, std::string frame, std::chrono::milliseconds timeout,
+      std::string tool_call_id) {
     bool session_retried = false;
     for (;;) {
       McpHttpClient* self = owner.Get();
       if (self == nullptr) co_return std::unexpected(TransportCancelledError());
-      auto resp = co_await PostWithAuthRetry(owner, frame, timeout, !is_init,
-                                             self->initialized_);
+      auto resp = co_await PostExchangeWithAuthRetry(
+          owner, frame, timeout, !is_init, self->initialized_, id,
+          tool_call_id);
       self = owner.Get();
       if (self == nullptr) co_return std::unexpected(TransportCancelledError());
       if (!resp.has_value()) co_return std::unexpected(std::move(resp.error()));
@@ -834,7 +1238,7 @@ class McpHttpClient final : public McpToolSource {
         }
         continue;
       }
-      auto decoded = self->DecodeReply(*resp, id, method);
+      auto decoded = self->DecodeExchangeReply(*resp, id, method);
       if (!decoded.has_value()) {
         co_return std::unexpected(std::move(decoded.error()));
       }
@@ -847,28 +1251,19 @@ class McpHttpClient final : public McpToolSource {
     }
   }
 
-  template <typename T>
-  auto CancelIfAlive(pike::WeakHandle<McpHttpClient> weak) {
-    return [weak = std::move(weak)]() -> std::optional<McpResult<T>> {
-      McpHttpClient* s = weak.Get();
-      return s == nullptr
-                 ? std::nullopt
-                 : std::optional<McpResult<T>>{std::unexpected(s->peer_.Error(
-                       McpErrorKind::kCancelled, "Operation aborted"))};
-    };
-  }
-
   McpExchange MakeExchange() override {
-    return [this](std::int64_t id, McpRequestKind kind, std::string_view method,
-                  std::string_view frame, std::chrono::milliseconds timeout,
-                  McpExchangeCallback on_complete) {
-      const auto weak = lifetime_.Weak();
-      return detail::LaunchCancelableTask<McpResult<McpIncoming>>(
-          loop_,
-          RunExchange(weak, id, kind == McpRequestKind::kInitialize,
-                      std::string{method}, std::string{frame}, timeout),
-          std::move(on_complete), CancelIfAlive<McpIncoming>(weak));
-    };
+    return
+        [this](std::int64_t id, McpRequestKind kind, std::string_view method,
+               std::string_view frame, std::chrono::milliseconds timeout,
+               std::string_view tool_call_id, McpExchangeCallback on_complete) {
+          const auto weak = lifetime_.Weak();
+          return detail::LaunchCancelableTask<McpResult<McpIncoming>>(
+              loop_,
+              RunExchange(weak, id, kind == McpRequestKind::kInitialize,
+                          std::string{method}, std::string{frame}, timeout,
+                          std::string{tool_call_id}),
+              std::move(on_complete), CancelIfAlive<McpIncoming>(weak));
+        };
   }
 
   static pike::Task<McpResult<void>> RunNotify(
@@ -922,6 +1317,7 @@ class McpHttpClient final : public McpToolSource {
     peer_.Fail(std::move(error));
     initialized_ = false;
     session_id_.clear();
+    CancelAllInFlight();
   }
 
   static pike::Task<McpResult<void>> RunStart(
@@ -959,12 +1355,18 @@ class McpHttpClient final : public McpToolSource {
 
   pike::HttpClient& transport_;
   McpOAuthSession::AuthorizationPresenter presenter_{};
+  McpElicitationHandler elicitation_handler_{};
   McpAuthRefreshCallback auth_refresh_{};
   McpHeadersUpdatedCallback on_headers_updated_{};
   McpHttpServerConfig config_{};
   std::unique_ptr<McpOAuthSession> oauth_session_{};
   std::string session_id_{};
   bool initialized_{false};
+  std::unordered_map<std::uint64_t, pike::AsyncOp> active_server_ops_{};
+  std::unordered_map<std::uint64_t, pike::AsyncOp> active_reply_ops_{};
+  std::unordered_set<pike::OpId> active_http_ops_{};
+  std::uint64_t next_server_op_id_{1};
+  std::uint64_t next_reply_op_id_{1};
   pike::LifetimeOwner<McpHttpClient> lifetime_{this};
 };
 
@@ -972,8 +1374,10 @@ class McpHttpClient final : public McpToolSource {
 
 StartedMcpClient StartMcpStdioClient(
     pike::EventLoop& loop, McpServerConfig config,
-    std::move_only_function<void(McpResult<void>)> on_complete) {
-  auto client = std::make_unique<McpStdioClient>(loop);
+    std::move_only_function<void(McpResult<void>)> on_complete,
+    McpElicitationHandler on_elicitation) {
+  auto client =
+      std::make_unique<McpStdioClient>(loop, std::move(on_elicitation));
   pike::AsyncOp op = client->Start(std::move(config), std::move(on_complete));
   return {.client = std::move(client), .op = std::move(op)};
 }
@@ -983,11 +1387,12 @@ StartedMcpClient StartMcpHttpClient(
     McpHttpServerConfig config,
     McpOAuthSession::AuthorizationPresenter presenter,
     std::move_only_function<void(McpResult<void>)> on_complete,
+    McpElicitationHandler on_elicitation,
     McpAuthRefreshCallback on_auth_refresh,
     McpHeadersUpdatedCallback on_headers_updated) {
   auto client = std::make_unique<McpHttpClient>(
-      loop, transport, std::move(presenter), std::move(on_auth_refresh),
-      std::move(on_headers_updated));
+      loop, transport, std::move(presenter), std::move(on_elicitation),
+      std::move(on_auth_refresh), std::move(on_headers_updated));
   pike::AsyncOp op = client->Start(std::move(config), std::move(on_complete));
   return {.client = std::move(client), .op = std::move(op)};
 }

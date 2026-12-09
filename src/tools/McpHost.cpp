@@ -384,6 +384,7 @@ Status RegisterServerTools(
         .tool_namespace = std::move(ns_info),
         .mcp_server = server,
         .mcp_tool_name = tool.name,
+        .read_only = tool.read_only,
         .output_schema_json =
             tool.output_schema_json.empty()
                 ? std::nullopt
@@ -404,7 +405,8 @@ Status RegisterServerTools(
                       cb(TranslateMcpCallResult(server_name, tool_name,
                                                 std::move(res)));
                     }
-                  });
+                  },
+                  req.id);
             },
     };
     if (const Status reg = pipeline.RegisterTool(std::move(dynamic));
@@ -670,6 +672,7 @@ struct McpHost::Impl {
   OAuthPromptCallback on_oauth{};
   McpAuthRefreshCallback on_auth_refresh{};
   std::function<void()> on_state_changed{};
+  McpElicitationHandler on_elicitation{};
   bool fail_fast{true};
   std::vector<std::unique_ptr<ServerEntry>> entries{};
   ToolPipeline* pipeline{nullptr};
@@ -819,8 +822,8 @@ struct McpHost::Impl {
       pike::EventLoop& loop, ServerEntry& entry,
       std::move_only_function<void(McpResult<void>)> on_started) {
     if (entry.def.transport == McpTransport::kStdio) {
-      auto started =
-          StartMcpStdioClient(loop, entry.def.stdio, std::move(on_started));
+      auto started = StartMcpStdioClient(loop, entry.def.stdio,
+                                         std::move(on_started), on_elicitation);
       entry.client = std::move(started.client);
       return std::move(started.op);
     }
@@ -850,7 +853,8 @@ struct McpHost::Impl {
         [server_name, cb = on_oauth](std::string_view url) {
           if (cb) cb(server_name, url);
         },
-        std::move(on_started), std::move(refresh_hook), std::move(on_hdrs));
+        std::move(on_started), on_elicitation, std::move(refresh_hook),
+        std::move(on_hdrs));
     entry.client = std::move(started.client);
     return std::move(started.op);
   }
@@ -1354,6 +1358,7 @@ McpHost McpHost::Create(pike::EventLoop& loop, ToolPipeline& pipeline,
   impl->on_oauth = std::move(options.on_oauth);
   impl->on_auth_refresh = std::move(options.on_auth_refresh);
   impl->on_state_changed = std::move(options.on_state_changed);
+  impl->on_elicitation = std::move(options.on_elicitation);
   impl->fail_fast = options.fail_fast;
   return McpHost{std::move(impl)};
 }

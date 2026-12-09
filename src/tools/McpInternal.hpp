@@ -107,20 +107,6 @@ template <typename OwnerT>
   };
 }
 
-inline constexpr std::string_view kMcpInitPrefix =
-    R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")";
-inline constexpr std::string_view kMcpInitSuffix = R"("}})";
-inline constexpr auto kMcpInitParamsBuf = [] {
-  std::array<char, kMcpInitPrefix.size() + pike::kVersion.size() +
-                       kMcpInitSuffix.size()>
-      buf{};
-  std::size_t pos = 0;
-  for (const char c : kMcpInitPrefix) buf[pos++] = c;
-  for (const char c : pike::kVersion) buf[pos++] = c;
-  for (const char c : kMcpInitSuffix) buf[pos++] = c;
-  return buf;
-}();
-
 }  // namespace detail
 
 // ---- MCP JSON-RPC Protocol Contracts ---------------------------------------
@@ -152,8 +138,8 @@ using McpResult = std::expected<T, McpProtocolError>;
 
 inline constexpr std::string_view kMcpProtocolVersion = "2025-06-18";
 inline constexpr int kMcpMethodNotFound = -32601;
-inline constexpr std::string_view kMcpInitializeParams{
-    detail::kMcpInitParamsBuf.data(), detail::kMcpInitParamsBuf.size()};
+inline constexpr int kMcpInvalidParams = -32602;
+inline constexpr int kMcpInternalError = -32603;
 
 enum class McpIdKind : std::uint8_t { kNone = 0, kString, kNumber };
 
@@ -162,6 +148,7 @@ struct McpToolDescriptor {
   std::string description{};
   std::string input_schema_json{R"({"type":"object"})"};
   std::string output_schema_json{};
+  bool read_only{false};
 };
 
 struct McpServerInfo {
@@ -232,6 +219,7 @@ struct McpIncoming {
 [[nodiscard]] McpResult<void> ValidateMcpTimeouts(
     std::chrono::milliseconds initialize_timeout,
     std::chrono::milliseconds request_timeout);
+[[nodiscard]] std::string EncodeMcpInitializeParams(bool advertise_elicitation);
 [[nodiscard]] McpResult<std::string> EncodeMcpErrorResponse(
     McpIdKind id_kind, std::string_view id, int code, std::string_view message);
 [[nodiscard]] McpResult<McpIncoming> DecodeMcpFrame(std::string_view line);
@@ -246,7 +234,7 @@ using McpExchangeCallback =
 using McpExchange = std::function<pike::AsyncOp(
     std::int64_t id, McpRequestKind kind, std::string_view method,
     std::string_view frame, std::chrono::milliseconds timeout,
-    McpExchangeCallback on_complete)>;
+    std::string_view tool_call_id, McpExchangeCallback on_complete)>;
 using McpNotifyCallback = std::move_only_function<void(McpResult<void>)>;
 using McpNotify =
     std::function<pike::AsyncOp(std::string_view frame, McpNotifyCallback)>;
@@ -270,6 +258,12 @@ class McpPeer {
   McpPeer& operator=(McpPeer&&) = delete;
 
   void Reset(std::string server_name, McpViolationPolicy policy);
+  void SetElicitationHandler(McpElicitationHandler handler) noexcept {
+    elicitation_handler_ = std::move(handler);
+  }
+  [[nodiscard]] bool SupportsElicitation() const noexcept {
+    return static_cast<bool>(elicitation_handler_);
+  }
   [[nodiscard]] pike::WeakHandle<McpPeer> Weak() const noexcept {
     return lifetime_.Weak();
   }
@@ -310,12 +304,13 @@ class McpPeer {
       std::chrono::milliseconds initialize_timeout,
       std::chrono::milliseconds request_timeout);
 
-  [[nodiscard]] pike::AsyncOp StartRequest(std::string_view method,
-                                           std::string_view params,
-                                           McpRequestKind kind,
-                                           std::chrono::milliseconds timeout,
-                                           const McpExchange& exchange,
-                                           McpExchangeCallback on_complete);
+  [[nodiscard]] pike::AsyncOp StartRequest(
+      std::string_view method, std::string_view params, McpRequestKind kind,
+      std::chrono::milliseconds timeout, const McpExchange& exchange,
+      McpExchangeCallback on_complete, std::string_view tool_call_id = {});
+  [[nodiscard]] pike::AsyncOp HandleServerRequest(
+      McpIncoming frame, std::string tool_call_id,
+      std::move_only_function<void(McpResult<std::string>)> send_reply);
   [[nodiscard]] McpProtocolError Attribute(McpProtocolError error) const;
   [[nodiscard]] McpResult<McpIncoming> MatchResponse(std::int64_t pending_id,
                                                      McpIncoming frame);
@@ -332,6 +327,7 @@ class McpPeer {
   bool running_{false};
   bool ended_{false};
   std::optional<McpProtocolError> terminal_error_{};
+  McpElicitationHandler elicitation_handler_{};
   pike::LifetimeOwner<McpPeer> lifetime_{this};
 };
 
@@ -370,7 +366,8 @@ class McpToolSource {
 
   [[nodiscard]] pike::AsyncOp StartCallTool(std::string_view tool_name,
                                             std::string_view arguments_json,
-                                            CallToolCallback on_complete);
+                                            CallToolCallback on_complete,
+                                            std::string_view tool_call_id = {});
   [[nodiscard]] pike::AsyncOp StartListResources(
       std::string_view cursor, ListResourcesCallback on_complete);
   [[nodiscard]] pike::AsyncOp StartListResourceTemplates(
@@ -389,7 +386,8 @@ class McpToolSource {
   template <typename T, typename ParseFn>
   [[nodiscard]] pike::AsyncOp StartParsedOp(
       std::string_view method, std::string_view params, ParseFn&& parse,
-      std::move_only_function<void(McpResult<T>)> on_complete);
+      std::move_only_function<void(McpResult<T>)> on_complete,
+      std::string_view tool_call_id = {});
 };
 
 struct McpOAuthCredential {
@@ -486,7 +484,8 @@ struct StartedMcpClient {
 
 [[nodiscard]] StartedMcpClient StartMcpStdioClient(
     pike::EventLoop& loop, McpServerConfig config,
-    std::move_only_function<void(McpResult<void>)> on_complete);
+    std::move_only_function<void(McpResult<void>)> on_complete,
+    McpElicitationHandler on_elicitation = {});
 
 using McpHeadersUpdatedCallback =
     std::function<void(std::vector<std::pair<std::string, std::string>>)>;
@@ -496,6 +495,7 @@ using McpHeadersUpdatedCallback =
     McpHttpServerConfig config,
     McpOAuthSession::AuthorizationPresenter presenter,
     std::move_only_function<void(McpResult<void>)> on_complete,
+    McpElicitationHandler on_elicitation = {},
     McpAuthRefreshCallback on_auth_refresh = {},
     McpHeadersUpdatedCallback on_headers_updated = {});
 

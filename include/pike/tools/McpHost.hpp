@@ -67,6 +67,61 @@ struct McpServerSnapshot {
   bool operator==(const McpServerSnapshot&) const = default;
 };
 
+enum class McpElicitationAction : std::uint8_t {
+  kAccept = 0,
+  kDecline,
+  kCancel,
+};
+
+[[nodiscard]] constexpr std::string_view McpElicitationActionName(
+    McpElicitationAction action) noexcept {
+  switch (action) {
+    case McpElicitationAction::kAccept:
+      return "accept";
+    case McpElicitationAction::kDecline:
+      return "decline";
+    case McpElicitationAction::kCancel:
+      return "cancel";
+  }
+  return "cancel";
+}
+
+// Verbatim MCP `elicitation/create` server request forwarded to an attached
+// interactive frontend or External Host (never auto-approved inside Pike).
+struct McpElicitationRequest {
+  std::string server_name{};
+  // Associated active tool call id when the elicitation arrived during an
+  // unambiguous in-flight `tools/call` on this server (empty otherwise).
+  std::string tool_call_id{};
+  // Parsed `params.message` from `elicitation/create`.
+  std::string message{};
+  // Verbatim JSON object of `params.requestedSchema` when present.
+  std::string requested_schema_json{};
+  // Verbatim raw JSON object of the entire `elicitation/create` `params`.
+  std::string params_json{};
+
+  bool operator==(const McpElicitationRequest&) const = default;
+};
+
+// Operator / External Host response returned to the MCP server for an
+// `elicitation/create` request.
+struct McpElicitationResponse {
+  McpElicitationAction action{McpElicitationAction::kCancel};
+  // Optional structured JSON object returned when `action == kAccept`.
+  std::optional<std::string> content_json{};
+
+  bool operator==(const McpElicitationResponse&) const = default;
+};
+
+using McpElicitationCallback =
+    std::move_only_function<void(Result<McpElicitationResponse>)>;
+
+// Async handler invoked on every incoming MCP `elicitation/create` request.
+// Returns an AsyncOp whose cancel hook withdraws the pending interaction if
+// the MCP call or transport stops before the operator replies.
+using McpElicitationHandler =
+    std::function<pike::AsyncOp(McpElicitationRequest, McpElicitationCallback)>;
+
 using McpOAuthPromptCallback =
     std::function<void(std::string_view server_name, std::string_view url)>;
 
@@ -102,6 +157,11 @@ struct McpHostStartOptions {
   // Invoked whenever any server's projected snapshot transitions
   // (`connecting` | `ready` | `auth_required` | `error` | `disabled`).
   std::function<void()> on_state_changed{};
+  // Optional handler for incoming MCP `elicitation/create` server requests.
+  // When attached, McpPeer advertises client `elicitation` capability and
+  // forwards every `elicitation/create` verbatim; when empty (non-interactive
+  // runs), `elicitation` capability is omitted.
+  McpElicitationHandler on_elicitation{};
   // Optional config-discovery options (used by StartFromEnv).
   const LoadMcpConfigOptions* config_options{nullptr};
   // When true (default), any server startup failure aborts Start() and rolls
