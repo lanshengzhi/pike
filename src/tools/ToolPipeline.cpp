@@ -408,11 +408,17 @@ ToolOutcome ExecuteToolSearch(const ImplT& impl, const ToolCallRequest& request,
   return out;
 }
 
+struct BatchGateState {
+  bool declined{false};
+  pike::CancelSource skip_queued{};
+};
+
 template <typename ImplT>
 pike::Task<ToolOutcome> ExecuteSingleCall(
     pike::WeakHandle<ImplT> owner, const detail::ValidatedCall& call,
     const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
     pike::CancelToken token,
+    std::shared_ptr<BatchGateState> batch_gate = nullptr,
     const std::map<std::string, std::string>* codemode_store = nullptr) {
   const ToolCallRequest req = call.request;
   auto finish = [&](ToolOutcome out) {
@@ -426,17 +432,82 @@ pike::Task<ToolOutcome> ExecuteSingleCall(
   if (impl == nullptr || token.IsCancelled()) {
     co_return finish(CancelledOutcome(req));
   }
-  if (impl->config.observer) {
-    impl->config.observer(req, ToolPipeline::ExecutionPhase::kStarted);
+  if (batch_gate != nullptr && batch_gate->declined) {
+    co_return finish(detail::SkippedAfterDeclineOutcome(req));
   }
-  if (!owner.Alive()) co_return finish(CancelledOutcome(req));
-  ToolOutcome outcome =
-      token.IsCancelled() ? CancelledOutcome(req)
-                          : co_await ImplT::RunToolBody(owner, call, bash_env,
-                                                        std::move(read_options),
-                                                        token, codemode_store);
-  if (auto* cur = owner.Get(); cur != nullptr && cur->config.observer) {
-    cur->config.observer(req, ToolPipeline::ExecutionPhase::kFinished);
+  if (auto obs = impl->config.observer) {
+    obs(req, ToolPipeline::ExecutionPhase::kStarted);
+  }
+  impl = owner.Get();
+  if (impl == nullptr || token.IsCancelled()) {
+    if (impl != nullptr) {
+      if (auto obs = impl->config.observer) {
+        obs(req, ToolPipeline::ExecutionPhase::kFinished);
+      }
+    }
+    co_return finish(CancelledOutcome(req));
+  }
+
+  // Link the batch's external CancelToken with `batch_gate->skip_queued` so an
+  // earlier decline in a parallel wave wakes queued siblings immediately.
+  pike::CancelSource linked_cancel{};
+  pike::CancelToken::Registration ext_reg{};
+  pike::CancelToken::Registration skip_reg{};
+  if (token.CanBeCancelled()) {
+    ext_reg = token.OnCancel([&linked_cancel]() { linked_cancel.Cancel(); });
+  }
+  if (batch_gate != nullptr) {
+    skip_reg = batch_gate->skip_queued.Token().OnCancel(
+        [&linked_cancel]() { linked_cancel.Cancel(); });
+  }
+
+  const ToolApprovalRequest approval_req =
+      detail::BuildApprovalRequestForCall(call, impl->canonical_roots);
+  const auto gate = co_await ImplT::GateAndAuthorizeCall(owner, approval_req,
+                                                         linked_cancel.Token());
+  ext_reg.Reset();
+  skip_reg.Reset();
+
+  ToolOutcome outcome{};
+  if (batch_gate != nullptr && batch_gate->declined && !token.IsCancelled() &&
+      gate.kind == ImplT::GateOutcomeKind::kCancelled) {
+    outcome = detail::SkippedAfterDeclineOutcome(req);
+  } else {
+    switch (gate.kind) {
+      case ImplT::GateOutcomeKind::kAllow:
+        if (!owner.Alive() || token.IsCancelled()) {
+          outcome = CancelledOutcome(req);
+        } else if (batch_gate != nullptr && batch_gate->declined) {
+          outcome = detail::SkippedAfterDeclineOutcome(req);
+        } else {
+          outcome = co_await ImplT::RunToolBody(owner, call, bash_env,
+                                                std::move(read_options), token,
+                                                codemode_store);
+        }
+        break;
+      case ImplT::GateOutcomeKind::kDeniedByPolicy:
+        outcome =
+            detail::DeniedByPolicyOutcome(req, gate.message, gate.reason_code);
+        break;
+      case ImplT::GateOutcomeKind::kDeclinedByUser:
+        if (batch_gate != nullptr) {
+          batch_gate->declined = true;
+          batch_gate->skip_queued.Cancel();
+        }
+        outcome = detail::DeclinedByUserOutcome(req, gate.feedback);
+        break;
+      case ImplT::GateOutcomeKind::kSkippedAfterDecline:
+        outcome = detail::SkippedAfterDeclineOutcome(req);
+        break;
+      case ImplT::GateOutcomeKind::kCancelled:
+        outcome = CancelledOutcome(req);
+        break;
+    }
+  }
+  if (auto* cur = owner.Get(); cur != nullptr) {
+    if (auto obs = cur->config.observer) {
+      obs(req, ToolPipeline::ExecutionPhase::kFinished);
+    }
   }
   co_return finish(std::move(outcome));
 }
@@ -456,6 +527,8 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
       codemode_executor(loop_ref, procs, config.codemode, config.workspace_root,
                         config.artifacts_dir,
                         std::move(config.progress_observer)),
+      execution_policy(config.execution_policy),
+      approval_handler(std::move(config.approval_handler)),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
   if (!config.initial_active_tools.empty()) {
@@ -495,6 +568,124 @@ void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
   }
   bash_executor.UpdateWorkspaceRoot(config.workspace_root);
   codemode_executor.UpdateWorkspaceRoot(config.workspace_root);
+  RecomputeAllowedRoots();
+}
+
+void ToolPipeline::Impl::RecomputeAllowedRoots() {
+  if (config_error.has_value()) {
+    canonical_roots.clear();
+    return;
+  }
+  canonical_roots = detail::CanonicalizeAllowedRoots(
+      config.workspace_root, execution_policy.extra_roots);
+}
+
+PolicyDisposition ToolPipeline::Impl::EvaluateApprovalRequest(
+    const ToolApprovalRequest& request) const {
+  return detail::EvaluateToolApprovalRequest(execution_policy, session_grants,
+                                             request);
+}
+
+pike::Task<ToolPipeline::Impl::GateResult>
+ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
+                                         ToolApprovalRequest request,
+                                         pike::CancelToken token,
+                                         ApprovalWaitObserver on_wait_changed) {
+  Impl* impl = owner.Get();
+  if (impl == nullptr || token.IsCancelled()) {
+    co_return GateResult{.kind = GateOutcomeKind::kCancelled,
+                         .message = "Operation aborted"};
+  }
+  const PolicyDisposition disp = impl->EvaluateApprovalRequest(request);
+  if (disp == PolicyDisposition::kAllow) {
+    co_return GateResult{.kind = GateOutcomeKind::kAllow};
+  }
+  if (disp == PolicyDisposition::kDeny) {
+    co_return GateResult{
+        .kind = GateOutcomeKind::kDeniedByPolicy,
+        .message =
+            "Tool '" + request.tool_name + "' is denied by execution policy.",
+        .reason_code = "execution_policy_deny",
+    };
+  }
+  auto handler = impl->approval_handler;
+  if (!handler) {
+    co_return GateResult{
+        .kind = GateOutcomeKind::kDeniedByPolicy,
+        .message = "Tool '" + request.tool_name +
+                   "' requires approval, but no interaction handler is "
+                   "attached.",
+        .reason_code = "no_interaction_handler",
+    };
+  }
+
+  struct WaitGuard {
+    ApprovalWaitObserver observer;
+    bool notified{false};
+    explicit WaitGuard(ApprovalWaitObserver obs) : observer(std::move(obs)) {
+      if (observer) {
+        notified = true;
+        observer(true);
+      }
+    }
+    WaitGuard(const WaitGuard&) = delete;
+    WaitGuard& operator=(const WaitGuard&) = delete;
+    WaitGuard(WaitGuard&&) = delete;
+    WaitGuard& operator=(WaitGuard&&) = delete;
+    ~WaitGuard() {
+      if (notified && observer) {
+        observer(false);
+      }
+    }
+  } wait_guard{std::move(on_wait_changed)};
+
+  pike::Result<ToolApprovalDecision> res = co_await handler(request, token);
+
+  Impl* cur = owner.Get();
+  if (cur == nullptr || token.IsCancelled()) {
+    co_return GateResult{.kind = GateOutcomeKind::kCancelled,
+                         .message = "Operation aborted"};
+  }
+  if (!res.has_value()) {
+    if (res.error().code == pike::ErrorCode::kCancelled) {
+      co_return GateResult{.kind = GateOutcomeKind::kCancelled,
+                           .message = "Operation aborted"};
+    }
+    co_return GateResult{
+        .kind = GateOutcomeKind::kDeniedByPolicy,
+        .message = res.error().message.empty()
+                       ? ("Tool '" + request.tool_name +
+                          "' denied by execution policy.")
+                       : res.error().message,
+        .reason_code = "execution_policy_deny",
+    };
+  }
+
+  switch (res->kind) {
+    case ToolApprovalDecisionKind::kAccept:
+      co_return GateResult{.kind = GateOutcomeKind::kAllow};
+    case ToolApprovalDecisionKind::kAcceptForSession:
+      if (!res->session_grants.empty()) {
+        detail::AppendUniqueSessionGrants(cur->session_grants,
+                                          res->session_grants);
+      } else {
+        detail::AppendUniqueSessionGrants(cur->session_grants,
+                                          request.proposed_session_grants);
+      }
+      co_return GateResult{.kind = GateOutcomeKind::kAllow};
+    case ToolApprovalDecisionKind::kDecline:
+      co_return GateResult{
+          .kind = GateOutcomeKind::kDeclinedByUser,
+          .message = detail::FormatDeclinedMessage(res->feedback),
+          .feedback = std::move(res->feedback),
+      };
+    case ToolApprovalDecisionKind::kCancel:
+      co_return GateResult{.kind = GateOutcomeKind::kCancelled,
+                           .message = "Operation aborted"};
+  }
+  co_return GateResult{.kind = GateOutcomeKind::kDeniedByPolicy,
+                       .message = "Tool '" + request.tool_name + "' denied.",
+                       .reason_code = "unknown_decision"};
 }
 
 const detail::ToolSpec* ToolPipeline::Impl::FindBuiltin(
@@ -949,6 +1140,19 @@ void CancelValidatedRange(
   }
 }
 
+void SkipValidatedRangeAfterDecline(
+    std::vector<std::optional<detail::ValidatedCall>>& validated,
+    std::vector<ToolOutcome>& outcomes, std::size_t begin, std::size_t end) {
+  for (std::size_t i = begin; i < end; ++i) {
+    if (const auto& opt = validated[i]; opt.has_value()) {
+      outcomes[i] = detail::SkippedAfterDeclineOutcome(opt->request);
+      if (opt->is_unwrapped_tool_call) {
+        outcomes[i].resolved_arguments_json = opt->request.arguments;
+      }
+    }
+  }
+}
+
 template <typename ImplT>
 void ResolveValidatedTargetsRange(
     ImplT& cur, std::vector<std::optional<detail::ValidatedCall>>& validated,
@@ -1004,6 +1208,7 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
       .supports_image_input = context.supports_image_input};
   std::map<std::string, std::string> codemode_store =
       std::move(context.codemode_store);
+  auto batch_gate = std::make_shared<BatchGateState>();
 
   for (const BatchStep& step : schedule) {
     Impl* cur = owner.Get();
@@ -1011,12 +1216,17 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
       CancelValidatedRange(validated, outcomes, step.begin, step.end);
       continue;
     }
+    if (batch_gate->declined) {
+      SkipValidatedRangeAfterDecline(validated, outcomes, step.begin, step.end);
+      continue;
+    }
     ResolveValidatedTargetsRange(*cur, validated, outcomes, step.begin,
                                  step.end);
     if (!step.read_group) {
       if (const auto& opt = validated[step.begin]; opt.has_value()) {
-        outcomes[step.begin] = co_await ExecuteSingleCall(
-            owner, *opt, bash_env, read_options, token, &codemode_store);
+        outcomes[step.begin] =
+            co_await ExecuteSingleCall(owner, *opt, bash_env, read_options,
+                                       token, batch_gate, &codemode_store);
         ApplyCodemodeStoreWrites(codemode_store, outcomes[step.begin]);
       }
       continue;
@@ -1027,8 +1237,8 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
     }
     if (indices.size() == 1) {
       if (const auto& opt = validated[indices[0]]; opt.has_value()) {
-        outcomes[indices[0]] = co_await ExecuteSingleCall(owner, *opt, bash_env,
-                                                          read_options, token);
+        outcomes[indices[0]] = co_await ExecuteSingleCall(
+            owner, *opt, bash_env, read_options, token, batch_gate);
       }
     } else if (indices.size() > 1) {
       std::vector<pike::Task<ToolOutcome>> tasks;
@@ -1038,8 +1248,8 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
       for (const std::size_t idx : indices) {
         if (const auto& opt = validated[idx]; opt.has_value()) {
           launched.push_back(idx);
-          tasks.push_back(
-              ExecuteSingleCall(owner, *opt, bash_env, read_options, token));
+          tasks.push_back(ExecuteSingleCall(owner, *opt, bash_env, read_options,
+                                            token, batch_gate));
         }
       }
       auto wave_out = co_await pike::WhenAll(std::move(tasks));
@@ -1121,6 +1331,25 @@ void ToolPipeline::SetBackgroundJobStartedObserver(
 void ToolPipeline::SetBackgroundJobCompletedObserver(
     BackgroundJobCompletedObserver observer) {
   impl_->bash_executor.SetCompletedObserver(std::move(observer));
+}
+void ToolPipeline::SetApprovalHandler(ToolApprovalHandler handler) {
+  impl_->approval_handler = std::move(handler);
+}
+void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
+  impl_->execution_policy = std::move(policy);
+  impl_->session_grants.clear();
+  impl_->RecomputeAllowedRoots();
+}
+const ExecutionPolicy& ToolPipeline::GetExecutionPolicy() const noexcept {
+  return impl_->execution_policy;
+}
+void ToolPipeline::AddSessionGrants(std::span<const SessionGrant> grants) {
+  detail::AppendUniqueSessionGrants(impl_->session_grants, grants);
+}
+void ToolPipeline::ClearSessionGrants() { impl_->session_grants.clear(); }
+PolicyDisposition ToolPipeline::EvaluateApprovalRequest(
+    const ToolApprovalRequest& request) const {
+  return impl_->EvaluateApprovalRequest(request);
 }
 bool ToolPipeline::HasActiveBackgroundJobs() const {
   return impl_->bash_executor.HasActiveJobs();

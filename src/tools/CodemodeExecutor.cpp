@@ -89,6 +89,7 @@ struct ScriptRunResult {
   std::string worker_stderr{};
   std::vector<NestedCallSummary> calls{};
   std::map<std::string, std::optional<std::string>> store_writes{};
+  bool declined_by_user{false};
 };
 
 struct RenderOptions {
@@ -627,7 +628,10 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
         (result.error_message.has_value() && !result.error_message->empty())
             ? *result.error_message
             : ("codemode " + std::string{stop_name});
-    err = pike::MakeError(ErrorCodeForStop(result.stop), err_summary);
+    err = pike::MakeError(result.declined_by_user
+                              ? pike::ErrorCode::kPermissionDenied
+                              : ErrorCodeForStop(result.stop),
+                          err_summary);
   }
 
   return ToolOutcome{
@@ -729,6 +733,8 @@ struct CodemodeExecutor::RunSession
       : owner(std::move(exec_owner)),
         request(std::move(req)),
         started_at(start_time),
+        remaining_timeout(eff_timeout_ms),
+        timeout_resumed_at(start_time),
         render_options(std::move(render_opts)),
         host(std::move(call_host)),
         max_concurrent(host.max_concurrent_nested_calls),
@@ -798,7 +804,19 @@ struct CodemodeExecutor::RunSession
       result.store_writes.clear();
     }
     const auto now = pike::EventLoop::Now();
-    result.wall_time_ms = ElapsedMs(started_at, now);
+    if (timer_paused_at.has_value()) {
+      if (now > *timer_paused_at) {
+        total_paused += std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - *timer_paused_at);
+      }
+      timer_paused_at.reset();
+    }
+    const std::uint64_t raw_wall_ms = ElapsedMs(started_at, now);
+    const auto paused_ms = static_cast<std::uint64_t>(
+        std::max<std::int64_t>(0, total_paused.count()));
+    result.wall_time_ms =
+        raw_wall_ms > paused_ms ? (raw_wall_ms - paused_ms) : 0U;
+    result.declined_by_user = declined_by_user;
 
     for (NestedCallSummary& call : result.calls) {
       if (call.status == NestedCallStatus::kRunning) {
@@ -870,8 +888,69 @@ struct CodemodeExecutor::RunSession
     Finish(ScriptStop::kAborted, "Script execution was interrupted");
   }
 
+  void PauseTimer() {
+    ++timer_pause_depth;
+    if (timer_pause_depth != 1U || finished || script_settled || cancelled ||
+        host_timed_out || declined_by_user) {
+      return;
+    }
+    const auto now = pike::EventLoop::Now();
+    timer_paused_at = now;
+    if (result.effective_timeout_ms > 0U && timeout_timer.Active()) {
+      timeout_timer.Cancel();
+      const auto elapsed =
+          now > timeout_resumed_at
+              ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - timeout_resumed_at)
+              : std::chrono::milliseconds{0};
+      remaining_timeout = elapsed >= remaining_timeout
+                              ? std::chrono::milliseconds{1}
+                              : (remaining_timeout - elapsed);
+    }
+    SendWire(HostTimerControlWire{.type = "pause_timer"}, "");
+  }
+
+  void ResumeTimer() {
+    if (timer_pause_depth == 0U) {
+      return;
+    }
+    --timer_pause_depth;
+    if (timer_pause_depth != 0U) {
+      return;
+    }
+    const auto now = pike::EventLoop::Now();
+    if (timer_paused_at.has_value()) {
+      if (now > *timer_paused_at) {
+        total_paused += std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - *timer_paused_at);
+      }
+      timer_paused_at.reset();
+    }
+    if (finished || script_settled || cancelled || host_timed_out ||
+        declined_by_user) {
+      return;
+    }
+    SendWire(HostTimerControlWire{.type = "resume_timer"}, "");
+    if (result.effective_timeout_ms > 0U) {
+      timeout_resumed_at = now;
+      if (CodemodeExecutor* exec = owner.Get(); exec != nullptr) {
+        timeout_timer.ScheduleAfter(
+            exec->Loop(), remaining_timeout,
+            [weak_session = std::weak_ptr<RunSession>{shared_from_this()}]() {
+              if (auto s = weak_session.lock()) {
+                s->OnTimeout();
+              }
+            });
+      }
+    }
+  }
+
   void MaybeFinalize() {
     if (finished || !exited || in_flight_calls > 0U) return;
+    if (declined_by_user) {
+      Finish(ScriptStop::kScriptError, declined_error);
+      return;
+    }
     if (cancelled) {
       Finish(ScriptStop::kAborted, "Script execution was interrupted");
       return;
@@ -1051,9 +1130,19 @@ struct CodemodeExecutor::RunSession
     call_started_at.emplace(cid, pike::EventLoop::Now());
     auto completed_sync = std::make_shared<bool>(false);
     auto self = shared_from_this();
+    std::weak_ptr<RunSession> weak_self{self};
     pike::AsyncOp nested_op = host.start_call(
         cid, std::move(call.name), std::move(call.arguments_json),
         nested_cancel.Token(),
+        [weak_self](bool waiting) {
+          if (auto s = weak_self.lock()) {
+            if (waiting) {
+              s->PauseTimer();
+            } else {
+              s->ResumeTimer();
+            }
+          }
+        },
         [self, cid, was_read_only, completed_sync](HostReply res) {
           *completed_sync = true;
           self->OnNestedCallFinished(cid, was_read_only, std::move(res));
@@ -1115,6 +1204,19 @@ struct CodemodeExecutor::RunSession
     }
     MarkProgressDirty();
     if (finished) {
+      return;
+    }
+    if (res.terminate_script_declined && !script_settled && !cancelled) {
+      declined_by_user = true;
+      declined_error = res.value;
+      script_settled = true;
+      timeout_timer.Cancel();
+      AbortNestedCalls();
+      if (CodemodeExecutor* exec = owner.Get();
+          exec != nullptr && op != 0 && !exited) {
+        SendCancelAndStopWorker(*exec);
+      }
+      MaybeFinalize();
       return;
     }
     if (!script_settled && !cancelled && !call_limit_exceeded) {
@@ -1294,6 +1396,11 @@ struct CodemodeExecutor::RunSession
   pike::WeakHandle<CodemodeExecutor> owner{};
   ToolCallRequest request{};
   pike::EventLoop::Deadline started_at{};
+  std::chrono::milliseconds remaining_timeout{0};
+  pike::EventLoop::Deadline timeout_resumed_at{};
+  std::size_t timer_pause_depth{0};
+  std::optional<pike::EventLoop::Deadline> timer_paused_at{};
+  std::chrono::milliseconds total_paused{0};
   RenderOptions render_options{};
   NestedCallHost host{};
   std::size_t max_concurrent{kDefaultMaxConcurrentNestedCalls};
@@ -1324,6 +1431,8 @@ struct CodemodeExecutor::RunSession
   bool stdin_closed{false};
   bool script_settled{false};
   bool call_limit_exceeded{false};
+  bool declined_by_user{false};
+  std::string declined_error{};
   bool host_timed_out{false};
   bool cancelled{false};
   bool exited{false};

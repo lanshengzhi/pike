@@ -342,6 +342,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
     next.streaming_text.clear();
     next.streaming_reasoning.clear();
     next.active_tools.clear();
+    next.pending_interactions.clear();
   };
   auto clear_error = [&]() {
     next.last_error_code.clear();
@@ -594,6 +595,34 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [&](const TurnTelemetryUpdated& v) {
             next.context_occupancy = v.context_occupancy;
             next.turn_telemetry = v.turn_telemetry;
+          },
+          [&](const ExecutionPolicyChanged& v) {
+            next.execution_policy = v.policy;
+          },
+          [&](const InteractionOpened& v) {
+            std::erase_if(
+                next.pending_interactions, [&](const PendingInteraction& p) {
+                  return p.interaction_id == v.interaction.interaction_id;
+                });
+            next.pending_interactions.push_back(v.interaction);
+            if (!v.interaction.tool_call_id.empty()) {
+              if (auto* t = rm_detail::FindActiveTool(
+                      next, v.interaction.tool_call_id)) {
+                t->awaiting_interaction_id = v.interaction.interaction_id;
+              }
+            }
+          },
+          [&](const InteractionResolved& v) {
+            std::erase_if(next.pending_interactions,
+                          [&](const PendingInteraction& p) {
+                            return p.interaction_id == v.interaction_id;
+                          });
+            for (ActiveToolExecution& t : next.active_tools) {
+              if (t.awaiting_interaction_id ==
+                  std::optional<std::string>{v.interaction_id}) {
+                t.awaiting_interaction_id.reset();
+              }
+            }
           },
           [&](const SessionClosed&) {
             next.status = SessionStatus::kClosed;

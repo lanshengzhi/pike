@@ -1,5 +1,7 @@
 #include "MockProviderEnvironment.hpp"
 #include "TestDsl.hpp"
+#include "pike/cli/CliApp.hpp"
+#include "pike/cli/PrintMode.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 
@@ -938,4 +940,133 @@ TEST_CASE("SessionChannel: turn_id, ResumeRun, prompt_dropped, and lookup") {
   CHECK(*kept2);
   CHECK(GenesisIds(ch->Snapshot()).size() == 1U);
   rf_sub.Reset();
+}
+
+TEST_CASE(
+    "SessionChannel: ExecutionPolicy separation from Project Trust and batch "
+    "CLI defaults") {
+  SUBCASE("FullAccess ExecutionPolicy never grants Project Trust") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws";
+    const std::string agent = dir.Path() + "/agent";
+    std::error_code ec;
+    std::filesystem::create_directories(ws + "/.pike", ec);
+    std::filesystem::create_directories(agent, ec);
+    REQUIRE(TryWriteFile(ws + "/.pike/SYSTEM.md", "UNTRUSTED_PROJECT_PROMPT"));
+    MockProviderEnvironment env{ws, agent};
+    // Configure default_project_trust = never so undecided workspace is
+    // untrusted.
+    REQUIRE(TryWriteFile(agent + "/config.json",
+                         R"({"default_project_trust":"never"})"));
+
+    auto ch = OpenCh({
+        .session = SessionOpenSpec::InMemory("sess-trust-sep"),
+        .tools = {.no_mcp = true},
+        .execution_policy = tools::ExecutionPolicy::FullAccess(),
+    });
+    CHECK(ch->Snapshot().execution_policy ==
+          tools::ExecutionPolicy::FullAccess());
+    CHECK_FALSE(ch->Snapshot().resources.project_trusted);
+    CHECK(ch->Snapshot().resources.has_trust_requiring_resources);
+
+    REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "hello"}).has_value());
+    const auto reqs = ch->Models().Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 1U);
+    CheckLacks(reqs[0].system, "UNTRUSTED_PROJECT_PROMPT");
+  }
+
+  SUBCASE(
+      "batch CLI (-p, --mode json) defaults to FullAccess and fails closed on "
+      "ask") {
+    const std::array<std::string_view, 3> print_argv{"pike", "-p", "hello"};
+    auto print_plan = cli::ParsePikeCli(print_argv);
+    REQUIRE(print_plan.has_value());
+    CHECK(print_plan->runtime.execution_policy ==
+          tools::ExecutionPolicy::FullAccess());
+    CHECK_FALSE(print_plan->runtime.allow_interactions);
+
+    const std::array<std::string_view, 4> json_argv{"pike", "--mode", "json",
+                                                    "hello"};
+    auto json_plan = cli::ParsePikeCli(json_argv);
+    REQUIRE(json_plan.has_value());
+    CHECK(json_plan->runtime.execution_policy ==
+          tools::ExecutionPolicy::FullAccess());
+    CHECK_FALSE(json_plan->runtime.allow_interactions);
+
+    // Explicitly configuring an `ask` policy on RunPrintMode fails closed
+    // without hanging even when the model requests a `write` tool call.
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws";
+    const std::string agent = dir.Path() + "/agent";
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::error_code ec;
+    std::filesystem::create_directories(ws, ec);
+    std::filesystem::create_directories(agent, ec);
+    std::filesystem::create_directories(sse_dir, ec);
+    REQUIRE(TryWriteFile(
+        sse_dir + "/turn-0.sse",
+        "event: message_start\n"
+        "data: "
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":"
+        "\"message\",\"role\":\"assistant\",\"model\":\"mock-model\",\"usage\":"
+        "{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"
+        "event: content_block_start\n"
+        "data: "
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{"
+        "\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"write\",\"input\":{}}}"
+        "\n\n"
+        "event: content_block_delta\n"
+        "data: "
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":"
+        "\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"blocked."
+        "txt\\\",\\\"content\\\":\\\"nope\\\"}\"}}\n\n"
+        "event: content_block_stop\n"
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        "event: message_delta\n"
+        "data: "
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},"
+        "\"usage\":{\"output_tokens\":5}}\n\n"
+        "event: message_stop\n"
+        "data: {\"type\":\"message_stop\"}\n\n"));
+    REQUIRE(TryWriteFile(
+        sse_dir + "/turn-1.sse",
+        "event: message_start\n"
+        "data: "
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":"
+        "\"message\",\"role\":\"assistant\",\"model\":\"mock-model\",\"usage\":"
+        "{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"
+        "event: content_block_start\n"
+        "data: "
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{"
+        "\"type\":\"text\",\"text\":\"\"}}\n\n"
+        "event: content_block_delta\n"
+        "data: "
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":"
+        "\"text_delta\",\"text\":\"write was denied\"}}\n\n"
+        "event: content_block_stop\n"
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        "event: message_delta\n"
+        "data: "
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},"
+        "\"usage\":{\"output_tokens\":5}}\n\n"
+        "event: message_stop\n"
+        "data: {\"type\":\"message_stop\"}\n\n"));
+
+    MockProviderEnvironment env{
+        ws, agent, {.sse = std::nullopt, .sse_directory = sse_dir}};
+
+    cli::PrintOptions popts{};
+    popts.output_mode = cli::PrintOutputMode::kText;
+    popts.prompts = {"try write"};
+    popts.runtime.session = SessionOpenSpec::InMemory("print-ask-fail-closed");
+    popts.runtime.session.cwd = ws;
+    popts.runtime.tools.no_mcp = true;
+    popts.runtime.execution_policy = tools::ExecutionPolicy::ApprovalRequired();
+    // Even if a caller leaves allow_interactions = true, RunPrintMode forces
+    // fail-closed non-interactive behavior.
+    popts.runtime.allow_interactions = true;
+
+    CHECK(cli::RunPrintMode(popts) == 0);
+    CHECK_FALSE(std::filesystem::exists(ws + "/blocked.txt", ec));
+  }
 }

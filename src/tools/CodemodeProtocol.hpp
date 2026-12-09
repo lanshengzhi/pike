@@ -264,6 +264,14 @@ struct HostCancelScriptWire {
   }
 };
 
+struct HostTimerControlWire {
+  std::string type{};  // "pause_timer" | "resume_timer"
+
+  static constexpr auto JsonFields() noexcept {
+    return std::tuple{pike::json::Field("type", &HostTimerControlWire::type)};
+  }
+};
+
 struct WorkerCompleteWire {
   std::string type{"complete"};
   std::string script_stop{"completed"};
@@ -309,6 +317,7 @@ static_assert(pike::json::IsValidWireStruct<WorkerOutputWire>());
 static_assert(pike::json::IsValidWireStruct<HostResultWire>());
 static_assert(pike::json::IsValidWireStruct<WorkerDiscoverWire>());
 static_assert(pike::json::IsValidWireStruct<HostCancelScriptWire>());
+static_assert(pike::json::IsValidWireStruct<HostTimerControlWire>());
 static_assert(pike::json::IsValidWireStruct<WorkerCompleteWire>());
 
 }  // namespace pike::tools::codemode

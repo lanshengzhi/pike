@@ -10,6 +10,7 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/ExecutionPolicy.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -260,6 +261,15 @@ class SessionCoordinator {
     // `session` | `off`). When nullopt, inherits the active provider route /
     // `config.json` default.
     std::optional<pike::ai::PromptCacheScope> prompt_cache_scope{};
+    // Initial declarative Execution Policy applied to ToolPipeline on Open().
+    // Defaults to FullAccess; hot-switchable anytime via SetExecutionPolicy.
+    pike::tools::ExecutionPolicy execution_policy{
+        pike::tools::ExecutionPolicy::FullAccess()};
+    // When true (interactive frontends / External Host), SessionCoordinator
+    // wires its FIFO pending_interactions approval handler into ToolPipeline.
+    // When false (batch CLI `-p`, `--mode json`), no interaction handler is
+    // attached so any `ask` rule fails closed immediately instead of hanging.
+    bool allow_interactions{true};
   };
 
   ~SessionCoordinator();

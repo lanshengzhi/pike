@@ -28,10 +28,15 @@ struct HostReply {
   bool ok{false};
   bool is_json{false};
   std::string value{};
+  // When true, an operator declined a nested tool call with non-empty
+  // feedback, requiring the parent codemode script to terminate immediately
+  // with kPermissionDenied without aborting the Prompt Run.
+  bool terminate_script_declined{false};
 };
 
 struct NestedCallHost {
   using NestedCompletionCallback = std::move_only_function<void(HostReply)>;
+  using ApprovalWaitObserver = std::function<void(bool waiting)>;
 
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
@@ -41,7 +46,8 @@ struct NestedCallHost {
   std::function<bool(std::string_view tool_name)> is_read_only{};
   std::function<pike::AsyncOp(
       std::uint64_t call_id, std::string tool_name, std::string arguments_json,
-      pike::CancelToken cancel_token, NestedCompletionCallback on_complete)>
+      pike::CancelToken cancel_token, ApprovalWaitObserver on_approval_wait,
+      NestedCompletionCallback on_complete)>
       start_call{};
   std::function<HostReply(const WorkerDiscoverWire&)> handle_discover{};
 };

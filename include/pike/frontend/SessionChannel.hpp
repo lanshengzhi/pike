@@ -116,6 +116,16 @@ class SessionChannel {
     // Layer 2 session-static uncached suffix appended after `<cwd>` in
     // `InferenceRequest::system_suffix` (excluded from Cache Routing Key).
     std::string host_system_suffix{};
+    // Initial declarative Execution Policy governing Tool Pipeline calls.
+    // Defaults to FullAccess; hot-switchable via Submit(SetExecutionPolicy{}).
+    // Strictly orthogonal to Project Trust
+    // (`resources.project_trust_override`).
+    pike::tools::ExecutionPolicy execution_policy{
+        pike::tools::ExecutionPolicy::FullAccess()};
+    // When true, SessionCoordinator opens pending_interactions for `ask` rules;
+    // when false (non-interactive batch CLI `-p`, `--mode json`), `ask` fails
+    // closed immediately rather than hanging without an operator handler.
+    bool allow_interactions{true};
     // Optional non-owning HttpClient on the same EventLoop (only valid with
     // OpenOnLoop). When provided, reuses its HTTP/2 + TLS connection pool
     // instead of creating a per-session HttpClient. Caller must keep it alive

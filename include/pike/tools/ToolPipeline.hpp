@@ -9,6 +9,7 @@
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/BackgroundJob.hpp"
+#include "pike/tools/ExecutionPolicy.hpp"
 
 #include <chrono>
 #include <coroutine>
@@ -255,6 +256,8 @@ struct DynamicTool {
   pike::ai::ToolSchema schema{};
   ToolExposure exposure{ToolExposure::kDirect};
   std::optional<ToolNamespace> tool_namespace{};
+  std::optional<std::string> mcp_server{};
+  std::optional<std::string> mcp_tool_name{};
   bool read_only{false};
   std::optional<std::string> output_schema_json{};
   std::function<pike::AsyncOp(const ToolCallRequest&, CompletionCallback)>
@@ -289,6 +292,9 @@ class ToolPipeline {
       std::function<void(const BackgroundJobSnapshot&)>;
   using BackgroundJobCompletedObserver =
       std::function<void(const BackgroundJobCompleted&)>;
+  using ToolApprovalHandler =
+      std::function<pike::Task<pike::Result<ToolApprovalDecision>>(
+          ToolApprovalRequest, pike::CancelToken)>;
 
   struct Config {
     std::string workspace_root{};
@@ -301,6 +307,8 @@ class ToolPipeline {
     ToolSelectionOptions selection{};
     std::vector<std::string> initial_active_tools{};
     BashSessionEnv bash_session_env{};
+    ExecutionPolicy execution_policy{};
+    ToolApprovalHandler approval_handler{};
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ProgressObserver progress_observer{};
@@ -353,6 +361,14 @@ class ToolPipeline {
   void SetBackgroundJobStartedObserver(BackgroundJobStartedObserver observer);
   void SetBackgroundJobCompletedObserver(
       BackgroundJobCompletedObserver observer);
+  void SetApprovalHandler(ToolApprovalHandler handler);
+
+  void SetExecutionPolicy(ExecutionPolicy policy);
+  [[nodiscard]] const ExecutionPolicy& GetExecutionPolicy() const noexcept;
+  void AddSessionGrants(std::span<const SessionGrant> grants);
+  void ClearSessionGrants();
+  [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(
+      const ToolApprovalRequest& request) const;
 
   [[nodiscard]] bool HasActiveBackgroundJobs() const;
   [[nodiscard]] std::vector<BackgroundJobSnapshot> ActiveBackgroundJobs() const;

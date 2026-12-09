@@ -427,6 +427,8 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   }
   session_config.cache_retention = options.cache_retention;
   session_config.prompt_cache_scope = options.prompt_cache_scope;
+  session_config.execution_policy = options.execution_policy;
+  session_config.allow_interactions = options.allow_interactions;
 
   const bool offline = impl->model_runtime->Catalog().IsOffline();
   PIKE_ASSIGN_OR_RETURN(impl->offload_pool,
