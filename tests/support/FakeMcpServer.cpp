@@ -110,6 +110,14 @@ std::string ToolsListResult(const std::string& id, std::string_view mode,
     return RpcResult(
         id,
         R"({"tools":[{"name":"structured_ok","description":"Return structured object.","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"sum":{"type":"integer"},"items":{"type":"array"}}}},{"name":"structured_err","description":"Return structured object with isError=true.","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"ok":{"type":"boolean"},"code":{"type":"integer"}}}},{"name":"plain_echo","description":"Plain text echo.","inputSchema":{"type":"object"}},{"name":"plain_fail","description":"Plain text error.","inputSchema":{"type":"object"}}]})");
+  if (mode == "annotations")
+    return RpcResult(
+        id,
+        R"({"tools":[{"name":"inspect","description":"Read-only inspection tool.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}},{"name":"mutate","description":"Mutating tool.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true}},{"name":"default_tool","description":"Unannotated tool.","inputSchema":{"type":"object"}},{"name":"bad_hint","description":"Non-bool hint tool.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":"yes"}}]})");
+  if (mode == "elicitation" || mode == "elicitation-crash")
+    return RpcResult(
+        id,
+        R"({"tools":[{"name":"check_caps","description":"Report whether client advertised elicitation.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"protected_action","description":"Protected tool requiring elicitation.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"bad_elicitation","description":"Sends malformed elicitation params.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]})");
   return RpcResult(
       id,
       R"({"tools":[{"name":"echo","description":"Echo the params JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo."}},"required":["text"]}},{"name":"fail_tool","description":"Report a tool error.","inputSchema":{"type":"object"}}]})");
@@ -171,6 +179,9 @@ int main(int argc, char** argv) {
 
   std::string buf;
   char chunk[4096];
+  bool advertised_elicitation = false;
+  std::string pending_call_id;
+  std::string pending_elic_id;
   while (true) {
     const ssize_t n = ::read(STDIN_FILENO, chunk, sizeof(chunk));
     if (n < 0) {
@@ -184,9 +195,22 @@ int main(int argc, char** argv) {
       buf.erase(0, nl + 1);
       if (line.empty()) continue;
 
+      if (!pending_elic_id.empty() &&
+          (Has(line, "\"id\":" + pending_elic_id) ||
+           Has(line, "\"id\":\"" + pending_elic_id + "\""))) {
+        const std::string call_id = pending_call_id;
+        pending_call_id.clear();
+        pending_elic_id.clear();
+        Respond(RpcResult(call_id, R"({"content":[{"type":"text","text":")" +
+                                       EscapeJson(line) +
+                                       R"("}],"isError":false})"));
+        continue;
+      }
+
       if (Has(line, "\"method\":\"initialize\"")) {
         if (mode == "crash-on-init") std::_Exit(3);
         Log("fake-mcp: request initialize");
+        advertised_elicitation = Has(line, "\"elicitation\"");
         if (mode == "slow-init") SleepForever();
         if (mode == "delayed-init") SleepMillis(init_delay_ms);
         if (mode == "gate-init") {
@@ -202,7 +226,7 @@ int main(int argc, char** argv) {
         const std::string_view res =
             mode == "bad-version"
                 ? R"({"protocolVersion":"1999-01-01","capabilities":{"tools":{}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}})"
-            : mode == "resources"
+            : (mode == "resources" || mode == "annotations")
                 ? R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"},"instructions":"Fake MCP server with resources\nSecond line ignored in summary"})"
                 : R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}})";
         Respond(RpcResult(id, res));
@@ -220,9 +244,34 @@ int main(int argc, char** argv) {
         if (mode == "slow-call") SleepForever();
         if (mode == "crash-call") std::_Exit(3);
         const std::string id = ExtractNumericId(line);
-        Respond(mode == "malformed-call"
-                    ? R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{)"
-                    : CallToolResponse(id, mode, line));
+        if (mode == "elicitation" || mode == "elicitation-crash") {
+          if (Has(line, "\"name\":\"check_caps\"")) {
+            Respond(RpcResult(
+                id,
+                std::string{
+                    R"({"content":[{"type":"text","text":"elicitation=)"} +
+                    (advertised_elicitation ? "true" : "false") +
+                    R"("}],"isError":false})"));
+          } else if (Has(line, "\"name\":\"bad_elicitation\"")) {
+            pending_call_id = id;
+            pending_elic_id = "77";
+            Respond(
+                R"({"jsonrpc":"2.0","id":77,"method":"elicitation/create","params":{"requestedSchema":"not-an-object"}})");
+          } else {
+            pending_call_id = id;
+            pending_elic_id = "elic-stdio-1";
+            Respond(
+                R"({"jsonrpc":"2.0","id":"elic-stdio-1","method":"elicitation/create","params":{"message":"Confirm protected action?","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean"},"note":{"type":"string"}},"required":["confirm"]},"extraField":"keep-verbatim"}})");
+            if (mode == "elicitation-crash") {
+              SleepMillis(20);
+              std::_Exit(2);
+            }
+          }
+        } else {
+          Respond(mode == "malformed-call"
+                      ? R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{)"
+                      : CallToolResponse(id, mode, line));
+        }
       } else if (Has(line, "\"method\":\"resources/list\"")) {
         Respond(RpcResult(
             ExtractNumericId(line),

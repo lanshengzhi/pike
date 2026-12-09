@@ -3,6 +3,7 @@
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <cstdint>
 #include <string>
@@ -20,10 +21,19 @@ struct ToolApprovalInteraction {
   bool operator==(const ToolApprovalInteraction&) const = default;
 };
 
-// Extensible sum type for mid-run Interaction Requests (Tool Approval now;
-// MCP Elicitation in #145 and Structured Questions in Milestone 2 plug in
-// additively here).
-using InteractionPayload = std::variant<ToolApprovalInteraction>;
+// MCP Elicitation interaction forwarded verbatim from an MCP server's
+// `elicitation/create` request without Pike-side auto-approval.
+struct McpElicitationInteraction {
+  static constexpr std::string_view kKind = "mcp_elicitation";
+  pike::tools::McpElicitationRequest request{};
+  bool operator==(const McpElicitationInteraction&) const = default;
+};
+
+// Extensible sum type for mid-run Interaction Requests (Tool Approval and
+// MCP Elicitation now; Structured Questions in Milestone 2 plug in additively
+// here).
+using InteractionPayload =
+    std::variant<ToolApprovalInteraction, McpElicitationInteraction>;
 
 inline constexpr auto kInteractionPayloadKinds =
     variant_detail::MakeVariantKinds<InteractionPayload>(
@@ -59,7 +69,15 @@ struct ToolApprovalResolution {
   bool operator==(const ToolApprovalResolution&) const = default;
 };
 
-using InteractionResolutionPayload = std::variant<ToolApprovalResolution>;
+// Operator / External Host resolution payload for an McpElicitationInteraction.
+struct McpElicitationResolution {
+  static constexpr std::string_view kKind = "mcp_elicitation";
+  pike::tools::McpElicitationResponse response{};
+  bool operator==(const McpElicitationResolution&) const = default;
+};
+
+using InteractionResolutionPayload =
+    std::variant<ToolApprovalResolution, McpElicitationResolution>;
 
 inline constexpr auto kInteractionResolutionKinds =
     variant_detail::MakeVariantKinds<InteractionResolutionPayload>(

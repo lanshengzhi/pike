@@ -382,6 +382,7 @@ Status RegisterServerTools(ToolPipeline& pipeline, McpToolSource& source,
         .tool_namespace = std::move(ns_info),
         .mcp_server = server,
         .mcp_tool_name = tool.name,
+        .read_only = tool.read_only,
         .output_schema_json =
             tool.output_schema_json.empty()
                 ? std::nullopt
@@ -398,7 +399,8 @@ Status RegisterServerTools(ToolPipeline& pipeline, McpToolSource& source,
                       cb(TranslateMcpCallResult(server_name, tool_name,
                                                 std::move(res)));
                     }
-                  });
+                  },
+                  req.id);
             },
     };
     if (const Status reg = pipeline.RegisterTool(std::move(dynamic));
@@ -585,6 +587,7 @@ struct McpHost::Impl {
   std::unique_ptr<pike::HttpClient> owned_http{};
   pike::HttpClient* shared_http{nullptr};
   OAuthPromptCallback on_oauth{};
+  McpElicitationHandler on_elicitation{};
   std::vector<ServerEntry> entries{};
   ToolPipeline* pipeline{nullptr};
   pike::EventLoop* event_loop{nullptr};
@@ -615,8 +618,8 @@ struct McpHost::Impl {
       pike::EventLoop& loop, ServerEntry& entry,
       std::move_only_function<void(McpResult<void>)> on_started) {
     if (entry.def.transport == McpTransport::kStdio) {
-      auto started =
-          StartMcpStdioClient(loop, entry.def.stdio, std::move(on_started));
+      auto started = StartMcpStdioClient(loop, entry.def.stdio,
+                                         std::move(on_started), on_elicitation);
       entry.client = std::move(started.client);
       return std::move(started.op);
     }
@@ -627,7 +630,7 @@ struct McpHost::Impl {
         [server_name, cb = on_oauth](std::string_view url) {
           if (cb) cb(server_name, url);
         },
-        std::move(on_started));
+        std::move(on_started), on_elicitation);
     entry.client = std::move(started.client);
     return std::move(started.op);
   }
@@ -763,6 +766,7 @@ pike::AsyncOp McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
     impl->event_loop = &lp;
     impl->shared_http = opts.shared_http;
     impl->on_oauth = std::move(opts.on_oauth);
+    impl->on_elicitation = std::move(opts.on_elicitation);
     const bool fail_fast = opts.fail_fast;
 
     for (const McpServerDefinition& server : cfg.servers) {

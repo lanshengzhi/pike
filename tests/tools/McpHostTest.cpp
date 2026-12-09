@@ -369,3 +369,428 @@ TEST_CASE("McpHost: stdio paging, faults, resource fan-out, and reconnect") {
     host->Stop();
   }
 }
+
+TEST_CASE("McpHost: readOnlyHint classification and resource read-only tools") {
+  ToolHarness h;
+  std::vector<ToolApprovalRequest> prompts;
+
+  auto accept_task =
+      [](ToolApprovalRequest req,
+         pike::CancelToken) -> pike::Task<Result<ToolApprovalDecision>> {
+    (void)req;
+    co_return ToolApprovalDecision{.kind = ToolApprovalDecisionKind::kAccept};
+  };
+  h.pipeline.SetExecutionPolicy(ExecutionPolicy::AutoAcceptEdits());
+  h.pipeline.SetApprovalHandler(
+      [&prompts, accept_task](ToolApprovalRequest req,
+                              pike::CancelToken token) {
+        prompts.push_back(req);
+        return accept_task(std::move(req), std::move(token));
+      });
+
+  FakeMcpHttpServer http_srv{h.loop, {.annotated_tools = true}};
+  REQUIRE(http_srv.ok());
+
+  auto stdio_def = Stdio("ann", "annotations", ToolExposure::kDeferred);
+  auto http_def = MakeHttpMcpServer("http_ann", http_srv.McpUrl());
+  http_def.exposure = ToolExposure::kDirect;
+
+  auto host =
+      StartMcpHostSync(h.loop, h.pipeline, CfgOf({stdio_def, http_def}));
+  REQUIRE(host.has_value());
+
+  // 1. Read-only MCP tools (annotations.readOnlyHint == true) auto-allow under
+  // AutoAcceptEdits (mcp_read_only == kAllow, mcp_mutating == kAsk) across
+  // direct calls and deferred tool_call unwrapping.
+  const auto ro_http = h.Call("mcp__http_ann__inspect", "{}", "h1");
+  CHECK(ro_http.success);
+  CHECK(prompts.empty());
+
+  const auto ro_deferred = h.Call(
+      "tool_call", R"({"name":"mcp__ann__inspect","arguments":{}})", "s1");
+  CHECK(ro_deferred.success);
+  CHECK(ro_deferred.name == "mcp__ann__inspect");
+  CHECK(prompts.empty());
+
+  // 2. Built-in MCP resource read tools auto-allow as kMcpReadOnly.
+  const auto res_out = h.Batch(
+      {{.id = "r1", .name = "list_mcp_resources", .arguments = "{}"},
+       {.id = "r2", .name = "list_mcp_resource_templates", .arguments = "{}"},
+       {.id = "r3",
+        .name = "read_mcp_resource",
+        .arguments = R"({"server":"ann","uri":"file:///docs/readme.txt"})"}});
+  REQUIRE(res_out.size() == 3U);
+  for (const auto& o : res_out) {
+    CHECK(o.success);
+  }
+  CHECK(prompts.empty());
+
+  // 3. Mutating (readOnlyHint: false), unannotated, and non-bool readOnlyHint
+  // MCP tools fail closed as kMcpMutating and trigger Tool Approval prompts.
+  const auto mut_http = h.Call("mcp__http_ann__mutate", "{}", "h2");
+  CHECK(mut_http.success);
+  REQUIRE(prompts.size() == 1U);
+  CHECK(prompts[0].category == ToolCategory::kMcpMutating);
+  CHECK_FALSE(prompts[0].read_only);
+  CHECK(prompts[0].mcp_server == std::optional<std::string>{"http_ann"});
+  CHECK(prompts[0].mcp_tool_name == std::optional<std::string>{"mutate"});
+
+  prompts.clear();
+  const auto mut_def = h.Call(
+      "tool_call", R"({"name":"mcp__ann__mutate","arguments":{}})", "s2");
+  CHECK(mut_def.success);
+  REQUIRE(prompts.size() == 1U);
+  CHECK(prompts[0].category == ToolCategory::kMcpMutating);
+  CHECK_FALSE(prompts[0].read_only);
+
+  prompts.clear();
+  const auto unann_def = h.Call(
+      "tool_call", R"({"name":"mcp__ann__default_tool","arguments":{}})", "s3");
+  CHECK(unann_def.success);
+  REQUIRE(prompts.size() == 1U);
+  CHECK(prompts[0].category == ToolCategory::kMcpMutating);
+  CHECK_FALSE(prompts[0].read_only);
+
+  prompts.clear();
+  const auto bad_hint_def = h.Call(
+      "tool_call", R"({"name":"mcp__ann__bad_hint","arguments":{}})", "s4");
+  CHECK(bad_hint_def.success);
+  REQUIRE(prompts.size() == 1U);
+  CHECK(prompts[0].category == ToolCategory::kMcpMutating);
+  CHECK_FALSE(prompts[0].read_only);
+
+  // 4. Under ApprovalRequired, even readOnlyHint:true tools prompt with
+  // kMcpReadOnly + read_only == true + McpServerReadOnly session grant.
+  prompts.clear();
+  h.pipeline.SetExecutionPolicy(ExecutionPolicy::ApprovalRequired());
+  const auto ro_ask = h.Call("mcp__http_ann__inspect", "{}", "h3");
+  CHECK(ro_ask.success);
+  REQUIRE(prompts.size() == 1U);
+  CHECK(prompts[0].category == ToolCategory::kMcpReadOnly);
+  CHECK(prompts[0].read_only);
+  REQUIRE(prompts[0].proposed_session_grants.size() == 1U);
+  CHECK(prompts[0].proposed_session_grants[0].kind ==
+        SessionGrantKind::kMcpServerReadOnly);
+
+  host->Stop();
+}
+
+TEST_CASE(
+    "McpHost: stdio elicitation capability advertisement and forwarding") {
+  ToolHarness h;
+
+  SUBCASE(
+      "omits elicitation capability and rejects elicitation/create when no "
+      "handler attached") {
+    auto host = StartMcpHostSync(h.loop, h.pipeline,
+                                 CfgOf({Stdio("elic_off", "elicitation")}));
+    REQUIRE(host.has_value());
+
+    const auto caps = h.Call("mcp__elic_off__check_caps", "{}", "c1");
+    REQUIRE(caps.success);
+    CHECK(caps.content == "elicitation=false");
+
+    const auto act = h.Call("mcp__elic_off__protected_action", "{}", "c2");
+    REQUIRE(act.success);
+    const auto reply = ParseJson(act.content);
+    CHECK(reply.Find("error") != nullptr);
+    CHECK(reply.Find("error")->Find("code")->AsInt64() == -32601);
+    host->Stop();
+  }
+
+  SUBCASE(
+      "advertises elicitation capability and forwards accept/decline/cancel "
+      "verbatim") {
+    std::vector<McpElicitationRequest> received;
+    McpElicitationResponse next_response{};
+
+    auto host = RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto d) {
+          return McpHost::Start(
+              h.loop, h.pipeline, CfgOf({Stdio("elic_on", "elicitation")}),
+              std::move(d),
+              {.on_elicitation = [&](McpElicitationRequest req,
+                                     McpElicitationCallback cb) -> AsyncOp {
+                received.push_back(std::move(req));
+                const OpId op = h.loop.CreateOp();
+                auto resp = next_response;
+                (void)h.loop.ScheduleTimerAfter(
+                    5ms, [cb = std::move(cb), resp = std::move(resp), op,
+                          &loop = h.loop]() mutable {
+                      if (cb) cb(std::move(resp));
+                      loop.Complete(op);
+                    });
+                return {.op = op};
+              }});
+        },
+        10s, Fail(ErrorCode::kTimeout, "McpHost::Start timed out"));
+    REQUIRE(host.has_value());
+
+    const auto caps = h.Call("mcp__elic_on__check_caps", "{}", "c1");
+    REQUIRE(caps.success);
+    CHECK(caps.content == "elicitation=true");
+
+    // 1. Accept with structured JSON content.
+    next_response = {
+        .action = McpElicitationAction::kAccept,
+        .content_json = R"({"confirm":true,"note":"ship it"})",
+    };
+    const auto acc = h.Call("mcp__elic_on__protected_action", "{}", "call-acc");
+    REQUIRE(acc.success);
+    REQUIRE(received.size() == 1U);
+    CHECK(received[0].server_name == "elic_on");
+    CHECK(received[0].tool_call_id == "call-acc");
+    CHECK(received[0].message == "Confirm protected action?");
+    CheckHas(received[0].requested_schema_json, "\"confirm\"");
+    CheckHas(received[0].params_json, "\"extraField\":\"keep-verbatim\"");
+    const auto acc_reply = ParseJson(acc.content);
+    REQUIRE(acc_reply.Find("result") != nullptr);
+    CHECK(acc_reply.Find("result")->GetString("action") == "accept");
+    REQUIRE(acc_reply.Find("result")->Find("content") != nullptr);
+    CHECK(
+        acc_reply.Find("result")->Find("content")->Find("confirm")->AsBool() ==
+        true);
+    CHECK(acc_reply.Find("result")->Find("content")->GetString("note") ==
+          "ship it");
+
+    // 2. Decline.
+    next_response = {.action = McpElicitationAction::kDecline};
+    const auto dec = h.Call("mcp__elic_on__protected_action", "{}", "call-dec");
+    REQUIRE(dec.success);
+    const auto dec_reply = ParseJson(dec.content);
+    REQUIRE(dec_reply.Find("result") != nullptr);
+    CHECK(dec_reply.Find("result")->GetString("action") == "decline");
+    CHECK(dec_reply.Find("result")->Find("content") == nullptr);
+
+    // 3. Cancel.
+    next_response = {.action = McpElicitationAction::kCancel};
+    const auto can = h.Call("mcp__elic_on__protected_action", "{}", "call-can");
+    REQUIRE(can.success);
+    const auto can_reply = ParseJson(can.content);
+    REQUIRE(can_reply.Find("result") != nullptr);
+    CHECK(can_reply.Find("result")->GetString("action") == "cancel");
+
+    // 4. Malformed elicitation/create params -> JSON-RPC -32602 without calling
+    // handler.
+    const std::size_t before_bad = received.size();
+    const auto bad = h.Call("mcp__elic_on__bad_elicitation", "{}", "call-bad");
+    REQUIRE(bad.success);
+    CHECK(received.size() == before_bad);
+    const auto bad_reply = ParseJson(bad.content);
+    REQUIRE(bad_reply.Find("error") != nullptr);
+    CHECK(bad_reply.Find("error")->Find("code")->AsInt64() == -32602);
+
+    host->Stop();
+  }
+
+  SUBCASE("stopping host or server exit cancels in-flight stdio elicitation") {
+    bool elic_opened = false;
+    bool elic_cancelled = false;
+    McpElicitationCallback held_cb{};
+
+    auto host = RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto d) {
+          return McpHost::Start(
+              h.loop, h.pipeline, CfgOf({Stdio("elic_stop", "elicitation")}),
+              std::move(d),
+              {.on_elicitation = [&](McpElicitationRequest,
+                                     McpElicitationCallback cb) -> AsyncOp {
+                elic_opened = true;
+                held_cb = std::move(cb);
+                return {
+                    .op = h.loop.CreateOp(),
+                    .cancel =
+                        [&]() {
+                          elic_cancelled = true;
+                          held_cb = {};
+                        },
+                };
+              }});
+        },
+        10s, Fail(ErrorCode::kTimeout, "McpHost::Start timed out"));
+    REQUIRE(host.has_value());
+
+    std::vector<ToolOutcome> outcomes;
+    std::vector<ToolCallRequest> calls = {
+        {.id = "c-stop",
+         .name = "mcp__elic_stop__protected_action",
+         .arguments = "{}"}};
+    auto batch_op = h.pipeline.StartBatch(
+        calls,
+        [&](std::vector<ToolOutcome> res) { outcomes = std::move(res); });
+    REQUIRE(PumpUntil(h.loop, [&]() { return elic_opened; }, 5s));
+    host->Stop();
+    CHECK(elic_cancelled);
+    REQUIRE(PumpUntil(h.loop, [&]() { return !outcomes.empty(); }, 5s));
+    CHECK_FALSE(outcomes[0].success);
+    (void)batch_op;
+  }
+}
+
+TEST_CASE(
+    "McpHost: Streamable-HTTP POST SSE elicitation capability and forwarding") {
+  ToolHarness h;
+
+  SUBCASE(
+      "omits elicitation capability and returns -32601 over HTTP SSE when no "
+      "handler attached") {
+    FakeMcpHttpServer srv{h.loop, {.elicitation_tools = true}};
+    REQUIRE(srv.ok());
+    auto host =
+        StartMcpHostSync(h.loop, h.pipeline,
+                         CfgOf({MakeHttpMcpServer("http_off", srv.McpUrl())}));
+    REQUIRE(host.has_value());
+
+    const auto caps = h.Call("mcp__http_off__check_caps", "{}", "c1");
+    REQUIRE(caps.success);
+    CHECK(caps.content == "elicitation=false");
+
+    const auto act = h.Call("mcp__http_off__protected_action", "{}", "c2");
+    REQUIRE(act.success);
+    const auto reply = ParseJson(act.content);
+    REQUIRE(reply.Find("error") != nullptr);
+    CHECK(reply.Find("error")->Find("code")->AsInt64() == -32601);
+    host->Stop();
+  }
+
+  SUBCASE(
+      "advertises elicitation capability and forwards accept/decline/cancel "
+      "over open POST SSE") {
+    FakeMcpHttpServer srv{h.loop, {.elicitation_tools = true}};
+    REQUIRE(srv.ok());
+    srv.RequireBearer("http-elic-secret");
+
+    std::vector<McpElicitationRequest> received;
+    McpElicitationResponse next_response{};
+
+    auto def = MakeHttpMcpServer("t3-code", srv.McpUrl());
+    def.http.headers.emplace_back("Authorization", "Bearer http-elic-secret");
+
+    auto host = RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto d) {
+          return McpHost::Start(
+              h.loop, h.pipeline, CfgOf({def}), std::move(d),
+              {.on_elicitation = [&](McpElicitationRequest req,
+                                     McpElicitationCallback cb) -> AsyncOp {
+                received.push_back(std::move(req));
+                const OpId op = h.loop.CreateOp();
+                auto resp = next_response;
+                (void)h.loop.ScheduleTimerAfter(
+                    5ms, [cb = std::move(cb), resp = std::move(resp), op,
+                          &loop = h.loop]() mutable {
+                      if (cb) cb(std::move(resp));
+                      loop.Complete(op);
+                    });
+                return {.op = op};
+              }});
+        },
+        10s, Fail(ErrorCode::kTimeout, "McpHost::Start timed out"));
+    REQUIRE(host.has_value());
+
+    const auto caps = h.Call("mcp__t3-code__check_caps", "{}", "h-caps");
+    REQUIRE(caps.success);
+    CHECK(caps.content == "elicitation=true");
+
+    // 1. Accept with structured JSON content.
+    next_response = {
+        .action = McpElicitationAction::kAccept,
+        .content_json = R"({"confirm":true,"env":"prod"})",
+    };
+    const auto acc = h.Call("mcp__t3-code__protected_action", "{}", "h-acc");
+    REQUIRE(acc.success);
+    REQUIRE(received.size() == 1U);
+    if (!received.empty()) {
+      CHECK(received[0].server_name == "t3-code");
+      CHECK(received[0].tool_call_id == "h-acc");
+      CHECK(received[0].message == "Confirm HTTP action?");
+      CheckHas(received[0].requested_schema_json, "\"env\"");
+      CheckHas(received[0].params_json, "\"hostMeta\":\"verbatim-http\"");
+    }
+    const auto acc_reply = ParseJson(acc.content);
+    REQUIRE(acc_reply.Find("result") != nullptr);
+    CHECK(acc_reply.Find("result")->GetString("action") == "accept");
+    REQUIRE(acc_reply.Find("result")->Find("content") != nullptr);
+    CHECK(
+        acc_reply.Find("result")->Find("content")->Find("confirm")->AsBool() ==
+        true);
+    CHECK(acc_reply.Find("result")->Find("content")->GetString("env") ==
+          "prod");
+
+    // 2. Decline.
+    next_response = {.action = McpElicitationAction::kDecline};
+    const auto dec = h.Call("mcp__t3-code__protected_action", "{}", "h-dec");
+    REQUIRE(dec.success);
+    const auto dec_reply = ParseJson(dec.content);
+    REQUIRE(dec_reply.Find("result") != nullptr);
+    CHECK(dec_reply.Find("result")->GetString("action") == "decline");
+
+    // 3. Cancel.
+    next_response = {.action = McpElicitationAction::kCancel};
+    const auto can = h.Call("mcp__t3-code__protected_action", "{}", "h-can");
+    REQUIRE(can.success);
+    const auto can_reply = ParseJson(can.content);
+    REQUIRE(can_reply.Find("result") != nullptr);
+    CHECK(can_reply.Find("result")->GetString("action") == "cancel");
+
+    // 4. Malformed elicitation/create params -> JSON-RPC -32602 without calling
+    // handler.
+    const std::size_t before_bad = received.size();
+    const auto bad = h.Call("mcp__t3-code__bad_elicitation", "{}", "h-bad");
+    REQUIRE(bad.success);
+    CHECK(received.size() == before_bad);
+    const auto bad_reply = ParseJson(bad.content);
+    REQUIRE(bad_reply.Find("error") != nullptr);
+    CHECK(bad_reply.Find("error")->Find("code")->AsInt64() == -32602);
+
+    host->Stop();
+  }
+
+  SUBCASE("stopping host cancels in-flight HTTP SSE elicitation") {
+    FakeMcpHttpServer srv{h.loop, {.elicitation_tools = true}};
+    REQUIRE(srv.ok());
+    bool elic_opened = false;
+    bool elic_cancelled = false;
+    McpElicitationCallback held_cb{};
+
+    auto host = RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto d) {
+          return McpHost::Start(
+              h.loop, h.pipeline,
+              CfgOf({MakeHttpMcpServer("http_stop", srv.McpUrl())}),
+              std::move(d),
+              {.on_elicitation = [&](McpElicitationRequest,
+                                     McpElicitationCallback cb) -> AsyncOp {
+                elic_opened = true;
+                held_cb = std::move(cb);
+                return {
+                    .op = h.loop.CreateOp(),
+                    .cancel =
+                        [&]() {
+                          elic_cancelled = true;
+                          held_cb = {};
+                        },
+                };
+              }});
+        },
+        10s, Fail(ErrorCode::kTimeout, "McpHost::Start timed out"));
+    REQUIRE(host.has_value());
+
+    std::vector<ToolOutcome> outcomes;
+    std::vector<ToolCallRequest> calls = {
+        {.id = "h-stop",
+         .name = "mcp__http_stop__protected_action",
+         .arguments = "{}"}};
+    (void)h.pipeline.StartBatch(calls, [&](std::vector<ToolOutcome> res) {
+      outcomes = std::move(res);
+    });
+    REQUIRE(PumpUntil(h.loop, [&]() { return elic_opened; }, 5s));
+    host->Stop();
+    CHECK(elic_cancelled);
+    REQUIRE(PumpUntil(h.loop, [&]() { return !outcomes.empty(); }, 5s));
+    CHECK_FALSE(outcomes[0].success);
+  }
+}
