@@ -3,6 +3,9 @@
 #include "PikeE2ERunner.hpp"
 #include "TestDsl.hpp"
 #include "pike/cli/HostProtocol.hpp"
+#include "pike/config/AgentPaths.hpp"
+#include "pike/config/ProjectTrust.hpp"
+#include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
 
@@ -13,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -187,6 +191,17 @@ struct GoldenNormalizer {
       }
       w.EndObject();
     }
+  }
+
+  std::string NormalizeJsonObject(std::string_view raw_json) {
+    AssertJsonLineSnakeCase(raw_json);
+    const auto doc = pike::json::ParseDoc(raw_json);
+    REQUIRE(doc.has_value());
+    pike::json::Writer w;
+    WriteNormalizedValue(w, doc->Root());
+    std::string out = w.Finish();
+    out.push_back('\n');
+    return out;
   }
 
   std::string NormalizeTranscript(
@@ -755,4 +770,182 @@ TEST_CASE(
   };
   VerifyOrUpdateGolden("04_mcp_auth_refresh.jsonl",
                        norm.NormalizeTranscript(client.Transcript()));
+}
+
+namespace {
+
+RunResult RunGoldenProbeBin(EventLoop& loop,
+                            const std::vector<std::string>& args,
+                            const std::vector<std::string>& env,
+                            const std::string& cwd) {
+  ProcDriver drv{loop};
+  std::vector<std::string> argv{ResolveHostTestPikeBin()};
+  argv.insert(argv.end(), args.begin(), args.end());
+  ProcDriver::SpawnConfig cfg{
+      .deadline = EventLoop::Now() + 10s,
+      .working_directory = cwd,
+      .env_unset = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "PIKE_PROVIDER",
+                    "PIKE_MODEL", "PIKE_OFFLINE", "PIKE_MCP_CONFIG",
+                    "ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy",
+                    "http_proxy", "https_proxy"},
+  };
+  for (const std::string& kv : env) {
+    if (const auto eq = kv.find('='); eq != std::string::npos) {
+      cfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+    }
+  }
+  auto o = RunCmd(loop, drv, std::move(argv), std::move(cfg));
+  return {o.exit_code, std::move(o.stdout_data), std::move(o.stderr_data)};
+}
+
+}  // namespace
+
+TEST_CASE("Host Protocol Golden: 05 probe ready multi-provider catalog") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  cli.WriteConfig(
+      R"({"default_model":"anth/claude-sonnet-4","enabled_models":["anth/claude-sonnet-4","oai_gw/gpt-5"],"default_tools":["+codemode"],"codemode":{"mode":"on"},"cache_retention":"long","prompt_cache_scope":"prefix","providers":{"anth":{"protocol":"anthropic_messages","base_url":"http://127.0.0.1:41001","models":[{"id":"claude-sonnet-4","name":"Claude Sonnet 4","context_window":200000,"max_output_tokens":64000,"input_modalities":["text","image"],"reasoning_levels":["low","medium","high"],"prompt_cache":{"short_ttl_seconds":300,"long_ttl_seconds":3600},"pricing":{"input_per_million":3.0,"output_per_million":15.0,"cache_read_per_million":0.3,"cache_write_per_million":3.75,"cache_write_1h_per_million":6.0}}]},"oai_gw":{"protocol":"openai_responses","base_url":"http://127.0.0.1:41002/v1"},"unready_gw":{"protocol":"openai_chat_completions","base_url":"https://unready.example.test/v1","api_key_env":"PIKE_GOLDEN_UNSET_KEY"}}})");
+  CreateDirectories(cli.StateDir());
+  WriteFile(
+      pike::config::ModelCatalogCachePath(cli.StateDir()),
+      R"({"version":1,"providers":{"oai_gw":{"endpoint_url":"http://127.0.0.1:41002/v1/models","etag":"\"golden-etag\"","fetched_at_unix_sec":1700000000,"models":[{"id":"gpt-5","name":"GPT-5","context_window":400000,"max_output_tokens":128000,"input_modalities":["text","image"],"reasoning_levels":["low","medium","high"]}]}}})");
+
+  const RunResult res =
+      RunGoldenProbeBin(loop, {"probe", "--json"}, cli.Env(), cli.Root());
+  CAPTURE(res.stderr_text);
+  REQUIRE(res.exit_code == 0);
+
+  GoldenNormalizer norm{
+      .path_replacements = {{cli.Root(), "<WORKSPACE>"}},
+  };
+  VerifyOrUpdateGolden("05_probe_ready_catalog.json",
+                       norm.NormalizeJsonObject(res.stdout_text));
+}
+
+TEST_CASE(
+    "Host Protocol Golden: 06 probe unauthenticated and 0600 credential "
+    "warning") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  const pike::config::ProviderCredentialStore cred_store{cli.DataDir()};
+  REQUIRE(cred_store.Set("anthropic", "sk-golden-secret").has_value());
+  REQUIRE(::chmod(cred_store.path().c_str(), 0644) == 0);
+
+  const RunResult res =
+      RunGoldenProbeBin(loop, {"probe", "--json"}, cli.Env(), cli.Root());
+  REQUIRE(::chmod(cred_store.path().c_str(), 0600) == 0);
+  CAPTURE(res.stderr_text);
+  REQUIRE(res.exit_code == 0);
+
+  GoldenNormalizer norm{
+      .path_replacements = {{cli.Root(), "<WORKSPACE>"}},
+  };
+  VerifyOrUpdateGolden("06_probe_unauthenticated_and_0600_warning.json",
+                       norm.NormalizeJsonObject(res.stdout_text));
+}
+
+TEST_CASE(
+    "Host Protocol Golden: 07 daemon_probe and daemon_workspace_snapshot "
+    "undecided and trusted") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  cli.WriteConfig(
+      R"({"default_model":"anth/claude-sonnet-4","providers":{"anth":{"protocol":"anthropic_messages","base_url":"http://127.0.0.1:41001","models":[{"id":"claude-sonnet-4","name":"Claude Sonnet 4","context_window":200000,"max_output_tokens":64000,"input_modalities":["text","image"],"reasoning_levels":["low","medium","high"]}]}}})");
+
+  const std::string ws_dir = cli.Root() + "/golden-project";
+  CreateDirectories(ws_dir + "/.pike/skills/repo-skill");
+  WriteFile(
+      ws_dir + "/.pike/skills/repo-skill/SKILL.md",
+      "---\nname: repo-skill\ndescription: Golden repo skill\n---\nBody\n");
+  CreateDirectories(ws_dir + "/.pike/prompts");
+  WriteFile(ws_dir + "/.pike/prompts/audit.md",
+            "---\ndescription: Run repo audit\n---\nAudit $ARGUMENTS\n");
+  WriteFile(
+      ws_dir + "/.pike/config.json",
+      R"({"providers":{"local_ws":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:41009/v1","models":[{"id":"ws-coder","name":"Workspace Coder","context_window":131072,"max_output_tokens":16384}]}}})");
+
+  const std::string sock = cli.Root() + "/golden-probe-daemon.sock";
+  ProcDriver daemon_procs{loop};
+  ProcDriver::SpawnConfig dcfg{};
+  dcfg.working_directory = cli.Root();
+  dcfg.retain_output = false;
+  dcfg.termination_grace = 200ms;
+  dcfg.env_unset = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY",     "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",    "OPENROUTER_API_KEY", "PIKE_PROVIDER",
+                    "PIKE_MODEL",        "PIKE_OFFLINE"};
+  for (const std::string& kv : cli.Env()) {
+    if (const auto eq = kv.find('='); eq != std::string::npos) {
+      dcfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+    }
+  }
+  bool daemon_exited = false;
+  auto spawned = daemon_procs.Spawn(
+      {ResolveHostTestPikeBin(), "daemon", "start", "--socket", sock,
+       "--no-mcp"},
+      std::move(dcfg), [](ProcDriver::Stream, std::string_view) {},
+      [&](OpId, const ProcDriver::Outcome&) { daemon_exited = true; });
+  REQUIRE(spawned.has_value());
+  const OpId daemon_op = *spawned;
+
+  const auto deadline = EventLoop::Now() + 10s;
+  bool ready = false;
+  while (EventLoop::Now() < deadline && !ready) {
+    HostTestClient ping{loop};
+    if (ping.ConnectUnix(sock)) {
+      ping.SendLine(R"({"id":"p","type":"daemon_ping"})", false);
+      if (auto l = ping.ReadNextLine(300ms);
+          l.has_value() && l->find("\"success\":true") != std::string::npos) {
+        ready = true;
+        break;
+      }
+    }
+    const OpId t = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now() + 25ms,
+                             [&loop, t] { loop.Complete(t); });
+    (void)loop.RunUntil(t, deadline);
+  }
+  REQUIRE(ready);
+
+  HostTestClient client{loop};
+  REQUIRE(client.ConnectUnix(sock));
+
+  client.SendRequest("dp-1", "daemon_probe");
+  REQUIRE(ParseJson(client.WaitResponse("dp-1")).GetBool("success") == true);
+
+  client.SendRequest("ws-und", "daemon_workspace_snapshot",
+                     [&](json::Writer& w) { w.Field("cwd", ws_dir); });
+  REQUIRE(ParseJson(client.WaitResponse("ws-und")).GetBool("success") == true);
+
+  const pike::config::ProjectTrustStore trust_store{cli.ConfigDir()};
+  REQUIRE(trust_store.Set(ws_dir, pike::config::TrustDecision::kTrusted)
+              .has_value());
+
+  client.SendRequest("ws-tr", "daemon_workspace_snapshot",
+                     [&](json::Writer& w) { w.Field("cwd", ws_dir); });
+  REQUIRE(ParseJson(client.WaitResponse("ws-tr")).GetBool("success") == true);
+  client.Close();
+
+  {
+    HostTestClient ctl{loop};
+    if (ctl.ConnectUnix(sock)) {
+      ctl.SendLine(R"({"id":"sd","type":"daemon_shutdown"})", false);
+      (void)ctl.ReadNextLine(1s);
+    }
+  }
+  const auto stop_dl = EventLoop::Now() + 3s;
+  while (!daemon_exited && EventLoop::Now() < stop_dl) {
+    const OpId t = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now() + 20ms,
+                             [&loop, t] { loop.Complete(t); });
+    (void)loop.RunUntil(t, stop_dl);
+  }
+  if (!daemon_exited) (void)daemon_procs.Cancel(daemon_op);
+
+  GoldenNormalizer norm{
+      .path_replacements = {{cli.Root(), "<WORKSPACE>"}},
+  };
+  VerifyOrUpdateGolden(
+      "07_daemon_workspace_snapshot_undecided_and_trusted.jsonl",
+      norm.NormalizeTranscript(client.Transcript()));
 }

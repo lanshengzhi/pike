@@ -1044,7 +1044,8 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
         config::UserSettingsPatch pt;
         pt.hide_thinking_block = true;
         pt.steering_mode = config::QueueDeliveryMode::kAll;
-        REQUIRE(c.Submit(UpdateUserSettings{.patch = pt}).has_value());
+        REQUIRE(c.Submit(pike::session::UpdateUserSettings{.patch = pt})
+                    .has_value());
         CHECK(c.Snapshot().resources.settings.tui.hide_thinking_block);
         CHECK(c.Snapshot().status == SessionStatus::kRunning);
         CHECK(c.Snapshot().mcp_servers == servers);

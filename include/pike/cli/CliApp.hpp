@@ -20,6 +20,7 @@ enum class CliAction : std::uint8_t {
   kVersion,
   kMcp,
   kProvider,
+  kProbe,
   kSession,
   kDaemon,
   kModels,
@@ -55,6 +56,10 @@ struct CliPlan {
   // kProvider: arguments following the leading `provider` subcommand, forwarded
   // verbatim to RunProviderCommand.
   std::vector<std::string> provider_args{};
+
+  // kProbe: arguments following the leading `probe` subcommand, forwarded
+  // verbatim to RunProbeCommand.
+  std::vector<std::string> probe_args{};
 
   // kSession: parsed `pike session <list|search|export|import|delete>` plan.
   SessionCliPlan session_cli{};

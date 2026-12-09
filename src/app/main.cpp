@@ -5,6 +5,7 @@
 #include "pike/cli/ListModelsCommand.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
+#include "pike/cli/ProbeCommand.hpp"
 #include "pike/cli/ProviderCommand.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
@@ -157,6 +158,14 @@ int main(int argc, char** argv) {
         provider_views.emplace_back(arg);
       }
       return pike::cli::RunProviderCommand(provider_views);
+    }
+    case pike::cli::CliAction::kProbe: {
+      std::vector<std::string_view> probe_views;
+      probe_views.reserve(plan.probe_args.size());
+      for (const std::string& arg : plan.probe_args) {
+        probe_views.emplace_back(arg);
+      }
+      return pike::cli::RunProbeCommand(probe_views);
     }
     case pike::cli::CliAction::kSession:
       return pike::cli::RunSessionCliCommand(plan.session_cli);

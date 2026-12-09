@@ -213,6 +213,17 @@ struct JsonStruct<c::DeclaredModelPricingConfig> {
 };
 
 template <>
+struct JsonStruct<c::DeclaredPromptCacheConfig> {
+  static constexpr auto Fields() noexcept {
+    using T = c::DeclaredPromptCacheConfig;
+    return std::tuple{
+        Field("short_ttl_seconds", &T::short_ttl_seconds),
+        Field("long_ttl_seconds", &T::long_ttl_seconds),
+    };
+  }
+};
+
+template <>
 struct JsonStruct<c::DeclaredModelConfig> {
   static constexpr auto Fields() noexcept {
     using T = c::DeclaredModelConfig;
@@ -224,6 +235,7 @@ struct JsonStruct<c::DeclaredModelConfig> {
         Field("input_modalities", &T::input_modalities),
         Field("reasoning_levels", &T::reasoning_levels),
         Field("pricing", &T::pricing),
+        Field("prompt_cache", &T::prompt_cache),
     };
   }
 };

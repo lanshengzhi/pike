@@ -48,6 +48,12 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     REQUIRE(p1.has_value());
     CHECK(p1->action == CliAction::kProvider);
     CHECK(p1->provider_args == S{"add", "gw", "--no-auth"});
+    auto pr1 = Parse(
+        {"pike", "--agent-dir", "/tmp/p", "probe", "--json", "--refresh"});
+    REQUIRE(pr1.has_value());
+    CHECK(pr1->action == CliAction::kProbe);
+    CHECK(pr1->agent_dir == std::optional<std::string>{"/tmp/p"});
+    CHECK(pr1->probe_args == S{"--json", "--refresh"});
 
     struct PRow {
       std::vector<std::string_view> a;
