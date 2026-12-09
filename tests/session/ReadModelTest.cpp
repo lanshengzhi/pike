@@ -621,4 +621,36 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     CHECK(patched.context_occupancy == t1.context_occupancy);
     CHECK(patched.turn_telemetry == t1);
   }
+
+  SUBCASE("turn_id, prompt_dropped projection, and ActiveBranchHasTurn") {
+    ReadModelBase base;
+    const std::vector<ReadModelPatch> ps{
+        {1, PromptAdmitted{.prompt = "hello", .turn_id = "turn-1"}},
+        {2, RecordAppended{"u1", "", UserPromptRecord{"hello"},
+                           "2026-03-01T10:00:00.000Z", "turn-1"}},
+        {3, RunFinished{RunOutcome::kCompleted, "", "", FinishReason::kStop,
+                        "turn-1", false}},
+        {4, PromptAdmitted{.prompt = "dropped", .turn_id = "turn-2"}},
+        {5, RunFinished{RunOutcome::kAborted, "Cancelled", "aborted",
+                        FinishReason::kStop, "turn-2", true}},
+    };
+    const auto mid = ApplyReadModelPatches(base, std::span{ps}.first(2));
+    REQUIRE(mid.has_value());
+    CHECK(mid->active_turn_id == "turn-1");
+    CHECK(ActiveBranchHasTurn(*mid, "turn-1"));
+
+    const auto after_drop = ApplyReadModelPatches(base, ps);
+    REQUIRE(after_drop.has_value());
+    CHECK(after_drop->active_turn_id.empty());
+    CHECK(after_drop->last_turn_id == "turn-2");
+    CHECK(after_drop->last_prompt_dropped);
+    CHECK(ActiveBranchHasTurn(*after_drop, "turn-1"));
+    CHECK_FALSE(ActiveBranchHasTurn(*after_drop, "turn-2"));
+
+    const auto replaced = ApplyReadModelPatch(
+        *after_drop, {6, SessionReplaced{.reason = "new", .session_id = "s2"}});
+    CHECK(replaced.active_turn_id.empty());
+    CHECK(replaced.last_turn_id.empty());
+    CHECK_FALSE(replaced.last_prompt_dropped);
+  }
 }

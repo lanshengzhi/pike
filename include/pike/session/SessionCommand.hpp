@@ -33,6 +33,15 @@ struct ClearQueuedPrompts {
 
 struct InterruptRun {
   static constexpr std::string_view kKind = "interrupt_run";
+  // When true, discards uninjected user-submitted queued prompts (Steering and
+  // Follow-Up) while preserving synthetic background wakeups.
+  bool clear_user_queue{false};
+};
+
+// Resumes model generation from the active branch without appending an empty
+// UserPromptRecord or mutating Session Genesis. Idle-only.
+struct ResumeRun {
+  static constexpr std::string_view kKind = "resume_run";
 };
 
 struct SwitchBranch {
@@ -208,8 +217,8 @@ struct CloseSession {
 };
 
 using SessionCommand =
-    std::variant<SubmitPrompt, InterruptRun, SwitchBranch, RunUserBash,
-                 AbortUserBash, StopBackgroundJob, SwitchModel,
+    std::variant<SubmitPrompt, InterruptRun, ResumeRun, SwitchBranch,
+                 RunUserBash, AbortUserBash, StopBackgroundJob, SwitchModel,
                  SetThinkingLevel, SetCachePolicy, CompactSession,
                  SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
                  AppendBranchSummary, ClearQueuedPrompts, NewSession,

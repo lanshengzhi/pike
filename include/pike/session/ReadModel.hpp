@@ -23,6 +23,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -210,6 +211,14 @@ struct ReadModelBase {
   std::vector<ReadLabel> labels{};
   // Prompt admitted for the active/most recent Prompt Run.
   std::string prompt{};
+  // Authoritative turn_id of the currently running Prompt Run (empty when
+  // idle/closed).
+  std::string active_turn_id{};
+  // Authoritative turn_id of the most recently finished Prompt Run.
+  std::string last_turn_id{};
+  // True when the most recently finished Prompt Run ended before its
+  // UserPromptRecord committed.
+  bool last_prompt_dropped{false};
   // In-flight assistant text/reasoning of the active turn.
   std::string streaming_text{};
   std::string streaming_reasoning{};
@@ -274,6 +283,7 @@ struct PromptAdmitted {
   static constexpr std::string_view kKind = "prompt_admitted";
   std::string prompt{};
   bool synthetic{false};
+  std::string turn_id{};
   bool operator==(const PromptAdmitted&) const = default;
 };
 
@@ -463,6 +473,8 @@ struct RunFinished {
   std::string error_code{};
   std::string error_message{};
   pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
+  std::string turn_id{};
+  bool prompt_dropped{false};
   bool operator==(const RunFinished&) const = default;
 };
 
@@ -601,6 +613,12 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 // order. Pointers remain valid while `base.records` is not mutated.
 [[nodiscard]] std::vector<const ReadRecord*> ActiveLineageRecords(
     const ReadModelBase& base);
+
+// Returns true when `turn_id` is stamped on at least one record along the
+// active branch (`base.lineage`). Dropped turns (never committed) and turns
+// committed only on inactive/rolled-back branches return false.
+[[nodiscard]] bool ActiveBranchHasTurn(const ReadModelBase& base,
+                                       std::string_view turn_id);
 
 // Returns the active branch's effective model-context entries. With no
 // Compaction Boundary this is the full active lineage. Otherwise it contains

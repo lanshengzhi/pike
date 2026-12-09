@@ -417,3 +417,463 @@ TEST_CASE("PromptRun recovery: retry backoff, transient codes, interrupt") {
     CHECK(irun.coordinator.Snapshot().last_outcome == RunOutcome::kAborted);
   }
 }
+
+TEST_CASE(
+    "PromptRun: authoritative turn_id lifecycle and ReadModel projection") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+
+  SUBCASE("assigns unique turn_id on PromptAdmitted shared across steering") {
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {ToolTurn({BashCall("tc1", "echo tool-ok")}),
+                   TextTurn("steered final"), TextTurn("second run reply")}},
+        "s-turn-id",
+        {.model = "mock-model"}};
+    StreamRecorder rec{run.coordinator};
+    std::vector<std::string> admitted_ids;
+    std::vector<std::string> active_during_admit;
+    std::vector<std::string> finished_ids;
+    bool steered = false;
+
+    auto obs = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
+      const auto* patch = std::get_if<ReadModelPatch>(&ev);
+      if (!patch) return;
+      if (const auto* adm = std::get_if<PromptAdmitted>(&patch->payload)) {
+        admitted_ids.push_back(adm->turn_id);
+        active_during_admit.push_back(
+            run.coordinator.Snapshot().active_turn_id);
+      } else if (std::holds_alternative<ToolStarted>(patch->payload) &&
+                 !steered) {
+        steered = true;
+        CHECK(run.coordinator
+                  .Submit(SubmitPrompt{.prompt = "mid-run steer",
+                                       .delivery = PromptDelivery::kSteer})
+                  .has_value());
+      } else if (const auto* fin = std::get_if<RunFinished>(&patch->payload)) {
+        finished_ids.push_back(fin->turn_id);
+      }
+    });
+
+    REQUIRE(PromptSync(loop, run.coordinator, "first prompt").has_value());
+    REQUIRE(admitted_ids.size() == 1U);
+    CHECK_FALSE(admitted_ids[0].empty());
+    CHECK(active_during_admit[0] == admitted_ids[0]);
+    REQUIRE(finished_ids.size() == 1U);
+    CHECK(finished_ids[0] == admitted_ids[0]);
+    CHECK(run.coordinator.Snapshot().active_turn_id.empty());
+    CHECK(run.coordinator.Snapshot().last_turn_id == admitted_ids[0]);
+    CHECK_FALSE(run.coordinator.Snapshot().last_prompt_dropped);
+
+    const std::string t1 = admitted_ids[0];
+    const auto* steer_rec = FindRecord<UserPromptRecord>(
+        run.coordinator.Snapshot(),
+        [](const auto& u) { return u.text == "mid-run steer"; });
+    REQUIRE(steer_rec != nullptr);
+    CHECK(steer_rec->turn_id == std::optional<std::string>{t1});
+
+    // Every record committed during run 1 shares the authoritative turn_id.
+    REQUIRE_FALSE(run.coordinator.Snapshot().records.empty());
+    for (const auto& entry : run.coordinator.Snapshot().records) {
+      CHECK(entry.turn_id == std::optional<std::string>{t1});
+    }
+
+    // Second PromptRun assigns a distinct turn_id.
+    REQUIRE(PromptSync(loop, run.coordinator, "second prompt").has_value());
+    REQUIRE(admitted_ids.size() == 2U);
+    CHECK_FALSE(admitted_ids[1].empty());
+    CHECK(admitted_ids[1] != t1);
+    CHECK(active_during_admit[1] == admitted_ids[1]);
+    REQUIRE(finished_ids.size() == 2U);
+    CHECK(finished_ids[1] == admitted_ids[1]);
+    CHECK(run.coordinator.Snapshot().active_turn_id.empty());
+    CHECK(run.coordinator.Snapshot().last_turn_id == admitted_ids[1]);
+
+    const auto* u2 = FindRecord<UserPromptRecord>(
+        run.coordinator.Snapshot(),
+        [](const auto& u) { return u.text == "second prompt"; });
+    REQUIRE(u2 != nullptr);
+    CHECK(u2->turn_id == std::optional<std::string>{admitted_ids[1]});
+
+    obs.Reset();
+    VerifyPatchesMatchSnapshot(rec, run.coordinator.Snapshot());
+  }
+}
+
+TEST_CASE("PromptRun: host-neutral ResumeRun lifecycle") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+
+  auto count_kind = [](const ReadModelBase& snap, auto pred) {
+    std::size_t n = 0;
+    for (const auto& r : snap.records) {
+      if (r.record && pred(*r.record)) ++n;
+    }
+    return n;
+  };
+
+  SUBCASE(
+      "resumes after aborted and errored turns without empty prompt or genesis "
+      "mutation") {
+    MockScript script{.turns = {
+                          ErrorTurn(ErrorCode::kCancelled, "aborted mid-stream",
+                                    {TextDelta{"partial abort"}}),
+                          TextTurn("resumed after abort"),
+                          ToolTurn({BashCall("tc_r1", "echo check-ok")}),
+                          ErrorTurn(ErrorCode::kUpstreamServerError,
+                                    "upstream 500", {TextDelta{"partial err"}}),
+                          TextTurn("resumed after tool error"),
+                      }};
+    SessionCoordinator::Config cfg{.system_prompt = "Stable system prompt",
+                                   .model = "mock-model"};
+    cfg.recovery.max_retries = 0;
+    SessionTestFixture::Run run{loop, pipe, std::move(script), "s-resume-run",
+                                cfg};
+    StreamRecorder rec{run.coordinator};
+
+    std::vector<PromptAdmitted> admitted;
+    std::vector<RunFinished> finished;
+    auto obs = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
+      const auto* patch = std::get_if<ReadModelPatch>(&ev);
+      if (!patch) return;
+      if (const auto* a = std::get_if<PromptAdmitted>(&patch->payload)) {
+        admitted.push_back(*a);
+      } else if (const auto* rf = std::get_if<RunFinished>(&patch->payload)) {
+        finished.push_back(*rf);
+      }
+    });
+
+    // Turn 1: aborts with partial output, committing genesis + prompt + aborted
+    // assistant.
+    CHECK_FALSE(PromptSync(loop, run.coordinator, "solve puzzle").has_value());
+    REQUIRE(admitted.size() == 1U);
+    REQUIRE(finished.size() == 1U);
+    CHECK(finished[0].outcome == RunOutcome::kAborted);
+    CHECK_FALSE(finished[0].prompt_dropped);
+    const std::string t1 = admitted[0].turn_id;
+    REQUIRE_FALSE(t1.empty());
+    CHECK(count_kind(run.coordinator.Snapshot(), [](const auto& r) {
+            return std::holds_alternative<SessionGenesisRecord>(r);
+          }) == 1U);
+    CHECK(count_kind(run.coordinator.Snapshot(), [](const auto& r) {
+            return std::holds_alternative<UserPromptRecord>(r);
+          }) == 1U);
+
+    // ResumeRun after abort.
+    REQUIRE(run.coordinator.Submit(ResumeRun{}).has_value());
+    REQUIRE(PumpUntil(
+        loop,
+        [&] { return finished.size() >= 2U && run.coordinator.quiescent(); },
+        3s));
+    REQUIRE(admitted.size() == 2U);
+    CHECK(admitted[1].prompt.empty());
+    CHECK_FALSE(admitted[1].synthetic);
+    const std::string t2 = admitted[1].turn_id;
+    REQUIRE_FALSE(t2.empty());
+    CHECK(t2 != t1);
+    CHECK(finished[1].outcome == RunOutcome::kCompleted);
+    CHECK(finished[1].turn_id == t2);
+    CHECK_FALSE(finished[1].prompt_dropped);
+    CHECK(LastAssistantText(run.coordinator.Snapshot()) ==
+          "resumed after abort");
+
+    // No empty UserPromptRecord added and Session Genesis is immutable.
+    CHECK(count_kind(run.coordinator.Snapshot(), [](const auto& r) {
+            return std::holds_alternative<SessionGenesisRecord>(r);
+          }) == 1U);
+    CHECK(count_kind(run.coordinator.Snapshot(), [](const auto& r) {
+            return std::holds_alternative<UserPromptRecord>(r);
+          }) == 1U);
+    const auto* resumed_asst = FindRecord<AssistantTurnRecord>(
+        run.coordinator.Snapshot(),
+        [](const auto& a) { return a.text == "resumed after abort"; });
+    REQUIRE(resumed_asst != nullptr);
+    CHECK(resumed_asst->turn_id == std::optional<std::string>{t2});
+
+    // Compiled request elided trailing aborted assistant and preserved genesis
+    // + routing key verbatim.
+    {
+      const auto reqs = run.models.Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 2U);
+      CHECK(reqs[1].system == reqs[0].system);
+      CHECK(reqs[1].tools == reqs[0].tools);
+      CHECK(reqs[1].cache.routing_key == reqs[0].cache.routing_key);
+      REQUIRE(reqs[1].messages.size() == 1U);
+      CHECK(reqs[1].messages[0].role == MessageRole::kUser);
+      CHECK(reqs[1].messages[0].content == "solve puzzle");
+    }
+
+    // Turn 3: tool batch succeeds, then follow-up inference errors.
+    CHECK_FALSE(PromptSync(loop, run.coordinator, "run check").has_value());
+    REQUIRE(finished.size() == 3U);
+    CHECK(finished[2].outcome == RunOutcome::kError);
+    const std::string t3 = admitted[2].turn_id;
+
+    // ResumeRun after post-tool error elides trailing errored assistant.
+    REQUIRE(run.coordinator.Submit(ResumeRun{}).has_value());
+    REQUIRE(PumpUntil(
+        loop,
+        [&] { return finished.size() >= 4U && run.coordinator.quiescent(); },
+        3s));
+    REQUIRE(admitted.size() == 4U);
+    const std::string t4 = admitted[3].turn_id;
+    REQUIRE_FALSE(t4.empty());
+    CHECK(t4 != t3);
+    CHECK(finished[3].outcome == RunOutcome::kCompleted);
+    CHECK(finished[3].turn_id == t4);
+    CHECK(LastAssistantText(run.coordinator.Snapshot()) ==
+          "resumed after tool error");
+    CHECK(count_kind(run.coordinator.Snapshot(), [](const auto& r) {
+            return std::holds_alternative<SessionGenesisRecord>(r);
+          }) == 1U);
+    CHECK(count_kind(run.coordinator.Snapshot(), [](const auto& r) {
+            return std::holds_alternative<UserPromptRecord>(r);
+          }) == 2U);
+
+    const auto reqs = run.models.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 5U);
+    CHECK(reqs[4].system == reqs[0].system);
+    CHECK(reqs[4].tools == reqs[0].tools);
+    CHECK(reqs[4].cache.routing_key == reqs[0].cache.routing_key);
+    REQUIRE(reqs[4].messages.size() == 5U);
+    CHECK(reqs[4].messages[0].role == MessageRole::kUser);
+    CHECK(reqs[4].messages[1].role == MessageRole::kAssistant);
+    CHECK(reqs[4].messages[2].role == MessageRole::kUser);
+    CHECK(reqs[4].messages[3].role == MessageRole::kAssistant);
+    CHECK(reqs[4].messages[4].role == MessageRole::kTool);
+    CHECK(reqs[4].messages[4].tool_call_id == "tc_r1");
+
+    obs.Reset();
+    VerifyPatchesMatchSnapshot(rec, run.coordinator.Snapshot());
+  }
+
+  SUBCASE("rejects ResumeRun when empty, busy, or switched to root") {
+    ManualStreamRuntime manual{99};
+    auto c = OpenInMemorySession(loop, manual.Runtime(), pipe, "s-resume-guard",
+                                 {.model = "mock-model"});
+    // Empty session has no resumable context.
+    CheckErr(c->Submit(ResumeRun{}), ErrorCode::kInvalidArgument);
+
+    // Busy session rejects ResumeRun.
+    REQUIRE(c->Submit(SubmitPrompt{"hello"}).has_value());
+    REQUIRE(manual.Streams().size() == 1U);
+    CheckErr(c->Submit(ResumeRun{}), ErrorCode::kInvalidArgument);
+    manual.CompleteStream(manual.Streams()[0].op, "world");
+    REQUIRE(c->quiescent());
+
+    // Switching to root leaves active branch without resumable context.
+    REQUIRE(c->Submit(SwitchBranch{.record_id = ""}).has_value());
+    CheckErr(c->Submit(ResumeRun{}), ErrorCode::kInvalidArgument);
+  }
+}
+
+TEST_CASE("PromptRun: prompt_dropped and active-branch turn_id lookup") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+
+  SUBCASE(
+      "pre-commit abort or error reports prompt_dropped and lookup misses") {
+    // 1. Fresh session pre-commit provider error.
+    {
+      SessionTestFixture::Run run{
+          loop,
+          pipe,
+          {.turns = {ErrorTurn(ErrorCode::kAuthError, "bad key")}},
+          "s-drop-err",
+          {.model = "mock-model"}};
+      std::optional<RunFinished> fin;
+      auto sub = OnPatch<RunFinished>(run.coordinator,
+                                      [&](const auto& r) { fin = r; });
+      CheckErr(PromptSync(loop, run.coordinator, "never committed"),
+               ErrorCode::kAuthError);
+      sub.Reset();
+      REQUIRE(fin.has_value());
+      CHECK(fin->outcome == RunOutcome::kError);
+      CHECK(fin->prompt_dropped);
+      CHECK_FALSE(fin->turn_id.empty());
+      CHECK(run.coordinator.Snapshot().last_prompt_dropped);
+      CHECK(run.coordinator.Snapshot().records.empty());
+      CHECK_FALSE(
+          ActiveBranchHasTurn(run.coordinator.Snapshot(), fin->turn_id));
+      const auto kept = run.coordinator.HasTurnOnActiveBranch(fin->turn_id);
+      REQUIRE(kept.has_value());
+      CHECK_FALSE(*kept);
+    }
+
+    // 2. Fresh session pre-commit abort before first token.
+    {
+      ManualStreamRuntime manual{202};
+      auto c = OpenInMemorySession(loop, manual.Runtime(), pipe, "s-drop-abort",
+                                   {.model = "mock-model"});
+      std::optional<RunFinished> fin;
+      auto sub = OnPatch<RunFinished>(*c, [&](const auto& r) { fin = r; });
+      REQUIRE(c->Submit(SubmitPrompt{"aborted early"}).has_value());
+      REQUIRE(manual.Streams().size() == 1U);
+      REQUIRE(c->Submit(InterruptRun{}).has_value());
+      sub.Reset();
+      REQUIRE(fin.has_value());
+      CHECK(fin->outcome == RunOutcome::kAborted);
+      CHECK(fin->prompt_dropped);
+      CHECK(c->Snapshot().last_prompt_dropped);
+      CHECK(c->Snapshot().records.empty());
+      CHECK_FALSE(ActiveBranchHasTurn(c->Snapshot(), fin->turn_id));
+      const auto kept = c->HasTurnOnActiveBranch(fin->turn_id);
+      REQUIRE(kept.has_value());
+      CHECK_FALSE(*kept);
+    }
+
+    // 3. Existing session: interrupt synchronously on PromptAdmitted (before
+    // inference starts) drops prompt; partial output commits prompt.
+    {
+      SessionTestFixture::Run run{
+          loop,
+          pipe,
+          {.turns = {TextTurn("turn 1 ok"),
+                     ErrorTurn(ErrorCode::kCancelled, "aborted partial",
+                               {TextDelta{"partial"}})}},
+          "s-drop-turn2",
+          {.model = "mock-model"}};
+      REQUIRE(PromptSync(loop, run.coordinator, "turn 1").has_value());
+      const std::string t1 = run.coordinator.Snapshot().last_turn_id;
+      REQUIRE_FALSE(t1.empty());
+
+      std::optional<RunFinished> drop_fin;
+      auto rf_sub = OnPatch<RunFinished>(run.coordinator,
+                                         [&](const auto& r) { drop_fin = r; });
+      auto adm_sub = OnFirstPatch<PromptAdmitted>(run.coordinator, [&] {
+        CHECK(run.coordinator.Submit(InterruptRun{}).has_value());
+      });
+      CHECK_FALSE(
+          PromptSync(loop, run.coordinator, "dropped turn 2").has_value());
+      adm_sub.Reset();
+      REQUIRE(drop_fin.has_value());
+      CHECK(drop_fin->outcome == RunOutcome::kAborted);
+      CHECK(drop_fin->prompt_dropped);
+      CHECK(run.coordinator.Snapshot().last_prompt_dropped);
+      CHECK(FindRecord<UserPromptRecord>(run.coordinator.Snapshot(),
+                                         [](const auto& u) {
+                                           return u.text == "dropped turn 2";
+                                         }) == nullptr);
+      CHECK(ActiveBranchHasTurn(run.coordinator.Snapshot(), t1));
+      CHECK_FALSE(
+          ActiveBranchHasTurn(run.coordinator.Snapshot(), drop_fin->turn_id));
+      const auto k1 = run.coordinator.HasTurnOnActiveBranch(t1);
+      const auto k2 = run.coordinator.HasTurnOnActiveBranch(drop_fin->turn_id);
+      REQUIRE(k1.has_value());
+      REQUIRE(k2.has_value());
+      CHECK(*k1);
+      CHECK_FALSE(*k2);
+
+      // Post-commit abort (partial output emitted) commits UserPromptRecord
+      // with prompt_dropped == false.
+      drop_fin.reset();
+      CHECK_FALSE(
+          PromptSync(loop, run.coordinator, "committed partial").has_value());
+      rf_sub.Reset();
+      REQUIRE(drop_fin.has_value());
+      CHECK(drop_fin->outcome == RunOutcome::kAborted);
+      CHECK_FALSE(drop_fin->prompt_dropped);
+      CHECK_FALSE(run.coordinator.Snapshot().last_prompt_dropped);
+      CHECK(ActiveBranchHasTurn(run.coordinator.Snapshot(), drop_fin->turn_id));
+    }
+  }
+
+  SUBCASE(
+      "active-branch turn_id lookup distinguishes off-branch and hydrates "
+      "deferred prefix") {
+    TempSessionDir sdir;
+    SessionCoordinator::Config cfg{.model = "mock-model"};
+    cfg.compaction.keep_recent_tokens = 1;
+    std::string locator;
+    std::string t1, t2, t_mid, t_post;
+
+    {
+      constexpr int kPreCompactTurns = 34;
+      const std::string pad(18000, 'c');
+      MockScript script;
+      // t1 + off-branch t2 + kPreCompactTurns on active branch + compaction
+      // summary + t_post.
+      script.turns.push_back(TextTurn("r1 " + std::string(40, 'a')));
+      script.turns.push_back(TextTurn("r2-off " + std::string(40, 'b')));
+      for (int i = 0; i < kPreCompactTurns; ++i) {
+        script.turns.push_back(
+            TextTurn("rmid-" + std::to_string(i) + " " + pad));
+      }
+      script.turns.push_back(TextTurn("compaction summary"));
+      script.turns.push_back(TextTurn("r-post compaction"));
+
+      auto rt = ModelRuntime::CreateMock(std::move(script));
+      auto c = OpenDurableSession(
+          loop, rt, pipe, SessionOpenSpec::New("lookup-test", sdir.path()),
+          cfg);
+      REQUIRE(PromptSync(loop, *c, "u1 " + std::string(40, 'x')).has_value());
+      t1 = c->Snapshot().last_turn_id;
+      const std::string t1_leaf = c->Snapshot().active_cursor;
+
+      REQUIRE(
+          PromptSync(loop, *c, "u2-off " + std::string(40, 'y')).has_value());
+      t2 = c->Snapshot().last_turn_id;
+      CHECK(ActiveBranchHasTurn(c->Snapshot(), t1));
+      CHECK(ActiveBranchHasTurn(c->Snapshot(), t2));
+      CHECK_FALSE(ActiveBranchHasTurn(c->Snapshot(), ""));
+      CHECK_FALSE(ActiveBranchHasTurn(c->Snapshot(), "unknown-turn"));
+
+      // Branch back to t1_leaf: t2 becomes off-branch.
+      REQUIRE(c->Submit(SwitchBranch{.record_id = t1_leaf}).has_value());
+      CHECK(ActiveBranchHasTurn(c->Snapshot(), t1));
+      CHECK_FALSE(ActiveBranchHasTurn(c->Snapshot(), t2));
+
+      for (int i = 0; i < kPreCompactTurns; ++i) {
+        REQUIRE(PromptSync(loop, *c, "umid-" + std::to_string(i) + " " + pad)
+                    .has_value());
+        if (i == 5) {
+          t_mid = c->Snapshot().last_turn_id;
+        }
+      }
+      REQUIRE_FALSE(t_mid.empty());
+      CHECK(ActiveBranchHasTurn(c->Snapshot(), t1));
+      CHECK_FALSE(ActiveBranchHasTurn(c->Snapshot(), t2));
+      CHECK(ActiveBranchHasTurn(c->Snapshot(), t_mid));
+
+      // Compact so pre-compaction turns (including t_mid) move into deferred
+      // prefix on reopen.
+      REQUIRE(SubmitAndWaitPatch<CompactionFinished>(
+                  loop, *c, SessionCommand{CompactSession{}})
+                  .has_value());
+      REQUIRE(PromptSync(loop, *c, "u-post after compact").has_value());
+      t_post = c->Snapshot().last_turn_id;
+      locator = c->Snapshot().session_locator;
+      REQUIRE_FALSE(locator.empty());
+    }
+
+    // Reopen lazily: t_post is in loaded suffix, t_mid is in deferred prefix,
+    // t2 is off-branch.
+    auto rt2 = ModelRuntime::CreateMock({});
+    auto reopened = OpenDurableSession(
+        loop, rt2, pipe, SessionOpenSpec::Open(locator, sdir.path()), cfg);
+    REQUIRE(reopened->Snapshot().has_deferred_prefix);
+    CHECK_FALSE(ActiveBranchHasTurn(reopened->Snapshot(), t_mid));
+
+    // Fast path for post-compaction turn does not hydrate deferred prefix.
+    const auto has_post = reopened->HasTurnOnActiveBranch(t_post);
+    REQUIRE(has_post.has_value());
+    CHECK(*has_post);
+    CHECK(reopened->Snapshot().has_deferred_prefix);
+
+    // Pre-compaction turn hydrates on demand and resolves accurately.
+    const auto has_mid = reopened->HasTurnOnActiveBranch(t_mid);
+    REQUIRE(has_mid.has_value());
+    CHECK(*has_mid);
+    CHECK_FALSE(reopened->Snapshot().has_deferred_prefix);
+
+    // Off-branch turn remains false even after full hydration.
+    const auto has_t2 = reopened->HasTurnOnActiveBranch(t2);
+    REQUIRE(has_t2.has_value());
+    CHECK_FALSE(*has_t2);
+
+    const auto has_t1 = reopened->HasTurnOnActiveBranch(t1);
+    REQUIRE(has_t1.has_value());
+    CHECK(*has_t1);
+  }
+}

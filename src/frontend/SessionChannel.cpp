@@ -511,6 +511,14 @@ pike::Result<void> SessionChannel::EnsureFullHistoryLoaded() {
   return impl_->coordinator->EnsureFullHistoryLoaded();
 }
 
+pike::Result<bool> SessionChannel::HasTurnOnActiveBranch(
+    std::string_view turn_id) {
+  if (impl_->coordinator == nullptr) {
+    return false;
+  }
+  return impl_->coordinator->HasTurnOnActiveBranch(turn_id);
+}
+
 pike::session::ReadModelSubscription SessionChannel::Subscribe(
     EventCallback callback) {
   return impl_->coordinator->Subscribe(std::move(callback));

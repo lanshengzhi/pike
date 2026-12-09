@@ -615,6 +615,23 @@ std::string FormatMcpStartupStatus(
   return msg;
 }
 
+bool HasResumableContext(const ConversationHistory& history) {
+  const auto entries = detail::CollectLineageEntries(history);
+  if (entries.empty()) {
+    return false;
+  }
+  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
+  if (window.last_boundary < entries.size()) {
+    return true;
+  }
+  for (std::size_t i = window.span_start; i < entries.size(); ++i) {
+    if (detail::IsVisibleContent(*entries[i].record)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace coord_detail
 
 void SessionCoordinator::Impl::FinalizeUserBash(
@@ -929,17 +946,19 @@ void SessionCoordinator::Impl::HandleBackgroundJobCompleted(
   std::string body =
       coord_detail::FormatBackgroundJobCompletedMessage(completed);
   if (broker.State().turn_settled() && !HasActiveWork()) {
+    const std::string turn_id = detail::GenerateSessionId();
     last_run_error.reset();
     Publish(PromptAdmitted{
         .prompt = "[background job " + summary.job_id + " completed]",
-        .synthetic = true});
-    if (!weak.Alive()) {
+        .synthetic = true,
+        .turn_id = turn_id});
+    if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
       return;
     }
-    StartSyntheticPromptRun({.kind = "background_job_completed",
-                             .content = std::move(body),
-                             .timestamp_ms = detail::NowMs(),
-                             .details_json = summary.details_json});
+    StartSyntheticPromptRun(turn_id, {.kind = "background_job_completed",
+                                      .content = std::move(body),
+                                      .timestamp_ms = detail::NowMs(),
+                                      .details_json = summary.details_json});
     return;
   }
   EnqueueSyntheticFollowUp("background_job_completed", std::move(body),
@@ -962,6 +981,7 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
     return;
   }
   last_run_error.reset();
+  const std::string turn_id = detail::GenerateSessionId();
   if (next.synthetic) {
     const std::string kind = next.synthetic_kind.empty()
                                  ? "background_job_completed"
@@ -969,18 +989,20 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
     Publish(PromptAdmitted{.prompt = kind == "background_job_completed"
                                          ? "[background job completed]"
                                          : ("[" + kind + "]"),
-                           .synthetic = true});
-    if (weak.Alive()) {
-      StartSyntheticPromptRun({.kind = kind,
+                           .synthetic = true,
+                           .turn_id = turn_id});
+    if (weak.Alive() && broker.State().status != SessionStatus::kClosed) {
+      StartSyntheticPromptRun(turn_id,
+                              {.kind = kind,
                                .content = std::move(next.text),
                                .timestamp_ms = detail::NowMs(),
                                .details_json = std::move(next.details_json)});
     }
     return;
   }
-  Publish(PromptAdmitted{.prompt = next.text});
-  if (weak.Alive()) {
-    StartPromptRun(next.text, std::move(next.images));
+  Publish(PromptAdmitted{.prompt = next.text, .turn_id = turn_id});
+  if (weak.Alive() && broker.State().status != SessionStatus::kClosed) {
+    StartPromptRun(turn_id, next.text, std::move(next.images));
   }
 }
 
@@ -1118,6 +1140,21 @@ Result<std::string> SessionCoordinator::Impl::CommitRecord(
 
 void SessionCoordinator::Impl::PublishQueue(std::vector<QueuedPrompt> prompts) {
   Publish(QueuedPromptsChanged{.prompts = std::move(prompts)});
+}
+
+void SessionCoordinator::Impl::ClearUserQueuedPrompts() {
+  if (broker.State().queued_prompts.empty()) {
+    return;
+  }
+  std::vector<QueuedPrompt> remaining;
+  for (const auto& qp : broker.State().queued_prompts) {
+    if (qp.synthetic) {
+      remaining.push_back(qp);
+    }
+  }
+  if (remaining.size() != broker.State().queued_prompts.size()) {
+    PublishQueue(std::move(remaining));
+  }
 }
 
 Result<void> SessionCoordinator::Impl::EnqueuePrompt(
@@ -1383,6 +1420,26 @@ Result<void> SessionCoordinator::Impl::EnsureFullHistoryLoaded() {
   return Ok();
 }
 
+Result<bool> SessionCoordinator::Impl::HasTurnOnActiveBranch(
+    std::string_view turn_id) {
+  if (turn_id.empty()) {
+    return false;
+  }
+  if (ActiveBranchHasTurn(broker.State(), turn_id)) {
+    return true;
+  }
+  if (!history.has_deferred_prefix()) {
+    return false;
+  }
+  const auto weak = lifetime.Weak();
+  const std::string target{turn_id};
+  PIKE_TRY(EnsureFullHistoryLoaded());
+  if (!weak.Alive()) {
+    return false;
+  }
+  return ActiveBranchHasTurn(broker.State(), target);
+}
+
 Result<void> SessionCoordinator::Impl::SubmitNewSession(
     const NewSession& command) {
   const auto weak = lifetime.Weak();
@@ -1593,13 +1650,35 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
       (HasActiveWork() || !broker.State().queued_prompts.empty())) {
     return Fail(ErrorCode::kBusy, "Prompt already in progress");
   }
-  if (broker.State().status == SessionStatus::kRunning) {
+  if (HasActiveWork()) {
     return EnqueuePrompt(command);
   }
+  const auto weak = lifetime.Weak();
   const std::string expanded = ExpandUserPrompt(command.prompt);
+  const std::string turn_id = detail::GenerateSessionId();
   last_run_error.reset();
-  Publish(PromptAdmitted{.prompt = expanded});
-  StartPromptRun(expanded, command.images);
+  Publish(PromptAdmitted{.prompt = expanded, .turn_id = turn_id});
+  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+    return Ok();
+  }
+  StartPromptRun(turn_id, expanded, command.images);
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitResumeRun(
+    const ResumeRun& /*command*/) {
+  if (!coord_detail::HasResumableContext(history)) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot resume run: active branch has no conversation context");
+  }
+  const auto weak = lifetime.Weak();
+  const std::string turn_id = detail::GenerateSessionId();
+  last_run_error.reset();
+  Publish(PromptAdmitted{.prompt = {}, .synthetic = false, .turn_id = turn_id});
+  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+    return Ok();
+  }
+  StartResumeRun(turn_id);
   return Ok();
 }
 
@@ -2103,8 +2182,15 @@ bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
          active_mcp.Active();
 }
 
-Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
+Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
+    const InterruptRun& command) {
   const auto weak = lifetime.Weak();
+  if (command.clear_user_queue) {
+    ClearUserQueuedPrompts();
+    if (!weak.Alive()) {
+      return Ok();
+    }
+  }
   active_user_bash.Cancel();
   if (!weak.Alive()) {
     return Ok();
@@ -2461,7 +2547,8 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
   return std::visit(
       pike::Overloaded{
           [&](const SubmitPrompt& c) { return SubmitPromptRun(c); },
-          [&](const InterruptRun&) { return SubmitInterruptRun(); },
+          [&](const InterruptRun& c) { return SubmitInterruptRun(c); },
+          [&](const ResumeRun& c) { return SubmitResumeRun(c); },
           [&](const SwitchBranch& c) { return SubmitSwitchBranch(c); },
           [&](const RunUserBash& c) { return SubmitUserBash(c); },
           [&](const AbortUserBash&) -> Result<void> {
@@ -2514,17 +2601,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
             return Ok();
           },
           [&](const ClearQueuedPrompts&) -> Result<void> {
-            if (!broker.State().queued_prompts.empty()) {
-              std::vector<QueuedPrompt> remaining;
-              for (const auto& qp : broker.State().queued_prompts) {
-                if (qp.synthetic) {
-                  remaining.push_back(qp);
-                }
-              }
-              if (remaining.size() != broker.State().queued_prompts.size()) {
-                PublishQueue(std::move(remaining));
-              }
-            }
+            ClearUserQueuedPrompts();
             return Ok();
           },
           [&](const AppendBranchSummary& c) -> Result<void> {
@@ -2681,6 +2758,11 @@ SessionCoordinator::CycleThinkingLevel() {
 }
 Result<void> SessionCoordinator::EnsureFullHistoryLoaded() {
   return impl_->EnsureFullHistoryLoaded();
+}
+
+Result<bool> SessionCoordinator::HasTurnOnActiveBranch(
+    std::string_view turn_id) {
+  return impl_->HasTurnOnActiveBranch(turn_id);
 }
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {
