@@ -475,6 +475,153 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     CHECK(ListResourceCommands(base).size() == 1);
   }
 
+  SUBCASE(
+      "dual-scope turn telemetry separates latest-call context occupancy from "
+      "summed per-turn_id billed usage") {
+    const ModelInfo ant_model{
+        .id = "claude-sonnet-4-5",
+        .provider = "anthropic",
+        .context_window = 200000,
+        .pricing = ModelPricing{.input_per_million = 3.0,
+                                .output_per_million = 15.0,
+                                .cache_read_per_million = 0.3,
+                                .cache_write_per_million = 3.75,
+                                .cache_write_1h_per_million = 6.0}};
+    ReadModelBase base{.lineage = {"a0", "c1", "a1", "a2", "a3"},
+                       .records = {
+                           {.id = "a0",
+                            .record = SharedRec(AssistantTurnRecord{
+                                .model = "claude-sonnet-4-5",
+                                .usage = TokenUsage{.input = 500,
+                                                    .output = 50,
+                                                    .cache_write = 1000,
+                                                    .cache_write_1h = 1000,
+                                                    .total_tokens = 1550},
+                                .stop_reason = "tool_calls",
+                                .timestamp_ms = 1'700'000'000'000LL}),
+                            .timestamp = "2023-11-14T22:13:20.000Z",
+                            .turn_id = "turn-1"},
+                           {.id = "c1",
+                            .parent_id = "a0",
+                            .record = SharedRec(CompactionBoundaryRecord{
+                                .summary = "compacted",
+                                .usage = TokenUsage{.input = 3000,
+                                                    .output = 200,
+                                                    .total_tokens = 3200},
+                                .provider = "anthropic",
+                                .model = "claude-sonnet-4-5"}),
+                            .timestamp = "2023-11-14T22:13:25.000Z",
+                            .turn_id = "turn-1"},
+                           {.id = "a1",
+                            .parent_id = "c1",
+                            .record = SharedRec(AssistantTurnRecord{
+                                .model = "claude-sonnet-4-5",
+                                .usage = TokenUsage{.input = 400,
+                                                    .output = 80,
+                                                    .cache_read = 600,
+                                                    .cache_write = 100,
+                                                    .total_tokens = 1180},
+                                .stop_reason = "stop",
+                                .timestamp_ms = 1'700'000'010'000LL}),
+                            .timestamp = "2023-11-14T22:13:30.000Z",
+                            .turn_id = "turn-1"},
+                           {.id = "a2",
+                            .parent_id = "a1",
+                            .record = SharedRec(AssistantTurnRecord{
+                                .model = "claude-sonnet-4-5",
+                                .usage = TokenUsage{.input = 500,
+                                                    .output = 10,
+                                                    .total_tokens = 510},
+                                .stop_reason = "aborted",
+                                .timestamp_ms = 1'700'000'020'000LL}),
+                            .timestamp = "2023-11-14T22:13:40.000Z",
+                            .turn_id = "turn-1"},
+                           {.id = "a3",
+                            .parent_id = "a2",
+                            .record = SharedRec(AssistantTurnRecord{
+                                .model = "claude-sonnet-4-5",
+                                .usage = TokenUsage{.input = 200,
+                                                    .output = 40,
+                                                    .total_tokens = 240},
+                                .stop_reason = "stop",
+                                .timestamp_ms = 1'700'000'030'000LL}),
+                            .timestamp = "2023-11-14T22:13:50.000Z",
+                            .turn_id = "turn-2"},
+                       }};
+
+    const TurnTelemetry t1 =
+        ComputeTurnTelemetry(base, "turn-1",
+                             {.active_model = ant_model,
+                              .protocol = ProviderProtocol::kAnthropicMessages,
+                              .cache_retention = CacheRetention::kShort,
+                              .reserve_tokens = 16384,
+                              .auto_compaction_enabled = true});
+    CHECK(t1.turn_id == "turn-1");
+    // Context occupancy for turn-1 uses latest non-error/non-aborted call (a1).
+    REQUIRE(t1.context_occupancy.has_value());
+    CHECK(t1.context_occupancy->used_tokens == 1180);
+    CHECK(t1.context_occupancy->max_tokens ==
+          std::optional<std::int64_t>{200000});
+    CHECK(t1.context_occupancy->auto_compact_threshold ==
+          std::optional<std::int64_t>{183616});
+    CHECK(t1.context_occupancy->cache_read_tokens == 600);
+    CHECK(t1.context_occupancy->cache_write_tokens == 100);
+    CHECK(t1.context_occupancy->prompt_cache_ttl_ms ==
+          std::optional<std::int64_t>{300'000});
+    CHECK(t1.context_occupancy->prompt_cache_expires_at ==
+          std::optional<std::string>{"2023-11-14T22:18:30.000Z"});
+
+    // Billed usage for turn-1 sums a0 + c1 + a1 + a2 (NOT a3 which is turn-2).
+    CHECK(t1.billed_usage.turn_id == "turn-1");
+    CHECK(t1.billed_usage.input_tokens == 500 + 3000 + 400 + 500);
+    CHECK(t1.billed_usage.output_tokens == 50 + 200 + 80 + 10);
+    CHECK(t1.billed_usage.cache_read_tokens == 600);
+    CHECK(t1.billed_usage.cache_write_tokens == 1100);
+    CHECK(t1.billed_usage.cache_write_1h_tokens ==
+          std::optional<std::int64_t>{1000});
+    CHECK(t1.billed_usage.total_tokens == 1550 + 3200 + 1180 + 510);
+    CHECK(t1.billed_usage.has_known_cost);
+
+    // Zero cache reads/writes (turn-2 / a3) omits prompt_cache_ttl_ms &
+    // prompt_cache_expires_at, and disabling auto_compaction omits
+    // auto_compact_threshold.
+    const TurnTelemetry t2 =
+        ComputeTurnTelemetry(base, "turn-2",
+                             {.active_model = ant_model,
+                              .protocol = ProviderProtocol::kAnthropicMessages,
+                              .cache_retention = CacheRetention::kLong,
+                              .reserve_tokens = 16384,
+                              .auto_compaction_enabled = false});
+    REQUIRE(t2.context_occupancy.has_value());
+    CHECK(t2.context_occupancy->used_tokens == 240);
+    CHECK(t2.context_occupancy->max_tokens ==
+          std::optional<std::int64_t>{200000});
+    CHECK_FALSE(t2.context_occupancy->auto_compact_threshold.has_value());
+    CHECK_FALSE(t2.context_occupancy->prompt_cache_ttl_ms.has_value());
+    CHECK_FALSE(t2.context_occupancy->prompt_cache_expires_at.has_value());
+
+    // Active-branch ComputeContextOccupancy sees a3 (latest post-compaction).
+    const auto branch_occ = ComputeContextOccupancy(
+        base, {.active_model = ant_model,
+               .protocol = ProviderProtocol::kAnthropicMessages,
+               .cache_retention = CacheRetention::kShort,
+               .reserve_tokens = 16384,
+               .auto_compaction_enabled = true});
+    REQUIRE(branch_occ.has_value());
+    CHECK(branch_occ->used_tokens == 240);
+    CHECK(branch_occ->auto_compact_threshold ==
+          std::optional<std::int64_t>{183616});
+
+    // TurnTelemetryUpdated patch algebra preserves exact equality.
+    ReadModelBase patched = ApplyReadModelPatch(
+        ReadModelBase{},
+        ReadModelPatch{
+            1, TurnTelemetryUpdated{.context_occupancy = t1.context_occupancy,
+                                    .turn_telemetry = t1}});
+    CHECK(patched.context_occupancy == t1.context_occupancy);
+    CHECK(patched.turn_telemetry == t1);
+  }
+
   SUBCASE("turn_id, prompt_dropped projection, and ActiveBranchHasTurn") {
     ReadModelBase base;
     const std::vector<ReadModelPatch> ps{

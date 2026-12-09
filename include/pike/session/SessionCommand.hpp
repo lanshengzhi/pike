@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
@@ -173,6 +174,19 @@ struct SetThinkingLevel {
   pike::ai::ThinkingLevel level{pike::ai::ThinkingLevel::kOff};
 };
 
+// Hot-switches prompt-cache retention (`short` | `long` | `none`) and/or
+// session-level cache routing scope (`prefix` | `session` | `off`) without
+// restarting the session or mutating Session Genesis. Applied immediately on
+// the next inference call (including mid-run tool loops and retries).
+struct SetCachePolicy {
+  static constexpr std::string_view kKind = "set_cache_policy";
+  std::optional<pike::ai::CacheRetention> cache_retention{};
+  std::optional<pike::ai::PromptCacheScope> prompt_cache_scope{};
+  // When true (and `prompt_cache_scope` is nullopt), clears any session-level
+  // scope override so the session inherits the provider route / config default.
+  bool clear_prompt_cache_scope{false};
+};
+
 struct SetAutoCompaction {
   static constexpr std::string_view kKind = "set_auto_compaction";
   bool enabled{true};
@@ -205,12 +219,12 @@ struct CloseSession {
 using SessionCommand =
     std::variant<SubmitPrompt, InterruptRun, ResumeRun, SwitchBranch,
                  RunUserBash, AbortUserBash, StopBackgroundJob, SwitchModel,
-                 SetThinkingLevel, CompactSession, SetAutoCompaction,
-                 SetQueueMode, SetAutoRetry, AbortRetry, AppendBranchSummary,
-                 ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
-                 SetEntryLabel, ForkSession, CloneSession, ImportSession,
-                 ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
-                 UpdateUserSettings, CloseSession>;
+                 SetThinkingLevel, SetCachePolicy, CompactSession,
+                 SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
+                 AppendBranchSummary, ClearQueuedPrompts, NewSession,
+                 ResumeSession, SetSessionName, SetEntryLabel, ForkSession,
+                 CloneSession, ImportSession, ExportSession, SetProjectTrust,
+                 ReloadResources, ManageMcp, UpdateUserSettings, CloseSession>;
 
 inline constexpr auto kSessionCommandKinds =
     variant_detail::MakeVariantKinds<SessionCommand>(

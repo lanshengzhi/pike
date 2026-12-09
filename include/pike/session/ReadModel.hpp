@@ -1,6 +1,8 @@
 #pragma once
 
+#include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ProviderTypes.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/config/ContextFiles.hpp"
 #include "pike/config/Diagnostics.hpp"
@@ -125,6 +127,57 @@ struct ReadRecoveryState {
 // Maximum retained bytes of each live tool output preview.
 inline constexpr std::size_t kToolTailBytes = 4096;
 
+// Latest-call context occupancy snapshot derived from the most recent
+// non-error, non-aborted AssistantTurnRecord (active branch post-compaction or
+// a specific `turn_id`). Kept strictly separate from summed billed turn totals.
+struct ContextOccupancy {
+  std::int64_t used_tokens{0};
+  std::optional<std::int64_t> max_tokens{};
+  std::optional<std::int64_t> auto_compact_threshold{};
+  std::int64_t input_tokens{0};
+  std::int64_t output_tokens{0};
+  std::int64_t cache_read_tokens{0};
+  std::int64_t cache_write_tokens{0};
+  std::optional<std::int64_t> cache_write_1h_tokens{};
+  std::optional<std::int64_t> reasoning_tokens{};
+  // Populated whenever cache_read_tokens > 0 or cache_write_tokens > 0.
+  std::optional<std::int64_t> prompt_cache_ttl_ms{};
+  std::optional<std::string> prompt_cache_expires_at{};
+  std::string updated_at{};
+
+  bool operator==(const ContextOccupancy&) const = default;
+};
+
+// Summed billed token and cost totals across all AssistantTurnRecord,
+// UsageRecord, CompactionBoundaryRecord, and BranchSummaryRecord records
+// sharing one `turn_id`.
+struct TurnBilledUsage {
+  std::string turn_id{};
+  std::int64_t input_tokens{0};
+  std::int64_t output_tokens{0};
+  std::int64_t cache_read_tokens{0};
+  std::int64_t cache_write_tokens{0};
+  std::optional<std::int64_t> cache_write_1h_tokens{};
+  std::optional<std::int64_t> reasoning_tokens{};
+  std::int64_t total_tokens{0};
+  double total_cost_usd{0.0};
+  bool has_known_cost{false};
+  pike::ai::CostSource cost_source{pike::ai::CostSource::kUnknown};
+  std::optional<double> list_cost_usd{};
+
+  bool operator==(const TurnBilledUsage&) const = default;
+};
+
+// Dual-scope per-`turn_id` telemetry separating latest-call context occupancy
+// from summed per-`turn_id` billed usage totals.
+struct TurnTelemetry {
+  std::string turn_id{};
+  std::optional<ContextOccupancy> context_occupancy{};
+  TurnBilledUsage billed_usage{};
+
+  bool operator==(const TurnTelemetry&) const = default;
+};
+
 // Complete, self-sufficient projection of session state. A Base snapshot is
 // always enough for a newly attached observer; Patches then transform it into
 // every later Base.
@@ -140,6 +193,8 @@ struct ReadModelBase {
   std::string provider{};
   std::string model{};
   std::string thinking_level{"off"};
+  std::string cache_retention{"short"};
+  std::string prompt_cache_scope{"prefix"};
   std::string steering_mode{"one_at_a_time"};
   std::string follow_up_mode{"one_at_a_time"};
   bool auto_compaction_enabled{true};
@@ -193,6 +248,10 @@ struct ReadModelBase {
   // Connected/configured MCP server statuses projected for `/mcp`.
   std::vector<pike::tools::McpServerSnapshot> mcp_servers{};
   std::string last_mcp_status{};
+  // Latest-call context occupancy on the active branch (post-compaction).
+  std::optional<ContextOccupancy> context_occupancy{};
+  // Dual-scope telemetry for the active or most recent Prompt Run (`turn_id`).
+  std::optional<TurnTelemetry> turn_telemetry{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -397,6 +456,8 @@ struct SessionSettingsChanged {
   std::optional<std::string> provider{};
   std::optional<std::string> model{};
   std::optional<std::string> thinking_level{};
+  std::optional<std::string> cache_retention{};
+  std::optional<std::string> prompt_cache_scope{};
   std::optional<std::string> steering_mode{};
   std::optional<std::string> follow_up_mode{};
   std::optional<bool> auto_compaction_enabled{};
@@ -440,6 +501,8 @@ struct SessionReplaced {
   bool has_deferred_prefix{false};
   std::vector<ReadLabel> labels{};
   std::string forked_editor_text{};
+  std::optional<ContextOccupancy> context_occupancy{};
+  std::optional<TurnTelemetry> turn_telemetry{};
   bool operator==(const SessionReplaced&) const = default;
 };
 
@@ -472,6 +535,9 @@ struct ResourcesReloaded {
   ReadResources resources{};
   // Set when reload updates the initial thinking level on an empty session.
   std::optional<std::string> thinking_level{};
+  // Effective cache policy after reload.
+  std::optional<std::string> cache_retention{};
+  std::optional<std::string> prompt_cache_scope{};
   bool operator==(const ResourcesReloaded&) const = default;
 };
 
@@ -481,6 +547,16 @@ struct McpStateUpdated {
   std::vector<pike::tools::McpServerSnapshot> servers{};
   std::string status_message{};
   bool operator==(const McpStateUpdated&) const = default;
+};
+
+// Published whenever latest-call context occupancy or per-`turn_id` billed
+// usage changes (on usage record commit, compaction, branch switch, or
+// model/compaction-threshold change).
+struct TurnTelemetryUpdated {
+  static constexpr std::string_view kKind = "turn_telemetry_updated";
+  std::optional<ContextOccupancy> context_occupancy{};
+  std::optional<TurnTelemetry> turn_telemetry{};
+  bool operator==(const TurnTelemetryUpdated&) const = default;
 };
 
 struct SessionClosed {
@@ -497,7 +573,7 @@ using ReadModelPatchPayload = std::variant<
     RecoveryRetryCountdown, RecoveryRetryStarted, CompactionStarted,
     CompactionFinished, SessionSettingsChanged, RunFinished, SessionReplaced,
     SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
-    SessionClosed>;
+    TurnTelemetryUpdated, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(
@@ -586,6 +662,27 @@ struct SessionStats {
 [[nodiscard]] SessionStats ComputeSessionStats(
     const ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& active_model = std::nullopt);
+
+// Runtime metadata used to compute dual-scope context occupancy and per-turn
+// billed usage from a ReadModelBase snapshot.
+struct TurnTelemetryOptions {
+  std::optional<pike::ai::ModelInfo> active_model{};
+  std::optional<pike::ai::ProviderProtocol> protocol{};
+  std::optional<pike::ai::CacheRetention> cache_retention{};
+  std::size_t reserve_tokens{16384};
+  bool auto_compaction_enabled{true};
+};
+
+// Computes latest-call context occupancy from the active branch's most recent
+// post-compaction non-error, non-aborted AssistantTurnRecord.
+[[nodiscard]] std::optional<ContextOccupancy> ComputeContextOccupancy(
+    const ReadModelBase& base, const TurnTelemetryOptions& options = {});
+
+// Computes dual-scope telemetry (latest-call context occupancy + summed billed
+// usage totals) for a single `turn_id` across `base.records`.
+[[nodiscard]] TurnTelemetry ComputeTurnTelemetry(
+    const ReadModelBase& base, std::string_view turn_id,
+    const TurnTelemetryOptions& options = {});
 
 // Trimmed text of the last substantive assistant turn on the active branch.
 [[nodiscard]] std::optional<std::string> ExtractLastAssistantText(

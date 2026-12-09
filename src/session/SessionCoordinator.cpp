@@ -216,6 +216,99 @@ void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
                               : 0;
 }
 
+pike::ai::CacheRetention ResolveEffectiveCacheRetention(
+    const SessionCoordinator::Config& config,
+    const std::optional<pike::config::ResourceSnapshot>& resources) noexcept {
+  if (config.cache_retention.has_value()) {
+    return *config.cache_retention;
+  }
+  if (resources && resources->settings.merged.cache_retention) {
+    if (const auto parsed = pike::ai::ParseCacheRetention(
+            *resources->settings.merged.cache_retention)) {
+      return *parsed;
+    }
+  }
+  return pike::ai::CacheRetention::kShort;
+}
+
+pike::ai::PromptCacheScope ResolveEffectivePromptCacheScope(
+    const SessionCoordinator::Config& config,
+    const pike::ai::ModelRuntime& models,
+    const std::optional<pike::config::ResourceSnapshot>& resources) {
+  if (config.prompt_cache_scope.has_value()) {
+    return *config.prompt_cache_scope;
+  }
+  const pike::ai::PromptCacheScope catalog_scope =
+      models.Catalog().PromptCacheScopeFor(config.model, config.provider);
+  if (catalog_scope != pike::ai::PromptCacheScope::kPrefix) {
+    return catalog_scope;
+  }
+  if (resources && resources->settings.merged.prompt_cache_scope) {
+    std::string provider = config.provider;
+    if (const auto info = models.Catalog().ResolveModel(config.model);
+        info && !info->provider.empty()) {
+      provider = info->provider;
+    }
+    const auto it = resources->settings.merged.providers.find(provider);
+    const bool route_explicit =
+        it != resources->settings.merged.providers.end() &&
+        it->second.prompt_cache_scope.has_value();
+    if (!route_explicit) {
+      if (const auto parsed = pike::ai::ParsePromptCacheScope(
+              *resources->settings.merged.prompt_cache_scope)) {
+        return *parsed;
+      }
+    }
+  }
+  return catalog_scope;
+}
+
+std::optional<std::string> LatestActiveLineageTurnId(
+    const ReadModelBase& base) {
+  const auto lineage = ActiveLineageRecords(base);
+  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
+    const auto& tid = (*it)->turn_id;
+    if (tid && !tid->empty()) {
+      return tid;
+    }
+  }
+  return std::nullopt;
+}
+
+TurnTelemetryOptions ResolveTelemetryOptions(
+    const SessionCoordinator::Config& config,
+    const pike::ai::ModelRuntime& models,
+    const std::optional<pike::config::ResourceSnapshot>& resources,
+    std::optional<pike::ai::CacheRetention> retention_override) {
+  const auto info = models.Catalog().ResolveModel(config.model);
+  std::string provider = config.provider;
+  std::string model_id = config.model;
+  if (info) {
+    if (!info->provider.empty()) {
+      provider = info->provider;
+    }
+    if (!info->id.empty()) {
+      model_id = info->id;
+    }
+  }
+  std::optional<pike::ai::ProviderProtocol> protocol;
+  if (!provider.empty()) {
+    if (const auto st = models.Catalog().FindProvider(provider)) {
+      protocol = st->protocol;
+    }
+  }
+  const CompactionConfig eff_comp =
+      config.compaction.ResolvedForModel(provider, model_id);
+  return TurnTelemetryOptions{
+      .active_model = info,
+      .protocol = protocol,
+      .cache_retention = retention_override.value_or(
+          ResolveEffectiveCacheRetention(config, resources)),
+      .reserve_tokens = eff_comp.reserve_tokens,
+      .auto_compaction_enabled = eff_comp.enabled,
+  };
+}
+
 std::string EffectiveThinkingLevel(const SessionContextSettings& ctx,
                                    pike::ai::ThinkingLevel fallback) {
   return (!ctx.thinking_level.empty() && ctx.thinking_level != "off")
@@ -271,6 +364,10 @@ ReadModelBase BuildInitialReadModel(
   base.model = !ctx.model_id.empty() ? ctx.model_id : config.model;
   base.thinking_level =
       initial_thinking.value_or(EffectiveThinkingLevel(ctx, config.thinking));
+  base.cache_retention = std::string{pike::ai::CacheRetentionName(
+      ResolveEffectiveCacheRetention(config, current_resources))};
+  base.prompt_cache_scope = std::string{pike::ai::PromptCacheScopeName(
+      ResolveEffectivePromptCacheScope(config, models, current_resources))};
   base.steering_mode = QueueModeName(config.steering_mode);
   base.follow_up_mode = QueueModeName(config.follow_up_mode);
   base.auto_compaction_enabled = config.compaction.enabled;
@@ -290,6 +387,12 @@ ReadModelBase BuildInitialReadModel(
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
   base.active_background_jobs = pipeline.ActiveBackgroundJobs();
+  const TurnTelemetryOptions tel_opts =
+      ResolveTelemetryOptions(config, models, current_resources, std::nullopt);
+  base.context_occupancy = ComputeContextOccupancy(base, tel_opts);
+  if (const auto latest_tid = LatestActiveLineageTurnId(base)) {
+    base.turn_telemetry = ComputeTurnTelemetry(base, *latest_tid, tel_opts);
+  }
   return base;
 }
 
@@ -459,6 +562,7 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
         } else if constexpr (std::is_same_v<T, SubmitPrompt> ||
                              std::is_same_v<T, StopBackgroundJob> ||
                              std::is_same_v<T, SetThinkingLevel> ||
+                             std::is_same_v<T, SetCachePolicy> ||
                              std::is_same_v<T, SetQueueMode> ||
                              std::is_same_v<T, SetAutoCompaction> ||
                              std::is_same_v<T, SetAutoRetry> ||
@@ -962,6 +1066,7 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
   if (records.empty()) {
     return std::vector<std::string>{};
   }
+  const auto weak = lifetime.Weak();
   const std::size_t before = history.entries().size();
   const std::string before_file = broker.State().session_locator;
   PIKE_ASSIGN_OR_RETURN(std::vector<std::string> ids,
@@ -969,11 +1074,35 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
   if (const std::string after_file{history.session_locator()};
       after_file != before_file) {
     Publish(SessionSettingsChanged{.session_locator = after_file});
+    if (!weak.Alive()) {
+      return ids;
+    }
   }
+  bool touched_telemetry = false;
+  std::optional<std::string> telemetry_turn_id;
   for (std::size_t idx = before; idx < history.entries().size(); ++idx) {
     const HistoryEntry& e = history.entries()[idx];
     if (!e.record) {
       continue;
+    }
+    if (const auto* asst = std::get_if<AssistantTurnRecord>(e.record.get())) {
+      touched_telemetry = true;
+      if (asst->usage && asst->stop_reason != "aborted" &&
+          asst->stop_reason != "error" &&
+          detail::CalculateContextTokens(*asst->usage) > 0) {
+        last_assistant_cache_retention =
+            ActiveRunCacheRetention().value_or(EffectiveCacheRetention());
+      }
+      if (e.turn_id && !e.turn_id->empty()) {
+        telemetry_turn_id = e.turn_id;
+      }
+    } else if (std::holds_alternative<UsageRecord>(*e.record) ||
+               std::holds_alternative<CompactionBoundaryRecord>(*e.record) ||
+               std::holds_alternative<BranchSummaryRecord>(*e.record)) {
+      touched_telemetry = true;
+      if (e.turn_id && !e.turn_id->empty()) {
+        telemetry_turn_id = e.turn_id;
+      }
     }
     if (const auto* tool = std::get_if<ToolExecutionRecord>(e.record.get())) {
       Publish(ToolCompleted{.tool_call_id = tool->tool_call_id,
@@ -989,6 +1118,14 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
                              .timestamp = e.timestamp,
                              .turn_id = e.turn_id});
     }
+    if (!weak.Alive()) {
+      return ids;
+    }
+  }
+  if (touched_telemetry) {
+    PublishTurnTelemetryIfChanged(
+        telemetry_turn_id ? std::optional<std::string_view>{*telemetry_turn_id}
+                          : std::nullopt);
   }
   return ids;
 }
@@ -1092,8 +1229,17 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
       coord_detail::ProjectResources(snapshot, reload_generation);
   coord_detail::SyncUnknownContextWindowDiagnostic(projected, config);
   current_resources = std::move(snapshot);
-  Publish(ResourcesReloaded{.resources = std::move(projected),
-                            .thinking_level = std::move(updated_thinking)});
+  const auto weak = lifetime.Weak();
+  Publish(ResourcesReloaded{
+      .resources = std::move(projected),
+      .thinking_level = std::move(updated_thinking),
+      .cache_retention =
+          std::string{pike::ai::CacheRetentionName(EffectiveCacheRetention())},
+      .prompt_cache_scope = std::string{
+          pike::ai::PromptCacheScopeName(EffectivePromptCacheScope())}});
+  if (weak.Alive()) {
+    PublishTurnTelemetryIfChanged();
+  }
 }
 
 std::string SessionCoordinator::Impl::ExpandUserPrompt(std::string_view text) {
@@ -1122,6 +1268,39 @@ void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
   coord_detail::SyncUnknownContextWindowDiagnostic(updated, config);
   if (updated.diagnostics != broker.State().resources.diagnostics) {
     Publish(ResourcesReloaded{.resources = std::move(updated)});
+  }
+}
+
+TurnTelemetryOptions SessionCoordinator::Impl::BuildTurnTelemetryOptions(
+    std::optional<pike::ai::CacheRetention> retention_override) const {
+  return coord_detail::ResolveTelemetryOptions(
+      config, models, current_resources,
+      retention_override.has_value() ? retention_override
+                                     : last_assistant_cache_retention);
+}
+
+void SessionCoordinator::Impl::PublishTurnTelemetryIfChanged(
+    std::optional<std::string_view> preferred_turn_id) {
+  const ReadModelBase& state = broker.State();
+  const TurnTelemetryOptions opts = BuildTurnTelemetryOptions();
+  std::optional<ContextOccupancy> next_occ =
+      ComputeContextOccupancy(state, opts);
+  std::optional<TurnTelemetry> next_tel;
+  std::string target_turn_id;
+  if (preferred_turn_id.has_value()) {
+    target_turn_id.assign(*preferred_turn_id);
+  } else if (state.turn_telemetry && !state.turn_telemetry->turn_id.empty()) {
+    target_turn_id = state.turn_telemetry->turn_id;
+  } else if (const auto latest =
+                 coord_detail::LatestActiveLineageTurnId(state)) {
+    target_turn_id = *latest;
+  }
+  if (!target_turn_id.empty()) {
+    next_tel = ComputeTurnTelemetry(state, target_turn_id, opts);
+  }
+  if (next_occ != state.context_occupancy || next_tel != state.turn_telemetry) {
+    Publish(TurnTelemetryUpdated{.context_occupancy = std::move(next_occ),
+                                 .turn_telemetry = std::move(next_tel)});
   }
 }
 
@@ -1181,7 +1360,17 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   prompt_sections_by_record_id.clear();
   cached_suffix_cwd.clear();
   cached_system_suffix.clear();
+  last_assistant_cache_retention.reset();
   const SessionContextSettings ctx = history.ContextSettings();
+  auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
+  auto next_records = coord_detail::ProjectRecords(history);
+  ReadModelBase preview{.lineage = next_lineage, .records = next_records};
+  const TurnTelemetryOptions tel_opts = BuildTurnTelemetryOptions();
+  auto next_occ = ComputeContextOccupancy(preview, tel_opts);
+  std::optional<TurnTelemetry> next_tel;
+  if (const auto latest = coord_detail::LatestActiveLineageTurnId(preview)) {
+    next_tel = ComputeTurnTelemetry(preview, *latest, tel_opts);
+  }
   Publish(SessionReplaced{
       .reason = std::move(reason),
       .session_id = std::string{history.session_id()},
@@ -1199,12 +1388,14 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
           coord_detail::EffectiveThinkingLevel(ctx, config.thinking),
       .persisted = owned && owned->store && owned->store->is_persisted(),
       .active_cursor = std::string{history.active_cursor()},
-      .lineage = coord_detail::ProjectLineage(history.LineageIds()),
-      .records = coord_detail::ProjectRecords(history),
+      .lineage = std::move(next_lineage),
+      .records = std::move(next_records),
       .unsupported_record_count = history.unsupported_record_count(),
       .has_deferred_prefix = history.has_deferred_prefix(),
       .labels = coord_detail::ProjectLabels(history),
       .forked_editor_text = std::move(forked_editor_text),
+      .context_occupancy = std::move(next_occ),
+      .turn_telemetry = std::move(next_tel),
   });
   if (const std::string_view next_cwd = history.cwd();
       next_cwd != previous_cwd) {
@@ -1507,14 +1698,33 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   if (const auto& eff = selected ? selected : selected_info) {
     coord_detail::ApplyModelMetadataToConfig(config, *eff);
   }
+  const auto weak = lifetime.Weak();
+  const std::string eff_scope{
+      pike::ai::PromptCacheScopeName(EffectivePromptCacheScope())};
   if (!history.entries().empty()) {
     PIKE_TRY(CommitRecord(ModelChangeRecord{.provider = config.provider,
                                             .model_id = config.model}));
+    if (!weak.Alive()) {
+      return Ok();
+    }
+    if (eff_scope != broker.State().prompt_cache_scope) {
+      Publish(SessionSettingsChanged{.prompt_cache_scope = eff_scope});
+      if (!weak.Alive()) {
+        return Ok();
+      }
+    }
   } else {
     Publish(SessionSettingsChanged{.provider = config.provider,
-                                   .model = config.model});
+                                   .model = config.model,
+                                   .prompt_cache_scope = eff_scope});
+    if (!weak.Alive()) {
+      return Ok();
+    }
   }
   PublishUnknownContextDiagnosticIfChanged();
+  if (weak.Alive()) {
+    PublishTurnTelemetryIfChanged();
+  }
   return Ok();
 }
 
@@ -1550,22 +1760,30 @@ void SessionCoordinator::Impl::RefreshModelMetadata() {
   if (broker.State().status == SessionStatus::kClosed || config.model.empty()) {
     return;
   }
+  const auto weak = lifetime.Weak();
   if (const auto info = models.Catalog().ResolveModel(config.model)) {
     const std::string prev = config.provider;
     coord_detail::ApplyModelMetadataToConfig(config, *info);
     if (config.provider != prev) {
       Publish(SessionSettingsChanged{.provider = config.provider});
+      if (!weak.Alive()) {
+        return;
+      }
     }
   } else {
     config.compaction.context_window_tokens = 0;
   }
   PublishUnknownContextDiagnosticIfChanged();
+  if (weak.Alive()) {
+    PublishTurnTelemetryIfChanged();
+  }
 }
 
 void SessionCoordinator::Impl::ClearActiveModel() {
   if (broker.State().status == SessionStatus::kClosed) {
     return;
   }
+  const auto weak = lifetime.Weak();
   const bool changed = !config.model.empty() || !config.provider.empty() ||
                        !broker.State().model.empty() ||
                        !broker.State().provider.empty();
@@ -1575,8 +1793,14 @@ void SessionCoordinator::Impl::ClearActiveModel() {
   if (changed) {
     Publish(SessionSettingsChanged{.provider = std::string{},
                                    .model = std::string{}});
+    if (!weak.Alive()) {
+      return;
+    }
   }
   PublishUnknownContextDiagnosticIfChanged();
+  if (weak.Alive()) {
+    PublishTurnTelemetryIfChanged();
+  }
 }
 
 Result<std::optional<SessionCoordinator::ModelCycleResult>>
@@ -1644,6 +1868,28 @@ Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
   return Ok();
 }
 
+Result<void> SessionCoordinator::Impl::SubmitSetCachePolicy(
+    const SetCachePolicy& command) {
+  if (command.cache_retention.has_value()) {
+    config.cache_retention = command.cache_retention;
+  }
+  if (command.prompt_cache_scope.has_value()) {
+    config.prompt_cache_scope = command.prompt_cache_scope;
+  } else if (command.clear_prompt_cache_scope) {
+    config.prompt_cache_scope.reset();
+  }
+  const std::string eff_retention{
+      pike::ai::CacheRetentionName(EffectiveCacheRetention())};
+  const std::string eff_scope{
+      pike::ai::PromptCacheScopeName(EffectivePromptCacheScope())};
+  if (eff_retention != broker.State().cache_retention ||
+      eff_scope != broker.State().prompt_cache_scope) {
+    Publish(SessionSettingsChanged{.cache_retention = eff_retention,
+                                   .prompt_cache_scope = eff_scope});
+  }
+  return Ok();
+}
+
 CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
   std::string provider = config.provider;
   std::string model_id = config.model;
@@ -1658,9 +1904,16 @@ CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
   return config.compaction.ResolvedForModel(provider, model_id);
 }
 
+pike::ai::CacheRetention SessionCoordinator::Impl::EffectiveCacheRetention()
+    const noexcept {
+  return coord_detail::ResolveEffectiveCacheRetention(config,
+                                                      current_resources);
+}
+
 pike::ai::PromptCacheScope SessionCoordinator::Impl::EffectivePromptCacheScope()
     const {
-  return models.Catalog().PromptCacheScopeFor(config.model, config.provider);
+  return coord_detail::ResolveEffectivePromptCacheScope(config, models,
+                                                        current_resources);
 }
 
 namespace {
@@ -2006,6 +2259,15 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     if (!weak.Alive()) {
       return Ok();
     }
+    last_assistant_cache_retention.reset();
+    const auto branch_turn =
+        coord_detail::LatestActiveLineageTurnId(broker.State());
+    PublishTurnTelemetryIfChanged(
+        branch_turn ? std::optional<std::string_view>{*branch_turn}
+                    : std::optional<std::string_view>{""});
+    if (!weak.Alive()) {
+      return Ok();
+    }
     SyncActiveToolsFromHistory();
     if (!summary.empty()) {
       const bool from_model = usage.has_value();
@@ -2263,7 +2525,11 @@ Result<void> SessionCoordinator::Impl::SubmitUpdateUserSettings(
     }
     ev.auto_retry_enabled = config.auto_retry_enabled;
   }
+  const auto weak = lifetime.Weak();
   Publish(std::move(ev));
+  if (weak.Alive() && command.patch.auto_compaction_enabled) {
+    PublishTurnTelemetryIfChanged();
+  }
   return Ok();
 }
 
@@ -2294,12 +2560,20 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           },
           [&](const SwitchModel& c) { return SubmitSwitchModel(c); },
           [&](const SetThinkingLevel& c) { return SubmitSetThinkingLevel(c); },
+          [&](const SetCachePolicy& c) { return SubmitSetCachePolicy(c); },
           [&](const CompactSession& c) { return SubmitCompact(c); },
           [&](const SetAutoCompaction& c) -> Result<void> {
+            const auto weak = lifetime.Weak();
             config.compaction.enabled = c.enabled;
             Publish(
                 SessionSettingsChanged{.auto_compaction_enabled = c.enabled});
+            if (!weak.Alive()) {
+              return Ok();
+            }
             PublishUnknownContextDiagnosticIfChanged();
+            if (weak.Alive()) {
+              PublishTurnTelemetryIfChanged();
+            }
             return Ok();
           },
           [&](const SetQueueMode& c) -> Result<void> {
