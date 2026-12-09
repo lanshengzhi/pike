@@ -296,6 +296,10 @@ class SessionCoordinator {
   // memory (no-op when already complete).
   [[nodiscard]] Result<void> EnsureFullHistoryLoaded();
 
+  // Returns true when `turn_id` is present on at least one record along the
+  // active branch, hydrating any deferred pre-compaction prefix if needed.
+  [[nodiscard]] Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
+
   // Metadata for the active model resolved from `ModelRuntime::Catalog()`.
   // CompactionConfig::context_window_tokens stays synchronized automatically
   // on SwitchModel, CycleModel, and live `CatalogUpdated` hot-reloads.

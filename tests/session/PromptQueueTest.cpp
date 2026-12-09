@@ -328,3 +328,113 @@ TEST_CASE("PromptQueue: abort, error carry-over, backoff, resume, reentrant") {
     VerifyPatchesMatchSnapshot(*late, run.coordinator.Snapshot());
   }
 }
+
+TEST_CASE(
+    "PromptQueue: reject_if_busy, non-interrupting steer, compaction queue") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+
+  SUBCASE("reject_if_busy fails while steering spares running tool batch") {
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {ToolTurn(
+                       {BashCall("tc_slow",
+                                 "sleep 0.12; printf 'tool-finished-intact'")}),
+                   TextTurn("steered after tool")}},
+        "s-steer-tool",
+        {.model = "mock-model"}};
+    std::optional<ErrorCode> busy_err;
+    bool steered = false;
+    auto sub = OnFirstPatch<ToolStarted>(run.coordinator, [&] {
+      const auto rej = run.coordinator.Submit(
+          SubmitPrompt{.prompt = "blocked", .reject_if_busy = true});
+      if (!rej) busy_err = rej.error().code;
+      steered = run.coordinator
+                    .Submit(SubmitPrompt{.prompt = "steer after tool",
+                                         .delivery = PromptDelivery::kSteer})
+                    .has_value();
+    });
+    REQUIRE(PromptSync(loop, run.coordinator, "start tool").has_value());
+    sub.Reset();
+    CHECK(busy_err == std::optional<ErrorCode>{ErrorCode::kBusy});
+    CHECK(steered);
+    const auto* tr = FindToolRecord(run.coordinator.Snapshot(), "tc_slow");
+    REQUIRE(tr != nullptr);
+    CHECK(tr->success);
+    CHECK(tr->content.find("tool-finished-intact") != std::string::npos);
+    const auto reqs = run.models.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 2U);
+    CHECK(reqs[1].messages.back().content == "steer after tool");
+    const std::string t1 = run.coordinator.Snapshot().last_turn_id;
+    REQUIRE_FALSE(t1.empty());
+    const auto* steer_rec = FindRecord<UserPromptRecord>(
+        run.coordinator.Snapshot(),
+        [](const auto& u) { return u.text == "steer after tool"; });
+    REQUIRE(steer_rec != nullptr);
+    CHECK(steer_rec->turn_id == std::optional<std::string>{t1});
+  }
+
+  SUBCASE("steering during manual compaction queues until compaction ends") {
+    MockScript script{.turns = {TextTurn("t1 " + std::string(120, 'a')),
+                                TextTurn("t2 " + std::string(120, 'b')),
+                                TextTurn("handled after compaction")}};
+    bool compact_finished = false;
+    bool prompt_ran_during_compact = false;
+    script.hook = [&loop, &compact_finished, &prompt_ran_during_compact](
+                      const InferenceRequest&,
+                      MockStreamControl ctrl) -> MockCancelCallback {
+      if (ctrl.turn_index == 2U) {
+        const OpId tid =
+            loop.ScheduleTimerAfter(80ms, [ctrl, &compact_finished]() {
+              compact_finished = true;
+              ctrl.emit(TextDelta{"compacted summary"});
+              ctrl.emit(StreamFinished{FinishReason::kStop});
+              ctrl.finish(Ok());
+            });
+        return [&loop, tid]() { (void)loop.CancelTimer(tid); };
+      }
+      if (ctrl.turn_index == 3U && !compact_finished) {
+        prompt_ran_during_compact = true;
+      }
+      ctrl.replay_scripted();
+      return {};
+    };
+    SessionCoordinator::Config cfg{.model = "mock-model"};
+    cfg.compaction.keep_recent_tokens = 1;
+    SessionTestFixture::Run run{loop, pipe, std::move(script),
+                                "s-compact-steer", cfg};
+    REQUIRE(PromptSync(loop, run.coordinator, "p1 " + std::string(120, 'x'))
+                .has_value());
+    REQUIRE(PromptSync(loop, run.coordinator, "p2 " + std::string(120, 'y'))
+                .has_value());
+
+    int run_finished_count = 0;
+    auto rf_sub = OnPatch<RunFinished>(
+        run.coordinator, [&](const auto&) { ++run_finished_count; });
+
+    REQUIRE(run.coordinator.Submit(CompactSession{}).has_value());
+    REQUIRE(run.coordinator.HasActiveWork());
+    CHECK(run.coordinator.Snapshot().status == SessionStatus::kIdle);
+    CheckErr(run.coordinator.Submit(
+                 SubmitPrompt{.prompt = "blocked", .reject_if_busy = true}),
+             ErrorCode::kBusy);
+    REQUIRE(run.coordinator
+                .Submit(SubmitPrompt{.prompt = "steer during compact",
+                                     .delivery = PromptDelivery::kSteer})
+                .has_value());
+    REQUIRE(run.coordinator.Snapshot().queued_prompts.size() == 1U);
+    CHECK(run.coordinator.Snapshot().queued_prompts[0].text ==
+          "steer during compact");
+    CHECK(run.coordinator.Snapshot().status == SessionStatus::kIdle);
+
+    REQUIRE(PumpUntil(
+        loop,
+        [&] { return run_finished_count == 1 && run.coordinator.quiescent(); },
+        3s));
+    rf_sub.Reset();
+    CHECK_FALSE(prompt_ran_during_compact);
+    CHECK(LastAssistantText(run.coordinator.Snapshot()) ==
+          "handled after compaction");
+  }
+}
