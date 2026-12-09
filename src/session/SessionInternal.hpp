@@ -396,6 +396,7 @@ class ContextCompiler {
     std::string system_suffix{};
     pike::ai::CacheRetention cache_retention{pike::ai::CacheRetention::kShort};
     pike::ai::PromptCacheScope cache_scope{pike::ai::PromptCacheScope::kPrefix};
+    std::optional<pike::ai::PromptCacheScope> cache_scope_override{};
   };
 
   [[nodiscard]] pike::ai::InferenceRequest Compile(
@@ -548,6 +549,8 @@ struct SessionCoordinator::Impl {
        SessionCoordinator::Config cfg);
 
   [[nodiscard]] CompactionConfig EffectiveCompactionConfig() const;
+  [[nodiscard]] pike::ai::CacheRetention EffectiveCacheRetention()
+      const noexcept;
   [[nodiscard]] pike::ai::PromptCacheScope EffectivePromptCacheScope() const;
   [[nodiscard]] std::string EffectiveWorkspaceSystemSuffix();
   [[nodiscard]] bool IsInterruptRequested() const noexcept {
@@ -572,6 +575,8 @@ struct SessionCoordinator::Impl {
                            std::optional<pike::Error> error);
 
   // Implemented in src/session/PromptRun.cpp.
+  [[nodiscard]] std::optional<pike::ai::CacheRetention>
+  ActiveRunCacheRetention() const noexcept;
   void StartPromptRun(std::string_view user_prompt,
                       std::vector<pike::ai::ImageBlock> images = {});
   void StartSyntheticPromptRun(RuntimeContextDeltaRecord record);
@@ -590,6 +595,11 @@ struct SessionCoordinator::Impl {
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
   void PublishUnknownContextDiagnosticIfChanged();
+  [[nodiscard]] TurnTelemetryOptions BuildTurnTelemetryOptions(
+      std::optional<pike::ai::CacheRetention> retention_override =
+          std::nullopt) const;
+  void PublishTurnTelemetryIfChanged(
+      std::optional<std::string_view> preferred_turn_id = std::nullopt);
   void FinishReloadWithSnapshot(pike::config::ResourceSnapshot next);
   [[nodiscard]] std::string ExpandUserPrompt(std::string_view text);
   void PublishSessionReplaced(std::string reason,
@@ -622,6 +632,7 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
+  Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitUserBash(const RunUserBash& command);
   Result<void> SubmitStopBackgroundJob(const StopBackgroundJob& command);
@@ -670,6 +681,7 @@ struct SessionCoordinator::Impl {
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_bg_stop_ops{};
   std::string cached_suffix_cwd{};
   std::string cached_system_suffix{};
+  std::optional<pike::ai::CacheRetention> last_assistant_cache_retention{};
 };
 
 }  // namespace pike::session

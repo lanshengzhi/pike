@@ -77,6 +77,16 @@ class SessionChannel {
     // Explicit `--thinking <level>` override (takes precedence over
     // `:<thinking>` suffixes on `--model` or `--models`).
     std::optional<pike::ai::ThinkingLevel> thinking_level{};
+    // Optional session-level prompt-cache retention (`short` | `long` |
+    // `none`). When nullopt, inherits `config.json` or defaults to `short`.
+    std::optional<pike::ai::CacheRetention> cache_retention{};
+    // Optional session-level prompt-cache routing scope (`prefix` | `session`
+    // | `off`). When nullopt, inherits the active provider route / config.json.
+    std::optional<pike::ai::PromptCacheScope> prompt_cache_scope{};
+    // Optional tri-state session codemode selector (`off` | `on` | `only`).
+    // Takes precedence over `tools.codemode_mode` and config.json codemode
+    // settings.
+    std::optional<pike::tools::CodemodePolicy> codemode{};
     // When true (interactive TUI), Open() returns immediately without blocking
     // on MCP server initialization and projects MCP readiness/diagnostics into
     // the active session ReadModel once complete.

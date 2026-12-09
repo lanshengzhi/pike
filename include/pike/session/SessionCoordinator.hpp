@@ -246,6 +246,14 @@ class SessionCoordinator {
     // Optional worker pool used for pure-value background filesystem work
     // (`/reload` / `/trust` resource scanning).
     pike::OffloadPool* offload_pool{nullptr};
+    // Optional session-level prompt-cache retention override (`short` | `long`
+    // | `none`). When nullopt, inherits `config.json` `cache_retention` or
+    // defaults to `short`.
+    std::optional<pike::ai::CacheRetention> cache_retention{};
+    // Optional session-level prompt-cache routing scope override (`prefix` |
+    // `session` | `off`). When nullopt, inherits the active provider route /
+    // `config.json` default.
+    std::optional<pike::ai::PromptCacheScope> prompt_cache_scope{};
   };
 
   ~SessionCoordinator();

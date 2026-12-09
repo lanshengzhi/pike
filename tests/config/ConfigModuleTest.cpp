@@ -404,6 +404,30 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
         bad.merged.providers.at("bad_scope").prompt_cache_scope.has_value());
     CHECK(HasDiag(bad.diagnostics, Sev::kWarning, "prompt_cache_scope"));
 
+    // Top-level cache_retention & prompt_cache_scope parsing, merging, and
+    // validation.
+    wu(R"({"cache_retention":"LONG","prompt_cache_scope":"SESSION"})");
+    wp(R"({"cache_retention":"none","prompt_cache_scope":"off"})");
+    const auto cache_user = ld(false);
+    CHECK(cache_user.merged.cache_retention ==
+          std::optional<std::string>{"long"});
+    CHECK(cache_user.merged.prompt_cache_scope ==
+          std::optional<std::string>{"session"});
+    const auto cache_proj = ld(true);
+    CHECK(cache_proj.merged.cache_retention ==
+          std::optional<std::string>{"none"});
+    CHECK(cache_proj.merged.prompt_cache_scope ==
+          std::optional<std::string>{"off"});
+
+    wu(R"({"cache_retention":"forever","prompt_cache_scope":"global"})");
+    const auto bad_cache = ld(false);
+    CHECK_FALSE(bad_cache.merged.cache_retention.has_value());
+    CHECK_FALSE(bad_cache.merged.prompt_cache_scope.has_value());
+    CHECK(HasDiag(bad_cache.diagnostics, Sev::kWarning, "cache_retention"));
+    CHECK(HasDiag(bad_cache.diagnostics, Sev::kWarning, "prompt_cache_scope"));
+    std::error_code rm_ec;
+    (void)std::filesystem::remove(pcfg, rm_ec);
+
     REQUIRE(UpdateUserSettings(cdir, patch).has_value());
     UserSettingsPatch rm;
     rm.providers["local_gw"] = std::nullopt;

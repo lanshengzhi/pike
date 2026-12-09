@@ -1249,8 +1249,23 @@ class AnthropicDecoder final : public StreamDecoderBase {
     if (const auto v = FindInt64(u, "cache_read_input_tokens")) {
       usage_.cache_read = *v;
     }
-    if (const auto v = FindInt64(u, "cache_creation_input_tokens")) {
-      usage_.cache_write = *v;
+    const auto total_cw = FindInt64(u, "cache_creation_input_tokens");
+    if (total_cw) {
+      usage_.cache_write = std::max<std::int64_t>(0, *total_cw);
+    }
+    if (const auto cc = FindObj(u, "cache_creation")) {
+      const auto e5m = FindInt64(cc, "ephemeral_5m_input_tokens");
+      const auto e1h = FindInt64(cc, "ephemeral_1h_input_tokens");
+      if (e1h && *e1h > 0) {
+        usage_.cache_write_1h = e1h;
+      }
+      if (e5m || e1h) {
+        const std::int64_t sum = std::max<std::int64_t>(0, e5m.value_or(0)) +
+                                 std::max<std::int64_t>(0, e1h.value_or(0));
+        if (!total_cw || sum > usage_.cache_write) {
+          usage_.cache_write = sum;
+        }
+      }
     }
     if (auto cost = ParseUsageCost(u)) usage_.cost = std::move(cost);
   }
@@ -1857,10 +1872,11 @@ struct OpenAiResponsesTraits {
     if (!req.system.empty()) {
       w.Field("instructions", req.system);
     }
-    if (req.cache.retention != CacheRetention::kNone &&
-        cfg.allow_prompt_cache_key && !req.cache.routing_key.empty()) {
-      w.Field("prompt_cache_key",
-              std::string_view{req.cache.routing_key}.substr(0, 64));
+    if (req.cache.retention != CacheRetention::kNone) {
+      if (cfg.allow_prompt_cache_key && !req.cache.routing_key.empty()) {
+        w.Field("prompt_cache_key",
+                std::string_view{req.cache.routing_key}.substr(0, 64));
+      }
       if (req.cache.retention == CacheRetention::kLong) {
         w.Field("prompt_cache_retention", "24h");
       }

@@ -149,6 +149,146 @@ void AccumulateStatsUsage(
   }
 }
 
+void AccumulateBilledUsage(
+    const pike::ai::TokenUsage& u, TurnBilledUsage& billed,
+    std::string_view record_model,
+    const std::optional<pike::ai::ModelInfo>& active_model) noexcept {
+  billed.input_tokens += u.input;
+  billed.output_tokens += u.output;
+  billed.cache_read_tokens += u.cache_read;
+  billed.cache_write_tokens += u.cache_write;
+  if (u.cache_write_1h) {
+    billed.cache_write_1h_tokens =
+        billed.cache_write_1h_tokens.value_or(0) + *u.cache_write_1h;
+  }
+  if (u.reasoning) {
+    billed.reasoning_tokens =
+        billed.reasoning_tokens.value_or(0) + *u.reasoning;
+  }
+  const std::int64_t sum = u.input + u.output + u.cache_read + u.cache_write;
+  billed.total_tokens += sum > 0 ? sum : u.total_tokens;
+  if (u.cost) {
+    billed.total_cost_usd += u.cost->total;
+    billed.has_known_cost = true;
+    if (u.cost->Source() == pike::ai::CostSource::kEstimated ||
+        billed.cost_source == pike::ai::CostSource::kUnknown) {
+      billed.cost_source = u.cost->Source();
+    }
+    if (u.cost->list_total) {
+      if (!billed.list_cost_usd) {
+        billed.list_cost_usd = billed.total_cost_usd - u.cost->total;
+      }
+      *billed.list_cost_usd += *u.cost->list_total;
+    } else if (billed.list_cost_usd) {
+      *billed.list_cost_usd += u.cost->total;
+    }
+  } else if (active_model && active_model->pricing &&
+             (record_model.empty() || active_model->id.empty() ||
+              record_model == active_model->id)) {
+    const pike::ai::ModelPricing& p = *active_model->pricing;
+    const std::int64_t write_1h =
+        std::max<std::int64_t>(0, u.cache_write_1h.value_or(0));
+    const std::int64_t write_5m =
+        std::max<std::int64_t>(0, u.cache_write - write_1h);
+    const double rate_1h =
+        p.cache_write_1h_per_million.value_or(p.cache_write_per_million);
+    const double est =
+        (static_cast<double>(u.input) * p.input_per_million +
+         static_cast<double>(u.output) * p.output_per_million +
+         static_cast<double>(u.cache_read) * p.cache_read_per_million +
+         static_cast<double>(write_5m) * p.cache_write_per_million +
+         static_cast<double>(write_1h) * rate_1h) /
+        1'000'000.0;
+    billed.total_cost_usd += est;
+    if (billed.list_cost_usd) *billed.list_cost_usd += est;
+    billed.has_known_cost = true;
+    billed.cost_source = pike::ai::CostSource::kEstimated;
+  }
+}
+
+std::optional<std::int64_t> ResolvePromptCacheTtlMs(
+    const pike::ai::TokenUsage& u,
+    const TurnTelemetryOptions& options) noexcept {
+  if (u.cache_read <= 0 && u.cache_write <= 0) {
+    return std::nullopt;
+  }
+  constexpr std::int64_t kShortDefaultMs = 300'000;
+  constexpr std::int64_t kAnthropicLongMs = 3'600'000;
+  constexpr std::int64_t kOpenAiLongMs = 86'400'000;
+
+  const auto& meta =
+      options.active_model ? options.active_model->prompt_cache : std::nullopt;
+  if (u.cache_write_1h.value_or(0) > 0) {
+    if (meta && meta->long_ttl_seconds && *meta->long_ttl_seconds > 0) {
+      return *meta->long_ttl_seconds * 1000LL;
+    }
+    return kAnthropicLongMs;
+  }
+  const pike::ai::CacheRetention retention =
+      options.cache_retention.value_or(pike::ai::CacheRetention::kShort);
+  if (retention == pike::ai::CacheRetention::kLong) {
+    if (meta && meta->long_ttl_seconds && *meta->long_ttl_seconds > 0) {
+      return *meta->long_ttl_seconds * 1000LL;
+    }
+    if (options.protocol) {
+      switch (*options.protocol) {
+        case pike::ai::ProviderProtocol::kAnthropicMessages:
+          return kAnthropicLongMs;
+        case pike::ai::ProviderProtocol::kOpenAiResponses:
+          return kOpenAiLongMs;
+        case pike::ai::ProviderProtocol::kOpenAiChatCompletions:
+        case pike::ai::ProviderProtocol::kGeminiGenerateContent:
+          if (meta && meta->short_ttl_seconds && *meta->short_ttl_seconds > 0) {
+            return *meta->short_ttl_seconds * 1000LL;
+          }
+          return kShortDefaultMs;
+      }
+    }
+    return kAnthropicLongMs;
+  }
+  if (meta && meta->short_ttl_seconds && *meta->short_ttl_seconds > 0) {
+    return *meta->short_ttl_seconds * 1000LL;
+  }
+  return kShortDefaultMs;
+}
+
+ContextOccupancy BuildContextOccupancyFromRecord(
+    const ReadRecord& entry, const AssistantTurnRecord& asst,
+    const pike::ai::TokenUsage& u, const TurnTelemetryOptions& options) {
+  ContextOccupancy occ{
+      .used_tokens = detail::CalculateContextTokens(u),
+      .input_tokens = u.input,
+      .output_tokens = u.output,
+      .cache_read_tokens = u.cache_read,
+      .cache_write_tokens = u.cache_write,
+      .cache_write_1h_tokens = u.cache_write_1h,
+      .reasoning_tokens = u.reasoning,
+  };
+  if (options.active_model && options.active_model->context_window > 0) {
+    occ.max_tokens = options.active_model->context_window;
+    const auto reserve = static_cast<std::int64_t>(options.reserve_tokens);
+    if (options.auto_compaction_enabled && *occ.max_tokens > reserve) {
+      occ.auto_compact_threshold = *occ.max_tokens - reserve;
+    }
+  }
+  const std::optional<std::int64_t> parsed_ts =
+      !entry.timestamp.empty() ? detail::ParseIsoTimestampMs(entry.timestamp)
+                               : std::nullopt;
+  const std::int64_t ts_ms =
+      parsed_ts ? *parsed_ts : (asst.timestamp_ms > 0 ? asst.timestamp_ms : 0);
+  if (!entry.timestamp.empty()) {
+    occ.updated_at = entry.timestamp;
+  } else if (ts_ms > 0) {
+    occ.updated_at = detail::FormatIsoTimestampMs(ts_ms);
+  }
+  occ.prompt_cache_ttl_ms = ResolvePromptCacheTtlMs(u, options);
+  if (occ.prompt_cache_ttl_ms && ts_ms > 0) {
+    occ.prompt_cache_expires_at =
+        detail::FormatIsoTimestampMs(ts_ms + *occ.prompt_cache_ttl_ms);
+  }
+  return occ;
+}
+
 }  // namespace rm_detail
 
 // ---- RunOutcome -------------------------------------------------------------
@@ -330,6 +470,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             assign(next.provider, v.provider);
             assign(next.model, v.model);
             assign(next.thinking_level, v.thinking_level);
+            assign(next.cache_retention, v.cache_retention);
+            assign(next.prompt_cache_scope, v.prompt_cache_scope);
             assign(next.steering_mode, v.steering_mode);
             assign(next.follow_up_mode, v.follow_up_mode);
             assign(next.auto_compaction_enabled, v.auto_compaction_enabled);
@@ -385,6 +527,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.last_outcome = RunOutcome::kCompleted;
             clear_error();
             next.forked_editor_text = v.forked_editor_text;
+            next.context_occupancy = v.context_occupancy;
+            next.turn_telemetry = v.turn_telemetry;
           },
           [&](const SessionHistoryHydrated& v) {
             next.session_name = v.session_name;
@@ -410,10 +554,20 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             if (v.thinking_level) {
               next.thinking_level = *v.thinking_level;
             }
+            if (v.cache_retention) {
+              next.cache_retention = *v.cache_retention;
+            }
+            if (v.prompt_cache_scope) {
+              next.prompt_cache_scope = *v.prompt_cache_scope;
+            }
           },
           [&](const McpStateUpdated& v) {
             next.mcp_servers = v.servers;
             next.last_mcp_status = v.status_message;
+          },
+          [&](const TurnTelemetryUpdated& v) {
+            next.context_occupancy = v.context_occupancy;
+            next.turn_telemetry = v.turn_telemetry;
           },
           [&](const SessionClosed&) {
             next.status = SessionStatus::kClosed;
@@ -600,6 +754,93 @@ SessionStats ComputeSessionStats(
     }
   }
   return stats;
+}
+
+std::optional<ContextOccupancy> ComputeContextOccupancy(
+    const ReadModelBase& base, const TurnTelemetryOptions& options) {
+  const auto lineage = ActiveLineageRecords(base);
+  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
+    if (!(*it)->record) {
+      continue;
+    }
+    if (std::holds_alternative<CompactionBoundaryRecord>(*(*it)->record)) {
+      break;
+    }
+    const auto* asst = std::get_if<AssistantTurnRecord>((*it)->record.get());
+    if (!asst || !asst->usage || asst->stop_reason == "aborted" ||
+        asst->stop_reason == "error") {
+      continue;
+    }
+    if (detail::CalculateContextTokens(*asst->usage) <= 0) {
+      continue;
+    }
+    return rm_detail::BuildContextOccupancyFromRecord(**it, *asst, *asst->usage,
+                                                      options);
+  }
+  return std::nullopt;
+}
+
+TurnTelemetry ComputeTurnTelemetry(const ReadModelBase& base,
+                                   std::string_view turn_id,
+                                   const TurnTelemetryOptions& options) {
+  TurnTelemetry out{
+      .turn_id = std::string{turn_id},
+      .billed_usage = {.turn_id = std::string{turn_id}},
+  };
+  if (turn_id.empty()) {
+    return out;
+  }
+  const ReadRecord* latest_asst_entry = nullptr;
+  const AssistantTurnRecord* latest_asst = nullptr;
+  for (const ReadRecord& entry : base.records) {
+    if (!entry.record || !entry.turn_id || *entry.turn_id != turn_id) {
+      continue;
+    }
+    std::visit(
+        pike::Overloaded{
+            [&](const AssistantTurnRecord& rec) {
+              if (rec.usage) {
+                rm_detail::AccumulateBilledUsage(*rec.usage, out.billed_usage,
+                                                 rec.model,
+                                                 options.active_model);
+                if (rec.stop_reason != "aborted" &&
+                    rec.stop_reason != "error" &&
+                    detail::CalculateContextTokens(*rec.usage) > 0) {
+                  latest_asst_entry = &entry;
+                  latest_asst = &rec;
+                }
+              }
+            },
+            [&](const UsageRecord& rec) {
+              rm_detail::AccumulateBilledUsage(rec.usage, out.billed_usage,
+                                               rec.model, options.active_model);
+            },
+            [&](const CompactionBoundaryRecord& rec) {
+              latest_asst_entry = nullptr;
+              latest_asst = nullptr;
+              if (rec.usage) {
+                rm_detail::AccumulateBilledUsage(*rec.usage, out.billed_usage,
+                                                 rec.model,
+                                                 options.active_model);
+              }
+            },
+            [&](const BranchSummaryRecord& rec) {
+              if (rec.usage) {
+                rm_detail::AccumulateBilledUsage(*rec.usage, out.billed_usage,
+                                                 rec.model,
+                                                 options.active_model);
+              }
+            },
+            [](const auto&) {},
+        },
+        *entry.record);
+  }
+  if (latest_asst_entry != nullptr && latest_asst != nullptr &&
+      latest_asst->usage.has_value()) {
+    out.context_occupancy = rm_detail::BuildContextOccupancyFromRecord(
+        *latest_asst_entry, *latest_asst, *latest_asst->usage, options);
+  }
+  return out;
 }
 
 std::optional<std::string> ExtractLastAssistantText(const ReadModelBase& base) {
