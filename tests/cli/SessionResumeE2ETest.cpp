@@ -157,7 +157,7 @@ TEST_CASE("Session E2E: list, search, resume, export, import, delete, fork") {
     CHECK(cm[4].GetString("content") == "third prompt");
   }
 
-  SUBCASE("--fork links parentSession and leaves source untouched") {
+  SUBCASE("--fork links parent_session and leaves source untouched") {
     TempSessionDir temp;
     TempDir cap1, capf, edir, capp;
     REQUIRE(RunPike({"-p", "origin prompt"}, MockEnv(temp.path(), cap1.Path()))
@@ -192,7 +192,7 @@ TEST_CASE("Session E2E: list, search, resume, export, import, delete, fork") {
     std::string line;
     REQUIRE(static_cast<bool>(std::getline(file, line)));
     const auto hdr = ParseJson(line);
-    const auto psv = hdr.GetString("parentSession");
+    const auto psv = hdr.GetString("parent_session");
     REQUIRE(psv.has_value());
     const auto res =
         RunPike({"-p", "--session", std::string{*psv}, "resume origin"},

@@ -13,6 +13,7 @@
 #include "pike/support/ActiveTaskSlot.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/FileLock.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
@@ -37,7 +38,7 @@
 
 namespace pike::session {
 
-inline constexpr int kCurrentSessionVersion = 3;
+inline constexpr int kCurrentSessionVersion = 4;
 
 struct SessionHeader {
   int version{kCurrentSessionVersion};
@@ -54,6 +55,7 @@ struct StoredRecord {
   std::int64_t seq{0};
   std::string timestamp{};
   std::int64_t created_at_ms{0};
+  std::optional<std::string> turn_id{};
   ConversationRecord record{};
 };
 
@@ -66,7 +68,6 @@ struct DeferredLineRef {
 
 struct DeferredPrefixIndex {
   std::vector<DeferredLineRef> entries{};
-  std::size_t first_genesis_index{std::numeric_limits<std::size_t>::max()};
 };
 
 struct SessionContextSettings {
@@ -91,6 +92,7 @@ struct HistoryEntry {
   std::string id{};
   std::string parent_id{};
   std::string timestamp{};
+  std::optional<std::string> turn_id{};
   std::shared_ptr<const ConversationRecord> record{};
 };
 
@@ -117,7 +119,7 @@ void SortSummaries(std::vector<SessionSummary>& summaries);
 [[nodiscard]] std::string EncodeSessionHeaderLine(const SessionHeader& header);
 [[nodiscard]] std::string EncodeSessionEntryLine(
     std::string_view id, std::string_view parent_id, std::string_view timestamp,
-    const ConversationRecord& record);
+    const ConversationRecord& record, std::string_view turn_id = {});
 [[nodiscard]] Result<SessionHeader> ReadSessionHeaderOnly(
     std::string_view file_path);
 [[nodiscard]] Result<SessionSummary> ReadSessionSummaryFromJsonlFile(
@@ -209,17 +211,20 @@ class JsonlSessionStore {
       std::string_view record_id_override = {},
       std::string_view timestamp_iso = {},
       std::string_view workspace_override = {},
-      std::string_view file_path_override = {});
+      std::string_view file_path_override = {}, std::string_view turn_id = {});
   [[nodiscard]] Result<std::string> Append(
       std::string_view session_id, std::string_view parent_id,
       const ConversationRecord& record,
       std::string_view record_id_override = {},
-      std::string_view timestamp_iso = {});
+      std::string_view timestamp_iso = {}, std::string_view turn_id = {});
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
       std::string_view session_id, std::string_view initial_parent_id,
-      std::span<const ConversationRecord> records);
+      std::span<const ConversationRecord> records,
+      std::string_view turn_id = {});
   [[nodiscard]] std::optional<std::string> FindFileForSessionId(
       std::string_view session_id) const;
+  [[nodiscard]] Result<std::string> ResolveExistingFilePath(
+      std::string_view session_id_or_path) const;
   [[nodiscard]] Result<SessionSnapshot> LoadSession(
       std::string_view session_id_or_path, bool lazy_pre_compaction = false);
   [[nodiscard]] Result<std::vector<SessionSummary>> ListSessions(
@@ -229,7 +234,7 @@ class JsonlSessionStore {
       std::string_view explicit_new_id = {});
   [[nodiscard]] Result<std::string> CreateBranchedSession(
       const SessionHeader& source_header, std::string_view parent_session_path,
-      std::span<const std::pair<std::string, ConversationRecord>> entries,
+      std::span<const StoredRecord> entries,
       const std::unordered_map<std::string,
                                std::pair<std::string, std::string>>& labels,
       std::string_view explicit_new_id = {});
@@ -290,8 +295,14 @@ class ConversationHistory {
       JsonlSessionStore& store, std::string_view explicit_name = {},
       std::string_view session_id = {}, std::string_view parent_session = {},
       std::string_view cwd_override = {});
-  static Result<ConversationHistory> Load(JsonlSessionStore& store,
-                                          std::string_view session_id_or_path);
+  static Result<ConversationHistory> Load(
+      JsonlSessionStore& store, std::string_view session_id_or_path,
+      pike::AdvisoryFileLock* existing_lock = nullptr);
+
+  void ReleaseLock() noexcept { file_lock_.Release(); }
+  [[nodiscard]] pike::AdvisoryFileLock& FileLock() noexcept {
+    return file_lock_;
+  }
 
   [[nodiscard]] Status HydrateFullHistory();
   [[nodiscard]] bool has_deferred_prefix() const noexcept {
@@ -299,9 +310,11 @@ class ConversationHistory {
   }
 
   [[nodiscard]] Status EnsurePersistedFile();
-  [[nodiscard]] Result<std::string> Append(ConversationRecord record);
+  [[nodiscard]] Result<std::string> Append(ConversationRecord record,
+                                           std::string_view turn_id = {});
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
-      std::span<const ConversationRecord> records);
+      std::span<const ConversationRecord> records,
+      std::string_view turn_id = {});
   [[nodiscard]] Status MoveCursor(std::string_view record_id);
   void ResetCursor() noexcept;
   [[nodiscard]] Status Fork(std::string_view record_id);
@@ -372,6 +385,7 @@ class ConversationHistory {
   JsonlSessionStore* store_{nullptr};
   std::string pending_name_{};
   bool session_committed_{false};
+  pike::AdvisoryFileLock file_lock_{};
 };
 
 class ContextCompiler {
@@ -394,6 +408,7 @@ class ContextCompiler {
 };
 
 struct CompactionRequest {
+  std::string provider{};
   std::string model{};
   std::string system_prompt{};
   std::vector<pike::ai::ToolSchema> fallback_tools{};
@@ -451,6 +466,7 @@ class ContextCompaction {
 
 struct CompactionRunSpec {
   std::string reason{};
+  std::string provider{};
   std::string model{};
   std::string system_prompt{};
   std::vector<pike::ai::ToolSchema> fallback_tools{};
@@ -517,7 +533,8 @@ struct SessionCoordinator::Impl {
 
     Result<ConversationHistory> LoadHistory(
         std::string_view source,
-        std::unique_ptr<JsonlSessionStore>* previous_external_out = nullptr);
+        std::unique_ptr<JsonlSessionStore>* previous_external_out = nullptr,
+        pike::AdvisoryFileLock* existing_lock = nullptr);
     Result<ConversationHistory> OpenHistory(const SessionOpenSpec& spec,
                                             std::string_view session_dir_arg);
     Result<ConversationHistory> OpenExistingHistory(
@@ -538,9 +555,10 @@ struct SessionCoordinator::Impl {
   }
   void Publish(ReadModelPatchPayload payload);
   [[nodiscard]] Result<std::string> CommitRecord(
-      const ConversationRecord& record);
+      const ConversationRecord& record, std::string_view turn_id = {});
   [[nodiscard]] Result<std::vector<std::string>> CommitRecords(
-      std::span<const ConversationRecord> records);
+      std::span<const ConversationRecord> records,
+      std::string_view turn_id = {});
   [[nodiscard]] const std::vector<pike::config::SystemPromptSection>*
   FindPromptSections(std::string_view record_id) const noexcept;
   void RecordPromptSections(

@@ -43,10 +43,11 @@ struct ReadRecord {
   std::string parent_id{};
   std::shared_ptr<const ConversationRecord> record{};
   std::string timestamp{};
+  std::optional<std::string> turn_id{};
 
   [[nodiscard]] bool operator==(const ReadRecord& other) const {
     return id == other.id && parent_id == other.parent_id &&
-           timestamp == other.timestamp &&
+           timestamp == other.timestamp && turn_id == other.turn_id &&
            (record == other.record ||
             (record && other.record && *record == *other.record));
   }
@@ -245,6 +246,7 @@ struct RecordAppended {
   std::string parent_id{};
   ConversationRecord record{};
   std::string timestamp{};
+  std::optional<std::string> turn_id{};
   bool operator==(const RecordAppended&) const = default;
 };
 
@@ -283,6 +285,7 @@ struct ToolCompleted {
   std::string parent_id{};
   ConversationRecord record{};
   std::string timestamp{};
+  std::optional<std::string> turn_id{};
   bool operator==(const ToolCompleted&) const = default;
 };
 

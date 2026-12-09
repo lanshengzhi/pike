@@ -289,11 +289,6 @@ std::size_t CountActiveMessages(const pike::session::ReadModelBase& snap) {
   for (const auto* rec : pike::session::ActiveContextRecords(snap)) {
     if (!rec->record) continue;
     const auto& r = *rec->record;
-    if (const auto* boundary =
-            std::get_if<pike::session::CompactionBoundaryRecord>(&r)) {
-      count += boundary->system_checkpoint.has_value() ? 2U : 1U;
-      continue;
-    }
     if (std::holds_alternative<pike::session::SessionGenesisRecord>(r) ||
         std::holds_alternative<pike::session::RuntimeContextDeltaRecord>(r) ||
         std::holds_alternative<pike::session::UserPromptRecord>(r) ||
@@ -301,7 +296,8 @@ std::size_t CountActiveMessages(const pike::session::ReadModelBase& snap) {
         std::holds_alternative<pike::session::ToolExecutionRecord>(r) ||
         std::holds_alternative<pike::session::UserBashRecord>(r) ||
         std::holds_alternative<pike::session::CustomMessageRecord>(r) ||
-        std::holds_alternative<pike::session::BranchSummaryRecord>(r)) {
+        std::holds_alternative<pike::session::BranchSummaryRecord>(r) ||
+        std::holds_alternative<pike::session::CompactionBoundaryRecord>(r)) {
       ++count;
     }
   }
@@ -311,15 +307,7 @@ std::size_t CountActiveMessages(const pike::session::ReadModelBase& snap) {
 void WriteContextMessageJson(pike::json::Writer& writer,
                              const pike::session::ReadRecord& rec) {
   if (!rec.record) return;
-  if (const auto* boundary =
-          std::get_if<pike::session::CompactionBoundaryRecord>(
-              rec.record.get());
-      boundary && boundary->system_checkpoint.has_value()) {
-    const pike::session::ConversationRecord checkpoint{
-        *boundary->system_checkpoint};
-    (void)pike::session::WriteSessionMessageJson(writer, checkpoint, 0);
-  }
-  (void)pike::session::WriteSessionMessageJson(writer, *rec.record, 0);
+  (void)detail::WriteWireSessionMessageJson(writer, *rec.record, 0);
 }
 
 std::optional<pike::ai::ModelInfo> ResolveActiveModel(

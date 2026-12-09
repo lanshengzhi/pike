@@ -59,7 +59,8 @@ std::vector<ReadRecord> ProjectRecords(const ConversationHistory& history) {
     records.push_back({.id = e.id,
                        .parent_id = e.parent_id,
                        .record = e.record,
-                       .timestamp = e.timestamp});
+                       .timestamp = e.timestamp,
+                       .turn_id = e.turn_id});
   }
   return records;
 }
@@ -332,6 +333,7 @@ std::vector<StoredRecord> HistoryToStoredRecords(
         .timestamp = e.timestamp,
         .created_at_ms =
             detail::ParseIsoTimestampMs(e.timestamp).value_or(detail::NowMs()),
+        .turn_id = e.turn_id,
         .record = *e.record,
     });
   }
@@ -537,7 +539,8 @@ void SessionCoordinator::Impl::FinalizeUserBash(
 
 Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
     std::string_view session_id_or_path,
-    std::unique_ptr<JsonlSessionStore>* previous_external_out) {
+    std::unique_ptr<JsonlSessionStore>* previous_external_out,
+    pike::AdvisoryFileLock* existing_lock) {
   if (session_id_or_path.ends_with(".jsonl") ||
       session_id_or_path.find('/') != std::string_view::npos ||
       session_id_or_path.find('\\') != std::string_view::npos) {
@@ -550,8 +553,9 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
       PIKE_ASSIGN_OR_RETURN(JsonlSessionStore opened,
                             JsonlSessionStore::Open(parent_dir, store->cwd()));
       auto staged = std::make_unique<JsonlSessionStore>(std::move(opened));
-      PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
-                            ConversationHistory::Load(*staged, norm));
+      PIKE_ASSIGN_OR_RETURN(
+          ConversationHistory loaded,
+          ConversationHistory::Load(*staged, norm, existing_lock));
       if (previous_external_out != nullptr) {
         *previous_external_out = std::move(external_store);
       }
@@ -559,9 +563,9 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
       store = external_store.get();
       return loaded;
     }
-    return ConversationHistory::Load(*store, norm);
+    return ConversationHistory::Load(*store, norm, existing_lock);
   }
-  return ConversationHistory::Load(*store, session_id_or_path);
+  return ConversationHistory::Load(*store, session_id_or_path, existing_lock);
 }
 
 Result<ConversationHistory>
@@ -932,14 +936,14 @@ void SessionCoordinator::Impl::RecordPromptSections(
 }
 
 Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
-    std::span<const ConversationRecord> records) {
+    std::span<const ConversationRecord> records, std::string_view turn_id) {
   if (records.empty()) {
     return std::vector<std::string>{};
   }
   const std::size_t before = history.entries().size();
   const std::string before_file = broker.State().session_locator;
   PIKE_ASSIGN_OR_RETURN(std::vector<std::string> ids,
-                        history.AppendBatch(records));
+                        history.AppendBatch(records, turn_id));
   if (const std::string after_file{history.session_locator()};
       after_file != before_file) {
     Publish(SessionSettingsChanged{.session_locator = after_file});
@@ -954,21 +958,24 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
                             .record_id = e.id,
                             .parent_id = e.parent_id,
                             .record = *e.record,
-                            .timestamp = e.timestamp});
+                            .timestamp = e.timestamp,
+                            .turn_id = e.turn_id});
     } else {
       Publish(RecordAppended{.record_id = e.id,
                              .parent_id = e.parent_id,
                              .record = *e.record,
-                             .timestamp = e.timestamp});
+                             .timestamp = e.timestamp,
+                             .turn_id = e.turn_id});
     }
   }
   return ids;
 }
 
 Result<std::string> SessionCoordinator::Impl::CommitRecord(
-    const ConversationRecord& record) {
+    const ConversationRecord& record, std::string_view turn_id) {
   PIKE_ASSIGN_OR_RETURN(
-      auto ids, CommitRecords(std::span<const ConversationRecord>{&record, 1}));
+      auto ids,
+      CommitRecords(std::span<const ConversationRecord>{&record, 1}, turn_id));
   return ids.empty() ? std::string{} : std::move(ids.back());
 }
 
@@ -1228,8 +1235,14 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
           ErrorCode::kNotFound,
           "session '" + command.session_path_or_id + "' does not exist");
     }
+    pike::AdvisoryFileLock* same_lock =
+        (history.is_persisted() && !history.session_locator().empty() &&
+         detail::PathsEqual(resolved.path, history.session_locator()))
+            ? &history.FileLock()
+            : nullptr;
     PIKE_ASSIGN_OR_RETURN(
-        loaded, owned->LoadHistory(resolved.path, &previous_external));
+        loaded,
+        owned->LoadHistory(resolved.path, &previous_external, same_lock));
   }
   TerminateBackgroundJobsForLeave("resume_session", true);
   if (!weak.Alive()) {
@@ -1284,10 +1297,16 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
                                                       prev_loc, history.cwd()));
     owned->history = std::move(next);
   } else {
-    std::vector<std::pair<std::string, ConversationRecord>> branch_entries;
+    std::vector<StoredRecord> branch_entries;
     for (const HistoryEntry* e : history.BranchLineage(target_leaf_id)) {
       if (e->record) {
-        branch_entries.emplace_back(e->id, *e->record);
+        branch_entries.push_back({
+            .id = e->id,
+            .parent_id = e->parent_id,
+            .timestamp = e->timestamp,
+            .turn_id = e->turn_id,
+            .record = *e->record,
+        });
       }
     }
     PIKE_ASSIGN_OR_RETURN(std::string forked_ref,
@@ -1616,6 +1635,7 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
         return RunCompactionCommit(
             EffectiveCompactionConfig(), history, models.Inference(),
             {.reason = "manual",
+             .provider = config.provider,
              .model = config.model,
              .system_prompt = config.system_prompt,
              .fallback_tools = pipeline.ToolSchemas(),
@@ -1875,7 +1895,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   const std::string previous_leaf{history.active_cursor()};
 
   auto complete_switch =
-      [this, target_id = value.record_id, previous_leaf](
+      [this, weak, target_id = value.record_id, previous_leaf](
           std::string summary,
           std::optional<pike::ai::TokenUsage> usage) -> Result<void> {
     if (target_id.empty()) {
@@ -1883,17 +1903,33 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     } else {
       PIKE_TRY(history.Fork(target_id));
     }
+    if (!history.entries().empty()) {
+      PIKE_TRY(CommitRecord(BranchHeadRecord{
+          .target_id = target_id.empty()
+                           ? std::nullopt
+                           : std::optional<std::string>{target_id},
+      }));
+      if (!weak.Alive()) {
+        return Ok();
+      }
+    }
     Publish(BranchSwitched{
         .active_cursor = std::string{history.active_cursor()},
         .lineage = coord_detail::ProjectLineage(history.LineageIds()),
     });
+    if (!weak.Alive()) {
+      return Ok();
+    }
     SyncActiveToolsFromHistory();
     if (!summary.empty()) {
+      const bool from_model = usage.has_value();
       PIKE_TRY(CommitRecord(BranchSummaryRecord{
           .summary = std::move(summary),
           .source_branch_id = std::string{history.session_id()},
           .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
           .usage = std::move(usage),
+          .provider = from_model ? config.provider : std::string{},
+          .model = from_model ? config.model : std::string{},
       }));
     }
     return Ok();
@@ -2266,6 +2302,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
             const auto weak = lifetime.Weak();
             TerminateBackgroundJobsForLeave("session_closed", true);
             if (weak.Alive()) {
+              history.ReleaseLock();
               Publish(SessionClosed{});
             }
             return Ok();

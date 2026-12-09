@@ -1056,6 +1056,12 @@ void PopulateTreeNodeRecord(
             n.raw_copy_text = r.summary;
             n.display_text = preview(r.summary);
           },
+          [&](const pike::session::BranchHeadRecord& r) {
+            n.role_tag = "branch_head";
+            n.display_text = (r.target_id && !r.target_id->empty())
+                                 ? SanitizeUntrustedOneLine(*r.target_id)
+                                 : "(root)";
+          },
           [&](const pike::session::ModelChangeRecord& r) {
             n.role_tag = "model";
             n.display_text = SanitizeUntrustedOneLine(r.model_id);

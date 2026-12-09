@@ -949,13 +949,19 @@ TEST_CASE(
     const std::string big_session = cli.Root() + "/big-session.jsonl";
     const std::string big_payload(std::size_t{2} * 1024U * 1024U, 'X');
     const std::string jsonl =
-        R"({"type":"session","version":3,"id":"big-sid","timestamp":"2026-01-01T00:00:00.000Z","cwd":")" +
-        cli.Root() +
-        R"("}
-{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"big-question","timestamp":1}}
-{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":")" +
-        big_payload + R"("}],"timestamp":2}}
-)";
+        session::EncodeSessionHeaderJson("big-sid", "2026-01-01T00:00:00.000Z",
+                                         cli.Root()) +
+        "\n" +
+        session::EncodeSessionEntryJson(
+            "u1", "", "2026-01-01T00:00:01.000Z",
+            session::UserPromptRecord{.text = "big-question",
+                                      .timestamp_ms = 1}) +
+        "\n" +
+        session::EncodeSessionEntryJson(
+            "a1", "u1", "2026-01-01T00:00:02.000Z",
+            session::AssistantTurnRecord{.text = big_payload,
+                                         .timestamp_ms = 2}) +
+        "\n";
     WriteFile(big_session, jsonl);
 
     // Send `get_messages` WITHOUT a trailing newline and immediately close

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -79,6 +80,23 @@ void WriteWireSessionTreeJson(pike::json::Writer& w,
                               const pike::session::ReadModelBase& snap);
 void WriteWireCompactionResultJson(
     pike::json::Writer& w, const pike::session::CompactionFinished& fin);
+void WriteWireTokenUsageJson(pike::json::Writer& writer,
+                             const pike::ai::TokenUsage& usage,
+                             bool always_include_cost = false);
+void WriteWireContentBlocksJson(pike::json::Writer& writer,
+                                std::span<const pike::ai::ContentBlock> blocks,
+                                bool include_text_signature = true);
+void WriteWireToolCallBlockJson(pike::json::Writer& writer, std::string_view id,
+                                std::string_view name,
+                                std::string_view arguments_json,
+                                std::string_view thought_signature = {},
+                                std::string_view tool_namespace = {});
+[[nodiscard]] bool WriteWireSessionMessageJson(
+    pike::json::Writer& writer, const pike::session::ConversationRecord& record,
+    std::int64_t fallback_ts_ms = 0);
+[[nodiscard]] std::optional<std::string> EncodeWireSessionMessageJson(
+    const pike::session::ConversationRecord& record,
+    std::int64_t fallback_ts_ms = 0);
 [[nodiscard]] std::string_view FormatWireQueueMode(
     std::string_view internal_mode) noexcept;
 

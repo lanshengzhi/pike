@@ -223,7 +223,11 @@ void UpdateSummaryForRecord(SessionSummary& summary,
                             const StoredRecord& stored) {
   ++summary.record_count;
   summary.updated_ms = std::max(summary.updated_ms, stored.created_at_ms);
-  summary.active_record_id = stored.id;
+  if (const auto* bh = std::get_if<BranchHeadRecord>(&stored.record)) {
+    summary.active_record_id = bh->target_id.value_or("");
+  } else {
+    summary.active_record_id = stored.id;
+  }
   if (detail::IsCountedMessageRecord(stored.record)) {
     ++summary.message_count;
   }
@@ -265,8 +269,9 @@ std::string SerializeSnapshotBody(const SessionHeader& hdr,
     const std::string rec_ts =
         rec.timestamp.empty() ? detail::FormatIsoTimestampMs(rec.created_at_ms)
                               : rec.timestamp;
-    body += detail::EncodeSessionEntryLine(rec.id, rec.parent_id, rec_ts,
-                                           rec.record);
+    body += detail::EncodeSessionEntryLine(
+        rec.id, rec.parent_id, rec_ts, rec.record,
+        rec.turn_id ? std::string_view{*rec.turn_id} : std::string_view{});
     body.push_back('\n');
   }
   return body;
@@ -280,9 +285,6 @@ std::vector<StoredRecord> ActiveLineageRecords(const SessionSnapshot& src) {
   }
   std::vector<StoredRecord> lineage;
   std::string_view cur = src.summary.active_record_id;
-  if (cur.empty() && !src.records.empty()) {
-    cur = src.records.back().id;
-  }
   while (!cur.empty() && lineage.size() < src.records.size()) {
     const auto it = by_id.find(cur);
     if (it == by_id.end()) {
@@ -379,6 +381,7 @@ std::string ExtractSearchableText(const ConversationRecord& record) {
                    out = r.custom_type + "\n" + r.text;
                  },
                  [&](const BranchSummaryRecord& r) { out = r.summary; },
+                 [](const BranchHeadRecord&) {},
                  [&](const CompactionBoundaryRecord& r) { out = r.summary; },
                  [&](const SessionInfoRecord& r) { out = r.name.value_or(""); },
                  [](const SessionGenesisRecord&) {},
@@ -737,8 +740,9 @@ Status JsonlSessionStore::AppendStoredRecords(
   }
   std::string payload;
   for (const StoredRecord& rec : records) {
-    payload += detail::EncodeSessionEntryLine(rec.id, rec.parent_id,
-                                              rec.timestamp, rec.record);
+    payload += detail::EncodeSessionEntryLine(
+        rec.id, rec.parent_id, rec.timestamp, rec.record,
+        rec.turn_id ? std::string_view{*rec.turn_id} : std::string_view{});
     payload.push_back('\n');
   }
   return store_detail::AppendToExistingFile(*file_path, payload);
@@ -753,6 +757,21 @@ std::optional<std::string> JsonlSessionStore::FindFileForSessionId(
     std::string_view session_id) const {
   return persisted_ ? ResolvePersistedFilePath(session_id, false)
                     : std::nullopt;
+}
+
+Result<std::string> JsonlSessionStore::ResolveExistingFilePath(
+    std::string_view session_id_or_path) const {
+  if (session_id_or_path.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session id or path must not be empty");
+  }
+  const auto file_path = ResolvePersistedFilePath(session_id_or_path, true);
+  if (!file_path) {
+    return Fail(
+        ErrorCode::kNotFound,
+        "session '" + std::string{session_id_or_path} + "' does not exist");
+  }
+  return *file_path;
 }
 
 Result<std::string> JsonlSessionStore::EnsureSessionFile(
@@ -805,7 +824,8 @@ Result<std::string> JsonlSessionStore::CreateSessionWithRecord(
     std::string_view session_id, std::string_view explicit_name,
     const ConversationRecord& record, std::string_view parent_session,
     std::string_view record_id_override, std::string_view timestamp_iso,
-    std::string_view workspace_override, std::string_view file_path_override) {
+    std::string_view workspace_override, std::string_view file_path_override,
+    std::string_view turn_id) {
   if (session_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
@@ -832,10 +852,13 @@ Result<std::string> JsonlSessionStore::CreateSessionWithRecord(
   }
   const std::string rec_id =
       store_detail::AllocateUniqueEntryId(used_ids, record_id_override);
+  std::optional<std::string> opt_turn_id =
+      turn_id.empty() ? std::nullopt : std::optional<std::string>{turn_id};
   records.push_back({.id = rec_id,
                      .parent_id = info_id,
                      .timestamp = ts,
                      .created_at_ms = ts_ms,
+                     .turn_id = std::move(opt_turn_id),
                      .record = record});
   PIKE_TRY(
       CommitNewSnapshot(store_detail::BuildSessionSnapshot(
@@ -852,7 +875,7 @@ Result<std::string> JsonlSessionStore::CreateSessionWithRecord(
 Result<std::string> JsonlSessionStore::Append(
     std::string_view session_id, std::string_view parent_id,
     const ConversationRecord& record, std::string_view record_id_override,
-    std::string_view timestamp_iso) {
+    std::string_view timestamp_iso, std::string_view turn_id) {
   if (session_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
@@ -862,11 +885,14 @@ Result<std::string> JsonlSessionStore::Append(
                              : std::string{timestamp_iso};
   const std::string rec_id = store_detail::AllocateUniqueEntryId(
       UsedIdsFor(session_id), record_id_override);
+  std::optional<std::string> opt_turn_id =
+      turn_id.empty() ? std::nullopt : std::optional<std::string>{turn_id};
   const StoredRecord stored{
       .id = rec_id,
       .parent_id = std::string{parent_id},
       .timestamp = ts,
       .created_at_ms = detail::ParseIsoTimestampMs(ts).value_or(now_ms),
+      .turn_id = std::move(opt_turn_id),
       .record = record,
   };
   PIKE_TRY(AppendStoredRecords(session_id,
@@ -876,7 +902,7 @@ Result<std::string> JsonlSessionStore::Append(
 
 Result<std::vector<std::string>> JsonlSessionStore::AppendBatch(
     std::string_view session_id, std::string_view initial_parent_id,
-    std::span<const ConversationRecord> records) {
+    std::span<const ConversationRecord> records, std::string_view turn_id) {
   std::vector<std::string> ids;
   if (records.empty()) {
     return ids;
@@ -893,12 +919,21 @@ Result<std::vector<std::string>> JsonlSessionStore::AppendBatch(
   std::string parent{initial_parent_id};
   for (const ConversationRecord& rec : records) {
     std::string id = store_detail::AllocateUniqueEntryId(used_ids);
+    const bool apply_turn = !turn_id.empty() &&
+                            !std::holds_alternative<SessionInfoRecord>(rec) &&
+                            !std::holds_alternative<BranchHeadRecord>(rec);
     batch.push_back({.id = id,
                      .parent_id = parent,
                      .timestamp = ts,
                      .created_at_ms = now_ms,
+                     .turn_id = apply_turn ? std::optional<std::string>{turn_id}
+                                           : std::nullopt,
                      .record = rec});
-    parent = id;
+    if (const auto* bh = std::get_if<BranchHeadRecord>(&rec)) {
+      parent = bh->target_id.value_or("");
+    } else {
+      parent = id;
+    }
     ids.push_back(std::move(id));
   }
   PIKE_TRY(AppendStoredRecords(session_id, batch));
@@ -988,7 +1023,7 @@ Result<std::string> JsonlSessionStore::ForkSession(
 
 Result<std::string> JsonlSessionStore::CreateBranchedSession(
     const SessionHeader& source_header, std::string_view parent_session_path,
-    std::span<const std::pair<std::string, ConversationRecord>> entries,
+    std::span<const StoredRecord> entries,
     const std::unordered_map<std::string, std::pair<std::string, std::string>>&
         labels,
     std::string_view explicit_new_id) {
@@ -1002,32 +1037,39 @@ Result<std::string> JsonlSessionStore::CreateBranchedSession(
   std::unordered_map<std::string, std::string> replacement_by_label_id;
   std::vector<std::string> pending_label_ids;
   std::string parent_id;
-  for (const auto& [entry_id, rec] : entries) {
-    if (std::holds_alternative<LabelRecord>(rec)) {
-      pending_label_ids.push_back(entry_id);
+  for (const StoredRecord& src_rec : entries) {
+    if (std::holds_alternative<BranchHeadRecord>(src_rec.record)) {
+      continue;
+    }
+    if (std::holds_alternative<LabelRecord>(src_rec.record)) {
+      pending_label_ids.push_back(src_rec.id);
       continue;
     }
     for (const std::string& lbl_id : pending_label_ids) {
-      replacement_by_label_id.emplace(lbl_id, entry_id);
+      replacement_by_label_id.emplace(lbl_id, src_rec.id);
     }
     pending_label_ids.clear();
 
-    ConversationRecord adjusted = rec;
+    ConversationRecord adjusted = src_rec.record;
     if (auto* comp = std::get_if<CompactionBoundaryRecord>(&adjusted);
-        comp && comp->first_kept_record_id != entry_id) {
+        comp && comp->first_kept_record_id != src_rec.id) {
       if (const auto it =
               replacement_by_label_id.find(comp->first_kept_record_id);
           it != replacement_by_label_id.end()) {
         comp->first_kept_record_id = it->second;
       }
     }
-    path_ids.insert(entry_id);
-    out_records.push_back({.id = entry_id,
-                           .parent_id = parent_id,
-                           .timestamp = ts,
-                           .created_at_ms = now_ms,
-                           .record = std::move(adjusted)});
-    parent_id = entry_id;
+    path_ids.insert(src_rec.id);
+    const std::string eff_ts =
+        src_rec.timestamp.empty() ? ts : src_rec.timestamp;
+    out_records.push_back(
+        {.id = src_rec.id,
+         .parent_id = parent_id,
+         .timestamp = eff_ts,
+         .created_at_ms = detail::ParseIsoTimestampMs(eff_ts).value_or(now_ms),
+         .turn_id = src_rec.turn_id,
+         .record = std::move(adjusted)});
+    parent_id = src_rec.id;
   }
 
   std::vector<std::string> label_targets;
@@ -1065,22 +1107,40 @@ Result<std::string> JsonlSessionStore::CloneSession(
     std::span<const StoredRecord> all_records,
     std::string_view active_cursor_id) {
   const std::int64_t now_ms = detail::NowMs();
+  const std::string ts = detail::FormatIsoTimestampMs(now_ms);
   std::vector<StoredRecord> ordered(all_records.begin(), all_records.end());
-  if (!active_cursor_id.empty() && !ordered.empty() &&
-      ordered.back().id != active_cursor_id) {
-    if (const auto it = std::find_if(
-            ordered.begin(), ordered.end(),
-            [&](const StoredRecord& r) { return r.id == active_cursor_id; });
-        it != ordered.end()) {
-      StoredRecord active = std::move(*it);
-      ordered.erase(it);
-      ordered.push_back(std::move(active));
+  std::string effective_tail_cursor;
+  if (!ordered.empty()) {
+    if (const auto* bh =
+            std::get_if<BranchHeadRecord>(&ordered.back().record)) {
+      effective_tail_cursor = bh->target_id.value_or("");
+    } else {
+      effective_tail_cursor = ordered.back().id;
     }
+  }
+  if (effective_tail_cursor != active_cursor_id) {
+    std::unordered_set<std::string> used;
+    used.reserve(ordered.size() + 1U);
+    for (const StoredRecord& rec : ordered) {
+      used.insert(rec.id);
+    }
+    ordered.push_back({
+        .id = store_detail::AllocateUniqueEntryId(used),
+        .parent_id = std::string{active_cursor_id},
+        .timestamp = ts,
+        .created_at_ms = now_ms,
+        .record =
+            BranchHeadRecord{
+                .target_id = active_cursor_id.empty()
+                                 ? std::nullopt
+                                 : std::optional<std::string>{active_cursor_id},
+            },
+    });
   }
   return CommitNewSnapshot(store_detail::BuildSessionSnapshot(
       {.version = kCurrentSessionVersion,
        .id = detail::GenerateSessionId(),
-       .timestamp = detail::FormatIsoTimestampMs(now_ms),
+       .timestamp = ts,
        .cwd = source_header.cwd.empty() ? cwd_ : source_header.cwd,
        .parent_session = std::string{parent_session_path}},
       std::move(ordered), now_ms));
@@ -1112,9 +1172,14 @@ Status JsonlSessionStore::DeleteSession(std::string_view session_id_or_path) {
         ErrorCode::kInvalidArgument,
         "Refusing to delete '" + *file_path + "': not a valid session file");
   }
+  PIKE_ASSIGN_OR_RETURN(
+      pike::AdvisoryFileLock lock,
+      pike::AdvisoryFileLock::Acquire(
+          *file_path, {.exclusive = true, .label = "session file"}));
   std::error_code ec;
   const bool removed =
       std::filesystem::remove(std::filesystem::path{*file_path}, ec);
+  lock.Release();
   if (ec) {
     return Fail(ErrorCode::kIoError, "Failed to delete session file '" +
                                          *file_path + "': " + ec.message());
@@ -1138,11 +1203,17 @@ Status JsonlSessionStore::RenameSession(std::string_view session_id_or_path,
     return Fail(ErrorCode::kInvalidArgument,
                 "session name must not be empty or whitespace");
   }
+  std::optional<pike::AdvisoryFileLock> lock;
+  if (persisted_) {
+    PIKE_ASSIGN_OR_RETURN(std::string file_path,
+                          ResolveExistingFilePath(session_id_or_path));
+    PIKE_ASSIGN_OR_RETURN(
+        lock, pike::AdvisoryFileLock::Acquire(
+                  file_path, {.exclusive = true, .label = "session file"}));
+  }
   PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap, LoadSession(session_id_or_path));
-  const std::string parent_id =
-      snap.records.empty() ? std::string{} : snap.records.back().id;
-  PIKE_TRY(
-      Append(snap.header.id, parent_id, SessionInfoRecord{.name = sanitized}));
+  PIKE_TRY(Append(snap.header.id, snap.summary.active_record_id,
+                  SessionInfoRecord{.name = sanitized}));
   return Ok();
 }
 
@@ -1234,7 +1305,8 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
       labels_by_id_(std::move(other.labels_by_id_)),
       store_(std::exchange(other.store_, nullptr)),
       pending_name_(std::move(other.pending_name_)),
-      session_committed_(std::exchange(other.session_committed_, false)) {
+      session_committed_(std::exchange(other.session_committed_, false)),
+      file_lock_(std::move(other.file_lock_)) {
   other.session_id_.clear();
   other.session_locator_.clear();
   other.header_ = SessionHeader{};
@@ -1263,6 +1335,7 @@ ConversationHistory& ConversationHistory::operator=(
     std::swap(store_, tmp.store_);
     std::swap(pending_name_, tmp.pending_name_);
     std::swap(session_committed_, tmp.session_committed_);
+    std::swap(file_lock_, tmp.file_lock_);
   }
   return *this;
 }
@@ -1298,6 +1371,12 @@ Status ConversationHistory::EnsurePersistedFile() {
   session_committed_ = true;
   if (store_->is_persisted() && !path.empty()) {
     session_locator_ = std::move(path);
+    if (!file_lock_.Held()) {
+      PIKE_ASSIGN_OR_RETURN(
+          file_lock_,
+          pike::AdvisoryFileLock::Acquire(
+              session_locator_, {.exclusive = true, .label = "session file"}));
+    }
   }
   return Ok();
 }
@@ -1318,6 +1397,7 @@ void ConversationHistory::PopulateFromSnapshot(SessionSnapshot snapshot) {
     entries_.push_back({.id = std::move(stored.id),
                         .parent_id = std::move(stored.parent_id),
                         .timestamp = std::move(stored.timestamp),
+                        .turn_id = std::move(stored.turn_id),
                         .record = std::make_shared<const ConversationRecord>(
                             std::move(stored.record))});
     UpdateMetadataForEntry(entries_.back());
@@ -1325,16 +1405,34 @@ void ConversationHistory::PopulateFromSnapshot(SessionSnapshot snapshot) {
 }
 
 Result<ConversationHistory> ConversationHistory::Load(
-    JsonlSessionStore& store, std::string_view session_id_or_path) {
+    JsonlSessionStore& store, std::string_view session_id_or_path,
+    pike::AdvisoryFileLock* existing_lock) {
+  pike::AdvisoryFileLock acquired_lock;
+  const bool reuse_existing = existing_lock != nullptr && existing_lock->Held();
+  std::string load_target{session_id_or_path};
+  if (store.is_persisted()) {
+    PIKE_ASSIGN_OR_RETURN(load_target,
+                          store.ResolveExistingFilePath(session_id_or_path));
+    if (!reuse_existing) {
+      PIKE_ASSIGN_OR_RETURN(
+          acquired_lock,
+          pike::AdvisoryFileLock::Acquire(
+              load_target, {.exclusive = true, .label = "session file"}));
+    }
+  }
   PIKE_ASSIGN_OR_RETURN(
       SessionSnapshot snapshot,
-      store.LoadSession(session_id_or_path, /*lazy_pre_compaction=*/true));
+      store.LoadSession(load_target, /*lazy_pre_compaction=*/true));
   ConversationHistory history{snapshot.header.id};
   history.store_ = &store;
   history.session_locator_ =
       store.is_persisted() ? snapshot.summary.path : std::string{};
   history.session_committed_ = true;
   history.active_cursor_ = snapshot.summary.active_record_id;
+  if (store.is_persisted()) {
+    history.file_lock_ =
+        reuse_existing ? std::move(*existing_lock) : std::move(acquired_lock);
+  }
   history.PopulateFromSnapshot(std::move(snapshot));
   return history;
 }
@@ -1407,14 +1505,49 @@ void ConversationHistory::UpdateMetadataForEntry(const HistoryEntry& entry) {
   }
 }
 
-Result<std::string> ConversationHistory::Append(ConversationRecord record) {
+Result<std::string> ConversationHistory::Append(ConversationRecord record,
+                                                std::string_view turn_id) {
   const std::array<ConversationRecord, 1> single{std::move(record)};
-  PIKE_ASSIGN_OR_RETURN(std::vector<std::string> ids, AppendBatch(single));
+  PIKE_ASSIGN_OR_RETURN(std::vector<std::string> ids,
+                        AppendBatch(single, turn_id));
   return ids.empty() ? std::string{} : std::move(ids.back());
 }
 
+namespace {
+
+[[nodiscard]] std::string_view EffectiveTurnIdForRecord(
+    const ConversationRecord& rec, std::string_view turn_id) noexcept {
+  if (turn_id.empty() || std::holds_alternative<SessionInfoRecord>(rec) ||
+      std::holds_alternative<BranchHeadRecord>(rec)) {
+    return {};
+  }
+  return turn_id;
+}
+
+template <typename ContainsFn>
+std::vector<std::string> AllocateDetachedIds(std::size_t count,
+                                             const ContainsFn& exists) {
+  std::vector<std::string> ids;
+  ids.reserve(count);
+  for (std::size_t r = 0; r < count; ++r) {
+    std::string id;
+    for (int i = 0; i < 100; ++i) {
+      std::string cand = detail::GenerateShortHexId();
+      if (!exists(cand) &&
+          std::find(ids.begin(), ids.end(), cand) == ids.end()) {
+        id = std::move(cand);
+        break;
+      }
+    }
+    ids.push_back(id.empty() ? detail::GenerateSessionId() : std::move(id));
+  }
+  return ids;
+}
+
+}  // namespace
+
 Result<std::vector<std::string>> ConversationHistory::AppendBatch(
-    std::span<const ConversationRecord> records) {
+    std::span<const ConversationRecord> records, std::string_view turn_id) {
   if (records.empty()) {
     return std::vector<std::string>{};
   }
@@ -1433,52 +1566,50 @@ Result<std::vector<std::string>> ConversationHistory::AppendBatch(
 
   const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
   std::vector<std::string> ids;
-  ids.reserve(effective.size());
-
-  if (store_ != nullptr) {
+  if (store_ == nullptr) {
+    ids = AllocateDetachedIds(effective.size(), [this](std::string_view cand) {
+      return index_by_id_.contains(cand);
+    });
+  } else if (!session_committed_ && effective.size() == 1) {
+    if (std::holds_alternative<SessionInfoRecord>(effective.front())) {
+      pending_name_.clear();
+    }
+    PIKE_ASSIGN_OR_RETURN(
+        std::string single_id,
+        store_->CreateSessionWithRecord(
+            session_id_, {}, effective.front(), header_.parent_session, {}, ts,
+            header_.cwd, session_locator_,
+            EffectiveTurnIdForRecord(effective.front(), turn_id)));
+    session_committed_ = true;
+    if (store_->is_persisted()) {
+      if (auto p = store_->FindFileForSessionId(session_id_)) {
+        session_locator_ = std::move(*p);
+      }
+      if (!session_locator_.empty() && !file_lock_.Held()) {
+        PIKE_ASSIGN_OR_RETURN(
+            file_lock_, pike::AdvisoryFileLock::Acquire(
+                            session_locator_,
+                            {.exclusive = true, .label = "session file"}));
+      }
+    }
+    ids.push_back(std::move(single_id));
+  } else {
     if (!session_committed_) {
       if (std::holds_alternative<SessionInfoRecord>(effective.front())) {
         pending_name_.clear();
       }
-      if (effective.size() == 1) {
-        PIKE_ASSIGN_OR_RETURN(
-            std::string single_id,
-            store_->CreateSessionWithRecord(session_id_, {}, effective.front(),
-                                            header_.parent_session, {}, ts,
-                                            header_.cwd, session_locator_));
-        session_committed_ = true;
-        if (store_->is_persisted()) {
-          if (auto p = store_->FindFileForSessionId(session_id_)) {
-            session_locator_ = std::move(*p);
-          }
-        }
-        ids.push_back(std::move(single_id));
-      } else {
-        PIKE_TRY(EnsurePersistedFile());
-        PIKE_ASSIGN_OR_RETURN(
-            ids, store_->AppendBatch(session_id_, active_cursor_, effective));
-      }
-    } else if (effective.size() == 1) {
-      PIKE_ASSIGN_OR_RETURN(std::string single_id,
-                            store_->Append(session_id_, active_cursor_,
-                                           effective.front(), {}, ts));
+      PIKE_TRY(EnsurePersistedFile());
+    }
+    if (effective.size() == 1) {
+      PIKE_ASSIGN_OR_RETURN(
+          std::string single_id,
+          store_->Append(session_id_, active_cursor_, effective.front(), {}, ts,
+                         EffectiveTurnIdForRecord(effective.front(), turn_id)));
       ids.push_back(std::move(single_id));
     } else {
       PIKE_ASSIGN_OR_RETURN(
-          ids, store_->AppendBatch(session_id_, active_cursor_, effective));
-    }
-  } else {
-    for (std::size_t r = 0; r < effective.size(); ++r) {
-      std::string id;
-      for (int i = 0; i < 100; ++i) {
-        std::string cand = detail::GenerateShortHexId();
-        if (!index_by_id_.contains(cand) &&
-            std::find(ids.begin(), ids.end(), cand) == ids.end()) {
-          id = std::move(cand);
-          break;
-        }
-      }
-      ids.push_back(id.empty() ? detail::GenerateSessionId() : std::move(id));
+          ids,
+          store_->AppendBatch(session_id_, active_cursor_, effective, turn_id));
     }
   }
 
@@ -1486,14 +1617,22 @@ Result<std::vector<std::string>> ConversationHistory::AppendBatch(
   index_by_id_.reserve(index_by_id_.size() + effective.size());
   std::string parent = active_cursor_;
   for (std::size_t i = 0; i < effective.size(); ++i) {
+    const std::string_view eff_turn =
+        EffectiveTurnIdForRecord(effective[i], turn_id);
     index_by_id_.emplace(ids[i], entries_.size());
     entries_.push_back(
         {.id = ids[i],
          .parent_id = parent,
          .timestamp = ts,
+         .turn_id = eff_turn.empty() ? std::nullopt
+                                     : std::optional<std::string>{eff_turn},
          .record = std::make_shared<const ConversationRecord>(effective[i])});
     UpdateMetadataForEntry(entries_.back());
-    parent = ids[i];
+    if (const auto* bh = std::get_if<BranchHeadRecord>(&effective[i])) {
+      parent = bh->target_id.value_or("");
+    } else {
+      parent = ids[i];
+    }
   }
   active_cursor_ = std::move(parent);
 

@@ -135,56 +135,22 @@ struct ResolvedSessionPath {
     std::string_view input_path, std::string_view cwd = {},
     std::string_view session_dir = {});
 
-// Writes a TokenUsage JSON object (`input`, `output`, `cacheRead`,
-// `cacheWrite`, optional `cacheWrite1h`/`reasoning`, `totalTokens`, and
-// `cost`) into `writer`. `cost.source` is `provider`, `estimated`, or
-// `unknown`; the legacy `totalFromProvider` bit remains for compatibility.
-// When `always_include_cost` is true, emits a zeroed `cost` object with
-// `source: unknown` even when `usage.cost` is nullopt (matching `--mode json`
-// / RPC wire events).
-void WriteTokenUsageJson(pike::json::Writer& writer,
-                         const pike::ai::TokenUsage& usage,
-                         bool always_include_cost = false);
-
-// Writes a JSON array of ContentBlock (`text` / `image`) objects into `writer`.
-void WriteContentBlocksJson(pike::json::Writer& writer,
-                            std::span<const pike::ai::ContentBlock> blocks,
-                            bool include_text_signature = true);
-
-// Writes one wire `toolCall` content block object into `writer`.
-void WriteToolCallBlockJson(pike::json::Writer& writer, std::string_view id,
-                            std::string_view name,
-                            std::string_view arguments_json,
-                            std::string_view thought_signature = {},
-                            std::string_view tool_namespace = {});
-
-// Writes one complete session entry JSON object directly into `writer`.
+// Writes one complete JSONL v4 session entry JSON object directly into
+// `writer`.
 void WriteSessionEntryJson(pike::json::Writer& writer, std::string_view id,
                            std::string_view parent_id,
                            std::string_view timestamp,
-                           const ConversationRecord& record);
+                           const ConversationRecord& record,
+                           std::string_view turn_id = {});
 
-// Writes a context-bearing ConversationRecord (`system`, `user`, `assistant`,
-// `toolResult`, `bashExecution`, `custom`, `branchSummary`, or
-// `compactionSummary`) JSON object directly into `writer` and returns true;
-// returns false without writing anything for bookkeeping records.
-[[nodiscard]] bool WriteSessionMessageJson(pike::json::Writer& writer,
-                                           const ConversationRecord& record,
-                                           std::int64_t fallback_ts_ms = 0);
-
-// Encodes a version-3 session header JSON object (without trailing newline).
+// Encodes a JSONL v4 session header JSON object (without trailing newline).
 [[nodiscard]] std::string EncodeSessionHeaderJson(
     std::string_view session_id, std::string_view timestamp,
     std::string_view cwd, std::string_view parent_session = {});
 
-// Encodes one session entry JSON object (without trailing newline).
+// Encodes one JSONL v4 session entry JSON object (without trailing newline).
 [[nodiscard]] std::string EncodeSessionEntryJson(
     std::string_view id, std::string_view parent_id, std::string_view timestamp,
-    const ConversationRecord& record);
-
-// Encodes a context-bearing ConversationRecord as its RPC wire message JSON
-// object, or nullopt for non-message bookkeeping records.
-[[nodiscard]] std::optional<std::string> EncodeSessionMessageJson(
-    const ConversationRecord& record, std::int64_t fallback_ts_ms = 0);
+    const ConversationRecord& record, std::string_view turn_id = {});
 
 }  // namespace pike::session

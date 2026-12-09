@@ -49,6 +49,7 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
           [](const UserBashRecord& r) { return !r.exclude_from_context; },
           [](const CustomMessageRecord&) { return true; },
           [](const BranchSummaryRecord& r) { return !r.summary.empty(); },
+          [](const BranchHeadRecord&) { return false; },
           [](const SessionGenesisRecord&) { return false; },
           [](const ModelChangeRecord&) { return false; },
           [](const ThinkingLevelChangeRecord&) { return false; },
@@ -210,6 +211,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
             msg.role = pike::ai::MessageRole::kUser;
             msg.content = "[Branch summary] " + r.summary;
           },
+          [](const BranchHeadRecord&) {},
           [&](const CompactionBoundaryRecord& r) {
             msg.role = pike::ai::MessageRole::kUser;
             msg.content = "[Compaction summary] " + r.summary;
@@ -641,6 +643,7 @@ std::string RenderRecord(const ConversationRecord& record,
           [&](const BranchSummaryRecord& v) {
             text = "Branch summary: " + v.summary;
           },
+          [](const BranchHeadRecord&) {},
           [&](const CompactionBoundaryRecord& v) {
             text = "Previous compaction summary: " + v.summary;
           },
@@ -1148,6 +1151,8 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
       .kept_record_count = plan.kept_record_count,
       .tokens_before = plan.tokens_before,
       .usage = std::move(streamed->usage),
+      .provider = std::move(request.provider),
+      .model = std::move(request.model),
   }};
 }
 
@@ -1311,7 +1316,8 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
 
   auto boundary = co_await compaction.Compact(
       history, inference,
-      {.model = std::move(spec.model),
+      {.provider = std::move(spec.provider),
+       .model = std::move(spec.model),
        .system_prompt = system_prompt,
        .fallback_tools = fallback_tools,
        .custom_instructions = std::move(spec.custom_instructions),

@@ -420,7 +420,7 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
     const auto docs = ParseJsonLines(r.stdout_text);
     REQUIRE(docs.size() >= 7);
     CHECK(docs[0].GetString("type") == "session");
-    CHECK(docs[0].GetUint64("version") == 3U);
+    CHECK(docs[0].GetUint64("version") == 4U);
 
     E2eWorkspace fx;
     WriteFile(fx.workspace.Path() + "/hello.txt", "secret-body\nline2\n");

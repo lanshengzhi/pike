@@ -1965,6 +1965,7 @@ struct TuiHarness {
   std::unique_ptr<Reopened> ReopenPersisted(int c, int r) {
     const std::string loc = channel->Snapshot().session_locator;
     REQUIRE_FALSE(loc.empty());
+    REQUIRE(channel->Submit(session::CloseSession{}).has_value());
     tui::TuiOptions opts;
     opts.runtime.session = session::SessionOpenSpec::Open(loc);
     Apply(opts, true, "");
