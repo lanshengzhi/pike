@@ -138,6 +138,8 @@ class SessionChannel {
   // Live zero-copy ReadModel snapshot from the underlying ReadModelBroker.
   [[nodiscard]] const pike::session::ReadModelBase& Snapshot() const noexcept;
   [[nodiscard]] pike::Result<void> EnsureFullHistoryLoaded();
+  [[nodiscard]] pike::Result<bool> HasTurnOnActiveBranch(
+      std::string_view turn_id);
   [[nodiscard]] std::optional<pike::Error> LastRunError() const;
   [[nodiscard]] pike::Result<void> Submit(
       const pike::session::SessionCommand& command);
