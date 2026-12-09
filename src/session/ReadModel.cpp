@@ -66,7 +66,9 @@ void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
 
 void AppendRecord(ReadModelBase& base, std::string record_id,
                   std::string parent_id, ConversationRecord record,
-                  std::string timestamp = {}) {
+                  std::string timestamp = {},
+                  std::optional<std::string> turn_id = std::nullopt) {
+  const bool is_branch_head = std::holds_alternative<BranchHeadRecord>(record);
   if (std::holds_alternative<AssistantTurnRecord>(record)) {
     base.streaming_text.clear();
     base.streaming_reasoning.clear();
@@ -86,12 +88,15 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
       base.thinking_level = tc->thinking_level;
     }
   }
-  base.lineage.push_back(record_id);
+  if (!is_branch_head) {
+    base.lineage.push_back(record_id);
+  }
   base.records.push_back(
       {.id = std::move(record_id),
        .parent_id = std::move(parent_id),
        .record = std::make_shared<const ConversationRecord>(std::move(record)),
-       .timestamp = std::move(timestamp)});
+       .timestamp = std::move(timestamp),
+       .turn_id = std::move(turn_id)});
 }
 
 void AccumulateStatsUsage(
@@ -212,9 +217,21 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.streaming_reasoning += v.text;
           },
           [&](const RecordAppended& v) {
-            next.active_cursor = v.record_id;
-            rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
-                                    v.timestamp);
+            if (const auto* bh = std::get_if<BranchHeadRecord>(&v.record)) {
+              next.active_cursor = bh->target_id.value_or("");
+              rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
+                                      v.timestamp, v.turn_id);
+              const auto active = ActiveLineageRecords(next);
+              next.lineage.clear();
+              next.lineage.reserve(active.size());
+              for (const ReadRecord* r : active) {
+                next.lineage.push_back(r->id);
+              }
+            } else {
+              next.active_cursor = v.record_id;
+              rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
+                                      v.timestamp, v.turn_id);
+            }
             if (std::holds_alternative<CompactionBoundaryRecord>(v.record)) {
               next.recovery.phase = RecoveryPhase::kIdle;
               next.recovery.retry_remaining_ms = 0;
@@ -252,7 +269,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             });
             next.active_cursor = v.record_id;
             rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
-                                    v.timestamp);
+                                    v.timestamp, v.turn_id);
           },
           [&](const BackgroundJobStarted& v) {
             std::erase_if(next.active_background_jobs,
@@ -542,13 +559,14 @@ SessionStats ComputeSessionStats(
             },
             [&](const BranchSummaryRecord& rec) {
               if (rec.usage) {
-                rm_detail::AccumulateStatsUsage(*rec.usage, stats, {},
+                rm_detail::AccumulateStatsUsage(*rec.usage, stats, rec.model,
                                                 active_model);
               }
             },
+            [](const BranchHeadRecord&) {},
             [&](const CompactionBoundaryRecord& rec) {
               if (rec.usage) {
-                rm_detail::AccumulateStatsUsage(*rec.usage, stats, {},
+                rm_detail::AccumulateStatsUsage(*rec.usage, stats, rec.model,
                                                 active_model);
               }
             },

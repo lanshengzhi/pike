@@ -158,7 +158,15 @@ struct BranchSummaryRecord {
   std::string source_record_id{};
   std::string details_json{};
   std::optional<pike::ai::TokenUsage> usage{};
+  std::string provider{};
+  std::string model{};
   bool operator==(const BranchSummaryRecord&) const = default;
+};
+
+struct BranchHeadRecord {
+  static constexpr std::string_view kKind = "branch_head";
+  std::optional<std::string> target_id{};
+  bool operator==(const BranchHeadRecord&) const = default;
 };
 
 struct CompactionBoundaryRecord {
@@ -170,7 +178,8 @@ struct CompactionBoundaryRecord {
   std::int64_t tokens_before{0};
   std::optional<pike::ai::TokenUsage> usage{};
   std::string details_json{};
-  std::optional<SessionGenesisRecord> system_checkpoint{};
+  std::string provider{};
+  std::string model{};
   bool operator==(const CompactionBoundaryRecord&) const = default;
 };
 
@@ -200,8 +209,8 @@ using ConversationRecord =
                  UserPromptRecord, AssistantTurnRecord, ToolExecutionRecord,
                  UserBashRecord, CustomMessageRecord, ModelChangeRecord,
                  ThinkingLevelChangeRecord, UsageRecord, BranchSummaryRecord,
-                 CompactionBoundaryRecord, LabelRecord, SessionInfoRecord,
-                 CodemodeStoreRecord>;
+                 BranchHeadRecord, CompactionBoundaryRecord, LabelRecord,
+                 SessionInfoRecord, CodemodeStoreRecord>;
 
 namespace variant_detail {
 

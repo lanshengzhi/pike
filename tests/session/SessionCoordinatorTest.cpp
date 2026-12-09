@@ -400,7 +400,7 @@ TEST_CASE("SessionCoordinator: Open modes, lifecycle, cwd re-rooting") {
     SUBCASE("export and import") {
       const std::string exp = ws.Path() + "/export.jsonl";
       REQUIRE(c->Submit(ExportSession{exp}).has_value());
-      CHECK(ReadFile(exp).find("\"version\":3") != std::string::npos);
+      CHECK(ReadFile(exp).find("\"version\":4") != std::string::npos);
       REQUIRE(c->Submit(ImportSession{exp}).has_value());
       CHECK(c->Snapshot().session_id != fid);
       CHECK(LastAssistantText(c->Snapshot()) == "r2");

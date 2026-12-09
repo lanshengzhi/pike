@@ -204,6 +204,7 @@ TEST_CASE("SessionCoordinator: bg wakeup skips templates and persists clean") {
     check_delta(c->Snapshot());
     const std::string loc = c->Snapshot().session_locator;
     REQUIRE_FALSE(loc.empty());
+    c.reset();
     auto rrt = ModelRuntime::CreateMock({});
     ToolPipeline rpipe{loop, BgPipeCfg(ws.Path(), art)};
     check_delta(OpenDurableSession(loop, rrt, rpipe,
@@ -438,12 +439,16 @@ TEST_CASE(
   SUBCASE("ForkSession") {
     REQUIRE(c->Submit(ForkSession{}).has_value());
     CHECK(c->quiescent());
-    CHECK(HasCleanupNote(c->Snapshot().session_locator, ws.Path(), "bg_1"));
+    const std::string forked_loc = c->Snapshot().session_locator;
+    c.reset();
+    CHECK(HasCleanupNote(forked_loc, ws.Path(), "bg_1"));
   }
   SUBCASE("CloneSession") {
     REQUIRE(c->Submit(CloneSession{}).has_value());
     CHECK(c->quiescent());
-    CHECK(HasCleanupNote(c->Snapshot().session_locator, ws.Path(), "bg_1"));
+    const std::string cloned_loc = c->Snapshot().session_locator;
+    c.reset();
+    CHECK(HasCleanupNote(cloned_loc, ws.Path(), "bg_1"));
   }
   SUBCASE("ImportSession") {
     REQUIRE(c->Submit(

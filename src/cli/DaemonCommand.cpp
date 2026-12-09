@@ -2079,7 +2079,7 @@ struct DaemonServer::Impl {
           w.Field("turns", run.turns);
           w.Field("text", run.text);
           w.Key("usage");
-          pike::session::WriteTokenUsageJson(w, run.usage, true);
+          detail::WriteWireTokenUsageJson(w, run.usage, true);
           if (!error_text.empty()) {
             w.Field("error", error_text);
           }
@@ -2153,7 +2153,7 @@ struct DaemonServer::Impl {
                        w.Field("turns", run.turns);
                        w.Field("text", run.text);
                        w.Key("usage");
-                       pike::session::WriteTokenUsageJson(w, run.usage, true);
+                       detail::WriteWireTokenUsageJson(w, run.usage, true);
                        w.Field("error", "Request aborted");
                      }));
         if (!weak.Alive()) return;

@@ -563,6 +563,7 @@ struct SessionCoordinator::Impl::PromptRun
         compaction(host_ref.EffectiveCompactionConfig()) {}
 
   pike::WeakHandle<Host> host_handle;
+  std::string turn_id{detail::GenerateSessionId()};
   ConversationRecord prompt_record;
   std::optional<SessionGenesisRecord> pending_genesis{};
   std::vector<pike::config::SystemPromptSection> pending_genesis_sections{};
@@ -588,7 +589,7 @@ struct SessionCoordinator::Impl::PromptRun
   bool finished{false};
 
   pike::Status CommitSingle(Host& host, const ConversationRecord& record) {
-    PIKE_TRY(host.CommitRecord(record));
+    PIKE_TRY(host.CommitRecord(record, turn_id));
     ++committed_records;
     return pike::Ok();
   }
@@ -619,7 +620,7 @@ struct SessionCoordinator::Impl::PromptRun
     if (batch.empty()) {
       return pike::Ok();
     }
-    PIKE_ASSIGN_OR_RETURN(auto ids, host.CommitRecords(batch));
+    PIKE_ASSIGN_OR_RETURN(auto ids, host.CommitRecords(batch, turn_id));
     committed_records += ids.size();
     if (genesis_slot && *genesis_slot < ids.size() && !gen_secs.empty()) {
       host.RecordPromptSections(ids[*genesis_slot], std::move(gen_secs));
@@ -829,6 +830,7 @@ struct SessionCoordinator::Impl::PromptRun
     co_return co_await RunCompactionCommit(
         compaction.config(), host->history, host->models.Inference(),
         {.reason = std::move(reason),
+         .provider = host->config.provider,
          .model = host->config.model,
          .system_prompt = host->config.system_prompt,
          .fallback_tools = host->pipeline.ToolSchemas(),
