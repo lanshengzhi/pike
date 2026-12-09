@@ -208,6 +208,10 @@ struct ReadModelBase {
   // They are omitted from history with parent remapping, never silently.
   std::size_t unsupported_record_count{0};
   bool has_deferred_prefix{false};
+  // True once a SessionGenesisRecord is committed on the active lineage,
+  // locking frozen system instructions and declared Tool Schemas for KV-cache
+  // monotonicity.
+  bool has_committed_genesis{false};
   std::vector<ReadLabel> labels{};
   // Prompt admitted for the active/most recent Prompt Run.
   std::string prompt{};

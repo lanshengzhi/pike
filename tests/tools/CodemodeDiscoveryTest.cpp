@@ -116,24 +116,25 @@ TEST_CASE("Codemode discovery: ALL_TOOLS, searchTools, and MCP execution") {
                                           ToolExposure::kDeferred)};
     auto host = StartMcpHostSync(h.loop, h.pipeline, cfg);
     REQUIRE(host.has_value());
-    CHECK(h.pipeline.HasTool("mcp__demo_srv__structured_ok"));
-    CHECK_FALSE(h.HasActive("mcp__demo_srv__structured_ok"));
+    CHECK(h.pipeline.HasTool("mcp__demo-srv__structured_ok"));
+    CHECK_FALSE(h.HasActive("mcp__demo-srv__structured_ok"));
     const auto p = h.CodeJson(R"JS(
       const hs=await searchTools("structured object",{namespace:"demo-srv"});
-      const m=hs.find(h=>h.name==="mcp__demo_srv__structured_ok");
+      const m=hs.find(h=>h.name==="mcp__demo-srv__structured_ok");
       if(!m) throw new Error("missing");
       const r=await tools[m.js_name]({});
-      return {name:m.name, exp:m.exposure, sum:r.sum, items:r.items};
+      return {name:m.name, js_name:m.js_name, exp:m.exposure, sum:r.sum, items:r.items};
     )JS");
-    CheckStrFields(
-        p, {{"name", "mcp__demo_srv__structured_ok"}, {"exp", "deferred"}});
+    CheckStrFields(p, {{"name", "mcp__demo-srv__structured_ok"},
+                       {"js_name", "mcp__demo_srv__structured_ok"},
+                       {"exp", "deferred"}});
     CHECK(p.GetInt64("sum") == 7);
     const auto& items = RequireArray(p, "items", 2U);
     REQUIRE(items[0].AsString() != nullptr);
     REQUIRE(items[1].AsString() != nullptr);
     CHECK(*items[0].AsString() == "a");
     CHECK(*items[1].AsString() == "b");
-    CHECK_FALSE(h.HasActive("mcp__demo_srv__structured_ok"));
+    CHECK_FALSE(h.HasActive("mcp__demo-srv__structured_ok"));
     host->Stop();
   }
 }
@@ -284,17 +285,16 @@ TEST_CASE(
       REQUIRE(host.has_value());
       CHECK(desc_of(h_on.pipeline) == d_on0);
       CheckLacks(desc_of(h_on.pipeline), "mcp__demo__structured_ok");
-      REQUIRE(
-          h_on.Call("tool_search", R"({"query":"structured object"})", "ts_on")
-              .success);
-      CHECK(h_on.HasActive("mcp__demo__structured_ok"));
+      const auto ts_on =
+          h_on.Call("tool_search", R"({"query":"structured object"})", "ts_on");
+      REQUIRE(ts_on.success);
+      CheckContainsAll(ts_on.content,
+                       {"mcp__demo__structured_ok", "inputSchema"});
+      CHECK_FALSE(h_on.HasActive("mcp__demo__structured_ok"));
       CHECK(desc_of(h_on.pipeline) == d_on0);
       CheckLacks(desc_of(h_on.pipeline), "mcp__demo__structured_ok");
-      const auto promoted =
-          FindToolSchema(h_on.pipeline, "mcp__demo__structured_ok");
-      REQUIRE(promoted.has_value());
-      CheckHas(promoted->description,
-               "Codemode: `tools.mcp__demo__structured_ok(args)` resolves to");
+      CHECK_FALSE(FindToolSchema(h_on.pipeline, "mcp__demo__structured_ok")
+                      .has_value());
       host->Stop();
     }
 
@@ -320,19 +320,13 @@ TEST_CASE(
       CheckLacks(desc_of(h_only.pipeline), "mcp__demo__structured_ok");
       CHECK_FALSE(FindToolSchema(h_only.pipeline, "mcp__demo__structured_ok")
                       .has_value());
-      // Activating a deferred tool in mode = "only" must NOT leak it as a
-      // top-level schema or add it to codemode's inline list.
-      std::vector<pike::ai::ToolSchema> observer_added;
-      h_only.pipeline.SetToolsActivatedObserver(
-          [&](std::vector<pike::ai::ToolSchema> added) {
-            observer_added.insert(observer_added.end(), added.begin(),
-                                  added.end());
-          });
-      REQUIRE(h_only
-                  .Call("tool_search", R"({"query":"structured object"})",
-                        "ts_only")
-                  .success);
-      CHECK(observer_added.empty());
+      // Searching deferred tools in mode = "only" must NOT leak them as
+      // top-level schemas or add them to codemode's inline list.
+      const auto ts_only = h_only.Call(
+          "tool_search", R"({"query":"structured object"})", "ts_only");
+      REQUIRE(ts_only.success);
+      CheckContainsAll(ts_only.content,
+                       {"mcp__demo__structured_ok", "inputSchema"});
       CHECK_FALSE(FindToolSchema(h_only.pipeline, "mcp__demo__structured_ok")
                       .has_value());
       CHECK(desc_of(h_only.pipeline) == d0);

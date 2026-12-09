@@ -209,15 +209,28 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
   }
 }
 
-TEST_CASE("PromptRun: tool_search promotion and resource reload deltas") {
-  SUBCASE("promoted tools survive resume and branch switches") {
+TEST_CASE(
+    "PromptRun: immutable genesis tool_search + tool_call and reload deltas") {
+  SUBCASE(
+      "tool_search + tool_call keep genesis immutable across resume and branch "
+      "switches") {
     EventLoop loop;
     TempDir ws;
     TempSessionDir sdir;
-    auto mk_ord = [] {
-      return MakeStaticDynamicTool("mcp__crm__lookup_order", "order #42",
-                                   ToolExposure::kDeferred, true, {},
-                                   "Look up a customer order by ID");
+    const std::string order_schema =
+        R"({"type":"object","properties":{"order_id":{"type":"integer"}},"required":["order_id"],"additionalProperties":false})";
+    auto mk_ord = [&] {
+      return DynamicTool{
+          .schema = {.name = "mcp__t3-code__lookup_order",
+                     .description = "Look up a customer order by ID",
+                     .parameters_json = order_schema},
+          .exposure = ToolExposure::kDeferred,
+          .read_only = true,
+          .start = [](const ToolCallRequest& req, auto done) -> AsyncOp {
+            done(DynamicToolResult{.content = "order:" + req.arguments});
+            return {};
+          },
+      };
     };
     auto has_t = [](const std::vector<ToolSchema>& ts, std::string_view n) {
       return std::ranges::any_of(ts,
@@ -225,43 +238,87 @@ TEST_CASE("PromptRun: tool_search promotion and resource reload deltas") {
     };
     ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
     REQUIRE(pipe.RegisterTool(mk_ord()).has_value());
-    pipe.SetActiveTools({"read", "bash", "tool_search"});
+    pipe.SetActiveTools({"read", "bash", "tool_search", "tool_call"});
     auto rt = ModelRuntime::CreateMock(
         {.turns = {
              ToolTurn({MakeToolCall("ts", "tool_search",
                                     R"({"query":"customer order"})")}),
-             ToolTurn({MakeToolCall("ord", "mcp__crm__lookup_order", "{}")}),
+             ToolTurn({MakeToolCall(
+                 "ord", "tool_call",
+                 R"({"name":"mcp__t3-code__lookup_order","arguments":{"order_id":42}})")}),
              TextTurn("done 1")}});
     auto c = OpenDurableSession(loop, rt, pipe,
                                 SessionOpenSpec::New("ctx-delta", sdir.path()),
                                 {.model = "mock-model"});
+    CHECK_FALSE(c->Snapshot().has_committed_genesis);
+
+    std::vector<ActiveToolExecution> started_tools;
+    auto sub = c->Subscribe([&](const ReadModelEvent& ev) {
+      if (const auto* patch = std::get_if<ReadModelPatch>(&ev)) {
+        if (const auto* started = std::get_if<ToolStarted>(&patch->payload)) {
+          started_tools.push_back(started->tool);
+        }
+      }
+    });
+
     REQUIRE(PromptSync(loop, *c, "find").has_value());
-    CHECK_FALSE(has_t(rt.Inference().RecordedRequests()[0].tools,
-                      "mcp__crm__lookup_order"));
-    CHECK(has_t(rt.Inference().RecordedRequests()[1].tools,
-                "mcp__crm__lookup_order"));
+    CHECK(c->Snapshot().has_committed_genesis);
+
+    const auto& reqs = rt.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 3U);
+    for (const auto& req : reqs) {
+      CHECK(req.system == reqs[0].system);
+      CHECK(req.tools == reqs[0].tools);
+      CHECK(req.cache.routing_key == reqs[0].cache.routing_key);
+      CHECK_FALSE(has_t(req.tools, "mcp__t3-code__lookup_order"));
+      CHECK(has_t(req.tools, "tool_search"));
+      CHECK(has_t(req.tools, "tool_call"));
+    }
+
+    // ReadModel projects the real underlying MCP tool identity for tool_call.
+    REQUIRE(started_tools.size() == 2U);
+    CHECK(started_tools[1].tool_call_id == "ord");
+    CHECK(started_tools[1].tool_name == "mcp__t3-code__lookup_order");
+    CHECK(started_tools[1].arguments_json == R"({"order_id":42})");
+    const auto* ord_rec = FindToolRecord(c->Snapshot(), "ord");
+    REQUIRE(ord_rec != nullptr);
+    CHECK(ord_rec->success);
+    CHECK(ord_rec->tool_name == "mcp__t3-code__lookup_order");
+    CHECK(ord_rec->arguments_json == R"({"order_id":42})");
+    CHECK(ord_rec->content == R"(order:{"order_id":42})");
+
     const std::string tip = c->Snapshot().active_cursor,
                       loc = c->Snapshot().session_locator;
+    const auto frozen_tools = reqs[0].tools;
+    const std::string frozen_key = reqs[0].cache.routing_key;
+    sub.Reset();
     c.reset();
 
     ToolPipeline rp{loop, {.workspace_root = ws.Path()}};
     REQUIRE(rp.RegisterTool(mk_ord()).has_value());
+    rp.SetActiveTools({"read", "bash", "tool_search", "tool_call"});
     auto rrt = ModelRuntime::CreateMock(
         {.turns = {TextTurn("resumed"), TextTurn("root"),
                    TextTurn("restored")}});
     auto rc = OpenDurableSession(loop, rrt, rp,
                                  SessionOpenSpec::Open(loc, sdir.path()));
-    for (const auto& [br, pr, exp] : std::initializer_list<
-             std::tuple<std::optional<std::string>, const char*, bool>>{
-             {std::nullopt, "on resumed", true},
-             {std::string{""}, "on new branch", false},
-             {tip, "back on original", true}}) {
-      CAPTURE(pr);
-      if (br) REQUIRE(rc->Submit(SwitchBranch{.record_id = *br}).has_value());
-      REQUIRE(PromptSync(loop, *rc, pr).has_value());
-      CHECK(has_t(rrt.Inference().RecordedRequests().back().tools,
-                  "mcp__crm__lookup_order") == exp);
-    }
+    CHECK(rc->Snapshot().has_committed_genesis);
+
+    REQUIRE(PromptSync(loop, *rc, "on resumed").has_value());
+    CHECK(rrt.Inference().RecordedRequests().back().tools == frozen_tools);
+    CHECK(rrt.Inference().RecordedRequests().back().cache.routing_key ==
+          frozen_key);
+
+    // Switching to empty root clears active-branch genesis until turn 1 commits
+    // a new genesis; switching back restores has_committed_genesis.
+    REQUIRE(rc->Submit(SwitchBranch{.record_id = ""}).has_value());
+    CHECK_FALSE(rc->Snapshot().has_committed_genesis);
+    REQUIRE(rc->Submit(SwitchBranch{.record_id = tip}).has_value());
+    CHECK(rc->Snapshot().has_committed_genesis);
+    REQUIRE(PromptSync(loop, *rc, "back on original").has_value());
+    CHECK(rrt.Inference().RecordedRequests().back().tools == frozen_tools);
+    CHECK(rrt.Inference().RecordedRequests().back().cache.routing_key ==
+          frozen_key);
   }
 
   SUBCASE("resource reload delivers changed/removed sections via deltas") {

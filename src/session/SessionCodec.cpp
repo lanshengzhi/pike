@@ -292,8 +292,6 @@ struct JsonStruct<pike::session::RuntimeContextDeltaRecord> {
     return std::make_tuple(
         Field("kind", &T::kind),
         Field("content", &T::content, {.omit_empty = true}),
-        Field("added_tools", &T::added_tools, {.omit_empty = true}),
-        Field("removed_tools", &T::removed_tools, {.omit_empty = true}),
         Field("details_json", &T::details_json, {.omit_empty = true}),
         Field("timestamp_ms", &T::timestamp_ms));
   }

@@ -212,6 +212,12 @@ class SessionCoordinator {
     // changes as RuntimeContextDeltaRecord entries. Per-run cwd is delivered
     // separately as an uncached system suffix, outside this cacheable prefix.
     std::vector<pike::config::SystemPromptSection> system_prompt_sections{};
+    // Layer 1 static host instructions frozen into Session Genesis under
+    // `<host_instructions>`.
+    std::string host_instructions{};
+    // Layer 2 session-static uncached suffix appended after `<cwd>` in
+    // `InferenceRequest::system_suffix` (excluded from Cache Routing Key).
+    std::string host_system_suffix{};
     std::string model{};
     std::string provider{};
     // Unified thinking level for Prompt Run requests. ModelRuntime clamps it

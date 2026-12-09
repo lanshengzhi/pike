@@ -139,20 +139,21 @@ TEST_CASE("Script Execution cache stability: Genesis excludes deferred tools") {
   REQUIRE(r2.size() == 4U);
   CHECK(r2[2].system == req0.system);
   CHECK(r2[2].tools == req0.tools);
+  CHECK(r2[2].cache.routing_key == req0.cache.routing_key);
   CHECK(r2[3].system == req0.system);
-  REQUIRE(r2[3].tools.size() == req0.tools.size() + 2U);
-  CheckPrefixEq(req0.tools, r2[3].tools);
-  CHECK(FindSchema(r2[3].tools, "mcp__demo__structured_ok") != nullptr);
-  CHECK(FindSchema(r2[3].tools, "mcp__demo__structured_err") != nullptr);
+  CHECK(r2[3].tools == req0.tools);
+  CHECK(r2[3].cache.routing_key == req0.cache.routing_key);
+  CHECK(FindSchema(r2[3].tools, "mcp__demo__structured_ok") == nullptr);
+  CHECK(FindSchema(r2[3].tools, "tool_search") != nullptr);
+  CHECK(FindSchema(r2[3].tools, "tool_call") != nullptr);
   CHECK(r2[3].cache.cache_system);
   CHECK(r2[3].cache.cache_tools);
-
-  const auto ds = CollectDeltas(h.coord->Snapshot());
-  REQUIRE(ds.size() == 1U);
-  CHECK(ds[0].kind == "tool_search");
-  REQUIRE(ds[0].added_tools.size() == 2U);
-  CHECK(FindSchema(ds[0].added_tools, "mcp__demo__structured_ok") != nullptr);
-  CHECK(FindSchema(ds[0].added_tools, "mcp__demo__structured_err") != nullptr);
+  const auto* ts = FindToolRecord(h.coord->Snapshot(), "ts_1");
+  REQUIRE(ts != nullptr);
+  CHECK(ts->success);
+  CheckContainsAll(ts->content,
+                   {"mcp__demo__structured_ok", "inputSchema", "tool_call"});
+  CHECK(CollectDeltas(h.coord->Snapshot()).empty());
 }
 
 TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
@@ -199,7 +200,9 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   CHECK(*FindGenesis(h.coord->Snapshot()) == g1);
   CHECK(rt2.system == rt1.system);
   CHECK(rt2a.system == rt1.system);
-  CheckPrefixEq(rt1.tools, rt2.tools);
+  CHECK(rt2.tools == rt1.tools);
+  CHECK(rt2a.tools == rt1.tools);
+  CHECK(rt2.cache.routing_key == rt1.cache.routing_key);
   CHECK(FindSchema(rt2.tools, "mcp__srv_deferred__structured_ok") == nullptr);
   REQUIRE(rt2.messages.size() >= 4U);
   CHECK(rt2.messages[0] == rt1.messages[0]);
@@ -219,8 +222,8 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   CHECK(CountGenesis(h.coord->Snapshot()) == 1U);
   CHECK(*FindGenesis(h.coord->Snapshot()) == g1);
   CHECK(rt3.system == rt1.system);
-  CheckPrefixEq(rt1.tools, rt3.tools);
-  CHECK(FindSchema(rt3.tools, "mcp__srv_direct__echo") != nullptr);
+  CHECK(rt3.tools == rt1.tools);
+  CHECK(rt3.cache.routing_key == rt1.cache.routing_key);
   CheckPrefixEq(rt2a.messages, rt3.messages);
 
   REQUIRE(::unlink(mj.c_str()) == 0);
@@ -230,7 +233,8 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   CHECK(CountGenesis(h.coord->Snapshot()) == 1U);
   CHECK(*FindGenesis(h.coord->Snapshot()) == g1);
   CHECK(rt4.system == rt1.system);
-  CHECK(FindSchema(rt4.tools, "mcp__srv_direct__echo") == nullptr);
+  CHECK(rt4.tools == rt1.tools);
+  CHECK(rt4.cache.routing_key == rt1.cache.routing_key);
   const auto* cm4 = FindSchema(rt4.tools, "codemode");
   REQUIRE(cm4 != nullptr);
   CHECK(*cm4 == *FindSchema(g1.frozen_tools, "codemode"));
@@ -240,9 +244,9 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   REQUIRE(ds.size() == 3U);
   CHECK(ds[0].kind == "resources_reload");
   CHECK(ds[1].kind == "resources_reload");
-  CHECK(FindSchema(ds[1].added_tools, "mcp__srv_direct__echo") != nullptr);
+  CheckHas(ds[1].content, "srv_direct");
   CHECK(ds[2].kind == "resources_reload");
-  CHECK(ContainsName(ds[2].removed_tools, "mcp__srv_direct__echo"));
+  CheckHas(ds[2].content, "Removed system prompt sections:");
 }
 
 TEST_CASE(

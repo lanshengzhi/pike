@@ -876,18 +876,6 @@ void WriteWireDeltaMessageJson(
   writer.Field("role", "system");
   writer.Field("content", rec.content);
   if (!rec.kind.empty()) writer.Field("deltaKind", rec.kind);
-  if (!rec.added_tools.empty()) {
-    WriteWireToolSchemasField(writer, "toolsAdded", rec.added_tools);
-  }
-  if (!rec.removed_tools.empty()) {
-    writer.BeginArray("toolsRemoved");
-    for (const std::string& n : rec.removed_tools) {
-      writer.BeginObject();
-      writer.Field("name", n);
-      writer.EndObject();
-    }
-    writer.EndArray();
-  }
   if (!rec.details_json.empty()) {
     if (auto doc = pike::json::ParseDoc(rec.details_json);
         doc && doc->Root().IsObject() && doc->Root().Size() > 0) {

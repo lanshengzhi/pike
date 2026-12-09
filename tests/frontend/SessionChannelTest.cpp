@@ -755,6 +755,37 @@ TEST_CASE(
       CHECK(reqs2[1].tools == req0.tools);
     }
   }
+  SUBCASE("SessionChannel forwards three-layer host context and genesis flag") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws", agent = dir.Path() + "/agent";
+    CreateDirectories(ws);
+    CreateDirectories(agent);
+    WriteFileWithParents(
+        agent + "/skills/allowed-skill/SKILL.md",
+        "---\nname: allowed-skill\ndescription: Kept skill\n---\nUse it.\n");
+    WriteFileWithParents(
+        agent + "/skills/blocked-skill/SKILL.md",
+        "---\nname: blocked-skill\ndescription: Filtered skill\n---\nSkip.\n");
+    MockProviderEnvironment env{ws, agent};
+
+    auto ch = OpenCh(
+        {.session = SessionOpenSpec::InMemory(),
+         .resources = {.disabled_skills = {"blocked-skill"}},
+         .tools = {.no_mcp = true},
+         .host_instructions = "CHANNEL_HOST_INSTRUCTIONS",
+         .host_system_suffix = "<runtime_info>channel=ok</runtime_info>"});
+    CHECK_FALSE(ch->Snapshot().has_committed_genesis);
+    REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "hello"}).has_value());
+    CHECK(ch->Snapshot().has_committed_genesis);
+    const auto reqs = ch->Models().Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 1U);
+    CheckContainsAll(
+        reqs[0].system,
+        {"<host_instructions>", "CHANNEL_HOST_INSTRUCTIONS", "allowed-skill"});
+    CheckContainsNone(reqs[0].system, {"blocked-skill", "<runtime_info>", ws});
+    CheckContainsAll(reqs[0].system_suffix,
+                     {"<cwd>", ws, "<runtime_info>channel=ok</runtime_info>"});
+  }
 
   SUBCASE(
       "SessionChannel::Options codemode (off|on|only) and cache policy "

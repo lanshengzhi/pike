@@ -1113,6 +1113,97 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
       CHECK(JsonPath(db, "messages", 1U, "content", 0U).GetString("text") ==
             "<cwd>\n/tmp/wt-b\n</cwd>");
     }
+
+    // Across all four Provider Adapters, multi-turn tool_search + tool_call
+    // (invoking hyphenated mcp__t3-code__<tool>) + <system_reminder> deltas
+    // keep encoded system instructions and declared Tool Schemas byte-identical
+    // across turns, with <cwd> + host_system_suffix outside the cached prefix.
+    {
+      const std::vector<ToolSchema> genesis_tools{
+          {"tool_search", "Search deferred tools",
+           R"({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]})"},
+          {"tool_call", "Invoke a deferred tool",
+           R"({"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name"]})"},
+          {"mcp__t3-code__delegate-task", "Delegate a task",
+           R"({"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]})"},
+      };
+      const std::string frozen_sys =
+          "Frozen "
+          "genesis.\n\n<host_instructions>\nHOST_POLICY\n</host_instructions>";
+      const std::string suffix =
+          "<cwd>\n/tmp/wt-a\n</cwd>\n\n<runtime_info>os=linux</runtime_info>";
+      const std::vector<ModelMessage> turn1_msgs{User("find and call tool")};
+      const std::vector<ModelMessage> turn2_msgs{
+          User("find and call tool"),
+          Asst({ToolUseBlock{
+              .id = "c1",
+              .name = "tool_call",
+              .input_json =
+                  R"({"name":"mcp__t3-code__list-items","arguments":{"limit":5}})"}}),
+          ModelMessage{.role = MessageRole::kTool,
+                       .content = R"({"items":["a"]})",
+                       .tool_call_id = "c1"},
+          User("<system_reminder>\nMCP topology updated\n</system_reminder>"),
+          User("continue"),
+      };
+      struct AdapterCase {
+        const char* model;
+        const char* label;
+      };
+      for (const AdapterCase& tc : std::array<AdapterCase, 4>{{
+               {"ant/claude-sonnet-4-5", "anthropic"},
+               {"oai/gpt-5.2-codex", "openai-responses"},
+               {"gem/gemini-2.5-pro", "gemini"},
+               {"openrouter/anthropic/claude-sonnet-4-5", "openai-chat"},
+           }}) {
+        CAPTURE(tc.label);
+        InferenceRequest r1{.model = tc.model,
+                            .system = frozen_sys,
+                            .system_suffix = suffix,
+                            .messages = turn1_msgs,
+                            .tools = genesis_tools,
+                            .cache = {.routing_key = "pike-p-immutable"}};
+        InferenceRequest r2 = r1;
+        r2.messages = turn2_msgs;
+        const auto d1 = send(r1);
+        const std::string body1 = last_body;
+        const auto d2 = send(r2);
+        CHECK(RequireField(d1, "tools") == RequireField(d2, "tools"));
+        CheckContainsAll(
+            body1, {"tool_search", "tool_call", "mcp__t3-code__delegate-task"});
+        if (std::string_view{tc.label} == "anthropic") {
+          CHECK(RequireField(d1, "system") == RequireField(d2, "system"));
+          CHECK(JsonPath(d1, "system", 0U).GetString("text") == frozen_sys);
+          CHECK(JsonPath(d1, "system", 0U).Contains("cache_control"));
+          CHECK(JsonPath(d1, "system", 1U).GetString("text") == suffix);
+          CHECK_FALSE(JsonPath(d1, "system", 1U).Contains("cache_control"));
+        } else if (std::string_view{tc.label} == "openai-responses") {
+          CHECK(d1.GetString("instructions") == frozen_sys);
+          CHECK(d1.GetString("instructions") == d2.GetString("instructions"));
+          CHECK(d1.GetString("prompt_cache_key") ==
+                d2.GetString("prompt_cache_key"));
+          CHECK(JsonPath(d1, "input", 0U, "content", 0U).GetString("text") ==
+                suffix);
+          CHECK(JsonPath(d2, "input", 0U, "content", 0U).GetString("text") ==
+                suffix);
+        } else if (std::string_view{tc.label} == "gemini") {
+          CHECK(RequireField(d1, "systemInstruction") ==
+                RequireField(d2, "systemInstruction"));
+          CHECK(JsonPath(d1, "contents", 0U, "parts", 0U).GetString("text") ==
+                suffix);
+          CHECK(JsonPath(d2, "contents", 0U, "parts", 0U).GetString("text") ==
+                suffix);
+        } else {
+          CHECK(JsonPath(d1, "messages", 0U) == JsonPath(d2, "messages", 0U));
+          CHECK(JsonPath(d1, "messages", 0U).GetString("content") ==
+                frozen_sys);
+          CHECK(d1.GetString("prompt_cache_key") ==
+                d2.GetString("prompt_cache_key"));
+          CheckHas(*JsonPath(d1, "messages", 1U).GetString("content"), suffix);
+          CheckHas(*JsonPath(d2, "messages", 1U).GetString("content"), suffix);
+        }
+      }
+    }
   }
 }
 

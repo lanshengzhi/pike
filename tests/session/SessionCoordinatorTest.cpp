@@ -1,3 +1,4 @@
+#include "McpHttpFixtures.hpp"
 #include "TestDsl.hpp"
 
 #include <unistd.h>
@@ -687,6 +688,131 @@ TEST_CASE(
   CHECK(ng_reqs[0].system_suffix == ng_reqs[1].system_suffix);
   CHECK(ng_reqs[1].system_suffix.find("added_mid_session.txt") ==
         std::string::npos);
+}
+
+TEST_CASE(
+    "SessionCoordinator: three-layer host context and cache routing key") {
+  EventLoop loop;
+  TempDir root;
+  const std::string config_dir = root.Path() + "/cfg";
+  const std::string cwd_a = root.Path() + "/ws-a";
+  const std::string cwd_b = root.Path() + "/ws-b";
+  CreateDirectories(config_dir);
+  CreateDirectories(cwd_a);
+  CreateDirectories(cwd_b);
+
+  auto seed_skill = [&](const std::string& base, const std::string& name,
+                        const std::string& desc) {
+    WriteFileWithParents(base + "/skills/" + name + "/SKILL.md",
+                         "---\nname: " + name + "\ndescription: " + desc +
+                             "\n---\nUse " + name + ".\n");
+  };
+  seed_skill(config_dir, "kept-skill", "Kept shared skill");
+  seed_skill(config_dir, "muted-skill", "Filtered host skill");
+
+  FakeMcpHttpServer mcp_srv{loop};
+  REQUIRE(mcp_srv.ok());
+  mcp_srv.RequireBearer("ephemeral-secret-token");
+  auto mk_mcp_def = [&] {
+    auto def = MakeHttpMcpServer("t3-code", mcp_srv.McpUrl());
+    def.http.headers.emplace_back("Authorization",
+                                  "Bearer ephemeral-secret-token");
+    def.exposure = ToolExposure::kDeferred;
+    return def;
+  };
+
+  auto models = ModelRuntime::CreateMock(
+      {.turns = {TextTurn("a-t1"), TextTurn("a-t2"), TextTurn("b-t1")}});
+
+  auto run_session = [&](const std::string& cwd, const std::string& sid,
+                         const std::string& host_suffix, bool do_reload) {
+    ToolPipeline pipe{loop, {.workspace_root = cwd}};
+    SessionMcpAttachment mcp{
+        loop, {.mode = SessionMcpMode::kExplicitOnly}, {mk_mcp_def()}};
+    auto session = OpenInMemorySession(
+        loop, models, pipe, sid,
+        {.host_instructions = "STATIC_HOST_POLICY_V1",
+         .host_system_suffix = host_suffix,
+         .model = "mock-model",
+         .resources =
+             config::ResourceLoaderOptions{.cwd = cwd,
+                                           .config_dir = config_dir,
+                                           .project_trust_override = true,
+                                           .disabled_skills = {"muted-skill"},
+                                           .no_prompt_templates = true,
+                                           .no_themes = true},
+         .mcp_runtime = &mcp.Port()});
+    mcp.BindSession(*session, pipe, cwd);
+    REQUIRE(mcp.Start(true, true).has_value());
+    REQUIRE(WaitForMcpStartup(loop, mcp).has_value());
+    CHECK_FALSE(session->Snapshot().has_committed_genesis);
+    REQUIRE(PromptSync(loop, *session, "turn 1").has_value());
+    CHECK(session->Snapshot().has_committed_genesis);
+    // Filtered skill is absent from both ReadModel resources and genesis.
+    CHECK(std::ranges::any_of(
+        session->Snapshot().resources.skills,
+        [](const auto& s) { return s.name == "kept-skill"; }));
+    CHECK_FALSE(std::ranges::any_of(
+        session->Snapshot().resources.skills,
+        [](const auto& s) { return s.name == "muted-skill"; }));
+    if (do_reload) {
+      WriteFileWithParents(cwd + "/AGENTS.md", "RELOADED_PROJECT_RULE\n");
+      REQUIRE(SubmitAndWaitPatch<ResourcesReloaded>(loop, *session,
+                                                    ReloadResources{})
+                  .has_value());
+      REQUIRE(PromptSync(loop, *session, "turn 2").has_value());
+    }
+    session.reset();
+  };
+
+  run_session(cwd_a, "host-ctx-a",
+              "<runtime_info>os=linux</runtime_info>\n"
+              "<workspace_folders>/ws-a</workspace_folders>",
+              /*do_reload=*/true);
+  run_session(cwd_b, "host-ctx-b",
+              "<runtime_info>os=linux</runtime_info>\n"
+              "<workspace_folders>/ws-b</workspace_folders>",
+              /*do_reload=*/false);
+
+  const auto reqs = models.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 3U);
+
+  // Layer 1 (Frozen Session Genesis): host_instructions, filtered skills,
+  // secret-free MCP summaries, and frozen tool_search+tool_call are identical
+  // across turns and across equivalent sessions with different cwd/suffixes.
+  CheckContainsAll(
+      reqs[0].system,
+      {"<host_instructions>", "STATIC_HOST_POLICY_V1", "</host_instructions>",
+       "kept-skill", "<mcp_servers>", "mcp__t3-code"});
+  CheckContainsNone(reqs[0].system, {"muted-skill", "ephemeral-secret-token",
+                                     mcp_srv.McpUrl(), "http://", "<cwd>",
+                                     "<runtime_info>", "<workspace_folders>"});
+  CHECK(reqs[0].system == reqs[1].system);
+  CHECK(reqs[0].system == reqs[2].system);
+  CHECK(reqs[0].tools == reqs[1].tools);
+  CHECK(reqs[0].tools == reqs[2].tools);
+
+  // Layer 2 (Session-static uncached system_suffix): carries <cwd> +
+  // host_system_suffix, never mutates mid-session, and is excluded from the
+  // Cache Routing Key so cross-session cold-start prefix caching matches.
+  CheckContainsAll(reqs[0].system_suffix,
+                   {"<cwd>", cwd_a, "<runtime_info>os=linux</runtime_info>",
+                    "<workspace_folders>/ws-a</workspace_folders>"});
+  CHECK(reqs[0].system_suffix == reqs[1].system_suffix);
+  CheckContainsAll(
+      reqs[2].system_suffix,
+      {"<cwd>", cwd_b, "<workspace_folders>/ws-b</workspace_folders>"});
+  CHECK(reqs[0].system_suffix != reqs[2].system_suffix);
+  CHECK_FALSE(reqs[0].cache.routing_key.empty());
+  CHECK(reqs[0].cache.routing_key == reqs[1].cache.routing_key);
+  CHECK(reqs[0].cache.routing_key == reqs[2].cache.routing_key);
+
+  // Layer 3 (Append-only tail RuntimeContextDelta): reload emits
+  // <system_reminder> at message tail without mutating Layer 1 or Layer 2.
+  REQUIRE(reqs[1].messages.size() >= 4U);
+  CHECK(reqs[1].messages[0] == reqs[0].messages[0]);
+  CheckContainsAll(reqs[1].messages[2].content,
+                   {"<system_reminder>", "RELOADED_PROJECT_RULE"});
 }
 
 TEST_CASE("SessionCoordinator: Open modes, lifecycle, cwd re-rooting") {

@@ -72,6 +72,9 @@ struct BuildSystemPromptOptions {
   std::optional<std::string> custom_prompt{};
   // Appended text from `--append-system-prompt` or `APPEND_SYSTEM.md`.
   std::string append_system_prompt{};
+  // Static host-supplied instructions frozen in Session Genesis under
+  // `<host_instructions>`.
+  std::string host_instructions{};
   // Tool names declared to the model. Defaults to read/bash/edit/write when
   // empty.
   std::vector<std::string> selected_tools{};
