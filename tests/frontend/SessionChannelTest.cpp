@@ -788,3 +788,67 @@ TEST_CASE(
                      {"<cwd>", ws, "<runtime_info>channel=ok</runtime_info>"});
   }
 }
+
+TEST_CASE("SessionChannel: turn_id, ResumeRun, prompt_dropped, and lookup") {
+  TempDir dir;
+  MockProviderEnvironment env{dir.Path(), dir.Path() + "/agent"};
+  auto ch = OpenCh(
+      {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+
+  // Pre-commit abort on PromptAdmitted reports prompt_dropped and misses
+  // active-branch lookup.
+  std::optional<session::RunFinished> fin;
+  auto rf_sub = ch->Subscribe([&](const session::ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<session::ReadModelPatch>(&ev)) {
+      if (const auto* r = std::get_if<session::RunFinished>(&p->payload)) {
+        fin = *r;
+      }
+    }
+  });
+  bool interrupted = false;
+  auto adm_sub = ch->Subscribe([&](const session::ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<session::ReadModelPatch>(&ev)) {
+      if (!interrupted &&
+          std::holds_alternative<session::PromptAdmitted>(p->payload)) {
+        interrupted = true;
+        CHECK(ch->Submit(session::InterruptRun{.clear_user_queue = true})
+                  .has_value());
+      }
+    }
+  });
+  REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "dropped"}).has_value());
+  adm_sub.Reset();
+  REQUIRE(fin.has_value());
+  CHECK(fin->outcome == session::RunOutcome::kAborted);
+  CHECK(fin->prompt_dropped);
+  const auto dropped_kept = ch->HasTurnOnActiveBranch(fin->turn_id);
+  REQUIRE(dropped_kept.has_value());
+  CHECK_FALSE(*dropped_kept);
+
+  // Normal prompt commits with authoritative turn_id, then ResumeRun assigns a
+  // fresh turn_id without appending an empty UserPromptRecord.
+  fin.reset();
+  REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "hello",
+                                           .reject_if_busy = true})
+              .has_value());
+  REQUIRE(fin.has_value());
+  CHECK(fin->outcome == session::RunOutcome::kCompleted);
+  CHECK_FALSE(fin->prompt_dropped);
+  const std::string t1 = fin->turn_id;
+  REQUIRE_FALSE(t1.empty());
+  const auto kept1 = ch->HasTurnOnActiveBranch(t1);
+  REQUIRE(kept1.has_value());
+  CHECK(*kept1);
+
+  fin.reset();
+  REQUIRE(ch->Submit(session::ResumeRun{}).has_value());
+  REQUIRE(fin.has_value());
+  CHECK(fin->outcome == session::RunOutcome::kCompleted);
+  CHECK_FALSE(fin->prompt_dropped);
+  CHECK(fin->turn_id != t1);
+  const auto kept2 = ch->HasTurnOnActiveBranch(fin->turn_id);
+  REQUIRE(kept2.has_value());
+  CHECK(*kept2);
+  CHECK(GenesisIds(ch->Snapshot()).size() == 1U);
+  rf_sub.Reset();
+}

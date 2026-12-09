@@ -213,6 +213,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [&](const PromptAdmitted& v) {
             next.status = SessionStatus::kRunning;
             next.prompt = v.prompt;
+            next.active_turn_id = v.turn_id;
+            next.last_prompt_dropped = false;
             clear_transient();
             next.recovery = ReadRecoveryState{};
             ++next.prompt_runs;
@@ -358,6 +360,10 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           },
           [&](const RunFinished& v) {
             next.status = SessionStatus::kIdle;
+            next.last_turn_id =
+                !v.turn_id.empty() ? v.turn_id : next.active_turn_id;
+            next.active_turn_id.clear();
+            next.last_prompt_dropped = v.prompt_dropped;
             clear_transient();
             next.interrupt_requested = false;
             next.recovery.phase = RecoveryPhase::kIdle;
@@ -393,6 +399,9 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
             next.labels = v.labels;
             next.prompt.clear();
+            next.active_turn_id.clear();
+            next.last_turn_id.clear();
+            next.last_prompt_dropped = false;
             clear_transient();
             next.active_background_jobs.clear();
             next.recovery = ReadRecoveryState{};
@@ -434,6 +443,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           },
           [&](const SessionClosed&) {
             next.status = SessionStatus::kClosed;
+            next.active_turn_id.clear();
             clear_transient();
             next.active_background_jobs.clear();
             next.recovery.phase = RecoveryPhase::kIdle;
@@ -478,6 +488,17 @@ std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
     }
   }
   return out;
+}
+
+bool ActiveBranchHasTurn(const ReadModelBase& base, std::string_view turn_id) {
+  if (turn_id.empty()) {
+    return false;
+  }
+  const auto active = ActiveLineageRecords(base);
+  return std::any_of(active.begin(), active.end(), [&](const ReadRecord* rec) {
+    return rec != nullptr && rec->turn_id.has_value() &&
+           *rec->turn_id == turn_id;
+  });
 }
 
 std::vector<const ReadRecord*> ActiveContextRecords(const ReadModelBase& base) {

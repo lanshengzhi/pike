@@ -571,9 +571,11 @@ struct SessionCoordinator::Impl {
                            std::optional<pike::Error> error);
 
   // Implemented in src/session/PromptRun.cpp.
-  void StartPromptRun(std::string_view user_prompt,
+  void StartPromptRun(std::string turn_id, std::string_view user_prompt,
                       std::vector<pike::ai::ImageBlock> images = {});
-  void StartSyntheticPromptRun(RuntimeContextDeltaRecord record);
+  void StartSyntheticPromptRun(std::string turn_id,
+                               RuntimeContextDeltaRecord record);
+  void StartResumeRun(std::string turn_id);
   void CancelActiveRun();
   void ShutdownActiveRun();
   void AbortActiveRetry();
@@ -593,6 +595,7 @@ struct SessionCoordinator::Impl {
   void PublishSessionReplaced(std::string reason,
                               std::string forked_editor_text = {});
   void PublishQueue(std::vector<QueuedPrompt> prompts);
+  void ClearUserQueuedPrompts();
   Result<void> EnqueuePrompt(const SubmitPrompt& command);
   void HandleBackgroundJobCompleted(
       const pike::tools::BackgroundJobCompleted& completed);
@@ -609,6 +612,7 @@ struct SessionCoordinator::Impl {
       bool backward);
   Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel();
   Result<void> EnsureFullHistoryLoaded();
+  Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
   Result<void> Submit(const SessionCommand& command);
   [[nodiscard]] bool HasActiveWork() const noexcept;
   ReadModelSubscription Subscribe(
@@ -616,7 +620,8 @@ struct SessionCoordinator::Impl {
 
   // Command handlers
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
-  Result<void> SubmitInterruptRun();
+  Result<void> SubmitInterruptRun(const InterruptRun& command);
+  Result<void> SubmitResumeRun(const ResumeRun& command);
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);

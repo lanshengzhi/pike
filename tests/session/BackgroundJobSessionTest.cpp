@@ -150,11 +150,18 @@ TEST_CASE("SessionCoordinator: bg wakeup skips templates and persists clean") {
       {.model = "mock-model", .initial_resources = res});
   std::vector<BackgroundJobFinished> fin;
   bool synth = false;
+  std::string user_turn_id;
+  std::string synth_turn_id;
   int runs = 0;
   auto s1 = OnPatch<BackgroundJobFinished>(
       *c, [&](const auto& f) { fin.push_back(f); });
   auto s2 = OnPatch<PromptAdmitted>(*c, [&](const auto& a) {
-    if (a.synthetic) synth = true;
+    if (a.synthetic) {
+      synth = true;
+      synth_turn_id = a.turn_id;
+    } else {
+      user_turn_id = a.turn_id;
+    }
   });
   auto s3 = OnPatch<RunFinished>(*c, [&](const auto&) { ++runs; });
 
@@ -163,6 +170,15 @@ TEST_CASE("SessionCoordinator: bg wakeup skips templates and persists clean") {
   CheckQuiescence(*c, true, true, false);
   REQUIRE(PumpUntil(loop, [&] { return runs >= 2 && c->quiescent(); }, 5s));
   CHECK(synth);
+  CHECK_FALSE(user_turn_id.empty());
+  CHECK_FALSE(synth_turn_id.empty());
+  CHECK(synth_turn_id != user_turn_id);
+  CHECK(c->Snapshot().last_turn_id == synth_turn_id);
+  const auto* wake_delta = FindRecord<RuntimeContextDeltaRecord>(
+      c->Snapshot(),
+      [](const auto& d) { return d.kind == "background_job_completed"; });
+  REQUIRE(wake_delta != nullptr);
+  CHECK(wake_delta->turn_id == std::optional<std::string>{synth_turn_id});
   CheckQuiescence(*c, true, false, true);
   REQUIRE(fin.size() == 1U);
   CHECK(fin[0].job.job_id == "bg_1");
@@ -624,5 +640,85 @@ TEST_CASE(
       CHECK(rt.Inference().RecordedRequests()[3].messages.back().content.find(
                 "bg-during-compact") != std::string::npos);
     }
+  }
+}
+
+TEST_CASE("SessionCoordinator: InterruptRun clear_user_queue semantics") {
+  SUBCASE("clears uninjected user steering and returns cleanly to Quiescent") {
+    EventLoop loop;
+    TempDir ws;
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    ManualStreamRuntime manual{77};
+    auto c = OpenInMemorySession(loop, manual.Runtime(), pipe, "s-int-clear-q",
+                                 {.model = "mock-model"});
+    StreamRecorder rec{*c};
+    std::optional<RunFinished> rf;
+    auto sub = OnPatch<RunFinished>(*c, [&](const auto& f) { rf = f; });
+
+    REQUIRE(c->Submit(SubmitPrompt{"in flight"}).has_value());
+    REQUIRE(manual.Streams().size() == 1U);
+    manual.EmitEvent(manual.Streams()[0].op, TextDelta{"partial"});
+    REQUIRE(c->Submit(SubmitPrompt{.prompt = "queued steer",
+                                   .delivery = PromptDelivery::kSteer})
+                .has_value());
+    REQUIRE(c->Submit(SubmitPrompt{.prompt = "queued followup",
+                                   .delivery = PromptDelivery::kFollowUp})
+                .has_value());
+    REQUIRE(c->Snapshot().queued_prompts.size() == 2U);
+
+    REQUIRE(c->Submit(InterruptRun{.clear_user_queue = true}).has_value());
+    REQUIRE(rf.has_value());
+    CHECK(rf->outcome == RunOutcome::kAborted);
+    CHECK(c->Snapshot().last_outcome == RunOutcome::kAborted);
+    CHECK(c->Snapshot().queued_prompts.empty());
+    CheckQuiescence(*c, true, false, true);
+    sub.Reset();
+    VerifyPatchesMatchSnapshot(rec, c->Snapshot());
+  }
+
+  SUBCASE("discards user steering while preserving synthetic bg wakeups") {
+    SessionHarness h{
+        {.turns = {ToolTurn(
+                       {BgBashCall("tc_bg_keep",
+                                   "sleep 0.15; echo bg-wakeup-must-survive")}),
+                   TextTurn("Started bg_1."),
+                   ToolTurn({MakeToolCall(
+                       "tc_fg_hold", "bash",
+                       R"({"command":"sleep 5; echo never","timeout":10})")})}},
+        "s-int-preserve-synth",
+        {.model = "mock-model"},
+        BgPipeCfg()};
+    REQUIRE(h.Prompt("launch bg").has_value());
+    REQUIRE(h.coordinator.has_active_background_jobs());
+
+    std::optional<RunFinished> rf;
+    auto sub =
+        OnPatch<RunFinished>(h.coordinator, [&](const auto& f) { rf = f; });
+    REQUIRE(h.Submit(SubmitPrompt{"hold active"}).has_value());
+    REQUIRE(h.Submit(SubmitPrompt{.prompt = "user steer to drop",
+                                  .delivery = PromptDelivery::kSteer})
+                .has_value());
+
+    REQUIRE(PumpUntil(
+        h.loop,
+        [&] {
+          bool saw_user = false, saw_synth = false;
+          for (const auto& qp : h.Snapshot().queued_prompts) {
+            (qp.synthetic ? saw_synth : saw_user) = true;
+          }
+          return saw_user && saw_synth;
+        },
+        3s));
+
+    REQUIRE(h.Submit(InterruptRun{.clear_user_queue = true}).has_value());
+    REQUIRE(PumpUntil(h.loop, [&] { return rf.has_value(); }, 3s));
+    sub.Reset();
+    CHECK(rf->outcome == RunOutcome::kAborted);
+    CHECK(h.Snapshot().last_outcome == RunOutcome::kAborted);
+    REQUIRE(h.Snapshot().queued_prompts.size() == 1U);
+    CHECK(h.Snapshot().queued_prompts[0].synthetic);
+    CHECK(h.Snapshot().queued_prompts[0].text.find("bg-wakeup-must-survive") !=
+          std::string::npos);
+    CHECK_FALSE(h.coordinator.has_active_background_jobs());
   }
 }
