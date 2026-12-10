@@ -4,6 +4,7 @@
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/McpHost.hpp"
+#include "pike/tools/StructuredQuestion.hpp"
 
 #include <cstdint>
 #include <string>
@@ -29,11 +30,19 @@ struct McpElicitationInteraction {
   bool operator==(const McpElicitationInteraction&) const = default;
 };
 
-// Extensible sum type for mid-run Interaction Requests (Tool Approval and
-// MCP Elicitation now; Structured Questions in Milestone 2 plug in additively
-// here).
+// Structured Question interaction raised by the genesis-declared `ask_user`
+// tool to gather structured choices or short answers from the operator.
+struct StructuredQuestionInteraction {
+  static constexpr std::string_view kKind = "structured_question";
+  pike::tools::StructuredQuestionRequest request{};
+  bool operator==(const StructuredQuestionInteraction&) const = default;
+};
+
+// Extensible sum type for mid-run Interaction Requests (Tool Approval,
+// MCP Elicitation, and Structured Questions).
 using InteractionPayload =
-    std::variant<ToolApprovalInteraction, McpElicitationInteraction>;
+    std::variant<ToolApprovalInteraction, McpElicitationInteraction,
+                 StructuredQuestionInteraction>;
 
 inline constexpr auto kInteractionPayloadKinds =
     variant_detail::MakeVariantKinds<InteractionPayload>(
@@ -76,8 +85,17 @@ struct McpElicitationResolution {
   bool operator==(const McpElicitationResolution&) const = default;
 };
 
+// Operator / External Host resolution payload for a
+// StructuredQuestionInteraction.
+struct StructuredQuestionResolution {
+  static constexpr std::string_view kKind = "structured_question";
+  pike::tools::StructuredQuestionResponse response{};
+  bool operator==(const StructuredQuestionResolution&) const = default;
+};
+
 using InteractionResolutionPayload =
-    std::variant<ToolApprovalResolution, McpElicitationResolution>;
+    std::variant<ToolApprovalResolution, McpElicitationResolution,
+                 StructuredQuestionResolution>;
 
 inline constexpr auto kInteractionResolutionKinds =
     variant_detail::MakeVariantKinds<InteractionResolutionPayload>(

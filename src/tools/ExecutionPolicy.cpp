@@ -305,7 +305,8 @@ std::vector<std::string> CanonicalizeAllowedRoots(
 }
 
 bool IsUniversallyAutoAllowedTool(std::string_view name) noexcept {
-  return name == "tool_search" || name == "bash_stop" || name == "codemode";
+  return name == "tool_search" || name == "bash_stop" || name == "codemode" ||
+         name == "ask_user";
 }
 
 std::pair<std::optional<std::string>, std::optional<std::string>>
@@ -431,6 +432,7 @@ ToolApprovalRequest BuildApprovalRequestForCall(
       case ToolKind::kToolSearch:
       case ToolKind::kCodemode:
       case ToolKind::kToolCall:
+      case ToolKind::kAskUser:
       case ToolKind::kUpdateTodo:
       case ToolKind::kProposePlan:
         req.category = ToolCategory::kAutoAllowed;

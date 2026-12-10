@@ -113,6 +113,7 @@ TEST_CASE("Result/Status diagnostic spine and ErrorCodeName round-trip") {
         ErrorCode::kDatabaseError,
         ErrorCode::kRecursionLimitExceeded,
         ErrorCode::kBusy,
+        ErrorCode::kValidationError,
     });
     std::set<std::string_view> seen;
     for (const ErrorCode c : kAll) {

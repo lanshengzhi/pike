@@ -34,6 +34,7 @@ enum class ErrorCode : std::uint32_t {
   kDatabaseError,
   kRecursionLimitExceeded,
   kBusy,
+  kValidationError,
 };
 
 struct SourceLoc {

@@ -158,6 +158,7 @@ struct ToolPipeline::Impl {
   std::vector<std::string> canonical_roots{};
   std::vector<SessionGrant> session_grants{};
   ToolPipeline::ToolApprovalHandler approval_handler{};
+  ToolPipeline::StructuredQuestionHandler question_handler{};
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};

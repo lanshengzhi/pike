@@ -578,6 +578,296 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "SessionCoordinator: ask_user Structured Question FIFO, validation retry, "
+    "cancel, and non-interactive soft error") {
+  SUBCASE(
+      "FIFO queue alongside Tool Approval + Headless Core validation retry") {
+    TempDir ws;
+    TempDir outside;
+    WriteFile(outside.Path() + "/ext.txt", "outside-data");
+
+    EventLoop loop;
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    const std::string ask_args = R"({
+      "questions": [
+        {
+          "id": "q_target",
+          "header": "Target",
+          "question": "Which targets should we build?",
+          "options": [
+            {"label": "Linux", "description": "Linux x86_64", "value": "linux"},
+            {"label": "ARM64", "description": "Linux arm64", "value": "arm64"}
+          ],
+          "multi_select": true,
+          "min_selections": 2,
+          "allow_custom_answer": false,
+          "required": true
+        },
+        {
+          "id": "q_notes",
+          "header": "Notes",
+          "question": "Any extra notes?",
+          "allow_custom_answer": true,
+          "required": false
+        }
+      ]
+    })";
+    auto rt = ModelRuntime::CreateMock(
+        {.turns = {
+             ToolTurn({
+                 ToolCall{.id = "r_ext",
+                          .name = "read",
+                          .arguments = R"({"path":)" +
+                                       pike::json::QuoteString(outside.Path() +
+                                                               "/ext.txt") +
+                                       "}"},
+                 ToolCall{
+                     .id = "ask_1", .name = "ask_user", .arguments = ask_args},
+             }),
+             TextTurn("all done"),
+         }});
+
+    SessionCoordinator::Config cfg{};
+    cfg.model = "mock-model";
+    cfg.execution_policy = ExecutionPolicy::ApprovalRequired();
+    auto coord =
+        OpenInMemorySession(loop, rt, pipe, "s-ask-fifo", std::move(cfg));
+
+    StreamRecorder recorder{*coord};
+    REQUIRE(coord->Submit(SubmitPrompt{"go"}).has_value());
+
+    // First interaction MUST be the Tool Approval for r_ext (FIFO order).
+    REQUIRE(PumpUntilPred(loop, *coord, [&]() {
+      return coord->Snapshot().pending_interactions.size() == 1U;
+    }));
+    const PendingInteraction first = coord->Snapshot().pending_interactions[0];
+    CHECK(first.kind() == "tool_approval");
+    CHECK(first.tool_call_id == "r_ext");
+
+    // Approve r_ext -> Structured Question for ask_1 opens next.
+    REQUIRE(
+        coord
+            ->Submit(ResolveInteraction{
+                .interaction_id = first.interaction_id,
+                .resolution =
+                    ToolApprovalResolution{
+                        .decision = {.kind = ToolApprovalDecisionKind::kAccept},
+                    },
+            })
+            .has_value());
+
+    REQUIRE(PumpUntilPred(loop, *coord, [&]() {
+      const auto& pi = coord->Snapshot().pending_interactions;
+      return pi.size() == 1U && pi[0].kind() == "structured_question";
+    }));
+    const PendingInteraction sq = coord->Snapshot().pending_interactions[0];
+    CHECK(sq.tool_call_id == "ask_1");
+    const auto* sq_payload =
+        std::get_if<StructuredQuestionInteraction>(&sq.payload);
+    REQUIRE(sq_payload != nullptr);
+    REQUIRE(sq_payload->request.questions.size() == 2U);
+
+    // 1. Unknown question_id -> validation_error, interaction stays open!
+    {
+      const auto bad = coord->Submit(ResolveInteraction{
+          .interaction_id = sq.interaction_id,
+          .resolution =
+              StructuredQuestionResolution{
+                  .response =
+                      {
+                          .outcome = StructuredQuestionOutcome::kAnswered,
+                          .answers = {{.question_id = "q_unknown",
+                                       .selected_values = {"linux"}}},
+                      },
+              },
+      });
+      REQUIRE_FALSE(bad.has_value());
+      CHECK(bad.error().code == ErrorCode::kValidationError);
+      CHECK(coord->Snapshot().pending_interactions.size() == 1U);
+      CHECK(coord->Snapshot().pending_interactions[0].interaction_id ==
+            sq.interaction_id);
+    }
+
+    // 2. Missing required answer -> validation_error, interaction stays open!
+    {
+      const auto bad = coord->Submit(ResolveInteraction{
+          .interaction_id = sq.interaction_id,
+          .resolution =
+              StructuredQuestionResolution{
+                  .response =
+                      {
+                          .outcome = StructuredQuestionOutcome::kAnswered,
+                          .answers = {{.question_id = "q_notes",
+                                       .custom_text = "just notes"}},
+                      },
+              },
+      });
+      REQUIRE_FALSE(bad.has_value());
+      CHECK(bad.error().code == ErrorCode::kValidationError);
+      CHECK(coord->Snapshot().pending_interactions.size() == 1U);
+    }
+
+    // 3. Fewer selections than min_selections -> validation_error, stays open!
+    {
+      const auto bad = coord->Submit(ResolveInteraction{
+          .interaction_id = sq.interaction_id,
+          .resolution =
+              StructuredQuestionResolution{
+                  .response =
+                      {
+                          .outcome = StructuredQuestionOutcome::kAnswered,
+                          .answers = {{.question_id = "q_target",
+                                       .selected_values = {"linux"}}},
+                      },
+              },
+      });
+      REQUIRE_FALSE(bad.has_value());
+      CHECK(bad.error().code == ErrorCode::kValidationError);
+      CHECK(coord->Snapshot().pending_interactions.size() == 1U);
+    }
+
+    // 4. custom_text when allow_custom_answer == false -> validation_error!
+    {
+      const auto bad = coord->Submit(ResolveInteraction{
+          .interaction_id = sq.interaction_id,
+          .resolution =
+              StructuredQuestionResolution{
+                  .response =
+                      {
+                          .outcome = StructuredQuestionOutcome::kAnswered,
+                          .answers = {{.question_id = "q_target",
+                                       .selected_values = {"linux", "arm64"},
+                                       .custom_text = "forbidden custom"}},
+                      },
+              },
+      });
+      REQUIRE_FALSE(bad.has_value());
+      CHECK(bad.error().code == ErrorCode::kValidationError);
+      CHECK(coord->Snapshot().pending_interactions.size() == 1U);
+    }
+
+    // 5. Valid retry succeeds and settles the run!
+    REQUIRE(
+        coord
+            ->Submit(ResolveInteraction{
+                .interaction_id = sq.interaction_id,
+                .resolution =
+                    StructuredQuestionResolution{
+                        .response =
+                            {
+                                .outcome = StructuredQuestionOutcome::kAnswered,
+                                .answers =
+                                    {
+                                        {.question_id = "q_target",
+                                         .selected_values = {"linux", "arm64"}},
+                                        {.question_id = "q_notes",
+                                         .custom_text = "ship fast"},
+                                    },
+                            },
+                    },
+            })
+            .has_value());
+
+    REQUIRE(
+        PumpUntilPred(loop, *coord, [&]() { return coord->turn_settled(); }));
+    CHECK(coord->Snapshot().last_outcome == RunOutcome::kCompleted);
+    CHECK(coord->Snapshot().pending_interactions.empty());
+    VerifyPatchesMatchSnapshot(recorder, coord->Snapshot());
+  }
+
+  SUBCASE("cancelled resolution triggers Interrupt -> Aborted") {
+    TempDir ws;
+    EventLoop loop;
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    auto rt = ModelRuntime::CreateMock(
+        {.turns = {
+             ToolTurn({ToolCall{
+                 .id = "ask_cancel",
+                 .name = "ask_user",
+                 .arguments =
+                     R"({"questions":[{"id":"q1","header":"H","question":"Q?"}]})"}}),
+             TextTurn("unreachable"),
+         }});
+    SessionCoordinator::Config cfg{};
+    cfg.model = "mock-model";
+    auto coord =
+        OpenInMemorySession(loop, rt, pipe, "s-ask-cancel", std::move(cfg));
+
+    std::vector<InteractionResolved> resolved_patches;
+    auto watch = OnPatch<InteractionResolved>(
+        *coord,
+        [&](const InteractionResolved& p) { resolved_patches.push_back(p); });
+
+    REQUIRE(coord->Submit(SubmitPrompt{"ask me"}).has_value());
+    REQUIRE(PumpUntilPred(loop, *coord, [&]() {
+      return coord->Snapshot().pending_interactions.size() == 1U;
+    }));
+    const std::string iid =
+        coord->Snapshot().pending_interactions[0].interaction_id;
+
+    REQUIRE(
+        coord
+            ->Submit(ResolveInteraction{
+                .interaction_id = iid,
+                .resolution =
+                    StructuredQuestionResolution{
+                        .response = {.outcome =
+                                         StructuredQuestionOutcome::kCancelled},
+                    },
+            })
+            .has_value());
+
+    REQUIRE(
+        PumpUntilPred(loop, *coord, [&]() { return coord->turn_settled(); }));
+    CHECK(coord->Snapshot().last_outcome == RunOutcome::kAborted);
+    CHECK(coord->Snapshot().pending_interactions.empty());
+    REQUIRE(resolved_patches.size() == 1U);
+    CHECK(resolved_patches[0].reason == InteractionCloseReason::kInterrupted);
+  }
+
+  SUBCASE("allow_interactions=false returns immediate soft tool error") {
+    TempDir ws;
+    EventLoop loop;
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    auto rt = ModelRuntime::CreateMock(
+        {.turns = {
+             ToolTurn({ToolCall{
+                 .id = "ask_ni",
+                 .name = "ask_user",
+                 .arguments =
+                     R"({"questions":[{"id":"q1","header":"H","question":"Q?"}]})"}}),
+             TextTurn("continued without asking"),
+         }});
+    SessionCoordinator::Config cfg{};
+    cfg.model = "mock-model";
+    cfg.allow_interactions = false;
+    auto coord =
+        OpenInMemorySession(loop, rt, pipe, "s-ask-ni", std::move(cfg));
+
+    int opened_count = 0;
+    auto watch = OnPatch<InteractionOpened>(
+        *coord, [&](const InteractionOpened&) { ++opened_count; });
+
+    REQUIRE(PromptSync(loop, *coord, "go").has_value());
+    CHECK(opened_count == 0);
+    CHECK(coord->Snapshot().last_outcome == RunOutcome::kCompleted);
+    bool saw_soft_err = false;
+    for (const auto& rec : coord->Snapshot().records) {
+      if (rec.record &&
+          std::holds_alternative<ToolExecutionRecord>(*rec.record)) {
+        const auto& tr = std::get<ToolExecutionRecord>(*rec.record);
+        if (tr.tool_call_id == "ask_ni") {
+          CHECK_FALSE(tr.success);
+          CheckHas(tr.details_json, "non_interactive");
+          saw_soft_err = true;
+        }
+      }
+    }
+    CHECK(saw_soft_err);
+  }
+}
+
+TEST_CASE(
     "SessionCoordinator: SetPlanMode transitions, mid-run re-evaluation, and "
     "initial plan_mode") {
   TempDir ws;

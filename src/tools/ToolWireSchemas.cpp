@@ -315,6 +315,140 @@ struct JsonStruct<pike::tools::detail::EditManyArgs> {
   }
 };
 
+template <>
+struct JsonValueCodec<pike::tools::StructuredQuestionInitialAnswer> {
+  static Status Decode(View view,
+                       pike::tools::StructuredQuestionInitialAnswer& out) {
+    if (const auto s = view.AsString(); s.has_value()) {
+      out.value = std::string{*s};
+      return Ok();
+    }
+    if (view.IsArray()) {
+      std::vector<std::string> items;
+      for (std::size_t i = 0; i < view.Size(); ++i) {
+        const auto elem = view.At(i).AsString();
+        if (!elem.has_value()) {
+          return Fail(ErrorCode::kInvalidArgument,
+                      "initial_answer array elements must be strings");
+        }
+        items.emplace_back(*elem);
+      }
+      out.value = std::move(items);
+      return Ok();
+    }
+    return Fail(ErrorCode::kInvalidArgument,
+                "initial_answer must be a string or array of strings");
+  }
+  static void Encode(
+      Writer& writer,
+      const pike::tools::StructuredQuestionInitialAnswer& value) {
+    if (const auto* s = std::get_if<std::string>(&value.value)) {
+      writer.Elem(*s);
+    } else if (const auto* arr =
+                   std::get_if<std::vector<std::string>>(&value.value)) {
+      writer.BeginArray();
+      for (const std::string& elem : *arr) {
+        writer.Elem(elem);
+      }
+      writer.EndArray();
+    }
+  }
+  static void WriteSchema(Writer& writer, const FieldOptions& opts) {
+    writer.BeginArray("anyOf");
+    writer.BeginObject();
+    writer.Field("type", "string");
+    writer.EndObject();
+    writer.BeginObject();
+    writer.Field("type", "array");
+    writer.BeginObject("items");
+    writer.Field("type", "string");
+    writer.EndObject();
+    writer.EndObject();
+    writer.EndArray();
+    if (!opts.description.empty()) {
+      writer.Field("description", opts.description);
+    }
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::StructuredQuestionOption> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::StructuredQuestionOption;
+    return std::tuple{
+        Field("label", &T::label,
+              {.description = "Short human-readable label for this option.",
+               .required = true}),
+        Field("description", &T::description,
+              {.description = "Explanation of what choosing this option means.",
+               .required = true}),
+        Field("value", &T::value,
+              {.description =
+                   "Optional canonical value returned when selected (defaults "
+                   "to label)."}),
+        Field(
+            "preview", &T::preview,
+            {.description =
+                 "Optional concise preview or diff snippet for this option."}),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::StructuredQuestionItem> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::StructuredQuestionItem;
+    return std::tuple{
+        Field("id", &T::id,
+              {.description =
+                   "Unique snake_case identifier for this question within the "
+                   "call.",
+               .required = true}),
+        Field("header", &T::header,
+              {.description = "Short title/header displayed for the question.",
+               .required = true}),
+        Field("question", &T::question,
+              {.description = "Full question text presented to the operator.",
+               .required = true}),
+        Field("options", &T::options,
+              {.description = "Optional structured choices for the operator."}),
+        Field("multi_select", &T::multi_select,
+              {.description =
+                   "Allow selecting multiple options (default: false)."}),
+        Field("min_selections", &T::min_selections,
+              {.description =
+                   "Optional minimum number of options the operator must "
+                   "select.",
+               .minimum = 0}),
+        Field("allow_custom_answer", &T::allow_custom_answer,
+              {.description =
+                   "Whether the operator may supply freeform custom_text "
+                   "(default: true)."}),
+        Field("initial_answer", &T::initial_answer,
+              {.description =
+                   "Optional default answer (string or array of strings)."}),
+        Field("required", &T::required,
+              {.description = "Whether an answer is required for this question "
+                              "(default: true)."}),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::detail::AskUserArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::AskUserArgs;
+    return std::tuple{
+        Field("questions", &T::questions,
+              {.description =
+                   "Ordered list of structured questions to present to the "
+                   "operator.",
+               .required = true,
+               .min_items = 1}),
+    };
+  }
+};
+
 inline constexpr std::array<std::string_view, 3> kTodoItemStatuses = {
     "pending", "in_progress", "completed"};
 
@@ -387,6 +521,11 @@ static_assert(pike::json::IsValidWireStruct<CodemodeArgs>());
 static_assert(pike::json::IsValidWireStruct<ReadManyArgs>());
 static_assert(pike::json::IsValidWireStruct<EditManyFileEntry>());
 static_assert(pike::json::IsValidWireStruct<EditManyArgs>());
+static_assert(
+    pike::json::IsValidWireStruct<pike::tools::StructuredQuestionOption>());
+static_assert(
+    pike::json::IsValidWireStruct<pike::tools::StructuredQuestionItem>());
+static_assert(pike::json::IsValidWireStruct<AskUserArgs>());
 static_assert(pike::json::IsValidWireStruct<TodoItemArg>());
 static_assert(pike::json::IsValidWireStruct<UpdateTodoArgs>());
 static_assert(pike::json::IsValidWireStruct<ProposePlanArgs>());
@@ -406,12 +545,12 @@ std::string_view CachedSchema() {
   return kSchema;
 }
 
-constexpr std::array<std::string_view, 8> kDefaultActiveToolsForegroundOnly = {
-    "read", "bash", "edit",        "write",
-    "grep", "find", "update_todo", "propose_plan"};
-constexpr std::array<std::string_view, 9> kDefaultActiveToolsWithBackground = {
-    "read", "bash", "bash_stop",   "edit",        "write",
-    "grep", "find", "update_todo", "propose_plan"};
+constexpr std::array<std::string_view, 9> kDefaultActiveToolsForegroundOnly = {
+    "read", "bash",     "edit",        "write",       "grep",
+    "find", "ask_user", "update_todo", "propose_plan"};
+constexpr std::array<std::string_view, 10> kDefaultActiveToolsWithBackground = {
+    "read", "bash", "bash_stop", "edit",        "write",
+    "grep", "find", "ask_user",  "update_todo", "propose_plan"};
 
 template <typename T>
 pike::Result<T> ParseArgs(std::string_view tool, std::string_view arguments,
@@ -600,7 +739,7 @@ bool LooksLikeMalformedJsonObject(std::string_view raw) noexcept {
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
-  static const std::array<ToolSpec, 13> kSpecs{{
+  static const std::array<ToolSpec, 14> kSpecs{{
       {
           .name = "read",
           .kind = ToolKind::kRead,
@@ -771,6 +910,22 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "with a frozen globalThis; use local variables (const/let) "
               "rather than assigning properties on globalThis.",
           .parameters_schema = CachedSchema<CodemodeArgs>(),
+      },
+      {
+          .name = "ask_user",
+          .kind = ToolKind::kAskUser,
+          .read_only = true,
+          .exposure = ToolExposure::kModelOnly,
+          .default_active = true,
+          .prompt_snippet =
+              "Ask the operator structured clarifying questions with choices "
+              "or custom input",
+          .description =
+              "Present one or more structured questions to the operator and "
+              "wait for their selected answers or custom text. Use this when "
+              "a genuine requirement or design choice is ambiguous and "
+              "cannot be resolved from the codebase.",
+          .parameters_schema = CachedSchema<AskUserArgs>(),
       },
       {
           .name = "update_todo",
@@ -1021,6 +1176,60 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
         args.code = call.arguments;
       }
       PIKE_TRY(ParseAndApplyCodemodeOptions(args));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kAskUser: {
+      PIKE_ASSIGN_OR_RETURN(auto args,
+                            ParseArgs<AskUserArgs>(call.name, call.arguments));
+      if (args.questions.empty()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "ask_user: questions must contain at least one item");
+      }
+      std::unordered_set<std::string> seen_ids;
+      seen_ids.reserve(args.questions.size());
+      for (std::size_t i = 0; i < args.questions.size(); ++i) {
+        auto& q = args.questions[i];
+        const std::string prefix = "questions[" + std::to_string(i) + "]";
+        PIKE_TRY(CheckNonEmpty(call.name, prefix + ".id", q.id, /*trim=*/true));
+        if (!seen_ids.insert(q.id).second) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "ask_user: duplicate question id '" + q.id + "'");
+        }
+        PIKE_TRY(CheckNonEmpty(call.name, prefix + ".header", q.header,
+                               /*trim=*/true));
+        PIKE_TRY(CheckNonEmpty(call.name, prefix + ".question", q.question,
+                               /*trim=*/true));
+        if (!q.allow_custom_answer && q.options.empty()) {
+          return pike::Fail(
+              pike::ErrorCode::kToolValidationFailed,
+              "ask_user: question '" + q.id +
+                  "' disables custom answers but defines no options");
+        }
+        std::unordered_set<std::string> seen_opt_values;
+        for (std::size_t j = 0; j < q.options.size(); ++j) {
+          auto& opt = q.options[j];
+          const std::string oprefix =
+              prefix + ".options[" + std::to_string(j) + "]";
+          PIKE_TRY(CheckNonEmpty(call.name, oprefix + ".label", opt.label,
+                                 /*trim=*/true));
+          if (opt.value.has_value()) {
+            PIKE_TRY(CheckNonEmpty(call.name, oprefix + ".value", *opt.value,
+                                   /*trim=*/true));
+          }
+          const std::string eff{opt.EffectiveValue()};
+          if (!seen_opt_values.insert(eff).second) {
+            return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                              "ask_user: duplicate option value '" + eff +
+                                  "' in question '" + q.id + "'");
+          }
+        }
+        if (q.min_selections.has_value() && !q.options.empty() &&
+            *q.min_selections > q.options.size()) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "ask_user: question '" + q.id +
+                                "' min_selections exceeds number of options");
+        }
+      }
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kUpdateTodo: {

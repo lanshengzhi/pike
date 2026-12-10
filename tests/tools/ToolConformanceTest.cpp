@@ -126,15 +126,16 @@ TEST_CASE("Default Tool Exposure excludes codemode and allows opt-in") {
 
   ToolHarness fg;
   CHECK(fg.pipeline.ActiveToolNames() == S{"read", "bash", "edit", "write",
-                                           "grep", "find", "update_todo",
-                                           "propose_plan"});
+                                           "grep", "find", "ask_user",
+                                           "update_todo", "propose_plan"});
   CHECK_FALSE(fg.HasActive("codemode"));
   CHECK_FALSE(FindToolSchema(fg.pipeline, "codemode").has_value());
   CHECK(fg.pipeline.HasTool("codemode"));
+  CHECK(FindToolSchema(fg.pipeline, "ask_user").has_value());
 
   ToolHarness bg{{.bash = {.background_tasks_enabled = true}}};
   CHECK(bg.pipeline.ActiveToolNames() == S{"read", "bash", "bash_stop", "edit",
-                                           "write", "grep", "find",
+                                           "write", "grep", "find", "ask_user",
                                            "update_todo", "propose_plan"});
   CHECK_FALSE(bg.HasActive("codemode"));
 
@@ -149,6 +150,50 @@ TEST_CASE("Default Tool Exposure excludes codemode and allows opt-in") {
       {.selection = {.settings_default_tools = S{"+codemode"}}}};
   CHECK(via_config.HasActive("codemode"));
   CHECK(FindToolSchema(via_config.pipeline, "codemode").has_value());
+}
+
+TEST_CASE("ask_user: validation and non-interactive soft error") {
+  ToolHarness h;
+  const auto schema = FindToolSchema(h.pipeline, "ask_user");
+  REQUIRE(schema.has_value());
+  AssertJsonSnakeCase("tool_schema:ask_user", schema->parameters_json, true);
+
+  // Empty questions array rejected.
+  const auto empty_q = h.Call("ask_user", R"({"questions":[]})", "au_empty");
+  CHECK_FALSE(empty_q.success);
+  CHECK(empty_q.error.code == ErrorCode::kToolValidationFailed);
+
+  // Duplicate question IDs rejected.
+  const auto dup_q = h.Call("ask_user",
+                            R"({"questions":[
+        {"id":"q1","header":"H1","question":"First?"},
+        {"id":"q1","header":"H2","question":"Second?"}
+      ]})",
+                            "au_dup");
+  CHECK_FALSE(dup_q.success);
+  CHECK(dup_q.error.code == ErrorCode::kToolValidationFailed);
+
+  // allow_custom_answer: false with no options rejected.
+  const auto unanswerable = h.Call("ask_user",
+                                   R"({"questions":[
+        {"id":"q1","header":"H1","question":"Pick one","allow_custom_answer":false}
+      ]})",
+                                   "au_unans");
+  CHECK_FALSE(unanswerable.success);
+  CHECK(unanswerable.error.code == ErrorCode::kToolValidationFailed);
+
+  // Valid call with no question handler returns immediate soft tool error.
+  const auto non_interactive = h.Call("ask_user",
+                                      R"({"questions":[
+        {"id":"q1","header":"Framework","question":"Which one?",
+         "options":[{"label":"Qt","description":"Qt Quick","value":"qt"}],
+         "initial_answer":"qt","required":true}
+      ]})",
+                                      "au_ni");
+  CHECK_FALSE(non_interactive.success);
+  CHECK(non_interactive.error.code != ErrorCode::kCancelled);
+  CHECK(non_interactive.structured_json.has_value());
+  CheckHas(*non_interactive.structured_json, "non_interactive");
 }
 
 TEST_CASE(

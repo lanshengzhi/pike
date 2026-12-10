@@ -12,7 +12,7 @@ struct ErrorCodeEntry {
   std::string_view name;
 };
 
-constexpr std::array<ErrorCodeEntry, 23> kErrorCodeTable{{
+constexpr std::array<ErrorCodeEntry, 24> kErrorCodeTable{{
     {ErrorCode::kUnknown, "Unknown"},
     {ErrorCode::kInvalidArgument, "InvalidArgument"},
     {ErrorCode::kNotFound, "NotFound"},
@@ -36,6 +36,7 @@ constexpr std::array<ErrorCodeEntry, 23> kErrorCodeTable{{
     {ErrorCode::kDatabaseError, "DatabaseError"},
     {ErrorCode::kRecursionLimitExceeded, "RecursionLimitExceeded"},
     {ErrorCode::kBusy, "Busy"},
+    {ErrorCode::kValidationError, "ValidationError"},
 }};
 
 static_assert(
@@ -45,7 +46,7 @@ static_assert(
           return false;
         }
       }
-      return kErrorCodeTable.back().code == ErrorCode::kBusy;
+      return kErrorCodeTable.back().code == ErrorCode::kValidationError;
     }(),
     "kErrorCodeTable must stay aligned with ErrorCode enum values");
 

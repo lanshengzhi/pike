@@ -274,6 +274,37 @@ struct McpAuthRefreshResultWire {
   }
 };
 
+struct StructuredQuestionAnswerWire {
+  std::string question_id{};
+  std::vector<std::string> selected_values{};
+  std::optional<std::string> custom_text{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = StructuredQuestionAnswerWire;
+    return std::tuple{
+        Field("question_id", &T::question_id,
+              {.required = true, .non_empty = true}),
+        Field("selected_values", &T::selected_values),
+        Field("custom_text", &T::custom_text),
+    };
+  }
+};
+
+struct StructuredQuestionResultWire {
+  std::string outcome{};
+  std::vector<StructuredQuestionAnswerWire> answers{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = StructuredQuestionResultWire;
+    return std::tuple{
+        Field("outcome", &T::outcome, {.required = true, .non_empty = true}),
+        Field("answers", &T::answers),
+    };
+  }
+};
+
 struct ResolveInteractionParamsWire {
   std::string interaction_id{};
   std::string kind{};
@@ -285,6 +316,9 @@ struct ResolveInteractionParamsWire {
   std::string action{};
   std::optional<std::string> content_json{};
   std::optional<pike::json::RawJson> content{};
+  // structured_question fields:
+  std::string outcome{};
+  std::vector<StructuredQuestionAnswerWire> answers{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -299,6 +333,8 @@ struct ResolveInteractionParamsWire {
         Field("action", &T::action),
         Field("content_json", &T::content_json),
         Field("content", &T::content),
+        Field("outcome", &T::outcome),
+        Field("answers", &T::answers),
     };
   }
 };
@@ -741,6 +777,54 @@ void WriteMcpElicitationRequest(pike::json::Writer& w,
   w.EndObject();
 }
 
+void WriteStructuredQuestionInitialAnswer(
+    pike::json::Writer& w,
+    const std::optional<pike::tools::StructuredQuestionInitialAnswer>& opt) {
+  if (!opt.has_value()) {
+    return;
+  }
+  const auto& init = *opt;
+  if (const auto* s = std::get_if<std::string>(&init.value)) {
+    w.Field("initial_answer", *s);
+  } else if (const auto* arr =
+                 std::get_if<std::vector<std::string>>(&init.value)) {
+    w.StrArrayField("initial_answer", *arr);
+  }
+}
+
+void WriteStructuredQuestionRequest(
+    pike::json::Writer& w, const pike::tools::StructuredQuestionRequest& req) {
+  w.BeginObject();
+  w.Field("tool_call_id", req.tool_call_id);
+  w.BeginArray("questions");
+  for (const auto& q : req.questions) {
+    w.BeginObject();
+    w.Field("id", q.id);
+    w.Field("header", q.header);
+    w.Field("question", q.question);
+    if (!q.options.empty()) {
+      w.BeginArray("options");
+      for (const auto& opt : q.options) {
+        w.BeginObject();
+        w.Field("label", opt.label);
+        w.Field("description", opt.description);
+        w.OptField("value", opt.value);
+        w.OptField("preview", opt.preview);
+        w.EndObject();
+      }
+      w.EndArray();
+    }
+    w.Field("multi_select", q.multi_select);
+    w.OptField("min_selections", q.min_selections);
+    w.Field("allow_custom_answer", q.allow_custom_answer);
+    WriteStructuredQuestionInitialAnswer(w, q.initial_answer);
+    w.Field("required", q.required);
+    w.EndObject();
+  }
+  w.EndArray();
+  w.EndObject();
+}
+
 void WritePendingInteraction(pike::json::Writer& w,
                              const pike::session::PendingInteraction& p) {
   w.BeginObject();
@@ -755,6 +839,9 @@ void WritePendingInteraction(pike::json::Writer& w,
                  },
                  [&](const pike::session::McpElicitationInteraction& me) {
                    WriteMcpElicitationRequest(w, me.request);
+                 },
+                 [&](const pike::session::StructuredQuestionInteraction& sq) {
+                   WriteStructuredQuestionRequest(w, sq.request);
                  },
              },
              p.payload);
@@ -788,6 +875,20 @@ void WriteInteractionResolution(
             w.Field("action",
                     pike::tools::McpElicitationActionName(me.response.action));
             w.OptField("content_json", me.response.content_json);
+          },
+          [&](const pike::session::StructuredQuestionResolution& sq) {
+            w.Field("kind", sq.kKind);
+            w.Field("outcome", pike::tools::StructuredQuestionOutcomeName(
+                                   sq.response.outcome));
+            w.BeginArray("answers");
+            for (const auto& ans : sq.response.answers) {
+              w.BeginObject();
+              w.Field("question_id", ans.question_id);
+              w.StrArrayField("selected_values", ans.selected_values);
+              w.OptField("custom_text", ans.custom_text);
+              w.EndObject();
+            }
+            w.EndArray();
           },
       },
       res);
@@ -1154,6 +1255,31 @@ pike::Result<pike::tools::McpElicitationResponse> ParseMcpElicitationResponse(
   return resp;
 }
 
+pike::Result<pike::tools::StructuredQuestionResponse>
+ParseStructuredQuestionResponse(
+    std::string_view outcome_str,
+    const std::vector<host_wire::StructuredQuestionAnswerWire>& answers) {
+  const auto parsed_outcome =
+      pike::tools::ParseStructuredQuestionOutcome(outcome_str);
+  if (!parsed_outcome.has_value()) {
+    return pike::Fail(pike::ErrorCode::kValidationError,
+                      "invalid structured_question outcome '" +
+                          std::string{outcome_str} +
+                          "' (expected answered or cancelled)");
+  }
+  pike::tools::StructuredQuestionResponse resp{};
+  resp.outcome = *parsed_outcome;
+  resp.answers.reserve(answers.size());
+  for (const auto& a : answers) {
+    resp.answers.push_back(pike::tools::StructuredQuestionAnswer{
+        .question_id = a.question_id,
+        .selected_values = a.selected_values,
+        .custom_text = a.custom_text,
+    });
+  }
+  return resp;
+}
+
 pike::Result<pike::session::ProjectTrustAction> ParseProjectTrustAction(
     std::string_view raw) {
   using A = pike::session::ProjectTrustAction;
@@ -1279,6 +1405,8 @@ std::string_view ErrorCodeSnakeName(pike::ErrorCode code) noexcept {
       return "recursion_limit_exceeded";
     case pike::ErrorCode::kBusy:
       return "busy";
+    case pike::ErrorCode::kValidationError:
+      return "validation_error";
   }
   return "unknown";
 }
@@ -1757,6 +1885,7 @@ struct HostSessionEndpoint::Impl {
     enum class Kind : std::uint8_t {
       kToolApproval = 0,
       kMcpElicitation,
+      kStructuredQuestion,
       kMcpAuthRefresh,
     };
 
@@ -1854,6 +1983,8 @@ struct HostSessionEndpoint::Impl {
         return "tool_approval";
       case PendingHostRequest::Kind::kMcpElicitation:
         return "mcp_elicitation";
+      case PendingHostRequest::Kind::kStructuredQuestion:
+        return "structured_question";
       case PendingHostRequest::Kind::kMcpAuthRefresh:
         return "mcp_auth_refresh";
     }
@@ -1882,13 +2013,21 @@ struct HostSessionEndpoint::Impl {
       return {};
     }
     const std::string req_id = NextHostRequestId();
-    const bool is_approval =
-        std::holds_alternative<pike::session::ToolApprovalInteraction>(
-            interaction.payload);
     auto entry = std::make_shared<PendingHostRequest>();
     entry->request_id = req_id;
-    entry->kind = is_approval ? PendingHostRequest::Kind::kToolApproval
-                              : PendingHostRequest::Kind::kMcpElicitation;
+    entry->kind =
+        std::visit(pike::Overloaded{
+                       [](const pike::session::ToolApprovalInteraction&) {
+                         return PendingHostRequest::Kind::kToolApproval;
+                       },
+                       [](const pike::session::McpElicitationInteraction&) {
+                         return PendingHostRequest::Kind::kMcpElicitation;
+                       },
+                       [](const pike::session::StructuredQuestionInteraction&) {
+                         return PendingHostRequest::Kind::kStructuredQuestion;
+                       },
+                   },
+                   interaction.payload);
     entry->interaction_id = interaction.interaction_id;
     pending_host_requests.emplace(req_id, entry);
     interaction_to_host_req.emplace(interaction.interaction_id, req_id);
@@ -1910,6 +2049,9 @@ struct HostSessionEndpoint::Impl {
                    },
                    [&](const pike::session::McpElicitationInteraction& me) {
                      host_detail::WriteMcpElicitationRequest(w, me.request);
+                   },
+                   [&](const pike::session::StructuredQuestionInteraction& sq) {
+                     host_detail::WriteStructuredQuestionRequest(w, sq.request);
                    },
                },
                interaction.payload);
@@ -2255,6 +2397,49 @@ struct HostSessionEndpoint::Impl {
       if (!st.has_value()) {
         SendError(req_id, "host_response", st.error());
       }
+      return;
+    }
+
+    if (entry->kind == PendingHostRequest::Kind::kStructuredQuestion) {
+      HandleStructuredQuestionHostResponse(env, raw_result, *entry);
+    }
+  }
+
+  void HandleStructuredQuestionHostResponse(const host_wire::EnvelopeWire& env,
+                                            std::string_view raw_result,
+                                            const PendingHostRequest& entry) {
+    pike::tools::StructuredQuestionResponse resp{};
+    if (!env.ok) {
+      resp.outcome = pike::tools::StructuredQuestionOutcome::kCancelled;
+    } else {
+      host_wire::StructuredQuestionResultWire parsed{};
+      if (const auto st = pike::json::FromJsonString(
+              raw_result, parsed, host_wire::kLenientDecodePolicy);
+          !st.has_value()) {
+        SendError(env.id, "host_response", pike::ErrorCode::kValidationError,
+                  st.error().message);
+        return;
+      }
+      auto resp_res = host_detail::ParseStructuredQuestionResponse(
+          parsed.outcome, parsed.answers);
+      if (!resp_res.has_value()) {
+        SendError(env.id, "host_response", resp_res.error());
+        return;
+      }
+      resp = std::move(*resp_res);
+    }
+    const auto weak = lifetime.Weak();
+    const auto req_id = env.id;
+    const auto st = channel.Submit(
+        pike::session::SessionCommand{pike::session::ResolveInteraction{
+            .interaction_id = entry.interaction_id,
+            .resolution =
+                pike::session::StructuredQuestionResolution{
+                    .response = std::move(resp)},
+        }});
+    if (!weak.Alive()) return;
+    if (!st.has_value()) {
+      SendError(req_id, "host_response", st.error());
     }
   }
 
@@ -2852,6 +3037,15 @@ struct HostSessionEndpoint::Impl {
           return;
         }
         ri.resolution = pike::session::McpElicitationResolution{
+            .response = std::move(*resp)};
+      } else if (p.kind == "structured_question") {
+        auto resp =
+            host_detail::ParseStructuredQuestionResponse(p.outcome, p.answers);
+        if (!resp.has_value()) {
+          SendError(env.id, cmd, resp.error());
+          return;
+        }
+        ri.resolution = pike::session::StructuredQuestionResolution{
             .response = std::move(*resp)};
       } else {
         SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,

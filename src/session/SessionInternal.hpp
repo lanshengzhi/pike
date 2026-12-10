@@ -558,6 +558,7 @@ struct SessionCoordinator::Impl {
     enum class Kind : std::uint8_t {
       kToolApproval = 0,
       kMcpElicitation,
+      kStructuredQuestion,
     };
 
     Kind kind{Kind::kToolApproval};
@@ -571,6 +572,10 @@ struct SessionCoordinator::Impl {
         approval_complete{};
     pike::tools::McpElicitationRequest elicitation_request{};
     pike::tools::McpElicitationCallback elicitation_complete{};
+    pike::tools::StructuredQuestionRequest question_request{};
+    std::move_only_function<void(
+        pike::Result<pike::tools::StructuredQuestionResponse>)>
+        question_complete{};
     bool opened{false};
     bool settled{false};
   };
@@ -691,6 +696,11 @@ struct SessionCoordinator::Impl {
   pike::AsyncOp StartMcpElicitation(
       pike::tools::McpElicitationRequest request,
       pike::tools::McpElicitationCallback on_complete);
+  pike::AsyncOp StartStructuredQuestion(
+      pike::tools::StructuredQuestionRequest request,
+      std::move_only_function<
+          void(pike::Result<pike::tools::StructuredQuestionResponse>)>
+          on_complete);
   void AdvanceInteractionQueue();
   void ReevaluateOpenApproval();
   void CancelAllPendingInteractions(InteractionCloseReason reason,

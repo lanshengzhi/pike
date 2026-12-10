@@ -1098,8 +1098,33 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
                                  pike::CancelToken token) {
           return request_approval(weak, std::move(request), std::move(token));
         });
+    auto request_question = [](pike::WeakHandle<Impl> owner,
+                               pike::tools::StructuredQuestionRequest request,
+                               pike::CancelToken token)
+        -> pike::Task<pike::Result<pike::tools::StructuredQuestionResponse>> {
+      co_return co_await pike::AwaitAsyncOp<
+          pike::Result<pike::tools::StructuredQuestionResponse>>(
+          std::move(owner),
+          [req = std::move(request)](
+              Impl& cur,
+              std::move_only_function<void(
+                  pike::Result<pike::tools::StructuredQuestionResponse>)>
+                  done) mutable -> pike::AsyncOp {
+            return cur.StartStructuredQuestion(std::move(req), std::move(done));
+          },
+          []() -> pike::Result<pike::tools::StructuredQuestionResponse> {
+            return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
+          },
+          std::move(token));
+    };
+    pipeline.SetQuestionHandler(
+        [weak, request_question](pike::tools::StructuredQuestionRequest request,
+                                 pike::CancelToken token) {
+          return request_question(weak, std::move(request), std::move(token));
+        });
   } else {
     pipeline.SetApprovalHandler({});
+    pipeline.SetQuestionHandler({});
   }
 }
 
@@ -2403,6 +2428,69 @@ pike::AsyncOp SessionCoordinator::Impl::StartMcpElicitation(
   };
 }
 
+pike::AsyncOp SessionCoordinator::Impl::StartStructuredQuestion(
+    pike::tools::StructuredQuestionRequest request,
+    std::move_only_function<
+        void(pike::Result<pike::tools::StructuredQuestionResponse>)>
+        on_complete) {
+  if (!config.allow_interactions) {
+    if (on_complete) {
+      on_complete(
+          pike::Fail(pike::ErrorCode::kPermissionDenied,
+                     "ask_user is unavailable in non-interactive sessions"));
+    }
+    return {};
+  }
+  if (broker.State().status == SessionStatus::kClosed) {
+    if (on_complete) {
+      on_complete(pike::Fail(pike::ErrorCode::kCancelled, "session closed"));
+    }
+    return {};
+  }
+
+  auto entry = std::make_shared<PendingInteractionEntry>();
+  entry->kind = PendingInteractionEntry::Kind::kStructuredQuestion;
+  entry->seq = next_interaction_seq++;
+  entry->tool_call_id = request.tool_call_id;
+  entry->question_request = std::move(request);
+  entry->question_complete = std::move(on_complete);
+  interaction_queue.push_back(entry);
+
+  const auto weak = lifetime.Weak();
+  if (interaction_queue.size() == 1U) {
+    AdvanceInteractionQueue();
+  }
+  if (!weak.Alive() || entry->settled) {
+    return {};
+  }
+  return pike::AsyncOp{
+      .op = entry->seq,
+      .cancel =
+          [weak, entry]() {
+            if (entry->settled) {
+              return;
+            }
+            entry->settled = true;
+            entry->question_complete = {};
+            Impl* self = weak.Get();
+            if (self == nullptr) {
+              return;
+            }
+            std::erase(self->interaction_queue, entry);
+            if (entry->opened) {
+              self->Publish(InteractionResolved{
+                  .interaction_id = entry->interaction_id,
+                  .reason = InteractionCloseReason::kInterrupted,
+              });
+              if (!weak.Alive()) {
+                return;
+              }
+            }
+            self->AdvanceInteractionQueue();
+          },
+  };
+}
+
 void SessionCoordinator::Impl::AdvanceInteractionQueue() {
   if (advancing_interaction_queue) {
     return;
@@ -2455,7 +2543,7 @@ void SessionCoordinator::Impl::AdvanceInteractionQueue() {
                                                   front->approval_request},
               },
       });
-    } else {
+    } else if (front->kind == PendingInteractionEntry::Kind::kMcpElicitation) {
       // MCP elicitation/create MUST NEVER be auto-approved by Pike.
       front->interaction_id = "int_" + std::to_string(next_interaction_id++);
       front->turn_id = broker.State().active_turn_id;
@@ -2469,6 +2557,21 @@ void SessionCoordinator::Impl::AdvanceInteractionQueue() {
                   .payload =
                       McpElicitationInteraction{.request =
                                                     front->elicitation_request},
+              },
+      });
+    } else {
+      front->interaction_id = "int_" + std::to_string(next_interaction_id++);
+      front->turn_id = broker.State().active_turn_id;
+      front->opened = true;
+      Publish(InteractionOpened{
+          .interaction =
+              PendingInteraction{
+                  .interaction_id = front->interaction_id,
+                  .turn_id = front->turn_id,
+                  .tool_call_id = front->tool_call_id,
+                  .payload =
+                      StructuredQuestionInteraction{
+                          .request = front->question_request},
               },
       });
     }
@@ -2562,6 +2665,7 @@ void SessionCoordinator::Impl::CancelAllPendingInteractions(
     entry->settled = true;
     auto approval_cb = std::move(entry->approval_complete);
     auto elicitation_cb = std::move(entry->elicitation_complete);
+    auto question_cb = std::move(entry->question_complete);
     if (publish && entry->opened && weak.Alive()) {
       Publish(InteractionResolved{
           .interaction_id = entry->interaction_id,
@@ -2574,6 +2678,10 @@ void SessionCoordinator::Impl::CancelAllPendingInteractions(
     }
     if (elicitation_cb) {
       elicitation_cb(
+          pike::Fail(pike::ErrorCode::kCancelled, "interaction cancelled"));
+    }
+    if (question_cb) {
+      question_cb(
           pike::Fail(pike::ErrorCode::kCancelled, "interaction cancelled"));
     }
   }
@@ -2657,6 +2765,56 @@ Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
     if (!weak.Alive()) {
       if (cb) {
         cb(pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
+      }
+      return Ok();
+    }
+    if (cb) {
+      cb(response);
+    }
+    if (weak.Alive()) {
+      AdvanceInteractionQueue();
+    }
+    return Ok();
+  }
+
+  if (front->kind == PendingInteractionEntry::Kind::kStructuredQuestion) {
+    const auto* sq_res =
+        std::get_if<StructuredQuestionResolution>(&command.resolution);
+    if (sq_res == nullptr) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "resolution payload kind does not match pending interaction");
+    }
+    const pike::tools::StructuredQuestionResponse response = sq_res->response;
+    // Validate BEFORE popping/settling so invalid answers leave the pending
+    // interaction open for retry.
+    PIKE_TRY(pike::tools::ValidateStructuredQuestionResponse(
+        front->question_request, response));
+
+    const auto weak = lifetime.Weak();
+    interaction_queue.pop_front();
+    front->settled = true;
+    auto cb = std::move(front->question_complete);
+
+    const bool cancelled =
+        response.outcome == pike::tools::StructuredQuestionOutcome::kCancelled;
+    const InteractionCloseReason close_reason =
+        cancelled ? InteractionCloseReason::kInterrupted
+                  : InteractionCloseReason::kResponded;
+    Publish(InteractionResolved{
+        .interaction_id = front->interaction_id,
+        .reason = close_reason,
+        .resolution = command.resolution,
+    });
+    if (!weak.Alive()) {
+      if (cb) {
+        cb(pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
+      }
+      return Ok();
+    }
+    if (cancelled) {
+      (void)SubmitInterruptRun(InterruptRun{});
+      if (cb) {
+        cb(response);
       }
       return Ok();
     }
@@ -3725,6 +3883,7 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->pipeline.SetBackgroundJobStartedObserver({});
   impl_->pipeline.SetBackgroundJobCompletedObserver({});
   impl_->pipeline.SetApprovalHandler({});
+  impl_->pipeline.SetQuestionHandler({});
   impl_->CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
                                       false);
   impl_->TerminateBackgroundJobsForLeave("session_teardown", false);

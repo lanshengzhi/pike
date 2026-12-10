@@ -10,6 +10,7 @@
 #include "pike/support/Task.hpp"
 #include "pike/tools/BackgroundJob.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
+#include "pike/tools/StructuredQuestion.hpp"
 
 #include <chrono>
 #include <coroutine>
@@ -307,6 +308,9 @@ class ToolPipeline {
   using ToolApprovalHandler =
       std::function<pike::Task<pike::Result<ToolApprovalDecision>>(
           ToolApprovalRequest, pike::CancelToken)>;
+  using StructuredQuestionHandler =
+      std::function<pike::Task<pike::Result<StructuredQuestionResponse>>(
+          StructuredQuestionRequest, pike::CancelToken)>;
 
   struct Config {
     std::string workspace_root{};
@@ -322,6 +326,7 @@ class ToolPipeline {
     ExecutionPolicy execution_policy{};
     bool plan_mode{false};
     ToolApprovalHandler approval_handler{};
+    StructuredQuestionHandler question_handler{};
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ProgressObserver progress_observer{};
@@ -376,6 +381,7 @@ class ToolPipeline {
   void SetBackgroundJobCompletedObserver(
       BackgroundJobCompletedObserver observer);
   void SetApprovalHandler(ToolApprovalHandler handler);
+  void SetQuestionHandler(StructuredQuestionHandler handler);
 
   void SetExecutionPolicy(ExecutionPolicy policy);
   void SetPlanMode(bool enabled);

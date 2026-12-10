@@ -35,6 +35,7 @@ enum class ToolKind : std::uint8_t {
   kToolSearch,
   kToolCall,
   kCodemode,
+  kAskUser,
   kUpdateTodo,
   kProposePlan,
 };
@@ -119,6 +120,10 @@ struct CodemodeArgs {
   std::optional<std::uint64_t> max_output_tokens{};
 };
 
+struct AskUserArgs {
+  std::vector<StructuredQuestionItem> questions{};
+};
+
 struct TodoItemArg {
   std::optional<std::string> id{};
   std::string text{};
@@ -137,11 +142,10 @@ struct ProposePlanArgs {
   std::string plan_markdown{};
   bool operator==(const ProposePlanArgs&) const = default;
 };
-
 using ValidatedArgs =
     std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, BashStopArgs,
                  GrepParams, FindParams, LsParams, ToolSearchArgs, ToolCallArgs,
-                 CodemodeArgs, UpdateTodoArgs, ProposePlanArgs>;
+                 CodemodeArgs, AskUserArgs, UpdateTodoArgs, ProposePlanArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view> DefaultActiveToolNames(

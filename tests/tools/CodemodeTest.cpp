@@ -187,11 +187,25 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
       try { await tools.bash_stop({ id: "bg_1" }); } catch (e) { blocked = /Unknown tool|model-only/i.test(String(e)); }
       let descRejected = false;
       try { await describeTool("bash_stop"); } catch (_) { descRejected = true; }
-      return { blocked, descRejected, inAll: ALL_TOOLS.some(t => t.name === "bash_stop") };
+      let askBlocked = false;
+      try { await tools.ask_user({ questions: [{ id: "q1", header: "H", question: "Q?" }] }); } catch (e) { askBlocked = /Unknown tool|model-only/i.test(String(e)); }
+      let askDescRejected = false;
+      try { await describeTool("ask_user"); } catch (_) { askDescRejected = true; }
+      return {
+        blocked,
+        descRejected,
+        inAll: ALL_TOOLS.some(t => t.name === "bash_stop"),
+        askBlocked,
+        askDescRejected,
+        askInAll: ALL_TOOLS.some(t => t.name === "ask_user")
+      };
     )JS");
     CHECK(bstop_res.GetBool("blocked") == true);
     CHECK(bstop_res.GetBool("descRejected") == true);
     CHECK(bstop_res.GetBool("inAll") == false);
+    CHECK(bstop_res.GetBool("askBlocked") == true);
+    CHECK(bstop_res.GetBool("askDescRejected") == true);
+    CHECK(bstop_res.GetBool("askInAll") == false);
 
     // Planning kModelOnly tools (update_todo, propose_plan) are also blocked
     // from nested Script Execution and excluded from ALL_TOOLS /
@@ -253,10 +267,11 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     const auto only_schemas = only_h.pipeline.ToolSchemas();
     CHECK(FindToolSchema(only_h.pipeline, "codemode").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "bash_stop").has_value());
+    CHECK(FindToolSchema(only_h.pipeline, "ask_user").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "update_todo").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "propose_plan").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "model_only_ctrl").has_value());
-    CHECK(only_schemas.size() == 5U);
+    CHECK(only_schemas.size() == 6U);
     for (std::string_view hidden_direct :
          {"read", "bash", "edit", "write", "grep", "find", "direct_dyn_only"}) {
       CAPTURE(hidden_direct);
@@ -269,9 +284,9 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
         sc_only->description,
         {"read(", "bash(", "direct_dyn_only(", "structured: true", "lines",
          "entries", "next_offset", "truncated", "N\xE2\x86\x92"});
-    CheckContainsNone(
-        sc_only->description,
-        {"bash_stop(", "update_todo(", "propose_plan(", "model_only_ctrl("});
+    CheckContainsNone(sc_only->description,
+                      {"bash_stop(", "ask_user(", "update_todo(",
+                       "propose_plan(", "model_only_ctrl("});
     only_h.Write("mode_only.txt", "hello-only");
     const auto only_run = only_h.CodeJson(R"JS(
       const txt = await tools.read({ path: "mode_only.txt", structured: true });

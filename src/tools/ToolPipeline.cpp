@@ -530,6 +530,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
       execution_policy(config.execution_policy),
       plan_mode(config.plan_mode),
       approval_handler(std::move(config.approval_handler)),
+      question_handler(std::move(config.question_handler)),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
   if (!config.initial_active_tools.empty()) {
@@ -1126,6 +1127,61 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                 });
           },
           std::move(token));
+    case detail::ToolKind::kAskUser: {
+      auto handler = impl->question_handler;
+      if (!handler) {
+        ToolOutcome out = detail::FailOutcome(
+            call.request,
+            pike::MakeError(
+                pike::ErrorCode::kPermissionDenied,
+                "ask_user is unavailable in non-interactive sessions; "
+                "proceed with reasonable assumptions or state what "
+                "information is needed."));
+        pike::json::Writer w;
+        w.BeginObject();
+        w.Field("error", "non_interactive");
+        w.Field("message", out.error.message);
+        w.EndObject();
+        out.structured_json = w.Finish();
+        co_return out;
+      }
+      StructuredQuestionRequest qreq{
+          .tool_call_id = call.request.id,
+          .questions = std::get<detail::AskUserArgs>(call.args).questions,
+      };
+      const pike::Result<StructuredQuestionResponse> resp =
+          co_await handler(std::move(qreq), token);
+      if (token.IsCancelled() || !owner.Alive()) {
+        co_return CancelledOutcome(call.request);
+      }
+      if (!resp.has_value()) {
+        if (resp.error().code == pike::ErrorCode::kCancelled) {
+          co_return CancelledOutcome(call.request);
+        }
+        co_return detail::FailOutcome(call.request, resp.error());
+      }
+      if (resp->outcome == StructuredQuestionOutcome::kCancelled) {
+        co_return CancelledOutcome(call.request);
+      }
+      pike::json::Writer sw;
+      sw.BeginObject();
+      sw.Field("kind", "structured_question");
+      sw.Field("outcome", StructuredQuestionOutcomeName(resp->outcome));
+      sw.BeginArray("answers");
+      for (const auto& ans : resp->answers) {
+        sw.BeginObject();
+        sw.Field("question_id", ans.question_id);
+        sw.StrArrayField("selected_values", ans.selected_values);
+        sw.OptField("custom_text", ans.custom_text);
+        sw.EndObject();
+      }
+      sw.EndArray();
+      sw.EndObject();
+      std::string structured = sw.Finish();
+      ToolOutcome out = detail::OkOutcome(call.request, structured);
+      out.structured_json = std::move(structured);
+      co_return out;
+    }
   }
   co_return detail::FailOutcome(
       call.request,
@@ -1386,6 +1442,9 @@ void ToolPipeline::SetBackgroundJobCompletedObserver(
 }
 void ToolPipeline::SetApprovalHandler(ToolApprovalHandler handler) {
   impl_->approval_handler = std::move(handler);
+}
+void ToolPipeline::SetQuestionHandler(StructuredQuestionHandler handler) {
+  impl_->question_handler = std::move(handler);
 }
 void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
   impl_->execution_policy = std::move(policy);

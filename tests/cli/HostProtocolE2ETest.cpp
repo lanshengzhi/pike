@@ -173,8 +173,8 @@ TEST_CASE(
   // Unimplemented M2–M4 flags (and forbidden `concurrent_fork`) MUST NOT be
   // advertised.
   for (std::string_view future_cap :
-       {"structured_questions", "concurrent_fork", "media_blob_store",
-        "daemon_generate_text", "background_wait"}) {
+       {"concurrent_fork", "media_blob_store", "daemon_generate_text",
+        "background_wait"}) {
     CAPTURE(future_cap);
     CHECK_FALSE(caps.contains(std::string{future_cap}));
   }
@@ -1551,4 +1551,172 @@ TEST_CASE(
   CHECK(first_user_text == "Continue from handoff");
 
   client.Close();
+}
+
+TEST_CASE(
+    "Host Protocol E2E: ask_user Structured Question round-trip, "
+    "validation_error retry, cancel, and disconnect") {
+  TempDir ws;
+  TempDir agent;
+  TempDir mock_dir;
+
+  const std::string ask_args = R"({
+    "questions": [
+      {
+        "id": "q_mode",
+        "header": "Mode",
+        "question": "Select two modes",
+        "options": [
+          {"label": "Fast", "description": "Fast mode", "value": "fast"},
+          {"label": "Safe", "description": "Safe mode", "value": "safe"}
+        ],
+        "multi_select": true,
+        "min_selections": 2,
+        "allow_custom_answer": false,
+        "initial_answer": ["fast"],
+        "required": true
+      }
+    ]
+  })";
+
+  // Round-trip + validation_error retry + cancelled run.
+  WriteFile(mock_dir.Path() + "/turn-0.sse",
+            MakeMockToolCallTurnSse("ask_1", "ask_user", ask_args, ""));
+  WriteFile(mock_dir.Path() + "/turn-1.sse",
+            MakeMockTextTurnSse("Thanks for answering!"));
+  WriteFile(mock_dir.Path() + "/turn-2.sse",
+            MakeMockToolCallTurnSse("ask_2", "ask_user", ask_args, ""));
+  WriteFile(mock_dir.Path() + "/turn-3.sse",
+            MakeMockTextTurnSse("Should not reach after cancel"));
+
+  EventLoop loop;
+  HostTestClient client{loop};
+  REQUIRE(
+      client.SpawnStdio({"--mode", "host", "--no-session"},
+                        {"PIKE_AGENT_DIR=" + agent.Path(), "PIKE_PROVIDER=mock",
+                         "PIKE_MOCK_SSE_DIR=" + mock_dir.Path()},
+                        ws.Path()));
+
+  client.SendRequest("init-1", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "full");
+  });
+  const auto init_resp = ParseJson(client.WaitResponse("init-1"));
+  REQUIRE(init_resp.GetBool("success") == true);
+  const auto caps = ExtractStringSet(
+      RequireField(RequireField(init_resp, "data"), "capabilities"));
+  CHECK(caps.contains("structured_questions"));
+  (void)client.WaitEvent("snapshot");
+
+  // 1. Trigger ask_user and verify host_request(structured_question).
+  client.SendRequest("p1", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "ask me"); });
+  REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
+
+  const auto hr = ParseJson(client.WaitHostRequest("structured_question"));
+  const std::string hr_id{hr.GetString("id").value_or("")};
+  const std::string interaction_id{hr.GetString("interaction_id").value_or("")};
+  REQUIRE_FALSE(hr_id.empty());
+  REQUIRE_FALSE(interaction_id.empty());
+  CHECK(hr.GetString("tool_call_id") == "ask_1");
+  const auto payload = RequireField(hr, "payload");
+  const auto questions = RequireArray(payload, "questions");
+  REQUIRE(questions.size() == 1U);
+  CHECK(questions[0].GetString("id") == "q_mode");
+  CHECK(questions[0].GetBool("allow_custom_answer") == false);
+
+  // 2. Submit malformed answer (fewer than min_selections) -> validation_error
+  // without dropping the pending interaction.
+  client.SendHostResponseOk(hr_id, [](json::Writer& w) {
+    w.Field("outcome", "answered");
+    w.BeginArray("answers");
+    w.BeginObject();
+    w.Field("question_id", "q_mode");
+    w.StrArrayField("selected_values", std::vector<std::string>{"fast"});
+    w.EndObject();
+    w.EndArray();
+  });
+  {
+    const auto err_resp = ParseJson(client.WaitResponse(hr_id));
+    CHECK(err_resp.GetBool("success") == false);
+    CHECK(err_resp.GetString("error_code") == "validation_error");
+  }
+
+  // Interaction MUST still be open in snapshot.
+  client.SendRequest("snap-check", "get_snapshot");
+  {
+    const auto snap_resp = ParseJson(client.WaitResponse("snap-check"));
+    REQUIRE(snap_resp.GetBool("success") == true);
+    const auto pending =
+        RequireArray(RequireField(RequireField(snap_resp, "data"), "snapshot"),
+                     "pending_interactions");
+    REQUIRE(pending.size() == 1U);
+    CHECK(pending[0].GetString("interaction_id") == interaction_id);
+    CHECK(pending[0].GetString("kind") == "structured_question");
+  }
+
+  // 3. Re-submit valid answer on the SAME host_request id -> succeeds!
+  client.SendHostResponseOk(hr_id, [](json::Writer& w) {
+    w.Field("outcome", "answered");
+    w.BeginArray("answers");
+    w.BeginObject();
+    w.Field("question_id", "q_mode");
+    w.StrArrayField("selected_values",
+                    std::vector<std::string>{"fast", "safe"});
+    w.EndObject();
+    w.EndArray();
+  });
+  const auto fin1 = ParseJson(client.WaitPatch("run_finished"));
+  CHECK(JsonPath(fin1, "patch").GetString("outcome") == "completed");
+
+  // 4. Trigger second ask_user and resolve with outcome: "cancelled" ->
+  // emits interaction_cancelled + run_finished(aborted).
+  client.SendRequest("p2", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "ask again"); });
+  REQUIRE(ParseJson(client.WaitResponse("p2")).GetBool("success") == true);
+  const auto hr2 = ParseJson(client.WaitHostRequest("structured_question"));
+  const std::string hr2_id{hr2.GetString("id").value_or("")};
+  REQUIRE_FALSE(hr2_id.empty());
+
+  client.SendHostResponseOk(
+      hr2_id, [](json::Writer& w) { w.Field("outcome", "cancelled"); });
+  std::vector<std::string> cancel_frames;
+  const auto fin2 = ParseJson(client.WaitPatch("run_finished", &cancel_frames));
+  CHECK(JsonPath(fin2, "patch").GetString("outcome") == "aborted");
+  bool saw_interaction_cancelled = false;
+  for (const auto& line : cancel_frames) {
+    const auto doc = ParseJson(line);
+    if (doc.GetString("type") == "event" &&
+        doc.GetString("event") == "interaction_cancelled" &&
+        doc.GetString("kind") == "structured_question") {
+      saw_interaction_cancelled = true;
+    }
+  }
+  CHECK(saw_interaction_cancelled);
+
+  client.Close();
+
+  // 5. Transport disconnect while structured_question is pending cleanly
+  // interrupts and exits without hanging.
+  TempDir mock_disc;
+  WriteFile(mock_disc.Path() + "/turn-0.sse",
+            MakeMockToolCallTurnSse("ask_disc", "ask_user", ask_args, ""));
+  HostTestClient disc_client{loop};
+  REQUIRE(disc_client.SpawnStdio(
+      {"--mode", "host", "--no-session"},
+      {"PIKE_AGENT_DIR=" + agent.Path(), "PIKE_PROVIDER=mock",
+       "PIKE_MOCK_SSE_DIR=" + mock_disc.Path()},
+      ws.Path()));
+  disc_client.SendRequest("init-d", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+  });
+  REQUIRE(ParseJson(disc_client.WaitResponse("init-d")).GetBool("success") ==
+          true);
+  (void)disc_client.WaitEvent("snapshot");
+  disc_client.SendRequest("p-d", "submit_prompt",
+                          [](json::Writer& w) { w.Field("prompt", "disc"); });
+  REQUIRE(ParseJson(disc_client.WaitResponse("p-d")).GetBool("success") ==
+          true);
+  (void)disc_client.WaitHostRequest("structured_question");
+  disc_client.AbruptClose();
 }
