@@ -167,16 +167,14 @@ TEST_CASE(
   CHECK_FALSE(init_data.GetString("pike_version").value_or("").empty());
 
   const auto caps = ExtractStringSet(RequireField(init_data, "capabilities"));
-  for (std::string_view expected : kM1HostCapabilities) {
+  ForEachHostCapability([&](std::string_view expected) {
     CHECK(caps.contains(std::string{expected}));
-  }
-  CHECK(caps.contains("fork_session"));
+  });
   // Unimplemented M2–M4 flags (and forbidden `concurrent_fork`) MUST NOT be
   // advertised.
   for (std::string_view future_cap :
-       {"plan_mode", "structured_questions", "concurrent_fork",
-        "context_handoff", "media_blob_store", "daemon_generate_text",
-        "background_wait"}) {
+       {"structured_questions", "concurrent_fork", "context_handoff",
+        "media_blob_store", "daemon_generate_text", "background_wait"}) {
     CAPTURE(future_cap);
     CHECK_FALSE(caps.contains(std::string{future_cap}));
   }
@@ -1155,6 +1153,117 @@ TEST_CASE(
   const auto fbad_resp = ParseJson(client.WaitResponse("fork-bad"));
   CHECK(fbad_resp.GetBool("success") == false);
   CHECK(fbad_resp.GetString("error_code") == "invalid_argument");
+
+  client.Close();
+}
+
+TEST_CASE(
+    "Host Protocol E2E: Plan Mode capability, set_plan_mode, /plan, "
+    "metadata_only snapshot, and read-only ceiling") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  WriteFile(cli.Root() + "/readme.txt", "hello plan mode\n");
+
+  const std::string sse_dir = cli.Root() + "/mock_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse",
+            MakeMockToolCallTurnSse("call_w_plan", "write",
+                                    R"({"path":"blocked.txt",)",
+                                    R"("content":"nope"})"));
+  WriteFile(sse_dir + "/turn-1.sse",
+            MakeMockTextTurnSse("Plan mode denied write cleanly."));
+
+  const auto env = cli.Env({
+      "PIKE_MOCK_SSE_DIR=" + sse_dir,
+      "PIKE_MOCK_MODELS=[{\"id\":\"mock-plan\",\"provider\":\"mock\","
+      "\"context_window\":128000}]",
+  });
+
+  HostTestClient client{loop};
+  REQUIRE(client.SpawnStdio({"--mode", "host", "--no-session", "--no-mcp",
+                             "--provider", "mock", "--model", "mock/mock-plan"},
+                            env, cli.Root()));
+
+  // 1. initialize advertises `plan_mode` capability on protocol_version 1 and
+  // metadata_only snapshot projects `plan_mode: false`.
+  client.SendRequest("init-pm", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "metadata_only");
+  });
+  const auto init_resp = ParseJson(client.WaitResponse("init-pm"));
+  REQUIRE(init_resp.GetBool("success") == true);
+  const auto init_data = RequireField(init_resp, "data");
+  CHECK(init_data.GetUint64("protocol_version") == kHostProtocolVersion);
+  const auto caps = ExtractStringSet(RequireField(init_data, "capabilities"));
+  CHECK(caps.contains("plan_mode"));
+
+  const auto snap0_ev = ParseJson(client.WaitEvent("snapshot"));
+  CHECK(RequireField(snap0_ev, "snapshot").GetBool("plan_mode") == false);
+
+  // 2. get_commands advertises built-in `plan` and `compact`.
+  client.SendRequest("cmds-1", "get_commands");
+  const auto cmds_resp = ParseJson(client.WaitResponse("cmds-1"));
+  REQUIRE(cmds_resp.GetBool("success") == true);
+  bool saw_builtin_plan = false;
+  const auto* cmds_arr =
+      RequireField(RequireField(cmds_resp, "data"), "commands").AsArray();
+  REQUIRE(cmds_arr != nullptr);
+  for (const auto& c : *cmds_arr) {
+    if (c.GetString("name") == "plan" && c.GetString("source") == "builtin") {
+      saw_builtin_plan = true;
+    }
+  }
+  CHECK(saw_builtin_plan);
+
+  // 3. set_plan_mode(true) returns {plan_mode:true, changed:true} and emits
+  // plan_mode_changed patch; redundant set_plan_mode(true) returns
+  // changed:false.
+  client.SendRequest("pm-on", "set_plan_mode",
+                     [](json::Writer& w) { w.Field("plan_mode", true); });
+  const auto on_resp = ParseJson(client.WaitResponse("pm-on"));
+  REQUIRE(on_resp.GetBool("success") == true);
+  CHECK(JsonPath(on_resp, "data").GetBool("plan_mode") == true);
+  CHECK(JsonPath(on_resp, "data").GetBool("changed") == true);
+  const auto pm_patch = ParseJson(client.WaitPatch("plan_mode_changed"));
+  CHECK(JsonPath(pm_patch, "patch").GetBool("plan_mode") == true);
+
+  client.SendRequest("pm-noop", "set_plan_mode",
+                     [](json::Writer& w) { w.Field("plan_mode", true); });
+  const auto noop_resp = ParseJson(client.WaitResponse("pm-noop"));
+  REQUIRE(noop_resp.GetBool("success") == true);
+  CHECK(JsonPath(noop_resp, "data").GetBool("plan_mode") == true);
+  CHECK(JsonPath(noop_resp, "data").GetBool("changed") == false);
+
+  // 4. `/plan off` toggles plan_mode to false without starting a run.
+  client.SendRequest("slash-off", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "/plan off"); });
+  REQUIRE(ParseJson(client.WaitResponse("slash-off")).GetBool("success") ==
+          true);
+  const auto off_patch = ParseJson(client.WaitPatch("plan_mode_changed"));
+  CHECK(JsonPath(off_patch, "patch").GetBool("plan_mode") == false);
+
+  // 5. `/plan inspect and do not write` enables Plan Mode and runs prompt;
+  // write tool call is hard-denied by Plan Mode ceiling.
+  client.SendRequest("slash-run", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "/plan inspect and do not write");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("slash-run")).GetBool("success") ==
+          true);
+  const auto re_on_patch = ParseJson(client.WaitPatch("plan_mode_changed"));
+  CHECK(JsonPath(re_on_patch, "patch").GetBool("plan_mode") == true);
+  std::vector<std::string> run_frames;
+  const auto fin = ParseJson(client.WaitPatch("run_finished", &run_frames));
+  CHECK(JsonPath(fin, "patch").GetString("outcome") == "completed");
+  CHECK_FALSE(std::filesystem::exists(cli.Root() + "/blocked.txt"));
+
+  // metadata_only snapshot reflects plan_mode: true after the run.
+  client.SendRequest("snap-meta", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "metadata_only");
+  });
+  const auto meta_resp = ParseJson(client.WaitResponse("snap-meta"));
+  REQUIRE(meta_resp.GetBool("success") == true);
+  CHECK(RequireField(RequireField(meta_resp, "data"), "snapshot")
+            .GetBool("plan_mode") == true);
 
   client.Close();
 }

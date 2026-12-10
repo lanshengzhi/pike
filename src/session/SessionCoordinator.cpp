@@ -33,6 +33,46 @@
 #include <vector>
 
 namespace pike::session {
+
+RuntimeContextDeltaRecord MakePlanModeDeltaRecord(bool enabled) {
+  return RuntimeContextDeltaRecord{
+      .kind = "plan_mode_changed",
+      .content = enabled
+                     ? "Plan Mode is now active (read-only). Inspect the "
+                       "workspace and propose a plan without editing files. "
+                       "Write/edit tools and non-exempt mutating MCP tools are "
+                       "denied, and bash requires explicit operator approval."
+                     : "Plan Mode is now inactive. Normal workspace execution "
+                       "policy applies.",
+      .timestamp_ms = detail::NowMs(),
+      .details_json =
+          enabled ? R"({"plan_mode":true})" : R"({"plan_mode":false})",
+  };
+}
+
+std::optional<bool> ReplayPlanModeFromLineage(
+    std::span<const HistoryEntry* const> lineage) {
+  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
+    const HistoryEntry* entry = *it;
+    if (entry == nullptr || !entry->record) {
+      continue;
+    }
+    const auto* delta =
+        std::get_if<RuntimeContextDeltaRecord>(entry->record.get());
+    if (delta == nullptr || delta->kind != "plan_mode_changed" ||
+        delta->details_json.empty()) {
+      continue;
+    }
+    auto doc = pike::json::ParseDoc(delta->details_json);
+    if (doc.has_value()) {
+      if (const auto pm = doc->Root().GetBool("plan_mode"); pm.has_value()) {
+        return pm;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 namespace coord_detail {
 
 std::vector<std::string> ProjectLineage(const Lineage& lineage) {
@@ -413,6 +453,12 @@ ReadModelBase BuildInitialReadModel(
   }
   base.active_background_jobs = pipeline.ActiveBackgroundJobs();
   base.execution_policy = config.execution_policy;
+  const bool effective_plan_mode =
+      ReplayPlanModeFromLineage(history.ActiveLineage())
+          .value_or(config.plan_mode);
+  config.plan_mode = effective_plan_mode;
+  pipeline.SetPlanMode(effective_plan_mode);
+  base.plan_mode = effective_plan_mode;
   const TurnTelemetryOptions tel_opts =
       ResolveTelemetryOptions(config, models, current_resources, std::nullopt);
   base.context_occupancy = ComputeContextOccupancy(base, tel_opts);
@@ -592,6 +638,7 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                              std::is_same_v<T, SetThinkingLevel> ||
                              std::is_same_v<T, SetCachePolicy> ||
                              std::is_same_v<T, SetExecutionPolicy> ||
+                             std::is_same_v<T, SetPlanMode> ||
                              std::is_same_v<T, ResolveInteraction> ||
                              std::is_same_v<T, SetQueueMode> ||
                              std::is_same_v<T, SetAutoCompaction> ||
@@ -1436,6 +1483,10 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   if (const auto latest = coord_detail::LatestActiveLineageTurnId(preview)) {
     next_tel = ComputeTurnTelemetry(preview, *latest, tel_opts);
   }
+  const bool next_plan_mode =
+      ReplayPlanModeFromLineage(history.ActiveLineage()).value_or(false);
+  config.plan_mode = next_plan_mode;
+  pipeline.SetPlanMode(next_plan_mode);
   auto next_todo = ReplayTodoList(preview);
   auto next_plan = ReplayProposedPlan(preview);
   Publish(SessionReplaced{
@@ -1453,6 +1504,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .model = !ctx.model_id.empty() ? ctx.model_id : config.model,
       .thinking_level =
           coord_detail::EffectiveThinkingLevel(ctx, config.thinking),
+      .plan_mode = next_plan_mode,
       .persisted = owned && owned->store && owned->store->is_persisted(),
       .active_cursor = std::string{history.active_cursor()},
       .lineage = std::move(next_lineage),
@@ -1712,6 +1764,41 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
 
 // ---- Command handlers -------------------------------------------------------
 
+namespace {
+
+struct ParsedPlanSlashCommand {
+  bool target_plan_mode{false};
+  std::optional<std::string> follow_on_prompt{};
+};
+
+std::optional<ParsedPlanSlashCommand> TryParsePlanSlashCommand(
+    std::string_view raw_prompt, bool current_plan_mode) {
+  const std::string_view trimmed = pike::TrimAscii(raw_prompt);
+  if (!trimmed.starts_with("/plan")) {
+    return std::nullopt;
+  }
+  const std::string_view rest = trimmed.substr(5U);
+  if (rest.empty()) {
+    return ParsedPlanSlashCommand{.target_plan_mode = !current_plan_mode};
+  }
+  const char sep = rest.front();
+  if (sep != ' ' && sep != '\t' && sep != '\n' && sep != '\r') {
+    return std::nullopt;
+  }
+  const std::string_view arg = pike::TrimAscii(rest);
+  if (arg.empty()) {
+    return ParsedPlanSlashCommand{.target_plan_mode = !current_plan_mode};
+  }
+  if (arg == "on") {
+    return ParsedPlanSlashCommand{.target_plan_mode = true};
+  }
+  if (arg == "off") {
+    return ParsedPlanSlashCommand{.target_plan_mode = false};
+  }
+  return ParsedPlanSlashCommand{.target_plan_mode = true,
+                                .follow_on_prompt = std::string{arg}};
+}
+
 std::optional<std::string> ParseCompactSlashCommand(std::string_view raw) {
   auto is_ws = [](char ch) {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
@@ -1727,8 +1814,40 @@ std::optional<std::string> ParseCompactSlashCommand(std::string_view raw) {
   return std::string{raw};
 }
 
+}  // namespace
 Result<void> SessionCoordinator::Impl::SubmitPromptRun(
     const SubmitPrompt& command) {
+  if (const auto parsed_plan =
+          TryParsePlanSlashCommand(command.prompt, config.plan_mode)) {
+    if (!parsed_plan->follow_on_prompt.has_value()) {
+      return SubmitSetPlanMode(
+          SetPlanMode{.plan_mode = parsed_plan->target_plan_mode});
+    }
+    if (command.reject_if_busy &&
+        (HasActiveWork() || !broker.State().queued_prompts.empty())) {
+      return Fail(ErrorCode::kBusy, "Prompt already in progress");
+    }
+    const auto weak = lifetime.Weak();
+    PIKE_TRY(SubmitSetPlanMode(
+        SetPlanMode{.plan_mode = parsed_plan->target_plan_mode}));
+    if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+      return Ok();
+    }
+    SubmitPrompt rewritten = command;
+    rewritten.prompt = *parsed_plan->follow_on_prompt;
+    if (HasActiveWork()) {
+      return EnqueuePrompt(rewritten);
+    }
+    const std::string expanded = ExpandUserPrompt(rewritten.prompt);
+    const std::string turn_id = detail::GenerateSessionId();
+    last_run_error.reset();
+    Publish(PromptAdmitted{.prompt = expanded, .turn_id = turn_id});
+    if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+      return Ok();
+    }
+    StartPromptRun(turn_id, expanded, rewritten.images);
+    return Ok();
+  }
   if (command.reject_if_busy &&
       (HasActiveWork() || !broker.State().queued_prompts.empty())) {
     return Fail(ErrorCode::kBusy, "Prompt already in progress");
@@ -2284,6 +2403,26 @@ Result<void> SessionCoordinator::Impl::SubmitSetExecutionPolicy(
   return Ok();
 }
 
+Result<void> SessionCoordinator::Impl::SubmitSetPlanMode(
+    const SetPlanMode& command) {
+  if (command.plan_mode == config.plan_mode) {
+    return Ok();
+  }
+  const auto weak = lifetime.Weak();
+  config.plan_mode = command.plan_mode;
+  pipeline.SetPlanMode(command.plan_mode);
+  PIKE_TRY(CommitRecord(MakePlanModeDeltaRecord(command.plan_mode)));
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  Publish(PlanModeChanged{.plan_mode = command.plan_mode});
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  ReevaluateOpenApproval();
+  return Ok();
+}
+
 Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
     const ResolveInteraction& command) {
   if (command.interaction_id.empty()) {
@@ -2489,7 +2628,8 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
              .model = config.model,
              .system_prompt = config.system_prompt,
              .fallback_tools = pipeline.ToolSchemas(),
-             .custom_instructions = std::move(instructions)},
+             .custom_instructions = std::move(instructions),
+             .reemit_active_plan_mode = config.plan_mode},
             [weak]() { return weak.Alive(); },
             [this](const ConversationRecord& rec) -> pike::Status {
               PIKE_TRY(CommitRecord(rec));
@@ -3174,6 +3314,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           [&](const SetExecutionPolicy& c) {
             return SubmitSetExecutionPolicy(c);
           },
+          [&](const SetPlanMode& c) { return SubmitSetPlanMode(c); },
           [&](const ResolveInteraction& c) {
             return SubmitResolveInteraction(c);
           },

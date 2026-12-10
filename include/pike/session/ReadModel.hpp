@@ -272,6 +272,9 @@ struct ReadModelBase {
   // Active declarative Execution Policy governing Tool Pipeline calls.
   // Strictly orthogonal to Project Trust (`resources.project_trusted`).
   pike::tools::ExecutionPolicy execution_policy{};
+  // Active session-scoped Plan Mode state (read-only planning ceiling above
+  // Execution Policy, ADR-0006).
+  bool plan_mode{false};
   // Open Interaction Requests awaiting operator / External Host resolution
   // (FIFO-serialized for Tool Approvals).
   std::vector<PendingInteraction> pending_interactions{};
@@ -581,6 +584,7 @@ struct SessionReplaced {
   std::string provider{};
   std::string model{};
   std::string thinking_level{"off"};
+  bool plan_mode{false};
   bool persisted{true};
   std::string active_cursor{};
   std::vector<std::string> lineage{};
@@ -656,6 +660,14 @@ struct ExecutionPolicyChanged {
   bool operator==(const ExecutionPolicyChanged&) const = default;
 };
 
+// Published whenever session-scoped Plan Mode transitions via SetPlanMode or
+// `/plan`.
+struct PlanModeChanged {
+  static constexpr std::string_view kKind = "plan_mode_changed";
+  bool plan_mode{false};
+  bool operator==(const PlanModeChanged&) const = default;
+};
+
 // Published when an Interaction Request enters `pending_interactions` and
 // awaits operator / External Host resolution.
 struct InteractionOpened {
@@ -718,8 +730,8 @@ using ReadModelPatchPayload = std::variant<
     CompactionStarted, CompactionFinished, CompactionCompleted,
     SessionSettingsChanged, RunFinished, SessionReplaced,
     SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
-    TurnTelemetryUpdated, ExecutionPolicyChanged, InteractionOpened,
-    InteractionResolved, TodoListUpdated, ProposedPlanDelta,
+    TurnTelemetryUpdated, ExecutionPolicyChanged, PlanModeChanged,
+    InteractionOpened, InteractionResolved, TodoListUpdated, ProposedPlanDelta,
     ProposedPlanCommitted, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
@@ -848,6 +860,7 @@ struct ForkableUserMessage {
 enum class ResourceCommandSource : std::uint8_t {
   kPrompt = 0,
   kSkill,
+  kBuiltin,
 };
 
 // One slash-invocable prompt template or skill command derived from

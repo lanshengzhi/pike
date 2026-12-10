@@ -233,6 +233,15 @@ struct SetExecutionPolicy {
   pike::tools::ExecutionPolicy policy{};
 };
 
+// Toggles session-scoped Plan Mode (read-only planning state, ADR-0006)
+// anytime while the session is open. Appends a RuntimeContextDeltaRecord
+// (`kind: "plan_mode_changed"`) only on actual state transitions, preserves
+// immutable Session Genesis, and immediately re-evaluates open approvals.
+struct SetPlanMode {
+  static constexpr std::string_view kKind = "set_plan_mode";
+  bool plan_mode{false};
+};
+
 // Resolves one open Interaction Request (such as a Tool Approval) by
 // `interaction_id`. Allowed anytime while the session is open.
 struct ResolveInteraction {
@@ -245,16 +254,15 @@ struct CloseSession {
   static constexpr std::string_view kKind = "close_session";
 };
 
-using SessionCommand =
-    std::variant<SubmitPrompt, InterruptRun, ResumeRun, SwitchBranch,
-                 RunUserBash, AbortUserBash, StopBackgroundJob, SwitchModel,
-                 SetThinkingLevel, SetCachePolicy, SetExecutionPolicy,
-                 ResolveInteraction, CompactSession, SetAutoCompaction,
-                 SetQueueMode, SetAutoRetry, AbortRetry, AppendBranchSummary,
-                 ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
-                 SetEntryLabel, ForkSession, CloneSession, ImportSession,
-                 ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
-                 ReconcileMcpServers, UpdateUserSettings, CloseSession>;
+using SessionCommand = std::variant<
+    SubmitPrompt, InterruptRun, ResumeRun, SwitchBranch, RunUserBash,
+    AbortUserBash, StopBackgroundJob, SwitchModel, SetThinkingLevel,
+    SetCachePolicy, SetExecutionPolicy, SetPlanMode, ResolveInteraction,
+    CompactSession, SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
+    AppendBranchSummary, ClearQueuedPrompts, NewSession, ResumeSession,
+    SetSessionName, SetEntryLabel, ForkSession, CloneSession, ImportSession,
+    ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
+    ReconcileMcpServers, UpdateUserSettings, CloseSession>;
 
 inline constexpr auto kSessionCommandKinds =
     variant_detail::MakeVariantKinds<SessionCommand>(

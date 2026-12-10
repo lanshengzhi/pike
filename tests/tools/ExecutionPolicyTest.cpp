@@ -1,5 +1,7 @@
 #include "TestDsl.hpp"
+#include "pike/frontend/SessionSpec.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/JsonCodec.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -201,8 +203,10 @@ TEST_CASE(
   policy.mcp_server_rules["t3-code"] = McpServerPolicyRule{
       .read_only = PolicyDisposition::kAllow,
       .mutating = PolicyDisposition::kAsk,
-      .tool_rules = {{"delegate_task", PolicyDisposition::kAllow},
-                     {"dangerous_op", PolicyDisposition::kDeny}},
+      .tool_rules = {{"delegate_task",
+                      ToolPolicyRule{PolicyDisposition::kAllow}},
+                     {"dangerous_op",
+                      ToolPolicyRule{PolicyDisposition::kDeny}}},
   };
 
   ToolPipeline pipe{loop,
@@ -676,7 +680,7 @@ TEST_CASE(
 
     // 1. tool_rules["read"] = kAsk overrides FullAccess read_workspace=kAllow.
     ExecutionPolicy ask_read = ExecutionPolicy::FullAccess();
-    ask_read.tool_rules["read"] = PolicyDisposition::kAsk;
+    ask_read.tool_rules["read"] = ToolPolicyRule{PolicyDisposition::kAsk};
     ToolPipeline pipe{
         loop,
         {.workspace_root = ws.Path(),
@@ -697,7 +701,7 @@ TEST_CASE(
     // (including outside workspace) without prompting.
     prompts.clear();
     ExecutionPolicy allow_write = ExecutionPolicy::ApprovalRequired();
-    allow_write.tool_rules["write"] = PolicyDisposition::kAllow;
+    allow_write.tool_rules["write"] = ToolPolicyRule{PolicyDisposition::kAllow};
     pipe.SetExecutionPolicy(allow_write);
     auto w1 = ExecuteBatchSync(
         loop, pipe,
@@ -712,12 +716,346 @@ TEST_CASE(
 
     // 3. tool_rules["read"] = kDeny rejects workspace reads outright.
     ExecutionPolicy deny_read = ExecutionPolicy::FullAccess();
-    deny_read.tool_rules["read"] = PolicyDisposition::kDeny;
+    deny_read.tool_rules["read"] = ToolPolicyRule{PolicyDisposition::kDeny};
     pipe.SetExecutionPolicy(deny_read);
     auto r2 = ExecuteBatchSync(
         loop, pipe, Reqs{EpReq("r2", "read", R"({"path":"in.txt"})")});
     REQUIRE(r2.size() == 1U);
     CHECK_FALSE(r2[0].success);
     CHECK(prompts.empty());
+  }
+}
+
+TEST_CASE("ExecutionPolicy: Plan Mode read-only ceiling and exemptions") {
+  SUBCASE(
+      "read-only and planning tools stay allowed while write/edit hard-deny "
+      "and bash downgrades to mandatory ask") {
+    TempDir ws;
+    TempDir outside;
+    WriteFile(ws.Path() + "/file.txt", "alpha\nbeta\n");
+    WriteFile(outside.Path() + "/ext.txt", "external\n");
+
+    EventLoop loop;
+    std::vector<ToolApprovalRequest> prompts;
+    ExecutionPolicy policy = ExecutionPolicy::FullAccess();
+    policy.tool_rules["write"] = ToolPolicyRule{PolicyDisposition::kAllow};
+    policy.tool_rules["edit"] = ToolPolicyRule{PolicyDisposition::kAllow};
+
+    ToolPipeline pipe{
+        loop,
+        {.workspace_root = ws.Path(),
+         .execution_policy = policy,
+         .plan_mode = true,
+         .approval_handler = RecordingHandler(prompts, [](const auto&) {
+           return ToolApprovalDecision{
+               .kind = ToolApprovalDecisionKind::kAcceptForSession};
+         })}};
+
+    // Pre-existing session grants must not bypass Plan Mode ceiling.
+    pipe.AddSessionGrants(std::array{
+        SessionGrant{.kind = SessionGrantKind::kWorkspaceEdits},
+        SessionGrant{.kind = SessionGrantKind::kBash},
+    });
+
+    // Planning tool names (not yet built-in, registered dynamically for gate
+    // check) remain allowed in Plan Mode.
+    for (const char* name : {"update_todo", "propose_plan", "ask_user"}) {
+      REQUIRE(pipe
+                  .RegisterTool(DynamicTool{
+                      .schema = {.name = name,
+                                 .description = "planning tool",
+                                 .parameters_json = R"({"type":"object"})"},
+                      .exposure = ToolExposure::kModelOnly,
+                      .read_only = false,
+                      .start =
+                          [](const ToolCallRequest&,
+                             DynamicTool::CompletionCallback cb) {
+                            cb(DynamicToolResult{.content = "planned"});
+                            return AsyncOp{};
+                          },
+                  })
+                  .has_value());
+    }
+
+    // Read-only built-ins and planning tools succeed without prompting.
+    auto reads = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq("r1", "read", R"({"path":"file.txt"})"),
+             EpReq("g1", "grep", R"({"pattern":"alpha"})"),
+             EpReq("f1", "find", R"({"pattern":"*.txt"})"),
+             EpReq("l1", "ls", R"({})"), EpReq("p1", "update_todo", R"({})"),
+             EpReq("p2", "propose_plan", R"({})"),
+             EpReq("p3", "ask_user", R"({})")});
+    REQUIRE(reads.size() == 7U);
+    for (const auto& out : reads) {
+      CHECK(out.success);
+    }
+    CHECK(prompts.empty());
+
+    // write and edit hard-deny with structured plan_mode_deny even under
+    // FullAccess + workspace edit grant + tool_rules["write"] = allow.
+    auto writes = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{
+            EpReq("w1", "write", R"({"path":"new.txt","content":"nope"})"),
+            EpReq(
+                "e1", "edit",
+                R"({"path":"file.txt","edits":[{"old_text":"alpha","new_text":"x"}]})")});
+    REQUIRE(writes.size() == 2U);
+    for (const auto& out : writes) {
+      CHECK_FALSE(out.success);
+      CHECK(out.error.code == ErrorCode::kPermissionDenied);
+      REQUIRE(out.structured_json.has_value());
+      auto doc = pike::json::ParseDoc(*out.structured_json);
+      REQUIRE(doc.has_value());
+      CHECK(doc->Root().GetString("decision") == "denied");
+      CHECK(doc->Root().GetString("reason") == "plan_mode_deny");
+    }
+    CHECK_FALSE(PathExists(ws.Path() + "/new.txt"));
+    CHECK(prompts.empty());
+
+    // bash downgrades to mandatory ask even under FullAccess + kBash grant.
+    auto b1 = ExecuteBatchSync(
+        loop, pipe, Reqs{EpReq("b1", "bash", R"({"command":"echo one"})")});
+    REQUIRE(b1.size() == 1U);
+    CHECK(b1[0].success);
+    REQUIRE(prompts.size() == 1U);
+    CHECK(prompts[0].category == ToolCategory::kBash);
+
+    // A second bash call MUST still prompt even after kAcceptForSession.
+    auto b2 = ExecuteBatchSync(
+        loop, pipe, Reqs{EpReq("b2", "bash", R"({"command":"echo two"})")});
+    REQUIRE(b2.size() == 1U);
+    CHECK(b2[0].success);
+    CHECK(prompts.size() == 2U);
+
+    // Without an interaction handler, bash hard-denies in Plan Mode.
+    pipe.SetApprovalHandler({});
+    auto b3 = ExecuteBatchSync(
+        loop, pipe, Reqs{EpReq("b3", "bash", R"({"command":"echo three"})")});
+    REQUIRE(b3.size() == 1U);
+    CHECK_FALSE(b3[0].success);
+    CHECK(b3[0].error.code == ErrorCode::kPermissionDenied);
+
+    // Turning Plan Mode off restores FullAccess behavior.
+    pipe.SetPlanMode(false);
+    auto w_after = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq("w2", "write", R"({"path":"ok.txt","content":"yes"})")});
+    REQUIRE(w_after.size() == 1U);
+    CHECK(w_after[0].success);
+    CHECK(ReadFile(ws.Path() + "/ok.txt") == "yes");
+  }
+
+  SUBCASE("outer codemode stays allowed while nested calls obey Plan Mode") {
+    TempDir ws;
+    WriteFile(ws.Path() + "/a.txt", "hello\n");
+    WriteFile(ws.Path() + "/b.txt", "world\n");
+
+    EventLoop loop;
+    std::vector<ToolApprovalRequest> prompts;
+    ToolPipeline pipe{
+        loop,
+        {.workspace_root = ws.Path(),
+         .initial_active_tools = {"read", "write", "edit", "bash", "codemode"},
+         .execution_policy = ExecutionPolicy::FullAccess(),
+         .plan_mode = true,
+         .approval_handler = RecordingHandler(prompts, [](const auto&) {
+           return ToolApprovalDecision{.kind =
+                                           ToolApprovalDecisionKind::kAccept};
+         })}};
+
+    // Nested read_many succeeds; nested write and edit_many hard-deny;
+    // nested bash prompts for approval.
+    const std::string script = R"js(
+      const r = await tools.read_many({ paths: ["a.txt", "b.txt"] });
+      let writeErr = "";
+      try {
+        await tools.write({ path: "nested.txt", content: "blocked" });
+      } catch (e) {
+        writeErr = String(e);
+      }
+      let editManyErr = "";
+      try {
+        await tools.edit_many({
+          files: [{ path: "a.txt", edits: [{ old_text: "hello", new_text: "hi" }] }]
+        });
+      } catch (e) {
+        editManyErr = String(e);
+      }
+      const b = await tools.bash({ command: "echo nested_ok" });
+      console.log(JSON.stringify({
+        readOk: !!r,
+        writeDenied: writeErr.includes("Plan Mode"),
+        editManyDenied: editManyErr.includes("Plan Mode"),
+        bashRan: JSON.stringify(b).includes("nested_ok"),
+      }));
+    )js";
+
+    auto cm = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq("cm1", "codemode",
+                   R"({"code":)" + pike::json::QuoteString(script) + "}")});
+    REQUIRE(cm.size() == 1U);
+    CHECK(cm[0].success);
+    CHECK(cm[0].content.find(R"("readOk":true)") != std::string::npos);
+    CHECK(cm[0].content.find(R"("writeDenied":true)") != std::string::npos);
+    CHECK(cm[0].content.find(R"("editManyDenied":true)") != std::string::npos);
+    CHECK(cm[0].content.find(R"("bashRan":true)") != std::string::npos);
+    CHECK_FALSE(PathExists(ws.Path() + "/nested.txt"));
+    REQUIRE(prompts.size() == 1U);
+    CHECK(prompts[0].nested_in_codemode);
+    CHECK(prompts[0].category == ToolCategory::kBash);
+  }
+
+  SUBCASE(
+      "MCP tools allow readOnlyHint and resource tools, deny mutating unless "
+      "exempted by allow_in_plan_mode") {
+    TempDir ws;
+    EventLoop loop;
+    ExecutionPolicy policy = ExecutionPolicy::FullAccess();
+    policy.mcp_server_rules["srv_exempt"].allow_in_plan_mode = true;
+    policy.mcp_server_rules["srv_mixed"].tool_rules["allowed_mut"] =
+        ToolPolicyRule{std::nullopt, /*allow_plan_mode=*/true};
+    policy.tool_rules["mcp__srv_top__exempt_tool"] =
+        ToolPolicyRule{std::nullopt, /*allow_plan_mode=*/true};
+
+    ToolPipeline pipe{loop,
+                      {.workspace_root = ws.Path(),
+                       .execution_policy = policy,
+                       .plan_mode = true}};
+
+    auto reg_mcp = [&](std::string srv, std::string raw, bool read_only,
+                       ToolExposure exp = ToolExposure::kDirect) {
+      std::string qname = "mcp__" + srv + "__" + raw;
+      REQUIRE(pipe
+                  .RegisterTool(DynamicTool{
+                      .schema = {.name = qname,
+                                 .description = "mcp",
+                                 .parameters_json = R"({"type":"object"})"},
+                      .exposure = exp,
+                      .mcp_server = srv,
+                      .mcp_tool_name = raw,
+                      .read_only = read_only,
+                      .start =
+                          [](const ToolCallRequest&,
+                             DynamicTool::CompletionCallback cb) {
+                            cb(DynamicToolResult{.content = "ok"});
+                            return AsyncOp{};
+                          },
+                  })
+                  .has_value());
+    };
+
+    reg_mcp("srv_default", "ro_tool", /*read_only=*/true);
+    reg_mcp("srv_default", "mut_tool", /*read_only=*/false);
+    reg_mcp("srv_default", "def_mut", /*read_only=*/false,
+            ToolExposure::kDeferred);
+    reg_mcp("srv_exempt", "mut_tool", /*read_only=*/false);
+    reg_mcp("srv_mixed", "allowed_mut", /*read_only=*/false);
+    reg_mcp("srv_mixed", "blocked_mut", /*read_only=*/false);
+    reg_mcp("srv_top", "exempt_tool", /*read_only=*/false);
+
+    // Built-in MCP resource tool (read_mcp_resource) is always read-only.
+    REQUIRE(pipe
+                .RegisterTool(DynamicTool{
+                    .schema = {.name = "read_mcp_resource",
+                               .description = "resource",
+                               .parameters_json = R"({"type":"object"})"},
+                    .exposure = ToolExposure::kDirect,
+                    .read_only = false,
+                    .start =
+                        [](const ToolCallRequest&,
+                           DynamicTool::CompletionCallback cb) {
+                          cb(DynamicToolResult{.content = "res"});
+                          return AsyncOp{};
+                        },
+                })
+                .has_value());
+
+    auto res = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq("m1", "mcp__srv_default__ro_tool", "{}"),
+             EpReq("m2", "read_mcp_resource", "{}"),
+             EpReq("m3", "mcp__srv_default__mut_tool", "{}"),
+             EpReq("m4", "tool_call",
+                   R"({"name":"mcp__srv_default__def_mut","arguments":{}})"),
+             EpReq("m5", "mcp__srv_exempt__mut_tool", "{}"),
+             EpReq("m6", "mcp__srv_mixed__allowed_mut", "{}"),
+             EpReq("m7", "mcp__srv_mixed__blocked_mut", "{}"),
+             EpReq("m8", "mcp__srv_top__exempt_tool", "{}")});
+    REQUIRE(res.size() == 8U);
+    CHECK(res[0].success);        // readOnlyHint == true
+    CHECK(res[1].success);        // built-in MCP resource tool
+    CHECK_FALSE(res[2].success);  // mutating default denied
+    CHECK_FALSE(res[3].success);  // deferred mutating via tool_call denied
+    CHECK(res[4].success);        // server-level allow_in_plan_mode
+    CHECK(res[5].success);        // server tool_rules allow_in_plan_mode
+    CHECK_FALSE(res[6].success);  // non-exempt sibling on srv_mixed denied
+    CHECK(res[7].success);        // top-level tool_rules allow_in_plan_mode
+  }
+
+  SUBCASE(
+      "ExecutionPolicySpec decodes string or object tool_rules and "
+      "allow_in_plan_mode while preserving M1 string encoding") {
+    const std::string raw = R"({
+      "preset": "full_access",
+      "mcp_server_rules": {
+        "t3-code": {
+          "mutating": "allow",
+          "allow_in_plan_mode": true,
+          "tool_rules": {
+            "plain_tool": "ask",
+            "exempt_only": { "allow_in_plan_mode": true },
+            "both": { "disposition": "deny", "allow_in_plan_mode": true }
+          }
+        }
+      },
+      "tool_rules": {
+        "read": "ask",
+        "mcp__x__y": { "disposition": "allow", "allow_in_plan_mode": true }
+      }
+    })";
+    pike::frontend::ExecutionPolicySpec spec{};
+    REQUIRE(pike::json::FromJsonString(raw, spec).has_value());
+
+    auto decoded = pike::frontend::DecodeExecutionPolicySpec(spec);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded->mcp_server_rules.contains("t3-code"));
+    const auto& srv = decoded->mcp_server_rules.at("t3-code");
+    CHECK(srv.allow_in_plan_mode);
+    CHECK(srv.tool_rules.at("plain_tool") ==
+          ToolPolicyRule{PolicyDisposition::kAsk, false});
+    CHECK(srv.tool_rules.at("exempt_only") ==
+          ToolPolicyRule{std::nullopt, true});
+    CHECK(srv.tool_rules.at("both") ==
+          ToolPolicyRule{PolicyDisposition::kDeny, true});
+    CHECK(decoded->tool_rules.at("read") ==
+          ToolPolicyRule{PolicyDisposition::kAsk, false});
+    CHECK(decoded->tool_rules.at("mcp__x__y") ==
+          ToolPolicyRule{PolicyDisposition::kAllow, true});
+
+    // Re-encode and verify plain rules stay plain strings (M1 wire compat).
+    const auto reencoded = pike::frontend::EncodeExecutionPolicySpec(*decoded);
+    const std::string wire = pike::json::ToJsonString(reencoded);
+    auto re_doc = pike::json::ParseDoc(wire);
+    REQUIRE(re_doc.has_value());
+    CHECK(re_doc->Root().Find("tool_rules").Find("read").IsString());
+    CHECK(re_doc->Root().Find("tool_rules").GetString("read") == "ask");
+    CHECK(re_doc->Root().Find("tool_rules").Find("mcp__x__y").IsObject());
+    CHECK(re_doc->Root()
+              .Find("tool_rules")
+              .Find("mcp__x__y")
+              .GetBool("allow_in_plan_mode") == true);
+    CHECK(re_doc->Root()
+              .Find("mcp_server_rules")
+              .Find("t3-code")
+              .GetBool("allow_in_plan_mode") == true);
+    CHECK(re_doc->Root()
+              .Find("mcp_server_rules")
+              .Find("t3-code")
+              .Find("tool_rules")
+              .Find("plain_tool")
+              .IsString());
   }
 }

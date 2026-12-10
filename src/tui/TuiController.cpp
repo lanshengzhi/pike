@@ -1096,6 +1096,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
                 std::is_same_v<T, pike::session::TurnTelemetryUpdated> ||
                 std::is_same_v<T, pike::session::ExecutionPolicyChanged> ||
+                std::is_same_v<T, pike::session::PlanModeChanged> ||
                 std::is_same_v<T, pike::session::InteractionOpened> ||
                 std::is_same_v<T, pike::session::InteractionResolved> ||
                 std::is_same_v<T, pike::session::TodoListUpdated> ||

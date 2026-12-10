@@ -49,12 +49,22 @@ ResolveMcpToolIdentity(const DynamicTool& dyn);
     std::span<const std::string> resolved_paths,
     std::span<const std::string> canonical_roots);
 
-// Evaluates a `ToolApprovalRequest` against the declarative `ExecutionPolicy`
-// and active ephemeral `SessionGrant`s. Session grants only satisfy `kAsk` and
-// never override `kDeny`.
+struct PolicyEvaluation {
+  PolicyDisposition disposition{PolicyDisposition::kDeny};
+  bool denied_by_plan_mode{false};
+};
+
+// Evaluates a `ToolApprovalRequest` against the declarative `ExecutionPolicy`,
+// active ephemeral `SessionGrant`s, and the orthogonal Plan Mode read-only
+// ceiling. Session grants only satisfy `kAsk` and never override `kDeny` or
+// Plan Mode's mandatory `bash` approval.
+[[nodiscard]] PolicyEvaluation EvaluateToolApprovalRequestDetailed(
+    const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
+    const ToolApprovalRequest& request, bool plan_mode = false);
+
 [[nodiscard]] PolicyDisposition EvaluateToolApprovalRequest(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
-    const ToolApprovalRequest& request);
+    const ToolApprovalRequest& request, bool plan_mode = false);
 
 // Appends unique grants into `target`.
 void AppendUniqueSessionGrants(std::vector<SessionGrant>& target,

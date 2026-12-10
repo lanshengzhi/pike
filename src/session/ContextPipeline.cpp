@@ -1294,6 +1294,7 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
   const std::string reason = spec.reason;
   const std::string trigger{CompactionTriggerForReason(reason)};
   const bool will_retry = spec.will_retry_on_success;
+  const bool reemit_plan_mode = spec.reemit_active_plan_mode;
   std::string empty_err = std::move(spec.nothing_to_compact_error);
 
   auto boundary = co_await compaction.Compact(
@@ -1398,6 +1399,20 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
   if (!committed.has_value()) {
     publish_fail(false, committed.error().message);
     co_return std::unexpected(committed.error());
+  }
+
+  if (reemit_plan_mode) {
+    const pike::Status pm_committed =
+        commit(ConversationRecord{MakePlanModeDeltaRecord(true)});
+    if (is_active && !is_active()) {
+      co_return pm_committed.has_value()
+          ? pike::Result<bool>{false}
+          : pike::Result<bool>{std::unexpected(pm_committed.error())};
+    }
+    if (!pm_committed.has_value()) {
+      publish_fail(false, pm_committed.error().message);
+      co_return std::unexpected(pm_committed.error());
+    }
   }
 
   const ContextCompiler compiler;

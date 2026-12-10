@@ -528,6 +528,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
                         config.artifacts_dir,
                         std::move(config.progress_observer)),
       execution_policy(config.execution_policy),
+      plan_mode(config.plan_mode),
       approval_handler(std::move(config.approval_handler)),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
@@ -583,7 +584,7 @@ void ToolPipeline::Impl::RecomputeAllowedRoots() {
 PolicyDisposition ToolPipeline::Impl::EvaluateApprovalRequest(
     const ToolApprovalRequest& request) const {
   return detail::EvaluateToolApprovalRequest(execution_policy, session_grants,
-                                             request);
+                                             request, plan_mode);
 }
 
 pike::Task<ToolPipeline::Impl::GateResult>
@@ -596,11 +597,22 @@ ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
     co_return GateResult{.kind = GateOutcomeKind::kCancelled,
                          .message = "Operation aborted"};
   }
-  const PolicyDisposition disp = impl->EvaluateApprovalRequest(request);
-  if (disp == PolicyDisposition::kAllow) {
+  const detail::PolicyEvaluation eval =
+      detail::EvaluateToolApprovalRequestDetailed(impl->execution_policy,
+                                                  impl->session_grants, request,
+                                                  impl->plan_mode);
+  if (eval.disposition == PolicyDisposition::kAllow) {
     co_return GateResult{.kind = GateOutcomeKind::kAllow};
   }
-  if (disp == PolicyDisposition::kDeny) {
+  if (eval.disposition == PolicyDisposition::kDeny) {
+    if (eval.denied_by_plan_mode) {
+      co_return GateResult{
+          .kind = GateOutcomeKind::kDeniedByPolicy,
+          .message = "Tool '" + request.tool_name +
+                     "' is denied in Plan Mode (read-only).",
+          .reason_code = "plan_mode_deny",
+      };
+    }
     co_return GateResult{
         .kind = GateOutcomeKind::kDeniedByPolicy,
         .message =
@@ -1380,6 +1392,8 @@ void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
   impl_->session_grants.clear();
   impl_->RecomputeAllowedRoots();
 }
+void ToolPipeline::SetPlanMode(bool enabled) { impl_->plan_mode = enabled; }
+bool ToolPipeline::PlanMode() const noexcept { return impl_->plan_mode; }
 void ToolPipeline::AddSessionGrants(std::span<const SessionGrant> grants) {
   detail::AppendUniqueSessionGrants(impl_->session_grants, grants);
 }

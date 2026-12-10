@@ -568,6 +568,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.provider = v.provider;
             next.model = v.model;
             next.thinking_level = v.thinking_level;
+            next.plan_mode = v.plan_mode;
             next.persisted = v.persisted;
             next.status = SessionStatus::kIdle;
             next.active_cursor = v.active_cursor;
@@ -642,6 +643,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [&](const ExecutionPolicyChanged& v) {
             next.execution_policy = v.policy;
           },
+          [&](const PlanModeChanged& v) { next.plan_mode = v.plan_mode; },
           [&](const InteractionOpened& v) {
             std::erase_if(
                 next.pending_interactions, [&](const PendingInteraction& p) {
@@ -1006,10 +1008,20 @@ std::vector<ForkableUserMessage> ListForkableUserMessages(
 
 std::vector<ResourceCommand> ListResourceCommands(const ReadModelBase& base) {
   std::vector<ResourceCommand> out;
-  out.reserve(base.resources.prompt_templates.size() +
+  out.reserve(2U + base.resources.prompt_templates.size() +
               (base.resources.enable_skill_commands
                    ? base.resources.skills.size()
                    : 0U));
+  out.push_back(
+      {.name = "plan",
+       .description =
+           "Toggle Plan Mode or submit a prompt in read-only Plan Mode",
+       .file_path = {},
+       .source = ResourceCommandSource::kBuiltin});
+  out.push_back({.name = "compact",
+                 .description = "Compact conversation history",
+                 .file_path = {},
+                 .source = ResourceCommandSource::kBuiltin});
   for (const pike::config::PromptTemplate& pt :
        base.resources.prompt_templates) {
     out.push_back({.name = pt.name,

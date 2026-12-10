@@ -73,6 +73,23 @@ enum class ToolCategory : std::uint8_t {
   return "other_dynamic";
 }
 
+// Per-tool declarative authorization override. `disposition` is optional so a
+// rule can set `allow_in_plan_mode = true` while inheriting the server or
+// category disposition.
+struct ToolPolicyRule {
+  std::optional<PolicyDisposition> disposition{};
+  bool allow_in_plan_mode{false};
+
+  constexpr ToolPolicyRule() = default;
+  explicit constexpr ToolPolicyRule(PolicyDisposition disp) noexcept
+      : disposition(disp) {}
+  constexpr ToolPolicyRule(std::optional<PolicyDisposition> disp,
+                           bool allow_plan_mode) noexcept
+      : disposition(disp), allow_in_plan_mode(allow_plan_mode) {}
+
+  bool operator==(const ToolPolicyRule&) const = default;
+};
+
 // Per-MCP-server declarative authorization rule. Specific tool rules take
 // precedence over server-level read_only / mutating overrides, which in turn
 // take precedence over ExecutionPolicy's default mcp_read_only / mcp_mutating
@@ -80,8 +97,9 @@ enum class ToolCategory : std::uint8_t {
 struct McpServerPolicyRule {
   std::optional<PolicyDisposition> read_only{};
   std::optional<PolicyDisposition> mutating{};
+  bool allow_in_plan_mode{false};
   // Keyed by unqualified MCP tool name (preferred) or qualified tool name.
-  std::map<std::string, PolicyDisposition> tool_rules{};
+  std::map<std::string, ToolPolicyRule> tool_rules{};
 
   bool operator==(const McpServerPolicyRule&) const = default;
 };
@@ -106,7 +124,7 @@ struct ExecutionPolicy {
   std::map<std::string, McpServerPolicyRule> mcp_server_rules{};
   // Top-level per-tool overrides (e.g., qualified MCP tool names). Cannot
   // override universal auto-allowed tools (`tool_search`, `bash_stop`).
-  std::map<std::string, PolicyDisposition> tool_rules{};
+  std::map<std::string, ToolPolicyRule> tool_rules{};
   // Informational preset label ("full_access" | "auto_accept_edits" |
   // "approval_required" | custom). Evaluation depends solely on the
   // declarative fields above.

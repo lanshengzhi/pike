@@ -93,6 +93,15 @@ void PushUniqueGrant(std::vector<SessionGrant>& out, SessionGrant grant) {
   }
 }
 
+std::optional<PolicyDisposition> FindToolRuleDisposition(
+    const std::map<std::string, ToolPolicyRule>& rules,
+    const std::string& key) {
+  if (const auto it = rules.find(key); it != rules.end()) {
+    return it->second.disposition;
+  }
+  return std::nullopt;
+}
+
 PolicyDisposition BaseMcpDisposition(const ExecutionPolicy& policy,
                                      const ToolApprovalRequest& req) {
   if (req.mcp_server.has_value()) {
@@ -100,18 +109,21 @@ PolicyDisposition BaseMcpDisposition(const ExecutionPolicy& policy,
         srv_it != policy.mcp_server_rules.end()) {
       const McpServerPolicyRule& rule = srv_it->second;
       if (req.mcp_tool_name.has_value()) {
-        if (const auto t_it = rule.tool_rules.find(*req.mcp_tool_name);
-            t_it != rule.tool_rules.end()) {
-          return t_it->second;
+        if (const auto d =
+                FindToolRuleDisposition(rule.tool_rules, *req.mcp_tool_name);
+            d.has_value()) {
+          return *d;
         }
       }
-      if (const auto q_it = rule.tool_rules.find(req.tool_name);
-          q_it != rule.tool_rules.end()) {
-        return q_it->second;
+      if (const auto d =
+              FindToolRuleDisposition(rule.tool_rules, req.tool_name);
+          d.has_value()) {
+        return *d;
       }
-      if (const auto top_it = policy.tool_rules.find(req.tool_name);
-          top_it != policy.tool_rules.end()) {
-        return top_it->second;
+      if (const auto d =
+              FindToolRuleDisposition(policy.tool_rules, req.tool_name);
+          d.has_value()) {
+        return *d;
       }
       if (req.read_only && rule.read_only.has_value()) {
         return *rule.read_only;
@@ -121,11 +133,43 @@ PolicyDisposition BaseMcpDisposition(const ExecutionPolicy& policy,
       }
     }
   }
-  if (const auto top_it = policy.tool_rules.find(req.tool_name);
-      top_it != policy.tool_rules.end()) {
-    return top_it->second;
+  if (const auto d = FindToolRuleDisposition(policy.tool_rules, req.tool_name);
+      d.has_value()) {
+    return *d;
   }
   return req.read_only ? policy.mcp_read_only : policy.mcp_mutating;
+}
+
+bool IsPlanModeAllowedPlanningTool(std::string_view name) noexcept {
+  return name == "update_todo" || name == "propose_plan" || name == "ask_user";
+}
+
+bool IsExemptInPlanMode(const ExecutionPolicy& policy,
+                        const ToolApprovalRequest& req) {
+  if (req.mcp_server.has_value()) {
+    if (const auto srv_it = policy.mcp_server_rules.find(*req.mcp_server);
+        srv_it != policy.mcp_server_rules.end()) {
+      const McpServerPolicyRule& rule = srv_it->second;
+      if (req.mcp_tool_name.has_value()) {
+        if (const auto t_it = rule.tool_rules.find(*req.mcp_tool_name);
+            t_it != rule.tool_rules.end() && t_it->second.allow_in_plan_mode) {
+          return true;
+        }
+      }
+      if (const auto q_it = rule.tool_rules.find(req.tool_name);
+          q_it != rule.tool_rules.end() && q_it->second.allow_in_plan_mode) {
+        return true;
+      }
+      if (rule.allow_in_plan_mode) {
+        return true;
+      }
+    }
+  }
+  if (const auto top_it = policy.tool_rules.find(req.tool_name);
+      top_it != policy.tool_rules.end() && top_it->second.allow_in_plan_mode) {
+    return true;
+  }
+  return false;
 }
 
 bool IsMcpResourceTool(std::string_view name) noexcept {
@@ -525,9 +569,10 @@ PolicyDisposition EvaluatePathRequest(
     PolicyDisposition outside_disp, SessionGrantKind outside_grant_kind,
     std::optional<SessionGrantKind> inside_grant_kind) {
   bool tool_rule_asks = false;
-  if (const auto top_it = policy.tool_rules.find(request.tool_name);
-      top_it != policy.tool_rules.end()) {
-    const PolicyDisposition rule = top_it->second;
+  if (const auto rule_opt =
+          FindToolRuleDisposition(policy.tool_rules, request.tool_name);
+      rule_opt.has_value()) {
+    const PolicyDisposition rule = *rule_opt;
     if (rule == PolicyDisposition::kDeny || rule == PolicyDisposition::kAllow) {
       return rule;
     }
@@ -580,9 +625,10 @@ PolicyDisposition EvaluateDynamicRequest(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
     const ToolApprovalRequest& request) {
   PolicyDisposition base = policy.other_dynamic;
-  if (const auto top_it = policy.tool_rules.find(request.tool_name);
-      top_it != policy.tool_rules.end()) {
-    base = top_it->second;
+  if (const auto d =
+          FindToolRuleDisposition(policy.tool_rules, request.tool_name);
+      d.has_value()) {
+    base = *d;
   }
   if (base != PolicyDisposition::kAsk) {
     return base;
@@ -597,47 +643,84 @@ PolicyDisposition EvaluateDynamicRequest(
 
 }  // namespace
 
-PolicyDisposition EvaluateToolApprovalRequest(
+PolicyEvaluation EvaluateToolApprovalRequestDetailed(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
-    const ToolApprovalRequest& request) {
+    const ToolApprovalRequest& request, bool plan_mode) {
   if (request.category == ToolCategory::kAutoAllowed ||
       IsUniversallyAutoAllowedTool(request.tool_name)) {
-    return PolicyDisposition::kAllow;
+    return {.disposition = PolicyDisposition::kAllow};
   }
   switch (request.category) {
     case ToolCategory::kReadWorkspace:
     case ToolCategory::kReadOutsideWorkspace:
-      return EvaluatePathRequest(
-          policy, session_grants, request, policy.read_workspace,
-          policy.read_outside_workspace, SessionGrantKind::kOutsideReadDir,
-          std::nullopt);
+      return {.disposition = EvaluatePathRequest(
+                  policy, session_grants, request, policy.read_workspace,
+                  policy.read_outside_workspace,
+                  SessionGrantKind::kOutsideReadDir, std::nullopt)};
     case ToolCategory::kEditWorkspace:
     case ToolCategory::kEditOutsideWorkspace:
-      return EvaluatePathRequest(
-          policy, session_grants, request, policy.edit_workspace,
-          policy.edit_outside_workspace, SessionGrantKind::kOutsideEditDir,
-          SessionGrantKind::kWorkspaceEdits);
+      if (plan_mode) {
+        return {.disposition = PolicyDisposition::kDeny,
+                .denied_by_plan_mode = true};
+      }
+      return {.disposition = EvaluatePathRequest(
+                  policy, session_grants, request, policy.edit_workspace,
+                  policy.edit_outside_workspace,
+                  SessionGrantKind::kOutsideEditDir,
+                  SessionGrantKind::kWorkspaceEdits)};
     case ToolCategory::kBash: {
       PolicyDisposition base = policy.bash;
-      if (const auto top_it = policy.tool_rules.find(request.tool_name);
-          top_it != policy.tool_rules.end()) {
-        base = top_it->second;
+      if (const auto d =
+              FindToolRuleDisposition(policy.tool_rules, request.tool_name);
+          d.has_value()) {
+        base = *d;
+      }
+      if (plan_mode) {
+        // Plan Mode downgrades bash to mandatory Tool Approval (even under
+        // FullAccess or with a pre-existing kBash session grant), while
+        // preserving explicit ExecutionPolicy kDeny.
+        if (base == PolicyDisposition::kDeny) {
+          return {.disposition = PolicyDisposition::kDeny};
+        }
+        return {.disposition = PolicyDisposition::kAsk};
       }
       if (base == PolicyDisposition::kAsk &&
           HasGrantKind(session_grants, SessionGrantKind::kBash)) {
-        return PolicyDisposition::kAllow;
+        return {.disposition = PolicyDisposition::kAllow};
       }
-      return base;
+      return {.disposition = base};
     }
     case ToolCategory::kMcpReadOnly:
+      return {.disposition =
+                  EvaluateMcpRequest(policy, session_grants, request)};
     case ToolCategory::kMcpMutating:
-      return EvaluateMcpRequest(policy, session_grants, request);
+      if (plan_mode && !IsExemptInPlanMode(policy, request)) {
+        return {.disposition = PolicyDisposition::kDeny,
+                .denied_by_plan_mode = true};
+      }
+      return {.disposition =
+                  EvaluateMcpRequest(policy, session_grants, request)};
     case ToolCategory::kOtherDynamic:
-      return EvaluateDynamicRequest(policy, session_grants, request);
+      if (plan_mode && !request.read_only &&
+          !IsPlanModeAllowedPlanningTool(request.tool_name) &&
+          !IsExemptInPlanMode(policy, request)) {
+        return {.disposition = PolicyDisposition::kDeny,
+                .denied_by_plan_mode = true};
+      }
+      return {.disposition =
+                  EvaluateDynamicRequest(policy, session_grants, request)};
     case ToolCategory::kAutoAllowed:
-      return PolicyDisposition::kAllow;
+      return {.disposition = PolicyDisposition::kAllow};
   }
-  return PolicyDisposition::kDeny;
+  return {.disposition = PolicyDisposition::kDeny};
+}
+
+PolicyDisposition EvaluateToolApprovalRequest(
+    const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
+    const ToolApprovalRequest& request, bool plan_mode) {
+  return EvaluateToolApprovalRequestDetailed(policy, session_grants, request,
+                                             plan_mode)
+      .disposition;
 }
 
 void AppendUniqueSessionGrants(std::vector<SessionGrant>& target,

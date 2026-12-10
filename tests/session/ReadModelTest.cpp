@@ -471,9 +471,14 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
         {.name = "review", .file_path = "/r.md"}};
     base.resources.skills = {{.name = "debug", .file_path = "/d.md"}};
     base.resources.enable_skill_commands = true;
-    CHECK(ListResourceCommands(base).size() == 2);
+    const auto all_cmds = ListResourceCommands(base);
+    CHECK(all_cmds.size() == 4);
+    CHECK(all_cmds[0].name == "plan");
+    CHECK(all_cmds[0].source == ResourceCommandSource::kBuiltin);
+    CHECK(all_cmds[1].name == "compact");
+    CHECK(all_cmds[1].source == ResourceCommandSource::kBuiltin);
     base.resources.enable_skill_commands = false;
-    CHECK(ListResourceCommands(base).size() == 1);
+    CHECK(ListResourceCommands(base).size() == 3);
   }
 
   SUBCASE(

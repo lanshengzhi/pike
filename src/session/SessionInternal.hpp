@@ -476,8 +476,13 @@ struct CompactionRunSpec {
   std::string custom_instructions{};
   bool force{false};
   bool will_retry_on_success{false};
+  bool reemit_active_plan_mode{false};
   std::string nothing_to_compact_error{};
 };
+
+[[nodiscard]] RuntimeContextDeltaRecord MakePlanModeDeltaRecord(bool enabled);
+[[nodiscard]] std::optional<bool> ReplayPlanModeFromLineage(
+    std::span<const HistoryEntry* const> lineage);
 
 [[nodiscard]] pike::Task<pike::Result<bool>> RunCompactionCommit(
     CompactionConfig config, const ConversationHistory& history,
@@ -666,6 +671,7 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
   Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
+  Result<void> SubmitSetPlanMode(const SetPlanMode& command);
   Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
   pike::AsyncOp StartToolApproval(
       pike::tools::ToolApprovalRequest request,

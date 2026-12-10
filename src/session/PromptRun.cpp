@@ -815,6 +815,7 @@ struct SessionCoordinator::Impl::PromptRun
   std::vector<pike::config::SystemPromptSection> pending_genesis_sections{};
   std::optional<RuntimeContextDeltaRecord> pending_delta{};
   std::vector<pike::config::SystemPromptSection> pending_delta_sections{};
+  std::optional<RuntimeContextDeltaRecord> pending_plan_mode_delta{};
   bool prompt_pending{false};
   bool prompt_committed{false};
   bool inference_started{false};
@@ -845,8 +846,9 @@ struct SessionCoordinator::Impl::PromptRun
   pike::Status FlushPendingAndAppend(
       Host& host, std::span<const ConversationRecord> extra_records) {
     std::vector<ConversationRecord> batch;
-    batch.reserve(3 + extra_records.size());
+    batch.reserve(4 + extra_records.size());
     std::optional<std::size_t> genesis_slot, delta_slot;
+    bool includes_plan_mode_delta = false;
     bool includes_prompt = false;
     if (pending_genesis) {
       genesis_slot = batch.size();
@@ -855,6 +857,10 @@ struct SessionCoordinator::Impl::PromptRun
     if (pending_delta) {
       delta_slot = batch.size();
       batch.push_back(*pending_delta);
+    }
+    if (pending_plan_mode_delta) {
+      includes_plan_mode_delta = true;
+      batch.push_back(*pending_plan_mode_delta);
     }
     if (prompt_pending && prompt_record) {
       includes_prompt = true;
@@ -879,6 +885,9 @@ struct SessionCoordinator::Impl::PromptRun
       if (*delta_slot < ids.size() && !delta_secs.empty()) {
         host.RecordPromptSections(ids[*delta_slot], std::move(delta_secs));
       }
+    }
+    if (includes_plan_mode_delta) {
+      pending_plan_mode_delta.reset();
     }
     if (includes_prompt) {
       prompt_pending = false;
@@ -929,8 +938,13 @@ struct SessionCoordinator::Impl::PromptRun
     pending_genesis_sections.clear();
     pending_delta.reset();
     pending_delta_sections.clear();
+    pending_plan_mode_delta.reset();
 
     const auto lineage = host.history.ActiveLineage();
+    if (host.config.plan_mode &&
+        !ReplayPlanModeFromLineage(lineage).has_value()) {
+      pending_plan_mode_delta = MakePlanModeDeltaRecord(true);
+    }
     const SessionGenesisRecord* genesis = nullptr;
     std::string latest_system;
     for (const HistoryEntry* entry : lineage) {
@@ -993,12 +1007,15 @@ struct SessionCoordinator::Impl::PromptRun
 
   std::vector<ConversationRecord> CollectStagedRecords() const {
     std::vector<ConversationRecord> extra;
-    extra.reserve(3);
+    extra.reserve(4);
     if (pending_genesis) {
       extra.push_back(*pending_genesis);
     }
     if (pending_delta) {
       extra.push_back(*pending_delta);
+    }
+    if (pending_plan_mode_delta) {
+      extra.push_back(*pending_plan_mode_delta);
     }
     if (prompt_pending && prompt_record) {
       extra.push_back(*prompt_record);
@@ -1081,7 +1098,8 @@ struct SessionCoordinator::Impl::PromptRun
          .system_prompt = host->config.system_prompt,
          .fallback_tools = host->pipeline.ToolSchemas(),
          .force = force,
-         .will_retry_on_success = will_retry},
+         .will_retry_on_success = will_retry,
+         .reemit_active_plan_mode = host->config.plan_mode},
         [self]() { return self->host_handle.Alive() && !self->finished; },
         [self, force](ConversationRecord rec) -> pike::Status {
           Host* live = self->host_handle.Get();

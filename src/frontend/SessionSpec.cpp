@@ -216,6 +216,7 @@ pike::Result<pike::tools::ExecutionPolicy> DecodeExecutionPolicySpec(
   policy.extra_roots = spec.extra_roots;
   for (const auto& [server, rule_spec] : spec.mcp_server_rules) {
     pike::tools::McpServerPolicyRule rule{};
+    rule.allow_in_plan_mode = rule_spec.allow_in_plan_mode;
     if (rule_spec.read_only.has_value()) {
       PIKE_ASSIGN_OR_RETURN(rule.read_only,
                             spec_detail::ParseRequiredDisposition(
@@ -228,20 +229,29 @@ pike::Result<pike::tools::ExecutionPolicy> DecodeExecutionPolicySpec(
           spec_detail::ParseRequiredDisposition(
               "mcp_server_rules." + server + ".mutating", *rule_spec.mutating));
     }
-    for (const auto& [tool, disp_str] : rule_spec.tool_rules) {
-      PIKE_ASSIGN_OR_RETURN(
-          const auto disp,
-          spec_detail::ParseRequiredDisposition(
-              "mcp_server_rules." + server + ".tool_rules." + tool, disp_str));
-      rule.tool_rules.emplace(tool, disp);
+    for (const auto& [tool, tr_spec] : rule_spec.tool_rules) {
+      pike::tools::ToolPolicyRule tr{};
+      tr.allow_in_plan_mode = tr_spec.allow_in_plan_mode;
+      if (tr_spec.disposition.has_value()) {
+        PIKE_ASSIGN_OR_RETURN(
+            tr.disposition,
+            spec_detail::ParseRequiredDisposition(
+                "mcp_server_rules." + server + ".tool_rules." + tool,
+                *tr_spec.disposition));
+      }
+      rule.tool_rules.emplace(tool, tr);
     }
     policy.mcp_server_rules.emplace(server, std::move(rule));
   }
-  for (const auto& [tool, disp_str] : spec.tool_rules) {
-    PIKE_ASSIGN_OR_RETURN(
-        const auto disp,
-        spec_detail::ParseRequiredDisposition("tool_rules." + tool, disp_str));
-    policy.tool_rules.emplace(tool, disp);
+  for (const auto& [tool, tr_spec] : spec.tool_rules) {
+    pike::tools::ToolPolicyRule tr{};
+    tr.allow_in_plan_mode = tr_spec.allow_in_plan_mode;
+    if (tr_spec.disposition.has_value()) {
+      PIKE_ASSIGN_OR_RETURN(tr.disposition,
+                            spec_detail::ParseRequiredDisposition(
+                                "tool_rules." + tool, *tr_spec.disposition));
+    }
+    policy.tool_rules.emplace(tool, tr);
   }
   return policy;
 }
@@ -270,6 +280,7 @@ ExecutionPolicySpec EncodeExecutionPolicySpec(
   spec.extra_roots = policy.extra_roots;
   for (const auto& [server, rule] : policy.mcp_server_rules) {
     McpServerPolicyRuleSpec rule_spec{};
+    rule_spec.allow_in_plan_mode = rule.allow_in_plan_mode;
     if (rule.read_only.has_value()) {
       rule_spec.read_only =
           std::string{pike::tools::PolicyDispositionName(*rule.read_only)};
@@ -278,15 +289,25 @@ ExecutionPolicySpec EncodeExecutionPolicySpec(
       rule_spec.mutating =
           std::string{pike::tools::PolicyDispositionName(*rule.mutating)};
     }
-    for (const auto& [tool, disp] : rule.tool_rules) {
-      rule_spec.tool_rules.emplace(
-          tool, std::string{pike::tools::PolicyDispositionName(disp)});
+    for (const auto& [tool, tr] : rule.tool_rules) {
+      ToolPolicyRuleSpec tr_spec{};
+      tr_spec.allow_in_plan_mode = tr.allow_in_plan_mode;
+      if (tr.disposition.has_value()) {
+        tr_spec.disposition =
+            std::string{pike::tools::PolicyDispositionName(*tr.disposition)};
+      }
+      rule_spec.tool_rules.emplace(tool, std::move(tr_spec));
     }
     spec.mcp_server_rules.emplace(server, std::move(rule_spec));
   }
-  for (const auto& [tool, disp] : policy.tool_rules) {
-    spec.tool_rules.emplace(
-        tool, std::string{pike::tools::PolicyDispositionName(disp)});
+  for (const auto& [tool, tr] : policy.tool_rules) {
+    ToolPolicyRuleSpec tr_spec{};
+    tr_spec.allow_in_plan_mode = tr.allow_in_plan_mode;
+    if (tr.disposition.has_value()) {
+      tr_spec.disposition =
+          std::string{pike::tools::PolicyDispositionName(*tr.disposition)};
+    }
+    spec.tool_rules.emplace(tool, std::move(tr_spec));
   }
   return spec;
 }
@@ -446,6 +467,7 @@ SessionSpec SessionSpec::FromChannelOptions(
 
   spec.execution_policy = EncodeExecutionPolicySpec(options.execution_policy);
   spec.allow_interactions = options.allow_interactions;
+  spec.plan_mode = options.plan_mode;
 
   spec.project_trust_override = options.resources.project_trust_override;
   spec.no_context_files = options.resources.no_context_files;
@@ -557,6 +579,7 @@ pike::Result<SessionChannel::Options> SessionSpec::ToChannelOptions(
                           DecodeExecutionPolicySpec(*execution_policy));
   }
   opts.allow_interactions = allow_interactions;
+  opts.plan_mode = plan_mode;
 
   opts.resources.project_trust_override = project_trust_override;
   opts.resources.no_context_files = no_context_files;

@@ -185,6 +185,18 @@ struct SetExecutionPolicyParamsWire {
   }
 };
 
+struct SetPlanModeParamsWire {
+  std::optional<bool> plan_mode{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    return std::tuple{
+        Field("plan_mode", &SetPlanModeParamsWire::plan_mode,
+              {.required = true}),
+    };
+  }
+};
+
 struct ToolApprovalResultWire {
   std::string decision{};
   std::string feedback{};
@@ -907,6 +919,7 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   w.Field("follow_up_mode", snap.follow_up_mode);
   w.Field("auto_compaction_enabled", snap.auto_compaction_enabled);
   w.Field("auto_retry_enabled", snap.auto_retry_enabled);
+  w.Field("plan_mode", snap.plan_mode);
   w.Field("persisted", snap.persisted);
   w.Field("status", SessionStatusName(snap.status));
   w.Field("active_cursor", snap.active_cursor);
@@ -1517,6 +1530,7 @@ void WritePatchFields(pike::json::Writer& w,
   w.Field("provider", p.provider);
   w.Field("model", p.model);
   w.Field("thinking_level", p.thinking_level);
+  w.Field("plan_mode", p.plan_mode);
   w.Field("persisted", p.persisted);
   w.Field("active_cursor", p.active_cursor);
   w.StrArrayField("lineage", p.lineage);
@@ -1606,6 +1620,11 @@ void WritePatchFields(pike::json::Writer& w,
                       const pike::session::ExecutionPolicyChanged& p) {
   w.Key("policy");
   pike::json::ToJson(w, pike::frontend::EncodeExecutionPolicySpec(p.policy));
+}
+
+void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::PlanModeChanged& p) {
+  w.Field("plan_mode", p.plan_mode);
 }
 
 void WritePatchFields(pike::json::Writer& w,
@@ -2417,10 +2436,13 @@ struct HostSessionEndpoint::Impl {
           w.Field("name", c.name);
           w.Field("description", c.description);
           w.Field("file_path", c.file_path);
-          w.Field("source",
-                  c.source == pike::session::ResourceCommandSource::kSkill
-                      ? "skill"
-                      : "prompt");
+          w.Field(
+              "source",
+              c.source == pike::session::ResourceCommandSource::kSkill
+                  ? "skill"
+                  : (c.source == pike::session::ResourceCommandSource::kBuiltin
+                         ? "builtin"
+                         : "prompt"));
           w.EndObject();
         }
         w.EndArray();
@@ -2717,6 +2739,35 @@ struct HostSessionEndpoint::Impl {
         w.Key("policy");
         pike::json::ToJson(w, pike::frontend::EncodeExecutionPolicySpec(
                                   channel.Snapshot().execution_policy));
+      });
+      return;
+    }
+
+    if (cmd == "set_plan_mode") {
+      host_wire::SetPlanModeParamsWire p{};
+      if (const auto st = pike::json::FromJsonString(
+              params_json, p, host_wire::kStrictDecodePolicy);
+          !st.has_value()) {
+        SendError(env.id, cmd, st.error());
+        return;
+      }
+      if (!p.plan_mode.has_value()) {
+        SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,
+                  "set_plan_mode requires boolean 'plan_mode'");
+        return;
+      }
+      const bool before = channel.Snapshot().plan_mode;
+      const auto st = channel.Submit(pike::session::SessionCommand{
+          pike::session::SetPlanMode{.plan_mode = *p.plan_mode}});
+      if (!weak.Alive()) return;
+      if (!st.has_value()) {
+        SendError(env.id, cmd, st.error());
+        return;
+      }
+      const bool after = channel.Snapshot().plan_mode;
+      SendOk(env.id, cmd, [&](pike::json::Writer& w) {
+        w.Field("plan_mode", after);
+        w.Field("changed", after != before);
       });
       return;
     }

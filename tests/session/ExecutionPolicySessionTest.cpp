@@ -576,3 +576,144 @@ TEST_CASE(
   CHECK(saw_codemode_feedback);
   VerifyPatchesMatchSnapshot(recorder, coord->Snapshot());
 }
+
+TEST_CASE(
+    "SessionCoordinator: SetPlanMode transitions, mid-run re-evaluation, and "
+    "initial plan_mode") {
+  TempDir ws;
+  EventLoop loop;
+  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+  auto rt = ModelRuntime::CreateMock(
+      {.turns = {
+           ToolTurn({ToolCall{
+               .id = "w1",
+               .name = "write",
+               .arguments = R"({"path":"mid.txt","content":"nope"})"}}),
+           TextTurn("handled denial"),
+       }});
+
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  cfg.execution_policy = ExecutionPolicy::ApprovalRequired();
+  cfg.plan_mode = false;
+  auto coord = OpenInMemorySession(loop, rt, pipe, "s-plan-live", cfg);
+
+  StreamRecorder recorder{*coord};
+  std::vector<bool> observed_plan_mode_patches;
+  auto watch = OnPatch<PlanModeChanged>(*coord, [&](const PlanModeChanged& ev) {
+    observed_plan_mode_patches.push_back(ev.plan_mode);
+  });
+
+  CHECK_FALSE(coord->Snapshot().plan_mode);
+  CHECK_FALSE(pipe.PlanMode());
+
+  // Redundant SetPlanMode(false) is a no-op: no patch, no delta record.
+  REQUIRE(coord->Submit(SetPlanMode{.plan_mode = false}).has_value());
+  CHECK(observed_plan_mode_patches.empty());
+  CHECK(coord->Snapshot().records.empty());
+
+  // Toggle ON appends one RuntimeContextDeltaRecord with details_json and emits
+  // one PlanModeChanged patch.
+  REQUIRE(coord->Submit(SetPlanMode{.plan_mode = true}).has_value());
+  CHECK(coord->Snapshot().plan_mode);
+  CHECK(pipe.PlanMode());
+  REQUIRE(observed_plan_mode_patches == std::vector<bool>{true});
+  REQUIRE(coord->Snapshot().records.size() == 1U);
+  const auto* delta_on = std::get_if<RuntimeContextDeltaRecord>(
+      coord->Snapshot().records[0].record.get());
+  REQUIRE(delta_on != nullptr);
+  CHECK(delta_on->kind == "plan_mode_changed");
+  CHECK(delta_on->details_json == R"({"plan_mode":true})");
+
+  // Redundant SetPlanMode(true) is a no-op.
+  REQUIRE(coord->Submit(SetPlanMode{.plan_mode = true}).has_value());
+  CHECK(observed_plan_mode_patches.size() == 1U);
+  CHECK(coord->Snapshot().records.size() == 1U);
+
+  // Toggle OFF appends a second delta and emits PlanModeChanged(false).
+  REQUIRE(coord->Submit(SetPlanMode{.plan_mode = false}).has_value());
+  CHECK_FALSE(coord->Snapshot().plan_mode);
+  CHECK_FALSE(pipe.PlanMode());
+  REQUIRE(observed_plan_mode_patches == std::vector<bool>{true, false});
+  REQUIRE(coord->Snapshot().records.size() == 2U);
+  const auto* delta_off = std::get_if<RuntimeContextDeltaRecord>(
+      coord->Snapshot().records[1].record.get());
+  REQUIRE(delta_off != nullptr);
+  CHECK(delta_off->kind == "plan_mode_changed");
+  CHECK(delta_off->details_json == R"({"plan_mode":false})");
+
+  // Mid-run toggle ON while a write ToolApproval is open immediately denies the
+  // pending approval without user resolution.
+  REQUIRE(coord->Submit(SubmitPrompt{"try writing"}).has_value());
+  REQUIRE(PumpUntilPred(loop, *coord, [&]() {
+    return coord->Snapshot().pending_interactions.size() == 1U;
+  }));
+  REQUIRE(coord->Submit(SetPlanMode{.plan_mode = true}).has_value());
+  REQUIRE(PumpUntilPred(loop, *coord, [&]() { return coord->turn_settled(); }));
+  CHECK(coord->Snapshot().plan_mode);
+  CHECK(coord->Snapshot().pending_interactions.empty());
+  CHECK_FALSE(PathExists(ws.Path() + "/mid.txt"));
+  VerifyPatchesMatchSnapshot(recorder, coord->Snapshot());
+}
+
+TEST_CASE(
+    "SessionCoordinator: built-in /plan [on|off|<prompt>] slash command") {
+  TempDir ws;
+  EventLoop loop;
+  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+  auto rt = ModelRuntime::CreateMock(
+      {.turns = {TextTurn("plan reply"), TextTurn("ordinary reply")}});
+
+  SessionCoordinator::Config cfg{};
+  cfg.model = "mock-model";
+  auto coord = OpenInMemorySession(loop, rt, pipe, "s-slash-plan", cfg);
+  StreamRecorder recorder{*coord};
+
+  CHECK_FALSE(coord->Snapshot().plan_mode);
+
+  // Bare `/plan` toggles false -> true without starting a Prompt Run.
+  REQUIRE(coord->Submit(SubmitPrompt{"/plan"}).has_value());
+  CHECK(coord->Snapshot().plan_mode);
+  CHECK(pipe.PlanMode());
+  CHECK(coord->Snapshot().prompt_runs == 0U);
+  CHECK(rt.Inference().RecordedRequests().empty());
+
+  // Bare `/plan` toggles true -> false without starting a Prompt Run.
+  REQUIRE(coord->Submit(SubmitPrompt{"  /plan  "}).has_value());
+  CHECK_FALSE(coord->Snapshot().plan_mode);
+  CHECK_FALSE(pipe.PlanMode());
+  CHECK(coord->Snapshot().prompt_runs == 0U);
+
+  // `/plan on` sets true; redundant `/plan on` is a no-op.
+  REQUIRE(coord->Submit(SubmitPrompt{"/plan on"}).has_value());
+  CHECK(coord->Snapshot().plan_mode);
+  const std::size_t recs_after_on = coord->Snapshot().records.size();
+  REQUIRE(coord->Submit(SubmitPrompt{"/plan on"}).has_value());
+  CHECK(coord->Snapshot().records.size() == recs_after_on);
+  CHECK(coord->Snapshot().prompt_runs == 0U);
+
+  // `/plan off` sets false without starting a Prompt Run.
+  REQUIRE(coord->Submit(SubmitPrompt{"/plan off"}).has_value());
+  CHECK_FALSE(coord->Snapshot().plan_mode);
+  CHECK(coord->Snapshot().prompt_runs == 0U);
+
+  // `/plan <prompt>` enables Plan Mode and runs `<prompt>` directly.
+  REQUIRE(PromptSync(loop, *coord, "/plan design the refactor").has_value());
+  CHECK(coord->Snapshot().plan_mode);
+  CHECK(pipe.PlanMode());
+  CHECK(coord->Snapshot().prompt_runs == 1U);
+  REQUIRE(rt.Inference().RecordedRequests().size() == 1U);
+  bool saw_stripped_prompt = false;
+  for (const auto& msg : rt.Inference().RecordedRequests()[0].messages) {
+    if (msg.role == MessageRole::kUser &&
+        msg.content == "design the refactor") {
+      saw_stripped_prompt = true;
+    }
+  }
+  CHECK(saw_stripped_prompt);
+
+  // `/planning ...` is NOT a built-in `/plan` command.
+  REQUIRE(PromptSync(loop, *coord, "/planning notes").has_value());
+  CHECK(coord->Snapshot().prompt_runs == 2U);
+  VerifyPatchesMatchSnapshot(recorder, coord->Snapshot());
+}

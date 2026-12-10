@@ -320,6 +320,7 @@ class ToolPipeline {
     std::vector<std::string> initial_active_tools{};
     BashSessionEnv bash_session_env{};
     ExecutionPolicy execution_policy{};
+    bool plan_mode{false};
     ToolApprovalHandler approval_handler{};
     ExecutionObserver observer{};
     OutputObserver output_observer{};
@@ -377,6 +378,8 @@ class ToolPipeline {
   void SetApprovalHandler(ToolApprovalHandler handler);
 
   void SetExecutionPolicy(ExecutionPolicy policy);
+  void SetPlanMode(bool enabled);
+  [[nodiscard]] bool PlanMode() const noexcept;
   void AddSessionGrants(std::span<const SessionGrant> grants);
   void ClearSessionGrants();
   [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(
