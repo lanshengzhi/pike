@@ -9,6 +9,7 @@
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/BackgroundJob.hpp"
+#include "pike/tools/ExecutionPolicy.hpp"
 
 #include <chrono>
 #include <coroutine>
@@ -56,10 +57,22 @@ struct BashSessionEnv {
   bool operator==(const BashSessionEnv&) const = default;
 };
 
+// Session-scoped shell environment overlay applied strictly in memory to that
+// session's Command Execution (`bash`) child processes. Never persisted to
+// disk, JSONL Session Store, ReadModel snapshots, or system prompt summaries.
+struct ShellEnv {
+  std::vector<std::pair<std::string, std::string>> env_overrides{};
+  std::vector<std::string> path_prepend{};
+  bool operator==(const ShellEnv&) const = default;
+};
+
 struct BashConfig {
   // Gates advertisement and acceptance of `bash`'s `background` parameter
   // and the companion `bash_stop` tool.
   bool background_tasks_enabled{false};
+  // Session-scoped environment overrides and PATH prefix applied exclusively to
+  // Command Execution child processes spawned by this pipeline.
+  ShellEnv shell_env{};
   // Effective foreground timeout for bash calls that pass no explicit
   // `timeout`. Defaults to 120s; zero explicitly disables the default.
   std::chrono::milliseconds default_timeout{std::chrono::seconds{120}};
@@ -111,6 +124,35 @@ enum class CodemodeMode : std::uint8_t {
     std::string_view name) noexcept {
   if (name == "on") return CodemodeMode::kOn;
   if (name == "only") return CodemodeMode::kOnly;
+  return std::nullopt;
+}
+
+// Tri-state session-level codemode policy (`off` | `on` | `only`) used by
+// SessionSpec / SessionChannel::Options.
+enum class CodemodePolicy : std::uint8_t {
+  kOff = 0,
+  kOn,
+  kOnly,
+};
+
+[[nodiscard]] constexpr std::string_view CodemodePolicyName(
+    CodemodePolicy policy) noexcept {
+  switch (policy) {
+    case CodemodePolicy::kOff:
+      return "off";
+    case CodemodePolicy::kOn:
+      return "on";
+    case CodemodePolicy::kOnly:
+      return "only";
+  }
+  return "off";
+}
+
+[[nodiscard]] constexpr std::optional<CodemodePolicy> ParseCodemodePolicy(
+    std::string_view name) noexcept {
+  if (name == "off") return CodemodePolicy::kOff;
+  if (name == "on") return CodemodePolicy::kOn;
+  if (name == "only") return CodemodePolicy::kOnly;
   return std::nullopt;
 }
 
@@ -202,6 +244,7 @@ struct ToolOutcome {
   bool success{false};
   std::string content{};  // Normalized result text (diagnostic detail on fail).
   std::vector<pike::ai::ContentBlock> content_blocks{};
+  std::optional<std::string> resolved_arguments_json{};
   std::optional<std::string> structured_json{};
   std::optional<std::string> spilled_output_path{};
   std::size_t raw_byte_size{0};
@@ -225,6 +268,8 @@ struct DynamicTool {
   pike::ai::ToolSchema schema{};
   ToolExposure exposure{ToolExposure::kDirect};
   std::optional<ToolNamespace> tool_namespace{};
+  std::optional<std::string> mcp_server{};
+  std::optional<std::string> mcp_tool_name{};
   bool read_only{false};
   std::optional<std::string> output_schema_json{};
   std::function<pike::AsyncOp(const ToolCallRequest&, CompletionCallback)>
@@ -255,12 +300,13 @@ class ToolPipeline {
       std::function<void(const ToolCallRequest&, ExecutionPhase)>;
   using OutputObserver = std::function<void(const ToolOutputChunk&)>;
   using ProgressObserver = std::function<void(const ToolProgressUpdate&)>;
-  using ToolsActivatedObserver =
-      std::function<void(std::vector<pike::ai::ToolSchema>)>;
   using BackgroundJobStartedObserver =
       std::function<void(const BackgroundJobSnapshot&)>;
   using BackgroundJobCompletedObserver =
       std::function<void(const BackgroundJobCompleted&)>;
+  using ToolApprovalHandler =
+      std::function<pike::Task<pike::Result<ToolApprovalDecision>>(
+          ToolApprovalRequest, pike::CancelToken)>;
 
   struct Config {
     std::string workspace_root{};
@@ -273,10 +319,11 @@ class ToolPipeline {
     ToolSelectionOptions selection{};
     std::vector<std::string> initial_active_tools{};
     BashSessionEnv bash_session_env{};
+    ExecutionPolicy execution_policy{};
+    ToolApprovalHandler approval_handler{};
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ProgressObserver progress_observer{};
-    ToolsActivatedObserver tools_activated_observer{};
     BackgroundJobStartedObserver background_job_started_observer{};
     BackgroundJobCompletedObserver background_job_completed_observer{};
     pike::OffloadPool* offload_pool{nullptr};
@@ -298,9 +345,9 @@ class ToolPipeline {
   void SetActiveTools(std::vector<std::string> names);
   std::vector<pike::ai::ToolSchema> ActivateTools(
       std::span<const std::string> names);
-  void SyncPromotedTools(std::span<const std::string> names);
   void ConfigureToolSelection(const ToolSelectionOptions& options);
-  void ApplyMcpAutoActivation(bool has_deferred_mcp);
+  void ApplyMcpAutoActivation(bool has_deferred_mcp,
+                              bool respect_allowlist = false);
 
   [[nodiscard]] pike::OpId StartBatch(std::span<const ToolCallRequest> calls,
                                       ToolBatchContext context,
@@ -324,10 +371,16 @@ class ToolPipeline {
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
   void SetProgressObserver(ProgressObserver observer);
-  void SetToolsActivatedObserver(ToolsActivatedObserver observer);
   void SetBackgroundJobStartedObserver(BackgroundJobStartedObserver observer);
   void SetBackgroundJobCompletedObserver(
       BackgroundJobCompletedObserver observer);
+  void SetApprovalHandler(ToolApprovalHandler handler);
+
+  void SetExecutionPolicy(ExecutionPolicy policy);
+  void AddSessionGrants(std::span<const SessionGrant> grants);
+  void ClearSessionGrants();
+  [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(
+      const ToolApprovalRequest& request) const;
 
   [[nodiscard]] bool HasActiveBackgroundJobs() const;
   [[nodiscard]] std::vector<BackgroundJobSnapshot> ActiveBackgroundJobs() const;

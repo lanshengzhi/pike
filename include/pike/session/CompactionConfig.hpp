@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -43,11 +44,17 @@ struct CompactionConfig {
             : (std::string{provider} + "/" + std::string{model_id});
     if (const auto it = model_overrides.find(key);
         it != model_overrides.end()) {
-      if (it->second.reserve_tokens.has_value()) {
-        resolved.reserve_tokens = *it->second.reserve_tokens;
+      // Bind locals before checking: clang-tidy-19's
+      // bugprone-unchecked-optional-access cannot track optionals through
+      // `it->second` map-accessor indirection and false-positives here.
+      const std::optional<std::size_t> reserve = it->second.reserve_tokens;
+      if (reserve.has_value()) {
+        resolved.reserve_tokens = *reserve;
       }
-      if (it->second.keep_recent_tokens.has_value()) {
-        resolved.keep_recent_tokens = *it->second.keep_recent_tokens;
+      const std::optional<std::size_t> keep_recent =
+          it->second.keep_recent_tokens;
+      if (keep_recent.has_value()) {
+        resolved.keep_recent_tokens = *keep_recent;
       }
     }
     return resolved;

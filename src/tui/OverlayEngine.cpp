@@ -449,8 +449,14 @@ struct TrustMeta {
 TrustMeta ResolveTrustMeta(const pike::session::ReadModelBase& base) {
   TrustMeta m;
   if (const auto opts = pike::config::GetProjectTrustOptions(base.cwd, false);
-      !opts.empty() && opts.front().saved_path) {
-    m.trust_path = *opts.front().saved_path;
+      !opts.empty()) {
+    // Bind a local so the guard and the dereference name the same object:
+    // clang-tidy-19's bugprone-unchecked-optional-access cannot track optionals
+    // through container front() temporaries.
+    const auto& saved_path_opt = opts.front().saved_path;
+    if (saved_path_opt.has_value()) {
+      m.trust_path = *saved_path_opt;
+    }
   }
   m.parent_path = pike::config::GetProjectTrustParentPath(base.cwd);
   if (!base.resources.config_dir.empty()) {
@@ -460,13 +466,20 @@ TrustMeta ResolveTrustMeta(const pike::session::ReadModelBase& base) {
         !res) {
       m.saved_text =
           "unavailable (" + SanitizeUntrustedOneLine(res.error().message) + ")";
-    } else if (*res) {
-      m.saved = *res;
-      m.saved_text = std::string{m.saved->decision ? "trusted" : "untrusted"} +
-                     (!m.trust_path.empty() && m.saved->path != m.trust_path
-                          ? " (inherited from "
-                          : " (") +
-                     SanitizeUntrustedOneLine(m.saved->path) + ")";
+    } else {
+      // Bind a local so the guard and the dereference name the same object:
+      // clang-tidy-19's bugprone-unchecked-optional-access cannot track
+      // nested expected<optional<T>> indirection.
+      const auto& res_opt = *res;
+      if (res_opt.has_value()) {
+        m.saved = res_opt;
+        const auto& saved = *res_opt;
+        m.saved_text = std::string{saved.decision ? "trusted" : "untrusted"} +
+                       (!m.trust_path.empty() && saved.path != m.trust_path
+                            ? " (inherited from "
+                            : " (") +
+                       SanitizeUntrustedOneLine(saved.path) + ")";
+      }
     }
   }
   return m;

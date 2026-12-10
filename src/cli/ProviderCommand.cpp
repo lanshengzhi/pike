@@ -304,8 +304,11 @@ int SaveAndPrintProvider(pike::ai::ModelRuntime& rt,
   if (saved->credential_saved) {
     EmitOut("Stored API key in " + saved->credentials_path + " (mode 0600)");
   }
-  if (saved->default_model) {
-    EmitOut("Set default_model = " + *saved->default_model);
+  // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+  // track optionals through pointer-member indirection.
+  const auto& default_model = saved->default_model;
+  if (default_model.has_value()) {
+    EmitOut("Set default_model = " + *default_model);
   }
   return 0;
 }

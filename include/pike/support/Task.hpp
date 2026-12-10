@@ -240,10 +240,17 @@ class [[nodiscard]] Task {
     }
 
     T await_resume() {
-      if (!coro || !coro.promise().result.has_value()) {
+      if (!coro) {
         __builtin_trap();
       }
-      return std::move(*coro.promise().result);
+      // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access
+      // cannot track optionals through nested member calls, and
+      // __builtin_trap() is not modeled as noreturn.
+      auto& result = coro.promise().result;
+      if (!result.has_value()) {
+        __builtin_trap();
+      }
+      return std::move(*result);
     }
   };
 

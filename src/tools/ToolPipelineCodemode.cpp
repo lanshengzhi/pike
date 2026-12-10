@@ -1,9 +1,11 @@
+#include "ExecutionPolicyInternal.hpp"
 #include "ToolPipelineImpl.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
+#include "pike/support/PathUtils.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
@@ -1320,9 +1322,41 @@ codemode::WorkspaceEnvWire BuildWorkspaceEnv(
   return env;
 }
 
+template <typename ImplT>
+codemode::HostReply GateRejectionToHostReply(
+    const typename ImplT::GateResult& gate) {
+  switch (gate.kind) {
+    case ImplT::GateOutcomeKind::kDeniedByPolicy:
+      return codemode::HostReply{.ok = false, .value = gate.message};
+    case ImplT::GateOutcomeKind::kDeclinedByUser: {
+      const bool has_feedback = !pike::TrimAscii(gate.feedback).empty();
+      return codemode::HostReply{
+          .ok = false,
+          .value = gate.message,
+          .terminate_script_declined = has_feedback,
+      };
+    }
+    case ImplT::GateOutcomeKind::kSkippedAfterDecline:
+    case ImplT::GateOutcomeKind::kCancelled:
+      return codemode::HostReply{.ok = false, .value = "Operation aborted"};
+    case ImplT::GateOutcomeKind::kAllow:
+      return codemode::HostReply{.ok = true};
+  }
+  return codemode::HostReply{.ok = false, .value = "Operation aborted"};
+}
+
+template <typename ImplT>
 pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
-    NestedOnlyToolKind kind, ToolCallRequest req, std::string ws_root,
-    std::size_t max_read, pike::OffloadPool* pool, pike::CancelToken token) {
+    pike::WeakHandle<ImplT> owner, NestedOnlyToolKind kind, ToolCallRequest req,
+    std::string parent_call_id, pike::CancelToken token,
+    codemode::NestedCallHost::ApprovalWaitObserver on_approval_wait) {
+  ImplT* impl = owner.Get();
+  if (impl == nullptr || token.IsCancelled()) {
+    co_return codemode::HostReply{.ok = false, .value = "Operation aborted"};
+  }
+  const std::string ws_root = impl->config.workspace_root;
+  const std::size_t max_read = impl->config.max_read_bytes;
+  pike::OffloadPool* pool = impl->config.offload_pool;
   ToolOutcome outcome{};
   switch (kind) {
     case NestedOnlyToolKind::kReadMany: {
@@ -1331,9 +1365,32 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
         co_return codemode::HostReply{.ok = false,
                                       .value = parsed.error().message};
       }
+      std::vector<std::string> resolved_paths;
+      resolved_paths.reserve(parsed->paths.size());
+      for (const std::string& raw : parsed->paths) {
+        auto resolved = pike::ResolvePathToCwd(raw, ws_root);
+        if (!resolved.has_value()) {
+          co_return codemode::HostReply{.ok = false,
+                                        .value = resolved.error().message};
+        }
+        resolved_paths.push_back(std::move(*resolved));
+      }
+      const ToolApprovalRequest approval_req =
+          detail::BuildApprovalRequestForMultiPath(
+              req, std::move(parent_call_id), /*is_edit=*/false, resolved_paths,
+              impl->canonical_roots);
+      const auto gate = co_await ImplT::GateAndAuthorizeCall(
+          owner, approval_req, token, std::move(on_approval_wait));
+      if (gate.kind != ImplT::GateOutcomeKind::kAllow) {
+        co_return GateRejectionToHostReply<ImplT>(gate);
+      }
+      if (!owner.Alive() || token.IsCancelled()) {
+        co_return codemode::HostReply{.ok = false,
+                                      .value = "Operation aborted"};
+      }
       outcome = co_await detail::RunMaybeOffloaded(
           pool, req, token,
-          [req, args = std::move(*parsed), ws_root = std::move(ws_root),
+          [req, args = std::move(*parsed), ws_root,
            stop = token]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteReadMany(req, args, ws_root, stop);
           });
@@ -1345,9 +1402,32 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
         co_return codemode::HostReply{.ok = false,
                                       .value = parsed.error().message};
       }
+      std::vector<std::string> resolved_paths;
+      resolved_paths.reserve(parsed->files.size());
+      for (const detail::EditManyFileEntry& entry : parsed->files) {
+        auto resolved = pike::ResolvePathToCwd(entry.path, ws_root);
+        if (!resolved.has_value()) {
+          co_return codemode::HostReply{.ok = false,
+                                        .value = resolved.error().message};
+        }
+        resolved_paths.push_back(std::move(*resolved));
+      }
+      const ToolApprovalRequest approval_req =
+          detail::BuildApprovalRequestForMultiPath(
+              req, std::move(parent_call_id), /*is_edit=*/true, resolved_paths,
+              impl->canonical_roots);
+      const auto gate = co_await ImplT::GateAndAuthorizeCall(
+          owner, approval_req, token, std::move(on_approval_wait));
+      if (gate.kind != ImplT::GateOutcomeKind::kAllow) {
+        co_return GateRejectionToHostReply<ImplT>(gate);
+      }
+      if (!owner.Alive() || token.IsCancelled()) {
+        co_return codemode::HostReply{.ok = false,
+                                      .value = "Operation aborted"};
+      }
       outcome = co_await detail::RunMaybeOffloaded(
           pool, req, token,
-          [req, args = std::move(*parsed), ws_root = std::move(ws_root),
+          [req, args = std::move(*parsed), ws_root,
            max_read]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteEditMany(req, args, ws_root, max_read);
           });
@@ -1367,8 +1447,10 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
 
 template <typename ImplT>
 pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
-    pike::WeakHandle<ImplT> owner, ToolCallRequest req, BashSessionEnv bash_env,
-    pike::CancelToken token) {
+    pike::WeakHandle<ImplT> owner, ToolCallRequest req,
+    std::string parent_call_id, BashSessionEnv bash_env,
+    pike::CancelToken token,
+    codemode::NestedCallHost::ApprovalWaitObserver on_approval_wait) {
   auto err_reply = [](std::string msg) {
     return codemode::HostReply{.ok = false, .value = std::move(msg)};
   };
@@ -1386,9 +1468,9 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
 
   if (const NestedOnlyBuiltinDesc* nested = FindNestedOnlyBuiltin(req.name)) {
     co_return co_await ExecuteBatchFileToolCoroutine(
-        nested->kind, std::move(req), impl->config.workspace_root,
-        impl->config.max_read_bytes, impl->config.offload_pool,
-        std::move(token));
+        std::move(owner), nested->kind, std::move(req),
+        std::move(parent_call_id), std::move(token),
+        std::move(on_approval_wait));
   }
 
   detail::ValidatedCall validated{};
@@ -1424,6 +1506,18 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
   if (const pike::Status resolved = impl->ResolveCallTargets(validated);
       !resolved.has_value()) {
     co_return err_reply(resolved.error().message);
+  }
+
+  const ToolApprovalRequest approval_req = detail::BuildApprovalRequestForCall(
+      validated, impl->canonical_roots, /*nested_in_codemode=*/true,
+      std::move(parent_call_id));
+  const auto gate = co_await ImplT::GateAndAuthorizeCall(
+      owner, approval_req, token, std::move(on_approval_wait));
+  if (gate.kind != ImplT::GateOutcomeKind::kAllow) {
+    co_return GateRejectionToHostReply<ImplT>(gate);
+  }
+  if (!owner.Alive() || token.IsCancelled()) {
+    co_return err_reply("Operation aborted");
   }
 
   if (validated.spec != nullptr &&
@@ -1793,6 +1887,7 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
            bash_env = std::move(bash_env)](
               std::uint64_t call_id, std::string tool_name,
               std::string arguments_json, pike::CancelToken cancel_token,
+              codemode::NestedCallHost::ApprovalWaitObserver on_approval_wait,
               codemode::NestedCallHost::NestedCompletionCallback on_complete)
           -> pike::AsyncOp {
         Impl* cur = weak.Get();
@@ -1802,17 +1897,19 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
           }
           return {};
         }
-        return pike::StartTask(cur->loop,
-                               ExecuteNestedCallCoroutine(
-                                   weak,
-                                   ToolCallRequest{
-                                       .id = parent_call_id + "::nested_" +
-                                             std::to_string(call_id),
-                                       .name = std::move(tool_name),
-                                       .arguments = std::move(arguments_json),
-                                   },
-                                   bash_env, std::move(cancel_token)),
-                               std::move(on_complete));
+        return pike::StartTask(
+            cur->loop,
+            ExecuteNestedCallCoroutine(
+                weak,
+                ToolCallRequest{
+                    .id =
+                        parent_call_id + "::nested_" + std::to_string(call_id),
+                    .name = std::move(tool_name),
+                    .arguments = std::move(arguments_json),
+                },
+                parent_call_id, bash_env, std::move(cancel_token),
+                std::move(on_approval_wait)),
+            std::move(on_complete));
       },
       .handle_discover = [weak](const codemode::WorkerDiscoverWire& req)
           -> codemode::HostReply {

@@ -664,6 +664,7 @@ struct WorkerState {
   pike::PipeFramer* ipc_framer{nullptr};
   WorkerAllocState alloc_state{};
   std::optional<std::chrono::steady_clock::time_point> deadline{};
+  std::optional<std::chrono::steady_clock::time_point> timer_paused_at{};
   std::uint64_t memory_limit_bytes{kDefaultMemoryLimitBytes};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
@@ -788,7 +789,7 @@ bool ShouldInterrupt(WorkerState& state) {
       state.timed_out) {
     return true;
   }
-  if (state.deadline.has_value() &&
+  if (!state.timer_paused_at.has_value() && state.deadline.has_value() &&
       std::chrono::steady_clock::now() >= *state.deadline) {
     state.timed_out = true;
     return true;
@@ -1129,6 +1130,22 @@ void ProcessHostFrame(JSContext* ctx, WorkerState& state,
   }
   if (*frame_type == "cancel") {
     state.cancelled = true;
+    return;
+  }
+  if (*frame_type == "pause_timer") {
+    if (state.deadline.has_value() && !state.timer_paused_at.has_value()) {
+      state.timer_paused_at = std::chrono::steady_clock::now();
+    }
+    return;
+  }
+  if (*frame_type == "resume_timer") {
+    if (state.deadline.has_value() && state.timer_paused_at.has_value()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now > *state.timer_paused_at) {
+        *state.deadline += (now - *state.timer_paused_at);
+      }
+      state.timer_paused_at.reset();
+    }
     return;
   }
   const bool is_discover = *frame_type == "discover_result";
@@ -1728,7 +1745,7 @@ WorkerCompleteWire ExecuteScript(
       if (state.pending_calls.empty() && state.pending_discovers.empty()) {
         break;
       }
-      if (state.deadline.has_value() &&
+      if (!state.timer_paused_at.has_value() && state.deadline.has_value() &&
           std::chrono::steady_clock::now() >= *state.deadline) {
         state.timed_out = true;
         break;

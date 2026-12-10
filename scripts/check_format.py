@@ -33,7 +33,7 @@ def main():
     parser.add_argument('--base', default='HEAD', help='Git ref for --changed diff (default: HEAD).')
     args = parser.parse_args()
 
-    clang_format = resolve_tool('PIKE_CLANG_FORMAT', 'clang-format-19', 'clang-format')
+    clang_format = resolve_tool('PIKE_CLANG_FORMAT', 'clang-format-23', 'clang-format')
     if clang_format is None:
         print('FAIL: clang-format not found (set PIKE_CLANG_FORMAT or install clang-format)', file=sys.stderr)
         return 1

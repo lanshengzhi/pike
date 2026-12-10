@@ -55,6 +55,6 @@ TEST_CASE("Agents mode E2E: JSONL tasks produce one result per task") {
     const auto& usage = RequireField(*result, "usage");
     CHECK(usage.GetInt64("input") == 13);
     CHECK(usage.GetInt64("output") == 5);
-    CHECK(usage.GetInt64("totalTokens") == 18);
+    CHECK(usage.GetInt64("total_tokens") == 18);
   }
 }

@@ -77,6 +77,13 @@ DeclaredModelEntry ConvertDeclaredModel(
         .cache_write_per_million = src.pricing->cache_write_per_million,
         .cache_write_1h_per_million = src.pricing->cache_write_1h_per_million};
   }
+  if (src.prompt_cache && (src.prompt_cache->short_ttl_seconds.has_value() ||
+                           src.prompt_cache->long_ttl_seconds.has_value())) {
+    out.prompt_cache = PromptCacheMetadata{
+        .short_ttl_seconds = src.prompt_cache->short_ttl_seconds,
+        .long_ttl_seconds = src.prompt_cache->long_ttl_seconds,
+    };
+  }
   return out;
 }
 
@@ -190,12 +197,17 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
     }
   }
 
+  const PromptCacheScope default_cache_scope =
+      loaded.merged.prompt_cache_scope
+          ? ParsePromptCacheScope(*loaded.merged.prompt_cache_scope)
+                .value_or(PromptCacheScope::kPrefix)
+          : PromptCacheScope::kPrefix;
   for (const auto& [name, ep] : loaded.merged.providers) {
     const auto proto = ParseProviderProtocol(ep.protocol);
     const auto scope = ep.prompt_cache_scope
                            ? ParsePromptCacheScope(*ep.prompt_cache_scope)
-                                 .value_or(PromptCacheScope::kPrefix)
-                           : PromptCacheScope::kPrefix;
+                                 .value_or(default_cache_scope)
+                           : default_cache_scope;
     cfg.providers.emplace(
         name,
         ProviderRouteConfig{
@@ -870,7 +882,9 @@ struct ModelRuntime::Impl {
   }
 
   pike::Result<std::unique_ptr<detail::InternalProviderAdapter>>
-  BuildProtocolAdapter(const ResolvedRoute& resolved) {
+  BuildProtocolAdapter(
+      const ResolvedRoute& resolved,
+      std::optional<PromptCacheScope> scope_override = std::nullopt) {
     if (!http || !catalog) {
       return pike::Fail(pike::ErrorCode::kInternal,
                         "ModelRuntime has no HTTP client");
@@ -888,6 +902,8 @@ struct ModelRuntime::Impl {
     if (!auth.IsReady()) {
       return pike::Fail(pike::ErrorCode::kAuthError, auth.missing_hint);
     }
+    const PromptCacheScope effective_scope =
+        scope_override.value_or(route->prompt_cache_scope);
     detail::ProtocolAdapterConfig cfg{
         .provider_name = resolved.provider,
         .base_url =
@@ -899,8 +915,7 @@ struct ModelRuntime::Impl {
         .extra_headers = route->extra_headers,
         .pricing =
             resolved.model_info ? resolved.model_info->pricing : std::nullopt,
-        .allow_prompt_cache_key =
-            route->prompt_cache_scope != PromptCacheScope::kOff,
+        .allow_prompt_cache_key = effective_scope != PromptCacheScope::kOff,
         .connect_timeout = config.connect_timeout,
         .total_timeout = config.total_timeout,
         .idle_timeout = config.idle_timeout.count() > 0
@@ -1267,7 +1282,8 @@ pike::Status PrepareStreamAdapter(
     return pike::Ok();
   }
   PIKE_ASSIGN_OR_RETURN(auto resolved, impl.ResolveRoute(req.model));
-  PIKE_ASSIGN_OR_RETURN(auto built, impl.BuildProtocolAdapter(resolved));
+  PIKE_ASSIGN_OR_RETURN(auto built, impl.BuildProtocolAdapter(
+                                        resolved, req.cache.scope_override));
   owned = std::move(built);
   req.model = resolved.bare_model;
   if (resolved.model_info) {

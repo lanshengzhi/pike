@@ -10,6 +10,7 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/ExecutionPolicy.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -172,6 +173,9 @@ class McpRuntimePort {
       std::move_only_function<void(pike::Result<std::size_t>)>;
   using ManageCallback =
       std::move_only_function<void(pike::Result<std::string>)>;
+  using ReconcileCallback = std::move_only_function<void(
+      pike::Result<pike::tools::McpReconcileResult>)>;
+  using ReadinessCallback = std::move_only_function<void(pike::Status)>;
 
   virtual ~McpRuntimePort() = default;
 
@@ -179,6 +183,12 @@ class McpRuntimePort {
   SnapshotServers() const = 0;
   [[nodiscard]] virtual std::string RenderServersSection() const = 0;
   [[nodiscard]] virtual bool HasTools() const noexcept = 0;
+
+  // Awaits any in-flight initial MCP startup before Session Genesis freezes.
+  // Invokes `done` synchronously and returns an empty AsyncOp when startup has
+  // already settled. Cancelling the returned AsyncOp cancels only this waiter.
+  [[nodiscard]] virtual pike::AsyncOp StartWaitReady(
+      ReadinessCallback done) = 0;
 
   // Starts an async MCP reload for `project_trusted`. Returns a cancellation
   // handle when the reload completes asynchronously, or an empty function when
@@ -191,6 +201,12 @@ class McpRuntimePort {
   // synchronously.
   [[nodiscard]] virtual std::move_only_function<void()> StartManage(
       const ManageMcp& command, ManageCallback done) = 0;
+
+  // Starts server-keyed incremental MCP reconciliation (`Upsert` / `Remove` /
+  // `Reconnect`). Returns a cancellation handle when running asynchronously,
+  // or empty when `done` ran synchronously.
+  [[nodiscard]] virtual std::move_only_function<void()> StartReconcile(
+      const ReconcileMcpServers& command, ReconcileCallback done) = 0;
 };
 
 // Session-lifetime owner of command admission, active branch selection,
@@ -212,6 +228,12 @@ class SessionCoordinator {
     // changes as RuntimeContextDeltaRecord entries. Per-run cwd is delivered
     // separately as an uncached system suffix, outside this cacheable prefix.
     std::vector<pike::config::SystemPromptSection> system_prompt_sections{};
+    // Layer 1 static host instructions frozen into Session Genesis under
+    // `<host_instructions>`.
+    std::string host_instructions{};
+    // Layer 2 session-static uncached suffix appended after `<cwd>` in
+    // `InferenceRequest::system_suffix` (excluded from Cache Routing Key).
+    std::string host_system_suffix{};
     std::string model{};
     std::string provider{};
     // Unified thinking level for Prompt Run requests. ModelRuntime clamps it
@@ -246,6 +268,23 @@ class SessionCoordinator {
     // Optional worker pool used for pure-value background filesystem work
     // (`/reload` / `/trust` resource scanning).
     pike::OffloadPool* offload_pool{nullptr};
+    // Optional session-level prompt-cache retention override (`short` | `long`
+    // | `none`). When nullopt, inherits `config.json` `cache_retention` or
+    // defaults to `short`.
+    std::optional<pike::ai::CacheRetention> cache_retention{};
+    // Optional session-level prompt-cache routing scope override (`prefix` |
+    // `session` | `off`). When nullopt, inherits the active provider route /
+    // `config.json` default.
+    std::optional<pike::ai::PromptCacheScope> prompt_cache_scope{};
+    // Initial declarative Execution Policy applied to ToolPipeline on Open().
+    // Defaults to FullAccess; hot-switchable anytime via SetExecutionPolicy.
+    pike::tools::ExecutionPolicy execution_policy{
+        pike::tools::ExecutionPolicy::FullAccess()};
+    // When true (interactive frontends / External Host), SessionCoordinator
+    // wires its FIFO pending_interactions approval handler into ToolPipeline.
+    // When false (batch CLI `-p`, `--mode json`), no interaction handler is
+    // attached so any `ask` rule fails closed immediately instead of hanging.
+    bool allow_interactions{true};
   };
 
   ~SessionCoordinator();
@@ -296,6 +335,10 @@ class SessionCoordinator {
   // memory (no-op when already complete).
   [[nodiscard]] Result<void> EnsureFullHistoryLoaded();
 
+  // Returns true when `turn_id` is present on at least one record along the
+  // active branch, hydrating any deferred pre-compaction prefix if needed.
+  [[nodiscard]] Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
+
   // Metadata for the active model resolved from `ModelRuntime::Catalog()`.
   // CompactionConfig::context_window_tokens stays synchronized automatically
   // on SwitchModel, CycleModel, and live `CatalogUpdated` hot-reloads.
@@ -319,6 +362,7 @@ class SessionCoordinator {
 
  private:
   friend class ReadModelSubscription;
+  friend class SessionMcpAttachment;
 
   struct Impl;
   struct PassKey {

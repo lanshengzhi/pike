@@ -503,16 +503,23 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
       flash_timer_(channel_.Loop()),
       spinner_timer_(channel_.Loop()),
       interrupt_retry_timer_(channel_.Loop()),
-      render_scheduler_(RenderScheduler::Callbacks{
-          .schedule_timer =
-              [this](pike::EventLoop::Milliseconds delay,
-                     pike::EventLoop::TimerCallback cb) {
-                return channel_.Loop().ScheduleTimerAfter(delay, std::move(cb));
-              },
-          .cancel_timer =
-              [this](pike::OpId id) { (void)channel_.Loop().CancelTimer(id); },
-          .on_render = [this]() { RenderFrameNow(); },
-      }) {
+      render_scheduler_(
+          RenderScheduler::Callbacks{
+              .schedule_timer =
+                  [this](pike::EventLoop::Milliseconds delay,
+                         pike::EventLoop::TimerCallback cb) {
+                    return channel_.Loop().ScheduleTimerAfter(delay,
+                                                              std::move(cb));
+                  },
+              .cancel_timer =
+                  [this](pike::OpId id) {
+                    (void)channel_.Loop().CancelTimer(id);
+                  },
+              .on_render = [this]() { RenderFrameNow(); },
+          },
+          options.render_frame_interval_ms
+              ? pike::EventLoop::Milliseconds{*options.render_frame_interval_ms}
+              : RenderScheduler::kDefaultFrameInterval) {
   if (!options.initial_prompt.empty()) {
     editor_.SetText(options.initial_prompt, kEditorEnd);
     ResetHistoryCursor(history_cursor_, history_);
@@ -1074,6 +1081,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             if constexpr (
                 std::is_same_v<T, pike::session::AssistantTextDelta> ||
                 std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
+                std::is_same_v<T, pike::session::AssistantToolCallDelta> ||
                 std::is_same_v<T, pike::session::ToolOutputDelta> ||
                 std::is_same_v<T, pike::session::ToolProgressUpdated> ||
                 std::is_same_v<T, pike::session::ToolPhaseChanged> ||
@@ -1084,7 +1092,11 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::UserBashFinished> ||
                 std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
                 std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
-                std::is_same_v<T, pike::session::RecoveryRetryStarted>) {
+                std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+                std::is_same_v<T, pike::session::TurnTelemetryUpdated> ||
+                std::is_same_v<T, pike::session::ExecutionPolicyChanged> ||
+                std::is_same_v<T, pike::session::InteractionOpened> ||
+                std::is_same_v<T, pike::session::InteractionResolved>) {
               return false;
             } else {
               static_assert(false, "Unhandled ReadModelPatch payload type");
@@ -2300,9 +2312,11 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
 std::vector<std::string> TuiController::BuildFooterLines(int width) const {
   width = std::max(1, width);
   std::string l1 = base_.cwd.empty() ? "" : ShortenHomePath(base_.cwd);
-  if (git_watcher_ && git_watcher_->Branch() &&
-      !git_watcher_->Branch()->empty()) {
-    const std::string br = SanitizeUntrustedOneLine(*git_watcher_->Branch());
+  // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+  // track optionals across repeated member calls (git_watcher_->Branch()).
+  const auto branch = git_watcher_ ? git_watcher_->Branch() : std::nullopt;
+  if (branch.has_value() && !branch->empty()) {
+    const std::string br = SanitizeUntrustedOneLine(*branch);
     l1 += l1.empty() ? ("(" + br + ")") : (" (" + br + ")");
   }
   if (!base_.session_name.empty()) {

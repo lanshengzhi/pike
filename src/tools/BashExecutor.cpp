@@ -207,10 +207,21 @@ pike::Result<std::string> ResolveBashShell() {
       "bash: no executable shell found (/bin/bash, PATH bash, or /bin/sh)");
 }
 
+void UpsertEnv(std::vector<std::pair<std::string, std::string>>& env_set,
+               std::string_view key, std::string value) {
+  for (auto& [k, v] : env_set) {
+    if (k == key) {
+      v = std::move(value);
+      return;
+    }
+  }
+  env_set.emplace_back(std::string{key}, std::move(value));
+}
+
 pike::Result<BashRequest> PrepareBashRequest(
     const BashArgs& args, std::string_view workspace_root,
     bool background_tasks_enabled, std::uint64_t default_fg_timeout_ms,
-    const BashSessionEnv& session_env) {
+    const BashSessionEnv& session_env, const ShellEnv& shell_env) {
   if (!background_tasks_enabled && args.background.has_value()) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "bash: 'background' parameter is not enabled in this "
@@ -231,9 +242,10 @@ pike::Result<BashRequest> PrepareBashRequest(
   for (const std::string_view key : kSessionEnvKeys) {
     req.env_unset.emplace_back(key);
   }
-  req.env_set.reserve(kHardenedEnvDefaults.size() + 5U);
+  req.env_set.reserve(kHardenedEnvDefaults.size() + 5U +
+                      shell_env.env_overrides.size() + 1U);
   for (const auto& [k, v] : kHardenedEnvDefaults) {
-    req.env_set.emplace_back(std::string{k}, std::string{v});
+    UpsertEnv(req.env_set, k, std::string{v});
   }
   const std::array<std::pair<std::string_view, std::string_view>, 5> sess{{
       {"PIKE_SESSION_ID", session_env.session_id},
@@ -243,7 +255,47 @@ pike::Result<BashRequest> PrepareBashRequest(
       {"PIKE_PROVIDER", session_env.provider},
   }};
   for (const auto& [k, v] : sess) {
-    if (!v.empty()) req.env_set.emplace_back(std::string{k}, std::string{v});
+    if (!v.empty()) UpsertEnv(req.env_set, k, std::string{v});
+  }
+  std::optional<std::string> path_override{};
+  for (const auto& [k, v] : shell_env.env_overrides) {
+    if (k.empty() || k.find('=') != std::string::npos ||
+        k.find('\0') != std::string::npos ||
+        v.find('\0') != std::string::npos) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "bash: shell_env.env_overrides contains invalid entry");
+    }
+    if (k == "PATH") {
+      path_override = v;
+    }
+    UpsertEnv(req.env_set, k, v);
+  }
+  if (!shell_env.path_prepend.empty()) {
+    std::string combined_path;
+    for (const std::string& dir : shell_env.path_prepend) {
+      if (dir.find('\0') != std::string::npos) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "bash: shell_env.path_prepend contains an embedded NUL");
+      }
+      if (dir.empty()) continue;
+      if (!combined_path.empty()) combined_path.push_back(':');
+      combined_path += dir;
+    }
+    if (!combined_path.empty()) {
+      std::string base_path;
+      if (path_override.has_value()) {
+        base_path = *path_override;
+      } else if (const char* inherited = std::getenv("PATH");
+                 inherited != nullptr) {
+        base_path = inherited;
+      }
+      if (!base_path.empty()) {
+        combined_path.push_back(':');
+        combined_path += base_path;
+      }
+      UpsertEnv(req.env_set, "PATH", std::move(combined_path));
+    }
   }
 
   if (req.background_requested) {
@@ -1049,7 +1101,8 @@ pike::AsyncOp BashExecutor::StartBashInternal(
           ? static_cast<std::uint64_t>(config_.default_timeout.count())
           : 0U;
   auto prepared = bash_kernel::PrepareBashRequest(
-      args, workspace_root_, allow_background, default_fg_ms, bash_env);
+      args, workspace_root_, allow_background, default_fg_ms, bash_env,
+      config_.shell_env);
   if (!prepared.has_value()) return fail_early(std::move(prepared.error()));
   if (prepared->background_requested && !CanAdopt()) {
     return fail_early(MakeMaxBackgroundJobsError(max_jobs_));
@@ -1129,9 +1182,15 @@ pike::AsyncOp BashExecutor::StartBashInternal(
     if (prepared->background_requested) {
       detach_delay = std::max(pike::EventLoop::Milliseconds{0},
                               config_.background_launch_window);
-    } else if (prepared->foreground_timeout_ms.has_value()) {
-      detach_delay = pike::EventLoop::Milliseconds{
-          static_cast<std::int64_t>(*prepared->foreground_timeout_ms)};
+    } else {
+      // Bind a local so the guard and the dereference name the same object:
+      // clang-tidy-19's bugprone-unchecked-optional-access cannot track
+      // optionals through pointer-member indirection.
+      const auto& foreground_timeout_ms = prepared->foreground_timeout_ms;
+      if (foreground_timeout_ms.has_value()) {
+        detach_delay = pike::EventLoop::Milliseconds{
+            static_cast<std::int64_t>(*foreground_timeout_ms)};
+      }
     }
     if (detach_delay.has_value()) {
       exec->detach_timer.ScheduleAfter(*detach_delay, [owner, exec]() {

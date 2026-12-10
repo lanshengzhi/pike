@@ -126,7 +126,7 @@ def _prepare_tidy_compdb(build_dir, root=None):
 
 
 def resolve_clang_tidy():
-    return resolve_tool('PIKE_CLANG_TIDY', 'clang-tidy-19', 'clang-tidy')
+    return resolve_tool('PIKE_CLANG_TIDY', 'clang-tidy-23', 'clang-tidy')
 
 
 def _load_compile_commands(build_dir, root=None):

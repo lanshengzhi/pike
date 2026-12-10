@@ -157,7 +157,8 @@ struct SessionChannel::Impl {
   }
 
   pike::Status RunPrepareForExecutionSync(const Options& options) {
-    if (!options.prepare_exec_catalog || model_runtime == nullptr) {
+    if (!options.prepare_exec_catalog || model_runtime == nullptr ||
+        loop.IsPumping()) {
       return pike::Ok();
     }
     std::optional<pike::Status> exec_res;
@@ -193,10 +194,11 @@ struct SessionChannel::Impl {
     if (mcp == nullptr || coordinator == nullptr) {
       return pike::Ok();
     }
+    const bool effective_async = async_startup || loop.IsPumping();
     const bool project_trusted =
         coordinator->Snapshot().resources.project_trusted;
-    PIKE_TRY(mcp->Start(project_trusted, /*fail_fast=*/!async_startup));
-    if (async_startup) {
+    PIKE_TRY(mcp->Start(project_trusted, /*fail_fast=*/!effective_async));
+    if (effective_async) {
       return pike::Ok();
     }
 
@@ -245,17 +247,37 @@ struct SessionChannel::Impl {
     sel.exclude_tools = SplitCsvTokens(options.tools.exclude_tools);
     sel.settings_default_tools =
         initial_resources.settings.merged.default_tools;
-    const pike::tools::CodemodeMode resolved_codemode_mode =
+    pike::tools::CodemodeMode resolved_codemode_mode =
         options.tools.codemode_mode.value_or(
             pike::tools::ParseCodemodeMode(
                 initial_resources.settings.merged.codemode.mode)
                 .value_or(pike::tools::CodemodeMode::kOn));
     sel.implicit_activate_codemode =
         options.tools.codemode_mode == pike::tools::CodemodeMode::kOnly;
+    if (options.codemode.has_value()) {
+      switch (*options.codemode) {
+        case pike::tools::CodemodePolicy::kOff:
+          sel.implicit_activate_codemode = false;
+          sel.exclude_tools.emplace_back("codemode");
+          break;
+        case pike::tools::CodemodePolicy::kOn:
+          resolved_codemode_mode = pike::tools::CodemodeMode::kOn;
+          sel.implicit_activate_codemode = true;
+          break;
+        case pike::tools::CodemodePolicy::kOnly:
+          resolved_codemode_mode = pike::tools::CodemodeMode::kOnly;
+          sel.implicit_activate_codemode = true;
+          break;
+      }
+    }
 
     return pike::tools::ToolPipeline::Config{
         .workspace_root = std::string{session_cwd},
-        .bash = {.background_tasks_enabled = options.background_tasks_enabled},
+        .bash =
+            {
+                .background_tasks_enabled = options.background_tasks_enabled,
+                .shell_env = options.shell_env,
+            },
         .codemode =
             {
                 .mode = resolved_codemode_mode,
@@ -409,6 +431,10 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   if (selection.thinking_level.has_value()) {
     session_config.thinking = *selection.thinking_level;
   }
+  session_config.cache_retention = options.cache_retention;
+  session_config.prompt_cache_scope = options.prompt_cache_scope;
+  session_config.execution_policy = options.execution_policy;
+  session_config.allow_interactions = options.allow_interactions;
 
   const bool offline = impl->model_runtime->Catalog().IsOffline();
   PIKE_ASSIGN_OR_RETURN(impl->offload_pool,
@@ -423,6 +449,8 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
 
   session_config.resources = options.resources;
   session_config.resources->cwd = options.session.cwd;
+  session_config.host_instructions = options.host_instructions;
+  session_config.host_system_suffix = options.host_system_suffix;
   session_config.user_bash_working_directory = options.session.cwd;
   session_config.offload_pool = impl->offload_pool.get();
 
@@ -430,12 +458,24 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
       impl->loop,
       impl->BuildToolConfig(options, initial_resources, options.session.cwd));
 
+  const pike::session::SessionMcpMode resolved_mcp_mode =
+      options.mcp_mode.value_or(
+          impl->no_mcp ? (options.explicit_mcp_servers.empty()
+                              ? pike::session::SessionMcpMode::kDisabled
+                              : pike::session::SessionMcpMode::kExplicitOnly)
+                       : pike::session::SessionMcpMode::kDiscoverConfig);
+  if (resolved_mcp_mode != pike::session::SessionMcpMode::kDisabled) {
+    // Keep `tool_search` + `tool_call` available in turn-1 Session Genesis on
+    // MCP-capable sessions even if 0 servers connect initially (e.g., timeout,
+    // undecided `.pike/mcp.json`, or later `reconcile_mcp_servers`).
+    impl->pipeline->ApplyMcpAutoActivation(true, /*respect_allowlist=*/true);
+  }
   const auto weak = impl->lifetime.Weak();
   pike::session::SessionMcpOptions mcp_opts{
-      .mode = impl->no_mcp ? pike::session::SessionMcpMode::kExplicitOnly
-                           : pike::session::SessionMcpMode::kDiscoverConfig,
+      .mode = resolved_mcp_mode,
       .shared_http = impl->http_client,
       .on_oauth = impl->on_oauth,
+      .on_auth_refresh = std::move(options.on_mcp_auth_refresh),
       .default_config_dir = impl->config_dir,
       .on_diagnostic =
           [weak](std::string msg) {
@@ -445,7 +485,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
           },
   };
   impl->mcp = std::make_unique<pike::session::SessionMcpAttachment>(
-      impl->loop, std::move(mcp_opts));
+      impl->loop, std::move(mcp_opts), std::move(options.explicit_mcp_servers));
 
   if (initial_resources.cwd == options.session.cwd) {
     session_config.initial_resources = std::move(initial_resources);
@@ -491,6 +531,14 @@ pike::Result<void> SessionChannel::EnsureFullHistoryLoaded() {
     return pike::Ok();
   }
   return impl_->coordinator->EnsureFullHistoryLoaded();
+}
+
+pike::Result<bool> SessionChannel::HasTurnOnActiveBranch(
+    std::string_view turn_id) {
+  if (impl_->coordinator == nullptr) {
+    return false;
+  }
+  return impl_->coordinator->HasTurnOnActiveBranch(turn_id);
 }
 
 pike::session::ReadModelSubscription SessionChannel::Subscribe(

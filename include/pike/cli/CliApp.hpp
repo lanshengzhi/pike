@@ -20,12 +20,13 @@ enum class CliAction : std::uint8_t {
   kVersion,
   kMcp,
   kProvider,
+  kProbe,
   kSession,
   kDaemon,
   kModels,
   kTui,
   kPrint,
-  kRpc,
+  kHost,
   kAgents,
 };
 
@@ -56,6 +57,10 @@ struct CliPlan {
   // verbatim to RunProviderCommand.
   std::vector<std::string> provider_args{};
 
+  // kProbe: arguments following the leading `probe` subcommand, forwarded
+  // verbatim to RunProbeCommand.
+  std::vector<std::string> probe_args{};
+
   // kSession: parsed `pike session <list|search|export|import|delete>` plan.
   SessionCliPlan session_cli{};
 
@@ -69,7 +74,7 @@ struct CliPlan {
   bool list_models_refresh{false};
   bool list_models_all{false};
 
-  // kTui / kPrint / kRpc: validated runtime and session configuration.
+  // kTui / kPrint / kHost: validated runtime and session configuration.
   pike::frontend::SessionChannel::Options runtime{};
 
   // kAgents: maximum number of independent Prompt Runs in flight.

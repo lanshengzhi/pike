@@ -789,9 +789,12 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
 
   child->exec_confirm_timer.ScheduleAfter(
       kExecConfirmTimeout, [this, op] { OnExecConfirmTimeout(op); });
-  if (child->config.deadline.has_value()) {
-    child->deadline_timer.Schedule(*child->config.deadline,
-                                   [this, op] { OnDeadline(op); });
+  // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+  // track optionals through pointer-member indirection
+  // (child->config.deadline).
+  const auto& deadline = child->config.deadline;
+  if (deadline.has_value()) {
+    child->deadline_timer.Schedule(*deadline, [this, op] { OnDeadline(op); });
   }
 
   children_.emplace(op, std::move(child));

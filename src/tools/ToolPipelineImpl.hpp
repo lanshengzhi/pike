@@ -2,6 +2,7 @@
 
 #include "BashExecutor.hpp"
 #include "CodemodeExecutor.hpp"
+#include "ExecutionPolicyInternal.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/CancelToken.hpp"
@@ -93,7 +94,6 @@ struct ToolPipeline::Impl {
   [[nodiscard]] bool IsCodemodeActive() const;
   [[nodiscard]] bool IsCodemodeOnlyActive() const;
   void SetActiveTools(std::vector<std::string> names);
-  void SyncPromotedTools(std::span<const std::string> names);
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ActivateTools(
       std::span<const std::string> names);
   void RecomputeActiveTools();
@@ -108,7 +108,29 @@ struct ToolPipeline::Impl {
       std::string parent_call_id, BashSessionEnv bash_env,
       std::map<std::string, std::string> initial_store = {});
 
-  // Execution (ToolPipeline.cpp)
+  // Execution & unified pre-execution policy gate (ToolPipeline.cpp)
+  enum class GateOutcomeKind : std::uint8_t {
+    kAllow = 0,
+    kDeniedByPolicy,
+    kDeclinedByUser,
+    kSkippedAfterDecline,
+    kCancelled,
+  };
+  struct GateResult {
+    GateOutcomeKind kind{GateOutcomeKind::kAllow};
+    std::string message{};
+    std::string feedback{};
+    std::string reason_code{};
+  };
+  using ApprovalWaitObserver = std::function<void(bool waiting)>;
+
+  void RecomputeAllowedRoots();
+  [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(
+      const ToolApprovalRequest& request) const;
+  [[nodiscard]] static pike::Task<GateResult> GateAndAuthorizeCall(
+      pike::WeakHandle<Impl> owner, ToolApprovalRequest request,
+      pike::CancelToken token, ApprovalWaitObserver on_wait_changed = {});
+
   [[nodiscard]] pike::Status ResolveCallTargets(
       detail::ValidatedCall& call) const;
   [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
@@ -131,9 +153,12 @@ struct ToolPipeline::Impl {
   detail::BashExecutor bash_executor;
   codemode::CodemodeExecutor codemode_executor;
   std::optional<pike::Error> config_error;
+  ExecutionPolicy execution_policy{};
+  std::vector<std::string> canonical_roots{};
+  std::vector<SessionGrant> session_grants{};
+  ToolPipeline::ToolApprovalHandler approval_handler{};
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};
-  std::unordered_set<std::string> promoted_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
   std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
   pike::LifetimeOwner<Impl> lifetime{this};

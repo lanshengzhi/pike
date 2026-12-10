@@ -1,5 +1,6 @@
 #include "TestDsl.hpp"
 
+#include <pike/support/FileLock.hpp>
 #include <pike/tools/CodemodeDetailsWire.hpp>
 
 #include <fstream>
@@ -229,13 +230,14 @@ TEST_CASE("SessionPersistence: codemode details and verbatim ASCII controls") {
   }
 }
 
-TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
+TEST_CASE(
+    "JSONL v4 codec: all 16 variants, strict v4, parent remap, export/clone") {
   EventLoop loop;
   TempDir ws;
   TempSessionDir sdir;
   ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
 
-  SUBCASE("all 14 ConversationRecord variants and Writer helpers") {
+  SUBCASE("all 16 ConversationRecord variants, turn_id, and snake_case wire") {
     CreateDirectories(sdir.path());
     const std::string jsonl = sdir.path() + "/all-records.jsonl";
     const TokenUsage u{
@@ -258,16 +260,40 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
         .details_json = R"({"source":"extension"})",
         .timestamp_ms = 1767225601000};
     const CompactionBoundaryRecord cmp{
-        "compacted summary", 4, "r5", 2, 12345, u, R"({"mode":"auto"})", gen};
-    const std::vector<std::pair<std::string, ConversationRecord>> entries{
-        {"r1", gen},
-        {"r2", RuntimeContextDeltaRecord{"tool_activation",
-                                         "activated mcp tool",
-                                         {ts},
-                                         1700000002000,
-                                         {"legacy_tool"},
-                                         R"({"source":"mcp"})"}},
-        {"r3", up},
+        .summary = "compacted summary",
+        .compacted_record_count = 4,
+        .first_kept_record_id = "r5",
+        .kept_record_count = 2,
+        .tokens_before = 12345,
+        .usage = u,
+        .details_json = R"({"mode":"auto"})",
+        .provider = "anthropic",
+        .model = "claude-sonnet-4",
+    };
+    const BranchSummaryRecord br_sum{
+        .summary = "branch notes",
+        .source_branch_id = "branch-a",
+        .source_record_id = "r6",
+        .details_json = R"({"kept":3})",
+        .usage = u,
+        .provider = "openai",
+        .model = "gpt-5",
+    };
+    const BranchHeadRecord br_head{.target_id = std::string{"r15"}};
+    struct SeedEntry {
+      std::string id;
+      ConversationRecord rec;
+      std::string turn_id;
+    };
+    const std::vector<SeedEntry> entries{
+        {"r1", gen, "turn-1"},
+        {"r2",
+         RuntimeContextDeltaRecord{.kind = "resources_reload",
+                                   .content = "updated mcp summary",
+                                   .timestamp_ms = 1700000002000,
+                                   .details_json = R"({"source":"mcp"})"},
+         "turn-1"},
+        {"r3", up, "turn-1"},
         {"r4",
          AssistantTurnRecord{
              .text = "calling tool",
@@ -285,52 +311,88 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
              .timestamp_ms = 1700000004000,
              .blocks = {ThinkingBlock{"thinking hard", "rsig"},
                         TextBlock{"calling tool", "asig"},
-                        ToolUseBlock{"tc1", "read", R"({"path":"a.txt"})"}}}},
-        {"r5", ToolExecutionRecord{"tc1",
-                                   "read",
-                                   R"({"path":"a.txt"})",
-                                   false,
-                                   "file output",
-                                   {TextBlock{"file output"},
-                                    ImageBlock{"BBBB", "image/jpeg"}},
-                                   "kIoError",
-                                   "read failed",
-                                   R"({"lines":10})",
-                                   "/tmp/spill.log",
-                                   4096,
-                                   1700000005000}},
-        {"r6", UserBashRecord{"echo hi", "hi\n", 2, false, false, true,
-                              "/tmp/bash.log", true, 1700000006000}},
-        {"r7", mc},
-        {"r8", ThinkingLevelChangeRecord{"medium"}},
-        {"r9", UsageRecord{"compaction", "openai", "gpt-5", u, "auto"}},
-        {"r10", BranchSummaryRecord{"branch notes", "branch-a", "r6",
-                                    R"({"kept":3})", u}},
-        {"r11", cmp},
-        {"r12", LabelRecord{"r3", "checkpoint"}},
-        {"r13", SessionInfoRecord{"full-roundtrip"}},
-        {"r14", CodemodeStoreRecord{.writes =
-                                        {
-                                            {"cursor", R"({"page":2})"},
-                                            {"explicit_null", "null"},
-                                            {"deleted_key", std::nullopt},
-                                        }}},
-        {"r15", custom},
+                        ToolUseBlock{"tc1", "read", R"({"path":"a.txt"})"}}},
+         "turn-1"},
+        {"r5",
+         ToolExecutionRecord{
+             "tc1",
+             "read",
+             R"({"path":"a.txt"})",
+             false,
+             "file output",
+             {TextBlock{"file output"}, ImageBlock{"BBBB", "image/jpeg"}},
+             "kIoError",
+             "read failed",
+             R"({"lines":10})",
+             "/tmp/spill.log",
+             4096,
+             1700000005000},
+         "turn-1"},
+        {"r6",
+         UserBashRecord{"echo hi", "hi\n", 2, false, false, true,
+                        "/tmp/bash.log", true, 1700000006000},
+         ""},
+        {"r7", mc, ""},
+        {"r8", ThinkingLevelChangeRecord{"medium"}, ""},
+        {"r9", UsageRecord{"compaction", "openai", "gpt-5", u, "auto"},
+         "turn-1"},
+        {"r10", br_sum, ""},
+        {"r11", cmp, "turn-1"},
+        {"r12", LabelRecord{"r3", "checkpoint"}, ""},
+        {"r13", SessionInfoRecord{"full-roundtrip"}, ""},
+        {"r14",
+         CodemodeStoreRecord{.writes =
+                                 {
+                                     {"cursor", R"({"page":2})"},
+                                     {"explicit_null", "null"},
+                                     {"deleted_key", std::nullopt},
+                                 }},
+         "turn-1"},
+        {"r15", custom, ""},
+        {"r16", br_head, ""},
     };
-    std::string body =
-        EncodeSessionHeaderJson("sess-all", "2026-01-01T00:00:00.000Z",
-                                ws.Path(), "parent.jsonl") +
-        "\n";
+    const std::string header = EncodeSessionHeaderJson(
+        "sess-all", "2026-01-01T00:00:00.000Z", ws.Path(), "parent.jsonl");
+    CheckContainsAll(header, {R"("type":"session")", R"("version":4)",
+                              R"("parent_session":"parent.jsonl")"});
+    CheckContainsNone(header, {"parentSession"});
+
+    std::string body = header + "\n";
     std::string prev;
-    for (const auto& [id, rec] : entries) {
-      const std::string line =
-          EncodeSessionEntryJson(id, prev, "2026-01-01T00:00:01.000Z", rec);
-      if (id == "r4")
+    for (const auto& entry : entries) {
+      const std::string line = EncodeSessionEntryJson(
+          entry.id, prev, "2026-01-01T00:00:01.000Z", entry.rec, entry.turn_id);
+      if (entry.id == "r4") {
         CheckContainsAll(
-            line, {R"("stopReason":"toolUse")", R"("api":"anthropic-messages")",
-                   R"("totalFromProvider":true)"});
+            line, {R"("type":"assistant")", R"("parent_id":"r3")",
+                   R"("turn_id":"turn-1")", R"("stop_reason":"tool_calls")",
+                   R"("cache_read":20)", R"("cache_write":10)",
+                   R"("cache_write_1h":5)", R"("total_tokens":170)",
+                   R"("source":"provider")"});
+        CheckContainsNone(
+            line, {"parentId", "stopReason", "cacheRead", "cacheWrite",
+                   "totalTokens", "totalFromProvider", "thinkingLevel"});
+      }
+      if (entry.id == "r11") {
+        CheckContainsAll(
+            line,
+            {R"("type":"compaction")", R"("first_kept_record_id":"r5")",
+             R"("kept_record_count":2)", R"("tokens_before":12345)",
+             R"("provider":"anthropic")", R"("model":"claude-sonnet-4")"});
+        CheckContainsNone(line, {"firstKeptEntryId", "tokensBefore",
+                                 "systemMessage", "_pike"});
+      }
+      if (entry.id == "r10") {
+        CheckContainsAll(
+            line, {R"("type":"branch_summary")", R"("provider":"openai")",
+                   R"("model":"gpt-5")"});
+      }
+      if (entry.id == "r16") {
+        CheckContainsAll(line,
+                         {R"("type":"branch_head")", R"("target_id":"r15")"});
+      }
       body += line + "\n";
-      prev = id;
+      prev = entry.id;
     }
     WriteFile(jsonl, body);
 
@@ -342,83 +404,49 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     CHECK(snap.session_id == "sess-all");
     CHECK(snap.parent_session == "parent.jsonl");
     CHECK(snap.session_name == "full-roundtrip");
+    CHECK(snap.active_cursor == "r15");
     REQUIRE(snap.records.size() == entries.size());
     for (std::size_t i = 0; i < entries.size(); ++i) {
       CAPTURE(i);
-      CAPTURE(entries[i].first);
-      CHECK(snap.records[i].id == entries[i].first);
-      if (i + 1U == entries.size()) {
-        const auto& actual =
-            std::get<CustomMessageRecord>(*snap.records[i].record);
-        CHECK(actual.custom_type == custom.custom_type);
-        CHECK(actual.text == custom.text);
-        CHECK(actual.display == custom.display);
-        CHECK(actual.details_json == custom.details_json);
-        CHECK(actual.timestamp_ms == custom.timestamp_ms);
-        CHECK(actual.content_blocks == custom.content_blocks);
-      }
-      CHECK(*snap.records[i].record == entries[i].second);
+      CAPTURE(entries[i].id);
+      CHECK(snap.records[i].id == entries[i].id);
+      const std::optional<std::string> expected_turn_id =
+          entries[i].turn_id.empty()
+              ? std::nullopt
+              : std::optional<std::string>{entries[i].turn_id};
+      CHECK(snap.records[i].turn_id == expected_turn_id);
+      CHECK(*snap.records[i].record == entries[i].rec);
     }
     REQUIRE(snap.labels.size() == 1);
     CHECK(snap.labels[0].target_id == "r3");
     CHECK(snap.labels[0].label == "checkpoint");
 
-    CHECK(EncodeSessionMessageJson(gen, 100).has_value());
-    CHECK(EncodeSessionMessageJson(up, 100).has_value());
-    CHECK(EncodeSessionMessageJson(custom, 100).has_value());
-    CHECK(EncodeSessionMessageJson(cmp, 100).has_value());
-    CHECK_FALSE(EncodeSessionMessageJson(mc, 100).has_value());
-
-    json::Writer w1, w2, w3, w4, w5, w6, w7;
-    WriteTokenUsageJson(w1, TokenUsage{.input = 7}, false);
-    CHECK(w1.Finish().find("\"cost\"") == std::string::npos);
-    WriteTokenUsageJson(w2, TokenUsage{.input = 7}, true);
-    CHECK(w2.Finish().find("\"cost\":{") != std::string::npos);
-    CHECK(w2.Finish().find("\"source\":\"unknown\"") != std::string::npos);
-    json::Writer estimated_writer;
-    WriteTokenUsageJson(
-        estimated_writer,
-        TokenUsage{.cost =
-                       TokenCost{.total = 0.25, .total_from_provider = false}},
-        true);
-    CHECK(estimated_writer.Finish().find("\"source\":\"estimated\"") !=
-          std::string::npos);
-    json::Writer provider_writer;
-    WriteTokenUsageJson(provider_writer, TokenUsage{.cost = u.cost}, true);
-    CheckContainsAll(provider_writer.Finish(),
-                     {R"("source":"provider")", R"("totalFromProvider":true)"});
-    WriteContentBlocksJson(w3, up.content_blocks, false);
-    CHECK(w3.Finish().find("textSignature") == std::string::npos);
-    WriteToolCallBlockJson(w4, "tc1", "read", R"({"path":"a.txt"})", "thsig",
-                           "fs");
-    CheckContainsAll(w4.Finish(),
-                     {R"("type":"toolCall")", R"("thoughtSignature":"thsig")"});
-    WriteSessionEntryJson(w5, "r3", "r2", "2026-01-01T00:00:01.000Z", up);
-    CHECK(w5.Finish() ==
-          EncodeSessionEntryJson("r3", "r2", "2026-01-01T00:00:01.000Z", up));
-    CHECK(WriteSessionMessageJson(w6, up, 100));
-    CHECK(w6.Finish() == *EncodeSessionMessageJson(up, 100));
-    CHECK_FALSE(WriteSessionMessageJson(w7, mc, 100));
+    json::Writer w5;
+    WriteSessionEntryJson(w5, "r3", "r2", "2026-01-01T00:00:01.000Z", up,
+                          "turn-1");
+    CHECK(w5.Finish() == EncodeSessionEntryJson("r3", "r2",
+                                                "2026-01-01T00:00:01.000Z", up,
+                                                "turn-1"));
   }
 
-  SUBCASE("Pi custom messages larger than 64 KiB join resumed model context") {
+  SUBCASE("custom messages larger than 64 KiB join resumed model context") {
     CreateDirectories(sdir.path());
     const std::string jsonl = sdir.path() + "/large-custom-message.jsonl";
     const std::string custom_text(70U * 1024U, 'x');
-    json::Writer custom;
-    custom.BeginObject();
-    custom.Field("type", "custom_message");
-    custom.Field("id", "custom-large");
-    custom.Field("parentId", "");
-    custom.Field("timestamp", "2026-01-01T00:00:01.000Z");
-    custom.Field("customType", "extension-update");
-    custom.Field("content", custom_text);
-    custom.Field("display", false);
-    custom.EndObject();
-    WriteFile(jsonl,
-              EncodeSessionHeaderJson("large-custom",
-                                      "2026-01-01T00:00:00.000Z", ws.Path()) +
-                  "\n" + custom.Finish() + "\n");
+    const CustomMessageRecord large_custom{
+        .custom_type = "extension-update",
+        .text = custom_text,
+        .display = false,
+        .timestamp_ms = 1767225601000,
+    };
+    WriteFile(
+        jsonl,
+        EncodeSessionHeaderJson("large-custom", "2026-01-01T00:00:00.000Z",
+                                ws.Path()) +
+            "\n" +
+            EncodeSessionEntryJson("custom-large", "",
+                                   "2026-01-01T00:00:01.000Z", large_custom) +
+            "\n");
 
     auto rt = ModelRuntime::CreateMock({.turns = {TextTurn("after custom")}});
     auto c = OpenDurableSession(loop, rt, pipe,
@@ -436,32 +464,52 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     CHECK(messages[1].content == "continue");
   }
 
-  SUBCASE("v1 header IDs, unknown parent remap, and export/clone") {
+  SUBCASE("legacy v1/v3 rejected, unknown parent remap, and export/clone") {
     CreateDirectories(sdir.path());
-    const std::string v1 = sdir.path() + "/v1-remap.jsonl";
+    for (int legacy_ver : {1, 2, 3}) {
+      CAPTURE(legacy_ver);
+      const std::string legacy_file =
+          sdir.path() + "/legacy-v" + std::to_string(legacy_ver) + ".jsonl";
+      WriteFile(
+          legacy_file,
+          R"({"type":"session","version":)" + std::to_string(legacy_ver) +
+              R"(,"id":"legacy-id","timestamp":"2026-01-01T00:00:00.000Z","cwd":")" +
+              ws.Path() + "\"}\n");
+      auto rt_legacy = ModelRuntime::CreateMock({});
+      CheckErr(SessionCoordinator::Open(
+                   loop, rt_legacy, pipe, {.model = "mock-model"},
+                   SessionOpenSpec::Open(legacy_file, sdir.path())),
+               ErrorCode::kParseError);
+    }
+
+    const std::string v4_remap = sdir.path() + "/v4-remap.jsonl";
     WriteFile(
-        v1,
-        R"({"type":"session","version":1,"id":"legacy-v1","timestamp":"2026-01-01T00:00:00.000Z","cwd":")" +
-            ws.Path() +
-            "\"}\n"
-            R"({"type":"message","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"first"}})"
+        v4_remap,
+        EncodeSessionHeaderJson("v4-remap", "2026-01-01T00:00:00.000Z",
+                                ws.Path()) +
+            "\n" +
+            EncodeSessionEntryJson(
+                "u1", "", "2026-01-01T00:00:01.000Z",
+                UserPromptRecord{.text = "first", .timestamp_ms = 1}) +
             "\nnot valid json at all\n"
-            R"({"type":"unknown_future_type","id":"skip-1","parentId":"","timestamp":"2026-01-01T00:00:02.000Z"})"
-            "\n"
-            R"({"type":"message","id":"child-1","parentId":"skip-1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"user","content":"second"}})"
+            R"({"type":"unknown_future_type","id":"skip-1","parent_id":"u1","timestamp":"2026-01-01T00:00:02.000Z"})"
+            "\n" +
+            EncodeSessionEntryJson(
+                "child-1", "skip-1", "2026-01-01T00:00:03.000Z",
+                UserPromptRecord{.text = "second", .timestamp_ms = 3}) +
             "\n");
     {
       auto rt = ModelRuntime::CreateMock({});
       auto c = OpenDurableSession(loop, rt, pipe,
-                                  SessionOpenSpec::Open(v1, sdir.path()),
+                                  SessionOpenSpec::Open(v4_remap, sdir.path()),
                                   {.model = "mock-model"});
       const auto& recs = c->Snapshot().records;
       REQUIRE(recs.size() == 2);
       CHECK(c->Snapshot().unsupported_record_count == 1U);
-      CHECK_FALSE(recs[0].id.empty());
+      CHECK(recs[0].id == "u1");
       CHECK(recs[0].parent_id.empty());
       CHECK(recs[1].id == "child-1");
-      CHECK(recs[1].parent_id.empty());
+      CHECK(recs[1].parent_id == "u1");
     }
     auto rt = ModelRuntime::CreateMock(
         {.turns = {TextTurn("reply 1"), TextTurn("reply 2")}});
@@ -483,11 +531,12 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     REQUIRE(c->Submit(CloneSession{}).has_value());
     CHECK(c->Snapshot().session_id != oid);
     CHECK(c->Snapshot().active_cursor == leaf);
+    const std::string cloned_loc = c->Snapshot().session_locator;
+    c.reset();
     auto rt2 = ModelRuntime::CreateMock({});
-    CHECK(OpenDurableSession(
-              loop, rt2, pipe,
-              SessionOpenSpec::Open(c->Snapshot().session_locator, sdir.path()),
-              {.model = "mock-model"})
+    CHECK(OpenDurableSession(loop, rt2, pipe,
+                             SessionOpenSpec::Open(cloned_loc, sdir.path()),
+                             {.model = "mock-model"})
               ->Snapshot()
               .active_cursor == leaf);
 
@@ -495,17 +544,21 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     const std::string big_payload(4096U, 'z');
     WriteFile(
         custom_file,
-        R"({"type":"session","version":3,"id":"custom-fast","timestamp":"2026-01-01T00:00:00.000Z","cwd":")" +
-            ws.Path() + "\"}\n" +
-            R"({"type":"message","id":"m1","parentId":"","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":"hello fast"}})"
+        EncodeSessionHeaderJson("custom-fast", "2026-01-01T00:00:00.000Z",
+                                ws.Path()) +
             "\n" +
-            R"({"type":"custom","customType":"blob","data":{"big":")" +
-            big_payload +
-            R"("},"id":"c1","parentId":"m1","timestamp":"2026-01-01T00:00:02.000Z"})"
+            EncodeSessionEntryJson(
+                "m1", "", "2026-01-01T00:00:01.000Z",
+                UserPromptRecord{.text = "hello fast", .timestamp_ms = 1}) +
             "\n" +
-            R"({"type":"message","id":"m2","parentId":"c1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"assistant","content":[{"type":"text","text":"world fast"}]}})"
+            R"({"type":"unknown_blob","id":"c1","parent_id":"m1","timestamp":"2026-01-01T00:00:02.000Z","data":{"big":")" +
+            big_payload + R"("}})" + "\n" +
+            EncodeSessionEntryJson(
+                "m2", "c1", "2026-01-01T00:00:03.000Z",
+                AssistantTurnRecord{.text = "world fast", .timestamp_ms = 3}) +
             "\n" +
-            R"({"type":"session_info","id":"s1","parentId":"m2","timestamp":"2026-01-01T00:00:04.000Z","name":"fast-titled"})"
+            EncodeSessionEntryJson("s1", "m2", "2026-01-01T00:00:04.000Z",
+                                   SessionInfoRecord{.name = "fast-titled"}) +
             "\n");
     {
       auto rt3 = ModelRuntime::CreateMock({});
@@ -553,8 +606,9 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     // SessionInfoRecord must also survive lazy load intact.
     body += EncodeSessionEntryJson(
                 "off_delta", "", "2026-01-01T00:00:00.500Z",
-                RuntimeContextDeltaRecord{
-                    "skill", "off-branch delta", {}, 1700000000000}) +
+                RuntimeContextDeltaRecord{.kind = "skill",
+                                          .content = "off-branch delta",
+                                          .timestamp_ms = 1700000000000}) +
             "\n";
     push("g0",
          SessionGenesisRecord{
@@ -615,8 +669,9 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
                      .kept_record_count = 6,
                      .tokens_before = 90000,
                  });
-    push("rcd1", RuntimeContextDeltaRecord{
-                     "skill", "post-compaction delta", {}, 1700000090000});
+    push("rcd1", RuntimeContextDeltaRecord{.kind = "skill",
+                                           .content = "post-compaction delta",
+                                           .timestamp_ms = 1700000090000});
     // Off-lineage rename recorded later in file order must still win while
     // keeping a_after as the active branch leaf.
     body += EncodeSessionEntryJson("si_off", "off_delta",
@@ -734,6 +789,7 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     }
 
     // Mid-run hydration must preserve live running/streaming state.
+    loaded.reset();
     ManualStreamRuntime manual;
     auto live = OpenDurableSession(
         loop, manual.Runtime(), pipe,
@@ -751,5 +807,350 @@ TEST_CASE("JSONL codec: all 14 variants, v1 IDs, parent remap, export/clone") {
     manual.CompleteStream(manual.Streams()[0].op, " done");
     PumpUntil(loop, [&] { return live->Snapshot().settled(); });
     CHECK(LastAssistantText(live->Snapshot()) == "streaming... done");
+  }
+}
+
+TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
+  EventLoop loop;
+  TempDir ws;
+  TempSessionDir sdir;
+  WriteFile(ws.Path() + "/sample.txt", "hello world\n");
+  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+
+  SUBCASE("PromptRun assigns a durable turn_id preserved across reopen/fork") {
+    std::string loc;
+    std::string run1_turn_id;
+    std::string run2_turn_id;
+    {
+      auto rt = ModelRuntime::CreateMock(
+          {.turns = {
+               ToolTurn({ToolCall{.id = "tc1",
+                                  .name = "read",
+                                  .arguments = R"({"path":"sample.txt"})"}}),
+               TextTurn("first done"), TextTurn("second done")}});
+      auto c = OpenDurableSession(
+          loop, rt, pipe, SessionOpenSpec::New("turn-test", sdir.path()),
+          {.model = "mock-model"});
+      REQUIRE(PromptSync(loop, *c, "run one").has_value());
+      REQUIRE(c->Submit(SetSessionName{"renamed"}).has_value());
+      REQUIRE(PromptSync(loop, *c, "run two").has_value());
+
+      const auto& snap = c->Snapshot();
+      loc = snap.session_locator;
+      REQUIRE_FALSE(loc.empty());
+
+      const auto* u1 = FindRecord<UserPromptRecord>(
+          snap, [](const auto& r) { return r.text == "run one"; });
+      const auto* tr1 = FindRecord<ToolExecutionRecord>(
+          snap, [](const auto& r) { return r.tool_call_id == "tc1"; });
+      const auto* a1 = FindRecord<AssistantTurnRecord>(
+          snap, [](const auto& r) { return r.text == "first done"; });
+      const auto* si = FindRecord<SessionInfoRecord>(
+          snap, [](const auto& r) { return r.name == "renamed"; });
+      const auto* u2 = FindRecord<UserPromptRecord>(
+          snap, [](const auto& r) { return r.text == "run two"; });
+      const auto* a2 = FindRecord<AssistantTurnRecord>(
+          snap, [](const auto& r) { return r.text == "second done"; });
+      REQUIRE(u1 != nullptr);
+      REQUIRE(tr1 != nullptr);
+      REQUIRE(a1 != nullptr);
+      REQUIRE(si != nullptr);
+      REQUIRE(u2 != nullptr);
+      REQUIRE(a2 != nullptr);
+
+      REQUIRE(u1->turn_id.has_value());
+      CHECK_FALSE(u1->turn_id->empty());
+      CHECK(tr1->turn_id == u1->turn_id);
+      CHECK(a1->turn_id == u1->turn_id);
+      CHECK_FALSE(si->turn_id.has_value());
+      REQUIRE(u2->turn_id.has_value());
+      CHECK_FALSE(u2->turn_id->empty());
+      CHECK(a2->turn_id == u2->turn_id);
+      CHECK(*u2->turn_id != *u1->turn_id);
+      run1_turn_id = *u1->turn_id;
+      run2_turn_id = *u2->turn_id;
+    }
+
+    // Reopen from disk and confirm turn_id round-trips verbatim.
+    auto rt2 = ModelRuntime::CreateMock({});
+    auto reopened = OpenDurableSession(loop, rt2, pipe,
+                                       SessionOpenSpec::Open(loc, sdir.path()),
+                                       {.model = "mock-model"});
+    const auto& rsnap = reopened->Snapshot();
+    const auto* u1 = FindRecord<UserPromptRecord>(
+        rsnap, [](const auto& r) { return r.text == "run one"; });
+    const auto* tr1 = FindRecord<ToolExecutionRecord>(
+        rsnap, [](const auto& r) { return r.tool_call_id == "tc1"; });
+    const auto* si = FindRecord<SessionInfoRecord>(
+        rsnap, [](const auto& r) { return r.name == "renamed"; });
+    const auto* u2 = FindRecord<UserPromptRecord>(
+        rsnap, [](const auto& r) { return r.text == "run two"; });
+    REQUIRE(u1 != nullptr);
+    REQUIRE(tr1 != nullptr);
+    REQUIRE(si != nullptr);
+    REQUIRE(u2 != nullptr);
+    CHECK(u1->turn_id == std::optional<std::string>{run1_turn_id});
+    CHECK(tr1->turn_id == std::optional<std::string>{run1_turn_id});
+    CHECK_FALSE(si->turn_id.has_value());
+    CHECK(u2->turn_id == std::optional<std::string>{run2_turn_id});
+
+    // Fork preserves turn_id on copied lineage entries.
+    REQUIRE(reopened->Submit(ForkSession{}).has_value());
+    const auto* fu2 = FindRecord<UserPromptRecord>(
+        reopened->Snapshot(),
+        [](const auto& r) { return r.text == "run two"; });
+    REQUIRE(fu2 != nullptr);
+    CHECK(fu2->turn_id == std::optional<std::string>{run2_turn_id});
+  }
+
+  SUBCASE("SwitchBranch persists durable branch_head reconstructed on reload") {
+    std::string loc;
+    std::string leaf1;
+    {
+      auto rt = ModelRuntime::CreateMock(
+          {.turns = {TextTurn("ans-1"), TextTurn("ans-2")}});
+      auto c = OpenDurableSession(
+          loop, rt, pipe, SessionOpenSpec::New("branch-head", sdir.path()),
+          {.model = "mock-model"});
+      StreamRecorder stream{*c};
+      REQUIRE(PromptSync(loop, *c, "q1").has_value());
+      leaf1 = c->Snapshot().active_cursor;
+      REQUIRE_FALSE(leaf1.empty());
+      REQUIRE(PromptSync(loop, *c, "q2").has_value());
+      CHECK(c->Snapshot().active_cursor != leaf1);
+
+      REQUIRE(c->Submit(SwitchBranch{.record_id = leaf1}).has_value());
+      CHECK(c->Snapshot().active_cursor == leaf1);
+      VerifyPatchesMatchSnapshot(stream, c->Snapshot());
+      loc = c->Snapshot().session_locator;
+    }
+
+    // Reload must reconstruct active_cursor at leaf1 from durable branch_head.
+    const auto listed = ListPersistedSessions(sdir.path(), ws.Path());
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 1U);
+    CHECK((*listed)[0].active_record_id == leaf1);
+
+    std::string leaf3;
+    {
+      auto rt2 = ModelRuntime::CreateMock({.turns = {TextTurn("ans-3")}});
+      auto c2 = OpenDurableSession(loop, rt2, pipe,
+                                   SessionOpenSpec::Open(loc, sdir.path()),
+                                   {.model = "mock-model"});
+      CHECK(c2->Snapshot().active_cursor == leaf1);
+      REQUIRE(PromptSync(loop, *c2, "q3").has_value());
+      REQUIRE(rt2.Inference().RecordedRequests().size() == 1U);
+      const auto& msgs = rt2.Inference().RecordedRequests()[0].messages;
+      REQUIRE(msgs.size() == 3U);
+      CHECK(msgs[0].content == "q1");
+      CHECK(msgs[1].content == "ans-1");
+      CHECK(msgs[2].content == "q3");
+
+      const auto* u3 = FindRecord<UserPromptRecord>(
+          c2->Snapshot(), [](const auto& r) { return r.text == "q3"; });
+      REQUIRE(u3 != nullptr);
+      CHECK(u3->parent_id == leaf1);
+      leaf3 = c2->Snapshot().active_cursor;
+    }
+
+    // Reopen after appending on the switched branch restores leaf3, then
+    // switching to root persists target_id: null across reload.
+    {
+      auto rt3 = ModelRuntime::CreateMock({});
+      auto c3 = OpenDurableSession(loop, rt3, pipe,
+                                   SessionOpenSpec::Open(loc, sdir.path()),
+                                   {.model = "mock-model"});
+      CHECK(c3->Snapshot().active_cursor == leaf3);
+      REQUIRE(c3->Submit(SwitchBranch{.record_id = ""}).has_value());
+      CHECK(c3->Snapshot().active_cursor.empty());
+      CHECK(c3->Snapshot().lineage.empty());
+    }
+    {
+      auto rt4 = ModelRuntime::CreateMock({.turns = {TextTurn("root-ans")}});
+      auto c4 = OpenDurableSession(loop, rt4, pipe,
+                                   SessionOpenSpec::Open(loc, sdir.path()),
+                                   {.model = "mock-model"});
+      CHECK(c4->Snapshot().active_cursor.empty());
+      CHECK(c4->Snapshot().lineage.empty());
+      REQUIRE(PromptSync(loop, *c4, "fresh root").has_value());
+      REQUIRE(rt4.Inference().RecordedRequests().size() == 1U);
+      const auto& msgs = rt4.Inference().RecordedRequests()[0].messages;
+      REQUIRE(msgs.size() == 1U);
+      CHECK(msgs[0].content == "fresh root");
+    }
+  }
+
+  SUBCASE("AdvisoryFileLock fails fast with kBusy on contention and releases") {
+    std::string loc;
+    auto rt1 = ModelRuntime::CreateMock({.turns = {TextTurn("locked-reply")}});
+    auto c1 = OpenDurableSession(loop, rt1, pipe,
+                                 SessionOpenSpec::New("locked", sdir.path()),
+                                 {.model = "mock-model"});
+    REQUIRE(PromptSync(loop, *c1, "seed lock").has_value());
+    loc = c1->Snapshot().session_locator;
+    REQUIRE_FALSE(loc.empty());
+
+    // Second open on the same persisted session fails non-blockingly with
+    // kBusy.
+    auto rt_dup = ModelRuntime::CreateMock({});
+    CheckErr(
+        SessionCoordinator::Open(loop, rt_dup, pipe, {.model = "mock-model"},
+                                 SessionOpenSpec::Open(loc, sdir.path())),
+        ErrorCode::kBusy);
+
+    // Mutating standalone operations fail fast with kBusy while held.
+    CheckErr(RenamePersistedSession(loc, "contested", sdir.path()),
+             ErrorCode::kBusy);
+    CheckErr(DeletePersistedSession(loc, sdir.path()), ErrorCode::kBusy);
+
+    // Read-only listing, search, and snapshot fork continue to succeed.
+    REQUIRE(ListPersistedSessions(sdir.path(), ws.Path()).has_value());
+    REQUIRE(
+        SearchPersistedSessions("seed lock", false, 10, ws.Path(), sdir.path())
+            .has_value());
+    {
+      auto rt_fork = ModelRuntime::CreateMock({});
+      auto forked = OpenDurableSession(loop, rt_fork, pipe,
+                                       SessionOpenSpec::Fork(loc, sdir.path()),
+                                       {.model = "mock-model"});
+      CHECK(forked->Snapshot().session_locator != loc);
+    }
+
+    // Self-resume on the already-held session succeeds without self-contention.
+    REQUIRE(c1->Submit(ResumeSession{loc}).has_value());
+
+    // Failed ResumeSession to an externally locked file returns kBusy and
+    // preserves c1's lock on `loc`.
+    const std::string other_loc = sdir.path() + "/externally-locked.jsonl";
+    WriteFile(other_loc,
+              EncodeSessionHeaderJson("ext-locked", "2026-01-01T00:00:00.000Z",
+                                      ws.Path()) +
+                  "\n");
+    {
+      auto ext_lock = AdvisoryFileLock::Acquire(other_loc, {.exclusive = true});
+      REQUIRE(ext_lock.has_value());
+      CheckErr(c1->Submit(ResumeSession{other_loc}), ErrorCode::kBusy);
+      CheckErr(
+          SessionCoordinator::Open(loop, rt_dup, pipe, {.model = "mock-model"},
+                                   SessionOpenSpec::Open(loc, sdir.path())),
+          ErrorCode::kBusy);
+    }
+
+    // Closing the session releases the lock so another open succeeds.
+    REQUIRE(c1->Submit(CloseSession{}).has_value());
+    auto rt2 = ModelRuntime::CreateMock({});
+    auto c2 = OpenDurableSession(loop, rt2, pipe,
+                                 SessionOpenSpec::Open(loc, sdir.path()),
+                                 {.model = "mock-model"});
+    CHECK(c2->Snapshot().session_locator == loc);
+
+    // Holding an external flock blocks open until released.
+    c2.reset();
+    {
+      auto ext = AdvisoryFileLock::Acquire(loc, {.exclusive = true});
+      REQUIRE(ext.has_value());
+      auto rt3 = ModelRuntime::CreateMock({});
+      CheckErr(
+          SessionCoordinator::Open(loop, rt3, pipe, {.model = "mock-model"},
+                                   SessionOpenSpec::Open(loc, sdir.path())),
+          ErrorCode::kBusy);
+    }
+    auto rt4 = ModelRuntime::CreateMock({});
+    REQUIRE(SessionCoordinator::Open(loop, rt4, pipe, {.model = "mock-model"},
+                                     SessionOpenSpec::Open(loc, sdir.path()))
+                .has_value());
+  }
+
+  SUBCASE(
+      "lazy pre-compaction load respects branch_head and hydrates turn_id") {
+    CreateDirectories(sdir.path());
+    const std::string lazy_bh = sdir.path() + "/lazy-branch-head.jsonl";
+    std::string body =
+        EncodeSessionHeaderJson("sess-lazy-bh", "2026-01-01T00:00:00.000Z",
+                                ws.Path()) +
+        "\n";
+    std::string prev;
+    auto push = [&](const std::string& id, const ConversationRecord& rec,
+                    std::string_view tid = {}) {
+      body += EncodeSessionEntryJson(id, prev, "2026-01-01T00:00:01.000Z", rec,
+                                     tid);
+      body.push_back('\n');
+      prev = id;
+    };
+    push("g0",
+         SessionGenesisRecord{.frozen_system_prompt = "sys", .timestamp_ms = 1},
+         "turn-0");
+    const std::string payload(16384U, 'y');
+    std::string first_kept;
+    for (int i = 0; i < 72; ++i) {
+      const std::string tid = "turn-" + std::to_string(i);
+      const std::string uid = "u" + std::to_string(i);
+      const std::string aid = "a" + std::to_string(i);
+      const std::string rid = "t" + std::to_string(i);
+      if (i == 70) first_kept = uid;
+      push(uid,
+           UserPromptRecord{.text = "p" + std::to_string(i),
+                            .timestamp_ms = 10 + i},
+           tid);
+      push(aid,
+           AssistantTurnRecord{.text = "r" + std::to_string(i),
+                               .stop_reason = "stop",
+                               .timestamp_ms = 11 + i},
+           tid);
+      push(rid,
+           ToolExecutionRecord{.tool_call_id = "c" + std::to_string(i),
+                               .tool_name = "read",
+                               .content = payload,
+                               .timestamp_ms = 12 + i},
+           tid);
+    }
+    push("cmp1",
+         CompactionBoundaryRecord{.summary = "summary-main",
+                                  .compacted_record_count = 210,
+                                  .first_kept_record_id = first_kept,
+                                  .kept_record_count = 6,
+                                  .tokens_before = 80000,
+                                  .provider = "anthropic",
+                                  .model = "claude-sonnet-4"},
+         "turn-cmp");
+    push("u_main", UserPromptRecord{.text = "main-q", .timestamp_ms = 900},
+         "turn-main");
+    push("a_main", AssistantTurnRecord{.text = "main-a", .timestamp_ms = 901},
+         "turn-main");
+    // Append an abandoned sibling branch after a_main, then point branch_head
+    // back to a_main.
+    body += EncodeSessionEntryJson(
+                "u_side", "u_main", "2026-01-01T00:02:00.000Z",
+                UserPromptRecord{.text = "side-q", .timestamp_ms = 950},
+                "turn-side") +
+            "\n";
+    body += EncodeSessionEntryJson(
+                "bh1", "a_main", "2026-01-01T00:02:01.000Z",
+                BranchHeadRecord{.target_id = std::string{"a_main"}}) +
+            "\n";
+    WriteFile(lazy_bh, body);
+
+    auto rt = ModelRuntime::CreateMock({});
+    auto loaded = OpenDurableSession(
+        loop, rt, pipe, SessionOpenSpec::Open(lazy_bh, sdir.path()),
+        {.model = "mock-model"});
+    CHECK(loaded->Snapshot().has_deferred_prefix);
+    CHECK(loaded->Snapshot().active_cursor == "a_main");
+    const auto* cmp = FindRecord<CompactionBoundaryRecord>(
+        loaded->Snapshot(), [](const auto&) { return true; });
+    REQUIRE(cmp != nullptr);
+    CHECK(cmp->turn_id == std::optional<std::string>{"turn-cmp"});
+    const auto& cmp_val = std::get<CompactionBoundaryRecord>(*cmp->record);
+    CHECK(cmp_val.provider == "anthropic");
+    CHECK(cmp_val.model == "claude-sonnet-4");
+
+    // Full hydration restores deferred entries with their original turn_ids.
+    REQUIRE(loaded->EnsureFullHistoryLoaded().has_value());
+    CHECK_FALSE(loaded->Snapshot().has_deferred_prefix);
+    CHECK(loaded->Snapshot().active_cursor == "a_main");
+    const auto* u0 = FindRecord<UserPromptRecord>(
+        loaded->Snapshot(), [](const auto& r) { return r.text == "p0"; });
+    REQUIRE(u0 != nullptr);
+    CHECK(u0->turn_id == std::optional<std::string>{"turn-0"});
   }
 }

@@ -48,6 +48,12 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     REQUIRE(p1.has_value());
     CHECK(p1->action == CliAction::kProvider);
     CHECK(p1->provider_args == S{"add", "gw", "--no-auth"});
+    auto pr1 = Parse(
+        {"pike", "--agent-dir", "/tmp/p", "probe", "--json", "--refresh"});
+    REQUIRE(pr1.has_value());
+    CHECK(pr1->action == CliAction::kProbe);
+    CHECK(pr1->agent_dir == std::optional<std::string>{"/tmp/p"});
+    CHECK(pr1->probe_args == S{"--json", "--refresh"});
 
     struct PRow {
       std::vector<std::string_view> a;
@@ -195,10 +201,12 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     CHECK(js->action == CliAction::kPrint);
     CHECK(js->json_mode);
     CHECK_FALSE(js->runtime.async_mcp_startup);
-    auto rpc = Parse({"pike", "--mode", "rpc"}, tty);
-    REQUIRE(rpc.has_value());
-    CHECK(rpc->action == CliAction::kRpc);
-    CHECK_FALSE(rpc->runtime.async_mcp_startup);
+    auto host = Parse({"pike", "--mode", "host"}, tty);
+    REQUIRE(host.has_value());
+    CHECK(host->action == CliAction::kHost);
+    CHECK(host->runtime.async_mcp_startup);
+    CHECK(host->runtime.allow_interactions);
+    CHECK_FALSE(host->runtime.prepare_exec_catalog);
     auto agents =
         Parse({"pike", "--mode", "agents", "--max-concurrency", "3"}, tty);
     REQUIRE(agents.has_value());
@@ -265,7 +273,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     };
     for (const auto& tc : std::array<BgRow, 4>{
              {{{"pike"}, tty, CliAction::kTui, true, false},
-              {{"pike", "--mode", "rpc"}, {}, CliAction::kRpc, true, false},
+              {{"pike", "--mode", "host"}, {}, CliAction::kHost, true, false},
               {{"pike", "-p", "hello"}, {}, CliAction::kPrint, false, false},
               {{"pike", "--mode", "json", "hello"},
                {},
@@ -294,9 +302,10 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
              {"pike", "--list-models", "--api-key", "sk", "--model",
               "openai/x"},
              {"pike", "--mode", "xml"},
-             {"pike", "-p", "--mode", "rpc"},
+             {"pike", "--mode", "rpc"},
+             {"pike", "-p", "--mode", "host"},
              {"pike", "-p", "--mode", "agents"},
-             {"pike", "--mode", "rpc", "hello"},
+             {"pike", "--mode", "host", "hello"},
              {"pike", "--mode", "agents", "hello"},
              {"pike", "--max-concurrency", "2"},
              {"pike", "--mode", "agents", "--max-concurrency", "0"},
@@ -318,7 +327,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
              {"pike", "--session-id="},
              {"pike", "-n", "   "},
              {"pike", "-p", "--resume"},
-             {"pike", "--mode", "rpc", "--resume"},
+             {"pike", "--mode", "host", "--resume"},
              {"pike", "--agent-dir=", "mcp", "list"},
              {"pike", "session", "bogus"},
              {"pike", "session", "list", "extra"},
@@ -376,14 +385,14 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     CHECK(no_d->daemon_mode == DaemonRoutingMode::kOff);
 
     // PIKE_DAEMON env var applies to routed modes (-p, --mode json, --mode
-    // rpc).
+    // host).
     auto env_auto = Parse({"pike", "-p", "hi"}, {.env_daemon = "auto"});
     REQUIRE(env_auto.has_value());
     CHECK(env_auto->daemon_mode == DaemonRoutingMode::kAuto);
 
-    auto env_on = Parse({"pike", "--mode", "rpc"}, {.env_daemon = "on"});
+    auto env_on = Parse({"pike", "--mode", "host"}, {.env_daemon = "on"});
     REQUIRE(env_on.has_value());
-    CHECK(env_on->action == CliAction::kRpc);
+    CHECK(env_on->action == CliAction::kHost);
     CHECK(env_on->daemon_mode == DaemonRoutingMode::kRequire);
 
     auto env_off = Parse({"pike", "-p", "hi"}, {.env_daemon = "off"});

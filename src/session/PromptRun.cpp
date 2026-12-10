@@ -252,68 +252,6 @@ std::string FormatSystemPromptSectionDeltas(
   return out;
 }
 
-struct ActiveLineageToolState {
-  std::vector<std::string> ordered_names{};
-  std::unordered_set<std::string> active_set{};
-
-  void AddTools(const std::vector<pike::ai::ToolSchema>& tools) {
-    for (const auto& t : tools) {
-      if (!t.name.empty() && active_set.insert(t.name).second) {
-        ordered_names.push_back(t.name);
-      }
-    }
-  }
-  void RemoveTools(const std::vector<std::string>& removed) {
-    for (const std::string& name : removed) {
-      if (active_set.erase(name) > 0) {
-        std::erase(ordered_names, name);
-      }
-    }
-  }
-};
-
-ActiveLineageToolState CollectActiveLineageTools(
-    const std::vector<const HistoryEntry*>& lineage) {
-  ActiveLineageToolState state;
-  bool saw_genesis = false;
-  for (const HistoryEntry* entry : lineage) {
-    if (!entry) {
-      continue;
-    }
-    if (const auto* g =
-            std::get_if<SessionGenesisRecord>(entry->record.get())) {
-      if (!saw_genesis) {
-        saw_genesis = true;
-        state.AddTools(g->frozen_tools);
-      }
-    } else if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
-                   entry->record.get())) {
-      state.RemoveTools(d->removed_tools);
-      state.AddTools(d->added_tools);
-    }
-  }
-  return state;
-}
-
-std::vector<std::string> ComputeRemovedTools(
-    const ActiveLineageToolState& lineage_tools,
-    const std::vector<pike::ai::ToolSchema>& current_tools) {
-  std::unordered_set<std::string_view> current_names;
-  current_names.reserve(current_tools.size());
-  for (const auto& t : current_tools) {
-    if (!t.name.empty()) {
-      current_names.insert(t.name);
-    }
-  }
-  std::vector<std::string> removed;
-  for (const std::string& prev : lineage_tools.ordered_names) {
-    if (!current_names.contains(prev)) {
-      removed.push_back(prev);
-    }
-  }
-  return removed;
-}
-
 struct StreamedTurn {
   struct PendingToolSlot {
     std::size_t call_index{0};
@@ -542,9 +480,10 @@ struct SessionCoordinator::Impl::PromptRun
     : std::enable_shared_from_this<PromptRun> {
   using Host = SessionCoordinator::Impl;
 
-  PromptRun(Host& host_ref, std::string prompt_in,
+  PromptRun(Host& host_ref, std::string turn_id_in, std::string prompt_in,
             std::vector<pike::ai::ImageBlock> images_in = {})
       : host_handle(host_ref.lifetime.Weak()),
+        turn_id(std::move(turn_id_in)),
         prompt_record(UserPromptRecord{
             .text = prompt_in,
             .content_blocks =
@@ -555,20 +494,32 @@ struct SessionCoordinator::Impl::PromptRun
             prun_detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
         compaction(host_ref.EffectiveCompactionConfig()) {}
 
-  PromptRun(Host& host_ref, RuntimeContextDeltaRecord synthetic_record)
+  PromptRun(Host& host_ref, std::string turn_id_in,
+            RuntimeContextDeltaRecord synthetic_record)
       : host_handle(host_ref.lifetime.Weak()),
+        turn_id(std::move(turn_id_in)),
         prompt_record(std::move(synthetic_record)),
         recovery_config(
             prun_detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
         compaction(host_ref.EffectiveCompactionConfig()) {}
 
+  PromptRun(Host& host_ref, std::string turn_id_in)
+      : host_handle(host_ref.lifetime.Weak()),
+        turn_id(std::move(turn_id_in)),
+        recovery_config(
+            prun_detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
+        compaction(host_ref.EffectiveCompactionConfig()) {}
+
   pike::WeakHandle<Host> host_handle;
-  ConversationRecord prompt_record;
+  std::string turn_id{};
+  std::optional<ConversationRecord> prompt_record{};
   std::optional<SessionGenesisRecord> pending_genesis{};
   std::vector<pike::config::SystemPromptSection> pending_genesis_sections{};
   std::optional<RuntimeContextDeltaRecord> pending_delta{};
   std::vector<pike::config::SystemPromptSection> pending_delta_sections{};
   bool prompt_pending{false};
+  bool prompt_committed{false};
+  bool inference_started{false};
   std::size_t committed_records{0};
 
   RecoveryConfig recovery_config;
@@ -588,7 +539,7 @@ struct SessionCoordinator::Impl::PromptRun
   bool finished{false};
 
   pike::Status CommitSingle(Host& host, const ConversationRecord& record) {
-    PIKE_TRY(host.CommitRecord(record));
+    PIKE_TRY(host.CommitRecord(record, turn_id));
     ++committed_records;
     return pike::Ok();
   }
@@ -598,34 +549,42 @@ struct SessionCoordinator::Impl::PromptRun
     std::vector<ConversationRecord> batch;
     batch.reserve(3 + extra_records.size());
     std::optional<std::size_t> genesis_slot, delta_slot;
-    std::vector<pike::config::SystemPromptSection> gen_secs, delta_secs;
+    bool includes_prompt = false;
     if (pending_genesis) {
       genesis_slot = batch.size();
-      gen_secs = std::exchange(pending_genesis_sections, {});
-      batch.push_back(std::move(*pending_genesis));
-      pending_genesis.reset();
+      batch.push_back(*pending_genesis);
     }
     if (pending_delta) {
       delta_slot = batch.size();
-      delta_secs = std::exchange(pending_delta_sections, {});
-      batch.push_back(std::move(*pending_delta));
-      pending_delta.reset();
+      batch.push_back(*pending_delta);
     }
-    if (prompt_pending) {
-      prompt_pending = false;
-      batch.push_back(prompt_record);
+    if (prompt_pending && prompt_record) {
+      includes_prompt = true;
+      batch.push_back(*prompt_record);
     }
     batch.insert(batch.end(), extra_records.begin(), extra_records.end());
     if (batch.empty()) {
       return pike::Ok();
     }
-    PIKE_ASSIGN_OR_RETURN(auto ids, host.CommitRecords(batch));
+    PIKE_ASSIGN_OR_RETURN(auto ids, host.CommitRecords(batch, turn_id));
     committed_records += ids.size();
-    if (genesis_slot && *genesis_slot < ids.size() && !gen_secs.empty()) {
-      host.RecordPromptSections(ids[*genesis_slot], std::move(gen_secs));
+    if (genesis_slot) {
+      pending_genesis.reset();
+      auto gen_secs = std::exchange(pending_genesis_sections, {});
+      if (*genesis_slot < ids.size() && !gen_secs.empty()) {
+        host.RecordPromptSections(ids[*genesis_slot], std::move(gen_secs));
+      }
     }
-    if (delta_slot && *delta_slot < ids.size() && !delta_secs.empty()) {
-      host.RecordPromptSections(ids[*delta_slot], std::move(delta_secs));
+    if (delta_slot) {
+      pending_delta.reset();
+      auto delta_secs = std::exchange(pending_delta_sections, {});
+      if (*delta_slot < ids.size() && !delta_secs.empty()) {
+        host.RecordPromptSections(ids[*delta_slot], std::move(delta_secs));
+      }
+    }
+    if (includes_prompt) {
+      prompt_pending = false;
+      prompt_committed = true;
     }
     return pike::Ok();
   }
@@ -653,10 +612,13 @@ struct SessionCoordinator::Impl::PromptRun
                                 g->frozen_system_prompt);
       } else if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
                      entry->record.get());
-                 d && d->kind == "resources_reload" && !d->content.empty()) {
+                 d &&
+                 (d->kind == "resources_reload" ||
+                  d->kind == "mcp_topology_changed") &&
+                 !d->content.empty()) {
         if (const auto* cached = host.FindPromptSections(entry->id)) {
           sections = *cached;
-        } else {
+        } else if (d->kind == "resources_reload") {
           prun_detail::ApplyPromptDeltaContentToSections(sections, d->content);
         }
       }
@@ -689,7 +651,6 @@ struct SessionCoordinator::Impl::PromptRun
       }
     }
 
-    const auto current_tools = host.pipeline.ToolSchemas();
     const std::string effective_system =
         !host.config.system_prompt.empty()
             ? host.config.system_prompt
@@ -699,21 +660,11 @@ struct SessionCoordinator::Impl::PromptRun
       pending_genesis_sections = host.config.system_prompt_sections;
       pending_genesis = SessionGenesisRecord{
           .frozen_system_prompt = effective_system,
-          .frozen_tools = current_tools,
+          .frozen_tools = host.pipeline.ToolSchemas(),
           .timestamp_ms = detail::NowMs(),
       };
       return;
     }
-
-    const auto lineage_tools = prun_detail::CollectActiveLineageTools(lineage);
-    std::vector<pike::ai::ToolSchema> newly_added;
-    for (const auto& t : current_tools) {
-      if (!t.name.empty() && !lineage_tools.active_set.contains(t.name)) {
-        newly_added.push_back(t);
-      }
-    }
-    auto newly_removed =
-        prun_detail::ComputeRemovedTools(lineage_tools, current_tools);
 
     std::string delta_content;
     if (!host.config.system_prompt_sections.empty()) {
@@ -733,14 +684,11 @@ struct SessionCoordinator::Impl::PromptRun
       delta_content = effective_system;
     }
 
-    if (!delta_content.empty() || !newly_added.empty() ||
-        !newly_removed.empty()) {
+    if (!delta_content.empty()) {
       pending_delta = RuntimeContextDeltaRecord{
           .kind = "resources_reload",
           .content = std::move(delta_content),
-          .added_tools = std::move(newly_added),
           .timestamp_ms = detail::NowMs(),
-          .removed_tools = std::move(newly_removed),
       };
     }
   }
@@ -754,8 +702,8 @@ struct SessionCoordinator::Impl::PromptRun
     if (pending_delta) {
       extra.push_back(*pending_delta);
     }
-    if (prompt_pending) {
-      extra.push_back(prompt_record);
+    if (prompt_pending && prompt_record) {
+      extra.push_back(*prompt_record);
     }
     return extra;
   }
@@ -767,8 +715,9 @@ struct SessionCoordinator::Impl::PromptRun
         .fallback_tools = host.pipeline.ToolSchemas(),
         .session_id = std::string{host.history.session_id()},
         .system_suffix = host.EffectiveWorkspaceSystemSuffix(),
-        .cache_retention = pike::ai::CacheRetention::kShort,
+        .cache_retention = host.EffectiveCacheRetention(),
         .cache_scope = host.EffectivePromptCacheScope(),
+        .cache_scope_override = host.config.prompt_cache_scope,
     };
     pike::ai::InferenceRequest req;
     if (!extra.empty()) {
@@ -829,6 +778,7 @@ struct SessionCoordinator::Impl::PromptRun
     co_return co_await RunCompactionCommit(
         compaction.config(), host->history, host->models.Inference(),
         {.reason = std::move(reason),
+         .provider = host->config.provider,
          .model = host->config.model,
          .system_prompt = host->config.system_prompt,
          .fallback_tools = host->pipeline.ToolSchemas(),
@@ -995,6 +945,7 @@ struct SessionCoordinator::Impl::PromptRun
         co_return false;
       }
       streamed.Reset();
+      inference_started = true;
       auto stream_st = co_await host->models.Inference().Stream(
           current_request,
           [self](const pike::ai::StreamEvent& event) {
@@ -1007,6 +958,14 @@ struct SessionCoordinator::Impl::PromptRun
             } else if (const auto* r =
                            std::get_if<pike::ai::ReasoningDelta>(&event)) {
               live->Publish(AssistantReasoningDelta{.text = r->text});
+            } else if (const auto* tc =
+                           std::get_if<pike::ai::ToolCallDelta>(&event)) {
+              live->Publish(AssistantToolCallDelta{
+                  .index = tc->index,
+                  .id = tc->id,
+                  .name = tc->name,
+                  .arguments_delta = tc->arguments_fragment,
+              });
             }
             self->streamed.ApplyEvent(event);
           },
@@ -1032,6 +991,9 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(*host, std::unexpected(err));
           co_return false;
         }
+        // Refresh request before retrying so mid-run SetThinkingLevel /
+        // SetCachePolicy updates apply immediately to the next inference call.
+        current_request = BuildTurnRequest(*host);
         continue;
       }
       if (decision.action == prun_detail::RecoveryAction::kCompact) {
@@ -1101,7 +1063,8 @@ struct SessionCoordinator::Impl::PromptRun
       ToolExecutionRecord rec{
           .tool_call_id = outcome.tool_call_id,
           .tool_name = outcome.name,
-          .arguments_json = batch[i].arguments,
+          .arguments_json =
+              outcome.resolved_arguments_json.value_or(batch[i].arguments),
           .success = outcome.success,
           .content = normalized,
           .content_blocks = outcome.content_blocks,
@@ -1126,36 +1089,77 @@ struct SessionCoordinator::Impl::PromptRun
       Finish(*host, std::unexpected(st.error()));
       co_return false;
     }
+    co_return true;
+  }
 
-    auto added_tools = host->TakePendingToolsAdded();
-    auto removed_tools = prun_detail::ComputeRemovedTools(
-        prun_detail::CollectActiveLineageTools(host->history.ActiveLineage()),
-        host->pipeline.ToolSchemas());
-    if (!added_tools.empty() || !removed_tools.empty()) {
-      if (const auto st =
-              Commit(*host,
-                     RuntimeContextDeltaRecord{
-                         .kind = "tool_search",
-                         .added_tools = std::move(added_tools),
-                         .timestamp_ms = detail::NowMs(),
-                         .removed_tools = std::move(removed_tools)});
-          !st) {
-        Finish(*host, std::unexpected(st.error()));
-        co_return false;
+  static bool HasCommittedGenesis(const Host& host) {
+    for (const HistoryEntry* entry : host.history.ActiveLineage()) {
+      if (entry != nullptr && entry->record != nullptr &&
+          std::holds_alternative<SessionGenesisRecord>(*entry->record)) {
+        return true;
       }
     }
+    return false;
+  }
+
+  pike::Task<bool> AwaitPreGenesisMcpBarrier() {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (HasCommittedGenesis(*host) || host->config.mcp_runtime == nullptr) {
+      co_return true;
+    }
+    (void)co_await pike::AwaitAsyncOp<pike::Status>(
+        [host](McpRuntimePort::ReadinessCallback cb) {
+          return host->config.mcp_runtime->StartWaitReady(std::move(cb));
+        },
+        []() -> pike::Status {
+          return pike::Fail(pike::ErrorCode::kCancelled,
+                            "prompt run interrupted");
+        },
+        run_cancel.Token());
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (host->IsInterruptRequested() || run_cancel.IsCancelled()) {
+      Finish(*host,
+             pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+      co_return false;
+    }
+    host->RebuildSystemPromptSections();
     co_return true;
+  }
+
+  bool FlushPendingMcpTopologyDeltas(Host& host) {
+    auto mcp_deltas = host.TakePendingMcpTopologyDeltas();
+    for (auto& [delta, secs] : mcp_deltas) {
+      auto committed_id = host.CommitRecord(delta, turn_id);
+      if (!committed_id) {
+        Finish(host, std::unexpected(committed_id.error()));
+        return false;
+      }
+      ++committed_records;
+      if (!committed_id->empty() && !secs.empty()) {
+        host.RecordPromptSections(std::move(*committed_id), std::move(secs));
+      }
+    }
+    return true;
   }
 
   pike::Task<void> RunCoroutine() {
     auto self = shared_from_this();
     (void)self;
+    if (!(co_await AwaitPreGenesisMcpBarrier())) {
+      co_return;
+    }
     Host* host = host_handle.Get();
     if (!host || finished) {
       co_return;
     }
     StagePrefixRecords(*host);
-    prompt_pending = true;
+    prompt_pending = prompt_record.has_value();
 
     if (!host->history.ActiveLineage().empty()) {
       const auto compact_st = co_await MaybeProactiveCompact();
@@ -1201,6 +1205,9 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(*host, std::unexpected(compact_st.error()));
           co_return;
         }
+      }
+      if (!FlushPendingMcpTopologyDeltas(*host)) {
+        co_return;
       }
       if (!(co_await StreamTurnWithRecovery())) {
         co_return;
@@ -1310,8 +1317,10 @@ struct SessionCoordinator::Impl::PromptRun
       const bool has_partial = !streamed.text.empty() ||
                                !streamed.reasoning.empty() ||
                                !streamed.tool_calls.empty();
-      if (committed_records > 0 || has_partial ||
-          !host.history.entries().empty()) {
+      const bool should_commit_terminal =
+          committed_records > 0 || has_partial ||
+          (inference_started && !host.history.entries().empty());
+      if (should_commit_terminal) {
         const auto eff_thinking = !current_request.messages.empty()
                                       ? current_request.thinking
                                       : host.config.thinking;
@@ -1322,21 +1331,42 @@ struct SessionCoordinator::Impl::PromptRun
                                finish_patch.error_message));
       }
     }
+    finish_patch.turn_id = turn_id;
+    finish_patch.prompt_dropped =
+        prompt_record.has_value() &&
+        std::holds_alternative<UserPromptRecord>(*prompt_record) &&
+        !prompt_committed;
     host.Publish(finish_patch);
   }
 };
 
+std::optional<pike::ai::CacheRetention>
+SessionCoordinator::Impl::ActiveRunCacheRetention() const noexcept {
+  if (active_run) {
+    return active_run->current_request.cache.retention;
+  }
+  return std::nullopt;
+}
+
 void SessionCoordinator::Impl::StartPromptRun(
-    std::string_view user_prompt, std::vector<pike::ai::ImageBlock> images) {
-  auto run = std::make_shared<PromptRun>(*this, std::string{user_prompt},
-                                         std::move(images));
+    std::string turn_id, std::string_view user_prompt,
+    std::vector<pike::ai::ImageBlock> images) {
+  auto run = std::make_shared<PromptRun>(
+      *this, std::move(turn_id), std::string{user_prompt}, std::move(images));
   active_run = run;
   run->Start();
 }
 
 void SessionCoordinator::Impl::StartSyntheticPromptRun(
-    RuntimeContextDeltaRecord record) {
-  auto run = std::make_shared<PromptRun>(*this, std::move(record));
+    std::string turn_id, RuntimeContextDeltaRecord record) {
+  auto run =
+      std::make_shared<PromptRun>(*this, std::move(turn_id), std::move(record));
+  active_run = run;
+  run->Start();
+}
+
+void SessionCoordinator::Impl::StartResumeRun(std::string turn_id) {
+  auto run = std::make_shared<PromptRun>(*this, std::move(turn_id));
   active_run = run;
   run->Start();
 }

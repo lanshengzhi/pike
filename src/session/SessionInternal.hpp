@@ -13,6 +13,7 @@
 #include "pike/support/ActiveTaskSlot.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/FileLock.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
@@ -37,7 +38,7 @@
 
 namespace pike::session {
 
-inline constexpr int kCurrentSessionVersion = 3;
+inline constexpr int kCurrentSessionVersion = 4;
 
 struct SessionHeader {
   int version{kCurrentSessionVersion};
@@ -54,6 +55,7 @@ struct StoredRecord {
   std::int64_t seq{0};
   std::string timestamp{};
   std::int64_t created_at_ms{0};
+  std::optional<std::string> turn_id{};
   ConversationRecord record{};
 };
 
@@ -66,7 +68,6 @@ struct DeferredLineRef {
 
 struct DeferredPrefixIndex {
   std::vector<DeferredLineRef> entries{};
-  std::size_t first_genesis_index{std::numeric_limits<std::size_t>::max()};
 };
 
 struct SessionContextSettings {
@@ -91,6 +92,7 @@ struct HistoryEntry {
   std::string id{};
   std::string parent_id{};
   std::string timestamp{};
+  std::optional<std::string> turn_id{};
   std::shared_ptr<const ConversationRecord> record{};
 };
 
@@ -117,7 +119,7 @@ void SortSummaries(std::vector<SessionSummary>& summaries);
 [[nodiscard]] std::string EncodeSessionHeaderLine(const SessionHeader& header);
 [[nodiscard]] std::string EncodeSessionEntryLine(
     std::string_view id, std::string_view parent_id, std::string_view timestamp,
-    const ConversationRecord& record);
+    const ConversationRecord& record, std::string_view turn_id = {});
 [[nodiscard]] Result<SessionHeader> ReadSessionHeaderOnly(
     std::string_view file_path);
 [[nodiscard]] Result<SessionSummary> ReadSessionSummaryFromJsonlFile(
@@ -209,17 +211,20 @@ class JsonlSessionStore {
       std::string_view record_id_override = {},
       std::string_view timestamp_iso = {},
       std::string_view workspace_override = {},
-      std::string_view file_path_override = {});
+      std::string_view file_path_override = {}, std::string_view turn_id = {});
   [[nodiscard]] Result<std::string> Append(
       std::string_view session_id, std::string_view parent_id,
       const ConversationRecord& record,
       std::string_view record_id_override = {},
-      std::string_view timestamp_iso = {});
+      std::string_view timestamp_iso = {}, std::string_view turn_id = {});
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
       std::string_view session_id, std::string_view initial_parent_id,
-      std::span<const ConversationRecord> records);
+      std::span<const ConversationRecord> records,
+      std::string_view turn_id = {});
   [[nodiscard]] std::optional<std::string> FindFileForSessionId(
       std::string_view session_id) const;
+  [[nodiscard]] Result<std::string> ResolveExistingFilePath(
+      std::string_view session_id_or_path) const;
   [[nodiscard]] Result<SessionSnapshot> LoadSession(
       std::string_view session_id_or_path, bool lazy_pre_compaction = false);
   [[nodiscard]] Result<std::vector<SessionSummary>> ListSessions(
@@ -229,7 +234,7 @@ class JsonlSessionStore {
       std::string_view explicit_new_id = {});
   [[nodiscard]] Result<std::string> CreateBranchedSession(
       const SessionHeader& source_header, std::string_view parent_session_path,
-      std::span<const std::pair<std::string, ConversationRecord>> entries,
+      std::span<const StoredRecord> entries,
       const std::unordered_map<std::string,
                                std::pair<std::string, std::string>>& labels,
       std::string_view explicit_new_id = {});
@@ -290,8 +295,14 @@ class ConversationHistory {
       JsonlSessionStore& store, std::string_view explicit_name = {},
       std::string_view session_id = {}, std::string_view parent_session = {},
       std::string_view cwd_override = {});
-  static Result<ConversationHistory> Load(JsonlSessionStore& store,
-                                          std::string_view session_id_or_path);
+  static Result<ConversationHistory> Load(
+      JsonlSessionStore& store, std::string_view session_id_or_path,
+      pike::AdvisoryFileLock* existing_lock = nullptr);
+
+  void ReleaseLock() noexcept { file_lock_.Release(); }
+  [[nodiscard]] pike::AdvisoryFileLock& FileLock() noexcept {
+    return file_lock_;
+  }
 
   [[nodiscard]] Status HydrateFullHistory();
   [[nodiscard]] bool has_deferred_prefix() const noexcept {
@@ -299,9 +310,11 @@ class ConversationHistory {
   }
 
   [[nodiscard]] Status EnsurePersistedFile();
-  [[nodiscard]] Result<std::string> Append(ConversationRecord record);
+  [[nodiscard]] Result<std::string> Append(ConversationRecord record,
+                                           std::string_view turn_id = {});
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
-      std::span<const ConversationRecord> records);
+      std::span<const ConversationRecord> records,
+      std::string_view turn_id = {});
   [[nodiscard]] Status MoveCursor(std::string_view record_id);
   void ResetCursor() noexcept;
   [[nodiscard]] Status Fork(std::string_view record_id);
@@ -372,6 +385,7 @@ class ConversationHistory {
   JsonlSessionStore* store_{nullptr};
   std::string pending_name_{};
   bool session_committed_{false};
+  pike::AdvisoryFileLock file_lock_{};
 };
 
 class ContextCompiler {
@@ -382,6 +396,7 @@ class ContextCompiler {
     std::string system_suffix{};
     pike::ai::CacheRetention cache_retention{pike::ai::CacheRetention::kShort};
     pike::ai::PromptCacheScope cache_scope{pike::ai::PromptCacheScope::kPrefix};
+    std::optional<pike::ai::PromptCacheScope> cache_scope_override{};
   };
 
   [[nodiscard]] pike::ai::InferenceRequest Compile(
@@ -394,6 +409,7 @@ class ContextCompiler {
 };
 
 struct CompactionRequest {
+  std::string provider{};
   std::string model{};
   std::string system_prompt{};
   std::vector<pike::ai::ToolSchema> fallback_tools{};
@@ -451,6 +467,7 @@ class ContextCompaction {
 
 struct CompactionRunSpec {
   std::string reason{};
+  std::string provider{};
   std::string model{};
   std::string system_prompt{};
   std::vector<pike::ai::ToolSchema> fallback_tools{};
@@ -517,7 +534,8 @@ struct SessionCoordinator::Impl {
 
     Result<ConversationHistory> LoadHistory(
         std::string_view source,
-        std::unique_ptr<JsonlSessionStore>* previous_external_out = nullptr);
+        std::unique_ptr<JsonlSessionStore>* previous_external_out = nullptr,
+        pike::AdvisoryFileLock* existing_lock = nullptr);
     Result<ConversationHistory> OpenHistory(const SessionOpenSpec& spec,
                                             std::string_view session_dir_arg);
     Result<ConversationHistory> OpenExistingHistory(
@@ -526,21 +544,46 @@ struct SessionCoordinator::Impl {
 
   struct PromptRun;
 
+  struct PendingInteractionEntry {
+    enum class Kind : std::uint8_t {
+      kToolApproval = 0,
+      kMcpElicitation,
+    };
+
+    Kind kind{Kind::kToolApproval};
+    std::uint64_t seq{0};
+    std::string interaction_id{};
+    std::string turn_id{};
+    std::string tool_call_id{};
+    pike::tools::ToolApprovalRequest approval_request{};
+    std::move_only_function<void(
+        pike::Result<pike::tools::ToolApprovalDecision>)>
+        approval_complete{};
+    pike::tools::McpElicitationRequest elicitation_request{};
+    pike::tools::McpElicitationCallback elicitation_complete{};
+    bool opened{false};
+    bool settled{false};
+  };
+
   Impl(pike::EventLoop& loop_ref, pike::ai::ModelRuntime& models_ref,
        pike::tools::ToolPipeline& pipeline_ref, std::unique_ptr<Owned> owned_in,
        SessionCoordinator::Config cfg);
 
   [[nodiscard]] CompactionConfig EffectiveCompactionConfig() const;
+  [[nodiscard]] pike::ai::CacheRetention EffectiveCacheRetention()
+      const noexcept;
   [[nodiscard]] pike::ai::PromptCacheScope EffectivePromptCacheScope() const;
   [[nodiscard]] std::string EffectiveWorkspaceSystemSuffix();
   [[nodiscard]] bool IsInterruptRequested() const noexcept {
     return broker.State().interrupt_requested;
   }
   void Publish(ReadModelPatchPayload payload);
+  void PublishMcpState(McpStateUpdated patch);
   [[nodiscard]] Result<std::string> CommitRecord(
-      const ConversationRecord& record);
+      const ConversationRecord& record, std::string_view turn_id = {});
   [[nodiscard]] Result<std::vector<std::string>> CommitRecords(
-      std::span<const ConversationRecord> records);
+      std::span<const ConversationRecord> records,
+      std::string_view turn_id = {});
   [[nodiscard]] const std::vector<pike::config::SystemPromptSection>*
   FindPromptSections(std::string_view record_id) const noexcept;
   void RecordPromptSections(
@@ -548,15 +591,23 @@ struct SessionCoordinator::Impl {
       std::vector<pike::config::SystemPromptSection> sections);
   [[nodiscard]] std::vector<QueuedPrompt> TakeQueuedPrompts(
       PromptDelivery delivery);
+  [[nodiscard]] std::vector<
+      std::pair<RuntimeContextDeltaRecord,
+                std::vector<pike::config::SystemPromptSection>>>
+  TakePendingMcpTopologyDeltas();
+  [[nodiscard]] bool HasCommittedGenesis() const noexcept;
   [[nodiscard]] pike::tools::ToolBatchContext BeginToolBatch();
-  [[nodiscard]] std::vector<pike::ai::ToolSchema> TakePendingToolsAdded();
   void OnPromptRunFinished(const void* run_ptr,
                            std::optional<pike::Error> error);
 
   // Implemented in src/session/PromptRun.cpp.
-  void StartPromptRun(std::string_view user_prompt,
+  [[nodiscard]] std::optional<pike::ai::CacheRetention>
+  ActiveRunCacheRetention() const noexcept;
+  void StartPromptRun(std::string turn_id, std::string_view user_prompt,
                       std::vector<pike::ai::ImageBlock> images = {});
-  void StartSyntheticPromptRun(RuntimeContextDeltaRecord record);
+  void StartSyntheticPromptRun(std::string turn_id,
+                               RuntimeContextDeltaRecord record);
+  void StartResumeRun(std::string turn_id);
   void CancelActiveRun();
   void ShutdownActiveRun();
   void AbortActiveRetry();
@@ -565,18 +616,23 @@ struct SessionCoordinator::Impl {
   void FinishConstruction();
   void AttachPipelineObservers();
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
-  void SyncActiveToolsFromHistory();
   void SyncRuntimeWorkspace(std::string_view cwd);
   void EnsureResourceLoader();
   void ApplySettingsToRuntime(const pike::config::Settings& merged);
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
   void PublishUnknownContextDiagnosticIfChanged();
+  [[nodiscard]] TurnTelemetryOptions BuildTurnTelemetryOptions(
+      std::optional<pike::ai::CacheRetention> retention_override =
+          std::nullopt) const;
+  void PublishTurnTelemetryIfChanged(
+      std::optional<std::string_view> preferred_turn_id = std::nullopt);
   void FinishReloadWithSnapshot(pike::config::ResourceSnapshot next);
   [[nodiscard]] std::string ExpandUserPrompt(std::string_view text);
   void PublishSessionReplaced(std::string reason,
                               std::string forked_editor_text = {});
   void PublishQueue(std::vector<QueuedPrompt> prompts);
+  void ClearUserQueuedPrompts();
   Result<void> EnqueuePrompt(const SubmitPrompt& command);
   void HandleBackgroundJobCompleted(
       const pike::tools::BackgroundJobCompleted& completed);
@@ -593,6 +649,7 @@ struct SessionCoordinator::Impl {
       bool backward);
   Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel();
   Result<void> EnsureFullHistoryLoaded();
+  Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
   Result<void> Submit(const SessionCommand& command);
   [[nodiscard]] bool HasActiveWork() const noexcept;
   ReadModelSubscription Subscribe(
@@ -600,10 +657,26 @@ struct SessionCoordinator::Impl {
 
   // Command handlers
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
-  Result<void> SubmitInterruptRun();
+  Result<void> SubmitInterruptRun(const InterruptRun& command);
+  Result<void> SubmitResumeRun(const ResumeRun& command);
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
+  Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
+  Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
+  Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
+  pike::AsyncOp StartToolApproval(
+      pike::tools::ToolApprovalRequest request,
+      std::move_only_function<
+          void(pike::Result<pike::tools::ToolApprovalDecision>)>
+          on_complete);
+  pike::AsyncOp StartMcpElicitation(
+      pike::tools::McpElicitationRequest request,
+      pike::tools::McpElicitationCallback on_complete);
+  void AdvanceInteractionQueue();
+  void ReevaluateOpenApproval();
+  void CancelAllPendingInteractions(InteractionCloseReason reason,
+                                    bool publish);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitUserBash(const RunUserBash& command);
   Result<void> SubmitStopBackgroundJob(const StopBackgroundJob& command);
@@ -616,6 +689,8 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitSetProjectTrust(const SetProjectTrust& command);
   Result<void> SubmitReloadResources(const ReloadResources& command);
   Result<void> SubmitManageMcp(const ManageMcp& command);
+  Result<void> SubmitReconcileMcpServers(const ReconcileMcpServers& command);
+  void StartNextReconcile();
   Result<void> SubmitUpdateUserSettings(const UpdateUserSettings& command);
   static void FinalizeUserBash(pike::WeakHandle<Impl> weak,
                                UserBashRecord record,
@@ -638,20 +713,31 @@ struct SessionCoordinator::Impl {
   ReadModelBroker broker;
   std::shared_ptr<PromptRun> active_run{};
   std::optional<pike::Error> last_run_error{};
+  std::optional<McpStateUpdated> last_mcp_state_published_{};
   pike::ActiveTaskSlot active_user_bash{};
   pike::ActiveTaskSlot active_compact{};
   pike::ActiveTaskSlot active_branch_summary{};
   pike::ActiveTaskSlot active_reload{};
   pike::ActiveTaskSlot active_mcp{};
-  std::vector<pike::ai::ToolSchema> pending_tools_added{};
+  pike::ActiveTaskSlot active_reconcile{};
+  std::deque<ReconcileMcpServers> pending_reconciles{};
+  std::vector<std::pair<RuntimeContextDeltaRecord,
+                        std::vector<pike::config::SystemPromptSection>>>
+      pending_mcp_topology_deltas{};
   std::unordered_map<std::string,
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
   std::uint64_t next_bg_stop_id{1};
+  std::uint64_t next_interaction_seq{1};
+  std::uint64_t next_interaction_id{1};
+  std::deque<std::shared_ptr<PendingInteractionEntry>> interaction_queue{};
+  bool advancing_interaction_queue{false};
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_bg_stop_ops{};
+  bool cached_suffix_initialized{false};
   std::string cached_suffix_cwd{};
   std::string cached_system_suffix{};
+  std::optional<pike::ai::CacheRetention> last_assistant_cache_retention{};
 };
 
 }  // namespace pike::session

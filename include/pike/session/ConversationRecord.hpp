@@ -42,16 +42,14 @@ struct SessionGenesisRecord {
   bool operator==(const SessionGenesisRecord&) const = default;
 };
 
-// Append-only mid-session context or tool-set delta (e.g., `tool_search`
-// activating deferred MCP tools or `/reload` injecting a `<system_reminder>`)
-// that preserves strict prefix monotonicity.
+// Append-only mid-session context reminder at the message tail (e.g., `/reload`
+// or background-job wakeup injecting a `<system_reminder>`) without mutating
+// frozen Session Genesis instructions or declared Tool Schemas.
 struct RuntimeContextDeltaRecord {
   static constexpr std::string_view kKind = "runtime_context_delta";
   std::string kind{};
   std::string content{};
-  std::vector<pike::ai::ToolSchema> added_tools{};
   std::int64_t timestamp_ms{0};
-  std::vector<std::string> removed_tools{};
   // Optional strictly body-free structured JSON metadata (e.g. BashDetailsWire
   // for background job completions).
   std::string details_json{};
@@ -158,7 +156,15 @@ struct BranchSummaryRecord {
   std::string source_record_id{};
   std::string details_json{};
   std::optional<pike::ai::TokenUsage> usage{};
+  std::string provider{};
+  std::string model{};
   bool operator==(const BranchSummaryRecord&) const = default;
+};
+
+struct BranchHeadRecord {
+  static constexpr std::string_view kKind = "branch_head";
+  std::optional<std::string> target_id{};
+  bool operator==(const BranchHeadRecord&) const = default;
 };
 
 struct CompactionBoundaryRecord {
@@ -170,7 +176,8 @@ struct CompactionBoundaryRecord {
   std::int64_t tokens_before{0};
   std::optional<pike::ai::TokenUsage> usage{};
   std::string details_json{};
-  std::optional<SessionGenesisRecord> system_checkpoint{};
+  std::string provider{};
+  std::string model{};
   bool operator==(const CompactionBoundaryRecord&) const = default;
 };
 
@@ -200,8 +207,8 @@ using ConversationRecord =
                  UserPromptRecord, AssistantTurnRecord, ToolExecutionRecord,
                  UserBashRecord, CustomMessageRecord, ModelChangeRecord,
                  ThinkingLevelChangeRecord, UsageRecord, BranchSummaryRecord,
-                 CompactionBoundaryRecord, LabelRecord, SessionInfoRecord,
-                 CodemodeStoreRecord>;
+                 BranchHeadRecord, CompactionBoundaryRecord, LabelRecord,
+                 SessionInfoRecord, CodemodeStoreRecord>;
 
 namespace variant_detail {
 

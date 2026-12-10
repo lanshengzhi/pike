@@ -1,3 +1,4 @@
+#include "McpHttpFixtures.hpp"
 #include "TestDsl.hpp"
 
 #include <unistd.h>
@@ -181,6 +182,409 @@ TEST_CASE("SessionCoordinator: model switch affinity and prompt_cache_scope") {
     CHECK(ks == std::optional<std::string>{"session-isolated"});
     CHECK_FALSE(ko.has_value());
   }
+
+  SUBCASE(
+      "configured and hot-switched cache policy updates CachePlan and "
+      "protocol payloads without busting session continuity") {
+    std::vector<RecordedHttpRequest> recorded;
+    LoopbackHttpServer proto_srv{
+        loop, [&](std::string_view raw) {
+          auto req = ParseRecordedRequest(raw);
+          const std::string target = req.target;
+          recorded.push_back(std::move(req));
+          if (target.find("/messages") != std::string::npos) {
+            return sse::StreamBuilder{}
+                .AnthropicMessageStart(100)
+                .AnthropicText(0, "ok")
+                .AnthropicMessageDelta("end_turn", 10)
+                .AnthropicMessageStop()
+                .Response();
+          }
+          if (target.find("/responses") != std::string::npos) {
+            return sse::StreamBuilder{}
+                .ResponsesCompleted(R"({"status":"completed"})")
+                .Response();
+          }
+          return sse::StreamBuilder{}
+              .Data(
+                  R"({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]})")
+              .Response();
+        }};
+    REQUIRE(proto_srv.ok());
+
+    RuntimeConfig rcfg;
+    rcfg.providers["ant"] = {.protocol = ProviderProtocol::kAnthropicMessages,
+                             .base_url = proto_srv.BaseUrl() + "/ant",
+                             .api_key = "sk-ant"};
+    rcfg.providers["oai"] = {.protocol = ProviderProtocol::kOpenAiResponses,
+                             .base_url = proto_srv.BaseUrl() + "/oai/v1",
+                             .api_key = "sk-oai",
+                             .prompt_cache_scope = PromptCacheScope::kOff};
+    rcfg.providers["gem"] = {
+        .protocol = ProviderProtocol::kGeminiGenerateContent,
+        .base_url = proto_srv.BaseUrl() + "/gem/v1beta",
+        .api_key = "sk-gem"};
+    rcfg.declared_models["ant"] = {{.id = "claude-sonnet-4-5"}};
+    rcfg.declared_models["oai"] = {{.id = "gpt-5.2"}};
+    rcfg.declared_models["gem"] = {{.id = "gemini-2.5-pro"}};
+    rcfg.default_model = "ant/claude-sonnet-4-5";
+    auto models = ModelRuntime::FromConfig(*http, std::move(rcfg));
+
+    auto c =
+        OpenInMemorySession(loop, models, pipe, "sess-cache-policy",
+                            {.system_prompt = "Stable system",
+                             .model = "ant/claude-sonnet-4-5",
+                             .cache_retention = CacheRetention::kLong,
+                             .prompt_cache_scope = PromptCacheScope::kPrefix});
+    CHECK(c->Snapshot().cache_retention == "long");
+    CHECK(c->Snapshot().prompt_cache_scope == "prefix");
+
+    // 1. Anthropic with configured kLong sends ttl:"1h" and beta header.
+    REQUIRE(PromptSync(loop, *c, "turn 1").has_value());
+    REQUIRE(recorded.size() == 1U);
+    {
+      const auto doc = ParseJson(recorded[0].body);
+      CHECK(JsonPath(doc, "system", 0U, "cache_control").GetString("ttl") ==
+            "1h");
+      CHECK(recorded[0].Header("anthropic-beta") ==
+            "extended-cache-ttl-2025-04-11");
+    }
+
+    // 2. Hot-switch to kNone omits Anthropic cache_control and beta header
+    //    while preserving the same session_id and Session Genesis.
+    REQUIRE(c->Submit(SetCachePolicy{.cache_retention = CacheRetention::kNone})
+                .has_value());
+    CHECK(c->Snapshot().cache_retention == "none");
+    CHECK(c->Snapshot().session_id == "sess-cache-policy");
+    REQUIRE(PromptSync(loop, *c, "turn 2").has_value());
+    REQUIRE(recorded.size() == 2U);
+    {
+      const auto doc = ParseJson(recorded[1].body);
+      CHECK_FALSE(JsonPath(doc, "system", 0U).Contains("cache_control"));
+      CHECK(recorded[1].Header("anthropic-beta").empty());
+    }
+
+    // 3. Switch to OpenAI Responses (route default prompt_cache_scope=off) and
+    //    hot-switch to kLong + kSession: emits session routing key + 24h TTL.
+    REQUIRE(c->Submit(SwitchModel{.model = "oai/gpt-5.2"}).has_value());
+    REQUIRE(c->Submit(SetCachePolicy{
+                          .cache_retention = CacheRetention::kLong,
+                          .prompt_cache_scope = PromptCacheScope::kSession})
+                .has_value());
+    CHECK(c->Snapshot().cache_retention == "long");
+    CHECK(c->Snapshot().prompt_cache_scope == "session");
+    REQUIRE(PromptSync(loop, *c, "turn 3").has_value());
+    REQUIRE(recorded.size() == 3U);
+    {
+      const auto doc = ParseJson(recorded[2].body);
+      CHECK(doc.GetString("prompt_cache_key") == "sess-cache-policy");
+      CHECK(doc.GetString("prompt_cache_retention") == "24h");
+    }
+
+    // 4. Clear session scope override -> falls back to route default (off),
+    //    omitting prompt_cache_key while keeping prompt_cache_retention="24h".
+    REQUIRE(c->Submit(SetCachePolicy{.clear_prompt_cache_scope = true})
+                .has_value());
+    CHECK(c->Snapshot().prompt_cache_scope == "off");
+    REQUIRE(PromptSync(loop, *c, "turn 4").has_value());
+    REQUIRE(recorded.size() == 4U);
+    {
+      const auto doc = ParseJson(recorded[3].body);
+      CHECK_FALSE(doc.Contains("prompt_cache_key"));
+      CHECK(doc.GetString("prompt_cache_retention") == "24h");
+    }
+
+    // 5. Gemini completes cleanly under hot-switched kShort + kPrefix.
+    REQUIRE(c->Submit(SwitchModel{.model = "gem/gemini-2.5-pro"}).has_value());
+    REQUIRE(c->Submit(SetCachePolicy{
+                          .cache_retention = CacheRetention::kShort,
+                          .prompt_cache_scope = PromptCacheScope::kPrefix})
+                .has_value());
+    REQUIRE(PromptSync(loop, *c, "turn 5").has_value());
+    REQUIRE(recorded.size() == 5U);
+  }
+
+  SUBCASE(
+      "mid-run SetThinkingLevel and SetCachePolicy apply before next inference "
+      "call while SwitchModel stays strictly idle-only") {
+    WriteFileWithParents(ws.Path() + "/hello.txt", "world\n");
+    std::vector<InferenceRequest> captured;
+    std::unique_ptr<SessionCoordinator> coord;
+    std::optional<Result<void>> mid_run_switch_result;
+    auto models = ModelRuntime::CreateMock(
+        {.models =
+             {{.id = "m1",
+               .provider = "mock",
+               .reasoning_levels = {ThinkingLevel::kLow, ThinkingLevel::kHigh},
+               .context_window = 100000},
+              {.id = "m2",
+               .provider = "mock",
+               .reasoning_levels = {ThinkingLevel::kLow, ThinkingLevel::kHigh},
+               .context_window = 200000}},
+         .hook = [&](const InferenceRequest& req,
+                     MockStreamControl ctrl) -> MockCancelCallback {
+           captured.push_back(req);
+           if (ctrl.turn_index == 0) {
+             // Mid-run while call 1 is active: SwitchModel must fail
+             // (kIdleOnly), while SetThinkingLevel and SetCachePolicy succeed
+             // and apply to the next inference call (call 2 after tool batch).
+             mid_run_switch_result = coord->Submit(SwitchModel{.model = "m2"});
+             CHECK(
+                 coord->Submit(SetThinkingLevel{.level = ThinkingLevel::kHigh})
+                     .has_value());
+             CHECK(coord
+                       ->Submit(SetCachePolicy{
+                           .cache_retention = CacheRetention::kLong,
+                           .prompt_cache_scope = PromptCacheScope::kSession})
+                       .has_value());
+             ctrl.emit(ToolCall{.index = 0,
+                                .id = "tc_mid",
+                                .name = "read",
+                                .arguments = R"({"path":"hello.txt"})"});
+             ctrl.emit(StreamFinished{FinishReason::kToolCalls});
+             ctrl.finish(Ok());
+             return {};
+           }
+           if (ctrl.turn_index == 1) {
+             // Transient failure triggers retry backoff; change cache policy
+             // during the retry backoff and verify the retry call picks it up.
+             ctrl.finish(Fail(ErrorCode::kRateLimited, "slow down"));
+             return {};
+           }
+           ctrl.emit(TextDelta{"done"});
+           ctrl.emit(StreamFinished{FinishReason::kStop});
+           ctrl.finish(Ok());
+           return {};
+         }});
+
+    coord = OpenInMemorySession(
+        loop, models, pipe, "sess-mid-run",
+        {.system_prompt = "Mid-run test",
+         .model = "m1",
+         .thinking = ThinkingLevel::kLow,
+         .recovery = {.max_retries = 2,
+                      .base_retry_delay = std::chrono::milliseconds{15},
+                      .max_retry_delay = std::chrono::milliseconds{15},
+                      .countdown_tick = std::chrono::milliseconds{5}},
+         .cache_retention = CacheRetention::kShort,
+         .prompt_cache_scope = PromptCacheScope::kPrefix});
+
+    bool updated_on_retry = false;
+    auto sub = OnPatch<RecoveryRetryScheduled>(*coord, [&](const auto&) {
+      if (!updated_on_retry) {
+        updated_on_retry = true;
+        CHECK(coord
+                  ->Submit(
+                      SetCachePolicy{.cache_retention = CacheRetention::kNone})
+                  .has_value());
+      }
+    });
+
+    REQUIRE(PromptSync(loop, *coord, "read hello").has_value());
+    REQUIRE(mid_run_switch_result.has_value());
+    CHECK_FALSE(mid_run_switch_result->has_value());
+    REQUIRE(captured.size() == 3U);
+    // Call 1: initial settings (kLow, kShort, kPrefix)
+    CHECK(captured[0].model == "m1");
+    CHECK(captured[0].thinking == ThinkingLevel::kLow);
+    CHECK(captured[0].cache.retention == CacheRetention::kShort);
+    CHECK(captured[0].cache.routing_key.starts_with("pike-p-"));
+    // Call 2 (after tool batch): mid-run updates applied immediately!
+    CHECK(captured[1].model == "m1");
+    CHECK(captured[1].thinking == ThinkingLevel::kHigh);
+    CHECK(captured[1].cache.retention == CacheRetention::kLong);
+    CHECK(captured[1].cache.routing_key == "sess-mid-run");
+    CHECK(captured[1].cache.scope_override ==
+          std::optional<PromptCacheScope>{PromptCacheScope::kSession});
+    // Call 3 (after retry backoff): cache policy updated during backoff!
+    CHECK(captured[2].model == "m1");
+    CHECK(captured[2].thinking == ThinkingLevel::kHigh);
+    CHECK(captured[2].cache.retention == CacheRetention::kNone);
+    CHECK(captured[2].cache.routing_key.empty());
+    CHECK_FALSE(captured[2].cache.cache_system);
+    CHECK_FALSE(captured[2].cache.cache_tools);
+    CHECK(captured[2].cache.message_breakpoints.empty());
+
+    // Every committed AssistantTurnRecord under this turn_id uses model "m1".
+    std::optional<std::string> seen_turn_id;
+    for (const ReadRecord& rec : coord->Snapshot().records) {
+      if (const auto* asst =
+              std::get_if<AssistantTurnRecord>(rec.record.get())) {
+        CHECK(asst->model == "m1");
+        REQUIRE(rec.turn_id.has_value());
+        if (!seen_turn_id) {
+          seen_turn_id = rec.turn_id;
+        } else {
+          CHECK(rec.turn_id == seen_turn_id);
+        }
+      }
+    }
+    REQUIRE(seen_turn_id.has_value());
+  }
+
+  SUBCASE(
+      "live dual-scope turn telemetry across Anthropic 1h, OpenAI 24h, and "
+      "Gemini adapters") {
+    WriteFileWithParents(ws.Path() + "/note.txt", "hello telemetry\n");
+    int ant_calls = 0;
+    int gem_calls = 0;
+    LoopbackHttpServer tel_srv{
+        loop, [&](std::string_view raw) {
+          const auto req = ParseRecordedRequest(raw);
+          if (req.target.find("/messages") != std::string::npos) {
+            ++ant_calls;
+            if (ant_calls == 1) {
+              const std::string_view args[] = {R"({"path":"note.txt"})"};
+              return sse::StreamBuilder{}
+                  .Event(
+                      "message_start",
+                      R"({"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1,"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":800}}}})")
+                  .AnthropicToolUse(0, "tc_ant_1", "read", args)
+                  .AnthropicMessageDelta("tool_use", 40)
+                  .AnthropicMessageStop()
+                  .Response();
+            }
+            return sse::StreamBuilder{}
+                .Event(
+                    "message_start",
+                    R"({"type":"message_start","message":{"usage":{"input_tokens":250,"output_tokens":1,"cache_read_input_tokens":1000,"cache_creation_input_tokens":150,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":150}}}})")
+                .AnthropicText(0, "all read")
+                .AnthropicMessageDelta("end_turn", 60)
+                .AnthropicMessageStop()
+                .Response();
+          }
+          if (req.target.find("/responses") != std::string::npos) {
+            return sse::StreamBuilder{}
+                .ResponsesTextDelta("oai ok")
+                .ResponsesCompleted(
+                    R"({"status":"completed","usage":{"input_tokens":1200,"output_tokens":50,"total_tokens":1250,"input_tokens_details":{"cached_tokens":900}}})")
+                .Response();
+          }
+          ++gem_calls;
+          if (gem_calls == 1) {
+            return sse::StreamBuilder{}
+                .Data(
+                    R"({"candidates":[{"content":{"parts":[{"text":"gem cached"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":800,"cachedContentTokenCount":500,"candidatesTokenCount":30,"totalTokenCount":830}})")
+                .Response();
+          }
+          return sse::StreamBuilder{}
+              .Data(
+                  R"({"candidates":[{"content":{"parts":[{"text":"gem uncached"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":400,"candidatesTokenCount":20,"totalTokenCount":420}})")
+              .Response();
+        }};
+    REQUIRE(tel_srv.ok());
+
+    RuntimeConfig rcfg;
+    rcfg.providers["ant"] = {.protocol = ProviderProtocol::kAnthropicMessages,
+                             .base_url = tel_srv.BaseUrl() + "/ant",
+                             .api_key = "sk-ant"};
+    rcfg.providers["oai"] = {.protocol = ProviderProtocol::kOpenAiResponses,
+                             .base_url = tel_srv.BaseUrl() + "/oai/v1",
+                             .api_key = "sk-oai"};
+    rcfg.providers["gem"] = {
+        .protocol = ProviderProtocol::kGeminiGenerateContent,
+        .base_url = tel_srv.BaseUrl() + "/gem/v1beta",
+        .api_key = "sk-gem"};
+    rcfg.declared_models["ant"] = {
+        {.id = "claude-sonnet-4-5", .context_window = 200000}};
+    rcfg.declared_models["oai"] = {{.id = "gpt-5.2", .context_window = 128000}};
+    rcfg.declared_models["gem"] = {
+        {.id = "gemini-2.5-pro", .context_window = 1000000}};
+    rcfg.default_model = "ant/claude-sonnet-4-5";
+    auto models = ModelRuntime::FromConfig(*http, std::move(rcfg));
+
+    auto c = OpenInMemorySession(loop, models, pipe, "sess-tel",
+                                 {.system_prompt = "Telemetry test",
+                                  .model = "ant/claude-sonnet-4-5",
+                                  .cache_retention = CacheRetention::kLong});
+
+    ReadModelBase mirrored{};
+    bool has_base = false;
+    auto sub = c->Subscribe([&](const ReadModelEvent& ev) {
+      if (const auto* b = std::get_if<ReadModelBase>(&ev)) {
+        mirrored = *b;
+        has_base = true;
+      } else {
+        const auto& p = std::get<ReadModelPatch>(ev);
+        REQUIRE(has_base);
+        REQUIRE(p.revision == mirrored.revision + 1);
+        ApplyReadModelPatchInPlace(mirrored, p);
+      }
+    });
+
+    // 1. Anthropic 2-call tool loop under one turn_id with 1h cache writes.
+    REQUIRE(PromptSync(loop, *c, "read note").has_value());
+    CHECK(mirrored == c->Snapshot());
+    REQUIRE(c->Snapshot().context_occupancy.has_value());
+    REQUIRE(c->Snapshot().turn_telemetry.has_value());
+    const auto& ant_occ = *c->Snapshot().context_occupancy;
+    const auto& ant_tel = *c->Snapshot().turn_telemetry;
+    // Latest-call occupancy = Call 2 ONLY (250 + 60 + 1000 + 150 = 1460).
+    CHECK(ant_occ.used_tokens == 1460);
+    CHECK(ant_occ.max_tokens == std::optional<std::int64_t>{200000});
+    CHECK(ant_occ.auto_compact_threshold ==
+          std::optional<std::int64_t>{200000 - 16384});
+    CHECK(ant_occ.cache_read_tokens == 1000);
+    CHECK(ant_occ.cache_write_tokens == 150);
+    CHECK(ant_occ.cache_write_1h_tokens == std::optional<std::int64_t>{150});
+    CHECK(ant_occ.prompt_cache_ttl_ms ==
+          std::optional<std::int64_t>{3'600'000});
+    CHECK(ant_occ.prompt_cache_expires_at.has_value());
+    // Billed totals = Call 1 + Call 2 under the same turn_id.
+    CHECK(ant_tel.context_occupancy == c->Snapshot().context_occupancy);
+    CHECK(ant_tel.billed_usage.input_tokens == 100 + 250);
+    CHECK(ant_tel.billed_usage.output_tokens == 40 + 60);
+    CHECK(ant_tel.billed_usage.cache_read_tokens == 1000);
+    CHECK(ant_tel.billed_usage.cache_write_tokens == 1000 + 150);
+    CHECK(ant_tel.billed_usage.cache_write_1h_tokens ==
+          std::optional<std::int64_t>{800 + 150});
+    CHECK(ant_tel.billed_usage.total_tokens == 1140 + 1460);
+
+    // Toggling SetAutoCompaction updates auto_compact_threshold live without
+    // losing prompt_cache_ttl_ms / prompt_cache_expires_at.
+    REQUIRE(c->Submit(SetAutoCompaction{.enabled = false}).has_value());
+    CHECK(mirrored == c->Snapshot());
+    REQUIRE(c->Snapshot().context_occupancy.has_value());
+    CHECK_FALSE(
+        c->Snapshot().context_occupancy->auto_compact_threshold.has_value());
+    CHECK(c->Snapshot().context_occupancy->prompt_cache_ttl_ms ==
+          std::optional<std::int64_t>{3'600'000});
+    REQUIRE(c->Submit(SetAutoCompaction{.enabled = true}).has_value());
+    CHECK(c->Snapshot().context_occupancy->auto_compact_threshold ==
+          std::optional<std::int64_t>{200000 - 16384});
+
+    // 2. OpenAI Responses with kLong projects 24h TTL on cache read.
+    REQUIRE(c->Submit(SwitchModel{.model = "oai/gpt-5.2"}).has_value());
+    REQUIRE(PromptSync(loop, *c, "oai turn").has_value());
+    CHECK(mirrored == c->Snapshot());
+    REQUIRE(c->Snapshot().context_occupancy.has_value());
+    CHECK(c->Snapshot().context_occupancy->used_tokens == 1250);
+    CHECK(c->Snapshot().context_occupancy->max_tokens ==
+          std::optional<std::int64_t>{128000});
+    CHECK(c->Snapshot().context_occupancy->prompt_cache_ttl_ms ==
+          std::optional<std::int64_t>{86'400'000});
+    CHECK(c->Snapshot().context_occupancy->prompt_cache_expires_at.has_value());
+
+    // 3. Gemini cached turn projects 5m TTL; uncached turn omits TTL/expiry.
+    REQUIRE(c->Submit(SwitchModel{.model = "gem/gemini-2.5-pro"}).has_value());
+    REQUIRE(PromptSync(loop, *c, "gem cached turn").has_value());
+    CHECK(mirrored == c->Snapshot());
+    REQUIRE(c->Snapshot().context_occupancy.has_value());
+    CHECK(c->Snapshot().context_occupancy->used_tokens == 830);
+    CHECK(c->Snapshot().context_occupancy->cache_read_tokens == 500);
+    CHECK(c->Snapshot().context_occupancy->prompt_cache_ttl_ms ==
+          std::optional<std::int64_t>{300'000});
+    CHECK(c->Snapshot().context_occupancy->prompt_cache_expires_at.has_value());
+
+    REQUIRE(PromptSync(loop, *c, "gem uncached turn").has_value());
+    CHECK(mirrored == c->Snapshot());
+    REQUIRE(c->Snapshot().context_occupancy.has_value());
+    CHECK(c->Snapshot().context_occupancy->used_tokens == 420);
+    CHECK_FALSE(
+        c->Snapshot().context_occupancy->prompt_cache_ttl_ms.has_value());
+    CHECK_FALSE(
+        c->Snapshot().context_occupancy->prompt_cache_expires_at.has_value());
+  }
 }
 
 TEST_CASE(
@@ -284,6 +688,131 @@ TEST_CASE(
   CHECK(ng_reqs[0].system_suffix == ng_reqs[1].system_suffix);
   CHECK(ng_reqs[1].system_suffix.find("added_mid_session.txt") ==
         std::string::npos);
+}
+
+TEST_CASE(
+    "SessionCoordinator: three-layer host context and cache routing key") {
+  EventLoop loop;
+  TempDir root;
+  const std::string config_dir = root.Path() + "/cfg";
+  const std::string cwd_a = root.Path() + "/ws-a";
+  const std::string cwd_b = root.Path() + "/ws-b";
+  CreateDirectories(config_dir);
+  CreateDirectories(cwd_a);
+  CreateDirectories(cwd_b);
+
+  auto seed_skill = [&](const std::string& base, const std::string& name,
+                        const std::string& desc) {
+    WriteFileWithParents(base + "/skills/" + name + "/SKILL.md",
+                         "---\nname: " + name + "\ndescription: " + desc +
+                             "\n---\nUse " + name + ".\n");
+  };
+  seed_skill(config_dir, "kept-skill", "Kept shared skill");
+  seed_skill(config_dir, "muted-skill", "Filtered host skill");
+
+  FakeMcpHttpServer mcp_srv{loop};
+  REQUIRE(mcp_srv.ok());
+  mcp_srv.RequireBearer("ephemeral-secret-token");
+  auto mk_mcp_def = [&] {
+    auto def = MakeHttpMcpServer("t3-code", mcp_srv.McpUrl());
+    def.http.headers.emplace_back("Authorization",
+                                  "Bearer ephemeral-secret-token");
+    def.exposure = ToolExposure::kDeferred;
+    return def;
+  };
+
+  auto models = ModelRuntime::CreateMock(
+      {.turns = {TextTurn("a-t1"), TextTurn("a-t2"), TextTurn("b-t1")}});
+
+  auto run_session = [&](const std::string& cwd, const std::string& sid,
+                         const std::string& host_suffix, bool do_reload) {
+    ToolPipeline pipe{loop, {.workspace_root = cwd}};
+    SessionMcpAttachment mcp{
+        loop, {.mode = SessionMcpMode::kExplicitOnly}, {mk_mcp_def()}};
+    auto session = OpenInMemorySession(
+        loop, models, pipe, sid,
+        {.host_instructions = "STATIC_HOST_POLICY_V1",
+         .host_system_suffix = host_suffix,
+         .model = "mock-model",
+         .resources =
+             config::ResourceLoaderOptions{.cwd = cwd,
+                                           .config_dir = config_dir,
+                                           .project_trust_override = true,
+                                           .disabled_skills = {"muted-skill"},
+                                           .no_prompt_templates = true,
+                                           .no_themes = true},
+         .mcp_runtime = &mcp.Port()});
+    mcp.BindSession(*session, pipe, cwd);
+    REQUIRE(mcp.Start(true, true).has_value());
+    REQUIRE(WaitForMcpStartup(loop, mcp).has_value());
+    CHECK_FALSE(session->Snapshot().has_committed_genesis);
+    REQUIRE(PromptSync(loop, *session, "turn 1").has_value());
+    CHECK(session->Snapshot().has_committed_genesis);
+    // Filtered skill is absent from both ReadModel resources and genesis.
+    CHECK(std::ranges::any_of(
+        session->Snapshot().resources.skills,
+        [](const auto& s) { return s.name == "kept-skill"; }));
+    CHECK_FALSE(std::ranges::any_of(
+        session->Snapshot().resources.skills,
+        [](const auto& s) { return s.name == "muted-skill"; }));
+    if (do_reload) {
+      WriteFileWithParents(cwd + "/AGENTS.md", "RELOADED_PROJECT_RULE\n");
+      REQUIRE(SubmitAndWaitPatch<ResourcesReloaded>(loop, *session,
+                                                    ReloadResources{})
+                  .has_value());
+      REQUIRE(PromptSync(loop, *session, "turn 2").has_value());
+    }
+    session.reset();
+  };
+
+  run_session(cwd_a, "host-ctx-a",
+              "<runtime_info>os=linux</runtime_info>\n"
+              "<workspace_folders>/ws-a</workspace_folders>",
+              /*do_reload=*/true);
+  run_session(cwd_b, "host-ctx-b",
+              "<runtime_info>os=linux</runtime_info>\n"
+              "<workspace_folders>/ws-b</workspace_folders>",
+              /*do_reload=*/false);
+
+  const auto reqs = models.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 3U);
+
+  // Layer 1 (Frozen Session Genesis): host_instructions, filtered skills,
+  // secret-free MCP summaries, and frozen tool_search+tool_call are identical
+  // across turns and across equivalent sessions with different cwd/suffixes.
+  CheckContainsAll(
+      reqs[0].system,
+      {"<host_instructions>", "STATIC_HOST_POLICY_V1", "</host_instructions>",
+       "kept-skill", "<mcp_servers>", "mcp__t3-code"});
+  CheckContainsNone(reqs[0].system, {"muted-skill", "ephemeral-secret-token",
+                                     mcp_srv.McpUrl(), "http://", "<cwd>",
+                                     "<runtime_info>", "<workspace_folders>"});
+  CHECK(reqs[0].system == reqs[1].system);
+  CHECK(reqs[0].system == reqs[2].system);
+  CHECK(reqs[0].tools == reqs[1].tools);
+  CHECK(reqs[0].tools == reqs[2].tools);
+
+  // Layer 2 (Session-static uncached system_suffix): carries <cwd> +
+  // host_system_suffix, never mutates mid-session, and is excluded from the
+  // Cache Routing Key so cross-session cold-start prefix caching matches.
+  CheckContainsAll(reqs[0].system_suffix,
+                   {"<cwd>", cwd_a, "<runtime_info>os=linux</runtime_info>",
+                    "<workspace_folders>/ws-a</workspace_folders>"});
+  CHECK(reqs[0].system_suffix == reqs[1].system_suffix);
+  CheckContainsAll(
+      reqs[2].system_suffix,
+      {"<cwd>", cwd_b, "<workspace_folders>/ws-b</workspace_folders>"});
+  CHECK(reqs[0].system_suffix != reqs[2].system_suffix);
+  CHECK_FALSE(reqs[0].cache.routing_key.empty());
+  CHECK(reqs[0].cache.routing_key == reqs[1].cache.routing_key);
+  CHECK(reqs[0].cache.routing_key == reqs[2].cache.routing_key);
+
+  // Layer 3 (Append-only tail RuntimeContextDelta): reload emits
+  // <system_reminder> at message tail without mutating Layer 1 or Layer 2.
+  REQUIRE(reqs[1].messages.size() >= 4U);
+  CHECK(reqs[1].messages[0] == reqs[0].messages[0]);
+  CheckContainsAll(reqs[1].messages[2].content,
+                   {"<system_reminder>", "RELOADED_PROJECT_RULE"});
 }
 
 TEST_CASE("SessionCoordinator: Open modes, lifecycle, cwd re-rooting") {
@@ -400,7 +929,7 @@ TEST_CASE("SessionCoordinator: Open modes, lifecycle, cwd re-rooting") {
     SUBCASE("export and import") {
       const std::string exp = ws.Path() + "/export.jsonl";
       REQUIRE(c->Submit(ExportSession{exp}).has_value());
-      CHECK(ReadFile(exp).find("\"version\":3") != std::string::npos);
+      CHECK(ReadFile(exp).find("\"version\":4") != std::string::npos);
       REQUIRE(c->Submit(ImportSession{exp}).has_value());
       CHECK(c->Snapshot().session_id != fid);
       CHECK(LastAssistantText(c->Snapshot()) == "r2");
@@ -482,9 +1011,13 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
       const std::string gate = ws.Path() + "/initialize.gate",
                         rdy = ws.Path() + "/initialize.pid";
       WriteFile(gate, "open");
+      const bool is_reload_case =
+          cmd.has_value() && std::holds_alternative<ReloadResources>(*cmd);
       SessionMcpAttachment mcp{
           loop,
-          {.mode = SessionMcpMode::kExplicitOnly},
+          {.mode = is_reload_case ? SessionMcpMode::kDiscoverConfig
+                                  : SessionMcpMode::kExplicitOnly,
+           .default_config_dir = cd.Path()},
           {MakeFakeStdioMcpServer("demo", "gate-init", ToolExposure::kDirect,
                                   {gate, rdy})}};
       auto owned = OpenInMemorySession(
@@ -499,8 +1032,9 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
       REQUIRE(mcp.Start(false, true).has_value());
       auto conn = [&] {
         const auto& s = c.Snapshot().mcp_servers;
-        return s.size() == 1 && s[0].name == "demo" &&
-               s[0].state == McpServerState::kConnected && s[0].tool_count == 2;
+        return !s.empty() && std::ranges::all_of(s, [](const auto& srv) {
+          return srv.state == McpServerState::kConnected && srv.tool_count == 2;
+        });
       };
       REQUIRE(PumpUntil(loop, conn));
       const auto servers = c.Snapshot().mcp_servers;
@@ -515,7 +1049,8 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
         config::UserSettingsPatch pt;
         pt.hide_thinking_block = true;
         pt.steering_mode = config::QueueDeliveryMode::kAll;
-        REQUIRE(c.Submit(UpdateUserSettings{.patch = pt}).has_value());
+        REQUIRE(c.Submit(pike::session::UpdateUserSettings{.patch = pt})
+                    .has_value());
         CHECK(c.Snapshot().resources.settings.tui.hide_thinking_block);
         CHECK(c.Snapshot().status == SessionStatus::kRunning);
         CHECK(c.Snapshot().mcp_servers == servers);
@@ -528,6 +1063,16 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
         return;
       }
       REQUIRE(::unlink(rdy.c_str()) == 0);
+      if (is_reload_case) {
+        // Add a new gated user-config MCP server so incremental reload launches
+        // it while leaving the unchanged connected `demo` server untouched.
+        WriteFile(cd.Path() + "/mcp.json",
+                  R"({"mcp_servers":{"reloaded":{"command":)" +
+                      json::QuoteString(FakeMcpServerBin()) +
+                      R"(,"args":["gate-init",)" + json::QuoteString(gate) +
+                      "," + json::QuoteString(rdy) +
+                      R"(],"exposure":"direct"}}})");
+      }
       const auto before = c.Snapshot();
       const auto pbefore = stream.Captured().patches.size();
       REQUIRE(c.Submit(*cmd).has_value());
@@ -540,9 +1085,13 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
         CHECK_FALSE(c.HasActiveWork());
       }
       REQUIRE(WaitForPidDead(loop, pid));
-      CHECK(stream.Captured().patches.size() == pbefore);
+      if (!is_reload_case) {
+        CHECK(stream.Captured().patches.size() == pbefore);
+      }
       if (!destroy) {
-        CHECK(c.Snapshot() == before);
+        if (!is_reload_case) {
+          CHECK(c.Snapshot() == before);
+        }
         VerifyPatchesMatchSnapshot(stream, c.Snapshot());
         WriteFile(gate, "open");
         REQUIRE(c.Submit(ReloadResources{}).has_value());

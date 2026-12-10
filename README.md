@@ -20,7 +20,7 @@ cmake --build build/dev
 # Offline sanity check (no network required)
 PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
 PIKE_PROVIDER=mock ./build/dev/pike --mode json "hello"
-printf '{"id":"1","type":"get_state"}\n' | PIKE_PROVIDER=mock ./build/dev/pike --mode rpc --no-session
+printf '{"type":"request","id":"1","command":"initialize","params":{"protocol_version":1}}\n' | PIKE_PROVIDER=mock ./build/dev/pike --mode host --no-session
 
 # Model catalog & session management
 ./build/dev/pike --list-models
@@ -72,7 +72,7 @@ Source code, `CMakeLists.txt`, and `scripts/check_*.py` are the single source of
 - [AGENTS.md](AGENTS.md) — build, verification, and agent-skill workflow pointers.
 - [GLOSSARY.md](GLOSSARY.md) — canonical domain vocabulary.
 - [CODING_STANDARDS.md](CODING_STANDARDS.md) — non-mechanical code review judgement calls.
-- [docs/rpc.md](docs/rpc.md) — RPC effective-context and resumed-session invariants.
+- [docs/host-protocol.md](docs/host-protocol.md) — Versioned snake_case Host Protocol, scoped history projection, and daemon attachment contract.
 
 ## Limitations and Non-Goals
 

@@ -459,7 +459,10 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
 
     struct ErrCase {
       const char *lbl, *code, *loc;
-      std::initializer_list<std::string_view> has;
+      // Own the needles: an initializer_list member would dangle once the
+      // ErrCase temporaries die at the end of the vector's init expression
+      // (gcc-14 reused the stack and ASan flagged stack-use-after-scope).
+      std::vector<std::string_view> has;
     };
     for (const auto& tc : std::vector<ErrCase>{
              {"syntax",
@@ -489,7 +492,10 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
       CHECK(r.error.code == ErrorCode::kToolExecutionFailed);
       CHECK(r.error_presentation == TEP::kToolRenderedBody);
       CheckCleanFrames(r.content, tc.loc);
-      CheckContainsAll(r.content, tc.has);
+      for (const std::string_view n : tc.has) {
+        CAPTURE(n);
+        CHECK(r.content.find(n) != std::string_view::npos);
+      }
     }
 
     CheckStop(h.Code("await new Promise(() => {});"),
@@ -899,9 +905,12 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     ToolHarness h{
         {.bash = {.termination_grace = 150ms, .interrupt_settle_wait = 300ms}}};
     const std::string tpf = h.Path("timeout_child.pid");
+    // Generous tool timeout: `sleep 30` still outlasts it, but slow process
+    // spawn (sanitizer legs, loaded CI runners) must not win the race against
+    // the child writing its pid file.
     CheckStop(h.Code("await tools.bash({command:\"echo $$ > '" + tpf +
                          "'; exec sleep 30\"});",
-                     "cm_to", std::uint64_t{250}),
+                     "cm_to", std::uint64_t{2500}),
               ErrorCode::kTimeout, "timed_out");
     const auto tpid = ReadPidFile(tpf);
     REQUIRE(tpid.has_value());
@@ -1066,8 +1075,11 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
                 "await tools.read({path:'side.txt'});await "
                 "tools.read({path:'side.txt'});",
                 "call_limit_exceeded", ErrorCode::kToolExecutionFailed},
+               // Generous timeout: 'sleep 30' still outlasts it, but slow
+               // worker/tool startup (sanitizer legs, loaded runners) must
+               // not fire before the preamble's partial output is emitted.
                {"timed_out", "await tools.bash({command:'sleep 30'});",
-                "timed_out", ErrorCode::kTimeout, std::uint64_t{200}}}) {
+                "timed_out", ErrorCode::kTimeout, std::uint64_t{2'000}}}) {
         CAPTURE(c.lbl);
         const std::string l{c.lbl};
         const auto r =
@@ -1087,8 +1099,11 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
           CHECK(det.GetUint64("nested_calls_cancelled").value_or(0U) >= 1U);
       }
 
+      // NOTE: keep the clamp ceiling well above worker startup cost; on
+      // sanitizer legs / loaded CI runners spawn alone can exceed ~200 ms,
+      // and this case asserts clamping of a fast script, not a timeout.
       ToolHarness cl{
-          {.codemode = {.default_timeout_ms = 140U, .max_timeout_ms = 180U}}};
+          {.codemode = {.default_timeout_ms = 140U, .max_timeout_ms = 5'000U}}};
       const auto def = cl.Code("while(true){}");
       CheckStop(def, ErrorCode::kTimeout, "timed_out");
       CHECK(ToolDetails(def).GetUint64("effective_timeout_ms") == 140U);
@@ -1099,7 +1114,7 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
       CheckContainsAll(cmp.content, {"fast-clamped", "timeout clamped"});
       const auto cd = ToolDetails(cmp);
       CHECK(cd.GetBool("timeout_clamped") == true);
-      CheckUintFields(cd, {{"effective_timeout_ms", 180U},
+      CheckUintFields(cd, {{"effective_timeout_ms", 5'000U},
                            {"requested_timeout_ms", 999'999U}});
     }
 

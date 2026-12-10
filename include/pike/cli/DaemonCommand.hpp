@@ -1,7 +1,7 @@
 #pragma once
 
+#include "pike/cli/HostProtocol.hpp"
 #include "pike/cli/PrintMode.hpp"
-#include "pike/cli/RpcMode.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
@@ -33,7 +33,7 @@ struct DaemonRouteOptions {
 // `PIKE_DAEMON_SOCKET`, `XDG_RUNTIME_DIR`, or the Pike state directory.
 [[nodiscard]] std::string ResolveDefaultDaemonSocketPath();
 
-// Single-threaded, epoll-driven resident daemon hosting multiplexed warm
+// Single-threaded, epoll-driven Resident Daemon hosting multiplexed warm
 // SessionChannels over a Linux AF_UNIX stream socket.
 class DaemonServer {
  public:
@@ -45,6 +45,17 @@ class DaemonServer {
     std::string socket_path{};
     pike::frontend::SessionChannel::Options runtime{};
     bool install_signal_handlers{false};
+    // Linux parent-death orphan protection (ADR-0003):
+    // When true, calls `prctl(PR_SET_PDEATHSIG, SIGTERM)` and shuts down
+    // cleanly if the parent dies (including SIGKILL).
+    bool parent_death_exit{false};
+    // Optional expected parent PID to close the fork/exec race with
+    // `PR_SET_PDEATHSIG` (when > 0, checks `getppid() != expected_parent_pid`).
+    std::int64_t expected_parent_pid{0};
+    // Optional control pipe fd watched for EOF/HUP on the EventLoop (e.g.,
+    // STDIN_FILENO via `--parent-eof-stdin` or an inherited pipe via
+    // `--parent-fd <fd>`). Negative disables control-pipe watching.
+    int parent_eof_fd{-1};
     // Idle expiration timeout for detached, Quiescent keyed Resident Sessions.
     // Zero disables TTL expiration.
     std::chrono::milliseconds idle_ttl{kDefaultIdleTtl};
@@ -72,8 +83,8 @@ class DaemonServer {
   [[nodiscard]] pike::Status Start();
   // Stops accepting clients, closes resident sessions, and unlinks the socket.
   void Stop();
-  // Blocks the caller's EventLoop until `daemon_shutdown` or a termination
-  // signal is received.
+  // Blocks the caller's EventLoop until `daemon_shutdown`, parent death, or a
+  // termination signal is received.
   [[nodiscard]] pike::Status RunUntilStopped();
 
   [[nodiscard]] bool IsRunning() const noexcept;
@@ -92,20 +103,20 @@ class DaemonServer {
     std::uint64_t timeout_ms = 60'000U);
 
 // Attempts to route a `-p` / `--mode json` invocation through an
-// already-running Resident Daemon according to `route.mode` and ADR-0001 bypass
-// rules. Returns an exit code when the daemon handled the run (or when
-// `kRequire` failed fast), or `std::nullopt` when execution should fall back
-// in-process.
+// already-running Resident Daemon according to `route.mode` and ADR-0001
+// opt-in routing rules. Returns an exit code when the daemon handled the run
+// (or when `kRequire` failed fast), or `std::nullopt` when execution should
+// fall back in-process.
 [[nodiscard]] std::optional<int> TryRunPrintViaDaemon(
     const PrintOptions& options, const DaemonRouteOptions& route);
 
-// Attempts to route a `--mode rpc` invocation through an already-running
-// Resident Daemon via `daemon_attach_rpc` according to `route.mode` and
-// ADR-0001 bypass rules. Returns an exit code when the daemon handled the
+// Attempts to route a `--mode host` invocation through an already-running
+// Resident Daemon via `daemon_attach` according to `route.mode` and ADR-0001
+// opt-in routing rules. Returns an exit code when the daemon handled the
 // session (or when `kRequire` failed fast), or `std::nullopt` when execution
 // should fall back in-process.
-[[nodiscard]] std::optional<int> TryRunRpcViaDaemon(
-    const RpcOptions& options, const DaemonRouteOptions& route);
+[[nodiscard]] std::optional<int> TryRunHostViaDaemon(
+    const HostOptions& options, const DaemonRouteOptions& route);
 
 struct DaemonStartPlan {
   bool help_requested{false};

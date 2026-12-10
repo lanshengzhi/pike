@@ -93,6 +93,9 @@ struct CachePlan {
   // Deterministic sticky-routing identifier projected onto OpenAI
   // `prompt_cache_key` (empty omits `prompt_cache_key`).
   std::string routing_key{};
+  // Optional session-level routing-scope override; when engaged, overrides the
+  // provider route's configured `prompt_cache_scope` for this request.
+  std::optional<PromptCacheScope> scope_override{};
 
   bool operator==(const CachePlan&) const = default;
 };

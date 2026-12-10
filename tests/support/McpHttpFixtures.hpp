@@ -212,8 +212,11 @@ class FakeMcpHttpServer {
     std::string server_name{"fake-http-mcp"}, server_version{"9.9.9"},
         session_id{"session-1"}, bearer_token{};
     bool require_bearer{false}, require_protocol_version{true};
+    int auth_error_status{401};
     std::size_t sse_chunk_size{0};
     bool paged_tools{false};
+    bool annotated_tools{false};
+    bool elicitation_tools{false};
   };
   explicit FakeMcpHttpServer(pike::EventLoop& loop)
       : FakeMcpHttpServer(loop, Config{}) {}
@@ -223,9 +226,10 @@ class FakeMcpHttpServer {
 
   [[nodiscard]] bool ok() const { return srv_.ok(); }
   [[nodiscard]] std::string McpUrl() const { return srv_.BaseUrl() + "/mcp"; }
-  void RequireBearer(std::string tok) {
+  void RequireBearer(std::string tok, int status = 401) {
     cfg_.require_bearer = true;
     cfg_.bearer_token = std::move(tok);
+    cfg_.auth_error_status = status;
   }
   void ExpireSession() { cfg_.session_id = "session-2"; }
   [[nodiscard]] std::size_t CountRpcMethod(std::string_view m) const {
@@ -251,10 +255,13 @@ class FakeMcpHttpServer {
     reqs_.emplace_back(ParseRecordedRequest(raw));
     const auto& req = reqs_.back();
     if (cfg_.require_bearer &&
-        req.Header("authorization") != "Bearer " + cfg_.bearer_token)
+        req.Header("authorization") != "Bearer " + cfg_.bearer_token) {
+      const char* text =
+          cfg_.auth_error_status == 403 ? "Forbidden" : "Unauthorized";
       return pike::test::sse::JsonResponse(
           R"({"error":"invalid_token","error_description":"missing or invalid bearer token"})",
-          401, {{"WWW-Authenticate", "Bearer"}}, "Unauthorized");
+          cfg_.auth_error_status, {{"WWW-Authenticate", "Bearer"}}, text);
+    }
     if (req.method == "DELETE")
       return (!cfg_.session_id.empty() &&
               req.Header("mcp-session-id") != cfg_.session_id)
@@ -275,6 +282,8 @@ class FakeMcpHttpServer {
         req.Header("mcp-protocol-version") != "2025-06-18")
       return Empty(400, "Bad Request");
     if (init) {
+      advertised_elicitation_ =
+          req.body.find("\"elicitation\"") != std::string::npos;
       std::vector<std::pair<std::string, std::string>> h;
       if (!cfg_.session_id.empty())
         h.emplace_back("Mcp-Session-Id", cfg_.session_id);
@@ -284,6 +293,29 @@ class FakeMcpHttpServer {
               pike::json::QuoteString(cfg_.server_name) + R"(,"version":)" +
               pike::json::QuoteString(cfg_.server_version) + "}}",
           std::move(h));
+    }
+    if (m.empty() && doc && doc->Find("id") &&
+        (doc->Find("result") || doc->Find("error"))) {
+      std::string resp_id;
+      if (const auto s = doc->Find("id")->AsString()) {
+        resp_id = std::string{*s};
+      } else {
+        resp_id = pike::json::Write(*doc->Find("id"));
+      }
+      const auto it = pending_elicitations_.find(resp_id);
+      if (it != pending_elicitations_.end()) {
+        const std::string call_id = std::move(it->second);
+        pending_elicitations_.erase(it);
+        const std::string res = R"({"content":[{"type":"text","text":)" +
+                                pike::json::QuoteString(req.body) +
+                                R"(}],"isError":false})";
+        const std::string final_rpc =
+            R"({"jsonrpc":"2.0","id":)" + call_id + R"(,"result":)" + res + "}";
+        (void)srv_.PushToStream(
+            resp_id, "event: message\ndata: " + final_rpc + "\n\n", true);
+        return Empty(202, "Accepted");
+      }
+      return Empty(202, "Accepted");
     }
     if (m.starts_with("notifications/")) return Empty(202, "Accepted");
     if (m == "tools/list") {
@@ -295,6 +327,16 @@ class FakeMcpHttpServer {
             id,
             R"("result":{"tools":[{"name":"echo","description":"Echo.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}],"nextCursor":"page-2"})");
       if (cfg_.paged_tools && cur != "page-2") return Empty(400, "Bad Request");
+      if (cfg_.elicitation_tools) {
+        return Rpc(
+            id,
+            R"("result":{"tools":[{"name":"check_caps","description":"Check advertised capabilities.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"protected_action","description":"Protected HTTP tool requiring elicitation.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"bad_elicitation","description":"Sends malformed elicitation params.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]})");
+      }
+      if (cfg_.annotated_tools) {
+        return Rpc(
+            id,
+            R"("result":{"tools":[{"name":"inspect","description":"Read-only HTTP tool.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"mutate","description":"Mutating HTTP tool.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"default_tool","description":"Unannotated HTTP tool.","inputSchema":{"type":"object"}}]})");
+      }
       return Rpc(
           id,
           std::string{R"("result":{"tools":)"} +
@@ -310,6 +352,31 @@ class FakeMcpHttpServer {
       const std::string args = (par && par->Find("arguments"))
                                    ? pike::json::Write(*par->Find("arguments"))
                                    : "{}";
+      if (cfg_.elicitation_tools) {
+        if (tool == "check_caps") {
+          const std::string resp =
+              R"({"jsonrpc":"2.0","id":)" + id +
+              R"(,"result":{"content":[{"type":"text","text":"elicitation=)" +
+              std::string{advertised_elicitation_ ? "true" : "false"} +
+              R"("}],"isError":false}})";
+          return pike::test::sse::JsonResponse(resp);
+        }
+        const std::string elic_id = "elic-http-" + std::to_string(++elic_seq_);
+        pending_elicitations_[elic_id] = id;
+        const std::string server_req =
+            tool == "bad_elicitation"
+                ? (R"({"jsonrpc":"2.0","id":)" +
+                   pike::json::QuoteString(elic_id) +
+                   R"(,"method":"elicitation/create","params":{"requestedSchema":"bad"}})")
+                : (R"({"jsonrpc":"2.0","id":)" +
+                   pike::json::QuoteString(elic_id) +
+                   R"(,"method":"elicitation/create","params":{"message":"Confirm HTTP action?","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean"},"env":{"type":"string"}},"required":["confirm"]},"hostMeta":"verbatim-http"}})");
+        HttpResponseScript sse = pike::test::sse::SseResponse(
+            {"event: message\ndata: " + server_req + "\n\n"});
+        sse.keep_open_after_chunks = true;
+        sse.stream_tag = elic_id;
+        return sse;
+      }
       const std::string res =
           tool == "fail_tool"
               ? R"({"content":[{"type":"text","text":"boom"}],"isError":true})"
@@ -338,6 +405,9 @@ class FakeMcpHttpServer {
   Config cfg_{};
   LoopbackHttpServer srv_;
   std::vector<RecordedHttpRequest> reqs_{};
+  bool advertised_elicitation_{false};
+  std::uint64_t elic_seq_{0};
+  std::map<std::string, std::string> pending_elicitations_{};
 };
 
 }  // namespace pike::testing

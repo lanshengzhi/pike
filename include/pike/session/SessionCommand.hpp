@@ -1,10 +1,14 @@
 #pragma once
 
+#include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/Interaction.hpp"
 #include "pike/session/PromptQueue.hpp"
+#include "pike/tools/ExecutionPolicy.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -32,6 +36,15 @@ struct ClearQueuedPrompts {
 
 struct InterruptRun {
   static constexpr std::string_view kKind = "interrupt_run";
+  // When true, discards uninjected user-submitted queued prompts (Steering and
+  // Follow-Up) while preserving synthetic background wakeups.
+  bool clear_user_queue{false};
+};
+
+// Resumes model generation from the active branch without appending an empty
+// UserPromptRecord or mutating Session Genesis. Idle-only.
+struct ResumeRun {
+  static constexpr std::string_view kKind = "resume_run";
 };
 
 struct SwitchBranch {
@@ -148,6 +161,16 @@ struct ManageMcp {
   std::string status_message{};
 };
 
+// Server-keyed incremental MCP reconciliation (`Upsert` / `Remove` /
+// `Reconnect`) for memory-only host-injected servers. Updates only changed
+// servers: pure credential/URL rotation reconnects in place with zero
+// RuntimeContextDelta and zero KV-cache perturbation; topology drift emits a
+// tail `<system_reminder>` without mutating frozen Session Genesis tools.
+struct ReconcileMcpServers {
+  static constexpr std::string_view kKind = "reconcile_mcp_servers";
+  std::vector<pike::tools::McpReconcileOp> operations{};
+};
+
 struct AbortUserBash {
   static constexpr std::string_view kKind = "abort_user_bash";
 };
@@ -162,6 +185,19 @@ struct StopBackgroundJob {
 struct SetThinkingLevel {
   static constexpr std::string_view kKind = "set_thinking_level";
   pike::ai::ThinkingLevel level{pike::ai::ThinkingLevel::kOff};
+};
+
+// Hot-switches prompt-cache retention (`short` | `long` | `none`) and/or
+// session-level cache routing scope (`prefix` | `session` | `off`) without
+// restarting the session or mutating Session Genesis. Applied immediately on
+// the next inference call (including mid-run tool loops and retries).
+struct SetCachePolicy {
+  static constexpr std::string_view kKind = "set_cache_policy";
+  std::optional<pike::ai::CacheRetention> cache_retention{};
+  std::optional<pike::ai::PromptCacheScope> prompt_cache_scope{};
+  // When true (and `prompt_cache_scope` is nullopt), clears any session-level
+  // scope override so the session inherits the provider route / config default.
+  bool clear_prompt_cache_scope{false};
 };
 
 struct SetAutoCompaction {
@@ -189,19 +225,36 @@ struct UpdateUserSettings {
   pike::config::UserSettingsPatch patch{};
 };
 
+// Hot-switches the declarative Execution Policy anytime (including mid-run)
+// with zero Session Genesis or <system_reminder> KV-cache perturbation. Clears
+// all ephemeral session grants and immediately re-evaluates pending approvals.
+struct SetExecutionPolicy {
+  static constexpr std::string_view kKind = "set_execution_policy";
+  pike::tools::ExecutionPolicy policy{};
+};
+
+// Resolves one open Interaction Request (such as a Tool Approval) by
+// `interaction_id`. Allowed anytime while the session is open.
+struct ResolveInteraction {
+  static constexpr std::string_view kKind = "resolve_interaction";
+  std::string interaction_id{};
+  InteractionResolutionPayload resolution{};
+};
+
 struct CloseSession {
   static constexpr std::string_view kKind = "close_session";
 };
 
 using SessionCommand =
-    std::variant<SubmitPrompt, InterruptRun, SwitchBranch, RunUserBash,
-                 AbortUserBash, StopBackgroundJob, SwitchModel,
-                 SetThinkingLevel, CompactSession, SetAutoCompaction,
+    std::variant<SubmitPrompt, InterruptRun, ResumeRun, SwitchBranch,
+                 RunUserBash, AbortUserBash, StopBackgroundJob, SwitchModel,
+                 SetThinkingLevel, SetCachePolicy, SetExecutionPolicy,
+                 ResolveInteraction, CompactSession, SetAutoCompaction,
                  SetQueueMode, SetAutoRetry, AbortRetry, AppendBranchSummary,
                  ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
                  SetEntryLabel, ForkSession, CloneSession, ImportSession,
                  ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
-                 UpdateUserSettings, CloseSession>;
+                 ReconcileMcpServers, UpdateUserSettings, CloseSession>;
 
 inline constexpr auto kSessionCommandKinds =
     variant_detail::MakeVariantKinds<SessionCommand>(

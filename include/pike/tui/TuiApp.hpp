@@ -2,6 +2,7 @@
 
 #include "pike/frontend/SessionChannel.hpp"
 
+#include <optional>
 #include <string>
 
 namespace pike::tui {
@@ -25,6 +26,11 @@ struct TuiOptions {
   bool verbose{false};
   // When true, open the in-TUI Project Trust selector immediately on startup.
   bool prompt_project_trust_on_startup{false};
+  // Override the RenderScheduler frame-coalescing interval in milliseconds.
+  // Unset uses RenderScheduler::kDefaultFrameInterval; tests set 0 to render
+  // every update immediately, making paint counts and emitted byte totals
+  // independent of machine speed.
+  std::optional<int> render_frame_interval_ms{};
 };
 
 // Runs the interactive TUI on the current TTY. Returns a process exit code:

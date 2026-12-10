@@ -793,14 +793,23 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
     for (int i = 0; i < 40; ++i) {
       history += "history-line-" + std::to_string(i) + "\n";
     }
-    TuiHarness h{{ChatTurn(history), ChatTurn("SCROLL_TAIL")}, {}, 100, 24};
+    // Render every update immediately: RenderScheduler's default real-time
+    // 16 ms coalescing makes intermediate paint counts depend on machine
+    // speed, which flakes the byte-bound checks on slow/loaded hosts.
+    tui::TuiOptions opts;
+    opts.render_frame_interval_ms = 0;
+    TuiHarness h{
+        {ChatTurn(history), ChatTurn("SCROLL_TAIL")}, std::move(opts), 100, 24};
     h.SubmitAndWait("first", "history-line-39");
     h.Type("second");
     h.vt.ClearRawOutput();
     h.Type("\r");
     h.WaitQuiescent("SCROLL_TAIL");
 
-    CHECK(h.vt.RawOutput().size() < 1500U);
+    // Bound, not exact: one spinner teardown plus a worst-case full repaint
+    // of the 24-row frame is ~2.7 KiB; the assertion exists to catch
+    // unbounded erase-line churn, not to pin the diff optimizer's choices.
+    CHECK(h.vt.RawOutput().size() < 3500U);
     CheckHas(h.vt.RawOutput(), "\x1b]133;A\x07");
     CHECK(h.vt.Row(15).starts_with(" second"));
     CHECK(h.vt.Row(18).starts_with(" SCROLL_TAIL"));

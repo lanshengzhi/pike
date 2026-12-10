@@ -1,6 +1,8 @@
 #pragma once
 
+#include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ProviderTypes.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/config/ContextFiles.hpp"
 #include "pike/config/Diagnostics.hpp"
@@ -9,10 +11,12 @@
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/Interaction.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/BackgroundJob.hpp"
+#include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/McpHost.hpp"
 
 #include <cstddef>
@@ -21,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -43,10 +48,11 @@ struct ReadRecord {
   std::string parent_id{};
   std::shared_ptr<const ConversationRecord> record{};
   std::string timestamp{};
+  std::optional<std::string> turn_id{};
 
   [[nodiscard]] bool operator==(const ReadRecord& other) const {
     return id == other.id && parent_id == other.parent_id &&
-           timestamp == other.timestamp &&
+           timestamp == other.timestamp && turn_id == other.turn_id &&
            (record == other.record ||
             (record && other.record && *record == *other.record));
   }
@@ -66,7 +72,9 @@ struct ReadLabel {
 struct ReadResources {
   std::string config_dir{};
   bool project_trusted{true};
+  std::string project_trust_state{"undecided"};
   bool has_trust_requiring_resources{false};
+  std::vector<std::string> detected_local_resources{};
   bool enable_skill_commands{true};
   std::uint64_t reload_generation{0};
   std::vector<pike::config::ContextFile> context_files{};
@@ -79,6 +87,16 @@ struct ReadResources {
   bool operator==(const ReadResources&) const = default;
 };
 
+// Live state of one in-flight assistant tool-call declaration streaming from
+// the active Provider Adapter before the AssistantTurnRecord commits.
+struct StreamingToolCall {
+  std::size_t index{0};
+  std::string id{};
+  std::string name{};
+  std::string arguments_json{};
+  bool operator==(const StreamingToolCall&) const = default;
+};
+
 // Live state of one in-flight tool execution. Output tails are byte-bounded
 // previews (see kToolTailBytes), not the full captured output.
 struct ActiveToolExecution {
@@ -89,6 +107,7 @@ struct ActiveToolExecution {
   std::string stdout_tail{};
   std::string stderr_tail{};
   std::string progress_json{};
+  std::optional<std::string> awaiting_interaction_id{};
   bool operator==(const ActiveToolExecution&) const = default;
 };
 
@@ -123,6 +142,57 @@ struct ReadRecoveryState {
 // Maximum retained bytes of each live tool output preview.
 inline constexpr std::size_t kToolTailBytes = 4096;
 
+// Latest-call context occupancy snapshot derived from the most recent
+// non-error, non-aborted AssistantTurnRecord (active branch post-compaction or
+// a specific `turn_id`). Kept strictly separate from summed billed turn totals.
+struct ContextOccupancy {
+  std::int64_t used_tokens{0};
+  std::optional<std::int64_t> max_tokens{};
+  std::optional<std::int64_t> auto_compact_threshold{};
+  std::int64_t input_tokens{0};
+  std::int64_t output_tokens{0};
+  std::int64_t cache_read_tokens{0};
+  std::int64_t cache_write_tokens{0};
+  std::optional<std::int64_t> cache_write_1h_tokens{};
+  std::optional<std::int64_t> reasoning_tokens{};
+  // Populated whenever cache_read_tokens > 0 or cache_write_tokens > 0.
+  std::optional<std::int64_t> prompt_cache_ttl_ms{};
+  std::optional<std::string> prompt_cache_expires_at{};
+  std::string updated_at{};
+
+  bool operator==(const ContextOccupancy&) const = default;
+};
+
+// Summed billed token and cost totals across all AssistantTurnRecord,
+// UsageRecord, CompactionBoundaryRecord, and BranchSummaryRecord records
+// sharing one `turn_id`.
+struct TurnBilledUsage {
+  std::string turn_id{};
+  std::int64_t input_tokens{0};
+  std::int64_t output_tokens{0};
+  std::int64_t cache_read_tokens{0};
+  std::int64_t cache_write_tokens{0};
+  std::optional<std::int64_t> cache_write_1h_tokens{};
+  std::optional<std::int64_t> reasoning_tokens{};
+  std::int64_t total_tokens{0};
+  double total_cost_usd{0.0};
+  bool has_known_cost{false};
+  pike::ai::CostSource cost_source{pike::ai::CostSource::kUnknown};
+  std::optional<double> list_cost_usd{};
+
+  bool operator==(const TurnBilledUsage&) const = default;
+};
+
+// Dual-scope per-`turn_id` telemetry separating latest-call context occupancy
+// from summed per-`turn_id` billed usage totals.
+struct TurnTelemetry {
+  std::string turn_id{};
+  std::optional<ContextOccupancy> context_occupancy{};
+  TurnBilledUsage billed_usage{};
+
+  bool operator==(const TurnTelemetry&) const = default;
+};
+
 // Complete, self-sufficient projection of session state. A Base snapshot is
 // always enough for a newly attached observer; Patches then transform it into
 // every later Base.
@@ -138,6 +208,8 @@ struct ReadModelBase {
   std::string provider{};
   std::string model{};
   std::string thinking_level{"off"};
+  std::string cache_retention{"short"};
+  std::string prompt_cache_scope{"prefix"};
   std::string steering_mode{"one_at_a_time"};
   std::string follow_up_mode{"one_at_a_time"};
   bool auto_compaction_enabled{true};
@@ -151,14 +223,34 @@ struct ReadModelBase {
   // They are omitted from history with parent remapping, never silently.
   std::size_t unsupported_record_count{0};
   bool has_deferred_prefix{false};
+  // True once a SessionGenesisRecord is committed on the active lineage,
+  // locking frozen system instructions and declared Tool Schemas for KV-cache
+  // monotonicity.
+  bool has_committed_genesis{false};
   std::vector<ReadLabel> labels{};
   // Prompt admitted for the active/most recent Prompt Run.
   std::string prompt{};
-  // In-flight assistant text/reasoning of the active turn.
+  // Authoritative turn_id of the currently running Prompt Run (empty when
+  // idle/closed).
+  std::string active_turn_id{};
+  // Authoritative turn_id of the most recently finished Prompt Run.
+  std::string last_turn_id{};
+  // True when the most recently finished Prompt Run ended before its
+  // UserPromptRecord committed.
+  bool last_prompt_dropped{false};
+  // In-flight assistant text/reasoning/tool-call declarations of the active
+  // turn.
   std::string streaming_text{};
   std::string streaming_reasoning{};
+  std::vector<StreamingToolCall> streaming_tool_calls{};
   std::vector<ActiveToolExecution> active_tools{};
   std::vector<ActiveBackgroundJob> active_background_jobs{};
+  // Active declarative Execution Policy governing Tool Pipeline calls.
+  // Strictly orthogonal to Project Trust (`resources.project_trusted`).
+  pike::tools::ExecutionPolicy execution_policy{};
+  // Open Interaction Requests awaiting operator / External Host resolution
+  // (FIFO-serialized for Tool Approvals).
+  std::vector<PendingInteraction> pending_interactions{};
   ReadRecoveryState recovery{};
   // Steering/Follow-Up messages accepted but not yet injected into the active
   // (or next) Prompt Run, in submission order. This is the authoritative queue
@@ -183,6 +275,10 @@ struct ReadModelBase {
   // Connected/configured MCP server statuses projected for `/mcp`.
   std::vector<pike::tools::McpServerSnapshot> mcp_servers{};
   std::string last_mcp_status{};
+  // Latest-call context occupancy on the active branch (post-compaction).
+  std::optional<ContextOccupancy> context_occupancy{};
+  // Dual-scope telemetry for the active or most recent Prompt Run (`turn_id`).
+  std::optional<TurnTelemetry> turn_telemetry{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -214,6 +310,7 @@ struct PromptAdmitted {
   static constexpr std::string_view kKind = "prompt_admitted";
   std::string prompt{};
   bool synthetic{false};
+  std::string turn_id{};
   bool operator==(const PromptAdmitted&) const = default;
 };
 
@@ -239,12 +336,22 @@ struct AssistantReasoningDelta {
   bool operator==(const AssistantReasoningDelta&) const = default;
 };
 
+struct AssistantToolCallDelta {
+  static constexpr std::string_view kKind = "assistant_tool_call_delta";
+  std::size_t index{0};
+  std::string id{};
+  std::string name{};
+  std::string arguments_delta{};
+  bool operator==(const AssistantToolCallDelta&) const = default;
+};
+
 struct RecordAppended {
   static constexpr std::string_view kKind = "record_appended";
   std::string record_id{};
   std::string parent_id{};
   ConversationRecord record{};
   std::string timestamp{};
+  std::optional<std::string> turn_id{};
   bool operator==(const RecordAppended&) const = default;
 };
 
@@ -283,6 +390,7 @@ struct ToolCompleted {
   std::string parent_id{};
   ConversationRecord record{};
   std::string timestamp{};
+  std::optional<std::string> turn_id{};
   bool operator==(const ToolCompleted&) const = default;
 };
 
@@ -384,6 +492,8 @@ struct SessionSettingsChanged {
   std::optional<std::string> provider{};
   std::optional<std::string> model{};
   std::optional<std::string> thinking_level{};
+  std::optional<std::string> cache_retention{};
+  std::optional<std::string> prompt_cache_scope{};
   std::optional<std::string> steering_mode{};
   std::optional<std::string> follow_up_mode{};
   std::optional<bool> auto_compaction_enabled{};
@@ -399,6 +509,8 @@ struct RunFinished {
   std::string error_code{};
   std::string error_message{};
   pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
+  std::string turn_id{};
+  bool prompt_dropped{false};
   bool operator==(const RunFinished&) const = default;
 };
 
@@ -425,6 +537,8 @@ struct SessionReplaced {
   bool has_deferred_prefix{false};
   std::vector<ReadLabel> labels{};
   std::string forked_editor_text{};
+  std::optional<ContextOccupancy> context_occupancy{};
+  std::optional<TurnTelemetry> turn_telemetry{};
   bool operator==(const SessionReplaced&) const = default;
 };
 
@@ -457,6 +571,9 @@ struct ResourcesReloaded {
   ReadResources resources{};
   // Set when reload updates the initial thinking level on an empty session.
   std::optional<std::string> thinking_level{};
+  // Effective cache policy after reload.
+  std::optional<std::string> cache_retention{};
+  std::optional<std::string> prompt_cache_scope{};
   bool operator==(const ResourcesReloaded&) const = default;
 };
 
@@ -468,6 +585,40 @@ struct McpStateUpdated {
   bool operator==(const McpStateUpdated&) const = default;
 };
 
+// Published whenever latest-call context occupancy or per-`turn_id` billed
+// usage changes (on usage record commit, compaction, branch switch, or
+// model/compaction-threshold change).
+struct TurnTelemetryUpdated {
+  static constexpr std::string_view kKind = "turn_telemetry_updated";
+  std::optional<ContextOccupancy> context_occupancy{};
+  std::optional<TurnTelemetry> turn_telemetry{};
+  bool operator==(const TurnTelemetryUpdated&) const = default;
+};
+
+// Published whenever Execution Policy is hot-switched via SetExecutionPolicy.
+struct ExecutionPolicyChanged {
+  static constexpr std::string_view kKind = "execution_policy_changed";
+  pike::tools::ExecutionPolicy policy{};
+  bool operator==(const ExecutionPolicyChanged&) const = default;
+};
+
+// Published when an Interaction Request enters `pending_interactions` and
+// awaits operator / External Host resolution.
+struct InteractionOpened {
+  static constexpr std::string_view kKind = "interaction_opened";
+  PendingInteraction interaction{};
+  bool operator==(const InteractionOpened&) const = default;
+};
+
+// Published when an open Interaction Request is resolved or cancelled.
+struct InteractionResolved {
+  static constexpr std::string_view kKind = "interaction_resolved";
+  std::string interaction_id{};
+  InteractionCloseReason reason{InteractionCloseReason::kResponded};
+  std::optional<InteractionResolutionPayload> resolution{};
+  bool operator==(const InteractionResolved&) const = default;
+};
+
 struct SessionClosed {
   static constexpr std::string_view kKind = "session_closed";
   bool operator==(const SessionClosed&) const = default;
@@ -475,14 +626,15 @@ struct SessionClosed {
 
 using ReadModelPatchPayload = std::variant<
     PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
-    AssistantReasoningDelta, RecordAppended, ToolStarted, ToolOutputDelta,
-    ToolProgressUpdated, ToolPhaseChanged, ToolCompleted, BackgroundJobStarted,
-    BackgroundJobFinished, UserBashOutputDelta, UserBashFinished,
-    BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
-    RecoveryRetryCountdown, RecoveryRetryStarted, CompactionStarted,
-    CompactionFinished, SessionSettingsChanged, RunFinished, SessionReplaced,
-    SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
-    SessionClosed>;
+    AssistantReasoningDelta, AssistantToolCallDelta, RecordAppended,
+    ToolStarted, ToolOutputDelta, ToolProgressUpdated, ToolPhaseChanged,
+    ToolCompleted, BackgroundJobStarted, BackgroundJobFinished,
+    UserBashOutputDelta, UserBashFinished, BranchSwitched, InterruptRequested,
+    RecoveryRetryScheduled, RecoveryRetryCountdown, RecoveryRetryStarted,
+    CompactionStarted, CompactionFinished, SessionSettingsChanged, RunFinished,
+    SessionReplaced, SessionHistoryHydrated, SessionExported, ResourcesReloaded,
+    McpStateUpdated, TurnTelemetryUpdated, ExecutionPolicyChanged,
+    InteractionOpened, InteractionResolved, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(
@@ -522,6 +674,12 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 // order. Pointers remain valid while `base.records` is not mutated.
 [[nodiscard]] std::vector<const ReadRecord*> ActiveLineageRecords(
     const ReadModelBase& base);
+
+// Returns true when `turn_id` is stamped on at least one record along the
+// active branch (`base.lineage`). Dropped turns (never committed) and turns
+// committed only on inactive/rolled-back branches return false.
+[[nodiscard]] bool ActiveBranchHasTurn(const ReadModelBase& base,
+                                       std::string_view turn_id);
 
 // Returns the active branch's effective model-context entries. With no
 // Compaction Boundary this is the full active lineage. Otherwise it contains
@@ -565,6 +723,27 @@ struct SessionStats {
 [[nodiscard]] SessionStats ComputeSessionStats(
     const ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& active_model = std::nullopt);
+
+// Runtime metadata used to compute dual-scope context occupancy and per-turn
+// billed usage from a ReadModelBase snapshot.
+struct TurnTelemetryOptions {
+  std::optional<pike::ai::ModelInfo> active_model{};
+  std::optional<pike::ai::ProviderProtocol> protocol{};
+  std::optional<pike::ai::CacheRetention> cache_retention{};
+  std::size_t reserve_tokens{16384};
+  bool auto_compaction_enabled{true};
+};
+
+// Computes latest-call context occupancy from the active branch's most recent
+// post-compaction non-error, non-aborted AssistantTurnRecord.
+[[nodiscard]] std::optional<ContextOccupancy> ComputeContextOccupancy(
+    const ReadModelBase& base, const TurnTelemetryOptions& options = {});
+
+// Computes dual-scope telemetry (latest-call context occupancy + summed billed
+// usage totals) for a single `turn_id` across `base.records`.
+[[nodiscard]] TurnTelemetry ComputeTurnTelemetry(
+    const ReadModelBase& base, std::string_view turn_id,
+    const TurnTelemetryOptions& options = {});
 
 // Trimmed text of the last substantive assistant turn on the active branch.
 [[nodiscard]] std::optional<std::string> ExtractLastAssistantText(

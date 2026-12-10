@@ -264,8 +264,10 @@ std::optional<ModelPricing> ParseEntryPricing(pike::json::View obj) {
   for (const auto& ly : kLayouts) {
     const auto iv = pobj.Find(ly.in_k), ov = pobj.Find(ly.out_k);
     if (!iv && !ov) continue;
-    const auto in_d = iv ? ParseJsonDouble(iv) : std::nullopt;
-    const auto out_d = ov ? ParseJsonDouble(ov) : std::nullopt;
+    // ParseJsonDouble already yields nullopt for a missing key; spelling it
+    // without the ternary keeps GCC 14's -Wmaybe-uninitialized quiet.
+    const std::optional<double> in_d = ParseJsonDouble(iv);
+    const std::optional<double> out_d = ParseJsonDouble(ov);
     if ((!in_d && !out_d) || in_d.value_or(0.0) < 0.0 ||
         out_d.value_or(0.0) < 0.0) {
       return std::nullopt;

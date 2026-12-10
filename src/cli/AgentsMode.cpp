@@ -1,6 +1,7 @@
 #include "pike/cli/AgentsMode.hpp"
 
 #include "CliUtils.hpp"
+#include "pike/cli/HostProtocol.hpp"
 #include "pike/agents/AgentPool.hpp"
 #include "pike/cli/PrintMode.hpp"
 #include "pike/session/SessionDirectory.hpp"
@@ -51,7 +52,7 @@ void WriteAgentResult(const pike::agents::AgentResult& result) {
   writer.Field("status", AgentStatusName(result.status));
   writer.Field("turns", result.turns);
   writer.Key("usage");
-  pike::session::WriteTokenUsageJson(writer, result.usage, true);
+  WriteHostTokenUsageJson(writer, result.usage);
   writer.Field("text", result.text);
   if (!result.error.empty()) writer.Field("error", result.error);
   writer.EndObject();

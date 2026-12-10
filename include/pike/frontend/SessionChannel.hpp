@@ -6,9 +6,11 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/McpConfig.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>
@@ -27,7 +29,7 @@ namespace pike::frontend {
 
 // Single in-process frontend seam and RAII composition root shared by all
 // interactive and headless frontends (`pike_tui`, `-p`, `--mode json`,
-// `--mode rpc`).
+// `--mode host`).
 //
 // Owns (or shares via OpenOnLoop) the single-threaded EventLoop, plus the
 // HttpClient, ModelRuntime, OffloadPool, ToolPipeline, SessionMcpAttachment,
@@ -77,13 +79,42 @@ class SessionChannel {
     // Explicit `--thinking <level>` override (takes precedence over
     // `:<thinking>` suffixes on `--model` or `--models`).
     std::optional<pike::ai::ThinkingLevel> thinking_level{};
-    // When true (interactive TUI), Open() returns immediately without blocking
-    // on MCP server initialization and projects MCP readiness/diagnostics into
-    // the active session ReadModel once complete.
+    // Optional session-level prompt-cache retention (`short` | `long` |
+    // `none`). When nullopt, inherits `config.json` or defaults to `short`.
+    std::optional<pike::ai::CacheRetention> cache_retention{};
+    // Optional session-level prompt-cache routing scope (`prefix` | `session`
+    // | `off`). When nullopt, inherits the active provider route / config.json.
+    std::optional<pike::ai::PromptCacheScope> prompt_cache_scope{};
+    // Optional tri-state session codemode selector (`off` | `on` | `only`).
+    // Takes precedence over `tools.codemode_mode` and config.json codemode
+    // settings.
+    std::optional<pike::tools::CodemodePolicy> codemode{};
+    // When true (interactive TUI / External Host attach), Open() returns
+    // immediately without blocking on MCP server initialization and projects
+    // live per-server MCP status (`connecting` | `ready` | `auth_required` |
+    // `error`) into the active session ReadModel; turn 1 awaits MCP readiness
+    // inside a bounded cancellable pre-genesis barrier before freezing Session
+    // Genesis.
     bool async_mcp_startup{false};
+    // Optional explicit MCP mode (`kDiscoverConfig` | `kExplicitOnly` |
+    // `kDisabled`). When nullopt, defaults to `kDiscoverConfig` (or
+    // `kDisabled` / `kExplicitOnly` when `tools.no_mcp` is true).
+    std::optional<pike::session::SessionMcpMode> mcp_mode{};
+    // Strictly memory-only host-injected MCP servers (HTTP with custom headers
+    // and/or stdio with env, exposure, tool_exposure, description). Never
+    // persisted to mcp.json, JSONL v4 Session Store, ReadModel snapshots, or
+    // `<mcp_servers>` prompt summaries.
+    std::vector<pike::tools::McpServerDefinition> explicit_mcp_servers{};
+    // Optional cancellable host-request hook invoked when a non-OAuth
+    // host-injected HTTP MCP server returns HTTP 401 or 403.
+    pike::tools::McpAuthRefreshCallback on_mcp_auth_refresh{};
+    // Session-scoped shell environment overlay (`env_overrides` +
+    // `path_prepend`) applied strictly in memory to this session's Command
+    // Execution (`bash`) child processes.
+    pike::tools::ShellEnv shell_env{};
     // Gates `bash` auto-backgrounding, explicit `background: true`, and
     // `bash_stop` tool exposure. Defaults to false (one-shot `--mode print` /
-    // `--mode json`); interactive TUI and `--mode rpc` enable it.
+    // `--mode json`); interactive TUI and `--mode host` enable it.
     bool background_tasks_enabled{false};
     // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
     // refresh operations and keeps startup/refresh deterministic.
@@ -100,6 +131,22 @@ class SessionChannel {
     // TTL for the on-disk Model Catalog cache (`model-catalog-cache.json`).
     std::chrono::seconds catalog_cache_ttl{
         pike::ai::ModelRuntime::kDefaultCacheTtl};
+    // Layer 1 static host instructions frozen into Session Genesis under
+    // `<host_instructions>`.
+    std::string host_instructions{};
+    // Layer 2 session-static uncached suffix appended after `<cwd>` in
+    // `InferenceRequest::system_suffix` (excluded from Cache Routing Key).
+    std::string host_system_suffix{};
+    // Initial declarative Execution Policy governing Tool Pipeline calls.
+    // Defaults to FullAccess; hot-switchable via Submit(SetExecutionPolicy{}).
+    // Strictly orthogonal to Project Trust
+    // (`resources.project_trust_override`).
+    pike::tools::ExecutionPolicy execution_policy{
+        pike::tools::ExecutionPolicy::FullAccess()};
+    // When true, SessionCoordinator opens pending_interactions for `ask` rules;
+    // when false (non-interactive batch CLI `-p`, `--mode json`), `ask` fails
+    // closed immediately rather than hanging without an operator handler.
+    bool allow_interactions{true};
     // Optional non-owning HttpClient on the same EventLoop (only valid with
     // OpenOnLoop). When provided, reuses its HTTP/2 + TLS connection pool
     // instead of creating a per-session HttpClient. Caller must keep it alive
@@ -138,6 +185,8 @@ class SessionChannel {
   // Live zero-copy ReadModel snapshot from the underlying ReadModelBroker.
   [[nodiscard]] const pike::session::ReadModelBase& Snapshot() const noexcept;
   [[nodiscard]] pike::Result<void> EnsureFullHistoryLoaded();
+  [[nodiscard]] pike::Result<bool> HasTurnOnActiveBranch(
+      std::string_view turn_id);
   [[nodiscard]] std::optional<pike::Error> LastRunError() const;
   [[nodiscard]] pike::Result<void> Submit(
       const pike::session::SessionCommand& command);

@@ -1,5 +1,7 @@
 #include "MockProviderEnvironment.hpp"
 #include "TestDsl.hpp"
+#include "pike/cli/CliApp.hpp"
+#include "pike/cli/PrintMode.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 
@@ -355,13 +357,18 @@ TEST_CASE(
     REQUIRE(TryWriteFile(mcp, MakeGatedMcpJson("demo", gate)));
     auto ch = OpenCh(
         {.session = SessionOpenSpec::InMemory(), .async_mcp_startup = true});
-    CHECK(ch->Snapshot().mcp_servers.empty());
+    REQUIRE(ch->Snapshot().mcp_servers.size() == 1);
+    CHECK(ch->Snapshot().mcp_servers[0].name == "demo");
+    CHECK(ch->Snapshot().mcp_servers[0].state ==
+          tools::McpServerState::kConnecting);
     CHECK(TotalMcpTools(ch->Snapshot()) == 0);
     REQUIRE(SubmitChannelAndWaitPatch<session::McpStateUpdated>(
                 *ch, session::ManageMcp{.action = session::McpAction::kDisable,
                                         .server = "demo"})
                 .has_value());
-    CHECK(ch->Snapshot().mcp_servers.empty());
+    REQUIRE(ch->Snapshot().mcp_servers.size() == 1);
+    CHECK(ch->Snapshot().mcp_servers[0].state ==
+          tools::McpServerState::kConnecting);
     REQUIRE(TryWriteFile(gate, "go\n"));
     REQUIRE(PumpUntil(ch->Loop(), [&] {
       const auto& s = ch->Snapshot().mcp_servers;
@@ -373,7 +380,9 @@ TEST_CASE(
     REQUIRE(TryWriteFile(mcp, MakeFakeProjectMcpJson("hang", "slow-init")));
     auto ch2 = OpenCh(
         {.session = SessionOpenSpec::InMemory(), .async_mcp_startup = true});
-    CHECK(ch2->Snapshot().mcp_servers.empty());
+    REQUIRE(ch2->Snapshot().mcp_servers.size() == 1);
+    CHECK(ch2->Snapshot().mcp_servers[0].state ==
+          tools::McpServerState::kConnecting);
     REQUIRE(TryWriteFile(mcp, MakeFakeProjectMcpJson("fast", "normal")));
     CHECK(SubmitChannelAndWaitPatch<session::ResourcesReloaded>(
               *ch2, session::ReloadResources{})
@@ -754,5 +763,327 @@ TEST_CASE(
       CHECK(reqs2[1].system == req0.system);
       CHECK(reqs2[1].tools == req0.tools);
     }
+  }
+  SUBCASE("SessionChannel forwards three-layer host context and genesis flag") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws", agent = dir.Path() + "/agent";
+    CreateDirectories(ws);
+    CreateDirectories(agent);
+    WriteFileWithParents(
+        agent + "/skills/allowed-skill/SKILL.md",
+        "---\nname: allowed-skill\ndescription: Kept skill\n---\nUse it.\n");
+    WriteFileWithParents(
+        agent + "/skills/blocked-skill/SKILL.md",
+        "---\nname: blocked-skill\ndescription: Filtered skill\n---\nSkip.\n");
+    MockProviderEnvironment env{ws, agent};
+
+    auto ch = OpenCh(
+        {.session = SessionOpenSpec::InMemory(),
+         .resources = {.disabled_skills = {"blocked-skill"}},
+         .tools = {.no_mcp = true},
+         .host_instructions = "CHANNEL_HOST_INSTRUCTIONS",
+         .host_system_suffix = "<runtime_info>channel=ok</runtime_info>"});
+    CHECK_FALSE(ch->Snapshot().has_committed_genesis);
+    REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "hello"}).has_value());
+    CHECK(ch->Snapshot().has_committed_genesis);
+    const auto reqs = ch->Models().Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 1U);
+    CheckContainsAll(
+        reqs[0].system,
+        {"<host_instructions>", "CHANNEL_HOST_INSTRUCTIONS", "allowed-skill"});
+    CheckContainsNone(reqs[0].system, {"blocked-skill", "<runtime_info>", ws});
+    CheckContainsAll(reqs[0].system_suffix,
+                     {"<cwd>", ws, "<runtime_info>channel=ok</runtime_info>"});
+  }
+
+  SUBCASE(
+      "SessionChannel::Options codemode (off|on|only) and cache policy "
+      "plumbing") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws", agent = dir.Path() + "/agent";
+    CreateDirectories(ws);
+    CreateDirectories(agent);
+    MockProviderEnvironment env{ws, agent};
+
+    // 1. config.json enables +codemode in "only" mode and sets
+    //    cache_retention="long" + prompt_cache_scope="session".
+    REQUIRE(TryWriteFile(
+        agent + "/config.json",
+        R"({"default_tools":["+codemode"],"codemode":{"mode":"only"},"cache_retention":"long","prompt_cache_scope":"session"})"));
+
+    // 1a. Omitted SessionChannel::Options inherits config.json cache policy,
+    //     while codemode=kOff explicitly disables codemode.
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-off"),
+                        .tools = {.no_mcp = true},
+                        .codemode = tools::CodemodePolicy::kOff});
+      CHECK(ch->Snapshot().cache_retention == "long");
+      CHECK(ch->Snapshot().prompt_cache_scope == "session");
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "cm-off"}).has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") == nullptr);
+      const auto* rd = find_tool(reqs[0].tools, "read");
+      REQUIRE(rd != nullptr);
+      CheckLacks(rd->description, "Codemode:");
+      CHECK(reqs[0].cache.retention == ai::CacheRetention::kLong);
+      CHECK(reqs[0].cache.routing_key == "sess-cm-off");
+
+      // Hot-switch via SetCachePolicy takes effect on the next inference call.
+      REQUIRE(ch->Submit(session::SetCachePolicy{
+                             .cache_retention = ai::CacheRetention::kNone,
+                             .prompt_cache_scope = ai::PromptCacheScope::kOff})
+                  .has_value());
+      CHECK(ch->Snapshot().cache_retention == "none");
+      CHECK(ch->Snapshot().prompt_cache_scope == "off");
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "cm-off-2"}).has_value());
+      const auto reqs2 = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs2.size() == 2U);
+      CHECK(reqs2[1].cache.retention == ai::CacheRetention::kNone);
+      CHECK(reqs2[1].cache.routing_key.empty());
+    }
+
+    // 2. Empty config.json + explicit codemode=kOn activates codemode with
+    //    direct tools + Codemode hints, and explicit cache_retention/scope.
+    REQUIRE(TryWriteFile(agent + "/config.json", "{}"));
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-on"),
+                        .tools = {.no_mcp = true},
+                        .cache_retention = ai::CacheRetention::kLong,
+                        .prompt_cache_scope = ai::PromptCacheScope::kPrefix,
+                        .codemode = tools::CodemodePolicy::kOn});
+      CHECK(ch->Snapshot().cache_retention == "long");
+      CHECK(ch->Snapshot().prompt_cache_scope == "prefix");
+      REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "cm-on"}).has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
+      const auto* rd = find_tool(reqs[0].tools, "read");
+      REQUIRE(rd != nullptr);
+      CheckHas(rd->description, "Codemode:");
+      CHECK(reqs[0].cache.retention == ai::CacheRetention::kLong);
+      CHECK(reqs[0].cache.routing_key.starts_with("pike-p-"));
+    }
+
+    // 3. Explicit codemode=kOnly activates codemode in kOnly exposure.
+    {
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-only"),
+                        .tools = {.no_mcp = true},
+                        .codemode = tools::CodemodePolicy::kOnly,
+                        .background_tasks_enabled = true});
+      REQUIRE(
+          ch->Submit(session::SubmitPrompt{.prompt = "cm-only"}).has_value());
+      const auto reqs = ch->Models().Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "read") == nullptr);
+      CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
+    }
+  }
+}
+
+TEST_CASE("SessionChannel: turn_id, ResumeRun, prompt_dropped, and lookup") {
+  TempDir dir;
+  MockProviderEnvironment env{dir.Path(), dir.Path() + "/agent"};
+  auto ch = OpenCh(
+      {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+
+  // Pre-commit abort on PromptAdmitted reports prompt_dropped and misses
+  // active-branch lookup.
+  std::optional<session::RunFinished> fin;
+  auto rf_sub = ch->Subscribe([&](const session::ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<session::ReadModelPatch>(&ev)) {
+      if (const auto* r = std::get_if<session::RunFinished>(&p->payload)) {
+        fin = *r;
+      }
+    }
+  });
+  bool interrupted = false;
+  auto adm_sub = ch->Subscribe([&](const session::ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<session::ReadModelPatch>(&ev)) {
+      if (!interrupted &&
+          std::holds_alternative<session::PromptAdmitted>(p->payload)) {
+        interrupted = true;
+        CHECK(ch->Submit(session::InterruptRun{.clear_user_queue = true})
+                  .has_value());
+      }
+    }
+  });
+  REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "dropped"}).has_value());
+  adm_sub.Reset();
+  REQUIRE(fin.has_value());
+  CHECK(fin->outcome == session::RunOutcome::kAborted);
+  CHECK(fin->prompt_dropped);
+  const auto dropped_kept = ch->HasTurnOnActiveBranch(fin->turn_id);
+  REQUIRE(dropped_kept.has_value());
+  CHECK_FALSE(*dropped_kept);
+
+  // Normal prompt commits with authoritative turn_id, then ResumeRun assigns a
+  // fresh turn_id without appending an empty UserPromptRecord.
+  fin.reset();
+  REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "hello",
+                                           .reject_if_busy = true})
+              .has_value());
+  REQUIRE(fin.has_value());
+  CHECK(fin->outcome == session::RunOutcome::kCompleted);
+  CHECK_FALSE(fin->prompt_dropped);
+  const std::string t1 = fin->turn_id;
+  REQUIRE_FALSE(t1.empty());
+  const auto kept1 = ch->HasTurnOnActiveBranch(t1);
+  REQUIRE(kept1.has_value());
+  CHECK(*kept1);
+
+  fin.reset();
+  REQUIRE(ch->Submit(session::ResumeRun{}).has_value());
+  REQUIRE(fin.has_value());
+  CHECK(fin->outcome == session::RunOutcome::kCompleted);
+  CHECK_FALSE(fin->prompt_dropped);
+  CHECK(fin->turn_id != t1);
+  const auto kept2 = ch->HasTurnOnActiveBranch(fin->turn_id);
+  REQUIRE(kept2.has_value());
+  CHECK(*kept2);
+  CHECK(GenesisIds(ch->Snapshot()).size() == 1U);
+  rf_sub.Reset();
+}
+
+TEST_CASE(
+    "SessionChannel: ExecutionPolicy separation from Project Trust and batch "
+    "CLI defaults") {
+  SUBCASE("FullAccess ExecutionPolicy never grants Project Trust") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws";
+    const std::string agent = dir.Path() + "/agent";
+    std::error_code ec;
+    std::filesystem::create_directories(ws + "/.pike", ec);
+    std::filesystem::create_directories(agent, ec);
+    REQUIRE(TryWriteFile(ws + "/.pike/SYSTEM.md", "UNTRUSTED_PROJECT_PROMPT"));
+    MockProviderEnvironment env{ws, agent};
+    // Configure default_project_trust = never so undecided workspace is
+    // untrusted.
+    REQUIRE(TryWriteFile(agent + "/config.json",
+                         R"({"default_project_trust":"never"})"));
+
+    auto ch = OpenCh({
+        .session = SessionOpenSpec::InMemory("sess-trust-sep"),
+        .tools = {.no_mcp = true},
+        .execution_policy = tools::ExecutionPolicy::FullAccess(),
+    });
+    CHECK(ch->Snapshot().execution_policy ==
+          tools::ExecutionPolicy::FullAccess());
+    CHECK_FALSE(ch->Snapshot().resources.project_trusted);
+    CHECK(ch->Snapshot().resources.has_trust_requiring_resources);
+
+    REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "hello"}).has_value());
+    const auto reqs = ch->Models().Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 1U);
+    CheckLacks(reqs[0].system, "UNTRUSTED_PROJECT_PROMPT");
+  }
+
+  SUBCASE(
+      "batch CLI (-p, --mode json) defaults to FullAccess and fails closed on "
+      "ask") {
+    const std::array<std::string_view, 3> print_argv{"pike", "-p", "hello"};
+    auto print_plan = cli::ParsePikeCli(print_argv);
+    REQUIRE(print_plan.has_value());
+    CHECK(print_plan->runtime.execution_policy ==
+          tools::ExecutionPolicy::FullAccess());
+    CHECK_FALSE(print_plan->runtime.allow_interactions);
+
+    const std::array<std::string_view, 4> json_argv{"pike", "--mode", "json",
+                                                    "hello"};
+    auto json_plan = cli::ParsePikeCli(json_argv);
+    REQUIRE(json_plan.has_value());
+    CHECK(json_plan->runtime.execution_policy ==
+          tools::ExecutionPolicy::FullAccess());
+    CHECK_FALSE(json_plan->runtime.allow_interactions);
+
+    // Explicitly configuring an `ask` policy on RunPrintMode fails closed
+    // without hanging even when the model requests a `write` tool call.
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws";
+    const std::string agent = dir.Path() + "/agent";
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::error_code ec;
+    std::filesystem::create_directories(ws, ec);
+    std::filesystem::create_directories(agent, ec);
+    std::filesystem::create_directories(sse_dir, ec);
+    REQUIRE(TryWriteFile(
+        sse_dir + "/turn-0.sse",
+        "event: message_start\n"
+        "data: "
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":"
+        "\"message\",\"role\":\"assistant\",\"model\":\"mock-model\",\"usage\":"
+        "{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"
+        "event: content_block_start\n"
+        "data: "
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{"
+        "\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"write\",\"input\":{}}}"
+        "\n\n"
+        "event: content_block_delta\n"
+        "data: "
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":"
+        "\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"blocked."
+        "txt\\\",\\\"content\\\":\\\"nope\\\"}\"}}\n\n"
+        "event: content_block_stop\n"
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        "event: message_delta\n"
+        "data: "
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},"
+        "\"usage\":{\"output_tokens\":5}}\n\n"
+        "event: message_stop\n"
+        "data: {\"type\":\"message_stop\"}\n\n"));
+    REQUIRE(TryWriteFile(
+        sse_dir + "/turn-1.sse",
+        "event: message_start\n"
+        "data: "
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":"
+        "\"message\",\"role\":\"assistant\",\"model\":\"mock-model\",\"usage\":"
+        "{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"
+        "event: content_block_start\n"
+        "data: "
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{"
+        "\"type\":\"text\",\"text\":\"\"}}\n\n"
+        "event: content_block_delta\n"
+        "data: "
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":"
+        "\"text_delta\",\"text\":\"write was denied\"}}\n\n"
+        "event: content_block_stop\n"
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        "event: message_delta\n"
+        "data: "
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},"
+        "\"usage\":{\"output_tokens\":5}}\n\n"
+        "event: message_stop\n"
+        "data: {\"type\":\"message_stop\"}\n\n"));
+
+    MockProviderEnvironment env{
+        ws, agent, {.sse = std::nullopt, .sse_directory = sse_dir}};
+
+    cli::PrintOptions popts{};
+    popts.output_mode = cli::PrintOutputMode::kText;
+    popts.prompts = {"try write"};
+    popts.runtime.session = SessionOpenSpec::InMemory("print-ask-fail-closed");
+    popts.runtime.session.cwd = ws;
+    popts.runtime.tools.no_mcp = true;
+    popts.runtime.execution_policy = tools::ExecutionPolicy::ApprovalRequired();
+    // Even if a caller leaves allow_interactions = true, RunPrintMode forces
+    // fail-closed non-interactive behavior.
+    popts.runtime.allow_interactions = true;
+
+    CHECK(cli::RunPrintMode(popts) == 0);
+    CHECK_FALSE(std::filesystem::exists(ws + "/blocked.txt", ec));
+  }
+
+  SUBCASE(
+      "DecodeExecutionPolicySpec rejects unknown preset with "
+      "kInvalidArgument") {
+    frontend::ExecutionPolicySpec bad{};
+    bad.preset = "not_a_real_preset";
+    const auto res = frontend::DecodeExecutionPolicySpec(bad);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ErrorCode::kInvalidArgument);
   }
 }

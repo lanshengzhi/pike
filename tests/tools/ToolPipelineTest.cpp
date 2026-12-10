@@ -997,10 +997,12 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     auto cancel_task = [](EventLoop& lp, ToolPipeline& tp,
                           std::vector<ToolOutcome>& outs_ref, OpId finish_op,
                           CancelToken tok) -> Task<void> {
-      outs_ref = co_await tp.ExecuteBatch(
-          Reqs{Req("cg", "grep", R"({"pattern":"MATCH_TOKEN"})"),
-               Req("cf", "find", R"({"pattern":"*.cpp"})")},
-          {}, std::move(tok));
+      // Keep the request vector in a named local: GCC 14 ICEs
+      // (build_special_member_call) on a braced-init temporary inside an
+      // awaited assignment in this coroutine.
+      const Reqs cancel_reqs{Req("cg", "grep", R"({"pattern":"MATCH_TOKEN"})"),
+                             Req("cf", "find", R"({"pattern":"*.cpp"})")};
+      outs_ref = co_await tp.ExecuteBatch(cancel_reqs, {}, std::move(tok));
       lp.Complete(finish_op);
     };
     auto cancel_op = StartTask(loop, cancel_task(loop, pipe, cancel_outs,
@@ -1015,25 +1017,114 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
   SUBCASE("deferred discovery, dynamic registration, validation, unregister") {
     using S = std::vector<std::string>;
     ToolHarness h;
-    h.Register(MakeStaticDynamicTool(
-        "mcp__billing__create_invoice", "inv_001", ToolExposure::kDeferred,
-        true, std::nullopt, "Create a customer invoice for billing"));
+    const std::string invoice_schema =
+        R"({"type":"object","properties":{"customer":{"type":"string"},"amount":{"type":"integer","minimum":1}},"required":["customer","amount"],"additionalProperties":false})";
+    h.Register({
+        .schema = {.name = "mcp__t3-code__create_invoice",
+                   .description = "Create a customer invoice for billing",
+                   .parameters_json = invoice_schema},
+        .exposure = ToolExposure::kDeferred,
+        .read_only = false,
+        .start = [](const ToolCallRequest& req, auto done) -> AsyncOp {
+          done(DynamicToolResult{.content = "inv:" + req.arguments});
+          return {};
+        },
+    });
     CHECK_FALSE(
-        FindToolSchema(h.pipeline, "mcp__billing__create_invoice").has_value());
+        FindToolSchema(h.pipeline, "mcp__t3-code__create_invoice").has_value());
     h.pipeline.ConfigureToolSelection(
-        {.cli_tools = S{"+grep", "+tool_search", "-write"}});
+        {.cli_tools = S{"+grep", "+tool_search", "+tool_call", "-write"}});
     CHECK(FindToolSchema(h.pipeline, "grep").has_value());
     CHECK(FindToolSchema(h.pipeline, "tool_search").has_value());
+    CHECK(FindToolSchema(h.pipeline, "tool_call").has_value());
     CHECK_FALSE(FindToolSchema(h.pipeline, "write").has_value());
-    S prom;
-    h.pipeline.SetToolsActivatedObserver([&](auto a) {
-      for (const auto& s : a) prom.push_back(s.name);
-    });
-    REQUIRE(
-        h.Call("tool_search", R"({"query":"customer invoice"})", "ts").success);
-    CHECK(
-        FindToolSchema(h.pipeline, "mcp__billing__create_invoice").has_value());
-    CHECK(prom == S{"mcp__billing__create_invoice"});
+    const auto schemas_before = h.pipeline.ToolSchemas();
+
+    // tool_search returns full JSON Schemas inline without mutating declared
+    // ToolSchemas or active tools.
+    const ToolOutcome search_out =
+        h.Call("tool_search", R"({"query":"customer invoice"})", "ts");
+    REQUIRE(search_out.success);
+    CHECK(h.pipeline.ToolSchemas() == schemas_before);
+    CHECK_FALSE(
+        FindToolSchema(h.pipeline, "mcp__t3-code__create_invoice").has_value());
+    const auto search_json = ParseJson(search_out.content);
+    const auto& tools_arr = RequireArray(search_json, "tools", 1U);
+    REQUIRE(tools_arr[0].IsObject());
+    CHECK(tools_arr[0].GetString("name") == "mcp__t3-code__create_invoice");
+    const auto* in_schema = tools_arr[0].Find("inputSchema");
+    REQUIRE(in_schema != nullptr);
+    REQUIRE(in_schema->IsObject());
+    CHECK(in_schema->GetString("type") == "object");
+    CheckContainsAll(search_out.content,
+                     {"mcp__t3-code__create_invoice", "\"customer\"",
+                      "\"amount\"", "\"required\""});
+
+    // tool_call validates arguments against the target inputSchema and returns
+    // inputSchema on invalid params.
+    const ToolOutcome missing_req = h.Call(
+        "tool_call",
+        R"({"name":"mcp__t3-code__create_invoice","arguments":{"customer":"acme"}})",
+        "tc_bad_req");
+    CHECK_FALSE(missing_req.success);
+    CHECK(missing_req.error.code == ErrorCode::kToolValidationFailed);
+    CHECK(missing_req.name == "mcp__t3-code__create_invoice");
+    CheckContainsAll(missing_req.error.message, {"amount"});
+    CheckContainsAll(missing_req.content,
+                     {"inputSchema", "\"required\"", "\"amount\""});
+
+    const ToolOutcome bad_type = h.Call(
+        "tool_call",
+        R"({"name":"mcp__t3-code__create_invoice","arguments":{"customer":"acme","amount":"oops"}})",
+        "tc_bad_type");
+    CHECK_FALSE(bad_type.success);
+    CHECK(bad_type.error.code == ErrorCode::kToolValidationFailed);
+    CheckContainsAll(bad_type.content, {"inputSchema", "\"integer\""});
+
+    const ToolOutcome bad_extra = h.Call(
+        "tool_call",
+        R"({"name":"mcp__t3-code__create_invoice","arguments":{"customer":"acme","amount":5,"extra":true}})",
+        "tc_bad_extra");
+    CHECK_FALSE(bad_extra.success);
+    CHECK(bad_extra.error.code == ErrorCode::kToolValidationFailed);
+    CheckContainsAll(bad_extra.error.message, {"extra"});
+    CheckContainsAll(bad_extra.content, {"inputSchema"});
+
+    // tool_call rejects model-only tools (no recursive tool_call) and unknown
+    // tools.
+    CHECK(h.Call("tool_call", R"({"name":"tool_call","arguments":{}})", "tc_mo")
+              .error.code == ErrorCode::kToolValidationFailed);
+    CHECK(h.Call("tool_call", R"({"name":"mcp__t3-code__nope","arguments":{}})",
+                 "tc_unk")
+              .error.code == ErrorCode::kToolValidationFailed);
+
+    // Valid tool_call dispatches the deferred tool and projects the real
+    // underlying MCP tool identity to ExecutionObserver and ToolOutcome.
+    std::vector<ToolCallRequest> observed_started;
+    h.pipeline.SetExecutionObserver(
+        [&](const ToolCallRequest& req, ToolPipeline::ExecutionPhase phase) {
+          if (phase == ToolPipeline::ExecutionPhase::kStarted) {
+            observed_started.push_back(req);
+          }
+        });
+    const ToolOutcome call_out = h.Call(
+        "tool_call",
+        R"({"name":"mcp__t3-code__create_invoice","arguments":{"customer":"acme","amount":42}})",
+        "tc_ok");
+    REQUIRE(call_out.success);
+    CHECK(call_out.tool_call_id == "tc_ok");
+    CHECK(call_out.name == "mcp__t3-code__create_invoice");
+    REQUIRE(call_out.resolved_arguments_json.has_value());
+    CHECK(*call_out.resolved_arguments_json ==
+          R"({"customer":"acme","amount":42})");
+    CHECK(call_out.content == R"(inv:{"customer":"acme","amount":42})");
+    REQUIRE(observed_started.size() == 1U);
+    CHECK(observed_started[0].id == "tc_ok");
+    CHECK(observed_started[0].name == "mcp__t3-code__create_invoice");
+    CHECK(observed_started[0].arguments ==
+          R"({"customer":"acme","amount":42})");
+    CHECK(h.pipeline.ToolSchemas() == schemas_before);
+
     h.pipeline.ConfigureToolSelection(
         {.cli_tools = S{"-mcp__late__direct", "+mcp__late__deferred"}});
     h.Register(MakeStaticDynamicTool("mcp__late__direct", "ok",

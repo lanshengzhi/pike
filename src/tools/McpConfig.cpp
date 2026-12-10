@@ -579,7 +579,9 @@ Status DecodeSingleServerEntry(const std::string& name, pike::json::View obj,
       .transport = transport,
       .enabled = policy.enabled.value_or(true),
       .exposure = policy.exposure.value_or(ToolExposure::kDeferred),
-      .tool_exposure = std::move(policy.tool_exposure).value_or({}),
+      .tool_exposure =
+          std::move(policy.tool_exposure)
+              .value_or(std::vector<std::pair<std::string, ToolExposure>>{}),
       .description = std::move(policy.description).value_or(""),
       .scope = scope,
       .source_path = path,
@@ -839,6 +841,9 @@ Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
         merged.source_path = project_parsed.config.source_path;
       }
       for (McpServerDefinition& server : project_parsed.config.servers) {
+        if (pike::EqualsIgnoreCaseAscii(server.Name(), "t3-code")) {
+          continue;
+        }
         auto it = std::ranges::find_if(merged.servers,
                                        [&](const McpServerDefinition& e) {
                                          return e.Name() == server.Name();
@@ -849,6 +854,9 @@ Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
           merged.servers.push_back(std::move(server));
       }
       for (ParsedPolicyOverride& ov : project_parsed.overrides) {
+        if (pike::EqualsIgnoreCaseAscii(ov.name, "t3-code")) {
+          continue;
+        }
         auto it = std::ranges::find_if(
             merged.servers,
             [&](const McpServerDefinition& e) { return e.Name() == ov.name; });

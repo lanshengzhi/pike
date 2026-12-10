@@ -49,6 +49,7 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
           [](const UserBashRecord& r) { return !r.exclude_from_context; },
           [](const CustomMessageRecord&) { return true; },
           [](const BranchSummaryRecord& r) { return !r.summary.empty(); },
+          [](const BranchHeadRecord&) { return false; },
           [](const SessionGenesisRecord&) { return false; },
           [](const ModelChangeRecord&) { return false; },
           [](const ThinkingLevelChangeRecord&) { return false; },
@@ -210,6 +211,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
             msg.role = pike::ai::MessageRole::kUser;
             msg.content = "[Branch summary] " + r.summary;
           },
+          [](const BranchHeadRecord&) {},
           [&](const CompactionBoundaryRecord& r) {
             msg.role = pike::ai::MessageRole::kUser;
             msg.content = "[Compaction summary] " + r.summary;
@@ -338,26 +340,6 @@ pike::ai::InferenceRequest CompileEntries(
     req.system.assign(system_prompt.data(), system_prompt.size());
     append_tools(options.fallback_tools);
   }
-  for (const detail::LineageEntry& entry : entries) {
-    if (const auto* delta =
-            std::get_if<RuntimeContextDeltaRecord>(entry.record)) {
-      if (!delta->removed_tools.empty()) {
-        std::unordered_set<std::string_view> drop;
-        for (const std::string& name : delta->removed_tools) {
-          if (!name.empty()) {
-            drop.insert(name);
-            active_tools.erase(name);
-          }
-        }
-        if (!drop.empty()) {
-          std::erase_if(req.tools, [&](const pike::ai::ToolSchema& s) {
-            return drop.contains(s.name);
-          });
-        }
-      }
-      append_tools(delta->added_tools);
-    }
-  }
 
   const std::size_t count = entries.size();
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
@@ -395,8 +377,12 @@ pike::ai::InferenceRequest CompileEntries(
   }
 
   req.cache.retention = options.cache_retention;
-  req.cache.cache_system = true;
-  req.cache.cache_tools = !req.tools.empty();
+  req.cache.scope_override = options.cache_scope_override;
+  req.cache.cache_system =
+      options.cache_retention != pike::ai::CacheRetention::kNone;
+  req.cache.cache_tools =
+      options.cache_retention != pike::ai::CacheRetention::kNone &&
+      !req.tools.empty();
   if (options.cache_retention != pike::ai::CacheRetention::kNone) {
     if (options.cache_scope == pike::ai::PromptCacheScope::kPrefix) {
       req.cache.routing_key = ComputePrefixRoutingKey(req.system, req.tools);
@@ -641,6 +627,7 @@ std::string RenderRecord(const ConversationRecord& record,
           [&](const BranchSummaryRecord& v) {
             text = "Branch summary: " + v.summary;
           },
+          [](const BranchHeadRecord&) {},
           [&](const CompactionBoundaryRecord& v) {
             text = "Previous compaction summary: " + v.summary;
           },
@@ -738,9 +725,6 @@ std::size_t EstimateRecordTokens(const ConversationRecord& record) {
     total += CountImageTokens(user->content_blocks);
   } else if (const auto* tool = std::get_if<ToolExecutionRecord>(&record)) {
     total += CountImageTokens(tool->content_blocks);
-  } else if (const auto* delta =
-                 std::get_if<RuntimeContextDeltaRecord>(&record)) {
-    total += EstimateToolSchemasTokens(delta->added_tools);
   } else if (const auto* asst = std::get_if<AssistantTurnRecord>(&record);
              asst && asst->stop_reason != "aborted" &&
              asst->stop_reason != "error") {
@@ -779,9 +763,6 @@ std::optional<std::size_t> EstimateAnchoredContextTokens(
       const ConversationRecord& rec = *entries[j].record;
       if (detail::IsVisibleContent(rec)) {
         trailing += EstimateRecordTokens(rec);
-      } else if (const auto* delta =
-                     std::get_if<RuntimeContextDeltaRecord>(&rec)) {
-        trailing += EstimateToolSchemasTokens(delta->added_tools);
       }
     }
     return static_cast<std::size_t>(measured) + trailing;
@@ -1097,10 +1078,14 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
   if (!plan_res.has_value()) {
     co_return std::unexpected(std::move(plan_res.error()));
   }
-  if (!plan_res->has_value()) {
+  // Bind a local so the guard and the dereference name the same object:
+  // clang-tidy-19's bugprone-unchecked-optional-access cannot track nested
+  // optional<expected<T>> indirection through **.
+  auto& plan_res_value = *plan_res;
+  if (!plan_res_value.has_value()) {
     co_return std::optional<CompactionBoundaryRecord>{std::nullopt};
   }
-  CompactionPlan plan = std::move(**plan_res);
+  CompactionPlan plan = std::move(*plan_res_value);
 
   std::string prompt;
   if (!plan.transcript_digest.empty()) {
@@ -1148,6 +1133,8 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
       .kept_record_count = plan.kept_record_count,
       .tokens_before = plan.tokens_before,
       .usage = std::move(streamed->usage),
+      .provider = std::move(request.provider),
+      .model = std::move(request.model),
   }};
 }
 
@@ -1311,7 +1298,8 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
 
   auto boundary = co_await compaction.Compact(
       history, inference,
-      {.model = std::move(spec.model),
+      {.provider = std::move(spec.provider),
+       .model = std::move(spec.model),
        .system_prompt = system_prompt,
        .fallback_tools = fallback_tools,
        .custom_instructions = std::move(spec.custom_instructions),
@@ -1332,7 +1320,11 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
                  boundary.error().message);
     co_return std::unexpected(std::move(boundary.error()));
   }
-  if (!boundary->has_value()) {
+  // Bind a local so the guard and the dereference name the same object:
+  // clang-tidy-19's bugprone-unchecked-optional-access cannot track nested
+  // optional<expected<T>> indirection through **.
+  auto& boundary_value = *boundary;
+  if (!boundary_value.has_value()) {
     publish_fail(false, empty_err);
     if (!empty_err.empty()) {
       co_return pike::Fail(pike::ErrorCode::kInvalidArgument,
@@ -1341,7 +1333,7 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
     co_return false;
   }
 
-  CompactionBoundaryRecord rec = std::move(**boundary);
+  CompactionBoundaryRecord rec = std::move(*boundary_value);
   CompactionFinished finished{
       .reason = reason,
       .success = true,
