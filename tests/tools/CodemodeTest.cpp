@@ -905,9 +905,12 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     ToolHarness h{
         {.bash = {.termination_grace = 150ms, .interrupt_settle_wait = 300ms}}};
     const std::string tpf = h.Path("timeout_child.pid");
+    // Generous tool timeout: `sleep 30` still outlasts it, but slow process
+    // spawn (sanitizer legs, loaded CI runners) must not win the race against
+    // the child writing its pid file.
     CheckStop(h.Code("await tools.bash({command:\"echo $$ > '" + tpf +
                          "'; exec sleep 30\"});",
-                     "cm_to", std::uint64_t{250}),
+                     "cm_to", std::uint64_t{2500}),
               ErrorCode::kTimeout, "timed_out");
     const auto tpid = ReadPidFile(tpf);
     REQUIRE(tpid.has_value());

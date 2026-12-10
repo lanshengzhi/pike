@@ -872,6 +872,19 @@ void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
   broker.Publish(std::move(payload));
 }
 
+void SessionCoordinator::Impl::PublishMcpState(McpStateUpdated patch) {
+  // Suppress no-op repeats: MCP startup completion and late state-change
+  // notifications can publish identical snapshots and race with concurrent
+  // commands (order depends on timing under optimization), which made golden
+  // transcripts and downstream projections nondeterministic.
+  if (last_mcp_state_published_.has_value() &&
+      *last_mcp_state_published_ == patch) {
+    return;
+  }
+  last_mcp_state_published_ = patch;
+  Publish(std::move(patch));
+}
+
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   const auto info = models.Catalog().ResolveModel(config.model);
   return {
@@ -1387,7 +1400,7 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
           return;
         }
         if (self->config.mcp_runtime != nullptr) {
-          self->Publish(McpStateUpdated{
+          self->PublishMcpState(McpStateUpdated{
               .servers = self->config.mcp_runtime->SnapshotServers()});
         }
         if (Impl* live = weak.Get()) {
@@ -2908,8 +2921,8 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
   };
   if (command.action == McpAction::kSync) {
     RebuildSystemPromptSections();
-    Publish(McpStateUpdated{.servers = snap_servers(),
-                            .status_message = command.status_message});
+    PublishMcpState(McpStateUpdated{.servers = snap_servers(),
+                                    .status_message = command.status_message});
     return Ok();
   }
   if (command.action == McpAction::kStatus) {
@@ -2923,8 +2936,8 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
       msg = "MCP: " + std::to_string(connected) + "/" +
             std::to_string(servers.size()) + " connected";
     }
-    Publish(McpStateUpdated{.servers = std::move(servers),
-                            .status_message = std::move(msg)});
+    PublishMcpState(McpStateUpdated{.servers = std::move(servers),
+                                    .status_message = std::move(msg)});
     return Ok();
   }
   if (config.mcp_runtime == nullptr) {
@@ -2941,7 +2954,7 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
         }
         self->active_mcp.Clear(gen);
         self->RebuildSystemPromptSections();
-        self->Publish(McpStateUpdated{
+        self->PublishMcpState(McpStateUpdated{
             .servers = self->config.mcp_runtime
                            ? self->config.mcp_runtime->SnapshotServers()
                            : std::vector<pike::tools::McpServerSnapshot>{},
@@ -2996,8 +3009,9 @@ void SessionCoordinator::Impl::StartNextReconcile() {
         std::string status_msg =
             res ? coord_detail::FormatMcpStartupStatus(servers)
                 : pike::FormatError(res.error());
-        self->Publish(McpStateUpdated{.servers = std::move(servers),
-                                      .status_message = std::move(status_msg)});
+        self->PublishMcpState(
+            McpStateUpdated{.servers = std::move(servers),
+                            .status_message = std::move(status_msg)});
         self = weak.Get();
         if (!self) {
           return;

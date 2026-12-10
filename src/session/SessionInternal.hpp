@@ -578,6 +578,7 @@ struct SessionCoordinator::Impl {
     return broker.State().interrupt_requested;
   }
   void Publish(ReadModelPatchPayload payload);
+  void PublishMcpState(McpStateUpdated patch);
   [[nodiscard]] Result<std::string> CommitRecord(
       const ConversationRecord& record, std::string_view turn_id = {});
   [[nodiscard]] Result<std::vector<std::string>> CommitRecords(
@@ -712,6 +713,7 @@ struct SessionCoordinator::Impl {
   ReadModelBroker broker;
   std::shared_ptr<PromptRun> active_run{};
   std::optional<pike::Error> last_run_error{};
+  std::optional<McpStateUpdated> last_mcp_state_published_{};
   pike::ActiveTaskSlot active_user_bash{};
   pike::ActiveTaskSlot active_compact{};
   pike::ActiveTaskSlot active_branch_summary{};
