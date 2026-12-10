@@ -48,8 +48,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache lld libcurl4-openssl-dev clang-23
+          # pip never published a clang-tidy 23.1.5 wheel; 23.1.6 is the
+          # closest available and is verified to produce identical findings
+          # on this tree (local Arch runs 23.1.5).
           python3 -m venv /tmp/clang-tools
-          /tmp/clang-tools/bin/pip install -q clang-tidy==23.1.5
+          /tmp/clang-tools/bin/pip install -q clang-tidy==23.1.6
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
         with:
