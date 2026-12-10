@@ -660,6 +660,8 @@ struct SessionCoordinator::Impl {
   Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel();
   Result<void> EnsureFullHistoryLoaded();
   Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
+  Result<SessionCoordinator::InjectHistoryResult> SubmitInjectHistory(
+      const pike::session::InjectHistory& command);
   Result<void> Submit(const SessionCommand& command);
   [[nodiscard]] bool HasActiveWork() const noexcept;
   ReadModelSubscription Subscribe(

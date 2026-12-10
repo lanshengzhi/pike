@@ -1831,4 +1831,104 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     }
     CHECK(found_new_genesis);
   }
+
+  SUBCASE(
+      "ContextHandoffRecord JSONL v4 round-trip and lazy pre-compaction "
+      "classification") {
+    CreateDirectories(sdir.path());
+    const std::string path = sdir.path() + "/context-handoff-lazy.jsonl";
+    std::string body =
+        EncodeSessionHeaderJson("sess-handoff", "2026-01-01T00:00:00.000Z",
+                                ws.Path()) +
+        "\n";
+    std::string prev;
+    auto push = [&](const std::string& id, const ConversationRecord& rec,
+                    std::string_view tid = {}) {
+      body += EncodeSessionEntryJson(id, prev, "2026-01-01T00:00:01.000Z", rec,
+                                     tid);
+      body.push_back('\n');
+      prev = id;
+    };
+
+    const ContextHandoffRecord pre_handoff{
+        .handoff_id = std::string{"handoff-pre-1"},
+        .context = "Imported from prior thread A.",
+        .messages =
+            {
+                {.role = "user", .text = "Prior question"},
+                {.role = "assistant", .text = "Prior answer"},
+            },
+        .timestamp_ms = 5,
+    };
+    const std::string encoded_pre = EncodeSessionEntryJson(
+        "h_pre", "", "2026-01-01T00:00:01.000Z", pre_handoff);
+    CHECK(encoded_pre.find("\"type\":\"context_handoff\"") !=
+          std::string::npos);
+    CHECK(encoded_pre.find("\"handoff_id\":\"handoff-pre-1\"") !=
+          std::string::npos);
+    CHECK(encoded_pre.find("\"context\":\"Imported from prior thread A.\"") !=
+          std::string::npos);
+    CHECK(encoded_pre.find("\"role\":\"user\"") != std::string::npos);
+    CHECK(encoded_pre.find("\"role\":\"assistant\"") != std::string::npos);
+
+    push("h_pre", pre_handoff);
+    push("g0",
+         SessionGenesisRecord{.frozen_system_prompt = "sys", .timestamp_ms = 6},
+         "turn-0");
+    const std::string payload(16384U, 'z');
+    std::string first_kept;
+    for (int i = 0; i < 72; ++i) {
+      const std::string uid = "u" + std::to_string(i);
+      const std::string aid = "a" + std::to_string(i);
+      const std::string rid = "t" + std::to_string(i);
+      if (i == 70) first_kept = uid;
+      push(uid, UserPromptRecord{.text = "p" + std::to_string(i),
+                                 .timestamp_ms = 10 + i});
+      push(aid, AssistantTurnRecord{.text = "r" + std::to_string(i),
+                                    .stop_reason = "stop",
+                                    .timestamp_ms = 11 + i});
+      push(rid, ToolExecutionRecord{.tool_call_id = "c" + std::to_string(i),
+                                    .tool_name = "read",
+                                    .content = payload,
+                                    .timestamp_ms = 12 + i});
+    }
+    push("cmp1", CompactionBoundaryRecord{.summary = "summary-handoff",
+                                          .compacted_record_count = 211,
+                                          .first_kept_record_id = first_kept,
+                                          .kept_record_count = 6,
+                                          .tokens_before = 80000});
+    const ContextHandoffRecord post_handoff{
+        .handoff_id = std::nullopt,
+        .context = "Post-compaction handoff.",
+        .messages = {{.role = "user", .text = "Follow-up imported context"}},
+        .timestamp_ms = 900,
+    };
+    push("h_post", post_handoff);
+    WriteFile(path, body);
+
+    auto rt = ModelRuntime::CreateMock({});
+    auto loaded = OpenDurableSession(loop, rt, pipe,
+                                     SessionOpenSpec::Open(path, sdir.path()),
+                                     {.model = "mock-model"});
+    const auto lazy_snap = loaded->Snapshot();
+    CHECK(lazy_snap.has_deferred_prefix);
+    CHECK(lazy_snap.unsupported_record_count == 0U);
+    const auto* post_rec = FindRecord<ContextHandoffRecord>(
+        lazy_snap, [](const ContextHandoffRecord& r) {
+          return !r.handoff_id.has_value();
+        });
+    REQUIRE(post_rec != nullptr);
+    CHECK(std::get<ContextHandoffRecord>(*post_rec->record) == post_handoff);
+
+    REQUIRE(loaded->EnsureFullHistoryLoaded().has_value());
+    const auto full_snap = loaded->Snapshot();
+    CHECK_FALSE(full_snap.has_deferred_prefix);
+    CHECK(full_snap.unsupported_record_count == 0U);
+    const auto* pre_rec = FindRecord<ContextHandoffRecord>(
+        full_snap, [](const ContextHandoffRecord& r) {
+          return r.handoff_id == std::optional<std::string>{"handoff-pre-1"};
+        });
+    REQUIRE(pre_rec != nullptr);
+    CHECK(std::get<ContextHandoffRecord>(*pre_rec->record) == pre_handoff);
+  }
 }

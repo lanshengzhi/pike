@@ -58,6 +58,9 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
           [](const LabelRecord&) { return false; },
           [](const SessionInfoRecord&) { return false; },
           [](const CodemodeStoreRecord&) { return false; },
+          [](const ContextHandoffRecord& r) {
+            return !r.context.empty() || !r.messages.empty();
+          },
       },
       record);
 }
@@ -223,9 +226,51 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
           [](const LabelRecord&) {},
           [](const SessionInfoRecord&) {},
           [](const CodemodeStoreRecord&) {},
+          [](const ContextHandoffRecord&) {},
       },
       record);
   return msg;
+}
+
+std::vector<pike::ai::ModelMessage> CompileContextHandoff(
+    const ContextHandoffRecord& rec) {
+  std::vector<pike::ai::ModelMessage> out;
+  if (rec.messages.empty()) {
+    if (!rec.context.empty()) {
+      out.push_back(pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
+                                           .content = rec.context});
+    }
+    return out;
+  }
+  out.reserve(rec.messages.size() + (rec.context.empty() ? 0U : 1U));
+  bool context_emitted = rec.context.empty();
+  for (const ContextHandoffMessage& m : rec.messages) {
+    const bool is_assistant = (m.role == "assistant");
+    if (!context_emitted) {
+      if (!is_assistant) {
+        std::string combined = rec.context;
+        if (!m.text.empty()) {
+          if (!combined.ends_with('\n')) {
+            combined += "\n\n";
+          }
+          combined += m.text;
+        }
+        out.push_back(
+            pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
+                                   .content = std::move(combined)});
+        context_emitted = true;
+        continue;
+      }
+      out.push_back(pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
+                                           .content = rec.context});
+      context_emitted = true;
+    }
+    out.push_back(pike::ai::ModelMessage{
+        .role = is_assistant ? pike::ai::MessageRole::kAssistant
+                             : pike::ai::MessageRole::kUser,
+        .content = m.text});
+  }
+  return out;
 }
 
 void MergeUserMessage(pike::ai::ModelMessage& dst, pike::ai::ModelMessage src) {
@@ -356,6 +401,23 @@ pike::ai::InferenceRequest CompileEntries(
     if (!detail::IsVisibleContent(rec)) {
       if (detail::IsAbortedOrErrorAssistant(rec)) {
         saw_elided_assistant = true;
+      }
+      continue;
+    }
+    if (const auto* handoff = std::get_if<ContextHandoffRecord>(&rec)) {
+      for (pike::ai::ModelMessage& compiled : CompileContextHandoff(*handoff)) {
+        const bool coalesce =
+            saw_elided_assistant &&
+            compiled.role == pike::ai::MessageRole::kUser &&
+            !req.messages.empty() &&
+            req.messages.back().role == pike::ai::MessageRole::kUser &&
+            !(has_boundary && req.messages.size() == 1);
+        if (coalesce) {
+          MergeUserMessage(req.messages.back(), std::move(compiled));
+        } else {
+          req.messages.push_back(std::move(compiled));
+        }
+        saw_elided_assistant = false;
       }
       continue;
     }
@@ -545,6 +607,7 @@ bool StartsTurn(const ConversationRecord& record) noexcept {
     return !bash->exclude_from_context;
   }
   return std::holds_alternative<UserPromptRecord>(record) ||
+         std::holds_alternative<ContextHandoffRecord>(record) ||
          std::holds_alternative<CustomMessageRecord>(record) ||
          std::holds_alternative<BranchSummaryRecord>(record) ||
          std::holds_alternative<CompactionBoundaryRecord>(record);
@@ -638,6 +701,17 @@ std::string RenderRecord(const ConversationRecord& record,
           [](const LabelRecord&) {},
           [](const SessionInfoRecord&) {},
           [](const CodemodeStoreRecord&) {},
+          [&](const ContextHandoffRecord& v) {
+            text = "Context handoff";
+            if (!v.context.empty()) {
+              text += ": " + v.context;
+            }
+            for (const ContextHandoffMessage& m : v.messages) {
+              text += "\n";
+              text += (m.role == "assistant" ? "Assistant: " : "User: ");
+              text += m.text;
+            }
+          },
       },
       record);
   return TruncateUtf8(text, max_record_bytes);

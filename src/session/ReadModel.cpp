@@ -905,6 +905,7 @@ SessionStats ComputeSessionStats(
             [](const LabelRecord&) {},
             [](const SessionInfoRecord&) {},
             [](const CodemodeStoreRecord&) {},
+            [](const ContextHandoffRecord&) {},
         },
         *entry.record);
   }

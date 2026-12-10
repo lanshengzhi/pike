@@ -471,6 +471,26 @@ struct JsonStruct<pike::session::CodemodeStoreRecord> {
   }
 };
 
+template <>
+struct JsonStruct<pike::session::ContextHandoffMessage> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::session::ContextHandoffMessage;
+    return std::make_tuple(Field("role", &T::role), Field("text", &T::text));
+  }
+};
+
+template <>
+struct JsonStruct<pike::session::ContextHandoffRecord> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::session::ContextHandoffRecord;
+    return std::make_tuple(
+        Field("handoff_id", &T::handoff_id, {.omit_empty = true}),
+        Field("context", &T::context),
+        Field("messages", &T::messages, {.omit_empty = true}),
+        Field("timestamp_ms", &T::timestamp_ms));
+  }
+};
+
 static_assert(IsValidWireStruct<pike::ai::TokenUsage>());
 static_assert(IsValidWireStruct<pike::ai::ToolSchema>());
 static_assert(IsValidWireStruct<pike::session::ToolCallRecord>());
@@ -491,6 +511,8 @@ static_assert(IsValidWireStruct<pike::session::CompactionBoundaryRecord>());
 static_assert(IsValidWireStruct<pike::session::LabelRecord>());
 static_assert(IsValidWireStruct<pike::session::SessionInfoRecord>());
 static_assert(IsValidWireStruct<pike::session::CodemodeStoreRecord>());
+static_assert(IsValidWireStruct<pike::session::ContextHandoffMessage>());
+static_assert(IsValidWireStruct<pike::session::ContextHandoffRecord>());
 
 }  // namespace pike::json
 
@@ -1004,7 +1026,8 @@ struct LazyIndexScan {
   if (type == CodemodeStoreRecord::kKind) return LazyEntryKind::kCodemodeStore;
   if (type == BranchHeadRecord::kKind) return LazyEntryKind::kBranchHead;
   if (type == UserBashRecord::kKind || type == CustomMessageRecord::kKind ||
-      type == BranchSummaryRecord::kKind || type == UsageRecord::kKind) {
+      type == BranchSummaryRecord::kKind || type == UsageRecord::kKind ||
+      type == ContextHandoffRecord::kKind) {
     return LazyEntryKind::kOther;
   }
   return LazyEntryKind::kUnsupported;

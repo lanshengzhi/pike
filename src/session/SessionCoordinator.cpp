@@ -1664,6 +1664,91 @@ Result<bool> SessionCoordinator::Impl::HasTurnOnActiveBranch(
   return ActiveBranchHasTurn(broker.State(), target);
 }
 
+Result<SessionCoordinator::InjectHistoryResult>
+SessionCoordinator::Impl::SubmitInjectHistory(
+    const pike::session::InjectHistory& command) {
+  if (broker.State().status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  if (HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot execute command while work is active");
+  }
+  if (command.context.empty() && command.messages.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "inject_history requires non-empty 'context' or 'messages'");
+  }
+  for (const ContextHandoffMessage& msg : command.messages) {
+    if (msg.role != "user" && msg.role != "assistant") {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "inject_history message role must be 'user' or 'assistant'");
+    }
+  }
+
+  std::optional<std::string> normalized_handoff_id;
+  if (command.handoff_id.has_value() && !command.handoff_id->empty()) {
+    normalized_handoff_id = *command.handoff_id;
+    auto find_on_active_lineage =
+        [&](std::string_view target_id) -> std::optional<std::string> {
+      for (const HistoryEntry* entry : history.ActiveLineage()) {
+        if (entry == nullptr || !entry->record) {
+          continue;
+        }
+        const auto* h = std::get_if<ContextHandoffRecord>(entry->record.get());
+        if (h != nullptr && h->handoff_id.has_value() &&
+            *h->handoff_id == target_id) {
+          return entry->id;
+        }
+      }
+      return std::nullopt;
+    };
+    if (auto existing = find_on_active_lineage(*normalized_handoff_id);
+        existing.has_value()) {
+      return SessionCoordinator::InjectHistoryResult{
+          .record_id = std::move(*existing),
+          .deduplicated = true,
+          .active_cursor = std::string{history.active_cursor()},
+      };
+    }
+    if (history.has_deferred_prefix()) {
+      const auto weak = lifetime.Weak();
+      PIKE_TRY(EnsureFullHistoryLoaded());
+      if (!weak.Alive()) {
+        return Fail(ErrorCode::kInvalidArgument, "session is closed");
+      }
+      if (auto existing = find_on_active_lineage(*normalized_handoff_id);
+          existing.has_value()) {
+        return SessionCoordinator::InjectHistoryResult{
+            .record_id = std::move(*existing),
+            .deduplicated = true,
+            .active_cursor = std::string{history.active_cursor()},
+        };
+      }
+    }
+  }
+
+  const auto weak = lifetime.Weak();
+  PIKE_ASSIGN_OR_RETURN(std::string record_id,
+                        CommitRecord(ContextHandoffRecord{
+                            .handoff_id = std::move(normalized_handoff_id),
+                            .context = command.context,
+                            .messages = command.messages,
+                            .timestamp_ms = detail::NowMs(),
+                        }));
+  if (!weak.Alive()) {
+    return SessionCoordinator::InjectHistoryResult{
+        .record_id = record_id,
+        .deduplicated = false,
+        .active_cursor = record_id,
+    };
+  }
+  return SessionCoordinator::InjectHistoryResult{
+      .record_id = std::move(record_id),
+      .deduplicated = false,
+      .active_cursor = std::string{history.active_cursor()},
+  };
+}
+
 Result<void> SessionCoordinator::Impl::SubmitNewSession(
     const NewSession& command) {
   const auto weak = lifetime.Weak();
@@ -3561,6 +3646,10 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           [&](const UpdateUserSettings& c) {
             return SubmitUpdateUserSettings(c);
           },
+          [&](const pike::session::InjectHistory& c) -> Result<void> {
+            PIKE_TRY(SubmitInjectHistory(c));
+            return Ok();
+          },
           [&](const CloseSession&) -> Result<void> {
             const auto weak = lifetime.Weak();
             CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
@@ -3689,6 +3778,11 @@ Result<bool> SessionCoordinator::HasTurnOnActiveBranch(
     std::string_view turn_id) {
   return impl_->HasTurnOnActiveBranch(turn_id);
 }
+Result<SessionCoordinator::InjectHistoryResult>
+SessionCoordinator::InjectHistory(const session::InjectHistory& command) {
+  return impl_->SubmitInjectHistory(command);
+}
+
 Result<ForkSnapshotResult> SessionCoordinator::ForkSnapshot(
     const ForkSnapshotRequest& request) const {
   return impl_->history.ForkSnapshot(request);

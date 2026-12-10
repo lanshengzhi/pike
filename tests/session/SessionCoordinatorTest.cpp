@@ -1609,3 +1609,101 @@ TEST_CASE(
     CHECK(cf.path.find(ws_a.Path()) == std::string::npos);
   }
 }
+
+TEST_CASE(
+    "SessionCoordinator: InjectHistory atomic commit, handoff_id idempotency, "
+    "and ReadModel projection") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+  TempSessionDir sdir;
+  auto rt = ModelRuntime::CreateMock({.turns = {TextTurn("turn 1 ok")}});
+  auto c = OpenDurableSession(
+      loop, rt, pipe, SessionOpenSpec::New("", sdir.path()),
+      {.system_prompt = "Genesis sys", .model = "mock-model"});
+
+  ReadModelBase mirrored = c->Snapshot();
+  std::size_t record_appended_count = 0;
+  auto sub = c->Subscribe([&](const ReadModelEvent& ev) {
+    if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+      ApplyReadModelPatchInPlace(mirrored, *p);
+      if (std::holds_alternative<RecordAppended>(p->payload)) {
+        ++record_appended_count;
+      }
+    }
+  });
+
+  // Validation rejects empty payload and invalid roles.
+  CheckErr(c->InjectHistory(InjectHistory{}), ErrorCode::kInvalidArgument);
+  CheckErr(c->InjectHistory(InjectHistory{
+               .messages = {{.role = "system", .text = "bad role"}}}),
+           ErrorCode::kInvalidArgument);
+  CHECK(record_appended_count == 0U);
+
+  // First commit succeeds atomically.
+  const InjectHistory req{
+      .handoff_id = std::string{"handoff-abc"},
+      .context = "Cross-runtime handoff framing.",
+      .messages =
+          {
+              {.role = "user", .text = "Imported user turn"},
+              {.role = "assistant", .text = "Imported assistant turn"},
+          },
+  };
+  const auto r1 = c->InjectHistory(req);
+  REQUIRE(r1.has_value());
+  CHECK_FALSE(r1->deduplicated);
+  CHECK_FALSE(r1->record_id.empty());
+  CHECK(r1->active_cursor == r1->record_id);
+  CHECK(record_appended_count == 1U);
+  CHECK(mirrored == c->Snapshot());
+
+  // ReadModel distinguishes imported handoff from native turns.
+  const auto stats_after_handoff = ComputeSessionStats(c->Snapshot());
+  CHECK(stats_after_handoff.user_messages == 0);
+  CHECK(stats_after_handoff.assistant_messages == 0);
+  CHECK(stats_after_handoff.total_messages == 0);
+
+  // Duplicate handoff_id on active lineage is an idempotent no-op.
+  const auto r2 = c->InjectHistory(req);
+  REQUIRE(r2.has_value());
+  CHECK(r2->deduplicated);
+  CHECK(r2->record_id == r1->record_id);
+  CHECK(r2->active_cursor == r1->active_cursor);
+  CHECK(record_appended_count == 1U);
+  CHECK(c->Snapshot().records.size() == 1U);
+
+  // SessionCommand variant path is also idempotent for duplicate handoff_id.
+  REQUIRE(c->Submit(SessionCommand{req}).has_value());
+  CHECK(record_appended_count == 1U);
+  CHECK(c->Snapshot().records.size() == 1U);
+
+  // Turn 1 sees expanded handoff messages after Genesis, unpolluted user
+  // prompt.
+  REQUIRE(PromptSync(loop, *c, "Native prompt 1").has_value());
+  const auto reqs = rt.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 1U);
+  REQUIRE(reqs[0].messages.size() == 3U);
+  CHECK(reqs[0].messages[0].role == MessageRole::kUser);
+  CHECK(reqs[0].messages[0].content.find("Cross-runtime handoff framing.") !=
+        std::string::npos);
+  CHECK(reqs[0].messages[1].role == MessageRole::kAssistant);
+  CHECK(reqs[0].messages[1].content == "Imported assistant turn");
+  CHECK(reqs[0].messages[2].role == MessageRole::kUser);
+  CHECK(reqs[0].messages[2].content == "Native prompt 1");
+
+  // Duplicate handoff_id still deduplicates even after subsequent turns.
+  const auto r3 = c->InjectHistory(req);
+  REQUIRE(r3.has_value());
+  CHECK(r3->deduplicated);
+  CHECK(r3->record_id == r1->record_id);
+  CHECK(r3->active_cursor == c->Snapshot().active_cursor);
+
+  // Switching back to root (off the original handoff branch) allows reusing
+  // handoff_id on the new active lineage.
+  REQUIRE(c->Submit(SessionCommand{SwitchBranch{.record_id = ""}}).has_value());
+  const auto r4 = c->InjectHistory(req);
+  REQUIRE(r4.has_value());
+  CHECK_FALSE(r4->deduplicated);
+  CHECK(r4->record_id != r1->record_id);
+  CHECK(r4->active_cursor == r4->record_id);
+}

@@ -252,6 +252,16 @@ struct ResolveInteraction {
   InteractionResolutionPayload resolution{};
 };
 
+// Commits one atomic ContextHandoffRecord onto the active branch (idle-only).
+// When `handoff_id` is non-empty and already present on the active lineage,
+// succeeds as an idempotent no-op without appending a duplicate record.
+struct InjectHistory {
+  static constexpr std::string_view kKind = "inject_history";
+  std::optional<std::string> handoff_id{};
+  std::string context{};
+  std::vector<ContextHandoffMessage> messages{};
+};
+
 struct CloseSession {
   static constexpr std::string_view kKind = "close_session";
 };
@@ -264,7 +274,7 @@ using SessionCommand = std::variant<
     AppendBranchSummary, ClearQueuedPrompts, NewSession, ResumeSession,
     SetSessionName, SetEntryLabel, ForkSession, CloneSession, ImportSession,
     ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
-    ReconcileMcpServers, UpdateUserSettings, CloseSession>;
+    ReconcileMcpServers, UpdateUserSettings, InjectHistory, CloseSession>;
 
 inline constexpr auto kSessionCommandKinds =
     variant_detail::MakeVariantKinds<SessionCommand>(

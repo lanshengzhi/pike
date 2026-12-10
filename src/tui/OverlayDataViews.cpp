@@ -1104,6 +1104,18 @@ void PopulateTreeNodeRecord(
             n.display_text = std::to_string(r.writes.size()) +
                              (r.writes.size() == 1U ? " key" : " keys");
           },
+          [&](const pike::session::ContextHandoffRecord& r) {
+            n.role_tag = "handoff";
+            if (!r.context.empty()) {
+              n.raw_copy_text = r.context;
+              n.display_text = preview(r.context);
+            } else {
+              n.display_text =
+                  std::to_string(r.messages.size()) +
+                  (r.messages.size() == 1U ? " message" : " messages");
+            }
+            n.timestamp_ms = r.timestamp_ms;
+          },
       },
       *rec.record);
 }

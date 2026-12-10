@@ -394,6 +394,12 @@ std::string ExtractSearchableText(const ConversationRecord& record) {
                  [](const UsageRecord&) {},
                  [](const LabelRecord&) {},
                  [](const CodemodeStoreRecord&) {},
+                 [&](const ContextHandoffRecord& r) {
+                   append_line(r.context);
+                   for (const ContextHandoffMessage& m : r.messages) {
+                     append_line(m.text);
+                   }
+                 },
              },
              record);
   return out;

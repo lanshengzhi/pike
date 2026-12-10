@@ -222,6 +222,12 @@ class SessionCoordinator {
     bool is_scoped{false};
   };
 
+  struct InjectHistoryResult {
+    std::string record_id{};
+    bool deduplicated{false};
+    std::string active_cursor{};
+  };
+
   struct Config {
     std::string system_prompt{};
     // Optional structured system prompt sections built from pike_config.
@@ -343,6 +349,12 @@ class SessionCoordinator {
   // active branch, hydrating any deferred pre-compaction prefix if needed.
   [[nodiscard]] Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
 
+  // Commits one atomic ContextHandoffRecord onto the active branch (idle-only),
+  // returning `deduplicated = true` without appending when `handoff_id` already
+  // exists on the active lineage.
+  [[nodiscard]] Result<InjectHistoryResult> InjectHistory(
+      const session::InjectHistory& command);
+
   // Snapshot-safe, non-mutating fork of the immutable committed prefix up to
   // the requested boundary (defaulting to the current active cursor). Safe to
   // invoke while a Prompt Run is streaming or blocked on an Interaction
@@ -350,7 +362,6 @@ class SessionCoordinator {
   // without mutating or interrupting the live session.
   [[nodiscard]] Result<ForkSnapshotResult> ForkSnapshot(
       const ForkSnapshotRequest& request = {}) const;
-
   // Metadata for the active model resolved from `ModelRuntime::Catalog()`.
   // CompactionConfig::context_window_tokens stays synchronized automatically
   // on SwitchModel, CycleModel, and live `CatalogUpdated` hot-reloads.

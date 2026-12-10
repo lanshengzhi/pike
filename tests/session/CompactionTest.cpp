@@ -333,6 +333,107 @@ TEST_CASE("Compaction: proactive, append-only, usage anchoring, overrides") {
       CHECK(Boundaries(run.coordinator.Snapshot()).size() == 1);
     }
   }
+
+  SUBCASE(
+      "ContextHandoffRecord expands after frozen Session Genesis and "
+      "summarizes cleanly on compaction") {
+    CreateDirectories(sdir.path());
+    const std::string path = sdir.path() + "/handoff-compile.jsonl";
+    std::string body =
+        EncodeSessionHeaderJson("sess-handoff-cmp", "2026-01-01T00:00:00.000Z",
+                                ws.Path()) +
+        "\n";
+    body += EncodeSessionEntryJson(
+                "h1", "", "2026-01-01T00:00:01.000Z",
+                ContextHandoffRecord{
+                    .handoff_id = std::string{"hid-compile-1"},
+                    .context = "Imported from Codex thread #42.",
+                    .messages =
+                        {
+                            {.role = "user",
+                             .text = "Design the parser for module X."},
+                            {.role = "assistant",
+                             .text = "Drafted parser skeleton in parser.cpp."},
+                            {.role = "user",
+                             .text = "Add error recovery for unterminated "
+                                     "strings."},
+                            {.role = "assistant",
+                             .text = "Added recovery and unit tests."},
+                        },
+                    .timestamp_ms = 100,
+                }) +
+            "\n";
+    WriteFile(path, body);
+
+    auto rt = ModelRuntime::CreateMock(
+        {.turns = {TextTurn("Implemented step 2."),
+                   TextTurn("HANDOFF COMPACTION SUMMARY"),
+                   TextTurn("Continued after compaction.")}});
+    SessionCoordinator::Config cfg{.system_prompt = "Frozen genesis prompt",
+                                   .model = "mock-model"};
+    cfg.compaction.keep_recent_tokens = 10;
+    auto c = OpenDurableSession(loop, rt, pipe,
+                                SessionOpenSpec::Open(path, sdir.path()), cfg);
+
+    // Turn 1: frozen Session Genesis + expanded handoff turns + clean first
+    // UserPromptRecord.
+    REQUIRE(PromptSync(loop, *c, "Proceed with step 2").has_value());
+    {
+      const auto reqs = rt.Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 1U);
+      CHECK(reqs[0].system == "Frozen genesis prompt");
+      REQUIRE(reqs[0].messages.size() == 5U);
+      CHECK(reqs[0].messages[0].role == MessageRole::kUser);
+      CHECK(reqs[0].messages[0].content.find(
+                "Imported from Codex thread #42.") != std::string::npos);
+      CHECK(reqs[0].messages[0].content.find(
+                "Design the parser for module X.") != std::string::npos);
+      CHECK(reqs[0].messages[1].role == MessageRole::kAssistant);
+      CHECK(reqs[0].messages[1].content ==
+            "Drafted parser skeleton in parser.cpp.");
+      CHECK(reqs[0].messages[2].role == MessageRole::kUser);
+      CHECK(reqs[0].messages[2].content ==
+            "Add error recovery for unterminated strings.");
+      CHECK(reqs[0].messages[3].role == MessageRole::kAssistant);
+      CHECK(reqs[0].messages[3].content == "Added recovery and unit tests.");
+      CHECK(reqs[0].messages[4].role == MessageRole::kUser);
+      CHECK(reqs[0].messages[4].content == "Proceed with step 2");
+    }
+
+    // First UserPromptRecord is persisted verbatim without handoff pollution.
+    const auto* first_user = FindRecord<UserPromptRecord>(
+        c->Snapshot(), [](const UserPromptRecord&) { return true; });
+    REQUIRE(first_user != nullptr);
+    CHECK(std::get<UserPromptRecord>(*first_user->record).text ==
+          "Proceed with step 2");
+
+    // Manual compaction summarizes the handoff record naturally.
+    REQUIRE(SubmitAndWaitPatch<CompactionFinished>(
+                loop, *c, SessionCommand{CompactSession{}})
+                .has_value());
+    {
+      const auto reqs = rt.Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 2U);
+      const std::string& sum_prompt = reqs[1].messages.back().content;
+      CHECK(sum_prompt.find("Imported from Codex thread #42.") !=
+            std::string::npos);
+      CHECK(sum_prompt.find("Drafted parser skeleton in parser.cpp.") !=
+            std::string::npos);
+    }
+    const auto bounds = Boundaries(c->Snapshot());
+    REQUIRE(bounds.size() == 1U);
+    CHECK(bounds[0].summary == "HANDOFF COMPACTION SUMMARY");
+
+    // Subsequent prompt compiles the compaction summary without repeating the
+    // compacted handoff messages.
+    REQUIRE(PromptSync(loop, *c, "Next step").has_value());
+    {
+      const auto reqs = rt.Inference().RecordedRequests();
+      REQUIRE(reqs.size() == 3U);
+      CHECK(reqs[2].messages.front().content.find(
+                "HANDOFF COMPACTION SUMMARY") != std::string::npos);
+    }
+  }
 }
 
 TEST_CASE(

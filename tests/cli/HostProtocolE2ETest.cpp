@@ -173,8 +173,8 @@ TEST_CASE(
   // Unimplemented M2–M4 flags (and forbidden `concurrent_fork`) MUST NOT be
   // advertised.
   for (std::string_view future_cap :
-       {"structured_questions", "concurrent_fork", "context_handoff",
-        "media_blob_store", "daemon_generate_text", "background_wait"}) {
+       {"structured_questions", "concurrent_fork", "media_blob_store",
+        "daemon_generate_text", "background_wait"}) {
     CAPTURE(future_cap);
     CHECK_FALSE(caps.contains(std::string{future_cap}));
   }
@@ -1427,4 +1427,128 @@ TEST_CASE(
   CHECK(snap_fresh.GetBool("has_committed_genesis") == true);
   CHECK_FALSE(std::filesystem::exists(sentinel));
   client2.Close();
+}
+
+TEST_CASE(
+    "Host Protocol E2E: atomic inject_history Context Handoff, idempotency, "
+    "and distinct ReadModel projection") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  const std::string sse_dir = cli.Root() + "/mock_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse",
+            MakeMockTextTurnSse("Handoff ", "acknowledged."));
+
+  const auto env = cli.Env({
+      "PIKE_MOCK_SSE_DIR=" + sse_dir,
+      "PIKE_MOCK_MODELS=[{\"id\":\"mock-a\",\"provider\":\"mock\","
+      "\"context_window\":128000}]",
+  });
+
+  HostTestClient client{loop};
+  REQUIRE(client.SpawnStdio({"--mode", "host", "--no-mcp", "--provider", "mock",
+                             "--model", "mock/mock-a"},
+                            env, cli.Root()));
+
+  client.SendRequest("init-1", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "full");
+  });
+  const auto init_resp = ParseJson(client.WaitResponse("init-1"));
+  REQUIRE(init_resp.GetBool("success") == true);
+  const auto caps = ExtractStringSet(
+      RequireField(RequireField(init_resp, "data"), "capabilities"));
+  CHECK(caps.contains("context_handoff"));
+  (void)client.WaitEvent("snapshot");
+
+  // Invalid role is rejected cleanly.
+  client.SendRequest("ih-bad", "inject_history", [](json::Writer& w) {
+    w.BeginArray("messages");
+    w.BeginObject();
+    w.Field("role", "system");
+    w.Field("text", "not allowed");
+    w.EndObject();
+    w.EndArray();
+  });
+  {
+    const auto resp = ParseJson(client.WaitResponse("ih-bad"));
+    CHECK(resp.GetBool("success") == false);
+    CHECK(resp.GetString("error_code") == "invalid_argument");
+  }
+
+  // First inject_history commits atomically and emits context_handoff patch.
+  auto write_handoff_params = [](json::Writer& w) {
+    w.Field("handoff_id", "handoff-e2e-1");
+    w.Field("context", "Transferred from external runtime.");
+    w.BeginArray("messages");
+    w.BeginObject();
+    w.Field("role", "user");
+    w.Field("text", "Earlier user question");
+    w.EndObject();
+    w.BeginObject();
+    w.Field("role", "assistant");
+    w.Field("text", "Earlier assistant reply");
+    w.EndObject();
+    w.EndArray();
+  };
+  client.SendRequest("ih-1", "inject_history", write_handoff_params);
+  const auto ih1_resp = ParseJson(client.WaitResponse("ih-1"));
+  REQUIRE(ih1_resp.GetBool("success") == true);
+  const auto ih1_data = RequireField(ih1_resp, "data");
+  const std::string record_id{ih1_data.GetString("record_id").value_or("")};
+  REQUIRE_FALSE(record_id.empty());
+  CHECK(ih1_data.GetBool("deduplicated") == false);
+  CHECK(ih1_data.GetString("active_cursor") == record_id);
+
+  const auto app_patch = ParseJson(client.WaitPatch("record_appended"));
+  const auto patch_rec = RequireField(JsonPath(app_patch, "patch"), "record");
+  CHECK(patch_rec.GetString("type") == "context_handoff");
+  CHECK(patch_rec.GetString("handoff_id") == "handoff-e2e-1");
+  CHECK(patch_rec.GetString("context") == "Transferred from external runtime.");
+  CHECK(RequireArray(patch_rec, "messages").size() == 2U);
+
+  // Duplicate handoff_id succeeds as an idempotent no-op.
+  client.SendRequest("ih-2", "inject_history", write_handoff_params);
+  const auto ih2_resp = ParseJson(client.WaitResponse("ih-2"));
+  REQUIRE(ih2_resp.GetBool("success") == true);
+  const auto ih2_data = RequireField(ih2_resp, "data");
+  CHECK(ih2_data.GetString("record_id") == record_id);
+  CHECK(ih2_data.GetBool("deduplicated") == true);
+  CHECK(ih2_data.GetString("active_cursor") == record_id);
+
+  // Turn 1 runs cleanly after handoff and keeps user prompt unpolluted.
+  client.SendRequest("p-1", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "Continue from handoff");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p-1")).GetBool("success") == true);
+  const auto fin = ParseJson(client.WaitPatch("run_finished"));
+  CHECK(JsonPath(fin, "patch").GetString("outcome") == "completed");
+
+  // Full snapshot distinguishes context_handoff from native turns.
+  client.SendRequest("snap-1", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "full");
+  });
+  const auto snap_resp = ParseJson(client.WaitResponse("snap-1"));
+  REQUIRE(snap_resp.GetBool("success") == true);
+  const auto records = RequireArray(
+      RequireField(RequireField(snap_resp, "data"), "snapshot"), "records");
+  int handoff_count = 0;
+  int user_count = 0;
+  std::string first_user_text;
+  for (const auto& rec : records) {
+    const auto type = rec.GetString("type").value_or("");
+    if (type == "context_handoff") {
+      ++handoff_count;
+    } else if (type == "user") {
+      ++user_count;
+      if (first_user_text.empty()) {
+        first_user_text = std::string{rec.GetString("text").value_or("")};
+      }
+    }
+  }
+  CHECK(handoff_count == 1);
+  CHECK(user_count == 1);
+  CHECK(first_user_text == "Continue from handoff");
+
+  client.Close();
 }

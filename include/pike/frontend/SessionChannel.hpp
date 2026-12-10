@@ -158,6 +158,8 @@ class SessionChannel {
   };
 
   using ModelCycleResult = pike::session::SessionCoordinator::ModelCycleResult;
+  using InjectHistoryResult =
+      pike::session::SessionCoordinator::InjectHistoryResult;
 
   // Resolves provider, workspace, PIKE_RECOVERY_MAX_RETRIES, and MCP
   // configuration from the environment, starts MCP servers and registers
@@ -190,6 +192,8 @@ class SessionChannel {
   [[nodiscard]] pike::Result<void> EnsureFullHistoryLoaded();
   [[nodiscard]] pike::Result<bool> HasTurnOnActiveBranch(
       std::string_view turn_id);
+  [[nodiscard]] pike::Result<InjectHistoryResult> InjectHistory(
+      const pike::session::InjectHistory& command);
   [[nodiscard]] pike::Result<pike::session::ForkSnapshotResult> ForkSnapshot(
       const pike::session::ForkSnapshotRequest& request = {}) const;
   [[nodiscard]] std::optional<pike::Error> LastRunError() const;

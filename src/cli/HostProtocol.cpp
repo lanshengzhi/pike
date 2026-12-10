@@ -185,6 +185,36 @@ struct SetExecutionPolicyParamsWire {
   }
 };
 
+struct InjectHistoryMessageWire {
+  std::string role{};
+  std::string text{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = InjectHistoryMessageWire;
+    return std::tuple{
+        Field("role", &T::role, {.required = true, .non_empty = true}),
+        Field("text", &T::text),
+    };
+  }
+};
+
+struct InjectHistoryParamsWire {
+  std::optional<std::string> handoff_id{};
+  std::string context{};
+  std::vector<InjectHistoryMessageWire> messages{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = InjectHistoryParamsWire;
+    return std::tuple{
+        Field("handoff_id", &T::handoff_id),
+        Field("context", &T::context),
+        Field("messages", &T::messages),
+    };
+  }
+};
+
 struct SetPlanModeParamsWire {
   std::optional<bool> plan_mode{};
 
@@ -196,7 +226,6 @@ struct SetPlanModeParamsWire {
     };
   }
 };
-
 struct ToolApprovalResultWire {
   std::string decision{};
   std::string feedback{};
@@ -3454,6 +3483,39 @@ struct HostSessionEndpoint::Impl {
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("session_id", snap.session_id);
         w.Field("session_locator", snap.session_locator);
+      });
+      return;
+    }
+
+    if (cmd == "inject_history") {
+      host_wire::InjectHistoryParamsWire p{};
+      if (const auto st = pike::json::FromJsonString(
+              params_json, p, host_wire::kLenientDecodePolicy);
+          !st.has_value()) {
+        SendError(env.id, cmd, st.error());
+        return;
+      }
+      pike::session::InjectHistory ih{
+          .handoff_id = std::move(p.handoff_id),
+          .context = std::move(p.context),
+      };
+      ih.messages.reserve(p.messages.size());
+      for (auto& m : p.messages) {
+        ih.messages.push_back(pike::session::ContextHandoffMessage{
+            .role = std::move(m.role),
+            .text = std::move(m.text),
+        });
+      }
+      const auto res = channel.InjectHistory(ih);
+      if (!weak.Alive()) return;
+      if (!res.has_value()) {
+        SendError(env.id, cmd, res.error());
+        return;
+      }
+      SendOk(env.id, cmd, [&](pike::json::Writer& w) {
+        w.Field("record_id", res->record_id);
+        w.Field("deduplicated", res->deduplicated);
+        w.Field("active_cursor", res->active_cursor);
       });
       return;
     }

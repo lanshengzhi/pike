@@ -202,13 +202,32 @@ struct CodemodeStoreRecord {
   bool operator==(const CodemodeStoreRecord&) const = default;
 };
 
+struct ContextHandoffMessage {
+  std::string role{};
+  std::string text{};
+  bool operator==(const ContextHandoffMessage&) const = default;
+};
+
+// Atomic cross-session or cross-runtime Context Handoff injected by an
+// External Host (ADR-0007). Expanded by ContextCompiler into ordered
+// user/assistant messages after frozen Session Genesis without polluting the
+// operator's first UserPromptRecord.
+struct ContextHandoffRecord {
+  static constexpr std::string_view kKind = "context_handoff";
+  std::optional<std::string> handoff_id{};
+  std::string context{};
+  std::vector<ContextHandoffMessage> messages{};
+  std::int64_t timestamp_ms{0};
+  bool operator==(const ContextHandoffRecord&) const = default;
+};
+
 using ConversationRecord =
     std::variant<SessionGenesisRecord, RuntimeContextDeltaRecord,
                  UserPromptRecord, AssistantTurnRecord, ToolExecutionRecord,
                  UserBashRecord, CustomMessageRecord, ModelChangeRecord,
                  ThinkingLevelChangeRecord, UsageRecord, BranchSummaryRecord,
                  BranchHeadRecord, CompactionBoundaryRecord, LabelRecord,
-                 SessionInfoRecord, CodemodeStoreRecord>;
+                 SessionInfoRecord, CodemodeStoreRecord, ContextHandoffRecord>;
 
 namespace variant_detail {
 
