@@ -176,7 +176,7 @@ TEST_CASE(
   const auto doc = ParseJson(res.stdout_text);
   CHECK(doc.GetString("pike_version") == pike::kVersion);
   CHECK(doc.GetUint64("protocol_version") == kHostProtocolVersion);
-  CHECK(RequireArray(doc, "capabilities").size() == kM1HostCapabilities.size());
+  CHECK(RequireArray(doc, "capabilities").size() == kHostCapabilityCount);
   CHECK(doc.GetString("default_model") == "anth/claude-sonnet-4");
   CHECK(doc.GetString("default_codemode") == "on");
   CHECK(doc.GetString("cache_retention") == "long");

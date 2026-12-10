@@ -44,6 +44,26 @@ inline constexpr std::array<std::string_view, 15> kM1HostCapabilities = {{
     "project_trust",
 }};
 
+// Additive Milestone 2 capability flags advertised alongside
+// `kM1HostCapabilities` by `initialize`, `daemon_attach`, `daemon_ping`, and
+// `pike probe --json`.
+inline constexpr std::array<std::string_view, 1> kM2HostCapabilities = {{
+    "fork_session",
+}};
+
+inline constexpr std::size_t kHostCapabilityCount =
+    kM1HostCapabilities.size() + kM2HostCapabilities.size();
+
+template <typename Fn>
+constexpr void ForEachHostCapability(const Fn& fn) {
+  for (std::string_view cap : kM1HostCapabilities) {
+    fn(cap);
+  }
+  for (std::string_view cap : kM2HostCapabilities) {
+    fn(cap);
+  }
+}
+
 // Canonical snake_case error code name for Host Protocol error responses.
 [[nodiscard]] std::string_view ErrorCodeSnakeName(
     pike::ErrorCode code) noexcept;
@@ -67,12 +87,23 @@ struct HostOptions {
   pike::frontend::SessionSpec spec{};
 };
 
+// Host Protocol `fork_session` request delegated to an optional Resident
+// Daemon handler when hosted inside `pike daemon`.
+struct HostForkSessionRequest {
+  std::optional<std::string> source_locator{};
+  std::optional<std::string> source_key{};
+  pike::session::ForkSnapshotRequest snapshot{};
+};
+
 // Transport-agnostic snake_case Host Protocol endpoint over one
 // `SessionChannel`. Shared identically by stdio (`pike --mode host`) and
 // Resident Daemon `AF_UNIX` (`daemon_attach`).
 class HostSessionEndpoint {
  public:
   using OutputLineFn = std::function<void(std::string_view)>;
+  using ForkSessionFn =
+      std::function<pike::Result<pike::session::ForkSnapshotResult>(
+          const HostForkSessionRequest&)>;
 
   HostSessionEndpoint(pike::frontend::SessionChannel& channel,
                       OutputLineFn write_line);
@@ -113,6 +144,11 @@ class HostSessionEndpoint {
 
   // Registers a callback invoked whenever the endpoint transitions to idle.
   void SetOnIdle(std::function<void()> cb);
+
+  // Registers an optional handler for `fork_session` (wired by Resident Daemon
+  // so attached sessions can fork by `source_key` or any hosted/disk
+  // `source_locator`).
+  void SetForkSessionHandler(ForkSessionFn handler);
 
  private:
   struct Impl;

@@ -2040,4 +2040,324 @@ Result<std::string> ImportSessionFromJsonl(std::string_view input_path,
   return store.ImportJsonlFile(detail::NormalizePath(input_path, eff_cwd));
 }
 
+namespace {
+
+using ForkLabelMap =
+    std::unordered_map<std::string, std::pair<std::string, std::string>>;
+
+[[nodiscard]] std::vector<const HistoryEntry*> BuildLineageFromIndex(
+    const std::unordered_map<std::string_view, const HistoryEntry*>& by_id,
+    std::size_t max_entries, std::string_view leaf_id) {
+  std::vector<const HistoryEntry*> lineage;
+  std::string_view cursor = leaf_id;
+  while (!cursor.empty() && lineage.size() < max_entries) {
+    const auto it = by_id.find(cursor);
+    if (it == by_id.end()) {
+      break;
+    }
+    lineage.push_back(it->second);
+    cursor = it->second->parent_id;
+  }
+  std::reverse(lineage.begin(), lineage.end());
+  return lineage;
+}
+
+[[nodiscard]] Result<std::string> ResolveForkTargetLeafId(
+    const std::unordered_map<std::string_view, const HistoryEntry*>& by_id,
+    std::size_t max_entries, std::string_view active_cursor,
+    const ForkSnapshotRequest& request) {
+  if (request.up_to_turn_id.has_value() && request.up_to_entry_id.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot specify both 'up_to_turn_id' and 'up_to_entry_id'");
+  }
+  if (request.up_to_turn_id.has_value()) {
+    if (request.up_to_turn_id->empty()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "'up_to_turn_id' must not be empty");
+    }
+    std::string found;
+    for (const HistoryEntry* e :
+         BuildLineageFromIndex(by_id, max_entries, active_cursor)) {
+      if (e->turn_id.has_value() && *e->turn_id == *request.up_to_turn_id) {
+        found = e->id;
+      }
+    }
+    if (found.empty()) {
+      return Fail(ErrorCode::kNotFound, "turn_id '" + *request.up_to_turn_id +
+                                            "' not found on active lineage");
+    }
+    return found;
+  }
+  if (request.up_to_entry_id.has_value()) {
+    if (request.up_to_entry_id->empty()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "'up_to_entry_id' must not be empty");
+    }
+    if (!by_id.contains(*request.up_to_entry_id)) {
+      return Fail(ErrorCode::kNotFound, "entry '" + *request.up_to_entry_id +
+                                            "' not found for forking");
+    }
+    return *request.up_to_entry_id;
+  }
+  return std::string{active_cursor};
+}
+
+[[nodiscard]] std::vector<StoredRecord> BuildForkedLineageRecords(
+    std::span<const HistoryEntry* const> lineage, const ForkLabelMap& labels,
+    std::string_view ts, std::int64_t now_ms) {
+  std::vector<StoredRecord> out_records;
+  std::unordered_set<std::string> path_ids;
+  std::unordered_map<std::string, std::string> replacement_by_label_id;
+  std::vector<std::string> pending_label_ids;
+  std::string parent_id;
+
+  for (const HistoryEntry* src : lineage) {
+    if (!src || !src->record) {
+      continue;
+    }
+    if (std::holds_alternative<BranchHeadRecord>(*src->record)) {
+      continue;
+    }
+    if (std::holds_alternative<LabelRecord>(*src->record)) {
+      pending_label_ids.push_back(src->id);
+      continue;
+    }
+    for (const std::string& lbl_id : pending_label_ids) {
+      replacement_by_label_id.emplace(lbl_id, src->id);
+    }
+    pending_label_ids.clear();
+
+    ConversationRecord adjusted = *src->record;
+    if (auto* comp = std::get_if<CompactionBoundaryRecord>(&adjusted);
+        comp && comp->first_kept_record_id != src->id) {
+      if (const auto it =
+              replacement_by_label_id.find(comp->first_kept_record_id);
+          it != replacement_by_label_id.end()) {
+        comp->first_kept_record_id = it->second;
+      }
+    }
+    path_ids.insert(src->id);
+    const std::string eff_ts =
+        src->timestamp.empty() ? std::string{ts} : src->timestamp;
+    out_records.push_back(
+        {.id = src->id,
+         .parent_id = parent_id,
+         .timestamp = eff_ts,
+         .created_at_ms = detail::ParseIsoTimestampMs(eff_ts).value_or(now_ms),
+         .turn_id = src->turn_id,
+         .record = std::move(adjusted)});
+    parent_id = src->id;
+  }
+
+  std::vector<std::string> label_targets;
+  for (const auto& [target_id, _] : labels) {
+    if (path_ids.contains(target_id)) {
+      label_targets.push_back(target_id);
+    }
+  }
+  std::sort(label_targets.begin(), label_targets.end());
+  for (const std::string& target_id : label_targets) {
+    const auto& [lbl_text, lbl_ts] = labels.at(target_id);
+    const std::string lbl_id = store_detail::AllocateUniqueEntryId(path_ids);
+    const std::string eff_ts = lbl_ts.empty() ? std::string{ts} : lbl_ts;
+    out_records.push_back({
+        .id = lbl_id,
+        .parent_id = parent_id,
+        .timestamp = eff_ts,
+        .created_at_ms = detail::ParseIsoTimestampMs(eff_ts).value_or(now_ms),
+        .record = LabelRecord{.target_id = target_id, .label = lbl_text},
+    });
+    parent_id = lbl_id;
+  }
+  return out_records;
+}
+
+[[nodiscard]] Result<std::string> ResolveForkTargetDir(
+    const ForkSnapshotRequest& request, std::string_view src_cwd,
+    std::string_view eff_target_cwd, std::string_view default_session_dir) {
+  if (request.target_session_dir.has_value() &&
+      !request.target_session_dir->empty()) {
+    return detail::NormalizePath(
+        pike::config::ExpandTilde(*request.target_session_dir));
+  }
+  if (!src_cwd.empty() && !detail::PathsEqual(eff_target_cwd, src_cwd)) {
+    return ResolveSessionDir({}, eff_target_cwd);
+  }
+  if (!default_session_dir.empty()) {
+    return std::string{default_session_dir};
+  }
+  return ResolveSessionDir({}, eff_target_cwd);
+}
+
+[[nodiscard]] Result<ForkSnapshotResult> ForkSnapshotFromEntries(
+    const SessionHeader& source_header, std::string_view parent_session_ref,
+    std::string_view fallback_cwd, std::string_view default_session_dir,
+    std::span<const HistoryEntry> all_entries, std::string_view active_cursor,
+    const ForkSnapshotRequest& request) {
+  std::unordered_map<std::string_view, const HistoryEntry*> by_id;
+  by_id.reserve(all_entries.size());
+  ForkLabelMap labels;
+  for (const HistoryEntry& e : all_entries) {
+    by_id.emplace(e.id, &e);
+    if (!e.record) continue;
+    if (const auto* lbl = std::get_if<LabelRecord>(e.record.get())) {
+      if (lbl->label && !lbl->label->empty()) {
+        labels.insert_or_assign(lbl->target_id,
+                                std::make_pair(*lbl->label, e.timestamp));
+      } else {
+        labels.erase(lbl->target_id);
+      }
+    }
+  }
+
+  PIKE_ASSIGN_OR_RETURN(std::string target_leaf_id,
+                        ResolveForkTargetLeafId(by_id, all_entries.size(),
+                                                active_cursor, request));
+  PIKE_ASSIGN_OR_RETURN(std::string new_id,
+                        store_detail::ResolveNewSessionId(
+                            request.explicit_new_id.value_or(std::string{})));
+
+  const std::int64_t now_ms = detail::NowMs();
+  const std::string ts = detail::FormatIsoTimestampMs(now_ms);
+  std::vector<StoredRecord> out_records;
+  if (!target_leaf_id.empty()) {
+    const auto lineage =
+        BuildLineageFromIndex(by_id, all_entries.size(), target_leaf_id);
+    out_records = BuildForkedLineageRecords(lineage, labels, ts, now_ms);
+  }
+
+  const std::string src_cwd =
+      source_header.cwd.empty() ? std::string{fallback_cwd} : source_header.cwd;
+  const std::string eff_target_cwd =
+      (request.target_cwd.has_value() && !request.target_cwd->empty())
+          ? detail::NormalizePath(*request.target_cwd)
+          : (src_cwd.empty() ? detail::CurrentWorkingDirectory()
+                             : detail::NormalizePath(src_cwd));
+  PIKE_ASSIGN_OR_RETURN(std::string target_dir,
+                        ResolveForkTargetDir(request, src_cwd, eff_target_cwd,
+                                             default_session_dir));
+  PIKE_ASSIGN_OR_RETURN(JsonlSessionStore target_store,
+                        JsonlSessionStore::Open(target_dir, eff_target_cwd));
+
+  const std::optional<std::string> forked_cursor =
+      out_records.empty() ? std::nullopt
+                          : std::optional<std::string>{out_records.back().id};
+  SessionHeader out_header{
+      .version = kCurrentSessionVersion,
+      .id = new_id,
+      .timestamp = ts,
+      .cwd = eff_target_cwd,
+      .parent_session = std::string{parent_session_ref},
+  };
+  const std::string file_path =
+      target_store.BuildSessionFilePath(out_header.id, out_header.timestamp);
+  PIKE_TRY(store_detail::WriteNewFileExclusive(
+      file_path, store_detail::SerializeSnapshotBody(out_header, out_records)));
+
+  return ForkSnapshotResult{
+      .session_id = std::move(new_id),
+      .session_locator = file_path,
+      .active_cursor = forked_cursor,
+  };
+}
+
+}  // namespace
+
+Result<ForkSnapshotResult> ConversationHistory::ForkSnapshot(
+    const ForkSnapshotRequest& request) const {
+  const std::string parent_ref =
+      session_locator_.empty() ? session_id_ : session_locator_;
+  const std::string_view fallback_cwd =
+      store_ != nullptr ? store_->cwd() : std::string_view{};
+  const std::string_view default_dir =
+      (store_ != nullptr && store_->is_persisted()) ? store_->session_dir()
+                                                    : std::string_view{};
+
+  if (has_deferred_prefix_ && store_ != nullptr && store_->is_persisted() &&
+      !session_locator_.empty()) {
+    const std::int64_t fallback_ms =
+        detail::ParseIsoTimestampMs(header_.timestamp)
+            .value_or(detail::NowMs());
+    if (!deferred_index_.entries.empty()) {
+      PIKE_ASSIGN_OR_RETURN(std::vector<HistoryEntry> hydrated,
+                            detail::HydrateDeferredEntriesFromJsonlFile(
+                                session_locator_, store_->cwd(),
+                                deferred_index_, fallback_ms, entries_));
+      return ForkSnapshotFromEntries(header_, parent_ref, fallback_cwd,
+                                     default_dir, hydrated, active_cursor_,
+                                     request);
+    }
+    PIKE_ASSIGN_OR_RETURN(
+        SessionSnapshot full_snap,
+        detail::ParseSnapshotFromJsonlFile(session_locator_, store_->cwd(),
+                                           /*lazy_pre_compaction=*/false));
+    std::vector<HistoryEntry> hydrated;
+    hydrated.reserve(full_snap.records.size());
+    for (StoredRecord& rec : full_snap.records) {
+      hydrated.push_back({
+          .id = std::move(rec.id),
+          .parent_id = std::move(rec.parent_id),
+          .timestamp = std::move(rec.timestamp),
+          .turn_id = std::move(rec.turn_id),
+          .record =
+              std::make_shared<const ConversationRecord>(std::move(rec.record)),
+      });
+    }
+    return ForkSnapshotFromEntries(header_, parent_ref, fallback_cwd,
+                                   default_dir, hydrated, active_cursor_,
+                                   request);
+  }
+
+  return ForkSnapshotFromEntries(header_, parent_ref, fallback_cwd, default_dir,
+                                 entries_, active_cursor_, request);
+}
+
+Result<ForkSnapshotResult> ForkPersistedSessionSnapshot(
+    std::string_view source_locator, const ForkSnapshotRequest& request,
+    std::string_view cwd, std::string_view session_dir) {
+  if (source_locator.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "source_locator must not be empty");
+  }
+  const std::string eff_cwd = store_detail::EffectiveCwd(cwd);
+  std::string resolved_path;
+  const std::string candidate = detail::NormalizePath(source_locator, eff_cwd);
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(candidate, ec)) {
+    resolved_path = candidate;
+  } else {
+    PIKE_ASSIGN_OR_RETURN(
+        ResolvedSessionPath resolved,
+        ResolveSessionPath(source_locator, eff_cwd, session_dir));
+    if (resolved.kind == ResolvedSessionPath::Kind::kNotFound ||
+        resolved.path.empty()) {
+      return Fail(ErrorCode::kNotFound,
+                  "session '" + std::string{source_locator} + "' not found");
+    }
+    resolved_path = std::move(resolved.path);
+  }
+
+  PIKE_ASSIGN_OR_RETURN(
+      SessionSnapshot snap,
+      detail::ParseSnapshotFromJsonlFile(resolved_path, eff_cwd,
+                                         /*lazy_pre_compaction=*/false));
+  std::vector<HistoryEntry> entries;
+  entries.reserve(snap.records.size());
+  for (StoredRecord& rec : snap.records) {
+    entries.push_back({
+        .id = std::move(rec.id),
+        .parent_id = std::move(rec.parent_id),
+        .timestamp = std::move(rec.timestamp),
+        .turn_id = std::move(rec.turn_id),
+        .record =
+            std::make_shared<const ConversationRecord>(std::move(rec.record)),
+    });
+  }
+  const std::string default_dir =
+      std::filesystem::path{resolved_path}.parent_path().string();
+  return ForkSnapshotFromEntries(snap.header, resolved_path, eff_cwd,
+                                 default_dir, entries,
+                                 snap.summary.active_record_id, request);
+}
+
 }  // namespace pike::session

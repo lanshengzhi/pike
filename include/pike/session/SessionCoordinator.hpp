@@ -8,6 +8,7 @@
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
@@ -338,6 +339,14 @@ class SessionCoordinator {
   // Returns true when `turn_id` is present on at least one record along the
   // active branch, hydrating any deferred pre-compaction prefix if needed.
   [[nodiscard]] Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
+
+  // Snapshot-safe, non-mutating fork of the immutable committed prefix up to
+  // the requested boundary (defaulting to the current active cursor). Safe to
+  // invoke while a Prompt Run is streaming or blocked on an Interaction
+  // Request: hydrates any deferred pre-compaction segments via read-only pread
+  // without mutating or interrupting the live session.
+  [[nodiscard]] Result<ForkSnapshotResult> ForkSnapshot(
+      const ForkSnapshotRequest& request = {}) const;
 
   // Metadata for the active model resolved from `ModelRuntime::Catalog()`.
   // CompactionConfig::context_window_tokens stays synchronized automatically

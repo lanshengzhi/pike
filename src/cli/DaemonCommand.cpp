@@ -176,6 +176,12 @@ struct DaemonRequestWire {
   std::optional<bool> no_skills{};
   std::optional<bool> no_prompt_templates{};
   std::optional<bool> no_themes{};
+  // Snapshot fork (`daemon_fork_session`) parameters:
+  std::optional<std::string> source_locator{};
+  std::optional<std::string> source_key{};
+  std::optional<std::string> up_to_turn_id{};
+  std::optional<std::string> up_to_entry_id{};
+  std::optional<std::string> target_cwd{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -223,6 +229,11 @@ struct DaemonRequestWire {
         Field("no_skills", &T::no_skills),
         Field("no_prompt_templates", &T::no_prompt_templates),
         Field("no_themes", &T::no_themes),
+        Field("source_locator", &T::source_locator),
+        Field("source_key", &T::source_key),
+        Field("up_to_turn_id", &T::up_to_turn_id),
+        Field("up_to_entry_id", &T::up_to_entry_id),
+        Field("target_cwd", &T::target_cwd),
     };
   }
 };
@@ -2539,9 +2550,7 @@ struct DaemonServer::Impl {
           w.Field("pike_version", pike::kVersion);
           w.Field("protocol_version", kHostProtocolVersion);
           w.BeginArray("capabilities");
-          for (std::string_view cap : kM1HostCapabilities) {
-            w.Elem(cap);
-          }
+          ForEachHostCapability([&](std::string_view cap) { w.Elem(cap); });
           w.EndArray();
           w.Field("history_projection",
                   pike::frontend::HistoryProjectionName(*proj));
@@ -2567,9 +2576,97 @@ struct DaemonServer::Impl {
         self->MaybeFinishHostClient(cid);
       }
     });
+    post_it->second->host_endpoint->SetForkSessionHandler(
+        [weak](const HostForkSessionRequest& freq)
+            -> pike::Result<pike::session::ForkSnapshotResult> {
+          if (Impl* self = weak.Get(); self != nullptr) {
+            return self->ForkSessionSnapshotImpl(freq);
+          }
+          return pike::Fail(pike::ErrorCode::kInternal,
+                            "daemon no longer alive");
+        });
     if (!req.defer_snapshot_until_initialize) {
       post_it->second->host_endpoint->Start(*proj);
     }
+  }
+
+  pike::Result<pike::session::ForkSnapshotResult> ForkSessionSnapshotImpl(
+      const HostForkSessionRequest& req) {
+    const bool has_key = req.source_key.has_value() && !req.source_key->empty();
+    const bool has_loc =
+        req.source_locator.has_value() && !req.source_locator->empty();
+    if (!has_key && !has_loc) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "daemon_fork_session requires 'source_key' or 'source_locator'");
+    }
+    if (has_key) {
+      const auto it = sessions.find(*req.source_key);
+      if (it != sessions.end() && it->second && it->second->channel) {
+        return it->second->channel->ForkSnapshot(req.snapshot);
+      }
+      if (!has_loc) {
+        return pike::Fail(
+            pike::ErrorCode::kNotFound,
+            "resident session '" + *req.source_key + "' not found");
+      }
+    }
+    std::error_code ec_req;
+    const auto canon_req =
+        std::filesystem::weakly_canonical(*req.source_locator, ec_req);
+    for (const auto& [k, s] : sessions) {
+      if (!s || !s->channel) continue;
+      const std::string& loc = s->channel->Snapshot().session_locator;
+      if (loc.empty()) continue;
+      bool match = (loc == *req.source_locator);
+      if (!match && !ec_req) {
+        std::error_code ec_loc;
+        const auto canon_loc = std::filesystem::weakly_canonical(loc, ec_loc);
+        match = (!ec_loc && canon_loc == canon_req);
+      }
+      if (match) {
+        return s->channel->ForkSnapshot(req.snapshot);
+      }
+    }
+    return pike::session::ForkPersistedSessionSnapshot(*req.source_locator,
+                                                       req.snapshot);
+  }
+
+  void HandleDaemonForkSession(std::uint64_t cid,
+                               const daemon_detail::DaemonRequestWire& req) {
+    HostForkSessionRequest freq{
+        .source_locator = req.source_locator,
+        .source_key = req.source_key,
+        .snapshot =
+            {
+                .up_to_turn_id = req.up_to_turn_id,
+                .up_to_entry_id = req.up_to_entry_id,
+                .target_cwd = req.target_cwd,
+                .target_session_dir =
+                    req.session_dir.empty()
+                        ? std::nullopt
+                        : std::optional<std::string>{req.session_dir},
+            },
+    };
+    const auto res = ForkSessionSnapshotImpl(freq);
+    if (!res.has_value()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_fork_session", res.error().message, {},
+                        ErrorCodeSnakeName(res.error().code)));
+      return;
+    }
+    SendLine(cid,
+             daemon_detail::MakeOkResponse(
+                 req.id, "daemon_fork_session", [&](pike::json::Writer& w) {
+                   w.Field("session_id", res->session_id);
+                   w.Field("session_locator", res->session_locator);
+                   if (res->active_cursor.has_value() &&
+                       !res->active_cursor->empty()) {
+                     w.Field("active_cursor", *res->active_cursor);
+                   } else {
+                     w.NullField("active_cursor");
+                   }
+                 }));
   }
 
   void HandleRequestLine(std::uint64_t cid, std::string_view line) {
@@ -2606,9 +2703,8 @@ struct DaemonServer::Impl {
                           w.Field("pike_version", pike::kVersion);
                           w.Field("protocol_version", kHostProtocolVersion);
                           w.BeginArray("capabilities");
-                          for (std::string_view cap : kM1HostCapabilities) {
-                            w.Elem(cap);
-                          }
+                          ForEachHostCapability(
+                              [&](std::string_view cap) { w.Elem(cap); });
                           w.EndArray();
                         }));
       return;
@@ -2719,6 +2815,11 @@ struct DaemonServer::Impl {
 
     if (req.type == "daemon_attach") {
       HandleDaemonAttach(cid, req);
+      return;
+    }
+
+    if (req.type == "daemon_fork_session") {
+      HandleDaemonForkSession(cid, req);
       return;
     }
 

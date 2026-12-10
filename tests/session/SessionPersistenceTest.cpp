@@ -1359,4 +1359,322 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
             return r.text == "krc-p69";
           }) != nullptr);
   }
+
+  SUBCASE(
+      "snapshot fork hydrates deferred pre-compaction segments read-only and "
+      "supports turn_id, entry_id, and target_cwd") {
+    CreateDirectories(sdir.path());
+    TempDir worktree_ws;
+    TempSessionDir worktree_sdir;
+    const std::string lazy_src = sdir.path() + "/lazy-fork-src.jsonl";
+    std::string body =
+        EncodeSessionHeaderJson("sess-lazy-fork", "2026-01-01T00:00:00.000Z",
+                                ws.Path()) +
+        "\n";
+    std::string prev;
+    auto push = [&](const std::string& id, const ConversationRecord& rec,
+                    std::string_view tid = {}) {
+      body += EncodeSessionEntryJson(id, prev, "2026-01-01T00:00:01.000Z", rec,
+                                     tid);
+      body.push_back('\n');
+      prev = id;
+    };
+    push("g0",
+         SessionGenesisRecord{.frozen_system_prompt = "frozen-sys",
+                              .timestamp_ms = 1},
+         "turn-0");
+    const std::string payload(16384U, 'z');
+    std::string first_kept;
+    for (int i = 0; i < 72; ++i) {
+      const std::string tid = "turn-" + std::to_string(i);
+      const std::string uid = "u" + std::to_string(i);
+      const std::string aid = "a" + std::to_string(i);
+      const std::string rid = "t" + std::to_string(i);
+      if (i == 70) first_kept = uid;
+      push(uid,
+           UserPromptRecord{.text = "p" + std::to_string(i),
+                            .timestamp_ms = 10 + i},
+           tid);
+      push(aid,
+           AssistantTurnRecord{.text = "r" + std::to_string(i),
+                               .stop_reason = "stop",
+                               .timestamp_ms = 11 + i},
+           tid);
+      push(rid,
+           ToolExecutionRecord{.tool_call_id = "c" + std::to_string(i),
+                               .tool_name = "read",
+                               .content = payload,
+                               .timestamp_ms = 12 + i},
+           tid);
+    }
+    push("cmp1",
+         CompactionBoundaryRecord{.summary = "summary-main",
+                                  .compacted_record_count = 210,
+                                  .first_kept_record_id = first_kept,
+                                  .kept_record_count = 6,
+                                  .tokens_before = 80000},
+         "turn-cmp");
+    push("u_main", UserPromptRecord{.text = "main-q", .timestamp_ms = 900},
+         "turn-main");
+    push("a_main", AssistantTurnRecord{.text = "main-a", .timestamp_ms = 901},
+         "turn-main");
+    WriteFile(lazy_src, body);
+
+    auto rt = ModelRuntime::CreateMock({});
+    auto loaded = OpenDurableSession(
+        loop, rt, pipe, SessionOpenSpec::Open(lazy_src, sdir.path()),
+        {.model = "mock-model"});
+    REQUIRE(loaded->Snapshot().has_deferred_prefix);
+    REQUIRE(loaded->Snapshot().active_cursor == "a_main");
+
+    // 1. Fork at a deferred pre-compaction turn_id without mutating source.
+    auto forked_turn = loaded->ForkSnapshot({
+        .up_to_turn_id = std::string{"turn-5"},
+        .target_cwd = worktree_ws.Path(),
+        .target_session_dir = worktree_sdir.path(),
+    });
+    REQUIRE(forked_turn.has_value());
+    CHECK_FALSE(forked_turn->session_id.empty());
+    CHECK_FALSE(forked_turn->session_locator.empty());
+    CHECK(forked_turn->active_cursor == std::optional<std::string>{"t5"});
+
+    // Source coordinator remains completely unmutated (still deferred!).
+    CHECK(loaded->Snapshot().has_deferred_prefix);
+    CHECK(loaded->Snapshot().active_cursor == "a_main");
+
+    // Verify forked file header and records via public SessionCoordinator::Open
+    // and raw JSONL header inspection.
+    {
+      const std::string raw = ReadFile(forked_turn->session_locator);
+      const auto nl = raw.find('\n');
+      REQUIRE(nl != std::string::npos);
+      auto hdr_doc = pike::json::ParseDoc(raw.substr(0, nl));
+      REQUIRE(hdr_doc.has_value());
+      CHECK(hdr_doc->Root().GetString("id") == forked_turn->session_id);
+      CHECK(hdr_doc->Root().GetString("cwd") == worktree_ws.Path());
+      CHECK(hdr_doc->Root().GetString("parent_session") == lazy_src);
+    }
+    auto rt_f1 = ModelRuntime::CreateMock({});
+    auto opened_f1 =
+        OpenDurableSession(loop, rt_f1, pipe,
+                           SessionOpenSpec::Open(forked_turn->session_locator,
+                                                 worktree_sdir.path()),
+                           {.model = "mock-model"});
+    CHECK(opened_f1->Snapshot().session_id == forked_turn->session_id);
+    CHECK(opened_f1->Snapshot().cwd == worktree_ws.Path());
+    CHECK(opened_f1->Snapshot().active_cursor == "t5");
+    REQUIRE(!opened_f1->Snapshot().records.empty());
+    CHECK(opened_f1->Snapshot().records.front().id == "g0");
+    CHECK(opened_f1->Snapshot().records.back().id == "t5");
+
+    // 2. Fork from disk (unhosted) at up_to_entry_id into worktree_cwd.
+    auto disk_fork = ForkPersistedSessionSnapshot(
+        lazy_src, {.up_to_entry_id = std::string{"a3"},
+                   .target_cwd = worktree_ws.Path(),
+                   .target_session_dir = worktree_sdir.path()});
+    REQUIRE(disk_fork.has_value());
+    CHECK(disk_fork->active_cursor == std::optional<std::string>{"a3"});
+    {
+      const std::string raw = ReadFile(disk_fork->session_locator);
+      const auto nl = raw.find('\n');
+      REQUIRE(nl != std::string::npos);
+      auto hdr_doc = pike::json::ParseDoc(raw.substr(0, nl));
+      REQUIRE(hdr_doc.has_value());
+      CHECK(hdr_doc->Root().GetString("cwd") == worktree_ws.Path());
+      CHECK(hdr_doc->Root().GetString("parent_session") == lazy_src);
+    }
+    auto rt_f2 = ModelRuntime::CreateMock({});
+    auto opened_f2 = OpenDurableSession(
+        loop, rt_f2, pipe,
+        SessionOpenSpec::Open(disk_fork->session_locator, worktree_sdir.path()),
+        {.model = "mock-model"});
+    CHECK(opened_f2->Snapshot().active_cursor == "a3");
+    CHECK(opened_f2->Snapshot().records.back().id == "a3");
+
+    // 3. Invalid arguments & not-found checks.
+    CheckErr(loaded->ForkSnapshot({
+                 .up_to_turn_id = std::string{"turn-1"},
+                 .up_to_entry_id = std::string{"a1"},
+             }),
+             ErrorCode::kInvalidArgument);
+    CheckErr(loaded->ForkSnapshot({
+                 .up_to_turn_id = std::string{"turn-does-not-exist"},
+             }),
+             ErrorCode::kNotFound);
+    CheckErr(loaded->ForkSnapshot({
+                 .up_to_entry_id = std::string{"entry-does-not-exist"},
+             }),
+             ErrorCode::kNotFound);
+  }
+
+  SUBCASE(
+      "concurrent ForkSnapshot succeeds while streaming or blocked on Tool "
+      "Approval without mutating active run") {
+    ManualStreamRuntime manual;
+    pike::tools::ExecutionPolicy policy =
+        pike::tools::ExecutionPolicy::FullAccess();
+    policy.edit_workspace = pike::tools::PolicyDisposition::kAsk;
+    auto c =
+        OpenDurableSession(loop, manual.Runtime(), pipe,
+                           SessionOpenSpec::New("concurrent-fork", sdir.path()),
+                           {.model = "mock-model",
+                            .execution_policy = policy,
+                            .allow_interactions = true});
+
+    // Turn 1: complete normally so we have a committed prefix + turn_id.
+    REQUIRE(c->Submit(SubmitPrompt{"first prompt"}).has_value());
+    REQUIRE(manual.Streams().size() == 1U);
+    manual.CompleteStream(manual.Streams()[0].op, "first reply");
+    PumpUntil(loop, [&] { return c->Snapshot().settled(); });
+    const std::string turn1_id = c->Snapshot().last_turn_id;
+    const std::string cursor_after_t1 = c->Snapshot().active_cursor;
+    REQUIRE_FALSE(turn1_id.empty());
+    REQUIRE_FALSE(cursor_after_t1.empty());
+
+    // Turn 2: start streaming, emit partial uncommitted text, and fork mid-run.
+    REQUIRE(c->Submit(SubmitPrompt{"second prompt"}).has_value());
+    REQUIRE(manual.Streams().size() == 1U);
+    manual.EmitEvent(manual.Streams()[0].op, TextDelta{"uncommitted partial"});
+    REQUIRE(c->Snapshot().status == SessionStatus::kRunning);
+    REQUIRE(c->Snapshot().streaming_text == "uncommitted partial");
+
+    auto mid_stream_fork = c->ForkSnapshot({.up_to_turn_id = turn1_id});
+    REQUIRE(mid_stream_fork.has_value());
+    CHECK(mid_stream_fork->active_cursor ==
+          std::optional<std::string>{cursor_after_t1});
+    // Active run is completely unmutated and still streaming.
+    CHECK(c->Snapshot().status == SessionStatus::kRunning);
+    CHECK(c->Snapshot().streaming_text == "uncommitted partial");
+
+    // Emit a tool call that triggers Tool Approval so the run blocks on an
+    // Interaction Request.
+    const auto op2 = manual.Streams()[0].op;
+    manual.EmitEvent(
+        op2, ToolCall{.id = "tc_write_1",
+                      .name = "write",
+                      .arguments = R"({"path":"out.txt","content":"hi"})"});
+    manual.EmitEvent(op2, pike::ai::StreamFinished{
+                              .reason = pike::ai::FinishReason::kToolCalls});
+    manual.Streams()[0].control.finish(Ok());
+    PumpUntil(loop,
+              [&] { return !c->Snapshot().pending_interactions.empty(); });
+    REQUIRE(c->Snapshot().status == SessionStatus::kRunning);
+    REQUIRE(c->Snapshot().pending_interactions.size() == 1U);
+    const std::string approval_id =
+        c->Snapshot().pending_interactions.front().interaction_id;
+
+    // Fork while blocked on Interaction Request (default cursor).
+    auto blocked_fork = c->ForkSnapshot();
+    REQUIRE(blocked_fork.has_value());
+    // Pending interaction and active run remain untouched.
+    CHECK(c->Snapshot().status == SessionStatus::kRunning);
+    REQUIRE(c->Snapshot().pending_interactions.size() == 1U);
+    CHECK(c->Snapshot().pending_interactions.front().interaction_id ==
+          approval_id);
+
+    // Resolve approval and verify source run finishes normally.
+    REQUIRE(
+        c->Submit(ResolveInteraction{
+                      .interaction_id = approval_id,
+                      .resolution =
+                          ToolApprovalResolution{
+                              .decision =
+                                  pike::tools::ToolApprovalDecision{
+                                      .kind = pike::tools::
+                                          ToolApprovalDecisionKind::kAccept}},
+                  })
+            .has_value());
+    PumpUntil(loop, [&] { return manual.Streams().size() == 2U; });
+    manual.CompleteStream(manual.Streams().back().op, "wrote file");
+    PumpUntil(loop, [&] { return c->Snapshot().settled(); });
+    CHECK(LastAssistantText(c->Snapshot()) == "wrote file");
+
+    // Verify mid-stream fork contains only turn 1 (no uncommitted text).
+    auto rt_check = ModelRuntime::CreateMock({});
+    auto opened = OpenDurableSession(
+        loop, rt_check, pipe,
+        SessionOpenSpec::Open(mid_stream_fork->session_locator, sdir.path()),
+        {.model = "mock-model"});
+    CHECK(opened->Snapshot().active_cursor == cursor_after_t1);
+    CHECK(LastAssistantText(opened->Snapshot()) == "first reply");
+  }
+
+  SUBCASE(
+      "worktree target_cwd fork preserves frozen Session Genesis and Cache "
+      "Routing Key while resolving tools and Project Trust against "
+      "target_cwd") {
+    TempDir wt2;
+    TempSessionDir sdir2;
+    TempDir cfg_dir;
+    WriteFile(wt2.Path() + "/worktree_only.txt", "hello from worktree 2\n");
+    CreateDirectories(wt2.Path() + "/.pike");
+    WriteFile(wt2.Path() + "/.pike/mcp.json", R"({"servers":{}})");
+
+    auto rt1 = ModelRuntime::CreateMock({.turns = {TextTurn("turn 1 ok")}});
+    auto c1 = OpenDurableSession(
+        loop, rt1, pipe, SessionOpenSpec::New("wt-src", sdir.path()),
+        {.system_prompt = "immutable base prompt",
+         .model = "mock-model",
+         .resources = pike::config::ResourceLoaderOptions{
+             .cwd = ws.Path(),
+             .config_dir = cfg_dir.Path(),
+             .project_trust_override = true}});
+    REQUIRE(PromptSync(loop, *c1, "initial prompt").has_value());
+    const auto reqs1 = rt1.Inference().RecordedRequests();
+    REQUIRE(reqs1.size() == 1U);
+    const std::string genesis_routing_key = reqs1[0].cache.routing_key;
+    REQUIRE_FALSE(genesis_routing_key.empty());
+    CHECK(reqs1[0].system_suffix.find(ws.Path()) != std::string::npos);
+
+    auto forked = c1->ForkSnapshot({
+        .target_cwd = wt2.Path(),
+        .target_session_dir = sdir2.path(),
+    });
+    REQUIRE(forked.has_value());
+
+    // Open forked session in wt2 with its own ToolPipeline and ResourceLoader.
+    ToolPipeline pipe2{loop, {.workspace_root = wt2.Path()}};
+    auto rt2 = ModelRuntime::CreateMock(
+        {.turns = {ToolTurn({ToolCall{
+                       .id = "tc_wt2_read",
+                       .name = "read",
+                       .arguments = R"({"path":"worktree_only.txt"})"}}),
+                   TextTurn("read wt2 ok")}});
+    SessionOpenSpec open_wt2 =
+        SessionOpenSpec::Open(forked->session_locator, sdir2.path());
+    open_wt2.cwd = wt2.Path();
+    auto c2 = OpenDurableSession(
+        loop, rt2, pipe2, std::move(open_wt2),
+        {.system_prompt = "DIFFERENT fallback prompt that must be ignored",
+         .model = "mock-model",
+         .resources = pike::config::ResourceLoaderOptions{
+             .cwd = wt2.Path(), .config_dir = cfg_dir.Path()}});
+
+    // Project Trust resolves against wt2 (which has an untrusted
+    // .pike/mcp.json).
+    CHECK(c2->Snapshot().cwd == wt2.Path());
+    CHECK(c2->Snapshot().resources.project_trust_state == "undecided");
+    CHECK(c2->Snapshot().resources.has_trust_requiring_resources);
+    CHECK_FALSE(c2->Snapshot().resources.project_trusted);
+
+    REQUIRE(PromptSync(loop, *c2, "read worktree file").has_value());
+    const auto reqs2 = rt2.Inference().RecordedRequests();
+    REQUIRE(reqs2.size() == 2U);
+
+    // 100% frozen Session Genesis and Cache Routing Key prefix reuse!
+    CHECK(reqs2[0].system == reqs1[0].system);
+    CHECK(reqs2[0].tools == reqs1[0].tools);
+    CHECK(reqs2[0].cache.routing_key == genesis_routing_key);
+    CHECK(reqs2[0].system_suffix.find(wt2.Path()) != std::string::npos);
+    CHECK(reqs2[0].system_suffix.find(ws.Path()) == std::string::npos);
+
+    // Workspace tool resolved against wt2.
+    const auto* tool_rec = FindRecord<ToolExecutionRecord>(
+        c2->Snapshot(),
+        [](const auto& r) { return r.tool_call_id == "tc_wt2_read"; });
+    REQUIRE(tool_rec != nullptr);
+    const auto& tool_val = std::get<ToolExecutionRecord>(*tool_rec->record);
+    CHECK(tool_val.success);
+    CHECK(tool_val.content.find("hello from worktree 2") != std::string::npos);
+  }
 }

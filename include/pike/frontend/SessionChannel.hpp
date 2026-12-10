@@ -187,6 +187,8 @@ class SessionChannel {
   [[nodiscard]] pike::Result<void> EnsureFullHistoryLoaded();
   [[nodiscard]] pike::Result<bool> HasTurnOnActiveBranch(
       std::string_view turn_id);
+  [[nodiscard]] pike::Result<pike::session::ForkSnapshotResult> ForkSnapshot(
+      const pike::session::ForkSnapshotRequest& request = {}) const;
   [[nodiscard]] std::optional<pike::Error> LastRunError() const;
   [[nodiscard]] pike::Result<void> Submit(
       const pike::session::SessionCommand& command);

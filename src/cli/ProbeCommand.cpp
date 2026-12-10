@@ -863,10 +863,9 @@ pike::Task<pike::Result<ProbeResultWire>> RunProbeAsync(
       .models = std::move(models),
       .diagnostics = std::move(diagnostics),
   };
-  out.capabilities.reserve(kM1HostCapabilities.size());
-  for (std::string_view cap : kM1HostCapabilities) {
-    out.capabilities.emplace_back(cap);
-  }
+  out.capabilities.reserve(kHostCapabilityCount);
+  ForEachHostCapability(
+      [&](std::string_view cap) { out.capabilities.emplace_back(cap); });
 
   if (!options.cwd.empty()) {
     auto ws_res = co_await probe_detail::EvaluateWorkspaceSnapshot(

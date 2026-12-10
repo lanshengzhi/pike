@@ -135,6 +135,29 @@ struct ResolvedSessionPath {
     std::string_view input_path, std::string_view cwd = {},
     std::string_view session_dir = {});
 
+// Parameters for a snapshot-safe, non-mutating session fork (ADR-0007).
+struct ForkSnapshotRequest {
+  std::optional<std::string> up_to_turn_id{};
+  std::optional<std::string> up_to_entry_id{};
+  std::optional<std::string> target_cwd{};
+  std::optional<std::string> target_session_dir{};
+  std::optional<std::string> explicit_new_id{};
+};
+
+// Result of a snapshot-safe session fork.
+struct ForkSnapshotResult {
+  std::string session_id{};
+  std::string session_locator{};
+  std::optional<std::string> active_cursor{};
+};
+
+// Snapshot-safe, non-mutating fork of a persisted session `.jsonl` file on disk
+// (read-only open, no exclusive AdvisoryFileLock acquisition, atomic
+// `O_CREAT | O_EXCL` destination creation).
+[[nodiscard]] Result<ForkSnapshotResult> ForkPersistedSessionSnapshot(
+    std::string_view source_locator, const ForkSnapshotRequest& request = {},
+    std::string_view cwd = {}, std::string_view session_dir = {});
+
 // Writes one complete JSONL v4 session entry JSON object directly into
 // `writer`.
 void WriteSessionEntryJson(pike::json::Writer& writer, std::string_view id,

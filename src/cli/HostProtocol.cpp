@@ -33,6 +33,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -337,15 +338,21 @@ struct RunUserBashParamsWire {
 };
 
 struct ForkSessionParamsWire {
-  std::string entry_id{};
-  bool at_entry{false};
+  std::optional<std::string> source_locator{};
+  std::optional<std::string> source_key{};
+  std::optional<std::string> up_to_turn_id{};
+  std::optional<std::string> up_to_entry_id{};
+  std::optional<std::string> target_cwd{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     using T = ForkSessionParamsWire;
     return std::tuple{
-        Field("entry_id", &T::entry_id, {.required = true, .non_empty = true}),
-        Field("at_entry", &T::at_entry),
+        Field("source_locator", &T::source_locator),
+        Field("source_key", &T::source_key),
+        Field("up_to_turn_id", &T::up_to_turn_id),
+        Field("up_to_entry_id", &T::up_to_entry_id),
+        Field("target_cwd", &T::target_cwd),
     };
   }
 };
@@ -520,9 +527,7 @@ constexpr std::string_view RunOutcomeName(
 
 void WriteCapabilitiesArray(pike::json::Writer& w) {
   w.BeginArray("capabilities");
-  for (std::string_view cap : kM1HostCapabilities) {
-    w.Elem(cap);
-  }
+  ForEachHostCapability([&](std::string_view cap) { w.Elem(cap); });
   w.EndArray();
 }
 
@@ -3199,6 +3204,81 @@ struct HostSessionEndpoint::Impl {
     handled = false;
   }
 
+  pike::Result<pike::session::ForkSnapshotResult> ExecuteForkSession(
+      const HostForkSessionRequest& req) {
+    const bool has_source_loc =
+        req.source_locator.has_value() && !req.source_locator->empty();
+    const bool has_source_key =
+        req.source_key.has_value() && !req.source_key->empty();
+    if (!has_source_loc && !has_source_key) {
+      return channel.ForkSnapshot(req.snapshot);
+    }
+    if (fork_session_handler) {
+      return fork_session_handler(req);
+    }
+    if (has_source_key) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "'source_key' is only supported when connected to a Resident Daemon");
+    }
+    const auto snap = channel.Snapshot();
+    bool matches_attached = false;
+    if (!snap.session_locator.empty()) {
+      std::error_code ec1;
+      std::error_code ec2;
+      const auto p1 =
+          std::filesystem::weakly_canonical(*req.source_locator, ec1);
+      const auto p2 =
+          std::filesystem::weakly_canonical(snap.session_locator, ec2);
+      matches_attached = (!ec1 && !ec2 && p1 == p2) ||
+                         (*req.source_locator == snap.session_locator);
+    }
+    if (matches_attached) {
+      return channel.ForkSnapshot(req.snapshot);
+    }
+    return pike::session::ForkPersistedSessionSnapshot(
+        *req.source_locator, req.snapshot, channel.WorkspaceRoot(),
+        channel.SessionDir());
+  }
+
+  void HandleForkSessionCommand(const host_wire::EnvelopeWire& env,
+                                std::string_view cmd,
+                                std::string_view params_json) {
+    host_wire::ForkSessionParamsWire p{};
+    if (const auto st = pike::json::FromJsonString(
+            params_json, p, host_wire::kLenientDecodePolicy);
+        !st.has_value()) {
+      SendError(env.id, cmd, st.error());
+      return;
+    }
+    HostForkSessionRequest req{
+        .source_locator = std::move(p.source_locator),
+        .source_key = std::move(p.source_key),
+        .snapshot =
+            {
+                .up_to_turn_id = std::move(p.up_to_turn_id),
+                .up_to_entry_id = std::move(p.up_to_entry_id),
+                .target_cwd = std::move(p.target_cwd),
+            },
+    };
+    const auto weak = lifetime.Weak();
+    const auto res = ExecuteForkSession(req);
+    if (!weak.Alive()) return;
+    if (!res.has_value()) {
+      SendError(env.id, cmd, res.error());
+      return;
+    }
+    SendOk(env.id, cmd, [&](pike::json::Writer& w) {
+      w.Field("session_id", res->session_id);
+      w.Field("session_locator", res->session_locator);
+      if (res->active_cursor.has_value() && !res->active_cursor->empty()) {
+        w.Field("active_cursor", *res->active_cursor);
+      } else {
+        w.NullField("active_cursor");
+      }
+    });
+  }
+
   void HandleSessionIoCommand(const host_wire::EnvelopeWire& env,
                               std::string_view cmd,
                               std::string_view params_json, bool& handled) {
@@ -3232,29 +3312,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "fork_session") {
-      host_wire::ForkSessionParamsWire p{};
-      if (const auto st = pike::json::FromJsonString(
-              params_json, p, host_wire::kLenientDecodePolicy);
-          !st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      const auto st = channel.Submit(
-          pike::session::SessionCommand{pike::session::ForkSession{
-              .entry_id = std::move(p.entry_id),
-              .at_entry = p.at_entry,
-          }});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      const auto snap = channel.Snapshot();
-      SendOk(env.id, cmd, [&](pike::json::Writer& w) {
-        w.Field("session_id", snap.session_id);
-        w.Field("session_locator", snap.session_locator);
-        w.Field("forked_editor_text", snap.forked_editor_text);
-      });
+      HandleForkSessionCommand(env, cmd, params_json);
       return;
     }
 
@@ -3434,6 +3492,7 @@ struct HostSessionEndpoint::Impl {
 
   pike::frontend::SessionChannel& channel;
   OutputLineFn write_line{};
+  ForkSessionFn fork_session_handler{};
   pike::LifetimeOwner<Impl> lifetime;
   bool initialized{false};
   bool started{false};
@@ -3483,6 +3542,10 @@ bool HostSessionEndpoint::IsIdle() const noexcept { return impl_->IsIdle(); }
 
 void HostSessionEndpoint::SetOnIdle(std::function<void()> cb) {
   impl_->on_idle = std::move(cb);
+}
+
+void HostSessionEndpoint::SetForkSessionHandler(ForkSessionFn handler) {
+  impl_->fork_session_handler = std::move(handler);
 }
 
 // ---- `pike --mode host` stdio runner ----

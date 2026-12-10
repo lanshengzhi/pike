@@ -3396,6 +3396,10 @@ Result<bool> SessionCoordinator::HasTurnOnActiveBranch(
     std::string_view turn_id) {
   return impl_->HasTurnOnActiveBranch(turn_id);
 }
+Result<ForkSnapshotResult> SessionCoordinator::ForkSnapshot(
+    const ForkSnapshotRequest& request) const {
+  return impl_->history.ForkSnapshot(request);
+}
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {
   return impl_->Subscribe(std::move(live));

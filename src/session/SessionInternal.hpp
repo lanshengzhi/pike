@@ -305,6 +305,8 @@ class ConversationHistory {
   }
 
   [[nodiscard]] Status HydrateFullHistory();
+  [[nodiscard]] Result<ForkSnapshotResult> ForkSnapshot(
+      const ForkSnapshotRequest& request = {}) const;
   [[nodiscard]] bool has_deferred_prefix() const noexcept {
     return has_deferred_prefix_;
   }

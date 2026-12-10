@@ -541,6 +541,15 @@ pike::Result<bool> SessionChannel::HasTurnOnActiveBranch(
   return impl_->coordinator->HasTurnOnActiveBranch(turn_id);
 }
 
+pike::Result<pike::session::ForkSnapshotResult> SessionChannel::ForkSnapshot(
+    const pike::session::ForkSnapshotRequest& request) const {
+  if (impl_->coordinator == nullptr) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "no active session attached to SessionChannel");
+  }
+  return impl_->coordinator->ForkSnapshot(request);
+}
+
 pike::session::ReadModelSubscription SessionChannel::Subscribe(
     EventCallback callback) {
   return impl_->coordinator->Subscribe(std::move(callback));

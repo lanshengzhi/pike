@@ -170,7 +170,9 @@ TEST_CASE(
   for (std::string_view expected : kM1HostCapabilities) {
     CHECK(caps.contains(std::string{expected}));
   }
-  // M2–M4 flags MUST NOT be advertised yet.
+  CHECK(caps.contains("fork_session"));
+  // Unimplemented M2–M4 flags (and forbidden `concurrent_fork`) MUST NOT be
+  // advertised.
   for (std::string_view future_cap :
        {"plan_mode", "structured_questions", "concurrent_fork",
         "context_handoff", "media_blob_store", "daemon_generate_text",
@@ -1018,6 +1020,141 @@ TEST_CASE(
   CHECK(RequireArray(hist_snap, "lineage").size() >= 6U);
   CHECK(hist_snap.Find("labels") != nullptr);
   CHECK(hist_snap.Find("pending_interactions") != nullptr);
+
+  client.Close();
+}
+
+TEST_CASE(
+    "Host Protocol E2E: snapshot-safe fork_session with up_to_turn_id, "
+    "up_to_entry_id, and target_cwd") {
+  EventLoop loop;
+  IsolatedCliEnv cli;
+  TempDir wt2;
+
+  const std::string sse_dir = cli.Root() + "/mock_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse", MakeMockTextTurnSse("Reply one."));
+  WriteFile(sse_dir + "/turn-1.sse", MakeMockTextTurnSse("Reply two."));
+
+  const auto env = cli.Env({
+      "PIKE_MOCK_SSE_DIR=" + sse_dir,
+      "PIKE_MOCK_MODELS=[{\"id\":\"mock-a\",\"provider\":\"mock\","
+      "\"context_window\":128000}]",
+  });
+
+  HostTestClient client{loop};
+  REQUIRE(client.SpawnStdio({"--mode", "host", "--no-mcp", "--provider", "mock",
+                             "--model", "mock/mock-a"},
+                            env, cli.Root()));
+
+  client.SendRequest("init-1", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "full");
+  });
+  const auto init_resp = ParseJson(client.WaitResponse("init-1"));
+  REQUIRE(init_resp.GetBool("success") == true);
+  const auto caps = ExtractStringSet(
+      RequireField(RequireField(init_resp, "data"), "capabilities"));
+  CHECK(caps.contains("fork_session"));
+  CHECK_FALSE(caps.contains("concurrent_fork"));
+  (void)client.WaitEvent("snapshot");
+
+  // Run turn 1.
+  client.SendRequest("p1", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "first"); });
+  REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+
+  client.SendRequest("snap-1", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "full");
+  });
+  const auto snap1 = RequireField(
+      RequireField(ParseJson(client.WaitResponse("snap-1")), "data"),
+      "snapshot");
+  const std::string orig_session_id =
+      std::string{snap1.GetString("session_id").value_or("")};
+  const std::string orig_locator =
+      std::string{snap1.GetString("session_locator").value_or("")};
+  const std::string turn1_id =
+      std::string{snap1.GetString("last_turn_id").value_or("")};
+  const std::string cursor_t1 =
+      std::string{snap1.GetString("active_cursor").value_or("")};
+  REQUIRE_FALSE(orig_locator.empty());
+  REQUIRE_FALSE(turn1_id.empty());
+  REQUIRE_FALSE(cursor_t1.empty());
+
+  // Run turn 2.
+  client.SendRequest("p2", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "second"); });
+  REQUIRE(ParseJson(client.WaitResponse("p2")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+
+  client.SendRequest("snap-2", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "full");
+  });
+  const auto snap2 = RequireField(
+      RequireField(ParseJson(client.WaitResponse("snap-2")), "data"),
+      "snapshot");
+  const std::string cursor_t2 =
+      std::string{snap2.GetString("active_cursor").value_or("")};
+  REQUIRE(cursor_t2 != cursor_t1);
+
+  // 1. Fork attached session at turn1_id into wt2 without mutating source.
+  client.SendRequest("fork-1", "fork_session", [&](json::Writer& w) {
+    w.Field("up_to_turn_id", turn1_id);
+    w.Field("target_cwd", wt2.Path());
+  });
+  const auto f1_resp = ParseJson(client.WaitResponse("fork-1"));
+  REQUIRE(f1_resp.GetBool("success") == true);
+  const auto f1_data = RequireField(f1_resp, "data");
+  const std::string f1_id =
+      std::string{f1_data.GetString("session_id").value_or("")};
+  const std::string f1_loc =
+      std::string{f1_data.GetString("session_locator").value_or("")};
+  CHECK_FALSE(f1_id.empty());
+  CHECK(f1_id != orig_session_id);
+  CHECK_FALSE(f1_loc.empty());
+  CHECK(f1_loc != orig_locator);
+  CHECK(f1_data.GetString("active_cursor") == cursor_t1);
+
+  // Attached session is NOT replaced or mutated.
+  client.SendRequest("snap-3", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "metadata_only");
+  });
+  const auto snap3 = RequireField(
+      RequireField(ParseJson(client.WaitResponse("snap-3")), "data"),
+      "snapshot");
+  CHECK(snap3.GetString("session_id") == orig_session_id);
+  CHECK(snap3.GetString("active_cursor") == cursor_t2);
+
+  // Verify forked file header on disk.
+  {
+    const std::string raw = ReadFile(f1_loc);
+    const auto nl = raw.find('\n');
+    REQUIRE(nl != std::string::npos);
+    const auto hdr = ParseJson(raw.substr(0, nl));
+    CHECK(hdr.GetString("id") == f1_id);
+    CHECK(hdr.GetString("cwd") == wt2.Path());
+    CHECK(hdr.GetString("parent_session") == orig_locator);
+  }
+
+  // 2. Fork by source_locator + up_to_entry_id.
+  client.SendRequest("fork-2", "fork_session", [&](json::Writer& w) {
+    w.Field("source_locator", orig_locator);
+    w.Field("up_to_entry_id", cursor_t1);
+  });
+  const auto f2_resp = ParseJson(client.WaitResponse("fork-2"));
+  REQUIRE(f2_resp.GetBool("success") == true);
+  CHECK(RequireField(f2_resp, "data").GetString("active_cursor") == cursor_t1);
+
+  // 3. Reject conflicting boundary params.
+  client.SendRequest("fork-bad", "fork_session", [&](json::Writer& w) {
+    w.Field("up_to_turn_id", turn1_id);
+    w.Field("up_to_entry_id", cursor_t1);
+  });
+  const auto fbad_resp = ParseJson(client.WaitResponse("fork-bad"));
+  CHECK(fbad_resp.GetBool("success") == false);
+  CHECK(fbad_resp.GetString("error_code") == "invalid_argument");
 
   client.Close();
 }

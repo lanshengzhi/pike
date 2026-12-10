@@ -212,8 +212,7 @@ TEST_CASE(
     const auto data = RequireField(resp, "data");
     CHECK(data.GetUint64("protocol_version") == kHostProtocolVersion);
     CHECK_FALSE(data.GetString("pike_version").value_or("").empty());
-    CHECK(RequireArray(data, "capabilities").size() ==
-          kM1HostCapabilities.size());
+    CHECK(RequireArray(data, "capabilities").size() == kHostCapabilityCount);
   }
 
   // 3. Unsupported protocol_version on daemon_attach fails fast.
@@ -736,6 +735,187 @@ TEST_CASE(
     ctl.SendRequest("ls-end", "daemon_list_sessions");
     const auto ls = ParseJson(ctl.WaitResponse("ls-end"));
     CHECK(RequireArray(JsonPath(ls, "data"), "sessions").empty());
+  }
+}
+
+TEST_CASE(
+    "Resident Daemon Host Protocol: concurrent daemon_fork_session while "
+    "blocked on Tool Approval and unhosted disk fork") {
+  IsolatedCliEnv cli;
+  TempDir wt2;
+  EventLoop loop;
+
+  const std::string sse_dir = cli.Root() + "/mock_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse", MakeMockSimpleText("Turn 1 committed."));
+  WriteFile(sse_dir + "/turn-1.sse",
+            MakeMockBashTurn("call_bash_fork", "echo approved-after-fork"));
+  WriteFile(sse_dir + "/turn-2.sse",
+            MakeMockSimpleText("Turn 2 finished after approval."));
+
+  ScopedTestDaemon daemon{
+      loop,
+      cli,
+      {"--no-mcp"},
+      {"PIKE_MOCK_SSE_DIR=" + sse_dir,
+       "PIKE_MOCK_MODELS=[{\"id\":\"mock-a\",\"provider\":\"mock\","
+       "\"context_window\":128000}]"}};
+
+  std::string source_locator;
+  std::string turn1_id;
+  std::string cursor_t1;
+
+  // Attach Client A to a keyed persisted session with approval_required.
+  {
+    HostTestClient c{loop};
+    REQUIRE(c.ConnectUnix(daemon.sock));
+    c.SendRequest("att-src", "daemon_attach", [&](json::Writer& w) {
+      w.Field("key", "src-key");
+      w.Field("protocol_version", kHostProtocolVersion);
+      w.Field("history_projection", "full");
+      w.BeginObject("session_spec");
+      w.Field("session_mode", "new");
+      w.Field("cwd", cli.Root());
+      w.Field("provider", "mock");
+      w.Field("model", "mock/mock-a");
+      w.Field("no_mcp", true);
+      w.BeginObject("execution_policy");
+      w.Field("preset", "approval_required");
+      w.EndObject();
+      w.EndObject();
+    });
+    const auto att = ParseJson(c.WaitResponse("att-src"));
+    REQUIRE(att.GetBool("success") == true);
+    bool has_fork_session = false;
+    bool has_concurrent_fork = false;
+    for (const auto& elem :
+         RequireArray(RequireField(att, "data"), "capabilities")) {
+      const auto sv = elem.AsString();
+      if (sv && *sv == "fork_session") has_fork_session = true;
+      if (sv && *sv == "concurrent_fork") has_concurrent_fork = true;
+    }
+    CHECK(has_fork_session);
+    CHECK_FALSE(has_concurrent_fork);
+    (void)c.WaitEvent("snapshot");
+
+    // Turn 1: complete normally.
+    c.SendRequest("p1", "submit_prompt",
+                  [](json::Writer& w) { w.Field("prompt", "first turn"); });
+    REQUIRE(ParseJson(c.WaitResponse("p1")).GetBool("success") == true);
+    (void)c.WaitPatch("run_finished");
+
+    c.SendRequest("snap-1", "get_snapshot", [](json::Writer& w) {
+      w.Field("history_projection", "full");
+    });
+    const auto snap1 = RequireField(
+        RequireField(ParseJson(c.WaitResponse("snap-1")), "data"), "snapshot");
+    source_locator =
+        std::string{snap1.GetString("session_locator").value_or("")};
+    turn1_id = std::string{snap1.GetString("last_turn_id").value_or("")};
+    cursor_t1 = std::string{snap1.GetString("active_cursor").value_or("")};
+    REQUIRE_FALSE(source_locator.empty());
+    REQUIRE_FALSE(turn1_id.empty());
+    REQUIRE_FALSE(cursor_t1.empty());
+
+    // Turn 2: start run and wait until blocked on Tool Approval.
+    c.SendRequest("p2", "submit_prompt",
+                  [](json::Writer& w) { w.Field("prompt", "second turn"); });
+    REQUIRE(ParseJson(c.WaitResponse("p2")).GetBool("success") == true);
+    const auto hr = ParseJson(c.WaitHostRequest("tool_approval"));
+    const std::string hr_id = std::string{hr.GetString("id").value_or("")};
+    REQUIRE_FALSE(hr_id.empty());
+
+    // While Client A is blocked on Tool Approval, Client B forks concurrently
+    // by source_key AND by source_locator!
+    {
+      HostTestClient ctl{loop};
+      REQUIRE(ctl.ConnectUnix(daemon.sock));
+
+      ctl.SendRequest("fork-key", "daemon_fork_session", [&](json::Writer& w) {
+        w.Field("source_key", "src-key");
+        w.Field("up_to_turn_id", turn1_id);
+        w.Field("target_cwd", wt2.Path());
+      });
+      const auto fk = ParseJson(ctl.WaitResponse("fork-key"));
+      REQUIRE(fk.GetBool("success") == true);
+      const auto fk_data = RequireField(fk, "data");
+      const std::string fk_loc =
+          std::string{fk_data.GetString("session_locator").value_or("")};
+      CHECK_FALSE(fk_data.GetString("session_id").value_or("").empty());
+      CHECK_FALSE(fk_loc.empty());
+      CHECK(fk_loc != source_locator);
+      CHECK(fk_data.GetString("active_cursor") == cursor_t1);
+
+      // Verify forked file header on disk.
+      const std::string raw = ReadFile(fk_loc);
+      const auto nl = raw.find('\n');
+      REQUIRE(nl != std::string::npos);
+      const auto hdr = ParseJson(raw.substr(0, nl));
+      CHECK(hdr.GetString("cwd") == wt2.Path());
+      CHECK(hdr.GetString("parent_session") == source_locator);
+
+      // Fork concurrently by source_locator while source is still hosted and
+      // blocked on Tool Approval.
+      ctl.SendRequest("fork-loc", "daemon_fork_session", [&](json::Writer& w) {
+        w.Field("source_locator", source_locator);
+        w.Field("target_cwd", wt2.Path());
+      });
+      const auto fl = ParseJson(ctl.WaitResponse("fork-loc"));
+      REQUIRE(fl.GetBool("success") == true);
+      CHECK_FALSE(RequireField(fl, "data")
+                      .GetString("session_locator")
+                      .value_or("")
+                      .empty());
+    }
+
+    // Also verify attached Host Protocol `fork_session` while blocked!
+    c.SendRequest("fork-attached", "fork_session", [&](json::Writer& w) {
+      w.Field("up_to_turn_id", turn1_id);
+      w.Field("target_cwd", wt2.Path());
+    });
+    const auto fa = ParseJson(c.WaitResponse("fork-attached"));
+    REQUIRE(fa.GetBool("success") == true);
+    CHECK(RequireField(fa, "data").GetString("active_cursor") == cursor_t1);
+
+    // Approve the tool call and verify the source run finishes undisturbed!
+    c.SendHostResponseOk(
+        hr_id, [](json::Writer& w) { w.Field("decision", "accept"); });
+    const auto fin2 = ParseJson(c.WaitPatch("run_finished"));
+    CHECK(JsonPath(fin2, "patch").GetString("outcome") == "completed");
+  }
+
+  // Close the hosted session so source_locator is now unhosted on disk.
+  {
+    HostTestClient ctl{loop};
+    REQUIRE(ctl.ConnectUnix(daemon.sock));
+    ctl.SendRequest("close-src", "daemon_close_session",
+                    [](json::Writer& w) { w.Field("key", "src-key"); });
+    REQUIRE(ParseJson(ctl.WaitResponse("close-src")).GetBool("success") ==
+            true);
+
+    // Unhosted disk fork by source_locator + up_to_entry_id.
+    ctl.SendRequest("fork-disk", "daemon_fork_session", [&](json::Writer& w) {
+      w.Field("source_locator", source_locator);
+      w.Field("up_to_entry_id", cursor_t1);
+      w.Field("target_cwd", wt2.Path());
+    });
+    const auto fd = ParseJson(ctl.WaitResponse("fork-disk"));
+    REQUIRE(fd.GetBool("success") == true);
+    CHECK(RequireField(fd, "data").GetString("active_cursor") == cursor_t1);
+
+    // Error cases: missing source, unknown source_key.
+    ctl.SendRequest("fork-missing", "daemon_fork_session",
+                    [](json::Writer& w) { w.Field("target_cwd", "/tmp"); });
+    const auto fm = ParseJson(ctl.WaitResponse("fork-missing"));
+    CHECK(fm.GetBool("success") == false);
+    CHECK(fm.GetString("error_code") == "invalid_argument");
+
+    ctl.SendRequest("fork-unknown", "daemon_fork_session", [](json::Writer& w) {
+      w.Field("source_key", "no-such-session");
+    });
+    const auto fu = ParseJson(ctl.WaitResponse("fork-unknown"));
+    CHECK(fu.GetBool("success") == false);
+    CHECK(fu.GetString("error_code") == "not_found");
   }
 }
 
