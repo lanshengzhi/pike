@@ -1147,7 +1147,7 @@ std::string FormatSessionListRow(const SessionOverlay& s, std::size_t i,
   }
   const std::string& raw = !sum.name.empty()            ? sum.name
                            : !sum.first_message.empty() ? sum.first_message
-                           : !sum.title.empty() ? sum.title
+                           : !sum.title.empty()         ? sum.title
                                                 : std::string{"(untitled)"};
   const std::string msg = TruncateToWidth(
       SanitizeUntrustedOneLine(raw),
@@ -1521,7 +1521,7 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
                          : "  No named sessions here (Ctrl+N all, Tab all "
                            "dirs).")
               : !s.list.filter.Empty() ? "  No matching sessions."
-              : s.all_dirs ? "  No sessions found."
+              : s.all_dirs             ? "  No sessions found."
                            : "  No sessions in current folder (Tab to view "
                              "all).");
   } else {
