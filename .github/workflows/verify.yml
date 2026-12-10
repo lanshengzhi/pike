@@ -21,16 +21,15 @@ jobs:
         run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
       - name: Script self-tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
-      - name: Install clang-format-23
+      - name: Install clang-format 23.1.5 (pip pin)
+        # apt.llvm.org ships floating patch snapshots whose formatting can
+        # drift (23.1.8 formats differently from 23.1.5) — pin the exact
+        # release so CI and local runs are byte-identical.
         run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-23.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-format-23
-      - name: Formatting (clang-format-23)
-        run: PIKE_CLANG_FORMAT=clang-format-23 python3 scripts/check_format.py
+          python3 -m venv /tmp/clang-tools
+          /tmp/clang-tools/bin/pip install -q clang-format==23.1.5
+      - name: Formatting (clang-format 23.1.5)
+        run: PIKE_CLANG_FORMAT=/tmp/clang-tools/bin/clang-format python3 scripts/check_format.py
 
   static-analysis:
     name: Static analysis (Clang 23)
@@ -40,7 +39,7 @@ jobs:
       CXX: clang++-23
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain and clang-tidy-23
+      - name: Install toolchain (clang-23) and pinned clang-tidy 23.1.5
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
@@ -48,7 +47,9 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache lld libcurl4-openssl-dev clang-23 clang-tidy-23
+            ninja-build ccache lld libcurl4-openssl-dev clang-23
+          python3 -m venv /tmp/clang-tools
+          /tmp/clang-tools/bin/pip install -q clang-tidy==23.1.5
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
         with:
@@ -60,7 +61,7 @@ jobs:
       - name: Check public header self-containment (Clang)
         run: python3 scripts/check_headers.py -p build/clang
       - name: Run clang-tidy
-        run: PIKE_CLANG_TIDY=clang-tidy-23 python3 scripts/check_tidy.py -p build/clang
+        run: PIKE_CLANG_TIDY=/tmp/clang-tools/bin/clang-tidy python3 scripts/check_tidy.py -p build/clang
 
   verify:
     name: ${{ matrix.compiler }} · ${{ matrix.build_type }} · ${{ matrix.cache }} cache
