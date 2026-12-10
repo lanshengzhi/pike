@@ -45,6 +45,7 @@ enum class OverlayKind : std::uint8_t {
   kProvider,
   kSession,
   kTree,
+  kStructuredQuestion,
 };
 
 enum class SimpleSelectorKind : std::uint8_t { kFork = 0, kTrust };
@@ -252,6 +253,11 @@ struct DeleteSessionIntent {
   bool all_dirs{false};
 };
 
+struct ResolveStructuredQuestionIntent {
+  std::string interaction_id{};
+  pike::tools::StructuredQuestionResponse response{};
+};
+
 using OverlayIntent = std::variant<
     AcceptCompletionIntent, RefreshCompletionIntent, ForkSessionIntent,
     SetProjectTrustIntent, ThemeIntent, SetModelThinkingLevelIntent,
@@ -260,7 +266,7 @@ using OverlayIntent = std::variant<
     ProviderLoginIntent, ProviderCommandIntent, ProviderAddIntent,
     CopyTreeNodeIntent, SwitchBranchIntent, SetEntryLabelIntent,
     SelectSessionIntent, ToggleSessionScopeIntent, RenameSessionIntent,
-    DeleteSessionIntent>;
+    DeleteSessionIntent, ResolveStructuredQuestionIntent>;
 
 struct OverlayKeyResult {
   bool handled{false};
@@ -504,11 +510,26 @@ struct TreeOverlay {
   TextInputState summary_input{}, label_input{};
 };
 
+struct StructuredQuestionDraft {
+  std::size_t cursor{0};
+  std::vector<bool> selected_options{};
+  TextInputState custom_input{};
+};
+
+struct StructuredQuestionOverlay {
+  std::string interaction_id{};
+  pike::tools::StructuredQuestionRequest request{};
+  std::size_t question_index{0};
+  std::vector<StructuredQuestionDraft> drafts{};
+  std::string error_message{};
+};
+
 using OverlayVariant =
     std::variant<std::monostate, CompletionOverlay, HotkeysOverlay,
                  SimpleSelectorOverlay, SettingsOverlay, ModelOverlay,
                  ScopedModelsOverlay, ThinkingOverlay, McpOverlay,
-                 ProviderOverlay, SessionOverlay, TreeOverlay>;
+                 ProviderOverlay, SessionOverlay, TreeOverlay,
+                 StructuredQuestionOverlay>;
 
 }  // namespace overlay_storage
 
@@ -582,6 +603,11 @@ class OverlayEngine {
                    std::string_view current_session_id = {});
   void RefreshSession(std::vector<pike::session::SessionSummary> sessions,
                       bool all_dirs);
+  void OpenStructuredQuestion(std::string interaction_id,
+                              pike::tools::StructuredQuestionRequest request);
+  [[nodiscard]] std::optional<std::string_view> ActiveStructuredQuestionId()
+      const noexcept;
+  void SetStructuredQuestionError(std::string error_message);
 
   [[nodiscard]] std::optional<OverlaySpec> BuildModalOverlay(
       const pike::session::ReadModelBase& base, const Theme& theme,

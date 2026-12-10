@@ -30,6 +30,7 @@ constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/model", "switch the active model", false},
     {"/name", "set or show the session display name", true},
     {"/new", "start a new session", false},
+    {"/plan", "toggle Plan Mode or run a prompt in Plan Mode", true},
     {"/provider", "manage LLM providers and credentials", false},
     {"/quit", "leave the TUI", true},
     {"/reload", "reload settings, context files, skills, prompts, and MCP",

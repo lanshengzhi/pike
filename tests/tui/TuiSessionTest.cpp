@@ -1356,3 +1356,345 @@ TEST_CASE(
     Has(h.vt, {"Session statistics", "$0.0033 (estimated)"});
   }
 }
+
+TEST_CASE("TuiSession: Plan Mode indicator, /plan routing, and completion") {
+  SUBCASE("/plan completion, toggle, on/off, prompt, and ReadModel sync") {
+    TuiHarness h{{ChatTurn("plan reply ready")}};
+    REQUIRE_FALSE(h.channel->Snapshot().plan_mode);
+    CHECK_FALSE(h.vt.Contains("[PLAN]"));
+
+    // Tab completion advertises /plan.
+    h.Type("/pl\t");
+    CHECK(h.vt.Contains("/plan"));
+    h.Type("\x15");
+
+    // Bare /plan toggles Plan Mode on without running a prompt.
+    h.SubmitLine("/plan");
+    CHECK(h.channel->Snapshot().plan_mode);
+    CHECK(h.channel->Snapshot().prompt_runs == 0U);
+    CHECK(h.vt.Contains("[PLAN]"));
+
+    // /plan off disables Plan Mode without running a prompt.
+    h.SubmitLine("/plan off");
+    CHECK_FALSE(h.channel->Snapshot().plan_mode);
+    CHECK(h.channel->Snapshot().prompt_runs == 0U);
+    CHECK_FALSE(h.vt.Contains("[PLAN]"));
+
+    // /plan on enables Plan Mode without running a prompt.
+    h.SubmitLine("/plan on");
+    CHECK(h.channel->Snapshot().plan_mode);
+    CHECK(h.channel->Snapshot().prompt_runs == 0U);
+    CHECK(h.vt.Contains("[PLAN]"));
+
+    // Direct SessionChannel SetPlanMode(false) updates TUI with zero TUI-local
+    // state.
+    REQUIRE(h.channel
+                ->Submit(pike::session::SessionCommand{
+                    pike::session::SetPlanMode{.plan_mode = false}})
+                .has_value());
+    CHECK_FALSE(h.channel->Snapshot().plan_mode);
+    CHECK_FALSE(h.vt.Contains("[PLAN]"));
+
+    // /plan <prompt> enables Plan Mode and submits the prompt.
+    h.SubmitAndWait("/plan draft a migration plan", "plan reply ready");
+    CHECK(h.channel->Snapshot().plan_mode);
+    CHECK(h.channel->Snapshot().prompt_runs == 1U);
+    CHECK(h.vt.Contains("[PLAN]"));
+  }
+}
+
+TEST_CASE(
+    "TuiSession: Task Checklist and Proposed Plan streaming, branch switch, "
+    "and reload") {
+  SUBCASE(
+      "todo_list progress, live-streaming and committed proposed_plan, branch "
+      "switch, and reload") {
+    // Turn 1: update_todo with 1/3 completed.
+    const std::string t1 =
+        StreamBuilder{}
+            .ChatToolCallDelta(
+                0, "tc_todo_1", "update_todo",
+                R"({"explanation":"Phase 1","items":[{"id":"t1","text":"Inspect module","status":"completed"},{"id":"t2","text":"Write tests","status":"in_progress"},{"id":"t3","text":"Ship patch","status":"pending"}]})")
+            .ChatDelta({}, {}, "tool_calls")
+            .ChatDone()
+            .Build();
+    // Turn 2: chunked propose_plan streaming + commit, plus second update_todo
+    // to 2/3.
+    const std::string t2 =
+        StreamBuilder{}
+            .ChatToolCallDelta(0, "tc_plan_1", "propose_plan",
+                               R"({"title":"Migration Plan","plan_mark)")
+            .ChatToolCallDelta(
+                0, "tc_plan_1", "",
+                R"(down":"## Steps\n\n- Step one live\n- Roll out safely"})")
+            .ChatDelta({}, {}, "tool_calls")
+            .ChatDone()
+            .Build();
+    const std::string t3 =
+        StreamBuilder{}
+            .ChatToolCallDelta(
+                0, "tc_todo_2", "update_todo",
+                R"({"explanation":"Phase 2","items":[{"id":"t1","text":"Inspect module","status":"completed"},{"id":"t2","text":"Write tests","status":"completed"},{"id":"t3","text":"Ship patch","status":"in_progress"}]})")
+            .ChatDelta({}, {}, "tool_calls")
+            .ChatDone()
+            .Build();
+    const std::string t4 = ChatTurn("plan and checklist ready");
+
+    TuiHarness h{{t1, t2, t3, t4}, ModeOpts("fullscreen"), 110, 32};
+
+    bool saw_streaming_plan_on_screen = false;
+    auto sub =
+        h.channel->Subscribe([&](const pike::session::ReadModelEvent& ev) {
+          const auto* patch = std::get_if<pike::session::ReadModelPatch>(&ev);
+          if (!patch) return;
+          if (const auto* d = std::get_if<pike::session::ProposedPlanDelta>(
+                  &patch->payload)) {
+            if (d->streaming && !d->plan_markdown.empty() &&
+                h.vt.Contains("Migration Plan") && h.vt.Contains("streaming")) {
+              saw_streaming_plan_on_screen = true;
+            }
+          }
+        });
+
+    h.SubmitAndWait("plan the migration", "plan and checklist ready");
+    sub.Reset();
+
+    // Streaming Proposed Plan was rendered live before commit.
+    CHECK(saw_streaming_plan_on_screen);
+
+    // Committed Proposed Plan & updated Task Checklist (2/3) are visible.
+    Has(h.vt, {"Tasks (2/3)", "Inspect module", "Write tests", "Ship patch",
+               "Proposed Plan", "Migration Plan", "Roll out safely"});
+    CHECK_FALSE(h.vt.Contains("(streaming)"));
+
+    const std::string leaf_cursor = h.channel->Snapshot().active_cursor;
+    const std::string locator = h.channel->Snapshot().session_locator;
+    REQUIRE_FALSE(leaf_cursor.empty());
+    REQUIRE_FALSE(locator.empty());
+
+    // Branch switch to root clears both Task Checklist and Proposed Plan.
+    h.SubmitLine("/tree root");
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().active_cursor.empty() &&
+             !h.vt.Contains("Tasks (2/3)") && !h.vt.Contains("Migration Plan");
+    }));
+    Lacks(h.vt, {"Tasks (2/3)", "Migration Plan", "Roll out safely"});
+
+    // Branch switch back to leaf restores both Task Checklist and Proposed
+    // Plan.
+    h.SubmitLine("/tree " + leaf_cursor);
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().active_cursor == leaf_cursor &&
+             h.vt.Contains("Tasks (2/3)") && h.vt.Contains("Migration Plan");
+    }));
+    Has(h.vt,
+        {"Tasks (2/3)", "Proposed Plan", "Migration Plan", "Roll out safely"});
+
+    // Reloading the persisted session into a fresh TuiSession stays
+    // synchronized.
+    h.session->Stop();
+    h.session.reset();
+    h.channel.reset();
+
+    pike::frontend::SessionChannel::Options reload_opts;
+    reload_opts.resources.cwd = h.workspace.Path();
+    reload_opts.session = pike::session::SessionOpenSpec::Open(locator);
+    reload_opts.provider_override = "mock";
+    reload_opts.offline = true;
+    auto reloaded_ch =
+        pike::frontend::SessionChannel::Open(std::move(reload_opts));
+    REQUIRE(reloaded_ch.has_value());
+
+    VirtualTerminal vt2{110, 32};
+    pike::tui::TuiSession tui2{**reloaded_ch, vt2, ModeOpts("fullscreen"), 110,
+                               32};
+    tui2.Start();
+    Has(vt2, {"Tasks (2/3)", "Inspect module", "Write tests", "Ship patch",
+              "Proposed Plan", "Migration Plan", "Roll out safely"});
+    tui2.Stop();
+  }
+}
+
+TEST_CASE(
+    "TuiSession: StructuredQuestion OverlayEngine modal and OSC 7501 "
+    "kQuestion") {
+  auto last_osc7501 = [](const VirtualTerminal& vt) -> std::string {
+    std::string last;
+    for (const auto& osc : vt.OscPayloads()) {
+      if (osc.starts_with("7501;")) last = osc;
+    }
+    return last;
+  };
+
+  SUBCASE("single-select, OSC 7501 kQuestion, and settlement") {
+    ScopedEnv env_ps{"PIKE_PROGRAM_STATUS", "1"};
+    const std::string ask_turn =
+        StreamBuilder{}
+            .ChatToolCallDelta(
+                0, "tc_ask_1", "ask_user",
+                R"({"questions":[{"id":"db","header":"Database","question":"Which database engine?","options":[{"label":"SQLite","description":"Embedded file DB","value":"sqlite"},{"label":"Postgres","description":"Client-server SQL","value":"postgres"}],"allow_custom_answer":false,"required":true}]})")
+            .ChatDelta({}, {}, "tool_calls")
+            .ChatDone()
+            .Build();
+    TuiHarness h{{ask_turn, ChatTurn("using postgres")},
+                 ModeOpts("fullscreen"),
+                 100,
+                 30};
+
+    h.SubmitLine("pick a database");
+    REQUIRE(h.WaitUntil([&] {
+      return !h.channel->Snapshot().pending_interactions.empty() &&
+             h.vt.Contains("Which database engine?");
+    }));
+
+    // Modal renders question & options, does not offer custom answer when
+    // disallowed, and emits OSC 7501 blocked kind=question.
+    Has(h.vt, {"Database", "Which database engine?", "SQLite", "Postgres"});
+    CHECK_FALSE(h.vt.Contains("Custom answer"));
+    CHECK(last_osc7501(h.vt).find("state=blocked:app=pike:kind=question") !=
+          std::string::npos);
+
+    // Move Down to Postgres and confirm with Enter.
+    h.Type("\x1b[B\r");
+    h.WaitQuiescent("using postgres");
+    CHECK(h.channel->Snapshot().pending_interactions.empty());
+    CHECK_FALSE(h.vt.Contains("Which database engine?"));
+    CHECK(last_osc7501(h.vt).find("state=blocked") == std::string::npos);
+
+    // Verify tool execution record captured the selected value.
+    bool found_postgres = false;
+    for (const auto* rec :
+         pike::session::ActiveLineageRecords(h.channel->Snapshot())) {
+      if (!rec || !rec->record) continue;
+      if (const auto* te = std::get_if<pike::session::ToolExecutionRecord>(
+              rec->record.get());
+          te && te->tool_name == "ask_user" && te->success) {
+        found_postgres = te->content.find("postgres") != std::string::npos;
+      }
+    }
+    CHECK(found_postgres);
+  }
+
+  SUBCASE("multi-select with inline validation_error keeps modal and state") {
+    ScopedEnv env_ps{"PIKE_PROGRAM_STATUS", "1"};
+    const std::string ask_turn =
+        StreamBuilder{}
+            .ChatToolCallDelta(
+                0, "tc_ask_multi", "ask_user",
+                R"({"questions":[{"id":"checks","header":"Checks","question":"Select at least two checks","options":[{"label":"Unit","description":"Unit tests","value":"unit"},{"label":"Sanitize","description":"ASan/UBSan","value":"asan"},{"label":"Lint","description":"clang-tidy","value":"lint"}],"multi_select":true,"min_selections":2,"allow_custom_answer":false,"required":true}]})")
+            .ChatDelta({}, {}, "tool_calls")
+            .ChatDone()
+            .Build();
+    TuiHarness h{{ask_turn, ChatTurn("checks configured")},
+                 ModeOpts("fullscreen"),
+                 100,
+                 30};
+
+    h.SubmitLine("configure checks");
+    REQUIRE(h.WaitUntil([&] {
+      return !h.channel->Snapshot().pending_interactions.empty() &&
+             h.vt.Contains("Select at least two checks");
+    }));
+
+    // Select only 1 option (Space) and attempt Enter -> validation_error
+    // displayed inline without closing modal or losing selection.
+    h.Type(" \r");
+    REQUIRE(h.WaitUntil([&] {
+      return h.vt.Contains("at least 2") &&
+             h.vt.Contains("Select at least two checks") &&
+             !h.channel->Snapshot().pending_interactions.empty();
+    }));
+
+    // Move Down to Sanitize, toggle Space (now 2 selected), and press Enter.
+    h.Type("\x1b[B \r");
+    h.WaitQuiescent("checks configured");
+    CHECK(h.channel->Snapshot().pending_interactions.empty());
+    CHECK(last_osc7501(h.vt).find("state=blocked") == std::string::npos);
+
+    bool found_both = false;
+    for (const auto* rec :
+         pike::session::ActiveLineageRecords(h.channel->Snapshot())) {
+      if (!rec || !rec->record) continue;
+      if (const auto* te = std::get_if<pike::session::ToolExecutionRecord>(
+              rec->record.get());
+          te && te->tool_name == "ask_user" && te->success) {
+        found_both = te->content.find("unit") != std::string::npos &&
+                     te->content.find("asan") != std::string::npos;
+      }
+    }
+    CHECK(found_both);
+  }
+
+  SUBCASE("custom answer when allow_custom_answer is true") {
+    const std::string ask_turn =
+        StreamBuilder{}
+            .ChatToolCallDelta(
+                0, "tc_ask_custom", "ask_user",
+                R"({"questions":[{"id":"region","header":"Region","question":"Target deployment region?","options":[{"label":"us-east","description":"Virginia"}],"allow_custom_answer":true,"required":true}]})")
+            .ChatDelta({}, {}, "tool_calls")
+            .ChatDone()
+            .Build();
+    TuiHarness h{{ask_turn, ChatTurn("deployed to eu-west")},
+                 ModeOpts("fullscreen"),
+                 100,
+                 30};
+
+    h.SubmitLine("deploy");
+    REQUIRE(h.WaitUntil([&] {
+      return !h.channel->Snapshot().pending_interactions.empty() &&
+             h.vt.Contains("Target deployment region?");
+    }));
+    CHECK(h.vt.Contains("Custom answer"));
+
+    // Down to Custom answer row, type "eu-west", press Enter.
+    h.Type("\x1b[Beu-west\r");
+    h.WaitQuiescent("deployed to eu-west");
+
+    bool found_custom = false;
+    for (const auto* rec :
+         pike::session::ActiveLineageRecords(h.channel->Snapshot())) {
+      if (!rec || !rec->record) continue;
+      if (const auto* te = std::get_if<pike::session::ToolExecutionRecord>(
+              rec->record.get());
+          te && te->tool_name == "ask_user" && te->success) {
+        found_custom = te->content.find("eu-west") != std::string::npos;
+      }
+    }
+    CHECK(found_custom);
+  }
+
+  SUBCASE("cancel with Escape aborts run and clears OSC 7501 kQuestion") {
+    ScopedEnv env_ps{"PIKE_PROGRAM_STATUS", "1"};
+    const std::string ask_turn =
+        StreamBuilder{}
+            .ChatToolCallDelta(
+                0, "tc_ask_cancel", "ask_user",
+                R"({"questions":[{"id":"confirm","header":"Confirm","question":"Proceed with release?","options":[{"label":"Yes","description":"Ship it"}]}]})")
+            .ChatDelta({}, {}, "tool_calls")
+            .ChatDone()
+            .Build();
+    TuiHarness h{{ask_turn, ChatTurn("should not run")},
+                 ModeOpts("fullscreen"),
+                 100,
+                 30};
+
+    h.SubmitLine("release");
+    REQUIRE(h.WaitUntil([&] {
+      return !h.channel->Snapshot().pending_interactions.empty() &&
+             h.vt.Contains("Proceed with release?");
+    }));
+    CHECK(last_osc7501(h.vt).find("state=blocked:app=pike:kind=question") !=
+          std::string::npos);
+
+    // Press Escape to cancel -> Aborted, modal closed, OSC 7501 cleared.
+    h.Type("\x1b");
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().quiescent() &&
+             h.channel->Snapshot().pending_interactions.empty() &&
+             !h.vt.Contains("Proceed with release?");
+    }));
+    CHECK(h.channel->Snapshot().last_outcome ==
+          pike::session::RunOutcome::kAborted);
+    CHECK(last_osc7501(h.vt).find("state=blocked") == std::string::npos);
+  }
+}

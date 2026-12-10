@@ -2268,6 +2268,235 @@ OverlayKeyStep HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
   }
 }
 
+// ---- Structured Question Overlay ------------------------------------------
+
+std::size_t StructuredQuestionRowCount(
+    const pike::tools::StructuredQuestionItem& q) noexcept {
+  return q.options.size() + (q.allow_custom_answer ? 1U : 0U);
+}
+
+OverlaySpec RenderOverlay(StructuredQuestionOverlay& s,
+                          const OverlayRenderCtx& ctx) {
+  if (s.request.questions.empty() ||
+      s.question_index >= s.request.questions.size()) {
+    ModalFrame f{ctx.theme, ctx.screen_w, ctx.screen_h, "Question"};
+    f.Muted("No questions.");
+    f.Footer("Esc cancel");
+    return f.Finish();
+  }
+  const auto& q = s.request.questions[s.question_index];
+  auto& draft = s.drafts[s.question_index];
+  const std::size_t row_count = StructuredQuestionRowCount(q);
+  if (row_count > 0 && draft.cursor >= row_count) {
+    draft.cursor = row_count - 1;
+  }
+
+  std::string title = !pike::TrimAscii(q.header).empty()
+                          ? SanitizeUntrustedOneLine(q.header)
+                          : std::string{"Question"};
+  if (s.request.questions.size() > 1U) {
+    title += " (" + std::to_string(s.question_index + 1U) + "/" +
+             std::to_string(s.request.questions.size()) + ")";
+  }
+  ModalFrame f{ctx.theme, ctx.screen_w, ctx.screen_h, title};
+
+  if (!pike::TrimAscii(q.question).empty()) {
+    f.WrappedBlock(SanitizeUntrustedOutput(q.question), 4, ThemeToken::kText);
+    f.Blank();
+  }
+  if (!s.error_message.empty()) {
+    f.StatusBanner(s.error_message, ThemeToken::kError);
+    f.Blank();
+  }
+  if (q.multi_select) {
+    std::string hint = "Select one or more options";
+    if (q.min_selections.has_value() && *q.min_selections > 0U) {
+      hint = "Select at least " + std::to_string(*q.min_selections) +
+             (*q.min_selections == 1U ? " option" : " options");
+    }
+    f.Muted(hint);
+  }
+
+  const int max_rows = std::max(3, f.avail_body() - 6);
+  const auto [start, end] =
+      ComputeWindow(static_cast<int>(row_count), draft.cursor, max_rows);
+  for (int i = start; i < end; ++i) {
+    const auto idx = static_cast<std::size_t>(i);
+    const bool sel = idx == draft.cursor;
+    if (idx < q.options.size()) {
+      const auto& opt = q.options[idx];
+      const bool checked =
+          idx < draft.selected_options.size() && draft.selected_options[idx];
+      std::string prefix = Cursor(sel, ctx.theme);
+      if (q.multi_select) {
+        prefix += ctx.theme.Fg(checked ? ThemeToken::kAccent : ThemeToken::kDim,
+                               checked ? "[x] " : "[ ] ");
+      } else {
+        prefix += ctx.theme.Fg(checked ? ThemeToken::kAccent : ThemeToken::kDim,
+                               checked ? "(•) " : "( ) ");
+      }
+      std::string line =
+          prefix + Label(sel, SanitizeUntrustedOneLine(opt.label), ctx.theme);
+      if (!pike::TrimAscii(opt.description).empty()) {
+        line += ctx.theme.Fg(ThemeToken::kDim,
+                             " — " + SanitizeUntrustedOneLine(opt.description));
+      }
+      f.ItemRow(sel, line);
+    } else if (q.allow_custom_answer) {
+      std::string line = Cursor(sel, ctx.theme) +
+                         Label(sel, "Custom answer: ", ctx.theme) +
+                         DisplayTextInput(draft.custom_input);
+      if (sel) line += ctx.theme.Fg(ThemeToken::kAccent, "█");
+      f.ItemRow(sel, line);
+    }
+  }
+  if (start > 0 || end < static_cast<int>(row_count)) {
+    f.Muted("  (" + std::to_string(draft.cursor + 1U) + "/" +
+            std::to_string(row_count) + ")");
+  }
+
+  if (draft.cursor < q.options.size()) {
+    const auto& preview = q.options[draft.cursor].preview;
+    if (preview.has_value() && !pike::TrimAscii(*preview).empty()) {
+      f.Blank();
+      f.WrappedBlock(SanitizeUntrustedOutput(*preview), 4, ThemeToken::kDim);
+    }
+  }
+
+  std::string footer =
+      q.multi_select ? "↑/↓ move · Space toggle · Enter submit · Esc cancel"
+                     : "↑/↓ move · Enter select · Esc cancel";
+  if (s.request.questions.size() > 1U) {
+    footer = "Tab next · " + footer;
+  }
+  f.Footer(footer);
+  return f.Finish();
+}
+
+OverlayKeyStep HandleOverlayKey(StructuredQuestionOverlay& s,
+                                const OverlayKeyCtx& ctx) {
+  if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.cancel")) {
+    return IntentStep(
+        ResolveStructuredQuestionIntent{
+            .interaction_id = s.interaction_id,
+            .response =
+                {.outcome =
+                     pike::tools::StructuredQuestionOutcome::kCancelled}},
+        /*close=*/false, /*needs_render=*/true);
+  }
+  if (s.request.questions.empty() ||
+      s.question_index >= s.request.questions.size()) {
+    return HandledStep();
+  }
+
+  if (s.request.questions.size() > 1U) {
+    if (ctx.event.key == Key::kTab && !ctx.event.ctrl && !ctx.event.alt) {
+      s.question_index = StepIndex(s.question_index, s.request.questions.size(),
+                                   ctx.event.shift ? -1 : +1);
+      s.error_message.clear();
+      return HandledStep(/*needs_render=*/true);
+    }
+  }
+
+  const auto& q = s.request.questions[s.question_index];
+  auto& draft = s.drafts[s.question_index];
+  const std::size_t row_count = StructuredQuestionRowCount(q);
+  if (row_count > 0) {
+    if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.up")) {
+      draft.cursor = StepIndex(draft.cursor, row_count, -1);
+      return HandledStep(/*needs_render=*/true);
+    }
+    if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.down")) {
+      draft.cursor = StepIndex(draft.cursor, row_count, +1);
+      return HandledStep(/*needs_render=*/true);
+    }
+    if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.page_up")) {
+      draft.cursor = PageIndex(draft.cursor, row_count, -1);
+      return HandledStep(/*needs_render=*/true);
+    }
+    if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.page_down")) {
+      draft.cursor = PageIndex(draft.cursor, row_count, +1);
+      return HandledStep(/*needs_render=*/true);
+    }
+  }
+
+  const bool on_custom_row =
+      q.allow_custom_answer && draft.cursor == q.options.size();
+
+  if (IsPlainText(ctx.event, " ") && !on_custom_row &&
+      draft.cursor < q.options.size()) {
+    s.error_message.clear();
+    if (q.multi_select) {
+      draft.selected_options[draft.cursor] =
+          !draft.selected_options[draft.cursor];
+    } else {
+      std::fill(draft.selected_options.begin(), draft.selected_options.end(),
+                false);
+      draft.selected_options[draft.cursor] = true;
+      draft.custom_input.Clear();
+    }
+    return HandledStep(/*needs_render=*/true);
+  }
+
+  if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.confirm")) {
+    s.error_message.clear();
+    if (!q.multi_select && !on_custom_row && draft.cursor < q.options.size()) {
+      std::fill(draft.selected_options.begin(), draft.selected_options.end(),
+                false);
+      draft.selected_options[draft.cursor] = true;
+      draft.custom_input.Clear();
+    }
+    if (s.question_index + 1U < s.request.questions.size()) {
+      ++s.question_index;
+      return HandledStep(/*needs_render=*/true);
+    }
+
+    pike::tools::StructuredQuestionResponse resp{
+        .outcome = pike::tools::StructuredQuestionOutcome::kAnswered,
+    };
+    resp.answers.reserve(s.request.questions.size());
+    for (std::size_t qi = 0; qi < s.request.questions.size(); ++qi) {
+      const auto& item = s.request.questions[qi];
+      const auto& d = s.drafts[qi];
+      pike::tools::StructuredQuestionAnswer ans{.question_id = item.id};
+      for (std::size_t oi = 0;
+           oi < item.options.size() && oi < d.selected_options.size(); ++oi) {
+        if (d.selected_options[oi]) {
+          ans.selected_values.emplace_back(item.options[oi].EffectiveValue());
+        }
+      }
+      if (item.allow_custom_answer) {
+        const std::string trimmed =
+            std::string{pike::TrimAscii(d.custom_input.value)};
+        if (!trimmed.empty()) {
+          ans.custom_text = trimmed;
+        }
+      }
+      if (!ans.selected_values.empty() || ans.custom_text.has_value()) {
+        resp.answers.push_back(std::move(ans));
+      }
+    }
+    return IntentStep(
+        ResolveStructuredQuestionIntent{.interaction_id = s.interaction_id,
+                                        .response = std::move(resp)},
+        /*close=*/false, /*needs_render=*/true);
+  }
+
+  if (on_custom_row &&
+      HandleTextInputKey(
+          draft.custom_input, ctx.event, ctx.key_id, ctx.kb,
+          {.allow_ctrl_u = true, .allow_ctrl_w = true, .allow_paste = true})) {
+    s.error_message.clear();
+    if (!q.multi_select && !draft.custom_input.Empty()) {
+      std::fill(draft.selected_options.begin(), draft.selected_options.end(),
+                false);
+    }
+    return HandledStep(/*needs_render=*/true);
+  }
+
+  return HandledStep();
+}
+
 }  // namespace
 
 // ---- OverlayEngine Queries, Openers, Refreshers & Dispatch ----------------
@@ -2300,6 +2529,8 @@ OverlayKind OverlayEngine::ActiveKind() const noexcept {
           return OverlayKind::kSession;
         else if constexpr (std::is_same_v<T, TreeOverlay>)
           return OverlayKind::kTree;
+        else if constexpr (std::is_same_v<T, StructuredQuestionOverlay>)
+          return OverlayKind::kStructuredQuestion;
       },
       active_);
 }
@@ -2531,6 +2762,63 @@ void OverlayEngine::SetProviderError(
     p->probing_message.clear();
     SetProviderBanner(*p, std::move(error_message), ThemeToken::kError);
     if (fallback_mode) p->mode = *fallback_mode;
+  }
+}
+
+void OverlayEngine::OpenStructuredQuestion(
+    std::string interaction_id,
+    pike::tools::StructuredQuestionRequest request) {
+  auto& s = active_.emplace<StructuredQuestionOverlay>();
+  s.interaction_id = std::move(interaction_id);
+  s.request = std::move(request);
+  s.question_index = 0;
+  s.error_message.clear();
+  s.drafts.clear();
+  s.drafts.reserve(s.request.questions.size());
+  for (const auto& q : s.request.questions) {
+    StructuredQuestionDraft d{};
+    d.selected_options.assign(q.options.size(), false);
+    auto match_and_select = [&](std::string_view val) {
+      for (std::size_t i = 0; i < q.options.size(); ++i) {
+        if (val == q.options[i].EffectiveValue() || val == q.options[i].label) {
+          d.selected_options[i] = true;
+          d.cursor = i;
+          return true;
+        }
+      }
+      return false;
+    };
+    if (q.initial_answer.has_value()) {
+      if (const auto* single =
+              std::get_if<std::string>(&q.initial_answer->value)) {
+        if (!match_and_select(*single) && q.allow_custom_answer) {
+          d.custom_input.value = *single;
+          d.cursor = q.options.size();
+        }
+      } else if (const auto* multi = std::get_if<std::vector<std::string>>(
+                     &q.initial_answer->value)) {
+        for (const auto& v : *multi) {
+          if (!match_and_select(v) && q.allow_custom_answer &&
+              d.custom_input.Empty()) {
+            d.custom_input.value = v;
+          }
+        }
+      }
+    }
+    s.drafts.push_back(std::move(d));
+  }
+}
+
+std::optional<std::string_view> OverlayEngine::ActiveStructuredQuestionId()
+    const noexcept {
+  const auto* s = std::get_if<StructuredQuestionOverlay>(&active_);
+  return s != nullptr ? std::optional<std::string_view>{s->interaction_id}
+                      : std::nullopt;
+}
+
+void OverlayEngine::SetStructuredQuestionError(std::string error_message) {
+  if (auto* s = std::get_if<StructuredQuestionOverlay>(&active_)) {
+    s->error_message = std::move(error_message);
   }
 }
 

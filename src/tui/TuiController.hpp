@@ -182,6 +182,7 @@ class TuiController final {
   void ScheduleTerminalProgressKeepalive();
   [[nodiscard]] ProgramStatus ComputeProgramStatus() const;
   void UpdateProgramStatus();
+  void SyncPendingInteractionOverlay();
   void ClearOAuthBlocked();
   void SetPersistentStatus(std::string message,
                            StatusKind kind = StatusKind::kPersistent);
@@ -311,6 +312,9 @@ class TuiController final {
   void RenameSession(const std::string& path, const std::string& new_name,
                      bool all_dirs);
   void DeleteSession(const std::string& path, bool all_dirs);
+  void ResolveStructuredQuestion(
+      const std::string& interaction_id,
+      const pike::tools::StructuredQuestionResponse& response);
   void AcceptCompletion(const CompletionRequest& request,
                         const CompletionItem& item, bool submit);
   void RefreshCompletion(bool allow_exact);
