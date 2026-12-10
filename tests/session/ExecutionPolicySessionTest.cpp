@@ -895,7 +895,6 @@ TEST_CASE(
   });
 
   CHECK_FALSE(coord->Snapshot().plan_mode);
-  CHECK_FALSE(pipe.PlanMode());
 
   // Redundant SetPlanMode(false) is a no-op: no patch, no delta record.
   REQUIRE(coord->Submit(SetPlanMode{.plan_mode = false}).has_value());
@@ -906,7 +905,10 @@ TEST_CASE(
   // one PlanModeChanged patch.
   REQUIRE(coord->Submit(SetPlanMode{.plan_mode = true}).has_value());
   CHECK(coord->Snapshot().plan_mode);
-  CHECK(pipe.PlanMode());
+  CHECK(pipe.EvaluateApprovalRequest(ToolApprovalRequest{
+            .tool_name = "write",
+            .category = ToolCategory::kEditWorkspace,
+            .touches_workspace = true}) == PolicyDisposition::kDeny);
   REQUIRE(observed_plan_mode_patches == std::vector<bool>{true});
   REQUIRE(coord->Snapshot().records.size() == 1U);
   const auto* delta_on = std::get_if<RuntimeContextDeltaRecord>(
@@ -923,7 +925,10 @@ TEST_CASE(
   // Toggle OFF appends a second delta and emits PlanModeChanged(false).
   REQUIRE(coord->Submit(SetPlanMode{.plan_mode = false}).has_value());
   CHECK_FALSE(coord->Snapshot().plan_mode);
-  CHECK_FALSE(pipe.PlanMode());
+  CHECK(pipe.EvaluateApprovalRequest(ToolApprovalRequest{
+            .tool_name = "write",
+            .category = ToolCategory::kEditWorkspace,
+            .touches_workspace = true}) == PolicyDisposition::kAsk);
   REQUIRE(observed_plan_mode_patches == std::vector<bool>{true, false});
   REQUIRE(coord->Snapshot().records.size() == 2U);
   const auto* delta_off = std::get_if<RuntimeContextDeltaRecord>(
@@ -964,14 +969,12 @@ TEST_CASE(
   // Bare `/plan` toggles false -> true without starting a Prompt Run.
   REQUIRE(coord->Submit(SubmitPrompt{"/plan"}).has_value());
   CHECK(coord->Snapshot().plan_mode);
-  CHECK(pipe.PlanMode());
   CHECK(coord->Snapshot().prompt_runs == 0U);
   CHECK(rt.Inference().RecordedRequests().empty());
 
   // Bare `/plan` toggles true -> false without starting a Prompt Run.
   REQUIRE(coord->Submit(SubmitPrompt{"  /plan  "}).has_value());
   CHECK_FALSE(coord->Snapshot().plan_mode);
-  CHECK_FALSE(pipe.PlanMode());
   CHECK(coord->Snapshot().prompt_runs == 0U);
 
   // `/plan on` sets true; redundant `/plan on` is a no-op.
@@ -990,7 +993,6 @@ TEST_CASE(
   // `/plan <prompt>` enables Plan Mode and runs `<prompt>` directly.
   REQUIRE(PromptSync(loop, *coord, "/plan design the refactor").has_value());
   CHECK(coord->Snapshot().plan_mode);
-  CHECK(pipe.PlanMode());
   CHECK(coord->Snapshot().prompt_runs == 1U);
   REQUIRE(rt.Inference().RecordedRequests().size() == 1U);
   bool saw_stripped_prompt = false;

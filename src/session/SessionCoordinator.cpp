@@ -2029,6 +2029,23 @@ std::optional<std::string> ParseCompactSlashCommand(std::string_view raw) {
 }
 
 }  // namespace
+Result<void> SessionCoordinator::Impl::AdmitOrEnqueuePrompt(
+    const SubmitPrompt& command) {
+  if (HasActiveWork()) {
+    return EnqueuePrompt(command);
+  }
+  const auto weak = lifetime.Weak();
+  const std::string expanded = ExpandUserPrompt(command.prompt);
+  const std::string turn_id = detail::GenerateSessionId();
+  last_run_error.reset();
+  Publish(PromptAdmitted{.prompt = expanded, .turn_id = turn_id});
+  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+    return Ok();
+  }
+  StartPromptRun(turn_id, expanded, command.images);
+  return Ok();
+}
+
 Result<void> SessionCoordinator::Impl::SubmitPromptRun(
     const SubmitPrompt& command) {
   if (const auto parsed_plan =
@@ -2049,18 +2066,7 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
     }
     SubmitPrompt rewritten = command;
     rewritten.prompt = *parsed_plan->follow_on_prompt;
-    if (HasActiveWork()) {
-      return EnqueuePrompt(rewritten);
-    }
-    const std::string expanded = ExpandUserPrompt(rewritten.prompt);
-    const std::string turn_id = detail::GenerateSessionId();
-    last_run_error.reset();
-    Publish(PromptAdmitted{.prompt = expanded, .turn_id = turn_id});
-    if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-      return Ok();
-    }
-    StartPromptRun(turn_id, expanded, rewritten.images);
-    return Ok();
+    return AdmitOrEnqueuePrompt(rewritten);
   }
   if (command.reject_if_busy &&
       (HasActiveWork() || !broker.State().queued_prompts.empty())) {
@@ -2077,19 +2083,7 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
           CompactSession{.instructions = std::move(*compact_instructions)});
     }
   }
-  if (HasActiveWork()) {
-    return EnqueuePrompt(command);
-  }
-  const auto weak = lifetime.Weak();
-  const std::string expanded = ExpandUserPrompt(command.prompt);
-  const std::string turn_id = detail::GenerateSessionId();
-  last_run_error.reset();
-  Publish(PromptAdmitted{.prompt = expanded, .turn_id = turn_id});
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
-  StartPromptRun(turn_id, expanded, command.images);
-  return Ok();
+  return AdmitOrEnqueuePrompt(command);
 }
 
 Result<void> SessionCoordinator::Impl::SubmitResumeRun(

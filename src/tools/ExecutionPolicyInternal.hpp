@@ -40,7 +40,8 @@ ResolveMcpToolIdentity(const DynamicTool& dyn);
 // or nested `codemode` call (after target path resolution).
 [[nodiscard]] ToolApprovalRequest BuildApprovalRequestForCall(
     const ValidatedCall& call, std::span<const std::string> canonical_roots,
-    bool nested_in_codemode = false, std::string parent_tool_call_id = {});
+    bool nested_in_codemode = false, std::string parent_tool_call_id = {},
+    bool plan_mode = false);
 
 // Builds an atomic multi-path `ToolApprovalRequest` for nested `read_many` or
 // `edit_many` calls, evaluating all target paths up front.

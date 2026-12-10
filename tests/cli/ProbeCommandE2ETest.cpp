@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -176,7 +177,35 @@ TEST_CASE(
   const auto doc = ParseJson(res.stdout_text);
   CHECK(doc.GetString("pike_version") == pike::kVersion);
   CHECK(doc.GetUint64("protocol_version") == kHostProtocolVersion);
-  CHECK(RequireArray(doc, "capabilities").size() == kHostCapabilityCount);
+  std::set<std::string> caps;
+  for (const auto& c : RequireArray(doc, "capabilities")) {
+    REQUIRE(c.AsString() != nullptr);
+    caps.insert(std::string{*c.AsString()});
+  }
+  const std::set<std::string> kExpectedCapabilities = {
+      "host_protocol_v1",
+      "scoped_history_projection",
+      "execution_policy",
+      "tool_approval",
+      "mcp_elicitation",
+      "ephemeral_mcp",
+      "reconcile_mcp_servers",
+      "mcp_auth_refresh",
+      "native_turn_id",
+      "native_resume",
+      "active_steering",
+      "live_tool_call_delta",
+      "cache_policy",
+      "dual_scope_telemetry",
+      "project_trust",
+      "fork_session",
+      "plan_mode",
+      "context_handoff",
+      "structured_questions",
+      "branch_rollback",
+  };
+  CHECK(caps.size() == 20U);
+  CHECK(caps == kExpectedCapabilities);
   CHECK(doc.GetString("default_model") == "anth/claude-sonnet-4");
   CHECK(doc.GetString("default_codemode") == "on");
   CHECK(doc.GetString("cache_retention") == "long");

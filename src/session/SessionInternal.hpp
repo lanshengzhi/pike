@@ -673,6 +673,7 @@ struct SessionCoordinator::Impl {
       std::function<void(const ReadModelEvent&)> live);
 
   // Command handlers
+  Result<void> AdmitOrEnqueuePrompt(const SubmitPrompt& command);
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
   Result<void> SubmitInterruptRun(const InterruptRun& command);
   Result<void> SubmitResumeRun(const ResumeRun& command);

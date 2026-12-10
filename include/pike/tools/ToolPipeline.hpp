@@ -385,7 +385,6 @@ class ToolPipeline {
 
   void SetExecutionPolicy(ExecutionPolicy policy);
   void SetPlanMode(bool enabled);
-  [[nodiscard]] bool PlanMode() const noexcept;
   void AddSessionGrants(std::span<const SessionGrant> grants);
   void ClearSessionGrants();
   [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(

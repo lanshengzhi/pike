@@ -194,6 +194,70 @@ TEST_CASE("ask_user: validation and non-interactive soft error") {
   CHECK(non_interactive.error.code != ErrorCode::kCancelled);
   CHECK(non_interactive.structured_json.has_value());
   CheckHas(*non_interactive.structured_json, "non_interactive");
+
+  // Optional question with min_selections > 0 accepts explicit blank answer
+  // `{ question_id, selected_values: [] }` (and whitespace-only custom_text),
+  // while still rejecting a partial non-empty selection.
+  {
+    const StructuredQuestionRequest req{
+        .tool_call_id = "au_opt_min",
+        .questions = {StructuredQuestionItem{
+            .id = "q_opt",
+            .header = "Optional",
+            .question = "Pick at least two if answering",
+            .options =
+                {
+                    {.label = "A", .description = "Option A", .value = "a"},
+                    {.label = "B", .description = "Option B", .value = "b"},
+                    {.label = "C", .description = "Option C", .value = "c"},
+                },
+            .multi_select = true,
+            .min_selections = 2U,
+            .allow_custom_answer = true,
+            .required = false,
+        }},
+    };
+
+    const StructuredQuestionResponse blank_resp{
+        .outcome = StructuredQuestionOutcome::kAnswered,
+        .answers = {StructuredQuestionAnswer{
+            .question_id = "q_opt",
+            .selected_values = {},
+        }},
+    };
+    CHECK(ValidateStructuredQuestionResponse(req, blank_resp).has_value());
+
+    const StructuredQuestionResponse whitespace_resp{
+        .outcome = StructuredQuestionOutcome::kAnswered,
+        .answers = {StructuredQuestionAnswer{
+            .question_id = "q_opt",
+            .selected_values = {},
+            .custom_text = "   \t ",
+        }},
+    };
+    CHECK(ValidateStructuredQuestionResponse(req, whitespace_resp).has_value());
+
+    const StructuredQuestionResponse partial_resp{
+        .outcome = StructuredQuestionOutcome::kAnswered,
+        .answers = {StructuredQuestionAnswer{
+            .question_id = "q_opt",
+            .selected_values = {"a"},
+        }},
+    };
+    const auto partial_status =
+        ValidateStructuredQuestionResponse(req, partial_resp);
+    CHECK_FALSE(partial_status.has_value());
+    CHECK(partial_status.error().code == ErrorCode::kValidationError);
+
+    const StructuredQuestionResponse valid_resp{
+        .outcome = StructuredQuestionOutcome::kAnswered,
+        .answers = {StructuredQuestionAnswer{
+            .question_id = "q_opt",
+            .selected_values = {"a", "b"},
+        }},
+    };
+    CHECK(ValidateStructuredQuestionResponse(req, valid_resp).has_value());
+  }
 }
 
 TEST_CASE(

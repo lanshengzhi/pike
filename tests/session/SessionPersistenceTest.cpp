@@ -1443,18 +1443,8 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     CHECK(loaded->Snapshot().has_deferred_prefix);
     CHECK(loaded->Snapshot().active_cursor == "a_main");
 
-    // Verify forked file header and records via public SessionCoordinator::Open
-    // and raw JSONL header inspection.
-    {
-      const std::string raw = ReadFile(forked_turn->session_locator);
-      const auto nl = raw.find('\n');
-      REQUIRE(nl != std::string::npos);
-      auto hdr_doc = pike::json::ParseDoc(raw.substr(0, nl));
-      REQUIRE(hdr_doc.has_value());
-      CHECK(hdr_doc->Root().GetString("id") == forked_turn->session_id);
-      CHECK(hdr_doc->Root().GetString("cwd") == worktree_ws.Path());
-      CHECK(hdr_doc->Root().GetString("parent_session") == lazy_src);
-    }
+    // Verify forked session metadata and records via public
+    // SessionCoordinator::Open / Snapshot seam.
     auto rt_f1 = ModelRuntime::CreateMock({});
     auto opened_f1 =
         OpenDurableSession(loop, rt_f1, pipe,
@@ -1463,6 +1453,7 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
                            {.model = "mock-model"});
     CHECK(opened_f1->Snapshot().session_id == forked_turn->session_id);
     CHECK(opened_f1->Snapshot().cwd == worktree_ws.Path());
+    CHECK(opened_f1->Snapshot().parent_session == lazy_src);
     CHECK(opened_f1->Snapshot().active_cursor == "t5");
     REQUIRE(!opened_f1->Snapshot().records.empty());
     CHECK(opened_f1->Snapshot().records.front().id == "g0");
@@ -1475,20 +1466,14 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
                    .target_session_dir = worktree_sdir.path()});
     REQUIRE(disk_fork.has_value());
     CHECK(disk_fork->active_cursor == std::optional<std::string>{"a3"});
-    {
-      const std::string raw = ReadFile(disk_fork->session_locator);
-      const auto nl = raw.find('\n');
-      REQUIRE(nl != std::string::npos);
-      auto hdr_doc = pike::json::ParseDoc(raw.substr(0, nl));
-      REQUIRE(hdr_doc.has_value());
-      CHECK(hdr_doc->Root().GetString("cwd") == worktree_ws.Path());
-      CHECK(hdr_doc->Root().GetString("parent_session") == lazy_src);
-    }
     auto rt_f2 = ModelRuntime::CreateMock({});
     auto opened_f2 = OpenDurableSession(
         loop, rt_f2, pipe,
         SessionOpenSpec::Open(disk_fork->session_locator, worktree_sdir.path()),
         {.model = "mock-model"});
+    CHECK(opened_f2->Snapshot().session_id == disk_fork->session_id);
+    CHECK(opened_f2->Snapshot().cwd == worktree_ws.Path());
+    CHECK(opened_f2->Snapshot().parent_session == lazy_src);
     CHECK(opened_f2->Snapshot().active_cursor == "a3");
     CHECK(opened_f2->Snapshot().records.back().id == "a3");
 

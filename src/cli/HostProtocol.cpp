@@ -3512,8 +3512,8 @@ struct HostSessionEndpoint::Impl {
     if (!has_source_loc && !has_source_key) {
       return channel.ForkSnapshot(req.snapshot);
     }
-    if (fork_session_handler) {
-      return fork_session_handler(req);
+    if (auto handler = fork_session_handler) {
+      return handler(req);
     }
     if (has_source_key) {
       return pike::Fail(

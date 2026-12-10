@@ -102,40 +102,59 @@ std::optional<PolicyDisposition> FindToolRuleDisposition(
   return std::nullopt;
 }
 
-PolicyDisposition BaseMcpDisposition(const ExecutionPolicy& policy,
-                                     const ToolApprovalRequest& req) {
-  if (req.mcp_server.has_value()) {
-    if (const auto srv_it = policy.mcp_server_rules.find(*req.mcp_server);
-        srv_it != policy.mcp_server_rules.end()) {
-      const McpServerPolicyRule& rule = srv_it->second;
-      if (req.mcp_tool_name.has_value()) {
-        if (const auto d =
-                FindToolRuleDisposition(rule.tool_rules, *req.mcp_tool_name);
-            d.has_value()) {
-          return *d;
-        }
-      }
-      if (const auto d =
-              FindToolRuleDisposition(rule.tool_rules, req.tool_name);
-          d.has_value()) {
-        return *d;
-      }
-      if (const auto d =
-              FindToolRuleDisposition(policy.tool_rules, req.tool_name);
-          d.has_value()) {
-        return *d;
-      }
-      if (req.read_only && rule.read_only.has_value()) {
-        return *rule.read_only;
-      }
-      if (!req.read_only && rule.mutating.has_value()) {
-        return *rule.mutating;
+const McpServerPolicyRule* FindMcpServerRule(const ExecutionPolicy& policy,
+                                             const ToolApprovalRequest& req) {
+  if (!req.mcp_server.has_value()) {
+    return nullptr;
+  }
+  if (const auto it = policy.mcp_server_rules.find(*req.mcp_server);
+      it != policy.mcp_server_rules.end()) {
+    return &it->second;
+  }
+  return nullptr;
+}
+
+template <typename Fn>
+auto LookupToolPolicyRule(const ExecutionPolicy& policy,
+                          const McpServerPolicyRule* server_rule,
+                          const ToolApprovalRequest& req, const Fn& extract) {
+  using ResultT = std::invoke_result_t<Fn, const ToolPolicyRule&>;
+  auto probe = [&](const std::map<std::string, ToolPolicyRule>& rules,
+                   const std::string& key) -> ResultT {
+    if (const auto it = rules.find(key); it != rules.end()) {
+      return extract(it->second);
+    }
+    return ResultT{};
+  };
+  if (server_rule != nullptr) {
+    if (req.mcp_tool_name.has_value()) {
+      if (auto res = probe(server_rule->tool_rules, *req.mcp_tool_name)) {
+        return res;
       }
     }
+    if (auto res = probe(server_rule->tool_rules, req.tool_name)) {
+      return res;
+    }
   }
-  if (const auto d = FindToolRuleDisposition(policy.tool_rules, req.tool_name);
+  return probe(policy.tool_rules, req.tool_name);
+}
+
+PolicyDisposition BaseMcpDisposition(const ExecutionPolicy& policy,
+                                     const ToolApprovalRequest& req) {
+  const McpServerPolicyRule* server_rule = FindMcpServerRule(policy, req);
+  if (const auto d = LookupToolPolicyRule(
+          policy, server_rule, req,
+          [](const ToolPolicyRule& r) { return r.disposition; });
       d.has_value()) {
     return *d;
+  }
+  if (server_rule != nullptr) {
+    if (req.read_only && server_rule->read_only.has_value()) {
+      return *server_rule->read_only;
+    }
+    if (!req.read_only && server_rule->mutating.has_value()) {
+      return *server_rule->mutating;
+    }
   }
   return req.read_only ? policy.mcp_read_only : policy.mcp_mutating;
 }
@@ -146,30 +165,13 @@ bool IsPlanModeAllowedPlanningTool(std::string_view name) noexcept {
 
 bool IsExemptInPlanMode(const ExecutionPolicy& policy,
                         const ToolApprovalRequest& req) {
-  if (req.mcp_server.has_value()) {
-    if (const auto srv_it = policy.mcp_server_rules.find(*req.mcp_server);
-        srv_it != policy.mcp_server_rules.end()) {
-      const McpServerPolicyRule& rule = srv_it->second;
-      if (req.mcp_tool_name.has_value()) {
-        if (const auto t_it = rule.tool_rules.find(*req.mcp_tool_name);
-            t_it != rule.tool_rules.end() && t_it->second.allow_in_plan_mode) {
-          return true;
-        }
-      }
-      if (const auto q_it = rule.tool_rules.find(req.tool_name);
-          q_it != rule.tool_rules.end() && q_it->second.allow_in_plan_mode) {
-        return true;
-      }
-      if (rule.allow_in_plan_mode) {
-        return true;
-      }
-    }
-  }
-  if (const auto top_it = policy.tool_rules.find(req.tool_name);
-      top_it != policy.tool_rules.end() && top_it->second.allow_in_plan_mode) {
+  const McpServerPolicyRule* server_rule = FindMcpServerRule(policy, req);
+  if (LookupToolPolicyRule(
+          policy, server_rule, req,
+          [](const ToolPolicyRule& r) { return r.allow_in_plan_mode; })) {
     return true;
   }
-  return false;
+  return server_rule != nullptr && server_rule->allow_in_plan_mode;
 }
 
 bool IsMcpResourceTool(std::string_view name) noexcept {
@@ -331,7 +333,7 @@ ResolveMcpToolIdentity(const DynamicTool& dyn) {
 
 ToolApprovalRequest BuildApprovalRequestForCall(
     const ValidatedCall& call, std::span<const std::string> canonical_roots,
-    bool nested_in_codemode, std::string parent_tool_call_id) {
+    bool nested_in_codemode, std::string parent_tool_call_id, bool plan_mode) {
   ToolApprovalRequest req{
       .tool_call_id = call.request.id,
       .parent_tool_call_id = std::move(parent_tool_call_id),
@@ -420,11 +422,13 @@ ToolApprovalRequest BuildApprovalRequestForCall(
       case ToolKind::kBash: {
         req.category = ToolCategory::kBash;
         req.command = std::get<BashArgs>(call.args).command;
-        PushUniqueGrant(req.proposed_session_grants,
-                        SessionGrant{
-                            .kind = SessionGrantKind::kBash,
-                            .label = "Allow bash commands for this session",
-                        });
+        if (!plan_mode) {
+          PushUniqueGrant(req.proposed_session_grants,
+                          SessionGrant{
+                              .kind = SessionGrantKind::kBash,
+                              .label = "Allow bash commands for this session",
+                          });
+        }
         req.reason = "Execute shell command";
         return req;
       }

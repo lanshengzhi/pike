@@ -462,7 +462,10 @@ TEST_CASE(
       cfg};
 
   CHECK(run.coordinator.Snapshot().plan_mode);
-  CHECK(pipe.PlanMode());
+  CHECK(pipe.EvaluateApprovalRequest(ToolApprovalRequest{
+            .tool_name = "write",
+            .category = ToolCategory::kEditWorkspace,
+            .touches_workspace = true}) == PolicyDisposition::kDeny);
 
   // Turn 1 commits genesis + initial plan_mode_changed(true) +
   // prompt/assistant.

@@ -814,20 +814,23 @@ TEST_CASE("ExecutionPolicy: Plan Mode read-only ceiling and exemptions") {
     CHECK_FALSE(PathExists(ws.Path() + "/new.txt"));
     CHECK(prompts.empty());
 
-    // bash downgrades to mandatory ask even under FullAccess + kBash grant.
+    // bash downgrades to mandatory ask even under FullAccess + kBash grant,
+    // and MUST NOT propose a misleading kBash session grant in Plan Mode.
     auto b1 = ExecuteBatchSync(
         loop, pipe, Reqs{EpReq("b1", "bash", R"({"command":"echo one"})")});
     REQUIRE(b1.size() == 1U);
     CHECK(b1[0].success);
     REQUIRE(prompts.size() == 1U);
     CHECK(prompts[0].category == ToolCategory::kBash);
+    CHECK(prompts[0].proposed_session_grants.empty());
 
     // A second bash call MUST still prompt even after kAcceptForSession.
     auto b2 = ExecuteBatchSync(
         loop, pipe, Reqs{EpReq("b2", "bash", R"({"command":"echo two"})")});
     REQUIRE(b2.size() == 1U);
     CHECK(b2[0].success);
-    CHECK(prompts.size() == 2U);
+    REQUIRE(prompts.size() == 2U);
+    CHECK(prompts[1].proposed_session_grants.empty());
 
     // Without an interaction handler, bash hard-denies in Plan Mode.
     pipe.SetApprovalHandler({});

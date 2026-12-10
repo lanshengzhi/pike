@@ -1510,7 +1510,7 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
 
   const ToolApprovalRequest approval_req = detail::BuildApprovalRequestForCall(
       validated, impl->canonical_roots, /*nested_in_codemode=*/true,
-      std::move(parent_call_id));
+      std::move(parent_call_id), impl->plan_mode);
   const auto gate = co_await ImplT::GateAndAuthorizeCall(
       owner, approval_req, token, std::move(on_approval_wait));
   if (gate.kind != ImplT::GateOutcomeKind::kAllow) {

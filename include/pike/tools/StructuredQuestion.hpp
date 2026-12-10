@@ -180,7 +180,7 @@ struct StructuredQuestionResponse {
                         "missing required answer for question '" + q.id + "'");
     }
     if (q.min_selections.has_value() && *q.min_selections > 0U &&
-        (q.required || ans != nullptr)) {
+        (q.required || has_any_answer)) {
       if (selected_count < *q.min_selections) {
         return pike::Fail(pike::ErrorCode::kValidationError,
                           "question '" + q.id + "' requires at least " +

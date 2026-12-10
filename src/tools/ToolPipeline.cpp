@@ -461,8 +461,9 @@ pike::Task<ToolOutcome> ExecuteSingleCall(
         [&linked_cancel]() { linked_cancel.Cancel(); });
   }
 
-  const ToolApprovalRequest approval_req =
-      detail::BuildApprovalRequestForCall(call, impl->canonical_roots);
+  const ToolApprovalRequest approval_req = detail::BuildApprovalRequestForCall(
+      call, impl->canonical_roots, /*nested_in_codemode=*/false, {},
+      impl->plan_mode);
   const auto gate = co_await ImplT::GateAndAuthorizeCall(owner, approval_req,
                                                          linked_cancel.Token());
   ext_reg.Reset();
@@ -1452,7 +1453,6 @@ void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
   impl_->RecomputeAllowedRoots();
 }
 void ToolPipeline::SetPlanMode(bool enabled) { impl_->plan_mode = enabled; }
-bool ToolPipeline::PlanMode() const noexcept { return impl_->plan_mode; }
 void ToolPipeline::AddSessionGrants(std::span<const SessionGrant> grants) {
   detail::AppendUniqueSessionGrants(impl_->session_grants, grants);
 }

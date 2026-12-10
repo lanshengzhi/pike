@@ -4,6 +4,7 @@
 #include "TestDsl.hpp"
 #include "pike/cli/DaemonCommand.hpp"
 #include "pike/cli/HostProtocol.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
 
@@ -212,7 +213,35 @@ TEST_CASE(
     const auto data = RequireField(resp, "data");
     CHECK(data.GetUint64("protocol_version") == kHostProtocolVersion);
     CHECK_FALSE(data.GetString("pike_version").value_or("").empty());
-    CHECK(RequireArray(data, "capabilities").size() == kHostCapabilityCount);
+    std::set<std::string> caps;
+    for (const auto& cap : RequireArray(data, "capabilities")) {
+      REQUIRE(cap.AsString() != nullptr);
+      caps.insert(std::string{*cap.AsString()});
+    }
+    const std::set<std::string> kExpectedCapabilities = {
+        "host_protocol_v1",
+        "scoped_history_projection",
+        "execution_policy",
+        "tool_approval",
+        "mcp_elicitation",
+        "ephemeral_mcp",
+        "reconcile_mcp_servers",
+        "mcp_auth_refresh",
+        "native_turn_id",
+        "native_resume",
+        "active_steering",
+        "live_tool_call_delta",
+        "cache_policy",
+        "dual_scope_telemetry",
+        "project_trust",
+        "fork_session",
+        "plan_mode",
+        "context_handoff",
+        "structured_questions",
+        "branch_rollback",
+    };
+    CHECK(caps.size() == 20U);
+    CHECK(caps == kExpectedCapabilities);
   }
 
   // 3. Unsupported protocol_version on daemon_attach fails fast.
@@ -846,13 +875,20 @@ TEST_CASE(
       CHECK(fk_loc != source_locator);
       CHECK(fk_data.GetString("active_cursor") == cursor_t1);
 
-      // Verify forked file header on disk.
-      const std::string raw = ReadFile(fk_loc);
-      const auto nl = raw.find('\n');
-      REQUIRE(nl != std::string::npos);
-      const auto hdr = ParseJson(raw.substr(0, nl));
-      CHECK(hdr.GetString("cwd") == wt2.Path());
-      CHECK(hdr.GetString("parent_session") == source_locator);
+      // Verify forked session metadata via public SessionDirectory seam.
+      const std::string fk_id =
+          std::string{fk_data.GetString("session_id").value_or("")};
+      const auto listed = pike::session::ListPersistedSessions(
+          std::filesystem::path{fk_loc}.parent_path().string(), wt2.Path());
+      REQUIRE(listed.has_value());
+      const auto it = std::find_if(listed->begin(), listed->end(),
+                                   [&](const pike::session::SessionSummary& s) {
+                                     return s.path == fk_loc;
+                                   });
+      REQUIRE(it != listed->end());
+      CHECK(it->session_id == fk_id);
+      CHECK(it->cwd == wt2.Path());
+      CHECK(it->parent_session_path == source_locator);
 
       // Fork concurrently by source_locator while source is still hosted and
       // blocked on Tool Approval.

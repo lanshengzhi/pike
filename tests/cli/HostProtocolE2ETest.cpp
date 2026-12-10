@@ -167,9 +167,30 @@ TEST_CASE(
   CHECK_FALSE(init_data.GetString("pike_version").value_or("").empty());
 
   const auto caps = ExtractStringSet(RequireField(init_data, "capabilities"));
-  ForEachHostCapability([&](std::string_view expected) {
-    CHECK(caps.contains(std::string{expected}));
-  });
+  const std::set<std::string> kExpectedCapabilities = {
+      "host_protocol_v1",
+      "scoped_history_projection",
+      "execution_policy",
+      "tool_approval",
+      "mcp_elicitation",
+      "ephemeral_mcp",
+      "reconcile_mcp_servers",
+      "mcp_auth_refresh",
+      "native_turn_id",
+      "native_resume",
+      "active_steering",
+      "live_tool_call_delta",
+      "cache_policy",
+      "dual_scope_telemetry",
+      "project_trust",
+      "fork_session",
+      "plan_mode",
+      "context_handoff",
+      "structured_questions",
+      "branch_rollback",
+  };
+  CHECK(caps.size() == 20U);
+  CHECK(caps == kExpectedCapabilities);
   // Unimplemented M2–M4 flags (and forbidden `concurrent_fork`) MUST NOT be
   // advertised.
   for (std::string_view future_cap :

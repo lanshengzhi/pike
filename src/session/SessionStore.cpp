@@ -2288,6 +2288,23 @@ using ForkLabelMap =
   };
 }
 
+std::vector<HistoryEntry> HydrateStoredRecords(
+    std::vector<StoredRecord> records) {
+  std::vector<HistoryEntry> entries;
+  entries.reserve(records.size());
+  for (StoredRecord& rec : records) {
+    entries.push_back({
+        .id = std::move(rec.id),
+        .parent_id = std::move(rec.parent_id),
+        .timestamp = std::move(rec.timestamp),
+        .turn_id = std::move(rec.turn_id),
+        .record =
+            std::make_shared<const ConversationRecord>(std::move(rec.record)),
+    });
+  }
+  return entries;
+}
+
 }  // namespace
 
 Result<ForkSnapshotResult> ConversationHistory::ForkSnapshot(
@@ -2318,18 +2335,8 @@ Result<ForkSnapshotResult> ConversationHistory::ForkSnapshot(
         SessionSnapshot full_snap,
         detail::ParseSnapshotFromJsonlFile(session_locator_, store_->cwd(),
                                            /*lazy_pre_compaction=*/false));
-    std::vector<HistoryEntry> hydrated;
-    hydrated.reserve(full_snap.records.size());
-    for (StoredRecord& rec : full_snap.records) {
-      hydrated.push_back({
-          .id = std::move(rec.id),
-          .parent_id = std::move(rec.parent_id),
-          .timestamp = std::move(rec.timestamp),
-          .turn_id = std::move(rec.turn_id),
-          .record =
-              std::make_shared<const ConversationRecord>(std::move(rec.record)),
-      });
-    }
+    const std::vector<HistoryEntry> hydrated =
+        HydrateStoredRecords(std::move(full_snap.records));
     return ForkSnapshotFromEntries(header_, parent_ref, fallback_cwd,
                                    default_dir, hydrated, active_cursor_,
                                    request);
@@ -2368,18 +2375,8 @@ Result<ForkSnapshotResult> ForkPersistedSessionSnapshot(
       SessionSnapshot snap,
       detail::ParseSnapshotFromJsonlFile(resolved_path, eff_cwd,
                                          /*lazy_pre_compaction=*/false));
-  std::vector<HistoryEntry> entries;
-  entries.reserve(snap.records.size());
-  for (StoredRecord& rec : snap.records) {
-    entries.push_back({
-        .id = std::move(rec.id),
-        .parent_id = std::move(rec.parent_id),
-        .timestamp = std::move(rec.timestamp),
-        .turn_id = std::move(rec.turn_id),
-        .record =
-            std::make_shared<const ConversationRecord>(std::move(rec.record)),
-    });
-  }
+  const std::vector<HistoryEntry> entries =
+      HydrateStoredRecords(std::move(snap.records));
   const std::string default_dir =
       std::filesystem::path{resolved_path}.parent_path().string();
   return ForkSnapshotFromEntries(snap.header, resolved_path, eff_cwd,
