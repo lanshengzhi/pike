@@ -2482,7 +2482,15 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
   if (!weak.Alive()) {
     return Ok();
   }
-  return *sync_result ? std::move(**sync_result) : Ok();
+  // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+  // prove the synchronous completion callback populated the optional.
+  const auto& sync = *sync_result;
+  if (!sync.has_value()) {
+    // The completion callback has not run yet (async op still in flight);
+    // the submission itself succeeded.
+    return Ok();
+  }
+  return sync->has_value() ? Ok() : std::unexpected(sync->error());
 }
 
 Result<void> SessionCoordinator::Impl::SubmitStopBackgroundJob(
@@ -2823,7 +2831,15 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   if (!weak.Alive()) {
     return Ok();
   }
-  return *sync_result ? std::move(**sync_result) : Ok();
+  // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+  // prove the synchronous completion callback populated the optional.
+  const auto& sync = *sync_result;
+  if (!sync.has_value()) {
+    // The completion callback has not run yet (async op still in flight);
+    // the submission itself succeeded.
+    return Ok();
+  }
+  return sync->has_value() ? Ok() : std::unexpected(sync->error());
 }
 
 Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
@@ -3261,7 +3277,10 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
   auto owned = std::make_unique<Impl::Owned>();
   if (spec.mode == SessionOpenSpec::Mode::kInMemory) {
     owned->owned_store.emplace(JsonlSessionStore::InMemory(spec.cwd));
-    owned->store = &*owned->owned_store;
+    // optional::emplace returns the contained reference, so no optional
+    // dereference is needed at all.
+    owned->store =
+        &owned->owned_store.emplace(JsonlSessionStore::InMemory(spec.cwd));
     PIKE_ASSIGN_OR_RETURN(
         owned->history,
         ConversationHistory::Create(*owned->store, spec.name, spec.session_id,
@@ -3271,8 +3290,9 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
                           ResolveSessionDir(spec.session_dir, spec.cwd));
     PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
                           JsonlSessionStore::Open(session_dir, spec.cwd));
-    owned->owned_store.emplace(std::move(store));
-    owned->store = &*owned->owned_store;
+    // optional::emplace returns the contained reference, so no optional
+    // dereference is needed at all.
+    owned->store = &owned->owned_store.emplace(std::move(store));
     PIKE_ASSIGN_OR_RETURN(owned->history,
                           owned->OpenHistory(spec, spec.session_dir));
   }

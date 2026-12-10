@@ -1581,10 +1581,13 @@ Result<SessionSnapshot> ParseJsonlLines(NextLine next_line,
     if (!next) {
       return std::unexpected(next.error());
     }
-    if (!*next) {
+    // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+    // track nested optional<unique_ptr<T>> indirection through **.
+    auto& next_value = *next;
+    if (!next_value) {
       break;
     }
-    const std::string_view line = TrimLine(**next);
+    const std::string_view line = TrimLine(*next_value);
     if (line.empty() || !line.starts_with('{')) {
       continue;
     }

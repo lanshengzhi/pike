@@ -1078,10 +1078,14 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
   if (!plan_res.has_value()) {
     co_return std::unexpected(std::move(plan_res.error()));
   }
-  if (!plan_res->has_value()) {
+  // Bind a local so the guard and the dereference name the same object:
+  // clang-tidy-19's bugprone-unchecked-optional-access cannot track nested
+  // optional<expected<T>> indirection through **.
+  auto& plan_res_value = *plan_res;
+  if (!plan_res_value.has_value()) {
     co_return std::optional<CompactionBoundaryRecord>{std::nullopt};
   }
-  CompactionPlan plan = std::move(**plan_res);
+  CompactionPlan plan = std::move(*plan_res_value);
 
   std::string prompt;
   if (!plan.transcript_digest.empty()) {
@@ -1316,7 +1320,11 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
                  boundary.error().message);
     co_return std::unexpected(std::move(boundary.error()));
   }
-  if (!boundary->has_value()) {
+  // Bind a local so the guard and the dereference name the same object:
+  // clang-tidy-19's bugprone-unchecked-optional-access cannot track nested
+  // optional<expected<T>> indirection through **.
+  auto& boundary_value = *boundary;
+  if (!boundary_value.has_value()) {
     publish_fail(false, empty_err);
     if (!empty_err.empty()) {
       co_return pike::Fail(pike::ErrorCode::kInvalidArgument,
@@ -1325,7 +1333,7 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
     co_return false;
   }
 
-  CompactionBoundaryRecord rec = std::move(**boundary);
+  CompactionBoundaryRecord rec = std::move(*boundary_value);
   CompactionFinished finished{
       .reason = reason,
       .success = true,

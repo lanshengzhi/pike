@@ -2312,9 +2312,11 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
 std::vector<std::string> TuiController::BuildFooterLines(int width) const {
   width = std::max(1, width);
   std::string l1 = base_.cwd.empty() ? "" : ShortenHomePath(base_.cwd);
-  if (git_watcher_ && git_watcher_->Branch() &&
-      !git_watcher_->Branch()->empty()) {
-    const std::string br = SanitizeUntrustedOneLine(*git_watcher_->Branch());
+  // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+  // track optionals across repeated member calls (git_watcher_->Branch()).
+  const auto branch = git_watcher_ ? git_watcher_->Branch() : std::nullopt;
+  if (branch.has_value() && !branch->empty()) {
+    const std::string br = SanitizeUntrustedOneLine(*branch);
     l1 += l1.empty() ? ("(" + br + ")") : (" (" + br + ")");
   }
   if (!base_.session_name.empty()) {

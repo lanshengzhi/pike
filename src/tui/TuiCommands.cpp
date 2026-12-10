@@ -627,13 +627,18 @@ void TuiController::SetThinkingLevel(pike::ai::ThinkingLevel level) {
 
 void TuiController::CycleThinkingLevel() {
   auto cycled = channel_.CycleThinkingLevel();
-  if (!cycled)
+  if (!cycled) {
     SetPersistentStatus(ResultMessage(cycled.error()));
-  else if (!*cycled)
-    SetTransientStatus("model does not support thinking levels");
-  else
-    SetTransientStatus("thinking=" +
-                       std::string{pike::ai::ThinkingLevelName(**cycled)});
+  } else {
+    // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+    // track nested optional indirection through **.
+    const auto& level = *cycled;
+    if (!level.has_value())
+      SetTransientStatus("model does not support thinking levels");
+    else
+      SetTransientStatus("thinking=" +
+                         std::string{pike::ai::ThinkingLevelName(*level)});
+  }
   Render();
 }
 
@@ -643,13 +648,17 @@ void TuiController::CycleModel(int delta) {
     SetPersistentStatus(ResultMessage(cycled.error()));
     return Render();
   }
-  if (!*cycled) {
+  // Bind a local so the guard and the dereference name the same object:
+  // clang-tidy-19's bugprone-unchecked-optional-access cannot track nested
+  // optional indirection through **.
+  const auto& cycled_opt = *cycled;
+  if (!cycled_opt.has_value()) {
     SetTransientStatus(channel_.Models().Catalog().ScopedModels().empty()
                            ? "only one model available"
                            : "only one model in scope");
     return Render();
   }
-  const auto& res = **cycled;
+  const auto& res = *cycled_opt;
   std::string msg = "model=" + res.model.id;
   if (res.model.SupportsReasoning() &&
       res.thinking_level != pike::ai::ThinkingLevel::kOff) {

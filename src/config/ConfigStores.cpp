@@ -460,10 +460,17 @@ ResolvedProjectTrust ResolveProjectTrust(
                                   .scope = "trust",
                                   .path = store.path(),
                                   .message = entry.error().message});
-  } else if (entry->has_value()) {
-    result.saved_decision = (*entry)->decision ? TrustDecision::kTrusted
-                                               : TrustDecision::kUntrusted;
-    result.matched_trust_path = (*entry)->path;
+  } else {
+    // Bind locals so the guard and the dereference name the same object:
+    // clang-tidy-19's bugprone-unchecked-optional-access cannot track nested
+    // optional<optional<T>> indirection through (*entry)->.
+    const auto& saved_opt = *entry;
+    if (saved_opt.has_value()) {
+      const auto& saved = *saved_opt;
+      result.saved_decision =
+          saved.decision ? TrustDecision::kTrusted : TrustDecision::kUntrusted;
+      result.matched_trust_path = saved.path;
+    }
   }
 
   auto state_for = [](bool trusted_flag) -> std::string {

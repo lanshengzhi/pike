@@ -1972,10 +1972,12 @@ std::expected<TextProjection, ReadError> ProjectText(
       RunForwardProjection(source, id, initial_peek, text_class, start_line,
                            req.offset, budget, known_total, stop);
   if (!result.has_value()) return result;
-  if (result->page.lines.empty() && result->total_lines.has_value() &&
-      *result->total_lines > 0U && req.offset > 0 &&
-      start_line > *result->total_lines) {
-    const std::uint64_t total = *result->total_lines;
+  // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+  // track optionals through result-> member indirection.
+  const auto& total_lines = result->total_lines;
+  if (result->page.lines.empty() && total_lines.has_value() &&
+      *total_lines > 0U && req.offset > 0 && start_line > *total_lines) {
+    const std::uint64_t total = *total_lines;
     if (start_line == total + 1U) {
       result->past_eof = PastEofKind::kAtEof;
       return result;
@@ -2183,11 +2185,14 @@ std::expected<ReadOutcome, ReadError> ReadFromPath(
     auto rec =
         RecoverNotFoundInParent(resolved_path, request.display_path, stop);
     if (!rec.has_value()) return std::unexpected(std::move(rec.error()));
-    if (rec->recovered.has_value()) {
-      auto retry = AcquireTarget(rec->recovered->first);
+    // Bind locals: clang-tidy-19's bugprone-unchecked-optional-access cannot
+    // track nested optionals through rec->recovered-> member indirection.
+    auto& recovered = rec->recovered;
+    if (recovered.has_value()) {
+      auto retry = AcquireTarget(recovered->first);
       if (retry.has_value() && std::holds_alternative<OsByteSource>(*retry)) {
-        recovered_display = rec->recovered->second;
-        request.display_path = rec->recovered->second;
+        recovered_display = recovered->second;
+        request.display_path = recovered->second;
         acquired = std::move(*retry);
       }
     }

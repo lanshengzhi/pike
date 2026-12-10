@@ -1182,9 +1182,15 @@ pike::AsyncOp BashExecutor::StartBashInternal(
     if (prepared->background_requested) {
       detach_delay = std::max(pike::EventLoop::Milliseconds{0},
                               config_.background_launch_window);
-    } else if (prepared->foreground_timeout_ms.has_value()) {
-      detach_delay = pike::EventLoop::Milliseconds{
-          static_cast<std::int64_t>(*prepared->foreground_timeout_ms)};
+    } else {
+      // Bind a local so the guard and the dereference name the same object:
+      // clang-tidy-19's bugprone-unchecked-optional-access cannot track
+      // optionals through pointer-member indirection.
+      const auto& foreground_timeout_ms = prepared->foreground_timeout_ms;
+      if (foreground_timeout_ms.has_value()) {
+        detach_delay = pike::EventLoop::Milliseconds{
+            static_cast<std::int64_t>(*foreground_timeout_ms)};
+      }
     }
     if (detach_delay.has_value()) {
       exec->detach_timer.ScheduleAfter(*detach_delay, [owner, exec]() {

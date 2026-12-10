@@ -846,7 +846,10 @@ class McpHttpClient final : public McpToolSource {
       std::string_view chunk) {
     if (state->done) return;
     if (state->resp.is_sse) {
-      if (state->sse_parser.has_value() && !state->sse_parser->Feed(chunk)) {
+      // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+      // track optionals through shared_ptr-member indirection.
+      auto& sse_parser = state->sse_parser;
+      if (sse_parser.has_value() && !sse_parser->Feed(chunk)) {
         state->resp.sse_overflow = true;
       }
       return;

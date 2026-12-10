@@ -203,10 +203,14 @@ class OffloadPool {
       if constexpr (std::is_void_v<R>) {
         return;
       } else {
-        if (!state_->output.has_value()) {
+        // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access
+        // cannot track optionals through pointer-member indirection, and
+        // __builtin_trap() is not modeled as noreturn.
+        auto& output = state_->output;
+        if (!output.has_value()) {
           __builtin_trap();
         }
-        return std::move(*state_->output);
+        return std::move(*output);
       }
     }
 

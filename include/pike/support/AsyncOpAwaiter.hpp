@@ -217,8 +217,17 @@ class AsyncOpAwaiter {
 
   [[nodiscard]] ResultT await_resume() {
     cancel_reg_.Reset();
-    if (state_ != nullptr && state_->result.has_value()) {
-      return std::move(*state_->result);
+    // Bind locals before checking: clang-tidy-19's
+    // bugprone-unchecked-optional-access cannot track optionals through
+    // pointer-member indirection (state_->result).
+    if (state_ != nullptr) {
+      auto& result = state_->result;
+      if (result.has_value()) {
+        return std::move(*result);
+      }
+    }
+    if (immediate_.has_value()) {
+      return std::move(*immediate_);
     }
     if (immediate_.has_value()) {
       return std::move(*immediate_);

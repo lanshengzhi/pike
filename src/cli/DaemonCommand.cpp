@@ -1300,7 +1300,10 @@ struct DaemonServer::Impl {
 
     std::vector<std::string> affected_keys;
     for (const auto& [k, s] : sessions) {
-      if ((s->active_run.has_value() && s->active_run->client_id == cid) ||
+      // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
+      // track optionals through pointer-member indirection (s->active_run).
+      const auto& active_run = s->active_run;
+      if ((active_run.has_value() && active_run->client_id == cid) ||
           s->attached_client_id == cid) {
         affected_keys.push_back(k);
       }
@@ -2229,11 +2232,14 @@ struct DaemonServer::Impl {
       return;
     }
     const auto weak = lifetime.Weak();
-    if (it->second->attached_client_id.has_value() &&
-        !it->second->active_run.has_value()) {
-      // Attached Host client holds a reference to this SessionChannel; close it
-      // before erasing the session to guarantee RAII safety.
-      const std::uint64_t attached_cid = *it->second->attached_client_id;
+    // Bind a local so the guard and the dereference name the same object:
+    // clang-tidy-19's bugprone-unchecked-optional-access cannot track optionals
+    // through map-value pointer indirection.
+    const auto& attached_client_id = it->second->attached_client_id;
+    if (attached_client_id.has_value() && !it->second->active_run.has_value()) {
+      // Attached Host client holds a reference to this SessionChannel; close
+      // it before erasing the session to guarantee RAII safety.
+      const std::uint64_t attached_cid = *attached_client_id;
       CloseClient(attached_cid);
       if (!weak.Alive()) return;
     }
