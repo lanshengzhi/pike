@@ -120,7 +120,8 @@ struct GoldenNormalizer {
     }
     if (val.IsInt()) {
       if (key_hint == "timestamp_ms" || key_hint == "wall_time_ms" ||
-          key_hint == "started_ms" || key_hint == "uptime_ms") {
+          key_hint == "started_ms" || key_hint == "uptime_ms" ||
+          key_hint == "pid" || key_hint == "requests_handled") {
         w.Elem(std::int64_t{0});
       } else {
         w.Elem(*val.AsInt64());
@@ -129,7 +130,8 @@ struct GoldenNormalizer {
     }
     if (val.IsUint()) {
       if (key_hint == "timestamp_ms" || key_hint == "wall_time_ms" ||
-          key_hint == "started_ms" || key_hint == "uptime_ms") {
+          key_hint == "started_ms" || key_hint == "uptime_ms" ||
+          key_hint == "pid" || key_hint == "requests_handled") {
         w.Elem(std::uint64_t{0});
       } else {
         w.Elem(*val.AsUint64());
@@ -152,14 +154,17 @@ struct GoldenNormalizer {
         w.Elem(MapId(s, "sid", next_sid));
         return;
       }
-      if ((key_hint == "turn_id" || key_hint == "retained_turn_ids_elem") &&
+      if ((key_hint == "turn_id" || key_hint == "last_turn_id" ||
+           key_hint == "up_to_turn_id" ||
+           key_hint == "retained_turn_ids_elem") &&
           !s.empty()) {
         w.Elem(MapId(s, "turn", next_turn));
         return;
       }
       if ((key_hint == "record_id" || key_hint == "parent_id" ||
-           key_hint == "active_cursor" || key_hint == "lineage_elem" ||
-           key_hint == "id") &&
+           key_hint == "active_cursor" || key_hint == "target_id" ||
+           key_hint == "first_kept_record_id" || key_hint == "up_to_entry_id" ||
+           key_hint == "lineage_elem" || key_hint == "id") &&
           LooksLikeHexRecordId(s)) {
         w.Elem(MapId(s, "rec", next_rec));
         return;
@@ -263,6 +268,53 @@ std::string MakeGoldenMockToolCallSse(std::string_view id,
       "\n\n";
   out += "data: [DONE]\n\n";
   return out;
+}
+
+std::string MakeGoldenMockChunkedToolCallSse(std::string_view id,
+                                             std::string_view name,
+                                             std::string_view args_chunk1,
+                                             std::string_view args_chunk2) {
+  auto esc = [](std::string_view s) {
+    pike::json::Writer w;
+    w.Elem(s);
+    return w.Finish();
+  };
+  std::string out;
+  out +=
+      R"(data: {"id":"g1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":)" +
+      esc(id) + R"(,"type":"function","function":{"name":)" + esc(name) +
+      R"(,"arguments":)" + esc(args_chunk1) +
+      R"(}}]},"finish_reason":null}]})"
+      "\n\n";
+  if (!args_chunk2.empty()) {
+    out +=
+        R"(data: {"id":"g1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":)" +
+        esc(args_chunk2) +
+        R"(}}]},"finish_reason":null}]})"
+        "\n\n";
+  }
+  out +=
+      R"(data: {"id":"g1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":60,"completion_tokens":20,"total_tokens":80}})"
+      "\n\n";
+  out += "data: [DONE]\n\n";
+  return out;
+}
+
+void AssertHasAllM2Capabilities(const json::Value& caps_arr) {
+  const auto* arr = caps_arr.AsArray();
+  REQUIRE(arr != nullptr);
+  auto has = [&](std::string_view want) {
+    for (const auto& elem : *arr) {
+      if (const auto s = elem.AsString(); s && *s == want) return true;
+    }
+    return false;
+  };
+  CHECK(has("plan_mode"));
+  CHECK(has("structured_questions"));
+  CHECK(has("branch_rollback"));
+  CHECK(has("fork_session"));
+  CHECK(has("context_handoff"));
+  CHECK_FALSE(has("concurrent_fork"));
 }
 
 std::string MakeGoldenMockTextSse(std::string_view text) {
@@ -816,6 +868,8 @@ TEST_CASE("Host Protocol Golden: 05 probe ready multi-provider catalog") {
       RunGoldenProbeBin(loop, {"probe", "--json"}, cli.Env(), cli.Root());
   CAPTURE(res.stderr_text);
   REQUIRE(res.exit_code == 0);
+  AssertHasAllM2Capabilities(
+      RequireField(ParseJson(res.stdout_text), "capabilities"));
 
   GoldenNormalizer norm{
       .path_replacements = {{cli.Root(), "<WORKSPACE>"}},
@@ -949,4 +1003,773 @@ TEST_CASE(
   VerifyOrUpdateGolden(
       "07_daemon_workspace_snapshot_undecided_and_trusted.jsonl",
       norm.NormalizeTranscript(client.Transcript()));
+}
+
+TEST_CASE(
+    "Host Protocol Golden: 08 Plan Mode toggles, /plan, and read-only "
+    "ceiling") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  WriteFile(cli.Root() + "/sample.txt", "plan-mode-sample\n");
+
+  const std::string sse_dir = cli.Root() + "/golden_08_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse",
+            MakeGoldenMockToolCallSse(
+                "c_w_plan", "write",
+                R"({"path":"blocked.txt","content":"must-not-write"})"));
+  WriteFile(sse_dir + "/turn-1.sse",
+            MakeGoldenMockToolCallSse(
+                "c_b_plan", "bash", R"({"command":"printf 'plan-bash-ok'"})"));
+  WriteFile(sse_dir + "/turn-2.sse",
+            MakeGoldenMockTextSse("Plan mode enforced read-only ceiling."));
+
+  const auto env = cli.Env({
+      "PIKE_MOCK_SSE_DIR=" + sse_dir,
+      "PIKE_MOCK_MODELS=[{\"id\":\"mock-golden\",\"provider\":\"mock\","
+      "\"context_window\":128000}]",
+  });
+  HostTestClient client{loop};
+  REQUIRE(client.SpawnStdio(
+      {"--mode", "host", "--no-session", "--no-mcp", "--tools",
+       "read,write,bash", "--provider", "mock", "--model", "mock/mock-golden"},
+      env, cli.Root()));
+
+  client.SendRequest("init-1", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "metadata_only");
+  });
+  const auto init_resp = ParseJson(client.WaitResponse("init-1"));
+  REQUIRE(init_resp.GetBool("success") == true);
+  AssertHasAllM2Capabilities(
+      RequireField(RequireField(init_resp, "data"), "capabilities"));
+  const auto snap0 = ParseJson(client.WaitEvent("snapshot"));
+  CHECK(RequireField(snap0, "snapshot").GetBool("plan_mode") == false);
+
+  // Explicit set_plan_mode(true) + idempotent repeat.
+  client.SendRequest("pm-on", "set_plan_mode",
+                     [](json::Writer& w) { w.Field("plan_mode", true); });
+  REQUIRE(ParseJson(client.WaitResponse("pm-on")).GetBool("success") == true);
+  (void)client.WaitPatch("plan_mode_changed");
+
+  client.SendRequest("pm-noop", "set_plan_mode",
+                     [](json::Writer& w) { w.Field("plan_mode", true); });
+  const auto noop_resp = ParseJson(client.WaitResponse("pm-noop"));
+  REQUIRE(noop_resp.GetBool("success") == true);
+  CHECK(JsonPath(noop_resp, "data").GetBool("changed") == false);
+
+  // `/plan off` toggles off without starting a Prompt Run.
+  client.SendRequest("slash-off", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "/plan off"); });
+  REQUIRE(ParseJson(client.WaitResponse("slash-off")).GetBool("success") ==
+          true);
+  (void)client.WaitPatch("plan_mode_changed");
+
+  // `/plan <prompt>` enables Plan Mode and runs the prompt under the read-only
+  // ceiling (`write` hard-denied, `bash` downgraded to mandatory approval).
+  client.SendRequest("slash-run", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "/plan Inspect and verify read-only ceiling");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("slash-run")).GetBool("success") ==
+          true);
+  (void)client.WaitPatch("plan_mode_changed");
+
+  const auto hr_bash = ParseJson(client.WaitHostRequest("tool_approval"));
+  client.SendHostResponseOk(
+      hr_bash.GetString("id").value_or(""),
+      [](json::Writer& w) { w.Field("decision", "accept"); });
+  const auto fin = ParseJson(client.WaitPatch("run_finished"));
+  CHECK(JsonPath(fin, "patch").GetString("outcome") == "completed");
+  CHECK_FALSE(std::filesystem::exists(cli.Root() + "/blocked.txt"));
+
+  // metadata_only snapshot projects `plan_mode: true`.
+  client.SendRequest("snap-meta", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "metadata_only");
+  });
+  const auto meta_resp = ParseJson(client.WaitResponse("snap-meta"));
+  REQUIRE(meta_resp.GetBool("success") == true);
+  CHECK(JsonPath(meta_resp, "data", "snapshot").GetBool("plan_mode") == true);
+
+  // Bare `/plan` toggles back off without starting a run.
+  client.SendRequest("slash-toggle", "submit_prompt",
+                     [](json::Writer& w) { w.Field("prompt", "/plan"); });
+  REQUIRE(ParseJson(client.WaitResponse("slash-toggle")).GetBool("success") ==
+          true);
+  const auto off_patch = ParseJson(client.WaitPatch("plan_mode_changed"));
+  CHECK(JsonPath(off_patch, "patch").GetBool("plan_mode") == false);
+
+  client.Close();
+
+  GoldenNormalizer norm{
+      .path_replacements = {{cli.Root(), "<WORKSPACE>"}},
+  };
+  VerifyOrUpdateGolden("08_plan_mode_and_read_only_ceiling.jsonl",
+                       norm.NormalizeTranscript(client.Transcript()));
+}
+
+TEST_CASE(
+    "Host Protocol Golden: 09 update_todo, streaming propose_plan, and "
+    "ask_user Structured Question") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+
+  const std::string ask_args =
+      R"({"questions":[{"id":"q_mode","header":"Mode","question":"Select two modes","options":[{"label":"Fast","description":"Fast mode","value":"fast"},{"label":"Safe","description":"Safe mode","value":"safe"}],"multi_select":true,"min_selections":2,"allow_custom_answer":false,"initial_answer":["fast"],"required":true}]})";
+
+  const std::string sse_dir = cli.Root() + "/golden_09_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(
+      sse_dir + "/turn-0.sse",
+      MakeGoldenMockToolCallSse(
+          "c_todo_1", "update_todo",
+          R"({"explanation":"Milestone 2 plan","items":[{"id":"1","text":"Draft plan","status":"in_progress"},{"id":"2","text":"Confirm choices","status":"pending"}]})"));
+  WriteFile(
+      sse_dir + "/turn-1.sse",
+      MakeGoldenMockChunkedToolCallSse(
+          "c_plan_1", "propose_plan",
+          R"({"title":"Golden Plan","plan_markdown":"# Golden Plan\n- Step 1\n)",
+          R"(- Step 2\n"})"));
+  WriteFile(sse_dir + "/turn-2.sse",
+            MakeGoldenMockToolCallSse("c_ask_1", "ask_user", ask_args));
+  WriteFile(sse_dir + "/turn-3.sse",
+            MakeGoldenMockTextSse(
+                "Checklist, proposed plan, and structured question complete."));
+  WriteFile(sse_dir + "/turn-4.sse",
+            MakeGoldenMockToolCallSse("c_ask_2", "ask_user", ask_args));
+
+  const auto env = cli.Env({
+      "PIKE_MOCK_SSE_DIR=" + sse_dir,
+      "PIKE_MOCK_MODELS=[{\"id\":\"mock-golden\",\"provider\":\"mock\","
+      "\"context_window\":128000}]",
+  });
+  HostTestClient client{loop};
+  REQUIRE(client.SpawnStdio(
+      {"--mode", "host", "--no-session", "--no-mcp", "--tools", "read",
+       "--provider", "mock", "--model", "mock/mock-golden"},
+      env, cli.Root()));
+
+  client.SendRequest("init-1", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "full");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("init-1")).GetBool("success") == true);
+  (void)client.WaitEvent("snapshot");
+
+  // Turn 1: update_todo -> streaming propose_plan -> ask_user
+  // (validation_error retry + valid answer).
+  client.SendRequest("p-1", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "Create checklist, stream plan, and ask user.");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p-1")).GetBool("success") == true);
+
+  const auto hr1 = ParseJson(client.WaitHostRequest("structured_question"));
+  const std::string hr1_id{hr1.GetString("id").value_or("")};
+  REQUIRE_FALSE(hr1_id.empty());
+
+  // Malformed answer (< min_selections) -> validation_error without dropping.
+  client.SendHostResponseOk(hr1_id, [](json::Writer& w) {
+    w.Field("outcome", "answered");
+    w.BeginArray("answers");
+    w.BeginObject();
+    w.Field("question_id", "q_mode");
+    w.StrArrayField("selected_values", std::vector<std::string>{"fast"});
+    w.EndObject();
+    w.EndArray();
+  });
+  const auto val_err = ParseJson(client.WaitResponse(hr1_id));
+  CHECK(val_err.GetBool("success") == false);
+  CHECK(val_err.GetString("error_code") == "validation_error");
+
+  // Valid answer on the same host_request.id.
+  client.SendHostResponseOk(hr1_id, [](json::Writer& w) {
+    w.Field("outcome", "answered");
+    w.BeginArray("answers");
+    w.BeginObject();
+    w.Field("question_id", "q_mode");
+    w.StrArrayField("selected_values",
+                    std::vector<std::string>{"fast", "safe"});
+    w.EndObject();
+    w.EndArray();
+  });
+  const auto fin1 = ParseJson(client.WaitPatch("run_finished"));
+  CHECK(JsonPath(fin1, "patch").GetString("outcome") == "completed");
+
+  // Turn 2: ask_user cancelled -> interaction_cancelled + Aborted.
+  client.SendRequest("p-2", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "Ask user then cancel.");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p-2")).GetBool("success") == true);
+  const auto hr2 = ParseJson(client.WaitHostRequest("structured_question"));
+  client.SendHostResponseOk(
+      hr2.GetString("id").value_or(""),
+      [](json::Writer& w) { w.Field("outcome", "cancelled"); });
+  const auto fin2 = ParseJson(client.WaitPatch("run_finished"));
+  CHECK(JsonPath(fin2, "patch").GetString("outcome") == "aborted");
+
+  // metadata_only snapshot projects latest todo_list and proposed_plan.
+  client.SendRequest("snap-meta", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "metadata_only");
+  });
+  const auto snap_meta = ParseJson(client.WaitResponse("snap-meta"));
+  REQUIRE(snap_meta.GetBool("success") == true);
+  CHECK(JsonPath(snap_meta, "data", "snapshot", "proposed_plan")
+            .GetString("plan_id") == "c_plan_1");
+
+  client.Close();
+
+  GoldenNormalizer norm{
+      .path_replacements = {{cli.Root(), "<WORKSPACE>"}},
+  };
+  VerifyOrUpdateGolden("09_planning_tools_and_structured_questions.jsonl",
+                       norm.NormalizeTranscript(client.Transcript()));
+}
+
+TEST_CASE(
+    "Host Protocol Golden: 10 durable switch_branch rollback and restart") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  const std::string sdir = cli.Root() + "/sessions";
+  const std::string sse_dir1 = cli.Root() + "/golden_10_sse1";
+  const std::string sse_dir2 = cli.Root() + "/golden_10_sse2";
+  CreateDirectories(sse_dir1);
+  CreateDirectories(sse_dir2);
+
+  WriteFile(sse_dir1 + "/turn-0.sse",
+            MakeGoldenMockTextSse("Turn 1 committed."));
+  WriteFile(
+      sse_dir1 + "/turn-1.sse",
+      MakeGoldenMockToolCallSse("c_bg_rb", "bash",
+                                R"({"command":"sleep 10","background":true})"));
+  WriteFile(sse_dir1 + "/turn-2.sse",
+            MakeGoldenMockTextSse("Turn 2 started background job."));
+  WriteFile(sse_dir2 + "/turn-0.sse",
+            MakeGoldenMockTextSse("Fresh genesis after null rollback."));
+
+  std::string locator;
+  std::string spill_path;
+  std::vector<RecordedHostFrame> combined;
+
+  {
+    const auto env1 = cli.Env({
+        "PIKE_MOCK_SSE_DIR=" + sse_dir1,
+        "PIKE_MOCK_MODELS=[{\"id\":\"mock-golden\",\"provider\":\"mock\","
+        "\"context_window\":128000}]",
+    });
+    HostTestClient client{loop};
+    REQUIRE(client.SpawnStdio(
+        {"--mode", "host", "--no-mcp", "--tools", "bash", "--session-dir", sdir,
+         "--provider", "mock", "--model", "mock/mock-golden"},
+        env1, cli.Root()));
+
+    client.SendRequest("init-1", "initialize", [](json::Writer& w) {
+      w.Field("protocol_version", kHostProtocolVersion);
+      w.Field("history_projection", "full");
+    });
+    REQUIRE(ParseJson(client.WaitResponse("init-1")).GetBool("success") ==
+            true);
+    (void)client.WaitEvent("snapshot");
+
+    // Turn 1.
+    client.SendRequest("p-1", "submit_prompt",
+                       [](json::Writer& w) { w.Field("prompt", "turn 1"); });
+    REQUIRE(ParseJson(client.WaitResponse("p-1")).GetBool("success") == true);
+    const auto rf1 = ParseJson(client.WaitPatch("run_finished"));
+    const std::string turn1_id{
+        JsonPath(rf1, "patch").GetString("turn_id").value_or("")};
+    REQUIRE_FALSE(turn1_id.empty());
+
+    client.SendRequest("snap-1", "get_snapshot", [](json::Writer& w) {
+      w.Field("history_projection", "metadata_only");
+    });
+    const auto snap1 =
+        JsonPath(ParseJson(client.WaitResponse("snap-1")), "data", "snapshot");
+    locator = std::string{snap1.GetString("session_locator").value_or("")};
+    REQUIRE_FALSE(locator.empty());
+
+    // Turn 2 launches a background job and mutates branch-scoped state.
+    client.SendRequest("p-2", "submit_prompt",
+                       [](json::Writer& w) { w.Field("prompt", "turn 2"); });
+    REQUIRE(ParseJson(client.WaitResponse("p-2")).GetBool("success") == true);
+    (void)client.WaitPatch("run_finished");
+
+    client.SendRequest("name-1", "set_session_name", [](json::Writer& w) {
+      w.Field("name", "Future Branch");
+    });
+    REQUIRE(ParseJson(client.WaitResponse("name-1")).GetBool("success") ==
+            true);
+    client.SendRequest("pm-1", "set_plan_mode",
+                       [](json::Writer& w) { w.Field("plan_mode", true); });
+    REQUIRE(ParseJson(client.WaitResponse("pm-1")).GetBool("success") == true);
+    (void)client.WaitPatch("plan_mode_changed");
+
+    client.SendRequest("snap-pre", "get_snapshot", [](json::Writer& w) {
+      w.Field("history_projection", "metadata_only");
+    });
+    const auto snap_pre = JsonPath(ParseJson(client.WaitResponse("snap-pre")),
+                                   "data", "snapshot");
+    const auto bg_jobs = RequireArray(snap_pre, "active_background_jobs");
+    REQUIRE(bg_jobs.size() == 1U);
+    spill_path = std::string{bg_jobs[0].GetString("spill_path").value_or("")};
+
+    // In-place rollback to turn_1 with stop_background_jobs: true.
+    client.SendRequest("rb-turn", "switch_branch", [&](json::Writer& w) {
+      w.Field("turn_id", turn1_id);
+      w.Field("stop_background_jobs", true);
+    });
+    REQUIRE(ParseJson(client.WaitResponse("rb-turn")).GetBool("success") ==
+            true);
+
+    // In-place rollback to null (pre-genesis thread_start).
+    client.SendRequest("rb-null", "switch_branch",
+                       [](json::Writer& w) { w.Field("record_id", nullptr); });
+    REQUIRE(ParseJson(client.WaitResponse("rb-null")).GetBool("success") ==
+            true);
+
+    client.Close();
+    combined.insert(combined.end(), client.Transcript().begin(),
+                    client.Transcript().end());
+  }
+
+  // Reopen the SAME Session Locator in a fresh host process to verify durable
+  // BranchHeadRecord(target_id: null) and fresh Session Genesis on Turn 1.
+  {
+    const auto env2 = cli.Env({
+        "PIKE_MOCK_SSE_DIR=" + sse_dir2,
+        "PIKE_MOCK_MODELS=[{\"id\":\"mock-golden\",\"provider\":\"mock\","
+        "\"context_window\":128000}]",
+    });
+    HostTestClient client2{loop};
+    REQUIRE(client2.SpawnStdio(
+        {"--mode", "host", "--no-mcp", "--tools", "bash", "--session", locator,
+         "--session-dir", sdir, "--provider", "mock", "--model",
+         "mock/mock-golden"},
+        env2, cli.Root()));
+
+    client2.SendRequest("init-2", "initialize", [](json::Writer& w) {
+      w.Field("protocol_version", kHostProtocolVersion);
+      w.Field("history_projection", "full");
+    });
+    REQUIRE(ParseJson(client2.WaitResponse("init-2")).GetBool("success") ==
+            true);
+    const auto snap_reopen = ParseJson(client2.WaitEvent("snapshot"));
+    CHECK(RequireField(snap_reopen, "snapshot").GetString("active_cursor") ==
+          "");
+
+    client2.SendRequest("p-fresh", "submit_prompt", [](json::Writer& w) {
+      w.Field("prompt", "fresh genesis after rollback");
+    });
+    REQUIRE(ParseJson(client2.WaitResponse("p-fresh")).GetBool("success") ==
+            true);
+    (void)client2.WaitPatch("run_finished");
+    client2.Close();
+    combined.insert(combined.end(), client2.Transcript().begin(),
+                    client2.Transcript().end());
+  }
+
+  GoldenNormalizer norm{
+      .path_replacements =
+          {
+              {locator, "<WORKSPACE>/sessions/session_1.jsonl"},
+              {spill_path, "<SPILL_PATH>"},
+              {cli.Root(), "<WORKSPACE>"},
+          },
+  };
+  VerifyOrUpdateGolden("10_branch_rollback_and_restart_durability.jsonl",
+                       norm.NormalizeTranscript(combined));
+}
+
+TEST_CASE(
+    "Host Protocol Golden: 11 concurrent daemon_fork_session and idempotent "
+    "inject_history") {
+  IsolatedCliEnv cli;
+  TempDir wt2;
+  EventLoop loop;
+
+  const std::string sse_dir = cli.Root() + "/golden_11_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse",
+            MakeGoldenMockTextSse("Turn 1 committed after handoff."));
+  WriteFile(sse_dir + "/turn-1.sse",
+            MakeGoldenMockToolCallSse(
+                "c_fork_b1", "bash",
+                R"({"command":"printf 'approved-after-fork'"})"));
+  WriteFile(sse_dir + "/turn-2.sse",
+            MakeGoldenMockTextSse("Turn 2 finished after concurrent fork."));
+
+  const std::string sock = cli.Root() + "/golden-fork-daemon.sock";
+  ProcDriver daemon_procs{loop};
+  ProcDriver::SpawnConfig dcfg{};
+  dcfg.working_directory = cli.Root();
+  dcfg.retain_output = false;
+  dcfg.termination_grace = 200ms;
+  for (const std::string& kv : cli.Env({
+           "PIKE_MOCK_SSE_DIR=" + sse_dir,
+           "PIKE_MOCK_MODELS=[{\"id\":\"mock-golden\",\"provider\":\"mock\","
+           "\"context_window\":128000}]",
+       })) {
+    if (const auto eq = kv.find('='); eq != std::string::npos) {
+      dcfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+    }
+  }
+  bool daemon_exited = false;
+  auto spawned = daemon_procs.Spawn(
+      {ResolveHostTestPikeBin(), "daemon", "start", "--socket", sock,
+       "--no-mcp", "--max-sessions", "4"},
+      std::move(dcfg), [](ProcDriver::Stream, std::string_view) {},
+      [&](OpId, const ProcDriver::Outcome&) { daemon_exited = true; });
+  REQUIRE(spawned.has_value());
+  const OpId daemon_op = *spawned;
+
+  const auto deadline = EventLoop::Now() + 10s;
+  bool ready = false;
+  while (EventLoop::Now() < deadline && !ready) {
+    HostTestClient probe{loop};
+    if (probe.ConnectUnix(sock)) {
+      probe.SendLine(R"({"id":"p","type":"daemon_ping"})", false);
+      if (auto l = probe.ReadNextLine(300ms);
+          l.has_value() && l->find("\"success\":true") != std::string::npos) {
+        ready = true;
+        break;
+      }
+    }
+    const OpId t = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now() + 25ms,
+                             [&loop, t] { loop.Complete(t); });
+    (void)loop.RunUntil(t, deadline);
+  }
+  REQUIRE(ready);
+
+  std::vector<RecordedHostFrame> combined;
+  std::string source_locator;
+  std::string fork1_locator;
+  std::string fork2_locator;
+
+  // 1. Record daemon_ping and verify all 5 M2 capabilities.
+  {
+    HostTestClient ping_c{loop};
+    REQUIRE(ping_c.ConnectUnix(sock));
+    ping_c.SendRequest("ping-1", "daemon_ping");
+    const auto ping_resp = ParseJson(ping_c.WaitResponse("ping-1"));
+    REQUIRE(ping_resp.GetBool("success") == true);
+    AssertHasAllM2Capabilities(
+        RequireField(RequireField(ping_resp, "data"), "capabilities"));
+    ping_c.Close();
+    combined.insert(combined.end(), ping_c.Transcript().begin(),
+                    ping_c.Transcript().end());
+  }
+
+  // 2. Attach Client A, inject idempotent Context Handoff, run Turn 1, pause
+  // Turn 2 on Tool Approval, fork concurrently via daemon_fork_session +
+  // fork_session, then approve and finish undisturbed.
+  {
+    HostTestClient client{loop};
+    REQUIRE(client.ConnectUnix(sock));
+    client.SendRequest("att-1", "daemon_attach", [&](json::Writer& w) {
+      w.Field("key", "golden-fork-src");
+      w.Field("protocol_version", kHostProtocolVersion);
+      w.Field("history_projection", "full");
+      w.BeginObject("session_spec");
+      w.Field("session_mode", "new");
+      w.Field("session_dir", cli.Root() + "/sessions");
+      w.Field("cwd", cli.Root());
+      w.Field("provider", "mock");
+      w.Field("model", "mock/mock-golden");
+      w.Field("no_mcp", true);
+      w.BeginArray("tools");
+      w.Elem("bash");
+      w.EndArray();
+      w.BeginObject("execution_policy");
+      w.Field("preset", "approval_required");
+      w.EndObject();
+      w.EndObject();
+    });
+    const auto att = ParseJson(client.WaitResponse("att-1"));
+    REQUIRE(att.GetBool("success") == true);
+    AssertHasAllM2Capabilities(
+        RequireField(RequireField(att, "data"), "capabilities"));
+    const auto snap0 = ParseJson(client.WaitEvent("snapshot"));
+    source_locator = std::string{RequireField(snap0, "snapshot")
+                                     .GetString("session_locator")
+                                     .value_or("")};
+    REQUIRE_FALSE(source_locator.empty());
+
+    auto write_handoff = [](json::Writer& w) {
+      w.Field("handoff_id", "golden-handoff-1");
+      w.Field("context", "Prior session summary handed off to Pike.");
+      w.BeginArray("messages");
+      w.BeginObject();
+      w.Field("role", "user");
+      w.Field("text", "Earlier operator request");
+      w.EndObject();
+      w.BeginObject();
+      w.Field("role", "assistant");
+      w.Field("text", "Earlier assistant conclusion");
+      w.EndObject();
+      w.EndArray();
+    };
+    client.SendRequest("ih-1", "inject_history", write_handoff);
+    const auto ih1 = ParseJson(client.WaitResponse("ih-1"));
+    REQUIRE(ih1.GetBool("success") == true);
+    CHECK(JsonPath(ih1, "data").GetBool("deduplicated") == false);
+    (void)client.WaitPatch("record_appended");
+
+    client.SendRequest("ih-dup", "inject_history", write_handoff);
+    const auto ih2 = ParseJson(client.WaitResponse("ih-dup"));
+    REQUIRE(ih2.GetBool("success") == true);
+    CHECK(JsonPath(ih2, "data").GetBool("deduplicated") == true);
+
+    client.SendRequest("p-1", "submit_prompt", [](json::Writer& w) {
+      w.Field("prompt", "Continue after handoff");
+    });
+    REQUIRE(ParseJson(client.WaitResponse("p-1")).GetBool("success") == true);
+    const auto rf1 = ParseJson(client.WaitPatch("run_finished"));
+    const std::string turn1_id{
+        JsonPath(rf1, "patch").GetString("turn_id").value_or("")};
+    REQUIRE_FALSE(turn1_id.empty());
+
+    client.SendRequest("p-2", "submit_prompt", [](json::Writer& w) {
+      w.Field("prompt", "Run bash requiring approval");
+    });
+    REQUIRE(ParseJson(client.WaitResponse("p-2")).GetBool("success") == true);
+    const auto hr = ParseJson(client.WaitHostRequest("tool_approval"));
+
+    // Concurrent daemon_fork_session from a separate control client while
+    // Client A's run is active/paused.
+    HostTestClient fork_ctl{loop};
+    REQUIRE(fork_ctl.ConnectUnix(sock));
+    fork_ctl.SendRequest("dfork-1", "daemon_fork_session",
+                         [&](json::Writer& w) {
+                           w.Field("source_key", "golden-fork-src");
+                           w.Field("up_to_turn_id", turn1_id);
+                           w.Field("target_cwd", wt2.Path());
+                         });
+    const auto df_resp = ParseJson(fork_ctl.WaitResponse("dfork-1"));
+    REQUIRE(df_resp.GetBool("success") == true);
+    fork1_locator = std::string{
+        JsonPath(df_resp, "data").GetString("session_locator").value_or("")};
+    REQUIRE_FALSE(fork1_locator.empty());
+    fork_ctl.Close();
+
+    // Attached Host Protocol fork_session while active/paused.
+    client.SendRequest("fork-1", "fork_session", [&](json::Writer& w) {
+      w.Field("up_to_turn_id", turn1_id);
+      w.Field("target_cwd", wt2.Path());
+    });
+    const auto f_resp = ParseJson(client.WaitResponse("fork-1"));
+    REQUIRE(f_resp.GetBool("success") == true);
+    fork2_locator = std::string{
+        JsonPath(f_resp, "data").GetString("session_locator").value_or("")};
+    REQUIRE_FALSE(fork2_locator.empty());
+
+    // Approve tool_approval -> source run completes undisturbed.
+    client.SendHostResponseOk(
+        hr.GetString("id").value_or(""),
+        [](json::Writer& w) { w.Field("decision", "accept"); });
+    const auto rf2 = ParseJson(client.WaitPatch("run_finished"));
+    CHECK(JsonPath(rf2, "patch").GetString("outcome") == "completed");
+    client.Close();
+
+    combined.insert(combined.end(), client.Transcript().begin(),
+                    client.Transcript().end());
+    combined.insert(combined.end(), fork_ctl.Transcript().begin(),
+                    fork_ctl.Transcript().end());
+  }
+
+  {
+    HostTestClient ctl{loop};
+    if (ctl.ConnectUnix(sock)) {
+      ctl.SendLine(R"({"id":"sd","type":"daemon_shutdown"})", false);
+      (void)ctl.ReadNextLine(1s);
+    }
+  }
+  const auto stop_dl = EventLoop::Now() + 3s;
+  while (!daemon_exited && EventLoop::Now() < stop_dl) {
+    const OpId t = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now() + 20ms,
+                             [&loop, t] { loop.Complete(t); });
+    (void)loop.RunUntil(t, stop_dl);
+  }
+  if (!daemon_exited) (void)daemon_procs.Cancel(daemon_op);
+
+  GoldenNormalizer norm{
+      .path_replacements =
+          {
+              {source_locator, "<WORKSPACE>/sessions/session_1.jsonl"},
+              {fork1_locator, "<WORKSPACE>/sessions/session_2.jsonl"},
+              {fork2_locator, "<WORKSPACE>/sessions/session_3.jsonl"},
+              {wt2.Path(), "<WORKTREE>"},
+              {cli.Root(), "<WORKSPACE>"},
+          },
+  };
+  VerifyOrUpdateGolden("11_concurrent_fork_and_context_handoff.jsonl",
+                       norm.NormalizeTranscript(combined));
+}
+
+TEST_CASE(
+    "Host Protocol Golden: 12 Context Compaction and on-demand get_history "
+    "hydration") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  cli.WriteConfig(R"({"compaction":{"enabled":true,"keep_recent_tokens":11}})");
+
+  const std::string sse_dir = cli.Root() + "/golden_12_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse",
+            MakeGoldenMockTextSse(std::string(200, 'A')));
+  WriteFile(sse_dir + "/turn-1.sse",
+            MakeGoldenMockTextSse(std::string(200, 'B')));
+  WriteFile(sse_dir + "/turn-2.sse",
+            MakeGoldenMockTextSse("GOLDEN-COMPACT-SUM-1"));
+  WriteFile(sse_dir + "/turn-3.sse",
+            MakeGoldenMockTextSse(std::string(200, 'C')));
+  WriteFile(sse_dir + "/turn-4.sse",
+            MakeGoldenMockTextSse("GOLDEN-SLASH-SUM-2"));
+
+  const std::string sock = cli.Root() + "/golden-compact-daemon.sock";
+  ProcDriver daemon_procs{loop};
+  ProcDriver::SpawnConfig dcfg{};
+  dcfg.working_directory = cli.Root();
+  dcfg.retain_output = false;
+  dcfg.termination_grace = 200ms;
+  for (const std::string& kv : cli.Env({
+           "PIKE_MOCK_SSE_DIR=" + sse_dir,
+           "PIKE_MOCK_MODELS=[{\"id\":\"mock-golden\",\"provider\":\"mock\","
+           "\"context_window\":128000}]",
+       })) {
+    if (const auto eq = kv.find('='); eq != std::string::npos) {
+      dcfg.env_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+    }
+  }
+  bool daemon_exited = false;
+  auto spawned = daemon_procs.Spawn(
+      {ResolveHostTestPikeBin(), "daemon", "start", "--socket", sock,
+       "--no-mcp", "--max-sessions", "2"},
+      std::move(dcfg), [](ProcDriver::Stream, std::string_view) {},
+      [&](OpId, const ProcDriver::Outcome&) { daemon_exited = true; });
+  REQUIRE(spawned.has_value());
+  const OpId daemon_op = *spawned;
+
+  const auto deadline = EventLoop::Now() + 10s;
+  bool ready = false;
+  while (EventLoop::Now() < deadline && !ready) {
+    HostTestClient probe{loop};
+    if (probe.ConnectUnix(sock)) {
+      probe.SendLine(R"({"id":"p","type":"daemon_ping"})", false);
+      if (auto l = probe.ReadNextLine(300ms);
+          l.has_value() && l->find("\"success\":true") != std::string::npos) {
+        ready = true;
+        break;
+      }
+    }
+    const OpId t = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now() + 25ms,
+                             [&loop, t] { loop.Complete(t); });
+    (void)loop.RunUntil(t, deadline);
+  }
+  REQUIRE(ready);
+
+  HostTestClient client{loop};
+  REQUIRE(client.ConnectUnix(sock));
+  client.SendRequest("att-1", "daemon_attach", [&](json::Writer& w) {
+    w.Field("key", "golden-compact");
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "metadata_only");
+    w.BeginObject("session_spec");
+    w.Field("session_mode", "new");
+    w.Field("session_dir", cli.Root() + "/sessions");
+    w.Field("cwd", cli.Root());
+    w.Field("provider", "mock");
+    w.Field("model", "mock/mock-golden");
+    w.Field("no_mcp", true);
+    w.Field("no_builtin_tools", true);
+    w.EndObject();
+  });
+  REQUIRE(ParseJson(client.WaitResponse("att-1")).GetBool("success") == true);
+  const auto snap0 = ParseJson(client.WaitEvent("snapshot"));
+  const std::string locator{RequireField(snap0, "snapshot")
+                                .GetString("session_locator")
+                                .value_or("")};
+  REQUIRE_FALSE(locator.empty());
+
+  // 1. Manual compact_session on empty branch -> status: "noop".
+  client.SendRequest("cmp-noop", "compact_session");
+  const auto noop_resp = ParseJson(client.WaitResponse("cmp-noop"));
+  REQUIRE(noop_resp.GetBool("success") == true);
+  CHECK(JsonPath(noop_resp, "data").GetString("status") == "noop");
+
+  // 2. Run 2 turns, then manual compact_session -> status: "completed".
+  client.SendRequest("p-1", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", std::string(200, 'x'));
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p-1")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+
+  client.SendRequest("p-2", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", std::string(200, 'y'));
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p-2")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+
+  client.SendRequest("cmp-1", "compact_session", [](json::Writer& w) {
+    w.Field("instructions", "preserve endpoints");
+  });
+  const auto cmp1_resp = ParseJson(client.WaitResponse("cmp-1"));
+  REQUIRE(cmp1_resp.GetBool("success") == true);
+  CHECK(JsonPath(cmp1_resp, "data").GetString("status") == "completed");
+
+  // 3. Turn 3 + native `/compact keep details` via submit_prompt.
+  client.SendRequest("p-3", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", std::string(200, 'z'));
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p-3")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+
+  client.SendRequest("slash-cmp", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "/compact keep details");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("slash-cmp")).GetBool("success") ==
+          true);
+  const auto slash_done = ParseJson(client.WaitPatch("compaction_completed"));
+  CHECK(JsonPath(slash_done, "patch").GetString("status") == "completed");
+
+  // 4. On-demand get_history returns full active-branch history while routine
+  // get_snapshot stays on metadata_only.
+  client.SendRequest("hist-1", "get_history");
+  const auto hist_resp = ParseJson(client.WaitResponse("hist-1"));
+  REQUIRE(hist_resp.GetBool("success") == true);
+  CHECK(JsonPath(hist_resp, "data").GetString("history_projection") == "full");
+
+  client.SendRequest("snap-meta", "get_snapshot");
+  const auto snap_meta = ParseJson(client.WaitResponse("snap-meta"));
+  REQUIRE(snap_meta.GetBool("success") == true);
+  CHECK(JsonPath(snap_meta, "data").GetString("history_projection") ==
+        "metadata_only");
+
+  client.Close();
+
+  {
+    HostTestClient ctl{loop};
+    if (ctl.ConnectUnix(sock)) {
+      ctl.SendLine(R"({"id":"sd","type":"daemon_shutdown"})", false);
+      (void)ctl.ReadNextLine(1s);
+    }
+  }
+  const auto stop_dl = EventLoop::Now() + 3s;
+  while (!daemon_exited && EventLoop::Now() < stop_dl) {
+    const OpId t = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now() + 20ms,
+                             [&loop, t] { loop.Complete(t); });
+    (void)loop.RunUntil(t, stop_dl);
+  }
+  if (!daemon_exited) (void)daemon_procs.Cancel(daemon_op);
+
+  GoldenNormalizer norm{
+      .path_replacements =
+          {
+              {locator, "<WORKSPACE>/sessions/session_1.jsonl"},
+              {cli.Root(), "<WORKSPACE>"},
+          },
+  };
+  VerifyOrUpdateGolden("12_compaction_and_full_history_hydration.jsonl",
+                       norm.NormalizeTranscript(client.Transcript()));
 }
