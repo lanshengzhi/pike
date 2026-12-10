@@ -443,32 +443,27 @@ template <JsonWireStruct T>
   if constexpr (kCount == 0) {
     return true;
   } else {
-    std::array<std::string_view, kCount> keys{};
-    std::size_t idx = 0;
-    bool valid = true;
     constexpr bool kAllowNonSnakeCase = detail::StructAllowsNonSnakeCase<T>();
-    std::apply(
-        [&](const auto&... field) {
-          (([&] {
-             if (!detail::ValidateSingleField(field, kAllowNonSnakeCase)) {
-               valid = false;
-             }
-             keys[idx++] = field.key;
-           }()),
-           ...);
-        },
-        kTable);
-    if (!valid) {
-      return false;
-    }
-    for (std::size_t i = 0; i < kCount; ++i) {
-      for (std::size_t j = i + 1; j < kCount; ++j) {
-        if (keys[i] == keys[j]) {
-          return false;
+    // NOTE: expand over std::get on the constexpr table instead of
+    // std::apply pack parameters; GCC <= 14 rejects passing pack lambda
+    // parameters to consteval callees ("not a constant expression").
+    return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+      const bool valid = (... && detail::ValidateSingleField(
+                                     std::get<Is>(kTable), kAllowNonSnakeCase));
+      if (!valid) {
+        return false;
+      }
+      const std::array<std::string_view, kCount> keys{
+          std::get<Is>(kTable).key...};
+      for (std::size_t i = 0; i < kCount; ++i) {
+        for (std::size_t j = i + 1; j < kCount; ++j) {
+          if (keys[i] == keys[j]) {
+            return false;
+          }
         }
       }
-    }
-    return true;
+      return true;
+    }(std::make_index_sequence<kCount>{});
   }
 }
 

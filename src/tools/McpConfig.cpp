@@ -579,7 +579,9 @@ Status DecodeSingleServerEntry(const std::string& name, pike::json::View obj,
       .transport = transport,
       .enabled = policy.enabled.value_or(true),
       .exposure = policy.exposure.value_or(ToolExposure::kDeferred),
-      .tool_exposure = std::move(policy.tool_exposure).value_or({}),
+      .tool_exposure =
+          std::move(policy.tool_exposure)
+              .value_or(std::vector<std::pair<std::string, ToolExposure>>{}),
       .description = std::move(policy.description).value_or(""),
       .scope = scope,
       .source_path = path,
