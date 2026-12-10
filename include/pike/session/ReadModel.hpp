@@ -489,12 +489,35 @@ struct RecoveryRetryStarted {
   bool operator==(const RecoveryRetryStarted&) const = default;
 };
 
+[[nodiscard]] constexpr std::string_view CompactionTriggerForReason(
+    std::string_view reason) noexcept {
+  if (reason == "manual") return "manual";
+  if (reason == "threshold" || reason == "proactive") return "proactive";
+  return "reactive";
+}
+
 struct CompactionStarted {
   static constexpr std::string_view kKind = "compaction_started";
   std::string reason{"overflow"};  // "manual" | "threshold" | "overflow"
   std::string error_code{};
   std::uint32_t compaction_attempt{0};
+  std::string trigger{"reactive"};  // "manual" | "proactive" | "reactive"
   bool operator==(const CompactionStarted&) const = default;
+};
+
+struct CompactionCompleted {
+  static constexpr std::string_view kKind = "compaction_completed";
+  std::string status{"completed"};  // "completed" | "noop" | "failed"
+  std::string trigger{"manual"};    // "manual" | "proactive" | "reactive"
+  std::int64_t before_tokens{0};
+  std::int64_t after_tokens{0};
+  std::string summary{};
+  std::size_t compacted_record_count{0};
+  std::size_t kept_record_count{0};
+  std::string first_kept_record_id{};
+  bool aborted{false};
+  std::string error{};
+  bool operator==(const CompactionCompleted&) const = default;
 };
 
 struct CompactionFinished {
@@ -692,10 +715,11 @@ using ReadModelPatchPayload = std::variant<
     ToolCompleted, BackgroundJobStarted, BackgroundJobFinished,
     UserBashOutputDelta, UserBashFinished, BranchSwitched, InterruptRequested,
     RecoveryRetryScheduled, RecoveryRetryCountdown, RecoveryRetryStarted,
-    CompactionStarted, CompactionFinished, SessionSettingsChanged, RunFinished,
-    SessionReplaced, SessionHistoryHydrated, SessionExported, ResourcesReloaded,
-    McpStateUpdated, TurnTelemetryUpdated, ExecutionPolicyChanged,
-    InteractionOpened, InteractionResolved, TodoListUpdated, ProposedPlanDelta,
+    CompactionStarted, CompactionFinished, CompactionCompleted,
+    SessionSettingsChanged, RunFinished, SessionReplaced,
+    SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
+    TurnTelemetryUpdated, ExecutionPolicyChanged, InteractionOpened,
+    InteractionResolved, TodoListUpdated, ProposedPlanDelta,
     ProposedPlanCommitted, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =

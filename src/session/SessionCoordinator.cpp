@@ -1712,11 +1712,37 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
 
 // ---- Command handlers -------------------------------------------------------
 
+std::optional<std::string> ParseCompactSlashCommand(std::string_view raw) {
+  auto is_ws = [](char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+  };
+  while (!raw.empty() && is_ws(raw.front())) raw.remove_prefix(1);
+  while (!raw.empty() && is_ws(raw.back())) raw.remove_suffix(1);
+  constexpr std::string_view kPrefix = "/compact";
+  if (!raw.starts_with(kPrefix)) return std::nullopt;
+  if (raw.size() == kPrefix.size()) return std::string{};
+  if (!is_ws(raw[kPrefix.size()])) return std::nullopt;
+  raw.remove_prefix(kPrefix.size());
+  while (!raw.empty() && is_ws(raw.front())) raw.remove_prefix(1);
+  return std::string{raw};
+}
+
 Result<void> SessionCoordinator::Impl::SubmitPromptRun(
     const SubmitPrompt& command) {
   if (command.reject_if_busy &&
       (HasActiveWork() || !broker.State().queued_prompts.empty())) {
     return Fail(ErrorCode::kBusy, "Prompt already in progress");
+  }
+  if (command.images.empty()) {
+    if (auto compact_instructions = ParseCompactSlashCommand(command.prompt);
+        compact_instructions.has_value()) {
+      if (HasActiveWork()) {
+        return Fail(ErrorCode::kBusy,
+                    "Cannot run /compact while a run is active");
+      }
+      return SubmitCompact(
+          CompactSession{.instructions = std::move(*compact_instructions)});
+    }
   }
   if (HasActiveWork()) {
     return EnqueuePrompt(command);
@@ -2446,7 +2472,8 @@ std::string SessionCoordinator::Impl::EffectiveWorkspaceSystemSuffix() {
 Result<void> SessionCoordinator::Impl::SubmitCompact(
     const CompactSession& command) {
   const auto weak = lifetime.Weak();
-  Publish(CompactionStarted{.reason = "manual", .compaction_attempt = 1});
+  Publish(CompactionStarted{
+      .reason = "manual", .compaction_attempt = 1, .trigger = "manual"});
   if (!weak.Alive()) {
     return Ok();
   }
@@ -2462,10 +2489,7 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
              .model = config.model,
              .system_prompt = config.system_prompt,
              .fallback_tools = pipeline.ToolSchemas(),
-             .custom_instructions = std::move(instructions),
-             .nothing_to_compact_error =
-                 "nothing to compact: the active context already fits the "
-                 "keep-recent budget"},
+             .custom_instructions = std::move(instructions)},
             [weak]() { return weak.Alive(); },
             [this](const ConversationRecord& rec) -> pike::Status {
               PIKE_TRY(CommitRecord(rec));

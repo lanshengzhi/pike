@@ -334,3 +334,167 @@ TEST_CASE("Compaction: proactive, append-only, usage anchoring, overrides") {
     }
   }
 }
+
+TEST_CASE(
+    "Compaction: unified CompactionStarted/CompactionCompleted projection, "
+    "noop, and /compact slash command") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+
+  SUBCASE(
+      "manual compact_session and /compact <instructions> emit unified "
+      "patches and noop on already-compact branch") {
+    auto rt = ModelRuntime::CreateMock({
+        .turns = {TextTurn("ans 1"), TextTurn("ans 2"),
+                  TextTurn("MANUAL-SUM-1"), TextTurn("ans 3"),
+                  TextTurn("SLASH-SUM-2")},
+        .models = {{.id = "mock-model",
+                    .provider = "mock",
+                    .context_window = 128000}},
+    });
+    SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
+    cfg.compaction.keep_recent_tokens = 11;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-unified-manual", cfg);
+
+    std::vector<CompactionStarted> started;
+    std::vector<CompactionCompleted> completed;
+    auto sub_s = OnPatch<CompactionStarted>(
+        *c, [&](const auto& p) { started.push_back(p); });
+    auto sub_c = OnPatch<CompactionCompleted>(
+        *c, [&](const auto& p) { completed.push_back(p); });
+
+    // Empty branch -> noop (never an error).
+    REQUIRE(c->Submit(CompactSession{}).has_value());
+    REQUIRE(started.size() == 1);
+    CHECK(started[0].trigger == "manual");
+    REQUIRE(completed.size() == 1);
+    CHECK(completed[0].status == "noop");
+    CHECK(completed[0].trigger == "manual");
+    CHECK(completed[0].compacted_record_count == 0);
+    CHECK(completed[0].kept_record_count == 0);
+    CHECK(completed[0].before_tokens == completed[0].after_tokens);
+    CHECK(completed[0].summary.empty());
+    CHECK(completed[0].error.empty());
+
+    // Two turns -> real manual compaction.
+    REQUIRE(PromptSync(loop, *c, "req 1").has_value());
+    REQUIRE(PromptSync(loop, *c, "req 2").has_value());
+    REQUIRE(c->Submit(CompactSession{.instructions = "focus api"}).has_value());
+    REQUIRE(started.size() == 2);
+    CHECK(started[1].trigger == "manual");
+    REQUIRE(completed.size() == 2);
+    CHECK(completed[1].status == "completed");
+    CHECK(completed[1].trigger == "manual");
+    CHECK(completed[1].summary == "MANUAL-SUM-1");
+    CHECK(completed[1].before_tokens > 0);
+    CHECK(completed[1].after_tokens > 0);
+    CHECK(completed[1].compacted_record_count >= 1);
+    CHECK(completed[1].kept_record_count >= 1);
+    CHECK(completed[1].error.empty());
+
+    // Immediate second manual compact on already-compact branch -> noop.
+    REQUIRE(c->Submit(CompactSession{}).has_value());
+    REQUIRE(started.size() == 3);
+    CHECK(started[2].trigger == "manual");
+    REQUIRE(completed.size() == 3);
+    CHECK(completed[2].status == "noop");
+    CHECK(completed[2].trigger == "manual");
+    CHECK(completed[2].compacted_record_count == 0);
+    CHECK(completed[2].before_tokens == completed[2].after_tokens);
+
+    // Native /compact <instructions> via SubmitPrompt.
+    REQUIRE(PromptSync(loop, *c, "req 3").has_value());
+    REQUIRE(c->Submit(SubmitPrompt{.prompt = "/compact keep decisions"})
+                .has_value());
+    REQUIRE(started.size() == 4);
+    CHECK(started[3].trigger == "manual");
+    REQUIRE(completed.size() == 4);
+    CHECK(completed[3].status == "completed");
+    CHECK(completed[3].trigger == "manual");
+    CHECK(completed[3].summary == "SLASH-SUM-2");
+    CHECK(completed[3].compacted_record_count >= 1);
+    // Verify custom instructions reached the summarization inference request.
+    const auto reqs = rt.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 5);
+    CHECK(reqs[4].messages[0].content.find("keep decisions") !=
+          std::string::npos);
+  }
+
+  SUBCASE(
+      "proactive threshold and reactive overflow emit trigger and metrics") {
+    auto rt = ModelRuntime::CreateMock({
+        .turns = {UsageTurn("r1", {.input = 5'000,
+                                   .output = 1'000,
+                                   .cache_read = 79'000,
+                                   .total_tokens = 85'000}),
+                  TextTurn("PROACTIVE-SUM"), TextTurn("r2"),
+                  ErrorTurn(ErrorCode::kContextLengthExceeded, "too long"),
+                  TextTurn("REACTIVE-SUM"), TextTurn("recovered")},
+        .models = {{.id = "mock-model",
+                    .provider = "mock",
+                    .context_window = 100'000}},
+    });
+    SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
+    cfg.compaction.enabled = true;
+    cfg.compaction.reserve_tokens = 16'000;
+    cfg.compaction.keep_recent_tokens = 1;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-unified-auto", cfg);
+
+    std::vector<CompactionStarted> started;
+    std::vector<CompactionCompleted> completed;
+    auto sub_s = OnPatch<CompactionStarted>(
+        *c, [&](const auto& p) { started.push_back(p); });
+    auto sub_c = OnPatch<CompactionCompleted>(
+        *c, [&](const auto& p) { completed.push_back(p); });
+
+    REQUIRE(PromptSync(loop, *c, "turn 1").has_value());
+    REQUIRE(PromptSync(loop, *c, "turn 2").has_value());
+    REQUIRE(started.size() == 1);
+    CHECK(started[0].trigger == "proactive");
+    CHECK(started[0].reason == "threshold");
+    REQUIRE(completed.size() == 1);
+    CHECK(completed[0].status == "completed");
+    CHECK(completed[0].trigger == "proactive");
+    CHECK(completed[0].summary == "PROACTIVE-SUM");
+    CHECK(completed[0].before_tokens == 85'000);
+    CHECK(completed[0].after_tokens > 0);
+    CHECK(completed[0].compacted_record_count >= 1);
+
+    REQUIRE(PromptSync(loop, *c, "turn 3 overflow").has_value());
+    REQUIRE(started.size() == 2);
+    CHECK(started[1].trigger == "reactive");
+    CHECK(started[1].reason == "overflow");
+    REQUIRE(completed.size() == 2);
+    CHECK(completed[1].status == "completed");
+    CHECK(completed[1].trigger == "reactive");
+    CHECK(completed[1].summary == "REACTIVE-SUM");
+    CHECK(completed[1].before_tokens > 0);
+    CHECK(completed[1].after_tokens > 0);
+    CHECK(completed[1].compacted_record_count >= 1);
+  }
+
+  SUBCASE("failed compaction emits CompactionCompleted with status failed") {
+    auto rt = ModelRuntime::CreateMock({
+        .turns = {TextTurn("ans 1"), TextTurn("ans 2"),
+                  ErrorTurn(ErrorCode::kInternal, "summarizer boom")},
+        .models = {{.id = "mock-model",
+                    .provider = "mock",
+                    .context_window = 128000}},
+    });
+    SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
+    cfg.compaction.keep_recent_tokens = 11;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-unified-fail", cfg);
+
+    std::vector<CompactionCompleted> completed;
+    auto sub_c = OnPatch<CompactionCompleted>(
+        *c, [&](const auto& p) { completed.push_back(p); });
+
+    REQUIRE(PromptSync(loop, *c, "req 1").has_value());
+    REQUIRE(PromptSync(loop, *c, "req 2").has_value());
+    CHECK_FALSE(c->Submit(CompactSession{}).has_value());
+    REQUIRE(completed.size() == 1);
+    CHECK(completed[0].status == "failed");
+    CHECK(completed[0].trigger == "manual");
+    CHECK(completed[0].error.find("summarizer boom") != std::string::npos);
+  }
+}

@@ -738,3 +738,135 @@ TEST_CASE(
     CHECK(RequireArray(JsonPath(ls, "data"), "sessions").empty());
   }
 }
+
+TEST_CASE(
+    "Resident Daemon: metadata_only attach stays lightweight while "
+    "get_history hydrates deferred pre-compaction records on demand") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+
+  // Build a compacted JSONL v4 session large enough to trigger lazy loading
+  // (has_deferred_prefix == true) with a label.
+  const std::string sdir = cli.Root() + "/sessions";
+  CreateDirectories(sdir);
+  const std::string locator = sdir + "/lazy-daemon-history.jsonl";
+  std::string body =
+      pike::session::EncodeSessionHeaderJson(
+          "sess-daemon-lazy", "2026-01-01T00:00:00.000Z", cli.Root()) +
+      "\n";
+  std::string prev;
+  auto push = [&](const std::string& id,
+                  const pike::session::ConversationRecord& rec,
+                  std::string_view tid = {}) {
+    body += pike::session::EncodeSessionEntryJson(
+        id, prev, "2026-01-01T00:00:01.000Z", rec, tid);
+    body.push_back('\n');
+    prev = id;
+  };
+  push("g0",
+       pike::session::SessionGenesisRecord{.frozen_system_prompt = "sys",
+                                           .timestamp_ms = 1},
+       "turn-0");
+  const std::string payload(16384U, 'h');
+  std::string first_kept;
+  for (int i = 0; i < 72; ++i) {
+    const std::string tid = "turn-" + std::to_string(i);
+    const std::string uid = "u" + std::to_string(i);
+    if (i == 70) first_kept = uid;
+    push(uid,
+         pike::session::UserPromptRecord{.text = "hist-p" + std::to_string(i),
+                                         .timestamp_ms = 10 + i},
+         tid);
+    push(
+        "a" + std::to_string(i),
+        pike::session::AssistantTurnRecord{.text = "hist-r" + std::to_string(i),
+                                           .stop_reason = "stop",
+                                           .timestamp_ms = 11 + i},
+        tid);
+    push("t" + std::to_string(i),
+         pike::session::ToolExecutionRecord{
+             .tool_call_id = "c" + std::to_string(i),
+             .tool_name = "read",
+             .content = payload,
+             .timestamp_ms = 12 + i},
+         tid);
+  }
+  push("cmp1",
+       pike::session::CompactionBoundaryRecord{
+           .summary = "daemon-lazy-sum",
+           .compacted_record_count = 210,
+           .first_kept_record_id = first_kept,
+           .kept_record_count = 6,
+           .tokens_before = 80000,
+           .provider = "mock",
+           .model = "mock-model"},
+       "turn-cmp");
+  push("lbl1", pike::session::LabelRecord{.target_id = "cmp1",
+                                          .label = "checkpoint-1"});
+  push("u_tail",
+       pike::session::UserPromptRecord{.text = "tail-q", .timestamp_ms = 900},
+       "turn-tail");
+  push(
+      "a_tail",
+      pike::session::AssistantTurnRecord{.text = "tail-a", .timestamp_ms = 901},
+      "turn-tail");
+  WriteFile(locator, body);
+
+  ScopedTestDaemon daemon{loop, cli, {"--max-sessions", "4"}};
+  HostTestClient c{loop};
+  REQUIRE(c.ConnectUnix(daemon.sock));
+  c.SendRequest("att", "daemon_attach", [&](json::Writer& w) {
+    w.Field("key", "lazy-hist-key");
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "metadata_only");
+    w.BeginObject("session_spec");
+    w.Field("session_mode", "open");
+    w.Field("session_arg", locator);
+    w.Field("session_dir", sdir);
+    w.Field("cwd", cli.Root());
+    w.Field("provider", "mock");
+    w.Field("no_mcp", true);
+    w.EndObject();
+  });
+  const auto att_r = ParseJson(c.WaitResponse("att"));
+  REQUIRE(att_r.GetBool("success") == true);
+  CHECK(JsonPath(att_r, "data").GetString("history_projection") ==
+        "metadata_only");
+
+  // Initial attach snapshot stays lightweight on metadata_only with deferred
+  // pre-compaction prefix untouched.
+  const auto snap0 = ParseJson(c.WaitEvent("snapshot"));
+  CHECK(snap0.GetString("history_projection") == "metadata_only");
+  const auto s0 = RequireField(snap0, "snapshot");
+  CHECK(s0.GetBool("has_deferred_prefix") == true);
+  CHECK(s0.GetString("active_cursor") == "a_tail");
+  CHECK(RequireArray(s0, "records").empty());
+  CHECK(RequireArray(s0, "lineage").empty());
+  CHECK(RequireArray(s0, "labels").empty());
+
+  // On-demand get_history invokes EnsureFullHistoryLoaded() and returns full
+  // active-branch records, lineage, labels, and pending_interactions.
+  c.SendRequest("gh", "get_history");
+  const auto gh_r = ParseJson(c.WaitResponse("gh"));
+  REQUIRE(gh_r.GetBool("success") == true);
+  CHECK(JsonPath(gh_r, "data").GetString("history_projection") == "full");
+  const auto full_s = JsonPath(gh_r, "data", "snapshot");
+  CHECK(full_s.GetBool("has_deferred_prefix") == false);
+  CHECK(full_s.GetString("active_cursor") == "a_tail");
+  const auto full_records = RequireArray(full_s, "records");
+  const auto full_lineage = RequireArray(full_s, "lineage");
+  CHECK(full_records.size() >= 218U);
+  CHECK(full_lineage.size() >= 218U);
+  CHECK(RequireArray(full_s, "labels").size() == 1U);
+  CHECK(RequireArray(full_s, "pending_interactions").empty());
+
+  // Routine get_snapshot without override keeps this attachment on
+  // metadata_only.
+  c.SendRequest("gs", "get_snapshot");
+  const auto gs_r = ParseJson(c.WaitResponse("gs"));
+  REQUIRE(gs_r.GetBool("success") == true);
+  CHECK(JsonPath(gs_r, "data").GetString("history_projection") ==
+        "metadata_only");
+  CHECK(RequireArray(JsonPath(gs_r, "data", "snapshot"), "records").empty());
+  CHECK(RequireArray(JsonPath(gs_r, "data", "snapshot"), "lineage").empty());
+}

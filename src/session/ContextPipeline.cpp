@@ -867,8 +867,7 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
   const auto entries = detail::CollectLineageEntries(history);
   const std::size_t count = entries.size();
   if (count == 0) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "cannot compact an empty conversation");
+    return std::optional<CompactionPlan>{std::nullopt};
   }
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
   std::size_t cut =
@@ -1293,6 +1292,7 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
   const std::string system_prompt = spec.system_prompt;
   const auto fallback_tools = spec.fallback_tools;
   const std::string reason = spec.reason;
+  const std::string trigger{CompactionTriggerForReason(reason)};
   const bool will_retry = spec.will_retry_on_success;
   std::string empty_err = std::move(spec.nothing_to_compact_error);
 
@@ -1309,6 +1309,15 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
     co_return false;
   }
   auto publish_fail = [&](bool aborted, std::string msg) {
+    publish(CompactionCompleted{
+        .status = "failed",
+        .trigger = trigger,
+        .aborted = aborted,
+        .error = msg,
+    });
+    if (is_active && !is_active()) {
+      return;
+    }
     publish(CompactionFinished{.reason = reason,
                                .success = false,
                                .aborted = aborted,
@@ -1325,15 +1334,50 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
   // optional<expected<T>> indirection through **.
   auto& boundary_value = *boundary;
   if (!boundary_value.has_value()) {
-    publish_fail(false, empty_err);
     if (!empty_err.empty()) {
+      publish_fail(false, empty_err);
       co_return pike::Fail(pike::ErrorCode::kInvalidArgument,
                            std::move(empty_err));
     }
+    const auto active_entries = detail::CollectLineageEntries(history);
+    std::size_t kept_count = 0;
+    std::int64_t current_tokens = 0;
+    if (!active_entries.empty()) {
+      const detail::ActiveWindow window =
+          detail::ResolveActiveWindow(active_entries);
+      kept_count = active_entries.size() - window.span_start;
+      const ContextCompiler compiler;
+      current_tokens =
+          static_cast<std::int64_t>(compaction.EstimateRequestTokens(
+              compiler.Compile(system_prompt, history, model_name,
+                               {.fallback_tools = fallback_tools})));
+    }
+    publish(CompactionCompleted{
+        .status = "noop",
+        .trigger = trigger,
+        .before_tokens = current_tokens,
+        .after_tokens = current_tokens,
+        .summary = {},
+        .compacted_record_count = 0,
+        .kept_record_count = kept_count,
+    });
+    if (is_active && !is_active()) {
+      co_return false;
+    }
+    publish(CompactionFinished{
+        .reason = reason,
+        .success = true,
+        .aborted = false,
+        .will_retry = false,
+        .tokens_before = current_tokens,
+        .estimated_tokens_after = current_tokens,
+    });
     co_return false;
   }
 
   CompactionBoundaryRecord rec = std::move(*boundary_value);
+  const std::size_t compacted_count = rec.compacted_record_count;
+  const std::size_t kept_count = rec.kept_record_count;
   CompactionFinished finished{
       .reason = reason,
       .success = true,
@@ -1357,10 +1401,24 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
   }
 
   const ContextCompiler compiler;
-  finished.estimated_tokens_after =
+  const std::int64_t after_tokens =
       static_cast<std::int64_t>(compaction.EstimateRequestTokens(
           compiler.Compile(system_prompt, history, model_name,
                            {.fallback_tools = fallback_tools})));
+  finished.estimated_tokens_after = after_tokens;
+  publish(CompactionCompleted{
+      .status = "completed",
+      .trigger = trigger,
+      .before_tokens = finished.tokens_before,
+      .after_tokens = after_tokens,
+      .summary = finished.summary,
+      .compacted_record_count = compacted_count,
+      .kept_record_count = kept_count,
+      .first_kept_record_id = finished.first_kept_record_id,
+  });
+  if (is_active && !is_active()) {
+    co_return true;
+  }
   publish(std::move(finished));
   co_return true;
 }

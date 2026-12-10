@@ -1424,8 +1424,29 @@ void WritePatchFields(pike::json::Writer& w,
 void WritePatchFields(pike::json::Writer& w,
                       const pike::session::CompactionStarted& p) {
   w.Field("reason", p.reason);
+  w.Field("trigger",
+          p.trigger.empty()
+              ? std::string{pike::session::CompactionTriggerForReason(p.reason)}
+              : p.trigger);
   if (!p.error_code.empty()) w.Field("error_code", p.error_code);
   w.Field("compaction_attempt", p.compaction_attempt);
+}
+
+void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::CompactionCompleted& p) {
+  w.Field("status", p.status);
+  w.Field("trigger", p.trigger);
+  w.Field("before_tokens", p.before_tokens);
+  w.Field("after_tokens", p.after_tokens);
+  w.Field("summary", p.summary);
+  w.Field("compacted_record_count", p.compacted_record_count);
+  w.Field("kept_record_count", p.kept_record_count);
+  if (!p.first_kept_record_id.empty()) {
+    w.Field("first_kept_record_id", p.first_kept_record_id);
+  }
+  if (!p.error.empty()) {
+    w.Field("error", p.error);
+  }
 }
 
 void WritePatchFields(pike::json::Writer& w,
@@ -1992,25 +2013,30 @@ struct HostSessionEndpoint::Impl {
                   }
                 }
               },
-              [&](const pike::session::CompactionFinished& fin) {
+              [&](const pike::session::CompactionCompleted& comp) {
                 if (!pending_compacts.empty()) {
                   PendingAsyncRequest req = std::move(pending_compacts.front());
                   pending_compacts.erase(pending_compacts.begin());
-                  if (!fin.success) {
+                  if (comp.status == "failed") {
                     out_lines.push_back(host_detail::EncodeHostErrorResponse(
                         req.id, req.command,
-                        fin.aborted ? "cancelled" : "internal",
-                        fin.error_message.empty() ? "compaction failed"
-                                                  : fin.error_message));
+                        comp.aborted ? "cancelled" : "internal",
+                        comp.error.empty() ? "compaction failed" : comp.error));
                   } else {
                     out_lines.push_back(host_detail::EncodeHostOkResponse(
                         req.id, req.command, [&](pike::json::Writer& w) {
-                          w.Field("summary", fin.summary);
+                          w.Field("status", comp.status);
+                          w.Field("trigger", comp.trigger);
+                          w.Field("before_tokens", comp.before_tokens);
+                          w.Field("after_tokens", comp.after_tokens);
+                          w.Field("summary", comp.summary);
+                          w.Field("compacted_record_count",
+                                  comp.compacted_record_count);
+                          w.Field("kept_record_count", comp.kept_record_count);
                           w.Field("first_kept_record_id",
-                                  fin.first_kept_record_id);
-                          w.Field("tokens_before", fin.tokens_before);
-                          w.OptField("estimated_tokens_after",
-                                     fin.estimated_tokens_after);
+                                  comp.first_kept_record_id);
+                          w.Field("tokens_before", comp.before_tokens);
+                          w.Field("estimated_tokens_after", comp.after_tokens);
                         }));
                   }
                 }
@@ -2225,7 +2251,11 @@ struct HostSessionEndpoint::Impl {
         }
         proj = *parsed_proj;
       }
-      if (p.ensure_full_history && channel.Snapshot().has_deferred_prefix) {
+      const bool wants_full =
+          p.ensure_full_history ||
+          (p.history_projection.has_value() &&
+           proj == pike::frontend::HistoryProjection::kFull);
+      if (wants_full && channel.Snapshot().has_deferred_prefix) {
         if (const auto st = channel.EnsureFullHistoryLoaded();
             !st.has_value()) {
           SendError(env.id, cmd, st.error());
@@ -2240,6 +2270,28 @@ struct HostSessionEndpoint::Impl {
                 pike::frontend::HistoryProjectionName(proj));
         w.Key("snapshot");
         host_detail::WriteReadModelSnapshot(w, snap, proj);
+      });
+      return;
+    }
+
+    if (cmd == "get_history") {
+      if (channel.Snapshot().has_deferred_prefix) {
+        if (const auto st = channel.EnsureFullHistoryLoaded();
+            !st.has_value()) {
+          SendError(env.id, cmd, st.error());
+          return;
+        }
+        if (!weak.Alive()) return;
+      }
+      const auto snap = channel.Snapshot();
+      SendOk(env.id, cmd, [&](pike::json::Writer& w) {
+        w.Field("revision", snap.revision);
+        w.Field("history_projection",
+                pike::frontend::HistoryProjectionName(
+                    pike::frontend::HistoryProjection::kFull));
+        w.Key("snapshot");
+        host_detail::WriteReadModelSnapshot(
+            w, snap, pike::frontend::HistoryProjection::kFull);
       });
       return;
     }
@@ -3020,6 +3072,7 @@ struct HostSessionEndpoint::Impl {
         instructions =
             std::string{doc->Root().GetString("instructions").value_or("")};
       }
+      const std::size_t pending_before = pending_compacts.size();
       pending_compacts.push_back(
           {.id = env.id, .command = std::string{cmd}, .correlation_id = {}});
       const auto st = channel.Submit(
@@ -3027,8 +3080,10 @@ struct HostSessionEndpoint::Impl {
               .instructions = std::move(instructions)}});
       if (!weak.Alive()) return;
       if (!st.has_value()) {
-        if (!pending_compacts.empty()) pending_compacts.pop_back();
-        SendError(env.id, cmd, st.error());
+        if (pending_compacts.size() > pending_before) {
+          pending_compacts.pop_back();
+          SendError(env.id, cmd, st.error());
+        }
         NotifyIfIdle();
       }
       return;

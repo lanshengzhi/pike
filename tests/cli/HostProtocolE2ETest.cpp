@@ -889,3 +889,135 @@ TEST_CASE(
     client2.Close();
   }
 }
+
+TEST_CASE(
+    "Host Protocol E2E: unified compaction patches, noop compact_session, "
+    "/compact slash command, and get_history") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  const std::string sse_dir = cli.Root() + "/compact_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse", MakeMockSimpleText(std::string(200, 'A')));
+  WriteFile(sse_dir + "/turn-1.sse", MakeMockSimpleText(std::string(200, 'B')));
+  WriteFile(sse_dir + "/turn-2.sse", MakeMockSimpleText("HOST-COMPACT-SUM-1"));
+  WriteFile(sse_dir + "/turn-3.sse", MakeMockSimpleText(std::string(200, 'C')));
+  WriteFile(sse_dir + "/turn-4.sse", MakeMockSimpleText("HOST-SLASH-SUM-2"));
+  cli.WriteConfig(R"({"compaction":{"enabled":true,"keep_recent_tokens":11}})");
+
+  HostTestClient client{loop};
+  REQUIRE(
+      client.SpawnStdio({"--mode", "host", "--no-mcp", "--no-tools",
+                         "--provider", "mock", "--model", "mock/mock-model"},
+                        cli.Env({"PIKE_MOCK_SSE_DIR=" + sse_dir}), cli.Root()));
+
+  client.SendRequest("init", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "metadata_only");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
+  const auto snap0 = ParseJson(client.WaitEvent("snapshot"));
+  CHECK(RequireArray(JsonPath(snap0, "snapshot"), "records").empty());
+
+  // 1. Manual compact_session on empty branch -> success with status "noop".
+  client.SendRequest("cmp-noop", "compact_session");
+  std::vector<std::string> noop_frames;
+  const auto noop_resp =
+      ParseJson(client.WaitResponse("cmp-noop", &noop_frames));
+  CHECK(noop_resp.GetBool("success") == true);
+  CHECK(JsonPath(noop_resp, "data").GetString("status") == "noop");
+  CHECK(JsonPath(noop_resp, "data").GetString("trigger") == "manual");
+  CHECK(JsonPath(noop_resp, "data").GetUint64("compacted_record_count") == 0U);
+  bool saw_noop_started = false;
+  bool saw_noop_completed = false;
+  for (const auto& line : noop_frames) {
+    const auto doc = ParseJson(line);
+    if (doc.GetString("event") != "patch") continue;
+    const auto p = RequireField(doc, "patch");
+    if (p.GetString("kind") == "compaction_started") {
+      CHECK(p.GetString("trigger") == "manual");
+      saw_noop_started = true;
+    } else if (p.GetString("kind") == "compaction_completed") {
+      CHECK(p.GetString("status") == "noop");
+      CHECK(p.GetString("trigger") == "manual");
+      CHECK(p.GetUint64("compacted_record_count") == 0U);
+      CHECK(p.GetInt64("before_tokens") == p.GetInt64("after_tokens"));
+      saw_noop_completed = true;
+    }
+  }
+  CHECK(saw_noop_started);
+  CHECK(saw_noop_completed);
+
+  // 2. Run two turns, then manual compact_session -> status "completed".
+  client.SendRequest("p1", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", std::string(200, 'x'));
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+
+  client.SendRequest("p2", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", std::string(200, 'y'));
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p2")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+
+  client.SendRequest("cmp-real", "compact_session", [](json::Writer& w) {
+    w.Field("instructions", "preserve endpoints");
+  });
+  std::vector<std::string> real_frames;
+  const auto real_resp =
+      ParseJson(client.WaitResponse("cmp-real", &real_frames));
+  CHECK(real_resp.GetBool("success") == true);
+  const auto real_data = RequireField(real_resp, "data");
+  CHECK(real_data.GetString("status") == "completed");
+  CHECK(real_data.GetString("trigger") == "manual");
+  CHECK(real_data.GetString("summary") == "HOST-COMPACT-SUM-1");
+  CHECK(real_data.GetInt64("before_tokens").value_or(0) > 0);
+  CHECK(real_data.GetInt64("after_tokens").value_or(0) > 0);
+  CHECK(real_data.GetUint64("compacted_record_count").value_or(0U) >= 1U);
+  CHECK(real_data.GetUint64("kept_record_count").value_or(0U) >= 1U);
+  bool saw_real_completed = false;
+  for (const auto& line : real_frames) {
+    const auto doc = ParseJson(line);
+    if (doc.GetString("event") != "patch") continue;
+    const auto p = RequireField(doc, "patch");
+    if (p.GetString("kind") == "compaction_completed") {
+      CHECK(p.GetString("status") == "completed");
+      CHECK(p.GetString("trigger") == "manual");
+      CHECK(p.GetString("summary") == "HOST-COMPACT-SUM-1");
+      saw_real_completed = true;
+    }
+  }
+  CHECK(saw_real_completed);
+
+  // 3. Native /compact <instructions> via submit_prompt.
+  client.SendRequest("p3", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", std::string(200, 'z'));
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p3")).GetBool("success") == true);
+  (void)client.WaitPatch("run_finished");
+
+  client.SendRequest("slash-cmp", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "/compact keep details");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("slash-cmp")).GetBool("success") ==
+          true);
+  const auto slash_done = ParseJson(client.WaitPatch("compaction_completed"));
+  CHECK(JsonPath(slash_done, "patch").GetString("status") == "completed");
+  CHECK(JsonPath(slash_done, "patch").GetString("trigger") == "manual");
+  CHECK(JsonPath(slash_done, "patch").GetString("summary") ==
+        "HOST-SLASH-SUM-2");
+
+  // 4. get_history returns full active-branch records/lineage/labels/pending.
+  client.SendRequest("hist", "get_history");
+  const auto hist_resp = ParseJson(client.WaitResponse("hist"));
+  REQUIRE(hist_resp.GetBool("success") == true);
+  CHECK(JsonPath(hist_resp, "data").GetString("history_projection") == "full");
+  const auto hist_snap = JsonPath(hist_resp, "data", "snapshot");
+  CHECK(hist_snap.GetBool("has_deferred_prefix") == false);
+  CHECK(RequireArray(hist_snap, "records").size() >= 6U);
+  CHECK(RequireArray(hist_snap, "lineage").size() >= 6U);
+  CHECK(hist_snap.Find("labels") != nullptr);
+  CHECK(hist_snap.Find("pending_interactions") != nullptr);
+
+  client.Close();
+}

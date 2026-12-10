@@ -1112,9 +1112,10 @@ struct SessionCoordinator::Impl::PromptRun
                                   BuildTurnRequest(*host, staged))) {
       co_return pike::Ok();
     }
-    host->Publish(CompactionStarted{
-        .reason = "threshold",
-        .compaction_attempt = proactive_compactions_used + 1});
+    host->Publish(
+        CompactionStarted{.reason = "threshold",
+                          .compaction_attempt = proactive_compactions_used + 1,
+                          .trigger = "proactive"});
     auto compacted = co_await ExecuteCompaction(false, "threshold");
     if (!compacted) {
       co_return std::unexpected(std::move(compacted.error()));
@@ -1350,7 +1351,8 @@ struct SessionCoordinator::Impl::PromptRun
         host->Publish(CompactionStarted{
             .reason = "overflow",
             .error_code = std::string{ErrorCodeName(err.code)},
-            .compaction_attempt = compactions_used});
+            .compaction_attempt = compactions_used,
+            .trigger = "reactive"});
         auto compacted = co_await ExecuteCompaction(true, "overflow");
         host = host_handle.Get();
         if (!host || finished) {

@@ -1261,4 +1261,102 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     CHECK_FALSE(loaded->Snapshot().todo_list.has_value());
     CHECK_FALSE(loaded->Snapshot().proposed_plan.has_value());
   }
+
+  SUBCASE(
+      "lazy-load indexing reads snake_case kept_record_count fallback when "
+      "first_kept_record_id is empty") {
+    CreateDirectories(sdir.path());
+    const std::string lazy_krc = sdir.path() + "/lazy-kept-record-count.jsonl";
+    std::string body =
+        EncodeSessionHeaderJson("sess-lazy-krc", "2026-01-01T00:00:00.000Z",
+                                ws.Path()) +
+        "\n";
+    std::string prev;
+    auto push = [&](const std::string& id, const ConversationRecord& rec,
+                    std::string_view tid = {}) {
+      body += EncodeSessionEntryJson(id, prev, "2026-01-01T00:00:01.000Z", rec,
+                                     tid);
+      body.push_back('\n');
+      prev = id;
+    };
+    push("g0",
+         SessionGenesisRecord{.frozen_system_prompt = "sys", .timestamp_ms = 1},
+         "turn-0");
+    const std::string payload(16384U, 'z');
+    for (int i = 0; i < 72; ++i) {
+      const std::string tid = "turn-" + std::to_string(i);
+      push("u" + std::to_string(i),
+           UserPromptRecord{.text = "krc-p" + std::to_string(i),
+                            .timestamp_ms = 10 + i},
+           tid);
+      push("a" + std::to_string(i),
+           AssistantTurnRecord{.text = "krc-r" + std::to_string(i),
+                               .stop_reason = "stop",
+                               .timestamp_ms = 11 + i},
+           tid);
+      push("t" + std::to_string(i),
+           ToolExecutionRecord{.tool_call_id = "c" + std::to_string(i),
+                               .tool_name = "read",
+                               .content = payload,
+                               .timestamp_ms = 12 + i},
+           tid);
+    }
+    // Omit first_kept_record_id so lazy indexing MUST rely on snake_case
+    // kept_record_count = 6 (turns 70 and 71: u70,a70,t70,u71,a71,t71).
+    push("cmp1",
+         CompactionBoundaryRecord{.summary = "summary-krc",
+                                  .compacted_record_count = 210,
+                                  .first_kept_record_id = "",
+                                  .kept_record_count = 6,
+                                  .tokens_before = 80000,
+                                  .provider = "anthropic",
+                                  .model = "claude-sonnet-4"},
+         "turn-cmp");
+    push("u_tail", UserPromptRecord{.text = "tail-q", .timestamp_ms = 900},
+         "turn-tail");
+    push("a_tail", AssistantTurnRecord{.text = "tail-a", .timestamp_ms = 901},
+         "turn-tail");
+    REQUIRE(body.find(R"("kept_record_count":6)") != std::string::npos);
+    WriteFile(lazy_krc, body);
+
+    auto rt = ModelRuntime::CreateMock({});
+    auto loaded = OpenDurableSession(
+        loop, rt, pipe, SessionOpenSpec::Open(lazy_krc, sdir.path()),
+        {.model = "mock-model"});
+    const auto& lazy_snap = loaded->Snapshot();
+    CHECK(lazy_snap.has_deferred_prefix);
+    CHECK(lazy_snap.active_cursor == "a_tail");
+    // Kept suffix (turns 70 & 71) must be loaded immediately; turn 69 must be
+    // deferred.
+    CHECK(FindRecord<UserPromptRecord>(lazy_snap, [](const auto& r) {
+            return r.text == "krc-p70";
+          }) != nullptr);
+    CHECK(FindRecord<UserPromptRecord>(lazy_snap, [](const auto& r) {
+            return r.text == "krc-p71";
+          }) != nullptr);
+    CHECK(FindRecord<UserPromptRecord>(lazy_snap, [](const auto& r) {
+            return r.text == "krc-p69";
+          }) == nullptr);
+    const auto* cmp = FindRecord<CompactionBoundaryRecord>(
+        lazy_snap, [](const auto&) { return true; });
+    REQUIRE(cmp != nullptr);
+    CHECK(std::get<CompactionBoundaryRecord>(*cmp->record).kept_record_count ==
+          6);
+    CHECK(std::get<CompactionBoundaryRecord>(*cmp->record)
+              .compacted_record_count == 210);
+
+    // Full hydration restores all 70 deferred turns (210 records) and preserves
+    // the boundary counts.
+    const std::size_t lazy_count = lazy_snap.records.size();
+    REQUIRE(loaded->EnsureFullHistoryLoaded().has_value());
+    const auto& full_snap = loaded->Snapshot();
+    CHECK_FALSE(full_snap.has_deferred_prefix);
+    CHECK(full_snap.records.size() == lazy_count + 210U);
+    CHECK(FindRecord<UserPromptRecord>(full_snap, [](const auto& r) {
+            return r.text == "krc-p0";
+          }) != nullptr);
+    CHECK(FindRecord<UserPromptRecord>(full_snap, [](const auto& r) {
+            return r.text == "krc-p69";
+          }) != nullptr);
+  }
 }

@@ -506,6 +506,11 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.recovery.retry_remaining_ms = 0;
             next.recovery.error_code.clear();
           },
+          [&](const CompactionCompleted&) {
+            next.recovery.phase = RecoveryPhase::kIdle;
+            next.recovery.retry_remaining_ms = 0;
+            next.recovery.error_code.clear();
+          },
           [&](const SessionSettingsChanged& v) {
             auto assign = [](auto& dst, const auto& opt) {
               if (opt.has_value()) {
