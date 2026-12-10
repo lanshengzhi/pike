@@ -193,6 +193,47 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     CHECK(bstop_res.GetBool("descRejected") == true);
     CHECK(bstop_res.GetBool("inAll") == false);
 
+    // Planning kModelOnly tools (update_todo, propose_plan) are also blocked
+    // from nested Script Execution and excluded from ALL_TOOLS / describe().
+    const auto plan_nest_res = h.CodeJson(R"JS(
+      let todoBlocked = false;
+      try {
+        await call("update_todo", { items: [{ text: "x", status: "pending" }] });
+      } catch (e) {
+        todoBlocked = String(e.message).includes("model-only");
+      }
+      let planBlocked = false;
+      try {
+        await call("propose_plan", { plan_markdown: "# Plan" });
+      } catch (e) {
+        planBlocked = String(e.message).includes("model-only");
+      }
+      let todoDescRejected = false;
+      try {
+        await describe("update_todo");
+      } catch (e) {
+        todoDescRejected = String(e.message).includes("model-only");
+      }
+      let planDescRejected = false;
+      try {
+        await describe("propose_plan");
+      } catch (e) {
+        planDescRejected = String(e.message).includes("model-only");
+      }
+      return {
+        todoBlocked,
+        planBlocked,
+        todoDescRejected,
+        planDescRejected,
+        inAll: ALL_TOOLS.some(t => t.name === "update_todo" || t.name === "propose_plan"),
+      };
+    )JS");
+    CHECK(plan_nest_res.GetBool("todoBlocked") == true);
+    CHECK(plan_nest_res.GetBool("planBlocked") == true);
+    CHECK(plan_nest_res.GetBool("todoDescRejected") == true);
+    CHECK(plan_nest_res.GetBool("planDescRejected") == true);
+    CHECK(plan_nest_res.GetBool("inAll") == false);
+
     // Mode = "only": callable direct tools omitted from top-level ToolSchemas,
     // listed inside codemode's description, while model-only tools stay
     // declared directly and scripts can still invoke hidden direct tools.
@@ -211,8 +252,10 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     const auto only_schemas = only_h.pipeline.ToolSchemas();
     CHECK(FindToolSchema(only_h.pipeline, "codemode").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "bash_stop").has_value());
+    CHECK(FindToolSchema(only_h.pipeline, "update_todo").has_value());
+    CHECK(FindToolSchema(only_h.pipeline, "propose_plan").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "model_only_ctrl").has_value());
-    CHECK(only_schemas.size() == 3U);
+    CHECK(only_schemas.size() == 5U);
     for (std::string_view hidden_direct :
          {"read", "bash", "edit", "write", "grep", "find", "direct_dyn_only"}) {
       CAPTURE(hidden_direct);
@@ -225,7 +268,9 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
         sc_only->description,
         {"read(", "bash(", "direct_dyn_only(", "structured: true", "lines",
          "entries", "next_offset", "truncated", "N\xE2\x86\x92"});
-    CheckContainsNone(sc_only->description, {"bash_stop(", "model_only_ctrl("});
+    CheckContainsNone(
+        sc_only->description,
+        {"bash_stop(", "update_todo(", "propose_plan(", "model_only_ctrl("});
     only_h.Write("mode_only.txt", "hello-only");
     const auto only_run = only_h.CodeJson(R"JS(
       const txt = await tools.read({ path: "mode_only.txt", structured: true });

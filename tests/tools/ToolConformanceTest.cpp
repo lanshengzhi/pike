@@ -125,15 +125,17 @@ TEST_CASE("Default Tool Exposure excludes codemode and allows opt-in") {
   using S = std::vector<std::string>;
 
   ToolHarness fg;
-  CHECK(fg.pipeline.ActiveToolNames() ==
-        S{"read", "bash", "edit", "write", "grep", "find"});
+  CHECK(fg.pipeline.ActiveToolNames() == S{"read", "bash", "edit", "write",
+                                           "grep", "find", "update_todo",
+                                           "propose_plan"});
   CHECK_FALSE(fg.HasActive("codemode"));
   CHECK_FALSE(FindToolSchema(fg.pipeline, "codemode").has_value());
   CHECK(fg.pipeline.HasTool("codemode"));
 
   ToolHarness bg{{.bash = {.background_tasks_enabled = true}}};
-  CHECK(bg.pipeline.ActiveToolNames() ==
-        S{"read", "bash", "bash_stop", "edit", "write", "grep", "find"});
+  CHECK(bg.pipeline.ActiveToolNames() == S{"read", "bash", "bash_stop", "edit",
+                                           "write", "grep", "find",
+                                           "update_todo", "propose_plan"});
   CHECK_FALSE(bg.HasActive("codemode"));
 
   ToolHarness via_cli{{.selection = {.cli_tools = S{"+codemode"}}}};
@@ -147,4 +149,94 @@ TEST_CASE("Default Tool Exposure excludes codemode and allows opt-in") {
       {.selection = {.settings_default_tools = S{"+codemode"}}}};
   CHECK(via_config.HasActive("codemode"));
   CHECK(FindToolSchema(via_config.pipeline, "codemode").has_value());
+}
+
+TEST_CASE(
+    "Planning tools: update_todo and propose_plan kModelOnly exposure, "
+    "validation, and execution") {
+  ToolHarness h;
+  REQUIRE(h.HasActive("update_todo"));
+  REQUIRE(h.HasActive("propose_plan"));
+  const auto todo_schema = FindToolSchema(h.pipeline, "update_todo");
+  const auto plan_schema = FindToolSchema(h.pipeline, "propose_plan");
+  REQUIRE(todo_schema.has_value());
+  REQUIRE(plan_schema.has_value());
+  AssertJsonSnakeCase("tool_schema:update_todo", todo_schema->parameters_json,
+                      true);
+  AssertJsonSnakeCase("tool_schema:propose_plan", plan_schema->parameters_json,
+                      true);
+
+  // Stay declared top-level even under codemode.mode == only.
+  ToolHarness only_h{{.codemode = {.mode = CodemodeMode::kOnly},
+                      .selection = {.implicit_activate_codemode = true}}};
+  CHECK(FindToolSchema(only_h.pipeline, "codemode").has_value());
+  CHECK(FindToolSchema(only_h.pipeline, "update_todo").has_value());
+  CHECK(FindToolSchema(only_h.pipeline, "propose_plan").has_value());
+  CHECK_FALSE(FindToolSchema(only_h.pipeline, "read").has_value());
+
+  // Rejected from tool_call wrapper as model-only.
+  (void)h.pipeline.ActivateTools(
+      std::array<std::string, 1>{std::string{"tool_call"}});
+  const auto wrapped_todo = h.Call(
+      "tool_call",
+      R"({"name":"update_todo","arguments":{"items":[{"text":"a","status":"pending"}]}})",
+      "tc_wrap_todo");
+  CHECK_FALSE(wrapped_todo.success);
+  CHECK(wrapped_todo.error.code == ErrorCode::kToolValidationFailed);
+  CHECK(wrapped_todo.error.message.find("model-only") != std::string::npos);
+
+  const auto wrapped_plan = h.Call(
+      "tool_call",
+      R"({"name":"propose_plan","arguments":{"plan_markdown":"# Plan"}})",
+      "tc_wrap_plan");
+  CHECK_FALSE(wrapped_plan.success);
+  CHECK(wrapped_plan.error.code == ErrorCode::kToolValidationFailed);
+  CHECK(wrapped_plan.error.message.find("model-only") != std::string::npos);
+
+  // update_todo validation & execution.
+  CHECK_FALSE(h.Call("update_todo",
+                     R"({"items":[{"text":"  ","status":"pending"}]})",
+                     "t_bad_text")
+                  .success);
+  CHECK_FALSE(h.Call("update_todo",
+                     R"({"items":[{"text":"a","status":"bogus"}]})",
+                     "t_bad_status")
+                  .success);
+
+  const auto todo_ok = h.Call(
+      "update_todo",
+      R"({"explanation":"Starting work","items":[{"id":"1","text":"Write tests","status":"in_progress"},{"text":"Ship","status":"pending"}]})",
+      "t_ok");
+  REQUIRE(todo_ok.success);
+  REQUIRE(todo_ok.structured_json.has_value());
+  auto todo_doc = json::Parse(*todo_ok.structured_json);
+  REQUIRE(todo_doc.has_value());
+  CHECK(todo_doc->GetString("kind") == "todo_list");
+  CHECK(todo_doc->GetString("explanation") == "Starting work");
+  const auto* items = todo_doc->GetArray("items");
+  REQUIRE(items != nullptr);
+  REQUIRE(items->size() == 2U);
+  CHECK((*items)[0].GetString("id") == "1");
+  CHECK((*items)[0].GetString("text") == "Write tests");
+  CHECK((*items)[0].GetString("status") == "in_progress");
+  CHECK_FALSE((*items)[1].Contains("id"));
+  CHECK((*items)[1].GetString("text") == "Ship");
+  CHECK((*items)[1].GetString("status") == "pending");
+
+  // propose_plan validation & immediate capture-and-settle execution.
+  CHECK_FALSE(
+      h.Call("propose_plan", R"({"plan_markdown":"   "})", "p_bad").success);
+  const auto plan_ok = h.Call(
+      "propose_plan",
+      R"({"title":"Migration Plan","plan_markdown":"# Plan\n- Step 1\n"})",
+      "call_plan_42");
+  REQUIRE(plan_ok.success);
+  CHECK(plan_ok.content.find("feedback") != std::string::npos);
+  REQUIRE(plan_ok.structured_json.has_value());
+  auto plan_doc = json::Parse(*plan_ok.structured_json);
+  REQUIRE(plan_doc.has_value());
+  CHECK(plan_doc->GetString("kind") == "proposed_plan");
+  CHECK(plan_doc->GetString("plan_id") == "call_plan_42");
+  CHECK(plan_doc->GetString("title") == "Migration Plan");
+  CHECK(plan_doc->GetString("plan_markdown") == "# Plan\n- Step 1\n");
 }

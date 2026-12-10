@@ -419,6 +419,8 @@ ReadModelBase BuildInitialReadModel(
   if (const auto latest_tid = LatestActiveLineageTurnId(base)) {
     base.turn_telemetry = ComputeTurnTelemetry(base, *latest_tid, tel_opts);
   }
+  base.todo_list = ReplayTodoList(base);
+  base.proposed_plan = ReplayProposedPlan(base);
   return base;
 }
 
@@ -1434,6 +1436,8 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   if (const auto latest = coord_detail::LatestActiveLineageTurnId(preview)) {
     next_tel = ComputeTurnTelemetry(preview, *latest, tel_opts);
   }
+  auto next_todo = ReplayTodoList(preview);
+  auto next_plan = ReplayProposedPlan(preview);
   Publish(SessionReplaced{
       .reason = std::move(reason),
       .session_id = std::string{history.session_id()},
@@ -1459,6 +1463,8 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .forked_editor_text = std::move(forked_editor_text),
       .context_occupancy = std::move(next_occ),
       .turn_telemetry = std::move(next_tel),
+      .todo_list = std::move(next_todo),
+      .proposed_plan = std::move(next_plan),
   });
   if (const std::string_view next_cwd = history.cwd();
       next_cwd != previous_cwd) {

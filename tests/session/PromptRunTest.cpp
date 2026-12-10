@@ -159,6 +159,95 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
     CHECK(run.coordinator.Snapshot().streaming_tool_calls.empty());
   }
 
+  SUBCASE(
+      "streams ProposedPlanDelta from chunked ToolCallDelta and commits "
+      "planning patches") {
+    const std::string full_plan_args =
+        R"({"plan_markdown":"# Plan \u2014 \"v1\"\n- Launch \uD83D\uDE80\n","title":"Rollout"})";
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns =
+             {ToolTurn({MakeToolCall(
+                  "call_todo_1", "update_todo",
+                  R"({"explanation":"Track steps","items":[{"id":"s1","text":"Draft plan","status":"in_progress"}]})")}),
+              ToolTurn(
+                  {ToolCallDelta{0, "call_plan_1", "propose_plan",
+                                 R"({"plan_)"},
+                   ToolCallDelta{0, "", "", R"(markdown":"# Plan \u20)"},
+                   ToolCallDelta{0, "", "", R"(14 \"v1\"\n- Launch \uD83D)"},
+                   ToolCallDelta{0, "", "", R"(\uDE80\n","title":"Roll)"},
+                   ToolCallDelta{0, "", "", R"(out"})"},
+                   MakeToolCall("call_plan_1", "propose_plan",
+                                full_plan_args)}),
+              TextTurn("Awaiting your feedback.")}},
+        "s-plan-stream",
+        {.model = "mock"}};
+
+    std::vector<TodoListUpdated> todo_patches;
+    std::vector<ProposedPlanDelta> plan_deltas;
+    std::vector<ProposedPlanCommitted> plan_commits;
+    bool saw_plan_delta_before_commit = false;
+    bool saw_interaction = false;
+    auto sub = run.coordinator.Subscribe([&](const ReadModelEvent& ev) {
+      if (const auto* p = std::get_if<ReadModelPatch>(&ev)) {
+        if (const auto* td = std::get_if<TodoListUpdated>(&p->payload)) {
+          todo_patches.push_back(*td);
+        } else if (const auto* pd =
+                       std::get_if<ProposedPlanDelta>(&p->payload)) {
+          plan_deltas.push_back(*pd);
+          if (plan_commits.empty()) {
+            saw_plan_delta_before_commit = true;
+          }
+        } else if (const auto* pc =
+                       std::get_if<ProposedPlanCommitted>(&p->payload)) {
+          plan_commits.push_back(*pc);
+        } else if (std::holds_alternative<InteractionOpened>(p->payload)) {
+          saw_interaction = true;
+        }
+      }
+    });
+
+    REQUIRE(PromptSync(loop, run.coordinator, "plan this").has_value());
+
+    CHECK_FALSE(saw_interaction);
+    REQUIRE(todo_patches.size() == 1U);
+    CHECK(todo_patches[0].explanation == "Track steps");
+    REQUIRE(todo_patches[0].items.size() == 1U);
+    CHECK(todo_patches[0].items[0].id == "s1");
+    CHECK(todo_patches[0].items[0].text == "Draft plan");
+    CHECK(todo_patches[0].items[0].status == "in_progress");
+
+    REQUIRE(plan_deltas.size() >= 2U);
+    CHECK(saw_plan_delta_before_commit);
+    std::string concat_md;
+    for (const auto& d : plan_deltas) {
+      CHECK(d.plan_id == "call_plan_1");
+      CHECK(d.streaming);
+      concat_md += d.markdown_delta;
+      CHECK(d.plan_markdown == concat_md);
+    }
+    const std::string expected_md =
+        "# Plan \xE2\x80\x94 \"v1\"\n- Launch \xF0\x9F\x9A\x80\n";
+    CHECK(concat_md == expected_md);
+
+    REQUIRE(plan_commits.size() == 1U);
+    CHECK(plan_commits[0].plan_id == "call_plan_1");
+    CHECK(plan_commits[0].title == "Rollout");
+    CHECK(plan_commits[0].plan_markdown == expected_md);
+    CHECK_FALSE(plan_commits[0].streaming);
+
+    const auto snap = run.coordinator.Snapshot();
+    REQUIRE(snap.todo_list.has_value());
+    CHECK(snap.todo_list->items.size() == 1U);
+    REQUIRE(snap.proposed_plan.has_value());
+    CHECK(snap.proposed_plan->plan_id == "call_plan_1");
+    CHECK(snap.proposed_plan->title == "Rollout");
+    CHECK(snap.proposed_plan->plan_markdown == expected_md);
+    CHECK_FALSE(snap.proposed_plan->streaming);
+    CHECK(snap.pending_interactions.empty());
+  }
+
   SUBCASE("vision gate allows images only for vision-capable models") {
     auto has_img = [](const InferenceRequest& r) {
       return std::ranges::any_of(r.messages, [](const auto& m) {

@@ -752,3 +752,140 @@ TEST_CASE(
 
   client.Close();
 }
+
+TEST_CASE(
+    "Host Protocol E2E: update_todo and streaming propose_plan with "
+    "metadata_only reload") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+
+  const std::string sse_dir = cli.Root() + "/mock_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(
+      sse_dir + "/turn-0.sse",
+      MakeMockToolCallTurnSse(
+          "call_todo_e2e", "update_todo",
+          R"({"explanation":"Plan phase","items":[{"id":"1","text":"Write plan",)",
+          R"("status":"in_progress"}]})"));
+  WriteFile(sse_dir + "/turn-1.sse",
+            MakeMockToolCallTurnSse(
+                "call_plan_e2e", "propose_plan",
+                R"({"title":"E2E Plan","plan_markdown":"# Plan\n- Step 1\n)",
+                R"(- Step 2\n"})"));
+  WriteFile(sse_dir + "/turn-2.sse",
+            MakeMockTextTurnSse("Waiting for operator feedback."));
+
+  const auto env = cli.Env({
+      "PIKE_MOCK_SSE_DIR=" + sse_dir,
+      "PIKE_MOCK_MODELS=[{\"id\":\"mock-plan\",\"provider\":\"mock\","
+      "\"context_window\":128000}]",
+  });
+
+  const std::string sess_dir = cli.Root() + "/sessions";
+  std::string session_locator;
+
+  {
+    HostTestClient client{loop};
+    REQUIRE(client.SpawnStdio(
+        {"--mode", "host", "--session-dir", sess_dir, "--no-mcp", "--provider",
+         "mock", "--model", "mock/mock-plan"},
+        env, cli.Root()));
+
+    client.SendRequest("init", "initialize", [](json::Writer& w) {
+      w.Field("history_projection", "metadata_only");
+    });
+    const auto init_resp = ParseJson(client.WaitResponse("init"));
+    REQUIRE(init_resp.GetBool("success") == true);
+    const auto init_snap = ParseJson(client.WaitEvent("snapshot"));
+    const auto& snap0 = JsonPath(init_snap, "snapshot");
+    session_locator =
+        std::string{snap0.GetString("session_locator").value_or("")};
+    REQUIRE_FALSE(session_locator.empty());
+    CHECK(snap0.Find("todo_list") != nullptr);
+    CHECK(snap0.Find("todo_list")->IsNull());
+    CHECK(snap0.Find("proposed_plan") != nullptr);
+    CHECK(snap0.Find("proposed_plan")->IsNull());
+
+    client.SendRequest("p1", "submit_prompt", [](json::Writer& w) {
+      w.Field("prompt", "draft a plan");
+    });
+    REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
+
+    std::vector<std::string> frames;
+    const auto fin = ParseJson(client.WaitPatch("run_finished", &frames));
+    CHECK(JsonPath(fin, "patch").GetString("outcome") == "completed");
+
+    int todo_updates = 0;
+    int plan_deltas = 0;
+    int plan_commits = 0;
+    bool saw_host_request = false;
+    std::string concat_md;
+    for (const auto& line : frames) {
+      const auto doc = ParseJson(line);
+      if (doc.GetString("type") == "host_request") {
+        saw_host_request = true;
+      }
+      if (doc.GetString("event") != "patch") continue;
+      const auto& p = JsonPath(doc, "patch");
+      const auto kind = p.GetString("kind");
+      if (kind == "todo_list_updated") {
+        ++todo_updates;
+        CHECK(p.GetString("explanation") == "Plan phase");
+      } else if (kind == "proposed_plan_delta") {
+        ++plan_deltas;
+        CHECK(p.GetString("plan_id") == "call_plan_e2e");
+        CHECK(p.GetBool("streaming") == true);
+        concat_md += std::string{p.GetString("markdown_delta").value_or("")};
+      } else if (kind == "proposed_plan_committed") {
+        ++plan_commits;
+        CHECK(p.GetString("plan_id") == "call_plan_e2e");
+        CHECK(p.GetString("title") == "E2E Plan");
+        CHECK(p.GetString("plan_markdown") == "# Plan\n- Step 1\n- Step 2\n");
+        CHECK(p.GetBool("streaming") == false);
+      }
+    }
+    CHECK_FALSE(saw_host_request);
+    CHECK(todo_updates == 1);
+    CHECK(plan_deltas >= 2);
+    CHECK(concat_md == "# Plan\n- Step 1\n- Step 2\n");
+    CHECK(plan_commits == 1);
+
+    client.SendRequest("snap-meta", "get_snapshot", [](json::Writer& w) {
+      w.Field("history_projection", "metadata_only");
+    });
+    const auto snap_resp = ParseJson(client.WaitResponse("snap-meta"));
+    REQUIRE(snap_resp.GetBool("success") == true);
+    const auto& meta = JsonPath(snap_resp, "data", "snapshot");
+    CHECK(JsonPath(meta, "todo_list").GetString("explanation") == "Plan phase");
+    CHECK(JsonPath(meta, "proposed_plan").GetString("plan_id") ==
+          "call_plan_e2e");
+    CHECK(JsonPath(meta, "proposed_plan").GetBool("streaming") == false);
+    client.Close();
+  }
+
+  // Reopen the persisted session in a fresh host process with metadata_only
+  // projection and verify deterministic replay from JSONL (zero sidecars).
+  {
+    HostTestClient client2{loop};
+    REQUIRE(
+        client2.SpawnStdio({"--mode", "host", "--session", session_locator,
+                            "--session-dir", sess_dir, "--no-mcp", "--provider",
+                            "mock", "--model", "mock/mock-plan"},
+                           env, cli.Root()));
+    client2.SendRequest("init2", "initialize", [](json::Writer& w) {
+      w.Field("history_projection", "metadata_only");
+    });
+    REQUIRE(ParseJson(client2.WaitResponse("init2")).GetBool("success") ==
+            true);
+    const auto reloaded = ParseJson(client2.WaitEvent("snapshot"));
+    const auto& snap = JsonPath(reloaded, "snapshot");
+    CHECK(JsonPath(snap, "todo_list").GetString("explanation") == "Plan phase");
+    CHECK(JsonPath(snap, "proposed_plan").GetString("plan_id") ==
+          "call_plan_e2e");
+    CHECK(JsonPath(snap, "proposed_plan").GetString("title") == "E2E Plan");
+    CHECK(JsonPath(snap, "proposed_plan").GetString("plan_markdown") ==
+          "# Plan\n- Step 1\n- Step 2\n");
+    CHECK(JsonPath(snap, "proposed_plan").GetBool("streaming") == false);
+    client2.Close();
+  }
+}

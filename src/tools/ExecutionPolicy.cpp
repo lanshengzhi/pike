@@ -387,6 +387,8 @@ ToolApprovalRequest BuildApprovalRequestForCall(
       case ToolKind::kToolSearch:
       case ToolKind::kCodemode:
       case ToolKind::kToolCall:
+      case ToolKind::kUpdateTodo:
+      case ToolKind::kProposePlan:
         req.category = ToolCategory::kAutoAllowed;
         return req;
     }

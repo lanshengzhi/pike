@@ -315,6 +315,59 @@ struct JsonStruct<pike::tools::detail::EditManyArgs> {
   }
 };
 
+inline constexpr std::array<std::string_view, 3> kTodoItemStatuses = {
+    "pending", "in_progress", "completed"};
+
+template <>
+struct JsonStruct<pike::tools::detail::TodoItemArg> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::TodoItemArg;
+    return std::tuple{
+        Field("id", &T::id,
+              {.description = "Optional stable identifier for this task item"}),
+        Field("text", &T::text,
+              {.description = "Concise description of the task item",
+               .required = true}),
+        Field("status", &T::status,
+              {.description =
+                   "Task status: 'pending', 'in_progress', or 'completed'",
+               .required = true,
+               .allowed_values = kTodoItemStatuses}),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::detail::UpdateTodoArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::UpdateTodoArgs;
+    return std::tuple{
+        Field("explanation", &T::explanation,
+              {.description = "Optional brief summary of what changed in the "
+                              "task checklist"}),
+        Field("items", &T::items,
+              {.description =
+                   "Complete ordered list of task checklist items replacing "
+                   "the previous snapshot",
+               .required = true}),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<pike::tools::detail::ProposePlanArgs> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::ProposePlanArgs;
+    return std::tuple{
+        Field("title", &T::title,
+              {.description = "Optional short title for the proposed plan"}),
+        Field("plan_markdown", &T::plan_markdown,
+              {.description = "Full Markdown content of the proposed plan",
+               .required = true}),
+    };
+  }
+};
+
 }  // namespace pike::json
 
 namespace pike::tools::detail {
@@ -334,6 +387,9 @@ static_assert(pike::json::IsValidWireStruct<CodemodeArgs>());
 static_assert(pike::json::IsValidWireStruct<ReadManyArgs>());
 static_assert(pike::json::IsValidWireStruct<EditManyFileEntry>());
 static_assert(pike::json::IsValidWireStruct<EditManyArgs>());
+static_assert(pike::json::IsValidWireStruct<TodoItemArg>());
+static_assert(pike::json::IsValidWireStruct<UpdateTodoArgs>());
+static_assert(pike::json::IsValidWireStruct<ProposePlanArgs>());
 
 constexpr bool ExcludeBackgroundField(std::string_view key) noexcept {
   return key != "background";
@@ -350,10 +406,12 @@ std::string_view CachedSchema() {
   return kSchema;
 }
 
-constexpr std::array<std::string_view, 6> kDefaultActiveToolsForegroundOnly = {
-    "read", "bash", "edit", "write", "grep", "find"};
-constexpr std::array<std::string_view, 7> kDefaultActiveToolsWithBackground = {
-    "read", "bash", "bash_stop", "edit", "write", "grep", "find"};
+constexpr std::array<std::string_view, 8> kDefaultActiveToolsForegroundOnly = {
+    "read", "bash", "edit",        "write",
+    "grep", "find", "update_todo", "propose_plan"};
+constexpr std::array<std::string_view, 9> kDefaultActiveToolsWithBackground = {
+    "read", "bash", "bash_stop",   "edit",        "write",
+    "grep", "find", "update_todo", "propose_plan"};
 
 template <typename T>
 pike::Result<T> ParseArgs(std::string_view tool, std::string_view arguments,
@@ -542,7 +600,7 @@ bool LooksLikeMalformedJsonObject(std::string_view raw) noexcept {
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
-  static const std::array<ToolSpec, 11> kSpecs{{
+  static const std::array<ToolSpec, 13> kSpecs{{
       {
           .name = "read",
           .kind = ToolKind::kRead,
@@ -713,6 +771,34 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "with a frozen globalThis; use local variables (const/let) "
               "rather than assigning properties on globalThis.",
           .parameters_schema = CachedSchema<CodemodeArgs>(),
+      },
+      {
+          .name = "update_todo",
+          .kind = ToolKind::kUpdateTodo,
+          .read_only = true,
+          .exposure = ToolExposure::kModelOnly,
+          .default_active = true,
+          .prompt_snippet = "Update the branch-scoped task checklist snapshot",
+          .description =
+              "Replace the active branch's ordered task checklist with the "
+              "provided items (each having text and status: 'pending', "
+              "'in_progress', or 'completed') and an optional explanation.",
+          .parameters_schema = CachedSchema<UpdateTodoArgs>(),
+      },
+      {
+          .name = "propose_plan",
+          .kind = ToolKind::kProposePlan,
+          .read_only = true,
+          .exposure = ToolExposure::kModelOnly,
+          .default_active = true,
+          .prompt_snippet =
+              "Propose a structured Markdown plan for operator review",
+          .description =
+              "Submit a structured Markdown plan for operator review. The plan "
+              "streams live to the host UI and settles immediately without "
+              "blocking. After calling propose_plan, stop and wait for "
+              "operator feedback or next-turn implementation instructions.",
+          .parameters_schema = CachedSchema<ProposePlanArgs>(),
       },
   }};
   return kSpecs;
@@ -935,6 +1021,34 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
         args.code = call.arguments;
       }
       PIKE_TRY(ParseAndApplyCodemodeOptions(args));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kUpdateTodo: {
+      PIKE_ASSIGN_OR_RETURN(
+          auto args, ParseArgs<UpdateTodoArgs>(call.name, call.arguments));
+      for (std::size_t i = 0; i < args.items.size(); ++i) {
+        if (!pike::HasNonWhitespace(args.items[i].text)) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "update_todo: items[" + std::to_string(i) +
+                                "].text must be a non-empty string");
+        }
+        if (const auto& id = args.items[i].id;
+            id.has_value() && !pike::HasNonWhitespace(*id)) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "update_todo: items[" + std::to_string(i) +
+                                "].id must be a non-empty string when set");
+        }
+      }
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kProposePlan: {
+      PIKE_ASSIGN_OR_RETURN(
+          auto args, ParseArgs<ProposePlanArgs>(call.name, call.arguments));
+      if (!pike::HasNonWhitespace(args.plan_markdown)) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "propose_plan: plan_markdown must be a non-empty "
+                          "string");
+      }
       return ValidatedArgs{std::move(args)};
     }
   }

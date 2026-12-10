@@ -960,6 +960,7 @@ struct LazyLineEntry {
   std::uint64_t offset{0};
   std::uint32_t length{0};
   LazyEntryKind kind{LazyEntryKind::kOther};
+  bool is_planning_tool{false};
   std::string id{};
   std::string parent_id{};
 };
@@ -1050,11 +1051,20 @@ bool TryFastIndexLine(std::string_view line, std::uint64_t offset,
       scan.first_user_entry_idx == std::numeric_limits<std::size_t>::max()) {
     scan.first_user_entry_idx = scan.entries.size();
   }
+  bool is_planning_tool = false;
+  if (kind == LazyEntryKind::kToolResult) {
+    if (const auto tname =
+            ExtractUnescapedQuotedField(prefix, "\"tool_name\":\"");
+        tname && (*tname == "update_todo" || *tname == "propose_plan")) {
+      is_planning_tool = true;
+    }
+  }
   scan.active_leaf_id = std::string{*id};
   scan.entries.push_back({
       .offset = offset,
       .length = length,
       .kind = kind,
+      .is_planning_tool = is_planning_tool,
       .id = std::string{*id},
       .parent_id = std::move(resolved_parent),
   });
@@ -1118,10 +1128,18 @@ bool IndexLineDomFallback(std::string_view line, std::uint64_t offset,
     }
     scan.active_leaf_id = std::string{*id};
   }
+  bool is_planning_tool = false;
+  if (kind == LazyEntryKind::kToolResult) {
+    if (const auto tname = e.GetString("tool_name");
+        tname && (*tname == "update_todo" || *tname == "propose_plan")) {
+      is_planning_tool = true;
+    }
+  }
   scan.entries.push_back({
       .offset = offset,
       .length = length,
       .kind = kind,
+      .is_planning_tool = is_planning_tool,
       .id = std::string{*id},
       .parent_id = std::move(parent_id),
   });
@@ -1256,10 +1274,11 @@ void PopulateLazyCompactionPlan(const LazyIndexScan& scan,
   std::size_t last_info = lineage.size();
   std::vector<std::size_t> pre_window_positions;
   for (std::size_t i = 0; i < kept_start; ++i) {
-    const LazyEntryKind k = scan.entries[lineage[i]].kind;
+    const LazyLineEntry& entry = scan.entries[lineage[i]];
+    const LazyEntryKind k = entry.kind;
     if (k == LazyEntryKind::kSessionGenesis ||
         k == LazyEntryKind::kRuntimeDelta ||
-        k == LazyEntryKind::kCodemodeStore) {
+        k == LazyEntryKind::kCodemodeStore || entry.is_planning_tool) {
       pre_window_positions.push_back(i);
     } else if (k == LazyEntryKind::kModelChange ||
                k == LazyEntryKind::kThinkingLevelChange ||

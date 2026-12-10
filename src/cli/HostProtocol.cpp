@@ -833,6 +833,37 @@ void WriteReadLabel(pike::json::Writer& w, const pike::session::ReadLabel& l) {
   w.EndObject();
 }
 
+void WriteTodoListItems(pike::json::Writer& w,
+                        const std::vector<pike::session::TodoListItem>& items) {
+  w.BeginArray("items");
+  for (const auto& item : items) {
+    w.BeginObject();
+    w.OptField("id", item.id);
+    w.Field("text", item.text);
+    w.Field("status", item.status);
+    w.EndObject();
+  }
+  w.EndArray();
+}
+
+void WriteTodoListState(pike::json::Writer& w,
+                        const pike::session::TodoListState& todo) {
+  w.BeginObject();
+  w.OptField("explanation", todo.explanation);
+  WriteTodoListItems(w, todo.items);
+  w.EndObject();
+}
+
+void WriteProposedPlanState(pike::json::Writer& w,
+                            const pike::session::ProposedPlanState& plan) {
+  w.BeginObject();
+  w.Field("plan_id", plan.plan_id);
+  w.OptField("title", plan.title);
+  w.Field("plan_markdown", plan.plan_markdown);
+  w.Field("streaming", plan.streaming);
+  w.EndObject();
+}
+
 std::vector<std::string> CollectRetainedTurnIds(
     const pike::session::ReadModelBase& snap) {
   std::vector<std::string> out;
@@ -983,6 +1014,18 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   if (snap.turn_telemetry.has_value()) {
     w.Key("turn_telemetry");
     WriteTurnTelemetry(w, *snap.turn_telemetry);
+  }
+  if (snap.todo_list.has_value()) {
+    w.Key("todo_list");
+    WriteTodoListState(w, *snap.todo_list);
+  } else {
+    w.Field("todo_list", nullptr);
+  }
+  if (snap.proposed_plan.has_value()) {
+    w.Key("proposed_plan");
+    WriteProposedPlanState(w, *snap.proposed_plan);
+  } else {
+    w.Field("proposed_plan", nullptr);
   }
   w.Field("turn_settled", snap.turn_settled());
   w.Field("quiescent", snap.quiescent());
@@ -1470,6 +1513,14 @@ void WritePatchFields(pike::json::Writer& w,
     w.Key("turn_telemetry");
     host_detail::WriteTurnTelemetry(w, *p.turn_telemetry);
   }
+  if (p.todo_list.has_value()) {
+    w.Key("todo_list");
+    host_detail::WriteTodoListState(w, *p.todo_list);
+  }
+  if (p.proposed_plan.has_value()) {
+    w.Key("proposed_plan");
+    host_detail::WriteProposedPlanState(w, *p.proposed_plan);
+  }
 }
 
 void WritePatchFields(pike::json::Writer& w,
@@ -1545,6 +1596,29 @@ void WritePatchFields(pike::json::Writer& w,
     w.Key("resolution");
     host_detail::WriteInteractionResolution(w, *p.resolution);
   }
+}
+
+void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::TodoListUpdated& p) {
+  w.OptField("explanation", p.explanation);
+  host_detail::WriteTodoListItems(w, p.items);
+}
+
+void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::ProposedPlanDelta& p) {
+  w.Field("plan_id", p.plan_id);
+  w.OptField("title", p.title);
+  w.Field("markdown_delta", p.markdown_delta);
+  w.Field("plan_markdown", p.plan_markdown);
+  w.Field("streaming", p.streaming);
+}
+
+void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::ProposedPlanCommitted& p) {
+  w.Field("plan_id", p.plan_id);
+  w.OptField("title", p.title);
+  w.Field("plan_markdown", p.plan_markdown);
+  w.Field("streaming", p.streaming);
 }
 
 void WritePatchFields(pike::json::Writer&,

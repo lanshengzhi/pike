@@ -1085,7 +1085,8 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::ToolOutputDelta> ||
                 std::is_same_v<T, pike::session::ToolProgressUpdated> ||
                 std::is_same_v<T, pike::session::ToolPhaseChanged> ||
-                std::is_same_v<T, pike::session::RecoveryRetryCountdown>) {
+                std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
+                std::is_same_v<T, pike::session::ProposedPlanDelta>) {
               return true;
             } else if constexpr (
                 std::is_same_v<T, pike::session::ToolCompleted> ||
@@ -1096,7 +1097,9 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::TurnTelemetryUpdated> ||
                 std::is_same_v<T, pike::session::ExecutionPolicyChanged> ||
                 std::is_same_v<T, pike::session::InteractionOpened> ||
-                std::is_same_v<T, pike::session::InteractionResolved>) {
+                std::is_same_v<T, pike::session::InteractionResolved> ||
+                std::is_same_v<T, pike::session::TodoListUpdated> ||
+                std::is_same_v<T, pike::session::ProposedPlanCommitted>) {
               return false;
             } else {
               static_assert(false, "Unhandled ReadModelPatch payload type");

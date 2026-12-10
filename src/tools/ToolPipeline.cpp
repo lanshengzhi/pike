@@ -1003,6 +1003,46 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                 std::move(done));
           },
           std::move(token), pike::AsyncCancelMode::kGracefulSettle);
+    case detail::ToolKind::kUpdateTodo: {
+      const auto& args = std::get<detail::UpdateTodoArgs>(call.args);
+      pike::json::Writer w;
+      w.BeginObject();
+      w.Field("kind", "todo_list");
+      w.OptField("explanation", args.explanation);
+      w.BeginArray("items");
+      for (const auto& item : args.items) {
+        w.BeginObject();
+        w.OptField("id", item.id);
+        w.Field("text", item.text);
+        w.Field("status", item.status);
+        w.EndObject();
+      }
+      w.EndArray();
+      w.EndObject();
+      ToolOutcome out = detail::OkOutcome(
+          call.request, "Updated task checklist (" +
+                            std::to_string(args.items.size()) +
+                            (args.items.size() == 1U ? " item)." : " items)."));
+      out.structured_json = w.Finish();
+      co_return out;
+    }
+    case detail::ToolKind::kProposePlan: {
+      const auto& args = std::get<detail::ProposePlanArgs>(call.args);
+      pike::json::Writer w;
+      w.BeginObject();
+      w.Field("kind", "proposed_plan");
+      w.Field("plan_id", call.request.id);
+      w.OptField("title", args.title);
+      w.Field("plan_markdown", args.plan_markdown);
+      w.EndObject();
+      ToolOutcome out = detail::OkOutcome(
+          call.request,
+          "Proposed plan captured (plan_id: " + call.request.id +
+              "). Stop here and wait for operator feedback or next-turn "
+              "implementation instructions before making changes.");
+      out.structured_json = w.Finish();
+      co_return out;
+    }
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind: {
       const bool is_grep = (call.spec->kind == detail::ToolKind::kGrep);
