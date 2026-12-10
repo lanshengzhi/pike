@@ -722,3 +722,82 @@ TEST_CASE("SessionCoordinator: InterruptRun clear_user_queue semantics") {
     CHECK_FALSE(h.coordinator.has_active_background_jobs());
   }
 }
+
+TEST_CASE(
+    "SessionCoordinator: switch_branch stop_background_jobs terminates stale "
+    "jobs") {
+  TempDir ws;
+  const std::string sentinel = ws.Path() + "/mutated.txt";
+
+  SUBCASE("default stop_background_jobs=false leaves active jobs running") {
+    SessionHarness h{
+        {.turns = {TextTurn("turn 1 ok"),
+                   ToolTurn({BgBashCall("tc_bg_keep", "sleep 2; echo alive")}),
+                   TextTurn("launched bg")}},
+        "s-bg-rollback-keep",
+        {.model = "mock-model"},
+        BgPipeCfg(ws.Path())};
+    REQUIRE(h.Prompt("turn 1").has_value());
+    const std::string turn1 = h.Snapshot().last_turn_id;
+    REQUIRE_FALSE(turn1.empty());
+    REQUIRE(h.Prompt("turn 2").has_value());
+    REQUIRE(h.coordinator.has_active_background_jobs());
+
+    // Specifying both record_id and turn_id is rejected without side effects.
+    const auto bad =
+        h.Submit(SwitchBranch{.record_id = h.Snapshot().active_cursor,
+                              .turn_id = turn1,
+                              .stop_background_jobs = true});
+    CHECK_FALSE(bad.has_value());
+    CHECK(bad.error().code == ErrorCode::kInvalidArgument);
+    CHECK(h.coordinator.has_active_background_jobs());
+
+    // Default stop_background_jobs = false keeps the job running.
+    REQUIRE(h.Submit(SwitchBranch{.turn_id = turn1}).has_value());
+    CHECK(h.coordinator.has_active_background_jobs());
+  }
+
+  SUBCASE(
+      "stop_background_jobs=true kills future-branch jobs before rollback "
+      "settles and prevents file mutation or late wakeups") {
+    SessionHarness h{{.turns = {TextTurn("turn 1 ok"),
+                                ToolTurn({BgBashCall(
+                                    "tc_bg_kill", "sleep 0.25; echo stale > '" +
+                                                      sentinel + "'")}),
+                                TextTurn("launched bg"),
+                                TextTurn("OBSOLETE WAKEUP MUST NOT RUN")}},
+                     "s-bg-rollback-stop",
+                     {.model = "mock-model"},
+                     BgPipeCfg(ws.Path())};
+    REQUIRE(h.Prompt("turn 1").has_value());
+    const std::string turn1 = h.Snapshot().last_turn_id;
+    const std::string turn1_cursor = h.Snapshot().active_cursor;
+    REQUIRE_FALSE(turn1.empty());
+    REQUIRE(h.Prompt("turn 2").has_value());
+    REQUIRE(h.coordinator.has_active_background_jobs());
+
+    std::vector<BackgroundJobFinished> finished;
+    bool saw_synth_wakeup = false;
+    auto sub_fin = OnPatch<BackgroundJobFinished>(
+        h.coordinator, [&](const auto& f) { finished.push_back(f); });
+    auto sub_wake = OnPatch<PromptAdmitted>(h.coordinator, [&](const auto& p) {
+      if (p.synthetic) saw_synth_wakeup = true;
+    });
+
+    REQUIRE(
+        h.Submit(SwitchBranch{.turn_id = turn1, .stop_background_jobs = true})
+            .has_value());
+    CHECK(h.Snapshot().active_cursor == turn1_cursor);
+    CHECK_FALSE(h.coordinator.has_active_background_jobs());
+    CHECK(h.Snapshot().active_background_jobs.empty());
+    REQUIRE(finished.size() == 1U);
+    CHECK(finished[0].job.stopped_by_request);
+    CHECK(finished[0].job.execution_stop == "aborted");
+
+    // Pump past the killed job's sleep window: no file mutation, no wakeup.
+    (void)PumpUntil(h.loop, [] { return false; }, 450ms);
+    CHECK_FALSE(std::filesystem::exists(sentinel));
+    CHECK_FALSE(saw_synth_wakeup);
+    CHECK(h.coordinator.quiescent());
+  }
+}

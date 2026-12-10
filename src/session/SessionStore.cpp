@@ -1304,6 +1304,8 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
       has_deferred_prefix_(std::exchange(other.has_deferred_prefix_, false)),
       deferred_index_(std::move(other.deferred_index_)),
       deferred_context_settings_(std::move(other.deferred_context_settings_)),
+      deferred_compaction_count_(
+          std::exchange(other.deferred_compaction_count_, 0)),
       index_by_id_(std::move(other.index_by_id_)),
       labels_by_id_(std::move(other.labels_by_id_)),
       store_(std::exchange(other.store_, nullptr)),
@@ -1333,6 +1335,7 @@ ConversationHistory& ConversationHistory::operator=(
     std::swap(has_deferred_prefix_, tmp.has_deferred_prefix_);
     std::swap(deferred_index_, tmp.deferred_index_);
     std::swap(deferred_context_settings_, tmp.deferred_context_settings_);
+    std::swap(deferred_compaction_count_, tmp.deferred_compaction_count_);
     std::swap(index_by_id_, tmp.index_by_id_);
     std::swap(labels_by_id_, tmp.labels_by_id_);
     std::swap(store_, tmp.store_);
@@ -1390,6 +1393,7 @@ void ConversationHistory::PopulateFromSnapshot(SessionSnapshot snapshot) {
   has_deferred_prefix_ = snapshot.has_deferred_prefix;
   deferred_index_ = std::move(snapshot.deferred_index);
   deferred_context_settings_ = std::move(snapshot.deferred_context_settings);
+  deferred_compaction_count_ = snapshot.deferred_compaction_count;
   entries_.clear();
   index_by_id_.clear();
   labels_by_id_.clear();
@@ -1448,6 +1452,7 @@ Status ConversationHistory::HydrateFullHistory() {
     has_deferred_prefix_ = false;
     deferred_index_ = {};
     deferred_context_settings_.reset();
+    deferred_compaction_count_ = 0;
     return Ok();
   }
   const std::string preserved_cursor = active_cursor_;
@@ -1462,6 +1467,7 @@ Status ConversationHistory::HydrateFullHistory() {
       has_deferred_prefix_ = false;
       deferred_index_ = {};
       deferred_context_settings_.reset();
+      deferred_compaction_count_ = 0;
       entries_ = std::move(*hydrated);
       index_by_id_.clear();
       labels_by_id_.clear();
@@ -1666,9 +1672,13 @@ Status ConversationHistory::Fork(std::string_view record_id) {
 }
 
 std::string ConversationHistory::SessionName() const {
-  for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-    if (const auto* info = std::get_if<SessionInfoRecord>(it->record.get())) {
-      return detail::SanitizeSessionName(info->name.value_or(""));
+  const auto lineage = ActiveLineage();
+  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
+    if (*it != nullptr && (*it)->record != nullptr) {
+      if (const auto* info =
+              std::get_if<SessionInfoRecord>((*it)->record.get())) {
+        return detail::SanitizeSessionName(info->name.value_or(""));
+      }
     }
   }
   return pending_name_;
@@ -1777,6 +1787,17 @@ SessionContextSettings ConversationHistory::ContextSettings() const {
     }
   }
   return settings;
+}
+
+std::uint64_t ConversationHistory::CompactionCount() const {
+  std::uint64_t count = has_deferred_prefix_ ? deferred_compaction_count_ : 0U;
+  for (const HistoryEntry* entry : ActiveLineage()) {
+    if (entry != nullptr && entry->record != nullptr &&
+        std::holds_alternative<CompactionBoundaryRecord>(*entry->record)) {
+      ++count;
+    }
+  }
+  return count;
 }
 
 // ---- SessionDirectory public API --------------------------------------------

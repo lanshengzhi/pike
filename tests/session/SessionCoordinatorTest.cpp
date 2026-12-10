@@ -1410,3 +1410,202 @@ TEST_CASE("SessionCoordinator: CycleModel/Thinking and live CatalogUpdated") {
     }
   }
 }
+
+TEST_CASE(
+    "SessionCoordinator: switch_branch turn_id resolution and full "
+    "branch-replay hydration") {
+  TempDir ws;
+  EventLoop loop;
+  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+  pipe.SetActiveTools({"read", "write", "edit", "bash", "codemode",
+                       "update_todo", "propose_plan"});
+  auto rt = ModelRuntime::CreateMock(MockScript{
+      .turns =
+          {
+              ToolTurn({
+                  MakeToolCall(
+                      "tc_todo_1", "update_todo",
+                      R"({"explanation":"Branch 1","items":[{"id":"1","text":"Step 1","status":"in_progress"}]})"),
+                  MakeToolCall(
+                      "tc_plan_1", "propose_plan",
+                      R"({"title":"Plan 1","plan_markdown":"# Plan 1\n- First\n"})"),
+                  MakeToolCall(
+                      "tc_store_1", "codemode",
+                      R"({"code":"store('branch_key', 'from_turn_1'); return load('branch_key');"})"),
+              }),
+              TextTurn("Turn 1 complete."),
+              ToolTurn({
+                  MakeToolCall(
+                      "tc_todo_2", "update_todo",
+                      R"({"explanation":"Branch 2","items":[{"id":"2","text":"Step 2","status":"completed"}]})"),
+                  MakeToolCall(
+                      "tc_plan_2", "propose_plan",
+                      R"({"title":"Plan 2","plan_markdown":"# Plan 2\n- Second\n"})"),
+                  MakeToolCall(
+                      "tc_store_2", "codemode",
+                      R"({"code":"store('branch_key', 'from_turn_2'); return load('branch_key');"})"),
+              }),
+              TextTurn("Turn 2 complete."),
+              ToolTurn({
+                  MakeToolCall("tc_store_check", "codemode",
+                               R"({"code":"return load('branch_key');"})"),
+                  MakeToolCall(
+                      "tc_write_check", "write",
+                      R"({"path":"restored.txt","content":"allowed after plan_mode rollback"})"),
+              }),
+              TextTurn("Post-rollback turn complete."),
+          },
+  });
+
+  auto coord = OpenInMemorySession(loop, rt, pipe, "s-full-hydration",
+                                   {.model = "mock-model-a",
+                                    .provider = "mock",
+                                    .thinking = pike::ai::ThinkingLevel::kLow,
+                                    .plan_mode = false});
+
+  // Turn 1 on mock-model-a / low / plan_mode=false.
+  REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{.prompt = "turn 1"}})
+              .has_value());
+  PumpUntil(loop, [&] { return coord->Snapshot().settled(); });
+  const std::string turn1_id = coord->Snapshot().last_turn_id;
+  const std::string turn1_last_cursor = coord->Snapshot().active_cursor;
+  REQUIRE_FALSE(turn1_id.empty());
+
+  // Mutate branch-scoped state before Turn 2: name, model, thinking, plan_mode.
+  REQUIRE(coord->Submit(SessionCommand{SetSessionName{.name = "Branch Two"}})
+              .has_value());
+  REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "mock-model-b"}})
+              .has_value());
+  REQUIRE(coord
+              ->Submit(SessionCommand{
+                  SetThinkingLevel{.level = pike::ai::ThinkingLevel::kHigh}})
+              .has_value());
+  REQUIRE(coord->Submit(SessionCommand{SetPlanMode{.plan_mode = true}})
+              .has_value());
+
+  REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{.prompt = "turn 2"}})
+              .has_value());
+  PumpUntil(loop, [&] { return coord->Snapshot().settled(); });
+  CHECK(coord->Snapshot().session_name == "Branch Two");
+  CHECK(coord->Snapshot().model == "mock-model-b");
+  CHECK(coord->Snapshot().thinking_level == "high");
+  CHECK(coord->Snapshot().plan_mode);
+  REQUIRE(coord->Snapshot().todo_list.has_value());
+  CHECK(coord->Snapshot().todo_list->explanation ==
+        std::optional<std::string>{"Branch 2"});
+  REQUIRE(coord->Snapshot().proposed_plan.has_value());
+  CHECK(coord->Snapshot().proposed_plan->title ==
+        std::optional<std::string>{"Plan 2"});
+
+  // Roll back by turn_id to Turn 1: must resolve to the last committed record
+  // of turn1_id and restore EVERY branch-scoped state field.
+  std::optional<BranchSwitched> switched_patch;
+  auto sub = OnPatch<BranchSwitched>(
+      *coord, [&](const BranchSwitched& p) { switched_patch = p; });
+  REQUIRE(coord->Submit(SessionCommand{SwitchBranch{.turn_id = turn1_id}})
+              .has_value());
+  REQUIRE(switched_patch.has_value());
+  CHECK(switched_patch->active_cursor == turn1_last_cursor);
+  CHECK(switched_patch->model == std::optional<std::string>{"mock-model-a"});
+  CHECK(switched_patch->thinking_level == std::optional<std::string>{"low"});
+  CHECK(switched_patch->session_name == std::optional<std::string>{""});
+  CHECK(switched_patch->plan_mode == std::optional<bool>{false});
+
+  const auto& snap = coord->Snapshot();
+  CHECK(snap.active_cursor == turn1_last_cursor);
+  CHECK(snap.model == "mock-model-a");
+  CHECK(snap.thinking_level == "low");
+  CHECK(snap.session_name.empty());
+  CHECK_FALSE(snap.plan_mode);
+  REQUIRE(snap.todo_list.has_value());
+  CHECK(snap.todo_list->explanation == std::optional<std::string>{"Branch 1"});
+  REQUIRE(snap.proposed_plan.has_value());
+  CHECK(snap.proposed_plan->title == std::optional<std::string>{"Plan 1"});
+
+  // Next turn verifies ScriptStore was replayed from Turn 1 ('from_turn_1')
+  // and ToolPipeline Plan Mode was restored to false (write succeeds).
+  REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{.prompt = "verify state"}})
+              .has_value());
+  PumpUntil(loop, [&] { return coord->Snapshot().settled(); });
+  const auto* store_check = FindRecord<ToolExecutionRecord>(
+      coord->Snapshot(),
+      [](const auto& t) { return t.tool_call_id == "tc_store_check"; });
+  REQUIRE(store_check != nullptr);
+  const auto& sc_rec = std::get<ToolExecutionRecord>(*store_check->record);
+  CHECK(sc_rec.success);
+  CHECK(sc_rec.content.find("from_turn_1") != std::string::npos);
+  const auto* write_check = FindRecord<ToolExecutionRecord>(
+      coord->Snapshot(),
+      [](const auto& t) { return t.tool_call_id == "tc_write_check"; });
+  REQUIRE(write_check != nullptr);
+  CHECK(std::get<ToolExecutionRecord>(*write_check->record).success);
+
+  // Unknown turn_id returns kNotFound.
+  const auto missing =
+      coord->Submit(SessionCommand{SwitchBranch{.turn_id = "turn-missing"}});
+  CHECK_FALSE(missing.has_value());
+  CHECK(missing.error().code == ErrorCode::kNotFound);
+}
+
+TEST_CASE(
+    "SessionCoordinator: SessionReplaced reloads ResourceLoader and "
+    "ProjectTrust on cwd change") {
+  TempDir ws_a;
+  TempDir ws_b;
+  TempDir cfg_dir;
+  TempDir sdir;
+
+  // Workspace A has a local AGENTS.md and is trusted; Workspace B has a local
+  // AGENTS.md and is untrusted.
+  WriteFile(ws_a.Path() + "/AGENTS.md", "WORKSPACE_A_CONTEXT\n");
+  WriteFile(ws_b.Path() + "/AGENTS.md", "WORKSPACE_B_CONTEXT\n");
+  config::ProjectTrustStore trust_store{cfg_dir.Path()};
+  REQUIRE(trust_store
+              .Set(config::ResolvePath(ws_a.Path()),
+                   config::TrustDecision::kTrusted)
+              .has_value());
+  REQUIRE(trust_store
+              .Set(config::ResolvePath(ws_b.Path()),
+                   config::TrustDecision::kUntrusted)
+              .has_value());
+
+  // Create a persisted session rooted in ws_b.
+  const std::string sess_b_path = sdir.Path() + "/sess-ws-b.jsonl";
+  WriteFile(sess_b_path,
+            EncodeSessionHeaderJson("sess-ws-b", "2026-01-01T00:00:00.000Z",
+                                    ws_b.Path()) +
+                "\n" +
+                EncodeSessionEntryJson(
+                    "u1", "", "2026-01-01T00:00:01.000Z",
+                    UserPromptRecord{.text = "hello b", .timestamp_ms = 1}) +
+                "\n");
+
+  EventLoop loop;
+  ToolPipeline pipe{loop, {.workspace_root = ws_a.Path()}};
+  auto rt = ModelRuntime::CreateMock({});
+  auto coord = OpenDurableSession(
+      loop, rt, pipe, SessionOpenSpec::New(sdir.Path(), ws_a.Path()),
+      {.model = "mock-model",
+       .resources = config::ResourceLoaderOptions{
+           .cwd = ws_a.Path(), .config_dir = cfg_dir.Path()}});
+
+  REQUIRE(coord->Snapshot().cwd == ws_a.Path());
+  CHECK(coord->Snapshot().resources.project_trusted);
+  CHECK_FALSE(coord->Snapshot().resources.context_files.empty());
+
+  bool saw_reloaded = false;
+  auto sub = OnPatch<ResourcesReloaded>(
+      *coord, [&](const ResourcesReloaded&) { saw_reloaded = true; });
+
+  REQUIRE(coord
+              ->Submit(SessionCommand{
+                  ResumeSession{.session_path_or_id = sess_b_path}})
+              .has_value());
+
+  CHECK(saw_reloaded);
+  CHECK(coord->Snapshot().cwd == ws_b.Path());
+  CHECK_FALSE(coord->Snapshot().resources.project_trusted);
+  for (const auto& cf : coord->Snapshot().resources.context_files) {
+    CHECK(cf.path.find(ws_a.Path()) == std::string::npos);
+  }
+}

@@ -50,9 +50,11 @@ struct ResumeRun {
 struct SwitchBranch {
   static constexpr std::string_view kKind = "switch_branch";
   std::string record_id{};
+  std::string turn_id{};
   std::string summary{};
   bool generate_summary{false};
   std::string summary_instructions{};
+  bool stop_background_jobs{false};
 };
 
 struct RunUserBash {

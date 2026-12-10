@@ -1220,6 +1220,7 @@ struct LazySelectionPlan {
   std::vector<std::size_t> pre_window_context_indices{};
   std::vector<std::uint8_t> is_active_lineage{};
   std::string active_leaf_id{};
+  std::uint64_t deferred_compaction_count{0};
   bool is_lazy{false};
 };
 
@@ -1296,6 +1297,15 @@ void PopulateLazyCompactionPlan(const LazyIndexScan& scan,
   pre_window_positions.erase(
       std::unique(pre_window_positions.begin(), pre_window_positions.end()),
       pre_window_positions.end());
+
+  plan.deferred_compaction_count = 0;
+  for (std::size_t i = 0; i < kept_start; ++i) {
+    if (scan.entries[lineage[i]].kind == LazyEntryKind::kCompaction &&
+        !std::binary_search(pre_window_positions.begin(),
+                            pre_window_positions.end(), i)) {
+      ++plan.deferred_compaction_count;
+    }
+  }
 
   plan.is_active_lineage.assign(scan.entries.size(), 0U);
   std::vector<std::uint8_t> selected_mask(scan.entries.size(), 0U);
@@ -1554,6 +1564,7 @@ Result<std::optional<SessionSnapshot>> TryParseLazyPreCompactionFromFd(
         ResolveDeferredContextSettings(
             fd, scan, plan.pre_window_context_indices, resolved, line_buf));
     snap.deferred_context_settings = std::move(deferred_ctx);
+    snap.deferred_compaction_count = plan.deferred_compaction_count;
     snap.deferred_index.entries.reserve(scan.entries.size());
     for (LazyLineEntry& entry : scan.entries) {
       snap.deferred_index.entries.push_back({

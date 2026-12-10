@@ -316,19 +316,23 @@ struct ManageMcpParamsWire {
 };
 
 struct SwitchBranchParamsWire {
-  std::string record_id{};
+  std::optional<std::string> record_id{};
+  std::optional<std::string> turn_id{};
   std::string summary{};
   bool generate_summary{false};
   std::string summary_instructions{};
+  bool stop_background_jobs{false};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     using T = SwitchBranchParamsWire;
     return std::tuple{
         Field("record_id", &T::record_id),
+        Field("turn_id", &T::turn_id),
         Field("summary", &T::summary),
         Field("generate_summary", &T::generate_summary),
         Field("summary_instructions", &T::summary_instructions),
+        Field("stop_background_jobs", &T::stop_background_jobs),
     };
   }
 };
@@ -1414,6 +1418,26 @@ void WritePatchFields(pike::json::Writer& w,
                       const pike::session::BranchSwitched& p) {
   w.Field("active_cursor", p.active_cursor);
   w.StrArrayField("lineage", p.lineage);
+  w.OptField("session_name", p.session_name);
+  w.OptField("provider", p.provider);
+  w.OptField("model", p.model);
+  w.OptField("thinking_level", p.thinking_level);
+  w.OptField("plan_mode", p.plan_mode);
+  if (p.has_planning_state) {
+    if (p.todo_list.has_value()) {
+      w.Key("todo_list");
+      host_detail::WriteTodoListState(w, *p.todo_list);
+    } else {
+      w.Field("todo_list", nullptr);
+    }
+    if (p.proposed_plan.has_value()) {
+      w.Key("proposed_plan");
+      host_detail::WriteProposedPlanState(w, *p.proposed_plan);
+    } else {
+      w.Field("proposed_plan", nullptr);
+    }
+  }
+  w.OptField("compaction_count", p.compaction_count);
 }
 
 void WritePatchFields(pike::json::Writer&,
@@ -1561,6 +1585,7 @@ void WritePatchFields(pike::json::Writer& w,
     w.Key("proposed_plan");
     host_detail::WriteProposedPlanState(w, *p.proposed_plan);
   }
+  w.Field("compaction_count", p.compaction_count);
 }
 
 void WritePatchFields(pike::json::Writer& w,
@@ -3346,10 +3371,12 @@ struct HostSessionEndpoint::Impl {
       }
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::SwitchBranch{
-              .record_id = std::move(p.record_id),
+              .record_id = p.record_id.value_or(""),
+              .turn_id = p.turn_id.value_or(""),
               .summary = std::move(p.summary),
               .generate_summary = p.generate_summary,
               .summary_instructions = std::move(p.summary_instructions),
+              .stop_background_jobs = p.stop_background_jobs,
           }});
       if (!weak.Alive()) return;
       if (!st.has_value()) {

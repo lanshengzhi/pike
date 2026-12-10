@@ -461,6 +461,15 @@ struct BranchSwitched {
   static constexpr std::string_view kKind = "branch_switched";
   std::string active_cursor{};
   std::vector<std::string> lineage{};
+  std::optional<std::string> session_name{};
+  std::optional<std::string> provider{};
+  std::optional<std::string> model{};
+  std::optional<std::string> thinking_level{};
+  std::optional<bool> plan_mode{};
+  std::optional<TodoListState> todo_list{};
+  std::optional<ProposedPlanState> proposed_plan{};
+  bool has_planning_state{false};
+  std::optional<std::uint64_t> compaction_count{};
   bool operator==(const BranchSwitched&) const = default;
 };
 
@@ -597,6 +606,7 @@ struct SessionReplaced {
   std::optional<TurnTelemetry> turn_telemetry{};
   std::optional<TodoListState> todo_list{};
   std::optional<ProposedPlanState> proposed_plan{};
+  std::uint64_t compaction_count{0};
   bool operator==(const SessionReplaced&) const = default;
 };
 

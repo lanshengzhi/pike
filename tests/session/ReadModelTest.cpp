@@ -842,4 +842,94 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     CHECK(*commit_patch->at("plan_id").AsString() == "call_p1");
     CHECK(commit_patch->at("streaming").AsBool() == false);
   }
+
+  SUBCASE(
+      "extended BranchSwitched and SessionReplaced patches synchronize full "
+      "branch state and encode over Host Protocol") {
+    ReadModelBase base{
+        .revision = 10,
+        .session_name = "Future Branch",
+        .provider = "openai",
+        .model = "gpt-5",
+        .thinking_level = "high",
+        .active_cursor = "r2",
+        .lineage = {"r1", "r2"},
+        .plan_mode = true,
+        .todo_list = TodoListState{.explanation = "future",
+                                   .items = {{.id = "1",
+                                              .text = "future task",
+                                              .status = "pending"}}},
+        .proposed_plan = ProposedPlanState{.plan_id = "call_future",
+                                           .title = "Future Plan",
+                                           .plan_markdown = "# Future",
+                                           .streaming = false},
+    };
+    base.recovery.compaction_count = 3U;
+
+    const ReadModelPatch switch_patch{
+        11, BranchSwitched{
+                .active_cursor = "r1",
+                .lineage = {"r1"},
+                .session_name = std::string{"Earlier Branch"},
+                .provider = std::string{"anthropic"},
+                .model = std::string{"claude-sonnet-4"},
+                .thinking_level = std::string{"medium"},
+                .plan_mode = false,
+                .todo_list = TodoListState{.explanation = "earlier",
+                                           .items = {{.id = "0",
+                                                      .text = "earlier task",
+                                                      .status = "completed"}}},
+                .proposed_plan = std::nullopt,
+                .has_planning_state = true,
+                .compaction_count = 1U,
+            }};
+
+    const auto after = ApplyReadModelPatch(base, switch_patch);
+    CHECK(after.active_cursor == "r1");
+    CHECK(after.session_name == "Earlier Branch");
+    CHECK(after.provider == "anthropic");
+    CHECK(after.model == "claude-sonnet-4");
+    CHECK(after.thinking_level == "medium");
+    CHECK_FALSE(after.plan_mode);
+    REQUIRE(after.todo_list.has_value());
+    CHECK(after.todo_list->explanation ==
+          std::optional<std::string>{"earlier"});
+    CHECK_FALSE(after.proposed_plan.has_value());
+    CHECK(after.recovery.compaction_count == 1U);
+
+    // Wire encoding for BranchSwitched includes all hydrated branch fields.
+    const auto bs_ev =
+        pike::json::Parse(pike::cli::EncodeHostPatchEvent(switch_patch));
+    REQUIRE(bs_ev.has_value());
+    const auto* bs_patch = bs_ev->GetObject("patch");
+    REQUIRE(bs_patch != nullptr);
+    CHECK(*bs_patch->at("kind").AsString() == "branch_switched");
+    CHECK(*bs_patch->at("session_name").AsString() == "Earlier Branch");
+    CHECK(*bs_patch->at("provider").AsString() == "anthropic");
+    CHECK(*bs_patch->at("model").AsString() == "claude-sonnet-4");
+    CHECK(*bs_patch->at("thinking_level").AsString() == "medium");
+    CHECK(bs_patch->at("plan_mode").AsBool() == false);
+    REQUIRE(bs_patch->contains("todo_list"));
+    CHECK(bs_patch->at("todo_list").IsObject());
+    REQUIRE(bs_patch->contains("proposed_plan"));
+    CHECK(bs_patch->at("proposed_plan").IsNull());
+    REQUIRE(bs_patch->contains("compaction_count"));
+    CHECK(bs_patch->at("compaction_count").AsInt64() == 1);
+
+    // SessionReplaced carries compaction_count into ReadModel and wire JSON.
+    const ReadModelPatch replace_patch{12, SessionReplaced{
+                                               .reason = "resume",
+                                               .session_id = "s2",
+                                               .compaction_count = 2U,
+                                           }};
+    const auto replaced = ApplyReadModelPatch(after, replace_patch);
+    CHECK(replaced.recovery.compaction_count == 2U);
+    const auto sr_ev =
+        pike::json::Parse(pike::cli::EncodeHostPatchEvent(replace_patch));
+    REQUIRE(sr_ev.has_value());
+    const auto* sr_patch = sr_ev->GetObject("patch");
+    REQUIRE(sr_patch != nullptr);
+    REQUIRE(sr_patch->contains("compaction_count"));
+    CHECK(sr_patch->at("compaction_count").AsInt64() == 2);
+  }
 }

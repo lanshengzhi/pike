@@ -672,8 +672,9 @@ TEST_CASE(
     push("rcd1", RuntimeContextDeltaRecord{.kind = "skill",
                                            .content = "post-compaction delta",
                                            .timestamp_ms = 1700000090000});
-    // Off-lineage rename recorded later in file order must still win while
-    // keeping a_after as the active branch leaf.
+    // Off-lineage rename recorded later in file order must NOT overwrite the
+    // active branch's session_name ("initial-title") while keeping a_after as
+    // the active branch leaf.
     body += EncodeSessionEntryJson("si_off", "off_delta",
                                    "2026-01-01T00:02:00.000Z",
                                    SessionInfoRecord{"lazy-title"}) +
@@ -701,7 +702,7 @@ TEST_CASE(
     const auto& lazy_snap = loaded->Snapshot();
     CHECK(lazy_snap.has_deferred_prefix);
     CHECK(lazy_snap.records.size() < 24U);
-    CHECK(lazy_snap.session_name == "lazy-title");
+    CHECK(lazy_snap.session_name == "initial-title");
     CHECK(lazy_snap.provider == "anthropic");
     CHECK(lazy_snap.model == "claude-sonnet-4");
     CHECK(lazy_snap.thinking_level == "high");
@@ -776,7 +777,7 @@ TEST_CASE(
     CHECK(full_snap.records.size() == total_records + appended_count);
     CHECK(full_snap.active_cursor == leaf_after_prompt);
     CHECK(full_snap.records.front().id == "off_delta");
-    CHECK(full_snap.session_name == "lazy-title");
+    CHECK(full_snap.session_name == "initial-title");
     REQUIRE(full_snap.labels.size() == 1U);
     CHECK(full_snap.labels[0].label == "genesis-mark");
 
@@ -1676,5 +1677,158 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     const auto& tool_val = std::get<ToolExecutionRecord>(*tool_rec->record);
     CHECK(tool_val.success);
     CHECK(tool_val.content.find("hello from worktree 2") != std::string::npos);
+  }
+
+  SUBCASE(
+      "branch-scoped session_name, deferred compaction_count, and null "
+      "pre-genesis BranchHeadRecord durability") {
+    CreateDirectories(sdir.path());
+    const std::string path = sdir.path() + "/branch-replay-durability.jsonl";
+    std::string body =
+        EncodeSessionHeaderJson("sess-branch-durability",
+                                "2026-01-01T00:00:00.000Z", ws.Path()) +
+        "\n";
+    std::string prev;
+    auto push = [&](const std::string& id, const ConversationRecord& rec,
+                    std::string_view tid = {}) {
+      body += EncodeSessionEntryJson(id, prev, "2026-01-01T00:00:01.000Z", rec,
+                                     tid);
+      body.push_back('\n');
+      prev = id;
+    };
+    push("g0",
+         SessionGenesisRecord{.frozen_system_prompt = "sys", .timestamp_ms = 1},
+         "turn-0");
+    push("n_root", SessionInfoRecord{.name = std::string{"Root Name"}});
+    push("u0", UserPromptRecord{.text = "root-q", .timestamp_ms = 2}, "turn-0");
+    push("a0",
+         AssistantTurnRecord{
+             .text = "root-a", .stop_reason = "stop", .timestamp_ms = 3},
+         "turn-0");
+
+    // Two compactions along main branch so lazy load defers cmp1.
+    const std::string payload(16384U, 'c');
+    for (int i = 1; i <= 35; ++i) {
+      const std::string tid = "turn-" + std::to_string(i);
+      push("u" + std::to_string(i),
+           UserPromptRecord{.text = "q" + std::to_string(i),
+                            .timestamp_ms = 10 + i},
+           tid);
+      push("a" + std::to_string(i),
+           AssistantTurnRecord{.text = "a" + std::to_string(i),
+                               .stop_reason = "stop",
+                               .timestamp_ms = 11 + i},
+           tid);
+      push("t" + std::to_string(i),
+           ToolExecutionRecord{.tool_call_id = "tc" + std::to_string(i),
+                               .tool_name = "read",
+                               .content = payload,
+                               .timestamp_ms = 12 + i},
+           tid);
+    }
+    push("cmp1",
+         CompactionBoundaryRecord{.summary = "compaction-1",
+                                  .compacted_record_count = 90,
+                                  .first_kept_record_id = "u34",
+                                  .kept_record_count = 6,
+                                  .tokens_before = 50000},
+         "turn-cmp1");
+    for (int i = 36; i <= 72; ++i) {
+      const std::string tid = "turn-" + std::to_string(i);
+      push("u" + std::to_string(i),
+           UserPromptRecord{.text = "q" + std::to_string(i),
+                            .timestamp_ms = 200 + i},
+           tid);
+      push("a" + std::to_string(i),
+           AssistantTurnRecord{.text = "a" + std::to_string(i),
+                               .stop_reason = "stop",
+                               .timestamp_ms = 201 + i},
+           tid);
+      push("t" + std::to_string(i),
+           ToolExecutionRecord{.tool_call_id = "tc" + std::to_string(i),
+                               .tool_name = "read",
+                               .content = payload,
+                               .timestamp_ms = 202 + i},
+           tid);
+    }
+    push("cmp2",
+         CompactionBoundaryRecord{.summary = "compaction-2",
+                                  .compacted_record_count = 100,
+                                  .first_kept_record_id = "u71",
+                                  .kept_record_count = 6,
+                                  .tokens_before = 60000},
+         "turn-cmp2");
+    push("u_main", UserPromptRecord{.text = "main-q", .timestamp_ms = 900},
+         "turn-main");
+    push("a_main", AssistantTurnRecord{.text = "main-a", .timestamp_ms = 901},
+         "turn-main");
+
+    // Sibling branch off a0 renames the session to "Side Name", then
+    // BranchHeadRecord points back to a_main.
+    body += EncodeSessionEntryJson(
+                "n_side", "a0", "2026-01-01T00:02:00.000Z",
+                SessionInfoRecord{.name = std::string{"Side Name"}}) +
+            "\n";
+    body += EncodeSessionEntryJson(
+                "bh_main", "a_main", "2026-01-01T00:02:01.000Z",
+                BranchHeadRecord{.target_id = std::string{"a_main"}}) +
+            "\n";
+    WriteFile(path, body);
+
+    auto rt = ModelRuntime::CreateMock({});
+    auto loaded = OpenDurableSession(loop, rt, pipe,
+                                     SessionOpenSpec::Open(path, sdir.path()),
+                                     {.model = "mock-model"});
+    const auto& lazy_snap = loaded->Snapshot();
+    CHECK(lazy_snap.has_deferred_prefix);
+    CHECK(lazy_snap.active_cursor == "a_main");
+    // SessionName must come from active lineage ("Root Name"), NOT the
+    // abandoned sibling branch ("Side Name").
+    CHECK(lazy_snap.session_name == "Root Name");
+    // Both compactions on the active lineage must be counted even before full
+    // hydration.
+    CHECK(lazy_snap.recovery.compaction_count == 2U);
+
+    // Switch back to a0 (before any compaction) -> compaction_count drops to 0.
+    REQUIRE(loaded->Submit(SessionCommand{SwitchBranch{.record_id = "a0"}})
+                .has_value());
+    CHECK(loaded->Snapshot().active_cursor == "a0");
+    CHECK(loaded->Snapshot().session_name == "Root Name");
+    CHECK(loaded->Snapshot().recovery.compaction_count == 0U);
+
+    // Switch to null (thread_start before Session Genesis), close, and reopen:
+    // active_cursor stays empty, has_committed_genesis is false, session_name
+    // is empty, and the next turn freezes a fresh SessionGenesisRecord.
+    REQUIRE(loaded->Submit(SessionCommand{SwitchBranch{}}).has_value());
+    CHECK(loaded->Snapshot().active_cursor.empty());
+    CHECK_FALSE(loaded->Snapshot().has_committed_genesis);
+    CHECK(loaded->Snapshot().session_name.empty());
+    loaded.reset();
+
+    auto rt2 = ModelRuntime::CreateMock(
+        MockScript{.turns = {TextTurn("fresh genesis reply")}});
+    auto reopened = OpenDurableSession(loop, rt2, pipe,
+                                       SessionOpenSpec::Open(path, sdir.path()),
+                                       {.model = "mock-model"});
+    CHECK(reopened->Snapshot().active_cursor.empty());
+    CHECK_FALSE(reopened->Snapshot().has_committed_genesis);
+    CHECK(reopened->Snapshot().session_name.empty());
+    CHECK(reopened->Snapshot().recovery.compaction_count == 0U);
+
+    REQUIRE(
+        reopened->Submit(SessionCommand{SubmitPrompt{.prompt = "new start"}})
+            .has_value());
+    PumpUntil(loop, [&] { return reopened->Snapshot().settled(); });
+    CHECK(reopened->Snapshot().has_committed_genesis);
+    const auto active = ActiveLineageRecords(reopened->Snapshot());
+    bool found_new_genesis = false;
+    for (const ReadRecord* r : active) {
+      if (r != nullptr && r->record != nullptr &&
+          std::holds_alternative<SessionGenesisRecord>(*r->record)) {
+        CHECK(r->id != "g0");
+        found_new_genesis = true;
+      }
+    }
+    CHECK(found_new_genesis);
   }
 }

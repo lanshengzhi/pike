@@ -84,6 +84,7 @@ struct SessionSnapshot {
   bool has_deferred_prefix{false};
   DeferredPrefixIndex deferred_index{};
   std::optional<SessionContextSettings> deferred_context_settings{};
+  std::uint64_t deferred_compaction_count{0};
 };
 
 using Lineage = std::vector<RecordId>;
@@ -351,6 +352,7 @@ class ConversationHistory {
   [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
   [[nodiscard]] std::map<std::string, std::string> CollectCodemodeStore() const;
   [[nodiscard]] SessionContextSettings ContextSettings() const;
+  [[nodiscard]] std::uint64_t CompactionCount() const;
   [[nodiscard]] const std::vector<HistoryEntry>& entries() const noexcept {
     return entries_;
   }
@@ -379,6 +381,7 @@ class ConversationHistory {
   bool has_deferred_prefix_{false};
   DeferredPrefixIndex deferred_index_{};
   std::optional<SessionContextSettings> deferred_context_settings_{};
+  std::uint64_t deferred_compaction_count_{0};
   std::unordered_map<std::string, std::size_t, TransparentStringHash,
                      std::equal_to<>>
       index_by_id_{};
@@ -667,6 +670,11 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitInterruptRun(const InterruptRun& command);
   Result<void> SubmitResumeRun(const ResumeRun& command);
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
+  Result<void> CompleteSwitchBranch(const std::string& target_id,
+                                    const std::string& previous_leaf,
+                                    bool stop_background_jobs,
+                                    std::string summary,
+                                    std::optional<pike::ai::TokenUsage> usage);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
@@ -714,6 +722,10 @@ struct SessionCoordinator::Impl {
   pike::LifetimeOwner<SessionCoordinator> coordinator_lifetime{nullptr};
   pike::ai::CatalogSubscription catalog_subscription{};
   SessionCoordinator::Config config;
+  std::string baseline_provider{};
+  std::string baseline_model{};
+  pike::ai::ThinkingLevel baseline_thinking{pike::ai::ThinkingLevel::kOff};
+  bool baseline_plan_mode{false};
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
   std::optional<bool> session_trust_override{};

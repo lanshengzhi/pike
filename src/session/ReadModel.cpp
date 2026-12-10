@@ -317,6 +317,46 @@ void ApplyAssistantToolCallDelta(ReadModelBase& next,
                                        .arguments_json = v.arguments_delta});
 }
 
+void ApplyBranchSwitched(ReadModelBase& next, const BranchSwitched& v) {
+  next.active_cursor = v.active_cursor;
+  next.lineage = v.lineage;
+  next.has_committed_genesis = HasCommittedGenesis(next);
+  if (v.session_name.has_value()) {
+    next.session_name = *v.session_name;
+  }
+  if (v.provider.has_value()) {
+    next.provider = *v.provider;
+  }
+  if (v.model.has_value()) {
+    next.model = *v.model;
+  }
+  if (v.thinking_level.has_value()) {
+    next.thinking_level = *v.thinking_level;
+  }
+  if (v.plan_mode.has_value()) {
+    next.plan_mode = *v.plan_mode;
+  }
+  if (v.has_planning_state) {
+    next.todo_list = v.todo_list;
+    next.proposed_plan = v.proposed_plan;
+  } else {
+    next.todo_list = ReplayTodoList(next);
+    next.proposed_plan = ReplayProposedPlan(next);
+  }
+  if (v.compaction_count.has_value()) {
+    next.recovery.compaction_count = *v.compaction_count;
+    return;
+  }
+  std::uint64_t compactions = 0;
+  for (const ReadRecord* rec : ActiveLineageRecords(next)) {
+    if (rec != nullptr && rec->record != nullptr &&
+        std::holds_alternative<CompactionBoundaryRecord>(*rec->record)) {
+      ++compactions;
+    }
+  }
+  next.recovery.compaction_count = compactions;
+}
+
 }  // namespace rm_detail
 
 // ---- RunOutcome -------------------------------------------------------------
@@ -376,7 +416,9 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.active_turn_id = v.turn_id;
             next.last_prompt_dropped = false;
             clear_transient();
+            const std::uint64_t compactions = next.recovery.compaction_count;
             next.recovery = ReadRecoveryState{};
+            next.recovery.compaction_count = compactions;
             ++next.prompt_runs;
             next.interrupt_requested = false;
             clear_error();
@@ -468,11 +510,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [](const UserBashOutputDelta&) {},
           [](const UserBashFinished&) {},
           [&](const BranchSwitched& v) {
-            next.active_cursor = v.active_cursor;
-            next.lineage = v.lineage;
-            next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
-            next.todo_list = ReplayTodoList(next);
-            next.proposed_plan = ReplayProposedPlan(next);
+            rm_detail::ApplyBranchSwitched(next, v);
           },
           [&](const InterruptRequested&) { next.interrupt_requested = true; },
           [&](const RecoveryRetryScheduled& v) {
@@ -585,6 +623,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             clear_transient();
             next.active_background_jobs.clear();
             next.recovery = ReadRecoveryState{};
+            next.recovery.compaction_count = v.compaction_count;
             next.queued_prompts.clear();
             next.interrupt_requested = false;
             next.last_outcome = RunOutcome::kCompleted;

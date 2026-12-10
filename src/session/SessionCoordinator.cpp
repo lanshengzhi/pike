@@ -361,12 +361,20 @@ std::string EffectiveThinkingLevel(const SessionContextSettings& ctx,
              : std::string{pike::ai::ThinkingLevelName(fallback)};
 }
 
+struct BranchBaselineDefaults {
+  std::string* provider{nullptr};
+  std::string* model{nullptr};
+  pike::ai::ThinkingLevel* thinking{nullptr};
+  bool* plan_mode{nullptr};
+};
+
 ReadModelBase BuildInitialReadModel(
     const ConversationHistory& history, pike::ai::ModelRuntime& models,
     pike::tools::ToolPipeline& pipeline, SessionCoordinator::Config& config,
     const JsonlSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
-    std::optional<pike::config::ResourceSnapshot>& current_resources) {
+    std::optional<pike::config::ResourceSnapshot>& current_resources,
+    BranchBaselineDefaults baseline = {}) {
   if (const auto info = models.Catalog().ResolveModel(config.model)) {
     ApplyModelMetadataToConfig(config, *info);
   }
@@ -410,7 +418,35 @@ ReadModelBase BuildInitialReadModel(
     }
   }
 
+  if (baseline.provider != nullptr) {
+    *baseline.provider = config.provider;
+  }
+  if (baseline.model != nullptr) {
+    *baseline.model = config.model;
+  }
+  if (baseline.thinking != nullptr) {
+    *baseline.thinking = config.thinking;
+  }
+  if (baseline.plan_mode != nullptr) {
+    *baseline.plan_mode = config.plan_mode;
+  }
+
   const SessionContextSettings ctx = history.ContextSettings();
+  if (!ctx.provider.empty()) {
+    config.provider = ctx.provider;
+  }
+  if (!ctx.model_id.empty()) {
+    config.model = ctx.model_id;
+    if (const auto info = models.Catalog().ResolveModel(config.model)) {
+      ApplyModelMetadataToConfig(config, *info);
+    }
+  }
+  const std::string resolved_thinking =
+      initial_thinking.value_or(EffectiveThinkingLevel(ctx, config.thinking));
+  if (const auto parsed = pike::ai::ParseThinkingLevel(resolved_thinking)) {
+    config.thinking = *parsed;
+  }
+
   ReadModelBase base;
   base.session_id = std::string{history.session_id()};
   base.session_timestamp = history.header().timestamp;
@@ -422,8 +458,7 @@ ReadModelBase BuildInitialReadModel(
   base.session_name = history.SessionName();
   base.provider = !ctx.provider.empty() ? ctx.provider : config.provider;
   base.model = !ctx.model_id.empty() ? ctx.model_id : config.model;
-  base.thinking_level =
-      initial_thinking.value_or(EffectiveThinkingLevel(ctx, config.thinking));
+  base.thinking_level = resolved_thinking;
   base.cache_retention = std::string{pike::ai::CacheRetentionName(
       ResolveEffectiveCacheRetention(config, current_resources))};
   base.prompt_cache_scope = std::string{pike::ai::PromptCacheScopeName(
@@ -467,6 +502,7 @@ ReadModelBase BuildInitialReadModel(
   }
   base.todo_list = ReplayTodoList(base);
   base.proposed_plan = ReplayProposedPlan(base);
+  base.recovery.compaction_count = history.CompactionCount();
   return base;
 }
 
@@ -716,6 +752,37 @@ bool HasResumableContext(const ConversationHistory& history) {
   return false;
 }
 
+Result<std::string> ResolveSwitchBranchTarget(
+    const ConversationHistory& history, const SwitchBranch& value) {
+  if (!value.record_id.empty() && !value.turn_id.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "switch_branch cannot specify both 'record_id' and 'turn_id'");
+  }
+  if (!value.turn_id.empty()) {
+    std::string resolved;
+    for (const HistoryEntry* entry : history.ActiveLineage()) {
+      if (entry != nullptr && entry->turn_id.has_value() &&
+          *entry->turn_id == value.turn_id) {
+        resolved = entry->id;
+      }
+    }
+    if (resolved.empty()) {
+      return Fail(ErrorCode::kNotFound, "turn_id '" + value.turn_id +
+                                            "' not found on active lineage");
+    }
+    return resolved;
+  }
+  if (!value.record_id.empty()) {
+    if (history.Find(value.record_id) == nullptr) {
+      return Fail(ErrorCode::kNotFound,
+                  "record '" + value.record_id +
+                      "' is not part of this conversation history");
+    }
+    return value.record_id;
+  }
+  return std::string{};
+}
+
 }  // namespace coord_detail
 
 void SessionCoordinator::Impl::FinalizeUserBash(
@@ -889,7 +956,11 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       config(std::move(cfg)),
       broker(coord_detail::BuildInitialReadModel(
           history, models, pipeline, config, owned->store, resource_loader,
-          current_resources)) {
+          current_resources,
+          {.provider = &baseline_provider,
+           .model = &baseline_model,
+           .thinking = &baseline_thinking,
+           .plan_mode = &baseline_plan_mode})) {
   FinishConstruction();
 }
 
@@ -1467,6 +1538,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
   CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed, true);
   pipeline.ClearSessionGrants();
+  const auto weak = lifetime.Weak();
   const std::string previous_cwd = broker.State().cwd;
   prompt_sections_by_record_id.clear();
   pending_mcp_topology_deltas.clear();
@@ -1474,6 +1546,23 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   cached_system_suffix.clear();
   last_assistant_cache_retention.reset();
   const SessionContextSettings ctx = history.ContextSettings();
+  const std::string next_provider =
+      !ctx.provider.empty() ? ctx.provider : baseline_provider;
+  const std::string next_model =
+      !ctx.model_id.empty() ? ctx.model_id : baseline_model;
+  const std::string next_thinking =
+      !ctx.thinking_level.empty()
+          ? ctx.thinking_level
+          : std::string{pike::ai::ThinkingLevelName(baseline_thinking)};
+  config.provider = next_provider;
+  config.model = next_model;
+  if (!config.model.empty()) {
+    if (const auto info = models.Catalog().ResolveModel(config.model)) {
+      coord_detail::ApplyModelMetadataToConfig(config, *info);
+    }
+  }
+  config.thinking =
+      pike::ai::ParseThinkingLevel(next_thinking).value_or(baseline_thinking);
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
   auto next_records = coord_detail::ProjectRecords(history);
   ReadModelBase preview{.lineage = next_lineage, .records = next_records};
@@ -1500,10 +1589,9 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .cwd = std::string{history.cwd()},
       .parent_session = std::string{history.parent_session()},
       .session_name = history.SessionName(),
-      .provider = !ctx.provider.empty() ? ctx.provider : config.provider,
-      .model = !ctx.model_id.empty() ? ctx.model_id : config.model,
-      .thinking_level =
-          coord_detail::EffectiveThinkingLevel(ctx, config.thinking),
+      .provider = next_provider,
+      .model = next_model,
+      .thinking_level = next_thinking,
       .plan_mode = next_plan_mode,
       .persisted = owned && owned->store && owned->store->is_persisted(),
       .active_cursor = std::string{history.active_cursor()},
@@ -1517,10 +1605,26 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .turn_telemetry = std::move(next_tel),
       .todo_list = std::move(next_todo),
       .proposed_plan = std::move(next_plan),
+      .compaction_count = history.CompactionCount(),
   });
+  if (!weak.Alive()) {
+    return;
+  }
   if (const std::string_view next_cwd = history.cwd();
       next_cwd != previous_cwd) {
     SyncRuntimeWorkspace(next_cwd);
+    if (!next_cwd.empty() && (resource_loader || config.resources)) {
+      auto opts =
+          resource_loader ? resource_loader->options() : *config.resources;
+      opts.cwd = std::string{next_cwd};
+      if (config.resources) {
+        config.resources->cwd = opts.cwd;
+      }
+      session_trust_override.reset();
+      resource_loader =
+          std::make_unique<pike::config::ResourceLoader>(std::move(opts));
+      (void)SubmitReloadResources({});
+    }
   }
 }
 
@@ -2888,6 +2992,99 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
   return Ok();
 }
 
+Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
+    const std::string& target_id, const std::string& previous_leaf,
+    bool stop_background_jobs, std::string summary,
+    std::optional<pike::ai::TokenUsage> usage) {
+  const auto weak = lifetime.Weak();
+  if (stop_background_jobs) {
+    TerminateBackgroundJobsForLeave("switch_branch", true);
+    if (!weak.Alive()) {
+      return Ok();
+    }
+  }
+  if (target_id.empty()) {
+    history.ResetCursor();
+  } else {
+    PIKE_TRY(history.Fork(target_id));
+  }
+  if (!history.entries().empty()) {
+    PIKE_TRY(CommitRecord(BranchHeadRecord{
+        .target_id = target_id.empty() ? std::nullopt
+                                       : std::optional<std::string>{target_id},
+    }));
+    if (!weak.Alive()) {
+      return Ok();
+    }
+  }
+  const SessionContextSettings ctx = history.ContextSettings();
+  const std::string next_provider =
+      !ctx.provider.empty() ? ctx.provider : baseline_provider;
+  const std::string next_model =
+      !ctx.model_id.empty() ? ctx.model_id : baseline_model;
+  const std::string next_thinking =
+      !ctx.thinking_level.empty()
+          ? ctx.thinking_level
+          : std::string{pike::ai::ThinkingLevelName(baseline_thinking)};
+  config.provider = next_provider;
+  config.model = next_model;
+  if (!config.model.empty()) {
+    if (const auto info = models.Catalog().ResolveModel(config.model)) {
+      coord_detail::ApplyModelMetadataToConfig(config, *info);
+    }
+  }
+  config.thinking =
+      pike::ai::ParseThinkingLevel(next_thinking).value_or(baseline_thinking);
+  const bool next_plan_mode = ReplayPlanModeFromLineage(history.ActiveLineage())
+                                  .value_or(baseline_plan_mode);
+  config.plan_mode = next_plan_mode;
+  pipeline.SetPlanMode(next_plan_mode);
+
+  auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
+  ReadModelBase preview{.lineage = next_lineage,
+                        .records = broker.State().records};
+  auto next_todo = ReplayTodoList(preview);
+  auto next_plan = ReplayProposedPlan(preview);
+
+  Publish(BranchSwitched{
+      .active_cursor = std::string{history.active_cursor()},
+      .lineage = std::move(next_lineage),
+      .session_name = history.SessionName(),
+      .provider = next_provider,
+      .model = next_model,
+      .thinking_level = next_thinking,
+      .plan_mode = next_plan_mode,
+      .todo_list = std::move(next_todo),
+      .proposed_plan = std::move(next_plan),
+      .has_planning_state = true,
+      .compaction_count = history.CompactionCount(),
+  });
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  last_assistant_cache_retention.reset();
+  const auto branch_turn =
+      coord_detail::LatestActiveLineageTurnId(broker.State());
+  PublishTurnTelemetryIfChanged(
+      branch_turn ? std::optional<std::string_view>{*branch_turn}
+                  : std::optional<std::string_view>{""});
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  if (!summary.empty()) {
+    const bool from_model = usage.has_value();
+    PIKE_TRY(CommitRecord(BranchSummaryRecord{
+        .summary = std::move(summary),
+        .source_branch_id = std::string{history.session_id()},
+        .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
+        .usage = std::move(usage),
+        .provider = from_model ? config.provider : std::string{},
+        .model = from_model ? config.model : std::string{},
+    }));
+  }
+  return Ok();
+}
+
 Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     const SwitchBranch& value) {
   const auto weak = lifetime.Weak();
@@ -2895,71 +3092,22 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   if (!weak.Alive()) {
     return Ok();
   }
-  if (!value.record_id.empty() && history.Find(value.record_id) == nullptr) {
-    return Fail(ErrorCode::kNotFound,
-                "record '" + value.record_id +
-                    "' is not part of this conversation history");
-  }
+  PIKE_ASSIGN_OR_RETURN(
+      std::string resolved_target_id,
+      coord_detail::ResolveSwitchBranchTarget(history, value));
   active_branch_summary.Cancel();
   const std::string previous_leaf{history.active_cursor()};
 
-  auto complete_switch =
-      [this, weak, target_id = value.record_id, previous_leaf](
-          std::string summary,
-          std::optional<pike::ai::TokenUsage> usage) -> Result<void> {
-    if (target_id.empty()) {
-      history.ResetCursor();
-    } else {
-      PIKE_TRY(history.Fork(target_id));
-    }
-    if (!history.entries().empty()) {
-      PIKE_TRY(CommitRecord(BranchHeadRecord{
-          .target_id = target_id.empty()
-                           ? std::nullopt
-                           : std::optional<std::string>{target_id},
-      }));
-      if (!weak.Alive()) {
-        return Ok();
-      }
-    }
-    Publish(BranchSwitched{
-        .active_cursor = std::string{history.active_cursor()},
-        .lineage = coord_detail::ProjectLineage(history.LineageIds()),
-    });
-    if (!weak.Alive()) {
-      return Ok();
-    }
-    last_assistant_cache_retention.reset();
-    const auto branch_turn =
-        coord_detail::LatestActiveLineageTurnId(broker.State());
-    PublishTurnTelemetryIfChanged(
-        branch_turn ? std::optional<std::string_view>{*branch_turn}
-                    : std::optional<std::string_view>{""});
-    if (!weak.Alive()) {
-      return Ok();
-    }
-    if (!summary.empty()) {
-      const bool from_model = usage.has_value();
-      PIKE_TRY(CommitRecord(BranchSummaryRecord{
-          .summary = std::move(summary),
-          .source_branch_id = std::string{history.session_id()},
-          .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
-          .usage = std::move(usage),
-          .provider = from_model ? config.provider : std::string{},
-          .model = from_model ? config.model : std::string{},
-      }));
-    }
-    return Ok();
-  };
-
   if (!value.generate_summary || !value.summary.empty()) {
-    return complete_switch(value.summary, std::nullopt);
+    return CompleteSwitchBranch(resolved_target_id, previous_leaf,
+                                value.stop_background_jobs, value.summary,
+                                std::nullopt);
   }
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
   BranchSummaryRequest req{
       .model = config.model,
       .old_leaf_id = previous_leaf,
-      .target_id = value.record_id,
+      .target_id = resolved_target_id,
       .custom_instructions = value.summary_instructions,
       .reserve_tokens =
           broker.State().resources.settings.tui.branch_summary.reserve_tokens,
@@ -2970,7 +3118,8 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         return ContextCompaction{config.compaction}.SummarizeBranch(
             history, models.Inference(), std::move(req), std::move(token));
       },
-      [weak, sync_result, complete_switch = std::move(complete_switch)](
+      [weak, sync_result, target_id = std::move(resolved_target_id),
+       previous_leaf, stop_bg = value.stop_background_jobs](
           Result<std::optional<BranchSummaryResult>> outcome) mutable {
         Impl* self = weak.Get();
         if (!self) {
@@ -2984,10 +3133,13 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
           self->MaybeStartNextQueuedPrompt();
           return;
         }
-        auto done_res = *outcome
-                            ? complete_switch(std::move((*outcome)->summary),
-                                              std::move((*outcome)->usage))
-                            : complete_switch({}, std::nullopt);
+        auto done_res =
+            *outcome
+                ? self->CompleteSwitchBranch(target_id, previous_leaf, stop_bg,
+                                             std::move((*outcome)->summary),
+                                             std::move((*outcome)->usage))
+                : self->CompleteSwitchBranch(target_id, previous_leaf, stop_bg,
+                                             {}, std::nullopt);
         self = weak.Get();
         if (self == nullptr) {
           return;
