@@ -997,10 +997,12 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     auto cancel_task = [](EventLoop& lp, ToolPipeline& tp,
                           std::vector<ToolOutcome>& outs_ref, OpId finish_op,
                           CancelToken tok) -> Task<void> {
-      outs_ref = co_await tp.ExecuteBatch(
-          Reqs{Req("cg", "grep", R"({"pattern":"MATCH_TOKEN"})"),
-               Req("cf", "find", R"({"pattern":"*.cpp"})")},
-          {}, std::move(tok));
+      // Keep the request vector in a named local: GCC 14 ICEs
+      // (build_special_member_call) on a braced-init temporary inside an
+      // awaited assignment in this coroutine.
+      const Reqs cancel_reqs{Req("cg", "grep", R"({"pattern":"MATCH_TOKEN"})"),
+                             Req("cf", "find", R"({"pattern":"*.cpp"})")};
+      outs_ref = co_await tp.ExecuteBatch(cancel_reqs, {}, std::move(tok));
       lp.Complete(finish_op);
     };
     auto cancel_op = StartTask(loop, cancel_task(loop, pipe, cancel_outs,

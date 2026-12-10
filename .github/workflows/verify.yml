@@ -100,7 +100,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache lld libcurl4-openssl-dev
+            ninja-build ccache lld libcurl4-openssl-dev ripgrep
 
       - name: Install clang-19
         if: matrix.compiler == 'clang'
@@ -168,7 +168,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache lld libcurl4-openssl-dev
+            ninja-build ccache lld libcurl4-openssl-dev ripgrep
 
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
@@ -220,7 +220,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache clang-19 lld-19 libcurl4-openssl-dev
+            ninja-build ccache clang-19 lld-19 libcurl4-openssl-dev ripgrep
 
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
