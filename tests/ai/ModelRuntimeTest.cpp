@@ -124,7 +124,7 @@ TEST_CASE(
              "GOOGLE_API_KEY"},
             {"openrouter", P::kOpenAiChatCompletions, "openai-completions",
              "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", ""},
-        };
+    };
     REQUIRE(ProviderPresets().size() == 4);
     for (const auto& [name, proto, api, url, e1, e2] : kP) {
       CAPTURE(name);
@@ -163,7 +163,7 @@ TEST_CASE(
              true, false},
             {"http://gw.internal:8080/v1", true, "http://gw.internal:8080/v1",
              false, true},
-        };
+    };
     for (const auto& [raw, allow, norm, lb, ins] : kU) {
       CAPTURE(raw);
       const auto r = ValidateAndNormalizeUrl(raw, allow);
