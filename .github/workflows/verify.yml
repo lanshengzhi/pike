@@ -33,7 +33,7 @@ jobs:
         run: PIKE_CLANG_FORMAT=clang-format-23 python3 scripts/check_format.py
 
   static-analysis:
-    name: Static analysis (Clang 19)
+    name: Static analysis (Clang 23)
     runs-on: ubuntu-24.04
     env:
       CC: clang-23
