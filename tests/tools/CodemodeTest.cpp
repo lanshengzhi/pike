@@ -194,31 +194,32 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     CHECK(bstop_res.GetBool("inAll") == false);
 
     // Planning kModelOnly tools (update_todo, propose_plan) are also blocked
-    // from nested Script Execution and excluded from ALL_TOOLS / describe().
+    // from nested Script Execution and excluded from ALL_TOOLS /
+    // describeTool().
     const auto plan_nest_res = h.CodeJson(R"JS(
       let todoBlocked = false;
       try {
-        await call("update_todo", { items: [{ text: "x", status: "pending" }] });
+        await tools.update_todo({ items: [{ text: "x", status: "pending" }] });
       } catch (e) {
-        todoBlocked = String(e.message).includes("model-only");
+        todoBlocked = /Unknown tool|model-only/i.test(String(e));
       }
       let planBlocked = false;
       try {
-        await call("propose_plan", { plan_markdown: "# Plan" });
+        await tools.propose_plan({ plan_markdown: "# Plan" });
       } catch (e) {
-        planBlocked = String(e.message).includes("model-only");
+        planBlocked = /Unknown tool|model-only/i.test(String(e));
       }
       let todoDescRejected = false;
       try {
-        await describe("update_todo");
+        await describeTool("update_todo");
       } catch (e) {
-        todoDescRejected = String(e.message).includes("model-only");
+        todoDescRejected = /not available in codemode/i.test(String(e));
       }
       let planDescRejected = false;
       try {
-        await describe("propose_plan");
+        await describeTool("propose_plan");
       } catch (e) {
-        planDescRejected = String(e.message).includes("model-only");
+        planDescRejected = /not available in codemode/i.test(String(e));
       }
       return {
         todoBlocked,
