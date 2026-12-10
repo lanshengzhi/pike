@@ -582,9 +582,13 @@ TEST_CASE(
          .approval_handler = [&loop, &prompts](ToolApprovalRequest req,
                                                pike::CancelToken token) {
            prompts.push_back(req);
-           // Delay 450ms — well past the script's 250ms timeout_ms.
+           // Delay well past the script's timeout_ms: the timeout would
+           // fire mid-wait unless the codemode wall-clock timer is paused
+           // while awaiting approval. Both values stay generous so slow
+           // worker spawn (sanitizer legs, loaded runners) cannot exhaust
+           // the timeout before the script reaches the approval request.
            return DelayedDecisionTask(
-               loop, std::chrono::milliseconds{450},
+               loop, std::chrono::milliseconds{1'500},
                ToolApprovalDecision{.kind = ToolApprovalDecisionKind::kAccept},
                std::move(token));
          }}};
@@ -595,7 +599,7 @@ TEST_CASE(
         loop, pipe,
         Reqs{EpReq("cm_timer", "codemode",
                    R"({"code":)" + pike::json::QuoteString(code) +
-                       R"(,"timeout_ms":250})")});
+                       R"(,"timeout_ms":1000})")});
     REQUIRE(out.size() == 1U);
     CHECK(out[0].success);
     CHECK(out[0].content.find("ok") != std::string::npos);
