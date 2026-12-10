@@ -503,16 +503,23 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
       flash_timer_(channel_.Loop()),
       spinner_timer_(channel_.Loop()),
       interrupt_retry_timer_(channel_.Loop()),
-      render_scheduler_(RenderScheduler::Callbacks{
-          .schedule_timer =
-              [this](pike::EventLoop::Milliseconds delay,
-                     pike::EventLoop::TimerCallback cb) {
-                return channel_.Loop().ScheduleTimerAfter(delay, std::move(cb));
-              },
-          .cancel_timer =
-              [this](pike::OpId id) { (void)channel_.Loop().CancelTimer(id); },
-          .on_render = [this]() { RenderFrameNow(); },
-      }) {
+      render_scheduler_(
+          RenderScheduler::Callbacks{
+              .schedule_timer =
+                  [this](pike::EventLoop::Milliseconds delay,
+                         pike::EventLoop::TimerCallback cb) {
+                    return channel_.Loop().ScheduleTimerAfter(delay,
+                                                              std::move(cb));
+                  },
+              .cancel_timer =
+                  [this](pike::OpId id) {
+                    (void)channel_.Loop().CancelTimer(id);
+                  },
+              .on_render = [this]() { RenderFrameNow(); },
+          },
+          options.render_frame_interval_ms
+              ? pike::EventLoop::Milliseconds{*options.render_frame_interval_ms}
+              : RenderScheduler::kDefaultFrameInterval) {
   if (!options.initial_prompt.empty()) {
     editor_.SetText(options.initial_prompt, kEditorEnd);
     ResetHistoryCursor(history_cursor_, history_);

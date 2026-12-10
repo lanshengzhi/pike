@@ -848,10 +848,13 @@ class PosixTerminalPort final : public TerminalPort {
     if (rd && rd->reason == pike::ProcDriver::ExitReason::kExited &&
         rd->exit_code != 0 && b == ClipBackend::kX11 &&
         sel.kind == SelectedMime::Kind::kText && !sel.raw_target.empty()) {
-      rd = co_await AwaitClip(
-          procs,
-          {"xclip", "-selection", "clipboard", "-t", sel.raw_target, "-o"},
-          kClipReadTimeout, kMaxClipReadBytes, tok);
+      // NOTE: keep the argv out of the co_await expression; GCC 14 ICEs
+      // (gimple_add_tmp_var) on a braced-init temporary inside an awaited
+      // assignment in this coroutine.
+      const std::vector<std::string> retry_argv = {
+          "xclip", "-selection", "clipboard", "-t", sel.raw_target, "-o"};
+      rd = co_await AwaitClip(procs, retry_argv, kClipReadTimeout,
+                              kMaxClipReadBytes, tok);
     }
     if (rd && rd->reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
       co_return ClipboardPaste{.kind = ClipboardPaste::Kind::kUnavailable,

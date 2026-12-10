@@ -1815,9 +1815,13 @@ class VirtualTerminal final : public tui::TerminalPort {
 
 struct TuiHarness {
   struct LiveTag {};
-  TempDir workspace{}, config_dir{}, data_dir{}, state_dir{}, sse_dir{};
+  TempDir workspace{}, config_dir{}, data_dir{}, state_dir{}, sse_dir{}, home{};
   std::string trace_path{state_dir.Path() + "/trace.sse"};
   IsolatedProviderEnv provider_env{};
+  // Isolate $HOME: resource discovery unconditionally scans
+  // $HOME/.agents/skills, so a real home leaks machine-local skills into the
+  // startup header and breaks layout- and byte-bound assertions off-dev-box.
+  ScopedEnv env_home{"HOME", home.Path()};
   ScopedEnv env_agent_dir{"PIKE_AGENT_DIR", std::nullopt};
   ScopedEnv env_config{"PIKE_CONFIG_DIR", config_dir.Path()};
   ScopedEnv env_data{"PIKE_DATA_DIR", data_dir.Path()};

@@ -172,7 +172,10 @@ Status AppendToExistingFile(const std::string& file_path,
       pike::WriteAllFd(fd.Get(), data, "session file '" + file_path + "'");
   if (!wrote.has_value()) {
     if (initial_size >= 0) {
-      (void)::ftruncate(fd.Get(), initial_size);
+      // Assign the result: the _FORTIFY_SOURCE wrapper's warn_unused_result
+      // is not silenced by a (void) cast on GCC 14.
+      const int truncate_rc = ::ftruncate(fd.Get(), initial_size);
+      (void)truncate_rc;
     }
     return wrote;
   }

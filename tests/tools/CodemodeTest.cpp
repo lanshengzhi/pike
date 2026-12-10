@@ -459,7 +459,10 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
 
     struct ErrCase {
       const char *lbl, *code, *loc;
-      std::initializer_list<std::string_view> has;
+      // Own the needles: an initializer_list member would dangle once the
+      // ErrCase temporaries die at the end of the vector's init expression
+      // (gcc-14 reused the stack and ASan flagged stack-use-after-scope).
+      std::vector<std::string_view> has;
     };
     for (const auto& tc : std::vector<ErrCase>{
              {"syntax",
@@ -489,7 +492,10 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
       CHECK(r.error.code == ErrorCode::kToolExecutionFailed);
       CHECK(r.error_presentation == TEP::kToolRenderedBody);
       CheckCleanFrames(r.content, tc.loc);
-      CheckContainsAll(r.content, tc.has);
+      for (const std::string_view n : tc.has) {
+        CAPTURE(n);
+        CHECK(r.content.find(n) != std::string_view::npos);
+      }
     }
 
     CheckStop(h.Code("await new Promise(() => {});"),

@@ -107,7 +107,13 @@ target_compile_options(pike_compile_options INTERFACE
   $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>
   $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>
   -Wall -Wextra -Wconversion -Wsign-conversion -Wshadow
-  -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wformat=2 -Werror)
+  -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wformat=2 -Werror
+  # GCC <= 14 ships a broken -Wdangling-reference (false-positives on
+  # functions returning references into arguments, e.g. JsonPath) and a
+  # broken -Wdangling-pointer (false-positives on spans bound to temporaries
+  # inside suspended coroutine frames). Both are reworked in GCC 15.
+  $<$<CXX_COMPILER_ID:GNU>:-Wno-dangling-reference>
+  $<$<CXX_COMPILER_ID:GNU>:-Wno-dangling-pointer>)
 target_compile_definitions(pike_compile_options INTERFACE
   PIKE_VERSION_STRING="${PROJECT_VERSION}"
   $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
