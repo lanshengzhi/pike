@@ -102,7 +102,7 @@ if [[ "${run_lint}" == "1" ]]; then
   fi
   progress_log "architecture rules"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
-  if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-19 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
+  if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-23 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
     progress_log "clang-format"
     if [[ -n "${CI:-}" ]]; then
       run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
@@ -166,7 +166,7 @@ if [[ "${run_lint}" == "1" ]]; then
   fi
   if [[ "${PIKE_SKIP_TIDY_CHECK:-0}" != "1" ]] && (has_changed_paths "src" || has_changed_paths "include"); then
     has_tidy_bin=0
-    if [[ -n "${PIKE_CLANG_TIDY:-}" ]] || command -v clang-tidy-19 >/dev/null 2>&1 || command -v clang-tidy >/dev/null 2>&1; then
+    if [[ -n "${PIKE_CLANG_TIDY:-}" ]] || command -v clang-tidy-23 >/dev/null 2>&1 || command -v clang-tidy >/dev/null 2>&1; then
       has_tidy_bin=1
     fi
     tidy_build_dir=""

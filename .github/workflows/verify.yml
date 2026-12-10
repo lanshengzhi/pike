@@ -21,34 +21,34 @@ jobs:
         run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
       - name: Script self-tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
-      - name: Install clang-format-19
+      - name: Install clang-format-23
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-23.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-format-19
-      - name: Formatting (clang-format-19)
-        run: PIKE_CLANG_FORMAT=clang-format-19 python3 scripts/check_format.py
+          sudo apt-get install -y --no-install-recommends clang-format-23
+      - name: Formatting (clang-format-23)
+        run: PIKE_CLANG_FORMAT=clang-format-23 python3 scripts/check_format.py
 
   static-analysis:
-    name: Static analysis (Clang 19)
+    name: Static analysis (Clang 23)
     runs-on: ubuntu-24.04
     env:
-      CC: clang-19
-      CXX: clang++-19
+      CC: clang-23
+      CXX: clang++-23
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain and clang-tidy-19
+      - name: Install toolchain and clang-tidy-23
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache lld libcurl4-openssl-dev clang-19 clang-tidy-19
+            ninja-build ccache lld libcurl4-openssl-dev clang-23 clang-tidy-23
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
         with:
@@ -60,7 +60,7 @@ jobs:
       - name: Check public header self-containment (Clang)
         run: python3 scripts/check_headers.py -p build/clang
       - name: Run clang-tidy
-        run: PIKE_CLANG_TIDY=clang-tidy-19 python3 scripts/check_tidy.py -p build/clang
+        run: PIKE_CLANG_TIDY=clang-tidy-23 python3 scripts/check_tidy.py -p build/clang
 
   verify:
     name: ${{ matrix.compiler }} · ${{ matrix.build_type }} · ${{ matrix.cache }} cache
@@ -85,9 +85,9 @@ jobs:
             build_type: Release
     env:
       # libstdc++ guards <expected> behind __cpp_concepts >= 202002L, which
-      # clang only reports from version 19 onward — pin clang-19.
-      CC: ${{ matrix.compiler == 'clang' && 'clang-19' || 'gcc' }}
-      CXX: ${{ matrix.compiler == 'clang' && 'clang++-19' || 'g++' }}
+      # clang only reports from version 19 onward — pin clang-23.
+      CC: ${{ matrix.compiler == 'clang' && 'clang-23' || 'gcc' }}
+      CXX: ${{ matrix.compiler == 'clang' && 'clang++-23' || 'g++' }}
       PIKE_BUILD_TYPE: ${{ matrix.build_type }}
       # Static lint/format/tidy checks run once in the dedicated jobs above.
       PIKE_SKIP_LINT: "1"
@@ -102,15 +102,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache lld libcurl4-openssl-dev ripgrep
 
-      - name: Install clang-19
+      - name: Install clang-23
         if: matrix.compiler == 'clang'
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-23.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-19
+          sudo apt-get install -y --no-install-recommends clang-23
 
       - name: Isolate shared dependency cache (cold start)
         if: matrix.cache == 'cold'
@@ -204,8 +204,8 @@ jobs:
     name: clang · Release (ThinLTO + -Oz)
     runs-on: ubuntu-24.04
     env:
-      CC: clang-19
-      CXX: clang++-19
+      CC: clang-23
+      CXX: clang++-23
       PIKE_BUILD_DIR: build/release
       PIKE_BUILD_TYPE: Release
       PIKE_SKIP_LINT: "1"
@@ -216,11 +216,11 @@ jobs:
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache clang-19 lld-19 libcurl4-openssl-dev ripgrep
+            ninja-build ccache clang-23 lld-23 libcurl4-openssl-dev ripgrep
 
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
