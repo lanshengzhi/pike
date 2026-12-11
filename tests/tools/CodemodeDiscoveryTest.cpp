@@ -143,8 +143,7 @@ TEST_CASE(
     "Codemode discovery: describeTool, describeNamespace, schema bounds") {
   SUBCASE(
       "TypeScript declarations, $defs, recursion/oversize, aliases, unions") {
-    ToolHarness h{{.bash = {.background_tasks_enabled = true},
-                   .selection = {.exclude_tools = {"edit", "mcp__x__excl"}}}};
+    ToolHarness h{{.selection = {.exclude_tools = {"edit", "mcp__x__excl"}}}};
     h.Register(MakeStaticDynamicTool(
         "acme.query-rows", R"({"total":0,"rows":[]})", ToolExposure::kDeferred,
         true,

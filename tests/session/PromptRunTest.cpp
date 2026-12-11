@@ -746,11 +746,10 @@ TEST_CASE("PromptRun: host-neutral ResumeRun lifecycle") {
     REQUIRE(run.coordinator.Submit(ResumeRun{}).has_value());
     REQUIRE(PumpUntil(
         loop,
-        [&] { return finished.size() >= 2U && run.coordinator.quiescent(); },
+        [&] { return finished.size() >= 2U && run.coordinator.turn_settled(); },
         3s));
     REQUIRE(admitted.size() == 2U);
     CHECK(admitted[1].prompt.empty());
-    CHECK_FALSE(admitted[1].synthetic);
     const std::string t2 = admitted[1].turn_id;
     REQUIRE_FALSE(t2.empty());
     CHECK(t2 != t1);
@@ -796,7 +795,7 @@ TEST_CASE("PromptRun: host-neutral ResumeRun lifecycle") {
     REQUIRE(run.coordinator.Submit(ResumeRun{}).has_value());
     REQUIRE(PumpUntil(
         loop,
-        [&] { return finished.size() >= 4U && run.coordinator.quiescent(); },
+        [&] { return finished.size() >= 4U && run.coordinator.turn_settled(); },
         3s));
     REQUIRE(admitted.size() == 4U);
     const std::string t4 = admitted[3].turn_id;
@@ -842,7 +841,7 @@ TEST_CASE("PromptRun: host-neutral ResumeRun lifecycle") {
     REQUIRE(manual.Streams().size() == 1U);
     CheckErr(c->Submit(ResumeRun{}), ErrorCode::kInvalidArgument);
     manual.CompleteStream(manual.Streams()[0].op, "world");
-    REQUIRE(c->quiescent());
+    REQUIRE(c->turn_settled());
 
     // Switching to root leaves active branch without resumable context.
     REQUIRE(c->Submit(SwitchBranch{.record_id = ""}).has_value());

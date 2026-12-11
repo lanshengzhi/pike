@@ -27,7 +27,7 @@ namespace pike::tools::detail {
     std::string_view workspace_root, std::span<const std::string> extra_roots);
 
 // Returns true for built-ins that auto-allow across all execution policies
-// (`tool_search`, `bash_stop`, and outer `codemode` whose nested calls are
+// (`tool_search`, `ask_user`, and outer `codemode` whose nested calls are
 // gated individually).
 [[nodiscard]] bool IsUniversallyAutoAllowedTool(std::string_view name) noexcept;
 

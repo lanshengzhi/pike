@@ -1396,19 +1396,6 @@ TEST_CASE(
       CHECK(ParseJson(close_fork[0]).GetBool("success") == true);
     }
 
-    // 3c. Cross-mode tool-exposure drift: keyed session created via -p
-    // (background_tasks=false) must reject reuse via --mode host
-    // (background_tasks=true).
-    {
-      const auto host_cross = RunPikeOnLoop(
-          loop,
-          {"--mode", "host", "--daemon-key", "cli-k1", "--daemon-socket",
-           daemon.sock, "--no-mcp", "--no-tools"},
-          cli.Env(), cli.Root());
-      CHECK(host_cross.exit_code != 0);
-      CheckHas(host_cross.stderr_text, "background");
-    }
-
     // 4. Single-client exclusion + SIGINT on keyed session keeps it warm.
     {
       slow_started = false;

@@ -13,4 +13,4 @@ Headless invocations (`-p`, `--mode json`, `--mode rpc`) default to **Daemon Rou
 
 - Operators opt into warm routing via `--daemon[=auto|on|off]` or `PIKE_DAEMON`; explicit `--daemon-key` requires a live daemon rather than silently dropping the key and falling back locally.
 - Setting `PIKE_DAEMON` in a shell environment is ignored by non-routed modes (interactive TUI, `--mode agents`, subcommands), while explicit `--daemon=on` or `--daemon-key` with those modes fails fast as a CLI error.
-- Eviction applies only to keyed **Resident Sessions** that are both **Quiescent** (no active **Prompt Run**, queued messages, or running **Background Jobs**) and detached from any client.
+- Eviction applies only to keyed **Resident Sessions** that are **Settled** (no active **Prompt Run** or queued messages) and detached from any client.

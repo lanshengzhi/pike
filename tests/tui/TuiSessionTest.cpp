@@ -61,7 +61,7 @@ TEST_CASE("TuiSession: startup, input/clipboard, tools, overlays, suspend") {
       he.Type("\x1b[200~ world\x1b[201~");
       CHECK(he.vt.Contains("hello world"));
       he.Type("\r");
-      he.WaitQuiescent("first answer");
+      he.WaitSettled("first answer");
       CHECK(he.vt.Contains("hello world"));
       CHECK(he.vt.NotifyCount() >= 1);
       REQUIRE(!he.vt.KeepAwakeHistory().empty());
@@ -103,7 +103,7 @@ TEST_CASE("TuiSession: startup, input/clipboard, tools, overlays, suspend") {
     }
   }
 
-  SUBCASE("sanitized bash output, background /jobs, overlays, OAuth, suspend") {
+  SUBCASE("sanitized bash output, overlays, OAuth, suspend") {
     {
       TuiHarness h1{
           {BashTurn(
@@ -113,26 +113,6 @@ TEST_CASE("TuiSession: startup, input/clipboard, tools, overlays, suspend") {
       h1.SubmitAndWait("run tool", "tool finished");
       CHECK(h1.vt.Contains("safe-line"));
       for (const auto& o : h1.vt.OscPayloads()) CheckLacks(o, "ZXZpbA==");
-    }
-    {
-      TuiHarness h2{
-          {BashTurn("c_bg", R"({"command":"sleep 30","background":true})"),
-           ChatTurn("background started")}};
-      h2.SubmitLine("launch bg");
-      REQUIRE(h2.WaitUntil([&] {
-        return h2.channel->Snapshot().turn_settled() &&
-               h2.channel->Snapshot().has_active_background_jobs() &&
-               h2.vt.Contains("bg: 1 running");
-      }));
-      h2.Type("typing while bg runs");
-      CHECK(h2.vt.Contains("typing while bg runs"));
-      h2.Type("\x15");
-      h2.SubmitLine("/jobs stop all");
-      REQUIRE(h2.WaitUntil([&] {
-        return !h2.channel->Snapshot().has_active_background_jobs() &&
-               !h2.vt.Contains("bg: 1 running");
-      }));
-      CHECK(h2.channel->Snapshot().quiescent());
     }
     {
       TuiHarness ho{{ChatTurn("overlay test reply")}};
@@ -355,7 +335,7 @@ TEST_CASE("TuiSession: scrolling, selection, CJK snapping, UTF-8 search") {
 }
 
 TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
-  SUBCASE("bash error cards live & reload + built-in tool cards + bash_stop") {
+  SUBCASE("bash error cards live & reload + built-in tool cards") {
     {
       TuiHarness hb{
           {ToolCallTurn(
@@ -390,9 +370,8 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
     }
     {
       TuiOptions opts;
-      opts.runtime.tools.tools = {"read", "write",     "edit",
-                                  "bash", "bash_stop", "grep",
-                                  "find", "ls",        "tool_search"};
+      opts.runtime.tools.tools = {"read", "write", "edit", "bash",
+                                  "grep", "find",  "ls",   "tool_search"};
       TuiHarness ht{
           {ToolCallTurn(
                {{.id = "w1",
@@ -446,23 +425,6 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
                   "[find: *.txt in .]", "[ls: .]",
                   "[tool_search: github issues]", "[mcp__demo__ping:"});
       ht.Type("\x1b");
-    }
-    {
-      TuiHarness hs{
-          {BashTurn("bg_start", R"({"command":"sleep 30","background":true})"),
-           ToolCallTurn({{.id = "bg_stop",
-                          .name = "bash_stop",
-                          .arguments = R"({"id":"bg_1"})"}}),
-           ChatTurn("stopped job")},
-          {},
-          120,
-          40};
-      hs.SubmitAndWait("start and stop bg", "stopped job");
-      CHECK(hs.vt.Contains("bash_stop bg_1"));
-      CHECK_FALSE(hs.vt.Contains("id=\"bg_1\""));
-      hs.SubmitLine("/tree");
-      CHECK(hs.vt.Contains("[bash_stop: bg_1]"));
-      hs.Type("\x1b");
     }
   }
 
@@ -538,7 +500,7 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
       hl.Type("\x0f");
       CHECK_FALSE(hl.vt.Contains("// live-script-line-5-expanded-only"));
       hl.Type("\x1b[27u");
-      hl.WaitQuiescent("codemode [aborted]", 10s);
+      hl.WaitSettled("codemode [aborted]", 10s);
       CHECK(hl.channel->Snapshot().last_outcome ==
             session::RunOutcome::kAborted);
       CHECK(hl.channel->Snapshot().active_tools.empty());
@@ -804,7 +766,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
     h.Type("second");
     h.vt.ClearRawOutput();
     h.Type("\r");
-    h.WaitQuiescent("SCROLL_TAIL");
+    h.WaitSettled("SCROLL_TAIL");
 
     // Bound, not exact: one spinner teardown plus a worst-case full repaint
     // of the 24-row frame is ~2.7 KiB; the assertion exists to catch
@@ -818,7 +780,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
     h.Type("suffix-prefix");
     h.vt.ClearRawOutput();
     h.Type("x");
-    h.WaitQuiescent("suffix-prefixx");
+    h.WaitSettled("suffix-prefixx");
     CHECK(h.vt.RawOutput().size() < 50U);
     CHECK(h.vt.Contains("suffix-prefixx"));
   }
@@ -880,7 +842,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
     // streaming row (leaving the right-hand scrollbar intact).
     CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[K") == 0);
     CHECK(CountSubstr(h.vt.RawOutput(), "\x1b[2K") == 0);
-    h.WaitQuiescent("alpha beta gamma delta epsilon");
+    h.WaitSettled("alpha beta gamma delta epsilon");
     const auto pos = h.vt.FindCell("alpha beta gamma delta epsilon");
     REQUIRE(pos.has_value());
     const std::string row = h.vt.Row(pos->first);
@@ -909,7 +871,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
       h1.Type("burst stream");
       h1.vt.ClearRawOutput();
       h1.Type("\r");
-      h1.WaitQuiescent("tok39");
+      h1.WaitSettled("tok39");
       CHECK(CountSubstr(h1.vt.RawOutput(), "\x1b[?2026h") <= 8);
       Has(h1.vt, {"tok0", "tok39"});
     }
@@ -948,7 +910,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
       h2.Type("Z");
       CHECK(CountSubstr(h2.vt.RawOutput(), "\x1b[?2026h") == 1);
       Has(h2.vt, {"Z", "seg29"});
-      h2.WaitQuiescent();
+      h2.WaitSettled();
       CHECK(h2.vt.Contains("FINAL_MARKER"));
     }
     {
@@ -967,7 +929,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
       hr.Type("stream regular");
       hr.vt.ClearRawOutput();
       hr.Type("\r");
-      hr.WaitQuiescent("tail_sentinel");
+      hr.WaitSettled("tail_sentinel");
       CHECK(CountSubstr(hr.vt.RawOutput(), "\x1b[2J") == 0);
       CHECK(CountSubstr(hr.vt.RawOutput(), "\x1b[3J") == 0);
       CHECK(hr.vt.Contains("tail_sentinel"));
@@ -1035,7 +997,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
       hu.Type(
           "A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x9A\x80"
           "B\x1b[D\x1b[D\x7f!\r");
-      hu.WaitQuiescent("-end");
+      hu.WaitSettled("-end");
       Has(hu.vt, {"A\xC3\xA9!\xF0\x9F\x9A\x80"
                   "B",
                   "日本語"});
@@ -1069,7 +1031,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
       hk.Type("\x0b");
       CHECK_FALSE(hk.vt.Contains("gamma"));
       hk.Type("\x1b[13;2uline2\nline3\r");
-      hk.WaitQuiescent("edit-ok");
+      hk.WaitSettled("edit-ok");
       Has(hk.vt, {"line2", "line3"});
       hk.Type("\x04");
       CHECK(hk.session->ExitRequested());
@@ -1086,7 +1048,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
       hp.Type("\x1f");
       CHECK(hp.vt.Contains("[paste #1 +13 lines]"));
       hp.Type("\r");
-      hp.WaitQuiescent("paste-ack");
+      hp.WaitSettled("paste-ack");
       CHECK(hp.vt.Contains("PASTE_LINE_12"));
     }
     {
@@ -1556,7 +1518,7 @@ TEST_CASE(
 
     // Move Down to Postgres and confirm with Enter.
     h.Type("\x1b[B\r");
-    h.WaitQuiescent("using postgres");
+    h.WaitSettled("using postgres");
     CHECK(h.channel->Snapshot().pending_interactions.empty());
     CHECK_FALSE(h.vt.Contains("Which database engine?"));
     CHECK(last_osc7501(h.vt).find("state=blocked") == std::string::npos);
@@ -1607,7 +1569,7 @@ TEST_CASE(
 
     // Move Down to Sanitize, toggle Space (now 2 selected), and press Enter.
     h.Type("\x1b[B \r");
-    h.WaitQuiescent("checks configured");
+    h.WaitSettled("checks configured");
     CHECK(h.channel->Snapshot().pending_interactions.empty());
     CHECK(last_osc7501(h.vt).find("state=blocked") == std::string::npos);
 
@@ -1648,7 +1610,7 @@ TEST_CASE(
 
     // Down to Custom answer row, type "eu-west", press Enter.
     h.Type("\x1b[Beu-west\r");
-    h.WaitQuiescent("deployed to eu-west");
+    h.WaitSettled("deployed to eu-west");
 
     bool found_custom = false;
     for (const auto* rec :
@@ -1689,7 +1651,7 @@ TEST_CASE(
     // Press Escape to cancel -> Aborted, modal closed, OSC 7501 cleared.
     h.Type("\x1b");
     REQUIRE(h.WaitUntil([&] {
-      return h.channel->Snapshot().quiescent() &&
+      return h.channel->Snapshot().turn_settled() &&
              h.channel->Snapshot().pending_interactions.empty() &&
              !h.vt.Contains("Proceed with release?");
     }));

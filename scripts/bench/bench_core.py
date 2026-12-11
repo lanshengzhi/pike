@@ -1185,10 +1185,10 @@ def run_x2_single(profile: str, trial: int) -> dict[str, Any]:
         proc.stdin.flush()
 
         abort_ack_ms: float | None = None
-        bash_stop_ms: float | None = None
+        bash_abort_ms: float | None = None
         bash_cancelled: bool | None = None
         deadline = time.perf_counter() + 10.0
-        while time.perf_counter() < deadline and (abort_ack_ms is None or bash_stop_ms is None):
+        while time.perf_counter() < deadline and (abort_ack_ms is None or bash_abort_ms is None):
             r, _, _ = select.select([proc.stdout], [], [], 0.02)
             if r:
                 chunk = os.read(proc.stdout.fileno(), 65536)
@@ -1205,7 +1205,7 @@ def run_x2_single(profile: str, trial: int) -> dict[str, Any]:
                     if evt.get("type") == "response" and evt.get("id") == "a1":
                         abort_ack_ms = now_ms
                     elif evt.get("type") == "response" and evt.get("id") == "b1":
-                        bash_stop_ms = now_ms
+                        bash_abort_ms = now_ms
                         data = evt.get("data") or {}
                         bash_cancelled = bool(data.get("cancelled"))
 
@@ -1242,7 +1242,7 @@ def run_x2_single(profile: str, trial: int) -> dict[str, Any]:
         "ready_line": ready_delta.strip(),
         "descendants_before_abort": before_procs,
         "abort_ack_ms": round(abort_ack_ms, 2) if abort_ack_ms is not None else None,
-        "bash_stop_ms": round(bash_stop_ms, 2) if bash_stop_ms is not None else None,
+        "bash_abort_ms": round(bash_abort_ms, 2) if bash_abort_ms is not None else None,
         "bash_cancelled": bash_cancelled,
         "leftovers_immediate": leftovers_immediate,
         "leftovers_after_300ms": leftovers_after_300ms,
@@ -1260,18 +1260,18 @@ def run_x2() -> dict[str, Any]:
             trials.append(tr)
             print(
                 f"  -> X2 [{profile}] #{t}: before={len(tr['descendants_before_abort'])} "
-                f"abort_ack={tr['abort_ack_ms']}ms bash_stop={tr['bash_stop_ms']}ms "
+                f"abort_ack={tr['abort_ack_ms']}ms bash_abort={tr['bash_abort_ms']}ms "
                 f"cancelled={tr['bash_cancelled']} "
                 f"left_imm={len(tr['leftovers_immediate'])} left_300ms={len(tr['leftovers_after_300ms'])} "
                 f"left_exit={len(tr['leftovers_after_exit'])}",
                 flush=True,
             )
-        stops = [x["bash_stop_ms"] for x in trials if x["bash_stop_ms"] is not None]
+        aborts = [x["bash_abort_ms"] for x in trials if x["bash_abort_ms"] is not None]
         acks = [x["abort_ack_ms"] for x in trials if x["abort_ack_ms"] is not None]
         res[profile] = {
             "trials": trials,
             "abort_ack_ms_median": round(statistics.median(acks), 2) if acks else None,
-            "bash_stop_ms_median": round(statistics.median(stops), 2) if stops else None,
+            "bash_abort_ms_median": round(statistics.median(aborts), 2) if aborts else None,
             "all_cancelled": all(x["bash_cancelled"] is True for x in trials),
             "total_leftovers_after_300ms": sum(len(x["leftovers_after_300ms"]) for x in trials),
             "total_leftovers_after_exit": sum(len(x["leftovers_after_exit"]) for x in trials),

@@ -1291,20 +1291,17 @@ TEST_CASE(
 
 TEST_CASE(
     "Host Protocol E2E: branch_rollback by turn_id, null pre-genesis, "
-    "stop_background_jobs, and restart durability") {
+    "and restart durability") {
   EventLoop loop;
   IsolatedCliEnv cli;
   const std::string sdir = cli.Root() + "/sessions";
-  const std::string sentinel = cli.Root() + "/stale_bg_mutation.txt";
   const std::string sse_dir = cli.Root() + "/sse";
   CreateDirectories(sse_dir);
   WriteFile(sse_dir + "/turn-0.sse", MakeMockSimpleText("turn 1 reply"));
   WriteFile(sse_dir + "/turn-1.sse",
-            MakeMockToolCallTurnSse(
-                "tc_bg", "bash",
-                R"({"command":"sleep 10; echo stale > ')" + sentinel + R"('",)",
-                R"("background":true})"));
-  WriteFile(sse_dir + "/turn-2.sse", MakeMockSimpleText("turn 2 launched bg"));
+            MakeMockToolCallTurnSse("tc_b2", "bash",
+                                    R"({"command":"printf 'turn-2-ok'"})", ""));
+  WriteFile(sse_dir + "/turn-2.sse", MakeMockSimpleText("turn 2 done"));
 
   HostTestClient client{loop};
   REQUIRE(
@@ -1347,8 +1344,8 @@ TEST_CASE(
   REQUIRE_FALSE(turn1_cursor.empty());
   REQUIRE_FALSE(locator.empty());
 
-  // Launch a background job on Turn 2, then mutate branch-scoped state
-  // (session_name, plan_mode) on the future branch.
+  // Run Turn 2, then mutate branch-scoped state (session_name, plan_mode)
+  // on the future branch.
   client.SendRequest("p2", "submit_prompt",
                      [](json::Writer& w) { w.Field("prompt", "turn 2"); });
   REQUIRE(ParseJson(client.WaitResponse("p2")).GetBool("success") == true);
@@ -1362,16 +1359,9 @@ TEST_CASE(
                      [](json::Writer& w) { w.Field("plan_mode", true); });
   REQUIRE(ParseJson(client.WaitResponse("pm")).GetBool("success") == true);
 
-  client.SendRequest("snap_pre_rb", "get_snapshot");
-  const auto snap_pre_rb = JsonPath(
-      ParseJson(client.WaitResponse("snap_pre_rb")), "data", "snapshot");
-  CHECK(RequireArray(snap_pre_rb, "active_background_jobs").size() == 1U);
-
-  // Roll back to turn1_id with stop_background_jobs: true.
-  client.SendRequest("rb1", "switch_branch", [&](json::Writer& w) {
-    w.Field("turn_id", turn1_id);
-    w.Field("stop_background_jobs", true);
-  });
+  // Roll back to turn1_id.
+  client.SendRequest("rb1", "switch_branch",
+                     [&](json::Writer& w) { w.Field("turn_id", turn1_id); });
   std::vector<std::string> rb1_frames;
   const auto rb1_resp = ParseJson(client.WaitResponse("rb1", &rb1_frames));
   REQUIRE(rb1_resp.GetBool("success") == true);
@@ -1402,7 +1392,6 @@ TEST_CASE(
   CHECK(snap2.GetString("active_cursor") == turn1_cursor);
   CHECK(snap2.GetBool("plan_mode") == false);
   CHECK(snap2.GetString("session_name") == "");
-  CHECK(RequireArray(snap2, "active_background_jobs").empty());
 
   // Roll back to explicit null (thread_start before Session Genesis).
   client.SendRequest("rb0", "switch_branch",
@@ -1446,7 +1435,6 @@ TEST_CASE(
   const auto snap_fresh = JsonPath(
       ParseJson(client2.WaitResponse("snap_fresh")), "data", "snapshot");
   CHECK(snap_fresh.GetBool("has_committed_genesis") == true);
-  CHECK_FALSE(std::filesystem::exists(sentinel));
   client2.Close();
 }
 

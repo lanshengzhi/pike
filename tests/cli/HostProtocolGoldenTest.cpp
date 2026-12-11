@@ -1236,17 +1236,15 @@ TEST_CASE(
 
   WriteFile(sse_dir1 + "/turn-0.sse",
             MakeGoldenMockTextSse("Turn 1 committed."));
-  WriteFile(
-      sse_dir1 + "/turn-1.sse",
-      MakeGoldenMockToolCallSse("c_bg_rb", "bash",
-                                R"({"command":"sleep 10","background":true})"));
+  WriteFile(sse_dir1 + "/turn-1.sse",
+            MakeGoldenMockToolCallSse(
+                "c_b2_rb", "bash", R"({"command":"printf 'future-branch'"})"));
   WriteFile(sse_dir1 + "/turn-2.sse",
-            MakeGoldenMockTextSse("Turn 2 started background job."));
+            MakeGoldenMockTextSse("Turn 2 ran on future branch."));
   WriteFile(sse_dir2 + "/turn-0.sse",
             MakeGoldenMockTextSse("Fresh genesis after null rollback."));
 
   std::string locator;
-  std::string spill_path;
   std::vector<RecordedHostFrame> combined;
 
   {
@@ -1286,7 +1284,7 @@ TEST_CASE(
     locator = std::string{snap1.GetString("session_locator").value_or("")};
     REQUIRE_FALSE(locator.empty());
 
-    // Turn 2 launches a background job and mutates branch-scoped state.
+    // Turn 2 runs a tool and mutates branch-scoped state.
     client.SendRequest("p-2", "submit_prompt",
                        [](json::Writer& w) { w.Field("prompt", "turn 2"); });
     REQUIRE(ParseJson(client.WaitResponse("p-2")).GetBool("success") == true);
@@ -1305,17 +1303,11 @@ TEST_CASE(
     client.SendRequest("snap-pre", "get_snapshot", [](json::Writer& w) {
       w.Field("history_projection", "metadata_only");
     });
-    const auto snap_pre = JsonPath(ParseJson(client.WaitResponse("snap-pre")),
-                                   "data", "snapshot");
-    const auto bg_jobs = RequireArray(snap_pre, "active_background_jobs");
-    REQUIRE(bg_jobs.size() == 1U);
-    spill_path = std::string{bg_jobs[0].GetString("spill_path").value_or("")};
+    (void)ParseJson(client.WaitResponse("snap-pre"));
 
-    // In-place rollback to turn_1 with stop_background_jobs: true.
-    client.SendRequest("rb-turn", "switch_branch", [&](json::Writer& w) {
-      w.Field("turn_id", turn1_id);
-      w.Field("stop_background_jobs", true);
-    });
+    // In-place rollback to turn_1.
+    client.SendRequest("rb-turn", "switch_branch",
+                       [&](json::Writer& w) { w.Field("turn_id", turn1_id); });
     REQUIRE(ParseJson(client.WaitResponse("rb-turn")).GetBool("success") ==
             true);
 
@@ -1370,7 +1362,6 @@ TEST_CASE(
       .path_replacements =
           {
               {locator, "<WORKSPACE>/sessions/session_1.jsonl"},
-              {spill_path, "<SPILL_PATH>"},
               {cli.Root(), "<WORKSPACE>"},
           },
   };

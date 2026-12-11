@@ -486,7 +486,6 @@ ReadModelBase BuildInitialReadModel(
   if (config.mcp_runtime != nullptr) {
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
-  base.active_background_jobs = pipeline.ActiveBackgroundJobs();
   base.execution_policy = config.execution_policy;
   const bool effective_plan_mode =
       ReplayPlanModeFromLineage(history.ActiveLineage())
@@ -570,49 +569,6 @@ std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
   return output;
 }
 
-std::string FormatBackgroundJobCompletedMessage(
-    const pike::tools::BackgroundJobCompleted& completed) {
-  const auto& s = completed.summary;
-  const auto sig_name = s.signal_name
-                            ? std::optional<std::string_view>{*s.signal_name}
-                            : std::nullopt;
-  std::string out = "Background job " + s.job_id + " finished (" +
-                    pike::tools::bash_kernel::DescribeBashStopStatus(
-                        s.execution_stop, s.exit_code, s.signal, sig_name) +
-                    "; wall_time_ms=" + std::to_string(s.wall_time_ms) + ").\n";
-  if (!s.display_command.empty()) {
-    out += "Command: " + s.display_command + "\n";
-  }
-  if (s.spill_path && !s.spill_path->empty()) {
-    out += "Output log: " + *s.spill_path + "\n";
-  }
-  if (!completed.rendered_output.empty()) {
-    out += "\n" + completed.rendered_output;
-  }
-  return out;
-}
-
-std::string FormatBackgroundJobCleanupNote(
-    std::span<const pike::tools::BackgroundJobSnapshot> terminated,
-    std::string_view reason) {
-  std::string out = "Terminated " + std::to_string(terminated.size()) +
-                    (terminated.size() == 1U ? " running background job ("
-                                             : " running background jobs (") +
-                    std::string{reason} +
-                    "); these jobs are no longer running:\n";
-  for (const auto& job : terminated) {
-    out += "- " + job.job_id;
-    if (!job.display_command.empty()) {
-      out += ": " + job.display_command;
-    }
-    if (job.spill_path && !job.spill_path->empty()) {
-      out += " (log: " + *job.spill_path + ")";
-    }
-    out += "\n";
-  }
-  return out;
-}
-
 bool IsProviderReadyForModel(
     const pike::ai::ModelRuntime::ConstCatalogView& catalog,
     std::string_view provider, bool is_mock) {
@@ -670,7 +626,6 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                       std::is_same_v<T, ClearQueuedPrompts>) {
           return CommandAdmission::kAlways;
         } else if constexpr (std::is_same_v<T, SubmitPrompt> ||
-                             std::is_same_v<T, StopBackgroundJob> ||
                              std::is_same_v<T, SetThinkingLevel> ||
                              std::is_same_v<T, SetCachePolicy> ||
                              std::is_same_v<T, SetExecutionPolicy> ||
@@ -1060,19 +1015,6 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
                                             .progress_json = u.progress_json});
         }
       });
-  pipeline.SetBackgroundJobStartedObserver(
-      [weak](const pike::tools::BackgroundJobSnapshot& snap) {
-        if (Impl* self = weak.Get();
-            self && self->broker.State().status != SessionStatus::kClosed) {
-          self->Publish(BackgroundJobStarted{.job = snap});
-        }
-      });
-  pipeline.SetBackgroundJobCompletedObserver(
-      [weak](const pike::tools::BackgroundJobCompleted& completed) {
-        if (Impl* self = weak.Get()) {
-          self->HandleBackgroundJobCompleted(completed);
-        }
-      });
   pipeline.SetExecutionPolicy(config.execution_policy);
   if (config.allow_interactions) {
     auto request_approval = [](pike::WeakHandle<Impl> owner,
@@ -1128,50 +1070,6 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
   }
 }
 
-void SessionCoordinator::Impl::EnqueueSyntheticFollowUp(
-    std::string kind, std::string text, std::string details_json) {
-  auto queued = broker.State().queued_prompts;
-  queued.push_back({.id = next_queued_prompt_id++,
-                    .delivery = PromptDelivery::kFollowUp,
-                    .text = text,
-                    .raw_text = std::move(text),
-                    .synthetic = true,
-                    .synthetic_kind = std::move(kind),
-                    .details_json = std::move(details_json)});
-  PublishQueue(std::move(queued));
-}
-
-void SessionCoordinator::Impl::HandleBackgroundJobCompleted(
-    const pike::tools::BackgroundJobCompleted& completed) {
-  const auto weak = lifetime.Weak();
-  const auto& summary = completed.summary;
-  Publish(BackgroundJobFinished{.job = summary});
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed ||
-      summary.stopped_by_request) {
-    return;
-  }
-  std::string body =
-      coord_detail::FormatBackgroundJobCompletedMessage(completed);
-  if (broker.State().turn_settled() && !HasActiveWork()) {
-    const std::string turn_id = detail::GenerateSessionId();
-    last_run_error.reset();
-    Publish(PromptAdmitted{
-        .prompt = "[background job " + summary.job_id + " completed]",
-        .synthetic = true,
-        .turn_id = turn_id});
-    if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-      return;
-    }
-    StartSyntheticPromptRun(turn_id, {.kind = "background_job_completed",
-                                      .content = std::move(body),
-                                      .timestamp_ms = detail::NowMs(),
-                                      .details_json = summary.details_json});
-    return;
-  }
-  EnqueueSyntheticFollowUp("background_job_completed", std::move(body),
-                           summary.details_json);
-}
-
 void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
   const auto weak = lifetime.Weak();
   if (!weak.Alive() || broker.State().status == SessionStatus::kClosed ||
@@ -1189,24 +1087,6 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
   }
   last_run_error.reset();
   const std::string turn_id = detail::GenerateSessionId();
-  if (next.synthetic) {
-    const std::string kind = next.synthetic_kind.empty()
-                                 ? "background_job_completed"
-                                 : std::move(next.synthetic_kind);
-    Publish(PromptAdmitted{.prompt = kind == "background_job_completed"
-                                         ? "[background job completed]"
-                                         : ("[" + kind + "]"),
-                           .synthetic = true,
-                           .turn_id = turn_id});
-    if (weak.Alive() && broker.State().status != SessionStatus::kClosed) {
-      StartSyntheticPromptRun(turn_id,
-                              {.kind = kind,
-                               .content = std::move(next.text),
-                               .timestamp_ms = detail::NowMs(),
-                               .details_json = std::move(next.details_json)});
-    }
-    return;
-  }
   Publish(PromptAdmitted{.prompt = next.text, .turn_id = turn_id});
   if (weak.Alive() && broker.State().status != SessionStatus::kClosed) {
     StartPromptRun(turn_id, next.text, std::move(next.images));
@@ -1326,18 +1206,9 @@ void SessionCoordinator::Impl::PublishQueue(std::vector<QueuedPrompt> prompts) {
   Publish(QueuedPromptsChanged{.prompts = std::move(prompts)});
 }
 
-void SessionCoordinator::Impl::ClearUserQueuedPrompts() {
-  if (broker.State().queued_prompts.empty()) {
-    return;
-  }
-  std::vector<QueuedPrompt> remaining;
-  for (const auto& qp : broker.State().queued_prompts) {
-    if (qp.synthetic) {
-      remaining.push_back(qp);
-    }
-  }
-  if (remaining.size() != broker.State().queued_prompts.size()) {
-    PublishQueue(std::move(remaining));
+void SessionCoordinator::Impl::ClearAllQueuedPrompts() {
+  if (!broker.State().queued_prompts.empty()) {
+    PublishQueue({});
   }
 }
 
@@ -1781,7 +1652,6 @@ Result<void> SessionCoordinator::Impl::SubmitNewSession(
                         ConversationHistory::Create(
                             *owned->store, command.name, command.session_id,
                             command.parent_session, history.cwd()));
-  TerminateBackgroundJobsForLeave("new_session", true);
   if (!weak.Alive()) {
     return Ok();
   }
@@ -1826,7 +1696,6 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
         loaded,
         owned->LoadHistory(resolved.path, &previous_external, same_lock));
   }
-  TerminateBackgroundJobsForLeave("resume_session", true);
   if (!weak.Alive()) {
     return Ok();
   }
@@ -1863,7 +1732,6 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
       forked_editor_text = user->text;
     }
   }
-  TerminateBackgroundJobsForLeave("fork_session", true);
   if (!weak.Alive()) {
     return Ok();
   }
@@ -1910,7 +1778,6 @@ Result<void> SessionCoordinator::Impl::SubmitCloneSession(
   if (!weak.Alive()) {
     return Ok();
   }
-  TerminateBackgroundJobsForLeave("clone_session", true);
   if (!weak.Alive()) {
     return Ok();
   }
@@ -1947,7 +1814,6 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
                         owned->store->ImportJsonlFile(command.input_path));
   PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
                         ConversationHistory::Load(*owned->store, imported_ref));
-  TerminateBackgroundJobsForLeave("import_session", true);
   if (!weak.Alive()) {
     return Ok();
   }
@@ -2095,7 +1961,7 @@ Result<void> SessionCoordinator::Impl::SubmitResumeRun(
   const auto weak = lifetime.Weak();
   const std::string turn_id = detail::GenerateSessionId();
   last_run_error.reset();
-  Publish(PromptAdmitted{.prompt = {}, .synthetic = false, .turn_id = turn_id});
+  Publish(PromptAdmitted{.prompt = {}, .turn_id = turn_id});
   if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
     return Ok();
   }
@@ -3004,80 +2870,6 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
   return sync->has_value() ? Ok() : std::unexpected(sync->error());
 }
 
-Result<void> SessionCoordinator::Impl::SubmitStopBackgroundJob(
-    const StopBackgroundJob& command) {
-  const auto weak = lifetime.Weak();
-  auto track_stop = [&](auto task) {
-    const std::uint64_t stop_id = next_bg_stop_id++;
-    auto done = std::make_shared<bool>(false);
-    pike::AsyncOp op = pike::StartTask(
-        loop, std::move(task), [weak, stop_id, done](const auto&) {
-          *done = true;
-          if (Impl* self = weak.Get()) {
-            self->active_bg_stop_ops.erase(stop_id);
-          }
-        });
-    if (!*done && weak.Alive()) {
-      active_bg_stop_ops.emplace(stop_id, std::move(op));
-    }
-  };
-  if (!command.job_id.empty()) {
-    const auto active = pipeline.ActiveBackgroundJobs();
-    if (std::none_of(active.begin(), active.end(), [&](const auto& s) {
-          return s.job_id == command.job_id;
-        })) {
-      return Fail(ErrorCode::kNotFound,
-                  "unknown background job '" + command.job_id + "'");
-    }
-    track_stop(pipeline.StopBackgroundJob(command.job_id));
-    return Ok();
-  }
-  if (pipeline.HasActiveBackgroundJobs()) {
-    track_stop(pipeline.StopAllBackgroundJobs());
-  }
-  return Ok();
-}
-
-void SessionCoordinator::Impl::TerminateBackgroundJobsForLeave(
-    std::string_view reason, bool publish_patches) {
-  const auto weak = lifetime.Weak();
-  auto pending_stops = std::exchange(active_bg_stop_ops, {});
-  for (auto& [_, op] : pending_stops) {
-    op.Cancel();
-  }
-  if (publish_patches && !weak.Alive()) {
-    return;
-  }
-  const auto terminated = pipeline.TerminateAllBackgroundJobsForTeardown(true);
-  if (terminated.empty() || (publish_patches && !weak.Alive())) {
-    return;
-  }
-  RuntimeContextDeltaRecord note{
-      .kind = "background_job_cleanup",
-      .content =
-          coord_detail::FormatBackgroundJobCleanupNote(terminated, reason),
-      .timestamp_ms = detail::NowMs(),
-  };
-  if (publish_patches) {
-    for (const auto& job : terminated) {
-      Publish(
-          BackgroundJobFinished{.job = {.job_id = job.job_id,
-                                        .tool_call_id = job.tool_call_id,
-                                        .display_command = job.display_command,
-                                        .execution_stop = "aborted",
-                                        .success = false,
-                                        .stopped_by_request = true,
-                                        .spill_path = job.spill_path}});
-      if (!weak.Alive()) {
-        return;
-      }
-    }
-    (void)CommitRecord(std::move(note));
-  } else {
-    (void)history.Append(std::move(note));
-  }
-}
-
 Result<void> SessionCoordinator::Impl::SubmitUserBash(
     const RunUserBash& command) {
   if (command.command.empty()) {
@@ -3190,7 +2982,7 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
     const InterruptRun& command) {
   const auto weak = lifetime.Weak();
   if (command.clear_user_queue) {
-    ClearUserQueuedPrompts();
+    ClearAllQueuedPrompts();
     if (!weak.Alive()) {
       return Ok();
     }
@@ -3231,15 +3023,8 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
 
 Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
     const std::string& target_id, const std::string& previous_leaf,
-    bool stop_background_jobs, std::string summary,
-    std::optional<pike::ai::TokenUsage> usage) {
+    std::string summary, std::optional<pike::ai::TokenUsage> usage) {
   const auto weak = lifetime.Weak();
-  if (stop_background_jobs) {
-    TerminateBackgroundJobsForLeave("switch_branch", true);
-    if (!weak.Alive()) {
-      return Ok();
-    }
-  }
   if (target_id.empty()) {
     history.ResetCursor();
   } else {
@@ -3337,8 +3122,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
 
   if (!value.generate_summary || !value.summary.empty()) {
     return CompleteSwitchBranch(resolved_target_id, previous_leaf,
-                                value.stop_background_jobs, value.summary,
-                                std::nullopt);
+                                value.summary, std::nullopt);
   }
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
   BranchSummaryRequest req{
@@ -3356,7 +3140,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
             history, models.Inference(), std::move(req), std::move(token));
       },
       [weak, sync_result, target_id = std::move(resolved_target_id),
-       previous_leaf, stop_bg = value.stop_background_jobs](
+       previous_leaf](
           Result<std::optional<BranchSummaryResult>> outcome) mutable {
         Impl* self = weak.Get();
         if (!self) {
@@ -3372,11 +3156,11 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         }
         auto done_res =
             *outcome
-                ? self->CompleteSwitchBranch(target_id, previous_leaf, stop_bg,
+                ? self->CompleteSwitchBranch(target_id, previous_leaf,
                                              std::move((*outcome)->summary),
                                              std::move((*outcome)->usage))
-                : self->CompleteSwitchBranch(target_id, previous_leaf, stop_bg,
-                                             {}, std::nullopt);
+                : self->CompleteSwitchBranch(target_id, previous_leaf, {},
+                                             std::nullopt);
         self = weak.Get();
         if (self == nullptr) {
           return;
@@ -3694,9 +3478,6 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
             active_user_bash.Cancel();
             return Ok();
           },
-          [&](const StopBackgroundJob& c) {
-            return SubmitStopBackgroundJob(c);
-          },
           [&](const SwitchModel& c) { return SubmitSwitchModel(c); },
           [&](const SetThinkingLevel& c) { return SubmitSetThinkingLevel(c); },
           [&](const SetCachePolicy& c) { return SubmitSetCachePolicy(c); },
@@ -3747,7 +3528,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
             return Ok();
           },
           [&](const ClearQueuedPrompts&) -> Result<void> {
-            ClearUserQueuedPrompts();
+            ClearAllQueuedPrompts();
             return Ok();
           },
           [&](const AppendBranchSummary& c) -> Result<void> {
@@ -3810,7 +3591,6 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
               return Ok();
             }
             pipeline.ClearSessionGrants();
-            TerminateBackgroundJobsForLeave("session_closed", true);
             if (weak.Alive()) {
               history.ReleaseLock();
               Publish(SessionClosed{});
@@ -3874,13 +3654,10 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->coordinator_lifetime.Invalidate();
   impl_->lifetime.Invalidate();
   impl_->catalog_subscription.Reset();
-  impl_->pipeline.SetBackgroundJobStartedObserver({});
-  impl_->pipeline.SetBackgroundJobCompletedObserver({});
   impl_->pipeline.SetApprovalHandler({});
   impl_->pipeline.SetQuestionHandler({});
   impl_->CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
                                       false);
-  impl_->TerminateBackgroundJobsForLeave("session_teardown", false);
   impl_->ShutdownActiveRun();
   impl_->active_user_bash.Cancel();
   impl_->active_compact.Cancel();
@@ -3897,13 +3674,6 @@ bool SessionCoordinator::HasActiveWork() const noexcept {
 }
 bool SessionCoordinator::turn_settled() const noexcept {
   return impl_->broker.State().turn_settled();
-}
-bool SessionCoordinator::has_active_background_jobs() const noexcept {
-  return impl_->broker.State().has_active_background_jobs() ||
-         impl_->pipeline.HasActiveBackgroundJobs();
-}
-bool SessionCoordinator::quiescent() const noexcept {
-  return turn_settled() && !has_active_background_jobs();
 }
 std::optional<pike::Error> SessionCoordinator::LastRunError() const {
   return impl_->last_run_error;

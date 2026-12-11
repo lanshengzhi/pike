@@ -56,7 +56,7 @@ class DaemonServer {
     // STDIN_FILENO via `--parent-eof-stdin` or an inherited pipe via
     // `--parent-fd <fd>`). Negative disables control-pipe watching.
     int parent_eof_fd{-1};
-    // Idle expiration timeout for detached, Quiescent keyed Resident Sessions.
+    // Idle expiration timeout for detached, Settled keyed Resident Sessions.
     // Zero disables TTL expiration.
     std::chrono::milliseconds idle_ttl{kDefaultIdleTtl};
     // Maximum total hosted Resident Sessions concurrently (must be >= 1).

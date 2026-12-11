@@ -307,8 +307,7 @@ std::vector<std::string> CanonicalizeAllowedRoots(
 }
 
 bool IsUniversallyAutoAllowedTool(std::string_view name) noexcept {
-  return name == "tool_search" || name == "bash_stop" || name == "codemode" ||
-         name == "ask_user";
+  return name == "tool_search" || name == "codemode" || name == "ask_user";
 }
 
 std::pair<std::optional<std::string>, std::optional<std::string>>
@@ -432,7 +431,6 @@ ToolApprovalRequest BuildApprovalRequestForCall(
         req.reason = "Execute shell command";
         return req;
       }
-      case ToolKind::kBashStop:
       case ToolKind::kToolSearch:
       case ToolKind::kCodemode:
       case ToolKind::kToolCall:

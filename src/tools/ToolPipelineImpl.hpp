@@ -83,8 +83,6 @@ struct ToolPipeline::Impl {
   // Catalog & selection (ToolPipeline.cpp)
   [[nodiscard]] const detail::ToolSpec* FindBuiltin(
       std::string_view name) const noexcept;
-  [[nodiscard]] std::string_view ParametersSchemaFor(
-      const detail::ToolSpec& spec) const noexcept;
   [[nodiscard]] const DynamicTool* FindDynamic(std::string_view name) const;
   [[nodiscard]] DynamicTool* FindDynamicMutable(std::string_view name);
   [[nodiscard]] bool IsExcludedBySelection(std::string_view name) const;

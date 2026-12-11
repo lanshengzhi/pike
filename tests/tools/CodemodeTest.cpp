@@ -114,8 +114,7 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     CheckLacks(FindToolSchema(inactive_only.pipeline, "read")->description,
                "Codemode:");
 
-    ToolHarness h{{.bash = {.background_tasks_enabled = true},
-                   .selection = {.cli_tools = S{"+codemode"}}}};
+    ToolHarness h{{.selection = {.cli_tools = S{"+codemode"}}}};
     h.Register(MakeStaticDynamicTool(
         "acme.widget-inspect", "ok", ToolExposure::kDirect, true, std::nullopt,
         "Inspect widget status.", R"({"type":"object"})",
@@ -174,19 +173,16 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     REQUIRE(plain_on.has_value());
     CheckHas(plain_on->description,
              "Codemode: `tools.plain_direct(args)` resolves to a string.");
-    // Model-only tools (bash_stop, model_only_ctrl) never receive Codemode:
-    // hints and cannot be called from scripts.
-    const auto bstop_on = FindToolSchema(h.pipeline, "bash_stop");
-    REQUIRE(bstop_on.has_value());
-    CheckLacks(bstop_on->description, "Codemode:");
+    // Model-only tools (model_only_ctrl) never receive Codemode: hints and
+    // cannot be called from scripts.
     const auto mo_on = FindToolSchema(h.pipeline, "model_only_ctrl");
     REQUIRE(mo_on.has_value());
     CheckLacks(mo_on->description, "Codemode:");
-    const auto bstop_res = h.CodeJson(R"JS(
+    const auto mo_res = h.CodeJson(R"JS(
       let blocked = false;
-      try { await tools.bash_stop({ id: "bg_1" }); } catch (e) { blocked = /Unknown tool|model-only/i.test(String(e)); }
+      try { await tools.model_only_ctrl({}); } catch (e) { blocked = /Unknown tool|model-only/i.test(String(e)); }
       let descRejected = false;
-      try { await describeTool("bash_stop"); } catch (_) { descRejected = true; }
+      try { await describeTool("model_only_ctrl"); } catch (_) { descRejected = true; }
       let askBlocked = false;
       try { await tools.ask_user({ questions: [{ id: "q1", header: "H", question: "Q?" }] }); } catch (e) { askBlocked = /Unknown tool|model-only/i.test(String(e)); }
       let askDescRejected = false;
@@ -194,18 +190,18 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
       return {
         blocked,
         descRejected,
-        inAll: ALL_TOOLS.some(t => t.name === "bash_stop"),
+        inAll: ALL_TOOLS.some(t => t.name === "model_only_ctrl"),
         askBlocked,
         askDescRejected,
         askInAll: ALL_TOOLS.some(t => t.name === "ask_user")
       };
     )JS");
-    CHECK(bstop_res.GetBool("blocked") == true);
-    CHECK(bstop_res.GetBool("descRejected") == true);
-    CHECK(bstop_res.GetBool("inAll") == false);
-    CHECK(bstop_res.GetBool("askBlocked") == true);
-    CHECK(bstop_res.GetBool("askDescRejected") == true);
-    CHECK(bstop_res.GetBool("askInAll") == false);
+    CHECK(mo_res.GetBool("blocked") == true);
+    CHECK(mo_res.GetBool("descRejected") == true);
+    CHECK(mo_res.GetBool("inAll") == false);
+    CHECK(mo_res.GetBool("askBlocked") == true);
+    CHECK(mo_res.GetBool("askDescRejected") == true);
+    CHECK(mo_res.GetBool("askInAll") == false);
 
     // Planning kModelOnly tools (update_todo, propose_plan) are also blocked
     // from nested Script Execution and excluded from ALL_TOOLS /
@@ -252,8 +248,7 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     // Mode = "only": callable direct tools omitted from top-level ToolSchemas,
     // listed inside codemode's description, while model-only tools stay
     // declared directly and scripts can still invoke hidden direct tools.
-    ToolHarness only_h{{.bash = {.background_tasks_enabled = true},
-                        .codemode = {.mode = CodemodeMode::kOnly},
+    ToolHarness only_h{{.codemode = {.mode = CodemodeMode::kOnly},
                         .selection = {.implicit_activate_codemode = true}}};
     only_h.Register(MakeStaticDynamicTool(
         "direct_dyn_only", "dyn-reply", ToolExposure::kDirect, true,
@@ -266,12 +261,11 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     CHECK(only_h.HasActive("codemode"));
     const auto only_schemas = only_h.pipeline.ToolSchemas();
     CHECK(FindToolSchema(only_h.pipeline, "codemode").has_value());
-    CHECK(FindToolSchema(only_h.pipeline, "bash_stop").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "ask_user").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "update_todo").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "propose_plan").has_value());
     CHECK(FindToolSchema(only_h.pipeline, "model_only_ctrl").has_value());
-    CHECK(only_schemas.size() == 6U);
+    CHECK(only_schemas.size() == 5U);
     for (std::string_view hidden_direct :
          {"read", "bash", "edit", "write", "grep", "find", "direct_dyn_only"}) {
       CAPTURE(hidden_direct);
@@ -284,9 +278,9 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
         sc_only->description,
         {"read(", "bash(", "direct_dyn_only(", "structured: true", "lines",
          "entries", "next_offset", "truncated", "N\xE2\x86\x92"});
-    CheckContainsNone(sc_only->description,
-                      {"bash_stop(", "ask_user(", "update_todo(",
-                       "propose_plan(", "model_only_ctrl("});
+    CheckContainsNone(
+        sc_only->description,
+        {"ask_user(", "update_todo(", "propose_plan(", "model_only_ctrl("});
     only_h.Write("mode_only.txt", "hello-only");
     const auto only_run = only_h.CodeJson(R"JS(
       const txt = await tools.read({ path: "mode_only.txt", structured: true });
@@ -789,11 +783,9 @@ TEST_CASE("Codemode: nested bridge, visibility, concurrency, MCP, and bash") {
     CheckHas(*top.structured_json, "top");
     host->Stop();
 
-    ToolHarness bh{{.bash = {.background_tasks_enabled = true,
-                             .termination_grace = 150ms,
-                             .orphan_pipe_drain = 80ms,
-                             .background_launch_window = 50ms}},
-                   true};
+    ToolHarness bh{
+        {.bash = {.termination_grace = 150ms, .orphan_pipe_drain = 80ms}},
+        true};
     const auto bo = bh.CodeJson(R"(
       const ok=await tools.bash({command:"printf 'hello\\n'"});
       const em=await tools.bash({command:"true"});
@@ -814,7 +806,6 @@ TEST_CASE("Codemode: nested bridge, visibility, concurrency, MCP, and bash") {
         bigHasSpill:typeof big.spill_path==="string"&&big.spill_path.length>0,
         spillOk:sp.includes("BBBB")};
     )");
-    CHECK_FALSE(bh.pipeline.HasActiveBackgroundJobs());
     CheckStrFields(bo, {{"okOutput", "hello\n"},
                         {"okStop", "exited"},
                         {"okWallType", "number"},

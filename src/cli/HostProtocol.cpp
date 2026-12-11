@@ -386,7 +386,6 @@ struct SwitchBranchParamsWire {
   std::string summary{};
   bool generate_summary{false};
   std::string summary_instructions{};
-  bool stop_background_jobs{false};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -397,7 +396,6 @@ struct SwitchBranchParamsWire {
         Field("summary", &T::summary),
         Field("generate_summary", &T::generate_summary),
         Field("summary_instructions", &T::summary_instructions),
-        Field("stop_background_jobs", &T::stop_background_jobs),
     };
   }
 };
@@ -687,48 +685,12 @@ void WriteActiveTool(pike::json::Writer& w,
   w.EndObject();
 }
 
-void WriteBackgroundJobSnapshot(pike::json::Writer& w,
-                                const pike::session::ActiveBackgroundJob& j) {
-  w.BeginObject();
-  w.Field("job_id", j.job_id);
-  w.Field("tool_call_id", j.tool_call_id);
-  w.Field("display_command", j.display_command);
-  w.Field("started_ms", j.started_ms);
-  w.OptField("spill_path", j.spill_path);
-  w.Field("running", j.running);
-  w.Field("auto_backgrounded", j.auto_backgrounded);
-  w.EndObject();
-}
-
-void WriteBackgroundJobSummary(pike::json::Writer& w,
-                               const pike::tools::BackgroundJobSummary& j) {
-  w.BeginObject();
-  w.Field("job_id", j.job_id);
-  w.Field("tool_call_id", j.tool_call_id);
-  w.Field("display_command", j.display_command);
-  w.Field("execution_stop", j.execution_stop);
-  w.OptField("exit_code", j.exit_code);
-  w.OptField("signal", j.signal);
-  w.OptField("signal_name", j.signal_name);
-  w.Field("wall_time_ms", j.wall_time_ms);
-  w.Field("success", j.success);
-  w.Field("truncated", j.truncated);
-  w.Field("binary", j.binary);
-  w.Field("orphaned_processes_killed", j.orphaned_processes_killed);
-  w.Field("stopped_by_request", j.stopped_by_request);
-  w.OptField("spill_path", j.spill_path);
-  if (!j.details_json.empty()) w.Field("details_json", j.details_json);
-  w.EndObject();
-}
-
 void WriteQueuedPrompt(pike::json::Writer& w,
                        const pike::session::QueuedPrompt& q) {
   w.BeginObject();
   w.Field("id", q.id);
   w.Field("delivery", PromptDeliveryName(q.delivery));
   w.Field("text", q.text);
-  w.Field("synthetic", q.synthetic);
-  if (!q.synthetic_kind.empty()) w.Field("synthetic_kind", q.synthetic_kind);
   w.Field("image_count", q.images.size());
   w.EndObject();
 }
@@ -1109,11 +1071,6 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   w.BeginArray("active_tools");
   for (const auto& t : snap.active_tools) WriteActiveTool(w, t);
   w.EndArray();
-  w.BeginArray("active_background_jobs");
-  for (const auto& j : snap.active_background_jobs) {
-    WriteBackgroundJobSnapshot(w, j);
-  }
-  w.EndArray();
   w.Key("execution_policy");
   pike::json::ToJson(
       w, pike::frontend::EncodeExecutionPolicySpec(snap.execution_policy));
@@ -1180,7 +1137,6 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
     w.Field("proposed_plan", nullptr);
   }
   w.Field("turn_settled", snap.turn_settled());
-  w.Field("quiescent", snap.quiescent());
   w.EndObject();
 }
 
@@ -1456,7 +1412,6 @@ namespace host_patch_detail {
 void WritePatchFields(pike::json::Writer& w,
                       const pike::session::PromptAdmitted& p) {
   w.Field("prompt", p.prompt);
-  w.Field("synthetic", p.synthetic);
   w.Field("turn_id", p.turn_id);
 }
 
@@ -1535,18 +1490,6 @@ void WritePatchFields(pike::json::Writer& w,
   pike::session::WriteSessionEntryJson(
       w, p.record_id, p.parent_id, p.timestamp, p.record,
       p.turn_id ? std::string_view{*p.turn_id} : std::string_view{});
-}
-
-void WritePatchFields(pike::json::Writer& w,
-                      const pike::session::BackgroundJobStarted& p) {
-  w.Key("job");
-  host_detail::WriteBackgroundJobSnapshot(w, p.job);
-}
-
-void WritePatchFields(pike::json::Writer& w,
-                      const pike::session::BackgroundJobFinished& p) {
-  w.Key("job");
-  host_detail::WriteBackgroundJobSummary(w, p.job);
 }
 
 void WritePatchFields(pike::json::Writer& w,
@@ -3303,22 +3246,6 @@ struct HostSessionEndpoint::Impl {
       return;
     }
 
-    if (cmd == "stop_background_job") {
-      auto doc = pike::json::ParseDoc(params_json);
-      std::string job_id;
-      if (doc.has_value() && doc->Root().IsObject()) {
-        job_id = std::string{doc->Root().GetString("job_id").value_or("")};
-      }
-      const auto st = channel.Submit(pike::session::SessionCommand{
-          pike::session::StopBackgroundJob{.job_id = std::move(job_id)}});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
-      return;
-    }
     handled = false;
   }
 
@@ -3599,7 +3526,6 @@ struct HostSessionEndpoint::Impl {
               .summary = std::move(p.summary),
               .generate_summary = p.generate_summary,
               .summary_instructions = std::move(p.summary_instructions),
-              .stop_background_jobs = p.stop_background_jobs,
           }});
       if (!weak.Alive()) return;
       if (!st.has_value()) {

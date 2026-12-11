@@ -132,12 +132,7 @@ TEST_CASE("Default Tool Exposure excludes codemode and allows opt-in") {
   CHECK_FALSE(FindToolSchema(fg.pipeline, "codemode").has_value());
   CHECK(fg.pipeline.HasTool("codemode"));
   CHECK(FindToolSchema(fg.pipeline, "ask_user").has_value());
-
-  ToolHarness bg{{.bash = {.background_tasks_enabled = true}}};
-  CHECK(bg.pipeline.ActiveToolNames() == S{"read", "bash", "bash_stop", "edit",
-                                           "write", "grep", "find", "ask_user",
-                                           "update_todo", "propose_plan"});
-  CHECK_FALSE(bg.HasActive("codemode"));
+  CHECK_FALSE(fg.pipeline.HasTool("bash_stop"));
 
   ToolHarness via_cli{{.selection = {.cli_tools = S{"+codemode"}}}};
   CHECK(via_cli.HasActive("codemode"));

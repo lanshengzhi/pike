@@ -1163,18 +1163,6 @@ std::vector<std::string> TranscriptView::RenderRecord(
                                    "**" + col + "**\n\n" + v.summary, width,
                                    theme, opts);
         } else if constexpr (std::is_same_v<
-                                 T, pike::session::RuntimeContextDeltaRecord>) {
-          if (v.kind != "background_job_completed" &&
-              v.kind != "background_job_cleanup") {
-            return {};
-          }
-          const std::string safe = SanitizeUntrustedOutput(v.content);
-          const auto tr = TrimAscii(safe);
-          if (tr.empty()) return {};
-          return RenderSummaryCard(
-              "[background]", SanitizeUntrustedOneLine(FirstLineTrimmed(tr)),
-              safe, width, theme, opts);
-        } else if constexpr (std::is_same_v<
                                  T, pike::session::ContextHandoffRecord>) {
           const std::string header =
               "Context handoff (" + std::to_string(v.messages.size()) +

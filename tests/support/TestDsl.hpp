@@ -600,17 +600,12 @@ inline ai::ToolCall MakeToolCall(std::string id, std::string name,
           .name = std::move(name),
           .arguments = std::move(args)};
 }
-inline ai::ToolCall BashCall(std::string id, std::string cmd,
-                             bool background = false) {
+inline ai::ToolCall BashCall(std::string id, std::string cmd) {
   json::Writer w;
   w.BeginObject();
   w.Field("command", cmd);
-  if (background) w.Field("background", true);
   w.EndObject();
   return MakeToolCall(std::move(id), "bash", w.Finish());
-}
-inline ai::ToolCall BgBashCall(std::string id, std::string cmd) {
-  return BashCall(std::move(id), std::move(cmd), true);
 }
 inline ai::ToolCall CodemodeCall(std::string id, std::string_view code,
                                  std::optional<std::uint64_t> timeout_ms = {}) {
@@ -1870,11 +1865,11 @@ struct TuiHarness {
                  std::chrono::milliseconds t = std::chrono::seconds{5}) {
     return PumpUntil(channel->Loop(), std::forward<Pred>(p), t);
   }
-  void WaitQuiescent(std::string_view needle = {},
-                     std::chrono::milliseconds t = std::chrono::seconds{5}) {
+  void WaitSettled(std::string_view needle = {},
+                   std::chrono::milliseconds t = std::chrono::seconds{5}) {
     REQUIRE(WaitUntil(
         [&] {
-          return channel->Snapshot().quiescent() &&
+          return channel->Snapshot().turn_settled() &&
                  (needle.empty() || vt.Contains(needle));
         },
         t));
@@ -1882,7 +1877,7 @@ struct TuiHarness {
   void SubmitAndWait(std::string_view l, std::string_view needle = {},
                      std::chrono::milliseconds t = std::chrono::seconds{5}) {
     SubmitLine(l);
-    WaitQuiescent(needle, t);
+    WaitSettled(needle, t);
   }
   void AddNoAuthProvider(std::string name, std::string url) {
     REQUIRE(channel->Models()
@@ -1942,7 +1937,6 @@ struct TuiHarness {
     o.runtime.resources.has_ui = true;
     o.runtime.tools.no_mcp = true;
     o.runtime.offline = offline;
-    o.runtime.background_tasks_enabled = true;
   }
   void Start(tui::TuiOptions o, int c, int r, bool off, std::string_view def) {
     Apply(o, off, def);

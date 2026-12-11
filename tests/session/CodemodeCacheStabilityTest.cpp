@@ -263,7 +263,6 @@ TEST_CASE(
   std::unique_ptr<OffloadPool> pool{*OffloadPool::CreateInline(loop)};
   ToolPipeline pipeline(
       loop, {.workspace_root = ws.Path(),
-             .bash = {.background_tasks_enabled = true},
              .codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 3'000U},
              .selection = {.implicit_activate_codemode = true},
              .offload_pool = pool.get()});
@@ -296,7 +295,7 @@ TEST_CASE(
   REQUIRE(g1 != nullptr);
   const SessionGenesisRecord frozen = *g1;
   CHECK(FindSchema(frozen.frozen_tools, "codemode") != nullptr);
-  CHECK(FindSchema(frozen.frozen_tools, "bash_stop") != nullptr);
+  CHECK(FindSchema(frozen.frozen_tools, "ask_user") != nullptr);
   CHECK(FindSchema(frozen.frozen_tools, "tool_search") != nullptr);
   for (std::string_view hidden : {"read", "bash", "edit", "write", "grep",
                                   "find", "mcp__demo__structured_ok"}) {
@@ -307,8 +306,7 @@ TEST_CASE(
   REQUIRE(fcm != nullptr);
   CheckContainsAll(fcm->description, {"read(", "bash("});
   CheckLacks(fcm->description, "mcp__demo__structured_ok");
-  CheckContainsAll(frozen.frozen_system_prompt,
-                   {"- codemode:", "- bash_stop:"});
+  CheckContainsAll(frozen.frozen_system_prompt, {"- codemode:", "- ask_user:"});
   CheckContainsNone(frozen.frozen_system_prompt, {"- read:", "- bash:"});
 
   const auto* cm = FindToolRecord(coord->Snapshot(), "cm_only_1");

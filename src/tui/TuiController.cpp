@@ -1027,13 +1027,8 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             interrupt_retries_ = 0;
             interrupt_retry_timer_.Cancel();
             ClearOAuthBlocked();
-            if (p.synthetic) {
-              pending_prompt_.clear();
-              SetTransientStatus("background job wakeup");
-            } else {
-              pending_prompt_ = p.prompt;
-              ClearStatus();
-            }
+            pending_prompt_ = p.prompt;
+            ClearStatus();
             port_.SetKeepAwake(true);
             SyncTerminalProgress();
             UpdateProgramStatus();
@@ -1140,16 +1135,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           },
           [this](const pike::session::ToolStarted& p) {
             SetTransientStatus("tool " + p.tool.tool_name + " running");
-            return false;
-          },
-          [this](const pike::session::BackgroundJobStarted& p) {
-            SetTransientStatus("background job " + p.job.job_id + " running");
-            return false;
-          },
-          [this](const pike::session::BackgroundJobFinished& p) {
-            SetTransientStatus(
-                "background job " + p.job.job_id +
-                (p.job.stopped_by_request ? " stopped" : " finished"));
             return false;
           },
           [this](const pike::session::UserBashOutputDelta& p) {
@@ -2370,10 +2355,9 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
                          pike::session::PromptDelivery::kFollowUp}) {
       for (const auto& qp : base_.queued_prompts) {
         if (qp.delivery != d) continue;
-        const std::string_view pfx =
-            d == pike::session::PromptDelivery::kSteer
-                ? " Steering: "
-                : (qp.synthetic ? " Background: " : " Follow-up: ");
+        const std::string_view pfx = d == pike::session::PromptDelivery::kSteer
+                                         ? " Steering: "
+                                         : " Follow-up: ";
         dock.push_back(theme_.Fg(
             ThemeToken::kDim,
             TruncateToWidth(
@@ -2470,10 +2454,6 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
   if (!base_.session_name.empty()) {
     l1 += (l1.empty() ? "" : " • ") +
           SanitizeUntrustedOneLine(base_.session_name);
-  }
-  if (!base_.active_background_jobs.empty()) {
-    l1 += (l1.empty() ? "" : " • ") + std::string{"bg: "} +
-          std::to_string(base_.active_background_jobs.size()) + " running";
   }
   const std::string line1 =
       FormatFooterTopLine(theme_, base_.plan_mode, l1, width);

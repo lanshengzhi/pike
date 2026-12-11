@@ -236,7 +236,6 @@ struct SessionSpec {
   bool no_builtin_tools{false};
   bool no_tools{false};
   bool no_mcp{false};
-  bool background_tasks{false};
   bool offline{false};
 
   // Execution Policy & interactions (ADR-0004):
@@ -292,7 +291,6 @@ struct SessionSpec {
         Field("no_builtin_tools", &T::no_builtin_tools),
         Field("no_tools", &T::no_tools),
         Field("no_mcp", &T::no_mcp),
-        Field("background_tasks", &T::background_tasks),
         Field("offline", &T::offline),
         Field("execution_policy", &T::execution_policy),
         Field("allow_interactions", &T::allow_interactions),

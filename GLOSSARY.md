@@ -43,7 +43,7 @@ The Conversation Record written once at the start of a session that freezes its 
 _Avoid_: Mutable system message, retroactive header edit
 
 **Runtime Context Delta**:
-An append-only Conversation Record capturing mid-session context reminders, state transitions (such as Plan Mode toggles or MCP topology changes), or background-job wakeups at the message tail without mutating frozen **Session Genesis** instructions or declared **Tool Schemas**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
+An append-only Conversation Record capturing mid-session context reminders or state transitions (such as Plan Mode toggles or MCP topology changes) at the message tail without mutating frozen **Session Genesis** instructions or declared **Tool Schemas**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
 _Avoid_: Retroactive system rewrite, in-place history edit, mid-session tool-list mutation
 
 **Context Compiler**:
@@ -141,12 +141,8 @@ The ordered, observable holding area for Steering and Follow-Up messages not yet
 _Avoid_: Worker queue, thread mailbox
 
 **Settled**:
-The session state in which no Prompt Run is active and no queued message remains, keeping interactive input unlocked even while Background Jobs continue running; distinct from Quiescent and from the end of one low-level run that may leave queued messages behind.
+The session state in which no Prompt Run is active and no queued message remains, keeping interactive input unlocked; distinct from the end of one low-level run that may leave queued messages behind.
 _Avoid_: Idle, finished flag, fully drained
-
-**Quiescent**:
-The session state in which the session is Settled (no active Prompt Run and no queued messages) and no Background Jobs are running, distinct from Settled so interactive input stays unlocked while background commands execute.
-_Avoid_: turn-settled, blocked idle
 
 **Plan Mode**:
 A read-only session planning state, orthogonal to **Execution Policy**, that constrains an active **Prompt Run** to inspect context and emit a **Proposed Plan** without mutating workspace state.
@@ -154,7 +150,7 @@ _Avoid_: dry-run mode, read-only runtime, planning sandbox, interaction mode
 
 **Task Checklist**:
 An ordered, branch-scoped snapshot of work steps (`pending`, `in_progress`, `completed`) maintained by the model across modes and projected in the **Read Model** to track multi-step progress.
-_Avoid_: plan steps, disk task store, background job list
+_Avoid_: plan steps, disk task store
 
 **Proposed Plan**:
 A structured Markdown plan artifact emitted by the model and projected in the **Read Model** for operator review without mutating workspace state.
@@ -211,23 +207,19 @@ The second-chance text match used when an edit target is not present verbatim, f
 _Avoid_: Approximate match, regex replace, best-effort patch
 
 **Command Execution**:
-A single stateless, process-group-isolated shell invocation and its deterministic terminal or detached outcome, sanitized bounded output projection, and body-free structured metadata.
-_Avoid_: persistent shell session, raw subprocess wrapper
+A single stateless, process-group-isolated shell invocation and its deterministic terminal outcome, sanitized bounded output projection, and body-free structured metadata, using a synchronous `{ command, timeout? }` contract with no default timeout.
+_Avoid_: persistent shell session, raw subprocess wrapper, detached background job
 
 **Execution Stop**:
-The closed terminal or handoff outcome of a single Command Execution, kept distinct from assistant-turn `stop_reason` and Page Stop.
+The closed terminal outcome of a single Command Execution, kept distinct from assistant-turn `stop_reason` and Page Stop.
 _Avoid_: stop_reason, raw exit status
-
-**Background Job**:
-A session-scoped **Command Execution** that has detached from its originating foreground tool call to continue running asynchronously within the session runtime, notifying the **Session Coordinator** upon completion to trigger either an autonomous synthetic wakeup or an **External Host**-managed completion delivery.
-_Avoid_: detached daemon, background worker thread, polled task
 
 **Orphaned Pipe**:
 The condition in which a Command Execution's shell process has exited while descendant processes still hold inherited output descriptors open past the post-exit drain window, resolved by terminating surviving process-group members and disclosing the shell's exit status.
 _Avoid_: zombie hang, lingering pipe timeout
 
 **Output Spill**:
-The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution or Script Execution overflows its inline budget (or a Command Execution detaches into a Background Job), atomically compacted via a sibling file above its watermark without killing the run for `read` continuation.
+The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution or Script Execution overflows its inline budget, atomically compacted via a sibling file above its watermark without killing the run for `read` continuation.
 _Avoid_: double spillover, leaked temporary log, in-memory tail ring
 
 **Script Execution**:
@@ -313,7 +305,7 @@ A long-lived local process that keeps multiple **Session Channels** warm across 
 _Avoid_: background server, sidecar, daemon proxy
 
 **Resident Session**:
-A **Session Channel** hosted inside a **Resident Daemon** with single-client exclusive attachment, either keyed (retained across invocations until closed or evicted while **Quiescent** and detached) or ephemeral (scoped to one invocation and reaped on completion or client disconnect).
+A **Session Channel** hosted inside a **Resident Daemon** with single-client exclusive attachment, either keyed (retained across invocations until closed or evicted while **Settled** and detached) or ephemeral (scoped to one invocation and reaped on completion or client disconnect).
 _Avoid_: cached session, warm worker, daemon slot
 
 **Daemon Routing**:

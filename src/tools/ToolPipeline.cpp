@@ -61,7 +61,7 @@ void ApplyCliModifierOverrides(const std::vector<std::string>& cli,
 }
 
 std::vector<std::string> ResolveDefaultTools(
-    const std::vector<std::string>& entries, bool background_tasks_enabled) {
+    const std::vector<std::string>& entries) {
   std::vector<std::string> explicit_base;
   bool has_explicit = false, has_modifier = false;
   for (const std::string& raw : entries) {
@@ -79,8 +79,7 @@ std::vector<std::string> ResolveDefaultTools(
   }
   if (!has_explicit) {
     if (!has_modifier) return {};
-    const auto defaults =
-        detail::DefaultActiveToolNames(background_tasks_enabled);
+    const auto defaults = detail::DefaultActiveToolNames();
     std::vector<std::string> base(defaults.begin(), defaults.end());
     return pike::config::ApplyToolModifiers(base, entries);
   }
@@ -161,7 +160,7 @@ pike::ai::ToolSchema BuildBuiltinSchema(const ImplT& impl,
   pike::ai::ToolSchema schema{
       .name = std::string{spec.name},
       .description = std::move(description),
-      .parameters_json = std::string{impl.ParametersSchemaFor(spec)},
+      .parameters_json = std::string{spec.parameters_schema},
   };
   if (spec.kind == detail::ToolKind::kCodemode) {
     schema.openai_lark_grammar =
@@ -235,8 +234,7 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateToolCallWrapper(
               "' is model-only and cannot be invoked via tool_call"));
     }
     if (impl.selection.no_builtin_tools &&
-        detail::IsCoreBuiltinToolName(
-            target_spec->name, impl.config.bash.background_tasks_enabled)) {
+        detail::IsCoreBuiltinToolName(target_spec->name)) {
       return fail_target(pike::MakeError(
           pike::ErrorCode::kToolValidationFailed,
           "tool '" + target_name + "' is disabled by tool selection"));
@@ -252,15 +250,11 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateToolCallWrapper(
                           "tool '" + target_name + "' is not active"));
     }
     auto checked = detail::ValidateBuiltinArguments(
-        target_spec->kind, target_req,
-        detail::BuiltinValidationOptions{
-            .background_tasks_enabled =
-                impl.config.bash.background_tasks_enabled});
+        target_spec->kind, target_req, detail::BuiltinValidationOptions{});
     if (!checked.has_value()) {
-      return fail_target(
-          std::move(checked.error()),
-          "Expected inputSchema:\n" +
-              std::string{impl.ParametersSchemaFor(*target_spec)});
+      return fail_target(std::move(checked.error()),
+                         "Expected inputSchema:\n" +
+                             std::string{target_spec->parameters_schema});
     }
     return detail::ValidatedCall{
         .request = std::move(target_req),
@@ -333,10 +327,7 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateCall(
         .request = call, .dynamic = dynamic, .args = detail::ReadArgs{}};
   }
   auto args = detail::ValidateBuiltinArguments(
-      spec->kind, call,
-      detail::BuiltinValidationOptions{
-          .background_tasks_enabled =
-              impl.config.bash.background_tasks_enabled});
+      spec->kind, call, detail::BuiltinValidationOptions{});
   if (!args.has_value()) {
     return std::unexpected(detail::FailOutcome(call, std::move(args.error())));
   }
@@ -522,9 +513,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
       config(std::move(cfg)),
       procs(loop_ref),
       bash_executor(loop_ref, config.bash, config.workspace_root,
-                    config.artifacts_dir, std::move(config.output_observer),
-                    std::move(config.background_job_started_observer),
-                    std::move(config.background_job_completed_observer)),
+                    config.artifacts_dir, std::move(config.output_observer)),
       codemode_executor(loop_ref, procs, config.codemode, config.workspace_root,
                         config.artifacts_dir,
                         std::move(config.progress_observer)),
@@ -704,15 +693,7 @@ ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
 
 const detail::ToolSpec* ToolPipeline::Impl::FindBuiltin(
     std::string_view name) const noexcept {
-  return detail::FindTool(name, config.bash.background_tasks_enabled);
-}
-
-std::string_view ToolPipeline::Impl::ParametersSchemaFor(
-    const detail::ToolSpec& spec) const noexcept {
-  return spec.kind == detail::ToolKind::kBash
-             ? detail::BashParametersSchema(
-                   config.bash.background_tasks_enabled)
-             : spec.parameters_schema;
+  return detail::FindTool(name);
 }
 
 const DynamicTool* ToolPipeline::Impl::FindDynamic(
@@ -809,11 +790,9 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
   std::vector<std::string> base;
   if (!selection.no_builtin_tools) {
     if (selection.settings_default_tools.has_value()) {
-      base = ResolveDefaultTools(*selection.settings_default_tools,
-                                 config.bash.background_tasks_enabled);
+      base = ResolveDefaultTools(*selection.settings_default_tools);
     } else {
-      const auto defs =
-          detail::DefaultActiveToolNames(config.bash.background_tasks_enabled);
+      const auto defs = detail::DefaultActiveToolNames();
       base.assign(defs.begin(), defs.end());
     }
   }
@@ -833,13 +812,8 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
           cli.begin(), cli.end(),
           [](const std::string& e) { return e.starts_with("mcp__"); });
       for (const detail::ToolSpec& spec : detail::BuiltinToolSpecs()) {
-        if (spec.requires_background_tasks &&
-            !config.bash.background_tasks_enabled) {
-          continue;
-        }
         if (selection.no_builtin_tools &&
-            detail::IsCoreBuiltinToolName(
-                spec.name, config.bash.background_tasks_enabled)) {
+            detail::IsCoreBuiltinToolName(spec.name)) {
           continue;
         }
         if (CliMatchesPositive(cli, spec.name)) result.emplace_back(spec.name);
@@ -1110,24 +1084,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                 std::move(done));
           },
           std::move(token), pike::AsyncCancelMode::kGracefulSettle);
-    case detail::ToolKind::kBashStop:
-      co_return co_await AwaitOwnedAsyncTool(
-          std::move(owner), call.request,
-          [req = call.request,
-           id = std::get<detail::BashStopArgs>(call.args).id](
-              Impl& cur, SingleToolCallback done) -> pike::AsyncOp {
-            return cur.bash_executor.StartStopJob(
-                id, [req, done = std::move(done)](
-                        pike::Result<detail::BashExecutor::StopResult>
-                            res) mutable {
-                  if (!done) return;
-                  done(res.has_value()
-                           ? bash_kernel::RenderBashStopToolOutcome(
-                                 req, res->completed, res->already_finished)
-                           : detail::FailOutcome(req, std::move(res.error())));
-                });
-          },
-          std::move(token));
     case detail::ToolKind::kAskUser: {
       auto handler = impl->question_handler;
       if (!handler) {
@@ -1433,14 +1389,6 @@ void ToolPipeline::SetOutputObserver(OutputObserver observer) {
 void ToolPipeline::SetProgressObserver(ProgressObserver observer) {
   impl_->codemode_executor.SetProgressObserver(std::move(observer));
 }
-void ToolPipeline::SetBackgroundJobStartedObserver(
-    BackgroundJobStartedObserver observer) {
-  impl_->bash_executor.SetStartedObserver(std::move(observer));
-}
-void ToolPipeline::SetBackgroundJobCompletedObserver(
-    BackgroundJobCompletedObserver observer) {
-  impl_->bash_executor.SetCompletedObserver(std::move(observer));
-}
 void ToolPipeline::SetApprovalHandler(ToolApprovalHandler handler) {
   impl_->approval_handler = std::move(handler);
 }
@@ -1460,24 +1408,6 @@ void ToolPipeline::ClearSessionGrants() { impl_->session_grants.clear(); }
 PolicyDisposition ToolPipeline::EvaluateApprovalRequest(
     const ToolApprovalRequest& request) const {
   return impl_->EvaluateApprovalRequest(request);
-}
-bool ToolPipeline::HasActiveBackgroundJobs() const {
-  return impl_->bash_executor.HasActiveJobs();
-}
-std::vector<BackgroundJobSnapshot> ToolPipeline::ActiveBackgroundJobs() const {
-  return impl_->bash_executor.ActiveSnapshots();
-}
-pike::Task<pike::Result<BackgroundJobCompleted>>
-ToolPipeline::StopBackgroundJob(std::string job_id) {
-  return impl_->bash_executor.StopJob(std::move(job_id));
-}
-pike::Task<std::vector<BackgroundJobCompleted>>
-ToolPipeline::StopAllBackgroundJobs() {
-  return impl_->bash_executor.StopAllJobs();
-}
-std::vector<BackgroundJobSnapshot>
-ToolPipeline::TerminateAllBackgroundJobsForTeardown(bool reset_ids) {
-  return impl_->bash_executor.TerminateAllForTeardown(reset_ids);
 }
 void ToolPipeline::UpdateWorkspaceRoot(std::string workspace_root) {
   impl_->ApplyWorkspaceRoot(std::move(workspace_root));
@@ -1529,10 +1459,7 @@ std::vector<std::string> ToolPipeline::AllToolNames() const {
   std::vector<std::string> names;
   names.reserve(builtins.size() + impl_->dynamic_tools.size());
   for (const detail::ToolSpec& spec : builtins) {
-    if (!spec.requires_background_tasks ||
-        impl_->config.bash.background_tasks_enabled) {
-      names.emplace_back(spec.name);
-    }
+    names.emplace_back(spec.name);
   }
   for (const auto& entry : impl_->dynamic_tools) {
     names.push_back(entry->schema.name);
@@ -1580,7 +1507,7 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
                 "ToolPipeline::RegisterTool requires a start callback for '" +
                     tool.schema.name + "'");
   }
-  if (detail::FindTool(tool.schema.name, true) != nullptr) {
+  if (detail::FindTool(tool.schema.name) != nullptr) {
     return Fail(ErrorCode::kAlreadyExists,
                 "dynamic tool '" + tool.schema.name +
                     "' conflicts with a built-in tool");
@@ -1704,7 +1631,7 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
 }
 
 std::string_view BuiltinToolPromptSnippet(std::string_view name) noexcept {
-  const detail::ToolSpec* spec = detail::FindTool(name, true);
+  const detail::ToolSpec* spec = detail::FindTool(name);
   return spec != nullptr ? spec->prompt_snippet : std::string_view{};
 }
 

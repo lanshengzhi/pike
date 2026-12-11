@@ -275,7 +275,6 @@ struct SessionChannel::Impl {
         .workspace_root = std::string{session_cwd},
         .bash =
             {
-                .background_tasks_enabled = options.background_tasks_enabled,
                 .shell_env = options.shell_env,
             },
         .codemode =

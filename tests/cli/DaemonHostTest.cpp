@@ -126,12 +126,10 @@ void PumpMs(EventLoop& loop, std::chrono::milliseconds ms) {
   (void)loop.RunUntil(t, EventLoop::Now() + ms + 2s);
 }
 
-std::string MakeMockBashTurn(std::string_view id, std::string_view cmd,
-                             bool background = false) {
+std::string MakeMockBashTurn(std::string_view id, std::string_view cmd) {
   pike::json::Writer arg_w;
   arg_w.BeginObject();
   arg_w.Field("command", cmd);
-  if (background) arg_w.Field("background", true);
   arg_w.EndObject();
 
   auto esc = [](std::string_view s) {
@@ -655,57 +653,52 @@ TEST_CASE(
 
 TEST_CASE(
     "Resident Daemon: unexpected disconnect interrupts run and cancels "
-    "interactions while keeping detached Background Jobs alive until "
-    "Quiescent") {
+    "interactions before idle TTL reaps the turn-settled session") {
   IsolatedCliEnv cli;
   EventLoop loop;
-  const std::string sse_dir = cli.Root() + "/bg_disconnect_sse";
+  const std::string sse_dir = cli.Root() + "/disconnect_sse";
   CreateDirectories(sse_dir);
   WriteFile(sse_dir + "/turn-0.sse",
-            MakeMockBashTurn("bg_1", "sleep 3.0 && echo bg-survived",
-                             /*background=*/true));
+            MakeMockBashTurn("cmd_1", "sleep 0.1 && echo first-done"));
   WriteFile(sse_dir + "/turn-1.sse",
-            MakeMockBashTurn("fg_2", "echo should-be-cancelled",
-                             /*background=*/false));
+            MakeMockBashTurn("cmd_2", "echo should-be-cancelled"));
   WriteFile(sse_dir + "/turn-2.sse", MakeMockSimpleText("unreachable"));
 
   ScopedTestDaemon daemon{loop,
                           cli,
-                          {"--idle-ttl", "200ms", "--no-mcp"},
+                          {"--idle-ttl", "400ms", "--no-mcp"},
                           {"PIKE_MOCK_SSE_DIR=" + sse_dir}};
 
-  // Attach keyed session with background_tasks + approval_required.
+  // Attach keyed session with approval_required.
   {
     HostTestClient c{loop};
     REQUIRE(c.ConnectUnix(daemon.sock));
-    c.SendRequest("att-bg", "daemon_attach", [&](json::Writer& w) {
-      w.Field("key", "bg-key");
+    c.SendRequest("att-1", "daemon_attach", [&](json::Writer& w) {
+      w.Field("key", "disc-key");
       w.Field("protocol_version", kHostProtocolVersion);
       w.BeginObject("session_spec");
       w.Field("session_mode", "in_memory");
       w.Field("cwd", cli.Root());
       w.Field("provider", "mock");
       w.Field("no_mcp", true);
-      w.Field("background_tasks", true);
       w.BeginObject("execution_policy");
       w.Field("preset", "approval_required");
       w.EndObject();
       w.EndObject();
     });
-    REQUIRE(ParseJson(c.WaitResponse("att-bg")).GetBool("success") == true);
+    REQUIRE(ParseJson(c.WaitResponse("att-1")).GetBool("success") == true);
     (void)c.WaitEvent("snapshot");
 
-    c.SendRequest("p-bg", "submit_prompt", [](json::Writer& w) {
-      w.Field("prompt", "start background job then blocked tool");
+    c.SendRequest("p-1", "submit_prompt", [](json::Writer& w) {
+      w.Field("prompt", "run first tool then blocked tool");
     });
-    REQUIRE(ParseJson(c.WaitResponse("p-bg")).GetBool("success") == true);
+    REQUIRE(ParseJson(c.WaitResponse("p-1")).GetBool("success") == true);
 
-    // Approve first call (starts detached background job).
     const auto hr1 = ParseJson(c.WaitHostRequest("tool_approval"));
     c.SendHostResponseOk(hr1.GetString("id").value_or(""), [](json::Writer& w) {
       w.Field("decision", "accept");
     });
-    (void)c.WaitPatch("background_job_started");
+    (void)c.WaitPatch("tool_completed");
 
     // Wait for second call to block on tool_approval, then abruptly disconnect!
     const auto hr2 = ParseJson(c.WaitHostRequest("tool_approval"));
@@ -713,31 +706,19 @@ TEST_CASE(
     c.AbruptClose();
   }
 
-  // Wait longer than --idle-ttl (200ms) while the 500ms background job is
-  // still running: keyed session must NOT be evicted while non-Quiescent.
-  PumpMs(loop, 260ms);
-  {
-    HostTestClient ctl{loop};
-    REQUIRE(ctl.ConnectUnix(daemon.sock));
-    ctl.SendRequest("ls-mid", "daemon_list_sessions");
-    const auto ls = ParseJson(ctl.WaitResponse("ls-mid"));
-    CHECK(RequireArray(JsonPath(ls, "data"), "sessions").size() == 1U);
-  }
-
   // Re-attach cleanly: pending_interactions must be empty (cancelled on
-  // disconnect) and run must not be hung.
+  // disconnect) and run must settle as aborted rather than hanging.
   {
     HostTestClient c2{loop};
     REQUIRE(c2.ConnectUnix(daemon.sock));
     c2.SendRequest("att-re", "daemon_attach", [&](json::Writer& w) {
-      w.Field("key", "bg-key");
+      w.Field("key", "disc-key");
       w.Field("protocol_version", kHostProtocolVersion);
       w.BeginObject("session_spec");
       w.Field("session_mode", "in_memory");
       w.Field("cwd", cli.Root());
       w.Field("provider", "mock");
       w.Field("no_mcp", true);
-      w.Field("background_tasks", true);
       w.BeginObject("execution_policy");
       w.Field("preset", "approval_required");
       w.EndObject();
@@ -749,15 +730,13 @@ TEST_CASE(
     const auto snap = ParseJson(c2.WaitEvent("snapshot"));
     const auto s = RequireField(snap, "snapshot");
     CHECK(RequireArray(s, "pending_interactions").empty());
-    // Wait for the detached background job to finish if still active.
-    if (!RequireArray(s, "active_background_jobs").empty()) {
-      (void)c2.WaitPatch("background_job_finished");
-    }
+    CHECK(s.GetBool("turn_settled") == true);
+    CHECK(s.GetString("last_outcome") == "aborted");
   }
 
-  // Now that the session is detached and Quiescent, --idle-ttl (200ms) reaps
-  // it cleanly.
-  PumpMs(loop, 350ms);
+  // Now that the session is detached and turn-settled, --idle-ttl (400ms)
+  // reaps it cleanly.
+  PumpMs(loop, 500ms);
   {
     HostTestClient ctl{loop};
     REQUIRE(ctl.ConnectUnix(daemon.sock));

@@ -164,7 +164,6 @@ struct DaemonRequestWire {
   std::string session_name{};
   bool has_runtime_flags{false};
   std::optional<bool> offline{};
-  std::optional<bool> background_tasks{};
   std::vector<std::string> tools{};
   std::vector<std::string> exclude_tools{};
   std::optional<std::string> codemode_mode{};
@@ -217,7 +216,6 @@ struct DaemonRequestWire {
         Field("session_name", &T::session_name),
         Field("has_runtime_flags", &T::has_runtime_flags),
         Field("offline", &T::offline),
-        Field("background_tasks", &T::background_tasks),
         Field("tools", &T::tools),
         Field("exclude_tools", &T::exclude_tools),
         Field("codemode_mode", &T::codemode_mode),
@@ -480,7 +478,6 @@ pike::frontend::SessionSpec ResolveRequestSessionSpec(
   if (!req.models.empty()) spec.models = req.models;
   if (req.thinking.has_value()) spec.thinking = req.thinking;
   if (req.offline.has_value()) spec.offline = *req.offline;
-  spec.background_tasks = req.background_tasks.value_or(is_host_attach);
   spec.allow_interactions = is_host_attach;
   if (req.history_projection.has_value()) {
     spec.history_projection = *req.history_projection;
@@ -807,7 +804,6 @@ struct DaemonServer::Impl {
     std::string canonical_session_dir{};
     std::string session_arg{};
     bool persisted{false};
-    bool background_tasks_enabled{false};
     bool has_spec_profile{false};
     pike::frontend::SessionChannel::ToolFlags tools{};
     std::optional<pike::tools::CodemodePolicy> codemode{};
@@ -1192,7 +1188,7 @@ struct DaemonServer::Impl {
     if (sess.attached_client_id.has_value()) return false;
     if (sess.active_run.has_value()) return false;
     if (sess.channel == nullptr) return false;
-    return sess.channel->Snapshot().quiescent();
+    return sess.channel->Snapshot().turn_settled();
   }
 
   void EraseSession(const std::string& key) {
@@ -1591,7 +1587,7 @@ struct DaemonServer::Impl {
         const bool pending_ephemeral_reap =
             s->ephemeral && !s->attached_client_id.has_value() &&
             !s->active_run.has_value() && s->channel != nullptr &&
-            s->channel->Snapshot().quiescent();
+            s->channel->Snapshot().turn_settled();
         if (!IsEvictable(*s) && !pending_ephemeral_reap) continue;
         if (victim_key.empty() || s->last_activity_seq < oldest_seq) {
           victim_key = k;
@@ -1605,7 +1601,7 @@ struct DaemonServer::Impl {
             pike::StrCat({"daemon session capacity reached (max_sessions=",
                           std::to_string(options.max_sessions),
                           "; all hosted sessions are busy, attached, or "
-                          "non-quiescent)"}));
+                          "not turn-settled)"}));
       }
       EraseSession(victim_key);
       evicted = true;
@@ -1643,7 +1639,6 @@ struct DaemonServer::Impl {
                 : std::string{},
         .persisted = opts.session.mode !=
                      pike::session::SessionOpenSpec::Mode::kInMemory,
-        .background_tasks_enabled = opts.background_tasks_enabled,
         .has_spec_profile =
             req.session_spec.has_value() || req.has_runtime_flags,
         .tools = opts.tools,
@@ -1893,20 +1888,6 @@ struct DaemonServer::Impl {
             pike::ErrorCode::kInvalidArgument,
             "keyed session '" + sess.key + "' --session-dir mismatch");
       }
-    }
-
-    const bool check_bg = req.session_spec.has_value() ||
-                          req.background_tasks.has_value() ||
-                          req.type == "daemon_attach";
-    if (check_bg && req_opts.background_tasks_enabled !=
-                        sess.creation.background_tasks_enabled) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "keyed session '" + sess.key +
-              "' tool exposure mismatch (background tasks enabled=" +
-              (sess.creation.background_tasks_enabled ? "true" : "false") +
-              ", request=" +
-              (req_opts.background_tasks_enabled ? "true" : "false") + ")");
     }
 
     if (req.session_spec.has_value() || req.has_runtime_flags) {
@@ -2735,9 +2716,7 @@ struct DaemonServer::Impl {
                       "is_streaming",
                       snap.status == pike::session::SessionStatus::kRunning);
                   w.Field("attached", s->attached_client_id.has_value());
-                  w.Field("quiescent", snap.quiescent());
-                  w.Field("active_background_jobs",
-                          snap.active_background_jobs.size());
+                  w.Field("turn_settled", snap.turn_settled());
                   w.Field("idle_ms", idle_ms);
                   w.Field("message_count", snap.records.size());
                   w.EndObject();
@@ -4139,7 +4118,7 @@ std::string FormatDaemonHelp() {
          "[--model <pattern>] [--json] <prompt...>\n"
          "\n"
          "Start governance options:\n"
-         "  --idle-ttl <duration|0>   Expire idle detached Quiescent keyed "
+         "  --idle-ttl <duration|0>   Expire idle detached Settled keyed "
          "sessions (default: 30m; 0 disables)\n"
          "  --max-sessions <n>        Maximum concurrently hosted sessions "
          "(default: 16; positive integer)\n"

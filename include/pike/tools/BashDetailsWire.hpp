@@ -18,17 +18,15 @@ struct BudgetUsage {
 };
 
 // Strictly body-free SSOT wire struct serialized via `pike::json` into
-// `ToolExecutionRecord::details_json` on every terminal and `detached` bash
-// outcome, and consumed directly by frontends (`RenderBashCard`).
+// `ToolExecutionRecord::details_json` on every terminal bash outcome, and
+// consumed directly by frontends (`RenderBashCard`).
 struct BashDetailsWire {
   std::string execution_stop{};
-  std::optional<std::string> job_id{};
   std::optional<int> exit_code{};
   std::optional<int> signal{};
   std::optional<std::string> signal_name{};
   std::uint64_t wall_time_ms{0};
-  std::optional<std::uint64_t> foreground_timeout_ms{};
-  std::optional<std::uint64_t> requested_timeout_ms{};
+  std::optional<std::uint64_t> timeout_ms{};
   bool orphaned_processes_killed{false};
   bool truncated{false};
   bool binary{false};
@@ -47,13 +45,6 @@ struct BashDetailsWire {
 
 // Formats a millisecond duration as concise seconds (`120s`, `0.1s`, `2.5s`).
 [[nodiscard]] std::string FormatDurationSeconds(std::uint64_t ms);
-
-// Formats a human-readable status phrase from typed bash completion metadata
-// (e.g. `exited with code 1`, `terminated by signal SIGKILL (137)`,
-// `timed out`, `stopped`).
-[[nodiscard]] std::string DescribeBashStopStatus(
-    std::string_view execution_stop, std::optional<int> exit_code,
-    std::optional<int> signal, std::optional<std::string_view> signal_name);
 
 }  // namespace pike::tools::bash_kernel
 
@@ -77,13 +68,11 @@ struct JsonStruct<pike::tools::bash_kernel::BashDetailsWire> {
     using T = pike::tools::bash_kernel::BashDetailsWire;
     return std::tuple{
         Field("execution_stop", &T::execution_stop),
-        Field("job_id", &T::job_id),
         Field("exit_code", &T::exit_code),
         Field("signal", &T::signal),
         Field("signal_name", &T::signal_name),
         Field("wall_time_ms", &T::wall_time_ms),
-        Field("foreground_timeout_ms", &T::foreground_timeout_ms),
-        Field("requested_timeout_ms", &T::requested_timeout_ms),
+        Field("timeout_ms", &T::timeout_ms),
         Field("orphaned_processes_killed", &T::orphaned_processes_killed),
         Field("truncated", &T::truncated),
         Field("binary", &T::binary),

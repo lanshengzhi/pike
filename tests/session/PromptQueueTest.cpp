@@ -430,11 +430,47 @@ TEST_CASE(
 
     REQUIRE(PumpUntil(
         loop,
-        [&] { return run_finished_count == 1 && run.coordinator.quiescent(); },
+        [&] {
+          return run_finished_count == 1 && run.coordinator.turn_settled();
+        },
         3s));
     rf_sub.Reset();
     CHECK_FALSE(prompt_ran_during_compact);
     CHECK(LastAssistantText(run.coordinator.Snapshot()) ==
           "handled after compaction");
   }
+}
+
+TEST_CASE(
+    "PromptQueue: InterruptRun clear_user_queue discards queued prompts") {
+  EventLoop loop;
+  TempDir ws;
+  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+  ManualStreamRuntime manual{77};
+  auto c = OpenInMemorySession(loop, manual.Runtime(), pipe, "s-int-clear-q",
+                               {.model = "mock-model"});
+  StreamRecorder rec{*c};
+  std::optional<RunFinished> rf;
+  auto sub = OnPatch<RunFinished>(*c, [&](const auto& f) { rf = f; });
+
+  REQUIRE(c->Submit(SubmitPrompt{"in flight"}).has_value());
+  REQUIRE(manual.Streams().size() == 1U);
+  manual.EmitEvent(manual.Streams()[0].op, TextDelta{"partial"});
+  REQUIRE(c->Submit(SubmitPrompt{.prompt = "queued steer",
+                                 .delivery = PromptDelivery::kSteer})
+              .has_value());
+  REQUIRE(c->Submit(SubmitPrompt{.prompt = "queued followup",
+                                 .delivery = PromptDelivery::kFollowUp})
+              .has_value());
+  REQUIRE(c->Snapshot().queued_prompts.size() == 2U);
+
+  REQUIRE(c->Submit(InterruptRun{.clear_user_queue = true}).has_value());
+  REQUIRE(rf.has_value());
+  CHECK(rf->outcome == RunOutcome::kAborted);
+  CHECK(c->Snapshot().last_outcome == RunOutcome::kAborted);
+  CHECK(c->Snapshot().queued_prompts.empty());
+  CHECK(c->turn_settled());
+  CHECK_FALSE(c->HasActiveWork());
+  sub.Reset();
+  VerifyPatchesMatchSnapshot(rec, c->Snapshot());
 }

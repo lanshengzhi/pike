@@ -28,7 +28,7 @@ Every NDJSON line is a JSON object carrying `"type"`:
 - **Milestone 2 additive capabilities (`protocol_version: 1`)**:
   - `plan_mode`: session-scoped **Plan Mode**, `set_plan_mode`, `/plan`, and read-only **Tool Pipeline** ceiling (`ADR-0006`).
   - `structured_questions`: `ask_user` **Structured Question** **Interaction Requests**, `host_request(structured_question)`, validation retries, and cancellation (`ADR-0006`).
-  - `branch_rollback`: durable in-place `switch_branch` rollback by `turn_id` or `null` pre-genesis target with `stop_background_jobs` and full branch-replay state (`ADR-0007`).
+  - `branch_rollback`: durable in-place `switch_branch` rollback by `turn_id` or `null` pre-genesis target with full branch-replay state (`ADR-0007`).
   - `fork_session`: snapshot-safe concurrent `daemon_fork_session` / `fork_session` supporting `up_to_turn_id`, `up_to_entry_id`, and `target_cwd` (`ADR-0007`).
   - `context_handoff`: atomic, idempotent `inject_history` **Context Handoff** records (`ADR-0007`).
 
@@ -36,7 +36,7 @@ Every NDJSON line is a JSON object carrying `"type"`:
 
 - `full`: full **Read Model** `records`, `lineage`, and `labels`
 - `active_window`: effective post-compaction active-branch window
-- `metadata_only`: empty `records`/`lineage`/`labels` arrays alongside `record_count`, `retained_turn_ids`, `active_cursor`, `has_committed_genesis`, `plan_mode`, `todo_list`, `proposed_plan`, runtime/MCP/trust state, `pending_interactions`, active tools, and **Background Jobs**
+- `metadata_only`: empty `records`/`lineage`/`labels` arrays alongside `record_count`, `retained_turn_ids`, `active_cursor`, `has_committed_genesis`, `plan_mode`, `todo_list`, `proposed_plan`, runtime/MCP/trust state, `pending_interactions`, active tools, and `turn_settled`
 
 Routine `daemon_attach` connections can stay lightweight on `metadata_only` and call `get_history` on demand to invoke `EnsureFullHistoryLoaded()` and receive the full active-branch **Read Model** snapshot (`history_projection: "full"`, `has_deferred_prefix: false`, complete `records`, `lineage`, `labels`, and open `pending_interactions`) without changing the attachment's default projection mode.
 
@@ -63,11 +63,16 @@ Routine `daemon_attach` connections can stay lightweight on `metadata_only` and 
   - Cancelled: `{ "outcome": "cancelled" }` triggers **Interrupt** → **Aborted**, emitting `interaction_cancelled` (`kind: "structured_question"`) and `run_finished` (`outcome: "aborted"`).
 - **Headless Core** validates answers before popping the pending interaction (`question_id`, `required`, `min_selections`, `allow_custom_answer == false`). Invalid answers return `error_code: "validation_error"` and leave the interaction open in `pending_interactions` so the **External Host** can retry on the same `host_request.id`.
 
+## Command Execution (`bash`, `ADR-0011`)
+
+- `bash` uses a synchronous contract: `{ "command": string, "timeout"?: number }`. There is no `background` parameter, no `bash_stop` tool, and no default timeout; an explicit positive `timeout` (in seconds) bounds execution before the process group is terminated (`SIGTERM` → grace → `SIGKILL`).
+- Tool results carry bounded sanitized output (spilling overflow to disk) and body-free `BashDetailsWire` metadata (`execution_stop`, `exit_code`/`signal`, `wall_time_ms`, optional `timeout_ms`, and spill metadata).
+
 ## Branch Rollback, Snapshot Fork, Context Handoff, and Compaction (`ADR-0007`)
 
 ### Durable In-Place Branch Rollback (`switch_branch`)
 
-- `switch_branch` accepts `record_id` (including explicit `null` or empty string for pre-genesis thread start) or `turn_id` (resolving to the last committed record of that **Prompt Run** on the active lineage), optional branch-summary parameters, and `stop_background_jobs: bool` (default `false`; when `true`, terminates active **Background Jobs** before switching).
+- `switch_branch` accepts `record_id` (including explicit `null` or empty string for pre-genesis thread start) or `turn_id` (resolving to the last committed record of that **Prompt Run** on the active lineage) and optional branch-summary parameters.
 - Appends a durable **Branch Head** record (`type: "branch_head"`, `target_id: "<record_id>" | null`) to the same **Session Locator** so rollback survives eviction and restart, and emits `branch_switched` with full branch-replayed state (`active_cursor`, `lineage`, `session_name`, `provider`, `model`, `thinking_level`, `plan_mode`, `todo_list`, `proposed_plan`, `compaction_count`).
 
 ### Snapshot-Safe Concurrent Fork (`daemon_fork_session` / `fork_session`)
@@ -110,7 +115,7 @@ Deterministic Milestone 1 and Milestone 2 **Mock Adapter** **Host Protocol** tra
 - `07_daemon_workspace_snapshot_undecided_and_trusted.jsonl`: `daemon_probe` and undecided → trusted `daemon_workspace_snapshot`
 - `08_plan_mode_and_read_only_ceiling.jsonl`: `set_plan_mode`, `/plan [on|off|<prompt>]`, `plan_mode_changed`, `metadata_only` `plan_mode` projection, and read-only ceiling (`write` hard-deny, `bash` mandatory approval)
 - `09_planning_tools_and_structured_questions.jsonl`: `update_todo` (`todo_list_updated`), chunked streaming `propose_plan` (`proposed_plan_delta` + `proposed_plan_committed`), and `ask_user` (`host_request(structured_question)`, `validation_error` retry, valid answer, and cancel-to-**Aborted**)
-- `10_branch_rollback_and_restart_durability.jsonl`: durable in-place `switch_branch` rollback by `turn_id` (with `stop_background_jobs: true` and full branch-replay `branch_switched`) and `null` pre-genesis rollback persisting across restart
+- `10_branch_rollback_and_restart_durability.jsonl`: durable in-place `switch_branch` rollback by `turn_id` (with full branch-replay `branch_switched`) and `null` pre-genesis rollback persisting across restart
 - `11_concurrent_fork_and_context_handoff.jsonl`: `daemon_ping` + `daemon_attach` M2 capabilities, idempotent `inject_history` **Context Handoff**, and concurrent mid-run `daemon_fork_session` / `fork_session` with `up_to_turn_id` and `target_cwd`
 - `12_compaction_and_full_history_hydration.jsonl`: `metadata_only` `daemon_attach`, manual `noop` and `completed` **Context Compaction** (`compact_session` and `/compact`), and on-demand full history hydration (`get_history`)
 

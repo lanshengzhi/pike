@@ -11,20 +11,11 @@
 
 namespace pike::tools::bash_kernel {
 
-// Single authoritative Wire Structs for `bash` and `bash_stop`.
+// Single authoritative Wire Struct for `bash`.
 struct BashArgs {
   std::string command{};
   std::optional<double> timeout{};
-  std::optional<bool> background{};
 };
-
-struct BashStopArgs {
-  std::string id{};
-};
-
-constexpr std::uint64_t kDefaultForegroundYieldMs = 120'000U;
-constexpr std::uint64_t kMaxForegroundYieldMs = 1'800'000U;
-constexpr std::size_t kDefaultMaxBackgroundJobs = 32U;
 
 constexpr std::uint64_t kDefaultMaxLines = 2'000U;
 constexpr std::uint64_t kDefaultMaxChars = 50'000U;
@@ -59,14 +50,7 @@ struct OrphanedPipe {
   int shell_exit_code{0};
 };
 
-struct Detached {
-  std::string job_id{};
-  bool auto_backgrounded{false};
-};
-
-struct Aborted {
-  bool still_stopping{false};
-};
+struct Aborted {};
 
 struct SpawnFailed {
   int err_no{0};
@@ -74,7 +58,7 @@ struct SpawnFailed {
 };
 
 using ExecutionStop = std::variant<Exited, Signaled, TimedOut, OrphanedPipe,
-                                   Detached, Aborted, SpawnFailed>;
+                                   Aborted, SpawnFailed>;
 
 struct BashOutputSummary {
   std::string body{};
@@ -92,12 +76,8 @@ struct BashOutputSummary {
 
 struct BashOutcome {
   ExecutionStop stop{Exited{0}};
-  std::optional<std::string> job_id{};
   std::uint64_t wall_time_ms{0};
-  std::optional<std::uint64_t> foreground_timeout_ms{};
-  std::optional<std::uint64_t> requested_timeout_ms{};
-  bool timeout_clamped{false};
-  std::string extra_note{};
+  std::optional<std::uint64_t> timeout_ms{};
   BashOutputSummary output{};
 };
 

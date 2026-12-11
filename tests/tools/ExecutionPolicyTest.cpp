@@ -211,7 +211,6 @@ TEST_CASE(
 
   ToolPipeline pipe{loop,
                     {.workspace_root = ws.Path(),
-                     .bash = {.background_tasks_enabled = true},
                      .execution_policy = policy,
                      .approval_handler = RecordingHandler(
                          prompts, [](const ToolApprovalRequest&) {
@@ -294,19 +293,24 @@ TEST_CASE(
           .has_value());
   pipe.ApplyMcpAutoActivation(true);
 
-  // tool_search and bash_stop ALWAYS auto-allow even when all categories deny.
+  // tool_search and ask_user ALWAYS auto-allow even when all categories deny.
   auto ts = ExecuteBatchSync(
       loop, pipe, Reqs{EpReq("ts1", "tool_search", R"({"query":"tasks"})")});
   REQUIRE(ts.size() == 1U);
   CHECK(ts[0].success);
   CHECK(prompts.empty());
 
-  auto bs = ExecuteBatchSync(
-      loop, pipe, Reqs{EpReq("bs1", "bash_stop", R"({"id":"bg_999"})")});
-  REQUIRE(bs.size() == 1U);
-  // Fails with kNotFound (ran past the gate!), NOT kPermissionDenied.
-  CHECK(bs[0].error.code == ErrorCode::kNotFound);
+  const std::string ask_args =
+      R"({"questions":[{"id":"q1","header":"H","question":"Q?"}]})";
+  auto au =
+      ExecuteBatchSync(loop, pipe, Reqs{EpReq("au1", "ask_user", ask_args)});
+  REQUIRE(au.size() == 1U);
+  // Ran past the approval gate (no question handler installed -> soft
+  // non_interactive result), never opening a Tool Approval prompt.
   CHECK(prompts.empty());
+  REQUIRE(au[0].structured_json.has_value());
+  CHECK(ParseJson(*au[0].structured_json).GetString("error") ==
+        "non_interactive");
 
   // Deferred tool_call resolves target identity, mcp_server, and read_only
   // before hitting the gate.

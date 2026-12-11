@@ -18,7 +18,6 @@ struct BuiltinToolCall {
     kWrite,
     kEdit,
     kBash,
-    kBashStop,
     kGrep,
     kFind,
     kLs,
@@ -29,7 +28,6 @@ struct BuiltinToolCall {
   std::optional<std::string> path{};
   std::optional<std::string> content{};
   std::optional<std::string> command{};
-  std::optional<std::string> id{};
   std::optional<std::string> pattern{};
   std::optional<std::string> glob{};
   std::optional<std::string> query{};

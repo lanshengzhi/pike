@@ -8,7 +8,6 @@
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
-#include "pike/tools/BackgroundJob.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/StructuredQuestion.hpp"
 
@@ -68,19 +67,17 @@ struct ShellEnv {
 };
 
 struct BashConfig {
-  // Gates advertisement and acceptance of `bash`'s `background` parameter
-  // and the companion `bash_stop` tool.
-  bool background_tasks_enabled{false};
   // Session-scoped environment overrides and PATH prefix applied exclusively to
   // Command Execution child processes spawned by this pipeline.
   ShellEnv shell_env{};
-  // Effective foreground timeout for bash calls that pass no explicit
-  // `timeout`. Defaults to 120s; zero explicitly disables the default.
-  std::chrono::milliseconds default_timeout{std::chrono::seconds{120}};
+  // Optional default timeout for bash calls that pass no explicit `timeout`.
+  // Defaults to 0 (no default timeout); only an explicit `timeout` argument
+  // or a positive override here bounds execution.
+  std::chrono::milliseconds default_timeout{0};
   // Uniform process-group SIGTERM -> SIGKILL grace window for `bash`
   // timeouts and operator interrupts.
   std::chrono::milliseconds termination_grace{std::chrono::milliseconds{2000}};
-  // Maximum time an operator-interrupted foreground `bash` call waits for
+  // Maximum time an operator-interrupted `bash` call waits for
   // graceful exit output before settling as `Aborted` with partial output
   // while `ProcDriver` finishes reaping asynchronously.
   std::chrono::milliseconds interrupt_settle_wait{
@@ -88,12 +85,6 @@ struct BashConfig {
   // Post-`pidfd`-exit pipe drain window before killing surviving
   // pipe-holding descendants and classifying the run as `OrphanedPipe`.
   std::chrono::milliseconds orphan_pipe_drain{std::chrono::milliseconds{200}};
-  // Initial observation window for explicit `background: true` commands;
-  // processes finishing within this window return synchronously with no job.
-  std::chrono::milliseconds background_launch_window{
-      std::chrono::milliseconds{2000}};
-  // Maximum concurrent running background jobs per session.
-  std::size_t max_background_jobs{32U};
   // Bash inline output budget (`Read Budget`-aligned defaults).
   std::uint64_t max_output_lines{2000U};
   std::uint64_t max_output_chars{50'000U};
@@ -301,10 +292,6 @@ class ToolPipeline {
       std::function<void(const ToolCallRequest&, ExecutionPhase)>;
   using OutputObserver = std::function<void(const ToolOutputChunk&)>;
   using ProgressObserver = std::function<void(const ToolProgressUpdate&)>;
-  using BackgroundJobStartedObserver =
-      std::function<void(const BackgroundJobSnapshot&)>;
-  using BackgroundJobCompletedObserver =
-      std::function<void(const BackgroundJobCompleted&)>;
   using ToolApprovalHandler =
       std::function<pike::Task<pike::Result<ToolApprovalDecision>>(
           ToolApprovalRequest, pike::CancelToken)>;
@@ -330,8 +317,6 @@ class ToolPipeline {
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ProgressObserver progress_observer{};
-    BackgroundJobStartedObserver background_job_started_observer{};
-    BackgroundJobCompletedObserver background_job_completed_observer{};
     pike::OffloadPool* offload_pool{nullptr};
   };
 
@@ -377,9 +362,6 @@ class ToolPipeline {
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
   void SetProgressObserver(ProgressObserver observer);
-  void SetBackgroundJobStartedObserver(BackgroundJobStartedObserver observer);
-  void SetBackgroundJobCompletedObserver(
-      BackgroundJobCompletedObserver observer);
   void SetApprovalHandler(ToolApprovalHandler handler);
   void SetQuestionHandler(StructuredQuestionHandler handler);
 
@@ -389,18 +371,6 @@ class ToolPipeline {
   void ClearSessionGrants();
   [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(
       const ToolApprovalRequest& request) const;
-
-  [[nodiscard]] bool HasActiveBackgroundJobs() const;
-  [[nodiscard]] std::vector<BackgroundJobSnapshot> ActiveBackgroundJobs() const;
-  [[nodiscard]] pike::Task<pike::Result<BackgroundJobCompleted>>
-  StopBackgroundJob(std::string job_id);
-  [[nodiscard]] pike::Task<std::vector<BackgroundJobCompleted>>
-  StopAllBackgroundJobs();
-  // Immediately terminates all remaining session background jobs, suppresses
-  // late completion observers, optionally resets monotonic job IDs (`bg_1`),
-  // and returns snapshots of the jobs that were running when terminated.
-  [[nodiscard]] std::vector<BackgroundJobSnapshot>
-  TerminateAllBackgroundJobsForTeardown(bool reset_ids = true);
 
   // Re-roots the pipeline when the session's workspace changes (settings
   // reload, project trust, cross-cwd resume): re-canonicalizes

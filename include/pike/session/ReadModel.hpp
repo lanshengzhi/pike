@@ -15,7 +15,6 @@
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
-#include "pike/tools/BackgroundJob.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/McpHost.hpp"
 
@@ -110,9 +109,6 @@ struct ActiveToolExecution {
   std::optional<std::string> awaiting_interaction_id{};
   bool operator==(const ActiveToolExecution&) const = default;
 };
-
-// Projected state of one session-scoped detached Background Job.
-using ActiveBackgroundJob = pike::tools::BackgroundJobSnapshot;
 
 enum class ReadToolStream : std::uint8_t {
   kStdout = 0,
@@ -268,7 +264,6 @@ struct ReadModelBase {
   std::string streaming_reasoning{};
   std::vector<StreamingToolCall> streaming_tool_calls{};
   std::vector<ActiveToolExecution> active_tools{};
-  std::vector<ActiveBackgroundJob> active_background_jobs{};
   // Active declarative Execution Policy governing Tool Pipeline calls.
   // Strictly orthogonal to Project Trust (`resources.project_trusted`).
   pike::tools::ExecutionPolicy execution_policy{};
@@ -315,21 +310,9 @@ struct ReadModelBase {
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
   // behind; that state is idle but NOT turn-settled, and the next run delivers
-  // it. Interactive input stays unlocked whenever turn_settled() is true, even
-  // while detached Background Jobs are running.
+  // it. Interactive input stays unlocked whenever turn_settled() is true.
   [[nodiscard]] bool turn_settled() const noexcept {
     return status != SessionStatus::kRunning && queued_prompts.empty();
-  }
-
-  // True whenever one or more session-scoped Background Jobs are running.
-  [[nodiscard]] bool has_active_background_jobs() const noexcept {
-    return !active_background_jobs.empty();
-  }
-
-  // True when the session is both turn-settled and has no running Background
-  // Jobs.
-  [[nodiscard]] bool quiescent() const noexcept {
-    return turn_settled() && !has_active_background_jobs();
   }
 
   // Alias preserving existing Settled (turn-settled) semantics.
@@ -341,7 +324,6 @@ struct ReadModelBase {
 struct PromptAdmitted {
   static constexpr std::string_view kKind = "prompt_admitted";
   std::string prompt{};
-  bool synthetic{false};
   std::string turn_id{};
   bool operator==(const PromptAdmitted&) const = default;
 };
@@ -424,18 +406,6 @@ struct ToolCompleted {
   std::string timestamp{};
   std::optional<std::string> turn_id{};
   bool operator==(const ToolCompleted&) const = default;
-};
-
-struct BackgroundJobStarted {
-  static constexpr std::string_view kKind = "background_job_started";
-  ActiveBackgroundJob job{};
-  bool operator==(const BackgroundJobStarted&) const = default;
-};
-
-struct BackgroundJobFinished {
-  static constexpr std::string_view kKind = "background_job_finished";
-  pike::tools::BackgroundJobSummary job{};
-  bool operator==(const BackgroundJobFinished&) const = default;
 };
 
 // Incremental output chunk from an active RunUserBash command.
@@ -734,11 +704,10 @@ using ReadModelPatchPayload = std::variant<
     PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
     AssistantReasoningDelta, AssistantToolCallDelta, RecordAppended,
     ToolStarted, ToolOutputDelta, ToolProgressUpdated, ToolPhaseChanged,
-    ToolCompleted, BackgroundJobStarted, BackgroundJobFinished,
-    UserBashOutputDelta, UserBashFinished, BranchSwitched, InterruptRequested,
-    RecoveryRetryScheduled, RecoveryRetryCountdown, RecoveryRetryStarted,
-    CompactionStarted, CompactionFinished, CompactionCompleted,
-    SessionSettingsChanged, RunFinished, SessionReplaced,
+    ToolCompleted, UserBashOutputDelta, UserBashFinished, BranchSwitched,
+    InterruptRequested, RecoveryRetryScheduled, RecoveryRetryCountdown,
+    RecoveryRetryStarted, CompactionStarted, CompactionFinished,
+    CompactionCompleted, SessionSettingsChanged, RunFinished, SessionReplaced,
     SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
     TurnTelemetryUpdated, ExecutionPolicyChanged, PlanModeChanged,
     InteractionOpened, InteractionResolved, TodoListUpdated, ProposedPlanDelta,

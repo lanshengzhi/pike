@@ -84,25 +84,7 @@ struct JsonStruct<pike::tools::bash_kernel::BashArgs> {
               {.description = "Shell command to execute", .required = true}),
         Field("timeout", &T::timeout,
               {.description =
-                   "Optional positive timeout in seconds (foreground default: "
-                   "120s, clamped to 1800s)"}),
-        Field("background", &T::background,
-              {.description =
-                   "Optional boolean: run as a session background job after a "
-                   "short launch observation window"}),
-    };
-  }
-};
-
-template <>
-struct JsonStruct<pike::tools::bash_kernel::BashStopArgs> {
-  static constexpr auto Fields() noexcept {
-    using T = pike::tools::bash_kernel::BashStopArgs;
-    return std::tuple{
-        Field("id", &T::id,
-              {.description = "Identifier of the running background job to "
-                              "stop (e.g. 'bg_1')",
-               .required = true}),
+                   "Timeout in seconds (optional, no default timeout)"}),
     };
   }
 };
@@ -512,7 +494,6 @@ static_assert(pike::json::IsValidWireStruct<WriteArgs>());
 static_assert(pike::json::IsValidWireStruct<EditPair>());
 static_assert(pike::json::IsValidWireStruct<EditArgs>());
 static_assert(pike::json::IsValidWireStruct<BashArgs>());
-static_assert(pike::json::IsValidWireStruct<BashStopArgs>());
 static_assert(pike::json::IsValidWireStruct<GrepParams>());
 static_assert(pike::json::IsValidWireStruct<FindParams>());
 static_assert(pike::json::IsValidWireStruct<LsParams>());
@@ -530,10 +511,6 @@ static_assert(pike::json::IsValidWireStruct<TodoItemArg>());
 static_assert(pike::json::IsValidWireStruct<UpdateTodoArgs>());
 static_assert(pike::json::IsValidWireStruct<ProposePlanArgs>());
 
-constexpr bool ExcludeBackgroundField(std::string_view key) noexcept {
-  return key != "background";
-}
-
 constexpr bool ExcludeStructuredField(std::string_view key) noexcept {
   return key != "structured";
 }
@@ -545,12 +522,9 @@ std::string_view CachedSchema() {
   return kSchema;
 }
 
-constexpr std::array<std::string_view, 9> kDefaultActiveToolsForegroundOnly = {
+constexpr std::array<std::string_view, 9> kDefaultActiveTools = {
     "read", "bash",     "edit",        "write",       "grep",
     "find", "ask_user", "update_todo", "propose_plan"};
-constexpr std::array<std::string_view, 10> kDefaultActiveToolsWithBackground = {
-    "read", "bash", "bash_stop", "edit",        "write",
-    "grep", "find", "ask_user",  "update_todo", "propose_plan"};
 
 template <typename T>
 pike::Result<T> ParseArgs(std::string_view tool, std::string_view arguments,
@@ -739,7 +713,7 @@ bool LooksLikeMalformedJsonObject(std::string_view raw) noexcept {
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
-  static const std::array<ToolSpec, 14> kSpecs{{
+  static const std::array<ToolSpec, 13> kSpecs{{
       {
           .name = "read",
           .kind = ToolKind::kRead,
@@ -767,27 +741,12 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .read_only = false,
           .exposure = ToolExposure::kDirect,
           .default_active = true,
-          .requires_background_tasks = false,
           .prompt_snippet = "Execute bash commands",
           .description =
               "Execute a bash command in the current working directory. "
               "Returns stdout and stderr. Optionally provide a timeout in "
               "seconds.",
-          .parameters_schema = CachedSchema<BashArgs, ExcludeBackgroundField>(),
-      },
-      {
-          .name = "bash_stop",
-          .kind = ToolKind::kBashStop,
-          .read_only = false,
-          .exposure = ToolExposure::kModelOnly,
-          .default_active = true,
-          .requires_background_tasks = true,
-          .prompt_snippet = "Stop a running background bash job",
-          .description =
-              "Gracefully stop a running background bash job (SIGTERM, then "
-              "SIGKILL after grace) and return its final bounded output and "
-              "status.",
-          .parameters_schema = CachedSchema<BashStopArgs>(),
+          .parameters_schema = CachedSchema<BashArgs>(),
       },
       {
           .name = "edit",
@@ -959,32 +918,21 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
   return kSpecs;
 }
 
-std::span<const std::string_view> DefaultActiveToolNames(
-    bool background_tasks_enabled) noexcept {
-  return background_tasks_enabled
-             ? std::span<
-                   const std::string_view>{kDefaultActiveToolsWithBackground}
-             : std::span<const std::string_view>{
-                   kDefaultActiveToolsForegroundOnly};
+std::span<const std::string_view> DefaultActiveToolNames() noexcept {
+  return kDefaultActiveTools;
 }
 
-const ToolSpec* FindTool(std::string_view name,
-                         bool background_tasks_enabled) noexcept {
+const ToolSpec* FindTool(std::string_view name) noexcept {
   for (const ToolSpec& spec : BuiltinToolSpecs()) {
     if (spec.name == name) {
-      if (spec.requires_background_tasks && !background_tasks_enabled) {
-        return nullptr;
-      }
       return &spec;
     }
   }
   return nullptr;
 }
 
-std::string_view BashParametersSchema(bool background_tasks_enabled) noexcept {
-  return background_tasks_enabled
-             ? CachedSchema<BashArgs>()
-             : CachedSchema<BashArgs, ExcludeBackgroundField>();
+std::string_view BashParametersSchema() noexcept {
+  return CachedSchema<BashArgs>();
 }
 
 std::string_view NestedReadParametersSchema() noexcept {
@@ -1034,9 +982,8 @@ std::string_view CodemodeFreeformLarkGrammar() noexcept {
   return kGrammar;
 }
 
-bool IsCoreBuiltinToolName(std::string_view name,
-                           bool background_tasks_enabled) noexcept {
-  const ToolSpec* spec = FindTool(name, background_tasks_enabled);
+bool IsCoreBuiltinToolName(std::string_view name) noexcept {
+  const ToolSpec* spec = FindTool(name);
   return spec != nullptr && spec->kind != ToolKind::kToolSearch &&
          spec->kind != ToolKind::kToolCall;
 }
@@ -1062,6 +1009,64 @@ ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
           .content = std::move(detail),
           .error = std::move(error)};
 }
+
+namespace {
+
+pike::Result<AskUserArgs> ValidateAskUserArgs(const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(auto args,
+                        ParseArgs<AskUserArgs>(call.name, call.arguments));
+  if (args.questions.empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "ask_user: questions must contain at least one item");
+  }
+  std::unordered_set<std::string> seen_ids;
+  seen_ids.reserve(args.questions.size());
+  for (std::size_t i = 0; i < args.questions.size(); ++i) {
+    auto& q = args.questions[i];
+    const std::string prefix = "questions[" + std::to_string(i) + "]";
+    PIKE_TRY(CheckNonEmpty(call.name, prefix + ".id", q.id, /*trim=*/true));
+    if (!seen_ids.insert(q.id).second) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "ask_user: duplicate question id '" + q.id + "'");
+    }
+    PIKE_TRY(CheckNonEmpty(call.name, prefix + ".header", q.header,
+                           /*trim=*/true));
+    PIKE_TRY(CheckNonEmpty(call.name, prefix + ".question", q.question,
+                           /*trim=*/true));
+    if (!q.allow_custom_answer && q.options.empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "ask_user: question '" + q.id +
+                            "' disables custom answers but defines no options");
+    }
+    std::unordered_set<std::string> seen_opt_values;
+    for (std::size_t j = 0; j < q.options.size(); ++j) {
+      auto& opt = q.options[j];
+      const std::string oprefix =
+          prefix + ".options[" + std::to_string(j) + "]";
+      PIKE_TRY(CheckNonEmpty(call.name, oprefix + ".label", opt.label,
+                             /*trim=*/true));
+      if (opt.value.has_value()) {
+        PIKE_TRY(CheckNonEmpty(call.name, oprefix + ".value", *opt.value,
+                               /*trim=*/true));
+      }
+      const std::string eff{opt.EffectiveValue()};
+      if (!seen_opt_values.insert(eff).second) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "ask_user: duplicate option value '" + eff +
+                              "' in question '" + q.id + "'");
+      }
+    }
+    if (q.min_selections.has_value() && !q.options.empty() &&
+        *q.min_selections > q.options.size()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "ask_user: question '" + q.id +
+                            "' min_selections exceeds number of options");
+    }
+  }
+  return args;
+}
+
+}  // namespace
 
 pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     ToolKind kind, const ToolCallRequest& call,
@@ -1096,19 +1101,9 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kBash: {
-      pike::json::DecodePolicy policy{};
-      if (!options.background_tasks_enabled) {
-        policy.include_root_field = ExcludeBackgroundField;
-      }
-      PIKE_ASSIGN_OR_RETURN(
-          auto args, ParseArgs<BashArgs>(call.name, call.arguments, policy));
-      PIKE_TRY(bash_kernel::ValidateBashSemantics(args));
-      return ValidatedArgs{std::move(args)};
-    }
-    case ToolKind::kBashStop: {
       PIKE_ASSIGN_OR_RETURN(auto args,
-                            ParseArgs<BashStopArgs>(call.name, call.arguments));
-      PIKE_TRY(CheckNonEmpty(call.name, "id", args.id, /*trim=*/true));
+                            ParseArgs<BashArgs>(call.name, call.arguments));
+      PIKE_TRY(bash_kernel::ValidateBashSemantics(args));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kGrep: {
@@ -1179,57 +1174,7 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kAskUser: {
-      PIKE_ASSIGN_OR_RETURN(auto args,
-                            ParseArgs<AskUserArgs>(call.name, call.arguments));
-      if (args.questions.empty()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "ask_user: questions must contain at least one item");
-      }
-      std::unordered_set<std::string> seen_ids;
-      seen_ids.reserve(args.questions.size());
-      for (std::size_t i = 0; i < args.questions.size(); ++i) {
-        auto& q = args.questions[i];
-        const std::string prefix = "questions[" + std::to_string(i) + "]";
-        PIKE_TRY(CheckNonEmpty(call.name, prefix + ".id", q.id, /*trim=*/true));
-        if (!seen_ids.insert(q.id).second) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "ask_user: duplicate question id '" + q.id + "'");
-        }
-        PIKE_TRY(CheckNonEmpty(call.name, prefix + ".header", q.header,
-                               /*trim=*/true));
-        PIKE_TRY(CheckNonEmpty(call.name, prefix + ".question", q.question,
-                               /*trim=*/true));
-        if (!q.allow_custom_answer && q.options.empty()) {
-          return pike::Fail(
-              pike::ErrorCode::kToolValidationFailed,
-              "ask_user: question '" + q.id +
-                  "' disables custom answers but defines no options");
-        }
-        std::unordered_set<std::string> seen_opt_values;
-        for (std::size_t j = 0; j < q.options.size(); ++j) {
-          auto& opt = q.options[j];
-          const std::string oprefix =
-              prefix + ".options[" + std::to_string(j) + "]";
-          PIKE_TRY(CheckNonEmpty(call.name, oprefix + ".label", opt.label,
-                                 /*trim=*/true));
-          if (opt.value.has_value()) {
-            PIKE_TRY(CheckNonEmpty(call.name, oprefix + ".value", *opt.value,
-                                   /*trim=*/true));
-          }
-          const std::string eff{opt.EffectiveValue()};
-          if (!seen_opt_values.insert(eff).second) {
-            return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                              "ask_user: duplicate option value '" + eff +
-                                  "' in question '" + q.id + "'");
-          }
-        }
-        if (q.min_selections.has_value() && !q.options.empty() &&
-            *q.min_selections > q.options.size()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "ask_user: question '" + q.id +
-                                "' min_selections exceeds number of options");
-        }
-      }
+      PIKE_ASSIGN_OR_RETURN(auto args, ValidateAskUserArgs(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kUpdateTodo: {

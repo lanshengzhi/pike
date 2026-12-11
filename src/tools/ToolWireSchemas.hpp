@@ -28,7 +28,6 @@ enum class ToolKind : std::uint8_t {
   kWrite,
   kEdit,
   kBash,
-  kBashStop,
   kGrep,
   kFind,
   kLs,
@@ -46,7 +45,6 @@ struct ToolSpec {
   bool read_only;
   ToolExposure exposure;
   bool default_active{false};
-  bool requires_background_tasks{false};
   std::string_view prompt_snippet;
   std::string_view description;
   std::string_view parameters_schema;
@@ -70,7 +68,6 @@ struct EditArgs {
 };
 
 using bash_kernel::BashArgs;
-using bash_kernel::BashStopArgs;
 
 inline constexpr std::size_t kDefaultGrepLimit = 100;
 inline constexpr std::size_t kDefaultFindLimit = 1000;
@@ -143,25 +140,22 @@ struct ProposePlanArgs {
   bool operator==(const ProposePlanArgs&) const = default;
 };
 using ValidatedArgs =
-    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, BashStopArgs,
-                 GrepParams, FindParams, LsParams, ToolSearchArgs, ToolCallArgs,
+    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
+                 FindParams, LsParams, ToolSearchArgs, ToolCallArgs,
                  CodemodeArgs, AskUserArgs, UpdateTodoArgs, ProposePlanArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
-[[nodiscard]] std::span<const std::string_view> DefaultActiveToolNames(
-    bool background_tasks_enabled = false) noexcept;
-[[nodiscard]] const ToolSpec* FindTool(
-    std::string_view name, bool background_tasks_enabled = false) noexcept;
-[[nodiscard]] std::string_view BashParametersSchema(
-    bool background_tasks_enabled) noexcept;
+[[nodiscard]] std::span<const std::string_view>
+DefaultActiveToolNames() noexcept;
+[[nodiscard]] const ToolSpec* FindTool(std::string_view name) noexcept;
+[[nodiscard]] std::string_view BashParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedReadParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedGrepParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedFindParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedReadManyParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedEditManyParametersSchema() noexcept;
 [[nodiscard]] std::string_view CodemodeFreeformLarkGrammar() noexcept;
-[[nodiscard]] bool IsCoreBuiltinToolName(
-    std::string_view name, bool background_tasks_enabled = false) noexcept;
+[[nodiscard]] bool IsCoreBuiltinToolName(std::string_view name) noexcept;
 [[nodiscard]] bool IsMcpToolName(std::string_view name) noexcept;
 
 [[nodiscard]] ToolOutcome OkOutcome(const ToolCallRequest& request,
@@ -171,7 +165,6 @@ using ValidatedArgs =
                                       std::string detail = {});
 
 struct BuiltinValidationOptions {
-  bool background_tasks_enabled{false};
   bool allow_structured_read{false};
   bool allow_structured_search{false};
 };

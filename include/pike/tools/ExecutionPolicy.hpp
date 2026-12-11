@@ -123,7 +123,8 @@ struct ExecutionPolicy {
   // Per-MCP-server and per-tool authorization overrides.
   std::map<std::string, McpServerPolicyRule> mcp_server_rules{};
   // Top-level per-tool overrides (e.g., qualified MCP tool names). Cannot
-  // override universal auto-allowed tools (`tool_search`, `bash_stop`).
+  // override universal auto-allowed tools (`tool_search`, `codemode`,
+  // `ask_user`).
   std::map<std::string, ToolPolicyRule> tool_rules{};
   // Informational preset label ("full_access" | "auto_accept_edits" |
   // "approval_required" | custom). Evaluation depends solely on the

@@ -113,7 +113,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     CHECK_FALSE(lm0->list_models_search.has_value());
   }
 
-  SUBCASE("core flags, modes, sessions, background tasks, and rejections") {
+  SUBCASE("core flags, modes, sessions, and rejections") {
     auto r = Parse({"pike",
                     "-p",
                     "--provider",
@@ -265,26 +265,24 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
       if (!tc.name.empty()) CHECK(s->runtime.session.name == tc.name);
     }
 
-    struct BgRow {
+    struct ModeRow {
       std::vector<std::string_view> a;
       CliEnvironment e;
       CliAction act;
-      bool bg, js;
+      bool js;
     };
-    for (const auto& tc : std::array<BgRow, 4>{
-             {{{"pike"}, tty, CliAction::kTui, true, false},
-              {{"pike", "--mode", "host"}, {}, CliAction::kHost, true, false},
-              {{"pike", "-p", "hello"}, {}, CliAction::kPrint, false, false},
+    for (const auto& tc : std::array<ModeRow, 4>{
+             {{{"pike"}, tty, CliAction::kTui, false},
+              {{"pike", "--mode", "host"}, {}, CliAction::kHost, false},
+              {{"pike", "-p", "hello"}, {}, CliAction::kPrint, false},
               {{"pike", "--mode", "json", "hello"},
                {},
                CliAction::kPrint,
-               false,
                true}}}) {
       CAPTURE(tc.a);
       auto b = ParsePikeCli(tc.a, tc.e);
       REQUIRE(b.has_value());
       CHECK(b->action == tc.act);
-      CHECK(b->runtime.background_tasks_enabled == tc.bg);
       CHECK(b->json_mode == tc.js);
     }
 

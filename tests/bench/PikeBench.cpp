@@ -464,7 +464,6 @@ pike::Result<BenchResult> BenchTuiSessionFrames(bool quick) {
     opts.runtime.resources.has_ui = true;
     opts.runtime.tools.no_mcp = true;
     opts.runtime.offline = true;
-    opts.runtime.background_tasks_enabled = false;
     const auto t0 = Clock::now();
     CountingTerminalPort port(120, 36);
     PIKE_ASSIGN_OR_RETURN(auto ch,

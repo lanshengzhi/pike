@@ -462,7 +462,6 @@ SessionSpec SessionSpec::FromChannelOptions(
   spec.no_builtin_tools = options.tools.no_builtin_tools;
   spec.no_tools = options.tools.no_tools;
   spec.no_mcp = options.tools.no_mcp;
-  spec.background_tasks = options.background_tasks_enabled;
   spec.offline = options.offline;
 
   spec.execution_policy = EncodeExecutionPolicySpec(options.execution_policy);
@@ -571,7 +570,6 @@ pike::Result<SessionChannel::Options> SessionSpec::ToChannelOptions(
   opts.tools.no_builtin_tools = no_builtin_tools;
   opts.tools.no_tools = no_tools;
   opts.tools.no_mcp = no_mcp;
-  opts.background_tasks_enabled = background_tasks;
   opts.offline = offline;
 
   if (execution_policy.has_value()) {

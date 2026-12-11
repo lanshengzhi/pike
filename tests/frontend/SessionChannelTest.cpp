@@ -100,8 +100,8 @@ class ThreadedLoopbackServer {
 }  // namespace
 
 TEST_CASE(
-    "SessionChannel: open, streaming, model/thinking cycling, bash_stop") {
-  SUBCASE("open, invalid retries, subscriptions, catalog refresh, bash_stop") {
+    "SessionChannel: open, streaming, model/thinking cycling, tool exposure") {
+  SUBCASE("open, invalid retries, subscriptions, catalog refresh, tools") {
     TempDir dir;
     const std::string mcp = dir.Path() + "/mcp.json";
     REQUIRE(TryWriteFile(mcp, MakeFakeProjectMcpJson("demo", "normal")));
@@ -144,12 +144,11 @@ TEST_CASE(
     CHECK(ch->Snapshot().model == "mock");
     CHECK(patches == before);
 
-    for (bool enabled : {false, true}) {
-      CAPTURE(enabled);
-      auto bch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                         .tools = {.no_mcp = true},
-                         .background_tasks_enabled = enabled});
-      CHECK(ContainsName(bch->ActiveToolNames(), "bash_stop") == enabled);
+    {
+      auto bch = OpenCh(
+          {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+      CHECK(ContainsName(bch->ActiveToolNames(), "bash"));
+      CHECK_FALSE(ContainsName(bch->ActiveToolNames(), "bash_stop"));
     }
   }
 
@@ -633,8 +632,7 @@ TEST_CASE(
         agent + "/config.json",
         R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":250}})"));
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                        .background_tasks_enabled = true});
+      auto ch = OpenCh({.session = SessionOpenSpec::InMemory()});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "settings-only-active"})
               .has_value());
@@ -645,7 +643,7 @@ TEST_CASE(
       small_budget_desc_size = cm->description.size();
       small_budget_direct_count = count_direct_decls(cm->description);
       CheckLacks(cm->description, "mcp__demo__structured_ok");
-      CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "ask_user") != nullptr);
       CHECK(find_tool(reqs[0].tools, "tool_search") != nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
@@ -655,8 +653,7 @@ TEST_CASE(
     // 4. CLI --codemode-mode on overrides settings codemode.mode = "only".
     {
       auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                        .tools = {.codemode_mode = tools::CodemodeMode::kOn},
-                        .background_tasks_enabled = true});
+                        .tools = {.codemode_mode = tools::CodemodeMode::kOn}});
       REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "cli-overrides-on"})
                   .has_value());
       const auto reqs = ch->Models().Inference().RecordedRequests();
@@ -672,9 +669,9 @@ TEST_CASE(
     // --tools +codemode and uses default inline_budget (larger than 250).
     REQUIRE(TryWriteFile(agent + "/config.json", "{}"));
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                        .tools = {.codemode_mode = tools::CodemodeMode::kOnly},
-                        .background_tasks_enabled = true});
+      auto ch =
+          OpenCh({.session = SessionOpenSpec::InMemory(),
+                  .tools = {.codemode_mode = tools::CodemodeMode::kOnly}});
       REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "implicit-only"})
                   .has_value());
       const auto reqs = ch->Models().Inference().RecordedRequests();
@@ -683,7 +680,7 @@ TEST_CASE(
       REQUIRE(cm != nullptr);
       CHECK(small_budget_desc_size < cm->description.size());
       CHECK(small_budget_direct_count < count_direct_decls(cm->description));
-      CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "ask_user") != nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
     }
@@ -734,9 +731,8 @@ TEST_CASE(
         agent + "/config.json",
         R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":1500}})"));
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                        .tools = {.no_mcp = true},
-                        .background_tasks_enabled = true});
+      auto ch = OpenCh(
+          {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "turn 1"}).has_value());
       const auto* g1_ptr = find_genesis(ch->Snapshot());
@@ -747,7 +743,7 @@ TEST_CASE(
       const ai::InferenceRequest req0 = reqs1[0];
       CHECK(find_tool(req0.tools, "read") == nullptr);
       CHECK(find_tool(req0.tools, "codemode") != nullptr);
-      CHECK(find_tool(req0.tools, "bash_stop") != nullptr);
+      CHECK(find_tool(req0.tools, "ask_user") != nullptr);
 
       REQUIRE(TryWriteFile(
           agent + "/config.json",
@@ -871,14 +867,13 @@ TEST_CASE(
     {
       auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-only"),
                         .tools = {.no_mcp = true},
-                        .codemode = tools::CodemodePolicy::kOnly,
-                        .background_tasks_enabled = true});
+                        .codemode = tools::CodemodePolicy::kOnly});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "cm-only"}).has_value());
       const auto reqs = ch->Models().Inference().RecordedRequests();
       REQUIRE(reqs.size() == 1U);
       CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
-      CHECK(find_tool(reqs[0].tools, "bash_stop") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "ask_user") != nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
     }

@@ -959,10 +959,10 @@ std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
     const bool is_find = spec->kind == detail::ToolKind::kFind;
     const bool is_grep = spec->kind == detail::ToolKind::kGrep;
     std::string_view desc = spec->description;
-    std::string_view schema = impl.ParametersSchemaFor(*spec);
+    std::string_view schema = spec->parameters_schema;
     std::optional<std::string_view> ret{"string"};
     if (is_bash) {
-      schema = detail::BashParametersSchema(false);
+      schema = detail::BashParametersSchema();
       ret = kNestedBashReturnType;
     } else if (is_read) {
       desc = kNestedReadDescription;
@@ -1039,8 +1039,7 @@ pike::Status CheckNestedVisibility(const ImplT& impl, std::string_view name) {
     return fail("is hidden");
   }
   if (view->is_builtin && impl.selection.no_builtin_tools &&
-      detail::IsCoreBuiltinToolName(
-          view->raw_name, impl.config.bash.background_tasks_enabled)) {
+      detail::IsCoreBuiltinToolName(view->raw_name)) {
     return fail("is disabled by tool selection");
   }
   if (impl.IsExcludedByCliTools(view->raw_name,
@@ -1274,9 +1273,9 @@ codemode::HostReply MapBashOutcomeForScript(
         } else if constexpr (std::same_as<T, bash_kernel::OrphanedPipe>) {
           return serialize_resolved(s.shell_exit_code, "orphaned_pipe");
         } else if constexpr (std::same_as<T, bash_kernel::TimedOut>) {
-          const std::uint64_t ms =
-              s.timeout_ms > 0U ? s.timeout_ms
-                                : outcome.foreground_timeout_ms.value_or(0U);
+          const std::uint64_t ms = s.timeout_ms > 0U
+                                       ? s.timeout_ms
+                                       : outcome.timeout_ms.value_or(0U);
           std::string msg = "Command timed out after " +
                             bash_kernel::FormatDurationSeconds(ms);
           if (!outcome.output.body.empty()) {
@@ -1297,9 +1296,6 @@ codemode::HostReply MapBashOutcomeForScript(
           return {.ok = false,
                   .value = "Command terminated by signal " + sig_name + " (" +
                            std::to_string(128 + s.signal) + ")"};
-        } else if constexpr (std::same_as<T, bash_kernel::Detached>) {
-          return {.ok = false,
-                  .value = "nested bash cannot detach into background jobs"};
         } else {
           static_assert(false, "unhandled ExecutionStop alternative");
         }
@@ -1476,11 +1472,9 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
   detail::ValidatedCall validated{};
   bool has_output_schema = false;
   if (const detail::ToolSpec* spec = impl->FindBuiltin(req.name)) {
-    auto checked =
-        detail::ValidateBuiltinArguments(spec->kind, req,
-                                         {.background_tasks_enabled = false,
-                                          .allow_structured_read = true,
-                                          .allow_structured_search = true});
+    auto checked = detail::ValidateBuiltinArguments(
+        spec->kind, req,
+        {.allow_structured_read = true, .allow_structured_search = true});
     if (!checked.has_value()) {
       co_return err_reply(checked.error().message);
     }
@@ -1537,8 +1531,8 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
               ImplT* cur = owner.Get();
               if (cur == nullptr) {
                 if (done) {
-                  done(bash_kernel::BashOutcome{
-                      .stop = bash_kernel::Aborted{.still_stopping = false}});
+                  done(
+                      bash_kernel::BashOutcome{.stop = bash_kernel::Aborted{}});
                 }
                 return {};
               }
@@ -1546,8 +1540,7 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
                   req, bash_args, bash_env, nested_budget, std::move(done));
             },
             []() -> pike::Result<bash_kernel::BashOutcome> {
-              return bash_kernel::BashOutcome{
-                  .stop = bash_kernel::Aborted{.still_stopping = false}};
+              return bash_kernel::BashOutcome{.stop = bash_kernel::Aborted{}};
             },
             std::move(token), pike::AsyncCancelMode::kGracefulSettle);
     co_return MapBashOutcomeForScript(std::move(bash_res));

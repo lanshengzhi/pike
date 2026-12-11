@@ -145,19 +145,17 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     h.pipeline.ConfigureToolSelection({.settings_default_tools = S{}});
     CHECK(h.pipeline.ActiveToolNames().empty());
 
-    ToolHarness bg_default{{.bash = {.background_tasks_enabled = true}}};
+    ToolHarness bg_default;
     const auto bg_scs = bg_default.pipeline.ToolSchemas();
-    REQUIRE(bg_scs.size() == 10);
+    REQUIRE(bg_scs.size() == 9);
     std::set<std::string> bg_names;
     for (const auto& x : bg_scs) bg_names.insert(x.name);
-    CHECK(bg_names == std::set<std::string>{
-                          "read", "bash", "bash_stop", "edit", "write", "grep",
-                          "find", "update_todo", "propose_plan", "ask_user"});
+    CHECK(bg_names == std::set<std::string>{"read", "bash", "edit", "write",
+                                            "grep", "find", "update_todo",
+                                            "propose_plan", "ask_user"});
     CHECK_FALSE(bg_default.HasActive("codemode"));
 
-    ToolHarness bg{{.bash = {.background_tasks_enabled = true},
-                    .selection = {.settings_default_tools = S{"-write"}}}};
-    CHECK(bg.HasActive("bash_stop"));
+    ToolHarness bg{{.selection = {.settings_default_tools = S{"-write"}}}};
     CHECK(bg.HasActive("read"));
     CHECK(bg.HasActive("grep"));
     CHECK(bg.HasActive("find"));

@@ -558,8 +558,6 @@ std::string FormatToolCallPreview(std::string_view tool_name,
       return "[edit: " + path_or(c.path) + "]";
     case BuiltinToolCall::Kind::kBash:
       return "[bash: " + BoundedPreview(c.command.value_or(""), 50) + "]";
-    case BuiltinToolCall::Kind::kBashStop:
-      return tagged("bash_stop", SanitizeUntrustedOneLine(c.id.value_or("")));
     case BuiltinToolCall::Kind::kGrep:
       return "[grep: /" + SanitizeUntrustedOneLine(c.pattern.value_or("")) +
              "/ in " + path_or(c.path, ".") + "]";

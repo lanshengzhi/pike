@@ -620,8 +620,6 @@ struct SessionCoordinator::Impl {
   ActiveRunCacheRetention() const noexcept;
   void StartPromptRun(std::string turn_id, std::string_view user_prompt,
                       std::vector<pike::ai::ImageBlock> images = {});
-  void StartSyntheticPromptRun(std::string turn_id,
-                               RuntimeContextDeltaRecord record);
   void StartResumeRun(std::string turn_id);
   void CancelActiveRun();
   void ShutdownActiveRun();
@@ -647,15 +645,9 @@ struct SessionCoordinator::Impl {
   void PublishSessionReplaced(std::string reason,
                               std::string forked_editor_text = {});
   void PublishQueue(std::vector<QueuedPrompt> prompts);
-  void ClearUserQueuedPrompts();
+  void ClearAllQueuedPrompts();
   Result<void> EnqueuePrompt(const SubmitPrompt& command);
-  void HandleBackgroundJobCompleted(
-      const pike::tools::BackgroundJobCompleted& completed);
-  void EnqueueSyntheticFollowUp(std::string kind, std::string text,
-                                std::string details_json);
   void MaybeStartNextQueuedPrompt();
-  void TerminateBackgroundJobsForLeave(std::string_view reason,
-                                       bool publish_patches);
   void CancelInFlightMcpWork();
   void OnCatalogUpdated();
   void RefreshModelMetadata();
@@ -680,7 +672,6 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
   Result<void> CompleteSwitchBranch(const std::string& target_id,
                                     const std::string& previous_leaf,
-                                    bool stop_background_jobs,
                                     std::string summary,
                                     std::optional<pike::ai::TokenUsage> usage);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
@@ -708,7 +699,6 @@ struct SessionCoordinator::Impl {
                                     bool publish);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitUserBash(const RunUserBash& command);
-  Result<void> SubmitStopBackgroundJob(const StopBackgroundJob& command);
   Result<void> SubmitNewSession(const NewSession& command);
   Result<void> SubmitResumeSession(const ResumeSession& command);
   Result<void> SubmitForkSession(const ForkSession& command);
@@ -761,12 +751,10 @@ struct SessionCoordinator::Impl {
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
-  std::uint64_t next_bg_stop_id{1};
   std::uint64_t next_interaction_seq{1};
   std::uint64_t next_interaction_id{1};
   std::deque<std::shared_ptr<PendingInteractionEntry>> interaction_queue{};
   bool advancing_interaction_queue{false};
-  std::unordered_map<std::uint64_t, pike::AsyncOp> active_bg_stop_ops{};
   bool cached_suffix_initialized{false};
   std::string cached_suffix_cwd{};
   std::string cached_system_suffix{};

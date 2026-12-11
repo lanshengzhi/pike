@@ -494,19 +494,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
                                     v.timestamp, v.turn_id);
           },
-          [&](const BackgroundJobStarted& v) {
-            std::erase_if(next.active_background_jobs,
-                          [&](const pike::tools::BackgroundJobSnapshot& j) {
-                            return j.job_id == v.job.job_id;
-                          });
-            next.active_background_jobs.push_back(v.job);
-          },
-          [&](const BackgroundJobFinished& v) {
-            std::erase_if(next.active_background_jobs,
-                          [&](const pike::tools::BackgroundJobSnapshot& j) {
-                            return j.job_id == v.job.job_id;
-                          });
-          },
           [](const UserBashOutputDelta&) {},
           [](const UserBashFinished&) {},
           [&](const BranchSwitched& v) {
@@ -621,7 +608,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.last_turn_id.clear();
             next.last_prompt_dropped = false;
             clear_transient();
-            next.active_background_jobs.clear();
             next.recovery = ReadRecoveryState{};
             next.recovery.compaction_count = v.compaction_count;
             next.queued_prompts.clear();
@@ -734,7 +720,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.status = SessionStatus::kClosed;
             next.active_turn_id.clear();
             clear_transient();
-            next.active_background_jobs.clear();
             next.recovery.phase = RecoveryPhase::kIdle;
             next.recovery.retry_remaining_ms = 0;
           },

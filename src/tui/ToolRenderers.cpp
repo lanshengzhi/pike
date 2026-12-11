@@ -63,13 +63,12 @@ std::optional<std::string> ReadStr(pike::json::View root,
 
 BuiltinToolCall DecodeBuiltinToolCall(std::string_view tool_name,
                                       std::string_view args_json) {
-  constexpr std::array<std::pair<std::string_view, BuiltinToolCall::Kind>, 10>
+  constexpr std::array<std::pair<std::string_view, BuiltinToolCall::Kind>, 9>
       kKinds = {{
           {"read", BuiltinToolCall::Kind::kRead},
           {"write", BuiltinToolCall::Kind::kWrite},
           {"edit", BuiltinToolCall::Kind::kEdit},
           {"bash", BuiltinToolCall::Kind::kBash},
-          {"bash_stop", BuiltinToolCall::Kind::kBashStop},
           {"grep", BuiltinToolCall::Kind::kGrep},
           {"find", BuiltinToolCall::Kind::kFind},
           {"ls", BuiltinToolCall::Kind::kLs},
@@ -110,9 +109,6 @@ BuiltinToolCall DecodeBuiltinToolCall(std::string_view tool_name,
     case BuiltinToolCall::Kind::kBash:
       call.command = ReadStr(r, "command");
       if (const auto tv = r.Find("timeout"); tv) call.timeout = tv.AsDouble();
-      break;
-    case BuiltinToolCall::Kind::kBashStop:
-      call.id = ReadStr(r, "id");
       break;
     case BuiltinToolCall::Kind::kGrep:
       call.pattern = ReadStr(r, "pattern");
@@ -823,11 +819,6 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& in,
         ThemeToken::kMuted,
         pike::StrCat({" (timeout ", pike::FormatGeneral(*call.timeout), "s)"}));
   }
-  if (det && det->execution_stop == "detached" && det->job_id &&
-      !det->job_id->empty()) {
-    hdr += c.t.Fg(ThemeToken::kMuted,
-                  " (bg: " + SanitizeUntrustedOneLine(*det->job_id) + ")");
-  }
   if (det && det->wall_time_ms > 0U) {
     hdr += c.t.Fg(ThemeToken::kMuted, " (" + FmtMs(det->wall_time_ms) + ")");
   }
@@ -837,7 +828,7 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& in,
       det ? std::string_view{det->execution_stop} : "";
   const bool has_subproc_stop = stop == "exited" || stop == "orphaned_pipe" ||
                                 stop == "signaled" || stop == "timed_out" ||
-                                stop == "aborted" || stop == "detached";
+                                stop == "aborted";
   if (!(in.state == ToolCardState::kError && !has_subproc_stop &&
         (!in.error_message.empty() || !in.error_code.empty()))) {
     (void)AppendExecutionOutput(out, PrepOutput(in.content), c.w, c.t,
@@ -870,10 +861,10 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& in,
                            std::to_string(128 + *det->signal) + ")")
                         : ("(signal " + sn + ")");
     } else if (det && stop == "timed_out") {
-      err = (det->foreground_timeout_ms && *det->foreground_timeout_ms > 0U)
+      err = (det->timeout_ms && *det->timeout_ms > 0U)
                 ? ("(timed out after " +
                    pike::tools::bash_kernel::FormatDurationSeconds(
-                       *det->foreground_timeout_ms) +
+                       *det->timeout_ms) +
                    ")")
                 : "(timed out)";
     } else if (det && stop == "aborted") {
@@ -1226,15 +1217,6 @@ std::vector<std::string> RenderToolExecutionCard(const ToolCardInput& in,
       break;
     case BuiltinToolCall::Kind::kBash:
       body = RenderBashCard(in, call, c);
-      break;
-    case BuiltinToolCall::Kind::kBashStop:
-      body = SimpleCard(in,
-                        title("bash_stop") + " " +
-                            ((call.id && !call.id->empty())
-                                 ? t.Fg(ThemeToken::kAccent,
-                                        SanitizeUntrustedOneLine(*call.id))
-                                 : t.Fg(ThemeToken::kToolOutput, "...")),
-                        10, c);
       break;
     case BuiltinToolCall::Kind::kGrep: {
       std::string hdr =

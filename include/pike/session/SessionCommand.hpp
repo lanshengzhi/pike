@@ -37,7 +37,7 @@ struct ClearQueuedPrompts {
 struct InterruptRun {
   static constexpr std::string_view kKind = "interrupt_run";
   // When true, discards uninjected user-submitted queued prompts (Steering and
-  // Follow-Up) while preserving synthetic background wakeups.
+  // Follow-Up).
   bool clear_user_queue{false};
 };
 
@@ -54,7 +54,6 @@ struct SwitchBranch {
   std::string summary{};
   bool generate_summary{false};
   std::string summary_instructions{};
-  bool stop_background_jobs{false};
 };
 
 struct RunUserBash {
@@ -177,13 +176,6 @@ struct AbortUserBash {
   static constexpr std::string_view kKind = "abort_user_bash";
 };
 
-// Stops one running session Background Job by `job_id`, or all active session
-// Background Jobs when `job_id` is empty (`SIGTERM -> grace -> SIGKILL`).
-struct StopBackgroundJob {
-  static constexpr std::string_view kKind = "stop_background_job";
-  std::string job_id{};
-};
-
 struct SetThinkingLevel {
   static constexpr std::string_view kKind = "set_thinking_level";
   pike::ai::ThinkingLevel level{pike::ai::ThinkingLevel::kOff};
@@ -268,9 +260,9 @@ struct CloseSession {
 
 using SessionCommand = std::variant<
     SubmitPrompt, InterruptRun, ResumeRun, SwitchBranch, RunUserBash,
-    AbortUserBash, StopBackgroundJob, SwitchModel, SetThinkingLevel,
-    SetCachePolicy, SetExecutionPolicy, SetPlanMode, ResolveInteraction,
-    CompactSession, SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
+    AbortUserBash, SwitchModel, SetThinkingLevel, SetCachePolicy,
+    SetExecutionPolicy, SetPlanMode, ResolveInteraction, CompactSession,
+    SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
     AppendBranchSummary, ClearQueuedPrompts, NewSession, ResumeSession,
     SetSessionName, SetEntryLabel, ForkSession, CloneSession, ImportSession,
     ExportSession, SetProjectTrust, ReloadResources, ManageMcp,

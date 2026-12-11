@@ -302,34 +302,6 @@ constexpr std::array<pike::config::DefaultProjectTrust, 3> kTrustDefaults = {
     pike::config::DefaultProjectTrust::kAlways,
     pike::config::DefaultProjectTrust::kNever};
 
-std::string ExecuteJobsSlash(const pike::session::ReadModelBase& base,
-                             pike::frontend::SessionChannel& channel,
-                             std::string_view argument) {
-  const std::string arg = TrimAscii(argument);
-  if (arg.empty() || arg == "list") {
-    if (base.active_background_jobs.empty()) return "no active background jobs";
-    std::vector<std::string> items;
-    for (const auto& job : base.active_background_jobs) {
-      items.push_back(job.display_command.empty()
-                          ? job.job_id
-                          : (job.job_id + " (" +
-                             SanitizeUntrustedOneLine(job.display_command) +
-                             ")"));
-    }
-    return "bg jobs: " + JoinStrings(items, ", ");
-  }
-  if (arg == "stop" || arg == "stop all" || arg.starts_with("stop ")) {
-    const std::string target = arg.size() > 5 ? TrimAscii(arg.substr(5)) : "";
-    const std::string job_id = target == "all" ? "" : target;
-    auto res = channel.Submit(pike::session::SessionCommand{
-        pike::session::StopBackgroundJob{.job_id = job_id}});
-    if (!res) return ResultMessage(res.error());
-    return job_id.empty() ? "stopping all background jobs"
-                          : ("stopping background job " + job_id);
-  }
-  return "usage: /jobs [list | stop <job_id|all>]";
-}
-
 }  // namespace
 
 const std::array<TuiCommandOps::Descriptor, 31>& TuiCommandOps::Descriptors() {
@@ -603,12 +575,9 @@ void TuiController::DequeuePromptsToEditor() {
     return Render();
   }
   std::vector<std::string> parts;
+  parts.reserve(base_.queued_prompts.size() + 1U);
   for (const auto& qp : base_.queued_prompts) {
-    if (!qp.synthetic) parts.push_back(qp.text);
-  }
-  if (parts.empty()) {
-    SetTransientStatus("no user queued prompts to restore");
-    return Render();
+    parts.push_back(qp.text);
   }
   if (!editor_.empty()) parts.push_back(editor_.ExpandedText());
   if (!SubmitCmd(pike::session::ClearQueuedPrompts{})) return Render();
@@ -987,11 +956,6 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
        }},
       {"/session",
        [](TuiController& c, const std::string&) { c.ShowSessionStats(); }},
-      {"/jobs",
-       [](TuiController& c, const std::string& a) {
-         c.SetTransientStatus(ExecuteJobsSlash(c.base_, c.channel_, a));
-         c.Render();
-       }},
       {"/model",
        [](TuiController& c, const std::string& a) {
          a.empty() ? c.OpenModelSelector() : c.SelectModelByPattern(a);
