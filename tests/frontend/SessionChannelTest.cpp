@@ -643,7 +643,7 @@ TEST_CASE(
       small_budget_desc_size = cm->description.size();
       small_budget_direct_count = count_direct_decls(cm->description);
       CheckLacks(cm->description, "mcp__demo__structured_ok");
-      CHECK(find_tool(reqs[0].tools, "ask_user") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "ask_user") == nullptr);
       CHECK(find_tool(reqs[0].tools, "tool_search") != nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
@@ -680,7 +680,7 @@ TEST_CASE(
       REQUIRE(cm != nullptr);
       CHECK(small_budget_desc_size < cm->description.size());
       CHECK(small_budget_direct_count < count_direct_decls(cm->description));
-      CHECK(find_tool(reqs[0].tools, "ask_user") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "ask_user") == nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
     }
@@ -743,7 +743,7 @@ TEST_CASE(
       const ai::InferenceRequest req0 = reqs1[0];
       CHECK(find_tool(req0.tools, "read") == nullptr);
       CHECK(find_tool(req0.tools, "codemode") != nullptr);
-      CHECK(find_tool(req0.tools, "ask_user") != nullptr);
+      CHECK(find_tool(req0.tools, "ask_user") == nullptr);
 
       REQUIRE(TryWriteFile(
           agent + "/config.json",
@@ -873,7 +873,7 @@ TEST_CASE(
       const auto reqs = ch->Models().Inference().RecordedRequests();
       REQUIRE(reqs.size() == 1U);
       CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
-      CHECK(find_tool(reqs[0].tools, "ask_user") != nullptr);
+      CHECK(find_tool(reqs[0].tools, "ask_user") == nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
     }

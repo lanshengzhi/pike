@@ -324,78 +324,6 @@ std::string BuildBottomBorder(const Theme& theme, ThemeToken btok, int width,
   return theme.Fg(ThemeToken::kDim, TruncateToWidth(clean, width));
 }
 
-void AppendDockTodoList(std::vector<std::string>& dock,
-                        const pike::session::TodoListState& todo,
-                        const Theme& theme, int width) {
-  std::size_t completed = 0;
-  std::size_t first_active = todo.items.size();
-  for (std::size_t i = 0; i < todo.items.size(); ++i) {
-    if (todo.items[i].status == "completed") {
-      ++completed;
-    } else if (first_active == todo.items.size() &&
-               todo.items[i].status == "in_progress") {
-      first_active = i;
-    }
-  }
-  std::string header = " Tasks (" + std::to_string(completed) + "/" +
-                       std::to_string(todo.items.size()) + ")";
-  if (todo.explanation.has_value() && !TrimAscii(*todo.explanation).empty()) {
-    header += " — " + SanitizeUntrustedOneLine(*todo.explanation);
-  }
-  dock.push_back(theme.Bold(
-      theme.Fg(ThemeToken::kAccent, TruncateToWidth(header, width, "..."))));
-
-  constexpr std::size_t kMaxDockTodoItems = 6U;
-  const std::size_t total = todo.items.size();
-  std::size_t start = 0;
-  if (total > kMaxDockTodoItems && first_active < total &&
-      first_active >= kMaxDockTodoItems / 2U) {
-    start = std::min(first_active - kMaxDockTodoItems / 2U,
-                     total - kMaxDockTodoItems);
-  }
-  const std::size_t end = std::min(total, start + kMaxDockTodoItems);
-  for (std::size_t i = start; i < end; ++i) {
-    const auto& item = todo.items[i];
-    std::string_view marker = "[ ] ";
-    ThemeToken tok = ThemeToken::kText;
-    if (item.status == "completed") {
-      marker = "[x] ";
-      tok = ThemeToken::kDim;
-    } else if (item.status == "in_progress") {
-      marker = "[~] ";
-      tok = ThemeToken::kAccent;
-    }
-    const std::string row =
-        "  " + std::string{marker} + SanitizeUntrustedOneLine(item.text);
-    const std::string styled =
-        theme.Fg(tok, TruncateToWidth(row, width, "..."));
-    dock.push_back(item.status == "in_progress" ? theme.Bold(styled) : styled);
-  }
-  if (const std::size_t hidden = total - (end - start); hidden > 0U) {
-    dock.push_back(
-        theme.Fg(ThemeToken::kDim,
-                 TruncateToWidth("  ... +" + std::to_string(hidden) + " more",
-                                 width, "...")));
-  }
-}
-
-std::string FormatFooterTopLine(const Theme& theme, bool plan_mode,
-                                std::string_view l1, int width) {
-  if (!plan_mode) {
-    return theme.Fg(ThemeToken::kDim,
-                    TruncateToWidth(OneLine(l1), width, "..."));
-  }
-  const std::string badge =
-      theme.Bold(theme.Fg(ThemeToken::kWarning, "[PLAN]"));
-  const int badge_w = VisibleWidth(badge);
-  if (l1.empty() || width <= badge_w + 1) {
-    return TruncateToWidth(badge, width, "");
-  }
-  return badge + " " +
-         theme.Fg(ThemeToken::kDim,
-                  TruncateToWidth(OneLine(l1), width - badge_w - 1, "..."));
-}
-
 bool SameSessionFile(std::string_view a, std::string_view b) {
   return !a.empty() && !b.empty() &&
          (a == b || CanonicalPathKey(a) == CanonicalPathKey(b));
@@ -877,7 +805,6 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       }
       break;
   }
-  SyncPendingInteractionOverlay();
   SyncTerminalProgress();
   UpdateProgramStatus();
   if (!exit_requested_) port_.NotifyTurnComplete();
@@ -919,7 +846,6 @@ void TuiController::HandleSessionReplaced(
                      : p.reason == "import" ? ("imported session " + sid)
                                             : ("session " + sid));
   UpdateWindowTitle();
-  SyncPendingInteractionOverlay();
   SyncTerminalProgress();
   UpdateProgramStatus();
 }
@@ -958,7 +884,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
     OnLiveStateSessionChanged();
     RefreshStartupHeader();
     UpdateWindowTitle();
-    SyncPendingInteractionOverlay();
     SyncTerminalProgress();
     UpdateProgramStatus();
     return Render();
@@ -978,10 +903,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                              .body = base_.streaming_text});
     }
   }
-
-  const bool had_streaming_plan_markdown =
-      base_.proposed_plan.has_value() && base_.proposed_plan->streaming &&
-      !base_.proposed_plan->plan_markdown.empty();
 
   pike::session::ApplyReadModelPatchInPlace(base_, *patch);
 
@@ -1019,7 +940,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                                    ? "switched to root"
                                    : "switched to " +
                                          ShortSessionId(p.active_cursor));
-            SyncPendingInteractionOverlay();
             UpdateProgramStatus();
             return false;
           },
@@ -1104,7 +1024,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             ClearOAuthBlocked();
             resting_program_status_ = {.state = ProgramStatusState::kIdle};
             SetPersistentStatus("session closed");
-            SyncPendingInteractionOverlay();
             SyncTerminalProgress();
             UpdateProgramStatus();
             return false;
@@ -1143,27 +1062,13 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             AppendBoundedUserBashTail(live_user_bash_.output, p.text);
             return true;
           },
-          [this](const pike::session::PlanModeChanged& p) {
-            SetTransientStatus(p.plan_mode ? "Plan Mode enabled"
-                                           : "Plan Mode disabled");
-            return false;
-          },
           [this](const pike::session::InteractionOpened&) {
-            SyncPendingInteractionOverlay();
             UpdateProgramStatus();
             return false;
           },
           [this](const pike::session::InteractionResolved&) {
-            SyncPendingInteractionOverlay();
             UpdateProgramStatus();
             return false;
-          },
-          [had_streaming_plan_markdown](
-              const pike::session::ProposedPlanDelta& p) {
-            // Render immediately on the first streaming markdown chunk so the
-            // Proposed Plan card appears without coalescing delay; coalesce
-            // subsequent streaming chunks.
-            return had_streaming_plan_markdown && !p.plan_markdown.empty();
           },
           [](const auto& p) {
             using T = std::decay_t<decltype(p)>;
@@ -1183,9 +1088,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
                 std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
                 std::is_same_v<T, pike::session::TurnTelemetryUpdated> ||
-                std::is_same_v<T, pike::session::ExecutionPolicyChanged> ||
-                std::is_same_v<T, pike::session::TodoListUpdated> ||
-                std::is_same_v<T, pike::session::ProposedPlanCommitted>) {
+                std::is_same_v<T, pike::session::ExecutionPolicyChanged>) {
               return false;
             } else {
               static_assert(false, "Unhandled ReadModelPatch payload type");
@@ -2026,31 +1929,6 @@ ProgramStatus TuiController::ComputeProgramStatus() const {
     st = {.state = ProgramStatusState::kBlocked,
           .kind = ProgramStatusBlockedKind::kAuth,
           .message = *oauth_blocked_message_};
-  } else if (const auto* sq_pi =
-                 [&]() -> const pike::session::PendingInteraction* {
-               for (const auto& pi : base_.pending_interactions) {
-                 if (std::holds_alternative<
-                         pike::session::StructuredQuestionInteraction>(
-                         pi.payload)) {
-                   return &pi;
-                 }
-               }
-               return nullptr;
-             }();
-             sq_pi != nullptr) {
-    const auto& sq =
-        std::get<pike::session::StructuredQuestionInteraction>(sq_pi->payload);
-    std::string msg = "Question";
-    if (!sq.request.questions.empty()) {
-      const auto& q = sq.request.questions.front();
-      if (!TrimAscii(q.header).empty())
-        msg = SanitizeUntrustedOneLine(q.header);
-      else if (!TrimAscii(q.question).empty())
-        msg = SanitizeUntrustedOneLine(q.question);
-    }
-    st = {.state = ProgramStatusState::kBlocked,
-          .kind = ProgramStatusBlockedKind::kQuestion,
-          .message = std::move(msg)};
   } else if (base_.recovery.phase ==
              pike::session::RecoveryPhase::kCompacting) {
     st = {.state = ProgramStatusState::kWorking,
@@ -2071,22 +1949,6 @@ void TuiController::UpdateProgramStatus() {
     return;
   last_program_status_report_ = next;
   renderer_.SetProgramStatus(next);
-}
-
-void TuiController::SyncPendingInteractionOverlay() {
-  for (const auto& pi : base_.pending_interactions) {
-    if (const auto* sq =
-            std::get_if<pike::session::StructuredQuestionInteraction>(
-                &pi.payload)) {
-      if (overlays_.ActiveStructuredQuestionId() != pi.interaction_id) {
-        overlays_.OpenStructuredQuestion(pi.interaction_id, sq->request);
-      }
-      return;
-    }
-  }
-  if (overlays_.ActiveKind() == OverlayKind::kStructuredQuestion) {
-    overlays_.Close();
-  }
 }
 
 void TuiController::ClearOAuthBlocked() {
@@ -2360,10 +2222,6 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   const int layout_w = std::max(1, content_w - (pad_x > 0 ? 0 : 1));
   editor_wrap_width_ = layout_w;
 
-  if (base_.todo_list.has_value() && !base_.todo_list->items.empty()) {
-    AppendDockTodoList(dock, *base_.todo_list, theme_, width);
-  }
-
   if (!base_.queued_prompts.empty()) {
     for (const auto d : {pike::session::PromptDelivery::kSteer,
                          pike::session::PromptDelivery::kFollowUp}) {
@@ -2470,7 +2328,7 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
           SanitizeUntrustedOneLine(base_.session_name);
   }
   const std::string line1 =
-      FormatFooterTopLine(theme_, base_.plan_mode, l1, width);
+      theme_.Fg(ThemeToken::kDim, TruncateToWidth(OneLine(l1), width, "..."));
 
   const auto info = CurrentModelInfo();
   const HistoryFingerprint fp = MakeHistoryFingerprint(base_);
@@ -2631,9 +2489,6 @@ void TuiController::ApplyOverlayIntent(OverlayIntent intent) {
             RenameSession(i.path, i.new_name, i.all_dirs);
           },
           [&](DeleteSessionIntent& i) { DeleteSession(i.path, i.all_dirs); },
-          [&](ResolveStructuredQuestionIntent& i) {
-            ResolveStructuredQuestion(i.interaction_id, i.response);
-          },
       },
       intent);
 }
@@ -2788,25 +2643,6 @@ void TuiController::DeleteSession(const std::string& path, bool /*all_dirs*/) {
     in_flight_delete_paths_.erase(path);
     FinishDeleteSessionFallback(path, spawned.error().message);
   }
-}
-
-void TuiController::ResolveStructuredQuestion(
-    const std::string& interaction_id,
-    const pike::tools::StructuredQuestionResponse& response) {
-  auto res = channel_.Submit(
-      pike::session::SessionCommand{pike::session::ResolveInteraction{
-          .interaction_id = interaction_id,
-          .resolution =
-              pike::session::StructuredQuestionResolution{.response = response},
-      }});
-  if (!res) {
-    overlays_.SetStructuredQuestionError(ResultMessage(res.error()));
-    Render();
-    return;
-  }
-  SyncPendingInteractionOverlay();
-  UpdateProgramStatus();
-  Render();
 }
 
 void TuiController::AcceptCompletion(const CompletionRequest& request,

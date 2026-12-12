@@ -34,45 +34,6 @@
 
 namespace pike::session {
 
-RuntimeContextDeltaRecord MakePlanModeDeltaRecord(bool enabled) {
-  return RuntimeContextDeltaRecord{
-      .kind = "plan_mode_changed",
-      .content = enabled
-                     ? "Plan Mode is now active (read-only). Inspect the "
-                       "workspace and propose a plan without editing files. "
-                       "Write/edit tools and non-exempt mutating MCP tools are "
-                       "denied, and bash requires explicit operator approval."
-                     : "Plan Mode is now inactive. Normal workspace execution "
-                       "policy applies.",
-      .timestamp_ms = detail::NowMs(),
-      .details_json =
-          enabled ? R"({"plan_mode":true})" : R"({"plan_mode":false})",
-  };
-}
-
-std::optional<bool> ReplayPlanModeFromLineage(
-    std::span<const HistoryEntry* const> lineage) {
-  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
-    const HistoryEntry* entry = *it;
-    if (entry == nullptr || !entry->record) {
-      continue;
-    }
-    const auto* delta =
-        std::get_if<RuntimeContextDeltaRecord>(entry->record.get());
-    if (delta == nullptr || delta->kind != "plan_mode_changed" ||
-        delta->details_json.empty()) {
-      continue;
-    }
-    auto doc = pike::json::ParseDoc(delta->details_json);
-    if (doc.has_value()) {
-      if (const auto pm = doc->Root().GetBool("plan_mode"); pm.has_value()) {
-        return pm;
-      }
-    }
-  }
-  return std::nullopt;
-}
-
 namespace coord_detail {
 
 std::vector<std::string> ProjectLineage(const Lineage& lineage) {
@@ -365,7 +326,6 @@ struct BranchBaselineDefaults {
   std::string* provider{nullptr};
   std::string* model{nullptr};
   pike::ai::ThinkingLevel* thinking{nullptr};
-  bool* plan_mode{nullptr};
 };
 
 ReadModelBase BuildInitialReadModel(
@@ -427,9 +387,6 @@ ReadModelBase BuildInitialReadModel(
   if (baseline.thinking != nullptr) {
     *baseline.thinking = config.thinking;
   }
-  if (baseline.plan_mode != nullptr) {
-    *baseline.plan_mode = config.plan_mode;
-  }
 
   const SessionContextSettings ctx = history.ContextSettings();
   if (!ctx.provider.empty()) {
@@ -487,20 +444,12 @@ ReadModelBase BuildInitialReadModel(
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
   base.execution_policy = config.execution_policy;
-  const bool effective_plan_mode =
-      ReplayPlanModeFromLineage(history.ActiveLineage())
-          .value_or(config.plan_mode);
-  config.plan_mode = effective_plan_mode;
-  pipeline.SetPlanMode(effective_plan_mode);
-  base.plan_mode = effective_plan_mode;
   const TurnTelemetryOptions tel_opts =
       ResolveTelemetryOptions(config, models, current_resources, std::nullopt);
   base.context_occupancy = ComputeContextOccupancy(base, tel_opts);
   if (const auto latest_tid = LatestActiveLineageTurnId(base)) {
     base.turn_telemetry = ComputeTurnTelemetry(base, *latest_tid, tel_opts);
   }
-  base.todo_list = ReplayTodoList(base);
-  base.proposed_plan = ReplayProposedPlan(base);
   base.recovery.compaction_count = history.CompactionCount();
   return base;
 }
@@ -629,7 +578,6 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                              std::is_same_v<T, SetThinkingLevel> ||
                              std::is_same_v<T, SetCachePolicy> ||
                              std::is_same_v<T, SetExecutionPolicy> ||
-                             std::is_same_v<T, SetPlanMode> ||
                              std::is_same_v<T, ResolveInteraction> ||
                              std::is_same_v<T, SetQueueMode> ||
                              std::is_same_v<T, SetAutoCompaction> ||
@@ -914,8 +862,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
           current_resources,
           {.provider = &baseline_provider,
            .model = &baseline_model,
-           .thinking = &baseline_thinking,
-           .plan_mode = &baseline_plan_mode})) {
+           .thinking = &baseline_thinking})) {
   FinishConstruction();
 }
 
@@ -1040,33 +987,8 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
                                  pike::CancelToken token) {
           return request_approval(weak, std::move(request), std::move(token));
         });
-    auto request_question = [](pike::WeakHandle<Impl> owner,
-                               pike::tools::StructuredQuestionRequest request,
-                               pike::CancelToken token)
-        -> pike::Task<pike::Result<pike::tools::StructuredQuestionResponse>> {
-      co_return co_await pike::AwaitAsyncOp<
-          pike::Result<pike::tools::StructuredQuestionResponse>>(
-          std::move(owner),
-          [req = std::move(request)](
-              Impl& cur,
-              std::move_only_function<void(
-                  pike::Result<pike::tools::StructuredQuestionResponse>)>
-                  done) mutable -> pike::AsyncOp {
-            return cur.StartStructuredQuestion(std::move(req), std::move(done));
-          },
-          []() -> pike::Result<pike::tools::StructuredQuestionResponse> {
-            return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
-          },
-          std::move(token));
-    };
-    pipeline.SetQuestionHandler(
-        [weak, request_question](pike::tools::StructuredQuestionRequest request,
-                                 pike::CancelToken token) {
-          return request_question(weak, std::move(request), std::move(token));
-        });
   } else {
     pipeline.SetApprovalHandler({});
-    pipeline.SetQuestionHandler({});
   }
 }
 
@@ -1468,12 +1390,6 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   if (const auto latest = coord_detail::LatestActiveLineageTurnId(preview)) {
     next_tel = ComputeTurnTelemetry(preview, *latest, tel_opts);
   }
-  const bool next_plan_mode =
-      ReplayPlanModeFromLineage(history.ActiveLineage()).value_or(false);
-  config.plan_mode = next_plan_mode;
-  pipeline.SetPlanMode(next_plan_mode);
-  auto next_todo = ReplayTodoList(preview);
-  auto next_plan = ReplayProposedPlan(preview);
   Publish(SessionReplaced{
       .reason = std::move(reason),
       .session_id = std::string{history.session_id()},
@@ -1488,7 +1404,6 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .provider = next_provider,
       .model = next_model,
       .thinking_level = next_thinking,
-      .plan_mode = next_plan_mode,
       .persisted = owned && owned->store && owned->store->is_persisted(),
       .active_cursor = std::string{history.active_cursor()},
       .lineage = std::move(next_lineage),
@@ -1499,8 +1414,6 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .forked_editor_text = std::move(forked_editor_text),
       .context_occupancy = std::move(next_occ),
       .turn_telemetry = std::move(next_tel),
-      .todo_list = std::move(next_todo),
-      .proposed_plan = std::move(next_plan),
       .compaction_count = history.CompactionCount(),
   });
   if (!weak.Alive()) {
@@ -1846,39 +1759,6 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
 
 namespace {
 
-struct ParsedPlanSlashCommand {
-  bool target_plan_mode{false};
-  std::optional<std::string> follow_on_prompt{};
-};
-
-std::optional<ParsedPlanSlashCommand> TryParsePlanSlashCommand(
-    std::string_view raw_prompt, bool current_plan_mode) {
-  const std::string_view trimmed = pike::TrimAscii(raw_prompt);
-  if (!trimmed.starts_with("/plan")) {
-    return std::nullopt;
-  }
-  const std::string_view rest = trimmed.substr(5U);
-  if (rest.empty()) {
-    return ParsedPlanSlashCommand{.target_plan_mode = !current_plan_mode};
-  }
-  const char sep = rest.front();
-  if (sep != ' ' && sep != '\t' && sep != '\n' && sep != '\r') {
-    return std::nullopt;
-  }
-  const std::string_view arg = pike::TrimAscii(rest);
-  if (arg.empty()) {
-    return ParsedPlanSlashCommand{.target_plan_mode = !current_plan_mode};
-  }
-  if (arg == "on") {
-    return ParsedPlanSlashCommand{.target_plan_mode = true};
-  }
-  if (arg == "off") {
-    return ParsedPlanSlashCommand{.target_plan_mode = false};
-  }
-  return ParsedPlanSlashCommand{.target_plan_mode = true,
-                                .follow_on_prompt = std::string{arg}};
-}
-
 std::optional<std::string> ParseCompactSlashCommand(std::string_view raw) {
   auto is_ws = [](char ch) {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
@@ -1914,26 +1794,6 @@ Result<void> SessionCoordinator::Impl::AdmitOrEnqueuePrompt(
 
 Result<void> SessionCoordinator::Impl::SubmitPromptRun(
     const SubmitPrompt& command) {
-  if (const auto parsed_plan =
-          TryParsePlanSlashCommand(command.prompt, config.plan_mode)) {
-    if (!parsed_plan->follow_on_prompt.has_value()) {
-      return SubmitSetPlanMode(
-          SetPlanMode{.plan_mode = parsed_plan->target_plan_mode});
-    }
-    if (command.reject_if_busy &&
-        (HasActiveWork() || !broker.State().queued_prompts.empty())) {
-      return Fail(ErrorCode::kBusy, "Prompt already in progress");
-    }
-    const auto weak = lifetime.Weak();
-    PIKE_TRY(SubmitSetPlanMode(
-        SetPlanMode{.plan_mode = parsed_plan->target_plan_mode}));
-    if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-      return Ok();
-    }
-    SubmitPrompt rewritten = command;
-    rewritten.prompt = *parsed_plan->follow_on_prompt;
-    return AdmitOrEnqueuePrompt(rewritten);
-  }
   if (command.reject_if_busy &&
       (HasActiveWork() || !broker.State().queued_prompts.empty())) {
     return Fail(ErrorCode::kBusy, "Prompt already in progress");
@@ -2288,69 +2148,6 @@ pike::AsyncOp SessionCoordinator::Impl::StartMcpElicitation(
   };
 }
 
-pike::AsyncOp SessionCoordinator::Impl::StartStructuredQuestion(
-    pike::tools::StructuredQuestionRequest request,
-    std::move_only_function<
-        void(pike::Result<pike::tools::StructuredQuestionResponse>)>
-        on_complete) {
-  if (!config.allow_interactions) {
-    if (on_complete) {
-      on_complete(
-          pike::Fail(pike::ErrorCode::kPermissionDenied,
-                     "ask_user is unavailable in non-interactive sessions"));
-    }
-    return {};
-  }
-  if (broker.State().status == SessionStatus::kClosed) {
-    if (on_complete) {
-      on_complete(pike::Fail(pike::ErrorCode::kCancelled, "session closed"));
-    }
-    return {};
-  }
-
-  auto entry = std::make_shared<PendingInteractionEntry>();
-  entry->kind = PendingInteractionEntry::Kind::kStructuredQuestion;
-  entry->seq = next_interaction_seq++;
-  entry->tool_call_id = request.tool_call_id;
-  entry->question_request = std::move(request);
-  entry->question_complete = std::move(on_complete);
-  interaction_queue.push_back(entry);
-
-  const auto weak = lifetime.Weak();
-  if (interaction_queue.size() == 1U) {
-    AdvanceInteractionQueue();
-  }
-  if (!weak.Alive() || entry->settled) {
-    return {};
-  }
-  return pike::AsyncOp{
-      .op = entry->seq,
-      .cancel =
-          [weak, entry]() {
-            if (entry->settled) {
-              return;
-            }
-            entry->settled = true;
-            entry->question_complete = {};
-            Impl* self = weak.Get();
-            if (self == nullptr) {
-              return;
-            }
-            std::erase(self->interaction_queue, entry);
-            if (entry->opened) {
-              self->Publish(InteractionResolved{
-                  .interaction_id = entry->interaction_id,
-                  .reason = InteractionCloseReason::kInterrupted,
-              });
-              if (!weak.Alive()) {
-                return;
-              }
-            }
-            self->AdvanceInteractionQueue();
-          },
-  };
-}
-
 void SessionCoordinator::Impl::AdvanceInteractionQueue() {
   if (advancing_interaction_queue) {
     return;
@@ -2417,21 +2214,6 @@ void SessionCoordinator::Impl::AdvanceInteractionQueue() {
                   .payload =
                       McpElicitationInteraction{.request =
                                                     front->elicitation_request},
-              },
-      });
-    } else {
-      front->interaction_id = "int_" + std::to_string(next_interaction_id++);
-      front->turn_id = broker.State().active_turn_id;
-      front->opened = true;
-      Publish(InteractionOpened{
-          .interaction =
-              PendingInteraction{
-                  .interaction_id = front->interaction_id,
-                  .turn_id = front->turn_id,
-                  .tool_call_id = front->tool_call_id,
-                  .payload =
-                      StructuredQuestionInteraction{
-                          .request = front->question_request},
               },
       });
     }
@@ -2525,7 +2307,6 @@ void SessionCoordinator::Impl::CancelAllPendingInteractions(
     entry->settled = true;
     auto approval_cb = std::move(entry->approval_complete);
     auto elicitation_cb = std::move(entry->elicitation_complete);
-    auto question_cb = std::move(entry->question_complete);
     if (publish && entry->opened && weak.Alive()) {
       Publish(InteractionResolved{
           .interaction_id = entry->interaction_id,
@@ -2540,10 +2321,6 @@ void SessionCoordinator::Impl::CancelAllPendingInteractions(
       elicitation_cb(
           pike::Fail(pike::ErrorCode::kCancelled, "interaction cancelled"));
     }
-    if (question_cb) {
-      question_cb(
-          pike::Fail(pike::ErrorCode::kCancelled, "interaction cancelled"));
-    }
   }
 }
 
@@ -2553,26 +2330,6 @@ Result<void> SessionCoordinator::Impl::SubmitSetExecutionPolicy(
   config.execution_policy = command.policy;
   pipeline.SetExecutionPolicy(command.policy);
   Publish(ExecutionPolicyChanged{.policy = command.policy});
-  if (!weak.Alive()) {
-    return Ok();
-  }
-  ReevaluateOpenApproval();
-  return Ok();
-}
-
-Result<void> SessionCoordinator::Impl::SubmitSetPlanMode(
-    const SetPlanMode& command) {
-  if (command.plan_mode == config.plan_mode) {
-    return Ok();
-  }
-  const auto weak = lifetime.Weak();
-  config.plan_mode = command.plan_mode;
-  pipeline.SetPlanMode(command.plan_mode);
-  PIKE_TRY(CommitRecord(MakePlanModeDeltaRecord(command.plan_mode)));
-  if (!weak.Alive()) {
-    return Ok();
-  }
-  Publish(PlanModeChanged{.plan_mode = command.plan_mode});
   if (!weak.Alive()) {
     return Ok();
   }
@@ -2625,56 +2382,6 @@ Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
     if (!weak.Alive()) {
       if (cb) {
         cb(pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
-      }
-      return Ok();
-    }
-    if (cb) {
-      cb(response);
-    }
-    if (weak.Alive()) {
-      AdvanceInteractionQueue();
-    }
-    return Ok();
-  }
-
-  if (front->kind == PendingInteractionEntry::Kind::kStructuredQuestion) {
-    const auto* sq_res =
-        std::get_if<StructuredQuestionResolution>(&command.resolution);
-    if (sq_res == nullptr) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "resolution payload kind does not match pending interaction");
-    }
-    const pike::tools::StructuredQuestionResponse response = sq_res->response;
-    // Validate BEFORE popping/settling so invalid answers leave the pending
-    // interaction open for retry.
-    PIKE_TRY(pike::tools::ValidateStructuredQuestionResponse(
-        front->question_request, response));
-
-    const auto weak = lifetime.Weak();
-    interaction_queue.pop_front();
-    front->settled = true;
-    auto cb = std::move(front->question_complete);
-
-    const bool cancelled =
-        response.outcome == pike::tools::StructuredQuestionOutcome::kCancelled;
-    const InteractionCloseReason close_reason =
-        cancelled ? InteractionCloseReason::kInterrupted
-                  : InteractionCloseReason::kResponded;
-    Publish(InteractionResolved{
-        .interaction_id = front->interaction_id,
-        .reason = close_reason,
-        .resolution = command.resolution,
-    });
-    if (!weak.Alive()) {
-      if (cb) {
-        cb(pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
-      }
-      return Ok();
-    }
-    if (cancelled) {
-      (void)SubmitInterruptRun(InterruptRun{});
-      if (cb) {
-        cb(response);
       }
       return Ok();
     }
@@ -2835,8 +2542,7 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
              .model = config.model,
              .system_prompt = config.system_prompt,
              .fallback_tools = pipeline.ToolSchemas(),
-             .custom_instructions = std::move(instructions),
-             .reemit_active_plan_mode = config.plan_mode},
+             .custom_instructions = std::move(instructions)},
             [weak]() { return weak.Alive(); },
             [this](const ConversationRecord& rec) -> pike::Status {
               PIKE_TRY(CommitRecord(rec));
@@ -3057,17 +2763,7 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
   }
   config.thinking =
       pike::ai::ParseThinkingLevel(next_thinking).value_or(baseline_thinking);
-  const bool next_plan_mode = ReplayPlanModeFromLineage(history.ActiveLineage())
-                                  .value_or(baseline_plan_mode);
-  config.plan_mode = next_plan_mode;
-  pipeline.SetPlanMode(next_plan_mode);
-
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
-  ReadModelBase preview{.lineage = next_lineage,
-                        .records = broker.State().records};
-  auto next_todo = ReplayTodoList(preview);
-  auto next_plan = ReplayProposedPlan(preview);
-
   Publish(BranchSwitched{
       .active_cursor = std::string{history.active_cursor()},
       .lineage = std::move(next_lineage),
@@ -3075,10 +2771,6 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
       .provider = next_provider,
       .model = next_model,
       .thinking_level = next_thinking,
-      .plan_mode = next_plan_mode,
-      .todo_list = std::move(next_todo),
-      .proposed_plan = std::move(next_plan),
-      .has_planning_state = true,
       .compaction_count = history.CompactionCount(),
   });
   if (!weak.Alive()) {
@@ -3484,7 +3176,6 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           [&](const SetExecutionPolicy& c) {
             return SubmitSetExecutionPolicy(c);
           },
-          [&](const SetPlanMode& c) { return SubmitSetPlanMode(c); },
           [&](const ResolveInteraction& c) {
             return SubmitResolveInteraction(c);
           },
@@ -3655,7 +3346,6 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->lifetime.Invalidate();
   impl_->catalog_subscription.Reset();
   impl_->pipeline.SetApprovalHandler({});
-  impl_->pipeline.SetQuestionHandler({});
   impl_->CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
                                       false);
   impl_->ShutdownActiveRun();

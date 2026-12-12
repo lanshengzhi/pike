@@ -1417,41 +1417,24 @@ TEST_CASE(
   TempDir ws;
   EventLoop loop;
   ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
-  pipe.SetActiveTools({"read", "write", "edit", "bash", "codemode",
-                       "update_todo", "propose_plan"});
+  pipe.SetActiveTools({"read", "write", "edit", "bash", "codemode"});
   auto rt = ModelRuntime::CreateMock(MockScript{
       .turns =
           {
-              ToolTurn({
-                  MakeToolCall(
-                      "tc_todo_1", "update_todo",
-                      R"({"explanation":"Branch 1","items":[{"id":"1","text":"Step 1","status":"in_progress"}]})"),
-                  MakeToolCall(
-                      "tc_plan_1", "propose_plan",
-                      R"({"title":"Plan 1","plan_markdown":"# Plan 1\n- First\n"})"),
-                  MakeToolCall(
-                      "tc_store_1", "codemode",
-                      R"({"code":"store('branch_key', 'from_turn_1'); return load('branch_key');"})"),
-              }),
+              ToolTurn({MakeToolCall(
+                  "tc_store_1", "codemode",
+                  R"({"code":"store('branch_key', 'from_turn_1'); return load('branch_key');"})")}),
               TextTurn("Turn 1 complete."),
-              ToolTurn({
-                  MakeToolCall(
-                      "tc_todo_2", "update_todo",
-                      R"({"explanation":"Branch 2","items":[{"id":"2","text":"Step 2","status":"completed"}]})"),
-                  MakeToolCall(
-                      "tc_plan_2", "propose_plan",
-                      R"({"title":"Plan 2","plan_markdown":"# Plan 2\n- Second\n"})"),
-                  MakeToolCall(
-                      "tc_store_2", "codemode",
-                      R"({"code":"store('branch_key', 'from_turn_2'); return load('branch_key');"})"),
-              }),
+              ToolTurn({MakeToolCall(
+                  "tc_store_2", "codemode",
+                  R"({"code":"store('branch_key', 'from_turn_2'); return load('branch_key');"})")}),
               TextTurn("Turn 2 complete."),
               ToolTurn({
                   MakeToolCall("tc_store_check", "codemode",
                                R"({"code":"return load('branch_key');"})"),
                   MakeToolCall(
                       "tc_write_check", "write",
-                      R"({"path":"restored.txt","content":"allowed after plan_mode rollback"})"),
+                      R"({"path":"restored.txt","content":"allowed after branch rollback"})"),
               }),
               TextTurn("Post-rollback turn complete."),
           },
@@ -1460,10 +1443,9 @@ TEST_CASE(
   auto coord = OpenInMemorySession(loop, rt, pipe, "s-full-hydration",
                                    {.model = "mock-model-a",
                                     .provider = "mock",
-                                    .thinking = pike::ai::ThinkingLevel::kLow,
-                                    .plan_mode = false});
+                                    .thinking = pike::ai::ThinkingLevel::kLow});
 
-  // Turn 1 on mock-model-a / low / plan_mode=false.
+  // Turn 1 on mock-model-a / low.
   REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{.prompt = "turn 1"}})
               .has_value());
   PumpUntil(loop, [&] { return coord->Snapshot().settled(); });
@@ -1471,7 +1453,7 @@ TEST_CASE(
   const std::string turn1_last_cursor = coord->Snapshot().active_cursor;
   REQUIRE_FALSE(turn1_id.empty());
 
-  // Mutate branch-scoped state before Turn 2: name, model, thinking, plan_mode.
+  // Mutate branch-scoped state before Turn 2: name, model, thinking.
   REQUIRE(coord->Submit(SessionCommand{SetSessionName{.name = "Branch Two"}})
               .has_value());
   REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "mock-model-b"}})
@@ -1480,8 +1462,6 @@ TEST_CASE(
               ->Submit(SessionCommand{
                   SetThinkingLevel{.level = pike::ai::ThinkingLevel::kHigh}})
               .has_value());
-  REQUIRE(coord->Submit(SessionCommand{SetPlanMode{.plan_mode = true}})
-              .has_value());
 
   REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{.prompt = "turn 2"}})
               .has_value());
@@ -1489,13 +1469,6 @@ TEST_CASE(
   CHECK(coord->Snapshot().session_name == "Branch Two");
   CHECK(coord->Snapshot().model == "mock-model-b");
   CHECK(coord->Snapshot().thinking_level == "high");
-  CHECK(coord->Snapshot().plan_mode);
-  REQUIRE(coord->Snapshot().todo_list.has_value());
-  CHECK(coord->Snapshot().todo_list->explanation ==
-        std::optional<std::string>{"Branch 2"});
-  REQUIRE(coord->Snapshot().proposed_plan.has_value());
-  CHECK(coord->Snapshot().proposed_plan->title ==
-        std::optional<std::string>{"Plan 2"});
 
   // Roll back by turn_id to Turn 1: must resolve to the last committed record
   // of turn1_id and restore EVERY branch-scoped state field.
@@ -1509,21 +1482,15 @@ TEST_CASE(
   CHECK(switched_patch->model == std::optional<std::string>{"mock-model-a"});
   CHECK(switched_patch->thinking_level == std::optional<std::string>{"low"});
   CHECK(switched_patch->session_name == std::optional<std::string>{""});
-  CHECK(switched_patch->plan_mode == std::optional<bool>{false});
 
   const auto& snap = coord->Snapshot();
   CHECK(snap.active_cursor == turn1_last_cursor);
   CHECK(snap.model == "mock-model-a");
   CHECK(snap.thinking_level == "low");
   CHECK(snap.session_name.empty());
-  CHECK_FALSE(snap.plan_mode);
-  REQUIRE(snap.todo_list.has_value());
-  CHECK(snap.todo_list->explanation == std::optional<std::string>{"Branch 1"});
-  REQUIRE(snap.proposed_plan.has_value());
-  CHECK(snap.proposed_plan->title == std::optional<std::string>{"Plan 1"});
 
   // Next turn verifies ScriptStore was replayed from Turn 1 ('from_turn_1')
-  // and ToolPipeline Plan Mode was restored to false (write succeeds).
+  // and write tool executes cleanly.
   REQUIRE(coord->Submit(SessionCommand{SubmitPrompt{.prompt = "verify state"}})
               .has_value());
   PumpUntil(loop, [&] { return coord->Snapshot().settled(); });

@@ -143,9 +143,6 @@ class SessionChannel {
     // when false (non-interactive batch CLI `-p`, `--mode json`), `ask` fails
     // closed immediately rather than hanging without an operator handler.
     bool allow_interactions{true};
-    // Initial session-scoped Plan Mode state (ADR-0006). Orthogonal to
-    // Execution Policy; toggled live via Submit(SetPlanMode{}) or `/plan`.
-    bool plan_mode{false};
     // Optional non-owning HttpClient on the same EventLoop (only valid with
     // OpenOnLoop). When provided, reuses its HTTP/2 + TLS connection pool
     // instead of creating a per-session HttpClient. Caller must keep it alive

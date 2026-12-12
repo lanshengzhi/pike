@@ -30,8 +30,6 @@ using overlay_storage::SessionSortMode;
 using overlay_storage::SettingsOverlay;
 using overlay_storage::SettingsSubmenuKind;
 using overlay_storage::SimpleSelectorOverlay;
-using overlay_storage::StructuredQuestionDraft;
-using overlay_storage::StructuredQuestionOverlay;
 using overlay_storage::TextInputState;
 using overlay_storage::ThinkingOverlay;
 using overlay_storage::TreeNode;

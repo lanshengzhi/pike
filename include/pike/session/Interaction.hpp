@@ -4,7 +4,6 @@
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/McpHost.hpp"
-#include "pike/tools/StructuredQuestion.hpp"
 
 #include <cstdint>
 #include <string>
@@ -30,19 +29,10 @@ struct McpElicitationInteraction {
   bool operator==(const McpElicitationInteraction&) const = default;
 };
 
-// Structured Question interaction raised by the genesis-declared `ask_user`
-// tool to gather structured choices or short answers from the operator.
-struct StructuredQuestionInteraction {
-  static constexpr std::string_view kKind = "structured_question";
-  pike::tools::StructuredQuestionRequest request{};
-  bool operator==(const StructuredQuestionInteraction&) const = default;
-};
-
-// Extensible sum type for mid-run Interaction Requests (Tool Approval,
-// MCP Elicitation, and Structured Questions).
+// Extensible sum type for mid-run Interaction Requests (Tool Approval and
+// MCP Elicitation).
 using InteractionPayload =
-    std::variant<ToolApprovalInteraction, McpElicitationInteraction,
-                 StructuredQuestionInteraction>;
+    std::variant<ToolApprovalInteraction, McpElicitationInteraction>;
 
 inline constexpr auto kInteractionPayloadKinds =
     variant_detail::MakeVariantKinds<InteractionPayload>(
@@ -85,17 +75,8 @@ struct McpElicitationResolution {
   bool operator==(const McpElicitationResolution&) const = default;
 };
 
-// Operator / External Host resolution payload for a
-// StructuredQuestionInteraction.
-struct StructuredQuestionResolution {
-  static constexpr std::string_view kKind = "structured_question";
-  pike::tools::StructuredQuestionResponse response{};
-  bool operator==(const StructuredQuestionResolution&) const = default;
-};
-
 using InteractionResolutionPayload =
-    std::variant<ToolApprovalResolution, McpElicitationResolution,
-                 StructuredQuestionResolution>;
+    std::variant<ToolApprovalResolution, McpElicitationResolution>;
 
 inline constexpr auto kInteractionResolutionKinds =
     variant_detail::MakeVariantKinds<InteractionResolutionPayload>(

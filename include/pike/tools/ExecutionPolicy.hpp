@@ -73,19 +73,13 @@ enum class ToolCategory : std::uint8_t {
   return "other_dynamic";
 }
 
-// Per-tool declarative authorization override. `disposition` is optional so a
-// rule can set `allow_in_plan_mode = true` while inheriting the server or
-// category disposition.
+// Per-tool declarative authorization override.
 struct ToolPolicyRule {
   std::optional<PolicyDisposition> disposition{};
-  bool allow_in_plan_mode{false};
 
   constexpr ToolPolicyRule() = default;
   explicit constexpr ToolPolicyRule(PolicyDisposition disp) noexcept
       : disposition(disp) {}
-  constexpr ToolPolicyRule(std::optional<PolicyDisposition> disp,
-                           bool allow_plan_mode) noexcept
-      : disposition(disp), allow_in_plan_mode(allow_plan_mode) {}
 
   bool operator==(const ToolPolicyRule&) const = default;
 };
@@ -97,7 +91,6 @@ struct ToolPolicyRule {
 struct McpServerPolicyRule {
   std::optional<PolicyDisposition> read_only{};
   std::optional<PolicyDisposition> mutating{};
-  bool allow_in_plan_mode{false};
   // Keyed by unqualified MCP tool name (preferred) or qualified tool name.
   std::map<std::string, ToolPolicyRule> tool_rules{};
 
@@ -106,7 +99,7 @@ struct McpServerPolicyRule {
 
 // Host-neutral declarative Execution Policy governing Tool Pipeline calls
 // (direct, deferred `tool_call`, and nested `codemode` calls). Strictly
-// orthogonal to startup Project Trust and Plan Mode.
+// orthogonal to startup Project Trust.
 struct ExecutionPolicy {
   PolicyDisposition read_workspace{PolicyDisposition::kAllow};
   PolicyDisposition read_outside_workspace{PolicyDisposition::kAllow};
@@ -123,8 +116,7 @@ struct ExecutionPolicy {
   // Per-MCP-server and per-tool authorization overrides.
   std::map<std::string, McpServerPolicyRule> mcp_server_rules{};
   // Top-level per-tool overrides (e.g., qualified MCP tool names). Cannot
-  // override universal auto-allowed tools (`tool_search`, `codemode`,
-  // `ask_user`).
+  // override universal auto-allowed tools (`tool_search`, `codemode`).
   std::map<std::string, ToolPolicyRule> tool_rules{};
   // Informational preset label ("full_access" | "auto_accept_edits" |
   // "approval_required" | custom). Evaluation depends solely on the

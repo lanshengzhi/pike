@@ -445,29 +445,6 @@ std::vector<std::string> RenderUserBashCard(
   return out;
 }
 
-std::vector<std::string> RenderProposedPlanCard(
-    const pike::session::ProposedPlanState& plan, int width, const Theme& theme,
-    const TranscriptRenderOptions& opts) {
-  const auto layout = ComputeOutputLayout(opts.output_pad, width);
-  std::string hdr =
-      plan.streaming ? "[Proposed Plan (streaming)]" : "[Proposed Plan]";
-  if (plan.title.has_value() && !TrimAscii(*plan.title).empty()) {
-    hdr += " — " + SanitizeUntrustedOneLine(*plan.title);
-  }
-  auto content =
-      WrapAnsiText(theme.Fg(ThemeToken::kCustomMessageLabel, theme.Bold(hdr)),
-                   layout.content_w);
-  const std::string safe_md = SanitizeUntrustedOutput(plan.plan_markdown);
-  if (!TrimAscii(safe_md).empty()) {
-    content.emplace_back();
-    AppendMoved(content, RenderMarkdownLines(safe_md, layout.content_w, theme,
-                                             MakeMdOpts(opts)));
-  }
-  return RenderBoxedLines(content, width, layout.pad,
-                          ThemeToken::kCustomMessageBg,
-                          theme.FgSgr(ThemeToken::kCustomMessageText), theme);
-}
-
 std::vector<std::string> RenderSummaryCard(
     std::string_view label, std::string_view collapsed_text,
     std::string_view expanded_md, int width, const Theme& theme,
@@ -491,68 +468,6 @@ std::vector<std::string> RenderSummaryCard(
   return RenderBoxedLines(content, width, layout.pad,
                           ThemeToken::kCustomMessageBg,
                           theme.FgSgr(ThemeToken::kCustomMessageText), theme);
-}
-
-std::vector<std::string> RenderTodoSummaryCard(
-    const pike::session::TodoListState& todo, int width, const Theme& theme,
-    const TranscriptRenderOptions& opts) {
-  std::size_t done = 0;
-  for (const auto& it : todo.items) {
-    if (it.status == "completed") ++done;
-  }
-  std::string summary = "Task Checklist (" + std::to_string(done) + "/" +
-                        std::to_string(todo.items.size()) + ")";
-  if (todo.explanation.has_value() && !TrimAscii(*todo.explanation).empty()) {
-    summary += " — " + SanitizeUntrustedOneLine(*todo.explanation);
-  }
-  std::string md = "**" + summary + "**";
-  for (const auto& it : todo.items) {
-    const std::string_view box = it.status == "completed"     ? "[x]"
-                                 : it.status == "in_progress" ? "[~]"
-                                                              : "[ ]";
-    md += "\n- " + std::string{box} + " " + SanitizeUntrustedOneLine(it.text);
-  }
-  return RenderSummaryCard("[tasks]", summary, md, width, theme, opts);
-}
-
-std::optional<std::vector<std::string>> TryRenderPlanningToolRecord(
-    const pike::session::ToolExecutionRecord& v, int width, const Theme& theme,
-    const TranscriptRenderOptions& opts) {
-  if (!v.success) return std::nullopt;
-  if (v.tool_name == "propose_plan") {
-    if (const auto plan =
-            pike::session::ParseProposedPlanDetailsJson(v.details_json);
-        plan.has_value()) {
-      return RenderProposedPlanCard(*plan, width, theme, opts);
-    }
-  } else if (v.tool_name == "update_todo") {
-    if (const auto todo =
-            pike::session::ParseTodoListDetailsJson(v.details_json);
-        todo.has_value()) {
-      return RenderTodoSummaryCard(*todo, width, theme, opts);
-    }
-  }
-  return std::nullopt;
-}
-
-void AppendLiveProposedPlan(const pike::session::ReadModelBase& base, int width,
-                            const Theme& theme,
-                            const TranscriptRenderOptions& opts,
-                            std::vector<std::string>& lines) {
-  if (!base.proposed_plan.has_value()) return;
-  const auto& plan = *base.proposed_plan;
-  if (!plan.streaming && !plan.plan_id.empty()) {
-    for (const auto* rec : pike::session::ActiveLineageRecords(base)) {
-      if (!rec || !rec->record) continue;
-      if (const auto* te = std::get_if<pike::session::ToolExecutionRecord>(
-              rec->record.get());
-          te && te->success && te->tool_name == "propose_plan" &&
-          te->tool_call_id == plan.plan_id) {
-        return;
-      }
-    }
-  }
-  AppendBlock(lines, RenderProposedPlanCard(plan, width, theme, opts));
 }
 
 }  // namespace
@@ -1108,11 +1023,6 @@ std::vector<std::string> TranscriptView::RenderRecord(
                                        thinking_lines_out);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::ToolExecutionRecord>) {
-          if (auto planning =
-                  TryRenderPlanningToolRecord(v, width, theme, opts);
-              planning.has_value()) {
-            return std::move(*planning);
-          }
           auto out = RenderToolExecutionCard(
               {.tool_name = v.tool_name,
                .arguments_json = v.arguments_json,
@@ -1342,12 +1252,7 @@ void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
       lines[live_start].insert(0, kOsc133ZoneStart);
     }
   }
-  AppendLiveProposedPlan(base, width, theme, opts, lines);
   for (const auto& tool : base.active_tools) {
-    if (tool.tool_name == "propose_plan" && base.proposed_plan.has_value() &&
-        base.proposed_plan->plan_id == tool.tool_call_id) {
-      continue;
-    }
     std::string combined = tool.stdout_tail;
     if (!tool.stderr_tail.empty()) {
       if (!combined.empty() && combined.back() != '\n')

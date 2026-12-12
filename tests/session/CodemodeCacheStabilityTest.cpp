@@ -295,7 +295,7 @@ TEST_CASE(
   REQUIRE(g1 != nullptr);
   const SessionGenesisRecord frozen = *g1;
   CHECK(FindSchema(frozen.frozen_tools, "codemode") != nullptr);
-  CHECK(FindSchema(frozen.frozen_tools, "ask_user") != nullptr);
+  CHECK(FindSchema(frozen.frozen_tools, "ask_user") == nullptr);
   CHECK(FindSchema(frozen.frozen_tools, "tool_search") != nullptr);
   for (std::string_view hidden : {"read", "bash", "edit", "write", "grep",
                                   "find", "mcp__demo__structured_ok"}) {
@@ -306,7 +306,7 @@ TEST_CASE(
   REQUIRE(fcm != nullptr);
   CheckContainsAll(fcm->description, {"read(", "bash("});
   CheckLacks(fcm->description, "mcp__demo__structured_ok");
-  CheckContainsAll(frozen.frozen_system_prompt, {"- codemode:", "- ask_user:"});
+  CheckContainsAll(frozen.frozen_system_prompt, {"- codemode:"});
   CheckContainsNone(frozen.frozen_system_prompt, {"- read:", "- bash:"});
 
   const auto* cm = FindToolRecord(coord->Snapshot(), "cm_only_1");
@@ -334,46 +334,4 @@ TEST_CASE(
   CHECK(r2[3].tools == req0.tools);
   CHECK(CollectDeltas(coord->Snapshot()).empty());
   coord.reset();
-}
-
-TEST_CASE(
-    "Script Execution cache stability: Plan Mode toggles preserve Session "
-    "Genesis and Cache Routing Key") {
-  McpCodemodeHarness h{
-      "cm-cache-plan-mode",
-      {.turns = {TextTurn("t1"), TextTurn("t2"), TextTurn("t3")}},
-      SessionMcpMode::kDisabled,
-      {},
-      true};
-
-  REQUIRE(PromptSync(h.loop, *h.coord, "turn one").has_value());
-  REQUIRE(h.adapter.Inference().RecordedRequests().size() == 1U);
-  const InferenceRequest rt1 = h.adapter.Inference().RecordedRequests()[0];
-  REQUIRE(CountGenesis(h.coord->Snapshot()) == 1U);
-  const SessionGenesisRecord g1 = *FindGenesis(h.coord->Snapshot());
-  REQUIRE_FALSE(rt1.cache.routing_key.empty());
-
-  // Toggle Plan Mode ON and run turn two.
-  REQUIRE(h.coord->Submit(SetPlanMode{.plan_mode = true}).has_value());
-  REQUIRE(PromptSync(h.loop, *h.coord, "turn two").has_value());
-  REQUIRE(h.adapter.Inference().RecordedRequests().size() == 2U);
-  const InferenceRequest rt2 = h.adapter.Inference().RecordedRequests()[1];
-  CHECK(CountGenesis(h.coord->Snapshot()) == 1U);
-  CHECK(*FindGenesis(h.coord->Snapshot()) == g1);
-  CHECK(rt2.system == rt1.system);
-  CHECK(rt2.tools == rt1.tools);
-  CHECK(rt2.cache.routing_key == rt1.cache.routing_key);
-  CheckPrefixEq(rt1.messages, rt2.messages);
-
-  // Toggle Plan Mode OFF and run turn three.
-  REQUIRE(h.coord->Submit(SetPlanMode{.plan_mode = false}).has_value());
-  REQUIRE(PromptSync(h.loop, *h.coord, "turn three").has_value());
-  REQUIRE(h.adapter.Inference().RecordedRequests().size() == 3U);
-  const InferenceRequest rt3 = h.adapter.Inference().RecordedRequests()[2];
-  CHECK(CountGenesis(h.coord->Snapshot()) == 1U);
-  CHECK(*FindGenesis(h.coord->Snapshot()) == g1);
-  CHECK(rt3.system == rt1.system);
-  CHECK(rt3.tools == rt1.tools);
-  CHECK(rt3.cache.routing_key == rt1.cache.routing_key);
-  CheckPrefixEq(rt2.messages, rt3.messages);
 }

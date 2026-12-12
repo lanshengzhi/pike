@@ -42,19 +42,14 @@ enum class HistoryProjection : std::uint8_t {
     std::string_view raw);
 
 // Strictly snake_case Wire Struct representation of `ToolPolicyRule`.
-// Decodes either a plain disposition string ("allow"|"ask"|"deny") or an object
-// `{"disposition"?: "allow"|"ask"|"deny", "allow_in_plan_mode"?: bool}`.
-// Encodes back as a plain string when `allow_in_plan_mode == false` and
-// `disposition` is present to remain strictly M1 wire-compatible.
+// Decodes either a plain disposition string ("allow"|"ask"|"deny") or an
+// object `{"disposition": "allow"|"ask"|"deny"}`; encodes as a plain string.
 struct ToolPolicyRuleSpec {
   std::optional<std::string> disposition{};
-  bool allow_in_plan_mode{false};
 
   ToolPolicyRuleSpec() = default;
   explicit ToolPolicyRuleSpec(std::string disp)
       : disposition(std::move(disp)) {}
-  ToolPolicyRuleSpec(std::optional<std::string> disp, bool allow_plan_mode)
-      : disposition(std::move(disp)), allow_in_plan_mode(allow_plan_mode) {}
 
   bool operator==(const ToolPolicyRuleSpec&) const = default;
 };
@@ -63,7 +58,6 @@ struct ToolPolicyRuleSpec {
 struct McpServerPolicyRuleSpec {
   std::optional<std::string> read_only{};
   std::optional<std::string> mutating{};
-  bool allow_in_plan_mode{false};
   std::map<std::string, ToolPolicyRuleSpec> tool_rules{};
 
   static constexpr auto JsonFields() noexcept {
@@ -72,7 +66,6 @@ struct McpServerPolicyRuleSpec {
     return std::tuple{
         Field("read_only", &T::read_only),
         Field("mutating", &T::mutating),
-        Field("allow_in_plan_mode", &T::allow_in_plan_mode),
         Field("tool_rules", &T::tool_rules, {.omit_empty = true}),
     };
   }
@@ -241,8 +234,6 @@ struct SessionSpec {
   // Execution Policy & interactions (ADR-0004):
   std::optional<ExecutionPolicySpec> execution_policy{};
   bool allow_interactions{true};
-  // Session-scoped Plan Mode (ADR-0006):
-  bool plan_mode{false};
 
   // Project Trust & resources:
   std::optional<bool> project_trust_override{};
@@ -294,7 +285,6 @@ struct SessionSpec {
         Field("offline", &T::offline),
         Field("execution_policy", &T::execution_policy),
         Field("allow_interactions", &T::allow_interactions),
-        Field("plan_mode", &T::plan_mode),
         Field("project_trust_override", &T::project_trust_override),
         Field("no_context_files", &T::no_context_files),
         Field("system_prompt", &T::system_prompt),
@@ -361,7 +351,6 @@ struct JsonValueCodec<pike::frontend::ToolPolicyRuleSpec> {
                              pike::frontend::ToolPolicyRuleSpec& out) {
     if (const auto s = val.AsString(); s.has_value()) {
       out.disposition = std::string{*s};
-      out.allow_in_plan_mode = false;
       return pike::Ok();
     }
     if (!val.IsObject()) {
@@ -381,13 +370,6 @@ struct JsonValueCodec<pike::frontend::ToolPolicyRuleSpec> {
                             "tool rule 'disposition' must be a string");
         }
         parsed.disposition = std::string{*s};
-      } else if (key == "allow_in_plan_mode") {
-        const auto b = child.AsBool();
-        if (!b.has_value()) {
-          return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                            "tool rule 'allow_in_plan_mode' must be a boolean");
-        }
-        parsed.allow_in_plan_mode = *b;
       } else {
         return pike::Fail(
             pike::ErrorCode::kInvalidArgument,
@@ -400,18 +382,12 @@ struct JsonValueCodec<pike::frontend::ToolPolicyRuleSpec> {
 
   static void Encode(Writer& writer,
                      const pike::frontend::ToolPolicyRuleSpec& val) {
-    if (!val.allow_in_plan_mode && val.disposition.has_value()) {
-      writer.Elem(*val.disposition);
-      return;
-    }
-    writer.BeginObject();
     if (val.disposition.has_value()) {
-      writer.Field("disposition", *val.disposition);
+      writer.Elem(*val.disposition);
+    } else {
+      writer.BeginObject();
+      writer.EndObject();
     }
-    if (val.allow_in_plan_mode) {
-      writer.Field("allow_in_plan_mode", true);
-    }
-    writer.EndObject();
   }
 };
 

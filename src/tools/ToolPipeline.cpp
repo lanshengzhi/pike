@@ -453,8 +453,7 @@ pike::Task<ToolOutcome> ExecuteSingleCall(
   }
 
   const ToolApprovalRequest approval_req = detail::BuildApprovalRequestForCall(
-      call, impl->canonical_roots, /*nested_in_codemode=*/false, {},
-      impl->plan_mode);
+      call, impl->canonical_roots, /*nested_in_codemode=*/false, {});
   const auto gate = co_await ImplT::GateAndAuthorizeCall(owner, approval_req,
                                                          linked_cancel.Token());
   ext_reg.Reset();
@@ -518,9 +517,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
                         config.artifacts_dir,
                         std::move(config.progress_observer)),
       execution_policy(config.execution_policy),
-      plan_mode(config.plan_mode),
       approval_handler(std::move(config.approval_handler)),
-      question_handler(std::move(config.question_handler)),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
   if (!config.initial_active_tools.empty()) {
@@ -575,7 +572,7 @@ void ToolPipeline::Impl::RecomputeAllowedRoots() {
 PolicyDisposition ToolPipeline::Impl::EvaluateApprovalRequest(
     const ToolApprovalRequest& request) const {
   return detail::EvaluateToolApprovalRequest(execution_policy, session_grants,
-                                             request, plan_mode);
+                                             request);
 }
 
 pike::Task<ToolPipeline::Impl::GateResult>
@@ -589,21 +586,12 @@ ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
                          .message = "Operation aborted"};
   }
   const detail::PolicyEvaluation eval =
-      detail::EvaluateToolApprovalRequestDetailed(impl->execution_policy,
-                                                  impl->session_grants, request,
-                                                  impl->plan_mode);
+      detail::EvaluateToolApprovalRequestDetailed(
+          impl->execution_policy, impl->session_grants, request);
   if (eval.disposition == PolicyDisposition::kAllow) {
     co_return GateResult{.kind = GateOutcomeKind::kAllow};
   }
   if (eval.disposition == PolicyDisposition::kDeny) {
-    if (eval.denied_by_plan_mode) {
-      co_return GateResult{
-          .kind = GateOutcomeKind::kDeniedByPolicy,
-          .message = "Tool '" + request.tool_name +
-                     "' is denied in Plan Mode (read-only).",
-          .reason_code = "plan_mode_deny",
-      };
-    }
     co_return GateResult{
         .kind = GateOutcomeKind::kDeniedByPolicy,
         .message =
@@ -991,46 +979,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                 std::move(done));
           },
           std::move(token), pike::AsyncCancelMode::kGracefulSettle);
-    case detail::ToolKind::kUpdateTodo: {
-      const auto& args = std::get<detail::UpdateTodoArgs>(call.args);
-      pike::json::Writer w;
-      w.BeginObject();
-      w.Field("kind", "todo_list");
-      w.OptField("explanation", args.explanation);
-      w.BeginArray("items");
-      for (const auto& item : args.items) {
-        w.BeginObject();
-        w.OptField("id", item.id);
-        w.Field("text", item.text);
-        w.Field("status", item.status);
-        w.EndObject();
-      }
-      w.EndArray();
-      w.EndObject();
-      ToolOutcome out = detail::OkOutcome(
-          call.request, "Updated task checklist (" +
-                            std::to_string(args.items.size()) +
-                            (args.items.size() == 1U ? " item)." : " items)."));
-      out.structured_json = w.Finish();
-      co_return out;
-    }
-    case detail::ToolKind::kProposePlan: {
-      const auto& args = std::get<detail::ProposePlanArgs>(call.args);
-      pike::json::Writer w;
-      w.BeginObject();
-      w.Field("kind", "proposed_plan");
-      w.Field("plan_id", call.request.id);
-      w.OptField("title", args.title);
-      w.Field("plan_markdown", args.plan_markdown);
-      w.EndObject();
-      ToolOutcome out = detail::OkOutcome(
-          call.request,
-          "Proposed plan captured (plan_id: " + call.request.id +
-              "). Stop here and wait for operator feedback or next-turn "
-              "implementation instructions before making changes.");
-      out.structured_json = w.Finish();
-      co_return out;
-    }
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind: {
       const bool is_grep = (call.spec->kind == detail::ToolKind::kGrep);
@@ -1084,61 +1032,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                 std::move(done));
           },
           std::move(token), pike::AsyncCancelMode::kGracefulSettle);
-    case detail::ToolKind::kAskUser: {
-      auto handler = impl->question_handler;
-      if (!handler) {
-        ToolOutcome out = detail::FailOutcome(
-            call.request,
-            pike::MakeError(
-                pike::ErrorCode::kPermissionDenied,
-                "ask_user is unavailable in non-interactive sessions; "
-                "proceed with reasonable assumptions or state what "
-                "information is needed."));
-        pike::json::Writer w;
-        w.BeginObject();
-        w.Field("error", "non_interactive");
-        w.Field("message", out.error.message);
-        w.EndObject();
-        out.structured_json = w.Finish();
-        co_return out;
-      }
-      StructuredQuestionRequest qreq{
-          .tool_call_id = call.request.id,
-          .questions = std::get<detail::AskUserArgs>(call.args).questions,
-      };
-      const pike::Result<StructuredQuestionResponse> resp =
-          co_await handler(std::move(qreq), token);
-      if (token.IsCancelled() || !owner.Alive()) {
-        co_return CancelledOutcome(call.request);
-      }
-      if (!resp.has_value()) {
-        if (resp.error().code == pike::ErrorCode::kCancelled) {
-          co_return CancelledOutcome(call.request);
-        }
-        co_return detail::FailOutcome(call.request, resp.error());
-      }
-      if (resp->outcome == StructuredQuestionOutcome::kCancelled) {
-        co_return CancelledOutcome(call.request);
-      }
-      pike::json::Writer sw;
-      sw.BeginObject();
-      sw.Field("kind", "structured_question");
-      sw.Field("outcome", StructuredQuestionOutcomeName(resp->outcome));
-      sw.BeginArray("answers");
-      for (const auto& ans : resp->answers) {
-        sw.BeginObject();
-        sw.Field("question_id", ans.question_id);
-        sw.StrArrayField("selected_values", ans.selected_values);
-        sw.OptField("custom_text", ans.custom_text);
-        sw.EndObject();
-      }
-      sw.EndArray();
-      sw.EndObject();
-      std::string structured = sw.Finish();
-      ToolOutcome out = detail::OkOutcome(call.request, structured);
-      out.structured_json = std::move(structured);
-      co_return out;
-    }
   }
   co_return detail::FailOutcome(
       call.request,
@@ -1392,15 +1285,11 @@ void ToolPipeline::SetProgressObserver(ProgressObserver observer) {
 void ToolPipeline::SetApprovalHandler(ToolApprovalHandler handler) {
   impl_->approval_handler = std::move(handler);
 }
-void ToolPipeline::SetQuestionHandler(StructuredQuestionHandler handler) {
-  impl_->question_handler = std::move(handler);
-}
 void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
   impl_->execution_policy = std::move(policy);
   impl_->session_grants.clear();
   impl_->RecomputeAllowedRoots();
 }
-void ToolPipeline::SetPlanMode(bool enabled) { impl_->plan_mode = enabled; }
 void ToolPipeline::AddSessionGrants(std::span<const SessionGrant> grants) {
   detail::AppendUniqueSessionGrants(impl_->session_grants, grants);
 }

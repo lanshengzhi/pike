@@ -479,13 +479,8 @@ struct CompactionRunSpec {
   std::string custom_instructions{};
   bool force{false};
   bool will_retry_on_success{false};
-  bool reemit_active_plan_mode{false};
   std::string nothing_to_compact_error{};
 };
-
-[[nodiscard]] RuntimeContextDeltaRecord MakePlanModeDeltaRecord(bool enabled);
-[[nodiscard]] std::optional<bool> ReplayPlanModeFromLineage(
-    std::span<const HistoryEntry* const> lineage);
 
 [[nodiscard]] pike::Task<pike::Result<bool>> RunCompactionCommit(
     CompactionConfig config, const ConversationHistory& history,
@@ -558,7 +553,6 @@ struct SessionCoordinator::Impl {
     enum class Kind : std::uint8_t {
       kToolApproval = 0,
       kMcpElicitation,
-      kStructuredQuestion,
     };
 
     Kind kind{Kind::kToolApproval};
@@ -572,10 +566,6 @@ struct SessionCoordinator::Impl {
         approval_complete{};
     pike::tools::McpElicitationRequest elicitation_request{};
     pike::tools::McpElicitationCallback elicitation_complete{};
-    pike::tools::StructuredQuestionRequest question_request{};
-    std::move_only_function<void(
-        pike::Result<pike::tools::StructuredQuestionResponse>)>
-        question_complete{};
     bool opened{false};
     bool settled{false};
   };
@@ -678,7 +668,6 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
   Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
-  Result<void> SubmitSetPlanMode(const SetPlanMode& command);
   Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
   pike::AsyncOp StartToolApproval(
       pike::tools::ToolApprovalRequest request,
@@ -688,11 +677,6 @@ struct SessionCoordinator::Impl {
   pike::AsyncOp StartMcpElicitation(
       pike::tools::McpElicitationRequest request,
       pike::tools::McpElicitationCallback on_complete);
-  pike::AsyncOp StartStructuredQuestion(
-      pike::tools::StructuredQuestionRequest request,
-      std::move_only_function<
-          void(pike::Result<pike::tools::StructuredQuestionResponse>)>
-          on_complete);
   void AdvanceInteractionQueue();
   void ReevaluateOpenApproval();
   void CancelAllPendingInteractions(InteractionCloseReason reason,
@@ -728,7 +712,6 @@ struct SessionCoordinator::Impl {
   std::string baseline_provider{};
   std::string baseline_model{};
   pike::ai::ThinkingLevel baseline_thinking{pike::ai::ThinkingLevel::kOff};
-  bool baseline_plan_mode{false};
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
   std::optional<bool> session_trust_override{};

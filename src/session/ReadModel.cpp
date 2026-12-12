@@ -333,16 +333,6 @@ void ApplyBranchSwitched(ReadModelBase& next, const BranchSwitched& v) {
   if (v.thinking_level.has_value()) {
     next.thinking_level = *v.thinking_level;
   }
-  if (v.plan_mode.has_value()) {
-    next.plan_mode = *v.plan_mode;
-  }
-  if (v.has_planning_state) {
-    next.todo_list = v.todo_list;
-    next.proposed_plan = v.proposed_plan;
-  } else {
-    next.todo_list = ReplayTodoList(next);
-    next.proposed_plan = ReplayProposedPlan(next);
-  }
   if (v.compaction_count.has_value()) {
     next.recovery.compaction_count = *v.compaction_count;
     return;
@@ -445,8 +435,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
                 next.lineage.push_back(r->id);
               }
               next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
-              next.todo_list = ReplayTodoList(next);
-              next.proposed_plan = ReplayProposedPlan(next);
             } else {
               next.active_cursor = v.record_id;
               rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
@@ -569,10 +557,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.recovery.phase = RecoveryPhase::kIdle;
             next.recovery.retry_remaining_ms = 0;
             next.last_outcome = v.outcome;
-            if (next.proposed_plan.has_value() &&
-                next.proposed_plan->streaming) {
-              next.proposed_plan = ReplayProposedPlan(next);
-            }
             if (v.outcome == RunOutcome::kError) {
               next.last_error_code = v.error_code;
               next.last_error_message = v.error_message;
@@ -593,7 +577,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.provider = v.provider;
             next.model = v.model;
             next.thinking_level = v.thinking_level;
-            next.plan_mode = v.plan_mode;
             next.persisted = v.persisted;
             next.status = SessionStatus::kIdle;
             next.active_cursor = v.active_cursor;
@@ -617,8 +600,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.forked_editor_text = v.forked_editor_text;
             next.context_occupancy = v.context_occupancy;
             next.turn_telemetry = v.turn_telemetry;
-            next.todo_list = v.todo_list;
-            next.proposed_plan = v.proposed_plan;
           },
           [&](const SessionHistoryHydrated& v) {
             next.session_name = v.session_name;
@@ -629,11 +610,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.has_deferred_prefix = false;
             next.has_committed_genesis = rm_detail::HasCommittedGenesis(next);
             next.labels = v.labels;
-            next.todo_list = ReplayTodoList(next);
-            if (!next.proposed_plan.has_value() ||
-                !next.proposed_plan->streaming) {
-              next.proposed_plan = ReplayProposedPlan(next);
-            }
           },
           [&](const SessionExported& v) {
             next.last_export_path = v.output_path;
@@ -668,7 +644,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [&](const ExecutionPolicyChanged& v) {
             next.execution_policy = v.policy;
           },
-          [&](const PlanModeChanged& v) { next.plan_mode = v.plan_mode; },
           [&](const InteractionOpened& v) {
             std::erase_if(
                 next.pending_interactions, [&](const PendingInteraction& p) {
@@ -693,28 +668,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
                 t.awaiting_interaction_id.reset();
               }
             }
-          },
-          [&](const TodoListUpdated& v) {
-            next.todo_list = TodoListState{
-                .explanation = v.explanation,
-                .items = v.items,
-            };
-          },
-          [&](const ProposedPlanDelta& v) {
-            next.proposed_plan = ProposedPlanState{
-                .plan_id = v.plan_id,
-                .title = v.title,
-                .plan_markdown = v.plan_markdown,
-                .streaming = v.streaming,
-            };
-          },
-          [&](const ProposedPlanCommitted& v) {
-            next.proposed_plan = ProposedPlanState{
-                .plan_id = v.plan_id,
-                .title = v.title,
-                .plan_markdown = v.plan_markdown,
-                .streaming = v.streaming,
-            };
           },
           [&](const SessionClosed&) {
             next.status = SessionStatus::kClosed;
@@ -1037,12 +990,6 @@ std::vector<ResourceCommand> ListResourceCommands(const ReadModelBase& base) {
               (base.resources.enable_skill_commands
                    ? base.resources.skills.size()
                    : 0U));
-  out.push_back(
-      {.name = "plan",
-       .description =
-           "Toggle Plan Mode or submit a prompt in read-only Plan Mode",
-       .file_path = {},
-       .source = ResourceCommandSource::kBuiltin});
   out.push_back({.name = "compact",
                  .description = "Compact conversation history",
                  .file_path = {},
@@ -1154,117 +1101,6 @@ void ReadModelBroker::Unsubscribe(std::uint64_t id) noexcept {
     }
     return;
   }
-}
-
-std::optional<TodoListState> ParseTodoListDetailsJson(
-    std::string_view details_json) {
-  if (details_json.empty()) {
-    return std::nullopt;
-  }
-  auto doc = pike::json::ParseDoc(details_json);
-  if (!doc || !doc->Root().IsObject()) {
-    return std::nullopt;
-  }
-  const pike::json::View root = doc->Root();
-  if (root.GetString("kind") != std::optional<std::string_view>{"todo_list"}) {
-    return std::nullopt;
-  }
-  const pike::json::View items_view = root.Find("items");
-  if (!items_view.IsArray()) {
-    return std::nullopt;
-  }
-  TodoListState out;
-  if (const auto exp = root.GetString("explanation")) {
-    out.explanation = std::string{*exp};
-  }
-  for (auto it = items_view.ArrayIter(); it.Next();) {
-    const pike::json::View item = it.Value();
-    if (!item.IsObject()) {
-      return std::nullopt;
-    }
-    const auto text = item.GetString("text");
-    const auto status = item.GetString("status");
-    if (!text || !status) {
-      return std::nullopt;
-    }
-    TodoListItem parsed{
-        .text = std::string{*text},
-        .status = std::string{*status},
-    };
-    if (const auto id = item.GetString("id")) {
-      parsed.id = std::string{*id};
-    }
-    out.items.push_back(std::move(parsed));
-  }
-  return out;
-}
-
-std::optional<ProposedPlanState> ParseProposedPlanDetailsJson(
-    std::string_view details_json) {
-  if (details_json.empty()) {
-    return std::nullopt;
-  }
-  auto doc = pike::json::ParseDoc(details_json);
-  if (!doc || !doc->Root().IsObject()) {
-    return std::nullopt;
-  }
-  const pike::json::View root = doc->Root();
-  if (root.GetString("kind") !=
-      std::optional<std::string_view>{"proposed_plan"}) {
-    return std::nullopt;
-  }
-  const auto plan_id = root.GetString("plan_id");
-  const auto plan_markdown = root.GetString("plan_markdown");
-  if (!plan_id || !plan_markdown) {
-    return std::nullopt;
-  }
-  ProposedPlanState out{
-      .plan_id = std::string{*plan_id},
-      .plan_markdown = std::string{*plan_markdown},
-      .streaming = false,
-  };
-  if (const auto title = root.GetString("title")) {
-    out.title = std::string{*title};
-  }
-  return out;
-}
-
-std::optional<TodoListState> ReplayTodoList(const ReadModelBase& base) {
-  const auto active = ActiveLineageRecords(base);
-  for (auto it = active.rbegin(); it != active.rend(); ++it) {
-    const ReadRecord* rec = *it;
-    if (!rec || !rec->record) {
-      continue;
-    }
-    const auto* tool = std::get_if<ToolExecutionRecord>(rec->record.get());
-    if (!tool || !tool->success || tool->tool_name != "update_todo" ||
-        tool->details_json.empty()) {
-      continue;
-    }
-    if (auto parsed = ParseTodoListDetailsJson(tool->details_json)) {
-      return parsed;
-    }
-  }
-  return std::nullopt;
-}
-
-std::optional<ProposedPlanState> ReplayProposedPlan(const ReadModelBase& base) {
-  const auto active = ActiveLineageRecords(base);
-  for (auto it = active.rbegin(); it != active.rend(); ++it) {
-    const ReadRecord* rec = *it;
-    if (!rec || !rec->record) {
-      continue;
-    }
-    const auto* tool = std::get_if<ToolExecutionRecord>(rec->record.get());
-    if (!tool || !tool->success || tool->tool_name != "propose_plan" ||
-        tool->details_json.empty()) {
-      continue;
-    }
-    if (auto parsed = ParseProposedPlanDetailsJson(tool->details_json)) {
-      return parsed;
-    }
-  }
-  return std::nullopt;
 }
 
 }  // namespace pike::session

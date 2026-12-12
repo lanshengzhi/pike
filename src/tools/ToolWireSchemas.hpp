@@ -34,9 +34,6 @@ enum class ToolKind : std::uint8_t {
   kToolSearch,
   kToolCall,
   kCodemode,
-  kAskUser,
-  kUpdateTodo,
-  kProposePlan,
 };
 
 struct ToolSpec {
@@ -117,32 +114,9 @@ struct CodemodeArgs {
   std::optional<std::uint64_t> max_output_tokens{};
 };
 
-struct AskUserArgs {
-  std::vector<StructuredQuestionItem> questions{};
-};
-
-struct TodoItemArg {
-  std::optional<std::string> id{};
-  std::string text{};
-  std::string status{};
-  bool operator==(const TodoItemArg&) const = default;
-};
-
-struct UpdateTodoArgs {
-  std::optional<std::string> explanation{};
-  std::vector<TodoItemArg> items{};
-  bool operator==(const UpdateTodoArgs&) const = default;
-};
-
-struct ProposePlanArgs {
-  std::optional<std::string> title{};
-  std::string plan_markdown{};
-  bool operator==(const ProposePlanArgs&) const = default;
-};
-using ValidatedArgs =
-    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
-                 FindParams, LsParams, ToolSearchArgs, ToolCallArgs,
-                 CodemodeArgs, AskUserArgs, UpdateTodoArgs, ProposePlanArgs>;
+using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
+                                   GrepParams, FindParams, LsParams,
+                                   ToolSearchArgs, ToolCallArgs, CodemodeArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view>

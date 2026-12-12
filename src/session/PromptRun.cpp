@@ -252,300 +252,6 @@ std::string FormatSystemPromptSectionDeltas(
   return out;
 }
 
-struct ProposePlanStreamParser {
-  enum class State : std::uint8_t {
-    kBeforeRoot = 0,
-    kExpectKeyOrEnd,
-    kInKey,
-    kExpectColon,
-    kExpectValue,
-    kInTargetString,
-    kSkipValue,
-    kExpectCommaOrEnd,
-    kDone,
-  };
-
-  struct StringDecoder {
-    bool in_escape{false};
-    bool in_unicode{false};
-    std::uint8_t hex_count{0};
-    std::uint32_t hex_value{0};
-    std::uint32_t pending_high_surrogate{0};
-    bool expecting_low_backslash{false};
-    bool expecting_low_u{false};
-
-    void Reset() noexcept { *this = StringDecoder{}; }
-
-    static void AppendUtf8(std::string& out, std::uint32_t cp) {
-      if (cp <= 0x7FU) {
-        out.push_back(static_cast<char>(cp));
-      } else if (cp <= 0x7FFU) {
-        out.push_back(static_cast<char>(0xC0U | ((cp >> 6U) & 0x1FU)));
-        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-      } else if (cp <= 0xFFFFU) {
-        out.push_back(static_cast<char>(0xE0U | ((cp >> 12U) & 0x0FU)));
-        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-      } else if (cp <= 0x10FFFFU) {
-        out.push_back(static_cast<char>(0xF0U | ((cp >> 18U) & 0x07U)));
-        out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
-        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-      }
-    }
-
-    void FlushPendingSurrogate(std::string& out) {
-      if (pending_high_surrogate != 0U) {
-        AppendUtf8(out, 0xFFFDU);
-        pending_high_surrogate = 0U;
-        expecting_low_backslash = false;
-        expecting_low_u = false;
-      }
-    }
-
-    static int HexDigit(char c) noexcept {
-      if (c >= '0' && c <= '9') return c - '0';
-      if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-      if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-      return -1;
-    }
-
-    // Returns true when the closing unescaped `"` is consumed.
-    bool FeedChar(char c, std::string& out) {
-      if (in_unicode) {
-        const int d = HexDigit(c);
-        if (d < 0) {
-          in_unicode = false;
-          hex_count = 0;
-          hex_value = 0;
-          FlushPendingSurrogate(out);
-          return FeedChar(c, out);
-        }
-        hex_value = (hex_value << 4U) | static_cast<std::uint32_t>(d);
-        ++hex_count;
-        if (hex_count < 4U) {
-          return false;
-        }
-        const std::uint32_t code_unit = hex_value;
-        in_unicode = false;
-        hex_count = 0;
-        hex_value = 0;
-        if (pending_high_surrogate != 0U) {
-          if (code_unit >= 0xDC00U && code_unit <= 0xDFFFU) {
-            const std::uint32_t cp =
-                0x10000U + ((pending_high_surrogate - 0xD800U) << 10U) +
-                (code_unit - 0xDC00U);
-            pending_high_surrogate = 0U;
-            AppendUtf8(out, cp);
-            return false;
-          }
-          AppendUtf8(out, 0xFFFDU);
-          pending_high_surrogate = 0U;
-        }
-        if (code_unit >= 0xD800U && code_unit <= 0xDBFFU) {
-          pending_high_surrogate = code_unit;
-          expecting_low_backslash = true;
-          return false;
-        }
-        AppendUtf8(out, code_unit);
-        return false;
-      }
-
-      if (expecting_low_backslash) {
-        expecting_low_backslash = false;
-        if (c == '\\') {
-          expecting_low_u = true;
-          return false;
-        }
-        FlushPendingSurrogate(out);
-      } else if (expecting_low_u) {
-        expecting_low_u = false;
-        if (c == 'u') {
-          in_unicode = true;
-          hex_count = 0;
-          hex_value = 0;
-          return false;
-        }
-        FlushPendingSurrogate(out);
-        in_escape = true;
-      }
-
-      if (in_escape) {
-        in_escape = false;
-        switch (c) {
-          case '"':
-            out.push_back('"');
-            return false;
-          case '\\':
-            out.push_back('\\');
-            return false;
-          case '/':
-            out.push_back('/');
-            return false;
-          case 'b':
-            out.push_back('\b');
-            return false;
-          case 'f':
-            out.push_back('\f');
-            return false;
-          case 'n':
-            out.push_back('\n');
-            return false;
-          case 'r':
-            out.push_back('\r');
-            return false;
-          case 't':
-            out.push_back('\t');
-            return false;
-          case 'u':
-            in_unicode = true;
-            hex_count = 0;
-            hex_value = 0;
-            return false;
-          default:
-            out.push_back(c);
-            return false;
-        }
-      }
-
-      if (c == '\\') {
-        in_escape = true;
-        return false;
-      }
-      if (c == '"') {
-        FlushPendingSurrogate(out);
-        return true;
-      }
-      out.push_back(c);
-      return false;
-    }
-  };
-
-  State state{State::kBeforeRoot};
-  StringDecoder str_dec{};
-  std::string current_key{};
-  bool target_is_markdown{false};
-  bool has_title{false};
-  bool title_complete{false};
-  std::string title{};
-  std::string plan_markdown{};
-  int skip_depth{0};
-  bool skip_in_string{false};
-  bool skip_escape{false};
-
-  static bool IsWs(char c) noexcept {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-  }
-
-  void Feed(std::string_view chunk) {
-    for (const char c : chunk) {
-      if (state == State::kDone) {
-        return;
-      }
-      FeedChar(c);
-    }
-  }
-
-  void FeedChar(char c) {
-    switch (state) {
-      case State::kBeforeRoot:
-        if (IsWs(c)) break;
-        state = (c == '{') ? State::kExpectKeyOrEnd : State::kDone;
-        break;
-      case State::kExpectKeyOrEnd:
-        if (IsWs(c)) break;
-        if (c == '"') {
-          current_key.clear();
-          str_dec.Reset();
-          state = State::kInKey;
-        } else {
-          state = State::kDone;
-        }
-        break;
-      case State::kInKey:
-        if (str_dec.FeedChar(c, current_key)) {
-          state = State::kExpectColon;
-        }
-        break;
-      case State::kExpectColon:
-        if (IsWs(c)) break;
-        state = (c == ':') ? State::kExpectValue : State::kDone;
-        break;
-      case State::kExpectValue:
-        if (IsWs(c)) break;
-        StartValue(c);
-        break;
-      case State::kInTargetString: {
-        std::string& dst = target_is_markdown ? plan_markdown : title;
-        if (str_dec.FeedChar(c, dst)) {
-          if (!target_is_markdown) {
-            title_complete = true;
-          }
-          state = State::kExpectCommaOrEnd;
-        }
-        break;
-      }
-      case State::kSkipValue:
-        ConsumeSkipChar(c);
-        break;
-      case State::kExpectCommaOrEnd:
-        if (IsWs(c)) break;
-        state = (c == ',') ? State::kExpectKeyOrEnd : State::kDone;
-        break;
-      case State::kDone:
-        break;
-    }
-  }
-
-  void StartValue(char c) {
-    if (c == '"' &&
-        (current_key == "plan_markdown" || current_key == "title")) {
-      target_is_markdown = (current_key == "plan_markdown");
-      if (!target_is_markdown) {
-        has_title = true;
-        title_complete = false;
-        title.clear();
-      } else {
-        plan_markdown.clear();
-      }
-      str_dec.Reset();
-      state = State::kInTargetString;
-      return;
-    }
-    skip_depth = 0;
-    skip_in_string = false;
-    skip_escape = false;
-    state = State::kSkipValue;
-    ConsumeSkipChar(c);
-  }
-
-  void ConsumeSkipChar(char c) {
-    if (skip_in_string) {
-      if (skip_escape) {
-        skip_escape = false;
-      } else if (c == '\\') {
-        skip_escape = true;
-      } else if (c == '"') {
-        skip_in_string = false;
-      }
-      return;
-    }
-    if (c == '"') {
-      skip_in_string = true;
-    } else if (c == '{' || c == '[') {
-      ++skip_depth;
-    } else if (c == '}' || c == ']') {
-      if (skip_depth > 0) {
-        --skip_depth;
-      } else if (c == '}') {
-        state = State::kDone;
-      }
-    } else if (c == ',' && skip_depth == 0) {
-      state = State::kExpectKeyOrEnd;
-    }
-  }
-};
-
 struct StreamedTurn {
   struct PendingToolSlot {
     std::size_t call_index{0};
@@ -555,10 +261,6 @@ struct StreamedTurn {
     std::string arguments{};
     std::string thought_signature{};
     bool finalized{false};
-    ProposePlanStreamParser plan_parser{};
-    std::size_t plan_parsed_offset{0};
-    std::size_t emitted_plan_len{0};
-    std::optional<std::string> emitted_plan_title{};
   };
 
   std::string text{};
@@ -806,7 +508,6 @@ struct SessionCoordinator::Impl::PromptRun
   std::vector<pike::config::SystemPromptSection> pending_genesis_sections{};
   std::optional<RuntimeContextDeltaRecord> pending_delta{};
   std::vector<pike::config::SystemPromptSection> pending_delta_sections{};
-  std::optional<RuntimeContextDeltaRecord> pending_plan_mode_delta{};
   bool prompt_pending{false};
   bool prompt_committed{false};
   bool inference_started{false};
@@ -839,7 +540,6 @@ struct SessionCoordinator::Impl::PromptRun
     std::vector<ConversationRecord> batch;
     batch.reserve(4 + extra_records.size());
     std::optional<std::size_t> genesis_slot, delta_slot;
-    bool includes_plan_mode_delta = false;
     bool includes_prompt = false;
     if (pending_genesis) {
       genesis_slot = batch.size();
@@ -848,10 +548,6 @@ struct SessionCoordinator::Impl::PromptRun
     if (pending_delta) {
       delta_slot = batch.size();
       batch.push_back(*pending_delta);
-    }
-    if (pending_plan_mode_delta) {
-      includes_plan_mode_delta = true;
-      batch.push_back(*pending_plan_mode_delta);
     }
     if (prompt_pending && prompt_record) {
       includes_prompt = true;
@@ -876,9 +572,6 @@ struct SessionCoordinator::Impl::PromptRun
       if (*delta_slot < ids.size() && !delta_secs.empty()) {
         host.RecordPromptSections(ids[*delta_slot], std::move(delta_secs));
       }
-    }
-    if (includes_plan_mode_delta) {
-      pending_plan_mode_delta.reset();
     }
     if (includes_prompt) {
       prompt_pending = false;
@@ -929,13 +622,8 @@ struct SessionCoordinator::Impl::PromptRun
     pending_genesis_sections.clear();
     pending_delta.reset();
     pending_delta_sections.clear();
-    pending_plan_mode_delta.reset();
 
     const auto lineage = host.history.ActiveLineage();
-    if (host.config.plan_mode &&
-        !ReplayPlanModeFromLineage(lineage).has_value()) {
-      pending_plan_mode_delta = MakePlanModeDeltaRecord(true);
-    }
     const SessionGenesisRecord* genesis = nullptr;
     std::string latest_system;
     for (const HistoryEntry* entry : lineage) {
@@ -1004,9 +692,6 @@ struct SessionCoordinator::Impl::PromptRun
     }
     if (pending_delta) {
       extra.push_back(*pending_delta);
-    }
-    if (pending_plan_mode_delta) {
-      extra.push_back(*pending_plan_mode_delta);
     }
     if (prompt_pending && prompt_record) {
       extra.push_back(*prompt_record);
@@ -1089,8 +774,7 @@ struct SessionCoordinator::Impl::PromptRun
          .system_prompt = host->config.system_prompt,
          .fallback_tools = host->pipeline.ToolSchemas(),
          .force = force,
-         .will_retry_on_success = will_retry,
-         .reemit_active_plan_mode = host->config.plan_mode},
+         .will_retry_on_success = will_retry},
         [self]() { return self->host_handle.Alive() && !self->finished; },
         [self, force](ConversationRecord rec) -> pike::Status {
           Host* live = self->host_handle.Get();
@@ -1229,52 +913,6 @@ struct SessionCoordinator::Impl::PromptRun
     return true;
   }
 
-  void MaybeEmitProposedPlanDelta(Host& live, std::size_t call_index) {
-    for (auto& slot : streamed.tool_slots) {
-      if (slot.finalized || slot.call_index != call_index) {
-        continue;
-      }
-      if (slot.name != "propose_plan") {
-        return;
-      }
-      if (slot.plan_parsed_offset < slot.arguments.size()) {
-        slot.plan_parser.Feed(
-            std::string_view{slot.arguments}.substr(slot.plan_parsed_offset));
-        slot.plan_parsed_offset = slot.arguments.size();
-      }
-      if (slot.id.empty()) {
-        return;
-      }
-      const auto& parser = slot.plan_parser;
-      const bool md_grew = parser.plan_markdown.size() > slot.emitted_plan_len;
-      const std::optional<std::string> cur_title =
-          parser.has_title && parser.title_complete
-              ? std::optional<std::string>{parser.title}
-              : std::nullopt;
-      const bool title_updated = cur_title.has_value() &&
-                                 cur_title != slot.emitted_plan_title &&
-                                 !parser.plan_markdown.empty();
-      if (!md_grew && !title_updated) {
-        return;
-      }
-      std::string delta =
-          md_grew ? parser.plan_markdown.substr(slot.emitted_plan_len)
-                  : std::string{};
-      slot.emitted_plan_len = parser.plan_markdown.size();
-      if (cur_title.has_value()) {
-        slot.emitted_plan_title = cur_title;
-      }
-      live.Publish(ProposedPlanDelta{
-          .plan_id = slot.id,
-          .title = slot.emitted_plan_title,
-          .markdown_delta = std::move(delta),
-          .plan_markdown = parser.plan_markdown,
-          .streaming = true,
-      });
-      return;
-    }
-  }
-
   void HandleStreamEvent(Host& live, const pike::ai::StreamEvent& event) {
     if (const auto* t = std::get_if<pike::ai::TextDelta>(&event)) {
       live.Publish(AssistantTextDelta{.text = t->text});
@@ -1289,9 +927,6 @@ struct SessionCoordinator::Impl::PromptRun
       });
     }
     streamed.ApplyEvent(event);
-    if (const auto* tc = std::get_if<pike::ai::ToolCallDelta>(&event)) {
-      MaybeEmitProposedPlanDelta(live, tc->index);
-    }
   }
 
   pike::Task<bool> StreamTurnWithRecovery() {
@@ -1399,7 +1034,6 @@ struct SessionCoordinator::Impl::PromptRun
 
     std::vector<ConversationRecord> batch_records;
     batch_records.reserve(batch.size());
-    std::vector<ReadModelPatchPayload> planning_patches;
     for (std::size_t i = 0; i < batch.size(); ++i) {
       pike::tools::ToolOutcome outcome =
           i < executed.size()
@@ -1429,24 +1063,6 @@ struct SessionCoordinator::Impl::PromptRun
       if (!outcome.success) {
         rec.error_code = std::string{pike::ErrorCodeName(outcome.error.code)};
         rec.error_message = outcome.error.message;
-      } else if (!rec.details_json.empty()) {
-        if (rec.tool_name == "update_todo") {
-          if (auto todo = ParseTodoListDetailsJson(rec.details_json)) {
-            planning_patches.emplace_back(TodoListUpdated{
-                .explanation = std::move(todo->explanation),
-                .items = std::move(todo->items),
-            });
-          }
-        } else if (rec.tool_name == "propose_plan") {
-          if (auto plan = ParseProposedPlanDetailsJson(rec.details_json)) {
-            planning_patches.emplace_back(ProposedPlanCommitted{
-                .plan_id = std::move(plan->plan_id),
-                .title = std::move(plan->title),
-                .plan_markdown = std::move(plan->plan_markdown),
-                .streaming = false,
-            });
-          }
-        }
       }
       batch_records.push_back(std::move(rec));
       if (outcome.success && !outcome.codemode_store_writes.empty()) {
@@ -1458,9 +1074,6 @@ struct SessionCoordinator::Impl::PromptRun
     if (const auto st = FlushPendingAndAppend(*host, batch_records); !st) {
       Finish(*host, std::unexpected(st.error()));
       co_return false;
-    }
-    for (auto& patch : planning_patches) {
-      host->Publish(std::move(patch));
     }
     co_return true;
   }

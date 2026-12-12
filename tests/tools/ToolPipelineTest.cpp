@@ -147,12 +147,11 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
 
     ToolHarness bg_default;
     const auto bg_scs = bg_default.pipeline.ToolSchemas();
-    REQUIRE(bg_scs.size() == 9);
+    REQUIRE(bg_scs.size() == 6);
     std::set<std::string> bg_names;
     for (const auto& x : bg_scs) bg_names.insert(x.name);
     CHECK(bg_names == std::set<std::string>{"read", "bash", "edit", "write",
-                                            "grep", "find", "update_todo",
-                                            "propose_plan", "ask_user"});
+                                            "grep", "find"});
     CHECK_FALSE(bg_default.HasActive("codemode"));
 
     ToolHarness bg{{.selection = {.settings_default_tools = S{"-write"}}}};
@@ -196,12 +195,11 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
 
     ToolHarness s;
     const auto scs = s.pipeline.ToolSchemas();
-    REQUIRE(scs.size() == 9);
+    REQUIRE(scs.size() == 6);
     std::set<std::string> names;
     for (const auto& x : scs) names.insert(x.name);
     CHECK(names == std::set<std::string>{"read", "bash", "edit", "write",
-                                         "grep", "find", "update_todo",
-                                         "propose_plan", "ask_user"});
+                                         "grep", "find"});
     CHECK_FALSE(s.HasActive("codemode"));
     CHECK(s.pipeline.HasTool("codemode"));
     CHECK(RequireField(ToolParameters(s.pipeline, "read"), "properties")

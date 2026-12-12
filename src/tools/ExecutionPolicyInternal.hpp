@@ -27,8 +27,8 @@ namespace pike::tools::detail {
     std::string_view workspace_root, std::span<const std::string> extra_roots);
 
 // Returns true for built-ins that auto-allow across all execution policies
-// (`tool_search`, `ask_user`, and outer `codemode` whose nested calls are
-// gated individually).
+// (`tool_search`, and outer `codemode` whose nested calls are gated
+// individually).
 [[nodiscard]] bool IsUniversallyAutoAllowedTool(std::string_view name) noexcept;
 
 // Resolves `(mcp_server, mcp_tool_name)` from DynamicTool metadata, falling
@@ -40,8 +40,7 @@ ResolveMcpToolIdentity(const DynamicTool& dyn);
 // or nested `codemode` call (after target path resolution).
 [[nodiscard]] ToolApprovalRequest BuildApprovalRequestForCall(
     const ValidatedCall& call, std::span<const std::string> canonical_roots,
-    bool nested_in_codemode = false, std::string parent_tool_call_id = {},
-    bool plan_mode = false);
+    bool nested_in_codemode = false, std::string parent_tool_call_id = {});
 
 // Builds an atomic multi-path `ToolApprovalRequest` for nested `read_many` or
 // `edit_many` calls, evaluating all target paths up front.
@@ -52,20 +51,18 @@ ResolveMcpToolIdentity(const DynamicTool& dyn);
 
 struct PolicyEvaluation {
   PolicyDisposition disposition{PolicyDisposition::kDeny};
-  bool denied_by_plan_mode{false};
 };
 
-// Evaluates a `ToolApprovalRequest` against the declarative `ExecutionPolicy`,
-// active ephemeral `SessionGrant`s, and the orthogonal Plan Mode read-only
-// ceiling. Session grants only satisfy `kAsk` and never override `kDeny` or
-// Plan Mode's mandatory `bash` approval.
+// Evaluates a `ToolApprovalRequest` against the declarative `ExecutionPolicy`
+// and active ephemeral `SessionGrant`s. Session grants only satisfy `kAsk`
+// and never override `kDeny`.
 [[nodiscard]] PolicyEvaluation EvaluateToolApprovalRequestDetailed(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
-    const ToolApprovalRequest& request, bool plan_mode = false);
+    const ToolApprovalRequest& request);
 
 [[nodiscard]] PolicyDisposition EvaluateToolApprovalRequest(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
-    const ToolApprovalRequest& request, bool plan_mode = false);
+    const ToolApprovalRequest& request);
 
 // Appends unique grants into `target`.
 void AppendUniqueSessionGrants(std::vector<SessionGrant>& target,

@@ -739,14 +739,6 @@ pike::Task<pike::Result<ProbeWorkspaceWire>> EvaluateWorkspaceSnapshot(
   }
 
   ws.slash_commands.push_back(ProbeSlashCommandWire{
-      .name = "plan",
-      .description =
-          "Toggle Plan Mode or submit a prompt in read-only Plan Mode",
-      .kind = "builtin",
-      .scope = "builtin",
-      .argument_hint = "[on|off|<prompt>]",
-  });
-  ws.slash_commands.push_back(ProbeSlashCommandWire{
       .name = "compact",
       .description = "Compact conversation history",
       .kind = "builtin",

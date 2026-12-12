@@ -43,7 +43,7 @@ The Conversation Record written once at the start of a session that freezes its 
 _Avoid_: Mutable system message, retroactive header edit
 
 **Runtime Context Delta**:
-An append-only Conversation Record capturing mid-session context reminders or state transitions (such as Plan Mode toggles or MCP topology changes) at the message tail without mutating frozen **Session Genesis** instructions or declared **Tool Schemas**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
+An append-only Conversation Record capturing mid-session context reminders or state transitions (such as MCP topology changes) at the message tail without mutating frozen **Session Genesis** instructions or declared **Tool Schemas**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
 _Avoid_: Retroactive system rewrite, in-place history edit, mid-session tool-list mutation
 
 **Context Compiler**:
@@ -144,25 +144,9 @@ _Avoid_: Worker queue, thread mailbox
 The session state in which no Prompt Run is active and no queued message remains, keeping interactive input unlocked; distinct from the end of one low-level run that may leave queued messages behind.
 _Avoid_: Idle, finished flag, fully drained
 
-**Plan Mode**:
-A read-only session planning state, orthogonal to **Execution Policy**, that constrains an active **Prompt Run** to inspect context and emit a **Proposed Plan** without mutating workspace state.
-_Avoid_: dry-run mode, read-only runtime, planning sandbox, interaction mode
-
-**Task Checklist**:
-An ordered, branch-scoped snapshot of work steps (`pending`, `in_progress`, `completed`) maintained by the model across modes and projected in the **Read Model** to track multi-step progress.
-_Avoid_: plan steps, disk task store
-
-**Proposed Plan**:
-A structured Markdown plan artifact emitted by the model and projected in the **Read Model** for operator review without mutating workspace state.
-_Avoid_: plan file, scratchpad markdown, task checklist
-
 **Interaction Request**:
 A cancelable mid-run pause initiated by **Headless Core** during an active **Prompt Run**, projected in the **Read Model**, that awaits a structured response from the operator (via an interactive frontend or an **External Host**) before resuming.
 _Avoid_: user prompt, callback hook, extension UI event
-
-**Structured Question**:
-An **Interaction Request** initiated by the model to gather structured choices or short answers from the operator without colliding with top-level user messages.
-_Avoid_: user prompt, elicitation callback, freeform chat reply
 
 ### Tools and MCP
 
@@ -171,7 +155,7 @@ The ordered validation, path-resolution, scheduling, execution, and result-norma
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 
 **Execution Policy**:
-The session-scoped authorization rule governing whether each **Tool Pipeline** call (including nested calls inside **Script Execution**) runs automatically, requires **Tool Approval**, or is denied — strictly distinct from startup **Project Trust** and **Plan Mode**.
+The session-scoped authorization rule governing whether each **Tool Pipeline** call (including nested calls inside **Script Execution**) runs automatically, requires **Tool Approval**, or is denied — strictly distinct from startup **Project Trust**.
 _Avoid_: RuntimeMode, permission mode, workspace sandbox, Project Trust
 
 **Tool Approval**:

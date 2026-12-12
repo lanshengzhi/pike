@@ -189,30 +189,6 @@ struct TurnTelemetry {
   bool operator==(const TurnTelemetry&) const = default;
 };
 
-// Projected state of one Task Checklist item from `update_todo`.
-struct TodoListItem {
-  std::optional<std::string> id{};
-  std::string text{};
-  std::string status{};  // "pending" | "in_progress" | "completed"
-  bool operator==(const TodoListItem&) const = default;
-};
-
-// Projected branch-scoped Task Checklist snapshot from `update_todo`.
-struct TodoListState {
-  std::optional<std::string> explanation{};
-  std::vector<TodoListItem> items{};
-  bool operator==(const TodoListState&) const = default;
-};
-
-// Projected branch-scoped Proposed Plan state from `propose_plan`.
-struct ProposedPlanState {
-  std::string plan_id{};
-  std::optional<std::string> title{};
-  std::string plan_markdown{};
-  bool streaming{false};
-  bool operator==(const ProposedPlanState&) const = default;
-};
-
 // Complete, self-sufficient projection of session state. A Base snapshot is
 // always enough for a newly attached observer; Patches then transform it into
 // every later Base.
@@ -267,9 +243,6 @@ struct ReadModelBase {
   // Active declarative Execution Policy governing Tool Pipeline calls.
   // Strictly orthogonal to Project Trust (`resources.project_trusted`).
   pike::tools::ExecutionPolicy execution_policy{};
-  // Active session-scoped Plan Mode state (read-only planning ceiling above
-  // Execution Policy, ADR-0006).
-  bool plan_mode{false};
   // Open Interaction Requests awaiting operator / External Host resolution
   // (FIFO-serialized for Tool Approvals).
   std::vector<PendingInteraction> pending_interactions{};
@@ -301,11 +274,6 @@ struct ReadModelBase {
   std::optional<ContextOccupancy> context_occupancy{};
   // Dual-scope telemetry for the active or most recent Prompt Run (`turn_id`).
   std::optional<TurnTelemetry> turn_telemetry{};
-  // Latest branch-scoped Task Checklist snapshot (`update_todo`).
-  std::optional<TodoListState> todo_list{};
-  // Latest branch-scoped Proposed Plan (`propose_plan`, streaming or
-  // committed).
-  std::optional<ProposedPlanState> proposed_plan{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -435,10 +403,6 @@ struct BranchSwitched {
   std::optional<std::string> provider{};
   std::optional<std::string> model{};
   std::optional<std::string> thinking_level{};
-  std::optional<bool> plan_mode{};
-  std::optional<TodoListState> todo_list{};
-  std::optional<ProposedPlanState> proposed_plan{};
-  bool has_planning_state{false};
   std::optional<std::uint64_t> compaction_count{};
   bool operator==(const BranchSwitched&) const = default;
 };
@@ -563,7 +527,6 @@ struct SessionReplaced {
   std::string provider{};
   std::string model{};
   std::string thinking_level{"off"};
-  bool plan_mode{false};
   bool persisted{true};
   std::string active_cursor{};
   std::vector<std::string> lineage{};
@@ -574,8 +537,6 @@ struct SessionReplaced {
   std::string forked_editor_text{};
   std::optional<ContextOccupancy> context_occupancy{};
   std::optional<TurnTelemetry> turn_telemetry{};
-  std::optional<TodoListState> todo_list{};
-  std::optional<ProposedPlanState> proposed_plan{};
   std::uint64_t compaction_count{0};
   bool operator==(const SessionReplaced&) const = default;
 };
@@ -640,14 +601,6 @@ struct ExecutionPolicyChanged {
   bool operator==(const ExecutionPolicyChanged&) const = default;
 };
 
-// Published whenever session-scoped Plan Mode transitions via SetPlanMode or
-// `/plan`.
-struct PlanModeChanged {
-  static constexpr std::string_view kKind = "plan_mode_changed";
-  bool plan_mode{false};
-  bool operator==(const PlanModeChanged&) const = default;
-};
-
 // Published when an Interaction Request enters `pending_interactions` and
 // awaits operator / External Host resolution.
 struct InteractionOpened {
@@ -665,36 +618,6 @@ struct InteractionResolved {
   bool operator==(const InteractionResolved&) const = default;
 };
 
-// Published when `update_todo` commits a replacement Task Checklist snapshot.
-struct TodoListUpdated {
-  static constexpr std::string_view kKind = "todo_list_updated";
-  std::optional<std::string> explanation{};
-  std::vector<TodoListItem> items{};
-  bool operator==(const TodoListUpdated&) const = default;
-};
-
-// Published incrementally while `propose_plan` arguments stream via
-// ToolCallDelta.
-struct ProposedPlanDelta {
-  static constexpr std::string_view kKind = "proposed_plan_delta";
-  std::string plan_id{};
-  std::optional<std::string> title{};
-  std::string markdown_delta{};
-  std::string plan_markdown{};
-  bool streaming{true};
-  bool operator==(const ProposedPlanDelta&) const = default;
-};
-
-// Published when `propose_plan` executes and commits its authoritative plan.
-struct ProposedPlanCommitted {
-  static constexpr std::string_view kKind = "proposed_plan_committed";
-  std::string plan_id{};
-  std::optional<std::string> title{};
-  std::string plan_markdown{};
-  bool streaming{false};
-  bool operator==(const ProposedPlanCommitted&) const = default;
-};
-
 struct SessionClosed {
   static constexpr std::string_view kKind = "session_closed";
   bool operator==(const SessionClosed&) const = default;
@@ -709,9 +632,8 @@ using ReadModelPatchPayload = std::variant<
     RecoveryRetryStarted, CompactionStarted, CompactionFinished,
     CompactionCompleted, SessionSettingsChanged, RunFinished, SessionReplaced,
     SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
-    TurnTelemetryUpdated, ExecutionPolicyChanged, PlanModeChanged,
-    InteractionOpened, InteractionResolved, TodoListUpdated, ProposedPlanDelta,
-    ProposedPlanCommitted, SessionClosed>;
+    TurnTelemetryUpdated, ExecutionPolicyChanged, InteractionOpened,
+    InteractionResolved, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(
@@ -853,20 +775,6 @@ struct ResourceCommand {
 };
 
 [[nodiscard]] std::vector<ResourceCommand> ListResourceCommands(
-    const ReadModelBase& base);
-
-// Decodes persisted `ToolExecutionRecord.details_json` payloads for
-// `update_todo` and `propose_plan`.
-[[nodiscard]] std::optional<TodoListState> ParseTodoListDetailsJson(
-    std::string_view details_json);
-[[nodiscard]] std::optional<ProposedPlanState> ParseProposedPlanDetailsJson(
-    std::string_view details_json);
-
-// Reconstructs the latest branch-scoped Task Checklist and Proposed Plan
-// purely by replaying active-lineage Conversation Records.
-[[nodiscard]] std::optional<TodoListState> ReplayTodoList(
-    const ReadModelBase& base);
-[[nodiscard]] std::optional<ProposedPlanState> ReplayProposedPlan(
     const ReadModelBase& base);
 
 }  // namespace pike::session

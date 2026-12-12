@@ -287,9 +287,6 @@ class SessionCoordinator {
     // Defaults to FullAccess; hot-switchable anytime via SetExecutionPolicy.
     pike::tools::ExecutionPolicy execution_policy{
         pike::tools::ExecutionPolicy::FullAccess()};
-    // Initial session-scoped Plan Mode state (ADR-0006). Orthogonal to
-    // Execution Policy; toggled live via SetPlanMode or `/plan`.
-    bool plan_mode{false};
     // When true (interactive frontends / External Host), SessionCoordinator
     // wires its FIFO pending_interactions approval handler into ToolPipeline.
     // When false (batch CLI `-p`, `--mode json`), no interaction handler is

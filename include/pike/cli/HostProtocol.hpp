@@ -47,12 +47,10 @@ inline constexpr std::array<std::string_view, 15> kM1HostCapabilities = {{
 // Additive Milestone 2 capability flags advertised alongside
 // `kM1HostCapabilities` by `initialize`, `daemon_attach`, `daemon_ping`, and
 // `pike probe --json` on `protocol_version: 1`.
-inline constexpr std::array<std::string_view, 5> kM2HostCapabilities = {{
+inline constexpr std::array<std::string_view, 3> kM2HostCapabilities = {{
     "fork_session",
-    "plan_mode",
     "branch_rollback",
     "context_handoff",
-    "structured_questions",
 }};
 
 inline constexpr std::size_t kHostCapabilityCount =

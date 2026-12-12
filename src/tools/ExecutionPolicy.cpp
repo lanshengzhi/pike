@@ -159,21 +159,6 @@ PolicyDisposition BaseMcpDisposition(const ExecutionPolicy& policy,
   return req.read_only ? policy.mcp_read_only : policy.mcp_mutating;
 }
 
-bool IsPlanModeAllowedPlanningTool(std::string_view name) noexcept {
-  return name == "update_todo" || name == "propose_plan" || name == "ask_user";
-}
-
-bool IsExemptInPlanMode(const ExecutionPolicy& policy,
-                        const ToolApprovalRequest& req) {
-  const McpServerPolicyRule* server_rule = FindMcpServerRule(policy, req);
-  if (LookupToolPolicyRule(
-          policy, server_rule, req,
-          [](const ToolPolicyRule& r) { return r.allow_in_plan_mode; })) {
-    return true;
-  }
-  return server_rule != nullptr && server_rule->allow_in_plan_mode;
-}
-
 bool IsMcpResourceTool(std::string_view name) noexcept {
   return name == "list_mcp_resources" ||
          name == "list_mcp_resource_templates" || name == "read_mcp_resource";
@@ -307,7 +292,7 @@ std::vector<std::string> CanonicalizeAllowedRoots(
 }
 
 bool IsUniversallyAutoAllowedTool(std::string_view name) noexcept {
-  return name == "tool_search" || name == "codemode" || name == "ask_user";
+  return name == "tool_search" || name == "codemode";
 }
 
 std::pair<std::optional<std::string>, std::optional<std::string>>
@@ -332,7 +317,7 @@ ResolveMcpToolIdentity(const DynamicTool& dyn) {
 
 ToolApprovalRequest BuildApprovalRequestForCall(
     const ValidatedCall& call, std::span<const std::string> canonical_roots,
-    bool nested_in_codemode, std::string parent_tool_call_id, bool plan_mode) {
+    bool nested_in_codemode, std::string parent_tool_call_id) {
   ToolApprovalRequest req{
       .tool_call_id = call.request.id,
       .parent_tool_call_id = std::move(parent_tool_call_id),
@@ -421,22 +406,17 @@ ToolApprovalRequest BuildApprovalRequestForCall(
       case ToolKind::kBash: {
         req.category = ToolCategory::kBash;
         req.command = std::get<BashArgs>(call.args).command;
-        if (!plan_mode) {
-          PushUniqueGrant(req.proposed_session_grants,
-                          SessionGrant{
-                              .kind = SessionGrantKind::kBash,
-                              .label = "Allow bash commands for this session",
-                          });
-        }
+        PushUniqueGrant(req.proposed_session_grants,
+                        SessionGrant{
+                            .kind = SessionGrantKind::kBash,
+                            .label = "Allow bash commands for this session",
+                        });
         req.reason = "Execute shell command";
         return req;
       }
       case ToolKind::kToolSearch:
       case ToolKind::kCodemode:
       case ToolKind::kToolCall:
-      case ToolKind::kAskUser:
-      case ToolKind::kUpdateTodo:
-      case ToolKind::kProposePlan:
         req.category = ToolCategory::kAutoAllowed;
         return req;
     }
@@ -649,7 +629,7 @@ PolicyDisposition EvaluateDynamicRequest(
 
 PolicyEvaluation EvaluateToolApprovalRequestDetailed(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
-    const ToolApprovalRequest& request, bool plan_mode) {
+    const ToolApprovalRequest& request) {
   if (request.category == ToolCategory::kAutoAllowed ||
       IsUniversallyAutoAllowedTool(request.tool_name)) {
     return {.disposition = PolicyDisposition::kAllow};
@@ -663,10 +643,6 @@ PolicyEvaluation EvaluateToolApprovalRequestDetailed(
                   SessionGrantKind::kOutsideReadDir, std::nullopt)};
     case ToolCategory::kEditWorkspace:
     case ToolCategory::kEditOutsideWorkspace:
-      if (plan_mode) {
-        return {.disposition = PolicyDisposition::kDeny,
-                .denied_by_plan_mode = true};
-      }
       return {.disposition = EvaluatePathRequest(
                   policy, session_grants, request, policy.edit_workspace,
                   policy.edit_outside_workspace,
@@ -679,15 +655,6 @@ PolicyEvaluation EvaluateToolApprovalRequestDetailed(
           d.has_value()) {
         base = *d;
       }
-      if (plan_mode) {
-        // Plan Mode downgrades bash to mandatory Tool Approval (even under
-        // FullAccess or with a pre-existing kBash session grant), while
-        // preserving explicit ExecutionPolicy kDeny.
-        if (base == PolicyDisposition::kDeny) {
-          return {.disposition = PolicyDisposition::kDeny};
-        }
-        return {.disposition = PolicyDisposition::kAsk};
-      }
       if (base == PolicyDisposition::kAsk &&
           HasGrantKind(session_grants, SessionGrantKind::kBash)) {
         return {.disposition = PolicyDisposition::kAllow};
@@ -695,22 +662,10 @@ PolicyEvaluation EvaluateToolApprovalRequestDetailed(
       return {.disposition = base};
     }
     case ToolCategory::kMcpReadOnly:
-      return {.disposition =
-                  EvaluateMcpRequest(policy, session_grants, request)};
     case ToolCategory::kMcpMutating:
-      if (plan_mode && !IsExemptInPlanMode(policy, request)) {
-        return {.disposition = PolicyDisposition::kDeny,
-                .denied_by_plan_mode = true};
-      }
       return {.disposition =
                   EvaluateMcpRequest(policy, session_grants, request)};
     case ToolCategory::kOtherDynamic:
-      if (plan_mode && !request.read_only &&
-          !IsPlanModeAllowedPlanningTool(request.tool_name) &&
-          !IsExemptInPlanMode(policy, request)) {
-        return {.disposition = PolicyDisposition::kDeny,
-                .denied_by_plan_mode = true};
-      }
       return {.disposition =
                   EvaluateDynamicRequest(policy, session_grants, request)};
     case ToolCategory::kAutoAllowed:
@@ -721,9 +676,8 @@ PolicyEvaluation EvaluateToolApprovalRequestDetailed(
 
 PolicyDisposition EvaluateToolApprovalRequest(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
-    const ToolApprovalRequest& request, bool plan_mode) {
-  return EvaluateToolApprovalRequestDetailed(policy, session_grants, request,
-                                             plan_mode)
+    const ToolApprovalRequest& request) {
+  return EvaluateToolApprovalRequestDetailed(policy, session_grants, request)
       .disposition;
 }
 

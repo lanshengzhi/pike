@@ -17,7 +17,7 @@ Every NDJSON line is a JSON object carrying `"type"`:
    - `"event":"snapshot"`: initial **Read Model** snapshot scoped by `history_projection` (`"full"` | `"active_window"` | `"metadata_only"`)
    - `"event":"patch"`: monotonically numbered `ReadModelPatch` delta (`revision = previous + 1`)
    - `"event":"interaction_cancelled"`: cancellation notification when an active `host_request` settles via policy change, **Interrupt**, or disconnect
-4. `host_request` (Pike → External Host): bidirectional mid-run pause for `tool_approval`, `mcp_elicitation`, `structured_question`, or `mcp_auth_refresh`
+4. `host_request` (Pike → External Host): bidirectional mid-run pause for `tool_approval`, `mcp_elicitation`, or `mcp_auth_refresh`
 5. `host_response` (External Host → Pike): reply correlated to a `host_request.id`
 
 ## Handshake and Capabilities
@@ -26,8 +26,6 @@ Every NDJSON line is a JSON object carrying `"type"`:
 
 - **Milestone 1 capabilities**: `host_protocol_v1`, `scoped_history_projection`, `execution_policy`, `tool_approval`, `mcp_elicitation`, `ephemeral_mcp`, `reconcile_mcp_servers`, `mcp_auth_refresh`, `native_turn_id`, `native_resume`, `active_steering`, `live_tool_call_delta`, `cache_policy`, `dual_scope_telemetry`, `project_trust`.
 - **Milestone 2 additive capabilities (`protocol_version: 1`)**:
-  - `plan_mode`: session-scoped **Plan Mode**, `set_plan_mode`, `/plan`, and read-only **Tool Pipeline** ceiling (`ADR-0006`).
-  - `structured_questions`: `ask_user` **Structured Question** **Interaction Requests**, `host_request(structured_question)`, validation retries, and cancellation (`ADR-0006`).
   - `branch_rollback`: durable in-place `switch_branch` rollback by `turn_id` or `null` pre-genesis target with full branch-replay state (`ADR-0007`).
   - `fork_session`: snapshot-safe concurrent `daemon_fork_session` / `fork_session` supporting `up_to_turn_id`, `up_to_entry_id`, and `target_cwd` (`ADR-0007`).
   - `context_handoff`: atomic, idempotent `inject_history` **Context Handoff** records (`ADR-0007`).
@@ -36,32 +34,9 @@ Every NDJSON line is a JSON object carrying `"type"`:
 
 - `full`: full **Read Model** `records`, `lineage`, and `labels`
 - `active_window`: effective post-compaction active-branch window
-- `metadata_only`: empty `records`/`lineage`/`labels` arrays alongside `record_count`, `retained_turn_ids`, `active_cursor`, `has_committed_genesis`, `plan_mode`, `todo_list`, `proposed_plan`, runtime/MCP/trust state, `pending_interactions`, active tools, and `turn_settled`
+- `metadata_only`: empty `records`/`lineage`/`labels` arrays alongside `record_count`, `retained_turn_ids`, `active_cursor`, `has_committed_genesis`, runtime/MCP/trust state, `pending_interactions`, active tools, and `turn_settled`
 
 Routine `daemon_attach` connections can stay lightweight on `metadata_only` and call `get_history` on demand to invoke `EnsureFullHistoryLoaded()` and receive the full active-branch **Read Model** snapshot (`history_projection: "full"`, `has_deferred_prefix: false`, complete `records`, `lineage`, `labels`, and open `pending_interactions`) without changing the attachment's default projection mode.
-
-## Plan Mode, Planning Tools, and Structured Questions (`ADR-0006`)
-
-### Plan Mode
-
-- **Initial state**: `SessionSpec.plan_mode` (boolean, default `false`).
-- **Live toggle command**: `set_plan_mode` (`params`: `{ "plan_mode": bool }`) returns `{ "plan_mode": bool, "changed": bool }` and emits a `plan_mode_changed` patch (`{ "kind": "plan_mode_changed", "plan_mode": bool }`) and an append-only **Runtime Context Delta** (`kind: "plan_mode_changed"`) only on actual state transitions, preserving frozen **Session Genesis** (`ADR-0005`). If **Context Compaction** commits while `plan_mode` is active, Pike re-emits an active **Plan Mode** **Runtime Context Delta** after the **Compaction Boundary**.
-- **Built-in slash command**: `/plan` toggles `plan_mode` without starting a **Prompt Run**; `/plan on` and `/plan off` set it explicitly; `/plan <prompt>` enables `plan_mode` and runs `<prompt>`. Built-in commands (`plan`, `compact`) are advertised in `get_commands` and workspace `slash_commands`.
-- **Read-only ceiling**: strictly overrides **Execution Policy** (`ADR-0004`) while active—workspace mutating tools (`write`, `edit`, `edit_many`) hard-deny with a structured error; `bash` downgrades to mandatory **Tool Approval** interactively (and hard-denies non-interactively); nested **Script Execution** calls obey the same gate; MCP tools default to allowing only `readOnlyHint == true` and read-only resource tools unless exempted via `allow_in_plan_mode: true` in **Execution Policy**.
-
-### Task Checklist and Streaming Proposed Plan
-
-- `update_todo` and `propose_plan` are immutable genesis-declared `model-only` tools (declared top-level even in `codemode.mode == "only"`, rejected from nested **Script Execution**, available in default and **Plan Mode**).
-- `update_todo` persists the ordered **Task Checklist** in `ToolExecutionRecord.details_json` (zero sidecar files), updates `ReadModel.todo_list`, and emits `todo_list_updated` (`{ "kind": "todo_list_updated", "explanation"?: string, "items": [{ "id"?: string, "text": string, "status": "pending" | "in_progress" | "completed" }] }`).
-- `propose_plan` streams incremental Markdown during `StreamTurn` via `proposed_plan_delta` (`{ "kind": "proposed_plan_delta", "plan_id": "<tool_call_id>", "title"?: string, "markdown_delta": string, "plan_markdown": string, "streaming": true }`), commits authoritative `proposed_plan_committed` (`"streaming": false`) on execution, updates `ReadModel.proposed_plan`, and settles immediately without blocking on a modal **Interaction Request**.
-
-### Structured Questions
-
-- `ask_user` is a genesis-declared `model-only` tool that suspends on **Session Coordinator**'s unified FIFO `pending_interactions` queue, emitting `interaction_opened` (`kind: "structured_question"`) and `host_request` (`kind: "structured_question"`, `interaction_id`, `tool_call_id`, `payload: { questions: [...] }`).
-- The **External Host** resolves it via `host_response` (correlated to `host_request.id`) or `resolve_interaction` (`kind: "structured_question"`):
-  - Answered: `{ "outcome": "answered", "answers": [{ "question_id": string, "selected_values": string[], "custom_text"?: string }] }`.
-  - Cancelled: `{ "outcome": "cancelled" }` triggers **Interrupt** → **Aborted**, emitting `interaction_cancelled` (`kind: "structured_question"`) and `run_finished` (`outcome: "aborted"`).
-- **Headless Core** validates answers before popping the pending interaction (`question_id`, `required`, `min_selections`, `allow_custom_answer == false`). Invalid answers return `error_code: "validation_error"` and leave the interaction open in `pending_interactions` so the **External Host** can retry on the same `host_request.id`.
 
 ## Command Execution (`bash`, `ADR-0011`)
 
@@ -73,7 +48,7 @@ Routine `daemon_attach` connections can stay lightweight on `metadata_only` and 
 ### Durable In-Place Branch Rollback (`switch_branch`)
 
 - `switch_branch` accepts `record_id` (including explicit `null` or empty string for pre-genesis thread start) or `turn_id` (resolving to the last committed record of that **Prompt Run** on the active lineage) and optional branch-summary parameters.
-- Appends a durable **Branch Head** record (`type: "branch_head"`, `target_id: "<record_id>" | null`) to the same **Session Locator** so rollback survives eviction and restart, and emits `branch_switched` with full branch-replayed state (`active_cursor`, `lineage`, `session_name`, `provider`, `model`, `thinking_level`, `plan_mode`, `todo_list`, `proposed_plan`, `compaction_count`).
+- Appends a durable **Branch Head** record (`type: "branch_head"`, `target_id: "<record_id>" | null`) to the same **Session Locator** so rollback survives eviction and restart, and emits `branch_switched` with full branch-replayed state (`active_cursor`, `lineage`, `session_name`, `provider`, `model`, `thinking_level`, `compaction_count`).
 
 ### Snapshot-Safe Concurrent Fork (`daemon_fork_session` / `fork_session`)
 
@@ -113,10 +88,8 @@ Deterministic Milestone 1 and Milestone 2 **Mock Adapter** **Host Protocol** tra
 - `05_probe_ready_catalog.json`: `pike probe --json` ready multi-provider catalog and full M1 + M2 `capabilities[]`
 - `06_probe_unauthenticated_and_0600_warning.json`: unauthenticated probe and `0600` **Provider Credential Store** warning diagnostic
 - `07_daemon_workspace_snapshot_undecided_and_trusted.jsonl`: `daemon_probe` and undecided → trusted `daemon_workspace_snapshot`
-- `08_plan_mode_and_read_only_ceiling.jsonl`: `set_plan_mode`, `/plan [on|off|<prompt>]`, `plan_mode_changed`, `metadata_only` `plan_mode` projection, and read-only ceiling (`write` hard-deny, `bash` mandatory approval)
-- `09_planning_tools_and_structured_questions.jsonl`: `update_todo` (`todo_list_updated`), chunked streaming `propose_plan` (`proposed_plan_delta` + `proposed_plan_committed`), and `ask_user` (`host_request(structured_question)`, `validation_error` retry, valid answer, and cancel-to-**Aborted**)
-- `10_branch_rollback_and_restart_durability.jsonl`: durable in-place `switch_branch` rollback by `turn_id` (with full branch-replay `branch_switched`) and `null` pre-genesis rollback persisting across restart
-- `11_concurrent_fork_and_context_handoff.jsonl`: `daemon_ping` + `daemon_attach` M2 capabilities, idempotent `inject_history` **Context Handoff**, and concurrent mid-run `daemon_fork_session` / `fork_session` with `up_to_turn_id` and `target_cwd`
-- `12_compaction_and_full_history_hydration.jsonl`: `metadata_only` `daemon_attach`, manual `noop` and `completed` **Context Compaction** (`compact_session` and `/compact`), and on-demand full history hydration (`get_history`)
+- `08_branch_rollback_and_restart_durability.jsonl`: durable in-place `switch_branch` rollback by `turn_id` (with full branch-replay `branch_switched`) and `null` pre-genesis rollback persisting across restart
+- `09_concurrent_fork_and_context_handoff.jsonl`: `daemon_ping` + `daemon_attach` M2 capabilities, idempotent `inject_history` **Context Handoff**, and concurrent mid-run `daemon_fork_session` / `fork_session` with `up_to_turn_id` and `target_cwd`
+- `10_compaction_and_full_history_hydration.jsonl`: `metadata_only` `daemon_attach`, manual `noop` and `completed` **Context Compaction** (`compact_session` and `/compact`), and on-demand full history hydration (`get_history`)
 
 All golden fixtures are verified byte-for-byte against live `pike` output on every `./scripts/check.sh` run. Regenerate them directly from `pike` (or a caller-supplied `PIKE_BIN`) via `./scripts/update_host_golden.sh` (or `PIKE_UPDATE_GOLDEN=1`).

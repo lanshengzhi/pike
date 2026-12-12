@@ -168,28 +168,17 @@ TEST_CASE(
 
   const auto caps = ExtractStringSet(RequireField(init_data, "capabilities"));
   const std::set<std::string> kExpectedCapabilities = {
-      "host_protocol_v1",
-      "scoped_history_projection",
-      "execution_policy",
-      "tool_approval",
-      "mcp_elicitation",
-      "ephemeral_mcp",
-      "reconcile_mcp_servers",
-      "mcp_auth_refresh",
-      "native_turn_id",
-      "native_resume",
-      "active_steering",
-      "live_tool_call_delta",
-      "cache_policy",
-      "dual_scope_telemetry",
-      "project_trust",
-      "fork_session",
-      "plan_mode",
-      "context_handoff",
-      "structured_questions",
-      "branch_rollback",
+      "host_protocol_v1",      "scoped_history_projection",
+      "execution_policy",      "tool_approval",
+      "mcp_elicitation",       "ephemeral_mcp",
+      "reconcile_mcp_servers", "mcp_auth_refresh",
+      "native_turn_id",        "native_resume",
+      "active_steering",       "live_tool_call_delta",
+      "cache_policy",          "dual_scope_telemetry",
+      "project_trust",         "fork_session",
+      "context_handoff",       "branch_rollback",
   };
-  CHECK(caps.size() == 20U);
+  CHECK(caps.size() == 18U);
   CHECK(caps == kExpectedCapabilities);
   // Unimplemented M2–M4 flags (and forbidden `concurrent_fork`) MUST NOT be
   // advertised.
@@ -775,143 +764,6 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Host Protocol E2E: update_todo and streaming propose_plan with "
-    "metadata_only reload") {
-  IsolatedCliEnv cli;
-  EventLoop loop;
-
-  const std::string sse_dir = cli.Root() + "/mock_sse";
-  CreateDirectories(sse_dir);
-  WriteFile(
-      sse_dir + "/turn-0.sse",
-      MakeMockToolCallTurnSse(
-          "call_todo_e2e", "update_todo",
-          R"({"explanation":"Plan phase","items":[{"id":"1","text":"Write plan",)",
-          R"("status":"in_progress"}]})"));
-  WriteFile(sse_dir + "/turn-1.sse",
-            MakeMockToolCallTurnSse(
-                "call_plan_e2e", "propose_plan",
-                R"({"title":"E2E Plan","plan_markdown":"# Plan\n- Step 1\n)",
-                R"(- Step 2\n"})"));
-  WriteFile(sse_dir + "/turn-2.sse",
-            MakeMockTextTurnSse("Waiting for operator feedback."));
-
-  const auto env = cli.Env({
-      "PIKE_MOCK_SSE_DIR=" + sse_dir,
-      "PIKE_MOCK_MODELS=[{\"id\":\"mock-plan\",\"provider\":\"mock\","
-      "\"context_window\":128000}]",
-  });
-
-  const std::string sess_dir = cli.Root() + "/sessions";
-  std::string session_locator;
-
-  {
-    HostTestClient client{loop};
-    REQUIRE(client.SpawnStdio(
-        {"--mode", "host", "--session-dir", sess_dir, "--no-mcp", "--provider",
-         "mock", "--model", "mock/mock-plan"},
-        env, cli.Root()));
-
-    client.SendRequest("init", "initialize", [](json::Writer& w) {
-      w.Field("history_projection", "metadata_only");
-    });
-    const auto init_resp = ParseJson(client.WaitResponse("init"));
-    REQUIRE(init_resp.GetBool("success") == true);
-    const auto init_snap = ParseJson(client.WaitEvent("snapshot"));
-    const auto& snap0 = JsonPath(init_snap, "snapshot");
-    session_locator =
-        std::string{snap0.GetString("session_locator").value_or("")};
-    REQUIRE_FALSE(session_locator.empty());
-    CHECK(snap0.Find("todo_list") != nullptr);
-    CHECK(snap0.Find("todo_list")->IsNull());
-    CHECK(snap0.Find("proposed_plan") != nullptr);
-    CHECK(snap0.Find("proposed_plan")->IsNull());
-
-    client.SendRequest("p1", "submit_prompt", [](json::Writer& w) {
-      w.Field("prompt", "draft a plan");
-    });
-    REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
-
-    std::vector<std::string> frames;
-    const auto fin = ParseJson(client.WaitPatch("run_finished", &frames));
-    CHECK(JsonPath(fin, "patch").GetString("outcome") == "completed");
-
-    int todo_updates = 0;
-    int plan_deltas = 0;
-    int plan_commits = 0;
-    bool saw_host_request = false;
-    std::string concat_md;
-    for (const auto& line : frames) {
-      const auto doc = ParseJson(line);
-      if (doc.GetString("type") == "host_request") {
-        saw_host_request = true;
-      }
-      if (doc.GetString("event") != "patch") continue;
-      const auto& p = JsonPath(doc, "patch");
-      const auto kind = p.GetString("kind");
-      if (kind == "todo_list_updated") {
-        ++todo_updates;
-        CHECK(p.GetString("explanation") == "Plan phase");
-      } else if (kind == "proposed_plan_delta") {
-        ++plan_deltas;
-        CHECK(p.GetString("plan_id") == "call_plan_e2e");
-        CHECK(p.GetBool("streaming") == true);
-        concat_md += std::string{p.GetString("markdown_delta").value_or("")};
-      } else if (kind == "proposed_plan_committed") {
-        ++plan_commits;
-        CHECK(p.GetString("plan_id") == "call_plan_e2e");
-        CHECK(p.GetString("title") == "E2E Plan");
-        CHECK(p.GetString("plan_markdown") == "# Plan\n- Step 1\n- Step 2\n");
-        CHECK(p.GetBool("streaming") == false);
-      }
-    }
-    CHECK_FALSE(saw_host_request);
-    CHECK(todo_updates == 1);
-    CHECK(plan_deltas >= 2);
-    CHECK(concat_md == "# Plan\n- Step 1\n- Step 2\n");
-    CHECK(plan_commits == 1);
-
-    client.SendRequest("snap-meta", "get_snapshot", [](json::Writer& w) {
-      w.Field("history_projection", "metadata_only");
-    });
-    const auto snap_resp = ParseJson(client.WaitResponse("snap-meta"));
-    REQUIRE(snap_resp.GetBool("success") == true);
-    const auto& meta = JsonPath(snap_resp, "data", "snapshot");
-    CHECK(JsonPath(meta, "todo_list").GetString("explanation") == "Plan phase");
-    CHECK(JsonPath(meta, "proposed_plan").GetString("plan_id") ==
-          "call_plan_e2e");
-    CHECK(JsonPath(meta, "proposed_plan").GetBool("streaming") == false);
-    client.Close();
-  }
-
-  // Reopen the persisted session in a fresh host process with metadata_only
-  // projection and verify deterministic replay from JSONL (zero sidecars).
-  {
-    HostTestClient client2{loop};
-    REQUIRE(
-        client2.SpawnStdio({"--mode", "host", "--session", session_locator,
-                            "--session-dir", sess_dir, "--no-mcp", "--provider",
-                            "mock", "--model", "mock/mock-plan"},
-                           env, cli.Root()));
-    client2.SendRequest("init2", "initialize", [](json::Writer& w) {
-      w.Field("history_projection", "metadata_only");
-    });
-    REQUIRE(ParseJson(client2.WaitResponse("init2")).GetBool("success") ==
-            true);
-    const auto reloaded = ParseJson(client2.WaitEvent("snapshot"));
-    const auto& snap = JsonPath(reloaded, "snapshot");
-    CHECK(JsonPath(snap, "todo_list").GetString("explanation") == "Plan phase");
-    CHECK(JsonPath(snap, "proposed_plan").GetString("plan_id") ==
-          "call_plan_e2e");
-    CHECK(JsonPath(snap, "proposed_plan").GetString("title") == "E2E Plan");
-    CHECK(JsonPath(snap, "proposed_plan").GetString("plan_markdown") ==
-          "# Plan\n- Step 1\n- Step 2\n");
-    CHECK(JsonPath(snap, "proposed_plan").GetBool("streaming") == false);
-    client2.Close();
-  }
-}
-
-TEST_CASE(
     "Host Protocol E2E: unified compaction patches, noop compact_session, "
     "/compact slash command, and get_history") {
   IsolatedCliEnv cli;
@@ -1179,117 +1031,6 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Host Protocol E2E: Plan Mode capability, set_plan_mode, /plan, "
-    "metadata_only snapshot, and read-only ceiling") {
-  IsolatedCliEnv cli;
-  EventLoop loop;
-  WriteFile(cli.Root() + "/readme.txt", "hello plan mode\n");
-
-  const std::string sse_dir = cli.Root() + "/mock_sse";
-  CreateDirectories(sse_dir);
-  WriteFile(sse_dir + "/turn-0.sse",
-            MakeMockToolCallTurnSse("call_w_plan", "write",
-                                    R"({"path":"blocked.txt",)",
-                                    R"("content":"nope"})"));
-  WriteFile(sse_dir + "/turn-1.sse",
-            MakeMockTextTurnSse("Plan mode denied write cleanly."));
-
-  const auto env = cli.Env({
-      "PIKE_MOCK_SSE_DIR=" + sse_dir,
-      "PIKE_MOCK_MODELS=[{\"id\":\"mock-plan\",\"provider\":\"mock\","
-      "\"context_window\":128000}]",
-  });
-
-  HostTestClient client{loop};
-  REQUIRE(client.SpawnStdio({"--mode", "host", "--no-session", "--no-mcp",
-                             "--provider", "mock", "--model", "mock/mock-plan"},
-                            env, cli.Root()));
-
-  // 1. initialize advertises `plan_mode` capability on protocol_version 1 and
-  // metadata_only snapshot projects `plan_mode: false`.
-  client.SendRequest("init-pm", "initialize", [](json::Writer& w) {
-    w.Field("protocol_version", kHostProtocolVersion);
-    w.Field("history_projection", "metadata_only");
-  });
-  const auto init_resp = ParseJson(client.WaitResponse("init-pm"));
-  REQUIRE(init_resp.GetBool("success") == true);
-  const auto init_data = RequireField(init_resp, "data");
-  CHECK(init_data.GetUint64("protocol_version") == kHostProtocolVersion);
-  const auto caps = ExtractStringSet(RequireField(init_data, "capabilities"));
-  CHECK(caps.contains("plan_mode"));
-
-  const auto snap0_ev = ParseJson(client.WaitEvent("snapshot"));
-  CHECK(RequireField(snap0_ev, "snapshot").GetBool("plan_mode") == false);
-
-  // 2. get_commands advertises built-in `plan` and `compact`.
-  client.SendRequest("cmds-1", "get_commands");
-  const auto cmds_resp = ParseJson(client.WaitResponse("cmds-1"));
-  REQUIRE(cmds_resp.GetBool("success") == true);
-  bool saw_builtin_plan = false;
-  const auto* cmds_arr =
-      RequireField(RequireField(cmds_resp, "data"), "commands").AsArray();
-  REQUIRE(cmds_arr != nullptr);
-  for (const auto& c : *cmds_arr) {
-    if (c.GetString("name") == "plan" && c.GetString("source") == "builtin") {
-      saw_builtin_plan = true;
-    }
-  }
-  CHECK(saw_builtin_plan);
-
-  // 3. set_plan_mode(true) returns {plan_mode:true, changed:true} and emits
-  // plan_mode_changed patch; redundant set_plan_mode(true) returns
-  // changed:false.
-  client.SendRequest("pm-on", "set_plan_mode",
-                     [](json::Writer& w) { w.Field("plan_mode", true); });
-  const auto on_resp = ParseJson(client.WaitResponse("pm-on"));
-  REQUIRE(on_resp.GetBool("success") == true);
-  CHECK(JsonPath(on_resp, "data").GetBool("plan_mode") == true);
-  CHECK(JsonPath(on_resp, "data").GetBool("changed") == true);
-  const auto pm_patch = ParseJson(client.WaitPatch("plan_mode_changed"));
-  CHECK(JsonPath(pm_patch, "patch").GetBool("plan_mode") == true);
-
-  client.SendRequest("pm-noop", "set_plan_mode",
-                     [](json::Writer& w) { w.Field("plan_mode", true); });
-  const auto noop_resp = ParseJson(client.WaitResponse("pm-noop"));
-  REQUIRE(noop_resp.GetBool("success") == true);
-  CHECK(JsonPath(noop_resp, "data").GetBool("plan_mode") == true);
-  CHECK(JsonPath(noop_resp, "data").GetBool("changed") == false);
-
-  // 4. `/plan off` toggles plan_mode to false without starting a run.
-  client.SendRequest("slash-off", "submit_prompt",
-                     [](json::Writer& w) { w.Field("prompt", "/plan off"); });
-  REQUIRE(ParseJson(client.WaitResponse("slash-off")).GetBool("success") ==
-          true);
-  const auto off_patch = ParseJson(client.WaitPatch("plan_mode_changed"));
-  CHECK(JsonPath(off_patch, "patch").GetBool("plan_mode") == false);
-
-  // 5. `/plan inspect and do not write` enables Plan Mode and runs prompt;
-  // write tool call is hard-denied by Plan Mode ceiling.
-  client.SendRequest("slash-run", "submit_prompt", [](json::Writer& w) {
-    w.Field("prompt", "/plan inspect and do not write");
-  });
-  REQUIRE(ParseJson(client.WaitResponse("slash-run")).GetBool("success") ==
-          true);
-  const auto re_on_patch = ParseJson(client.WaitPatch("plan_mode_changed"));
-  CHECK(JsonPath(re_on_patch, "patch").GetBool("plan_mode") == true);
-  std::vector<std::string> run_frames;
-  const auto fin = ParseJson(client.WaitPatch("run_finished", &run_frames));
-  CHECK(JsonPath(fin, "patch").GetString("outcome") == "completed");
-  CHECK_FALSE(std::filesystem::exists(cli.Root() + "/blocked.txt"));
-
-  // metadata_only snapshot reflects plan_mode: true after the run.
-  client.SendRequest("snap-meta", "get_snapshot", [](json::Writer& w) {
-    w.Field("history_projection", "metadata_only");
-  });
-  const auto meta_resp = ParseJson(client.WaitResponse("snap-meta"));
-  REQUIRE(meta_resp.GetBool("success") == true);
-  CHECK(RequireField(RequireField(meta_resp, "data"), "snapshot")
-            .GetBool("plan_mode") == true);
-
-  client.Close();
-}
-
-TEST_CASE(
     "Host Protocol E2E: branch_rollback by turn_id, null pre-genesis, "
     "and restart durability") {
   EventLoop loop;
@@ -1344,7 +1085,7 @@ TEST_CASE(
   REQUIRE_FALSE(turn1_cursor.empty());
   REQUIRE_FALSE(locator.empty());
 
-  // Run Turn 2, then mutate branch-scoped state (session_name, plan_mode)
+  // Run Turn 2, then mutate branch-scoped state (session_name)
   // on the future branch.
   client.SendRequest("p2", "submit_prompt",
                      [](json::Writer& w) { w.Field("prompt", "turn 2"); });
@@ -1354,10 +1095,6 @@ TEST_CASE(
   client.SendRequest("name", "set_session_name",
                      [](json::Writer& w) { w.Field("name", "Future Branch"); });
   REQUIRE(ParseJson(client.WaitResponse("name")).GetBool("success") == true);
-
-  client.SendRequest("pm", "set_plan_mode",
-                     [](json::Writer& w) { w.Field("plan_mode", true); });
-  REQUIRE(ParseJson(client.WaitResponse("pm")).GetBool("success") == true);
 
   // Roll back to turn1_id.
   client.SendRequest("rb1", "switch_branch",
@@ -1383,14 +1120,12 @@ TEST_CASE(
   REQUIRE(bs_patch.has_value());
   CHECK(bs_patch->GetString("active_cursor") == turn1_cursor);
   CHECK(bs_patch->GetString("session_name") == "");
-  CHECK(bs_patch->GetBool("plan_mode") == false);
   CHECK(bs_patch->GetUint64("compaction_count") == 0U);
 
   client.SendRequest("snap2", "get_snapshot");
   const auto snap2 =
       JsonPath(ParseJson(client.WaitResponse("snap2")), "data", "snapshot");
   CHECK(snap2.GetString("active_cursor") == turn1_cursor);
-  CHECK(snap2.GetBool("plan_mode") == false);
   CHECK(snap2.GetString("session_name") == "");
 
   // Roll back to explicit null (thread_start before Session Genesis).
@@ -1422,7 +1157,6 @@ TEST_CASE(
       RequireField(ParseJson(client2.WaitEvent("snapshot")), "snapshot");
   CHECK(snap_reopen.GetString("active_cursor") == "");
   CHECK(snap_reopen.GetBool("has_committed_genesis") == false);
-  CHECK(snap_reopen.GetBool("plan_mode") == false);
   CHECK(snap_reopen.GetString("session_name") == "");
 
   client2.SendRequest("p_fresh", "submit_prompt", [](json::Writer& w) {
@@ -1560,172 +1294,4 @@ TEST_CASE(
   CHECK(first_user_text == "Continue from handoff");
 
   client.Close();
-}
-
-TEST_CASE(
-    "Host Protocol E2E: ask_user Structured Question round-trip, "
-    "validation_error retry, cancel, and disconnect") {
-  TempDir ws;
-  TempDir agent;
-  TempDir mock_dir;
-
-  const std::string ask_args = R"({
-    "questions": [
-      {
-        "id": "q_mode",
-        "header": "Mode",
-        "question": "Select two modes",
-        "options": [
-          {"label": "Fast", "description": "Fast mode", "value": "fast"},
-          {"label": "Safe", "description": "Safe mode", "value": "safe"}
-        ],
-        "multi_select": true,
-        "min_selections": 2,
-        "allow_custom_answer": false,
-        "initial_answer": ["fast"],
-        "required": true
-      }
-    ]
-  })";
-
-  // Round-trip + validation_error retry + cancelled run.
-  WriteFile(mock_dir.Path() + "/turn-0.sse",
-            MakeMockToolCallTurnSse("ask_1", "ask_user", ask_args, ""));
-  WriteFile(mock_dir.Path() + "/turn-1.sse",
-            MakeMockTextTurnSse("Thanks for answering!"));
-  WriteFile(mock_dir.Path() + "/turn-2.sse",
-            MakeMockToolCallTurnSse("ask_2", "ask_user", ask_args, ""));
-  WriteFile(mock_dir.Path() + "/turn-3.sse",
-            MakeMockTextTurnSse("Should not reach after cancel"));
-
-  EventLoop loop;
-  HostTestClient client{loop};
-  REQUIRE(
-      client.SpawnStdio({"--mode", "host", "--no-session"},
-                        {"PIKE_AGENT_DIR=" + agent.Path(), "PIKE_PROVIDER=mock",
-                         "PIKE_MOCK_SSE_DIR=" + mock_dir.Path()},
-                        ws.Path()));
-
-  client.SendRequest("init-1", "initialize", [](json::Writer& w) {
-    w.Field("protocol_version", kHostProtocolVersion);
-    w.Field("history_projection", "full");
-  });
-  const auto init_resp = ParseJson(client.WaitResponse("init-1"));
-  REQUIRE(init_resp.GetBool("success") == true);
-  const auto caps = ExtractStringSet(
-      RequireField(RequireField(init_resp, "data"), "capabilities"));
-  CHECK(caps.contains("structured_questions"));
-  (void)client.WaitEvent("snapshot");
-
-  // 1. Trigger ask_user and verify host_request(structured_question).
-  client.SendRequest("p1", "submit_prompt",
-                     [](json::Writer& w) { w.Field("prompt", "ask me"); });
-  REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
-
-  const auto hr = ParseJson(client.WaitHostRequest("structured_question"));
-  const std::string hr_id{hr.GetString("id").value_or("")};
-  const std::string interaction_id{hr.GetString("interaction_id").value_or("")};
-  REQUIRE_FALSE(hr_id.empty());
-  REQUIRE_FALSE(interaction_id.empty());
-  CHECK(hr.GetString("tool_call_id") == "ask_1");
-  const auto payload = RequireField(hr, "payload");
-  const auto questions = RequireArray(payload, "questions");
-  REQUIRE(questions.size() == 1U);
-  CHECK(questions[0].GetString("id") == "q_mode");
-  CHECK(questions[0].GetBool("allow_custom_answer") == false);
-
-  // 2. Submit malformed answer (fewer than min_selections) -> validation_error
-  // without dropping the pending interaction.
-  client.SendHostResponseOk(hr_id, [](json::Writer& w) {
-    w.Field("outcome", "answered");
-    w.BeginArray("answers");
-    w.BeginObject();
-    w.Field("question_id", "q_mode");
-    w.StrArrayField("selected_values", std::vector<std::string>{"fast"});
-    w.EndObject();
-    w.EndArray();
-  });
-  {
-    const auto err_resp = ParseJson(client.WaitResponse(hr_id));
-    CHECK(err_resp.GetBool("success") == false);
-    CHECK(err_resp.GetString("error_code") == "validation_error");
-  }
-
-  // Interaction MUST still be open in snapshot.
-  client.SendRequest("snap-check", "get_snapshot");
-  {
-    const auto snap_resp = ParseJson(client.WaitResponse("snap-check"));
-    REQUIRE(snap_resp.GetBool("success") == true);
-    const auto pending =
-        RequireArray(RequireField(RequireField(snap_resp, "data"), "snapshot"),
-                     "pending_interactions");
-    REQUIRE(pending.size() == 1U);
-    CHECK(pending[0].GetString("interaction_id") == interaction_id);
-    CHECK(pending[0].GetString("kind") == "structured_question");
-  }
-
-  // 3. Re-submit valid answer on the SAME host_request id -> succeeds!
-  client.SendHostResponseOk(hr_id, [](json::Writer& w) {
-    w.Field("outcome", "answered");
-    w.BeginArray("answers");
-    w.BeginObject();
-    w.Field("question_id", "q_mode");
-    w.StrArrayField("selected_values",
-                    std::vector<std::string>{"fast", "safe"});
-    w.EndObject();
-    w.EndArray();
-  });
-  const auto fin1 = ParseJson(client.WaitPatch("run_finished"));
-  CHECK(JsonPath(fin1, "patch").GetString("outcome") == "completed");
-
-  // 4. Trigger second ask_user and resolve with outcome: "cancelled" ->
-  // emits interaction_cancelled + run_finished(aborted).
-  client.SendRequest("p2", "submit_prompt",
-                     [](json::Writer& w) { w.Field("prompt", "ask again"); });
-  REQUIRE(ParseJson(client.WaitResponse("p2")).GetBool("success") == true);
-  const auto hr2 = ParseJson(client.WaitHostRequest("structured_question"));
-  const std::string hr2_id{hr2.GetString("id").value_or("")};
-  REQUIRE_FALSE(hr2_id.empty());
-
-  client.SendHostResponseOk(
-      hr2_id, [](json::Writer& w) { w.Field("outcome", "cancelled"); });
-  std::vector<std::string> cancel_frames;
-  const auto fin2 = ParseJson(client.WaitPatch("run_finished", &cancel_frames));
-  CHECK(JsonPath(fin2, "patch").GetString("outcome") == "aborted");
-  bool saw_interaction_cancelled = false;
-  for (const auto& line : cancel_frames) {
-    const auto doc = ParseJson(line);
-    if (doc.GetString("type") == "event" &&
-        doc.GetString("event") == "interaction_cancelled" &&
-        doc.GetString("kind") == "structured_question") {
-      saw_interaction_cancelled = true;
-    }
-  }
-  CHECK(saw_interaction_cancelled);
-
-  client.Close();
-
-  // 5. Transport disconnect while structured_question is pending cleanly
-  // interrupts and exits without hanging.
-  TempDir mock_disc;
-  WriteFile(mock_disc.Path() + "/turn-0.sse",
-            MakeMockToolCallTurnSse("ask_disc", "ask_user", ask_args, ""));
-  HostTestClient disc_client{loop};
-  REQUIRE(disc_client.SpawnStdio(
-      {"--mode", "host", "--no-session"},
-      {"PIKE_AGENT_DIR=" + agent.Path(), "PIKE_PROVIDER=mock",
-       "PIKE_MOCK_SSE_DIR=" + mock_disc.Path()},
-      ws.Path()));
-  disc_client.SendRequest("init-d", "initialize", [](json::Writer& w) {
-    w.Field("protocol_version", kHostProtocolVersion);
-  });
-  REQUIRE(ParseJson(disc_client.WaitResponse("init-d")).GetBool("success") ==
-          true);
-  (void)disc_client.WaitEvent("snapshot");
-  disc_client.SendRequest("p-d", "submit_prompt",
-                          [](json::Writer& w) { w.Field("prompt", "disc"); });
-  REQUIRE(ParseJson(disc_client.WaitResponse("p-d")).GetBool("success") ==
-          true);
-  (void)disc_client.WaitHostRequest("structured_question");
-  disc_client.AbruptClose();
 }

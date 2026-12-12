@@ -472,13 +472,12 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     base.resources.skills = {{.name = "debug", .file_path = "/d.md"}};
     base.resources.enable_skill_commands = true;
     const auto all_cmds = ListResourceCommands(base);
-    CHECK(all_cmds.size() == 4);
-    CHECK(all_cmds[0].name == "plan");
+    CHECK(all_cmds.size() == 3);
+    CHECK(all_cmds[0].name == "compact");
     CHECK(all_cmds[0].source == ResourceCommandSource::kBuiltin);
-    CHECK(all_cmds[1].name == "compact");
-    CHECK(all_cmds[1].source == ResourceCommandSource::kBuiltin);
+    CHECK(all_cmds[1].name == "review");
     base.resources.enable_skill_commands = false;
-    CHECK(ListResourceCommands(base).size() == 3);
+    CHECK(ListResourceCommands(base).size() == 2);
   }
 
   SUBCASE(
@@ -690,160 +689,6 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
   }
 
   SUBCASE(
-      "planning patches, branch replay, abort rollback, and metadata_only "
-      "snapshot projection") {
-    ReadModelBase base;
-    const std::string todo_json =
-        R"({"kind":"todo_list","explanation":"Kickoff","items":[{"id":"t1","text":"Analyze","status":"completed"},{"text":"Build","status":"in_progress"}]})";
-    const std::string plan_json =
-        R"({"kind":"proposed_plan","plan_id":"call_p1","title":"Phase 1","plan_markdown":"# Plan\n- Step 1\n"})";
-    const std::vector<ReadModelPatch> ps{
-        {1, PromptAdmitted{.prompt = "plan", .turn_id = "turn-p1"}},
-        {2,
-         TodoListUpdated{
-             .explanation = "Kickoff",
-             .items = {{.id = "t1", .text = "Analyze", .status = "completed"},
-                       {.text = "Build", .status = "in_progress"}}}},
-        {3, ToolCompleted{"call_t1", "r1", "",
-                          ToolExecutionRecord{.tool_call_id = "call_t1",
-                                              .tool_name = "update_todo",
-                                              .success = true,
-                                              .content = "Updated",
-                                              .details_json = todo_json},
-                          "2026-03-01T10:00:01.000Z", "turn-p1"}},
-        {4, ProposedPlanDelta{.plan_id = "call_p1",
-                              .title = "Phase 1",
-                              .markdown_delta = "# Plan\n",
-                              .plan_markdown = "# Plan\n",
-                              .streaming = true}},
-        {5, ProposedPlanDelta{.plan_id = "call_p1",
-                              .title = "Phase 1",
-                              .markdown_delta = "- Step 1\n",
-                              .plan_markdown = "# Plan\n- Step 1\n",
-                              .streaming = true}},
-        {6, ToolCompleted{"call_p1", "r2", "r1",
-                          ToolExecutionRecord{.tool_call_id = "call_p1",
-                                              .tool_name = "propose_plan",
-                                              .success = true,
-                                              .content = "Captured",
-                                              .details_json = plan_json},
-                          "2026-03-01T10:00:02.000Z", "turn-p1"}},
-        {7, ProposedPlanCommitted{.plan_id = "call_p1",
-                                  .title = "Phase 1",
-                                  .plan_markdown = "# Plan\n- Step 1\n",
-                                  .streaming = false}},
-        {8, RunFinished{RunOutcome::kCompleted, "", "", FinishReason::kStop,
-                        "turn-p1", false}},
-    };
-
-    const auto streaming_state =
-        ApplyReadModelPatches(base, std::span{ps}.first(5));
-    REQUIRE(streaming_state.has_value());
-    REQUIRE(streaming_state->todo_list.has_value());
-    CHECK(streaming_state->todo_list->explanation == "Kickoff");
-    REQUIRE(streaming_state->todo_list->items.size() == 2U);
-    CHECK(streaming_state->todo_list->items[0].id == "t1");
-    CHECK(streaming_state->todo_list->items[1].status == "in_progress");
-    REQUIRE(streaming_state->proposed_plan.has_value());
-    CHECK(streaming_state->proposed_plan->plan_id == "call_p1");
-    CHECK(streaming_state->proposed_plan->title == "Phase 1");
-    CHECK(streaming_state->proposed_plan->plan_markdown ==
-          "# Plan\n- Step 1\n");
-    CHECK(streaming_state->proposed_plan->streaming);
-
-    const auto committed = ApplyReadModelPatches(base, ps);
-    REQUIRE(committed.has_value());
-    REQUIRE(committed->proposed_plan.has_value());
-    CHECK_FALSE(committed->proposed_plan->streaming);
-
-    // Uncommitted streaming delta reverts to last committed plan on
-    // RunFinished.
-    const auto mid_abort = ApplyReadModelPatch(
-        *committed, {9, ProposedPlanDelta{.plan_id = "call_p2",
-                                          .title = "Draft 2",
-                                          .markdown_delta = "# Draft",
-                                          .plan_markdown = "# Draft",
-                                          .streaming = true}});
-    REQUIRE(mid_abort.proposed_plan.has_value());
-    CHECK(mid_abort.proposed_plan->plan_id == "call_p2");
-    CHECK(mid_abort.proposed_plan->streaming);
-    const auto after_abort = ApplyReadModelPatch(
-        mid_abort, {10, RunFinished{RunOutcome::kAborted, "Cancelled", "stop",
-                                    FinishReason::kStop, "turn-p2", false}});
-    REQUIRE(after_abort.proposed_plan.has_value());
-    CHECK(after_abort.proposed_plan->plan_id == "call_p1");
-    CHECK_FALSE(after_abort.proposed_plan->streaming);
-
-    // Branch switch back to r1 clears proposed_plan while keeping todo_list.
-    const auto rolled = ApplyReadModelPatch(
-        after_abort,
-        {11, BranchSwitched{.active_cursor = "r1", .lineage = {"r1"}}});
-    CHECK(rolled.todo_list.has_value());
-    CHECK_FALSE(rolled.proposed_plan.has_value());
-
-    // Host Protocol metadata_only snapshot projects todo_list and
-    // proposed_plan.
-    const std::string meta_wire = pike::cli::EncodeHostSnapshotEvent(
-        *committed, pike::frontend::HistoryProjection::kMetadataOnly);
-    const auto meta_doc = pike::json::Parse(meta_wire);
-    REQUIRE(meta_doc.has_value());
-    const auto* snap_obj = meta_doc->GetObject("snapshot");
-    REQUIRE(snap_obj != nullptr);
-    const auto* todo_val = snap_obj->find("todo_list") != snap_obj->end()
-                               ? &snap_obj->at("todo_list")
-                               : nullptr;
-    REQUIRE(todo_val != nullptr);
-    CHECK(todo_val->GetString("explanation") == "Kickoff");
-    const auto* plan_val = snap_obj->find("proposed_plan") != snap_obj->end()
-                               ? &snap_obj->at("proposed_plan")
-                               : nullptr;
-    REQUIRE(plan_val != nullptr);
-    CHECK(plan_val->GetString("plan_id") == "call_p1");
-    CHECK(plan_val->GetBool("streaming") == false);
-
-    // Empty session emits explicit null for todo_list and proposed_plan.
-    const std::string empty_wire = pike::cli::EncodeHostSnapshotEvent(
-        base, pike::frontend::HistoryProjection::kMetadataOnly);
-    const auto empty_doc = pike::json::Parse(empty_wire);
-    REQUIRE(empty_doc.has_value());
-    const auto* empty_snap = empty_doc->GetObject("snapshot");
-    REQUIRE(empty_snap != nullptr);
-    REQUIRE(empty_snap->contains("todo_list"));
-    CHECK(empty_snap->at("todo_list").IsNull());
-    REQUIRE(empty_snap->contains("proposed_plan"));
-    CHECK(empty_snap->at("proposed_plan").IsNull());
-
-    // Host Protocol patch serialization for all three planning patches.
-    const auto todo_ev =
-        pike::json::Parse(pike::cli::EncodeHostPatchEvent(ps[1]));
-    REQUIRE(todo_ev.has_value());
-    const auto* todo_patch = todo_ev->GetObject("patch");
-    REQUIRE(todo_patch != nullptr);
-    CHECK(todo_patch->at("kind").AsString() != nullptr);
-    CHECK(*todo_patch->at("kind").AsString() == "todo_list_updated");
-
-    const auto delta_ev =
-        pike::json::Parse(pike::cli::EncodeHostPatchEvent(ps[3]));
-    REQUIRE(delta_ev.has_value());
-    const auto* delta_patch = delta_ev->GetObject("patch");
-    REQUIRE(delta_patch != nullptr);
-    CHECK(*delta_patch->at("kind").AsString() == "proposed_plan_delta");
-    CHECK(*delta_patch->at("plan_id").AsString() == "call_p1");
-    CHECK(*delta_patch->at("markdown_delta").AsString() == "# Plan\n");
-    CHECK(*delta_patch->at("plan_markdown").AsString() == "# Plan\n");
-    CHECK(delta_patch->at("streaming").AsBool() == true);
-
-    const auto commit_ev =
-        pike::json::Parse(pike::cli::EncodeHostPatchEvent(ps[6]));
-    REQUIRE(commit_ev.has_value());
-    const auto* commit_patch = commit_ev->GetObject("patch");
-    REQUIRE(commit_patch != nullptr);
-    CHECK(*commit_patch->at("kind").AsString() == "proposed_plan_committed");
-    CHECK(*commit_patch->at("plan_id").AsString() == "call_p1");
-    CHECK(commit_patch->at("streaming").AsBool() == false);
-  }
-
-  SUBCASE(
       "extended BranchSwitched and SessionReplaced patches synchronize full "
       "branch state and encode over Host Protocol") {
     ReadModelBase base{
@@ -854,15 +699,6 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
         .thinking_level = "high",
         .active_cursor = "r2",
         .lineage = {"r1", "r2"},
-        .plan_mode = true,
-        .todo_list = TodoListState{.explanation = "future",
-                                   .items = {{.id = "1",
-                                              .text = "future task",
-                                              .status = "pending"}}},
-        .proposed_plan = ProposedPlanState{.plan_id = "call_future",
-                                           .title = "Future Plan",
-                                           .plan_markdown = "# Future",
-                                           .streaming = false},
     };
     base.recovery.compaction_count = 3U;
 
@@ -874,13 +710,6 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
                 .provider = std::string{"anthropic"},
                 .model = std::string{"claude-sonnet-4"},
                 .thinking_level = std::string{"medium"},
-                .plan_mode = false,
-                .todo_list = TodoListState{.explanation = "earlier",
-                                           .items = {{.id = "0",
-                                                      .text = "earlier task",
-                                                      .status = "completed"}}},
-                .proposed_plan = std::nullopt,
-                .has_planning_state = true,
                 .compaction_count = 1U,
             }};
 
@@ -890,11 +719,6 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     CHECK(after.provider == "anthropic");
     CHECK(after.model == "claude-sonnet-4");
     CHECK(after.thinking_level == "medium");
-    CHECK_FALSE(after.plan_mode);
-    REQUIRE(after.todo_list.has_value());
-    CHECK(after.todo_list->explanation ==
-          std::optional<std::string>{"earlier"});
-    CHECK_FALSE(after.proposed_plan.has_value());
     CHECK(after.recovery.compaction_count == 1U);
 
     // Wire encoding for BranchSwitched includes all hydrated branch fields.
@@ -908,11 +732,6 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     CHECK(*bs_patch->at("provider").AsString() == "anthropic");
     CHECK(*bs_patch->at("model").AsString() == "claude-sonnet-4");
     CHECK(*bs_patch->at("thinking_level").AsString() == "medium");
-    CHECK(bs_patch->at("plan_mode").AsBool() == false);
-    REQUIRE(bs_patch->contains("todo_list"));
-    CHECK(bs_patch->at("todo_list").IsObject());
-    REQUIRE(bs_patch->contains("proposed_plan"));
-    CHECK(bs_patch->at("proposed_plan").IsNull());
     REQUIRE(bs_patch->contains("compaction_count"));
     CHECK(bs_patch->at("compaction_count").AsInt64() == 1);
 

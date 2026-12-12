@@ -9,7 +9,6 @@
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
-#include "pike/tools/StructuredQuestion.hpp"
 
 #include <chrono>
 #include <coroutine>
@@ -295,10 +294,6 @@ class ToolPipeline {
   using ToolApprovalHandler =
       std::function<pike::Task<pike::Result<ToolApprovalDecision>>(
           ToolApprovalRequest, pike::CancelToken)>;
-  using StructuredQuestionHandler =
-      std::function<pike::Task<pike::Result<StructuredQuestionResponse>>(
-          StructuredQuestionRequest, pike::CancelToken)>;
-
   struct Config {
     std::string workspace_root{};
     BashConfig bash{};
@@ -311,9 +306,7 @@ class ToolPipeline {
     std::vector<std::string> initial_active_tools{};
     BashSessionEnv bash_session_env{};
     ExecutionPolicy execution_policy{};
-    bool plan_mode{false};
     ToolApprovalHandler approval_handler{};
-    StructuredQuestionHandler question_handler{};
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ProgressObserver progress_observer{};
@@ -363,10 +356,8 @@ class ToolPipeline {
   void SetOutputObserver(OutputObserver observer);
   void SetProgressObserver(ProgressObserver observer);
   void SetApprovalHandler(ToolApprovalHandler handler);
-  void SetQuestionHandler(StructuredQuestionHandler handler);
 
   void SetExecutionPolicy(ExecutionPolicy policy);
-  void SetPlanMode(bool enabled);
   void AddSessionGrants(std::span<const SessionGrant> grants);
   void ClearSessionGrants();
   [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(
