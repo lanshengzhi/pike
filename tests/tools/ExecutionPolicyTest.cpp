@@ -761,35 +761,38 @@ TEST_CASE("ExecutionPolicy: Plan Mode read-only ceiling and exemptions") {
         SessionGrant{.kind = SessionGrantKind::kBash},
     });
 
-    // Planning tool names (not yet built-in, registered dynamically for gate
-    // check) remain allowed in Plan Mode.
-    for (const char* name : {"update_todo", "propose_plan", "ask_user"}) {
-      REQUIRE(pipe
-                  .RegisterTool(DynamicTool{
-                      .schema = {.name = name,
-                                 .description = "planning tool",
-                                 .parameters_json = R"({"type":"object"})"},
-                      .exposure = ToolExposure::kModelOnly,
-                      .read_only = false,
-                      .start =
-                          [](const ToolCallRequest&,
-                             DynamicTool::CompletionCallback cb) {
-                            cb(DynamicToolResult{.content = "planned"});
-                            return AsyncOp{};
-                          },
-                  })
-                  .has_value());
-    }
+    // Real built-in planning tools `update_todo`, `propose_plan`, and
+    // `ask_user` remain allowed in Plan Mode.
+    pipe.SetQuestionHandler(
+        [](StructuredQuestionRequest req, pike::CancelToken)
+            -> pike::Task<Result<StructuredQuestionResponse>> {
+          StructuredQuestionResponse resp{
+              .outcome = StructuredQuestionOutcome::kAnswered,
+          };
+          for (const auto& q : req.questions) {
+            resp.answers.push_back(StructuredQuestionAnswer{
+                .question_id = q.id,
+                .custom_text = "planned",
+            });
+          }
+          co_return resp;
+        });
 
     // Read-only built-ins and planning tools succeed without prompting.
     auto reads = ExecuteBatchSync(
         loop, pipe,
-        Reqs{EpReq("r1", "read", R"({"path":"file.txt"})"),
-             EpReq("g1", "grep", R"({"pattern":"alpha"})"),
-             EpReq("f1", "find", R"({"pattern":"*.txt"})"),
-             EpReq("l1", "ls", R"({})"), EpReq("p1", "update_todo", R"({})"),
-             EpReq("p2", "propose_plan", R"({})"),
-             EpReq("p3", "ask_user", R"({})")});
+        Reqs{
+            EpReq("r1", "read", R"({"path":"file.txt"})"),
+            EpReq("g1", "grep", R"({"pattern":"alpha"})"),
+            EpReq("f1", "find", R"({"pattern":"*.txt"})"),
+            EpReq("l1", "ls", R"({})"),
+            EpReq("p1", "update_todo",
+                  R"({"items":[{"text":"Inspect","status":"in_progress"}]})"),
+            EpReq("p2", "propose_plan",
+                  R"({"plan_markdown":"# Plan\n- Step 1"})"),
+            EpReq(
+                "p3", "ask_user",
+                R"({"questions":[{"id":"q1","header":"Confirm","question":"Proceed?"}]})")});
     REQUIRE(reads.size() == 7U);
     for (const auto& out : reads) {
       CHECK(out.success);
