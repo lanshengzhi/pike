@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Completion.hpp"
+#include "pike/tui/Completion.hpp"
 #include "DifferentialRenderer.hpp"
 #include "GitStatus.hpp"
 #include "Keybindings.hpp"

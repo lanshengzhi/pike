@@ -42,6 +42,7 @@ struct CompletionRequest {
   std::size_t replace_begin{0};
   std::size_t replace_end{0};
   bool quoted{false};
+  bool at_prefix{false};
 };
 
 struct CompletionInsertion {

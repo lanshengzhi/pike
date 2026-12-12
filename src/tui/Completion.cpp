@@ -1,4 +1,4 @@
-#include "Completion.hpp"
+#include "pike/tui/Completion.hpp"
 
 #include "pike/support/StringUtils.hpp"
 
@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <set>
 #include <system_error>
@@ -249,10 +250,12 @@ CompletionInsertion FormatCompletionInsertion(const CompletionRequest& req,
     return {out, out.size()};
   }
   if (!req.quoted && item.insert.find_first_of(" \t") == std::string::npos) {
-    std::string out = "@" + item.insert;
+    const std::string pfx = req.at_prefix ? "@" : "";
+    std::string out = pfx + item.insert;
     return {out, out.size()};
   }
-  std::string out = "@\"" + item.insert + "\"";
+  const std::string pfx = req.at_prefix ? "@" : "";
+  std::string out = pfx + "\"" + item.insert + "\"";
   const std::size_t off = item.directory ? out.size() - 1 : out.size();
   return {std::move(out), off};
 }
@@ -310,8 +313,11 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
       }
       return CompletionRequest{
           CompletionRequest::Kind::kFilePath,
-          std::string{text.substr(qstart + 1, cursor - qstart - 1)}, at,
-          rep_end, true};
+          std::string{text.substr(qstart + 1, cursor - qstart - 1)},
+          at,
+          rep_end,
+          true,
+          true};
     }
   }
   std::size_t begin = cursor, end = cursor;
@@ -321,12 +327,21 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
   if (const auto at = tok.rfind('@'); at != std::string_view::npos) {
     if (at + 1 < tok.size() && tok[at + 1] == '"') return std::nullopt;
     return CompletionRequest{CompletionRequest::Kind::kFilePath,
-                             std::string{tok.substr(at + 1)}, begin + at, end,
-                             false};
+                             std::string{tok.substr(at + 1)},
+                             begin + at,
+                             end,
+                             false,
+                             true};
   }
-  if (begin == 0 && !tok.empty() && tok.front() == '/') {
+  if (begin == 0 && !tok.empty() && tok.front() == '/' &&
+      tok.find('/', 1) == std::string_view::npos) {
     return CompletionRequest{CompletionRequest::Kind::kSlashCommand,
                              std::string{tok}, 0, cursor, false};
+  }
+  if (!tok.empty() && (tok.find('/') != std::string_view::npos ||
+                       tok.front() == '.' || tok.front() == '~')) {
+    return CompletionRequest{CompletionRequest::Kind::kFilePath,
+                             std::string{tok}, begin, end, false};
   }
   return std::nullopt;
 }
@@ -367,13 +382,83 @@ std::vector<CompletionItem> CompleteSlashCommands(
   return FinalizeScored(scored);
 }
 
+namespace {
+
+// Lists the immediate children of the directory named by `prefix`, keeping
+// the user's typed directory form (`../`, `./`, `~/`, absolute) in the
+// inserted text, and matching the final component as a case-insensitive
+// prefix. Directories sort before files.
+std::vector<CompletionItem> CompletePathPrefix(
+    std::string_view prefix, const std::string& workspace_root,
+    const FileSearchLimits& limits) {
+  std::string_view disp_dir{};
+  std::string_view name = prefix;
+  if (const auto slash = prefix.rfind('/'); slash != std::string_view::npos) {
+    disp_dir = prefix.substr(0, slash + 1);
+    name = prefix.substr(slash + 1);
+  }
+  if (disp_dir.empty() && name == "~") {
+    disp_dir = "~/";
+    name = {};
+  }
+  std::filesystem::path search;
+  if (disp_dir.starts_with("~")) {
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || *home == '\0') return {};
+    search = std::filesystem::path{home} / disp_dir.substr(2);
+  } else if (!disp_dir.empty() && disp_dir.front() == '/') {
+    search = std::filesystem::path{disp_dir};
+  } else {
+    if (workspace_root.empty()) return {};
+    search = std::filesystem::path{workspace_root} / disp_dir;
+  }
+  std::error_code ec;
+  std::filesystem::directory_iterator it{
+      search, std::filesystem::directory_options::skip_permission_denied, ec};
+  if (ec) return {};
+  const std::string name_lc = pike::ToLowerAscii(name);
+  std::vector<CompletionItem> items;
+  for (; it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+    if (ec) {
+      ec.clear();
+      break;
+    }
+    const std::string entry_name = it->path().filename().string();
+    if (!name.empty() &&
+        (entry_name.size() < name.size() ||
+         pike::ToLowerAscii(
+             std::string_view{entry_name}.substr(0, name.size())) != name_lc)) {
+      continue;
+    }
+    const bool is_dir = it->is_directory(ec);
+    if (ec) ec.clear();
+    std::string ins{disp_dir};
+    ins += entry_name;
+    if (is_dir) ins += '/';
+    items.push_back({ins, ins, is_dir});
+  }
+  std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+    if (a.directory != b.directory) return a.directory;
+    return a.insert < b.insert;
+  });
+  if (items.size() > limits.max_results) items.resize(limits.max_results);
+  return items;
+}
+
+}  // namespace
+
 std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
                                               const std::string& workspace_root,
                                               const FileSearchLimits& limits) {
-  if (workspace_root.empty() || limits.max_entries <= 0 ||
-      limits.max_depth <= 0 || limits.max_results == 0) {
+  if (limits.max_entries <= 0 || limits.max_depth <= 0 ||
+      limits.max_results == 0) {
     return {};
   }
+  const bool path_mode =
+      !prefix.empty() && (prefix.find('/') != std::string_view::npos ||
+                          prefix.front() == '.' || prefix.front() == '~');
+  if (path_mode) return CompletePathPrefix(prefix, workspace_root, limits);
+  if (workspace_root.empty()) return {};
   const auto* entries = LookupOrScanWorkspace(
       workspace_root, std::min(limits.max_entries, 10000), limits.max_depth);
   if (!entries) return {};
