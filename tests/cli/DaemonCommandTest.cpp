@@ -352,6 +352,9 @@ TEST_CASE(
   ScopedEnv cfg_env{"PIKE_CONFIG_DIR", cli.ConfigDir()};
   ScopedEnv data_env{"PIKE_DATA_DIR", cli.DataDir()};
   ScopedEnv state_env{"PIKE_STATE_DIR", cli.StateDir()};
+  // The in-process daemon resolves the ambient PIKE_PROVIDER against this
+  // test's empty provider config; scrub it so the test is hermetic.
+  ScopedEnv provider_env{"PIKE_PROVIDER"};
   cli.WriteConfig(R"({"providers":{}})");
 
   EventLoop loop;
