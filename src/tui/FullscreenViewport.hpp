@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace pike::tui {
@@ -71,6 +72,11 @@ class FullscreenViewport {
   void ScrollTo(int target_row, bool disable_follow = false);
   void ScrollToTop();
   void ScrollToBottom();
+  void SetScrollToEndIndicator(std::string label) {
+    scroll_to_end_indicator_ = std::move(label);
+  }
+  [[nodiscard]] bool IsPointOnScrollToEndIndicator(int screen_x,
+                                                   int screen_y) const noexcept;
   [[nodiscard]] int scroll_top() const noexcept { return scroll_top_; }
   [[nodiscard]] bool follow_end() const noexcept { return follow_end_; }
   [[nodiscard]] bool has_selection() const noexcept {
@@ -201,6 +207,11 @@ class FullscreenViewport {
   int scrollbar_grab_offset_{0};
   TextSelection selection_{};
   std::string flash_message_{};
+  std::string scroll_to_end_indicator_{};
+  struct ScrollToEndIndicatorRect {
+    int row{0}, col{0}, width{0};
+    bool visible{false};
+  } scroll_to_end_indicator_rect_{};
   SearchState search_{};
 };
 

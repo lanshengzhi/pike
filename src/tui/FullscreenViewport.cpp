@@ -453,6 +453,13 @@ void FullscreenViewport::ScrollToBottom() {
   follow_end_ = true;
 }
 
+bool FullscreenViewport::IsPointOnScrollToEndIndicator(int x,
+                                                       int y) const noexcept {
+  const auto& rect = scroll_to_end_indicator_rect_;
+  return rect.visible && x >= rect.col && x < rect.col + rect.width &&
+         y == rect.row;
+}
+
 bool FullscreenViewport::IsOnScrollbar(int x, int y) const noexcept {
   return enabled_ && last_scrollbar_shown_ && x == width_ - 1 && y >= 0 &&
          y < last_transcript_height_;
@@ -929,6 +936,26 @@ void FullscreenViewport::CompositeOverlays(std::vector<std::string>& screen,
                                            int transcript_h, int content_width,
                                            bool overlay_active) {
   search_.box_rect = {};
+  scroll_to_end_indicator_rect_ = {};
+  if (!scroll_to_end_indicator_.empty() && !follow_end_ && !overlay_active &&
+      transcript_h > 0 && width > 0 && content_width > 0 &&
+      static_cast<std::size_t>(transcript_h - 1) < screen.size() &&
+      !IsImageLine(screen[static_cast<std::size_t>(transcript_h - 1)])) {
+    const int row = transcript_h - 1;
+    const std::string centered_label =
+        TruncateToWidth(scroll_to_end_indicator_, width, "");
+    const int centered_width = VisibleWidth(centered_label);
+    const int col = std::max(0, (width - centered_width) / 2);
+    const int available_width = std::max(0, content_width - col);
+    const std::string label =
+        TruncateToWidth(centered_label, available_width, "");
+    const int label_width = VisibleWidth(label);
+    if (label_width > 0) {
+      CompositeOverlay(screen, {{label}, label_width, 1, row, col}, width,
+                       height, 0);
+      scroll_to_end_indicator_rect_ = {row, col, label_width, true};
+    }
+  }
   if (search_.active && !overlay_active && transcript_h > 0 && width > 0 &&
       content_width > 0) {
     const int box_w =

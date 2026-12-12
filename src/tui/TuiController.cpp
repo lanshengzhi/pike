@@ -1115,6 +1115,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             UpdateProgramStatus();
             return false;
           },
+          [](const pike::session::CompactionCompleted&) { return false; },
           [this](const pike::session::CompactionFinished& p) {
             compaction_reason_.clear();
             if (base_.status != pike::session::SessionStatus::kRunning) {
@@ -1568,6 +1569,12 @@ void TuiController::HandleMouse(const MouseEvent& m) {
   }
   if (m.button != 0) return;
   if (m.kind == MouseEventKind::kPress) {
+    if (vp.IsPointOnScrollToEndIndicator(m.x, m.y)) {
+      clear_clicks();
+      prompt_jump_cursor_.reset();
+      vp.ScrollToBottom();
+      return Render();
+    }
     if (vp.BeginScrollbarDrag(m.x, m.y)) {
       clear_clicks();
       prompt_jump_cursor_.reset();
@@ -2318,6 +2325,13 @@ void TuiController::RenderFrameNow() {
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
   frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows,
                                               &keybindings_);
+  const std::string jump_key = FormatActionKeyLabel(
+      keybindings_, "tui.alt_screen.bottom", "Ctrl+End", true);
+  const std::string jump_label =
+      " ↓ Jump to latest message" +
+      (jump_key.empty() ? std::string{} : " · " + jump_key) + " ";
+  renderer_.viewport().SetScrollToEndIndicator(theme_.Bg(
+      ThemeToken::kSelectedBg, theme_.Fg(ThemeToken::kText, jump_label)));
   const int approx_transcript_h =
       std::max(1, rows - static_cast<int>(frame.dock_lines.size()));
   bool viewport_underfilled = false;
