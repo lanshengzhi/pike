@@ -53,6 +53,15 @@ bool IsSkippedDir(std::string_view name) {
   return std::find(kSkippedDirs.begin(), kSkippedDirs.end(), name) !=
          kSkippedDirs.end();
 }
+
+// A token that should complete as a filesystem path rather than a fuzzy
+// workspace query or slash command: contains a path separator, or starts
+// with '.' or '~'. Shared by DetectCompletion and CompleteFilePaths so the
+// trigger and the dispatch can never drift apart.
+bool IsPathLikePrefix(std::string_view prefix) {
+  return !prefix.empty() && (prefix.find('/') != std::string_view::npos ||
+                             prefix.front() == '.' || prefix.front() == '~');
+}
 bool IsTokenBreak(char c) { return c == ' ' || c == '\t' || c == '\n'; }
 bool IsQuerySep(char c) { return pike::IsAsciiSpace(c) || c == '/'; }
 bool IsOpenWrap(char c) {
@@ -249,12 +258,11 @@ CompletionInsertion FormatCompletionInsertion(const CompletionRequest& req,
     std::string out = item.insert + " ";
     return {out, out.size()};
   }
+  const std::string pfx = req.at_prefix ? "@" : "";
   if (!req.quoted && item.insert.find_first_of(" \t") == std::string::npos) {
-    const std::string pfx = req.at_prefix ? "@" : "";
     std::string out = pfx + item.insert;
     return {out, out.size()};
   }
-  const std::string pfx = req.at_prefix ? "@" : "";
   std::string out = pfx + "\"" + item.insert + "\"";
   const std::size_t off = item.directory ? out.size() - 1 : out.size();
   return {std::move(out), off};
@@ -338,8 +346,7 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
     return CompletionRequest{CompletionRequest::Kind::kSlashCommand,
                              std::string{tok}, 0, cursor, false};
   }
-  if (!tok.empty() && (tok.find('/') != std::string_view::npos ||
-                       tok.front() == '.' || tok.front() == '~')) {
+  if (IsPathLikePrefix(tok)) {
     return CompletionRequest{CompletionRequest::Kind::kFilePath,
                              std::string{tok}, begin, end, false};
   }
@@ -391,26 +398,26 @@ namespace {
 std::vector<CompletionItem> CompletePathPrefix(
     std::string_view prefix, const std::string& workspace_root,
     const FileSearchLimits& limits) {
-  std::string_view disp_dir{};
+  std::string_view display_dir{};
   std::string_view name = prefix;
   if (const auto slash = prefix.rfind('/'); slash != std::string_view::npos) {
-    disp_dir = prefix.substr(0, slash + 1);
+    display_dir = prefix.substr(0, slash + 1);
     name = prefix.substr(slash + 1);
   }
-  if (disp_dir.empty() && name == "~") {
-    disp_dir = "~/";
+  if (display_dir.empty() && name == "~") {
+    display_dir = "~/";
     name = {};
   }
   std::filesystem::path search;
-  if (disp_dir.starts_with("~")) {
+  if (display_dir.starts_with("~")) {
     const char* home = std::getenv("HOME");
     if (home == nullptr || *home == '\0') return {};
-    search = std::filesystem::path{home} / disp_dir.substr(2);
-  } else if (!disp_dir.empty() && disp_dir.front() == '/') {
-    search = std::filesystem::path{disp_dir};
+    search = std::filesystem::path{home} / display_dir.substr(2);
+  } else if (!display_dir.empty() && display_dir.front() == '/') {
+    search = std::filesystem::path{display_dir};
   } else {
     if (workspace_root.empty()) return {};
-    search = std::filesystem::path{workspace_root} / disp_dir;
+    search = std::filesystem::path{workspace_root} / display_dir;
   }
   std::error_code ec;
   std::filesystem::directory_iterator it{
@@ -432,7 +439,7 @@ std::vector<CompletionItem> CompletePathPrefix(
     }
     const bool is_dir = it->is_directory(ec);
     if (ec) ec.clear();
-    std::string ins{disp_dir};
+    std::string ins{display_dir};
     ins += entry_name;
     if (is_dir) ins += '/';
     items.push_back({ins, ins, is_dir});
@@ -454,9 +461,7 @@ std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
       limits.max_results == 0) {
     return {};
   }
-  const bool path_mode =
-      !prefix.empty() && (prefix.find('/') != std::string_view::npos ||
-                          prefix.front() == '.' || prefix.front() == '~');
+  const bool path_mode = IsPathLikePrefix(prefix);
   if (path_mode) return CompletePathPrefix(prefix, workspace_root, limits);
   if (workspace_root.empty()) return {};
   const auto* entries = LookupOrScanWorkspace(
