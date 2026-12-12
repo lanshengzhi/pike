@@ -220,6 +220,93 @@ TEST_CASE("TuiSession: scrolling, selection, CJK snapping, UTF-8 search") {
     CHECK(h.vt.ScreenText() != at1);
   }
 
+  SUBCASE(
+      "fullscreen scrolling up from bottom preserves position on long "
+      "history") {
+    auto numbered_body = [](int t, int n) {
+      std::string body = "- turn-" + std::to_string(t) + "-line-01";
+      for (int i = 2; i <= n; ++i) {
+        body += "\n- turn-" + std::to_string(t) + "-line-" +
+                (i < 10 ? "0" : "") + std::to_string(i);
+      }
+      return body;
+    };
+    constexpr int kPreCompactTurns = 42;
+    std::vector<std::string> turns;
+    for (int t = 1; t <= kPreCompactTurns; ++t) {
+      const std::string body = numbered_body(t, 40);
+      std::string reasoning;
+      if (t <= 4)
+        reasoning.assign(256 * 1024, 'x');
+      else if (t >= 25)
+        reasoning.assign(16 * 1024, 'x');
+      if (!reasoning.empty()) {
+        turns.push_back(sse::StreamBuilder{}
+                            .ChatDelta(body, reasoning)
+                            .ChatDelta({}, {}, "stop")
+                            .ChatDone()
+                            .Build());
+      } else {
+        turns.push_back(ChatTurn(body));
+      }
+    }
+    turns.push_back(ChatTurn("compaction summary"));
+    turns.push_back(ChatTurn(numbered_body(kPreCompactTurns + 1, 40)));
+    TuiHarness h{turns, ModeOpts("fullscreen"), 80, 16};
+    h.Type("\x14");  // Collapse thinking blocks so padding stays off-screen.
+    for (int t = 1; t <= kPreCompactTurns; ++t) {
+      h.SubmitAndWait("question " + std::to_string(t),
+                      "turn-" + std::to_string(t) + "-line-40");
+    }
+    const std::string last_turn = std::to_string(kPreCompactTurns);
+    const std::string next_turn = std::to_string(kPreCompactTurns + 1);
+    REQUIRE(h.vt.Contains("turn-" + last_turn + "-line-40"));
+
+    // One wheel notch (-3 lines) from the bottom must only move 3 lines, not
+    // teleport hundreds of lines back when full history replaces tail-only.
+    h.Type("\x1b[<64;10;4M");
+    CHECK(h.vt.Contains("turn-" + last_turn + "-line-27"));
+    CHECK(h.vt.Contains("turn-" + last_turn + "-line-37"));
+    CHECK_FALSE(h.vt.Contains("turn-" + last_turn + "-line-40"));
+    CHECK_FALSE(h.vt.Contains("turn-" + std::to_string(kPreCompactTurns - 1) +
+                              "-line-40"));
+
+    // PageUp from there moves one viewport page, still within the last turn.
+    h.Type("\x1b[5~");
+    CHECK(h.vt.Contains("turn-" + last_turn + "-line-18"));
+    CHECK(h.vt.Contains("turn-" + last_turn + "-line-28"));
+    CHECK_FALSE(h.vt.Contains("turn-" + std::to_string(kPreCompactTurns - 2) +
+                              "-line-40"));
+
+    // Prompt jump on a >24-record history expands tail-only prompt metadata
+    // and must land on the actual earlier prompt without a huge jump.
+    h.Type("\x1b[1;5F");
+    REQUIRE(h.WaitUntil(
+        [&] { return h.vt.Contains("turn-" + last_turn + "-line-40"); }));
+    h.Type("\x1b[1;5A");
+    Has(h.vt, {"Prompt ", "question "});
+    CHECK_FALSE(h.vt.Contains("turn-5-line-01"));
+
+    // Reopen after compaction: first scroll-up hydrates the deferred prefix
+    // and must keep the viewport anchored near the post-compaction turn.
+    h.Type("\x1b[1;5F");
+    REQUIRE(h.WaitUntil(
+        [&] { return h.vt.Contains("turn-" + last_turn + "-line-40"); }));
+    h.SubmitLine("/compact");
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().turn_settled() &&
+             h.channel->Snapshot().recovery.compaction_count > 0;
+    }));
+    h.SubmitAndWait("post-compact question", "turn-" + next_turn + "-line-40");
+    auto reopened = h.ReopenPersisted(80, 16);
+    REQUIRE(reopened->channel->Snapshot().has_deferred_prefix);
+    REQUIRE(reopened->vt.Contains("turn-" + next_turn + "-line-40"));
+    reopened->session->SendInputBytes("\x1b[<64;10;4M");
+    CHECK(reopened->vt.Contains("turn-" + next_turn + "-line-27"));
+    CHECK(reopened->vt.Contains("turn-" + next_turn + "-line-37"));
+    CHECK_FALSE(reopened->vt.Contains("turn-5-line-01"));
+  }
+
   SUBCASE("mouse drag/double/triple click OSC 52 and CJK grapheme snapping") {
     ScopedEnv e52{"PIKE_CLIPBOARD_OSC52", "1"};
     {

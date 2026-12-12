@@ -109,6 +109,62 @@ std::string TailFitToWidth(std::string_view text, int max_width) {
                         : SliceByColumn(text, w - max_width, w).text;
 }
 
+// Preserves the viewport's visible content when rows are inserted above it
+// (e.g. tail-only placeholders expanding to full history, or hydrated
+// pre-compaction history prepended). Without this, scroll_top_ stays in the
+// old coordinate space and teleports hundreds of lines toward the top.
+int ReanchorScrollTop(const std::vector<std::string>& prev,
+                      const std::vector<std::string>& next, int old_top,
+                      int viewport_h) {
+  if (old_top <= 0 || prev.empty() || next.empty() || viewport_h <= 0) {
+    return old_top;
+  }
+  const int prev_n = static_cast<int>(prev.size());
+  const int next_n = static_cast<int>(next.size());
+
+  auto has_text = [](const std::string& line) {
+    return StripAnsi(line).find_first_not_of(" \t") != std::string::npos;
+  };
+  struct AnchorRow {
+    int row;
+    const std::string* line;
+  };
+  std::array<AnchorRow, 3> anchors{};
+  int anchor_count = 0;
+  for (int y = 0; y < viewport_h && anchor_count < 3; ++y) {
+    const int r = old_top + y;
+    if (r < 0 || r >= prev_n) break;
+    if (has_text(prev[static_cast<std::size_t>(r)])) {
+      anchors[static_cast<std::size_t>(anchor_count++)] = {
+          r, &prev[static_cast<std::size_t>(r)]};
+    }
+  }
+  if (anchor_count == 0) return old_top;
+
+  auto matches_at = [&](int start) {
+    if (start < 0 || start >= next_n) return false;
+    for (int i = 0; i < anchor_count; ++i) {
+      const auto& a = anchors[static_cast<std::size_t>(i)];
+      const int idx = start + (a.row - anchors[0].row);
+      if (idx >= next_n || next[static_cast<std::size_t>(idx)] != *a.line) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (matches_at(anchors[0].row)) return old_top;
+
+  // The preserved tail block stays near the end of the transcript (modulo a
+  // small live-tail append), so a bounded backward search is sufficient.
+  const int slack = 4 * viewport_h + 256;
+  const int lower = std::max(0, next_n - prev_n - slack);
+  for (int pos = next_n - 1; pos >= lower; --pos) {
+    if (matches_at(pos)) return pos;
+  }
+  return old_top;
+}
+
 struct ScrollbarThumb {
   int top{0};
   int height{0};
@@ -754,6 +810,8 @@ int FullscreenViewport::ComposeTranscript(
   if (follow_end_) {
     scroll_top_ = max_top;
   } else {
+    scroll_top_ = ReanchorScrollTop(prev_transcript, last_transcript_lines_,
+                                    scroll_top_, transcript_h);
     scroll_top_ = std::clamp(scroll_top_, 0, max_top);
     if (!search_.active) follow_end_ = scroll_top_ >= max_top;
   }
