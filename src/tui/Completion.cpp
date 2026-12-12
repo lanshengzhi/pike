@@ -326,7 +326,7 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
   }
   if (begin == 0 && !tok.empty() && tok.front() == '/') {
     return CompletionRequest{CompletionRequest::Kind::kSlashCommand,
-                             std::string{tok}, 0, end, false};
+                             std::string{tok}, 0, cursor, false};
   }
   return std::nullopt;
 }
