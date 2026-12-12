@@ -7,6 +7,7 @@ Linux-native C++23 coding-agent runtime (`-fno-exceptions -fno-rtti`).
 - Targeted tests: `./scripts/check.sh "<test-pattern>" ["<subcase-pattern>"]`
 - Sanitizers (ASan/UBSan): `./scripts/check.sh --sanitize "<test-pattern>"`
 - Finish gate (required before completion): `./scripts/check.sh`
+- Testing module internals: tests can't include `src/` headers (enforced by the architecture rules); lift the seam to `include/pike/<module>/` like `RenderScheduler.hpp`.
 
 ## Agent skills
 
