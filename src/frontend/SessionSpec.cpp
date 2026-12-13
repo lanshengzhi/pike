@@ -1,22 +1,43 @@
 #include "pike/frontend/SessionSpec.hpp"
 
-#include "pike/ai/InferenceRequest.hpp"
-#include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
-#include "pike/session/SessionMcpAttachment.hpp"
-#include "pike/tools/McpConfig.hpp"
-#include "pike/tools/ToolPipeline.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace pike::frontend {
 namespace spec_detail {
+
+constexpr std::array<std::string_view, 3> kHistoryProjectionValues = {
+    "full", "active_window", "metadata_only"};
+constexpr std::array<std::string_view, 6> kSessionOpenModeValues = {
+    "new", "continue", "open", "fork", "session_id", "in_memory"};
+constexpr std::array<std::string_view, 7> kThinkingLevelValues = {
+    "off", "minimal", "low", "medium", "high", "xhigh", "max"};
+constexpr std::array<std::string_view, 3> kCacheRetentionValues = {
+    "short", "long", "none"};
+constexpr std::array<std::string_view, 3> kPromptCacheScopeValues = {
+    "prefix", "session", "off"};
+constexpr std::array<std::string_view, 3> kCodemodePolicyValues = {"off", "on",
+                                                                   "only"};
+constexpr std::array<std::string_view, 3> kSessionMcpModeValues = {
+    "disabled", "discover_config", "explicit_only"};
+constexpr std::array<std::string_view, 3> kPolicyDispositionValues = {
+    "allow", "ask", "deny"};
+constexpr std::array<std::string_view, 7> kSessionGrantKindValues = {
+    "workspace_edits", "outside_read_dir",     "outside_edit_dir", "bash",
+    "mcp_tool",        "mcp_server_read_only", "dynamic_tool"};
 
 [[nodiscard]] std::string_view SessionOpenModeName(
     pike::session::SessionOpenSpec::Mode mode) noexcept {
@@ -113,52 +134,236 @@ ParseSessionOpenMode(std::string_view raw) {
                     "invalid session grant kind '" + std::string{raw} + "'");
 }
 
-[[nodiscard]] pike::Result<pike::tools::PolicyDisposition>
-ParseRequiredDisposition(std::string_view field, std::string_view raw) {
-  const auto parsed = pike::tools::ParsePolicyDisposition(raw);
-  if (!parsed.has_value()) {
+template <typename EnumT, typename ParseFn>
+pike::Status DecodeEnumResult(pike::json::View val, EnumT& out,
+                              std::string_view label, const ParseFn& parse) {
+  const auto s = val.AsString();
+  if (!s.has_value()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "invalid execution policy disposition for '" +
-                          std::string{field} + "': '" + std::string{raw} +
-                          "' (expected allow, ask, or deny)");
+                      std::string{label} + " must be a string");
   }
-  return *parsed;
+  PIKE_ASSIGN_OR_RETURN(out, parse(*s));
+  return pike::Ok();
 }
 
-[[nodiscard]] McpServerSpec EncodeMcpServerSpec(
-    const pike::tools::McpServerDefinition& def) {
-  McpServerSpec out{};
-  out.name = def.Name();
-  out.enabled = def.enabled;
-  out.exposure = std::string{pike::tools::ToolExposureToString(def.exposure)};
-  for (const auto& [tool, exp] : def.tool_exposure) {
-    out.tool_exposure.emplace(
-        tool, std::string{pike::tools::ToolExposureToString(exp)});
+template <typename EnumT, typename ParseFn>
+pike::Status DecodeEnumOpt(pike::json::View val, EnumT& out,
+                           std::string_view label, std::string_view invalid_msg,
+                           const ParseFn& parse,
+                           std::string_view expected = {}) {
+  const auto s = val.AsString();
+  if (!s.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      std::string{label} + " must be a string");
   }
-  out.description = def.description;
-  if (def.transport == pike::tools::McpTransport::kStdio) {
-    out.transport = "stdio";
-    out.argv = def.stdio.argv;
-    for (const auto& [k, v] : def.stdio.env) {
-      out.env.emplace(k, v);
+  const auto parsed = parse(*s);
+  if (!parsed.has_value()) {
+    std::string msg = std::string{invalid_msg} + " '" + std::string{*s} + "'";
+    if (!expected.empty()) {
+      msg += " (expected ";
+      msg += expected;
+      msg += ")";
     }
-    out.cwd = def.stdio.cwd;
-    out.initialize_timeout_ms =
-        static_cast<std::uint64_t>(def.stdio.initialize_timeout.count());
-    out.request_timeout_ms =
-        static_cast<std::uint64_t>(def.stdio.request_timeout.count());
+    return pike::Fail(pike::ErrorCode::kInvalidArgument, std::move(msg));
+  }
+  out = *parsed;
+  return pike::Ok();
+}
+
+void WriteEnumSchema(pike::json::Writer& writer,
+                     const pike::json::FieldOptions& opts,
+                     std::span<const std::string_view> allowed) {
+  pike::json::FieldOptions effective = opts;
+  effective.allowed_values = allowed;
+  pike::json::detail::WriteStringSchema(writer, effective);
+}
+
+// Private declarative Wire Structs driving Decode, Encode, and WriteSchema from
+// a single field table without leaking mirror DTOs into public headers.
+struct ExecutionPolicyWire {
+  std::optional<std::string> preset{};
+  std::optional<pike::tools::PolicyDisposition> read_workspace{};
+  std::optional<pike::tools::PolicyDisposition> read_outside_workspace{};
+  std::optional<pike::tools::PolicyDisposition> edit_workspace{};
+  std::optional<pike::tools::PolicyDisposition> edit_outside_workspace{};
+  std::optional<pike::tools::PolicyDisposition> bash{};
+  std::optional<pike::tools::PolicyDisposition> mcp_read_only{};
+  std::optional<pike::tools::PolicyDisposition> mcp_mutating{};
+  std::optional<pike::tools::PolicyDisposition> other_dynamic{};
+  std::vector<std::string> extra_roots{};
+  std::map<std::string, pike::tools::McpServerPolicyRule> mcp_server_rules{};
+  std::map<std::string, pike::tools::ToolPolicyRule> tool_rules{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = ExecutionPolicyWire;
+    return std::tuple{
+        Field("preset", &T::preset, {.omit_empty = true}),
+        Field("read_workspace", &T::read_workspace),
+        Field("read_outside_workspace", &T::read_outside_workspace),
+        Field("edit_workspace", &T::edit_workspace),
+        Field("edit_outside_workspace", &T::edit_outside_workspace),
+        Field("bash", &T::bash),
+        Field("mcp_read_only", &T::mcp_read_only),
+        Field("mcp_mutating", &T::mcp_mutating),
+        Field("other_dynamic", &T::other_dynamic),
+        Field("extra_roots", &T::extra_roots, {.omit_empty = true}),
+        Field("mcp_server_rules", &T::mcp_server_rules, {.omit_empty = true}),
+        Field("tool_rules", &T::tool_rules, {.omit_empty = true}),
+    };
+  }
+};
+
+struct PolicyDispositionSlot {
+  pike::tools::PolicyDisposition pike::tools::ExecutionPolicy::* domain;
+  std::optional<pike::tools::PolicyDisposition> ExecutionPolicyWire::* wire;
+};
+
+constexpr std::array<PolicyDispositionSlot, 8> kPolicyDispositionSlots = {{
+    {&pike::tools::ExecutionPolicy::read_workspace,
+     &ExecutionPolicyWire::read_workspace},
+    {&pike::tools::ExecutionPolicy::read_outside_workspace,
+     &ExecutionPolicyWire::read_outside_workspace},
+    {&pike::tools::ExecutionPolicy::edit_workspace,
+     &ExecutionPolicyWire::edit_workspace},
+    {&pike::tools::ExecutionPolicy::edit_outside_workspace,
+     &ExecutionPolicyWire::edit_outside_workspace},
+    {&pike::tools::ExecutionPolicy::bash, &ExecutionPolicyWire::bash},
+    {&pike::tools::ExecutionPolicy::mcp_read_only,
+     &ExecutionPolicyWire::mcp_read_only},
+    {&pike::tools::ExecutionPolicy::mcp_mutating,
+     &ExecutionPolicyWire::mcp_mutating},
+    {&pike::tools::ExecutionPolicy::other_dynamic,
+     &ExecutionPolicyWire::other_dynamic},
+}};
+
+struct McpServerWire {
+  std::string name{};
+  std::string transport{"http"};
+  std::string url{};
+  std::map<std::string, std::string> headers{};
+  std::vector<std::string> argv{};
+  std::map<std::string, std::string> env{};
+  std::string cwd{};
+  bool enabled{true};
+  std::string exposure{"deferred"};
+  std::map<std::string, std::string> tool_exposure{};
+  std::string description{};
+  std::optional<std::uint64_t> initialize_timeout_ms{};
+  std::optional<std::uint64_t> request_timeout_ms{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = McpServerWire;
+    return std::tuple{
+        Field("name", &T::name, {.required = true, .non_empty = true}),
+        Field("transport", &T::transport),
+        Field("url", &T::url, {.omit_empty = true}),
+        Field("headers", &T::headers, {.omit_empty = true}),
+        Field("argv", &T::argv, {.omit_empty = true}),
+        Field("env", &T::env, {.omit_empty = true}),
+        Field("cwd", &T::cwd, {.omit_empty = true}),
+        Field("enabled", &T::enabled),
+        Field("exposure", &T::exposure),
+        Field("tool_exposure", &T::tool_exposure, {.omit_empty = true}),
+        Field("description", &T::description, {.omit_empty = true}),
+        Field("initialize_timeout_ms", &T::initialize_timeout_ms),
+        Field("request_timeout_ms", &T::request_timeout_ms),
+    };
+  }
+};
+
+struct ShellEnvWire {
+  std::map<std::string, std::string> env_overrides{};
+  std::vector<std::string> path_prepend{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = ShellEnvWire;
+    return std::tuple{
+        Field("env_overrides", &T::env_overrides, {.omit_empty = true}),
+        Field("path_prepend", &T::path_prepend, {.omit_empty = true}),
+    };
+  }
+};
+
+template <typename PairVec>
+void SortKeyValuePairs(PairVec& pairs) {
+  std::stable_sort(
+      pairs.begin(), pairs.end(),
+      [](const auto& a, const auto& b) { return a.first < b.first; });
+}
+
+pike::tools::ShellEnv NormalizeShellEnv(pike::tools::ShellEnv env) {
+  SortKeyValuePairs(env.env_overrides);
+  return env;
+}
+
+pike::tools::McpServerDefinition NormalizeMcpServer(
+    pike::tools::McpServerDefinition srv) {
+  SortKeyValuePairs(srv.tool_exposure);
+  if (srv.transport == pike::tools::McpTransport::kStdio) {
+    SortKeyValuePairs(srv.stdio.env);
+    srv.http = {};
   } else {
-    out.transport = "http";
-    out.url = def.http.url;
-    for (const auto& [k, v] : def.http.headers) {
-      out.headers.emplace(k, v);
-    }
-    out.initialize_timeout_ms =
-        static_cast<std::uint64_t>(def.http.initialize_timeout.count());
-    out.request_timeout_ms =
-        static_cast<std::uint64_t>(def.http.request_timeout.count());
+    SortKeyValuePairs(srv.http.headers);
+    srv.stdio = {};
   }
-  return out;
+  srv.scope = pike::tools::McpConfigScope::kExplicit;
+  srv.source_path.clear();
+  srv.override_path.clear();
+  return srv;
+}
+
+std::vector<pike::tools::McpServerDefinition> NormalizeMcpServers(
+    std::vector<pike::tools::McpServerDefinition> servers) {
+  for (auto& srv : servers) {
+    srv = NormalizeMcpServer(std::move(srv));
+  }
+  return servers;
+}
+
+bool MatchesSessionOpenTarget(const SessionSpec& created,
+                              const SessionReuseTarget& active,
+                              std::string_view req_arg) {
+  if (!active.session_id.empty() && req_arg == active.session_id) return true;
+  if (created.session_mode == pike::session::SessionOpenSpec::Mode::kOpen &&
+      !created.session_arg.empty() && req_arg == created.session_arg) {
+    return true;
+  }
+  if (active.session_locator.empty()) return false;
+  if (req_arg == active.session_locator) return true;
+  return req_arg.ends_with(".jsonl") &&
+         pike::config::CanonicalizePath(req_arg) ==
+             pike::config::CanonicalizePath(active.session_locator);
+}
+
+std::string CanonicalizeIfNonEmpty(std::string_view path) {
+  return path.empty() ? std::string{} : pike::config::CanonicalizePath(path);
+}
+
+SessionSpec MaskForStructuralDriftCheck(SessionSpec spec) {
+  // Normalize order-insensitive nested maps/servers and paths.
+  spec.shell_env = NormalizeShellEnv(std::move(spec.shell_env));
+  spec.explicit_mcp_servers =
+      NormalizeMcpServers(std::move(spec.explicit_mcp_servers));
+  // Clear locator & path fields already validated explicitly.
+  spec.session_mode = pike::session::SessionOpenSpec::Mode::kNew;
+  spec.session_arg.clear();
+  spec.session_id.clear();
+  spec.session_dir.clear();
+  spec.cwd.clear();
+  spec.config_dir.clear();
+  // Clear explicitly hot-swappable runtime override fields.
+  spec.provider.clear();
+  spec.model.clear();
+  spec.thinking.reset();
+  spec.cache_retention.reset();
+  spec.prompt_cache_scope.reset();
+  spec.execution_policy.reset();
+  spec.session_name.clear();
+  spec.history_projection = HistoryProjection::kFull;
+  return spec;
 }
 
 }  // namespace spec_detail
@@ -172,447 +377,624 @@ pike::Result<HistoryProjection> ParseHistoryProjection(std::string_view raw) {
                         "' (expected full, active_window, or metadata_only)");
 }
 
-pike::Result<pike::tools::ExecutionPolicy> DecodeExecutionPolicySpec(
-    const ExecutionPolicySpec& spec) {
-  pike::tools::ExecutionPolicy policy =
-      pike::tools::ExecutionPolicy::FullAccess();
-  if (spec.preset.has_value() && !spec.preset->empty()) {
-    if (*spec.preset == "full_access") {
-      policy = pike::tools::ExecutionPolicy::FullAccess();
-    } else if (*spec.preset == "auto_accept_edits") {
-      policy = pike::tools::ExecutionPolicy::AutoAcceptEdits();
-    } else if (*spec.preset == "approval_required") {
-      policy = pike::tools::ExecutionPolicy::ApprovalRequired();
-    } else {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "invalid execution_policy preset '" + *spec.preset +
-                            "' (expected full_access, auto_accept_edits, or "
-                            "approval_required)");
-    }
+SessionSpec SessionSpec::ResolvePathsForWire() const {
+  SessionSpec out = *this;
+  if (!out.session_arg.empty() && out.session_arg.ends_with(".jsonl")) {
+    out.session_arg = pike::config::ResolvePath(out.session_arg);
   }
-  auto apply_disp = [](const std::optional<std::string>& raw,
-                       std::string_view name,
-                       pike::tools::PolicyDisposition& dst) -> pike::Status {
-    if (!raw.has_value()) return pike::Ok();
-    PIKE_ASSIGN_OR_RETURN(dst,
-                          spec_detail::ParseRequiredDisposition(name, *raw));
-    return pike::Ok();
-  };
-  PIKE_TRY(
-      apply_disp(spec.read_workspace, "read_workspace", policy.read_workspace));
-  PIKE_TRY(apply_disp(spec.read_outside_workspace, "read_outside_workspace",
-                      policy.read_outside_workspace));
-  PIKE_TRY(
-      apply_disp(spec.edit_workspace, "edit_workspace", policy.edit_workspace));
-  PIKE_TRY(apply_disp(spec.edit_outside_workspace, "edit_outside_workspace",
-                      policy.edit_outside_workspace));
-  PIKE_TRY(apply_disp(spec.bash, "bash", policy.bash));
-  PIKE_TRY(
-      apply_disp(spec.mcp_read_only, "mcp_read_only", policy.mcp_read_only));
-  PIKE_TRY(apply_disp(spec.mcp_mutating, "mcp_mutating", policy.mcp_mutating));
-  PIKE_TRY(
-      apply_disp(spec.other_dynamic, "other_dynamic", policy.other_dynamic));
-
-  policy.extra_roots = spec.extra_roots;
-  for (const auto& [server, rule_spec] : spec.mcp_server_rules) {
-    pike::tools::McpServerPolicyRule rule{};
-    if (rule_spec.read_only.has_value()) {
-      PIKE_ASSIGN_OR_RETURN(rule.read_only,
-                            spec_detail::ParseRequiredDisposition(
-                                "mcp_server_rules." + server + ".read_only",
-                                *rule_spec.read_only));
-    }
-    if (rule_spec.mutating.has_value()) {
-      PIKE_ASSIGN_OR_RETURN(
-          rule.mutating,
-          spec_detail::ParseRequiredDisposition(
-              "mcp_server_rules." + server + ".mutating", *rule_spec.mutating));
-    }
-    for (const auto& [tool, tr_spec] : rule_spec.tool_rules) {
-      pike::tools::ToolPolicyRule tr{};
-      if (tr_spec.disposition.has_value()) {
-        PIKE_ASSIGN_OR_RETURN(
-            tr.disposition,
-            spec_detail::ParseRequiredDisposition(
-                "mcp_server_rules." + server + ".tool_rules." + tool,
-                *tr_spec.disposition));
-      }
-      rule.tool_rules.emplace(tool, tr);
-    }
-    policy.mcp_server_rules.emplace(server, std::move(rule));
+  if (!out.session_dir.empty()) {
+    out.session_dir = pike::config::ResolvePath(out.session_dir);
   }
-  for (const auto& [tool, tr_spec] : spec.tool_rules) {
-    pike::tools::ToolPolicyRule tr{};
-    if (tr_spec.disposition.has_value()) {
-      PIKE_ASSIGN_OR_RETURN(tr.disposition,
-                            spec_detail::ParseRequiredDisposition(
-                                "tool_rules." + tool, *tr_spec.disposition));
-    }
-    policy.tool_rules.emplace(tool, tr);
-  }
-  return policy;
-}
-
-ExecutionPolicySpec EncodeExecutionPolicySpec(
-    const pike::tools::ExecutionPolicy& policy) {
-  ExecutionPolicySpec spec{};
-  if (!policy.preset.empty()) {
-    spec.preset = policy.preset;
-  }
-  spec.read_workspace =
-      std::string{pike::tools::PolicyDispositionName(policy.read_workspace)};
-  spec.read_outside_workspace = std::string{
-      pike::tools::PolicyDispositionName(policy.read_outside_workspace)};
-  spec.edit_workspace =
-      std::string{pike::tools::PolicyDispositionName(policy.edit_workspace)};
-  spec.edit_outside_workspace = std::string{
-      pike::tools::PolicyDispositionName(policy.edit_outside_workspace)};
-  spec.bash = std::string{pike::tools::PolicyDispositionName(policy.bash)};
-  spec.mcp_read_only =
-      std::string{pike::tools::PolicyDispositionName(policy.mcp_read_only)};
-  spec.mcp_mutating =
-      std::string{pike::tools::PolicyDispositionName(policy.mcp_mutating)};
-  spec.other_dynamic =
-      std::string{pike::tools::PolicyDispositionName(policy.other_dynamic)};
-  spec.extra_roots = policy.extra_roots;
-  for (const auto& [server, rule] : policy.mcp_server_rules) {
-    McpServerPolicyRuleSpec rule_spec{};
-    if (rule.read_only.has_value()) {
-      rule_spec.read_only =
-          std::string{pike::tools::PolicyDispositionName(*rule.read_only)};
-    }
-    if (rule.mutating.has_value()) {
-      rule_spec.mutating =
-          std::string{pike::tools::PolicyDispositionName(*rule.mutating)};
-    }
-    for (const auto& [tool, tr] : rule.tool_rules) {
-      ToolPolicyRuleSpec tr_spec{};
-      if (tr.disposition.has_value()) {
-        tr_spec.disposition =
-            std::string{pike::tools::PolicyDispositionName(*tr.disposition)};
-      }
-      rule_spec.tool_rules.emplace(tool, std::move(tr_spec));
-    }
-    spec.mcp_server_rules.emplace(server, std::move(rule_spec));
-  }
-  for (const auto& [tool, tr] : policy.tool_rules) {
-    ToolPolicyRuleSpec tr_spec{};
-    if (tr.disposition.has_value()) {
-      tr_spec.disposition =
-          std::string{pike::tools::PolicyDispositionName(*tr.disposition)};
-    }
-    spec.tool_rules.emplace(tool, std::move(tr_spec));
-  }
-  return spec;
-}
-
-pike::Result<pike::tools::SessionGrant> DecodeSessionGrantSpec(
-    const SessionGrantSpec& spec) {
-  PIKE_ASSIGN_OR_RETURN(const auto kind,
-                        spec_detail::ParseSessionGrantKind(spec.kind));
-  return pike::tools::SessionGrant{
-      .kind = kind,
-      .directory = spec.directory,
-      .mcp_server = spec.mcp_server,
-      .tool_name = spec.tool_name,
-      .label = spec.label,
-  };
-}
-
-SessionGrantSpec EncodeSessionGrantSpec(
-    const pike::tools::SessionGrant& grant) {
-  return SessionGrantSpec{
-      .kind = std::string{spec_detail::SessionGrantKindName(grant.kind)},
-      .directory = grant.directory,
-      .mcp_server = grant.mcp_server,
-      .tool_name = grant.tool_name,
-      .label = grant.label,
-  };
-}
-
-pike::Result<pike::tools::McpServerDefinition> DecodeMcpServerSpec(
-    const McpServerSpec& spec) {
-  if (spec.name.empty()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "MCP server spec requires non-empty 'name'");
-  }
-  PIKE_ASSIGN_OR_RETURN(const auto exposure,
-                        pike::tools::ParseToolExposure(spec.exposure));
-  pike::tools::McpServerDefinition def{};
-  def.enabled = spec.enabled;
-  def.exposure = exposure;
-  def.description = spec.description;
-  def.scope = pike::tools::McpConfigScope::kExplicit;
-  for (const auto& [tool, exp_str] : spec.tool_exposure) {
-    PIKE_ASSIGN_OR_RETURN(const auto te,
-                          pike::tools::ParseToolExposure(exp_str));
-    def.tool_exposure.emplace_back(tool, te);
-  }
-  if (spec.transport == "stdio") {
-    if (spec.argv.empty()) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "stdio MCP server '" + spec.name + "' requires non-empty 'argv'");
-    }
-    def.transport = pike::tools::McpTransport::kStdio;
-    def.stdio.name = spec.name;
-    def.stdio.argv = spec.argv;
-    for (const auto& [k, v] : spec.env) {
-      def.stdio.env.emplace_back(k, v);
-    }
-    def.stdio.cwd = spec.cwd;
-    if (spec.initialize_timeout_ms.has_value()) {
-      def.stdio.initialize_timeout = std::chrono::milliseconds{
-          static_cast<std::int64_t>(*spec.initialize_timeout_ms)};
-    }
-    if (spec.request_timeout_ms.has_value()) {
-      def.stdio.request_timeout = std::chrono::milliseconds{
-          static_cast<std::int64_t>(*spec.request_timeout_ms)};
-    }
-  } else if (spec.transport.empty() || spec.transport == "http") {
-    if (spec.url.empty()) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "http MCP server '" + spec.name + "' requires non-empty 'url'");
-    }
-    def.transport = pike::tools::McpTransport::kHttp;
-    def.http.name = spec.name;
-    def.http.url = spec.url;
-    for (const auto& [k, v] : spec.headers) {
-      def.http.headers.emplace_back(k, v);
-    }
-    if (spec.initialize_timeout_ms.has_value()) {
-      def.http.initialize_timeout = std::chrono::milliseconds{
-          static_cast<std::int64_t>(*spec.initialize_timeout_ms)};
-    }
-    if (spec.request_timeout_ms.has_value()) {
-      def.http.request_timeout = std::chrono::milliseconds{
-          static_cast<std::int64_t>(*spec.request_timeout_ms)};
-    }
-  } else {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "invalid MCP server transport '" + spec.transport +
-                          "' for '" + spec.name +
-                          "' (expected 'http' or 'stdio')");
-  }
-  return def;
-}
-
-SessionSpec SessionSpec::FromChannelOptions(
-    const SessionChannel::Options& options) {
-  SessionSpec spec{};
-  spec.session_mode =
-      std::string{spec_detail::SessionOpenModeName(options.session.mode)};
-  if (!options.session.session_arg.empty()) {
-    spec.session_arg =
-        options.session.session_arg.ends_with(".jsonl")
-            ? pike::config::ResolvePath(options.session.session_arg)
-            : options.session.session_arg;
-  }
-  spec.session_id = options.session.session_id;
-  if (!options.session.session_dir.empty()) {
-    spec.session_dir = pike::config::ResolvePath(options.session.session_dir);
-  }
-  spec.session_name = options.session.name;
-  if (!options.session.cwd.empty()) {
-    spec.cwd = pike::config::ResolvePath(options.session.cwd);
-  } else if (!options.resources.cwd.empty()) {
-    spec.cwd = pike::config::ResolvePath(options.resources.cwd);
+  if (!out.cwd.empty()) {
+    out.cwd = pike::config::ResolvePath(out.cwd);
   } else {
     std::error_code ec;
     const auto cur = std::filesystem::current_path(ec);
     if (!ec && !cur.empty()) {
-      spec.cwd = pike::config::ResolvePath(cur.string());
+      out.cwd = pike::config::ResolvePath(cur.string());
     }
   }
-  spec.config_dir = options.resources.config_dir;
-
-  spec.provider = options.provider_override;
-  spec.api_key = options.api_key_override;
-  spec.model = options.model_pattern;
-  spec.models = options.model_scope_patterns;
-  if (options.thinking_level.has_value()) {
-    spec.thinking =
-        std::string{pike::ai::ThinkingLevelName(*options.thinking_level)};
-  }
-  if (options.cache_retention.has_value()) {
-    spec.cache_retention =
-        std::string{pike::ai::CacheRetentionName(*options.cache_retention)};
-  }
-  if (options.prompt_cache_scope.has_value()) {
-    spec.prompt_cache_scope = std::string{
-        pike::ai::PromptCacheScopeName(*options.prompt_cache_scope)};
-  }
-  if (options.codemode.has_value()) {
-    spec.codemode =
-        std::string{pike::tools::CodemodePolicyName(*options.codemode)};
-  } else if (options.tools.codemode_mode.has_value()) {
-    spec.codemode = std::string{
-        pike::tools::CodemodeModeName(*options.tools.codemode_mode)};
-  }
-
-  spec.tools = options.tools.tools;
-  spec.exclude_tools = options.tools.exclude_tools;
-  spec.no_builtin_tools = options.tools.no_builtin_tools;
-  spec.no_tools = options.tools.no_tools;
-  spec.no_mcp = options.tools.no_mcp;
-  spec.offline = options.offline;
-
-  spec.execution_policy = EncodeExecutionPolicySpec(options.execution_policy);
-  spec.allow_interactions = options.allow_interactions;
-
-  spec.project_trust_override = options.resources.project_trust_override;
-  spec.no_context_files = options.resources.no_context_files;
-  spec.system_prompt = options.resources.system_prompt;
-  spec.append_system_prompt = options.resources.append_system_prompt;
-  spec.no_skills = options.resources.no_skills;
-  spec.additional_skill_paths = options.resources.additional_skill_paths;
-  spec.disabled_skills = options.resources.disabled_skills;
-  spec.no_prompt_templates = options.resources.no_prompt_templates;
-  spec.additional_prompt_template_paths =
-      options.resources.additional_prompt_template_paths;
-  spec.no_themes = options.resources.no_themes;
-  spec.additional_theme_paths = options.resources.additional_theme_paths;
-
-  if (options.mcp_mode.has_value()) {
-    spec.mcp_mode =
-        std::string{spec_detail::SessionMcpModeName(*options.mcp_mode)};
-  }
-  spec.explicit_mcp_servers.reserve(options.explicit_mcp_servers.size());
-  for (const auto& srv : options.explicit_mcp_servers) {
-    spec.explicit_mcp_servers.push_back(spec_detail::EncodeMcpServerSpec(srv));
-  }
-  spec.host_instructions = options.host_instructions;
-  spec.host_system_suffix = options.host_system_suffix;
-  for (const auto& [k, v] : options.shell_env.env_overrides) {
-    spec.shell_env.env_overrides.emplace(k, v);
-  }
-  spec.shell_env.path_prepend = options.shell_env.path_prepend;
-  return spec;
+  return out;
 }
 
-pike::Result<SessionChannel::Options> SessionSpec::ToChannelOptions(
-    const SessionChannel::Options& base) const {
-  PIKE_TRY(ParseHistoryProjection(history_projection));
-  SessionChannel::Options opts = base;
-
-  PIKE_ASSIGN_OR_RETURN(opts.session.mode,
-                        spec_detail::ParseSessionOpenMode(session_mode));
-  opts.session.session_arg = session_arg;
-  opts.session.session_id = session_id;
-  opts.session.session_dir = session_dir;
-  opts.session.name = session_name;
-  if (!cwd.empty()) {
-    opts.session.cwd = cwd;
-    opts.resources.cwd = cwd;
-  }
-  if (!config_dir.empty()) {
-    opts.resources.config_dir = config_dir;
-  }
-
-  if (!provider.empty()) {
-    opts.provider_override = provider;
-  }
-  if (!api_key.empty()) {
-    opts.api_key_override = api_key;
-  }
-  if (!model.empty()) {
-    opts.model_pattern = model;
-  }
-  if (!models.empty()) {
-    opts.model_scope_patterns = models;
-  }
-  if (thinking.has_value()) {
-    const auto parsed = pike::ai::ParseThinkingLevel(*thinking);
-    if (!parsed.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "invalid thinking level '" + *thinking + "'");
-    }
-    opts.thinking_level = parsed;
-  }
-  if (cache_retention.has_value()) {
-    const auto parsed = pike::ai::ParseCacheRetention(*cache_retention);
-    if (!parsed.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "invalid cache_retention '" + *cache_retention + "'");
-    }
-    opts.cache_retention = parsed;
-  }
-  if (prompt_cache_scope.has_value()) {
-    const auto parsed = pike::ai::ParsePromptCacheScope(*prompt_cache_scope);
-    if (!parsed.has_value()) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "invalid prompt_cache_scope '" + *prompt_cache_scope + "'");
-    }
-    opts.prompt_cache_scope = parsed;
-  }
-  if (codemode.has_value()) {
-    const auto parsed = pike::tools::ParseCodemodePolicy(*codemode);
-    if (!parsed.has_value()) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "invalid codemode '" + *codemode + "' (expected off, on, or only)");
-    }
-    opts.codemode = parsed;
-  }
-
-  opts.tools.tools = tools;
-  opts.tools.exclude_tools = exclude_tools;
-  opts.tools.codemode_mode.reset();
-  opts.tools.no_builtin_tools = no_builtin_tools;
-  opts.tools.no_tools = no_tools;
-  opts.tools.no_mcp = no_mcp;
-  opts.offline = offline;
-
-  if (execution_policy.has_value()) {
-    PIKE_ASSIGN_OR_RETURN(opts.execution_policy,
-                          DecodeExecutionPolicySpec(*execution_policy));
-  }
-  opts.allow_interactions = allow_interactions;
-
-  opts.resources.project_trust_override = project_trust_override;
-  opts.resources.no_context_files = no_context_files;
-  opts.resources.system_prompt = system_prompt;
-  opts.resources.append_system_prompt = append_system_prompt;
-  opts.resources.no_skills = no_skills;
-  opts.resources.additional_skill_paths = additional_skill_paths;
-  opts.resources.disabled_skills = disabled_skills;
-  opts.resources.no_prompt_templates = no_prompt_templates;
-  opts.resources.additional_prompt_template_paths =
-      additional_prompt_template_paths;
-  opts.resources.no_themes = no_themes;
-  opts.resources.additional_theme_paths = additional_theme_paths;
-
-  if (mcp_mode.has_value()) {
-    PIKE_ASSIGN_OR_RETURN(opts.mcp_mode,
-                          spec_detail::ParseSessionMcpMode(*mcp_mode));
-  }
-  opts.explicit_mcp_servers.clear();
-  opts.explicit_mcp_servers.reserve(explicit_mcp_servers.size());
-  for (const auto& srv : explicit_mcp_servers) {
-    PIKE_ASSIGN_OR_RETURN(auto decoded, DecodeMcpServerSpec(srv));
-    opts.explicit_mcp_servers.push_back(std::move(decoded));
-  }
-  opts.host_instructions = host_instructions;
-  opts.host_system_suffix = host_system_suffix;
-  opts.shell_env.env_overrides.clear();
-  for (const auto& [k, v] : shell_env.env_overrides) {
-    opts.shell_env.env_overrides.emplace_back(k, v);
-  }
-  opts.shell_env.path_prepend = shell_env.path_prepend;
-  return opts;
+pike::session::SessionOpenSpec SessionSpec::ToSessionOpenSpec() const {
+  return pike::session::SessionOpenSpec{
+      .mode = session_mode,
+      .session_arg = session_arg,
+      .session_id = session_id,
+      .name = session_name,
+      .cwd = cwd,
+      .session_dir = session_dir,
+  };
 }
 
-pike::Result<std::unique_ptr<SessionChannel>> OpenSessionChannelFromSpec(
-    const SessionSpec& spec, const SessionChannel::Options& base,
-    SessionChannel::OAuthPromptCallback on_oauth,
-    pike::tools::McpAuthRefreshCallback on_auth_refresh) {
-  PIKE_ASSIGN_OR_RETURN(auto opts, spec.ToChannelOptions(base));
-  if (on_auth_refresh) {
-    opts.on_mcp_auth_refresh = std::move(on_auth_refresh);
+pike::Status CheckSessionReuseCompatibility(const SessionSpec& created,
+                                            const SessionSpec& requested,
+                                            const SessionReuseTarget& active) {
+  const std::string key_prefix =
+      "keyed session '" + std::string{active.key} + "' ";
+
+  const std::string active_cwd = spec_detail::CanonicalizeIfNonEmpty(
+      !active.cwd.empty() ? active.cwd : std::string_view{created.cwd});
+  if (!requested.cwd.empty()) {
+    const std::string req_cwd = pike::config::CanonicalizePath(requested.cwd);
+    if (req_cwd != active_cwd) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        key_prefix + "cwd mismatch (session='" + active_cwd +
+                            "', request='" + req_cwd + "')");
+    }
   }
-  return SessionChannel::Open(std::move(opts), std::move(on_oauth));
+
+  const std::string created_cfg =
+      spec_detail::CanonicalizeIfNonEmpty(created.config_dir);
+  const std::string req_cfg =
+      spec_detail::CanonicalizeIfNonEmpty(requested.config_dir);
+  if (req_cfg != created_cfg) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "config_dir mismatch");
+  }
+
+  using Mode = pike::session::SessionOpenSpec::Mode;
+  if (requested.session_mode == Mode::kFork) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        key_prefix + "cannot be reused with explicit --fork target");
+  }
+  if (requested.session_mode == Mode::kOpen &&
+      !spec_detail::MatchesSessionOpenTarget(created, active,
+                                             requested.session_arg)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "--session target mismatch");
+  }
+  if (requested.session_mode == Mode::kSessionId &&
+      requested.session_id != active.session_id) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "--session-id mismatch");
+  }
+  if (requested.session_mode == Mode::kInMemory && active.persisted) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix +
+                          "is persisted and cannot be reused with "
+                          "--no-session");
+  }
+
+  if (!requested.session_dir.empty()) {
+    const std::string req_sdir =
+        pike::config::CanonicalizePath(requested.session_dir);
+    const std::string sess_sdir =
+        !created.session_dir.empty()
+            ? pike::config::CanonicalizePath(created.session_dir)
+            : spec_detail::CanonicalizeIfNonEmpty(active.session_dir);
+    if (req_sdir != sess_sdir) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        key_prefix + "--session-dir mismatch");
+    }
+  }
+
+  if (!requested.provider.empty() && requested.provider != created.provider &&
+      requested.model.empty()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "provider mismatch without model switch");
+  }
+  if (requested.api_key != created.api_key) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "api_key mismatch");
+  }
+  if (requested.models != created.models) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "model scope mismatch (--models)");
+  }
+  if (requested.tools != created.tools) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "tool configuration mismatch (--tools)");
+  }
+  if (requested.exclude_tools != created.exclude_tools) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        key_prefix + "tool configuration mismatch (--exclude-tools)");
+  }
+  if (requested.codemode != created.codemode) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "codemode policy mismatch");
+  }
+  if (requested.no_builtin_tools != created.no_builtin_tools) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        key_prefix + "tool configuration mismatch (--no-builtin-tools)");
+  }
+  if (requested.no_tools != created.no_tools) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "tool configuration mismatch (--no-tools)");
+  }
+  if (requested.no_mcp != created.no_mcp) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "MCP configuration mismatch (--no-mcp)");
+  }
+  if (requested.offline != created.offline) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "offline mode mismatch");
+  }
+  if (requested.allow_interactions != created.allow_interactions) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "allow_interactions mismatch");
+  }
+  if (requested.project_trust_override != created.project_trust_override) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        key_prefix + "Project Trust mismatch (--approve/--no-approve)");
+  }
+  if (requested.no_context_files != created.no_context_files) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix +
+                          "resource configuration mismatch "
+                          "(--no-context-files)");
+  }
+  if (requested.system_prompt != created.system_prompt ||
+      requested.append_system_prompt != created.append_system_prompt ||
+      requested.host_instructions != created.host_instructions ||
+      requested.host_system_suffix != created.host_system_suffix) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        key_prefix + "system prompt / host instructions mismatch");
+  }
+  if (requested.no_skills != created.no_skills ||
+      requested.additional_skill_paths != created.additional_skill_paths ||
+      requested.disabled_skills != created.disabled_skills) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        key_prefix + "resource configuration mismatch (--no-skills)");
+  }
+  if (requested.no_prompt_templates != created.no_prompt_templates ||
+      requested.additional_prompt_template_paths !=
+          created.additional_prompt_template_paths) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix +
+                          "resource configuration mismatch "
+                          "(--no-prompt-templates)");
+  }
+  if (requested.no_themes != created.no_themes ||
+      requested.additional_theme_paths != created.additional_theme_paths) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        key_prefix + "resource configuration mismatch (--no-themes)");
+  }
+  if (requested.mcp_mode != created.mcp_mode) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "mcp_mode mismatch");
+  }
+  if (spec_detail::NormalizeMcpServers(requested.explicit_mcp_servers) !=
+      spec_detail::NormalizeMcpServers(created.explicit_mcp_servers)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "explicit_mcp_servers mismatch");
+  }
+  if (spec_detail::NormalizeShellEnv(requested.shell_env) !=
+      spec_detail::NormalizeShellEnv(created.shell_env)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "shell_env mismatch");
+  }
+
+  // Structural catch-all: any newly added SessionSpec field not explicitly
+  // cleared as hot-swappable or locator-checked automatically fails fast here.
+  if (spec_detail::MaskForStructuralDriftCheck(requested) !=
+      spec_detail::MaskForStructuralDriftCheck(created)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "immutable SessionSpec mismatch");
+  }
+  return pike::Ok();
 }
 
 }  // namespace pike::frontend
+
+namespace pike::json {
+
+namespace sd = pike::frontend::spec_detail;
+
+pike::Status JsonValueCodec<pike::frontend::HistoryProjection>::Decode(
+    View val, pike::frontend::HistoryProjection& out) {
+  return sd::DecodeEnumResult(val, out, "history_projection",
+                              pike::frontend::ParseHistoryProjection);
+}
+
+void JsonValueCodec<pike::frontend::HistoryProjection>::Encode(
+    Writer& writer, const pike::frontend::HistoryProjection& val) {
+  writer.Elem(pike::frontend::HistoryProjectionName(val));
+}
+
+void JsonValueCodec<pike::frontend::HistoryProjection>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kHistoryProjectionValues);
+}
+
+pike::Status JsonValueCodec<pike::session::SessionOpenSpec::Mode>::Decode(
+    View val, pike::session::SessionOpenSpec::Mode& out) {
+  return sd::DecodeEnumResult(val, out, "session_mode",
+                              sd::ParseSessionOpenMode);
+}
+
+void JsonValueCodec<pike::session::SessionOpenSpec::Mode>::Encode(
+    Writer& writer, const pike::session::SessionOpenSpec::Mode& val) {
+  writer.Elem(sd::SessionOpenModeName(val));
+}
+
+void JsonValueCodec<pike::session::SessionOpenSpec::Mode>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kSessionOpenModeValues);
+}
+
+pike::Status JsonValueCodec<pike::ai::ThinkingLevel>::Decode(
+    View val, pike::ai::ThinkingLevel& out) {
+  return sd::DecodeEnumOpt(val, out, "thinking", "invalid thinking level",
+                           pike::ai::ParseThinkingLevel);
+}
+
+void JsonValueCodec<pike::ai::ThinkingLevel>::Encode(
+    Writer& writer, const pike::ai::ThinkingLevel& val) {
+  writer.Elem(pike::ai::ThinkingLevelName(val));
+}
+
+void JsonValueCodec<pike::ai::ThinkingLevel>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kThinkingLevelValues);
+}
+
+pike::Status JsonValueCodec<pike::ai::CacheRetention>::Decode(
+    View val, pike::ai::CacheRetention& out) {
+  return sd::DecodeEnumOpt(val, out, "cache_retention",
+                           "invalid cache_retention",
+                           pike::ai::ParseCacheRetention);
+}
+
+void JsonValueCodec<pike::ai::CacheRetention>::Encode(
+    Writer& writer, const pike::ai::CacheRetention& val) {
+  writer.Elem(pike::ai::CacheRetentionName(val));
+}
+
+void JsonValueCodec<pike::ai::CacheRetention>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kCacheRetentionValues);
+}
+
+pike::Status JsonValueCodec<pike::ai::PromptCacheScope>::Decode(
+    View val, pike::ai::PromptCacheScope& out) {
+  return sd::DecodeEnumOpt(val, out, "prompt_cache_scope",
+                           "invalid prompt_cache_scope",
+                           pike::ai::ParsePromptCacheScope);
+}
+
+void JsonValueCodec<pike::ai::PromptCacheScope>::Encode(
+    Writer& writer, const pike::ai::PromptCacheScope& val) {
+  writer.Elem(pike::ai::PromptCacheScopeName(val));
+}
+
+void JsonValueCodec<pike::ai::PromptCacheScope>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kPromptCacheScopeValues);
+}
+
+pike::Status JsonValueCodec<pike::tools::CodemodePolicy>::Decode(
+    View val, pike::tools::CodemodePolicy& out) {
+  return sd::DecodeEnumOpt(val, out, "codemode", "invalid codemode",
+                           pike::tools::ParseCodemodePolicy,
+                           "off, on, or only");
+}
+
+void JsonValueCodec<pike::tools::CodemodePolicy>::Encode(
+    Writer& writer, const pike::tools::CodemodePolicy& val) {
+  writer.Elem(pike::tools::CodemodePolicyName(val));
+}
+
+void JsonValueCodec<pike::tools::CodemodePolicy>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kCodemodePolicyValues);
+}
+
+pike::Status JsonValueCodec<pike::session::SessionMcpMode>::Decode(
+    View val, pike::session::SessionMcpMode& out) {
+  return sd::DecodeEnumResult(val, out, "mcp_mode", sd::ParseSessionMcpMode);
+}
+
+void JsonValueCodec<pike::session::SessionMcpMode>::Encode(
+    Writer& writer, const pike::session::SessionMcpMode& val) {
+  writer.Elem(sd::SessionMcpModeName(val));
+}
+
+void JsonValueCodec<pike::session::SessionMcpMode>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kSessionMcpModeValues);
+}
+
+pike::Status JsonValueCodec<pike::tools::PolicyDisposition>::Decode(
+    View val, pike::tools::PolicyDisposition& out) {
+  return sd::DecodeEnumOpt(val, out, "execution policy disposition",
+                           "invalid execution policy disposition",
+                           pike::tools::ParsePolicyDisposition,
+                           "allow, ask, or deny");
+}
+
+void JsonValueCodec<pike::tools::PolicyDisposition>::Encode(
+    Writer& writer, const pike::tools::PolicyDisposition& val) {
+  writer.Elem(pike::tools::PolicyDispositionName(val));
+}
+
+void JsonValueCodec<pike::tools::PolicyDisposition>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kPolicyDispositionValues);
+}
+
+pike::Status JsonValueCodec<pike::tools::ToolPolicyRule>::Decode(
+    View val, pike::tools::ToolPolicyRule& out) {
+  if (val.IsString()) {
+    pike::tools::PolicyDisposition disp{};
+    PIKE_TRY(JsonValueCodec<pike::tools::PolicyDisposition>::Decode(val, disp));
+    out.disposition = disp;
+    return pike::Ok();
+  }
+  if (!val.IsObject()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "expected disposition string or tool policy rule object");
+  }
+  pike::tools::ToolPolicyRule parsed{};
+  for (auto cur = val.ObjectIter(); cur.Next();) {
+    const std::string_view key = cur.Key();
+    const View child = cur.Value();
+    if (key == "disposition") {
+      if (!child.IsNull()) {
+        pike::tools::PolicyDisposition disp{};
+        PIKE_TRY(JsonValueCodec<pike::tools::PolicyDisposition>::Decode(child,
+                                                                        disp));
+        parsed.disposition = disp;
+      }
+    } else {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "unknown field '" + std::string{key} + "' in tool policy rule");
+    }
+  }
+  out = std::move(parsed);
+  return pike::Ok();
+}
+
+void JsonValueCodec<pike::tools::ToolPolicyRule>::Encode(
+    Writer& writer, const pike::tools::ToolPolicyRule& val) {
+  if (val.disposition.has_value()) {
+    writer.Elem(pike::tools::PolicyDispositionName(*val.disposition));
+  } else {
+    writer.BeginObject();
+    writer.EndObject();
+  }
+}
+
+void JsonValueCodec<pike::tools::ToolPolicyRule>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  if (!opts.description.empty()) {
+    writer.Field("description", opts.description);
+  }
+  writer.BeginArray("oneOf");
+  writer.BeginObject();
+  sd::WriteEnumSchema(writer, FieldOptions{}, sd::kPolicyDispositionValues);
+  writer.EndObject();
+  writer.BeginObject();
+  writer.Field("type", "object");
+  writer.BeginObject("properties");
+  writer.BeginObject("disposition");
+  sd::WriteEnumSchema(writer, FieldOptions{}, sd::kPolicyDispositionValues);
+  writer.EndObject();
+  writer.EndObject();
+  writer.Field("additionalProperties", false);
+  writer.EndObject();
+  writer.EndArray();
+}
+
+pike::Status JsonValueCodec<pike::tools::ExecutionPolicy>::Decode(
+    View val, pike::tools::ExecutionPolicy& out) {
+  sd::ExecutionPolicyWire wire{};
+  PIKE_TRY(FromJson(val, wire));
+
+  pike::tools::ExecutionPolicy policy =
+      pike::tools::ExecutionPolicy::FullAccess();
+  if (wire.preset.has_value() && !wire.preset->empty()) {
+    if (*wire.preset == "full_access") {
+      policy = pike::tools::ExecutionPolicy::FullAccess();
+    } else if (*wire.preset == "auto_accept_edits") {
+      policy = pike::tools::ExecutionPolicy::AutoAcceptEdits();
+    } else if (*wire.preset == "approval_required") {
+      policy = pike::tools::ExecutionPolicy::ApprovalRequired();
+    } else {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "invalid execution_policy preset '" + *wire.preset +
+                            "' (expected full_access, auto_accept_edits, or "
+                            "approval_required)");
+    }
+  }
+  for (const auto& slot : sd::kPolicyDispositionSlots) {
+    if (const auto& disp = wire.*(slot.wire); disp.has_value()) {
+      policy.*(slot.domain) = *disp;
+    }
+  }
+  policy.extra_roots = std::move(wire.extra_roots);
+  policy.mcp_server_rules = std::move(wire.mcp_server_rules);
+  policy.tool_rules = std::move(wire.tool_rules);
+  out = std::move(policy);
+  return pike::Ok();
+}
+
+void JsonValueCodec<pike::tools::ExecutionPolicy>::Encode(
+    Writer& writer, const pike::tools::ExecutionPolicy& val) {
+  sd::ExecutionPolicyWire wire{};
+  if (!val.preset.empty()) {
+    wire.preset = val.preset;
+  }
+  for (const auto& slot : sd::kPolicyDispositionSlots) {
+    wire.*(slot.wire) = val.*(slot.domain);
+  }
+  wire.extra_roots = val.extra_roots;
+  wire.mcp_server_rules = val.mcp_server_rules;
+  wire.tool_rules = val.tool_rules;
+  ToJson(writer, wire);
+}
+
+void JsonValueCodec<pike::tools::ExecutionPolicy>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  detail::WriteStructSchemaBody<sd::ExecutionPolicyWire>(
+      writer, SchemaOptions{}, false, opts);
+}
+
+pike::Status JsonValueCodec<pike::tools::SessionGrantKind>::Decode(
+    View val, pike::tools::SessionGrantKind& out) {
+  return sd::DecodeEnumResult(val, out, "session grant kind",
+                              sd::ParseSessionGrantKind);
+}
+
+void JsonValueCodec<pike::tools::SessionGrantKind>::Encode(
+    Writer& writer, const pike::tools::SessionGrantKind& val) {
+  writer.Elem(sd::SessionGrantKindName(val));
+}
+
+void JsonValueCodec<pike::tools::SessionGrantKind>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  sd::WriteEnumSchema(writer, opts, sd::kSessionGrantKindValues);
+}
+
+pike::Status JsonValueCodec<pike::tools::McpServerDefinition>::Decode(
+    View val, pike::tools::McpServerDefinition& out) {
+  sd::McpServerWire wire{};
+  PIKE_TRY(FromJson(val, wire));
+
+  PIKE_ASSIGN_OR_RETURN(const auto exposure,
+                        pike::tools::ParseToolExposure(wire.exposure));
+  pike::tools::McpServerDefinition def{};
+  def.enabled = wire.enabled;
+  def.exposure = exposure;
+  def.description = std::move(wire.description);
+  def.scope = pike::tools::McpConfigScope::kExplicit;
+  for (const auto& [tool, exp_str] : wire.tool_exposure) {
+    PIKE_ASSIGN_OR_RETURN(const auto te,
+                          pike::tools::ParseToolExposure(exp_str));
+    def.tool_exposure.emplace_back(tool, te);
+  }
+
+  if (wire.transport == "stdio") {
+    if (wire.argv.empty()) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "stdio MCP server '" + wire.name + "' requires non-empty 'argv'");
+    }
+    def.transport = pike::tools::McpTransport::kStdio;
+    def.stdio.name = std::move(wire.name);
+    def.stdio.argv = std::move(wire.argv);
+    for (auto& [k, v] : wire.env) {
+      def.stdio.env.emplace_back(k, std::move(v));
+    }
+    def.stdio.cwd = std::move(wire.cwd);
+    if (wire.initialize_timeout_ms.has_value()) {
+      def.stdio.initialize_timeout = std::chrono::milliseconds{
+          static_cast<std::int64_t>(*wire.initialize_timeout_ms)};
+    }
+    if (wire.request_timeout_ms.has_value()) {
+      def.stdio.request_timeout = std::chrono::milliseconds{
+          static_cast<std::int64_t>(*wire.request_timeout_ms)};
+    }
+  } else if (wire.transport.empty() || wire.transport == "http") {
+    if (wire.url.empty()) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "http MCP server '" + wire.name + "' requires non-empty 'url'");
+    }
+    def.transport = pike::tools::McpTransport::kHttp;
+    def.http.name = std::move(wire.name);
+    def.http.url = std::move(wire.url);
+    for (auto& [k, v] : wire.headers) {
+      def.http.headers.emplace_back(k, std::move(v));
+    }
+    if (wire.initialize_timeout_ms.has_value()) {
+      def.http.initialize_timeout = std::chrono::milliseconds{
+          static_cast<std::int64_t>(*wire.initialize_timeout_ms)};
+    }
+    if (wire.request_timeout_ms.has_value()) {
+      def.http.request_timeout = std::chrono::milliseconds{
+          static_cast<std::int64_t>(*wire.request_timeout_ms)};
+    }
+  } else {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "invalid MCP server transport '" + wire.transport +
+                          "' for '" + wire.name +
+                          "' (expected 'http' or 'stdio')");
+  }
+
+  out = std::move(def);
+  return pike::Ok();
+}
+
+void JsonValueCodec<pike::tools::McpServerDefinition>::Encode(
+    Writer& writer, const pike::tools::McpServerDefinition& val) {
+  sd::McpServerWire wire{};
+  wire.name = val.Name();
+  wire.enabled = val.enabled;
+  wire.exposure = std::string{pike::tools::ToolExposureToString(val.exposure)};
+  for (const auto& [tool, exp] : val.tool_exposure) {
+    wire.tool_exposure.emplace(
+        tool, std::string{pike::tools::ToolExposureToString(exp)});
+  }
+  wire.description = val.description;
+  if (val.transport == pike::tools::McpTransport::kStdio) {
+    wire.transport = "stdio";
+    wire.argv = val.stdio.argv;
+    for (const auto& [k, v] : val.stdio.env) {
+      wire.env.emplace(k, v);
+    }
+    wire.cwd = val.stdio.cwd;
+    wire.initialize_timeout_ms =
+        static_cast<std::uint64_t>(val.stdio.initialize_timeout.count());
+    wire.request_timeout_ms =
+        static_cast<std::uint64_t>(val.stdio.request_timeout.count());
+  } else {
+    wire.transport = "http";
+    wire.url = val.http.url;
+    for (const auto& [k, v] : val.http.headers) {
+      wire.headers.emplace(k, v);
+    }
+    wire.initialize_timeout_ms =
+        static_cast<std::uint64_t>(val.http.initialize_timeout.count());
+    wire.request_timeout_ms =
+        static_cast<std::uint64_t>(val.http.request_timeout.count());
+  }
+  ToJson(writer, wire);
+}
+
+void JsonValueCodec<pike::tools::McpServerDefinition>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  detail::WriteStructSchemaBody<sd::McpServerWire>(writer, SchemaOptions{},
+                                                   false, opts);
+}
+
+pike::Status JsonValueCodec<pike::tools::ShellEnv>::Decode(
+    View val, pike::tools::ShellEnv& out) {
+  sd::ShellEnvWire wire{};
+  PIKE_TRY(FromJson(val, wire));
+  pike::tools::ShellEnv parsed{};
+  parsed.env_overrides.reserve(wire.env_overrides.size());
+  for (auto& [k, v] : wire.env_overrides) {
+    parsed.env_overrides.emplace_back(k, std::move(v));
+  }
+  parsed.path_prepend = std::move(wire.path_prepend);
+  out = std::move(parsed);
+  return pike::Ok();
+}
+
+void JsonValueCodec<pike::tools::ShellEnv>::Encode(
+    Writer& writer, const pike::tools::ShellEnv& val) {
+  sd::ShellEnvWire wire{};
+  for (const auto& [k, v] : val.env_overrides) {
+    wire.env_overrides.emplace(k, v);
+  }
+  wire.path_prepend = val.path_prepend;
+  ToJson(writer, wire);
+}
+
+void JsonValueCodec<pike::tools::ShellEnv>::WriteSchema(
+    Writer& writer, const FieldOptions& opts) {
+  detail::WriteStructSchemaBody<sd::ShellEnvWire>(writer, SchemaOptions{},
+                                                  false, opts);
+}
+
+}  // namespace pike::json

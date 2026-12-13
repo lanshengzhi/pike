@@ -40,6 +40,8 @@ struct McpOAuthConfig {
   // How long the loopback listener waits for the browser redirect.
   std::chrono::milliseconds authorize_timeout{300000};
   std::chrono::milliseconds token_timeout{30000};
+
+  bool operator==(const McpOAuthConfig&) const = default;
 };
 
 // Configuration for one MCP server launched over stdio. The name scopes its
@@ -55,6 +57,8 @@ struct McpServerConfig {
   std::size_t max_frame_bytes{kDefaultMaxMcpFrameBytes};
   // Rolling cap on captured stderr diagnostics (oldest lines are dropped).
   std::size_t max_stderr_bytes{64u << 10};
+
+  bool operator==(const McpServerConfig&) const = default;
 };
 
 // One MCP server reached over the Streamable-HTTP transport. `name` scopes
@@ -71,6 +75,8 @@ struct McpHttpServerConfig {
   std::optional<McpOAuthConfig> oauth{};
   // empty uses the McpOAuthSession default store path.
   std::string credential_store_path{};
+
+  bool operator==(const McpHttpServerConfig&) const = default;
 };
 
 // Parses a ToolExposure string ("deferred", "direct", "hidden").
@@ -98,6 +104,8 @@ struct McpServerDefinition {
   [[nodiscard]] const std::string& Name() const noexcept {
     return transport == McpTransport::kStdio ? stdio.name : http.name;
   }
+
+  bool operator==(const McpServerDefinition&) const = default;
 };
 
 // MCP servers configured for this runtime, in registration order.

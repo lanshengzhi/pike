@@ -21,7 +21,15 @@ using namespace std::chrono_literals;
 using namespace pike;
 using namespace pike::test;
 using pike::frontend::SessionChannel;
+using pike::frontend::SessionSpec;
 using pike::session::SessionOpenSpec;
+
+SessionSpec InMemSpec(std::string session_id = {}) {
+  return SessionSpec{
+      .session_mode = SessionOpenSpec::Mode::kInMemory,
+      .session_id = std::move(session_id),
+  };
+}
 
 std::size_t TotalMcpTools(const session::ReadModelBase& snap) noexcept {
   std::size_t n = 0;
@@ -111,13 +119,14 @@ TEST_CASE(
     for (const char* bad : {"-1", "abc"}) {
       CAPTURE(bad);
       ScopedEnv r{"PIKE_RECOVERY_MAX_RETRIES", std::string{bad}};
-      CheckErr(SessionChannel::Open({.session = SessionOpenSpec::InMemory()}),
+      CheckErr(SessionChannel::Open({.spec = InMemSpec()}),
                ErrorCode::kInvalidArgument);
     }
 
     ScopedEnv r{"PIKE_RECOVERY_MAX_RETRIES", std::string{"7"}};
-    auto ch = OpenCh(
-        {.session = SessionOpenSpec::New("rt-test", dir.Path() + "/sessions")});
+    auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kNew,
+                               .session_dir = dir.Path() + "/sessions",
+                               .session_name = "rt-test"}});
     const SessionChannel& cch = *ch;
     CHECK(ch->Models().Inference().IsMock());
     CHECK(cch.Models().Inference().IsMock());
@@ -145,8 +154,9 @@ TEST_CASE(
     CHECK(patches == before);
 
     {
-      auto bch = OpenCh(
-          {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+      auto bch =
+          OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .no_mcp = true}});
       CHECK(ContainsName(bch->ActiveToolNames(), "bash"));
       CHECK_FALSE(ContainsName(bch->ActiveToolNames(), "bash_stop"));
     }
@@ -162,9 +172,8 @@ TEST_CASE(
     MockProviderEnvironment env{
         dir.Path(), dir.Path() + "/agent", {.models = cat}};
 
-    auto ch =
-        OpenCh({.session = SessionOpenSpec::InMemory(),
-                .model_scope_patterns = {"anthropic/*:high", "openai/*"}});
+    auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                               .models = {"anthropic/*:high", "openai/*"}}});
     CHECK(ch->Models().Catalog().AvailableModels().size() == 2);
     CHECK(ch->Snapshot().model == "claude-sonnet-4-5");
     CHECK(ch->Snapshot().thinking_level == "high");
@@ -195,8 +204,9 @@ TEST_CASE(
     CHECK(ch->Models().Catalog().AvailableModels().size() == 2U);
 
     ScopedEnv no_models{"PIKE_MOCK_MODELS", std::nullopt};
-    auto mch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                       .thinking_level = ai::ThinkingLevel::kHigh});
+    auto mch =
+        OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                         .thinking = ai::ThinkingLevel::kHigh}});
     CHECK_FALSE(mch->CycleModel(false)->has_value());
     CHECK(mch->Snapshot().thinking_level == "high");
   }
@@ -223,10 +233,8 @@ TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
   MockProviderEnvironment env{ws, agent};
   ScopedEnv eh{"HOME", dir.Path() + "/home"},
       es{"PIKE_SESSION_DIR", dir.Path() + "/sessions"};
-  config::ResourceLoaderOptions ropts;
-  ropts.project_trust_override = false;
-
-  auto ch = OpenCh({.session = SessionOpenSpec::New(), .resources = ropts});
+  auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kNew,
+                             .project_trust_override = false}});
   const auto base = ch->Snapshot();
   CHECK_FALSE(base.resources.project_trusted);
   CHECK(base.resources.has_trust_requiring_resources);
@@ -246,9 +254,10 @@ TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
             ch->Snapshot(), [](const auto& p) { return p.text == "t2"; }) !=
         nullptr);
 
-  auto fresh = OpenCh({.session = SessionOpenSpec::InMemory(),
-                       .resources = ropts,
-                       .tools = {.no_mcp = true}});
+  auto fresh =
+      OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                       .no_mcp = true,
+                       .project_trust_override = false}});
   CHECK(fresh->Snapshot().thinking_level == "off");
   REQUIRE(fresh
               ->Submit(session::SetProjectTrust{
@@ -307,11 +316,10 @@ TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
               .Set(trusted, config::TrustDecision::kTrusted)
               .has_value());
   SessionChannel::Options co;
-  co.session = SessionOpenSpec::InMemory();
-  co.session.cwd = untrusted;
-  co.resources.cwd = trusted;
-  co.resources.config_dir = agent;
-  co.offline = true;
+  co.spec = InMemSpec();
+  co.spec.cwd = untrusted;
+  co.spec.config_dir = agent;
+  co.spec.offline = true;
   auto isolated = OpenCh(std::move(co));
   CHECK_FALSE(isolated->Snapshot().resources.project_trusted);
   CHECK(TotalMcpTools(isolated->Snapshot()) == 0);
@@ -327,12 +335,14 @@ TEST_CASE(
   SUBCASE("--no-mcp, --tools, and /mcp exposure/disable") {
     REQUIRE(TryWriteFile(mcp,
                          MakeFakeProjectMcpJson("demo", "normal", "deferred")));
-    auto ch0 = OpenCh({.session = SessionOpenSpec::InMemory(),
-                       .tools = {.tools = {"read,grep"}, .no_mcp = true}});
+    auto ch0 =
+        OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                         .tools = {"read,grep"},
+                         .no_mcp = true}});
     CHECK(TotalMcpTools(ch0->Snapshot()) == 0);
     CHECK(ch0->ActiveToolNames() == std::vector<std::string>{"read", "grep"});
 
-    auto ch = OpenCh({.session = SessionOpenSpec::InMemory()});
+    auto ch = OpenCh({.spec = InMemSpec()});
     CHECK(TotalMcpTools(ch->Snapshot()) == 2);
     CHECK(ContainsName(ch->ActiveToolNames(), "tool_search"));
     REQUIRE(ch->Submit(
@@ -354,8 +364,7 @@ TEST_CASE(
   SUBCASE("async MCP startup, early disable, /reload replace, early close") {
     const std::string gate = dir.Path() + "/mcp.gate";
     REQUIRE(TryWriteFile(mcp, MakeGatedMcpJson("demo", gate)));
-    auto ch = OpenCh(
-        {.session = SessionOpenSpec::InMemory(), .async_mcp_startup = true});
+    auto ch = OpenCh({.spec = InMemSpec(), .async_mcp_startup = true});
     REQUIRE(ch->Snapshot().mcp_servers.size() == 1);
     CHECK(ch->Snapshot().mcp_servers[0].name == "demo");
     CHECK(ch->Snapshot().mcp_servers[0].state ==
@@ -377,8 +386,7 @@ TEST_CASE(
     CHECK(TotalMcpTools(ch->Snapshot()) == 2);
 
     REQUIRE(TryWriteFile(mcp, MakeFakeProjectMcpJson("hang", "slow-init")));
-    auto ch2 = OpenCh(
-        {.session = SessionOpenSpec::InMemory(), .async_mcp_startup = true});
+    auto ch2 = OpenCh({.spec = InMemSpec(), .async_mcp_startup = true});
     REQUIRE(ch2->Snapshot().mcp_servers.size() == 1);
     CHECK(ch2->Snapshot().mcp_servers[0].state ==
           tools::McpServerState::kConnecting);
@@ -393,8 +401,7 @@ TEST_CASE(
     CHECK(TotalMcpTools(ch2->Snapshot()) == 2);
 
     REQUIRE(TryWriteFile(mcp, MakeFakeProjectMcpJson("hang", "slow-init")));
-    auto ch3 = OpenCh(
-        {.session = SessionOpenSpec::InMemory(), .async_mcp_startup = true});
+    auto ch3 = OpenCh({.spec = InMemSpec(), .async_mcp_startup = true});
     REQUIRE(ch3->Submit(session::CloseSession{}).has_value());
     ch3.reset();
   }
@@ -411,13 +418,15 @@ TEST_CASE("SessionChannel: catalog discovery, 0644 fail-closed, ETag, reload") {
       es{"PIKE_STATE_DIR", state}, emcp{"PIKE_MCP_CONFIG", std::nullopt};
 
   SUBCASE("zero providers, provenance, and 0644 fail-closed") {
-    auto tui = OpenCh(
-        {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+    auto tui =
+        OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                         .no_mcp = true}});
     CHECK(tui->Models().Catalog().AvailableModels().empty());
     CHECK(tui->Models().Catalog().ProviderStatuses().size() == 4);
-    CheckErr(SessionChannel::Open({.session = SessionOpenSpec::InMemory(),
-                                   .tools = {.no_mcp = true},
-                                   .prepare_exec_catalog = true}),
+    CheckErr(SessionChannel::Open(
+                 {.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .no_mcp = true},
+                  .prepare_exec_catalog = true}),
              ErrorCode::kAuthError);
 
     REQUIRE(TryWriteFile(agent + "/config.json", R"({"providers":{
@@ -429,10 +438,10 @@ TEST_CASE("SessionChannel: catalog discovery, 0644 fail-closed, ETag, reload") {
         config::ModelCatalogCachePath(state),
         R"({"version":1,"providers":{"local_vllm":{"endpoint_url":"http://127.0.0.1:8000/v1/models","fetched_at_unix_sec":4102444800,"models":[{"id":"qwen","context_window":65536}]}}})"));
 
-    auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                      .tools = {.no_mcp = true},
-                      .model_scope_patterns = {"anthropic/*"},
-                      .offline = true});
+    auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                               .models = {"anthropic/*"},
+                               .no_mcp = true,
+                               .offline = true}});
     const auto cat = ch->Models().Catalog();
     CHECK(cat.AvailableModels().size() == 2);
     CHECK(ch->Snapshot().model == "anthropic/custom-sonnet");
@@ -449,7 +458,8 @@ TEST_CASE("SessionChannel: catalog discovery, 0644 fail-closed, ETag, reload") {
 
     REQUIRE(::chmod(cred.path().c_str(), 0644) == 0);
     auto bad = SessionChannel::Open(
-        {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+        {.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                  .no_mcp = true}});
     CheckErr(bad, ErrorCode::kPermissionDenied);
     CheckHas(bad.error().message, "chmod 600");
     REQUIRE(::chmod(cred.path().c_str(), 0600) == 0);
@@ -486,11 +496,12 @@ TEST_CASE("SessionChannel: catalog discovery, 0644 fail-closed, ETag, reload") {
         srv.BaseUrl() + R"(/v1"}}})";
     REQUIRE(TryWriteFile(agent + "/config.json", gw_cfg));
     auto exec_opts = [](std::chrono::milliseconds to) {
-      return SessionChannel::Options{.session = SessionOpenSpec::InMemory(),
-                                     .tools = {.no_mcp = true},
-                                     .prepare_exec_catalog = true,
-                                     .exec_cold_probe_timeout = to,
-                                     .catalog_cache_ttl = 600s};
+      return SessionChannel::Options{
+          .spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                   .no_mcp = true},
+          .prepare_exec_catalog = true,
+          .exec_cold_probe_timeout = to,
+          .catalog_cache_ttl = 600s};
     };
 
     auto cold = OpenCh(exec_opts(1500ms));
@@ -586,7 +597,7 @@ TEST_CASE(
 
     // 1. Default: codemode inactive, no Codemode: hints on direct tools.
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory()});
+      auto ch = OpenCh({.spec = InMemSpec()});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "default"}).has_value());
       const auto reqs = ch->Models().Inference().RecordedRequests();
@@ -603,7 +614,7 @@ TEST_CASE(
         TryWriteFile(agent + "/config.json",
                      R"({"codemode":{"mode":"only","inline_budget":250}})"));
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory()});
+      auto ch = OpenCh({.spec = InMemSpec()});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "settings-only-inactive"})
               .has_value());
@@ -632,7 +643,7 @@ TEST_CASE(
         agent + "/config.json",
         R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":250}})"));
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory()});
+      auto ch = OpenCh({.spec = InMemSpec()});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "settings-only-active"})
               .has_value());
@@ -652,8 +663,9 @@ TEST_CASE(
 
     // 4. CLI --codemode-mode on overrides settings codemode.mode = "only".
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory(),
-                        .tools = {.codemode_mode = tools::CodemodeMode::kOn}});
+      auto ch =
+          OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .codemode = tools::CodemodePolicy::kOn}});
       REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "cli-overrides-on"})
                   .has_value());
       const auto reqs = ch->Models().Inference().RecordedRequests();
@@ -670,8 +682,8 @@ TEST_CASE(
     REQUIRE(TryWriteFile(agent + "/config.json", "{}"));
     {
       auto ch =
-          OpenCh({.session = SessionOpenSpec::InMemory(),
-                  .tools = {.codemode_mode = tools::CodemodeMode::kOnly}});
+          OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .codemode = tools::CodemodePolicy::kOnly}});
       REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "implicit-only"})
                   .has_value());
       const auto reqs = ch->Models().Inference().RecordedRequests();
@@ -698,8 +710,9 @@ TEST_CASE(
         agent + "/config.json",
         R"({"default_tools":["+codemode"],"codemode":{"mode":"on","inline_budget":3000}})"));
     {
-      auto ch = OpenCh(
-          {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+      auto ch =
+          OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .no_mcp = true}});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "turn 1"}).has_value());
       const auto* g1_ptr = find_genesis(ch->Snapshot());
@@ -731,8 +744,9 @@ TEST_CASE(
         agent + "/config.json",
         R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":1500}})"));
     {
-      auto ch = OpenCh(
-          {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+      auto ch =
+          OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .no_mcp = true}});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "turn 1"}).has_value());
       const auto* g1_ptr = find_genesis(ch->Snapshot());
@@ -773,12 +787,12 @@ TEST_CASE(
         "---\nname: blocked-skill\ndescription: Filtered skill\n---\nSkip.\n");
     MockProviderEnvironment env{ws, agent};
 
-    auto ch = OpenCh(
-        {.session = SessionOpenSpec::InMemory(),
-         .resources = {.disabled_skills = {"blocked-skill"}},
-         .tools = {.no_mcp = true},
-         .host_instructions = "CHANNEL_HOST_INSTRUCTIONS",
-         .host_system_suffix = "<runtime_info>channel=ok</runtime_info>"});
+    auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                               .no_mcp = true,
+                               .disabled_skills = {"blocked-skill"},
+                               .host_instructions = "CHANNEL_HOST_INSTRUCTIONS",
+                               .host_system_suffix =
+                                   "<runtime_info>channel=ok</runtime_info>"}});
     CHECK_FALSE(ch->Snapshot().has_committed_genesis);
     REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "hello"}).has_value());
     CHECK(ch->Snapshot().has_committed_genesis);
@@ -810,9 +824,11 @@ TEST_CASE(
     // 1a. Omitted SessionChannel::Options inherits config.json cache policy,
     //     while codemode=kOff explicitly disables codemode.
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-off"),
-                        .tools = {.no_mcp = true},
-                        .codemode = tools::CodemodePolicy::kOff});
+      auto ch =
+          OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .session_id = "sess-cm-off",
+                           .codemode = tools::CodemodePolicy::kOff,
+                           .no_mcp = true}});
       CHECK(ch->Snapshot().cache_retention == "long");
       CHECK(ch->Snapshot().prompt_cache_scope == "session");
       REQUIRE(
@@ -845,11 +861,13 @@ TEST_CASE(
     //    direct tools + Codemode hints, and explicit cache_retention/scope.
     REQUIRE(TryWriteFile(agent + "/config.json", "{}"));
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-on"),
-                        .tools = {.no_mcp = true},
-                        .cache_retention = ai::CacheRetention::kLong,
-                        .prompt_cache_scope = ai::PromptCacheScope::kPrefix,
-                        .codemode = tools::CodemodePolicy::kOn});
+      auto ch =
+          OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .session_id = "sess-cm-on",
+                           .cache_retention = ai::CacheRetention::kLong,
+                           .prompt_cache_scope = ai::PromptCacheScope::kPrefix,
+                           .codemode = tools::CodemodePolicy::kOn,
+                           .no_mcp = true}});
       CHECK(ch->Snapshot().cache_retention == "long");
       CHECK(ch->Snapshot().prompt_cache_scope == "prefix");
       REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "cm-on"}).has_value());
@@ -865,9 +883,11 @@ TEST_CASE(
 
     // 3. Explicit codemode=kOnly activates codemode in kOnly exposure.
     {
-      auto ch = OpenCh({.session = SessionOpenSpec::InMemory("sess-cm-only"),
-                        .tools = {.no_mcp = true},
-                        .codemode = tools::CodemodePolicy::kOnly});
+      auto ch =
+          OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                           .session_id = "sess-cm-only",
+                           .codemode = tools::CodemodePolicy::kOnly,
+                           .no_mcp = true}});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "cm-only"}).has_value());
       const auto reqs = ch->Models().Inference().RecordedRequests();
@@ -883,8 +903,8 @@ TEST_CASE(
 TEST_CASE("SessionChannel: turn_id, ResumeRun, prompt_dropped, and lookup") {
   TempDir dir;
   MockProviderEnvironment env{dir.Path(), dir.Path() + "/agent"};
-  auto ch = OpenCh(
-      {.session = SessionOpenSpec::InMemory(), .tools = {.no_mcp = true}});
+  auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                             .no_mcp = true}});
 
   // Pre-commit abort on PromptAdmitted reports prompt_dropped and misses
   // active-branch lookup.
@@ -962,9 +982,10 @@ TEST_CASE(
                          R"({"default_project_trust":"never"})"));
 
     auto ch = OpenCh({
-        .session = SessionOpenSpec::InMemory("sess-trust-sep"),
-        .tools = {.no_mcp = true},
-        .execution_policy = tools::ExecutionPolicy::FullAccess(),
+        .spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                 .session_id = "sess-trust-sep",
+                 .no_mcp = true,
+                 .execution_policy = tools::ExecutionPolicy::FullAccess()},
     });
     CHECK(ch->Snapshot().execution_policy ==
           tools::ExecutionPolicy::FullAccess());
@@ -983,17 +1004,17 @@ TEST_CASE(
     const std::array<std::string_view, 3> print_argv{"pike", "-p", "hello"};
     auto print_plan = cli::ParsePikeCli(print_argv);
     REQUIRE(print_plan.has_value());
-    CHECK(print_plan->runtime.execution_policy ==
+    CHECK(print_plan->runtime.spec.execution_policy ==
           tools::ExecutionPolicy::FullAccess());
-    CHECK_FALSE(print_plan->runtime.allow_interactions);
+    CHECK_FALSE(print_plan->runtime.spec.allow_interactions);
 
     const std::array<std::string_view, 4> json_argv{"pike", "--mode", "json",
                                                     "hello"};
     auto json_plan = cli::ParsePikeCli(json_argv);
     REQUIRE(json_plan.has_value());
-    CHECK(json_plan->runtime.execution_policy ==
+    CHECK(json_plan->runtime.spec.execution_policy ==
           tools::ExecutionPolicy::FullAccess());
-    CHECK_FALSE(json_plan->runtime.allow_interactions);
+    CHECK_FALSE(json_plan->runtime.spec.allow_interactions);
 
     // Explicitly configuring an `ask` policy on RunPrintMode fails closed
     // without hanging even when the model requests a `write` tool call.
@@ -1060,25 +1081,223 @@ TEST_CASE(
     cli::PrintOptions popts{};
     popts.output_mode = cli::PrintOutputMode::kText;
     popts.prompts = {"try write"};
-    popts.runtime.session = SessionOpenSpec::InMemory("print-ask-fail-closed");
-    popts.runtime.session.cwd = ws;
-    popts.runtime.tools.no_mcp = true;
-    popts.runtime.execution_policy = tools::ExecutionPolicy::ApprovalRequired();
+    popts.runtime.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+    popts.runtime.spec.session_id = "print-ask-fail-closed";
+    popts.runtime.spec.cwd = ws;
+    popts.runtime.spec.no_mcp = true;
+    popts.runtime.spec.execution_policy =
+        tools::ExecutionPolicy::ApprovalRequired();
     // Even if a caller leaves allow_interactions = true, RunPrintMode forces
     // fail-closed non-interactive behavior.
-    popts.runtime.allow_interactions = true;
+    popts.runtime.spec.allow_interactions = true;
 
     CHECK(cli::RunPrintMode(popts) == 0);
     CHECK_FALSE(std::filesystem::exists(ws + "/blocked.txt", ec));
   }
 
   SUBCASE(
-      "DecodeExecutionPolicySpec rejects unknown preset with "
+      "ExecutionPolicy JSON codec rejects unknown preset with "
       "kInvalidArgument") {
-    frontend::ExecutionPolicySpec bad{};
-    bad.preset = "not_a_real_preset";
-    const auto res = frontend::DecodeExecutionPolicySpec(bad);
+    const auto res = json::FromJsonString<tools::ExecutionPolicy>(
+        R"({"preset":"not_a_real_preset"})");
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == ErrorCode::kInvalidArgument);
+  }
+}
+
+TEST_CASE("SessionSpec: JSON Wire Struct codecs and reuse drift seam") {
+  SUBCASE("strongly-typed SessionSpec JSON round-trip and codec validation") {
+    SessionSpec orig{};
+    orig.session_mode = SessionOpenSpec::Mode::kSessionId;
+    orig.session_id = "spec-roundtrip";
+    orig.session_name = "Round Trip";
+    orig.cwd = "/tmp/ws";
+    orig.config_dir = "/tmp/cfg";
+    orig.provider = "anthropic";
+    orig.api_key = "sk-mem";
+    orig.model = "anthropic/sonnet";
+    orig.models = {"anthropic/*", "openai/*"};
+    orig.thinking = ai::ThinkingLevel::kHigh;
+    orig.cache_retention = ai::CacheRetention::kLong;
+    orig.prompt_cache_scope = ai::PromptCacheScope::kSession;
+    orig.codemode = tools::CodemodePolicy::kOnly;
+    orig.tools = {"read", "bash"};
+    orig.exclude_tools = {"write"};
+    orig.no_builtin_tools = true;
+    orig.no_mcp = true;
+    orig.offline = true;
+    orig.allow_interactions = false;
+    orig.project_trust_override = true;
+    orig.system_prompt = "custom sys";
+    orig.append_system_prompt = {"a1", "a2"};
+    orig.disabled_skills = {"muted"};
+    orig.mcp_mode = session::SessionMcpMode::kExplicitOnly;
+    orig.host_instructions = "HOST_L1";
+    orig.host_system_suffix = "HOST_L2";
+    orig.history_projection = frontend::HistoryProjection::kMetadataOnly;
+    orig.shell_env = tools::ShellEnv{
+        .env_overrides = {{"A", "1"}, {"B", "2"}},
+        .path_prepend = {"/opt/bin"},
+    };
+    tools::ExecutionPolicy ep = tools::ExecutionPolicy::ApprovalRequired();
+    ep.bash = tools::PolicyDisposition::kDeny;
+    ep.extra_roots = {"/tmp/extra"};
+    ep.tool_rules.emplace(
+        "mcp__srv__ping",
+        tools::ToolPolicyRule{tools::PolicyDisposition::kAllow});
+    orig.execution_policy = ep;
+
+    tools::McpServerDefinition http_srv{};
+    http_srv.transport = tools::McpTransport::kHttp;
+    http_srv.http.name = "t3-code";
+    http_srv.http.url = "http://127.0.0.1:9000/mcp";
+    http_srv.http.headers = {{"Authorization", "Bearer tok"}};
+    http_srv.http.initialize_timeout = 5000ms;
+    http_srv.http.request_timeout = 15000ms;
+    http_srv.exposure = tools::ToolExposure::kDirect;
+    http_srv.tool_exposure = {{"delegate_task", tools::ToolExposure::kDirect}};
+    http_srv.description = "orchestrator";
+    http_srv.scope = tools::McpConfigScope::kExplicit;
+    orig.explicit_mcp_servers.push_back(http_srv);
+
+    const std::string encoded = json::ToJsonString(orig);
+    const auto decoded = json::FromJsonString<SessionSpec>(encoded);
+    REQUIRE(decoded.has_value());
+    CHECK(*decoded == orig);
+
+    // Declarative Wire Struct schema generation works across all nested codecs.
+    const std::string schema = json::BuildJsonSchema<SessionSpec>();
+    CheckContainsAll(schema, {"\"session_mode\"", "\"execution_policy\"",
+                              "\"explicit_mcp_servers\"", "\"shell_env\"",
+                              "\"history_projection\""});
+
+    // Preset inheritance + object form for ToolPolicyRule.
+    const auto ep_obj = json::FromJsonString<tools::ExecutionPolicy>(
+        R"({"preset":"approval_required","edit_workspace":"allow","tool_rules":{"read":{"disposition":"deny"}}})");
+    REQUIRE(ep_obj.has_value());
+    CHECK(ep_obj->preset == "approval_required");
+    CHECK(ep_obj->edit_workspace == tools::PolicyDisposition::kAllow);
+    CHECK(ep_obj->bash == tools::PolicyDisposition::kAsk);
+    REQUIRE(ep_obj->tool_rules.contains("read"));
+    CHECK(ep_obj->tool_rules.at("read").disposition ==
+          tools::PolicyDisposition::kDeny);
+
+    // Non-nullable container fields on ExecutionPolicy reject null fail-closed.
+    CheckErr(
+        json::FromJsonString<tools::ExecutionPolicy>(R"({"extra_roots":null})"),
+        ErrorCode::kInvalidArgument);
+    CheckErr(json::FromJsonString<tools::ExecutionPolicy>(
+                 R"({"mcp_server_rules":null})"),
+             ErrorCode::kInvalidArgument);
+    CheckErr(
+        json::FromJsonString<tools::ExecutionPolicy>(R"({"tool_rules":null})"),
+        ErrorCode::kInvalidArgument);
+
+    // Invalid enum / missing required MCP transport fields fail closed.
+    CheckErr(json::FromJsonString<SessionSpec>(R"({"session_mode":"bogus"})"),
+             ErrorCode::kInvalidArgument);
+    CheckErr(json::FromJsonString<SessionSpec>(R"({"codemode":"invalid"})"),
+             ErrorCode::kInvalidArgument);
+    CheckErr(json::FromJsonString<tools::McpServerDefinition>(
+                 R"({"name":"s","transport":"stdio"})"),
+             ErrorCode::kInvalidArgument);
+    CheckErr(json::FromJsonString<tools::McpServerDefinition>(
+                 R"({"name":"s","transport":"http"})"),
+             ErrorCode::kInvalidArgument);
+  }
+
+  SUBCASE(
+      "CheckSessionReuseCompatibility enforces immutable vs hot-swappable") {
+    TempDir dir;
+    const std::string ws = dir.Path() + "/ws";
+    const std::string alt_ws = dir.Path() + "/alt";
+    CreateDirectories(ws);
+    CreateDirectories(alt_ws);
+
+    tools::McpServerDefinition srv_a{};
+    srv_a.transport = tools::McpTransport::kHttp;
+    srv_a.http.name = "ephem";
+    srv_a.http.url = "http://127.0.0.1:8080/mcp";
+    srv_a.http.headers = {{"X-B", "2"}, {"X-A", "1"}};
+    srv_a.scope = tools::McpConfigScope::kExplicit;
+
+    SessionSpec created{};
+    created.session_mode = SessionOpenSpec::Mode::kNew;
+    created.cwd = ws;
+    created.provider = "mock";
+    created.model = "mock/m1";
+    created.offline = true;
+    created.allow_interactions = true;
+    created.mcp_mode = session::SessionMcpMode::kExplicitOnly;
+    created.explicit_mcp_servers = {srv_a};
+    created.shell_env = tools::ShellEnv{
+        .env_overrides = {{"K2", "v2"}, {"K1", "v1"}},
+        .path_prepend = {"/bin/a"},
+    };
+
+    const std::string locator = ws + "/sid-1.jsonl";
+    const frontend::SessionReuseTarget target{
+        .key = "k-reuse",
+        .session_id = "sid-1",
+        .session_locator = locator,
+        .cwd = ws,
+        .session_dir = ws,
+        .persisted = true,
+    };
+
+    // Hot-swappable fields + reordered env/headers pass cleanly.
+    SessionSpec hot = created;
+    hot.model = "mock/m2";
+    hot.provider = "anthropic";
+    hot.thinking = ai::ThinkingLevel::kHigh;
+    hot.cache_retention = ai::CacheRetention::kLong;
+    hot.prompt_cache_scope = ai::PromptCacheScope::kPrefix;
+    hot.execution_policy = tools::ExecutionPolicy::ApprovalRequired();
+    hot.session_name = "Renamed";
+    hot.history_projection = frontend::HistoryProjection::kMetadataOnly;
+    hot.shell_env.env_overrides = {{"K1", "v1"}, {"K2", "v2"}};
+    hot.explicit_mcp_servers[0].http.headers = {{"X-A", "1"}, {"X-B", "2"}};
+    CHECK(frontend::CheckSessionReuseCompatibility(created, hot, target)
+              .has_value());
+
+    // Immutable fields must fail fast with kInvalidArgument.
+    auto check_reject = [&](std::string_view label, auto mutate) {
+      CAPTURE(label);
+      SessionSpec req = created;
+      mutate(req);
+      CheckErr(frontend::CheckSessionReuseCompatibility(created, req, target),
+               ErrorCode::kInvalidArgument);
+    };
+
+    check_reject("cwd", [&](SessionSpec& s) { s.cwd = alt_ws; });
+    check_reject("config_dir", [&](SessionSpec& s) { s.config_dir = alt_ws; });
+    check_reject("fork", [&](SessionSpec& s) {
+      s.session_mode = SessionOpenSpec::Mode::kFork;
+    });
+    check_reject("in_memory on persisted", [&](SessionSpec& s) {
+      s.session_mode = SessionOpenSpec::Mode::kInMemory;
+    });
+    check_reject("provider without model", [&](SessionSpec& s) {
+      s.provider = "openai";
+      s.model.clear();
+    });
+    check_reject("api_key", [&](SessionSpec& s) { s.api_key = "sk-other"; });
+    check_reject("models", [&](SessionSpec& s) { s.models = {"openai/*"}; });
+    check_reject("offline", [&](SessionSpec& s) { s.offline = false; });
+    check_reject("allow_interactions",
+                 [&](SessionSpec& s) { s.allow_interactions = false; });
+    check_reject("shell_env env_overrides", [&](SessionSpec& s) {
+      s.shell_env.env_overrides = {{"K1", "changed"}, {"K2", "v2"}};
+    });
+    check_reject("shell_env path_prepend", [&](SessionSpec& s) {
+      s.shell_env.path_prepend = {"/bin/other"};
+    });
+    check_reject("explicit_mcp_servers", [&](SessionSpec& s) {
+      s.explicit_mcp_servers[0].http.url = "http://127.0.0.1:9999/mcp";
+    });
+    check_reject("disabled_skills",
+                 [&](SessionSpec& s) { s.disabled_skills = {"foo"}; });
+    check_reject("host_instructions",
+                 [&](SessionSpec& s) { s.host_instructions = "new"; });
   }
 }

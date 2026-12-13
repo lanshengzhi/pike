@@ -276,6 +276,10 @@ _Avoid_: Multi-channel event stream, push-only tool delta
 The single in-process frontend seam owning the session runtime lifecycle through which built-in interactive frontends and the **Host Protocol** endpoint observe the **Read Model**, submit **Session Commands**, and manage active model selection.
 _Avoid_: Direct coordinator reference in UI, duplicated client facade, Session Transport
 
+**Session Spec**:
+The single strongly-typed, pure-data session configuration and declarative **Wire Struct** shared across `SessionChannel::Open`, CLI `--daemon`, `--mode host`, and **Resident Daemon** session RPCs (`daemon_attach`, `daemon_run`, `daemon_open_session`), separating immutable creation settings from hot-swappable keyed reuse overrides.
+_Avoid_: SessionCreationProfile, parallel options DTO, flat daemon shorthand fields
+
 **External Host**:
 An out-of-process embedding application (such as a desktop workbench, IDE, or orchestrator) that drives Pike's **Headless Core** over the **Host Protocol**, presents the **Read Model**, and mediates operator responses to **Interaction Requests**.
 _Avoid_: Provider, agent provider, provider host, agent client, bare Host

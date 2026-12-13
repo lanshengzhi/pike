@@ -95,10 +95,12 @@ TEST_CASE("Ephemeral MCP & shell_env: session-isolated Command Execution env") {
   auto open_session = [&](std::string id, std::string secret,
                           std::string bin_dir, std::string out_file) {
     SessionChannel::Options opts;
-    opts.session = SessionOpenSpec::WithSessionId(id, sessions_dir);
-    opts.session.cwd = ws;
-    opts.mcp_mode = SessionMcpMode::kDisabled;
-    opts.shell_env = ShellEnv{
+    opts.spec.session_mode = SessionOpenSpec::Mode::kSessionId;
+    opts.spec.session_id = id;
+    opts.spec.session_dir = sessions_dir;
+    opts.spec.cwd = ws;
+    opts.spec.mcp_mode = SessionMcpMode::kDisabled;
+    opts.spec.shell_env = ShellEnv{
         .env_overrides =
             {
                 {"T3CODE_THREAD_ID", "thread-" + id},
@@ -235,13 +237,15 @@ TEST_CASE(
       "untrusted discover_config overlays explicit HTTP+stdio, filters "
       "disabled_skills, and leaks zero secrets") {
     SessionChannel::Options opts;
-    opts.session =
-        SessionOpenSpec::WithSessionId("ephem-untrusted", sessions_dir);
-    opts.session.cwd = ws;
-    opts.resources.project_trust_override = false;
-    opts.resources.disabled_skills = {"muted-skill"};
-    opts.mcp_mode = SessionMcpMode::kDiscoverConfig;
-    opts.explicit_mcp_servers = {make_explicit_t3(), make_explicit_shared()};
+    opts.spec.session_mode = SessionOpenSpec::Mode::kSessionId;
+    opts.spec.session_id = "ephem-untrusted";
+    opts.spec.session_dir = sessions_dir;
+    opts.spec.cwd = ws;
+    opts.spec.project_trust_override = false;
+    opts.spec.disabled_skills = {"muted-skill"};
+    opts.spec.mcp_mode = SessionMcpMode::kDiscoverConfig;
+    opts.spec.explicit_mcp_servers = {make_explicit_t3(),
+                                      make_explicit_shared()};
 
     auto ch = SessionChannel::OpenOnLoop(loop, std::move(opts));
     REQUIRE(ch.has_value());
@@ -313,10 +317,11 @@ TEST_CASE(
       "trusted discover_config loads project servers but blocks project "
       "t3-code hijacking") {
     SessionChannel::Options opts;
-    opts.session = SessionOpenSpec::InMemory("ephem-trusted-no-explicit");
-    opts.session.cwd = ws;
-    opts.resources.project_trust_override = true;
-    opts.mcp_mode = SessionMcpMode::kDiscoverConfig;
+    opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+    opts.spec.session_id = "ephem-trusted-no-explicit";
+    opts.spec.cwd = ws;
+    opts.spec.project_trust_override = true;
+    opts.spec.mcp_mode = SessionMcpMode::kDiscoverConfig;
 
     auto ch = SessionChannel::OpenOnLoop(loop, std::move(opts));
     REQUIRE(ch.has_value());
@@ -331,11 +336,12 @@ TEST_CASE(
 
   SUBCASE("mcp_mode explicit_only and disabled isolate config discovery") {
     SessionChannel::Options exp_opts;
-    exp_opts.session = SessionOpenSpec::InMemory("ephem-explicit-only");
-    exp_opts.session.cwd = ws;
-    exp_opts.resources.project_trust_override = true;
-    exp_opts.mcp_mode = SessionMcpMode::kExplicitOnly;
-    exp_opts.explicit_mcp_servers = {make_explicit_t3()};
+    exp_opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+    exp_opts.spec.session_id = "ephem-explicit-only";
+    exp_opts.spec.cwd = ws;
+    exp_opts.spec.project_trust_override = true;
+    exp_opts.spec.mcp_mode = SessionMcpMode::kExplicitOnly;
+    exp_opts.spec.explicit_mcp_servers = {make_explicit_t3()};
 
     auto ch_exp = SessionChannel::OpenOnLoop(loop, std::move(exp_opts));
     REQUIRE(ch_exp.has_value());
@@ -345,11 +351,12 @@ TEST_CASE(
           McpServerState::kConnected);
 
     SessionChannel::Options dis_opts;
-    dis_opts.session = SessionOpenSpec::InMemory("ephem-disabled");
-    dis_opts.session.cwd = ws;
-    dis_opts.resources.project_trust_override = true;
-    dis_opts.mcp_mode = SessionMcpMode::kDisabled;
-    dis_opts.explicit_mcp_servers = {make_explicit_t3()};
+    dis_opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+    dis_opts.spec.session_id = "ephem-disabled";
+    dis_opts.spec.cwd = ws;
+    dis_opts.spec.project_trust_override = true;
+    dis_opts.spec.mcp_mode = SessionMcpMode::kDisabled;
+    dis_opts.spec.explicit_mcp_servers = {make_explicit_t3()};
 
     auto ch_dis = SessionChannel::OpenOnLoop(loop, std::move(dis_opts));
     REQUIRE(ch_dis.has_value());
@@ -398,11 +405,12 @@ TEST_CASE(
     slow_def.stdio.request_timeout = 180ms;
 
     SessionChannel::Options opts;
-    opts.session = SessionOpenSpec::InMemory("ephem-barrier");
-    opts.session.cwd = ws;
+    opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+    opts.spec.session_id = "ephem-barrier";
+    opts.spec.cwd = ws;
     opts.async_mcp_startup = true;
-    opts.mcp_mode = SessionMcpMode::kExplicitOnly;
-    opts.explicit_mcp_servers = {fast_def, unauth_def, slow_def};
+    opts.spec.mcp_mode = SessionMcpMode::kExplicitOnly;
+    opts.spec.explicit_mcp_servers = {fast_def, unauth_def, slow_def};
 
     const auto t0 = EventLoop::Now();
     auto ch_res = SessionChannel::OpenOnLoop(loop, std::move(opts));
@@ -471,11 +479,12 @@ TEST_CASE(
     hang_def.stdio.request_timeout = 5000ms;
 
     SessionChannel::Options opts;
-    opts.session = SessionOpenSpec::InMemory("ephem-barrier-cancel");
-    opts.session.cwd = ws;
+    opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+    opts.spec.session_id = "ephem-barrier-cancel";
+    opts.spec.cwd = ws;
     opts.async_mcp_startup = true;
-    opts.mcp_mode = SessionMcpMode::kExplicitOnly;
-    opts.explicit_mcp_servers = {hang_def};
+    opts.spec.mcp_mode = SessionMcpMode::kExplicitOnly;
+    opts.spec.explicit_mcp_servers = {hang_def};
 
     auto ch_res = SessionChannel::OpenOnLoop(loop, std::move(opts));
     REQUIRE(ch_res.has_value());
@@ -566,11 +575,12 @@ TEST_CASE(
   };
 
   SessionChannel::Options opts;
-  opts.session = SessionOpenSpec::InMemory("ephem-reconcile");
-  opts.session.cwd = ws;
-  opts.mcp_mode = SessionMcpMode::kExplicitOnly;
-  opts.explicit_mcp_servers = {make_t3(srv_v1.McpUrl(), "bearer-v1-secret"),
-                               make_sibling()};
+  opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+  opts.spec.session_id = "ephem-reconcile";
+  opts.spec.cwd = ws;
+  opts.spec.mcp_mode = SessionMcpMode::kExplicitOnly;
+  opts.spec.explicit_mcp_servers = {
+      make_t3(srv_v1.McpUrl(), "bearer-v1-secret"), make_sibling()};
 
   auto ch_res = SessionChannel::OpenOnLoop(loop, std::move(opts));
   REQUIRE(ch_res.has_value());
@@ -821,10 +831,11 @@ TEST_CASE(
   };
 
   SessionChannel::Options opts;
-  opts.session = SessionOpenSpec::InMemory("ephem-auth-refresh");
-  opts.session.cwd = ws;
-  opts.mcp_mode = SessionMcpMode::kExplicitOnly;
-  opts.explicit_mcp_servers = {make_t3()};
+  opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+  opts.spec.session_id = "ephem-auth-refresh";
+  opts.spec.cwd = ws;
+  opts.spec.mcp_mode = SessionMcpMode::kExplicitOnly;
+  opts.spec.explicit_mcp_servers = {make_t3()};
   opts.on_mcp_auth_refresh =
       [&](const McpAuthRefreshRequest& req,
           std::move_only_function<void(Result<McpAuthRefreshResponse>)> done)
@@ -1005,11 +1016,12 @@ TEST_CASE(
 
   std::vector<std::string> startup_refreshes;
   SessionChannel::Options opts2;
-  opts2.session = SessionOpenSpec::InMemory("ephem-startup-refresh");
-  opts2.session.cwd = ws;
+  opts2.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+  opts2.spec.session_id = "ephem-startup-refresh";
+  opts2.spec.cwd = ws;
   opts2.async_mcp_startup = true;
-  opts2.mcp_mode = SessionMcpMode::kDiscoverConfig;
-  opts2.explicit_mcp_servers = {stale_t3};
+  opts2.spec.mcp_mode = SessionMcpMode::kDiscoverConfig;
+  opts2.spec.explicit_mcp_servers = {stale_t3};
   opts2.on_mcp_auth_refresh =
       [&](const McpAuthRefreshRequest& req,
           std::move_only_function<void(Result<McpAuthRefreshResponse>)> done) {
@@ -1088,11 +1100,12 @@ TEST_CASE(
   broken_def.exposure = ToolExposure::kDeferred;
 
   SessionChannel::Options opts;
-  opts.session = SessionOpenSpec::InMemory("trust-preserve-t3");
-  opts.session.cwd = ws;
+  opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
+  opts.spec.session_id = "trust-preserve-t3";
+  opts.spec.cwd = ws;
   opts.async_mcp_startup = true;
-  opts.mcp_mode = SessionMcpMode::kDiscoverConfig;
-  opts.explicit_mcp_servers = {t3_srv, broken_def};
+  opts.spec.mcp_mode = SessionMcpMode::kDiscoverConfig;
+  opts.spec.explicit_mcp_servers = {t3_srv, broken_def};
   auto ch_res = SessionChannel::OpenOnLoop(loop, std::move(opts));
   REQUIRE(ch_res.has_value());
   auto& ch = **ch_res;

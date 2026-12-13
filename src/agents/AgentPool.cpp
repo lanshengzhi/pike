@@ -95,7 +95,7 @@ struct AgentPool::Impl {
   }
 
   std::string EffectiveWarmGroup(const AgentTask& task) const {
-    return !task.model.empty() ? task.model : options.runtime.model_pattern;
+    return !task.model.empty() ? task.model : options.runtime.spec.model;
   }
 
   void MarkGroupWarm(const std::string& group, bool timed_out) {
@@ -126,17 +126,21 @@ struct AgentPool::Impl {
 
   void StartTask(AgentTask task, std::string warm_group) {
     auto options_for_task = options.runtime;
-    options_for_task.session = pike::session::SessionOpenSpec::InMemory();
+    options_for_task.spec.session_mode =
+        pike::session::SessionOpenSpec::Mode::kInMemory;
+    options_for_task.spec.session_arg.clear();
+    options_for_task.spec.session_id.clear();
+    options_for_task.spec.session_dir.clear();
+    options_for_task.spec.session_name.clear();
     // Shared-loop channels must not synchronously pump catalog or MCP startup:
     // doing so would drive earlier tasks while later channels are still
     // opening.
     options_for_task.prepare_exec_catalog = false;
     options_for_task.async_mcp_startup = true;
     if (!task.cwd.empty()) {
-      options_for_task.session.cwd = task.cwd;
-      options_for_task.resources.cwd = task.cwd;
+      options_for_task.spec.cwd = task.cwd;
     }
-    if (!task.model.empty()) options_for_task.model_pattern = task.model;
+    if (!task.model.empty()) options_for_task.spec.model = task.model;
 
     auto opened = pike::frontend::SessionChannel::OpenOnLoop(
         loop, std::move(options_for_task));

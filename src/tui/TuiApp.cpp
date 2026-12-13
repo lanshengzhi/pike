@@ -969,10 +969,10 @@ int RunTui(const TuiOptions& options) {
   auto needs_trust = std::make_shared<bool>(false);
   auto startup_check = std::make_shared<bool>(true);
   auto rt_opts = options.runtime;
-  rt_opts.resources.has_ui = true;
+  rt_opts.has_ui = true;
   rt_opts.async_mcp_startup = true;
-  if (!rt_opts.resources.trust_prompt) {
-    rt_opts.resources.trust_prompt =
+  if (!rt_opts.trust_prompt) {
+    rt_opts.trust_prompt =
         [needs_trust, startup_check](
             std::string_view,
             const std::vector<pike::config::ProjectTrustOption>&)

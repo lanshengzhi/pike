@@ -495,7 +495,7 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
       verbose_startup_(options.verbose),
       prompt_project_trust_on_startup_(options.prompt_project_trust_on_startup),
       has_cli_trust_override_(
-          options.runtime.resources.project_trust_override.has_value()),
+          options.runtime.spec.project_trust_override.has_value()),
       session_trash_procs_(channel_.Loop()),
       status_timer_(channel_.Loop()),
       esc_timer_(channel_.Loop()),

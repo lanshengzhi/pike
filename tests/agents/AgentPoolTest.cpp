@@ -9,17 +9,21 @@ using namespace pike::test::sse;
 
 frontend::SessionChannel::Options PoolRuntime() {
   frontend::SessionChannel::Options options{
-      .session = session::SessionOpenSpec::InMemory(),
-      .tools = {.no_tools = true, .no_mcp = true},
-      .offline = true,
+      .spec =
+          {
+              .session_mode = session::SessionOpenSpec::Mode::kInMemory,
+              .provider = "local",
+              .model = "local/one",
+              .no_tools = true,
+              .no_mcp = true,
+              .offline = true,
+              .no_context_files = true,
+              .system_prompt = "pool test",
+              .no_skills = true,
+              .no_prompt_templates = true,
+              .no_themes = true,
+          },
   };
-  options.resources.no_context_files = true;
-  options.resources.no_skills = true;
-  options.resources.no_prompt_templates = true;
-  options.resources.no_themes = true;
-  options.resources.system_prompt = "pool test";
-  options.provider_override = "local";
-  options.model_pattern = "local/one";
   return options;
 }
 

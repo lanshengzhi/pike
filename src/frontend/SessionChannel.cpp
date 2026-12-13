@@ -164,8 +164,8 @@ struct SessionChannel::Impl {
     std::optional<pike::Status> exec_res;
     auto task = model_runtime->Catalog().PrepareForExecution(
         pike::ai::ExecCatalogOptions{
-            .provider = options.provider_override,
-            .model_pattern = options.model_pattern,
+            .provider = options.spec.provider,
+            .model_pattern = options.spec.model,
             .cold_probe_timeout = options.exec_cold_probe_timeout,
         });
     pike::AsyncOp wait_op = pike::StartTask(
@@ -239,23 +239,20 @@ struct SessionChannel::Impl {
                           : pike::config::ArtifactsDir(state_dir);
 
     pike::tools::ToolSelectionOptions sel;
-    sel.no_tools = options.tools.no_tools;
-    sel.no_builtin_tools = options.tools.no_builtin_tools;
-    if (!options.tools.tools.empty()) {
-      sel.cli_tools = SplitCsvTokens(options.tools.tools);
+    sel.no_tools = options.spec.no_tools;
+    sel.no_builtin_tools = options.spec.no_builtin_tools;
+    if (!options.spec.tools.empty()) {
+      sel.cli_tools = SplitCsvTokens(options.spec.tools);
     }
-    sel.exclude_tools = SplitCsvTokens(options.tools.exclude_tools);
+    sel.exclude_tools = SplitCsvTokens(options.spec.exclude_tools);
     sel.settings_default_tools =
         initial_resources.settings.merged.default_tools;
     pike::tools::CodemodeMode resolved_codemode_mode =
-        options.tools.codemode_mode.value_or(
-            pike::tools::ParseCodemodeMode(
-                initial_resources.settings.merged.codemode.mode)
-                .value_or(pike::tools::CodemodeMode::kOn));
-    sel.implicit_activate_codemode =
-        options.tools.codemode_mode == pike::tools::CodemodeMode::kOnly;
-    if (options.codemode.has_value()) {
-      switch (*options.codemode) {
+        pike::tools::ParseCodemodeMode(
+            initial_resources.settings.merged.codemode.mode)
+            .value_or(pike::tools::CodemodeMode::kOn);
+    if (options.spec.codemode.has_value()) {
+      switch (*options.spec.codemode) {
         case pike::tools::CodemodePolicy::kOff:
           sel.implicit_activate_codemode = false;
           sel.exclude_tools.emplace_back("codemode");
@@ -275,7 +272,7 @@ struct SessionChannel::Impl {
         .workspace_root = std::string{session_cwd},
         .bash =
             {
-                .shell_env = options.shell_env,
+                .shell_env = options.spec.shell_env,
             },
         .codemode =
             {
@@ -315,10 +312,10 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
     Options options, OAuthPromptCallback on_oauth) {
   auto impl = std::make_unique<Impl>(std::move(owned_loop), *external_loop);
   impl->on_oauth = std::move(on_oauth);
-  impl->no_mcp = options.tools.no_mcp;
+  impl->no_mcp = options.spec.no_mcp;
 
-  if (!options.session.cwd.empty()) {
-    impl->workspace_root = options.session.cwd;
+  if (!options.spec.cwd.empty()) {
+    impl->workspace_root = options.spec.cwd;
   } else {
     PIKE_ASSIGN_OR_RETURN(impl->workspace_root, ResolveWorkspaceRoot());
   }
@@ -326,10 +323,25 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   PIKE_ASSIGN_OR_RETURN(const std::optional<std::uint32_t> max_retries,
                         ParseRecoveryMaxRetriesFromEnv());
 
-  if (options.resources.cwd.empty()) {
-    options.resources.cwd = impl->workspace_root;
-  }
-  pike::config::ResourceLoader loader{options.resources};
+  pike::config::ResourceLoaderOptions resource_opts{
+      .cwd = impl->workspace_root,
+      .config_dir = options.spec.config_dir,
+      .project_trust_override = options.spec.project_trust_override,
+      .has_ui = options.has_ui,
+      .trust_prompt = std::move(options.trust_prompt),
+      .no_context_files = options.spec.no_context_files,
+      .system_prompt = options.spec.system_prompt,
+      .append_system_prompt = options.spec.append_system_prompt,
+      .no_skills = options.spec.no_skills,
+      .additional_skill_paths = options.spec.additional_skill_paths,
+      .disabled_skills = options.spec.disabled_skills,
+      .no_prompt_templates = options.spec.no_prompt_templates,
+      .additional_prompt_template_paths =
+          options.spec.additional_prompt_template_paths,
+      .no_themes = options.spec.no_themes,
+      .additional_theme_paths = options.spec.additional_theme_paths,
+  };
+  pike::config::ResourceLoader loader{resource_opts};
   PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot initial_resources,
                         loader.Reload());
   impl->config_dir = initial_resources.config_dir;
@@ -357,16 +369,16 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   }
 
   const std::vector<std::string> split_scopes =
-      SplitCsvTokens(options.model_scope_patterns);
+      SplitCsvTokens(options.spec.models);
   pike::ai::OpenOptions model_opts{
-      .cwd = options.resources.cwd,
+      .cwd = resource_opts.cwd,
       .config_dir = impl->config_dir,
       .project_trusted = initial_resources.trust.trusted,
-      .provider_override = options.provider_override,
-      .api_key_override = options.api_key_override,
-      .model_pattern = options.model_pattern,
+      .provider_override = options.spec.provider,
+      .api_key_override = options.spec.api_key,
+      .model_pattern = options.spec.model,
       .model_scope_patterns = split_scopes,
-      .offline = options.offline,
+      .offline = options.spec.offline,
       .allow_env_mock = true,
       .cache_ttl = options.catalog_cache_ttl,
   };
@@ -382,11 +394,11 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
     impl->startup_diagnostics.push_back(std::move(diag));
   }
 
-  std::string effective_model_pattern = options.model_pattern;
-  if (!options.provider_override.empty() && !effective_model_pattern.empty() &&
+  std::string effective_model_pattern = options.spec.model;
+  if (!options.spec.provider.empty() && !effective_model_pattern.empty() &&
       effective_model_pattern.find('/') == std::string::npos) {
     effective_model_pattern =
-        options.provider_override + "/" + effective_model_pattern;
+        options.spec.provider + "/" + effective_model_pattern;
   }
   const std::vector<std::string> effective_scopes =
       !split_scopes.empty() ? split_scopes
@@ -396,9 +408,9 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
       pike::ai::ResolvedSelection selection,
       impl->model_runtime->Catalog().ResolveSelection(pike::ai::SelectionSpec{
           .model_pattern = effective_model_pattern,
-          .explicit_thinking = options.thinking_level,
+          .explicit_thinking = options.spec.thinking,
           .scope_patterns = effective_scopes,
-          .provider_hint = options.provider_override,
+          .provider_hint = options.spec.provider,
       }));
   for (std::string& warn : selection.warnings) {
     impl->startup_diagnostics.push_back(std::move(warn));
@@ -422,7 +434,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
             : 0;
   }
   if (!selection.model_key.empty() &&
-      !(catalogless_mock && options.model_pattern.empty())) {
+      !(catalogless_mock && options.spec.model.empty())) {
     PIKE_TRY(impl->model_runtime->Catalog().SelectModel(selection.model_key));
     session_config.model = selection.model_key;
   }
@@ -430,10 +442,11 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   if (selection.thinking_level.has_value()) {
     session_config.thinking = *selection.thinking_level;
   }
-  session_config.cache_retention = options.cache_retention;
-  session_config.prompt_cache_scope = options.prompt_cache_scope;
-  session_config.execution_policy = options.execution_policy;
-  session_config.allow_interactions = options.allow_interactions;
+  session_config.cache_retention = options.spec.cache_retention;
+  session_config.prompt_cache_scope = options.spec.prompt_cache_scope;
+  session_config.execution_policy = options.spec.execution_policy.value_or(
+      pike::tools::ExecutionPolicy::FullAccess());
+  session_config.allow_interactions = options.spec.allow_interactions;
 
   const bool offline = impl->model_runtime->Catalog().IsOffline();
   PIKE_ASSIGN_OR_RETURN(impl->offload_pool,
@@ -441,25 +454,26 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
                             ? pike::OffloadPool::CreateInline(impl->loop)
                             : pike::OffloadPool::Create(impl->loop, 2));
 
-  if (options.session.cwd.empty()) {
-    options.session.cwd = impl->workspace_root;
+  pike::session::SessionOpenSpec open_spec = options.spec.ToSessionOpenSpec();
+  if (open_spec.cwd.empty()) {
+    open_spec.cwd = impl->workspace_root;
   }
-  impl->session_dir = options.session.session_dir;
+  impl->session_dir = open_spec.session_dir;
 
-  session_config.resources = options.resources;
-  session_config.resources->cwd = options.session.cwd;
-  session_config.host_instructions = options.host_instructions;
-  session_config.host_system_suffix = options.host_system_suffix;
-  session_config.user_bash_working_directory = options.session.cwd;
+  session_config.resources = std::move(resource_opts);
+  session_config.resources->cwd = open_spec.cwd;
+  session_config.host_instructions = options.spec.host_instructions;
+  session_config.host_system_suffix = options.spec.host_system_suffix;
+  session_config.user_bash_working_directory = open_spec.cwd;
   session_config.offload_pool = impl->offload_pool.get();
 
   impl->pipeline = std::make_unique<pike::tools::ToolPipeline>(
       impl->loop,
-      impl->BuildToolConfig(options, initial_resources, options.session.cwd));
+      impl->BuildToolConfig(options, initial_resources, open_spec.cwd));
 
   const pike::session::SessionMcpMode resolved_mcp_mode =
-      options.mcp_mode.value_or(
-          impl->no_mcp ? (options.explicit_mcp_servers.empty()
+      options.spec.mcp_mode.value_or(
+          impl->no_mcp ? (options.spec.explicit_mcp_servers.empty()
                               ? pike::session::SessionMcpMode::kDisabled
                               : pike::session::SessionMcpMode::kExplicitOnly)
                        : pike::session::SessionMcpMode::kDiscoverConfig);
@@ -484,9 +498,10 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
           },
   };
   impl->mcp = std::make_unique<pike::session::SessionMcpAttachment>(
-      impl->loop, std::move(mcp_opts), std::move(options.explicit_mcp_servers));
+      impl->loop, std::move(mcp_opts),
+      std::move(options.spec.explicit_mcp_servers));
 
-  if (initial_resources.cwd == options.session.cwd) {
+  if (initial_resources.cwd == open_spec.cwd) {
     session_config.initial_resources = std::move(initial_resources);
   }
   session_config.mcp_runtime = &impl->mcp->Port();
@@ -494,7 +509,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   PIKE_ASSIGN_OR_RETURN(impl->coordinator,
                         pike::session::SessionCoordinator::Open(
                             impl->loop, *impl->model_runtime, *impl->pipeline,
-                            std::move(session_config), options.session));
+                            std::move(session_config), open_spec));
   impl->mcp->BindSession(*impl->coordinator, *impl->pipeline,
                          impl->workspace_root);
   PIKE_TRY(impl->StartInitialMcp(options.async_mcp_startup));

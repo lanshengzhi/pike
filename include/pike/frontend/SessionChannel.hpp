@@ -2,7 +2,9 @@
 
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/Thinking.hpp"
+#include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ResourceLoader.hpp"
+#include "pike/frontend/SessionSpec.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
@@ -49,46 +51,10 @@ class SessionChannel {
   using EventCallback =
       std::function<void(const pike::session::ReadModelEvent&)>;
 
-  struct ToolFlags {
-    // `--tools` / `-t` values (comma-separated allowlist or `+name`/`-name`).
-    std::vector<std::string> tools{};
-    // `--exclude-tools` / `-xt` values (comma-separated exclusions).
-    std::vector<std::string> exclude_tools{};
-    // `--codemode-mode <on|only>` explicit CLI override.
-    std::optional<pike::tools::CodemodeMode> codemode_mode{};
-    // `--no-builtin-tools` / `-nbt`.
-    bool no_builtin_tools{false};
-    // `--no-tools` / `-nt`.
-    bool no_tools{false};
-    // `--no-mcp`.
-    bool no_mcp{false};
-  };
-
   struct Options {
-    pike::session::SessionOpenSpec session{};
-    pike::config::ResourceLoaderOptions resources{};
-    ToolFlags tools{};
-    // `--provider <name>` explicit provider override (and model search scope).
-    std::string provider_override{};
-    // `--api-key <key>` in-memory runtime API key override (never persisted).
-    std::string api_key_override{};
-    // `--model <pattern>[:<thinking>]`.
-    std::string model_pattern{};
-    // `--models <patterns>` (comma-separated patterns, repeatable).
-    std::vector<std::string> model_scope_patterns{};
-    // Explicit `--thinking <level>` override (takes precedence over
-    // `:<thinking>` suffixes on `--model` or `--models`).
-    std::optional<pike::ai::ThinkingLevel> thinking_level{};
-    // Optional session-level prompt-cache retention (`short` | `long` |
-    // `none`). When nullopt, inherits `config.json` or defaults to `short`.
-    std::optional<pike::ai::CacheRetention> cache_retention{};
-    // Optional session-level prompt-cache routing scope (`prefix` | `session`
-    // | `off`). When nullopt, inherits the active provider route / config.json.
-    std::optional<pike::ai::PromptCacheScope> prompt_cache_scope{};
-    // Optional tri-state session codemode selector (`off` | `on` | `only`).
-    // Takes precedence over `tools.codemode_mode` and config.json codemode
-    // settings.
-    std::optional<pike::tools::CodemodePolicy> codemode{};
+    // Pure-data session configuration & declarative Wire Struct shared across
+    // in-process callers, CLI `--daemon`, `--mode host`, and Resident Daemon.
+    SessionSpec spec{};
     // When true (interactive TUI / External Host attach), Open() returns
     // immediately without blocking on MCP server initialization and projects
     // live per-server MCP status (`connecting` | `ready` | `auth_required` |
@@ -96,25 +62,6 @@ class SessionChannel {
     // inside a bounded cancellable pre-genesis barrier before freezing Session
     // Genesis.
     bool async_mcp_startup{false};
-    // Optional explicit MCP mode (`kDiscoverConfig` | `kExplicitOnly` |
-    // `kDisabled`). When nullopt, defaults to `kDiscoverConfig` (or
-    // `kDisabled` / `kExplicitOnly` when `tools.no_mcp` is true).
-    std::optional<pike::session::SessionMcpMode> mcp_mode{};
-    // Strictly memory-only host-injected MCP servers (HTTP with custom headers
-    // and/or stdio with env, exposure, tool_exposure, description). Never
-    // persisted to mcp.json, JSONL v4 Session Store, ReadModel snapshots, or
-    // `<mcp_servers>` prompt summaries.
-    std::vector<pike::tools::McpServerDefinition> explicit_mcp_servers{};
-    // Optional cancellable host-request hook invoked when a non-OAuth
-    // host-injected HTTP MCP server returns HTTP 401 or 403.
-    pike::tools::McpAuthRefreshCallback on_mcp_auth_refresh{};
-    // Session-scoped shell environment overlay (`env_overrides` +
-    // `path_prepend`) applied strictly in memory to this session's Command
-    // Execution (`bash`) child processes.
-    pike::tools::ShellEnv shell_env{};
-    // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
-    // refresh operations and keeps startup/refresh deterministic.
-    bool offline{false};
     // When true (headless print/RPC mode), runs catalog readiness before
     // opening the session: 0ms warm cache (with async background ETag refresh
     // if stale), bounded cold `/models` probe when uncached and online, zero
@@ -127,22 +74,15 @@ class SessionChannel {
     // TTL for the on-disk Model Catalog cache (`model-catalog-cache.json`).
     std::chrono::seconds catalog_cache_ttl{
         pike::ai::ModelRuntime::kDefaultCacheTtl};
-    // Layer 1 static host instructions frozen into Session Genesis under
-    // `<host_instructions>`.
-    std::string host_instructions{};
-    // Layer 2 session-static uncached suffix appended after `<cwd>` in
-    // `InferenceRequest::system_suffix` (excluded from Cache Routing Key).
-    std::string host_system_suffix{};
-    // Initial declarative Execution Policy governing Tool Pipeline calls.
-    // Defaults to FullAccess; hot-switchable via Submit(SetExecutionPolicy{}).
-    // Strictly orthogonal to Project Trust
-    // (`resources.project_trust_override`).
-    pike::tools::ExecutionPolicy execution_policy{
-        pike::tools::ExecutionPolicy::FullAccess()};
-    // When true, SessionCoordinator opens pending_interactions for `ask` rules;
-    // when false (non-interactive batch CLI `-p`, `--mode json`), `ask` fails
-    // closed immediately rather than hanging without an operator handler.
-    bool allow_interactions{true};
+    // Interactive UI flags / callbacks for startup Project Trust prompts.
+    bool has_ui{false};
+    std::function<std::optional<pike::config::ProjectTrustOption>(
+        std::string_view cwd,
+        const std::vector<pike::config::ProjectTrustOption>& options)>
+        trust_prompt{};
+    // Optional cancellable host-request hook invoked when a non-OAuth
+    // host-injected HTTP MCP server returns HTTP 401 or 403.
+    pike::tools::McpAuthRefreshCallback on_mcp_auth_refresh{};
     // Optional non-owning HttpClient on the same EventLoop (only valid with
     // OpenOnLoop). When provided, reuses its HTTP/2 + TLS connection pool
     // instead of creating a per-session HttpClient. Caller must keep it alive

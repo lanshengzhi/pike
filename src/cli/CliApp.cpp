@@ -3,7 +3,7 @@
 #include "CliUtils.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
-#include "pike/config/ResourceLoader.hpp"
+#include "pike/frontend/SessionSpec.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -41,8 +41,7 @@ struct RawCliOptions {
       list_models_all{false}, offline_flag{false}, verbose_flag{false},
       continue_session{false}, resume_picker{false}, no_session{false},
       warm_cache_flag{false};
-  pike::config::ResourceLoaderOptions resources{};
-  pike::frontend::SessionChannel::ToolFlags tool_flags{};
+  pike::frontend::SessionSpec spec{};
   std::size_t agent_max_concurrency{4};
 };
 
@@ -73,12 +72,11 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
   };
   auto trust = [o](bool ok) {
     return [o, ok](std::string_view) -> Status {
-      if (o) o->resources.project_trust_override = ok;
+      if (o) o->spec.project_trust_override = ok;
       return Ok();
     };
   };
-  auto* r = o ? &o->resources : nullptr;
-  auto* t = o ? &o->tool_flags : nullptr;
+  auto* sp = o ? &o->spec : nullptr;
   return {
       v("--agent-dir", "", "DIR",
         "Unified profile directory for config, credentials, sessions, and "
@@ -156,46 +154,46 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
       m("--tools", "-t", "LIST",
         "Select active tools (comma-separated allowlist or +name/-name "
         "modifiers)",
-        t ? &t->tools : nullptr),
+        sp ? &sp->tools : nullptr),
       m("--exclude-tools", "-xt", "LIST",
         "Exclude tools from the active set (comma-separated)",
-        t ? &t->exclude_tools : nullptr),
+        sp ? &sp->exclude_tools : nullptr),
       v("--codemode-mode", "", "MODE",
         "Set codemode tool exposure mode: on (default) or only (implicitly "
         "activates codemode)",
         o ? &o->codemode_mode_arg : nullptr),
       b("--no-builtin-tools", "-nbt",
         "Disable built-in tools while keeping MCP/dynamic tools",
-        t ? &t->no_builtin_tools : nullptr),
-      b("--no-tools", "-nt", "Disable all tools", t ? &t->no_tools : nullptr),
+        sp ? &sp->no_builtin_tools : nullptr),
+      b("--no-tools", "-nt", "Disable all tools", sp ? &sp->no_tools : nullptr),
       b("--no-mcp", "", "Disable MCP server loading and tools",
-        t ? &t->no_mcp : nullptr),
+        sp ? &sp->no_mcp : nullptr),
       v("--system-prompt", "", "TEXT|FILE",
         "Override default system prompt with text or file contents",
         o ? &o->system_prompt_arg : nullptr),
       m("--append-system-prompt", "", "TEXT|FILE",
         "Append text or file contents to the system prompt (repeatable)",
-        r ? &r->append_system_prompt : nullptr),
+        sp ? &sp->append_system_prompt : nullptr),
       b("--no-context-files", "-nc",
         "Disable AGENTS.md and CLAUDE.md discovery and loading",
-        r ? &r->no_context_files : nullptr),
+        sp ? &sp->no_context_files : nullptr),
       m("--skill", "", "PATH", "Load a skill file or directory (repeatable)",
-        r ? &r->additional_skill_paths : nullptr),
+        sp ? &sp->additional_skill_paths : nullptr),
       b("--no-skills", "-ns", "Disable skills discovery and loading",
-        r ? &r->no_skills : nullptr),
+        sp ? &sp->no_skills : nullptr),
       m("--prompt-template", "", "PATH",
         "Load a prompt template file or directory (repeatable)",
-        r ? &r->additional_prompt_template_paths : nullptr),
+        sp ? &sp->additional_prompt_template_paths : nullptr),
       b("--no-prompt-templates", "-np",
         "Disable prompt template discovery and loading",
-        r ? &r->no_prompt_templates : nullptr),
+        sp ? &sp->no_prompt_templates : nullptr),
       m("--theme", "", "PATH", "Load a theme file or directory (repeatable)",
-        r ? &r->additional_theme_paths : nullptr),
+        sp ? &sp->additional_theme_paths : nullptr),
       v("--use-theme", "", "NAME",
         "Set the initial interactive theme for this run",
         o ? &o->use_theme_arg : nullptr),
       b("--no-themes", "", "Disable theme discovery and loading",
-        r ? &r->no_themes : nullptr),
+        sp ? &sp->no_themes : nullptr),
       ArgSpec::FlagCb(
           "--approve", trust(true), "-a",
           "Trust project-local configuration and resources for this run"),
@@ -316,7 +314,9 @@ Status ValidateOptions(RawCliOptions& o,
           StrCat({"Error: Invalid --codemode-mode \"", *o.codemode_mode_arg,
                   "\". Valid values: on, only"}));
     }
-    o.tool_flags.codemode_mode = parsed_cm;
+    o.spec.codemode = *parsed_cm == pike::tools::CodemodeMode::kOnly
+                          ? pike::tools::CodemodePolicy::kOnly
+                          : pike::tools::CodemodePolicy::kOn;
   }
   if (o.thinking_arg) {
     thinking = pike::ai::ParseThinkingLevel(*o.thinking_arg);
@@ -466,7 +466,8 @@ std::string OneLinePreview(std::string_view text, std::size_t max_chars) {
   return out;
 }
 
-pike::session::SessionOpenSpec BuildSessionOpenSpec(const RawCliOptions& o) {
+void PopulateSessionOpenFields(const RawCliOptions& o,
+                               pike::frontend::SessionSpec& spec) {
   using Mode = pike::session::SessionOpenSpec::Mode;
   Mode mode = Mode::kNew;
   if (o.no_session) {
@@ -480,14 +481,12 @@ pike::session::SessionOpenSpec BuildSessionOpenSpec(const RawCliOptions& o) {
   } else if (o.session_id) {
     mode = Mode::kSessionId;
   }
-  return {
-      .mode = mode,
-      .session_arg =
-          o.fork_arg ? *o.fork_arg : o.session_arg.value_or(std::string{}),
-      .session_id = o.session_id.value_or(""),
-      .name = o.session_name.value_or(""),
-      .session_dir = o.session_dir.value_or(""),
-  };
+  spec.session_mode = mode;
+  spec.session_arg =
+      o.fork_arg ? *o.fork_arg : o.session_arg.value_or(std::string{});
+  spec.session_id = o.session_id.value_or("");
+  spec.session_name = o.session_name.value_or("");
+  spec.session_dir = o.session_dir.value_or("");
 }
 
 Result<DaemonRoutingMode> ResolveDaemonRouting(const RawCliOptions& o,
@@ -719,9 +718,17 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
       const DaemonRoutingMode daemon_mode,
       cli_app_detail::ResolveDaemonRouting(o, env, is_tui, is_agents));
 
-  pike::session::SessionOpenSpec spec = cli_app_detail::BuildSessionOpenSpec(o);
+  cli_app_detail::PopulateSessionOpenFields(o, o.spec);
   if (o.system_prompt_arg)
-    o.resources.system_prompt = std::move(*o.system_prompt_arg);
+    o.spec.system_prompt = std::move(*o.system_prompt_arg);
+  o.spec.provider = o.provider_arg.value_or("");
+  o.spec.api_key = o.api_key_arg.value_or("");
+  o.spec.model = o.model_arg.value_or("");
+  o.spec.models = std::move(o.models_args);
+  o.spec.thinking = thinking;
+  o.spec.offline = offline;
+  o.spec.execution_policy = pike::tools::ExecutionPolicy::FullAccess();
+  o.spec.allow_interactions = is_tui || is_host;
 
   CliPlan plan;
   plan.action = is_host     ? CliAction::kHost
@@ -732,19 +739,9 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   plan.agent_max_concurrency = o.agent_max_concurrency;
   plan.agent_warm_prefix_cache = o.warm_cache_flag;
   plan.runtime = {
-      .session = std::move(spec),
-      .resources = std::move(o.resources),
-      .tools = std::move(o.tool_flags),
-      .provider_override = o.provider_arg.value_or(""),
-      .api_key_override = o.api_key_arg.value_or(""),
-      .model_pattern = o.model_arg.value_or(""),
-      .model_scope_patterns = std::move(o.models_args),
-      .thinking_level = thinking,
+      .spec = std::move(o.spec),
       .async_mcp_startup = is_tui || is_host,
-      .offline = offline,
       .prepare_exec_catalog = !is_tui && !is_host,
-      .execution_policy = pike::tools::ExecutionPolicy::FullAccess(),
-      .allow_interactions = is_tui || is_host,
   };
   plan.prompt_parts = std::move(o.prompt_parts);
   if (is_tui) {

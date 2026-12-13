@@ -457,8 +457,8 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
     }
     {
       TuiOptions opts;
-      opts.runtime.tools.tools = {"read", "write", "edit", "bash",
-                                  "grep", "find",  "ls",   "tool_search"};
+      opts.runtime.spec.tools = {"read", "write", "edit", "bash",
+                                 "grep", "find",  "ls",   "tool_search"};
       TuiHarness ht{
           {ToolCallTurn(
                {{.id = "w1",
@@ -1144,7 +1144,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
           kcfg.Path() + "/keybindings.json",
           R"({"app.exit":"Control+Q","tui.alt_screen.page_up":"pgup","typo.unknown_action":"ctrl+k"})");
       TuiOptions ko;
-      ko.runtime.resources.config_dir = kcfg.Path();
+      ko.runtime.spec.config_dir = kcfg.Path();
       TuiHarness hkb{{ChatTurn("kb-ok")}, ko, 100, 120};
       hkb.SubmitLine("/hotkeys");
       Has(hkb.vt, {"Hotkeys", "tui.editor.cursor_up", "ctrl+q"});
@@ -1173,7 +1173,7 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
         WriteFile(c.Path() + "/themes/ocean.json", t.json);
       }
       TuiOptions to;
-      to.runtime.resources.config_dir = c.Path();
+      to.runtime.spec.config_dir = c.Path();
       TuiHarness ht{{ChatTurn("themed reply")}, to, 100, 30};
       ht.SubmitAndWait("hello theme", "themed reply");
       const std::string out = ht.vt.RawOutput();

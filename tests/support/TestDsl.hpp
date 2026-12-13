@@ -1915,7 +1915,8 @@ struct TuiHarness {
     REQUIRE_FALSE(loc.empty());
     REQUIRE(channel->Submit(session::CloseSession{}).has_value());
     tui::TuiOptions opts;
-    opts.runtime.session = session::SessionOpenSpec::Open(loc);
+    opts.runtime.spec.session_mode = session::SessionOpenSpec::Mode::kOpen;
+    opts.runtime.spec.session_arg = loc;
     Apply(opts, true, "");
     auto o = frontend::SessionChannel::Open(opts.runtime);
     REQUIRE(o.has_value());
@@ -1925,18 +1926,17 @@ struct TuiHarness {
  private:
   void Apply(tui::TuiOptions& o, bool offline, std::string_view def) {
     if (!def.empty() &&
-        o.runtime.session.mode == session::SessionOpenSpec::Mode::kNew &&
-        o.runtime.session.name.empty() && o.runtime.session.session_arg.empty())
-      o.runtime.session = session::SessionOpenSpec::New(std::string{def});
-    if (o.runtime.session.cwd.empty()) o.runtime.session.cwd = workspace.Path();
-    if (o.runtime.resources.cwd.empty())
-      o.runtime.resources.cwd = workspace.Path();
-    if (o.runtime.resources.config_dir.empty())
-      o.runtime.resources.config_dir = config_dir.Path();
-    o.runtime.resources.project_trust_override = true;
-    o.runtime.resources.has_ui = true;
-    o.runtime.tools.no_mcp = true;
-    o.runtime.offline = offline;
+        o.runtime.spec.session_mode == session::SessionOpenSpec::Mode::kNew &&
+        o.runtime.spec.session_name.empty() &&
+        o.runtime.spec.session_arg.empty())
+      o.runtime.spec.session_name = std::string{def};
+    if (o.runtime.spec.cwd.empty()) o.runtime.spec.cwd = workspace.Path();
+    if (o.runtime.spec.config_dir.empty())
+      o.runtime.spec.config_dir = config_dir.Path();
+    o.runtime.spec.project_trust_override = true;
+    o.runtime.spec.no_mcp = true;
+    o.runtime.spec.offline = offline;
+    o.runtime.has_ui = true;
   }
   void Start(tui::TuiOptions o, int c, int r, bool off, std::string_view def) {
     Apply(o, off, def);

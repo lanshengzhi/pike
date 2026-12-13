@@ -455,15 +455,15 @@ pike::Result<BenchResult> BenchTuiSessionFrames(bool quick) {
   auto run_once = [&](double& out_us) -> pike::Status {
     pike::tui::TuiOptions opts;
     opts.tui_mode = "fullscreen";
-    opts.runtime.session =
-        pike::session::SessionOpenSpec::InMemory("tui-bench");
-    opts.runtime.session.cwd = ws.Path();
-    opts.runtime.resources.cwd = ws.Path();
-    opts.runtime.resources.config_dir = cfg.Path();
-    opts.runtime.resources.project_trust_override = true;
-    opts.runtime.resources.has_ui = true;
-    opts.runtime.tools.no_mcp = true;
-    opts.runtime.offline = true;
+    opts.runtime.spec.session_mode =
+        pike::session::SessionOpenSpec::Mode::kInMemory;
+    opts.runtime.spec.session_id = "tui-bench";
+    opts.runtime.spec.cwd = ws.Path();
+    opts.runtime.spec.config_dir = cfg.Path();
+    opts.runtime.spec.project_trust_override = true;
+    opts.runtime.spec.no_mcp = true;
+    opts.runtime.spec.offline = true;
+    opts.runtime.has_ui = true;
     const auto t0 = Clock::now();
     CountingTerminalPort port(120, 36);
     PIKE_ASSIGN_OR_RETURN(auto ch,

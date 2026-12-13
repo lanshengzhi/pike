@@ -146,42 +146,39 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     CHECK(r->action == CliAction::kPrint);
     CHECK(r->explicit_non_interactive);
     CHECK(r->agent_dir == std::optional<std::string>{"/tmp/a"});
-    CHECK(r->runtime.provider_override == "anthropic");
-    CHECK(r->runtime.api_key_override == "sk-x");
-    CHECK(r->runtime.model_pattern == "anthropic/sonnet:high");
-    CHECK(r->runtime.model_scope_patterns == S{"anthropic/*,openai/*"});
-    CHECK(r->runtime.thinking_level == pike::ai::ThinkingLevel::kXHigh);
-    CHECK(r->runtime.resources.additional_skill_paths == S{"a", "b"});
-    CHECK(r->runtime.tools.tools == S{"read,bash"});
-    CHECK(r->runtime.tools.exclude_tools == S{"write"});
-    CHECK_FALSE(r->runtime.tools.codemode_mode.has_value());
-    CHECK(r->runtime.tools.no_mcp);
+    CHECK(r->runtime.spec.provider == "anthropic");
+    CHECK(r->runtime.spec.api_key == "sk-x");
+    CHECK(r->runtime.spec.model == "anthropic/sonnet:high");
+    CHECK(r->runtime.spec.models == S{"anthropic/*,openai/*"});
+    CHECK(r->runtime.spec.thinking == pike::ai::ThinkingLevel::kXHigh);
+    CHECK(r->runtime.spec.additional_skill_paths == S{"a", "b"});
+    CHECK(r->runtime.spec.tools == S{"read,bash"});
+    CHECK(r->runtime.spec.exclude_tools == S{"write"});
+    CHECK_FALSE(r->runtime.spec.codemode.has_value());
+    CHECK(r->runtime.spec.no_mcp);
 
     auto cm_on = Parse({"pike", "-p", "--codemode-mode", "on", "hi"});
     REQUIRE(cm_on.has_value());
-    CHECK(cm_on->runtime.tools.codemode_mode ==
-          std::optional<pike::tools::CodemodeMode>{
-              pike::tools::CodemodeMode::kOn});
+    CHECK(cm_on->runtime.spec.codemode ==
+          std::optional<pike::tools::CodemodePolicy>{
+              pike::tools::CodemodePolicy::kOn});
     auto cm_only = Parse({"pike", "-p", "--codemode-mode=only", "hi"});
     REQUIRE(cm_only.has_value());
-    CHECK(cm_only->runtime.tools.codemode_mode ==
-          std::optional<pike::tools::CodemodeMode>{
-              pike::tools::CodemodeMode::kOnly});
-    CHECK(r->runtime.resources.no_context_files);
-    CHECK(r->runtime.resources.project_trust_override ==
-          std::optional<bool>{true});
-    CHECK(r->runtime.resources.system_prompt ==
-          std::optional<std::string>{"sys"});
+    CHECK(cm_only->runtime.spec.codemode ==
+          std::optional<pike::tools::CodemodePolicy>{
+              pike::tools::CodemodePolicy::kOnly});
+    CHECK(r->runtime.spec.no_context_files);
+    CHECK(r->runtime.spec.project_trust_override == std::optional<bool>{true});
+    CHECK(r->runtime.spec.system_prompt == std::optional<std::string>{"sys"});
     CHECK(r->prompt_parts == S{"-dash", "tail"});
 
     auto safe = Parse({"pike", "-p", "--system-prompt", "--agent-dir", "hi"});
     REQUIRE(safe.has_value());
     CHECK_FALSE(safe->agent_dir.has_value());
-    CHECK(safe->runtime.resources.system_prompt ==
+    CHECK(safe->runtime.spec.system_prompt ==
           std::optional<std::string>{"--agent-dir"});
-    CHECK(
-        Parse({"pike", "--system-prompt="})->runtime.resources.system_prompt ==
-        std::optional<std::string>{""});
+    CHECK(Parse({"pike", "--system-prompt="})->runtime.spec.system_prompt ==
+          std::optional<std::string>{""});
 
     const CliEnvironment tty{.stdin_tty = true, .stdout_tty = true};
     auto tui =
@@ -194,7 +191,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     CHECK(tui->tui_mode == "regular");
     CHECK(tui->use_theme == "nord");
     CHECK(tui->runtime.async_mcp_startup);
-    CHECK(tui->runtime.offline);
+    CHECK(tui->runtime.spec.offline);
 
     auto js = Parse({"pike", "-p", "--mode", "json", "hi"}, tty);
     REQUIRE(js.has_value());
@@ -205,7 +202,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     REQUIRE(host.has_value());
     CHECK(host->action == CliAction::kHost);
     CHECK(host->runtime.async_mcp_startup);
-    CHECK(host->runtime.allow_interactions);
+    CHECK(host->runtime.spec.allow_interactions);
     CHECK_FALSE(host->runtime.prepare_exec_catalog);
     auto agents =
         Parse({"pike", "--mode", "agents", "--max-concurrency", "3"}, tty);
@@ -258,11 +255,11 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
       CAPTURE(tc.a);
       auto s = ParsePikeCli(tc.a);
       REQUIRE(s.has_value());
-      CHECK(s->runtime.session.mode == tc.m);
-      if (!tc.arg.empty()) CHECK(s->runtime.session.session_arg == tc.arg);
-      if (!tc.id.empty()) CHECK(s->runtime.session.session_id == tc.id);
-      if (!tc.dir.empty()) CHECK(s->runtime.session.session_dir == tc.dir);
-      if (!tc.name.empty()) CHECK(s->runtime.session.name == tc.name);
+      CHECK(s->runtime.spec.session_mode == tc.m);
+      if (!tc.arg.empty()) CHECK(s->runtime.spec.session_arg == tc.arg);
+      if (!tc.id.empty()) CHECK(s->runtime.spec.session_id == tc.id);
+      if (!tc.dir.empty()) CHECK(s->runtime.spec.session_dir == tc.dir);
+      if (!tc.name.empty()) CHECK(s->runtime.spec.session_name == tc.name);
     }
 
     struct ModeRow {

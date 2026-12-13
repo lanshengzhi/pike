@@ -360,14 +360,14 @@ TEST_CASE(
   opts.socket_path = sock;
   opts.idle_ttl = 150ms;
   opts.max_sessions = 2U;
-  opts.runtime.offline = true;
-  opts.runtime.tools.no_tools = true;
-  opts.runtime.tools.no_mcp = true;
-  opts.runtime.resources.config_dir = cli.ConfigDir();
-  opts.runtime.resources.no_context_files = true;
-  opts.runtime.resources.no_skills = true;
-  opts.runtime.resources.no_prompt_templates = true;
-  opts.runtime.resources.no_themes = true;
+  opts.runtime.spec.offline = true;
+  opts.runtime.spec.no_tools = true;
+  opts.runtime.spec.no_mcp = true;
+  opts.runtime.spec.config_dir = cli.ConfigDir();
+  opts.runtime.spec.no_context_files = true;
+  opts.runtime.spec.no_skills = true;
+  opts.runtime.spec.no_prompt_templates = true;
+  opts.runtime.spec.no_themes = true;
 
   DaemonServer server{loop, std::move(opts)};
   REQUIRE(server.Start().has_value());
@@ -378,7 +378,10 @@ TEST_CASE(
     w.Field("id", "open");
     w.Field("type", "daemon_open_session");
     w.Field("key", key);
+    w.BeginObject("session_spec");
+    w.Field("session_mode", "in_memory");
     w.Field("cwd", cli.Root());
+    w.EndObject();
     w.EndObject();
     const auto lines = SendDaemonStreamingRequestOnLoop(loop, sock, w.Finish());
     REQUIRE(lines.size() == 1U);
@@ -602,9 +605,7 @@ TEST_CASE(
   req1.BeginObject();
   req1.Field("id", "r1");
   req1.Field("type", "daemon_run");
-  req1.Field("cwd", cli.Root());
   req1.Field("stream_events", true);
-  req1.Field("session_mode", "in_memory");
   req1.StrArrayField("prompts",
                      std::vector<std::string>{"first-prompt", "second-prompt"});
   req1.BeginArray("images");
@@ -613,6 +614,10 @@ TEST_CASE(
   req1.Field("mime_type", "image/png");
   req1.EndObject();
   req1.EndArray();
+  req1.BeginObject("session_spec");
+  req1.Field("cwd", cli.Root());
+  req1.Field("session_mode", "in_memory");
+  req1.EndObject();
   req1.EndObject();
 
   const auto lines =
@@ -663,8 +668,11 @@ TEST_CASE(
   req2.BeginObject();
   req2.Field("id", "r2");
   req2.Field("type", "daemon_run");
-  req2.Field("cwd", cli.Root());
   req2.Field("prompt", "truncate-me");
+  req2.BeginObject("session_spec");
+  req2.Field("cwd", cli.Root());
+  req2.Field("session_mode", "in_memory");
+  req2.EndObject();
   req2.EndObject();
   const auto trunc_lines =
       SendDaemonStreamingRequestOnLoop(loop, daemon.sock, req2.Finish());
@@ -726,27 +734,29 @@ TEST_CASE(
   };
 
   // 1. Create keyed session `k1` with persisted mode and --no-tools + --no-mcp.
-  auto make_k1_req = [&](std::string_view prompt,
-                         const std::function<void(json::Writer&)>& extra = {}) {
-    json::Writer w;
-    w.BeginObject();
-    w.Field("id", "req");
-    w.Field("type", "daemon_run");
-    w.Field("key", "k1");
-    w.Field("cwd", cli.Root());
-    w.Field("session_mode", "new");
-    w.Field("has_runtime_flags", true);
-    w.Field("no_tools", true);
-    w.Field("no_mcp", true);
-    w.Field("no_context_files", true);
-    w.Field("no_skills", true);
-    w.Field("no_prompt_templates", true);
-    w.Field("no_themes", true);
-    w.Field("prompt", prompt);
-    if (extra) extra(w);
-    w.EndObject();
-    return w.Finish();
-  };
+  auto make_k1_req =
+      [&](std::string_view prompt,
+          const std::function<void(json::Writer&)>& extra_spec = {}) {
+        json::Writer w;
+        w.BeginObject();
+        w.Field("id", "req");
+        w.Field("type", "daemon_run");
+        w.Field("key", "k1");
+        w.Field("prompt", prompt);
+        w.BeginObject("session_spec");
+        w.Field("cwd", cli.Root());
+        w.Field("session_mode", "new");
+        w.Field("no_tools", true);
+        w.Field("no_mcp", true);
+        w.Field("no_context_files", true);
+        w.Field("no_skills", true);
+        w.Field("no_prompt_templates", true);
+        w.Field("no_themes", true);
+        if (extra_spec) extra_spec(w);
+        w.EndObject();
+        w.EndObject();
+        return w.Finish();
+      };
 
   const auto r_init = run_req(make_k1_req("turn-1"));
   REQUIRE(r_init.size() == 1U);
@@ -769,8 +779,64 @@ TEST_CASE(
   CheckHas(seen_requests.back(), R"("model":"two")");
   CheckHas(seen_requests.back(), R"("thinking")");
 
-  // 3. Keyed drift rejection: cwd mismatch, explicit session targets, and
-  // creation-time tool/trust/resource mismatches must fail explicitly.
+  // 2b. `pike daemon exec --key k1` reuses the persisted keyed session `k1`.
+  {
+    const auto exec_res =
+        RunPikeOnLoop(loop,
+                      {"daemon", "exec", "--socket", daemon.sock, "--key", "k1",
+                       "--cwd", cli.Root(), "--json", "exec-reuse-persisted"},
+                      cli.Env(), cli.Root());
+    CHECK(exec_res.exit_code == 0);
+    const auto exec_json = ParseJson(exec_res.stdout_text);
+    CHECK(exec_json.GetBool("success") == true);
+    CHECK(JsonPath(exec_json, "data").GetString("session_id") == sid1);
+  }
+
+  // 2c. `daemon_open_session` -> `daemon_attach` reuse succeeds when both omit
+  // `allow_interactions` (inheriting daemon defaults cleanly).
+  {
+    json::Writer ow;
+    ow.BeginObject();
+    ow.Field("id", "open-reuse");
+    ow.Field("type", "daemon_open_session");
+    ow.Field("key", "k-open-attach");
+    ow.BeginObject("session_spec");
+    ow.Field("session_mode", "in_memory");
+    ow.Field("cwd", cli.Root());
+    ow.EndObject();
+    ow.EndObject();
+    const auto open_lines = run_req(ow.Finish());
+    REQUIRE(open_lines.size() == 1U);
+    REQUIRE(ParseJson(open_lines[0]).GetBool("success") == true);
+
+    json::Writer aw;
+    aw.BeginObject();
+    aw.Field("id", "att-reuse");
+    aw.Field("type", "daemon_attach");
+    aw.Field("key", "k-open-attach");
+    aw.Field("protocol_version", kHostProtocolVersion);
+    aw.Field("history_projection", "metadata_only");
+    aw.BeginObject("session_spec");
+    aw.Field("session_mode", "in_memory");
+    aw.Field("cwd", cli.Root());
+    aw.EndObject();
+    aw.EndObject();
+    const auto att_resp = SendDaemonRequest(daemon.sock, aw.Finish(), 5000);
+    REQUIRE(att_resp.has_value());
+    const auto att_json = ParseJson(*att_resp);
+    CHECK(att_json.GetBool("success") == true);
+    CHECK(JsonPath(att_json, "data").GetBool("reused") == true);
+
+    const auto close_resp = SendDaemonRequest(
+        daemon.sock,
+        R"({"id":"cl-oa","type":"daemon_close_session","key":"k-open-attach"})",
+        5000);
+    REQUIRE(close_resp.has_value());
+  }
+
+  // 3. Keyed drift rejection: cwd mismatch, explicit session targets, legacy
+  // top-level fields, and creation-time tool/trust/resource/shell_env/MCP
+  // mismatches must fail explicitly.
   auto check_drift_rejected = [&](std::string_view label,
                                   std::string_view raw_json) {
     CAPTURE(label);
@@ -781,6 +847,21 @@ TEST_CASE(
     CHECK_FALSE(resp.GetString("error").value_or("").empty());
   };
 
+  // Legacy flat top-level fields and non-session fork/empty fields rejected.
+  check_drift_rejected(
+      "legacy top-level has_runtime_flags",
+      R"({"id":"leg1","type":"daemon_run","key":"k1","prompt":"hi","has_runtime_flags":true})");
+  check_drift_rejected(
+      "legacy top-level cwd on daemon_run",
+      R"({"id":"leg2","type":"daemon_run","key":"k1","cwd":")" + cli.Root() +
+          R"(","prompt":"hi"})");
+  check_drift_rejected(
+      "empty top-level cwd on daemon_run",
+      R"({"id":"leg3","type":"daemon_run","key":"k1","cwd":"","prompt":"hi"})");
+  check_drift_rejected(
+      "non-session fork param source_key on daemon_run",
+      R"({"id":"leg4","type":"daemon_run","key":"k1","source_key":"k1","prompt":"hi"})");
+
   // cwd mismatch
   {
     json::Writer w;
@@ -788,15 +869,16 @@ TEST_CASE(
     w.Field("id", "d1");
     w.Field("type", "daemon_run");
     w.Field("key", "k1");
+    w.Field("prompt", "drift-cwd");
+    w.BeginObject("session_spec");
     w.Field("cwd", alt_cwd);
-    w.Field("has_runtime_flags", true);
     w.Field("no_tools", true);
     w.Field("no_mcp", true);
     w.Field("no_context_files", true);
     w.Field("no_skills", true);
     w.Field("no_prompt_templates", true);
     w.Field("no_themes", true);
-    w.Field("prompt", "drift-cwd");
+    w.EndObject();
     w.EndObject();
     check_drift_rejected("cwd mismatch", w.Finish());
   }
@@ -807,16 +889,17 @@ TEST_CASE(
     w.Field("id", "d2");
     w.Field("type", "daemon_run");
     w.Field("key", "k1");
+    w.Field("prompt", "drift-mem");
+    w.BeginObject("session_spec");
     w.Field("cwd", cli.Root());
     w.Field("session_mode", "in_memory");
-    w.Field("has_runtime_flags", true);
     w.Field("no_tools", true);
     w.Field("no_mcp", true);
     w.Field("no_context_files", true);
     w.Field("no_skills", true);
     w.Field("no_prompt_templates", true);
     w.Field("no_themes", true);
-    w.Field("prompt", "drift-mem");
+    w.EndObject();
     w.EndObject();
     return w.Finish();
   }());
@@ -827,17 +910,18 @@ TEST_CASE(
     w.Field("id", "d3");
     w.Field("type", "daemon_run");
     w.Field("key", "k1");
+    w.Field("prompt", "drift-fork");
+    w.BeginObject("session_spec");
     w.Field("cwd", cli.Root());
     w.Field("session_mode", "fork");
     w.Field("session_arg", "other");
-    w.Field("has_runtime_flags", true);
     w.Field("no_tools", true);
     w.Field("no_mcp", true);
     w.Field("no_context_files", true);
     w.Field("no_skills", true);
     w.Field("no_prompt_templates", true);
     w.Field("no_themes", true);
-    w.Field("prompt", "drift-fork");
+    w.EndObject();
     w.EndObject();
     return w.Finish();
   }());
@@ -848,22 +932,43 @@ TEST_CASE(
     w.Field("id", "d4");
     w.Field("type", "daemon_run");
     w.Field("key", "k1");
+    w.Field("prompt", "drift-tools");
+    w.BeginObject("session_spec");
     w.Field("cwd", cli.Root());
-    w.Field("has_runtime_flags", true);
     w.Field("no_tools", false);
     w.Field("no_mcp", true);
     w.Field("no_context_files", true);
     w.Field("no_skills", true);
     w.Field("no_prompt_templates", true);
     w.Field("no_themes", true);
-    w.Field("prompt", "drift-tools");
+    w.EndObject();
     w.EndObject();
     return w.Finish();
   }());
   // project_trust mismatch
   check_drift_rejected("trust mismatch",
                        make_k1_req("drift-trust", [](json::Writer& w) {
-                         w.Field("project_trust", true);
+                         w.Field("project_trust_override", true);
+                       }));
+  // shell_env mismatch (previously silently ignored on keyed reuse)
+  check_drift_rejected("shell_env mismatch",
+                       make_k1_req("drift-shell-env", [](json::Writer& w) {
+                         w.BeginObject("shell_env");
+                         w.BeginObject("env_overrides");
+                         w.Field("DRIFT_VAR", "1");
+                         w.EndObject();
+                         w.EndObject();
+                       }));
+  // explicit_mcp_servers mismatch (previously silently ignored on keyed reuse)
+  check_drift_rejected("explicit_mcp_servers mismatch",
+                       make_k1_req("drift-mcp", [](json::Writer& w) {
+                         w.BeginArray("explicit_mcp_servers");
+                         w.BeginObject();
+                         w.Field("name", "ephem");
+                         w.Field("transport", "http");
+                         w.Field("url", "http://127.0.0.1:1/mcp");
+                         w.EndObject();
+                         w.EndArray();
                        }));
 
   // 4. Single-client exclusivity + keyed disconnect cleanup:
@@ -927,8 +1032,11 @@ TEST_CASE(
     ew.BeginObject();
     ew.Field("id", "eph-drop");
     ew.Field("type", "daemon_run");
-    ew.Field("cwd", cli.Root());
     ew.Field("prompt", "slow-turn");
+    ew.BeginObject("session_spec");
+    ew.Field("cwd", cli.Root());
+    ew.Field("session_mode", "in_memory");
+    ew.EndObject();
     ew.EndObject();
     const std::string wire = ew.Finish() + "\n";
     REQUIRE(::write(c2.Get(), wire.data(), wire.size()) ==

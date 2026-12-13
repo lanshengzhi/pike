@@ -191,7 +191,7 @@ int RunPrintMode(const PrintOptions& options) {
   runtime_opts.prepare_exec_catalog = true;
   // Batch CLI runs (`-p`, `--mode json`) have no interactive operator loop and
   // must fail closed if an `ask` policy rule fires.
-  runtime_opts.allow_interactions = false;
+  runtime_opts.spec.allow_interactions = false;
   auto ch_res = pike::frontend::SessionChannel::Open(
       std::move(runtime_opts), [](std::string_view name, std::string_view url) {
         detail::EmitErr(

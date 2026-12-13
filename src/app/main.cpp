@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
       return DispatchPrint(plan, env.stdin_tty);
     case pike::cli::CliAction::kHost: {
       pike::cli::HostOptions host_opts{
-          .spec = pike::frontend::SessionSpec::FromChannelOptions(plan.runtime),
+          .spec = plan.runtime.spec.ResolvePathsForWire(),
       };
       if (plan.daemon_mode != pike::cli::DaemonRoutingMode::kOff) {
         if (const auto rc = pike::cli::TryRunHostViaDaemon(

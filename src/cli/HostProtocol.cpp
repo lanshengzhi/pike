@@ -174,7 +174,7 @@ struct SetCachePolicyParamsWire {
 };
 
 struct SetExecutionPolicyParamsWire {
-  pike::frontend::ExecutionPolicySpec policy{};
+  pike::tools::ExecutionPolicy policy{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -218,7 +218,7 @@ struct InjectHistoryParamsWire {
 struct ToolApprovalResultWire {
   std::string decision{};
   std::string feedback{};
-  std::vector<pike::frontend::SessionGrantSpec> session_grants{};
+  std::vector<pike::tools::SessionGrant> session_grants{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -269,7 +269,7 @@ struct ResolveInteractionParamsWire {
   // tool_approval fields:
   std::string decision{};
   std::string feedback{};
-  std::vector<pike::frontend::SessionGrantSpec> session_grants{};
+  std::vector<pike::tools::SessionGrant> session_grants{};
   // mcp_elicitation fields:
   std::string action{};
   std::optional<std::string> content_json{};
@@ -295,7 +295,7 @@ struct ResolveInteractionParamsWire {
 struct McpReconcileOpWire {
   std::string op{};
   std::string server_name{};
-  std::optional<pike::frontend::McpServerSpec> server{};
+  std::optional<pike::tools::McpServerDefinition> server{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -669,8 +669,7 @@ void WriteToolApprovalRequest(pike::json::Writer& w,
   w.Field("read_only", req.read_only);
   w.BeginArray("proposed_session_grants");
   for (const auto& g : req.proposed_session_grants) {
-    const auto spec = pike::frontend::EncodeSessionGrantSpec(g);
-    pike::json::ToJson(w, spec);
+    pike::json::ToJson(w, g);
   }
   w.EndArray();
   if (!req.reason.empty()) w.Field("reason", req.reason);
@@ -728,8 +727,7 @@ void WriteInteractionResolution(
             if (!ta.decision.session_grants.empty()) {
               w.BeginArray("session_grants");
               for (const auto& g : ta.decision.session_grants) {
-                const auto spec = pike::frontend::EncodeSessionGrantSpec(g);
-                pike::json::ToJson(w, spec);
+                pike::json::ToJson(w, g);
               }
               w.EndArray();
             }
@@ -928,8 +926,7 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   for (const auto& t : snap.active_tools) WriteActiveTool(w, t);
   w.EndArray();
   w.Key("execution_policy");
-  pike::json::ToJson(
-      w, pike::frontend::EncodeExecutionPolicySpec(snap.execution_policy));
+  pike::json::ToJson(w, snap.execution_policy);
   w.BeginArray("pending_interactions");
   for (const auto& p : snap.pending_interactions) {
     WritePendingInteraction(w, p);
@@ -1003,7 +1000,7 @@ void WriteModelInfo(pike::json::Writer& w, const pike::ai::ModelInfo& m) {
 
 pike::Result<pike::tools::ToolApprovalDecision> ParseToolApprovalDecision(
     std::string_view decision_str, const std::string& feedback,
-    const std::vector<pike::frontend::SessionGrantSpec>& grant_specs) {
+    std::vector<pike::tools::SessionGrant> grants) {
   using K = pike::tools::ToolApprovalDecisionKind;
   pike::tools::ToolApprovalDecision dec{};
   if (decision_str == "accept") {
@@ -1022,11 +1019,7 @@ pike::Result<pike::tools::ToolApprovalDecision> ParseToolApprovalDecision(
                           "or cancel)");
   }
   dec.feedback = feedback;
-  for (const auto& gs : grant_specs) {
-    PIKE_ASSIGN_OR_RETURN(auto grant,
-                          pike::frontend::DecodeSessionGrantSpec(gs));
-    dec.session_grants.push_back(std::move(grant));
-  }
+  dec.session_grants = std::move(grants);
   return dec;
 }
 
@@ -1539,7 +1532,7 @@ void WritePatchFields(pike::json::Writer& w,
 void WritePatchFields(pike::json::Writer& w,
                       const pike::session::ExecutionPolicyChanged& p) {
   w.Key("policy");
-  pike::json::ToJson(w, pike::frontend::EncodeExecutionPolicySpec(p.policy));
+  pike::json::ToJson(w, p.policy);
 }
 
 void WritePatchFields(pike::json::Writer& w,
@@ -2621,13 +2614,8 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      auto decoded = pike::frontend::DecodeExecutionPolicySpec(p.policy);
-      if (!decoded.has_value()) {
-        SendError(env.id, cmd, decoded.error());
-        return;
-      }
       const auto st = channel.Submit(pike::session::SessionCommand{
-          pike::session::SetExecutionPolicy{.policy = std::move(*decoded)}});
+          pike::session::SetExecutionPolicy{.policy = std::move(p.policy)}});
       if (!weak.Alive()) return;
       if (!st.has_value()) {
         SendError(env.id, cmd, st.error());
@@ -2635,8 +2623,7 @@ struct HostSessionEndpoint::Impl {
       }
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Key("policy");
-        pike::json::ToJson(w, pike::frontend::EncodeExecutionPolicySpec(
-                                  channel.Snapshot().execution_policy));
+        pike::json::ToJson(w, channel.Snapshot().execution_policy);
       });
       return;
     }
@@ -2712,13 +2699,8 @@ struct HostSessionEndpoint::Impl {
                       "upsert operation requires 'server'");
             return;
           }
-          auto srv = pike::frontend::DecodeMcpServerSpec(*op_w.server);
-          if (!srv.has_value()) {
-            SendError(env.id, cmd, srv.error());
-            return;
-          }
-          if (op.server_name.empty()) op.server_name = srv->Name();
-          op.server = std::move(*srv);
+          if (op.server_name.empty()) op.server_name = op_w.server->Name();
+          op.server = *op_w.server;
         } else if (op_w.op == "remove") {
           op.kind = pike::tools::McpReconcileOpKind::kRemove;
           if (op.server_name.empty()) {
@@ -3710,11 +3692,13 @@ int RunHostMode(const HostOptions& options) {
     return router->endpoint->RequestMcpAuthRefresh(req, std::move(cb));
   };
 
-  pike::frontend::SessionChannel::Options base{};
-  base.async_mcp_startup = true;
-  base.prepare_exec_catalog = false;
-  auto ch_res = pike::frontend::OpenSessionChannelFromSpec(
-      options.spec, base, {}, std::move(auth_cb));
+  pike::frontend::SessionChannel::Options open_opts{
+      .spec = options.spec,
+      .async_mcp_startup = true,
+      .prepare_exec_catalog = false,
+      .on_mcp_auth_refresh = std::move(auth_cb),
+  };
+  auto ch_res = pike::frontend::SessionChannel::Open(std::move(open_opts));
   if (!ch_res.has_value()) {
     detail::EmitErr(pike::FormatError(ch_res.error()));
     return 2;

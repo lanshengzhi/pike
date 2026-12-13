@@ -135,47 +135,26 @@ struct DaemonRequestWire {
   // Host Protocol envelope support (`type == "request"`):
   std::string command{};
   std::optional<pike::json::RawJson> params{};
-  // Canonical unified SessionSpec Wire Struct:
-  std::optional<pike::frontend::SessionSpec> session_spec{};
+  // Canonical unified SessionSpec Wire Struct (raw JSON decoded in-place onto
+  // daemon defaults so omitted fields inherit `pike daemon start` defaults):
+  std::optional<pike::json::RawJson> session_spec{};
   // Control-level & attach parameters:
   std::string key{};
   std::optional<std::uint32_t> protocol_version{};
-  std::optional<std::string> history_projection{};
+  std::optional<pike::frontend::HistoryProjection> history_projection{};
   bool defer_snapshot_until_initialize{false};
   std::string prompt{};
   std::vector<std::string> prompts{};
   std::vector<DaemonImageWire> images{};
   bool force{false};
   bool refresh{false};
-  std::optional<bool> project_trust_override{};
   bool stream_events{false};
-  // Shorthand session fields for `pike daemon exec` / control requests when
-  // `session_spec` is omitted:
-  std::string cwd{};
-  std::string provider{};
-  std::string model{};
-  std::vector<std::string> models{};
-  std::optional<std::string> thinking{};
-  bool in_memory{true};
-  std::optional<std::string> session_mode{};
-  std::string session_arg{};
-  std::string session_id{};
-  std::string session_dir{};
-  std::string session_name{};
-  bool has_runtime_flags{false};
+  // Non-session RPC parameters (`daemon_probe`, `daemon_workspace_snapshot`,
+  // `daemon_fork_session`):
+  std::optional<std::string> cwd{};
   std::optional<bool> offline{};
-  std::vector<std::string> tools{};
-  std::vector<std::string> exclude_tools{};
-  std::optional<std::string> codemode_mode{};
-  std::optional<bool> no_builtin_tools{};
-  std::optional<bool> no_tools{};
-  std::optional<bool> no_mcp{};
-  std::optional<bool> project_trust{};
-  std::optional<bool> no_context_files{};
-  std::optional<bool> no_skills{};
-  std::optional<bool> no_prompt_templates{};
-  std::optional<bool> no_themes{};
-  // Snapshot fork (`daemon_fork_session`) parameters:
+  std::optional<bool> project_trust_override{};
+  std::optional<std::string> session_dir{};
   std::optional<std::string> source_locator{};
   std::optional<std::string> source_key{};
   std::optional<std::string> up_to_turn_id{};
@@ -201,32 +180,11 @@ struct DaemonRequestWire {
         Field("images", &T::images),
         Field("force", &T::force),
         Field("refresh", &T::refresh),
-        Field("project_trust_override", &T::project_trust_override),
         Field("stream_events", &T::stream_events),
         Field("cwd", &T::cwd),
-        Field("provider", &T::provider),
-        Field("model", &T::model),
-        Field("models", &T::models),
-        Field("thinking", &T::thinking),
-        Field("in_memory", &T::in_memory),
-        Field("session_mode", &T::session_mode),
-        Field("session_arg", &T::session_arg),
-        Field("session_id", &T::session_id),
-        Field("session_dir", &T::session_dir),
-        Field("session_name", &T::session_name),
-        Field("has_runtime_flags", &T::has_runtime_flags),
         Field("offline", &T::offline),
-        Field("tools", &T::tools),
-        Field("exclude_tools", &T::exclude_tools),
-        Field("codemode_mode", &T::codemode_mode),
-        Field("no_builtin_tools", &T::no_builtin_tools),
-        Field("no_tools", &T::no_tools),
-        Field("no_mcp", &T::no_mcp),
-        Field("project_trust", &T::project_trust),
-        Field("no_context_files", &T::no_context_files),
-        Field("no_skills", &T::no_skills),
-        Field("no_prompt_templates", &T::no_prompt_templates),
-        Field("no_themes", &T::no_themes),
+        Field("project_trust_override", &T::project_trust_override),
+        Field("session_dir", &T::session_dir),
         Field("source_locator", &T::source_locator),
         Field("source_key", &T::source_key),
         Field("up_to_turn_id", &T::up_to_turn_id),
@@ -265,7 +223,7 @@ std::vector<std::string> CollectStartupWarnings(
 }
 
 constexpr pike::json::DecodePolicy kDaemonDecodePolicy{
-    .unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
+    .unknown_keys = pike::json::UnknownKeyPolicy::kReject,
     .invalid_fields = pike::json::InvalidFieldPolicy::kFail,
 };
 
@@ -447,55 +405,26 @@ std::string ResolveCurrentAgentDir(std::string_view override_dir = {}) {
   return {};
 }
 
-pike::frontend::SessionSpec ResolveRequestSessionSpec(
+pike::Result<pike::frontend::SessionSpec> ResolveRequestSessionSpec(
     const DaemonRequestWire& req,
-    const pike::frontend::SessionChannel::Options& runtime_defaults,
-    bool is_host_attach) {
-  if (req.session_spec.has_value()) {
-    pike::frontend::SessionSpec spec = *req.session_spec;
-    if (req.history_projection.has_value()) {
-      spec.history_projection = *req.history_projection;
-    }
-    if (spec.cwd.empty() && !req.cwd.empty()) {
-      spec.cwd = req.cwd;
-    }
-    return spec;
+    const pike::frontend::SessionSpec& default_spec) {
+  if (req.cwd.has_value() || req.offline.has_value() ||
+      req.project_trust_override.has_value() || req.session_dir.has_value() ||
+      req.source_locator.has_value() || req.source_key.has_value() ||
+      req.up_to_turn_id.has_value() || req.up_to_entry_id.has_value() ||
+      req.target_cwd.has_value()) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "non-session or legacy top-level fields are not allowed on session "
+        "RPCs; pass session configuration inside 'session_spec'");
   }
-  pike::frontend::SessionSpec spec =
-      pike::frontend::SessionSpec::FromChannelOptions(runtime_defaults);
-  if (req.session_mode.has_value()) {
-    spec.session_mode = *req.session_mode;
-    spec.session_arg = req.session_arg;
-    spec.session_id = req.session_id;
-    spec.session_dir = req.session_dir;
-    spec.session_name = req.session_name;
-  } else {
-    spec.session_mode = req.in_memory ? "in_memory" : "new";
+  pike::frontend::SessionSpec spec = default_spec;
+  if (req.session_spec.has_value() && !req.session_spec->str.empty()) {
+    PIKE_TRY(pike::json::FromJsonString(req.session_spec->str, spec,
+                                        kDaemonDecodePolicy));
   }
-  if (!req.cwd.empty()) spec.cwd = req.cwd;
-  if (!req.provider.empty()) spec.provider = req.provider;
-  if (!req.model.empty()) spec.model = req.model;
-  if (!req.models.empty()) spec.models = req.models;
-  if (req.thinking.has_value()) spec.thinking = req.thinking;
-  if (req.offline.has_value()) spec.offline = *req.offline;
-  spec.allow_interactions = is_host_attach;
   if (req.history_projection.has_value()) {
     spec.history_projection = *req.history_projection;
-  }
-  if (req.has_runtime_flags) {
-    spec.tools = req.tools;
-    spec.exclude_tools = req.exclude_tools;
-    if (req.codemode_mode.has_value() && !spec.codemode.has_value()) {
-      spec.codemode = req.codemode_mode;
-    }
-    spec.no_builtin_tools = req.no_builtin_tools.value_or(false);
-    spec.no_tools = req.no_tools.value_or(false);
-    spec.no_mcp = req.no_mcp.value_or(false);
-    spec.project_trust_override = req.project_trust;
-    spec.no_context_files = req.no_context_files.value_or(false);
-    spec.no_skills = req.no_skills.value_or(false);
-    spec.no_prompt_templates = req.no_prompt_templates.value_or(false);
-    spec.no_themes = req.no_themes.value_or(false);
   }
   return spec;
 }
@@ -717,10 +646,8 @@ pike::Result<std::string> SendOneLineOnConnectedFd(
 std::string BuildDaemonPrintRunRequest(const PrintOptions& options,
                                        std::string_view session_key) {
   const bool json_mode = options.output_mode == PrintOutputMode::kJson;
-  auto runtime = options.runtime;
-  runtime.allow_interactions = false;
-  const pike::frontend::SessionSpec spec =
-      pike::frontend::SessionSpec::FromChannelOptions(runtime);
+  pike::frontend::SessionSpec spec = options.runtime.spec.ResolvePathsForWire();
+  spec.allow_interactions = false;
   pike::json::Writer w;
   w.BeginObject();
   w.Field("type", "request");
@@ -758,7 +685,8 @@ std::string BuildDaemonAttachRequest(const HostOptions& options,
   w.BeginObject("params");
   if (!session_key.empty()) w.Field("key", session_key);
   w.Field("protocol_version", kHostProtocolVersion);
-  w.Field("history_projection", options.spec.history_projection);
+  w.Field("history_projection", pike::frontend::HistoryProjectionName(
+                                    options.spec.history_projection));
   w.Field("defer_snapshot_until_initialize", defer_snapshot_until_initialize);
   w.Key("session_spec");
   pike::json::ToJson(w, options.spec);
@@ -799,30 +727,6 @@ struct DaemonServer::Impl {
     pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
   };
 
-  struct SessionCreationProfile {
-    std::string canonical_cwd{};
-    std::string canonical_session_dir{};
-    std::string session_arg{};
-    bool persisted{false};
-    bool has_spec_profile{false};
-    pike::frontend::SessionChannel::ToolFlags tools{};
-    std::optional<pike::tools::CodemodePolicy> codemode{};
-    std::optional<bool> project_trust_override{};
-    bool no_context_files{false};
-    std::optional<std::string> system_prompt{};
-    std::vector<std::string> append_system_prompt{};
-    bool no_skills{false};
-    std::vector<std::string> additional_skill_paths{};
-    std::vector<std::string> disabled_skills{};
-    bool no_prompt_templates{false};
-    std::vector<std::string> additional_prompt_template_paths{};
-    bool no_themes{false};
-    std::vector<std::string> additional_theme_paths{};
-    std::optional<pike::session::SessionMcpMode> mcp_mode{};
-    std::string host_instructions{};
-    std::string host_system_suffix{};
-  };
-
   struct ResidentSession {
     std::string key{};
     std::string cwd{};
@@ -830,7 +734,7 @@ struct DaemonServer::Impl {
     bool ephemeral{false};
     pike::EventLoop::Deadline last_activity_at{pike::EventLoop::Now()};
     std::uint64_t last_activity_seq{0};
-    SessionCreationProfile creation{};
+    pike::frontend::SessionSpec creation_spec{};
     std::optional<std::uint64_t> attached_client_id{};
     std::optional<PendingRun> active_run{};
     std::unique_ptr<pike::frontend::SessionChannel> channel{};
@@ -865,7 +769,7 @@ struct DaemonServer::Impl {
       : loop(event_loop),
         options(std::move(opts)),
         resolved_agent_dir(daemon_detail::ResolveCurrentAgentDir(
-            options.runtime.resources.config_dir)),
+            options.runtime.spec.config_dir)),
         lifetime(this) {
     if (options.socket_path.empty()) {
       options.socket_path = ResolveDefaultDaemonSocketPath();
@@ -1615,50 +1519,17 @@ struct DaemonServer::Impl {
   }
 
   pike::Result<ResidentSession*> OpenOrReuseSession(
-      const std::string& key, const daemon_detail::DaemonRequestWire& req,
-      const pike::frontend::SessionSpec& spec, bool ephemeral,
-      bool& out_reused) {
+      const std::string& key, const pike::frontend::SessionSpec& spec,
+      bool ephemeral, bool& out_reused) {
     if (const auto it = sessions.find(key); it != sessions.end()) {
       out_reused = true;
       return it->second.get();
     }
     out_reused = false;
-    PIKE_ASSIGN_OR_RETURN(auto opts, spec.ToChannelOptions(options.runtime));
+    auto opts = options.runtime;
+    opts.spec = spec;
 
     PIKE_TRY(EnsureCapacityForNewSession());
-
-    const SessionCreationProfile creation{
-        .canonical_cwd = {},
-        .canonical_session_dir =
-            spec.session_dir.empty()
-                ? std::string{}
-                : pike::config::CanonicalizePath(spec.session_dir),
-        .session_arg =
-            opts.session.mode == pike::session::SessionOpenSpec::Mode::kOpen
-                ? spec.session_arg
-                : std::string{},
-        .persisted = opts.session.mode !=
-                     pike::session::SessionOpenSpec::Mode::kInMemory,
-        .has_spec_profile =
-            req.session_spec.has_value() || req.has_runtime_flags,
-        .tools = opts.tools,
-        .codemode = opts.codemode,
-        .project_trust_override = opts.resources.project_trust_override,
-        .no_context_files = opts.resources.no_context_files,
-        .system_prompt = opts.resources.system_prompt,
-        .append_system_prompt = opts.resources.append_system_prompt,
-        .no_skills = opts.resources.no_skills,
-        .additional_skill_paths = opts.resources.additional_skill_paths,
-        .disabled_skills = opts.resources.disabled_skills,
-        .no_prompt_templates = opts.resources.no_prompt_templates,
-        .additional_prompt_template_paths =
-            opts.resources.additional_prompt_template_paths,
-        .no_themes = opts.resources.no_themes,
-        .additional_theme_paths = opts.resources.additional_theme_paths,
-        .mcp_mode = opts.mcp_mode,
-        .host_instructions = opts.host_instructions,
-        .host_system_suffix = opts.host_system_suffix,
-    };
 
     if (shared_http == nullptr) {
       PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
@@ -1712,9 +1583,7 @@ struct DaemonServer::Impl {
     sess->model = ch->Snapshot().model;
     sess->ephemeral = ephemeral;
     TouchSession(*sess);
-    sess->creation = creation;
-    sess->creation.canonical_cwd = pike::config::CanonicalizePath(sess->cwd);
-    sess->creation.persisted = ch->Snapshot().persisted;
+    sess->creation_spec = spec;
     sess->channel = std::move(ch);
     ResidentSession* raw = sess.get();
     sess->subscription = sess->channel->Subscribe(
@@ -1728,177 +1597,8 @@ struct DaemonServer::Impl {
     return raw;
   }
 
-  static pike::Status CheckSpecProfileDrift(
-      const ResidentSession& sess,
-      const pike::frontend::SessionChannel::Options& req_opts) {
-    const auto& c = sess.creation;
-    if (req_opts.tools.tools != c.tools.tools) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key +
-                            "' tool configuration mismatch (--tools)");
-    }
-    if (req_opts.tools.exclude_tools != c.tools.exclude_tools) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key +
-                            "' tool configuration mismatch (--exclude-tools)");
-    }
-    if (req_opts.tools.codemode_mode != c.tools.codemode_mode) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key +
-                            "' tool configuration mismatch (--codemode-mode)");
-    }
-    if (req_opts.codemode != c.codemode) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "keyed session '" + sess.key + "' codemode policy mismatch");
-    }
-    if (req_opts.tools.no_builtin_tools != c.tools.no_builtin_tools) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "keyed session '" + sess.key +
-              "' tool configuration mismatch (--no-builtin-tools)");
-    }
-    if (req_opts.tools.no_tools != c.tools.no_tools) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key +
-                            "' tool configuration mismatch (--no-tools)");
-    }
-    if (req_opts.tools.no_mcp != c.tools.no_mcp) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key +
-                            "' MCP configuration mismatch (--no-mcp)");
-    }
-    if (req_opts.resources.project_trust_override != c.project_trust_override) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "keyed session '" + sess.key +
-              "' Project Trust mismatch (--approve/--no-approve)");
-    }
-    if (req_opts.resources.no_context_files != c.no_context_files) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "keyed session '" + sess.key +
-              "' resource configuration mismatch (--no-context-files)");
-    }
-    if (req_opts.resources.system_prompt != c.system_prompt ||
-        req_opts.resources.append_system_prompt != c.append_system_prompt ||
-        req_opts.host_instructions != c.host_instructions ||
-        req_opts.host_system_suffix != c.host_system_suffix) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key +
-                            "' system prompt / host instructions mismatch");
-    }
-    if (req_opts.resources.no_skills != c.no_skills ||
-        req_opts.resources.additional_skill_paths != c.additional_skill_paths ||
-        req_opts.resources.disabled_skills != c.disabled_skills) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key +
-                            "' resource configuration mismatch (--no-skills)");
-    }
-    if (req_opts.resources.no_prompt_templates != c.no_prompt_templates ||
-        req_opts.resources.additional_prompt_template_paths !=
-            c.additional_prompt_template_paths) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "keyed session '" + sess.key +
-              "' resource configuration mismatch (--no-prompt-templates)");
-    }
-    if (req_opts.resources.no_themes != c.no_themes ||
-        req_opts.resources.additional_theme_paths != c.additional_theme_paths) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key +
-                            "' resource configuration mismatch (--no-themes)");
-    }
-    if (req_opts.mcp_mode != c.mcp_mode) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "keyed session '" + sess.key + "' mcp_mode mismatch");
-    }
-    return pike::Ok();
-  }
-
-  static bool MatchesSessionOpenTarget(const ResidentSession& sess,
-                                       const pike::session::ReadModelBase& snap,
-                                       std::string_view req_arg) {
-    if (!snap.session_id.empty() && req_arg == snap.session_id) return true;
-    if (!sess.creation.session_arg.empty() &&
-        req_arg == sess.creation.session_arg) {
-      return true;
-    }
-    if (snap.session_locator.empty()) return false;
-    if (req_arg == snap.session_locator) return true;
-    return req_arg.ends_with(".jsonl") &&
-           pike::config::CanonicalizePath(req_arg) ==
-               pike::config::CanonicalizePath(snap.session_locator);
-  }
-
-  pike::Status CheckReuseCompatibility(
-      const ResidentSession& sess, const pike::session::ReadModelBase& snap,
-      const daemon_detail::DaemonRequestWire& req,
-      const pike::frontend::SessionSpec& spec) const {
-    PIKE_ASSIGN_OR_RETURN(const auto req_opts,
-                          spec.ToChannelOptions(options.runtime));
-    if (!spec.cwd.empty()) {
-      const std::string req_cwd = pike::config::CanonicalizePath(spec.cwd);
-      if (req_cwd != sess.creation.canonical_cwd) {
-        return pike::Fail(
-            pike::ErrorCode::kInvalidArgument,
-            "keyed session '" + sess.key + "' cwd mismatch (session='" +
-                sess.creation.canonical_cwd + "', request='" + req_cwd + "')");
-      }
-    }
-
-    if (req.session_spec.has_value() || req.session_mode.has_value()) {
-      using Mode = pike::session::SessionOpenSpec::Mode;
-      if (req_opts.session.mode == Mode::kFork) {
-        return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                          "keyed session '" + sess.key +
-                              "' cannot be reused with explicit --fork target");
-      }
-      if (req_opts.session.mode == Mode::kOpen &&
-          !MatchesSessionOpenTarget(sess, snap, spec.session_arg)) {
-        return pike::Fail(
-            pike::ErrorCode::kInvalidArgument,
-            "keyed session '" + sess.key + "' --session target mismatch");
-      }
-      if (req_opts.session.mode == Mode::kSessionId &&
-          spec.session_id != snap.session_id) {
-        return pike::Fail(
-            pike::ErrorCode::kInvalidArgument,
-            "keyed session '" + sess.key + "' --session-id mismatch");
-      }
-      if (req_opts.session.mode == Mode::kInMemory && snap.persisted) {
-        return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                          "keyed session '" + sess.key +
-                              "' is persisted and cannot be reused with "
-                              "--no-session");
-      }
-    }
-
-    if (!spec.session_dir.empty()) {
-      const std::string req_sdir =
-          pike::config::CanonicalizePath(spec.session_dir);
-      const std::string sess_sdir =
-          !sess.creation.canonical_session_dir.empty()
-              ? sess.creation.canonical_session_dir
-          : !sess.channel->SessionDir().empty()
-              ? pike::config::CanonicalizePath(sess.channel->SessionDir())
-              : std::string{};
-      if (req_sdir != sess_sdir) {
-        return pike::Fail(
-            pike::ErrorCode::kInvalidArgument,
-            "keyed session '" + sess.key + "' --session-dir mismatch");
-      }
-    }
-
-    if (req.session_spec.has_value() || req.has_runtime_flags) {
-      PIKE_TRY(CheckSpecProfileDrift(sess, req_opts));
-    }
-    return pike::Ok();
-  }
-
-  pike::Status ValidateAndApplyReuse(
-      const std::string& key, const daemon_detail::DaemonRequestWire& req,
-      const pike::frontend::SessionSpec& spec) {
+  pike::Status ValidateAndApplyReuse(const std::string& key,
+                                     const pike::frontend::SessionSpec& spec) {
     const auto weak = lifetime.Weak();
     auto lookup = [&]() -> ResidentSession* {
       const auto it = sessions.find(key);
@@ -1918,18 +1618,18 @@ struct DaemonServer::Impl {
     }
 
     const auto snap = sess->channel->Snapshot();
-    PIKE_TRY(CheckReuseCompatibility(*sess, snap, req, spec));
+    PIKE_TRY(pike::frontend::CheckSessionReuseCompatibility(
+        sess->creation_spec, spec,
+        pike::frontend::SessionReuseTarget{
+            .key = sess->key,
+            .session_id = snap.session_id,
+            .session_locator = snap.session_locator,
+            .cwd = sess->cwd,
+            .session_dir = sess->channel->SessionDir(),
+            .persisted = snap.persisted,
+        }));
 
-    std::optional<pike::ai::ThinkingLevel> parsed_thinking;
-    if (spec.thinking.has_value()) {
-      parsed_thinking = pike::ai::ParseThinkingLevel(*spec.thinking);
-      if (!parsed_thinking.has_value()) {
-        return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                          "invalid thinking level '" + *spec.thinking + "'");
-      }
-    }
-
-    std::optional<pike::ai::ThinkingLevel> thinking_to_apply = parsed_thinking;
+    std::optional<pike::ai::ThinkingLevel> thinking_to_apply = spec.thinking;
     if (!spec.model.empty()) {
       std::string pattern = spec.model;
       if (!spec.provider.empty() && pattern.find('/') == std::string::npos) {
@@ -1939,7 +1639,7 @@ struct DaemonServer::Impl {
                             sess->channel->Models().Catalog().ResolveSelection(
                                 pike::ai::SelectionSpec{
                                     .model_pattern = pattern,
-                                    .explicit_thinking = parsed_thinking,
+                                    .explicit_thinking = spec.thinking,
                                     .provider_hint = spec.provider,
                                 }));
       thinking_to_apply = sel.thinking_level;
@@ -1978,15 +1678,10 @@ struct DaemonServer::Impl {
 
     if (spec.cache_retention.has_value() ||
         spec.prompt_cache_scope.has_value()) {
-      pike::session::SetCachePolicy cp{};
-      if (spec.cache_retention.has_value()) {
-        cp.cache_retention =
-            pike::ai::ParseCacheRetention(*spec.cache_retention);
-      }
-      if (spec.prompt_cache_scope.has_value()) {
-        cp.prompt_cache_scope =
-            pike::ai::ParsePromptCacheScope(*spec.prompt_cache_scope);
-      }
+      pike::session::SetCachePolicy cp{
+          .cache_retention = spec.cache_retention,
+          .prompt_cache_scope = spec.prompt_cache_scope,
+      };
       const auto st = sess->channel->Submit(pike::session::SessionCommand{cp});
       if (!weak.Alive()) {
         return pike::Fail(pike::ErrorCode::kCancelled,
@@ -2001,10 +1696,8 @@ struct DaemonServer::Impl {
     }
 
     if (spec.execution_policy.has_value()) {
-      PIKE_ASSIGN_OR_RETURN(auto ep, pike::frontend::DecodeExecutionPolicySpec(
-                                         *spec.execution_policy));
       const auto st = sess->channel->Submit(pike::session::SessionCommand{
-          pike::session::SetExecutionPolicy{.policy = std::move(ep)}});
+          pike::session::SetExecutionPolicy{.policy = *spec.execution_policy}});
       if (!weak.Alive()) {
         return pike::Fail(pike::ErrorCode::kCancelled,
                           "daemon server stopped during policy update");
@@ -2289,7 +1982,7 @@ struct DaemonServer::Impl {
         ephemeral ? ("__ephemeral_" + std::to_string(++next_ephemeral_id))
                   : req.key;
     bool reused = false;
-    auto sess = OpenOrReuseSession(key, req, spec, ephemeral, reused);
+    auto sess = OpenOrReuseSession(key, spec, ephemeral, reused);
     if (!weak.Alive()) return std::nullopt;
     if (!sess.has_value()) {
       const std::string_view phase = sess.error().code == pike::ErrorCode::kBusy
@@ -2301,7 +1994,7 @@ struct DaemonServer::Impl {
       return std::nullopt;
     }
     if (reused) {
-      const auto v = ValidateAndApplyReuse(key, req, spec);
+      const auto v = ValidateAndApplyReuse(key, spec);
       if (!weak.Alive()) return std::nullopt;
       if (!v.has_value()) {
         SendLine(cid, daemon_detail::MakeErrorResponse(
@@ -2360,8 +2053,15 @@ struct DaemonServer::Impl {
                         "daemon_run requires non-empty 'prompt' or 'prompts'"));
       return;
     }
-    const auto spec = daemon_detail::ResolveRequestSessionSpec(
-        req, options.runtime, /*is_host_attach=*/false);
+    const auto spec_res =
+        daemon_detail::ResolveRequestSessionSpec(req, options.runtime.spec);
+    if (!spec_res.has_value()) {
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_run", spec_res.error().message, {},
+                        ErrorCodeSnakeName(spec_res.error().code)));
+      return;
+    }
+    const auto& spec = *spec_res;
     auto acquired = AcquireSessionForClient(cid, req, spec, "daemon_run");
     if (!acquired.has_value()) return;
     const std::string key = std::move(acquired->key);
@@ -2463,16 +2163,16 @@ struct DaemonServer::Impl {
       return;
     }
 
-    const auto spec = daemon_detail::ResolveRequestSessionSpec(
-        req, options.runtime, /*is_host_attach=*/true);
-    const auto proj =
-        pike::frontend::ParseHistoryProjection(spec.history_projection);
-    if (!proj.has_value()) {
+    const auto spec_res =
+        daemon_detail::ResolveRequestSessionSpec(req, options.runtime.spec);
+    if (!spec_res.has_value()) {
       SendLine(cid, daemon_detail::MakeErrorResponse(
-                        req.id, "daemon_attach", proj.error().message, {},
-                        ErrorCodeSnakeName(proj.error().code)));
+                        req.id, "daemon_attach", spec_res.error().message, {},
+                        ErrorCodeSnakeName(spec_res.error().code)));
       return;
     }
+    const auto& spec = *spec_res;
+    const pike::frontend::HistoryProjection proj = spec.history_projection;
 
     auto acquired = AcquireSessionForClient(cid, req, spec, "daemon_attach");
     if (!acquired.has_value()) return;
@@ -2534,7 +2234,7 @@ struct DaemonServer::Impl {
           ForEachHostCapability([&](std::string_view cap) { w.Elem(cap); });
           w.EndArray();
           w.Field("history_projection",
-                  pike::frontend::HistoryProjectionName(*proj));
+                  pike::frontend::HistoryProjectionName(proj));
           if (!warnings.empty()) {
             w.StrArrayField("warnings", warnings);
           }
@@ -2567,7 +2267,7 @@ struct DaemonServer::Impl {
                             "daemon no longer alive");
         });
     if (!req.defer_snapshot_until_initialize) {
-      post_it->second->host_endpoint->Start(*proj);
+      post_it->second->host_endpoint->Start(proj);
     }
   }
 
@@ -2624,9 +2324,9 @@ struct DaemonServer::Impl {
                 .up_to_entry_id = req.up_to_entry_id,
                 .target_cwd = req.target_cwd,
                 .target_session_dir =
-                    req.session_dir.empty()
+                    (!req.session_dir.has_value() || req.session_dir->empty())
                         ? std::nullopt
-                        : std::optional<std::string>{req.session_dir},
+                        : req.session_dir,
             },
     };
     const auto res = ForkSessionSnapshotImpl(freq);
@@ -2733,12 +2433,20 @@ struct DaemonServer::Impl {
                           "daemon_open_session requires non-empty 'key'"));
         return;
       }
-      const auto spec = daemon_detail::ResolveRequestSessionSpec(
-          req, options.runtime, /*is_host_attach=*/false);
+      const auto spec_res =
+          daemon_detail::ResolveRequestSessionSpec(req, options.runtime.spec);
+      if (!spec_res.has_value()) {
+        SendLine(cid,
+                 daemon_detail::MakeErrorResponse(
+                     req.id, "daemon_open_session", spec_res.error().message,
+                     {}, ErrorCodeSnakeName(spec_res.error().code)));
+        return;
+      }
+      const auto& spec = *spec_res;
       const auto weak = lifetime.Weak();
       bool reused = false;
       auto sess =
-          OpenOrReuseSession(req.key, req, spec, /*ephemeral=*/false, reused);
+          OpenOrReuseSession(req.key, spec, /*ephemeral=*/false, reused);
       if (!weak.Alive()) return;
       if (!sess.has_value()) {
         SendLine(cid, daemon_detail::MakeErrorResponse(
@@ -2747,7 +2455,7 @@ struct DaemonServer::Impl {
         return;
       }
       if (reused) {
-        const auto v = ValidateAndApplyReuse(req.key, req, spec);
+        const auto v = ValidateAndApplyReuse(req.key, spec);
         if (!weak.Alive()) return;
         if (!v.has_value()) {
           SendLine(cid, daemon_detail::MakeErrorResponse(
@@ -2925,10 +2633,10 @@ struct DaemonServer::Impl {
   void HandleDaemonProbe(std::uint64_t cid,
                          const daemon_detail::DaemonRequestWire& req) {
     ProbeOptions probe_opts{
-        .cwd = req.cwd,
-        .config_dir = options.runtime.resources.config_dir,
+        .cwd = req.cwd.value_or(""),
+        .config_dir = options.runtime.spec.config_dir,
         .refresh = req.refresh,
-        .offline = req.offline.value_or(options.runtime.offline),
+        .offline = req.offline.value_or(options.runtime.spec.offline),
         .project_trust_override = req.project_trust_override,
     };
     LaunchDaemonProbeTask<ProbeResultWire>(
@@ -2941,7 +2649,7 @@ struct DaemonServer::Impl {
 
   void HandleDaemonWorkspaceSnapshot(
       std::uint64_t cid, const daemon_detail::DaemonRequestWire& req) {
-    if (req.cwd.empty()) {
+    if (!req.cwd.has_value() || req.cwd->empty()) {
       SendLine(cid, daemon_detail::MakeErrorResponse(
                         req.id, "daemon_workspace_snapshot",
                         "daemon_workspace_snapshot requires non-empty 'cwd'",
@@ -2949,10 +2657,10 @@ struct DaemonServer::Impl {
       return;
     }
     WorkspaceSnapshotOptions ws_opts{
-        .cwd = req.cwd,
-        .config_dir = options.runtime.resources.config_dir,
+        .cwd = *req.cwd,
+        .config_dir = options.runtime.spec.config_dir,
         .refresh = req.refresh,
-        .offline = req.offline.value_or(options.runtime.offline),
+        .offline = req.offline.value_or(options.runtime.spec.offline),
         .project_trust_override = req.project_trust_override,
     };
     LaunchDaemonProbeTask<ProbeWorkspaceWire>(
@@ -4083,7 +3791,7 @@ std::optional<int> TryRunViaDaemon(std::string_view config_dir_override,
 std::optional<int> TryRunPrintViaDaemon(const PrintOptions& options,
                                         const DaemonRouteOptions& route) {
   return daemon_detail::TryRunViaDaemon(
-      options.runtime.resources.config_dir, route,
+      options.runtime.spec.config_dir, route,
       [&](pike::EventLoop& loop, pike::UniqueFd fd) {
         const std::string req_json = daemon_detail::BuildDaemonPrintRunRequest(
             options, route.session_key);
@@ -4136,7 +3844,7 @@ pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
     std::span<const std::string_view> args, bool env_offline) {
   DaemonStartPlan plan{};
   plan.options.install_signal_handlers = true;
-  plan.options.runtime.offline = env_offline;
+  plan.options.runtime.spec.offline = env_offline;
   std::optional<std::string> thinking_arg;
   std::optional<std::string> idle_ttl_arg;
   std::optional<std::string> max_sessions_arg;
@@ -4153,25 +3861,23 @@ pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
       detail::ArgSpec::Opt("--parent-pid", &parent_pid_arg),
       detail::ArgSpec::Flag("--parent-eof-stdin", &parent_eof_stdin),
       detail::ArgSpec::Opt("--parent-fd", &parent_fd_arg),
-      detail::ArgSpec::Str("--provider",
-                           &plan.options.runtime.provider_override),
-      detail::ArgSpec::Str("--model", &plan.options.runtime.model_pattern),
-      detail::ArgSpec::Str("--api-key", &plan.options.runtime.api_key_override),
+      detail::ArgSpec::Str("--provider", &plan.options.runtime.spec.provider),
+      detail::ArgSpec::Str("--model", &plan.options.runtime.spec.model),
+      detail::ArgSpec::Str("--api-key", &plan.options.runtime.spec.api_key),
       detail::ArgSpec::Opt("--thinking", &thinking_arg),
-      detail::ArgSpec::Flag("--offline", &plan.options.runtime.offline),
-      detail::ArgSpec::Flag("--no-tools", &plan.options.runtime.tools.no_tools,
+      detail::ArgSpec::Flag("--offline", &plan.options.runtime.spec.offline),
+      detail::ArgSpec::Flag("--no-tools", &plan.options.runtime.spec.no_tools,
                             "-nt"),
-      detail::ArgSpec::Flag("--no-mcp", &plan.options.runtime.tools.no_mcp),
+      detail::ArgSpec::Flag("--no-mcp", &plan.options.runtime.spec.no_mcp),
       detail::ArgSpec::Flag("--no-context-files",
-                            &plan.options.runtime.resources.no_context_files,
-                            "-nc"),
-      detail::ArgSpec::Flag("--no-skills",
-                            &plan.options.runtime.resources.no_skills, "-ns"),
+                            &plan.options.runtime.spec.no_context_files, "-nc"),
+      detail::ArgSpec::Flag("--no-skills", &plan.options.runtime.spec.no_skills,
+                            "-ns"),
       detail::ArgSpec::Flag("--no-prompt-templates",
-                            &plan.options.runtime.resources.no_prompt_templates,
+                            &plan.options.runtime.spec.no_prompt_templates,
                             "-np"),
       detail::ArgSpec::Flag("--no-themes",
-                            &plan.options.runtime.resources.no_themes),
+                            &plan.options.runtime.spec.no_themes),
   }};
   PIKE_ASSIGN_OR_RETURN(
       const auto parsed,
@@ -4193,7 +3899,7 @@ pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
           pike::ErrorCode::kInvalidArgument,
           "Error: invalid thinking level '" + *thinking_arg + "'");
     }
-    plan.options.runtime.thinking_level = lvl;
+    plan.options.runtime.spec.thinking = lvl;
   }
   if (idle_ttl_arg.has_value()) {
     PIKE_ASSIGN_OR_RETURN(plan.options.idle_ttl,
@@ -4314,8 +4020,11 @@ int RunDaemonClientCommand(std::string_view sub,
     req.Field("type", "daemon_run");
     req.Field("prompt", prompt);
     if (!key.empty()) req.Field("key", key);
+    req.BeginObject("session_spec");
+    if (key.empty()) req.Field("session_mode", "in_memory");
     if (!cwd.empty()) req.Field("cwd", cwd);
     if (!model.empty()) req.Field("model", model);
+    req.EndObject();
   }
   req.EndObject();
 
