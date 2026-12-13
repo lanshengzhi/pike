@@ -510,8 +510,10 @@ TEST_CASE(
                                     "store('del_before_cmp', undefined); "
                                     "return 'deleted';")}),
              TextTurn("turn-2-text " + std::string(400, 'b')),
-             // Summary response for CompactSession.
+             // Summary responses for CompactSession (split turn: history +
+             // turn prefix).
              TextTurn("compacted summary text"),
+             TextTurn("split turn prefix summary"),
              // Post-compaction turn reads pre-compaction store.
              ToolTurn({CodemodeCall(
                  "cm_post_cmp",

@@ -969,3 +969,230 @@ TEST_CASE("PromptRun: prompt_dropped and active-branch turn_id lookup") {
     CHECK(*has_t1);
   }
 }
+
+TEST_CASE(
+    "PromptRun: truncated FinishReason::kLength tool-call safety and "
+    "overflow/length recovery") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+
+  SUBCASE(
+      "FinishReason::kLength with tool calls skips execution, commits "
+      "synthetic error tool results, and continues loop") {
+    const std::string side_effect = ws.Path() + "/should-not-exist.txt";
+    const std::string good_file = ws.Path() + "/reissued.txt";
+
+    MockTurn truncated_turn{
+        .events = {
+            TextDelta{"starting writes"},
+            MakeToolCall(
+                "tc_trunc_1", "write",
+                R"({"path":"should-not-exist.txt","content":"truncated"})", 0),
+            BashCall("tc_trunc_2", "touch '" + side_effect + "'"),
+            StreamFinished{.reason = FinishReason::kLength},
+        }};
+    MockTurn recovered_tool_turn = ToolTurn(
+        {MakeToolCall("tc_good", "write",
+                      R"({"path":"reissued.txt","content":"complete"})", 0)});
+
+    SessionCoordinator::Config cfg{.model = "mock-model"};
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {std::move(truncated_turn), std::move(recovered_tool_turn),
+                   TextTurn("re-issued and succeeded")}},
+        "s-trunc-tools",
+        cfg};
+
+    std::vector<std::string> started_ids;
+    auto sub = OnPatch<ToolStarted>(run.coordinator, [&](const auto& p) {
+      started_ids.push_back(p.tool.tool_call_id);
+    });
+
+    REQUIRE(PromptSync(loop, run.coordinator, "write file").has_value());
+    sub.Reset();
+
+    // Truncated tool calls must NEVER have been executed.
+    std::error_code ec;
+    CHECK_FALSE(std::filesystem::exists(side_effect, ec));
+    CHECK(std::filesystem::exists(good_file, ec));
+    CHECK(started_ids == std::vector<std::string>{"tc_good"});
+
+    // Both truncated calls received synthetic error ToolExecutionRecords.
+    std::vector<ToolExecutionRecord> tool_recs;
+    for (const auto& rec : run.coordinator.Snapshot().records) {
+      if (const auto* t = std::get_if<ToolExecutionRecord>(rec.record.get())) {
+        tool_recs.push_back(*t);
+      }
+    }
+    REQUIRE(tool_recs.size() == 3U);
+    CHECK(tool_recs[0].tool_call_id == "tc_trunc_1");
+    CHECK_FALSE(tool_recs[0].success);
+    CHECK(tool_recs[0].content.find("output token limit") != std::string::npos);
+    CHECK(tool_recs[1].tool_call_id == "tc_trunc_2");
+    CHECK_FALSE(tool_recs[1].success);
+    CHECK(tool_recs[1].content.find("output token limit") != std::string::npos);
+    CHECK(tool_recs[2].tool_call_id == "tc_good");
+    CHECK(tool_recs[2].success);
+
+    // Next turn request carried the synthetic tool error results to the model.
+    const auto reqs = run.models.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 3U);
+    const auto count_trunc_results =
+        std::ranges::count_if(reqs[1].messages, [](const auto& m) {
+          return m.role == MessageRole::kTool &&
+                 (m.tool_call_id == "tc_trunc_1" ||
+                  m.tool_call_id == "tc_trunc_2");
+        });
+    CHECK(count_trunc_results == 2);
+    CHECK(LastAssistantText(run.coordinator.Snapshot()) ==
+          "re-issued and succeeded");
+  }
+
+  SUBCASE(
+      "silent overflow (input + cache_read + cache_write > context_window) "
+      "preserves response and triggers bounded reactive compaction") {
+    SessionCoordinator::Config cfg{.model = "silent-m", .provider = "gw"};
+    cfg.compaction.enabled = true;
+    cfg.compaction.reserve_tokens = 16'000;
+    cfg.compaction.keep_recent_tokens = 1;
+    cfg.recovery.max_compactions = 1;
+    SessionTestFixture::Run run{
+        loop,
+        pipe,
+        {.turns = {UsageTurn("completed despite overflow",
+                             {.input = 40'000,
+                              .output = 200,
+                              .cache_read = 55'000,
+                              .cache_write = 10'000,
+                              .total_tokens = 105'200}),
+                   TextTurn("SILENT-OVERFLOW-SUM")},
+         .models = {{.id = "silent-m",
+                     .provider = "gw",
+                     .context_window = 100'000,
+                     .max_output_tokens = 8192}}},
+        "s-silent-overflow",
+        cfg};
+
+    std::vector<CompactionStarted> started;
+    std::vector<CompactionCompleted> completed;
+    auto sub_s = OnPatch<CompactionStarted>(
+        run.coordinator, [&](const auto& p) { started.push_back(p); });
+    auto sub_c = OnPatch<CompactionCompleted>(
+        run.coordinator, [&](const auto& p) { completed.push_back(p); });
+
+    REQUIRE(PromptSync(loop, run.coordinator, "big context").has_value());
+    REQUIRE(started.size() == 1U);
+    CHECK(started[0].reason == "overflow");
+    CHECK(started[0].trigger == "reactive");
+    REQUIRE(completed.size() == 1U);
+    CHECK(completed[0].status == "completed");
+    CHECK(completed[0].trigger == "reactive");
+    CHECK(completed[0].summary.find("SILENT-OVERFLOW-SUM") !=
+          std::string::npos);
+
+    // Completed assistant response was preserved before the compaction record.
+    CHECK(LastAssistantText(run.coordinator.Snapshot()) ==
+          "completed despite overflow");
+    REQUIRE(Boundaries(run.coordinator.Snapshot()).size() == 1U);
+  }
+
+  SUBCASE(
+      "recoverable FinishReason::kLength triggers reactive compaction and "
+      "retry, bounded by max_compactions, while full-output kLength does not") {
+    // 1. Recoverable length stop (output 120 < max_output_tokens 8192) compacts
+    //    and retries cleanly.
+    {
+      MockTurn short_length{
+          .events = {
+              TextDelta{"cut off"},
+              TokenUsage{
+                  .input = 80'000, .output = 120, .total_tokens = 80'120},
+              StreamFinished{.reason = FinishReason::kLength}}};
+      SessionCoordinator::Config cfg{.model = "len-m", .provider = "gw"};
+      cfg.compaction.enabled = true;
+      cfg.compaction.keep_recent_tokens = 10;
+      cfg.recovery.max_compactions = 2;
+      SessionTestFixture::Run run{
+          loop,
+          pipe,
+          {.turns = {TextTurn("ans 1"), TextTurn("ans 2"),
+                     std::move(short_length), TextTurn("LEN-RECOVERY-SUM"),
+                     TextTurn("full recovered reply")},
+           .models = {{.id = "len-m",
+                       .provider = "gw",
+                       .context_window = 100'000,
+                       .max_output_tokens = 8192}}},
+          "s-recoverable-length",
+          cfg};
+      REQUIRE(PromptSync(loop, run.coordinator, "req 1").has_value());
+      REQUIRE(PromptSync(loop, run.coordinator, "req 2").has_value());
+      REQUIRE(PromptSync(loop, run.coordinator, "req 3").has_value());
+      REQUIRE(Boundaries(run.coordinator.Snapshot()).size() == 1U);
+      CHECK(Boundaries(run.coordinator.Snapshot())[0].summary.find(
+                "LEN-RECOVERY-SUM") != std::string::npos);
+      CHECK(LastAssistantText(run.coordinator.Snapshot()) ==
+            "full recovered reply");
+    }
+
+    // 2. Persistent recoverable kLength is strictly bounded by max_compactions
+    //    and cannot loop infinitely.
+    {
+      auto make_len = [] {
+        return MockTurn{
+            .events = {
+                TextDelta{"still cut"},
+                TokenUsage{
+                    .input = 80'000, .output = 50, .total_tokens = 80'050},
+                StreamFinished{.reason = FinishReason::kLength}}};
+      };
+      SessionCoordinator::Config cfg{.model = "len-m", .provider = "gw"};
+      cfg.compaction.enabled = true;
+      cfg.compaction.keep_recent_tokens = 10;
+      cfg.recovery.max_compactions = 1;
+      SessionTestFixture::Run run{
+          loop,
+          pipe,
+          {.turns = {TextTurn("ans 1"), make_len(), TextTurn("BOUNDED-SUM"),
+                     make_len()},
+           .models = {{.id = "len-m",
+                       .provider = "gw",
+                       .context_window = 100'000,
+                       .max_output_tokens = 8192}}},
+          "s-bounded-length",
+          cfg};
+      REQUIRE(PromptSync(loop, run.coordinator, "req 1").has_value());
+      REQUIRE(PromptSync(loop, run.coordinator, "req 2").has_value());
+      CHECK(Boundaries(run.coordinator.Snapshot()).size() == 1U);
+      CHECK(LastAssistantText(run.coordinator.Snapshot()) == "still cut");
+    }
+
+    // 3. Non-recoverable kLength (output >= max_output_tokens) does NOT trigger
+    //    overflow compaction.
+    {
+      MockTurn full_length{
+          .events = {
+              TextDelta{"maxed out"},
+              TokenUsage{
+                  .input = 10'000, .output = 8192, .total_tokens = 18'192},
+              StreamFinished{.reason = FinishReason::kLength}}};
+      SessionCoordinator::Config cfg{.model = "len-m", .provider = "gw"};
+      cfg.compaction.enabled = true;
+      cfg.compaction.keep_recent_tokens = 10;
+      SessionTestFixture::Run run{
+          loop,
+          pipe,
+          {.turns = {TextTurn("ans 1"), std::move(full_length)},
+           .models = {{.id = "len-m",
+                       .provider = "gw",
+                       .context_window = 100'000,
+                       .max_output_tokens = 8192}}},
+          "s-full-length",
+          cfg};
+      REQUIRE(PromptSync(loop, run.coordinator, "req 1").has_value());
+      REQUIRE(PromptSync(loop, run.coordinator, "req 2").has_value());
+      CHECK(Boundaries(run.coordinator.Snapshot()).empty());
+      CHECK(LastAssistantText(run.coordinator.Snapshot()) == "maxed out");
+    }
+  }
+}

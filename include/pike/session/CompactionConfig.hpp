@@ -19,15 +19,24 @@ inline constexpr std::size_t kEstimatedTokensPerImage = 1'200;
 struct CompactionConfig {
   bool enabled{true};
   std::size_t context_window_tokens{0};
+  std::size_t max_output_tokens{0};
   std::size_t reserve_tokens{16384};
   std::size_t keep_recent_tokens{20000};
   std::map<std::string, pike::config::CompactionModelOverride>
       model_overrides{};
   std::uint32_t max_proactive_compactions{2};
 
-  std::size_t max_record_bytes{4096};
-  std::size_t max_digest_bytes{32768};
-  std::size_t max_summary_bytes{8192};
+  // Maximum bytes kept per individual tool result in summarization transcripts
+  // before truncating with a trailing marker.
+  std::size_t max_tool_result_bytes{2000};
+  // Optional explicit per-record byte cap (0 = no cap beyond tool results).
+  std::size_t max_record_bytes{0};
+  // Optional explicit digest byte cap (0 = auto-scale from context_window -
+  // reserve_tokens).
+  std::size_t max_digest_bytes{0};
+  // Optional explicit summary byte cap (0 = uncapped, bounded only by model
+  // output capacity).
+  std::size_t max_summary_bytes{0};
 
   // Resolves effective per-model token budgets (`provider/modelId` exact key),
   // falling back independently per field to the ordinary settings without

@@ -123,7 +123,7 @@ std::optional<std::string> ApplyDefaultThinkingFromSettings(
 }
 
 void RebuildSystemPromptForSnapshot(
-    SessionCoordinator::Config& config,
+    SessionCoordinator::Config& config, const pike::ai::ModelRuntime& models,
     const pike::tools::ToolPipeline& pipeline,
     const pike::config::ResourceSnapshot& snapshot, bool has_mcp_tools = false,
     std::string mcp_servers_section = {}) {
@@ -137,6 +137,22 @@ void RebuildSystemPromptForSnapshot(
       tool_snippets.emplace(schema.name, std::string{snippet});
     }
   }
+  std::string model_id = config.model;
+  std::string model_name;
+  std::string model_provider = config.provider;
+  if (!config.model.empty()) {
+    if (const auto info = models.Catalog().ResolveModel(config.model)) {
+      if (!info->id.empty()) {
+        model_id = info->id;
+      }
+      if (!info->name.empty()) {
+        model_name = info->name;
+      }
+      if (!info->provider.empty()) {
+        model_provider = info->provider;
+      }
+    }
+  }
   config.system_prompt_sections = pike::config::BuildSystemPromptSections({
       .custom_prompt = snapshot.system_prompt,
       .append_system_prompt = JoinNonEmpty(snapshot.append_system_prompt),
@@ -145,6 +161,9 @@ void RebuildSystemPromptForSnapshot(
       .tool_snippets = std::move(tool_snippets),
       .has_mcp_tools = has_mcp_tools,
       .mcp_servers_section = std::move(mcp_servers_section),
+      .model_name = std::move(model_name),
+      .model_id = std::move(model_id),
+      .model_provider = std::move(model_provider),
       .cwd = snapshot.cwd,
       .context_files = snapshot.context_files,
       .skills = snapshot.skills,
@@ -217,6 +236,10 @@ void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
   config.compaction.context_window_tokens =
       info.context_window > 0 ? static_cast<std::size_t>(info.context_window)
                               : 0;
+  config.compaction.max_output_tokens =
+      info.max_output_tokens > 0
+          ? static_cast<std::size_t>(info.max_output_tokens)
+          : 0;
 }
 
 pike::ai::CacheRetention ResolveEffectiveCacheRetention(
@@ -361,7 +384,7 @@ ReadModelBase BuildInitialReadModel(
       ApplySettingsToConfig(config, snapshot->settings.merged);
       initial_thinking = ApplyDefaultThinkingFromSettings(
           config, snapshot->settings.merged, history.entries().empty());
-      RebuildSystemPromptForSnapshot(config, pipeline, *snapshot);
+      RebuildSystemPromptForSnapshot(config, models, pipeline, *snapshot);
       current_resources = std::move(*snapshot);
     }
   } else if (const std::string_view host_inst =
@@ -399,6 +422,10 @@ ReadModelBase BuildInitialReadModel(
     config.model = ctx.model_id;
     if (const auto info = models.Catalog().ResolveModel(config.model)) {
       ApplyModelMetadataToConfig(config, *info);
+    }
+    if (current_resources) {
+      RebuildSystemPromptForSnapshot(config, models, pipeline,
+                                     *current_resources);
     }
   }
   const std::string resolved_thinking =
@@ -1802,7 +1829,7 @@ void SessionCoordinator::Impl::ApplySettingsToRuntime(
 void SessionCoordinator::Impl::RebuildSystemPromptSections() {
   if (current_resources) {
     coord_detail::RebuildSystemPromptForSnapshot(
-        config, pipeline, *current_resources, HasMcpTools(),
+        config, models, pipeline, *current_resources, HasMcpTools(),
         RenderMcpServersSection());
   }
 }
@@ -1813,8 +1840,9 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
   ApplySettingsToRuntime(merged);
   auto updated_thinking = coord_detail::ApplyDefaultThinkingFromSettings(
       config, merged, history.entries().empty());
-  coord_detail::RebuildSystemPromptForSnapshot(
-      config, pipeline, snapshot, HasMcpTools(), RenderMcpServersSection());
+  coord_detail::RebuildSystemPromptForSnapshot(config, models, pipeline,
+                                               snapshot, HasMcpTools(),
+                                               RenderMcpServersSection());
   ++reload_generation;
   ReadResources projected =
       coord_detail::ProjectResources(snapshot, reload_generation);
@@ -1993,6 +2021,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       coord_detail::ApplyModelMetadataToConfig(config, *info);
     }
   }
+  RebuildSystemPromptSections();
   config.thinking =
       pike::ai::ParseThinkingLevel(next_thinking).value_or(baseline_thinking);
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
@@ -2459,6 +2488,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   if (const auto& eff = selected ? selected : selected_info) {
     coord_detail::ApplyModelMetadataToConfig(config, *eff);
   }
+  RebuildSystemPromptSections();
   const auto weak = lifetime.Weak();
   const std::string eff_scope{
       pike::ai::PromptCacheScopeName(EffectivePromptCacheScope())};
@@ -2525,6 +2555,9 @@ void SessionCoordinator::Impl::RefreshModelMetadata() {
   if (const auto info = models.Catalog().ResolveModel(config.model)) {
     const std::string prev = config.provider;
     coord_detail::ApplyModelMetadataToConfig(config, *info);
+    if (!HasCommittedGenesis()) {
+      RebuildSystemPromptSections();
+    }
     if (config.provider != prev) {
       Publish(SessionSettingsChanged{.provider = config.provider});
       if (!weak.Alive()) {
@@ -2533,6 +2566,7 @@ void SessionCoordinator::Impl::RefreshModelMetadata() {
     }
   } else {
     config.compaction.context_window_tokens = 0;
+    config.compaction.max_output_tokens = 0;
   }
   PublishUnknownContextDiagnosticIfChanged();
   if (weak.Alive()) {
@@ -2551,6 +2585,10 @@ void SessionCoordinator::Impl::ClearActiveModel() {
   config.model.clear();
   config.provider.clear();
   config.compaction.context_window_tokens = 0;
+  config.compaction.max_output_tokens = 0;
+  if (!HasCommittedGenesis()) {
+    RebuildSystemPromptSections();
+  }
   if (changed) {
     Publish(SessionSettingsChanged{.provider = std::string{},
                                    .model = std::string{}});
@@ -3156,7 +3194,10 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
              .model = config.model,
              .system_prompt = config.system_prompt,
              .fallback_tools = pipeline.ToolSchemas(),
-             .custom_instructions = std::move(instructions)},
+             .custom_instructions = std::move(instructions),
+             .loop = &loop,
+             .recovery = config.recovery,
+             .retry_enabled = config.auto_retry_enabled},
             [weak]() { return weak.Alive(); },
             [this](const ConversationRecord& rec) -> pike::Status {
               PIKE_TRY(CommitRecord(rec));
@@ -3343,7 +3384,8 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
 
 Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
     const std::string& target_id, const std::string& previous_leaf,
-    std::string summary, std::optional<pike::ai::TokenUsage> usage) {
+    std::string summary, std::optional<pike::ai::TokenUsage> usage,
+    std::string details_json) {
   const auto weak = lifetime.Weak();
   if (target_id.empty()) {
     history.ResetCursor();
@@ -3375,6 +3417,7 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
       coord_detail::ApplyModelMetadataToConfig(config, *info);
     }
   }
+  RebuildSystemPromptSections();
   config.thinking =
       pike::ai::ParseThinkingLevel(next_thinking).value_or(baseline_thinking);
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
@@ -3405,6 +3448,7 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
         .summary = std::move(summary),
         .source_branch_id = std::string{history.session_id()},
         .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
+        .details_json = std::move(details_json),
         .usage = std::move(usage),
         .provider = from_model ? config.provider : std::string{},
         .model = from_model ? config.model : std::string{},
@@ -3438,11 +3482,14 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
       .custom_instructions = value.summary_instructions,
       .reserve_tokens =
           broker.State().resources.settings.tui.branch_summary.reserve_tokens,
+      .loop = &loop,
+      .recovery = config.recovery,
+      .retry_enabled = config.auto_retry_enabled,
   };
   (void)active_branch_summary.Start(
       loop,
       [this, req = std::move(req)](pike::CancelToken token) mutable {
-        return ContextCompaction{config.compaction}.SummarizeBranch(
+        return ContextCompaction{EffectiveCompactionConfig()}.SummarizeBranch(
             history, models.Inference(), std::move(req), std::move(token));
       },
       [weak, sync_result, target_id = std::move(resolved_target_id),
@@ -3462,9 +3509,10 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         }
         auto done_res =
             *outcome
-                ? self->CompleteSwitchBranch(target_id, previous_leaf,
-                                             std::move((*outcome)->summary),
-                                             std::move((*outcome)->usage))
+                ? self->CompleteSwitchBranch(
+                      target_id, previous_leaf, std::move((*outcome)->summary),
+                      std::move((*outcome)->usage),
+                      std::move((*outcome)->details_json))
                 : self->CompleteSwitchBranch(target_id, previous_leaf, {},
                                              std::nullopt);
         self = weak.Get();

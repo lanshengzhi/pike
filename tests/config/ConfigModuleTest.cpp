@@ -665,6 +665,80 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     CHECK(d[0].name == "addendum");
   }
 
+  SUBCASE("Model identity section formats name, id, and provider") {
+    const auto none = BuildSystemPromptSections({.cwd = sub});
+    CHECK(std::ranges::find(none, "model", &SystemPromptSection::name) ==
+          none.end());
+
+    const auto full = BuildSystemPromptSections({
+        .model_name = "Claude Sonnet 4",
+        .model_id = "claude-sonnet-4",
+        .model_provider = "anthropic",
+        .cwd = sub,
+    });
+    const auto full_it =
+        std::ranges::find(full, "model", &SystemPromptSection::name);
+    REQUIRE(full_it != full.end());
+    CHECK(full_it->text ==
+          "<model>\nYou are powered by the model Claude Sonnet 4 (id: "
+          "claude-sonnet-4, provider: anthropic).\n</model>");
+
+    const auto same = BuildSystemPromptSections({
+        .model_name = "gpt-5",
+        .model_id = "gpt-5",
+        .model_provider = "openai",
+        .cwd = sub,
+    });
+    const auto same_it =
+        std::ranges::find(same, "model", &SystemPromptSection::name);
+    REQUIRE(same_it != same.end());
+    CHECK(same_it->text ==
+          "<model>\nYou are powered by the model gpt-5 (provider: "
+          "openai).\n</model>");
+
+    const auto id_only = BuildSystemPromptSections({
+        .model_id = "gemini-2.5-pro",
+        .model_provider = "google",
+        .cwd = sub,
+    });
+    const auto id_it =
+        std::ranges::find(id_only, "model", &SystemPromptSection::name);
+    REQUIRE(id_it != id_only.end());
+    CHECK(id_it->text ==
+          "<model>\nYou are powered by the model gemini-2.5-pro (provider: "
+          "google).\n</model>");
+
+    const auto delta = DiffSystemPromptSections(full, same);
+    REQUIRE(delta.size() == 1U);
+    CHECK(delta[0].name == "model");
+  }
+
+  SUBCASE("Context file discovery deduplicates symlinked dirs and files") {
+    const std::string real_repo = env.Root() + "/real-repo";
+    const std::string real_sub = real_repo + "/pkg";
+    CreateDirectories(real_sub);
+    WriteFileWithParents(real_repo + "/AGENTS.md", "shared-instructions");
+
+    // 1. Symlinked config dir pointing to real_repo.
+    const std::string sym_cfg = env.Root() + "/sym-config-dir";
+    REQUIRE(::symlink(real_repo.c_str(), sym_cfg.c_str()) == 0);
+    const auto from_sym_cfg = DiscoverContextFiles(real_sub, sym_cfg);
+    REQUIRE(from_sym_cfg.size() == 1U);
+    CHECK(from_sym_cfg[0].content == "shared-instructions");
+
+    // 2. Separate config dir with symlinked AGENTS.md pointing to
+    //    real_repo/AGENTS.md, plus sub/CLAUDE.md symlinked to the same file.
+    const std::string sep_cfg = env.Root() + "/sep-config-dir";
+    CreateDirectories(sep_cfg);
+    REQUIRE(::symlink((real_repo + "/AGENTS.md").c_str(),
+                      (sep_cfg + "/AGENTS.md").c_str()) == 0);
+    REQUIRE(::symlink((real_repo + "/AGENTS.md").c_str(),
+                      (real_sub + "/CLAUDE.md").c_str()) == 0);
+    const auto from_sym_files = DiscoverContextFiles(real_sub, sep_cfg);
+    REQUIRE(from_sym_files.size() == 1U);
+    CHECK(from_sym_files[0].content == "shared-instructions");
+  }
+
   SUBCASE("Bash fallback yields when any native search tool is selected") {
     auto rules = [](std::vector<std::string> selected_tools) {
       const auto sections = BuildSystemPromptSections(

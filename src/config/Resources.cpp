@@ -729,7 +729,7 @@ std::vector<ContextFile> DiscoverContextFiles(std::string_view cwd,
 
   if (!agent_dir.empty()) {
     if (auto ctx = res_detail::LoadContextFileFromDir(ResolvePath(agent_dir))) {
-      seen.insert(ctx->path);
+      seen.insert(CanonicalizePath(ctx->path));
       out.push_back(std::move(*ctx));
     }
   }
@@ -738,11 +738,13 @@ std::vector<ContextFile> DiscoverContextFiles(std::string_view cwd,
   const auto shadowed = res_detail::FindShadowedContextFile(resolved_cwd);
   for (std::string cur = resolved_cwd;;) {
     if (auto ctx = res_detail::LoadContextFileFromDir(cur)) {
-      const std::string canon_file =
+      const std::string canon_dir_file =
           (fs::path{CanonicalizePath(cur)} / fs::path{ctx->path}.filename())
               .string();
-      if ((!shadowed || canon_file != *shadowed) &&
-          seen.insert(ctx->path).second) {
+      const std::string canon_real_path = CanonicalizePath(ctx->path);
+      if ((!shadowed ||
+           (canon_dir_file != *shadowed && canon_real_path != *shadowed)) &&
+          seen.insert(canon_real_path).second) {
         ancestors.push_back(std::move(*ctx));
       }
     }
@@ -894,6 +896,33 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
   }
   if (!options.mcp_servers_section.empty()) {
     push_tagged("mcp_servers", options.mcp_servers_section);
+  }
+  const std::string_view model_name = pike::TrimAscii(options.model_name);
+  const std::string_view model_id = pike::TrimAscii(options.model_id);
+  const std::string_view model_provider =
+      pike::TrimAscii(options.model_provider);
+  if (!model_name.empty() || !model_id.empty()) {
+    const std::string_view display_name =
+        !model_name.empty() ? model_name : model_id;
+    std::string details;
+    if (!model_id.empty() && model_id != display_name) {
+      details += "id: ";
+      details += model_id;
+    }
+    if (!model_provider.empty()) {
+      if (!details.empty()) details += ", ";
+      details += "provider: ";
+      details += model_provider;
+    }
+    std::string model_body = "You are powered by the model ";
+    model_body += display_name;
+    if (!details.empty()) {
+      model_body += " (";
+      model_body += details;
+      model_body += ")";
+    }
+    model_body += ".";
+    push_tagged("model", std::move(model_body));
   }
   return sections;
 }

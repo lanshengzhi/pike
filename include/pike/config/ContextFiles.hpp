@@ -86,6 +86,10 @@ struct BuildSystemPromptOptions {
   bool has_mcp_tools{false};
   // Optional pre-rendered MCP servers summary section for `<mcp_servers>`.
   std::string mcp_servers_section{};
+  // Optional active model identity rendered as `<model>`.
+  std::string model_name{};
+  std::string model_id{};
+  std::string model_provider{};
   // Used to render repository Context File and Skill paths relative to cwd.
   // The cwd itself is delivered as an uncached system suffix, outside the
   // frozen system prompt, so equivalent workspaces share their cacheable

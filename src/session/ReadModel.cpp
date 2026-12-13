@@ -513,6 +513,9 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.recovery.phase = RecoveryPhase::kCompacting;
             next.recovery.retry_remaining_ms = 0;
             next.recovery.error_code = v.error_code;
+            next.streaming_text.clear();
+            next.streaming_reasoning.clear();
+            next.streaming_tool_calls.clear();
           },
           [&](const CompactionFinished&) {
             next.recovery.phase = RecoveryPhase::kIdle;

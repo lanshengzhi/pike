@@ -115,7 +115,7 @@ TEST_CASE("Compaction: manual, unknown-window diag, reactive, disabled") {
     });
     SessionCoordinator::Config cfg{.model = "opaque", .provider = "gw"};
     cfg.compaction.context_window_tokens = 0;
-    cfg.compaction.keep_recent_tokens = 11;
+    cfg.compaction.keep_recent_tokens = 7;
     auto c = OpenInMemorySession(loop, rt, pipe, "s-manual-diag", cfg);
     auto diags = [&] {
       return static_cast<std::size_t>(std::ranges::count_if(
@@ -289,7 +289,9 @@ TEST_CASE("Compaction: proactive, append-only, usage anchoring, overrides") {
       REQUIRE(PromptSync(loop, run.coordinator, "t2").has_value());
       const auto b = Boundaries(run.coordinator.Snapshot());
       REQUIRE(b.size() == 1);
-      CHECK(b[0].summary == "MEASURED SUMMARY");
+      CHECK(b[0].summary ==
+            "No prior history.\n\n---\n\n**Turn Context (split "
+            "turn):**\n\nMEASURED SUMMARY");
       CHECK(b[0].tokens_before == 85'000);
       REQUIRE(PromptSync(loop, run.coordinator, "t3").has_value());
       CHECK(Boundaries(run.coordinator.Snapshot()).size() == 1);
@@ -325,7 +327,8 @@ TEST_CASE("Compaction: proactive, append-only, usage anchoring, overrides") {
       REQUIRE(PromptSync(loop, run.coordinator, "p2").has_value());
       REQUIRE(Boundaries(run.coordinator.Snapshot()).size() == 1);
       CHECK(Boundaries(run.coordinator.Snapshot())[0].summary ==
-            "BIG MODEL SUMMARY");
+            "No prior history.\n\n---\n\n**Turn Context (split turn):**\n\nBIG "
+            "MODEL SUMMARY");
       REQUIRE(run.coordinator.Submit(SwitchModel{.model = "ordinary-1m"})
                   .has_value());
       REQUIRE(PromptSync(loop, run.coordinator, "p3").has_value());
@@ -454,7 +457,7 @@ TEST_CASE(
                     .context_window = 128000}},
     });
     SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
-    cfg.compaction.keep_recent_tokens = 11;
+    cfg.compaction.keep_recent_tokens = 7;
     auto c = OpenInMemorySession(loop, rt, pipe, "s-unified-manual", cfg);
 
     std::vector<CompactionStarted> started;
@@ -556,7 +559,9 @@ TEST_CASE(
     REQUIRE(completed.size() == 1);
     CHECK(completed[0].status == "completed");
     CHECK(completed[0].trigger == "proactive");
-    CHECK(completed[0].summary == "PROACTIVE-SUM");
+    CHECK(completed[0].summary ==
+          "No prior history.\n\n---\n\n**Turn Context (split "
+          "turn):**\n\nPROACTIVE-SUM");
     CHECK(completed[0].before_tokens == 85'000);
     CHECK(completed[0].after_tokens > 0);
     CHECK(completed[0].compacted_record_count >= 1);
@@ -597,5 +602,351 @@ TEST_CASE(
     CHECK(completed[0].status == "failed");
     CHECK(completed[0].trigger == "manual");
     CHECK(completed[0].error.find("summarizer boom") != std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Compaction & Branch Summary: file ops tracking, retry, caps, strict "
+    "validation, and split-turn") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+
+  SUBCASE(
+      "cumulative read_files/modified_files across compactions, codemode, "
+      "and branch summaries") {
+    WriteFileWithParents(ws.Path() + "/a.txt", "alpha\n");
+    WriteFileWithParents(ws.Path() + "/b.txt", "beta\n");
+    WriteFileWithParents(ws.Path() + "/c.txt", "gamma\n");
+    WriteFileWithParents(ws.Path() + "/d.txt", "delta\n");
+    WriteFileWithParents(ws.Path() + "/e.txt", "epsilon\n");
+    WriteFileWithParents(ws.Path() + "/f.txt", "zeta\n");
+    WriteFileWithParents(ws.Path() + "/g.txt", "eta\n");
+    WriteFileWithParents(ws.Path() + "/cm_read.txt", "cm-r\n");
+    WriteFileWithParents(ws.Path() + "/cm_edit.txt", "cm-old\n");
+
+    auto rt = ModelRuntime::CreateMock({
+        .turns =
+            {
+                // Turn 1: read a, read b, write b (b becomes modified), edit c,
+                // read_many [d, e], edit_many [f], plus codemode nested calls.
+                ToolTurn({
+                    MakeToolCall("c1", "read", R"({"path":"a.txt"})", 0),
+                    MakeToolCall("c2", "read", R"({"path":"b.txt"})", 1),
+                    MakeToolCall("c3", "write",
+                                 R"({"path":"b.txt","content":"beta2\n"})", 2),
+                    MakeToolCall(
+                        "c4", "edit",
+                        R"({"path":"c.txt","old_text":"gamma","new_text":"GAMMA"})",
+                        3),
+                    MakeToolCall("c5", "read_many",
+                                 R"({"paths":["d.txt","e.txt"]})", 4),
+                    MakeToolCall(
+                        "c6", "edit_many",
+                        R"({"files":[{"path":"f.txt","edits":[{"old_text":"zeta","new_text":"ZETA"}]}]})",
+                        5),
+                    CodemodeCall(
+                        "c6_cm",
+                        "tools.read({path:'cm_read.txt'}); "
+                        "tools.edit({path:'cm_edit.txt',old_text:'cm-old',"
+                        "new_text:'cm-new'}); return 'ok';"),
+                }),
+                TextTurn("turn 1 complete " + std::string(120, 'x')),
+                // Turn 2: tail turn kept during compaction 1.
+                TextTurn("turn 2 tail " + std::string(120, 'y')),
+                // Compaction 1 summary.
+                TextTurn("COMPACT-1"),
+                // Turn 3: edit a.txt (previously read-only -> moves to
+                // modified) and read g.txt.
+                ToolTurn({
+                    MakeToolCall(
+                        "c7", "edit",
+                        R"({"path":"a.txt","old_text":"alpha","new_text":"ALPHA"})",
+                        0),
+                    MakeToolCall("c8", "read", R"({"path":"g.txt"})", 1),
+                }),
+                TextTurn("turn 3 complete " + std::string(120, 'z')),
+                // Turn 4: tail turn kept during compaction 2.
+                TextTurn("turn 4 tail " + std::string(120, 'w')),
+                // Compaction 2 summary.
+                TextTurn("COMPACT-2"),
+            },
+        .models = {{.id = "mock-model",
+                    .provider = "mock",
+                    .context_window = 128000}},
+    });
+    SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
+    cfg.compaction.keep_recent_tokens = 20;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-file-ops", cfg);
+
+    REQUIRE(PromptSync(loop, *c, "step 1").has_value());
+    REQUIRE(PromptSync(loop, *c, "step 2").has_value());
+    REQUIRE(c->Submit(CompactSession{}).has_value());
+
+    const auto b1 = Boundaries(c->Snapshot());
+    REQUIRE(b1.size() == 1U);
+    CheckHas(b1[0].summary, "COMPACT-1");
+    CheckHas(b1[0].summary,
+             "<read-files>\na.txt\ncm_read.txt\nd.txt\ne.txt\n</read-files>");
+    CheckHas(b1[0].summary,
+             "<modified-files>\nb.txt\nc.txt\ncm_edit.txt\nf.txt\n</"
+             "modified-files>");
+    auto json_strings = [](const json::Value& obj, std::string_view key) {
+      std::vector<std::string> out;
+      for (const auto& item : RequireArray(obj, key)) {
+        REQUIRE(item.AsString() != nullptr);
+        out.push_back(*item.AsString());
+      }
+      return out;
+    };
+
+    const auto d1 = ParseJson(b1[0].details_json);
+    CHECK(json_strings(d1, "read_files") ==
+          std::vector<std::string>{"a.txt", "cm_read.txt", "d.txt", "e.txt"});
+    CHECK(json_strings(d1, "modified_files") ==
+          std::vector<std::string>{"b.txt", "c.txt", "cm_edit.txt", "f.txt"});
+
+    REQUIRE(PromptSync(loop, *c, "step 3").has_value());
+    REQUIRE(PromptSync(loop, *c, "step 4").has_value());
+    REQUIRE(c->Submit(CompactSession{}).has_value());
+
+    const auto b2 = Boundaries(c->Snapshot());
+    REQUIRE(b2.size() == 2U);
+    CheckHas(b2[1].summary, "COMPACT-2");
+    CheckHas(b2[1].summary,
+             "<read-files>\ncm_read.txt\nd.txt\ne.txt\ng.txt\n</read-files>");
+    CheckHas(b2[1].summary,
+             "<modified-files>\na.txt\nb.txt\nc.txt\ncm_edit.txt\nf.txt\n</"
+             "modified-files>");
+    const auto d2 = ParseJson(b2[1].details_json);
+    CHECK(json_strings(d2, "read_files") ==
+          std::vector<std::string>{"cm_read.txt", "d.txt", "e.txt", "g.txt"});
+    CHECK(json_strings(d2, "modified_files") ==
+          std::vector<std::string>{"a.txt", "b.txt", "c.txt", "cm_edit.txt",
+                                   "f.txt"});
+
+    // Branch summarization also extracts file ops and persists details_json.
+    auto rt_br = ModelRuntime::CreateMock({
+        .turns =
+            {
+                TextTurn("root reply"),
+                ToolTurn({
+                    MakeToolCall("br1", "read", R"({"path":"a.txt"})", 0),
+                    MakeToolCall("br2", "write",
+                                 R"({"path":"b.txt","content":"br\n"})", 1),
+                }),
+                TextTurn("branch exploration"),
+                UsageTurn("BRANCH-SUM",
+                          {.input = 40, .output = 20, .total_tokens = 60}),
+            },
+    });
+    auto cb = OpenInMemorySession(loop, rt_br, pipe, "s-br-file-ops", cfg);
+    REQUIRE(PromptSync(loop, *cb, "root").has_value());
+    const std::string root_leaf = cb->Snapshot().active_cursor;
+    REQUIRE(PromptSync(loop, *cb, "explore").has_value());
+    REQUIRE(cb->Submit(SwitchBranch{.record_id = root_leaf,
+                                    .generate_summary = true})
+                .has_value());
+    const auto* br_rec = FindRecord<BranchSummaryRecord>(
+        cb->Snapshot(), [](const auto&) { return true; });
+    REQUIRE(br_rec != nullptr);
+    const auto& br = std::get<BranchSummaryRecord>(*br_rec->record);
+    CheckHas(br.summary, "BRANCH-SUM");
+    CheckHas(br.summary, "<read-files>\na.txt\n</read-files>");
+    CheckHas(br.summary, "<modified-files>\nb.txt\n</modified-files>");
+    const auto br_d = ParseJson(br.details_json);
+    CHECK(json_strings(br_d, "read_files") ==
+          std::vector<std::string>{"a.txt"});
+    CHECK(json_strings(br_d, "modified_files") ==
+          std::vector<std::string>{"b.txt"});
+  }
+
+  SUBCASE(
+      "transient summarization errors retry with backoff; auth fails fast") {
+    auto rt = ModelRuntime::CreateMock({
+        .turns =
+            {
+                TextTurn("ans 1 " + std::string(100, 'a')),
+                TextTurn("ans 2 " + std::string(100, 'b')),
+                ErrorTurn(ErrorCode::kRateLimited, "429 retry"),
+                ErrorTurn(ErrorCode::kNetworkError, "socket reset"),
+                TextTurn("RETRIED-COMPACT-SUM"),
+                TextTurn("branch reply"),
+                ErrorTurn(ErrorCode::kTimeout, "timed out"),
+                UsageTurn("RETRIED-BRANCH-SUM",
+                          {.input = 30, .output = 10, .total_tokens = 40}),
+                TextTurn("ans 3 " + std::string(100, 'c')),
+                ErrorTurn(ErrorCode::kAuthError, "bad api key"),
+            },
+    });
+    SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
+    cfg.compaction.keep_recent_tokens = 20;
+    cfg.recovery.max_retries = 3;
+    cfg.recovery.base_retry_delay = 1ms;
+    cfg.recovery.max_retry_delay = 5ms;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-sum-retry", cfg);
+
+    REQUIRE(PromptSync(loop, *c, "q1").has_value());
+    const std::string leaf1 = c->Snapshot().active_cursor;
+    REQUIRE(PromptSync(loop, *c, "q2").has_value());
+
+    REQUIRE(SubmitAndWaitPatch<CompactionFinished>(
+                loop, *c, SessionCommand{CompactSession{}})
+                .has_value());
+    REQUIRE(Boundaries(c->Snapshot()).size() == 1U);
+    CHECK(Boundaries(c->Snapshot())[0].summary == "RETRIED-COMPACT-SUM");
+
+    // Branch summarization also retries transient kTimeout.
+    REQUIRE(PromptSync(loop, *c, "q-branch").has_value());
+    REQUIRE(
+        c->Submit(SwitchBranch{.record_id = leaf1, .generate_summary = true})
+            .has_value());
+    REQUIRE(PumpUntil(loop, [&] { return !c->HasActiveWork(); }, 3s));
+    const auto* br_rec = FindRecord<BranchSummaryRecord>(
+        c->Snapshot(), [](const auto&) { return true; });
+    REQUIRE(br_rec != nullptr);
+    CheckHas(std::get<BranchSummaryRecord>(*br_rec->record).summary,
+             "RETRIED-BRANCH-SUM");
+
+    // Non-transient kAuthError fails immediately on first attempt (no retry).
+    REQUIRE(PromptSync(loop, *c, "q3 " + std::string(100, 'd')).has_value());
+    const std::size_t reqs_before = rt.Inference().RecordedRequests().size();
+    CHECK_FALSE(c->Submit(CompactSession{}).has_value());
+    CHECK(rt.Inference().RecordedRequests().size() == reqs_before + 1U);
+  }
+
+  SUBCASE(
+      "output ceiling scales with model capacity and digest scales past "
+      "32 KiB while truncating oversized tool results") {
+    const std::string long_summary(10'000, 'S');
+    const std::string big_msg_1(22'000, 'M');
+    const std::string big_msg_2(22'000, 'N');
+    const std::string big_tool_out(5'000, 'T');
+    WriteFileWithParents(ws.Path() + "/big.txt", big_tool_out);
+
+    auto rt = ModelRuntime::CreateMock({
+        .turns =
+            {
+                ToolTurn(
+                    {MakeToolCall("r_big", "read", R"({"path":"big.txt"})")}),
+                TextTurn(big_msg_1),
+                TextTurn(big_msg_2),
+                TextTurn("tail reply"),
+                TextTurn(long_summary),
+            },
+        .models = {{.id = "big-cap-model",
+                    .provider = "mock",
+                    .context_window = 200'000,
+                    .max_output_tokens = 32'768}},
+    });
+    SessionCoordinator::Config cfg{.model = "big-cap-model",
+                                   .provider = "mock"};
+    cfg.compaction.keep_recent_tokens = 5;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-caps", cfg);
+
+    REQUIRE(PromptSync(loop, *c, "read big").has_value());
+    REQUIRE(PromptSync(loop, *c, "more context").has_value());
+    REQUIRE(PromptSync(loop, *c, "tail").has_value());
+    REQUIRE(c->Submit(CompactSession{}).has_value());
+
+    const auto reqs = rt.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 5U);
+    const auto& sum_req = reqs[4];
+    // Output ceiling uses model max_output_tokens (32768), NOT hardcoded 2048.
+    CHECK(sum_req.sampling.max_tokens == std::optional<std::int32_t>{32768});
+    // Input digest holds > 44 KiB of conversation (no 32 KiB drop).
+    const std::string& sum_prompt = sum_req.messages[0].content;
+    CHECK(sum_prompt.size() > 44'000U);
+    CheckHas(sum_prompt, big_msg_1.substr(0, 1000));
+    CheckHas(sum_prompt, big_msg_2.substr(0, 1000));
+    // Oversized tool result was cleanly truncated with marker.
+    CheckHas(sum_prompt, "more bytes truncated]");
+
+    // > 8 KiB summary is NOT truncated.
+    const auto bounds = Boundaries(c->Snapshot());
+    REQUIRE(bounds.size() == 1U);
+    CHECK(bounds[0].summary.size() >= long_summary.size());
+    CheckHas(bounds[0].summary, long_summary);
+  }
+
+  SUBCASE(
+      "rejects truncated (kLength), tool-calling, and empty summary "
+      "responses without raw transcript fallback") {
+    auto run_bad_summary = [&](MockTurn bad_turn, std::string_view needle) {
+      auto rt = ModelRuntime::CreateMock({
+          .turns = {TextTurn("ans 1 " + std::string(100, 'a')),
+                    TextTurn("ans 2 " + std::string(100, 'b')),
+                    std::move(bad_turn)},
+      });
+      SessionCoordinator::Config cfg{.model = "mock-model"};
+      cfg.compaction.keep_recent_tokens = 20;
+      auto c = OpenInMemorySession(loop, rt, pipe, "s-bad-sum", cfg);
+      REQUIRE(PromptSync(loop, *c, "req 1").has_value());
+      REQUIRE(PromptSync(loop, *c, "req 2").has_value());
+      const auto res = c->Submit(CompactSession{});
+      REQUIRE_FALSE(res.has_value());
+      CHECK(res.error().code == ErrorCode::kProtocolError);
+      CheckHas(res.error().message, needle);
+      CHECK(Boundaries(c->Snapshot()).empty());
+    };
+
+    run_bad_summary(
+        {.events = {TextDelta{"partial cut"},
+                    StreamFinished{.reason = FinishReason::kLength}}},
+        "incomplete");
+    run_bad_summary(ToolTurn({BashCall("bad_tc", "echo hi")}),
+                    "attempted to call a tool");
+    run_bad_summary(TextTurn("   \n\t  "), "empty summary");
+  }
+
+  SUBCASE(
+      "two-step split-turn compaction runs separate history and turn-prefix "
+      "calls, merges with separator, and sums token usage") {
+    auto rt = ModelRuntime::CreateMock({
+        .turns =
+            {
+                // Turn 1: prior completed history.
+                TextTurn("PRIOR-HISTORY-ANSWER " + std::string(120, 'a')),
+                // Turn 2: multi-step tool turn that will be split.
+                ToolTurn({BashCall("s_tc1", "printf 'step-one-out'")}),
+                TextTurn("SPLIT-FINAL-ANSWER " + std::string(200, 'b')),
+                // Compaction Call 1: prior history summary.
+                UsageTurn("HISTORY-SUMMARY",
+                          {.input = 100, .output = 40, .total_tokens = 140}),
+                // Compaction Call 2: split turn-prefix summary.
+                UsageTurn("TURN-PREFIX-SUMMARY",
+                          {.input = 60, .output = 25, .total_tokens = 85}),
+            },
+    });
+    SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
+    // Keep only SPLIT-FINAL-ANSWER (~55 tokens), splitting Turn 2 after
+    // User + Assistant(bash) + ToolResult.
+    cfg.compaction.keep_recent_tokens = 30;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-split-turn", cfg);
+
+    REQUIRE(PromptSync(loop, *c, "PRIOR-HISTORY-PROMPT").has_value());
+    REQUIRE(PromptSync(loop, *c, "SPLIT-TURN-PROMPT").has_value());
+    REQUIRE(c->Submit(CompactSession{}).has_value());
+
+    const auto reqs = rt.Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 5U);
+    // Call 1 summarizes prior history (Turn 1), NOT the split turn prefix.
+    CheckHas(reqs[3].messages[0].content, "PRIOR-HISTORY-PROMPT");
+    CheckHas(reqs[3].messages[0].content, "PRIOR-HISTORY-ANSWER");
+    CHECK(reqs[3].messages[0].content.find("SPLIT-TURN-PROMPT") ==
+          std::string::npos);
+    // Call 2 summarizes the split turn prefix (Turn 2 before the cut).
+    CheckHas(reqs[4].messages[0].content, "SPLIT-TURN-PROMPT");
+    CheckHas(reqs[4].messages[0].content, "step-one-out");
+    CheckHas(reqs[4].messages[0].content, "## Original Request");
+
+    const auto bounds = Boundaries(c->Snapshot());
+    REQUIRE(bounds.size() == 1U);
+    CHECK(bounds[0].summary ==
+          "HISTORY-SUMMARY\n\n---\n\n**Turn Context (split "
+          "turn):**\n\nTURN-PREFIX-SUMMARY");
+    REQUIRE(bounds[0].usage.has_value());
+    CHECK(bounds[0].usage->input == 160);
+    CHECK(bounds[0].usage->output == 65);
+    CHECK(bounds[0].usage->total_tokens == 225);
   }
 }

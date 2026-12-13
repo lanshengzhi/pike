@@ -34,41 +34,6 @@ struct RecoveryDecision {
   std::uint32_t retry_budget{0};
 };
 
-RecoveryConfig NormalizeRecoveryConfig(RecoveryConfig cfg) noexcept {
-  constexpr auto kZero = std::chrono::milliseconds{0};
-  constexpr auto kOne = std::chrono::milliseconds{1};
-  cfg.base_retry_delay = std::max(cfg.base_retry_delay, kZero);
-  cfg.max_retry_delay = std::max(cfg.max_retry_delay, cfg.base_retry_delay);
-  cfg.countdown_tick = std::max(cfg.countdown_tick, kOne);
-  return cfg;
-}
-
-bool IsTransientError(pike::ErrorCode code) noexcept {
-  return code == pike::ErrorCode::kRateLimited ||
-         code == pike::ErrorCode::kNetworkError ||
-         code == pike::ErrorCode::kTimeout ||
-         code == pike::ErrorCode::kUpstreamServerError;
-}
-
-std::chrono::milliseconds ComputeRetryDelay(const RecoveryConfig& cfg,
-                                            const pike::Error& error,
-                                            std::uint32_t attempt) noexcept {
-  if (error.retry_after_ms > 0) {
-    constexpr auto kMaxMs = std::chrono::milliseconds::max().count();
-    return std::chrono::milliseconds{
-        static_cast<std::int64_t>(std::min<std::uint64_t>(
-            error.retry_after_ms, static_cast<std::uint64_t>(kMaxMs)))};
-  }
-  auto delay = cfg.base_retry_delay;
-  if (delay <= std::chrono::milliseconds{0}) {
-    return delay;
-  }
-  for (std::uint32_t i = 1; i < attempt && delay < cfg.max_retry_delay; ++i) {
-    delay = std::min(delay * 2, cfg.max_retry_delay);
-  }
-  return delay;
-}
-
 std::string NormalizeOutcome(const pike::tools::ToolOutcome& outcome) {
   if (outcome.success ||
       outcome.error_presentation ==
@@ -474,6 +439,43 @@ AssistantTurnRecord BuildAssistantTurnRecord(
   return rec;
 }
 
+bool IsSilentOverflow(const StreamedTurn& turn,
+                      std::size_t context_window) noexcept {
+  if (context_window == 0 || !turn.usage.has_value()) {
+    return false;
+  }
+  const std::int64_t prompt_tokens =
+      std::max<std::int64_t>(0, turn.usage->input) +
+      std::max<std::int64_t>(0, turn.usage->cache_read) +
+      std::max<std::int64_t>(0, turn.usage->cache_write);
+  return static_cast<std::size_t>(prompt_tokens) > context_window;
+}
+
+bool IsRecoverableLengthStop(const StreamedTurn& turn,
+                             std::size_t context_window,
+                             std::size_t max_output_tokens) noexcept {
+  if (turn.finish_reason != pike::ai::FinishReason::kLength ||
+      !turn.usage.has_value()) {
+    return false;
+  }
+  if (max_output_tokens > 0 && turn.usage->output >= 0 &&
+      static_cast<std::size_t>(turn.usage->output) < max_output_tokens) {
+    return true;
+  }
+  if (context_window > 0 && turn.usage->output == 0) {
+    const std::int64_t prompt_tokens =
+        std::max<std::int64_t>(0, turn.usage->input) +
+        std::max<std::int64_t>(0, turn.usage->cache_read) +
+        std::max<std::int64_t>(0, turn.usage->cache_write);
+    const std::size_t threshold = (context_window * 99U) / 100U;
+    if (static_cast<std::size_t>(prompt_tokens) >= threshold &&
+        prompt_tokens > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace prun_detail
 
 struct SessionCoordinator::Impl::PromptRun
@@ -491,14 +493,14 @@ struct SessionCoordinator::Impl::PromptRun
             .timestamp_ms = detail::NowMs(),
         }),
         recovery_config(
-            prun_detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
+            detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
         compaction(host_ref.EffectiveCompactionConfig()) {}
 
   PromptRun(Host& host_ref, std::string turn_id_in)
       : host_handle(host_ref.lifetime.Weak()),
         turn_id(std::move(turn_id_in)),
         recovery_config(
-            prun_detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
+            detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
         compaction(host_ref.EffectiveCompactionConfig()) {}
 
   pike::WeakHandle<Host> host_handle;
@@ -742,19 +744,19 @@ struct SessionCoordinator::Impl::PromptRun
       return d;
     }
     if (host.config.auto_retry_enabled &&
-        prun_detail::IsTransientError(error.code) &&
+        detail::IsTransientError(error.code) &&
         retries_used < recovery_config.max_retries) {
       d.action = prun_detail::RecoveryAction::kRetry;
       d.attempt = retries_used + 1;
       d.retry_budget = recovery_config.max_retries;
-      d.delay =
-          prun_detail::ComputeRetryDelay(recovery_config, error, d.attempt);
+      d.delay = detail::ComputeRetryDelay(recovery_config, error, d.attempt);
     }
     return d;
   }
 
-  pike::Task<pike::Result<bool>> ExecuteCompaction(bool force,
-                                                   std::string reason) {
+  pike::Task<pike::Result<bool>> ExecuteCompaction(
+      bool force, std::string reason,
+      std::optional<bool> will_retry_override = std::nullopt) {
     Host* host = host_handle.Get();
     if (!host || finished) {
       co_return false;
@@ -765,7 +767,7 @@ struct SessionCoordinator::Impl::PromptRun
       }
     }
     auto self = shared_from_this();
-    const bool will_retry = (reason == "overflow");
+    const bool will_retry = will_retry_override.value_or(reason == "overflow");
     co_return co_await RunCompactionCommit(
         compaction.config(), host->history, host->models.Inference(),
         {.reason = std::move(reason),
@@ -774,7 +776,10 @@ struct SessionCoordinator::Impl::PromptRun
          .system_prompt = host->config.system_prompt,
          .fallback_tools = host->pipeline.ToolSchemas(),
          .force = force,
-         .will_retry_on_success = will_retry},
+         .will_retry_on_success = will_retry,
+         .loop = &host->loop,
+         .recovery = recovery_config,
+         .retry_enabled = host->config.auto_retry_enabled},
         [self]() { return self->host_handle.Alive() && !self->finished; },
         [self, force](ConversationRecord rec) -> pike::Status {
           Host* live = self->host_handle.Get();
@@ -960,6 +965,33 @@ struct SessionCoordinator::Impl::PromptRun
         co_return false;
       }
       if (stream_st) {
+        const auto& ccfg = compaction.config();
+        if (streamed.tool_calls.empty() && host->config.compaction.enabled &&
+            compactions_used < recovery_config.max_compactions &&
+            prun_detail::IsRecoverableLengthStop(
+                streamed, ccfg.context_window_tokens, ccfg.max_output_tokens)) {
+          ++compactions_used;
+          host->Publish(
+              CompactionStarted{.reason = "overflow",
+                                .error_code = "length",
+                                .compaction_attempt = compactions_used,
+                                .trigger = "reactive"});
+          auto compacted = co_await ExecuteCompaction(true, "overflow",
+                                                      /*will_retry=*/true);
+          host = host_handle.Get();
+          if (!host || finished) {
+            co_return false;
+          }
+          if (!compacted) {
+            Finish(*host, std::unexpected(std::move(compacted.error())));
+            co_return false;
+          }
+          if (*compacted) {
+            retries_used = 0;
+            current_request = BuildTurnRequest(*host);
+            continue;
+          }
+        }
         co_return true;
       }
 
@@ -1073,6 +1105,64 @@ struct SessionCoordinator::Impl::PromptRun
     }
     if (const auto st = FlushPendingAndAppend(*host, batch_records); !st) {
       Finish(*host, std::unexpected(st.error()));
+      co_return false;
+    }
+    co_return true;
+  }
+
+  bool FailTruncatedToolCalls(Host& host) {
+    std::vector<ConversationRecord> batch_records;
+    batch_records.reserve(streamed.tool_calls.size());
+    const std::string code_name{
+        pike::ErrorCodeName(pike::ErrorCode::kToolExecutionFailed)};
+    for (const auto& c : streamed.tool_calls) {
+      const std::string err_msg =
+          "Tool call \"" + c.name +
+          "\" was not executed: the assistant response hit the output token "
+          "limit (length), so its arguments may be truncated. Re-issue the "
+          "tool call concisely with complete arguments.";
+      std::string content = "Error[" + code_name + "]: " + err_msg;
+      const std::size_t raw_size = content.size();
+      batch_records.push_back(ToolExecutionRecord{
+          .tool_call_id = c.id,
+          .tool_name = c.name,
+          .arguments_json = c.arguments,
+          .success = false,
+          .content = std::move(content),
+          .error_code = code_name,
+          .error_message = err_msg,
+          .raw_byte_size = raw_size,
+          .timestamp_ms = detail::NowMs(),
+      });
+    }
+    streamed.Reset();
+    if (const auto st = FlushPendingAndAppend(host, batch_records); !st) {
+      Finish(host, std::unexpected(st.error()));
+      return false;
+    }
+    return true;
+  }
+
+  pike::Task<bool> MaybeSilentOverflowCompact(bool silent_overflow) {
+    Host* host = host_handle.Get();
+    if (!host || finished || !silent_overflow ||
+        !host->config.compaction.enabled ||
+        compactions_used >= recovery_config.max_compactions) {
+      co_return true;
+    }
+    ++compactions_used;
+    host->Publish(CompactionStarted{.reason = "overflow",
+                                    .error_code = "context_length_exceeded",
+                                    .compaction_attempt = compactions_used,
+                                    .trigger = "reactive"});
+    auto compacted =
+        co_await ExecuteCompaction(true, "overflow", /*will_retry=*/false);
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (!compacted) {
+      Finish(*host, std::unexpected(std::move(compacted.error())));
       co_return false;
     }
     co_return true;
@@ -1204,17 +1294,27 @@ struct SessionCoordinator::Impl::PromptRun
       }
 
       retries_used = 0;
+      const bool silent_overflow = prun_detail::IsSilentOverflow(
+          streamed, compaction.config().context_window_tokens);
+      const auto fr = streamed.finish_reason;
       const auto committed =
           Commit(*host, prun_detail::BuildAssistantTurnRecord(
                             host->config, streamed, current_request.thinking,
-                            FormatStopReason(streamed.finish_reason,
-                                             RunOutcome::kCompleted)));
+                            FormatStopReason(fr, RunOutcome::kCompleted)));
       if (!committed) {
         Finish(*host, std::unexpected(committed.error()));
         co_return;
       }
 
       if (streamed.tool_calls.empty()) {
+        streamed.Reset();
+        if (!(co_await MaybeSilentOverflowCompact(silent_overflow))) {
+          co_return;
+        }
+        host = host_handle.Get();
+        if (!host || finished) {
+          co_return;
+        }
         pike::Status qst = pike::Ok();
         if (TryDrainQueued(*host, PromptDelivery::kSteer, qst) ||
             TryDrainQueued(*host, PromptDelivery::kFollowUp, qst)) {
@@ -1229,13 +1329,20 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(*host, std::unexpected(st.error()));
           co_return;
         }
-        const auto fr = streamed.finish_reason;
-        streamed.Reset();
         Finish(*host, fr);
         co_return;
       }
 
-      if (!(co_await ExecuteAndCommitToolBatch())) {
+      if (fr == pike::ai::FinishReason::kLength) {
+        if (!FailTruncatedToolCalls(*host)) {
+          co_return;
+        }
+      } else {
+        if (!(co_await ExecuteAndCommitToolBatch())) {
+          co_return;
+        }
+      }
+      if (!(co_await MaybeSilentOverflowCompact(silent_overflow))) {
         co_return;
       }
       steering_boundary = true;

@@ -1669,3 +1669,75 @@ TEST_CASE(
   CHECK(r4->record_id != r1->record_id);
   CHECK(r4->active_cursor == r4->record_id);
 }
+
+TEST_CASE(
+    "SessionCoordinator: <model> section freezes in SessionGenesis and stays "
+    "immutable across SwitchModel") {
+  IsolatedConfigEnv env;
+  EventLoop loop;
+  TempDir ws;
+  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+
+  auto rt = ModelRuntime::CreateMock({
+      .turns = {TextTurn("reply-1"), TextTurn("reply-2")},
+      .models =
+          {
+              {.id = "claude-sonnet-4",
+               .name = "Claude Sonnet 4",
+               .provider = "anthropic",
+               .context_window = 200'000},
+              {.id = "gpt-5",
+               .name = "GPT-5",
+               .provider = "openai",
+               .context_window = 128'000},
+          },
+  });
+
+  SessionCoordinator::Config cfg{
+      .model = "claude-sonnet-4",
+      .provider = "anthropic",
+      .resources =
+          pike::config::ResourceLoaderOptions{
+              .cwd = ws.Path(),
+              .config_dir = env.ConfigDir(),
+              .no_context_files = true,
+              .no_skills = true,
+              .no_prompt_templates = true,
+              .no_themes = true,
+          },
+  };
+  auto c = OpenInMemorySession(loop, rt, pipe, "s-model-genesis", cfg);
+
+  REQUIRE(PromptSync(loop, *c, "turn 1").has_value());
+  const auto* gen1 = FindRecord<SessionGenesisRecord>(
+      c->Snapshot(), [](const auto&) { return true; });
+  REQUIRE(gen1 != nullptr);
+  const std::string frozen_sys =
+      std::get<SessionGenesisRecord>(*gen1->record).frozen_system_prompt;
+  CheckHas(frozen_sys,
+           "<model>\nYou are powered by the model Claude Sonnet 4 (id: "
+           "claude-sonnet-4, provider: anthropic).\n</model>");
+
+  // Switch model mid-session: SessionGenesis must remain immutable while the
+  // next turn receives a tail RuntimeContextDeltaRecord updating `<model>`.
+  REQUIRE(c->Submit(SwitchModel{.model = "gpt-5"}).has_value());
+  REQUIRE(PromptSync(loop, *c, "turn 2").has_value());
+
+  const auto* gen2 = FindRecord<SessionGenesisRecord>(
+      c->Snapshot(), [](const auto&) { return true; });
+  REQUIRE(gen2 != nullptr);
+  CHECK(std::get<SessionGenesisRecord>(*gen2->record).frozen_system_prompt ==
+        frozen_sys);
+
+  const auto reqs = rt.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 2U);
+  CHECK(reqs[0].system == frozen_sys);
+  CHECK(reqs[1].system == frozen_sys);
+  CHECK(std::ranges::any_of(reqs[1].messages, [](const auto& m) {
+    return m.role == MessageRole::kUser &&
+           m.content.find("<system_reminder>") != std::string::npos &&
+           m.content.find(
+               "<model>\nYou are powered by the model GPT-5 (id: gpt-5, "
+               "provider: openai).\n</model>") != std::string::npos;
+  }));
+}

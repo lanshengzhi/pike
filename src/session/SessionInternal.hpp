@@ -175,6 +175,13 @@ struct ActiveWindow {
              : (u.input + u.output + u.cache_read + u.cache_write);
 }
 
+[[nodiscard]] RecoveryConfig NormalizeRecoveryConfig(
+    RecoveryConfig cfg) noexcept;
+[[nodiscard]] bool IsTransientError(pike::ErrorCode code) noexcept;
+[[nodiscard]] std::chrono::milliseconds ComputeRetryDelay(
+    const RecoveryConfig& cfg, const pike::Error& error,
+    std::uint32_t attempt) noexcept;
+
 }  // namespace detail
 
 class JsonlSessionStore {
@@ -420,6 +427,9 @@ struct CompactionRequest {
   std::vector<pike::ai::ToolSchema> fallback_tools{};
   std::string custom_instructions{};
   bool force{false};
+  pike::EventLoop* loop{nullptr};
+  RecoveryConfig recovery{};
+  bool retry_enabled{true};
 };
 
 struct BranchSummaryRequest {
@@ -428,11 +438,15 @@ struct BranchSummaryRequest {
   std::string target_id{};
   std::string custom_instructions{};
   std::size_t reserve_tokens{16384};
+  pike::EventLoop* loop{nullptr};
+  RecoveryConfig recovery{};
+  bool retry_enabled{true};
 };
 
 struct BranchSummaryResult {
   std::string summary{};
   std::optional<pike::ai::TokenUsage> usage{};
+  std::string details_json{};
 };
 
 class ContextCompaction {
@@ -480,6 +494,9 @@ struct CompactionRunSpec {
   bool force{false};
   bool will_retry_on_success{false};
   std::string nothing_to_compact_error{};
+  pike::EventLoop* loop{nullptr};
+  RecoveryConfig recovery{};
+  bool retry_enabled{true};
 };
 
 [[nodiscard]] pike::Task<pike::Result<bool>> RunCompactionCommit(
@@ -675,7 +692,8 @@ struct SessionCoordinator::Impl {
   Result<void> CompleteSwitchBranch(const std::string& target_id,
                                     const std::string& previous_leaf,
                                     std::string summary,
-                                    std::optional<pike::ai::TokenUsage> usage);
+                                    std::optional<pike::ai::TokenUsage> usage,
+                                    std::string details_json = {});
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
