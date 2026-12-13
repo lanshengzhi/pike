@@ -21,3 +21,4 @@
 {"dir":"s2c","frame":{"type":"event","event":"patch","revision":15,"patch":{"kind":"run_finished","outcome":"completed","finish_reason":"stop","turn_id":"turn_1","prompt_dropped":false}}}
 {"dir":"c2s","frame":{"type":"request","id":"rec-1","command":"reconcile_mcp_servers","params":{"operations":[{"op":"upsert","server":{"name":"ephem","transport":"http","url":"http://127.0.0.1:<PORT>/mcp","exposure":"direct","headers":{"Authorization":"Bearer golden-rotated-tok"}}}]}}}
 {"dir":"s2c","frame":{"type":"response","id":"rec-1","command":"reconcile_mcp_servers","success":true}}
+{"dir":"s2c","frame":{"type":"event","event":"patch","revision":16,"patch":{"kind":"mcp_state_updated","servers":[{"name":"ephem","scope":"explicit","transport":"http","enabled":true,"exposure":"direct","status":"connecting","tool_count":2,"tool_names":["mcp__ephem__echo","mcp__ephem__fail_tool"],"has_resources":false}],"status_message":"MCP: 0/1 connected, 1 connecting"}}}
