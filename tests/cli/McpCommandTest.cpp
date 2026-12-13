@@ -71,24 +71,37 @@ TEST_CASE("McpCommand: add/list/remove/logout/login, JSON, and validation") {
   CheckContainsAll(out, {"--bearer-token-env-var", "--offline",
                          "--oauth-callback-url", "--redirect-url"});
 
-  // OAuth client options, config validation, and removal.
+  // OAuth client options (partial / dynamic discovery) and removal.
   REQUIRE(run({"add", "remote_oauth", "-l", "--url", "https://mcp.example/mcp",
                "--oauth-callback-port", "8765", "--oauth-callback-url",
                "http://127.0.0.1:8765/cb"}) == 0);
-  auto r1 = load();
-  CheckErr(r1, pike::ErrorCode::kInvalidArgument);
-  CheckContainsAll(r1.error().message, {"remote_oauth", "client_id"});
+  {
+    const auto r1 = load();
+    REQUIRE(r1.has_value());
+    REQUIRE(r1->servers.size() == 1U);
+    REQUIRE(r1->servers[0].http.oauth.has_value());
+    CHECK(r1->servers[0].http.oauth->client_id.empty());
+    CHECK(r1->servers[0].http.oauth->authorization_endpoint.empty());
+    CHECK(r1->servers[0].http.oauth->callback_port ==
+          std::optional<std::uint16_t>{8765});
+    CHECK(r1->servers[0].http.oauth->callback_url ==
+          "http://127.0.0.1:8765/cb");
+  }
 
   REQUIRE(run({"add", "remote_oauth", "-l", "--url", "https://mcp.example/mcp",
                "--oauth-client-id", "cid", "--oauth-client-secret", "csec",
                "--oauth-callback-port", "8765", "--oauth-callback-url",
                "http://127.0.0.1:8765/cb"}) == 0);
-  auto r2 = load();
-  CheckErr(r2, pike::ErrorCode::kInvalidArgument);
-  CheckContainsAll(r2.error().message,
-                   {"remote_oauth", "authorization_endpoint"});
-  CHECK(run({"list", "--offline", "--json"}) == 1);
-  CheckHas(err, "authorization_endpoint");
+  {
+    const auto r2 = load();
+    REQUIRE(r2.has_value());
+    REQUIRE(r2->servers.size() == 1U);
+    REQUIRE(r2->servers[0].http.oauth.has_value());
+    CHECK(r2->servers[0].http.oauth->client_id == "cid");
+    CHECK(r2->servers[0].http.oauth->client_secret == "csec");
+    CHECK(r2->servers[0].http.oauth->authorization_endpoint.empty());
+    CHECK(r2->servers[0].http.oauth->token_endpoint.empty());
+  }
 
   const std::string p = ws + "/.pike/mcp.json";
   auto doc = ParseJson(ReadFile(p));
@@ -153,6 +166,16 @@ TEST_CASE("McpCommand: add/list/remove/logout/login, JSON, and validation") {
   CHECK(run({"logout", "local_http", "-l"}) == 0);
   CHECK(run({"logout", "user_stdio", "-l"}) == 1);
   CHECK_FALSE(err.empty());
+  CHECK(run({"login", "user_stdio"}) == 1);
+  CheckHas(err, "not an HTTP server");
+
+  // Login rejects static Authorization header without oauth block.
+  REQUIRE(
+      run({"add", "static_auth_http", "-l", "--url", "https://s.example/mcp",
+           "--header", "Authorization=Bearer static-key"}) == 0);
+  CHECK(run({"login", "static_auth_http", "-l"}) == 1);
+  CheckHas(err, "static Authorization header");
+  CHECK(run({"remove", "-l", "static_auth_http"}) == 0);
 
   // Invalid options & transport combinations.
   for (const std::vector<std::string_view>& bad :
@@ -495,5 +518,387 @@ TEST_CASE(
     const auto& srvs = RequireArray(doc, "servers", 1);
     CHECK(srvs[0].GetString("state") == "ready");
     CHECK_FALSE(srvs[0].GetArray("tools")->empty());
+  }
+}
+
+TEST_CASE(
+    "McpCommand E2E: login works on bare HTTP server via OAuth discovery and "
+    "DCR") {
+  TempDir dir;
+  const std::string cfg_dir = dir.Path() + "/cfg";
+  const std::string data_dir = dir.Path() + "/data";
+  const std::string ws = dir.Path() + "/ws";
+  CreateDirectories(cfg_dir);
+  CreateDirectories(data_dir);
+  CreateDirectories(ws);
+
+  pike::EventLoop loop;
+  std::string expected_challenge;
+  std::string issued_client_id;
+  int dcr_calls = 0;
+
+  pike::testing::LoopbackHttpServer* auth_ptr = nullptr;
+  pike::
+      testing::
+          LoopbackHttpServer auth_srv{loop,
+                                      [&](std::
+                                              string_view raw) -> pike::
+                                                                   testing::
+                                                                       HttpResponseScript {
+                                                                         const auto req =
+                                                                             pike::testing::
+                                                                                 ParseRecordedRequest(
+                                                                                     raw);
+                                                                         if (req.method ==
+                                                                                 "GET" &&
+                                                                             req.target ==
+                                                                                 "/.well-known/oauth-authorization-server") {
+                                                                           const std::string
+                                                                               base =
+                                                                                   auth_ptr
+                                                                                       ->BaseUrl();
+                                                                           return pike::test::sse::JsonResponse(
+                                                                               R"({"issuer":)" +
+                                                                               pike::json::
+                                                                                   QuoteString(
+                                                                                       base) +
+                                                                               R"(,"authorization_endpoint":)" +
+                                                                               pike::json::QuoteString(
+                                                                                   base +
+                                                                                   "/authorize") +
+                                                                               R"(,"token_endpoint":)" +
+                                                                               pike::json::QuoteString(
+                                                                                   base +
+                                                                                   "/token") +
+                                                                               R"(,"registration_endpoint":)" +
+                                                                               pike::json::QuoteString(
+                                                                                   base +
+                                                                                   "/register") +
+                                                                               R"(,"response_types_supported":["code"],"code_challenge_methods_supported":["S256"]})");
+                                                                         }
+                                                                         if (req.method ==
+                                                                                 "POST" &&
+                                                                             req.target ==
+                                                                                 "/register") {
+                                                                           ++dcr_calls;
+                                                                           const auto doc =
+                                                                               pike::json::Parse(
+                                                                                   req.body);
+                                                                           if (!doc ||
+                                                                               doc->GetString(
+                                                                                   "client_name") !=
+                                                                                   "pike") {
+                                                                             return pike::test::
+                                                                                 sse::JsonResponse(
+                                                                                     R"({"error":"invalid_client_metadata"})",
+                                                                                     400,
+                                                                                     {},
+                                                                                     "Bad Request");
+                                                                           }
+                                                                           issued_client_id =
+                                                                               "dcr-cli-client-1";
+                                                                           return pike::test::
+                                                                               sse::JsonResponse(
+                                                                                   R"({"client_id":"dcr-cli-client-1","token_endpoint_auth_method":"none"})",
+                                                                                   201,
+                                                                                   {},
+                                                                                   "Created");
+                                                                         }
+                                                                         if (req.method ==
+                                                                                 "POST" &&
+                                                                             req.target ==
+                                                                                 "/token") {
+                                                                           const auto form =
+                                                                               pike::testing::
+                                                                                   ParseFormBody(
+                                                                                       req.body);
+                                                                           if (pike::testing::FormValue(
+                                                                                   form,
+                                                                                   "client_id") !=
+                                                                                   issued_client_id ||
+                                                                               pike::testing::FormValue(
+                                                                                   form,
+                                                                                   "code") !=
+                                                                                   "dcr-cli-code" ||
+                                                                               pike::testing::FixturePkceS256Challenge(
+                                                                                   pike::testing::FormValue(
+                                                                                       form,
+                                                                                       "code_verifier")) !=
+                                                                                   expected_challenge) {
+                                                                             return pike::test::
+                                                                                 sse::JsonResponse(
+                                                                                     R"({"error":"invalid_grant"})",
+                                                                                     400,
+                                                                                     {},
+                                                                                     "Bad Request");
+                                                                           }
+                                                                           return pike::test::
+                                                                               sse::JsonResponse(
+                                                                                   R"({"access_token":"dcr-cli-token","token_type":"Bearer","refresh_token":"dcr-cli-ref","expires_in":3600,"scope":"mcp.all"})");
+                                                                         }
+                                                                         return {
+                                                                             .status =
+                                                                                 404,
+                                                                             .status_text =
+                                                                                 "Not Found"};
+                                                                       }};
+  auth_ptr = &auth_srv;
+  REQUIRE(auth_srv.ok());
+
+  pike::testing::LoopbackHttpServer* mcp_ptr = nullptr;
+  pike::
+      testing::
+          LoopbackHttpServer mcp_srv{loop,
+                                     [&](std::string_view raw) -> pike::
+                                                                   testing::
+                                                                       HttpResponseScript {
+                                                                         const auto req =
+                                                                             pike::testing::
+                                                                                 ParseRecordedRequest(
+                                                                                     raw);
+                                                                         if (req.method ==
+                                                                                 "GET" &&
+                                                                             req.target ==
+                                                                                 "/.well-known/oauth-protected-resource/mcp") {
+                                                                           return pike::test::sse::JsonResponse(
+                                                                               R"({"resource":)" +
+                                                                               pike::json::QuoteString(
+                                                                                   mcp_ptr
+                                                                                       ->BaseUrl() +
+                                                                                   "/mcp") +
+                                                                               R"(,"authorization_servers":[)" +
+                                                                               pike::json::QuoteString(
+                                                                                   auth_srv
+                                                                                       .BaseUrl()) +
+                                                                               R"(],"scopes_supported":["mcp.all"]})");
+                                                                         }
+                                                                         if (req.Header(
+                                                                                 "authorization") !=
+                                                                             "B"
+                                                                             "e"
+                                                                             "a"
+                                                                             "r"
+                                                                             "e"
+                                                                             "r"
+                                                                             " "
+                                                                             "d"
+                                                                             "c"
+                                                                             "r"
+                                                                             "-"
+                                                                             "c"
+                                                                             "l"
+                                                                             "i"
+                                                                             "-"
+                                                                             "t"
+                                                                             "o"
+                                                                             "k"
+                                                                             "e"
+                                                                             "n") {
+                                                                           return pike::test::sse::JsonResponse(
+                                                                               R"({"error":"invalid_token"})",
+                                                                               401,
+                                                                               {{"WWW-Authenticate",
+                                                                                 "Bearer resource_metadata=\"" +
+                                                                                     mcp_ptr
+                                                                                         ->BaseUrl() +
+                                                                                     "/.well-known/oauth-protected-resource/mcp\""}},
+                                                                               "Unauthorized");
+                                                                         }
+                                                                         if (req.method ==
+                                                                             "D"
+                                                                             "E"
+                                                                             "L"
+                                                                             "E"
+                                                                             "T"
+                                                                             "E")
+                                                                           return {
+                                                                               .status =
+                                                                                   200,
+                                                                               .status_text =
+                                                                                   "OK"};
+                                                                         if (req.method !=
+                                                                             "P"
+                                                                             "O"
+                                                                             "S"
+                                                                             "T") {
+                                                                           return {
+                                                                               .status =
+                                                                                   405,
+                                                                               .status_text =
+                                                                                   "Method Not Allowed"};
+                                                                         }
+                                                                         const auto doc =
+                                                                             pike::json::Parse(
+                                                                                 req.body);
+                                                                         const std::string m =
+                                                                             doc ? std::
+                                                                                       string{doc->GetString(
+                                                                                                     "method")
+                                                                                                  .value_or(
+                                                                                                      "")}
+                                                                                 : "";
+                                                                         const std::string id =
+                                                                             (doc &&
+                                                                              doc->Find(
+                                                                                  "id"))
+                                                                                 ? pike::json::Write(
+                                                                                       *doc->Find(
+                                                                                           "id"))
+                                                                                 : "0";
+                                                                         if (m ==
+                                                                             "i"
+                                                                             "n"
+                                                                             "i"
+                                                                             "t"
+                                                                             "i"
+                                                                             "a"
+                                                                             "l"
+                                                                             "i"
+                                                                             "z"
+                                                                             "e") {
+                                                                           return pike::test::sse::JsonResponse(
+                                                                               R"({"jsonrpc":"2.0","id":)" +
+                                                                                   id +
+                                                                                   R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"dcr-mcp","version":"1.0"}}})",
+                                                                               200,
+                                                                               {{"Mcp-Session-Id",
+                                                                                 "dcr-sess"}});
+                                                                         }
+                                                                         if (m.starts_with(
+                                                                                 "notifications/")) {
+                                                                           return {
+                                                                               .status =
+                                                                                   202,
+                                                                               .status_text =
+                                                                                   "Accepted"};
+                                                                         }
+                                                                         if (m ==
+                                                                             "t"
+                                                                             "o"
+                                                                             "o"
+                                                                             "l"
+                                                                             "s"
+                                                                             "/"
+                                                                             "l"
+                                                                             "i"
+                                                                             "s"
+                                                                             "t") {
+                                                                           return pike::test::
+                                                                               sse::JsonResponse(
+                                                                                   R"({"jsonrpc":"2.0","id":)" +
+                                                                                   id +
+                                                                                   R"(,"result":{"tools":[{"name":"ping_dcr","description":"DCR tool","inputSchema":{"type":"object"}}]}})");
+                                                                         }
+                                                                         return pike::test::
+                                                                             sse::JsonResponse(
+                                                                                 R"({"jsonrpc":"2.0","id":)" +
+                                                                                 id +
+                                                                                 R"(,"error":{"code":-32601,"message":"not found"}})");
+                                                                       }};
+  mcp_ptr = &mcp_srv;
+  REQUIRE(mcp_srv.ok());
+
+  // Configure bare HTTP server in mcp.json (NO oauth block at all).
+  pike::tools::McpServerDefinition def;
+  def.transport = pike::tools::McpTransport::kHttp;
+  def.http.name = "bare_remote";
+  def.http.url = mcp_srv.BaseUrl() + "/mcp";
+  REQUIRE(
+      pike::tools::AddMcpServerConfig(cfg_dir + "/mcp.json", def).has_value());
+
+  std::vector<std::pair<std::string, std::string>> child_env{
+      {"PIKE_CONFIG_DIR", cfg_dir},
+      {"PIKE_DATA_DIR", data_dir},
+      {"PIKE_MCP_CONFIG", ""},
+  };
+
+  // 1. `pike mcp login bare_remote` discovers OAuth endpoints + DCR and signs
+  // in.
+  {
+    pike::ProcDriver procs{loop};
+    std::string out_buf, err_buf;
+    bool pasted = false;
+    std::optional<pike::ProcDriver::Outcome> outcome;
+    pike::OpId child_op = 0;
+    auto op = procs.Spawn(
+        {PikeBin(), "mcp", "login", "bare_remote", "--timeout", "10"},
+        {.retain_output = false,
+         .stdin_pipe = true,
+         .working_directory = ws,
+         .env_set = child_env},
+        [&](pike::ProcDriver::Stream s, std::string_view d) {
+          if (s == pike::ProcDriver::Stream::kStdout) {
+            out_buf.append(d);
+            if (!pasted) {
+              const std::string ep = auth_srv.BaseUrl() + "/authorize";
+              const std::size_t url_pos = out_buf.find(ep);
+              if (url_pos != std::string::npos) {
+                const std::size_t eol = out_buf.find('\n', url_pos);
+                if (eol != std::string::npos) {
+                  pasted = true;
+                  const std::string_view auth_url =
+                      std::string_view{out_buf}.substr(url_pos, eol - url_pos);
+                  expected_challenge =
+                      pike::testing::UrlQueryParam(auth_url, "code_challenge");
+                  const std::string redirect_uri =
+                      pike::testing::UrlQueryParam(auth_url, "redirect_uri");
+                  const std::string state =
+                      pike::testing::UrlQueryParam(auth_url, "state");
+                  const std::string line =
+                      redirect_uri + "?code=dcr-cli-code&state=" + state + "\n";
+                  (void)procs.WriteStdin(child_op, line);
+                }
+              }
+            }
+          } else {
+            err_buf.append(d);
+          }
+        },
+        [&](pike::OpId, const pike::ProcDriver::Outcome& o) { outcome = o; });
+    REQUIRE(op.has_value());
+    child_op = *op;
+    REQUIRE(PumpUntil(loop, [&] { return outcome.has_value(); }, 10s));
+    CAPTURE(out_buf);
+    CAPTURE(err_buf);
+    CHECK(pasted);
+    CHECK(dcr_calls == 1);
+    CHECK(outcome->exit_code == 0);
+    CheckHas(out_buf, "Authenticated MCP server 'bare_remote'.");
+  }
+
+  // 2. Subsequent `pike mcp list --json` reuses stored DCR credential without
+  //    requiring any oauth block in mcp.json.
+  {
+    pike::ProcDriver procs{loop};
+    std::string out_buf, err_buf;
+    std::optional<pike::ProcDriver::Outcome> outcome;
+    auto op = procs.Spawn(
+        {PikeBin(), "mcp", "list", "--json", "--timeout", "5"},
+        {.retain_output = false,
+         .stdin_pipe = false,
+         .working_directory = ws,
+         .env_set = child_env},
+        [&](pike::ProcDriver::Stream s, std::string_view d) {
+          if (s == pike::ProcDriver::Stream::kStdout)
+            out_buf.append(d);
+          else
+            err_buf.append(d);
+        },
+        [&](pike::OpId, const pike::ProcDriver::Outcome& o) { outcome = o; });
+    REQUIRE(op.has_value());
+    REQUIRE(PumpUntil(loop, [&] { return outcome.has_value(); }, 8s));
+    CAPTURE(out_buf);
+    CAPTURE(err_buf);
+    CHECK(outcome->exit_code == 0);
+    const auto doc = ParseJson(out_buf);
+    const auto& srvs = RequireArray(doc, "servers", 1);
+    CHECK(srvs[0].GetString("name") == "bare_remote");
+    CHECK(srvs[0].GetString("state") == "ready");
+    const auto* tools = srvs[0].GetArray("tools");
+    REQUIRE(tools != nullptr);
+    CHECK(std::ranges::any_of(*tools, [](const pike::json::Value& v) {
+      return v.AsString() != nullptr &&
+             *v.AsString() == "mcp__bare_remote__ping_dcr";
+    }));
   }
 }

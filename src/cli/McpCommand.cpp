@@ -7,6 +7,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -849,11 +850,20 @@ int CmdLogin(std::span<const std::string_view> args, std::string_view cwd,
       LoadTargetServer(cwd, config_dir, parsed->name, parsed->local_scope,
                        parsed->trust_override, err);
   if (!found) return 1;
-  if (found->transport != pike::tools::McpTransport::kHttp ||
-      !found->http.oauth) {
-    EmitErr(
-        "Error: MCP server '" + parsed->name + "' is not an HTTP OAuth server",
-        err);
+  if (found->transport != pike::tools::McpTransport::kHttp) {
+    EmitErr("Error: MCP server '" + parsed->name + "' is not an HTTP server",
+            err);
+    return 1;
+  }
+  const bool has_static_auth =
+      std::ranges::any_of(found->http.headers, [](const auto& kv) {
+        return pike::EqualsIgnoreCaseAscii(kv.first, "Authorization") &&
+               !kv.second.empty();
+      });
+  if (has_static_auth && !found->http.oauth.has_value()) {
+    EmitErr("Error: MCP server '" + parsed->name +
+                "' uses a static Authorization header instead of OAuth",
+            err);
     return 1;
   }
 
@@ -861,6 +871,9 @@ int CmdLogin(std::span<const std::string_view> args, std::string_view cwd,
                               ? detail::SecondsToMs(*parsed->timeout_sec)
                               : std::chrono::milliseconds{300000};
   auto http_cfg = found->http;
+  if (!http_cfg.oauth.has_value()) {
+    http_cfg.oauth.emplace();
+  }
   if (parsed->redirect_url.has_value()) {
     http_cfg.oauth->callback_url = *parsed->redirect_url;
     http_cfg.oauth->callback_port.reset();

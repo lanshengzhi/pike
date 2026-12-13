@@ -781,6 +781,47 @@ McpResult<McpIncoming> DecodeMcpFrame(std::string_view line) {
   return frame;
 }
 
+std::string FormatMcpLogNotification(std::string_view server_name,
+                                     std::string_view params_json) {
+  std::string level = "info";
+  std::string logger;
+  std::string data_text;
+  if (!params_json.empty()) {
+    if (auto doc = pike::json::ParseDoc(pike::TrimAscii(params_json));
+        doc.has_value() && doc->Root().IsObject()) {
+      const View root = doc->Root();
+      if (const auto lvl = root.GetString("level");
+          lvl.has_value() && !lvl->empty()) {
+        level.assign(*lvl);
+      }
+      if (const auto log = root.GetString("logger");
+          log.has_value() && !log->empty()) {
+        logger.assign(*log);
+      }
+      if (const View data = root.Find("data"); data && !data.IsNull()) {
+        if (const auto s = data.AsString()) {
+          data_text.assign(*s);
+        } else {
+          data_text = data.AsRawJson();
+        }
+      }
+    } else {
+      data_text = std::string{pike::TrimAscii(params_json)};
+    }
+  }
+  if (data_text.empty() && logger.empty()) {
+    return {};
+  }
+  std::string out = "[mcp:" + std::string{server_name} + "] [" + level + "]";
+  if (!logger.empty()) {
+    out += " " + logger + ":";
+  }
+  if (!data_text.empty()) {
+    out += " " + data_text;
+  }
+  return out;
+}
+
 // ---- McpPeer ---------------------------------------------------------------
 
 McpPeer::McpPeer(std::string server_name, McpViolationPolicy policy)
@@ -803,6 +844,13 @@ void McpPeer::Fail(McpProtocolError error) {
   }
   running_ = false;
   ended_ = true;
+}
+
+void McpPeer::HandleServerNotification(const McpIncoming& frame) {
+  auto handler = notification_handler_;
+  if (handler) {
+    handler(frame);
+  }
 }
 
 McpProtocolError McpPeer::Error(McpErrorKind kind, std::string message) const {
@@ -999,20 +1047,13 @@ pike::Task<McpResult<void>> McpPeer::InitializeHandshake(
   co_return McpResult<void>{};
 }
 
-pike::Task<McpResult<void>> McpPeer::InitializeAndDiscover(
-    pike::WeakHandle<McpPeer> peer, McpExchange exchange, McpNotify notify,
-    std::chrono::milliseconds initialize_timeout,
+pike::Task<McpResult<std::vector<McpToolDescriptor>>> McpPeer::DiscoverTools(
+    pike::WeakHandle<McpPeer> peer, McpExchange exchange,
     std::chrono::milliseconds request_timeout) {
-  auto hs = co_await InitializeHandshake(peer, exchange, std::move(notify),
-                                         initialize_timeout);
-  if (!hs.has_value()) co_return std::unexpected(std::move(hs.error()));
-  McpPeer* self = peer.Get();
-  if (self == nullptr) co_return std::unexpected(AbortedPeerError());
-  self->MarkRunning();
-
+  std::vector<McpToolDescriptor> discovered;
   std::string cursor;
   for (std::size_t page = 0;; ++page) {
-    self = peer.Get();
+    McpPeer* self = peer.Get();
     if (self == nullptr) co_return std::unexpected(AbortedPeerError());
     if (page >= 64) {
       co_return std::unexpected(
@@ -1034,15 +1075,35 @@ pike::Task<McpResult<void>> McpPeer::InitializeAndDiscover(
       co_return std::unexpected(self->Attribute(std::move(parsed.error())));
     }
     for (McpToolDescriptor& tool : parsed->tools) {
-      if (std::ranges::none_of(self->tools_, [&](const McpToolDescriptor& e) {
+      if (std::ranges::none_of(discovered, [&](const McpToolDescriptor& e) {
             return e.name == tool.name;
           })) {
-        self->tools_.push_back(std::move(tool));
+        discovered.push_back(std::move(tool));
       }
     }
-    if (parsed->next_cursor.empty()) co_return McpResult<void>{};
+    if (parsed->next_cursor.empty()) co_return std::move(discovered);
     cursor = std::move(parsed->next_cursor);
   }
+}
+
+pike::Task<McpResult<void>> McpPeer::InitializeAndDiscover(
+    pike::WeakHandle<McpPeer> peer, McpExchange exchange, McpNotify notify,
+    std::chrono::milliseconds initialize_timeout,
+    std::chrono::milliseconds request_timeout) {
+  auto hs = co_await InitializeHandshake(peer, exchange, std::move(notify),
+                                         initialize_timeout);
+  if (!hs.has_value()) co_return std::unexpected(std::move(hs.error()));
+  McpPeer* self = peer.Get();
+  if (self == nullptr) co_return std::unexpected(AbortedPeerError());
+  self->MarkRunning();
+
+  auto tools =
+      co_await DiscoverTools(peer, std::move(exchange), request_timeout);
+  self = peer.Get();
+  if (self == nullptr) co_return std::unexpected(AbortedPeerError());
+  if (!tools.has_value()) co_return std::unexpected(std::move(tools.error()));
+  self->tools_ = std::move(*tools);
+  co_return McpResult<void>{};
 }
 
 template <typename T, typename ParseFn>
@@ -1130,6 +1191,39 @@ pike::AsyncOp McpToolSource::StartReadResource(
   return StartParsedOp<McpReadResourceResult>(
       "resources/read", EncodeSingleStringField("uri", uri),
       &ParseReadResourceResult, std::move(on_complete));
+}
+
+pike::AsyncOp McpToolSource::StartRefreshTools(
+    RefreshToolsCallback on_complete) {
+  if (!peer_.Running()) {
+    return detail::CompleteNow<McpResult<void>>(
+        loop_, on_complete,
+        std::unexpected(peer_.Error(McpErrorKind::kTransportClosed,
+                                    "server is not running")));
+  }
+  const auto weak = peer_.Weak();
+  auto run =
+      [](pike::WeakHandle<McpPeer> peer, McpExchange exchange,
+         std::chrono::milliseconds timeout) -> pike::Task<McpResult<void>> {
+    auto tools =
+        co_await McpPeer::DiscoverTools(peer, std::move(exchange), timeout);
+    McpPeer* self = peer.Get();
+    if (self == nullptr || !self->Running()) {
+      co_return std::unexpected(AbortedPeerError());
+    }
+    if (!tools.has_value()) co_return std::unexpected(std::move(tools.error()));
+    self->SetTools(std::move(*tools));
+    co_return McpResult<void>{};
+  };
+  return detail::LaunchCancelableTask<McpResult<void>>(
+      loop_, run(weak, MakeExchange(), request_timeout_),
+      std::move(on_complete), [weak]() -> McpResult<void> {
+        if (McpPeer* self = weak.Get()) {
+          return std::unexpected(
+              self->Error(McpErrorKind::kCancelled, "Operation aborted"));
+        }
+        return std::unexpected(AbortedPeerError());
+      });
 }
 
 }  // namespace pike::tools

@@ -1397,3 +1397,1104 @@ TEST_CASE(
     host->Stop();
   }
 }
+
+TEST_CASE(
+    "McpHost: live server notifications (tools/list_changed and logging)") {
+  ToolHarness h;
+
+  SUBCASE(
+      "stdio notifications/tools/list_changed debounces and refreshes tools") {
+    TempDir dir;
+    const std::string script = dir.Path() + "/dyn_mcp.py";
+    WriteFile(
+        script,
+        "import json, sys\n"
+        "list_count = 0\n"
+        "phase = 1\n"
+        "def send(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    line = raw.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    msg = json.loads(line)\n"
+        "    m = msg.get('method', '')\n"
+        "    mid = msg.get('id')\n"
+        "    if m == 'initialize':\n"
+        "        "
+        "send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-06-"
+        "18','capabilities':{'tools':{'listChanged':True}},'serverInfo':{'name'"
+        ":'dyn-stdio','version':'1.0'}}})\n"
+        "    elif m == 'tools/list':\n"
+        "        list_count += 1\n"
+        "        if phase == 1:\n"
+        "            tools = [{'name':'trigger_reload','description':'Reload "
+        "v1','inputSchema':{'type':'object'}}]\n"
+        "        else:\n"
+        "            tools = [\n"
+        "                {'name':'tool_v2','description':'New "
+        "v2','inputSchema':{'type':'object'}},\n"
+        "                {'name':'tool_v3','description':'New "
+        "v3','inputSchema':{'type':'object'}},\n"
+        "            ]\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'tools':tools}})\n"
+        "    elif m == 'tools/call':\n"
+        "        name = msg.get('params', {}).get('name', '')\n"
+        "        if name == 'trigger_reload':\n"
+        "            phase = 2\n"
+        "            "
+        "send({'jsonrpc':'2.0','method':'notifications/"
+        "message','params':{'level':'warning','logger':'worker','data':'"
+        "reloading tools'}})\n"
+        "            "
+        "send({'jsonrpc':'2.0','method':'notifications/tools/list_changed'})\n"
+        "            "
+        "send({'jsonrpc':'2.0','method':'notifications/tools/list_changed'})\n"
+        "            "
+        "send({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','"
+        "text':'triggered'}],'isError':False}})\n"
+        "        else:\n"
+        "            "
+        "send({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','"
+        "text':f'{name}:list_count={list_count}'}],'isError':False}})\n");
+
+    McpServerDefinition def;
+    def.transport = McpTransport::kStdio;
+    def.exposure = ToolExposure::kDirect;
+    def.stdio = {
+        .name = "dyn_stdio",
+        .argv = {"python3", "-u", script},
+        .initialize_timeout = 5000ms,
+        .request_timeout = 5000ms,
+    };
+
+    std::vector<std::string> diagnostics;
+    int state_changes = 0;
+    auto host = RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto d) {
+          return McpHost::Start(h.loop, h.pipeline, CfgOf({def}), std::move(d),
+                                {.on_state_changed = [&]() { ++state_changes; },
+                                 .on_diagnostic =
+                                     [&](std::string msg) {
+                                       diagnostics.push_back(std::move(msg));
+                                     }});
+        },
+        10s, Fail(ErrorCode::kTimeout, "McpHost::Start timed out"));
+    REQUIRE(host.has_value());
+    CHECK(h.pipeline.HasTool("mcp__dyn_stdio__trigger_reload"));
+    CHECK_FALSE(h.pipeline.HasTool("mcp__dyn_stdio__tool_v2"));
+    const int changes_before = state_changes;
+
+    const auto trig = h.Call("mcp__dyn_stdio__trigger_reload", "{}", "c1");
+    REQUIRE(trig.success);
+    CHECK(trig.content == "triggered");
+
+    REQUIRE(PumpUntil(
+        h.loop,
+        [&]() {
+          return h.pipeline.HasTool("mcp__dyn_stdio__tool_v2") &&
+                 h.pipeline.HasTool("mcp__dyn_stdio__tool_v3") &&
+                 !h.pipeline.HasTool("mcp__dyn_stdio__trigger_reload");
+        },
+        5s));
+    CHECK(state_changes > changes_before);
+    REQUIRE(diagnostics.size() == 1U);
+    CheckContainsAll(diagnostics[0], {"[mcp:dyn_stdio]", "[warning]", "worker",
+                                      "reloading tools"});
+
+    const auto snaps = host->ServerSnapshots();
+    REQUIRE(snaps.size() == 1U);
+    CHECK(snaps[0].tool_count == 2U);
+    CHECK(snaps[0].tool_names ==
+          std::vector<std::string>{"mcp__dyn_stdio__tool_v2",
+                                   "mcp__dyn_stdio__tool_v3"});
+
+    // Burst of two notifications coalesced into 1 refresh (list_count == 2).
+    const auto v2_out = h.Call("mcp__dyn_stdio__tool_v2", "{}", "c2");
+    REQUIRE(v2_out.success);
+    CHECK(v2_out.content == "tool_v2:list_count=2");
+    host->Stop();
+  }
+
+  SUBCASE("HTTP POST SSE notifications refresh tools and forward logs") {
+    int phase = 1;
+    testing::LoopbackHttpServer srv{
+        h.loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+          const auto req = testing::ParseRecordedRequest(raw);
+          if (req.method == "DELETE")
+            return {.status = 200, .status_text = "OK"};
+          if (req.method != "POST") {
+            return {.status = 405, .status_text = "Method Not Allowed"};
+          }
+          const auto doc = json::Parse(req.body);
+          const std::string m =
+              doc ? std::string{doc->GetString("method").value_or("")} : "";
+          const std::string id =
+              (doc && doc->Find("id")) ? json::Write(*doc->Find("id")) : "0";
+          if (m == "initialize") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                    R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"post-sse","version":"1.0"}}})",
+                200, {{"Mcp-Session-Id", "s-post-notif"}});
+          }
+          if (m.starts_with("notifications/")) {
+            return {.status = 202, .status_text = "Accepted"};
+          }
+          if (m == "tools/list") {
+            if (phase == 1) {
+              return sse::JsonResponse(
+                  R"({"jsonrpc":"2.0","id":)" + id +
+                  R"(,"result":{"tools":[{"name":"old_tool","description":"Old","inputSchema":{"type":"object"}}]}})");
+            }
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"tools":[{"name":"fresh_tool","description":"Fresh","inputSchema":{"type":"object"}}]}})");
+          }
+          if (m == "tools/call") {
+            phase = 2;
+            const std::string sse_payload =
+                "event: message\ndata: "
+                R"({"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"post sse notice"}})"
+                "\n\n"
+                "event: message\ndata: "
+                R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})"
+                "\n\n"
+                "event: message\ndata: "
+                R"({"jsonrpc":"2.0","id":)" +
+                id +
+                R"(,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}})"
+                "\n\n";
+            return sse::SseResponse({sse_payload});
+          }
+          return sse::JsonResponse(
+              R"({"jsonrpc":"2.0","id":)" + id +
+              R"(,"error":{"code":-32601,"message":"not found"}})");
+        }};
+    REQUIRE(srv.ok());
+
+    std::vector<std::string> diagnostics;
+    auto host = RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto d) {
+          return McpHost::Start(
+              h.loop, h.pipeline,
+              CfgOf({MakeHttpMcpServer("post_sse", srv.BaseUrl() + "/mcp")}),
+              std::move(d), {.on_diagnostic = [&](std::string msg) {
+                diagnostics.push_back(std::move(msg));
+              }});
+        },
+        10s, Fail(ErrorCode::kTimeout, "McpHost::Start timed out"));
+    REQUIRE(host.has_value());
+    CHECK(h.pipeline.HasTool("mcp__post_sse__old_tool"));
+
+    const auto out = h.Call("mcp__post_sse__old_tool", "{}", "c1");
+    REQUIRE(out.success);
+    REQUIRE(PumpUntil(
+        h.loop,
+        [&]() {
+          return h.pipeline.HasTool("mcp__post_sse__fresh_tool") &&
+                 !h.pipeline.HasTool("mcp__post_sse__old_tool");
+        },
+        5s));
+    REQUIRE(diagnostics.size() == 1U);
+    CheckContainsAll(diagnostics[0], {"[mcp:post_sse]", "post sse notice"});
+    host->Stop();
+  }
+}
+
+TEST_CASE(
+    "McpHost: Streamable-HTTP GET SSE, Last-Event-ID, 405 tolerance, and "
+    "DELETE") {
+  ToolHarness h;
+
+  SUBCASE(
+      "GET SSE delivers notifications and server requests; Stop sends DELETE") {
+    int phase = 1;
+    bool get_opened = false;
+    std::string get_accept;
+    std::string get_session;
+    std::string get_proto;
+    bool saw_ping_reply = false;
+    bool saw_delete = false;
+    std::string delete_session;
+
+    testing::LoopbackHttpServer* srv_ptr = nullptr;
+    testing::LoopbackHttpServer srv{
+        h.loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+          const auto req = testing::ParseRecordedRequest(raw);
+          if (req.method == "DELETE") {
+            saw_delete = true;
+            delete_session = req.Header("mcp-session-id");
+            return {.status = 200, .status_text = "OK"};
+          }
+          if (req.method == "GET") {
+            get_opened = true;
+            get_accept = req.Header("accept");
+            get_session = req.Header("mcp-session-id");
+            get_proto = req.Header("mcp-protocol-version");
+            testing::HttpResponseScript s = sse::SseResponse({": ready\n\n"});
+            s.keep_open_after_chunks = true;
+            s.stream_tag = "get-stream";
+            return s;
+          }
+          const auto doc = json::Parse(req.body);
+          const std::string m =
+              doc ? std::string{doc->GetString("method").value_or("")} : "";
+          const std::string id =
+              (doc && doc->Find("id")) ? json::Write(*doc->Find("id")) : "0";
+          if (m == "initialize") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                    R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"get-sse-srv","version":"1.0"}}})",
+                200, {{"Mcp-Session-Id", "sess-get-99"}});
+          }
+          if (m.starts_with("notifications/")) {
+            return {.status = 202, .status_text = "Accepted"};
+          }
+          if (m.empty() && doc && doc->Find("id") && doc->Find("result")) {
+            if (doc->GetString("id") == "get-ping-1") {
+              saw_ping_reply = true;
+            }
+            return {.status = 202, .status_text = "Accepted"};
+          }
+          if (m == "tools/list") {
+            if (phase == 1) {
+              return sse::JsonResponse(
+                  R"({"jsonrpc":"2.0","id":)" + id +
+                  R"(,"result":{"tools":[{"name":"alpha","description":"Alpha","inputSchema":{"type":"object"}}]}})");
+            }
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"tools":[{"name":"alpha","description":"Alpha","inputSchema":{"type":"object"}},{"name":"beta","description":"Beta","inputSchema":{"type":"object"}}]}})");
+          }
+          if (m == "tools/call") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"content":[{"type":"text","text":"called"}],"isError":false}})");
+          }
+          return sse::JsonResponse(
+              R"({"jsonrpc":"2.0","id":)" + id +
+              R"(,"error":{"code":-32601,"message":"not found"}})");
+        }};
+    srv_ptr = &srv;
+    REQUIRE(srv.ok());
+
+    std::vector<std::string> diagnostics;
+    int state_changes = 0;
+    auto host = RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto d) {
+          return McpHost::Start(
+              h.loop, h.pipeline,
+              CfgOf({MakeHttpMcpServer("getsrv", srv.BaseUrl() + "/mcp")}),
+              std::move(d),
+              {.on_state_changed = [&]() { ++state_changes; },
+               .on_diagnostic =
+                   [&](std::string msg) {
+                     diagnostics.push_back(std::move(msg));
+                   }});
+        },
+        10s, Fail(ErrorCode::kTimeout, "McpHost::Start timed out"));
+    REQUIRE(host.has_value());
+    REQUIRE(PumpUntil(h.loop, [&]() { return get_opened; }, 5s));
+    CHECK(get_accept == "text/event-stream");
+    CHECK(get_session == "sess-get-99");
+    CHECK(get_proto == "2025-06-18");
+
+    // Push log notification, tools/list_changed, and server-initiated ping over
+    // the background GET SSE stream.
+    phase = 2;
+    const int changes_before = state_changes;
+    REQUIRE(srv_ptr->PushToStream(
+        "get-stream",
+        "id: ev-1\nevent: message\ndata: "
+        R"({"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"from get sse"}})"
+        "\n\n"
+        "id: ev-2\nevent: message\ndata: "
+        R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})"
+        "\n\n"
+        "id: ev-3\nevent: message\ndata: "
+        R"({"jsonrpc":"2.0","id":"get-ping-1","method":"ping"})"
+        "\n\n",
+        false));
+
+    REQUIRE(PumpUntil(
+        h.loop,
+        [&]() {
+          return h.pipeline.HasTool("mcp__getsrv__beta") && saw_ping_reply &&
+                 !diagnostics.empty();
+        },
+        5s));
+    CHECK(state_changes > changes_before);
+    CheckContainsAll(diagnostics[0], {"[mcp:getsrv]", "from get sse"});
+    CHECK(h.Call("mcp__getsrv__beta", "{}", "c1").success);
+
+    // Clean Stop() issues best-effort non-blocking DELETE with Mcp-Session-Id.
+    host->Stop();
+    REQUIRE(PumpUntil(h.loop, [&]() { return saw_delete; }, 5s));
+    CHECK(delete_session == "sess-get-99");
+  }
+
+  SUBCASE("GET SSE tracks Last-Event-ID and retry backoff across reconnect") {
+    int get_count = 0;
+    std::string second_last_event_id;
+    testing::LoopbackHttpServer srv{
+        h.loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+          const auto req = testing::ParseRecordedRequest(raw);
+          if (req.method == "DELETE")
+            return {.status = 200, .status_text = "OK"};
+          if (req.method == "GET") {
+            ++get_count;
+            if (get_count == 1) {
+              // Emit retry: 20 and id: evt-42, then close stream cleanly to
+              // trigger reconnect.
+              return sse::SseResponse(
+                  {"retry: 20\nid: evt-42\nevent: message\ndata: "
+                   R"({"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"first stream"}})"
+                   "\n\n"});
+            }
+            second_last_event_id = req.Header("last-event-id");
+            testing::HttpResponseScript s = sse::SseResponse(
+                {"id: evt-43\nevent: message\ndata: "
+                 R"({"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"reconnected stream"}})"
+                 "\n\n"});
+            s.keep_open_after_chunks = true;
+            s.stream_tag = "get-2";
+            return s;
+          }
+          const auto doc = json::Parse(req.body);
+          const std::string m =
+              doc ? std::string{doc->GetString("method").value_or("")} : "";
+          const std::string id =
+              (doc && doc->Find("id")) ? json::Write(*doc->Find("id")) : "0";
+          if (m == "initialize") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                    R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"reconn-srv","version":"1.0"}}})",
+                200, {{"Mcp-Session-Id", "sess-reconn"}});
+          }
+          if (m.starts_with("notifications/")) {
+            return {.status = 202, .status_text = "Accepted"};
+          }
+          if (m == "tools/list") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}]}})");
+          }
+          return sse::JsonResponse(
+              R"({"jsonrpc":"2.0","id":)" + id +
+              R"(,"error":{"code":-32601,"message":"not found"}})");
+        }};
+    REQUIRE(srv.ok());
+
+    std::vector<std::string> diagnostics;
+    auto host = RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto d) {
+          return McpHost::Start(
+              h.loop, h.pipeline,
+              CfgOf({MakeHttpMcpServer("reconn", srv.BaseUrl() + "/mcp")}),
+              std::move(d), {.on_diagnostic = [&](std::string msg) {
+                diagnostics.push_back(std::move(msg));
+              }});
+        },
+        10s, Fail(ErrorCode::kTimeout, "McpHost::Start timed out"));
+    REQUIRE(host.has_value());
+    REQUIRE(PumpUntil(
+        h.loop, [&]() { return get_count >= 2 && diagnostics.size() >= 2U; },
+        5s));
+    CHECK(second_last_event_id == "evt-42");
+    CheckHas(diagnostics[0], "first stream");
+    CheckHas(diagnostics[1], "reconnected stream");
+    host->Stop();
+  }
+
+  SUBCASE(
+      "GET SSE 405 Method Not Allowed is tolerated without error or retry") {
+    int get_count = 0;
+    testing::LoopbackHttpServer srv{
+        h.loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+          const auto req = testing::ParseRecordedRequest(raw);
+          if (req.method == "DELETE")
+            return {.status = 200, .status_text = "OK"};
+          if (req.method == "GET") {
+            ++get_count;
+            return {.status = 405, .status_text = "Method Not Allowed"};
+          }
+          const auto doc = json::Parse(req.body);
+          const std::string m =
+              doc ? std::string{doc->GetString("method").value_or("")} : "";
+          const std::string id =
+              (doc && doc->Find("id")) ? json::Write(*doc->Find("id")) : "0";
+          if (m == "initialize") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                    R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"no-get","version":"1.0"}}})",
+                200, {{"Mcp-Session-Id", "sess-405"}});
+          }
+          if (m.starts_with("notifications/")) {
+            return {.status = 202, .status_text = "Accepted"};
+          }
+          if (m == "tools/list") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"tools":[{"name":"ping_tool","description":"Ping","inputSchema":{"type":"object"}}]}})");
+          }
+          if (m == "tools/call") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"content":[{"type":"text","text":"pong"}],"isError":false}})");
+          }
+          return sse::JsonResponse(
+              R"({"jsonrpc":"2.0","id":)" + id +
+              R"(,"error":{"code":-32601,"message":"not found"}})");
+        }};
+    REQUIRE(srv.ok());
+
+    auto host = StartMcpHostSync(
+        h.loop, h.pipeline,
+        CfgOf({MakeHttpMcpServer("noget", srv.BaseUrl() + "/mcp")}));
+    REQUIRE(host.has_value());
+    REQUIRE(PumpUntil(h.loop, [&]() { return get_count >= 1; }, 5s));
+    const auto out = h.Call("mcp__noget__ping_tool", "{}", "c1");
+    CHECK(out.success);
+    CHECK(out.content == "pong");
+    CHECK(get_count == 1);
+    CHECK(host->ServerSnapshots()[0].state == McpServerState::kConnected);
+    host->Stop();
+  }
+}
+
+TEST_CASE(
+    "McpHost: OAuth RFC 9728 + RFC 8414/OIDC discovery, DCR, 401 auto-OAuth, "
+    "and 403 step-up") {
+  ToolHarness h;
+
+  SUBCASE(
+      "401 auto-OAuth discovers RFC 9728 + RFC 8414, registers via DCR, and "
+      "persists client for refresh") {
+    TempDir dir;
+    const std::string creds = dir.Path() + "/mcp-credentials.json";
+    std::string expected_challenge;
+    int dcr_calls = 0;
+    int token_calls = 0;
+    std::string active_token = "tok-v1";
+    std::string dcr_body_seen;
+
+    testing::LoopbackHttpServer* auth_ptr = nullptr;
+    testing::LoopbackHttpServer auth_srv{h.loop,
+                                         [&](std::string_view raw) -> testing::
+                                                                       HttpResponseScript {
+                                                                         const auto req =
+                                                                             testing::ParseRecordedRequest(
+                                                                                 raw);
+                                                                         const std::string
+                                                                             base =
+                                                                                 auth_ptr
+                                                                                     ->BaseUrl();
+                                                                         if (req.method ==
+                                                                                 "GET" &&
+                                                                             req.target ==
+                                                                                 "/.well-known/oauth-authorization-server") {
+                                                                           return sse::JsonResponse(
+                                                                               R"({"issuer":)" +
+                                                                               json::QuoteString(
+                                                                                   base) +
+                                                                               R"(,"authorization_endpoint":)" +
+                                                                               json::QuoteString(
+                                                                                   base +
+                                                                                   "/authorize") +
+                                                                               R"(,"token_endpoint":)" +
+                                                                               json::QuoteString(
+                                                                                   base +
+                                                                                   "/token") +
+                                                                               R"(,"registration_endpoint":)" +
+                                                                               json::QuoteString(
+                                                                                   base +
+                                                                                   "/register") +
+                                                                               R"(,"response_types_supported":["code"],"code_challenge_methods_supported":["S256"]})");
+                                                                         }
+                                                                         if (req.method ==
+                                                                                 "POST" &&
+                                                                             req.target ==
+                                                                                 "/register") {
+                                                                           ++dcr_calls;
+                                                                           dcr_body_seen =
+                                                                               req.body;
+                                                                           return sse::JsonResponse(
+                                                                               R"({"client_id":"dcr-id-77","client_secret":"dcr-sec-88"})",
+                                                                               201,
+                                                                               {},
+                                                                               "Created");
+                                                                         }
+                                                                         if (req.method ==
+                                                                                 "POST" &&
+                                                                             req.target ==
+                                                                                 "/token") {
+                                                                           ++token_calls;
+                                                                           const auto form =
+                                                                               testing::ParseFormBody(
+                                                                                   req.body);
+                                                                           const std::string
+                                                                               grant = testing::
+                                                                                   FormValue(
+                                                                                       form,
+                                                                                       "grant_type");
+                                                                           if (testing::FormValue(
+                                                                                   form,
+                                                                                   "client_id") !=
+                                                                                   "dcr-id-77" ||
+                                                                               testing::FormValue(
+                                                                                   form,
+                                                                                   "client_secret") !=
+                                                                                   "dcr-sec-88") {
+                                                                             return sse::JsonResponse(
+                                                                                 R"({"error":"invalid_client"})",
+                                                                                 401,
+                                                                                 {},
+                                                                                 "Unauthorized");
+                                                                           }
+                                                                           if (grant ==
+                                                                               "authorization_code") {
+                                                                             if (testing::FormValue(
+                                                                                     form,
+                                                                                     "code") !=
+                                                                                     "code-dcr" ||
+                                                                                 testing::FixturePkceS256Challenge(
+                                                                                     testing::FormValue(
+                                                                                         form,
+                                                                                         "code_verifier")) !=
+                                                                                     expected_challenge) {
+                                                                               return sse::JsonResponse(
+                                                                                   R"({"error":"invalid_grant"})",
+                                                                                   400,
+                                                                                   {},
+                                                                                   "Bad Request");
+                                                                             }
+                                                                             return sse::
+                                                                                 JsonResponse(
+                                                                                     R"({"access_token":"tok-v1","token_type":"Bearer","refresh_token":"ref-v1","expires_in":3600,"scope":"mcp.read"})");
+                                                                           }
+                                                                           if (grant ==
+                                                                                   "refresh_token" &&
+                                                                               testing::FormValue(
+                                                                                   form,
+                                                                                   "refresh_token") ==
+                                                                                   "ref-v1") {
+                                                                             return sse::
+                                                                                 JsonResponse(
+                                                                                     R"({"access_token":"tok-v2","token_type":"Bearer","refresh_token":"ref-v2","expires_in":3600})");
+                                                                           }
+                                                                           return sse::JsonResponse(
+                                                                               R"({"error":"invalid_grant"})",
+                                                                               400,
+                                                                               {},
+                                                                               "Bad Request");
+                                                                         }
+                                                                         return {
+                                                                             .status =
+                                                                                 404,
+                                                                             .status_text =
+                                                                                 "Not Found"};
+                                                                       }};
+    auth_ptr = &auth_srv;
+    REQUIRE(auth_srv.ok());
+
+    testing::LoopbackHttpServer* mcp_ptr = nullptr;
+    testing::LoopbackHttpServer mcp_srv{
+        h.loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+          const auto req = testing::ParseRecordedRequest(raw);
+          if (req.method == "GET" &&
+              req.target == "/.well-known/oauth-protected-resource/mcp") {
+            return sse::JsonResponse(
+                R"({"resource":)" +
+                json::QuoteString(mcp_ptr->BaseUrl() + "/mcp") +
+                R"(,"authorization_servers":[)" +
+                json::QuoteString(auth_srv.BaseUrl()) +
+                R"(],"scopes_supported":["mcp.read"]})");
+          }
+          if (req.Header("authorization") != "Bearer " + active_token) {
+            return sse::JsonResponse(
+                R"({"error":"invalid_token"})", 401,
+                {{"WWW-Authenticate",
+                  "Bearer resource_metadata=\"" + mcp_ptr->BaseUrl() +
+                      "/.well-known/oauth-protected-resource/mcp\""}},
+                "Unauthorized");
+          }
+          if (req.method == "DELETE")
+            return {.status = 200, .status_text = "OK"};
+          if (req.method != "POST") {
+            return {.status = 405, .status_text = "Method Not Allowed"};
+          }
+          const auto doc = json::Parse(req.body);
+          const std::string m =
+              doc ? std::string{doc->GetString("method").value_or("")} : "";
+          const std::string id =
+              (doc && doc->Find("id")) ? json::Write(*doc->Find("id")) : "0";
+          if (m == "initialize") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                    R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"auto-oauth","version":"1.0"}}})",
+                200, {{"Mcp-Session-Id", "sess-ao"}});
+          }
+          if (m.starts_with("notifications/")) {
+            return {.status = 202, .status_text = "Accepted"};
+          }
+          if (m == "tools/list") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"tools":[{"name":"hello","description":"Hello","inputSchema":{"type":"object"}}]}})");
+          }
+          return sse::JsonResponse(
+              R"({"jsonrpc":"2.0","id":)" + id +
+              R"(,"error":{"code":-32601,"message":"not found"}})");
+        }};
+    mcp_ptr = &mcp_srv;
+    REQUIRE(mcp_srv.ok());
+
+    // 1. Bare HTTP server (NO oauth block, NO Authorization header) triggers
+    //    auto-OAuth on HTTP 401 -> RFC 9728 -> RFC 8414 -> DCR -> PKCE.
+    McpServerDefinition def =
+        MakeHttpMcpServer("auto_srv", mcp_srv.BaseUrl() + "/mcp");
+    def.http.credential_store_path = creds;
+    LoopbackBrowser br{h.loop};
+    std::string presented_scope;
+    auto host = StartMcpHostSync(
+        h.loop, h.pipeline, CfgOf({def}), nullptr,
+        [&](std::string_view, std::string_view u) {
+          expected_challenge = UrlQueryParam(u, "code_challenge");
+          presented_scope = UrlQueryParam(u, "scope");
+          br.Visit(UrlQueryParam(u, "redirect_uri") +
+                   "?code=code-dcr&state=" + UrlQueryParam(u, "state"));
+        });
+    REQUIRE(host.has_value());
+    CHECK(br.WaitAll(2000ms));
+    CHECK(host->ServerCount() == 1U);
+    CHECK(h.pipeline.HasTool("mcp__auto_srv__hello"));
+    CHECK(dcr_calls == 1);
+    CHECK(token_calls == 1);
+    CHECK(presented_scope == "mcp.read");
+
+    const auto dcr_json = ParseJson(dcr_body_seen);
+    CHECK(dcr_json.GetString("client_name") == "pike");
+    CHECK(dcr_json.GetString("token_endpoint_auth_method") == "none");
+    REQUIRE(dcr_json.GetArray("grant_types") != nullptr);
+    CHECK(dcr_json.GetArray("grant_types")->size() == 2U);
+    host->Stop();
+
+    // 2. Expire the stored access token on disk, rotate server token to tok-v2,
+    //    and restart headless: reuses persisted DCR client_id + client_secret
+    //    for refresh with ZERO additional DCR calls and NO interactive prompt!
+    auto store_doc = ParseJson(ReadFile(creds));
+    auto* arr = (*store_doc.AsObject())["credentials"].AsArray();
+    REQUIRE(arr != nullptr);
+    REQUIRE(arr->size() == 1U);
+    CHECK((*arr)[0].GetString("client_id") == "dcr-id-77");
+    CHECK((*arr)[0].GetString("client_secret") == "dcr-sec-88");
+    (*(*arr)[0].AsObject())["expires_at_unix_ms"] = std::int64_t{1};
+    WriteFile(creds, json::Write(store_doc));
+
+    active_token = "tok-v2";
+    bool prompted_again = false;
+    auto host2 = StartMcpHostSync(
+        h.loop, h.pipeline, CfgOf({def}), nullptr,
+        [&](std::string_view, std::string_view) { prompted_again = true; });
+    REQUIRE(host2.has_value());
+    CHECK_FALSE(prompted_again);
+    CHECK(dcr_calls == 1);
+    CHECK(token_calls == 2);
+    CHECK(host2->ServerCount() == 1U);
+    host2->Stop();
+  }
+
+  SUBCASE("OIDC fallback, issuer mismatch rejection, and headless 401") {
+    TempDir dir;
+    bool wrong_issuer = true;
+    testing::LoopbackHttpServer* auth_ptr = nullptr;
+    testing::LoopbackHttpServer auth_srv{
+        h.loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+          const auto req = testing::ParseRecordedRequest(raw);
+          const std::string issuer = auth_ptr->BaseUrl() + "/tenant1";
+          // RFC 8414 returns 404 -> forces OIDC fallback with path insertion!
+          if (req.method == "GET" &&
+              req.target == "/.well-known/openid-configuration/tenant1") {
+            return sse::JsonResponse(
+                R"({"issuer":)" +
+                json::QuoteString(wrong_issuer ? "https://evil.example/tenant1"
+                                               : issuer) +
+                R"(,"authorization_endpoint":)" +
+                json::QuoteString(issuer + "/auth") + R"(,"token_endpoint":)" +
+                json::QuoteString(issuer + "/tok") +
+                R"(,"registration_endpoint":)" +
+                json::QuoteString(issuer + "/reg") + "}");
+          }
+          if (req.method == "POST" && req.target == "/tenant1/reg") {
+            return sse::JsonResponse(R"({"client_id":"oidc-cid"})", 201, {},
+                                     "Created");
+          }
+          if (req.method == "POST" && req.target == "/tenant1/tok") {
+            return sse::JsonResponse(
+                R"({"access_token":"oidc-tok","token_type":"Bearer","expires_in":3600})");
+          }
+          return {.status = 404, .status_text = "Not Found"};
+        }};
+    auth_ptr = &auth_srv;
+    REQUIRE(auth_srv.ok());
+
+    testing::LoopbackHttpServer* mcp_ptr = nullptr;
+    testing::LoopbackHttpServer mcp_srv{
+        h.loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+          const auto req = testing::ParseRecordedRequest(raw);
+          // No resource_metadata in WWW-Authenticate -> probes origin
+          // well-known!
+          if (req.method == "GET" &&
+              req.target == "/.well-known/oauth-protected-resource") {
+            return sse::JsonResponse(
+                R"({"resource":)" +
+                json::QuoteString(mcp_ptr->BaseUrl() + "/api/mcp") +
+                R"(,"authorization_servers":[)" +
+                json::QuoteString(auth_srv.BaseUrl() + "/tenant1") + "]}");
+          }
+          if (req.Header("authorization") != "Bearer oidc-tok") {
+            return sse::JsonResponse(R"({"error":"invalid_token"})", 401,
+                                     {{"WWW-Authenticate", "Bearer"}},
+                                     "Unauthorized");
+          }
+          if (req.method == "DELETE")
+            return {.status = 200, .status_text = "OK"};
+          if (req.method != "POST") {
+            return {.status = 405, .status_text = "Method Not Allowed"};
+          }
+          const auto doc = json::Parse(req.body);
+          const std::string m =
+              doc ? std::string{doc->GetString("method").value_or("")} : "";
+          const std::string id =
+              (doc && doc->Find("id")) ? json::Write(*doc->Find("id")) : "0";
+          if (m == "initialize") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"oidc-mcp","version":"1.0"}}})");
+          }
+          if (m.starts_with("notifications/")) {
+            return {.status = 202, .status_text = "Accepted"};
+          }
+          if (m == "tools/list") {
+            return sse::JsonResponse(
+                R"({"jsonrpc":"2.0","id":)" + id +
+                R"(,"result":{"tools":[{"name":"ok","description":"OK","inputSchema":{"type":"object"}}]}})");
+          }
+          return sse::JsonResponse(
+              R"({"jsonrpc":"2.0","id":)" + id +
+              R"(,"error":{"code":-32601,"message":"not found"}})");
+        }};
+    mcp_ptr = &mcp_srv;
+    REQUIRE(mcp_srv.ok());
+
+    McpServerDefinition def =
+        MakeHttpMcpServer("oidc_srv", mcp_srv.BaseUrl() + "/api/mcp");
+    def.http.oauth = McpOAuthConfig{};
+    def.http.credential_store_path = dir.Path() + "/oidc.json";
+
+    // 1. Issuer mismatch is rejected during discovery!
+    auto bad_iss = StartMcpHostSync(
+        h.loop, h.pipeline, CfgOf({def}), nullptr,
+        [&](std::string_view, std::string_view) {}, 10s, true);
+    CheckErr(bad_iss, ErrorCode::kProtocolError);
+    CheckHas(bad_iss.error().message, "issuer mismatch");
+
+    // 2. Valid issuer + headless (no presenter) -> kNeedsAuth with discovered
+    //    authorization_url populated.
+    wrong_issuer = false;
+    auto headless = StartMcpHostSync(h.loop, h.pipeline, CfgOf({def}), nullptr,
+                                     {}, 10s, false);
+    REQUIRE(headless.has_value());
+    REQUIRE(headless->ServerSnapshots().size() == 1U);
+    CHECK(headless->ServerSnapshots()[0].state == McpServerState::kNeedsAuth);
+    CHECK(headless->ServerSnapshots()[0].authorization_url ==
+          auth_srv.BaseUrl() + "/tenant1/auth");
+    headless->Stop();
+
+    // 3. Valid issuer + interactive presenter -> completes via OIDC fallback!
+    LoopbackBrowser br{h.loop};
+    auto ok_host = StartMcpHostSync(
+        h.loop, h.pipeline, CfgOf({def}), nullptr,
+        [&](std::string_view, std::string_view u) {
+          br.Visit(UrlQueryParam(u, "redirect_uri") +
+                   "?code=oidc-code&state=" + UrlQueryParam(u, "state"));
+        });
+    REQUIRE(ok_host.has_value());
+    CHECK(br.WaitAll(2000ms));
+    CHECK(ok_host->ServerCount() == 1U);
+    ok_host->Stop();
+  }
+
+  SUBCASE(
+      "403 insufficient_scope triggers step-up auth and headless scope error") {
+    TempDir dir;
+    const std::string creds = dir.Path() + "/stepup.json";
+    int dcr_calls = 0;
+    int refresh_calls = 0;
+    std::vector<std::string> requested_scopes;
+
+    testing::LoopbackHttpServer* auth_ptr = nullptr;
+    testing::LoopbackHttpServer auth_srv{
+        h.loop, [&](std::string_view raw) -> testing::HttpResponseScript {
+          const auto req = testing::ParseRecordedRequest(raw);
+          const std::string base = auth_ptr->BaseUrl();
+          if (req.method == "GET" &&
+              req.target == "/.well-known/oauth-authorization-server") {
+            return sse::JsonResponse(
+                R"({"issuer":)" + json::QuoteString(base) +
+                R"(,"authorization_endpoint":)" +
+                json::QuoteString(base + "/authorize") +
+                R"(,"token_endpoint":)" + json::QuoteString(base + "/token") +
+                R"(,"registration_endpoint":)" +
+                json::QuoteString(base + "/register") + "}");
+          }
+          if (req.method == "POST" && req.target == "/register") {
+            ++dcr_calls;
+            return sse::JsonResponse(R"({"client_id":"stepup-cid"})", 201, {},
+                                     "Created");
+          }
+          if (req.method == "POST" && req.target == "/token") {
+            const auto form = testing::ParseFormBody(req.body);
+            const std::string grant = testing::FormValue(form, "grant_type");
+            if (grant == "refresh_token") {
+              ++refresh_calls;
+              return sse::JsonResponse(
+                  R"({"access_token":"tok-read","token_type":"Bearer","refresh_token":"ref-1","expires_in":3600,"scope":"tools.read"})");
+            }
+            const std::string code = testing::FormValue(form, "code");
+            if (code == "code-write") {
+              return sse::JsonResponse(
+                  R"({"access_token":"tok-read-write","token_type":"Bearer","refresh_token":"ref-2","expires_in":3600,"scope":"tools.read tools.write"})");
+            }
+            return sse::JsonResponse(
+                R"({"access_token":"tok-read","token_type":"Bearer","refresh_token":"ref-1","expires_in":3600,"scope":"tools.read"})");
+          }
+          return {.status = 404, .status_text = "Not Found"};
+        }};
+    auth_ptr = &auth_srv;
+    REQUIRE(auth_srv.ok());
+
+    testing::LoopbackHttpServer* mcp_ptr = nullptr;
+    testing::LoopbackHttpServer mcp_srv{h.loop,
+                                        [&](std::
+                                                string_view raw) -> testing::
+                                                                     HttpResponseScript {
+                                                                       const auto req =
+                                                                           testing::ParseRecordedRequest(
+                                                                               raw);
+                                                                       if (req.method ==
+                                                                               "GET" &&
+                                                                           req.target ==
+                                                                               "/.well-known/oauth-protected-resource/mcp") {
+                                                                         return sse::JsonResponse(
+                                                                             R"({"resource":)" +
+                                                                             json::QuoteString(
+                                                                                 mcp_ptr
+                                                                                     ->BaseUrl() +
+                                                                                 "/mcp") +
+                                                                             R"(,"authorization_servers":[)" +
+                                                                             json::QuoteString(
+                                                                                 auth_srv
+                                                                                     .BaseUrl()) +
+                                                                             R"(],"scopes_supported":["tools.read"]})");
+                                                                       }
+                                                                       const std::string
+                                                                           auth = req.Header(
+                                                                               "authorization");
+                                                                       if (auth !=
+                                                                               "Bearer tok-read" &&
+                                                                           auth !=
+                                                                               "Bearer tok-read-write") {
+                                                                         return sse::JsonResponse(
+                                                                             R"({"error":"invalid_token"})",
+                                                                             401,
+                                                                             {{"WWW-Authenticate",
+                                                                               "Bearer resource_metadata=\"" +
+                                                                                   mcp_ptr
+                                                                                       ->BaseUrl() +
+                                                                                   "/.well-known/oauth-protected-resource/mcp\""}},
+                                                                             "U"
+                                                                             "n"
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "o"
+                                                                             "r"
+                                                                             "i"
+                                                                             "z"
+                                                                             "e"
+                                                                             "d");
+                                                                       }
+                                                                       if (req.method ==
+                                                                           "DEL"
+                                                                           "ET"
+                                                                           "E")
+                                                                         return {
+                                                                             .status =
+                                                                                 200,
+                                                                             .status_text =
+                                                                                 "OK"};
+                                                                       if (req.method !=
+                                                                           "POS"
+                                                                           "T") {
+                                                                         return {
+                                                                             .status =
+                                                                                 405,
+                                                                             .status_text =
+                                                                                 "Method Not Allowed"};
+                                                                       }
+                                                                       const auto doc =
+                                                                           json::Parse(
+                                                                               req.body);
+                                                                       const std::string m =
+                                                                           doc ? std::
+                                                                                     string{doc->GetString(
+                                                                                                   "method")
+                                                                                                .value_or(
+                                                                                                    "")}
+                                                                               : "";
+                                                                       const std::string id =
+                                                                           (doc &&
+                                                                            doc->Find(
+                                                                                "id"))
+                                                                               ? json::Write(
+                                                                                     *doc->Find(
+                                                                                         "id"))
+                                                                               : "0";
+                                                                       if (m ==
+                                                                           "ini"
+                                                                           "tia"
+                                                                           "liz"
+                                                                           "e") {
+                                                                         return sse::JsonResponse(
+                                                                             R"({"jsonrpc":"2.0","id":)" +
+                                                                             id +
+                                                                             R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stepup","version":"1.0"}}})");
+                                                                       }
+                                                                       if (m.starts_with(
+                                                                               "notifications/")) {
+                                                                         return {
+                                                                             .status =
+                                                                                 202,
+                                                                             .status_text =
+                                                                                 "Accepted"};
+                                                                       }
+                                                                       if (m ==
+                                                                           "too"
+                                                                           "ls/"
+                                                                           "lis"
+                                                                           "t") {
+                                                                         return sse::JsonResponse(
+                                                                             R"({"jsonrpc":"2.0","id":)" +
+                                                                             id +
+                                                                             R"(,"result":{"tools":[{"name":"write_op","description":"Needs write scope","inputSchema":{"type":"object"}}]}})");
+                                                                       }
+                                                                       if (m ==
+                                                                           "too"
+                                                                           "ls/"
+                                                                           "cal"
+                                                                           "l") {
+                                                                         if (auth !=
+                                                                             "B"
+                                                                             "e"
+                                                                             "a"
+                                                                             "r"
+                                                                             "e"
+                                                                             "r"
+                                                                             " "
+                                                                             "t"
+                                                                             "o"
+                                                                             "k"
+                                                                             "-"
+                                                                             "r"
+                                                                             "e"
+                                                                             "a"
+                                                                             "d"
+                                                                             "-"
+                                                                             "w"
+                                                                             "r"
+                                                                             "i"
+                                                                             "t"
+                                                                             "e") {
+                                                                           return sse::JsonResponse(
+                                                                               R"({"error":"insufficient_scope"})",
+                                                                               403,
+                                                                               {{"WWW-Authenticate",
+                                                                                 R"(Bearer error="insufficient_scope", scope="tools.write")"}},
+                                                                               "Forbidden");
+                                                                         }
+                                                                         return sse::JsonResponse(
+                                                                             R"({"jsonrpc":"2.0","id":)" +
+                                                                             id +
+                                                                             R"(,"result":{"content":[{"type":"text","text":"wrote-ok"}],"isError":false}})");
+                                                                       }
+                                                                       return sse::JsonResponse(
+                                                                           R"({"jsonrpc":"2.0","id":)" +
+                                                                           id +
+                                                                           R"(,"error":{"code":-32601,"message":"not found"}})");
+                                                                     }};
+    mcp_ptr = &mcp_srv;
+    REQUIRE(mcp_srv.ok());
+
+    McpServerDefinition def =
+        MakeHttpMcpServer("stepup_srv", mcp_srv.BaseUrl() + "/mcp");
+    def.http.credential_store_path = creds;
+
+    // 1. Interactive step-up: initial login gets tools.read; calling write_op
+    //    hits 403 insufficient_scope -> skips refresh, re-authorizes with
+    //    merged scope "tools.read tools.write" reusing DCR client_id, retries!
+    LoopbackBrowser br{h.loop};
+    auto host = StartMcpHostSync(
+        h.loop, h.pipeline, CfgOf({def}), nullptr,
+        [&](std::string_view, std::string_view u) {
+          const std::string sc = UrlQueryParam(u, "scope");
+          requested_scopes.push_back(sc);
+          const std::string code = sc.find("tools.write") != std::string::npos
+                                       ? "code-write"
+                                       : "code-read";
+          br.Visit(UrlQueryParam(u, "redirect_uri") + "?code=" + code +
+                   "&state=" + UrlQueryParam(u, "state"));
+        });
+    REQUIRE(host.has_value());
+    CHECK(br.WaitAll(2000ms));
+    REQUIRE(requested_scopes.size() == 1U);
+    CHECK(requested_scopes[0] == "tools.read");
+
+    const auto write_out = h.Call("mcp__stepup_srv__write_op", "{}", "w1");
+    CHECK(br.WaitAll(2000ms));
+    REQUIRE(write_out.success);
+    CHECK(write_out.content == "wrote-ok");
+    REQUIRE(requested_scopes.size() == 2U);
+    CHECK(requested_scopes[1] == "tools.read tools.write");
+    CHECK(dcr_calls == 1);
+    CHECK(refresh_calls == 0);
+    host->Stop();
+
+    // 2. Headless 403 insufficient_scope: seed tools.read credential, start
+    //    headless, call write_op -> fails with kAuthError naming tools.write
+    //    and transitions server snapshot to kNeedsAuth!
+    const std::string creds2 = dir.Path() + "/stepup_headless.json";
+    REQUIRE(testing::WriteSeededCredentialStore(
+        creds2, mcp_srv.BaseUrl() + "/mcp", "tok-read", "ref-1", 0,
+        "stepup-cid"));
+    def.http.credential_store_path = creds2;
+    auto headless = StartMcpHostSync(h.loop, h.pipeline, CfgOf({def}), nullptr,
+                                     {}, 10s, false);
+    REQUIRE(headless.has_value());
+    CHECK(headless->ServerCount() == 1U);
+    const auto fail_out = h.Call("mcp__stepup_srv__write_op", "{}", "w2");
+    CHECK_FALSE(fail_out.success);
+    CHECK(fail_out.error.code == ErrorCode::kAuthError);
+    CheckHas(fail_out.error.message, "tools.write");
+    REQUIRE(headless->ServerSnapshots().size() == 1U);
+    CHECK(headless->ServerSnapshots()[0].state == McpServerState::kNeedsAuth);
+    CheckHas(headless->ServerSnapshots()[0].error_message, "tools.write");
+    headless->Stop();
+  }
+}

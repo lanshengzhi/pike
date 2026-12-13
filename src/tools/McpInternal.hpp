@@ -249,6 +249,12 @@ using McpExchange = std::function<pike::AsyncOp(
 using McpNotifyCallback = std::move_only_function<void(McpResult<void>)>;
 using McpNotify =
     std::function<pike::AsyncOp(std::string_view frame, McpNotifyCallback)>;
+using McpNotificationHandler = std::function<void(const McpIncoming&)>;
+
+// Formats an MCP `notifications/message` logging notification into a
+// single-line diagnostic string (empty when params are unusable).
+[[nodiscard]] std::string FormatMcpLogNotification(
+    std::string_view server_name, std::string_view params_json);
 
 class McpPeer {
  public:
@@ -278,6 +284,13 @@ class McpPeer {
   }
   [[nodiscard]] bool SupportsElicitation() const noexcept {
     return static_cast<bool>(elicitation_handler_);
+  }
+  void SetNotificationHandler(McpNotificationHandler handler) noexcept {
+    notification_handler_ = std::move(handler);
+  }
+  void HandleServerNotification(const McpIncoming& frame);
+  void SetTools(std::vector<McpToolDescriptor> tools) noexcept {
+    tools_ = std::move(tools);
   }
   [[nodiscard]] pike::WeakHandle<McpPeer> Weak() const noexcept {
     return lifetime_.Weak();
@@ -318,6 +331,9 @@ class McpPeer {
       pike::WeakHandle<McpPeer> peer, McpExchange exchange, McpNotify notify,
       std::chrono::milliseconds initialize_timeout,
       std::chrono::milliseconds request_timeout);
+  [[nodiscard]] static pike::Task<McpResult<std::vector<McpToolDescriptor>>>
+  DiscoverTools(pike::WeakHandle<McpPeer> peer, McpExchange exchange,
+                std::chrono::milliseconds request_timeout);
 
   [[nodiscard]] pike::AsyncOp StartRequest(
       std::string_view method, std::string_view params, McpRequestKind kind,
@@ -344,6 +360,7 @@ class McpPeer {
   std::optional<McpProtocolError> terminal_error_{};
   std::vector<McpRoot> roots_{};
   McpElicitationHandler elicitation_handler_{};
+  McpNotificationHandler notification_handler_{};
   pike::LifetimeOwner<McpPeer> lifetime_{this};
 };
 
@@ -355,6 +372,7 @@ class McpToolSource {
   using ListResourcesCallback = McpPeer::ListResourcesCallback;
   using ListResourceTemplatesCallback = McpPeer::ListResourceTemplatesCallback;
   using ReadResourceCallback = McpPeer::ReadResourceCallback;
+  using RefreshToolsCallback = std::move_only_function<void(McpResult<void>)>;
 
   McpToolSource(pike::EventLoop& loop, McpViolationPolicy policy)
       : loop_(loop), peer_("", policy) {}
@@ -390,6 +408,8 @@ class McpToolSource {
       std::string_view cursor, ListResourceTemplatesCallback on_complete);
   [[nodiscard]] pike::AsyncOp StartReadResource(
       std::string_view uri, ReadResourceCallback on_complete);
+  [[nodiscard]] pike::AsyncOp StartRefreshTools(
+      RefreshToolsCallback on_complete);
 
  protected:
   virtual McpExchange MakeExchange() = 0;
@@ -406,9 +426,22 @@ class McpToolSource {
       std::string_view tool_call_id = {});
 };
 
+struct McpOAuthChallenge {
+  bool is_bearer_or_dpop{false};
+  std::string resource_metadata_url{};
+  std::string scope{};
+  std::string error{};
+  std::string error_description{};
+};
+
+[[nodiscard]] McpOAuthChallenge ParseWwwAuthenticateChallenge(
+    std::string_view header);
+
 struct McpOAuthCredential {
   std::string server_url{}, access_token{}, refresh_token{},
-      token_type{"Bearer"}, scope{}, client_id{};
+      token_type{"Bearer"}, scope{}, client_id{}, client_secret{},
+      authorization_endpoint{}, token_endpoint{}, registration_endpoint{},
+      resource{}, redirect_uri{};
   std::int64_t expires_at_unix_ms{0};
 
   static constexpr auto JsonFields() noexcept {
@@ -421,6 +454,17 @@ struct McpOAuthCredential {
         pike::json::Field("scope", &C::scope),
         pike::json::Field("expires_at_unix_ms", &C::expires_at_unix_ms),
         pike::json::Field("client_id", &C::client_id),
+        pike::json::Field("client_secret", &C::client_secret,
+                          {.omit_empty = true}),
+        pike::json::Field("authorization_endpoint", &C::authorization_endpoint,
+                          {.omit_empty = true}),
+        pike::json::Field("token_endpoint", &C::token_endpoint,
+                          {.omit_empty = true}),
+        pike::json::Field("registration_endpoint", &C::registration_endpoint,
+                          {.omit_empty = true}),
+        pike::json::Field("resource", &C::resource, {.omit_empty = true}),
+        pike::json::Field("redirect_uri", &C::redirect_uri,
+                          {.omit_empty = true}),
     };
   }
 };
@@ -450,12 +494,22 @@ class McpOAuthSession {
       std::string credential_store_path = {},
       AuthorizationPresenter presenter = {},
       RedirectUrlProvider redirect_url_provider = {});
+  // Opens an OAuth session only if a stored credential already exists for
+  // `server_url`; otherwise completes with `nullptr`. Never fails when the
+  // default credential store path cannot be resolved.
+  [[nodiscard]] static pike::AsyncOp StartOpenIfStored(
+      pike::EventLoop& loop, std::string server_name, std::string server_url,
+      OpenCallback on_complete, std::string credential_store_path = {},
+      AuthorizationPresenter presenter = {},
+      RedirectUrlProvider redirect_url_provider = {});
   [[nodiscard]] pike::AsyncOp StartPrepareBearerHeader(
       BearerCallback on_complete);
   [[nodiscard]] std::string CurrentBearerHeader() const;
-  [[nodiscard]] pike::AsyncOp StartRecoverFromUnauthorized(
+  [[nodiscard]] pike::AsyncOp StartRecoverFromChallenge(
+      long http_status, McpOAuthChallenge challenge,
       RecoverCallback on_complete);
-  [[nodiscard]] McpProtocolError AuthRequiredError(std::string message) const;
+  [[nodiscard]] McpProtocolError AuthRequiredError(std::string message,
+                                                   long status = 0) const;
   [[nodiscard]] static Result<bool> RemoveCredential(
       std::string_view server_url, std::string credential_store_path = {});
 
@@ -469,21 +523,53 @@ class McpOAuthSession {
   [[nodiscard]] McpProtocolError AuthRequired(std::string msg,
                                               long status = 0) const;
   [[nodiscard]] McpProtocolError MapTokenError(const pike::Error& error) const;
-  [[nodiscard]] Status Validate(bool needs_auth_endpoint) const;
+  [[nodiscard]] Status ValidateEndpoints(bool needs_auth_endpoint) const;
+  [[nodiscard]] std::string EffectiveResource() const;
+  [[nodiscard]] std::string ResolveEffectiveScope(
+      bool is_step_up, std::string_view challenge_scope) const;
+  void SeedFromCredential(const McpOAuthCredential& cred);
+  [[nodiscard]] Status PersistCurrentRecord(const McpOAuthCredential& record);
+  [[nodiscard]] pike::AsyncOp StartGetJson(
+      std::string url,
+      std::move_only_function<void(Result<FormResponse>)> on_complete);
+  [[nodiscard]] pike::AsyncOp StartPostJson(
+      std::string url, std::string json_body,
+      std::move_only_function<void(Result<FormResponse>)> on_complete);
   [[nodiscard]] pike::AsyncOp StartPostForm(
       std::string body, std::string basic_auth_header,
       std::move_only_function<void(Result<FormResponse>)> on_complete);
+  [[nodiscard]] McpResult<void> ApplyProtectedResourceMetadata(
+      std::string_view body, std::string& auth_server_url_out);
+  [[nodiscard]] McpResult<void> ApplyAuthorizationServerMetadata(
+      std::string_view body, std::string_view expected_issuer,
+      std::string resource_metadata_url);
+  static pike::Task<McpResult<std::string>> DiscoverAuthServerUrl(
+      pike::WeakHandle<McpOAuthSession> owner, std::string server,
+      std::string resource_metadata_url);
+  static pike::Task<McpResult<void>> EnsureDiscovered(
+      pike::WeakHandle<McpOAuthSession> owner, std::string server,
+      std::string resource_metadata_url);
+  static pike::Task<McpResult<void>> EnsureRegisteredClient(
+      pike::WeakHandle<McpOAuthSession> owner, std::string server,
+      std::string redirect_uri, std::string requested_scope);
   static pike::Task<Result<FormResponse>> PostTokenWithSecretFallback(
       pike::WeakHandle<McpOAuthSession> owner, std::string base_form);
   [[nodiscard]] Result<McpOAuthCredential> ParseTokenResponse(
-      const FormResponse& resp, std::string prev_refresh) const;
+      const FormResponse& resp, std::string prev_refresh,
+      std::string fallback_scope) const;
   [[nodiscard]] McpResult<void> FinishTokenExchange(
       Result<FormResponse> resp, std::string prev_refresh,
-      std::string_view auth_fail_prefix, bool mark_authorized);
+      std::string fallback_scope, std::string_view auth_fail_prefix,
+      bool mark_authorized);
   static pike::Task<McpResult<void>> RunRefresh(
-      pike::WeakHandle<McpOAuthSession> owner, std::string server);
+      pike::WeakHandle<McpOAuthSession> owner, std::string server,
+      std::string resource_metadata_url = {});
   static pike::Task<McpResult<void>> RunAuthorizeInteractive(
-      pike::WeakHandle<McpOAuthSession> owner, std::string server);
+      pike::WeakHandle<McpOAuthSession> owner, std::string server,
+      McpOAuthChallenge challenge, bool is_step_up);
+  static pike::Task<McpResult<void>> RunRecoverFromChallenge(
+      pike::WeakHandle<McpOAuthSession> owner, std::string server,
+      long http_status, McpOAuthChallenge challenge);
   static pike::Task<McpResult<std::string>> RunPrepareBearer(
       pike::WeakHandle<McpOAuthSession> owner, std::string server);
 
@@ -495,6 +581,17 @@ class McpOAuthSession {
   RedirectUrlProvider redirect_url_provider_{};
   pike::HttpClient http_;
   std::optional<McpOAuthCredential> credential_{};
+  std::string auth_endpoint_{};
+  std::string token_endpoint_{};
+  std::string registration_endpoint_{};
+  std::string client_id_{};
+  std::string client_secret_{};
+  std::string discovered_resource_{};
+  std::string discovered_scope_{};
+  std::string registered_redirect_uri_{};
+  std::vector<std::string> token_auth_methods_{};
+  std::string last_resource_metadata_url_{};
+  bool discovered_{false};
   bool authorized_once_{false};
   pike::LifetimeOwner<McpOAuthSession> lifetime_{this};
 };
@@ -507,7 +604,8 @@ struct StartedMcpClient {
 [[nodiscard]] StartedMcpClient StartMcpStdioClient(
     pike::EventLoop& loop, McpServerConfig config,
     std::move_only_function<void(McpResult<void>)> on_complete,
-    McpElicitationHandler on_elicitation = {}, std::vector<McpRoot> roots = {});
+    McpElicitationHandler on_elicitation = {}, std::vector<McpRoot> roots = {},
+    McpNotificationHandler on_notification = {});
 
 using McpHeadersUpdatedCallback =
     std::function<void(std::vector<std::pair<std::string, std::string>>)>;
@@ -521,7 +619,8 @@ using McpHeadersUpdatedCallback =
     McpAuthRefreshCallback on_auth_refresh = {},
     McpHeadersUpdatedCallback on_headers_updated = {},
     std::vector<McpRoot> roots = {},
-    McpOAuthSession::RedirectUrlProvider redirect_url_provider = {});
+    McpOAuthSession::RedirectUrlProvider redirect_url_provider = {},
+    McpNotificationHandler on_notification = {});
 
 [[nodiscard]] std::string McpNamespace(std::string_view server);
 [[nodiscard]] std::string McpServerSummary(std::string_view description,

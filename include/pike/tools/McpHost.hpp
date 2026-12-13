@@ -162,8 +162,12 @@ struct McpHostStartOptions {
   // MCP server returns HTTP 401/403.
   McpAuthRefreshCallback on_auth_refresh{};
   // Invoked whenever any server's projected snapshot transitions
-  // (`connecting` | `ready` | `auth_required` | `error` | `disabled`).
+  // (`connecting` | `ready` | `auth_required` | `error` | `disabled`) or its
+  // discovered tool set changes dynamically.
   std::function<void()> on_state_changed{};
+  // Optional diagnostic callback for server log notifications
+  // (`notifications/message`) and non-fatal runtime warnings.
+  std::function<void(std::string)> on_diagnostic{};
   // Optional handler for incoming MCP `elicitation/create` server requests.
   // When attached, McpPeer advertises client `elicitation` capability and
   // forwards every `elicitation/create` verbatim; when empty (non-interactive

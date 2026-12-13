@@ -255,16 +255,6 @@ Result<McpOAuthConfig> DecodeOAuthView(pike::json::View obj,
   PIKE_TRY(read_str("resource", oauth.resource));
   PIKE_TRY(read_str("callback_url", oauth.callback_url, &has_cb_url));
 
-  for (const auto& [val, key] :
-       std::array<std::pair<std::string_view, std::string_view>, 3>{
-           {{oauth.client_id, "client_id"},
-            {oauth.authorization_endpoint, "authorization_endpoint"},
-            {oauth.token_endpoint, "token_endpoint"}}}) {
-    if (val.empty()) {
-      return std::unexpected(ServerConfigErr(
-          srv, "oauth is missing \"" + std::string{key} + "\""));
-    }
-  }
   PIKE_ASSIGN_OR_RETURN(const auto port, ReadOptNum(obj, "callback_port", ctx));
   if (port.has_value()) {
     if (*port < 1.0 || *port > 65535.0 || std::trunc(*port) != *port) {
@@ -717,10 +707,10 @@ Result<pike::json::Object> BuildServerDom(const McpServerDefinition& server) {
     if (h.oauth.has_value()) {
       const McpOAuthConfig& o = *h.oauth;
       pike::json::Object ow;
-      ow["client_id"] = o.client_id;
+      set_non_empty(ow, "client_id", o.client_id);
       set_non_empty(ow, "client_secret", o.client_secret);
-      ow["authorization_endpoint"] = o.authorization_endpoint;
-      ow["token_endpoint"] = o.token_endpoint;
+      set_non_empty(ow, "authorization_endpoint", o.authorization_endpoint);
+      set_non_empty(ow, "token_endpoint", o.token_endpoint);
       set_non_empty(ow, "scope", o.scope);
       set_non_empty(ow, "resource", o.resource);
       set_non_empty(ow, "callback_url", o.callback_url);

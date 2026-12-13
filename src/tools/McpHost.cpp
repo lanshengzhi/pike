@@ -11,6 +11,7 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/Sha256.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/McpConfig.hpp"
@@ -43,6 +44,7 @@ using pike::json::UnknownKeyPolicy;
 
 constexpr std::size_t kMaxMcpToolNameLength = 64;
 constexpr std::size_t kMaxMcpOutputBytes = std::size_t{20} * 1024U;
+constexpr std::chrono::milliseconds kToolsRefreshDebounceDelay{25};
 
 std::string FormatByteSize(std::size_t bytes) {
   if (bytes < 1024U) return std::to_string(bytes) + "B";
@@ -881,6 +883,10 @@ struct McpHost::Impl {
     McpServerSnapshot snapshot{};
     std::vector<std::string> registered_tools{};
     pike::ActiveTaskSlot connect_slot{};
+    pike::ActiveTaskSlot refresh_slot{};
+    pike::ScopedLoopTimer refresh_debounce_timer{};
+    bool refresh_pending{false};
+    bool refresh_in_flight{false};
   };
 
   std::unique_ptr<pike::HttpClient> owned_http{};
@@ -888,6 +894,7 @@ struct McpHost::Impl {
   OAuthPromptCallback on_oauth{};
   McpAuthRefreshCallback on_auth_refresh{};
   std::function<void()> on_state_changed{};
+  std::function<void(std::string)> on_diagnostic{};
   McpElicitationHandler on_elicitation{};
   std::optional<std::string> workspace_root{};
   std::string artifacts_dir{};
@@ -902,7 +909,10 @@ struct McpHost::Impl {
   pike::LifetimeOwner<Impl> lifetime{this};
 
   Impl() = default;
-  ~Impl() { Stop(); }
+  ~Impl() {
+    Stop();
+    owned_http.reset();
+  }
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
@@ -1017,6 +1027,182 @@ struct McpHost::Impl {
     if (cb) cb();
   }
 
+  void NotifyDiagnostic(std::string message) {
+    auto cb = on_diagnostic;
+    if (cb) cb(std::move(message));
+  }
+
+  static void CancelEntryRefresh(ServerEntry& entry) noexcept {
+    entry.refresh_debounce_timer.Cancel();
+    entry.refresh_slot.Cancel();
+    entry.refresh_pending = false;
+    entry.refresh_in_flight = false;
+  }
+
+  std::function<void(const McpResult<McpCallResult>&)> MakeCallResultObserver(
+      ServerEntry* entry_ptr) {
+    const auto weak = lifetime.Weak();
+    return [weak, entry_ptr](const McpResult<McpCallResult>& res) {
+      Impl* self = weak.Get();
+      if (self == nullptr || !self->ContainsEntry(entry_ptr)) return;
+      if (!res.has_value() && res.error().kind == McpErrorKind::kAuthRequired) {
+        entry_ptr->snapshot.state = McpServerState::kNeedsAuth;
+        entry_ptr->snapshot.error_message = res.error().ToError().message;
+        if (!res.error().authorization_url.empty()) {
+          entry_ptr->snapshot.authorization_url = res.error().authorization_url;
+        }
+        self->NotifyStateChanged();
+      } else if (res.has_value() &&
+                 entry_ptr->snapshot.state == McpServerState::kNeedsAuth) {
+        entry_ptr->snapshot.state = McpServerState::kConnected;
+        entry_ptr->snapshot.error_message.clear();
+        entry_ptr->snapshot.authorization_url.clear();
+        self->NotifyStateChanged();
+      }
+    };
+  }
+
+  void ApplyRefreshedServerTools(ServerEntry& entry) {
+    if (pipeline == nullptr || entry.client == nullptr ||
+        !entry.client->Running()) {
+      return;
+    }
+    const std::unordered_set<std::string> old_set(
+        entry.registered_tools.begin(), entry.registered_tools.end());
+    std::unordered_set<std::string> candidate_names;
+    for (const McpToolDescriptor& tool : entry.client->Tools()) {
+      const std::string qualified = McpQualifiedToolName(
+          entry.client->ServerName(), tool.name, candidate_names);
+      if (pipeline->HasTool(qualified) && !old_set.contains(qualified)) {
+        NotifyDiagnostic("MCP server '" + entry.def.Name() +
+                         "' refreshed tool '" + qualified +
+                         "' conflicts with an existing tool; keeping previous "
+                         "registrations");
+        return;
+      }
+      candidate_names.insert(qualified);
+    }
+
+    const TopologySignature before_sig =
+        CaptureTopologySignature(RenderMcpServersSection());
+    const std::vector<std::string> old_tools = entry.registered_tools;
+    UnregisterServerTools(entry);
+
+    const Status reg = RegisterServerTools(
+        *pipeline, *entry.client, entry.def, artifacts_dir,
+        entry.registered_tools, MakeCallResultObserver(&entry));
+    if (!reg.has_value()) {
+      entry.snapshot.state = McpServerState::kFailed;
+      entry.snapshot.error_message = reg.error().message;
+      entry.client.reset();
+      RebuildResourceToolsAndAutoActivation();
+      NotifyStateChanged();
+      return;
+    }
+    entry.snapshot.tool_names = entry.registered_tools;
+    entry.snapshot.tool_count = entry.registered_tools.size();
+    entry.snapshot.has_resources = entry.client->HasResources();
+    entry.snapshot.summary =
+        McpServerSummary(entry.def.description, entry.client->Instructions());
+    RebuildResourceToolsAndAutoActivation();
+
+    const TopologySignature after_sig =
+        CaptureTopologySignature(RenderMcpServersSection());
+    if (before_sig != after_sig || old_tools != entry.registered_tools) {
+      NotifyStateChanged();
+    }
+  }
+
+  void BeginToolsRefresh(ServerEntry* entry_ptr) {
+    if (!ContainsEntry(entry_ptr) || !entry_ptr->refresh_pending ||
+        entry_ptr->refresh_in_flight || entry_ptr->client == nullptr ||
+        !entry_ptr->client->Running()) {
+      if (ContainsEntry(entry_ptr) && !entry_ptr->refresh_in_flight) {
+        entry_ptr->refresh_pending = false;
+      }
+      return;
+    }
+    entry_ptr->refresh_pending = false;
+    entry_ptr->refresh_in_flight = true;
+    const std::uint64_t gen = entry_ptr->refresh_slot.Begin();
+    const auto weak = lifetime.Weak();
+    pike::AsyncOp op = entry_ptr->client->StartRefreshTools(
+        [weak, entry_ptr, gen](McpResult<void> res) mutable {
+          Impl* self = weak.Get();
+          if (self == nullptr || !self->ContainsEntry(entry_ptr) ||
+              !entry_ptr->refresh_slot.IsCurrent(gen)) {
+            return;
+          }
+          entry_ptr->refresh_slot.Clear(gen);
+          entry_ptr->refresh_in_flight = false;
+          if (!res.has_value()) {
+            if (res.error().kind == McpErrorKind::kAuthRequired) {
+              entry_ptr->snapshot.state = McpServerState::kNeedsAuth;
+              entry_ptr->snapshot.error_message = res.error().ToError().message;
+              if (!res.error().authorization_url.empty()) {
+                entry_ptr->snapshot.authorization_url =
+                    res.error().authorization_url;
+              }
+              self->NotifyStateChanged();
+            } else if (res.error().kind != McpErrorKind::kCancelled) {
+              self->NotifyDiagnostic("MCP server '" + entry_ptr->def.Name() +
+                                     "' tools/list refresh failed: " +
+                                     res.error().ToError().message);
+            }
+          } else {
+            self->ApplyRefreshedServerTools(*entry_ptr);
+          }
+          self = weak.Get();
+          if (self != nullptr && self->ContainsEntry(entry_ptr) &&
+              entry_ptr->refresh_pending && entry_ptr->client != nullptr &&
+              entry_ptr->client->Running()) {
+            self->ScheduleToolsRefresh(entry_ptr);
+          }
+        });
+    if (Impl* self = weak.Get(); self != nullptr &&
+                                 self->ContainsEntry(entry_ptr) &&
+                                 entry_ptr->refresh_slot.IsCurrent(gen)) {
+      entry_ptr->refresh_slot.AttachOp(gen, std::move(op));
+    } else {
+      op.Cancel();
+    }
+  }
+
+  void ScheduleToolsRefresh(ServerEntry* entry_ptr) {
+    if (event_loop == nullptr || !ContainsEntry(entry_ptr) ||
+        entry_ptr->snapshot.state != McpServerState::kConnected ||
+        entry_ptr->client == nullptr || !entry_ptr->client->Running()) {
+      return;
+    }
+    entry_ptr->refresh_pending = true;
+    if (entry_ptr->refresh_in_flight) {
+      return;
+    }
+    const auto weak = lifetime.Weak();
+    entry_ptr->refresh_debounce_timer.ScheduleAfter(
+        *event_loop, kToolsRefreshDebounceDelay, [weak, entry_ptr]() {
+          if (Impl* self = weak.Get()) {
+            self->BeginToolsRefresh(entry_ptr);
+          }
+        });
+  }
+
+  void HandleServerNotification(ServerEntry* entry_ptr,
+                                const McpIncoming& frame) {
+    if (!ContainsEntry(entry_ptr)) return;
+    if (frame.method == "notifications/message") {
+      if (std::string msg = FormatMcpLogNotification(entry_ptr->def.Name(),
+                                                     frame.params_json);
+          !msg.empty()) {
+        NotifyDiagnostic(std::move(msg));
+      }
+      return;
+    }
+    if (frame.method == "notifications/tools/list_changed") {
+      ScheduleToolsRefresh(entry_ptr);
+    }
+  }
+
   void TrackActiveOp(std::uint64_t id, std::move_only_function<void()> cancel) {
     active_ops.emplace_back(id, std::move(cancel));
   }
@@ -1053,10 +1239,16 @@ struct McpHost::Impl {
     const auto weak = lifetime.Weak();
     ServerEntry* entry_ptr = &entry;
     std::vector<McpRoot> roots = ResolveRoots();
+    McpNotificationHandler on_notif = [weak,
+                                       entry_ptr](const McpIncoming& frame) {
+      if (Impl* self = weak.Get()) {
+        self->HandleServerNotification(entry_ptr, frame);
+      }
+    };
     if (entry.def.transport == McpTransport::kStdio) {
-      auto started =
-          StartMcpStdioClient(loop, entry.def.stdio, std::move(on_started),
-                              on_elicitation, std::move(roots));
+      auto started = StartMcpStdioClient(loop, entry.def.stdio,
+                                         std::move(on_started), on_elicitation,
+                                         std::move(roots), std::move(on_notif));
       if (Impl* self = weak.Get();
           self != nullptr && self->ContainsEntry(entry_ptr)) {
         entry_ptr->client = std::move(started.client);
@@ -1095,7 +1287,7 @@ struct McpHost::Impl {
     auto started = StartMcpHttpClient(
         loop, *http, entry.def.http, std::move(presenter),
         std::move(on_started), on_elicitation, std::move(refresh_hook),
-        std::move(on_hdrs), std::move(roots));
+        std::move(on_hdrs), std::move(roots), {}, std::move(on_notif));
     if (Impl* self = weak.Get();
         self != nullptr && self->ContainsEntry(entry_ptr)) {
       entry_ptr->client = std::move(started.client);
@@ -1106,26 +1298,9 @@ struct McpHost::Impl {
   }
 
   Status RegisterConnectedServer(ServerEntry& entry) {
-    const auto weak = lifetime.Weak();
-    ServerEntry* entry_ptr = &entry;
     const Status reg = RegisterServerTools(
         *pipeline, *entry.client, entry.def, artifacts_dir,
-        entry.registered_tools,
-        [weak, entry_ptr](const McpResult<McpCallResult>& res) {
-          Impl* self = weak.Get();
-          if (self == nullptr || !self->ContainsEntry(entry_ptr)) return;
-          if (!res.has_value() &&
-              res.error().kind == McpErrorKind::kAuthRequired) {
-            entry_ptr->snapshot.state = McpServerState::kNeedsAuth;
-            entry_ptr->snapshot.error_message = res.error().ToError().message;
-            self->NotifyStateChanged();
-          } else if (res.has_value() &&
-                     entry_ptr->snapshot.state == McpServerState::kNeedsAuth) {
-            entry_ptr->snapshot.state = McpServerState::kConnected;
-            entry_ptr->snapshot.error_message.clear();
-            self->NotifyStateChanged();
-          }
-        });
+        entry.registered_tools, MakeCallResultObserver(&entry));
     if (!reg.has_value()) {
       entry.snapshot.state = McpServerState::kFailed;
       entry.snapshot.error_message = reg.error().message;
@@ -1228,6 +1403,7 @@ struct McpHost::Impl {
   // any sibling servers. Fires `on_done` once settled (may run synchronously).
   void StartEntryConnect(ServerEntry& entry,
                          std::move_only_function<void(Status)> on_done) {
+    CancelEntryRefresh(entry);
     entry.connect_slot.Cancel();
     UnregisterServerTools(entry);
     entry.client.reset();
@@ -1324,6 +1500,7 @@ struct McpHost::Impl {
     auto old_entries = std::move(entries);
     entries.clear();
     for (auto& ep : old_entries) {
+      CancelEntryRefresh(*ep);
       ep->connect_slot.Cancel();
     }
     UnregisterResourceTools();
@@ -1508,6 +1685,7 @@ struct McpHost::Impl {
         auto removed = std::move(*it);
         entries.erase(it);
         std::erase(to_connect, removed.get());
+        CancelEntryRefresh(*removed);
         removed->connect_slot.Cancel();
         UnregisterServerTools(*removed);
         removed->client.reset();
@@ -1578,6 +1756,7 @@ struct McpHost::Impl {
           existing->snapshot.enabled = true;
           queue_connect(existing);
         } else {
+          CancelEntryRefresh(*existing);
           existing->connect_slot.Cancel();
           UnregisterServerTools(*existing);
           existing->client.reset();
@@ -1700,7 +1879,10 @@ struct McpHost::Impl {
     lifetime.Invalidate();
     StopEntries();
     pipeline = nullptr;
-    owned_http.reset();
+    if (owned_http &&
+        (owned_http->Tracing() || owned_http->InFlightCount() == 0)) {
+      owned_http.reset();
+    }
   }
 };
 
@@ -1727,6 +1909,7 @@ McpHost McpHost::Create(pike::EventLoop& loop, ToolPipeline& pipeline,
   impl->on_oauth = std::move(options.on_oauth);
   impl->on_auth_refresh = std::move(options.on_auth_refresh);
   impl->on_state_changed = std::move(options.on_state_changed);
+  impl->on_diagnostic = std::move(options.on_diagnostic);
   impl->on_elicitation = std::move(options.on_elicitation);
   impl->workspace_root = std::move(options.workspace_root);
   impl->artifacts_dir = std::move(options.artifacts_dir);
@@ -1923,6 +2106,7 @@ Status McpHost::DisableServer(std::string_view server_name) {
   for (auto& ep : impl_->entries) {
     auto& e = *ep;
     if (e.def.Name() != server_name) continue;
+    Impl::CancelEntryRefresh(e);
     e.connect_slot.Cancel();
     impl_->UnregisterServerTools(e);
     e.client.reset();

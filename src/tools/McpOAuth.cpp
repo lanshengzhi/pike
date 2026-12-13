@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -58,6 +59,188 @@ constexpr std::string_view kNotFoundPage =
     "<!doctype html><html><body><p>Not found.</p></body></html>";
 constexpr std::size_t kMaxLoopbackRequestBytes = std::size_t{32} * 1024;
 constexpr std::size_t kMaxLoopbackConnections = 16;
+
+struct ParsedSimpleUrl {
+  std::string scheme{};
+  std::string origin{};
+  std::string host{};
+  std::string path{"/"};
+  std::string without_fragment{};
+};
+
+std::optional<ParsedSimpleUrl> ParseSimpleHttpUrl(std::string_view raw) {
+  const std::size_t hash = raw.find('#');
+  const std::string_view no_frag =
+      hash == std::string_view::npos ? raw : raw.substr(0, hash);
+  std::string scheme;
+  std::string_view rest;
+  if (no_frag.size() > 7U &&
+      pike::EqualsIgnoreCaseAscii(no_frag.substr(0, 7U), "http://")) {
+    scheme = "http";
+    rest = no_frag.substr(7U);
+  } else if (no_frag.size() > 8U &&
+             pike::EqualsIgnoreCaseAscii(no_frag.substr(0, 8U), "https://")) {
+    scheme = "https";
+    rest = no_frag.substr(8U);
+  } else {
+    return std::nullopt;
+  }
+  const std::size_t auth_end = rest.find_first_of("/?");
+  const std::string_view authority =
+      auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
+  if (authority.empty() || authority.find('@') != std::string_view::npos) {
+    return std::nullopt;
+  }
+  std::string_view host = authority;
+  if (authority.starts_with('[')) {
+    const std::size_t close = authority.find(']');
+    if (close == std::string_view::npos) return std::nullopt;
+    host = authority.substr(0, close + 1U);
+  } else if (const std::size_t colon = authority.rfind(':');
+             colon != std::string_view::npos) {
+    host = authority.substr(0, colon);
+  }
+  if (host.empty()) return std::nullopt;
+  std::string path = "/";
+  if (auth_end != std::string_view::npos && rest[auth_end] == '/') {
+    const std::size_t q = rest.find('?', auth_end);
+    path.assign(rest.substr(auth_end, q == std::string_view::npos
+                                          ? std::string_view::npos
+                                          : q - auth_end));
+  }
+  ParsedSimpleUrl out;
+  out.scheme = std::move(scheme);
+  out.origin = out.scheme + "://" + std::string{authority};
+  out.host = std::string{host};
+  out.path = std::move(path);
+  out.without_fragment = std::string{no_frag};
+  return out;
+}
+
+std::string PathSuffix(std::string_view path) {
+  while (!path.empty() && path.back() == '/') path.remove_suffix(1U);
+  return std::string{path};
+}
+
+std::string_view TrimTrailingSlashes(std::string_view s) noexcept {
+  while (!s.empty() && s.back() == '/') s.remove_suffix(1U);
+  return s;
+}
+
+bool IsDiscoveryMiss(long status) noexcept {
+  return (status >= 400 && status < 500) || status == 502;
+}
+
+bool ValidateProtectedResourceMatch(std::string_view server_url,
+                                    std::string_view configured_resource) {
+  const auto req = ParseSimpleHttpUrl(server_url);
+  const auto cfg = ParseSimpleHttpUrl(configured_resource);
+  if (!req.has_value() || !cfg.has_value()) return false;
+  if (!pike::EqualsIgnoreCaseAscii(req->origin, cfg->origin)) return false;
+  std::string req_path = req->path;
+  if (req_path.empty() || req_path.back() != '/') req_path.push_back('/');
+  std::string cfg_path = cfg->path;
+  if (cfg_path.empty() || cfg_path.back() != '/') cfg_path.push_back('/');
+  return req_path.starts_with(cfg_path);
+}
+
+std::string MergeScopes(std::initializer_list<std::string_view> lists) {
+  std::vector<std::string> tokens;
+  for (std::string_view list : lists) {
+    std::size_t pos = 0;
+    while (pos < list.size()) {
+      while (pos < list.size() && (list[pos] == ' ' || list[pos] == '\t' ||
+                                   list[pos] == '\r' || list[pos] == '\n')) {
+        ++pos;
+      }
+      const std::size_t start = pos;
+      while (pos < list.size() && list[pos] != ' ' && list[pos] != '\t' &&
+             list[pos] != '\r' && list[pos] != '\n') {
+        ++pos;
+      }
+      if (pos > start) {
+        const std::string_view tok = list.substr(start, pos - start);
+        if (std::ranges::none_of(
+                tokens, [tok](const std::string& e) { return e == tok; })) {
+          tokens.emplace_back(tok);
+        }
+      }
+    }
+  }
+  std::string out;
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    if (i > 0) out.push_back(' ');
+    out += tokens[i];
+  }
+  return out;
+}
+
+std::string StepUpScope(std::string_view granted, std::string_view challenged) {
+  if (pike::TrimAscii(challenged).empty()) return {};
+  return MergeScopes({granted, challenged});
+}
+
+std::string ExtractAuthParam(std::string_view params,
+                             std::string_view target_key) {
+  std::size_t i = 0;
+  while (i < params.size()) {
+    while (i < params.size() &&
+           (params[i] == ' ' || params[i] == '\t' || params[i] == ',')) {
+      ++i;
+    }
+    if (i >= params.size()) break;
+    const std::size_t key_start = i;
+    while (i < params.size() && params[i] != '=' && params[i] != ',' &&
+           params[i] != ' ' && params[i] != '\t') {
+      ++i;
+    }
+    const std::string_view key = params.substr(key_start, i - key_start);
+    while (i < params.size() && (params[i] == ' ' || params[i] == '\t')) ++i;
+    if (i >= params.size() || params[i] != '=') {
+      while (i < params.size() && params[i] != ',') ++i;
+      continue;
+    }
+    ++i;  // skip '='
+    while (i < params.size() && (params[i] == ' ' || params[i] == '\t')) ++i;
+    std::string value;
+    if (i < params.size() && params[i] == '"') {
+      ++i;
+      while (i < params.size() && params[i] != '"') {
+        if (params[i] == '\\' && i + 1U < params.size()) {
+          value.push_back(params[i + 1U]);
+          i += 2U;
+        } else {
+          value.push_back(params[i++]);
+        }
+      }
+      if (i < params.size() && params[i] == '"') ++i;
+    } else {
+      const std::size_t val_start = i;
+      while (i < params.size() && params[i] != ',' && params[i] != ' ' &&
+             params[i] != '\t') {
+        ++i;
+      }
+      value.assign(params.substr(val_start, i - val_start));
+    }
+    if (pike::EqualsIgnoreCaseAscii(key, target_key)) {
+      return value;
+    }
+  }
+  return {};
+}
+
+std::vector<std::string> ReadJsonStringArray(pike::json::View obj,
+                                             std::string_view key) {
+  std::vector<std::string> out;
+  const pike::json::View v = obj.Find(key);
+  if (!v || !v.IsArray()) return out;
+  for (auto it = v.ArrayIter(); it.Next();) {
+    if (const auto s = it.Value().AsString(); s.has_value() && !s->empty()) {
+      out.emplace_back(*s);
+    }
+  }
+  return out;
+}
 
 McpProtocolError OAuthCancelled(std::string server) {
   return {.kind = McpErrorKind::kCancelled,
@@ -817,6 +1000,54 @@ pike::AsyncOp StartAuthCodeRace(
 
 }  // namespace
 
+McpOAuthChallenge ParseWwwAuthenticateChallenge(std::string_view header) {
+  McpOAuthChallenge out{};
+  const std::string_view trimmed = pike::TrimAscii(header);
+  if (trimmed.empty()) return out;
+  std::size_t pos = 0;
+  std::string_view params{};
+  while (pos < trimmed.size()) {
+    while (
+        pos < trimmed.size() &&
+        (trimmed[pos] == ' ' || trimmed[pos] == '\t' || trimmed[pos] == ',')) {
+      ++pos;
+    }
+    if (pos >= trimmed.size()) break;
+    const std::size_t tok_start = pos;
+    while (pos < trimmed.size() && trimmed[pos] != ' ' &&
+           trimmed[pos] != '\t' && trimmed[pos] != ',') {
+      ++pos;
+    }
+    const std::string_view tok = trimmed.substr(tok_start, pos - tok_start);
+    if (pike::EqualsIgnoreCaseAscii(tok, "Bearer") ||
+        pike::EqualsIgnoreCaseAscii(tok, "DPoP")) {
+      out.is_bearer_or_dpop = true;
+      params = trimmed.substr(pos);
+      break;
+    }
+    // Skip ahead past any parameters of an unrelated challenge (e.g. Basic).
+    bool in_quotes = false;
+    while (pos < trimmed.size()) {
+      if (trimmed[pos] == '"' && (pos == 0 || trimmed[pos - 1U] != '\\')) {
+        in_quotes = !in_quotes;
+      } else if (!in_quotes && trimmed[pos] == ',') {
+        ++pos;
+        break;
+      }
+      ++pos;
+    }
+  }
+  if (!out.is_bearer_or_dpop) return out;
+  const std::string rm = ExtractAuthParam(params, "resource_metadata");
+  if (!rm.empty() && ParseSimpleHttpUrl(rm).has_value()) {
+    out.resource_metadata_url = rm;
+  }
+  out.scope = ExtractAuthParam(params, "scope");
+  out.error = ExtractAuthParam(params, "error");
+  out.error_description = ExtractAuthParam(params, "error_description");
+  return out;
+}
+
 McpOAuthSession::McpOAuthSession(pike::EventLoop& lp, std::string srv_name,
                                  std::string srv_url, McpOAuthConfig cfg,
                                  std::string path, AuthorizationPresenter pres,
@@ -828,9 +1059,76 @@ McpOAuthSession::McpOAuthSession(pike::EventLoop& lp, std::string srv_name,
       store_path_(std::move(path)),
       presenter_(std::move(pres)),
       redirect_url_provider_(std::move(redirect_provider)),
-      http_(pike::HttpClient::CreateUntraced(lp)) {}
+      http_(pike::HttpClient::CreateUntraced(lp)),
+      auth_endpoint_(config_.authorization_endpoint),
+      token_endpoint_(config_.token_endpoint),
+      client_id_(config_.client_id),
+      client_secret_(config_.client_secret) {}
 
 McpOAuthSession::~McpOAuthSession() { lifetime_.Invalidate(); }
+
+void McpOAuthSession::SeedFromCredential(const McpOAuthCredential& cred) {
+  if (auth_endpoint_.empty() && !cred.authorization_endpoint.empty()) {
+    auth_endpoint_ = cred.authorization_endpoint;
+  }
+  if (token_endpoint_.empty() && !cred.token_endpoint.empty()) {
+    token_endpoint_ = cred.token_endpoint;
+  }
+  if (registration_endpoint_.empty() && !cred.registration_endpoint.empty()) {
+    registration_endpoint_ = cred.registration_endpoint;
+  }
+  if (client_id_.empty() && !cred.client_id.empty()) {
+    client_id_ = cred.client_id;
+  }
+  if (client_secret_.empty() && config_.client_id.empty() &&
+      !cred.client_secret.empty()) {
+    client_secret_ = cred.client_secret;
+  }
+  if (discovered_resource_.empty() && !cred.resource.empty()) {
+    discovered_resource_ = cred.resource;
+  }
+  if (registered_redirect_uri_.empty() && !cred.redirect_uri.empty()) {
+    registered_redirect_uri_ = cred.redirect_uri;
+  }
+}
+
+std::string McpOAuthSession::EffectiveResource() const {
+  if (!config_.resource.empty()) return config_.resource;
+  if (!discovered_resource_.empty()) return discovered_resource_;
+  return server_url_;
+}
+
+std::string McpOAuthSession::ResolveEffectiveScope(
+    bool is_step_up, std::string_view challenge_scope) const {
+  if (is_step_up) {
+    const std::string_view granted = credential_.has_value()
+                                         ? std::string_view{credential_->scope}
+                                         : std::string_view{};
+    const std::string stepped = StepUpScope(granted, challenge_scope);
+    std::string merged = MergeScopes({config_.scope, stepped});
+    if (!merged.empty()) return merged;
+    return MergeScopes({granted, discovered_scope_});
+  }
+  if (!config_.scope.empty() && !challenge_scope.empty()) {
+    return MergeScopes({config_.scope, challenge_scope});
+  }
+  if (!challenge_scope.empty()) return std::string{challenge_scope};
+  if (!config_.scope.empty()) return config_.scope;
+  return discovered_scope_;
+}
+
+Status McpOAuthSession::PersistCurrentRecord(const McpOAuthCredential& record) {
+  PIKE_ASSIGN_OR_RETURN(auto creds, ReadCredentialStore(store_path_));
+  const auto it = std::ranges::find_if(creds, [&](const McpOAuthCredential& e) {
+    return e.server_url == record.server_url;
+  });
+  if (it != creds.end()) {
+    *it = record;
+  } else {
+    creds.push_back(record);
+  }
+  return WriteCredentialStore(store_path_, creds);
+}
 
 McpProtocolError McpOAuthSession::MakeErr(McpErrorKind kind,
                                           std::string msg) const {
@@ -841,8 +1139,8 @@ McpProtocolError McpOAuthSession::AuthRequired(std::string msg,
                                                long status) const {
   McpProtocolError err = MakeErr(McpErrorKind::kAuthRequired, std::move(msg));
   err.http_status = status;
-  if (!config_.authorization_endpoint.empty()) {
-    err.authorization_url = config_.authorization_endpoint;
+  if (!auth_endpoint_.empty()) {
+    err.authorization_url = auth_endpoint_;
     err.message += " Re-authenticate at " + err.authorization_url;
   }
   return err;
@@ -866,16 +1164,16 @@ McpProtocolError McpOAuthSession::MapTokenError(
   return mapped;
 }
 
-Status McpOAuthSession::Validate(bool needs_auth_endpoint) const {
-  if (config_.client_id.empty()) {
+Status McpOAuthSession::ValidateEndpoints(bool needs_auth_endpoint) const {
+  if (client_id_.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP OAuth configuration is missing \"client_id\"");
   }
-  if (config_.token_endpoint.empty()) {
+  if (token_endpoint_.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP OAuth configuration is missing \"token_endpoint\"");
   }
-  if (needs_auth_endpoint && config_.authorization_endpoint.empty()) {
+  if (needs_auth_endpoint && auth_endpoint_.empty()) {
     return Fail(
         ErrorCode::kInvalidArgument,
         "MCP OAuth configuration is missing \"authorization_endpoint\"");
@@ -891,6 +1189,67 @@ Status McpOAuthSession::Validate(bool needs_auth_endpoint) const {
   return Ok();
 }
 
+pike::AsyncOp McpOAuthSession::StartGetJson(
+    std::string url,
+    std::move_only_function<void(Result<FormResponse>)> on_complete) {
+  pike::HttpRequest req{
+      .method = "GET",
+      .url = std::move(url),
+      .headers =
+          {
+              {"Accept", "application/json"},
+              {"MCP-Protocol-Version", std::string{kMcpProtocolVersion}},
+          },
+      .connect_timeout = config_.token_timeout,
+      .total_timeout = config_.token_timeout,
+  };
+  return detail::StartBufferedHttp(
+      http_, lifetime_.Weak(), std::move(req), kMaxOAuthResponseBytes,
+      [cb = std::move(on_complete)](Result<pike::HttpResponse> resp) mutable {
+        if (!cb) return;
+        if (!resp.has_value()) {
+          cb(std::unexpected(std::move(resp.error())));
+        } else if (resp->truncated) {
+          cb(Fail(ErrorCode::kProtocolError,
+                  "OAuth metadata response exceeded " +
+                      std::to_string(kMaxOAuthResponseBytes) + " bytes"));
+        } else {
+          cb(FormResponse{resp->http_status, std::move(resp->body)});
+        }
+      });
+}
+
+pike::AsyncOp McpOAuthSession::StartPostJson(
+    std::string url, std::string json_body,
+    std::move_only_function<void(Result<FormResponse>)> on_complete) {
+  pike::HttpRequest req{
+      .method = "POST",
+      .url = std::move(url),
+      .headers =
+          {
+              {"Content-Type", "application/json"},
+              {"Accept", "application/json"},
+          },
+      .body = std::move(json_body),
+      .connect_timeout = config_.token_timeout,
+      .total_timeout = config_.token_timeout,
+  };
+  return detail::StartBufferedHttp(
+      http_, lifetime_.Weak(), std::move(req), kMaxOAuthResponseBytes,
+      [cb = std::move(on_complete)](Result<pike::HttpResponse> resp) mutable {
+        if (!cb) return;
+        if (!resp.has_value()) {
+          cb(std::unexpected(std::move(resp.error())));
+        } else if (resp->truncated) {
+          cb(Fail(ErrorCode::kProtocolError,
+                  "OAuth registration response exceeded " +
+                      std::to_string(kMaxOAuthResponseBytes) + " bytes"));
+        } else {
+          cb(FormResponse{resp->http_status, std::move(resp->body)});
+        }
+      });
+}
+
 pike::AsyncOp McpOAuthSession::StartPostForm(
     std::string body, std::string basic_auth_header,
     std::move_only_function<void(Result<FormResponse>)> on_complete) {
@@ -903,7 +1262,7 @@ pike::AsyncOp McpOAuthSession::StartPostForm(
   }
   pike::HttpRequest req{
       .method = "POST",
-      .url = config_.token_endpoint,
+      .url = token_endpoint_,
       .headers = std::move(headers),
       .body = std::move(body),
       .connect_timeout = config_.token_timeout,
@@ -925,6 +1284,341 @@ pike::AsyncOp McpOAuthSession::StartPostForm(
       });
 }
 
+McpResult<void> McpOAuthSession::ApplyProtectedResourceMetadata(
+    std::string_view body, std::string& auth_server_url_out) {
+  auto doc = pike::json::ParseDoc(body);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
+    return std::unexpected(MakeErr(
+        McpErrorKind::kProtocolError,
+        "OAuth protected resource metadata is not a valid JSON object"));
+  }
+  const pike::json::View root = doc->Root();
+  if (const auto res = root.GetString("resource");
+      res.has_value() && !res->empty()) {
+    if (!ValidateProtectedResourceMatch(server_url_, *res)) {
+      return std::unexpected(
+          MakeErr(McpErrorKind::kProtocolError,
+                  "OAuth protected resource '" + std::string{*res} +
+                      "' does not match MCP server '" + server_url_ + "'"));
+    }
+    discovered_resource_.assign(*res);
+  }
+  const auto auth_servers = ReadJsonStringArray(root, "authorization_servers");
+  if (!auth_servers.empty() &&
+      ParseSimpleHttpUrl(auth_servers[0]).has_value()) {
+    auth_server_url_out = auth_servers[0];
+  }
+  const auto scopes = ReadJsonStringArray(root, "scopes_supported");
+  if (!scopes.empty()) {
+    std::string joined;
+    for (std::size_t i = 0; i < scopes.size(); ++i) {
+      if (i > 0) joined.push_back(' ');
+      joined += scopes[i];
+    }
+    discovered_scope_ = std::move(joined);
+  }
+  return {};
+}
+
+McpResult<void> McpOAuthSession::ApplyAuthorizationServerMetadata(
+    std::string_view body, std::string_view expected_issuer,
+    std::string resource_metadata_url) {
+  auto doc = pike::json::ParseDoc(body);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
+    return std::unexpected(MakeErr(
+        McpErrorKind::kProtocolError,
+        "OAuth authorization server metadata is not a valid JSON object"));
+  }
+  const pike::json::View root = doc->Root();
+  const auto issuer = root.GetString("issuer");
+  if (!issuer.has_value() || issuer->empty()) {
+    return std::unexpected(
+        MakeErr(McpErrorKind::kProtocolError,
+                "OAuth authorization server metadata is missing \"issuer\""));
+  }
+  if (TrimTrailingSlashes(*issuer) != TrimTrailingSlashes(expected_issuer)) {
+    return std::unexpected(
+        MakeErr(McpErrorKind::kProtocolError,
+                "OAuth authorization server issuer mismatch: expected '" +
+                    std::string{expected_issuer} + "', got '" +
+                    std::string{*issuer} + "'"));
+  }
+  const auto auth_ep = root.GetString("authorization_endpoint");
+  const auto tok_ep = root.GetString("token_endpoint");
+  if (!auth_ep.has_value() || !ParseSimpleHttpUrl(*auth_ep).has_value() ||
+      !tok_ep.has_value() || !ParseSimpleHttpUrl(*tok_ep).has_value()) {
+    return std::unexpected(
+        MakeErr(McpErrorKind::kProtocolError,
+                "OAuth authorization server metadata has missing or invalid "
+                "endpoints"));
+  }
+  const auto resp_types = ReadJsonStringArray(root, "response_types_supported");
+  if (!resp_types.empty() &&
+      std::ranges::find(resp_types, "code") == resp_types.end()) {
+    return std::unexpected(
+        MakeErr(McpErrorKind::kProtocolError,
+                "OAuth authorization server does not support response_type "
+                "'code'"));
+  }
+  const auto pkce_methods =
+      ReadJsonStringArray(root, "code_challenge_methods_supported");
+  if (!pkce_methods.empty() &&
+      std::ranges::find(pkce_methods, "S256") == pkce_methods.end()) {
+    return std::unexpected(
+        MakeErr(McpErrorKind::kProtocolError,
+                "OAuth authorization server does not support PKCE S256"));
+  }
+  if (const auto reg_ep = root.GetString("registration_endpoint");
+      reg_ep.has_value() && !reg_ep->empty()) {
+    if (!ParseSimpleHttpUrl(*reg_ep).has_value()) {
+      return std::unexpected(
+          MakeErr(McpErrorKind::kProtocolError,
+                  "OAuth registration_endpoint is not a valid http(s) URL"));
+    }
+    registration_endpoint_.assign(*reg_ep);
+  }
+  if (config_.authorization_endpoint.empty()) {
+    auth_endpoint_.assign(*auth_ep);
+  }
+  if (config_.token_endpoint.empty()) {
+    token_endpoint_.assign(*tok_ep);
+  }
+  token_auth_methods_ =
+      ReadJsonStringArray(root, "token_endpoint_auth_methods_supported");
+  discovered_ = true;
+  last_resource_metadata_url_ = std::move(resource_metadata_url);
+  return {};
+}
+
+pike::Task<McpResult<std::string>> McpOAuthSession::DiscoverAuthServerUrl(
+    pike::WeakHandle<McpOAuthSession> owner, std::string server,
+    std::string resource_metadata_url) {
+  McpOAuthSession* self = owner.Get();
+  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+  const auto server_parsed = ParseSimpleHttpUrl(self->server_url_);
+  if (!server_parsed.has_value()) {
+    co_return std::unexpected(self->MakeErr(
+        McpErrorKind::kProtocolError,
+        "invalid MCP server URL for OAuth discovery: " + self->server_url_));
+  }
+
+  std::vector<std::string> prm_urls;
+  if (!resource_metadata_url.empty() &&
+      ParseSimpleHttpUrl(resource_metadata_url).has_value()) {
+    prm_urls.push_back(std::move(resource_metadata_url));
+  } else {
+    const std::string suffix = PathSuffix(server_parsed->path);
+    prm_urls.push_back(server_parsed->origin +
+                       "/.well-known/oauth-protected-resource" + suffix);
+    if (!suffix.empty()) {
+      prm_urls.push_back(server_parsed->origin +
+                         "/.well-known/oauth-protected-resource");
+    }
+  }
+
+  std::string auth_server_url;
+  for (const std::string& url : prm_urls) {
+    self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+    auto resp =
+        co_await pike::AwaitAsyncOp<Result<FormResponse>>([self, url](auto cb) {
+          return self->StartGetJson(url, std::move(cb));
+        });
+    self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+    if (!resp.has_value()) {
+      if (resp.error().code == ErrorCode::kCancelled) {
+        co_return std::unexpected(OAuthCancelled(server));
+      }
+      break;
+    }
+    if (IsDiscoveryMiss(resp->status)) continue;
+    if (resp->status < 200 || resp->status >= 300) break;
+    auto applied =
+        self->ApplyProtectedResourceMetadata(resp->body, auth_server_url);
+    if (!applied.has_value()) {
+      co_return std::unexpected(std::move(applied.error()));
+    }
+    break;
+  }
+  if (auth_server_url.empty()) co_return server_parsed->origin;
+  co_return std::move(auth_server_url);
+}
+
+pike::Task<McpResult<void>> McpOAuthSession::EnsureDiscovered(
+    pike::WeakHandle<McpOAuthSession> owner, std::string server,
+    std::string resource_metadata_url) {
+  McpOAuthSession* self = owner.Get();
+  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+
+  const bool has_static_endpoints =
+      !self->config_.authorization_endpoint.empty() &&
+      !self->config_.token_endpoint.empty();
+  if (has_static_endpoints && !self->client_id_.empty()) {
+    co_return McpResult<void>{};
+  }
+  if (self->discovered_ && !self->auth_endpoint_.empty() &&
+      !self->token_endpoint_.empty() &&
+      (resource_metadata_url.empty() ||
+       resource_metadata_url == self->last_resource_metadata_url_)) {
+    co_return McpResult<void>{};
+  }
+
+  // Step 1: Protected Resource Metadata (RFC 9728).
+  auto auth_server =
+      co_await DiscoverAuthServerUrl(owner, server, resource_metadata_url);
+  self = owner.Get();
+  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+  if (!auth_server.has_value()) {
+    co_return std::unexpected(std::move(auth_server.error()));
+  }
+
+  const auto as_parsed = ParseSimpleHttpUrl(*auth_server);
+  if (!as_parsed.has_value()) {
+    co_return std::unexpected(self->MakeErr(
+        McpErrorKind::kProtocolError,
+        "invalid OAuth authorization server URL: " + *auth_server));
+  }
+
+  // Step 2: Authorization Server Metadata (RFC 8414 + OIDC fallback).
+  const std::string as_path = PathSuffix(as_parsed->path);
+  std::vector<std::string> as_urls{
+      as_parsed->origin + "/.well-known/oauth-authorization-server" + as_path,
+      as_parsed->origin + "/.well-known/openid-configuration" + as_path,
+  };
+  if (!as_path.empty()) {
+    as_urls.push_back(as_parsed->origin + as_path +
+                      "/.well-known/openid-configuration");
+  }
+
+  for (const std::string& url : as_urls) {
+    self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+    auto resp =
+        co_await pike::AwaitAsyncOp<Result<FormResponse>>([self, url](auto cb) {
+          return self->StartGetJson(url, std::move(cb));
+        });
+    self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+    if (!resp.has_value()) {
+      if (resp.error().code == ErrorCode::kCancelled) {
+        co_return std::unexpected(OAuthCancelled(server));
+      }
+      co_return std::unexpected(self->MapTokenError(resp.error()));
+    }
+    if (IsDiscoveryMiss(resp->status)) continue;
+    if (resp->status < 200 || resp->status >= 300) {
+      McpProtocolError err = self->MakeErr(
+          McpErrorKind::kHttpError,
+          "HTTP " + std::to_string(resp->status) +
+              " loading OAuth authorization server metadata from " + url);
+      err.http_status = resp->status;
+      co_return std::unexpected(std::move(err));
+    }
+    co_return self->ApplyAuthorizationServerMetadata(
+        resp->body, *auth_server, std::move(resource_metadata_url));
+  }
+
+  if (!self->auth_endpoint_.empty() && !self->token_endpoint_.empty()) {
+    co_return McpResult<void>{};
+  }
+  co_return std::unexpected(self->MakeErr(
+      McpErrorKind::kProtocolError,
+      "failed to discover OAuth authorization server metadata for " +
+          self->server_url_));
+}
+
+pike::Task<McpResult<void>> McpOAuthSession::EnsureRegisteredClient(
+    pike::WeakHandle<McpOAuthSession> owner, std::string server,
+    std::string redirect_uri, std::string requested_scope) {
+  McpOAuthSession* self = owner.Get();
+  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+  if (!self->client_id_.empty()) co_return McpResult<void>{};
+  if (self->registration_endpoint_.empty()) {
+    co_return std::unexpected(self->MakeErr(
+        McpErrorKind::kProtocolError,
+        "OAuth server does not advertise a registration_endpoint and no "
+        "client_id is configured"));
+  }
+
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("client_name", "pike");
+  w.BeginArray("redirect_uris");
+  w.Elem(redirect_uri);
+  w.EndArray();
+  w.BeginArray("grant_types");
+  w.Elem("authorization_code");
+  w.Elem("refresh_token");
+  w.EndArray();
+  w.BeginArray("response_types");
+  w.Elem("code");
+  w.EndArray();
+  w.Field("token_endpoint_auth_method", "none");
+  w.Field("application_type", "native");
+  if (!requested_scope.empty()) w.Field("scope", requested_scope);
+  w.EndObject();
+
+  auto resp = co_await pike::AwaitAsyncOp<Result<FormResponse>>(
+      [self, url = self->registration_endpoint_,
+       body = w.Finish()](auto cb) mutable {
+        return self->StartPostJson(std::move(url), std::move(body),
+                                   std::move(cb));
+      });
+  self = owner.Get();
+  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+  if (!resp.has_value()) {
+    co_return std::unexpected(self->MapTokenError(resp.error()));
+  }
+  if (resp->status < 200 || resp->status >= 300) {
+    McpProtocolError err = self->MakeErr(
+        McpErrorKind::kHttpError,
+        "OAuth dynamic client registration failed with HTTP " +
+            std::to_string(resp->status) +
+            (resp->body.empty() ? "" : ": " + resp->body.substr(0, 256)));
+    err.http_status = resp->status;
+    co_return std::unexpected(std::move(err));
+  }
+  auto doc = pike::json::ParseDoc(resp->body);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
+    co_return std::unexpected(self->MakeErr(
+        McpErrorKind::kProtocolError,
+        "OAuth dynamic client registration returned a non-JSON body"));
+  }
+  const auto cid = doc->Root().GetString("client_id");
+  if (!cid.has_value() || cid->empty()) {
+    co_return std::unexpected(self->MakeErr(
+        McpErrorKind::kProtocolError,
+        "OAuth dynamic client registration response is missing \"client_id\""));
+  }
+  self->client_id_.assign(*cid);
+  if (const auto csec = doc->Root().GetString("client_secret");
+      csec.has_value() && !csec->empty()) {
+    self->client_secret_.assign(*csec);
+  }
+  self->registered_redirect_uri_ = redirect_uri;
+
+  // Persist registered client metadata alongside any stored credential so
+  // subsequent logins and refreshes reuse the issued client_id/client_secret.
+  McpOAuthCredential record = self->credential_.value_or(
+      McpOAuthCredential{.server_url = self->server_url_});
+  record.client_id = self->client_id_;
+  record.client_secret = self->client_secret_;
+  record.authorization_endpoint = self->auth_endpoint_;
+  record.token_endpoint = self->token_endpoint_;
+  record.registration_endpoint = self->registration_endpoint_;
+  record.resource = self->discovered_resource_;
+  record.redirect_uri = self->registered_redirect_uri_;
+  if (const Status saved = self->PersistCurrentRecord(record);
+      !saved.has_value()) {
+    co_return std::unexpected(self->MakeErr(
+        McpErrorKind::kProtocolError,
+        "cannot persist registered OAuth client: " + saved.error().message));
+  }
+  self->credential_ = std::move(record);
+  co_return McpResult<void>{};
+}
+
 pike::Task<Result<McpOAuthSession::FormResponse>>
 McpOAuthSession::PostTokenWithSecretFallback(
     pike::WeakHandle<McpOAuthSession> owner, std::string base_form) {
@@ -932,10 +1626,25 @@ McpOAuthSession::PostTokenWithSecretFallback(
   if (self == nullptr) {
     co_return Fail(ErrorCode::kCancelled, "Operation aborted");
   }
+  const bool prefer_basic_only =
+      !self->client_secret_.empty() && !self->token_auth_methods_.empty() &&
+      std::ranges::find(self->token_auth_methods_, "client_secret_basic") !=
+          self->token_auth_methods_.end() &&
+      std::ranges::find(self->token_auth_methods_, "client_secret_post") ==
+          self->token_auth_methods_.end();
+  if (prefer_basic_only) {
+    const std::string basic =
+        BuildBasicAuthHeader(self->client_id_, self->client_secret_);
+    co_return co_await pike::AwaitAsyncOp<Result<FormResponse>>(
+        [self, body = std::move(base_form), basic](auto cb) mutable {
+          return self->StartPostForm(std::move(body), std::move(basic),
+                                     std::move(cb));
+        });
+  }
   std::string post_form = base_form;
-  AppendParam(post_form, "client_id", self->config_.client_id);
-  if (!self->config_.client_secret.empty()) {
-    AppendParam(post_form, "client_secret", self->config_.client_secret);
+  AppendParam(post_form, "client_id", self->client_id_);
+  if (!self->client_secret_.empty()) {
+    AppendParam(post_form, "client_secret", self->client_secret_);
   }
   auto resp = co_await pike::AwaitAsyncOp<Result<FormResponse>>(
       [self, body = std::move(post_form)](auto cb) mutable {
@@ -948,9 +1657,9 @@ McpOAuthSession::PostTokenWithSecretFallback(
   // If client_secret_post was rejected with HTTP 401 and a client_secret is
   // configured, retry once using RFC 6749 section 2.3.1 client_secret_basic.
   if (resp.has_value() && resp->status == 401 &&
-      !self->config_.client_secret.empty()) {
-    const std::string basic = BuildBasicAuthHeader(self->config_.client_id,
-                                                   self->config_.client_secret);
+      !self->client_secret_.empty()) {
+    const std::string basic =
+        BuildBasicAuthHeader(self->client_id_, self->client_secret_);
     resp = co_await pike::AwaitAsyncOp<Result<FormResponse>>(
         [self, body = std::move(base_form), basic](auto cb) mutable {
           return self->StartPostForm(std::move(body), std::move(basic),
@@ -961,7 +1670,8 @@ McpOAuthSession::PostTokenWithSecretFallback(
 }
 
 Result<McpOAuthCredential> McpOAuthSession::ParseTokenResponse(
-    const FormResponse& resp, std::string prev_refresh) const {
+    const FormResponse& resp, std::string prev_refresh,
+    std::string fallback_scope) const {
   auto doc = pike::json::ParseDoc(resp.body);
   const bool parsed = doc.has_value() && doc->Root().IsObject();
   if (resp.status < 200 || resp.status >= 300) {
@@ -1010,8 +1720,17 @@ Result<McpOAuthCredential> McpOAuthSession::ParseTokenResponse(
                            : std::move(prev_refresh),
       .token_type = (ttype.has_value() && !ttype->empty()) ? std::string{*ttype}
                                                            : "Bearer",
-      .scope = scope.has_value() ? std::string{*scope} : std::string{},
-      .client_id = config_.client_id,
+      .scope = (scope.has_value() && !scope->empty())
+                   ? std::string{*scope}
+                   : std::move(fallback_scope),
+      .client_id = client_id_,
+      .client_secret =
+          config_.client_id.empty() ? client_secret_ : std::string{},
+      .authorization_endpoint = auth_endpoint_,
+      .token_endpoint = token_endpoint_,
+      .registration_endpoint = registration_endpoint_,
+      .resource = discovered_resource_,
+      .redirect_uri = registered_redirect_uri_,
       .expires_at_unix_ms = (expires_in.has_value() && *expires_in > 0)
                                 ? (NowUnixMillis() + *expires_in * 1000)
                                 : 0,
@@ -1020,11 +1739,22 @@ Result<McpOAuthCredential> McpOAuthSession::ParseTokenResponse(
 
 McpResult<void> McpOAuthSession::FinishTokenExchange(
     Result<FormResponse> resp, std::string prev_refresh,
-    std::string_view auth_fail_prefix, bool mark_authorized) {
+    std::string fallback_scope, std::string_view auth_fail_prefix,
+    bool mark_authorized) {
   if (!resp.has_value()) return std::unexpected(MapTokenError(resp.error()));
-  auto parsed = ParseTokenResponse(*resp, std::move(prev_refresh));
+  auto parsed = ParseTokenResponse(*resp, std::move(prev_refresh),
+                                   std::move(fallback_scope));
   if (!parsed.has_value()) {
     const pike::Error& err = parsed.error();
+    // If a dynamically registered client was rejected, clear it so a fresh
+    // registration can run on the next login.
+    if (config_.client_id.empty() &&
+        (err.message.find("'invalid_client'") != std::string::npos ||
+         err.message.find("'unauthorized_client'") != std::string::npos)) {
+      client_id_.clear();
+      client_secret_.clear();
+      registered_redirect_uri_.clear();
+    }
     if (err.code == ErrorCode::kAuthError ||
         err.code == ErrorCode::kUpstreamBadRequest) {
       return std::unexpected(
@@ -1034,22 +1764,7 @@ McpResult<void> McpOAuthSession::FinishTokenExchange(
     return std::unexpected(MapTokenError(err));
   }
   if (mark_authorized) authorized_once_ = true;
-  auto creds = ReadCredentialStore(store_path_);
-  if (!creds.has_value()) {
-    return std::unexpected(
-        MakeErr(McpErrorKind::kProtocolError,
-                "cannot persist MCP credentials: " + creds.error().message));
-  }
-  const auto it =
-      std::ranges::find_if(*creds, [&](const McpOAuthCredential& e) {
-        return e.server_url == parsed->server_url;
-      });
-  if (it != creds->end())
-    *it = *parsed;
-  else
-    creds->push_back(*parsed);
-  if (const Status saved = WriteCredentialStore(store_path_, *creds);
-      !saved.has_value()) {
+  if (const Status saved = PersistCurrentRecord(*parsed); !saved.has_value()) {
     return std::unexpected(
         MakeErr(McpErrorKind::kProtocolError,
                 "cannot persist MCP credentials: " + saved.error().message));
@@ -1059,7 +1774,8 @@ McpResult<void> McpOAuthSession::FinishTokenExchange(
 }
 
 pike::Task<McpResult<void>> McpOAuthSession::RunRefresh(
-    pike::WeakHandle<McpOAuthSession> owner, std::string server) {
+    pike::WeakHandle<McpOAuthSession> owner, std::string server,
+    std::string resource_metadata_url) {
   McpOAuthSession* self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
   if (!self->credential_.has_value()) {
@@ -1070,14 +1786,20 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRefresh(
     co_return std::unexpected(
         self->AuthRequired("the stored MCP credential has no refresh token"));
   }
-  if (const Status v = self->Validate(false); !v.has_value()) {
+  if (self->token_endpoint_.empty()) {
+    auto disc = co_await EnsureDiscovered(owner, server,
+                                          std::move(resource_metadata_url));
+    self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+    if (!disc.has_value()) co_return std::unexpected(std::move(disc.error()));
+  }
+  if (const Status v = self->ValidateEndpoints(false); !v.has_value()) {
     co_return std::unexpected(
         self->MakeErr(McpErrorKind::kProtocolError, v.error().message));
   }
   const std::string prev_refresh = self->credential_->refresh_token;
-  const std::string& resource = self->config_.resource.empty()
-                                    ? self->server_url_
-                                    : self->config_.resource;
+  const std::string prev_scope = self->credential_->scope;
+  const std::string resource = self->EffectiveResource();
   std::string form;
   AppendParam(form, "grant_type", "refresh_token", '\0');
   AppendParam(form, "refresh_token", prev_refresh);
@@ -1087,23 +1809,35 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRefresh(
   self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
   co_return self->FinishTokenExchange(
-      std::move(resp), prev_refresh,
+      std::move(resp), prev_refresh, prev_scope,
       "automatic MCP token refresh failed: ", false);
 }
 
 pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
-    pike::WeakHandle<McpOAuthSession> owner, std::string server) {
+    pike::WeakHandle<McpOAuthSession> owner, std::string server,
+    McpOAuthChallenge challenge, bool is_step_up) {
   McpOAuthSession* self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-  if (const Status v = self->Validate(true); !v.has_value()) {
-    co_return std::unexpected(
-        self->MakeErr(McpErrorKind::kProtocolError, v.error().message));
-  }
+
+  auto disc =
+      co_await EnsureDiscovered(owner, server, challenge.resource_metadata_url);
+  self = owner.Get();
+  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+  if (!disc.has_value()) co_return std::unexpected(std::move(disc.error()));
+
+  const std::string requested_scope =
+      self->ResolveEffectiveScope(is_step_up, challenge.scope);
   const AuthorizationPresenter presenter = self->presenter_;
   const RedirectUrlProvider redirect_provider = self->redirect_url_provider_;
   if (!presenter && !redirect_provider) {
+    if (is_step_up && !requested_scope.empty()) {
+      co_return std::unexpected(
+          self->AuthRequired("MCP server requires additional OAuth scope '" +
+                                 requested_scope + "' (insufficient_scope)",
+                             403));
+    }
     co_return std::unexpected(
-        self->AuthRequired("MCP server requires OAuth sign-in"));
+        self->AuthRequired("MCP server requires OAuth sign-in", 401));
   }
 
   std::array<std::uint8_t, 32> verifier_bytes{};
@@ -1139,21 +1873,32 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
   } else {
     co_return std::unexpected(self->MapTokenError(bound.error()));
   }
-  const std::string resource = self->config_.resource.empty()
-                                   ? self->server_url_
-                                   : self->config_.resource;
+
+  // Run RFC 7591 Dynamic Client Registration when client_id is omitted.
+  auto reg = co_await EnsureRegisteredClient(owner, server, redirect_uri,
+                                             requested_scope);
+  self = owner.Get();
+  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+  if (!reg.has_value()) co_return std::unexpected(std::move(reg.error()));
+
+  if (const Status v = self->ValidateEndpoints(true); !v.has_value()) {
+    co_return std::unexpected(
+        self->MakeErr(McpErrorKind::kProtocolError, v.error().message));
+  }
+
+  const std::string resource = self->EffectiveResource();
   if (presenter) {
-    std::string auth_url = self->config_.authorization_endpoint;
+    std::string auth_url = self->auth_endpoint_;
     AppendParam(auth_url, "response_type", "code",
                 auth_url.find('?') == std::string::npos ? '?' : '&');
-    AppendParam(auth_url, "client_id", self->config_.client_id);
+    AppendParam(auth_url, "client_id", self->client_id_);
     AppendParam(auth_url, "redirect_uri", redirect_uri);
     AppendParam(auth_url, "code_challenge",
                 Base64UrlEncode(pike::Sha256Digest(verifier)));
     AppendParam(auth_url, "code_challenge_method", "S256");
     AppendParam(auth_url, "state", state_token);
-    if (!self->config_.scope.empty()) {
-      AppendParam(auth_url, "scope", self->config_.scope);
+    if (!requested_scope.empty()) {
+      AppendParam(auth_url, "scope", requested_scope);
     }
     if (!resource.empty()) AppendParam(auth_url, "resource", resource);
     presenter(auth_url);
@@ -1188,8 +1933,85 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
   auto resp = co_await PostTokenWithSecretFallback(owner, std::move(form));
   self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-  co_return self->FinishTokenExchange(std::move(resp), {},
+  co_return self->FinishTokenExchange(std::move(resp), {}, requested_scope,
                                       "MCP OAuth authorization failed: ", true);
+}
+
+pike::Task<McpResult<void>> McpOAuthSession::RunRecoverFromChallenge(
+    pike::WeakHandle<McpOAuthSession> owner, std::string server,
+    long http_status, McpOAuthChallenge challenge) {
+  McpOAuthSession* self = owner.Get();
+  if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+
+  const bool is_step_up =
+      http_status == 403 && challenge.is_bearer_or_dpop &&
+      pike::EqualsIgnoreCaseAscii(challenge.error, "insufficient_scope");
+  const bool interactive = static_cast<bool>(self->presenter_) ||
+                           static_cast<bool>(self->redirect_url_provider_);
+
+  if (is_step_up) {
+    if (!interactive) {
+      if (self->auth_endpoint_.empty()) {
+        auto disc = co_await EnsureDiscovered(owner, server,
+                                              challenge.resource_metadata_url);
+        if (!disc.has_value() &&
+            disc.error().kind == McpErrorKind::kCancelled) {
+          co_return std::unexpected(std::move(disc.error()));
+        }
+        self = owner.Get();
+        if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+      }
+      const std::string target_scope =
+          self->ResolveEffectiveScope(true, challenge.scope);
+      if (self->credential_.has_value()) {
+        self->credential_->access_token.clear();
+      }
+      std::string msg = target_scope.empty()
+                            ? "MCP server requires additional OAuth scope "
+                              "(insufficient_scope)"
+                            : ("MCP server requires additional OAuth scope '" +
+                               target_scope + "' (insufficient_scope)");
+      co_return std::unexpected(self->AuthRequired(std::move(msg), 403));
+    }
+    co_return co_await RunAuthorizeInteractive(owner, server,
+                                               std::move(challenge), true);
+  }
+
+  // HTTP 401: try refresh first if a refresh token is stored.
+  if (self->credential_.has_value() &&
+      !self->credential_->refresh_token.empty()) {
+    auto refreshed =
+        co_await RunRefresh(owner, server, challenge.resource_metadata_url);
+    if (refreshed.has_value()) co_return McpResult<void>{};
+    self = owner.Get();
+    if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+    if (refreshed.error().kind != McpErrorKind::kAuthRequired || !interactive) {
+      co_return std::unexpected(std::move(refreshed.error()));
+    }
+  }
+
+  if (!interactive) {
+    if (self->auth_endpoint_.empty()) {
+      auto disc = co_await EnsureDiscovered(owner, server,
+                                            challenge.resource_metadata_url);
+      if (!disc.has_value() && disc.error().kind == McpErrorKind::kCancelled) {
+        co_return std::unexpected(std::move(disc.error()));
+      }
+      self = owner.Get();
+      if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
+    }
+    co_return std::unexpected(
+        self->AuthRequired("MCP server requires OAuth sign-in", 401));
+  }
+
+  if (self->authorized_once_) {
+    co_return std::unexpected(self->AuthRequired(
+        "stored MCP credentials were rejected and no refresh token is "
+        "available",
+        401));
+  }
+  co_return co_await RunAuthorizeInteractive(owner, server,
+                                             std::move(challenge), false);
 }
 
 pike::Task<McpResult<std::string>> McpOAuthSession::RunPrepareBearer(
@@ -1231,14 +2053,16 @@ pike::AsyncOp McpOAuthSession::StartOpen(
       std::move(*path), std::move(presenter), std::move(redirect_url_provider));
   for (McpOAuthCredential& e : *stored) {
     if (e.server_url == session->server_url_) {
+      session->SeedFromCredential(e);
       session->credential_ = std::move(e);
       break;
     }
   }
   if (const auto& cred = session->credential_;
-      cred.has_value() && IsCredentialExpired(*cred, NowUnixMillis())) {
+      cred.has_value() && !cred->access_token.empty() &&
+      IsCredentialExpired(*cred, NowUnixMillis())) {
     if (cred->refresh_token.empty()) {
-      session->credential_.reset();
+      session->credential_->access_token.clear();
     } else {
       const std::string server = session->server_name_;
       auto run = [](pike::EventLoop& lp, std::unique_ptr<McpOAuthSession> sess,
@@ -1247,6 +2071,14 @@ pike::AsyncOp McpOAuthSession::StartOpen(
         auto refreshed = co_await RunRefresh(sess->lifetime_.Weak(), srv);
         (void)co_await pike::Sleep(lp, pike::EventLoop::Milliseconds{0});
         if (!refreshed.has_value()) {
+          if (refreshed.error().kind == McpErrorKind::kAuthRequired &&
+              (sess->presenter_ || sess->redirect_url_provider_)) {
+            if (sess->credential_.has_value()) {
+              sess->credential_->access_token.clear();
+              sess->credential_->refresh_token.clear();
+            }
+            co_return std::move(sess);
+          }
           co_return std::unexpected(std::move(refreshed.error()));
         }
         co_return std::move(sess);
@@ -1261,6 +2093,35 @@ pike::AsyncOp McpOAuthSession::StartOpen(
   }
   return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
       loop, on_complete, std::move(session));
+}
+
+pike::AsyncOp McpOAuthSession::StartOpenIfStored(
+    pike::EventLoop& loop, std::string server_name, std::string server_url,
+    OpenCallback on_complete, std::string credential_store_path,
+    AuthorizationPresenter presenter,
+    RedirectUrlProvider redirect_url_provider) {
+  auto path = ResolveCredentialStorePath(std::move(credential_store_path));
+  if (!path.has_value()) {
+    return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
+        loop, on_complete, std::unique_ptr<McpOAuthSession>{});
+  }
+  auto stored = ReadCredentialStore(*path);
+  if (!stored.has_value()) {
+    return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
+        loop, on_complete, std::unique_ptr<McpOAuthSession>{});
+  }
+  const auto it =
+      std::ranges::find_if(*stored, [&](const McpOAuthCredential& e) {
+        return e.server_url == server_url &&
+               (!e.access_token.empty() || !e.refresh_token.empty());
+      });
+  if (it == stored->end()) {
+    return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
+        loop, on_complete, std::unique_ptr<McpOAuthSession>{});
+  }
+  return StartOpen(loop, std::move(server_name), std::move(server_url),
+                   McpOAuthConfig{}, std::move(on_complete), std::move(*path),
+                   std::move(presenter), std::move(redirect_url_provider));
 }
 
 pike::AsyncOp McpOAuthSession::StartPrepareBearerHeader(
@@ -1279,32 +2140,22 @@ std::string McpOAuthSession::CurrentBearerHeader() const {
              : ("Bearer " + credential_->access_token);
 }
 
-pike::AsyncOp McpOAuthSession::StartRecoverFromUnauthorized(
+pike::AsyncOp McpOAuthSession::StartRecoverFromChallenge(
+    long http_status, McpOAuthChallenge challenge,
     RecoverCallback on_complete) {
   const std::string server = server_name_;
-  if (credential_.has_value() && !credential_->refresh_token.empty()) {
-    return detail::LaunchCancelableTask<McpResult<void>>(
-        loop_, RunRefresh(lifetime_.Weak(), server), std::move(on_complete),
-        [server]() -> McpResult<void> {
-          return std::unexpected(OAuthCancelled(server));
-        });
-  }
-  if (authorized_once_) {
-    return detail::CompleteNow<McpResult<void>>(
-        loop_, on_complete,
-        std::unexpected(AuthRequired(
-            "stored MCP credentials were rejected and no refresh token is "
-            "available")));
-  }
   return detail::LaunchCancelableTask<McpResult<void>>(
-      loop_, RunAuthorizeInteractive(lifetime_.Weak(), server),
+      loop_,
+      RunRecoverFromChallenge(lifetime_.Weak(), server, http_status,
+                              std::move(challenge)),
       std::move(on_complete), [server]() -> McpResult<void> {
         return std::unexpected(OAuthCancelled(server));
       });
 }
 
-McpProtocolError McpOAuthSession::AuthRequiredError(std::string message) const {
-  return AuthRequired(std::move(message));
+McpProtocolError McpOAuthSession::AuthRequiredError(std::string message,
+                                                    long status) const {
+  return AuthRequired(std::move(message), status);
 }
 
 Result<bool> McpOAuthSession::RemoveCredential(

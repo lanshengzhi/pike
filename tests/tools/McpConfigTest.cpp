@@ -260,9 +260,7 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
         R"({"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t",)";
     for (
         const std::string& entry : std::vector<std::string>{
-            "{}",
-            R"({"command":""})",
-            R"({"type":"http","command":"y"})",
+            "{}", R"({"command":""})", R"({"type":"http","command":"y"})",
             R"({"type":"http","url":"ftp://x"})",
             R"({"type":"sse","url":"http://x"})",
             R"({"type":"stdio","command":"y","url":"http://x"})",
@@ -275,9 +273,6 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
             R"({"url":"http://x","env":{"A":"B"}})",
             R"({"url":"http://x","cwd":"/tmp"})",
             R"({"url":"http://x","max_frame_bytes":1024})",
-            R"({"url":"http://x","oauth":{}})",
-            R"({"url":"http://x","oauth":{"client_id":"c"}})",
-            R"({"url":"http://x","oauth":{"client_id":"c","authorization_endpoint":"a"}})",
             oa + R"("callback_port":0}})",
             oa + R"("callback_url":"https://example.com/cb"}})",
             oa + R"("callback_url":"http://127.0.0.1:8080/cb?q=1"}})",
@@ -287,5 +282,47 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
                 ErrorCode::kInvalidArgument);
     for (const char* m : {"{not valid json", "[1, 2, 3]"})
       check_err(m, ErrorCode::kParseError);
+  }
+
+  SUBCASE("accepts empty and partial oauth blocks for dynamic discovery") {
+    TempDir dir;
+    const std::string path = dir.Path() + "/dynamic_oauth.json";
+    WriteFile(path,
+              R"({"mcp_servers":{
+          "empty_oauth":{"url":"https://mcp.example/a","oauth":{}},
+          "client_only":{"url":"https://mcp.example/b","oauth":{"client_id":"cid","scope":"read"}},
+          "callback_only":{"url":"https://mcp.example/c","oauth":{"callback_port":8765}}
+        }})");
+    const auto cfg = LoadMcpConfigFile(path);
+    REQUIRE(cfg.has_value());
+    REQUIRE(cfg->servers.size() == 3U);
+
+    const auto* a = FindSrv(*cfg, "empty_oauth");
+    REQUIRE(a != nullptr);
+    REQUIRE(a->http.oauth.has_value());
+    CHECK(a->http.oauth->client_id.empty());
+    CHECK(a->http.oauth->authorization_endpoint.empty());
+    CHECK(a->http.oauth->token_endpoint.empty());
+
+    const auto* b = FindSrv(*cfg, "client_only");
+    REQUIRE(b != nullptr);
+    REQUIRE(b->http.oauth.has_value());
+    CHECK(b->http.oauth->client_id == "cid");
+    CHECK(b->http.oauth->scope == "read");
+    CHECK(b->http.oauth->authorization_endpoint.empty());
+
+    const auto* c = FindSrv(*cfg, "callback_only");
+    REQUIRE(c != nullptr);
+    REQUIRE(c->http.oauth.has_value());
+    CHECK(c->http.oauth->callback_port == std::optional<std::uint16_t>{8765});
+
+    // Round-trip empty oauth block via AddMcpServerConfig.
+    const std::string rt_path = dir.Path() + "/rt.json";
+    REQUIRE(AddMcpServerConfig(rt_path, *a).has_value());
+    const auto rt = LoadMcpConfigFile(rt_path);
+    REQUIRE(rt.has_value());
+    REQUIRE(rt->servers.size() == 1U);
+    REQUIRE(rt->servers[0].http.oauth.has_value());
+    CHECK(rt->servers[0].http.oauth->client_id.empty());
   }
 }
