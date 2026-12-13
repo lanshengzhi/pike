@@ -9,7 +9,6 @@
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
-#include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/OffloadPool.hpp"
@@ -120,7 +119,7 @@ struct SessionChannel::Impl {
   Impl& operator=(Impl&&) = delete;
 
   // Member declaration order enforces safe RAII teardown:
-  //   coordinator -> mcp -> pipeline -> offload_pool -> model_runtime ->
+  //   coordinator -> pipeline -> offload_pool -> model_runtime ->
   //   http_client -> loop.
   std::unique_ptr<pike::EventLoop> owned_loop{};
   pike::EventLoop& loop;
@@ -129,7 +128,6 @@ struct SessionChannel::Impl {
   std::unique_ptr<pike::ai::ModelRuntime> model_runtime{};
   std::unique_ptr<pike::OffloadPool> offload_pool{};
   std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
-  std::unique_ptr<pike::session::SessionMcpAttachment> mcp{};
   std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
   pike::LifetimeOwner<Impl> lifetime{this};
@@ -144,7 +142,6 @@ struct SessionChannel::Impl {
   ~Impl() {
     lifetime.Invalidate();
     coordinator.reset();
-    mcp.reset();
     pipeline.reset();
     offload_pool.reset();
     model_runtime.reset();
@@ -190,21 +187,14 @@ struct SessionChannel::Impl {
     return std::move(*exec_res);
   }
 
-  pike::Status StartInitialMcp(bool async_startup) {
-    if (mcp == nullptr || coordinator == nullptr) {
-      return pike::Ok();
-    }
-    const bool effective_async = async_startup || loop.IsPumping();
-    const bool project_trusted =
-        coordinator->Snapshot().resources.project_trusted;
-    PIKE_TRY(mcp->Start(project_trusted, /*fail_fast=*/!effective_async));
-    if (effective_async) {
+  pike::Status AwaitInitialMcpIfSync(bool effective_async) {
+    if (coordinator == nullptr || effective_async) {
       return pike::Ok();
     }
 
     std::optional<pike::Status> startup_outcome{};
     pike::AsyncOp wait_op =
-        mcp->WatchStartup([&startup_outcome](pike::Status st) {
+        coordinator->WatchMcpStartup([&startup_outcome](pike::Status st) {
           startup_outcome = std::move(st);
         });
     if (!startup_outcome.has_value() && wait_op.op != 0) {
@@ -477,15 +467,12 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
                               ? pike::session::SessionMcpMode::kDisabled
                               : pike::session::SessionMcpMode::kExplicitOnly)
                        : pike::session::SessionMcpMode::kDiscoverConfig);
-  if (resolved_mcp_mode != pike::session::SessionMcpMode::kDisabled) {
-    // Keep `tool_search` + `tool_call` available in turn-1 Session Genesis on
-    // MCP-capable sessions even if 0 servers connect initially (e.g., timeout,
-    // undecided `.pike/mcp.json`, or later `reconcile_mcp_servers`).
-    impl->pipeline->ApplyMcpAutoActivation(true, /*respect_allowlist=*/true);
-  }
+  const bool effective_async_mcp =
+      options.async_mcp_startup || impl->loop.IsPumping();
   const auto weak = impl->lifetime.Weak();
-  pike::session::SessionMcpOptions mcp_opts{
+  session_config.mcp = pike::session::SessionMcpConfig{
       .mode = resolved_mcp_mode,
+      .explicit_servers = std::move(options.spec.explicit_mcp_servers),
       .shared_http = impl->http_client,
       .on_oauth = impl->on_oauth,
       .on_auth_refresh = std::move(options.on_mcp_auth_refresh),
@@ -496,23 +483,18 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
               self->startup_diagnostics.push_back(std::move(msg));
             }
           },
+      .fail_fast = !effective_async_mcp,
   };
-  impl->mcp = std::make_unique<pike::session::SessionMcpAttachment>(
-      impl->loop, std::move(mcp_opts),
-      std::move(options.spec.explicit_mcp_servers));
 
   if (initial_resources.cwd == open_spec.cwd) {
     session_config.initial_resources = std::move(initial_resources);
   }
-  session_config.mcp_runtime = &impl->mcp->Port();
 
   PIKE_ASSIGN_OR_RETURN(impl->coordinator,
                         pike::session::SessionCoordinator::Open(
                             impl->loop, *impl->model_runtime, *impl->pipeline,
                             std::move(session_config), open_spec));
-  impl->mcp->BindSession(*impl->coordinator, *impl->pipeline,
-                         impl->workspace_root);
-  PIKE_TRY(impl->StartInitialMcp(options.async_mcp_startup));
+  PIKE_TRY(impl->AwaitInitialMcpIfSync(effective_async_mcp));
 
   return std::make_unique<SessionChannel>(PassKey{}, std::move(impl));
 }

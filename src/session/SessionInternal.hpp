@@ -548,6 +548,7 @@ struct SessionCoordinator::Impl {
   };
 
   struct PromptRun;
+  struct McpRuntime;
 
   struct PendingInteractionEntry {
     enum class Kind : std::uint8_t {
@@ -573,6 +574,7 @@ struct SessionCoordinator::Impl {
   Impl(pike::EventLoop& loop_ref, pike::ai::ModelRuntime& models_ref,
        pike::tools::ToolPipeline& pipeline_ref, std::unique_ptr<Owned> owned_in,
        SessionCoordinator::Config cfg);
+  ~Impl();
 
   [[nodiscard]] CompactionConfig EffectiveCompactionConfig() const;
   [[nodiscard]] pike::ai::CacheRetention EffectiveCacheRetention()
@@ -617,6 +619,16 @@ struct SessionCoordinator::Impl {
 
   // Implemented in src/session/SessionCoordinator.cpp.
   void FinishConstruction();
+  [[nodiscard]] Status StartInitialMcp();
+  void ShutdownMcp() noexcept;
+  [[nodiscard]] bool IsMcpEnabled() const noexcept;
+  [[nodiscard]] bool HasMcpTools() const noexcept;
+  [[nodiscard]] std::string RenderMcpServersSection() const;
+  [[nodiscard]] std::vector<pike::tools::McpServerSnapshot> SnapshotMcpServers()
+      const;
+  [[nodiscard]] pike::AsyncOp WatchMcpStartup(
+      std::move_only_function<void(pike::Status)> on_complete);
+  void SyncMcpState(std::string status_message);
   void AttachPipelineObservers();
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
   void SyncRuntimeWorkspace(std::string_view cwd);
@@ -716,6 +728,7 @@ struct SessionCoordinator::Impl {
   std::optional<pike::config::ResourceSnapshot> current_resources{};
   std::optional<bool> session_trust_override{};
   std::uint64_t reload_generation{0};
+  std::unique_ptr<McpRuntime> mcp{};
   ReadModelBroker broker;
   std::shared_ptr<PromptRun> active_run{};
   std::optional<pike::Error> last_run_error{};

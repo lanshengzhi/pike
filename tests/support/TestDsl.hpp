@@ -16,7 +16,6 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionDirectory.hpp"
-#include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/Json.hpp"
@@ -981,10 +980,10 @@ inline std::string MakeFakeProjectMcpJson(std::string_view name,
 }
 
 inline Status WaitForMcpStartup(
-    EventLoop& loop, session::SessionMcpAttachment& mcp,
+    EventLoop& loop, session::SessionCoordinator& coordinator,
     std::chrono::milliseconds timeout = std::chrono::seconds{10}) {
   std::optional<Status> st;
-  AsyncOp w = mcp.WatchStartup([&](Status s) { st = std::move(s); });
+  AsyncOp w = coordinator.WatchMcpStartup([&](Status s) { st = std::move(s); });
   if (!st && w.op != 0)
     PIKE_TRY(loop.RunUntil(w.op, EventLoop::Now() + timeout));
   REQUIRE(st.has_value());

@@ -9,9 +9,12 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
+#include "pike/tools/McpConfig.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -27,6 +30,7 @@
 namespace pike {
 
 class EventLoop;
+class HttpClient;
 class OffloadPool;
 
 }  // namespace pike
@@ -164,50 +168,30 @@ struct RecoveryConfig {
   std::chrono::milliseconds countdown_tick{100};
 };
 
-// Optional runtime port wired by SessionChannel (or a lightweight fake in
-// unit tests) so SessionCoordinator can project `/mcp` state, render the
-// `<mcp_servers>` system-prompt section, and execute cancellable MCP reloads
-// and management commands without owning McpHost or HttpClient directly.
-class McpRuntimePort {
- public:
-  using ReloadCallback =
-      std::move_only_function<void(pike::Result<std::size_t>)>;
-  using ManageCallback =
-      std::move_only_function<void(pike::Result<std::string>)>;
-  using ReconcileCallback = std::move_only_function<void(
-      pike::Result<pike::tools::McpReconcileResult>)>;
-  using ReadinessCallback = std::move_only_function<void(pike::Status)>;
+enum class SessionMcpMode : std::uint8_t {
+  // Do not attach MCP hosts unless explicit servers are enabled via mode.
+  kDisabled = 0,
+  // Discover and load user/project `mcp.json` plus any explicit servers.
+  kDiscoverConfig,
+  // Suppress implicit `mcp.json` discovery while still hosting explicit
+  // servers.
+  kExplicitOnly,
+};
 
-  virtual ~McpRuntimePort() = default;
-
-  [[nodiscard]] virtual std::vector<pike::tools::McpServerSnapshot>
-  SnapshotServers() const = 0;
-  [[nodiscard]] virtual std::string RenderServersSection() const = 0;
-  [[nodiscard]] virtual bool HasTools() const noexcept = 0;
-
-  // Awaits any in-flight initial MCP startup before Session Genesis freezes.
-  // Invokes `done` synchronously and returns an empty AsyncOp when startup has
-  // already settled. Cancelling the returned AsyncOp cancels only this waiter.
-  [[nodiscard]] virtual pike::AsyncOp StartWaitReady(
-      ReadinessCallback done) = 0;
-
-  // Starts an async MCP reload for `project_trusted`. Returns a cancellation
-  // handle when the reload completes asynchronously, or an empty function when
-  // `done` already ran synchronously.
-  [[nodiscard]] virtual std::move_only_function<void()> StartReload(
-      bool project_trusted, ReloadCallback done) = 0;
-
-  // Starts a `/mcp` management action. Returns a cancellation handle when the
-  // action runs asynchronously, or an empty function when `done` ran
-  // synchronously.
-  [[nodiscard]] virtual std::move_only_function<void()> StartManage(
-      const ManageMcp& command, ManageCallback done) = 0;
-
-  // Starts server-keyed incremental MCP reconciliation (`Upsert` / `Remove` /
-  // `Reconnect`). Returns a cancellation handle when running asynchronously,
-  // or empty when `done` ran synchronously.
-  [[nodiscard]] virtual std::move_only_function<void()> StartReconcile(
-      const ReconcileMcpServers& command, ReconcileCallback done) = 0;
+// Session-scoped MCP host configuration owned directly by SessionCoordinator.
+struct SessionMcpConfig {
+  SessionMcpMode mode{SessionMcpMode::kDisabled};
+  std::vector<pike::tools::McpServerDefinition> explicit_servers{};
+  pike::HttpClient* shared_http{nullptr};
+  pike::tools::McpOAuthPromptCallback on_oauth{};
+  pike::tools::McpAuthRefreshCallback on_auth_refresh{};
+  std::string default_config_dir{};
+  std::function<void(std::string)> on_diagnostic{};
+  // When true, initial MCP startup fails fast on invalid `mcp.json` or server
+  // startup errors (returning synchronous failures from `Open()` and preserving
+  // async terminal failures on `WatchMcpStartup()`). When false, startup
+  // degrades non-fatally via `on_diagnostic` and Read Model status updates.
+  bool fail_fast{false};
 };
 
 // Session-lifetime owner of command admission, active branch selection,
@@ -266,9 +250,8 @@ class SessionCoordinator {
     // Optional pre-loaded initial resource snapshot (avoids duplicate startup
     // disk reads when SessionChannel resolves resources before Open()).
     std::optional<pike::config::ResourceSnapshot> initial_resources{};
-    // Optional non-owning MCP runtime port wired by SessionChannel (or a fake
-    // in session unit tests). Must outlive the SessionCoordinator.
-    McpRuntimePort* mcp_runtime{nullptr};
+    // Optional session-scoped MCP host configuration. Defaults to `kDisabled`.
+    SessionMcpConfig mcp{};
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
     // (takes precedence over config.json retry.max_retries on reload).
     std::optional<std::uint32_t> env_recovery_max_retries{};
@@ -369,6 +352,13 @@ class SessionCoordinator {
   [[nodiscard]] pike::Result<std::optional<pike::ai::ThinkingLevel>>
   CycleThinkingLevel();
 
+  // Registers a one-shot waiter for an in-flight initial MCP startup. When
+  // startup has already settled (or MCP is disabled), invokes `on_complete`
+  // synchronously with the recorded terminal status (preserving any `fail_fast`
+  // failure) and returns an empty `AsyncOp`.
+  [[nodiscard]] pike::AsyncOp WatchMcpStartup(
+      std::move_only_function<void(pike::Status)> on_complete);
+
   // Subscribes to the live Read Model stream. `live` synchronously receives
   // the initial Base snapshot and every subsequent Patch as published.
   [[nodiscard]] ReadModelSubscription Subscribe(
@@ -376,7 +366,6 @@ class SessionCoordinator {
 
  private:
   friend class ReadModelSubscription;
-  friend class SessionMcpAttachment;
 
   struct Impl;
   struct PassKey {

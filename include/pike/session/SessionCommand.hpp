@@ -151,7 +151,6 @@ enum class McpAction : std::uint8_t {
   kDisable,
   kSetExposure,
   kLogout,
-  kSync,
 };
 
 struct ManageMcp {
@@ -159,7 +158,6 @@ struct ManageMcp {
   McpAction action{McpAction::kStatus};
   std::string server{};
   std::string exposure{};
-  std::string status_message{};
 };
 
 // Server-keyed incremental MCP reconciliation (`Upsert` / `Remove` /

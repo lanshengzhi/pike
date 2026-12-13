@@ -1093,12 +1093,12 @@ struct SessionCoordinator::Impl::PromptRun
     if (!host || finished) {
       co_return false;
     }
-    if (HasCommittedGenesis(*host) || host->config.mcp_runtime == nullptr) {
+    if (HasCommittedGenesis(*host) || !host->IsMcpEnabled()) {
       co_return true;
     }
     (void)co_await pike::AwaitAsyncOp<pike::Status>(
-        [host](McpRuntimePort::ReadinessCallback cb) {
-          return host->config.mcp_runtime->StartWaitReady(std::move(cb));
+        [host](std::move_only_function<void(pike::Status)> cb) {
+          return host->WatchMcpStartup(std::move(cb));
         },
         []() -> pike::Status {
           return pike::Fail(pike::ErrorCode::kCancelled,

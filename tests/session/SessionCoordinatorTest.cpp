@@ -727,8 +727,6 @@ TEST_CASE(
   auto run_session = [&](const std::string& cwd, const std::string& sid,
                          const std::string& host_suffix, bool do_reload) {
     ToolPipeline pipe{loop, {.workspace_root = cwd}};
-    SessionMcpAttachment mcp{
-        loop, {.mode = SessionMcpMode::kExplicitOnly}, {mk_mcp_def()}};
     auto session = OpenInMemorySession(
         loop, models, pipe, sid,
         {.host_instructions = "STATIC_HOST_POLICY_V1",
@@ -741,10 +739,10 @@ TEST_CASE(
                                            .disabled_skills = {"muted-skill"},
                                            .no_prompt_templates = true,
                                            .no_themes = true},
-         .mcp_runtime = &mcp.Port()});
-    mcp.BindSession(*session, pipe, cwd);
-    REQUIRE(mcp.Start(true, true).has_value());
-    REQUIRE(WaitForMcpStartup(loop, mcp).has_value());
+         .mcp = {.mode = SessionMcpMode::kExplicitOnly,
+                 .explicit_servers = {mk_mcp_def()},
+                 .fail_fast = true}});
+    REQUIRE(WaitForMcpStartup(loop, *session).has_value());
     CHECK_FALSE(session->Snapshot().has_committed_genesis);
     REQUIRE(PromptSync(loop, *session, "turn 1").has_value());
     CHECK(session->Snapshot().has_committed_genesis);
@@ -1013,23 +1011,20 @@ TEST_CASE("SessionCoordinator: settings and async resource interrupts") {
       WriteFile(gate, "open");
       const bool is_reload_case =
           cmd.has_value() && std::holds_alternative<ReloadResources>(*cmd);
-      SessionMcpAttachment mcp{
-          loop,
-          {.mode = is_reload_case ? SessionMcpMode::kDiscoverConfig
-                                  : SessionMcpMode::kExplicitOnly,
-           .default_config_dir = cd.Path()},
-          {MakeFakeStdioMcpServer("demo", "gate-init", ToolExposure::kDirect,
-                                  {gate, rdy})}};
       auto owned = OpenInMemorySession(
           loop, manual.Runtime(), pipe, "mcp-lifecycle",
           {.model = "mock-model",
            .resources = config::ResourceLoaderOptions{.cwd = ws.Path(),
                                                       .config_dir = cd.Path()},
-           .mcp_runtime = &mcp.Port()});
+           .mcp = {
+               .mode = is_reload_case ? SessionMcpMode::kDiscoverConfig
+                                      : SessionMcpMode::kExplicitOnly,
+               .explicit_servers = {MakeFakeStdioMcpServer(
+                   "demo", "gate-init", ToolExposure::kDirect, {gate, rdy})},
+               .default_config_dir = cd.Path(),
+               .fail_fast = true}});
       auto& c = *owned;
       StreamRecorder stream{c};
-      mcp.BindSession(c, pipe, ws.Path());
-      REQUIRE(mcp.Start(false, true).has_value());
       auto conn = [&] {
         const auto& s = c.Snapshot().mcp_servers;
         return !s.empty() && std::ranges::all_of(s, [](const auto& srv) {

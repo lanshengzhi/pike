@@ -17,22 +17,21 @@ struct McpSessionHarness {
   ModelRuntime models{ModelRuntime::CreateMock({})};
   std::unique_ptr<OffloadPool> pool{*OffloadPool::CreateInline(loop)};
   std::unique_ptr<ToolPipeline> pipeline{};
-  std::unique_ptr<SessionMcpAttachment> mcp{};
   std::unique_ptr<SessionCoordinator> coordinator{};
   std::string ws{};
   explicit McpSessionHarness(std::string r) : ws(std::move(r)) {}
   Status Open(SessionOpenSpec spec, std::vector<McpServerDefinition> srvs,
-              bool fail_fast, SessionMcpOptions opts = {},
+              bool fail_fast, SessionMcpConfig mcp_cfg = {},
               ExecutionPolicy policy = ExecutionPolicy::FullAccess(),
               bool allow_interactions = true) {
     pipeline = std::make_unique<ToolPipeline>(
         loop,
         ToolPipeline::Config{.workspace_root = ws, .offload_pool = pool.get()});
-    if (opts.mode == SessionMcpMode::kDisabled) {
-      opts.mode = SessionMcpMode::kExplicitOnly;
+    if (mcp_cfg.mode == SessionMcpMode::kDisabled) {
+      mcp_cfg.mode = SessionMcpMode::kExplicitOnly;
     }
-    mcp = std::make_unique<SessionMcpAttachment>(loop, std::move(opts),
-                                                 std::move(srvs));
+    mcp_cfg.explicit_servers = std::move(srvs);
+    mcp_cfg.fail_fast = fail_fast;
     spec.cwd = ws;
     PIKE_ASSIGN_OR_RETURN(
         coordinator,
@@ -40,24 +39,22 @@ struct McpSessionHarness {
                                  {.model = "mock-model",
                                   .provider = "mock",
                                   .user_bash_working_directory = ws,
-                                  .mcp_runtime = &mcp->Port(),
+                                  .mcp = std::move(mcp_cfg),
                                   .offload_pool = pool.get(),
                                   .execution_policy = std::move(policy),
                                   .allow_interactions = allow_interactions},
                                  spec));
-    mcp->BindSession(*coordinator, *pipeline, ws);
-    return mcp->Start(false, fail_fast);
+    return Ok();
   }
   void Reset() {
     coordinator.reset();
-    mcp.reset();
     pipeline.reset();
   }
 };
 
 }  // namespace
 
-TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
+TEST_CASE("SessionCoordinator owns MCP startup and teardown per session") {
   TempDir ws;
   REQUIRE_FALSE(ws.Path().empty());
 
@@ -66,10 +63,11 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-raii"),
                    {MakeFakeStdioMcpServer("demo", "normal")}, true)
                 .has_value());
-    CHECK(WaitForMcpStartup(h.loop, *h.mcp, 5s).has_value());
+    CHECK(WaitForMcpStartup(h.loop, *h.coordinator, 5s).has_value());
     std::optional<Status> settled;
-    CHECK(h.mcp->WatchStartup([&](Status s) { settled = std::move(s); }).op ==
-          0);
+    CHECK(h.coordinator
+              ->WatchMcpStartup([&](Status s) { settled = std::move(s); })
+              .op == 0);
     REQUIRE(settled.has_value());
     CHECK(settled->has_value());
     const auto ts = h.pipeline->ActiveToolNames();
@@ -91,7 +89,8 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
                    {MakeFakeStdioMcpServer("hang", "slow-init")}, false)
                 .has_value());
     std::optional<Status> st;
-    auto w = h.mcp->WatchStartup([&](Status s) { st = std::move(s); });
+    auto w =
+        h.coordinator->WatchMcpStartup([&](Status s) { st = std::move(s); });
     CHECK(w.op != 0);
     CHECK_FALSE(st.has_value());
     CHECK(std::ranges::none_of(
@@ -105,36 +104,36 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
     w.Cancel();
   }
 
-  SUBCASE("WatchStartup preserves completed fail_fast errors") {
+  SUBCASE("WatchMcpStartup preserves completed fail_fast errors") {
     McpSessionHarness h{ws.Path()};
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-fail-late"),
                    {MakeFakeStdioMcpServer("broken", "malformed-list")}, true)
                 .has_value());
-    const Status first = WaitForMcpStartup(h.loop, *h.mcp, 5s);
+    const Status first = WaitForMcpStartup(h.loop, *h.coordinator, 5s);
     REQUIRE_FALSE(first.has_value());
     std::optional<Status> late;
-    CHECK(h.mcp->WatchStartup([&](Status s) { late = std::move(s); }).op == 0);
+    CHECK(h.coordinator->WatchMcpStartup([&](Status s) { late = std::move(s); })
+              .op == 0);
     REQUIRE(late.has_value());
     CheckErr(*late, first.error().code);
   }
 
-  SUBCASE("re-entrant destruction inside WatchStartup and on_diagnostic") {
+  SUBCASE("re-entrant destruction inside WatchMcpStartup and on_diagnostic") {
     {
       McpSessionHarness h{ws.Path()};
       REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-reentrant-watch"),
                      {MakeFakeStdioMcpServer("demo", "normal")}, true)
                   .has_value());
       bool cb_fired = false;
-      auto watch = h.mcp->WatchStartup([&](Status s) {
+      auto watch = h.coordinator->WatchMcpStartup([&](Status s) {
         cb_fired = true;
         CHECK(s.has_value());
         h.coordinator.reset();
-        h.mcp.reset();
       });
       REQUIRE(watch.op != 0);
       REQUIRE(h.loop.RunUntil(watch.op, EventLoop::Now() + 5s).has_value());
       CHECK(cb_fired);
-      CHECK(h.mcp == nullptr);
+      CHECK(h.coordinator == nullptr);
     }
 
     {
@@ -144,7 +143,7 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
       std::string seen_diag;
       std::string payload_after_dtor;
       std::string owned_tag(128, 'd');
-      SessionMcpOptions opts{
+      SessionMcpConfig opts{
           .mode = SessionMcpMode::kDiscoverConfig,
           .default_config_dir = cfg_dir.Path(),
           .on_diagnostic =
@@ -152,7 +151,6 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
                tag = std::move(owned_tag)](std::string msg) {
                 seen_diag = std::move(msg);
                 h.coordinator.reset();
-                h.mcp.reset();
                 payload_after_dtor = tag;
               },
       };
@@ -161,8 +159,45 @@ TEST_CASE("SessionMcpAttachment owns MCP startup and teardown per session") {
                   .has_value());
       CHECK_FALSE(seen_diag.empty());
       CHECK(payload_after_dtor.size() == 128U);
-      CHECK(h.mcp == nullptr);
+      CheckHas(h.coordinator->Snapshot().last_mcp_status,
+               "MCP startup failed:");
+      h.Reset();
     }
+
+    {
+      McpSessionHarness h{ws.Path()};
+      REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-reentrant-state-patch"),
+                     {MakeFakeStdioMcpServer("demo", "normal")}, false)
+                  .has_value());
+      bool destroyed_on_ready = false;
+      auto sub = h.coordinator->Subscribe([&](const ReadModelEvent& ev) {
+        const auto* patch = std::get_if<ReadModelPatch>(&ev);
+        const auto* mcp_upd =
+            patch ? std::get_if<McpStateUpdated>(&patch->payload) : nullptr;
+        if (mcp_upd && !mcp_upd->servers.empty() &&
+            mcp_upd->servers[0].state == McpServerState::kConnected) {
+          destroyed_on_ready = true;
+          h.coordinator.reset();
+        }
+      });
+      REQUIRE(PumpUntil(h.loop, [&] { return h.coordinator == nullptr; }, 5s));
+      CHECK(destroyed_on_ready);
+      sub.Reset();
+    }
+  }
+
+  SUBCASE("CloseSession shuts down MCP host and unregisters MCP tools") {
+    McpSessionHarness h{ws.Path()};
+    REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-close"),
+                   {MakeFakeStdioMcpServer("demo", "normal")}, true)
+                .has_value());
+    REQUIRE(WaitForMcpStartup(h.loop, *h.coordinator, 5s).has_value());
+    CHECK(ContainsName(h.pipeline->ActiveToolNames(), "mcp__demo__echo"));
+    REQUIRE(h.coordinator->Submit(CloseSession{}).has_value());
+    CHECK(std::ranges::none_of(
+        h.pipeline->ActiveToolNames(),
+        [](const std::string& n) { return n.starts_with("mcp__demo__"); }));
+    h.Reset();
   }
 }
 
@@ -241,7 +276,7 @@ TEST_CASE(
                    {stdio_def, http_def}, true, {},
                    ExecutionPolicy::FullAccess(), /*allow_interactions=*/false)
                 .has_value());
-    REQUIRE(WaitForMcpStartup(h.loop, *h.mcp, 5s).has_value());
+    REQUIRE(WaitForMcpStartup(h.loop, *h.coordinator, 5s).has_value());
 
     int opened = 0;
     auto watch = OnPatch<InteractionOpened>(
@@ -299,7 +334,7 @@ TEST_CASE(
                    {stdio_def, http_def}, true, {},
                    ExecutionPolicy::FullAccess(), /*allow_interactions=*/true)
                 .has_value());
-    REQUIRE(WaitForMcpStartup(h.loop, *h.mcp, 5s).has_value());
+    REQUIRE(WaitForMcpStartup(h.loop, *h.coordinator, 5s).has_value());
 
     StreamRecorder recorder{*h.coordinator};
     REQUIRE(h.coordinator->Submit(SubmitPrompt{"run protected"}).has_value());
@@ -469,7 +504,7 @@ TEST_CASE(
                    {http_def}, true, {}, ExecutionPolicy::ApprovalRequired(),
                    /*allow_interactions=*/true)
                 .has_value());
-    REQUIRE(WaitForMcpStartup(h.loop, *h.mcp, 5s).has_value());
+    REQUIRE(WaitForMcpStartup(h.loop, *h.coordinator, 5s).has_value());
 
     StreamRecorder recorder{*h.coordinator};
     std::vector<InteractionResolved> resolved_log;
@@ -547,7 +582,7 @@ TEST_CASE(
                    {}, ExecutionPolicy::FullAccess(),
                    /*allow_interactions=*/true)
                 .has_value());
-    REQUIRE(WaitForMcpStartup(h.loop, *h.mcp, 5s).has_value());
+    REQUIRE(WaitForMcpStartup(h.loop, *h.coordinator, 5s).has_value());
 
     StreamRecorder recorder{*h.coordinator};
     REQUIRE(h.coordinator->Submit(SubmitPrompt{"call crashy"}).has_value());

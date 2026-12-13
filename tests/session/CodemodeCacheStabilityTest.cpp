@@ -50,7 +50,6 @@ struct McpCodemodeHarness {
   std::unique_ptr<OffloadPool> pool{*OffloadPool::CreateInline(loop)};
   ToolPipeline pipeline;
   ModelRuntime adapter;
-  SessionMcpAttachment mcp;
   std::unique_ptr<SessionCoordinator> coord{};
 
   McpCodemodeHarness(std::string id, MockScript script, SessionMcpMode mode,
@@ -60,17 +59,18 @@ struct McpCodemodeHarness {
             {.workspace_root = ws.Path(),
              .selection = {.cli_tools = std::vector<std::string>{"+codemode"}},
              .offload_pool = pool.get()}),
-        adapter(ModelRuntime::CreateMock(std::move(script))),
-        mcp(loop,
-            {.mode = mode,
-             .default_config_dir =
-                 mode == SessionMcpMode::kDiscoverConfig ? cfg_dir.Path() : ""},
-            std::move(servers)) {
-    SessionCoordinator::Config sc{.model = "mock-model",
-                                  .provider = "mock",
-                                  .user_bash_working_directory = ws.Path(),
-                                  .mcp_runtime = &mcp.Port(),
-                                  .offload_pool = pool.get()};
+        adapter(ModelRuntime::CreateMock(std::move(script))) {
+    SessionCoordinator::Config sc{
+        .model = "mock-model",
+        .provider = "mock",
+        .user_bash_working_directory = ws.Path(),
+        .mcp = {.mode = mode,
+                .explicit_servers = std::move(servers),
+                .default_config_dir = mode == SessionMcpMode::kDiscoverConfig
+                                          ? cfg_dir.Path()
+                                          : "",
+                .fail_fast = true},
+        .offload_pool = pool.get()};
     if (trust)
       sc.resources =
           config::ResourceLoaderOptions{.cwd = ws.Path(),
@@ -78,9 +78,7 @@ struct McpCodemodeHarness {
                                         .project_trust_override = true};
     coord = OpenInMemorySession(loop, adapter, pipeline, std::move(id),
                                 std::move(sc));
-    mcp.BindSession(*coord, pipeline, ws.Path());
-    REQUIRE(mcp.Start(trust, true).has_value());
-    REQUIRE(WaitForMcpStartup(loop, mcp).has_value());
+    REQUIRE(WaitForMcpStartup(loop, *coord).has_value());
   }
   ~McpCodemodeHarness() { coord.reset(); }
 };
@@ -272,22 +270,21 @@ TEST_CASE(
                  ToolTurn({MakeToolCall("ts_only_1", "tool_search",
                                         R"({"query":"structured object"})")}),
                  TextTurn("after search")}});
-  SessionMcpAttachment mcp(
-      loop, {.mode = SessionMcpMode::kExplicitOnly},
-      {MakeFakeStdioMcpServer("demo", "structured", ToolExposure::kDeferred)});
-  SessionCoordinator::Config sc{.model = "mock-model",
-                                .provider = "mock",
-                                .user_bash_working_directory = ws.Path(),
-                                .mcp_runtime = &mcp.Port(),
-                                .offload_pool = pool.get()};
+  SessionCoordinator::Config sc{
+      .model = "mock-model",
+      .provider = "mock",
+      .user_bash_working_directory = ws.Path(),
+      .mcp = {.mode = SessionMcpMode::kExplicitOnly,
+              .explicit_servers = {MakeFakeStdioMcpServer(
+                  "demo", "structured", ToolExposure::kDeferred)},
+              .fail_fast = true},
+      .offload_pool = pool.get()};
   sc.resources = config::ResourceLoaderOptions{.cwd = ws.Path(),
                                                .config_dir = cfg_dir.Path(),
                                                .project_trust_override = false};
   auto coord = OpenInMemorySession(loop, adapter, pipeline, "cm-cache-only",
                                    std::move(sc));
-  mcp.BindSession(*coord, pipeline, ws.Path());
-  REQUIRE(mcp.Start(false, true).has_value());
-  REQUIRE(WaitForMcpStartup(loop, mcp).has_value());
+  REQUIRE(WaitForMcpStartup(loop, *coord).has_value());
 
   REQUIRE(PromptSync(loop, *coord, "run mode-only script").has_value());
   REQUIRE(CountGenesis(coord->Snapshot()) == 1U);

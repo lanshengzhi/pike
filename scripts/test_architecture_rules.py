@@ -68,7 +68,7 @@ RULE_CASES = (
          '#include "pike/session/SessionCoordinator.hpp"\n#include "pike/session/SessionCommand.hpp"\n'
          '#include "pike/session/ReadModel.hpp"\n#include "pike/session/SessionDirectory.hpp"\n'
          '#include "pike/session/ConversationRecord.hpp"\n', None),
-        ('SessionChannel composition root may include SessionMcpAttachment', 'src/frontend/SessionChannel.cpp', '#include "pike/session/SessionMcpAttachment.hpp"\n', None),
+        ('SessionChannel composition root may include SessionCoordinator', 'src/frontend/SessionChannel.cpp', '#include "pike/session/SessionCoordinator.hpp"\n', None),
         ('frontend header must not include non-existent session header', 'include/pike/frontend/SessionChannel.hpp',
          '#include "pike/session/NonExistentHeader.hpp"\n', 'NonExistentHeader.hpp'),
         ('frontend must not include session-internal ContextCompaction or ContextCompiler', 'src/cli/PrintMode.cpp',

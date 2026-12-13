@@ -1069,7 +1069,6 @@ pike::Result<pike::session::McpAction> ParseMcpAction(std::string_view raw) {
   if (raw == "disable") return A::kDisable;
   if (raw == "set_exposure") return A::kSetExposure;
   if (raw == "logout") return A::kLogout;
-  if (raw == "sync") return A::kSync;
   return pike::Fail(pike::ErrorCode::kInvalidArgument,
                     "invalid mcp action '" + std::string{raw} + "'");
 }

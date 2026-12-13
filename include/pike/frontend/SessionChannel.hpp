@@ -8,7 +8,6 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
-#include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
@@ -34,11 +33,10 @@ namespace pike::frontend {
 // `--mode host`).
 //
 // Owns (or shares via OpenOnLoop) the single-threaded EventLoop, plus the
-// HttpClient, ModelRuntime, OffloadPool, ToolPipeline, SessionMcpAttachment,
-// and SessionCoordinator in
-// one Pimpl with a fixed, acyclic destruction order:
-//   coordinator -> mcp -> pipeline -> offload_pool -> model_runtime ->
-//   http_client -> loop.
+// HttpClient, ModelRuntime, OffloadPool, ToolPipeline, and SessionCoordinator
+// in one Pimpl with a fixed, acyclic destruction order:
+//   coordinator -> pipeline -> offload_pool -> model_runtime -> http_client ->
+//   loop.
 //
 // Frontends observe the live zero-copy ReadModel (`Snapshot()` /
 // `Subscribe()`), submit SessionCommands (`Submit()`), and manage

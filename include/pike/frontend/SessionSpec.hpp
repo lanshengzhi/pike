@@ -3,7 +3,6 @@
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/session/SessionCoordinator.hpp"
-#include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"

@@ -7,7 +7,6 @@
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
-#include "pike/session/SessionMcpAttachment.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/OffloadPool.hpp"
@@ -126,7 +125,8 @@ std::optional<std::string> ApplyDefaultThinkingFromSettings(
 void RebuildSystemPromptForSnapshot(
     SessionCoordinator::Config& config,
     const pike::tools::ToolPipeline& pipeline,
-    const pike::config::ResourceSnapshot& snapshot) {
+    const pike::config::ResourceSnapshot& snapshot, bool has_mcp_tools = false,
+    std::string mcp_servers_section = {}) {
   std::vector<std::string> selected_tools;
   std::map<std::string, std::string> tool_snippets;
   for (const pike::ai::ToolSchema& schema : pipeline.ToolSchemas()) {
@@ -143,11 +143,8 @@ void RebuildSystemPromptForSnapshot(
       .host_instructions = config.host_instructions,
       .selected_tools = std::move(selected_tools),
       .tool_snippets = std::move(tool_snippets),
-      .has_mcp_tools =
-          config.mcp_runtime != nullptr && config.mcp_runtime->HasTools(),
-      .mcp_servers_section = config.mcp_runtime != nullptr
-                                 ? config.mcp_runtime->RenderServersSection()
-                                 : std::string{},
+      .has_mcp_tools = has_mcp_tools,
+      .mcp_servers_section = std::move(mcp_servers_section),
       .cwd = snapshot.cwd,
       .context_files = snapshot.context_files,
       .skills = snapshot.skills,
@@ -335,6 +332,12 @@ ReadModelBase BuildInitialReadModel(
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources,
     BranchBaselineDefaults baseline = {}) {
+  if (config.mcp.mode != SessionMcpMode::kDisabled) {
+    // Keep `tool_search` + `tool_call` available in turn-1 Session Genesis on
+    // MCP-capable sessions even if 0 servers connect initially (e.g., timeout,
+    // undecided `.pike/mcp.json`, or later `reconcile_mcp_servers`).
+    pipeline.ApplyMcpAutoActivation(true, /*respect_allowlist=*/true);
+  }
   if (const auto info = models.Catalog().ResolveModel(config.model)) {
     ApplyModelMetadataToConfig(config, *info);
   }
@@ -440,9 +443,6 @@ ReadModelBase BuildInitialReadModel(
     base.resources = ProjectResources(*current_resources, 0);
   }
   SyncUnknownContextWindowDiagnostic(base.resources, config);
-  if (config.mcp_runtime != nullptr) {
-    base.mcp_servers = config.mcp_runtime->SnapshotServers();
-  }
   base.execution_policy = config.execution_policy;
   const TurnTelemetryOptions tel_opts =
       ResolveTelemetryOptions(config, models, current_resources, std::nullopt);
@@ -568,7 +568,7 @@ enum class CommandAdmission : std::uint8_t {
 
 CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
   return std::visit(
-      []<typename T>(const T& value) -> CommandAdmission {
+      []<typename T>(const T&) -> CommandAdmission {
         if constexpr (std::is_same_v<T, InterruptRun> ||
                       std::is_same_v<T, AbortRetry> ||
                       std::is_same_v<T, AbortUserBash> ||
@@ -586,10 +586,6 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                              std::is_same_v<T, SetSessionName> ||
                              std::is_same_v<T, ReconcileMcpServers>) {
           return CommandAdmission::kOpenSession;
-        } else if constexpr (std::is_same_v<T, ManageMcp>) {
-          return value.action == McpAction::kSync
-                     ? CommandAdmission::kOpenSession
-                     : CommandAdmission::kIdleOnly;
         } else {
           return CommandAdmission::kIdleOnly;
         }
@@ -843,6 +839,561 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::OpenHistory(
                                      spec.parent_session_id, spec.cwd);
 }
 
+// ---- SessionCoordinator::Impl::McpRuntime -----------------------------------
+
+struct SessionCoordinator::Impl::McpRuntime {
+  struct StartupWaiter {
+    pike::OpId op{0};
+    bool cancelled{false};
+    std::move_only_function<void(Status)> callback{};
+  };
+
+  SessionCoordinator::Impl& owner;
+  pike::tools::McpElicitationHandler on_elicitation{};
+  std::string workspace_root{};
+  std::string config_dir{};
+  std::vector<pike::tools::McpServerDefinition> explicit_servers{};
+  pike::tools::McpHost mcp_host{};
+  pike::ActiveTaskSlot startup_slot{};
+  std::optional<Status> last_startup_status{};
+  std::vector<std::shared_ptr<StartupWaiter>> startup_waiters{};
+  pike::ActiveTaskSlot reload_slot{};
+  pike::ActiveTaskSlot reconnect_slot{};
+  pike::ActiveTaskSlot reconcile_slot{};
+  std::optional<pike::Error>* sync_start_error{nullptr};
+  bool stopped{false};
+  bool host_active{false};
+
+  explicit McpRuntime(SessionCoordinator::Impl& owner_ref)
+      : owner(owner_ref),
+        explicit_servers(owner_ref.config.mcp.explicit_servers) {
+    if (owner.config.allow_interactions) {
+      const auto coord_weak = owner.lifetime.Weak();
+      on_elicitation = [coord_weak](
+                           pike::tools::McpElicitationRequest req,
+                           pike::tools::McpElicitationCallback on_complete)
+          -> pike::AsyncOp {
+        SessionCoordinator::Impl* cur = coord_weak.Get();
+        if (cur == nullptr) {
+          if (on_complete) {
+            on_complete(
+                pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
+          }
+          return {};
+        }
+        return cur->StartMcpElicitation(std::move(req), std::move(on_complete));
+      };
+    }
+  }
+
+  ~McpRuntime() { ShutdownHost(); }
+  McpRuntime(const McpRuntime&) = delete;
+  McpRuntime& operator=(const McpRuntime&) = delete;
+  McpRuntime(McpRuntime&&) = delete;
+  McpRuntime& operator=(McpRuntime&&) = delete;
+
+  [[nodiscard]] bool IsDisabled() const noexcept {
+    return owner.config.mcp.mode == SessionMcpMode::kDisabled;
+  }
+
+  void FinishStartup(Status status) {
+    last_startup_status = status;
+    auto waiters = std::exchange(startup_waiters, {});
+    pike::EventLoop& loop_ref = owner.loop;
+    for (const auto& w : waiters) {
+      if (w->cancelled) {
+        continue;
+      }
+      w->cancelled = true;
+      if (auto cb = std::move(w->callback)) {
+        cb(status);
+      }
+      if (w->op != 0) {
+        loop_ref.Complete(w->op);
+      }
+    }
+  }
+
+  void ShutdownHost() noexcept {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    startup_slot.Cancel();
+    reload_slot.Cancel();
+    reconnect_slot.Cancel();
+    reconcile_slot.Cancel();
+    FinishStartup(Fail(ErrorCode::kCancelled,
+                       "MCP host stopped before startup finished"));
+    mcp_host.Stop();
+    host_active = false;
+    on_elicitation = {};
+  }
+
+  [[nodiscard]] pike::tools::McpHost::StartOptions MakeHostOptions(
+      bool fail_fast) const {
+    const auto weak = owner.lifetime.Weak();
+    return {
+        .shared_http = owner.config.mcp.shared_http,
+        .on_oauth = owner.config.mcp.on_oauth,
+        .on_auth_refresh = owner.config.mcp.on_auth_refresh,
+        .on_state_changed =
+            [weak, fail_fast]() {
+              if (Impl* self = weak.Get();
+                  self && self->mcp && !self->mcp->stopped) {
+                self->mcp->SyncStateToOwner(!fail_fast);
+              }
+            },
+        .on_elicitation = on_elicitation,
+        .fail_fast = fail_fast,
+    };
+  }
+
+  void EnsureLiveHost(bool fail_fast) {
+    if (host_active) {
+      return;
+    }
+    mcp_host = pike::tools::McpHost::Create(owner.loop, owner.pipeline,
+                                            MakeHostOptions(fail_fast));
+    host_active = true;
+  }
+
+  Result<pike::tools::McpConfig> BuildMcpConfig(bool project_trusted) const {
+    pike::tools::McpConfig cfg;
+    if (owner.config.mcp.mode == SessionMcpMode::kDiscoverConfig) {
+      PIKE_ASSIGN_OR_RETURN(cfg, pike::tools::LoadMcpConfig(
+                                     {.cwd = workspace_root,
+                                      .config_dir = config_dir,
+                                      .project_trusted = project_trusted}));
+    }
+    for (pike::tools::McpServerDefinition srv : explicit_servers) {
+      srv.scope = pike::tools::McpConfigScope::kExplicit;
+      srv.source_path.clear();
+      srv.override_path.clear();
+      auto it =
+          std::find_if(cfg.servers.begin(), cfg.servers.end(),
+                       [&](const auto& d) { return d.Name() == srv.Name(); });
+      if (it != cfg.servers.end()) {
+        *it = std::move(srv);
+      } else {
+        cfg.servers.push_back(std::move(srv));
+      }
+    }
+    return cfg;
+  }
+
+  void ReportNonFatalStartupFailure(const std::string& msg) {
+    const auto weak = owner.lifetime.Weak();
+    if (auto on_diag = owner.config.mcp.on_diagnostic) {
+      on_diag(msg);
+    }
+    if (!weak.Alive()) {
+      return;
+    }
+    owner.SyncMcpState("MCP startup failed: " + msg);
+  }
+
+  void SyncStateToOwner(bool with_status_message) {
+    if (stopped || owner.broker.State().status == SessionStatus::kClosed) {
+      return;
+    }
+    const auto snapshots = mcp_host.ServerSnapshots();
+    owner.SyncMcpState(with_status_message
+                           ? coord_detail::FormatMcpStartupStatus(snapshots)
+                           : std::string{});
+  }
+
+  Status Start(bool project_trusted, bool fail_fast) {
+    if (IsDisabled()) {
+      last_startup_status = Ok();
+      return Ok();
+    }
+    const auto& snap = owner.broker.State();
+    if (workspace_root.empty()) {
+      workspace_root = !snap.cwd.empty()
+                           ? snap.cwd
+                           : owner.config.user_bash_working_directory;
+    }
+    if (config_dir.empty()) {
+      config_dir = !snap.resources.config_dir.empty()
+                       ? snap.resources.config_dir
+                       : owner.config.mcp.default_config_dir;
+    }
+    const auto weak = owner.lifetime.Weak();
+    if (startup_slot.Active()) {
+      startup_slot.Cancel();
+      if (!weak.Alive()) {
+        return Ok();
+      }
+      FinishStartup(
+          Fail(ErrorCode::kCancelled, "MCP startup superseded by restart"));
+      if (!weak.Alive()) {
+        return Ok();
+      }
+    }
+    last_startup_status.reset();
+    auto cfg = BuildMcpConfig(project_trusted);
+    if (!cfg) {
+      if (fail_fast) {
+        last_startup_status = std::unexpected(cfg.error());
+        return std::unexpected(std::move(cfg.error()));
+      }
+      ReportNonFatalStartupFailure(cfg.error().message);
+      if (!weak.Alive()) {
+        return Ok();
+      }
+      if (explicit_servers.empty()) {
+        last_startup_status = Ok();
+        return Ok();
+      }
+      // Fall back to starting host-injected explicit servers even when disk
+      // mcp.json failed to parse in non-fail-fast mode.
+      pike::tools::McpConfig fallback_cfg;
+      for (pike::tools::McpServerDefinition srv : explicit_servers) {
+        srv.scope = pike::tools::McpConfigScope::kExplicit;
+        srv.source_path.clear();
+        srv.override_path.clear();
+        fallback_cfg.servers.push_back(std::move(srv));
+      }
+      cfg = std::move(fallback_cfg);
+    }
+    mcp_host = pike::tools::McpHost::Create(owner.loop, owner.pipeline,
+                                            MakeHostOptions(fail_fast));
+    host_active = true;
+    if (cfg->servers.empty()) {
+      last_startup_status = Ok();
+      return Ok();
+    }
+    const std::uint64_t gen = startup_slot.Begin();
+    std::optional<pike::Error> sync_error;
+    sync_start_error = &sync_error;
+    pike::AsyncOp op = mcp_host.StartInitialServers(
+        *cfg, [weak, gen, fail_fast](Status res) mutable {
+          Impl* self = weak.Get();
+          if (!self || !self->mcp || !self->mcp->startup_slot.IsCurrent(gen) ||
+              self->mcp->stopped) {
+            return;
+          }
+          McpRuntime& rt = *self->mcp;
+          rt.startup_slot.Clear(gen);
+          if (self->broker.State().status == SessionStatus::kClosed) {
+            rt.mcp_host.Stop();
+            rt.host_active = false;
+            rt.FinishStartup(Fail(ErrorCode::kCancelled, "session closed"));
+            return;
+          }
+          if (!res) {
+            if (fail_fast) {
+              if (rt.sync_start_error) {
+                *rt.sync_start_error = res.error();
+              }
+              rt.FinishStartup(std::unexpected(std::move(res.error())));
+              return;
+            }
+            rt.ReportNonFatalStartupFailure(res.error().message);
+            if (!weak.Alive()) {
+              return;
+            }
+            rt.FinishStartup(Ok());
+            return;
+          }
+          const auto snapshots = rt.mcp_host.ServerSnapshots();
+          if (fail_fast) {
+            if (rt.mcp_host.ToolCount() > 0 || !snapshots.empty()) {
+              rt.SyncStateToOwner(false);
+            }
+          } else if (!snapshots.empty() || !rt.sync_start_error) {
+            rt.SyncStateToOwner(true);
+          }
+          if (!weak.Alive()) {
+            return;
+          }
+          rt.FinishStartup(Ok());
+        });
+    if (weak.Alive()) {
+      sync_start_error = nullptr;
+      if (startup_slot.IsCurrent(gen)) {
+        startup_slot.AttachOp(gen, std::move(op));
+      } else {
+        op.Cancel();
+      }
+    } else {
+      op.Cancel();
+    }
+    return sync_error ? Status{std::unexpected(std::move(*sync_error))} : Ok();
+  }
+
+  pike::AsyncOp WatchStartup(
+      std::move_only_function<void(Status)> on_complete) {
+    if (stopped || !startup_slot.Active()) {
+      if (on_complete) {
+        on_complete(stopped ? Fail(ErrorCode::kCancelled, "MCP host stopped")
+                            : last_startup_status.value_or(Ok()));
+      }
+      return {};
+    }
+    const pike::OpId op = owner.loop.CreateOp();
+    auto waiter = std::make_shared<StartupWaiter>();
+    waiter->op = op;
+    waiter->callback = std::move(on_complete);
+    startup_waiters.push_back(waiter);
+    const auto weak = owner.lifetime.Weak();
+    return {.op = op, .cancel = [weak, waiter]() {
+              if (waiter->cancelled) {
+                return;
+              }
+              waiter->cancelled = true;
+              waiter->callback = {};
+              if (Impl* self = weak.Get(); self && self->mcp) {
+                std::erase(self->mcp->startup_waiters, waiter);
+                if (waiter->op != 0) {
+                  self->loop.Complete(waiter->op);
+                }
+              }
+            }};
+  }
+
+  std::move_only_function<void()> HandleReload(
+      bool project_trusted,
+      std::move_only_function<void(Result<std::size_t>)> done) {
+    const auto weak = owner.lifetime.Weak();
+    if (startup_slot.Active()) {
+      startup_slot.Cancel();
+      if (!weak.Alive()) {
+        return {};
+      }
+      FinishStartup(
+          Fail(ErrorCode::kCancelled, "MCP startup superseded by reload"));
+      if (!weak.Alive()) {
+        return {};
+      }
+    }
+    if (IsDisabled() || stopped) {
+      done(std::size_t{0});
+      return {};
+    }
+    auto cfg = BuildMcpConfig(project_trusted);
+    if (!cfg) {
+      done(std::unexpected(std::move(cfg.error())));
+      return {};
+    }
+    EnsureLiveHost(/*fail_fast=*/false);
+    const std::uint64_t gen = reload_slot.Begin();
+    pike::AsyncOp op = mcp_host.StartReconcileConfig(
+        *cfg, [weak, gen, done = std::move(done)](
+                  Result<pike::tools::McpReconcileResult> res) mutable {
+          Impl* self = weak.Get();
+          if (!self || !self->mcp || !self->mcp->reload_slot.IsCurrent(gen) ||
+              self->mcp->stopped) {
+            return;
+          }
+          self->mcp->reload_slot.Clear(gen);
+          if (!res) {
+            done(std::unexpected(std::move(res.error())));
+            return;
+          }
+          done(self->mcp->mcp_host.ToolCount());
+        });
+    if (!weak.Alive() || !reload_slot.IsCurrent(gen)) {
+      op.Cancel();
+      return {};
+    }
+    if (!op.cancel) {
+      return {};
+    }
+    reload_slot.AttachOp(gen, std::move(op));
+    return [weak, gen]() {
+      if (Impl* self = weak.Get();
+          self && self->mcp && self->mcp->reload_slot.IsCurrent(gen)) {
+        self->mcp->reload_slot.Cancel();
+      }
+    };
+  }
+
+  std::move_only_function<void()> HandleManage(
+      const ManageMcp& cmd,
+      std::move_only_function<void(Result<std::string>)> done) {
+    if (IsDisabled()) {
+      done(Fail(ErrorCode::kInvalidArgument, "MCP is disabled"));
+      return {};
+    }
+    if (startup_slot.Active() && cmd.action != McpAction::kStatus) {
+      if (cmd.action == McpAction::kReconnect && cmd.server.empty()) {
+        const bool trusted = owner.broker.State().resources.project_trusted;
+        return HandleReload(trusted, [done = std::move(done)](
+                                         Result<std::size_t> reloaded) mutable {
+          done(reloaded ? Result<std::string>{std::string{
+                              "reconnected all enabled MCP servers"}}
+                        : std::unexpected(std::move(reloaded.error())));
+        });
+      }
+      done(Fail(ErrorCode::kInvalidArgument,
+                "MCP servers are still starting up; retry once startup "
+                "finishes or reload resources"));
+      return {};
+    }
+    switch (cmd.action) {
+      case McpAction::kStatus:
+        done(std::string{"MCP status refreshed"});
+        return {};
+      case McpAction::kDisable: {
+        const Status st = mcp_host.DisableServer(cmd.server);
+        done(
+            st ? Result<std::string>{"MCP server '" + cmd.server + "' disabled"}
+               : std::unexpected(st.error()));
+        return {};
+      }
+      case McpAction::kSetExposure: {
+        auto parsed = pike::tools::ParseToolExposure(cmd.exposure);
+        if (!parsed) {
+          done(std::unexpected(parsed.error()));
+          return {};
+        }
+        const Status st = mcp_host.SetServerExposure(cmd.server, *parsed);
+        done(st ? Result<std::string>{"MCP server '" + cmd.server +
+                                      "' exposure set to " +
+                                      std::string{
+                                          pike::tools::ToolExposureToString(
+                                              *parsed)}}
+                : std::unexpected(st.error()));
+        return {};
+      }
+      case McpAction::kLogout: {
+        const auto url = mcp_host.ServerHttpUrl(cmd.server);
+        if (!url) {
+          done(Fail(ErrorCode::kNotFound,
+                    "MCP HTTP server '" + cmd.server + "' not found"));
+          return {};
+        }
+        auto removed = pike::tools::McpHost::RemoveOAuthCredential(*url);
+        if (!removed) {
+          done(std::unexpected(removed.error()));
+          return {};
+        }
+        done(*removed
+                 ? ("logged out of MCP server '" + cmd.server + "'")
+                 : ("no stored OAuth credentials for '" + cmd.server + "'"));
+        return {};
+      }
+      case McpAction::kEnable:
+      case McpAction::kReconnect: {
+        const bool enable = cmd.action == McpAction::kEnable;
+        const std::uint64_t gen = reconnect_slot.Begin();
+        const auto weak = owner.lifetime.Weak();
+        pike::AsyncOp op = mcp_host.StartReconnect(
+            owner.loop, cmd.server,
+            [weak, gen, server = cmd.server, enable,
+             done = std::move(done)](Status st) mutable {
+              Impl* self = weak.Get();
+              if (!self || !self->mcp ||
+                  !self->mcp->reconnect_slot.IsCurrent(gen) ||
+                  self->mcp->stopped) {
+                return;
+              }
+              self->mcp->reconnect_slot.Clear(gen);
+              if (!st) {
+                done(std::unexpected(st.error()));
+                return;
+              }
+              done(server.empty()
+                       ? std::string{"reconnected all enabled MCP servers"}
+                       : ((enable ? "enabled MCP server '"
+                                  : "reconnected MCP server '") +
+                          server + "'"));
+            },
+            enable);
+        if (!weak.Alive() || !reconnect_slot.IsCurrent(gen)) {
+          op.Cancel();
+          return {};
+        }
+        if (!op.cancel) {
+          return {};
+        }
+        reconnect_slot.AttachOp(gen, std::move(op));
+        return [weak, gen]() {
+          if (Impl* self = weak.Get();
+              self && self->mcp && self->mcp->reconnect_slot.IsCurrent(gen)) {
+            self->mcp->reconnect_slot.Cancel();
+          }
+        };
+      }
+    }
+    return {};
+  }
+
+  std::move_only_function<void()> HandleReconcile(
+      const ReconcileMcpServers& cmd,
+      std::move_only_function<void(Result<pike::tools::McpReconcileResult>)>
+          done) {
+    if (IsDisabled() || stopped) {
+      done(Fail(ErrorCode::kInvalidArgument, "MCP is disabled"));
+      return {};
+    }
+    // Keep explicit_servers overlay in sync for future `/reload` calls.
+    for (const pike::tools::McpReconcileOp& op : cmd.operations) {
+      if (op.kind == pike::tools::McpReconcileOpKind::kRemove) {
+        std::erase_if(explicit_servers, [&](const auto& d) {
+          return d.Name() == op.server_name;
+        });
+      } else if (op.kind == pike::tools::McpReconcileOpKind::kUpsert) {
+        pike::tools::McpServerDefinition def = op.server;
+        if (def.Name().empty() && !op.server_name.empty()) {
+          if (def.transport == pike::tools::McpTransport::kStdio) {
+            def.stdio.name = op.server_name;
+          } else {
+            def.http.name = op.server_name;
+          }
+        }
+        def.scope = pike::tools::McpConfigScope::kExplicit;
+        def.source_path.clear();
+        def.override_path.clear();
+        auto it =
+            std::find_if(explicit_servers.begin(), explicit_servers.end(),
+                         [&](const auto& d) { return d.Name() == def.Name(); });
+        if (it != explicit_servers.end()) {
+          *it = std::move(def);
+        } else {
+          explicit_servers.push_back(std::move(def));
+        }
+      }
+    }
+    // Lazily initialize McpHost if the session started with 0 servers.
+    const auto weak = owner.lifetime.Weak();
+    if (!host_active && !startup_slot.Active()) {
+      EnsureLiveHost(/*fail_fast=*/false);
+    }
+    const std::uint64_t gen = reconcile_slot.Begin();
+    pike::AsyncOp op = mcp_host.StartReconcile(
+        cmd.operations,
+        [weak, gen, done = std::move(done)](
+            Result<pike::tools::McpReconcileResult> res) mutable {
+          auto cb = std::move(done);
+          Impl* self = weak.Get();
+          if (!self || !self->mcp ||
+              !self->mcp->reconcile_slot.IsCurrent(gen) || self->mcp->stopped) {
+            if (cb) cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
+            return;
+          }
+          self->mcp->reconcile_slot.Clear(gen);
+          if (cb) cb(std::move(res));
+        });
+    if (!weak.Alive() || !reconcile_slot.IsCurrent(gen)) {
+      op.Cancel();
+      return {};
+    }
+    if (!op.cancel) {
+      return {};
+    }
+    reconcile_slot.AttachOp(gen, std::move(op));
+    return [weak, gen]() {
+      if (Impl* self = weak.Get();
+          self && self->mcp && self->mcp->reconcile_slot.IsCurrent(gen)) {
+        self->mcp->reconcile_slot.Cancel();
+      }
+    };
+  }
+};
+
 // ---- SessionCoordinator::Impl core ------------------------------------------
 
 SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
@@ -857,6 +1408,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
+      mcp(std::make_unique<McpRuntime>(*this)),
       broker(coord_detail::BuildInitialReadModel(
           history, models, pipeline, config, owned->store, resource_loader,
           current_resources,
@@ -864,6 +1416,63 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
            .model = &baseline_model,
            .thinking = &baseline_thinking})) {
   FinishConstruction();
+}
+
+SessionCoordinator::Impl::~Impl() = default;
+
+Status SessionCoordinator::Impl::StartInitialMcp() {
+  if (!mcp) {
+    return Ok();
+  }
+  const bool project_trusted = broker.State().resources.project_trusted;
+  return mcp->Start(project_trusted, config.mcp.fail_fast);
+}
+
+void SessionCoordinator::Impl::ShutdownMcp() noexcept {
+  if (mcp) {
+    mcp->ShutdownHost();
+  }
+}
+
+bool SessionCoordinator::Impl::IsMcpEnabled() const noexcept {
+  return mcp != nullptr && !mcp->IsDisabled();
+}
+
+bool SessionCoordinator::Impl::HasMcpTools() const noexcept {
+  return mcp != nullptr && mcp->mcp_host.HasTools();
+}
+
+std::string SessionCoordinator::Impl::RenderMcpServersSection() const {
+  return mcp != nullptr ? mcp->mcp_host.RenderMcpServersSection()
+                        : std::string{};
+}
+
+std::vector<pike::tools::McpServerSnapshot>
+SessionCoordinator::Impl::SnapshotMcpServers() const {
+  return mcp != nullptr ? mcp->mcp_host.ServerSnapshots()
+                        : std::vector<pike::tools::McpServerSnapshot>{};
+}
+
+pike::AsyncOp SessionCoordinator::Impl::WatchMcpStartup(
+    std::move_only_function<void(pike::Status)> on_complete) {
+  if (!mcp) {
+    if (on_complete) {
+      on_complete(Ok());
+    }
+    return {};
+  }
+  return mcp->WatchStartup(std::move(on_complete));
+}
+
+void SessionCoordinator::Impl::SyncMcpState(std::string status_message) {
+  if (!lifetime.Alive() || broker.State().status == SessionStatus::kClosed) {
+    return;
+  }
+  RebuildSystemPromptSections();
+  PublishMcpState(McpStateUpdated{
+      .servers = SnapshotMcpServers(),
+      .status_message = std::move(status_message),
+  });
 }
 
 void SessionCoordinator::Impl::FinishConstruction() {
@@ -888,6 +1497,9 @@ void SessionCoordinator::Impl::FinishConstruction() {
 void SessionCoordinator::Impl::SyncRuntimeWorkspace(std::string_view cwd) {
   config.user_bash_working_directory = std::string{cwd};
   pipeline.UpdateWorkspaceRoot(std::string{cwd});
+  if (mcp != nullptr && !cwd.empty()) {
+    mcp->workspace_root = std::string{cwd};
+  }
 }
 
 void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
@@ -1189,8 +1801,9 @@ void SessionCoordinator::Impl::ApplySettingsToRuntime(
 
 void SessionCoordinator::Impl::RebuildSystemPromptSections() {
   if (current_resources) {
-    coord_detail::RebuildSystemPromptForSnapshot(config, pipeline,
-                                                 *current_resources);
+    coord_detail::RebuildSystemPromptForSnapshot(
+        config, pipeline, *current_resources, HasMcpTools(),
+        RenderMcpServersSection());
   }
 }
 
@@ -1200,7 +1813,8 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
   ApplySettingsToRuntime(merged);
   auto updated_thinking = coord_detail::ApplyDefaultThinkingFromSettings(
       config, merged, history.entries().empty());
-  coord_detail::RebuildSystemPromptForSnapshot(config, pipeline, snapshot);
+  coord_detail::RebuildSystemPromptForSnapshot(
+      config, pipeline, snapshot, HasMcpTools(), RenderMcpServersSection());
   ++reload_generation;
   ReadResources projected =
       coord_detail::ProjectResources(snapshot, reload_generation);
@@ -1308,7 +1922,7 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
     return;
   }
   const auto weak = lifetime.Weak();
-  if (config.mcp_runtime == nullptr) {
+  if (!IsMcpEnabled()) {
     ApplyResourceSnapshot(std::move(next));
     if (Impl* live = weak.Get()) {
       live->MaybeStartNextQueuedPrompt();
@@ -1318,7 +1932,7 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
   const std::uint64_t gen = active_reload.Begin();
   auto next_ptr =
       std::make_shared<pike::config::ResourceSnapshot>(std::move(next));
-  auto cancel = config.mcp_runtime->StartReload(
+  auto cancel = mcp->HandleReload(
       next_ptr->trust.trusted,
       [weak, gen, next_ptr](pike::Result<std::size_t> mcp_res) {
         Impl* self = weak.Get();
@@ -1337,9 +1951,9 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
         if (self == nullptr) {
           return;
         }
-        if (self->config.mcp_runtime != nullptr) {
-          self->PublishMcpState(McpStateUpdated{
-              .servers = self->config.mcp_runtime->SnapshotServers()});
+        if (self->IsMcpEnabled()) {
+          self->PublishMcpState(
+              McpStateUpdated{.servers = self->SnapshotMcpServers()});
         }
         if (Impl* live = weak.Get()) {
           live->MaybeStartNextQueuedPrompt();
@@ -2966,18 +3580,9 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
 
 Result<void> SessionCoordinator::Impl::SubmitManageMcp(
     const ManageMcp& command) {
-  auto snap_servers = [&]() {
-    return config.mcp_runtime != nullptr ? config.mcp_runtime->SnapshotServers()
-                                         : broker.State().mcp_servers;
-  };
-  if (command.action == McpAction::kSync) {
-    RebuildSystemPromptSections();
-    PublishMcpState(McpStateUpdated{.servers = snap_servers(),
-                                    .status_message = command.status_message});
-    return Ok();
-  }
   if (command.action == McpAction::kStatus) {
-    auto servers = snap_servers();
+    auto servers =
+        IsMcpEnabled() ? SnapshotMcpServers() : broker.State().mcp_servers;
     std::string msg = "no MCP servers configured";
     if (!servers.empty()) {
       const std::size_t connected = static_cast<std::size_t>(
@@ -2991,14 +3596,13 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
                                     .status_message = std::move(msg)});
     return Ok();
   }
-  if (config.mcp_runtime == nullptr) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP management is not configured on this runtime");
+  if (!IsMcpEnabled()) {
+    return Fail(ErrorCode::kInvalidArgument, "MCP is disabled");
   }
   const std::uint64_t gen = active_mcp.Begin();
   const auto weak = lifetime.Weak();
-  auto cancel = config.mcp_runtime->StartManage(
-      command, [weak, gen](pike::Result<std::string> res) {
+  auto cancel =
+      mcp->HandleManage(command, [weak, gen](pike::Result<std::string> res) {
         Impl* self = weak.Get();
         if (!self || !self->active_mcp.IsCurrent(gen)) {
           return;
@@ -3006,9 +3610,7 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
         self->active_mcp.Clear(gen);
         self->RebuildSystemPromptSections();
         self->PublishMcpState(McpStateUpdated{
-            .servers = self->config.mcp_runtime
-                           ? self->config.mcp_runtime->SnapshotServers()
-                           : std::vector<pike::tools::McpServerSnapshot>{},
+            .servers = self->SnapshotMcpServers(),
             .status_message = res ? *res : pike::FormatError(res.error()),
         });
         if (Impl* live = weak.Get()) {
@@ -3023,9 +3625,8 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
 
 Result<void> SessionCoordinator::Impl::SubmitReconcileMcpServers(
     const ReconcileMcpServers& command) {
-  if (config.mcp_runtime == nullptr) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP reconciliation is not configured on this runtime");
+  if (!IsMcpEnabled()) {
+    return Fail(ErrorCode::kInvalidArgument, "MCP is disabled");
   }
   if (active_reconcile.Active()) {
     pending_reconciles.push_back(command);
@@ -3038,15 +3639,14 @@ Result<void> SessionCoordinator::Impl::SubmitReconcileMcpServers(
 
 void SessionCoordinator::Impl::StartNextReconcile() {
   if (active_reconcile.Active() || pending_reconciles.empty() ||
-      config.mcp_runtime == nullptr ||
-      broker.State().status == SessionStatus::kClosed) {
+      !IsMcpEnabled() || broker.State().status == SessionStatus::kClosed) {
     return;
   }
   ReconcileMcpServers next = std::move(pending_reconciles.front());
   pending_reconciles.pop_front();
   const std::uint64_t gen = active_reconcile.Begin();
   const auto weak = lifetime.Weak();
-  auto cancel = config.mcp_runtime->StartReconcile(
+  auto cancel = mcp->HandleReconcile(
       next, [weak, gen](pike::Result<pike::tools::McpReconcileResult> res) {
         Impl* self = weak.Get();
         if (!self || !self->active_reconcile.IsCurrent(gen)) {
@@ -3054,9 +3654,7 @@ void SessionCoordinator::Impl::StartNextReconcile() {
         }
         self->active_reconcile.Clear(gen);
         self->RebuildSystemPromptSections();
-        auto servers = self->config.mcp_runtime
-                           ? self->config.mcp_runtime->SnapshotServers()
-                           : std::vector<pike::tools::McpServerSnapshot>{};
+        auto servers = self->SnapshotMcpServers();
         std::string status_msg =
             res ? coord_detail::FormatMcpStartupStatus(servers)
                 : pike::FormatError(res.error());
@@ -3281,6 +3879,14 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
             if (!weak.Alive()) {
               return Ok();
             }
+            CancelInFlightMcpWork();
+            if (!weak.Alive()) {
+              return Ok();
+            }
+            ShutdownMcp();
+            if (!weak.Alive()) {
+              return Ok();
+            }
             pipeline.ClearSessionGrants();
             if (weak.Alive()) {
               history.ReleaseLock();
@@ -3331,9 +3937,11 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
     PIKE_ASSIGN_OR_RETURN(owned->history,
                           owned->OpenHistory(spec, spec.session_dir));
   }
-  return std::make_unique<SessionCoordinator>(
+  auto coordinator = std::make_unique<SessionCoordinator>(
       PassKey{}, std::make_unique<Impl>(loop, models, pipeline,
                                         std::move(owned), std::move(config)));
+  PIKE_TRY(coordinator->impl_->StartInitialMcp());
+  return coordinator;
 }
 
 SessionCoordinator::SessionCoordinator(PassKey, std::unique_ptr<Impl> impl)
@@ -3353,6 +3961,7 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->active_compact.Cancel();
   impl_->active_branch_summary.Cancel();
   impl_->CancelInFlightMcpWork();
+  impl_->ShutdownMcp();
   (void)impl_->user_bash_procs.CancelAll();
 }
 
@@ -3400,6 +4009,11 @@ Result<ForkSnapshotResult> SessionCoordinator::ForkSnapshot(
     const ForkSnapshotRequest& request) const {
   return impl_->history.ForkSnapshot(request);
 }
+pike::AsyncOp SessionCoordinator::WatchMcpStartup(
+    std::move_only_function<void(pike::Status)> on_complete) {
+  return impl_->WatchMcpStartup(std::move(on_complete));
+}
+
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {
   return impl_->Subscribe(std::move(live));
@@ -3430,662 +4044,6 @@ void ReadModelSubscription::Reset() noexcept {
   }
   owner_ = {};
   id_ = 0;
-}
-
-// ---- SessionMcpAttachment ---------------------------------------------------
-
-struct SessionMcpAttachment::Impl {
-  struct StartupWaiter {
-    pike::OpId op{0};
-    bool cancelled{false};
-    std::move_only_function<void(Status)> callback{};
-  };
-
-  class PortImpl final : public McpRuntimePort {
-   public:
-    explicit PortImpl(Impl& owner) noexcept : owner_(owner) {}
-    std::vector<pike::tools::McpServerSnapshot> SnapshotServers()
-        const override {
-      return owner_.mcp_host.ServerSnapshots();
-    }
-    std::string RenderServersSection() const override {
-      return owner_.mcp_host.RenderMcpServersSection();
-    }
-    bool HasTools() const noexcept override {
-      return owner_.mcp_host.HasTools();
-    }
-    pike::AsyncOp StartWaitReady(ReadinessCallback done) override {
-      return owner_.WatchStartup(std::move(done));
-    }
-    std::move_only_function<void()> StartReload(bool project_trusted,
-                                                ReloadCallback done) override {
-      return owner_.HandleReload(project_trusted, std::move(done));
-    }
-    std::move_only_function<void()> StartManage(const ManageMcp& command,
-                                                ManageCallback done) override {
-      return owner_.HandleManage(command, std::move(done));
-    }
-    std::move_only_function<void()> StartReconcile(
-        const ReconcileMcpServers& command, ReconcileCallback done) override {
-      return owner_.HandleReconcile(command, std::move(done));
-    }
-
-   private:
-    Impl& owner_;
-  };
-
-  pike::EventLoop& loop;
-  SessionMcpOptions options;
-  SessionCoordinator* coordinator{nullptr};
-  pike::tools::McpElicitationHandler on_elicitation{};
-  pike::tools::ToolPipeline* pipeline{nullptr};
-  std::string workspace_root{};
-  std::string config_dir{};
-  std::vector<pike::tools::McpServerDefinition> explicit_servers{};
-  pike::tools::McpHost mcp_host{};
-  pike::ActiveTaskSlot startup_slot{};
-  std::optional<Status> last_startup_status{};
-  std::vector<std::shared_ptr<StartupWaiter>> startup_waiters{};
-  pike::ActiveTaskSlot reload_slot{};
-  pike::ActiveTaskSlot reconnect_slot{};
-  pike::ActiveTaskSlot reconcile_slot{};
-  std::optional<pike::Error>* sync_start_error{nullptr};
-  ReadModelSubscription lifecycle_sub{};
-  pike::LifetimeOwner<Impl> lifetime{this};
-  bool stopped{false};
-  bool host_active{false};
-  PortImpl port{*this};
-
-  Impl(pike::EventLoop& loop_ref, SessionMcpOptions opts,
-       std::vector<pike::tools::McpServerDefinition> explicit_srvs)
-      : loop(loop_ref),
-        options(std::move(opts)),
-        explicit_servers(std::move(explicit_srvs)) {}
-
-  ~Impl() { ShutdownHost(); }
-  Impl(const Impl&) = delete;
-  Impl& operator=(const Impl&) = delete;
-  Impl(Impl&&) = delete;
-  Impl& operator=(Impl&&) = delete;
-
-  [[nodiscard]] bool IsMcpDisabled() const noexcept {
-    return options.mode == SessionMcpMode::kDisabled;
-  }
-
-  void FinishStartup(Status status) {
-    last_startup_status = status;
-    auto waiters = std::exchange(startup_waiters, {});
-    pike::EventLoop& loop_ref = loop;
-    for (const auto& w : waiters) {
-      if (w->cancelled) {
-        continue;
-      }
-      w->cancelled = true;
-      if (auto cb = std::move(w->callback)) {
-        cb(status);
-      }
-      if (w->op != 0) {
-        loop_ref.Complete(w->op);
-      }
-    }
-  }
-
-  void ShutdownHost() noexcept {
-    if (stopped) {
-      return;
-    }
-    stopped = true;
-    lifetime.Invalidate();
-    lifecycle_sub.Reset();
-    startup_slot.Cancel();
-    reload_slot.Cancel();
-    reconnect_slot.Cancel();
-    reconcile_slot.Cancel();
-    FinishStartup(Fail(ErrorCode::kCancelled,
-                       "MCP host stopped before startup finished"));
-    mcp_host.Stop();
-    host_active = false;
-    on_elicitation = {};
-    pipeline = nullptr;
-    coordinator = nullptr;
-  }
-
-  void EnsureLiveHost(bool fail_fast) {
-    if (host_active || pipeline == nullptr) {
-      return;
-    }
-    const auto weak = lifetime.Weak();
-    mcp_host = pike::tools::McpHost::Create(
-        loop, *pipeline,
-        {.shared_http = options.shared_http,
-         .on_oauth = options.on_oauth,
-         .on_auth_refresh = options.on_auth_refresh,
-         .on_state_changed =
-             [weak, fail_fast]() {
-               if (Impl* self = weak.Get(); self && !self->stopped) {
-                 self->SyncMcpStateToCoordinator(!fail_fast);
-               }
-             },
-         .on_elicitation = on_elicitation,
-         .fail_fast = fail_fast});
-    host_active = true;
-  }
-
-  Result<pike::tools::McpConfig> BuildMcpConfig(bool project_trusted) const {
-    pike::tools::McpConfig cfg;
-    if (options.mode == SessionMcpMode::kDiscoverConfig) {
-      PIKE_ASSIGN_OR_RETURN(cfg, pike::tools::LoadMcpConfig(
-                                     {.cwd = workspace_root,
-                                      .config_dir = config_dir,
-                                      .project_trusted = project_trusted}));
-    }
-    for (pike::tools::McpServerDefinition srv : explicit_servers) {
-      srv.scope = pike::tools::McpConfigScope::kExplicit;
-      srv.source_path.clear();
-      srv.override_path.clear();
-      auto it =
-          std::find_if(cfg.servers.begin(), cfg.servers.end(),
-                       [&](const auto& d) { return d.Name() == srv.Name(); });
-      if (it != cfg.servers.end()) {
-        *it = std::move(srv);
-      } else {
-        cfg.servers.push_back(std::move(srv));
-      }
-    }
-    return cfg;
-  }
-
-  void ReportNonFatalStartupFailure(const std::string& msg) {
-    const auto weak = lifetime.Weak();
-    if (auto on_diag = options.on_diagnostic) {
-      on_diag(msg);
-    }
-    if (!weak.Alive()) {
-      return;
-    }
-    if (coordinator != nullptr) {
-      (void)coordinator->Submit(SessionCommand{ManageMcp{
-          .action = McpAction::kSync,
-          .status_message = "MCP startup failed: " + msg,
-      }});
-    }
-  }
-
-  void SyncMcpStateToCoordinator(bool with_status_message) {
-    if (stopped || coordinator == nullptr ||
-        coordinator->Snapshot().status == SessionStatus::kClosed) {
-      return;
-    }
-    const auto snapshots = mcp_host.ServerSnapshots();
-    (void)coordinator->Submit(SessionCommand{ManageMcp{
-        .action = McpAction::kSync,
-        .status_message = with_status_message
-                              ? coord_detail::FormatMcpStartupStatus(snapshots)
-                              : std::string{},
-    }});
-  }
-
-  Status Start(bool project_trusted, bool fail_fast) {
-    if (IsMcpDisabled() || pipeline == nullptr) {
-      last_startup_status = Ok();
-      return Ok();
-    }
-    const std::size_t active_before = pipeline->ActiveToolNames().size();
-    pipeline->ApplyMcpAutoActivation(true, /*respect_allowlist=*/true);
-    if (pipeline->ActiveToolNames().size() != active_before &&
-        coordinator != nullptr) {
-      SyncMcpStateToCoordinator(false);
-    }
-    const auto weak = lifetime.Weak();
-    if (startup_slot.Active()) {
-      startup_slot.Cancel();
-      if (!weak.Alive()) {
-        return Ok();
-      }
-      FinishStartup(
-          Fail(ErrorCode::kCancelled, "MCP startup superseded by restart"));
-      if (!weak.Alive()) {
-        return Ok();
-      }
-    }
-    last_startup_status.reset();
-    auto cfg = BuildMcpConfig(project_trusted);
-    if (!cfg) {
-      if (fail_fast) {
-        last_startup_status = std::unexpected(cfg.error());
-        return std::unexpected(std::move(cfg.error()));
-      }
-      ReportNonFatalStartupFailure(cfg.error().message);
-      if (!weak.Alive()) {
-        return Ok();
-      }
-      if (explicit_servers.empty()) {
-        last_startup_status = Ok();
-        return Ok();
-      }
-      // Fall back to starting host-injected explicit servers even when disk
-      // mcp.json failed to parse in non-fail-fast mode.
-      pike::tools::McpConfig fallback_cfg;
-      for (pike::tools::McpServerDefinition srv : explicit_servers) {
-        srv.scope = pike::tools::McpConfigScope::kExplicit;
-        srv.source_path.clear();
-        srv.override_path.clear();
-        fallback_cfg.servers.push_back(std::move(srv));
-      }
-      cfg = std::move(fallback_cfg);
-    }
-    mcp_host = pike::tools::McpHost::Create(
-        loop, *pipeline,
-        {.shared_http = options.shared_http,
-         .on_oauth = options.on_oauth,
-         .on_auth_refresh = options.on_auth_refresh,
-         .on_state_changed =
-             [weak, fail_fast]() {
-               if (Impl* self = weak.Get(); self && !self->stopped) {
-                 self->SyncMcpStateToCoordinator(!fail_fast);
-               }
-             },
-         .on_elicitation = on_elicitation,
-         .fail_fast = fail_fast});
-    host_active = true;
-    if (cfg->servers.empty()) {
-      last_startup_status = Ok();
-      return Ok();
-    }
-    const std::uint64_t gen = startup_slot.Begin();
-    std::optional<pike::Error> sync_error;
-    sync_start_error = &sync_error;
-    pike::AsyncOp op = mcp_host.StartInitialServers(
-        *cfg, [weak, gen, fail_fast](Status res) mutable {
-          Impl* self = weak.Get();
-          if (!self || !self->startup_slot.IsCurrent(gen) || self->stopped) {
-            return;
-          }
-          self->startup_slot.Clear(gen);
-          if (!self->coordinator ||
-              self->coordinator->Snapshot().status == SessionStatus::kClosed) {
-            self->mcp_host.Stop();
-            self->host_active = false;
-            self->FinishStartup(Fail(
-                ErrorCode::kCancelled,
-                self->coordinator ? "session closed" : "session detached"));
-            return;
-          }
-          if (!res) {
-            if (fail_fast) {
-              if (self->sync_start_error) {
-                *self->sync_start_error = res.error();
-              }
-              self->FinishStartup(std::unexpected(std::move(res.error())));
-              return;
-            }
-            self->ReportNonFatalStartupFailure(res.error().message);
-            if (!weak.Alive()) {
-              return;
-            }
-            self->FinishStartup(Ok());
-            return;
-          }
-          const auto snapshots = self->mcp_host.ServerSnapshots();
-          if (fail_fast) {
-            if (self->mcp_host.ToolCount() > 0 || !snapshots.empty()) {
-              self->SyncMcpStateToCoordinator(false);
-            }
-          } else if (!snapshots.empty() || !self->sync_start_error) {
-            self->SyncMcpStateToCoordinator(true);
-          }
-          if (!weak.Alive()) {
-            return;
-          }
-          self->FinishStartup(Ok());
-        });
-    if (weak.Alive()) {
-      sync_start_error = nullptr;
-      if (startup_slot.IsCurrent(gen)) {
-        startup_slot.AttachOp(gen, std::move(op));
-      } else {
-        op.Cancel();
-      }
-    } else {
-      op.Cancel();
-    }
-    return sync_error ? Status{std::unexpected(std::move(*sync_error))} : Ok();
-  }
-
-  pike::AsyncOp WatchStartup(
-      std::move_only_function<void(Status)> on_complete) {
-    if (stopped || !startup_slot.Active()) {
-      if (on_complete) {
-        on_complete(stopped ? Fail(ErrorCode::kCancelled, "MCP host stopped")
-                            : last_startup_status.value_or(Ok()));
-      }
-      return {};
-    }
-    const pike::OpId op = loop.CreateOp();
-    auto waiter = std::make_shared<StartupWaiter>();
-    waiter->op = op;
-    waiter->callback = std::move(on_complete);
-    startup_waiters.push_back(waiter);
-    const auto weak = lifetime.Weak();
-    return {.op = op, .cancel = [weak, waiter]() {
-              if (waiter->cancelled) {
-                return;
-              }
-              waiter->cancelled = true;
-              waiter->callback = {};
-              if (Impl* self = weak.Get()) {
-                std::erase(self->startup_waiters, waiter);
-                if (waiter->op != 0) {
-                  self->loop.Complete(waiter->op);
-                }
-              }
-            }};
-  }
-
-  std::move_only_function<void()> HandleReload(
-      bool project_trusted,
-      std::move_only_function<void(Result<std::size_t>)> done) {
-    if (startup_slot.Active()) {
-      startup_slot.Cancel();
-      FinishStartup(
-          Fail(ErrorCode::kCancelled, "MCP startup superseded by reload"));
-    }
-    if (IsMcpDisabled() || !pipeline || stopped) {
-      done(std::size_t{0});
-      return {};
-    }
-    auto cfg = BuildMcpConfig(project_trusted);
-    if (!cfg) {
-      done(std::unexpected(std::move(cfg.error())));
-      return {};
-    }
-    EnsureLiveHost(/*fail_fast=*/false);
-    const std::uint64_t gen = reload_slot.Begin();
-    const auto weak = lifetime.Weak();
-    pike::AsyncOp op = mcp_host.StartReconcileConfig(
-        *cfg, [weak, gen, done = std::move(done)](
-                  Result<pike::tools::McpReconcileResult> res) mutable {
-          Impl* self = weak.Get();
-          if (!self || !self->reload_slot.IsCurrent(gen) || self->stopped) {
-            return;
-          }
-          self->reload_slot.Clear(gen);
-          if (!res) {
-            done(std::unexpected(std::move(res.error())));
-            return;
-          }
-          done(self->mcp_host.ToolCount());
-        });
-    if (!weak.Alive() || !reload_slot.IsCurrent(gen)) {
-      op.Cancel();
-      return {};
-    }
-    if (!op.cancel) {
-      return {};
-    }
-    reload_slot.AttachOp(gen, std::move(op));
-    return [weak, gen]() {
-      if (Impl* self = weak.Get(); self && self->reload_slot.IsCurrent(gen)) {
-        self->reload_slot.Cancel();
-      }
-    };
-  }
-
-  std::move_only_function<void()> HandleManage(
-      const ManageMcp& cmd,
-      std::move_only_function<void(Result<std::string>)> done) {
-    if (IsMcpDisabled()) {
-      done(Fail(ErrorCode::kInvalidArgument, "MCP is disabled"));
-      return {};
-    }
-    if (startup_slot.Active() && cmd.action != McpAction::kSync &&
-        cmd.action != McpAction::kStatus) {
-      if (cmd.action == McpAction::kReconnect && cmd.server.empty()) {
-        const bool trusted = coordinator != nullptr &&
-                             coordinator->Snapshot().resources.project_trusted;
-        return HandleReload(trusted, [done = std::move(done)](
-                                         Result<std::size_t> reloaded) mutable {
-          done(reloaded ? Result<std::string>{std::string{
-                              "reconnected all enabled MCP servers"}}
-                        : std::unexpected(std::move(reloaded.error())));
-        });
-      }
-      done(Fail(ErrorCode::kInvalidArgument,
-                "MCP servers are still starting up; retry once startup "
-                "finishes or reload resources"));
-      return {};
-    }
-    switch (cmd.action) {
-      case McpAction::kSync:
-        done(std::string{});
-        return {};
-      case McpAction::kStatus:
-        done(std::string{"MCP status refreshed"});
-        return {};
-      case McpAction::kDisable: {
-        const Status st = mcp_host.DisableServer(cmd.server);
-        done(
-            st ? Result<std::string>{"MCP server '" + cmd.server + "' disabled"}
-               : std::unexpected(st.error()));
-        return {};
-      }
-      case McpAction::kSetExposure: {
-        auto parsed = pike::tools::ParseToolExposure(cmd.exposure);
-        if (!parsed) {
-          done(std::unexpected(parsed.error()));
-          return {};
-        }
-        const Status st = mcp_host.SetServerExposure(cmd.server, *parsed);
-        done(st ? Result<std::string>{"MCP server '" + cmd.server +
-                                      "' exposure set to " +
-                                      std::string{
-                                          pike::tools::ToolExposureToString(
-                                              *parsed)}}
-                : std::unexpected(st.error()));
-        return {};
-      }
-      case McpAction::kLogout: {
-        const auto url = mcp_host.ServerHttpUrl(cmd.server);
-        if (!url) {
-          done(Fail(ErrorCode::kNotFound,
-                    "MCP HTTP server '" + cmd.server + "' not found"));
-          return {};
-        }
-        auto removed = pike::tools::McpHost::RemoveOAuthCredential(*url);
-        if (!removed) {
-          done(std::unexpected(removed.error()));
-          return {};
-        }
-        done(*removed
-                 ? ("logged out of MCP server '" + cmd.server + "'")
-                 : ("no stored OAuth credentials for '" + cmd.server + "'"));
-        return {};
-      }
-      case McpAction::kEnable:
-      case McpAction::kReconnect: {
-        const bool enable = cmd.action == McpAction::kEnable;
-        const std::uint64_t gen = reconnect_slot.Begin();
-        const auto weak = lifetime.Weak();
-        pike::AsyncOp op = mcp_host.StartReconnect(
-            loop, cmd.server,
-            [weak, gen, server = cmd.server, enable,
-             done = std::move(done)](Status st) mutable {
-              Impl* self = weak.Get();
-              if (!self || !self->reconnect_slot.IsCurrent(gen) ||
-                  self->stopped) {
-                return;
-              }
-              self->reconnect_slot.Clear(gen);
-              if (!st) {
-                done(std::unexpected(st.error()));
-                return;
-              }
-              done(server.empty()
-                       ? std::string{"reconnected all enabled MCP servers"}
-                       : ((enable ? "enabled MCP server '"
-                                  : "reconnected MCP server '") +
-                          server + "'"));
-            },
-            enable);
-        if (!weak.Alive() || !reconnect_slot.IsCurrent(gen)) {
-          op.Cancel();
-          return {};
-        }
-        if (!op.cancel) {
-          return {};
-        }
-        reconnect_slot.AttachOp(gen, std::move(op));
-        return [weak, gen]() {
-          if (Impl* self = weak.Get();
-              self && self->reconnect_slot.IsCurrent(gen)) {
-            self->reconnect_slot.Cancel();
-          }
-        };
-      }
-    }
-    return {};
-  }
-
-  std::move_only_function<void()> HandleReconcile(
-      const ReconcileMcpServers& cmd,
-      std::move_only_function<void(Result<pike::tools::McpReconcileResult>)>
-          done) {
-    if (IsMcpDisabled() || pipeline == nullptr || stopped) {
-      done(Fail(ErrorCode::kInvalidArgument, "MCP is disabled"));
-      return {};
-    }
-    // Keep explicit_servers overlay in sync for future `/reload` calls.
-    for (const pike::tools::McpReconcileOp& op : cmd.operations) {
-      if (op.kind == pike::tools::McpReconcileOpKind::kRemove) {
-        std::erase_if(explicit_servers, [&](const auto& d) {
-          return d.Name() == op.server_name;
-        });
-      } else if (op.kind == pike::tools::McpReconcileOpKind::kUpsert) {
-        pike::tools::McpServerDefinition def = op.server;
-        if (def.Name().empty() && !op.server_name.empty()) {
-          if (def.transport == pike::tools::McpTransport::kStdio) {
-            def.stdio.name = op.server_name;
-          } else {
-            def.http.name = op.server_name;
-          }
-        }
-        def.scope = pike::tools::McpConfigScope::kExplicit;
-        def.source_path.clear();
-        def.override_path.clear();
-        auto it =
-            std::find_if(explicit_servers.begin(), explicit_servers.end(),
-                         [&](const auto& d) { return d.Name() == def.Name(); });
-        if (it != explicit_servers.end()) {
-          *it = std::move(def);
-        } else {
-          explicit_servers.push_back(std::move(def));
-        }
-      }
-    }
-    // Lazily initialize McpHost if the session started with 0 servers.
-    const auto weak = lifetime.Weak();
-    if (!host_active && !startup_slot.Active()) {
-      EnsureLiveHost(/*fail_fast=*/false);
-    }
-    const std::uint64_t gen = reconcile_slot.Begin();
-    pike::AsyncOp op = mcp_host.StartReconcile(
-        cmd.operations,
-        [weak, gen, done = std::move(done)](
-            Result<pike::tools::McpReconcileResult> res) mutable {
-          auto cb = std::move(done);
-          Impl* self = weak.Get();
-          if (!self || !self->reconcile_slot.IsCurrent(gen) || self->stopped) {
-            if (cb) cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
-            return;
-          }
-          self->reconcile_slot.Clear(gen);
-          if (cb) cb(std::move(res));
-        });
-    if (!weak.Alive() || !reconcile_slot.IsCurrent(gen)) {
-      op.Cancel();
-      return {};
-    }
-    if (!op.cancel) {
-      return {};
-    }
-    reconcile_slot.AttachOp(gen, std::move(op));
-    return [weak, gen]() {
-      if (Impl* self = weak.Get();
-          self && self->reconcile_slot.IsCurrent(gen)) {
-        self->reconcile_slot.Cancel();
-      }
-    };
-  }
-};
-
-SessionMcpAttachment::SessionMcpAttachment(
-    pike::EventLoop& loop, SessionMcpOptions options,
-    std::vector<pike::tools::McpServerDefinition> explicit_servers)
-    : impl_(std::make_unique<Impl>(loop, std::move(options),
-                                   std::move(explicit_servers))) {}
-
-SessionMcpAttachment::~SessionMcpAttachment() = default;
-
-McpRuntimePort& SessionMcpAttachment::Port() noexcept { return impl_->port; }
-
-void SessionMcpAttachment::BindSession(SessionCoordinator& coordinator,
-                                       pike::tools::ToolPipeline& pipeline,
-                                       std::string default_workspace_root) {
-  const auto& snap = coordinator.Snapshot();
-  impl_->coordinator = &coordinator;
-  if (coordinator.impl_->config.allow_interactions) {
-    const auto coord_weak = coordinator.impl_->lifetime.Weak();
-    impl_->on_elicitation =
-        [coord_weak](
-            pike::tools::McpElicitationRequest req,
-            pike::tools::McpElicitationCallback on_complete) -> pike::AsyncOp {
-      SessionCoordinator::Impl* cur = coord_weak.Get();
-      if (cur == nullptr) {
-        if (on_complete) {
-          on_complete(
-              pike::Fail(pike::ErrorCode::kCancelled, "session destroyed"));
-        }
-        return {};
-      }
-      return cur->StartMcpElicitation(std::move(req), std::move(on_complete));
-    };
-  } else {
-    impl_->on_elicitation = {};
-  }
-  impl_->pipeline = &pipeline;
-  if (!snap.cwd.empty()) {
-    impl_->workspace_root = snap.cwd;
-  } else {
-    impl_->workspace_root = std::move(default_workspace_root);
-  }
-  impl_->config_dir = !snap.resources.config_dir.empty()
-                          ? snap.resources.config_dir
-                          : impl_->options.default_config_dir;
-  const auto weak = impl_->lifetime.Weak();
-  impl_->lifecycle_sub = coordinator.Subscribe([weak](
-                                                   const ReadModelEvent& ev) {
-    Impl* self = weak.Get();
-    const auto* patch =
-        (self && !self->stopped) ? std::get_if<ReadModelPatch>(&ev) : nullptr;
-    if (!patch) {
-      return;
-    }
-    if (std::holds_alternative<SessionClosed>(patch->payload)) {
-      self->ShutdownHost();
-    } else if (const auto* rep = std::get_if<SessionReplaced>(&patch->payload);
-               rep && !rep->cwd.empty()) {
-      self->workspace_root = rep->cwd;
-    }
-  });
-}
-
-Status SessionMcpAttachment::Start(bool project_trusted, bool fail_fast) {
-  return impl_->Start(project_trusted, fail_fast);
-}
-
-pike::AsyncOp SessionMcpAttachment::WatchStartup(
-    std::move_only_function<void(Status)> on_complete) {
-  return impl_->WatchStartup(std::move(on_complete));
 }
 
 }  // namespace pike::session

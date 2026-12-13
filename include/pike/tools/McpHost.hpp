@@ -223,7 +223,7 @@ class McpHost {
   using StartCallback = std::move_only_function<void(Result<McpHost>)>;
 
   // Creates an attached live McpHost bound to `loop` and `pipeline` so callers
-  // (such as SessionMcpAttachment) can observe live `connecting` snapshots
+  // (such as SessionCoordinator) can observe live `connecting` snapshots
   // while StartInitialServers() runs asynchronously and later apply incremental
   // server reconciliations.
   [[nodiscard]] static McpHost Create(pike::EventLoop& loop,
