@@ -132,6 +132,13 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     REQUIRE(sc.has_value());
     CHECK_FALSE(sc->description.empty());
     CheckLacks(sc->description, "Codemode:");
+    CheckContainsAll(
+        sc->description,
+        {"\"max_output_tokens\": 10000", "// @options:", "frozen globalThis",
+         "read_many", "edit_many", "structured: true", "batch", "parallel",
+         "store", "load", "ENV", "ALL_TOOLS", "searchTools", "describeTool",
+         "describeNamespace"});
+    CheckLacks(sc->description, "4000");
     // Mode = "on": callable direct tools carry concise Codemode: call hints.
     const auto rd_on = FindToolSchema(h.pipeline, "read");
     REQUIRE(rd_on.has_value());
@@ -222,11 +229,11 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     }
     const auto sc_only = FindToolSchema(only_h.pipeline, "codemode");
     REQUIRE(sc_only.has_value());
-    CheckContainsAll(
-        sc_only->description,
-        {"read(", "bash(", "direct_dyn_only(", "structured: true", "lines",
-         "entries", "next_offset", "truncated", "N\xE2\x86\x92"});
-    CheckContainsNone(sc_only->description, {"model_only_ctrl("});
+    CheckContainsAll(sc_only->description,
+                     {"\"max_output_tokens\": 10000", "read(", "bash(",
+                      "direct_dyn_only(", "structured: true", "lines",
+                      "entries", "next_offset", "truncated", "N\xE2\x86\x92"});
+    CheckContainsNone(sc_only->description, {"model_only_ctrl(", "4000"});
     only_h.Write("mode_only.txt", "hello-only");
     const auto only_run = only_h.CodeJson(R"JS(
       const txt = await tools.read({ path: "mode_only.txt", structured: true });

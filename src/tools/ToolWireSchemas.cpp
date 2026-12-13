@@ -65,10 +65,11 @@ struct JsonStruct<pike::tools::detail::EditArgs> {
                .required = true}),
         Field("edits", &T::edits,
               {.description =
-                   "One or more targeted replacements, each matched against "
-                   "the original file. Every old_text must be unique and must "
-                   "not overlap another edit; merge nearby changes into one "
-                   "edit.",
+                   "One or more targeted replacements. Each edit is matched "
+                   "against the original file, not incrementally. Do not "
+                   "include overlapping or nested edits; if two changes touch "
+                   "the same block or nearby lines, merge them into one edit "
+                   "instead.",
                .required = true,
                .min_items = 1}),
     };
@@ -515,7 +516,81 @@ bool LooksLikeMalformedJsonObject(std::string_view raw) noexcept {
   return false;
 }
 
+constexpr std::array<std::string_view, 1> kReadGuidelines = {
+    "Use read to examine files instead of cat or sed.",
+};
+constexpr std::array<std::string_view, 1> kBashGuidelines = {
+    "You can inspect PIKE_* environment variables for current model and "
+    "session details.",
+};
+constexpr std::array<std::string_view, 2> kEditGuidelines = {
+    "Use edit for targeted changes. Batch changes to one file in a single "
+    "call.",
+    "Each edits[].old_text must exactly and uniquely match the original file. "
+    "Keep matches short and non-overlapping; merge nearby changes without "
+    "including large unchanged regions.",
+};
+constexpr std::array<std::string_view, 1> kWriteGuidelines = {
+    "Use write only for new files or complete rewrites.",
+};
+constexpr std::array<std::string_view, 1> kCodemodeGuidelines = {
+    "Use codemode to batch independent tool calls (Promise.allSettled), chain "
+    "them, or filter large output, instead of many separate calls.",
+};
+
 }  // namespace
+
+std::string_view CodemodeBaseDescription() noexcept {
+  static const std::string kDescription = [] {
+    const std::string max_tokens =
+        std::to_string(CodemodeConfig::kDefaultMaxOutputTokens);
+    return "Run JavaScript in a stateless, process-isolated QuickJS sandbox "
+           "(async function body with top-level await/return, no code fence; "
+           "no direct filesystem, network, timer, or module-import access; "
+           "frozen globalThis, use const/let). Emit via return, text(v), or "
+           "console.*, and stop early with exit(). Optional line 1: "
+           "`// @options: {\"max_output_tokens\": " +
+           max_tokens +
+           ", \"timeout_ms\": 60000}`.\n"
+           "Call direct and deferred MCP tools via `await "
+           "tools.<jsName>(args)` "
+           "or `tools[\"<raw>\"]`; calls resolve to JSON values or text and "
+           "reject on failure. Filter and aggregate in JS and return only "
+           "compact results:\n"
+           "- `find` and `grep` with `structured: true` respect `.gitignore` "
+           "and return workspace paths.\n"
+           "- Use `read_many` (`{paths}`) for multi-file reads or `read` with "
+           "`structured: true` for raw `lines` and exact `total_lines` (never "
+           "count lines on default `read` strings, which prepend a `File:` "
+           "header and `N\xE2\x86\x92` prefixes).\n"
+           "- Chain discover+read or `edit_many`+verify in one script; use "
+           "`store(k, v)`/`load(k)` (branch-scoped JSON, 256 KiB/key, 1 MiB "
+           "total, `undefined` deletes) across turns.\n"
+           "```ts\n"
+           "type ToolInfo = { readonly name: string; readonly js_name: string; "
+           "readonly namespace: string; readonly description: string; readonly "
+           "exposure: \"direct\" | \"deferred\"; readonly read_only: boolean; "
+           "};\n"
+           "declare const ENV: { readonly cwd: string; readonly is_git_repo: "
+           "boolean; readonly top_entries: readonly string[]; };\n"
+           "declare const ALL_TOOLS: readonly ToolInfo[];\n"
+           "declare function searchTools(q: string, opts?: { limit?: number; "
+           "namespace?: string; }): Promise<Array<ToolInfo & { score: number; "
+           "}>>;\n"
+           "declare function describeTool(name: string): Promise<string>;\n"
+           "declare function describeNamespace(name: string): "
+           "Promise<string>;\n"
+           "declare function batch<T, R>(items: readonly T[], fn: (item: T, i: "
+           "number) => Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
+           "declare function parallel<T>(tasks: ReadonlyArray<(() => "
+           "Promise<T> | T) | Promise<T> | T>, concurrency?: number): "
+           "Promise<T[]>;\n"
+           "declare function store(key: string, value: unknown): void;\n"
+           "declare function load(key: string): unknown;\n"
+           "```";
+  }();
+  return kDescription;
+}
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
   static const std::array<ToolSpec, 10> kSpecs{{
@@ -526,6 +601,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .exposure = ToolExposure::kDirect,
           .default_active = true,
           .prompt_snippet = "Read file or directory contents",
+          .prompt_guidelines = kReadGuidelines,
           .description =
               "Read the contents of a file or directory. Supports text files, "
               "directories, and images (jpg, png, gif, webp). Images are sent "
@@ -535,7 +611,8 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "file—omit it in edit. Use offset (1-based; negative counts "
               "backwards from EOF for files) and limit (default 2000) to read "
               "slices; output is bounded by line, character, and "
-              "estimated-token budgets. Prefer parallel read calls for "
+              "estimated-token budgets. When you need the full file, continue "
+              "with offset until complete. Prefer parallel read calls for "
               "multiple files, call read directly for known paths, and do not "
               "re-read solely to verify a successful edit or write.",
           .parameters_schema = CachedSchema<ReadArgs, ExcludeStructuredField>(),
@@ -546,11 +623,15 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .read_only = false,
           .exposure = ToolExposure::kDirect,
           .default_active = true,
-          .prompt_snippet = "Execute bash commands",
+          .prompt_snippet = "Execute bash commands (ls, grep, find, etc.)",
+          .prompt_guidelines = kBashGuidelines,
           .description =
               "Execute a bash command in the current working directory. "
-              "Returns stdout and stderr. Optionally provide a timeout in "
-              "seconds.",
+              "Returns combined stdout and stderr. Output is truncated to "
+              "2000 lines or 50KB (whichever is hit first), keeping the head "
+              "and tail; when truncated, the full output is saved to a file "
+              "whose path is included. Optionally provide a timeout in seconds "
+              "(no default timeout).",
           .parameters_schema = CachedSchema<BashArgs>(),
       },
       {
@@ -560,11 +641,16 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .exposure = ToolExposure::kDirect,
           .default_active = true,
           .prompt_snippet =
-              "Make surgical edits to files using exact old_text/new_text "
-              "matches",
+              "Make precise file edits with exact text replacement, including "
+              "multiple disjoint edits in one call",
+          .prompt_guidelines = kEditGuidelines,
           .description =
-              "Edit a file with one or more unique, non-overlapping exact-text "
-              "replacements, all matched against the original content.",
+              "Edit a single file using exact text replacement. Every "
+              "edits[].old_text must match a unique, non-overlapping region of "
+              "the original file. If two changes affect the same block or "
+              "nearby lines, merge them into one edit instead of emitting "
+              "overlapping edits. Do not include large unchanged regions just "
+              "to connect distant changes.",
           .parameters_schema = CachedSchema<EditArgs>(),
       },
       {
@@ -574,9 +660,11 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .exposure = ToolExposure::kDirect,
           .default_active = true,
           .prompt_snippet = "Create or overwrite files",
+          .prompt_guidelines = kWriteGuidelines,
           .description =
-              "Write content to a file, creating missing parent directories "
-              "and overwriting an existing file.",
+              "Write content to a file. Creates the file if it doesn't exist, "
+              "overwrites if it does. Automatically creates parent "
+              "directories.",
           .parameters_schema = CachedSchema<WriteArgs>(),
       },
       {
@@ -585,7 +673,8 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .read_only = true,
           .exposure = ToolExposure::kDirect,
           .default_active = true,
-          .prompt_snippet = "Search file contents for patterns",
+          .prompt_snippet =
+              "Search file contents for patterns (respects .gitignore)",
           .description =
               "Search file contents for a pattern. Returns matching lines with "
               "file paths and line numbers. Respects .gitignore. Output is "
@@ -600,7 +689,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .read_only = true,
           .exposure = ToolExposure::kDirect,
           .default_active = true,
-          .prompt_snippet = "Find files by glob pattern",
+          .prompt_snippet = "Find files by glob pattern (respects .gitignore)",
           .description =
               "Search for files by glob pattern. Returns matching file paths "
               "relative to the search directory. Respects .gitignore. Output "
@@ -635,7 +724,8 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "`inputSchema` inline.\n\nSome tools, such as MCP server tools, "
               "are deferred rather than declared upfront. Use `tool_search` to "
               "discover them, then invoke any returned tool via "
-              "`tool_call({ name, arguments })`.",
+              "`tool_call({ name, arguments })`. For MCP tool discovery, "
+              "always use tool_search.",
           .parameters_schema = CachedSchema<ToolSearchArgs>(),
       },
       {
@@ -664,15 +754,8 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .prompt_snippet =
               "Run JavaScript in a sandboxed process for multi-step "
               "computation and tool orchestration",
-          .description =
-              "Execute JavaScript inside a stateless, process-isolated "
-              "QuickJS sandbox with top-level await and return. Emit results "
-              "via text(value), console.{log,info,warn,error,debug}, or "
-              "top-level return, and terminate early with exit(). No direct "
-              "filesystem, network, timer, or module-import access is "
-              "available inside the sandbox. Each call runs in a fresh worker "
-              "with a frozen globalThis; use local variables (const/let) "
-              "rather than assigning properties on globalThis.",
+          .prompt_guidelines = kCodemodeGuidelines,
+          .description = CodemodeBaseDescription(),
           .parameters_schema = CachedSchema<CodemodeArgs>(),
       },
   }};

@@ -75,11 +75,16 @@ struct BuildSystemPromptOptions {
   // Static host-supplied instructions frozen in Session Genesis under
   // `<host_instructions>`.
   std::string host_instructions{};
-  // Tool names declared to the model. Defaults to read/bash/edit/write when
-  // empty.
+  // Tool names selected for the session (including tools hidden from top-level
+  // declarations, e.g. under codemode `only`).
   std::vector<std::string> selected_tools{};
+  // Selected tools omitted from top-level declarations (reachable only through
+  // another tool such as codemode). Excluded from `<tools>` and `<rules>`.
+  std::vector<std::string> hidden_tools{};
   // Optional one-line descriptions keyed by tool name.
   std::map<std::string, std::string> tool_snippets{};
+  // Guideline bullets contributed by each tool, keyed by tool name.
+  std::map<std::string, std::vector<std::string>> tool_guidelines{};
   // Optional additional guidelines.
   std::vector<std::string> prompt_guidelines{};
   // True when MCP server tools are registered.

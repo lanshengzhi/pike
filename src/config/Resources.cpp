@@ -784,12 +784,147 @@ ResolvedPromptInput ResolvePromptInput(std::string_view input,
   return {.text = std::string{input}};
 }
 
+namespace res_detail {
+
+bool HasToolName(std::span<const std::string* const> names,
+                 std::string_view target) noexcept {
+  return std::ranges::any_of(
+      names, [&](const std::string* t) { return *t == target; });
+}
+
+std::string BuildToolsSectionBody(
+    std::span<const std::string* const> declared_tools,
+    const std::map<std::string, std::string>& tool_snippets) {
+  std::string body;
+  for (const std::string* name : declared_tools) {
+    const auto it = tool_snippets.find(*name);
+    if (it == tool_snippets.end() || it->second.empty()) continue;
+    if (!body.empty()) body += '\n';
+    body += "- " + *name + ": " + it->second;
+  }
+  if (body.empty()) body = "(none)";
+  body += "\n\nAdditional tools may be available.";
+  return body;
+}
+
+std::string BuildRulesSectionBody(
+    std::span<const std::string* const> declared_tools,
+    const BuildSystemPromptOptions& options) {
+  std::string body;
+  std::set<std::string> seen_rules;
+  auto add_rule = [&](std::string_view rule) {
+    const std::string norm{pike::TrimAscii(rule)};
+    if (norm.empty() || !seen_rules.insert(norm).second) return;
+    if (!body.empty()) body += '\n';
+    body += "- " + norm;
+  };
+  const bool has_bash = HasToolName(declared_tools, "bash");
+  if (has_bash && !HasToolName(declared_tools, "grep") &&
+      !HasToolName(declared_tools, "find") &&
+      !HasToolName(declared_tools, "ls")) {
+    add_rule("Use bash for file operations like ls, rg, find");
+  }
+  for (const std::string* name : declared_tools) {
+    const auto it = options.tool_guidelines.find(*name);
+    if (it == options.tool_guidelines.end()) continue;
+    for (const std::string& g : it->second) add_rule(g);
+  }
+  if (declared_tools.size() > 1U) {
+    add_rule(has_bash
+                 ? "Batch independent tool calls in parallel in one turn, and "
+                   "chain related build and test commands in a single bash call"
+                 : "Batch independent tool calls in parallel in one turn");
+  }
+  if (options.has_mcp_tools) {
+    add_rule(
+        "MCP server tools are available under mcp__<server>__<tool> names");
+  }
+  for (const auto& g : options.prompt_guidelines) add_rule(g);
+  add_rule("Be concise in your responses");
+  add_rule("Show file paths clearly when working with files");
+  return body;
+}
+
+std::string BuildContextSectionBody(const std::vector<ContextFile>& files,
+                                    const std::string& cwd) {
+  if (files.empty()) return {};
+  const std::string resolved_cwd = ResolvePath(cwd);
+  std::string ctx = "Project-specific instructions and guidelines:";
+  for (const auto& f : files) {
+    const std::string prompt_path = PromptResourcePath(f.path, resolved_cwd);
+    ctx += "\n\n<project_instructions path=\"" + prompt_path + "\">\n" +
+           f.content + "\n</project_instructions>";
+  }
+  return ctx;
+}
+
+std::string BuildSkillsSectionBody(
+    std::span<const std::string* const> declared_tools,
+    const BuildSystemPromptOptions& options) {
+  if (options.skills.empty()) return {};
+  // A hidden reader is still reachable through another tool (e.g. codemode),
+  // so skills remain advertised without naming a direct reader tool.
+  const bool has_selected_reader =
+      std::ranges::contains(options.selected_tools, "read") ||
+      std::ranges::contains(options.selected_tools, "bash");
+  const std::optional<SkillFileReadTool> reader =
+      HasToolName(declared_tools, "read")
+          ? std::optional{SkillFileReadTool::kRead}
+      : HasToolName(declared_tools, "bash")
+          ? std::optional{SkillFileReadTool::kBash}
+      : has_selected_reader ? std::optional{SkillFileReadTool::kIndirect}
+                            : std::nullopt;
+  if (!reader.has_value()) return {};
+
+  const std::string resolved_cwd = ResolvePath(options.cwd);
+  std::vector<Skill> prompt_skills = options.skills;
+  for (Skill& skill : prompt_skills) {
+    skill.file_path = PromptResourcePath(skill.file_path, resolved_cwd);
+    skill.base_dir = PromptResourcePath(skill.base_dir, resolved_cwd);
+  }
+  return FormatSkillsForPrompt(prompt_skills, *reader);
+}
+
+std::string BuildModelSectionBody(const BuildSystemPromptOptions& options) {
+  const std::string_view model_name = pike::TrimAscii(options.model_name);
+  const std::string_view model_id = pike::TrimAscii(options.model_id);
+  const std::string_view model_provider =
+      pike::TrimAscii(options.model_provider);
+  if (model_name.empty() && model_id.empty()) return {};
+  const std::string_view display_name =
+      !model_name.empty() ? model_name : model_id;
+  std::string details;
+  if (!model_id.empty() && model_id != display_name) {
+    details += "id: ";
+    details += model_id;
+  }
+  if (!model_provider.empty()) {
+    if (!details.empty()) details += ", ";
+    details += "provider: ";
+    details += model_provider;
+  }
+  std::string body = "You are powered by the model ";
+  body += display_name;
+  if (!details.empty()) {
+    body += " (";
+    body += details;
+    body += ")";
+  }
+  body += ".";
+  return body;
+}
+
+}  // namespace res_detail
+
 std::vector<SystemPromptSection> BuildSystemPromptSections(
     const BuildSystemPromptOptions& options) {
-  const auto& tools = options.selected_tools;
-  auto has_tool = [&](std::string_view name) {
-    return std::ranges::contains(tools, name);
-  };
+  std::vector<const std::string*> declared_tools;
+  declared_tools.reserve(options.selected_tools.size());
+  for (const std::string& name : options.selected_tools) {
+    if (!std::ranges::contains(options.hidden_tools, name)) {
+      declared_tools.push_back(&name);
+    }
+  }
 
   std::vector<SystemPromptSection> sections;
   auto push_tagged = [&](std::string name, std::string body) {
@@ -804,126 +939,24 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
     sections.push_back(
         {.name = "preamble",
          .text =
-             "You are a coding assistant running inside pike, a deterministic "
-             "C++23 coding agent harness. Help users inspect files, run "
-             "commands, and modify code."});
-
-    std::string tools_body;
-    for (const std::string& name : tools) {
-      const auto it = options.tool_snippets.find(name);
-      if (it == options.tool_snippets.end() || it->second.empty()) continue;
-      if (!tools_body.empty()) tools_body += '\n';
-      tools_body += "- " + name + ": " + it->second;
-    }
-    if (tools_body.empty()) tools_body = "(none)";
-    tools_body += "\n\nAdditional tools may be available.";
-    push_tagged("tools", std::move(tools_body));
-
-    std::string rules_body;
-    std::set<std::string> seen_rules;
-    auto add_rule = [&](std::string_view rule) {
-      const std::string norm{pike::TrimAscii(rule)};
-      if (norm.empty() || !seen_rules.insert(norm).second) return;
-      if (!rules_body.empty()) rules_body += '\n';
-      rules_body += "- " + norm;
-    };
-    if (has_tool("read")) {
-      add_rule("Use read to examine files instead of cat or sed");
-    }
-    if (has_tool("write")) {
-      add_rule("Use write only for new files or complete rewrites");
-    }
-    if (has_tool("edit")) {
-      add_rule(
-          "Use edit for targeted changes; every old_text must uniquely match "
-          "and non-overlapping edits to one file can be batched in a single "
-          "call");
-    }
-    if (has_tool("bash") && !has_tool("grep") && !has_tool("find") &&
-        !has_tool("ls")) {
-      add_rule("Use bash for file operations like ls, rg, find");
-    }
-    if (tools.size() > 1U) {
-      add_rule(
-          "Batch independent tool calls in parallel in one turn, and chain "
-          "related build and test commands in a single bash call");
-    }
-    if (options.has_mcp_tools) {
-      add_rule(
-          "MCP server tools are available under mcp__<server>__<tool> names");
-    }
-    for (const auto& g : options.prompt_guidelines) add_rule(g);
-    add_rule("Be concise in your responses");
-    add_rule("Show file paths clearly when working with files");
-    push_tagged("rules", std::move(rules_body));
+             "You are a coding assistant running inside pike, a coding agent "
+             "harness. Help users inspect files, run commands, and modify "
+             "code."});
+    push_tagged("tools", res_detail::BuildToolsSectionBody(
+                             declared_tools, options.tool_snippets));
+    push_tagged("rules",
+                res_detail::BuildRulesSectionBody(declared_tools, options));
   }
 
-  if (!options.append_system_prompt.empty()) {
-    push_tagged("addendum", options.append_system_prompt);
-  }
-  if (const std::string_view host_inst =
-          pike::TrimAscii(options.host_instructions);
-      !host_inst.empty()) {
-    push_tagged("host_instructions", std::string{host_inst});
-  }
-  if (!options.context_files.empty()) {
-    const std::string resolved_cwd = ResolvePath(options.cwd);
-    std::string ctx = "Project-specific instructions and guidelines:";
-    for (const auto& f : options.context_files) {
-      const std::string prompt_path =
-          res_detail::PromptResourcePath(f.path, resolved_cwd);
-      ctx += "\n\n<project_instructions path=\"" + prompt_path + "\">\n" +
-             f.content + "\n</project_instructions>";
-    }
-    push_tagged("project_context", std::move(ctx));
-  }
-  if (!options.skills.empty()) {
-    const auto reader = has_tool("read")   ? SkillFileReadTool::kRead
-                        : has_tool("bash") ? SkillFileReadTool::kBash
-                                           : SkillFileReadTool::kIndirect;
-    const std::string resolved_cwd = ResolvePath(options.cwd);
-    std::vector<Skill> prompt_skills = options.skills;
-    for (Skill& skill : prompt_skills) {
-      skill.file_path =
-          res_detail::PromptResourcePath(skill.file_path, resolved_cwd);
-      skill.base_dir =
-          res_detail::PromptResourcePath(skill.base_dir, resolved_cwd);
-    }
-    if (auto formatted = FormatSkillsForPrompt(prompt_skills, reader);
-        !formatted.empty()) {
-      push_tagged("skills", std::move(formatted));
-    }
-  }
-  if (!options.mcp_servers_section.empty()) {
-    push_tagged("mcp_servers", options.mcp_servers_section);
-  }
-  const std::string_view model_name = pike::TrimAscii(options.model_name);
-  const std::string_view model_id = pike::TrimAscii(options.model_id);
-  const std::string_view model_provider =
-      pike::TrimAscii(options.model_provider);
-  if (!model_name.empty() || !model_id.empty()) {
-    const std::string_view display_name =
-        !model_name.empty() ? model_name : model_id;
-    std::string details;
-    if (!model_id.empty() && model_id != display_name) {
-      details += "id: ";
-      details += model_id;
-    }
-    if (!model_provider.empty()) {
-      if (!details.empty()) details += ", ";
-      details += "provider: ";
-      details += model_provider;
-    }
-    std::string model_body = "You are powered by the model ";
-    model_body += display_name;
-    if (!details.empty()) {
-      model_body += " (";
-      model_body += details;
-      model_body += ")";
-    }
-    model_body += ".";
-    push_tagged("model", std::move(model_body));
-  }
+  push_tagged("addendum", options.append_system_prompt);
+  push_tagged("host_instructions",
+              std::string{pike::TrimAscii(options.host_instructions)});
+  push_tagged("project_context", res_detail::BuildContextSectionBody(
+                                     options.context_files, options.cwd));
+  push_tagged("skills",
+              res_detail::BuildSkillsSectionBody(declared_tools, options));
+  push_tagged("mcp_servers", options.mcp_servers_section);
+  push_tagged("model", res_detail::BuildModelSectionBody(options));
   return sections;
 }
 

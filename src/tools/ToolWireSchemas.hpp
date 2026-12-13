@@ -43,6 +43,7 @@ struct ToolSpec {
   ToolExposure exposure;
   bool default_active{false};
   std::string_view prompt_snippet;
+  std::span<const std::string_view> prompt_guidelines{};
   std::string_view description;
   std::string_view parameters_schema;
 };
@@ -128,6 +129,7 @@ DefaultActiveToolNames() noexcept;
 [[nodiscard]] std::string_view NestedFindParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedReadManyParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedEditManyParametersSchema() noexcept;
+[[nodiscard]] std::string_view CodemodeBaseDescription() noexcept;
 [[nodiscard]] std::string_view CodemodeFreeformLarkGrammar() noexcept;
 [[nodiscard]] bool IsCoreBuiltinToolName(std::string_view name) noexcept;
 [[nodiscard]] bool IsMcpToolName(std::string_view name) noexcept;

@@ -767,3 +767,47 @@ TEST_CASE(
   CHECK_FALSE(mreqs[1].cache.routing_key.empty());
   CHECK(mreqs[0].cache.routing_key != mreqs[1].cache.routing_key);
 }
+
+TEST_CASE(
+    "SessionCoordinator: codemode only mode hides direct tools from system "
+    "prompt while preserving indirect skills") {
+  EventLoop loop;
+  TempDir root;
+  const std::string ws = root.Path() + "/ws";
+  const std::string config_dir = root.Path() + "/config";
+  CreateDirectories(ws);
+  WriteFileWithParents(ws + "/.pike/skills/check-skill/SKILL.md",
+                       "---\nname: check-skill\ndescription: Verify indirect "
+                       "skill\n---\nBODY\n");
+
+  ToolPipeline pipe{
+      loop,
+      {.workspace_root = ws,
+       .codemode = {.mode = CodemodeMode::kOnly},
+       .selection = {.implicit_activate_codemode = true}},
+  };
+  auto models = ModelRuntime::CreateMock({.turns = {TextTurn("ok")}});
+  auto session =
+      OpenInMemorySession(loop, models, pipe, "cm-only-sysprompt",
+                          {.model = "mock-model",
+                           .resources = config::ResourceLoaderOptions{
+                               .cwd = ws,
+                               .config_dir = config_dir,
+                               .project_trust_override = true,
+                               .no_prompt_templates = true,
+                               .no_themes = true}});
+  REQUIRE(PromptSync(loop, *session, "hello").has_value());
+
+  const auto reqs = models.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 1U);
+  CheckContainsAll(
+      reqs[0].system,
+      {"- codemode:",
+       "Use codemode to batch independent tool calls (Promise.allSettled)",
+       "Load a skill's file when the task matches its description.",
+       "check-skill"});
+  CheckContainsNone(
+      reqs[0].system,
+      {"- read:", "- bash:", "- edit:", "- write:", "cat or sed", "PIKE_*",
+       "Use the read tool to load", "Use bash to load", "single bash call"});
+}

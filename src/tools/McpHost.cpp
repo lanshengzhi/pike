@@ -752,7 +752,10 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
       .schema =
           {.name = "read_mcp_resource",
            .description =
-               "Read a specific MCP resource by server name and resource URI.",
+               "Read a specific MCP resource by server name and resource URI. "
+               "Text outputs exceeding 20KB are truncated with the full output "
+               "saved to an artifact file; non-image binary blobs are saved to "
+               "a file whose path is returned.",
            .parameters_json = read_schema},
       .exposure = exposure,
       .read_only = true,

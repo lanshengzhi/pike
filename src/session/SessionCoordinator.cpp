@@ -27,6 +27,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -127,14 +128,32 @@ void RebuildSystemPromptForSnapshot(
     const pike::tools::ToolPipeline& pipeline,
     const pike::config::ResourceSnapshot& snapshot, bool has_mcp_tools = false,
     std::string mcp_servers_section = {}) {
-  std::vector<std::string> selected_tools;
-  std::map<std::string, std::string> tool_snippets;
+  std::vector<std::string> selected_tools = pipeline.ActiveToolNames();
+  std::unordered_set<std::string> declared_names;
   for (const pike::ai::ToolSchema& schema : pipeline.ToolSchemas()) {
-    selected_tools.push_back(schema.name);
+    declared_names.insert(schema.name);
+  }
+  std::vector<std::string> hidden_tools;
+  std::map<std::string, std::string> tool_snippets;
+  std::map<std::string, std::vector<std::string>> tool_guidelines;
+  for (const std::string& name : selected_tools) {
+    if (!declared_names.contains(name)) {
+      hidden_tools.push_back(name);
+      continue;
+    }
     if (const std::string_view snippet =
-            pike::tools::BuiltinToolPromptSnippet(schema.name);
+            pike::tools::BuiltinToolPromptSnippet(name);
         !snippet.empty()) {
-      tool_snippets.emplace(schema.name, std::string{snippet});
+      tool_snippets.emplace(name, std::string{snippet});
+    }
+    if (const auto guidelines = pike::tools::BuiltinToolPromptGuidelines(name);
+        !guidelines.empty()) {
+      std::vector<std::string> bullets;
+      bullets.reserve(guidelines.size());
+      for (const std::string_view g : guidelines) {
+        bullets.emplace_back(g);
+      }
+      tool_guidelines.emplace(name, std::move(bullets));
     }
   }
   std::string model_id = config.model;
@@ -158,7 +177,9 @@ void RebuildSystemPromptForSnapshot(
       .append_system_prompt = JoinNonEmpty(snapshot.append_system_prompt),
       .host_instructions = config.host_instructions,
       .selected_tools = std::move(selected_tools),
+      .hidden_tools = std::move(hidden_tools),
       .tool_snippets = std::move(tool_snippets),
+      .tool_guidelines = std::move(tool_guidelines),
       .has_mcp_tools = has_mcp_tools,
       .mcp_servers_section = std::move(mcp_servers_section),
       .model_name = std::move(model_name),

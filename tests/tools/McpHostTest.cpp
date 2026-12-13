@@ -153,6 +153,13 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     CheckHas(tc_out.content, "via-tool-call");
     REQUIRE(host->SetServerExposure("def", ToolExposure::kDirect).has_value());
     CHECK(FindToolSchema(h.pipeline, "mcp__def__echo").has_value());
+    REQUIRE(host->SetServerExposure("cm", ToolExposure::kDirect).has_value());
+    const auto read_res_schema =
+        FindToolSchema(h.pipeline, "read_mcp_resource");
+    REQUIRE(read_res_schema.has_value());
+    CheckContainsAll(read_res_schema->description,
+                     {"20KB", "truncated", "artifact file",
+                      "non-image binary blobs", "saved to a file"});
     REQUIRE(host->DisableServer("def").has_value());
     CHECK_FALSE(h.pipeline.HasTool("mcp__def__echo"));
   }

@@ -212,6 +212,12 @@ struct ToolSelectionOptions {
 [[nodiscard]] std::string_view BuiltinToolPromptSnippet(
     std::string_view name) noexcept;
 
+// Returns the system-prompt guideline bullets contributed by a built-in tool
+// from the canonical `ToolSpec` table, or an empty span if not built-in or
+// none are defined.
+[[nodiscard]] std::span<const std::string_view> BuiltinToolPromptGuidelines(
+    std::string_view name) noexcept;
+
 // Conservatively strips provably side-effect-free leading
 // `cd <workspace_root> &&` or `cd . &&` prefixes strictly for UI/log display.
 // Never mutates the command executed by `<shell> -c`.

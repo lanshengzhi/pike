@@ -1603,4 +1603,11 @@ std::string_view BuiltinToolPromptSnippet(std::string_view name) noexcept {
   return spec != nullptr ? spec->prompt_snippet : std::string_view{};
 }
 
+std::span<const std::string_view> BuiltinToolPromptGuidelines(
+    std::string_view name) noexcept {
+  const detail::ToolSpec* spec = detail::FindTool(name);
+  return spec != nullptr ? spec->prompt_guidelines
+                         : std::span<const std::string_view>{};
+}
+
 }  // namespace pike::tools

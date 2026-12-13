@@ -220,6 +220,63 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     const auto& eip = RequireField(*item, "properties");
     CHECK(eip.Contains("old_text"));
     CHECK_FALSE(eip.Contains("oldText"));
+    CheckHas(ep.GetString("description").value_or(""),
+             "Each edit is matched against the original file, not "
+             "incrementally.");
+
+    // Verify canonical built-in prompt snippets, guidelines, and descriptions.
+    CHECK(BuiltinToolPromptSnippet("bash") ==
+          "Execute bash commands (ls, grep, find, etc.)");
+    CHECK(BuiltinToolPromptSnippet("edit") ==
+          "Make precise file edits with exact text replacement, including "
+          "multiple disjoint edits in one call");
+    CHECK(BuiltinToolPromptSnippet("grep") ==
+          "Search file contents for patterns (respects .gitignore)");
+    CHECK(BuiltinToolPromptSnippet("find") ==
+          "Find files by glob pattern (respects .gitignore)");
+    REQUIRE(BuiltinToolPromptGuidelines("read").size() == 1U);
+    CHECK(BuiltinToolPromptGuidelines("read")[0] ==
+          "Use read to examine files instead of cat or sed.");
+    REQUIRE(BuiltinToolPromptGuidelines("write").size() == 1U);
+    CHECK(BuiltinToolPromptGuidelines("write")[0] ==
+          "Use write only for new files or complete rewrites.");
+    REQUIRE(BuiltinToolPromptGuidelines("edit").size() == 2U);
+    CHECK(BuiltinToolPromptGuidelines("edit")[0] ==
+          "Use edit for targeted changes. Batch changes to one file in a "
+          "single call.");
+    CheckHas(BuiltinToolPromptGuidelines("edit")[1], "edits[].old_text");
+    REQUIRE(BuiltinToolPromptGuidelines("bash").size() == 1U);
+    CHECK(BuiltinToolPromptGuidelines("bash")[0] ==
+          "You can inspect PIKE_* environment variables for current model and "
+          "session details.");
+    REQUIRE(BuiltinToolPromptGuidelines("codemode").size() == 1U);
+    CheckHas(BuiltinToolPromptGuidelines("codemode")[0], "Promise.allSettled");
+    CHECK(BuiltinToolPromptGuidelines("grep").empty());
+    CHECK(BuiltinToolPromptGuidelines("unknown_tool").empty());
+
+    CheckContainsAll(FindToolSchema(s.pipeline, "bash")->description,
+                     {"2000 lines", "50KB", "head and tail", "saved to a file",
+                      "no default timeout"});
+    CheckHas(FindToolSchema(s.pipeline, "read")->description,
+             "When you need the full file, continue with offset until "
+             "complete.");
+    CHECK(FindToolSchema(s.pipeline, "edit")->description ==
+          "Edit a single file using exact text replacement. Every "
+          "edits[].old_text must match a unique, non-overlapping region of the "
+          "original file. If two changes affect the same block or nearby "
+          "lines, merge them into one edit instead of emitting overlapping "
+          "edits. Do not include large unchanged regions just to connect "
+          "distant changes.");
+    CHECK(FindToolSchema(s.pipeline, "write")->description ==
+          "Write content to a file. Creates the file if it doesn't exist, "
+          "overwrites if it does. Automatically creates parent directories.");
+
+    ToolHarness ts_h{{.selection = {.cli_tools = S{"+tool_search"}}}};
+    const auto ts_schema = FindToolSchema(ts_h.pipeline, "tool_search");
+    REQUIRE(ts_schema.has_value());
+    CheckHas(ts_schema->description,
+             "For MCP tool discovery, always use tool_search.");
+
     for (std::string_view t : {"grep", "find", "ls", "tool_search"}) {
       CAPTURE(t);
       CHECK(s.pipeline.HasTool(t));

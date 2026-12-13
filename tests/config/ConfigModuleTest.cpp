@@ -757,6 +757,127 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     CHECK(with_grep == rules({"bash", "grep", "find"}));
   }
 
+  SUBCASE(
+      "System prompt preamble, tool-driven guidelines, hidden tools, and "
+      "conditional bash batching") {
+    auto find_section =
+        [](const std::vector<SystemPromptSection>& sections,
+           std::string_view name) -> std::optional<std::string> {
+      const auto it =
+          std::ranges::find(sections, name, &SystemPromptSection::name);
+      if (it == sections.end()) return std::nullopt;
+      return it->text;
+    };
+
+    const std::vector<Skill> sample_skills{{
+        .name = "review",
+        .description = "Code review checklist",
+        .file_path = sub + "/.pike/skills/review/SKILL.md",
+        .base_dir = sub + "/.pike/skills/review",
+    }};
+
+    // Preamble omits implementation-language bias; batching without bash omits
+    // bash-chaining clause; tool_guidelines flow only from declared tools.
+    const auto no_bash = BuildSystemPromptSections({
+        .selected_tools = {"read", "edit"},
+        .tool_snippets = {{"read", "Read files"}, {"edit", "Edit files"}},
+        .tool_guidelines =
+            {{"read", {"Use read to examine files instead of cat or sed."}},
+             {"edit",
+              {"Use edit for targeted changes. Batch changes to one file in a "
+               "single call."}},
+             {"bash",
+              {"You can inspect PIKE_* environment variables for current model "
+               "and session details."}}},
+        .cwd = sub,
+        .skills = sample_skills,
+    });
+    const auto preamble = find_section(no_bash, "preamble");
+    REQUIRE(preamble.has_value());
+    CHECK(*preamble ==
+          "You are a coding assistant running inside pike, a coding agent "
+          "harness. Help users inspect files, run commands, and modify code.");
+    CHECK(preamble->find("C++23") == std::string::npos);
+
+    const auto no_bash_rules = find_section(no_bash, "rules");
+    REQUIRE(no_bash_rules.has_value());
+    CheckHas(*no_bash_rules,
+             "Use read to examine files instead of cat or sed.");
+    CheckHas(*no_bash_rules,
+             "Use edit for targeted changes. Batch changes to one file in a "
+             "single call.");
+    CheckHas(*no_bash_rules,
+             "- Batch independent tool calls in parallel in one turn\n");
+    CHECK(no_bash_rules->find("bash") == std::string::npos);
+    CHECK(no_bash_rules->find("PIKE_*") == std::string::npos);
+
+    const auto no_bash_skills = find_section(no_bash, "skills");
+    REQUIRE(no_bash_skills.has_value());
+    CheckHas(*no_bash_skills, "Use the read tool to load a skill's file");
+
+    // Hidden tools are omitted from <tools> and <rules>, while hidden
+    // read/bash still preserve <skills> with the indirect reader wording.
+    const auto hidden_readers = BuildSystemPromptSections({
+        .selected_tools = {"read", "bash", "edit", "codemode"},
+        .hidden_tools = {"read", "bash", "edit"},
+        .tool_snippets = {{"read", "Read files"},
+                          {"bash", "Run commands"},
+                          {"codemode", "Run JS in sandbox"}},
+        .tool_guidelines =
+            {{"read", {"Use read to examine files instead of cat or sed."}},
+             {"bash", {"You can inspect PIKE_* environment variables."}},
+             {"codemode",
+              {"Use codemode to batch independent tool calls "
+               "(Promise.allSettled), chain them, or filter large output, "
+               "instead of many separate calls."}}},
+        .cwd = sub,
+        .skills = sample_skills,
+    });
+    const auto hidden_tools_sec = find_section(hidden_readers, "tools");
+    REQUIRE(hidden_tools_sec.has_value());
+    CheckHas(*hidden_tools_sec, "- codemode: Run JS in sandbox");
+    CHECK(hidden_tools_sec->find("- read:") == std::string::npos);
+    CHECK(hidden_tools_sec->find("- bash:") == std::string::npos);
+
+    const auto hidden_rules_sec = find_section(hidden_readers, "rules");
+    REQUIRE(hidden_rules_sec.has_value());
+    CheckHas(*hidden_rules_sec,
+             "Use codemode to batch independent tool calls "
+             "(Promise.allSettled)");
+    CHECK(hidden_rules_sec->find("cat or sed") == std::string::npos);
+    CHECK(hidden_rules_sec->find("PIKE_*") == std::string::npos);
+    CHECK(hidden_rules_sec->find("Use bash for file operations") ==
+          std::string::npos);
+    CHECK(hidden_rules_sec->find("single bash call") == std::string::npos);
+
+    const auto hidden_skills_sec = find_section(hidden_readers, "skills");
+    REQUIRE(hidden_skills_sec.has_value());
+    CheckHas(*hidden_skills_sec,
+             "Load a skill's file when the task matches its description.");
+    CHECK(hidden_skills_sec->find("Use the read tool") == std::string::npos);
+    CHECK(hidden_skills_sec->find("Use bash to load") == std::string::npos);
+
+    // When neither read nor bash is selected at all, <skills> is omitted.
+    const auto no_readers = BuildSystemPromptSections({
+        .selected_tools = {"edit", "write"},
+        .cwd = sub,
+        .skills = sample_skills,
+    });
+    CHECK_FALSE(find_section(no_readers, "skills").has_value());
+
+    // When bash is declared alongside another tool, batching rule mentions bash
+    // command chaining.
+    const auto with_bash = BuildSystemPromptSections({
+        .selected_tools = {"read", "bash"},
+        .cwd = sub,
+    });
+    const auto with_bash_rules = find_section(with_bash, "rules");
+    REQUIRE(with_bash_rules.has_value());
+    CheckHas(*with_bash_rules,
+             "Batch independent tool calls in parallel in one turn, and chain "
+             "related build and test commands in a single bash call");
+  }
+
   SUBCASE("Skills and Prompt Templates trust gating, expansion, and reload") {
     WriteFileWithParents(cdir + "/skills/u/SKILL.md",
                          "---\nname: u\ndescription: U\n---\nUB");

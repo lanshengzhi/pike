@@ -1724,43 +1724,7 @@ std::string ToolPipeline::Impl::DecorateDescriptionForCodemode(
 }
 
 std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
-  std::string out =
-      "Run JS in a stateless QuickJS sandbox (top-level await/return; frozen "
-      "globalThis, use const/let; emit via return, text(v), console.*, exit(); "
-      "optional line 1: `// @options: {\"max_output_tokens\": 4000, "
-      "\"timeout_ms\": 60000}`).\n"
-      "Call tools via `await tools.<jsName>(args)` / `tools[\"<raw>\"]` "
-      "(direct + deferred MCP):\n"
-      "- `find` (`pattern`: glob e.g. `*.hpp` at any depth or `src/**/*.cpp`) "
-      "and `grep` with `structured: true` respect `.gitignore` even when "
-      "`git_repo: false` and return workspace paths (no need to call "
-      "`describeTool` on builtins or probe git/pwd/ls).\n"
-      "- For multi-file reads or line counts, use `read_many` (`{paths}`) (1 "
-      "call for N files) or `read` with `structured: true` for raw `lines` & "
-      "exact `total_lines` (NEVER count lines on default `read` strings, "
-      "which prepend a `File:` header + `N\xE2\x86\x92` prefixes).\n"
-      "- Filter/aggregate in JS and return only compact results (never dump "
-      "raw file lists); chain discover+read or edit_many+verify in 1 script; "
-      "use `store(k, v)`/`load(k)` (branch-scoped JSON, 256 KiB/key, 1 MiB "
-      "total, `undefined` deletes) across turns.\n"
-      "```ts\n"
-      "type ToolInfo = { readonly name: string; readonly js_name: string; "
-      "readonly namespace: string; readonly description: string; readonly "
-      "exposure: \"direct\" | \"deferred\"; readonly read_only: boolean; };\n"
-      "declare const ENV: { readonly cwd: string; readonly is_git_repo: "
-      "boolean; readonly top_entries: readonly string[]; };\n"
-      "declare const ALL_TOOLS: readonly ToolInfo[];\n"
-      "declare function searchTools(q: string, opts?: { limit?: number; "
-      "namespace?: string; }): Promise<Array<ToolInfo & { score: number; }>>;\n"
-      "declare function describeTool(name: string): Promise<string>;\n"
-      "declare function describeNamespace(name: string): Promise<string>;\n"
-      "declare function batch<T, R>(items: readonly T[], fn: (item: T, i: "
-      "number) => Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
-      "declare function parallel<T>(tasks: ReadonlyArray<(() => Promise<T> | "
-      "T) | Promise<T> | T>, concurrency?: number): Promise<T[]>;\n"
-      "declare function store(key: string, value: unknown): void;\n"
-      "declare function load(key: string): unknown;\n"
-      "```";
+  std::string out{detail::CodemodeBaseDescription()};
 
   if (config.codemode.mode != CodemodeMode::kOnly) {
     return out;
