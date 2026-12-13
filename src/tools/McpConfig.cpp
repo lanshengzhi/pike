@@ -246,40 +246,15 @@ Result<McpOAuthConfig> DecodeOAuthView(pike::json::View obj,
     if (s.has_value()) dst = ExpandMcpEnvVars(*s);
     return Ok();
   };
-  bool has_cid = false, has_cname = false, has_reg = false, has_cb_url = false,
-       has_meta_url = false;
-  PIKE_TRY(read_str("client_id", oauth.client_id, &has_cid));
+  bool has_cb_url = false;
+  PIKE_TRY(read_str("client_id", oauth.client_id));
   PIKE_TRY(read_str("client_secret", oauth.client_secret));
   PIKE_TRY(read_str("authorization_endpoint", oauth.authorization_endpoint));
   PIKE_TRY(read_str("token_endpoint", oauth.token_endpoint));
   PIKE_TRY(read_str("scope", oauth.scope));
   PIKE_TRY(read_str("resource", oauth.resource));
   PIKE_TRY(read_str("callback_url", oauth.callback_url, &has_cb_url));
-  PIKE_TRY(read_str("client_name", oauth.client_name, &has_cname));
-  PIKE_TRY(
-      read_str("client_registration", oauth.client_registration, &has_reg));
-  PIKE_TRY(read_str("auth_server_metadata_url", oauth.auth_server_metadata_url,
-                    &has_meta_url));
 
-  if (has_reg && oauth.client_registration != "auto" &&
-      oauth.client_registration != "dcr") {
-    if (oauth.client_registration != "cimd") {
-      return std::unexpected(ServerConfigErr(
-          srv,
-          "oauth \"client_registration\" must be \"auto\", \"dcr\", or "
-          "\"cimd\""));
-    }
-    if (has_cid || has_cname) {
-      return std::unexpected(ServerConfigErr(
-          srv,
-          "oauth.client_registration \"cimd\" cannot be combined with "
-          "oauth.client_id or oauth.client_name"));
-    }
-    return std::unexpected(ServerConfigErr(
-        srv,
-        "oauth.client_registration \"cimd\" is not supported: there are "
-        "no Client ID Metadata Documents"));
-  }
   for (const auto& [val, key] :
        std::array<std::pair<std::string_view, std::string_view>, 3>{
            {{oauth.client_id, "client_id"},
@@ -314,21 +289,6 @@ Result<McpOAuthConfig> DecodeOAuthView(pike::json::View obj,
           srv,
           "oauth \"callback_url\" and \"callback_port\" name different "
           "ports"));
-    }
-  }
-  if (has_cname && !pike::HasNonWhitespace(oauth.client_name)) {
-    return std::unexpected(ServerConfigErr(
-        srv, "oauth \"client_name\" must be a non-empty string"));
-  }
-  if (has_meta_url) {
-    const auto parsed = ParseHttpUrl(oauth.auth_server_metadata_url);
-    if (!parsed.has_value() ||
-        !(parsed->scheme == "https" ||
-          (parsed->scheme == "http" && IsLoopbackHost(parsed->host)))) {
-      return std::unexpected(ServerConfigErr(
-          srv,
-          "oauth \"auth_server_metadata_url\" must be an https URL, or "
-          "http on localhost, 127.0.0.1, or [::1]"));
     }
   }
   PIKE_ASSIGN_OR_RETURN(const auto at,
@@ -764,9 +724,6 @@ Result<pike::json::Object> BuildServerDom(const McpServerDefinition& server) {
       set_non_empty(ow, "scope", o.scope);
       set_non_empty(ow, "resource", o.resource);
       set_non_empty(ow, "callback_url", o.callback_url);
-      set_non_empty(ow, "client_name", o.client_name);
-      set_non_empty(ow, "client_registration", o.client_registration);
-      set_non_empty(ow, "auth_server_metadata_url", o.auth_server_metadata_url);
       if (o.callback_port.has_value()) {
         ow["callback_port"] =
             pike::json::Value{static_cast<std::uint64_t>(*o.callback_port)};

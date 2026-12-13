@@ -2,9 +2,12 @@
 
 #include "McpInternal.hpp"
 #include "ToolSearchRanker.hpp"
+#include "pike/config/AgentPaths.hpp"
 #include "pike/support/ActiveTaskSlot.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
@@ -14,12 +17,17 @@
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -34,6 +42,194 @@ using pike::json::InvalidFieldPolicy;
 using pike::json::UnknownKeyPolicy;
 
 constexpr std::size_t kMaxMcpToolNameLength = 64;
+constexpr std::size_t kMaxMcpOutputBytes = std::size_t{20} * 1024U;
+
+std::string FormatByteSize(std::size_t bytes) {
+  if (bytes < 1024U) return std::to_string(bytes) + "B";
+  std::array<char, 32> buf{};
+  constexpr std::size_t kOneMib = std::size_t{1024} * std::size_t{1024};
+  if (bytes < kOneMib) {
+    (void)std::snprintf(buf.data(), buf.size(), "%.1fKB",
+                        static_cast<double>(bytes) / 1024.0);
+    return buf.data();
+  }
+  (void)std::snprintf(buf.data(), buf.size(), "%.1fMB",
+                      static_cast<double>(bytes) / (1024.0 * 1024.0));
+  return buf.data();
+}
+
+bool IsTextMimeType(std::string_view mime_type) {
+  if (mime_type.empty()) return false;
+  const std::size_t semi = mime_type.find(';');
+  const std::string lower = pike::ToLowerAscii(pike::TrimAscii(
+      semi == std::string_view::npos ? mime_type : mime_type.substr(0, semi)));
+  return lower.starts_with("text/") || lower == "application/json" ||
+         lower.ends_with("+json") || lower.ends_with("+xml");
+}
+
+std::string ExtensionOfUri(std::string_view uri) {
+  std::string_view path = uri;
+  if (const std::size_t sep = path.find_first_of("?#");
+      sep != std::string_view::npos) {
+    path = path.substr(0, sep);
+  }
+  if (const std::size_t scheme = path.find("://");
+      scheme != std::string_view::npos) {
+    const std::size_t slash = path.find('/', scheme + 3U);
+    path = slash == std::string_view::npos ? std::string_view{}
+                                           : path.substr(slash);
+  }
+  if (const std::size_t slash = path.rfind('/');
+      slash != std::string_view::npos) {
+    path = path.substr(slash + 1U);
+  }
+  const std::size_t dot = path.rfind('.');
+  if (dot == std::string_view::npos) return ".bin";
+  const std::string_view ext = path.substr(dot);
+  if (ext.size() < 2U || ext.size() > 9U) return ".bin";
+  for (std::size_t i = 1U; i < ext.size(); ++i) {
+    const char c = ext[i];
+    const bool alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                       (c >= '0' && c <= '9');
+    if (!alnum) return ".bin";
+  }
+  return std::string{ext};
+}
+
+std::string ResolveMcpArtifactsDir(std::string_view configured_dir) {
+  if (!configured_dir.empty()) return std::string{configured_dir};
+  if (auto state_dir = pike::config::ResolveStateDir();
+      state_dir.has_value() && !state_dir->empty()) {
+    return pike::config::ArtifactsDir(*state_dir) + "/mcp";
+  }
+  std::error_code ec;
+  const std::filesystem::path tmp = std::filesystem::temp_directory_path(ec);
+  if (!ec && !tmp.empty()) {
+    return (tmp / "pike-mcp-artifacts").string();
+  }
+  return "/tmp/pike-mcp-artifacts";
+}
+
+Result<std::string> SaveMcpArtifact(std::string_view configured_dir,
+                                    std::string_view bytes,
+                                    std::string_view extension) {
+  static std::atomic<std::uint64_t> seq{0};
+  const std::uint64_t id = seq.fetch_add(1U, std::memory_order_relaxed) + 1U;
+  const std::string dir = ResolveMcpArtifactsDir(configured_dir);
+  const std::string path = dir + "/mcp-" +
+                           std::to_string(static_cast<long>(::getpid())) + "-" +
+                           std::to_string(id) + std::string{extension};
+  PIKE_TRY(pike::WriteFileAtomically(path, bytes,
+                                     {.mode = 0600,
+                                      .create_parent_dirs = true,
+                                      .fsync = false,
+                                      .label = "MCP artifact"}));
+  return path;
+}
+
+std::string LimitMcpTextOutput(
+    std::string text, std::string_view artifacts_dir,
+    std::vector<pike::ai::ContentBlock>* blocks = nullptr) {
+  if (text.size() <= kMaxMcpOutputBytes) return text;
+  auto is_boundary = [&text](std::size_t idx) noexcept {
+    return idx >= text.size() ||
+           (static_cast<unsigned char>(text[idx]) & 0xC0U) != 0x80U;
+  };
+  const std::size_t half = kMaxMcpOutputBytes / 2U;
+  std::size_t head_end = half;
+  while (head_end > 0U && !is_boundary(head_end)) --head_end;
+  std::size_t tail_start = text.size() - (kMaxMcpOutputBytes - half);
+  while (tail_start < text.size() && !is_boundary(tail_start)) ++tail_start;
+
+  std::size_t removed_chars = 0U;
+  for (std::size_t i = head_end; i < tail_start; ++i) {
+    if ((static_cast<unsigned char>(text[i]) & 0xC0U) != 0x80U) {
+      ++removed_chars;
+    }
+  }
+  std::size_t total_lines = 1U;
+  for (const char c : text) {
+    if (c == '\n') ++total_lines;
+  }
+  if (!text.empty() && text.back() == '\n' && total_lines > 0U) {
+    --total_lines;
+  }
+  const std::size_t tokens = (text.size() + 3U) / 4U;
+
+  std::string where;
+  if (auto saved = SaveMcpArtifact(artifacts_dir, text, ".txt");
+      saved.has_value()) {
+    where = "\n\n[Full output: " + *saved + " (read it with offset/limit)]";
+  } else {
+    where =
+        "\n\n[Could not save the full output: " + saved.error().message + "]";
+  }
+
+  std::string limited =
+      "Warning: truncated output (original token count: " +
+      std::to_string(tokens) +
+      ")\nTotal output lines: " + std::to_string(total_lines) + "\n\n" +
+      text.substr(0, head_end) + "\xE2\x80\xA6" +
+      std::to_string(removed_chars) + " chars truncated\xE2\x80\xA6" +
+      text.substr(tail_start) + where;
+
+  if (blocks != nullptr && !blocks->empty()) {
+    std::vector<pike::ai::ContentBlock> rebuilt;
+    rebuilt.reserve(1U + blocks->size());
+    rebuilt.push_back(pike::ai::TextBlock{.text = limited});
+    for (pike::ai::ContentBlock& blk : *blocks) {
+      if (std::holds_alternative<pike::ai::ImageBlock>(blk)) {
+        rebuilt.push_back(std::move(blk));
+      }
+    }
+    *blocks = std::move(rebuilt);
+  }
+  return limited;
+}
+
+struct BlobOutcome {
+  bool is_text{false};
+  std::string model_text{};
+  std::string saved_path{};
+  std::size_t decoded_size{0};
+  std::string error{};
+};
+
+BlobOutcome MaterializeBinaryBlob(const McpResourceContent& item,
+                                  std::string_view artifacts_dir) {
+  BlobOutcome out{};
+  const std::string_view mime_label = item.mime_type.empty()
+                                          ? std::string_view{"unknown type"}
+                                          : std::string_view{item.mime_type};
+  auto decoded = pike::Base64Decode(item.blob);
+  if (!decoded.has_value()) {
+    out.error = decoded.error().message;
+    out.model_text = "[Binary resource " + item.uri + " (" +
+                     std::string{mime_label} +
+                     ", 0B) could not be saved: " + out.error + "]";
+    return out;
+  }
+  out.decoded_size = decoded->size();
+  if (IsTextMimeType(item.mime_type)) {
+    out.is_text = true;
+    out.model_text = std::move(*decoded);
+    return out;
+  }
+  const std::string kind =
+      std::string{mime_label} + ", " + FormatByteSize(out.decoded_size);
+  auto saved =
+      SaveMcpArtifact(artifacts_dir, *decoded, ExtensionOfUri(item.uri));
+  if (!saved.has_value()) {
+    out.error = saved.error().message;
+    out.model_text = "[Binary resource " + item.uri + " (" + kind +
+                     ") could not be saved: " + out.error + "]";
+    return out;
+  }
+  out.saved_path = std::move(*saved);
+  out.model_text = "[Binary resource " + item.uri + " (" + kind +
+                   ") saved to " + out.saved_path + "]";
+  return out;
+}
 
 struct ListResourcesArgsWire {
   std::optional<std::string> server{};
@@ -103,24 +299,34 @@ McpToolSource* FindResourceSource(const std::vector<McpToolSource*>& sources,
 
 Result<DynamicToolResult> TranslateMcpCallResult(
     const std::string& server_name, const std::string& tool_name,
-    McpResult<McpCallResult> result) {
+    std::string_view artifacts_dir, McpResult<McpCallResult> result) {
   if (!result.has_value()) return std::unexpected(result.error().ToError());
   DynamicToolResult out{.content_blocks = std::move(result->content_blocks)};
+  for (const McpResourceContent& blob_item : result->embedded_blobs) {
+    BlobOutcome mat = MaterializeBinaryBlob(blob_item, artifacts_dir);
+    if (!result->content_text.empty()) result->content_text.push_back('\n');
+    result->content_text += mat.model_text;
+    out.content_blocks.push_back(
+        pike::ai::TextBlock{.text = std::move(mat.model_text)});
+  }
   if (!result->structured_json.empty()) {
     out.structured_json = result->structured_json;
   } else if (!result->is_error && !result->result_without_meta_json.empty()) {
     out.structured_json = std::move(result->result_without_meta_json);
   }
   if (result->is_error) {
-    out.content =
+    out.content = LimitMcpTextOutput(
         "MCP tool '" + server_name + "__" + tool_name + "' reported an error" +
-        (result->content_text.empty() ? "" : (": " + result->content_text));
+            (result->content_text.empty() ? "" : (": " + result->content_text)),
+        artifacts_dir, &out.content_blocks);
     out.is_error = true;
     return out;
   }
-  out.content = !result->content_text.empty()
-                    ? std::move(result->content_text)
-                    : std::move(result->structured_json);
+  std::string raw_text = !result->content_text.empty()
+                             ? std::move(result->content_text)
+                             : std::move(result->structured_json);
+  out.content = LimitMcpTextOutput(std::move(raw_text), artifacts_dir,
+                                   &out.content_blocks);
   return out;
 }
 
@@ -149,7 +355,8 @@ template <typename ItemT, typename PageT, typename StartFn, typename ExtractFn,
           typename FormatItemFn>
 pike::AsyncOp StartListFanOutTool(
     pike::EventLoop& loop, const std::vector<McpToolSource*>& sources,
-    const ToolCallRequest& request, DynamicTool::CompletionCallback on_complete,
+    std::string artifacts_dir, const ToolCallRequest& request,
+    DynamicTool::CompletionCallback on_complete,
     std::string_view json_array_key, std::string_view empty_text,
     StartFn start_fn, ExtractFn extract_fn, FormatItemFn format_item) {
   auto args = DecodeToolArgs<ListResourcesArgsWire>(request.arguments);
@@ -183,8 +390,8 @@ pike::AsyncOp StartListFanOutTool(
   }
 
   auto run = [](std::vector<McpToolSource*> target_list, std::string cursor,
-                std::string array_key, std::string empty_msg, StartFn start,
-                ExtractFn extract,
+                std::string array_key, std::string empty_msg,
+                std::string art_dir, StartFn start, ExtractFn extract,
                 FormatItemFn fmt) -> pike::Task<Result<DynamicToolResult>> {
     const bool single = target_list.size() == 1;
     std::vector<pike::Task<std::pair<std::string, McpResult<PageT>>>> tasks;
@@ -226,22 +433,25 @@ pike::AsyncOp StartListFanOutTool(
     else if (!next_cursor.empty())
       text += "\n\nNext cursor: " + next_cursor;
     for (const std::string& e : errors) text += "\n[error] " + e;
-    co_return DynamicToolResult{.content = std::move(text),
-                                .structured_json = w.Finish()};
+    co_return DynamicToolResult{
+        .content = LimitMcpTextOutput(std::move(text), art_dir),
+        .structured_json = w.Finish()};
   };
 
   return detail::LaunchCancelableTask<Result<DynamicToolResult>>(
       loop,
       run(std::move(targets), std::move(args->cursor).value_or(""),
           std::string{json_array_key}, std::string{empty_text},
-          std::move(start_fn), std::move(extract_fn), std::move(format_item)),
+          std::move(artifacts_dir), std::move(start_fn), std::move(extract_fn),
+          std::move(format_item)),
       std::move(on_complete), []() -> Result<DynamicToolResult> {
         return Fail(ErrorCode::kCancelled, "Operation aborted");
       });
 }
 
 pike::AsyncOp StartReadResourceTool(
-    const std::vector<McpToolSource*>& sources, const ToolCallRequest& request,
+    const std::vector<McpToolSource*>& sources, std::string artifacts_dir,
+    const ToolCallRequest& request,
     DynamicTool::CompletionCallback on_complete) {
   auto args = DecodeToolArgs<ReadResourceArgsWire>(request.arguments);
   if (!args.has_value()) {
@@ -266,8 +476,9 @@ pike::AsyncOp StartReadResourceTool(
     return {};
   }
   return src->StartReadResource(
-      args->uri, [cb = std::move(on_complete)](
-                     McpResult<McpReadResourceResult> res) mutable {
+      args->uri,
+      [artifacts_dir = std::move(artifacts_dir), cb = std::move(on_complete)](
+          McpResult<McpReadResourceResult> res) mutable {
         if (!cb) return;
         if (!res.has_value()) {
           cb(std::unexpected(res.error().ToError()));
@@ -283,17 +494,24 @@ pike::AsyncOp StartReadResourceTool(
           w.Field("uri", item.uri);
           if (!item.mime_type.empty()) w.Field("mimeType", item.mime_type);
           if (item.is_blob) {
-            w.Field("blob", item.blob);
             if (item.mime_type.starts_with("image/")) {
+              w.Field("blob", item.blob);
               out.content_blocks.push_back(pike::ai::ImageBlock{
                   .data = item.blob, .mime_type = item.mime_type});
             } else {
+              BlobOutcome mat = MaterializeBinaryBlob(item, artifacts_dir);
+              if (mat.is_text) {
+                w.Field("text", mat.model_text);
+              } else if (!mat.saved_path.empty()) {
+                w.Field("path", mat.saved_path);
+                w.Field("size", static_cast<std::uint64_t>(mat.decoded_size));
+              } else {
+                w.Field("error", mat.error);
+              }
               if (!out.content.empty()) out.content.push_back('\n');
-              out.content +=
-                  "[binary resource " + item.uri + " (" +
-                  (item.mime_type.empty() ? "application/octet-stream"
-                                          : item.mime_type) +
-                  ", " + std::to_string(item.blob.size()) + " base64 chars)]";
+              out.content += mat.model_text;
+              out.content_blocks.push_back(
+                  pike::ai::TextBlock{.text = std::move(mat.model_text)});
             }
           } else {
             w.Field("text", item.text);
@@ -307,6 +525,8 @@ pike::AsyncOp StartReadResourceTool(
         w.EndArray();
         w.EndObject();
         out.structured_json = w.Finish();
+        out.content = LimitMcpTextOutput(std::move(out.content), artifacts_dir,
+                                         &out.content_blocks);
         cb(std::move(out));
       });
 }
@@ -346,7 +566,8 @@ std::string McpQualifiedToolName(std::string_view server, std::string_view tool,
 
 Status RegisterServerTools(
     ToolPipeline& pipeline, McpToolSource& source,
-    const McpServerDefinition& def, std::vector<std::string>& registered_out,
+    const McpServerDefinition& def, const std::string& artifacts_dir,
+    std::vector<std::string>& registered_out,
     std::function<void(const McpResult<McpCallResult>&)> on_call_result = {}) {
   if (!source.Running()) {
     return Fail(ErrorCode::kInvalidArgument,
@@ -391,11 +612,12 @@ Status RegisterServerTools(
                 : std::optional<std::string>{tool.output_schema_json},
         .start =
             [&source, tool_name = tool.name, server_name = server,
+             artifacts_dir,
              on_call_result](const ToolCallRequest& req,
                              DynamicTool::CompletionCallback on_complete) {
               return source.StartCallTool(
                   tool_name, req.arguments,
-                  [server_name, tool_name, on_call_result,
+                  [server_name, tool_name, artifacts_dir, on_call_result,
                    cb = std::move(on_complete)](
                       McpResult<McpCallResult> res) mutable {
                     if (auto notify = on_call_result) {
@@ -403,7 +625,7 @@ Status RegisterServerTools(
                     }
                     if (cb) {
                       cb(TranslateMcpCallResult(server_name, tool_name,
-                                                std::move(res)));
+                                                artifacts_dir, std::move(res)));
                     }
                   },
                   req.id);
@@ -436,7 +658,8 @@ void ExtractFilteredPage(const std::string& srv, PageT page,
 
 Result<std::vector<std::string>> RegisterMcpResourceTools(
     pike::EventLoop& loop, ToolPipeline& pipeline,
-    std::vector<McpToolSource*> resource_sources, ToolExposure exposure) {
+    std::vector<McpToolSource*> resource_sources, ToolExposure exposure,
+    std::string artifacts_dir) {
   if (resource_sources.empty() || exposure == ToolExposure::kHidden) {
     return std::vector<std::string>{};
   }
@@ -466,10 +689,10 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
       .exposure = exposure,
       .read_only = true,
       .start =
-          [&loop, shared](const ToolCallRequest& req,
-                          DynamicTool::CompletionCallback cb) {
+          [&loop, shared, artifacts_dir](const ToolCallRequest& req,
+                                         DynamicTool::CompletionCallback cb) {
             return StartListFanOutTool<McpResourceDescriptor, McpResourcesPage>(
-                loop, *shared, req, std::move(cb), "resources",
+                loop, *shared, artifacts_dir, req, std::move(cb), "resources",
                 "No MCP resources found.",
                 [](McpToolSource* s, std::string_view cur, auto done) {
                   return s->StartListResources(cur, std::move(done));
@@ -498,12 +721,12 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
       .exposure = exposure,
       .read_only = true,
       .start =
-          [&loop, shared](const ToolCallRequest& req,
-                          DynamicTool::CompletionCallback cb) {
+          [&loop, shared, artifacts_dir](const ToolCallRequest& req,
+                                         DynamicTool::CompletionCallback cb) {
             return StartListFanOutTool<McpResourceTemplateDescriptor,
                                        McpResourceTemplatesPage>(
-                loop, *shared, req, std::move(cb), "resourceTemplates",
-                "No MCP resource templates found.",
+                loop, *shared, artifacts_dir, req, std::move(cb),
+                "resourceTemplates", "No MCP resource templates found.",
                 [](McpToolSource* s, std::string_view cur, auto done) {
                   return s->StartListResourceTemplates(cur, std::move(done));
                 },
@@ -534,9 +757,10 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
       .exposure = exposure,
       .read_only = true,
       .start =
-          [shared](const ToolCallRequest& req,
-                   DynamicTool::CompletionCallback cb) {
-            return StartReadResourceTool(*shared, req, std::move(cb));
+          [shared, artifacts_dir = std::move(artifacts_dir)](
+              const ToolCallRequest& req, DynamicTool::CompletionCallback cb) {
+            return StartReadResourceTool(*shared, artifacts_dir, req,
+                                         std::move(cb));
           },
   }));
   return registered;
@@ -565,18 +789,7 @@ McpServerSnapshot MakeBaseSnapshot(const McpServerDefinition& def) {
 
 bool OAuthConfigEqual(const std::optional<McpOAuthConfig>& a,
                       const std::optional<McpOAuthConfig>& b) noexcept {
-  if (a.has_value() != b.has_value()) return false;
-  if (!a.has_value()) return true;
-  return a->client_id == b->client_id && a->client_secret == b->client_secret &&
-         a->authorization_endpoint == b->authorization_endpoint &&
-         a->token_endpoint == b->token_endpoint && a->scope == b->scope &&
-         a->resource == b->resource && a->callback_port == b->callback_port &&
-         a->callback_url == b->callback_url &&
-         a->client_name == b->client_name &&
-         a->client_registration == b->client_registration &&
-         a->auth_server_metadata_url == b->auth_server_metadata_url &&
-         a->authorize_timeout == b->authorize_timeout &&
-         a->token_timeout == b->token_timeout;
+  return a == b;
 }
 
 bool ServerTransportEqual(const McpServerDefinition& a,
@@ -673,6 +886,8 @@ struct McpHost::Impl {
   McpAuthRefreshCallback on_auth_refresh{};
   std::function<void()> on_state_changed{};
   McpElicitationHandler on_elicitation{};
+  std::optional<std::string> workspace_root{};
+  std::string artifacts_dir{};
   bool fail_fast{true};
   std::vector<std::unique_ptr<ServerEntry>> entries{};
   ToolPipeline* pipeline{nullptr};
@@ -818,14 +1033,27 @@ struct McpHost::Impl {
     return owned_http.get();
   }
 
+  std::vector<McpRoot> ResolveRoots() const {
+    const std::string effective =
+        workspace_root.has_value()
+            ? *workspace_root
+            : (pipeline != nullptr ? pipeline->WorkspaceRoot() : std::string{});
+    if (auto root = MakeMcpWorkspaceRoot(effective); root.has_value()) {
+      return {std::move(*root)};
+    }
+    return {};
+  }
+
   Result<pike::AsyncOp> StartServerClient(
       pike::EventLoop& loop, ServerEntry& entry,
       std::move_only_function<void(McpResult<void>)> on_started) {
     const auto weak = lifetime.Weak();
     ServerEntry* entry_ptr = &entry;
+    std::vector<McpRoot> roots = ResolveRoots();
     if (entry.def.transport == McpTransport::kStdio) {
-      auto started = StartMcpStdioClient(loop, entry.def.stdio,
-                                         std::move(on_started), on_elicitation);
+      auto started =
+          StartMcpStdioClient(loop, entry.def.stdio, std::move(on_started),
+                              on_elicitation, std::move(roots));
       if (Impl* self = weak.Get();
           self != nullptr && self->ContainsEntry(entry_ptr)) {
         entry_ptr->client = std::move(started.client);
@@ -853,13 +1081,18 @@ struct McpHost::Impl {
                 }
               }}
             : McpHeadersUpdatedCallback{};
+    McpOAuthSession::AuthorizationPresenter presenter =
+        on_oauth ? McpOAuthSession::AuthorizationPresenter{[server_name,
+                                                            cb = on_oauth](
+                                                               std::string_view
+                                                                   url) {
+          cb(server_name, url);
+        }}
+                 : McpOAuthSession::AuthorizationPresenter{};
     auto started = StartMcpHttpClient(
-        loop, *http, entry.def.http,
-        [server_name, cb = on_oauth](std::string_view url) {
-          if (cb) cb(server_name, url);
-        },
+        loop, *http, entry.def.http, std::move(presenter),
         std::move(on_started), on_elicitation, std::move(refresh_hook),
-        std::move(on_hdrs));
+        std::move(on_hdrs), std::move(roots));
     if (Impl* self = weak.Get();
         self != nullptr && self->ContainsEntry(entry_ptr)) {
       entry_ptr->client = std::move(started.client);
@@ -873,7 +1106,8 @@ struct McpHost::Impl {
     const auto weak = lifetime.Weak();
     ServerEntry* entry_ptr = &entry;
     const Status reg = RegisterServerTools(
-        *pipeline, *entry.client, entry.def, entry.registered_tools,
+        *pipeline, *entry.client, entry.def, artifacts_dir,
+        entry.registered_tools,
         [weak, entry_ptr](const McpResult<McpCallResult>& res) {
           Impl* self = weak.Get();
           if (self == nullptr || !self->ContainsEntry(entry_ptr)) return;
@@ -976,8 +1210,9 @@ struct McpHost::Impl {
       }
     }
     if (!resource_sources.empty() && widest != ToolExposure::kHidden) {
-      if (auto reg = RegisterMcpResourceTools(
-              *event_loop, *pipeline, std::move(resource_sources), widest);
+      if (auto reg = RegisterMcpResourceTools(*event_loop, *pipeline,
+                                              std::move(resource_sources),
+                                              widest, artifacts_dir);
           reg.has_value()) {
         resource_tools = std::move(*reg);
         if (widest == ToolExposure::kDeferred) has_deferred = true;
@@ -1490,6 +1725,8 @@ McpHost McpHost::Create(pike::EventLoop& loop, ToolPipeline& pipeline,
   impl->on_auth_refresh = std::move(options.on_auth_refresh);
   impl->on_state_changed = std::move(options.on_state_changed);
   impl->on_elicitation = std::move(options.on_elicitation);
+  impl->workspace_root = std::move(options.workspace_root);
+  impl->artifacts_dir = std::move(options.artifacts_dir);
   impl->fail_fast = options.fail_fast;
   return McpHost{std::move(impl)};
 }
@@ -1570,17 +1807,20 @@ pike::AsyncOp McpHost::StartAuthenticateHttpServer(
     pike::EventLoop& loop, pike::HttpClient& transport,
     McpHttpServerConfig config,
     std::move_only_function<void(Status)> on_complete,
-    std::function<void(std::string_view)> authorization_presenter) {
-  auto run = [](pike::EventLoop& lp, pike::HttpClient& tr,
-                McpHttpServerConfig cfg,
-                std::function<void(std::string_view)> presenter)
-      -> pike::Task<Status> {
+    std::function<void(std::string_view)> authorization_presenter,
+    McpOAuthRedirectUrlProvider redirect_url_provider) {
+  auto run =
+      [](pike::EventLoop& lp, pike::HttpClient& tr, McpHttpServerConfig cfg,
+         std::function<void(std::string_view)> presenter,
+         McpOAuthRedirectUrlProvider url_provider) -> pike::Task<Status> {
     std::unique_ptr<McpToolSource> client;
     auto res = co_await pike::AwaitAsyncOp<McpResult<void>>(
         [&lp, &tr, &client, cfg = std::move(cfg),
-         presenter = std::move(presenter)](auto cb) mutable {
+         presenter = std::move(presenter),
+         url_provider = std::move(url_provider)](auto cb) mutable {
           auto started = StartMcpHttpClient(
-              lp, tr, std::move(cfg), std::move(presenter), std::move(cb));
+              lp, tr, std::move(cfg), std::move(presenter), std::move(cb), {},
+              {}, {}, {}, std::move(url_provider));
           client = std::move(started.client);
           return std::move(started.op);
         });
@@ -1591,7 +1831,7 @@ pike::AsyncOp McpHost::StartAuthenticateHttpServer(
   return detail::LaunchCancelableTask<Status>(
       loop,
       run(loop, transport, std::move(config),
-          std::move(authorization_presenter)),
+          std::move(authorization_presenter), std::move(redirect_url_provider)),
       std::move(on_complete), []() -> Status {
         return Fail(ErrorCode::kCancelled, "Operation aborted");
       });

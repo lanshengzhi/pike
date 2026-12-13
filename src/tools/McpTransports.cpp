@@ -87,10 +87,12 @@ McpProtocolError MapHttpTransportError(const McpPeer& peer,
 class McpStdioClient final : public McpToolSource {
  public:
   explicit McpStdioClient(pike::EventLoop& loop,
-                          McpElicitationHandler on_elicitation = {})
+                          McpElicitationHandler on_elicitation = {},
+                          std::vector<McpRoot> roots = {})
       : McpToolSource(loop, McpViolationPolicy::kEnd),
         procs_(loop),
         elicitation_handler_(std::move(on_elicitation)),
+        roots_(std::move(roots)),
         stop_timer_(loop) {}
   McpStdioClient(const McpStdioClient&) = delete;
   McpStdioClient& operator=(const McpStdioClient&) = delete;
@@ -137,6 +139,7 @@ class McpStdioClient final : public McpToolSource {
     config_ = std::move(new_config);
     request_timeout_ = config_.request_timeout;
     peer_.Reset(config_.name, McpViolationPolicy::kEnd);
+    peer_.SetRoots(roots_);
     peer_.SetElicitationHandler(elicitation_handler_);
     const std::size_t scaled =
         config_.max_frame_bytes > (kHardMaxOutboundBufferBytes / 2)
@@ -547,6 +550,7 @@ class McpStdioClient final : public McpToolSource {
   ProcDriver procs_;
   McpServerConfig config_{};
   McpElicitationHandler elicitation_handler_{};
+  std::vector<McpRoot> roots_{};
   std::vector<std::string> stderr_lines_{};
   std::string stderr_buffer_{};
   pike::PipeFramer framer_{};
@@ -570,13 +574,17 @@ class McpHttpClient final : public McpToolSource {
                 McpOAuthSession::AuthorizationPresenter presenter,
                 McpElicitationHandler on_elicitation = {},
                 McpAuthRefreshCallback on_auth_refresh = {},
-                McpHeadersUpdatedCallback on_headers_updated = {})
+                McpHeadersUpdatedCallback on_headers_updated = {},
+                std::vector<McpRoot> roots = {},
+                McpOAuthSession::RedirectUrlProvider redirect_url_provider = {})
       : McpToolSource(loop, McpViolationPolicy::kTolerate),
         transport_(transport),
         presenter_(std::move(presenter)),
+        redirect_url_provider_(std::move(redirect_url_provider)),
         elicitation_handler_(std::move(on_elicitation)),
         auth_refresh_(std::move(on_auth_refresh)),
-        on_headers_updated_(std::move(on_headers_updated)) {}
+        on_headers_updated_(std::move(on_headers_updated)),
+        roots_(std::move(roots)) {}
   McpHttpClient(const McpHttpClient&) = delete;
   McpHttpClient& operator=(const McpHttpClient&) = delete;
   McpHttpClient(McpHttpClient&&) = delete;
@@ -621,6 +629,7 @@ class McpHttpClient final : public McpToolSource {
     config_ = std::move(cfg);
     request_timeout_ = config_.request_timeout;
     peer_.Reset(config_.name, McpViolationPolicy::kTolerate);
+    peer_.SetRoots(roots_);
     peer_.SetElicitationHandler(elicitation_handler_);
     session_id_.clear();
     oauth_session_.reset();
@@ -1311,7 +1320,8 @@ class McpHttpClient final : public McpToolSource {
             return McpOAuthSession::StartOpen(
                 self->loop_, self->config_.name, self->config_.url,
                 *self->config_.oauth, std::move(cb),
-                self->config_.credential_store_path, self->presenter_);
+                self->config_.credential_store_path, self->presenter_,
+                self->redirect_url_provider_);
           });
       self = owner.Get();
       if (self == nullptr) co_return std::unexpected(TransportCancelledError());
@@ -1335,9 +1345,11 @@ class McpHttpClient final : public McpToolSource {
 
   pike::HttpClient& transport_;
   McpOAuthSession::AuthorizationPresenter presenter_{};
+  McpOAuthSession::RedirectUrlProvider redirect_url_provider_{};
   McpElicitationHandler elicitation_handler_{};
   McpAuthRefreshCallback auth_refresh_{};
   McpHeadersUpdatedCallback on_headers_updated_{};
+  std::vector<McpRoot> roots_{};
   McpHttpServerConfig config_{};
   std::unique_ptr<McpOAuthSession> oauth_session_{};
   std::string session_id_{};
@@ -1355,9 +1367,9 @@ class McpHttpClient final : public McpToolSource {
 StartedMcpClient StartMcpStdioClient(
     pike::EventLoop& loop, McpServerConfig config,
     std::move_only_function<void(McpResult<void>)> on_complete,
-    McpElicitationHandler on_elicitation) {
-  auto client =
-      std::make_unique<McpStdioClient>(loop, std::move(on_elicitation));
+    McpElicitationHandler on_elicitation, std::vector<McpRoot> roots) {
+  auto client = std::make_unique<McpStdioClient>(
+      loop, std::move(on_elicitation), std::move(roots));
   pike::AsyncOp op = client->Start(std::move(config), std::move(on_complete));
   return {.client = std::move(client), .op = std::move(op)};
 }
@@ -1369,10 +1381,12 @@ StartedMcpClient StartMcpHttpClient(
     std::move_only_function<void(McpResult<void>)> on_complete,
     McpElicitationHandler on_elicitation,
     McpAuthRefreshCallback on_auth_refresh,
-    McpHeadersUpdatedCallback on_headers_updated) {
+    McpHeadersUpdatedCallback on_headers_updated, std::vector<McpRoot> roots,
+    McpOAuthSession::RedirectUrlProvider redirect_url_provider) {
   auto client = std::make_unique<McpHttpClient>(
       loop, transport, std::move(presenter), std::move(on_elicitation),
-      std::move(on_auth_refresh), std::move(on_headers_updated));
+      std::move(on_auth_refresh), std::move(on_headers_updated),
+      std::move(roots), std::move(redirect_url_provider));
   pike::AsyncOp op = client->Start(std::move(config), std::move(on_complete));
   return {.client = std::move(client), .op = std::move(op)};
 }

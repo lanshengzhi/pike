@@ -125,6 +125,13 @@ using McpElicitationHandler =
 using McpOAuthPromptCallback =
     std::function<void(std::string_view server_name, std::string_view url)>;
 
+// Optional async provider that supplies a pasted OAuth callback redirect URL
+// (e.g., from stdin in headless/SSH environments), racing against the local
+// loopback callback listener.
+using McpOAuthRedirectUrlProvider = std::function<pike::AsyncOp(
+    std::string_view expected_redirect_uri,
+    std::move_only_function<void(Result<std::string>)> on_url)>;
+
 // Host-request payload issued when a non-OAuth host-injected HTTP MCP server
 // returns HTTP 401 or 403.
 struct McpAuthRefreshRequest {
@@ -164,6 +171,15 @@ struct McpHostStartOptions {
   McpElicitationHandler on_elicitation{};
   // Optional config-discovery options (used by StartFromEnv).
   const LoadMcpConfigOptions* config_options{nullptr};
+  // Optional workspace root advertised via MCP `capabilities.roots` and served
+  // by `roots/list`. When `std::nullopt`, defaults to
+  // `pipeline.WorkspaceRoot()`; when set to empty string, `capabilities.roots`
+  // is omitted.
+  std::optional<std::string> workspace_root{};
+  // Optional directory where oversized MCP tool/resource text outputs and
+  // non-image binary resource blobs are saved. When empty, falls back to
+  // `<state_dir>/artifacts` and then the system temp directory.
+  std::string artifacts_dir{};
   // When true (default), any server startup failure aborts Start() and rolls
   // back all started servers. When false (interactive/CLI/host runtime), failed
   // or needs-auth servers are recorded in ServerSnapshots() while healthy
@@ -254,7 +270,8 @@ class McpHost {
       pike::EventLoop& loop, pike::HttpClient& transport,
       McpHttpServerConfig config,
       std::move_only_function<void(Status)> on_complete,
-      std::function<void(std::string_view)> authorization_presenter = {});
+      std::function<void(std::string_view)> authorization_presenter = {},
+      McpOAuthRedirectUrlProvider redirect_url_provider = {});
 
   // Removes any stored OAuth credential for `server_url` from the credential
   // store. Returns true if removed, false if none was stored.

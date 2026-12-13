@@ -69,9 +69,7 @@ int RunAgentsMode(const AgentsOptions& options) {
   }
 
   pike::EventLoop loop;
-  pike::agents::AgentPool pool{
-      loop,
-      {.runtime = options.runtime, .max_concurrency = options.max_concurrency}};
+  pike::agents::AgentPool pool{loop, options};
   constexpr pike::json::DecodePolicy kDecodePolicy{
       .unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
       .invalid_fields = pike::json::InvalidFieldPolicy::kFail,

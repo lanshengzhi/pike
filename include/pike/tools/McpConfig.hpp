@@ -34,9 +34,6 @@ struct McpOAuthConfig {
   std::string resource{};
   std::optional<std::uint16_t> callback_port{};
   std::string callback_url{};
-  std::string client_name{};
-  std::string client_registration{};
-  std::string auth_server_metadata_url{};
   // How long the loopback listener waits for the browser redirect.
   std::chrono::milliseconds authorize_timeout{300000};
   std::chrono::milliseconds token_timeout{30000};

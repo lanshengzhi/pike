@@ -41,8 +41,7 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
             "oauth":{"client_id":"pike","client_secret":"${PIKE_TEST_MCP_TOK}",
               "authorization_endpoint":"https://auth.example/authorize","token_endpoint":"https://auth.example/token",
               "scope":"tools.read","resource":"https://mcp.example/mcp","callback_port":8765,
-              "callback_url":"http://127.0.0.1:8765/cb","client_name":"Pike CLI","client_registration":"dcr",
-              "auth_server_metadata_url":"http://localhost:9000/.well-known/oauth-authorization-server",
+              "callback_url":"http://127.0.0.1:8765/cb",
               "authorize_timeout_ms":120000,"token_timeout_ms":15000,"extra_o":1}},
           "files":{"command":"mcp-files","args":["--root","${PIKE_TEST_MCP_TOK}"],
             "env":{"API_KEY":"Bearer ${PIKE_TEST_MCP_TOK}","FB":"${UNSET_MCP_FB:-def}"},
@@ -78,10 +77,6 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
     CHECK(o.resource == "https://mcp.example/mcp");
     CHECK(o.callback_port == std::optional<std::uint16_t>{8765});
     CHECK(o.callback_url == "http://127.0.0.1:8765/cb");
-    CHECK(o.client_name == "Pike CLI");
-    CHECK(o.client_registration == "dcr");
-    CHECK(o.auth_server_metadata_url ==
-          "http://localhost:9000/.well-known/oauth-authorization-server");
     CHECK(o.authorize_timeout == 120000ms);
     CHECK(o.token_timeout == 15000ms);
 
@@ -180,9 +175,7 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
                   .authorization_endpoint = "https://auth.example/a",
                   .token_endpoint = "https://auth.example/t",
                   .callback_port = std::uint16_t{9123},
-                  .callback_url = "http://localhost:9123/cb",
-                  .client_name = "Pike",
-                  .client_registration = "auto"}};
+                  .callback_url = "http://localhost:9123/cb"}};
     REQUIRE(AddMcpServerConfig(path, h).has_value());
 
     auto loaded = LoadMcpConfigFile(path);
@@ -217,9 +210,6 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
     CHECK(rs->http.oauth->token_endpoint == h.http.oauth->token_endpoint);
     CHECK(rs->http.oauth->callback_port == h.http.oauth->callback_port);
     CHECK(rs->http.oauth->callback_url == h.http.oauth->callback_url);
-    CHECK(rs->http.oauth->client_name == h.http.oauth->client_name);
-    CHECK(rs->http.oauth->client_registration ==
-          h.http.oauth->client_registration);
 
     REQUIRE(
         UpdateMcpServerConfig(path, "local-tools", true, ToolExposure::kDirect)
@@ -288,16 +278,11 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
             R"({"url":"http://x","oauth":{}})",
             R"({"url":"http://x","oauth":{"client_id":"c"}})",
             R"({"url":"http://x","oauth":{"client_id":"c","authorization_endpoint":"a"}})",
-            R"({"url":"https://x","oauth":{"client_registration":"cimd","client_id":"c"}})",
-            R"({"url":"https://x","oauth":{"client_registration":"cimd"}})",
             oa + R"("callback_port":0}})",
             oa + R"("callback_url":"https://example.com/cb"}})",
             oa + R"("callback_url":"http://127.0.0.1:8080/cb?q=1"}})",
             oa +
-                R"("callback_port":8081,"callback_url":"http://127.0.0.1:8080/cb"}})",
-            oa + R"("client_registration":"bogus"}})",
-            oa +
-                R"("auth_server_metadata_url":"http://remote.example/meta"}})"})
+                R"("callback_port":8081,"callback_url":"http://127.0.0.1:8080/cb"}})"})
       check_err(R"({"mcp_servers":{"x":)" + entry + "}}",
                 ErrorCode::kInvalidArgument);
     for (const char* m : {"{not valid json", "[1, 2, 3]"})

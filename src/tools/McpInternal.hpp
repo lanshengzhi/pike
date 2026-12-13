@@ -164,10 +164,16 @@ struct McpToolsPage {
   std::string next_cursor{};
 };
 
+struct McpResourceContent {
+  std::string uri{}, mime_type{}, text{}, blob{};
+  bool is_blob{false};
+};
+
 struct McpCallResult {
   bool is_error{false};
   std::string content_text{};
   std::vector<pike::ai::ContentBlock> content_blocks{};
+  std::vector<McpResourceContent> embedded_blobs{};
   std::string structured_json{};
   std::string result_without_meta_json{};
   std::string raw_result_json{};
@@ -180,11 +186,6 @@ struct McpResourceDescriptor {
 
 struct McpResourceTemplateDescriptor {
   std::string uri_template{}, name{}, title{}, description{}, mime_type{};
-};
-
-struct McpResourceContent {
-  std::string uri{}, mime_type{}, text{}, blob{};
-  bool is_blob{false};
 };
 
 struct McpResourcesPage {
@@ -213,13 +214,23 @@ struct McpIncoming {
   std::string error_message{}, error_data_json{};
 };
 
+struct McpRoot {
+  std::string uri{};
+  std::string name{};
+};
+
 [[nodiscard]] bool IsMcpUiResource(std::string_view uri,
                                    std::string_view mime_type = {}) noexcept;
 [[nodiscard]] bool IsPortableMcpServerName(std::string_view name) noexcept;
 [[nodiscard]] McpResult<void> ValidateMcpTimeouts(
     std::chrono::milliseconds initialize_timeout,
     std::chrono::milliseconds request_timeout);
-[[nodiscard]] std::string EncodeMcpInitializeParams(bool advertise_elicitation);
+[[nodiscard]] std::optional<McpRoot> MakeMcpWorkspaceRoot(
+    std::string_view workspace_root);
+[[nodiscard]] std::string EncodeMcpInitializeParams(bool advertise_roots,
+                                                    bool advertise_elicitation);
+[[nodiscard]] McpResult<std::string> EncodeMcpResultResponse(
+    McpIdKind id_kind, std::string_view id, std::string_view result_json);
 [[nodiscard]] McpResult<std::string> EncodeMcpErrorResponse(
     McpIdKind id_kind, std::string_view id, int code, std::string_view message);
 [[nodiscard]] McpResult<McpIncoming> DecodeMcpFrame(std::string_view line);
@@ -258,6 +269,10 @@ class McpPeer {
   McpPeer& operator=(McpPeer&&) = delete;
 
   void Reset(std::string server_name, McpViolationPolicy policy);
+  void SetRoots(std::vector<McpRoot> roots) noexcept {
+    roots_ = std::move(roots);
+  }
+  [[nodiscard]] bool SupportsRoots() const noexcept { return !roots_.empty(); }
   void SetElicitationHandler(McpElicitationHandler handler) noexcept {
     elicitation_handler_ = std::move(handler);
   }
@@ -327,6 +342,7 @@ class McpPeer {
   bool running_{false};
   bool ended_{false};
   std::optional<McpProtocolError> terminal_error_{};
+  std::vector<McpRoot> roots_{};
   McpElicitationHandler elicitation_handler_{};
   pike::LifetimeOwner<McpPeer> lifetime_{this};
 };
@@ -412,6 +428,7 @@ struct McpOAuthCredential {
 class McpOAuthSession {
  public:
   using AuthorizationPresenter = std::function<void(std::string_view)>;
+  using RedirectUrlProvider = McpOAuthRedirectUrlProvider;
   using OpenCallback = std::move_only_function<void(
       McpResult<std::unique_ptr<McpOAuthSession>>)>;
   using BearerCallback = std::move_only_function<void(McpResult<std::string>)>;
@@ -419,7 +436,8 @@ class McpOAuthSession {
 
   McpOAuthSession(pike::EventLoop& loop, std::string server_name,
                   std::string server_url, McpOAuthConfig config,
-                  std::string store_path, AuthorizationPresenter presenter);
+                  std::string store_path, AuthorizationPresenter presenter,
+                  RedirectUrlProvider redirect_url_provider = {});
   ~McpOAuthSession();
   McpOAuthSession(const McpOAuthSession&) = delete;
   McpOAuthSession& operator=(const McpOAuthSession&) = delete;
@@ -430,7 +448,8 @@ class McpOAuthSession {
       pike::EventLoop& loop, std::string server_name, std::string server_url,
       McpOAuthConfig config, OpenCallback on_complete,
       std::string credential_store_path = {},
-      AuthorizationPresenter presenter = {});
+      AuthorizationPresenter presenter = {},
+      RedirectUrlProvider redirect_url_provider = {});
   [[nodiscard]] pike::AsyncOp StartPrepareBearerHeader(
       BearerCallback on_complete);
   [[nodiscard]] std::string CurrentBearerHeader() const;
@@ -452,8 +471,10 @@ class McpOAuthSession {
   [[nodiscard]] McpProtocolError MapTokenError(const pike::Error& error) const;
   [[nodiscard]] Status Validate(bool needs_auth_endpoint) const;
   [[nodiscard]] pike::AsyncOp StartPostForm(
-      std::string body,
+      std::string body, std::string basic_auth_header,
       std::move_only_function<void(Result<FormResponse>)> on_complete);
+  static pike::Task<Result<FormResponse>> PostTokenWithSecretFallback(
+      pike::WeakHandle<McpOAuthSession> owner, std::string base_form);
   [[nodiscard]] Result<McpOAuthCredential> ParseTokenResponse(
       const FormResponse& resp, std::string prev_refresh) const;
   [[nodiscard]] McpResult<void> FinishTokenExchange(
@@ -471,6 +492,7 @@ class McpOAuthSession {
   McpOAuthConfig config_{};
   std::string store_path_{};
   AuthorizationPresenter presenter_{};
+  RedirectUrlProvider redirect_url_provider_{};
   pike::HttpClient http_;
   std::optional<McpOAuthCredential> credential_{};
   bool authorized_once_{false};
@@ -485,7 +507,7 @@ struct StartedMcpClient {
 [[nodiscard]] StartedMcpClient StartMcpStdioClient(
     pike::EventLoop& loop, McpServerConfig config,
     std::move_only_function<void(McpResult<void>)> on_complete,
-    McpElicitationHandler on_elicitation = {});
+    McpElicitationHandler on_elicitation = {}, std::vector<McpRoot> roots = {});
 
 using McpHeadersUpdatedCallback =
     std::function<void(std::vector<std::pair<std::string, std::string>>)>;
@@ -497,7 +519,9 @@ using McpHeadersUpdatedCallback =
     std::move_only_function<void(McpResult<void>)> on_complete,
     McpElicitationHandler on_elicitation = {},
     McpAuthRefreshCallback on_auth_refresh = {},
-    McpHeadersUpdatedCallback on_headers_updated = {});
+    McpHeadersUpdatedCallback on_headers_updated = {},
+    std::vector<McpRoot> roots = {},
+    McpOAuthSession::RedirectUrlProvider redirect_url_provider = {});
 
 [[nodiscard]] std::string McpNamespace(std::string_view server);
 [[nodiscard]] std::string McpServerSummary(std::string_view description,

@@ -1,5 +1,6 @@
 #include "McpInternal.hpp"
 
+#include "pike/config/AgentPaths.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
 
@@ -242,6 +243,29 @@ void AppendResultText(McpCallResult& result, std::string text, bool& first) {
   first = false;
 }
 
+void AppendEmbeddedResourceBlock(View blk, McpCallResult& result, bool& first) {
+  const View res = blk.Find("resource");
+  if (!res.IsObject()) return;
+  if (const auto text = res.GetString("text")) {
+    AppendResultText(result, std::string{*text}, first);
+    return;
+  }
+  const auto blob = res.GetString("blob");
+  if (!blob) return;
+  const auto mime = res.GetString("mimeType");
+  if (mime && mime->starts_with("image/")) {
+    result.content_blocks.push_back(pike::ai::ImageBlock{
+        .data = std::string{*blob}, .mime_type = std::string{*mime}});
+    return;
+  }
+  result.embedded_blobs.push_back(McpResourceContent{
+      .uri = std::string{res.GetString("uri").value_or("")},
+      .mime_type = mime ? std::string{*mime} : std::string{},
+      .blob = std::string{*blob},
+      .is_blob = true,
+  });
+}
+
 McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
   auto doc = ParseObjectDoc(result_json, "tools/call result");
   if (!doc.has_value()) {
@@ -291,16 +315,7 @@ McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
               .data = std::string{*data}, .mime_type = std::string{*mime}});
         }
       } else if (*type == "resource") {
-        if (const View res = blk.Find("resource"); res.IsObject()) {
-          if (const auto text = res.GetString("text")) {
-            AppendResultText(result, std::string{*text}, first);
-          } else if (const auto blob = res.GetString("blob"),
-                     mime = res.GetString("mimeType");
-                     blob && mime && mime->starts_with("image/")) {
-            result.content_blocks.push_back(pike::ai::ImageBlock{
-                .data = std::string{*blob}, .mime_type = std::string{*mime}});
-          }
-        }
+        AppendEmbeddedResourceBlock(blk, result, first);
       }
     }
   }
@@ -486,6 +501,36 @@ McpResult<McpElicitationRequest> ParseElicitationCreateParams(
   return req;
 }
 
+void WriteRpcId(pike::json::Writer& w, McpIdKind id_kind, std::string_view id) {
+  if (id_kind == McpIdKind::kString) {
+    w.Field("id", id);
+  } else if (id_kind == McpIdKind::kNumber) {
+    w.RawField("id", id);
+  } else {
+    w.NullField("id");
+  }
+}
+
+std::string EncodeFileUriPath(std::string_view path) {
+  static constexpr std::string_view kHex = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(path.size() + 8U);
+  for (const char raw : path) {
+    const auto c = static_cast<unsigned char>(raw);
+    const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+                      c == '_' || c == '~' || c == '/';
+    if (safe) {
+      out.push_back(raw);
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[(c >> 4U) & 0x0FU]);
+      out.push_back(kHex[c & 0x0FU]);
+    }
+  }
+  return out;
+}
+
 McpResult<std::string> EncodeMcpElicitationResult(
     McpIdKind id_kind, std::string_view id,
     const McpElicitationResponse& response) {
@@ -501,13 +546,7 @@ McpResult<std::string> EncodeMcpElicitationResult(
   pike::json::Writer w;
   w.BeginObject();
   w.Field("jsonrpc", "2.0");
-  if (id_kind == McpIdKind::kString) {
-    w.Field("id", id);
-  } else if (id_kind == McpIdKind::kNumber) {
-    w.RawField("id", id);
-  } else {
-    w.NullField("id");
-  }
+  WriteRpcId(w, id_kind, id);
   w.BeginObject("result");
   w.Field("action", McpElicitationActionName(response.action));
   if (!content_raw.empty()) {
@@ -520,14 +559,42 @@ McpResult<std::string> EncodeMcpElicitationResult(
 
 }  // namespace
 
-std::string EncodeMcpInitializeParams(bool advertise_elicitation) {
+std::optional<McpRoot> MakeMcpWorkspaceRoot(std::string_view workspace_root) {
+  if (workspace_root.empty()) {
+    return std::nullopt;
+  }
+  std::string resolved = pike::config::ResolvePath(workspace_root);
+  if (resolved.empty()) {
+    return std::nullopt;
+  }
+  while (resolved.size() > 1U && resolved.back() == '/') {
+    resolved.pop_back();
+  }
+  if (!resolved.starts_with('/')) {
+    resolved.insert(resolved.begin(), '/');
+  }
+  std::string name = "/";
+  if (resolved.size() > 1U) {
+    const std::size_t slash = resolved.rfind('/');
+    name = slash == std::string::npos ? resolved : resolved.substr(slash + 1U);
+  }
+  return McpRoot{
+      .uri = "file://" + EncodeFileUriPath(resolved),
+      .name = std::move(name),
+  };
+}
+
+std::string EncodeMcpInitializeParams(bool advertise_roots,
+                                      bool advertise_elicitation) {
   pike::json::Writer w;
   w.BeginObject();
   w.Field("protocolVersion", kMcpProtocolVersion);
   w.BeginObject("capabilities");
-  w.BeginObject("roots");
-  w.Field("listChanged", true);
-  w.EndObject();
+  if (advertise_roots) {
+    w.BeginObject("roots");
+    w.Field("listChanged", false);
+    w.EndObject();
+  }
   if (advertise_elicitation) {
     w.BeginObject("elicitation");
     w.EndObject();
@@ -588,19 +655,26 @@ pike::Error McpProtocolError::ToError() const {
   return error;
 }
 
+McpResult<std::string> EncodeMcpResultResponse(McpIdKind id_kind,
+                                               std::string_view id,
+                                               std::string_view result_json) {
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("jsonrpc", "2.0");
+  WriteRpcId(w, id_kind, id);
+  w.RawField("result",
+             result_json.empty() ? std::string_view{"{}"} : result_json);
+  w.EndObject();
+  return w.Finish();
+}
+
 McpResult<std::string> EncodeMcpErrorResponse(McpIdKind id_kind,
                                               std::string_view id, int code,
                                               std::string_view message) {
   pike::json::Writer w;
   w.BeginObject();
   w.Field("jsonrpc", "2.0");
-  if (id_kind == McpIdKind::kString) {
-    w.Field("id", id);
-  } else if (id_kind == McpIdKind::kNumber) {
-    w.RawField("id", id);
-  } else {
-    w.NullField("id");
-  }
+  WriteRpcId(w, id_kind, id);
   w.BeginObject("error");
   w.Field("code", code);
   w.Field("message", message);
@@ -818,6 +892,36 @@ pike::AsyncOp McpPeer::HandleServerRequest(
     }
     return {};
   };
+  if (frame.method == "ping") {
+    if (send_reply) {
+      send_reply(EncodeMcpResultResponse(frame.id_kind, frame.id, "{}"));
+    }
+    return {};
+  }
+  if (frame.method == "roots/list") {
+    if (roots_.empty()) {
+      return reply_error(
+          kMcpMethodNotFound,
+          "method '" + frame.method + "' is not supported by this client");
+    }
+    pike::json::Writer w;
+    w.BeginObject();
+    w.BeginArray("roots");
+    for (const McpRoot& root : roots_) {
+      w.BeginObject();
+      w.Field("uri", root.uri);
+      if (!root.name.empty()) {
+        w.Field("name", root.name);
+      }
+      w.EndObject();
+    }
+    w.EndArray();
+    w.EndObject();
+    if (send_reply) {
+      send_reply(EncodeMcpResultResponse(frame.id_kind, frame.id, w.Finish()));
+    }
+    return {};
+  }
   McpElicitationHandler handler = elicitation_handler_;
   if (frame.method != "elicitation/create" || !handler) {
     return reply_error(
@@ -861,8 +965,8 @@ pike::Task<McpResult<void>> McpPeer::InitializeHandshake(
     std::chrono::milliseconds initialize_timeout) {
   McpPeer* self = peer.Get();
   if (self == nullptr) co_return std::unexpected(AbortedPeerError());
-  const std::string init_params =
-      EncodeMcpInitializeParams(self->SupportsElicitation());
+  const std::string init_params = EncodeMcpInitializeParams(
+      self->SupportsRoots(), self->SupportsElicitation());
   auto reply = co_await pike::AwaitAsyncOp<McpResult<McpIncoming>>(
       [self, &exchange, initialize_timeout,
        &init_params](McpExchangeCallback cb) {
