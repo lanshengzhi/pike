@@ -154,4 +154,33 @@ inline bool EqualsIgnoreCase(std::string_view lhs,
   return lowest.value_or(ThinkingLevel::kOff);
 }
 
+// Optional user-configured token budgets for budget-based reasoning levels
+// (Anthropic legacy extended thinking and Gemini 2.5 `thinkingBudget`).
+struct ThinkingBudgets {
+  std::optional<std::int32_t> minimal{};
+  std::optional<std::int32_t> low{};
+  std::optional<std::int32_t> medium{};
+  std::optional<std::int32_t> high{};
+
+  bool operator==(const ThinkingBudgets&) const = default;
+};
+
+[[nodiscard]] inline ThinkingBudgets MergeThinkingBudgets(
+    const ThinkingBudgets& base, const ThinkingBudgets& override_budgets) {
+  ThinkingBudgets out = base;
+  if (override_budgets.minimal.has_value()) {
+    out.minimal = override_budgets.minimal;
+  }
+  if (override_budgets.low.has_value()) {
+    out.low = override_budgets.low;
+  }
+  if (override_budgets.medium.has_value()) {
+    out.medium = override_budgets.medium;
+  }
+  if (override_budgets.high.has_value()) {
+    out.high = override_budgets.high;
+  }
+  return out;
+}
+
 }  // namespace pike::ai

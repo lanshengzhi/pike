@@ -424,7 +424,10 @@ struct FamilyRule {
   ThinkingLevel max_reasoning;
 };
 
-constexpr std::array<FamilyRule, 19> kFamilyHeuristics = {{
+constexpr std::array<FamilyRule, 25> kFamilyHeuristics = {{
+    {"claude-opus-5", false, 200'000, 64'000, ThinkingLevel::kMax},
+    {"claude-sonnet-5", false, 200'000, 64'000, ThinkingLevel::kMax},
+    {"claude-haiku-5", false, 200'000, 64'000, ThinkingLevel::kMax},
     {"claude-opus-4", false, 200'000, 64'000, ThinkingLevel::kMax},
     {"claude-sonnet-4", false, 200'000, 64'000, ThinkingLevel::kMax},
     {"claude-haiku-4", false, 200'000, 64'000, ThinkingLevel::kMax},
@@ -439,9 +442,12 @@ constexpr std::array<FamilyRule, 19> kFamilyHeuristics = {{
     {"o4", true, 200'000, 100'000, ThinkingLevel::kHigh},
     {"gpt-4.1", false, 1'047'576, 32'768, ThinkingLevel::kOff},
     {"gpt-4o", false, 128'000, 16'384, ThinkingLevel::kOff},
-    {"gemini-2.5", false, 1'048'576, 65'536, ThinkingLevel::kMax},
+    {"gemini-4", false, 1'048'576, 65'536, ThinkingLevel::kMax},
     {"gemini-3", false, 1'048'576, 65'536, ThinkingLevel::kMax},
+    {"gemini-2.5", false, 1'048'576, 65'536, ThinkingLevel::kMax},
     {"gemini-2.0", false, 1'048'576, 8'192, ThinkingLevel::kOff},
+    {"gemma-4", false, 131'072, 32'768, ThinkingLevel::kHigh},
+    {"gemma4", false, 131'072, 32'768, ThinkingLevel::kHigh},
     {"deepseek-r1", false, 128'000, 32'768, ThinkingLevel::kHigh},
     {"qwq", false, 128'000, 32'768, ThinkingLevel::kHigh},
 }};

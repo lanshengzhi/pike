@@ -158,6 +158,8 @@ struct RuntimeConfig {
   std::string default_model{};
   // Default `--models` / `enabled_models` scope patterns.
   std::vector<std::string> enabled_models{};
+  // Optional user/project token-budget overrides for budget-based reasoning.
+  ThinkingBudgets thinking_budgets{};
   // Absolute path to `model-catalog-cache.json` (empty disables disk I/O).
   std::string cache_path{};
   std::chrono::seconds cache_ttl{kDefaultCacheTtl};

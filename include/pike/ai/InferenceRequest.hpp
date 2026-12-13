@@ -107,6 +107,52 @@ struct SamplingParameters {
   bool operator==(const SamplingParameters&) const = default;
 };
 
+// Declarative wire-compatibility overrides resolved from provider/model config
+// and threaded into protocol adapters.
+struct ProviderCompat {
+  // "" (default) | "max_tokens" | "max_completion_tokens"
+  std::string max_tokens_field{};
+  // "" (default "openai") | "openai" | "openrouter" | "deepseek" | "qwen" |
+  // "zai" | "none"
+  std::string thinking_format{};
+  std::optional<bool> supports_developer_role{};
+  std::optional<bool> supports_store{};
+  std::optional<bool> supports_usage_in_streaming{};
+  // "" (default "none") | "none" | "anthropic"
+  std::string cache_control_format{};
+  std::optional<bool> force_adaptive_thinking{};
+
+  bool operator==(const ProviderCompat&) const = default;
+};
+
+[[nodiscard]] inline ProviderCompat MergeProviderCompat(
+    const ProviderCompat& base, const ProviderCompat& override_compat) {
+  ProviderCompat out = base;
+  if (!override_compat.max_tokens_field.empty()) {
+    out.max_tokens_field = override_compat.max_tokens_field;
+  }
+  if (!override_compat.thinking_format.empty()) {
+    out.thinking_format = override_compat.thinking_format;
+  }
+  if (override_compat.supports_developer_role.has_value()) {
+    out.supports_developer_role = override_compat.supports_developer_role;
+  }
+  if (override_compat.supports_store.has_value()) {
+    out.supports_store = override_compat.supports_store;
+  }
+  if (override_compat.supports_usage_in_streaming.has_value()) {
+    out.supports_usage_in_streaming =
+        override_compat.supports_usage_in_streaming;
+  }
+  if (!override_compat.cache_control_format.empty()) {
+    out.cache_control_format = override_compat.cache_control_format;
+  }
+  if (override_compat.force_adaptive_thinking.has_value()) {
+    out.force_adaptive_thinking = override_compat.force_adaptive_thinking;
+  }
+  return out;
+}
+
 // Product-neutral descriptor of one tool the model may call. `parameters_json`
 // holds a complete JSON Schema object for function-calling arguments;
 // `openai_lark_grammar`, when present, enables grammar-constrained freeform
@@ -138,10 +184,14 @@ struct InferenceRequest {
   std::vector<ToolSchema> tools{};
   // Unified thinking level clamped against the routed model's capabilities.
   ThinkingLevel thinking{ThinkingLevel::kOff};
+  // Optional token-budget overrides for budget-based reasoning models.
+  ThinkingBudgets thinking_budgets{};
   // Stable session correlation key used for deterministic prompt-cache routing.
   std::string session_id{};
   // Monotonic prefix cache plan computed by ContextCompiler.
   CachePlan cache{};
+  // Resolved wire-compatibility overrides (provider -> model -> request).
+  ProviderCompat compat{};
 };
 
 }  // namespace pike::ai

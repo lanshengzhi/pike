@@ -52,6 +52,29 @@ bool IsOfflineEnv() noexcept {
   return l == "1" || l == "true" || l == "yes" || l == "on";
 }
 
+ProviderCompat ConvertProviderCompat(
+    const pike::config::ProviderCompatConfig& src) {
+  return ProviderCompat{
+      .max_tokens_field = src.max_tokens_field,
+      .thinking_format = src.thinking_format,
+      .supports_developer_role = src.supports_developer_role,
+      .supports_store = src.supports_store,
+      .supports_usage_in_streaming = src.supports_usage_in_streaming,
+      .cache_control_format = src.cache_control_format,
+      .force_adaptive_thinking = src.force_adaptive_thinking,
+  };
+}
+
+ThinkingBudgets ConvertThinkingBudgets(
+    const pike::config::ThinkingBudgetsConfig& src) {
+  return ThinkingBudgets{
+      .minimal = src.minimal,
+      .low = src.low,
+      .medium = src.medium,
+      .high = src.high,
+  };
+}
+
 DeclaredModelEntry ConvertDeclaredModel(
     const pike::config::DeclaredModelConfig& src) {
   DeclaredModelEntry out{.id = src.id,
@@ -83,6 +106,9 @@ DeclaredModelEntry ConvertDeclaredModel(
         .short_ttl_seconds = src.prompt_cache->short_ttl_seconds,
         .long_ttl_seconds = src.prompt_cache->long_ttl_seconds,
     };
+  }
+  if (src.compat) {
+    out.compat = ConvertProviderCompat(*src.compat);
   }
   return out;
 }
@@ -217,7 +243,9 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
             .base_url = ep.base_url,
             .api_key_env = ep.api_key_env,
             .extra_headers = ep.extra_headers,
-            .prompt_cache_scope = scope});
+            .prompt_cache_scope = scope,
+            .compat = ep.compat ? ConvertProviderCompat(*ep.compat)
+                                : ProviderCompat{}});
     std::vector<DeclaredModelEntry> decls;
     for (const auto& dm : ep.models) {
       if (!dm.id.empty()) decls.push_back(ConvertDeclaredModel(dm));
@@ -236,6 +264,10 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
   }
   if (loaded.merged.default_model && !loaded.merged.default_model->empty()) {
     cfg.default_model = *loaded.merged.default_model;
+  }
+  if (loaded.merged.thinking_budgets) {
+    cfg.thinking_budgets =
+        ConvertThinkingBudgets(*loaded.merged.thinking_budgets);
   }
   cfg.enabled_models = !options.model_scope_patterns.empty()
                            ? options.model_scope_patterns
@@ -881,6 +913,28 @@ struct ModelRuntime::Impl {
                       "Cannot route model '" + std::string{effective} + "'");
   }
 
+  ProviderCompat ResolveCompatFor(std::string_view provider,
+                                  std::string_view bare_model,
+                                  const ProviderCompat& req_compat) const {
+    ProviderCompat out{};
+    if (catalog) {
+      if (const auto route = catalog->EffectiveRoute(provider)) {
+        out = route->compat;
+      }
+    }
+    if (const auto dit = config.declared_models.find(std::string{provider});
+        dit != config.declared_models.end()) {
+      const std::string target = pike::ToLowerAscii(bare_model);
+      for (const auto& decl : dit->second) {
+        if (decl.compat && pike::ToLowerAscii(decl.id) == target) {
+          out = MergeProviderCompat(out, *decl.compat);
+          break;
+        }
+      }
+    }
+    return MergeProviderCompat(out, req_compat);
+  }
+
   pike::Result<std::unique_ptr<detail::InternalProviderAdapter>>
   BuildProtocolAdapter(
       const ResolvedRoute& resolved,
@@ -1286,6 +1340,10 @@ pike::Status PrepareStreamAdapter(
                                         resolved, req.cache.scope_override));
   owned = std::move(built);
   req.model = resolved.bare_model;
+  req.compat =
+      impl.ResolveCompatFor(resolved.provider, resolved.bare_model, req.compat);
+  req.thinking_budgets =
+      MergeThinkingBudgets(impl.config.thinking_budgets, req.thinking_budgets);
   if (resolved.model_info) {
     req.thinking =
         ClampThinkingLevel(req.thinking, resolved.model_info->reasoning_levels);

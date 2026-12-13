@@ -2539,3 +2539,538 @@ TEST_CASE(
     CHECK(changed.Catalog().HasProviderCache("gemini"));
   }
 }
+
+TEST_CASE(
+    "ModelRuntime: ProviderCompat, adaptive thinking, Gemini thinkingLevel, "
+    "and OpenAI Responses efforts") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  std::string last_body;
+  LoopbackHttpServer srv(loop, [&](std::string_view raw) -> HttpResponseScript {
+    const auto p = ParseRecordedRequest(raw);
+    last_body = p.body;
+    if (p.target == "/v1/messages") {
+      return sse::StreamBuilder{}.AnthropicMessageStop().Response();
+    }
+    if (p.target == "/v1/responses") {
+      return sse::StreamBuilder{}.ResponsesCompleted().Response();
+    }
+    if (p.target.find(":streamGenerateContent") != std::string::npos) {
+      return sse::StreamBuilder{}.GeminiStop().Response();
+    }
+    return sse::StreamBuilder{}.ChatDone().Response();
+  });
+  REQUIRE(srv.ok());
+
+  auto send = [&](ModelRuntime& rt, const InferenceRequest& r) {
+    REQUIRE(StreamSync(loop, rt, r).has_value());
+    return ParseJson(last_body);
+  };
+
+  SUBCASE("Anthropic adaptive thinking vs legacy budget_tokens and budgets") {
+    RuntimeConfig cfg = FourProtoCfg(srv.BaseUrl());
+    cfg.thinking_budgets = {
+        .minimal = 512, .low = 1500, .medium = 6000, .high = 20000};
+    cfg.declared_models["ant"] = {
+        {.id = "claude-opus-4-6",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "claude-sonnet-4.6",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "claude-opus-5",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "claude-sonnet-4-5",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "claude-sonnet-4-20250514",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "custom-adaptive",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax),
+         .compat = ProviderCompat{.force_adaptive_thinking = true}},
+        {.id = "claude-opus-4-6-legacy",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax),
+         .compat = ProviderCompat{.force_adaptive_thinking = false}},
+    };
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    // Adaptive models emit thinking.type = "adaptive" + output_config.effort.
+    for (const auto& [lvl, exp_effort] :
+         std::initializer_list<std::pair<TL, std::string_view>>{
+             {TL::kMinimal, "low"},
+             {TL::kLow, "low"},
+             {TL::kMedium, "medium"},
+             {TL::kHigh, "high"},
+             {TL::kXHigh, "max"},
+             {TL::kMax, "max"}}) {
+      CAPTURE(lvl);
+      const auto d =
+          send(rt, {.model = "ant/claude-opus-4-6",
+                    .messages = {User("go")},
+                    .sampling = {.temperature = 0.5, .max_tokens = 4096},
+                    .thinking = lvl});
+      CHECK(RequireField(d, "thinking").GetString("type") == "adaptive");
+      CHECK_FALSE(RequireField(d, "thinking").Contains("budget_tokens"));
+      CHECK(RequireField(d, "output_config").GetString("effort") == exp_effort);
+      CHECK(d.GetInt64("max_tokens") == 4096);
+      CHECK_FALSE(d.Contains("temperature"));
+    }
+
+    // Adaptive models with kOff explicitly emit thinking.type = "disabled".
+    {
+      const auto d = send(rt, {.model = "ant/claude-opus-4-6",
+                               .messages = {User("go")},
+                               .sampling = {.temperature = 0.4},
+                               .thinking = TL::kOff});
+      CHECK(RequireField(d, "thinking").GetString("type") == "disabled");
+      CHECK_FALSE(d.Contains("output_config"));
+      CHECK(d.GetDouble("temperature") == doctest::Approx(0.4));
+    }
+
+    // Dot minor version (4.6) and Claude 5+ also activate adaptive thinking.
+    for (std::string_view m : {"ant/claude-sonnet-4.6", "ant/claude-opus-5",
+                               "ant/custom-adaptive"}) {
+      CAPTURE(m);
+      const auto d = send(rt, {.model = std::string{m},
+                               .messages = {User("go")},
+                               .thinking = TL::kHigh});
+      CHECK(RequireField(d, "thinking").GetString("type") == "adaptive");
+      CHECK(RequireField(d, "output_config").GetString("effort") == "high");
+    }
+
+    // Legacy models and force_adaptive_thinking = false use budget_tokens +
+    // thinking_budgets overrides (and ignore 8-digit release dates).
+    for (std::string_view m :
+         {"ant/claude-sonnet-4-5", "ant/claude-sonnet-4-20250514",
+          "ant/claude-opus-4-6-legacy"}) {
+      CAPTURE(m);
+      const auto d = send(rt, {.model = std::string{m},
+                               .messages = {User("go")},
+                               .sampling = {.max_tokens = 2048},
+                               .thinking = TL::kMedium});
+      CHECK(RequireField(d, "thinking").GetString("type") == "enabled");
+      CHECK(RequireField(d, "thinking").GetInt64("budget_tokens") == 6000);
+      CHECK(d.GetInt64("max_tokens") == 10096);
+      CHECK_FALSE(d.Contains("output_config"));
+    }
+
+    // Legacy model with kOff omits thinking cleanly.
+    {
+      const auto d = send(rt, {.model = "ant/claude-sonnet-4-5",
+                               .messages = {User("go")},
+                               .thinking = TL::kOff});
+      CHECK_FALSE(d.Contains("thinking"));
+    }
+
+    // Per-request thinking_budgets override runtime defaults.
+    {
+      const auto d = send(rt, {.model = "ant/claude-sonnet-4-5",
+                               .messages = {User("go")},
+                               .thinking = TL::kHigh,
+                               .thinking_budgets = {.high = 12345}});
+      CHECK(RequireField(d, "thinking").GetInt64("budget_tokens") == 12345);
+    }
+  }
+
+  SUBCASE("OpenAI Responses preserves all effort levels and honors compat") {
+    RuntimeConfig cfg = FourProtoCfg(srv.BaseUrl());
+    cfg.declared_models["oai"] = {
+        {.id = "gpt-5.2-codex",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "gpt-5-nostore",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax),
+         .compat = ProviderCompat{.supports_developer_role = false,
+                                  .supports_store = false}},
+    };
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    for (const auto& [lvl, exp] :
+         std::initializer_list<std::pair<TL, std::string_view>>{
+             {TL::kMinimal, "minimal"},
+             {TL::kLow, "low"},
+             {TL::kMedium, "medium"},
+             {TL::kHigh, "high"},
+             {TL::kXHigh, "xhigh"},
+             {TL::kMax, "max"}}) {
+      CAPTURE(lvl);
+      const auto d = send(rt, {.model = "oai/gpt-5.2-codex",
+                               .messages = {User("solve")},
+                               .thinking = lvl});
+      CHECK(RequireField(d, "reasoning").GetString("effort") == exp);
+      CHECK(d.GetBool("store") == false);
+    }
+
+    // supports_store = false omits store; supports_developer_role = false uses
+    // system role for system messages / system_suffix.
+    const auto d = send(
+        rt,
+        {.model = "oai/gpt-5-nostore",
+         .system_suffix = "runtime ctx",
+         .messages = {{.role = MessageRole::kSystem, .content = "extra sys"},
+                      User("go")},
+         .thinking = TL::kXHigh});
+    CHECK_FALSE(d.Contains("store"));
+    CHECK(RequireField(d, "reasoning").GetString("effort") == "xhigh");
+    const auto& in = RequireArray(d, "input", 3U);
+    CHECK(in[0].GetString("role") == "system");
+    CHECK(in[1].GetString("role") == "system");
+    CHECK(in[2].GetString("role") == "user");
+  }
+
+  SUBCASE("Gemini 3+/4+/Gemma 4 thinkingLevel vs Gemini 2.5 thinkingBudget") {
+    RuntimeConfig cfg = FourProtoCfg(srv.BaseUrl());
+    cfg.declared_models["gem"] = {
+        {.id = "gemini-3-pro",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "gemini-3.1-pro-preview",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "gemini-4-pro",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "gemma-4-27b-it",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kHigh)},
+        {.id = "gemini-2.5-pro",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+        {.id = "gemini-2.5-flash-lite",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kMax)},
+    };
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    // Discrete thinkingLevel for Gemini 3+/4+/Gemma 4.
+    for (const auto& [lvl, exp] :
+         std::initializer_list<std::pair<TL, std::string_view>>{
+             {TL::kMinimal, "MINIMAL"},
+             {TL::kLow, "LOW"},
+             {TL::kMedium, "MEDIUM"},
+             {TL::kHigh, "HIGH"},
+             {TL::kXHigh, "XHIGH"},
+             {TL::kMax, "XHIGH"}}) {
+      CAPTURE(lvl);
+      const auto d = send(rt, {.model = "gem/gemini-3.1-pro-preview",
+                               .messages = {User("go")},
+                               .thinking = lvl});
+      const auto& tc = JsonPath(d, "generationConfig", "thinkingConfig");
+      CHECK(tc.GetBool("includeThoughts") == true);
+      CHECK(tc.GetString("thinkingLevel") == exp);
+      CHECK_FALSE(tc.Contains("thinkingBudget"));
+    }
+    for (std::string_view m :
+         {"gem/gemini-3-pro", "gem/gemini-4-pro", "gem/gemma-4-27b-it"}) {
+      CAPTURE(m);
+      const auto d = send(rt, {.model = std::string{m},
+                               .messages = {User("go")},
+                               .thinking = TL::kHigh});
+      const auto& tc = JsonPath(d, "generationConfig", "thinkingConfig");
+      CHECK(tc.GetString("thinkingLevel") == "HIGH");
+      CHECK_FALSE(tc.Contains("thinkingBudget"));
+    }
+
+    // Budget-based Gemini 2.5 models use model defaults and thinking_budgets.
+    {
+      const auto d_pro = send(rt, {.model = "gem/gemini-2.5-pro",
+                                   .messages = {User("go")},
+                                   .thinking = TL::kHigh});
+      const auto& tc = JsonPath(d_pro, "generationConfig", "thinkingConfig");
+      CHECK(tc.GetInt64("thinkingBudget") == 32768);
+      CHECK_FALSE(tc.Contains("thinkingLevel"));
+
+      const auto d_lite = send(rt, {.model = "gem/gemini-2.5-flash-lite",
+                                    .messages = {User("go")},
+                                    .thinking = TL::kMinimal});
+      CHECK(JsonPath(d_lite, "generationConfig", "thinkingConfig")
+                .GetInt64("thinkingBudget") == 512);
+
+      const auto d_override = send(rt, {.model = "gem/gemini-2.5-pro",
+                                        .messages = {User("go")},
+                                        .thinking = TL::kMedium,
+                                        .thinking_budgets = {.medium = 4096}});
+      CHECK(JsonPath(d_override, "generationConfig", "thinkingConfig")
+                .GetInt64("thinkingBudget") == 4096);
+    }
+  }
+
+  SUBCASE("OpenAI Chat Completions ProviderCompat & per-model override") {
+    RuntimeConfig cfg = FourProtoCfg(srv.BaseUrl(), /*gw_v1=*/true);
+    cfg.providers["gw"].compat = ProviderCompat{
+        .max_tokens_field = "max_completion_tokens",
+        .thinking_format = "openrouter",
+        .supports_developer_role = true,
+        .supports_store = true,
+        .supports_usage_in_streaming = false,
+        .cache_control_format = "anthropic",
+    };
+    cfg.declared_models["gw"] = {
+        {.id = "default-or", .reasoning_levels = ThinkingLevelsUpTo(TL::kHigh)},
+        {.id = "deepseek-r1",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kHigh),
+         .compat = ProviderCompat{.max_tokens_field = "max_tokens",
+                                  .thinking_format = "deepseek",
+                                  .supports_usage_in_streaming = true,
+                                  .cache_control_format = "none"}},
+        {.id = "qwen-thinking",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kHigh),
+         .compat = ProviderCompat{.thinking_format = "qwen"}},
+        {.id = "zai-glm",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kHigh),
+         .compat = ProviderCompat{.thinking_format = "zai"}},
+        {.id = "no-thinking-wire",
+         .reasoning_levels = ThinkingLevelsUpTo(TL::kHigh),
+         .compat = ProviderCompat{.thinking_format = "none"}},
+    };
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    // Provider-level compat: max_completion_tokens, openrouter reasoning,
+    // developer role, store=false, no stream_options, anthropic cache_control.
+    {
+      const auto d =
+          send(rt, {.model = "gw/default-or",
+                    .system = "System prompt",
+                    .messages = {User("hello")},
+                    .sampling = {.max_tokens = 1024},
+                    .tools = {{"read", "Read file", R"({"type":"object"})"}},
+                    .thinking = TL::kHigh,
+                    .cache = {.retention = CacheRetention::kLong,
+                              .cache_system = true,
+                              .cache_tools = true,
+                              .message_breakpoints = {0}}});
+      CHECK_FALSE(d.Contains("stream_options"));
+      CHECK(d.GetBool("store") == false);
+      CHECK(d.GetInt64("max_completion_tokens") == 1024);
+      CHECK_FALSE(d.Contains("max_tokens"));
+      CHECK(RequireField(d, "reasoning").GetString("effort") == "high");
+      CHECK_FALSE(d.Contains("reasoning_effort"));
+      const auto& msgs = RequireArray(d, "messages", 2U);
+      CHECK(msgs[0].GetString("role") == "developer");
+      CHECK(
+          JsonPath(msgs[0], "content", 0U, "cache_control").GetString("ttl") ==
+          "1h");
+      CHECK(
+          JsonPath(msgs[1], "content", 0U, "cache_control").GetString("type") ==
+          "ephemeral");
+      CHECK(JsonPath(d, "tools", 0U, "cache_control").GetString("ttl") == "1h");
+    }
+
+    // Per-model override merges onto provider compat (inherits developer role,
+    // overrides max_tokens_field, thinking_format, stream_options, cache).
+    {
+      const auto d = send(rt, {.model = "gw/deepseek-r1",
+                               .system = "Sys",
+                               .messages = {User("solve")},
+                               .sampling = {.max_tokens = 512},
+                               .thinking = TL::kMedium});
+      CHECK(RequireField(d, "stream_options").GetBool("include_usage") == true);
+      CHECK(d.GetInt64("max_tokens") == 512);
+      CHECK_FALSE(d.Contains("max_completion_tokens"));
+      CHECK(d.GetBool("enable_thinking") == true);
+      CHECK_FALSE(d.Contains("reasoning"));
+      CHECK_FALSE(d.Contains("reasoning_effort"));
+      const auto& msgs = RequireArray(d, "messages", 2U);
+      CHECK(msgs[0].GetString("role") == "developer");
+      CHECK(msgs[0].GetString("content") == "Sys");
+    }
+
+    // Qwen enable_thinking, Z.ai thinking.type="enabled", and "none" omission.
+    {
+      const auto dq = send(rt, {.model = "gw/qwen-thinking",
+                                .messages = {User("go")},
+                                .thinking = TL::kLow});
+      CHECK(dq.GetBool("enable_thinking") == true);
+
+      const auto dz = send(rt, {.model = "gw/zai-glm",
+                                .messages = {User("go")},
+                                .thinking = TL::kLow});
+      CHECK(RequireField(dz, "thinking").GetString("type") == "enabled");
+
+      const auto dn = send(rt, {.model = "gw/no-thinking-wire",
+                                .messages = {User("go")},
+                                .thinking = TL::kHigh});
+      CHECK_FALSE(dn.Contains("reasoning_effort"));
+      CHECK_FALSE(dn.Contains("reasoning"));
+      CHECK_FALSE(dn.Contains("enable_thinking"));
+      CHECK_FALSE(dn.Contains("thinking"));
+    }
+  }
+
+  SUBCASE(
+      "ModelRuntime::Open threads config.json compat and thinking_budgets") {
+    TempDir tmp;
+    const std::string cdir = tmp.Path() + "/cfg";
+    const std::string ddir = tmp.Path() + "/data";
+    const std::string sdir = tmp.Path() + "/state";
+    WriteFileWithParents(
+        cdir + "/config.json",
+        "{"
+        "\"thinking_budgets\":{\"medium\":3333},"
+        "\"providers\":{"
+        "\"gw\":{"
+        "\"protocol\":\"openai_chat_completions\","
+        "\"base_url\":\"" +
+            srv.BaseUrl() +
+            "/v1\","
+            "\"compat\":{\"max_tokens_field\":\"max_completion_tokens\","
+            "\"thinking_format\":\"openrouter\","
+            "\"supports_usage_in_streaming\":false},"
+            "\"models\":[{\"id\":\"m1\",\"reasoning_levels\":[\"high\"],"
+            "\"compat\":{\"thinking_format\":\"zai\"}}]},"
+            "\"ant\":{"
+            "\"protocol\":\"anthropic_messages\","
+            "\"base_url\":\"" +
+            srv.BaseUrl() +
+            "\","
+            "\"models\":[{\"id\":\"claude-sonnet-4-5\","
+            "\"reasoning_levels\":[\"medium\"]}]"
+            "}}"
+            "}");
+    auto opened = ModelRuntime::Open(http, {.cwd = tmp.Path(),
+                                            .config_dir = cdir,
+                                            .data_dir = ddir,
+                                            .state_dir = sdir,
+                                            .project_trusted = false,
+                                            .offline = true});
+    REQUIRE(opened.has_value());
+
+    const auto d_gw = send(*opened, {.model = "gw/m1",
+                                     .messages = {User("go")},
+                                     .sampling = {.max_tokens = 256},
+                                     .thinking = TL::kHigh});
+    CHECK(d_gw.GetInt64("max_completion_tokens") == 256);
+    CHECK_FALSE(d_gw.Contains("stream_options"));
+    CHECK(RequireField(d_gw, "thinking").GetString("type") == "enabled");
+
+    const auto d_ant = send(*opened, {.model = "ant/claude-sonnet-4-5",
+                                      .messages = {User("go")},
+                                      .thinking = TL::kMedium});
+    CHECK(RequireField(d_ant, "thinking").GetInt64("budget_tokens") == 3333);
+  }
+}
+
+TEST_CASE(
+    "ModelRuntime: OpenRouter BYOK cost, Responses/Gemini provider cost, "
+    "and response_model capture") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  std::deque<HttpResponseScript> q;
+  LoopbackHttpServer srv(loop, [&](std::string_view) -> HttpResponseScript {
+    REQUIRE_FALSE(q.empty());
+    auto r = std::move(q.front());
+    q.pop_front();
+    return r;
+  });
+  REQUIRE(srv.ok());
+
+  RuntimeConfig cfg = FourProtoCfg(srv.BaseUrl(), /*gw_v1=*/true);
+  const ModelPricing kFallbackPrice{.input_per_million = 2.0,
+                                    .output_per_million = 10.0};
+  cfg.declared_models["gw"] = {{.id = "or-model", .pricing = kFallbackPrice}};
+  cfg.declared_models["ant"] = {
+      {.id = "claude-alias", .pricing = kFallbackPrice}};
+  cfg.declared_models["oai"] = {{.id = "gpt-alias", .pricing = kFallbackPrice}};
+  cfg.declared_models["gem"] = {
+      {.id = "gemini-alias", .pricing = kFallbackPrice}};
+  ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+  auto run_capture = [&](const InferenceRequest& req,
+                         std::optional<TokenUsage>& out_usage,
+                         std::string& out_response_model) {
+    out_usage.reset();
+    out_response_model.clear();
+    REQUIRE(RunTaskSync(loop, rt.Inference().Stream(req, [&](const StreamEvent&
+                                                                 ev) {
+              if (const auto* u = std::get_if<TokenUsage>(&ev)) {
+                out_usage = *u;
+              } else if (const auto* fin = std::get_if<StreamFinished>(&ev)) {
+                out_response_model = fin->response_model;
+              }
+            })).has_value());
+  };
+
+  SUBCASE("OpenRouter BYOK sums fee + upstream_inference_cost") {
+    q.push_back(sse::SseResponse(
+        {"data: "
+         R"({"model":"anthropic/claude-sonnet-4-5-20250929","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":200,"cost":0.005,"is_byok":true,"cost_details":{"upstream_inference_cost":0.045,"upstream_inference_prompt_cost":0.015,"upstream_inference_completions_cost":0.030}}})"
+         "\n\ndata: [DONE]\n\n"}));
+    std::optional<TokenUsage> usage;
+    std::string response_model;
+    run_capture(UReq("gw/or-model"), usage, response_model);
+    CHECK(response_model == "anthropic/claude-sonnet-4-5-20250929");
+    REQUIRE(usage.has_value());
+    REQUIRE(usage->cost.has_value());
+    CHECK(usage->cost->total == doctest::Approx(0.05));
+    CHECK(usage->cost->total_from_provider);
+    CHECK(usage->cost->Source() == CostSource::kProvider);
+  }
+
+  SUBCASE("OpenRouter BYOK falls back to prompt + completions upstream sum") {
+    q.push_back(sse::SseResponse(
+        {"data: "
+         R"({"model":"openai/gpt-5","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":200,"cost":0.002,"is_byok":true,"cost_details":{"upstream_inference_cost":null,"upstream_inference_prompt_cost":0.01,"upstream_inference_completions_cost":0.02}}})"
+         "\n\ndata: [DONE]\n\n"}));
+    std::optional<TokenUsage> usage;
+    std::string response_model;
+    run_capture(UReq("gw/or-model"), usage, response_model);
+    REQUIRE(usage.has_value());
+    REQUIRE(usage->cost.has_value());
+    CHECK(usage->cost->total == doctest::Approx(0.032));
+    CHECK(usage->cost->total_from_provider);
+  }
+
+  SUBCASE("OpenRouter BYOK without upstream details falls back to catalog") {
+    q.push_back(sse::SseResponse(
+        {"data: "
+         R"({"model":"openai/gpt-5","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":200,"cost":0.001,"is_byok":true,"cost_details":null}})"
+         "\n\ndata: [DONE]\n\n"}));
+    std::optional<TokenUsage> usage;
+    std::string response_model;
+    run_capture(UReq("gw/or-model"), usage, response_model);
+    REQUIRE(usage.has_value());
+    REQUIRE(usage->cost.has_value());
+    // Catalog fallback: 1000 * 2/1e6 + 200 * 10/1e6 = 0.004
+    CHECK(usage->cost->total == doctest::Approx(0.004));
+    CHECK_FALSE(usage->cost->total_from_provider);
+    CHECK(usage->cost->Source() == CostSource::kEstimated);
+  }
+
+  SUBCASE("OpenAI Responses parses provider cost and captures response.model") {
+    q.push_back(sse::SseResponse(
+        {"event: response.created\ndata: "
+         R"({"type":"response.created","response":{"id":"resp_1","model":"gpt-5.2-codex-2026-01"}})"
+         "\n\nevent: response.completed\ndata: "
+         R"({"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.2-codex-2026-01","usage":{"input_tokens":1000,"output_tokens":200,"cost":0.003,"is_byok":true,"cost_details":{"upstream_inference_cost":0.027}}}})"
+         "\n\n"}));
+    std::optional<TokenUsage> usage;
+    std::string response_model;
+    run_capture(UReq("oai/gpt-alias"), usage, response_model);
+    CHECK(response_model == "gpt-5.2-codex-2026-01");
+    REQUIRE(usage.has_value());
+    REQUIRE(usage->cost.has_value());
+    CHECK(usage->cost->total == doctest::Approx(0.03));
+    CHECK(usage->cost->total_from_provider);
+  }
+
+  SUBCASE("Gemini parses provider cost and captures modelVersion") {
+    q.push_back(sse::SseResponse(
+        {"data: "
+         R"({"modelVersion":"gemini-3.1-pro-preview-05-06","candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":100,"cost":0.0125}})"
+         "\n\n"}));
+    std::optional<TokenUsage> usage;
+    std::string response_model;
+    run_capture(UReq("gem/gemini-alias"), usage, response_model);
+    CHECK(response_model == "gemini-3.1-pro-preview-05-06");
+    REQUIRE(usage.has_value());
+    REQUIRE(usage->cost.has_value());
+    CHECK(usage->cost->total == doctest::Approx(0.0125));
+    CHECK(usage->cost->total_from_provider);
+  }
+
+  SUBCASE("Anthropic captures message.model as response_model") {
+    q.push_back(sse::SseResponse(
+        {"event: message_start\ndata: "
+         R"({"type":"message_start","message":{"model":"claude-opus-4-6-20260205","usage":{"input_tokens":100,"output_tokens":1}}})"
+         "\n\nevent: message_delta\ndata: "
+         R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}})"
+         "\n\nevent: message_stop\ndata: "
+         R"({"type":"message_stop"})"
+         "\n\n"}));
+    std::optional<TokenUsage> usage;
+    std::string response_model;
+    run_capture(UReq("ant/claude-alias"), usage, response_model);
+    CHECK(response_model == "claude-opus-4-6-20260205");
+    REQUIRE(usage.has_value());
+  }
+}

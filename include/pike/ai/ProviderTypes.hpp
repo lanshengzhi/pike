@@ -104,6 +104,7 @@ struct ProviderRouteConfig {
   std::string stored_api_key{};
   std::map<std::string, std::string> extra_headers{};
   PromptCacheScope prompt_cache_scope{PromptCacheScope::kPrefix};
+  ProviderCompat compat{};
 };
 
 enum class ProviderAuthMode : std::uint8_t {
@@ -165,6 +166,7 @@ struct DeclaredModelEntry {
   std::optional<std::vector<ThinkingLevel>> reasoning_levels{};
   std::optional<ModelPricing> pricing{};
   std::optional<PromptCacheMetadata> prompt_cache{};
+  std::optional<ProviderCompat> compat{};
 
   bool operator==(const DeclaredModelEntry&) const = default;
 };

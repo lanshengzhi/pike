@@ -546,7 +546,8 @@ class StreamDecoderBase {
       ApplyPricingFallback(usage_, pricing_);
       Emit(usage_);
     }
-    Emit(StreamFinished{.reason = finish_reason_});
+    Emit(StreamFinished{.reason = finish_reason_,
+                        .response_model = response_model_});
     return pike::Ok();
   }
 
@@ -558,6 +559,7 @@ class StreamDecoderBase {
   TokenUsage usage_{};
   bool saw_usage_{false}, emitted_any_{false}, finished_{false};
   FinishReason finish_reason_{FinishReason::kStop};
+  std::string response_model_{};
 };
 
 template <typename Traits>
@@ -635,7 +637,7 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
   ActiveHttpStreams streams_;
 };
 
-// ---- Shared usage-cost parsing (OpenAI Chat and Anthropic gateways) ----
+// ---- Shared usage-cost parsing across all protocol adapters ----
 
 std::optional<TokenCost> ParseCostObject(pike::json::View cv) {
   for (std::string_view k : {"input", "output", "cache_read", "cacheRead",
@@ -665,13 +667,16 @@ std::optional<TokenCost> ParseCostObject(pike::json::View cv) {
 
 std::optional<TokenCost> ParseUsageCost(pike::json::View raw) {
   std::optional<TokenCost> cost;
+  std::optional<double> scalar_cost;
   if (const auto cv = raw.Find("cost"); cv && !cv.IsNull()) {
-    if (const auto d = cv.AsDouble(); d && std::isfinite(*d)) {
+    if (const auto d = cv.AsDouble(); d && std::isfinite(*d) && *d >= 0.0) {
+      scalar_cost = d;
       cost = TokenCost{.total = *d, .total_from_provider = true};
     } else if (cv.IsObject()) {
       cost = ParseCostObject(cv);
     }
   }
+  const bool is_byok = raw.GetBool("is_byok").value_or(false);
   if (const auto cd = FindObj(raw, "cost_details")) {
     const auto d_in =
         FirstDouble(cd, {"input", "upstream_inference_prompt_cost"});
@@ -680,20 +685,41 @@ std::optional<TokenCost> ParseUsageCost(pike::json::View raw) {
     const auto d_cr = FirstDouble(cd, {"cache_read", "cacheRead"});
     const auto d_cw = FirstDouble(cd, {"cache_write", "cacheWrite"});
     const auto d_up = FindDouble(cd, "upstream_inference_cost");
+    const auto d_up_prompt = FindDouble(cd, "upstream_inference_prompt_cost");
+    const auto d_up_comp =
+        FindDouble(cd, "upstream_inference_completions_cost");
     if (d_in || d_out || d_cr || d_cw || d_up) {
       if (!cost) cost.emplace();
       if (d_in) cost->input = *d_in;
       if (d_out) cost->output = *d_out;
       if (d_cr) cost->cache_read = *d_cr;
       if (d_cw) cost->cache_write = *d_cw;
-      if (!cost->total_from_provider && d_up) {
+      if (is_byok && scalar_cost) {
+        std::optional<double> upstream;
+        if (d_up && *d_up >= 0.0) {
+          upstream = d_up;
+        } else if (d_up_prompt && *d_up_prompt >= 0.0 && d_up_comp &&
+                   *d_up_comp >= 0.0) {
+          upstream = *d_up_prompt + *d_up_comp;
+        }
+        if (upstream) {
+          cost->total = *scalar_cost + *upstream;
+          cost->total_from_provider = true;
+        } else {
+          cost.reset();
+        }
+      } else if (!cost->total_from_provider && d_up) {
         cost->total = *d_up;
         cost->total_from_provider = true;
       } else if (!cost->total_from_provider && cost->total == 0.0) {
         cost->total =
             cost->input + cost->output + cost->cache_read + cost->cache_write;
       }
+    } else if (is_byok && scalar_cost) {
+      cost.reset();
     }
+  } else if (is_byok && scalar_cost) {
+    cost.reset();
   }
   // OpenCode Go/Zen gateways bill against a plan allowance and report
   // `cost: 0` alongside the list-price equivalent.
@@ -740,6 +766,9 @@ class OpenAiChatDecoder {
     if (const auto err = FindObj(root, "error")) {
       return std::unexpected(MapStreamError(err));
     }
+    if (const auto rm = root.GetString("model"); rm && !rm->empty()) {
+      response_model_ = std::string{*rm};
+    }
 
     const auto root_usage = FindObj(root, "usage");
     bool emitted_usage = false;
@@ -761,7 +790,8 @@ class OpenAiChatDecoder {
                                 ParseFinishReason(*fr));
           FlushPendingReasoningDetails();
           PIKE_TRY(FlushToolCalls());
-          Emit(StreamFinished{.reason = reason});
+          Emit(StreamFinished{.reason = reason,
+                              .response_model = response_model_});
         }
       }
     }
@@ -1064,6 +1094,7 @@ class OpenAiChatDecoder {
   std::size_t max_buffer_bytes_, buffered_tool_bytes_{0},
       buffered_reasoning_bytes_{0};
   bool emitted_any_{false}, emitted_direct_sig_{false};
+  std::string response_model_{};
   std::map<std::size_t, PendingToolCall> pending_tools_{};
   std::vector<ReasoningDetail> pending_reasoning_{};
 };
@@ -1131,6 +1162,9 @@ class AnthropicDecoder final : public StreamDecoderBase {
     }
     if (type == "message_start") {
       if (const auto m = FindObj(obj, "message")) {
+        if (const auto rm = m.GetString("model"); rm && !rm->empty()) {
+          response_model_ = std::string{*rm};
+        }
         if (const auto u = FindObj(m, "usage")) ApplyUsage(u);
       }
     } else if (type == "content_block_start") {
@@ -1376,6 +1410,107 @@ void WriteAnthropicMessageContent(pike::json::Writer& w,
   }
 }
 
+bool IsAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
+bool IsAsciiAlpha(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+std::optional<int> ParseSmallNonNegInt(std::string_view digits) noexcept {
+  if (digits.empty() || digits.size() > 8) return std::nullopt;
+  int value = 0;
+  for (const char c : digits) {
+    if (!IsAsciiDigit(c)) return std::nullopt;
+    value = (value * 10) + (c - '0');
+  }
+  return value;
+}
+
+// Detects Claude 4.6+ and Claude 5+ models that use Anthropic's adaptive
+// thinking API (`thinking: {type: "adaptive"}` + `output_config.effort`).
+bool IsAnthropicAdaptiveModel(std::string_view model_id) noexcept {
+  const std::string lower = ToLowerAscii(TrimAscii(model_id));
+  std::string_view tail = lower;
+  if (const auto slash = tail.rfind('/');
+      slash != std::string_view::npos && slash + 1 < tail.size()) {
+    tail = tail.substr(slash + 1);
+  }
+  const auto pos = tail.find("claude-");
+  if (pos == std::string_view::npos) return false;
+  tail = tail.substr(pos + 7);
+  // Skip optional tier prefix such as "opus-", "sonnet-", "haiku-".
+  if (!tail.empty() && IsAsciiAlpha(tail.front())) {
+    std::size_t i = 0;
+    while (i < tail.size() && IsAsciiAlpha(tail[i])) ++i;
+    if (i < tail.size() && tail[i] == '-') {
+      tail = tail.substr(i + 1);
+    } else {
+      return false;
+    }
+  }
+  if (tail.empty() || !IsAsciiDigit(tail.front())) return false;
+  std::size_t maj_end = 0;
+  while (maj_end < tail.size() && IsAsciiDigit(tail[maj_end])) ++maj_end;
+  const auto major = ParseSmallNonNegInt(tail.substr(0, maj_end));
+  if (!major) return false;
+  if (maj_end < tail.size() && tail[maj_end] != '-' && tail[maj_end] != '.' &&
+      tail[maj_end] != '_') {
+    return false;
+  }
+  if (*major >= 5) return true;
+  if (*major != 4 || maj_end + 1 >= tail.size()) return false;
+  if (tail[maj_end] != '-' && tail[maj_end] != '.') return false;
+  const std::string_view rest = tail.substr(maj_end + 1);
+  std::size_t min_end = 0;
+  while (min_end < rest.size() && IsAsciiDigit(rest[min_end])) ++min_end;
+  // Ignore 8-digit release dates such as `claude-sonnet-4-20250514`.
+  if (min_end == 0 || min_end > 2) return false;
+  if (min_end < rest.size() && rest[min_end] != '-' && rest[min_end] != '.' &&
+      rest[min_end] != '_') {
+    return false;
+  }
+  const auto minor = ParseSmallNonNegInt(rest.substr(0, min_end));
+  return minor && *minor >= 6;
+}
+
+std::string_view AnthropicAdaptiveEffort(ThinkingLevel level) noexcept {
+  switch (level) {
+    case ThinkingLevel::kMinimal:
+    case ThinkingLevel::kLow:
+      return "low";
+    case ThinkingLevel::kMedium:
+      return "medium";
+    case ThinkingLevel::kHigh:
+      return "high";
+    case ThinkingLevel::kXHigh:
+    case ThinkingLevel::kMax:
+      return "max";
+    case ThinkingLevel::kOff:
+      return "";
+  }
+  return "";
+}
+
+std::int32_t ResolveAnthropicBudget(ThinkingLevel level,
+                                    const ThinkingBudgets& custom) noexcept {
+  switch (level) {
+    case ThinkingLevel::kOff:
+      return 0;
+    case ThinkingLevel::kMinimal:
+      return custom.minimal.value_or(1024);
+    case ThinkingLevel::kLow:
+      return custom.low.value_or(2048);
+    case ThinkingLevel::kMedium:
+      return custom.medium.value_or(8192);
+    case ThinkingLevel::kHigh:
+      return custom.high.value_or(16384);
+    case ThinkingLevel::kXHigh:
+      return custom.high.value_or(24576);
+    case ThinkingLevel::kMax:
+      return custom.high.value_or(32000);
+  }
+  return 0;
+}
+
 struct AnthropicTraits {
   static constexpr ProviderProtocol kProtocol =
       ProviderProtocol::kAnthropicMessages;
@@ -1399,24 +1534,42 @@ struct AnthropicTraits {
           pike::ErrorCode::kInvalidArgument,
           "Anthropic protocol adapter requires a non-empty model id");
     }
-    static constexpr std::array<std::int32_t, 7> kBudgets = {
-        0, 1024, 2048, 8192, 16384, 24576, 32000};
-    const auto ti = static_cast<std::size_t>(req.thinking);
-    const std::int32_t budget = ti < kBudgets.size() ? kBudgets[ti] : 0;
+    const bool use_adaptive = req.compat.force_adaptive_thinking.value_or(
+        IsAnthropicAdaptiveModel(bare));
 
     pike::json::Writer w;
     w.BeginObject();
     w.Field("model", bare);
     w.Field("stream", true);
     std::int32_t max_tokens = req.sampling.max_tokens.value_or(8192);
-    if (budget > 0) {
-      max_tokens = std::max(max_tokens, budget + 4096);
-      w.BeginObject("thinking");
-      w.Field("type", "enabled");
-      w.Field("budget_tokens", budget);
-      w.EndObject();
-    } else if (req.sampling.temperature) {
-      w.Field("temperature", *req.sampling.temperature);
+    if (use_adaptive) {
+      if (req.thinking != ThinkingLevel::kOff) {
+        w.BeginObject("thinking");
+        w.Field("type", "adaptive");
+        w.EndObject();
+        w.BeginObject("output_config");
+        w.Field("effort", AnthropicAdaptiveEffort(req.thinking));
+        w.EndObject();
+      } else {
+        w.BeginObject("thinking");
+        w.Field("type", "disabled");
+        w.EndObject();
+        if (req.sampling.temperature) {
+          w.Field("temperature", *req.sampling.temperature);
+        }
+      }
+    } else {
+      const std::int32_t budget =
+          ResolveAnthropicBudget(req.thinking, req.thinking_budgets);
+      if (budget > 0) {
+        max_tokens = std::max(max_tokens, budget + 4096);
+        w.BeginObject("thinking");
+        w.Field("type", "enabled");
+        w.Field("budget_tokens", budget);
+        w.EndObject();
+      } else if (req.sampling.temperature) {
+        w.Field("temperature", *req.sampling.temperature);
+      }
     }
     w.Field("max_tokens", max_tokens);
 
@@ -1565,6 +1718,12 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
       PIKE_TRY(HandleCustomToolCallInputDone(obj));
     } else if (type == "response.output_item.done") {
       PIKE_TRY(HandleOutputItemDone(obj));
+    } else if (type == "response.created" || type == "response.in_progress") {
+      if (const auto r = FindObj(obj, "response")) {
+        if (const auto rm = r.GetString("model"); rm && !rm->empty()) {
+          response_model_ = std::string{*rm};
+        }
+      }
     } else if (type == "response.completed" || type == "response.incomplete") {
       if (const auto r = FindObj(obj, "response")) ApplyCompletedResponse(r);
       return Finalize();
@@ -1718,6 +1877,9 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
   }
 
   void ApplyCompletedResponse(pike::json::View r) {
+    if (const auto rm = r.GetString("model"); rm && !rm->empty()) {
+      response_model_ = std::string{*rm};
+    }
     if (const auto u = FindObj(r, "usage")) {
       saw_usage_ = true;
       const std::int64_t total_in = FindInt64(u, "input_tokens").value_or(0);
@@ -1731,6 +1893,7 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
       }
       usage_.cache_read = cached;
       usage_.input = std::max<std::int64_t>(0, total_in - cached);
+      if (auto cost = ParseUsageCost(u)) usage_.cost = std::move(cost);
     }
     if (const auto inc = FindObj(r, "incomplete_details")) {
       const auto reason = inc.GetString("reason").value_or("");
@@ -1748,11 +1911,12 @@ void WriteResponsesMessage(
     pike::json::Writer& w, const ModelMessage& msg,
     const std::unordered_set<std::string_view>& custom_tool_names,
     const std::unordered_map<std::string_view, std::string_view>&
-        tool_names_by_id) {
+        tool_names_by_id,
+    std::string_view system_role) {
   if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
     w.BeginObject();
     w.Field("type", "message");
-    w.Field("role", msg.role == MessageRole::kSystem ? "developer" : "user");
+    w.Field("role", msg.role == MessageRole::kSystem ? system_role : "user");
     w.BeginArray("content");
     if (!msg.content_blocks.empty()) {
       for (const auto& cb : msg.content_blocks) WriteResponsesInputPart(w, cb);
@@ -1864,7 +2028,9 @@ struct OpenAiResponsesTraits {
     pike::json::Writer w;
     w.BeginObject();
     w.Field("model", bare);
-    w.Field("store", false);
+    if (req.compat.supports_store.value_or(true)) {
+      w.Field("store", false);
+    }
     w.Field("stream", true);
     w.BeginArray("include");
     w.Elem("reasoning.encrypted_content");
@@ -1884,13 +2050,9 @@ struct OpenAiResponsesTraits {
     if (req.sampling.max_tokens) {
       w.Field("max_output_tokens", *req.sampling.max_tokens);
     }
-    static constexpr std::array<std::string_view, 7> kEfforts = {
-        "", "low", "low", "medium", "high", "high", "high"};
-    const auto ti = static_cast<std::size_t>(req.thinking);
-    if (const std::string_view eff = ti < kEfforts.size() ? kEfforts[ti] : "";
-        !eff.empty()) {
+    if (req.thinking != ThinkingLevel::kOff) {
       w.BeginObject("reasoning");
-      w.Field("effort", eff);
+      w.Field("effort", ThinkingLevelName(req.thinking));
       w.Field("summary", "auto");
       w.EndObject();
     } else if (req.sampling.temperature) {
@@ -1931,15 +2093,19 @@ struct OpenAiResponsesTraits {
         }
       }
     }
+    const std::string_view system_role =
+        req.compat.supports_developer_role.value_or(true) ? "developer"
+                                                          : "system";
     w.BeginArray("input");
     if (!req.system_suffix.empty()) {
       WriteResponsesMessage(w,
                             ModelMessage{.role = MessageRole::kSystem,
                                          .content = req.system_suffix},
-                            custom_tool_names, tool_names_by_id);
+                            custom_tool_names, tool_names_by_id, system_role);
     }
     for (const auto& msg : req.messages) {
-      WriteResponsesMessage(w, msg, custom_tool_names, tool_names_by_id);
+      WriteResponsesMessage(w, msg, custom_tool_names, tool_names_by_id,
+                            system_role);
     }
     w.EndArray();
     w.EndObject();
@@ -1995,7 +2161,16 @@ class GeminiDecoder final : public StreamDecoderBase {
               FindStr(e, "message").value_or("Gemini stream error"), "Gemini")
               .WithPartialOutputEmitted(emitted_any_));
     }
+    if (const auto mv = obj.GetString("modelVersion"); mv && !mv->empty()) {
+      response_model_ = std::string{*mv};
+    }
     if (const auto u = FindObj(obj, "usageMetadata")) ApplyUsageMetadata(u);
+    if (!usage_.cost) {
+      if (auto cost = ParseUsageCost(obj)) {
+        saw_usage_ = true;
+        usage_.cost = std::move(cost);
+      }
+    }
     if (const auto cands = obj.Find("candidates");
         cands.IsArray() && cands.Size() > 0 && cands.At(0).IsObject()) {
       const auto cobj = cands.At(0);
@@ -2039,6 +2214,7 @@ class GeminiDecoder final : public StreamDecoderBase {
     usage_.input = std::max<std::int64_t>(0, prompt - cached);
     usage_.reasoning = thoughts;
     usage_.output = cands + thoughts;
+    if (auto cost = ParseUsageCost(u)) usage_.cost = std::move(cost);
   }
 
   pike::Status HandleCandidatePart(pike::json::View pobj) {
@@ -2205,6 +2381,147 @@ void WriteGeminiTools(pike::json::Writer& w,
   w.EndArray();
 }
 
+std::optional<int> GetGeminiMajorVersion(std::string_view lower_id) noexcept {
+  std::size_t pos = 0;
+  while ((pos = lower_id.find("gemini-", pos)) != std::string_view::npos) {
+    std::string_view tail = lower_id.substr(pos + 7);
+    if (tail.starts_with("live-")) tail.remove_prefix(5);
+    std::size_t end = 0;
+    while (end < tail.size() && IsAsciiDigit(tail[end])) ++end;
+    if (const auto major = ParseSmallNonNegInt(tail.substr(0, end))) {
+      return major;
+    }
+    pos += 7;
+  }
+  return std::nullopt;
+}
+
+bool UsesGoogleThinkingLevel(std::string_view bare_model) noexcept {
+  const std::string id = ToLowerAscii(TrimAscii(bare_model));
+  if (id == "gemini-flash-latest" || id == "gemini-flash-lite-latest") {
+    return true;
+  }
+  if (id.find("gemma-4") != std::string::npos ||
+      id.find("gemma4") != std::string::npos) {
+    return true;
+  }
+  if (const auto major = GetGeminiMajorVersion(id); major && *major >= 4) {
+    return true;
+  }
+  // Match Gemini 3 Pro/Flash IDs with or without a minor version, such as
+  // gemini-3-flash-preview, gemini-3.1-pro-preview, and gemini-3.8-flash.
+  std::size_t pos = 0;
+  while ((pos = id.find("gemini-3", pos)) != std::string::npos) {
+    std::string_view tail = std::string_view{id}.substr(pos + 8);
+    if (tail.starts_with('.')) {
+      std::size_t d = 1;
+      while (d < tail.size() && IsAsciiDigit(tail[d])) ++d;
+      if (d > 1) tail.remove_prefix(d);
+    }
+    if (tail.starts_with("-pro") || tail.starts_with("-flash")) return true;
+    pos += 8;
+  }
+  return false;
+}
+
+std::string_view ToGoogleThinkingLevel(ThinkingLevel level) noexcept {
+  switch (level) {
+    case ThinkingLevel::kMinimal:
+      return "MINIMAL";
+    case ThinkingLevel::kLow:
+      return "LOW";
+    case ThinkingLevel::kMedium:
+      return "MEDIUM";
+    case ThinkingLevel::kHigh:
+      return "HIGH";
+    case ThinkingLevel::kXHigh:
+    case ThinkingLevel::kMax:
+      return "XHIGH";
+    case ThinkingLevel::kOff:
+      return "";
+  }
+  return "";
+}
+
+std::int32_t ResolveGeminiBudget(std::string_view bare_model,
+                                 ThinkingLevel level,
+                                 const ThinkingBudgets& custom) noexcept {
+  if (level == ThinkingLevel::kOff) return 0;
+  const ThinkingLevel eff =
+      (level == ThinkingLevel::kXHigh || level == ThinkingLevel::kMax)
+          ? ThinkingLevel::kHigh
+          : level;
+  switch (eff) {
+    case ThinkingLevel::kMinimal:
+      if (custom.minimal) return *custom.minimal;
+      break;
+    case ThinkingLevel::kLow:
+      if (custom.low) return *custom.low;
+      break;
+    case ThinkingLevel::kMedium:
+      if (custom.medium) return *custom.medium;
+      break;
+    case ThinkingLevel::kHigh:
+      if (custom.high) return *custom.high;
+      break;
+    default:
+      break;
+  }
+  const std::string lower = ToLowerAscii(bare_model);
+  if (lower.find("2.5-pro") != std::string::npos) {
+    switch (eff) {
+      case ThinkingLevel::kMinimal:
+        return 128;
+      case ThinkingLevel::kLow:
+        return 2048;
+      case ThinkingLevel::kMedium:
+        return 8192;
+      default:
+        return 32768;
+    }
+  }
+  if (lower.find("2.5-flash-lite") != std::string::npos) {
+    switch (eff) {
+      case ThinkingLevel::kMinimal:
+        return 512;
+      case ThinkingLevel::kLow:
+        return 2048;
+      case ThinkingLevel::kMedium:
+        return 8192;
+      default:
+        return 24576;
+    }
+  }
+  if (lower.find("2.5-flash") != std::string::npos) {
+    switch (eff) {
+      case ThinkingLevel::kMinimal:
+        return 128;
+      case ThinkingLevel::kLow:
+        return 2048;
+      case ThinkingLevel::kMedium:
+        return 8192;
+      default:
+        return 24576;
+    }
+  }
+  switch (level) {
+    case ThinkingLevel::kMinimal:
+      return 1024;
+    case ThinkingLevel::kLow:
+      return 2048;
+    case ThinkingLevel::kMedium:
+      return 8192;
+    case ThinkingLevel::kHigh:
+      return 16384;
+    case ThinkingLevel::kXHigh:
+    case ThinkingLevel::kMax:
+      return 24576;
+    case ThinkingLevel::kOff:
+      return 0;
+  }
+  return 0;
+}
+
 struct GeminiTraits {
   static constexpr ProviderProtocol kProtocol =
       ProviderProtocol::kGeminiGenerateContent;
@@ -2221,7 +2538,8 @@ struct GeminiTraits {
 
   static pike::Result<std::string> EncodeRequest(
       const InferenceRequest& req, const detail::ProtocolAdapterConfig&) {
-    if (NormalizeGeminiModelId(req.model).empty()) {
+    const std::string bare = NormalizeGeminiModelId(req.model);
+    if (bare.empty()) {
       return pike::Fail(
           pike::ErrorCode::kInvalidArgument,
           "Gemini protocol adapter requires a non-empty model id");
@@ -2239,11 +2557,8 @@ struct GeminiTraits {
     }
     if (!req.tools.empty()) WriteGeminiTools(w, req.tools);
 
-    static constexpr std::array<std::int32_t, 7> kBudgets = {
-        0, 1024, 2048, 8192, 16384, 24576, 24576};
-    const auto ti = static_cast<std::size_t>(req.thinking);
-    const std::int32_t budget = ti < kBudgets.size() ? kBudgets[ti] : 0;
-    if (req.sampling.temperature || req.sampling.max_tokens || budget > 0) {
+    const bool has_thinking = req.thinking != ThinkingLevel::kOff;
+    if (req.sampling.temperature || req.sampling.max_tokens || has_thinking) {
       w.BeginObject("generationConfig");
       if (req.sampling.temperature) {
         w.Field("temperature", *req.sampling.temperature);
@@ -2251,10 +2566,15 @@ struct GeminiTraits {
       if (req.sampling.max_tokens) {
         w.Field("maxOutputTokens", *req.sampling.max_tokens);
       }
-      if (budget > 0) {
+      if (has_thinking) {
         w.BeginObject("thinkingConfig");
         w.Field("includeThoughts", true);
-        w.Field("thinkingBudget", budget);
+        if (UsesGoogleThinkingLevel(bare)) {
+          w.Field("thinkingLevel", ToGoogleThinkingLevel(req.thinking));
+        } else {
+          w.Field("thinkingBudget", ResolveGeminiBudget(bare, req.thinking,
+                                                        req.thinking_budgets));
+        }
         w.EndObject();
       }
       w.EndObject();
@@ -2318,16 +2638,19 @@ struct GeminiTraits {
 
 // ---- 4. OpenAI Chat Completions Protocol ----
 
-void WriteCompatText(pike::json::Writer& w, std::string_view text) {
+void WriteCompatText(pike::json::Writer& w, std::string_view text,
+                     CacheRetention cc = CacheRetention::kNone) {
   w.BeginObject();
   w.Field("type", "text");
   w.Field("text", text);
+  WriteAnthropicCache(w, cc);
   w.EndObject();
 }
 
-void WriteCompatPart(pike::json::Writer& w, const ContentBlock& block) {
+void WriteCompatPart(pike::json::Writer& w, const ContentBlock& block,
+                     CacheRetention cc = CacheRetention::kNone) {
   std::visit(pike::Overloaded{
-                 [&](const TextBlock& t) { WriteCompatText(w, t.text); },
+                 [&](const TextBlock& t) { WriteCompatText(w, t.text, cc); },
                  [&](const ImageBlock& img) {
                    const auto mime = img.mime_type.empty()
                                          ? std::string_view{"image/png"}
@@ -2338,69 +2661,167 @@ void WriteCompatPart(pike::json::Writer& w, const ContentBlock& block) {
                    w.Field("url",
                            "data:" + std::string{mime} + ";base64," + img.data);
                    w.EndObject();
+                   WriteAnthropicCache(w, cc);
                    w.EndObject();
                  },
              },
              block);
 }
 
-void WriteCompatMessage(pike::json::Writer& w, const ModelMessage& msg) {
+void WriteCompatTextField(pike::json::Writer& w, std::string_view text,
+                          CacheRetention cc) {
+  if (cc != CacheRetention::kNone && !text.empty()) {
+    w.BeginArray("content");
+    WriteCompatText(w, text, cc);
+    w.EndArray();
+  } else {
+    w.Field("content", text);
+  }
+}
+
+void WriteCompatContentBlocks(pike::json::Writer& w,
+                              std::span<const ContentBlock> blocks,
+                              CacheRetention cc,
+                              std::string_view leading_text = {}) {
+  w.BeginArray("content");
+  if (!leading_text.empty()) WriteCompatText(w, leading_text);
+  for (std::size_t k = 0; k < blocks.size(); ++k) {
+    WriteCompatPart(w, blocks[k],
+                    (k + 1 == blocks.size()) ? cc : CacheRetention::kNone);
+  }
+  w.EndArray();
+}
+
+void WriteCompatAssistantMessage(pike::json::Writer& w, const ModelMessage& msg,
+                                 CacheRetention cc) {
+  w.Field("role", "assistant");
+  if (msg.blocks.empty()) {
+    WriteCompatTextField(w, msg.content, cc);
+    return;
+  }
+  std::string text;
+  std::string reasoning;
+  std::vector<const ToolUseBlock*> calls;
+  for (const auto& b : msg.blocks) {
+    std::visit(pike::Overloaded{
+                   [&](const TextBlock& t) { text += t.text; },
+                   [&](const ThinkingBlock& th) { reasoning += th.thinking; },
+                   [&](const ToolUseBlock& tu) { calls.push_back(&tu); },
+               },
+               b);
+  }
+  if (!text.empty() || calls.empty()) {
+    WriteCompatTextField(w, text.empty() ? msg.content : text, cc);
+  } else {
+    w.NullField("content");
+  }
+  if (!reasoning.empty()) w.Field("reasoning_content", reasoning);
+  if (!calls.empty()) {
+    w.BeginArray("tool_calls");
+    for (const auto* tu : calls) {
+      w.BeginObject();
+      w.Field("id", tu->id);
+      w.Field("type", "function");
+      w.BeginObject("function");
+      w.Field("name", tu->name);
+      w.Field("arguments", tu->input_json.empty()
+                               ? std::string_view{"{}"}
+                               : std::string_view{tu->input_json});
+      w.EndObject();
+      w.EndObject();
+    }
+    w.EndArray();
+  }
+}
+
+void WriteCompatMessage(pike::json::Writer& w, const ModelMessage& msg,
+                        std::string_view system_role,
+                        CacheRetention cc = CacheRetention::kNone) {
   w.BeginObject();
   if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
-    w.Field("role", msg.role == MessageRole::kSystem ? "system" : "user");
+    w.Field("role", msg.role == MessageRole::kSystem ? system_role : "user");
     if (!msg.content_blocks.empty()) {
-      w.BeginArray("content");
-      for (const auto& cb : msg.content_blocks) WriteCompatPart(w, cb);
-      w.EndArray();
+      WriteCompatContentBlocks(w, msg.content_blocks, cc);
     } else {
-      w.Field("content", msg.content);
+      WriteCompatTextField(w, msg.content, cc);
     }
   } else if (msg.role == MessageRole::kTool) {
     w.Field("role", "tool");
     w.Field("tool_call_id", msg.tool_call_id);
-    WriteToolContentField(w, "content", msg, WriteCompatPart, WriteCompatText);
-  } else {
-    w.Field("role", "assistant");
-    if (msg.blocks.empty()) {
-      w.Field("content", msg.content);
+    if (!msg.content_blocks.empty()) {
+      const bool has_text =
+          std::ranges::any_of(msg.content_blocks, [](const ContentBlock& cb) {
+            return std::holds_alternative<TextBlock>(cb);
+          });
+      WriteCompatContentBlocks(
+          w, msg.content_blocks, cc,
+          has_text ? std::string_view{} : std::string_view{msg.content});
     } else {
-      std::string text;
-      std::string reasoning;
-      std::vector<const ToolUseBlock*> calls;
-      for (const auto& b : msg.blocks) {
-        std::visit(
-            pike::Overloaded{
-                [&](const TextBlock& t) { text += t.text; },
-                [&](const ThinkingBlock& th) { reasoning += th.thinking; },
-                [&](const ToolUseBlock& tu) { calls.push_back(&tu); },
-            },
-            b);
-      }
-      if (!text.empty() || calls.empty()) {
-        w.Field("content", text.empty() ? msg.content : text);
-      } else {
-        w.NullField("content");
-      }
-      if (!reasoning.empty()) w.Field("reasoning_content", reasoning);
-      if (!calls.empty()) {
-        w.BeginArray("tool_calls");
-        for (const auto* tu : calls) {
-          w.BeginObject();
-          w.Field("id", tu->id);
-          w.Field("type", "function");
-          w.BeginObject("function");
-          w.Field("name", tu->name);
-          w.Field("arguments", tu->input_json.empty()
-                                   ? std::string_view{"{}"}
-                                   : std::string_view{tu->input_json});
-          w.EndObject();
-          w.EndObject();
-        }
-        w.EndArray();
-      }
+      WriteCompatTextField(w, msg.content, cc);
     }
+  } else {
+    WriteCompatAssistantMessage(w, msg, cc);
   }
   w.EndObject();
+}
+
+void WriteCompatThinkingParam(pike::json::Writer& w, ThinkingLevel thinking,
+                              std::string_view thinking_format) {
+  if (thinking == ThinkingLevel::kOff) return;
+  const std::string_view tf =
+      thinking_format.empty() ? std::string_view{"openai"} : thinking_format;
+  if (tf == "openai") {
+    w.Field("reasoning_effort", ThinkingLevelName(thinking));
+  } else if (tf == "openrouter") {
+    w.BeginObject("reasoning");
+    w.Field("effort", ThinkingLevelName(thinking));
+    w.EndObject();
+  } else if (tf == "deepseek" || tf == "qwen") {
+    w.Field("enable_thinking", true);
+  } else if (tf == "zai") {
+    w.BeginObject("thinking");
+    w.Field("type", "enabled");
+    w.EndObject();
+  }
+}
+
+void WriteCompatFirstUserWithSuffix(pike::json::Writer& w,
+                                    const ModelMessage& first,
+                                    std::string_view suffix,
+                                    CacheRetention msg_cc) {
+  w.BeginObject();
+  w.Field("role", "user");
+  if (!first.content_blocks.empty()) {
+    WriteCompatContentBlocks(w, first.content_blocks, msg_cc, suffix);
+  } else {
+    std::string combined{suffix};
+    if (!first.content.empty()) {
+      combined += "\n\n";
+      combined += first.content;
+    }
+    WriteCompatTextField(w, combined, msg_cc);
+  }
+  w.EndObject();
+}
+
+void WriteCompatTools(pike::json::Writer& w,
+                      const std::vector<ToolSchema>& tools,
+                      CacheRetention last_tool_cc) {
+  if (tools.empty()) return;
+  w.BeginArray("tools");
+  for (std::size_t i = 0; i < tools.size(); ++i) {
+    const auto& t = tools[i];
+    w.BeginObject();
+    w.Field("type", "function");
+    w.BeginObject("function");
+    w.Field("name", t.name);
+    if (!t.description.empty()) w.Field("description", t.description);
+    WriteObjectFieldOrEmpty(w, "parameters", t.parameters_json, true);
+    w.EndObject();
+    if (i + 1 == tools.size()) WriteAnthropicCache(w, last_tool_cc);
+    w.EndObject();
+  }
+  w.EndArray();
 }
 
 struct OpenAiChatTraits {
@@ -2419,82 +2840,76 @@ struct OpenAiChatTraits {
                         "OpenAI Chat Completions protocol adapter requires a "
                         "non-empty model id");
     }
+    const ProviderCompat& compat = req.compat;
+    const std::string_view system_role =
+        compat.supports_developer_role.value_or(false) ? "developer" : "system";
+    const bool use_anthropic_cache =
+        compat.cache_control_format == "anthropic" &&
+        req.cache.retention != CacheRetention::kNone;
+    const CacheRetention cache_ret =
+        use_anthropic_cache ? req.cache.retention : CacheRetention::kNone;
+
     pike::json::Writer w;
     w.BeginObject();
     w.Field("model", wire_model);
     w.Field("stream", true);
-    w.BeginObject("stream_options");
-    w.Field("include_usage", true);
-    w.EndObject();
+    if (compat.supports_usage_in_streaming.value_or(true)) {
+      w.BeginObject("stream_options");
+      w.Field("include_usage", true);
+      w.EndObject();
+    }
+    if (compat.supports_store.value_or(false)) w.Field("store", false);
     if (req.sampling.temperature) {
       w.Field("temperature", *req.sampling.temperature);
     }
-    if (req.sampling.max_tokens)
-      w.Field("max_tokens", *req.sampling.max_tokens);
-    if (req.thinking != ThinkingLevel::kOff) {
-      w.Field("reasoning_effort", ThinkingLevelName(req.thinking));
+    if (req.sampling.max_tokens) {
+      w.Field(compat.max_tokens_field == "max_completion_tokens"
+                  ? std::string_view{"max_completion_tokens"}
+                  : std::string_view{"max_tokens"},
+              *req.sampling.max_tokens);
     }
+    WriteCompatThinkingParam(w, req.thinking, compat.thinking_format);
     if (req.cache.retention != CacheRetention::kNone &&
         cfg.allow_prompt_cache_key && !req.cache.routing_key.empty()) {
       w.Field("prompt_cache_key",
               std::string_view{req.cache.routing_key}.substr(0, 64));
     }
+
+    std::set<std::size_t> bps(req.cache.message_breakpoints.begin(),
+                              req.cache.message_breakpoints.end());
     w.BeginArray("messages");
     if (!req.system.empty()) {
       w.BeginObject();
-      w.Field("role", "system");
-      w.Field("content", req.system);
+      w.Field("role", system_role);
+      WriteCompatTextField(
+          w, req.system,
+          req.cache.cache_system ? cache_ret : CacheRetention::kNone);
       w.EndObject();
     }
-    bool emitted_system_suffix = req.system_suffix.empty();
-    if (!emitted_system_suffix &&
+    bool emitted_suffix = req.system_suffix.empty();
+    if (!emitted_suffix &&
         (req.messages.empty() || req.messages[0].role != MessageRole::kUser)) {
       w.BeginObject();
       w.Field("role", "user");
       w.Field("content", req.system_suffix);
       w.EndObject();
-      emitted_system_suffix = true;
+      emitted_suffix = true;
     }
     for (std::size_t i = 0; i < req.messages.size(); ++i) {
-      if (!emitted_system_suffix && i == 0 &&
+      const CacheRetention msg_cc =
+          bps.contains(i) ? cache_ret : CacheRetention::kNone;
+      if (!emitted_suffix && i == 0 &&
           req.messages[i].role == MessageRole::kUser) {
-        emitted_system_suffix = true;
-        const ModelMessage& first = req.messages[i];
-        w.BeginObject();
-        w.Field("role", "user");
-        if (!first.content_blocks.empty()) {
-          w.BeginArray("content");
-          WriteCompatText(w, req.system_suffix);
-          for (const auto& cb : first.content_blocks) WriteCompatPart(w, cb);
-          w.EndArray();
-        } else {
-          std::string combined = req.system_suffix;
-          if (!first.content.empty()) {
-            combined += "\n\n";
-            combined += first.content;
-          }
-          w.Field("content", combined);
-        }
-        w.EndObject();
+        emitted_suffix = true;
+        WriteCompatFirstUserWithSuffix(w, req.messages[i], req.system_suffix,
+                                       msg_cc);
         continue;
       }
-      WriteCompatMessage(w, req.messages[i]);
+      WriteCompatMessage(w, req.messages[i], system_role, msg_cc);
     }
     w.EndArray();
-    if (!req.tools.empty()) {
-      w.BeginArray("tools");
-      for (const auto& t : req.tools) {
-        w.BeginObject();
-        w.Field("type", "function");
-        w.BeginObject("function");
-        w.Field("name", t.name);
-        if (!t.description.empty()) w.Field("description", t.description);
-        WriteObjectFieldOrEmpty(w, "parameters", t.parameters_json, true);
-        w.EndObject();
-        w.EndObject();
-      }
-      w.EndArray();
-    }
+    WriteCompatTools(w, req.tools,
+                     req.cache.cache_tools ? cache_ret : CacheRetention::kNone);
     w.EndObject();
     return FinishRequestJson(w, "OpenAI Chat Completions");
   }

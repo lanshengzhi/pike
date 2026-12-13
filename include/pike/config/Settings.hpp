@@ -56,6 +56,35 @@ struct DeclaredPromptCacheConfig {
   bool operator==(const DeclaredPromptCacheConfig&) const = default;
 };
 
+// Declarative wire-compatibility overrides configurable at
+// `providers.<name>.compat` and overridable per model entry at
+// `providers.<name>.models[].compat`.
+struct ProviderCompatConfig {
+  // "" (default) | "max_tokens" | "max_completion_tokens"
+  std::string max_tokens_field{};
+  // "" (default "openai") | "openai" | "openrouter" | "deepseek" | "qwen" |
+  // "zai" | "none"
+  std::string thinking_format{};
+  std::optional<bool> supports_developer_role{};
+  std::optional<bool> supports_store{};
+  std::optional<bool> supports_usage_in_streaming{};
+  // "" (default "none") | "none" | "anthropic"
+  std::string cache_control_format{};
+  std::optional<bool> force_adaptive_thinking{};
+
+  bool operator==(const ProviderCompatConfig&) const = default;
+};
+
+// Optional token-budget overrides for budget-based thinking levels.
+struct ThinkingBudgetsConfig {
+  std::optional<std::int32_t> minimal{};
+  std::optional<std::int32_t> low{};
+  std::optional<std::int32_t> medium{};
+  std::optional<std::int32_t> high{};
+
+  bool operator==(const ThinkingBudgetsConfig&) const = default;
+};
+
 // Single snake_case Wire Struct for `providers.<name>.models[]` entries in
 // `config.json`.
 struct DeclaredModelConfig {
@@ -69,6 +98,7 @@ struct DeclaredModelConfig {
   std::optional<std::vector<std::string>> reasoning_levels{};
   std::optional<DeclaredModelPricingConfig> pricing{};
   std::optional<DeclaredPromptCacheConfig> prompt_cache{};
+  std::optional<ProviderCompatConfig> compat{};
 
   bool operator==(const DeclaredModelConfig&) const = default;
 };
@@ -81,6 +111,7 @@ struct ProviderEndpointConfig {
   // Optional per-provider OpenAI `prompt_cache_key` routing scope:
   // "prefix" (default), "session", or "off".
   std::optional<std::string> prompt_cache_scope{};
+  std::optional<ProviderCompatConfig> compat{};
   std::vector<DeclaredModelConfig> models{};
 
   bool operator==(const ProviderEndpointConfig&) const = default;
@@ -188,6 +219,7 @@ struct TuiSettings {
 struct Settings {
   std::optional<std::string> default_model{};
   std::optional<std::string> default_thinking{};
+  std::optional<ThinkingBudgetsConfig> thinking_budgets{};
   // Optional default prompt-cache retention policy: "short" (default),
   // "long", or "none".
   std::optional<std::string> cache_retention{};

@@ -130,6 +130,10 @@ struct ToolCall {
 
 struct StreamFinished {
   FinishReason reason{FinishReason::kStop};
+  // Actual served model ID reported by the upstream response stream (e.g.,
+  // Anthropic `message.model`, OpenAI `model` / `response.model`, Gemini
+  // `modelVersion`), when available.
+  std::string response_model{};
   bool operator==(const StreamFinished&) const = default;
 };
 

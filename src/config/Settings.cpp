@@ -50,6 +50,12 @@ constexpr std::array<std::string_view, 3> kCacheRetention = {"short", "long",
 constexpr std::array<std::string_view, 3> kCacheScope = {"prefix", "session",
                                                          "off"};
 constexpr std::array<std::string_view, 2> kCodemodeMode = {"on", "only"};
+constexpr std::array<std::string_view, 2> kMaxTokensField = {
+    "max_tokens", "max_completion_tokens"};
+constexpr std::array<std::string_view, 6> kThinkingFormat = {
+    "openai", "openrouter", "deepseek", "qwen", "zai", "none"};
+constexpr std::array<std::string_view, 2> kCacheControlFormat = {"none",
+                                                                 "anthropic"};
 
 bool OneOf(std::string_view v, std::span<const std::string_view> set) noexcept {
   return std::ranges::find(set, v) != set.end();
@@ -222,6 +228,36 @@ struct JsonStruct<c::DeclaredPromptCacheConfig> {
 };
 
 template <>
+struct JsonStruct<c::ProviderCompatConfig> {
+  static constexpr auto Fields() noexcept {
+    using T = c::ProviderCompatConfig;
+    constexpr FieldOptions kOmit{.omit_empty = true};
+    return std::tuple{
+        Field("max_tokens_field", &T::max_tokens_field, kOmit),
+        Field("thinking_format", &T::thinking_format, kOmit),
+        Field("supports_developer_role", &T::supports_developer_role),
+        Field("supports_store", &T::supports_store),
+        Field("supports_usage_in_streaming", &T::supports_usage_in_streaming),
+        Field("cache_control_format", &T::cache_control_format, kOmit),
+        Field("force_adaptive_thinking", &T::force_adaptive_thinking),
+    };
+  }
+};
+
+template <>
+struct JsonStruct<c::ThinkingBudgetsConfig> {
+  static constexpr auto Fields() noexcept {
+    using T = c::ThinkingBudgetsConfig;
+    return std::tuple{
+        Field("minimal", &T::minimal),
+        Field("low", &T::low),
+        Field("medium", &T::medium),
+        Field("high", &T::high),
+    };
+  }
+};
+
+template <>
 struct JsonStruct<c::DeclaredModelConfig> {
   static constexpr auto Fields() noexcept {
     using T = c::DeclaredModelConfig;
@@ -234,6 +270,7 @@ struct JsonStruct<c::DeclaredModelConfig> {
         Field("reasoning_levels", &T::reasoning_levels),
         Field("pricing", &T::pricing),
         Field("prompt_cache", &T::prompt_cache),
+        Field("compat", &T::compat),
     };
   }
 };
@@ -249,6 +286,7 @@ struct JsonStruct<c::ProviderEndpointConfig> {
         Field("api_key_env", &T::api_key_env, kOmit),
         Field("extra_headers", &T::extra_headers, kOmit),
         Field("prompt_cache_scope", &T::prompt_cache_scope, kOmit),
+        Field("compat", &T::compat),
         Field("models", &T::models, kOmit),
     };
   }
@@ -399,6 +437,7 @@ struct JsonStruct<c::Settings> {
     return std::tuple{
         Field("default_model", &T::default_model),
         Field("default_thinking", &T::default_thinking),
+        Field("thinking_budgets", &T::thinking_budgets),
         Field("cache_retention", &T::cache_retention),
         Field("prompt_cache_scope", &T::prompt_cache_scope),
         Field("default_tools", &T::default_tools),
@@ -467,10 +506,105 @@ void SanitizeOptionalEnum(std::optional<std::string>& field,
   field.reset();
 }
 
+void SanitizeStringEnum(std::string& field,
+                        std::span<const std::string_view> allowed,
+                        std::string_view key, std::string_view expected_desc,
+                        const std::string* path, std::string_view scope_label,
+                        std::vector<ResourceDiagnostic>* diags) {
+  if (field.empty()) {
+    return;
+  }
+  std::string norm = pike::ToLowerAscii(field);
+  if (OneOf(norm, allowed)) {
+    field = std::move(norm);
+    return;
+  }
+  if (diags != nullptr && path != nullptr) {
+    EmitDiag(*diags, DiagnosticSeverity::kWarning, *path,
+             "invalid " + std::string{scope_label} + " config.json key '" +
+                 std::string{key} + "': expected " +
+                 std::string{expected_desc});
+  }
+  field.clear();
+}
+
+void SanitizeCompat(ProviderCompatConfig& compat, const std::string& prefix,
+                    const std::string* path, std::string_view scope_label,
+                    std::vector<ResourceDiagnostic>* diags) {
+  SanitizeStringEnum(
+      compat.max_tokens_field, kMaxTokensField, prefix + "max_tokens_field",
+      "'max_tokens' or 'max_completion_tokens'", path, scope_label, diags);
+  SanitizeStringEnum(
+      compat.thinking_format, kThinkingFormat, prefix + "thinking_format",
+      "'openai', 'openrouter', 'deepseek', 'qwen', 'zai', or 'none'", path,
+      scope_label, diags);
+  SanitizeStringEnum(compat.cache_control_format, kCacheControlFormat,
+                     prefix + "cache_control_format", "'none' or 'anthropic'",
+                     path, scope_label, diags);
+}
+
+ProviderCompatConfig MergeCompatConfig(const ProviderCompatConfig& base,
+                                       const ProviderCompatConfig& over) {
+  ProviderCompatConfig out = base;
+  if (!over.max_tokens_field.empty()) {
+    out.max_tokens_field = over.max_tokens_field;
+  }
+  if (!over.thinking_format.empty()) {
+    out.thinking_format = over.thinking_format;
+  }
+  if (over.supports_developer_role.has_value()) {
+    out.supports_developer_role = over.supports_developer_role;
+  }
+  if (over.supports_store.has_value()) {
+    out.supports_store = over.supports_store;
+  }
+  if (over.supports_usage_in_streaming.has_value()) {
+    out.supports_usage_in_streaming = over.supports_usage_in_streaming;
+  }
+  if (!over.cache_control_format.empty()) {
+    out.cache_control_format = over.cache_control_format;
+  }
+  if (over.force_adaptive_thinking.has_value()) {
+    out.force_adaptive_thinking = over.force_adaptive_thinking;
+  }
+  return out;
+}
+
+ThinkingBudgetsConfig MergeThinkingBudgetsConfig(
+    const ThinkingBudgetsConfig& base, const ThinkingBudgetsConfig& over) {
+  ThinkingBudgetsConfig out = base;
+  if (over.minimal.has_value()) out.minimal = over.minimal;
+  if (over.low.has_value()) out.low = over.low;
+  if (over.medium.has_value()) out.medium = over.medium;
+  if (over.high.has_value()) out.high = over.high;
+  return out;
+}
+
 void SanitizeSettings(Settings& s, const std::string* path,
                       std::string_view scope_label,
                       std::vector<ResourceDiagnostic>* diags) {
   if (s.http_proxy && s.http_proxy->empty()) s.http_proxy.reset();
+  if (s.thinking_budgets) {
+    auto check_budget = [&](std::string_view key,
+                            std::optional<std::int32_t>& val) {
+      if (!val || *val > 0) return;
+      if (diags != nullptr && path != nullptr) {
+        EmitDiag(*diags, DiagnosticSeverity::kWarning, *path,
+                 "invalid " + std::string{scope_label} +
+                     " config.json key 'thinking_budgets." + std::string{key} +
+                     "': expected a positive integer");
+      }
+      val.reset();
+    };
+    check_budget("minimal", s.thinking_budgets->minimal);
+    check_budget("low", s.thinking_budgets->low);
+    check_budget("medium", s.thinking_budgets->medium);
+    check_budget("high", s.thinking_budgets->high);
+    if (!s.thinking_budgets->minimal && !s.thinking_budgets->low &&
+        !s.thinking_budgets->medium && !s.thinking_budgets->high) {
+      s.thinking_budgets.reset();
+    }
+  }
   SanitizeOptionalEnum(s.cache_retention, kCacheRetention, "cache_retention",
                        "'short', 'long', or 'none'", path, scope_label, diags);
   SanitizeOptionalEnum(s.prompt_cache_scope, kCacheScope, "prompt_cache_scope",
@@ -485,11 +619,21 @@ void SanitizeSettings(Settings& s, const std::string* path,
                          "providers." + pname + ".prompt_cache_scope",
                          "'prefix', 'session', or 'off'", path, scope_label,
                          diags);
+    if (cfg.compat) {
+      SanitizeCompat(*cfg.compat, "providers." + pname + ".compat.", path,
+                     scope_label, diags);
+    }
     for (std::size_t model_index = 0; model_index < cfg.models.size();
          ++model_index) {
       DeclaredModelConfig& m = cfg.models[model_index];
       m.context_window = std::max<std::int64_t>(0, m.context_window);
       m.max_output_tokens = std::max<std::int64_t>(0, m.max_output_tokens);
+      if (m.compat) {
+        SanitizeCompat(*m.compat,
+                       "providers." + pname + ".models[" +
+                           std::to_string(model_index) + "].compat.",
+                       path, scope_label, diags);
+      }
       if (m.pricing) {
         const std::string prefix = "providers." + pname + ".models[" +
                                    std::to_string(model_index) + "].pricing.";
@@ -826,6 +970,8 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
                                   out.diagnostics);
 
   const auto base_tools = out.merged.default_tools;
+  const auto base_thinking_budgets = out.merged.thinking_budgets;
+  const auto base_providers = out.merged.providers;
   (void)pike::json::FromJson(
       proj_doc->Root(), out.merged,
       {.unknown_keys = pike::json::UnknownKeyPolicy::kIgnore,
@@ -834,6 +980,25 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
        .include_root_field = [](std::string_view key) {
          return key != "default_project_trust";
        }});
+
+  if (base_thinking_budgets) {
+    if (out.project.thinking_budgets) {
+      out.merged.thinking_budgets = MergeThinkingBudgetsConfig(
+          *base_thinking_budgets, *out.project.thinking_budgets);
+    } else if (const auto tb = proj_doc->Root().Find("thinking_budgets");
+               tb && !tb.IsNull()) {
+      out.merged.thinking_budgets = base_thinking_budgets;
+    }
+  }
+  for (const auto& [pname, pcfg] : out.project.providers) {
+    if (!pcfg.compat.has_value()) continue;
+    const auto bit = base_providers.find(pname);
+    if (bit == base_providers.end()) continue;
+    const auto& base_compat = bit->second.compat;
+    if (!base_compat.has_value()) continue;
+    out.merged.providers[pname].compat =
+        MergeCompatConfig(*base_compat, *pcfg.compat);
+  }
 
   if (base_tools && out.project.default_tools &&
       !out.project.default_tools->empty() &&
