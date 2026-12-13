@@ -263,6 +263,9 @@ struct SessionChannel::Impl {
         .bash =
             {
                 .shell_env = options.spec.shell_env,
+                .shell_path = initial_resources.settings.merged.shell_path,
+                .shell_command_prefix =
+                    initial_resources.settings.merged.shell_command_prefix,
             },
         .codemode =
             {
@@ -500,6 +503,10 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
 }
 
 pike::EventLoop& SessionChannel::Loop() noexcept { return impl_->loop; }
+
+pike::OffloadPool& SessionChannel::Offload() noexcept {
+  return *impl_->offload_pool;
+}
 
 pike::ai::ModelRuntime& SessionChannel::Models() noexcept {
   return *impl_->model_runtime;

@@ -846,6 +846,45 @@ TEST_CASE("ToolPipeline bash: exec, env isolation, spills, timeout, orphan") {
     REQUIRE(cpid > 1);
     CHECK(WaitForPidDead(ih.loop, cpid, 2s));
   }
+
+  SUBCASE("custom shell_path and shell_command_prefix config") {
+    TempDir dir;
+    const std::string custom_shell = dir.Path() + "/fake-shell.sh";
+    WriteFile(custom_shell,
+              "#!/bin/sh\necho CUSTOM_SHELL_USED\nexec /bin/sh \"$@\"\n");
+    REQUIRE(::chmod(custom_shell.c_str(), 0755) == 0);
+
+    ToolHarness custom_h{
+        {.workspace_root = dir.Path(),
+         .bash = {
+             .shell_path = custom_shell,
+             .shell_command_prefix = "export PIKE_PREFIX_TEST=from-prefix",
+         }}};
+    const auto ok = custom_h.Bash(R"({"command":"echo val=$PIKE_PREFIX_TEST"})",
+                                  "custom_sh");
+    REQUIRE(ok.success);
+    CheckContainsAll(ok.content, {"CUSTOM_SHELL_USED", "val=from-prefix"});
+
+    // Missing shell_path fails cleanly with kNotFound.
+    ToolHarness missing_h{
+        {.workspace_root = dir.Path(),
+         .bash = {.shell_path = dir.Path() + "/no-such-shell"}}};
+    const auto missing =
+        missing_h.Bash(R"({"command":"echo hi"})", "missing_sh");
+    CheckFail(missing, ErrorCode::kNotFound);
+    CheckHas(missing.error.message, "does not exist");
+
+    // Non-executable shell_path fails cleanly with kInvalidArgument.
+    const std::string non_exec = dir.Path() + "/not-exec.sh";
+    WriteFile(non_exec, "#!/bin/sh\n");
+    REQUIRE(::chmod(non_exec.c_str(), 0644) == 0);
+    ToolHarness non_exec_h{
+        {.workspace_root = dir.Path(), .bash = {.shell_path = non_exec}}};
+    const auto bad_perm =
+        non_exec_h.Bash(R"({"command":"echo hi"})", "non_exec_sh");
+    CheckFail(bad_perm, ErrorCode::kInvalidArgument);
+    CheckHas(bad_perm.error.message, "not an executable");
+  }
 }
 
 TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {

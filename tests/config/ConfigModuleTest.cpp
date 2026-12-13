@@ -544,6 +544,28 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
         R"({"default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","http_idle_timeout_ms":60000,"default_project_trust":"ask","steering_mode":"one_at_a_time","follow_up_mode":"all","compaction":{"enabled":true},"retry":{"enabled":true},"enabled_models":["anthropic/claude-sonnet-4-5"],"tui":{"default_provider":"anthropic","theme":"dark","quiet_startup":"header","double_escape_action":"tree","tree_filter_mode":"default","enable_skill_commands":true,"mode":"fullscreen","fullscreen_exit_output":"transcript","fullscreen_scrollbar":"auto","fullscreen_copy_on_select":true,"fullscreen_wheel_scroll_lines":3,"hide_thinking_block":false,"editor_padding_x":1,"output_pad":1,"autocomplete_max_visible":5,"show_hardware_cursor":false,"terminal":{"show_images":true,"image_width_cells":60,"clear_on_shrink":false,"show_terminal_progress":true},"images":{"auto_resize":true,"block_images":false}},"providers":{"local_gateway":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4000/v1","api_key_env":"LOCAL_GATEWAY_KEY","extra_headers":{"x_custom_header":"value"},"models":[{"id":"gw-pro","name":"Gateway Pro","context_window":200000,"max_output_tokens":16384,"input_modalities":["text","image"],"reasoning_levels":["low","high","xhigh"],"pricing":{"input_per_million":3.0,"output_per_million":15.0,"cache_read_per_million":0.3,"cache_write_per_million":3.75,"cache_write_1h_per_million":6.0}}]}}})");
     AssertJsonSnakeCase("config.json", saved);
   }
+
+  SUBCASE("loads, merges, and sanitizes shell_path and shell_command_prefix") {
+    wu(R"({"shell_path":"/bin/sh","shell_command_prefix":"export MY_PREFIX=user"})");
+    const auto user_only = ld(false);
+    CHECK(user_only.diagnostics.empty());
+    CHECK(user_only.merged.shell_path == std::optional<std::string>{"/bin/sh"});
+    CHECK(user_only.merged.shell_command_prefix ==
+          std::optional<std::string>{"export MY_PREFIX=user"});
+
+    wp(R"({"shell_command_prefix":"export MY_PREFIX=project"})");
+    const auto merged = ld(true);
+    CHECK(merged.diagnostics.empty());
+    CHECK(merged.merged.shell_path == std::optional<std::string>{"/bin/sh"});
+    CHECK(merged.merged.shell_command_prefix ==
+          std::optional<std::string>{"export MY_PREFIX=project"});
+
+    wu(R"({"shell_path":"   ","shell_command_prefix":""})");
+    const auto sanitized = ld(false);
+    CHECK(sanitized.diagnostics.empty());
+    CHECK_FALSE(sanitized.merged.shell_path.has_value());
+    CHECK_FALSE(sanitized.merged.shell_command_prefix.has_value());
+  }
 }
 
 TEST_CASE("Project Trust: hierarchy, overrides, lock contention, malformed") {
@@ -1034,5 +1056,77 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
              d.collision->winner_path == proj + "/.pike/themes/solar.json" &&
              d.collision->loser_path == cdir + "/themes/custom.json";
     }));
+  }
+
+  SUBCASE("respects .gitignore and .ignore for skills, prompts, and themes") {
+    const std::string ig_repo = env.Root() + "/ignored-repo";
+    CreateDirectories(ig_repo + "/.git");
+    // Workspace-level .gitignore ignores draft dirs, *.draft.md, and wip-theme.
+    // Even if .pike/ is listed, explicit resource dirs under .pike/ still scan
+    // their non-ignored entries.
+    WriteFileWithParents(ig_repo + "/.gitignore",
+                         ".pike/\ndraft-skill/\n*.draft.md\nwip-theme.json\n");
+
+    // Skills: kept, ignored by workspace .gitignore, ignored by local .ignore,
+    // and un-ignored by negation rule.
+    WriteFileWithParents(ig_repo + "/.pike/skills/kept/SKILL.md",
+                         "---\nname: kept\ndescription: kept skill\n---\nbody");
+    WriteFileWithParents(
+        ig_repo + "/.pike/skills/draft-skill/SKILL.md",
+        "---\nname: draft-skill\ndescription: ignored dir\n---\nbody");
+    WriteFileWithParents(
+        ig_repo + "/.pike/skills/local-ignored/SKILL.md",
+        "---\nname: local-ignored\ndescription: local ignore\n---\nbody");
+    WriteFileWithParents(
+        ig_repo + "/.pike/skills/keep-root.md",
+        "---\nname: keep-root\ndescription: kept root md\n---\nbody");
+    WriteFileWithParents(
+        ig_repo + "/.pike/skills/skip-root.draft.md",
+        "---\nname: skip-root\ndescription: ignored root md\n---\nbody");
+    WriteFileWithParents(
+        ig_repo + "/.pike/skills/re-included.draft.md",
+        "---\nname: re-included\ndescription: negated ignore\n---\nbody");
+    WriteFileWithParents(ig_repo + "/.pike/skills/.ignore",
+                         "local-ignored/\n!re-included.draft.md\n");
+
+    // Prompts: kept, ignored by workspace .gitignore, ignored by local .ignore.
+    WriteFileWithParents(ig_repo + "/.pike/prompts/good.md", "Good prompt");
+    WriteFileWithParents(ig_repo + "/.pike/prompts/wip.draft.md",
+                         "Draft prompt");
+    WriteFileWithParents(ig_repo + "/.pike/prompts/scratch.md",
+                         "Scratch prompt");
+    WriteFileWithParents(ig_repo + "/.pike/prompts/.ignore", "scratch.md\n");
+
+    // Themes: kept, ignored by workspace .gitignore, ignored by local
+    // .gitignore.
+    WriteFileWithParents(ig_repo + "/.pike/themes/active.json",
+                         R"({"name":"active","colors":{}})");
+    WriteFileWithParents(ig_repo + "/.pike/themes/wip-theme.json",
+                         R"({"name":"wip-theme","colors":{}})");
+    WriteFileWithParents(ig_repo + "/.pike/themes/hidden.json",
+                         R"({"name":"hidden","colors":{}})");
+    WriteFileWithParents(ig_repo + "/.pike/themes/.gitignore", "hidden.json\n");
+
+    ResourceLoader rl(
+        {.cwd = ig_repo, .config_dir = cdir, .project_trust_override = true});
+    const auto snap = rl.Reload();
+    REQUIRE(snap.has_value());
+
+    std::vector<std::string> skill_names;
+    for (const auto& s : snap->skills) skill_names.push_back(s.name);
+    CHECK(std::ranges::contains(skill_names, "kept"));
+    CHECK(std::ranges::contains(skill_names, "keep-root"));
+    CHECK(std::ranges::contains(skill_names, "re-included"));
+    CHECK_FALSE(std::ranges::contains(skill_names, "draft-skill"));
+    CHECK_FALSE(std::ranges::contains(skill_names, "local-ignored"));
+    CHECK_FALSE(std::ranges::contains(skill_names, "skip-root"));
+
+    std::vector<std::string> prompt_names;
+    for (const auto& p : snap->prompt_templates) prompt_names.push_back(p.name);
+    CHECK(prompt_names == std::vector<std::string>{"good"});
+
+    std::vector<std::string> theme_names;
+    for (const auto& t : snap->themes) theme_names.push_back(t.name);
+    CHECK(theme_names == std::vector<std::string>{"active"});
   }
 }

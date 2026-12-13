@@ -27,6 +27,9 @@ constexpr std::string_view kEnableMouse = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 constexpr std::string_view kDisableMouse = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 constexpr std::string_view kEnablePaste = "\x1b[?2004h";
 constexpr std::string_view kDisablePaste = "\x1b[?2004l";
+constexpr std::string_view kEnableColorSchemeUpdates = "\x1b[?2031h";
+constexpr std::string_view kDisableColorSchemeUpdates = "\x1b[?2031l";
+constexpr std::string_view kCellSizeQuery = "\x1b[16t";
 // Flags 5 = disambiguate (1) | alternate keys (4); omit event types (2).
 constexpr std::string_view kPushKittyKeyboard = "\x1b[>5u\x1b[?u";
 constexpr std::string_view kPopKittyKeyboard = "\x1b[<u";
@@ -776,6 +779,8 @@ void DifferentialRenderer::Start() {
     seq += kEnableMouse;
   }
   seq += kEnablePaste;
+  seq += kEnableColorSchemeUpdates;
+  seq += kCellSizeQuery;
   seq += kPushKittyKeyboard;
   if (program_status_query_pending_) seq += kProgramStatusQuery;
   seq += kDeviceAttributesQuery;
@@ -796,6 +801,7 @@ void DifferentialRenderer::AppendTeardownPrelude(std::string& out) {
   }
   program_status_supported_ = false;
   program_status_query_pending_ = false;
+  out += kDisableColorSchemeUpdates;
   out += kDisablePaste;
   if (kitty_keyboard_pushed_ || kitty_keyboard_active_)
     out += kPopKittyKeyboard;

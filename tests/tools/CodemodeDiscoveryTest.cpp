@@ -460,4 +460,57 @@ TEST_CASE(
                       "always_ok?: unknown;",
                       "never_ok?: never;"});
   }
+
+  SUBCASE("Unicode and CJK queries rank Chinese, Japanese, and Korean tools") {
+    ToolHarness h;
+    h.Register(MakeStaticDynamicTool(
+        "mcp__docs__zh_code_search", "ok", ToolExposure::kDeferred, true,
+        ToolNamespace{.name = "docs"},
+        "在代码仓库中搜索源文件和函数定义，支持正则表达式过滤。"));
+    h.Register(MakeStaticDynamicTool(
+        "mcp__docs__zh_weather", "ok", ToolExposure::kDeferred, true,
+        ToolNamespace{.name = "docs"}, "查询城市实时天气预报和空气质量指数。"));
+    h.Register(MakeStaticDynamicTool(
+        "mcp__docs__ja_invoice", "ok", ToolExposure::kDeferred, true,
+        ToolNamespace{.name = "docs"},
+        "顧客の請求書・領収書データをデータベースから検索します。"));
+    h.Register(MakeStaticDynamicTool(
+        "mcp__docs__ja_calendar", "ok", ToolExposure::kDeferred, true,
+        ToolNamespace{.name = "docs"},
+        "会議の予定表とカレンダー通知を管理します。"));
+    h.Register(MakeStaticDynamicTool(
+        "mcp__docs__ko_deploy", "ok", ToolExposure::kDeferred, true,
+        ToolNamespace{.name = "docs"},
+        "서버배포상태를확인하고롤백을실행합니다。"));
+    h.pipeline.ApplyMcpAutoActivation(true);
+
+    const auto res = h.CodeJson(R"JS(
+      const zh = await searchTools("搜索文件");
+      const zhWeather = await searchTools("天气预报");
+      const ja = await searchTools("請求書検索");
+      const jaKana = await searchTools("カレンダー予定");
+      const ko = await searchTools("서버배포");
+      return {
+        zh: zh.map(t => t.name),
+        zhWeather: zhWeather.map(t => t.name),
+        ja: ja.map(t => t.name),
+        jaKana: jaKana.map(t => t.name),
+        ko: ko.map(t => t.name),
+      };
+    )JS");
+    CHECK(FirstStr(res, "zh") == "mcp__docs__zh_code_search");
+    CHECK(FirstStr(res, "zhWeather") == "mcp__docs__zh_weather");
+    CHECK(FirstStr(res, "ja") == "mcp__docs__ja_invoice");
+    CHECK(FirstStr(res, "jaKana") == "mcp__docs__ja_calendar");
+    CHECK(FirstStr(res, "ko") == "mcp__docs__ko_deploy");
+
+    // Also verify direct `tool_search` tool handles Chinese & Japanese queries.
+    const auto ts_zh = h.Call("tool_search", R"({"query":"搜索源文件"})");
+    REQUIRE(ts_zh.success);
+    CheckHas(ts_zh.content, "mcp__docs__zh_code_search");
+
+    const auto ts_ja = h.Call("tool_search", R"({"query":"請求書データ"})");
+    REQUIRE(ts_ja.success);
+    CheckHas(ts_ja.content, "mcp__docs__ja_invoice");
+  }
 }

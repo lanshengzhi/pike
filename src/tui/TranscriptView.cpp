@@ -165,8 +165,9 @@ std::vector<std::string> RenderContentImages(
       kid = next_kitty_id++;
       if (next_kitty_id == 0) next_kitty_id = 1;
     }
-    AppendMoved(out, RenderInlineImageLines(img->data, img->mime_type, px_w,
-                                            px_h, max_cols, proto, {}, kid));
+    AppendMoved(out,
+                RenderInlineImageLines(img->data, img->mime_type, px_w, px_h,
+                                       max_cols, proto, opts.cell_dims, kid));
   }
   return out;
 }
@@ -827,7 +828,8 @@ std::vector<std::string> TranscriptView::Render(
                           opts.code_block_indent,
                           base.cwd,
                           opts.caps.images,
-                          opts.caps.hyperlinks};
+                          opts.caps.hyperlinks,
+                          opts.cell_dims};
   const HistoryFingerprint fp = MakeHistoryFingerprint(base);
   if (prefix_cache_.valid && prefix_cache_.base_key == base_key &&
       prefix_cache_.history == fp &&

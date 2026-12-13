@@ -47,6 +47,7 @@ enum class Key : std::uint8_t {
   kTerminalColorScheme,
   kTerminalKeyboardProtocol,
   kTerminalProgramStatusReply,
+  kTerminalCellSize,
   kPaste,
 };
 
@@ -75,7 +76,15 @@ struct InputEvent {
   }
 };
 
+struct CellSizeReply {
+  int width_px{0};
+  int height_px{0};
+  bool operator==(const CellSizeReply&) const = default;
+};
+
 [[nodiscard]] std::optional<int> ParseKittyKeyboardProtocolReply(
+    std::string_view sequence);
+[[nodiscard]] std::optional<CellSizeReply> ParseCellSizeReply(
     std::string_view sequence);
 
 class TerminalInputParser {

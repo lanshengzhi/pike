@@ -2,6 +2,7 @@
 
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,6 +31,58 @@ constexpr bool IsAsciiAlphaNum(unsigned char c) noexcept {
          (c >= '0' && c <= '9');
 }
 
+constexpr bool IsCjkTokenCodepoint(char32_t cp) noexcept {
+  // CJK Unified Ideographs (BMP + Extension A + Compatibility + Extensions B-I)
+  if ((cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
+      (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2FA1F) ||
+      (cp >= 0x30000 && cp <= 0x323AF)) {
+    return true;
+  }
+  // Hiragana (excluding combining/punctuation marks at 0x3040)
+  if (cp >= 0x3041 && cp <= 0x309F) return true;
+  // Katakana (excluding U+30A0 double hyphen and U+30FB middle dot),
+  // Katakana Phonetic Extensions, and Halfwidth Katakana letters.
+  if ((cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FC && cp <= 0x30FF) ||
+      (cp >= 0x31F0 && cp <= 0x31FF) || (cp >= 0xFF66 && cp <= 0xFF9F)) {
+    return true;
+  }
+  // Hangul Syllables, Jamo, and Compatibility Jamo
+  if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF) ||
+      (cp >= 0x3130 && cp <= 0x318F)) {
+    return true;
+  }
+  return false;
+}
+
+constexpr bool IsUnicodeSeparatorOrPunct(char32_t cp) noexcept {
+  if (cp == 0x00A0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 ||
+      cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF) {
+    return true;
+  }
+  if ((cp >= 0x00A1 && cp <= 0x00BF) || (cp >= 0x2000 && cp <= 0x206F) ||
+      (cp >= 0x2E00 && cp <= 0x2E7F) || (cp >= 0x3000 && cp <= 0x303F) ||
+      cp == 0x30A0 || cp == 0x30FB || (cp >= 0xFE10 && cp <= 0xFE1F) ||
+      (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF01 && cp <= 0xFF0F) ||
+      (cp >= 0xFF1A && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) ||
+      (cp >= 0xFF5B && cp <= 0xFF65)) {
+    return true;
+  }
+  return false;
+}
+
+constexpr char NormalizeFullwidthAscii(char32_t cp) noexcept {
+  if (cp >= 0xFF10 && cp <= 0xFF19) {
+    return static_cast<char>('0' + (cp - 0xFF10));
+  }
+  if (cp >= 0xFF21 && cp <= 0xFF3A) {
+    return static_cast<char>('a' + (cp - 0xFF21));
+  }
+  if (cp >= 0xFF41 && cp <= 0xFF5A) {
+    return static_cast<char>('a' + (cp - 0xFF41));
+  }
+  return '\0';
+}
+
 std::string Stem(std::string term) {
   if (term.size() > 4 && term.ends_with("ies")) {
     term.resize(term.size() - 3);
@@ -43,6 +96,36 @@ std::string Stem(std::string term) {
     term.pop_back();
   }
   return term;
+}
+
+void FlushWordRun(std::string& word, std::vector<std::string>& tokens) {
+  if (word.empty()) return;
+  if (!IsStopWord(word)) {
+    const bool all_lower_num =
+        std::all_of(word.begin(), word.end(), [](char ch) {
+          const auto u = static_cast<unsigned char>(ch);
+          return (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9');
+        });
+    if (all_lower_num) word = Stem(std::move(word));
+    if (!word.empty() && !IsStopWord(word)) tokens.push_back(std::move(word));
+  }
+  word.clear();
+}
+
+void FlushCjkRun(std::vector<std::string>& cjk_run,
+                 std::vector<std::string>& tokens) {
+  if (cjk_run.empty()) return;
+  for (const std::string& ch : cjk_run) {
+    tokens.push_back(ch);
+  }
+  for (std::size_t i = 0; i + 1U < cjk_run.size(); ++i) {
+    std::string bigram;
+    bigram.reserve(cjk_run[i].size() + cjk_run[i + 1U].size());
+    bigram.append(cjk_run[i]);
+    bigram.append(cjk_run[i + 1U]);
+    tokens.push_back(std::move(bigram));
+  }
+  cjk_run.clear();
 }
 
 std::string NormalizeExactName(std::string_view name) {
@@ -168,45 +251,57 @@ IndexedDoc IndexDocument(const ToolSearchDocument& doc,
 }  // namespace
 
 std::vector<std::string> TokenizeToolSearch(std::string_view text) {
-  std::string spaced;
-  spaced.reserve(text.size() + 16);
-  for (std::size_t i = 0; i < text.size(); ++i) {
-    const auto c = static_cast<unsigned char>(text[i]);
-    if (i > 0 && c >= 'A' && c <= 'Z') {
-      const auto prev = static_cast<unsigned char>(text[i - 1]);
-      const bool prev_ld =
-          (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9');
-      const bool camel_acron = prev >= 'A' && prev <= 'Z' &&
-                               i + 1 < text.size() && text[i + 1] >= 'a' &&
-                               text[i + 1] <= 'z';
-      if (prev_ld || camel_acron) spaced.push_back(' ');
+  std::vector<std::string> tokens;
+  std::string word;
+  std::vector<std::string> cjk_run;
+
+  for (std::size_t i = 0; i < text.size();) {
+    const auto raw = static_cast<unsigned char>(text[i]);
+    if (raw < 0x80U) {
+      FlushCjkRun(cjk_run, tokens);
+      if (i > 0 && raw >= 'A' && raw <= 'Z') {
+        const auto prev = static_cast<unsigned char>(text[i - 1U]);
+        const bool prev_ld =
+            (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9');
+        const bool camel_acron = prev >= 'A' && prev <= 'Z' &&
+                                 i + 1U < text.size() && text[i + 1U] >= 'a' &&
+                                 text[i + 1U] <= 'z';
+        if (prev_ld || camel_acron) FlushWordRun(word, tokens);
+      }
+      if (IsAsciiAlphaNum(raw)) {
+        word.push_back(pike::ToLowerAsciiChar(static_cast<char>(raw)));
+      } else {
+        FlushWordRun(word, tokens);
+      }
+      ++i;
+      continue;
     }
-    if (IsAsciiAlphaNum(c)) {
-      spaced.push_back(pike::ToLowerAsciiChar(static_cast<char>(c)));
-    } else if (c >= 0x80) {
-      spaced.push_back(static_cast<char>(c));
+
+    const std::size_t start = i;
+    char32_t cp = 0;
+    if (!pike::utf8::DecodeNext(text, i, cp)) {
+      FlushWordRun(word, tokens);
+      FlushCjkRun(cjk_run, tokens);
+      ++i;
+      continue;
+    }
+    if (IsUnicodeSeparatorOrPunct(cp)) {
+      FlushWordRun(word, tokens);
+      FlushCjkRun(cjk_run, tokens);
+    } else if (IsCjkTokenCodepoint(cp)) {
+      FlushWordRun(word, tokens);
+      cjk_run.emplace_back(text.substr(start, i - start));
+    } else if (const char fw = NormalizeFullwidthAscii(cp); fw != '\0') {
+      FlushCjkRun(cjk_run, tokens);
+      word.push_back(fw);
     } else {
-      spaced.push_back(' ');
+      FlushCjkRun(cjk_run, tokens);
+      word.append(text.substr(start, i - start));
     }
   }
 
-  std::vector<std::string> tokens;
-  for (std::size_t pos = 0; pos < spaced.size();) {
-    while (pos < spaced.size() && spaced[pos] == ' ') ++pos;
-    if (pos >= spaced.size()) break;
-    const std::size_t end = spaced.find(' ', pos);
-    std::string word = end == std::string::npos ? spaced.substr(pos)
-                                                : spaced.substr(pos, end - pos);
-    pos = end == std::string::npos ? spaced.size() : end + 1;
-    if (word.empty() || IsStopWord(word)) continue;
-    const bool all_lower_num =
-        std::all_of(word.begin(), word.end(), [](char ch) {
-          const auto u = static_cast<unsigned char>(ch);
-          return (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9');
-        });
-    if (all_lower_num) word = Stem(std::move(word));
-    if (!word.empty() && !IsStopWord(word)) tokens.push_back(std::move(word));
-  }
+  FlushWordRun(word, tokens);
+  FlushCjkRun(cjk_run, tokens);
   return tokens;
 }
 

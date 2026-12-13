@@ -243,6 +243,11 @@ struct Settings {
   QueueDeliveryMode follow_up_mode{QueueDeliveryMode::kOneAtATime};
   std::optional<std::string> http_proxy{};
   std::optional<std::uint64_t> http_idle_timeout_ms{};
+  // Optional custom shell executable path for the `bash` tool.
+  std::optional<std::string> shell_path{};
+  // Optional command prefix prepended (followed by a newline) to every `bash`
+  // tool command before execution.
+  std::optional<std::string> shell_command_prefix{};
 
   bool operator==(const Settings&) const = default;
 };

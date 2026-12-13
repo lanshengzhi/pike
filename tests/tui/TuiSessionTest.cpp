@@ -1,4 +1,5 @@
 #include "TestDsl.hpp"
+#include "pike/cli/PrintMode.hpp"
 #include "pike/tui/TuiApp.hpp"
 
 #include <array>
@@ -1668,5 +1669,247 @@ TEST_CASE(
       CHECK(nvt.vt.Contains("OSC 52 size limit"));
       sess.Stop();
     }
+  }
+}
+
+TEST_CASE(
+    "TuiSession: async @ completion, CLI @file startup, DEC 2031, CSI 16t, and "
+    "theme hot-reload") {
+  auto make_png_bytes = [](std::uint32_t w, std::uint32_t h) {
+    std::string bytes;
+    bytes.reserve(33);
+    const char sig[] = "\x89PNG\r\n\x1a\n";
+    bytes.append(sig, 8);
+    // IHDR chunk length = 13
+    bytes.push_back(0);
+    bytes.push_back(0);
+    bytes.push_back(0);
+    bytes.push_back(13);
+    bytes.append("IHDR", 4);
+    auto push_be32 = [&](std::uint32_t v) {
+      bytes.push_back(static_cast<char>((v >> 24U) & 0xFFU));
+      bytes.push_back(static_cast<char>((v >> 16U) & 0xFFU));
+      bytes.push_back(static_cast<char>((v >> 8U) & 0xFFU));
+      bytes.push_back(static_cast<char>(v & 0xFFU));
+    };
+    push_be32(w);
+    push_be32(h);
+    // Bit depth, color type, compression, filter, interlace + 4-byte CRC
+    bytes.append("\x08\x02\x00\x00\x00\x00\x00\x00\x00", 9);
+    return bytes;
+  };
+
+  SUBCASE(
+      "async gitignore-aware @ completion strips '@' and guards leading '!'") {
+    TuiHarness h;
+    const std::string ws = h.workspace.Path();
+    CreateDirectories(ws + "/.git");
+    WriteFileWithParents(ws + "/.gitignore", "secret.log\nignored_dir/\n");
+    WriteFileWithParents(ws + "/readme.md", "hello");
+    WriteFileWithParents(ws + "/secret.log", "secret");
+    WriteFileWithParents(ws + "/ignored_dir/hidden.txt", "hidden");
+    WriteFileWithParents(ws + "/!bang.txt", "bang");
+
+    // Trigger async OffloadPool scan via `@re`, then accept with Tab.
+    h.Type("@re");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("readme.md"); }));
+    CHECK_FALSE(h.vt.Contains("secret.log"));
+    h.Type("\t");
+    // '@' trigger prefix must be stripped on insertion.
+    CHECK(h.vt.Contains("readme.md"));
+    CHECK_FALSE(h.vt.Contains("@readme.md"));
+
+    // Clear editor and verify gitignored files never appear.
+    h.Type("\x15@sec");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("@sec"); }));
+    CHECK_FALSE(h.vt.Contains("secret.log"));
+
+    // Leading '!' filename from '@' completion gets prefixed with './!'.
+    h.Type("\x15@!ba");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("!bang.txt"); }));
+    h.Type("\t");
+    CHECK(h.vt.Contains("./!bang.txt"));
+    CHECK_FALSE(h.vt.Contains("@!bang.txt"));
+  }
+
+  SUBCASE("CLI @file expansion and multi-message auto-submit on TUI launch") {
+    TempDir files;
+    const std::string txt_path = files.Path() + "/snippet.txt";
+    const std::string img_path = files.Path() + "/diagram.png";
+    WriteFile(txt_path, "const answer = 42;\n");
+    WriteFile(img_path, make_png_bytes(180, 180));
+
+    const std::vector<std::string> pos = {"@" + txt_path, "@" + img_path,
+                                          "explain this", "now summarize"};
+    const auto built = pike::cli::BuildPrintInput(pos, {});
+    REQUIRE(built.has_value());
+    REQUIRE(built->prompts.size() == 2U);
+    REQUIRE(built->initial_images.size() == 1U);
+
+    TuiOptions opts = ModeOpts("fullscreen");
+    opts.initial_messages = built->prompts;
+    opts.initial_images = built->initial_images;
+
+    TuiHarness h{
+        {ChatTurn("first reply"), ChatTurn("second reply")}, opts, 100, 28};
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().prompt_runs == 2U &&
+             h.channel->Snapshot().turn_settled() &&
+             h.vt.Contains("second reply");
+    }));
+    CHECK(h.vt.Contains("first reply"));
+
+    const auto reqs = h.channel->Models().Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 2U);
+    // First turn carries expanded `<file>` text + attached PNG image.
+    bool saw_text = false, saw_image = false;
+    for (const auto& msg : reqs[0].messages) {
+      if (msg.role != ai::MessageRole::kUser) continue;
+      auto check_text = [&](std::string_view text) {
+        if (text.find("<file name=\"" + txt_path + "\">") !=
+                std::string_view::npos &&
+            text.find("const answer = 42;") != std::string_view::npos &&
+            text.find("explain this") != std::string_view::npos) {
+          saw_text = true;
+        }
+      };
+      check_text(msg.content);
+      for (const auto& blk : msg.content_blocks) {
+        if (const auto* t = std::get_if<ai::TextBlock>(&blk)) {
+          check_text(t->text);
+        } else if (const auto* img = std::get_if<ai::ImageBlock>(&blk)) {
+          if (img->mime_type == "image/png" && !img->data.empty()) {
+            saw_image = true;
+          }
+        }
+      }
+    }
+    CHECK(saw_text);
+    CHECK(saw_image);
+
+    // Second turn carries the follow-up CLI message.
+    bool saw_second = false;
+    for (const auto& msg : reqs[1].messages) {
+      if (msg.role != ai::MessageRole::kUser) continue;
+      if (msg.content.find("now summarize") != std::string::npos) {
+        saw_second = true;
+      }
+      for (const auto& blk : msg.content_blocks) {
+        if (const auto* t = std::get_if<ai::TextBlock>(&blk);
+            t && t->text.find("now summarize") != std::string::npos) {
+          saw_second = true;
+        }
+      }
+    }
+    CHECK(saw_second);
+  }
+
+  SUBCASE("DEC 2031 live dark/light switching and CSI 16t cell pixel size") {
+    ScopedEnv env_tc{"PIKE_TRUE_COLOR", "1"};
+    ScopedEnv env_img{"PIKE_IMAGE_PROTOCOL", "kitty"};
+
+    // Dark theme accent (#A798D7 = 167;152;215) vs Light theme accent
+    // (#7459B4 = 116;89;180), rendered on the startup header (`pike v...`).
+    constexpr std::string_view kDarkAccent = "\x1b[38;2;167;152;215m";
+    constexpr std::string_view kLightAccent = "\x1b[38;2;116;89;180m";
+
+    const std::string png = make_png_bytes(180, 180);
+    const std::string png_b64 =
+        pike::Base64Encode(std::span<const std::uint8_t>{
+            reinterpret_cast<const std::uint8_t*>(png.data()), png.size()});
+
+    TuiOptions opts = ModeOpts("fullscreen");
+    opts.use_theme = "light/dark";
+    opts.initial_messages = {"show picture"};
+    opts.initial_images = {
+        ai::ImageBlock{.data = png_b64, .mime_type = "image/png"}};
+
+    TuiHarness h{{ChatTurn("nice pic")}, opts, 100, 30};
+    // Startup emits DEC 2031 subscription and CSI 16t cell-size query.
+    CheckContainsAll(h.vt.RawOutput(), {"\x1b[?2031h", "\x1b[16t"});
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().turn_settled() && h.vt.Contains("nice pic");
+    }));
+
+    // Default 9x18 cell size renders 180x180 PNG as 20x10 cells in Kitty.
+    CheckHas(h.vt.RawOutput(), "c=20,r=10");
+
+    // Feed CSI 6;30;15t (height=30px, width=15px) -> 180x180 renders as 12x6.
+    h.vt.ClearRawOutput();
+    h.Type("\x1b[6;30;15t");
+    CheckHas(h.vt.RawOutput(), "c=12,r=6");
+
+    // Zero cell-size reply is silently consumed without leaking into editor.
+    h.vt.ClearRawOutput();
+    h.Type("\x1b[6;0;0t");
+    CHECK_FALSE(h.vt.Contains("6;0;0t"));
+
+    // Populate initial dark OSC 11 background.
+    h.vt.ClearRawOutput();
+    h.Type("\x1b]11;rgb:1010/1010/1010\x07");
+    CheckHas(h.vt.RawOutput(), kDarkAccent);
+
+    // Live CSI ? 997;2n (light) must switch theme AND re-query OSC 10/11
+    // even though OSC 11 was already populated.
+    h.vt.ClearRawOutput();
+    h.Type("\x1b[?997;2n");
+    CheckContainsAll(h.vt.RawOutput(),
+                     {kLightAccent, "\x1b]10;?\x07\x1b]11;?\x07"});
+
+    // Populate light OSC 11, then switch back to dark via CSI ? 997;1n.
+    h.Type("\x1b]11;rgb:f5f5/f5f5/f5f5\x07");
+    h.vt.ClearRawOutput();
+    h.Type("\x1b[?997;1n");
+    CheckContainsAll(h.vt.RawOutput(),
+                     {kDarkAccent, "\x1b]10;?\x07\x1b]11;?\x07"});
+
+    // Teardown unsubscribes DEC 2031.
+    h.vt.ClearRawOutput();
+    h.session->Stop();
+    CheckHas(h.vt.RawOutput(), "\x1b[?2031l");
+  }
+
+  SUBCASE("custom theme JSON hot-reloads via inotify on disk modification") {
+    ScopedEnv env_tc{"PIKE_TRUE_COLOR", "1"};
+    TempDir ws_dir;
+    const std::string theme_path =
+        ws_dir.Path() + "/.pike/themes/live-custom.json";
+    WriteFileWithParents(
+        theme_path,
+        R"({"name":"live-custom","appearance":"dark","colors":{"thinking_off":"#112233"}})");
+
+    TuiOptions opts = ModeOpts("fullscreen");
+    opts.use_theme = "live-custom";
+    opts.runtime.spec.cwd = ws_dir.Path();
+
+    TuiHarness h{{}, opts, 90, 24};
+    // Initial custom theme color #112233 -> RGB 17;34;51.
+    CheckHas(h.vt.RawOutput(), "\x1b[38;2;17;34;51m");
+
+    // In-place modification triggers automatic reload + redraw.
+    h.vt.ClearRawOutput();
+    WriteFile(
+        theme_path,
+        R"({"name":"live-custom","appearance":"dark","colors":{"thinking_off":"#445566"}})");
+    REQUIRE(h.WaitUntil(
+        [&] {
+          return h.vt.RawOutput().find("\x1b[38;2;68;85;102m") !=
+                 std::string::npos;
+        },
+        2s));
+
+    // Atomic rename over the theme file also triggers hot-reload.
+    h.vt.ClearRawOutput();
+    const std::string tmp_path = theme_path + ".tmp";
+    WriteFile(
+        tmp_path,
+        R"({"name":"live-custom","appearance":"dark","colors":{"thinking_off":"#778899"}})");
+    REQUIRE(::rename(tmp_path.c_str(), theme_path.c_str()) == 0);
+    REQUIRE(h.WaitUntil(
+        [&] {
+          return h.vt.RawOutput().find("\x1b[38;2;119;136;153m") !=
+                 std::string::npos;
+        },
+        2s));
   }
 }

@@ -18,6 +18,7 @@
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/support/ActiveTaskSlot.hpp"
 #include "pike/support/CancelSlot.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
@@ -30,6 +31,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <string>
@@ -122,6 +124,7 @@ class TuiController final {
                        const std::function<void()>& apply_local);
   void ApplyResolvedTheme(std::string_view selector, bool full_redraw,
                           std::string* diag_out = nullptr);
+  void SyncThemeWatcher();
 
   [[nodiscard]] const pike::config::Settings& EffectiveSettings()
       const noexcept {
@@ -167,6 +170,8 @@ class TuiController final {
     pending_images_.clear();
     pending_image_meta_.clear();
   }
+  void StageInitialImages();
+  void DispatchNextInitialMessage();
   void CopyToClipboard(std::string text, std::string success_message);
   void SyncSizeFromPort();
   void ResumeFromTerminalHandoff();
@@ -314,6 +319,10 @@ class TuiController final {
   void DeleteSession(const std::string& path, bool all_dirs);
   void AcceptCompletion(const CompletionRequest& request,
                         const CompletionItem& item, bool submit);
+  void ApplyCompletionItems(const CompletionRequest& req,
+                            std::vector<CompletionItem> items,
+                            bool allow_exact);
+  void InvalidateWorkspaceFileCache() noexcept;
   void RefreshCompletion(bool allow_exact);
   void SetTransientStatus(
       std::string message,
@@ -334,6 +343,8 @@ class TuiController final {
   TerminalColors terminal_colors_{};
   std::optional<ThemeAppearance> terminal_appearance_hint_{};
   std::string active_theme_selector_{"system"};
+  std::string active_theme_file_path_{};
+  CellDimensions cell_dims_{};
   bool user_cleared_scoped_models_{false};
   std::string status_message_{};
   StatusKind status_kind_{StatusKind::kNone};
@@ -376,12 +387,15 @@ class TuiController final {
   std::optional<PromptJumpCursor> prompt_jump_cursor_{};
 
   std::optional<GitStatusWatcher> git_watcher_{};
+  std::optional<ThemeFileWatcher> theme_watcher_{};
   LiveUserBashState live_user_bash_{};
   std::string compaction_reason_{};
   std::size_t spinner_frame_index_{0};
 
   std::vector<pike::ai::ImageBlock> pending_images_{};
   std::vector<PendingImageMeta> pending_image_meta_{};
+  std::deque<std::string> pending_initial_messages_{};
+  std::vector<pike::ai::ImageBlock> pending_initial_images_{};
   bool clipboard_read_in_flight_{false};
   std::uint64_t clipboard_paste_generation_{0};
   std::uint64_t clipboard_write_generation_{0};
@@ -391,6 +405,10 @@ class TuiController final {
   std::unordered_set<std::string> in_flight_delete_paths_{};
 
   pike::CancelSlot active_provider_op_{};
+  std::optional<WorkspaceFileIndex> workspace_file_cache_{};
+  pike::EventLoop::Deadline workspace_file_cache_expires_{};
+  std::string workspace_scan_root_{};
+  bool workspace_scan_allow_exact_{false};
   std::unordered_map<std::string, std::string> provider_unreachable_reasons_{};
   std::unordered_map<std::string, std::string> provider_probe_notes_{};
 
@@ -409,14 +427,17 @@ class TuiController final {
   };
   mutable FooterLeftCache footer_left_cache_{};
 
-  // RAII timers and frame scheduler declared last so reverse destruction
-  // cancels all pending callbacks before controller state is torn down.
+  // RAII timers, task slots, and frame scheduler declared last so reverse
+  // destruction cancels all pending callbacks before controller state is torn
+  // down.
+  pike::ActiveTaskSlot workspace_scan_slot_{};
   pike::ScopedLoopTimer status_timer_{};
   pike::ScopedLoopTimer esc_timer_{};
   pike::ScopedLoopTimer progress_timer_{};
   pike::ScopedLoopTimer flash_timer_{};
   pike::ScopedLoopTimer spinner_timer_{};
   pike::ScopedLoopTimer interrupt_retry_timer_{};
+  pike::ScopedLoopTimer initial_msg_timer_{};
 
   std::uint64_t render_generation_{0};
   RenderScheduler render_scheduler_;

@@ -526,6 +526,7 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
       flash_timer_(channel_.Loop()),
       spinner_timer_(channel_.Loop()),
       interrupt_retry_timer_(channel_.Loop()),
+      initial_msg_timer_(channel_.Loop()),
       render_scheduler_(
           RenderScheduler::Callbacks{
               .schedule_timer =
@@ -547,6 +548,10 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
     editor_.SetText(options.initial_prompt, kEditorEnd);
     ResetHistoryCursor(history_cursor_, history_);
   }
+  for (const std::string& msg : options.initial_messages) {
+    pending_initial_messages_.push_back(msg);
+  }
+  pending_initial_images_ = options.initial_images;
 }
 
 TuiController::~TuiController() { CancelTimersAndOps(/*include_flash=*/false); }
@@ -558,6 +563,7 @@ void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
   CancelPendingSessionDeletes();
   active_provider_op_.Cancel();
   active_model_refresh_op_.Cancel();
+  InvalidateWorkspaceFileCache();
   if (include_flash)
     CancelFlashTimer();
   else
@@ -566,6 +572,7 @@ void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
   esc_timer_.Cancel();
   progress_timer_.Cancel();
   interrupt_retry_timer_.Cancel();
+  initial_msg_timer_.Cancel();
 }
 
 void TuiController::ResetClipboardState() noexcept {
@@ -612,6 +619,7 @@ void TuiController::Start() {
   progress_timer_.Cancel();
   esc_timer_.Cancel();
   interrupt_retry_timer_.Cancel();
+  initial_msg_timer_.Cancel();
   resting_program_status_ = {.state = ProgramStatusState::kIdle};
   last_program_status_report_.reset();
   oauth_blocked_server_.reset();
@@ -621,6 +629,7 @@ void TuiController::Start() {
   ClearStatus();
   ClearPendingImages();
   ResetClipboardState();
+  InvalidateWorkspaceFileCache();
   base_ = channel_.Snapshot();
   history_.SeedFromRecords(base_);
   ResetHistoryCursor(history_cursor_, history_);
@@ -677,6 +686,7 @@ void TuiController::Start() {
           StatusKind::kNoReadyProviders);
     }
     Render();
+    DispatchNextInitialMessage();
   }
 }
 
@@ -767,6 +777,9 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
     active_theme_selector_ = *s.tui.theme;
   }
 
+  if (is_reload) {
+    InvalidateWorkspaceFileCache();
+  }
   std::string theme_diag;
   ApplyResolvedTheme(active_theme_selector_, /*full_redraw=*/false,
                      &theme_diag);
@@ -808,8 +821,21 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
     case pike::session::RunOutcome::kCompleted:
       ClearStatus();
       resting_program_status_ = {.state = ProgramStatusState::kDone};
+      if (!pending_initial_messages_.empty() && !exit_requested_) {
+        const auto weak = lifetime_.Weak();
+        initial_msg_timer_.ScheduleAfter(pike::EventLoop::Milliseconds{0},
+                                         [weak]() {
+                                           auto* self = weak.Get();
+                                           if (!self || self->exit_requested_)
+                                             return;
+                                           self->DispatchNextInitialMessage();
+                                         });
+      }
       break;
     case pike::session::RunOutcome::kAborted:
+      pending_initial_messages_.clear();
+      pending_initial_images_.clear();
+      initial_msg_timer_.Cancel();
       SetTransientStatus("aborted");
       resting_program_status_ = {.state = ProgramStatusState::kIdle};
       if (!HasTrailingTerminalAssistantRecord(base_, "aborted")) {
@@ -818,6 +844,9 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       }
       break;
     case pike::session::RunOutcome::kError:
+      pending_initial_messages_.clear();
+      pending_initial_images_.clear();
+      initial_msg_timer_.Cancel();
       SetPersistentStatus(p.error_code + ": " + p.error_message);
       resting_program_status_ = {
           .state = ProgramStatusState::kError,
@@ -838,8 +867,12 @@ void TuiController::HandleSessionReplaced(
     const pike::session::SessionReplaced& p) {
   port_.SetKeepAwake(false);
   pending_prompt_.clear();
+  pending_initial_messages_.clear();
+  pending_initial_images_.clear();
+  initial_msg_timer_.Cancel();
   ClearPendingImages();
   ResetClipboardState();
+  InvalidateWorkspaceFileCache();
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
   ClearOAuthBlocked();
@@ -1183,17 +1216,47 @@ void TuiController::HandleInputEvent(const InputEvent& event) {
       return;
     case Key::kTerminalProgramStatusReply:
       return renderer_.OnProgramStatusReply();
-    case Key::kTerminalColorScheme:
-      terminal_appearance_hint_ = event.text == "light"
-                                      ? ThemeAppearance::kLight
-                                      : ThemeAppearance::kDark;
-      if ((active_theme_selector_ == "system" ||
-           active_theme_selector_.find('/') != std::string::npos) &&
-          !terminal_colors_.background) {
-        ApplyResolvedTheme(active_theme_selector_, /*full_redraw=*/true);
-        Render();
+    case Key::kTerminalCellSize:
+      if (const auto dims = ParseCellSizeReply(event.text)) {
+        if (cell_dims_.width_px != dims->width_px ||
+            cell_dims_.height_px != dims->height_px) {
+          cell_dims_ = {.width_px = dims->width_px,
+                        .height_px = dims->height_px};
+          transcript_.InvalidateAll();
+          renderer_.RequestFullRedraw();
+          Render();
+        }
       }
       return;
+    case Key::kTerminalColorScheme: {
+      const ThemeAppearance next_hint = event.text == "light"
+                                            ? ThemeAppearance::kLight
+                                            : ThemeAppearance::kDark;
+      const bool appearance_changed =
+          !terminal_colors_.background.has_value() ||
+          DetectTerminalAppearance(*terminal_colors_.background,
+                                   terminal_colors_.foreground) != next_hint;
+      const bool hint_changed = terminal_appearance_hint_ != next_hint;
+      terminal_appearance_hint_ = next_hint;
+      if (appearance_changed) {
+        terminal_colors_ = {};
+        pending_palette_.fill(std::nullopt);
+      }
+      if (active_theme_selector_.empty() ||
+          active_theme_selector_ == "system" ||
+          active_theme_selector_.find('/') != std::string::npos) {
+        if (appearance_changed) {
+          ApplyResolvedTheme(active_theme_selector_, /*full_redraw=*/true);
+          Render();
+          renderer_.WriteRaw(
+              TerminalColorQuerySequence(/*include_da_sentinel=*/false));
+        } else if (hint_changed) {
+          renderer_.WriteRaw(
+              TerminalColorQuerySequence(/*include_da_sentinel=*/false));
+        }
+      }
+      return;
+    }
     case Key::kMouse:
       return HandleMouse(event.mouse);
     default:
@@ -1751,6 +1814,46 @@ void TuiController::ClearEditor() {
   overlays_.CloseCompletion();
 }
 
+void TuiController::StageInitialImages() {
+  if (pending_initial_images_.empty()) return;
+  auto imgs = std::move(pending_initial_images_);
+  pending_initial_images_.clear();
+  if (EffectiveSettings().tui.images.block_images) {
+    SetPersistentStatus(
+        "initial images blocked by settings (tui.images.block_images=true)");
+    return;
+  }
+  for (auto& img : imgs) {
+    PendingImageMeta meta{};
+    if (auto decoded = pike::Base64Decode(img.data)) {
+      meta.byte_size = decoded->size();
+      const std::span<const std::uint8_t> bytes{
+          reinterpret_cast<const std::uint8_t*>(decoded->data()),
+          decoded->size()};
+      if (const auto dims = pike::ParseImageDimensions(bytes, img.mime_type)) {
+        meta.width = dims->width;
+        meta.height = dims->height;
+      }
+    }
+    pending_images_.push_back(std::move(img));
+    pending_image_meta_.push_back(meta);
+  }
+}
+
+void TuiController::DispatchNextInitialMessage() {
+  if (pending_initial_messages_.empty()) {
+    if (!pending_initial_images_.empty()) {
+      StageInitialImages();
+      Render();
+    }
+    return;
+  }
+  std::string msg = std::move(pending_initial_messages_.front());
+  pending_initial_messages_.pop_front();
+  StageInitialImages();
+  SubmitPromptLine(msg, pike::session::PromptDelivery::kSteer);
+}
+
 void TuiController::StartClipboardPaste() {
   const bool closed = overlays_.IsCompletionOpen();
   overlays_.CloseCompletion();
@@ -2166,6 +2269,8 @@ void TuiController::OnLiveStateStart() {
       self->render_scheduler_.Schedule();
     }
   });
+  theme_watcher_.emplace(channel_.Loop());
+  SyncThemeWatcher();
   SyncSpinnerTimer();
 }
 
@@ -2175,6 +2280,7 @@ void TuiController::OnLiveStateStop() noexcept {
   live_user_bash_ = {};
   compaction_reason_.clear();
   git_watcher_.reset();
+  theme_watcher_.reset();
 }
 
 void TuiController::OnLiveStateSessionChanged() {
@@ -2252,6 +2358,7 @@ void TuiController::RenderFrameNow() {
       .output_pad = static_cast<int>(s.tui.output_pad),
       .code_block_indent = s.tui.markdown.code_block_indent,
       .caps = caps_,
+      .cell_dims = cell_dims_,
       .live_user_bash = live_user_bash_.active ? &live_user_bash_ : nullptr,
       .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
   FrameInput frame{.theme = &theme_};

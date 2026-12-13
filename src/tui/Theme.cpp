@@ -5,12 +5,19 @@
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <numbers>
 #include <optional>
 #include <string>
@@ -473,10 +480,11 @@ ThemeAppearance DetectTerminalAppearance(RgbColor bg,
   return wc >= bc ? ThemeAppearance::kDark : ThemeAppearance::kLight;
 }
 
-std::string TerminalColorQuerySequence() {
+std::string TerminalColorQuerySequence(bool include_da_sentinel) {
   std::string q = "\x1b]10;?\x07\x1b]11;?\x07";
   for (int i = 0; i < 16; ++i) q += "\x1b]4;" + std::to_string(i) + ";?\x07";
-  return q + "\x1b[c";
+  if (include_da_sentinel) q += "\x1b[c";
+  return q;
 }
 
 std::optional<OscColorReply> ParseOscColorResponse(std::string_view seq) {
@@ -837,7 +845,9 @@ Theme Theme::Resolve(
     std::string_view selector,
     const std::vector<pike::config::ThemeResource>& available_themes,
     const TerminalColors& terminal_colors, bool true_color,
-    std::string* diag_out, std::optional<ThemeAppearance> hint) {
+    std::string* diag_out, std::optional<ThemeAppearance> hint,
+    std::string* resolved_file_path_out) {
+  if (resolved_file_path_out) resolved_file_path_out->clear();
   auto target = pike::TrimAscii(selector);
   if (target.empty()) target = "system";
   if (const auto sl = target.find('/'); sl != std::string_view::npos) {
@@ -854,6 +864,7 @@ Theme Theme::Resolve(
   if (target == "light") return Light(true_color);
   for (const auto& rt : available_themes) {
     if (rt.name != target) continue;
+    if (resolved_file_path_out) *resolved_file_path_out = rt.file_path;
     std::vector<std::string> w;
     if (auto loaded = LoadFromFile(rt.file_path, true_color, &w)) {
       if (diag_out && !w.empty()) *diag_out = JoinStrings(w, "; ");
@@ -924,6 +935,108 @@ ThemeToken Theme::ThinkingBorderToken(std::string_view lvl) const noexcept {
     if (name == lvl) return tok;
   }
   return ThemeToken::kThinkingOff;
+}
+
+ThemeFileWatcher::ThemeFileWatcher(pike::EventLoop& loop)
+    : loop_(loop), debounce_timer_(loop) {}
+
+void ThemeFileWatcher::Stop() noexcept {
+  lifetime_.Invalidate();
+  (void)debounce_timer_.Cancel();
+  ClearWatch();
+  watched_path_.clear();
+  target_filename_.clear();
+  on_change_ = {};
+}
+
+void ThemeFileWatcher::ClearWatch() noexcept {
+  if (!inotify_fd_.Valid()) return;
+  if (dir_wd_ >= 0) {
+    (void)::inotify_rm_watch(inotify_fd_.Get(), std::exchange(dir_wd_, -1));
+  }
+  (void)loop_.RemoveFd(inotify_fd_.Get());
+  (void)inotify_fd_.Close();
+}
+
+void ThemeFileWatcher::Watch(std::string_view file_path,
+                             ChangeCallback on_change) {
+  if (file_path.empty()) {
+    Stop();
+    return;
+  }
+  if (watched_path_ == file_path && inotify_fd_.Valid() && dir_wd_ >= 0) {
+    on_change_ = std::move(on_change);
+    return;
+  }
+  Stop();
+  const std::filesystem::path p{file_path};
+  const std::string dir = p.parent_path().string();
+  const std::string fname = p.filename().string();
+  if (dir.empty() || fname.empty()) return;
+
+  inotify_fd_.Reset(::inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  if (!inotify_fd_) return;
+  constexpr std::uint32_t kMask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |
+                                  IN_DELETE | IN_MODIFY | IN_ATTRIB;
+  dir_wd_ = ::inotify_add_watch(inotify_fd_.Get(), dir.c_str(), kMask);
+  if (dir_wd_ < 0) {
+    (void)inotify_fd_.Close();
+    return;
+  }
+  lifetime_.Reset(this);
+  watched_path_ = std::string{file_path};
+  target_filename_ = fname;
+  on_change_ = std::move(on_change);
+  if (!loop_.RegisterFd(inotify_fd_.Get(), EPOLLIN,
+                        [w = lifetime_.Weak()](std::uint32_t) {
+                          if (auto* self = w.Get()) self->OnInotifyReadable();
+                        })) {
+    Stop();
+  }
+}
+
+void ThemeFileWatcher::OnInotifyReadable() {
+  if (!inotify_fd_.Valid()) return;
+  bool relevant = false;
+  alignas(struct inotify_event) std::array<char, 4096> buf{};
+  for (;;) {
+    const ssize_t n = ::read(inotify_fd_.Get(), buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    for (ssize_t off = 0;
+         off + static_cast<ssize_t>(sizeof(struct inotify_event)) <= n;) {
+      struct inotify_event ev{};
+      std::memcpy(&ev, buf.data() + off, sizeof(ev));
+      std::string_view name;
+      if (ev.len > 0 && off + static_cast<ssize_t>(sizeof(ev) + ev.len) <= n) {
+        const char* raw = buf.data() + off + sizeof(ev);
+        const char* nul =
+            static_cast<const char*>(std::memchr(raw, '\0', ev.len));
+        name = {raw, nul ? static_cast<std::size_t>(nul - raw) : ev.len};
+      }
+      if ((ev.mask & IN_Q_OVERFLOW) != 0 ||
+          (dir_wd_ >= 0 && ev.wd == dir_wd_ &&
+           (name.empty() || name == target_filename_ ||
+            (ev.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0))) {
+        relevant = true;
+      }
+      off += static_cast<ssize_t>(sizeof(ev) + ev.len);
+    }
+  }
+  if (relevant) ScheduleNotify();
+}
+
+void ThemeFileWatcher::ScheduleNotify() {
+  debounce_timer_.ScheduleAfter(pike::EventLoop::Milliseconds{50},
+                                [w = lifetime_.Weak()]() {
+                                  auto* self = w.Get();
+                                  if (!self || !self->on_change_) return;
+                                  auto cb = self->on_change_;
+                                  cb();
+                                });
 }
 
 }  // namespace pike::tui

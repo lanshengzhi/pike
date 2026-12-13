@@ -59,6 +59,19 @@ struct FileSearchLimits {
   std::size_t max_results{50};
 };
 
+struct WorkspaceFileEntry {
+  std::string relative{};
+  std::string insert{};
+  bool directory{false};
+};
+
+struct WorkspaceFileIndex {
+  std::string root{};
+  int max_entries{0};
+  int max_depth{0};
+  std::vector<WorkspaceFileEntry> entries{};
+};
+
 [[nodiscard]] std::optional<CompletionRequest> DetectCompletion(
     std::string_view text, std::size_t cursor);
 
@@ -70,6 +83,16 @@ struct ExtraSlashCommand {
 [[nodiscard]] std::vector<CompletionItem> CompleteSlashCommands(
     std::string_view prefix,
     std::span<const ExtraSlashCommand> extra_commands = {});
+
+// Pure filesystem scan respecting `.gitignore` / `.ignore` rules. Safe to run
+// off the UI thread on `pike::OffloadPool`.
+[[nodiscard]] WorkspaceFileIndex ScanWorkspaceFiles(
+    std::string_view workspace_root, const FileSearchLimits& limits);
+
+// Pure fuzzy ranking against a pre-scanned workspace index.
+[[nodiscard]] std::vector<CompletionItem> FilterWorkspaceFiles(
+    std::string_view query, const WorkspaceFileIndex& index,
+    std::size_t max_results);
 
 [[nodiscard]] std::vector<CompletionItem> CompleteFilePaths(
     std::string_view prefix, const std::string& workspace_root,

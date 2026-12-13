@@ -84,6 +84,7 @@ struct TranscriptRenderOptions {
   int output_pad{1};
   std::string code_block_indent{"  "};
   TerminalCapabilities caps{};
+  CellDimensions cell_dims{};
   const LiveUserBashState* live_user_bash{nullptr};
   int tail_only_min_rows{0};
 };
@@ -163,6 +164,7 @@ class TranscriptView {
     std::string workspace_root{};
     ImageProtocol image_protocol{ImageProtocol::kNone};
     bool hyperlinks{false};
+    CellDimensions cell_dims{};
     bool operator==(const CacheKey&) const = default;
   };
   struct CachedEntry {

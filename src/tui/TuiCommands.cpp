@@ -4,6 +4,7 @@
 #include "TextLayout.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/Task.hpp"
 
 #include <algorithm>
@@ -536,12 +537,33 @@ bool TuiController::PersistSettings(Patch patch,
   return true;
 }
 
+void TuiController::SyncThemeWatcher() {
+  if (!theme_watcher_) return;
+  if (active_theme_file_path_.empty()) {
+    theme_watcher_->Stop();
+    return;
+  }
+  const auto weak = lifetime_.Weak();
+  theme_watcher_->Watch(active_theme_file_path_, [weak]() {
+    auto* self = weak.Get();
+    if (!self || self->exit_requested_) return;
+    std::string diag;
+    self->ApplyResolvedTheme(self->active_theme_selector_, /*full_redraw=*/true,
+                             &diag);
+    if (!diag.empty()) self->SetTransientStatus(std::move(diag));
+    self->Render();
+  });
+}
+
 void TuiController::ApplyResolvedTheme(std::string_view selector,
                                        bool full_redraw,
                                        std::string* diag_out) {
-  theme_ =
-      Theme::Resolve(selector, base_.resources.themes, terminal_colors_,
-                     caps_.true_color, diag_out, terminal_appearance_hint_);
+  std::string resolved_path;
+  theme_ = Theme::Resolve(selector, base_.resources.themes, terminal_colors_,
+                          caps_.true_color, diag_out, terminal_appearance_hint_,
+                          &resolved_path);
+  active_theme_file_path_ = std::move(resolved_path);
+  SyncThemeWatcher();
   transcript_.InvalidateAll();
   RefreshStartupHeader();
   if (full_redraw) renderer_.RequestFullRedraw();
@@ -841,35 +863,107 @@ void TuiController::SelectModelByPattern(const std::string& pattern) {
 
 // ---- Completion, Prompt Submission & Declarative Slash Commands -----------
 
+namespace {
+
+pike::Task<pike::Result<WorkspaceFileIndex>> ScanWorkspaceFilesTask(
+    pike::OffloadPool& pool, std::string root, FileSearchLimits limits,
+    pike::CancelToken token) {
+  co_return co_await pool.Run(
+      [r = std::move(root), limits]() -> pike::Result<WorkspaceFileIndex> {
+        return ScanWorkspaceFiles(r, limits);
+      },
+      std::move(token));
+}
+
+}  // namespace
+
+void TuiController::InvalidateWorkspaceFileCache() noexcept {
+  workspace_scan_slot_.Cancel();
+  workspace_scan_root_.clear();
+  workspace_scan_allow_exact_ = false;
+  workspace_file_cache_.reset();
+  workspace_file_cache_expires_ = {};
+}
+
+void TuiController::ApplyCompletionItems(const CompletionRequest& req,
+                                         std::vector<CompletionItem> items,
+                                         bool allow_exact) {
+  if (items.empty()) return overlays_.CloseCompletion();
+  const bool exact_slash =
+      req.kind == CompletionRequest::Kind::kSlashCommand &&
+      items.front().insert == req.token &&
+      std::none_of(items.begin() + 1, items.end(), [&](const auto& it) {
+        return it.insert.starts_with(req.token);
+      });
+  if (!allow_exact &&
+      (exact_slash ||
+       std::none_of(items.begin(), items.end(),
+                    [&](const auto& it) { return it.insert != req.token; }))) {
+    return overlays_.CloseCompletion();
+  }
+  overlays_.OpenCompletion(req, std::move(items));
+}
+
 void TuiController::RefreshCompletion(bool allow_exact) {
   if (overlays_.IsModalOpen()) return;
   const auto req = DetectCompletion(editor_.text(), editor_.cursor());
   if (!req) return overlays_.CloseCompletion();
-  std::vector<CompletionItem> items;
   if (req->kind == CompletionRequest::Kind::kSlashCommand) {
     const auto rcs = pike::session::ListResourceCommands(base_);
     std::vector<ExtraSlashCommand> extras;
     extras.reserve(rcs.size());
     for (const auto& rc : rcs) extras.push_back({rc.name, rc.description});
-    items = CompleteSlashCommands(req->token, extras);
-  } else {
-    items = CompleteFilePaths(req->token, std::string{channel_.WorkspaceRoot()},
-                              completion_limits_);
+    return ApplyCompletionItems(*req, CompleteSlashCommands(req->token, extras),
+                                allow_exact);
   }
-  if (items.empty()) return overlays_.CloseCompletion();
-  const bool exact_slash =
-      req->kind == CompletionRequest::Kind::kSlashCommand &&
-      items.front().insert == req->token &&
-      std::none_of(items.begin() + 1, items.end(), [&](const auto& it) {
-        return it.insert.starts_with(req->token);
+  const std::string ws_root{channel_.WorkspaceRoot()};
+  const bool explicit_path =
+      !req->token.empty() &&
+      (req->token.front() == '/' || req->token.front() == '~' ||
+       req->token.front() == '.' ||
+       (!req->at_prefix && req->token.find('/') != std::string::npos));
+  if (explicit_path) {
+    return ApplyCompletionItems(
+        *req, CompleteFilePaths(req->token, ws_root, completion_limits_),
+        allow_exact);
+  }
+  if (ws_root.empty()) return overlays_.CloseCompletion();
+  const auto now = pike::EventLoop::Now();
+  if (workspace_file_cache_ && workspace_file_cache_->root == ws_root &&
+      now < workspace_file_cache_expires_) {
+    return ApplyCompletionItems(
+        *req,
+        FilterWorkspaceFiles(req->token, *workspace_file_cache_,
+                             completion_limits_.max_results),
+        allow_exact);
+  }
+  if (workspace_scan_slot_.Active() && workspace_scan_root_ == ws_root) {
+    workspace_scan_allow_exact_ = workspace_scan_allow_exact_ || allow_exact;
+    return;
+  }
+  workspace_scan_root_ = ws_root;
+  workspace_scan_allow_exact_ = allow_exact;
+  const FileSearchLimits limits = completion_limits_;
+  const auto weak = lifetime_.Weak();
+  auto& offload = channel_.Offload();
+  (void)workspace_scan_slot_.Start(
+      channel_.Loop(),
+      [&offload, ws_root, limits](pike::CancelToken tok) {
+        return ScanWorkspaceFilesTask(offload, ws_root, limits, std::move(tok));
+      },
+      [weak, ws_root](pike::Result<WorkspaceFileIndex> res) {
+        auto* self = weak.Get();
+        if (!self || self->exit_requested_) return;
+        const bool want_exact =
+            std::exchange(self->workspace_scan_allow_exact_, false);
+        self->workspace_scan_root_.clear();
+        if (!res || self->channel_.WorkspaceRoot() != ws_root) return;
+        self->workspace_file_cache_ = std::move(*res);
+        self->workspace_file_cache_expires_ =
+            pike::EventLoop::Now() + std::chrono::seconds{5};
+        self->RefreshCompletion(want_exact);
+        self->Render();
       });
-  if (!allow_exact &&
-      (exact_slash ||
-       std::none_of(items.begin(), items.end(),
-                    [&](const auto& it) { return it.insert != req->token; }))) {
-    return overlays_.CloseCompletion();
-  }
-  overlays_.OpenCompletion(*req, std::move(items));
 }
 
 void TuiController::SubmitPromptLine(const std::string& line,

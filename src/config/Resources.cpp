@@ -185,8 +185,8 @@ struct NamedResourceSpec {
   bool dedup_real_paths{false};
   void (*load_file)(const std::string&, ResourceScope, std::vector<T>&,
                     std::vector<ResourceDiagnostic>&){nullptr};
-  void (*scan_dir)(const std::string&, ResourceScope, std::vector<T>&,
-                   std::vector<ResourceDiagnostic>&){nullptr};
+  void (*scan_dir)(const std::string&, const std::string&, ResourceScope,
+                   std::vector<T>&, std::vector<ResourceDiagnostic>&){nullptr};
 };
 
 template <typename T>
@@ -232,17 +232,24 @@ void DiscoverNamedResources(const DiscoveryRequest& req,
   auto scan_dir = [&](const std::string& dir, ResourceScope scope) {
     collect([&](std::vector<T>& out, std::vector<ResourceDiagnostic>& diags) {
       if (spec.scan_dir != nullptr) {
-        spec.scan_dir(dir, scope, out, diags);
+        spec.scan_dir(dir, resolved_cwd, scope, out, diags);
         return;
       }
+      GitIgnoreStack ig;
+      if (!resolved_cwd.empty() && IsPathWithin(resolved_cwd, dir)) {
+        ig.LoadAncestors(dir, resolved_cwd);
+      }
+      const std::size_t pushed = ig.PushDirectory(dir, "");
       for (const auto& entry : ReadSortedDirEntries(dir)) {
         const std::string fname = entry.path().filename().string();
         if (!fname.empty() && fname.front() != '.' &&
             fname.ends_with(spec.file_extension) &&
-            IsRegularFile(entry.path())) {
+            IsRegularFile(entry.path()) &&
+            !ig.IsIgnored(fname, fname, /*is_dir=*/false)) {
           spec.load_file(entry.path().string(), scope, out, diags);
         }
       }
+      ig.Pop(pushed);
     });
   };
 
@@ -437,16 +444,22 @@ void LoadSkillFromFile(const std::string& file_path, ResourceScope scope,
            fm.GetBool("disable-model-invocation").value_or(false)});
 }
 
-void ScanSkillsDir(const std::string& dir, ResourceScope scope,
-                   bool include_root_files, int depth,
-                   std::vector<Skill>& skills_out,
+void ScanSkillsDir(const std::string& dir, const std::string& rel_dir,
+                   ResourceScope scope, bool include_root_files, int depth,
+                   GitIgnoreStack& ig, std::vector<Skill>& skills_out,
                    std::vector<ResourceDiagnostic>& diags_out) {
   if (depth > 16) return;
+  const std::size_t pushed = ig.PushDirectory(dir, rel_dir);
   const auto entries = ReadSortedDirEntries(dir);
   for (const auto& entry : entries) {
     if (entry.path().filename() == "SKILL.md" && IsRegularFile(entry.path())) {
-      LoadSkillFromFile(entry.path().string(), scope, skills_out, diags_out);
-      return;
+      const std::string rel_file =
+          rel_dir.empty() ? std::string{"SKILL.md"} : (rel_dir + "/SKILL.md");
+      if (!ig.IsIgnored(rel_file, "SKILL.md", /*is_dir=*/false)) {
+        LoadSkillFromFile(entry.path().string(), scope, skills_out, diags_out);
+        ig.Pop(pushed);
+        return;
+      }
     }
   }
   for (const auto& entry : entries) {
@@ -454,20 +467,31 @@ void ScanSkillsDir(const std::string& dir, ResourceScope scope,
     if (fname.empty() || fname.front() == '.' || fname == "node_modules") {
       continue;
     }
-    if (IsDirectory(entry.path())) {
-      ScanSkillsDir(entry.path().string(), scope, false, depth + 1, skills_out,
-                    diags_out);
+    const bool is_dir = IsDirectory(entry.path());
+    const std::string rel_entry =
+        rel_dir.empty() ? fname : (rel_dir + "/" + fname);
+    if (ig.IsIgnored(rel_entry, fname, is_dir)) {
+      continue;
+    }
+    if (is_dir) {
+      ScanSkillsDir(entry.path().string(), rel_entry, scope, false, depth + 1,
+                    ig, skills_out, diags_out);
     } else if (include_root_files && fname.ends_with(".md") &&
                IsRegularFile(entry.path())) {
       LoadSkillFromFile(entry.path().string(), scope, skills_out, diags_out);
     }
   }
+  ig.Pop(pushed);
 }
 
-void ScanSkillsDirRoot(const std::string& dir, ResourceScope scope,
-                       std::vector<Skill>& skills_out,
+void ScanSkillsDirRoot(const std::string& dir, const std::string& cwd,
+                       ResourceScope scope, std::vector<Skill>& skills_out,
                        std::vector<ResourceDiagnostic>& diags_out) {
-  ScanSkillsDir(dir, scope, true, 0, skills_out, diags_out);
+  GitIgnoreStack ig;
+  if (!cwd.empty() && IsPathWithin(cwd, dir)) {
+    ig.LoadAncestors(dir, cwd);
+  }
+  ScanSkillsDir(dir, "", scope, true, 0, ig, skills_out, diags_out);
 }
 
 std::string EscapeXml(std::string_view text) {
@@ -599,6 +623,307 @@ std::vector<std::string> MergeSettingsResourcePaths(
 }
 
 }  // namespace res_detail
+
+namespace res_detail {
+
+constexpr std::size_t kMaxIgnoreFileBytes = std::size_t{256} * 1024U;
+constexpr std::array<std::string_view, 3> kIgnoreFileNames = {
+    ".gitignore", ".ignore", ".fdignore"};
+
+bool MatchCharClass(std::string_view pat, std::size_t& idx, char ch) noexcept {
+  if (ch == '/') return false;
+  std::size_t i = idx + 1U;
+  if (i >= pat.size()) return false;
+  bool negate = false;
+  if (pat[i] == '!' || pat[i] == '^') {
+    negate = true;
+    ++i;
+  }
+  bool matched = false;
+  bool first = true;
+  while (i < pat.size() && (first || pat[i] != ']')) {
+    first = false;
+    const char start_ch = pat[i++];
+    if (i + 1U < pat.size() && pat[i] == '-' && pat[i + 1U] != ']') {
+      const char end_ch = pat[i + 1U];
+      i += 2U;
+      if (static_cast<unsigned char>(ch) >=
+              static_cast<unsigned char>(start_ch) &&
+          static_cast<unsigned char>(ch) <=
+              static_cast<unsigned char>(end_ch)) {
+        matched = true;
+      }
+    } else if (ch == start_ch) {
+      matched = true;
+    }
+  }
+  if (i >= pat.size() || pat[i] != ']') return false;
+  idx = i;
+  return negate ? !matched : matched;
+}
+
+void StepGlobDoubleStar(bool slash_after, std::string_view text,
+                        const std::vector<std::uint8_t>& prev,
+                        std::vector<std::uint8_t>& curr) noexcept {
+  const std::size_t tlen = text.size();
+  bool seen = false;
+  for (std::size_t j = 0; j <= tlen; ++j) {
+    if (prev[j] != 0U) {
+      seen = true;
+      curr[j] = 1U;
+    }
+    if (!seen) continue;
+    if (!slash_after || (j > 0U && text[j - 1U] == '/')) curr[j] = 1U;
+  }
+}
+
+void StepGlobSingleStar(std::string_view text,
+                        const std::vector<std::uint8_t>& prev,
+                        std::vector<std::uint8_t>& curr) noexcept {
+  const std::size_t tlen = text.size();
+  for (std::size_t j = 0; j <= tlen; ++j) {
+    if (prev[j] != 0U) curr[j] = 1U;
+    if (j > 0U && curr[j - 1U] != 0U && text[j - 1U] != '/') curr[j] = 1U;
+  }
+}
+
+void StepGlobBracket(std::string_view pat, std::size_t& idx,
+                     std::string_view text,
+                     const std::vector<std::uint8_t>& prev,
+                     std::vector<std::uint8_t>& curr) noexcept {
+  const std::size_t plen = pat.size();
+  const std::size_t tlen = text.size();
+  std::size_t close_idx = std::string_view::npos;
+  for (std::size_t k = idx + 2U; k < plen; ++k) {
+    if (pat[k] == ']') {
+      close_idx = k;
+      break;
+    }
+  }
+  if (close_idx == std::string_view::npos) {
+    for (std::size_t j = 0; j < tlen; ++j) {
+      if (prev[j] != 0U && text[j] == '[') curr[j + 1U] = 1U;
+    }
+    return;
+  }
+  for (std::size_t j = 0; j < tlen; ++j) {
+    if (prev[j] == 0U) continue;
+    std::size_t probe = idx;
+    if (MatchCharClass(pat, probe, text[j])) curr[j + 1U] = 1U;
+  }
+  idx = close_idx;
+}
+
+void StepGlobLiteral(char lit, bool is_question, std::string_view text,
+                     const std::vector<std::uint8_t>& prev,
+                     std::vector<std::uint8_t>& curr) noexcept {
+  const std::size_t tlen = text.size();
+  for (std::size_t j = 0; j < tlen; ++j) {
+    if (prev[j] == 0U) continue;
+    const bool ok = is_question ? (text[j] != '/') : (text[j] == lit);
+    if (ok) curr[j + 1U] = 1U;
+  }
+}
+
+bool MatchIgnoreGlob(std::string_view pat, std::string_view text) {
+  const std::size_t plen = pat.size();
+  const std::size_t tlen = text.size();
+  std::vector<std::uint8_t> prev(tlen + 1U, 0U);
+  std::vector<std::uint8_t> curr(tlen + 1U, 0U);
+  prev[0] = 1U;
+
+  for (std::size_t i = 0; i < plen; ++i) {
+    std::fill(curr.begin(), curr.end(), std::uint8_t{0U});
+    if (pat[i] == '*' && i + 1U < plen && pat[i + 1U] == '*') {
+      const bool slash_after = (i + 2U < plen && pat[i + 2U] == '/');
+      StepGlobDoubleStar(slash_after, text, prev, curr);
+      i += slash_after ? 2U : 1U;
+    } else if (pat[i] == '*') {
+      StepGlobSingleStar(text, prev, curr);
+    } else if (pat[i] == '[') {
+      StepGlobBracket(pat, i, text, prev, curr);
+    } else {
+      bool is_q = (pat[i] == '?');
+      char lit = pat[i];
+      if (lit == '\\' && i + 1U < plen) {
+        lit = pat[++i];
+        is_q = false;
+      }
+      StepGlobLiteral(lit, is_q, text, prev, curr);
+    }
+    std::swap(prev, curr);
+  }
+  return prev[tlen] != 0U;
+}
+
+template <typename RuleT>
+void ParseIgnoreFileContent(std::string_view content, std::vector<RuleT>& out) {
+  std::size_t pos = 0;
+  while (pos < content.size()) {
+    const std::size_t nl = content.find('\n', pos);
+    std::string_view line = nl == std::string_view::npos
+                                ? content.substr(pos)
+                                : content.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? content.size() : nl + 1U;
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1U);
+    while (!line.empty() && line.back() == ' ') {
+      if (line.size() >= 2U && line[line.size() - 2U] == '\\') break;
+      line.remove_suffix(1U);
+    }
+    if (line.empty() || line.front() == '#') continue;
+
+    RuleT rule;
+    if (line.front() == '!') {
+      rule.negated = true;
+      line.remove_prefix(1U);
+    }
+    if (line.starts_with("\\#") || line.starts_with("\\!")) {
+      line.remove_prefix(1U);
+    }
+    if (line.empty()) continue;
+
+    if (line.back() == '/') {
+      rule.dir_only = true;
+      while (!line.empty() && line.back() == '/') line.remove_suffix(1U);
+    }
+    if (line.empty()) continue;
+
+    const bool leading_slash = (line.front() == '/');
+    if (leading_slash) line.remove_prefix(1U);
+    if (line.empty()) continue;
+
+    rule.anchored = leading_slash || (line.find('/') != std::string_view::npos);
+    rule.pattern.assign(line);
+    out.push_back(std::move(rule));
+  }
+}
+
+template <typename RuleT>
+void AppendIgnoreRulesFromFile(const fs::path& file_path,
+                               std::vector<RuleT>& out) {
+  if (!IsRegularFile(file_path)) return;
+  std::error_code ec;
+  const auto sz = fs::file_size(file_path, ec);
+  if (ec || sz == 0 || sz > kMaxIgnoreFileBytes) return;
+  if (const auto text = ReadTextFile(file_path.string())) {
+    ParseIgnoreFileContent(*text, out);
+  }
+}
+
+template <typename RuleT>
+void AppendIgnoreRulesFromDir(const fs::path& dir, std::vector<RuleT>& out) {
+  for (const std::string_view fname : kIgnoreFileNames) {
+    AppendIgnoreRulesFromFile(dir / fname, out);
+  }
+}
+
+}  // namespace res_detail
+
+void GitIgnoreStack::LoadAncestors(std::string_view scan_root,
+                                   std::string_view stop_dir) {
+  namespace fs = std::filesystem;
+  const std::string resolved_scan = ResolvePath(scan_root);
+  if (resolved_scan.empty()) return;
+  const std::string resolved_stop =
+      stop_dir.empty() ? std::string{} : ResolvePath(stop_dir);
+  const bool stop_is_ancestor =
+      !resolved_stop.empty() && IsPathWithin(resolved_stop, resolved_scan);
+
+  std::vector<std::string> parents;
+  std::string cur = resolved_scan;
+  std::string git_root;
+  for (;;) {
+    if (res_detail::PathExists(fs::path{cur} / ".git")) {
+      git_root = cur;
+      break;
+    }
+    if (stop_is_ancestor && cur == resolved_stop) break;
+    auto parent = res_detail::ParentPath(cur);
+    if (!parent) break;
+    parents.push_back(*parent);
+    cur = std::move(*parent);
+  }
+  if (!git_root.empty() && git_root != resolved_scan) {
+    parents.push_back(git_root);
+  }
+  if (!parents.empty()) {
+    std::reverse(parents.begin(), parents.end());
+    parents.erase(std::unique(parents.begin(), parents.end()), parents.end());
+    for (const std::string& anc : parents) {
+      if (anc == resolved_scan) continue;
+      std::vector<Rule> rules;
+      if (!git_root.empty() && anc == git_root) {
+        res_detail::AppendIgnoreRulesFromFile(
+            fs::path{git_root} / ".git" / "info" / "exclude", rules);
+      }
+      res_detail::AppendIgnoreRulesFromDir(fs::path{anc}, rules);
+      if (!rules.empty()) {
+        std::string rel =
+            fs::path{resolved_scan}.lexically_relative(anc).generic_string();
+        while (rel.starts_with("./")) rel.erase(0, 2);
+        if (!rel.empty() && rel.back() != '/') rel.push_back('/');
+        layers_.push_back(Layer{.sub_prefix = {},
+                                .ancestor_rel = std::move(rel),
+                                .rules = std::move(rules)});
+      }
+    }
+  } else if (git_root == resolved_scan) {
+    std::vector<Rule> rules;
+    res_detail::AppendIgnoreRulesFromFile(
+        fs::path{git_root} / ".git" / "info" / "exclude", rules);
+    if (!rules.empty()) {
+      layers_.push_back(Layer{
+          .sub_prefix = {}, .ancestor_rel = {}, .rules = std::move(rules)});
+    }
+  }
+}
+
+std::size_t GitIgnoreStack::PushDirectory(std::string_view dir,
+                                          std::string_view rel_dir) {
+  std::vector<Rule> rules;
+  res_detail::AppendIgnoreRulesFromDir(std::filesystem::path{dir}, rules);
+  if (rules.empty()) return 0U;
+  std::string prefix{rel_dir};
+  if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+  layers_.push_back(Layer{.sub_prefix = std::move(prefix),
+                          .ancestor_rel = {},
+                          .rules = std::move(rules)});
+  return 1U;
+}
+
+void GitIgnoreStack::Pop(std::size_t count) noexcept {
+  while (count > 0U && !layers_.empty()) {
+    layers_.pop_back();
+    --count;
+  }
+}
+
+bool GitIgnoreStack::IsIgnored(std::string_view rel_path,
+                               std::string_view basename, bool is_dir) const {
+  bool ignored = false;
+  std::string ancestor_joined;
+  for (const Layer& layer : layers_) {
+    std::string_view rel_to_layer;
+    if (!layer.ancestor_rel.empty()) {
+      ancestor_joined.assign(layer.ancestor_rel);
+      ancestor_joined.append(rel_path);
+      rel_to_layer = ancestor_joined;
+    } else if (!layer.sub_prefix.empty()) {
+      if (!rel_path.starts_with(layer.sub_prefix)) continue;
+      rel_to_layer = rel_path.substr(layer.sub_prefix.size());
+    } else {
+      rel_to_layer = rel_path;
+    }
+    for (const Rule& rule : layer.rules) {
+      if (rule.dir_only && !is_dir) continue;
+      const std::string_view target = rule.anchored ? rel_to_layer : basename;
+      if (res_detail::MatchIgnoreGlob(rule.pattern, target)) {
+        ignored = !rule.negated;
+      }
+    }
+  }
+  return ignored;
+}
 
 // ---- Frontmatter ----
 

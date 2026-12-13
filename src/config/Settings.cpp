@@ -456,6 +456,8 @@ struct JsonStruct<c::Settings> {
         Field("http_proxy", &T::http_proxy),
         Field("http_idle_timeout_ms", &T::http_idle_timeout_ms,
               &c::IdleTimeout),
+        Field("shell_path", &T::shell_path),
+        Field("shell_command_prefix", &T::shell_command_prefix),
     };
   }
 };
@@ -584,6 +586,12 @@ void SanitizeSettings(Settings& s, const std::string* path,
                       std::string_view scope_label,
                       std::vector<ResourceDiagnostic>* diags) {
   if (s.http_proxy && s.http_proxy->empty()) s.http_proxy.reset();
+  if (s.shell_path && pike::TrimAscii(*s.shell_path).empty()) {
+    s.shell_path.reset();
+  }
+  if (s.shell_command_prefix && s.shell_command_prefix->empty()) {
+    s.shell_command_prefix.reset();
+  }
   if (s.thinking_budgets) {
     auto check_budget = [&](std::string_view key,
                             std::optional<std::int32_t>& val) {

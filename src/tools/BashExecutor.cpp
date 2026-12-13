@@ -173,7 +173,27 @@ std::optional<std::pair<std::string_view, std::string_view>> MatchLeadingCdAnd(
   return std::pair{parsed->first, text.substr(pos)};
 }
 
-pike::Result<std::string> ResolveBashShell() {
+pike::Result<std::string> ResolveBashShell(
+    const std::optional<std::string>& configured_shell_path) {
+  if (configured_shell_path.has_value() && !configured_shell_path->empty()) {
+    const std::string& custom = *configured_shell_path;
+    if (custom.find('\0') != std::string::npos) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "bash: configured shell_path contains an embedded NUL");
+    }
+    struct stat st{};
+    if (::stat(custom.c_str(), &st) != 0) {
+      return pike::Fail(
+          pike::ErrorCode::kNotFound,
+          "bash: configured shell_path '" + custom + "' does not exist");
+    }
+    if (!S_ISREG(st.st_mode) || ::access(custom.c_str(), X_OK) != 0) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "bash: configured shell_path '" + custom +
+                            "' is not an executable file");
+    }
+    return custom;
+  }
   if (IsExecutableFile("/bin/bash")) return std::string{"/bin/bash"};
   const char* raw_path = std::getenv("PATH");
   const std::string_view path_env =
@@ -210,16 +230,28 @@ void UpsertEnv(std::vector<std::pair<std::string, std::string>>& env_set,
   env_set.emplace_back(std::string{key}, std::move(value));
 }
 
-pike::Result<BashRequest> PrepareBashRequest(const BashArgs& args,
-                                             std::string_view workspace_root,
-                                             std::uint64_t default_timeout_ms,
-                                             const BashSessionEnv& session_env,
-                                             const ShellEnv& shell_env) {
+pike::Result<BashRequest> PrepareBashRequest(
+    const BashArgs& args, std::string_view workspace_root,
+    std::uint64_t default_timeout_ms, const BashSessionEnv& session_env,
+    const ShellEnv& shell_env,
+    const std::optional<std::string>& configured_shell_path,
+    const std::optional<std::string>& shell_command_prefix) {
   PIKE_TRY(ValidateBashSemantics(args));
-  PIKE_ASSIGN_OR_RETURN(std::string shell, ResolveBashShell());
+  PIKE_ASSIGN_OR_RETURN(std::string shell,
+                        ResolveBashShell(configured_shell_path));
+
+  std::string raw_command = args.command;
+  if (shell_command_prefix.has_value() && !shell_command_prefix->empty()) {
+    if (shell_command_prefix->find('\0') != std::string::npos) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "bash: configured shell_command_prefix contains an embedded NUL");
+    }
+    raw_command = *shell_command_prefix + "\n" + args.command;
+  }
 
   BashRequest req{
-      .raw_command = args.command,
+      .raw_command = std::move(raw_command),
       .display_command = pike::tools::StripLeadingWorkspaceCdForDisplay(
           args.command, workspace_root),
       .workspace_root = std::string{workspace_root},
@@ -722,7 +754,8 @@ pike::AsyncOp BashExecutor::StartBashInternal(const ToolCallRequest& request,
           ? static_cast<std::uint64_t>(config_.default_timeout.count())
           : 0U;
   auto prepared = bash_kernel::PrepareBashRequest(
-      args, workspace_root_, default_timeout_ms, bash_env, config_.shell_env);
+      args, workspace_root_, default_timeout_ms, bash_env, config_.shell_env,
+      config_.shell_path, config_.shell_command_prefix);
   if (!prepared.has_value()) return fail_early(std::move(prepared.error()));
 
   pike::ProcDriver::SpawnConfig spawn_cfg{

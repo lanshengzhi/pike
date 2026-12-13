@@ -1,9 +1,11 @@
 #pragma once
 
+#include "pike/ai/ModelMessage.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace pike::tui {
 
@@ -22,6 +24,13 @@ struct TuiOptions {
   bool open_resume_picker{false};
   // Prompt text prefilled into the editor when the TUI opens.
   std::string initial_prompt{};
+  // Initial prompt messages auto-submitted in order once the TUI starts
+  // (populated from CLI positional and expanded `@file` arguments).
+  std::vector<std::string> initial_messages{};
+  // Image attachments decoded from CLI `@image` arguments, attached to
+  // `initial_messages[0]` (or staged as pending draft images when
+  // `initial_messages` is empty).
+  std::vector<pike::ai::ImageBlock> initial_images{};
   // Force verbose startup header and loaded resources (overrides quietStartup).
   bool verbose{false};
   // When true, open the in-TUI Project Trust selector immediately on startup.

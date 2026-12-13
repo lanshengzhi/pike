@@ -24,7 +24,8 @@
 
 namespace pike {
 class HttpClient;
-}
+class OffloadPool;
+}  // namespace pike
 
 namespace pike::frontend {
 
@@ -112,6 +113,7 @@ class SessionChannel {
   SessionChannel& operator=(const SessionChannel&) = delete;
 
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
+  [[nodiscard]] pike::OffloadPool& Offload() noexcept PIKE_LIFETIMEBOUND;
 
   // Authoritative in-process Model Runtime owned by this channel.
   [[nodiscard]] pike::ai::ModelRuntime& Models() noexcept PIKE_LIFETIMEBOUND;

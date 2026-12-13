@@ -146,8 +146,8 @@ TEST_CASE("CompleteFilePaths: '~' expands to the home directory") {
 }
 
 TEST_CASE(
-    "FormatCompletionInsertion: bare path stays bare, '@' path keeps "
-    "'@'") {
+    "FormatCompletionInsertion: strips '@' trigger and guards leading '!' and "
+    "single-segment absolute paths") {
   SUBCASE("bare directory path is inserted as typed") {
     const CompletionRequest req{
         CompletionRequest::Kind::kFilePath, "../pi", 0, 5, false, false};
@@ -157,12 +157,30 @@ TEST_CASE(
     CHECK(ins.cursor_offset == ins.text.size());
   }
 
-  SUBCASE("'@' path keeps the '@' prefix") {
+  SUBCASE("'@' trigger prefix is stripped on insert") {
     const CompletionRequest req{
         CompletionRequest::Kind::kFilePath, "../pi", 0, 6, false, true};
     const auto ins = FormatCompletionInsertion(
         req, CompletionItem{"../pike/", "../pike/", true});
-    CHECK(ins.text == "@../pike/");
+    CHECK(ins.text == "../pike/");
+    CHECK(ins.cursor_offset == ins.text.size());
+  }
+
+  SUBCASE("leading '!' filename from '@' completion is prefixed with './'") {
+    const CompletionRequest req{
+        CompletionRequest::Kind::kFilePath, "!da", 0, 4, false, true};
+    const auto ins = FormatCompletionInsertion(
+        req, CompletionItem{"!date.txt", "!date.txt", false});
+    CHECK(ins.text == "./!date.txt");
+    CHECK(ins.cursor_offset == ins.text.size());
+  }
+
+  SUBCASE("single-segment absolute path from '@' completion is quoted") {
+    const CompletionRequest req{
+        CompletionRequest::Kind::kFilePath, "/ex", 0, 4, false, true};
+    const auto ins = FormatCompletionInsertion(
+        req, CompletionItem{"/export", "/export", false});
+    CHECK(ins.text == "\"/export\"");
     CHECK(ins.cursor_offset == ins.text.size());
   }
 
@@ -174,6 +192,48 @@ TEST_CASE(
     CHECK(ins.text == "\"../my dir/\"");
     CHECK(ins.cursor_offset == ins.text.size() - 1);
   }
+
+  SUBCASE("quoted path without '@' continues directory completion") {
+    const auto req = DetectCompletion("\"../my dir/\"", 11);
+    REQUIRE(req.has_value());
+    CHECK(req->kind == CompletionRequest::Kind::kFilePath);
+    CHECK(req->token == "../my dir/");
+    CHECK(req->quoted);
+    CHECK_FALSE(req->at_prefix);
+  }
+}
+
+TEST_CASE("CompleteFilePaths: respects .gitignore and .ignore in workspace") {
+  pike::test::TempDir repo{};
+  std::filesystem::create_directories(std::filesystem::path{repo.Path()} /
+                                      ".git");
+  std::filesystem::create_directories(std::filesystem::path{repo.Path()} /
+                                      "src");
+  std::filesystem::create_directories(std::filesystem::path{repo.Path()} /
+                                      "ignored_dir");
+  pike::test::WriteFile(std::filesystem::path{repo.Path()} / ".gitignore",
+                        "ignored_dir/\n*.log\n!keep.log\n");
+  pike::test::WriteFile(std::filesystem::path{repo.Path()} / ".ignore",
+                        "local_hidden.txt\n");
+  pike::test::WriteFile(std::filesystem::path{repo.Path()} / "src/app.cpp",
+                        "int main() {}");
+  pike::test::WriteFile(std::filesystem::path{repo.Path()} / "debug.log", "x");
+  pike::test::WriteFile(std::filesystem::path{repo.Path()} / "keep.log", "y");
+  pike::test::WriteFile(std::filesystem::path{repo.Path()} / "local_hidden.txt",
+                        "z");
+  pike::test::WriteFile(
+      std::filesystem::path{repo.Path()} / "ignored_dir/secret.cpp", "s");
+  pike::test::WriteFile(std::filesystem::path{repo.Path()} / "!important.txt",
+                        "bang");
+
+  const auto items = CompleteFilePaths("", repo.Path(), FileSearchLimits{});
+  CHECK(HasInsert(items, "src/app.cpp"));
+  CHECK(HasInsert(items, "keep.log"));
+  CHECK(HasInsert(items, "!important.txt"));
+  CHECK_FALSE(HasInsert(items, "debug.log"));
+  CHECK_FALSE(HasInsert(items, "local_hidden.txt"));
+  CHECK_FALSE(HasInsert(items, "ignored_dir/"));
+  CHECK_FALSE(HasInsert(items, "ignored_dir/secret.cpp"));
 }
 
 TEST_CASE("CompleteFilePaths: '../' lists parent directory entries") {

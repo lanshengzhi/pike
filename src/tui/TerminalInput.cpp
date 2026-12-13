@@ -335,6 +335,12 @@ std::optional<InputEvent> DecodeCsi(std::string_view seq, std::string_view body,
                                           .text = std::string{seq}}}
                : std::nullopt;
   }
+  if (fin == 't') {
+    return ParseCellSizeReply(seq)
+               ? std::optional{InputEvent{.key = Key::kTerminalCellSize,
+                                          .text = std::string{seq}}}
+               : std::nullopt;
+  }
   if (!body.empty() && (body.front() == '?' || body.front() == '<' ||
                         body.front() == '>' || body.front() == '=')) {
     return std::nullopt;
@@ -525,6 +531,21 @@ std::optional<int> ParseKittyKeyboardProtocolReply(std::string_view seq) {
     return std::nullopt;
   }
   return ParseSmallUint(seq.substr(3, seq.size() - 4));
+}
+
+std::optional<CellSizeReply> ParseCellSizeReply(std::string_view seq) {
+  // XTWINOPS CSI 16 t reply format: ESC [ 6 ; <height_px> ; <width_px> t
+  if (seq.size() < 8 || !seq.starts_with("\x1b[6;") || seq.back() != 't') {
+    return std::nullopt;
+  }
+  const auto parts = SplitSmall(seq.substr(4, seq.size() - 5), ';');
+  if (parts.overflow || parts.count != 2) return std::nullopt;
+  const auto height_px = ParseSmallUint(parts.items[0]);
+  const auto width_px = ParseSmallUint(parts.items[1]);
+  if (!height_px || !width_px || *height_px <= 0 || *width_px <= 0) {
+    return std::nullopt;
+  }
+  return CellSizeReply{.width_px = *width_px, .height_px = *height_px};
 }
 
 void PushControlByte(unsigned char b, std::vector<InputEvent>& evs) {

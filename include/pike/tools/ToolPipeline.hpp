@@ -69,6 +69,12 @@ struct BashConfig {
   // Session-scoped environment overrides and PATH prefix applied exclusively to
   // Command Execution child processes spawned by this pipeline.
   ShellEnv shell_env{};
+  // Optional custom shell executable path (e.g. "/bin/zsh"). When unset or
+  // empty, resolves `/bin/bash`, `bash` in PATH, or `/bin/sh`.
+  std::optional<std::string> shell_path{};
+  // Optional prefix prepended with a separating newline before every bash
+  // command passed to `<shell> -c`.
+  std::optional<std::string> shell_command_prefix{};
   // Optional default timeout for bash calls that pass no explicit `timeout`.
   // Defaults to 0 (no default timeout); only an explicit `timeout` argument
   // or a positive override here bounds execution.

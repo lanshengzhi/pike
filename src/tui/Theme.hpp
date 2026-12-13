@@ -1,10 +1,15 @@
 #pragma once
 
 #include "pike/session/ReadModel.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/ScopedLoopTimer.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -99,7 +104,8 @@ struct OscColorReply {
   std::optional<RgbColor> rgb{};
 };
 
-[[nodiscard]] std::string TerminalColorQuerySequence();
+[[nodiscard]] std::string TerminalColorQuerySequence(
+    bool include_da_sentinel = true);
 [[nodiscard]] std::optional<OscColorReply> ParseOscColorResponse(
     std::string_view seq);
 [[nodiscard]] std::optional<RgbColor> ParseColorString(std::string_view spec);
@@ -128,7 +134,8 @@ class Theme {
       const std::vector<pike::config::ThemeResource>& available_themes,
       const TerminalColors& terminal_colors, bool true_color,
       std::string* diagnostic_out = nullptr,
-      std::optional<ThemeAppearance> appearance_hint = std::nullopt);
+      std::optional<ThemeAppearance> appearance_hint = std::nullopt,
+      std::string* resolved_file_path_out = nullptr);
 
   [[nodiscard]] const std::string& name() const noexcept { return name_; }
   [[nodiscard]] ThemeAppearance appearance() const noexcept {
@@ -159,6 +166,42 @@ class Theme {
   bool true_color_{true};
   std::array<ThemeColorEntry, static_cast<std::size_t>(ThemeToken::kCount)>
       colors_{};
+};
+
+// Watches the active custom theme JSON file via Linux inotify on EventLoop and
+// invokes `on_change` after a short debounce whenever the file is modified or
+// atomically replaced on disk.
+class ThemeFileWatcher {
+ public:
+  using ChangeCallback = std::function<void()>;
+
+  explicit ThemeFileWatcher(pike::EventLoop& loop);
+  ~ThemeFileWatcher() { Stop(); }
+
+  ThemeFileWatcher(const ThemeFileWatcher&) = delete;
+  ThemeFileWatcher& operator=(const ThemeFileWatcher&) = delete;
+  ThemeFileWatcher(ThemeFileWatcher&&) = delete;
+  ThemeFileWatcher& operator=(ThemeFileWatcher&&) = delete;
+
+  void Watch(std::string_view file_path, ChangeCallback on_change);
+  void Stop() noexcept;
+  [[nodiscard]] const std::string& watched_path() const noexcept {
+    return watched_path_;
+  }
+
+ private:
+  void ClearWatch() noexcept;
+  void OnInotifyReadable();
+  void ScheduleNotify();
+
+  pike::EventLoop& loop_;
+  std::string watched_path_{};
+  std::string target_filename_{};
+  ChangeCallback on_change_{};
+  pike::UniqueFd inotify_fd_{};
+  int dir_wd_{-1};
+  pike::LifetimeOwner<ThemeFileWatcher> lifetime_{this};
+  pike::ScopedLoopTimer debounce_timer_;
 };
 
 }  // namespace pike::tui

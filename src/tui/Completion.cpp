@@ -1,10 +1,10 @@
 #include "pike/tui/Completion.hpp"
 
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -43,14 +43,8 @@ constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/trust", "manage project trust for this workspace", false},
 });
 
-constexpr std::array<std::string_view, 11> kSkippedDirs = {
-    ".git", "node_modules", "build", "out",         ".cache", ".venv",
-    "venv", "target",       "dist",  "__pycache__", "vendor",
-};
-
-bool IsSkippedDir(std::string_view name) {
-  return std::find(kSkippedDirs.begin(), kSkippedDirs.end(), name) !=
-         kSkippedDirs.end();
+bool IsAlwaysSkippedDir(std::string_view name) noexcept {
+  return name == ".git";
 }
 
 // A token that should complete as a filesystem path rather than a fuzzy
@@ -159,77 +153,56 @@ std::vector<CompletionItem> FinalizeScored(std::vector<ScoredCompletion>& s,
   return out;
 }
 
-struct CachedWorkspaceEntry {
-  std::string relative{}, insert{};
-  bool directory{false};
-};
-struct WorkspaceScanCacheEntry {
-  std::string root{};
-  int max_entries{0}, max_depth{0};
-  std::chrono::steady_clock::time_point expires_at{};
-  std::vector<CachedWorkspaceEntry> entries{};
-};
-
-const std::vector<CachedWorkspaceEntry>* LookupOrScanWorkspace(
-    const std::string& root_str, int max_entries, int max_depth) {
-  static std::vector<WorkspaceScanCacheEntry> cache;
-  const auto now = std::chrono::steady_clock::now();
-  for (const auto& e : cache) {
-    if (e.root == root_str && e.max_entries == max_entries &&
-        e.max_depth == max_depth && now < e.expires_at) {
-      return &e.entries;
-    }
-  }
+void ScanWorkspaceDirRecursive(const std::filesystem::path& dir,
+                               const std::string& rel_dir, int depth,
+                               int max_depth, int max_entries, int& visited,
+                               pike::config::GitIgnoreStack& ig,
+                               std::vector<WorkspaceFileEntry>& out) {
+  if (depth >= max_depth || visited >= max_entries) return;
+  const std::size_t pushed = ig.PushDirectory(dir.string(), rel_dir);
   std::error_code ec;
-  const std::filesystem::path root{root_str};
-  if (!std::filesystem::is_directory(root, ec) || ec) return nullptr;
-  struct PendingDir {
-    std::filesystem::path path;
-    std::string rel;
-    int depth;
-  };
-  std::vector<CachedWorkspaceEntry> scanned;
-  std::vector<PendingDir> stack{{root, "", 0}};
-  int visited = 0;
-  while (!stack.empty() && visited < max_entries) {
-    auto cur = std::move(stack.back());
-    stack.pop_back();
-    if (cur.depth >= max_depth) continue;
-    std::filesystem::directory_iterator it{
-        cur.path, std::filesystem::directory_options::skip_permission_denied,
-        ec};
-    if (ec) {
-      ec.clear();
-      continue;
-    }
+  std::filesystem::directory_iterator it{
+      dir, std::filesystem::directory_options::skip_permission_denied, ec};
+  if (!ec) {
+    std::vector<std::filesystem::directory_entry> entries;
     for (; it != std::filesystem::directory_iterator{}; it.increment(ec)) {
       if (ec) {
         ec.clear();
         break;
       }
-      if (++visited > max_entries) break;
-      const auto& ent = *it;
+      entries.push_back(*it);
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+      return a.path().filename().string() < b.path().filename().string();
+    });
+    for (const auto& ent : entries) {
+      if (visited >= max_entries) break;
       const std::string name = ent.path().filename().string();
+      if (name.empty()) continue;
+      ec.clear();
       const bool is_dir = ent.is_directory(ec);
-      if (ec || (is_dir && IsSkippedDir(name))) continue;
-      if (!is_dir && (!ent.is_regular_file(ec) || ec)) continue;
-      std::string rel = cur.rel.empty() ? name : (cur.rel + "/" + name);
-      std::string ins = is_dir ? (rel + "/") : rel;
-      if (is_dir && !ent.is_symlink(ec) && !ec) {
-        stack.push_back({ent.path(), rel, cur.depth + 1});
+      if (ec) continue;
+      if (is_dir && IsAlwaysSkippedDir(name)) continue;
+      if (!is_dir) {
+        ec.clear();
+        if (!ent.is_regular_file(ec) || ec) continue;
       }
-      scanned.push_back({std::move(rel), std::move(ins), is_dir});
+      const std::string rel = rel_dir.empty() ? name : (rel_dir + "/" + name);
+      if (ig.IsIgnored(rel, name, is_dir)) continue;
+      ++visited;
+      std::string ins = is_dir ? (rel + "/") : rel;
+      out.push_back({rel, std::move(ins), is_dir});
+      if (is_dir) {
+        ec.clear();
+        const bool is_sym = ent.is_symlink(ec);
+        if (!ec && !is_sym) {
+          ScanWorkspaceDirRecursive(ent.path(), rel, depth + 1, max_depth,
+                                    max_entries, visited, ig, out);
+        }
+      }
     }
   }
-  std::erase_if(cache, [&](const auto& e) {
-    return now >= e.expires_at ||
-           (e.root == root_str && e.max_entries == max_entries &&
-            e.max_depth == max_depth);
-  });
-  if (cache.size() >= 4) cache.erase(cache.begin());
-  cache.push_back({root_str, max_entries, max_depth,
-                   now + std::chrono::seconds{2}, std::move(scanned)});
-  return &cache.back().entries;
+  ig.Pop(pushed);
 }
 
 }  // namespace
@@ -257,12 +230,24 @@ CompletionInsertion FormatCompletionInsertion(const CompletionRequest& req,
     std::string out = item.insert + " ";
     return {out, out.size()};
   }
-  const std::string pfx = req.at_prefix ? "@" : "";
-  if (!req.quoted && item.insert.find_first_of(" \t") == std::string::npos) {
-    std::string out = pfx + item.insert;
-    return {out, out.size()};
+  // `@` only opens file search; strip the trigger prefix on insert so models
+  // receive clean paths. Prefix leading `!` with `./` so paths at the start of
+  // a prompt cannot trigger bash mode, and quote single-segment `/foo` paths so
+  // they cannot trigger slash commands.
+  std::string text = (req.at_prefix && item.insert.starts_with('!'))
+                         ? ("./" + item.insert)
+                         : item.insert;
+  const bool single_segment_abs = req.at_prefix && text.size() > 1U &&
+                                  text.front() == '/' &&
+                                  text.find('/', 1U) == std::string::npos;
+  const bool needs_quotes = req.quoted ||
+                            text.find_first_of(" \t") != std::string::npos ||
+                            single_segment_abs;
+  if (!needs_quotes) {
+    const std::size_t off = text.size();
+    return {std::move(text), off};
   }
-  std::string out = pfx + "\"" + item.insert + "\"";
+  std::string out = "\"" + text + "\"";
   const std::size_t off = item.directory ? out.size() - 1 : out.size();
   return {std::move(out), off};
 }
@@ -307,10 +292,15 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
       if (in_quotes) qstart = i;
     }
   }
-  if (in_quotes && qstart > line_start && text[qstart - 1] == '@') {
-    const std::size_t at = qstart - 1;
-    if (at == line_start || IsTokenBreak(text[at - 1]) ||
-        IsOpenWrap(text[at - 1])) {
+  if (in_quotes) {
+    const bool has_at = qstart > line_start && text[qstart - 1] == '@';
+    const std::size_t tok_start = has_at ? qstart - 1 : qstart;
+    const std::string_view inside =
+        text.substr(qstart + 1, cursor - qstart - 1);
+    const bool valid_boundary = tok_start == line_start ||
+                                IsTokenBreak(text[tok_start - 1]) ||
+                                IsOpenWrap(text[tok_start - 1]);
+    if (valid_boundary && (has_at || IsPathLikePrefix(inside))) {
       std::size_t rep_end = cursor;
       if (const auto cq = text.find('"', cursor);
           cq != std::string_view::npos && cq < line_end) {
@@ -318,13 +308,12 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
       } else {
         while (rep_end < line_end && !IsTokenBreak(text[rep_end])) ++rep_end;
       }
-      return CompletionRequest{
-          CompletionRequest::Kind::kFilePath,
-          std::string{text.substr(qstart + 1, cursor - qstart - 1)},
-          at,
-          rep_end,
-          true,
-          true};
+      return CompletionRequest{CompletionRequest::Kind::kFilePath,
+                               std::string{inside},
+                               tok_start,
+                               rep_end,
+                               true,
+                               has_at};
     }
   }
   std::size_t begin = cursor, end = cursor;
@@ -453,6 +442,44 @@ std::vector<CompletionItem> CompletePathPrefix(
 
 }  // namespace
 
+WorkspaceFileIndex ScanWorkspaceFiles(std::string_view workspace_root,
+                                      const FileSearchLimits& limits) {
+  WorkspaceFileIndex idx{
+      .root = std::string{workspace_root},
+      .max_entries = std::min(limits.max_entries, 10000),
+      .max_depth = limits.max_depth,
+  };
+  if (idx.root.empty() || idx.max_entries <= 0 || idx.max_depth <= 0) {
+    return idx;
+  }
+  std::error_code ec;
+  const std::filesystem::path root{idx.root};
+  if (!std::filesystem::is_directory(root, ec) || ec) return idx;
+  pike::config::GitIgnoreStack ig;
+  ig.LoadAncestors(idx.root);
+  int visited = 0;
+  ScanWorkspaceDirRecursive(root, "", 0, idx.max_depth, idx.max_entries,
+                            visited, ig, idx.entries);
+  return idx;
+}
+
+std::vector<CompletionItem> FilterWorkspaceFiles(
+    std::string_view query, const WorkspaceFileIndex& index,
+    std::size_t max_results) {
+  if (max_results == 0U || index.entries.empty()) return {};
+  std::vector<ScoredCompletion> scored;
+  for (const auto& e : index.entries) {
+    if (e.directory && !query.empty() && query.back() == '/' &&
+        e.insert == query) {
+      continue;
+    }
+    if (const auto m = FuzzyMatch(query, e.relative); m.matches) {
+      scored.push_back({{e.insert, e.insert, e.directory}, m.score, false});
+    }
+  }
+  return FinalizeScored(scored, max_results);
+}
+
 std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
                                               const std::string& workspace_root,
                                               const FileSearchLimits& limits) {
@@ -463,20 +490,8 @@ std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
   const bool path_mode = IsPathLikePrefix(prefix);
   if (path_mode) return CompletePathPrefix(prefix, workspace_root, limits);
   if (workspace_root.empty()) return {};
-  const auto* entries = LookupOrScanWorkspace(
-      workspace_root, std::min(limits.max_entries, 10000), limits.max_depth);
-  if (!entries) return {};
-  std::vector<ScoredCompletion> scored;
-  for (const auto& e : *entries) {
-    if (e.directory && !prefix.empty() && prefix.back() == '/' &&
-        e.insert == prefix) {
-      continue;
-    }
-    if (const auto m = FuzzyMatch(prefix, e.relative); m.matches) {
-      scored.push_back({{e.insert, e.insert, e.directory}, m.score, false});
-    }
-  }
-  return FinalizeScored(scored, limits.max_results);
+  const WorkspaceFileIndex index = ScanWorkspaceFiles(workspace_root, limits);
+  return FilterWorkspaceFiles(prefix, index, limits.max_results);
 }
 
 }  // namespace pike::tui

@@ -8,11 +8,50 @@
 #include "pike/config/Skills.hpp"
 #include "pike/support/Result.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pike::config {
+
+// Hierarchical `.gitignore` / `.ignore` / `.fdignore` matcher shared by
+// workspace resource discovery and file-path completion.
+class GitIgnoreStack {
+ public:
+  // Loads ancestor ignore files up to the enclosing git root (or `stop_dir`
+  // when `stop_dir` is non-empty and an ancestor of `scan_root`), plus
+  // `.git/info/exclude` when inside a git repository.
+  void LoadAncestors(std::string_view scan_root,
+                     std::string_view stop_dir = {});
+
+  // Pushes `.gitignore`, `.ignore`, and `.fdignore` found directly inside
+  // `dir` (whose path relative to `scan_root` is `rel_dir`). Returns the
+  // number of layers pushed (0 or 1) to pass to `Pop`.
+  [[nodiscard]] std::size_t PushDirectory(std::string_view dir,
+                                          std::string_view rel_dir);
+
+  void Pop(std::size_t count) noexcept;
+
+  [[nodiscard]] bool IsIgnored(std::string_view rel_path,
+                               std::string_view basename, bool is_dir) const;
+
+ private:
+  struct Rule {
+    std::string pattern{};
+    bool negated{false};
+    bool dir_only{false};
+    bool anchored{false};
+  };
+  struct Layer {
+    std::string sub_prefix{};
+    std::string ancestor_rel{};
+    std::vector<Rule> rules{};
+  };
+
+  std::vector<Layer> layers_{};
+};
 
 struct ThemeResource {
   std::string name{};

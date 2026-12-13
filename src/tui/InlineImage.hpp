@@ -13,6 +13,7 @@ namespace pike::tui {
 struct CellDimensions {
   int width_px{9};
   int height_px{18};
+  bool operator==(const CellDimensions&) const = default;
 };
 
 struct ImageLineExtent {
