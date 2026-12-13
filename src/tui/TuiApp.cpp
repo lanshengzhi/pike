@@ -42,6 +42,7 @@ namespace {
 constexpr std::chrono::hours kLifetime{24 * 365};
 constexpr auto kClipListTimeout = std::chrono::milliseconds{1000};
 constexpr auto kClipReadTimeout = std::chrono::milliseconds{2000};
+constexpr auto kClipWriteTimeout = std::chrono::milliseconds{3000};
 constexpr std::size_t kMaxClipListBytes = std::size_t{64} * 1024;
 constexpr std::size_t kMaxClipReadBytes = std::size_t{20} * 1024 * 1024;
 
@@ -347,6 +348,24 @@ std::vector<std::string> ReadArgv(ClipBackend b, const SelectedMime& sel) {
   return {};
 }
 
+std::vector<std::vector<std::string>> ClipboardWriteCandidates() {
+  auto env = [](const char* k) -> std::string_view {
+    const char* v = std::getenv(k);
+    return v ? std::string_view{v} : std::string_view{};
+  };
+  const auto wl = env("WAYLAND_DISPLAY");
+  const auto disp = env("DISPLAY");
+  std::vector<std::vector<std::string>> out;
+  if (!wl.empty()) {
+    out.push_back({"wl-copy"});
+  }
+  if (!disp.empty()) {
+    out.push_back({"xclip", "-selection", "clipboard"});
+    out.push_back({"xsel", "--clipboard", "--input"});
+  }
+  return out;
+}
+
 bool IsEmptyClip(ClipBackend b, int code, std::string_view out,
                  std::string_view err) {
   if (code == 0) return out.empty();
@@ -575,6 +594,27 @@ class PosixTerminalPort final : public TerminalPort {
         loop_,
         [&p = clip_procs_, plan](pike::CancelToken tok) {
           return ReadClipboardTask(p, plan, std::move(tok));
+        },
+        std::move(callback));
+  }
+
+  void WriteClipboardAsync(
+      std::string text, std::function<void(pike::Status)> callback) override {
+    auto candidates = ClipboardWriteCandidates();
+    if (candidates.empty()) {
+      clip_write_slot_.Cancel();
+      if (callback) {
+        callback(pike::Fail(pike::ErrorCode::kNotFound,
+                            "no Wayland or X11 display detected"));
+      }
+      return;
+    }
+    clip_write_slot_.Start(
+        loop_,
+        [&p = clip_procs_, candidates = std::move(candidates),
+         text = std::move(text)](pike::CancelToken tok) mutable {
+          return WriteClipboardTask(p, std::move(candidates), std::move(text),
+                                    std::move(tok));
         },
         std::move(callback));
   }
@@ -866,11 +906,141 @@ class PosixTerminalPort final : public TerminalPort {
     co_return MakePayload(rd->stdout_data, sel);
   }
 
+  struct ClipWriteBuf {
+    std::string data;
+    std::size_t offset{0};
+    bool done{false};
+  };
+
+  static void DrainClipStdin(pike::ProcDriver& procs, pike::OpId op,
+                             ClipWriteBuf& buf) {
+    if (buf.done) return;
+    while (buf.offset < buf.data.size()) {
+      const std::string_view rem{buf.data.data() + buf.offset,
+                                 buf.data.size() - buf.offset};
+      auto wr = procs.WriteStdin(op, rem);
+      if (!wr) {
+        buf.done = true;
+        (void)procs.CloseStdin(op);
+        return;
+      }
+      buf.offset += *wr;
+      if (*wr < rem.size()) {
+        return;
+      }
+    }
+    buf.done = true;
+    (void)procs.CloseStdin(op);
+  }
+
+  static auto AwaitClipWrite(pike::ProcDriver& procs,
+                             std::vector<std::string> cmd_argv,
+                             std::string payload,
+                             std::chrono::milliseconds timeout,
+                             pike::CancelToken tok) {
+    // Redirect stdout/stderr to /dev/null before exec so clipboard daemons
+    // (wl-copy, xclip, xsel) do not inherit ProcDriver's output pipes.
+    std::vector<std::string> argv{"/bin/sh", "-c",
+                                  "exec \"$@\" >/dev/null 2>&1", "_"};
+    argv.insert(argv.end(), std::make_move_iterator(cmd_argv.begin()),
+                std::make_move_iterator(cmd_argv.end()));
+    return pike::AwaitAsyncOp<pike::Result<pike::ProcDriver::Outcome>>(
+        [&procs, argv = std::move(argv), payload = std::move(payload),
+         timeout](auto on_done) mutable -> pike::AsyncOp {
+          pike::ProcDriver::SpawnConfig cfg{
+              .max_output_bytes = 0,
+              .retain_output = false,
+              .stdin_pipe = true,
+              .deadline = pike::EventLoop::Now() + timeout,
+              .termination_grace = pike::EventLoop::Milliseconds{0},
+              .working_directory = "/",
+          };
+          auto buf = std::make_shared<ClipWriteBuf>(
+              ClipWriteBuf{.data = std::move(payload)});
+          auto sp = procs.Spawn(
+              std::move(argv), std::move(cfg),
+              [](pike::ProcDriver::Stream, std::string_view) {},
+              [cb = on_done](pike::OpId,
+                             const pike::ProcDriver::Outcome& o) mutable {
+                cb(o);
+              });
+          if (!sp) {
+            on_done(pike::Fail(sp.error().code, sp.error().message));
+            return {};
+          }
+          const pike::OpId op = *sp;
+          if (!buf->data.empty()) {
+            (void)procs.SetStdinWritableCallback(
+                op, [&procs, buf](pike::OpId id) {
+                  DrainClipStdin(procs, id, *buf);
+                });
+          }
+          DrainClipStdin(procs, op, *buf);
+          return {op, [&procs, op, buf]() {
+                    buf->done = true;
+                    (void)procs.Cancel(op);
+                  }};
+        },
+        []() -> pike::Result<pike::ProcDriver::Outcome> {
+          return pike::ProcDriver::Outcome{
+              .reason = pike::ProcDriver::ExitReason::kCancelled};
+        },
+        std::move(tok));
+  }
+
+  static pike::Task<pike::Status> WriteClipboardTask(
+      pike::ProcDriver& procs, std::vector<std::vector<std::string>> candidates,
+      std::string text, pike::CancelToken tok) {
+    if (candidates.empty()) {
+      co_return pike::Fail(pike::ErrorCode::kNotFound,
+                           "no Wayland or X11 display detected");
+    }
+    pike::Status last_err =
+        pike::Fail(pike::ErrorCode::kNotFound, "clipboard utility unavailable");
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      if (tok.IsCancelled()) {
+        co_return pike::Fail(pike::ErrorCode::kCancelled,
+                             "clipboard write cancelled");
+      }
+      const std::string tool = candidates[i].front();
+      std::string payload = text;
+      auto res =
+          co_await AwaitClipWrite(procs, std::move(candidates[i]),
+                                  std::move(payload), kClipWriteTimeout, tok);
+      if (!res) {
+        last_err = pike::Fail(res.error().code, res.error().message);
+        continue;
+      }
+      if (res->reason == pike::ProcDriver::ExitReason::kCancelled) {
+        co_return pike::Fail(pike::ErrorCode::kCancelled,
+                             "clipboard write cancelled");
+      }
+      if (res->reason == pike::ProcDriver::ExitReason::kExited &&
+          res->exit_code == 0) {
+        co_return pike::Ok();
+      }
+      if (res->reason == pike::ProcDriver::ExitReason::kTimeout) {
+        last_err = pike::Fail(pike::ErrorCode::kTimeout, tool + " timed out");
+      } else if (res->reason == pike::ProcDriver::ExitReason::kSpawnFailed ||
+                 (res->reason == pike::ProcDriver::ExitReason::kExited &&
+                  res->exit_code == 127)) {
+        last_err =
+            pike::Fail(pike::ErrorCode::kNotFound, tool + " unavailable");
+      } else {
+        last_err = pike::Fail(
+            pike::ErrorCode::kIoError,
+            tool + " exited with code " + std::to_string(res->exit_code));
+      }
+    }
+    co_return last_err;
+  }
+
   pike::EventLoop& loop_;
   RawTerminal& raw_;
   KeepAwake keep_awake_;
   pike::ProcDriver clip_procs_;
   pike::ActiveTaskSlot clip_slot_{};
+  pike::ActiveTaskSlot clip_write_slot_{};
   pike::OpId lifetime_op_{0};
   std::function<void()> drain_signals_{};
   bool suspending_{false};

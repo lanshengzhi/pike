@@ -399,6 +399,7 @@ void FullscreenViewport::ResetInteraction() {
   ClearFlashMessage();
   EndScrollbarDrag();
   ClearSelection();
+  wheel_scroll_.Reset();
 }
 
 void FullscreenViewport::ScrollBy(int delta_lines) {
@@ -931,31 +932,60 @@ int FullscreenViewport::ComposeTranscript(
   return cw;
 }
 
+void FullscreenViewport::CompositeScrollToEndIndicator(
+    std::vector<std::string>& screen, int width, int height, int transcript_h,
+    int content_width, bool overlay_active) {
+  if (scroll_to_end_indicator_.empty() || follow_end_ || overlay_active ||
+      transcript_h <= 0 || width <= 0 || content_width <= 0 ||
+      static_cast<std::size_t>(transcript_h - 1) >= screen.size() ||
+      IsImageLine(screen[static_cast<std::size_t>(transcript_h - 1)])) {
+    return;
+  }
+  const int row = transcript_h - 1;
+  const std::string centered_label =
+      TruncateToWidth(scroll_to_end_indicator_, width, "");
+  const int centered_width = VisibleWidth(centered_label);
+  const int col = std::max(0, (width - centered_width) / 2);
+  const int available_width = std::max(0, content_width - col);
+  const std::string label =
+      TruncateToWidth(centered_label, available_width, "");
+  const int label_width = VisibleWidth(label);
+  if (label_width > 0) {
+    CompositeOverlay(screen, {{label}, label_width, 1, row, col}, width, height,
+                     0);
+    scroll_to_end_indicator_rect_ = {row, col, label_width, true};
+  }
+}
+
+void FullscreenViewport::CompositeFlashOverlay(std::vector<std::string>& screen,
+                                               int width, int height,
+                                               int transcript_h,
+                                               int content_width) {
+  if (flash_message_.empty() || width <= 0 || height <= 0) return;
+  const int row =
+      search_.box_rect.visible
+          ? std::min(search_.box_rect.row + search_.box_rect.height, height - 1)
+          : 0;
+  const int right =
+      (row < transcript_h && content_width > 0) ? content_width : width;
+  if (const std::string msg =
+          TruncateToWidth(" " + flash_message_ + " ", right, "");
+      !msg.empty()) {
+    const std::string styled = "\x1b[7m" + msg + "\x1b[27m";
+    const int fw = VisibleWidth(styled);
+    CompositeOverlay(screen, {{styled}, fw, 1, row, std::max(0, right - fw)},
+                     width, height, 0);
+  }
+}
+
 void FullscreenViewport::CompositeOverlays(std::vector<std::string>& screen,
                                            int width, int height,
                                            int transcript_h, int content_width,
                                            bool overlay_active) {
   search_.box_rect = {};
   scroll_to_end_indicator_rect_ = {};
-  if (!scroll_to_end_indicator_.empty() && !follow_end_ && !overlay_active &&
-      transcript_h > 0 && width > 0 && content_width > 0 &&
-      static_cast<std::size_t>(transcript_h - 1) < screen.size() &&
-      !IsImageLine(screen[static_cast<std::size_t>(transcript_h - 1)])) {
-    const int row = transcript_h - 1;
-    const std::string centered_label =
-        TruncateToWidth(scroll_to_end_indicator_, width, "");
-    const int centered_width = VisibleWidth(centered_label);
-    const int col = std::max(0, (width - centered_width) / 2);
-    const int available_width = std::max(0, content_width - col);
-    const std::string label =
-        TruncateToWidth(centered_label, available_width, "");
-    const int label_width = VisibleWidth(label);
-    if (label_width > 0) {
-      CompositeOverlay(screen, {{label}, label_width, 1, row, col}, width,
-                       height, 0);
-      scroll_to_end_indicator_rect_ = {row, col, label_width, true};
-    }
-  }
+  CompositeScrollToEndIndicator(screen, width, height, transcript_h,
+                                content_width, overlay_active);
   if (search_.active && !overlay_active && transcript_h > 0 && width > 0 &&
       content_width > 0) {
     const int box_w =
@@ -1037,23 +1067,7 @@ void FullscreenViewport::CompositeOverlays(std::vector<std::string>& screen,
                      width, height, 0);
   }
 
-  if (!flash_message_.empty() && width > 0 && height > 0) {
-    const int row =
-        search_.box_rect.visible
-            ? std::min(search_.box_rect.row + search_.box_rect.height,
-                       height - 1)
-            : 0;
-    const int right =
-        (row < transcript_h && content_width > 0) ? content_width : width;
-    if (const std::string msg =
-            TruncateToWidth(" " + flash_message_ + " ", right, "");
-        !msg.empty()) {
-      const std::string styled = "\x1b[7m" + msg + "\x1b[27m";
-      const int fw = VisibleWidth(styled);
-      CompositeOverlay(screen, {{styled}, fw, 1, row, std::max(0, right - fw)},
-                       width, height, 0);
-    }
-  }
+  CompositeFlashOverlay(screen, width, height, transcript_h, content_width);
 }
 
 }  // namespace pike::tui

@@ -300,8 +300,8 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
   }
 
   SUBCASE("deep-merges providers, headers, thinking levels, tools, TUI") {
-    wu(R"({"default_tools":["read","edit","write"],"http_proxy":"","providers":{"gw":{"protocol":"","base_url":"http://127.0.0.1:4000/v1","api_key_env":"GW_KEY","extra_headers":{"X-User":"1","X-Shared":"user"},"prompt_cache_scope":"SESSION","models":[{"id":"m1","context_window":-100,"max_output_tokens":-5,"pricing":{"input_per_million":-2.0,"output_per_million":5.0,"cache_write_1h_per_million":-1.0}}]}},"tui":{"model_thinking_levels":{"a/m1":"high","shared/m":"low"},"quiet_startup":true,"fullscreen_wheel_scroll_lines":"auto","branch_summary":{"reserve_tokens":10000,"skip_prompt":true},"terminal":{"show_images":false,"image_width_cells":80,"images":"kitty"},"images":{"auto_resize":false,"block_images":true},"markdown":{"code_block_indent":"    ","mermaid":"final"}}})");
-    wp(R"({"default_tools":["+grep","-write"],"providers":{"gw":{"extra_headers":{"X-Project":"2","X-Shared":"proj"}}},"tui":{"model_thinking_levels":{"b/m2":"medium","shared/m":"xhigh"},"branch_summary":{"reserve_tokens":20000},"terminal":{"image_width_cells":50},"markdown":{"mermaid":"off"}}})");
+    wu(R"({"default_tools":["read","edit","write"],"http_proxy":"","providers":{"gw":{"protocol":"","base_url":"http://127.0.0.1:4000/v1","api_key_env":"GW_KEY","extra_headers":{"X-User":"1","X-Shared":"user"},"prompt_cache_scope":"SESSION","models":[{"id":"m1","context_window":-100,"max_output_tokens":-5,"pricing":{"input_per_million":-2.0,"output_per_million":5.0,"cache_write_1h_per_million":-1.0}}]}},"tui":{"model_thinking_levels":{"a/m1":"high","shared/m":"low"},"quiet_startup":true,"fullscreen_wheel_scroll_lines":"auto","branch_summary":{"reserve_tokens":10000,"skip_prompt":true},"terminal":{"show_images":false,"image_width_cells":80,"images":"kitty"},"images":{"auto_resize":false,"block_images":true},"markdown":{"code_block_indent":"    "}}})");
+    wp(R"({"default_tools":["+grep","-write"],"providers":{"gw":{"extra_headers":{"X-Project":"2","X-Shared":"proj"}}},"tui":{"model_thinking_levels":{"b/m2":"medium","shared/m":"xhigh"},"branch_summary":{"reserve_tokens":20000},"terminal":{"image_width_cells":50}}})");
 
     const auto r = ld(true);
     for (std::string_view key :
@@ -343,7 +343,6 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     CHECK_FALSE(r.merged.tui.images.auto_resize);
     CHECK(r.merged.tui.images.block_images);
     CHECK(r.merged.tui.markdown.code_block_indent == "    ");
-    CHECK(r.merged.tui.markdown.mermaid == "off");
 
     wp(R"({"default_tools":["read","bash"]})");
     CHECK(ld(true).merged.default_tools ==
@@ -479,6 +478,12 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     CHECK(esc.merged.tui.theme == std::optional<std::string>{"dark\x1b[0m"});
     REQUIRE(esc.diagnostics.size() == 1);
     CheckHas(esc.diagnostics[0].message, "tui.editor_padding_x");
+    wu(R"({"tui":{"show_cache_miss_notices":true,"markdown":{"mermaid":"streaming"}}})");
+    const auto removed_keys = ld(false);
+    CHECK(HasDiag(removed_keys.diagnostics, Sev::kWarning,
+                  "tui.show_cache_miss_notices"));
+    CHECK(HasDiag(removed_keys.diagnostics, Sev::kWarning,
+                  "tui.markdown.mermaid"));
   }
 
   SUBCASE("persists the complete snake_case configuration contract") {
@@ -488,7 +493,6 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     p.theme = "dark";
     p.default_thinking = "medium";
     p.http_idle_timeout_ms = 60000;
-    p.show_cache_miss_notices = true;
     p.quiet_startup = "header";
     p.default_project_trust = DPT::kAsk;
     p.double_escape_action = "tree";
@@ -514,7 +518,6 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     p.show_hardware_cursor = false;
     p.clear_on_shrink = false;
     p.show_terminal_progress = true;
-    p.markdown_mermaid = "streaming";
     p.enabled_models = std::vector<std::string>{"anthropic/claude-sonnet-4-5"};
     p.providers["local_gateway"] = {
         .protocol = "openai_chat_completions",
@@ -536,7 +539,9 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
                         .cache_write_1h_per_million = 6.0}}}};
     REQUIRE(UpdateUserSettings(cdir, p).has_value());
     const auto saved = ReadFile(ucfg);
-    CheckPersistedJson(saved, R"({"default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","http_idle_timeout_ms":60000,"default_project_trust":"ask","steering_mode":"one_at_a_time","follow_up_mode":"all","compaction":{"enabled":true},"retry":{"enabled":true},"enabled_models":["anthropic/claude-sonnet-4-5"],"tui":{"default_provider":"anthropic","theme":"dark","show_cache_miss_notices":true,"quiet_startup":"header","double_escape_action":"tree","tree_filter_mode":"default","enable_skill_commands":true,"mode":"fullscreen","fullscreen_exit_output":"transcript","fullscreen_scrollbar":"auto","fullscreen_copy_on_select":true,"fullscreen_wheel_scroll_lines":3,"hide_thinking_block":false,"editor_padding_x":1,"output_pad":1,"autocomplete_max_visible":5,"show_hardware_cursor":false,"terminal":{"show_images":true,"image_width_cells":60,"clear_on_shrink":false,"show_terminal_progress":true},"images":{"auto_resize":true,"block_images":false},"markdown":{"mermaid":"streaming"}},"providers":{"local_gateway":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4000/v1","api_key_env":"LOCAL_GATEWAY_KEY","extra_headers":{"x_custom_header":"value"},"models":[{"id":"gw-pro","name":"Gateway Pro","context_window":200000,"max_output_tokens":16384,"input_modalities":["text","image"],"reasoning_levels":["low","high","xhigh"],"pricing":{"input_per_million":3.0,"output_per_million":15.0,"cache_read_per_million":0.3,"cache_write_per_million":3.75,"cache_write_1h_per_million":6.0}}]}}})");
+    CheckPersistedJson(
+        saved,
+        R"({"default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","http_idle_timeout_ms":60000,"default_project_trust":"ask","steering_mode":"one_at_a_time","follow_up_mode":"all","compaction":{"enabled":true},"retry":{"enabled":true},"enabled_models":["anthropic/claude-sonnet-4-5"],"tui":{"default_provider":"anthropic","theme":"dark","quiet_startup":"header","double_escape_action":"tree","tree_filter_mode":"default","enable_skill_commands":true,"mode":"fullscreen","fullscreen_exit_output":"transcript","fullscreen_scrollbar":"auto","fullscreen_copy_on_select":true,"fullscreen_wheel_scroll_lines":3,"hide_thinking_block":false,"editor_padding_x":1,"output_pad":1,"autocomplete_max_visible":5,"show_hardware_cursor":false,"terminal":{"show_images":true,"image_width_cells":60,"clear_on_shrink":false,"show_terminal_progress":true},"images":{"auto_resize":true,"block_images":false}},"providers":{"local_gateway":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4000/v1","api_key_env":"LOCAL_GATEWAY_KEY","extra_headers":{"x_custom_header":"value"},"models":[{"id":"gw-pro","name":"Gateway Pro","context_window":200000,"max_output_tokens":16384,"input_modalities":["text","image"],"reasoning_levels":["low","high","xhigh"],"pricing":{"input_per_million":3.0,"output_per_million":15.0,"cache_read_per_million":0.3,"cache_write_per_million":3.75,"cache_write_1h_per_million":6.0}}]}}})");
     AssertJsonSnakeCase("config.json", saved);
   }
 }

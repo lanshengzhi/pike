@@ -150,7 +150,6 @@ struct ImageSettings {
 
 struct MarkdownSettings {
   std::string code_block_indent{"  "};
-  std::string mermaid{"streaming"};  // "off" | "final" | "streaming"
 
   bool operator==(const MarkdownSettings&) const = default;
 };
@@ -164,7 +163,6 @@ struct TuiSettings {
   std::string mode{"fullscreen"};      // "fullscreen" | "regular"
   std::string quiet_startup{"false"};  // "false" | "true" | "header"
   bool hide_thinking_block{false};
-  bool show_cache_miss_notices{false};
   bool enable_skill_commands{true};
   std::optional<std::string> external_editor{};
   std::string double_escape_action{"tree"};
@@ -254,7 +252,6 @@ struct UserSettingsPatch {
   // erase that model's override from `tui.model_thinking_levels`.
   std::map<std::string, std::optional<std::string>> model_thinking_levels{};
   std::optional<std::uint64_t> http_idle_timeout_ms{};
-  std::optional<bool> show_cache_miss_notices{};
   std::optional<std::string> quiet_startup{};
   std::optional<DefaultProjectTrust> default_project_trust{};
   std::optional<std::string> double_escape_action{};
@@ -280,7 +277,6 @@ struct UserSettingsPatch {
   std::optional<bool> show_hardware_cursor{};
   std::optional<bool> clear_on_shrink{};
   std::optional<bool> show_terminal_progress{};
-  std::optional<std::string> markdown_mermaid{};
   std::optional<std::vector<std::string>> enabled_models{};
   bool clear_enabled_models{false};
   bool clear_default_model{false};

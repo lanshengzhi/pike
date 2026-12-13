@@ -27,7 +27,6 @@ struct TuiCommandOps {
   using TuiSettings = pike::config::TuiSettings;
   using TerminalSettings = pike::config::TerminalSettings;
   using ImageSettings = pike::config::ImageSettings;
-  using MarkdownSettings = pike::config::MarkdownSettings;
   using Patch = pike::config::UserSettingsPatch;
 
   struct Outcome {
@@ -74,8 +73,6 @@ struct TuiCommandOps {
       return (s.tui.terminal);
     else if constexpr (std::is_same_v<Owner, ImageSettings>)
       return (s.tui.images);
-    else if constexpr (std::is_same_v<Owner, MarkdownSettings>)
-      return (s.tui.markdown);
     else
       static_assert(false, "unsupported settings owner");
   }
@@ -205,7 +202,7 @@ struct TuiCommandOps {
     void (*run)(TuiController&, const std::string&);
   };
   static const SlashHandler* FindSlashHandler(std::string_view cmd);
-  static const std::array<Descriptor, 31>& Descriptors();
+  static const std::array<Descriptor, 29>& Descriptors();
 };
 
 namespace {
@@ -280,8 +277,6 @@ constexpr std::array<std::string_view, 3> kScrollbarModes = {"auto", "always",
                                                              "hidden"};
 constexpr std::array<std::string_view, 6> kWheelLines = {"auto", "1", "2",
                                                          "3",    "5", "10"};
-constexpr std::array<std::string_view, 3> kMermaidModes = {"off", "final",
-                                                           "streaming"};
 constexpr std::array<std::string_view, 3> kQuietModes = {"false", "true",
                                                          "header"};
 constexpr std::array<std::string_view, 3> kDoubleEscModes = {"tree", "fork",
@@ -304,8 +299,8 @@ constexpr std::array<pike::config::DefaultProjectTrust, 3> kTrustDefaults = {
 
 }  // namespace
 
-const std::array<TuiCommandOps::Descriptor, 31>& TuiCommandOps::Descriptors() {
-  static const std::array<Descriptor, 31> kDescs = {{
+const std::array<TuiCommandOps::Descriptor, 29>& TuiCommandOps::Descriptors() {
+  static const std::array<Descriptor, 29> kDescs = {{
       {"theme", "Theme", "Color theme for the interface",
        [](const TuiController& c) { return c.active_theme_selector_; },
        nullptr},
@@ -367,14 +362,6 @@ const std::array<TuiCommandOps::Descriptor, 31>& TuiCommandOps::Descriptors() {
          o.status = BoolStr(next);
          o.apply_post = [&c, next]() { c.hide_thinking_ = next; };
        }},
-      CycleStrField<&MarkdownSettings::mermaid, &Patch::markdown_mermaid,
-                    kMermaidModes, /*Redraw=*/true>(
-          "markdown_mermaid", "Mermaid diagrams",
-          "Render Mermaid code blocks as Unicode diagrams"),
-      BoolField<&TuiSettings::show_cache_miss_notices,
-                &Patch::show_cache_miss_notices>(
-          "show_cache_miss_notices", "Cache miss notices",
-          "Show transcript notices for cache costs and recovery diagnostics"),
       CycleStrField<&TuiSettings::quiet_startup, &Patch::quiet_startup,
                     kQuietModes, /*Redraw=*/false, /*Header=*/true>(
           "quiet_startup", "Quiet startup",
@@ -569,21 +556,39 @@ std::pair<std::string, std::string> TuiController::CurrentProviderAndModel()
 
 // ---- Interactive Model / Thinking / Theme / Settings Actions --------------
 
-void TuiController::DequeuePromptsToEditor() {
+void TuiController::RestoreQueuedPromptsToEditor(bool quiet_if_empty) {
   if (base_.queued_prompts.empty()) {
-    SetTransientStatus("no queued prompts to restore");
-    return Render();
+    if (!quiet_if_empty) {
+      SetTransientStatus("no queued prompts to restore");
+      Render();
+    }
+    return;
   }
   std::vector<std::string> parts;
   parts.reserve(base_.queued_prompts.size() + 1U);
-  for (const auto& qp : base_.queued_prompts) {
-    parts.push_back(qp.text);
+  for (const auto d : {pike::session::PromptDelivery::kSteer,
+                       pike::session::PromptDelivery::kFollowUp}) {
+    for (const auto& qp : base_.queued_prompts) {
+      if (qp.delivery == d) parts.push_back(qp.text);
+    }
   }
-  if (!editor_.empty()) parts.push_back(editor_.ExpandedText());
-  if (!SubmitCmd(pike::session::ClearQueuedPrompts{})) return Render();
+  if (const std::string cur = editor_.ExpandedText(); !TrimAscii(cur).empty()) {
+    parts.push_back(cur);
+  }
+  if (!SubmitCmd(pike::session::ClearQueuedPrompts{})) {
+    if (!quiet_if_empty) Render();
+    return;
+  }
   editor_.SetText(JoinStrings(parts, "\n\n"), kEditorEnd);
-  SetTransientStatus("restored queued prompts to editor");
-  Render();
+  ResetHistoryCursor(history_cursor_, history_);
+  if (!quiet_if_empty) {
+    SetTransientStatus("restored queued prompts to editor");
+    Render();
+  }
+}
+
+void TuiController::DequeuePromptsToEditor() {
+  RestoreQueuedPromptsToEditor(/*quiet_if_empty=*/false);
 }
 
 void TuiController::SetThinkingLevel(pike::ai::ThinkingLevel level) {
@@ -1175,12 +1180,16 @@ void TuiController::HandleShell(std::string command,
     SetTransientStatus("a run is active; Esc/Ctrl+C interrupts");
     return Render();
   }
+  const std::string history_entry =
+      (exclude_from_context ? "!!" : "!") + command;
   ClearEditor();
   SetTransientStatus("running shell command");
   const std::string copy = command;
   if (SubmitCmd(pike::session::RunUserBash{
           .command = std::move(command),
           .exclude_from_context = exclude_from_context})) {
+    history_.Add(history_entry);
+    ResetHistoryCursor(history_cursor_, history_);
     OnUserBashStarted(copy, exclude_from_context);
   }
   Render();

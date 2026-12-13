@@ -167,7 +167,7 @@ class TuiController final {
     pending_images_.clear();
     pending_image_meta_.clear();
   }
-  [[nodiscard]] pike::Status CopyToClipboard(std::string_view text);
+  void CopyToClipboard(std::string text, std::string success_message);
   void SyncSizeFromPort();
   void ResumeFromTerminalHandoff();
   void CopySelectionOrLastAssistant();
@@ -212,6 +212,7 @@ class TuiController final {
   void ScheduleNextSpinnerTick();
 
   // Commands, settings, overlays & providers (implemented in TuiCommands.cpp).
+  void RestoreQueuedPromptsToEditor(bool quiet_if_empty);
   void DequeuePromptsToEditor();
   void CycleThinkingLevel();
   void CycleModel(int delta);
@@ -383,6 +384,7 @@ class TuiController final {
   std::vector<PendingImageMeta> pending_image_meta_{};
   bool clipboard_read_in_flight_{false};
   std::uint64_t clipboard_paste_generation_{0};
+  std::uint64_t clipboard_write_generation_{0};
 
   pike::ProcDriver session_trash_procs_;
   std::uint64_t session_delete_generation_{0};

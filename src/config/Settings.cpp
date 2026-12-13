@@ -35,8 +35,6 @@ constexpr std::array<std::string_view, 1> kIgnoredRootKeys = {"$schema"};
 constexpr std::array<std::string_view, 3> kAutoBool = {"auto", "true", "false"};
 constexpr std::array<std::string_view, 4> kTermImages = {"kitty", "iterm2",
                                                          "auto", "false"};
-constexpr std::array<std::string_view, 3> kMermaid = {"off", "final",
-                                                      "streaming"};
 constexpr std::array<std::string_view, 2> kTuiMode = {"fullscreen", "regular"};
 constexpr std::array<std::string_view, 3> kQuietStartup = {"false", "true",
                                                            "header"};
@@ -347,7 +345,6 @@ struct JsonStruct<c::MarkdownSettings> {
     using T = c::MarkdownSettings;
     return std::tuple{
         Field("code_block_indent", &T::code_block_indent),
-        Field("mermaid", &T::mermaid, &c::Enum<c::kMermaid>),
     };
   }
 };
@@ -364,7 +361,6 @@ struct JsonStruct<c::TuiSettings> {
         Field("quiet_startup", &T::quiet_startup,
               &c::Enum<c::kQuietStartup, true>),
         Field("hide_thinking_block", &T::hide_thinking_block),
-        Field("show_cache_miss_notices", &T::show_cache_miss_notices),
         Field("enable_skill_commands", &T::enable_skill_commands),
         Field("external_editor", &T::external_editor),
         Field("double_escape_action", &T::double_escape_action,
@@ -614,8 +610,6 @@ constexpr auto kPatchFields = std::tuple{
     P("retry", "", "enabled", &UserSettingsPatch::auto_retry_enabled),
     P("tui", "", "default_provider", &UserSettingsPatch::default_provider),
     P("tui", "", "theme", &UserSettingsPatch::theme),
-    P("tui", "", "show_cache_miss_notices",
-      &UserSettingsPatch::show_cache_miss_notices),
     P("tui", "", "double_escape_action",
       &UserSettingsPatch::double_escape_action),
     P("tui", "", "tree_filter_mode", &UserSettingsPatch::tree_filter_mode),
@@ -645,7 +639,6 @@ constexpr auto kPatchFields = std::tuple{
       &UserSettingsPatch::show_terminal_progress),
     P("tui", "images", "auto_resize", &UserSettingsPatch::auto_resize_images),
     P("tui", "images", "block_images", &UserSettingsPatch::block_images),
-    P("tui", "markdown", "mermaid", &UserSettingsPatch::markdown_mermaid),
 };
 
 template <typename MapT, typename ConvertFn>

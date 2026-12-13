@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Theme.hpp"
+#include "pike/tui/WheelScroll.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -58,11 +59,13 @@ class FullscreenViewport {
   void SetEnabled(bool enabled);
   void SetWidth(int width) noexcept { width_ = width; }
   void SetScrollbarMode(ScrollbarMode mode) noexcept { scrollbar_mode_ = mode; }
-  void SetWheelScrollLines(int lines) noexcept { wheel_scroll_lines_ = lines; }
+  void SetWheelScrollLines(int lines) noexcept {
+    wheel_scroll_.SetLines(lines);
+  }
   void SetCopyOnSelect(bool enabled) noexcept { copy_on_select_ = enabled; }
   [[nodiscard]] bool copy_on_select() const noexcept { return copy_on_select_; }
-  [[nodiscard]] int wheel_step() const noexcept {
-    return wheel_scroll_lines_ > 0 ? wheel_scroll_lines_ : 3;
+  [[nodiscard]] int NextWheelStep(int direction, std::int64_t now_ms) noexcept {
+    return wheel_scroll_.Next(direction, now_ms);
   }
 
   void ResetInteraction();
@@ -176,6 +179,11 @@ class FullscreenViewport {
   void RefreshSearch();
   void RevealActiveSearchMatch();
   void ScrollScrollbarToPointer(int screen_y);
+  void CompositeScrollToEndIndicator(std::vector<std::string>& screen,
+                                     int width, int height, int transcript_h,
+                                     int content_width, bool overlay_active);
+  void CompositeFlashOverlay(std::vector<std::string>& screen, int width,
+                             int height, int transcript_h, int content_width);
 
   struct ComposedCache {
     int width{0};
@@ -195,7 +203,7 @@ class FullscreenViewport {
   bool enabled_{true};
   int width_{80};
   ScrollbarMode scrollbar_mode_{ScrollbarMode::kAuto};
-  int wheel_scroll_lines_{0};
+  WheelScrollAccelerator wheel_scroll_{};
   bool copy_on_select_{true};
   std::vector<std::string> last_transcript_lines_{};
   ComposedCache composed_cache_{};

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -57,7 +58,7 @@ ScrollbarMode ParseScrollbarMode(std::string_view value) {
 
 int ParseWheelScrollLines(std::string_view value) {
   const auto v = ParseIntExact<int>(value);
-  return (v && *v > 0 && *v <= 50) ? *v : 0;
+  return (v && *v > 0 && *v <= 100) ? *v : 0;
 }
 
 std::optional<pike::session::ProjectTrustAction> ParseProjectTrustAction(
@@ -97,6 +98,28 @@ constexpr pike::EventLoop::Milliseconds kSpinnerInterval{80};
 constexpr std::size_t kMaxLiveUserBashOutputBytes = std::size_t{64} * 1024;
 constexpr std::array<std::string_view, 10> kSpinnerFrames = {
     "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+
+bool IsBashModeText(std::string_view text) noexcept {
+  const std::string_view trimmed = pike::TrimAscii(text);
+  return !trimmed.empty() && trimmed.front() == '!';
+}
+
+bool ShouldAlsoEmitOsc52() noexcept {
+  auto has_env = [](const char* k) noexcept {
+    const char* v = std::getenv(k);
+    return v != nullptr && v[0] != '\0';
+  };
+  if (has_env("SSH_CONNECTION") || has_env("SSH_CLIENT") ||
+      has_env("MOSH_CONNECTION")) {
+    return true;
+  }
+  if (const char* v = std::getenv("PIKE_CLIPBOARD_OSC52");
+      v != nullptr && v[0] != '\0') {
+    const std::string low = pike::ToLowerAscii(v);
+    return low == "1" || low == "true" || low == "yes" || low == "on";
+  }
+  return false;
+}
 
 std::string FirstLineOrError(std::string_view text,
                              std::string_view fallback = {}) {
@@ -548,6 +571,7 @@ void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
 void TuiController::ResetClipboardState() noexcept {
   clipboard_read_in_flight_ = false;
   ++clipboard_paste_generation_;
+  ++clipboard_write_generation_;
 }
 
 bool TuiController::HasZeroReadyProviders() const noexcept {
@@ -1221,12 +1245,19 @@ bool TuiController::HandleAppShortcutKey(std::string_view key_id) {
        }},
       {"app.thinking.toggle",
        [](TuiController& c) {
-         c.hide_thinking_ = !c.hide_thinking_;
+         const bool next = !c.hide_thinking_;
+         c.hide_thinking_ = next;
          c.transcript_.ClearThinkingOverrides();
          c.transcript_.InvalidateAll();
          c.renderer_.RequestFullRedraw();
-         c.SetTransientStatus(c.hide_thinking_ ? "thinking blocks hidden"
-                                               : "thinking blocks shown");
+         pike::config::UserSettingsPatch patch;
+         patch.hide_thinking_block = next;
+         if (c.PersistSettings(std::move(patch), [&c, next]() {
+               c.local_settings_.tui.hide_thinking_block = next;
+             })) {
+           c.SetTransientStatus(next ? "thinking blocks hidden"
+                                     : "thinking blocks shown");
+         }
          c.Render();
        }},
       {"app.editor.external", [](TuiController& c) { c.OpenExternalEditor(); }},
@@ -1378,14 +1409,13 @@ void TuiController::OnKey(const InputEvent& event) {
   const std::string key_id = CanonicalKeyId(event);
   if (!overlays_.IsModalOpen() &&
       keybindings_.MatchesKeyId(key_id, "tui.input.copy")) {
-    if (const auto sel = renderer_.viewport().SelectedText();
-        sel && !sel->empty()) {
+    if (auto sel = renderer_.viewport().SelectedText(); sel && !sel->empty()) {
       last_ctrl_c_at_.reset();
       last_escape_at_.reset();
-      auto res = CopyToClipboard(*sel);
+      const std::string msg =
+          "copied selection (" + std::to_string(sel->size()) + " bytes)";
       renderer_.viewport().ClearSelection();
-      ReportActionStatus(
-          res, "copied selection (" + std::to_string(sel->size()) + " bytes)");
+      CopyToClipboard(std::move(*sel), msg);
       return Render();
     }
   }
@@ -1446,7 +1476,11 @@ void TuiController::HandleMouse(const MouseEvent& m) {
     if (m.wheel_delta < 0 && base_.has_deferred_prefix) {
       if (!EnsureHistoryHydrated()) return;
     }
-    vp.ScrollBy(m.wheel_delta * vp.wheel_step() * (m.alt ? 5 : 1));
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            pike::EventLoop::Now().time_since_epoch())
+                            .count();
+    const int step = vp.NextWheelStep(m.wheel_delta, now_ms);
+    vp.ScrollBy(m.wheel_delta * step * (m.alt ? 5 : 1));
     return Render();
   }
   if (overlays_.IsModalOpen()) return;
@@ -1529,9 +1563,8 @@ void TuiController::CopySelectedTextIfEnabled() {
   auto& vp = renderer_.viewport();
   if (const auto sel = vp.FinishSelection();
       sel && !sel->empty() && vp.copy_on_select()) {
-    ReportActionStatus(
-        CopyToClipboard(*sel),
-        "copied selection (" + std::to_string(sel->size()) + " bytes)");
+    CopyToClipboard(
+        *sel, "copied selection (" + std::to_string(sel->size()) + " bytes)");
   }
 }
 
@@ -1794,14 +1827,50 @@ void TuiController::HandleClipboardReadResult(ClipboardPaste result) {
   }
 }
 
-pike::Status TuiController::CopyToClipboard(std::string_view text) {
-  if (!caps_.clipboard_osc52) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "Clipboard disabled (PIKE_CLIPBOARD_OSC52=0)");
-  }
-  PIKE_ASSIGN_OR_RETURN(std::string seq, FormatOsc52Clipboard(text));
-  renderer_.WriteRaw(seq);
-  return pike::Ok();
+void TuiController::CopyToClipboard(std::string text,
+                                    std::string success_message) {
+  const auto gen = ++clipboard_write_generation_;
+  const auto weak = lifetime_.Weak();
+  auto in_sync = std::make_shared<bool>(true);
+  std::string fallback_text = text;
+  port_.WriteClipboardAsync(
+      std::move(text),
+      [weak, gen, in_sync, fallback_text = std::move(fallback_text),
+       success_message =
+           std::move(success_message)](pike::Status native_status) mutable {
+        auto* self = weak.Get();
+        if (!self || self->exit_requested_ ||
+            gen != self->clipboard_write_generation_) {
+          return;
+        }
+        if (!native_status &&
+            native_status.error().code == pike::ErrorCode::kCancelled) {
+          return;
+        }
+        pike::Status final_status = pike::Ok();
+        if (native_status) {
+          if (self->caps_.clipboard_osc52 && ShouldAlsoEmitOsc52()) {
+            if (auto seq = FormatOsc52Clipboard(fallback_text)) {
+              self->renderer_.WriteRaw(*seq);
+            }
+          }
+        } else if (self->caps_.clipboard_osc52) {
+          if (auto seq = FormatOsc52Clipboard(fallback_text)) {
+            self->renderer_.WriteRaw(*seq);
+          } else {
+            final_status = std::unexpected(seq.error());
+          }
+        } else if (native_status.error().code != pike::ErrorCode::kNotFound) {
+          final_status = std::move(native_status);
+        } else {
+          final_status =
+              pike::Fail(pike::ErrorCode::kIoError,
+                         "Clipboard disabled (PIKE_CLIPBOARD_OSC52=0)");
+        }
+        self->ReportActionStatus(final_status, std::move(success_message));
+        if (!*in_sync) self->Render();
+      });
+  *in_sync = false;
 }
 
 void TuiController::SyncSizeFromPort() {
@@ -1825,9 +1894,8 @@ void TuiController::ResumeFromTerminalHandoff() {
 void TuiController::CopySelectionOrLastAssistant() {
   if (const auto sel = renderer_.viewport().SelectedText();
       sel && !sel->empty()) {
-    ReportActionStatus(
-        CopyToClipboard(*sel),
-        "copied selection (" + std::to_string(sel->size()) + " bytes)");
+    CopyToClipboard(
+        *sel, "copied selection (" + std::to_string(sel->size()) + " bytes)");
     return Render();
   }
   CopyLastAssistantMessage();
@@ -1842,9 +1910,9 @@ void TuiController::CopyLastAssistantMessage() {
   if (!last) {
     SetTransientStatus("no assistant message to copy");
   } else {
-    ReportActionStatus(CopyToClipboard(*last),
-                       "copied last assistant message (" +
-                           std::to_string(last->size()) + " bytes)");
+    const std::string msg = "copied last assistant message (" +
+                            std::to_string(last->size()) + " bytes)";
+    CopyToClipboard(std::move(*last), msg);
   }
   Render();
 }
@@ -2020,6 +2088,9 @@ void TuiController::HandleEscape() {
   if (base_.status == pike::session::SessionStatus::kRunning ||
       HasActiveSpinnerWork()) {
     last_escape_at_.reset();
+    if (!base_.queued_prompts.empty()) {
+      RestoreQueuedPromptsToEditor(/*quiet_if_empty=*/true);
+    }
     return InterruptRun();
   }
   if (renderer_.viewport().SelectedText()) {
@@ -2027,7 +2098,7 @@ void TuiController::HandleEscape() {
     renderer_.viewport().ClearSelection();
     return Render();
   }
-  if (!editor_.empty() && editor_.text().front() == '!') {
+  if (IsBashModeText(editor_.text())) {
     last_escape_at_.reset();
     ClearEditor();
     return Render();
@@ -2247,8 +2318,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
             width)));
   }
 
-  const bool bash_mode =
-      !editor_.text().empty() && editor_.text().front() == '!';
+  const bool bash_mode = IsBashModeText(editor_.text());
   const auto layout = LayoutEditor(editor_.text(), editor_.cursor(), layout_w);
   const int total_lines = std::max(1, static_cast<int>(layout.lines.size()));
   const int visible_lines = std::min(total_lines, EditorVisibleLineCap(rows));
@@ -2514,9 +2584,8 @@ void TuiController::CopyTreeNode(const std::string& text) {
   if (text.empty()) {
     SetTransientStatus("selected entry has no text to copy");
   } else {
-    ReportActionStatus(
-        CopyToClipboard(text),
-        "copied tree entry (" + std::to_string(text.size()) + " bytes)");
+    CopyToClipboard(
+        text, "copied tree entry (" + std::to_string(text.size()) + " bytes)");
   }
   Render();
 }

@@ -62,6 +62,18 @@ class TerminalPort {
     }
   }
 
+  // Optional asynchronous native clipboard write (e.g. wl-copy, xclip, xsel).
+  // Calls `callback` with Ok() on success or an error (kNotFound when no
+  // native display/tool is available) so the caller can fall back to OSC 52.
+  virtual void WriteClipboardAsync(std::string text,
+                                   std::function<void(pike::Status)> callback) {
+    (void)text;
+    if (callback) {
+      callback(pike::Fail(pike::ErrorCode::kNotFound,
+                          "native clipboard unavailable"));
+    }
+  }
+
   [[nodiscard]] virtual pike::Result<std::string> EditExternally(
       std::string_view editor_cmd, std::string_view initial_text) = 0;
 

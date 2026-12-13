@@ -288,4 +288,84 @@ TEST_CASE("TUI E2E: resume, trust, external editor, slow MCP, signals, HUP") {
     CheckLacks(tail, "\x1b[?1049h");
     CheckLacks(tail, "\x1b[>5u");
   }
+
+  SUBCASE("native Linux wl-copy and xsel clipboard writes work end-to-end") {
+    auto make_clip_env = [](const TempDir& cfg, const std::string& bin_path,
+                            const std::string& sdir_path,
+                            std::initializer_list<std::string> extra) {
+      std::vector<std::string> env{
+          "PIKE_PROVIDER=mock",
+          "TERM=xterm-256color",
+          "PATH=" + bin_path + ":/usr/local/bin:/usr/bin:/bin",
+          "HOME=/tmp",
+          "PIKE_CONFIG_DIR=" + cfg.Path(),
+          "PIKE_DATA_DIR=" + cfg.Path() + "/data",
+          "PIKE_WORKSPACE=" + cfg.Path(),
+          "PIKE_CLIPBOARD_OSC52=0",
+          "PIKE_MOCK_SSE_DIR=" + sdir_path};
+      for (const auto& e : extra) env.push_back(e);
+      return env;
+    };
+
+    // 1. Wayland: fake wl-copy receives >100KB payload and spawns a lingering
+    // background child to prove stdout/stderr redirection avoids hanging.
+    {
+      TempDir cfg, bin, sdir;
+      const std::string big(110000, 'K');
+      const std::string dump = cfg.Path() + "/wl-clip.txt";
+      const std::string wl_copy = bin.Path() + "/wl-copy";
+      WriteFile(wl_copy,
+                "#!/bin/sh\ncat > \"" + dump + "\"\n(sleep 2) &\nexit 0\n");
+      REQUIRE(::chmod(wl_copy.c_str(), 0700) == 0);
+      WriteTurns(sdir.Path(), std::array{ChatTurn(big)});
+
+      PtyScreen scr{{},
+                    make_clip_env(cfg, bin.Path(), sdir.Path(),
+                                  {"WAYLAND_DISPLAY=wayland-test"}),
+                    cfg.Path()};
+      REQUIRE(scr.WaitReady());
+      CHECK(scr.Write("emit big\r"));
+      REQUIRE(
+          scr.WaitUntil([](const auto& vt) { return vt.Contains("KKKKKK"); }));
+      CHECK(scr.Write("/copy\r"));
+      REQUIRE(scr.WaitUntil([](const auto& vt) {
+        return vt.Contains("copied last assistant message (110000 bytes)");
+      }));
+      CHECK(ReadFile(dump) == big);
+      CHECK(scr.vt.CountOscPrefix("52;c;") == 0U);
+      scr.CloseCleanly();
+    }
+
+    // 2. X11 fallback: when xclip fails/unavailable, xsel --clipboard --input
+    // is used.
+    {
+      TempDir cfg, bin, sdir;
+      const std::string dump = cfg.Path() + "/xsel-clip.txt";
+      const std::string args_dump = cfg.Path() + "/xsel-args.txt";
+      const std::string xclip = bin.Path() + "/xclip";
+      WriteFile(xclip, "#!/bin/sh\nexit 127\n");
+      REQUIRE(::chmod(xclip.c_str(), 0700) == 0);
+      const std::string xsel = bin.Path() + "/xsel";
+      WriteFile(xsel, "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"" + args_dump +
+                          "\"\ncat > \"" + dump + "\"\nexit 0\n");
+      REQUIRE(::chmod(xsel.c_str(), 0700) == 0);
+      WriteTurns(sdir.Path(), std::array{ChatTurn("hello xsel clipboard")});
+
+      PtyScreen scr{
+          {},
+          make_clip_env(cfg, bin.Path(), sdir.Path(), {"DISPLAY=:99"}),
+          cfg.Path()};
+      REQUIRE(scr.WaitReady());
+      CHECK(scr.Write("say xsel\r"));
+      REQUIRE(scr.WaitUntil(
+          [](const auto& vt) { return vt.Contains("hello xsel clipboard"); }));
+      CHECK(scr.Write("/copy\r"));
+      REQUIRE(scr.WaitUntil([](const auto& vt) {
+        return vt.Contains("copied last assistant message (20 bytes)");
+      }));
+      CHECK(ReadFile(dump) == "hello xsel clipboard");
+      CHECK(ReadFile(args_dump) == "--clipboard --input\n");
+      scr.CloseCleanly();
+    }
+  }
 }

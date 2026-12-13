@@ -262,18 +262,19 @@ TEST_CASE("TuiSession: scrolling, selection, CJK snapping, UTF-8 search") {
     const std::string next_turn = std::to_string(kPreCompactTurns + 1);
     REQUIRE(h.vt.Contains("turn-" + last_turn + "-line-40"));
 
-    // One wheel notch (-3 lines) from the bottom must only move 3 lines, not
-    // teleport hundreds of lines back when full history replaces tail-only.
+    // One isolated wheel notch (-1 line in auto mode) from the bottom must only
+    // move 1 line, not teleport hundreds of lines back when full history
+    // replaces tail-only.
     h.Type("\x1b[<64;10;4M");
-    CHECK(h.vt.Contains("turn-" + last_turn + "-line-27"));
-    CHECK(h.vt.Contains("turn-" + last_turn + "-line-37"));
+    CHECK(h.vt.Contains("turn-" + last_turn + "-line-29"));
+    CHECK(h.vt.Contains("turn-" + last_turn + "-line-39"));
     CHECK_FALSE(h.vt.Contains("turn-" + last_turn + "-line-40"));
     CHECK_FALSE(h.vt.Contains("turn-" + std::to_string(kPreCompactTurns - 1) +
                               "-line-40"));
 
     // PageUp from there moves one viewport page, still within the last turn.
     h.Type("\x1b[5~");
-    CHECK(h.vt.Contains("turn-" + last_turn + "-line-18"));
+    CHECK(h.vt.Contains("turn-" + last_turn + "-line-20"));
     CHECK(h.vt.Contains("turn-" + last_turn + "-line-28"));
     CHECK_FALSE(h.vt.Contains("turn-" + std::to_string(kPreCompactTurns - 2) +
                               "-line-40"));
@@ -302,8 +303,8 @@ TEST_CASE("TuiSession: scrolling, selection, CJK snapping, UTF-8 search") {
     REQUIRE(reopened->channel->Snapshot().has_deferred_prefix);
     REQUIRE(reopened->vt.Contains("turn-" + next_turn + "-line-40"));
     reopened->session->SendInputBytes("\x1b[<64;10;4M");
-    CHECK(reopened->vt.Contains("turn-" + next_turn + "-line-27"));
-    CHECK(reopened->vt.Contains("turn-" + next_turn + "-line-37"));
+    CHECK(reopened->vt.Contains("turn-" + next_turn + "-line-29"));
+    CHECK(reopened->vt.Contains("turn-" + next_turn + "-line-39"));
     CHECK_FALSE(reopened->vt.Contains("turn-5-line-01"));
   }
 
@@ -1403,5 +1404,269 @@ TEST_CASE(
     CHECK(h.vt.Contains("~$0.003"));
     h.SubmitLine("/session");
     Has(h.vt, {"Session statistics", "$0.0033 (estimated)"});
+  }
+}
+
+TEST_CASE(
+    "TuiSession: settings cleanup, Ctrl+T persistence, Esc dequeue, !bash, "
+    "clipboard") {
+  SUBCASE(
+      "/settings omits removed keys and Ctrl+T persists hide_thinking_block") {
+    TuiHarness h{{StreamBuilder{}
+                      .ChatDelta("visible answer", "secret reasoning trace")
+                      .ChatDelta({}, {}, "stop")
+                      .ChatDone()
+                      .Build()},
+                 ModeOpts("fullscreen"),
+                 110,
+                 30};
+
+    h.SubmitLine("/settings");
+    REQUIRE(h.vt.Contains("Settings"));
+    h.Type("Mermaid");
+    CHECK_FALSE(h.vt.Contains("Mermaid diagrams"));
+    h.Type(
+        "\x15"
+        "Cache miss");
+    CHECK_FALSE(h.vt.Contains("Cache miss notices"));
+    // First Escape clears the search filter; second closes /settings.
+    h.Type("\x1b[27u\x1b[27u");
+    CHECK_FALSE(h.vt.Contains("Settings"));
+
+    h.SubmitAndWait("explain", "visible answer");
+    CHECK(h.vt.Contains("secret reasoning trace"));
+
+    // Ctrl+T hides thinking blocks and persists tui.hide_thinking_block=true.
+    h.Type("\x14");
+    CHECK(h.vt.Contains("thinking blocks hidden"));
+    CHECK_FALSE(h.vt.Contains("secret reasoning trace"));
+    CHECK(pike::config::LoadSettings(h.workspace.Path(), h.config_dir.Path(),
+                                     false)
+              .merged.tui.hide_thinking_block);
+
+    auto reopened = h.ReopenPersisted(110, 30);
+    CHECK(reopened->vt.Contains("visible answer"));
+    CHECK_FALSE(reopened->vt.Contains("secret reasoning trace"));
+
+    // Toggling back persists tui.hide_thinking_block=false.
+    reopened->session->SendInputBytes("\x14");
+    CHECK(reopened->vt.Contains("thinking blocks shown"));
+    CHECK(reopened->vt.Contains("secret reasoning trace"));
+    CHECK_FALSE(pike::config::LoadSettings(h.workspace.Path(),
+                                           h.config_dir.Path(), false)
+                    .merged.tui.hide_thinking_block);
+  }
+
+  SUBCASE(
+      "Escape interrupts active run and restores queued steering and "
+      "follow-up messages") {
+    TuiHarness h{
+        {BashTurn("slow", R"({"command":"sleep 10"})"), ChatTurn("never")},
+        ModeOpts("fullscreen"),
+        100,
+        28};
+    h.SubmitLine("start slow tool");
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().status ==
+                 pike::session::SessionStatus::kRunning &&
+             h.vt.Contains("sleep 10");
+    }));
+
+    // Queue a steering prompt (Enter) and a follow-up prompt (Alt+Enter),
+    // plus leave an unsubmitted draft in the editor.
+    h.SubmitLine("steer first");
+    REQUIRE(h.WaitUntil(
+        [&] { return h.channel->Snapshot().queued_prompts.size() == 1U; }));
+    h.Type("follow second\x1b\r");
+    REQUIRE(h.WaitUntil(
+        [&] { return h.channel->Snapshot().queued_prompts.size() == 2U; }));
+    h.Type("draft third");
+
+    h.Type("\x1b[27u");
+    REQUIRE(h.WaitUntil([&] {
+      const auto snap = h.channel->Snapshot();
+      return snap.queued_prompts.empty() && snap.turn_settled();
+    }));
+    Has(h.vt, {"steer first", "follow second", "draft third"});
+    CHECK_FALSE(h.vt.Contains("Steering: steer first"));
+    CHECK_FALSE(h.vt.Contains("Follow-up: follow second"));
+  }
+
+  SUBCASE(
+      "leading whitespace enters !/!! bash mode and records commands in "
+      "history") {
+    TuiHarness h{{}, ModeOpts("fullscreen"), 100, 28};
+
+    // Leading whitespace before '!' enters bash mode, so Escape clears it.
+    h.Type(" !echo cancelled");
+    CHECK(h.vt.Contains(" !echo cancelled"));
+    h.Type("\x1b[27u");
+    CHECK_FALSE(h.vt.Contains("echo cancelled"));
+
+    // Leading whitespace before '!' and '!!' executes shell commands and
+    // records both into prompt history for Up-arrow recall.
+    const std::size_t before_one = h.channel->Snapshot().records.size();
+    h.SubmitLine(" !printf 'WS_%s\\n' ONE");
+    REQUIRE(h.WaitUntil([&] {
+      return h.vt.Contains("WS_ONE") &&
+             h.channel->Snapshot().records.size() > before_one;
+    }));
+    const std::size_t before_two = h.channel->Snapshot().records.size();
+    h.SubmitLine("  !!printf 'WS_%s\\n' TWO");
+    REQUIRE(h.WaitUntil([&] {
+      return h.vt.Contains("WS_TWO") &&
+             h.channel->Snapshot().records.size() > before_two;
+    }));
+
+    h.Type("\x1b[A");
+    CHECK(h.vt.Contains("!!printf 'WS_%s\\n' TWO"));
+    h.Type("\x1b[A");
+    CHECK(h.vt.Contains("!printf 'WS_%s\\n' ONE"));
+  }
+
+  SUBCASE(
+      "native clipboard write handles >100KB payloads, async completion, and "
+      "OSC 52 fallback") {
+    struct NativeClipTerminal final : pike::tui::TerminalPort {
+      VirtualTerminal vt;
+      std::function<void(std::string, std::function<void(pike::Status)>)>
+          write_handler{};
+      std::vector<std::string> native_writes{};
+
+      NativeClipTerminal(int cols, int rows) : vt(cols, rows) {}
+
+      void WriteOutput(std::string_view b) override { vt.WriteOutput(b); }
+      std::optional<pike::tui::TerminalSize> QuerySize() const override {
+        return vt.QuerySize();
+      }
+      void ReadClipboardAsync(
+          std::function<void(pike::tui::ClipboardPaste)> cb) override {
+        vt.ReadClipboardAsync(std::move(cb));
+      }
+      void WriteClipboardAsync(
+          std::string text,
+          std::function<void(pike::Status)> callback) override {
+        native_writes.push_back(text);
+        if (write_handler) {
+          write_handler(std::move(text), std::move(callback));
+          return;
+        }
+        vt.WriteClipboardAsync(std::move(text), std::move(callback));
+      }
+      Result<std::string> EditExternally(std::string_view cmd,
+                                         std::string_view init) override {
+        return vt.EditExternally(cmd, init);
+      }
+      void SetKeepAwake(bool a) override { vt.SetKeepAwake(a); }
+      void NotifyTurnComplete() override { vt.NotifyTurnComplete(); }
+      void SuspendProcess() override { vt.SuspendProcess(); }
+      void RequestExit(int c) override { vt.RequestExit(c); }
+    };
+
+    const std::string big_text(110000, 'Z');
+
+    // 1. Native clipboard succeeds for >100KB even with PIKE_CLIPBOARD_OSC52=0.
+    {
+      ScopedEnv e52{"PIKE_CLIPBOARD_OSC52", "0"};
+      ScopedEnv essh{"SSH_CONNECTION", std::nullopt};
+      TuiHarness h{{ChatTurn(big_text)}, ModeOpts("fullscreen"), 100, 24};
+      h.session->Stop();
+      h.session.reset();
+
+      NativeClipTerminal nvt{100, 24};
+      nvt.write_handler = [](std::string,
+                             std::function<void(pike::Status)> cb) {
+        cb(pike::Ok());
+      };
+      pike::tui::TuiSession sess{*h.channel, nvt, ModeOpts("fullscreen"), 100,
+                                 24};
+      sess.Start();
+      sess.SendInputBytes("show big\r");
+      REQUIRE(h.WaitUntil([&] {
+        return h.channel->Snapshot().turn_settled() && nvt.vt.Contains("ZZZZ");
+      }));
+      sess.SendInputBytes("/copy\r");
+      REQUIRE(nvt.native_writes.size() == 1U);
+      CHECK(nvt.native_writes[0] == big_text);
+      CHECK(nvt.vt.CountOscPrefix("52;c;") == 0U);
+      CHECK(nvt.vt.Contains("copied last assistant message (110000 bytes)"));
+      sess.Stop();
+    }
+
+    // 2. Async native clipboard completion renders status on EventLoop tick,
+    // and remote SSH sessions also emit best-effort OSC 52 for small copies.
+    {
+      ScopedEnv e52{"PIKE_CLIPBOARD_OSC52", "1"};
+      ScopedEnv essh{"SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22"};
+      TuiHarness h{
+          {ChatTurn("async clip payload")}, ModeOpts("fullscreen"), 100, 24};
+      h.session->Stop();
+      h.session.reset();
+
+      NativeClipTerminal nvt{100, 24};
+      nvt.write_handler = [&loop = h.channel->Loop()](
+                              std::string,
+                              std::function<void(pike::Status)> cb) {
+        (void)loop.ScheduleTimerAfter(
+            pike::EventLoop::Milliseconds{5},
+            [cb = std::move(cb)]() mutable { cb(pike::Ok()); });
+      };
+      pike::tui::TuiSession sess{*h.channel, nvt, ModeOpts("fullscreen"), 100,
+                                 24};
+      sess.Start();
+      sess.SendInputBytes("say clip\r");
+      REQUIRE(h.WaitUntil([&] {
+        return h.channel->Snapshot().turn_settled() &&
+               nvt.vt.Contains("async clip payload");
+      }));
+      sess.SendInputBytes("/copy\r");
+      REQUIRE(h.WaitUntil([&] {
+        return nvt.vt.Contains("copied last assistant message (18 bytes)");
+      }));
+      REQUIRE(nvt.native_writes.size() == 1U);
+      CHECK(nvt.native_writes[0] == "async clip payload");
+      CHECK(nvt.vt.HasOsc("52;c;YXN5bmMgY2xpcCBwYXlsb2Fk"));
+      sess.Stop();
+    }
+
+    // 3. Native clipboard failure falls back to OSC 52, and surfaces size limit
+    // error when >100KB also exceeds OSC 52.
+    {
+      ScopedEnv e52{"PIKE_CLIPBOARD_OSC52", "1"};
+      TuiHarness h{{ChatTurn("fallback text"), ChatTurn(big_text)},
+                   ModeOpts("fullscreen"),
+                   100,
+                   24};
+      h.session->Stop();
+      h.session.reset();
+
+      NativeClipTerminal nvt{100, 24};
+      nvt.write_handler = [](std::string,
+                             std::function<void(pike::Status)> cb) {
+        cb(pike::Fail(pike::ErrorCode::kNotFound, "wl-copy unavailable"));
+      };
+      pike::tui::TuiSession sess{*h.channel, nvt, ModeOpts("fullscreen"), 100,
+                                 24};
+      sess.Start();
+      sess.SendInputBytes("turn 1\r");
+      REQUIRE(h.WaitUntil([&] {
+        return h.channel->Snapshot().turn_settled() &&
+               nvt.vt.Contains("fallback text");
+      }));
+      sess.SendInputBytes("/copy\r");
+      CHECK(nvt.vt.HasOsc("52;c;ZmFsbGJhY2sgdGV4dA=="));
+      CHECK(nvt.vt.Contains("copied last assistant message (13 bytes)"));
+
+      sess.SendInputBytes("turn 2\r");
+      REQUIRE(h.WaitUntil([&] {
+        return h.channel->Snapshot().prompt_runs == 2U &&
+               h.channel->Snapshot().turn_settled();
+      }));
+      const auto osc_before = nvt.vt.CountOscPrefix("52;c;");
+      sess.SendInputBytes("/copy\r");
+      CHECK(nvt.vt.CountOscPrefix("52;c;") == osc_before);
+      CHECK(nvt.vt.Contains("OSC 52 size limit"));
+      sess.Stop();
+    }
   }
 }
