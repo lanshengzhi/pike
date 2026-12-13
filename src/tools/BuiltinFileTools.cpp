@@ -124,6 +124,54 @@ pike::Result<FileSnapshot> ReadWholeFile(
   return FileSnapshot{.data = std::move(data), .identity = IdentityOf(opened)};
 }
 
+mode_t ReadProcessUmask() noexcept {
+  const int raw_fd = ::open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+  if (raw_fd >= 0) {
+    pike::UniqueFd fd{raw_fd};
+    std::array<char, 4096> buf{};
+    std::size_t total = 0;
+    while (total < buf.size()) {
+      const ssize_t n =
+          ::read(fd.Get(), buf.data() + total, buf.size() - total);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (n == 0) break;
+      total += static_cast<std::size_t>(n);
+    }
+    const std::string_view sv{buf.data(), total};
+    constexpr std::string_view kPrefix = "Umask:";
+    for (std::size_t pos = 0; pos < sv.size();) {
+      const std::size_t nl = sv.find('\n', pos);
+      const std::string_view line = nl == std::string_view::npos
+                                        ? sv.substr(pos)
+                                        : sv.substr(pos, nl - pos);
+      if (line.starts_with(kPrefix)) {
+        const std::string_view val =
+            pike::TrimAscii(line.substr(kPrefix.size()));
+        if (!val.empty()) {
+          mode_t mask = 0;
+          bool valid = true;
+          for (const char ch : val) {
+            if (ch < '0' || ch > '7') {
+              valid = false;
+              break;
+            }
+            mask = static_cast<mode_t>((mask << 3U) |
+                                       static_cast<mode_t>(ch - '0'));
+          }
+          if (valid) return mask & 0777;
+        }
+        break;
+      }
+      if (nl == std::string_view::npos) break;
+      pos = nl + 1;
+    }
+  }
+  return mode_t{0022};
+}
+
 pike::Status WriteFileAtomicallyWithIdentity(
     const std::string& path, std::string_view content, mode_t default_mode,
     std::optional<DeviceInode> expected_identity) {
@@ -185,9 +233,7 @@ pike::Status WriteFileAtomicallyWithIdentity(
 
   mode_t target_mode = effective_mode;
   if (!found_regular) {
-    const mode_t cur_umask = ::umask(0);
-    ::umask(cur_umask);
-    target_mode = default_mode & ~cur_umask;
+    target_mode = default_mode & ~ReadProcessUmask();
   }
   if (::fchmod(tmp_fd.Get(), target_mode) != 0) {
     const int saved = errno;
@@ -445,6 +491,20 @@ std::optional<std::string> ApplyReplacementsToOriginal(
 
   std::string result;
   result.reserve(original_content.size());
+  bool ends_with_cr = false;
+  auto push = [&](std::string_view part) {
+    if (part.empty()) return;
+    // A CR before a seam and an LF after it would merge into one CRLF line
+    // break (e.g. a kept lone CR followed by inserted text starting with LF,
+    // or both sides of a deleted range). Inserting an LF turns the CR into a
+    // CRLF of its own so the written file preserves the diff's line breaks.
+    if (ends_with_cr && part.front() == '\n') {
+      result.push_back('\n');
+    }
+    result.append(part);
+    ends_with_cr = (part.back() == '\r');
+  };
+
   std::size_t cursor = 0;
   for (const TextReplacement& rep : replacements) {
     const std::size_t start = to_orig(rep.index);
@@ -452,22 +512,25 @@ std::optional<std::string> ApplyReplacementsToOriginal(
     if (start < cursor || end < start || end > original_content.size()) {
       return std::nullopt;
     }
-    result.append(original_content.substr(cursor, start - cursor));
+    push(original_content.substr(cursor, start - cursor));
     const std::string_view eol = LineEndingAt(original_content, start);
     if (eol == "\n") {
-      result.append(rep.new_text);
+      push(rep.new_text);
     } else {
+      std::string converted;
+      converted.reserve(rep.new_text.size());
       for (const char ch : rep.new_text) {
-        if (ch == '\n' && (result.empty() || result.back() != '\r')) {
-          result.append(eol);
+        if (ch == '\n') {
+          converted.append(eol);
         } else {
-          result.push_back(ch);
+          converted.push_back(ch);
         }
       }
+      push(converted);
     }
     cursor = end;
   }
-  result.append(original_content.substr(cursor));
+  push(original_content.substr(cursor));
   return result;
 }
 
@@ -1356,10 +1419,15 @@ std::string SanitizeDiffUtf8(std::string_view raw) {
   return out;
 }
 
-std::string MakeUnifiedDiff(std::string_view old_text,
-                            std::string_view new_text,
-                            std::string_view old_label,
-                            std::string_view new_label) {
+struct UnifiedDiffResult {
+  std::string diff{};
+  std::optional<std::size_t> first_changed_line{};
+};
+
+UnifiedDiffResult MakeUnifiedDiff(std::string_view old_text,
+                                  std::string_view new_text,
+                                  std::string_view old_label,
+                                  std::string_view new_label) {
   if (old_text == new_text) return {};
 
   // Narrow to changed line window with slack.
@@ -1409,7 +1477,12 @@ std::string MakeUnifiedDiff(std::string_view old_text,
     out += " @@\n";
     AppendRegionLinesBounded(out, '-', a_slice, kDiffMaxOutputBytes / 2u);
     AppendRegionLinesBounded(out, '+', b_slice, kDiffMaxOutputBytes / 2u);
-    return SanitizeDiffUtf8(out);
+    const std::size_t first_line =
+        1U + static_cast<std::size_t>(std::count(
+                 old_text.begin(),
+                 old_text.begin() + static_cast<std::ptrdiff_t>(prefix), '\n'));
+    return UnifiedDiffResult{.diff = SanitizeDiffUtf8(out),
+                             .first_changed_line = first_line};
   }
 
   const DiffSide a = BuildSide(a_slice);
@@ -1481,7 +1554,12 @@ std::string MakeUnifiedDiff(std::string_view old_text,
     for (; i < ha_hi; ++i) AppendDiffLine(out, ' ', a.Line(i));
     group = last + 1;
   }
-  return SanitizeDiffUtf8(out);
+  std::optional<std::size_t> first_line;
+  if (!changes.empty()) {
+    first_line = base + changes.front().b_start + 1U;
+  }
+  return UnifiedDiffResult{.diff = SanitizeDiffUtf8(out),
+                           .first_changed_line = first_line};
 }
 
 }  // namespace
@@ -1604,13 +1682,22 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
                             ? ("edited " + args.path)
                             : ("edited " + args.path + " (" +
                                std::to_string(planned->edit_count) + " edits)");
-  if (const std::string diff =
+  ToolOutcome outcome = OkOutcome(request, std::move(summary));
+  if (UnifiedDiffResult diff_res =
           MakeUnifiedDiff(planned->old_text, planned->new_text,
                           "a/" + args.path, "b/" + args.path);
-      !diff.empty()) {
-    summary += "\n" + diff;
+      !diff_res.diff.empty()) {
+    pike::json::Writer w;
+    w.BeginObject();
+    w.Field("diff", diff_res.diff);
+    if (diff_res.first_changed_line.has_value()) {
+      w.Field("first_changed_line",
+              static_cast<std::int64_t>(*diff_res.first_changed_line));
+    }
+    w.EndObject();
+    outcome.structured_json = w.Finish();
   }
-  return OkOutcome(request, std::move(summary));
+  return outcome;
 }
 
 ToolOutcome ExecuteReadMany(const ToolCallRequest& request,

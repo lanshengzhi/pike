@@ -241,7 +241,7 @@ struct JsonStruct<pike::tools::detail::CodemodeArgs> {
                .minimum = 1}),
         Field("max_output_tokens", &T::max_output_tokens,
               {.description = "Optional estimated output token budget override "
-                              "(default: 4000)",
+                              "(default: 10000)",
                .minimum = 1}),
     };
   }
@@ -312,6 +312,7 @@ static_assert(pike::json::IsValidWireStruct<FindParams>());
 static_assert(pike::json::IsValidWireStruct<LsParams>());
 static_assert(pike::json::IsValidWireStruct<ToolSearchArgs>());
 static_assert(pike::json::IsValidWireStruct<CodemodeArgs>());
+static_assert(pike::tools::CodemodeConfig::kDefaultMaxOutputTokens == 10'000U);
 static_assert(pike::json::IsValidWireStruct<ReadManyArgs>());
 static_assert(pike::json::IsValidWireStruct<EditManyFileEntry>());
 static_assert(pike::json::IsValidWireStruct<EditManyArgs>());

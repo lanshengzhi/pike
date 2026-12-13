@@ -107,6 +107,27 @@ TEST_CASE("Codemode discovery: ALL_TOOLS, searchTools, and MCP execution") {
     CHECK(FirstStr(s, "nc", 1U) == "mcp__crm__lookup_invoice");
     CHECK(FirstStr(s, "na", 1U) == "acme.widget-inspect");
     CHECK(h.pipeline.ActiveToolNames() == active_before);
+
+    // Scoped searchTools({namespace}) suppresses shared namespace_text so
+    // namespace-only tokens do not match unrelated sibling tools.
+    h.Register(MakeStaticDynamicTool(
+        "mcp__crm__list_contacts", "ok", ToolExposure::kDeferred, true,
+        ToolNamespace{.name = "crm",
+                      .description = "Customer billing and invoices"},
+        "List directory contacts for an account."));
+    const auto ns_sup = h.CodeJson(R"JS(
+      const allBilling = await searchTools("billing");
+      const scopedBilling = await searchTools("billing", {namespace: "crm"});
+      const scopedInv = await searchTools("invoice billing", {namespace: "crm"});
+      return {
+        allCount: allBilling.length,
+        scopedCount: scopedBilling.length,
+        scopedInvNames: scopedInv.map(h => h.name),
+      };
+    )JS");
+    CHECK(ns_sup.GetInt64("allCount").value_or(0) >= 2);
+    CHECK(ns_sup.GetInt64("scopedCount") == 0);
+    CHECK(FirstStr(ns_sup, "scopedInvNames", 1U) == "mcp__crm__lookup_invoice");
   }
 
   SUBCASE("discovers and calls deferred FakeMcpServer tool without promotion") {

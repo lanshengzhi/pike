@@ -344,8 +344,9 @@ ToolOutcome ExecuteToolSearch(const ImplT& impl, const ToolCallRequest& request,
                               const detail::ToolSearchArgs& args) {
   std::unordered_set<std::string> active_set(impl.active_tools.begin(),
                                              impl.active_tools.end());
-  std::vector<detail::ToolSearchDocument> docs;
-  std::unordered_map<std::string_view, const DynamicTool*> by_name;
+  std::vector<const DynamicTool*> candidates;
+  std::optional<std::string_view> single_ns;
+  bool multi_ns = false;
   for (const auto& entry : impl.dynamic_tools) {
     if (entry->exposure != ToolExposure::kDeferred ||
         active_set.contains(entry->schema.name) ||
@@ -353,13 +354,34 @@ ToolOutcome ExecuteToolSearch(const ImplT& impl, const ToolCallRequest& request,
         impl.IsExcludedByCliTools(entry->schema.name, true)) {
       continue;
     }
+    candidates.push_back(entry.get());
+    const std::string_view ns_name =
+        entry->tool_namespace ? std::string_view{entry->tool_namespace->name}
+                              : std::string_view{};
+    if (!single_ns.has_value()) {
+      single_ns = ns_name;
+    } else if (*single_ns != ns_name) {
+      multi_ns = true;
+    }
+  }
+  // When every candidate belongs to the same namespace, suppress namespace_text
+  // so shared namespace tokens do not match every candidate or flatten IDF.
+  const bool include_ns = multi_ns || candidates.size() < 2U;
+
+  std::vector<detail::ToolSearchDocument> docs;
+  std::unordered_map<std::string_view, const DynamicTool*> by_name;
+  docs.reserve(candidates.size());
+  by_name.reserve(candidates.size());
+  for (const DynamicTool* entry : candidates) {
     const auto& ns = entry->tool_namespace;
+    const bool use_ns = include_ns && ns.has_value();
     docs.push_back(detail::CreateToolSearchDocument(
         entry->schema.name, entry->schema.description,
-        entry->schema.parameters_json, ns ? ns->name : std::string_view{},
-        ns ? ns->description : std::string_view{},
-        ns ? ns->instructions : std::string_view{}));
-    by_name.emplace(entry->schema.name, entry.get());
+        entry->schema.parameters_json,
+        use_ns ? std::string_view{ns->name} : std::string_view{},
+        use_ns ? std::string_view{ns->description} : std::string_view{},
+        use_ns ? std::string_view{ns->instructions} : std::string_view{}));
+    by_name.emplace(entry->schema.name, entry);
   }
 
   const auto matches = detail::RankToolSearch(
@@ -1041,34 +1063,85 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
 namespace {
 
 struct BatchStep {
-  bool read_group;
-  std::size_t begin;
-  std::size_t end;
+  bool concurrent_group{false};
+  std::size_t begin{0};
+  std::size_t end{0};
 };
 
-std::vector<BatchStep> BuildBatchSchedule(
-    const std::vector<std::optional<detail::ValidatedCall>>& validated) {
-  std::vector<BatchStep> schedule;
-  for (std::size_t i = 0; i < validated.size();) {
-    const auto& cur_opt = validated[i];
-    if (!cur_opt.has_value()) {
-      ++i;
-      continue;
-    }
-    if (IsReadOnlyCall(*cur_opt)) {
-      const std::size_t begin = i;
-      while (i < validated.size()) {
-        const auto& next_opt = validated[i];
-        if (!next_opt.has_value() || !IsReadOnlyCall(*next_opt)) break;
-        ++i;
-      }
-      schedule.push_back({true, begin, i});
-    } else {
-      schedule.push_back({false, i, i + 1});
-      ++i;
-    }
+bool IsFileWriteOrEditCall(const detail::ValidatedCall& call) noexcept {
+  return call.spec != nullptr && (call.spec->kind == detail::ToolKind::kWrite ||
+                                  call.spec->kind == detail::ToolKind::kEdit);
+}
+
+std::optional<std::string> CanonicalizeWriteEditTarget(
+    const detail::ValidatedCall& call, std::string_view workspace_root) {
+  if (!IsFileWriteOrEditCall(call)) return std::nullopt;
+  const std::string& raw = call.spec->kind == detail::ToolKind::kWrite
+                               ? std::get<detail::WriteArgs>(call.args).path
+                               : std::get<detail::EditArgs>(call.args).path;
+  auto resolved = pike::ResolvePathToCwd(raw, workspace_root);
+  if (!resolved.has_value()) return std::nullopt;
+  return detail::CanonicalizePathFailClosed(*resolved);
+}
+
+bool CanonicalPathsConflict(std::string_view a, std::string_view b) noexcept {
+  if (a == b) return true;
+  if (b.size() > a.size() && b.starts_with(a) &&
+      (a == "/" || b[a.size()] == '/')) {
+    return true;
   }
-  return schedule;
+  if (a.size() > b.size() && a.starts_with(b) &&
+      (b == "/" || a[b.size()] == '/')) {
+    return true;
+  }
+  return false;
+}
+
+BatchStep NextBatchStep(
+    const std::vector<std::optional<detail::ValidatedCall>>& validated,
+    std::size_t begin, std::string_view workspace_root) {
+  const auto& first_opt = validated[begin];
+  if (!first_opt.has_value()) {
+    return BatchStep{
+        .concurrent_group = false, .begin = begin, .end = begin + 1};
+  }
+  const detail::ValidatedCall& first = *first_opt;
+  if (IsReadOnlyCall(first)) {
+    std::size_t end = begin + 1;
+    while (end < validated.size()) {
+      const auto& next_opt = validated[end];
+      if (!next_opt.has_value() || !IsReadOnlyCall(*next_opt)) break;
+      ++end;
+    }
+    return BatchStep{.concurrent_group = true, .begin = begin, .end = end};
+  }
+  if (IsFileWriteOrEditCall(first)) {
+    auto first_canon = CanonicalizeWriteEditTarget(first, workspace_root);
+    if (!first_canon.has_value()) {
+      return BatchStep{
+          .concurrent_group = false, .begin = begin, .end = begin + 1};
+    }
+    std::vector<std::string> wave_paths;
+    wave_paths.push_back(std::move(*first_canon));
+    std::size_t end = begin + 1;
+    while (end < validated.size()) {
+      const auto& next_opt = validated[end];
+      if (!next_opt.has_value() || !IsFileWriteOrEditCall(*next_opt)) break;
+      auto canon = CanonicalizeWriteEditTarget(*next_opt, workspace_root);
+      if (!canon.has_value()) break;
+      const bool conflict = std::any_of(
+          wave_paths.begin(), wave_paths.end(), [&](const std::string& p) {
+            return CanonicalPathsConflict(p, *canon);
+          });
+      if (conflict) break;
+      wave_paths.push_back(std::move(*canon));
+      ++end;
+    }
+    return BatchStep{
+        .concurrent_group = (end - begin > 1), .begin = begin, .end = end};
+  }
+  // bash, codemode, and mutating dynamic/MCP calls remain strict barriers.
+  return BatchStep{.concurrent_group = false, .begin = begin, .end = begin + 1};
 }
 
 void ApplyCodemodeStoreWrites(std::map<std::string, std::string>& store,
@@ -1157,8 +1230,6 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
     }
   }
 
-  const std::vector<BatchStep> schedule = BuildBatchSchedule(validated);
-
   const BashSessionEnv bash_env = context.bash_session_env.has_value()
                                       ? *context.bash_session_env
                                       : impl->config.bash_session_env;
@@ -1168,19 +1239,27 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
       std::move(context.codemode_store);
   auto batch_gate = std::make_shared<BatchGateState>();
 
-  for (const BatchStep& step : schedule) {
+  for (std::size_t cursor = 0; cursor < validated.size();) {
+    if (!validated[cursor].has_value()) {
+      ++cursor;
+      continue;
+    }
     Impl* cur = owner.Get();
     if (cur == nullptr || token.IsCancelled()) {
-      CancelValidatedRange(validated, outcomes, step.begin, step.end);
-      continue;
+      CancelValidatedRange(validated, outcomes, cursor, validated.size());
+      break;
     }
     if (batch_gate->declined) {
-      SkipValidatedRangeAfterDecline(validated, outcomes, step.begin, step.end);
-      continue;
+      SkipValidatedRangeAfterDecline(validated, outcomes, cursor,
+                                     validated.size());
+      break;
     }
+    const BatchStep step =
+        NextBatchStep(validated, cursor, cur->config.workspace_root);
+    cursor = step.end;
     ResolveValidatedTargetsRange(*cur, validated, outcomes, step.begin,
                                  step.end);
-    if (!step.read_group) {
+    if (!step.concurrent_group) {
       if (const auto& opt = validated[step.begin]; opt.has_value()) {
         outcomes[step.begin] =
             co_await ExecuteSingleCall(owner, *opt, bash_env, read_options,

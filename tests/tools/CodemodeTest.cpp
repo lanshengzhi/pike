@@ -246,6 +246,13 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     CHECK(RequireField(props, "timeout_ms").GetString("type") == "integer");
     CHECK(RequireField(props, "max_output_tokens").GetString("type") ==
           "integer");
+    REQUIRE(RequireField(props, "max_output_tokens")
+                .GetString("description")
+                .has_value());
+    CheckHas(*RequireField(props, "max_output_tokens").GetString("description"),
+             "default: 10000");
+    CHECK(CodemodeConfig{}.max_output_est_tokens == 10'000U);
+    CHECK(CodemodeConfig{}.max_output_chars == 40'000U);
     const auto& req = RequireArray(p, "required", 1U);
     REQUIRE(req[0].AsString() != nullptr);
     CHECK(*req[0].AsString() == "code");
@@ -1178,6 +1185,34 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     CheckContainsAll(dr.content, {"ROW-001-", "ROW-120-"});
     CheckLacks(dr.content, "ROW-020-");
     REQUIRE(dr.spilled_output_path.has_value());
+
+    // Unified 10,000-token (40,000 ASCII char) default: 36k fits inline, 44k
+    // spills, and zero-config falls back to the same 10,000-token default.
+    const auto fit_36k = h.Code(
+        "const l=[];for(let "
+        "i=1;i<=90;++i)l.push('OK-'+String(i).padStart(3,'0')"
+        "+'-'+'a'.repeat(392));return l.join('\\n');",
+        "cm_36k_fit");
+    CHECK(fit_36k.success);
+    CHECK_FALSE(fit_36k.spilled_output_path.has_value());
+    CHECK(ToolDetails(fit_36k).GetBool("truncated") == false);
+
+    const std::string spill_44k_js =
+        "const l=[];for(let "
+        "i=1;i<=110;++i)l.push('OV-'+String(i).padStart(3,'0')"
+        "+'-'+'b'.repeat(392));return l.join('\\n');";
+    const auto ov_44k = h.Code(spill_44k_js, "cm_44k_default");
+    CHECK(ov_44k.success);
+    REQUIRE(ov_44k.spilled_output_path.has_value());
+    CHECK(ToolDetails(ov_44k).GetBool("truncated") == true);
+
+    ToolHarness h_zero_budget{
+        {.codemode = {.max_output_chars = 0U, .max_output_est_tokens = 0U}},
+        true};
+    const auto zero_ov = h_zero_budget.Code(spill_44k_js, "cm_44k_zero_cfg");
+    CHECK(zero_ov.success);
+    REQUIRE(zero_ov.spilled_output_path.has_value());
+    CHECK(ToolDetails(zero_ov).GetBool("truncated") == true);
 
     const auto up = h.Code(sk, "cm_60k_raised", std::nullopt, 20'000U);
     CHECK(up.success);

@@ -390,26 +390,39 @@ TEST_CASE(
         R"({"path":"multi.txt","edits":[{"old_text":"line-2\n","new_text":"LINE-2\n"},{"old_text":"line-18\n","new_text":"LINE-18\n"}]})",
         "diff");
     REQUIRE(diff.success);
-    CHECK(diff.content.starts_with("edited multi.txt (2 edits)\n"));
-    CheckContainsAll(diff.content,
-                     {"@@ -1,5 +1,5 @@\n", "@@ -15,6 +15,6 @@\n"});
+    CHECK(diff.content == "edited multi.txt (2 edits)");
+    CheckContainsNone(diff.content, {"@@", "--- a/", "+++ b/", "LINE-2"});
+    REQUIRE(diff.structured_json.has_value());
+    const auto diff_det = ParseJson(*diff.structured_json);
+    CHECK(diff_det.GetInt64("first_changed_line") == 2);
+    REQUIRE(diff_det.GetString("diff").has_value());
+    CheckContainsAll(*diff_det.GetString("diff"),
+                     {"--- a/multi.txt\n+++ b/multi.txt\n", "@@ -1,5 +1,5 @@\n",
+                      "@@ -15,6 +15,6 @@\n"});
     h.Write("swap.txt", "one two\n");
-    REQUIRE(
-        h.Call(
-             "edit",
-             R"({"path":"swap.txt","edits":[{"old_text":"one","new_text":"two"},{"old_text":"two","new_text":"three"}]})",
-             "swap")
-            .success);
+    const auto swap = h.Call(
+        "edit",
+        R"({"path":"swap.txt","edits":[{"old_text":"one","new_text":"two"},{"old_text":"two","new_text":"three"}]})",
+        "swap");
+    REQUIRE(swap.success);
+    CHECK(swap.content == "edited swap.txt (2 edits)");
     CHECK(h.ReadDisk("swap.txt") == "two three\n");
     const std::string sc = h.Path("run.sh");
     WriteFile(sc, "#!/bin/sh\necho old\n");
     REQUIRE(::chmod(sc.c_str(), 0755) == 0);
-    REQUIRE(
-        h.Call(
-             "edit",
-             R"({"path":"run.sh","edits":[{"old_text":"old","new_text":"new"}]})",
-             "mode")
-            .success);
+    const auto mode_edit = h.Call(
+        "edit",
+        R"({"path":"run.sh","edits":[{"old_text":"old","new_text":"new"}]})",
+        "mode");
+    REQUIRE(mode_edit.success);
+    CHECK(mode_edit.content == "edited run.sh");
+    CheckLacks(mode_edit.content, "@@");
+    REQUIRE(mode_edit.structured_json.has_value());
+    const auto mode_det = ParseJson(*mode_edit.structured_json);
+    CHECK(mode_det.GetInt64("first_changed_line") == 2);
+    REQUIRE(mode_det.GetString("diff").has_value());
+    CheckContainsAll(*mode_det.GetString("diff"),
+                     {"-echo old\n", "+echo new\n"});
     CheckMode(sc, 0755);
 
     h.Write("code.txt", "abcde\ndup\ndup\n");
@@ -1191,6 +1204,54 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     CHECK_FALSE(d.pipeline.HasTool("mcp__f__echo"));
     CHECK(d.Call("mcp__f__echo", "{}", "g").error.code ==
           ErrorCode::kToolValidationFailed);
+
+    // Single-namespace suppression in tool_search: when every deferred
+    // candidate shares one namespace, shared namespace_text is suppressed so
+    // namespace-only tokens do not match unrelated sibling tools; once a
+    // second namespace is present, namespace_text distinguishes namespaces.
+    ToolHarness ns_h;
+    const ToolNamespace billing_ns{
+        .name = "billing",
+        .description = "Customer billing and payment ledger",
+        .instructions = "Always reconcile ledger entries.",
+    };
+    ns_h.Register(MakeStaticDynamicTool(
+        "mcp__billing__create_invoice", "ok", ToolExposure::kDeferred, false,
+        billing_ns, "Create an invoice record."));
+    ns_h.Register(MakeStaticDynamicTool("mcp__billing__list_customers", "ok",
+                                        ToolExposure::kDeferred, true,
+                                        billing_ns, "List customer profiles."));
+    ns_h.pipeline.ApplyMcpAutoActivation(true);
+
+    const auto ns_only_miss =
+        ns_h.Call("tool_search", R"({"query":"ledger"})", "ns_miss");
+    REQUIRE(ns_only_miss.success);
+    CHECK(ns_only_miss.content == "No matching tools found.");
+
+    const auto ns_scoped =
+        ns_h.Call("tool_search", R"({"query":"invoice ledger"})", "ns_one");
+    REQUIRE(ns_scoped.success);
+    const auto ns_scoped_json = ParseJson(ns_scoped.content);
+    const auto& ns_scoped_tools = RequireArray(ns_scoped_json, "tools", 1U);
+    CHECK(ns_scoped_tools[0].GetString("name") ==
+          "mcp__billing__create_invoice");
+
+    ns_h.Register(MakeStaticDynamicTool(
+        "mcp__scm__status", "ok", ToolExposure::kDeferred, true,
+        ToolNamespace{.name = "scm", .description = "Source control repo"},
+        "Show working tree status."));
+    const auto multi_ns_hit =
+        ns_h.Call("tool_search", R"({"query":"ledger"})", "ns_multi");
+    REQUIRE(multi_ns_hit.success);
+    const auto multi_ns_json = ParseJson(multi_ns_hit.content);
+    const auto& multi_ns_tools = RequireArray(multi_ns_json, "tools", 2U);
+    std::set<std::string> multi_names;
+    for (const auto& t : multi_ns_tools) {
+      REQUIRE(t.GetString("name").has_value());
+      multi_names.emplace(*t.GetString("name"));
+    }
+    CHECK(multi_names == std::set<std::string>{"mcp__billing__create_invoice",
+                                               "mcp__billing__list_customers"});
   }
 
   SUBCASE("scheduling waves, offloaded concurrency, cancellation, teardown") {
@@ -1227,6 +1288,97 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     REQUIRE(evs.size() == 4);
     CHECK(evs[0] == std::pair<std::string, Phase>{"a", Phase::kStarted});
     CHECK(evs[1] == std::pair<std::string, Phase>{"b", Phase::kStarted});
+
+    // Consecutive write/edit calls targeting distinct canonical paths execute
+    // concurrently in the same wave.
+    WriteFile(ws.Path() + "/ed.txt", "before\n");
+    evs.clear();
+    const auto par_we = ExecuteBatchSync(
+        loop, op,
+        Reqs{
+            Req("w1", "write", R"({"path":"w1.txt","content":"one\n"})"),
+            Req("e1", "edit",
+                R"({"path":"ed.txt","edits":[{"old_text":"before","new_text":"after"}]})"),
+            Req("w2", "write", R"({"path":"w2.txt","content":"two\n"})")});
+    REQUIRE(par_we.size() == 3U);
+    for (const auto& o : par_we) CHECK(o.success);
+    CHECK(ReadFile(ws.Path() + "/w1.txt") == "one\n");
+    CHECK(ReadFile(ws.Path() + "/ed.txt") == "after\n");
+    CHECK(ReadFile(ws.Path() + "/w2.txt") == "two\n");
+    REQUIRE(evs.size() == 6U);
+    CHECK(evs[0] == std::pair<std::string, Phase>{"w1", Phase::kStarted});
+    CHECK(evs[1] == std::pair<std::string, Phase>{"e1", Phase::kStarted});
+    CHECK(evs[2] == std::pair<std::string, Phase>{"w2", Phase::kStarted});
+
+    // Consecutive write/edit calls targeting the same canonical path (via
+    // lexical normalization or symlink) serialize across waves.
+    REQUIRE(::mkdir((ws.Path() + "/sub").c_str(), 0755) == 0);
+    REQUIRE(::symlink((ws.Path() + "/same.txt").c_str(),
+                      (ws.Path() + "/same_link.txt").c_str()) == 0);
+    evs.clear();
+    const auto ser_same = ExecuteBatchSync(
+        loop, op,
+        Reqs{
+            Req("s1", "write", R"({"path":"same.txt","content":"v1\n"})"),
+            Req("s2", "edit",
+                R"({"path":"./sub/../same.txt","edits":[{"old_text":"v1","new_text":"v2"}]})"),
+            Req("s3", "edit",
+                R"({"path":"same_link.txt","edits":[{"old_text":"v2","new_text":"v3"}]})")});
+    REQUIRE(ser_same.size() == 3U);
+    for (const auto& o : ser_same) CHECK(o.success);
+    CHECK(ReadFile(ws.Path() + "/same.txt") == "v3\n");
+    CHECK(evs ==
+          std::vector<std::pair<std::string, Phase>>{{"s1", Phase::kStarted},
+                                                     {"s1", Phase::kFinished},
+                                                     {"s2", Phase::kStarted},
+                                                     {"s2", Phase::kFinished},
+                                                     {"s3", Phase::kStarted},
+                                                     {"s3", Phase::kFinished}});
+
+    // Read <-> write/edit ordering on the same path is preserved, and bash
+    // barriers dynamically reflect freshly created symlinks in later waves.
+    WriteFile(ws.Path() + "/rw.txt", "v1\n");
+    evs.clear();
+    const auto rw_ord = ExecuteBatchSync(
+        loop, op,
+        Reqs{
+            Req("r1", "read", R"({"path":"rw.txt"})"),
+            Req("w1", "write", R"({"path":"rw.txt","content":"v2\n"})"),
+            Req("e1", "edit",
+                R"({"path":"rw.txt","edits":[{"old_text":"v2","new_text":"v3"}]})"),
+            Req("r2", "read", R"({"path":"rw.txt"})")});
+    REQUIRE(rw_ord.size() == 4U);
+    for (const auto& o : rw_ord) CHECK(o.success);
+    CheckHas(rw_ord[0].content, "v1\n");
+    CheckHas(rw_ord[3].content, "v3\n");
+    CHECK(evs ==
+          std::vector<std::pair<std::string, Phase>>{{"r1", Phase::kStarted},
+                                                     {"r1", Phase::kFinished},
+                                                     {"w1", Phase::kStarted},
+                                                     {"w1", Phase::kFinished},
+                                                     {"e1", Phase::kStarted},
+                                                     {"e1", Phase::kFinished},
+                                                     {"r2", Phase::kStarted},
+                                                     {"r2", Phase::kFinished}});
+
+    evs.clear();
+    const auto dyn_sym = ExecuteBatchSync(
+        loop, op,
+        Reqs{
+            Req("b1", "bash", R"({"command":"ln -s dyn_a.txt dyn_b.txt"})"),
+            Req("dw", "write", R"({"path":"dyn_a.txt","content":"first\n"})"),
+            Req("de", "edit",
+                R"({"path":"dyn_b.txt","edits":[{"old_text":"first","new_text":"second"}]})")});
+    REQUIRE(dyn_sym.size() == 3U);
+    for (const auto& o : dyn_sym) CHECK(o.success);
+    CHECK(ReadFile(ws.Path() + "/dyn_a.txt") == "second\n");
+    CHECK(evs ==
+          std::vector<std::pair<std::string, Phase>>{{"b1", Phase::kStarted},
+                                                     {"b1", Phase::kFinished},
+                                                     {"dw", Phase::kStarted},
+                                                     {"dw", Phase::kFinished},
+                                                     {"de", Phase::kStarted},
+                                                     {"de", Phase::kFinished}});
 
     h.Write("note.txt", "hi\n");
     std::vector<std::string> starts;

@@ -1552,6 +1552,8 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   const bool timeout_clamped =
       args.timeout_ms.has_value() && *args.timeout_ms > max_timeout_ms;
 
+  static_assert(kDefaultMaxOutputTokens ==
+                CodemodeConfig::kDefaultMaxOutputTokens);
   const std::uint64_t default_lines =
       OrDefault(config_.max_output_lines, bash_kernel::kDefaultMaxLines);
   const std::uint64_t default_tokens =
@@ -1559,7 +1561,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   bash_kernel::BashBudget output_budget{
       .max_lines = default_lines,
       .max_chars =
-          OrDefault(config_.max_output_chars, bash_kernel::kDefaultMaxChars),
+          OrDefault(config_.max_output_chars, kDefaultMaxOutputTokens * 4U),
       .max_est_tokens = default_tokens,
       .per_line_cap = bash_kernel::kDefaultPerLineCap,
   };

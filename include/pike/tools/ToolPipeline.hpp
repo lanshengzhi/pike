@@ -148,6 +148,7 @@ enum class CodemodePolicy : std::uint8_t {
 }
 
 struct CodemodeConfig {
+  static constexpr std::uint64_t kDefaultMaxOutputTokens = 10'000U;
   // Exposure mode when `codemode` is active (`kOn`: direct tools stay declared
   // with `Codemode:` hints; `kOnly`: callable direct tools are hidden from
   // top-level declarations and listed inside `codemode`'s description up to
@@ -179,11 +180,11 @@ struct CodemodeConfig {
   // defaults.
   std::uint64_t worker_max_output_chars{std::uint64_t{16} * 1024U * 1024U};
   std::uint64_t worker_max_output_items{100'000U};
-  // Host-side Read Budget-aligned inline output defaults (overridable per call
-  // via `max_output_tokens`).
+  // Host-side inline output defaults (overridable per call via
+  // `max_output_tokens`).
   std::uint64_t max_output_lines{2000U};
-  std::uint64_t max_output_chars{50'000U};
-  std::uint64_t max_output_est_tokens{12'500U};
+  std::uint64_t max_output_chars{kDefaultMaxOutputTokens * 4U};
+  std::uint64_t max_output_est_tokens{kDefaultMaxOutputTokens};
 };
 
 struct ToolBatchContext {

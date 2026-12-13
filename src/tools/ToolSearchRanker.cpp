@@ -137,7 +137,7 @@ struct IndexedDoc {
 };
 
 IndexedDoc IndexDocument(const ToolSearchDocument& doc,
-                         std::size_t original_index) {
+                         std::size_t original_index, bool suppress_namespace) {
   IndexedDoc idx{.name = doc.name, .original_index = original_index};
   for (std::string& term : TokenizeToolSearch(doc.text)) {
     ++idx.text_counts[std::move(term)];
@@ -148,16 +148,19 @@ IndexedDoc IndexDocument(const ToolSearchDocument& doc,
   }
   const std::size_t sep = doc.name.rfind("__");
   const std::string_view local =
-      sep == std::string::npos ? std::string_view{doc.name}
-                               : std::string_view{doc.name}.substr(sep + 2);
+      sep == std::string_view::npos
+          ? std::string_view{doc.name}
+          : std::string_view{doc.name}.substr(sep + 2);
   std::unordered_set<std::string> seen_local;
   for (std::string& term : TokenizeToolSearch(local)) {
     if (seen_local.insert(term).second) {
       idx.local_name_terms.push_back(std::move(term));
     }
   }
-  for (std::string& term : TokenizeToolSearch(doc.namespace_text)) {
-    idx.namespace_terms.insert(std::move(term));
+  if (!suppress_namespace) {
+    for (std::string& term : TokenizeToolSearch(doc.namespace_text)) {
+      idx.namespace_terms.insert(std::move(term));
+    }
   }
   return idx;
 }
@@ -241,11 +244,24 @@ std::vector<ToolSearchMatch> RankToolSearch(
   }
   if (query_terms.empty() || documents.empty() || limit == 0) return {};
 
+  // When every candidate shares the same namespace_text (e.g. single-namespace
+  // search), suppress namespace_text so shared namespace tokens do not match
+  // every candidate or flatten BM25 IDF scores.
+  const bool suppress_namespace = [&]() {
+    if (documents.size() < 2U) return false;
+    const std::string_view first_ns = documents.front().namespace_text;
+    if (first_ns.empty()) return false;
+    return std::all_of(documents.begin() + 1, documents.end(),
+                       [&](const ToolSearchDocument& doc) {
+                         return doc.namespace_text == first_ns;
+                       });
+  }();
+
   std::vector<IndexedDoc> indexed;
   indexed.reserve(documents.size());
   double total_length = 0.0;
   for (std::size_t i = 0; i < documents.size(); ++i) {
-    indexed.push_back(IndexDocument(documents[i], i));
+    indexed.push_back(IndexDocument(documents[i], i, suppress_namespace));
     total_length += static_cast<double>(indexed.back().text_length);
   }
   const double avg_len =
