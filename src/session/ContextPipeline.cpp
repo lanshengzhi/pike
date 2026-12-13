@@ -1259,7 +1259,7 @@ std::string AssembleBoundedDigest(std::span<const std::string> rendered,
           ? (token_budget <= std::numeric_limits<std::size_t>::max() / 4U
                  ? token_budget * 4U
                  : std::numeric_limits<std::size_t>::max())
-          : (128000U * 4U);
+          : (std::size_t{128000} * std::size_t{4});
   const std::size_t max_bytes =
       config.max_digest_bytes > 0 ? config.max_digest_bytes : scaled_bytes;
   const std::size_t byte_budget =
@@ -1332,31 +1332,32 @@ std::size_t ChooseCutPoint(const CompactionConfig& config,
   return force ? count : span_start;
 }
 
-Result<std::optional<CompactionPlan>> BuildCompactionPlan(
-    const CompactionConfig& config, const ConversationHistory& history,
-    const CompactionRequest& request) {
-  const auto entries = detail::CollectLineageEntries(history);
-  const std::size_t count = entries.size();
-  if (count == 0) {
-    return std::optional<CompactionPlan>{std::nullopt};
-  }
-  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
-  std::size_t cut =
-      ChooseCutPoint(config, entries, window.span_start, request.force);
-  if (cut <= window.span_start) {
-    if (!request.force) {
-      return std::optional<CompactionPlan>{std::nullopt};
-    }
-    cut = count;
-  }
-  if (window.last_boundary < count && cut <= window.last_boundary) {
-    cut = window.last_boundary + 1;
-    while (cut < count && (!detail::IsVisibleContent(*entries[cut].record) ||
-                           detail::IsToolResult(*entries[cut].record))) {
-      ++cut;
+std::vector<std::string> RenderVisibleRange(
+    const CompactionConfig& config,
+    std::span<const detail::LineageEntry> entries, std::size_t begin,
+    std::size_t end) {
+  std::vector<std::string> out;
+  if (end <= begin) return out;
+  out.reserve(end - begin);
+  for (std::size_t i = begin; i < end; ++i) {
+    if (detail::IsVisibleContent(*entries[i].record)) {
+      out.push_back(RenderRecord(*entries[i].record, config.max_record_bytes,
+                                 config.max_tool_result_bytes, true));
     }
   }
+  return out;
+}
 
+struct SplitCut {
+  std::size_t cut{0};
+  std::size_t turn_start{0};
+  bool is_split_turn{false};
+};
+
+SplitCut ResolveSplitTurnCut(std::span<const detail::LineageEntry> entries,
+                             const detail::ActiveWindow& window,
+                             std::size_t cut) {
+  const std::size_t count = entries.size();
   std::size_t turn_start = cut;
   bool is_split_turn = false;
   if (cut < count && !StartsTurn(*entries[cut].record)) {
@@ -1394,29 +1395,44 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
       is_split_turn = false;
     }
   }
+  return {.cut = cut, .turn_start = turn_start, .is_split_turn = is_split_turn};
+}
+
+Result<std::optional<CompactionPlan>> BuildCompactionPlan(
+    const CompactionConfig& config, const ConversationHistory& history,
+    const CompactionRequest& request) {
+  const auto entries = detail::CollectLineageEntries(history);
+  const std::size_t count = entries.size();
+  if (count == 0) {
+    return std::optional<CompactionPlan>{std::nullopt};
+  }
+  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
+  std::size_t cut =
+      ChooseCutPoint(config, entries, window.span_start, request.force);
+  if (cut <= window.span_start) {
+    if (!request.force) {
+      return std::optional<CompactionPlan>{std::nullopt};
+    }
+    cut = count;
+  }
+  if (window.last_boundary < count && cut <= window.last_boundary) {
+    cut = window.last_boundary + 1;
+    while (cut < count && (!detail::IsVisibleContent(*entries[cut].record) ||
+                           detail::IsToolResult(*entries[cut].record))) {
+      ++cut;
+    }
+  }
+
+  auto [resolved_cut, turn_start, is_split_turn] =
+      ResolveSplitTurnCut(entries, window, cut);
+  cut = resolved_cut;
 
   const std::size_t history_end = is_split_turn ? turn_start : cut;
-  std::vector<std::string> history_rendered;
-  history_rendered.reserve(history_end - window.span_start);
-  for (std::size_t i = window.span_start; i < history_end; ++i) {
-    if (detail::IsVisibleContent(*entries[i].record)) {
-      history_rendered.push_back(
-          RenderRecord(*entries[i].record, config.max_record_bytes,
-                       config.max_tool_result_bytes, true));
-    }
-  }
-
-  std::vector<std::string> turn_prefix_rendered;
-  if (is_split_turn) {
-    turn_prefix_rendered.reserve(cut - turn_start);
-    for (std::size_t i = turn_start; i < cut; ++i) {
-      if (detail::IsVisibleContent(*entries[i].record)) {
-        turn_prefix_rendered.push_back(
-            RenderRecord(*entries[i].record, config.max_record_bytes,
-                         config.max_tool_result_bytes, true));
-      }
-    }
-  }
+  std::vector<std::string> history_rendered =
+      RenderVisibleRange(config, entries, window.span_start, history_end);
+  std::vector<std::string> turn_prefix_rendered =
+      is_split_turn ? RenderVisibleRange(config, entries, turn_start, cut)
+                    : std::vector<std::string>{};
 
   if (history_rendered.empty() && turn_prefix_rendered.empty()) {
     if (!request.force || cut >= count) {
@@ -1428,13 +1444,8 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
     // noop.
     cut = count;
     is_split_turn = false;
-    for (std::size_t i = window.span_start; i < cut; ++i) {
-      if (detail::IsVisibleContent(*entries[i].record)) {
-        history_rendered.push_back(
-            RenderRecord(*entries[i].record, config.max_record_bytes,
-                         config.max_tool_result_bytes, true));
-      }
-    }
+    history_rendered =
+        RenderVisibleRange(config, entries, window.span_start, cut);
     if (history_rendered.empty()) {
       return std::optional<CompactionPlan>{std::nullopt};
     }
