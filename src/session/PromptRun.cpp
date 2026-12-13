@@ -976,8 +976,8 @@ struct SessionCoordinator::Impl::PromptRun
                                 .error_code = "length",
                                 .compaction_attempt = compactions_used,
                                 .trigger = "reactive"});
-          auto compacted = co_await ExecuteCompaction(true, "overflow",
-                                                      /*will_retry=*/true);
+          auto compacted = co_await ExecuteCompaction(
+              true, "overflow", /*will_retry_override=*/true);
           host = host_handle.Get();
           if (!host || finished) {
             co_return false;
@@ -1155,8 +1155,8 @@ struct SessionCoordinator::Impl::PromptRun
                                     .error_code = "context_length_exceeded",
                                     .compaction_attempt = compactions_used,
                                     .trigger = "reactive"});
-    auto compacted =
-        co_await ExecuteCompaction(true, "overflow", /*will_retry=*/false);
+    auto compacted = co_await ExecuteCompaction(true, "overflow",
+                                                /*will_retry_override=*/false);
     host = host_handle.Get();
     if (!host || finished) {
       co_return false;
@@ -1224,6 +1224,41 @@ struct SessionCoordinator::Impl::PromptRun
     return true;
   }
 
+  bool HandleTurnPrelude(Host& host, bool& steering_boundary) {
+    if (host.IsInterruptRequested() || run_cancel.IsCancelled()) {
+      Finish(host,
+             pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+      return false;
+    }
+    if (steering_boundary) {
+      steering_boundary = false;
+      pike::Status steer_st = pike::Ok();
+      if (TryDrainQueued(host, PromptDelivery::kSteer, steer_st) && !steer_st) {
+        Finish(host, std::unexpected(steer_st.error()));
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool HandleNoToolTurnAfterCompact(Host& host, pike::ai::FinishReason fr) {
+    pike::Status qst = pike::Ok();
+    if (TryDrainQueued(host, PromptDelivery::kSteer, qst) ||
+        TryDrainQueued(host, PromptDelivery::kFollowUp, qst)) {
+      if (!qst) {
+        Finish(host, std::unexpected(qst.error()));
+        return false;
+      }
+      return true;
+    }
+    if (const auto st = FlushPendingAndAppend(host, {}); !st) {
+      Finish(host, std::unexpected(st.error()));
+      return false;
+    }
+    Finish(host, fr);
+    return false;
+  }
+
   pike::Task<void> RunCoroutine() {
     auto self = shared_from_this();
     (void)self;
@@ -1254,22 +1289,8 @@ struct SessionCoordinator::Impl::PromptRun
     bool steering_boundary = false;
     while (!finished) {
       host = host_handle.Get();
-      if (!host) {
+      if (!host || !HandleTurnPrelude(*host, steering_boundary)) {
         co_return;
-      }
-      if (host->IsInterruptRequested() || run_cancel.IsCancelled()) {
-        Finish(*host, pike::Fail(pike::ErrorCode::kCancelled,
-                                 "prompt run interrupted"));
-        co_return;
-      }
-      if (steering_boundary) {
-        steering_boundary = false;
-        pike::Status steer_st = pike::Ok();
-        if (TryDrainQueued(*host, PromptDelivery::kSteer, steer_st) &&
-            !steer_st) {
-          Finish(*host, std::unexpected(steer_st.error()));
-          co_return;
-        }
       }
       if (turn > 1) {
         const auto compact_st = co_await MaybeProactiveCompact();
@@ -1282,10 +1303,8 @@ struct SessionCoordinator::Impl::PromptRun
           co_return;
         }
       }
-      if (!FlushPendingMcpTopologyDeltas(*host)) {
-        co_return;
-      }
-      if (!(co_await StreamTurnWithRecovery())) {
+      if (!FlushPendingMcpTopologyDeltas(*host) ||
+          !(co_await StreamTurnWithRecovery())) {
         co_return;
       }
       host = host_handle.Get();
@@ -1312,35 +1331,19 @@ struct SessionCoordinator::Impl::PromptRun
           co_return;
         }
         host = host_handle.Get();
-        if (!host || finished) {
+        if (!host || finished || !HandleNoToolTurnAfterCompact(*host, fr)) {
           co_return;
         }
-        pike::Status qst = pike::Ok();
-        if (TryDrainQueued(*host, PromptDelivery::kSteer, qst) ||
-            TryDrainQueued(*host, PromptDelivery::kFollowUp, qst)) {
-          if (!qst) {
-            Finish(*host, std::unexpected(qst.error()));
-            co_return;
-          }
-          ++turn;
-          continue;
-        }
-        if (const auto st = FlushPendingAndAppend(*host, {}); !st) {
-          Finish(*host, std::unexpected(st.error()));
-          co_return;
-        }
-        Finish(*host, fr);
-        co_return;
+        ++turn;
+        continue;
       }
 
       if (fr == pike::ai::FinishReason::kLength) {
         if (!FailTruncatedToolCalls(*host)) {
           co_return;
         }
-      } else {
-        if (!(co_await ExecuteAndCommitToolBatch())) {
-          co_return;
-        }
+      } else if (!(co_await ExecuteAndCommitToolBatch())) {
+        co_return;
       }
       if (!(co_await MaybeSilentOverflowCompact(silent_overflow))) {
         co_return;
