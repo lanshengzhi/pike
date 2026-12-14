@@ -196,13 +196,26 @@ endmacro()
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 # Test runner (doctest), RFC-8259 JSON (yyjson, PRIVATE to pike_support),
-# system libcurl, CommonMark/GFM (md4c, PRIVATE to pike_tui),
+# system libcurl, header-only stb image codecs (PRIVATE to pike_support),
+# CommonMark/GFM (md4c, PRIVATE to pike_tui),
 # and QuickJS-ng C11 sandbox (PRIVATE to pike_tools).
 _pike_fetch_git_dep(doctest https://github.com/doctest/doctest.git v2.5.3
   DOCTEST_WITH_TESTS DOCTEST_WITH_MAIN_IN_STATIC_LIB)
 _pike_fetch_git_dep(yyjson https://github.com/ibireme/yyjson.git 0.13.0
   YYJSON_BUILD_TESTS YYJSON_BUILD_DOC YYJSON_BUILD_FUZZER YYJSON_BUILD_MISC YYJSON_INSTALL)
 find_package(CURL REQUIRED)
+pike_declare_dependency(stb
+  GIT_REPOSITORY https://github.com/nothings/stb.git
+  GIT_TAG 21866938dc8288aec83f31bb02e655a0d3847cd7
+  GIT_SHALLOW FALSE
+  SYSTEM EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(stb)
+if(NOT TARGET stb_headers)
+  add_library(stb_headers INTERFACE)
+  target_include_directories(stb_headers SYSTEM INTERFACE
+    "${stb_SOURCE_DIR}"
+    "${stb_SOURCE_DIR}/deprecated")
+endif()
 _pike_fetch_git_dep(md4c https://github.com/mity/md4c.git v0.6.0
   BUILD_MD2HTML_EXECUTABLE)
 _pike_fetch_git_dep(quickjs https://github.com/quickjs-ng/quickjs.git v0.18.0

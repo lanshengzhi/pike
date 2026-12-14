@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -452,12 +453,132 @@ bool TryEmitMiddleDiff(std::string_view prev, std::string_view next,
   return true;
 }
 
-void EmitFullscreenLine(const std::string* prev, std::string_view next, int row,
-                        std::string& out) {
+constexpr std::string_view kKittyPrefix = "\x1b_G";
+constexpr std::string_view kKittyTerminator = "\x1b\\";
+
+std::optional<std::string_view> FindKittyControlValue(std::string_view controls,
+                                                      char key) noexcept {
+  for (std::size_t pos = 0U; pos < controls.size();) {
+    const std::size_t comma = controls.find(',', pos);
+    const std::string_view part = comma == std::string_view::npos
+                                      ? controls.substr(pos)
+                                      : controls.substr(pos, comma - pos);
+    if (part.size() >= 3U && part[0] == key && part[1] == '=') {
+      return part.substr(2U);
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1U;
+  }
+  return std::nullopt;
+}
+
+std::optional<int> ParsePositiveKittyInt(std::string_view controls,
+                                         char key) noexcept {
+  const auto val = FindKittyControlValue(controls, key);
+  if (!val.has_value()) return std::nullopt;
+  const auto parsed = ParseIntExact<int>(*val);
+  return (parsed && *parsed > 0) ? parsed : std::nullopt;
+}
+
+void HashFnv1aBytes(std::uint64_t& hash, std::string_view data) noexcept {
+  for (const char ch : data) {
+    hash ^= static_cast<std::uint8_t>(ch);
+    hash *= 1099511628211ULL;
+  }
+}
+
+struct ParsedKittyTransmit {
+  std::size_t seq_end{0};
+  std::uint32_t id{0};
+  int cols{0};
+  int rows{0};
+  bool move_cursor{false};
+  std::uint64_t payload_hash{0};
+};
+
+std::optional<ParsedKittyTransmit> TryParseKittyTransmitAt(
+    std::string_view line, std::size_t start) noexcept {
+  const std::size_t ctl_start = start + kKittyPrefix.size();
+  const std::size_t semi = line.find(';', ctl_start);
+  const std::size_t st = line.find(kKittyTerminator, ctl_start);
+  if (semi == std::string_view::npos || st == std::string_view::npos ||
+      semi > st) {
+    return std::nullopt;
+  }
+  const std::string_view ctl = line.substr(ctl_start, semi - ctl_start);
+  if (FindKittyControlValue(ctl, 'a') != "T") return std::nullopt;
+  const auto id = ParsePositiveKittyInt(ctl, 'i');
+  if (!id.has_value()) return std::nullopt;
+
+  ParsedKittyTransmit out;
+  out.id = static_cast<std::uint32_t>(*id);
+  out.cols = ParsePositiveKittyInt(ctl, 'c').value_or(0);
+  out.rows = ParsePositiveKittyInt(ctl, 'r').value_or(0);
+  out.move_cursor = (FindKittyControlValue(ctl, 'C') != "1");
+  out.payload_hash = 14695981039346656037ULL;
+  HashFnv1aBytes(out.payload_hash, line.substr(semi + 1U, st - (semi + 1U)));
+
+  std::size_t cursor = st + kKittyTerminator.size();
+  bool more = (FindKittyControlValue(ctl, 'm') == "1");
+  while (more && line.substr(cursor).starts_with(kKittyPrefix)) {
+    const std::size_t c_ctl_start = cursor + kKittyPrefix.size();
+    const std::size_t c_semi = line.find(';', c_ctl_start);
+    const std::size_t c_st = line.find(kKittyTerminator, c_ctl_start);
+    if (c_semi == std::string_view::npos || c_st == std::string_view::npos ||
+        c_semi > c_st) {
+      break;
+    }
+    const std::string_view c_ctl =
+        line.substr(c_ctl_start, c_semi - c_ctl_start);
+    HashFnv1aBytes(out.payload_hash,
+                   line.substr(c_semi + 1U, c_st - (c_semi + 1U)));
+    cursor = c_st + kKittyTerminator.size();
+    more = (FindKittyControlValue(c_ctl, 'm') == "1");
+  }
+  out.seq_end = cursor;
+  return out;
+}
+
+std::string RewriteKittyLineForWire(
+    std::string_view line,
+    std::unordered_map<std::uint32_t, std::uint64_t>& uploaded) {
+  std::size_t first = line.find(kKittyPrefix);
+  if (first == std::string_view::npos) return std::string{line};
+
+  std::string out;
+  out.reserve(line.size());
+  std::size_t pos = 0U;
+  while (first != std::string_view::npos) {
+    out.append(line.substr(pos, first - pos));
+    if (const auto tx = TryParseKittyTransmitAt(line, first); tx.has_value()) {
+      const auto it = uploaded.find(tx->id);
+      if (it != uploaded.end() && it->second == tx->payload_hash) {
+        out +=
+            EncodeKittyPlacement(tx->cols, tx->rows, tx->id, tx->move_cursor);
+      } else {
+        out.append(line.substr(first, tx->seq_end - first));
+        uploaded[tx->id] = tx->payload_hash;
+      }
+      pos = tx->seq_end;
+    } else {
+      out.append(kKittyPrefix);
+      pos = first + kKittyPrefix.size();
+    }
+    first = line.find(kKittyPrefix, pos);
+  }
+  out.append(line.substr(pos));
+  return out;
+}
+
+void EmitFullscreenLine(
+    const std::string* prev, std::string_view next, int row,
+    std::unordered_map<std::uint32_t, std::uint64_t>& uploaded_kitty_ids,
+    std::string& out) {
   if ((prev != nullptr && IsImageLine(*prev)) || IsImageLine(next)) {
     out += MoveCursor(row, 0);
     out += "\x1b[2K";
-    out += next;
+    out += IsImageLine(next) ? RewriteKittyLineForWire(next, uploaded_kitty_ids)
+                             : std::string{next};
     return;
   }
   if (prev == nullptr) {
@@ -600,11 +721,16 @@ std::string ClipRegularLine(std::string_view l, int width) {
   return out;
 }
 
-std::string DeleteKittyImages(const std::set<std::uint32_t>& ids,
-                              const std::set<std::uint32_t>* keep = nullptr) {
+std::string DeleteKittyImages(
+    const std::set<std::uint32_t>& ids,
+    std::unordered_map<std::uint32_t, std::uint64_t>& uploaded,
+    const std::set<std::uint32_t>* keep = nullptr) {
   std::string out;
   for (const std::uint32_t id : ids) {
-    if (keep == nullptr || !keep->contains(id)) out += DeleteKittyImage(id);
+    if (keep == nullptr || !keep->contains(id)) {
+      out += DeleteKittyImage(id);
+      uploaded.erase(id);
+    }
   }
   return out;
 }
@@ -642,10 +768,11 @@ ChangedLineRange FindChangedLineRange(const std::vector<std::string>& prev,
   return range;
 }
 
-void EmitRegularPartialDiff(const std::vector<std::string>& prev,
-                            const std::vector<std::string>& next,
-                            const ChangedLineRange& range, int& cur_row,
-                            std::string& out) {
+void EmitRegularPartialDiff(
+    const std::vector<std::string>& prev, const std::vector<std::string>& next,
+    const ChangedLineRange& range, int& cur_row,
+    std::unordered_map<std::uint32_t, std::uint64_t>& uploaded_kitty_ids,
+    std::string& out) {
   const int pn = static_cast<int>(prev.size());
   const int nn = static_cast<int>(next.size());
   for (int i = range.first; i <= range.last; ++i) {
@@ -673,7 +800,10 @@ void EmitRegularPartialDiff(const std::vector<std::string>& prev,
       }
     }
     out += "\r\x1b[2K";
-    if (i < nn) out += next[static_cast<std::size_t>(i)];
+    if (i < nn) {
+      out += RewriteKittyLineForWire(next[static_cast<std::size_t>(i)],
+                                     uploaded_kitty_ids);
+    }
     cur_row = i;
   }
 }
@@ -727,6 +857,7 @@ DifferentialRenderer::DifferentialRenderer(OutputSink output_sink, TuiMode mode)
 void DifferentialRenderer::ResetFrameState() noexcept {
   previous_lines_.clear();
   previous_kitty_ids_.clear();
+  uploaded_kitty_ids_.clear();
   ResetRegularCache();
   hardware_cursor_row_ = 0;
   hardware_cursor_col_ = 0;
@@ -791,8 +922,10 @@ void DifferentialRenderer::Start() {
 }
 
 void DifferentialRenderer::AppendTeardownPrelude(std::string& out) {
-  if (!previous_kitty_ids_.empty())
-    out += DeleteKittyImages(previous_kitty_ids_);
+  if (!previous_kitty_ids_.empty()) {
+    out += DeleteKittyImages(previous_kitty_ids_, uploaded_kitty_ids_);
+  }
+  uploaded_kitty_ids_.clear();
   if (std::exchange(terminal_progress_active_, false)) {
     out += FormatTerminalProgress(false);
   }
@@ -953,7 +1086,8 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
   out.reserve(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 2 +
               256);
   out += kBeginSync;
-  out += DeleteKittyImages(previous_kitty_ids_, &next_kitty);
+  out +=
+      DeleteKittyImages(previous_kitty_ids_, uploaded_kitty_ids_, &next_kitty);
   if (full) out += "\x1b[2J\x1b[H";
   if (scroll > 0) EmitFullscreenScroll(transcript_h, scroll, out);
   const std::string blank_line(static_cast<std::size_t>(w), ' ');
@@ -974,7 +1108,7 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
     const bool scrolled_blank =
         prev == nullptr && scroll > 0 && y < transcript_h;
     EmitFullscreenLine(scrolled_blank ? &blank_line : prev, screen[idx], y,
-                       out);
+                       uploaded_kitty_ids_, out);
   }
   prev_had_overlay_or_ui_ = has_overlay_or_ui;
   if (caps_.hardware_cursor && frame.dock_cursor.visible && !frame.overlay &&
@@ -1047,18 +1181,21 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
   out += kBeginSync;
   if (first || need_clear) {
     if (need_clear) {
-      out += DeleteKittyImages(previous_kitty_ids_);
+      out += DeleteKittyImages(previous_kitty_ids_, uploaded_kitty_ids_);
+      uploaded_kitty_ids_.clear();
       out += "\x1b[2J\x1b[H\x1b[3J";
     }
     for (int i = 0; i < nn; ++i) {
       if (i > 0) out += "\r\n";
-      out += lines[static_cast<std::size_t>(i)];
+      out += RewriteKittyLineForWire(lines[static_cast<std::size_t>(i)],
+                                     uploaded_kitty_ids_);
     }
     hardware_cursor_row_ = nn - 1;
   } else if (range.first >= 0) {
-    out += DeleteKittyImages(previous_kitty_ids_, &next_kitty);
+    out += DeleteKittyImages(previous_kitty_ids_, uploaded_kitty_ids_,
+                             &next_kitty);
     EmitRegularPartialDiff(previous_lines_, lines, range, hardware_cursor_row_,
-                           out);
+                           uploaded_kitty_ids_, out);
   }
   out += '\r';
   out += MoveCursorVertical(cur_r - hardware_cursor_row_);
@@ -1099,6 +1236,7 @@ void DifferentialRenderer::Finish(std::string_view resume_hint_session_id) {
   started_ = false;
   previous_lines_.clear();
   previous_kitty_ids_.clear();
+  uploaded_kitty_ids_.clear();
   ResetRegularCache();
   Write(out);
 }

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include "pike/support/StrFormat.hpp"
 
 #include <optional>
@@ -163,7 +164,7 @@ std::optional<ImageDimensions> ParseJpegDimensions(
 
 std::optional<ImageDimensions> ParseWebpDimensions(
     std::span<const std::uint8_t> b) {
-  if (b.size() < 30 || !StartsWithAscii(b, 0, "RIFF") ||
+  if (b.size() < 25 || !StartsWithAscii(b, 0, "RIFF") ||
       !StartsWithAscii(b, 8, "WEBP")) {
     return std::nullopt;
   }
@@ -378,6 +379,29 @@ std::string FormatImageReadNote(std::string_view mime_type,
     }
   }
   return note;
+}
+
+std::string FormatResizedImageDimensionNote(std::uint32_t orig_w,
+                                            std::uint32_t orig_h,
+                                            std::uint32_t new_w,
+                                            std::uint32_t new_h) {
+  if (orig_w == 0U || orig_h == 0U || new_w == 0U || new_h == 0U ||
+      (orig_w == new_w && orig_h == new_h)) {
+    return {};
+  }
+  const double scale = static_cast<double>(orig_w) / static_cast<double>(new_w);
+  std::array<char, 32> scale_buf{};
+  const int n =
+      std::snprintf(scale_buf.data(), scale_buf.size(), "%.2f", scale);
+  const std::string_view scale_sv{
+      scale_buf.data(), n > 0
+                            ? std::min<std::size_t>(static_cast<std::size_t>(n),
+                                                    scale_buf.size() - 1U)
+                            : 0U};
+  return StrCat(
+      {"[Image: original ", std::to_string(orig_w), "x", std::to_string(orig_h),
+       ", displayed at ", std::to_string(new_w), "x", std::to_string(new_h),
+       ". Multiply coordinates by ", scale_sv, " to map to original image.]"});
 }
 
 }  // namespace pike

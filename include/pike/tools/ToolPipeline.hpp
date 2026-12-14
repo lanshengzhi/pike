@@ -197,6 +197,7 @@ struct CodemodeConfig {
 struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
+  std::optional<bool> auto_resize_images{};
   std::map<std::string, std::string> codemode_store{};
 
   bool operator==(const ToolBatchContext&) const = default;
@@ -314,6 +315,7 @@ class ToolPipeline {
     CodemodeConfig codemode{};
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
+    bool auto_resize_images{true};
     std::string artifacts_dir{};
     std::size_t spillover_threshold_bytes{std::size_t{16} * 1024U};
     ToolSelectionOptions selection{};

@@ -1,5 +1,6 @@
 #include "ReadKernel.hpp"
 
+#include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -247,10 +248,21 @@ pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
   return std::visit(
       pike::Overloaded{
           [&](const ImageProjection& img) -> pike::Result<std::string> {
-            return pike::StrCat({"File: ", path, " (", ImageMimeName(img.mime),
-                                 ", ", std::to_string(img.width), "x",
-                                 std::to_string(img.height), ", ",
-                                 std::to_string(img.bytes.size()), " bytes)"});
+            std::string out = pike::StrCat(
+                {"File: ", path, " (", ImageMimeName(img.mime), ", ",
+                 std::to_string(img.width), "x", std::to_string(img.height),
+                 ", ", std::to_string(img.bytes.size()), " bytes)"});
+            if (img.was_resized) {
+              const std::string scale_note =
+                  pike::FormatResizedImageDimensionNote(img.original_width,
+                                                        img.original_height,
+                                                        img.width, img.height);
+              if (!scale_note.empty()) {
+                out.push_back('\n');
+                out += scale_note;
+              }
+            }
+            return out;
           },
           [&](const DirectoryProjection& dir) -> pike::Result<std::string> {
             if (std::holds_alternative<EmptyFile>(dir.stop)) {
@@ -400,6 +412,11 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
             w.Field("width", img.width);
             w.Field("height", img.height);
             w.Field("byte_size", img.bytes.size());
+            if (img.was_resized) {
+              w.Field("resized", true);
+              w.Field("original_width", img.original_width);
+              w.Field("original_height", img.original_height);
+            }
             w.EndObject();
           },
       },

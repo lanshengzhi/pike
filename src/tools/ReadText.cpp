@@ -1,5 +1,6 @@
 #include "ReadKernel.hpp"
 
+#include "pike/support/ImageUtils.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -1163,12 +1164,22 @@ std::string BuildResizeHint(std::string_view display_path, ImageMime mime) {
        "force_original_aspect_ratio=decrease\" ", qo, ")"});
 }
 
+ImageMime ParseImageMimeName(std::string_view mime_name,
+                             ImageMime fallback) noexcept {
+  if (mime_name == "image/png") return ImageMime::kPng;
+  if (mime_name == "image/jpeg") return ImageMime::kJpeg;
+  if (mime_name == "image/gif") return ImageMime::kGif;
+  if (mime_name == "image/webp") return ImageMime::kWebp;
+  return fallback;
+}
+
 std::expected<std::vector<std::byte>, ReadError> ReadAllBytes(
     const OsByteSource& source, std::vector<std::byte> prefix,
-    std::uint64_t expected_size, const StopCheck& stop) {
+    std::uint64_t expected_size, std::uint64_t max_bytes,
+    const StopCheck& stop) {
   if (expected_size > prefix.size()) {
     prefix.reserve(static_cast<std::size_t>(
-        std::min<std::uint64_t>(expected_size, kMaxImageBytes)));
+        std::min<std::uint64_t>(expected_size, max_bytes)));
   }
   std::vector<std::byte> chunk(kPeekChunkBytes);
   std::uint64_t offset = prefix.size();
@@ -1177,6 +1188,17 @@ std::expected<std::vector<std::byte>, ReadError> ReadAllBytes(
     auto n = source.ReadAt(offset, chunk);
     if (!n.has_value()) return std::unexpected(std::move(n.error()));
     if (*n == 0U) break;
+    if (prefix.size() + *n > max_bytes) {
+      prefix.insert(
+          prefix.end(), chunk.begin(),
+          chunk.begin() + static_cast<std::ptrdiff_t>(
+                              max_bytes >= prefix.size()
+                                  ? std::min<std::size_t>(
+                                        *n, static_cast<std::size_t>(
+                                                max_bytes - prefix.size()))
+                                  : 0U));
+      return prefix;
+    }
     prefix.insert(prefix.end(), chunk.begin(),
                   chunk.begin() + static_cast<std::ptrdiff_t>(*n));
     offset += *n;
@@ -1193,17 +1215,33 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
     return std::unexpected(CapabilityUnsupported{
         initial_mime, d.width, d.height, source.initial_identity.size});
   }
+  const std::uint64_t raw_read_cap =
+      capabilities.auto_resize_images ? kMaxRawImageReadBytes : kMaxImageBytes;
+  if (source.initial_identity.size > raw_read_cap) {
+    const ImageDims d = BestEffortDims(peek_bytes, initial_mime);
+    return std::unexpected(ImageTooLarge{
+        initial_mime, d.width, d.height, source.initial_identity.size,
+        BuildResizeHint(display_path, initial_mime)});
+  }
+
   FileIdentity id = source.initial_identity;
   std::vector<std::byte> bytes;
   ImageMime mime = initial_mime;
 
   for (int attempt = 0; attempt < 2; ++attempt) {
+    if (id.size > raw_read_cap) {
+      const ImageDims d = BestEffortDims(peek_bytes, mime);
+      return std::unexpected(
+          ImageTooLarge{mime, d.width, d.height, id.size,
+                        BuildResizeHint(display_path, mime)});
+    }
     if (attempt == 0 && peek_bytes.size() < kPeekChunkBytes) {
       bytes.assign(peek_bytes.begin(), peek_bytes.end());
     } else {
       std::vector<std::byte> prefix;
       if (attempt == 0) prefix.assign(peek_bytes.begin(), peek_bytes.end());
-      auto full = ReadAllBytes(source, std::move(prefix), id.size, stop);
+      auto full = ReadAllBytes(source, std::move(prefix), id.size,
+                               raw_read_cap + 1U, stop);
       if (!full.has_value()) return std::unexpected(std::move(full.error()));
       bytes = std::move(*full);
     }
@@ -1227,6 +1265,12 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
     break;
   }
 
+  if (bytes.size() > raw_read_cap) {
+    const ImageDims d = BestEffortDims(bytes, mime);
+    return std::unexpected(ImageTooLarge{mime, d.width, d.height, bytes.size(),
+                                         BuildResizeHint(display_path, mime)});
+  }
+
   auto dims = [&] {
     switch (mime) {
       case ImageMime::kPng:
@@ -1242,9 +1286,40 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
         std::unexpected(MalformedImage{mime, "unsupported image format"})};
   }();
   if (!dims.has_value()) return std::unexpected(std::move(dims.error()));
-  if (bytes.size() > kMaxImageBytes || dims->width > kMaxImageDimension ||
-      dims->height > kMaxImageDimension) {
-    return std::unexpected(ImageTooLarge{mime, dims->width, dims->height,
+
+  std::uint32_t out_width = dims->width;
+  std::uint32_t out_height = dims->height;
+  const std::uint32_t orig_width = dims->width;
+  const std::uint32_t orig_height = dims->height;
+  bool was_resized = false;
+
+  if (capabilities.auto_resize_images &&
+      (bytes.size() > kMaxImageBytes || dims->width > kAutoResizeMaxDimension ||
+       dims->height > kAutoResizeMaxDimension)) {
+    const pike::ImageResizeOptions resize_opts{
+        .max_width = kAutoResizeMaxDimension,
+        .max_height = kAutoResizeMaxDimension,
+        .max_base64_bytes = kAutoResizeMaxBase64Bytes,
+    };
+    const std::span<const std::uint8_t> raw_span{
+        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
+    if (auto resized =
+            pike::ResizeImageBytes(raw_span, ImageMimeName(mime), resize_opts);
+        resized.has_value()) {
+      mime = ParseImageMimeName(resized->mime_type, mime);
+      bytes.resize(resized->bytes.size());
+      if (!bytes.empty()) {
+        std::memcpy(bytes.data(), resized->bytes.data(), bytes.size());
+      }
+      out_width = resized->width;
+      out_height = resized->height;
+      was_resized = resized->was_resized;
+    }
+  }
+
+  if (bytes.size() > kMaxImageBytes || out_width > kMaxImageDimension ||
+      out_height > kMaxImageDimension) {
+    return std::unexpected(ImageTooLarge{mime, out_width, out_height,
                                          bytes.size(),
                                          BuildResizeHint(display_path, mime)});
   }
@@ -1255,8 +1330,9 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
       .canonical_path = source.canonical_path,
       .file_kind = FileKind::kRegular,
       .identity = id,
-      .content = ImageProjection{mime, dims->width, dims->height,
-                                 hasher.Finalize(), std::move(bytes)},
+      .content =
+          ImageProjection{mime, out_width, out_height, orig_width, orig_height,
+                          was_resized, hasher.Finalize(), std::move(bytes)},
   };
 }
 

@@ -392,6 +392,62 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     CheckContainsAll(wide.error.message, {"8001x2", "magick"});
   }
 
+  SUBCASE(
+      "images: auto-resize oversized PNG and respect "
+      "auto_resize_images=false") {
+    f.Write("large_banner.png", MakeValidPng(2400, 400));
+    const auto resized = f.Read(R"({"path":"large_banner.png"})", "r", vision);
+    REQUIRE(resized.success);
+    CheckContainsAll(
+        resized.content,
+        {"2000x333",
+         "[Image: original 2400x400, displayed at 2000x333. Multiply "
+         "coordinates by 1.20 to map to original image.]"});
+    REQUIRE(resized.content_blocks.size() == 2U);
+    const auto* img = std::get_if<ai::ImageBlock>(&resized.content_blocks[1]);
+    REQUIRE(img != nullptr);
+    CHECK((img->mime_type == "image/png" || img->mime_type == "image/jpeg"));
+    const auto raw_out = Base64Decode(img->data);
+    REQUIRE(raw_out.has_value());
+    const auto dims = ParseImageDimensions(
+        {reinterpret_cast<const std::uint8_t*>(raw_out->data()),
+         raw_out->size()},
+        img->mime_type);
+    REQUIRE(dims.has_value());
+    CHECK(dims->width <= 2000U);
+    CHECK(dims->height <= 2000U);
+    CHECK(dims->width == 2000U);
+    CHECK(dims->height == 333U);
+    const auto det = ToolDetails(resized);
+    const auto& meta = RequireField(det, "image_meta");
+    CHECK(meta.GetBool("resized") == true);
+    CHECK(meta.GetInt64("original_width") == 2400);
+    CHECK(meta.GetInt64("original_height") == 400);
+    CHECK(meta.GetInt64("width") == 2000);
+    CHECK(meta.GetInt64("height") == 333);
+
+    // >3.75 MiB raw image succeeds when auto_resize_images=true, fails when
+    // auto_resize_images=false.
+    f.Write("over_raw_cap.png", MakeValidPng(2400, 600));
+    const auto ok_over_cap =
+        f.Read(R"({"path":"over_raw_cap.png"})", "r", vision);
+    REQUIRE(ok_over_cap.success);
+    CheckHas(ok_over_cap.content, "2000x500");
+
+    ToolBatchContext no_resize = vision;
+    no_resize.auto_resize_images = false;
+    const auto fail_over_cap =
+        f.Read(R"({"path":"over_raw_cap.png"})", "r", no_resize);
+    CheckReadFail(fail_over_cap, ErrorCode::kToolExecutionFailed);
+    CheckHas(fail_over_cap.error.message, "magick");
+
+    f.Write("too_wide_no_resize.png", MakeMinimalPng(8001, 2));
+    const auto fail_wide =
+        f.Read(R"({"path":"too_wide_no_resize.png"})", "r", no_resize);
+    CheckReadFail(fail_wide, ErrorCode::kToolExecutionFailed);
+    CheckContainsAll(fail_wide.error.message, {"8001x2", "magick"});
+  }
+
   SUBCASE("directories, special files, path recovery, and cancellation") {
     CreateDirectories(f.Path("sub/empty"));
     f.Write("sub/b.txt", "b\n");

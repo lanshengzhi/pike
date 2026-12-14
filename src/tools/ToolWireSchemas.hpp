@@ -177,6 +177,7 @@ struct ValidatedCall {
 
 struct ReadExecutionOptions {
   bool supports_image_input{false};
+  bool auto_resize_images{true};
   bool structured_content{false};
 };
 

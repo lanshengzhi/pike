@@ -138,12 +138,67 @@ void AppendBlock(std::vector<std::string>& lines,
   AppendMoved(lines, std::move(block));
 }
 
+template <typename CacheMap>
+std::vector<std::string> RenderInlineImageWithKittyCache(
+    const std::string& cache_key, std::string_view raw_b64,
+    std::optional<std::span<const std::uint8_t>> decoded_bytes,
+    std::string_view mime_type, int px_w, int px_h, int max_cols,
+    ImageProtocol proto, CellDimensions cell_dims,
+    std::unordered_map<std::string, std::uint32_t>& image_ids,
+    CacheMap& kitty_png_cache, std::uint32_t& next_kitty_id) {
+  auto alloc_kitty_id = [&]() -> std::uint32_t {
+    std::uint32_t& kid = image_ids[cache_key];
+    if (kid == 0U) {
+      kid = next_kitty_id++;
+      if (next_kitty_id == 0U) next_kitty_id = 1U;
+    }
+    return kid;
+  };
+  if (proto == ImageProtocol::kKitty && mime_type != "image/png") {
+    auto it = kitty_png_cache.find(cache_key);
+    if (it == kitty_png_cache.end()) {
+      typename CacheMap::mapped_type entry;
+      std::optional<std::string> owned_decoded;
+      std::optional<std::span<const std::uint8_t>> raw_span = decoded_bytes;
+      if (!raw_span.has_value() && !raw_b64.empty()) {
+        if (auto dec = pike::Base64Decode(raw_b64); dec.has_value()) {
+          owned_decoded = std::move(*dec);
+          raw_span = std::span<const std::uint8_t>{
+              reinterpret_cast<const std::uint8_t*>(owned_decoded->data()),
+              owned_decoded->size()};
+        }
+      }
+      if (raw_span.has_value()) {
+        if (auto png = pike::TranscodeImageToPng(*raw_span, mime_type);
+            png.has_value()) {
+          entry.ok = true;
+          entry.png_base64 = pike::Base64Encode(std::span<const std::uint8_t>{
+              reinterpret_cast<const std::uint8_t*>(png->data()), png->size()});
+        }
+      }
+      it = kitty_png_cache.emplace(cache_key, std::move(entry)).first;
+    }
+    if (!it->second.ok) {
+      return RenderInlineImageLines({}, mime_type, px_w, px_h, max_cols,
+                                    ImageProtocol::kNone, cell_dims, 0U);
+    }
+    return RenderInlineImageLines(it->second.png_base64, "image/png", px_w,
+                                  px_h, max_cols, proto, cell_dims,
+                                  alloc_kitty_id());
+  }
+  const std::uint32_t kid =
+      proto == ImageProtocol::kKitty ? alloc_kitty_id() : 0U;
+  return RenderInlineImageLines(raw_b64, mime_type, px_w, px_h, max_cols, proto,
+                                cell_dims, kid);
+}
+
+template <typename CacheMap>
 std::vector<std::string> RenderContentImages(
     const std::vector<pike::ai::ContentBlock>& blocks,
     const std::string& key_prefix, int width,
     const TranscriptRenderOptions& opts,
     std::unordered_map<std::string, std::uint32_t>& image_ids,
-    std::uint32_t& next_kitty_id) {
+    CacheMap& kitty_png_cache, std::uint32_t& next_kitty_id) {
   std::vector<std::string> out;
   const int max_cols =
       std::clamp(opts.image_width_cells, 8, std::max(8, width - 2));
@@ -154,32 +209,35 @@ std::vector<std::string> RenderContentImages(
     const auto* img = std::get_if<pike::ai::ImageBlock>(&blk);
     if (!img) continue;
     int px_w = 0, px_h = 0;
-    if (auto dec = pike::Base64Decode(img->data)) {
-      if (const auto d = pike::ParseImageDimensions(
-              {reinterpret_cast<const std::uint8_t*>(dec->data()), dec->size()},
-              img->mime_type)) {
+    std::optional<std::string> decoded;
+    std::optional<std::span<const std::uint8_t>> decoded_span;
+    if (auto dec = pike::Base64Decode(img->data); dec.has_value()) {
+      decoded = std::move(*dec);
+      decoded_span = std::span<const std::uint8_t>{
+          reinterpret_cast<const std::uint8_t*>(decoded->data()),
+          decoded->size()};
+      if (const auto d =
+              pike::ParseImageDimensions(*decoded_span, img->mime_type)) {
         px_w = static_cast<int>(d->width);
         px_h = static_cast<int>(d->height);
       }
     }
-    std::uint32_t& kid = image_ids[key_prefix + "#" + std::to_string(idx++)];
-    if (kid == 0 && proto == ImageProtocol::kKitty) {
-      kid = next_kitty_id++;
-      if (next_kitty_id == 0) next_kitty_id = 1;
-    }
-    AppendMoved(out,
-                RenderInlineImageLines(img->data, img->mime_type, px_w, px_h,
-                                       max_cols, proto, opts.cell_dims, kid));
+    const std::string key = key_prefix + "#" + std::to_string(idx++);
+    AppendMoved(out, RenderInlineImageWithKittyCache(
+                         key, img->data, decoded_span, img->mime_type, px_w,
+                         px_h, max_cols, proto, opts.cell_dims, image_ids,
+                         kitty_png_cache, next_kitty_id));
   }
   return out;
 }
 
+template <typename CacheMap>
 std::vector<std::string> RenderUserAttachmentRefs(
     const std::vector<pike::MediaRef>& attachments,
     const std::string& record_id, int width, const Theme& theme,
     const TranscriptRenderOptions& opts,
     std::unordered_map<std::string, std::uint32_t>& image_ids,
-    std::uint32_t& next_kitty_id) {
+    CacheMap& kitty_png_cache, std::uint32_t& next_kitty_id) {
   std::vector<std::string> out;
   const ImageProtocol proto =
       opts.show_images ? opts.caps.images : ImageProtocol::kNone;
@@ -225,15 +283,16 @@ std::vector<std::string> RenderUserAttachmentRefs(
         px_w = static_cast<int>(d->width);
         px_h = static_cast<int>(d->height);
       }
-      std::uint32_t& kid =
-          image_ids["user_att:" + record_id + "#" + std::to_string(att_idx)];
-      if (kid == 0 && proto == ImageProtocol::kKitty) {
-        kid = next_kitty_id++;
-        if (next_kitty_id == 0) next_kitty_id = 1;
-      }
-      AppendMoved(out, RenderInlineImageLines(
-                           pike::Base64Encode(bytes), att.mime_type, px_w, px_h,
-                           max_cols, proto, opts.cell_dims, kid));
+      const std::string key =
+          "user_att:" + record_id + "#" + std::to_string(att_idx);
+      const bool need_raw_b64 =
+          !(proto == ImageProtocol::kKitty && att.mime_type != "image/png");
+      const std::string raw_b64 =
+          need_raw_b64 ? pike::Base64Encode(bytes) : std::string{};
+      AppendMoved(out, RenderInlineImageWithKittyCache(
+                           key, raw_b64, bytes, att.mime_type, px_w, px_h,
+                           max_cols, proto, opts.cell_dims, image_ids,
+                           kitty_png_cache, next_kitty_id));
     } else {
       out.push_back(theme.Fg(ThemeToken::kAccent, "[Image: " + label + "]"));
     }
@@ -1095,14 +1154,16 @@ std::vector<std::string> TranscriptView::RenderRecord(
             }
           }
           if (!v.attachments.empty()) {
-            AppendMoved(out, RenderUserAttachmentRefs(
-                                 v.attachments, record_id, width, theme, opts,
-                                 image_ids_, next_kitty_image_id_));
+            AppendMoved(
+                out, RenderUserAttachmentRefs(
+                         v.attachments, record_id, width, theme, opts,
+                         image_ids_, kitty_png_cache_, next_kitty_image_id_));
           }
           if (!v.content_blocks.empty()) {
-            AppendMoved(out, RenderContentImages(
-                                 v.content_blocks, "user:" + record_id, width,
-                                 opts, image_ids_, next_kitty_image_id_));
+            AppendMoved(
+                out, RenderContentImages(
+                         v.content_blocks, "user:" + record_id, width, opts,
+                         image_ids_, kitty_png_cache_, next_kitty_image_id_));
           }
           return out;
         } else if constexpr (std::is_same_v<
@@ -1125,10 +1186,10 @@ std::vector<std::string> TranscriptView::RenderRecord(
                .output_pad = opts.output_pad,
                .workspace_root = workspace_root});
           if (!v.content_blocks.empty()) {
-            AppendMoved(
-                out, RenderContentImages(v.content_blocks,
-                                         "tool:" + v.tool_call_id, width, opts,
-                                         image_ids_, next_kitty_image_id_));
+            AppendMoved(out, RenderContentImages(
+                                 v.content_blocks, "tool:" + v.tool_call_id,
+                                 width, opts, image_ids_, kitty_png_cache_,
+                                 next_kitty_image_id_));
           }
           return out;
         } else if constexpr (std::is_same_v<T, pike::session::UserBashRecord>) {

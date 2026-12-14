@@ -1244,7 +1244,9 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
                                       ? *context.bash_session_env
                                       : impl->config.bash_session_env;
   const detail::ReadExecutionOptions read_options{
-      .supports_image_input = context.supports_image_input};
+      .supports_image_input = context.supports_image_input,
+      .auto_resize_images =
+          context.auto_resize_images.value_or(impl->config.auto_resize_images)};
   std::map<std::string, std::string> codemode_store =
       std::move(context.codemode_store);
   auto batch_gate = std::make_shared<BatchGateState>();

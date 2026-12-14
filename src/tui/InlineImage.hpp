@@ -27,6 +27,9 @@ struct ImageLineExtent {
                                            int columns, int rows,
                                            std::uint32_t image_id,
                                            bool move_cursor = false);
+[[nodiscard]] std::string EncodeKittyPlacement(int columns, int rows,
+                                               std::uint32_t image_id,
+                                               bool move_cursor = false);
 [[nodiscard]] std::string DeleteKittyImage(std::uint32_t image_id);
 [[nodiscard]] std::string DeleteAllKittyImages();
 [[nodiscard]] std::string EncodeITerm2Image(std::string_view base64_data,

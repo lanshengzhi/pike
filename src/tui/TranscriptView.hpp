@@ -228,12 +228,18 @@ class TranscriptView {
     bool valid{false};
   };
 
+  struct KittyPngCacheEntry {
+    bool ok{false};
+    std::string png_base64{};
+  };
+
   std::unordered_map<std::string, CachedEntry> cache_{};
   mutable StreamingMarkdownCache live_reasoning_cache_{};
   mutable StreamingMarkdownCache live_text_cache_{};
   PrefixCache prefix_cache_{};
   std::unordered_map<std::string, OverrideKind> record_overrides_{};
   std::unordered_map<std::string, std::uint32_t> image_ids_{};
+  std::unordered_map<std::string, KittyPngCacheEntry> kitty_png_cache_{};
   std::uint32_t next_kitty_image_id_{1};
   std::vector<TranscriptNotice> notices_{};
   std::vector<std::string> startup_header_lines_{};

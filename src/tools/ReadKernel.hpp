@@ -63,7 +63,11 @@ constexpr std::uint64_t kSmallFileLineCountThreshold =
 constexpr std::uint64_t kMaxReverseScanBytes = std::uint64_t{8} * 1024U * 1024U;
 constexpr std::uint64_t kMaxImageBytes =
     std::uint64_t{3} * 1024U * 1024U + std::uint64_t{768} * 1024U;  // 3.75 MiB
+constexpr std::uint64_t kMaxRawImageReadBytes =
+    std::uint64_t{20} * 1024U * 1024U;  // 20 MiB
 constexpr std::uint32_t kMaxImageDimension = 8000U;
+constexpr std::uint32_t kAutoResizeMaxDimension = 2000U;
+constexpr std::size_t kAutoResizeMaxBase64Bytes = std::size_t{4500} * 1024U;
 
 struct FileIdentity {
   std::uint64_t dev{0};
@@ -156,6 +160,9 @@ struct ImageProjection {
   ImageMime mime{ImageMime::kPng};
   std::uint32_t width{0};
   std::uint32_t height{0};
+  std::uint32_t original_width{0};
+  std::uint32_t original_height{0};
+  bool was_resized{false};
   std::uint64_t page_hash{0};
   std::vector<std::byte> bytes{};
 };
@@ -229,6 +236,7 @@ struct ReadRequest {
 
 struct ReadCapabilities {
   bool image_input{false};
+  bool auto_resize_images{true};
 };
 
 using StopCheck = std::function<bool()>;

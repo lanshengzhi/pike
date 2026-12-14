@@ -273,6 +273,8 @@ struct SessionChannel::Impl {
                 .inline_budget =
                     initial_resources.settings.merged.codemode.inline_budget,
             },
+        .auto_resize_images =
+            initial_resources.settings.merged.tui.images.auto_resize,
         .artifacts_dir = artifacts_dir,
         .selection = std::move(sel),
         .offload_pool = offload_pool.get(),

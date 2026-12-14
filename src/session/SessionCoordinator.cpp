@@ -1655,6 +1655,11 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   return {
       .bash_session_env = BuildBashSessionEnv(),
       .supports_image_input = info && info->SupportsImageInput(),
+      .auto_resize_images =
+          current_resources
+              ? std::optional<bool>{current_resources->settings.merged.tui
+                                        .images.auto_resize}
+              : std::nullopt,
       .codemode_store = history.CollectCodemodeStore(),
   };
 }

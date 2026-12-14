@@ -189,9 +189,12 @@ add_library(pike_support STATIC ${PIKE_SUPPORT_SOURCES})
 target_include_directories(pike_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pike_support
   PUBLIC pike_compile_options
-  PRIVATE CURL::libcurl yyjson
+  PRIVATE CURL::libcurl yyjson stb_headers
 )
 pike_enable_fast_build(pike_support STD)
+set_source_files_properties(src/support/ImageResize.cpp PROPERTIES
+  SKIP_UNITY_BUILD_INCLUSION ON
+)
 
 file(GLOB PIKE_CONFIG_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/config/*.cpp")
 add_library(pike_config STATIC ${PIKE_CONFIG_SOURCES})

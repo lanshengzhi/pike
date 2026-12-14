@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pike::tui {
@@ -124,6 +125,7 @@ class DifferentialRenderer {
   bool terminal_progress_active_{false};
   std::vector<std::string> previous_lines_{};
   std::set<std::uint32_t> previous_kitty_ids_{};
+  std::unordered_map<std::uint32_t, std::uint64_t> uploaded_kitty_ids_{};
   int hardware_cursor_row_{0};
   int hardware_cursor_col_{0};
   int regular_cache_width_{0};

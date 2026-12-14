@@ -1,6 +1,7 @@
 #include "InlineImage.hpp"
 
 #include "TextLayout.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -70,6 +72,16 @@ std::string EncodeKittyImage(std::string_view b64, int cols, int rows,
   return out;
 }
 
+std::string EncodeKittyPlacement(int cols, int rows, std::uint32_t id,
+                                 bool move_cursor) {
+  std::string params = "a=p,q=2";
+  if (!move_cursor) params += ",C=1";
+  if (cols > 0) params += ",c=" + std::to_string(cols);
+  if (rows > 0) params += ",r=" + std::to_string(rows);
+  if (id > 0) params += ",i=" + std::to_string(id);
+  return "\x1b_G" + params + ";\x1b\\";
+}
+
 std::string DeleteKittyImage(std::uint32_t id) {
   return "\x1b_Ga=d,d=I,i=" + std::to_string(id) + ",q=2\x1b\\";
 }
@@ -93,13 +105,34 @@ std::vector<std::string> RenderInlineImageLines(std::string_view b64,
                                                 CellDimensions cell,
                                                 std::uint32_t id) {
   const int cap = std::max(1, max_w_cells);
-  if (proto == ImageProtocol::kNone || b64.empty()) {
+  auto make_placeholder = [&]() -> std::vector<std::string> {
     std::string lbl = "[image";
     if (!mime.empty()) lbl += " " + std::string{mime};
     if (w_px > 0 && h_px > 0) {
       lbl += " " + std::to_string(w_px) + "x" + std::to_string(h_px);
     }
     return {TruncateToWidth(lbl + "]", cap)};
+  };
+  if (proto == ImageProtocol::kNone || b64.empty()) {
+    return make_placeholder();
+  }
+  std::string transcoded_b64;
+  std::string_view effective_b64 = b64;
+  if (proto == ImageProtocol::kKitty && mime != "image/png") {
+    auto decoded = pike::Base64Decode(b64);
+    if (!decoded.has_value()) {
+      return make_placeholder();
+    }
+    const std::span<const std::uint8_t> raw_bytes{
+        reinterpret_cast<const std::uint8_t*>(decoded->data()),
+        decoded->size()};
+    auto png = pike::TranscodeImageToPng(raw_bytes, mime);
+    if (!png.has_value()) {
+      return make_placeholder();
+    }
+    transcoded_b64 = pike::Base64Encode(std::span<const std::uint8_t>{
+        reinterpret_cast<const std::uint8_t*>(png->data()), png->size()});
+    effective_b64 = transcoded_b64;
   }
   const int sw = w_px > 0 ? w_px : 320, sh = h_px > 0 ? h_px : 240;
   const int cw = std::max(1, cell.width_px), ch = std::max(1, cell.height_px);
@@ -111,7 +144,8 @@ std::vector<std::string> RenderInlineImageLines(std::string_view b64,
       1, 20);
   std::vector<std::string> lines(static_cast<std::size_t>(rows));
   if (proto == ImageProtocol::kKitty) {
-    lines.front() = EncodeKittyImage(b64, cols, rows, id > 0 ? id : 1, false);
+    lines.front() =
+        EncodeKittyImage(effective_b64, cols, rows, id > 0 ? id : 1, false);
   } else {
     lines.back() =
         (rows > 1 ? ("\x1b[" + std::to_string(rows - 1) + "A") : "") +

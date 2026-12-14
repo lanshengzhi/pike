@@ -508,6 +508,86 @@ std::string FormatFooterLeft(const pike::session::ReadModelBase& base,
   return left;
 }
 
+struct PreparedClipboardImage {
+  std::string bytes{};
+  std::string mime_type{};
+  std::optional<pike::ImageDimensions> dims{};
+  std::string status_suffix{};
+};
+
+pike::Result<PreparedClipboardImage> PrepareClipboardImage(
+    std::span<const std::uint8_t> orig_bytes, bool auto_resize) {
+  const auto mime = pike::DetectSupportedImageMimeType(orig_bytes);
+  if (!mime.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "clipboard image format is unsupported or invalid");
+  }
+  constexpr std::uint32_t kMaxInlineDim = 2000U;
+  constexpr std::size_t kMaxInlineBase64Bytes = std::size_t{4500} * 1024U;
+
+  PreparedClipboardImage out{
+      .bytes = std::string{reinterpret_cast<const char*>(orig_bytes.data()),
+                           orig_bytes.size()},
+      .mime_type = *mime,
+      .dims = pike::ParseImageDimensions(orig_bytes, *mime),
+  };
+  std::optional<pike::ImageDimensions> orig_dims = out.dims;
+  bool resized = false;
+  const std::size_t est_b64 = ((orig_bytes.size() + 2U) / 3U) * 4U;
+  const bool exceeds =
+      est_b64 >= kMaxInlineBase64Bytes ||
+      (out.dims.has_value() &&
+       (out.dims->width > kMaxInlineDim || out.dims->height > kMaxInlineDim));
+
+  if (out.mime_type == "image/bmp" && (!auto_resize || !exceeds)) {
+    auto transcoded = pike::TranscodeImageToPng(orig_bytes, out.mime_type);
+    if (!transcoded.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "failed to transcode clipboard BMP image: " +
+                            transcoded.error().message);
+    }
+    out.bytes = std::move(*transcoded);
+    out.mime_type = "image/png";
+    const std::span<const std::uint8_t> png_span{
+        reinterpret_cast<const std::uint8_t*>(out.bytes.data()),
+        out.bytes.size()};
+    out.dims = pike::ParseImageDimensions(png_span, out.mime_type);
+    orig_dims = out.dims;
+  } else if (auto_resize && (exceeds || out.mime_type == "image/bmp")) {
+    auto r = pike::ResizeImageBytes(
+        orig_bytes, out.mime_type,
+        pike::ImageResizeOptions{.max_width = kMaxInlineDim,
+                                 .max_height = kMaxInlineDim,
+                                 .max_base64_bytes = kMaxInlineBase64Bytes});
+    if (r.has_value()) {
+      out.bytes = std::move(r->bytes);
+      out.mime_type = std::move(r->mime_type);
+      orig_dims = pike::ImageDimensions{r->original_width, r->original_height};
+      out.dims = pike::ImageDimensions{r->width, r->height};
+      resized = r->was_resized;
+    } else if (out.mime_type == "image/bmp") {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "failed to convert clipboard BMP image: " + r.error().message);
+    }
+  }
+
+  if (resized && orig_dims && out.dims &&
+      (orig_dims->width != out.dims->width ||
+       orig_dims->height != out.dims->height)) {
+    out.status_suffix = pike::FormatResizedImageDimensionNote(
+        orig_dims->width, orig_dims->height, out.dims->width, out.dims->height);
+  } else {
+    const std::string note = pike::FormatImageReadNote(
+        out.mime_type, out.dims, out.bytes.size(), auto_resize);
+    if (const auto nl = note.find('\n');
+        nl != std::string::npos && nl + 1 < note.size()) {
+      out.status_suffix = note.substr(nl + 1);
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 // ---- TuiController Lifecycle, Settings & ReadModel ------------------------
@@ -1957,40 +2037,34 @@ void TuiController::HandleClipboardReadResult(ClipboardPaste result) {
         SetPersistentStatus(
             "clipboard image blocked by settings "
             "(tui.images.block_images=true)");
+      } else if (auto prepared = PrepareClipboardImage(
+                     result.bytes, eff.tui.images.auto_resize);
+                 !prepared.has_value()) {
+        SetPersistentStatus(prepared.error().message);
       } else {
-        const std::span<const std::uint8_t> bytes{result.bytes};
-        if (const auto mime = pike::DetectSupportedImageMimeType(bytes);
-            !mime) {
-          SetPersistentStatus(
-              "clipboard image format is unsupported or invalid");
-        } else {
-          const auto dims = pike::ParseImageDimensions(bytes, *mime);
-          if (auto validated = pike::ValidateMediaBytes(bytes);
-              validated.has_value()) {
-            inline_media_blobs_.try_emplace(
-                validated->sha256,
-                std::string{reinterpret_cast<const char*>(bytes.data()),
-                            bytes.size()});
-          }
-          pending_attachments_.push_back(pike::AttachmentInput{
-              .data = pike::Base64Encode(bytes),
-              .mime_type = mime,
-              .filename = "clipboard-" +
-                          std::to_string(pending_attachments_.size() + 1U),
-          });
-          pending_image_meta_.push_back(
-              {dims ? dims->width : 0, dims ? dims->height : 0, bytes.size()});
-          const std::string note = pike::FormatImageReadNote(
-              *mime, dims, bytes.size(), eff.tui.images.auto_resize);
-          std::string msg = "attached image #" +
-                            std::to_string(pending_attachments_.size()) + " (" +
-                            *mime + ")";
-          if (const auto nl = note.find('\n');
-              nl != std::string::npos && nl + 1 < note.size()) {
-            msg += " " + note.substr(nl + 1);
-          }
-          SetTransientStatus(std::move(msg));
+        const std::span<const std::uint8_t> final_bytes{
+            reinterpret_cast<const std::uint8_t*>(prepared->bytes.data()),
+            prepared->bytes.size()};
+        if (auto validated = pike::ValidateMediaBytes(final_bytes);
+            validated.has_value()) {
+          inline_media_blobs_.try_emplace(validated->sha256, prepared->bytes);
         }
+        pending_attachments_.push_back(pike::AttachmentInput{
+            .data = pike::Base64Encode(final_bytes),
+            .mime_type = prepared->mime_type,
+            .filename =
+                "clipboard-" + std::to_string(pending_attachments_.size() + 1U),
+        });
+        pending_image_meta_.push_back(
+            {prepared->dims ? prepared->dims->width : 0,
+             prepared->dims ? prepared->dims->height : 0, final_bytes.size()});
+        std::string msg = "attached image #" +
+                          std::to_string(pending_attachments_.size()) + " (" +
+                          prepared->mime_type + ")";
+        if (!prepared->status_suffix.empty()) {
+          msg += " " + prepared->status_suffix;
+        }
+        SetTransientStatus(std::move(msg));
       }
       return Render();
     case ClipboardPaste::Kind::kText:

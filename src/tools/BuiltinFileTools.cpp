@@ -1599,8 +1599,9 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   };
   auto projected = read_kernel::ReadFromPath(
       resolved, kernel_req,
-      read_kernel::ReadCapabilities{.image_input =
-                                        options.supports_image_input},
+      read_kernel::ReadCapabilities{
+          .image_input = options.supports_image_input,
+          .auto_resize_images = options.auto_resize_images},
       stop);
   if (!projected.has_value()) {
     return FailOutcome(
