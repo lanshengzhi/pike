@@ -7,27 +7,30 @@ Read this before interpreting a result. The numbers at the bottom are a sanity c
 | ID | What it measures | Where it runs |
 |---|---|---|
 | M0 | Binary size, `pike --version` cold start, test counts, six offline microbenchmarks | `scripts/bench_offline.py` (`--suite offline`) |
-| X1 | 10×/20× concurrent `--mode rpc` readiness and PSS | `scripts/bench/bench_core.py` (`--suite core`) |
-| X2 | Blocked `bash` abort latency and orphan-process cleanup | `scripts/bench/bench_core.py` |
+| X1 | 10×/20× concurrent `--mode host` (Pike) / `--mode rpc` (Pi) readiness and PSS | `scripts/bench/bench_core.py` (`--suite core`) |
+| X2 | Blocked user `bash` abort latency (`run_user_bash`/`abort_user_bash` vs `bash`/`abort_bash`) and orphan-process cleanup | `scripts/bench/bench_core.py` |
 | U1 | PTY cold-start first screen, idle RSS/PSS/threads/FDs | `scripts/bench/bench_tui.py` |
 | U2 | Constant-rate SSE streaming at 200/400 tok/s, fullscreen and regular; ANSI bytes, sync frames, full clears, Self CPU, tail settle | `scripts/bench/bench_tui.py` |
-| U3 | 20× `TIOCSWINSZ` + `SIGWINCH` resize storm on a 300-message history | `scripts/bench/bench_tui.py` |
+| U3 | 20× `TIOCSWINSZ` + `SIGWINCH` resize storm on a 300-message history (v4 staged for Pike, v3 for Pi) | `scripts/bench/bench_tui.py` |
 | U4 | 30-char keystroke echo latency/bytes, Ctrl+C clear, terminal teardown | `scripts/bench/bench_tui.py` |
-| R20/R46/R139 | Cold load and `get_messages` on real 20.3 / 45.8 / 138.9 MB JSONL sessions | `scripts/bench/bench_jsonl.py` (`--suite jsonl`) |
-| D1 | Cold (`--no-daemon`) vs `--daemon=on` warm-start readiness latency and PSS (`-p`, `--mode json`, `--mode rpc`) | `scripts/bench/bench_daemon.py` (`--suite daemon`) |
+| R20/R46/R139 | Cold load (`initialize` `metadata_only` / `get_state`) and full hydration (`get_history` / `get_messages`) on real 20.3 / 45.8 / 138.9 MB JSONL sessions (auto-converted to v4 for Pike) | `scripts/bench/bench_jsonl.py` (`--suite jsonl`) |
+| D1 | Cold (`--no-daemon`) vs `--daemon=on` warm-start readiness latency and PSS (`-p`, `--mode json`, `--mode host`) | `scripts/bench/bench_daemon.py` (`--suite daemon`) |
 | N1 | Native `grep`/`find` tool latency across 7 workloads on a deterministic 600-file + 180-ignored-file fixture | `scripts/bench/bench_search.py` (`--suite search`) |
 | CM1–CM4 | Offline `codemode` multi-tool aggregation (`find`+`grep`+`read` join, 24-file concurrent `read` fan-out, `grep`+`read`+`edit`+`bash` verify pipeline, mixed missing-file/non-zero-exit error recovery) | `scripts/bench/bench_codemode.py` (`--suite codemode`) |
-| CM5 | Offline 1-turn `codemode` (`find`+`grep`+8×`read`) vs 10-turn direct serial RPC tool calls (turn count, `tool_exec_ms`, `turn_e2e_ms`) | `scripts/bench/bench_codemode.py` (`--suite codemode`) |
-| S1 | Cross-session T01 prompt-cache reuse in the same cwd | live `-p --mode json` / RPC driver, target repo worktree |
-| S3 | Three-turn RPC continuous development, including a fresh worktree (and `--daemon-key` warm reuse) | live RPC driver, target repo worktree |
-| S4 | Representative codebase search + targeted edit + verification (native `grep`/`find` vs shell search) | live `-p --mode json` / RPC driver, target repo worktree |
-| T1 | Tool output spill boundaries (50 MB / 5 MB / 20 MB) | live RPC driver, isolated config |
+| CM5 | Offline 1-turn `codemode` (`find`+`grep`+8×`read`) vs 10-turn direct serial Host Protocol tool calls (turn count, `tool_exec_ms`, `turn_e2e_ms`) | `scripts/bench/bench_codemode.py` (`--suite codemode`) |
+| L100 | Offline 100-turn deterministic tool-use loop: KV-cache prefix monotonicity (`system`/`tools` SHA-256 mutations == 0), PSS growth curve, Self CPU (Pike vs Pi) | `scripts/bench/bench_long_session.py` (`--suite long`) |
+| HF1–HF3 | Offline Waves 1–5 Pike-native features: `daemon_attach` concurrency + `metadata_only`→`get_history` hydration, `MediaBlobStore` 1 MiB PNG dedup, `ExecutionPolicy` hot-switch, `pike generate --json` | `scripts/bench/bench_host_features.py` (`--suite host_features`) |
+| HB | Containerized Terminal-Bench / Harbor pluggable agent adapter (`PikeHarborAgent`) | `scripts/bench/harbor_pike_agent.py` |
+| S1 | Cross-session T01 prompt-cache reuse in the same cwd | live `-p --mode json` / Host-RPC driver, target repo worktree |
+| S3 | Three-turn continuous development (`--mode host` / `--mode rpc`), including a fresh worktree (and `--daemon-key` warm reuse) | live Host-RPC driver, target repo worktree |
+| S4 | Representative codebase search + targeted edit + verification (native `grep`/`find` vs shell search) | live `-p --mode json` / Host-RPC driver, target repo worktree |
+| T1 | Tool output spill boundaries (50 MB / 5 MB / 20 MB) | live Host-RPC driver, isolated config |
 | C1 | ~54-file structured aggregation: 7 arms (`pike` default, `pike +codemode` unguided `on`, `pike +codemode` guided `on`, `pi` clean default, `pike --codemode-mode only`, `pi +codemode` `on`, `pi +codemode` `only`) | `scripts/bench/bench_tools.py --only c1` |
 | C2 | Multi-tool read-only cross-reference (`find`+`grep`+`read`) on a deterministic 24-package fixture: 7 arms (same Pike/Pi parity matrix as C1) | `scripts/bench/bench_tools.py --only c2` |
 | C3 | Multi-tool search → batch `edit` → `bash` verify on disposable per-arm fixtures (checks JSON + disk mutations): 7 arms (same Pike/Pi parity matrix as C1) | `scripts/bench/bench_tools.py --only c3` |
-| C4 | Two-turn RPC **Script Store** (`store`/`load`) reuse on a deterministic 24-package fixture: Turn 1 scans & persists `pkg_index` with compact output (≤300 chars); Turn 2 derives 6 metrics via `load("pkg_index")` with zero file/shell re-scanning (4 arms: Pike/Pi × `on`/`only`) | `scripts/bench/bench_tools.py --only c4` |
-| F1–F5 | Daily C++ development on FTXUI: source location, feature + hidden GTest, bug fix, 3-turn RPC dev, 42-file aggregation | live RPC driver, FTXUI worktree |
-| AP20 | 20 agent tasks through `--mode agents` vs 20 `--mode rpc` processes | loopback SSE harness, `pike::agents::AgentPool` |
+| C4 | Two-turn **Script Store** (`store`/`load`) reuse (`--mode host` / `--mode rpc`) on a deterministic 24-package fixture: Turn 1 scans & persists `pkg_index` with compact output (≤300 chars); Turn 2 derives 6 metrics via `load("pkg_index")` with zero file/shell re-scanning (4 arms: Pike/Pi × `on`/`only`) | `scripts/bench/bench_tools.py --only c4` |
+| F1–F5 | Daily C++ development on FTXUI: source location, feature + hidden GTest, bug fix, 3-turn dev, 42-file aggregation | live Host-RPC driver, FTXUI worktree |
+| AP20 | 20 agent tasks through `--mode agents` vs 20 `--mode host` processes | loopback SSE harness, `pike::agents::AgentPool` |
 
 For live scenarios, pin `pi/magpie/opencode-go/deepseek-v4.1-flash` with thinking `high` (or the active model the user approved), align isolated Pike and Pi configs to the same wire protocol, use byte-identical prompts, and run each arm in its own disposable worktree from the same base commit.
 
@@ -52,8 +55,10 @@ For live scenarios, pin `pi/magpie/opencode-go/deepseek-v4.1-flash` with thinkin
 - **Isolated `--agent-dir` dynamic model discovery**: `DaemonServer` opens sessions with `prepare_exec_catalog = false` (preserving `EventLoop::RunUntil` non-reentrancy). A brand-new `--agent-dir` whose `config.json` relies on `/v1/models` discovery without inline `models` needs one `pike --agent-dir <dir> --list-models` call before `pike daemon start` to populate `model-catalog-cache.json`.
 - Under concurrent builds, `TuiSessionTest`'s byte-threshold assertion can flake once; rerun before treating it as a regression.
 - An earlier runner compared only shared metrics, so failed runs with null values looked clean. It now exits 3 on `all_ok: false`.
-- `baselines/v12.json` is the current CI/regression baseline (covering `tui`, `jsonl`, `daemon`, and `search`); `v9`–`v11` are historical snapshots.
+- **Protocol & JSONL version parity (ADR-0003 / ADR-0007)**: Pike removed `--mode rpc` in favor of versioned snake_case **Host Protocol** (`--mode host`, `initialize` / `submit_prompt` / `get_history` / `run_user_bash` / `abort_user_bash`, and `snapshot`/`patch` frames in `--mode json`), and strictly requires JSONL v4 session headers (`version: 4`). The harnesses handle this transparently via `scripts/bench/pike_protocol.py` (driving Pike via `--mode host`, Pi via `--mode rpc`, and staging v3→v4 converted session fixtures for Pike while leaving originals untouched).
+- `baselines/v12.json` is the latest checked-in historical baseline (pre-ADR-0003/ADR-0007, covering `tui`, `jsonl`, `daemon`, and `search`, where `daemon.modes.host` now supersedes `daemon.modes.rpc`); `v9`–`v11` are earlier snapshots.
 - Scripted loopback evidence (turn reduction from tool discovery) is deterministic but is not a live-model result. Say which one a number came from.
+- **Capability vs reliability on live runs**: For stochastic live coding tasks, a single run is noisy; when budget allows (`k >= 3`), report both `pass@k` (at least one pass) and `pass^k` (all `k` runs pass) alongside per-task token cost and cache collapse count.
 
 ## v12 sanity numbers
 
@@ -70,7 +75,7 @@ Measured on `integration/spec-113` (`f887113` / `813e777`), release `2.95 MiB`, 
 | 20.3 / 45.8 / 138.9 MB JSONL cold load | 21.1 / 33.2 / 30.8 ms | 854 ms on 138.9 MB (v10) |
 | 20.3 / 45.8 / 138.9 MB JSONL peak PSS | 39.7 / 10.1 / 8.76 MB | 406 MB on 138.9 MB (v10) |
 | `-p` cold vs `--daemon` warm (offline) | 7.75 ms / 6.12 MB → 5.04 ms / 2.15 MB client (+6.24 MB daemon) | 272–325 ms / ~123 MiB (live) |
-| `--mode rpc` ready cold vs `--daemon` warm | 5.67 ms → 4.12 ms / 2.12 MB client (+5.88 MB daemon) | 281.4 ms / 115–122 MiB (live) |
+| `--mode host` (was `rpc`) ready cold vs `--daemon` warm | 5.67 ms → 4.12 ms / 2.12 MB client (+5.88 MB daemon) | 281.4 ms / 115–122 MiB (live, `--mode rpc`) |
 | Native `grep` / `find` tool exec (offline) | 0.89–8.32 ms (`grep`) / 1.50–2.84 ms (`find`) | 9.2–23.5 ms via `bash` `rg` (live) |
 | Live per-tool median (`read` / `edit` / `bash`) | 0.32–0.45 / 0.23–0.25 / 5.17–5.95 ms | 6.32 / 8.16 / 13.56 ms |
 

@@ -20,8 +20,36 @@ from typing import Any
 
 try:
     from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from .pike_protocol import (
+        bridge_pi_oauth_provider_for_pike,
+        interactive_headless_mode,
+        is_host_snapshot_event,
+        is_pike_profile,
+        is_run_settled_event,
+        is_user_bash_output_event,
+        make_abort_user_bash_request,
+        make_init_request,
+        make_prompt_request,
+        make_user_bash_request,
+        normalize_cli_mode,
+        parse_agent_events,
+    )
 except ImportError:  # Direct execution: python3 scripts/bench/bench_core.py
     from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from pike_protocol import (
+        bridge_pi_oauth_provider_for_pike,
+        interactive_headless_mode,
+        is_host_snapshot_event,
+        is_pike_profile,
+        is_run_settled_event,
+        is_user_bash_output_event,
+        make_abort_user_bash_request,
+        make_init_request,
+        make_prompt_request,
+        make_user_bash_request,
+        normalize_cli_mode,
+        parse_agent_events,
+    )
 
 PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
 PI_BIN = shutil.which("pi") or "pi"
@@ -46,6 +74,7 @@ def common_args(
     no_session: bool = True,
     session_dir: str | None = None,
 ) -> list[str]:
+    cli_mode = normalize_cli_mode(profile, mode)
     base_model = ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING]
     sess = ["--no-session"] if no_session else (["--session-dir", session_dir] if session_dir else [])
     if profile == "pike":
@@ -53,7 +82,7 @@ def common_args(
             PIKE_BIN,
             "--agent-dir", str(TMP_ROOT / "pike-agent"),
             "--no-context-files", "--no-approve",
-            "--mode", mode,
+            "--mode", cli_mode,
             *sess,
             "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes",
             *base_model,
@@ -63,7 +92,7 @@ def common_args(
             PI_BIN,
             "--agent-dir", str(TMP_ROOT / "pi-clean-agent"),
             "--no-context-files",
-            "--mode", mode,
+            "--mode", cli_mode,
             *sess,
             "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes",
             *base_model,
@@ -73,7 +102,7 @@ def common_args(
             PI_BIN,
             "--agent-dir", str(TMP_ROOT / "pi-default-agent"),
             "--no-context-files",
-            "--mode", mode,
+            "--mode", cli_mode,
             *sess,
             *base_model,
         ]
@@ -341,7 +370,8 @@ def measure_rpc_startup_idle(profile: str, cwd: str, repeats: int = 3) -> dict[s
     idle_fds_list: list[int] = []
     idle_cpu_ms_list: list[float] = []
 
-    cmd = common_args(profile, mode="rpc", no_session=True)
+    pike_mode = is_pike_profile(profile)
+    cmd = common_args(profile, mode=interactive_headless_mode(profile), no_session=True)
     for _ in range(repeats):
         t0 = time.perf_counter()
         proc = subprocess.Popen(
@@ -353,7 +383,7 @@ def measure_rpc_startup_idle(profile: str, cwd: str, repeats: int = 3) -> dict[s
             bufsize=0,
         )
         assert proc.stdin and proc.stdout
-        req = json.dumps({"id": "init-1", "type": "get_state"}) + "\n"
+        req = json.dumps(make_init_request(profile, "init-1", history_projection="metadata_only")) + "\n"
         proc.stdin.write(req.encode("utf-8"))
         proc.stdin.flush()
 
@@ -371,7 +401,11 @@ def measure_rpc_startup_idle(profile: str, cwd: str, repeats: int = 3) -> dict[s
                     line, buf = buf.split(b"\n", 1)
                     try:
                         evt = json.loads(line.decode("utf-8", errors="replace"))
-                        if evt.get("type") == "response" and evt.get("id") == "init-1":
+                        if pike_mode:
+                            if is_host_snapshot_event(evt):
+                                ready_s = time.perf_counter() - t0
+                                break
+                        elif evt.get("type") == "response" and evt.get("id") == "init-1":
                             ready_s = time.perf_counter() - t0
                             break
                     except json.JSONDecodeError:
@@ -416,147 +450,7 @@ def measure_rpc_startup_idle(profile: str, cwd: str, repeats: int = 3) -> dict[s
 
 
 def parse_jsonl_events(events: list[tuple[float, dict[str, Any]]]) -> dict[str, Any]:
-    agent_start_s: float | None = None
-    first_token_s: float | None = None
-    first_text_s: float | None = None
-    first_thinking_s: float | None = None
-    turns = 0
-    tool_calls: dict[str, int] = {}
-    tool_errors = 0
-    tool_durations_ms: list[float] = []
-    active_tool_starts: dict[str, float] = {}
-
-    total_input = 0
-    total_output = 0
-    total_cache_read = 0
-    total_cache_write = 0
-    total_reasoning = 0
-    total_tokens = 0
-    total_cost = 0.0
-    per_turn_usage: list[dict[str, Any]] = []
-    stop_reason: str | None = None
-    last_assistant_text = ""
-    thinking_chars = 0
-    text_chars = 0
-
-    for rel_s, evt in events:
-        etype = evt.get("type")
-        if etype == "agent_start" and agent_start_s is None:
-            agent_start_s = rel_s
-        elif etype == "turn_start":
-            turns += 1
-        elif etype == "message_update":
-            ame = evt.get("assistantMessageEvent") or {}
-            atype = ame.get("type")
-            if atype in ("text_delta", "thinking_delta", "toolcall_start", "toolcall_delta"):
-                if first_token_s is None:
-                    first_token_s = rel_s
-            if atype == "text_delta":
-                delta = ame.get("delta", "")
-                if delta and first_text_s is None:
-                    first_text_s = rel_s
-                text_chars += len(delta)
-            elif atype == "thinking_delta":
-                delta = ame.get("delta", "")
-                if delta and first_thinking_s is None:
-                    first_thinking_s = rel_s
-                thinking_chars += len(delta)
-        elif etype == "tool_execution_start":
-            tname = evt.get("toolName") or evt.get("name") or "unknown"
-            tid = evt.get("toolCallId") or f"{tname}-{len(active_tool_starts)}"
-            tool_calls[tname] = tool_calls.get(tname, 0) + 1
-            active_tool_starts[tid] = rel_s
-        elif etype == "tool_execution_end":
-            tid = evt.get("toolCallId") or ""
-            if tid in active_tool_starts:
-                tool_durations_ms.append((rel_s - active_tool_starts.pop(tid)) * 1000.0)
-            if evt.get("isError"):
-                tool_errors += 1
-        elif etype == "turn_end":
-            msg = evt.get("message") or {}
-            usage = msg.get("usage") or {}
-            if usage:
-                inp = int(usage.get("input", 0) or 0)
-                outp = int(usage.get("output", 0) or 0)
-                cr = int(usage.get("cacheRead", 0) or 0)
-                cw = int(usage.get("cacheWrite", 0) or 0)
-                reas = int(usage.get("reasoning", 0) or 0)
-                tot = int(usage.get("totalTokens", 0) or (inp + outp + cr + cw))
-                cost_obj = usage.get("cost") or {}
-                cost = float(cost_obj.get("total", 0.0) or 0.0)
-                total_input += inp
-                total_output += outp
-                total_cache_read += cr
-                total_cache_write += cw
-                total_reasoning += reas
-                total_tokens += tot
-                total_cost += cost
-                turn_prompt = inp + cr
-                turn_hit = round((cr / turn_prompt) * 100, 1) if turn_prompt > 0 else 0.0
-                per_turn_usage.append({
-                    "input": inp,
-                    "output": outp,
-                    "cacheRead": cr,
-                    "cacheWrite": cw,
-                    "reasoning": reas,
-                    "totalTokens": tot,
-                    "cache_hit_pct": turn_hit,
-                    "cost": cost,
-                })
-            if msg.get("stopReason"):
-                stop_reason = msg.get("stopReason")
-            content = msg.get("content")
-            if isinstance(content, list):
-                txt = "".join(
-                    b.get("text", "") for b in content
-                    if isinstance(b, dict) and b.get("type") == "text"
-                )
-                if txt.strip():
-                    last_assistant_text = txt
-            elif isinstance(content, str) and content.strip():
-                last_assistant_text = content
-
-    total_prompt_tokens = total_input + total_cache_read
-    cache_hit_pct = round((total_cache_read / total_prompt_tokens) * 100, 1) if total_prompt_tokens > 0 else 0.0
-    t01_hit_pct = per_turn_usage[0]["cache_hit_pct"] if per_turn_usage else 0.0
-    in_session_collapses = sum(
-        1 for i, u in enumerate(per_turn_usage)
-        if i >= 1 and u["cacheRead"] == 0 and u["input"] > 0
-    )
-    steady_turns = per_turn_usage[1:]
-    steady_cr = sum(u["cacheRead"] for u in steady_turns)
-    steady_inp = sum(u["input"] for u in steady_turns)
-    steady_hit_pct = round((steady_cr / (steady_cr + steady_inp)) * 100, 1) if (steady_cr + steady_inp) > 0 else 0.0
-
-    return {
-        "agent_start_ms": round(agent_start_s * 1000, 1) if agent_start_s is not None else None,
-        "ttft_ms": round(first_token_s * 1000, 1) if first_token_s is not None else None,
-        "first_thinking_ms": round(first_thinking_s * 1000, 1) if first_thinking_s is not None else None,
-        "first_text_ms": round(first_text_s * 1000, 1) if first_text_s is not None else None,
-        "turns": turns,
-        "total_tool_calls": sum(tool_calls.values()),
-        "tool_calls_by_name": tool_calls,
-        "tool_errors": tool_errors,
-        "tool_exec_total_ms": round(sum(tool_durations_ms), 1),
-        "tokens": {
-            "input": total_input,
-            "output": total_output,
-            "cache_read": total_cache_read,
-            "cache_write": total_cache_write,
-            "reasoning": total_reasoning,
-            "total": total_tokens,
-            "cache_hit_pct": cache_hit_pct,
-            "t01_cache_hit_pct": t01_hit_pct,
-            "steady_cache_hit_pct": steady_hit_pct,
-            "in_session_cache_collapses": in_session_collapses,
-        },
-        "reported_cost_usd": round(total_cost, 6),
-        "per_turn_usage": per_turn_usage,
-        "stop_reason": stop_reason,
-        "thinking_chars": thinking_chars,
-        "text_chars": text_chars,
-        "final_text": last_assistant_text,
-    }
+    return parse_agent_events(events, detailed=False)
 
 
 def run_print_scenario(
@@ -694,7 +588,7 @@ def run_rpc_multiturn_scenario(
         cmd = [
             *common_args(
                 profile,
-                mode="rpc",
+                mode=interactive_headless_mode(profile),
                 no_session=(session_dir is None),
                 session_dir=str(session_dir) if session_dir is not None else None,
             ),
@@ -762,11 +656,17 @@ def run_rpc_multiturn_scenario(
                 return False, collected
         return False, collected
 
+    pike_mode = is_pike_profile(profile)
     ok_init = False
     try:
-        proc.stdin.write((json.dumps({"id": "state-0", "type": "get_state"}) + "\n").encode("utf-8"))
+        init_req = make_init_request(profile, "state-0", history_projection="metadata_only")
+        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
         proc.stdin.flush()
-        ok_init, _ = read_until(lambda e: e.get("type") == "response" and e.get("id") == "state-0", 30.0)
+        ok_resp, _ = read_until(lambda e: e.get("type") == "response" and e.get("id") == "state-0", 30.0)
+        if pike_mode and ok_resp:
+            ok_init, _ = read_until(is_host_snapshot_event, 30.0)
+        else:
+            ok_init = ok_resp
     except OSError:
         ok_init = False
     ready_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -794,7 +694,7 @@ def run_rpc_multiturn_scenario(
             turn_t0 = time.perf_counter()
             cpu_before = read_proc_stat(proc.pid) or (0.0, 0.0, 0.0, 0.0)
 
-            req = {"id": f"prompt-{idx}", "type": "prompt", "message": prompt}
+            req = make_prompt_request(profile, f"prompt-{idx}", prompt)
             try:
                 proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
                 proc.stdin.flush()
@@ -802,7 +702,7 @@ def run_rpc_multiturn_scenario(
                 timed_out = True
                 break
 
-            ok_turn, evts = read_until(lambda e: e.get("type") == "agent_settled", timeout_per_turn_s)
+            ok_turn, evts = read_until(is_run_settled_event, timeout_per_turn_s)
             turn_wall_s = time.perf_counter() - turn_t0
             cpu_after = read_proc_stat(proc.pid) or cpu_before
             all_events.extend(evts)
@@ -980,7 +880,8 @@ def run_m0() -> dict[str, Any]:
 # X1: Multi-session Concurrency Density (10 & 20 concurrent --mode rpc)
 # ---------------------------------------------------------------------------
 def run_x1_batch(profile: str, count: int) -> dict[str, Any]:
-    cmd = common_args(profile, mode="rpc", no_session=True)
+    pike_mode = is_pike_profile(profile)
+    cmd = common_args(profile, mode=interactive_headless_mode(profile), no_session=True)
     procs: list[subprocess.Popen[bytes]] = []
     ready_times_ms: dict[int, float] = {}
     buffers: dict[int, bytes] = {}
@@ -998,7 +899,7 @@ def run_x1_batch(profile: str, count: int) -> dict[str, Any]:
             procs.append(p)
             buffers[p.pid] = b""
             assert p.stdin is not None
-            req = json.dumps({"id": f"init-{i}", "type": "get_state"}) + "\n"
+            req = json.dumps(make_init_request(profile, f"init-{i}", history_projection="metadata_only")) + "\n"
             p.stdin.write(req.encode("utf-8"))
             p.stdin.flush()
 
@@ -1017,7 +918,12 @@ def run_x1_batch(profile: str, count: int) -> dict[str, Any]:
                     line, buffers[p.pid] = buffers[p.pid].split(b"\n", 1)
                     try:
                         evt = json.loads(line.decode("utf-8", errors="replace"))
-                        if evt.get("type") == "response" and evt.get("command") == "get_state":
+                        is_ready = (
+                            is_host_snapshot_event(evt)
+                            if pike_mode
+                            else (evt.get("type") == "response" and evt.get("command") == "get_state")
+                        )
+                        if is_ready:
                             ready_times_ms[p.pid] = (time.perf_counter() - t0) * 1000.0
                             del pending[fd]
                             break
@@ -1107,8 +1013,9 @@ def run_x1() -> dict[str, Any]:
 # X2: bash blocking mid-run abort & PGID cleanup
 # ---------------------------------------------------------------------------
 def run_x2_single(profile: str, trial: int) -> dict[str, Any]:
+    pike_mode = is_pike_profile(profile)
     marker = f"x2-{profile}-{trial}-{uuid.uuid4().hex[:8]}"
-    cmd = common_args(profile, mode="rpc", no_session=True)
+    cmd = common_args(profile, mode=interactive_headless_mode(profile), no_session=True)
     env = dict(os.environ)
     env["PIKE_X2_MARKER"] = marker
 
@@ -1151,9 +1058,11 @@ def run_x2_single(profile: str, trial: int) -> dict[str, Any]:
 
     leftovers_after_exit: list[dict[str, Any]] = []
     try:
-        proc.stdin.write((json.dumps({"id": "s0", "type": "get_state"}) + "\n").encode())
+        init_req = make_init_request(profile, "s0", history_projection="metadata_only")
+        proc.stdin.write((json.dumps(init_req) + "\n").encode())
         proc.stdin.flush()
-        ok_init, _ = read_until(lambda e: e.get("type") == "response" and e.get("id") == "s0", 15.0)
+        ok_resp, _ = read_until(lambda e: e.get("type") == "response" and e.get("id") == "s0", 15.0)
+        ok_init = (read_until(is_host_snapshot_event, 15.0)[0] if (pike_mode and ok_resp) else ok_resp)
 
         bash_cmd = (
             "sh -c '"
@@ -1162,17 +1071,18 @@ def run_x2_single(profile: str, trial: int) -> dict[str, Any]:
             "echo \"READY:$p1:$$\"; "
             "wait'"
         )
-        proc.stdin.write((json.dumps({"id": "b1", "type": "bash", "command": bash_cmd}) + "\n").encode())
+        proc.stdin.write((json.dumps(make_user_bash_request(profile, "b1", bash_cmd)) + "\n").encode())
         proc.stdin.flush()
 
         ready_delta = ""
         ok_ready, ready_evts = read_until(
-            lambda e: e.get("type") == "bash_execution_update" and "READY:" in (e.get("delta") or ""),
+            lambda e: "READY:" in (is_user_bash_output_event(e) or ""),
             10.0,
         )
         for e in ready_evts:
-            if e.get("type") == "bash_execution_update":
-                ready_delta += e.get("delta", "")
+            delta = is_user_bash_output_event(e)
+            if delta is not None:
+                ready_delta += delta
 
         time.sleep(0.08)
         before_procs = [
@@ -1181,7 +1091,7 @@ def run_x2_single(profile: str, trial: int) -> dict[str, Any]:
         ]
 
         t_abort = time.perf_counter()
-        proc.stdin.write((json.dumps({"id": "a1", "type": "abort_bash"}) + "\n").encode())
+        proc.stdin.write((json.dumps(make_abort_user_bash_request(profile, "a1")) + "\n").encode())
         proc.stdin.flush()
 
         abort_ack_ms: float | None = None
@@ -1612,14 +1522,39 @@ def seed_offline_agent_configs(tmp_root: Path) -> None:
         )
 
 
+def seed_live_agent_configs(orig_home: Path, tmp_root: Path) -> None:
+    """Copy read-only user provider/auth configs into isolated agent dirs for live scenarios."""
+    pike_agent = tmp_root / "pike-agent"
+    xdg_pike = tmp_root / "home" / ".config" / "pike"
+    for d in (pike_agent, xdg_pike, tmp_root / "pi-clean-agent", tmp_root / "pi-default-agent"):
+        d.mkdir(parents=True, exist_ok=True)
+    for src, dst in (
+        (orig_home / ".config" / "pike" / "config.json", pike_agent / "config.json"),
+        (orig_home / ".config" / "pike" / "config.json", xdg_pike / "config.json"),
+        (orig_home / ".local" / "share" / "pike" / "provider-credentials.json", pike_agent / "provider-credentials.json"),
+        (orig_home / ".pi" / "agent" / "models.json", tmp_root / "pi-clean-agent" / "models.json"),
+        (orig_home / ".pi" / "agent" / "models.json", tmp_root / "pi-default-agent" / "models.json"),
+        (orig_home / ".pi" / "agent" / "auth.json", tmp_root / "pi-clean-agent" / "auth.json"),
+        (orig_home / ".pi" / "agent" / "auth.json", tmp_root / "pi-default-agent" / "auth.json"),
+    ):
+        if src.is_file():
+            shutil.copy2(src, dst)
+            if dst.name == "provider-credentials.json":
+                os.chmod(dst, 0o600)
+    bridge_pi_oauth_provider_for_pike(orig_home, tmp_root, PROVIDER, MODEL)
+
+
 def main(argv=None) -> None:
     global TMP_ROOT, WORKTREE_PREFIX
     args = parse_args(argv)
     apply_common_args(sys.modules[__name__], args, work_repo=True)
+    orig_home = Path.home()
     TMP_ROOT = temporary_root(args.tmp_root, "pike-bench-core-")
     TMP_ROOT.mkdir(parents=True, exist_ok=True)
     for name in ("pike-agent", "pi-clean-agent", "pi-default-agent"):
         (TMP_ROOT / name).mkdir(exist_ok=True)
+    if args.scenario not in ("offline", "m0", "x1", "x2"):
+        seed_live_agent_configs(orig_home, TMP_ROOT)
     isolate_home(TMP_ROOT)
     if args.scenario in ("offline", "m0", "x1", "x2"):
         seed_offline_agent_configs(TMP_ROOT)

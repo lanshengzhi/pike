@@ -28,8 +28,26 @@ from typing import Any
 
 try:
     from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from .pike_protocol import (
+        convert_pi_v3_jsonl_to_pike_v4,
+        extract_pike_history_messages,
+        interactive_headless_mode,
+        is_host_snapshot_event,
+        is_pike_profile,
+        make_get_history_request,
+        make_init_request,
+    )
 except ImportError:  # Direct execution: python3 scripts/bench/bench_jsonl.py
     from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from pike_protocol import (
+        convert_pi_v3_jsonl_to_pike_v4,
+        extract_pike_history_messages,
+        interactive_headless_mode,
+        is_host_snapshot_event,
+        is_pike_profile,
+        make_get_history_request,
+        make_init_request,
+    )
 
 PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
 PIKE_REPO = str(REPO_ROOT)
@@ -409,6 +427,7 @@ def analyze_session_metadata(copy_path: Path) -> dict[str, Any]:
 
 
 def build_cmd(profile: str, session_path: Path) -> list[str]:
+    mode = interactive_headless_mode(profile)
     if profile == "pike":
         return [
             PIKE_BIN,
@@ -417,7 +436,7 @@ def build_cmd(profile: str, session_path: Path) -> list[str]:
             "--no-context-files",
             "--no-approve",
             "--mode",
-            "rpc",
+            mode,
             "--session",
             str(session_path),
             "--offline",
@@ -433,7 +452,7 @@ def build_cmd(profile: str, session_path: Path) -> list[str]:
             str(TMP_ROOT / "pi-agent"),
             "--no-context-files",
             "--mode",
-            "rpc",
+            mode,
             "--session",
             str(session_path),
             "--offline",
@@ -513,7 +532,7 @@ def measure_one_run(
 
         pending_tail = b""
 
-        def read_response(target_id: str, start_ref: float, step_timeout: float) -> dict[str, Any]:
+        def read_matching(predicate, start_ref: float, step_timeout: float) -> dict[str, Any]:
             nonlocal pending_tail
             deadline = time.perf_counter() + step_timeout
             parts: list[bytes] = [pending_tail] if pending_tail else []
@@ -534,7 +553,7 @@ def measure_one_run(
                         except json.JSONDecodeError:
                             continue
                         parse_ms = (time.perf_counter() - t_p0) * 1000.0
-                        if obj.get("type") == "response" and obj.get("id") == target_id:
+                        if predicate(obj):
                             pending_tail = joined
                             return {
                                 "ok": True,
@@ -578,7 +597,7 @@ def measure_one_run(
                             except json.JSONDecodeError:
                                 continue
                             parse_ms = (time.perf_counter() - t_p0) * 1000.0
-                            if obj.get("type") == "response" and obj.get("id") == target_id:
+                            if predicate(obj):
                                 return {
                                     "ok": True,
                                     "timed_out": False,
@@ -591,8 +610,17 @@ def measure_one_run(
 
             return {"ok": False, "timed_out": True}
 
-        # Step 1: get_state (cold load ready)
-        proc.stdin.write(b'{"id":"s1","type":"get_state"}\n')
+        def read_response(target_id: str, start_ref: float, step_timeout: float) -> dict[str, Any]:
+            return read_matching(
+                lambda o: o.get("type") == "response" and o.get("id") == target_id,
+                start_ref,
+                step_timeout,
+            )
+
+        # Step 1: initialize (Pike, metadata_only) / get_state (Pi)
+        pike_mode = is_pike_profile(profile)
+        init_req = make_init_request(profile, "s1", history_projection="metadata_only")
+        proc.stdin.write((json.dumps(init_req, separators=(",", ":")) + "\n").encode("utf-8"))
         proc.stdin.flush()
         s_res = read_response("s1", t0, timeout_s)
 
@@ -601,19 +629,29 @@ def measure_one_run(
         state_success: bool | None = None
         state_error: str | None = None
         if s_res.get("ok"):
-            state_ms = round(s_res["wire_ms"], 2)
             sobj = s_res["obj"]
             state_success = sobj.get("success")
             state_error = sobj.get("error")
-            if isinstance(sobj.get("data"), dict):
-                state_msg_count = sobj["data"].get("messageCount")
+            if pike_mode and state_success is True:
+                snap_res = read_matching(is_host_snapshot_event, t0, timeout_s)
+                if snap_res.get("ok"):
+                    state_ms = round(snap_res["wire_ms"], 2)
+                    snap = snap_res["obj"].get("snapshot") or {}
+                    state_msg_count = snap.get("record_count")
+                else:
+                    state_success = False
+                    state_error = "missing initial snapshot event"
+            else:
+                state_ms = round(s_res["wire_ms"], 2)
+                if isinstance(sobj.get("data"), dict):
+                    state_msg_count = sobj["data"].get("messageCount")
 
         time.sleep(0.05)
         st_loaded = read_proc_status(proc.pid)
         pss_loaded = read_proc_pss_kb(proc.pid)
         cpu_after_state = read_proc_stat(proc.pid)
 
-        # Step 2: get_messages (full read)
+        # Step 2: get_history (Pike) / get_messages (Pi)
         messages_ms: float | None = None
         messages_parse_ms: float | None = None
         messages_wire_bytes = 0
@@ -623,9 +661,10 @@ def measure_one_run(
         loaded_role_counts: dict[str, int] = {}
         timed_out = bool(s_res.get("timed_out"))
 
-        if s_res.get("ok") and proc.poll() is None:
+        if s_res.get("ok") and state_success is True and proc.poll() is None:
             t_msg0 = time.perf_counter()
-            proc.stdin.write(b'{"id":"m1","type":"get_messages"}\n')
+            hist_req = make_get_history_request(profile, "m1")
+            proc.stdin.write((json.dumps(hist_req, separators=(",", ":")) + "\n").encode("utf-8"))
             proc.stdin.flush()
             m_res = read_response("m1", t_msg0, timeout_s)
             timed_out = timed_out or bool(m_res.get("timed_out"))
@@ -637,16 +676,21 @@ def measure_one_run(
                 messages_success = mobj.get("success")
                 messages_error = mobj.get("error")
                 if isinstance(mobj.get("data"), dict):
-                    msgs = mobj["data"].get("messages")
-                    if isinstance(msgs, list):
-                        loaded_messages = len(msgs)
-                        rc_counter: collections.Counter[str] = collections.Counter()
-                        for m in msgs:
-                            if isinstance(m, dict):
-                                rc_counter[str(m.get("role", "<missing>"))] += 1
-                            else:
-                                rc_counter["<non-dict>"] += 1
-                        loaded_role_counts = dict(sorted(rc_counter.items()))
+                    if pike_mode:
+                        snap = mobj["data"].get("snapshot")
+                        if isinstance(snap, dict):
+                            loaded_messages, loaded_role_counts = extract_pike_history_messages(snap)
+                    else:
+                        msgs = mobj["data"].get("messages")
+                        if isinstance(msgs, list):
+                            loaded_messages = len(msgs)
+                            rc_counter: collections.Counter[str] = collections.Counter()
+                            for m in msgs:
+                                if isinstance(m, dict):
+                                    rc_counter[str(m.get("role", "<missing>"))] += 1
+                                else:
+                                    rc_counter["<non-dict>"] += 1
+                            loaded_role_counts = dict(sorted(rc_counter.items()))
         elif timed_out:
             proc.kill()
 
@@ -830,10 +874,19 @@ def main(argv=None) -> None:
             sid = s["id"]
             src_path = Path(s["src"])
             staged_copy = staged_dir / f"{sid}.jsonl"
+            staged_copy_pike = staged_dir / f"{sid}.pike_v4.jsonl"
             print(f"\n=== [{sid} / {s['label']}] Staging read-only copy ===", flush=True)
             shutil.copy2(src_path, staged_copy)
             staged_size = staged_copy.stat().st_size
             staged_sha = sha256_file(staged_copy)
+            conv_info = convert_pi_v3_jsonl_to_pike_v4(staged_copy, staged_copy_pike)
+            staged_pike_size = staged_copy_pike.stat().st_size
+            staged_pike_sha = sha256_file(staged_copy_pike)
+            if conv_info.get("converted"):
+                print(
+                    f"  Converted Pi v3 -> Pike v4 staged copy: {staged_pike_size:,} B ({conv_info['lines']:,} lines)",
+                    flush=True,
+                )
 
             print(f"[{sid}] Analyzing aggregate metadata...", flush=True)
             meta = analyze_session_metadata(staged_copy)
@@ -860,15 +913,18 @@ def main(argv=None) -> None:
             }
 
             for profile in ("pike", "pi_clean"):
+                prof_staged = staged_copy_pike if profile == "pike" else staged_copy
+                prof_size = staged_pike_size if profile == "pike" else staged_size
+                prof_sha = staged_pike_sha if profile == "pike" else staged_sha
                 runs: list[dict[str, Any]] = []
                 target_repeats = 3
                 r = 1
                 while r <= target_repeats:
                     res = measure_one_run(
                         profile=profile,
-                        staged_copy=staged_copy,
-                        staged_sha256=staged_sha,
-                        staged_size=staged_size,
+                        staged_copy=prof_staged,
+                        staged_sha256=prof_sha,
+                        staged_size=prof_size,
                         work_dir=work_dir,
                         empty_cwd=empty_cwd,
                         sample_id=sid,
@@ -924,6 +980,7 @@ def main(argv=None) -> None:
                 json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
             )
             staged_copy.unlink(missing_ok=True)
+            staged_copy_pike.unlink(missing_ok=True)
     finally:
         shutil.rmtree(TMP_ROOT, ignore_errors=True)
         summary["cleanup_verified"] = not TMP_ROOT.exists()

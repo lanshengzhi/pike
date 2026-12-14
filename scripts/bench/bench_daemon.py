@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Offline Cold vs --daemon Warm-Start Benchmark Harness (v12).
+"""Offline Cold vs --daemon Warm-Start Benchmark Harness.
 
 Measures 100% offline, deterministic end-to-end readiness latency and PSS for
-Pike headless modes (`-p`, `--mode json`, `--mode rpc`) against a local
+Pike headless modes (`-p`, `--mode json`, `--mode host`) against a local
 loopback HTTP/1.1 Anthropic Messages SSE server:
   - cold: local execution with `--no-daemon`
   - daemon_warm: routed through a live `pike daemon start` Resident Daemon via
@@ -32,8 +32,22 @@ from typing import Any, Callable
 
 try:
     from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from .pike_protocol import (
+        host_patch,
+        is_host_snapshot_event,
+        is_run_settled_event,
+        make_init_request,
+        make_prompt_request,
+    )
 except ImportError:  # Direct execution: python3 scripts/bench/bench_daemon.py
     from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from pike_protocol import (
+        host_patch,
+        is_host_snapshot_event,
+        is_run_settled_event,
+        make_init_request,
+        make_prompt_request,
+    )
 
 PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
 PI_BIN = shutil.which("pi") or "pi"
@@ -449,10 +463,18 @@ def run_json_once(
                 ev = json.loads(line.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            etype = ev.get("type")
-            if etype == "agent_settled":
+            if is_run_settled_event(ev):
                 saw_settled = True
-            elif etype == "message_update":
+            patch = host_patch(ev)
+            if patch is not None:
+                pkind = patch.get("kind")
+                if pkind == "assistant_text_delta" and "bench-ok" in str(patch.get("text", "")):
+                    saw_text = True
+                elif pkind == "record_appended":
+                    rec = patch.get("record") or {}
+                    if rec.get("type") == "assistant" and "bench-ok" in str(rec.get("text", "")):
+                        saw_text = True
+            elif ev.get("type") == "message_update":
                 ame = ev.get("assistantMessageEvent") or {}
                 if ame.get("type") == "text_delta" and "bench-ok" in str(ame.get("delta", "")):
                     saw_text = True
@@ -520,7 +542,7 @@ def _read_ndjson_until(
     return False, time.perf_counter()
 
 
-def run_rpc_once(
+def run_host_once(
     *,
     agent_dir: Path,
     cwd: Path,
@@ -536,7 +558,7 @@ def run_rpc_once(
         cmd.extend(["--daemon=on", "--daemon-socket", str(sock), "--daemon-key", daemon_key])
     else:
         cmd.append("--no-daemon")
-    cmd.extend(["--no-session", "--mode", "rpc"])
+    cmd.extend(["--no-session", "--mode", "host"])
 
     t0 = time.perf_counter()
     proc = subprocess.Popen(
@@ -551,26 +573,28 @@ def run_rpc_once(
     fd = proc.stdout.fileno()
     buf = bytearray()
 
-    proc.stdin.write(b'{"id":"st-1","type":"get_state"}\n')
+    init_req = make_init_request("pike", "init-1", history_projection="metadata_only")
+    proc.stdin.write((json.dumps(init_req, separators=(",", ":")) + "\n").encode("utf-8"))
     proc.stdin.flush()
-    got_state, t_ready = _read_ndjson_until(
+    got_init_resp, _ = _read_ndjson_until(
         fd,
         buf,
-        lambda o: o.get("type") == "response" and o.get("id") == "st-1" and o.get("success") is True,
+        lambda o: o.get("type") == "response" and o.get("id") == "init-1" and o.get("success") is True,
     )
+    got_state = False
+    t_ready = t0
+    if got_init_resp:
+        got_state, t_ready = _read_ndjson_until(fd, buf, is_host_snapshot_event)
     ready_ms = round((t_ready - t0) * 1000.0, 2) if got_state else None
     client_pss_kb = read_proc_pss_kb(proc.pid) if got_state else None
 
     got_settled = False
     end_to_end_ms: float | None = None
     if got_state:
-        proc.stdin.write(b'{"id":"p-1","type":"prompt","message":"bench-ping"}\n')
+        prompt_req = make_prompt_request("pike", "p-1", "bench-ping")
+        proc.stdin.write((json.dumps(prompt_req, separators=(",", ":")) + "\n").encode("utf-8"))
         proc.stdin.flush()
-        got_settled, t_settled = _read_ndjson_until(
-            fd,
-            buf,
-            lambda o: o.get("type") == "agent_settled",
-        )
+        got_settled, t_settled = _read_ndjson_until(fd, buf, is_run_settled_event)
         if got_settled:
             end_to_end_ms = round((t_settled - t0) * 1000.0, 2)
             post_pss = read_proc_pss_kb(proc.pid)
@@ -607,6 +631,9 @@ def run_rpc_once(
     else:
         rec["steady_pss_mb"] = pss_mb
     return rec
+
+
+run_rpc_once = run_host_once
 
 
 def aggregate_mode_runs(runs: list[dict[str, Any]], metric_keys: tuple[str, ...]) -> dict[str, Any]:
@@ -679,11 +706,11 @@ def main(argv: list[str] | None = None) -> int:
                 "bench-json",
             ),
             (
-                "rpc",
-                run_rpc_once,
+                "host",
+                run_host_once,
                 ("ready_ms", "end_to_end_ms", "steady_pss_mb"),
                 ("ready_ms", "end_to_end_ms", "client_pss_mb", "daemon_pss_mb"),
-                "bench-rpc",
+                "bench-host",
             ),
         )
 

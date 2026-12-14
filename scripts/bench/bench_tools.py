@@ -30,10 +30,38 @@ try:
     from .bench_core import run_rpc_multiturn_scenario as _run_rpc_multiturn_core
     from .bench_search import generate_fixture_repo
     from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from .pike_protocol import (
+        aggregate_trial_reliability,
+        bridge_pi_oauth_provider_for_pike,
+        compute_effective_cost_usd,
+        convert_pi_v3_jsonl_to_pike_v4,
+        extract_pike_history_messages,
+        interactive_headless_mode,
+        is_host_snapshot_event,
+        is_pike_profile,
+        make_get_history_request,
+        make_init_request,
+        normalize_cli_mode,
+        parse_agent_events,
+    )
 except ImportError:  # Direct execution: python3 scripts/bench/bench_tools.py
     from bench_core import run_rpc_multiturn_scenario as _run_rpc_multiturn_core
     from bench_search import generate_fixture_repo
     from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from pike_protocol import (
+        aggregate_trial_reliability,
+        bridge_pi_oauth_provider_for_pike,
+        compute_effective_cost_usd,
+        convert_pi_v3_jsonl_to_pike_v4,
+        extract_pike_history_messages,
+        interactive_headless_mode,
+        is_host_snapshot_event,
+        is_pike_profile,
+        make_get_history_request,
+        make_init_request,
+        normalize_cli_mode,
+        parse_agent_events,
+    )
 
 PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
 PI_BIN = shutil.which("pi") or "pi"
@@ -196,6 +224,7 @@ def summarize_codemode_arm_metrics(arm_result: dict[str, Any]) -> dict[str, Any]
         "total_tokens": int(tok.get("total", 0) or 0),
         "cache_hit_pct": tok.get("cache_hit_pct"),
         "steady_cache_hit_pct": tok.get("steady_cache_hit_pct"),
+        "effective_cost_usd": compute_effective_cost_usd(tok, provider=PROVIDER, model=MODEL),
         "peak_pss_mb": proc.get("self_peak_pss_mb"),
         "peak_rss_mb": proc.get("self_peak_rss_mb"),
     }
@@ -252,6 +281,7 @@ def common_args(
     session_dir: str | None = None,
     offline: bool = False,
 ) -> list[str]:
+    cli_mode = normalize_cli_mode(profile, mode)
     base_model = ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING]
     sess: list[str] = []
     if session_path is not None:
@@ -268,7 +298,7 @@ def common_args(
             "--no-daemon",
             "--no-context-files", "--no-approve",
             "--mode",
-            mode,
+            cli_mode,
             *sess,
             *off,
             "--no-mcp",
@@ -283,7 +313,7 @@ def common_args(
             "--agent-dir", str(TMP_ROOT / "pi-agent"),
             "--no-context-files",
             "--mode",
-            mode,
+            cli_mode,
             *sess,
             *off,
             "--no-extensions",
@@ -545,204 +575,7 @@ def extract_tool_result_text(evt: dict[str, Any]) -> str:
 
 
 def parse_jsonl_events(events: list[tuple[float, dict[str, Any]]]) -> dict[str, Any]:
-    agent_start_s: float | None = None
-    first_token_s: float | None = None
-    first_text_s: float | None = None
-    first_thinking_s: float | None = None
-    turns = 0
-    tool_calls: dict[str, int] = {}
-    tool_errors = 0
-    tool_errors_by_name: dict[str, int] = {}
-    nested_tool_calls: dict[str, int] = {}
-    nested_tool_errors = 0
-    tool_durations_ms: list[float] = []
-    tool_records: list[dict[str, Any]] = []
-    active_tools: dict[str, dict[str, Any]] = {}
-
-    total_input = 0
-    total_output = 0
-    total_cache_read = 0
-    total_cache_write = 0
-    total_reasoning = 0
-    total_tokens = 0
-    total_cost = 0.0
-    per_turn_usage: list[dict[str, Any]] = []
-    stop_reason: str | None = None
-    last_assistant_text = ""
-    thinking_chars = 0
-    text_chars = 0
-
-    for rel_s, evt in events:
-        etype = evt.get("type")
-        if etype == "agent_start" and agent_start_s is None:
-            agent_start_s = rel_s
-        elif etype == "turn_start":
-            turns += 1
-        elif etype == "message_update":
-            ame = evt.get("assistantMessageEvent") or {}
-            atype = ame.get("type")
-            if atype in ("text_delta", "thinking_delta", "toolcall_start", "toolcall_delta"):
-                if first_token_s is None:
-                    first_token_s = rel_s
-            if atype == "text_delta":
-                delta = ame.get("delta", "")
-                if delta and first_text_s is None:
-                    first_text_s = rel_s
-                text_chars += len(delta)
-            elif atype == "thinking_delta":
-                delta = ame.get("delta", "")
-                if delta and first_thinking_s is None:
-                    first_thinking_s = rel_s
-                thinking_chars += len(delta)
-        elif etype == "tool_execution_start":
-            tname = evt.get("toolName") or evt.get("name") or "unknown"
-            tid = evt.get("toolCallId") or f"{tname}-{len(active_tools)}"
-            is_nested = tname != "codemode" and any(v["name"] == "codemode" for v in active_tools.values())
-            if is_nested:
-                nested_tool_calls[tname] = nested_tool_calls.get(tname, 0) + 1
-            else:
-                tool_calls[tname] = tool_calls.get(tname, 0) + 1
-            active_tools[tid] = {
-                "id": tid,
-                "name": tname,
-                "start_s": rel_s,
-                "args": evt.get("args"),
-                "nested": is_nested,
-            }
-        elif etype == "tool_execution_end":
-            tid = evt.get("toolCallId") or ""
-            tname = evt.get("toolName") or evt.get("name") or "unknown"
-            dur_ms = None
-            args_obj = None
-            is_nested = False
-            if tid in active_tools:
-                info = active_tools.pop(tid)
-                tname = info["name"]
-                args_obj = info["args"]
-                is_nested = bool(info.get("nested", False))
-                dur_ms = round((rel_s - info["start_s"]) * 1000.0, 2)
-                if not is_nested:
-                    tool_durations_ms.append(dur_ms)
-            is_err = bool(evt.get("isError"))
-            if is_err:
-                if is_nested:
-                    nested_tool_errors += 1
-                else:
-                    tool_errors += 1
-                    tool_errors_by_name[tname] = tool_errors_by_name.get(tname, 0) + 1
-            res_text = extract_tool_result_text(evt)
-            res_details = (evt.get("result") or {}).get("details") if isinstance(evt.get("result"), dict) else None
-            record: dict[str, Any] = {
-                "toolCallId": tid,
-                "name": tname,
-                "nested": is_nested,
-                "duration_ms": dur_ms,
-                "is_error": is_err,
-                "result_bytes": len(res_text.encode("utf-8")),
-                "result_chars": len(res_text),
-                "result_lines": len(res_text.splitlines()),
-                "result_preview_head": res_text[:600],
-                "result_preview_tail": res_text[-600:] if len(res_text) > 600 else "",
-                "details": res_details,
-                "args_preview": json.dumps(args_obj, ensure_ascii=False)[:400] if args_obj is not None else None,
-            }
-            if tname == "codemode":
-                code_str = (
-                    args_obj.get("code", "")
-                    if isinstance(args_obj, dict) and isinstance(args_obj.get("code"), str)
-                    else args_obj
-                    if isinstance(args_obj, str)
-                    else ""
-                )
-                record["uses_store"] = bool(re.search(r"\bstore\s*\(", code_str))
-                record["uses_load"] = bool(re.search(r"\bload\s*\(", code_str))
-                record["uses_nested_fs_tools"] = bool(
-                    re.search(r"\btools\.(read|find|grep|bash|ls)\b", code_str)
-                )
-            tool_records.append(record)
-        elif etype == "turn_end":
-            msg = evt.get("message") or {}
-            usage = msg.get("usage") or {}
-            if usage:
-                inp = int(usage.get("input", 0) or 0)
-                outp = int(usage.get("output", 0) or 0)
-                cr = int(usage.get("cacheRead", 0) or 0)
-                cw = int(usage.get("cacheWrite", 0) or 0)
-                reas = int(usage.get("reasoning", 0) or 0)
-                tot = int(usage.get("totalTokens", 0) or (inp + outp + cr + cw))
-                cost_obj = usage.get("cost") or {}
-                cost = float(cost_obj.get("total", 0.0) or 0.0)
-                total_input += inp
-                total_output += outp
-                total_cache_read += cr
-                total_cache_write += cw
-                total_reasoning += reas
-                total_tokens += tot
-                total_cost += cost
-                turn_prompt = inp + cr
-                turn_hit = round((cr / turn_prompt) * 100, 1) if turn_prompt > 0 else 0.0
-                per_turn_usage.append(
-                    {
-                        "input": inp,
-                        "output": outp,
-                        "cacheRead": cr,
-                        "cacheWrite": cw,
-                        "reasoning": reas,
-                        "totalTokens": tot,
-                        "cache_hit_pct": turn_hit,
-                        "cost": cost,
-                    }
-                )
-            if msg.get("stopReason"):
-                stop_reason = msg.get("stopReason")
-            content = msg.get("content")
-            if isinstance(content, list):
-                txt = "".join(
-                    b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
-                )
-                if txt.strip():
-                    last_assistant_text = txt
-            elif isinstance(content, str) and content.strip():
-                last_assistant_text = content
-
-    total_prompt_tokens = total_input + total_cache_read
-    cache_hit_pct = round((total_cache_read / total_prompt_tokens) * 100, 1) if total_prompt_tokens > 0 else 0.0
-    steady_turns = per_turn_usage[1:]
-    steady_cr = sum(u["cacheRead"] for u in steady_turns)
-    steady_inp = sum(u["input"] for u in steady_turns)
-    steady_hit_pct = round((steady_cr / (steady_cr + steady_inp)) * 100, 1) if (steady_cr + steady_inp) > 0 else 0.0
-
-    return {
-        "agent_start_ms": round(agent_start_s * 1000, 1) if agent_start_s is not None else None,
-        "ttft_ms": round(first_token_s * 1000, 1) if first_token_s is not None else None,
-        "first_thinking_ms": round(first_thinking_s * 1000, 1) if first_thinking_s is not None else None,
-        "first_text_ms": round(first_text_s * 1000, 1) if first_text_s is not None else None,
-        "turns": turns,
-        "total_tool_calls": sum(tool_calls.values()),
-        "tool_calls_by_name": tool_calls,
-        "tool_errors": tool_errors,
-        "tool_errors_by_name": tool_errors_by_name,
-        "nested_tool_calls_by_name": nested_tool_calls,
-        "nested_tool_errors": nested_tool_errors,
-        "tool_exec_total_ms": round(sum(tool_durations_ms), 2),
-        "tool_records": tool_records,
-        "tokens": {
-            "input": total_input,
-            "output": total_output,
-            "cache_read": total_cache_read,
-            "cache_write": total_cache_write,
-            "reasoning": total_reasoning,
-            "total": total_tokens,
-            "cache_hit_pct": cache_hit_pct,
-            "steady_cache_hit_pct": steady_hit_pct,
-        },
-        "reported_cost_usd": round(total_cost, 6),
-        "per_turn_usage": per_turn_usage,
-        "stop_reason": stop_reason,
-        "thinking_chars": thinking_chars,
-        "text_chars": text_chars,
-        "final_text": last_assistant_text,
-    }
+    return parse_agent_events(events, detailed=True)
 
 
 def run_print_scenario(
@@ -1077,10 +910,17 @@ def build_synthetic_session_jsonl(path: Path, target_mb: int) -> dict[str, Any]:
 
 
 def measure_one_l1_run(profile: str, src_session: Path, expected_messages: int, run_idx: int) -> dict[str, Any]:
+    pike_mode = is_pike_profile(profile)
     work_copy = SESSIONS_DIR / f"run_{profile}_{src_session.stem}_{run_idx}.jsonl"
     shutil.copy2(src_session, work_copy)
     try:
-        cmd = common_args(profile, mode="rpc", no_session=False, session_path=str(work_copy), offline=True)
+        cmd = common_args(
+            profile,
+            mode=interactive_headless_mode(profile),
+            no_session=False,
+            session_path=str(work_copy),
+            offline=True,
+        )
         t0 = time.perf_counter()
         proc = subprocess.Popen(
             cmd,
@@ -1094,7 +934,8 @@ def measure_one_l1_run(profile: str, src_session: Path, expected_messages: int, 
         sampler = ProcSampler(proc.pid, interval_s=0.005, record_timeline=False)
         sampler.start()
 
-        proc.stdin.write((json.dumps({"id": "s1", "type": "get_state"}) + "\n").encode("utf-8"))
+        init_req = make_init_request(profile, "s1", history_projection="metadata_only")
+        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
         proc.stdin.flush()
 
         buf = b""
@@ -1104,30 +945,40 @@ def measure_one_l1_run(profile: str, src_session: Path, expected_messages: int, 
         loaded_messages: int | None = None
         messages_payload_bytes = 0
 
-        def read_response_id(target_id: str, timeout_s: float = 60.0) -> tuple[float | None, dict[str, Any] | None, int]:
+        def read_matching(predicate, timeout_s: float = 60.0) -> tuple[float | None, dict[str, Any] | None, int]:
             nonlocal buf
             deadline = time.perf_counter() + timeout_s
             while time.perf_counter() < deadline:
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    try:
+                        obj = json.loads(line.decode("utf-8", errors="replace"))
+                        if predicate(obj):
+                            return (time.perf_counter() - t0) * 1000.0, obj, len(line)
+                    except json.JSONDecodeError:
+                        pass
                 r, _, _ = select.select([proc.stdout], [], [], 0.2)
                 if r:
                     chunk = os.read(proc.stdout.fileno(), 262144)
                     if not chunk:
                         return None, None, 0
                     buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        try:
-                            obj = json.loads(line.decode("utf-8", errors="replace"))
-                            if obj.get("type") == "response" and obj.get("id") == target_id:
-                                return (time.perf_counter() - t0) * 1000.0, obj, len(line)
-                        except json.JSONDecodeError:
-                            pass
                 elif proc.poll() is not None:
                     return None, None, 0
             return None, None, 0
 
+        def read_response_id(target_id: str, timeout_s: float = 60.0) -> tuple[float | None, dict[str, Any] | None, int]:
+            return read_matching(
+                lambda o: o.get("type") == "response" and o.get("id") == target_id,
+                timeout_s=timeout_s,
+            )
+
         state_ms, state_obj, _ = read_response_id("s1", timeout_s=60.0)
-        if state_obj and isinstance(state_obj.get("data"), dict):
+        if pike_mode and state_obj and state_obj.get("success") is True:
+            state_ms, snap_obj, _ = read_matching(is_host_snapshot_event, timeout_s=60.0)
+            if snap_obj and isinstance(snap_obj.get("snapshot"), dict):
+                state_msg_count = snap_obj["snapshot"].get("record_count")
+        elif state_obj and isinstance(state_obj.get("data"), dict):
             state_msg_count = state_obj["data"].get("messageCount")
 
         time.sleep(0.05)
@@ -1136,15 +987,21 @@ def measure_one_l1_run(profile: str, src_session: Path, expected_messages: int, 
         cpu_after_state = read_proc_stat(proc.pid)
 
         t_msg0 = time.perf_counter()
-        proc.stdin.write((json.dumps({"id": "m1", "type": "get_messages"}) + "\n").encode("utf-8"))
+        hist_req = make_get_history_request(profile, "m1")
+        proc.stdin.write((json.dumps(hist_req) + "\n").encode("utf-8"))
         proc.stdin.flush()
         total_after_msg_ms, msg_obj, messages_payload_bytes = read_response_id("m1", timeout_s=60.0)
         if total_after_msg_ms is not None:
             messages_ms = (time.perf_counter() - t_msg0) * 1000.0
         if msg_obj and isinstance(msg_obj.get("data"), dict):
-            msgs = msg_obj["data"].get("messages")
-            if isinstance(msgs, list):
-                loaded_messages = len(msgs)
+            if pike_mode:
+                snap = msg_obj["data"].get("snapshot")
+                if isinstance(snap, dict):
+                    loaded_messages, _ = extract_pike_history_messages(snap)
+            else:
+                msgs = msg_obj["data"].get("messages")
+                if isinstance(msgs, list):
+                    loaded_messages = len(msgs)
 
         cpu_final = read_proc_stat(proc.pid)
         st_final = read_proc_status(proc.pid)
@@ -1191,7 +1048,9 @@ def run_l1(repeats: int = 3) -> dict[str, Any]:
     try:
         for size_mb in (10, 20):
             src = SESSIONS_DIR / f"synthetic_{size_mb}mb.jsonl"
+            src_pike = SESSIONS_DIR / f"synthetic_{size_mb}mb_pike_v4.jsonl"
             meta = build_synthetic_session_jsonl(src, size_mb)
+            convert_pi_v3_jsonl_to_pike_v4(src, src_pike)
             print(
                 f"[L1] Generated {size_mb}MB fixture: {meta['actual_mb']} MB, "
                 f"{meta['jsonl_lines']} lines, {meta['expected_messages']} messages",
@@ -1199,9 +1058,10 @@ def run_l1(repeats: int = 3) -> dict[str, Any]:
             )
             size_entry: dict[str, Any] = {"fixture": meta, "profiles": {}}
             for profile in ("pike", "pi_clean"):
+                prof_src = src_pike if profile == "pike" else src
                 runs = []
                 for r in range(1, repeats + 1):
-                    res = measure_one_l1_run(profile, src, meta["expected_messages"], r)
+                    res = measure_one_l1_run(profile, prof_src, meta["expected_messages"], r)
                     runs.append(res)
                     print(
                         f"  [L1 {size_mb}MB {profile} #{r}] ready={res['cold_load_ready_ms']}ms "
@@ -1630,7 +1490,14 @@ def score_c2_answer(answer_text: str, gt: dict[str, Any]) -> dict[str, Any]:
     return checks
 
 
-def run_c2() -> dict[str, Any]:
+def _filter_arms(arms: list[CodemodeArm], arm_filter: str | None) -> list[CodemodeArm]:
+    if not arm_filter:
+        return arms
+    tokens = [t.strip().lower() for t in arm_filter.split(",") if t.strip()]
+    return [a for a in arms if any(tok in a.arm_id.lower() for tok in tokens)]
+
+
+def run_c2(*, trials: int = 1, arm_filter: str | None = None) -> dict[str, Any]:
     fixture_root = FIXTURES_DIR / "c2_repo"
     if fixture_root.exists():
         shutil.rmtree(fixture_root)
@@ -1660,36 +1527,45 @@ def run_c2() -> dict[str, Any]:
         "不要拆成多轮顶层工具调用。"
     )
 
-    arms = build_codemode_arms("C2", base_prompt, guided_suffix)
+    arms = _filter_arms(build_codemode_arms("C2", base_prompt, guided_suffix), arm_filter)
 
     arm_results: dict[str, Any] = {}
     for arm in arms:
-        print(f"[C2] Running {arm.arm_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
-        res = run_print_scenario(
-            scenario_id=arm.arm_id,
-            profile=arm.profile,
-            prompt=arm.prompt,
-            cwd=str(fixture_root),
-            timeout_s=300,
-            extra_args=arm.extra_args,
-            pi_settings=arm.pi_settings,
-        )
-        ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
-        res["accuracy"] = score_c2_answer(ans_text, gt)
-        res["codemode_mode"] = arm.codemode_mode
-        res["guided"] = arm.guided
-        res["metrics"] = summarize_codemode_arm_metrics(res)
-        arm_results[arm.arm_id] = res
-        ag = res["agent"]
-        tok = ag["tokens"]
-        print(
-            f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
-            f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
-            f"tok_total={tok['total']} in={tok['input']} hit={tok['cache_hit_pct']}% "
-            f"rss={res['proc']['self_peak_rss_mb']}MB pss={res['proc']['self_peak_pss_mb']}MB "
-            f"acc={res['accuracy']['score']}",
-            flush=True,
-        )
+        trial_runs: list[dict[str, Any]] = []
+        for t in range(1, trials + 1):
+            scen_id = arm.arm_id if trials == 1 else f"{arm.arm_id}_t{t}"
+            print(f"[C2] Running {scen_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
+            res = run_print_scenario(
+                scenario_id=scen_id,
+                profile=arm.profile,
+                prompt=arm.prompt,
+                cwd=str(fixture_root),
+                timeout_s=300,
+                extra_args=arm.extra_args,
+                pi_settings=arm.pi_settings,
+            )
+            ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
+            res["accuracy"] = score_c2_answer(ans_text, gt)
+            res["codemode_mode"] = arm.codemode_mode
+            res["guided"] = arm.guided
+            res["metrics"] = summarize_codemode_arm_metrics(res)
+            trial_runs.append(res)
+            ag = res["agent"]
+            tok = ag["tokens"]
+            print(
+                f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
+                f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
+                f"tok_total={tok['total']} in={tok['input']} hit={tok['cache_hit_pct']}% "
+                f"cost=${res['metrics'].get('effective_cost_usd')} "
+                f"rss={res['proc']['self_peak_rss_mb']}MB pss={res['proc']['self_peak_pss_mb']}MB "
+                f"acc={res['accuracy']['score']}",
+                flush=True,
+            )
+        final_res = dict(trial_runs[0])
+        if trials > 1:
+            final_res["trials"] = trial_runs
+        final_res["reliability"] = aggregate_trial_reliability(trial_runs, provider=PROVIDER, model=MODEL)
+        arm_results[arm.arm_id] = final_res
 
     return {"ground_truth": gt, "arms": arm_results}
 
@@ -1748,7 +1624,7 @@ def score_c3_answer(answer_text: str, repo_root: Path) -> dict[str, Any]:
     return checks
 
 
-def run_c3() -> dict[str, Any]:
+def run_c3(*, trials: int = 1, arm_filter: str | None = None) -> dict[str, Any]:
     base_prompt = (
         "请在当前仓库完成一次跨文件搜索、批量修改并验证的任务：\n"
         "1. 定位 `packages/pkg_00` 到 `packages/pkg_03` 这 4 个包下的 `README.md` 文件（其他包的 `README.md` 不要修改）。\n"
@@ -1763,40 +1639,49 @@ def run_c3() -> dict[str, Any]:
         "在沙箱内串联调用 `tools.grep`/`tools.find`、`tools.read`、`tools.edit` 与 `tools.bash` 一次性完成定位、批量编辑与校验。"
     )
 
-    arms = build_codemode_arms("C3", base_prompt, guided_suffix)
+    arms = _filter_arms(build_codemode_arms("C3", base_prompt, guided_suffix), arm_filter)
 
     arm_results: dict[str, Any] = {}
     for arm in arms:
-        arm_repo = FIXTURES_DIR / f"c3_{arm.arm_id}"
-        if arm_repo.exists():
-            shutil.rmtree(arm_repo)
-        generate_fixture_repo(arm_repo)
-        print(f"[C3] Running {arm.arm_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
-        res = run_print_scenario(
-            scenario_id=arm.arm_id,
-            profile=arm.profile,
-            prompt=arm.prompt,
-            cwd=str(arm_repo),
-            timeout_s=300,
-            extra_args=arm.extra_args,
-            pi_settings=arm.pi_settings,
-        )
-        ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
-        res["accuracy"] = score_c3_answer(ans_text, arm_repo)
-        res["codemode_mode"] = arm.codemode_mode
-        res["guided"] = arm.guided
-        res["metrics"] = summarize_codemode_arm_metrics(res)
-        arm_results[arm.arm_id] = res
-        ag = res["agent"]
-        tok = ag["tokens"]
-        print(
-            f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
-            f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
-            f"tok_total={tok['total']} in={tok['input']} hit={tok['cache_hit_pct']}% "
-            f"rss={res['proc']['self_peak_rss_mb']}MB pss={res['proc']['self_peak_pss_mb']}MB "
-            f"acc={res['accuracy']['score']}",
-            flush=True,
-        )
+        trial_runs: list[dict[str, Any]] = []
+        for t in range(1, trials + 1):
+            scen_id = arm.arm_id if trials == 1 else f"{arm.arm_id}_t{t}"
+            arm_repo = FIXTURES_DIR / f"c3_{scen_id}"
+            if arm_repo.exists():
+                shutil.rmtree(arm_repo)
+            generate_fixture_repo(arm_repo)
+            print(f"[C3] Running {scen_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
+            res = run_print_scenario(
+                scenario_id=scen_id,
+                profile=arm.profile,
+                prompt=arm.prompt,
+                cwd=str(arm_repo),
+                timeout_s=300,
+                extra_args=arm.extra_args,
+                pi_settings=arm.pi_settings,
+            )
+            ans_text = Path(res["answer_path"]).read_text(encoding="utf-8")
+            res["accuracy"] = score_c3_answer(ans_text, arm_repo)
+            res["codemode_mode"] = arm.codemode_mode
+            res["guided"] = arm.guided
+            res["metrics"] = summarize_codemode_arm_metrics(res)
+            trial_runs.append(res)
+            ag = res["agent"]
+            tok = ag["tokens"]
+            print(
+                f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
+                f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
+                f"tok_total={tok['total']} in={tok['input']} hit={tok['cache_hit_pct']}% "
+                f"cost=${res['metrics'].get('effective_cost_usd')} "
+                f"rss={res['proc']['self_peak_rss_mb']}MB pss={res['proc']['self_peak_pss_mb']}MB "
+                f"acc={res['accuracy']['score']}",
+                flush=True,
+            )
+        final_res = dict(trial_runs[0])
+        if trials > 1:
+            final_res["trials"] = trial_runs
+        final_res["reliability"] = aggregate_trial_reliability(trial_runs, provider=PROVIDER, model=MODEL)
+        arm_results[arm.arm_id] = final_res
 
     return {"target_packages": C3_TARGET_PACKAGES, "arms": arm_results}
 
@@ -2042,7 +1927,12 @@ def run_rpc_multi_turn_scenario(
     if profile == "pi_clean" and TMP_ROOT is not None:
         apply_pi_agent_settings(TMP_ROOT / "pi-agent", pi_settings)
     cmd = [
-        *common_args(profile, mode="rpc", no_session=False, session_dir=str(session_dir)),
+        *common_args(
+            profile,
+            mode=interactive_headless_mode(profile),
+            no_session=False,
+            session_dir=str(session_dir),
+        ),
         *(extra_args or []),
     ]
     res = _run_rpc_multiturn_core(
@@ -2088,7 +1978,7 @@ def run_rpc_multi_turn_scenario(
     }
 
 
-def run_c4() -> dict[str, Any]:
+def run_c4(*, trials: int = 1, arm_filter: str | None = None) -> dict[str, Any]:
     fixture_root = FIXTURES_DIR / "c4_repo"
     if fixture_root.exists():
         shutil.rmtree(fixture_root)
@@ -2126,43 +2016,52 @@ def run_c4() -> dict[str, Any]:
         "最终回答请仅输出一个标准 ```json ... ``` 代码块，包含上述 6 个键名。"
     )
 
-    arms = build_c4_arms()
+    arms = _filter_arms(build_c4_arms(), arm_filter)
     arm_results: dict[str, Any] = {}
     for arm in arms:
-        session_dir = SESSIONS_DIR / arm.arm_id
-        print(f"[C4] Running {arm.arm_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
-        res = run_rpc_multi_turn_scenario(
-            scenario_id=arm.arm_id,
-            profile=arm.profile,
-            prompts=[turn1_prompt, turn2_prompt],
-            cwd=str(fixture_root),
-            session_dir=session_dir,
-            timeout_per_turn_s=240,
-            extra_args=arm.extra_args,
-            pi_settings=arm.pi_settings,
-        )
-        t1 = res["turns"][0] if len(res["turns"]) >= 1 else {"agent": {}, "answer_path": ""}
-        t2 = res["turns"][1] if len(res["turns"]) >= 2 else {"agent": {}, "answer_path": ""}
-        t1_text = Path(t1["answer_path"]).read_text(encoding="utf-8") if t1.get("answer_path") else ""
-        t2_text = Path(t2["answer_path"]).read_text(encoding="utf-8") if t2.get("answer_path") else ""
-        persisted_path = Path(res["session_path"]) if res.get("session_path") else None
-        res["accuracy"] = score_c4_run(t1["agent"], t1_text, t2["agent"], t2_text, gt, persisted_path)
-        res["codemode_mode"] = arm.codemode_mode
-        res["guided"] = arm.guided
-        res["metrics"] = summarize_codemode_arm_metrics(res)
-        arm_results[arm.arm_id] = res
-        ag = res["agent"]
-        tok = ag["tokens"]
-        print(
-            f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
-            f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
-            f"t1_chars={res['accuracy']['turn1_answer_chars']} "
-            f"persisted={res['accuracy']['session_persisted_store']} "
-            f"no_rescan={res['accuracy']['turn2_loaded_without_rescan']} "
-            f"tok_total={tok['total']} hit={tok['cache_hit_pct']}% "
-            f"pss={res['proc']['self_peak_pss_mb']}MB acc={res['accuracy']['score']}",
-            flush=True,
-        )
+        trial_runs: list[dict[str, Any]] = []
+        for t in range(1, trials + 1):
+            scen_id = arm.arm_id if trials == 1 else f"{arm.arm_id}_t{t}"
+            session_dir = SESSIONS_DIR / scen_id
+            print(f"[C4] Running {scen_id} ({arm.profile}, mode={arm.codemode_mode})...", flush=True)
+            res = run_rpc_multi_turn_scenario(
+                scenario_id=scen_id,
+                profile=arm.profile,
+                prompts=[turn1_prompt, turn2_prompt],
+                cwd=str(fixture_root),
+                session_dir=session_dir,
+                timeout_per_turn_s=240,
+                extra_args=arm.extra_args,
+                pi_settings=arm.pi_settings,
+            )
+            t1 = res["turns"][0] if len(res["turns"]) >= 1 else {"agent": {}, "answer_path": ""}
+            t2 = res["turns"][1] if len(res["turns"]) >= 2 else {"agent": {}, "answer_path": ""}
+            t1_text = Path(t1["answer_path"]).read_text(encoding="utf-8") if t1.get("answer_path") else ""
+            t2_text = Path(t2["answer_path"]).read_text(encoding="utf-8") if t2.get("answer_path") else ""
+            persisted_path = Path(res["session_path"]) if res.get("session_path") else None
+            res["accuracy"] = score_c4_run(t1["agent"], t1_text, t2["agent"], t2_text, gt, persisted_path)
+            res["codemode_mode"] = arm.codemode_mode
+            res["guided"] = arm.guided
+            res["metrics"] = summarize_codemode_arm_metrics(res)
+            trial_runs.append(res)
+            ag = res["agent"]
+            tok = ag["tokens"]
+            print(
+                f"  -> rc={res['rc']} wall={res['wall_s']}s turns={ag['turns']} "
+                f"tools={ag['tool_calls_by_name']} errs={ag['tool_errors']} "
+                f"t1_chars={res['accuracy']['turn1_answer_chars']} "
+                f"persisted={res['accuracy']['session_persisted_store']} "
+                f"no_rescan={res['accuracy']['turn2_loaded_without_rescan']} "
+                f"tok_total={tok['total']} hit={tok['cache_hit_pct']}% "
+                f"cost=${res['metrics'].get('effective_cost_usd')} "
+                f"pss={res['proc']['self_peak_pss_mb']}MB acc={res['accuracy']['score']}",
+                flush=True,
+            )
+        final_res = dict(trial_runs[0])
+        if trials > 1:
+            final_res["trials"] = trial_runs
+        final_res["reliability"] = aggregate_trial_reliability(trial_runs, provider=PROVIDER, model=MODEL)
+        arm_results[arm.arm_id] = final_res
 
     return {"ground_truth": gt, "arms": arm_results}
 
@@ -2207,6 +2106,17 @@ def parse_args(argv=None):
         "--protocol",
         default=PROTOCOL_OVERRIDE,
         help="Override wire protocol in isolated benchmark configs (e.g. openai_responses; or PIKE_BENCH_PROTOCOL)",
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=1,
+        help="Independent trials per live arm to compute pass@k and pass^k (default: 1)",
+    )
+    parser.add_argument(
+        "--arm-filter",
+        default=None,
+        help="Optional comma-separated substring filter for arm IDs (e.g. 'default,only')",
     )
     return parser.parse_args(argv)
 
@@ -2261,18 +2171,109 @@ def seed_isolated_provider_configs(
     for src, dst in (
         (orig_home / ".config" / "pike" / "config.json", pike_agent / "config.json"),
         (orig_home / ".config" / "pike" / "config.json", xdg_pike / "config.json"),
+        (orig_home / ".local" / "share" / "pike" / "provider-credentials.json", pike_agent / "provider-credentials.json"),
         (orig_home / ".pi" / "agent" / "models.json", pike_agent / "models.json"),
         (orig_home / ".pi" / "agent" / "models.json", pi_agent / "models.json"),
         (orig_home / ".pi" / "agent" / "auth.json", pi_agent / "auth.json"),
     ):
         if src.is_file():
             shutil.copy2(src, dst)
+            if dst.name == "provider-credentials.json":
+                os.chmod(dst, 0o600)
+
+    prov_name = provider or PROVIDER
+    model_name = model or MODEL
+    bridge_pi_oauth_provider_for_pike(orig_home, tmp_root, prov_name, model_name)
+
+    pike_proto_override = (
+        _PI_TO_PIKE_PROTOCOL.get(protocol_override, protocol_override)
+        if protocol_override
+        else None
+    )
+    pi_proto_override = (
+        _PIKE_TO_PI_PROTOCOL.get(protocol_override, protocol_override)
+        if protocol_override
+        else None
+    )
+
+    # Bridge custom gateway providers (e.g., local magpie) from Pike's config.json
+    # into isolated pi-agent/models.json when missing so both harnesses test the
+    # exact same live endpoint and protocol.
+    pike_cfg_path = pike_agent / "config.json"
+    pi_models_path = pi_agent / "models.json"
+    if pike_cfg_path.is_file():
+        pike_cfg = json.loads(pike_cfg_path.read_text(encoding="utf-8"))
+        pike_prov = (pike_cfg.get("providers") or {}).get(prov_name)
+        if isinstance(pike_prov, dict):
+            eff_pike_proto = pike_proto_override or pike_prov.get("protocol") or "openai_chat_completions"
+            eff_pi_proto = pi_proto_override or _PIKE_TO_PI_PROTOCOL.get(eff_pike_proto, "openai-completions")
+            raw_url = str(pike_prov.get("base_url") or "")
+            if eff_pike_proto == "anthropic_messages" and raw_url.rstrip("/").endswith("/v1"):
+                raw_url = raw_url.rstrip("/")[:-3]
+                pike_prov["base_url"] = raw_url
+                pike_prov["protocol"] = eff_pike_proto
+                for cfg_p in (pike_agent / "config.json", xdg_pike / "config.json"):
+                    if cfg_p.is_file():
+                        c_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
+                        c_prov = (c_obj.get("providers") or {}).get(prov_name)
+                        if isinstance(c_prov, dict):
+                            c_prov["base_url"] = raw_url
+                            c_prov["protocol"] = eff_pike_proto
+                            existing_models = c_prov.get("models")
+                            if not isinstance(existing_models, list) or not any(
+                                isinstance(m, dict) and m.get("id") == model_name
+                                for m in existing_models
+                            ):
+                                c_prov["models"] = [
+                                    {
+                                        "id": model_name,
+                                        "context_window": 262144,
+                                        "max_output": 32768,
+                                    }
+                                ]
+                            cfg_p.write_text(json.dumps(c_obj, indent=2) + "\n", encoding="utf-8")
+
+            pi_models_cfg = (
+                json.loads(pi_models_path.read_text(encoding="utf-8"))
+                if pi_models_path.is_file()
+                else {"providers": {}}
+            )
+            pi_provs = pi_models_cfg.setdefault("providers", {})
+            if prov_name not in pi_provs and raw_url:
+                extra_hdrs = pike_prov.get("extra_headers") or {}
+                auth_val = ""
+                for hk, hv in extra_hdrs.items():
+                    if str(hk).lower() == "authorization" and isinstance(hv, str):
+                        auth_val = hv.split(" ", 1)[1] if hv.lower().startswith("bearer ") else hv
+                        break
+                api_key_spec = pike_prov.get("api_key_env") or auth_val or "BENCH_API_KEY"
+                pi_provs[prov_name] = {
+                    "baseUrl": raw_url,
+                    "api": eff_pi_proto,
+                    "apiKey": api_key_spec,
+                    "models": [
+                        {
+                            "id": model_name,
+                            "name": model_name,
+                            "reasoning": True,
+                            "input": ["text", "image"],
+                            "contextWindow": 262144,
+                            "maxTokens": 32768,
+                            "cost": {
+                                "input": 3.0,
+                                "output": 15.0,
+                                "cacheRead": 0.3,
+                                "cacheWrite": 3.0,
+                            },
+                        }
+                    ],
+                }
+                pi_models_path.write_text(json.dumps(pi_models_cfg, indent=2) + "\n", encoding="utf-8")
+                os.chmod(pi_models_path, 0o600)
 
     if protocol_override:
-        prov_name = provider or PROVIDER
-        model_name = model or MODEL
-        pike_proto = _PI_TO_PIKE_PROTOCOL.get(protocol_override, protocol_override)
-        pi_proto = _PIKE_TO_PI_PROTOCOL.get(protocol_override, protocol_override)
+        pike_proto = pike_proto_override
+        pi_proto = pi_proto_override
 
         for cfg_path in (pike_agent / "config.json", xdg_pike / "config.json"):
             if cfg_path.is_file():
@@ -2316,6 +2317,61 @@ def main(argv=None) -> None:
             model=MODEL,
             protocol_override=PROTOCOL_OVERRIDE,
         )
+    else:
+        os.environ["BENCH_API_KEY"] = "bench-key"
+        (TMP_ROOT / "pike-agent" / "config.json").write_text(
+            json.dumps(
+                {
+                    "default_model": f"{PROVIDER}/{MODEL}",
+                    "providers": {
+                        PROVIDER: {
+                            "protocol": "openai_chat_completions",
+                            "base_url": "http://127.0.0.1:1/v1",
+                            "api_key_env": "BENCH_API_KEY",
+                            "models": [
+                                {
+                                    "id": MODEL,
+                                    "name": MODEL,
+                                    "context_window": 128000,
+                                    "max_output_tokens": 16384,
+                                    "input_modalities": ["text"],
+                                    "reasoning_levels": ["low", "medium", "high"],
+                                }
+                            ],
+                        }
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (TMP_ROOT / "pi-agent" / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        PROVIDER: {
+                            "baseUrl": "http://127.0.0.1:1/v1",
+                            "api": "openai-completions",
+                            "apiKey": "bench-key",
+                            "models": [
+                                {
+                                    "id": MODEL,
+                                    "name": MODEL,
+                                    "reasoning": True,
+                                    "input": ["text"],
+                                    "contextWindow": 128000,
+                                    "maxTokens": 16384,
+                                }
+                            ],
+                        }
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
     isolate_home(TMP_ROOT)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -2335,13 +2391,13 @@ def main(argv=None) -> None:
             summary["C1"] = run_c1()
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         if args.only in ("all", "c2", "codemode"):
-            summary["C2"] = run_c2()
+            summary["C2"] = run_c2(trials=max(1, args.trials), arm_filter=args.arm_filter)
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         if args.only in ("all", "c3", "codemode"):
-            summary["C3"] = run_c3()
+            summary["C3"] = run_c3(trials=max(1, args.trials), arm_filter=args.arm_filter)
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         if args.only in ("all", "c4", "codemode"):
-            summary["C4"] = run_c4()
+            summary["C4"] = run_c4(trials=max(1, args.trials), arm_filter=args.arm_filter)
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         codemode_scenarios = {k: summary[k] for k in ("C1", "C2", "C3") if k in summary}
         if codemode_scenarios:

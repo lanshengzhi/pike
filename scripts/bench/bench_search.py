@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Offline Native `grep` and `find` Tool Latency Benchmark Harness (v12).
+"""Offline Native `grep` and `find` Tool Latency Benchmark Harness.
 
 Generates a deterministic, self-contained multi-package repository fixture
 under a fresh `/tmp/pike-bench-search-*` directory (zero dependency on git
 state or user home files) and drives Pike's native `grep` and `find` tools via
-`--mode rpc` against a local loopback Anthropic SSE server.
+`--mode host` against a local loopback Anthropic SSE server.
 
-Measures exact native tool execution latency (`tool_execution_start` to
-`tool_execution_end`) and full RPC turn latency for 7 representative search
-workloads, verifying correctness and `.gitignore` pruning on every run.
+Measures exact native tool execution latency (`tool_started` to
+`tool_completed`) and full Host Protocol turn latency for 7 representative
+search workloads, verifying correctness and `.gitignore` pruning on every run.
 """
 
 from __future__ import annotations
@@ -33,6 +33,14 @@ try:
         write_provider_config,
     )
     from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from .pike_protocol import (
+        host_patch,
+        is_host_snapshot_event,
+        is_run_settled_event,
+        make_init_request,
+        make_new_session_request,
+        make_prompt_request,
+    )
 except ImportError:  # Direct execution: python3 scripts/bench/bench_search.py
     from bench_daemon import (
         LoopbackAnthropicServer,
@@ -42,6 +50,14 @@ except ImportError:  # Direct execution: python3 scripts/bench/bench_search.py
         write_provider_config,
     )
     from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from pike_protocol import (
+        host_patch,
+        is_host_snapshot_event,
+        is_run_settled_event,
+        make_init_request,
+        make_new_session_request,
+        make_prompt_request,
+    )
 
 PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
 PI_BIN = shutil.which("pi") or "pi"
@@ -286,8 +302,8 @@ def _request_has_tool_result(req_obj: dict[str, Any]) -> bool:
     return False
 
 
-class RpcSearchSession:
-    """Persistent `--mode rpc` Pike session driving native `grep`/`find` tool turns."""
+class HostSearchSession:
+    """Persistent `--mode host` Pike session driving native `grep`/`find` tool turns."""
 
     def __init__(self, agent_dir: Path, fixture_repo: Path, env: dict[str, str]):
         cmd = [
@@ -302,7 +318,7 @@ class RpcSearchSession:
             "--no-prompt-templates",
             "--no-themes",
             "--tools", "grep,find",
-            "--mode", "rpc",
+            "--mode", "host",
         ]
         self.proc = subprocess.Popen(
             cmd,
@@ -316,13 +332,14 @@ class RpcSearchSession:
         self._fd = self.proc.stdout.fileno()
         self._buf = bytearray()
         self._seq = 0
-        # Wait for RPC readiness
-        self._send({"id": "init", "type": "get_state"})
-        ok, _ = self._read_until(
+        # Wait for Host Protocol handshake + initial snapshot
+        self._send(make_init_request("pike", "init", history_projection="metadata_only"))
+        ok_resp, _ = self._read_until(
             lambda o: o.get("type") == "response" and o.get("id") == "init" and o.get("success") is True
         )
-        if not ok:
-            raise RuntimeError("pike rpc failed to become ready")
+        ok_snap, _ = (self._read_until(is_host_snapshot_event) if ok_resp else (False, 0.0))
+        if not ok_snap:
+            raise RuntimeError("pike host failed to become ready")
 
     def _send(self, obj: dict[str, Any]) -> None:
         assert self.proc.stdin is not None
@@ -357,7 +374,7 @@ class RpcSearchSession:
     def reset_session(self) -> None:
         self._seq += 1
         req_id = f"ns-{self._seq}"
-        self._send({"id": req_id, "type": "new_session"})
+        self._send(make_new_session_request("pike", req_id))
         ok, _ = self._read_until(
             lambda o: o.get("type") == "response" and o.get("id") == req_id and o.get("success") is True
         )
@@ -376,19 +393,26 @@ class RpcSearchSession:
 
         def on_event(ev: dict[str, Any]) -> bool:
             nonlocal t_tool_start, t_tool_end, tool_name_seen, tool_is_error, tool_text
-            etype = ev.get("type")
-            if etype == "tool_execution_start":
-                t_tool_start = time.perf_counter()
-                tool_name_seen = ev.get("toolName")
-            elif etype == "tool_execution_end":
-                t_tool_end = time.perf_counter()
-                tool_is_error = bool(ev.get("isError", True))
-                tool_text = _extract_tool_result_text(ev)
-            elif etype == "agent_settled":
+            patch = host_patch(ev)
+            if patch is not None:
+                pkind = patch.get("kind")
+                if pkind == "tool_started":
+                    t_tool_start = time.perf_counter()
+                    tool = patch.get("tool") or {}
+                    tool_name_seen = tool.get("tool_name")
+                elif pkind == "tool_completed":
+                    t_tool_end = time.perf_counter()
+                    rec = patch.get("record") or {}
+                    tool_is_error = not bool(rec.get("success", False))
+                    tool_text = str(rec.get("content", "") or "")
+                elif pkind == "run_finished":
+                    return True
+                return False
+            if is_run_settled_event(ev):
                 return True
             return False
 
-        self._send({"id": req_id, "type": "prompt", "message": f"run {case_name}"})
+        self._send(make_prompt_request("pike", req_id, f"run {case_name}"))
         settled, t_settled = self._read_until(on_event)
 
         tool_exec_ms = (
@@ -475,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
     session: RpcSearchSession | None = None
 
     try:
-        session = RpcSearchSession(agent_dir, fixture_repo, env)
+        session = HostSearchSession(agent_dir, fixture_repo, env)
         for case_name, spec in SEARCH_CASES.items():
             active_case["name"] = case_name
             active_case["spec"] = spec

@@ -3,13 +3,13 @@
 
 Generates a deterministic, self-contained multi-package repository fixture
 under a fresh `/tmp/pike-bench-codemode-*` directory (zero dependency on git
-state or user home files) and drives Pike's `codemode` tool via `--mode rpc`
+state or user home files) and drives Pike's `codemode` tool via `--mode host`
 with `--tools +codemode` against a local loopback Anthropic SSE server.
 
-Measures exact tool execution latency (`tool_execution_start` to
-`tool_execution_end`) and full RPC turn latency for multi-tool aggregation
-workloads (`find`, `grep`, `read`, `edit`, `bash`), plus a head-to-head
-comparison of 1-turn `codemode` aggregation vs 10-turn direct serial tool calls.
+Measures exact tool execution latency (`tool_started` to `tool_completed`) and
+full Host Protocol turn latency for multi-tool aggregation workloads (`find`,
+`grep`, `read`, `edit`, `bash`), plus a head-to-head comparison of 1-turn
+`codemode` aggregation vs 10-turn direct serial tool calls.
 """
 
 from __future__ import annotations
@@ -39,6 +39,14 @@ try:
         generate_fixture_repo,
     )
     from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from .pike_protocol import (
+        host_patch,
+        is_host_snapshot_event,
+        is_run_settled_event,
+        make_init_request,
+        make_new_session_request,
+        make_prompt_request,
+    )
 except ImportError:  # Direct execution: python3 scripts/bench/bench_codemode.py
     from bench_daemon import (
         LoopbackAnthropicServer,
@@ -53,6 +61,14 @@ except ImportError:  # Direct execution: python3 scripts/bench/bench_codemode.py
         generate_fixture_repo,
     )
     from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from pike_protocol import (
+        host_patch,
+        is_host_snapshot_event,
+        is_run_settled_event,
+        make_init_request,
+        make_new_session_request,
+        make_prompt_request,
+    )
 
 PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
 PI_BIN = shutil.which("pi") or "pi"
@@ -338,8 +354,8 @@ def _count_tool_results(req_obj: dict[str, Any]) -> int:
     return total
 
 
-class RpcCodemodeSession:
-    """Persistent `--mode rpc` Pike session with `+codemode` enabled."""
+class HostCodemodeSession:
+    """Persistent `--mode host` Pike session with `+codemode` enabled."""
 
     def __init__(self, agent_dir: Path, fixture_repo: Path, env: dict[str, str]):
         cmd = [
@@ -354,7 +370,7 @@ class RpcCodemodeSession:
             "--no-prompt-templates",
             "--no-themes",
             "--tools", "+codemode",
-            "--mode", "rpc",
+            "--mode", "host",
         ]
         self.proc = subprocess.Popen(
             cmd,
@@ -368,12 +384,13 @@ class RpcCodemodeSession:
         self._fd = self.proc.stdout.fileno()
         self._buf = bytearray()
         self._seq = 0
-        self._send({"id": "init", "type": "get_state"})
-        ok, _ = self._read_until(
+        self._send(make_init_request("pike", "init", history_projection="metadata_only"))
+        ok_resp, _ = self._read_until(
             lambda o: o.get("type") == "response" and o.get("id") == "init" and o.get("success") is True
         )
-        if not ok:
-            raise RuntimeError("pike rpc (+codemode) failed to become ready")
+        ok_snap, _ = (self._read_until(is_host_snapshot_event) if ok_resp else (False, 0.0))
+        if not ok_snap:
+            raise RuntimeError("pike host (+codemode) failed to become ready")
 
     def _send(self, obj: dict[str, Any]) -> None:
         assert self.proc.stdin is not None
@@ -408,7 +425,7 @@ class RpcCodemodeSession:
     def reset_session(self) -> None:
         self._seq += 1
         req_id = f"ns-{self._seq}"
-        self._send({"id": req_id, "type": "new_session"})
+        self._send(make_new_session_request("pike", req_id))
         ok, _ = self._read_until(
             lambda o: o.get("type") == "response" and o.get("id") == req_id and o.get("success") is True
         )
@@ -431,26 +448,35 @@ class RpcCodemodeSession:
         def on_event(ev: dict[str, Any]) -> bool:
             nonlocal active_start, total_tool_exec_s, tool_calls, tool_errors
             nonlocal last_tool_name, last_tool_text, last_tool_is_error, llm_turns
-            etype = ev.get("type")
-            if etype == "turn_start":
-                llm_turns += 1
-            elif etype == "tool_execution_start":
-                active_start = time.perf_counter()
-                last_tool_name = ev.get("toolName")
-                tool_calls += 1
-            elif etype == "tool_execution_end":
-                if active_start is not None:
-                    total_tool_exec_s += time.perf_counter() - active_start
-                    active_start = None
-                last_tool_is_error = bool(ev.get("isError", True))
-                if last_tool_is_error:
-                    tool_errors += 1
-                last_tool_text = _extract_tool_result_text(ev)
-            elif etype == "agent_settled":
+            patch = host_patch(ev)
+            if patch is not None:
+                pkind = patch.get("kind")
+                if pkind == "record_appended":
+                    rec = patch.get("record") or {}
+                    if rec.get("type") == "assistant":
+                        llm_turns += 1
+                elif pkind == "tool_started":
+                    active_start = time.perf_counter()
+                    tool = patch.get("tool") or {}
+                    last_tool_name = tool.get("tool_name")
+                    tool_calls += 1
+                elif pkind == "tool_completed":
+                    if active_start is not None:
+                        total_tool_exec_s += time.perf_counter() - active_start
+                        active_start = None
+                    rec = patch.get("record") or {}
+                    last_tool_is_error = not bool(rec.get("success", False))
+                    if last_tool_is_error:
+                        tool_errors += 1
+                    last_tool_text = str(rec.get("content", "") or "")
+                elif pkind == "run_finished":
+                    return True
+                return False
+            if is_run_settled_event(ev):
                 return True
             return False
 
-        self._send({"id": req_id, "type": "prompt", "message": f"run {label}"})
+        self._send(make_prompt_request("pike", req_id, f"run {label}"))
         settled, t_settled = self._read_until(on_event)
 
         tool_exec_ms = round(total_tool_exec_s * 1000.0, 2) if tool_calls > 0 else None
@@ -548,7 +574,7 @@ def main(argv: list[str] | None = None) -> int:
     session: RpcCodemodeSession | None = None
 
     try:
-        session = RpcCodemodeSession(agent_dir, fixture_repo, env)
+        session = HostCodemodeSession(agent_dir, fixture_repo, env)
 
         # CM1-CM4: multi-tool aggregation workloads inside codemode
         for case_name, spec in CODEMODE_CASES.items():

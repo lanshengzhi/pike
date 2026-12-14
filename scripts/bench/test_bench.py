@@ -39,6 +39,8 @@ class ParseArgsTest(unittest.TestCase):
             ("daemon", "bench_daemon.py"),
             ("search", "bench_search.py"),
             ("codemode", "bench_codemode.py"),
+            ("long", "bench_long_session.py"),
+            ("host_features", "bench_host_features.py"),
         ):
             args = run_bench.parse_args(["--suite", suite, "--", "--repeats", "3"])
             self.assertEqual(args.suite, suite)
@@ -115,6 +117,28 @@ class BaselineComparisonTest(unittest.TestCase):
             self.assertGreater(numbers[f"search.cases.{case}.median.tool_exec_ms"], 0.0)
             self.assertGreater(numbers[f"search.cases.{case}.median.turn_e2e_ms"], 0.0)
 
+        compared, regressions = run_bench.compare_metrics(baseline, baseline, threshold_pct=10.0)
+        self.assertEqual(compared, len(numbers))
+        self.assertEqual(regressions, [])
+
+    def test_v13_baseline_is_aggregate_only_and_complete(self):
+        path = Path(__file__).parent / "baselines" / "v13.json"
+        raw = path.read_text(encoding="utf-8")
+        for forbidden in ("/home/", "/tmp/", "runs", "source_basename", ".jsonl"):
+            self.assertNotIn(forbidden, raw)
+        baseline = json.loads(raw)
+        self.assertEqual(baseline["schema_version"], 4)
+        for suite in ("tui", "daemon", "search", "codemode", "long", "host_features"):
+            self.assertIn(suite, baseline)
+        numbers = run_bench.flatten_numbers(baseline)
+        self.assertGreaterEqual(len(numbers), 55)
+        for mode in ("print", "json", "host"):
+            self.assertLess(
+                numbers[f"daemon.modes.{mode}.daemon_warm.median.end_to_end_ms"],
+                numbers[f"daemon.modes.{mode}.cold.median.end_to_end_ms"],
+            )
+        self.assertEqual(numbers["long.profiles.pike.kv_cache.prefix_mutations"], 0.0)
+        self.assertEqual(numbers["host_features.media_blob_and_policy.dedup_blob_count"], 1.0)
         compared, regressions = run_bench.compare_metrics(baseline, baseline, threshold_pct=10.0)
         self.assertEqual(compared, len(numbers))
         self.assertEqual(regressions, [])
@@ -770,6 +794,8 @@ class CodemodeBenchUnitTest(unittest.TestCase):
                 sdir = tmp_path / "sessions" / "c4_arm"
                 pike_cmd = bench_tools.common_args("pike", "rpc", no_session=False, session_dir=str(sdir))
                 pi_cmd = bench_tools.common_args("pi_clean", "rpc", no_session=False, session_dir=str(sdir))
+                self.assertEqual(pike_cmd[pike_cmd.index("--mode") + 1], "host")
+                self.assertEqual(pi_cmd[pi_cmd.index("--mode") + 1], "rpc")
                 self.assertIn("--session-dir", pike_cmd)
                 self.assertIn(str(sdir), pike_cmd)
                 self.assertNotIn("--no-session", pike_cmd)
@@ -847,6 +873,7 @@ class CodemodeBenchUnitTest(unittest.TestCase):
                 self.assertFalse(kwargs["record_idle_checkpoints"])
                 self.assertIn("--tools", kwargs["cmd"])
                 self.assertIn("+codemode", kwargs["cmd"])
+                self.assertEqual(kwargs["cmd"][kwargs["cmd"].index("--mode") + 1], "host")
                 self.assertEqual(out["ready_ok"], True)
                 self.assertEqual(out["ready_ms"], 12.3)
                 self.assertEqual(out["wall_s"], 1.5)
@@ -856,6 +883,256 @@ class CodemodeBenchUnitTest(unittest.TestCase):
                 self.assertEqual(out["turns"][0]["answer_chars"], 5)
             finally:
                 bench_tools.TMP_ROOT = orig_tmp_root
+
+
+class PikeProtocolAdapterTest(unittest.TestCase):
+    def test_parse_agent_events_supports_pike_host_protocol_patches(self):
+        try:
+            from bench import bench_core, bench_tools
+        except ImportError:
+            from scripts.bench import bench_core, bench_tools
+
+        codemode_details = json.dumps({
+            "script_stop": "completed",
+            "wall_time_ms": 42,
+            "nested_calls_total": 2,
+            "nested_calls_ok": 1,
+            "nested_calls_failed": 1,
+            "nested_calls_cancelled": 0,
+            "calls": [
+                {"id": 1, "name": "find", "args_preview": "{}", "status": "ok"},
+                {"id": 2, "name": "bash", "args_preview": "{}", "status": "error"},
+            ],
+        })
+        events = [
+            (0.05, {"type": "event", "event": "patch", "patch": {"kind": "prompt_admitted", "prompt": "hi"}}),
+            (0.10, {"type": "event", "event": "patch", "patch": {"kind": "assistant_reasoning_delta", "text": "think"}}),
+            (0.15, {"type": "event", "event": "patch", "patch": {"kind": "assistant_tool_call_delta", "name": "codemode"}}),
+            (
+                0.20,
+                {
+                    "type": "event",
+                    "event": "patch",
+                    "patch": {
+                        "kind": "record_appended",
+                        "record": {
+                            "type": "assistant",
+                            "stop_reason": "tool_calls",
+                            "usage": {
+                                "input": 100,
+                                "output": 20,
+                                "cache_read": 900,
+                                "cache_write": 0,
+                                "total_tokens": 1020,
+                                "cost": {"total": 0.002},
+                            },
+                        },
+                    },
+                },
+            ),
+            (
+                0.22,
+                {
+                    "type": "event",
+                    "event": "patch",
+                    "patch": {
+                        "kind": "tool_started",
+                        "tool": {
+                            "tool_call_id": "tc_1",
+                            "tool_name": "codemode",
+                            "arguments_json": json.dumps({"code": 'await tools.find({}); store("pkg_index", [1]);'}),
+                            "running": True,
+                        },
+                    },
+                },
+            ),
+            (
+                0.32,
+                {
+                    "type": "event",
+                    "event": "patch",
+                    "patch": {
+                        "kind": "tool_completed",
+                        "tool_call_id": "tc_1",
+                        "record": {
+                            "type": "tool_result",
+                            "tool_call_id": "tc_1",
+                            "tool_name": "codemode",
+                            "arguments_json": json.dumps({"code": 'await tools.find({}); store("pkg_index", [1]);'}),
+                            "success": True,
+                            "content": "done",
+                            "details_json": codemode_details,
+                        },
+                    },
+                },
+            ),
+            (0.35, {"type": "event", "event": "patch", "patch": {"kind": "assistant_text_delta", "text": "All done."}}),
+            (
+                0.40,
+                {
+                    "type": "event",
+                    "event": "patch",
+                    "patch": {
+                        "kind": "record_appended",
+                        "record": {
+                            "type": "assistant",
+                            "text": "All done.",
+                            "stop_reason": "stop",
+                            "usage": {
+                                "input": 50,
+                                "output": 10,
+                                "cache_read": 950,
+                                "cache_write": 0,
+                                "total_tokens": 1010,
+                                "cost": {"total": 0.001},
+                            },
+                        },
+                    },
+                },
+            ),
+            (0.41, {"type": "event", "event": "patch", "patch": {"kind": "run_finished", "outcome": "completed", "finish_reason": "stop"}}),
+        ]
+
+        detailed = bench_tools.parse_jsonl_events(events)
+        self.assertEqual(detailed["turns"], 2)
+        self.assertEqual(detailed["total_tool_calls"], 1)
+        self.assertEqual(detailed["tool_calls_by_name"], {"codemode": 1})
+        self.assertEqual(detailed["nested_tool_calls_by_name"], {"find": 1, "bash": 1})
+        self.assertEqual(detailed["nested_tool_errors"], 1)
+        self.assertEqual(detailed["tool_errors"], 0)
+        self.assertEqual(detailed["tokens"]["input"], 150)
+        self.assertEqual(detailed["tokens"]["cache_read"], 1850)
+        self.assertEqual(detailed["final_text"], "All done.")
+        self.assertEqual(detailed["stop_reason"], "stop")
+        self.assertTrue(detailed["tool_records"][0]["uses_store"])
+        self.assertTrue(detailed["tool_records"][0]["uses_nested_fs_tools"])
+
+        core = bench_core.parse_jsonl_events(events)
+        self.assertEqual(core["turns"], 2)
+        self.assertEqual(core["tokens"]["t01_cache_hit_pct"], 90.0)
+        self.assertEqual(core["tokens"]["steady_cache_hit_pct"], 95.0)
+        self.assertEqual(core["tokens"]["in_session_cache_collapses"], 0)
+
+    def test_convert_pi_v3_jsonl_to_pike_v4_and_extract_messages(self):
+        try:
+            from bench import pike_protocol
+        except ImportError:
+            from scripts.bench import pike_protocol
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "pi_v3.jsonl"
+            dst = Path(tmp) / "pike_v4.jsonl"
+            v3_lines = [
+                {"type": "session", "version": 3, "id": "sid-1", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "/tmp/ws"},
+                {
+                    "type": "message",
+                    "id": "e1",
+                    "parentId": None,
+                    "timestamp": "2026-01-01T00:00:01.000Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "hello"}], "timestamp": 1000},
+                },
+                {
+                    "type": "message",
+                    "id": "e2",
+                    "parentId": "e1",
+                    "timestamp": "2026-01-01T00:00:02.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "hmm"},
+                            {"type": "toolCall", "id": "c1", "name": "read", "arguments": {"path": "a.txt"}},
+                        ],
+                        "usage": {"input": 10, "output": 5, "cacheRead": 20, "cacheWrite": 0, "totalTokens": 35},
+                        "stopReason": "toolUse",
+                        "timestamp": 2000,
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "e3",
+                    "parentId": "e2",
+                    "timestamp": "2026-01-01T00:00:03.000Z",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "c1",
+                        "toolName": "read",
+                        "content": [{"type": "text", "text": "line1"}],
+                        "isError": False,
+                        "timestamp": 3000,
+                    },
+                },
+            ]
+            src.write_text("\n".join(json.dumps(x) for x in v3_lines) + "\n", encoding="utf-8")
+
+            info = pike_protocol.convert_pi_v3_jsonl_to_pike_v4(src, dst)
+            self.assertTrue(info["converted"])
+            self.assertEqual(info["lines"], 4)
+            self.assertTrue(pike_protocol.is_pike_v4_session_file(dst))
+
+            out_rows = [json.loads(ln) for ln in dst.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(out_rows[0]["version"], 4)
+            self.assertEqual(out_rows[1]["type"], "user")
+            self.assertEqual(out_rows[1]["parent_id"], None)
+            self.assertEqual(out_rows[2]["type"], "assistant")
+            self.assertEqual(out_rows[2]["stop_reason"], "tool_calls")
+            self.assertEqual(out_rows[2]["usage"]["cache_read"], 20)
+            self.assertEqual(out_rows[3]["type"], "tool_result")
+            self.assertEqual(out_rows[3]["tool_call_id"], "c1")
+            self.assertTrue(out_rows[3]["success"])
+
+            total, counts = pike_protocol.extract_pike_history_messages({"records": out_rows[1:]})
+            self.assertEqual(total, 3)
+            self.assertEqual(counts, {"assistant": 1, "tool_result": 1, "user": 1})
+
+    def test_pass_at_k_pass_pow_k_effective_cost_and_harbor_adapter(self):
+        try:
+            from bench import harbor_pike_agent, pike_protocol
+        except ImportError:
+            from scripts.bench import harbor_pike_agent, pike_protocol
+
+        self.assertEqual(pike_protocol.compute_pass_at_k(3, 3, 3), 1.0)
+        self.assertEqual(pike_protocol.compute_pass_pow_k(3, 3, 3), 1.0)
+        self.assertAlmostEqual(pike_protocol.compute_pass_at_k(3, 2, 1), 0.6667, places=4)
+        self.assertEqual(pike_protocol.compute_pass_at_k(3, 2, 3), 1.0)
+        self.assertAlmostEqual(pike_protocol.compute_pass_pow_k(3, 2, 3), 0.2963, places=4)
+
+        cost = pike_protocol.compute_effective_cost_usd(
+            {"input": 100_000, "output": 10_000, "cache_read": 1_000_000, "cache_write": 0},
+            provider="kimi-coding",
+            model="kimi-for-coding",
+        )
+        # 0.1*0.95 + 0.01*4.0 + 1.0*0.19 = 0.095 + 0.04 + 0.19 = 0.325
+        self.assertAlmostEqual(cost, 0.325, places=6)
+
+        agent = harbor_pike_agent.PikeHarborAgent()
+        cmds = agent.create_run_agent_commands("fix test")
+        self.assertEqual(len(cmds), 1)
+        cmd_str = cmds[0]["command"] if isinstance(cmds[0], dict) else cmds[0].command
+        self.assertIn("--mode json", cmd_str)
+        self.assertIn("kimi-for-coding", cmd_str)
+
+        ndjson = "\n".join([
+            json.dumps({
+                "type": "event",
+                "event": "patch",
+                "patch": {
+                    "kind": "record_appended",
+                    "record": {
+                        "type": "assistant",
+                        "text": "fixed",
+                        "stop_reason": "stop",
+                        "usage": {"input": 1000, "output": 200, "cache_read": 5000, "cache_write": 0, "total_tokens": 6200},
+                    },
+                },
+            }),
+        ])
+        traj = harbor_pike_agent.parse_pike_json_trajectory(
+            ndjson, provider="kimi-coding", model="kimi-for-coding"
+        )
+        self.assertEqual(traj["turns"], 1)
+        self.assertEqual(traj["n_cache_tokens"], 5000)
+        self.assertEqual(traj["final_text"], "fixed")
+        self.assertGreater(traj["effective_cost_usd"], 0.0)
 
 
 if __name__ == "__main__":

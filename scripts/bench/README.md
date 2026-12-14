@@ -1,6 +1,6 @@
 # Performance regression harnesses
 
-Linux-only, on-demand benchmarks for Pike and (optionally) Pi. They use real PTYs, `/proc`, RPC, and synthetic or explicitly supplied JSONL fixtures. No benchmark runs as part of the normal test gate.
+Linux-only, on-demand benchmarks for Pike and (optionally) Pi. They use real PTYs, `/proc`, Pike's versioned Host Protocol (`--mode host`) alongside Pi's `--mode rpc`, and synthetic or explicitly supplied JSONL fixtures (auto-converting Pi v3 samples to Pike v4 snake_case in temporary staging). No benchmark runs as part of the normal test gate.
 
 ## Safety and defaults
 
@@ -26,7 +26,7 @@ python3 scripts/bench/run_bench.py --suite jsonl --compare scripts/bench/baselin
   --sample real_46mb=/path/to/46mb.jsonl \
   --sample real_139mb=/path/to/139mb.jsonl
 
-# Offline cold vs --daemon warm-start latency and PSS (-p, --mode json, --mode rpc).
+# Offline cold vs --daemon warm-start latency and PSS (-p, --mode json, --mode host).
 python3 scripts/bench/run_bench.py --suite daemon --compare scripts/bench/baselines/v12.json
 
 # Offline native grep/find tool execution latency on a deterministic generated fixture.
@@ -35,11 +35,20 @@ python3 scripts/bench/run_bench.py --suite search --compare scripts/bench/baseli
 # Offline codemode multi-tool aggregation (CM1-CM4) and 1-turn codemode vs 10-turn serial comparison (CM5).
 python3 scripts/bench/run_bench.py --suite codemode
 
-# Core offline scenarios: process startup, 10/20-way RPC concurrency, abort cleanup.
+# Offline 100-turn deterministic long-session KV-cache prefix monotonicity & PSS growth (Pike vs Pi).
+python3 scripts/bench/run_bench.py --suite long
+
+# Offline Waves 1-5 Pike-native features (daemon_attach concurrency/hydration, MediaBlobStore dedup, ExecutionPolicy, generate --json).
+python3 scripts/bench/run_bench.py --suite host_features
+
+# Core offline scenarios: process startup, 10/20-way host/RPC concurrency, abort cleanup.
 python3 scripts/bench/run_bench.py --suite core
 
-# Synthetic 10/20 MiB JSONL plus tool-boundary & codemode multi-tool live scenarios (T1/C1-C4 need an online provider).
-python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode
+# Synthetic 10/20 MiB JSONL plus tool-boundary & codemode multi-tool live scenarios (supports --trials N for pass@k / pass^k).
+python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode -- --only c2 --trials 3
+
+# Harbor / Terminal-Bench pluggable agent adapter:
+# harbor run --dataset terminal-bench@2.0 --agent-import-path scripts.bench.harbor_pike_agent:PikeHarborAgent --model kimi-coding/kimi-for-coding
 # Run only the live codemode parity scenarios (C1-C3 7-arm Pike/Pi matrix + C4 multi-turn Script Store store/load):
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode -- --only codemode --protocol openai_responses
 # Run only the C4 multi-turn Script Store verification scenario:
@@ -55,10 +64,10 @@ python3 scripts/bench/bench_core.py --scenario x1 --help
 python3 scripts/bench/bench_tools.py --only l1 --help
 ```
 
-Core `s1`-`s3` and tools `t1`/`c1`-`c4` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and `c1` expects the relevant opencode source tree via `--work-repo` (`c2`, `c3`, and `c4` use self-contained generated fixtures). Core's default `offline` scenario excludes them. Override the private provider/model/protocol with `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING`, and `PIKE_BENCH_PROTOCOL` (or `--protocol`, which updates only the isolated temp config copies) instead of editing the harnesses. For Pi 1.8.0 codemode arms, `bench_tools.py` passes `-e builtin:codemode --tools +codemode` and writes per-arm `codemode.mode` (`"on"` / `"only"`) into the isolated temporary `pi-agent/settings.json`.
+Core `s1`-`s3` and tools `t1`/`c1`-`c4` are agent/LLM comparisons rather than hermetic CI tests: they require provider configuration, may consume API quota, and `c1` expects the relevant opencode source tree via `--work-repo` (`c2`, `c3`, and `c4` use self-contained generated fixtures). Core's default `offline` scenario excludes them. Override the private provider/model/protocol with `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING`, and `PIKE_BENCH_PROTOCOL` (or `--protocol`, which updates only the isolated temp config copies) instead of editing the harnesses. For Pi (`1.10.0+`) codemode arms, `bench_tools.py` passes `-e builtin:codemode --tools +codemode` and writes per-arm `codemode.mode` (`"on"` / `"only"`) into the isolated temporary `pi-agent/settings.json`.
 
 ## Baseline comparison
 
 `--compare` recursively compares shared numeric leaves in the selected suite output. Baseline metrics are lower-is-better. A result more than `--threshold-pct` (default 10%) and `--threshold-abs` above its baseline prints `REGRESSION` and exits 1; no shared metrics exits 2. Harness failures propagate their own nonzero status.
 
-`baselines/v9.json` contains only Pike aggregate medians from the pre-suite v9 TUI and real-JSONL summaries. `baselines/v10.json` is the first baseline produced by these checked-in harnesses; `baselines/v11.json` updated TUI and JSONL medians; `baselines/v12.json` adds the offline cold-vs-`--daemon` warm-start (`daemon`) and native `grep`/`find` (`search`) suites alongside refreshed Phase 3 `tui` and `jsonl` medians. All baselines contain aggregate medians only: no session content, individual runs, sample basenames, or local paths. Timing and PSS measurements remain host/kernel/load sensitive; use a controlled idle host and choose a suitable CI threshold.
+`baselines/v9.json` contains only Pike aggregate medians from the pre-suite v9 TUI and real-JSONL summaries. `baselines/v10.json` is the first baseline produced by these checked-in harnesses; `baselines/v11.json` updated TUI and JSONL medians; `baselines/v12.json` adds the offline cold-vs-`--daemon` warm-start (`daemon`) and native `grep`/`find` (`search`) suites alongside refreshed Phase 3 `tui` and `jsonl` medians (pre-ADR-0003/ADR-0007 historical snapshot; `daemon.modes.host` supersedes `daemon.modes.rpc`). All baselines contain aggregate medians only: no session content, individual runs, sample basenames, or local paths. Timing and PSS measurements remain host/kernel/load sensitive; use a controlled idle host and choose a suitable CI threshold.

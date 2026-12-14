@@ -31,18 +31,22 @@ Completion: the gate printed `PASS` with case/assertion counts, and `build/relea
 
 ```sh
 python3 scripts/bench/run_bench.py --suite offline
-python3 scripts/bench/run_bench.py --suite tui    --compare scripts/bench/baselines/v12.json
+python3 scripts/bench/run_bench.py --suite tui    --compare scripts/bench/baselines/v13.json
 python3 scripts/bench/run_bench.py --suite jsonl  --compare scripts/bench/baselines/v12.json -- \
   --sample real_20mb=/path/to/20mb.jsonl \
   --sample real_46mb=/path/to/46mb.jsonl \
   --sample real_139mb=/path/to/139mb.jsonl
-python3 scripts/bench/run_bench.py --suite daemon --compare scripts/bench/baselines/v12.json
-python3 scripts/bench/run_bench.py --suite search --compare scripts/bench/baselines/v12.json
-python3 scripts/bench/run_bench.py --suite codemode
+python3 scripts/bench/run_bench.py --suite daemon --compare scripts/bench/baselines/v13.json
+python3 scripts/bench/run_bench.py --suite search --compare scripts/bench/baselines/v13.json
+python3 scripts/bench/run_bench.py --suite codemode --compare scripts/bench/baselines/v13.json
+python3 scripts/bench/run_bench.py --suite long --compare scripts/bench/baselines/v13.json
+python3 scripts/bench/run_bench.py --suite host_features --compare scripts/bench/baselines/v13.json
 python3 scripts/bench/run_bench.py --suite core
-python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo
+python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only c2 --trials 3
 # Or run only the live multi-tool codemode & Script Store parity scenarios (C1-C4):
-python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only codemode --protocol openai_responses
+python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only codemode --trials 3
+# Optional containerized Terminal-Bench / Harbor cross-harness evaluation:
+# harbor run --dataset terminal-bench@2.0 --agent-import-path scripts.bench.harbor_pike_agent:PikeHarborAgent --model kimi-coding/kimi-for-coding
 ```
 
 Set `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING` (and optionally `PIKE_BENCH_PROTOCOL`) to the same values pinned in step 1. Supply JSONL samples through `PIKE_BENCH_JSONL_MANIFEST` or `--sample` — keep private paths out of committed manifests. Read `scripts/bench/README.md` for each harness's own flags.
@@ -51,12 +55,12 @@ Completion: every selected suite wrote `build/bench/<suite>/summary.json`, the r
 
 ## 4. Run the target-repo scenarios
 
-Pick the scenarios from [REFERENCE.md](REFERENCE.md) that match the request. Drive each arm — Pike cold (`--no-daemon`), Pike `--daemon=on` warm (when daemon routing is in scope), Pike codemode (`--tools +codemode --codemode-mode on` unguided/guided and `--codemode-mode only`), Pi clean default, and Pi codemode (`-e builtin:codemode --tools +codemode` with isolated `settings.json` `codemode.mode` `on`/`only`) — through `--mode rpc` (for S3/`C4` multi-turn sessions) or `-p --mode json` (for single-shot S1/search-edit/`C1`–`C3` runs) with byte-identical prompts in disposable worktrees of the target repo. For every scenario capture:
+Pick the scenarios from [REFERENCE.md](REFERENCE.md) that match the request. Drive each arm — Pike cold (`--no-daemon`), Pike `--daemon=on` warm (when daemon routing is in scope), Pike codemode (`--tools +codemode --codemode-mode on` unguided/guided and `--codemode-mode only`), Pi clean default, and Pi codemode (`-e builtin:codemode --tools +codemode` with isolated `settings.json` `codemode.mode` `on`/`only`) — through Pike's `--mode host` (Host Protocol v1) / Pi's `--mode rpc` (for S3/`C4` multi-turn sessions) or `-p --mode json` (for single-shot S1/search-edit/`C1`–`C3` runs; Pike emits `snapshot`/`patch` frames parsed by `scripts/bench/pike_protocol.py`) with byte-identical prompts in disposable worktrees of the target repo. For every scenario capture:
 
 - LLM turns, tool mix (`read`/`edit`/`bash`/`grep`/`find`, plus `codemode` call count, natural trigger rate in unguided `mode=on`, deterministic routing in `mode=only`, and Script Store persistence/zero-rescan reuse in `C4`), and tool errors
 - Self CPU, peak/steady PSS (for `--daemon`, report client and resident daemon PSS/CPU separately and verify `requests_handled` increments via `pike daemon status --json`), wall time, and TTFT
-- first-turn input/cache-read tokens and overall cache-hit % for cache scenarios
-- correctness gate (hidden tests, compile result, or exact answer count)
+- first-turn input/cache-read tokens, steady-turn cache-hit %, and in-session cache collapse count for cache scenarios
+- correctness gate (hidden tests, compile result, or exact answer count) — and when running multiple live trials (`k >= 3`), report both capability (`pass@k`) and reliability (`pass^k`) rather than a single lucky run
 
 Completion: every selected arm has a complete record for every selected scenario, daemon routing was verified without bypass where used, and every correctness gate passed.
 
@@ -74,6 +78,6 @@ Completion: the visual was rendered above the reply, and the reply names the raw
 
 ## 7. Clean up
 
-Stop any test resident daemon (`pike daemon stop --daemon-socket <sock>`), remove every `/tmp/pike-bench-*` / `/tmp/pike-pi-*` directory and disposable worktree, verify the target repo and Pike checkout are clean, and leave `~/.pike` / `~/.pi` untouched.
+Stop any test resident daemon (`pike daemon stop --daemon-socket <sock>`), remove every `/tmp/pike-bench-*` / `/tmp/pike-pi-*` directory and disposable worktree, verify the target repo and Pike checkout are clean, and leave `~/.config/pike` / `~/.local/share/pike` / `~/.pi` untouched.
 
 Completion: no test daemon or temporary dirs remain, both repos report a clean tree, and no push or PR was made unless the user asked for one.

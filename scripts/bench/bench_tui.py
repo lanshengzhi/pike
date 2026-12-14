@@ -40,8 +40,10 @@ from pathlib import Path
 
 try:
     from .common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from .pike_protocol import convert_pi_v3_jsonl_to_pike_v4
 except ImportError:  # Direct execution: python3 scripts/bench/bench_tui.py
     from common import REPO_ROOT, add_common_args, apply_common_args, isolate_home, temporary_root
+    from pike_protocol import convert_pi_v3_jsonl_to_pike_v4
 
 PIKE_BIN = str(REPO_ROOT / "build" / "release" / "pike")
 PIKE_REPO = str(REPO_ROOT)
@@ -852,8 +854,12 @@ def setup_fixtures(port: int):
             for s in kept:
                 f.write(s + "\n")
 
+    history_path_pike = TMP_ROOT / "history_300_v4.jsonl"
+    convert_pi_v3_jsonl_to_pike_v4(history_path, history_path_pike)
+
     return {
         "history_path": str(history_path),
+        "history_path_pike": str(history_path_pike),
         "history_lines": len(kept),
         "history_messages": msg_count,
         "history_bytes": total_bytes,
@@ -1370,9 +1376,10 @@ def main(argv=None):
 
         print("\n=== U3: Long-History 20x Resize Storm (fullscreen default, 2 runs each) ===", flush=True)
         for tool in ("pike", "pi"):
+            hpath = fixtures["history_path_pike"] if tool == "pike" else fixtures["history_path"]
             runs = []
             for r in range(2):
-                m = run_u3_single(tool, fixtures["history_path"], f"r{r+1}", tui_mode="fullscreen")
+                m = run_u3_single(tool, hpath, f"r{r+1}", tui_mode="fullscreen")
                 runs.append(m)
                 print(f"  [U3-FS {tool} #{r+1}] load={m['history_load_ms']}ms total={m['total_rewrite_bytes']}B "
                       f"avg/resize={m['avg_bytes_per_resize']}B sync={m['sync_frames']} 2J={m['clear_2J']} "
@@ -1381,7 +1388,8 @@ def main(argv=None):
 
         print("\n=== U3 Bonus: 20x Resize Storm in --tui-mode regular (1 run each) ===", flush=True)
         for tool in ("pike", "pi"):
-            m = run_u3_single(tool, fixtures["history_path"], "reg", tui_mode="regular")
+            hpath = fixtures["history_path_pike"] if tool == "pike" else fixtures["history_path"]
+            m = run_u3_single(tool, hpath, "reg", tui_mode="regular")
             print(f"  [U3-REG {tool}] load={m['history_load_ms']}ms total={m['total_rewrite_bytes']}B "
                   f"avg/resize={m['avg_bytes_per_resize']}B sync={m['sync_frames']} 2J={m['clear_2J']} 3J={m['clear_3J']} "
                   f"cpu={m['self_cpu_ms']}ms peak_pss={m['peak_pss_mib']}MiB rc={m['exit_rc']}", flush=True)
@@ -1389,9 +1397,10 @@ def main(argv=None):
 
         print("\n=== U4: High-Frequency Keystroke Echo & Cleanup (fullscreen, 2 runs each) ===", flush=True)
         for tool in ("pike", "pi"):
+            hpath = fixtures["history_path_pike"] if tool == "pike" else fixtures["history_path"]
             runs = []
             for r in range(2):
-                m = run_u4_single(tool, fixtures["history_path"], f"r{r+1}", tui_mode="fullscreen")
+                m = run_u4_single(tool, hpath, f"r{r+1}", tui_mode="fullscreen")
                 runs.append(m)
                 print(f"  [U4 {tool} #{r+1}] echoed={m['chars_echoed']}/30 p50={m['echo_p50_ms']}ms p95={m['echo_p95_ms']}ms "
                       f"avg_B/key={m['avg_bytes_per_key']}B bs_B={m['bs_avg_bytes']}B ctrlc_B={m['ctrlc_clear_bytes']}B "

@@ -1,0 +1,204 @@
+{
+  "schema_version": 4,
+  "tui": {
+    "u1_cold_start": {
+      "pike": {
+        "median": {
+          "cold_start_ms": 6.36
+        }
+      }
+    },
+    "u2_streaming": {
+      "200_tok_s": {
+        "pike": {
+          "median": {
+            "total_ansi_bytes": 102713.0,
+            "self_cpu_ms": 230.0
+          }
+        }
+      },
+      "400_tok_s": {
+        "pike": {
+          "median": {
+            "total_ansi_bytes": 79075.0,
+            "self_cpu_ms": 160.0
+          }
+        }
+      }
+    },
+    "u3_resize_storm": {
+      "pike": {
+        "median": {
+          "history_load_ms": 10.33,
+          "self_cpu_ms": 10.0,
+          "pss_swing_mib": 0.16
+        }
+      }
+    },
+    "u4_keystroke_echo": {
+      "pike": {
+        "median": {
+          "avg_bytes_per_key": 40.7,
+          "echo_p50_ms": 0.22
+        }
+      }
+    }
+  },
+  "daemon": {
+    "modes": {
+      "print": {
+        "cold": {
+          "median": {
+            "end_to_end_ms": 7.4,
+            "peak_pss_mb": 5.83
+          }
+        },
+        "daemon_warm": {
+          "median": {
+            "end_to_end_ms": 5.27,
+            "client_peak_pss_mb": 2.41,
+            "daemon_pss_mb": 6.06
+          }
+        }
+      },
+      "json": {
+        "cold": {
+          "median": {
+            "first_event_ms": 6.01,
+            "end_to_end_ms": 7.38,
+            "peak_pss_mb": 5.84
+          }
+        },
+        "daemon_warm": {
+          "median": {
+            "first_event_ms": 4.43,
+            "end_to_end_ms": 5.44,
+            "client_peak_pss_mb": 2.43,
+            "daemon_pss_mb": 6.2
+          }
+        }
+      },
+      "host": {
+        "cold": {
+          "median": {
+            "ready_ms": 5.83,
+            "end_to_end_ms": 6.95,
+            "steady_pss_mb": 5.92
+          }
+        },
+        "daemon_warm": {
+          "median": {
+            "ready_ms": 4.41,
+            "end_to_end_ms": 5.32,
+            "client_pss_mb": 2.39,
+            "daemon_pss_mb": 5.54
+          }
+        }
+      }
+    }
+  },
+  "search": {
+    "cases": {
+      "grep_literal": {
+        "median": {
+          "tool_exec_ms": 3.87,
+          "turn_e2e_ms": 4.94
+        }
+      },
+      "grep_regex": {
+        "median": {
+          "tool_exec_ms": 7.32,
+          "turn_e2e_ms": 8.91
+        }
+      },
+      "grep_glob_filtered": {
+        "median": {
+          "tool_exec_ms": 2.27,
+          "turn_e2e_ms": 3.46
+        }
+      },
+      "grep_limit_100": {
+        "median": {
+          "tool_exec_ms": 0.89,
+          "turn_e2e_ms": 2.13
+        }
+      },
+      "find_ext": {
+        "median": {
+          "tool_exec_ms": 1.56,
+          "turn_e2e_ms": 2.76
+        }
+      },
+      "find_nested_glob": {
+        "median": {
+          "tool_exec_ms": 2.21,
+          "turn_e2e_ms": 3.33
+        }
+      },
+      "find_all": {
+        "median": {
+          "tool_exec_ms": 1.81,
+          "turn_e2e_ms": 2.95
+        }
+      }
+    }
+  },
+  "codemode": {
+    "cases": {
+      "cm1_find_grep_read_join": {
+        "median": {
+          "tool_exec_ms": 9.16,
+          "turn_e2e_ms": 10.91
+        }
+      },
+      "cm2_concurrent_read_fanout": {
+        "median": {
+          "tool_exec_ms": 8.36,
+          "turn_e2e_ms": 10.06
+        }
+      },
+      "cm3_search_edit_verify": {
+        "median": {
+          "tool_exec_ms": 19.18,
+          "turn_e2e_ms": 21.16
+        }
+      },
+      "cm4_mixed_error_recovery": {
+        "median": {
+          "tool_exec_ms": 6.81,
+          "turn_e2e_ms": 8.67
+        }
+      }
+    }
+  },
+  "long": {
+    "profiles": {
+      "pike": {
+        "total_wall_ms": 196.31,
+        "self_cpu_ms": 90.0,
+        "peak_pss_mb": 8.76,
+        "pss_growth_mb": 2.38,
+        "kv_cache": {
+          "prefix_mutations": 0
+        }
+      }
+    }
+  },
+  "host_features": {
+    "daemon_attach": {
+      "metadata_only_attach_ms": 2.3,
+      "get_history_hydrate_ms": 2.11,
+      "full_attach_ms": 4.06,
+      "concurrent_attach_wall_ms": 3.64
+    },
+    "media_blob_and_policy": {
+      "first_attach_turn_ms": 34.08,
+      "dedup_attach_turn_ms": 39.78,
+      "dedup_blob_count": 1,
+      "set_execution_policy_ms": 0.16
+    },
+    "generate_json": {
+      "generate_json_ms": 6.54
+    }
+  }
+}
