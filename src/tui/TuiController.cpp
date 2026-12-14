@@ -557,7 +557,7 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
   for (const std::string& msg : options.initial_messages) {
     pending_initial_messages_.push_back(msg);
   }
-  pending_initial_images_ = options.initial_images;
+  pending_initial_attachments_ = options.initial_attachments;
 }
 
 TuiController::~TuiController() { CancelTimersAndOps(/*include_flash=*/false); }
@@ -856,7 +856,7 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       break;
     case pike::session::RunOutcome::kAborted:
       pending_initial_messages_.clear();
-      pending_initial_images_.clear();
+      pending_initial_attachments_.clear();
       initial_msg_timer_.Cancel();
       SetTransientStatus("aborted");
       resting_program_status_ = {.state = ProgramStatusState::kIdle};
@@ -867,7 +867,7 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       break;
     case pike::session::RunOutcome::kError:
       pending_initial_messages_.clear();
-      pending_initial_images_.clear();
+      pending_initial_attachments_.clear();
       initial_msg_timer_.Cancel();
       SetPersistentStatus(p.error_code + ": " + p.error_message);
       resting_program_status_ = {
@@ -890,7 +890,7 @@ void TuiController::HandleSessionReplaced(
   port_.SetKeepAwake(false);
   pending_prompt_.clear();
   pending_initial_messages_.clear();
-  pending_initial_images_.clear();
+  pending_initial_attachments_.clear();
   initial_msg_timer_.Cancel();
   pending_missing_cwd_resume_.reset();
   active_tool_started_at_.clear();
@@ -1388,7 +1388,7 @@ bool TuiController::HandleAppShortcutKey(std::string_view key_id) {
        [](TuiController& c) { c.OpenSessionSelector(false); }},
       {"app.exit",
        [](TuiController& c) {
-         if (c.editor_.empty() && c.pending_images_.empty())
+         if (c.editor_.empty() && c.pending_attachments_.empty())
            c.RequestExit(0);
          else {
            c.editor_.DeleteAtCursor();
@@ -1414,13 +1414,13 @@ void TuiController::HandleEditorKey(const InputEvent& event,
     return Render();
   }
   if (keybindings_.MatchesKeyId(key_id, "tui.editor.delete_char_backward")) {
-    if (editor_.empty() && !pending_images_.empty()) {
-      pending_images_.pop_back();
+    if (editor_.empty() && !pending_attachments_.empty()) {
+      pending_attachments_.pop_back();
       if (!pending_image_meta_.empty()) pending_image_meta_.pop_back();
-      SetTransientStatus(pending_images_.empty()
+      SetTransientStatus(pending_attachments_.empty()
                              ? "removed draft image"
                              : "removed draft image (" +
-                                   std::to_string(pending_images_.size()) +
+                                   std::to_string(pending_attachments_.size()) +
                                    " remaining)");
       return Render();
     }
@@ -1862,34 +1862,61 @@ void TuiController::ClearEditor() {
 }
 
 void TuiController::StageInitialImages() {
-  if (pending_initial_images_.empty()) return;
-  auto imgs = std::move(pending_initial_images_);
-  pending_initial_images_.clear();
-  if (EffectiveSettings().tui.images.block_images) {
-    SetPersistentStatus(
-        "initial images blocked by settings (tui.images.block_images=true)");
-    return;
-  }
-  for (auto& img : imgs) {
+  if (pending_initial_attachments_.empty()) return;
+  auto atts = std::move(pending_initial_attachments_);
+  pending_initial_attachments_.clear();
+  const bool block_images = EffectiveSettings().tui.images.block_images;
+  bool blocked_any = false;
+  for (auto& att : atts) {
+    const std::string mime = att.mime_type.value_or("");
+    const bool is_pdf = (mime == "application/pdf");
+    if (!is_pdf && block_images) {
+      blocked_any = true;
+      continue;
+    }
     PendingImageMeta meta{};
-    if (auto decoded = pike::Base64Decode(img.data)) {
-      meta.byte_size = decoded->size();
-      const std::span<const std::uint8_t> bytes{
-          reinterpret_cast<const std::uint8_t*>(decoded->data()),
-          decoded->size()};
-      if (const auto dims = pike::ParseImageDimensions(bytes, img.mime_type)) {
-        meta.width = dims->width;
-        meta.height = dims->height;
+    if (!is_pdf) {
+      std::optional<std::string> raw;
+      if (att.data.has_value() && !att.data->empty()) {
+        if (auto dec = pike::Base64Decode(*att.data)) {
+          raw = std::move(*dec);
+        }
+      } else if (att.path.has_value() && !att.path->empty()) {
+        if (auto bytes = pike::ReadMediaFileBounded(
+                *att.path, pike::kMaxImageAttachmentBytes)) {
+          raw = std::move(*bytes);
+        }
+      }
+      if (raw) {
+        meta.byte_size = raw->size();
+        const std::span<const std::uint8_t> bytes{
+            reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()};
+        if (auto validated = pike::ValidateMediaBytes(bytes);
+            validated.has_value()) {
+          inline_media_blobs_.try_emplace(validated->sha256, *raw);
+        }
+        const std::string eff_mime =
+            !mime.empty()
+                ? mime
+                : pike::DetectSupportedImageMimeType(bytes).value_or("");
+        if (const auto dims = pike::ParseImageDimensions(bytes, eff_mime)) {
+          meta.width = dims->width;
+          meta.height = dims->height;
+        }
       }
     }
-    pending_images_.push_back(std::move(img));
+    pending_attachments_.push_back(std::move(att));
     pending_image_meta_.push_back(meta);
+  }
+  if (blocked_any) {
+    SetPersistentStatus(
+        "initial images blocked by settings (tui.images.block_images=true)");
   }
 }
 
 void TuiController::DispatchNextInitialMessage() {
   if (pending_initial_messages_.empty()) {
-    if (!pending_initial_images_.empty()) {
+    if (!pending_initial_attachments_.empty()) {
       StageInitialImages();
       Render();
     }
@@ -1938,13 +1965,25 @@ void TuiController::HandleClipboardReadResult(ClipboardPaste result) {
               "clipboard image format is unsupported or invalid");
         } else {
           const auto dims = pike::ParseImageDimensions(bytes, *mime);
-          pending_images_.push_back({pike::Base64Encode(bytes), *mime});
+          if (auto validated = pike::ValidateMediaBytes(bytes);
+              validated.has_value()) {
+            inline_media_blobs_.try_emplace(
+                validated->sha256,
+                std::string{reinterpret_cast<const char*>(bytes.data()),
+                            bytes.size()});
+          }
+          pending_attachments_.push_back(pike::AttachmentInput{
+              .data = pike::Base64Encode(bytes),
+              .mime_type = mime,
+              .filename = "clipboard-" +
+                          std::to_string(pending_attachments_.size() + 1U),
+          });
           pending_image_meta_.push_back(
               {dims ? dims->width : 0, dims ? dims->height : 0, bytes.size()});
           const std::string note = pike::FormatImageReadNote(
               *mime, dims, bytes.size(), eff.tui.images.auto_resize);
           std::string msg = "attached image #" +
-                            std::to_string(pending_images_.size()) + " (" +
+                            std::to_string(pending_attachments_.size()) + " (" +
                             *mime + ")";
           if (const auto nl = note.find('\n');
               nl != std::string::npos && nl + 1 < note.size()) {
@@ -2231,7 +2270,7 @@ void TuiController::HandleCtrlC() {
     ClearTransientStatus();
     return RequestExit(0);
   }
-  if (!editor_.empty() || !pending_images_.empty()) ClearEditor();
+  if (!editor_.empty() || !pending_attachments_.empty()) ClearEditor();
   last_ctrl_c_at_ = now;
   SetTransientStatus("Press Ctrl+C again to exit", kDoublePressWindow);
   Render();
@@ -2256,7 +2295,7 @@ void TuiController::HandleEscape() {
     ClearEditor();
     return Render();
   }
-  if (!TrimAscii(editor_.text()).empty() || !pending_images_.empty()) {
+  if (!TrimAscii(editor_.text()).empty() || !pending_attachments_.empty()) {
     last_escape_at_.reset();
     return;
   }
@@ -2281,23 +2320,35 @@ void TuiController::HandleEscape() {
 
 std::string TuiController::FormatPendingImageChips() const {
   std::string out;
-  for (std::size_t i = 0; i < pending_images_.size(); ++i) {
+  for (std::size_t i = 0; i < pending_attachments_.size(); ++i) {
     if (i > 0) out += "  ";
-    const std::string_view mime = pending_images_[i].mime_type;
-    const std::string fmt = mime.starts_with("image/")
-                                ? std::string{mime.substr(6)}
-                            : mime.empty() ? "image"
-                                           : std::string{mime};
-    std::string chip = "[image #" + std::to_string(i + 1) + " " + fmt;
-    if (i < pending_image_meta_.size()) {
-      const auto& m = pending_image_meta_[i];
-      if (m.width > 0 && m.height > 0) {
-        chip += " " + std::to_string(m.width) + "x" + std::to_string(m.height);
-      } else if (m.byte_size > 0) {
-        chip += " " + FormatByteSizeCompact(m.byte_size);
+    const auto& att = pending_attachments_[i];
+    const std::string_view mime = att.mime_type.has_value()
+                                      ? std::string_view{*att.mime_type}
+                                      : std::string_view{};
+    std::string chip;
+    if (mime == "application/pdf") {
+      chip = "[pdf #" + std::to_string(i + 1) +
+             (att.filename && !att.filename->empty() ? (" " + *att.filename)
+                                                     : std::string{}) +
+             "]";
+    } else {
+      const std::string fmt = mime.starts_with("image/")
+                                  ? std::string{mime.substr(6)}
+                              : mime.empty() ? "image"
+                                             : std::string{mime};
+      chip = "[image #" + std::to_string(i + 1) + " " + fmt;
+      if (i < pending_image_meta_.size()) {
+        const auto& m = pending_image_meta_[i];
+        if (m.width > 0 && m.height > 0) {
+          chip +=
+              " " + std::to_string(m.width) + "x" + std::to_string(m.height);
+        } else if (m.byte_size > 0) {
+          chip += " " + FormatByteSizeCompact(m.byte_size);
+        }
       }
+      chip.push_back(']');
     }
-    chip.push_back(']');
     out += theme_.Fg(ThemeToken::kAccent, chip);
   }
   out += theme_.Fg(
@@ -2448,6 +2499,8 @@ void TuiController::RenderFrameNow() {
       .live_user_bash = live_user_bash_.active ? &live_user_bash_ : nullptr,
       .active_tool_elapsed_ms =
           active_tool_elapsed_ms.empty() ? nullptr : &active_tool_elapsed_ms,
+      .inline_media_blobs =
+          inline_media_blobs_.empty() ? nullptr : &inline_media_blobs_,
       .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
   FrameInput frame{.theme = &theme_};
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
@@ -2535,7 +2588,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   const auto caret = editor_.cursor();
   const std::string lpad(static_cast<std::size_t>(pad_x), ' ');
   int chip_lines = 0;
-  if (!pending_images_.empty()) {
+  if (!pending_attachments_.empty()) {
     for (const auto& wl : WrapAnsiText(FormatPendingImageChips(), layout_w)) {
       dock.push_back(lpad + wl);
       ++chip_lines;

@@ -3,6 +3,7 @@
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Result.hpp"
 
 #include <array>
@@ -59,6 +60,16 @@ struct RuntimeContextDeltaRecord {
 struct UserPromptRecord {
   static constexpr std::string_view kKind = "user";
   std::string text{};
+  // Immutable expanded prompt text (with `<skill ...>` blocks, template
+  // substitution, or downgraded-media notes baked in at submission time) used
+  // for deterministic KV-cache replay. Empty when identical to `text`.
+  std::string expanded_text{};
+  std::vector<std::string> invoked_skills{};
+  std::optional<std::string> template_name{};
+  // Lightweight content-addressed media metadata (zero inline Base64).
+  std::vector<pike::MediaRef> attachments{};
+  // Legacy inline content blocks (preserved for decoding pre-ADR-0009 JSONL
+  // sessions; new user prompts persist media solely via `attachments`).
   std::vector<pike::ai::ContentBlock> content_blocks{};
   std::int64_t timestamp_ms{0};
   bool operator==(const UserPromptRecord&) const = default;

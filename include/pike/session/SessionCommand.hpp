@@ -7,6 +7,7 @@
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/Interaction.hpp"
 #include "pike/session/PromptQueue.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/McpHost.hpp"
 
@@ -23,7 +24,8 @@ namespace pike::session {
 struct SubmitPrompt {
   static constexpr std::string_view kKind = "submit_prompt";
   std::string prompt{};
-  std::vector<pike::ai::ImageBlock> images{};
+  std::vector<pike::AttachmentInput> attachments{};
+  std::vector<std::string> invoked_skills{};
   PromptDelivery delivery{PromptDelivery::kSteer};
   // When true, fail with ErrorCode::kBusy if any work is active or any queued
   // prompt remains instead of enqueuing into Prompt Queue.
@@ -144,6 +146,15 @@ struct ReloadResources {
   static constexpr std::string_view kKind = "reload_resources";
 };
 
+// Updates the active set of disabled skill names mid-session. Rejects disabled
+// entries in future `SubmitPrompt.invoked_skills[]` and appends a lightweight
+// `RuntimeContextDeltaRecord` note after Session Genesis without mutating
+// frozen Session Genesis.
+struct SetDisabledSkills {
+  static constexpr std::string_view kKind = "set_disabled_skills";
+  std::vector<std::string> disabled_skills{};
+};
+
 enum class McpAction : std::uint8_t {
   kStatus = 0,
   kReconnect,
@@ -254,8 +265,8 @@ using SessionCommand = std::variant<
     SetQueueMode, SetAutoRetry, AbortRetry, AppendBranchSummary,
     ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
     SetEntryLabel, ForkSession, CloneSession, ImportSession, ExportSession,
-    SetProjectTrust, ReloadResources, ManageMcp, ReconcileMcpServers,
-    UpdateUserSettings, InjectHistory, CloseSession>;
+    SetProjectTrust, ReloadResources, SetDisabledSkills, ManageMcp,
+    ReconcileMcpServers, UpdateUserSettings, InjectHistory, CloseSession>;
 
 inline constexpr auto kSessionCommandKinds =
     variant_detail::MakeVariantKinds<SessionCommand>(

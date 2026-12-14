@@ -191,6 +191,7 @@ struct ExecutionPolicyWire {
   std::optional<pike::tools::PolicyDisposition> mcp_mutating{};
   std::optional<pike::tools::PolicyDisposition> other_dynamic{};
   std::vector<std::string> extra_roots{};
+  std::vector<std::string> extra_read_roots{};
   std::map<std::string, pike::tools::McpServerPolicyRule> mcp_server_rules{};
   std::map<std::string, pike::tools::ToolPolicyRule> tool_rules{};
 
@@ -208,6 +209,7 @@ struct ExecutionPolicyWire {
         Field("mcp_mutating", &T::mcp_mutating),
         Field("other_dynamic", &T::other_dynamic),
         Field("extra_roots", &T::extra_roots, {.omit_empty = true}),
+        Field("extra_read_roots", &T::extra_read_roots, {.omit_empty = true}),
         Field("mcp_server_rules", &T::mcp_server_rules, {.omit_empty = true}),
         Field("tool_rules", &T::tool_rules, {.omit_empty = true}),
     };
@@ -812,6 +814,7 @@ pike::Status JsonValueCodec<pike::tools::ExecutionPolicy>::Decode(
     }
   }
   policy.extra_roots = std::move(wire.extra_roots);
+  policy.extra_read_roots = std::move(wire.extra_read_roots);
   policy.mcp_server_rules = std::move(wire.mcp_server_rules);
   policy.tool_rules = std::move(wire.tool_rules);
   out = std::move(policy);
@@ -828,6 +831,7 @@ void JsonValueCodec<pike::tools::ExecutionPolicy>::Encode(
     wire.*(slot.wire) = val.*(slot.domain);
   }
   wire.extra_roots = val.extra_roots;
+  wire.extra_read_roots = val.extra_read_roots;
   wire.mcp_server_rules = val.mcp_server_rules;
   wire.tool_rules = val.tool_rules;
   ToJson(writer, wire);

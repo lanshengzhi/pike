@@ -608,10 +608,11 @@ TEST_CASE(
   req1.Field("stream_events", true);
   req1.StrArrayField("prompts",
                      std::vector<std::string>{"first-prompt", "second-prompt"});
-  req1.BeginArray("images");
+  req1.BeginArray("attachments");
   req1.BeginObject();
   req1.Field("data", png_b64);
   req1.Field("mime_type", "image/png");
+  req1.Field("filename", "sample.png");
   req1.EndObject();
   req1.EndArray();
   req1.BeginObject("session_spec");

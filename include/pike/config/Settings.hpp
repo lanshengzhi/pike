@@ -194,7 +194,6 @@ struct TuiSettings {
   std::string mode{"fullscreen"};      // "fullscreen" | "regular"
   std::string quiet_startup{"false"};  // "false" | "true" | "header"
   bool hide_thinking_block{false};
-  bool enable_skill_commands{true};
   std::optional<std::string> external_editor{};
   std::string double_escape_action{"tree"};
   std::string tree_filter_mode{"default"};
@@ -293,7 +292,6 @@ struct UserSettingsPatch {
   std::optional<DefaultProjectTrust> default_project_trust{};
   std::optional<std::string> double_escape_action{};
   std::optional<std::string> tree_filter_mode{};
-  std::optional<bool> enable_skill_commands{};
   std::optional<std::string> tui_mode{};
   std::optional<std::string> fullscreen_exit_output{};
   std::optional<std::string> fullscreen_scrollbar{};

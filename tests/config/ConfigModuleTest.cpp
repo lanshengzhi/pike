@@ -497,7 +497,6 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     p.default_project_trust = DPT::kAsk;
     p.double_escape_action = "tree";
     p.tree_filter_mode = "default";
-    p.enable_skill_commands = true;
     p.tui_mode = "fullscreen";
     p.fullscreen_exit_output = "transcript";
     p.fullscreen_scrollbar = "auto";
@@ -541,7 +540,7 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     const auto saved = ReadFile(ucfg);
     CheckPersistedJson(
         saved,
-        R"({"default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","http_idle_timeout_ms":60000,"default_project_trust":"ask","steering_mode":"one_at_a_time","follow_up_mode":"all","compaction":{"enabled":true},"retry":{"enabled":true},"enabled_models":["anthropic/claude-sonnet-4-5"],"tui":{"default_provider":"anthropic","theme":"dark","quiet_startup":"header","double_escape_action":"tree","tree_filter_mode":"default","enable_skill_commands":true,"mode":"fullscreen","fullscreen_exit_output":"transcript","fullscreen_scrollbar":"auto","fullscreen_copy_on_select":true,"fullscreen_wheel_scroll_lines":3,"hide_thinking_block":false,"editor_padding_x":1,"output_pad":1,"autocomplete_max_visible":5,"show_hardware_cursor":false,"terminal":{"show_images":true,"image_width_cells":60,"clear_on_shrink":false,"show_terminal_progress":true},"images":{"auto_resize":true,"block_images":false}},"providers":{"local_gateway":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4000/v1","api_key_env":"LOCAL_GATEWAY_KEY","extra_headers":{"x_custom_header":"value"},"models":[{"id":"gw-pro","name":"Gateway Pro","context_window":200000,"max_output_tokens":16384,"input_modalities":["text","image"],"reasoning_levels":["low","high","xhigh"],"pricing":{"input_per_million":3.0,"output_per_million":15.0,"cache_read_per_million":0.3,"cache_write_per_million":3.75,"cache_write_1h_per_million":6.0}}]}}})");
+        R"({"default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","http_idle_timeout_ms":60000,"default_project_trust":"ask","steering_mode":"one_at_a_time","follow_up_mode":"all","compaction":{"enabled":true},"retry":{"enabled":true},"enabled_models":["anthropic/claude-sonnet-4-5"],"tui":{"default_provider":"anthropic","theme":"dark","quiet_startup":"header","double_escape_action":"tree","tree_filter_mode":"default","mode":"fullscreen","fullscreen_exit_output":"transcript","fullscreen_scrollbar":"auto","fullscreen_copy_on_select":true,"fullscreen_wheel_scroll_lines":3,"hide_thinking_block":false,"editor_padding_x":1,"output_pad":1,"autocomplete_max_visible":5,"show_hardware_cursor":false,"terminal":{"show_images":true,"image_width_cells":60,"clear_on_shrink":false,"show_terminal_progress":true},"images":{"auto_resize":true,"block_images":false}},"providers":{"local_gateway":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4000/v1","api_key_env":"LOCAL_GATEWAY_KEY","extra_headers":{"x_custom_header":"value"},"models":[{"id":"gw-pro","name":"Gateway Pro","context_window":200000,"max_output_tokens":16384,"input_modalities":["text","image"],"reasoning_levels":["low","high","xhigh"],"pricing":{"input_per_million":3.0,"output_per_million":15.0,"cache_read_per_million":0.3,"cache_write_per_million":3.75,"cache_write_1h_per_million":6.0}}]}}})");
     AssertJsonSnakeCase("config.json", saved);
   }
 
@@ -922,7 +921,11 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
                                 .project_trusted = true,
                                 .include_defaults = true});
     CHECK(ts.skills.size() == 4);
-    CheckHas(ExpandSkillCommand("/skill:p run", ts.skills), "PB");
+    const auto p_it = std::ranges::find(ts.skills, "p", &Skill::name);
+    REQUIRE(p_it != ts.skills.end());
+    const auto expanded_p = ExpandSkillBlock(*p_it);
+    REQUIRE(expanded_p.has_value());
+    CheckHas(*expanded_p, "PB");
 
     WriteFileWithParents(
         cdir + "/prompts/rev.md",
@@ -1128,5 +1131,97 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     std::vector<std::string> theme_names;
     for (const auto& t : snap->themes) theme_names.push_back(t.name);
     CHECK(theme_names == std::vector<std::string>{"active"});
+  }
+
+  SUBCASE(
+      "skill frontmatter metadata and Headless Slash Command Registry "
+      "precedence and collisions") {
+    TempDir ws_dir;
+    const std::string ws = ws_dir.Path();
+    WriteFileWithParents(
+        ws + "/.pike/skills/rich-skill/SKILL.md",
+        "---\nname: rich-skill\ndescription: Full description\n"
+        "display-name: Rich Skill\nshort-description: Short summary\n"
+        "user-invocable: true\n---\nRich body");
+    WriteFileWithParents(ws + "/.pike/skills/internal-only/SKILL.md",
+                         "---\nname: internal-only\ndescription: Model only\n"
+                         "user-invocable: false\n---\nInternal body");
+    // Prompt template colliding with built-in `/compact` (must be shadowed!).
+    WriteFileWithParents(ws + "/.pike/prompts/compact.md",
+                         "---\ndescription: Shadowed compact\n---\nFake");
+    // Prompt template colliding with user-invocable skill `rich-skill`.
+    WriteFileWithParents(ws + "/.pike/prompts/rich-skill.md",
+                         "---\ndescription: Template named rich-skill\n"
+                         "argument-hint: <target>\n---\nRun on $1");
+    // Prompt template colliding with non-user-invocable skill `internal-only`
+    // (must NOT emit a skill collision warning).
+    WriteFileWithParents(ws + "/.pike/prompts/internal-only.md",
+                         "---\ndescription: Safe template\n---\nSafe body");
+
+    ResourceLoader rl(
+        {.cwd = ws, .config_dir = cdir, .project_trust_override = true});
+    const auto snap = rl.Reload();
+    REQUIRE(snap.has_value());
+
+    const auto rich =
+        std::ranges::find(snap->skills, "rich-skill", &Skill::name);
+    REQUIRE(rich != snap->skills.end());
+    CHECK(rich->display_name == "Rich Skill");
+    CHECK(rich->short_description == "Short summary");
+    CHECK(rich->user_invocable);
+
+    const auto internal =
+        std::ranges::find(snap->skills, "internal-only", &Skill::name);
+    REQUIRE(internal != snap->skills.end());
+    CHECK_FALSE(internal->user_invocable);
+
+    // Built-in commands take strict precedence and expose input_hint/source.
+    REQUIRE(snap->slash_commands.size() == 5U);
+    CHECK(snap->slash_commands[0].name == "compact");
+    CHECK(snap->slash_commands[0].source == "builtin");
+    CHECK(snap->slash_commands[0].input_hint ==
+          std::optional<std::string>{"[instructions]"});
+    CHECK(snap->slash_commands[1].name == "trust");
+    CHECK(snap->slash_commands[1].source == "builtin");
+    CHECK(snap->slash_commands[2].name == "reload");
+    CHECK(snap->slash_commands[2].source == "builtin");
+
+    // Shadowed `compact` template is omitted from slash_commands; non-shadowed
+    // templates appear with `source == "template"`.
+    int compact_count = 0;
+    bool saw_rich_tmpl = false;
+    for (const auto& cmd : snap->slash_commands) {
+      if (cmd.name == "compact") ++compact_count;
+      if (cmd.name == "rich-skill") {
+        saw_rich_tmpl = true;
+        CHECK(cmd.source == "template");
+        CHECK(cmd.input_hint == std::optional<std::string>{"<target>"});
+      }
+    }
+    CHECK(compact_count == 1);
+    CHECK(saw_rich_tmpl);
+
+    // Diagnostics report built-in shadowing and user-invocable skill collision,
+    // but NOT the non-user-invocable skill.
+    bool saw_builtin_diag = false;
+    bool saw_skill_diag = false;
+    bool saw_internal_diag = false;
+    for (const auto& d : snap->diagnostics) {
+      if (d.scope != "command") continue;
+      if (d.message.find("shadowed by built-in command '/compact'") !=
+          std::string::npos) {
+        saw_builtin_diag = true;
+      }
+      if (d.message.find("collides with user-invocable skill 'rich-skill'") !=
+          std::string::npos) {
+        saw_skill_diag = true;
+      }
+      if (d.message.find("internal-only") != std::string::npos) {
+        saw_internal_diag = true;
+      }
+    }
+    CHECK(saw_builtin_diag);
+    CHECK(saw_skill_diag);
+    CHECK_FALSE(saw_internal_diag);
   }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/config/Diagnostics.hpp"
+#include "pike/support/Result.hpp"
 
 #include <cstdint>
 #include <string>
@@ -18,10 +19,13 @@ enum class ResourceScope : std::uint8_t {
 struct Skill {
   std::string name{};
   std::string description{};
+  std::string display_name{};
+  std::string short_description{};
   std::string file_path{};
   std::string base_dir{};
   ResourceScope scope{ResourceScope::kUser};
   bool disable_model_invocation{false};
+  bool user_invocable{true};
 
   bool operator==(const Skill&) const = default;
 };
@@ -67,12 +71,9 @@ enum class SkillFileReadTool : std::uint8_t {
     const std::vector<Skill>& skills,
     SkillFileReadTool file_read_tool = SkillFileReadTool::kRead);
 
-// Expands `/skill:<name> [args]` into the full `<skill ...>...</skill>` block
-// (reading `skill.file_path` on demand and stripping frontmatter). Returns the
-// original text unchanged when `text` is not a `/skill:` command or no skill
-// matches.
-[[nodiscard]] std::string ExpandSkillCommand(
-    std::string_view text, const std::vector<Skill>& skills,
-    std::vector<ResourceDiagnostic>* diagnostics = nullptr);
+// Reads `skill.file_path`, strips YAML frontmatter, and formats the canonical
+// `<skill name="..." location="...">...</skill>` block for structured
+// `SubmitPrompt.invoked_skills[]` expansion.
+[[nodiscard]] pike::Result<std::string> ExpandSkillBlock(const Skill& skill);
 
 }  // namespace pike::config

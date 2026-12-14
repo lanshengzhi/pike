@@ -437,11 +437,15 @@ void LoadSkillFromFile(const std::string& file_path, ResourceScope scope,
   skills_out.push_back(
       {.name = name,
        .description = *desc,
+       .display_name = fm.GetString("display-name").value_or(std::string{}),
+       .short_description =
+           fm.GetString("short-description").value_or(std::string{}),
        .file_path = file_path,
        .base_dir = p.parent_path().string(),
        .scope = scope,
        .disable_model_invocation =
-           fm.GetBool("disable-model-invocation").value_or(false)});
+           fm.GetBool("disable-model-invocation").value_or(false),
+       .user_invocable = fm.GetBool("user-invocable").value_or(true)});
 }
 
 void ScanSkillsDir(const std::string& dir, const std::string& rel_dir,
@@ -1422,44 +1426,18 @@ std::string FormatSkillsForPrompt(const std::vector<Skill>& skills,
   return out;
 }
 
-std::string ExpandSkillCommand(std::string_view text,
-                               const std::vector<Skill>& skills,
-                               std::vector<ResourceDiagnostic>* diagnostics) {
-  constexpr std::string_view kPrefix = "/skill:";
-  if (!text.starts_with(kPrefix)) return std::string{text};
-  const std::size_t space = text.find_first_of(" \t\r\n");
-  const std::string_view name =
-      space == std::string_view::npos
-          ? text.substr(kPrefix.size())
-          : text.substr(kPrefix.size(), space - kPrefix.size());
-  const std::string_view args = space == std::string_view::npos
-                                    ? std::string_view{}
-                                    : pike::TrimAscii(text.substr(space + 1));
-
-  const auto it = std::ranges::find(skills, name, &Skill::name);
-  if (it == skills.end()) return std::string{text};
-
+pike::Result<std::string> ExpandSkillBlock(const Skill& skill) {
   std::string read_err;
-  const auto content = res_detail::ReadTextFile(it->file_path, &read_err);
+  const auto content = res_detail::ReadTextFile(skill.file_path, &read_err);
   if (!content) {
-    if (diagnostics != nullptr) {
-      diagnostics->push_back({.severity = DiagnosticSeverity::kError,
-                              .scope = "skill",
-                              .path = it->file_path,
-                              .message = "failed to expand skill '" + it->name +
-                                         "': " + read_err});
-    }
-    return std::string{text};
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "failed to read skill '" + skill.name + "' at '" +
+                          skill.file_path + "': " + read_err);
   }
-  std::string block =
-      "<skill name=\"" + it->name + "\" location=\"" + it->file_path +
-      "\">\nReferences are relative to " + it->base_dir + ".\n\n" +
-      std::string{pike::TrimAscii(StripFrontmatter(*content))} + "\n</skill>";
-  if (!args.empty()) {
-    block += "\n\n";
-    block.append(args);
-  }
-  return block;
+  return "<skill name=\"" + skill.name + "\" location=\"" + skill.file_path +
+         "\">\nReferences are relative to " + skill.base_dir + ".\n\n" +
+         std::string{pike::TrimAscii(StripFrontmatter(*content))} +
+         "\n</skill>";
 }
 
 // ---- Prompt Templates ----
@@ -1645,6 +1623,91 @@ std::string ExpandPromptTemplate(std::string_view text,
   return SubstituteTemplateArgs(it->content, ParseCommandArgs(args_str));
 }
 
+// ---- Headless Slash Command Registry ----
+
+bool IsBuiltinHeadlessSlashCommand(std::string_view name) noexcept {
+  return name == "compact" || name == "trust" || name == "reload";
+}
+
+BuiltSlashCommandRegistry BuildSlashCommandRegistry(
+    const std::vector<PromptTemplate>& prompt_templates,
+    const std::vector<Skill>& skills) {
+  auto scope_name = [](ResourceScope s) -> std::string {
+    switch (s) {
+      case ResourceScope::kUser:
+        return "user";
+      case ResourceScope::kProject:
+        return "project";
+      case ResourceScope::kExplicit:
+        return "explicit";
+    }
+    return "user";
+  };
+
+  BuiltSlashCommandRegistry out;
+  out.commands.reserve(3U + prompt_templates.size());
+  out.commands.push_back(SlashCommandDescriptor{
+      .name = "compact",
+      .description = "Compact conversation history",
+      .input_hint = "[instructions]",
+      .source = "builtin",
+      .scope = "builtin",
+  });
+  out.commands.push_back(SlashCommandDescriptor{
+      .name = "trust",
+      .description = "Manage project trust for this workspace",
+      .input_hint = std::nullopt,
+      .source = "builtin",
+      .scope = "builtin",
+  });
+  out.commands.push_back(SlashCommandDescriptor{
+      .name = "reload",
+      .description = "Reload settings, context files, skills, prompts, and MCP",
+      .input_hint = std::nullopt,
+      .source = "builtin",
+      .scope = "builtin",
+  });
+
+  std::unordered_set<std::string_view> user_invocable_skills;
+  user_invocable_skills.reserve(skills.size());
+  for (const Skill& s : skills) {
+    if (s.user_invocable) {
+      user_invocable_skills.insert(s.name);
+    }
+  }
+
+  for (const PromptTemplate& pt : prompt_templates) {
+    if (IsBuiltinHeadlessSlashCommand(pt.name)) {
+      out.diagnostics.push_back(ResourceDiagnostic{
+          .severity = DiagnosticSeverity::kWarning,
+          .scope = "command",
+          .path = pt.file_path,
+          .message = "Prompt template '/" + pt.name +
+                     "' is shadowed by built-in command '/" + pt.name + "'",
+      });
+      continue;
+    }
+    if (user_invocable_skills.contains(pt.name)) {
+      out.diagnostics.push_back(ResourceDiagnostic{
+          .severity = DiagnosticSeverity::kWarning,
+          .scope = "command",
+          .path = pt.file_path,
+          .message = "Prompt template '/" + pt.name +
+                     "' collides with user-invocable skill '" + pt.name + "'",
+      });
+    }
+    out.commands.push_back(SlashCommandDescriptor{
+        .name = pt.name,
+        .description = pt.description,
+        .input_hint = pt.argument_hint,
+        .source = "template",
+        .scope = scope_name(pt.scope),
+        .file_path = pt.file_path,
+    });
+  }
+  return out;
+}
+
 // ---- ResourceLoader ----
 
 ResourceLoader::ResourceLoader(ResourceLoaderOptions options)
@@ -1656,6 +1719,11 @@ void ResourceLoader::SetSessionTrustOverride(std::optional<bool> trusted) {
 
 void ResourceLoader::ClearCliTrustOverride() {
   options_.project_trust_override.reset();
+}
+
+void ResourceLoader::SetDisabledSkills(
+    std::vector<std::string> disabled_skills) {
+  options_.disabled_skills = std::move(disabled_skills);
 }
 
 pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
@@ -1743,6 +1811,10 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
        .explicit_prompt_paths = options_.additional_prompt_template_paths});
   next.prompt_templates = std::move(prompts_res.templates);
 
+  auto slash_reg =
+      BuildSlashCommandRegistry(next.prompt_templates, next.skills);
+  next.slash_commands = std::move(slash_reg.commands);
+
   std::vector<res_detail::DiscoverySourceDir> theme_dirs;
   if (!options_.no_themes) {
     if (next.trust.trusted) {
@@ -1803,7 +1875,7 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
 
   for (const auto* src : {&next.trust.diagnostics, &next.settings.diagnostics,
                           &skills_res.diagnostics, &prompts_res.diagnostics,
-                          &theme_diags, &kb_diags}) {
+                          &slash_reg.diagnostics, &theme_diags, &kb_diags}) {
     next.diagnostics.insert(next.diagnostics.end(), src->begin(), src->end());
   }
 

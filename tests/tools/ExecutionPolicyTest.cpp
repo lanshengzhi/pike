@@ -716,4 +716,114 @@ TEST_CASE(
     CHECK_FALSE(r2[0].success);
     CHECK(prompts.empty());
   }
+
+  SUBCASE(
+      "extra_read_roots allows reads as read_workspace while writes stay "
+      "edit_outside_workspace") {
+    TempDir ws, ro_dir, outside;
+    WriteFile(ro_dir.Path() + "/att.txt", "attachment body\n");
+    WriteFile(outside.Path() + "/secret.txt", "secret\n");
+    REQUIRE(::symlink((outside.Path() + "/secret.txt").c_str(),
+                      (ro_dir.Path() + "/escape.txt").c_str()) == 0);
+
+    EventLoop loop;
+    std::vector<ToolApprovalRequest> prompts;
+
+    ExecutionPolicy policy =
+        ExecutionPolicy::AutoAcceptEdits({}, {ro_dir.Path()});
+    // JSON round-trip preserves `extra_read_roots`.
+    const std::string encoded = pike::json::ToJsonString(policy);
+    ExecutionPolicy decoded{};
+    REQUIRE(pike::json::FromJsonString(encoded, decoded).has_value());
+    CHECK(decoded.extra_read_roots == std::vector<std::string>{ro_dir.Path()});
+    CHECK(decoded == policy);
+
+    ToolPipeline pipe{
+        loop,
+        {.workspace_root = ws.Path(),
+         .execution_policy = policy,
+         .approval_handler = RecordingHandler(prompts, [](const auto&) {
+           return ToolApprovalDecision{.kind =
+                                           ToolApprovalDecisionKind::kAccept};
+         })}};
+
+    // read / ls / grep / find inside extra_read_roots auto-allow without
+    // prompting (evaluated as read_workspace).
+    auto r_ro = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq("r_ro", "read",
+                   R"({"path":)" +
+                       pike::json::QuoteString(ro_dir.Path() + "/att.txt") +
+                       "}")});
+    REQUIRE(r_ro.size() == 1U);
+    CHECK(r_ro[0].success);
+    CHECK(prompts.empty());
+
+    auto ls_ro = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq(
+            "ls_ro", "ls",
+            R"({"path":)" + pike::json::QuoteString(ro_dir.Path()) + "}")});
+    REQUIRE(ls_ro.size() == 1U);
+    CHECK(ls_ro[0].success);
+    CHECK(prompts.empty());
+
+    // Write and edit targeting paths ONLY in extra_read_roots MUST still
+    // evaluate as edit_outside_workspace (prompting even in AutoAcceptEdits!).
+    auto w_ro = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq("w_ro", "write",
+                   R"({"path":)" +
+                       pike::json::QuoteString(ro_dir.Path() + "/new.txt") +
+                       R"(,"content":"blocked"})")});
+    REQUIRE(w_ro.size() == 1U);
+    CHECK(w_ro[0].success);
+    REQUIRE(prompts.size() == 1U);
+    CHECK(prompts[0].category == ToolCategory::kEditOutsideWorkspace);
+    CHECK_FALSE(prompts[0].outside_root_paths.empty());
+
+    prompts.clear();
+    auto e_ro = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq(
+            "e_ro", "edit",
+            R"({"path":)" +
+                pike::json::QuoteString(ro_dir.Path() + "/att.txt") +
+                R"(,"edits":[{"old_text":"attachment","new_text":"mutated"}]})")});
+    REQUIRE(e_ro.size() == 1U);
+    CHECK(e_ro[0].success);
+    REQUIRE(prompts.size() == 1U);
+    CHECK(prompts[0].category == ToolCategory::kEditOutsideWorkspace);
+
+    // Symlink inside extra_read_roots pointing outside fails closed as
+    // read_outside_workspace.
+    prompts.clear();
+    auto esc = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq("esc", "read",
+                   R"({"path":)" +
+                       pike::json::QuoteString(ro_dir.Path() + "/escape.txt") +
+                       "}")});
+    REQUIRE(esc.size() == 1U);
+    CHECK(esc[0].success);
+    REQUIRE(prompts.size() == 1U);
+    CHECK(prompts[0].category == ToolCategory::kReadOutsideWorkspace);
+
+    // When read_workspace == kAsk, reads in extra_read_roots classify as
+    // kReadWorkspace (with no outside_root_paths).
+    prompts.clear();
+    policy.read_workspace = PolicyDisposition::kAsk;
+    pipe.SetExecutionPolicy(policy);
+    auto r_ask = ExecuteBatchSync(
+        loop, pipe,
+        Reqs{EpReq("r_ask", "read",
+                   R"({"path":)" +
+                       pike::json::QuoteString(ro_dir.Path() + "/att.txt") +
+                       "}")});
+    REQUIRE(r_ask.size() == 1U);
+    CHECK(r_ask[0].success);
+    REQUIRE(prompts.size() == 1U);
+    CHECK(prompts[0].category == ToolCategory::kReadWorkspace);
+    CHECK(prompts[0].outside_root_paths.empty());
+  }
 }

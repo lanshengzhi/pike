@@ -690,7 +690,7 @@ TEST_CASE(
     bool saw_prompt = false;
     for (const auto& cmd : RequireArray(ws_same, "slash_commands")) {
       if (cmd.GetString("name") == "review" &&
-          cmd.GetString("kind") == "prompt_template") {
+          cmd.GetString("source") == "template") {
         saw_prompt = true;
       }
     }

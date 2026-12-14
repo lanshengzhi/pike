@@ -390,22 +390,6 @@ struct StreamedTurn {
   }
 };
 
-std::vector<pike::ai::ContentBlock> BuildUserContentBlocks(
-    const std::string& text, const std::vector<pike::ai::ImageBlock>& images) {
-  if (images.empty()) {
-    return {};
-  }
-  std::vector<pike::ai::ContentBlock> blocks;
-  blocks.reserve(1 + images.size());
-  if (!text.empty()) {
-    blocks.push_back(pike::ai::TextBlock{.text = text});
-  }
-  for (const auto& img : images) {
-    blocks.push_back(img);
-  }
-  return blocks;
-}
-
 AssistantTurnRecord BuildAssistantTurnRecord(
     const SessionCoordinator::Config& cfg, const StreamedTurn& turn,
     pike::ai::ThinkingLevel thinking, std::string_view stop_reason,
@@ -482,16 +466,11 @@ struct SessionCoordinator::Impl::PromptRun
     : std::enable_shared_from_this<PromptRun> {
   using Host = SessionCoordinator::Impl;
 
-  PromptRun(Host& host_ref, std::string turn_id_in, std::string prompt_in,
-            std::vector<pike::ai::ImageBlock> images_in = {})
+  PromptRun(Host& host_ref, std::string turn_id_in,
+            UserPromptRecord prompt_record_in)
       : host_handle(host_ref.lifetime.Weak()),
         turn_id(std::move(turn_id_in)),
-        prompt_record(UserPromptRecord{
-            .text = prompt_in,
-            .content_blocks =
-                prun_detail::BuildUserContentBlocks(prompt_in, images_in),
-            .timestamp_ms = detail::NowMs(),
-        }),
+        prompt_record(std::move(prompt_record_in)),
         recovery_config(
             detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
         compaction(host_ref.EffectiveCompactionConfig()) {}
@@ -702,7 +681,8 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   pike::ai::InferenceRequest BuildTurnRequest(
-      Host& host, std::span<const ConversationRecord> extra) const {
+      Host& host, std::span<const ConversationRecord> extra,
+      std::vector<std::string>* media_notices = nullptr) const {
     const ContextCompiler compiler;
     const ContextCompiler::Options opts{
         .fallback_tools = host.pipeline.ToolSchemas(),
@@ -711,6 +691,13 @@ struct SessionCoordinator::Impl::PromptRun
         .cache_retention = host.EffectiveCacheRetention(),
         .cache_scope = host.EffectivePromptCacheScope(),
         .cache_scope_override = host.config.prompt_cache_scope,
+        .read_media_blob =
+            [&host](std::string_view sha256) {
+              return host.ReadMediaBlob(sha256);
+            },
+        .active_model = host.models.Catalog().ResolveModel(host.config.model),
+        .active_protocol = host.ActiveProviderProtocol(),
+        .media_notices = media_notices,
     };
     pike::ai::InferenceRequest req;
     if (!extra.empty()) {
@@ -726,8 +713,9 @@ struct SessionCoordinator::Impl::PromptRun
     return req;
   }
 
-  pike::ai::InferenceRequest BuildTurnRequest(Host& host) const {
-    return BuildTurnRequest(host, CollectStagedRecords());
+  pike::ai::InferenceRequest BuildTurnRequest(
+      Host& host, std::vector<std::string>* media_notices = nullptr) const {
+    return BuildTurnRequest(host, CollectStagedRecords(), media_notices);
   }
 
   prun_detail::RecoveryDecision DecideRecovery(
@@ -908,11 +896,15 @@ struct SessionCoordinator::Impl::PromptRun
     std::vector<ConversationRecord> batch;
     batch.reserve(queued.size());
     for (const auto& item : queued) {
-      batch.push_back(UserPromptRecord{
-          .text = item.text,
-          .content_blocks =
-              prun_detail::BuildUserContentBlocks(item.text, item.images),
-          .timestamp_ms = detail::NowMs()});
+      const std::string raw = item.raw_text.empty() ? item.text : item.raw_text;
+      const std::string expanded =
+          (item.text != raw) ? item.text : std::string{};
+      batch.push_back(UserPromptRecord{.text = raw,
+                                       .expanded_text = expanded,
+                                       .invoked_skills = item.invoked_skills,
+                                       .template_name = item.template_name,
+                                       .attachments = item.attachments,
+                                       .timestamp_ms = detail::NowMs()});
     }
     out_err = FlushPendingAndAppend(host, batch);
     return true;
@@ -941,7 +933,20 @@ struct SessionCoordinator::Impl::PromptRun
     }
     auto self = shared_from_this();
     retries_used = 0;
-    current_request = BuildTurnRequest(*host);
+    std::vector<std::string> media_notices;
+    current_request = BuildTurnRequest(*host, &media_notices);
+    if (!media_notices.empty()) {
+      std::vector<pike::config::ResourceDiagnostic> diags;
+      diags.reserve(media_notices.size());
+      for (std::string& notice : media_notices) {
+        diags.push_back(pike::config::ResourceDiagnostic{
+            .severity = pike::config::DiagnosticSeverity::kWarning,
+            .scope = "media",
+            .message = std::move(notice),
+        });
+      }
+      host->PublishMediaDiagnostics(diags);
+    }
 
     while (!finished) {
       host = host_handle.Get();
@@ -1444,11 +1449,10 @@ SessionCoordinator::Impl::ActiveRunCacheRetention() const noexcept {
   return std::nullopt;
 }
 
-void SessionCoordinator::Impl::StartPromptRun(
-    std::string turn_id, std::string_view user_prompt,
-    std::vector<pike::ai::ImageBlock> images) {
-  auto run = std::make_shared<PromptRun>(
-      *this, std::move(turn_id), std::string{user_prompt}, std::move(images));
+void SessionCoordinator::Impl::StartPromptRun(std::string turn_id,
+                                              UserPromptRecord prompt_record) {
+  auto run = std::make_shared<PromptRun>(*this, std::move(turn_id),
+                                         std::move(prompt_record));
   active_run = run;
   run->Start();
 }

@@ -245,11 +245,17 @@ class SessionCoordinator {
     // submissions with kInvalidArgument.
     std::size_t max_queued_prompts{64};
     // Optional resource loader configuration enabling `/reload`, `/trust`,
-    // `/skill:<name>`, and prompt template expansion inside the coordinator.
+    // structured `invoked_skills[]`, and prompt template expansion inside the
+    // coordinator.
     std::optional<pike::config::ResourceLoaderOptions> resources{};
     // Optional pre-loaded initial resource snapshot (avoids duplicate startup
     // disk reads when SessionChannel resolves resources before Open()).
     std::optional<pike::config::ResourceSnapshot> initial_resources{};
+    // Optional data directory for `<data_dir>/blobs/<sha256>` MediaBlobStore.
+    // When empty, persisted sessions default to `DefaultDataDir()` while pure
+    // `InMemory` sessions keep attachment blobs in memory without touching
+    // disk.
+    std::string data_dir{};
     // Optional session-scoped MCP host configuration. Defaults to `kDisabled`.
     SessionMcpConfig mcp{};
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES

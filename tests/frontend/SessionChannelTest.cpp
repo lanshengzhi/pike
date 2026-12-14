@@ -298,13 +298,19 @@ TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
             }) != nullptr);
   CHECK(
       FindRecord<session::UserPromptRecord>(ch->Snapshot(), [](const auto& p) {
-        return p.text == "Hello Pike World from pike!";
+        return p.text == R"(/greet "Pike World")" &&
+               p.template_name == std::optional<std::string>{"greet"} &&
+               p.expanded_text == "Hello Pike World from pike!";
       }) != nullptr);
-  REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "/skill:proj-skill check"})
+  REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "check",
+                                           .invoked_skills = {"proj-skill"}})
               .has_value());
   CHECK(
       FindRecord<session::UserPromptRecord>(ch->Snapshot(), [](const auto& p) {
-        return p.text.find("<skill name=\"proj-skill\"") != std::string::npos;
+        return p.text == "check" &&
+               p.invoked_skills == std::vector<std::string>{"proj-skill"} &&
+               p.expanded_text.find("<skill name=\"proj-skill\"") !=
+                   std::string::npos;
       }) != nullptr);
 
   const std::string trusted = dir.Path() + "/trusted",

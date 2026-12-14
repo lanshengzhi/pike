@@ -157,6 +157,19 @@ struct JsonValueCodec<pike::ai::ContentBlock> {
       };
       return Ok();
     }
+    if (type == "document") {
+      pike::ai::DocumentBlock doc{
+          .media_type = std::string{view.GetString("media_type").value_or("")},
+          .data_base64 =
+              std::string{view.GetString("data_base64").value_or("")},
+          .filename = std::string{view.GetString("filename").value_or("")},
+      };
+      if (const auto pc = view.GetUint64("page_count"); pc.has_value()) {
+        doc.page_count = static_cast<std::uint32_t>(*pc);
+      }
+      out = std::move(doc);
+      return Ok();
+    }
     return Fail(ErrorCode::kInvalidArgument, "unknown content block type");
   }
 
@@ -316,6 +329,10 @@ struct JsonStruct<pike::session::UserPromptRecord> {
     using T = pike::session::UserPromptRecord;
     return std::make_tuple(
         Field("text", &T::text),
+        Field("expanded_text", &T::expanded_text, {.omit_empty = true}),
+        Field("invoked_skills", &T::invoked_skills, {.omit_empty = true}),
+        Field("template_name", &T::template_name),
+        Field("attachments", &T::attachments, {.omit_empty = true}),
         Field("content_blocks", &T::content_blocks, {.omit_empty = true}),
         Field("timestamp_ms", &T::timestamp_ms));
   }

@@ -38,6 +38,7 @@ constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/scoped-models", "configure models in the quick-cycle list", true},
     {"/session", "show current session statistics", true},
     {"/settings", "open interactive settings", true},
+    {"/skills", "list or invoke available skills", false},
     {"/thinking", "set or pick the thinking level", true},
     {"/tree", "navigate the session branch tree", false},
     {"/trust", "manage project trust for this workspace", false},

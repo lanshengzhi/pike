@@ -55,7 +55,13 @@ struct PolicyEvaluation {
 
 // Evaluates a `ToolApprovalRequest` against the declarative `ExecutionPolicy`
 // and active ephemeral `SessionGrant`s. Session grants only satisfy `kAsk`
-// and never override `kDeny`.
+// and never override `kDeny`. The mutable overload also promotes read targets
+// inside `policy.extra_read_roots` to `kReadWorkspace` before any approval
+// prompt is emitted.
+[[nodiscard]] PolicyEvaluation EvaluateToolApprovalRequestDetailed(
+    const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
+    ToolApprovalRequest& request);
+
 [[nodiscard]] PolicyEvaluation EvaluateToolApprovalRequestDetailed(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
     const ToolApprovalRequest& request);

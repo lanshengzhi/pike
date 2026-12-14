@@ -117,20 +117,6 @@ constexpr std::uint64_t kMaxIdleTtlMs =
   return std::chrono::milliseconds{static_cast<std::int64_t>(total_ms)};
 }
 
-struct DaemonImageWire {
-  std::string data{};
-  std::string mime_type{};
-
-  static constexpr auto JsonFields() noexcept {
-    using pike::json::Field;
-    using T = DaemonImageWire;
-    return std::tuple{
-        Field("data", &T::data),
-        Field("mime_type", &T::mime_type),
-    };
-  }
-};
-
 struct DaemonRequestWire {
   std::optional<std::string> id{};
   std::string type{};
@@ -147,7 +133,6 @@ struct DaemonRequestWire {
   bool defer_snapshot_until_initialize{false};
   std::string prompt{};
   std::vector<std::string> prompts{};
-  std::vector<DaemonImageWire> images{};
   bool force{false};
   bool refresh{false};
   bool stream_events{false};
@@ -189,7 +174,6 @@ struct DaemonRequestWire {
               &T::defer_snapshot_until_initialize),
         Field("prompt", &T::prompt),
         Field("prompts", &T::prompts),
-        Field("images", &T::images),
         Field("force", &T::force),
         Field("refresh", &T::refresh),
         Field("stream_events", &T::stream_events),
@@ -678,15 +662,9 @@ std::string BuildDaemonPrintRunRequest(const PrintOptions& options,
   if (!session_key.empty()) w.Field("key", session_key);
   w.Field("stream_events", json_mode);
   w.StrArrayField("prompts", options.prompts);
-  if (!options.initial_images.empty()) {
-    w.BeginArray("images");
-    for (const auto& img : options.initial_images) {
-      w.BeginObject();
-      w.Field("data", img.data);
-      w.Field("mime_type", img.mime_type);
-      w.EndObject();
-    }
-    w.EndArray();
+  if (!options.initial_attachments.empty()) {
+    w.Key("attachments");
+    pike::json::ToJson(w, options.initial_attachments);
   }
   w.Key("session_spec");
   pike::json::ToJson(w, spec);
@@ -2123,11 +2101,6 @@ struct DaemonServer::Impl {
     const auto sit = sessions.find(key);
     if (sit == sessions.end() || !clients.contains(cid)) return;
 
-    std::vector<pike::ai::ImageBlock> first_images;
-    first_images.reserve(req.images.size());
-    for (const auto& img : req.images) {
-      first_images.push_back({.data = img.data, .mime_type = img.mime_type});
-    }
     const std::string first_prompt = batch_prompts[0];
     ResidentSession& sess = *sit->second;
     sess.attached_client_id = cid;
@@ -2145,7 +2118,7 @@ struct DaemonServer::Impl {
     ScheduleIdleSweep();
     const auto submitted = sess.channel->Submit(pike::session::SessionCommand{
         pike::session::SubmitPrompt{.prompt = first_prompt,
-                                    .images = std::move(first_images),
+                                    .attachments = req.attachments,
                                     .reject_if_busy = true}});
     if (!weak.Alive()) return;
     if (!submitted.has_value()) {

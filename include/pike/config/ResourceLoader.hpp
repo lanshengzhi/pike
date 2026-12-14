@@ -69,6 +69,41 @@ struct KeybindingsResource {
   bool operator==(const KeybindingsResource&) const = default;
 };
 
+// Single declarative Headless Slash Command Registry entry exposed via both
+// ReadResources (`ReadModel`) and `daemon_workspace_snapshot` /
+// `pike probe --json` (ADR-0009).
+struct SlashCommandDescriptor {
+  std::string name{};
+  std::string description{};
+  std::optional<std::string> input_hint{};
+  // "builtin" | "template"
+  std::string source{};
+  // "builtin" | "user" | "project" | "explicit"
+  std::string scope{};
+  std::string file_path{};
+
+  bool operator==(const SlashCommandDescriptor&) const = default;
+};
+
+struct BuiltSlashCommandRegistry {
+  std::vector<SlashCommandDescriptor> commands{};
+  std::vector<ResourceDiagnostic> diagnostics{};
+};
+
+// Returns true when `name` (without leading '/') is a built-in headless
+// session slash command (`compact`, `trust`, `reload`).
+[[nodiscard]] bool IsBuiltinHeadlessSlashCommand(
+    std::string_view name) noexcept;
+
+// Builds the declarative Headless Slash Command Registry from built-in session
+// commands plus loaded Prompt Templates. Built-in commands take strict
+// precedence over same-named Prompt Templates (emitting a warning diagnostic),
+// and collisions between Prompt Templates and user-invocable Skills also emit
+// a warning diagnostic.
+[[nodiscard]] BuiltSlashCommandRegistry BuildSlashCommandRegistry(
+    const std::vector<PromptTemplate>& prompt_templates,
+    const std::vector<Skill>& skills);
+
 struct ResourceLoaderOptions {
   std::string cwd{};
   std::string config_dir{};
@@ -108,6 +143,7 @@ struct ResourceSnapshot {
   std::vector<std::string> append_system_prompt_source_paths{};
   std::vector<Skill> skills{};
   std::vector<PromptTemplate> prompt_templates{};
+  std::vector<SlashCommandDescriptor> slash_commands{};
   std::vector<ThemeResource> themes{};
   KeybindingsResource keybindings{};
   std::vector<ResourceDiagnostic> diagnostics{};
@@ -126,6 +162,7 @@ class ResourceLoader {
   // Clears any CLI `--approve` / `--no-approve` override so an explicit
   // `/trust` decision persists and takes effect on subsequent reloads.
   void ClearCliTrustOverride();
+  void SetDisabledSkills(std::vector<std::string> disabled_skills);
   [[nodiscard]] const ResourceSnapshot& snapshot() const noexcept {
     return snapshot_;
   }

@@ -15,6 +15,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/FileLock.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
@@ -409,6 +410,11 @@ class ContextCompiler {
     pike::ai::CacheRetention cache_retention{pike::ai::CacheRetention::kShort};
     pike::ai::PromptCacheScope cache_scope{pike::ai::PromptCacheScope::kPrefix};
     std::optional<pike::ai::PromptCacheScope> cache_scope_override{};
+    std::function<pike::Result<std::string>(std::string_view sha256)>
+        read_media_blob{};
+    std::optional<pike::ai::ModelInfo> active_model{};
+    std::optional<pike::ai::ProviderProtocol> active_protocol{};
+    std::vector<std::string>* media_notices{nullptr};
   };
 
   [[nodiscard]] pike::ai::InferenceRequest Compile(
@@ -627,8 +633,7 @@ struct SessionCoordinator::Impl {
   // Implemented in src/session/PromptRun.cpp.
   [[nodiscard]] std::optional<pike::ai::CacheRetention>
   ActiveRunCacheRetention() const noexcept;
-  void StartPromptRun(std::string turn_id, std::string_view user_prompt,
-                      std::vector<pike::ai::ImageBlock> images = {});
+  void StartPromptRun(std::string turn_id, UserPromptRecord prompt_record);
   void StartResumeRun(std::string turn_id);
   void CancelActiveRun();
   void ShutdownActiveRun();
@@ -660,12 +665,29 @@ struct SessionCoordinator::Impl {
   void PublishTurnTelemetryIfChanged(
       std::optional<std::string_view> preferred_turn_id = std::nullopt);
   void FinishReloadWithSnapshot(pike::config::ResourceSnapshot next);
-  [[nodiscard]] std::string ExpandUserPrompt(std::string_view text);
+  struct PreparedPrompt {
+    std::string raw_text{};
+    std::string expanded_text{};
+    std::vector<std::string> invoked_skills{};
+    std::optional<std::string> template_name{};
+    std::vector<pike::MediaRef> attachments{};
+    std::vector<pike::config::ResourceDiagnostic> media_diagnostics{};
+  };
+  [[nodiscard]] Result<PreparedPrompt> PreparePromptSubmission(
+      const SubmitPrompt& command);
+  [[nodiscard]] Result<pike::MediaRef> StoreMediaBytes(
+      std::span<const std::uint8_t> bytes, std::string filename);
+  [[nodiscard]] Result<std::string> ReadMediaBlob(
+      std::string_view sha256) const;
+  void PublishMediaDiagnostics(
+      const std::vector<pike::config::ResourceDiagnostic>& diagnostics);
+  [[nodiscard]] std::optional<pike::ai::ProviderProtocol>
+  ActiveProviderProtocol() const;
   void PublishSessionReplaced(std::string reason,
                               std::string forked_editor_text = {});
   void PublishQueue(std::vector<QueuedPrompt> prompts);
   void ClearAllQueuedPrompts();
-  Result<void> EnqueuePrompt(const SubmitPrompt& command);
+  Result<void> EnqueuePrompt(PreparedPrompt prepared, PromptDelivery delivery);
   void MaybeStartNextQueuedPrompt();
   void CancelInFlightMcpWork();
   void OnCatalogUpdated();
@@ -721,6 +743,7 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitExportSession(const ExportSession& command);
   Result<void> SubmitSetProjectTrust(const SetProjectTrust& command);
   Result<void> SubmitReloadResources(const ReloadResources& command);
+  Result<void> SubmitSetDisabledSkills(const SetDisabledSkills& command);
   Result<void> SubmitManageMcp(const ManageMcp& command);
   Result<void> SubmitReconcileMcpServers(const ReconcileMcpServers& command);
   void StartNextReconcile();
@@ -744,6 +767,9 @@ struct SessionCoordinator::Impl {
   pike::ai::ThinkingLevel baseline_thinking{pike::ai::ThinkingLevel::kOff};
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
+  std::vector<std::string> active_disabled_skills{};
+  std::optional<pike::MediaBlobStore> media_blob_store{};
+  std::unordered_map<std::string, std::string> memory_blobs{};
   std::optional<bool> session_trust_override{};
   std::uint64_t reload_generation{0};
   std::unique_ptr<McpRuntime> mcp{};

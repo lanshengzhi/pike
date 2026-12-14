@@ -1295,3 +1295,154 @@ TEST_CASE(
 
   client.Close();
 }
+
+TEST_CASE(
+    "Host Protocol E2E: ADR-0009 extra_read_roots, attachments, "
+    "invoked_skills, set_disabled_skills, and slash_commands") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  TempDir ro_dir;
+  WriteFile(ro_dir.Path() + "/note.txt", "ro-content\n");
+  // Valid 1x1 PNG file in ro_dir.
+  static constexpr std::uint8_t kPng[] = {
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+      0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+  const std::string png_path = ro_dir.Path() + "/img.png";
+  WriteFile(png_path,
+            std::string{reinterpret_cast<const char*>(kPng), sizeof(kPng)});
+
+  WriteFileWithParents(
+      cli.Root() + "/.pike/skills/review-skill/SKILL.md",
+      "---\nname: review-skill\ndescription: Review helper\n"
+      "display-name: Review Helper\nshort-description: Reviews diffs\n---\n"
+      "SKILL_BODY_TEXT");
+  WriteFileWithParents(
+      cli.Root() + "/.pike/prompts/explain.md",
+      "---\ndescription: Explain code\nargument-hint: <file>\n---\n"
+      "Explain $1");
+
+  const std::string sse_dir = cli.Root() + "/mock_sse";
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse", MakeMockSimpleText("handled turn 1"));
+
+  const auto env = cli.Env({
+      "PIKE_MOCK_SSE_DIR=" + sse_dir,
+      "PIKE_MOCK_MODELS=[{\"id\":\"mock-mm\",\"provider\":\"mock\","
+      "\"context_window\":128000,\"input_modalities\":[\"text\",\"image\","
+      "\"document\"]}]",
+  });
+
+  HostTestClient client{loop};
+  REQUIRE(client.SpawnStdio({"--mode", "host", "--no-mcp", "--approve",
+                             "--provider", "mock", "--model", "mock/mock-mm"},
+                            env, cli.Root()));
+
+  client.SendRequest("init-1", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "full");
+  });
+  REQUIRE(ParseJson(client.WaitResponse("init-1")).GetBool("success") == true);
+  const auto snap0 =
+      RequireField(ParseJson(client.WaitEvent("snapshot")), "snapshot");
+  const auto res0 = RequireField(snap0, "resources");
+  CHECK_FALSE(res0.Contains("enable_skill_commands"));
+
+  // get_commands returns Headless Slash Command Registry (compact, trust,
+  // reload + explain template; no /skill: entries).
+  client.SendRequest("cmds-1", "get_commands");
+  const auto cmds_resp = ParseJson(client.WaitResponse("cmds-1"));
+  REQUIRE(cmds_resp.GetBool("success") == true);
+  bool saw_compact = false, saw_trust = false, saw_reload = false,
+       saw_explain = false, saw_legacy_skill = false;
+  for (const auto& c :
+       RequireArray(RequireField(cmds_resp, "data"), "commands")) {
+    const auto name = c.GetString("name").value_or("");
+    const auto src = c.GetString("source").value_or("");
+    if (name == "compact" && src == "builtin" &&
+        c.GetString("input_hint") == "[instructions]") {
+      saw_compact = true;
+    }
+    if (name == "trust" && src == "builtin") saw_trust = true;
+    if (name == "reload" && src == "builtin") saw_reload = true;
+    if (name == "explain" && src == "template" &&
+        c.GetString("input_hint") == "<file>") {
+      saw_explain = true;
+    }
+    if (name.starts_with("skill:")) saw_legacy_skill = true;
+  }
+  CHECK(saw_compact);
+  CHECK(saw_trust);
+  CHECK(saw_reload);
+  CHECK(saw_explain);
+  CHECK_FALSE(saw_legacy_skill);
+
+  // set_execution_policy round-trips `extra_read_roots`.
+  client.SendRequest("pol-1", "set_execution_policy", [&](json::Writer& w) {
+    w.BeginObject("policy");
+    w.Field("preset", "auto_accept_edits");
+    w.StrArrayField("extra_read_roots",
+                    std::vector<std::string>{ro_dir.Path()});
+    w.EndObject();
+  });
+  const auto pol_resp = ParseJson(client.WaitResponse("pol-1"));
+  REQUIRE(pol_resp.GetBool("success") == true);
+  const auto pol_data = RequireField(RequireField(pol_resp, "data"), "policy");
+  REQUIRE(RequireArray(pol_data, "extra_read_roots").size() == 1U);
+
+  // submit_prompt with attachments[] (path) + invoked_skills[].
+  client.SendRequest("p-1", "submit_prompt", [&](json::Writer& w) {
+    w.Field("prompt", "check image");
+    w.BeginArray("attachments");
+    w.BeginObject();
+    w.Field("path", png_path);
+    w.EndObject();
+    w.EndArray();
+    w.StrArrayField("invoked_skills", std::vector<std::string>{"review-skill"});
+  });
+  REQUIRE(ParseJson(client.WaitResponse("p-1")).GetBool("success") == true);
+  const auto fin = ParseJson(client.WaitPatch("run_finished"));
+  CHECK(JsonPath(fin, "patch").GetString("outcome") == "completed");
+
+  // Full snapshot UserPromptRecord carries lightweight `attachments` MediaRef
+  // (zero inline base64), raw `text`, `invoked_skills`, and `expanded_text`.
+  client.SendRequest("snap-1", "get_snapshot", [](json::Writer& w) {
+    w.Field("history_projection", "full");
+  });
+  const auto snap1 =
+      JsonPath(ParseJson(client.WaitResponse("snap-1")), "data", "snapshot");
+  bool verified_user = false;
+  for (const auto& rec : RequireArray(snap1, "records")) {
+    if (rec.GetString("type") != "user") continue;
+    CHECK(rec.GetString("text") == "check image");
+    CheckHas(std::string{rec.GetString("expanded_text").value_or("")},
+             "SKILL_BODY_TEXT");
+    CHECK_FALSE(rec.Contains("content_blocks"));
+    const auto atts = RequireArray(rec, "attachments");
+    REQUIRE(atts.size() == 1U);
+    CHECK(atts[0].GetString("mime_type") == "image/png");
+    CHECK(atts[0].GetString("filename") == "img.png");
+    CHECK_FALSE(atts[0].Contains("data"));
+    verified_user = true;
+  }
+  CHECK(verified_user);
+
+  // set_disabled_skills disables `review-skill` mid-session and rejects future
+  // invocation cleanly.
+  client.SendRequest("dis-1", "set_disabled_skills", [](json::Writer& w) {
+    w.StrArrayField("disabled_skills",
+                    std::vector<std::string>{"review-skill"});
+  });
+  const auto dis_resp = ParseJson(client.WaitResponse("dis-1"));
+  REQUIRE(dis_resp.GetBool("success") == true);
+
+  client.SendRequest("p-2", "submit_prompt", [](json::Writer& w) {
+    w.Field("prompt", "retry disabled skill");
+    w.StrArrayField("invoked_skills", std::vector<std::string>{"review-skill"});
+  });
+  const auto p2_resp = ParseJson(client.WaitResponse("p-2"));
+  CHECK(p2_resp.GetBool("success") == false);
+
+  client.Close();
+}

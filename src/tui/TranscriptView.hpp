@@ -88,6 +88,8 @@ struct TranscriptRenderOptions {
   const LiveUserBashState* live_user_bash{nullptr};
   const std::unordered_map<std::string, std::uint64_t>* active_tool_elapsed_ms{
       nullptr};
+  const std::unordered_map<std::string, std::string>* inline_media_blobs{
+      nullptr};
   int tail_only_min_rows{0};
 };
 

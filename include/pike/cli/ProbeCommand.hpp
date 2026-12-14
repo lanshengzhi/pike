@@ -193,9 +193,12 @@ struct ProbeProjectTrustWire {
 struct ProbeSkillWire {
   std::string name{};
   std::string description{};
+  std::string display_name{};
+  std::string short_description{};
   std::string file_path{};
   std::string scope{};
   bool disable_model_invocation{false};
+  bool user_invocable{true};
 
   bool operator==(const ProbeSkillWire&) const = default;
 
@@ -205,9 +208,12 @@ struct ProbeSkillWire {
     return std::tuple{
         Field("name", &T::name),
         Field("description", &T::description),
+        Field("display_name", &T::display_name, {.omit_empty = true}),
+        Field("short_description", &T::short_description, {.omit_empty = true}),
         Field("file_path", &T::file_path),
         Field("scope", &T::scope),
         Field("disable_model_invocation", &T::disable_model_invocation),
+        Field("user_invocable", &T::user_invocable),
     };
   }
 };
@@ -215,10 +221,10 @@ struct ProbeSkillWire {
 struct ProbeSlashCommandWire {
   std::string name{};
   std::string description{};
-  std::string kind{};
+  std::optional<std::string> input_hint{};
+  std::string source{};
   std::string scope{};
   std::string file_path{};
-  std::optional<std::string> argument_hint{};
 
   bool operator==(const ProbeSlashCommandWire&) const = default;
 
@@ -228,10 +234,10 @@ struct ProbeSlashCommandWire {
     return std::tuple{
         Field("name", &T::name),
         Field("description", &T::description),
-        Field("kind", &T::kind),
-        Field("scope", &T::scope),
+        Field("input_hint", &T::input_hint),
+        Field("source", &T::source),
+        Field("scope", &T::scope, {.omit_empty = true}),
         Field("file_path", &T::file_path, {.omit_empty = true}),
-        Field("argument_hint", &T::argument_hint),
     };
   }
 };

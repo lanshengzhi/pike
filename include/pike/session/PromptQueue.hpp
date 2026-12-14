@@ -1,8 +1,9 @@
 #pragma once
 
-#include "pike/ai/ModelMessage.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,11 +28,13 @@ enum class PromptDelivery : std::uint8_t {
 struct QueuedPrompt {
   std::uint64_t id{0};
   PromptDelivery delivery{PromptDelivery::kSteer};
+  // Immutable expanded prompt text (or raw text when no expansion applied).
   std::string text{};
-  // Original submitted text, retained so queue rebuilding can re-submit it
-  // without expanding an already-expanded skill or prompt template again.
+  // Original raw submitted text.
   std::string raw_text{};
-  std::vector<pike::ai::ImageBlock> images{};
+  std::vector<std::string> invoked_skills{};
+  std::optional<std::string> template_name{};
+  std::vector<pike::MediaRef> attachments{};
   bool operator==(const QueuedPrompt&) const = default;
 };
 

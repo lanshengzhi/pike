@@ -174,7 +174,7 @@ class TuiController final {
   void AfterEditorEdit();
   void ClearEditor();
   void ClearPendingImages() noexcept {
-    pending_images_.clear();
+    pending_attachments_.clear();
     pending_image_meta_.clear();
   }
   void StageInitialImages();
@@ -230,7 +230,8 @@ class TuiController final {
   void CycleModel(int delta);
   void SelectModelByPattern(const std::string& pattern);
   void SubmitPromptLine(const std::string& line,
-                        pike::session::PromptDelivery delivery);
+                        pike::session::PromptDelivery delivery,
+                        std::vector<std::string> invoked_skills = {});
   void SubmitEditorPrompt(pike::session::PromptDelivery delivery);
   void HandleSlash(const std::string& line,
                    pike::session::PromptDelivery delivery);
@@ -409,10 +410,11 @@ class TuiController final {
   std::string launch_workspace_root_{};
   std::size_t spinner_frame_index_{0};
 
-  std::vector<pike::ai::ImageBlock> pending_images_{};
+  std::vector<pike::AttachmentInput> pending_attachments_{};
   std::vector<PendingImageMeta> pending_image_meta_{};
+  std::unordered_map<std::string, std::string> inline_media_blobs_{};
   std::deque<std::string> pending_initial_messages_{};
-  std::vector<pike::ai::ImageBlock> pending_initial_images_{};
+  std::vector<pike::AttachmentInput> pending_initial_attachments_{};
   bool clipboard_read_in_flight_{false};
   std::uint64_t clipboard_paste_generation_{0};
   std::uint64_t clipboard_write_generation_{0};

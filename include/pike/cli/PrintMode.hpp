@@ -1,7 +1,7 @@
 #pragma once
 
-#include "pike/ai/ModelMessage.hpp"
 #include "pike/frontend/SessionChannel.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -19,8 +19,8 @@ enum class PrintOutputMode : std::uint8_t {
 
 struct BuiltPrompts {
   std::vector<std::string> prompts{};
-  // Image attachments decoded from `@path` arguments, attached to `prompts[0]`.
-  std::vector<pike::ai::ImageBlock> initial_images{};
+  // Image and PDF attachments from `@path` arguments, attached to `prompts[0]`.
+  std::vector<pike::AttachmentInput> initial_attachments{};
 };
 
 struct PrintOptions {
@@ -29,8 +29,8 @@ struct PrintOptions {
   PrintOutputMode output_mode{PrintOutputMode::kText};
   // Ordered prompts for one print invocation.
   std::vector<std::string> prompts{};
-  // Image attachments from `@image` arguments attached to `prompts[0]`.
-  std::vector<pike::ai::ImageBlock> initial_images{};
+  // Image and PDF attachments from `@file` arguments attached to `prompts[0]`.
+  std::vector<pike::AttachmentInput> initial_attachments{};
   // Shared runtime/session/resource/model CLI options.
   pike::frontend::SessionChannel::Options runtime{};
 };

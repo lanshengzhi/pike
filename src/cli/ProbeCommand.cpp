@@ -732,40 +732,25 @@ pike::Task<pike::Result<ProbeWorkspaceWire>> EvaluateWorkspaceSnapshot(
     ws.skills.push_back(ProbeSkillWire{
         .name = s.name,
         .description = s.description,
+        .display_name = s.display_name,
+        .short_description = s.short_description,
         .file_path = s.file_path,
         .scope = std::string{ResourceScopeName(s.scope)},
         .disable_model_invocation = s.disable_model_invocation,
+        .user_invocable = s.user_invocable,
     });
   }
 
-  ws.slash_commands.push_back(ProbeSlashCommandWire{
-      .name = "compact",
-      .description = "Compact conversation history",
-      .kind = "builtin",
-      .scope = "builtin",
-      .argument_hint = "[instructions]",
-  });
-
-  for (const auto& pt : snap.prompt_templates) {
+  ws.slash_commands.reserve(snap.slash_commands.size());
+  for (const auto& sc : snap.slash_commands) {
     ws.slash_commands.push_back(ProbeSlashCommandWire{
-        .name = pt.name,
-        .description = pt.description,
-        .kind = "prompt_template",
-        .scope = std::string{ResourceScopeName(pt.scope)},
-        .file_path = pt.file_path,
-        .argument_hint = pt.argument_hint,
+        .name = sc.name,
+        .description = sc.description,
+        .input_hint = sc.input_hint,
+        .source = sc.source,
+        .scope = sc.scope,
+        .file_path = sc.file_path,
     });
-  }
-  if (snap.settings.merged.tui.enable_skill_commands) {
-    for (const auto& s : snap.skills) {
-      ws.slash_commands.push_back(ProbeSlashCommandWire{
-          .name = "skill:" + s.name,
-          .description = s.description,
-          .kind = "skill",
-          .scope = std::string{ResourceScopeName(s.scope)},
-          .file_path = s.file_path,
-      });
-    }
   }
 
   // Only populate `workspace_models` when a TRUSTED `<cwd>/.pike/config.json`

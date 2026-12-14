@@ -63,7 +63,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
       .output_mode = plan.json_mode ? pike::cli::PrintOutputMode::kJson
                                     : pike::cli::PrintOutputMode::kText,
       .prompts = std::move(built->prompts),
-      .initial_images = std::move(built->initial_images),
+      .initial_attachments = std::move(built->initial_attachments),
       .runtime = std::move(plan.runtime),
   };
   if (plan.daemon_mode != pike::cli::DaemonRoutingMode::kOff) {
@@ -93,7 +93,7 @@ int DispatchTui(pike::cli::CliPlan& plan) {
       .use_theme = std::move(plan.use_theme),
       .open_resume_picker = plan.open_resume_picker,
       .initial_messages = std::move(built->prompts),
-      .initial_images = std::move(built->initial_images),
+      .initial_attachments = std::move(built->initial_attachments),
       .verbose = plan.verbose,
   });
 }

@@ -545,8 +545,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             assign(next.session_locator, v.session_locator);
             if (v.user_settings) {
               next.resources.settings = *v.user_settings;
-              next.resources.enable_skill_commands =
-                  v.user_settings->tui.enable_skill_commands;
             }
           },
           [&](const RunFinished& v) {
@@ -987,32 +985,14 @@ std::vector<ForkableUserMessage> ListForkableUserMessages(
   return out;
 }
 
-std::vector<ResourceCommand> ListResourceCommands(const ReadModelBase& base) {
-  std::vector<ResourceCommand> out;
-  out.reserve(2U + base.resources.prompt_templates.size() +
-              (base.resources.enable_skill_commands
-                   ? base.resources.skills.size()
-                   : 0U));
-  out.push_back({.name = "compact",
-                 .description = "Compact conversation history",
-                 .file_path = {},
-                 .source = ResourceCommandSource::kBuiltin});
-  for (const pike::config::PromptTemplate& pt :
-       base.resources.prompt_templates) {
-    out.push_back({.name = pt.name,
-                   .description = pt.description,
-                   .file_path = pt.file_path,
-                   .source = ResourceCommandSource::kPrompt});
+std::vector<pike::config::SlashCommandDescriptor> ListResourceCommands(
+    const ReadModelBase& base) {
+  if (!base.resources.slash_commands.empty()) {
+    return base.resources.slash_commands;
   }
-  if (base.resources.enable_skill_commands) {
-    for (const pike::config::Skill& s : base.resources.skills) {
-      out.push_back({.name = "skill:" + s.name,
-                     .description = s.description,
-                     .file_path = s.file_path,
-                     .source = ResourceCommandSource::kSkill});
-    }
-  }
-  return out;
+  return pike::config::BuildSlashCommandRegistry(
+             base.resources.prompt_templates, base.resources.skills)
+      .commands;
 }
 
 // ---- ReadModelBroker --------------------------------------------------------

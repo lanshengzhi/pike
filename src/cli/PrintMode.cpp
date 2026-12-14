@@ -12,6 +12,7 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/PipeFramer.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -27,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -62,8 +64,8 @@ int RunPrintPromptBatch(pike::frontend::SessionChannel& channel,
     current = {};
     run_done_op = channel.Loop().CreateOp();
     pike::session::SubmitPrompt cmd{.prompt = options.prompts[i]};
-    if (i == 0 && !options.initial_images.empty()) {
-      cmd.images = options.initial_images;
+    if (i == 0 && !options.initial_attachments.empty()) {
+      cmd.attachments = options.initial_attachments;
     }
     if (const auto admitted =
             channel.Submit(pike::session::SessionCommand{std::move(cmd)});
@@ -138,7 +140,8 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
   }
 
   for (const auto& path : file_paths) {
-    auto content = pike::ReadFileToString(pike::config::ExpandTilde(path));
+    const std::string resolved_path = pike::config::ResolvePath(path);
+    auto content = pike::ReadFileToString(resolved_path);
     if (!content) {
       return Fail(ErrorCode::kIoError, "cannot read @file '" + path +
                                            "': " + content.error().message);
@@ -147,17 +150,31 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
     const auto bytes = std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(content->data()),
         content->size());
-    if (const auto mime = pike::DetectSupportedImageMimeType(bytes)) {
-      built.initial_images.push_back(
-          {.data = pike::Base64Encode(bytes), .mime_type = *mime});
-      const auto dims = pike::ParseImageDimensions(bytes, *mime);
-      first_prompt +=
-          pike::StrCat({"<file name=\"", path, "\">",
-                        dims ? pike::StrCat({"[Image dimensions: ",
-                                             std::to_string(dims->width), "x",
-                                             std::to_string(dims->height), "]"})
-                             : std::string{},
-                        "</file>\n"});
+    if (const auto mime = pike::DetectSupportedMediaMimeType(bytes)) {
+      const std::string filename =
+          std::filesystem::path{resolved_path}.filename().string();
+      built.initial_attachments.push_back(pike::AttachmentInput{
+          .path = resolved_path,
+          .mime_type = mime,
+          .filename = filename.empty() ? path : filename,
+      });
+      if (*mime == "application/pdf") {
+        const auto pages = pike::EstimatePdfPageCount(bytes);
+        first_prompt += pike::StrCat(
+            {"<file name=\"", path, "\">",
+             pages ? pike::StrCat({"[PDF pages: ", std::to_string(*pages), "]"})
+                   : std::string{"[PDF attachment]"},
+             "</file>\n"});
+      } else {
+        const auto dims = pike::ParseImageDimensions(bytes, *mime);
+        first_prompt += pike::StrCat(
+            {"<file name=\"", path, "\">",
+             dims ? pike::StrCat(
+                        {"[Image dimensions: ", std::to_string(dims->width),
+                         "x", std::to_string(dims->height), "]"})
+                  : std::string{},
+             "</file>\n"});
+      }
       continue;
     }
     first_prompt += pike::StrCat(
@@ -174,7 +191,7 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
       built.prompts.push_back(std::move(messages[i]));
     }
   } else if (pike::HasNonWhitespace(first_prompt) ||
-             !built.initial_images.empty()) {
+             !built.initial_attachments.empty()) {
     built.prompts.push_back(std::move(first_prompt));
   }
   return built;

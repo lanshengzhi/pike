@@ -3,7 +3,9 @@
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
+#include "pike/config/AgentPaths.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Version.hpp"
 
 #include <algorithm>
@@ -170,6 +172,84 @@ std::vector<std::string> RenderContentImages(
                                        max_cols, proto, opts.cell_dims, kid));
   }
   return out;
+}
+
+std::vector<std::string> RenderUserAttachmentRefs(
+    const std::vector<pike::MediaRef>& attachments,
+    const std::string& record_id, int width, const Theme& theme,
+    const TranscriptRenderOptions& opts,
+    std::unordered_map<std::string, std::uint32_t>& image_ids,
+    std::uint32_t& next_kitty_id) {
+  std::vector<std::string> out;
+  const ImageProtocol proto =
+      opts.show_images ? opts.caps.images : ImageProtocol::kNone;
+  const int max_cols =
+      std::clamp(opts.image_width_cells, 8, std::max(8, width - 2));
+  for (std::size_t att_idx = 0; att_idx < attachments.size(); ++att_idx) {
+    const pike::MediaRef& att = attachments[att_idx];
+    const std::string label = !att.filename.empty() ? att.filename : att.sha256;
+    if (att.mime_type == "application/pdf") {
+      std::string badge =
+          "[PDF: " + label +
+          (att.page_count ? (" (" + std::to_string(*att.page_count) + "p)")
+                          : std::string{}) +
+          "]";
+      out.push_back(theme.Fg(ThemeToken::kAccent, std::move(badge)));
+      continue;
+    }
+    std::optional<std::string> raw_bytes;
+    if (proto != ImageProtocol::kNone) {
+      if (opts.inline_media_blobs != nullptr) {
+        if (const auto it = opts.inline_media_blobs->find(att.sha256);
+            it != opts.inline_media_blobs->end()) {
+          raw_bytes = it->second;
+        }
+      }
+      if (!raw_bytes.has_value()) {
+        if (auto data_dir = pike::config::DefaultDataDir();
+            data_dir.has_value() && !data_dir->empty()) {
+          pike::MediaBlobStore store{*data_dir};
+          if (auto read_res = store.ReadBytes(att.sha256);
+              read_res.has_value()) {
+            raw_bytes = std::move(*read_res);
+          }
+        }
+      }
+    }
+    if (raw_bytes.has_value()) {
+      const std::span<const std::uint8_t> bytes{
+          reinterpret_cast<const std::uint8_t*>(raw_bytes->data()),
+          raw_bytes->size()};
+      int px_w = 0, px_h = 0;
+      if (const auto d = pike::ParseImageDimensions(bytes, att.mime_type)) {
+        px_w = static_cast<int>(d->width);
+        px_h = static_cast<int>(d->height);
+      }
+      std::uint32_t& kid =
+          image_ids["user_att:" + record_id + "#" + std::to_string(att_idx)];
+      if (kid == 0 && proto == ImageProtocol::kKitty) {
+        kid = next_kitty_id++;
+        if (next_kitty_id == 0) next_kitty_id = 1;
+      }
+      AppendMoved(out, RenderInlineImageLines(
+                           pike::Base64Encode(bytes), att.mime_type, px_w, px_h,
+                           max_cols, proto, opts.cell_dims, kid));
+    } else {
+      out.push_back(theme.Fg(ThemeToken::kAccent, "[Image: " + label + "]"));
+    }
+  }
+  return out;
+}
+
+std::string FormatUserPromptDisplay(const pike::session::UserPromptRecord& v) {
+  if (v.invoked_skills.empty()) return v.text;
+  std::string badge = "[skills: ";
+  for (std::size_t i = 0; i < v.invoked_skills.size(); ++i) {
+    if (i > 0) badge += ", ";
+    badge += v.invoked_skills[i];
+  }
+  badge += "]";
+  return v.text.empty() ? badge : (badge + "\n" + v.text);
 }
 
 std::string FormatGroupedInt(std::int64_t value) {
@@ -1003,8 +1083,9 @@ std::vector<std::string> TranscriptView::RenderRecord(
         if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
           std::vector<std::string> out;
           const auto layout = ComputeOutputLayout(opts.output_pad, width);
-          if (!TrimAscii(v.text).empty()) {
-            if (auto md = RenderMarkdownLines(v.text, layout.content_w, theme,
+          const std::string display = FormatUserPromptDisplay(v);
+          if (!TrimAscii(display).empty()) {
+            if (auto md = RenderMarkdownLines(display, layout.content_w, theme,
                                               MakeMdOpts(opts));
                 !md.empty()) {
               out = RenderBoxedLines(
@@ -1012,6 +1093,11 @@ std::vector<std::string> TranscriptView::RenderRecord(
                   theme.FgSgr(ThemeToken::kUserMessageText), theme);
               ApplyOsc133Zone(out);
             }
+          }
+          if (!v.attachments.empty()) {
+            AppendMoved(out, RenderUserAttachmentRefs(
+                                 v.attachments, record_id, width, theme, opts,
+                                 image_ids_, next_kitty_image_id_));
           }
           if (!v.content_blocks.empty()) {
             AppendMoved(out, RenderContentImages(

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "pike/ai/ModelMessage.hpp"
 #include "pike/frontend/SessionChannel.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 
 #include <optional>
 #include <string>
@@ -27,10 +27,10 @@ struct TuiOptions {
   // Initial prompt messages auto-submitted in order once the TUI starts
   // (populated from CLI positional and expanded `@file` arguments).
   std::vector<std::string> initial_messages{};
-  // Image attachments decoded from CLI `@image` arguments, attached to
-  // `initial_messages[0]` (or staged as pending draft images when
+  // Image and PDF attachments from CLI `@file` arguments, attached to
+  // `initial_messages[0]` (or staged as pending draft attachments when
   // `initial_messages` is empty).
-  std::vector<pike::ai::ImageBlock> initial_images{};
+  std::vector<pike::AttachmentInput> initial_attachments{};
   // Force verbose startup header and loaded resources (overrides quietStartup).
   bool verbose{false};
   // When true, open the in-TUI Project Trust selector immediately on startup.

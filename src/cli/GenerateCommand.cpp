@@ -872,7 +872,7 @@ pike::frontend::SessionChannel::Options BuildInvestigateChannelOptions(
   policy.mcp_read_only = pike::tools::PolicyDisposition::kDeny;
   policy.mcp_mutating = pike::tools::PolicyDisposition::kDeny;
   policy.other_dynamic = pike::tools::PolicyDisposition::kDeny;
-  policy.extra_roots = inv.extra_read_roots;
+  policy.extra_read_roots = inv.extra_read_roots;
   policy.preset = "read_only_investigate";
 
   pike::frontend::SessionSpec spec{};
@@ -1046,20 +1046,20 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
       auto channel,
       pike::frontend::SessionChannel::OpenOnLoop(loop, std::move(ch_opts)));
 
-  std::vector<pike::ai::ImageBlock> initial_images;
+  std::vector<pike::AttachmentInput> initial_attachments;
   std::string prompt_text = request.prompt;
   std::vector<std::string> warnings = loaded_attachments.warnings;
   for (const auto& att : loaded_attachments.items) {
-    if (!att.is_pdf && !att.omitted_for_budget) {
-      initial_images.push_back(pike::ai::ImageBlock{
+    if (!att.omitted_for_budget && !att.data_base64.empty()) {
+      initial_attachments.push_back(pike::AttachmentInput{
           .data = att.data_base64,
           .mime_type = att.ref.mime_type,
+          .filename = att.ref.filename,
       });
     } else if (att.is_pdf) {
       prompt_text += "\n[PDF attachment: " + att.ref.filename + "]";
-      warnings.push_back(
-          "PDF attachment '" + att.ref.filename +
-          "' passed as text note during read-only investigation");
+    } else {
+      prompt_text += "\n[Image attachment: " + att.ref.filename + "]";
     }
   }
 
@@ -1070,7 +1070,7 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
   const InvestigateRunOutcome run_out =
       co_await pike::AwaitAsyncOp<InvestigateRunOutcome>(
           [bridge, prompt_text = std::move(prompt_text),
-           initial_images = std::move(initial_images)](
+           initial_attachments = std::move(initial_attachments)](
               auto on_complete) mutable -> pike::AsyncOp {
             bridge->on_complete = std::move(on_complete);
             bridge->sub = bridge->channel->Subscribe(
@@ -1081,7 +1081,7 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
             const auto submitted =
                 bridge->channel->Submit(pike::session::SubmitPrompt{
                     .prompt = std::move(prompt_text),
-                    .images = std::move(initial_images),
+                    .attachments = std::move(initial_attachments),
                 });
             if (!submitted.has_value()) {
               bridge->result.finished = true;

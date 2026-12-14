@@ -657,4 +657,24 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
     CHECK(rec.GetString("provider") == "local_anth");
     CHECK(rec.GetString("model") == "local_anth/claude-local");
   }
+
+  SUBCASE(
+      "BuildPrintInput turns @pdf and @image into AttachmentInput entries") {
+    TempDir dir;
+    const std::string pdf_path = dir.Path() + "/doc.pdf";
+    WriteFile(pdf_path,
+              "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+              "2 0 obj\n<< /Type /Pages /Count 2 >>\nendobj\n%%EOF\n");
+    const std::vector<std::string> pos = {"@" + pdf_path, "summarize pdf"};
+    const auto built = pike::cli::BuildPrintInput(pos, {});
+    REQUIRE(built.has_value());
+    REQUIRE(built->prompts.size() == 1U);
+    CheckHas(built->prompts[0], "[PDF pages: 2]");
+    REQUIRE(built->initial_attachments.size() == 1U);
+    CHECK(built->initial_attachments[0].mime_type ==
+          std::optional<std::string>{"application/pdf"});
+    CHECK(built->initial_attachments[0].filename ==
+          std::optional<std::string>{"doc.pdf"});
+    CHECK(built->initial_attachments[0].path.has_value());
+  }
 }

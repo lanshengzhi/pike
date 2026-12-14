@@ -1,5 +1,6 @@
 #include "McpHttpFixtures.hpp"
 #include "TestDsl.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <unistd.h>
 
@@ -1739,5 +1740,389 @@ TEST_CASE(
            m.content.find(
                "<model>\nYou are powered by the model GPT-5 (id: gpt-5, "
                "provider: openai).\n</model>") != std::string::npos;
+  }));
+}
+
+TEST_CASE(
+    "SessionCoordinator: ADR-0009 attachments, MediaBlobStore, lazy hydration, "
+    "and modality gating") {
+  auto make_png = []() {
+    // Valid 1x1 PNG header + IHDR + IEND bytes.
+    static constexpr std::uint8_t kBytes[] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+    return std::string{reinterpret_cast<const char*>(kBytes), sizeof(kBytes)};
+  };
+  auto make_pdf = [](std::uint32_t pages) {
+    return "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+           "2 0 obj\n<< /Type /Pages /Count " +
+           std::to_string(pages) + " >>\nendobj\n%%EOF\n";
+  };
+
+  SUBCASE(
+      "persists MediaRef-only blobs, deduplicates by sha256, hydrates lazily, "
+      "and degrades on missing blob") {
+    SessionTestFixture f;
+    auto& [loop, ws, pipe] = f;
+    TempSessionDir sdir;
+    TempDir data_dir;
+
+    const std::string png_bytes = make_png();
+    const std::string pdf_bytes = make_pdf(3);
+    const std::string png_path = ws.Path() + "/pic.png";
+    const std::string pdf_path = ws.Path() + "/spec.pdf";
+    WriteFile(png_path, png_bytes);
+    WriteFile(pdf_path, pdf_bytes);
+    const std::string png_b64 = Base64Encode(std::span<const std::uint8_t>{
+        reinterpret_cast<const std::uint8_t*>(png_bytes.data()),
+        png_bytes.size()});
+
+    ModelInfo mm_model{
+        .id = "mm-1",
+        .provider = "anthropic",
+        .input_modalities = {InputModality::kText, InputModality::kImage,
+                             InputModality::kDocument},
+        .context_window = 200000,
+        .input_modalities_provenance = MetadataProvenance::kDeclared,
+    };
+    ModelInfo text_only_model{
+        .id = "text-1",
+        .provider = "anthropic",
+        .input_modalities = {InputModality::kText},
+        .context_window = 200000,
+        .input_modalities_provenance = MetadataProvenance::kDeclared,
+    };
+    auto rt = ModelRuntime::CreateMock(
+        {.turns = {TextTurn("saw both"), TextTurn("missing handled"),
+                   TextTurn("text-only replay")},
+         .models = {mm_model, text_only_model}});
+
+    auto coord = OpenDurableSession(
+        loop, rt, pipe, SessionOpenSpec::New("", sdir.path()),
+        {.model = "mm-1", .data_dir = data_dir.Path()});
+
+    // Submit duplicate PNG (once by path, once inline) + PDF by path.
+    REQUIRE(SubmitPromptAndWait(
+                loop, *coord,
+                SubmitPrompt{
+                    .prompt = "inspect attachments",
+                    .attachments =
+                        {
+                            AttachmentInput{.path = png_path},
+                            AttachmentInput{.data = png_b64,
+                                            .mime_type = "image/png",
+                                            .filename = "dup.png"},
+                            AttachmentInput{.path = pdf_path},
+                        },
+                })
+                .has_value());
+
+    // ReadModel UserPromptRecord persists ONLY MediaRef (deduplicated to 2) and
+    // zero inline content_blocks!
+    const auto* rec_entry = FindRecord<UserPromptRecord>(
+        coord->Snapshot(), [](const UserPromptRecord& u) {
+          return u.text == "inspect attachments";
+        });
+    REQUIRE(rec_entry != nullptr);
+    const auto& urec = std::get<UserPromptRecord>(*rec_entry->record);
+    CHECK(urec.content_blocks.empty());
+    REQUIRE(urec.attachments.size() == 2U);
+    CHECK(urec.attachments[0].mime_type == "image/png");
+    CHECK(urec.attachments[0].filename == "pic.png");
+    CHECK(urec.attachments[1].mime_type == "application/pdf");
+    CHECK(urec.attachments[1].filename == "spec.pdf");
+    CHECK(urec.attachments[1].page_count == std::optional<std::uint32_t>{3U});
+
+    // Blobs exist on disk in MediaBlobStore under `<data_dir>/blobs/<sha256>`.
+    MediaBlobStore blob_store{data_dir.Path()};
+    CHECK(blob_store.Contains(urec.attachments[0].sha256));
+    CHECK(blob_store.Contains(urec.attachments[1].sha256));
+
+    // Turn 1 inference request hydrated both ImageBlock and DocumentBlock.
+    const auto reqs1 = rt.Inference().RecordedRequests();
+    REQUIRE(reqs1.size() == 1U);
+    bool saw_img = false, saw_doc = false;
+    for (const auto& msg : reqs1[0].messages) {
+      for (const auto& blk : msg.content_blocks) {
+        if (const auto* ib = std::get_if<ImageBlock>(&blk)) {
+          saw_img = (ib->mime_type == "image/png" && ib->data == png_b64);
+        } else if (const auto* db = std::get_if<DocumentBlock>(&blk)) {
+          saw_doc = (db->media_type == "application/pdf" &&
+                     db->filename == "spec.pdf" &&
+                     db->page_count == std::optional<std::uint32_t>{3U} &&
+                     !db->data_base64.empty());
+        }
+      }
+    }
+    CHECK(saw_img);
+    CHECK(saw_doc);
+
+    // Delete the PNG blob on disk and run turn 2: historical turn 1 must
+    // degrade gracefully to `[Attachment unavailable: pic.png]` while PDF still
+    // hydrates!
+    const auto png_blob_path = blob_store.BlobPath(urec.attachments[0].sha256);
+    REQUIRE(png_blob_path.has_value());
+    std::error_code rm_ec;
+    REQUIRE(std::filesystem::remove(*png_blob_path, rm_ec));
+    REQUIRE(PromptSync(loop, *coord, "follow up").has_value());
+
+    const auto reqs2 = rt.Inference().RecordedRequests();
+    REQUIRE(reqs2.size() == 2U);
+    bool saw_unavailable = false;
+    bool saw_doc_still = false;
+    for (const auto& msg : reqs2[1].messages) {
+      if (msg.content.find("[Attachment unavailable: pic.png]") !=
+          std::string::npos) {
+        saw_unavailable = true;
+      }
+      for (const auto& blk : msg.content_blocks) {
+        if (std::holds_alternative<DocumentBlock>(blk)) {
+          saw_doc_still = true;
+        }
+      }
+    }
+    CHECK(saw_unavailable);
+    CHECK(saw_doc_still);
+
+    // Switch to text-only model mid-session and run turn 3: historical replay
+    // replaces unsupported image/PDF with compact text placeholders!
+    REQUIRE(coord->Submit(SwitchModel{.model = "text-1"}).has_value());
+    REQUIRE(PromptSync(loop, *coord, "after switch").has_value());
+    const auto reqs3 = rt.Inference().RecordedRequests();
+    REQUIRE(reqs3.size() == 3U);
+    bool saw_img_omitted = false, saw_pdf_omitted = false, any_media = false;
+    for (const auto& msg : reqs3[2].messages) {
+      if (msg.content.find(
+              "[Image omitted: model does not support image input]") !=
+          std::string::npos) {
+        saw_img_omitted = true;
+      }
+      if (msg.content.find(
+              "[PDF omitted: model does not support document input]") !=
+          std::string::npos) {
+        saw_pdf_omitted = true;
+      }
+      for (const auto& blk : msg.content_blocks) {
+        if (std::holds_alternative<ImageBlock>(blk) ||
+            std::holds_alternative<DocumentBlock>(blk)) {
+          any_media = true;
+        }
+      }
+    }
+    CHECK(saw_img_omitted);
+    CHECK(saw_pdf_omitted);
+    CHECK_FALSE(any_media);
+  }
+
+  SUBCASE(
+      "new-submission modality gating: declared text-only fails media-only, "
+      "strips mixed with notice, unknown provenance passes through") {
+    SessionTestFixture f;
+    auto& [loop, ws, pipe] = f;
+    const std::string png_path = ws.Path() + "/shot.png";
+    WriteFile(png_path, make_png());
+
+    ModelInfo declared_text{
+        .id = "text-declared",
+        .provider = "anthropic",
+        .input_modalities = {InputModality::kText},
+        .context_window = 128000,
+        .input_modalities_provenance = MetadataProvenance::kDeclared,
+    };
+    ModelInfo unknown_model{
+        .id = "mystery-model",
+        .provider = "anthropic",
+        .input_modalities = {},
+        .context_window = 128000,
+        .input_modalities_provenance = MetadataProvenance::kUnknown,
+    };
+    auto rt = ModelRuntime::CreateMock(
+        {.turns = {TextTurn("mixed ok"), TextTurn("unknown ok")},
+         .models = {declared_text, unknown_model}});
+    auto coord = OpenInMemorySession(loop, rt, pipe, "s-mod-gate",
+                                     {.model = "text-declared"});
+
+    // Media-only prompt against declared text-only model fails fast!
+    CheckErr(coord->Submit(SubmitPrompt{
+                 .prompt = "   ",
+                 .attachments = {AttachmentInput{.path = png_path}},
+             }),
+             ErrorCode::kInvalidArgument);
+
+    // Mixed text+media strips inline image, preserves text + path reference,
+    // and emits a non-blocking `media` diagnostic!
+    REQUIRE(SubmitPromptAndWait(
+                loop, *coord,
+                SubmitPrompt{
+                    .prompt = "please check this screenshot",
+                    .attachments = {AttachmentInput{.path = png_path}},
+                })
+                .has_value());
+    const auto reqs1 = rt.Inference().RecordedRequests();
+    REQUIRE(reqs1.size() == 1U);
+    bool saw_text_ref = false, saw_img_block = false;
+    for (const auto& msg : reqs1[0].messages) {
+      if (msg.content.find("please check this screenshot") !=
+              std::string::npos &&
+          msg.content.find(png_path) != std::string::npos) {
+        saw_text_ref = true;
+      }
+      for (const auto& blk : msg.content_blocks) {
+        if (std::holds_alternative<ImageBlock>(blk)) saw_img_block = true;
+      }
+    }
+    CHECK(saw_text_ref);
+    CHECK_FALSE(saw_img_block);
+    CHECK(std::ranges::any_of(coord->Snapshot().resources.diagnostics,
+                              [](const config::ResourceDiagnostic& d) {
+                                return d.scope == "media";
+                              }));
+
+    // Unknown provenance model passes media through to upstream untouched!
+    REQUIRE(coord->Submit(SwitchModel{.model = "mystery-model"}).has_value());
+    REQUIRE(SubmitPromptAndWait(
+                loop, *coord,
+                SubmitPrompt{
+                    .prompt = "",
+                    .attachments = {AttachmentInput{.path = png_path}},
+                })
+                .has_value());
+    const auto reqs2 = rt.Inference().RecordedRequests();
+    REQUIRE(reqs2.size() == 2U);
+    bool saw_passthrough_img = false;
+    for (const auto& msg : reqs2[1].messages) {
+      for (const auto& blk : msg.content_blocks) {
+        if (std::holds_alternative<ImageBlock>(blk)) {
+          saw_passthrough_img = true;
+        }
+      }
+    }
+    CHECK(saw_passthrough_img);
+  }
+}
+
+TEST_CASE(
+    "SessionCoordinator: ADR-0009 invoked_skills, immutable expanded_text, "
+    "and set_disabled_skills") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+  TempDir cfg_dir;
+
+  const std::string s1_path = ws.Path() + "/.pike/skills/alpha/SKILL.md";
+  const std::string s2_path = ws.Path() + "/.pike/skills/beta/SKILL.md";
+  const std::string s3_path = ws.Path() + "/.pike/skills/off-at-open/SKILL.md";
+  const std::string tmpl_path = ws.Path() + "/.pike/prompts/audit.md";
+  WriteFileWithParents(s1_path,
+                       "---\nname: alpha\ndescription: Alpha skill\n---\n"
+                       "ALPHA_INSTRUCTIONS_V1");
+  WriteFileWithParents(s2_path,
+                       "---\nname: beta\ndescription: Beta skill\n---\n"
+                       "BETA_INSTRUCTIONS_V1");
+  WriteFileWithParents(s3_path,
+                       "---\nname: off-at-open\ndescription: Disabled\n---\n"
+                       "OFF_BODY");
+  WriteFileWithParents(tmpl_path, "---\ndescription: Audit\n---\nAUDIT_V1 $1");
+
+  auto rt = ModelRuntime::CreateMock(
+      {.turns = {TextTurn("t1"), TextTurn("t2"), TextTurn("t3")}});
+  auto coord = OpenInMemorySession(loop, rt, pipe, "s-skills",
+                                   {.model = "mock-model",
+                                    .resources = config::ResourceLoaderOptions{
+                                        .cwd = ws.Path(),
+                                        .config_dir = cfg_dir.Path(),
+                                        .project_trust_override = true,
+                                        .disabled_skills = {"off-at-open"},
+                                    }});
+
+  // Disabled skill at open is rejected in invoked_skills[] and omitted from
+  // ReadResources.skills.
+  CHECK(coord->Snapshot().resources.disabled_skills ==
+        std::vector<std::string>{"off-at-open"});
+  CheckErr(coord->Submit(SubmitPrompt{.prompt = "try",
+                                      .invoked_skills = {"off-at-open"}}),
+           ErrorCode::kInvalidArgument);
+  CheckErr(coord->Submit(SubmitPrompt{.prompt = "try",
+                                      .invoked_skills = {"does-not-exist"}}),
+           ErrorCode::kNotFound);
+
+  // Turn 1 invokes both `alpha` and prompt template `/audit target`.
+  REQUIRE(SubmitPromptAndWait(loop, *coord,
+                              SubmitPrompt{.prompt = "/audit target",
+                                           .invoked_skills = {"alpha"}})
+              .has_value());
+
+  const auto* gen1 = FindRecord<SessionGenesisRecord>(
+      coord->Snapshot(), [](const auto&) { return true; });
+  REQUIRE(gen1 != nullptr);
+  const std::string frozen_sys =
+      std::get<SessionGenesisRecord>(*gen1->record).frozen_system_prompt;
+  CheckHas(frozen_sys, "<name>alpha</name>");
+  CHECK(frozen_sys.find("off-at-open") == std::string::npos);
+
+  const auto* u1_entry = FindRecord<UserPromptRecord>(
+      coord->Snapshot(),
+      [](const UserPromptRecord& u) { return u.text == "/audit target"; });
+  REQUIRE(u1_entry != nullptr);
+  const auto& u1 = std::get<UserPromptRecord>(*u1_entry->record);
+  CHECK(u1.text == "/audit target");
+  CHECK(u1.invoked_skills == std::vector<std::string>{"alpha"});
+  CHECK(u1.template_name == std::optional<std::string>{"audit"});
+  CheckHas(u1.expanded_text, "ALPHA_INSTRUCTIONS_V1");
+  CheckHas(u1.expanded_text, "AUDIT_V1 target");
+
+  // Mutate SKILL.md and prompt template on disk AFTER turn 1, then run turn 2:
+  // replay of turn 1 MUST remain 100% immutable (KV-cache deterministic)!
+  WriteFile(s1_path,
+            "---\nname: alpha\ndescription: Alpha skill\n---\n"
+            "ALPHA_INSTRUCTIONS_V2");
+  WriteFile(tmpl_path, "---\ndescription: Audit\n---\nAUDIT_V2 $1");
+  REQUIRE(PromptSync(loop, *coord, "turn 2").has_value());
+  const auto reqs = rt.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 2U);
+  REQUIRE(reqs[1].messages.size() >= 3U);
+  CheckHas(reqs[1].messages[0].content, "ALPHA_INSTRUCTIONS_V1");
+  CheckHas(reqs[1].messages[0].content, "AUDIT_V1 target");
+  CHECK(reqs[1].messages[0].content.find("ALPHA_INSTRUCTIONS_V2") ==
+        std::string::npos);
+
+  // Mid-session SetDisabledSkills disables `beta`: updates disabled_skills,
+  // rejects `beta` in future invoked_skills[], appends RuntimeContextDelta
+  // WITHOUT mutating frozen SessionGenesis!
+  REQUIRE(coord
+              ->Submit(
+                  SetDisabledSkills{.disabled_skills = {"off-at-open", "beta"}})
+              .has_value());
+  CHECK(coord->Snapshot().resources.disabled_skills ==
+        std::vector<std::string>{"beta", "off-at-open"});
+  CheckErr(coord->Submit(
+               SubmitPrompt{.prompt = "try beta", .invoked_skills = {"beta"}}),
+           ErrorCode::kInvalidArgument);
+
+  const auto* delta_entry = FindRecord<RuntimeContextDeltaRecord>(
+      coord->Snapshot(), [](const RuntimeContextDeltaRecord& d) {
+        return d.kind == "disabled_skills_changed" &&
+               d.content.find("beta") != std::string::npos;
+      });
+  CHECK(delta_entry != nullptr);
+
+  // Frozen SessionGenesis is completely unchanged!
+  const auto* gen2 = FindRecord<SessionGenesisRecord>(
+      coord->Snapshot(), [](const auto&) { return true; });
+  REQUIRE(gen2 != nullptr);
+  CHECK(std::get<SessionGenesisRecord>(*gen2->record).frozen_system_prompt ==
+        frozen_sys);
+
+  // Turn 3 delivers the RuntimeContextDelta as a `<system_reminder>` while
+  // keeping `req.system == frozen_sys`.
+  REQUIRE(PromptSync(loop, *coord, "turn 3").has_value());
+  const auto reqs3 = rt.Inference().RecordedRequests();
+  REQUIRE(reqs3.size() == 3U);
+  CHECK(reqs3[2].system == frozen_sys);
+  CHECK(std::ranges::any_of(reqs3[2].messages, [](const auto& m) {
+    return m.role == MessageRole::kUser &&
+           m.content.find("<system_reminder>") != std::string::npos &&
+           m.content.find("beta") != std::string::npos;
   }));
 }

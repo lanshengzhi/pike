@@ -625,9 +625,83 @@ PolicyDisposition EvaluateDynamicRequest(
   return granted ? PolicyDisposition::kAllow : PolicyDisposition::kAsk;
 }
 
-}  // namespace
+std::vector<std::string> CanonicalizeReadOnlyRoots(
+    std::span<const std::string> extra_read_roots) {
+  std::vector<std::string> roots;
+  for (const std::string& raw : extra_read_roots) {
+    if (raw.empty()) {
+      continue;
+    }
+    auto resolved = pike::ResolvePathToCwd(raw);
+    if (!resolved.has_value()) {
+      continue;
+    }
+    std::array<char, PATH_MAX> buf{};
+    if (::realpath(resolved->c_str(), buf.data()) == nullptr) {
+      continue;
+    }
+    std::string canon = StripTrailingSlash(std::string{buf.data()});
+    if (std::find(roots.begin(), roots.end(), canon) == roots.end()) {
+      roots.push_back(std::move(canon));
+    }
+  }
+  return roots;
+}
 
-PolicyEvaluation EvaluateToolApprovalRequestDetailed(
+void ApplyExtraReadRootsToRequest(const ExecutionPolicy& policy,
+                                  ToolApprovalRequest& request) {
+  if ((request.category != ToolCategory::kReadOutsideWorkspace &&
+       request.category != ToolCategory::kReadWorkspace) ||
+      policy.extra_read_roots.empty() || request.outside_root_paths.empty()) {
+    return;
+  }
+  const std::vector<std::string> canonical_read_roots =
+      CanonicalizeReadOnlyRoots(policy.extra_read_roots);
+  if (canonical_read_roots.empty()) {
+    return;
+  }
+
+  std::vector<std::string> remaining_outside;
+  remaining_outside.reserve(request.outside_root_paths.size());
+  bool promoted_any = false;
+  for (const std::string& path : request.outside_root_paths) {
+    const std::optional<std::string> canon = CanonicalizePathFailClosed(path);
+    if (canon.has_value() && IsInsideAnyRoot(*canon, canonical_read_roots)) {
+      promoted_any = true;
+    } else {
+      remaining_outside.push_back(path);
+    }
+  }
+  if (!promoted_any) {
+    return;
+  }
+
+  request.touches_workspace = true;
+  request.outside_root_paths = std::move(remaining_outside);
+  std::erase_if(request.proposed_session_grants, [](const SessionGrant& g) {
+    return g.kind == SessionGrantKind::kOutsideReadDir;
+  });
+  for (const std::string& outside : request.outside_root_paths) {
+    if (const std::optional<std::string> canon =
+            CanonicalizePathFailClosed(outside);
+        canon.has_value()) {
+      const std::string dir = ParentDirectoryOf(*canon);
+      PushUniqueGrant(
+          request.proposed_session_grants,
+          SessionGrant{
+              .kind = SessionGrantKind::kOutsideReadDir,
+              .directory = dir,
+              .label = "Allow reads under " + dir + " for this session",
+          });
+    }
+  }
+  if (request.outside_root_paths.empty()) {
+    request.category = ToolCategory::kReadWorkspace;
+    request.reason = "Read inside allowed roots";
+  }
+}
+
+PolicyEvaluation EvaluateNormalizedRequest(
     const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
     const ToolApprovalRequest& request) {
   if (request.category == ToolCategory::kAutoAllowed ||
@@ -672,6 +746,28 @@ PolicyEvaluation EvaluateToolApprovalRequestDetailed(
       return {.disposition = PolicyDisposition::kAllow};
   }
   return {.disposition = PolicyDisposition::kDeny};
+}
+
+}  // namespace
+
+PolicyEvaluation EvaluateToolApprovalRequestDetailed(
+    const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
+    ToolApprovalRequest& request) {
+  ApplyExtraReadRootsToRequest(policy, request);
+  return EvaluateNormalizedRequest(policy, session_grants, request);
+}
+
+PolicyEvaluation EvaluateToolApprovalRequestDetailed(
+    const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
+    const ToolApprovalRequest& request) {
+  if ((request.category == ToolCategory::kReadOutsideWorkspace ||
+       request.category == ToolCategory::kReadWorkspace) &&
+      !policy.extra_read_roots.empty() && !request.outside_root_paths.empty()) {
+    ToolApprovalRequest normalized = request;
+    ApplyExtraReadRootsToRequest(policy, normalized);
+    return EvaluateNormalizedRequest(policy, session_grants, normalized);
+  }
+  return EvaluateNormalizedRequest(policy, session_grants, request);
 }
 
 PolicyDisposition EvaluateToolApprovalRequest(

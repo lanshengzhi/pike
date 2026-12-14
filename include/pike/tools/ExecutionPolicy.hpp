@@ -113,6 +113,12 @@ struct ExecutionPolicy {
   // (`[cwd, ...extra_roots]`). Every root is canonicalized via realpath;
   // invalid roots are ignored (fail closed).
   std::vector<std::string> extra_roots{};
+  // Additional read-only allowed roots beyond `[cwd, ...extra_roots]`.
+  // Reads (`read`, `grep`, `find`, `ls`, `read_many`) targeting paths inside
+  // `extra_read_roots` evaluate as `read_workspace`, while writes/edits
+  // (`write`, `edit`, `edit_many`) targeting paths only in `extra_read_roots`
+  // still evaluate as `edit_outside_workspace`.
+  std::vector<std::string> extra_read_roots{};
   // Per-MCP-server and per-tool authorization overrides.
   std::map<std::string, McpServerPolicyRule> mcp_server_rules{};
   // Top-level per-tool overrides (e.g., qualified MCP tool names). Cannot
@@ -124,15 +130,18 @@ struct ExecutionPolicy {
   std::string preset{};
 
   [[nodiscard]] static ExecutionPolicy FullAccess(
-      std::vector<std::string> extra_roots = {}) {
+      std::vector<std::string> extra_roots = {},
+      std::vector<std::string> extra_read_roots = {}) {
     ExecutionPolicy p{};
     p.extra_roots = std::move(extra_roots);
+    p.extra_read_roots = std::move(extra_read_roots);
     p.preset = "full_access";
     return p;
   }
 
   [[nodiscard]] static ExecutionPolicy AutoAcceptEdits(
-      std::vector<std::string> extra_roots = {}) {
+      std::vector<std::string> extra_roots = {},
+      std::vector<std::string> extra_read_roots = {}) {
     ExecutionPolicy p{};
     p.read_workspace = PolicyDisposition::kAllow;
     p.read_outside_workspace = PolicyDisposition::kAsk;
@@ -143,12 +152,14 @@ struct ExecutionPolicy {
     p.mcp_mutating = PolicyDisposition::kAsk;
     p.other_dynamic = PolicyDisposition::kAsk;
     p.extra_roots = std::move(extra_roots);
+    p.extra_read_roots = std::move(extra_read_roots);
     p.preset = "auto_accept_edits";
     return p;
   }
 
   [[nodiscard]] static ExecutionPolicy ApprovalRequired(
-      std::vector<std::string> extra_roots = {}) {
+      std::vector<std::string> extra_roots = {},
+      std::vector<std::string> extra_read_roots = {}) {
     ExecutionPolicy p{};
     p.read_workspace = PolicyDisposition::kAllow;
     p.read_outside_workspace = PolicyDisposition::kAsk;
@@ -159,6 +170,7 @@ struct ExecutionPolicy {
     p.mcp_mutating = PolicyDisposition::kAsk;
     p.other_dynamic = PolicyDisposition::kAsk;
     p.extra_roots = std::move(extra_roots);
+    p.extra_read_roots = std::move(extra_read_roots);
     p.preset = "approval_required";
     return p;
   }

@@ -17,6 +17,7 @@
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/PipeFramer.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -57,20 +58,6 @@
 
 namespace pike::cli {
 namespace host_wire {
-
-struct ImageBlockWire {
-  std::string data{};
-  std::string mime_type{};
-
-  static constexpr auto JsonFields() noexcept {
-    using pike::json::Field;
-    using T = ImageBlockWire;
-    return std::tuple{
-        Field("data", &T::data, {.required = true}),
-        Field("mime_type", &T::mime_type, {.required = true}),
-    };
-  }
-};
 
 struct EnvelopeWire {
   std::string type{};
@@ -131,7 +118,8 @@ struct GetSnapshotParamsWire {
 
 struct SubmitPromptParamsWire {
   std::string prompt{};
-  std::vector<ImageBlockWire> images{};
+  std::vector<pike::AttachmentInput> attachments{};
+  std::vector<std::string> invoked_skills{};
   std::optional<std::string> delivery{};
   bool reject_if_busy{false};
 
@@ -140,9 +128,21 @@ struct SubmitPromptParamsWire {
     using T = SubmitPromptParamsWire;
     return std::tuple{
         Field("prompt", &T::prompt),
-        Field("images", &T::images),
+        Field("attachments", &T::attachments),
+        Field("invoked_skills", &T::invoked_skills),
         Field("delivery", &T::delivery),
         Field("reject_if_busy", &T::reject_if_busy),
+    };
+  }
+};
+
+struct SetDisabledSkillsParamsWire {
+  std::vector<std::string> disabled_skills{};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    return std::tuple{
+        Field("disabled_skills", &SetDisabledSkillsParamsWire::disabled_skills),
     };
   }
 };
@@ -644,7 +644,10 @@ void WriteQueuedPrompt(pike::json::Writer& w,
   w.Field("id", q.id);
   w.Field("delivery", PromptDeliveryName(q.delivery));
   w.Field("text", q.text);
-  w.Field("image_count", q.images.size());
+  w.Field("attachment_count", q.attachments.size());
+  if (!q.invoked_skills.empty()) {
+    w.StrArrayField("invoked_skills", q.invoked_skills);
+  }
   w.EndObject();
 }
 
@@ -775,25 +778,48 @@ void WriteReadResources(pike::json::Writer& w,
   w.Field("project_trust_state", r.project_trust_state);
   w.Field("has_trust_requiring_resources", r.has_trust_requiring_resources);
   w.StrArrayField("detected_local_resources", r.detected_local_resources);
-  w.Field("enable_skill_commands", r.enable_skill_commands);
   w.Field("reload_generation", r.reload_generation);
   w.BeginArray("skills");
   for (const auto& s : r.skills) {
     w.BeginObject();
     w.Field("name", s.name);
     w.Field("description", s.description);
+    if (!s.display_name.empty()) w.Field("display_name", s.display_name);
+    if (!s.short_description.empty()) {
+      w.Field("short_description", s.short_description);
+    }
     w.Field("file_path", s.file_path);
     w.Field("scope", ResourceScopeName(s.scope));
+    w.Field("disable_model_invocation", s.disable_model_invocation);
+    w.Field("user_invocable", s.user_invocable);
     w.EndObject();
   }
   w.EndArray();
+  w.StrArrayField("disabled_skills", r.disabled_skills);
   w.BeginArray("prompt_templates");
   for (const auto& pt : r.prompt_templates) {
     w.BeginObject();
     w.Field("name", pt.name);
     w.Field("description", pt.description);
+    if (pt.argument_hint.has_value() && !pt.argument_hint->empty()) {
+      w.Field("argument_hint", *pt.argument_hint);
+    }
     w.Field("file_path", pt.file_path);
     w.Field("scope", ResourceScopeName(pt.scope));
+    w.EndObject();
+  }
+  w.EndArray();
+  w.BeginArray("slash_commands");
+  for (const auto& sc : r.slash_commands) {
+    w.BeginObject();
+    w.Field("name", sc.name);
+    w.Field("description", sc.description);
+    if (sc.input_hint.has_value() && !sc.input_hint->empty()) {
+      w.Field("input_hint", *sc.input_hint);
+    }
+    w.Field("source", sc.source);
+    if (!sc.scope.empty()) w.Field("scope", sc.scope);
+    if (!sc.file_path.empty()) w.Field("file_path", sc.file_path);
     w.EndObject();
   }
   w.EndArray();
@@ -2325,14 +2351,12 @@ struct HostSessionEndpoint::Impl {
           w.BeginObject();
           w.Field("name", c.name);
           w.Field("description", c.description);
-          w.Field("file_path", c.file_path);
-          w.Field(
-              "source",
-              c.source == pike::session::ResourceCommandSource::kSkill
-                  ? "skill"
-                  : (c.source == pike::session::ResourceCommandSource::kBuiltin
-                         ? "builtin"
-                         : "prompt"));
+          if (c.input_hint.has_value() && !c.input_hint->empty()) {
+            w.Field("input_hint", *c.input_hint);
+          }
+          w.Field("source", c.source);
+          if (!c.scope.empty()) w.Field("scope", c.scope);
+          if (!c.file_path.empty()) w.Field("file_path", c.file_path);
           w.EndObject();
         }
         w.EndArray();
@@ -2372,17 +2396,13 @@ struct HostSessionEndpoint::Impl {
           return;
         }
       }
-      std::vector<pike::ai::ImageBlock> imgs;
-      imgs.reserve(p.images.size());
-      for (const auto& img : p.images) {
-        imgs.push_back({.data = img.data, .mime_type = img.mime_type});
-      }
       const bool was_running =
           channel.Snapshot().status == pike::session::SessionStatus::kRunning;
       const auto st = channel.Submit(
           pike::session::SessionCommand{pike::session::SubmitPrompt{
               .prompt = std::move(p.prompt),
-              .images = std::move(imgs),
+              .attachments = std::move(p.attachments),
+              .invoked_skills = std::move(p.invoked_skills),
               .delivery = delivery,
               .reject_if_busy =
                   (cmd == "submit_prompt") ? p.reject_if_busy : false,
@@ -2623,6 +2643,29 @@ struct HostSessionEndpoint::Impl {
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Key("policy");
         pike::json::ToJson(w, channel.Snapshot().execution_policy);
+      });
+      return;
+    }
+
+    if (cmd == "set_disabled_skills") {
+      host_wire::SetDisabledSkillsParamsWire p{};
+      if (const auto st = pike::json::FromJsonString(
+              params_json, p, host_wire::kLenientDecodePolicy);
+          !st.has_value()) {
+        SendError(env.id, cmd, st.error());
+        return;
+      }
+      const auto st = channel.Submit(
+          pike::session::SessionCommand{pike::session::SetDisabledSkills{
+              .disabled_skills = std::move(p.disabled_skills)}});
+      if (!weak.Alive()) return;
+      if (!st.has_value()) {
+        SendError(env.id, cmd, st.error());
+        return;
+      }
+      SendOk(env.id, cmd, [&](pike::json::Writer& w) {
+        w.StrArrayField("disabled_skills",
+                        channel.Snapshot().resources.disabled_skills);
       });
       return;
     }

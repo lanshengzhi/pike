@@ -74,11 +74,12 @@ struct ReadResources {
   std::string project_trust_state{"undecided"};
   bool has_trust_requiring_resources{false};
   std::vector<std::string> detected_local_resources{};
-  bool enable_skill_commands{true};
   std::uint64_t reload_generation{0};
   std::vector<pike::config::ContextFile> context_files{};
   std::vector<pike::config::Skill> skills{};
+  std::vector<std::string> disabled_skills{};
   std::vector<pike::config::PromptTemplate> prompt_templates{};
+  std::vector<pike::config::SlashCommandDescriptor> slash_commands{};
   std::vector<pike::config::ThemeResource> themes{};
   pike::config::KeybindingsResource keybindings{};
   pike::config::Settings settings{};
@@ -758,23 +759,9 @@ struct ForkableUserMessage {
 [[nodiscard]] std::vector<ForkableUserMessage> ListForkableUserMessages(
     const ReadModelBase& base);
 
-enum class ResourceCommandSource : std::uint8_t {
-  kPrompt = 0,
-  kSkill,
-  kBuiltin,
-};
-
-// One slash-invocable prompt template or skill command derived from
-// ReadModelBase::resources.
-struct ResourceCommand {
-  std::string name{};
-  std::string description{};
-  std::string file_path{};
-  ResourceCommandSource source{ResourceCommandSource::kPrompt};
-  bool operator==(const ResourceCommand&) const = default;
-};
-
-[[nodiscard]] std::vector<ResourceCommand> ListResourceCommands(
-    const ReadModelBase& base);
+// Returns the declarative Headless Slash Command Registry derived from
+// ReadModelBase::resources (built-in headless commands + prompt templates).
+[[nodiscard]] std::vector<pike::config::SlashCommandDescriptor>
+ListResourceCommands(const ReadModelBase& base);
 
 }  // namespace pike::session

@@ -467,17 +467,24 @@ TEST_CASE("ReadModel queries: stats, last assistant, forkable, commands") {
     REQUIRE(fk.size() == 2);
     CHECK(fk[0].entry_id == "u_off");
     CHECK(fk[1].entry_id == "u_main");
-    base.resources.prompt_templates = {
-        {.name = "review", .file_path = "/r.md"}};
+    base.resources.prompt_templates = {{.name = "review",
+                                        .description = "Review code",
+                                        .argument_hint = "[files]",
+                                        .file_path = "/r.md"}};
     base.resources.skills = {{.name = "debug", .file_path = "/d.md"}};
-    base.resources.enable_skill_commands = true;
     const auto all_cmds = ListResourceCommands(base);
-    CHECK(all_cmds.size() == 3);
+    REQUIRE(all_cmds.size() == 4);
     CHECK(all_cmds[0].name == "compact");
-    CHECK(all_cmds[0].source == ResourceCommandSource::kBuiltin);
-    CHECK(all_cmds[1].name == "review");
-    base.resources.enable_skill_commands = false;
-    CHECK(ListResourceCommands(base).size() == 2);
+    CHECK(all_cmds[0].source == "builtin");
+    CHECK(all_cmds[0].input_hint ==
+          std::optional<std::string>{"[instructions]"});
+    CHECK(all_cmds[1].name == "trust");
+    CHECK(all_cmds[1].source == "builtin");
+    CHECK(all_cmds[2].name == "reload");
+    CHECK(all_cmds[2].source == "builtin");
+    CHECK(all_cmds[3].name == "review");
+    CHECK(all_cmds[3].source == "template");
+    CHECK(all_cmds[3].input_hint == std::optional<std::string>{"[files]"});
   }
 
   SUBCASE(

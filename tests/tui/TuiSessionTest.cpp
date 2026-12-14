@@ -1744,11 +1744,11 @@ TEST_CASE(
     const auto built = pike::cli::BuildPrintInput(pos, {});
     REQUIRE(built.has_value());
     REQUIRE(built->prompts.size() == 2U);
-    REQUIRE(built->initial_images.size() == 1U);
+    REQUIRE(built->initial_attachments.size() == 1U);
 
     TuiOptions opts = ModeOpts("fullscreen");
     opts.initial_messages = built->prompts;
-    opts.initial_images = built->initial_images;
+    opts.initial_attachments = built->initial_attachments;
 
     TuiHarness h{
         {ChatTurn("first reply"), ChatTurn("second reply")}, opts, 100, 28};
@@ -1821,8 +1821,8 @@ TEST_CASE(
     TuiOptions opts = ModeOpts("fullscreen");
     opts.use_theme = "light/dark";
     opts.initial_messages = {"show picture"};
-    opts.initial_images = {
-        ai::ImageBlock{.data = png_b64, .mime_type = "image/png"}};
+    opts.initial_attachments = {pike::AttachmentInput{
+        .data = png_b64, .mime_type = "image/png", .filename = "pic.png"}};
 
     TuiHarness h{{ChatTurn("nice pic")}, opts, 100, 30};
     // Startup emits DEC 2031 subscription and CSI 16t cell-size query.
@@ -2222,5 +2222,39 @@ TEST_CASE(
     CHECK(h.channel->Snapshot().cwd == cur_ws);
     CHECK(h.vt.Contains("reply from deleted dir"));
     CHECK(std::filesystem::is_regular_file(old_session_path, rm_ec));
+  }
+
+  SUBCASE("/skills invokes structured invoked_skills without legacy /skill:") {
+    TuiOptions opts = ModeOpts("fullscreen");
+    opts.runtime.spec.project_trust_override = true;
+    TuiHarness h{{ChatTurn("skill applied")}, opts, 100, 28};
+    WriteFileWithParents(
+        h.workspace.Path() + "/.pike/skills/triage/SKILL.md",
+        "---\nname: triage\ndescription: Triage helper\n---\nTRIAGE_BODY_99");
+    h.SubmitLine("/reload");
+    REQUIRE(h.WaitUntil(
+        [&] { return !h.channel->Snapshot().resources.skills.empty(); }));
+
+    // Legacy `/skill:triage` is NOT expanded and rejected as unknown command.
+    h.SubmitLine("/skill:triage hi");
+    CHECK(h.vt.Contains("unknown command /skill:triage"));
+
+    // Structured `/skills triage check bug` dispatches via invoked_skills[].
+    h.SubmitLine("/skills triage check bug");
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().prompt_runs == 1U &&
+             h.channel->Snapshot().turn_settled() &&
+             h.vt.Contains("skill applied");
+    }));
+    const auto reqs = h.channel->Models().Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 1U);
+    bool saw_skill = false;
+    for (const auto& msg : reqs[0].messages) {
+      if (msg.content.find("TRIAGE_BODY_99") != std::string::npos &&
+          msg.content.find("check bug") != std::string::npos) {
+        saw_skill = true;
+      }
+    }
+    CHECK(saw_skill);
   }
 }

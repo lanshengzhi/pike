@@ -1,5 +1,6 @@
 #include "SessionInternal.hpp"
 
+#include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/Sha256.hpp"
@@ -218,14 +219,237 @@ pike::ai::ModelMessage CompileAssistantTurn(const AssistantTurnRecord& rec) {
   return msg;
 }
 
-pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
+struct MediaHydrationState {
+  const ContextCompiler::Options& options;
+  bool known_modalities{false};
+  bool supports_image{true};
+  bool supports_document{true};
+  bool protocol_supports_document{true};
+  std::uint32_t active_pdf_pages{0};
+  std::size_t active_base64_bytes{0};
+
+  explicit MediaHydrationState(const ContextCompiler::Options& opts)
+      : options(opts) {
+    known_modalities = opts.active_model.has_value() &&
+                       opts.active_model->input_modalities_provenance !=
+                           pike::ai::MetadataProvenance::kUnknown;
+    if (known_modalities) {
+      supports_image = opts.active_model->SupportsImageInput();
+      supports_document = opts.active_model->SupportsDocumentInput();
+    }
+    if (opts.active_protocol.has_value() &&
+        *opts.active_protocol ==
+            pike::ai::ProviderProtocol::kOpenAiChatCompletions) {
+      protocol_supports_document = false;
+    }
+  }
+
+  void PushNotice(std::string msg) const {
+    if (options.media_notices != nullptr) {
+      options.media_notices->push_back(std::move(msg));
+    }
+  }
+};
+
+void AppendLineNote(std::string& dst, std::string_view note) {
+  if (note.empty()) {
+    return;
+  }
+  if (!dst.empty() && !dst.ends_with('\n')) {
+    dst.push_back('\n');
+  }
+  dst.append(note);
+}
+
+void FilterContentBlocksForModel(pike::ai::ModelMessage& msg,
+                                 MediaHydrationState& state) {
+  if (msg.content_blocks.empty()) {
+    return;
+  }
+  bool modified = false;
+  bool has_media = false;
+  std::vector<pike::ai::ContentBlock> out;
+  out.reserve(msg.content_blocks.size());
+  for (pike::ai::ContentBlock& blk : msg.content_blocks) {
+    if (auto* img = std::get_if<pike::ai::ImageBlock>(&blk)) {
+      if (!state.supports_image) {
+        out.push_back(pike::ai::TextBlock{
+            .text = "[Image omitted: model does not support image input]"});
+        modified = true;
+      } else {
+        state.active_base64_bytes += img->data.size();
+        out.push_back(std::move(*img));
+        has_media = true;
+      }
+    } else if (auto* doc = std::get_if<pike::ai::DocumentBlock>(&blk)) {
+      if (!state.supports_document) {
+        out.push_back(pike::ai::TextBlock{
+            .text = "[PDF omitted: model does not support document input]"});
+        modified = true;
+      } else if (!state.protocol_supports_document) {
+        out.push_back(pike::ai::TextBlock{
+            .text = "[PDF omitted: protocol does not support document input]"});
+        modified = true;
+      } else {
+        state.active_base64_bytes += doc->data_base64.size();
+        state.active_pdf_pages += doc->page_count.value_or(0U);
+        out.push_back(std::move(*doc));
+        has_media = true;
+      }
+    } else {
+      out.push_back(std::move(blk));
+    }
+  }
+  if (!modified) {
+    return;
+  }
+  if (!has_media) {
+    std::string flattened;
+    for (const pike::ai::ContentBlock& blk : out) {
+      if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+        AppendLineNote(flattened, tb->text);
+      }
+    }
+    msg.content = std::move(flattened);
+    msg.content_blocks.clear();
+  } else {
+    msg.content_blocks = std::move(out);
+  }
+}
+
+pike::ai::ModelMessage CompileUserPrompt(const UserPromptRecord& r,
+                                         MediaHydrationState& state) {
+  pike::ai::ModelMessage msg;
+  msg.role = pike::ai::MessageRole::kUser;
+  std::string text = !r.expanded_text.empty() ? r.expanded_text : r.text;
+
+  if (r.attachments.empty()) {
+    msg.content = std::move(text);
+    msg.content_blocks = r.content_blocks;
+    FilterContentBlocksForModel(msg, state);
+    return msg;
+  }
+
+  std::vector<pike::ai::ContentBlock> media_blocks;
+  media_blocks.reserve(r.attachments.size());
+  for (const pike::MediaRef& ref : r.attachments) {
+    const bool is_pdf = (ref.mime_type == "application/pdf");
+    const std::string label = !ref.filename.empty() ? ref.filename : ref.sha256;
+
+    if (!is_pdf && !state.supports_image) {
+      AppendLineNote(text,
+                     "[Image omitted: model does not support image input]");
+      continue;
+    }
+    if (is_pdf && !state.supports_document) {
+      AppendLineNote(text,
+                     "[PDF omitted: model does not support document input]");
+      continue;
+    }
+    if (is_pdf && !state.protocol_supports_document) {
+      AppendLineNote(text,
+                     "[PDF attachment: " + label +
+                         " (omitted: protocol does not support inline PDF)]");
+      state.PushNotice("PDF attachment '" + label +
+                       "' downgraded to text reference (protocol does not "
+                       "support inline PDF)");
+      continue;
+    }
+
+    const std::size_t est_b64 =
+        ((static_cast<std::size_t>(ref.byte_size) + 2U) / 3U) * 4U;
+    if (is_pdf) {
+      if (!ref.page_count.has_value()) {
+        AppendLineNote(text, "[PDF attachment: " + label +
+                                 " (omitted: unparseable page count)]");
+        state.PushNotice("PDF attachment '" + label +
+                         "' downgraded to text reference (unparseable PDF "
+                         "page count)");
+        continue;
+      }
+      if (state.active_pdf_pages + *ref.page_count > pike::kMaxActivePdfPages) {
+        AppendLineNote(text, "[PDF attachment: " + label +
+                                 " (omitted: exceeds 100-page active budget)]");
+        state.PushNotice("PDF attachment '" + label +
+                         "' downgraded to text reference (exceeds 100-page "
+                         "active PDF budget)");
+        continue;
+      }
+    }
+    if (state.active_base64_bytes + est_b64 > pike::kMaxActiveBase64Bytes) {
+      AppendLineNote(
+          text,
+          std::string{is_pdf ? "[PDF attachment: " : "[Image attachment: "} +
+              label + " (omitted: exceeds 24 MiB active budget)]");
+      state.PushNotice(
+          std::string{is_pdf ? "PDF attachment '" : "Image attachment '"} +
+          label +
+          "' downgraded to text reference (exceeds 24 MiB active "
+          "base64 budget)");
+      continue;
+    }
+
+    if (!state.options.read_media_blob) {
+      AppendLineNote(text, "[Attachment unavailable: " + label + "]");
+      continue;
+    }
+    auto raw = state.options.read_media_blob(ref.sha256);
+    if (!raw.has_value()) {
+      AppendLineNote(text, "[Attachment unavailable: " + label + "]");
+      state.PushNotice("Attachment unavailable: " + label);
+      continue;
+    }
+    std::string b64 = pike::Base64Encode(std::span<const std::uint8_t>{
+        reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()});
+    if (state.active_base64_bytes + b64.size() > pike::kMaxActiveBase64Bytes) {
+      AppendLineNote(
+          text,
+          std::string{is_pdf ? "[PDF attachment: " : "[Image attachment: "} +
+              label + " (omitted: exceeds 24 MiB active budget)]");
+      state.PushNotice(
+          std::string{is_pdf ? "PDF attachment '" : "Image attachment '"} +
+          label +
+          "' downgraded to text reference (exceeds 24 MiB active "
+          "base64 budget)");
+      continue;
+    }
+    state.active_base64_bytes += b64.size();
+    if (is_pdf) {
+      state.active_pdf_pages += ref.page_count.value_or(0U);
+      media_blocks.push_back(pike::ai::DocumentBlock{
+          .media_type = ref.mime_type,
+          .data_base64 = std::move(b64),
+          .filename = ref.filename,
+          .page_count = ref.page_count,
+      });
+    } else {
+      media_blocks.push_back(pike::ai::ImageBlock{
+          .data = std::move(b64),
+          .mime_type = ref.mime_type,
+      });
+    }
+  }
+
+  msg.content = text;
+  if (!media_blocks.empty()) {
+    msg.content_blocks.reserve(media_blocks.size() + (text.empty() ? 0U : 1U));
+    if (!text.empty()) {
+      msg.content_blocks.push_back(pike::ai::TextBlock{.text = text});
+    }
+    for (pike::ai::ContentBlock& blk : media_blocks) {
+      msg.content_blocks.push_back(std::move(blk));
+    }
+  }
+  return msg;
+}
+
+pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
+                                     MediaHydrationState& media_state) {
   pike::ai::ModelMessage msg;
   std::visit(
       pike::Overloaded{
           [&](const UserPromptRecord& r) {
-            msg.role = pike::ai::MessageRole::kUser;
-            msg.content = r.text;
-            msg.content_blocks = r.content_blocks;
+            msg = CompileUserPrompt(r, media_state);
           },
           [&](const RuntimeContextDeltaRecord& r) {
             msg.role = pike::ai::MessageRole::kUser;
@@ -238,6 +462,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
             msg.tool_call_id = r.tool_call_id;
             msg.content = r.content;
             msg.content_blocks = r.content_blocks;
+            FilterContentBlocksForModel(msg, media_state);
           },
           [&](const UserBashRecord& r) {
             msg.role = pike::ai::MessageRole::kUser;
@@ -248,6 +473,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
             msg.role = pike::ai::MessageRole::kUser;
             msg.content = r.text;
             msg.content_blocks = r.content_blocks;
+            FilterContentBlocksForModel(msg, media_state);
           },
           [&](const BranchSummaryRecord& r) {
             msg.role = pike::ai::MessageRole::kUser;
@@ -425,13 +651,14 @@ pike::ai::InferenceRequest CompileEntries(
     append_tools(options.fallback_tools);
   }
 
+  MediaHydrationState media_state{options};
   const std::size_t count = entries.size();
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
   const bool has_boundary = window.last_boundary < count;
   req.messages.reserve((has_boundary ? 1 : 0) + (count - window.span_start));
   if (has_boundary) {
     req.messages.push_back(
-        CompileRecord(*entries[window.last_boundary].record));
+        CompileRecord(*entries[window.last_boundary].record, media_state));
   }
 
   bool saw_elided_assistant = false;
@@ -460,7 +687,7 @@ pike::ai::InferenceRequest CompileEntries(
       }
       continue;
     }
-    pike::ai::ModelMessage compiled = CompileRecord(rec);
+    pike::ai::ModelMessage compiled = CompileRecord(rec, media_state);
     const bool coalesce =
         saw_elided_assistant && compiled.role == pike::ai::MessageRole::kUser &&
         !req.messages.empty() &&
@@ -976,6 +1203,28 @@ bool StartsTurn(const ConversationRecord& record) noexcept {
          std::holds_alternative<BranchSummaryRecord>(record);
 }
 
+std::string RenderUserPromptSummary(const UserPromptRecord& v) {
+  std::string text = "User: ";
+  const std::string& body = !v.expanded_text.empty() ? v.expanded_text : v.text;
+  if (!body.empty()) {
+    text += body;
+  } else {
+    for (const pike::ai::ContentBlock& blk : v.content_blocks) {
+      if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+        text += tb->text;
+      }
+    }
+  }
+  for (const pike::MediaRef& att : v.attachments) {
+    const std::string label = !att.filename.empty() ? att.filename : att.sha256;
+    AppendLineNote(text, std::string{att.mime_type == "application/pdf"
+                                         ? "[PDF attachment: "
+                                         : "[Image attachment: "} +
+                             label + "]");
+  }
+  return text;
+}
+
 std::string RenderRecord(const ConversationRecord& record,
                          std::size_t max_record_bytes,
                          std::size_t max_tool_result_bytes,
@@ -983,18 +1232,7 @@ std::string RenderRecord(const ConversationRecord& record,
   std::string text;
   std::visit(
       pike::Overloaded{
-          [&](const UserPromptRecord& v) {
-            text = "User: ";
-            if (!v.text.empty()) {
-              text += v.text;
-            } else {
-              for (const pike::ai::ContentBlock& blk : v.content_blocks) {
-                if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
-                  text += tb->text;
-                }
-              }
-            }
-          },
+          [&](const UserPromptRecord& v) { text = RenderUserPromptSummary(v); },
           [&](const RuntimeContextDeltaRecord& v) {
             if (include_runtime_and_tools && !v.content.empty()) {
               text = "Runtime context (" + v.kind + "): " + v.content;
@@ -1170,6 +1408,13 @@ std::size_t EstimateRecordTokens(const ConversationRecord& record) {
   std::size_t total = EstimateTextTokens(RenderRecord(record, 0, 0, true));
   if (const auto* user = std::get_if<UserPromptRecord>(&record)) {
     total += CountImageTokens(user->content_blocks);
+    for (const pike::MediaRef& att : user->attachments) {
+      const std::size_t units =
+          att.mime_type == "application/pdf"
+              ? static_cast<std::size_t>(att.page_count.value_or(1U))
+              : 1U;
+      total += units * kEstimatedTokensPerImage;
+    }
   } else if (const auto* tool = std::get_if<ToolExecutionRecord>(&record)) {
     total += CountImageTokens(tool->content_blocks);
   } else if (const auto* asst = std::get_if<AssistantTurnRecord>(&record);

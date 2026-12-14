@@ -205,7 +205,7 @@ struct TuiCommandOps {
     void (*run)(TuiController&, const std::string&);
   };
   static const SlashHandler* FindSlashHandler(std::string_view cmd);
-  static const std::array<Descriptor, 29>& Descriptors();
+  static const std::array<Descriptor, 28>& Descriptors();
 };
 
 namespace {
@@ -302,8 +302,8 @@ constexpr std::array<pike::config::DefaultProjectTrust, 3> kTrustDefaults = {
 
 }  // namespace
 
-const std::array<TuiCommandOps::Descriptor, 29>& TuiCommandOps::Descriptors() {
-  static const std::array<Descriptor, 29> kDescs = {{
+const std::array<TuiCommandOps::Descriptor, 28>& TuiCommandOps::Descriptors() {
+  static const std::array<Descriptor, 28> kDescs = {{
       {"theme", "Theme", "Color theme for the interface",
        [](const TuiController& c) { return c.active_theme_selector_; },
        nullptr},
@@ -390,10 +390,6 @@ const std::array<TuiCommandOps::Descriptor, 29>& TuiCommandOps::Descriptors() {
       CycleStrField<&TuiSettings::tree_filter_mode, &Patch::tree_filter_mode,
                     kTreeFilterModes>("tree_filter_mode", "Tree filter mode",
                                       "Default filter when opening /tree"),
-      BoolField<&TuiSettings::enable_skill_commands,
-                &Patch::enable_skill_commands>(
-          "enable_skill_commands", "Skill commands",
-          "Register skills as /skill:name commands"),
       BoolField<&TerminalSettings::show_images, &Patch::show_images,
                 /*Redraw=*/true>("show_images", "Show images",
                                  "Render images inline in terminal"),
@@ -969,9 +965,10 @@ void TuiController::RefreshCompletion(bool allow_exact) {
 }
 
 void TuiController::SubmitPromptLine(const std::string& line,
-                                     pike::session::PromptDelivery delivery) {
+                                     pike::session::PromptDelivery delivery,
+                                     std::vector<std::string> invoked_skills) {
   const bool queued = base_.status == pike::session::SessionStatus::kRunning;
-  auto images = std::move(pending_images_);
+  auto attachments = std::move(pending_attachments_);
   auto image_meta = std::move(pending_image_meta_);
   ClearEditor();
   if (queued) {
@@ -982,16 +979,19 @@ void TuiController::SubmitPromptLine(const std::string& line,
     ClearStatus();
   }
   const auto runs_before = base_.prompt_runs;
-  pike::session::SessionCommand cmd{pike::session::SubmitPrompt{
-      .prompt = line, .images = std::move(images), .delivery = delivery}};
+  pike::session::SessionCommand cmd{
+      pike::session::SubmitPrompt{.prompt = line,
+                                  .attachments = std::move(attachments),
+                                  .invoked_skills = std::move(invoked_skills),
+                                  .delivery = delivery}};
   if (auto sub = channel_.Submit(cmd); !sub) {
     editor_.SetText(line, kEditorEnd);
     const bool aborted =
         base_.prompt_runs == runs_before + 1 &&
         base_.last_outcome == pike::session::RunOutcome::kAborted;
     if (!aborted) {
-      pending_images_ =
-          std::move(std::get<pike::session::SubmitPrompt>(cmd).images);
+      pending_attachments_ =
+          std::move(std::get<pike::session::SubmitPrompt>(cmd).attachments);
       pending_image_meta_ = std::move(image_meta);
       SetPersistentStatus(ResultMessage(sub.error()));
     }
@@ -1005,7 +1005,7 @@ void TuiController::SubmitPromptLine(const std::string& line,
 
 void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
   const std::string line = TrimAscii(editor_.ExpandedText());
-  if (line.empty() && pending_images_.empty()) return;
+  if (line.empty() && pending_attachments_.empty()) return;
   if (!line.empty() && line.front() == '/') return HandleSlash(line, delivery);
   if (!line.empty() && line.front() == '!') {
     const bool excl = line.size() >= 2 && line[1] == '!';
@@ -1134,6 +1134,28 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
       {"/logout",
        [](TuiController& c, const std::string& a) {
          a.empty() ? c.OpenProviderOverlay() : c.ProviderLogout(a);
+       }},
+      {"/skills",
+       [](TuiController& c, const std::string& a) {
+         if (a.empty()) {
+           std::string list;
+           for (const auto& s : c.base_.resources.skills) {
+             if (!s.user_invocable) continue;
+             if (!list.empty()) list += ", ";
+             list += s.name;
+           }
+           c.SetTransientStatus(list.empty()
+                                    ? "no user-invocable skills available"
+                                    : "skills: " + list +
+                                          " (use /skills <name> [prompt])");
+           return c.Render();
+         }
+         const auto sp = a.find_first_of(" \t\r\n");
+         const std::string name = sp == std::string::npos ? a : a.substr(0, sp);
+         const std::string prompt =
+             sp == std::string::npos ? "" : TrimAscii(a.substr(sp + 1));
+         c.SubmitPromptLine(prompt, pike::session::PromptDelivery::kSteer,
+                            {name});
        }},
   }};
   for (const auto& h : kHandlers) {
