@@ -904,7 +904,8 @@ std::string FormatTreeTimestamp(const TreeNode& n) {
   return pref.empty() ? std::string{} : SanitizeUntrustedOneLine(pref);
 }
 
-std::string BuildTreePrefix(const TreeOverlay::FlatRow& row, bool multi_roots) {
+std::string BuildTreePrefix(const TreeOverlay::FlatRow& row, bool multi_roots,
+                            bool is_folded, bool is_foldable) {
   const int disp = multi_roots ? std::max(0, row.indent - 1) : row.indent;
   const int conn =
       (row.show_connector && !row.is_virtual_root_child) ? (disp - 1) : -1;
@@ -913,9 +914,15 @@ std::string BuildTreePrefix(const TreeOverlay::FlatRow& row, bool multi_roots) {
     const auto it =
         std::find_if(row.gutters.begin(), row.gutters.end(),
                      [&](const auto& g) { return g.position == lvl; });
-    out += it != row.gutters.end() ? (it->show ? "│  " : "   ")
-           : lvl == conn           ? (row.is_last ? "└─ " : "├─ ")
-                                   : "   ";
+    if (it != row.gutters.end()) {
+      out += it->show ? "│  " : "   ";
+    } else if (lvl == conn) {
+      out += row.is_last ? "└" : "├";
+      out += is_folded ? "⊞" : (is_foldable ? "⊟" : "─");
+      out += " ";
+    } else {
+      out += "   ";
+    }
   }
   return out;
 }
@@ -1204,8 +1211,29 @@ void RenderTreeBrowseBody(TreeOverlay& t, const OverlayRenderCtx& ctx,
     const bool on_act =
         node.on_active_branch || t.active_path_ids.contains(node.id) ||
         (!ctx.base.active_cursor.empty() && node.id == ctx.base.active_cursor);
+    const bool is_folded = t.folded_ids.contains(node.id);
+    const auto cit = t.visible_children.find(node.id);
+    const bool has_vis_kids =
+        cit != t.visible_children.end() && !cit->second.empty();
+    bool is_foldable = is_folded;
+    if (!is_foldable && has_vis_kids) {
+      const auto pit = t.visible_parent.find(node.id);
+      if (pit == t.visible_parent.end() || pit->second.empty()) {
+        is_foldable = true;
+      } else {
+        const auto sit = t.visible_children.find(pit->second);
+        is_foldable = sit != t.visible_children.end() && sit->second.size() > 1;
+      }
+    }
+    const bool shows_fold_in_conn =
+        fr.show_connector && !fr.is_virtual_root_child;
+    const std::string fold_marker = (is_folded && !shows_fold_in_conn)
+                                        ? th.Fg(ThemeToken::kAccent, "⊞ ")
+                                        : std::string{};
     const std::string pm =
-        th.Fg(ThemeToken::kDim, BuildTreePrefix(fr, t.multiple_roots)) +
+        th.Fg(ThemeToken::kDim,
+              BuildTreePrefix(fr, t.multiple_roots, is_folded, is_foldable)) +
+        fold_marker +
         (on_act ? th.Fg(ThemeToken::kAccent, "• ") : std::string{});
     std::string body = pm;
     if (node.label && !node.label->empty()) {
@@ -1231,15 +1259,24 @@ void RenderTreeBrowseBody(TreeOverlay& t, const OverlayRenderCtx& ctx,
   const int vp_w = std::max(1, frame.inner_w() - kTreeGutterWidth);
   const int max_hs = std::max(0, max_w - vp_w);
   int hscroll = 0;
-  if (has_sel && max_hs > 0 &&
-      sel_anchor > vp_w - std::clamp(vp_w / 3, 4, 20)) {
-    hscroll =
-        std::min(max_hs, std::max(0, sel_anchor - std::clamp(vp_w / 4, 2, 12)));
+  if (has_sel && max_hs > 0) {
+    const int min_vis = std::min(20, std::max(4, vp_w / 3));
+    if (sel_anchor > vp_w - min_vis) {
+      const int ctx_w = std::min(12, std::max(2, vp_w / 4));
+      hscroll = std::min(max_hs, std::max(0, sel_anchor - ctx_w));
+    }
   }
+  const std::string left_trunc = th.Fg(ThemeToken::kDim, "…");
   for (const auto& [gutter, body] : rows) {
-    frame.Row(hscroll > 0
-                  ? (gutter + SliceByColumn(body, hscroll, hscroll + vp_w).text)
-                  : (gutter + body));
+    if (hscroll > 0 && vp_w >= 2) {
+      const auto sliced = SliceByColumn(body, hscroll + 1, hscroll + vp_w);
+      frame.Row(gutter + left_trunc + sliced.text + "\x1b[0m");
+    } else if (hscroll > 0) {
+      frame.Row(gutter + SliceByColumn(body, hscroll, hscroll + vp_w).text +
+                "\x1b[0m");
+    } else {
+      frame.Row(gutter + body);
+    }
   }
   frame.Muted("  (" + std::to_string(t.selected_index + 1) + "/" +
               std::to_string(t.visible_rows.size()) + ") " +

@@ -500,8 +500,11 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
                           const OverlayRenderCtx& ctx) {
   const auto& t = ctx.theme;
   const bool is_trust = s.kind == SimpleSelectorKind::kTrust;
+  const bool is_missing_cwd = s.kind == SimpleSelectorKind::kMissingSessionCwd;
   ModalFrame frame(t, ctx.screen_w, ctx.screen_h,
-                   is_trust ? "Project trust" : "Fork from message");
+                   is_trust         ? "Project trust"
+                   : is_missing_cwd ? "Session directory not found"
+                                    : "Fork from message");
   if (is_trust) {
     const TrustMeta meta = ResolveTrustMeta(ctx.base);
     const bool sp = frame.avail_body() >= static_cast<int>(s.items.size()) + 7;
@@ -531,6 +534,27 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
             t.Fg(ThemeToken::kMuted, " save  ") +
             t.Fg(ThemeToken::kDim, "esc") + t.Fg(ThemeToken::kMuted, " cancel"),
         /*raw_styled=*/true);
+  } else if (is_missing_cwd) {
+    int reserved = 0;
+    if (!s.prompt.empty()) {
+      frame.Row(t.Fg(ThemeToken::kWarning, SanitizeUntrustedOneLine(s.prompt)));
+      frame.Blank();
+      reserved = 2;
+    }
+    if (s.items.empty()) {
+      frame.Dim("(none)");
+    } else {
+      RenderListWindowed(
+          s.list, frame, s.items.size(),
+          std::max(1, frame.avail_body() - reserved),
+          [&](std::size_t i, bool sel) {
+            return Cursor(sel, t) + Label(sel, s.items[i].label, t) +
+                   (s.items[i].detail.empty()
+                        ? ""
+                        : "  " + t.Fg(ThemeToken::kMuted, s.items[i].detail));
+          });
+    }
+    frame.Footer("↑↓ navigate  Enter select  Esc cancel");
   } else {
     if (s.items.empty()) {
       frame.Dim("(none)");
@@ -552,12 +576,18 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
 OverlayKeyStep HandleOverlayKey(SimpleSelectorOverlay& s,
                                 const OverlayKeyCtx& ctx) {
   if (ctx.kb.MatchesKeyId(ctx.key_id, "tui.select.cancel")) {
+    if (s.kind == SimpleSelectorKind::kMissingSessionCwd) {
+      return IntentStep(MissingSessionCwdIntent{.action = "cancel"},
+                        /*close=*/true);
+    }
     return HandledStep(/*needs_render=*/true, /*close=*/true);
   }
   if (HandleListNavKey(s.list, ctx.key_id, ctx.kb, s.items.size())) {
     return HandledStep(/*needs_render=*/true);
   }
-  if (s.kind == SimpleSelectorKind::kTrust && !s.items.empty() &&
+  if ((s.kind == SimpleSelectorKind::kTrust ||
+       s.kind == SimpleSelectorKind::kMissingSessionCwd) &&
+      !s.items.empty() &&
       (IsPlainText(ctx.event, "k") || IsPlainText(ctx.event, "j"))) {
     s.list.index =
         StepIndex(s.list.index, s.items.size(), ctx.event.text == "k" ? -1 : 1);
@@ -570,6 +600,10 @@ OverlayKeyStep HandleOverlayKey(SimpleSelectorOverlay& s,
     std::string val = s.items[std::min(s.list.index, s.items.size() - 1)].value;
     if (s.kind == SimpleSelectorKind::kFork) {
       return IntentStep(ForkSessionIntent{.entry_id = std::move(val)},
+                        /*close=*/true);
+    }
+    if (s.kind == SimpleSelectorKind::kMissingSessionCwd) {
+      return IntentStep(MissingSessionCwdIntent{.action = std::move(val)},
                         /*close=*/true);
     }
     return IntentStep(SetProjectTrustIntent{.action = std::move(val)},
@@ -2315,9 +2349,11 @@ std::optional<bool> OverlayEngine::SessionOverlayAllDirs() const noexcept {
 }
 
 void OverlayEngine::OpenSimpleSelector(SimpleSelectorKind kind,
-                                       std::vector<SelectorItem> items) {
+                                       std::vector<SelectorItem> items,
+                                       std::string prompt) {
   auto& s = active_.emplace<SimpleSelectorOverlay>();
   s.kind = kind;
+  s.prompt = std::move(prompt);
   s.items = std::move(items);
 }
 

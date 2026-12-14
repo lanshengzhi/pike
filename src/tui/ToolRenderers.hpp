@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Theme.hpp"
+#include "pike/tui/SyntaxHighlight.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,11 @@
 #include <vector>
 
 namespace pike::tui {
+
+struct BuiltinEditPatch {
+  std::string old_text{};
+  std::string new_text{};
+};
 
 struct BuiltinToolCall {
   enum class Kind : std::uint8_t {
@@ -32,12 +38,17 @@ struct BuiltinToolCall {
   std::optional<std::string> glob{};
   std::optional<std::string> query{};
   std::optional<std::string> code{};
+  std::vector<BuiltinEditPatch> edits{};
   std::optional<std::int64_t> offset{};
   std::optional<std::int64_t> limit{};
   std::optional<double> timeout{};
   std::optional<std::uint64_t> timeout_ms{};
   std::optional<std::uint64_t> max_output_tokens{};
 };
+
+[[nodiscard]] std::string HighlightSyntaxLine(
+    std::string_view line, SyntaxLanguage lang, SyntaxLineState& state,
+    const Theme& theme, ThemeToken plain_token = ThemeToken::kMdCodeBlock);
 
 [[nodiscard]] BuiltinToolCall DecodeBuiltinToolCall(
     std::string_view tool_name, std::string_view arguments_json);
@@ -91,6 +102,7 @@ struct ToolCardInput {
   std::string_view details_json{};
   std::string_view progress_json{};
   ToolCardState state{ToolCardState::kSuccess};
+  std::optional<std::uint64_t> elapsed_ms{};
 };
 
 struct ToolCardOptions {

@@ -1254,6 +1254,24 @@ void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
       lines[live_start].insert(0, kOsc133ZoneStart);
     }
   }
+  for (const auto& tc : base.streaming_tool_calls) {
+    if (tc.name.empty()) continue;
+    const bool already_active =
+        !tc.id.empty() &&
+        std::any_of(base.active_tools.begin(), base.active_tools.end(),
+                    [&](const pike::session::ActiveToolExecution& a) {
+                      return a.tool_call_id == tc.id;
+                    });
+    if (already_active) continue;
+    AppendBlock(lines,
+                RenderToolExecutionCard({.tool_name = tc.name,
+                                         .arguments_json = tc.arguments_json,
+                                         .state = ToolCardState::kPending},
+                                        width, theme,
+                                        {.expanded = opts.expand_tools,
+                                         .output_pad = opts.output_pad,
+                                         .workspace_root = base.cwd}));
+  }
   for (const auto& tool : base.active_tools) {
     std::string combined = tool.stdout_tail;
     if (!tool.stderr_tail.empty()) {
@@ -1261,12 +1279,20 @@ void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
         combined.push_back('\n');
       combined += tool.stderr_tail;
     }
+    std::optional<std::uint64_t> elapsed_ms;
+    if (opts.active_tool_elapsed_ms != nullptr) {
+      if (const auto it = opts.active_tool_elapsed_ms->find(tool.tool_call_id);
+          it != opts.active_tool_elapsed_ms->end()) {
+        elapsed_ms = it->second;
+      }
+    }
     AppendBlock(lines,
                 RenderToolExecutionCard({.tool_name = tool.tool_name,
                                          .arguments_json = tool.arguments_json,
                                          .content = combined,
                                          .progress_json = tool.progress_json,
-                                         .state = ToolCardState::kPending},
+                                         .state = ToolCardState::kPending,
+                                         .elapsed_ms = elapsed_ms},
                                         width, theme,
                                         {.expanded = opts.expand_tools,
                                          .output_pad = opts.output_pad,

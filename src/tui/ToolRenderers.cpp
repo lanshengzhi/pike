@@ -5,9 +5,13 @@
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/UniqueFd.hpp"
 #include "pike/tools/BashDetailsWire.hpp"
 #include "pike/tools/CodemodeDetailsWire.hpp"
 #include "pike/tools/ToolPipeline.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -15,10 +19,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -59,6 +66,221 @@ std::optional<std::string> ReadStr(pike::json::View root,
   return std::nullopt;
 }
 
+// Decodes a JSON string literal starting at the opening `"` at `pos`,
+// tolerating a truncated/streaming string without a closing quote. Advances
+// `pos` past the closing quote (or to `json.size()`).
+std::string DecodeJsonStringPrefix(std::string_view json, std::size_t& pos) {
+  std::string out;
+  if (pos >= json.size() || json[pos] != '"') return out;
+  ++pos;
+  while (pos < json.size()) {
+    const char c = json[pos++];
+    if (c == '"') break;
+    if (c == '\\') {
+      if (pos >= json.size()) break;
+      const char esc = json[pos++];
+      switch (esc) {
+        case '"':
+        case '\\':
+        case '/':
+          out.push_back(esc);
+          break;
+        case 'b':
+          out.push_back('\b');
+          break;
+        case 'f':
+          out.push_back('\f');
+          break;
+        case 'n':
+          out.push_back('\n');
+          break;
+        case 'r':
+          out.push_back('\r');
+          break;
+        case 't':
+          out.push_back('\t');
+          break;
+        case 'u': {
+          if (pos + 4U > json.size()) {
+            pos = json.size();
+            break;
+          }
+          std::uint32_t cp = 0;
+          bool ok = true;
+          for (std::size_t k = 0; k < 4U; ++k) {
+            const char h = json[pos + k];
+            cp <<= 4U;
+            if (h >= '0' && h <= '9')
+              cp |= static_cast<std::uint32_t>(h - '0');
+            else if (h >= 'a' && h <= 'f')
+              cp |= static_cast<std::uint32_t>(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F')
+              cp |= static_cast<std::uint32_t>(h - 'A' + 10);
+            else
+              ok = false;
+          }
+          pos += 4U;
+          if (ok && cp > 0 && cp < 0x80U) {
+            out.push_back(static_cast<char>(cp));
+          } else if (ok && cp < 0x800U) {
+            out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+          } else if (ok && (cp < 0xD800U || cp > 0xDFFFU)) {
+            out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+          }
+          break;
+        }
+        default:
+          out.push_back(esc);
+          break;
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+// Best-effort extractor for a top-level string field from partial/streaming
+// JSON (used when full JSON parsing fails mid-stream).
+std::optional<std::string> ExtractPartialJsonStringField(std::string_view json,
+                                                         std::string_view key,
+                                                         int target_depth = 1) {
+  int depth = 0;
+  for (std::size_t i = 0; i < json.size();) {
+    const char c = json[i];
+    if (c == '{' || c == '[') {
+      ++depth;
+      ++i;
+    } else if (c == '}' || c == ']') {
+      --depth;
+      ++i;
+    } else if (c == '"') {
+      std::size_t p = i;
+      const std::string str = DecodeJsonStringPrefix(json, p);
+      if (depth == target_depth && str == key) {
+        while (p < json.size() && pike::IsAsciiSpace(json[p])) ++p;
+        if (p < json.size() && json[p] == ':') {
+          ++p;
+          while (p < json.size() && pike::IsAsciiSpace(json[p])) ++p;
+          if (p < json.size() && json[p] == '"') {
+            return DecodeJsonStringPrefix(json, p);
+          }
+        }
+      }
+      i = p;
+    } else {
+      ++i;
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<BuiltinEditPatch> ExtractPartialEditPatches(std::string_view json) {
+  std::vector<BuiltinEditPatch> patches;
+  // Walk objects looking for edit items inside `"edits": [...]` (depth >= 2)
+  // or top-level `old_text`/`new_text` (depth == 1).
+  int obj_depth = 0;
+  bool in_edits_array = false;
+  int edits_array_depth = 0;
+  int arr_depth = 0;
+  BuiltinEditPatch cur{};
+  bool cur_has_field = false;
+  auto flush_cur = [&]() {
+    if (cur_has_field && (!cur.old_text.empty() || !cur.new_text.empty())) {
+      patches.push_back(std::move(cur));
+    }
+    cur = {};
+    cur_has_field = false;
+  };
+  for (std::size_t i = 0; i < json.size();) {
+    const char c = json[i];
+    if (c == '{') {
+      ++obj_depth;
+      if (in_edits_array && obj_depth == 2) {
+        cur = {};
+        cur_has_field = false;
+      }
+      ++i;
+    } else if (c == '}') {
+      if (in_edits_array && obj_depth == 2) flush_cur();
+      --obj_depth;
+      ++i;
+    } else if (c == '[') {
+      ++arr_depth;
+      ++i;
+    } else if (c == ']') {
+      if (in_edits_array && arr_depth == edits_array_depth) {
+        flush_cur();
+        in_edits_array = false;
+      }
+      --arr_depth;
+      ++i;
+    } else if (c == '"') {
+      std::size_t p = i;
+      const std::string key = DecodeJsonStringPrefix(json, p);
+      std::size_t q = p;
+      while (q < json.size() && pike::IsAsciiSpace(json[q])) ++q;
+      if (q < json.size() && json[q] == ':') {
+        ++q;
+        while (q < json.size() && pike::IsAsciiSpace(json[q])) ++q;
+        if (obj_depth == 1 && key == "edits" && q < json.size() &&
+            json[q] == '[') {
+          ++arr_depth;
+          in_edits_array = true;
+          edits_array_depth = arr_depth;
+          i = q + 1;
+          continue;
+        }
+        const bool is_old = (key == "old_text" || key == "oldText");
+        const bool is_new = (key == "new_text" || key == "newText");
+        if ((is_old || is_new) && q < json.size() && json[q] == '"' &&
+            ((in_edits_array && obj_depth == 2) ||
+             (!in_edits_array && obj_depth == 1))) {
+          std::string val = DecodeJsonStringPrefix(json, q);
+          if (is_old)
+            cur.old_text = std::move(val);
+          else
+            cur.new_text = std::move(val);
+          cur_has_field = true;
+          i = q;
+          continue;
+        }
+      }
+      i = p;
+    } else {
+      ++i;
+    }
+  }
+  flush_cur();
+  return patches;
+}
+
+void DecodeEditPatchesFromView(pike::json::View r,
+                               std::vector<BuiltinEditPatch>& out) {
+  auto read_pair = [](pike::json::View obj) -> std::optional<BuiltinEditPatch> {
+    auto o = ReadStr(obj, "old_text");
+    if (!o) o = ReadStr(obj, "oldText");
+    auto n = ReadStr(obj, "new_text");
+    if (!n) n = ReadStr(obj, "newText");
+    if (!o && !n) return std::nullopt;
+    return BuiltinEditPatch{.old_text = o.value_or(std::string{}),
+                            .new_text = n.value_or(std::string{})};
+  };
+  if (const auto arr = r.Find("edits"); arr && arr.IsArray()) {
+    for (auto it = arr.ArrayIter(); it.Next();) {
+      if (it.Value().IsObject()) {
+        if (auto p = read_pair(it.Value())) out.push_back(std::move(*p));
+      }
+    }
+  }
+  if (out.empty()) {
+    if (auto p = read_pair(r)) out.push_back(std::move(*p));
+  }
+}
+
 }  // namespace
 
 BuiltinToolCall DecodeBuiltinToolCall(std::string_view tool_name,
@@ -87,7 +309,31 @@ BuiltinToolCall DecodeBuiltinToolCall(std::string_view tool_name,
     return call;
   }
   auto parsed = pike::json::ParseDoc(args_json);
-  if (!parsed || !parsed->Root().IsObject()) return call;
+  if (!parsed || !parsed->Root().IsObject()) {
+    auto partial_path = [&]() -> std::optional<std::string> {
+      if (auto p = ExtractPartialJsonStringField(args_json, "path")) return p;
+      return ExtractPartialJsonStringField(args_json, "file_path");
+    };
+    switch (call.kind) {
+      case BuiltinToolCall::Kind::kRead:
+        call.path = partial_path();
+        break;
+      case BuiltinToolCall::Kind::kWrite:
+        call.path = partial_path();
+        call.content = ExtractPartialJsonStringField(args_json, "content");
+        break;
+      case BuiltinToolCall::Kind::kEdit:
+        call.path = partial_path();
+        call.edits = ExtractPartialEditPatches(args_json);
+        break;
+      case BuiltinToolCall::Kind::kBash:
+        call.command = ExtractPartialJsonStringField(args_json, "command");
+        break;
+      default:
+        break;
+    }
+    return call;
+  }
   const auto r = parsed->Root();
   auto read_path = [&]() {
     if (auto p = ReadStr(r, "path")) return p;
@@ -105,6 +351,7 @@ BuiltinToolCall DecodeBuiltinToolCall(std::string_view tool_name,
       break;
     case BuiltinToolCall::Kind::kEdit:
       call.path = read_path();
+      DecodeEditPatchesFromView(r, call.edits);
       break;
     case BuiltinToolCall::Kind::kBash:
       call.command = ReadStr(r, "command");
@@ -373,6 +620,83 @@ void AppendSpill(std::vector<std::string>& out, bool trunc,
 std::string FmtMs(std::uint64_t ms) {
   return ms < 1000U ? (std::to_string(ms) + "ms")
                     : pike::tools::bash_kernel::FormatDurationSeconds(ms);
+}
+
+std::string FormatElapsedDuration(std::uint64_t ms) {
+  if (ms < 10'000U) {
+    std::array<char, 24> buf{};
+    std::snprintf(buf.data(), buf.size(), "%.1fs",
+                  static_cast<double>(ms) / 1000.0);
+    return buf.data();
+  }
+  const std::uint64_t total_sec = ms / 1000U;
+  if (total_sec < 60U) return std::to_string(total_sec) + "s";
+  const std::uint64_t mins = total_sec / 60U;
+  const std::uint64_t rem_sec = total_sec % 60U;
+  if (mins < 60U) {
+    return std::to_string(mins) + "m " + std::to_string(rem_sec) + "s";
+  }
+  return std::to_string(mins / 60U) + "h " + std::to_string(mins % 60U) + "m " +
+         std::to_string(rem_sec) + "s";
+}
+
+constexpr std::uintmax_t kMaxPreviewFileBytes =
+    static_cast<std::uintmax_t>(256U) * 1024U;
+
+std::optional<std::string> ReadSmallPreviewFile(std::string_view raw_path,
+                                                std::string_view root) {
+  if (raw_path.empty()) return std::nullopt;
+  std::filesystem::path p{raw_path};
+  if (p.is_relative() && !root.empty()) p = std::filesystem::path{root} / p;
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(p, ec) || ec) return std::nullopt;
+  const std::uintmax_t sz = std::filesystem::file_size(p, ec);
+  if (ec || sz > kMaxPreviewFileBytes) return std::nullopt;
+  const std::string pstr = p.string();
+  pike::UniqueFd fd(::open(pstr.c_str(), O_RDONLY | O_CLOEXEC));
+  if (!fd) return std::nullopt;
+  std::string buf;
+  buf.reserve(static_cast<std::size_t>(sz));
+  std::array<char, 8192> chunk{};
+  while (buf.size() <= kMaxPreviewFileBytes) {
+    const ssize_t n = ::read(fd.Get(), chunk.data(), chunk.size());
+    if (n == 0) break;
+    if (n < 0) return std::nullopt;
+    buf.append(chunk.data(), static_cast<std::size_t>(n));
+  }
+  if (buf.size() > kMaxPreviewFileBytes) return std::nullopt;
+  return buf;
+}
+
+// Splits a `read` tool output line into `(gutter, code)` when prefixed with
+// optional spaces + digits + `→` (UTF-8 `\xE2\x86\x92`).
+std::optional<std::pair<std::string_view, std::string_view>> SplitReadGutter(
+    std::string_view line) noexcept {
+  constexpr std::string_view kArrow = "\xe2\x86\x92";
+  std::size_t p = 0;
+  while (p < line.size() && line[p] == ' ') ++p;
+  const std::size_t d_start = p;
+  while (p < line.size() &&
+         std::isdigit(static_cast<unsigned char>(line[p])) != 0) {
+    ++p;
+  }
+  if (p == d_start || !line.substr(p).starts_with(kArrow)) return std::nullopt;
+  const std::size_t split = p + kArrow.size();
+  return std::pair{line.substr(0, split), line.substr(split)};
+}
+
+std::vector<std::string> HighlightCodeLines(
+    const std::vector<std::string>& lines, SyntaxLanguage lang,
+    const Theme& theme, ThemeToken plain_token) {
+  std::vector<std::string> styled;
+  styled.reserve(lines.size());
+  SyntaxLineState state{};
+  for (const auto& l : lines) {
+    styled.push_back(
+        l.empty() ? std::string{}
+                  : HighlightSyntaxLine(l, lang, state, theme, plain_token));
+  }
+  return styled;
 }
 
 // ---- Intra-line Word Diff & Structured Edit Diff --------------------------
@@ -674,6 +998,9 @@ std::vector<std::string> RenderParsedDiff(const ParsedDiff& d, const Theme& t) {
   for (std::size_t v = max_ln; v >= 10; v /= 10) ++nw;
   auto fmt = [&](ThemeToken tok, char sign, std::size_t ln,
                  std::string_view b) {
+    if (max_ln == 0U) {
+      return t.Fg(tok, std::string(1, sign) + " " + std::string{b});
+    }
     std::string ns = ln == 0 ? std::string(nw, ' ') : std::to_string(ln);
     if (ns.size() < nw) ns.insert(0, nw - ns.size(), ' ');
     return t.Fg(tok, std::string(1, sign) + ns + " " + std::string{b});
@@ -715,10 +1042,12 @@ std::vector<std::string> RenderParsedDiff(const ParsedDiff& d, const Theme& t) {
     } else if (cur.kind == DiffLine::Kind::kCtx) {
       out.push_back(fmt(ThemeToken::kToolDiffContext, ' ', cur.ln, cur.body));
     } else {
-      out.push_back(t.Fg(ThemeToken::kToolDiffContext,
-                         cur.body == "..."
-                             ? (" " + std::string(nw, ' ') + " ...")
-                             : cur.body));
+      out.push_back(
+          t.Fg(ThemeToken::kToolDiffContext,
+               cur.body == "..."
+                   ? (max_ln == 0U ? std::string{"  ..."}
+                                   : (" " + std::string(nw, ' ') + " ..."))
+                   : cur.body));
     }
   }
   return out;
@@ -736,6 +1065,144 @@ struct EditDetailsWire {
   }
 };
 
+ParsedDiff BuildPendingEditPreviewDiff(const BuiltinToolCall& call,
+                                       std::string_view root) {
+  ParsedDiff d;
+  if (call.edits.empty()) return d;
+  d.structured = true;
+
+  const std::optional<std::string> disk =
+      call.path ? ReadSmallPreviewFile(*call.path, root) : std::nullopt;
+  std::vector<std::string> disk_lines;
+  if (disk) disk_lines = SplitLines(ExpandTabs(SanitizeUntrustedOutput(*disk)));
+
+  auto clean_lines = [](std::string_view text) {
+    return SplitLines(ExpandTabs(SanitizeUntrustedOutput(text)));
+  };
+
+  // Try locating each edit on disk so we can display real line numbers and
+  // up to 3 lines of surrounding context.
+  bool any_emitted = false;
+  for (const auto& patch : call.edits) {
+    if (patch.old_text.empty() && patch.new_text.empty()) continue;
+    if (any_emitted) d.lines.push_back({DiffLine::Kind::kMeta, 0, "..."});
+    any_emitted = true;
+
+    std::optional<std::size_t> match_pos;
+    if (disk && !patch.old_text.empty()) {
+      if (const std::size_t pos = disk->find(patch.old_text);
+          pos != std::string::npos) {
+        match_pos = pos;
+      }
+    }
+
+    const auto old_lines = patch.old_text.empty() ? std::vector<std::string>{}
+                                                  : clean_lines(patch.old_text);
+    const auto new_lines = patch.new_text.empty() ? std::vector<std::string>{}
+                                                  : clean_lines(patch.new_text);
+
+    if (match_pos) {
+      const std::size_t start_ln =
+          static_cast<std::size_t>(std::count(
+              disk->begin(),
+              disk->begin() + static_cast<std::ptrdiff_t>(*match_pos), '\n')) +
+          1U;
+      if (!d.first_changed) d.first_changed = start_ln;
+      const std::size_t ctx_before =
+          start_ln > 1U ? std::min<std::size_t>(3U, start_ln - 1U) : 0U;
+      for (std::size_t k = ctx_before; k > 0U; --k) {
+        const std::size_t ln = start_ln - k;
+        if (ln >= 1U && ln <= disk_lines.size()) {
+          d.lines.push_back({DiffLine::Kind::kCtx, ln, disk_lines[ln - 1U]});
+        }
+      }
+      for (std::size_t i = 0; i < old_lines.size(); ++i) {
+        d.lines.push_back({DiffLine::Kind::kRem, start_ln + i, old_lines[i]});
+      }
+      for (std::size_t i = 0; i < new_lines.size(); ++i) {
+        d.lines.push_back({DiffLine::Kind::kAdd, start_ln + i, new_lines[i]});
+      }
+      const std::size_t after_start = start_ln + old_lines.size();
+      for (std::size_t k = 0; k < 3U; ++k) {
+        const std::size_t ln = after_start + k;
+        if (ln >= 1U && ln <= disk_lines.size()) {
+          d.lines.push_back({DiffLine::Kind::kCtx, ln, disk_lines[ln - 1U]});
+        }
+      }
+    } else {
+      for (const auto& l : old_lines) {
+        d.lines.push_back({DiffLine::Kind::kRem, 0, l});
+      }
+      for (const auto& l : new_lines) {
+        d.lines.push_back({DiffLine::Kind::kAdd, 0, l});
+      }
+    }
+  }
+  return d;
+}
+
+std::vector<std::string> RenderReadCard(const ToolCardInput& in,
+                                        const BuiltinToolCall& call,
+                                        const CardCtx& c) {
+  std::string hdr = c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("read")) + " " +
+                    ToolPath(call.path, c.t);
+  if (const auto r = FormatReadRange(call); !r.empty()) {
+    hdr += c.t.Fg(ThemeToken::kWarning, r);
+  }
+  std::vector<std::string> out;
+  AppendWrap(out, hdr, c.w);
+  if (in.state == ToolCardState::kError) {
+    AppendErrBody(out, in, c);
+    return out;
+  }
+  const auto lines = PrepOutput(in.content);
+  const SyntaxLanguage lang = call.path
+                                  ? DetectSyntaxLanguageFromPath(*call.path)
+                                  : SyntaxLanguage::kPlain;
+  if (lang == SyntaxLanguage::kPlain) {
+    (void)AppendExecutionOutput(out, lines, c.w, c.t,
+                                {.preview_lines = 10,
+                                 .expanded = c.exp,
+                                 .line_token = ThemeToken::kToolOutput});
+    return out;
+  }
+  std::vector<std::string> styled;
+  styled.reserve(lines.size());
+  SyntaxLineState hl_state{};
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    const std::string_view line = lines[i];
+    if (line.empty()) {
+      styled.emplace_back();
+      continue;
+    }
+    if (i == 0U &&
+        (line.starts_with("File: ") || line.starts_with("Directory: "))) {
+      styled.push_back(c.t.Fg(ThemeToken::kToolOutput, line));
+      continue;
+    }
+    if (const auto parts = SplitReadGutter(line)) {
+      styled.push_back(
+          c.t.Fg(ThemeToken::kDim, parts->first) +
+          (parts->second.empty()
+               ? std::string{}
+               : HighlightSyntaxLine(parts->second, lang, hl_state, c.t,
+                                     ThemeToken::kToolOutput)));
+      continue;
+    }
+    if (line.starts_with("[") && line.ends_with("]") &&
+        i + 2U >= lines.size()) {
+      styled.push_back(c.t.Fg(ThemeToken::kMuted, line));
+      continue;
+    }
+    styled.push_back(HighlightSyntaxLine(line, lang, hl_state, c.t,
+                                         ThemeToken::kToolOutput));
+  }
+  (void)AppendExecutionOutput(
+      out, styled, c.w, c.t,
+      {.preview_lines = 10, .expanded = c.exp, .line_token = std::nullopt});
+  return out;
+}
+
 std::vector<std::string> RenderEditCard(const ToolCardInput& in,
                                         const BuiltinToolCall& call,
                                         const CardCtx& c) {
@@ -747,7 +1214,11 @@ std::vector<std::string> RenderEditCard(const ToolCardInput& in,
                          .value_or(EditDetailsWire{});
     const std::string_view src =
         !det.diff.empty() ? std::string_view{det.diff} : in.content;
-    if (!src.empty()) d = ParseDiffContent(src);
+    if (!src.empty()) {
+      d = ParseDiffContent(src);
+    } else if (in.state == ToolCardState::kPending && !call.edits.empty()) {
+      d = BuildPendingEditPreviewDiff(call, c.root);
+    }
     if (!d.first_changed && det.first_changed_line &&
         *det.first_changed_line > 0) {
       d.first_changed = static_cast<std::size_t>(*det.first_changed_line);
@@ -779,15 +1250,28 @@ std::vector<std::string> RenderWriteCard(const ToolCardInput& in,
                  ToolPath(call.path, c.t),
              c.w);
   std::vector<std::string> preview;
+  bool is_code_content = false;
   if (call.content && !call.content->empty()) {
     preview = PrepOutput(*call.content);
+    is_code_content = true;
   } else if (in.state != ToolCardState::kError && !in.content.empty()) {
     preview = PrepOutput(in.content);
   }
-  (void)AppendExecutionOutput(out, preview, c.w, c.t,
-                              {.preview_lines = 10,
-                               .expanded = c.exp,
-                               .line_token = ThemeToken::kToolOutput});
+  const SyntaxLanguage lang = (is_code_content && call.path)
+                                  ? DetectSyntaxLanguageFromPath(*call.path)
+                                  : SyntaxLanguage::kPlain;
+  if (lang != SyntaxLanguage::kPlain && !preview.empty()) {
+    const auto styled =
+        HighlightCodeLines(preview, lang, c.t, ThemeToken::kToolOutput);
+    (void)AppendExecutionOutput(
+        out, styled, c.w, c.t,
+        {.preview_lines = 10, .expanded = c.exp, .line_token = std::nullopt});
+  } else {
+    (void)AppendExecutionOutput(out, preview, c.w, c.t,
+                                {.preview_lines = 10,
+                                 .expanded = c.exp,
+                                 .line_token = ThemeToken::kToolOutput});
+  }
   if (in.state == ToolCardState::kError) AppendErrBody(out, in, c);
   return out;
 }
@@ -821,6 +1305,9 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& in,
   }
   if (det && det->wall_time_ms > 0U) {
     hdr += c.t.Fg(ThemeToken::kMuted, " (" + FmtMs(det->wall_time_ms) + ")");
+  } else if (in.state == ToolCardState::kPending && in.elapsed_ms.has_value()) {
+    hdr += c.t.Fg(ThemeToken::kMuted,
+                  " (" + FormatElapsedDuration(*in.elapsed_ms) + ")");
   }
   std::vector<std::string> out;
   AppendWrap(out, hdr, c.w);
@@ -1201,14 +1688,9 @@ std::vector<std::string> RenderToolExecutionCard(const ToolCardInput& in,
   };
   std::vector<std::string> body;
   switch (call.kind) {
-    case BuiltinToolCall::Kind::kRead: {
-      std::string hdr = title("read") + " " + ToolPath(call.path, t);
-      if (const auto r = FormatReadRange(call); !r.empty()) {
-        hdr += t.Fg(ThemeToken::kWarning, r);
-      }
-      body = SimpleCard(in, hdr, 10, c);
+    case BuiltinToolCall::Kind::kRead:
+      body = RenderReadCard(in, call, c);
       break;
-    }
     case BuiltinToolCall::Kind::kEdit:
       body = RenderEditCard(in, call, c);
       break;

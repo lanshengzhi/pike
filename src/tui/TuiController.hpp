@@ -111,6 +111,12 @@ class TuiController final {
     bool dragged{false};
     void Reset() noexcept { *this = {}; }
   };
+  struct PendingMissingCwdResume {
+    std::string session_path{};
+    std::string missing_cwd{};
+    std::string fallback_cwd{};
+    std::string session_dir{};
+  };
   struct PromptJumpCursor {
     int scroll_top{-1};
     std::size_t prompt_index{0};
@@ -131,6 +137,7 @@ class TuiController final {
     return base_.resources.config_dir.empty() ? local_settings_
                                               : base_.resources.settings;
   }
+  [[nodiscard]] std::string EffectiveCwd() const;
   [[nodiscard]] ThemeAppearance CurrentTerminalAppearance() const noexcept;
   [[nodiscard]] bool HasZeroReadyProviders() const noexcept;
   [[nodiscard]] bool WantTerminalProgress() const noexcept;
@@ -305,6 +312,7 @@ class TuiController final {
   void CopyTreeNode(const std::string& text);
   void ForkSession(const std::string& entry_id);
   void SetProjectTrust(const std::string& action);
+  void ResolveMissingSessionCwd(const std::string& action);
   void HandleMcpSubcommand(const std::string& argument);
   void ProviderLogin(const std::string& name, const std::string& api_key);
   void ProviderLogout(const std::string& name);
@@ -390,6 +398,15 @@ class TuiController final {
   std::optional<ThemeFileWatcher> theme_watcher_{};
   LiveUserBashState live_user_bash_{};
   std::string compaction_reason_{};
+  bool branch_summarizing_{false};
+  std::optional<std::pair<pike::ErrorCode, std::string>>
+      branch_summary_baseline_err_{};
+  std::unordered_map<std::string, pike::EventLoop::Deadline>
+      active_tool_started_at_{};
+  std::optional<PendingMissingCwdResume> pending_missing_cwd_resume_{};
+  std::optional<std::string> pending_continue_cwd_override_{};
+  std::optional<std::string> session_cwd_override_{};
+  std::string launch_workspace_root_{};
   std::size_t spinner_frame_index_{0};
 
   std::vector<pike::ai::ImageBlock> pending_images_{};

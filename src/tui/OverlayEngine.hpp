@@ -47,7 +47,11 @@ enum class OverlayKind : std::uint8_t {
   kTree,
 };
 
-enum class SimpleSelectorKind : std::uint8_t { kFork = 0, kTrust };
+enum class SimpleSelectorKind : std::uint8_t {
+  kFork = 0,
+  kTrust,
+  kMissingSessionCwd,
+};
 
 enum class TreeFilterMode : std::uint8_t {
   kDefault = 0,
@@ -154,6 +158,10 @@ struct SetProjectTrustIntent {
   std::string action{};
 };
 
+struct MissingSessionCwdIntent {
+  std::string action{};
+};
+
 struct ThemeIntent {
   std::string selector{};
   bool commit{false};
@@ -254,13 +262,13 @@ struct DeleteSessionIntent {
 
 using OverlayIntent = std::variant<
     AcceptCompletionIntent, RefreshCompletionIntent, ForkSessionIntent,
-    SetProjectTrustIntent, ThemeIntent, SetModelThinkingLevelIntent,
-    CycleSettingItemIntent, SelectModelIntent, SelectDefaultModelIntent,
-    ApplyScopedModelsIntent, ThinkingLevelIntent, McpSubcommandIntent,
-    ProviderLoginIntent, ProviderCommandIntent, ProviderAddIntent,
-    CopyTreeNodeIntent, SwitchBranchIntent, SetEntryLabelIntent,
-    SelectSessionIntent, ToggleSessionScopeIntent, RenameSessionIntent,
-    DeleteSessionIntent>;
+    SetProjectTrustIntent, MissingSessionCwdIntent, ThemeIntent,
+    SetModelThinkingLevelIntent, CycleSettingItemIntent, SelectModelIntent,
+    SelectDefaultModelIntent, ApplyScopedModelsIntent, ThinkingLevelIntent,
+    McpSubcommandIntent, ProviderLoginIntent, ProviderCommandIntent,
+    ProviderAddIntent, CopyTreeNodeIntent, SwitchBranchIntent,
+    SetEntryLabelIntent, SelectSessionIntent, ToggleSessionScopeIntent,
+    RenameSessionIntent, DeleteSessionIntent>;
 
 struct OverlayKeyResult {
   bool handled{false};
@@ -366,6 +374,7 @@ struct HotkeysOverlay {
 
 struct SimpleSelectorOverlay {
   SimpleSelectorKind kind{SimpleSelectorKind::kFork};
+  std::string prompt{};
   std::vector<SelectorItem> items{};
   FilteredListState list{};
 };
@@ -542,7 +551,8 @@ class OverlayEngine {
   }
 
   void OpenSimpleSelector(SimpleSelectorKind kind,
-                          std::vector<SelectorItem> items);
+                          std::vector<SelectorItem> items,
+                          std::string prompt = {});
   void OpenHotkeys(std::vector<std::string> lines);
   void OpenCompletion(CompletionRequest request,
                       std::vector<CompletionItem> items);

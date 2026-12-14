@@ -266,6 +266,7 @@ struct EmbeddedStatusSpec {
 
 EmbeddedStatusSpec BuildEmbeddedStatus(const pike::session::ReadModelBase& base,
                                        std::string_view compaction_reason,
+                                       bool branch_summarizing,
                                        std::string_view interrupt_key) {
   if (base.recovery.phase == pike::session::RecoveryPhase::kRetryScheduled) {
     const auto rem = base.recovery.retry_remaining_ms > 0
@@ -285,6 +286,11 @@ EmbeddedStatusSpec BuildEmbeddedStatus(const pike::session::ReadModelBase& base,
                                            : "Compacting context... (";
     return {true, ThemeToken::kAccent,
             std::string{pfx} + std::string{interrupt_key} + " to cancel)"};
+  }
+  if (branch_summarizing) {
+    return {
+        true, ThemeToken::kAccent,
+        "Summarizing branch... (" + std::string{interrupt_key} + " to cancel)"};
   }
   if (base.status == pike::session::SessionStatus::kRunning) {
     return {true, ThemeToken::kAccent,
@@ -593,7 +599,16 @@ bool TuiController::WantTerminalProgress() const noexcept {
   return !exit_requested_ &&
          EffectiveSettings().tui.terminal.show_terminal_progress &&
          (base_.status == pike::session::SessionStatus::kRunning ||
-          base_.recovery.phase == pike::session::RecoveryPhase::kCompacting);
+          base_.recovery.phase == pike::session::RecoveryPhase::kCompacting ||
+          branch_summarizing_);
+}
+
+std::string TuiController::EffectiveCwd() const {
+  if (session_cwd_override_ && !session_cwd_override_->empty()) {
+    return *session_cwd_override_;
+  }
+  if (!base_.cwd.empty()) return base_.cwd;
+  return std::string{channel_.WorkspaceRoot()};
 }
 
 void TuiController::RefreshStartupHeader() {
@@ -615,6 +630,12 @@ void TuiController::RefreshStartupHeader() {
 
 void TuiController::Start() {
   render_scheduler_.Reset();
+  if (const std::string ws{channel_.WorkspaceRoot()}; !ws.empty()) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(std::filesystem::path{ws}, ec) && !ec) {
+      launch_workspace_root_ = ws;
+    }
+  }
   lifetime_.Reset(this);
   progress_timer_.Cancel();
   esc_timer_.Cancel();
@@ -815,6 +836,7 @@ void TuiController::HandleTerminalColorReply(std::string_view raw_seq) {
 void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
   port_.SetKeepAwake(false);
   compaction_reason_.clear();
+  active_tool_started_at_.clear();
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
   switch (p.outcome) {
@@ -870,6 +892,10 @@ void TuiController::HandleSessionReplaced(
   pending_initial_messages_.clear();
   pending_initial_images_.clear();
   initial_msg_timer_.Cancel();
+  pending_missing_cwd_resume_.reset();
+  active_tool_started_at_.clear();
+  session_cwd_override_ =
+      std::exchange(pending_continue_cwd_override_, std::nullopt);
   ClearPendingImages();
   ResetClipboardState();
   InvalidateWorkspaceFileCache();
@@ -937,6 +963,13 @@ bool TuiController::EnsureHistoryHydrated() {
 void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
+    active_tool_started_at_.clear();
+    const auto now = pike::EventLoop::Now();
+    for (const auto& tool : base_.active_tools) {
+      if (tool.tool_name == "bash" && !tool.tool_call_id.empty()) {
+        active_tool_started_at_.emplace(tool.tool_call_id, now);
+      }
+    }
     port_.SetKeepAwake(base_.status == pike::session::SessionStatus::kRunning);
     OnLiveStateSessionChanged();
     RefreshStartupHeader();
@@ -987,6 +1020,9 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             return false;
           },
           [this](const pike::session::BranchSwitched& p) {
+            branch_summarizing_ = false;
+            branch_summary_baseline_err_.reset();
+            active_tool_started_at_.clear();
             ClearOAuthBlocked();
             renderer_.viewport().CloseSearch();
             transcript_.ClearNotices();
@@ -997,6 +1033,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                                    ? "switched to root"
                                    : "switched to " +
                                          ShortSessionId(p.active_cursor));
+            SyncTerminalProgress();
             UpdateProgramStatus();
             return false;
           },
@@ -1078,6 +1115,9 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             port_.SetKeepAwake(false);
             live_user_bash_ = {};
             compaction_reason_.clear();
+            branch_summarizing_ = false;
+            branch_summary_baseline_err_.reset();
+            active_tool_started_at_.clear();
             ClearOAuthBlocked();
             resting_program_status_ = {.state = ProgramStatusState::kIdle};
             SetPersistentStatus("session closed");
@@ -1111,7 +1151,15 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             return false;
           },
           [this](const pike::session::ToolStarted& p) {
+            if (p.tool.tool_name == "bash" && !p.tool.tool_call_id.empty()) {
+              active_tool_started_at_.try_emplace(p.tool.tool_call_id,
+                                                  pike::EventLoop::Now());
+            }
             SetTransientStatus("tool " + p.tool.tool_name + " running");
+            return false;
+          },
+          [this](const pike::session::ToolCompleted& p) {
+            active_tool_started_at_.erase(p.tool_call_id);
             return false;
           },
           [this](const pike::session::UserBashOutputDelta& p) {
@@ -1139,7 +1187,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::RecoveryRetryCountdown>) {
               return true;
             } else if constexpr (
-                std::is_same_v<T, pike::session::ToolCompleted> ||
                 std::is_same_v<T, pike::session::UserBashFinished> ||
                 std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
                 std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
@@ -2104,6 +2151,9 @@ ProgramStatus TuiController::ComputeProgramStatus() const {
              pike::session::RecoveryPhase::kCompacting) {
     st = {.state = ProgramStatusState::kWorking,
           .message = "Compacting context"};
+  } else if (branch_summarizing_) {
+    st = {.state = ProgramStatusState::kWorking,
+          .message = "Summarizing branch"};
   } else if (base_.status == pike::session::SessionStatus::kRunning) {
     st = {.state = ProgramStatusState::kWorking, .message = base_.session_name};
   } else {
@@ -2279,6 +2329,9 @@ void TuiController::OnLiveStateStop() noexcept {
   spinner_frame_index_ = 0;
   live_user_bash_ = {};
   compaction_reason_.clear();
+  branch_summarizing_ = false;
+  branch_summary_baseline_err_.reset();
+  active_tool_started_at_.clear();
   git_watcher_.reset();
   theme_watcher_.reset();
 }
@@ -2286,7 +2339,9 @@ void TuiController::OnLiveStateStop() noexcept {
 void TuiController::OnLiveStateSessionChanged() {
   live_user_bash_ = {};
   compaction_reason_.clear();
-  if (git_watcher_) git_watcher_->SetCwd(base_.cwd);
+  branch_summarizing_ = false;
+  branch_summary_baseline_err_.reset();
+  if (git_watcher_) git_watcher_->SetCwd(EffectiveCwd());
   SyncSpinnerTimer();
 }
 
@@ -2301,7 +2356,8 @@ void TuiController::OnUserBashStarted(std::string command,
 bool TuiController::HasActiveSpinnerWork() const noexcept {
   return base_.status == pike::session::SessionStatus::kRunning ||
          base_.recovery.phase != pike::session::RecoveryPhase::kIdle ||
-         live_user_bash_.active;
+         live_user_bash_.active || branch_summarizing_ ||
+         !active_tool_started_at_.empty();
 }
 
 void TuiController::SyncSpinnerTimer() {
@@ -2318,6 +2374,23 @@ void TuiController::ScheduleNextSpinnerTick() {
   spinner_timer_.ScheduleAfter(kSpinnerInterval, [weak]() {
     auto* self = weak.Get();
     if (!self) return;
+    if (self->branch_summarizing_) {
+      if (const auto err = self->channel_.LastRunError()) {
+        const auto cur = std::pair{err->code, err->message};
+        if (!self->branch_summary_baseline_err_ ||
+            *self->branch_summary_baseline_err_ != cur) {
+          self->branch_summarizing_ = false;
+          self->branch_summary_baseline_err_.reset();
+          self->SetPersistentStatus("branch summary failed: " +
+                                    ResultMessage(*err));
+          self->SyncSpinnerTimer();
+          self->SyncTerminalProgress();
+          self->UpdateProgramStatus();
+          self->Render();
+          return;
+        }
+      }
+    }
     if (!self->HasActiveSpinnerWork() || self->exit_requested_) {
       self->spinner_frame_index_ = 0;
       return;
@@ -2350,6 +2423,19 @@ void TuiController::RenderFrameNow() {
                              !renderer_.viewport().search_active() &&
                              !renderer_.viewport().has_selection() &&
                              base_.lineage.size() > 24U;
+  std::unordered_map<std::string, std::uint64_t> active_tool_elapsed_ms;
+  if (!active_tool_started_at_.empty()) {
+    const auto now = pike::EventLoop::Now();
+    for (const auto& [id, started_at] : active_tool_started_at_) {
+      const auto delta =
+          now > started_at
+              ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - started_at)
+                    .count()
+              : 0;
+      active_tool_elapsed_ms.emplace(id, static_cast<std::uint64_t>(delta));
+    }
+  }
   const TranscriptRenderOptions t_opts{
       .expand_tools = expand_tools_,
       .hide_thinking = hide_thinking_,
@@ -2360,6 +2446,8 @@ void TuiController::RenderFrameNow() {
       .caps = caps_,
       .cell_dims = cell_dims_,
       .live_user_bash = live_user_bash_.active ? &live_user_bash_ : nullptr,
+      .active_tool_elapsed_ms =
+          active_tool_elapsed_ms.empty() ? nullptr : &active_tool_elapsed_ms,
       .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
   FrameInput frame{.theme = &theme_};
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
@@ -2439,7 +2527,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   dock.push_back(BuildTopBorder(
       theme_, btok, width, editor_scroll_,
       BuildEmbeddedStatus(
-          base_, compaction_reason_,
+          base_, compaction_reason_, branch_summarizing_,
           FormatActionKeyLabel(keybindings_, "app.interrupt", "esc", false)),
       kSpinnerFrames[spinner_frame_index_]));
 
@@ -2492,7 +2580,8 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
 
 std::vector<std::string> TuiController::BuildFooterLines(int width) const {
   width = std::max(1, width);
-  std::string l1 = base_.cwd.empty() ? "" : ShortenHomePath(base_.cwd);
+  const std::string eff_cwd = EffectiveCwd();
+  std::string l1 = eff_cwd.empty() ? "" : ShortenHomePath(eff_cwd);
   // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
   // track optionals across repeated member calls (git_watcher_->Branch()).
   const auto branch = git_watcher_ ? git_watcher_->Branch() : std::nullopt;
@@ -2620,6 +2709,9 @@ void TuiController::ApplyOverlayIntent(OverlayIntent intent) {
           },
           [&](ForkSessionIntent& i) { ForkSession(i.entry_id); },
           [&](SetProjectTrustIntent& i) { SetProjectTrust(i.action); },
+          [&](MissingSessionCwdIntent& i) {
+            ResolveMissingSessionCwd(i.action);
+          },
           [&](ThemeIntent& i) {
             i.commit ? ApplyTheme(i.selector) : PreviewTheme(i.selector);
           },
@@ -2671,10 +2763,30 @@ void TuiController::ApplyOverlayIntent(OverlayIntent intent) {
 }
 
 void TuiController::SwitchBranch(const BranchSwitchRequest& req) {
-  SubmitCmdAndRender(pike::session::SwitchBranch{
+  if (req.generate_summary) {
+    if (const auto err = channel_.LastRunError()) {
+      branch_summary_baseline_err_ = std::pair{err->code, err->message};
+    } else {
+      branch_summary_baseline_err_.reset();
+    }
+    branch_summarizing_ = true;
+    SyncSpinnerTimer();
+    SyncTerminalProgress();
+    UpdateProgramStatus();
+    Render();
+  }
+  const bool ok = SubmitCmd(pike::session::SwitchBranch{
       .record_id = req.record_id,
       .generate_summary = req.generate_summary,
       .summary_instructions = req.summary_instructions});
+  if (!ok && branch_summarizing_) {
+    branch_summarizing_ = false;
+    branch_summary_baseline_err_.reset();
+    SyncSpinnerTimer();
+    SyncTerminalProgress();
+    UpdateProgramStatus();
+  }
+  Render();
 }
 
 void TuiController::SetEntryLabel(const std::string& target_id,

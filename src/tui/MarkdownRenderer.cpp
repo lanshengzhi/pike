@@ -1,12 +1,12 @@
 #include "MarkdownRenderer.hpp"
 
 #include "TextLayout.hpp"
+#include "ToolRenderers.hpp"
+#include "pike/tui/SyntaxHighlight.hpp"
 
 #include <md4c.h>
 
 #include <algorithm>
-#include <array>
-#include <cctype>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -15,86 +15,6 @@
 
 namespace pike::tui {
 namespace {
-
-bool IsIdentStart(char c) noexcept {
-  return std::isalpha(static_cast<unsigned char>(c)) != 0 || c == '_';
-}
-bool IsIdentChar(char c) noexcept {
-  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
-}
-
-constexpr std::array<std::string_view, 60> kCodeKeywords = {{
-    "None",      "as",        "async",   "auto",    "await",    "bool",
-    "break",     "case",      "catch",   "class",   "const",    "constexpr",
-    "continue",  "def",       "delete",  "do",      "else",     "enum",
-    "export",    "false",     "final",   "fn",      "for",      "from",
-    "func",      "function",  "if",      "import",  "in",       "inline",
-    "int",       "interface", "let",     "match",   "mut",      "namespace",
-    "new",       "null",      "nullptr", "of",      "override", "private",
-    "protected", "pub",       "public",  "return",  "static",   "struct",
-    "switch",    "template",  "throw",   "true",    "try",      "type",
-    "typename",  "using",     "var",     "virtual", "void",     "while",
-}};
-
-consteval bool KeywordsSorted() {
-  for (std::size_t i = 1; i < kCodeKeywords.size(); ++i) {
-    if (!(kCodeKeywords[i - 1] < kCodeKeywords[i])) return false;
-  }
-  return true;
-}
-static_assert(KeywordsSorted(), "kCodeKeywords must be strictly sorted");
-
-std::string HighlightCodeLine(std::string_view line, const Theme& t) {
-  std::string out;
-  out.reserve(line.size() * 2);
-  for (std::size_t i = 0; i < line.size();) {
-    if ((line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/') ||
-        (line[i] == '#' &&
-         (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t'))) {
-      out += t.Fg(ThemeToken::kSyntaxComment, line.substr(i));
-      break;
-    }
-    if (line[i] == '"' || line[i] == '\'' || line[i] == '`') {
-      const char q = line[i];
-      std::size_t e = i + 1;
-      while (e < line.size()) {
-        if (line[e] == '\\' && e + 1 < line.size()) {
-          e += 2;
-        } else if (line[e++] == q) {
-          break;
-        }
-      }
-      out += t.Fg(ThemeToken::kSyntaxString, line.substr(i, e - i));
-      i = e;
-    } else if (std::isdigit(static_cast<unsigned char>(line[i])) != 0 &&
-               (i == 0 || !IsIdentChar(line[i - 1]))) {
-      std::size_t e = i + 1;
-      while (e < line.size() &&
-             (std::isalnum(static_cast<unsigned char>(line[e])) != 0 ||
-              line[e] == '.' || line[e] == '_')) {
-        ++e;
-      }
-      out += t.Fg(ThemeToken::kSyntaxNumber, line.substr(i, e - i));
-      i = e;
-    } else if (IsIdentStart(line[i])) {
-      std::size_t e = i + 1;
-      while (e < line.size() && IsIdentChar(line[e])) ++e;
-      const auto w = line.substr(i, e - i);
-      const ThemeToken tok =
-          std::binary_search(kCodeKeywords.begin(), kCodeKeywords.end(), w)
-              ? ThemeToken::kSyntaxKeyword
-          : (e < line.size() && line[e] == '(') ? ThemeToken::kSyntaxFunction
-          : std::isupper(static_cast<unsigned char>(w.front())) != 0
-              ? ThemeToken::kSyntaxType
-              : ThemeToken::kMdCodeBlock;
-      out += t.Fg(tok, w);
-      i = e;
-    } else {
-      out += t.Fg(ThemeToken::kMdCodeBlock, line.substr(i++, 1));
-    }
-  }
-  return out;
-}
 
 std::string SanitizeOsc8Url(std::string_view url) {
   std::string out;
@@ -306,6 +226,8 @@ struct MdCtx {
     if (VisibleWidth(cont) + VisibleWidth(ind) >= width) ind.clear();
     const std::string lp = cont + ind;
     const int avail = std::max(1, width - VisibleWidth(lp));
+    const SyntaxLanguage hl_lang = DetectSyntaxLanguageFromFence(code_lang);
+    SyntaxLineState hl_state{};
     for (std::size_t s = 0; s <= code_buf.size();) {
       const auto nl = code_buf.find('\n', s);
       const auto raw = nl == std::string::npos
@@ -313,9 +235,11 @@ struct MdCtx {
                            : std::string_view{code_buf}.substr(s, nl - s);
       if (nl == std::string::npos && raw.empty() && s > 0) break;
       const std::string exp = ExpandTabs(raw);
-      const std::string st = code_lang.empty()
-                                 ? theme->Fg(ThemeToken::kMdCodeBlock, exp)
-                                 : HighlightCodeLine(exp, *theme);
+      const std::string st =
+          hl_lang == SyntaxLanguage::kPlain
+              ? theme->Fg(ThemeToken::kMdCodeBlock, exp)
+              : HighlightSyntaxLine(exp, hl_lang, hl_state, *theme,
+                                    ThemeToken::kMdCodeBlock);
       for (const auto& wl : WrapAnsiText(st, avail)) PushClamp(lp + wl);
       if (nl == std::string::npos) break;
       s = nl + 1;

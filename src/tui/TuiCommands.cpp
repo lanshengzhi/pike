@@ -11,11 +11,13 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -1290,8 +1292,20 @@ void TuiController::HandleShell(std::string command,
 }
 
 void TuiController::InterruptRun() {
+  const bool was_branch_summarizing = branch_summarizing_;
   ClearTransientStatus();
+  if (was_branch_summarizing) {
+    branch_summarizing_ = false;
+    branch_summary_baseline_err_.reset();
+    SyncSpinnerTimer();
+    SyncTerminalProgress();
+    UpdateProgramStatus();
+  }
   SubmitCmdAndRender(pike::session::InterruptRun{});
+  if (was_branch_summarizing) {
+    SetTransientStatus("branch summarization cancelled");
+    Render();
+  }
   if (base_.status == pike::session::SessionStatus::kRunning &&
       interrupt_retries_ < 50) {
     ++interrupt_retries_;
@@ -1308,10 +1322,106 @@ void TuiController::InterruptRun() {
 }
 
 void TuiController::SwitchSession(const std::string& session_path_or_id) {
+  auto is_valid_dir = [](const std::string& p) {
+    if (p.empty()) return false;
+    std::error_code ec;
+    return std::filesystem::is_directory(std::filesystem::path{p}, ec) && !ec;
+  };
+  std::string current_cwd = EffectiveCwd();
+  if (!is_valid_dir(current_cwd)) {
+    if (is_valid_dir(launch_workspace_root_)) {
+      current_cwd = launch_workspace_root_;
+    } else if (std::string ws{channel_.WorkspaceRoot()}; is_valid_dir(ws)) {
+      current_cwd = std::move(ws);
+    } else {
+      std::error_code ec;
+      const auto proc_cwd = std::filesystem::current_path(ec);
+      if (!ec && !proc_cwd.empty()) current_cwd = proc_cwd.string();
+    }
+  }
+  const std::string session_dir = !base_.session_dir.empty()
+                                      ? base_.session_dir
+                                      : std::string{channel_.SessionDir()};
+  if (const auto resolved = pike::session::ResolveSessionPath(
+          session_path_or_id, current_cwd, session_dir);
+      resolved &&
+      resolved->kind != pike::session::ResolvedSessionPath::Kind::kNotFound &&
+      !resolved->cwd.empty()) {
+    std::error_code ec;
+    const bool dir_exists = std::filesystem::is_directory(
+                                std::filesystem::path{resolved->cwd}, ec) &&
+                            !ec;
+    if (!dir_exists) {
+      pending_missing_cwd_resume_ = PendingMissingCwdResume{
+          .session_path =
+              resolved->path.empty() ? session_path_or_id : resolved->path,
+          .missing_cwd = resolved->cwd,
+          .fallback_cwd = current_cwd,
+          .session_dir = session_dir,
+      };
+      const std::string fallback_disp = ShortenHomePath(current_cwd);
+      const std::string missing_disp = ShortenHomePath(resolved->cwd);
+      overlays_.OpenSimpleSelector(
+          SimpleSelectorKind::kMissingSessionCwd,
+          {{"Continue in " + fallback_disp + " (asks again next time)",
+            "continue", ""},
+           {"Fork into " + fallback_disp + " (new session ID, original kept)",
+            "fork", ""},
+           {"Cancel", "cancel", ""}},
+          "Session cwd does not exist: " + missing_disp);
+      Render();
+      return;
+    }
+  }
   if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
                                                   session_path_or_id})) {
     Render();
   }
+}
+
+void TuiController::ResolveMissingSessionCwd(const std::string& action) {
+  auto pending = std::exchange(pending_missing_cwd_resume_, std::nullopt);
+  if (!pending || action == "cancel") {
+    SetTransientStatus("session resume cancelled");
+    Render();
+    return;
+  }
+  if (action == "continue") {
+    pending_continue_cwd_override_ = pending->fallback_cwd;
+    if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
+                                                    pending->session_path})) {
+      pending_continue_cwd_override_.reset();
+      Render();
+      return;
+    }
+    SetTransientStatus("resumed session " + ShortSessionId(base_.session_id) +
+                       " (continuing in " +
+                       ShortenHomePath(pending->fallback_cwd) + ")");
+    Render();
+    return;
+  }
+  if (action == "fork") {
+    auto forked = pike::session::ForkPersistedSessionSnapshot(
+        pending->session_path,
+        {.target_cwd = pending->fallback_cwd,
+         .target_session_dir = pending->session_dir},
+        pending->fallback_cwd, pending->session_dir);
+    if (!forked) {
+      SetPersistentStatus(ResultMessage(forked.error()));
+      Render();
+      return;
+    }
+    if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
+                                                    forked->session_locator})) {
+      Render();
+      return;
+    }
+    SetTransientStatus("forked session " + ShortSessionId(forked->session_id) +
+                       " into " + ShortenHomePath(pending->fallback_cwd));
+    Render();
+    return;
+  }
+  Render();
 }
 
 void TuiController::StartNewSession() {

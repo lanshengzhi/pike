@@ -86,6 +86,8 @@ struct TranscriptRenderOptions {
   TerminalCapabilities caps{};
   CellDimensions cell_dims{};
   const LiveUserBashState* live_user_bash{nullptr};
+  const std::unordered_map<std::string, std::uint64_t>* active_tool_elapsed_ms{
+      nullptr};
   int tail_only_min_rows{0};
 };
 

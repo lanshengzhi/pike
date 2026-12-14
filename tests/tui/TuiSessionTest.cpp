@@ -1913,3 +1913,314 @@ TEST_CASE(
         2s));
   }
 }
+
+TEST_CASE(
+    "TuiSession: syntax highlight, live edit diff, bash timer, tree, missing "
+    "cwd") {
+  SUBCASE("multi-language markdown fence and read/write syntax highlighting") {
+    ScopedEnv env_tc{"PIKE_TRUE_COLOR", "1"};
+    constexpr std::string_view kSynComment = "\x1b[38;2;157;165;169m";
+    constexpr std::string_view kSynKeyword = "\x1b[38;2;105;173;208m";
+    constexpr std::string_view kSynString = "\x1b[38;2;222;141;90m";
+    constexpr std::string_view kSynNumber = "\x1b[38;2;104;183;141m";
+    constexpr std::string_view kSynType = "\x1b[38;2;167;152;215m";
+    constexpr std::string_view kDimColor = "\x1b[38;2;126;136;142m";
+
+    const std::string md_reply =
+        "```cpp\n"
+        "/* start comment\n"
+        "   middle_comment_line\n"
+        "   end comment */\n"
+        "constexpr uint64_t val = (0x2A);\n"
+        "```";
+    const std::array<ScriptedToolCall, 1> write_call{{
+        {.id = "w1",
+         .name = "write",
+         .arguments =
+             R"({"path":"demo.py","content":"def greet(name: str) -> str:\n    return \"hello\"\n"})"},
+    }};
+    const std::array<ScriptedToolCall, 1> read_call{{
+        {.id = "r1", .name = "read", .arguments = R"({"path":"demo.py"})"},
+    }};
+
+    TuiOptions opts = ModeOpts("fullscreen");
+    opts.use_theme = "dark";
+    TuiHarness h{
+        {ChatTurn(md_reply), ChatTurn("", write_call, "tool_calls"),
+         ChatTurn("", read_call, "tool_calls"), ChatTurn("all highlighted")},
+        opts,
+        100,
+        32};
+
+    h.vt.ClearRawOutput();
+    h.SubmitAndWait("show cpp", "0x2A");
+    const std::string md_raw = h.vt.RawOutput();
+    CheckContainsAll(
+        md_raw,
+        {std::string{kSynComment} + "   middle_comment_line",
+         std::string{kSynKeyword} + "constexpr",
+         std::string{kSynType} + "uint64_t", std::string{kSynNumber} + "0x2A"});
+
+    h.vt.ClearRawOutput();
+    h.SubmitAndWait("write and read py", "all highlighted");
+    const std::string tool_raw = h.vt.RawOutput();
+    Has(h.vt, {"write demo.py", "read demo.py", "1→def greet"});
+    CheckContainsAll(tool_raw, {std::string{kDimColor} + "1→",
+                                std::string{kSynKeyword} + "def",
+                                std::string{kSynString} + "\"hello\""});
+  }
+
+  SUBCASE("live pre-execution diff preview for streaming edit tool call") {
+    ScopedEnv env_tc{"PIKE_TRUE_COLOR", "1"};
+    constexpr std::string_view kDiffRemoved = "\x1b[38;2;234;127;129m";
+    constexpr std::string_view kDiffAdded = "\x1b[38;2;104;183;141m";
+
+    TuiHarness h{TuiHarness::LiveTag{},
+                 R"({"tui":{"theme":"dark"},"providers":{}})", 100, 30};
+    const std::string target_file = h.workspace.Path() + "/sample.cpp";
+    WriteFile(target_file, "int alpha = 1;\nint beta = 2;\nint gamma = 3;\n");
+
+    std::size_t chat_calls = 0;
+    testing::LoopbackHttpServer srv{
+        h.channel->Loop(),
+        [&](std::string_view req) -> testing::HttpResponseScript {
+          if (req.starts_with("GET /v1/models")) {
+            return JsonResponse(
+                R"({"data":[{"id":"stream-edit-model","context_length":64000}]})");
+          }
+          if (req.starts_with("POST /v1/chat/completions")) {
+            ++chat_calls;
+            if (chat_calls == 1U) {
+              // Chunk 1 delivers a partial JSON `edit` call with path + old/new
+              // text, then pauses 450ms before completing the JSON arguments.
+              const std::string c1 = Frame(
+                  R"({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tc_edit_1","type":"function","function":{"name":"edit","arguments":"{\"path\":\"sample.cpp\",\"edits\":[{\"old_text\":\"int beta = 2;\",\"new_text\":\"int beta = 99;"}}]}}]})");
+              const std::string c2 =
+                  Frame(
+                      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}]}"}}]}}]})") +
+                  Frame(
+                      R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})") +
+                  Frame("[DONE]");
+              return SseResponse({c1, c2}, {0, 450});
+            }
+            return SseResponse({ChatTurn("edit applied")});
+          }
+          return {.status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+        }};
+    REQUIRE(srv.ok());
+    h.AddNoAuthProvider("localedit", srv.BaseUrl() + "/v1");
+    h.RefreshCatalog();
+    REQUIRE(h.channel->SwitchModel("localedit/stream-edit-model").has_value());
+
+    h.vt.ClearRawOutput();
+    h.SubmitLine("update beta");
+    // While chunk 2 is delayed, the pending edit card must show a live colored
+    // pre-execution diff preview with line numbers from sample.cpp!
+    REQUIRE(h.WaitUntil(
+        [&] {
+          return !h.channel->Snapshot().turn_settled() &&
+                 h.vt.Contains("edit sample.cpp:2") &&
+                 h.vt.Contains("-2 int beta = 2;") &&
+                 h.vt.Contains("+2 int beta = 99;");
+        },
+        3s));
+    CheckContainsAll(h.vt.RawOutput(), {kDiffRemoved, kDiffAdded});
+
+    h.WaitSettled("edit applied");
+    CheckHas(ReadFileOrEmpty(target_file), "int beta = 99;");
+  }
+
+  SUBCASE("live elapsed timer on running bash tool card") {
+    TuiHarness h{{BashTurn("b_timer",
+                           R"({"command":"sleep 0.35 && echo bash-timer-ok"})"),
+                  ChatTurn("bash timer done")},
+                 ModeOpts("fullscreen"),
+                 100,
+                 28};
+    h.SubmitLine("run slow bash");
+    bool saw_live_timer = false;
+    REQUIRE(h.WaitUntil(
+        [&] {
+          if (h.channel->Snapshot().turn_settled()) return saw_live_timer;
+          const std::string screen = h.vt.ScreenText();
+          if (screen.find("sleep 0.35") != std::string::npos &&
+              (screen.find("(0.1s)") != std::string::npos ||
+               screen.find("(0.2s)") != std::string::npos ||
+               screen.find("(0.3s)") != std::string::npos ||
+               screen.find("(0.4s)") != std::string::npos)) {
+            saw_live_timer = true;
+            return true;
+          }
+          return false;
+        },
+        3s));
+    CHECK(saw_live_timer);
+    h.WaitSettled("bash timer done");
+    Has(h.vt, {"bash-timer-ok", "bash timer done"});
+  }
+
+  SUBCASE("/tree fold glyphs, horizontal panning, and summarizing indicator") {
+    // Part A: Fold glyphs (⊟ / ⊞) + horizontal panning with `…` on deep tree.
+    {
+      std::vector<std::string> turns;
+      for (int i = 0; i < 20; ++i) {
+        turns.push_back(ChatTurn("reply-" + std::to_string(i)));
+      }
+      TuiHarness h{turns, ModeOpts("fullscreen"), 48, 22};
+      h.SubmitAndWait("root-prompt", "reply-0");
+      std::string branch_parent = h.channel->Snapshot().active_cursor;
+
+      // Build 8 nested branch levels so the deepest leaf indentation exceeds
+      // the 48-col modal viewport width and triggers horizontal panning.
+      for (int lvl = 0; lvl < 8; ++lvl) {
+        h.SubmitAndWait("side-" + std::to_string(lvl),
+                        "reply-" + std::to_string(1 + lvl * 2));
+        REQUIRE(
+            h.channel->Submit(session::SwitchBranch{.record_id = branch_parent})
+                .has_value());
+        const std::string deep_prompt =
+            lvl == 7 ? "DEEP_LEAF_MARKER" : ("deep-" + std::to_string(lvl));
+        h.SubmitAndWait(deep_prompt, "reply-" + std::to_string(2 + lvl * 2));
+        branch_parent = h.channel->Snapshot().active_cursor;
+      }
+
+      h.SubmitLine("/tree");
+      REQUIRE(h.vt.Contains("Session tree"));
+      // Selected deepest leaf triggers horizontal panning (`…`) while keeping
+      // the leaf text readable.
+      Has(h.vt, {"…", "reply-16"});
+
+      // Navigate all the way to the top of the tree (index 0: `root-prompt`,
+      // where horizontal scroll is 0) and step onto the first branch node.
+      for (int k = 0; k < 40; ++k) h.Type("\x1b[A");
+      // Index 0 = root-prompt, index 1 = reply-0, index 2 = deep-0 (`├⊟ `).
+      h.Type("\x1b[B\x1b[B");
+      CHECK(h.vt.Contains("⊟"));
+
+      // Fold the selected branch (`Ctrl+Left` = \x1b[1;5D) -> shows ⊞ and [+N].
+      h.Type("\x1b[1;5D");
+      Has(h.vt, {"⊞", "[+"});
+
+      // Unfold (`Ctrl+Right` = \x1b[1;5C) -> restores ⊟.
+      h.Type("\x1b[1;5C");
+      CHECK(h.vt.Contains("⊟"));
+      h.Type("\x1b");
+    }
+
+    // Part B: "Summarizing branch..." spinner status indicator in top border.
+    {
+      TuiHarness h{TuiHarness::LiveTag{}, R"({"providers":{}})", 100, 28};
+      std::size_t req_count = 0;
+      testing::LoopbackHttpServer srv{
+          h.channel->Loop(),
+          [&](std::string_view req) -> testing::HttpResponseScript {
+            if (req.starts_with("GET /v1/models")) {
+              return JsonResponse(
+                  R"({"data":[{"id":"sum-model","context_length":64000}]})");
+            }
+            if (req.starts_with("POST /v1/chat/completions")) {
+              ++req_count;
+              if (req_count <= 2U) {
+                return SseResponse(
+                    {ChatTurn("turn-" + std::to_string(req_count))});
+              }
+              // Delay the branch summary response so TUI displays the spinner.
+              return SseResponse({ChatTurn("Summary of abandoned branch.")},
+                                 {350});
+            }
+            return {
+                .status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+          }};
+      REQUIRE(srv.ok());
+      h.AddNoAuthProvider("localsum", srv.BaseUrl() + "/v1");
+      h.RefreshCatalog();
+      REQUIRE(h.channel->SwitchModel("localsum/sum-model").has_value());
+
+      h.SubmitAndWait("first turn", "turn-1");
+      h.SubmitAndWait("second turn", "turn-2");
+      const std::string pre_cursor = h.channel->Snapshot().active_cursor;
+
+      h.SubmitLine("/tree");
+      REQUIRE(h.vt.Contains("Session tree"));
+      // Move up from `turn-2` to `turn-1` (or `first turn`), press Enter ->
+      // "Summarize abandoned branch?", Down -> "Summarize branch", Enter.
+      h.Type("\x1b[A\x1b[A\r");
+      REQUIRE(h.vt.Contains("Summarize abandoned branch?"));
+      h.Type("\x1b[B\r");
+
+      REQUIRE(h.WaitUntil(
+          [&] { return h.vt.Contains("Summarizing branch..."); }, 2s));
+      REQUIRE(h.WaitUntil(
+          [&] {
+            return !h.vt.Contains("Summarizing branch...") &&
+                   h.channel->Snapshot().active_cursor != pre_cursor;
+          },
+          4s));
+      CHECK(h.vt.Contains("[branch]"));
+    }
+  }
+
+  SUBCASE("missing session cwd interactive recovery: cancel, continue, fork") {
+    TempDir shared_sessions{};
+    TempDir old_ws{};
+    const std::string old_ws_path = old_ws.Path();
+    std::string old_session_id;
+    std::string old_session_path;
+
+    // 1. Create a persisted session rooted in `old_ws`, then delete `old_ws`.
+    {
+      TuiOptions opts = ModeOpts("fullscreen");
+      opts.runtime.spec.cwd = old_ws_path;
+      opts.runtime.spec.session_dir = shared_sessions.Path();
+      TuiHarness old_h{{ChatTurn("reply from deleted dir")}, opts, 90, 24};
+      old_h.SubmitAndWait("remembered from deleted dir",
+                          "reply from deleted dir");
+      old_session_id = old_h.channel->Snapshot().session_id;
+      old_session_path = old_h.channel->Snapshot().session_locator;
+      REQUIRE(!old_session_id.empty());
+      REQUIRE(!old_session_path.empty());
+    }
+    std::error_code rm_ec;
+    std::filesystem::remove_all(old_ws_path, rm_ec);
+    REQUIRE_FALSE(std::filesystem::is_directory(old_ws_path, rm_ec));
+
+    // 2. Open TUI in a valid workspace sharing the session directory.
+    TuiOptions cur_opts = ModeOpts("fullscreen");
+    cur_opts.runtime.spec.session_dir = shared_sessions.Path();
+    TuiHarness h{{ChatTurn("current reply")}, cur_opts, 100, 28};
+    const std::string cur_ws = h.workspace.Path();
+    const std::string initial_id = h.channel->Snapshot().session_id;
+
+    // Option 3: Cancel keeps current session untouched.
+    h.SubmitLine("/resume " + old_session_path);
+    Has(h.vt, {"Session directory not found", "Session cwd does not exist:",
+               "Continue in", "Fork into", "Cancel"});
+    h.Type("\x1b[B\x1b[B\r");
+    CHECK_FALSE(h.vt.Contains("Session directory not found"));
+    CHECK(h.channel->Snapshot().session_id == initial_id);
+    CHECK(h.vt.Contains("session resume cancelled"));
+
+    // Option 1: Continue in current directory resumes original session ID and
+    // keeps the current directory active in the TUI footer.
+    h.SubmitLine("/resume " + old_session_path);
+    REQUIRE(h.vt.Contains("Session directory not found"));
+    h.Type("\r");
+    CHECK_FALSE(h.vt.Contains("Session directory not found"));
+    CHECK(h.channel->Snapshot().session_id == old_session_id);
+    Has(h.vt, {"reply from deleted dir",
+               std::filesystem::path{cur_ws}.filename().string()});
+
+    // Option 2: Fork into current directory creates a new session with
+    // `cwd == cur_ws`, preserves history, and leaves the original file intact.
+    h.SubmitLine("/new");
+    REQUIRE(h.channel->Snapshot().session_id != old_session_id);
+    h.SubmitLine("/resume " + old_session_path);
+    REQUIRE(h.vt.Contains("Session directory not found"));
+    h.Type("\x1b[B\r");
+    CHECK_FALSE(h.vt.Contains("Session directory not found"));
+    CHECK(h.channel->Snapshot().session_id != old_session_id);
+    CHECK(h.channel->Snapshot().cwd == cur_ws);
+    CHECK(h.vt.Contains("reply from deleted dir"));
+    CHECK(std::filesystem::is_regular_file(old_session_path, rm_ec));
+  }
+}
