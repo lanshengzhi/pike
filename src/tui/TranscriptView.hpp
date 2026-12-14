@@ -5,6 +5,7 @@
 #include "MarkdownRenderer.hpp"
 #include "TerminalCapabilities.hpp"
 #include "Theme.hpp"
+#include "pike/tui/SyntaxHighlight.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -185,10 +186,27 @@ class TranscriptView {
     std::uint64_t generation{0};
     bool is_thinking{false};
     bool has_link_ref_bailout{false};
+    struct OpenFenceCache {
+      bool active{false};
+      std::string committed_source{};
+      SyntaxLanguage lang{SyntaxLanguage::kPlain};
+      SyntaxLineState hl_state{};
+      std::vector<std::string> committed_lines{};
+
+      void Reset() {
+        active = false;
+        committed_source.clear();
+        lang = SyntaxLanguage::kPlain;
+        hl_state = {};
+        committed_lines.clear();
+      }
+    };
+
     std::string committed_source{};
     std::vector<std::string> committed_lines{};
     std::string last_tail_source{};
     std::vector<std::string> tail_lines{};
+    OpenFenceCache open_fence{};
 
     void Reset() {
       has_link_ref_bailout = false;
@@ -196,9 +214,15 @@ class TranscriptView {
       committed_lines.clear();
       last_tail_source.clear();
       tail_lines.clear();
+      open_fence.Reset();
     }
   };
 
+  bool TryRenderOpenFenceTail(StreamingMarkdownCache& cache,
+                              std::string_view tail, int width,
+                              const Theme& theme,
+                              const TranscriptRenderOptions& opts,
+                              bool is_thinking) const;
   void UpdateStreamingMarkdownCache(StreamingMarkdownCache& cache,
                                     std::string_view raw_text, int width,
                                     const Theme& theme,

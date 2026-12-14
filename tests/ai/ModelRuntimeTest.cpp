@@ -816,10 +816,17 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
 
       const auto ed =
           send({.model = "ant/claude-sonnet-4",
+                .system = "Frozen system prompt.",
+                .system_suffix = "<cwd>\n/tmp/worktree-a\n</cwd>",
                 .messages = {Asst({TextBlock{"visible"}, Think("tail", "sig")}),
                              Tool("tu_img", "fallback text", {Img("AAAA")})},
                 .cache = {.retention = CacheRetention::kShort,
+                          .cache_system = true,
+                          .cache_tools = false,
                           .message_breakpoints = {0}}});
+      const auto& esys = RequireArray(ed, "system", 2U);
+      CHECK(esys[0].Contains("cache_control"));
+      CHECK(esys[1].Contains("cache_control"));
       const auto& em = RequireArray(ed, "messages", 2U);
       const auto& m0 = RequireArray(em[0], "content", 2U);
       CHECK(m0[0].Contains("cache_control"));
@@ -1176,7 +1183,7 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
           CHECK(JsonPath(d1, "system", 0U).GetString("text") == frozen_sys);
           CHECK(JsonPath(d1, "system", 0U).Contains("cache_control"));
           CHECK(JsonPath(d1, "system", 1U).GetString("text") == suffix);
-          CHECK_FALSE(JsonPath(d1, "system", 1U).Contains("cache_control"));
+          CHECK(JsonPath(d1, "system", 1U).Contains("cache_control"));
         } else if (std::string_view{tc.label} == "openai-responses") {
           CHECK(d1.GetString("instructions") == frozen_sys);
           CHECK(d1.GetString("instructions") == d2.GetString("instructions"));

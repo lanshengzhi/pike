@@ -227,6 +227,7 @@ struct MediaHydrationState {
   bool protocol_supports_document{true};
   std::uint32_t active_pdf_pages{0};
   std::size_t active_base64_bytes{0};
+  std::unordered_map<std::string, std::string> compiled_base64_cache{};
 
   explicit MediaHydrationState(const ContextCompiler::Options& opts)
       : options(opts) {
@@ -317,6 +318,44 @@ void FilterContentBlocksForModel(pike::ai::ModelMessage& msg,
   }
 }
 
+std::optional<std::string> HydrateMediaBase64(const pike::MediaRef& ref,
+                                              std::string_view label,
+                                              MediaHydrationState& state,
+                                              std::string& text) {
+  if (const auto it = state.compiled_base64_cache.find(ref.sha256);
+      it != state.compiled_base64_cache.end()) {
+    return it->second;
+  }
+  std::string b64;
+  if (state.options.read_media_blob_base64) {
+    auto encoded = state.options.read_media_blob_base64(ref.sha256);
+    if (!encoded.has_value()) {
+      AppendLineNote(text,
+                     "[Attachment unavailable: " + std::string{label} + "]");
+      state.PushNotice("Attachment unavailable: " + std::string{label});
+      return std::nullopt;
+    }
+    b64 = std::move(*encoded);
+  } else {
+    if (!state.options.read_media_blob) {
+      AppendLineNote(text,
+                     "[Attachment unavailable: " + std::string{label} + "]");
+      return std::nullopt;
+    }
+    auto raw = state.options.read_media_blob(ref.sha256);
+    if (!raw.has_value()) {
+      AppendLineNote(text,
+                     "[Attachment unavailable: " + std::string{label} + "]");
+      state.PushNotice("Attachment unavailable: " + std::string{label});
+      return std::nullopt;
+    }
+    b64 = pike::Base64Encode(std::span<const std::uint8_t>{
+        reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()});
+  }
+  state.compiled_base64_cache.emplace(ref.sha256, b64);
+  return b64;
+}
+
 pike::ai::ModelMessage CompileUserPrompt(const UserPromptRecord& r,
                                          MediaHydrationState& state) {
   pike::ai::ModelMessage msg;
@@ -389,18 +428,11 @@ pike::ai::ModelMessage CompileUserPrompt(const UserPromptRecord& r,
       continue;
     }
 
-    if (!state.options.read_media_blob) {
-      AppendLineNote(text, "[Attachment unavailable: " + label + "]");
+    auto hydrated = HydrateMediaBase64(ref, label, state, text);
+    if (!hydrated.has_value()) {
       continue;
     }
-    auto raw = state.options.read_media_blob(ref.sha256);
-    if (!raw.has_value()) {
-      AppendLineNote(text, "[Attachment unavailable: " + label + "]");
-      state.PushNotice("Attachment unavailable: " + label);
-      continue;
-    }
-    std::string b64 = pike::Base64Encode(std::span<const std::uint8_t>{
-        reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()});
+    std::string b64 = std::move(*hydrated);
     if (state.active_base64_bytes + b64.size() > pike::kMaxActiveBase64Bytes) {
       AppendLineNote(
           text,

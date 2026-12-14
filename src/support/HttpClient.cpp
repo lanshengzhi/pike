@@ -709,10 +709,25 @@ struct HttpClient::Impl {
       curl_easy_setopt(easy_raw, CURLOPT_POSTFIELDSIZE,
                        static_cast<long>(raw->request_body.size()));
     }
+    bool has_expect_header = false;
     for (const HttpHeader& header : request.headers) {
+      if (EqualsIgnoreCaseAscii(header.name, "expect")) {
+        has_expect_header = true;
+      }
       curl_slist* appended =
           curl_slist_append(raw->request_headers.get(),
                             (header.name + ": " + header.value).c_str());
+      if (appended != nullptr) {
+        (void)raw->request_headers.release();
+        raw->request_headers.reset(appended);
+      }
+    }
+    if (!raw->request_body.empty() && !has_expect_header) {
+      // Disable libcurl's default `Expect: 100-continue` handshake on POST
+      // bodies > 1024 B so HTTP/1.1 servers/proxies never stall waiting for
+      // a 100 Continue response or the 1s curl fallback timer.
+      curl_slist* appended =
+          curl_slist_append(raw->request_headers.get(), "Expect:");
       if (appended != nullptr) {
         (void)raw->request_headers.release();
         raw->request_headers.reset(appended);

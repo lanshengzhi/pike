@@ -496,6 +496,94 @@ std::vector<std::string> RenderMarkdownStyledBlock(
   return out;
 }
 
+bool IsClosingFenceFor(std::string_view line, char fence_char,
+                       std::size_t fence_len) noexcept {
+  char fc = '\0';
+  std::size_t flen = 0;
+  if (!IsFenceLine(line, fc, flen) || fc != fence_char || flen < fence_len) {
+    return false;
+  }
+  const std::size_t first_fc = line.find(fc);
+  for (std::size_t k = first_fc + flen; k < line.size(); ++k) {
+    if (line[k] != ' ' && line[k] != '\t' && line[k] != '\r') return false;
+  }
+  return true;
+}
+
+bool HasClosingFenceAfter(std::string_view tail, std::size_t start_pos,
+                          char fence_char, std::size_t fence_len) noexcept {
+  for (std::size_t p = start_pos; p < tail.size();) {
+    const std::size_t nl = tail.find('\n', p);
+    const std::string_view ln =
+        nl == std::string_view::npos ? tail.substr(p) : tail.substr(p, nl - p);
+    if (IsClosingFenceFor(ln, fence_char, fence_len)) return true;
+    if (nl == std::string_view::npos) break;
+    p = nl + 1U;
+  }
+  return false;
+}
+
+std::optional<std::pair<std::size_t, std::string_view>> ParseOpenFenceHeader(
+    std::string_view tail) noexcept {
+  if (tail.empty() || (tail[0] != '`' && tail[0] != '~')) return std::nullopt;
+  const std::size_t header_nl = tail.find('\n');
+  if (header_nl == std::string_view::npos) return std::nullopt;
+  std::string_view header = tail.substr(0U, header_nl);
+  if (!header.empty() && header.back() == '\r') header.remove_suffix(1U);
+  char fc = '\0';
+  std::size_t flen = 0U;
+  if (!IsFenceLine(header, fc, flen)) return std::nullopt;
+  const std::string_view info = TrimAscii(header.substr(flen));
+  if (fc == '`' && info.find('`') != std::string_view::npos) {
+    return std::nullopt;
+  }
+  if (HasClosingFenceAfter(tail, header_nl + 1U, fc, flen)) {
+    return std::nullopt;
+  }
+  return std::pair{header_nl, info};
+}
+
+std::string FormatFenceBorderLine(std::string_view label,
+                                  const OutputLayout& layout,
+                                  const Theme& theme, bool is_thinking,
+                                  std::string_view thinking_fg) {
+  std::string border =
+      theme.Fg(ThemeToken::kMdCodeBlockBorder,
+               TruncateToWidth(label, std::max(1, layout.content_w), ""));
+  if (is_thinking) {
+    return layout.left_pad + ApplyBaseStyle(border, thinking_fg, "", true);
+  }
+  return layout.left_pad + std::move(border);
+}
+
+void AppendFormattedCodeLine(std::string_view raw, SyntaxLanguage lang,
+                             SyntaxLineState& hl_state,
+                             const OutputLayout& layout,
+                             std::string_view code_indent, int avail,
+                             const Theme& theme, bool is_thinking,
+                             std::string_view thinking_fg,
+                             std::vector<std::string>& out) {
+  const std::string exp = ExpandTabs(raw);
+  const std::string st = lang == SyntaxLanguage::kPlain
+                             ? theme.Fg(ThemeToken::kMdCodeBlock, exp)
+                             : HighlightSyntaxLine(exp, lang, hl_state, theme,
+                                                   ThemeToken::kMdCodeBlock);
+  for (const auto& wl : WrapAnsiText(st, avail)) {
+    std::string line = std::string{code_indent} + wl;
+    if (VisibleWidth(line) > layout.content_w) {
+      line = TruncateToWidth(line, layout.content_w, "");
+    }
+    if (line.empty()) {
+      out.emplace_back();
+    } else if (is_thinking) {
+      out.push_back(layout.left_pad +
+                    ApplyBaseStyle(line, thinking_fg, "", true));
+    } else {
+      out.push_back(layout.left_pad + std::move(line));
+    }
+  }
+}
+
 void AppendAssistantThinkingAndText(std::string_view reasoning,
                                     std::string_view text, int width,
                                     const Theme& theme,
@@ -1291,6 +1379,62 @@ std::vector<std::string> TranscriptView::RenderNotice(
   return out;
 }
 
+bool TranscriptView::TryRenderOpenFenceTail(StreamingMarkdownCache& cache,
+                                            std::string_view tail, int width,
+                                            const Theme& theme,
+                                            const TranscriptRenderOptions& opts,
+                                            bool is_thinking) const {
+  const auto parsed = ParseOpenFenceHeader(tail);
+  if (!parsed.has_value()) return false;
+  const auto [header_nl, info] = *parsed;
+
+  const auto layout = ComputeOutputLayout(opts.output_pad, width);
+  const auto md_opts = MakeMdOpts(opts);
+  const std::string thinking_fg =
+      is_thinking ? theme.FgSgr(ThemeToken::kThinkingText) : std::string{};
+  std::string ind = md_opts.code_block_indent;
+  if (VisibleWidth(ind) >= layout.content_w) ind.clear();
+  const int avail = std::max(1, layout.content_w - VisibleWidth(ind));
+
+  auto& of = cache.open_fence;
+  if (!of.active || !tail.starts_with(of.committed_source) ||
+      of.committed_source.size() < header_nl + 1U) {
+    of.Reset();
+    of.active = true;
+    of.lang = DetectSyntaxLanguageFromFence(info);
+    of.committed_source = std::string{tail.substr(0U, header_nl + 1U)};
+    of.committed_lines.push_back(FormatFenceBorderLine(
+        "```" + std::string{info}, layout, theme, is_thinking, thinking_fg));
+  }
+
+  std::size_t cur = of.committed_source.size();
+  while (cur < tail.size()) {
+    const std::size_t nl = tail.find('\n', cur);
+    if (nl == std::string_view::npos) break;
+    std::string_view raw = tail.substr(cur, nl - cur);
+    if (!raw.empty() && raw.back() == '\r') raw.remove_suffix(1U);
+    AppendFormattedCodeLine(raw, of.lang, of.hl_state, layout, ind, avail,
+                            theme, is_thinking, thinking_fg,
+                            of.committed_lines);
+    cur = nl + 1U;
+  }
+  if (cur > of.committed_source.size()) {
+    of.committed_source = std::string{tail.substr(0U, cur)};
+  }
+
+  cache.tail_lines = of.committed_lines;
+  if (cur < tail.size()) {
+    std::string_view partial = tail.substr(cur);
+    if (!partial.empty() && partial.back() == '\r') partial.remove_suffix(1U);
+    SyntaxLineState partial_state = of.hl_state;
+    AppendFormattedCodeLine(partial, of.lang, partial_state, layout, ind, avail,
+                            theme, is_thinking, thinking_fg, cache.tail_lines);
+  }
+  cache.tail_lines.push_back(
+      FormatFenceBorderLine("```", layout, theme, is_thinking, thinking_fg));
+  return true;
+}
+
 void TranscriptView::UpdateStreamingMarkdownCache(
     StreamingMarkdownCache& cache, std::string_view raw_text, int width,
     const Theme& theme, const TranscriptRenderOptions& opts,
@@ -1354,10 +1498,13 @@ void TranscriptView::UpdateStreamingMarkdownCache(
   const std::string_view tail = TrimAscii(uncommitted);
   if (tail != cache.last_tail_source) {
     cache.last_tail_source.assign(tail.data(), tail.size());
-    cache.tail_lines = tail.empty()
-                           ? std::vector<std::string>{}
-                           : RenderMarkdownStyledBlock(tail, layout, theme,
-                                                       md_opts, is_thinking);
+    if (!TryRenderOpenFenceTail(cache, tail, width, theme, opts, is_thinking)) {
+      cache.open_fence.Reset();
+      cache.tail_lines = tail.empty()
+                             ? std::vector<std::string>{}
+                             : RenderMarkdownStyledBlock(tail, layout, theme,
+                                                         md_opts, is_thinking);
+    }
   }
 }
 

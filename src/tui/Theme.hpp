@@ -147,6 +147,8 @@ class Theme {
     return colors_[static_cast<std::size_t>(token)];
   }
 
+  [[nodiscard]] std::string_view FormatFgSgr(
+      ThemeToken token, std::array<char, 32>& buf) const noexcept;
   [[nodiscard]] std::string FgSgr(ThemeToken token) const;
   [[nodiscard]] std::string BgSgr(ThemeToken token) const;
   [[nodiscard]] std::string Fg(ThemeToken token, std::string_view text) const;

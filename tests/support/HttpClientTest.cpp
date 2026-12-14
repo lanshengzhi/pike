@@ -307,4 +307,30 @@ TEST_CASE("HttpClient: header lookup, buffering, tracing, and redaction") {
     CHECK(after->http_status == 200);
     CHECK(after->body == "ok-7");
   }
+
+  SUBCASE("large POST suppresses Expect: 100-continue by default") {
+    EventLoop loop;
+    std::string captured_headers;
+    LoopbackHttpServer srv{
+        loop, [&](std::string_view raw_req) {
+          const auto end = raw_req.find("\r\n\r\n");
+          captured_headers.assign(raw_req.substr(
+              0, end == std::string_view::npos ? raw_req.size() : end));
+          return HttpResponseScript{.chunks = {"ok"}};
+        }};
+    REQUIRE(srv.ok());
+
+    auto cli = HttpClient::CreateUntraced(loop);
+    const std::string large_body(4096U, 'x');
+    const auto resp =
+        RunBufferedHttpSync(loop, cli,
+                            {.method = "POST",
+                             .url = srv.BaseUrl() + "/v1/messages",
+                             .headers = {{"Content-Type", "application/json"}},
+                             .body = large_body});
+    REQUIRE(resp.has_value());
+    CHECK(resp->http_status == 200);
+    CHECK(captured_headers.find("Expect:") == std::string::npos);
+    CHECK(captured_headers.find("expect:") == std::string::npos);
+  }
 }

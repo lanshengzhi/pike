@@ -613,6 +613,9 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
       spinner_timer_(channel_.Loop()),
       interrupt_retry_timer_(channel_.Loop()),
       initial_msg_timer_(channel_.Loop()),
+      regular_resize_timer_(channel_.Loop()),
+      coalesce_regular_resize_(!options.render_frame_interval_ms ||
+                               *options.render_frame_interval_ms > 0),
       render_scheduler_(
           RenderScheduler::Callbacks{
               .schedule_timer =
@@ -659,6 +662,7 @@ void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
   progress_timer_.Cancel();
   interrupt_retry_timer_.Cancel();
   initial_msg_timer_.Cancel();
+  regular_resize_timer_.Cancel();
 }
 
 void TuiController::ResetClipboardState() noexcept {
@@ -1290,6 +1294,42 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
 void TuiController::HandleResize(int columns, int rows) {
   renderer_.SetSize(columns, rows);
   RefreshStartupHeader();
+  // In regular (scrollback) mode with large transcripts, every width change
+  // must clear and re-emit the full scrollback buffer. Use leading + trailing
+  // burst coalescing so a single resize renders immediately while continuous
+  // window-drag storms avoid redundant full-scrollback rewrites.
+  if (coalesce_regular_resize_ && renderer_.mode() == TuiMode::kRegular &&
+      base_.lineage.size() > 24U) {
+    const auto now = pike::EventLoop::Now();
+    constexpr auto kBurstWindow = pike::EventLoop::Milliseconds{250};
+    constexpr auto kSettleDelay = pike::EventLoop::Milliseconds{120};
+    constexpr auto kMaxWait = pike::EventLoop::Milliseconds{400};
+    if (!last_regular_resize_render_ ||
+        (now - *last_regular_resize_render_) >= kBurstWindow) {
+      regular_resize_timer_.Cancel();
+      last_regular_resize_render_ = now;
+      regular_resize_burst_start_ = now;
+      render_scheduler_.ScheduleResize();
+      return;
+    }
+    if (regular_resize_burst_start_ &&
+        (now - *regular_resize_burst_start_) >= kMaxWait) {
+      regular_resize_timer_.Cancel();
+      last_regular_resize_render_ = now;
+      regular_resize_burst_start_ = now;
+      render_scheduler_.ScheduleResize();
+      return;
+    }
+    const auto weak = lifetime_.Weak();
+    regular_resize_timer_.ScheduleAfter(kSettleDelay, [weak]() {
+      auto* self = weak.Get();
+      if (!self || self->exit_requested_) return;
+      self->last_regular_resize_render_ = pike::EventLoop::Now();
+      self->regular_resize_burst_start_.reset();
+      self->render_scheduler_.ScheduleResize();
+    });
+    return;
+  }
   render_scheduler_.ScheduleResize();
 }
 

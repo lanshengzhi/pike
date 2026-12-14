@@ -881,6 +881,11 @@ Theme Theme::Resolve(
   return System(terminal_colors, true_color, hint);
 }
 
+std::string_view Theme::FormatFgSgr(ThemeToken tok,
+                                    std::array<char, 32>& buf) const noexcept {
+  return FormatSgrToBuf(buf, colors_[static_cast<std::size_t>(tok)],
+                        true_color_, false);
+}
 std::string Theme::FgSgr(ThemeToken tok) const {
   std::array<char, 32> buf{};
   return std::string{FormatSgrToBuf(buf, colors_[static_cast<std::size_t>(tok)],

@@ -2017,6 +2017,51 @@ Result<std::string> SessionCoordinator::Impl::ReadMediaBlob(
               "media blob not found: " + std::string{sha256});
 }
 
+Result<std::string> SessionCoordinator::Impl::ReadMediaBlobBase64(
+    std::string_view sha256) {
+  const std::string key_lookup{sha256};
+  if (const auto it = media_base64_index.find(key_lookup);
+      it != media_base64_index.end()) {
+    bool still_present = memory_blobs.contains(key_lookup);
+    if (!still_present && media_blob_store.has_value()) {
+      if (const auto path = media_blob_store->BlobPath(sha256);
+          path.has_value()) {
+        std::error_code ec;
+        still_present = std::filesystem::exists(*path, ec) && !ec;
+      }
+    }
+    if (still_present) {
+      media_base64_lru.splice(media_base64_lru.begin(), media_base64_lru,
+                              it->second);
+      return it->second->second;
+    }
+    media_base64_bytes -= it->second->second.size();
+    media_base64_lru.erase(it->second);
+    media_base64_index.erase(it);
+    return Fail(ErrorCode::kNotFound, "media blob not found: " + key_lookup);
+  }
+  auto raw = ReadMediaBlob(sha256);
+  if (!raw.has_value()) {
+    return std::unexpected(raw.error());
+  }
+  std::string b64 = pike::Base64Encode(std::span<const std::uint8_t>{
+      reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()});
+  if (b64.size() <= pike::kMaxActiveBase64Bytes) {
+    while (!media_base64_lru.empty() &&
+           media_base64_bytes + b64.size() > pike::kMaxActiveBase64Bytes) {
+      const auto& oldest = media_base64_lru.back();
+      media_base64_bytes -= oldest.second.size();
+      media_base64_index.erase(oldest.first);
+      media_base64_lru.pop_back();
+    }
+    std::string key{sha256};
+    media_base64_lru.emplace_front(key, b64);
+    media_base64_index.emplace(std::move(key), media_base64_lru.begin());
+    media_base64_bytes += b64.size();
+  }
+  return b64;
+}
+
 void SessionCoordinator::Impl::PublishMediaDiagnostics(
     const std::vector<pike::config::ResourceDiagnostic>& diagnostics) {
   if (diagnostics.empty()) {

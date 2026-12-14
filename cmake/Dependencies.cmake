@@ -203,6 +203,16 @@ _pike_fetch_git_dep(doctest https://github.com/doctest/doctest.git v2.5.3
   DOCTEST_WITH_TESTS DOCTEST_WITH_MAIN_IN_STATIC_LIB)
 _pike_fetch_git_dep(yyjson https://github.com/ibireme/yyjson.git 0.13.0
   YYJSON_BUILD_TESTS YYJSON_BUILD_DOC YYJSON_BUILD_FUZZER YYJSON_BUILD_MISC YYJSON_INSTALL)
+if(TARGET yyjson)
+  # Pike only uses strict RFC-8259 in-memory parsing and serialization; disable
+  # incremental reader, stdio file helpers, JSON Pointer/Patch utils, and
+  # non-standard extensions to trim binary size.
+  target_compile_definitions(yyjson PUBLIC
+    YYJSON_DISABLE_INCR_READER=1
+    YYJSON_DISABLE_FILE=1
+    YYJSON_DISABLE_UTILS=1
+    YYJSON_DISABLE_NON_STANDARD=1)
+endif()
 find_package(CURL REQUIRED)
 pike_declare_dependency(stb
   GIT_REPOSITORY https://github.com/nothings/stb.git

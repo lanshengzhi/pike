@@ -1568,6 +1568,35 @@ struct AnthropicTraits {
     return extra;
   }
 
+  // Anthropic enforces a 4-breakpoint limit evaluated in order:
+  // tools -> system[0] -> system[1] (system_suffix) -> messages.
+  // Standard sessions use tools + system[0] + messages.back() = 3, leaving one
+  // slot to also cache system_suffix for 100% same-workspace Turn-1 prefix
+  // reuse while preserving cross-cwd reuse on system[0].
+  static bool ShouldCacheAnthropicSystemSuffix(
+      const InferenceRequest& req, std::size_t unique_msg_bps) noexcept {
+    constexpr std::size_t kAnthropicMaxCacheBreakpoints = 4U;
+    if (!req.cache.cache_system ||
+        req.cache.retention == CacheRetention::kNone ||
+        req.system_suffix.empty()) {
+      return false;
+    }
+    const std::size_t used =
+        static_cast<std::size_t>(!req.system.empty()) +
+        static_cast<std::size_t>(req.cache.cache_tools && !req.tools.empty()) +
+        unique_msg_bps;
+    return used < kAnthropicMaxCacheBreakpoints;
+  }
+
+  static std::set<std::size_t> ValidMessageBreakpoints(
+      const InferenceRequest& req) {
+    std::set<std::size_t> bps;
+    for (const std::size_t idx : req.cache.message_breakpoints) {
+      if (idx < req.messages.size()) bps.insert(idx);
+    }
+    return bps;
+  }
+
   static pike::Result<std::string> EncodeRequest(
       const InferenceRequest& req, const detail::ProtocolAdapterConfig&) {
     const std::string bare = StripProviderPrefix(req.model, "anthropic");
@@ -1631,6 +1660,10 @@ struct AnthropicTraits {
     w.Field("max_tokens", max_tokens);
 
     const CacheRetention ret = req.cache.retention;
+    const std::set<std::size_t> bps = ValidMessageBreakpoints(req);
+    const bool cache_system_suffix =
+        ShouldCacheAnthropicSystemSuffix(req, bps.size());
+
     if (!req.system.empty() || !req.system_suffix.empty()) {
       w.BeginArray("system");
       if (!req.system.empty()) {
@@ -1639,7 +1672,8 @@ struct AnthropicTraits {
             req.cache.cache_system ? ret : CacheRetention::kNone);
       }
       if (!req.system_suffix.empty()) {
-        WriteAnthropicText(w, req.system_suffix);
+        WriteAnthropicText(w, req.system_suffix,
+                           cache_system_suffix ? ret : CacheRetention::kNone);
       }
       w.EndArray();
     }
@@ -1659,8 +1693,6 @@ struct AnthropicTraits {
       w.EndArray();
     }
 
-    std::set<std::size_t> bps(req.cache.message_breakpoints.begin(),
-                              req.cache.message_breakpoints.end());
     auto wire_role = [](MessageRole r) -> std::string_view {
       return r == MessageRole::kAssistant ? "assistant" : "user";
     };

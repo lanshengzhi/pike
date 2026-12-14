@@ -26,6 +26,7 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -412,6 +413,8 @@ class ContextCompiler {
     std::optional<pike::ai::PromptCacheScope> cache_scope_override{};
     std::function<pike::Result<std::string>(std::string_view sha256)>
         read_media_blob{};
+    std::function<pike::Result<std::string>(std::string_view sha256)>
+        read_media_blob_base64{};
     std::optional<pike::ai::ModelInfo> active_model{};
     std::optional<pike::ai::ProviderProtocol> active_protocol{};
     std::vector<std::string>* media_notices{nullptr};
@@ -679,6 +682,8 @@ struct SessionCoordinator::Impl {
       std::span<const std::uint8_t> bytes, std::string filename);
   [[nodiscard]] Result<std::string> ReadMediaBlob(
       std::string_view sha256) const;
+  [[nodiscard]] Result<std::string> ReadMediaBlobBase64(
+      std::string_view sha256);
   void PublishMediaDiagnostics(
       const std::vector<pike::config::ResourceDiagnostic>& diagnostics);
   [[nodiscard]] std::optional<pike::ai::ProviderProtocol>
@@ -770,6 +775,11 @@ struct SessionCoordinator::Impl {
   std::vector<std::string> active_disabled_skills{};
   std::optional<pike::MediaBlobStore> media_blob_store{};
   std::unordered_map<std::string, std::string> memory_blobs{};
+  using MediaBase64LruList = std::list<std::pair<std::string, std::string>>;
+  MediaBase64LruList media_base64_lru{};
+  std::unordered_map<std::string, MediaBase64LruList::iterator>
+      media_base64_index{};
+  std::size_t media_base64_bytes{0};
   std::optional<bool> session_trust_override{};
   std::uint64_t reload_generation{0};
   std::unique_ptr<McpRuntime> mcp{};

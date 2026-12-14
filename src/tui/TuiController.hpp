@@ -457,6 +457,10 @@ class TuiController final {
   pike::ScopedLoopTimer spinner_timer_{};
   pike::ScopedLoopTimer interrupt_retry_timer_{};
   pike::ScopedLoopTimer initial_msg_timer_{};
+  pike::ScopedLoopTimer regular_resize_timer_{};
+  bool coalesce_regular_resize_{true};
+  std::optional<pike::EventLoop::Deadline> last_regular_resize_render_{};
+  std::optional<pike::EventLoop::Deadline> regular_resize_burst_start_{};
 
   std::uint64_t render_generation_{0};
   RenderScheduler render_scheduler_;

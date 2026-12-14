@@ -1761,10 +1761,41 @@ std::string HighlightSyntaxLine(std::string_view line, SyntaxLanguage lang,
   }
   const auto spans = TokenizeSyntaxLine(line, lang, state);
   std::string out;
-  out.reserve(line.size() * 2U);
+  out.reserve(line.size() + spans.size() * 8U + 8U);
+  std::array<char, 32> active_buf{};
+  std::string_view active_sgr{};
   for (const auto& sp : spans) {
-    out += theme.Fg(TokenToTheme(sp.kind, plain_token),
-                    line.substr(sp.begin, sp.length));
+    const std::string_view slice = line.substr(sp.begin, sp.length);
+    bool ascii_blank = !slice.empty();
+    for (const char ch : slice) {
+      if (ch != ' ' && ch != '\t') {
+        ascii_blank = false;
+        break;
+      }
+    }
+    if (ascii_blank) {
+      // Foreground color is invisible on spaces/tabs; keep current active SGR
+      // to avoid switching to plain and back across every space between tokens.
+      out.append(slice);
+      continue;
+    }
+    std::array<char, 32> next_buf{};
+    const std::string_view next_sgr =
+        theme.FormatFgSgr(TokenToTheme(sp.kind, plain_token), next_buf);
+    if (next_sgr != active_sgr) {
+      if (next_sgr.empty()) {
+        out.append("\x1b[0m");
+        active_sgr = {};
+      } else {
+        out.append(next_sgr);
+        active_buf = next_buf;
+        active_sgr = std::string_view{active_buf.data(), next_sgr.size()};
+      }
+    }
+    out.append(slice);
+  }
+  if (!active_sgr.empty()) {
+    out.append("\x1b[0m");
   }
   return out;
 }
