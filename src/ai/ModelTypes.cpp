@@ -1,5 +1,6 @@
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/ai/ProviderTypes.hpp"
+#include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 
@@ -564,8 +565,37 @@ ProviderAuthResolution ResolveProviderAuth(std::string_view provider_name,
                         "': expected anthropic_messages, openai_responses, "
                         "gemini_generate_content, or openai_chat_completions"};
   }
+  auto detect_mode = [&](std::string_view token) noexcept -> RouteAuthMode {
+    if (route.auth_mode == RouteAuthMode::kOAuthBearer ||
+        IsAnthropicOAuthToken(token)) {
+      return RouteAuthMode::kOAuthBearer;
+    }
+    return RouteAuthMode::kStaticApiKey;
+  };
+  auto resolve_secret = [](std::string_view raw) -> std::optional<std::string> {
+    if (raw.empty()) return std::nullopt;
+    if (raw.front() == '!') {
+      std::optional<std::string> cached;
+      if (pike::config::LookupCachedConfigCommand(raw, cached)) {
+        return (cached.has_value() && !cached->empty()) ? cached : std::nullopt;
+      }
+      // Uncached `!command` values count as configured during synchronous
+      // listing without executing shell commands; async request paths warm the
+      // cache via `ResolveConfigValueAsync` before transmitting headers.
+      return std::string{raw};
+    }
+    auto resolved = pike::config::ResolveConfigValue(raw);
+    return (resolved.has_value() && !resolved->empty()) ? resolved
+                                                        : std::nullopt;
+  };
   if (!route.api_key.empty()) {
-    return {.api_key = route.api_key, .source = ProviderAuthSource::kDirect};
+    if (auto resolved = resolve_secret(route.api_key)) {
+      const RouteAuthMode mode = detect_mode(*resolved);
+      return {.api_key = std::move(*resolved),
+              .source = ProviderAuthSource::kDirect,
+              .auth_mode = mode,
+              .is_subscription = route.is_subscription};
+    }
   }
   const ProviderPreset* preset = FindProviderPreset(provider_name);
   const std::string primary_env =
@@ -579,21 +609,43 @@ ProviderAuthResolution ResolveProviderAuth(std::string_view provider_name,
   if (!primary_env.empty()) {
     if (auto v = model_types_detail::ReadEnvNonEmpty(primary_env.c_str());
         !v.empty()) {
-      return {.api_key = std::move(v), .source = ProviderAuthSource::kEnv};
+      const RouteAuthMode mode = detect_mode(v);
+      return {.api_key = std::move(v),
+              .source = ProviderAuthSource::kEnv,
+              .auth_mode = mode,
+              .is_subscription = route.is_subscription};
     }
     if (has_fb) {
       const std::string fb_name{preset->fallback_api_key_env};
       if (auto v = model_types_detail::ReadEnvNonEmpty(fb_name.c_str());
           !v.empty()) {
-        return {.api_key = std::move(v), .source = ProviderAuthSource::kEnv};
+        const RouteAuthMode mode = detect_mode(v);
+        return {.api_key = std::move(v),
+                .source = ProviderAuthSource::kEnv,
+                .auth_mode = mode,
+                .is_subscription = route.is_subscription};
       }
     }
   }
-  if (!route.stored_api_key.empty()) {
-    return {.api_key = route.stored_api_key,
-            .source = ProviderAuthSource::kStored};
+  if (route.stored_oauth.has_value() &&
+      !route.stored_oauth->access_token.empty()) {
+    return {.api_key = route.stored_oauth->access_token,
+            .source = ProviderAuthSource::kStored,
+            .auth_mode = RouteAuthMode::kOAuthBearer,
+            .is_subscription =
+                route.stored_oauth->is_subscription || route.is_subscription};
   }
-  if (HasExplicitAuthHeader(route.extra_headers)) {
+  if (!route.stored_api_key.empty()) {
+    if (auto resolved = resolve_secret(route.stored_api_key)) {
+      const RouteAuthMode mode = detect_mode(*resolved);
+      return {.api_key = std::move(*resolved),
+              .source = ProviderAuthSource::kStored,
+              .auth_mode = mode,
+              .is_subscription = route.is_subscription};
+    }
+  }
+  if (HasExplicitAuthHeader(
+          pike::config::ResolveConfigHeaders(route.extra_headers))) {
     return {.required = false, .source = ProviderAuthSource::kHeader};
   }
   const std::string_view base = route.base_url.empty()

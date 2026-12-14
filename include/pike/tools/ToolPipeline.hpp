@@ -35,6 +35,7 @@ namespace pike::tools {
 enum class ToolExposure : std::uint8_t {
   kDirect = 0,
   kDeferred,
+  kCodemode,
   kHidden,
   kModelOnly,
 };
@@ -344,7 +345,8 @@ class ToolPipeline {
       std::span<const std::string> names);
   void ConfigureToolSelection(const ToolSelectionOptions& options);
   void ApplyMcpAutoActivation(bool has_deferred_mcp,
-                              bool respect_allowlist = false);
+                              bool respect_allowlist = false,
+                              bool auto_enable_codemode = false);
 
   [[nodiscard]] pike::OpId StartBatch(std::span<const ToolCallRequest> calls,
                                       ToolBatchContext context,

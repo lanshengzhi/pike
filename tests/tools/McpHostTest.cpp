@@ -2497,4 +2497,100 @@ TEST_CASE(
     CheckHas(headless->ServerSnapshots()[0].error_message, "tools.write");
     headless->Stop();
   }
+
+  SUBCASE(
+      "codemode exposure: auto_enable_codemode, script invocation, and "
+      "exclusion from top-level ToolSchemas") {
+    auto has_schema = [](const ToolPipeline& p, std::string_view name) {
+      return std::ranges::any_of(p.ToolSchemas(),
+                                 [&](const auto& s) { return s.name == name; });
+    };
+    auto find_schema =
+        [](const ToolPipeline& p,
+           std::string_view name) -> std::optional<pike::ai::ToolSchema> {
+      for (const auto& s : p.ToolSchemas()) {
+        if (s.name == name) return s;
+      }
+      return std::nullopt;
+    };
+
+    // 1. Default auto_enable_codemode=true activates codemode, hides kCodemode
+    //    MCP tools from top-level ToolSchemas(), lists namespace & signature in
+    //    codemode's description (even in mode==kOn), and lets scripts invoke
+    //    the MCP tool directly.
+    {
+      ToolHarness ch;
+      CHECK_FALSE(has_schema(ch.pipeline, "codemode"));
+      auto def = Stdio("cm_srv", "normal", ToolExposure::kCodemode);
+      def.description = "Codemode MCP demo server";
+      McpConfig cfg{.servers = {def}, .auto_enable_codemode = true};
+      auto host = StartMcpHostSync(ch.loop, ch.pipeline, cfg);
+      REQUIRE(host.has_value());
+
+      CHECK(has_schema(ch.pipeline, "codemode"));
+      CHECK_FALSE(has_schema(ch.pipeline, "mcp__cm_srv__echo"));
+
+      const auto cm_schema = find_schema(ch.pipeline, "codemode");
+      REQUIRE(cm_schema.has_value());
+      CheckContainsAll(cm_schema->description,
+                       {"Codemode namespaces", "mcp__cm_srv",
+                        "Codemode MCP demo server", "mcp__cm_srv__echo"});
+
+      const auto res = ch.Code(
+          R"JS(
+            const out = await tools.mcp__cm_srv__echo({ text: "via-codemode" });
+            const ns = await describeNamespace("mcp__cm_srv");
+            return { out, hasNs: ns.includes("mcp__cm_srv__echo") };
+          )JS");
+      INFO(res.content);
+      REQUIRE(res.success);
+      CheckContainsAll(res.content, {"via-codemode", "\"hasNs\": true"});
+
+      // Also searchable via tool_search when tool_search is active.
+      (void)ch.pipeline.ActivateTools(
+          std::array<std::string, 1>{"tool_search"});
+      const auto searched =
+          ch.Call("tool_search", R"({"query":"echo"})", "ts_cm");
+      REQUIRE(searched.success);
+      CheckHas(searched.content, "mcp__cm_srv__echo");
+      host->Stop();
+    }
+
+    // 2. auto_enable_codemode=false does NOT activate codemode.
+    {
+      ToolHarness ch;
+      McpConfig cfg{
+          .servers = {Stdio("cm_off", "normal", ToolExposure::kCodemode)},
+          .auto_enable_codemode = false};
+      auto host = StartMcpHostSync(ch.loop, ch.pipeline, cfg);
+      REQUIRE(host.has_value());
+      CHECK_FALSE(has_schema(ch.pipeline, "codemode"));
+      CHECK_FALSE(has_schema(ch.pipeline, "mcp__cm_off__echo"));
+      host->Stop();
+    }
+
+    // 3. Explicit codemode exclusion (codemode policy kOff) and --no-tools
+    //    suppress auto_enable_codemode even when true.
+    {
+      ToolHarness ch{{.selection = {.exclude_tools = {"codemode"}}}};
+      McpConfig cfg{
+          .servers = {Stdio("cm_pol_off", "normal", ToolExposure::kCodemode)},
+          .auto_enable_codemode = true};
+      auto host = StartMcpHostSync(ch.loop, ch.pipeline, cfg);
+      REQUIRE(host.has_value());
+      CHECK_FALSE(has_schema(ch.pipeline, "codemode"));
+      CHECK_FALSE(has_schema(ch.pipeline, "mcp__cm_pol_off__echo"));
+      host->Stop();
+    }
+    {
+      ToolHarness ch{{.selection = {.no_tools = true}}};
+      McpConfig cfg{
+          .servers = {Stdio("cm_notools", "normal", ToolExposure::kCodemode)},
+          .auto_enable_codemode = true};
+      auto host = StartMcpHostSync(ch.loop, ch.pipeline, cfg);
+      REQUIRE(host.has_value());
+      CHECK(ch.pipeline.ToolSchemas().empty());
+      host->Stop();
+    }
+  }
 }

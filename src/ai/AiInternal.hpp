@@ -123,6 +123,8 @@ class InternalProviderAdapter {
 struct ProtocolAdapterConfig {
   std::string provider_name{}, base_url{}, api_key{};
   bool require_api_key{true};
+  RouteAuthMode auth_mode{RouteAuthMode::kStaticApiKey};
+  bool is_subscription{false};
   std::string anthropic_version{"2023-06-01"};
   std::map<std::string, std::string> extra_headers{};
   std::optional<ModelPricing> pricing{};

@@ -2172,4 +2172,105 @@ TEST_CASE(
     // 2-space pretty JSON while staying under per-line caps).
     CHECK(big.codemode_store_writes.at("_overflow")->size() < 9000U);
   }
+
+  SUBCASE(
+      "ToolExposure::kCodemode dynamic tools: hidden from top-level schemas, "
+      "discoverable/callable in scripts, searchable via tool_search, and "
+      "listed in codemode description in mode==kOn") {
+    auto register_cm_tool = [](ToolPipeline& p, std::string name,
+                               std::string ns_name, std::string ns_desc,
+                               std::string tool_desc) {
+      DynamicTool t;
+      t.schema = {
+          .name = std::move(name),
+          .description = std::move(tool_desc),
+          .parameters_json =
+              R"({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]})",
+      };
+      t.exposure = ToolExposure::kCodemode;
+      t.tool_namespace = ToolNamespace{.name = std::move(ns_name),
+                                       .description = std::move(ns_desc)};
+      t.read_only = true;
+      t.start = [](const ToolCallRequest& req,
+                   DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+        done(DynamicToolResult{.content = "cm-reply:" + req.arguments});
+        return {};
+      };
+      REQUIRE(p.RegisterTool(std::move(t)).has_value());
+    };
+
+    ToolHarness ch{
+        {.codemode = {.mode = CodemodeMode::kOn, .inline_budget = 2000U},
+         .selection = {.implicit_activate_codemode = true}}};
+    register_cm_tool(ch.pipeline, "mcp__docs__search", "mcp__docs",
+                     "Documentation search server", "Search project docs");
+    register_cm_tool(ch.pipeline, "mcp__docs__get-page", "mcp__docs",
+                     "Documentation search server", "Fetch one doc page");
+
+    // Excluded from top-level ToolSchemas(), even if ActivateTools is called.
+    (void)ch.pipeline.ActivateTools(
+        std::array<std::string, 1>{"mcp__docs__search"});
+    const auto schemas = ch.pipeline.ToolSchemas();
+    CHECK_FALSE(std::ranges::any_of(schemas, [](const auto& s) {
+      return s.name == "mcp__docs__search" || s.name == "mcp__docs__get-page";
+    }));
+
+    // Listed in codemode description even in mode == kOn.
+    const auto cm_it = std::ranges::find_if(
+        schemas, [](const auto& s) { return s.name == "codemode"; });
+    REQUIRE(cm_it != schemas.end());
+    CheckContainsAll(cm_it->description,
+                     {"Codemode namespaces", "mcp__docs (2 tools)",
+                      "Documentation search server", "mcp__docs__search",
+                      "mcp__docs__get_page"});
+
+    // Callable via jsName and raw bracket name, discoverable via ALL_TOOLS,
+    // searchTools, describeTool, describeNamespace.
+    const auto script = ch.CodeJson(R"JS(
+      const r1 = await tools.mcp__docs__search({ q: "oauth" });
+      const r2 = await tools["mcp__docs__get-page"]({ q: "intro" });
+      const hits = await searchTools("docs", { namespace: "mcp__docs" });
+      const desc = await describeTool("mcp__docs__search");
+      const ns = await describeNamespace("mcp__docs");
+      const hasAll = ALL_TOOLS.some(t => t.name === "mcp__docs__search" && t.exposure === "codemode");
+      return {
+        r1,
+        r2,
+        hitCount: hits.length,
+        hitExposure: hits[0]?.exposure ?? "",
+        descHasCodemode: desc.includes("codemode"),
+        nsHasBoth: ns.includes("mcp__docs__search") && ns.includes("mcp__docs__get_page"),
+        hasAll,
+      };
+    )JS");
+    CheckHas(script.GetString("r1").value_or(""), "oauth");
+    CheckHas(script.GetString("r2").value_or(""), "intro");
+    CHECK(script.GetUint64("hitCount").value_or(0) >= 1U);
+    CHECK(script.GetString("hitExposure") == "codemode");
+    CHECK(script.GetBool("descHasCodemode") == true);
+    CHECK(script.GetBool("nsHasBoth") == true);
+    CHECK(script.GetBool("hasAll") == true);
+
+    // Also searchable via tool_search when tool_search is active.
+    (void)ch.pipeline.ActivateTools(std::array<std::string, 1>{"tool_search"});
+    const auto ts =
+        ch.Call("tool_search", R"({"query":"project docs"})", "ts1");
+    REQUIRE(ts.success);
+    CheckHas(ts.content, "mcp__docs__search");
+
+    // inline_budget = 0 still lists namespaces while omitting inline
+    // signatures.
+    ToolHarness zch{
+        {.codemode = {.mode = CodemodeMode::kOn, .inline_budget = 0U},
+         .selection = {.implicit_activate_codemode = true}}};
+    register_cm_tool(zch.pipeline, "mcp__docs__search", "mcp__docs",
+                     "Documentation search server", "Search project docs");
+    const auto zschemas = zch.pipeline.ToolSchemas();
+    const auto zcm = std::ranges::find_if(
+        zschemas, [](const auto& s) { return s.name == "codemode"; });
+    REQUIRE(zcm != zschemas.end());
+    CheckContainsAll(zcm->description,
+                     {"mcp__docs (1 tool)", "inline_budget = 0"});
+    CheckLacks(zcm->description, "declare const tools:");
+  }
 }

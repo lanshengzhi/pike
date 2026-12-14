@@ -264,4 +264,118 @@ TEST_CASE("ProviderCommand E2E: routes, credentials, presets, and wizard") {
     CHECK(dec.exit_code() == 1);
     CHECK_FALSE(FindProvider(list(), "bad_remote").has_value());
   }
+
+  SUBCASE(
+      "OAuth login flows (anthropic PKCE, openrouter key exchange, "
+      "github-copilot device code) and print-api-key / print-bearer-token") {
+    int device_polls = 0;
+    int ant_refresh_calls = 0;
+    pike::testing::RecordedHttpRequest last_oauth_req;
+    pike::testing::LoopbackHttpServer oauth_srv{
+        loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+          last_oauth_req = pike::testing::ParseRecordedRequest(req);
+          if (last_oauth_req.target == "/ant/token") {
+            if (last_oauth_req.body.find("refresh_token") !=
+                std::string::npos) {
+              ++ant_refresh_calls;
+              return JsonResponse(
+                  R"({"access_token":"sk-ant-oat-refreshed","refresh_token":"rt-ant-2","expires_in":7200})");
+            }
+            return JsonResponse(
+                R"({"access_token":"sk-ant-oat-initial","refresh_token":"rt-ant-1","expires_in":600})");
+          }
+          if (last_oauth_req.target == "/or/keys") {
+            return JsonResponse(R"({"key":"sk-or-v1-oauth-key"})");
+          }
+          if (last_oauth_req.target == "/gh/device/code") {
+            return JsonResponse(
+                R"({"device_code":"dev-123","user_code":"ABCD-EFGH","verification_uri":"https://github.com/login/device","interval":0,"expires_in":60})");
+          }
+          if (last_oauth_req.target == "/gh/device/token") {
+            ++device_polls;
+            if (device_polls == 1) {
+              return JsonResponse(R"({"error":"authorization_pending"})");
+            }
+            return JsonResponse(
+                R"({"access_token":"gho_copilot_access_1","token_type":"bearer","scope":"read:user","expires_in":3600})");
+          }
+          return JsonResponse(R"({"error":"not_found"})", 404, {}, "Not Found");
+        }};
+    REQUIRE(oauth_srv.ok());
+
+    // 1. Anthropic PKCE login via --redirect-url -> OAuth store + ready +
+    //    print-bearer-token (and print-api-key rejects OAuth).
+    const auto ant_login = run(
+        {"provider", "login", "anthropic", "--oauth", "--no-browser",
+         "--oauth-token-url", oauth_srv.BaseUrl() + "/ant/token",
+         "--redirect-url", "http://localhost:53692/callback?code=ant-code-99"},
+        env);
+    INFO(ant_login.stderr_text);
+    REQUIRE(ant_login.exit_code == 0);
+    CheckHas(last_oauth_req.body, "ant-code-99");
+    CheckHas(last_oauth_req.body, "code_verifier");
+    const auto ant_row = FindProvider(list(), "anthropic");
+    REQUIRE(ant_row.has_value());
+    CHECK(ant_row->GetBool("ready") == true);
+    CHECK(ant_row->GetString("auth_source") == "stored");
+
+    const auto ant_tok =
+        run({"provider", "print-bearer-token", "anthropic"}, env);
+    REQUIRE(ant_tok.exit_code == 0);
+    CHECK(ant_tok.stdout_text == "sk-ant-oat-initial\n");
+    CHECK(ant_refresh_calls == 0);
+
+    // Requesting larger --min-expiry forces automatic refresh + rotation!
+    const auto ant_tok_ref = run(
+        {"provider", "print-bearer-token", "anthropic", "--min-expiry", "1800"},
+        env);
+    INFO(ant_tok_ref.stderr_text);
+    REQUIRE(ant_tok_ref.exit_code == 0);
+    CHECK(ant_tok_ref.stdout_text == "sk-ant-oat-refreshed\n");
+    CHECK(ant_refresh_calls == 1);
+
+    // Subsequent print-bearer-token uses persisted rotated token without
+    // another refresh.
+    const auto ant_tok_again = run(
+        {"provider", "print-bearer-token", "anthropic", "--min-expiry", "1800"},
+        env);
+    REQUIRE(ant_tok_again.exit_code == 0);
+    CHECK(ant_tok_again.stdout_text == "sk-ant-oat-refreshed\n");
+    CHECK(ant_refresh_calls == 1);
+
+    // print-api-key rejects OAuth-configured provider.
+    CHECK(run({"provider", "print-api-key", "anthropic"}, env).exit_code != 0);
+
+    // 2. OpenRouter PKCE flow exchanges code for static API key.
+    const auto or_login =
+        run({"provider", "login", "openrouter", "--oauth", "--no-browser",
+             "--oauth-token-url", oauth_srv.BaseUrl() + "/or/keys",
+             "--redirect-url", "http://127.0.0.1:9999/cb?code=or-code-77"},
+            env);
+    INFO(or_login.stderr_text);
+    REQUIRE(or_login.exit_code == 0);
+    const auto or_key = run({"provider", "print-api-key", "openrouter"}, env);
+    REQUIRE(or_key.exit_code == 0);
+    CHECK(or_key.stdout_text == "sk-or-v1-oauth-key\n");
+    CHECK(
+        run({"provider", "print-bearer-token", "openrouter"}, env).exit_code !=
+        0);
+
+    // 3. GitHub Copilot RFC 8628 device-code flow polls past
+    //    authorization_pending and persists OAuth token.
+    const auto gh_login =
+        run({"provider", "login", "github-copilot", "--oauth", "--no-browser",
+             "--oauth-device-code-url", oauth_srv.BaseUrl() + "/gh/device/code",
+             "--oauth-token-url", oauth_srv.BaseUrl() + "/gh/device/token"},
+            env);
+    INFO(gh_login.stderr_text);
+    REQUIRE(gh_login.exit_code == 0);
+    CheckContainsAll(gh_login.stdout_text,
+                     {"https://github.com/login/device", "ABCD-EFGH"});
+    CHECK(device_polls == 2);
+    const auto gh_tok =
+        run({"provider", "print-bearer-token", "github-copilot"}, env);
+    REQUIRE(gh_tok.exit_code == 0);
+    CHECK(gh_tok.stdout_text == "gho_copilot_access_1\n");
+  }
 }

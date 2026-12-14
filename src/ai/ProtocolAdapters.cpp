@@ -595,10 +595,19 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
     req.connect_timeout = config_.connect_timeout;
     req.total_timeout = config_.total_timeout;
     req.idle_timeout = config_.idle_timeout;
-    if (auto auth = detail::FormatProtocolAuthValue(spec, config_.api_key);
-        !auth.empty()) {
-      req.headers.push_back(
-          {std::string{spec.auth_header_name}, std::move(auth)});
+    const bool use_oauth_bearer =
+        config_.auth_mode == RouteAuthMode::kOAuthBearer ||
+        (Traits::kProtocol == ProviderProtocol::kAnthropicMessages &&
+         IsAnthropicOAuthToken(config_.api_key));
+    if (!config_.api_key.empty()) {
+      if (use_oauth_bearer) {
+        req.headers.push_back({"authorization", "Bearer " + config_.api_key});
+      } else if (auto auth =
+                     detail::FormatProtocolAuthValue(spec, config_.api_key);
+                 !auth.empty()) {
+        req.headers.push_back(
+            {std::string{spec.auth_header_name}, std::move(auth)});
+      }
     }
     if constexpr (requires { Traits::ExtraHeaders(request, config_); }) {
       for (auto& h : Traits::ExtraHeaders(request, config_)) {
@@ -1535,10 +1544,26 @@ struct AnthropicTraits {
 
   static std::vector<pike::HttpHeader> ExtraHeaders(
       const InferenceRequest& req, const detail::ProtocolAdapterConfig& cfg) {
+    const bool is_oauth = cfg.auth_mode == RouteAuthMode::kOAuthBearer ||
+                          IsAnthropicOAuthToken(cfg.api_key);
     std::vector<pike::HttpHeader> extra = {
         {"anthropic-version", cfg.anthropic_version}};
+    std::string betas;
+    auto add_beta = [&](std::string_view feat) {
+      if (!betas.empty()) betas.push_back(',');
+      betas.append(feat);
+    };
+    if (is_oauth) {
+      add_beta("claude-code-20250219");
+      add_beta("oauth-2025-04-20");
+      extra.push_back({"anthropic-dangerous-direct-browser-access", "true"});
+      extra.push_back({"x-app", "cli"});
+    }
     if (req.cache.retention == CacheRetention::kLong) {
-      extra.push_back({"anthropic-beta", "extended-cache-ttl-2025-04-11"});
+      add_beta("extended-cache-ttl-2025-04-11");
+    }
+    if (!betas.empty()) {
+      extra.push_back({"anthropic-beta", std::move(betas)});
     }
     return extra;
   }

@@ -325,4 +325,69 @@ TEST_CASE("MCP config: parsing, merge, CRUD round-trip, and validation") {
     REQUIRE(rt->servers[0].http.oauth.has_value());
     CHECK(rt->servers[0].http.oauth->client_id.empty());
   }
+
+  SUBCASE("codemode exposure mode and auto_enable_codemode parsing/merge") {
+    REQUIRE(ParseToolExposure("codemode").has_value());
+    CHECK(*ParseToolExposure("codemode") == ToolExposure::kCodemode);
+    CHECK(ToolExposureToString(ToolExposure::kCodemode) == "codemode");
+
+    TempDir dir;
+    const std::string cdir = dir.Path() + "/cfg";
+    const std::string ws = dir.Path() + "/ws";
+    WriteFileWithParents(cdir + "/mcp.json",
+                         R"({"auto_enable_codemode":true,"mcp_servers":{
+          "docs":{"command":"mcp-docs","exposure":"codemode","tool_exposure":{"search_*":"codemode","raw":"direct"}}
+        }})");
+    ScopedEnv e1{"PIKE_MCP_CONFIG"}, e2{"PIKE_CONFIG_DIR", cdir}, e3{"HOME"};
+
+    const auto loaded = LoadMcpConfig({.cwd = ws, .project_trusted = false});
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->auto_enable_codemode);
+    REQUIRE(loaded->servers.size() == 1U);
+    CHECK(loaded->servers[0].exposure == ToolExposure::kCodemode);
+    CHECK(loaded->servers[0].tool_exposure ==
+          ExpMap{{"search_*", ToolExposure::kCodemode},
+                 {"raw", ToolExposure::kDirect}});
+
+    // Trusted project mcp.json overrides top-level auto_enable_codemode.
+    WriteFileWithParents(ws + "/.pike/mcp.json",
+                         R"({"auto_enable_codemode":false,"mcp_servers":{}})");
+    const auto untrusted = LoadMcpConfig({.cwd = ws, .project_trusted = false});
+    REQUIRE(untrusted.has_value());
+    CHECK(untrusted->auto_enable_codemode);
+    const auto trusted = LoadMcpConfig({.cwd = ws, .project_trusted = true});
+    REQUIRE(trusted.has_value());
+    CHECK_FALSE(trusted->auto_enable_codemode);
+
+    // Non-boolean auto_enable_codemode fails closed.
+    const std::string bad_path = dir.Path() + "/bad_auto.json";
+    WriteFile(bad_path, R"({"auto_enable_codemode":"yes","mcp_servers":{}})");
+    CheckErr(LoadMcpConfigFile(bad_path), ErrorCode::kInvalidArgument);
+
+    // Round-trip codemode exposure through AddMcpServerConfig &
+    // UpdateMcpServerConfig.
+    const std::string rt_path = dir.Path() + "/cm_rt.json";
+    McpServerDefinition cm_def;
+    cm_def.transport = McpTransport::kStdio;
+    cm_def.stdio = {.name = "cm_srv", .argv = {"mcp-cm"}};
+    cm_def.exposure = ToolExposure::kCodemode;
+    cm_def.tool_exposure = {{"run", ToolExposure::kCodemode}};
+    REQUIRE(AddMcpServerConfig(rt_path, cm_def).has_value());
+    auto rt = LoadMcpConfigFile(rt_path);
+    REQUIRE(rt.has_value());
+    REQUIRE(rt->servers.size() == 1U);
+    CHECK(rt->servers[0].exposure == ToolExposure::kCodemode);
+    CHECK(rt->servers[0].tool_exposure ==
+          ExpMap{{"run", ToolExposure::kCodemode}});
+
+    REQUIRE(UpdateMcpServerConfig(rt_path, "cm_srv", std::nullopt,
+                                  ToolExposure::kDirect)
+                .has_value());
+    REQUIRE(UpdateMcpServerConfig(rt_path, "cm_srv", std::nullopt,
+                                  ToolExposure::kCodemode)
+                .has_value());
+    rt = LoadMcpConfigFile(rt_path);
+    REQUIRE(rt.has_value());
+    CHECK(rt->servers[0].exposure == ToolExposure::kCodemode);
+  }
 }

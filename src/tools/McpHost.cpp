@@ -772,7 +772,8 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
 }
 
 int ExposureRank(ToolExposure exposure) noexcept {
-  if (exposure == ToolExposure::kDirect) return 2;
+  if (exposure == ToolExposure::kDirect) return 3;
+  if (exposure == ToolExposure::kCodemode) return 2;
   if (exposure == ToolExposure::kDeferred) return 1;
   return 0;
 }
@@ -899,6 +900,7 @@ struct McpHost::Impl {
   std::optional<std::string> workspace_root{};
   std::string artifacts_dir{};
   bool fail_fast{true};
+  bool auto_enable_codemode{true};
   std::vector<std::unique_ptr<ServerEntry>> entries{};
   ToolPipeline* pipeline{nullptr};
   pike::EventLoop* event_loop{nullptr};
@@ -1353,6 +1355,7 @@ struct McpHost::Impl {
     UnregisterResourceTools();
     if (pipeline == nullptr) return;
     bool has_deferred = false;
+    bool has_codemode = false;
     std::vector<McpToolSource*> resource_sources;
     ToolExposure widest = ToolExposure::kHidden;
     for (const auto& ep : entries) {
@@ -1381,9 +1384,12 @@ struct McpHost::Impl {
         }
       }
       for (const McpToolDescriptor& tool : e.client->Tools()) {
-        if (ResolveMcpToolExposure(e.def.exposure, e.def.tool_exposure,
-                                   tool.name) == ToolExposure::kDeferred) {
+        const ToolExposure resolved_exp = ResolveMcpToolExposure(
+            e.def.exposure, e.def.tool_exposure, tool.name);
+        if (resolved_exp == ToolExposure::kDeferred) {
           has_deferred = true;
+        } else if (e.def.enabled && resolved_exp == ToolExposure::kCodemode) {
+          has_codemode = true;
         }
       }
     }
@@ -1394,9 +1400,12 @@ struct McpHost::Impl {
           reg.has_value()) {
         resource_tools = std::move(*reg);
         if (widest == ToolExposure::kDeferred) has_deferred = true;
+        if (widest == ToolExposure::kCodemode) has_codemode = true;
       }
     }
-    pipeline->ApplyMcpAutoActivation(has_deferred);
+    pipeline->ApplyMcpAutoActivation(
+        has_deferred, /*respect_allowlist=*/false,
+        /*auto_enable_codemode=*/auto_enable_codemode && has_codemode);
   }
 
   // Starts (or restarts) a single ServerEntry asynchronously without affecting
@@ -1930,6 +1939,7 @@ pike::AsyncOp McpHost::StartInitialServers(
   const auto weak = impl.lifetime.Weak();
 
   impl.StopEntries();
+  impl.auto_enable_codemode = config.auto_enable_codemode;
   std::vector<Impl::ServerEntry*> enabled_targets;
   for (const McpServerDefinition& server : config.servers) {
     auto entry = std::make_unique<Impl::ServerEntry>();
@@ -2185,6 +2195,7 @@ pike::AsyncOp McpHost::StartReconcileConfig(
     }
     return {};
   }
+  impl_->auto_enable_codemode = config.auto_enable_codemode;
   std::vector<McpReconcileOp> ops;
   ops.reserve(impl_->entries.size() + config.servers.size());
   for (const auto& ep : impl_->entries) {

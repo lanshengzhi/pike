@@ -145,7 +145,10 @@ auto AwaitOwnedAsyncTool(
 
 template <typename ImplT>
 bool ShouldDeclareTopLevel(const ImplT& impl, ToolExposure exposure) noexcept {
-  if (exposure == ToolExposure::kHidden) return false;
+  if (exposure == ToolExposure::kHidden ||
+      exposure == ToolExposure::kCodemode) {
+    return false;
+  }
   if (!impl.IsCodemodeOnlyActive()) return true;
   return exposure == ToolExposure::kModelOnly;
 }
@@ -276,7 +279,8 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateToolCallWrapper(
   }
   if (impl.IsExcludedByCliTools(
           target_dyn->schema.name,
-          target_dyn->exposure == ToolExposure::kDeferred)) {
+          target_dyn->exposure == ToolExposure::kDeferred ||
+              target_dyn->exposure == ToolExposure::kCodemode)) {
     return fail_target(pike::MakeError(
         pike::ErrorCode::kToolValidationFailed,
         "tool '" + target_name + "' is excluded by tool selection"));
@@ -348,8 +352,9 @@ ToolOutcome ExecuteToolSearch(const ImplT& impl, const ToolCallRequest& request,
   std::optional<std::string_view> single_ns;
   bool multi_ns = false;
   for (const auto& entry : impl.dynamic_tools) {
-    if (entry->exposure != ToolExposure::kDeferred ||
-        active_set.contains(entry->schema.name) ||
+    const bool is_searchable = entry->exposure == ToolExposure::kDeferred ||
+                               entry->exposure == ToolExposure::kCodemode;
+    if (!is_searchable || active_set.contains(entry->schema.name) ||
         impl.IsExcludedBySelection(entry->schema.name) ||
         impl.IsExcludedByCliTools(entry->schema.name, true)) {
       continue;
@@ -760,7 +765,8 @@ void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
   for (std::string& name : names) {
     const DynamicTool* dyn = FindDynamic(name);
     if (FindBuiltin(name) == nullptr &&
-        (dyn == nullptr || dyn->exposure == ToolExposure::kHidden)) {
+        (dyn == nullptr || dyn->exposure == ToolExposure::kHidden ||
+         dyn->exposure == ToolExposure::kCodemode)) {
       continue;
     }
     if (seen.insert(name).second) active_tools.push_back(std::move(name));
@@ -781,7 +787,8 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
         added.push_back(BuildBuiltinSchema(*this, *spec));
       }
     } else if (const DynamicTool* dyn = FindDynamic(name);
-               dyn != nullptr && dyn->exposure != ToolExposure::kHidden) {
+               dyn != nullptr && dyn->exposure != ToolExposure::kHidden &&
+               dyn->exposure != ToolExposure::kCodemode) {
       active_tools.push_back(name);
       existing.insert(name);
       if (ShouldDeclareTopLevel(*this, dyn->exposure)) {
@@ -829,7 +836,10 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
         if (CliMatchesPositive(cli, spec.name)) result.emplace_back(spec.name);
       }
       for (const auto& entry : dynamic_tools) {
-        if (entry->exposure == ToolExposure::kHidden) continue;
+        if (entry->exposure == ToolExposure::kHidden ||
+            entry->exposure == ToolExposure::kCodemode) {
+          continue;
+        }
         const bool keep_mcp = !mentions_mcp &&
                               entry->exposure == ToolExposure::kDirect &&
                               detail::IsMcpToolName(entry->schema.name);
@@ -1447,10 +1457,14 @@ void ToolPipeline::ConfigureToolSelection(const ToolSelectionOptions& options) {
   impl_->RecomputeActiveTools();
 }
 void ToolPipeline::ApplyMcpAutoActivation(bool has_deferred_mcp,
-                                          bool respect_allowlist) {
-  if (!impl_->selection.no_tools && has_deferred_mcp &&
-      (!respect_allowlist || !impl_->selection.no_builtin_tools)) {
-    std::vector<std::string> to_activate;
+                                          bool respect_allowlist,
+                                          bool auto_enable_codemode) {
+  if (impl_->selection.no_tools ||
+      (respect_allowlist && impl_->selection.no_builtin_tools)) {
+    return;
+  }
+  std::vector<std::string> to_activate;
+  if (has_deferred_mcp) {
     if (!impl_->IsExcludedBySelection("tool_search") &&
         !impl_->IsExcludedByCliTools("tool_search", respect_allowlist)) {
       to_activate.emplace_back("tool_search");
@@ -1459,9 +1473,13 @@ void ToolPipeline::ApplyMcpAutoActivation(bool has_deferred_mcp,
         !impl_->IsExcludedByCliTools("tool_call", respect_allowlist)) {
       to_activate.emplace_back("tool_call");
     }
-    if (!to_activate.empty()) {
-      (void)impl_->ActivateTools(to_activate);
-    }
+  }
+  if (auto_enable_codemode && !impl_->IsExcludedBySelection("codemode") &&
+      !impl_->IsExcludedByCliTools("codemode", respect_allowlist)) {
+    to_activate.emplace_back("codemode");
+  }
+  if (!to_activate.empty()) {
+    (void)impl_->ActivateTools(to_activate);
   }
 }
 
@@ -1495,7 +1513,8 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
   impl_->dynamic_tools.push_back(
       std::make_unique<DynamicTool>(std::move(tool)));
 
-  if (exposure != ToolExposure::kHidden && !impl_->selection.no_tools &&
+  if (exposure != ToolExposure::kHidden &&
+      exposure != ToolExposure::kCodemode && !impl_->selection.no_tools &&
       !impl_->IsExcludedBySelection(name)) {
     bool should_activate = (exposure == ToolExposure::kDirect);
     if (const auto& cli_opt = impl_->selection.cli_tools;

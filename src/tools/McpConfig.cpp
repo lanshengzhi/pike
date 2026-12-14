@@ -313,6 +313,7 @@ struct ParsedPolicyOverride {
 
 struct ParsedFileResult {
   McpConfig config{};
+  std::optional<bool> auto_enable_codemode{};
   std::vector<ParsedPolicyOverride> overrides{};
 };
 
@@ -561,6 +562,13 @@ Result<ParsedFileResult> ParseSingleMcpFile(const std::string& path,
     return Fail(ErrorCode::kParseError,
                 "MCP config " + path + " must be a JSON object");
   }
+  const std::string ctx = "invalid MCP config " + path;
+  PIKE_ASSIGN_OR_RETURN(const auto auto_cm,
+                        ReadOptBool(doc->Root(), "auto_enable_codemode", ctx));
+  if (auto_cm.has_value()) {
+    result.auto_enable_codemode = auto_cm;
+    result.config.auto_enable_codemode = *auto_cm;
+  }
   const pike::json::View servers = doc->Root().Find("mcp_servers");
   if (!servers || servers.IsNull()) return result;
   if (!servers.IsObject()) {
@@ -737,10 +745,11 @@ Result<pike::json::Object> BuildServerDom(const McpServerDefinition& server) {
 Result<ToolExposure> ParseToolExposure(std::string_view text) {
   if (text == "deferred") return ToolExposure::kDeferred;
   if (text == "direct") return ToolExposure::kDirect;
+  if (text == "codemode") return ToolExposure::kCodemode;
   if (text == "hidden") return ToolExposure::kHidden;
   return Fail(ErrorCode::kInvalidArgument,
               "invalid MCP exposure '" + std::string{text} +
-                  "' (expected deferred, direct, or hidden)");
+                  "' (expected deferred, direct, codemode, or hidden)");
 }
 
 std::string_view ToolExposureToString(ToolExposure exposure) noexcept {
@@ -750,6 +759,8 @@ std::string_view ToolExposureToString(ToolExposure exposure) noexcept {
       return "direct";
     case ToolExposure::kDeferred:
       return "deferred";
+    case ToolExposure::kCodemode:
+      return "codemode";
     case ToolExposure::kHidden:
       return "hidden";
   }
@@ -786,6 +797,9 @@ Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
     if (!project_parsed.config.source_path.empty()) {
       if (merged.source_path.empty()) {
         merged.source_path = project_parsed.config.source_path;
+      }
+      if (project_parsed.auto_enable_codemode.has_value()) {
+        merged.auto_enable_codemode = *project_parsed.auto_enable_codemode;
       }
       for (McpServerDefinition& server : project_parsed.config.servers) {
         if (pike::EqualsIgnoreCaseAscii(server.Name(), "t3-code")) {

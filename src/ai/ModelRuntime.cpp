@@ -7,6 +7,7 @@
 #include "pike/config/Settings.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
@@ -44,6 +45,140 @@ struct LoadedDiskState {
   std::vector<std::string> settings_diagnostics{};
   std::string api_key_override_target{};
 };
+
+bool IsBuiltinOAuthProvider(std::string_view name) noexcept {
+  return name == "anthropic" || name == "openai" || name == "openrouter" ||
+         name == "github-copilot";
+}
+
+OAuthCredentialData ToOAuthCredentialData(
+    const pike::config::ProviderCredential& cred) {
+  return OAuthCredentialData{
+      .access_token = cred.access_token,
+      .refresh_token = cred.refresh_token,
+      .expires_at_unix_sec = cred.expires_at_unix_sec,
+      .token_endpoint = cred.token_endpoint,
+      .client_id = cred.client_id,
+      .scope = cred.scope,
+      .account_id = cred.account_id,
+      .is_subscription = cred.is_subscription,
+  };
+}
+
+pike::config::ProviderCredential FromOAuthCredentialData(
+    const OAuthCredentialData& oauth) {
+  return pike::config::ProviderCredential{
+      .auth_type = "oauth",
+      .access_token = oauth.access_token,
+      .refresh_token = oauth.refresh_token,
+      .expires_at_unix_sec = oauth.expires_at_unix_sec,
+      .token_endpoint = oauth.token_endpoint,
+      .client_id = oauth.client_id,
+      .scope = oauth.scope,
+      .account_id = oauth.account_id,
+      .is_subscription = oauth.is_subscription,
+  };
+}
+
+std::string UrlEncodeFormComponent(std::string_view text) {
+  constexpr std::string_view kHex = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(text.size() * 3U / 2U);
+  for (const char ch : text) {
+    const auto c = static_cast<unsigned char>(ch);
+    const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                            c == '.' || c == '~';
+    if (unreserved) {
+      out.push_back(ch);
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[(c >> 4U) & 0x0FU]);
+      out.push_back(kHex[c & 0x0FU]);
+    }
+  }
+  return out;
+}
+
+pike::HttpRequest BuildOAuthRefreshHttpRequest(
+    std::string_view provider_name, const OAuthCredentialData& oauth) {
+  const std::string lower_ep = pike::ToLowerAscii(oauth.token_endpoint);
+  const bool use_json = provider_name == "anthropic" ||
+                        lower_ep.find("claude.com") != std::string::npos ||
+                        lower_ep.find("anthropic.com") != std::string::npos;
+  pike::HttpRequest req;
+  req.method = "POST";
+  req.url = oauth.token_endpoint;
+  req.connect_timeout = std::chrono::seconds{10};
+  req.total_timeout = std::chrono::seconds{30};
+  req.record_trace = false;
+  req.headers.push_back({"accept", "application/json"});
+  if (use_json) {
+    req.headers.push_back({"content-type", "application/json"});
+    pike::json::Writer w;
+    w.BeginObject();
+    w.Field("grant_type", "refresh_token");
+    w.Field("refresh_token", oauth.refresh_token);
+    if (!oauth.client_id.empty()) w.Field("client_id", oauth.client_id);
+    w.EndObject();
+    req.body = w.Finish();
+  } else {
+    req.headers.push_back(
+        {"content-type", "application/x-www-form-urlencoded"});
+    std::string form = "grant_type=refresh_token&refresh_token=" +
+                       UrlEncodeFormComponent(oauth.refresh_token);
+    if (!oauth.client_id.empty()) {
+      form += "&client_id=" + UrlEncodeFormComponent(oauth.client_id);
+    }
+    req.body = std::move(form);
+  }
+  return req;
+}
+
+pike::Result<OAuthCredentialData> ParseOAuthRefreshResponse(
+    std::string_view provider_name, const OAuthCredentialData& prev,
+    const pike::HttpResponse& resp, std::int64_t now_unix_sec) {
+  if (resp.http_status < 200 || resp.http_status >= 300) {
+    const std::string_view excerpt = pike::TrimAscii(resp.body).substr(0, 256);
+    return pike::Fail(pike::ErrorCode::kAuthError,
+                      "OAuth token refresh failed for provider '" +
+                          std::string{provider_name} + "' (HTTP " +
+                          std::to_string(resp.http_status) + ")" +
+                          (excerpt.empty() ? std::string{}
+                                           : (": " + std::string{excerpt})))
+        .WithSysOrHttpCode(resp.http_status);
+  }
+  const auto doc = pike::json::ParseDoc(resp.body);
+  if (!doc || !doc->Root().IsObject()) {
+    return pike::Fail(pike::ErrorCode::kParseError,
+                      "OAuth token refresh for provider '" +
+                          std::string{provider_name} +
+                          "' returned invalid JSON");
+  }
+  const auto root = doc->Root();
+  const auto access = root.GetString("access_token");
+  if (!access || access->empty()) {
+    return pike::Fail(pike::ErrorCode::kAuthError,
+                      "OAuth token refresh response for provider '" +
+                          std::string{provider_name} +
+                          "' is missing access_token");
+  }
+  OAuthCredentialData next = prev;
+  next.access_token = std::string{*access};
+  if (const auto rt = root.GetString("refresh_token"); rt && !rt->empty()) {
+    next.refresh_token = std::string{*rt};
+  }
+  if (const auto exp_in = root.GetInt64("expires_in"); exp_in && *exp_in > 0) {
+    next.expires_at_unix_sec = now_unix_sec + *exp_in;
+  } else if (const auto exp_at = root.GetInt64("expires_at");
+             exp_at && *exp_at > 0) {
+    next.expires_at_unix_sec = *exp_at;
+  }
+  if (const auto sc = root.GetString("scope"); sc && !sc->empty()) {
+    next.scope = std::string{*sc};
+  }
+  return next;
+}
 
 bool IsOfflineEnv() noexcept {
   const char* raw = std::getenv("PIKE_OFFLINE");
@@ -213,13 +348,18 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
   }
 
   RuntimeConfig& cfg = out.runtime_config;
+  cfg.credentials_data_dir = dirs.data_dir;
   if (!dirs.data_dir.empty()) {
     PIKE_ASSIGN_OR_RETURN(
         const auto creds,
         pike::config::ProviderCredentialStore{dirs.data_dir}.LoadAll());
     for (const auto& [name, cred] : creds) {
-      if (!cred.api_key.empty())
+      if (cred.IsOAuth() && !cred.access_token.empty()) {
+        cfg.stored_oauth_credentials.emplace(name, ToOAuthCredentialData(cred));
+        cfg.stored_api_keys.emplace(name, cred.access_token);
+      } else if (!cred.api_key.empty()) {
         cfg.stored_api_keys.emplace(name, cred.api_key);
+      }
     }
   }
 
@@ -234,23 +374,44 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
                            ? ParsePromptCacheScope(*ep.prompt_cache_scope)
                                  .value_or(default_cache_scope)
                            : default_cache_scope;
-    cfg.providers.emplace(
-        name,
-        ProviderRouteConfig{
-            .protocol = proto,
-            .protocol_name =
-                proto ? std::string{ProviderProtocolName(*proto)} : ep.protocol,
-            .base_url = ep.base_url,
-            .api_key_env = ep.api_key_env,
-            .extra_headers = ep.extra_headers,
-            .prompt_cache_scope = scope,
-            .compat = ep.compat ? ConvertProviderCompat(*ep.compat)
-                                : ProviderCompat{}});
+    ProviderRouteConfig route{
+        .protocol = proto,
+        .protocol_name =
+            proto ? std::string{ProviderProtocolName(*proto)} : ep.protocol,
+        .base_url = ep.base_url,
+        .api_key_env = ep.api_key_env,
+        .extra_headers = ep.extra_headers,
+        .prompt_cache_scope = scope,
+        .compat =
+            ep.compat ? ConvertProviderCompat(*ep.compat) : ProviderCompat{}};
+    if (const auto oit = cfg.stored_oauth_credentials.find(name);
+        oit != cfg.stored_oauth_credentials.end()) {
+      route.stored_oauth = oit->second;
+      route.auth_mode = RouteAuthMode::kOAuthBearer;
+      route.is_subscription = oit->second.is_subscription;
+    }
+    cfg.providers.emplace(name, std::move(route));
     std::vector<DeclaredModelEntry> decls;
     for (const auto& dm : ep.models) {
       if (!dm.id.empty()) decls.push_back(ConvertDeclaredModel(dm));
     }
     if (!decls.empty()) cfg.declared_models.emplace(name, std::move(decls));
+  }
+  if (const auto gh = cfg.stored_oauth_credentials.find("github-copilot");
+      gh != cfg.stored_oauth_credentials.end() &&
+      !cfg.providers.contains("github-copilot")) {
+    cfg.providers.emplace(
+        "github-copilot",
+        ProviderRouteConfig{
+            .protocol = ProviderProtocol::kOpenAiChatCompletions,
+            .protocol_name = std::string{ProviderProtocolName(
+                ProviderProtocol::kOpenAiChatCompletions)},
+            .base_url = "https://api.individual.githubcopilot.com",
+            .prompt_cache_scope = default_cache_scope,
+            .auth_mode = RouteAuthMode::kOAuthBearer,
+            .is_subscription = gh->second.is_subscription,
+            .stored_oauth = gh->second,
+        });
   }
 
   cfg.cache_path = dirs.state_dir.empty()
@@ -377,15 +538,12 @@ pike::Result<AddProviderResult> PersistAddProvider(
 
   const pike::config::ProviderCredentialStore cred_store{dirs.data_dir};
   PIKE_ASSIGN_OR_RETURN(const auto prev_cred, cred_store.Get(req.name));
-  const std::optional<std::string> prev_key =
-      (prev_cred && !prev_cred->api_key.empty())
-          ? std::optional<std::string>{prev_cred->api_key}
-          : std::nullopt;
+  const bool had_prev_cred = prev_cred.has_value() && prev_cred->HasToken();
   bool cred_saved = false;
   if (req.auth_mode == ProviderAuthMode::kStoredKey) {
     PIKE_TRY(cred_store.Set(req.name, trimmed_key));
     cred_saved = true;
-  } else if (prev_key) {
+  } else if (had_prev_cred) {
     PIKE_TRY(cred_store.Remove(req.name));
   }
 
@@ -406,10 +564,11 @@ pike::Result<AddProviderResult> PersistAddProvider(
       !cfg_st) {
     pike::Error err = cfg_st.error();
     std::string rb_err;
-    if (prev_key) {
-      if (const auto rb = cred_store.Set(req.name, *prev_key); !rb) {
-        rb_err = rb.error().message;
-      }
+    if (had_prev_cred) {
+      const pike::Status rb =
+          prev_cred->IsOAuth() ? cred_store.SetOAuth(req.name, *prev_cred)
+                               : cred_store.Set(req.name, prev_cred->api_key);
+      if (!rb) rb_err = rb.error().message;
     } else if (cred_saved) {
       if (const auto rb = cred_store.Remove(req.name); !rb) {
         rb_err = rb.error().message;
@@ -453,6 +612,28 @@ pike::Result<std::string> PersistLoginProvider(
   return store.path();
 }
 
+pike::Result<std::string> PersistLoginOAuthProvider(
+    const ResolvedDiskDirs& dirs, std::optional<bool> project_trusted,
+    std::string_view name, const OAuthCredentialData& credential) {
+  PIKE_TRY(ValidateProviderName(name));
+  if (pike::TrimAscii(credential.access_token).empty()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "OAuth access_token must not be empty");
+  }
+  const auto loaded = LoadEffectiveSettings(dirs, project_trusted);
+  const std::string name_s{name};
+  if (!FindProviderPreset(name) && !IsBuiltinOAuthProvider(name) &&
+      !loaded.merged.providers.contains(name_s)) {
+    return pike::Fail(pike::ErrorCode::kNotFound,
+                      "Unknown provider '" + name_s +
+                          "'. Run 'pike provider add " + name_s +
+                          " --url <url>' first.");
+  }
+  const pike::config::ProviderCredentialStore store{dirs.data_dir};
+  PIKE_TRY(store.SetOAuth(name, FromOAuthCredentialData(credential)));
+  return store.path();
+}
+
 pike::Result<RemoveProviderResult> PersistRemoveProvider(
     const ResolvedDiskDirs& dirs, std::string_view name) {
   PIKE_TRY(ValidateProviderName(name));
@@ -479,8 +660,11 @@ pike::Result<RemoveProviderResult> PersistRemoveProvider(
             pike::config::UpdateUserSettings(dirs.config_dir, patch);
         !cfg_st) {
       pike::Error err = cfg_st.error();
-      if (removed_cred && prev_cred && !prev_cred->api_key.empty()) {
-        if (const auto rb = store.Set(name, prev_cred->api_key); !rb) {
+      if (removed_cred && prev_cred && prev_cred->HasToken()) {
+        const pike::Status rb = prev_cred->IsOAuth()
+                                    ? store.SetOAuth(name, *prev_cred)
+                                    : store.Set(name, prev_cred->api_key);
+        if (!rb) {
           err.message +=
               "; additionally failed to roll back credentials store: " +
               rb.error().message;
@@ -568,12 +752,77 @@ struct ModelRuntime::Impl {
 
   static detail::CatalogEngine::Config BuildCatalogConfig(
       const RuntimeConfig& cfg) {
-    return {.providers = cfg.providers,
-            .stored_api_keys = cfg.stored_api_keys,
+    auto providers = cfg.providers;
+    auto stored_keys = cfg.stored_api_keys;
+    for (const auto& [name, oauth] : cfg.stored_oauth_credentials) {
+      if (!oauth.access_token.empty()) {
+        stored_keys[name] = oauth.access_token;
+      }
+      if (const auto pit = providers.find(name); pit != providers.end()) {
+        if (!pit->second.stored_oauth.has_value()) {
+          pit->second.stored_oauth = oauth;
+          pit->second.auth_mode = RouteAuthMode::kOAuthBearer;
+          pit->second.is_subscription =
+              pit->second.is_subscription || oauth.is_subscription;
+        }
+      }
+    }
+    return {.providers = std::move(providers),
+            .stored_api_keys = std::move(stored_keys),
             .declared_models = cfg.declared_models,
             .cache_path = cfg.cache_path,
             .cache_ttl = cfg.cache_ttl,
             .clock = cfg.clock};
+  }
+
+  std::int64_t NowUnixSec() const {
+    if (config.clock) return config.clock();
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  }
+
+  std::string CredentialsDataDir() const {
+    if (!config.credentials_data_dir.empty()) {
+      return config.credentials_data_dir;
+    }
+    return disk_backed ? disk_dirs.data_dir : std::string{};
+  }
+
+  std::optional<OAuthCredentialData> FindOAuthCredential(
+      std::string_view provider_name) const {
+    const std::string key{provider_name};
+    if (const auto pit = config.providers.find(key);
+        pit != config.providers.end() && pit->second.stored_oauth.has_value() &&
+        !pit->second.stored_oauth->access_token.empty()) {
+      return pit->second.stored_oauth;
+    }
+    if (const auto oit = config.stored_oauth_credentials.find(key);
+        oit != config.stored_oauth_credentials.end() &&
+        !oit->second.access_token.empty()) {
+      return oit->second;
+    }
+    return std::nullopt;
+  }
+
+  void ApplyRefreshedOAuth(std::string_view provider_name,
+                           const OAuthCredentialData& fresh) {
+    const std::string key{provider_name};
+    config.stored_oauth_credentials[key] = fresh;
+    config.stored_api_keys[key] = fresh.access_token;
+    if (const auto pit = config.providers.find(key);
+        pit != config.providers.end()) {
+      pit->second.stored_oauth = fresh;
+      pit->second.auth_mode = RouteAuthMode::kOAuthBearer;
+      pit->second.is_subscription =
+          pit->second.is_subscription || fresh.is_subscription;
+      if (!pit->second.stored_api_key.empty()) {
+        pit->second.stored_api_key = fresh.access_token;
+      }
+    }
+    if (catalog.has_value()) {
+      catalog->UpdateConfig(BuildCatalogConfig(config));
+    }
   }
 
   std::uint64_t TrackInFlightOp(pike::AsyncOp op) {
@@ -668,6 +917,7 @@ struct ModelRuntime::Impl {
       return pike::Fail(pike::ErrorCode::kInternal,
                         "ModelRuntime catalog unavailable");
     }
+    pike::config::ClearConfigValueCache();
     CancelInFlightOp(background_refresh_key);
     PIKE_ASSIGN_OR_RETURN(
         auto loaded, runtime_detail::LoadDiskRuntimeState(
@@ -943,11 +1193,19 @@ struct ModelRuntime::Impl {
       return pike::Fail(pike::ErrorCode::kInternal,
                         "ModelRuntime has no HTTP client");
     }
-    const auto route = catalog->EffectiveRoute(resolved.provider);
+    auto route = catalog->EffectiveRoute(resolved.provider);
     if (!route) {
       return pike::Fail(
           pike::ErrorCode::kNotFound,
           "Provider '" + resolved.provider + "' is not configured");
+    }
+    if (!route->stored_oauth.has_value()) {
+      if (auto oauth = FindOAuthCredential(resolved.provider)) {
+        route->stored_oauth = std::move(*oauth);
+        route->auth_mode = RouteAuthMode::kOAuthBearer;
+        route->is_subscription =
+            route->is_subscription || route->stored_oauth->is_subscription;
+      }
     }
     const auto auth = ResolveProviderAuth(resolved.provider, *route);
     if (!route->protocol) {
@@ -966,7 +1224,10 @@ struct ModelRuntime::Impl {
                 : route->base_url,
         .api_key = auth.api_key,
         .require_api_key = auth.required,
-        .extra_headers = route->extra_headers,
+        .auth_mode = auth.auth_mode,
+        .is_subscription = auth.is_subscription,
+        .extra_headers =
+            pike::config::ResolveConfigHeaders(route->extra_headers),
         .pricing =
             resolved.model_info ? resolved.model_info->pricing : std::nullopt,
         .allow_prompt_cache_key = effective_scope != PromptCacheScope::kOff,
@@ -1352,9 +1613,338 @@ pike::Status PrepareStreamAdapter(
   return pike::Ok();
 }
 
+pike::Task<pike::Status> SleepOnLoopTask(
+    pike::WeakHandle<ModelRuntime::Impl> weak_impl,
+    std::chrono::milliseconds delay, pike::CancelToken token) {
+  co_return co_await pike::AwaitAsyncOp<pike::Status>(
+      weak_impl,
+      [delay](ModelRuntime::Impl& live,
+              auto on_complete) mutable -> pike::AsyncOp {
+        if (!live.http) {
+          on_complete(pike::Fail(pike::ErrorCode::kInternal,
+                                 "ModelRuntime has no HTTP client"));
+          return {};
+        }
+        auto timer = std::make_shared<pike::ScopedLoopTimer>();
+        auto settled = std::make_shared<bool>(false);
+        timer->ScheduleAfter(live.http->Loop(), delay,
+                             [timer, settled, on_complete]() mutable {
+                               if (*settled) return;
+                               *settled = true;
+                               on_complete(pike::Ok());
+                             });
+        return {.cancel = [timer, settled, on_complete]() mutable {
+          if (*settled) return;
+          *settled = true;
+          timer->Cancel();
+          on_complete(
+              pike::Fail(pike::ErrorCode::kCancelled, "oauth wait cancelled"));
+        }};
+      },
+      [](pike::AsyncAbortReason) -> pike::Status {
+        return pike::Fail(pike::ErrorCode::kCancelled, "oauth wait cancelled");
+      },
+      std::move(token));
+}
+
+pike::Task<pike::Result<pike::HttpResponse>> PostOAuthRefreshTask(
+    pike::WeakHandle<ModelRuntime::Impl> weak_impl, pike::HttpRequest req,
+    pike::CancelToken token) {
+  co_return co_await pike::AwaitAsyncOp<pike::Result<pike::HttpResponse>>(
+      weak_impl,
+      [weak_impl, req = std::move(req)](
+          ModelRuntime::Impl& live, auto on_complete) mutable -> pike::AsyncOp {
+        if (!live.http) {
+          on_complete(pike::Fail(pike::ErrorCode::kInternal,
+                                 "ModelRuntime has no HTTP client"));
+          return {};
+        }
+        constexpr std::size_t kMaxOAuthRespBytes = std::size_t{1} << 20;
+        auto op_id = std::make_shared<pike::OpId>(0);
+        auto st = std::make_shared<TrackedOp>();
+        auto started = live.http->StartBuffered(
+            std::move(req), kMaxOAuthRespBytes,
+            [weak_impl, st,
+             on_complete](pike::Result<pike::HttpResponse> resp) mutable {
+              if (st->completed) return;
+              st->completed = true;
+              if (auto* owner = weak_impl.Get(); owner && st->op_key != 0) {
+                owner->in_flight_ops.erase(std::exchange(st->op_key, 0));
+              }
+              on_complete(std::move(resp));
+            });
+        if (!started) {
+          st->completed = true;
+          on_complete(std::unexpected(std::move(started.error())));
+          return {};
+        }
+        *op_id = *started;
+        pike::AsyncOp cancel_op{
+            .op = *op_id, .cancel = [weak_impl, op_id]() {
+              if (auto* owner = weak_impl.Get();
+                  owner && owner->http && *op_id != 0) {
+                (void)owner->http->Cancel(std::exchange(*op_id, 0));
+              }
+            }};
+        return AttachTrackedOp(weak_impl, st, std::move(cancel_op), on_complete,
+                               "model runtime destroyed during OAuth refresh");
+      },
+      [](pike::AsyncAbortReason r) -> pike::Result<pike::HttpResponse> {
+        return pike::Fail(pike::ErrorCode::kCancelled,
+                          r == pike::AsyncAbortReason::kOwnerDestroyed
+                              ? "model runtime destroyed before OAuth refresh"
+                              : "OAuth token refresh cancelled");
+      },
+      std::move(token));
+}
+
+pike::Task<pike::Result<std::string>> EnsureFreshOAuthTokenTask(
+    pike::WeakHandle<ModelRuntime::Impl> weak_impl, std::string provider_name,
+    std::int64_t min_expiry_sec, pike::CancelToken token) {
+  if (token.IsCancelled()) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled,
+                         "OAuth token refresh cancelled");
+  }
+  auto* live = weak_impl.Get();
+  if (!live) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled,
+                         "model runtime destroyed before OAuth refresh");
+  }
+  auto oauth_opt = live->FindOAuthCredential(provider_name);
+  if (!oauth_opt.has_value()) {
+    co_return pike::Fail(pike::ErrorCode::kNotFound,
+                         "Provider '" + provider_name +
+                             "' is not configured with an OAuth bearer token");
+  }
+  std::int64_t now = live->NowUnixSec();
+  if (!oauth_opt->NeedsRefresh(now, min_expiry_sec)) {
+    co_return oauth_opt->access_token;
+  }
+  if (!live->http) {
+    co_return pike::Fail(pike::ErrorCode::kInternal,
+                         "ModelRuntime has no HTTP client for OAuth refresh");
+  }
+
+  OAuthCredentialData current = *oauth_opt;
+  const std::string data_dir = live->CredentialsDataDir();
+  std::optional<pike::config::LockedCredentialStore> locked;
+  if (!data_dir.empty()) {
+    const pike::config::ProviderCredentialStore store{data_dir};
+    constexpr int kMaxLockRetries = 200;
+    for (int attempt = 0; attempt < kMaxLockRetries; ++attempt) {
+      auto acq = store.AcquireExclusiveLock();
+      if (acq.has_value()) {
+        locked.emplace(std::move(*acq));
+        break;
+      }
+      if (acq.error().code != pike::ErrorCode::kBusy ||
+          attempt + 1 >= kMaxLockRetries) {
+        co_return std::unexpected(std::move(acq.error()));
+      }
+      if (auto slept = co_await SleepOnLoopTask(
+              weak_impl, std::chrono::milliseconds{25}, token);
+          !slept) {
+        co_return std::unexpected(std::move(slept.error()));
+      }
+      live = weak_impl.Get();
+      if (!live) {
+        co_return pike::Fail(pike::ErrorCode::kCancelled,
+                             "model runtime destroyed while waiting for "
+                             "credential lock");
+      }
+    }
+    if (locked.has_value()) {
+      auto disk_res = locked->Get(provider_name);
+      if (!disk_res.has_value()) {
+        co_return std::unexpected(std::move(disk_res.error()));
+      }
+      const auto& disk_opt = *disk_res;
+      if (disk_opt.has_value() && disk_opt->IsOAuth() &&
+          !disk_opt->access_token.empty()) {
+        OAuthCredentialData disk_oauth =
+            runtime_detail::ToOAuthCredentialData(*disk_opt);
+        now = live->NowUnixSec();
+        if (!disk_oauth.NeedsRefresh(now, min_expiry_sec)) {
+          live->ApplyRefreshedOAuth(provider_name, disk_oauth);
+          co_return disk_oauth.access_token;
+        }
+        current = std::move(disk_oauth);
+      }
+    }
+  }
+
+  pike::HttpRequest refresh_req =
+      runtime_detail::BuildOAuthRefreshHttpRequest(provider_name, current);
+  auto resp =
+      co_await PostOAuthRefreshTask(weak_impl, std::move(refresh_req), token);
+  if (!resp.has_value()) {
+    co_return std::unexpected(std::move(resp.error()));
+  }
+  live = weak_impl.Get();
+  if (!live) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled,
+                         "model runtime destroyed during OAuth refresh");
+  }
+  now = live->NowUnixSec();
+  auto parsed = runtime_detail::ParseOAuthRefreshResponse(provider_name,
+                                                          current, *resp, now);
+  if (!parsed.has_value()) {
+    co_return std::unexpected(std::move(parsed.error()));
+  }
+  if (locked.has_value()) {
+    auto cred = runtime_detail::FromOAuthCredentialData(*parsed);
+    cred.updated_at_unix_sec = now;
+    if (auto saved = locked->SetCredential(provider_name, std::move(cred));
+        !saved.has_value()) {
+      co_return std::unexpected(std::move(saved.error()));
+    }
+    locked->Release();
+  }
+  live->ApplyRefreshedOAuth(provider_name, *parsed);
+  co_return parsed->access_token;
+}
+
+pike::Task<pike::Status> WarmRouteConfigCommandsTask(
+    pike::WeakHandle<ModelRuntime::Impl> weak_impl, std::string provider_name,
+    pike::CancelToken token) {
+  auto* live = weak_impl.Get();
+  if (!live || live->is_mock || !live->catalog || !live->http) {
+    co_return pike::Ok();
+  }
+  const auto route = live->catalog->EffectiveRoute(provider_name);
+  if (!route.has_value()) co_return pike::Ok();
+
+  std::vector<std::string> cmds;
+  auto maybe_add = [&](const std::string& val) {
+    if (!val.empty() && val.front() == '!') cmds.push_back(val);
+  };
+  maybe_add(route->api_key);
+  maybe_add(route->stored_api_key);
+  for (const auto& [k, v] : route->extra_headers) {
+    (void)k;
+    maybe_add(v);
+  }
+  for (const std::string& cmd : cmds) {
+    if (token.IsCancelled()) {
+      co_return pike::Fail(pike::ErrorCode::kCancelled,
+                           "config value command cancelled");
+    }
+    live = weak_impl.Get();
+    if (!live || !live->http) {
+      co_return pike::Fail(pike::ErrorCode::kCancelled,
+                           "model runtime destroyed during secret resolution");
+    }
+    (void)co_await pike::config::ResolveConfigValueAsync(live->http->Loop(),
+                                                         cmd, token);
+  }
+  co_return pike::Ok();
+}
+
+pike::Task<pike::Result<std::string>> RunResolveApiKeyTask(
+    pike::WeakHandle<ModelRuntime::Impl> weak_impl, std::string name,
+    pike::CancelToken token) {
+  if (token.IsCancelled()) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled,
+                         "API key resolution cancelled");
+  }
+  auto* live = weak_impl.Get();
+  if (!live) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled,
+                         "model runtime destroyed before API key resolution");
+  }
+  if (live->is_mock || !live->catalog) {
+    co_return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                         "API key resolution requires a non-mock ModelRuntime");
+  }
+  if (auto st = ValidateProviderName(name); !st) {
+    co_return std::unexpected(std::move(st.error()));
+  }
+  if (auto warmed =
+          co_await WarmRouteConfigCommandsTask(weak_impl, name, token);
+      !warmed) {
+    co_return std::unexpected(std::move(warmed.error()));
+  }
+  live = weak_impl.Get();
+  if (!live || !live->catalog) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled,
+                         "model runtime destroyed during API key resolution");
+  }
+  auto route = live->catalog->EffectiveRoute(name);
+  if (!route) {
+    co_return pike::Fail(pike::ErrorCode::kNotFound,
+                         "Unknown provider '" + name + "'");
+  }
+  if (!route->stored_oauth.has_value()) {
+    if (auto oauth = live->FindOAuthCredential(name)) {
+      route->stored_oauth = std::move(*oauth);
+      route->auth_mode = RouteAuthMode::kOAuthBearer;
+    }
+  }
+  const auto auth = ResolveProviderAuth(name, *route);
+  if (!auth.IsReady() || auth.api_key.empty()) {
+    co_return pike::Fail(
+        pike::ErrorCode::kAuthError,
+        !auth.missing_hint.empty()
+            ? auth.missing_hint
+            : ("No API key configured for provider '" + name + "'"));
+  }
+  if (auth.auth_mode == RouteAuthMode::kOAuthBearer &&
+      auth.source == ProviderAuthSource::kStored) {
+    co_return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "Provider '" + name + "' is configured with OAuth, not an API key");
+  }
+  co_return auth.api_key;
+}
+
+pike::Task<pike::Status> PrepareStreamAuthTask(
+    pike::WeakHandle<ModelRuntime::Impl> weak_impl, std::string model_id,
+    pike::CancelToken token) {
+  if (token.IsCancelled()) co_return pike::Ok();
+  auto* live = weak_impl.Get();
+  if (!live || live->is_mock || !live->catalog) co_return pike::Ok();
+  const auto resolved = live->ResolveRoute(model_id);
+  if (!resolved.has_value()) co_return pike::Ok();
+  const std::string provider = resolved->provider;
+  if (auto warmed =
+          co_await WarmRouteConfigCommandsTask(weak_impl, provider, token);
+      !warmed) {
+    co_return std::unexpected(std::move(warmed.error()));
+  }
+  live = weak_impl.Get();
+  if (!live || !live->catalog) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled,
+                         "model runtime destroyed before stream");
+  }
+  auto oauth = live->FindOAuthCredential(provider);
+  if (!oauth.has_value()) co_return pike::Ok();
+  auto route = live->catalog->EffectiveRoute(provider);
+  if (!route.has_value()) co_return pike::Ok();
+  if (!route->stored_oauth.has_value()) {
+    route->stored_oauth = *oauth;
+    route->auth_mode = RouteAuthMode::kOAuthBearer;
+  }
+  const auto auth = ResolveProviderAuth(provider, *route);
+  if (auth.source == ProviderAuthSource::kStored &&
+      auth.auth_mode == RouteAuthMode::kOAuthBearer &&
+      oauth->NeedsRefresh(live->NowUnixSec(), 300)) {
+    auto refreshed =
+        co_await EnsureFreshOAuthTokenTask(weak_impl, provider, 300, token);
+    if (!refreshed.has_value()) {
+      co_return std::unexpected(std::move(refreshed.error()));
+    }
+  }
+  co_return pike::Ok();
+}
+
 pike::Task<pike::Status> RunStreamTask(
     pike::WeakHandle<ModelRuntime::Impl> weak_impl, InferenceRequest request,
     ModelRuntime::EventCallback on_event, pike::CancelToken token) {
+  if (auto prepared =
+          co_await PrepareStreamAuthTask(weak_impl, request.model, token);
+      !prepared.has_value()) {
+    co_return std::unexpected(std::move(prepared.error()));
+  }
   struct StreamState {
     pike::WeakHandle<ModelRuntime::Impl> weak{};
     std::shared_ptr<detail::InternalProviderAdapter> owned{};
@@ -2213,6 +2803,31 @@ pike::Result<LoginProviderResult> ModelRuntime::ProviderAdminView::Login(
                           .ready = st && st->ready};
   impl_->BroadcastCatalogUpdated();
   return res;
+}
+pike::Result<LoginProviderResult> ModelRuntime::ProviderAdminView::LoginOAuth(
+    std::string_view name, const OAuthCredentialData& credential) const {
+  if (!impl_)
+    return pike::Fail(pike::ErrorCode::kInternal, "null ModelRuntime");
+  PIKE_TRY(impl_->RequireDiskBacked("LoginOAuth"));
+  PIKE_ASSIGN_OR_RETURN(
+      auto creds_path,
+      runtime_detail::PersistLoginOAuthProvider(
+          impl_->disk_dirs, impl_->open_options.project_trusted, name,
+          credential));
+  PIKE_TRY(impl_->ReloadFromDisk(false));
+  const auto st = impl_->FindProvider(name);
+  LoginProviderResult res{.name = std::string{name},
+                          .credentials_path = std::move(creds_path),
+                          .ready = st && st->ready};
+  impl_->BroadcastCatalogUpdated();
+  return res;
+}
+pike::Task<pike::Result<std::string>>
+ModelRuntime::ProviderAdminView::ResolveApiKey(std::string_view name,
+                                               pike::CancelToken tok) const {
+  return impl_ ? runtime_tasks::RunResolveApiKeyTask(
+                     impl_->lifetime.Weak(), std::string{name}, std::move(tok))
+               : runtime_tasks::NullRuntimeTask<pike::Result<std::string>>();
 }
 pike::Result<bool> ModelRuntime::ProviderAdminView::Logout(
     std::string_view name) const {

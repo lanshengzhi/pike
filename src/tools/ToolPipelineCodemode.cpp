@@ -146,6 +146,24 @@ struct ToolMetadataView {
   [[nodiscard]] bool IsDeferred() const noexcept {
     return exposure == ToolExposure::kDeferred;
   }
+  [[nodiscard]] bool IsUndeclaredExposure() const noexcept {
+    return exposure == ToolExposure::kDeferred ||
+           exposure == ToolExposure::kCodemode;
+  }
+  [[nodiscard]] std::string_view ExposureWireName() const noexcept {
+    switch (exposure) {
+      case ToolExposure::kDeferred:
+        return "deferred";
+      case ToolExposure::kCodemode:
+        return "codemode";
+      case ToolExposure::kHidden:
+        return "hidden";
+      case ToolExposure::kModelOnly:
+      case ToolExposure::kDirect:
+        return "direct";
+    }
+    return "direct";
+  }
 };
 
 struct SearchToolHitWire {
@@ -1042,8 +1060,8 @@ pike::Status CheckNestedVisibility(const ImplT& impl, std::string_view name) {
       detail::IsCoreBuiltinToolName(view->raw_name)) {
     return fail("is disabled by tool selection");
   }
-  if (impl.IsExcludedByCliTools(view->raw_name,
-                                !view->is_builtin && view->IsDeferred())) {
+  if (impl.IsExcludedByCliTools(
+          view->raw_name, !view->is_builtin && view->IsUndeclaredExposure())) {
     return fail("is excluded by tool selection");
   }
   if (view->exposure == ToolExposure::kDirect &&
@@ -1073,7 +1091,8 @@ std::vector<ToolMetadataView> CollectCallableToolViews(const ImplT& impl) {
     try_add(nested.name);
   }
   for (const std::unique_ptr<DynamicTool>& dyn : impl.dynamic_tools) {
-    if (dyn->exposure == ToolExposure::kDeferred) {
+    if (dyn->exposure == ToolExposure::kDeferred ||
+        dyn->exposure == ToolExposure::kCodemode) {
       try_add(dyn->schema.name);
     }
   }
@@ -1116,7 +1135,7 @@ codemode::HostReply HandleDiscoverSearchTools(
           .js_name = codemode::NormalizeCodemodeIdentifier(v.raw_name),
           .namespace_name = std::string{v.namespace_name},
           .description = detail::FirstLine(v.description),
-          .exposure = v.IsDeferred() ? "deferred" : "direct",
+          .exposure = std::string{v.ExposureWireName()},
           .read_only = v.read_only,
           .score = m.score,
       });
@@ -1153,7 +1172,7 @@ codemode::HostReply HandleDiscoverDescribeTool(
   std::string out;
   if (!matched->namespace_name.empty()) {
     out += "// namespace: " + std::string{matched->namespace_name} + " (" +
-           (matched->IsDeferred() ? "deferred" : "direct") +
+           std::string{matched->ExposureWireName()} +
            (matched->read_only ? ", read_only" : "") + ")\n";
   }
   out += "declare const tools: {\n" +
@@ -1726,36 +1745,84 @@ std::string ToolPipeline::Impl::DecorateDescriptionForCodemode(
 std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   std::string out{detail::CodemodeBaseDescription()};
 
-  if (config.codemode.mode != CodemodeMode::kOnly) {
-    return out;
+  std::vector<ToolMetadataView> codemode_tools;
+  struct CodemodeNsInfo {
+    std::string_view name{};
+    std::string_view description{};
+    std::size_t tool_count{0};
+  };
+  std::vector<CodemodeNsInfo> codemode_namespaces;
+  std::unordered_map<std::string_view, std::size_t> ns_index;
+  for (const std::unique_ptr<DynamicTool>& dyn : dynamic_tools) {
+    if (dyn->exposure != ToolExposure::kCodemode) continue;
+    if (!CheckNestedVisibility(*this, dyn->schema.name).has_value()) continue;
+    if (const auto view = ResolveToolView(*this, dyn->schema.name);
+        view.has_value()) {
+      codemode_tools.push_back(*view);
+      if (!view->namespace_name.empty()) {
+        const auto [it, inserted] =
+            ns_index.emplace(view->namespace_name, codemode_namespaces.size());
+        if (inserted) {
+          codemode_namespaces.push_back(CodemodeNsInfo{
+              .name = view->namespace_name,
+              .description = view->namespace_description,
+              .tool_count = 1U,
+          });
+        } else {
+          ++codemode_namespaces[it->second].tool_count;
+        }
+      }
+    }
   }
 
-  std::vector<ToolMetadataView> direct_tools;
-  auto push_inline = [&](std::string_view name) {
-    if (!CheckNestedVisibility(*this, name).has_value()) {
-      return;
+  std::vector<ToolMetadataView> listed_tools;
+  if (config.codemode.mode == CodemodeMode::kOnly) {
+    auto push_inline = [&](std::string_view name) {
+      if (!CheckNestedVisibility(*this, name).has_value()) {
+        return;
+      }
+      if (const auto view = ResolveToolView(*this, name);
+          view.has_value() && !view->IsUndeclaredExposure()) {
+        listed_tools.push_back(*view);
+      }
+    };
+    std::unordered_set<std::string_view> added_nested;
+    for (const std::string& name : active_tools) {
+      push_inline(name);
+      for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
+        if (nested.parent_tool == name &&
+            added_nested.insert(nested.name).second) {
+          push_inline(nested.name);
+        }
+      }
     }
-    if (const auto view = ResolveToolView(*this, name);
-        view.has_value() && !view->IsDeferred()) {
-      direct_tools.push_back(*view);
-    }
-  };
-  std::unordered_set<std::string_view> added_nested;
-  for (const std::string& name : active_tools) {
-    push_inline(name);
     for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
-      if (nested.parent_tool == name &&
-          added_nested.insert(nested.name).second) {
+      if (added_nested.insert(nested.name).second) {
         push_inline(nested.name);
       }
     }
   }
-  for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
-    if (added_nested.insert(nested.name).second) {
-      push_inline(nested.name);
+  for (const ToolMetadataView& cm : codemode_tools) {
+    listed_tools.push_back(cm);
+  }
+
+  if (!codemode_namespaces.empty()) {
+    out +=
+        "\n\nCodemode namespaces (callable via `tools.<name>(args)` or "
+        "inspectable with `describeNamespace(name)`):\n";
+    for (const CodemodeNsInfo& ns : codemode_namespaces) {
+      out += "- " + std::string{ns.name} + " (" +
+             std::to_string(ns.tool_count) +
+             (ns.tool_count == 1U ? " tool)" : " tools)");
+      if (const std::string summary = detail::FirstLine(ns.description);
+          !summary.empty()) {
+        out += ": " + summary;
+      }
+      out.push_back('\n');
     }
   }
-  if (direct_tools.empty()) {
+
+  if (listed_tools.empty()) {
     return out;
   }
   if (config.codemode.inline_budget == 0U) {
@@ -1772,11 +1839,11 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   std::size_t used_tokens = 0U;
   std::size_t omitted = 0U;
   constexpr std::size_t kPerToolCap = 1'600U;
-  for (std::size_t i = 0U; i < direct_tools.size(); ++i) {
+  for (std::size_t i = 0U; i < listed_tools.size(); ++i) {
     std::string member;
-    if (!direct_tools[i].is_builtin) {
+    if (!listed_tools[i].is_builtin) {
       if (const std::string summary =
-              detail::FirstLine(direct_tools[i].description);
+              detail::FirstLine(listed_tools[i].description);
           !summary.empty()) {
         member.append(kIndent);
         member += "// " + SanitizeSingleLineComment(summary) + "\n";
@@ -1784,14 +1851,14 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
     }
     member.append(kIndent);
     member += IndentMultiline(
-        RenderToolSignature(direct_tools[i], kPerToolCap,
-                            /*compact=*/direct_tools[i].is_builtin),
+        RenderToolSignature(listed_tools[i], kPerToolCap,
+                            /*compact=*/listed_tools[i].is_builtin),
         kIndent);
     member.push_back('\n');
     const std::size_t member_tokens =
         (member.size() + kCharsPerToken - 1U) / kCharsPerToken;
     if (used_tokens + member_tokens > config.codemode.inline_budget) {
-      omitted = direct_tools.size() - i;
+      omitted = listed_tools.size() - i;
       break;
     }
     block += member;
@@ -1800,7 +1867,7 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   if (omitted > 0U) {
     block.append(kIndent);
     block += "// ... " + std::to_string(omitted) +
-             " more direct tool(s) omitted; use ALL_TOOLS, searchTools(), or "
+             " more tool(s) omitted; use ALL_TOOLS, searchTools(), or "
              "describeTool(name).\n";
   }
   block += "};\n```";
@@ -1819,7 +1886,7 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
         .js_name = codemode::NormalizeCodemodeIdentifier(v.raw_name),
         .namespace_name = std::string{v.namespace_name},
         .description = detail::FirstLine(v.description),
-        .exposure = v.IsDeferred() ? "deferred" : "direct",
+        .exposure = std::string{v.ExposureWireName()},
         .read_only = v.read_only,
     });
   }

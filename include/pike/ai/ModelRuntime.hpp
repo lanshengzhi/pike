@@ -152,6 +152,12 @@ struct RuntimeConfig {
   // Stored API keys (keyed by provider name). Applied to configured routes
   // with empty `stored_api_key` and activates matching Provider Presets.
   std::map<std::string, std::string> stored_api_keys{};
+  // Stored OAuth credentials (keyed by provider name). Enables OAuth Bearer
+  // authentication and automatic pre-expiry token refresh.
+  std::map<std::string, OAuthCredentialData> stored_oauth_credentials{};
+  // Optional data directory backing `provider-credentials.json` for persisting
+  // rotated OAuth tokens under `flock` (populated automatically by `Open()`).
+  std::string credentials_data_dir{};
   // Operator-declared models keyed by provider name (`declared` tier).
   std::map<std::string, std::vector<DeclaredModelEntry>> declared_models{};
   std::string default_provider{};
@@ -436,9 +442,16 @@ class ModelRuntime {
         const AddProviderRequest& request) const;
     [[nodiscard]] pike::Result<LoginProviderResult> Login(
         std::string_view name, std::string_view api_key) const;
+    [[nodiscard]] pike::Result<LoginProviderResult> LoginOAuth(
+        std::string_view name, const OAuthCredentialData& credential) const;
     [[nodiscard]] pike::Result<bool> Logout(std::string_view name) const;
     [[nodiscard]] pike::Result<RemoveProviderResult> Remove(
         std::string_view name) const;
+
+    // Resolves a static API key for `name` (evaluating `$VAR` and `!command`
+    // values asynchronously and rejecting OAuth-only providers).
+    [[nodiscard]] pike::Task<pike::Result<std::string>> ResolveApiKey(
+        std::string_view name, pike::CancelToken token = {}) const;
 
     // Reloads disk config, `0600` credentials, and catalog cache in place with
     // optional remote refresh, broadcasting `CatalogUpdated`. Fails with

@@ -3303,4 +3303,126 @@ TEST_CASE(
             "completions)]");
     }
   }
+
+  SUBCASE(
+      "OAuth Bearer headers, automatic pre-expiry refresh persistence, and "
+      "$VAR/!cmd secret resolution") {
+    pike::EventLoop loop;
+    auto http = pike::HttpClient::CreateUntraced(loop);
+
+    int refresh_hits = 0;
+    std::string refresh_req_body;
+    pike::testing::RecordedHttpRequest last_infer_req;
+    pike::testing::LoopbackHttpServer srv{
+        loop, [&](std::string_view raw) -> pike::testing::HttpResponseScript {
+          const auto parsed = pike::testing::ParseRecordedRequest(raw);
+          if (parsed.target == "/oauth/token") {
+            ++refresh_hits;
+            refresh_req_body = parsed.body;
+            return sse::JsonResponse(
+                R"({"access_token":"sk-ant-oat-fresh-2","refresh_token":"rt-rotated-2","expires_in":3600})");
+          }
+          last_infer_req = parsed;
+          return sse::SseResponse(
+              {"event: message_start\ndata: "
+               R"({"type":"message_start","message":{"model":"claude-sonnet-4","usage":{"input_tokens":5,"output_tokens":1}}})"
+               "\n\nevent: content_block_delta\ndata: "
+               R"({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}})"
+               "\n\nevent: message_delta\ndata: "
+               R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}})"
+               "\n\nevent: message_stop\ndata: "
+               "{\"type\":\"message_stop\"}\n\n"});
+        }};
+    REQUIRE(srv.ok());
+
+    // 1. Stored OAuth credential on disk makes provider ready, auto-refreshes
+    //    within 300s of expiry, persists rotated token under flock, and sends
+    //    Anthropic `Authorization: Bearer` (not `x-api-key`) + OAuth beta.
+    TempDir tmp;
+    const std::string cdir = tmp.Path() + "/cfg";
+    const std::string ddir = tmp.Path() + "/data";
+    const std::string sdir = tmp.Path() + "/state";
+    WriteFileWithParents(
+        cdir + "/config.json",
+        R"({"providers":{"anthropic":{"protocol":"anthropic_messages","base_url":")" +
+            srv.BaseUrl() + R"("}}})");
+
+    const std::int64_t now_sec =
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    const pike::config::ProviderCredentialStore cred_store{ddir};
+    REQUIRE(cred_store
+                .SetOAuth("anthropic",
+                          {.auth_type = "oauth",
+                           .access_token = "sk-ant-oat-expiring-1",
+                           .refresh_token = "rt-initial-1",
+                           .expires_at_unix_sec = now_sec + 60,
+                           .token_endpoint = srv.BaseUrl() + "/oauth/token",
+                           .client_id = "ant-client",
+                           .scope = "user:inference",
+                           .is_subscription = true})
+                .has_value());
+
+    ScopedEnv clear_ant{"ANTHROPIC_API_KEY"};
+    auto opened = ModelRuntime::Open(http, {.cwd = tmp.Path(),
+                                            .config_dir = cdir,
+                                            .data_dir = ddir,
+                                            .state_dir = sdir,
+                                            .project_trusted = false});
+    REQUIRE(opened.has_value());
+    const auto pst = opened->Catalog().FindProvider("anthropic");
+    REQUIRE(pst.has_value());
+    CHECK(pst->ready);
+    CHECK(pst->has_stored_key);
+    CHECK(pst->auth_source == ProviderAuthSource::kStored);
+
+    InferenceRequest req{.model = "anthropic/claude-sonnet-4",
+                         .messages = {User("hello")}};
+    REQUIRE(StreamSync(loop, *opened, req).has_value());
+    CHECK(refresh_hits == 1);
+    CheckHas(refresh_req_body, "rt-initial-1");
+    CheckHas(refresh_req_body, "refresh_token");
+    CHECK(last_infer_req.Header("Authorization") ==
+          "Bearer sk-ant-oat-fresh-2");
+    CHECK(last_infer_req.Header("x-api-key").empty());
+    CheckHas(last_infer_req.Header("anthropic-beta"), "oauth-2025-04-20");
+    CheckHas(last_infer_req.Header("anthropic-beta"), "claude-code-20250219");
+    CHECK(last_infer_req.Header("x-app") == "cli");
+
+    // Verify rotated token was persisted back to disk.
+    const auto persisted = cred_store.Get("anthropic");
+    REQUIRE(persisted.has_value());
+    REQUIRE(persisted->has_value());
+    CHECK((*persisted)->access_token == "sk-ant-oat-fresh-2");
+    CHECK((*persisted)->refresh_token == "rt-rotated-2");
+    CHECK((*persisted)->expires_at_unix_sec >= now_sec + 3000);
+
+    // Second request reuses fresh token without refreshing again.
+    REQUIRE(StreamSync(loop, *opened, req).has_value());
+    CHECK(refresh_hits == 1);
+    CHECK(last_infer_req.Header("Authorization") ==
+          "Bearer sk-ant-oat-fresh-2");
+
+    // 2. Direct `sk-ant-oat...` token via `$VAR` and `!command` extra_headers
+    //    resolves dynamically before request transmission.
+    pike::config::ClearConfigValueCache();
+    ScopedEnv env_tok{"PIKE_TEST_ANT_OAT", "sk-ant-oat-from-env"};
+    RuntimeConfig cfg{};
+    cfg.providers["ant_tpl"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kAnthropicMessages,
+        .base_url = srv.BaseUrl(),
+        .api_key = "$PIKE_TEST_ANT_OAT",
+        .extra_headers = {{"x-cmd-hdr", "!printf 'cmd-header-val'"}},
+    };
+    ModelRuntime tpl_rt = ModelRuntime::FromConfig(http, std::move(cfg));
+    REQUIRE(StreamSync(
+                loop, tpl_rt,
+                {.model = "ant_tpl/claude-sonnet-4", .messages = {User("hi")}})
+                .has_value());
+    CHECK(last_infer_req.Header("Authorization") ==
+          "Bearer sk-ant-oat-from-env");
+    CHECK(last_infer_req.Header("x-api-key").empty());
+    CHECK(last_infer_req.Header("x-cmd-hdr") == "cmd-header-val");
+  }
 }

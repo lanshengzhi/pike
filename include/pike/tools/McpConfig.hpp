@@ -76,7 +76,7 @@ struct McpHttpServerConfig {
   bool operator==(const McpHttpServerConfig&) const = default;
 };
 
-// Parses a ToolExposure string ("deferred", "direct", "hidden").
+// Parses a ToolExposure string ("deferred", "direct", "codemode", "hidden").
 [[nodiscard]] Result<ToolExposure> ParseToolExposure(std::string_view text);
 
 // Canonical wire string for a ToolExposure value.
@@ -108,6 +108,10 @@ struct McpServerDefinition {
 // MCP servers configured for this runtime, in registration order.
 struct McpConfig {
   std::vector<McpServerDefinition> servers{};
+  // Automatically activate `codemode` when an enabled MCP server registers
+  // `kCodemode` tools (unless disabled by `--no-tools` or explicit `codemode`
+  // policy `kOff`).
+  bool auto_enable_codemode{true};
   // Primary path read from; empty when no file existed.
   std::string source_path{};
 };

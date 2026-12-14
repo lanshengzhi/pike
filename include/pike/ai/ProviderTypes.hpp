@@ -91,6 +91,39 @@ struct ProviderUrlCheck {
 [[nodiscard]] std::string_view InferProviderPresetFromModelId(
     std::string_view model_id) noexcept;
 
+enum class RouteAuthMode : std::uint8_t {
+  kStaticApiKey = 0,
+  kOAuthBearer,
+};
+
+struct OAuthCredentialData {
+  std::string access_token{};
+  std::string refresh_token{};
+  std::int64_t expires_at_unix_sec{0};
+  std::string token_endpoint{};
+  std::string client_id{};
+  std::string scope{};
+  std::string account_id{};
+  bool is_subscription{false};
+
+  [[nodiscard]] bool NeedsRefresh(std::int64_t now_unix_sec,
+                                  std::int64_t skew_sec = 300) const noexcept {
+    return !refresh_token.empty() && !token_endpoint.empty() &&
+           expires_at_unix_sec > 0 &&
+           (expires_at_unix_sec - now_unix_sec) < skew_sec;
+  }
+
+  bool operator==(const OAuthCredentialData&) const = default;
+};
+
+// Returns true when `token` carries an Anthropic OAuth access-token prefix
+// (`sk-ant-oat...`), which must be sent as `Authorization: Bearer` instead of
+// `x-api-key`.
+[[nodiscard]] inline bool IsAnthropicOAuthToken(
+    std::string_view token) noexcept {
+  return token.find("sk-ant-oat") != std::string_view::npos;
+}
+
 struct ProviderRouteConfig {
   // Engaged for valid protocols; `std::nullopt` represents an invalid
   // `config.json` protocol string whose raw value is preserved in
@@ -105,6 +138,9 @@ struct ProviderRouteConfig {
   std::map<std::string, std::string> extra_headers{};
   PromptCacheScope prompt_cache_scope{PromptCacheScope::kPrefix};
   ProviderCompat compat{};
+  RouteAuthMode auth_mode{RouteAuthMode::kStaticApiKey};
+  bool is_subscription{false};
+  std::optional<OAuthCredentialData> stored_oauth{};
 };
 
 enum class ProviderAuthMode : std::uint8_t {
@@ -130,6 +166,8 @@ struct ProviderAuthResolution {
   bool required{true};
   ProviderAuthSource source{ProviderAuthSource::kMissing};
   std::string missing_hint{};
+  RouteAuthMode auth_mode{RouteAuthMode::kStaticApiKey};
+  bool is_subscription{false};
 
   [[nodiscard]] bool IsReady() const noexcept {
     return !required || !api_key.empty();
