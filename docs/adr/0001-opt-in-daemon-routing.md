@@ -2,7 +2,7 @@
 
 - Status: accepted
 
-Headless invocations (`-p`, `--mode json`, `--mode rpc`) default to **Daemon Routing** `off`, never implicitly spawn a **Resident Daemon** in `auto` mode, and enforce single-client exclusive attachment on every **Resident Session**. We chose explicit daemon startup and 1:1 session ownership so CLI runs, scripts, and tests never leak orphan background processes or contend over a single-writer **Session Channel**.
+Headless invocations (`-p`, `--mode json`, `--mode host`, originally `--mode rpc` prior to `ADR-0003`) default to **Daemon Routing** `off`, never implicitly spawn a **Resident Daemon** in `auto` mode, and enforce single-client exclusive attachment on every **Resident Session**. We chose explicit daemon startup and 1:1 session ownership so CLI runs, scripts, and tests never leak orphan background processes or contend over a single-writer **Session Channel**.
 
 ## Considered Options
 

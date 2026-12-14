@@ -5,7 +5,7 @@ Pike exposes a single versioned, transport-agnostic, strictly `snake_case` NDJSO
 - **Stdio**: `pike --mode host [OPTIONS]`
 - **Resident Daemon (`AF_UNIX`)**: `daemon_attach` on a private Unix domain socket started via `pike daemon start --socket <path>`
 
-Both transports share the unified **Session Spec** (`session_spec`) **Wire Struct** (also used directly by `SessionChannel::Open`, CLI `--daemon`, `daemon_run`, and `daemon_open_session`; legacy top-level flat session fields are rejected). Omitted fields in `session_spec` inherit `pike daemon start` defaults, and reusing a keyed **Resident Session** hot-applies mutable runtime overrides (`model`, `thinking`, `cache_retention`, `prompt_cache_scope`, `execution_policy`, `session_name`, `history_projection`) while failing fast on any immutable creation-field drift (including `cwd`, `shell_env`, `explicit_mcp_servers`, `offline`, `allow_interactions`, and resource/tool flags).
+Both transports share the unified **Session Spec** (`session_spec`) **Wire Struct** (also used directly by `SessionChannel::Open`, CLI `--daemon`, `daemon_run`, and `daemon_open_session`; legacy top-level flat session fields are rejected). Omitted fields in `session_spec` inherit `pike daemon start` defaults, and reusing a keyed **Resident Session** hot-applies mutable runtime overrides (`model`, `thinking`, `cache_retention`, `prompt_cache_scope`, `execution_policy`, `session_name`, `history_projection`) while failing fast on any immutable creation-field drift (including `cwd`, `shell_env`, `explicit_mcp_servers`, `disabled_skills`, `offline`, `allow_interactions`, and resource/tool flags).
 
 ## Frame Envelopes
 
@@ -37,6 +37,65 @@ Every NDJSON line is a JSON object carrying `"type"`:
 - `metadata_only`: empty `records`/`lineage`/`labels` arrays alongside `record_count`, `retained_turn_ids`, `active_cursor`, `has_committed_genesis`, runtime/MCP/trust state, `pending_interactions`, active tools, and `turn_settled`
 
 Routine `daemon_attach` connections can stay lightweight on `metadata_only` and call `get_history` on demand to invoke `EnsureFullHistoryLoaded()` and receive the full active-branch **Read Model** snapshot (`history_projection: "full"`, `has_deferred_prefix: false`, complete `records`, `lineage`, `labels`, and open `pending_interactions`) without changing the attachment's default projection mode.
+
+## Unified Attachments and Media Blob Store (`ADR-0009`)
+
+- **Prompt submission (`submit_prompt`, `steer_prompt`, `follow_up_prompt`)**:
+  - `params`: `{ "prompt"?: string, "attachments"?: AttachmentInput[], "invoked_skills"?: string[], "delivery"?: "steer" | "follow_up", "reject_if_busy"?: bool }` (with **External Hosts** mapping `startTurn` to `submit_prompt` with `reject_if_busy: true` and `steerTurn` to `steer_prompt`; `daemon_run` and `daemon_generate_text` accept the same `attachments[]` shape).
+  - Each `AttachmentInput` **Wire Struct** carries `{ "path"?: string, "data"?: string, "mime_type"?: string, "filename"?: string }`, where `path` (local regular file) and `data` (inline Base64 or `data:...;base64,...` URL) are mutually exclusive.
+- **Validation and content-addressed storage**:
+  - Magic-byte detection accepts `image/png` (non-APNG), `image/jpeg` (non-JPEG-LS), `image/gif`, `image/webp` (rejecting `image/bmp` and unrecognized formats) and `application/pdf` (`%PDF-`).
+  - Limits enforced per turn: `≤ 10 MiB` per image, `≤ 20 MiB` per PDF, `≤ 100` attachments per turn, `≤ 80 MiB` total image bytes per turn, and SHA-256 deduplication.
+  - Zero inline Base64 in JSONL or **Read Model**: accepted bytes are persisted atomically (mode `0600`) in `<data_dir>/blobs/<sha256>` (**Media Blob Store**, or held in memory for `in_memory` sessions). `UserPromptRecord.attachments[]` in JSONL v4 and **Read Model** snapshots/patches carry only lightweight `MediaRef` metadata (`{ "sha256": string, "mime_type": string, "byte_size": int, "filename"?: string, "page_count"?: int }`), while `queued_prompts[]` project `attachment_count`.
+- **Modality gating and active-window budget downgrade**:
+  - `ModelInfo` tracks explicit `input_modalities_provenance` (`declared`, `discovered`, `cached`, `heuristic`, or `unknown`). On submission, when provenance is known and the active model lacks image or document support, media-only prompts fail fast (`error_code: "invalid_argument"`), whereas mixed text+media prompts strip unsupported inline attachments, append a text reference (`[Image attachment: ...]` / `[PDF attachment: ...]`), and emit a `media` warning diagnostic; `unknown` provenance passes through to upstream.
+  - During **Context Compiler** hydration of active-window `MediaRef` entries, blobs are read lazily from **Media Blob Store** (degrading to `[Attachment unavailable: <filename>]` if missing). On historical replay (e.g., after a model switch) or when targeting `openai_chat_completions` for PDFs, unsupported media blocks degrade to compact text placeholders. Active-window media exceeding `100` PDF pages, `24 MiB` encoded Base64 bytes, or an unparseable uncompressed PDF page count downgrade to text references with a non-blocking notice.
+
+## Execution Policy and Read-Only `extra_read_roots` (`ADR-0004`, `ADR-0009`)
+
+- `ExecutionPolicy` (`session_spec.execution_policy` and hot-switchable `set_execution_policy`) governs direct, deferred `tool_call`, and nested `codemode` tool calls via per-category dispositions (`read_workspace`, `read_outside_workspace`, `edit_workspace`, `edit_outside_workspace`, `bash`, `mcp_read_only`, `mcp_mutating`, `other_dynamic`), `mcp_server_rules`, `tool_rules`, `preset`, writable `extra_roots[]`, and read-only `extra_read_roots[]`.
+- Every root is canonicalized via `realpath` (invalid roots fail closed). Read tools (`read`, `grep`, `find`, `ls`, `read_many`) targeting paths inside `extra_read_roots` evaluate as `read_workspace`, while write/edit tools (`write`, `edit`, `edit_many`) targeting paths only in `extra_read_roots` (outside `cwd` and `extra_roots`) still evaluate as `edit_outside_workspace`.
+
+## Structured Skills and Headless Slash Command Registry (`ADR-0009`)
+
+- Legacy `enable_skill_commands` and `/skill:<name>` prefix expansion are removed.
+- **Structured skill invocation and metadata**:
+  - Explicit skill invocation uses `invoked_skills[]` on `submit_prompt` / `steer_prompt` / `follow_up_prompt`; **Headless Core** expands each named **Skill** into a `<skill name="..." location="...">` block and records raw operator `text`, `invoked_skills[]`, and `template_name` alongside immutable `expanded_text` on `UserPromptRecord` for deterministic KV-cache replay.
+  - Skill entries in `ReadModel.resources.skills[]` and `daemon_workspace_snapshot.skills[]` carry `{ "name": string, "description": string, "display_name"?: string, "short_description"?: string, "file_path": string, "scope": "user" | "project" | "explicit", "disable_model_invocation": bool, "user_invocable": bool }` (parsed from `SKILL.md` frontmatter `display-name`, `short-description`, `disable-model-invocation`, and `user-invocable`).
+- **Disabling skills (`session_spec.disabled_skills`, `set_disabled_skills`)**:
+  - `set_disabled_skills` (`params`: `{ "disabled_skills": string[] }`, response `data`: `{ "disabled_skills": string[] }`) updates `ReadModel.resources.disabled_skills[]` and emits `resources_reloaded`.
+  - Disabled skills are excluded from `<available_skills>` before **Session Genesis**, rejected if passed in future `invoked_skills[]`, and—when changed after **Session Genesis**—recorded via a tail **Runtime Context Delta** (`kind: "disabled_skills_changed"`) without mutating frozen genesis.
+- **Headless Slash Command Registry**:
+  - `ReadModel.resources.slash_commands[]`, `get_commands` (`data.commands[]`), and `daemon_workspace_snapshot.slash_commands[]` expose one declarative registry of `{ "name": string, "description": string, "input_hint"?: string, "source": "builtin" | "template", "scope"?: "builtin" | "user" | "project" | "explicit", "file_path"?: string }`.
+  - Built-in headless session commands (`compact` with `input_hint: "[instructions]"`, `trust`, `reload`) take strict precedence over same-named **Prompt Templates** (emitting a `command` warning diagnostic), and collisions between **Prompt Templates** and user-invocable **Skills** also emit a `command` warning diagnostic.
+
+## Direct `daemon_generate_text` RPC and `pike generate --json` (`ADR-0009`)
+
+- **Resident Daemon** exposes `daemon_generate_text` (mirrored by standalone `pike generate [--json]`, which reads strict JSON `GenerateTextRequest` from stdin when `--json` is passed without `--prompt`). Single-shot calls execute directly on `ModelRuntime::Inference().Stream(...)` using the daemon's warm `HttpClient` pool with zero session allocation, zero JSONL persistence, and zero `.pike/` config/skill/MCP reads.
+- **Request fields (`GenerateTextRequest`)**:
+  - `model` (optional string; omitted or `"default"` uses Pike's default model; explicit unknown slugs fail fast)
+  - `thinking` (optional string; defaults to `"off"` and clamps via `ModelInfo::ClampThinking`)
+  - `system_prompt` (optional string)
+  - `prompt` (string; required unless `attachments` is non-empty)
+  - `attachments` (optional `AttachmentInput[]`, sharing the same validation, deduplication, and active-budget downgrade rules as `submit_prompt`)
+  - `output_schema` (optional `{ "name"?: string, "json_schema"?: object | string, "schema"?: object | string, "strict"?: bool }`, mapped natively across all four **Provider Adapters** with one automatic prompt-enforced JSON retry on upstream HTTP `400` rejection)
+  - `max_tokens` (optional positive integer), `temperature` (optional number in `[0.0, 2.0]`), `timeout_ms` (optional positive integer; socket EOF, explicit cancellation, or timeout aborts via `CancelToken`)
+  - `investigate` (optional `{ "cwd": string, "extra_read_roots"?: string[], "max_turns"?: int, "timeout_ms"?: int }`)
+  - `daemon_generate_text` also accepts optional `offline: bool` (inheriting daemon startup offline mode when omitted).
+- **Response `data` (`GenerateTextResponse`)**: `{ "text": string, "json"?: any, "provider"?: string, "model"?: string, "response_model"?: string, "usage"?: { "input": int, "output": int, "cache_read": int, "cache_write": int, "total_tokens": int }, "warnings"?: string[] }`. Mixed text+media single-shot requests retry once text-only if upstream rejects inline media (`HTTP 400`).
+- **Error redaction**: Failures return a redacted `GenerateErrorWire` (`{ "code": string, "http_status"?: int, "message": string }`) under `response.data` on `daemon_generate_text` (with matching `error_code` and `error`) or `{"error": ...}` on `pike generate --json`, truncating multiline/HTML/JSON upstream error bodies and redacting echoed credentials (`sk-`, `Bearer `, `AIza`).
+- **Read-only `investigate` mode**: When `investigate` is present, Pike runs an ephemeral `in_memory` **Session Channel** at `investigate.cwd` with `project_trust_override: false`, `mcp_mode: "disabled"`, `allow_interactions: false`, read-only tools `["read", "grep", "find", "ls"]`, and `ExecutionPolicy` preset `"read_only_investigate"` (`read_workspace: "allow"`, optional `extra_read_roots`, all other dispositions `"deny"`), bounded by `max_turns` (default `12`, clamped `1..64`) and `timeout_ms` (default `120000`, falling back from `investigate.timeout_ms` → `timeout_ms` → default). When `output_schema` is also requested, Pike extracts validated JSON directly or runs a final schema-enforced synthesis pass over the investigation notes.
+
+## MCP Runtime, Exposure Modes, and Live Transport (`ADR-0005`)
+
+- **Exposure modes**: `McpServerDefinition.exposure` (in `session_spec.explicit_mcp_servers`, `mcp.json`, `manage_mcp` with `action: "set_exposure"`, and `pike mcp add --exposure`) supports:
+  - `"deferred"` (default): discovered via `tool_search` and invoked via genesis-declared `tool_call` without mutating frozen **Session Genesis** **Tool Schemas**.
+  - `"direct"`: declared directly in frozen **Session Genesis** **Tool Schemas**.
+  - `"codemode"`: exposed inside **Script Execution** (auto-activating `codemode` when `auto_enable_codemode` is enabled unless disabled by `--no-tools` or explicit `codemode: "off"`).
+  - `"hidden"`: suppressed from model discovery and declaration.
+- **Live server notifications**: `McpHost` handles `notifications/tools/list_changed` via debounced live `tools/list` refresh (re-registering updated server tools in **Tool Pipeline** and projecting updated `mcp_servers` via `mcp_state_updated` without mutating frozen **Session Genesis** declarations) and surfaces `notifications/message` entries as diagnostics.
+- **Streamable HTTP GET SSE and OAuth**: Streamable HTTP **MCP Peers** open an optional persistent `GET` SSE stream (with `Last-Event-ID` reconnect backoff) for asynchronous server notifications and requests. OAuth-protected HTTP servers support RFC 9728 Protected Resource Metadata and RFC 8414 Authorization Server Metadata (with OIDC fallback) auto-discovery, RFC 7591 Dynamic Client Registration (when `client_id` is omitted), RFC 8252 loopback PKCE S256 login, and HTTP `403` `insufficient_scope` step-up re-authorization; non-OAuth host-injected HTTP servers continue to use bidirectional `host_request(mcp_auth_refresh)` on `401`/`403`.
+- **CLI inspection**: `pike mcp list` probes live servers by default; pass `--offline` or `--no-connect` to inspect static configuration without opening connections.
 
 ## Command Execution (`bash`, `ADR-0011`)
 

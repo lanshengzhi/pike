@@ -22,8 +22,14 @@ PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
 PIKE_PROVIDER=mock ./build/dev/pike --mode json "hello"
 printf '{"type":"request","id":"1","command":"initialize","params":{"protocol_version":1}}\n' | PIKE_PROVIDER=mock ./build/dev/pike --mode host --no-session
 
-# Model catalog & session management
+# Model catalog, provider auth, MCP, probe, generate & session management
 ./build/dev/pike --list-models
+./build/dev/pike provider list
+./build/dev/pike provider login anthropic --oauth     # or API key via --api-key-stdin / masked prompt
+./build/dev/pike provider logout anthropic
+./build/dev/pike mcp list --offline                  # inspect static mcp.json without connecting (--no-connect)
+./build/dev/pike probe --json
+PIKE_PROVIDER=mock ./build/dev/pike generate --json --prompt "hello"
 ./build/dev/pike session list --all
 ./build/dev/pike --model anthropic/claude-sonnet-4-5
 ```
@@ -36,10 +42,17 @@ cmake --build build/release --target pike
 cmake --install build/release --prefix ~/.local
 ```
 
+### Runtime & TUI Highlights
+
+- **Providers, OAuth & text generation**: Native Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, and Gemini adapters with declarative `providers.<name>.compat` (and per-model `compat`) wire overrides, configurable `thinking_budgets`, native PDF `DocumentBlock` + `output_schema`, `pike provider` credential/OAuth commands (`list`, `add`, `remove`, `login [--oauth]`, `logout`, `test`, `print-api-key`, `print-bearer-token`), and direct `pike generate --json` / `daemon_generate_text` (with optional read-only `investigate` mode).
+- **MCP & Codemode**: `stdio` and Streamable HTTP (`POST` + persistent `GET` SSE) servers with live `notifications/tools/list_changed` & `notifications/message`, OAuth auto-discovery/DCR/HTTP `403` step-up, `deferred`/`direct`/`codemode`/`hidden` exposure modes, and `pike mcp list --offline` (`--no-connect`).
+- **Host Protocol & Execution Policy**: Unified `attachments[]` backed by a content-addressed **Media Blob Store**, read-only `extra_read_roots` alongside writable `extra_roots`, structured `invoked_skills[]` + Headless Slash Command Registry, top-level `shell_path` / `shell_command_prefix` for `bash`, and offline-first `pike probe --json` / `daemon_probe`.
+- **Differential TUI**: Multi-language syntax highlighting, live edit diff previews, bash elapsed timer, auto wheel velocity (`tui.fullscreen_wheel_scroll_lines: "auto"`), `.gitignore`-aware file completion, CLI `@file` launch, and missing-cwd recovery.
+
 ### XDG Configuration & State Paths
 
 - **Config (`$PIKE_CONFIG_DIR`, `$PIKE_AGENT_DIR`, or `$XDG_CONFIG_HOME/pike`, default `~/.config/pike`):** `config.json`, `trust.json`, `mcp.json`, `keybindings.json`, `skills/`, `prompts/`, `themes/` (plus trusted workspace `.pike/config.json` and `.pike/*` resources). Passing `--agent-dir <dir>` unifies config, data, and state under one directory. All Pike-owned JSON contracts use `snake_case`.
-- **Data (`$PIKE_DATA_DIR`, `$PIKE_AGENT_DIR`, or `$XDG_DATA_HOME/pike`, default `~/.local/share/pike`):** `sessions/--<encoded-cwd>--/`, `mcp-credentials.json`, `provider-credentials.json`.
+- **Data (`$PIKE_DATA_DIR`, `$PIKE_AGENT_DIR`, or `$XDG_DATA_HOME/pike`, default `~/.local/share/pike`):** `sessions/--<encoded-cwd>--/`, `blobs/` (content-addressed **Media Blob Store**), `mcp-credentials.json`, `provider-credentials.json`.
 - **State (`$PIKE_STATE_DIR`, `$PIKE_AGENT_DIR`, or `$XDG_STATE_HOME/pike`, default `~/.local/state/pike`):** `artifacts/`, `model-catalog-cache.json`.
 
 Run `./build/dev/pike --help` for the complete CLI reference, or `/hotkeys` inside the TUI for active keybindings.
