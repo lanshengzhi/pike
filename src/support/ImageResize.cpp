@@ -27,6 +27,9 @@
 #define STBIW_ASSERT(x) ((void)(x))
 
 #define STBIR_ASSERT(x) ((void)(x))
+// Avoid out-of-bounds negative pointer arithmetic in stb_image_resize2's SIMD
+// sRGB table lookup (`fp32_to_srgb8_tab4 - (127-13)*8`), which triggers UBSan.
+#define STBIR_NO_SIMD
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
