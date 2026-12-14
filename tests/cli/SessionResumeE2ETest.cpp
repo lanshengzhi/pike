@@ -50,8 +50,8 @@ std::vector<ListedSession> ListSessions(const std::string& sdir) {
   return out;
 }
 
-void ExportSession(const std::string& id, const std::string& out,
-                   const std::string& sdir) {
+void ExportSessionCli(const std::string& id, const std::string& out,
+                      const std::string& sdir) {
   const auto r = RunPike({"session", "export", id, out, "--session-dir", sdir},
                          {"PIKE_PROVIDER=mock"});
   REQUIRE(r.exit_code == 0);
@@ -100,7 +100,7 @@ TEST_CASE("Session E2E: list, search, resume, export, import, delete, fork") {
     TempDir edir, ecap;
     TempSessionDir dst;
     const std::string exported = edir.Path() + "/exported.jsonl";
-    ExportSession(sid, exported, sdir.path());
+    ExportSessionCli(sid, exported, sdir.path());
     CHECK(ListSessions(dst.path()).empty());
     const auto imp =
         RunPike({"session", "import", exported, "--session-dir", dst.path()},
@@ -187,7 +187,7 @@ TEST_CASE("Session E2E: list, search, resume, export, import, delete, fork") {
     CHECK(br->messages == ocnt + 2);
 
     const std::string exported = edir.Path() + "/fork.jsonl";
-    ExportSession(br->id, exported, temp.path());
+    ExportSessionCli(br->id, exported, temp.path());
     std::istringstream file{ReadFileOrEmpty(exported)};
     std::string line;
     REQUIRE(static_cast<bool>(std::getline(file, line)));

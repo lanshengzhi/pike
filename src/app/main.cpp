@@ -1,6 +1,7 @@
 #include "pike/cli/AgentsMode.hpp"
 #include "pike/cli/CliApp.hpp"
 #include "pike/cli/DaemonCommand.hpp"
+#include "pike/cli/GenerateCommand.hpp"
 #include "pike/cli/HostProtocol.hpp"
 #include "pike/cli/ListModelsCommand.hpp"
 #include "pike/cli/McpCommand.hpp"
@@ -175,6 +176,14 @@ int main(int argc, char** argv) {
         daemon_views.emplace_back(arg);
       }
       return pike::cli::RunDaemonCommand(daemon_views);
+    }
+    case pike::cli::CliAction::kGenerate: {
+      std::vector<std::string_view> generate_views;
+      generate_views.reserve(plan.generate_args.size());
+      for (const std::string& arg : plan.generate_args) {
+        generate_views.emplace_back(arg);
+      }
+      return pike::cli::RunGenerateCommand(generate_views);
     }
     case pike::cli::CliAction::kModels: {
       const std::optional<std::string_view> search =

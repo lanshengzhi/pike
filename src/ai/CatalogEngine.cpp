@@ -190,13 +190,25 @@ std::optional<std::vector<InputModality>> ParseEntryModalities(
       if (in_part.find("image") != std::string_view::npos) {
         ms.push_back(InputModality::kImage);
       }
+      if (in_part.find("document") != std::string_view::npos ||
+          in_part.find("file") != std::string_view::npos ||
+          in_part.find("pdf") != std::string_view::npos) {
+        ms.push_back(InputModality::kDocument);
+      }
       return ms;
     }
   }
   if (!mod_arr) return std::nullopt;
   std::vector<InputModality> ms;
   for (auto mit = mod_arr.ArrayIter(); mit.Next();) {
-    if (const auto s = mit.Value().AsString()) PushUniqueModality(ms, *s);
+    if (const auto s = mit.Value().AsString()) {
+      if (pike::EqualsIgnoreCaseAscii(*s, "file") ||
+          pike::EqualsIgnoreCaseAscii(*s, "pdf")) {
+        PushUniqueModality(ms, "document");
+      } else {
+        PushUniqueModality(ms, *s);
+      }
+    }
   }
   if (ms.empty()) ms.push_back(InputModality::kText);
   return ms;
@@ -422,34 +434,38 @@ struct FamilyRule {
   bool short_boundary;
   std::int64_t context_window, max_output_tokens;
   ThinkingLevel max_reasoning;
+  bool supports_image{false};
+  bool supports_document{false};
 };
 
 constexpr std::array<FamilyRule, 25> kFamilyHeuristics = {{
-    {"claude-opus-5", false, 200'000, 64'000, ThinkingLevel::kMax},
-    {"claude-sonnet-5", false, 200'000, 64'000, ThinkingLevel::kMax},
-    {"claude-haiku-5", false, 200'000, 64'000, ThinkingLevel::kMax},
-    {"claude-opus-4", false, 200'000, 64'000, ThinkingLevel::kMax},
-    {"claude-sonnet-4", false, 200'000, 64'000, ThinkingLevel::kMax},
-    {"claude-haiku-4", false, 200'000, 64'000, ThinkingLevel::kMax},
-    {"claude-3-7", false, 200'000, 64'000, ThinkingLevel::kMax},
-    {"claude-3.7", false, 200'000, 64'000, ThinkingLevel::kMax},
-    {"claude-3-5", false, 200'000, 8'192, ThinkingLevel::kOff},
-    {"claude-3.5", false, 200'000, 8'192, ThinkingLevel::kOff},
-    {"claude-3-", false, 200'000, 8'192, ThinkingLevel::kOff},
-    {"gpt-5", false, 400'000, 128'000, ThinkingLevel::kHigh},
-    {"o1", true, 200'000, 100'000, ThinkingLevel::kHigh},
-    {"o3", true, 200'000, 100'000, ThinkingLevel::kHigh},
-    {"o4", true, 200'000, 100'000, ThinkingLevel::kHigh},
-    {"gpt-4.1", false, 1'047'576, 32'768, ThinkingLevel::kOff},
-    {"gpt-4o", false, 128'000, 16'384, ThinkingLevel::kOff},
-    {"gemini-4", false, 1'048'576, 65'536, ThinkingLevel::kMax},
-    {"gemini-3", false, 1'048'576, 65'536, ThinkingLevel::kMax},
-    {"gemini-2.5", false, 1'048'576, 65'536, ThinkingLevel::kMax},
-    {"gemini-2.0", false, 1'048'576, 8'192, ThinkingLevel::kOff},
-    {"gemma-4", false, 131'072, 32'768, ThinkingLevel::kHigh},
-    {"gemma4", false, 131'072, 32'768, ThinkingLevel::kHigh},
-    {"deepseek-r1", false, 128'000, 32'768, ThinkingLevel::kHigh},
-    {"qwq", false, 128'000, 32'768, ThinkingLevel::kHigh},
+    {"claude-opus-5", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
+    {"claude-sonnet-5", false, 200'000, 64'000, ThinkingLevel::kMax, true,
+     true},
+    {"claude-haiku-5", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
+    {"claude-opus-4", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
+    {"claude-sonnet-4", false, 200'000, 64'000, ThinkingLevel::kMax, true,
+     true},
+    {"claude-haiku-4", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
+    {"claude-3-7", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
+    {"claude-3.7", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
+    {"claude-3-5", false, 200'000, 8'192, ThinkingLevel::kOff, true, true},
+    {"claude-3.5", false, 200'000, 8'192, ThinkingLevel::kOff, true, true},
+    {"claude-3-", false, 200'000, 8'192, ThinkingLevel::kOff, true, true},
+    {"gpt-5", false, 400'000, 128'000, ThinkingLevel::kHigh, true, true},
+    {"o1", true, 200'000, 100'000, ThinkingLevel::kHigh, true, true},
+    {"o3", true, 200'000, 100'000, ThinkingLevel::kHigh, true, true},
+    {"o4", true, 200'000, 100'000, ThinkingLevel::kHigh, true, true},
+    {"gpt-4.1", false, 1'047'576, 32'768, ThinkingLevel::kOff, true, true},
+    {"gpt-4o", false, 128'000, 16'384, ThinkingLevel::kOff, true, true},
+    {"gemini-4", false, 1'048'576, 65'536, ThinkingLevel::kMax, true, true},
+    {"gemini-3", false, 1'048'576, 65'536, ThinkingLevel::kMax, true, true},
+    {"gemini-2.5", false, 1'048'576, 65'536, ThinkingLevel::kMax, true, true},
+    {"gemini-2.0", false, 1'048'576, 8'192, ThinkingLevel::kOff, true, true},
+    {"gemma-4", false, 131'072, 32'768, ThinkingLevel::kHigh, true, false},
+    {"gemma4", false, 131'072, 32'768, ThinkingLevel::kHigh, true, false},
+    {"deepseek-r1", false, 128'000, 32'768, ThinkingLevel::kHigh, false, false},
+    {"qwq", false, 128'000, 32'768, ThinkingLevel::kHigh, false, false},
 }};
 
 const FamilyRule* MatchFamilyHeuristic(std::string_view model_id) {
@@ -485,13 +501,26 @@ ModelInfo ResolveModelFromTiers(std::string_view provider_name,
                         ? rem->info.name
                         : id);
   out.kind = decl ? decl->kind : (rem ? rem->info.kind : ModelKind::kChat);
-  out.input_modalities =
-      (decl && !decl->input_modalities.empty())
-          ? decl->input_modalities
-          : (rem && rem->has_explicit_modalities &&
-                     !rem->info.input_modalities.empty()
-                 ? rem->info.input_modalities
-                 : std::vector<InputModality>{InputModality::kText});
+  if (decl && !decl->input_modalities.empty()) {
+    out.input_modalities = decl->input_modalities;
+    out.input_modalities_provenance = MetadataProvenance::kDeclared;
+  } else if (rem && rem->has_explicit_modalities &&
+             !rem->info.input_modalities.empty()) {
+    out.input_modalities = rem->info.input_modalities;
+    out.input_modalities_provenance = rem_prov;
+  } else if (rule != nullptr) {
+    out.input_modalities = {InputModality::kText};
+    if (rule->supports_image) {
+      out.input_modalities.push_back(InputModality::kImage);
+    }
+    if (rule->supports_document) {
+      out.input_modalities.push_back(InputModality::kDocument);
+    }
+    out.input_modalities_provenance = MetadataProvenance::kHeuristic;
+  } else {
+    out.input_modalities = {InputModality::kText};
+    out.input_modalities_provenance = MetadataProvenance::kUnknown;
+  }
 
   if (decl && decl->context_window > 0) {
     out.context_window = decl->context_window;
@@ -536,7 +565,8 @@ ModelInfo ResolveModelFromTiers(std::string_view provider_name,
       decl  ? MetadataProvenance::kDeclared
       : rem ? rem_prov
       : (out.context_window_provenance == MetadataProvenance::kHeuristic ||
-         out.reasoning_provenance == MetadataProvenance::kHeuristic)
+         out.reasoning_provenance == MetadataProvenance::kHeuristic ||
+         out.input_modalities_provenance == MetadataProvenance::kHeuristic)
           ? MetadataProvenance::kHeuristic
           : MetadataProvenance::kUnknown;
   return out;

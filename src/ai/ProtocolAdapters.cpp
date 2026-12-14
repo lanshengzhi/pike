@@ -1137,6 +1137,23 @@ void WriteAnthropicContent(pike::json::Writer& w, const ContentBlock& block,
                    WriteAnthropicCache(w, cc);
                    w.EndObject();
                  },
+                 [&](const DocumentBlock& doc) {
+                   w.BeginObject();
+                   w.Field("type", "document");
+                   w.BeginObject("source");
+                   w.Field("type", "base64");
+                   w.Field("media_type",
+                           doc.media_type.empty()
+                               ? std::string_view{"application/pdf"}
+                               : std::string_view{doc.media_type});
+                   w.Field("data", doc.data_base64);
+                   w.EndObject();
+                   if (!doc.filename.empty()) {
+                     w.Field("title", doc.filename);
+                   }
+                   WriteAnthropicCache(w, cc);
+                   w.EndObject();
+                 },
              },
              block);
 }
@@ -1542,13 +1559,14 @@ struct AnthropicTraits {
     w.Field("model", bare);
     w.Field("stream", true);
     std::int32_t max_tokens = req.sampling.max_tokens.value_or(8192);
+    const bool has_output_effort =
+        use_adaptive && req.thinking != ThinkingLevel::kOff;
+    const bool has_output_schema = req.output_schema.has_value() &&
+                                   !req.output_schema->json_schema.empty();
     if (use_adaptive) {
       if (req.thinking != ThinkingLevel::kOff) {
         w.BeginObject("thinking");
         w.Field("type", "adaptive");
-        w.EndObject();
-        w.BeginObject("output_config");
-        w.Field("effort", AnthropicAdaptiveEffort(req.thinking));
         w.EndObject();
       } else {
         w.BeginObject("thinking");
@@ -1570,6 +1588,20 @@ struct AnthropicTraits {
       } else if (req.sampling.temperature) {
         w.Field("temperature", *req.sampling.temperature);
       }
+    }
+    if (has_output_effort || has_output_schema) {
+      w.BeginObject("output_config");
+      if (has_output_effort) {
+        w.Field("effort", AnthropicAdaptiveEffort(req.thinking));
+      }
+      if (has_output_schema) {
+        w.BeginObject("format");
+        w.Field("type", "json_schema");
+        WriteObjectFieldOrEmpty(w, "schema", req.output_schema->json_schema,
+                                true);
+        w.EndObject();
+      }
+      w.EndObject();
     }
     w.Field("max_tokens", max_tokens);
 
@@ -1654,6 +1686,19 @@ void WriteResponsesInputPart(pike::json::Writer& w, const ContentBlock& block) {
                    w.Field("type", "input_image");
                    w.Field("image_url",
                            "data:" + std::string{mime} + ";base64," + img.data);
+                   w.EndObject();
+                 },
+                 [&](const DocumentBlock& doc) {
+                   const auto mime = doc.media_type.empty()
+                                         ? std::string_view{"application/pdf"}
+                                         : std::string_view{doc.media_type};
+                   w.BeginObject();
+                   w.Field("type", "input_file");
+                   w.Field("filename", doc.filename.empty()
+                                           ? std::string_view{"document.pdf"}
+                                           : std::string_view{doc.filename});
+                   w.Field("file_data", "data:" + std::string{mime} +
+                                            ";base64," + doc.data_base64);
                    w.EndObject();
                  },
              },
@@ -2058,6 +2103,20 @@ struct OpenAiResponsesTraits {
     } else if (req.sampling.temperature) {
       w.Field("temperature", *req.sampling.temperature);
     }
+    if (req.output_schema.has_value() &&
+        !req.output_schema->json_schema.empty()) {
+      w.BeginObject("text");
+      w.BeginObject("format");
+      w.Field("type", "json_schema");
+      w.Field("name", req.output_schema->name.empty()
+                          ? std::string_view{"response"}
+                          : std::string_view{req.output_schema->name});
+      WriteObjectFieldOrEmpty(w, "schema", req.output_schema->json_schema,
+                              true);
+      w.Field("strict", req.output_schema->strict);
+      w.EndObject();
+      w.EndObject();
+    }
     std::unordered_set<std::string_view> custom_tool_names;
     if (!req.tools.empty()) {
       w.BeginArray("tools");
@@ -2139,6 +2198,16 @@ void WriteGeminiUserPart(pike::json::Writer& w, const ContentBlock& block) {
                                            ? std::string_view{"image/png"}
                                            : std::string_view{img.mime_type});
                    w.Field("data", img.data);
+                   w.EndObject();
+                   w.EndObject();
+                 },
+                 [&](const DocumentBlock& doc) {
+                   w.BeginObject();
+                   w.BeginObject("inlineData");
+                   w.Field("mimeType", doc.media_type.empty()
+                                           ? std::string_view{"application/pdf"}
+                                           : std::string_view{doc.media_type});
+                   w.Field("data", doc.data_base64);
                    w.EndObject();
                    w.EndObject();
                  },
@@ -2558,7 +2627,10 @@ struct GeminiTraits {
     if (!req.tools.empty()) WriteGeminiTools(w, req.tools);
 
     const bool has_thinking = req.thinking != ThinkingLevel::kOff;
-    if (req.sampling.temperature || req.sampling.max_tokens || has_thinking) {
+    const bool has_output_schema = req.output_schema.has_value() &&
+                                   !req.output_schema->json_schema.empty();
+    if (req.sampling.temperature || req.sampling.max_tokens || has_thinking ||
+        has_output_schema) {
       w.BeginObject("generationConfig");
       if (req.sampling.temperature) {
         w.Field("temperature", *req.sampling.temperature);
@@ -2576,6 +2648,11 @@ struct GeminiTraits {
                                                         req.thinking_budgets));
         }
         w.EndObject();
+      }
+      if (has_output_schema) {
+        w.Field("responseMimeType", "application/json");
+        WriteObjectFieldOrEmpty(w, "responseJsonSchema",
+                                req.output_schema->json_schema, true);
       }
       w.EndObject();
     }
@@ -2649,23 +2726,33 @@ void WriteCompatText(pike::json::Writer& w, std::string_view text,
 
 void WriteCompatPart(pike::json::Writer& w, const ContentBlock& block,
                      CacheRetention cc = CacheRetention::kNone) {
-  std::visit(pike::Overloaded{
-                 [&](const TextBlock& t) { WriteCompatText(w, t.text, cc); },
-                 [&](const ImageBlock& img) {
-                   const auto mime = img.mime_type.empty()
-                                         ? std::string_view{"image/png"}
-                                         : std::string_view{img.mime_type};
-                   w.BeginObject();
-                   w.Field("type", "image_url");
-                   w.BeginObject("image_url");
-                   w.Field("url",
-                           "data:" + std::string{mime} + ";base64," + img.data);
-                   w.EndObject();
-                   WriteAnthropicCache(w, cc);
-                   w.EndObject();
-                 },
-             },
-             block);
+  std::visit(
+      pike::Overloaded{
+          [&](const TextBlock& t) { WriteCompatText(w, t.text, cc); },
+          [&](const ImageBlock& img) {
+            const auto mime = img.mime_type.empty()
+                                  ? std::string_view{"image/png"}
+                                  : std::string_view{img.mime_type};
+            w.BeginObject();
+            w.Field("type", "image_url");
+            w.BeginObject("image_url");
+            w.Field("url", "data:" + std::string{mime} + ";base64," + img.data);
+            w.EndObject();
+            WriteAnthropicCache(w, cc);
+            w.EndObject();
+          },
+          [&](const DocumentBlock& doc) {
+            const std::string_view name = doc.filename.empty()
+                                              ? std::string_view{"document.pdf"}
+                                              : std::string_view{doc.filename};
+            WriteCompatText(
+                w,
+                "[PDF attachment: " + std::string{name} +
+                    " (not natively supported on chat completions)]",
+                cc);
+          },
+      },
+      block);
 }
 
 void WriteCompatTextField(pike::json::Writer& w, std::string_view text,
@@ -2869,6 +2956,20 @@ struct OpenAiChatTraits {
               *req.sampling.max_tokens);
     }
     WriteCompatThinkingParam(w, req.thinking, compat.thinking_format);
+    if (req.output_schema.has_value() &&
+        !req.output_schema->json_schema.empty()) {
+      w.BeginObject("response_format");
+      w.Field("type", "json_schema");
+      w.BeginObject("json_schema");
+      w.Field("name", req.output_schema->name.empty()
+                          ? std::string_view{"response"}
+                          : std::string_view{req.output_schema->name});
+      WriteObjectFieldOrEmpty(w, "schema", req.output_schema->json_schema,
+                              true);
+      w.Field("strict", req.output_schema->strict);
+      w.EndObject();
+      w.EndObject();
+    }
     if (req.cache.retention != CacheRetention::kNone &&
         cfg.allow_prompt_cache_key && !req.cache.routing_key.empty()) {
       w.Field("prompt_cache_key",
@@ -2939,6 +3040,14 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
   w.Field("system_suffix", req.system_suffix);
   w.Field("thinking", ThinkingLevelName(req.thinking));
   w.Field("session_id", req.session_id);
+  if (req.output_schema.has_value()) {
+    w.BeginObject("output_schema");
+    w.Field("name", req.output_schema->name);
+    WriteObjectFieldOrEmpty(w, "json_schema", req.output_schema->json_schema,
+                            true);
+    w.Field("strict", req.output_schema->strict);
+    w.EndObject();
+  }
   w.Field("cache_retention", ret);
   w.BeginObject("cache");
   w.Field("retention", ret);
@@ -2973,6 +3082,17 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
                        w.Field("type", "image");
                        w.Field("mime_type", img.mime_type);
                        w.Field("data", img.data);
+                     },
+                     [&](const DocumentBlock& doc) {
+                       w.Field("type", "document");
+                       w.Field("media_type", doc.media_type);
+                       w.Field("data_base64", doc.data_base64);
+                       if (!doc.filename.empty()) {
+                         w.Field("filename", doc.filename);
+                       }
+                       if (doc.page_count.has_value()) {
+                         w.Field("page_count", *doc.page_count);
+                       }
                      },
                  },
                  blk);

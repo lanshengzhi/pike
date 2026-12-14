@@ -23,6 +23,7 @@ enum class CliAction : std::uint8_t {
   kProbe,
   kSession,
   kDaemon,
+  kGenerate,
   kModels,
   kTui,
   kPrint,
@@ -67,6 +68,10 @@ struct CliPlan {
   // kDaemon: arguments following the leading `daemon` subcommand, forwarded
   // verbatim to RunDaemonCommand.
   std::vector<std::string> daemon_args{};
+
+  // kGenerate: arguments following the leading `generate` subcommand,
+  // forwarded verbatim to RunGenerateCommand.
+  std::vector<std::string> generate_args{};
 
   // kModels: optional fuzzy search query and flags (`pike --list-models
   // [SEARCH] [--offline] [--refresh] [--all]`).

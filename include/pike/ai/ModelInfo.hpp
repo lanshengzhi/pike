@@ -49,6 +49,7 @@ enum class ModelKind : std::uint8_t {
 enum class InputModality : std::uint8_t {
   kText = 0,
   kImage,
+  kDocument,
 };
 
 [[nodiscard]] constexpr std::string_view InputModalityName(
@@ -58,6 +59,8 @@ enum class InputModality : std::uint8_t {
       return "text";
     case InputModality::kImage:
       return "image";
+    case InputModality::kDocument:
+      return "document";
   }
   return "text";
 }
@@ -70,6 +73,9 @@ enum class InputModality : std::uint8_t {
   }
   if (EqualsIgnoreCase(name, "image")) {
     return InputModality::kImage;
+  }
+  if (EqualsIgnoreCase(name, "document")) {
+    return InputModality::kDocument;
   }
   return std::nullopt;
 }
@@ -162,6 +168,7 @@ struct ModelInfo {
   std::optional<ModelPricing> pricing{};
   std::optional<PromptCacheMetadata> prompt_cache{};
   MetadataProvenance provenance{MetadataProvenance::kUnknown};
+  MetadataProvenance input_modalities_provenance{MetadataProvenance::kUnknown};
   MetadataProvenance context_window_provenance{MetadataProvenance::kUnknown};
   MetadataProvenance pricing_provenance{MetadataProvenance::kUnknown};
   MetadataProvenance reasoning_provenance{MetadataProvenance::kUnknown};
@@ -177,6 +184,10 @@ struct ModelInfo {
 
   [[nodiscard]] bool SupportsImageInput() const noexcept {
     return SupportsModality(InputModality::kImage);
+  }
+
+  [[nodiscard]] bool SupportsDocumentInput() const noexcept {
+    return SupportsModality(InputModality::kDocument);
   }
 
   [[nodiscard]] bool SupportsReasoning() const noexcept {

@@ -1140,16 +1140,21 @@ std::size_t EstimateRequestTokensImpl(
     if (!message.content_blocks.empty()) {
       bool has_text = false;
       for (const pike::ai::ContentBlock& block : message.content_blocks) {
-        std::visit(pike::Overloaded{
-                       [&](const pike::ai::TextBlock& v) {
-                         has_text = true;
-                         total += EstimateTextTokens(v.text);
-                       },
-                       [&](const pike::ai::ImageBlock&) {
-                         total += kEstimatedTokensPerImage;
-                       },
-                   },
-                   block);
+        std::visit(
+            pike::Overloaded{
+                [&](const pike::ai::TextBlock& v) {
+                  has_text = true;
+                  total += EstimateTextTokens(v.text);
+                },
+                [&](const pike::ai::ImageBlock&) {
+                  total += kEstimatedTokensPerImage;
+                },
+                [&](const pike::ai::DocumentBlock& d) {
+                  total += static_cast<std::size_t>(d.page_count.value_or(1U)) *
+                           kEstimatedTokensPerImage;
+                },
+            },
+            block);
       }
       if (!has_text && !message.content.empty()) {
         total += EstimateTextTokens(message.content);

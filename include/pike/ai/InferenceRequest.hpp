@@ -165,6 +165,17 @@ struct ToolSchema {
   bool operator==(const ToolSchema&) const = default;
 };
 
+// Structured JSON Schema constraint encoded natively across all four protocol
+// adapters (OpenAI Responses `text.format`, OpenAI Chat Completions
+// `response_format`, Gemini `generationConfig.responseJsonSchema`, Anthropic
+// `output_config.format`).
+struct OutputSchema {
+  std::string name{};
+  std::string json_schema{};
+  bool strict{true};
+  bool operator==(const OutputSchema&) const = default;
+};
+
 // Standardized, product-neutral model input sent to a Provider Adapter.
 // Session history types never appear here.
 struct InferenceRequest {
@@ -192,6 +203,8 @@ struct InferenceRequest {
   CachePlan cache{};
   // Resolved wire-compatibility overrides (provider -> model -> request).
   ProviderCompat compat{};
+  // Optional structured JSON Schema output constraint.
+  std::optional<OutputSchema> output_schema{};
 };
 
 }  // namespace pike::ai

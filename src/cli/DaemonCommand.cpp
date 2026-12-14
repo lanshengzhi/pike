@@ -2,8 +2,10 @@
 
 #include "CliUtils.hpp"
 #include "pike/ai/InferenceRequest.hpp"
+#include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
+#include "pike/cli/GenerateCommand.hpp"
 #include "pike/cli/HostProtocol.hpp"
 #include "pike/cli/ProbeCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
@@ -160,6 +162,16 @@ struct DaemonRequestWire {
   std::optional<std::string> up_to_turn_id{};
   std::optional<std::string> up_to_entry_id{};
   std::optional<std::string> target_cwd{};
+  // Direct text generation RPC parameters (`daemon_generate_text`):
+  std::optional<std::string> model{};
+  std::optional<std::string> thinking{};
+  std::optional<std::string> system_prompt{};
+  std::vector<pike::AttachmentInput> attachments{};
+  std::optional<GenerateOutputSchemaWire> output_schema{};
+  std::optional<std::int32_t> max_tokens{};
+  std::optional<double> temperature{};
+  std::optional<std::uint64_t> timeout_ms{};
+  std::optional<GenerateInvestigateOptions> investigate{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -190,6 +202,15 @@ struct DaemonRequestWire {
         Field("up_to_turn_id", &T::up_to_turn_id),
         Field("up_to_entry_id", &T::up_to_entry_id),
         Field("target_cwd", &T::target_cwd),
+        Field("model", &T::model),
+        Field("thinking", &T::thinking),
+        Field("system_prompt", &T::system_prompt),
+        Field("attachments", &T::attachments),
+        Field("output_schema", &T::output_schema),
+        Field("max_tokens", &T::max_tokens),
+        Field("temperature", &T::temperature),
+        Field("timeout_ms", &T::timeout_ms),
+        Field("investigate", &T::investigate),
     };
   }
 };
@@ -1016,6 +1037,7 @@ struct DaemonServer::Impl {
     clients.clear();
     CancelAllPendingProbes();
     sessions.clear();
+    shared_model_runtime.reset();
     shared_http.reset();
     if (socket_bound) {
       (void)::unlink(options.socket_path.c_str());
@@ -2520,6 +2542,11 @@ struct DaemonServer::Impl {
       return;
     }
 
+    if (req.type == "daemon_generate_text") {
+      HandleDaemonGenerateText(cid, req);
+      return;
+    }
+
     if (req.type == "daemon_shutdown") {
       SendLine(cid,
                daemon_detail::MakeOkResponse(
@@ -2548,6 +2575,29 @@ struct DaemonServer::Impl {
     PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
                           pike::HttpClient::Create(loop));
     shared_http = std::make_unique<pike::HttpClient>(std::move(created_http));
+    return pike::Ok();
+  }
+
+  pike::Status EnsureSharedModelRuntime() {
+    PIKE_TRY(EnsureSharedHttp());
+    if (shared_model_runtime != nullptr) {
+      return pike::Ok();
+    }
+    pike::ai::OpenOptions open_opts{
+        .config_dir = options.runtime.spec.config_dir,
+        .project_trusted = false,
+        .provider_override = options.runtime.spec.provider,
+        .api_key_override = options.runtime.spec.api_key,
+        .model_pattern = options.runtime.spec.model,
+        .offline = options.runtime.spec.offline,
+        .allow_env_mock = true,
+        .cache_ttl = options.runtime.catalog_cache_ttl,
+    };
+    PIKE_ASSIGN_OR_RETURN(
+        pike::ai::ModelRuntime opened,
+        pike::ai::ModelRuntime::Open(*shared_http, std::move(open_opts)));
+    shared_model_runtime =
+        std::make_unique<pike::ai::ModelRuntime>(std::move(opened));
     return pike::Ok();
   }
 
@@ -2672,6 +2722,99 @@ struct DaemonServer::Impl {
         });
   }
 
+  void HandleDaemonGenerateText(std::uint64_t cid,
+                                const daemon_detail::DaemonRequestWire& req) {
+    auto send_redacted_err = [&](const pike::Error& err) {
+      const GenerateErrorWire ew = MakeGenerateErrorWire(err);
+      SendLine(cid, daemon_detail::MakeErrorResponse(
+                        req.id, "daemon_generate_text", ew.message, {}, ew.code,
+                        [&ew](pike::json::Writer& w) {
+                          w.Field("code", ew.code);
+                          if (ew.http_status.has_value()) {
+                            w.Field("http_status", *ew.http_status);
+                          }
+                          w.Field("message", ew.message);
+                        }));
+    };
+
+    if (const pike::Status rt_st = EnsureSharedModelRuntime();
+        !rt_st.has_value()) {
+      send_redacted_err(rt_st.error());
+      return;
+    }
+
+    GenerateTextRequest gen_req{
+        .model = req.model,
+        .thinking = req.thinking,
+        .system_prompt = req.system_prompt,
+        .prompt = req.prompt,
+        .attachments = req.attachments,
+        .output_schema = req.output_schema,
+        .max_tokens = req.max_tokens,
+        .temperature = req.temperature,
+        .timeout_ms = req.timeout_ms,
+        .investigate = req.investigate,
+    };
+
+    GenerateRuntimeOptions gen_opts{
+        .config_dir = options.runtime.spec.config_dir,
+        .offline = req.offline.value_or(options.runtime.spec.offline),
+        .allow_env_mock = true,
+        .shared_runtime = shared_model_runtime.get(),
+        .shared_http_client = shared_http.get(),
+    };
+
+    const std::uint64_t op_id = ++next_probe_op_id;
+    auto& slot = pending_probes[op_id];
+    slot.client_id = cid;
+    pike::CancelToken token = slot.cancel.Token();
+
+    const auto weak = lifetime.Weak();
+    auto done = std::make_shared<bool>(false);
+    pike::AsyncOp started = pike::StartTask(
+        loop,
+        RunGenerateTextCoroutine(loop, std::move(gen_req), std::move(gen_opts),
+                                 std::move(token)),
+        [weak, op_id, cid, req_id = req.id,
+         done](pike::Result<GenerateTextResponse> res) {
+          *done = true;
+          Impl* self = weak.Get();
+          if (self == nullptr) return;
+          pike::AsyncOp completed_op;
+          if (const auto it = self->pending_probes.find(op_id);
+              it != self->pending_probes.end()) {
+            completed_op = std::move(it->second.task_op);
+            self->pending_probes.erase(it);
+          }
+          if (!self->clients.contains(cid)) return;
+          if (!res.has_value()) {
+            const GenerateErrorWire ew = MakeGenerateErrorWire(res.error());
+            self->SendLine(cid, daemon_detail::MakeErrorResponse(
+                                    req_id, "daemon_generate_text", ew.message,
+                                    {}, ew.code, [&ew](pike::json::Writer& w) {
+                                      w.Field("code", ew.code);
+                                      if (ew.http_status.has_value()) {
+                                        w.Field("http_status", *ew.http_status);
+                                      }
+                                      w.Field("message", ew.message);
+                                    }));
+            return;
+          }
+          self->SendLine(cid, daemon_detail::MakeOkStructResponse(
+                                  req_id, "daemon_generate_text", *res));
+        });
+    if (weak.Alive()) {
+      if (const auto it = pending_probes.find(op_id);
+          it != pending_probes.end()) {
+        it->second.task_op = std::move(started);
+        return;
+      }
+    }
+    if (!*done) {
+      started.Cancel();
+    }
+  }
+
   pike::EventLoop& loop;
   Options options;
   std::string resolved_agent_dir{};
@@ -2694,8 +2837,10 @@ struct DaemonServer::Impl {
   std::string in_session_event_key{};
   std::optional<pike::EventLoop::Deadline> idle_sweep_deadline{};
   // Declared in strict RAII teardown order (reverse destruction):
-  // idle_sweep_timer -> clients -> pending_probes -> sessions -> shared_http.
+  // idle_sweep_timer -> clients -> pending_probes -> sessions ->
+  // shared_model_runtime -> shared_http.
   std::unique_ptr<pike::HttpClient> shared_http{};
+  std::unique_ptr<pike::ai::ModelRuntime> shared_model_runtime{};
   std::unordered_map<std::string, std::unique_ptr<ResidentSession>> sessions{};
   std::unordered_map<std::uint64_t, PendingProbeOp> pending_probes{};
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};

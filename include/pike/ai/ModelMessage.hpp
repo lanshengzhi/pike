@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -32,6 +33,15 @@ struct ImageBlock {
   bool operator==(const ImageBlock&) const = default;
 };
 
+// Inline base64-encoded PDF document carried in user messages.
+struct DocumentBlock {
+  std::string media_type{"application/pdf"};
+  std::string data_base64{};
+  std::string filename{};
+  std::optional<std::uint32_t> page_count{};
+  bool operator==(const DocumentBlock&) const = default;
+};
+
 struct ThinkingBlock {
   std::string thinking{};
   std::string signature{};  // Opaque provider signature / replay payload.
@@ -46,7 +56,7 @@ struct ToolUseBlock {
 };
 
 // Mixed multimodal content item for kUser and kTool messages.
-using ContentBlock = std::variant<TextBlock, ImageBlock>;
+using ContentBlock = std::variant<TextBlock, ImageBlock, DocumentBlock>;
 
 // Ordered structured content for multi-block assistant messages.
 using AssistantBlock = std::variant<TextBlock, ThinkingBlock, ToolUseBlock>;

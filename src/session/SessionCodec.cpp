@@ -178,6 +178,19 @@ struct JsonValueCodec<pike::ai::ContentBlock> {
                      writer.Field("mime_type", item.mime_type);
                      writer.EndObject();
                    },
+                   [&](const pike::ai::DocumentBlock& item) {
+                     writer.BeginObject();
+                     writer.Field("type", "document");
+                     writer.Field("media_type", item.media_type);
+                     writer.Field("data_base64", item.data_base64);
+                     if (!item.filename.empty()) {
+                       writer.Field("filename", item.filename);
+                     }
+                     if (item.page_count.has_value()) {
+                       writer.Field("page_count", *item.page_count);
+                     }
+                     writer.EndObject();
+                   },
                },
                val);
   }

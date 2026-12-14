@@ -3074,3 +3074,233 @@ TEST_CASE(
     REQUIRE(usage.has_value());
   }
 }
+
+TEST_CASE(
+    "ModelRuntime: DocumentBlock, input_modalities_provenance, and "
+    "output_schema across all 4 adapters") {
+  SUBCASE("InputModality::kDocument and input_modalities_provenance tiers") {
+    CHECK(InputModalityName(InputModality::kDocument) == "document");
+    CHECK(ParseInputModality("document") == InputModality::kDocument);
+    CHECK(ParseInputModality("DOCUMENT") == InputModality::kDocument);
+
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+
+    LoopbackHttpServer srv(loop, [](std::string_view raw) -> HttpResponseScript {
+      const auto req = pike::testing::ParseRecordedRequest(raw);
+      if (req.target == "/v1/models") {
+        return HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "application/json"}},
+            .chunks = {
+                R"({"data":[{"id":"openrouter/doc-model","architecture":{"input_modalities":["text","image","file"]}},{"id":"openrouter/mod-str","architecture":{"modality":"text+image+file->text"}},{"id":"custom-mystery-9b"}]})"}};
+      }
+      return HttpResponseScript{.status = 404, .chunks = {"not found"}};
+    });
+    REQUIRE(srv.ok());
+
+    RuntimeConfig cfg{};
+    cfg.providers["gw"] = {.protocol = ProviderProtocol::kOpenAiChatCompletions,
+                           .base_url = srv.BaseUrl() + "/v1",
+                           .stored_api_key = "k"};
+    cfg.declared_models["gw"] = {
+        DeclaredModelEntry{.id = "declared-doc",
+                           .input_modalities = {InputModality::kText,
+                                                InputModality::kDocument}},
+    };
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+    const auto rep =
+        RunTaskSync(loop, rt.Catalog().Refresh({.provider = "gw"}));
+    REQUIRE(rep.has_value());
+
+    const auto decl = rt.Catalog().ResolveModel("gw/declared-doc");
+    REQUIRE(decl.has_value());
+    CHECK(decl->SupportsDocumentInput());
+    CHECK_FALSE(decl->SupportsImageInput());
+    CHECK(decl->input_modalities_provenance == MP::kDeclared);
+
+    const auto disc = rt.Catalog().ResolveModel("gw/openrouter/doc-model");
+    REQUIRE(disc.has_value());
+    CHECK(disc->SupportsImageInput());
+    CHECK(disc->SupportsDocumentInput());
+    CHECK(disc->input_modalities_provenance == MP::kDiscovered);
+
+    const auto mod_str = rt.Catalog().ResolveModel("gw/openrouter/mod-str");
+    REQUIRE(mod_str.has_value());
+    CHECK(mod_str->SupportsImageInput());
+    CHECK(mod_str->SupportsDocumentInput());
+    CHECK(mod_str->input_modalities_provenance == MP::kDiscovered);
+
+    const auto heur = rt.Catalog().ResolveModel("gw/claude-sonnet-4-5");
+    REQUIRE(heur.has_value());
+    CHECK(heur->SupportsImageInput());
+    CHECK(heur->SupportsDocumentInput());
+    CHECK(heur->input_modalities_provenance == MP::kHeuristic);
+
+    const auto unk = rt.Catalog().ResolveModel("gw/custom-mystery-9b");
+    REQUIRE(unk.has_value());
+    CHECK(unk->input_modalities_provenance == MP::kUnknown);
+  }
+
+  SUBCASE("DocumentBlock and output_schema wire encoding on all 4 adapters") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+
+    std::string captured_body;
+    std::deque<HttpResponseScript> q;
+    LoopbackHttpServer srv(
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          captured_body = pike::testing::ParseRecordedRequest(raw).body;
+          REQUIRE_FALSE(q.empty());
+          auto resp = std::move(q.front());
+          q.pop_front();
+          return resp;
+        });
+    REQUIRE(srv.ok());
+
+    RuntimeConfig cfg = FourProtoCfg(srv.BaseUrl(), /*gw_v1=*/true);
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    const std::string schema_str =
+        R"({"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false})";
+    auto make_doc_req = [&](std::string model,
+                            ThinkingLevel thinking = ThinkingLevel::kOff) {
+      InferenceRequest req{};
+      req.model = std::move(model);
+      req.thinking = thinking;
+      req.output_schema = OutputSchema{
+          .name = "review_summary",
+          .json_schema = schema_str,
+          .strict = true,
+      };
+      ModelMessage msg{.role = MessageRole::kUser, .content = "Summarize"};
+      msg.content_blocks.push_back(TextBlock{.text = "Summarize"});
+      msg.content_blocks.push_back(DocumentBlock{
+          .media_type = "application/pdf",
+          .data_base64 = "JVBERi0xLjc=",
+          .filename = "spec.pdf",
+          .page_count = 2U,
+      });
+      req.messages.push_back(std::move(msg));
+      return req;
+    };
+
+    // 1. Anthropic with adaptive thinking + output_schema merged in one
+    //    `output_config` object AND native `document` block.
+    q.push_back(sse::SseResponse(
+        {"event: message_start\ndata: "
+         R"({"type":"message_start","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":1}}})"
+         "\n\nevent: message_delta\ndata: "
+         R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}})"
+         "\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"}));
+    REQUIRE(
+        StreamSync(loop, rt,
+                   make_doc_req("ant/claude-sonnet-4-6", ThinkingLevel::kHigh))
+            .has_value());
+    {
+      const auto doc = pike::json::ParseDoc(captured_body);
+      REQUIRE(doc.has_value());
+      const auto root = doc->Root();
+      CHECK(root.Find("thinking").GetString("type") == "adaptive");
+      const auto oc = root.Find("output_config");
+      REQUIRE(oc.IsObject());
+      CHECK(oc.GetString("effort") == "high");
+      const auto fmt = oc.Find("format");
+      REQUIRE(fmt.IsObject());
+      CHECK(fmt.GetString("type") == "json_schema");
+      CHECK(fmt.Find("schema").GetString("type") == "object");
+
+      const auto content = root.Find("messages").At(0).Find("content");
+      REQUIRE(content.IsArray());
+      REQUIRE(content.Size() == 2U);
+      const auto dblk = content.At(1);
+      CHECK(dblk.GetString("type") == "document");
+      CHECK(dblk.GetString("title") == "spec.pdf");
+      CHECK(dblk.Find("source").GetString("type") == "base64");
+      CHECK(dblk.Find("source").GetString("media_type") == "application/pdf");
+      CHECK(dblk.Find("source").GetString("data") == "JVBERi0xLjc=");
+    }
+
+    // 2. OpenAI Responses: `input_file` + `text.format`.
+    q.push_back(sse::SseResponse(
+        {"event: response.completed\ndata: "
+         R"({"type":"response.completed","response":{"id":"r1","usage":{"input_tokens":10,"output_tokens":5}}})"
+         "\n\n"}));
+    REQUIRE(StreamSync(loop, rt, make_doc_req("oai/gpt-5")).has_value());
+    {
+      const auto doc = pike::json::ParseDoc(captured_body);
+      REQUIRE(doc.has_value());
+      const auto root = doc->Root();
+      const auto fmt = root.Find("text").Find("format");
+      REQUIRE(fmt.IsObject());
+      CHECK(fmt.GetString("type") == "json_schema");
+      CHECK(fmt.GetString("name") == "review_summary");
+      CHECK(fmt.GetBool("strict") == true);
+      CHECK(fmt.Find("schema").GetString("type") == "object");
+
+      const auto content = root.Find("input").At(0).Find("content");
+      REQUIRE(content.IsArray());
+      REQUIRE(content.Size() == 2U);
+      const auto fblk = content.At(1);
+      CHECK(fblk.GetString("type") == "input_file");
+      CHECK(fblk.GetString("filename") == "spec.pdf");
+      CHECK(fblk.GetString("file_data") ==
+            "data:application/pdf;base64,JVBERi0xLjc=");
+    }
+
+    // 3. Gemini: `inlineData` + `generationConfig.responseMimeType` /
+    //    `responseJsonSchema`.
+    q.push_back(sse::SseResponse(
+        {"data: "
+         R"({"candidates":[{"content":{"parts":[{"text":"{\"summary\":\"ok\"}"}]},"finishReason":"STOP"}]})"
+         "\n\n"}));
+    REQUIRE(
+        StreamSync(loop, rt, make_doc_req("gem/gemini-2.5-pro")).has_value());
+    {
+      const auto doc = pike::json::ParseDoc(captured_body);
+      REQUIRE(doc.has_value());
+      const auto root = doc->Root();
+      const auto gc = root.Find("generationConfig");
+      REQUIRE(gc.IsObject());
+      CHECK(gc.GetString("responseMimeType") == "application/json");
+      CHECK(gc.Find("responseJsonSchema").GetString("type") == "object");
+
+      const auto parts = root.Find("contents").At(0).Find("parts");
+      REQUIRE(parts.IsArray());
+      REQUIRE(parts.Size() == 2U);
+      const auto inline_data = parts.At(1).Find("inlineData");
+      REQUIRE(inline_data.IsObject());
+      CHECK(inline_data.GetString("mimeType") == "application/pdf");
+      CHECK(inline_data.GetString("data") == "JVBERi0xLjc=");
+    }
+
+    // 4. OpenAI Chat Completions: graceful text downgrade for DocumentBlock +
+    //    `response_format.json_schema`.
+    q.push_back(sse::SseResponse(
+        {"data: "
+         R"({"choices":[{"delta":{"content":"{\"summary\":\"ok\"}"},"finish_reason":"stop"}]})"
+         "\n\ndata: [DONE]\n\n"}));
+    REQUIRE(StreamSync(loop, rt, make_doc_req("gw/my-model")).has_value());
+    {
+      const auto doc = pike::json::ParseDoc(captured_body);
+      REQUIRE(doc.has_value());
+      const auto root = doc->Root();
+      const auto rf = root.Find("response_format");
+      REQUIRE(rf.IsObject());
+      CHECK(rf.GetString("type") == "json_schema");
+      const auto js = rf.Find("json_schema");
+      REQUIRE(js.IsObject());
+      CHECK(js.GetString("name") == "review_summary");
+      CHECK(js.GetBool("strict") == true);
+      CHECK(js.Find("schema").GetString("type") == "object");
+
+      const auto content = root.Find("messages").At(0).Find("content");
+      REQUIRE(content.IsArray());
+      REQUIRE(content.Size() == 2U);
+      CHECK(content.At(1).GetString("type") == "text");
+      CHECK(content.At(1).GetString("text") ==
+            "[PDF attachment: spec.pdf (not natively supported on chat "
+            "completions)]");
+    }
+  }
+}
