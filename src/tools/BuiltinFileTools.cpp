@@ -1623,7 +1623,9 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   auto model_view =
       options.structured_content
           ? read_kernel::RenderScriptReadJson(*projected, kernel_req)
-          : read_kernel::RenderModelView(*projected, kernel_req);
+          : (options.raw_script_text
+                 ? read_kernel::RenderScriptReadRawText(*projected, kernel_req)
+                 : read_kernel::RenderModelView(*projected, kernel_req));
   if (!model_view.has_value()) {
     return FailOutcome(request, std::move(model_view.error()));
   }

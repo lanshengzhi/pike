@@ -1862,4 +1862,53 @@ TEST_CASE("ToolPipeline: edit argument tolerance and read-aware bash spill") {
     CHECK(link_outs[0].success);
     CHECK(link_outs[1].success);
   }
+
+  SUBCASE(
+      "parallel work-stealing grep/find, regex prefilter soundness, and glob "
+      "subtree pruning") {
+    ToolHarness h;
+    h.Write(".gitignore", "ignored_dir/\n");
+    h.Write("ignored_dir/skip.ts", "export function hiddenFn() {}\n");
+    for (int i = 0; i < 6; ++i) {
+      const std::string pkg = "packages/p" + std::to_string(i);
+      h.Write(pkg + "/src/mod.ts", "export async function handler_" +
+                                       std::to_string(i) +
+                                       "() {}\n"
+                                       "const alt = \"foo_" +
+                                       std::to_string(i) +
+                                       "\";\n"
+                                       "const opt = \"ac\";\n");
+      h.Write(pkg + "/src/mod.test.ts",
+              "test('t" + std::to_string(i) + "', () => {});\n");
+    }
+    h.Write("docs/guide.test.ts", "should be pruned by packages/** glob\n");
+
+    // Regex with required literal prefilter ("function").
+    const auto rx_fn = h.Call(
+        "grep",
+        R"({"pattern":"export\\s+(async\\s+)?function\\s+handler_[0-9]+\\("})");
+    REQUIRE(rx_fn.success);
+    CheckContainsAll(rx_fn.content, {"packages/p0/src/mod.ts:1: ",
+                                     "packages/p5/src/mod.ts:1: "});
+    CheckLacks(rx_fn.content, "ignored_dir");
+
+    // Top-level alternation must NOT drop matches via prefilter.
+    const auto rx_alt = h.Call("grep", R"({"pattern":"handler_0|foo_5"})");
+    REQUIRE(rx_alt.success);
+    CheckContainsAll(rx_alt.content, {"packages/p0/src/mod.ts:1: ",
+                                      "packages/p5/src/mod.ts:2: "});
+
+    // Optional quantifier ('b?') must NOT drop "ac".
+    const auto rx_opt = h.Call("grep", R"({"pattern":"ab?c"})");
+    REQUIRE(rx_opt.success);
+    CheckHas(rx_opt.content, "packages/p0/src/mod.ts:3: ");
+
+    // Leading-segment glob pruning excludes docs/ and keeps packages/** tests.
+    const auto find_tests =
+        h.Call("find", R"({"pattern":"packages/**/src/**/*.test.ts"})");
+    REQUIRE(find_tests.success);
+    CheckContainsAll(find_tests.content, {"packages/p0/src/mod.test.ts",
+                                          "packages/p5/src/mod.test.ts"});
+    CheckLacks(find_tests.content, "docs/guide.test.ts");
+  }
 }

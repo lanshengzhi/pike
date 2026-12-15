@@ -858,19 +858,19 @@ void WriteReadLabel(pike::json::Writer& w, const pike::session::ReadLabel& l) {
   w.EndObject();
 }
 
-std::vector<std::string> CollectRetainedTurnIds(
-    const pike::session::ReadModelBase& snap) {
-  std::vector<std::string> out;
+void WriteRetainedTurnIds(pike::json::Writer& w,
+                          const pike::session::ReadModelBase& snap) {
+  w.BeginArray("retained_turn_ids");
   std::unordered_set<std::string_view> seen;
   for (const pike::session::ReadRecord* rec :
        pike::session::ActiveLineageRecords(snap)) {
     if (rec != nullptr && rec->turn_id.has_value() && !rec->turn_id->empty()) {
       if (seen.insert(*rec->turn_id).second) {
-        out.push_back(*rec->turn_id);
+        w.Elem(*rec->turn_id);
       }
     }
   }
-  return out;
+  w.EndArray();
 }
 
 void WriteReadModelSnapshot(pike::json::Writer& w,
@@ -900,7 +900,7 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   w.Field("status", SessionStatusName(snap.status));
   w.Field("active_cursor", snap.active_cursor);
   w.Field("record_count", snap.records.size());
-  w.StrArrayField("retained_turn_ids", CollectRetainedTurnIds(snap));
+  WriteRetainedTurnIds(w, snap);
   w.Field("unsupported_record_count", snap.unsupported_record_count);
   w.Field("has_deferred_prefix", snap.has_deferred_prefix);
   w.Field("has_committed_genesis", snap.has_committed_genesis);
@@ -2203,7 +2203,7 @@ struct HostSessionEndpoint::Impl {
         }
         if (!weak.Alive()) return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("revision", snap.revision);
         w.Field("history_projection",
@@ -2223,7 +2223,7 @@ struct HostSessionEndpoint::Impl {
         }
         if (!weak.Alive()) return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("revision", snap.revision);
         w.Field("history_projection",
@@ -2278,7 +2278,7 @@ struct HostSessionEndpoint::Impl {
         }
         if (!weak.Alive()) return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       const auto active_model = channel.Models().Catalog().ResolveModel(
           snap.model.empty() ? std::string_view{}
                              : std::string_view{snap.model});
@@ -2316,7 +2316,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "get_available_models") {
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       const auto models = channel.Models().Catalog().AvailableModels();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("active_provider", snap.provider);
@@ -2329,7 +2329,7 @@ struct HostSessionEndpoint::Impl {
     }
 
     if (cmd == "get_available_thinking_levels") {
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       const auto levels =
           channel.Models().Catalog().AvailableThinkingLevels(snap.model);
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
@@ -2412,7 +2412,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("queued", was_running);
         if (!was_running && !snap.active_turn_id.empty()) {
@@ -2449,7 +2449,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         if (!snap.active_turn_id.empty()) {
           w.Field("turn_id", snap.active_turn_id);
@@ -2497,7 +2497,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("provider", snap.provider);
         w.Field("model", snap.model);
@@ -2516,7 +2516,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, res.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("switched", res->has_value());
         w.Field("provider", snap.provider);
@@ -2609,7 +2609,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("cache_retention", snap.cache_retention);
         w.Field("prompt_cache_scope", snap.prompt_cache_scope);
@@ -2893,7 +2893,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("steering_mode", snap.steering_mode);
         w.Field("follow_up_mode", snap.follow_up_mode);
@@ -3093,7 +3093,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("session_id", snap.session_id);
         w.Field("session_locator", snap.session_locator);
@@ -3122,7 +3122,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("session_id", snap.session_id);
         w.Field("session_locator", snap.session_locator);
@@ -3149,7 +3149,7 @@ struct HostSessionEndpoint::Impl {
           pike::ErrorCode::kInvalidArgument,
           "'source_key' is only supported when connected to a Resident Daemon");
     }
-    const auto snap = channel.Snapshot();
+    const auto& snap = channel.Snapshot();
     bool matches_attached = false;
     if (!snap.session_locator.empty()) {
       std::error_code ec1;
@@ -3253,7 +3253,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("session_id", snap.session_id);
         w.Field("session_locator", snap.session_locator);
@@ -3301,7 +3301,7 @@ struct HostSessionEndpoint::Impl {
         SendError(env.id, cmd, st.error());
         return;
       }
-      const auto snap = channel.Snapshot();
+      const auto& snap = channel.Snapshot();
       SendOk(env.id, cmd, [&](pike::json::Writer& w) {
         w.Field("session_id", snap.session_id);
         w.Field("session_locator", snap.session_locator);

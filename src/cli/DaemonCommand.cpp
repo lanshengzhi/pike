@@ -1617,7 +1617,7 @@ struct DaemonServer::Impl {
                             "' is busy (already attached to another client)");
     }
 
-    const auto snap = sess->channel->Snapshot();
+    const auto& snap = sess->channel->Snapshot();
     PIKE_TRY(pike::frontend::CheckSessionReuseCompatibility(
         sess->creation_spec, spec,
         pike::frontend::SessionReuseTarget{
@@ -1850,7 +1850,7 @@ struct DaemonServer::Impl {
     sess->active_run.reset();
     sess->attached_client_id.reset();
     TouchSession(*sess);
-    const auto snap = sess->channel->Snapshot();
+    const auto& snap = sess->channel->Snapshot();
     const std::string_view status =
         finished->outcome == pike::session::RunOutcome::kCompleted ? "completed"
         : finished->outcome == pike::session::RunOutcome::kAborted ? "aborted"
@@ -1940,7 +1940,7 @@ struct DaemonServer::Impl {
         PendingRun run = std::move(*active);
         active.reset();
         it2->second->attached_client_id.reset();
-        const auto snap = it2->second->channel->Snapshot();
+        const auto& snap = it2->second->channel->Snapshot();
         SendLine(run.client_id,
                  daemon_detail::MakeOkResponse(
                      run.request_id, "daemon_run", [&](pike::json::Writer& w) {
@@ -2214,7 +2214,7 @@ struct DaemonServer::Impl {
     client.host_ephemeral_session = ephemeral;
     client.host_session_key = key;
 
-    const auto snap = sess.channel->Snapshot();
+    const auto& snap = sess.channel->Snapshot();
     const std::string ack = daemon_detail::MakeOkResponse(
         req.id, "daemon_attach", [&](pike::json::Writer& w) {
           w.Field("key", key);
@@ -2396,7 +2396,7 @@ struct DaemonServer::Impl {
                   if (s->channel->Snapshot().has_deferred_prefix) {
                     (void)s->channel->EnsureFullHistoryLoaded();
                   }
-                  const auto snap = s->channel->Snapshot();
+                  const auto& snap = s->channel->Snapshot();
                   const auto idle_ms = std::max<std::int64_t>(
                       0, std::chrono::duration_cast<std::chrono::milliseconds>(
                              pike::EventLoop::Now() - s->last_activity_at)
@@ -2471,7 +2471,7 @@ struct DaemonServer::Impl {
         TouchSession(*sit->second);
       }
       ScheduleIdleSweep();
-      const auto snap = sit->second->channel->Snapshot();
+      const auto& snap = sit->second->channel->Snapshot();
       SendLine(cid,
                daemon_detail::MakeOkResponse(
                    req.id, "daemon_open_session", [&](pike::json::Writer& w) {

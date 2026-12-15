@@ -100,6 +100,7 @@ class OutputShaper {
 
     bool FailErrno(std::string_view prefix, int err_no);
     bool WriteAllToFd(int raw_fd, std::string_view data);
+    bool FlushBuffer();
     bool Materialize(std::string_view initial_content);
     void Append(std::string_view data);
     void MarkBinary() noexcept;
@@ -108,6 +109,7 @@ class OutputShaper {
 
     RollingSpillConfig config{};
     pike::UniqueFd fd{};
+    std::string write_buf{};
     std::optional<std::string> spill_path{};
     std::optional<std::string> spill_error{};
     bool materialized{false};

@@ -275,6 +275,98 @@ void OffloadPool::RunParallelSlices(
   }
 }
 
+struct ParallelWorkQueue::Impl {
+  std::mutex mu{};
+  std::condition_variable cv{};
+  std::deque<std::shared_ptr<void>> q{};
+  std::size_t busy{0};
+  bool done{false};
+  std::atomic<bool> shared_empty{true};
+  std::atomic<bool> stop{false};
+  std::atomic<bool> cancelled{false};
+};
+
+ParallelWorkQueue::ParallelWorkQueue() : impl_(std::make_unique<Impl>()) {}
+
+ParallelWorkQueue::~ParallelWorkQueue() = default;
+
+void ParallelWorkQueue::PushInitial(std::shared_ptr<void> item) {
+  impl_->q.push_back(std::move(item));
+  impl_->shared_empty.store(impl_->q.empty(), std::memory_order_relaxed);
+}
+
+void ParallelWorkQueue::RequestStop() {
+  impl_->stop.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->done = true;
+  }
+  impl_->cv.notify_all();
+}
+
+void ParallelWorkQueue::RequestCancel() {
+  impl_->cancelled.store(true, std::memory_order_release);
+  RequestStop();
+}
+
+bool ParallelWorkQueue::ShouldStop() const noexcept {
+  return impl_->stop.load(std::memory_order_acquire) ||
+         impl_->cancelled.load(std::memory_order_acquire);
+}
+
+bool ParallelWorkQueue::WasCancelled() const noexcept {
+  return impl_->cancelled.load(std::memory_order_acquire);
+}
+
+void ParallelWorkQueue::MaybeSpill(
+    std::vector<std::shared_ptr<void>>& local_stack) {
+  if (local_stack.size() <= 1U ||
+      !impl_->shared_empty.load(std::memory_order_relaxed) || ShouldStop()) {
+    return;
+  }
+  const std::size_t spill = local_stack.size() / 2U;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->done) {
+      for (std::size_t i = 0U; i < spill; ++i) {
+        impl_->q.push_back(std::move(local_stack.back()));
+        local_stack.pop_back();
+      }
+      impl_->shared_empty.store(impl_->q.empty(), std::memory_order_relaxed);
+    }
+  }
+  impl_->cv.notify_all();
+}
+
+bool ParallelWorkQueue::PopInitialOrWait(std::shared_ptr<void>& out_item,
+                                         bool& holding_busy) {
+  std::unique_lock<std::mutex> lk(impl_->mu);
+  if (holding_busy) {
+    --impl_->busy;
+    holding_busy = false;
+    if (impl_->q.empty() && impl_->busy == 0U) {
+      impl_->done = true;
+      impl_->cv.notify_all();
+      return false;
+    }
+  }
+  impl_->cv.wait(lk, [&]() {
+    return impl_->done || !impl_->q.empty() || impl_->busy == 0U;
+  });
+  if (impl_->done || ShouldStop()) return false;
+  if (impl_->q.empty()) {
+    impl_->done = true;
+    impl_->cv.notify_all();
+    return false;
+  }
+  out_item = std::move(impl_->q.front());
+  impl_->q.pop_front();
+  impl_->shared_empty.store(impl_->q.empty(), std::memory_order_relaxed);
+  ++impl_->busy;
+  holding_busy = true;
+  return true;
+}
+
 EventLoop& OffloadPool::Loop() const noexcept { return impl_->loop; }
 
 void OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,

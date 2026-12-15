@@ -1909,10 +1909,12 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
         std::get<detail::FindParams>(validated.args).structured) ||
        (validated.spec->kind == detail::ToolKind::kGrep &&
         std::get<detail::GrepParams>(validated.args).structured));
-  ToolOutcome outcome = co_await ImplT::RunToolBody(
-      owner, validated, bash_env,
-      {.supports_image_input = false, .structured_content = structured_read},
-      std::move(token));
+  ToolOutcome outcome =
+      co_await ImplT::RunToolBody(owner, validated, bash_env,
+                                  {.supports_image_input = false,
+                                   .structured_content = structured_read,
+                                   .raw_script_text = !structured_read},
+                                  std::move(token));
 
   if ((structured_read || structured_search) && outcome.success) {
     co_return codemode::HostReply{

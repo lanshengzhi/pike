@@ -304,6 +304,8 @@ void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
 
 [[nodiscard]] pike::Result<std::string> RenderModelView(
     const ReadOutcome& outcome, const ReadRequest& request);
+[[nodiscard]] pike::Result<std::string> RenderScriptReadRawText(
+    const ReadOutcome& outcome, const ReadRequest& request);
 [[nodiscard]] pike::Result<std::string> RenderStructuredJson(
     const ReadOutcome& outcome, const ReadRequest& request);
 [[nodiscard]] pike::Result<std::string> RenderScriptReadJson(

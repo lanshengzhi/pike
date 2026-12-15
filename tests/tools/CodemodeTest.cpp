@@ -862,26 +862,38 @@ TEST_CASE("Codemode: structured read lists directory entries and cursors") {
   CHECK(remaining[0].GetBool("is_dir") == false);
 }
 
-TEST_CASE("Codemode: structured read is opt-in and uses workspace paths") {
+TEST_CASE(
+    "Codemode: structured read is opt-in and default read returns raw text") {
   ToolHarness h;
   h.Write("nested/value.txt", "alpha\nbeta\n");
+  h.Write("nested/pkg.json", "{\"name\":\"pike\",\"lines\":2}\n");
 
   const auto out = h.CodeJson(R"JS(
+    const implicit = await tools.read({ path: "nested/value.txt" });
+    const explicitFalse = await tools.read({
+      path: "nested/value.txt", structured: false
+    });
+    const parsed = JSON.parse(await tools.read({ path: "nested/pkg.json" }));
     return {
-      implicit: await tools.read({ path: "nested/value.txt" }),
-      explicitFalse: await tools.read({
-        path: "nested/value.txt", structured: false
-      })
+      implicit,
+      explicitFalse,
+      lineCount: implicit.split("\n").length,
+      pkgName: parsed.name
     };
   )JS");
-  constexpr std::string_view kLegacy =
-      "File: nested/value.txt (lines 1-2 of 2)\n"
-      "1\xE2\x86\x92"
-      "alpha\n"
-      "2\xE2\x86\x92"
-      "beta\n";
-  CHECK(out.GetString("implicit") == kLegacy);
-  CHECK(out.GetString("explicitFalse") == kLegacy);
+  CHECK(out.GetString("implicit") == "alpha\nbeta");
+  CHECK(out.GetString("explicitFalse") == "alpha\nbeta");
+  CHECK(out.GetInt64("lineCount") == 2);
+  CHECK(out.GetString("pkgName") == "pike");
+
+  // Direct top-level read still renders header + line numbers for LLM editing.
+  const auto direct = h.Read(R"({"path":"nested/value.txt"})");
+  REQUIRE(direct.success);
+  CheckContainsAll(direct.content, {"File: nested/value.txt (lines 1-2 of 2)",
+                                    "1\xE2\x86\x92"
+                                    "alpha\n",
+                                    "2\xE2\x86\x92"
+                                    "beta\n"});
 
   const auto top_level =
       h.Read(R"({"path":"nested/value.txt","structured":true})");

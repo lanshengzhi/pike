@@ -14,8 +14,35 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace pike {
+
+// Bounded work-stealing queue for parallel CPU/filesystem fan-out driven via
+// `OffloadPool::RunParallelSlices`. Threading primitives stay confined to
+// `OffloadPool.cpp`.
+class ParallelWorkQueue {
+ public:
+  ParallelWorkQueue();
+  ~ParallelWorkQueue();
+
+  ParallelWorkQueue(const ParallelWorkQueue&) = delete;
+  ParallelWorkQueue& operator=(const ParallelWorkQueue&) = delete;
+  ParallelWorkQueue(ParallelWorkQueue&&) = delete;
+  ParallelWorkQueue& operator=(ParallelWorkQueue&&) = delete;
+
+  void PushInitial(std::shared_ptr<void> item);
+  void MaybeSpill(std::vector<std::shared_ptr<void>>& local_stack);
+  bool PopInitialOrWait(std::shared_ptr<void>& out_item, bool& holding_busy);
+  void RequestStop();
+  void RequestCancel();
+  [[nodiscard]] bool ShouldStop() const noexcept;
+  [[nodiscard]] bool WasCancelled() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 namespace detail {
 

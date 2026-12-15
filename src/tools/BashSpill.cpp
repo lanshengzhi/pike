@@ -46,7 +46,8 @@ constexpr std::size_t kMaxRecycledLineCapacity = std::size_t{4} * 1024U;
 constexpr std::size_t kMaxSanitizerPendingLineBytes = std::size_t{16} * 1024U;
 constexpr std::size_t kMaxCsiBytes = 256U;
 constexpr std::size_t kMaxOscBytes = 8192U;
-constexpr std::size_t kDeferredTailCompactBytes = std::size_t{512} * 1024U;
+constexpr std::size_t kDeferredTailCompactBytes = std::size_t{1024} * 1024U;
+constexpr std::size_t kSpillWriteBufferBytes = std::size_t{256} * 1024U;
 constexpr std::string_view kSpillEmDash = "\xE2\x80\x94";
 
 [[nodiscard]] std::size_t CleanAsciiGroundPrefixLen(const char* data,
@@ -80,8 +81,9 @@ constexpr std::string_view kSpillEmDash = "\xE2\x80\x94";
   return i;
 }
 
-[[nodiscard]] std::uint64_t CountNewlinesFast(const char* data,
-                                              std::size_t len) noexcept {
+[[nodiscard]] std::uint64_t CountNewlinesFast(std::string_view sv) noexcept {
+  const char* data = sv.data();
+  const std::size_t len = sv.size();
   std::uint64_t count = 0U;
   std::size_t i = 0U;
 #if defined(__SSE2__)
@@ -355,23 +357,23 @@ read_kernel::CodepointSlice SliceUtf8SuffixToBudget(
   };
 }
 
+constexpr std::array<std::string_view, 11> kErrorAnchorMarkers{{
+    "error:",
+    "ERROR:",
+    "FAILED",
+    "FAIL:",
+    "Assertion ",
+    "Traceback (most recent call last):",
+    "panic:",
+    "panicked at ",
+    "Segmentation fault",
+    "AddressSanitizer",
+    "UndefinedBehaviorSanitizer",
+}};
+
 bool LooksLikeErrorAnchorLine(std::string_view line) noexcept {
   if (line.empty()) return false;
-  static constexpr std::array<std::string_view, 12> kMarkers{{
-      "error:",
-      "ERROR:",
-      "fatal error:",
-      "FAILED",
-      "FAIL:",
-      "Assertion ",
-      "Traceback (most recent call last):",
-      "panic:",
-      "panicked at ",
-      "Segmentation fault",
-      "AddressSanitizer",
-      "UndefinedBehaviorSanitizer",
-  }};
-  for (const std::string_view marker : kMarkers) {
+  for (const std::string_view marker : kErrorAnchorMarkers) {
     if (line.find(marker) != std::string_view::npos) {
       return true;
     }
@@ -381,21 +383,19 @@ bool LooksLikeErrorAnchorLine(std::string_view line) noexcept {
 
 std::optional<std::uint64_t> FindFirstErrorLineInSpan(
     std::string_view text, std::uint64_t start_line_1based) noexcept {
-  std::uint64_t line_no = start_line_1based;
-  std::size_t pos = 0U;
-  while (pos < text.size()) {
-    const std::size_t nl = text.find('\n', pos);
-    const std::string_view line = nl == std::string_view::npos
-                                      ? text.substr(pos)
-                                      : text.substr(pos, nl - pos);
-    if (LooksLikeErrorAnchorLine(line)) {
-      return line_no;
+  if (text.empty()) return std::nullopt;
+  std::size_t earliest = std::string_view::npos;
+  for (const std::string_view marker : kErrorAnchorMarkers) {
+    const std::string_view window =
+        earliest == std::string_view::npos ? text : text.substr(0U, earliest);
+    const std::size_t pos = window.find(marker);
+    if (pos != std::string_view::npos) {
+      earliest = pos;
+      if (earliest == 0U) break;
     }
-    if (nl == std::string_view::npos) break;
-    pos = nl + 1U;
-    ++line_no;
   }
-  return std::nullopt;
+  if (earliest == std::string_view::npos) return std::nullopt;
+  return start_line_1based + CountNewlinesFast(text.substr(0U, earliest));
 }
 
 std::string FormatTruncationHint(
@@ -648,6 +648,17 @@ bool OutputShaper::RollingSpillSink::WriteAllToFd(int raw_fd,
          FailErrno("failed writing spill file: ", err_no);
 }
 
+bool OutputShaper::RollingSpillSink::FlushBuffer() {
+  if (write_buf.empty()) return true;
+  if (!fd.Valid()) {
+    write_buf.clear();
+    return false;
+  }
+  const bool ok = WriteAllToFd(fd.Get(), write_buf);
+  write_buf.clear();
+  return ok;
+}
+
 bool OutputShaper::RollingSpillSink::Materialize(
     std::string_view initial_content) {
   if (binary || spill_error.has_value()) return false;
@@ -691,14 +702,30 @@ void OutputShaper::RollingSpillSink::Append(std::string_view data) {
   if (!materialized || binary || spill_error.has_value() || data.empty()) {
     return;
   }
-  if (!WriteAllToFd(fd.Get(), data)) {
-    (void)fd.Close();
-    materialized = false;
-    return;
+  if (!write_buf.empty() &&
+      write_buf.size() + data.size() >= kSpillWriteBufferBytes) {
+    if (!FlushBuffer()) {
+      (void)fd.Close();
+      materialized = false;
+      return;
+    }
+  }
+  if (data.size() >= kSpillWriteBufferBytes) {
+    if (!WriteAllToFd(fd.Get(), data)) {
+      (void)fd.Close();
+      materialized = false;
+      return;
+    }
+  } else {
+    if (write_buf.capacity() < kSpillWriteBufferBytes) {
+      write_buf.reserve(kSpillWriteBufferBytes);
+    }
+    write_buf.append(data);
   }
   file_size += data.size();
   if (config.compact_watermark_bytes > 0U &&
       file_size >= config.compact_watermark_bytes && !Compact()) {
+    write_buf.clear();
     (void)fd.Close();
     materialized = false;
   }
@@ -706,6 +733,7 @@ void OutputShaper::RollingSpillSink::Append(std::string_view data) {
 
 void OutputShaper::RollingSpillSink::MarkBinary() noexcept {
   binary = true;
+  write_buf.clear();
   (void)fd.Close();
   if (spill_path.has_value() && !spill_path->empty()) {
     std::error_code ec;
@@ -716,11 +744,22 @@ void OutputShaper::RollingSpillSink::MarkBinary() noexcept {
   file_size = 0U;
 }
 
-void OutputShaper::RollingSpillSink::Finish() noexcept { (void)fd.Close(); }
+void OutputShaper::RollingSpillSink::Finish() noexcept {
+  if (materialized && !binary && !spill_error.has_value() &&
+      !write_buf.empty()) {
+    if (!FlushBuffer()) {
+      materialized = false;
+    }
+  }
+  write_buf.clear();
+  write_buf.shrink_to_fit();
+  (void)fd.Close();
+}
 
 bool OutputShaper::RollingSpillSink::Compact() {
   if (!fd || !spill_path.has_value()) return false;
-  const std::string& target_path = *spill_path;
+  const std::string target_path = *spill_path;
+  if (!FlushBuffer()) return false;
   const std::uint64_t head_end =
       preserved_head_end > 0U
           ? std::min(preserved_head_end, file_size)
@@ -1035,7 +1074,8 @@ void OutputShaper::CompactDeferredTail() const {
     first_error_line_ = FindFirstErrorLineInSpan(
         std::string_view{base, cut_pos}, total_lines_ + 1U);
   }
-  const std::uint64_t dropped_lines = CountNewlinesFast(base, cut_pos);
+  const std::uint64_t dropped_lines =
+      CountNewlinesFast(std::string_view{base, cut_pos});
   tail_.Clear();
   total_lines_ += dropped_lines;
   deferred_tail_.erase(0U, cut_pos);

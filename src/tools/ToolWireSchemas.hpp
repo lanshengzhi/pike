@@ -181,6 +181,7 @@ struct ReadExecutionOptions {
   std::optional<std::uint32_t> max_image_dimension{};
   std::optional<std::size_t> max_image_base64_bytes{};
   bool structured_content{false};
+  bool raw_script_text{false};
 };
 
 [[nodiscard]] pike::Result<std::optional<DeviceInode>> InspectFileTarget(

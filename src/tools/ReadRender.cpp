@@ -364,6 +364,76 @@ pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
       outcome.content);
 }
 
+pike::Result<std::string> RenderScriptReadRawText(
+    const ReadOutcome& outcome, const ReadRequest& raw_request) {
+  const ReadRequest req = NormalizeReadRequest(raw_request);
+  const std::string path = EffectiveDisplayPath(outcome, req);
+  return std::visit(
+      pike::Overloaded{
+          [&](const ImageProjection&) -> pike::Result<std::string> {
+            return RenderModelView(outcome, raw_request);
+          },
+          [&](const PdfProjection&) -> pike::Result<std::string> {
+            return RenderModelView(outcome, raw_request);
+          },
+          [&](const DirectoryProjection& dir) -> pike::Result<std::string> {
+            if (dir.past_end || dir.entries.empty()) {
+              return RenderModelView(outcome, raw_request);
+            }
+            std::string out;
+            for (std::size_t i = 0U; i < dir.entries.size(); ++i) {
+              if (i > 0U) out.push_back('\n');
+              out += SanitizeUtf8(dir.entries[i]);
+            }
+            if (const std::string cont =
+                    FormatContinuationFooter(dir.stop, req, "Entry");
+                !cont.empty()) {
+              if (!out.empty()) out += "\n\n";
+              out += cont;
+            }
+            return out;
+          },
+          [&](const TextProjection& text) -> pike::Result<std::string> {
+            if (std::holds_alternative<EmptyFile>(text.stop)) {
+              return std::string{};
+            }
+            if (text.past_eof == PastEofKind::kAtEof) {
+              return FormatTextHeader(outcome, text, path);
+            }
+            std::string out;
+            if (!text.page.lines.empty()) {
+              out.reserve(text.page.arena.size() + text.page.lines.size());
+              for (std::size_t i = 0U; i < text.page.lines.size(); ++i) {
+                if (i > 0U) out.push_back('\n');
+                const LineSlice& s = text.page.lines[i];
+                out.append(text.page.arena, s.byte_offset, s.byte_len);
+                if (s.soft_truncated_kept_chars > 0U) {
+                  pike::StrAppend(
+                      out, {" ... [line truncated at ",
+                            std::to_string(s.soft_truncated_kept_chars),
+                            " chars; inspect full line with bash/jq/python]"});
+                }
+              }
+            }
+            const auto unknown_scan =
+                !text.total_lines.has_value()
+                    ? std::optional<std::pair<
+                          std::uint64_t, std::uint64_t>>{{text.bytes_scanned,
+                                                          outcome.identity
+                                                              .size}}
+                    : std::nullopt;
+            if (const std::string cont = FormatContinuationFooter(
+                    text.stop, req, "Line", unknown_scan);
+                !cont.empty()) {
+              if (!out.empty()) out += "\n\n";
+              out += cont;
+            }
+            return out;
+          },
+      },
+      outcome.content);
+}
+
 pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
                                                const ReadRequest& raw_request) {
   const ReadRequest req = NormalizeReadRequest(raw_request);
