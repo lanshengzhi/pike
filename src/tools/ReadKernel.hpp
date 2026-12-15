@@ -42,7 +42,7 @@ struct ReadArgs {
             {.description =
                  "Maximum number of lines or directory entries to read "
                  "(default: 2000)",
-             .minimum = 0}),
+             .minimum = 1}),
         pike::json::Field(
             "structured", &ReadArgs::structured,
             {.description =

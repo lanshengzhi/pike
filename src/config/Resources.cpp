@@ -1148,23 +1148,33 @@ std::string BuildRulesSectionBody(
     body += "- " + norm;
   };
   const bool has_bash = HasToolName(declared_tools, "bash");
-  if (has_bash && !HasToolName(declared_tools, "grep") &&
-      !HasToolName(declared_tools, "find") &&
-      !HasToolName(declared_tools, "ls")) {
+  const bool has_grep = HasToolName(declared_tools, "grep");
+  const bool has_find = HasToolName(declared_tools, "find");
+  const bool has_ls = HasToolName(declared_tools, "ls");
+  const bool has_codemode = HasToolName(declared_tools, "codemode");
+  if (has_bash && !has_grep && !has_find && !has_ls) {
     add_rule("Use bash for file operations like ls, rg, find");
+  } else if (has_bash && (has_grep || has_find)) {
+    add_rule((has_grep && has_find)
+                 ? "Prefer grep and find over bash for searching file contents "
+                   "and finding files"
+             : has_grep ? "Prefer grep over bash for searching file contents"
+                        : "Prefer find over bash for finding files");
   }
   for (const std::string* name : declared_tools) {
     const auto it = options.tool_guidelines.find(*name);
     if (it == options.tool_guidelines.end()) continue;
     for (const std::string& g : it->second) add_rule(g);
   }
-  if (declared_tools.size() > 1U) {
+  if (!has_codemode && declared_tools.size() > 1U) {
     add_rule(has_bash
                  ? "Batch independent tool calls in parallel in one turn, and "
                    "chain related build and test commands in a single bash call"
                  : "Batch independent tool calls in parallel in one turn");
+  } else if (has_codemode && has_bash) {
+    add_rule("Chain related build and test commands in a single bash call");
   }
-  if (options.has_mcp_tools) {
+  if (options.has_direct_mcp_tools) {
     add_rule(
         "MCP server tools are available under mcp__<server>__<tool> names");
   }
@@ -1284,6 +1294,7 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
                                      options.context_files, options.cwd));
   push_tagged("skills",
               res_detail::BuildSkillsSectionBody(declared_tools, options));
+  push_tagged("codemode", options.codemode_section);
   push_tagged("mcp_servers", options.mcp_servers_section);
   push_tagged("model", res_detail::BuildModelSectionBody(options));
   return sections;

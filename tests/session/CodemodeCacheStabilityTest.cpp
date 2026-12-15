@@ -241,10 +241,19 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   const auto ds = CollectDeltas(h.coord->Snapshot());
   REQUIRE(ds.size() == 3U);
   CHECK(ds[0].kind == "resources_reload");
+  CheckContainsAll(
+      ds[0].content,
+      {"Updated system prompt section \"codemode\":",
+       "Updated system prompt section \"mcp_servers\":", "srv_deferred"});
   CHECK(ds[1].kind == "resources_reload");
-  CheckHas(ds[1].content, "srv_direct");
+  CheckContainsAll(ds[1].content,
+                   {"Updated system prompt section \"rules\":",
+                    "MCP server tools are available under",
+                    "Removed system prompt section \"codemode\".",
+                    "Removed system prompt section \"mcp_servers\"."});
   CHECK(ds[2].kind == "resources_reload");
-  CheckHas(ds[2].content, "Removed system prompt sections:");
+  CheckContainsAll(ds[2].content, {"Updated system prompt section \"rules\":"});
+  CheckLacks(ds[2].content, "MCP server tools are available under");
 }
 
 TEST_CASE(
@@ -301,9 +310,11 @@ TEST_CASE(
   }
   const auto* fcm = FindSchema(frozen.frozen_tools, "codemode");
   REQUIRE(fcm != nullptr);
-  CheckContainsAll(fcm->description, {"read(", "bash("});
-  CheckLacks(fcm->description, "mcp__demo__structured_ok");
-  CheckContainsAll(frozen.frozen_system_prompt, {"- codemode:"});
+  CheckContainsNone(fcm->description,
+                    {"declare const tools:", "mcp__demo__structured_ok"});
+  CheckContainsAll(frozen.frozen_system_prompt,
+                   {"- codemode:", "<codemode>", "read(", "bash("});
+  CheckLacks(frozen.frozen_system_prompt, "mcp__demo__structured_ok");
   CheckContainsNone(frozen.frozen_system_prompt, {"- read:", "- bash:"});
 
   const auto* cm = FindToolRecord(coord->Snapshot(), "cm_only_1");

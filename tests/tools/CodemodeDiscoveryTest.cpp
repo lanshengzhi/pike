@@ -281,10 +281,11 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "codemode Tool Schema respects mode, inline_budget, and omits deferred "
-      "tools") {
-    // Mode = "on": codemode description stays compact (direct tools carry
-    // their own schemas + Codemode: hints) and never lists deferred tools.
+      "codemode description stays static while RenderCodemodeSection respects "
+      "mode, inline_budget, and omits deferred tools") {
+    // Mode = "on": codemode tool description stays fixed and never lists
+    // deferred tools; RenderCodemodeSection lists deferred namespaces without
+    // naming deferred tools.
     ToolHarness h_on{
         {.selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
     auto desc_of = [](ToolPipeline& pipe) {
@@ -293,10 +294,10 @@ TEST_CASE(
     };
     const std::string d_on0 = desc_of(h_on.pipeline);
     REQUIRE(!d_on0.empty());
-    CheckContainsAll(d_on0, {"ALL_TOOLS", "searchTools", "describeTool",
-                             "describeNamespace"});
+    CheckContainsAll(d_on0, {"api(...)", "<codemode>", "tools.<name>(args)"});
     CheckContainsNone(d_on0,
                       {"declare const tools:", "mcp__demo__structured_ok"});
+    CHECK(h_on.pipeline.RenderCodemodeSection().empty());
     {
       McpConfig cfg;
       cfg.servers = {MakeFakeStdioMcpServer("demo", "structured",
@@ -305,6 +306,9 @@ TEST_CASE(
       REQUIRE(host.has_value());
       CHECK(desc_of(h_on.pipeline) == d_on0);
       CheckLacks(desc_of(h_on.pipeline), "mcp__demo__structured_ok");
+      const std::string sec_on = h_on.pipeline.RenderCodemodeSection();
+      CheckContainsAll(sec_on, {"mcp__demo (4 tools)", "api(\"<namespace>\")"});
+      CheckLacks(sec_on, "mcp__demo__structured_ok");
       const auto ts_on =
           h_on.Call("tool_search", R"({"query":"structured object"})", "ts_on");
       REQUIRE(ts_on.success);
@@ -312,22 +316,22 @@ TEST_CASE(
                        {"mcp__demo__structured_ok", "inputSchema"});
       CHECK_FALSE(h_on.HasActive("mcp__demo__structured_ok"));
       CHECK(desc_of(h_on.pipeline) == d_on0);
-      CheckLacks(desc_of(h_on.pipeline), "mcp__demo__structured_ok");
+      CHECK(h_on.pipeline.RenderCodemodeSection() == sec_on);
       CHECK_FALSE(FindToolSchema(h_on.pipeline, "mcp__demo__structured_ok")
                       .has_value());
       host->Stop();
     }
 
     // Mode = "only": direct tools are hidden from top-level schemas and listed
-    // inside codemode's description up to inline_budget; deferred tools stay
-    // omitted from BOTH top-level schemas and codemode's inline list.
+    // inside RenderCodemodeSection() up to inline_budget; codemode's tool
+    // description remains identical and deferred tools stay omitted.
     ToolHarness h_only{
         {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 3'000U},
          .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
-    const std::string d0 = desc_of(h_only.pipeline);
-    REQUIRE(!d0.empty());
-    CheckContainsAll(d0, {"ALL_TOOLS", "searchTools", "describeTool",
-                          "describeNamespace", "read(", "bash("});
+    CHECK(desc_of(h_only.pipeline) == d_on0);
+    const std::string s0 = h_only.pipeline.RenderCodemodeSection();
+    REQUIRE(!s0.empty());
+    CheckContainsAll(s0, {"declare const tools:", "read(", "bash("});
     CHECK_FALSE(FindToolSchema(h_only.pipeline, "read").has_value());
     CHECK_FALSE(FindToolSchema(h_only.pipeline, "bash").has_value());
     {
@@ -336,12 +340,12 @@ TEST_CASE(
                                             ToolExposure::kDeferred)};
       auto host = StartMcpHostSync(h_only.loop, h_only.pipeline, cfg);
       REQUIRE(host.has_value());
-      CHECK(desc_of(h_only.pipeline) == d0);
-      CheckLacks(desc_of(h_only.pipeline), "mcp__demo__structured_ok");
+      CHECK(desc_of(h_only.pipeline) == d_on0);
+      const std::string s_mcp = h_only.pipeline.RenderCodemodeSection();
+      CheckHas(s_mcp, "mcp__demo (4 tools)");
+      CheckLacks(s_mcp, "mcp__demo__structured_ok");
       CHECK_FALSE(FindToolSchema(h_only.pipeline, "mcp__demo__structured_ok")
                       .has_value());
-      // Searching deferred tools in mode = "only" must NOT leak them as
-      // top-level schemas or add them to codemode's inline list.
       const auto ts_only = h_only.Call(
           "tool_search", R"({"query":"structured object"})", "ts_only");
       REQUIRE(ts_only.success);
@@ -349,8 +353,7 @@ TEST_CASE(
                        {"mcp__demo__structured_ok", "inputSchema"});
       CHECK_FALSE(FindToolSchema(h_only.pipeline, "mcp__demo__structured_ok")
                       .has_value());
-      CHECK(desc_of(h_only.pipeline) == d0);
-      CheckLacks(desc_of(h_only.pipeline), "mcp__demo__structured_ok");
+      CHECK(h_only.pipeline.RenderCodemodeSection() == s_mcp);
       host->Stop();
     }
 
@@ -359,36 +362,75 @@ TEST_CASE(
           "direct_bulk_tool_" + std::to_string(i), "ok", ToolExposure::kDirect,
           true, std::nullopt, "Bulk direct tool " + std::to_string(i),
           R"({"type":"object","properties":{"alpha":{"type":"string","description":"Alpha param"},"beta":{"type":"integer","minimum":1,"maximum":100,"description":"Beta param"}}})"));
-    const std::string db = desc_of(h_only.pipeline);
-    CHECK(db.size() < 16'000U);
-    CheckHas(db, "direct_bulk_tool_0");
-    CheckLacks(db, "direct_bulk_tool_59");
+    const std::string sb = h_only.pipeline.RenderCodemodeSection();
+    CHECK(sb.size() < 16'000U);
+    CheckHas(sb, "direct_bulk_tool_0");
+    CheckLacks(sb, "direct_bulk_tool_59");
 
-    // Small custom inline_budget truncates much earlier, listing fewer direct
-    // tools than the default budget.
-    auto count_direct_decls = [](std::string_view desc) {
+    auto count_direct_decls = [](std::string_view text) {
       std::size_t count = 0U;
       for (std::string_view sig :
            {"read(", "bash(", "edit(", "write(", "grep(", "find("}) {
-        if (desc.find(sig) != std::string_view::npos) ++count;
+        if (text.find(sig) != std::string_view::npos) ++count;
       }
       return count;
     };
     ToolHarness h_small{
         {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 250U},
          .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
-    const std::string ds = desc_of(h_small.pipeline);
-    CHECK(ds.size() < d0.size());
-    CHECK(count_direct_decls(ds) < count_direct_decls(d0));
+    const std::string ss = h_small.pipeline.RenderCodemodeSection();
+    CHECK(ss.size() < s0.size());
+    CHECK(count_direct_decls(ss) < count_direct_decls(s0));
 
-    // inline_budget = 0 omits inline tool declarations entirely.
     ToolHarness h_zero{
         {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 0U},
          .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
-    const std::string dz = desc_of(h_zero.pipeline);
-    CheckLacks(dz, "declare const tools:");
-    CheckLacks(dz, "read(");
-    CheckContainsAll(dz, {"ALL_TOOLS", "searchTools", "describeTool"});
+    const std::string sz = h_zero.pipeline.RenderCodemodeSection();
+    CheckLacks(sz, "declare const tools:");
+    CheckLacks(sz, "read(");
+    CheckContainsAll(sz, {"inline_budget = 0", "api(...)"});
+  }
+
+  SUBCASE("unified api() global inspects namespaces, tools, and searches") {
+    ToolHarness h;
+    h.Register(MakeStaticDynamicTool(
+        "mcp__crm__lookup_invoice", "invoice #99", ToolExposure::kDeferred,
+        true,
+        ToolNamespace{.name = "mcp__crm",
+                      .aliases = {"crm"},
+                      .description = "Customer billing and invoices"},
+        "Look up a customer invoice record by invoice identifier.",
+        R"({"type":"object","properties":{"invoice_id":{"type":"string"}},"required":["invoice_id"]})"));
+    h.Register(MakeStaticDynamicTool(
+        "mcp__crm__list_contacts", "ok", ToolExposure::kDeferred, true,
+        ToolNamespace{.name = "mcp__crm",
+                      .aliases = {"crm"},
+                      .description = "Customer billing and invoices"},
+        "List directory contacts for an account."));
+
+    const auto p = h.CodeJson(R"JS(
+      const nsView = await api("crm");
+      const toolView = await api("lookup_invoice");
+      const searchView = await api({ query: "invoice", namespace: "crm" });
+      const fallbackView = await api("directory contacts");
+      const emptyView = await api();
+      const combined = await api("crm", "read");
+      return { nsView, toolView, searchView, fallbackView, emptyView, combined };
+    )JS");
+    CheckContainsAll(
+        *p.GetString("nsView"),
+        {"mcp__crm", "mcp__crm__lookup_invoice", "mcp__crm__list_contacts"});
+    CheckContainsAll(*p.GetString("toolView"),
+                     {"mcp__crm__lookup_invoice", "invoice_id"});
+    CheckContainsAll(
+        *p.GetString("searchView"),
+        {"best matches for \"invoice\" in crm", "mcp__crm__lookup_invoice"});
+    CheckContainsAll(*p.GetString("fallbackView"),
+                     {"no namespace or tool named \"directory contacts\"",
+                      "mcp__crm__list_contacts"});
+    CheckHas(*p.GetString("emptyView"), "api() takes tool and namespace names");
+    CheckContainsAll(*p.GetString("combined"),
+                     {"mcp__crm__lookup_invoice", "read("});
   }
 
   SUBCASE("positive --tools allowlist and constraint tags / escaping") {

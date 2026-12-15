@@ -157,9 +157,9 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     const auto read_res_schema =
         FindToolSchema(h.pipeline, "read_mcp_resource");
     REQUIRE(read_res_schema.has_value());
-    CheckContainsAll(read_res_schema->description,
-                     {"20KB", "truncated", "artifact file",
-                      "non-image binary blobs", "saved to a file"});
+    CheckContainsAll(
+        read_res_schema->description,
+        {"20KB", "truncated", "saved to a file", "non-image binary blobs"});
     REQUIRE(host->DisableServer("def").has_value());
     CHECK_FALSE(h.pipeline.HasTool("mcp__def__echo"));
   }
@@ -176,7 +176,8 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     CHECK(h.pipeline.HasTool("mcp__t3-code__echo"));
     CHECK_FALSE(h.pipeline.HasTool("mcp__t3_code__echo"));
     const std::string sec = host->RenderMcpServersSection();
-    CheckContainsAll(sec, {"- t3-code", "`mcp__t3-code`"});
+    CheckContainsAll(
+        sec, {"- mcp__t3-code (tool_search)", "tool_search", "tool_call"});
     CheckContainsNone(sec, {"top-secret-bearer", srv.McpUrl(), "http://"});
     host->Stop();
   }
@@ -2532,8 +2533,10 @@ TEST_CASE(
 
       const auto cm_schema = find_schema(ch.pipeline, "codemode");
       REQUIRE(cm_schema.has_value());
-      CheckContainsAll(cm_schema->description,
-                       {"Codemode namespaces", "mcp__cm_srv",
+      CheckLacks(cm_schema->description, "mcp__cm_srv__echo");
+      const std::string cm_sec = ch.pipeline.RenderCodemodeSection();
+      CheckContainsAll(cm_sec,
+                       {"Namespaces of tools scripts can call", "mcp__cm_srv",
                         "Codemode MCP demo server", "mcp__cm_srv__echo"});
 
       const auto res = ch.Code(

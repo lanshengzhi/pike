@@ -22,8 +22,10 @@
 namespace pike::session {
 namespace prun_detail {
 
-constexpr std::string_view kRemovedSectionsPrefix =
-    "Removed system prompt sections: ";
+constexpr std::string_view kUpdatedSectionPrefix =
+    "Updated system prompt section \"";
+constexpr std::string_view kRemovedSectionPrefix =
+    "Removed system prompt section \"";
 
 enum class RecoveryAction : std::uint8_t { kFail = 0, kRetry, kCompact };
 
@@ -142,77 +144,92 @@ std::vector<pike::config::SystemPromptSection> ParsePromptSectionsFromRendered(
 void ApplyPromptDeltaContentToSections(
     std::vector<pike::config::SystemPromptSection>& sections,
     std::string_view content) {
-  for (auto& parsed : ParsePromptSectionsFromRendered(content)) {
-    const auto it =
-        std::find_if(sections.begin(), sections.end(),
-                     [&](const auto& s) { return s.name == parsed.name; });
-    if (it != sections.end()) {
-      it->text = std::move(parsed.text);
-    } else {
-      sections.push_back(std::move(parsed));
+  std::size_t cursor = 0U;
+  while (cursor < content.size()) {
+    while (cursor < content.size() &&
+           (content[cursor] == '\n' || content[cursor] == '\r')) {
+      ++cursor;
     }
-  }
-  for (std::size_t pos = 0; pos < content.size();) {
-    const std::size_t nl = content.find('\n', pos);
-    const std::string_view line = nl == std::string_view::npos
-                                      ? content.substr(pos)
-                                      : content.substr(pos, nl - pos);
-    pos = nl == std::string_view::npos ? content.size() : nl + 1;
-    if (!line.starts_with(kRemovedSectionsPrefix)) {
+    if (cursor >= content.size()) break;
+
+    const std::string_view rest = content.substr(cursor);
+    if (rest.starts_with(kUpdatedSectionPrefix)) {
+      const std::size_t name_start = cursor + kUpdatedSectionPrefix.size();
+      const std::size_t name_end = content.find("\":\n\n", name_start);
+      if (name_end == std::string_view::npos) break;
+      const std::string_view name =
+          content.substr(name_start, name_end - name_start);
+      const std::size_t body_start = name_end + 4U;
+      const std::string open_marker = "<" + std::string{name} + ">\n";
+      const std::string close_marker = "\n</" + std::string{name} + ">";
+      if (!content.substr(body_start).starts_with(open_marker)) break;
+      std::size_t search_from = body_start + open_marker.size();
+      std::size_t close_pos = std::string_view::npos;
+      while (search_from <= content.size()) {
+        const std::size_t cand = content.find(close_marker, search_from);
+        if (cand == std::string_view::npos) break;
+        const std::size_t after = cand + close_marker.size();
+        if (after == content.size() || content[after] == '\n') {
+          close_pos = cand;
+          break;
+        }
+        search_from = cand + 1U;
+      }
+      if (close_pos == std::string_view::npos) break;
+      const std::size_t block_end = close_pos + close_marker.size();
+      std::string text =
+          name == "preamble"
+              ? std::string{content.substr(
+                    body_start + open_marker.size(),
+                    close_pos - (body_start + open_marker.size()))}
+              : std::string{content.substr(body_start, block_end - body_start)};
+      const auto it =
+          std::find_if(sections.begin(), sections.end(),
+                       [&](const auto& s) { return s.name == name; });
+      if (it != sections.end()) {
+        it->text = std::move(text);
+      } else {
+        sections.push_back(
+            {.name = std::string{name}, .text = std::move(text)});
+      }
+      cursor = block_end;
       continue;
     }
-    std::string_view rest = line.substr(kRemovedSectionsPrefix.size());
-    while (!rest.empty()) {
-      const std::size_t comma = rest.find(',');
-      std::string_view item =
-          comma == std::string_view::npos ? rest : rest.substr(0, comma);
-      rest = comma == std::string_view::npos ? std::string_view{}
-                                             : rest.substr(comma + 1);
-      while (!item.empty() && item.front() == ' ') {
-        item.remove_prefix(1);
+
+    if (rest.starts_with(kRemovedSectionPrefix)) {
+      const std::size_t name_start = cursor + kRemovedSectionPrefix.size();
+      const std::size_t name_end = content.find("\".", name_start);
+      if (name_end == std::string_view::npos) break;
+      const std::string_view name =
+          content.substr(name_start, name_end - name_start);
+      if (!name.empty()) {
+        std::erase_if(sections, [&](const auto& s) { return s.name == name; });
       }
-      while (!item.empty() && (item.back() == ' ' || item.back() == '\r')) {
-        item.remove_suffix(1);
-      }
-      if (!item.empty()) {
-        std::erase_if(sections, [&](const auto& s) { return s.name == item; });
-      }
+      cursor = name_end + 2U;
+      continue;
     }
+
+    const std::size_t nl = content.find('\n', cursor);
+    cursor = nl == std::string_view::npos ? content.size() : nl + 1U;
   }
 }
 
 std::string FormatSystemPromptSectionDeltas(
     const std::vector<pike::config::SystemPromptSectionDelta>& deltas) {
   std::string out;
-  std::vector<std::string> removed_ids;
   for (const auto& d : deltas) {
+    if (d.name.empty()) continue;
+    if (!out.empty()) out += "\n\n";
     if (!d.value) {
-      if (!d.name.empty()) {
-        removed_ids.push_back(d.name);
-      }
+      out += std::string{kRemovedSectionPrefix} + d.name + "\".";
       continue;
     }
-    if (!out.empty()) {
-      out += "\n\n";
-    }
     const std::string open_prefix = "<" + d.name + ">\n";
-    if (d.value->starts_with(open_prefix)) {
-      out += *d.value;
-    } else {
-      out += open_prefix + *d.value + "\n</" + d.name + ">";
-    }
-  }
-  if (!removed_ids.empty()) {
-    if (!out.empty()) {
-      out += "\n\n";
-    }
-    out += kRemovedSectionsPrefix;
-    for (std::size_t i = 0; i < removed_ids.size(); ++i) {
-      if (i > 0) {
-        out += ", ";
-      }
-      out += removed_ids[i];
-    }
+    const std::string wrapped =
+        d.value->starts_with(open_prefix)
+            ? *d.value
+            : (open_prefix + *d.value + "\n</" + d.name + ">");
+    out += std::string{kUpdatedSectionPrefix} + d.name + "\":\n\n" + wrapped;
   }
   return out;
 }

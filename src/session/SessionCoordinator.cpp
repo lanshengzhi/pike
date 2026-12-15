@@ -128,11 +128,15 @@ std::optional<std::string> ApplyDefaultThinkingFromSettings(
 void RebuildSystemPromptForSnapshot(
     SessionCoordinator::Config& config, const pike::ai::ModelRuntime& models,
     const pike::tools::ToolPipeline& pipeline,
-    const pike::config::ResourceSnapshot& snapshot, bool has_mcp_tools = false,
+    const pike::config::ResourceSnapshot& snapshot,
     std::string mcp_servers_section = {}) {
   std::vector<std::string> selected_tools = pipeline.ActiveToolNames();
   std::unordered_set<std::string> declared_names;
+  bool has_direct_mcp_tools = false;
   for (const pike::ai::ToolSchema& schema : pipeline.ToolSchemas()) {
+    if (schema.name.starts_with("mcp__")) {
+      has_direct_mcp_tools = true;
+    }
     declared_names.insert(schema.name);
   }
   std::vector<std::string> hidden_tools;
@@ -182,7 +186,8 @@ void RebuildSystemPromptForSnapshot(
       .hidden_tools = std::move(hidden_tools),
       .tool_snippets = std::move(tool_snippets),
       .tool_guidelines = std::move(tool_guidelines),
-      .has_mcp_tools = has_mcp_tools,
+      .has_direct_mcp_tools = has_direct_mcp_tools,
+      .codemode_section = pipeline.RenderCodemodeSection(),
       .mcp_servers_section = std::move(mcp_servers_section),
       .model_name = std::move(model_name),
       .model_id = std::move(model_id),
@@ -1555,10 +1560,6 @@ bool SessionCoordinator::Impl::IsMcpEnabled() const noexcept {
   return mcp != nullptr && !mcp->IsDisabled();
 }
 
-bool SessionCoordinator::Impl::HasMcpTools() const noexcept {
-  return mcp != nullptr && mcp->mcp_host.HasTools();
-}
-
 std::string SessionCoordinator::Impl::RenderMcpServersSection() const {
   return mcp != nullptr ? mcp->mcp_host.RenderMcpServersSection()
                         : std::string{};
@@ -1952,9 +1953,9 @@ void SessionCoordinator::Impl::ApplySettingsToRuntime(
 
 void SessionCoordinator::Impl::RebuildSystemPromptSections() {
   if (current_resources) {
-    coord_detail::RebuildSystemPromptForSnapshot(
-        config, models, pipeline, *current_resources, HasMcpTools(),
-        RenderMcpServersSection());
+    coord_detail::RebuildSystemPromptForSnapshot(config, models, pipeline,
+                                                 *current_resources,
+                                                 RenderMcpServersSection());
   }
 }
 
@@ -1964,9 +1965,8 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
   ApplySettingsToRuntime(merged);
   auto updated_thinking = coord_detail::ApplyDefaultThinkingFromSettings(
       config, merged, history.entries().empty());
-  coord_detail::RebuildSystemPromptForSnapshot(config, models, pipeline,
-                                               snapshot, HasMcpTools(),
-                                               RenderMcpServersSection());
+  coord_detail::RebuildSystemPromptForSnapshot(
+      config, models, pipeline, snapshot, RenderMcpServersSection());
   ++reload_generation;
   ReadResources projected = coord_detail::ProjectResources(
       snapshot, reload_generation, active_disabled_skills);

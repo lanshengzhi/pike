@@ -657,9 +657,11 @@ TEST_CASE(
       REQUIRE(reqs.size() == 1U);
       const auto* cm = find_tool(reqs[0].tools, "codemode");
       REQUIRE(cm != nullptr);
-      small_budget_desc_size = cm->description.size();
-      small_budget_direct_count = count_direct_decls(cm->description);
-      CheckLacks(cm->description, "mcp__demo__structured_ok");
+      small_budget_desc_size = reqs[0].system.size();
+      small_budget_direct_count = count_direct_decls(reqs[0].system);
+      CheckHas(reqs[0].system, "<codemode>");
+      CheckLacks(cm->description, "declare const tools:");
+      CheckLacks(reqs[0].system, "mcp__demo__structured_ok");
       CHECK(find_tool(reqs[0].tools, "ask_user") == nullptr);
       CHECK(find_tool(reqs[0].tools, "tool_search") != nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
@@ -696,8 +698,9 @@ TEST_CASE(
       REQUIRE(reqs.size() == 1U);
       const auto* cm = find_tool(reqs[0].tools, "codemode");
       REQUIRE(cm != nullptr);
-      CHECK(small_budget_desc_size < cm->description.size());
-      CHECK(small_budget_direct_count < count_direct_decls(cm->description));
+      CheckLacks(cm->description, "declare const tools:");
+      CHECK(small_budget_desc_size < reqs[0].system.size());
+      CHECK(small_budget_direct_count < count_direct_decls(reqs[0].system));
       CHECK(find_tool(reqs[0].tools, "ask_user") == nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);

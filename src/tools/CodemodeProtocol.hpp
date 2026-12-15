@@ -235,11 +235,13 @@ struct HostResultWire {
 struct WorkerDiscoverWire {
   std::string type{"discover"};
   std::uint64_t request_id{0};
-  std::string action{};  // "search_tools"|"describe_tool"|"describe_namespace"
+  std::string
+      action{};  // "api"|"search_tools"|"describe_tool"|"describe_namespace"
   std::string query{};
   std::optional<std::uint64_t> limit{};
   std::optional<std::string> namespace_filter{};
   std::string name{};
+  std::optional<std::string> args_json{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -252,6 +254,7 @@ struct WorkerDiscoverWire {
         Field("limit", &T::limit),
         Field("namespace_filter", &T::namespace_filter),
         Field("name", &T::name),
+        Field("args_json", &T::args_json),
     };
   }
 };

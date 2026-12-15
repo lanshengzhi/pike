@@ -822,7 +822,8 @@ pike::AsyncOp BashExecutor::StartBashInternal(const ToolCallRequest& request,
 pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
                                       const BashArgs& args,
                                       const BashSessionEnv& bash_env,
-                                      ToolCallback on_complete) {
+                                      ToolCallback on_complete,
+                                      bool include_read_hint) {
   return StartBashInternal(request, args, bash_env,
                            /*emit_output_observer=*/true,
                            bash_kernel::BashBudget{
@@ -830,6 +831,7 @@ pike::AsyncOp BashExecutor::StartBash(const ToolCallRequest& request,
                                .max_chars = config_.max_output_chars,
                                .max_est_tokens = config_.max_output_est_tokens,
                                .per_line_cap = bash_kernel::kDefaultPerLineCap,
+                               .include_read_hint = include_read_hint,
                            },
                            std::move(on_complete), {});
 }

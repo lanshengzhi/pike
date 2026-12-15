@@ -647,7 +647,6 @@ struct SessionCoordinator::Impl {
   [[nodiscard]] Status StartInitialMcp();
   void ShutdownMcp() noexcept;
   [[nodiscard]] bool IsMcpEnabled() const noexcept;
-  [[nodiscard]] bool HasMcpTools() const noexcept;
   [[nodiscard]] std::string RenderMcpServersSection() const;
   [[nodiscard]] std::vector<pike::tools::McpServerSnapshot> SnapshotMcpServers()
       const;

@@ -761,21 +761,38 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
   }
 
   SUBCASE("Bash fallback yields when any native search tool is selected") {
-    auto rules = [](std::vector<std::string> selected_tools) {
+    auto rules = [](std::vector<std::string> selected_tools,
+                    bool has_direct_mcp = false) {
       const auto sections = BuildSystemPromptSections(
-          {.selected_tools = std::move(selected_tools)});
+          {.selected_tools = std::move(selected_tools),
+           .has_direct_mcp_tools = has_direct_mcp});
       const auto it =
           std::ranges::find(sections, "rules", &SystemPromptSection::name);
       REQUIRE(it != sections.end());
       return it->text;
     };
-    // Keep the selected-tool count fixed so only the bash fallback rule varies.
     const auto bash_only = rules({"bash", "unregistered"});
     const auto with_grep = rules({"bash", "grep"});
-    CHECK(bash_only != with_grep);
-    CHECK(with_grep == rules({"bash", "find"}));
-    CHECK(with_grep == rules({"bash", "ls"}));
-    CHECK(with_grep == rules({"bash", "grep", "find"}));
+    const auto with_find = rules({"bash", "find"});
+    const auto with_ls = rules({"bash", "ls"});
+    const auto with_both = rules({"bash", "grep", "find"});
+    CheckHas(bash_only, "Use bash for file operations like ls, rg, find");
+    CheckLacks(with_grep, "Use bash for file operations like ls, rg, find");
+    CheckHas(with_grep, "Prefer grep over bash for searching file contents");
+    CheckLacks(with_find, "Use bash for file operations like ls, rg, find");
+    CheckHas(with_find, "Prefer find over bash for finding files");
+    CheckLacks(with_ls, "Use bash for file operations like ls, rg, find");
+    CheckHas(with_both,
+             "Prefer grep and find over bash for searching file contents and "
+             "finding files");
+    const auto with_codemode = rules({"bash", "codemode"});
+    CheckLacks(with_codemode, "Batch independent tool calls in parallel");
+    CheckHas(with_codemode,
+             "Chain related build and test commands in a single bash call");
+    CheckLacks(with_both, "MCP server tools are available under");
+    CheckHas(
+        rules({"bash"}, /*has_direct_mcp=*/true),
+        "MCP server tools are available under mcp__<server>__<tool> names");
   }
 
   SUBCASE(

@@ -14,6 +14,7 @@
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/Sha256.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -239,9 +240,13 @@ struct ListResourcesArgsWire {
   static constexpr auto JsonFields() noexcept {
     return std::tuple{
         Field("server", &ListResourcesArgsWire::server,
-              {.description = "Optional MCP server name"}),
+              {.description =
+                   "MCP server name. Omit to list every connected server with "
+                   "resources."}),
         Field("cursor", &ListResourcesArgsWire::cursor,
-              {.description = "Pagination cursor (requires server)"}),
+              {.description =
+                   "Opaque cursor from a previous call with the same server; "
+                   "omit for the first page."}),
     };
   }
 };
@@ -252,9 +257,15 @@ struct ReadResourceArgsWire {
   static constexpr auto JsonFields() noexcept {
     return std::tuple{
         Field("server", &ReadResourceArgsWire::server,
-              {.description = "MCP server name", .required = true}),
+              {.description =
+                   "MCP server name exactly as configured. Must match the "
+                   "'server' field returned by list_mcp_resources.",
+               .required = true}),
         Field("uri", &ReadResourceArgsWire::uri,
-              {.description = "Resource URI to read", .required = true}),
+              {.description =
+                   "Resource URI to read. Must be one of the URIs returned by "
+                   "list_mcp_resources.",
+               .required = true}),
     };
   }
 };
@@ -681,15 +692,24 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
     return Ok();
   };
 
+  static constexpr std::string_view kListResourcesOutputSchema =
+      R"JSON({"type":"object","properties":{"resources":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"},"size":{"type":"integer"}},"required":["server","uri","name"]}},"nextCursor":{"type":"string"}},"required":["resources"]})JSON";
+  static constexpr std::string_view kListTemplatesOutputSchema =
+      R"JSON({"type":"object","properties":{"resourceTemplates":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uriTemplate":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"}},"required":["server","uriTemplate","name"]}},"nextCursor":{"type":"string"}},"required":["resourceTemplates"]})JSON";
+  static constexpr std::string_view kReadResourceOutputSchema =
+      R"JSON({"type":"object","properties":{"contents":{"type":"array","items":{"type":"object","properties":{"uri":{"type":"string"},"mimeType":{"type":"string"},"text":{"type":"string"},"blob":{"type":"string"},"path":{"type":"string"},"size":{"type":"integer"},"error":{"type":"string"}},"required":["uri"]}}},"required":["contents"]})JSON";
+
   PIKE_TRY(reg_one(DynamicTool{
       .schema =
           {.name = "list_mcp_resources",
            .description =
-               "List available MCP resources from connected MCP servers. "
-               "Optionally filter by server name and paginate with cursor.",
+               "Lists resources provided by connected MCP servers (files, "
+               "schemas, or application-specific context). Optionally filter "
+               "by server name and paginate with cursor.",
            .parameters_json = list_schema},
       .exposure = exposure,
       .read_only = true,
+      .output_schema_json = std::string{kListResourcesOutputSchema},
       .start =
           [&loop, shared, artifacts_dir](const ToolCallRequest& req,
                                          DynamicTool::CompletionCallback cb) {
@@ -717,11 +737,13 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
   PIKE_TRY(reg_one(DynamicTool{
       .schema = {.name = "list_mcp_resource_templates",
                  .description =
-                     "List available MCP resource URI templates from connected "
-                     "MCP servers.",
+                     "Lists parameterized resource URI templates provided by "
+                     "connected MCP servers. Optionally filter by server name "
+                     "and paginate with cursor.",
                  .parameters_json = list_schema},
       .exposure = exposure,
       .read_only = true,
+      .output_schema_json = std::string{kListTemplatesOutputSchema},
       .start =
           [&loop, shared, artifacts_dir](const ToolCallRequest& req,
                                          DynamicTool::CompletionCallback cb) {
@@ -754,13 +776,14 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
       .schema =
           {.name = "read_mcp_resource",
            .description =
-               "Read a specific MCP resource by server name and resource URI. "
-               "Text outputs exceeding 20KB are truncated with the full output "
-               "saved to an artifact file; non-image binary blobs are saved to "
-               "a file whose path is returned.",
+               "Read a specific resource from a connected MCP server given the "
+               "server name and resource URI. Text outputs exceeding 20KB are "
+               "truncated with the full output saved to a file; non-image "
+               "binary blobs are saved to a file whose path is returned.",
            .parameters_json = read_schema},
       .exposure = exposure,
       .read_only = true,
+      .output_schema_json = std::string{kReadResourceOutputSchema},
       .start =
           [shared, artifacts_dir = std::move(artifacts_dir)](
               const ToolCallRequest& req, DynamicTool::CompletionCallback cb) {
@@ -933,29 +956,146 @@ struct McpHost::Impl {
     return nullptr;
   }
 
+  struct IndirectExposureFlags {
+    bool has_codemode{false};
+    bool has_deferred{false};
+  };
+
+  [[nodiscard]] static IndirectExposureFlags InspectIndirectExposures(
+      const ServerEntry& e, bool connected) noexcept {
+    IndirectExposureFlags flags{};
+    if (connected && e.client != nullptr && !e.client->Tools().empty()) {
+      for (const McpToolDescriptor& tool : e.client->Tools()) {
+        const ToolExposure exp = ResolveMcpToolExposure(
+            e.def.exposure, e.def.tool_exposure, tool.name);
+        if (exp == ToolExposure::kCodemode) flags.has_codemode = true;
+        if (exp == ToolExposure::kDeferred) flags.has_deferred = true;
+      }
+      return flags;
+    }
+    if (e.def.exposure == ToolExposure::kCodemode) flags.has_codemode = true;
+    if (e.def.exposure == ToolExposure::kDeferred) flags.has_deferred = true;
+    for (const auto& [_, exp] : e.def.tool_exposure) {
+      if (exp == ToolExposure::kCodemode) flags.has_codemode = true;
+      if (exp == ToolExposure::kDeferred) flags.has_deferred = true;
+    }
+    return flags;
+  }
+
+  [[nodiscard]] static std::string TruncateServerSummary(
+      std::string_view text, std::size_t max_chars) {
+    const std::string_view trimmed = pike::TrimAscii(text);
+    if (trimmed.empty() || max_chars == 0U) return {};
+    if (trimmed.size() <= max_chars) return std::string{trimmed};
+    if (max_chars <= 3U) return {};
+    const std::size_t cut = pike::utf8::SafeCutHead(trimmed, max_chars - 3U);
+    std::string out{pike::TrimAscii(trimmed.substr(0U, cut))};
+    if (!out.empty()) out += "...";
+    return out;
+  }
+
+  [[nodiscard]] static std::string FormatOmittedServersLine(
+      std::size_t omitted) {
+    if (omitted == 0U) return {};
+    return "\n- ... " + std::to_string(omitted) + " more server" +
+           (omitted == 1U ? "" : "s") +
+           "; find their tools with api() or tool_search.";
+  }
+
   [[nodiscard]] std::string RenderMcpServersSection() const {
-    std::string section;
+    constexpr std::size_t kMaxServersSectionChars = 4096U;
+    constexpr std::size_t kMaxServerDescriptionChars = 250U;
+
+    struct ListedServer {
+      const ServerEntry* entry{nullptr};
+      std::string_view reach{};
+      bool connecting{false};
+    };
+
+    std::vector<ListedServer> listed;
+    bool any_codemode = false;
+    bool any_tool_search = false;
     bool any_resources = false;
+
     for (const auto& ep : entries) {
       const auto& e = *ep;
-      if (e.snapshot.state != McpServerState::kConnected ||
-          e.def.exposure == ToolExposure::kHidden) {
-        continue;
-      }
-      if (section.empty()) section = "MCP Servers:\n";
-      section += "- " + e.snapshot.name + " (namespace `" +
-                 McpNamespace(e.snapshot.name) + "`, " +
-                 std::to_string(e.snapshot.tool_count) + " tools, " +
-                 std::string{ToolExposureToString(e.def.exposure)} + ")";
-      if (!e.snapshot.summary.empty()) section += ": " + e.snapshot.summary;
+      const bool connected = e.snapshot.state == McpServerState::kConnected;
+      const bool connecting = e.snapshot.state == McpServerState::kConnecting;
+      if ((!connected && !connecting) || !e.def.enabled) continue;
+
+      const IndirectExposureFlags flags =
+          InspectIndirectExposures(e, connected);
+      if (!flags.has_codemode && !flags.has_deferred) continue;
+
+      const std::string_view reach =
+          flags.has_codemode ? "codemode" : "tool_search";
+      any_codemode |= flags.has_codemode;
+      any_tool_search |= (!flags.has_codemode && flags.has_deferred);
+      any_resources |= (connected && e.snapshot.has_resources);
+      listed.push_back({.entry = &e, .reach = reach, .connecting = connecting});
+    }
+
+    if (listed.empty()) return {};
+
+    std::sort(listed.begin(), listed.end(),
+              [](const ListedServer& a, const ListedServer& b) {
+                return a.entry->snapshot.name < b.entry->snapshot.name;
+              });
+
+    std::string intro = "MCP servers whose tools are not declared to you.";
+    if (any_codemode) {
+      intro += " Call the tools of `codemode` servers from codemode scripts.";
+    }
+    if (any_tool_search) {
+      intro +=
+          " Discover tools of `tool_search` servers with `tool_search` and "
+          "invoke them with `tool_call`.";
+    }
+
+    std::vector<std::string> heads;
+    heads.reserve(listed.size());
+    for (const ListedServer& s : listed) {
+      std::string head = "- " + McpNamespace(s.entry->snapshot.name) + " (" +
+                         std::string{s.reach};
+      if (s.connecting) head += ", connecting";
+      head += ")";
+      heads.push_back(std::move(head));
+    }
+
+    const std::string resource_note =
+        any_resources
+            ? "\nUse `list_mcp_resources`, `list_mcp_resource_templates`, and "
+              "`read_mcp_resource` to inspect server resources."
+            : std::string{};
+
+    auto base_size = [&](std::size_t kept) -> std::size_t {
+      std::size_t total = intro.size() + resource_note.size();
+      for (std::size_t i = 0; i < kept; ++i) total += 1U + heads[i].size();
+      return total + FormatOmittedServersLine(listed.size() - kept).size();
+    };
+
+    std::size_t kept = listed.size();
+    while (kept > 0U && base_size(kept) > kMaxServersSectionChars) --kept;
+
+    const std::size_t base = base_size(kept);
+    const std::size_t remaining =
+        base < kMaxServersSectionChars ? (kMaxServersSectionChars - base) : 0U;
+    const std::size_t slot = kept == 0U ? 0U : (remaining / kept);
+    const std::size_t per_server = std::min<std::size_t>(
+        kMaxServerDescriptionChars, slot > 2U ? (slot - 2U) : 0U);
+
+    std::string section = std::move(intro);
+    for (std::size_t i = 0; i < kept; ++i) {
       section.push_back('\n');
-      if (e.snapshot.has_resources) any_resources = true;
+      section += heads[i];
+      if (const std::string summary = TruncateServerSummary(
+              listed[i].entry->snapshot.summary, per_server);
+          !summary.empty()) {
+        section += ": " + summary;
+      }
     }
-    if (!section.empty() && any_resources) {
-      section +=
-          "Use `list_mcp_resources`, `list_mcp_resource_templates`, and "
-          "`read_mcp_resource` to inspect server resources.\n";
-    }
+    section += FormatOmittedServersLine(listed.size() - kept);
+    section += resource_note;
     return section;
   }
 

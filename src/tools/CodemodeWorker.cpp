@@ -274,6 +274,25 @@ constexpr std::string_view kPreludeSource = R"JS(
     set: rejectTrap, defineProperty: rejectTrap, deleteProperty: rejectTrap, setPrototypeOf: rejectTrap,
   });
 
+  const apiFn = freeze(function api() {
+    const flat = [];
+    const pushFlat = (items) => {
+      for (let i = 0; i < items.length; ++i) {
+        const item = items[i];
+        if (ArrayCtor.isArray(item)) pushFlat(item);
+        else flat.push(item);
+      }
+    };
+    pushFlat(arguments);
+    let payload;
+    try {
+      payload = stringify(flat);
+    } catch (err) {
+      return PromiseCtor.reject(new TypeErrorCtor("api: arguments must be JSON-serializable"));
+    }
+    return __discover("api", stringify({ args_json: payload }));
+  });
+
   const searchToolsFn = freeze(function searchTools(query, options) {
     if (typeof query !== "string") return PromiseCtor.reject(new TypeErrorCtor("searchTools: query must be a string"));
     const req = { query };
@@ -402,6 +421,7 @@ constexpr std::string_view kPreludeSource = R"JS(
   defineRO(globalThis, "tools", toolsProxy, true);
   defineRO(globalThis, "ENV", envObj, true);
   defineRO(globalThis, "ALL_TOOLS", freeze(allToolsList), true);
+  defineRO(globalThis, "api", apiFn, true);
   defineRO(globalThis, "searchTools", searchToolsFn, true);
   defineRO(globalThis, "describeTool", makeNameDiscover("describeTool", "describe_tool"), true);
   defineRO(globalThis, "describeNamespace", makeNameDiscover("describeNamespace", "describe_namespace"), true);

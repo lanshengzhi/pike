@@ -355,13 +355,11 @@ read_kernel::CodepointSlice SliceUtf8SuffixToBudget(
   };
 }
 
-std::string FormatTruncationHint(std::uint64_t kept_lines,
-                                 std::uint64_t total_lines,
-                                 std::uint64_t total_bytes,
-                                 std::uint64_t hint_offset,
-                                 std::uint64_t hint_limit,
-                                 const std::optional<std::string>& spill_path,
-                                 std::uint64_t spill_elided_bytes) {
+std::string FormatTruncationHint(
+    std::uint64_t kept_lines, std::uint64_t total_lines,
+    std::uint64_t total_bytes, std::uint64_t hint_offset,
+    std::uint64_t hint_limit, const std::optional<std::string>& spill_path,
+    std::uint64_t spill_elided_bytes, bool include_read_hint) {
   std::string note =
       total_lines == 1U
           ? ("[Output truncated: 1 line (" + FormatByteSize(total_bytes) + ").")
@@ -369,10 +367,14 @@ std::string FormatTruncationHint(std::uint64_t kept_lines,
              " of " + std::to_string(total_lines) + " lines (" +
              FormatByteSize(total_bytes) + ").");
   if (spill_path.has_value() && !spill_path->empty()) {
-    note += " Full output: " + *spill_path + " " + std::string{kSpillEmDash} +
-            " use read(path=\"" + *spill_path +
-            "\", offset=" + std::to_string(hint_offset) +
-            ", limit=" + std::to_string(hint_limit) + ") to inspect.]";
+    if (include_read_hint) {
+      note += " Full output: " + *spill_path + " " + std::string{kSpillEmDash} +
+              " use read(path=\"" + *spill_path +
+              "\", offset=" + std::to_string(hint_offset) +
+              ", limit=" + std::to_string(hint_limit) + ") to inspect.]";
+    } else {
+      note += " Full output: " + *spill_path + ".]";
+    }
     if (spill_elided_bytes > 0U) {
       note += " [Spill file compacted: " + FormatByteSize(spill_elided_bytes) +
               " elided from middle.]";
@@ -1273,9 +1275,9 @@ BashOutputSummary OutputShaper::BuildSummary(bool include_live_pending) const {
         .est_tokens = CeilingTokens(head_slice.token_quarters +
                                     tail_slice.token_quarters),
     };
-    summary.truncation_note =
-        FormatTruncationHint(1U, 1U, summary.total_bytes, 1U, 1U,
-                             summary.spill_path, summary.spill_elided_bytes);
+    summary.truncation_note = FormatTruncationHint(
+        1U, 1U, summary.total_bytes, 1U, 1U, summary.spill_path,
+        summary.spill_elided_bytes, budget_.include_read_hint);
     return summary;
   }
 
@@ -1315,7 +1317,8 @@ BashOutputSummary OutputShaper::BuildSummary(bool include_live_pending) const {
       kDefaultMaxLines);
   summary.truncation_note = FormatTruncationHint(
       kept_lines, total_lines_, summary.total_bytes, hint_offset, hint_limit,
-      summary.spill_path, summary.spill_elided_bytes);
+      summary.spill_path, summary.spill_elided_bytes,
+      budget_.include_read_hint);
   return summary;
 }
 

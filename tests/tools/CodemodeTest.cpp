@@ -136,10 +136,10 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
         sc->description,
         {"\"max_output_tokens\": 10000", "// @options:", "frozen globalThis",
          "read_many", "edit_many", "structured: true", "batch", "parallel",
-         "store", "load", "ENV", "ALL_TOOLS", "searchTools", "describeTool",
-         "describeNamespace"});
+         "store", "load", "ENV", "api(...)", "<codemode>"});
     CheckLacks(sc->description, "4000");
-    // Mode = "on": callable direct tools carry concise Codemode: call hints.
+    // Mode = "on": only tools whose script return value is not plain text carry
+    // Codemode: return hints; plain-text tools stay undecorated.
     const auto rd_on = FindToolSchema(h.pipeline, "read");
     REQUIRE(rd_on.has_value());
     CheckContainsAll(
@@ -156,8 +156,7 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
       CAPTURE(t);
       const auto s = FindToolSchema(h.pipeline, t);
       REQUIRE(s.has_value());
-      CheckHas(s->description, "Codemode: `tools." + std::string{t} +
-                                   "(args)` resolves to a string.");
+      CheckLacks(s->description, "Codemode:");
     }
     const auto fn_on = FindToolSchema(h.pipeline, "find");
     REQUIRE(fn_on.has_value());
@@ -178,8 +177,7 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
                       "id", "count?"});
     const auto plain_on = FindToolSchema(h.pipeline, "plain_direct");
     REQUIRE(plain_on.has_value());
-    CheckHas(plain_on->description,
-             "Codemode: `tools.plain_direct(args)` resolves to a string.");
+    CheckLacks(plain_on->description, "Codemode:");
     // Model-only tools (model_only_ctrl) never receive Codemode: hints and
     // cannot be called from scripts.
     const auto mo_on = FindToolSchema(h.pipeline, "model_only_ctrl");
@@ -229,11 +227,12 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     }
     const auto sc_only = FindToolSchema(only_h.pipeline, "codemode");
     REQUIRE(sc_only.has_value());
-    CheckContainsAll(sc_only->description,
-                     {"\"max_output_tokens\": 10000", "read(", "bash(",
-                      "direct_dyn_only(", "structured: true", "lines",
-                      "entries", "next_offset", "truncated", "N\xE2\x86\x92"});
-    CheckContainsNone(sc_only->description, {"model_only_ctrl(", "4000"});
+    CHECK(sc_only->description == sc->description);
+    const std::string only_sec = only_h.pipeline.RenderCodemodeSection();
+    CheckContainsAll(
+        only_sec, {"read(", "bash(", "direct_dyn_only(", "structured?: boolean",
+                   "lines", "entries", "next_offset", "truncated"});
+    CheckLacks(only_sec, "model_only_ctrl(");
     only_h.Write("mode_only.txt", "hello-only");
     const auto only_run = only_h.CodeJson(R"JS(
       const txt = await tools.read({ path: "mode_only.txt", structured: true });
@@ -1466,10 +1465,7 @@ TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
     ToolHarness h{{.selection = {.cli_tools = S{"+codemode"}}}};
     const auto sc = FindToolSchema(h.pipeline, "codemode");
     REQUIRE(sc.has_value());
-    CheckContainsAll(
-        sc->description,
-        {"declare function store(key: string, value: unknown): void;",
-         "declare function load(key: string): unknown;"});
+    CheckContainsAll(sc->description, {"store(k, v)", "load(k)"});
 
     const auto r = h.Code(
         "const storeDesc = Object.getOwnPropertyDescriptor(globalThis, "
@@ -2215,14 +2211,17 @@ TEST_CASE(
       return s.name == "mcp__docs__search" || s.name == "mcp__docs__get-page";
     }));
 
-    // Listed in codemode description even in mode == kOn.
+    // Listed in RenderCodemodeSection() even in mode == kOn while codemode's
+    // tool description stays static.
     const auto cm_it = std::ranges::find_if(
         schemas, [](const auto& s) { return s.name == "codemode"; });
     REQUIRE(cm_it != schemas.end());
-    CheckContainsAll(cm_it->description,
-                     {"Codemode namespaces", "mcp__docs (2 tools)",
-                      "Documentation search server", "mcp__docs__search",
-                      "mcp__docs__get_page"});
+    CheckLacks(cm_it->description, "mcp__docs__search");
+    const std::string cm_sec = ch.pipeline.RenderCodemodeSection();
+    CheckContainsAll(
+        cm_sec, {"Namespaces of tools scripts can call", "mcp__docs (2 tools)",
+                 "Documentation search server", "mcp__docs__search",
+                 "mcp__docs__get_page"});
 
     // Callable via jsName and raw bracket name, discoverable via ALL_TOOLS,
     // searchTools, describeTool, describeNamespace.
@@ -2265,12 +2264,8 @@ TEST_CASE(
          .selection = {.implicit_activate_codemode = true}}};
     register_cm_tool(zch.pipeline, "mcp__docs__search", "mcp__docs",
                      "Documentation search server", "Search project docs");
-    const auto zschemas = zch.pipeline.ToolSchemas();
-    const auto zcm = std::ranges::find_if(
-        zschemas, [](const auto& s) { return s.name == "codemode"; });
-    REQUIRE(zcm != zschemas.end());
-    CheckContainsAll(zcm->description,
-                     {"mcp__docs (1 tool)", "inline_budget = 0"});
-    CheckLacks(zcm->description, "declare const tools:");
+    const std::string zsec = zch.pipeline.RenderCodemodeSection();
+    CheckContainsAll(zsec, {"mcp__docs (1 tool)", "inline_budget = 0"});
+    CheckLacks(zsec, "declare const tools:");
   }
 }

@@ -87,8 +87,10 @@ struct BuildSystemPromptOptions {
   std::map<std::string, std::vector<std::string>> tool_guidelines{};
   // Optional additional guidelines.
   std::vector<std::string> prompt_guidelines{};
-  // True when MCP server tools are registered.
-  bool has_mcp_tools{false};
+  // True when direct MCP server tools (`mcp__*`) are declared top-level.
+  bool has_direct_mcp_tools{false};
+  // Optional pre-rendered codemode catalog section for `<codemode>`.
+  std::string codemode_section{};
   // Optional pre-rendered MCP servers summary section for `<mcp_servers>`.
   std::string mcp_servers_section{};
   // Optional active model identity rendered as `<model>`.

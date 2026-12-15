@@ -99,7 +99,7 @@ struct ToolPipeline::Impl {
   void ApplyWorkspaceRoot(std::string root);
 
   // Codemode bridging (ToolPipelineCodemode.cpp)
-  [[nodiscard]] std::string BuildCodemodeToolDescription() const;
+  [[nodiscard]] std::string RenderCodemodeSection() const;
   [[nodiscard]] std::string DecorateDescriptionForCodemode(
       std::string_view raw_name, std::string_view base_description) const;
   [[nodiscard]] codemode::NestedCallHost BuildCodemodeHost(

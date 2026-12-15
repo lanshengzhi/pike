@@ -158,7 +158,7 @@ pike::ai::ToolSchema BuildBuiltinSchema(const ImplT& impl,
                                         const detail::ToolSpec& spec) {
   std::string description =
       spec.kind == detail::ToolKind::kCodemode
-          ? impl.BuildCodemodeToolDescription()
+          ? std::string{detail::CodemodeBaseDescription()}
           : impl.DecorateDescriptionForCodemode(spec.name, spec.description);
   pike::ai::ToolSchema schema{
       .name = std::string{spec.name},
@@ -1061,7 +1061,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                              SingleToolCallback done) -> pike::AsyncOp {
             return cur.bash_executor.StartBash(
                 call.request, std::get<detail::BashArgs>(call.args), bash_env,
-                std::move(done));
+                std::move(done), cur.IsActiveTool("read"));
           },
           std::move(token), pike::AsyncCancelMode::kGracefulSettle);
   }
@@ -1429,6 +1429,9 @@ std::size_t ToolPipeline::CancelActive() {
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::ToolSchemas() const {
   return impl_->ToolSchemas();
+}
+std::string ToolPipeline::RenderCodemodeSection() const {
+  return impl_->RenderCodemodeSection();
 }
 std::vector<std::string> ToolPipeline::ActiveToolNames() const {
   return impl_->active_tools;

@@ -1239,9 +1239,278 @@ codemode::HostReply HandleDiscoverDescribeNamespace(
   return {.ok = true, .is_json = false, .value = std::move(out)};
 }
 
+std::string LooseApiName(std::string_view raw) {
+  const std::string_view trimmed = pike::TrimAscii(raw);
+  std::string replaced;
+  replaced.reserve(trimmed.size() + 4U);
+  for (const char ch : trimmed) {
+    if (ch == '.' || ch == '/') {
+      replaced += "__";
+    } else {
+      replaced.push_back(ch);
+    }
+  }
+  std::string norm = codemode::NormalizeCodemodeIdentifier(replaced);
+  for (char& ch : norm) {
+    ch = pike::ToLowerAsciiChar(ch);
+  }
+  constexpr std::string_view kMcpPrefix = "mcp__";
+  if (norm.starts_with(kMcpPrefix)) {
+    norm.erase(0U, kMcpPrefix.size());
+  }
+  return norm;
+}
+
+constexpr std::size_t kApiSearchLimit = 6U;
+constexpr std::size_t kMaxApiSearchLimit = 50U;
+constexpr std::size_t kApiFullSearchHits = 2U;
+constexpr std::size_t kNamespaceApiBudget = 6'000U;
+constexpr std::size_t kMaxApiNameMatches = 5U;
+
+bool MatchesLooseNamespace(const ToolMetadataView& v,
+                           std::string_view wanted_loose) {
+  if (v.namespace_name.empty()) return false;
+  if (LooseApiName(v.namespace_name) == wanted_loose) return true;
+  for (const std::string& alias : v.namespace_aliases) {
+    if (LooseApiName(alias) == wanted_loose) return true;
+  }
+  return false;
+}
+
+std::vector<const ToolMetadataView*> CollectNamespaceToolsForApi(
+    std::span<const ToolMetadataView> callable, std::string_view name) {
+  const std::string wanted = LooseApiName(name);
+  std::vector<const ToolMetadataView*> out;
+  for (const ToolMetadataView& v : callable) {
+    if (MatchesLooseNamespace(v, wanted)) out.push_back(&v);
+  }
+  return out;
+}
+
+std::vector<const ToolMetadataView*> FindToolsForApi(
+    std::span<const ToolMetadataView> callable, std::string_view name) {
+  const std::string wanted = LooseApiName(name);
+  std::vector<const ToolMetadataView*> out;
+  for (const ToolMetadataView& v : callable) {
+    if (LooseApiName(v.raw_name) == wanted) out.push_back(&v);
+  }
+  if (!out.empty()) return out;
+  for (const ToolMetadataView& v : callable) {
+    if (!v.namespace_name.empty() && wanted == LooseApiName(v.namespace_name) +
+                                                   "__" +
+                                                   LooseApiName(v.raw_name)) {
+      out.push_back(&v);
+    }
+  }
+  if (!out.empty()) return out;
+  const std::string suffix = "__" + wanted;
+  for (const ToolMetadataView& v : callable) {
+    if (LooseApiName(v.raw_name).ends_with(suffix)) {
+      out.push_back(&v);
+      if (out.size() >= kMaxApiNameMatches) break;
+    }
+  }
+  return out;
+}
+
+std::string RenderApiNamespaceView(
+    std::span<const ToolMetadataView* const> ns_tools) {
+  const ToolMetadataView& first = *ns_tools.front();
+  std::string header = "// namespace: " + std::string{first.namespace_name} +
+                       " (" + std::to_string(ns_tools.size()) +
+                       (ns_tools.size() == 1U ? " tool)" : " tools)");
+  const std::string_view ns_desc =
+      first.is_builtin ? std::string_view{"Built-in Pike workspace tools"}
+                       : first.namespace_description;
+  for (const std::string& line : SplitTrimmedLines(ns_desc)) {
+    header += "\n// " + line;
+  }
+  if (!first.namespace_instructions.empty() &&
+      first.namespace_instructions.size() <= 400U) {
+    for (const std::string& line :
+         SplitTrimmedLines(first.namespace_instructions)) {
+      header += "\n// " + line;
+    }
+  }
+
+  std::string full = header + "\ndeclare const tools: {\n";
+  bool fits = true;
+  for (const ToolMetadataView* tool : ns_tools) {
+    full += RenderMemberBlock(*tool, kNamespaceApiBudget);
+    if (full.size() > kNamespaceApiBudget) {
+      fits = false;
+      break;
+    }
+  }
+  if (fits) {
+    full += "};";
+    return full;
+  }
+
+  std::vector<std::string> names;
+  names.reserve(ns_tools.size());
+  for (const ToolMetadataView* tool : ns_tools) {
+    names.push_back(codemode::NormalizeCodemodeIdentifier(tool->raw_name));
+  }
+  std::string index = header + "\n// " + std::to_string(ns_tools.size()) +
+                      " tools. Signatures: api(";
+  for (std::size_t i = 0U; i < std::min<std::size_t>(names.size(), 2U); ++i) {
+    if (i > 0U) index += ", ";
+    index += "\"" + names[i] + "\"";
+  }
+  index += "); search: api({ query: \"...\", namespace: \"" +
+           std::string{first.namespace_name} + "\" }).\n" +
+           JoinStrings(names, ", ");
+  return index;
+}
+
+std::string RunApiSearch(std::span<const ToolMetadataView> callable,
+                         std::string_view query,
+                         std::optional<std::string_view> ns_filter,
+                         std::size_t limit) {
+  std::vector<const ToolMetadataView*> pool;
+  if (ns_filter.has_value()) {
+    pool = CollectNamespaceToolsForApi(callable, *ns_filter);
+    if (pool.empty()) {
+      return "// no namespace named \"" + std::string{*ns_filter} + "\"";
+    }
+  } else {
+    pool.reserve(callable.size());
+    for (const ToolMetadataView& v : callable) pool.push_back(&v);
+  }
+
+  std::vector<detail::ToolSearchDocument> docs;
+  std::unordered_map<std::string_view, const ToolMetadataView*> by_name;
+  docs.reserve(pool.size());
+  by_name.reserve(pool.size());
+  const bool use_ns = !ns_filter.has_value();
+  for (const ToolMetadataView* v : pool) {
+    docs.push_back(detail::CreateToolSearchDocument(
+        v->raw_name, v->description, v->input_schema_json,
+        use_ns ? v->namespace_name : std::string_view{},
+        use_ns ? v->namespace_description : std::string_view{},
+        use_ns ? v->namespace_instructions : std::string_view{}));
+    by_name.emplace(v->raw_name, v);
+  }
+
+  const auto matches = detail::RankToolSearch(query, docs, limit);
+  const std::string where =
+      ns_filter.has_value() ? (" in " + std::string{*ns_filter}) : "";
+  if (matches.empty()) {
+    return "// nothing matches \"" + std::string{query} + "\"" + where;
+  }
+
+  std::string out =
+      "// best matches for \"" + std::string{query} + "\"" + where + "\n";
+  for (std::size_t i = 0U; i < matches.size(); ++i) {
+    const auto it = by_name.find(matches[i].name);
+    if (it == by_name.end() || it->second == nullptr) continue;
+    const ToolMetadataView& v = *it->second;
+    if (i < kApiFullSearchHits) {
+      out += "declare const tools: {\n" +
+             RenderMemberBlock(v, kDefaultInputSchemaMaxChars) + "};\n";
+    } else {
+      out += "- " + codemode::NormalizeCodemodeIdentifier(v.raw_name);
+      if (const std::string summary = detail::FirstLine(v.description);
+          !summary.empty()) {
+        out += ": " + summary;
+      }
+      out.push_back('\n');
+    }
+  }
+  if (matches.size() > kApiFullSearchHits) {
+    out += "// full signatures: api(\"<name>\")";
+  } else if (!out.empty() && out.back() == '\n') {
+    out.pop_back();
+  }
+  return out;
+}
+
+std::string HandleApiObjectArg(std::span<const ToolMetadataView> callable,
+                               pike::json::View item) {
+  const auto q = item.GetString("query");
+  const auto ns = item.GetString("namespace");
+  const auto lim = item.GetUint64("limit");
+  const std::string_view query =
+      q.has_value() ? pike::TrimAscii(*q) : std::string_view{};
+  const std::size_t eff_limit =
+      lim.has_value() && *lim > 0U
+          ? std::min<std::size_t>(static_cast<std::size_t>(*lim),
+                                  kMaxApiSearchLimit)
+          : kApiSearchLimit;
+  if (!query.empty()) {
+    return RunApiSearch(callable, query, ns, eff_limit);
+  }
+  if (ns.has_value() && !pike::TrimAscii(*ns).empty()) {
+    const auto ns_tools = CollectNamespaceToolsForApi(callable, *ns);
+    return ns_tools.empty()
+               ? ("// no namespace named \"" + std::string{*ns} + "\"")
+               : RenderApiNamespaceView(ns_tools);
+  }
+  return "// api() takes tool and namespace names, { query, namespace?, "
+         "limit? }, or { namespace }";
+}
+
+codemode::HostReply HandleDiscoverApi(
+    std::span<const ToolMetadataView> callable, std::string_view args_json) {
+  auto doc = pike::json::ParseDoc(args_json);
+  if (!doc.has_value() || !doc->Root().IsArray()) {
+    return {.ok = false, .value = "api: expected a JSON array of arguments"};
+  }
+  const pike::json::View arr = doc->Root();
+  if (arr.Size() == 0U) {
+    return {
+        .ok = true,
+        .is_json = false,
+        .value =
+            "// api() takes tool and namespace names, { query, namespace?, "
+            "limit? }, or { namespace }",
+    };
+  }
+
+  std::vector<std::string> blocks;
+  for (auto it = arr.ArrayIter(); it.Next();) {
+    const pike::json::View item = it.Value();
+    if (item.IsObject()) {
+      blocks.push_back(HandleApiObjectArg(callable, item));
+      continue;
+    }
+    const auto str = item.AsString();
+    const std::string name =
+        str ? std::string{pike::TrimAscii(*str)} : item.AsRawJson();
+    if (name.empty()) continue;
+
+    if (const auto ns_tools = CollectNamespaceToolsForApi(callable, name);
+        !ns_tools.empty()) {
+      blocks.push_back(RenderApiNamespaceView(ns_tools));
+      continue;
+    }
+    if (const auto matched = FindToolsForApi(callable, name);
+        !matched.empty()) {
+      std::string out = "declare const tools: {\n";
+      for (const ToolMetadataView* tool : matched) {
+        out += RenderMemberBlock(*tool, kDefaultInputSchemaMaxChars);
+      }
+      out += "};";
+      blocks.push_back(std::move(out));
+      continue;
+    }
+    blocks.push_back("// no namespace or tool named \"" + name +
+                     "\"; searching instead");
+    blocks.push_back(
+        RunApiSearch(callable, name, std::nullopt, kApiSearchLimit));
+  }
+
+  return {.ok = true, .is_json = false, .value = JoinStrings(blocks, "\n\n")};
+}
+
 template <typename ImplT>
 codemode::HostReply HandleDiscover(const ImplT& impl,
                                    const codemode::WorkerDiscoverWire& req) {
+  if (req.action == "api") {
+    return HandleDiscoverApi(CollectCallableToolViews(impl),
+                             req.args_json.value_or("[]"));
+  }
   if (req.action == "search_tools") {
     return HandleDiscoverSearchTools(CollectCallableToolViews(impl), req);
   }
@@ -1718,123 +1987,68 @@ std::string FormatCodemodeReturnHint(const ToolMetadataView& tool) {
   }
   std::string quoted = pike::json::QuoteString(tool.raw_name);
   if (quoted.empty()) quoted = "\"" + std::string{tool.raw_name} + "\"";
-  return "a value; `await describeTool(" + quoted + ")` shows its type";
+  return "a value; `await api(" + quoted + ")` shows its type";
 }
 
-}  // namespace
+struct CodemodeNsInfo {
+  std::string_view name{};
+  std::string_view description{};
+  std::size_t tool_count{0};
+};
 
-std::string ToolPipeline::Impl::DecorateDescriptionForCodemode(
-    std::string_view raw_name, std::string_view base_description) const {
-  if (!IsCodemodeActive() || config.codemode.mode != CodemodeMode::kOn) {
-    return std::string{base_description};
-  }
-  const auto view = ResolveToolView(*this, raw_name);
-  if (!view.has_value() || view->exposure == ToolExposure::kModelOnly ||
-      view->exposure == ToolExposure::kHidden) {
-    return std::string{base_description};
-  }
-  const std::string js_name =
-      codemode::NormalizeCodemodeIdentifier(view->raw_name);
-  std::string hint = "Codemode: `tools." + js_name + "(args)` resolves to " +
-                     FormatCodemodeReturnHint(*view) + ".";
-  const std::string_view trimmed = pike::TrimAscii(base_description);
-  if (trimmed.empty()) return hint;
-  return std::string{trimmed} + "\n\n" + hint;
+std::string TruncateNamespaceSummary(std::string_view description,
+                                     std::size_t max_chars) {
+  if (max_chars == 0U) return {};
+  std::string summary = detail::FirstLine(description);
+  if (summary.empty() || summary.size() <= max_chars) return summary;
+  if (max_chars <= 3U) return {};
+  summary.resize(max_chars - 3U);
+  summary = std::string{pike::TrimAscii(summary)};
+  return summary.empty() ? std::string{} : (summary + "...");
 }
 
-std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
-  std::string out{detail::CodemodeBaseDescription()};
+std::string RenderCodemodeNamespacesBlock(
+    std::span<const CodemodeNsInfo> namespaces) {
+  if (namespaces.empty()) return {};
+  constexpr std::size_t kMaxNamespaceLinesChars = 4096U;
+  std::size_t heads_chars = 0U;
+  std::vector<std::string> heads;
+  heads.reserve(namespaces.size());
+  for (const CodemodeNsInfo& ns : namespaces) {
+    heads.push_back(std::string{ns.name} + " (" +
+                    std::to_string(ns.tool_count) +
+                    (ns.tool_count == 1U ? " tool)" : " tools)"));
+    heads_chars += heads.back().size() + 3U;
+  }
+  const std::size_t per_line =
+      heads_chars < kMaxNamespaceLinesChars
+          ? ((kMaxNamespaceLinesChars - heads_chars) / namespaces.size())
+          : 0U;
+  const std::size_t max_desc = per_line > 2U ? (per_line - 2U) : 0U;
 
-  std::vector<ToolMetadataView> codemode_tools;
-  struct CodemodeNsInfo {
-    std::string_view name{};
-    std::string_view description{};
-    std::size_t tool_count{0};
-  };
-  std::vector<CodemodeNsInfo> codemode_namespaces;
-  std::unordered_map<std::string_view, std::size_t> ns_index;
-  for (const std::unique_ptr<DynamicTool>& dyn : dynamic_tools) {
-    if (dyn->exposure != ToolExposure::kCodemode) continue;
-    if (!CheckNestedVisibility(*this, dyn->schema.name).has_value()) continue;
-    if (const auto view = ResolveToolView(*this, dyn->schema.name);
-        view.has_value()) {
-      codemode_tools.push_back(*view);
-      if (!view->namespace_name.empty()) {
-        const auto [it, inserted] =
-            ns_index.emplace(view->namespace_name, codemode_namespaces.size());
-        if (inserted) {
-          codemode_namespaces.push_back(CodemodeNsInfo{
-              .name = view->namespace_name,
-              .description = view->namespace_description,
-              .tool_count = 1U,
-          });
-        } else {
-          ++codemode_namespaces[it->second].tool_count;
-        }
-      }
+  std::string out =
+      "Namespaces of tools scripts can call; a namespace is not a tool, "
+      "`api(\"<namespace>\")` shows its tools:";
+  for (std::size_t i = 0U; i < namespaces.size(); ++i) {
+    out += "\n- " + heads[i];
+    if (const std::string summary =
+            TruncateNamespaceSummary(namespaces[i].description, max_desc);
+        !summary.empty()) {
+      out += ": " + summary;
     }
   }
+  return out;
+}
 
-  std::vector<ToolMetadataView> listed_tools;
-  if (config.codemode.mode == CodemodeMode::kOnly) {
-    auto push_inline = [&](std::string_view name) {
-      if (!CheckNestedVisibility(*this, name).has_value()) {
-        return;
-      }
-      if (const auto view = ResolveToolView(*this, name);
-          view.has_value() && !view->IsUndeclaredExposure()) {
-        listed_tools.push_back(*view);
-      }
-    };
-    std::unordered_set<std::string_view> added_nested;
-    for (const std::string& name : active_tools) {
-      push_inline(name);
-      for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
-        if (nested.parent_tool == name &&
-            added_nested.insert(nested.name).second) {
-          push_inline(nested.name);
-        }
-      }
-    }
-    for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
-      if (added_nested.insert(nested.name).second) {
-        push_inline(nested.name);
-      }
-    }
+std::string RenderCodemodeInlineToolsBlock(
+    std::span<const ToolMetadataView> listed_tools, std::size_t inline_budget) {
+  if (listed_tools.empty()) return {};
+  if (inline_budget == 0U) {
+    return "Inline tool declarations are omitted (`inline_budget = 0`); "
+           "use `api(...)` to inspect callable tools.";
   }
-  for (const ToolMetadataView& cm : codemode_tools) {
-    listed_tools.push_back(cm);
-  }
-
-  if (!codemode_namespaces.empty()) {
-    out +=
-        "\n\nCodemode namespaces (callable via `tools.<name>(args)` or "
-        "inspectable with `describeNamespace(name)`):\n";
-    for (const CodemodeNsInfo& ns : codemode_namespaces) {
-      out += "- " + std::string{ns.name} + " (" +
-             std::to_string(ns.tool_count) +
-             (ns.tool_count == 1U ? " tool)" : " tools)");
-      if (const std::string summary = detail::FirstLine(ns.description);
-          !summary.empty()) {
-        out += ": " + summary;
-      }
-      out.push_back('\n');
-    }
-  }
-
-  if (listed_tools.empty()) {
-    return out;
-  }
-  if (config.codemode.inline_budget == 0U) {
-    out +=
-        "\n\nInline tool declarations are omitted (`inline_budget = 0`); "
-        "use ALL_TOOLS, searchTools(), describeTool(name), or "
-        "describeNamespace(name) to inspect callable tools.";
-    return out;
-  }
-
   std::string block =
-      "\n\nTools on `tools`:\n```ts\n"
+      "Tools on `tools`:\n```ts\n"
       "declare const tools: {\n";
   std::size_t used_tokens = 0U;
   std::size_t omitted = 0U;
@@ -1857,7 +2071,7 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
     member.push_back('\n');
     const std::size_t member_tokens =
         (member.size() + kCharsPerToken - 1U) / kCharsPerToken;
-    if (used_tokens + member_tokens > config.codemode.inline_budget) {
+    if (used_tokens + member_tokens > inline_budget) {
       omitted = listed_tools.size() - i;
       break;
     }
@@ -1867,11 +2081,101 @@ std::string ToolPipeline::Impl::BuildCodemodeToolDescription() const {
   if (omitted > 0U) {
     block.append(kIndent);
     block += "// ... " + std::to_string(omitted) +
-             " more tool(s) omitted; use ALL_TOOLS, searchTools(), or "
-             "describeTool(name).\n";
+             " more tool(s) omitted; use api(...) to inspect.\n";
   }
   block += "};\n```";
-  return out + block;
+  return block;
+}
+
+}  // namespace
+
+std::string ToolPipeline::Impl::DecorateDescriptionForCodemode(
+    std::string_view raw_name, std::string_view base_description) const {
+  if (!IsCodemodeActive() || config.codemode.mode != CodemodeMode::kOn) {
+    return std::string{base_description};
+  }
+  const auto view = ResolveToolView(*this, raw_name);
+  if (!view.has_value() || view->exposure == ToolExposure::kModelOnly ||
+      view->exposure == ToolExposure::kHidden) {
+    return std::string{base_description};
+  }
+  const std::string return_hint = FormatCodemodeReturnHint(*view);
+  if (return_hint == "a string") {
+    return std::string{base_description};
+  }
+  const std::string js_name =
+      codemode::NormalizeCodemodeIdentifier(view->raw_name);
+  std::string hint = "Codemode: `tools." + js_name + "(args)` resolves to " +
+                     return_hint + ".";
+  const std::string_view trimmed = pike::TrimAscii(base_description);
+  if (trimmed.empty()) return hint;
+  return std::string{trimmed} + "\n\n" + hint;
+}
+
+std::string ToolPipeline::Impl::RenderCodemodeSection() const {
+  if (!IsCodemodeActive()) return {};
+
+  std::vector<ToolMetadataView> codemode_tools;
+  std::vector<CodemodeNsInfo> namespaces;
+  std::unordered_map<std::string_view, std::size_t> ns_index;
+  for (const std::unique_ptr<DynamicTool>& dyn : dynamic_tools) {
+    if (dyn->exposure != ToolExposure::kCodemode &&
+        dyn->exposure != ToolExposure::kDeferred) {
+      continue;
+    }
+    if (!CheckNestedVisibility(*this, dyn->schema.name).has_value()) continue;
+    const auto view = ResolveToolView(*this, dyn->schema.name);
+    if (!view.has_value()) continue;
+    if (dyn->exposure == ToolExposure::kCodemode) {
+      codemode_tools.push_back(*view);
+    }
+    if (view->namespace_name.empty()) continue;
+    const auto [it, inserted] =
+        ns_index.emplace(view->namespace_name, namespaces.size());
+    if (inserted) {
+      namespaces.push_back({.name = view->namespace_name,
+                            .description = view->namespace_description,
+                            .tool_count = 1U});
+    } else {
+      ++namespaces[it->second].tool_count;
+    }
+  }
+  std::ranges::sort(namespaces, {}, &CodemodeNsInfo::name);
+
+  std::vector<ToolMetadataView> listed_tools;
+  if (config.codemode.mode == CodemodeMode::kOnly) {
+    auto push_inline = [&](std::string_view name) {
+      if (!CheckNestedVisibility(*this, name).has_value()) return;
+      if (const auto view = ResolveToolView(*this, name);
+          view.has_value() && !view->IsUndeclaredExposure()) {
+        listed_tools.push_back(*view);
+      }
+    };
+    std::unordered_set<std::string_view> added_nested;
+    for (const std::string& name : active_tools) {
+      push_inline(name);
+      for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
+        if (nested.parent_tool == name &&
+            added_nested.insert(nested.name).second) {
+          push_inline(nested.name);
+        }
+      }
+    }
+    for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
+      if (added_nested.insert(nested.name).second) push_inline(nested.name);
+    }
+  }
+  listed_tools.insert(listed_tools.end(), codemode_tools.begin(),
+                      codemode_tools.end());
+
+  std::string out = RenderCodemodeNamespacesBlock(namespaces);
+  if (const std::string tools_block = RenderCodemodeInlineToolsBlock(
+          listed_tools, config.codemode.inline_budget);
+      !tools_block.empty()) {
+    if (!out.empty()) out += "\n\n";
+    out += tools_block;
+  }
+  return out;
 }
 
 codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(

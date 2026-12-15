@@ -339,6 +339,7 @@ class ToolPipeline {
   using BatchCallback = std::move_only_function<void(std::vector<ToolOutcome>)>;
 
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ToolSchemas() const;
+  [[nodiscard]] std::string RenderCodemodeSection() const;
   [[nodiscard]] std::vector<std::string> ActiveToolNames() const;
   [[nodiscard]] std::vector<std::string> AllToolNames() const;
 

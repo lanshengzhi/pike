@@ -461,11 +461,13 @@ TEST_CASE(
     CHECK(s_slow->state == McpServerState::kFailed);
     CHECK(McpServerStateToString(s_slow->state) == "error");
 
-    // Turn 1's frozen Session Genesis captured fast_http's tools and summary!
+    // Turn 1's frozen Session Genesis captured fast_http's direct tools!
     const auto reqs = ch.Models().Inference().RecordedRequests();
     REQUIRE(reqs.size() == 1U);
-    CheckHas(reqs[0].system, "fast_http");
-    CheckHas(reqs[0].system, "Fast HTTP");
+    CheckHas(
+        reqs[0].system,
+        "MCP server tools are available under mcp__<server>__<tool> names");
+    CheckLacks(reqs[0].system, "<mcp_servers>");
     CHECK(std::ranges::any_of(reqs[0].tools, [](const ToolSchema& t) {
       return t.name == "mcp__fast_http__echo";
     }));

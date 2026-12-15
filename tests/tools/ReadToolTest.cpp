@@ -57,15 +57,19 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
   f.Write("bom_only.txt", "\xEF\xBB\xBF");
 
   SUBCASE("full read, offset/limit, body-free details, and bare EOF") {
-    const auto fd =
-        CheckReadOk(f, R"({"path":"  notes.txt  ","offset":0,"limit":0})",
-                    "File: notes.txt (", "end_of_file",
-                    {"\n1\xE2\x86\x92"
-                     "alpha\n2\xE2\x86\x92"
-                     "beta\n3\xE2\x86\x92"
-                     "gamma\n4\xE2\x86\x92"
-                     "delta\n"},
-                    {"[Note:"});
+    const auto bad_zero_limit =
+        f.Call("read", R"({"path":"notes.txt","limit":0})");
+    CHECK_FALSE(bad_zero_limit.success);
+    CHECK(bad_zero_limit.error.code == ErrorCode::kToolValidationFailed);
+
+    const auto fd = CheckReadOk(f, R"({"path":"  notes.txt  ","offset":0})",
+                                "File: notes.txt (", "end_of_file",
+                                {"\n1\xE2\x86\x92"
+                                 "alpha\n2\xE2\x86\x92"
+                                 "beta\n3\xE2\x86\x92"
+                                 "gamma\n4\xE2\x86\x92"
+                                 "delta\n"},
+                                {"[Note:"});
     const auto& id = RequireField(fd, "file_identity");
     REQUIRE(id.IsObject());
     CHECK(id.Contains("dev"));

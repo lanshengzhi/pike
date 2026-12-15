@@ -42,7 +42,8 @@ class BashExecutor {
   [[nodiscard]] pike::AsyncOp StartBash(const ToolCallRequest& request,
                                         const BashArgs& args,
                                         const BashSessionEnv& bash_env,
-                                        ToolCallback on_complete);
+                                        ToolCallback on_complete,
+                                        bool include_read_hint = true);
   [[nodiscard]] pike::AsyncOp StartBashForScript(const ToolCallRequest& request,
                                                  const BashArgs& args,
                                                  const BashSessionEnv& bash_env,

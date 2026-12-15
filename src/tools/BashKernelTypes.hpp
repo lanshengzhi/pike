@@ -31,6 +31,7 @@ struct BashBudget {
   std::uint64_t max_chars{kDefaultMaxChars};
   std::uint64_t max_est_tokens{kDefaultMaxEstTokens};
   std::uint64_t per_line_cap{kDefaultPerLineCap};
+  bool include_read_hint{true};
 };
 
 struct Exited {

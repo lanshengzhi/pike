@@ -86,7 +86,7 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
   SUBCASE("validation errors, empty write, and batch isolation") {
     ToolHarness h;
     h.Write("keep.txt", "keep me\n");
-    constexpr std::array<std::array<const char*, 3>, 13> cases{{
+    constexpr std::array<std::array<const char*, 3>, 12> cases{{
         {"unknown tool", "delete_everything", "{}"},
         {"legacy tool name", "read_file", R"({"path":"keep.txt"})"},
         {"malformed json", "read", R"({"path":)"},
@@ -97,10 +97,8 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
         {"negative read limit", "read", R"({"path":"keep.txt","limit":-5})"},
         {"legacy bash timeout_ms", "bash",
          R"({"command":"true","timeout_ms":1000})"},
-        {"edit top-level snake", "edit",
-         R"({"path":"keep.txt","old_text":"keep","new_text":"x"})"},
-        {"edit camelCase entry", "edit",
-         R"({"path":"keep.txt","edits":[{"oldText":"keep","newText":"x"}]})"},
+        {"edit unknown entry key", "edit",
+         R"({"path":"keep.txt","edits":[{"old_text":"keep","new_text":"x","extra":1}]})"},
         {"edit empty array", "edit", R"({"path":"keep.txt","edits":[]})"},
         {"edit empty old_text", "edit",
          R"({"path":"keep.txt","edits":[{"old_text":"","new_text":"x"}]})"},
@@ -225,8 +223,7 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
              "incrementally.");
 
     // Verify canonical built-in prompt snippets, guidelines, and descriptions.
-    CHECK(BuiltinToolPromptSnippet("bash") ==
-          "Execute bash commands (ls, grep, find, etc.)");
+    CHECK(BuiltinToolPromptSnippet("bash") == "Execute bash commands");
     CHECK(BuiltinToolPromptSnippet("edit") ==
           "Make precise file edits with exact text replacement, including "
           "multiple disjoint edits in one call");
@@ -234,9 +231,11 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
           "Search file contents for patterns (respects .gitignore)");
     CHECK(BuiltinToolPromptSnippet("find") ==
           "Find files by glob pattern (respects .gitignore)");
-    REQUIRE(BuiltinToolPromptGuidelines("read").size() == 1U);
+    REQUIRE(BuiltinToolPromptGuidelines("read").size() == 2U);
     CHECK(BuiltinToolPromptGuidelines("read")[0] ==
           "Use read to examine files instead of cat or sed.");
+    CHECK(BuiltinToolPromptGuidelines("read")[1] ==
+          "Do not re-read a file solely to verify a successful edit or write.");
     REQUIRE(BuiltinToolPromptGuidelines("write").size() == 1U);
     CHECK(BuiltinToolPromptGuidelines("write")[0] ==
           "Use write only for new files or complete rewrites.");
@@ -274,8 +273,11 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     ToolHarness ts_h{{.selection = {.cli_tools = S{"+tool_search"}}}};
     const auto ts_schema = FindToolSchema(ts_h.pipeline, "tool_search");
     REQUIRE(ts_schema.has_value());
-    CheckHas(ts_schema->description,
-             "For MCP tool discovery, always use tool_search.");
+    CheckContainsAll(ts_schema->description,
+                     {"Search deferred tools", "inputSchema",
+                      "tool_call({ name, arguments })"});
+    CheckLacks(ts_schema->description,
+               "For MCP tool discovery, always use tool_search.");
 
     for (std::string_view t : {"grep", "find", "ls", "tool_search"}) {
       CAPTURE(t);
@@ -1677,5 +1679,44 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     CHECK(p4->CancelActive() == 1);
     CHECK(p4 == nullptr);
     REQUIRE(static_cast<bool>(leaked));
+  }
+}
+
+TEST_CASE("ToolPipeline: edit argument tolerance and read-aware bash spill") {
+  SUBCASE("edit accepts stringified edits, single object, and camelCase keys") {
+    ToolHarness h;
+    h.Write("sample.txt", "one\ntwo\nthree\nfour\n");
+
+    const auto r1 = h.Call(
+        "edit",
+        R"({"path":"sample.txt","edits":"[{\"oldText\":\"one\",\"newText\":\"ONE\"}]"})");
+    REQUIRE(r1.success);
+    CHECK(h.ReadDisk("sample.txt") == "ONE\ntwo\nthree\nfour\n");
+
+    const auto r2 = h.Call(
+        "edit",
+        R"({"path":"sample.txt","edits":{"oldText":"two","newText":"TWO"}})");
+    REQUIRE(r2.success);
+    CHECK(h.ReadDisk("sample.txt") == "ONE\nTWO\nthree\nfour\n");
+
+    const auto r3 = h.Call(
+        "edit", R"({"path":"sample.txt","oldText":"three","newText":"THREE"})");
+    REQUIRE(r3.success);
+    CHECK(h.ReadDisk("sample.txt") == "ONE\nTWO\nTHREE\nfour\n");
+
+    const auto r4 = h.Call(
+        "edit", R"({"path":"sample.txt","old_text":"four","new_text":"FOUR"})");
+    REQUIRE(r4.success);
+    CHECK(h.ReadDisk("sample.txt") == "ONE\nTWO\nTHREE\nFOUR\n");
+  }
+
+  SUBCASE("bash truncation hint omits read(...) when read tool is disabled") {
+    ToolHarness h{{.bash = {.max_output_lines = 4U, .max_output_chars = 200U},
+                   .selection = {.exclude_tools = {"read"}}}};
+    CHECK_FALSE(h.HasActive("read"));
+    const auto out = h.Call("bash", R"({"command":"seq 1 50"})");
+    REQUIRE(out.success);
+    CheckHas(out.content, "Full output:");
+    CheckLacks(out.content, "use read(");
   }
 }

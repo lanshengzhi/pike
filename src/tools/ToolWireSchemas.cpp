@@ -28,11 +28,9 @@ struct JsonStruct<pike::tools::detail::WriteArgs> {
             "path", &T::path,
             {.description = "Path to the file to write (relative or absolute)",
              .required = true}),
-        Field("content", &T::content,
-              {.description =
-                   "Content to write to the file; missing parent directories "
-                   "are created",
-               .required = true}),
+        Field(
+            "content", &T::content,
+            {.description = "Content to write to the file", .required = true}),
     };
   }
 };
@@ -516,8 +514,9 @@ bool LooksLikeMalformedJsonObject(std::string_view raw) noexcept {
   return false;
 }
 
-constexpr std::array<std::string_view, 1> kReadGuidelines = {
+constexpr std::array<std::string_view, 2> kReadGuidelines = {
     "Use read to examine files instead of cat or sed.",
+    "Do not re-read a file solely to verify a successful edit or write.",
 };
 constexpr std::array<std::string_view, 1> kBashGuidelines = {
     "You can inspect PIKE_* environment variables for current model and "
@@ -538,56 +537,132 @@ constexpr std::array<std::string_view, 1> kCodemodeGuidelines = {
     "them, or filter large output, instead of many separate calls.",
 };
 
+bool IsSingleEditObject(pike::json::View v) noexcept {
+  if (!v.IsObject()) return false;
+  const pike::json::View o =
+      v.Find("old_text") ? v.Find("old_text") : v.Find("oldText");
+  const pike::json::View n =
+      v.Find("new_text") ? v.Find("new_text") : v.Find("newText");
+  return o.IsString() && n.IsString();
+}
+
+void WriteNormalizedEditObject(pike::json::Writer& w, pike::json::View v) {
+  w.BeginObject();
+  const bool has_old = v.Contains("old_text");
+  const bool has_new = v.Contains("new_text");
+  for (auto it = v.ObjectIter(); it.Next();) {
+    std::string_view key = it.Key();
+    if (key == "oldText" && !has_old) {
+      key = "old_text";
+    } else if (key == "newText" && !has_new) {
+      key = "new_text";
+    }
+    w.RawField(key, it.Value().AsRawJson());
+  }
+  w.EndObject();
+}
+
+bool HasCamelCaseEditKeys(pike::json::View edits_v) noexcept {
+  if (!edits_v.IsArray()) return false;
+  for (auto it = edits_v.ArrayIter(); it.Next();) {
+    if (it.Value().IsObject() &&
+        (it.Value().Contains("oldText") || it.Value().Contains("newText"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<std::string> NormalizeEditArgumentsJson(std::string_view raw) {
+  auto doc = pike::json::ParseDoc(raw);
+  if (!doc.has_value() || !doc->Root().IsObject()) return std::nullopt;
+  const pike::json::View root = doc->Root();
+
+  const pike::json::View edits_v = root.Find("edits");
+  std::optional<pike::json::Doc> parsed_edits_doc;
+  pike::json::View resolved_edits = edits_v;
+  bool needs_rewrite = false;
+  if (edits_v.IsString()) {
+    if (const auto str = edits_v.AsString()) {
+      if (auto sub = pike::json::ParseDoc(*str);
+          sub.has_value() &&
+          (sub->Root().IsArray() || IsSingleEditObject(sub->Root()))) {
+        parsed_edits_doc = std::move(*sub);
+        resolved_edits = parsed_edits_doc->Root();
+        needs_rewrite = true;
+      }
+    }
+  } else if (IsSingleEditObject(edits_v) || HasCamelCaseEditKeys(edits_v)) {
+    needs_rewrite = true;
+  }
+
+  const pike::json::View top_old =
+      root.Find("old_text") ? root.Find("old_text") : root.Find("oldText");
+  const pike::json::View top_new =
+      root.Find("new_text") ? root.Find("new_text") : root.Find("newText");
+  const bool has_top_pair = top_old.IsString() && top_new.IsString();
+  if (!needs_rewrite && !has_top_pair) return std::nullopt;
+
+  pike::json::Writer w;
+  w.BeginObject();
+  for (auto it = root.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    const bool skip_top =
+        has_top_pair && (key == "old_text" || key == "new_text" ||
+                         key == "oldText" || key == "newText");
+    if (key == "edits" || skip_top) continue;
+    w.RawField(key, it.Value().AsRawJson());
+  }
+  w.BeginArray("edits");
+  if (resolved_edits.IsArray()) {
+    for (auto it = resolved_edits.ArrayIter(); it.Next();) {
+      if (it.Value().IsObject()) {
+        WriteNormalizedEditObject(w, it.Value());
+      } else {
+        w.Elem(pike::json::RawJson{it.Value().AsRawJson()});
+      }
+    }
+  } else if (IsSingleEditObject(resolved_edits)) {
+    WriteNormalizedEditObject(w, resolved_edits);
+  }
+  if (has_top_pair) {
+    w.BeginObject();
+    w.RawField("old_text", top_old.AsRawJson());
+    w.RawField("new_text", top_new.AsRawJson());
+    w.EndObject();
+  }
+  w.EndArray();
+  w.EndObject();
+  return w.Finish();
+}
+
 }  // namespace
 
 std::string_view CodemodeBaseDescription() noexcept {
   static const std::string kDescription = [] {
     const std::string max_tokens =
         std::to_string(CodemodeConfig::kDefaultMaxOutputTokens);
-    return "Run JavaScript in a stateless, process-isolated QuickJS sandbox "
-           "(async function body with top-level await/return, no code fence; "
-           "no direct filesystem, network, timer, or module-import access; "
-           "frozen globalThis, use const/let). Emit via return, text(v), or "
-           "console.*, and stop early with exit(). Optional line 1: "
-           "`// @options: {\"max_output_tokens\": " +
-           max_tokens +
-           ", \"timeout_ms\": 60000}`.\n"
-           "Call direct and deferred MCP tools via `await "
-           "tools.<jsName>(args)` "
-           "or `tools[\"<raw>\"]`; calls resolve to JSON values or text and "
-           "reject on failure. Filter and aggregate in JS and return only "
-           "compact results:\n"
-           "- `find` and `grep` with `structured: true` respect `.gitignore` "
-           "and return workspace paths.\n"
-           "- Use `read_many` (`{paths}`) for multi-file reads or `read` with "
-           "`structured: true` for raw `lines` and exact `total_lines` (never "
-           "count lines on default `read` strings, which prepend a `File:` "
-           "header and `N\xE2\x86\x92` prefixes).\n"
-           "- Chain discover+read or `edit_many`+verify in one script; use "
-           "`store(k, v)`/`load(k)` (branch-scoped JSON, 256 KiB/key, 1 MiB "
-           "total, `undefined` deletes) across turns.\n"
-           "```ts\n"
-           "type ToolInfo = { readonly name: string; readonly js_name: string; "
-           "readonly namespace: string; readonly description: string; readonly "
-           "exposure: \"direct\" | \"deferred\"; readonly read_only: boolean; "
-           "};\n"
-           "declare const ENV: { readonly cwd: string; readonly is_git_repo: "
-           "boolean; readonly top_entries: readonly string[]; };\n"
-           "declare const ALL_TOOLS: readonly ToolInfo[];\n"
-           "declare function searchTools(q: string, opts?: { limit?: number; "
-           "namespace?: string; }): Promise<Array<ToolInfo & { score: number; "
-           "}>>;\n"
-           "declare function describeTool(name: string): Promise<string>;\n"
-           "declare function describeNamespace(name: string): "
-           "Promise<string>;\n"
-           "declare function batch<T, R>(items: readonly T[], fn: (item: T, i: "
-           "number) => Promise<R> | R, concurrency?: number): Promise<R[]>;\n"
-           "declare function parallel<T>(tasks: ReadonlyArray<(() => "
-           "Promise<T> | T) | Promise<T> | T>, concurrency?: number): "
-           "Promise<T[]>;\n"
-           "declare function store(key: string, value: unknown): void;\n"
-           "declare function load(key: string): unknown;\n"
-           "```";
+    return "Run JavaScript in a stateless, process-isolated QuickJS sandbox: "
+           "the input is the body of an async function (top-level "
+           "await/return, "
+           "no code fence; frozen globalThis, use const/let; no direct "
+           "filesystem, network, timer, or import access). Tools are `await "
+           "tools.<name>(args)` (or `tools[\"<raw>\"]`): the tools you are "
+           "offered, plus the tools and namespaces in `<codemode>` (and batch "
+           "helpers `read_many` / `edit_many`; `read`/`find`/`grep` accept "
+           "`structured: true`). Calls resolve to JSON values or text and "
+           "reject on failure. Only what you `return`, `text()`, or "
+           "`console.*` comes back, so filter and aggregate inside the "
+           "script.\n"
+           "Before first use, `return await api(...)` inspects APIs: a "
+           "namespace (signatures, or an index when large), tool names (full "
+           "declarations), or `{ query: \"what you want to do\", namespace?, "
+           "limit? }` to search. Ask for everything you need in one call.\n"
+           "Also: `exit()`, `batch(items, fn, concurrency?)`, `parallel(tasks, "
+           "concurrency?)`, `ENV`, `store(k, v)`/`load(k)` (branch-scoped JSON "
+           "across turns), and an optional first line `// @options: "
+           "{\"max_output_tokens\": " +
+           max_tokens + ", \"timeout_ms\": 60000}`.";
   }();
   return kDescription;
 }
@@ -608,13 +683,11 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
               "as attachments when the active model supports image input. For "
               "text files, each line is prefixed with its 1-based line number "
               "(N→); the prefix is for reference only and is not part of the "
-              "file—omit it in edit. Use offset (1-based; negative counts "
-              "backwards from EOF for files) and limit (default 2000) to read "
-              "slices; output is bounded by line, character, and "
-              "estimated-token budgets. When you need the full file, continue "
-              "with offset until complete. Prefer parallel read calls for "
-              "multiple files, call read directly for known paths, and do not "
-              "re-read solely to verify a successful edit or write.",
+              "file—omit it in edit. Output is truncated to 2000 lines or 50K "
+              "chars (whichever is hit first). Use offset (1-based; negative "
+              "counts backwards from EOF for files) and limit for large files. "
+              "When you need the full file, continue with offset until "
+              "complete.",
           .parameters_schema = CachedSchema<ReadArgs, ExcludeStructuredField>(),
       },
       {
@@ -623,7 +696,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .read_only = false,
           .exposure = ToolExposure::kDirect,
           .default_active = true,
-          .prompt_snippet = "Execute bash commands (ls, grep, find, etc.)",
+          .prompt_snippet = "Execute bash commands",
           .prompt_guidelines = kBashGuidelines,
           .description =
               "Execute a bash command in the current working directory. "
@@ -719,13 +792,11 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .prompt_snippet =
               "Search deferred tools and inspect their full input schemas",
           .description =
-              "# Tool discovery\n\nSearches over deferred tool metadata with "
-              "BM25 and returns matching tools with their full JSON "
-              "`inputSchema` inline.\n\nSome tools, such as MCP server tools, "
-              "are deferred rather than declared upfront. Use `tool_search` to "
+              "Search deferred tools and return matching tools with their full "
+              "JSON `inputSchema` inline. Deferred tools (such as deferred MCP "
+              "server tools) are not declared upfront; use `tool_search` to "
               "discover them, then invoke any returned tool via "
-              "`tool_call({ name, arguments })`. For MCP tool discovery, "
-              "always use tool_search.",
+              "`tool_call({ name, arguments })`.",
           .parameters_schema = CachedSchema<ToolSearchArgs>(),
       },
       {
@@ -751,9 +822,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .read_only = false,
           .exposure = ToolExposure::kModelOnly,
           .default_active = false,
-          .prompt_snippet =
-              "Run JavaScript in a sandboxed process for multi-step "
-              "computation and tool orchestration",
+          .prompt_snippet = "Run JavaScript that calls other tools",
           .prompt_guidelines = kCodemodeGuidelines,
           .description = CodemodeBaseDescription(),
           .parameters_schema = CachedSchema<CodemodeArgs>(),
@@ -874,8 +943,12 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kEdit: {
+      const auto normalized = NormalizeEditArgumentsJson(call.arguments);
+      const std::string_view effective_args =
+          normalized ? std::string_view{*normalized}
+                     : std::string_view{call.arguments};
       PIKE_ASSIGN_OR_RETURN(auto args,
-                            ParseArgs<EditArgs>(call.name, call.arguments));
+                            ParseArgs<EditArgs>(call.name, effective_args));
       PIKE_TRY(CheckNonEmpty(call.name, "path", args.path));
       for (std::size_t i = 0; i < args.edits.size(); ++i) {
         if (args.edits[i].old_text.empty()) {
