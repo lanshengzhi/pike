@@ -1,11 +1,15 @@
 #include "pike/support/PathUtils.hpp"
 
 #include <pwd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -26,6 +30,67 @@ std::string TrimAsciiWhitespace(std::string_view sv) {
     sv.remove_suffix(1);
   }
   return std::string{sv};
+}
+
+int HexNibble(char c) noexcept {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+bool StartsWithCaseInsensitive(std::string_view sv,
+                               std::string_view prefix) noexcept {
+  if (sv.size() < prefix.size()) return false;
+  for (std::size_t i = 0; i < prefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(sv[i])) !=
+        std::tolower(static_cast<unsigned char>(prefix[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Result<std::optional<std::string>> MaybeDecodeFileUri(std::string_view sv) {
+  if (!StartsWithCaseInsensitive(sv, "file://")) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  std::string_view rest = sv.substr(7U);
+  if (StartsWithCaseInsensitive(rest, "localhost/")) {
+    rest.remove_prefix(9U);  // Keep leading '/'
+  } else if (!rest.starts_with('/')) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "unsupported non-local file:// URI host");
+  }
+  std::string decoded;
+  decoded.reserve(rest.size());
+  for (std::size_t i = 0; i < rest.size(); ++i) {
+    if (rest[i] == '%' && i + 2U < rest.size()) {
+      const int hi = HexNibble(rest[i + 1U]);
+      const int lo = HexNibble(rest[i + 2U]);
+      if (hi >= 0 && lo >= 0) {
+        const auto byte = static_cast<char>((hi << 4) | lo);
+        if (byte == '\0') {
+          return Fail(ErrorCode::kInvalidArgument,
+                      "file:// URI decodes to an embedded NUL byte");
+        }
+        decoded.push_back(byte);
+        i += 2U;
+        continue;
+      }
+    }
+    decoded.push_back(rest[i]);
+  }
+  return std::optional<std::string>{std::move(decoded)};
+}
+
+std::string StripAtPrefix(std::string_view sv) {
+  std::string cleaned = TrimAsciiWhitespace(sv);
+  if (cleaned.starts_with('@')) {
+    cleaned.erase(0, 1);
+    cleaned = TrimAsciiWhitespace(cleaned);
+  }
+  return cleaned;
 }
 
 std::string NormalizeUnicodeSpaces(std::string_view raw) {
@@ -136,19 +201,45 @@ Result<fs::path> ResolveBaseDir(std::string_view cwd,
   return NormalizeLexical(base);
 }
 
+Result<std::string> ResolveSingleCleaned(std::string_view cleaned,
+                                         std::string_view cwd,
+                                         std::string_view home_dir) {
+  if (cleaned.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "path must not be empty");
+  }
+  fs::path expanded = ExpandHomePrefix(cleaned, home_dir);
+  if (expanded.is_relative()) {
+    PIKE_ASSIGN_OR_RETURN(const fs::path base_dir,
+                          ResolveBaseDir(cwd, home_dir));
+    expanded = base_dir / expanded;
+  }
+  return NormalizeLexical(expanded).generic_string();
+}
+
+Result<std::string> DecodePathPrefix(std::string_view raw_path) {
+  const std::string stripped = StripAtPrefix(raw_path);
+  if (stripped.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "path must not be empty");
+  }
+  PIKE_ASSIGN_OR_RETURN(std::optional<std::string> decoded_uri,
+                        MaybeDecodeFileUri(stripped));
+  if (decoded_uri.has_value()) {
+    if (decoded_uri->empty()) {
+      return Fail(ErrorCode::kInvalidArgument, "path must not be empty");
+    }
+    return std::move(*decoded_uri);
+  }
+  return stripped;
+}
+
 }  // namespace
 
 std::string NormalizePathInput(std::string_view raw_path) {
-  std::string cleaned = TrimAsciiWhitespace(NormalizeUnicodeSpaces(raw_path));
-  if (cleaned.starts_with('@')) {
-    cleaned.erase(0, 1);
-    cleaned = TrimAsciiWhitespace(cleaned);
-  }
-  return cleaned;
+  return StripAtPrefix(NormalizeUnicodeSpaces(raw_path));
 }
 
-Result<std::string> ResolvePathToCwd(std::string_view raw_path,
-                                     std::string_view cwd) {
+Result<std::vector<std::string>> ResolvePathCandidates(
+    std::string_view raw_path, std::string_view cwd) {
   if (raw_path.find('\0') != std::string_view::npos) {
     return Fail(ErrorCode::kInvalidArgument,
                 "path contains an embedded NUL byte");
@@ -158,19 +249,53 @@ Result<std::string> ResolvePathToCwd(std::string_view raw_path,
                 "working directory contains an embedded NUL byte");
   }
 
-  const std::string cleaned = NormalizePathInput(raw_path);
-  if (cleaned.empty()) {
+  PIKE_ASSIGN_OR_RETURN(const std::string literal_cleaned,
+                        DecodePathPrefix(raw_path));
+  const std::string normalized_cleaned =
+      TrimAsciiWhitespace(NormalizeUnicodeSpaces(literal_cleaned));
+  if (normalized_cleaned.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "path must not be empty");
   }
 
   const std::string home_dir = ResolveHomeDir();
-  fs::path expanded = ExpandHomePrefix(cleaned, home_dir);
-  if (expanded.is_relative()) {
-    PIKE_ASSIGN_OR_RETURN(const fs::path base_dir,
-                          ResolveBaseDir(cwd, home_dir));
-    expanded = base_dir / expanded;
+  PIKE_ASSIGN_OR_RETURN(std::string literal_resolved,
+                        ResolveSingleCleaned(literal_cleaned, cwd, home_dir));
+
+  std::vector<std::string> out;
+  out.push_back(std::move(literal_resolved));
+
+  if (!normalized_cleaned.empty() && normalized_cleaned != literal_cleaned) {
+    PIKE_ASSIGN_OR_RETURN(
+        std::string norm_resolved,
+        ResolveSingleCleaned(normalized_cleaned, cwd, home_dir));
+    if (norm_resolved != out.front()) {
+      out.push_back(std::move(norm_resolved));
+    }
   }
-  return NormalizeLexical(expanded).generic_string();
+  return out;
+}
+
+Result<std::string> ResolvePathToCwd(std::string_view raw_path,
+                                     std::string_view cwd) {
+  PIKE_ASSIGN_OR_RETURN(std::vector<std::string> candidates,
+                        ResolvePathCandidates(raw_path, cwd));
+  return std::move(candidates.back());
+}
+
+Result<std::string> ResolveBestPathToCwd(std::string_view raw_path,
+                                         std::string_view cwd) {
+  PIKE_ASSIGN_OR_RETURN(std::vector<std::string> candidates,
+                        ResolvePathCandidates(raw_path, cwd));
+  if (candidates.size() == 1U) {
+    return std::move(candidates.front());
+  }
+  for (std::string& cand : candidates) {
+    struct stat st{};
+    if (::lstat(cand.c_str(), &st) == 0) {
+      return std::move(cand);
+    }
+  }
+  return std::move(candidates.back());
 }
 
 }  // namespace pike

@@ -355,6 +355,49 @@ read_kernel::CodepointSlice SliceUtf8SuffixToBudget(
   };
 }
 
+bool LooksLikeErrorAnchorLine(std::string_view line) noexcept {
+  if (line.empty()) return false;
+  static constexpr std::array<std::string_view, 12> kMarkers{{
+      "error:",
+      "ERROR:",
+      "fatal error:",
+      "FAILED",
+      "FAIL:",
+      "Assertion ",
+      "Traceback (most recent call last):",
+      "panic:",
+      "panicked at ",
+      "Segmentation fault",
+      "AddressSanitizer",
+      "UndefinedBehaviorSanitizer",
+  }};
+  for (const std::string_view marker : kMarkers) {
+    if (line.find(marker) != std::string_view::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<std::uint64_t> FindFirstErrorLineInSpan(
+    std::string_view text, std::uint64_t start_line_1based) noexcept {
+  std::uint64_t line_no = start_line_1based;
+  std::size_t pos = 0U;
+  while (pos < text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    const std::string_view line = nl == std::string_view::npos
+                                      ? text.substr(pos)
+                                      : text.substr(pos, nl - pos);
+    if (LooksLikeErrorAnchorLine(line)) {
+      return line_no;
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1U;
+    ++line_no;
+  }
+  return std::nullopt;
+}
+
 std::string FormatTruncationHint(
     std::uint64_t kept_lines, std::uint64_t total_lines,
     std::uint64_t total_bytes, std::uint64_t hint_offset,
@@ -988,6 +1031,10 @@ void OutputShaper::CompactDeferredTail() const {
     end = line_start - 1U;
   }
   if (cut_pos == 0U) return;
+  if (!first_error_line_.has_value()) {
+    first_error_line_ = FindFirstErrorLineInSpan(
+        std::string_view{base, cut_pos}, total_lines_ + 1U);
+  }
   const std::uint64_t dropped_lines = CountNewlinesFast(base, cut_pos);
   tail_.Clear();
   total_lines_ += dropped_lines;
@@ -1077,6 +1124,10 @@ void OutputShaper::AppendToCurrentLine(std::string_view seg) const {
 
 void OutputShaper::CommitCurrentLine(bool had_newline) const {
   ++total_lines_;
+  if (!first_error_line_.has_value() &&
+      LooksLikeErrorAnchorLine(cur_line_head_)) {
+    first_error_line_ = total_lines_;
+  }
   const bool capped = cur_line_total_chars_ > budget_.per_line_cap;
   if (total_lines_ == 1U &&
       (capped || cur_line_total_chars_ > budget_.max_chars ||
@@ -1319,6 +1370,23 @@ BashOutputSummary OutputShaper::BuildSummary(bool include_live_pending) const {
       kept_lines, total_lines_, summary.total_bytes, hint_offset, hint_limit,
       summary.spill_path, summary.spill_elided_bytes,
       budget_.include_read_hint);
+  if (omitted_lines > 0U && summary.spill_elided_bytes == 0U &&
+      first_error_line_.has_value() && *first_error_line_ >= first_omitted &&
+      *first_error_line_ <= last_omitted) {
+    const std::uint64_t err_line = *first_error_line_;
+    if (budget_.include_read_hint && summary.spill_path.has_value() &&
+        !summary.spill_path->empty()) {
+      const std::uint64_t err_offset = err_line > 5U ? (err_line - 5U) : 1U;
+      summary.truncation_note +=
+          "\n[First error match at line " + std::to_string(err_line) + " " +
+          std::string{kSpillEmDash} + " use read(path=\"" +
+          *summary.spill_path + "\", offset=" + std::to_string(err_offset) +
+          ", limit=80)]";
+    } else {
+      summary.truncation_note +=
+          "\n[First error match at line " + std::to_string(err_line) + "]";
+    }
+  }
   return summary;
 }
 

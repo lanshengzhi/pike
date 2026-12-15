@@ -155,6 +155,7 @@ struct HostStartScriptWire {
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
   std::optional<WorkspaceEnvWire> workspace_env{};
+  std::vector<std::string> pending_namespaces{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -172,6 +173,8 @@ struct HostStartScriptWire {
         Field("callable_tools", &T::callable_tools),
         Field("initial_store", &T::initial_store, {.omit_empty = true}),
         Field("workspace_env", &T::workspace_env),
+        Field("pending_namespaces", &T::pending_namespaces,
+              {.omit_empty = true}),
     };
   }
 };
@@ -196,17 +199,21 @@ struct WorkerToolCallWire {
 
 struct WorkerOutputWire {
   std::string type{"output"};
-  std::string channel{};  // "text", "console", or "truncated"
+  std::string channel{};  // "text", "console", "image", or "truncated"
   std::string level{};
   std::string text{};
+  std::string mime_type{};
   bool truncated{false};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     using T = WorkerOutputWire;
     return std::tuple{
-        Field("type", &T::type),           Field("channel", &T::channel),
-        Field("level", &T::level),         Field("text", &T::text),
+        Field("type", &T::type),
+        Field("channel", &T::channel),
+        Field("level", &T::level),
+        Field("text", &T::text),
+        Field("mime_type", &T::mime_type, {.omit_empty = true}),
         Field("truncated", &T::truncated),
     };
   }

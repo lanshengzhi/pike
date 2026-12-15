@@ -171,6 +171,7 @@ class OutputShaper {
   bool flushed_{false};
   bool finished_{false};
   mutable std::uint64_t total_lines_{0};
+  mutable std::optional<std::uint64_t> first_error_line_{};
   mutable bool cur_line_active_{false};
   mutable std::string cur_line_head_{};
   mutable std::string recycled_line_buf_{};

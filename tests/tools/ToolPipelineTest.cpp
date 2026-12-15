@@ -1093,6 +1093,73 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
              Req("ng2", "grep", R"json({"pattern":"PARITY_TOK_(1|2)"})json")});
     REQUIRE(ng_outs.size() == 2U);
     REQUIRE(ng_outs[0].success);
+
+    // In-process PCRE2 regex works with empty PATH (no external rg), handles
+    // invalid regex cleanly, and scans large multi-file trees deterministically
+    // across parallel batches.
+    {
+      ScopedEnv no_path{"PATH", ""};
+      const auto g_inproc_re =
+          call("gre_np", "grep",
+               R"json({"pattern":"MATCH_TOKEN_(HPP|TXT)","context":0})json");
+      REQUIRE(g_inproc_re.success);
+      CheckContainsAll(g_inproc_re.content, {"src/b.hpp:1:", "src/c.txt:1:"});
+
+      const auto g_bad_re =
+          call("gbad", "grep", R"json({"pattern":"[unclosed"})json");
+      CHECK_FALSE(g_bad_re.success);
+      CheckHas(g_bad_re.error.message, "invalid regex");
+    }
+
+    // Git-repo boundary isolation: parent .gitignore outside nested .git repo
+    // must NOT hide files inside the nested repo.
+    {
+      TempDir outer;
+      WriteFile(outer.Path() + "/.gitignore", "*.txt\n");
+      const std::string inner = outer.Path() + "/child_repo";
+      std::filesystem::create_directories(inner + "/.git");
+      WriteFile(inner + "/visible.txt", "BOUNDARY_TOKEN\n");
+      ToolPipeline inner_pipe{
+          loop, {.workspace_root = inner, .offload_pool = pool->get()}};
+      const auto b_grep = ExecuteBatchSync(
+          loop, inner_pipe,
+          Reqs{Req("bg", "grep", R"({"pattern":"BOUNDARY_TOKEN"})")});
+      REQUIRE(b_grep.size() == 1U);
+      REQUIRE(b_grep[0].success);
+      CheckHas(b_grep[0].content, "visible.txt:1:");
+
+      const auto b_find = ExecuteBatchSync(
+          loop, inner_pipe, Reqs{Req("bf", "find", R"({"pattern":"*.txt"})")});
+      REQUIRE(b_find.size() == 1U);
+      REQUIRE(b_find[0].success);
+      CheckHas(b_find[0].content, "visible.txt");
+    }
+
+    // Parallel batch scan across >40 files maintains strict sorted output order
+    // and honors match limit.
+    {
+      TempDir many;
+      for (int i = 0; i < 48; ++i) {
+        char fname[32];
+        std::snprintf(fname, sizeof(fname), "f_%02d.txt", i);
+        WriteFile(many.Path() + "/" + fname,
+                  (i >= 35 ? "BATCH_NEEDLE_" + std::to_string(i) + "\n"
+                           : "filler line\n"));
+      }
+      ToolPipeline many_pipe{
+          loop, {.workspace_root = many.Path(), .offload_pool = pool->get()}};
+      const auto m_res = ExecuteBatchSync(
+          loop, many_pipe,
+          Reqs{Req("mb", "grep",
+                   R"json({"pattern":"BATCH_NEEDLE_[0-9]+","limit":5})json")});
+      REQUIRE(m_res.size() == 1U);
+      REQUIRE(m_res[0].success);
+      CheckContainsAll(
+          m_res[0].content,
+          {"f_35.txt:1:", "f_36.txt:1:", "f_37.txt:1:", "f_38.txt:1:",
+           "f_39.txt:1:", "5 matches limit reached"});
+      CheckLacks(m_res[0].content, "f_40.txt");
+    }
     REQUIRE(ng_outs[1].success);
     CheckHas(ng_outs[0].content, "b.txt:1:");
     CheckLacks(ng_outs[0].content, "a.skip");
@@ -1718,5 +1785,81 @@ TEST_CASE("ToolPipeline: edit argument tolerance and read-aware bash spill") {
     REQUIRE(out.success);
     CheckHas(out.content, "Full output:");
     CheckLacks(out.content, "use read(");
+  }
+
+  SUBCASE(
+      "edit/write silent external-modification guard, fuzzy feedback, and "
+      "hardlink serialization") {
+    ToolHarness h;
+    h.Write("guarded.cpp", "int a = 1;\nint b = 2;\n");
+
+    // Unread file can be written directly without forcing a read first.
+    REQUIRE(
+        h.Call("write", R"({"path":"fresh.txt","content":"v1\n"})").success);
+
+    // Reading records FileIdentity; external modification blocks stale edit.
+    REQUIRE(h.Call("read", R"({"path":"guarded.cpp"})").success);
+    h.Write("guarded.cpp", "int a = 1;\nint b = 2;\nint c = 3;\n");
+    const auto stale_edit = h.Call(
+        "edit",
+        R"({"path":"guarded.cpp","edits":[{"old_text":"int a = 1;","new_text":"int a = 10;"}]})");
+    CHECK_FALSE(stale_edit.success);
+    CheckHas(stale_edit.error.message, "modified externally");
+
+    // Re-reading refreshes FileIdentity and allows edit + consecutive edit.
+    REQUIRE(h.Call("read", R"({"path":"guarded.cpp"})").success);
+    REQUIRE(
+        h.Call(
+             "edit",
+             R"({"path":"guarded.cpp","edits":[{"old_text":"int a = 1;","new_text":"int a = 10;"}]})")
+            .success);
+    REQUIRE(
+        h.Call(
+             "edit",
+             R"({"path":"guarded.cpp","edits":[{"old_text":"int b = 2;","new_text":"int b = 20;"}]})")
+            .success);
+    CHECK(h.ReadDisk("guarded.cpp") ==
+          "int a = 10;\nint b = 20;\nint c = 3;\n");
+
+    // Fuzzy and indent-shifted edits surface concise match feedback.
+    h.Write("indented.cpp", "void f() {\n    int x = 1;\n    int y = 2;\n}\n");
+    const auto ind_res = h.Call(
+        "edit",
+        R"({"path":"indented.cpp","edits":[{"old_text":"int x = 1;\nint y = 2;","new_text":"int x = 10;\nint y = 20;"}]})");
+    REQUIRE(ind_res.success);
+    CheckContainsAll(ind_res.content,
+                     {"at line 2", "matched with normalized indentation"});
+
+    h.Write("trailing.txt", "alpha   \nbeta\n");
+    const auto fz_res = h.Call(
+        "edit",
+        R"({"path":"trailing.txt","edits":[{"old_text":"alpha","new_text":"ALPHA"}]})");
+    REQUIRE(fz_res.success);
+    CHECK(fz_res.content == "edited trailing.txt");
+
+    h.Write("smartq.txt", "say \xE2\x80\x9Chi\xE2\x80\x9D\n");
+    const auto sq_res = h.Call(
+        "edit",
+        R"({"path":"smartq.txt","edits":[{"old_text":"say \"hi\"","new_text":"say \"bye\""}]})");
+    REQUIRE(sq_res.success);
+    CheckContainsAll(
+        sq_res.content,
+        {"at line 1", "matched with fuzzy whitespace/punctuation"});
+
+    // Hardlinked paths serialize in a batch instead of racing.
+    h.Write("link_a.txt", "first\nsecond\n");
+    REQUIRE(::link(h.Path("link_a.txt").c_str(),
+                   h.Path("link_b.txt").c_str()) == 0);
+    const auto link_outs = ExecuteBatchSync(
+        h.loop, h.pipeline,
+        Reqs{
+            Req("la", "edit",
+                R"({"path":"link_a.txt","edits":[{"old_text":"first","new_text":"FIRST"}]})"),
+            Req("lb", "edit",
+                R"({"path":"link_b.txt","edits":[{"old_text":"second","new_text":"SECOND"}]})"),
+        });
+    REQUIRE(link_outs.size() == 2U);
+    CHECK(link_outs[0].success);
+    CHECK(link_outs[1].success);
   }
 }

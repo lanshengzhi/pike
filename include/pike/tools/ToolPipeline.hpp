@@ -66,10 +66,21 @@ struct ShellEnv {
   bool operator==(const ShellEnv&) const = default;
 };
 
+struct BashSandboxConfig {
+  bool enabled{false};
+  bool allow_tmp{true};
+  std::vector<std::string> writable_paths{};
+  std::optional<std::uint64_t> max_memory_bytes{};
+  std::optional<std::uint64_t> max_processes{};
+  bool operator==(const BashSandboxConfig&) const = default;
+};
+
 struct BashConfig {
   // Session-scoped environment overrides and PATH prefix applied exclusively to
   // Command Execution child processes spawned by this pipeline.
   ShellEnv shell_env{};
+  // Optional Linux kernel sandbox (Landlock write allowlist + setrlimit).
+  BashSandboxConfig sandbox{};
   // Optional custom shell executable path (e.g. "/bin/zsh"). When unset or
   // empty, resolves `/bin/bash`, `bash` in PATH, or `/bin/sh`.
   std::optional<std::string> shell_path{};
@@ -198,6 +209,8 @@ struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
   std::optional<bool> auto_resize_images{};
+  std::optional<std::uint32_t> max_image_dimension{};
+  std::optional<std::size_t> max_image_base64_bytes{};
   std::map<std::string, std::string> codemode_store{};
 
   bool operator==(const ToolBatchContext&) const = default;
@@ -374,6 +387,13 @@ class ToolPipeline {
   void SetOutputObserver(OutputObserver observer);
   void SetProgressObserver(ProgressObserver observer);
   void SetApprovalHandler(ToolApprovalHandler handler);
+
+  using PendingNamespacesProvider = std::function<std::vector<std::string>()>;
+  using NamespaceReadyWaiter = std::function<pike::AsyncOp(
+      std::string_view namespace_name,
+      std::move_only_function<void(bool ready)> on_done)>;
+  void SetPendingNamespaceHooks(PendingNamespacesProvider list_pending,
+                                NamespaceReadyWaiter wait_ready);
 
   void SetExecutionPolicy(ExecutionPolicy policy);
   void AddSessionGrants(std::span<const SessionGrant> grants);

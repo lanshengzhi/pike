@@ -159,7 +159,7 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
     CHECK(run.coordinator.Snapshot().streaming_tool_calls.empty());
   }
 
-  SUBCASE("vision gate allows images only for vision-capable models") {
+  SUBCASE("vision gate filters images per-model while persisting tool result") {
     auto has_img = [](const InferenceRequest& r) {
       return std::ranges::any_of(r.messages, [](const auto& m) {
         return std::ranges::any_of(m.content_blocks, [](const auto& b) {
@@ -171,21 +171,23 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
       const char* name;
       std::string model;
       std::vector<ModelInfo> models;
-      bool ok;
+      bool expect_img_in_request;
     };
     const Case kCases[] = {
-        {"text_only",
+        {"text_only_declared",
          "text-only",
          {{.id = "text-only",
            .provider = "mock",
-           .input_modalities = {InputModality::kText}}},
+           .input_modalities = {InputModality::kText},
+           .input_modalities_provenance = MetadataProvenance::kDeclared}},
          false},
-        {"unknown", "unknown", {}, false},
+        {"unknown_passthrough", "unknown", {}, true},
         {"vision",
          "vis",
          {{.id = "vis",
            .provider = "mock",
-           .input_modalities = {InputModality::kText, InputModality::kImage}}},
+           .input_modalities = {InputModality::kText, InputModality::kImage},
+           .input_modalities_provenance = MetadataProvenance::kDeclared}},
          true},
     };
     for (const auto& tc : kCases) {
@@ -202,9 +204,10 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
       REQUIRE(PromptSync(loop, run.coordinator, "see").has_value());
       const auto* rec = FindToolRecord(run.coordinator.Snapshot(), "img");
       REQUIRE(rec != nullptr);
-      CHECK(rec->success == tc.ok);
+      CHECK(rec->success);
       REQUIRE(run.models.Inference().RecordedRequests().size() == 2);
-      CHECK(has_img(run.models.Inference().RecordedRequests().back()) == tc.ok);
+      CHECK(has_img(run.models.Inference().RecordedRequests().back()) ==
+            tc.expect_img_in_request);
     }
   }
 

@@ -228,4 +228,45 @@ TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
     CHECK(ro.success);
     CheckHas(ro.content, "7000\xE2\x86\x92row-07000");
   }
+
+  SUBCASE("spill first-error line anchor points into omitted middle") {
+    ToolHarness h{{.bash = {.max_output_lines = 16U}}};
+    const auto bo = h.Bash(
+        R"({"command":"awk 'BEGIN{for(i=1;i<=60;i++){if(i==25) print \"src/foo.cpp:42: error: undefined reference\"; else print \"ok line \" i}}'"})",
+        "err_anchor");
+    REQUIRE(bo.success);
+    REQUIRE(bo.spilled_output_path.has_value());
+    CheckContainsAll(bo.content,
+                     {"First error match at line 25", "offset=20, limit=80"});
+  }
+
+  SUBCASE("timeout inspects /proc/<pid>/wchan for pipe/interactive wait") {
+    ToolHarness h{{.bash = {.termination_grace = 50ms}}};
+    const auto bo = h.Bash(
+        R"({"command":"mkfifo wait_fifo && cat wait_fifo","timeout":0.25})",
+        "wchan_pipe");
+    CHECK_FALSE(bo.success);
+    CHECK(bo.error.code == ErrorCode::kTimeout);
+    CheckContainsAll(
+        bo.content,
+        {"Command timed out", "waiting for interactive/pipe input", "wchan="});
+  }
+
+  SUBCASE("Linux Landlock sandbox restricts writes to workspace allowlist") {
+    TempDir outside;
+    ToolHarness h{{.bash = {.sandbox = {.enabled = true, .allow_tmp = false}}}};
+    const auto ok_in = h.Bash(
+        R"({"command":"echo hi > inside.txt && cat inside.txt"})", "sb_in");
+    REQUIRE(ok_in.success);
+    CheckHas(ok_in.content, "hi");
+
+    const std::string escape_target = outside.Path() + "/escape.txt";
+    const auto deny_out =
+        h.Bash("{\"command\":\"touch '" + escape_target + "'\"}", "sb_out");
+    // On Landlock-enabled Linux kernels, writing outside workspace is denied.
+    if (!deny_out.success) {
+      CheckHas(deny_out.content, "Permission denied");
+      CHECK_FALSE(std::filesystem::exists(escape_target));
+    }
+  }
 }

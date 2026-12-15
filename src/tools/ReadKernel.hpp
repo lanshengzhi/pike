@@ -93,7 +93,7 @@ enum class FileKind : std::uint8_t {
 
 enum class TextEncoding : std::uint8_t { kUtf8 = 0, kUtf16Le, kUtf16Be };
 enum class LineEndings : std::uint8_t { kNone = 0, kLf, kCrLf, kCr, kMixed };
-enum class ImageMime : std::uint8_t { kPng = 0, kJpeg, kGif, kWebp };
+enum class ImageMime : std::uint8_t { kPng = 0, kJpeg, kGif, kWebp, kBmp };
 enum class PastEofKind : std::uint8_t { kNone = 0, kAtEof, kTailFallback };
 
 struct EndOfFile {};
@@ -167,14 +167,21 @@ struct ImageProjection {
   std::vector<std::byte> bytes{};
 };
 
+struct PdfProjection {
+  std::optional<std::uint32_t> page_count{};
+  std::uint64_t page_hash{0};
+  std::vector<std::byte> bytes{};
+};
+
 struct ReadOutcome {
   std::string canonical_path{};
   std::string resolved_display_path{};
   FileKind file_kind{FileKind::kRegular};
   FileIdentity identity{};
   bool mutated_during_read{false};
-  std::variant<TextProjection, DirectoryProjection, ImageProjection> content{
-      TextProjection{}};
+  std::variant<TextProjection, DirectoryProjection, ImageProjection,
+               PdfProjection>
+      content{TextProjection{}};
 };
 
 struct InvalidArgument {
@@ -191,11 +198,10 @@ struct BinaryFile {
   std::uint64_t size_bytes{0};
   std::string detected_kind{};
 };
-struct CapabilityUnsupported {
-  ImageMime mime{ImageMime::kPng};
-  std::uint32_t width{0};
-  std::uint32_t height{0};
+struct PdfTooLarge {
   std::uint64_t size_bytes{0};
+  std::optional<std::uint32_t> page_count{};
+  std::string reason{};
 };
 struct ImageTooLarge {
   ImageMime mime{ImageMime::kPng};
@@ -216,9 +222,8 @@ struct IoError {
 
 using ReadError =
     std::variant<InvalidArgument, NotFound, PermissionDenied,
-                 UnsupportedFileKind, BinaryFile, CapabilityUnsupported,
-                 ImageTooLarge, MalformedImage, ImageMutatedDuringRead,
-                 Cancelled, IoError>;
+                 UnsupportedFileKind, BinaryFile, PdfTooLarge, ImageTooLarge,
+                 MalformedImage, ImageMutatedDuringRead, Cancelled, IoError>;
 
 struct ReadRequest {
   std::string display_path{};
@@ -235,8 +240,9 @@ struct ReadRequest {
 }
 
 struct ReadCapabilities {
-  bool image_input{false};
   bool auto_resize_images{true};
+  std::uint32_t max_image_dimension{kAutoResizeMaxDimension};
+  std::size_t max_image_base64_bytes{kAutoResizeMaxBase64Bytes};
 };
 
 using StopCheck = std::function<bool()>;

@@ -56,7 +56,7 @@ constexpr bool kAddressSanitizerActive = false;
 // Locked pure-JS prelude compiled once per worker and executed with private
 // native host callbacks (never exposed on globalThis).
 constexpr std::string_view kPreludeSource = R"JS(
-(function(__emitText, __emitConsole, __triggerExit, __callTool, __discover, __callableToolsJson, __storeSet, __storeDelete, __storeLoad, __workspaceEnvJson) {
+(function(__emitText, __emitConsole, __emitImage, __triggerExit, __callTool, __discover, __callableToolsJson, __storeSet, __storeDelete, __storeLoad, __workspaceEnvJson, __pendingNamespacesJson) {
   "use strict";
   const { defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, create: createObj, freeze } = Object;
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -255,12 +255,40 @@ constexpr std::string_view kPreludeSource = R"JS(
     return scored.slice(0, 5).map((item) => item.name);
   }
 
+  const pendingNsSet = new SetCtor();
+  for (const ns of parseJson(__pendingNamespacesJson || "[]")) {
+    if (typeof ns === "string" && ns.length > 0) pendingNsSet.add(ns);
+  }
+  const pendingNsProxies = createObj(null);
+  const makePendingNsProxy = (ns) => {
+    if (hasOwn(pendingNsProxies, ns)) return pendingNsProxies[ns];
+    const p = new ProxyCtor(createObj(null), {
+      get(_t, method) {
+        if (typeof method !== "string" || method === "then" || method === "toJSON") return undefined;
+        return makeToolFn("mcp__" + ns + "__" + method);
+      },
+      set: rejectTrap, defineProperty: rejectTrap, deleteProperty: rejectTrap, setPrototypeOf: rejectTrap,
+    });
+    pendingNsProxies[ns] = p;
+    return p;
+  };
+  const extractMcpNamespace = (prop) => {
+    if (typeof prop !== "string" || !prop.startsWith("mcp__")) return "";
+    const sep = prop.indexOf("__", 5);
+    return sep > 5 ? prop.slice(5, sep) : "";
+  };
+
   const rejectTrap = () => false;
   const toolsProxy = new ProxyCtor(rawToolsTarget, {
     get(target, prop, receiver) {
       if (typeof prop === "symbol") return ReflectObj.get(target, prop, receiver);
       if (hasOwn(target, prop)) return target[prop];
       if (prop === "then" || prop === "toJSON") return undefined;
+      if (pendingNsSet.size > 0) {
+        const mcpNs = extractMcpNamespace(prop);
+        if (mcpNs && pendingNsSet.has(mcpNs)) return makeToolFn(prop);
+        if (pendingNsSet.has(prop)) return makePendingNsProxy(prop);
+      }
       const suggestions = rankNearMatches(prop);
       if (suggestions.length > 0) {
         throw new TypeErrorCtor("Unknown tool '" + prop + "'. Did you mean: " + suggestions.join(", ") + "?");
@@ -414,8 +442,36 @@ constexpr std::string_view kPreludeSource = R"JS(
     top_entries: freeze(ArrayCtor.isArray(envRaw.top_entries) ? envRaw.top_entries.slice() : []),
   });
 
+  const imageFn = freeze(function image(input) {
+    let mime = "";
+    let data = "";
+    if (typeof input === "string") {
+      if (!input.startsWith("data:")) {
+        throw new TypeErrorCtor("image(): string input must be a data:<mime>;base64,<data> URL");
+      }
+      const comma = input.indexOf(",");
+      const meta = comma > 5 ? input.slice(5, comma) : "";
+      if (!meta.endsWith(";base64")) {
+        throw new TypeErrorCtor("image(): data URL must be base64-encoded");
+      }
+      mime = meta.slice(0, meta.length - 7);
+      data = input.slice(comma + 1);
+    } else if (input !== null && typeof input === "object") {
+      mime = typeof input.mimeType === "string" ? input.mimeType
+           : (typeof input.mime_type === "string" ? input.mime_type : "");
+      data = typeof input.data === "string" ? input.data : "";
+    } else {
+      throw new TypeErrorCtor("image(): expected { type: \"image\", data, mimeType } or a base64 data URL");
+    }
+    if (!mime || !data) {
+      throw new TypeErrorCtor("image(): mimeType and base64 data must be non-empty");
+    }
+    __emitImage(mime, data);
+  });
+
   delete globalThis.eval;
   defineRO(globalThis, "text", freeze(function text(v) { __emitText(formatValue(v, true)); }), false);
+  defineRO(globalThis, "image", imageFn, false);
   defineRO(globalThis, "exit", freeze(function exit() { __triggerExit(); }), false);
   defineRO(globalThis, "console", consoleObj, false);
   defineRO(globalThis, "tools", toolsProxy, true);
@@ -691,6 +747,8 @@ struct WorkerState {
   std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
   std::uint64_t total_output_chars{0};
   std::uint64_t total_output_items{0};
+  std::size_t emitted_image_count{0};
+  std::size_t emitted_image_bytes{0};
   std::uint64_t tool_calls_started{0};
   std::uint64_t next_call_id{1};
   std::uint64_t next_discover_id{1};
@@ -908,6 +966,52 @@ JSValue NativeEmitConsole(JSContext* ctx, JSValueConst, int argc,
              ? EmitOutputChunk(ctx, *state, "console", level.Copy(),
                                body.View())
              : JS_EXCEPTION;
+}
+
+JSValue NativeEmitImage(JSContext* ctx, JSValueConst, int argc,
+                        JSValueConst* argv) {
+  auto* state = static_cast<WorkerState*>(JS_GetContextOpaque(ctx));
+  if (state == nullptr || argc < 2) {
+    return JS_ThrowTypeError(ctx, "image: expected mimeType and base64 data");
+  }
+  const JsCString mime{ctx, argv[0]};
+  const JsCString data{ctx, argv[1]};
+  if (!mime.Valid() || !data.Valid()) {
+    return JS_EXCEPTION;
+  }
+  const std::string_view mv = mime.View();
+  const std::string_view dv = data.View();
+  if (mv != "image/png" && mv != "image/jpeg" && mv != "image/gif" &&
+      mv != "image/webp") {
+    return JS_ThrowTypeError(
+        ctx,
+        "image: unsupported mimeType (expected image/png, image/jpeg, "
+        "image/gif, or image/webp)");
+  }
+  if (dv.empty()) {
+    return JS_ThrowTypeError(ctx, "image: data must not be empty");
+  }
+  constexpr std::size_t kMaxImagesPerScript = 20U;
+  constexpr std::size_t kMaxImageBase64TotalBytes =
+      std::size_t{24} * 1024U * 1024U;
+  if (state->emitted_image_count >= kMaxImagesPerScript ||
+      dv.size() > kMaxImageBase64TotalBytes ||
+      state->emitted_image_bytes > kMaxImageBase64TotalBytes - dv.size()) {
+    return JS_ThrowRangeError(
+        ctx, "image: exceeded per-script image count/size budget");
+  }
+  if (state->ipc_framer == nullptr ||
+      !EmitWireFrame(*state->ipc_framer,
+                     WorkerOutputWire{.type = "output",
+                                      .channel = "image",
+                                      .text = std::string{dv},
+                                      .mime_type = std::string{mv}})) {
+    state->cancelled = true;
+    return ThrowUncatchableError(ctx);
+  }
+  ++state->emitted_image_count;
+  state->emitted_image_bytes += dv.size();
+  return JS_UNDEFINED;
 }
 
 JSValue NativeTriggerExit(JSContext* ctx, JSValueConst, int, JSValueConst*) {
@@ -1440,15 +1544,17 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
                                     const std::vector<std::uint8_t>& prelude_bc,
                                     std::string_view callable_tools_json,
                                     std::string_view workspace_env_json,
+                                    std::string_view pending_namespaces_json,
                                     WorkerAllocState& alloc_state,
                                     WorkerCompleteWire& err_reply) {
   auto prelude_fn = LoadBytecodeFunction(
       ctx, prelude_bc, alloc_state, "failed to load codemode prelude: ",
       /*eval_is_script_err=*/false, err_reply);
   if (!prelude_fn.has_value()) return std::nullopt;
-  const std::array<JsVal, 10> owned_args{
+  const std::array<JsVal, 12> owned_args{
       JsVal{ctx, JS_NewCFunction(ctx, NativeEmitText, "__emitText", 1)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeEmitConsole, "__emitConsole", 2)},
+      JsVal{ctx, JS_NewCFunction(ctx, NativeEmitImage, "__emitImage", 2)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeTriggerExit, "__triggerExit", 0)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeCallTool, "__callTool", 2)},
       JsVal{ctx, JS_NewCFunction(ctx, NativeDiscover, "__discover", 2)},
@@ -1459,8 +1565,10 @@ std::optional<JsVal> InstallPrelude(JSContext* ctx,
       JsVal{ctx, JS_NewCFunction(ctx, NativeStoreLoad, "__storeLoad", 1)},
       JsVal{ctx, JS_NewStringLen(ctx, workspace_env_json.data(),
                                  workspace_env_json.size())},
+      JsVal{ctx, JS_NewStringLen(ctx, pending_namespaces_json.data(),
+                                 pending_namespaces_json.size())},
   };
-  std::array<JSValueConst, 10> argv{};
+  std::array<JSValueConst, 12> argv{};
   for (std::size_t i = 0U; i < owned_args.size(); ++i) {
     argv[i] = owned_args[i].Get();
   }
@@ -1608,6 +1716,10 @@ WorkerCompleteWire ExecuteScript(
                   "failed to serialize callable tools for prelude");
     return reply;
   }
+  const std::string pending_namespaces_json =
+      start.pending_namespaces.empty()
+          ? std::string{"[]"}
+          : pike::json::ToJsonString(start.pending_namespaces);
 
   state.alloc_state.limit_bytes =
       static_cast<std::size_t>(state.memory_limit_bytes);
@@ -1696,9 +1808,9 @@ WorkerCompleteWire ExecuteScript(
       }
     } const pending_guard{state, clean_for_reuse};
 
-    const auto prelude_api =
-        InstallPrelude(exec_ctx.get(), prelude_bc, callable_tools_json,
-                       workspace_env_json, state.alloc_state, reply);
+    const auto prelude_api = InstallPrelude(
+        exec_ctx.get(), prelude_bc, callable_tools_json, workspace_env_json,
+        pending_namespaces_json, state.alloc_state, reply);
     if (!prelude_api.has_value()) {
       return reply;
     }

@@ -125,6 +125,13 @@ class ProcDriver {
     // then inserts or replaces each (key, value) pair.
     std::vector<std::pair<std::string, std::string>> env_set{};
     std::vector<std::string> env_unset{};
+    // Optional Linux kernel sandbox (Landlock write allowlist + setrlimit).
+    struct SandboxConfig {
+      bool enabled{false};
+      std::vector<std::string> writable_paths{};
+      std::optional<std::uint64_t> max_memory_bytes{};
+      std::optional<std::uint64_t> max_processes{};
+    } sandbox{};
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.
@@ -201,6 +208,13 @@ class ProcDriver {
   // Returns how many operations were cancelled. Completions arrive through
   // the normal exit callbacks as the reactor reaps them.
   [[nodiscard]] std::size_t CancelAll() noexcept;
+
+  // Best-effort Linux `/proc/<pid>/wchan` inspection across an active child
+  // and its descendants. Returns the kernel wait channel name when any task
+  // appears blocked reading interactive/pipe input (`n_tty_read`, `tty_read`,
+  // `pipe_read`, `fifo_open`, `wait_woken`), or std::nullopt otherwise.
+  [[nodiscard]] std::optional<std::string> InspectBlockingWaitChannel(
+      OpId op) const;
 
  private:
   struct Child;

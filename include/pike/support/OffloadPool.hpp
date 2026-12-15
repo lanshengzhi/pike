@@ -59,6 +59,14 @@ class OffloadPool {
   [[nodiscard]] bool IsInline() const noexcept;
   [[nodiscard]] std::size_t ThreadCount() const noexcept;
 
+  // Executes `fn(worker_id, worker_count)` across up to `max_workers` bounded
+  // worker threads (respecting `BuildWorkerSignalMask()` and joining before
+  // return). Intended for CPU/file-scan fan-out inside an offloaded task.
+  static void RunParallelSlices(
+      std::size_t max_workers, std::size_t item_count,
+      const std::function<void(std::size_t worker_id,
+                               std::size_t worker_count)>& fn);
+
   // Schedules `work` on the pool and resumes the awaiting coroutine on `loop`'s
   // thread with the computed result.
   //

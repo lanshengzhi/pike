@@ -129,6 +129,11 @@ struct ToolPipeline::Impl {
       pike::WeakHandle<Impl> owner, ToolApprovalRequest request,
       pike::CancelToken token, ApprovalWaitObserver on_wait_changed = {});
 
+  void RecordObservedFile(const std::string& resolved_path);
+  [[nodiscard]] pike::Status CheckExternalModification(
+      const std::string& resolved_path, std::string_view display_path,
+      std::string_view action) const;
+
   [[nodiscard]] pike::Status ResolveCallTargets(
       detail::ValidatedCall& call) const;
   [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
@@ -159,6 +164,10 @@ struct ToolPipeline::Impl {
   std::vector<std::string> active_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
   std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
+  std::unordered_map<std::string, read_kernel::FileIdentity>
+      observed_file_identities{};
+  ToolPipeline::PendingNamespacesProvider pending_namespaces_provider{};
+  ToolPipeline::NamespaceReadyWaiter namespace_ready_waiter{};
   pike::LifetimeOwner<Impl> lifetime{this};
 };
 

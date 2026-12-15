@@ -8,6 +8,8 @@
 #include "pike/support/PathUtils.hpp"
 #include "pike/support/StringUtils.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -1652,7 +1654,7 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
       std::vector<std::string> resolved_paths;
       resolved_paths.reserve(parsed->paths.size());
       for (const std::string& raw : parsed->paths) {
-        auto resolved = pike::ResolvePathToCwd(raw, ws_root);
+        auto resolved = pike::ResolveBestPathToCwd(raw, ws_root);
         if (!resolved.has_value()) {
           co_return codemode::HostReply{.ok = false,
                                         .value = resolved.error().message};
@@ -1678,6 +1680,11 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
            stop = token]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteReadMany(req, args, ws_root, stop);
           });
+      if (auto* cur = owner.Get(); cur != nullptr && outcome.success) {
+        for (const std::string& rp : resolved_paths) {
+          cur->RecordObservedFile(rp);
+        }
+      }
       break;
     }
     case NestedOnlyToolKind::kEditMany: {
@@ -1689,7 +1696,7 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
       std::vector<std::string> resolved_paths;
       resolved_paths.reserve(parsed->files.size());
       for (const detail::EditManyFileEntry& entry : parsed->files) {
-        auto resolved = pike::ResolvePathToCwd(entry.path, ws_root);
+        auto resolved = pike::ResolveBestPathToCwd(entry.path, ws_root);
         if (!resolved.has_value()) {
           co_return codemode::HostReply{.ok = false,
                                         .value = resolved.error().message};
@@ -1715,6 +1722,11 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
            max_read]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteEditMany(req, args, ws_root, max_read);
           });
+      if (auto* cur = owner.Get(); cur != nullptr && outcome.success) {
+        for (const std::string& rp : resolved_paths) {
+          cur->RecordObservedFile(rp);
+        }
+      }
       break;
     }
   }
@@ -1727,6 +1739,38 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
       .value = !outcome.error.message.empty()
                    ? std::move(outcome.error.message)
                    : ("tool '" + req.name + "' failed")};
+}
+
+std::optional<std::string_view> ExtractMcpNamespaceName(
+    std::string_view tool_name) noexcept {
+  if (!tool_name.starts_with("mcp__")) return std::nullopt;
+  const std::size_t sep = tool_name.find("__", 5U);
+  if (sep == std::string_view::npos || sep <= 5U) return std::nullopt;
+  return tool_name.substr(5U, sep - 5U);
+}
+
+std::optional<std::string> ExtractReadImageJson(const ToolOutcome& outcome,
+                                                std::string_view display_path) {
+  const pike::ai::ImageBlock* img = nullptr;
+  for (const pike::ai::ContentBlock& blk : outcome.content_blocks) {
+    if (const auto* ib = std::get_if<pike::ai::ImageBlock>(&blk)) {
+      img = ib;
+      break;
+    }
+  }
+  if (img == nullptr) return std::nullopt;
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("type", "image");
+  w.Field("path", display_path);
+  w.Field("mimeType", img->mime_type);
+  w.Field("data", img->data);
+  if (const std::size_t nl = outcome.content.find('\n');
+      nl != std::string::npos && nl + 1U < outcome.content.size()) {
+    w.Field("note", std::string_view{outcome.content}.substr(nl + 1U));
+  }
+  w.EndObject();
+  return w.Finish();
 }
 
 template <typename ImplT>
@@ -1744,6 +1788,27 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
   }
   if (impl->config_error.has_value()) {
     co_return err_reply(impl->config_error->message);
+  }
+  // If the script called an MCP tool belonging to a namespace that is still
+  // connecting, transparently await server readiness before validating/running.
+  if (const auto mcp_ns = ExtractMcpNamespaceName(req.name);
+      mcp_ns.has_value() && impl->pending_namespaces_provider &&
+      impl->namespace_ready_waiter) {
+    const std::vector<std::string> pending =
+        impl->pending_namespaces_provider();
+    if (std::find(pending.begin(), pending.end(), *mcp_ns) != pending.end()) {
+      const std::string ns_str{*mcp_ns};
+      auto waiter = impl->namespace_ready_waiter;
+      (void)co_await pike::AwaitAsyncOp<bool>(
+          [waiter = std::move(waiter),
+           ns_str](std::move_only_function<void(bool)> done) mutable
+              -> pike::AsyncOp { return waiter(ns_str, std::move(done)); },
+          []() { return false; }, token);
+      impl = owner.Get();
+      if (impl == nullptr || token.IsCancelled()) {
+        co_return err_reply("Operation aborted");
+      }
+    }
   }
   if (const pike::Status vis = CheckNestedVisibility(*impl, req.name);
       !vis.has_value()) {
@@ -1852,6 +1917,15 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
   if ((structured_read || structured_search) && outcome.success) {
     co_return codemode::HostReply{
         .ok = true, .is_json = true, .value = std::move(outcome.content)};
+  }
+  if (validated.spec != nullptr &&
+      validated.spec->kind == detail::ToolKind::kRead && outcome.success) {
+    if (auto img_json = ExtractReadImageJson(
+            outcome, std::get<detail::ReadArgs>(validated.args).path);
+        img_json.has_value()) {
+      co_return codemode::HostReply{
+          .ok = true, .is_json = true, .value = std::move(*img_json)};
+    }
   }
   if (validated.spec == nullptr && has_output_schema) {
     if (std::optional<std::string> structured =
@@ -2194,11 +2268,16 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
         .read_only = v.read_only,
     });
   }
+  std::vector<std::string> pending_ns;
+  if (pending_namespaces_provider) {
+    pending_ns = pending_namespaces_provider();
+  }
   const auto weak = lifetime.Weak();
   return codemode::NestedCallHost{
       .callable_tools = std::move(entries),
       .initial_store = std::move(initial_store),
       .workspace_env = BuildWorkspaceEnv(config.workspace_root),
+      .pending_namespaces = std::move(pending_ns),
       .max_concurrent_nested_calls =
           config.codemode.max_concurrent_nested_calls,
       .max_tool_calls = config.codemode.max_tool_calls,
@@ -2209,6 +2288,30 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
         }
         const auto view = ResolveToolView(*cur, tool_name);
         return !view.has_value() || view->read_only;
+      },
+      .mutation_lock_key = [weak](std::string_view tool_name,
+                                  std::string_view arguments_json)
+          -> std::optional<std::string> {
+        if (tool_name != "edit" && tool_name != "write") {
+          return std::nullopt;
+        }
+        const Impl* cur = weak.Get();
+        if (cur == nullptr) return std::nullopt;
+        const auto doc = pike::json::ParseDoc(arguments_json);
+        if (!doc.has_value() || !doc->Root().IsObject()) return std::nullopt;
+        const auto raw_path = doc->Root().GetString("path");
+        if (!raw_path.has_value() || raw_path->empty()) return std::nullopt;
+        const auto resolved =
+            pike::ResolveBestPathToCwd(*raw_path, cur->config.workspace_root);
+        if (!resolved.has_value()) return std::nullopt;
+        const auto canon = detail::CanonicalizePathFailClosed(*resolved);
+        if (!canon.has_value()) return std::nullopt;
+        struct stat st{};
+        if (::stat(canon->c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+          return "ino:" + std::to_string(st.st_dev) + ":" +
+                 std::to_string(st.st_ino);
+        }
+        return "path:" + *canon;
       },
       .start_call =
           [weak, parent_call_id = std::move(parent_call_id),
@@ -2246,6 +2349,17 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
                    ? codemode::HostReply{.ok = false,
                                          .value = "Operation aborted"}
                    : HandleDiscover(*cur, req);
+      },
+      .wait_pending_namespace =
+          [weak](std::string_view ns,
+                 std::move_only_function<void(bool ready)> on_done)
+          -> pike::AsyncOp {
+        const Impl* cur = weak.Get();
+        if (cur == nullptr || !cur->namespace_ready_waiter) {
+          if (on_done) on_done(false);
+          return {};
+        }
+        return cur->namespace_ready_waiter(ns, std::move(on_done));
       },
   };
 }

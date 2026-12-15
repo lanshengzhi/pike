@@ -81,6 +81,7 @@ struct ScriptRunResult {
   bool timeout_clamped{false};
   std::vector<std::string> text_items{};
   std::vector<ConsoleEntry> console_entries{};
+  std::vector<pike::ai::ImageBlock> emitted_images{};
   std::optional<std::string> return_value{};
   bool exited_early{false};
   std::optional<std::string> error_message{};
@@ -495,6 +496,44 @@ bash_kernel::BashOutputSummary ShapeScriptOutput(std::string_view raw_output,
   return shaper.Finish();
 }
 
+std::string MaybeStoreOverflowReturn(
+    const ScriptRunResult& result, const bash_kernel::BashOutputSummary& shaped,
+    const RenderOptions& options,
+    std::map<std::string, std::optional<std::string>>& committed_store_writes) {
+  if (!shaped.truncated || !result.return_value.has_value() ||
+      result.return_value->empty() ||
+      (result.return_value->front() != '{' &&
+       result.return_value->front() != '[') ||
+      result.return_value->size() > kMaxStoreValueBytes) {
+    return {};
+  }
+  auto parsed_overflow = pike::json::ParseDoc(*result.return_value);
+  if (!parsed_overflow.has_value()) {
+    return {};
+  }
+  constexpr std::string_view kOverflowKey = "_overflow";
+  std::map<std::string, std::string> projected_store = options.initial_store;
+  for (const auto& [k, v] : committed_store_writes) {
+    if (v.has_value()) {
+      projected_store[k] = *v;
+    } else {
+      projected_store.erase(k);
+    }
+  }
+  projected_store[std::string{kOverflowKey}] = *result.return_value;
+  std::size_t total_store_bytes = 0U;
+  for (const auto& [k, v] : projected_store) {
+    total_store_bytes += k.size() + v.size();
+  }
+  if (total_store_bytes > kMaxStoreTotalBytes) {
+    return {};
+  }
+  committed_store_writes[std::string{kOverflowKey}] = *result.return_value;
+  return "[Full JSON return (" + std::to_string(result.return_value->size()) +
+         " bytes) saved to Script Store: load(\"_overflow\") | schema: " +
+         SummarizeJsonSchema(parsed_overflow->Root()) + "]";
+}
+
 ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
                                 const ScriptRunResult& result,
                                 const RenderOptions& options) {
@@ -556,42 +595,10 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
   std::map<std::string, std::optional<std::string>> committed_store_writes =
       ok ? result.store_writes
          : std::map<std::string, std::optional<std::string>>{};
-  std::string overflow_store_notice;
-  if (ok && shaped.truncated && result.return_value.has_value() &&
-      !result.return_value->empty() &&
-      (result.return_value->front() == '{' ||
-       result.return_value->front() == '[') &&
-      result.return_value->size() <= kMaxStoreValueBytes) {
-    if (auto parsed_overflow = pike::json::ParseDoc(*result.return_value);
-        parsed_overflow.has_value()) {
-      constexpr std::string_view kOverflowKey = "_overflow";
-      std::map<std::string, std::string> projected_store =
-          options.initial_store;
-      for (const auto& [k, v] : committed_store_writes) {
-        if (v.has_value()) {
-          projected_store[k] = *v;
-        } else {
-          projected_store.erase(k);
-        }
-      }
-      projected_store[std::string{kOverflowKey}] = *result.return_value;
-      std::size_t total_store_bytes = 0U;
-      for (const auto& [k, v] : projected_store) {
-        total_store_bytes += k.size() + v.size();
-      }
-      if (total_store_bytes <= kMaxStoreTotalBytes) {
-        committed_store_writes[std::string{kOverflowKey}] =
-            *result.return_value;
-        const std::string schema_summary =
-            SummarizeJsonSchema(parsed_overflow->Root());
-        overflow_store_notice =
-            "[Full JSON return (" +
-            std::to_string(result.return_value->size()) +
-            " bytes) saved to Script Store: load(\"_overflow\") | schema: " +
-            schema_summary + "]";
-      }
-    }
-  }
+  const std::string overflow_store_notice =
+      ok ? MaybeStoreOverflowReturn(result, shaped, options,
+                                    committed_store_writes)
+         : std::string{};
   const std::string_view stop_name = ScriptStopName(result.stop);
   std::string body = ok ? ("[codemode completed in " +
                            std::to_string(result.wall_time_ms) + "ms]")
@@ -599,8 +606,15 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
                            std::to_string(result.wall_time_ms) + "ms]");
   pike::Error err{};
   if (ok) {
-    AppendSection(body, shaped.body.empty() ? std::string_view{"(no output)"}
-                                            : std::string_view{shaped.body});
+    if (!shaped.body.empty()) {
+      AppendSection(body, shaped.body);
+    } else if (!result.emitted_images.empty()) {
+      const std::size_t n = result.emitted_images.size();
+      AppendSection(body, "[attached " + std::to_string(n) +
+                              (n == 1U ? " image]" : " images]"));
+    } else {
+      AppendSection(body, "(no output)");
+    }
     append_notices(body);
     AppendSection(body, overflow_store_notice);
   } else {
@@ -634,11 +648,21 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
                           err_summary);
   }
 
+  std::vector<pike::ai::ContentBlock> content_blocks;
+  if (ok && !result.emitted_images.empty()) {
+    content_blocks.reserve(1U + result.emitted_images.size());
+    content_blocks.push_back(pike::ai::TextBlock{.text = body});
+    for (const pike::ai::ImageBlock& img : result.emitted_images) {
+      content_blocks.push_back(img);
+    }
+  }
+
   return ToolOutcome{
       .tool_call_id = request.id,
       .name = request.name,
       .success = ok,
       .content = std::move(body),
+      .content_blocks = std::move(content_blocks),
       .structured_json = std::move(details_json),
       .spilled_output_path = shaped.spill_path,
       .raw_byte_size = static_cast<std::size_t>(shaped.total_bytes),
@@ -713,6 +737,7 @@ struct QueuedCall {
   std::string name{};
   std::string arguments_json{};
   bool read_only{false};
+  std::optional<std::string> lock_key{};
 };
 
 }  // namespace
@@ -875,6 +900,12 @@ struct CodemodeExecutor::RunSession
     for (auto& [cid, nested_op] : ops) {
       (void)cid;
       nested_op.Cancel();
+    }
+    auto dops = std::move(active_discover_ops);
+    active_discover_ops.clear();
+    for (auto& [rid, dop] : dops) {
+      (void)rid;
+      dop.Cancel();
     }
     if (worker_pipe) {
       worker_pipe->active.reset();
@@ -1074,6 +1105,10 @@ struct CodemodeExecutor::RunSession
     }
     ++total_calls_seen;
     const bool read_only = host.is_read_only && host.is_read_only(parsed->name);
+    std::optional<std::string> lock_key;
+    if (!read_only && host.mutation_lock_key) {
+      lock_key = host.mutation_lock_key(parsed->name, parsed->arguments_json);
+    }
     call_index_by_id.emplace(parsed->call_id, result.calls.size());
     result.calls.push_back(NestedCallSummary{
         .call_id = parsed->call_id,
@@ -1087,11 +1122,25 @@ struct CodemodeExecutor::RunSession
         .name = std::move(parsed->name),
         .arguments_json = std::move(parsed->arguments_json),
         .read_only = read_only,
+        .lock_key = std::move(lock_key),
     });
     MarkProgressDirty();
     if (!finished) {
       DrainQueue();
     }
+  }
+
+  [[nodiscard]] bool CanStartQueuedCall(const QueuedCall& next) const noexcept {
+    if (global_barrier_in_flight) return false;
+    if (max_concurrent > 0U && in_flight_calls >= max_concurrent) return false;
+    if (next.read_only) {
+      return active_lock_keys.empty();
+    }
+    if (next.lock_key.has_value()) {
+      return in_flight_read_only == 0U &&
+             !active_lock_keys.contains(*next.lock_key);
+    }
+    return in_flight_calls == 0U;
   }
 
   void DrainQueue() {
@@ -1101,11 +1150,7 @@ struct CodemodeExecutor::RunSession
     draining_queue = true;
     while (!pending_queue.empty() && !finished && !script_settled &&
            !cancelled && !call_limit_exceeded) {
-      const QueuedCall& next = pending_queue.front();
-      if (next.read_only
-              ? (exclusive_in_flight ||
-                 (max_concurrent > 0U && in_flight_calls >= max_concurrent))
-              : (in_flight_calls > 0U)) {
+      if (!CanStartQueuedCall(pending_queue.front())) {
         break;
       }
       QueuedCall call = std::move(pending_queue.front());
@@ -1122,11 +1167,16 @@ struct CodemodeExecutor::RunSession
       return;
     }
     ++in_flight_calls;
-    if (!call.read_only) {
-      exclusive_in_flight = true;
+    if (call.read_only) {
+      ++in_flight_read_only;
+    } else if (call.lock_key.has_value()) {
+      active_lock_keys.insert(*call.lock_key);
+    } else {
+      global_barrier_in_flight = true;
     }
     const std::uint64_t cid = call.call_id;
     const bool was_read_only = call.read_only;
+    std::optional<std::string> held_lock_key = std::move(call.lock_key);
     call_started_at.emplace(cid, pike::EventLoop::Now());
     auto completed_sync = std::make_shared<bool>(false);
     auto self = shared_from_this();
@@ -1143,9 +1193,11 @@ struct CodemodeExecutor::RunSession
             }
           }
         },
-        [self, cid, was_read_only, completed_sync](HostReply res) {
+        [self, cid, was_read_only, lock_key = std::move(held_lock_key),
+         completed_sync](HostReply res) mutable {
           *completed_sync = true;
-          self->OnNestedCallFinished(cid, was_read_only, std::move(res));
+          self->OnNestedCallFinished(cid, was_read_only, std::move(lock_key),
+                                     std::move(res));
         });
     if (!*completed_sync && nested_op.cancel) {
       active_nested_ops.emplace(cid, std::move(nested_op));
@@ -1166,14 +1218,19 @@ struct CodemodeExecutor::RunSession
   }
 
   void OnNestedCallFinished(std::uint64_t call_id, bool was_read_only,
+                            std::optional<std::string> lock_key,
                             HostReply res) {
     auto keep_alive = shared_from_this();
     active_nested_ops.erase(call_id);
     if (in_flight_calls > 0U) {
       --in_flight_calls;
     }
-    if (!was_read_only) {
-      exclusive_in_flight = false;
+    if (was_read_only) {
+      if (in_flight_read_only > 0U) --in_flight_read_only;
+    } else if (lock_key.has_value()) {
+      active_lock_keys.erase(*lock_key);
+    } else {
+      global_barrier_in_flight = false;
     }
     if (const auto idx_it = call_index_by_id.find(call_id);
         idx_it != call_index_by_id.end() &&
@@ -1276,6 +1333,12 @@ struct CodemodeExecutor::RunSession
       } else if (parsed->channel == "console") {
         result.console_entries.push_back({.level = std::move(parsed->level),
                                           .text = std::move(parsed->text)});
+      } else if (parsed->channel == "image" && !parsed->text.empty() &&
+                 !parsed->mime_type.empty()) {
+        result.emitted_images.push_back(pike::ai::ImageBlock{
+            .data = std::move(parsed->text),
+            .mime_type = std::move(parsed->mime_type),
+        });
       }
       return;
     }
@@ -1287,6 +1350,32 @@ struct CodemodeExecutor::RunSession
       auto parsed = pike::json::FromJson<WorkerDiscoverWire>(root);
       if (!parsed.has_value()) {
         FailTransport("codemode worker sent malformed discover frame");
+        return;
+      }
+      if (const auto wait_ns = FindPendingDiscoverNamespace(*parsed);
+          wait_ns.has_value() && host.wait_pending_namespace) {
+        const std::uint64_t rid = parsed->request_id;
+        auto req_copy = std::move(*parsed);
+        auto self = shared_from_this();
+        auto completed_sync = std::make_shared<bool>(false);
+        pike::AsyncOp wait_op = host.wait_pending_namespace(
+            *wait_ns, [self, rid, req_copy = std::move(req_copy),
+                       completed_sync](bool) mutable {
+              *completed_sync = true;
+              self->active_discover_ops.erase(rid);
+              if (self->finished || self->script_settled || self->cancelled) {
+                return;
+              }
+              HostReply res =
+                  self->host.handle_discover
+                      ? self->host.handle_discover(req_copy)
+                      : HostReply{.ok = false,
+                                  .value = "tool discovery is unavailable"};
+              self->SendResult("discover_result", rid, std::move(res));
+            });
+        if (!*completed_sync && wait_op.cancel) {
+          active_discover_ops.emplace(rid, std::move(wait_op));
+        }
         return;
       }
       HostReply res = host.handle_discover
@@ -1420,10 +1509,56 @@ struct CodemodeExecutor::RunSession
   std::unordered_map<std::uint64_t, pike::EventLoop::Deadline>
       call_started_at{};
   std::deque<QueuedCall> pending_queue{};
+  std::optional<std::string> FindPendingDiscoverNamespace(
+      const WorkerDiscoverWire& req) const {
+    if (host.pending_namespaces.empty()) return std::nullopt;
+    auto is_pending = [&](std::string_view ns) -> bool {
+      return std::find(host.pending_namespaces.begin(),
+                       host.pending_namespaces.end(),
+                       ns) != host.pending_namespaces.end();
+    };
+    auto match_token =
+        [&](std::string_view token) -> std::optional<std::string> {
+      if (is_pending(token)) return std::string{token};
+      if (token.starts_with("mcp__")) {
+        const std::size_t sep = token.find("__", 5U);
+        if (sep != std::string_view::npos && sep > 5U) {
+          const std::string_view ns = token.substr(5U, sep - 5U);
+          if (is_pending(ns)) return std::string{ns};
+        }
+      }
+      return std::nullopt;
+    };
+    if (!req.name.empty()) {
+      if (auto hit = match_token(req.name)) return hit;
+    }
+    if (req.namespace_filter.has_value()) {
+      if (auto hit = match_token(*req.namespace_filter)) return hit;
+    }
+    if (req.action == "api" && req.args_json.has_value()) {
+      if (auto doc = pike::json::ParseDoc(*req.args_json);
+          doc.has_value() && doc->Root().IsArray()) {
+        for (auto it = doc->Root().ArrayIter(); it.Next();) {
+          if (const auto s = it.Value().AsString()) {
+            if (auto hit = match_token(*s)) return hit;
+          } else if (it.Value().IsObject()) {
+            if (const auto ns = it.Value().GetString("namespace")) {
+              if (auto hit = match_token(*ns)) return hit;
+            }
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_nested_ops{};
+  std::unordered_map<std::uint64_t, pike::AsyncOp> active_discover_ops{};
   std::size_t in_flight_calls{0};
+  std::size_t in_flight_read_only{0};
   std::size_t total_calls_seen{0};
-  bool exclusive_in_flight{false};
+  bool global_barrier_in_flight{false};
+  std::unordered_set<std::string> active_lock_keys{};
   bool draining_queue{false};
   bool abort_nested_requested{false};
   bool has_complete{false};
@@ -1458,13 +1593,15 @@ CodemodeExecutor::CodemodeExecutor(
 CodemodeExecutor::~CodemodeExecutor() {
   lifetime_.Invalidate();
   idle_worker_timer_.Cancel();
-  if (idle_worker_) {
-    idle_worker_->active.reset();
-    if (idle_worker_->alive && idle_worker_->op != 0) {
-      (void)procs_.CloseStdin(idle_worker_->op);
-      (void)procs_.Cancel(idle_worker_->op);
+  auto idle = std::move(idle_workers_);
+  idle_workers_.clear();
+  for (auto& pipe : idle) {
+    if (!pipe) continue;
+    pipe->active.reset();
+    if (pipe->alive && pipe->op != 0) {
+      (void)procs_.CloseStdin(pipe->op);
+      (void)procs_.Cancel(pipe->op);
     }
-    idle_worker_.reset();
   }
   auto sessions = std::move(active_sessions_);
   active_sessions_.clear();
@@ -1490,12 +1627,15 @@ void CodemodeExecutor::ReturnWarmWorker(std::shared_ptr<WorkerPipe> pipe) {
     return;
   }
   pipe->active.reset();
-  if (!idle_worker_) {
-    idle_worker_ = std::move(pipe);
+  std::erase_if(idle_workers_, [](const std::shared_ptr<WorkerPipe>& p) {
+    return !p || !p->alive || p->op == 0;
+  });
+  if (idle_workers_.size() < kMaxWarmWorkers) {
+    idle_workers_.push_back(std::move(pipe));
     const auto weak = lifetime_.Weak();
     idle_worker_timer_.ScheduleAfter(loop_, std::chrono::seconds{30}, [weak]() {
       if (CodemodeExecutor* exec = weak.Get(); exec != nullptr) {
-        exec->ReapIdleWorker();
+        exec->ReapIdleWorkers();
       }
     });
     return;
@@ -1503,15 +1643,16 @@ void CodemodeExecutor::ReturnWarmWorker(std::shared_ptr<WorkerPipe> pipe) {
   (void)procs_.CloseStdin(pipe->op);
 }
 
-void CodemodeExecutor::ReapIdleWorker() {
+void CodemodeExecutor::ReapIdleWorkers() {
   idle_worker_timer_.Cancel();
-  if (!idle_worker_) {
-    return;
-  }
-  auto pipe = std::move(idle_worker_);
-  pipe->active.reset();
-  if (pipe->alive && pipe->op != 0) {
-    (void)procs_.CloseStdin(pipe->op);
+  auto idle = std::move(idle_workers_);
+  idle_workers_.clear();
+  for (auto& pipe : idle) {
+    if (!pipe) continue;
+    pipe->active.reset();
+    if (pipe->alive && pipe->op != 0) {
+      (void)procs_.CloseStdin(pipe->op);
+    }
   }
 }
 
@@ -1597,6 +1738,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   std::map<std::string, std::string> initial_store =
       std::move(host.initial_store);
   std::optional<WorkspaceEnvWire> workspace_env = std::move(host.workspace_env);
+  std::vector<std::string> pending_namespaces = host.pending_namespaces;
 
   auto session = std::make_shared<RunSession>(
       lifetime_.Weak(), request, effective_timeout_ms, args.timeout_ms,
@@ -1605,14 +1747,21 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   active_sessions_.insert(session);
 
   std::shared_ptr<WorkerPipe> pipe;
-  if (idle_worker_ && idle_worker_->alive && idle_worker_->op != 0) {
+  while (!idle_workers_.empty()) {
+    auto cand = std::move(idle_workers_.back());
+    idle_workers_.pop_back();
+    if (cand && cand->alive && cand->op != 0) {
+      pipe = std::move(cand);
+      break;
+    }
+  }
+  if (idle_workers_.empty()) {
     idle_worker_timer_.Cancel();
-    pipe = std::move(idle_worker_);
+  }
+  if (pipe) {
     pipe->active = session;
     ++warm_worker_reuses_;
   } else {
-    idle_worker_timer_.Cancel();
-    idle_worker_.reset();
     pipe = std::make_shared<WorkerPipe>();
     pipe->active = session;
 
@@ -1641,8 +1790,11 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
           if (auto active = pipe->active.lock()) {
             active->OnExit(outcome);
           } else if (CodemodeExecutor* exec = weak_exec.Get();
-                     exec != nullptr && exec->idle_worker_ == pipe) {
-            exec->idle_worker_.reset();
+                     exec != nullptr) {
+            std::erase(exec->idle_workers_, pipe);
+            if (exec->idle_workers_.empty()) {
+              exec->idle_worker_timer_.Cancel();
+            }
           }
         });
 
@@ -1702,6 +1854,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
           .callable_tools = std::move(callable_tools),
           .initial_store = std::move(initial_store),
           .workspace_env = std::move(workspace_env),
+          .pending_namespaces = std::move(pending_namespaces),
       },
       "failed to serialize codemode start message");
 

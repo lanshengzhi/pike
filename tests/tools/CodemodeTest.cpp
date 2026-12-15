@@ -1,4 +1,6 @@
+#include "ImageTestData.hpp"
 #include "TestDsl.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2267,5 +2269,137 @@ TEST_CASE(
     const std::string zsec = zch.pipeline.RenderCodemodeSection();
     CheckContainsAll(zsec, {"mcp__docs (1 tool)", "inline_budget = 0"});
     CheckLacks(zsec, "declare const tools:");
+  }
+}
+
+TEST_CASE(
+    "Codemode: image() media, outputSchema error, pendingNamespaces, and "
+    "parallel edits") {
+  SUBCASE("nested read returns image object and image() attaches ImageBlock") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    const std::string png = MakeMinimalPng(4, 2);
+    h.Write("shot.png", png);
+
+    const auto out = h.Code(R"JS(
+      const img = await tools.read({ path: "shot.png" });
+      image(img);
+      return { type: img.type, mime: img.mimeType, hasData: img.data.length > 0 };
+    )JS");
+    REQUIRE(out.success);
+    CheckContainsAll(
+        out.content,
+        {R"("type": "image")", R"("mime": "image/png")", R"("hasData": true)"});
+    REQUIRE(out.content_blocks.size() == 2U);
+    const auto* ib = std::get_if<ai::ImageBlock>(&out.content_blocks[1]);
+    REQUIRE(ib != nullptr);
+    CHECK(ib->mime_type == "image/png");
+    const auto decoded = Base64Decode(ib->data);
+    REQUIRE(decoded.has_value());
+    CHECK(*decoded == png);
+
+    // Data URL input also works directly.
+    const std::string b64 = Base64Encode(std::span<const std::uint8_t>{
+        reinterpret_cast<const std::uint8_t*>(png.data()), png.size()});
+    const auto out2 = h.Code("image('data:image/png;base64," + b64 + "');");
+    REQUIRE(out2.success);
+    CheckHas(out2.content, "[attached 1 image]");
+    REQUIRE(out2.content_blocks.size() == 2U);
+    const auto* ib2 = std::get_if<ai::ImageBlock>(&out2.content_blocks[1]);
+    REQUIRE(ib2 != nullptr);
+    CHECK(ib2->mime_type == "image/png");
+    CHECK(ib2->data == b64);
+  }
+
+  SUBCASE("outputSchema tool with is_error=true resolves to structured JSON") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    h.Register({
+        .schema = {.name = "structured_fail",
+                   .description = "Returns structured error JSON",
+                   .parameters_json = R"({"type":"object"})"},
+        .exposure = ToolExposure::kCodemode,
+        .read_only = true,
+        .output_schema_json =
+            R"({"type":"object","properties":{"ok":{"type":"boolean"},"code":{"type":"string"}}})",
+        .start = [](const ToolCallRequest&, auto done) -> AsyncOp {
+          done(DynamicToolResult{
+              .content = "not found",
+              .structured_json = R"({"ok":false,"code":"NOT_FOUND"})",
+              .is_error = true,
+          });
+          return {};
+        },
+    });
+    const auto res =
+        h.CodeJson("const r = await tools.structured_fail({}); return r;");
+    CHECK(res.GetBool("ok") == false);
+    CHECK(res.GetString("code") == "NOT_FOUND");
+  }
+
+  SUBCASE("pendingNamespaces transparently awaits connecting MCP server") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    bool still_connecting = true;
+    std::vector<std::move_only_function<void(bool)>> waiters;
+    h.pipeline.SetPendingNamespaceHooks(
+        [&]() -> std::vector<std::string> {
+          return still_connecting ? std::vector<std::string>{"slowsrv"}
+                                  : std::vector<std::string>{};
+        },
+        [&](std::string_view ns,
+            std::move_only_function<void(bool)> done) -> AsyncOp {
+          if (!still_connecting || ns != "slowsrv") {
+            if (done) done(!still_connecting);
+            return {};
+          }
+          waiters.push_back(std::move(done));
+          return {};
+        });
+
+    (void)h.loop.ScheduleTimer(EventLoop::Now() + 25ms, [&] {
+      still_connecting = false;
+      h.Register({
+          .schema =
+              {.name = "mcp__slowsrv__ping",
+               .description = "Ping slow server",
+               .parameters_json =
+                   R"({"type":"object","properties":{"n":{"type":"integer"}}})"},
+          .exposure = ToolExposure::kCodemode,
+          .tool_namespace = ToolNamespace{.name = "mcp__slowsrv"},
+          .read_only = true,
+          .start = [](const ToolCallRequest& req, auto done) -> AsyncOp {
+            done(DynamicToolResult{.content = "pong:" + req.arguments});
+            return {};
+          },
+      });
+      auto to_wake = std::move(waiters);
+      waiters.clear();
+      for (auto& cb : to_wake) {
+        if (cb) cb(true);
+      }
+    });
+
+    const auto out = h.CodeJson(R"JS(
+      const a = await tools.mcp__slowsrv__ping({ n: 7 });
+      const b = await tools.slowsrv.ping({ n: 8 });
+      return { a, b };
+    )JS");
+    CheckHas(out.GetString("a").value_or(""), "7");
+    CheckHas(out.GetString("b").value_or(""), "8");
+  }
+
+  SUBCASE("parallel file-scoped edits in codemode run cleanly") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    h.Write("p1.txt", "alpha\n");
+    h.Write("p2.txt", "beta\n");
+    const auto out = h.CodeJson(R"JS(
+      const [e1, e2] = await Promise.all([
+        tools.edit({ path: "p1.txt", edits: [{ old_text: "alpha", new_text: "ALPHA" }] }),
+        tools.edit({ path: "p2.txt", edits: [{ old_text: "beta", new_text: "BETA" }] }),
+      ]);
+      return { e1, e2 };
+    )JS");
+    CheckHas(out.GetString("e1").value_or(""), "edited p1.txt");
+    CheckHas(out.GetString("e2").value_or(""), "edited p2.txt");
+    CHECK(h.ReadDisk("p1.txt") == "ALPHA\n");
+    CHECK(h.ReadDisk("p2.txt") == "BETA\n");
   }
 }

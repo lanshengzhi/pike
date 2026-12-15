@@ -12,6 +12,7 @@
 #include "pike/support/StringUtils.hpp"
 
 #include <limits.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
@@ -530,6 +531,62 @@ pike::Task<ToolOutcome> ExecuteSingleCall(
   co_return finish(std::move(outcome));
 }
 
+std::optional<std::pair<std::string, read_kernel::FileIdentity>>
+StatCanonicalRegularFile(const std::string& resolved_path) {
+  std::array<char, PATH_MAX> buf{};
+  if (::realpath(resolved_path.c_str(), buf.data()) == nullptr) {
+    return std::nullopt;
+  }
+  struct stat st{};
+  if (::stat(buf.data(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    return std::nullopt;
+  }
+  const std::int64_t mtime_ns =
+      static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+  return std::pair<std::string, read_kernel::FileIdentity>{
+      std::string{buf.data()},
+      read_kernel::FileIdentity{
+          .dev = static_cast<std::uint64_t>(st.st_dev),
+          .ino = static_cast<std::uint64_t>(st.st_ino),
+          .size = static_cast<std::uint64_t>(st.st_size),
+          .mtime_ns = mtime_ns,
+      },
+  };
+}
+
+}  // namespace
+
+void ToolPipeline::Impl::RecordObservedFile(const std::string& resolved_path) {
+  if (auto st = StatCanonicalRegularFile(resolved_path); st.has_value()) {
+    observed_file_identities.insert_or_assign(std::move(st->first), st->second);
+  }
+}
+
+pike::Status ToolPipeline::Impl::CheckExternalModification(
+    const std::string& resolved_path, std::string_view display_path,
+    std::string_view action) const {
+  const auto cur = StatCanonicalRegularFile(resolved_path);
+  if (!cur.has_value()) {
+    return pike::Ok();
+  }
+  const auto it = observed_file_identities.find(cur->first);
+  if (it == observed_file_identities.end()) {
+    return pike::Ok();
+  }
+  if (it->second == cur->second) {
+    return pike::Ok();
+  }
+  return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                    std::string{display_path} +
+                        " was modified externally since it was last read; "
+                        "re-read the file before " +
+                        std::string{action});
+}
+
+namespace {
+
+// Re-open anonymous namespace for file-local helpers below.
 }  // namespace
 
 // ---- ToolPipeline::Impl -----------------------------------------------------
@@ -885,7 +942,7 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
   auto resolve = [&](std::string_view raw_path) -> pike::Status {
     PIKE_ASSIGN_OR_RETURN(
         call.resolved_path,
-        pike::ResolvePathToCwd(raw_path, config.workspace_root));
+        pike::ResolveBestPathToCwd(raw_path, config.workspace_root));
     return pike::Ok();
   };
   auto opt_or_dot = [](const std::optional<std::string>& p) {
@@ -951,14 +1008,19 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
 
   pike::OffloadPool* pool = impl->config.offload_pool;
   switch (call.spec->kind) {
-    case detail::ToolKind::kRead:
-      co_return co_await RunMaybeOffloaded(
+    case detail::ToolKind::kRead: {
+      ToolOutcome out = co_await RunMaybeOffloaded(
           pool, call.request, token,
           [req = call.request, args = std::get<detail::ReadArgs>(call.args),
            resolved = call.resolved_path, read_options,
            stop = token]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteRead(req, args, resolved, read_options, stop);
           });
+      if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
+        cur->RecordObservedFile(call.resolved_path);
+      }
+      co_return out;
+    }
     case detail::ToolKind::kLs:
       co_return co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
@@ -970,23 +1032,43 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                        ? detail::OkOutcome(req, std::move(*ls_res))
                        : detail::FailOutcome(req, std::move(ls_res.error()));
           });
-    case detail::ToolKind::kWrite:
-      co_return co_await RunMaybeOffloaded(
+    case detail::ToolKind::kWrite: {
+      const auto& write_args = std::get<detail::WriteArgs>(call.args);
+      if (const pike::Status stale = impl->CheckExternalModification(
+              call.resolved_path, write_args.path, "overwriting");
+          !stale.has_value()) {
+        co_return detail::FailOutcome(call.request, stale.error());
+      }
+      ToolOutcome out = co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
-          [req = call.request, args = std::get<detail::WriteArgs>(call.args),
-           resolved = call.resolved_path,
+          [req = call.request, args = write_args, resolved = call.resolved_path,
            auth_id = call.authorized_identity]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteWrite(req, args, resolved, auth_id);
           });
-    case detail::ToolKind::kEdit:
-      co_return co_await RunMaybeOffloaded(
+      if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
+        cur->RecordObservedFile(call.resolved_path);
+      }
+      co_return out;
+    }
+    case detail::ToolKind::kEdit: {
+      const auto& edit_args = std::get<detail::EditArgs>(call.args);
+      if (const pike::Status stale = impl->CheckExternalModification(
+              call.resolved_path, edit_args.path, "editing");
+          !stale.has_value()) {
+        co_return detail::FailOutcome(call.request, stale.error());
+      }
+      ToolOutcome out = co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
-          [req = call.request, args = std::get<detail::EditArgs>(call.args),
-           resolved = call.resolved_path,
+          [req = call.request, args = edit_args, resolved = call.resolved_path,
            max_read = impl->config.max_read_bytes,
            auth_id = call.authorized_identity]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteEdit(req, args, resolved, max_read, auth_id);
           });
+      if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
+        cur->RecordObservedFile(call.resolved_path);
+      }
+      co_return out;
+    }
     case detail::ToolKind::kToolSearch:
       co_return ExecuteToolSearch(*impl, call.request,
                                   std::get<detail::ToolSearchArgs>(call.args));
@@ -1089,7 +1171,7 @@ std::optional<std::string> CanonicalizeWriteEditTarget(
   const std::string& raw = call.spec->kind == detail::ToolKind::kWrite
                                ? std::get<detail::WriteArgs>(call.args).path
                                : std::get<detail::EditArgs>(call.args).path;
-  auto resolved = pike::ResolvePathToCwd(raw, workspace_root);
+  auto resolved = pike::ResolveBestPathToCwd(raw, workspace_root);
   if (!resolved.has_value()) return std::nullopt;
   return detail::CanonicalizePathFailClosed(*resolved);
 }
@@ -1105,6 +1187,30 @@ bool CanonicalPathsConflict(std::string_view a, std::string_view b) noexcept {
     return true;
   }
   return false;
+}
+
+struct WaveTargetKey {
+  std::string canon{};
+  std::optional<detail::DeviceInode> dev_ino{};
+};
+
+std::optional<WaveTargetKey> ResolveWaveTargetKey(
+    const detail::ValidatedCall& call, std::string_view workspace_root) {
+  auto canon = CanonicalizeWriteEditTarget(call, workspace_root);
+  if (!canon.has_value()) return std::nullopt;
+  std::optional<detail::DeviceInode> di;
+  struct stat st{};
+  if (::stat(canon->c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+    di = detail::DeviceInode{.device = st.st_dev, .inode = st.st_ino};
+  }
+  return WaveTargetKey{.canon = std::move(*canon), .dev_ino = di};
+}
+
+bool WaveTargetsConflict(const WaveTargetKey& a,
+                         const WaveTargetKey& b) noexcept {
+  if (CanonicalPathsConflict(a.canon, b.canon)) return true;
+  return a.dev_ino.has_value() && b.dev_ino.has_value() &&
+         *a.dev_ino == *b.dev_ino;
 }
 
 BatchStep NextBatchStep(
@@ -1126,25 +1232,25 @@ BatchStep NextBatchStep(
     return BatchStep{.concurrent_group = true, .begin = begin, .end = end};
   }
   if (IsFileWriteOrEditCall(first)) {
-    auto first_canon = CanonicalizeWriteEditTarget(first, workspace_root);
-    if (!first_canon.has_value()) {
+    auto first_key = ResolveWaveTargetKey(first, workspace_root);
+    if (!first_key.has_value()) {
       return BatchStep{
           .concurrent_group = false, .begin = begin, .end = begin + 1};
     }
-    std::vector<std::string> wave_paths;
-    wave_paths.push_back(std::move(*first_canon));
+    std::vector<WaveTargetKey> wave_keys;
+    wave_keys.push_back(std::move(*first_key));
     std::size_t end = begin + 1;
     while (end < validated.size()) {
       const auto& next_opt = validated[end];
       if (!next_opt.has_value() || !IsFileWriteOrEditCall(*next_opt)) break;
-      auto canon = CanonicalizeWriteEditTarget(*next_opt, workspace_root);
-      if (!canon.has_value()) break;
+      auto key = ResolveWaveTargetKey(*next_opt, workspace_root);
+      if (!key.has_value()) break;
       const bool conflict = std::any_of(
-          wave_paths.begin(), wave_paths.end(), [&](const std::string& p) {
-            return CanonicalPathsConflict(p, *canon);
+          wave_keys.begin(), wave_keys.end(), [&](const WaveTargetKey& prev) {
+            return WaveTargetsConflict(prev, *key);
           });
       if (conflict) break;
-      wave_paths.push_back(std::move(*canon));
+      wave_keys.push_back(std::move(*key));
       ++end;
     }
     return BatchStep{
@@ -1246,7 +1352,10 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
   const detail::ReadExecutionOptions read_options{
       .supports_image_input = context.supports_image_input,
       .auto_resize_images =
-          context.auto_resize_images.value_or(impl->config.auto_resize_images)};
+          context.auto_resize_images.value_or(impl->config.auto_resize_images),
+      .max_image_dimension = context.max_image_dimension,
+      .max_image_base64_bytes = context.max_image_base64_bytes,
+  };
   std::map<std::string, std::string> codemode_store =
       std::move(context.codemode_store);
   auto batch_gate = std::make_shared<BatchGateState>();
@@ -1375,6 +1484,11 @@ void ToolPipeline::SetProgressObserver(ProgressObserver observer) {
 }
 void ToolPipeline::SetApprovalHandler(ToolApprovalHandler handler) {
   impl_->approval_handler = std::move(handler);
+}
+void ToolPipeline::SetPendingNamespaceHooks(
+    PendingNamespacesProvider list_pending, NamespaceReadyWaiter wait_ready) {
+  impl_->pending_namespaces_provider = std::move(list_pending);
+  impl_->namespace_ready_waiter = std::move(wait_ready);
 }
 void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
   impl_->execution_policy = std::move(policy);

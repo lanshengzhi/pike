@@ -334,10 +334,12 @@ void AppendLine(std::string& out, std::string_view line) {
 ExecutionStop MapProcOutcomeToExecutionStop(
     const pike::ProcDriver::Outcome& outcome,
     std::optional<std::uint64_t> timeout_ms = std::nullopt,
-    bool force_timed_out = false, bool force_aborted = false) {
+    bool force_timed_out = false, bool force_aborted = false,
+    std::string wait_channel = {}) {
   if (force_timed_out ||
       outcome.reason == pike::ProcDriver::ExitReason::kTimeout) {
-    return TimedOut{.timeout_ms = timeout_ms.value_or(0U)};
+    return TimedOut{.timeout_ms = timeout_ms.value_or(0U),
+                    .wait_channel = std::move(wait_channel)};
   }
   if (force_aborted ||
       outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
@@ -438,9 +440,17 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
           const std::uint64_t timeout_ms =
               s.timeout_ms > 0U ? s.timeout_ms
                                 : outcome.timeout_ms.value_or(0U);
-          fail_body(
-              pike::ErrorCode::kTimeout,
-              "Command timed out after " + FormatDurationSeconds(timeout_ms));
+          std::string msg =
+              "Command timed out after " + FormatDurationSeconds(timeout_ms);
+          if (!s.wait_channel.empty()) {
+            msg +=
+                " (process appeared to be waiting for interactive/pipe "
+                "input [wchan=" +
+                s.wait_channel +
+                "]; pass non-interactive flags or redirect stdin from "
+                "/dev/null)";
+          }
+          fail_body(pike::ErrorCode::kTimeout, msg);
         } else if constexpr (std::same_as<T, OrphanedPipe>) {
           details.execution_stop = "orphaned_pipe";
           details.exit_code = s.shell_exit_code;
@@ -584,6 +594,7 @@ struct BashExecutor::Execution {
   bool finished{false};
   bool interrupt_requested{false};
   bool hard_timed_out{false};
+  std::string timeout_wchan{};
 };
 
 BashExecutor::BashExecutor(pike::EventLoop& loop_ref, BashConfig cfg,
@@ -645,6 +656,11 @@ void BashExecutor::ScheduleHardTimeout(const std::shared_ptr<Execution>& exec,
         }
         if (BashExecutor* cur = weak.Get()) {
           exec->hard_timed_out = true;
+          if (auto wchan =
+                  cur->procs_.InspectBlockingWaitChannel(exec->proc_op);
+              wchan.has_value()) {
+            exec->timeout_wchan = std::move(*wchan);
+          }
           (void)cur->procs_.Cancel(exec->proc_op);
         }
       });
@@ -676,7 +692,7 @@ void BashExecutor::HandleExit(const pike::WeakHandle<BashExecutor>& owner,
   Complete(cur, exec,
            bash_kernel::MapProcOutcomeToExecutionStop(
                outcome, exec->timeout_ms, exec->hard_timed_out,
-               exec->interrupt_requested));
+               exec->interrupt_requested, exec->timeout_wchan));
 }
 
 void BashExecutor::RequestInterrupt(const pike::WeakHandle<BashExecutor>& owner,
@@ -769,6 +785,26 @@ pike::AsyncOp BashExecutor::StartBashInternal(const ToolCallRequest& request,
       .env_set = prepared->env_set,
       .env_unset = prepared->env_unset,
   };
+  if (config_.sandbox.enabled) {
+    spawn_cfg.sandbox.enabled = true;
+    spawn_cfg.sandbox.max_memory_bytes = config_.sandbox.max_memory_bytes;
+    spawn_cfg.sandbox.max_processes = config_.sandbox.max_processes;
+    auto add_writable = [&](const std::string& p) {
+      if (!p.empty() && std::find(spawn_cfg.sandbox.writable_paths.begin(),
+                                  spawn_cfg.sandbox.writable_paths.end(), p) ==
+                            spawn_cfg.sandbox.writable_paths.end()) {
+        spawn_cfg.sandbox.writable_paths.push_back(p);
+      }
+    };
+    add_writable(prepared->workspace_root);
+    if (config_.sandbox.allow_tmp) {
+      add_writable("/tmp");
+    }
+    add_writable("/dev/null");
+    for (const std::string& extra : config_.sandbox.writable_paths) {
+      add_writable(extra);
+    }
+  }
   const bash_kernel::RollingSpillConfig spill_cfg{
       .spill_dir = bash_kernel::ResolveSessionSpillDir(
           artifacts_dir_, workspace_root_, bash_env.session_id,

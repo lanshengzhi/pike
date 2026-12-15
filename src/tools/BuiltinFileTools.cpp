@@ -320,6 +320,8 @@ struct EditPlan {
   std::string old_text{};
   std::string new_text{};
   std::size_t edit_count{0};
+  bool used_fuzzy{false};
+  bool used_indent_shift{false};
 };
 
 struct TextReplacement {
@@ -1029,6 +1031,7 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
 
   std::vector<TextReplacement> replacements;
   replacements.reserve(total);
+  bool any_indent_shift = false;
   for (std::size_t i = 0; i < total; ++i) {
     std::optional<std::pair<std::size_t, std::size_t>> match;
     std::string effective_new = new_texts[i];
@@ -1050,6 +1053,7 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
         match = {ind.index, ind.length};
         effective_new = std::move(ind.shifted_new_text);
         matched_via_indent = true;
+        any_indent_shift = true;
       }
     }
     if (!match.has_value()) {
@@ -1131,7 +1135,12 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
     updated = std::move(*spliced);
   }
   if (has_bom) updated.insert(0, kUtf8Bom);
-  return EditPlan{std::move(updated), content, std::move(new_text), edit_count};
+  return EditPlan{.updated = std::move(updated),
+                  .old_text = content,
+                  .new_text = std::move(new_text),
+                  .edit_count = edit_count,
+                  .used_fuzzy = used_fuzzy,
+                  .used_indent_shift = any_indent_shift};
 }
 
 // ---- Unified Diff (Myers divide-and-conquer + run sliding) -----------------
@@ -1600,8 +1609,12 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   auto projected = read_kernel::ReadFromPath(
       resolved, kernel_req,
       read_kernel::ReadCapabilities{
-          .image_input = options.supports_image_input,
-          .auto_resize_images = options.auto_resize_images},
+          .auto_resize_images = options.auto_resize_images,
+          .max_image_dimension = options.max_image_dimension.value_or(
+              read_kernel::kAutoResizeMaxDimension),
+          .max_image_base64_bytes = options.max_image_base64_bytes.value_or(
+              read_kernel::kAutoResizeMaxBase64Bytes),
+      },
       stop);
   if (!projected.has_value()) {
     return FailOutcome(
@@ -1630,6 +1643,21 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
             reinterpret_cast<const std::uint8_t*>(image->bytes.data()),
             image->bytes.size()}),
         .mime_type = std::string{read_kernel::ImageMimeName(image->mime)},
+    });
+  } else if (const auto* pdf =
+                 std::get_if<read_kernel::PdfProjection>(&projected->content)) {
+    std::string filename =
+        std::filesystem::path{args.path}.filename().generic_string();
+    if (filename.empty()) filename = args.path;
+    outcome.content_blocks.push_back(
+        pike::ai::TextBlock{.text = std::move(*model_view)});
+    outcome.content_blocks.push_back(pike::ai::DocumentBlock{
+        .media_type = "application/pdf",
+        .data_base64 = pike::Base64Encode(std::span<const std::uint8_t>{
+            reinterpret_cast<const std::uint8_t*>(pdf->bytes.data()),
+            pdf->bytes.size()}),
+        .filename = std::move(filename),
+        .page_count = pdf->page_count,
     });
   }
   outcome.structured_json = std::move(*structured_json);
@@ -1679,15 +1707,33 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
     return FailOutcome(request, st.error());
   }
 
-  std::string summary = planned->edit_count == 1
-                            ? ("edited " + args.path)
-                            : ("edited " + args.path + " (" +
-                               std::to_string(planned->edit_count) + " edits)");
+  UnifiedDiffResult diff_res = MakeUnifiedDiff(
+      planned->old_text, planned->new_text, "a/" + args.path, "b/" + args.path);
+
+  std::string summary = "edited " + args.path;
+  std::vector<std::string> notes;
+  if (planned->edit_count > 1U) {
+    notes.push_back(std::to_string(planned->edit_count) + " edits");
+  }
+  if (planned->used_indent_shift || planned->used_fuzzy) {
+    if (diff_res.first_changed_line.has_value()) {
+      notes.push_back("at line " +
+                      std::to_string(*diff_res.first_changed_line));
+    }
+    notes.push_back(planned->used_indent_shift
+                        ? "matched with normalized indentation"
+                        : "matched with fuzzy whitespace/punctuation");
+  }
+  if (!notes.empty()) {
+    summary += " (";
+    for (std::size_t i = 0U; i < notes.size(); ++i) {
+      if (i > 0U) summary += ", ";
+      summary += notes[i];
+    }
+    summary += ")";
+  }
   ToolOutcome outcome = OkOutcome(request, std::move(summary));
-  if (UnifiedDiffResult diff_res =
-          MakeUnifiedDiff(planned->old_text, planned->new_text,
-                          "a/" + args.path, "b/" + args.path);
-      !diff_res.diff.empty()) {
+  if (!diff_res.diff.empty()) {
     pike::json::Writer w;
     w.BeginObject();
     w.Field("diff", diff_res.diff);
@@ -1726,7 +1772,7 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
       return FailOutcome(request, pike::MakeError(pike::ErrorCode::kCancelled,
                                                   "Operation aborted"));
     }
-    const auto resolved = pike::ResolvePathToCwd(raw_path, workspace_root);
+    const auto resolved = pike::ResolveBestPathToCwd(raw_path, workspace_root);
     if (!resolved.has_value()) {
       ++error_count;
       w.BeginObject();
@@ -1742,8 +1788,7 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
         .limit = line_limit,
     };
     auto projected = read_kernel::ReadFromPath(
-        *resolved, kernel_req,
-        read_kernel::ReadCapabilities{.image_input = false}, stop);
+        *resolved, kernel_req, read_kernel::ReadCapabilities{}, stop);
     if (!projected.has_value()) {
       ++error_count;
       const pike::Error err =
@@ -1805,7 +1850,7 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
   std::vector<FailedFileEdit> failures;
 
   for (const EditManyFileEntry& entry : args.files) {
-    auto resolved = pike::ResolvePathToCwd(entry.path, workspace_root);
+    auto resolved = pike::ResolveBestPathToCwd(entry.path, workspace_root);
     if (!resolved.has_value()) {
       if (args.atomic) {
         return FailOutcome(request, std::move(resolved.error()));

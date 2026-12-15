@@ -33,6 +33,13 @@
 #include <emmintrin.h>
 #endif
 
+#if defined(PIKE_HAVE_PCRE2)
+#ifndef PCRE2_CODE_UNIT_WIDTH
+#define PCRE2_CODE_UNIT_WIDTH 8
+#endif
+#include <pcre2.h>
+#endif
+
 namespace pike::tools::detail {
 namespace {
 
@@ -176,7 +183,7 @@ bool IsPlainLiteralPattern(std::string_view pattern) noexcept {
   return pattern.find_first_of(kRegexMeta) == std::string_view::npos;
 }
 
-bool CanUseNativeGrep(const GrepParams& params) noexcept {
+bool IsLiteralFastPath(const GrepParams& params) noexcept {
   if (params.pattern.empty()) return false;
   if (params.pattern.find('\n') != std::string::npos ||
       params.pattern.find('\r') != std::string::npos) {
@@ -188,6 +195,142 @@ bool CanUseNativeGrep(const GrepParams& params) noexcept {
     }
   }
   return params.literal || IsPlainLiteralPattern(params.pattern);
+}
+
+bool CanUseNativeGrep(const GrepParams& params) noexcept {
+  if (params.pattern.empty()) return false;
+  if (params.pattern.find('\n') != std::string::npos ||
+      params.pattern.find('\r') != std::string::npos) {
+    return false;
+  }
+  if (IsLiteralFastPath(params)) return true;
+#if defined(PIKE_HAVE_PCRE2)
+  return true;
+#else
+  return false;
+#endif
+}
+
+#if defined(PIKE_HAVE_PCRE2)
+struct Pcre2MatchData {
+  pcre2_match_data* raw{nullptr};
+  Pcre2MatchData() = default;
+  explicit Pcre2MatchData(const pcre2_code* code) noexcept
+      : raw(code != nullptr
+                ? pcre2_match_data_create_from_pattern(code, nullptr)
+                : nullptr) {}
+  ~Pcre2MatchData() noexcept {
+    if (raw != nullptr) pcre2_match_data_free(raw);
+  }
+  Pcre2MatchData(const Pcre2MatchData&) = delete;
+  Pcre2MatchData& operator=(const Pcre2MatchData&) = delete;
+  Pcre2MatchData(Pcre2MatchData&& other) noexcept : raw(other.raw) {
+    other.raw = nullptr;
+  }
+  Pcre2MatchData& operator=(Pcre2MatchData&& other) noexcept {
+    if (this != &other) {
+      if (raw != nullptr) pcre2_match_data_free(raw);
+      raw = other.raw;
+      other.raw = nullptr;
+    }
+    return *this;
+  }
+};
+
+struct CompiledPcre2 {
+  pcre2_code* code{nullptr};
+  CompiledPcre2() = default;
+  explicit CompiledPcre2(pcre2_code* c) noexcept : code(c) {}
+  ~CompiledPcre2() noexcept {
+    if (code != nullptr) pcre2_code_free(code);
+  }
+  CompiledPcre2(const CompiledPcre2&) = delete;
+  CompiledPcre2& operator=(const CompiledPcre2&) = delete;
+  CompiledPcre2(CompiledPcre2&& other) noexcept : code(other.code) {
+    other.code = nullptr;
+  }
+  CompiledPcre2& operator=(CompiledPcre2&& other) noexcept {
+    if (this != &other) {
+      if (code != nullptr) pcre2_code_free(code);
+      code = other.code;
+      other.code = nullptr;
+    }
+    return *this;
+  }
+
+  static pike::Result<CompiledPcre2> Compile(std::string_view pattern,
+                                             bool literal, bool ignore_case) {
+    std::uint32_t opts = PCRE2_UTF | PCRE2_UCP | PCRE2_MULTILINE;
+#ifdef PCRE2_MATCH_INVALID_UTF
+    opts |= PCRE2_MATCH_INVALID_UTF;
+#endif
+    if (literal) opts |= PCRE2_LITERAL;
+    if (ignore_case) opts |= PCRE2_CASELESS;
+    int err_code = 0;
+    PCRE2_SIZE err_off = 0;
+    pcre2_code* compiled =
+        pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern.data()),
+                      pattern.size(), opts, &err_code, &err_off, nullptr);
+    if (compiled == nullptr) {
+      std::array<PCRE2_UCHAR, 256> msg_buf{};
+      const int n =
+          pcre2_get_error_message(err_code, msg_buf.data(), msg_buf.size());
+      const std::string detail =
+          n > 0 ? std::string{reinterpret_cast<const char*>(msg_buf.data()),
+                              static_cast<std::size_t>(n)}
+                : std::string{"regex syntax error"};
+      return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                        "invalid regex pattern at offset " +
+                            std::to_string(err_off) + ": " + detail);
+    }
+    (void)pcre2_jit_compile(compiled, PCRE2_JIT_COMPLETE);
+    return CompiledPcre2{compiled};
+  }
+
+  [[nodiscard]] std::size_t FindNext(const char* buf, std::size_t len,
+                                     std::size_t start,
+                                     Pcre2MatchData& md) const noexcept {
+    if (code == nullptr || md.raw == nullptr || start > len) {
+      return std::string_view::npos;
+    }
+    const int rc = pcre2_match(code, reinterpret_cast<PCRE2_SPTR>(buf), len,
+                               start, 0U, md.raw, nullptr);
+    if (rc < 0) return std::string_view::npos;
+    const PCRE2_SIZE* ovec = pcre2_get_ovector_pointer(md.raw);
+    return static_cast<std::size_t>(ovec[0]);
+  }
+};
+#else
+struct Pcre2MatchData {};
+struct CompiledPcre2 {
+  static pike::Result<CompiledPcre2> Compile(std::string_view, bool, bool) {
+    return CompiledPcre2{};
+  }
+  [[nodiscard]] std::size_t FindNext(const char*, std::size_t, std::size_t,
+                                     Pcre2MatchData&) const noexcept {
+    return std::string_view::npos;
+  }
+};
+#endif
+
+bool HasGitAncestor(const std::string& start_dir) {
+  std::string cur = start_dir;
+  for (;;) {
+    struct stat git_st{};
+    if (::stat((cur + "/.git").c_str(), &git_st) == 0) return true;
+    const std::string parent = pike::DirectoryOfPath(cur);
+    if (parent == cur || parent == ".") return false;
+    cur = parent;
+  }
+}
+
+bool IsPathWithinRoot(std::string_view path, std::string_view root) noexcept {
+  if (root.empty()) return false;
+  while (root.size() > 1U && root.back() == '/') root.remove_suffix(1U);
+  if (path == root) return true;
+  if (root == "/") return path.starts_with('/');
+  return path.size() > root.size() && path.starts_with(root) &&
+         path[root.size()] == '/';
 }
 
 // ---- Glob Matching (supports *, **, **/, ?, [...], and {a,b}) --------------
@@ -591,7 +734,8 @@ bool MatchIgnoreRule(const IgnoreRule& rule, std::string_view layer_rel_path,
 
 class IgnoreStack {
  public:
-  void LoadAncestors(const std::string& search_path) {
+  void LoadAncestors(const std::string& search_path,
+                     std::string_view workspace_root) {
     std::vector<std::string> parents;
     std::string cur = search_path;
     std::string git_root;
@@ -608,6 +752,12 @@ class IgnoreStack {
     }
     if (!git_root.empty() && git_root != search_path) {
       parents.push_back(git_root);
+    } else if (git_root.empty()) {
+      // Outside a git repo, never leak unrelated .gitignore files above
+      // workspace_root (or above search_path if outside workspace_root).
+      std::erase_if(parents, [&](const std::string& anc) {
+        return !IsPathWithinRoot(anc, workspace_root);
+      });
     }
     if (!parents.empty()) {
       std::reverse(parents.begin(), parents.end());
@@ -983,9 +1133,26 @@ struct GrepOutputBuffer {
   }
 };
 
+struct GrepMatcher {
+  std::string needle{};
+  bool ignore_case{false};
+  bool use_regex{false};
+  const CompiledPcre2* regex{nullptr};
+
+  [[nodiscard]] std::size_t FindNext(const char* buf, std::size_t len,
+                                     std::size_t start,
+                                     Pcre2MatchData& md) const noexcept {
+    if (use_regex) {
+      return regex != nullptr ? regex->FindNext(buf, len, start, md)
+                              : std::string_view::npos;
+    }
+    return FindLiteralSimd(buf, len, start, needle, ignore_case);
+  }
+};
+
 struct NativeGrepState {
   const GrepParams& params;
-  std::string needle{};
+  GrepMatcher matcher{};
   std::optional<CompiledGlob> glob{};
   std::uint64_t effective_limit{1};
   const pike::CancelToken& cancel_token;
@@ -994,6 +1161,7 @@ struct NativeGrepState {
   bool match_limit_reached{false};
   std::size_t files_visited{0};
   std::string scratch{};
+  Pcre2MatchData match_data{};
 };
 
 std::size_t FindLineStart(const char* buf, std::size_t pos) noexcept {
@@ -1009,11 +1177,10 @@ std::size_t FindLineEnd(const char* buf, std::size_t len,
              : static_cast<std::size_t>(static_cast<const char*>(nl) - buf);
 }
 
-void EmitContextLinesBefore(NativeGrepState& st, std::string_view display_path,
-                            const char* buf, std::size_t line_start,
-                            std::uint64_t line_number,
+void EmitContextLinesBefore(GrepOutputBuffer& output, std::uint64_t ctx,
+                            std::string_view display_path, const char* buf,
+                            std::size_t line_start, std::uint64_t line_number,
                             std::uint64_t last_emitted_line) {
-  const std::uint64_t ctx = st.params.context;
   if (ctx == 0U || line_number <= 1U) return;
   const std::uint64_t want_from = line_number > ctx ? (line_number - ctx) : 1U;
   const std::uint64_t emit_from = std::max(want_from, last_emitted_line + 1U);
@@ -1031,9 +1198,9 @@ void EmitContextLinesBefore(NativeGrepState& st, std::string_view display_path,
   }
   std::uint64_t ln = line_number - spans.size();
   for (auto it = spans.rbegin(); it != spans.rend(); ++it, ++ln) {
-    st.output.PushLine(
-        display_path, ln,
-        std::string_view{buf + it->first, it->second - it->first}, false);
+    output.PushLine(display_path, ln,
+                    std::string_view{buf + it->first, it->second - it->first},
+                    false);
   }
 }
 
@@ -1041,7 +1208,9 @@ pike::Status ScanBufferForGrep(NativeGrepState& st,
                                std::string_view display_path, const char* buf,
                                std::size_t len,
                                std::uint64_t base_line_number) {
-  if (len == 0U || st.needle.empty()) return pike::Ok();
+  if (len == 0U || (!st.matcher.use_regex && st.matcher.needle.empty())) {
+    return pike::Ok();
+  }
   std::size_t scan_pos = 0U;
   std::size_t counted_pos = 0U;
   std::uint64_t current_line = base_line_number;
@@ -1069,7 +1238,7 @@ pike::Status ScanBufferForGrep(NativeGrepState& st,
       return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
     }
     const std::size_t hit =
-        FindLiteralSimd(buf, len, scan_pos, st.needle, st.params.ignore_case);
+        st.matcher.FindNext(buf, len, scan_pos, st.match_data);
     if (hit == std::string_view::npos) break;
 
     const std::size_t line_start = FindLineStart(buf, hit);
@@ -1086,8 +1255,8 @@ pike::Status ScanBufferForGrep(NativeGrepState& st,
 
     if (st.params.context > 0U) {
       flush_trailing_up_to(current_line - 1U);
-      EmitContextLinesBefore(st, display_path, buf, line_start, current_line,
-                             last_emitted_line);
+      EmitContextLinesBefore(st.output, st.params.context, display_path, buf,
+                             line_start, current_line, last_emitted_line);
     }
 
     ++st.match_count;
@@ -1270,6 +1439,7 @@ pike::Status WalkDirectoryTree(int dir_fd, const std::string& rel_dir,
 
 template <typename Visitor>
 pike::Status WalkSearchRoot(const std::string& search_path,
+                            std::string_view workspace_root,
                             const char* extra_ignore_file,
                             const pike::CancelToken& cancel_token,
                             std::size_t& visited, const Visitor& on_entry) {
@@ -1282,9 +1452,147 @@ pike::Status WalkSearchRoot(const std::string& search_path,
   }
   pike::UniqueFd root{root_fd};
   IgnoreStack ignore;
-  ignore.LoadAncestors(search_path);
+  ignore.LoadAncestors(search_path, workspace_root);
   return WalkDirectoryTree(root.Get(), "", ignore, extra_ignore_file,
                            cancel_token, visited, on_entry);
+}
+
+struct PendingGrepFile {
+  std::string full_path{};
+  std::string display_path{};
+};
+
+struct ParallelFileOutcome {
+  GrepOutputBuffer output{};
+  std::uint64_t matches{0};
+  bool limit_reached{false};
+  bool cancelled{false};
+};
+
+void MergeFileOutcome(NativeGrepState& dst, ParallelFileOutcome& src) {
+  if (dst.match_limit_reached) return;
+  if (src.output.lines_truncated) dst.output.lines_truncated = true;
+  const std::uint64_t remaining = dst.effective_limit > dst.match_count
+                                      ? (dst.effective_limit - dst.match_count)
+                                      : 0U;
+  if (src.matches <= remaining) {
+    if (dst.output.structured) {
+      for (auto& m : src.output.structured_matches) {
+        dst.output.structured_matches.push_back(std::move(m));
+      }
+    } else {
+      for (auto& line : src.output.lines) {
+        const std::size_t add = line.size() + 1U;
+        if (dst.output.bytes == 0U ||
+            dst.output.bytes - 1U <= kDefaultMaxBytes) {
+          dst.output.lines.push_back(std::move(line));
+        }
+        dst.output.bytes += add;
+      }
+    }
+    dst.match_count += src.matches;
+    if (src.limit_reached) dst.match_limit_reached = true;
+    return;
+  }
+  // File produced more matches than remaining budget; re-scan cleanly or trim.
+  dst.match_limit_reached = true;
+  if (dst.output.structured) {
+    std::uint64_t kept = 0U;
+    std::uint64_t trailing_end = 0U;
+    bool hit_cap = false;
+    for (auto& m : src.output.structured_matches) {
+      if (!hit_cap) {
+        if (m.is_match && ++kept >= remaining) {
+          hit_cap = true;
+          trailing_end = m.line + dst.params.context;
+        }
+        dst.output.structured_matches.push_back(std::move(m));
+      } else if (!m.is_match && m.line <= trailing_end) {
+        dst.output.structured_matches.push_back(std::move(m));
+      } else {
+        break;
+      }
+    }
+    dst.match_count += kept;
+  } else {
+    std::uint64_t kept = 0U;
+    for (auto& line : src.output.lines) {
+      const bool is_match_line = line.find(": ") != std::string::npos;
+      if (is_match_line && kept >= remaining) break;
+      if (is_match_line) ++kept;
+      const std::size_t add = line.size() + 1U;
+      if (dst.output.bytes == 0U || dst.output.bytes - 1U <= kDefaultMaxBytes) {
+        dst.output.lines.push_back(std::move(line));
+      }
+      dst.output.bytes += add;
+    }
+    dst.match_count += kept;
+  }
+}
+
+pike::Status FlushParallelGrepBatch(NativeGrepState& st,
+                                    std::vector<PendingGrepFile>& batch) {
+  if (batch.empty()) return pike::Ok();
+  const std::size_t n = batch.size();
+  const std::uint64_t remaining = st.effective_limit > st.match_count
+                                      ? (st.effective_limit - st.match_count)
+                                      : 0U;
+  if (remaining == 0U) {
+    st.match_limit_reached = true;
+    batch.clear();
+    return pike::Ok();
+  }
+  std::vector<ParallelFileOutcome> results(n);
+  pike::OffloadPool::RunParallelSlices(
+      4U, n, [&](std::size_t tid, std::size_t workers) {
+        NativeGrepState local{
+            .params = st.params,
+            .matcher = st.matcher,
+            .glob = std::nullopt,
+            .effective_limit = remaining,
+            .cancel_token = st.cancel_token,
+        };
+        local.output.structured = st.params.structured;
+        local.scratch.reserve(65536U);
+#if defined(PIKE_HAVE_PCRE2)
+        if (st.matcher.use_regex && st.matcher.regex != nullptr) {
+          local.match_data = Pcre2MatchData{st.matcher.regex->code};
+        }
+#endif
+        for (std::size_t i = tid; i < n; i += workers) {
+          if (st.cancel_token.IsCancelled()) {
+            results[i].cancelled = true;
+            return;
+          }
+          const int fd = ::open(batch[i].full_path.c_str(),
+                                O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+          if (fd < 0) continue;
+          pike::UniqueFd f{fd};
+          local.output = GrepOutputBuffer{.structured = st.params.structured};
+          local.match_count = 0U;
+          local.match_limit_reached = false;
+          const pike::Status status =
+              ScanFdForGrep(local, f.Get(), batch[i].display_path);
+          if (!status.has_value()) {
+            results[i].cancelled = true;
+            return;
+          }
+          results[i].output = std::move(local.output);
+          results[i].matches = local.match_count;
+          results[i].limit_reached = local.match_limit_reached;
+        }
+      });
+
+  for (ParallelFileOutcome& res : results) {
+    if (res.cancelled) {
+      batch.clear();
+      return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
+    }
+    MergeFileOutcome(st, res);
+    if (st.match_limit_reached) break;
+  }
+  batch.clear();
+  return pike::Ok();
 }
 
 pike::Result<std::string> NativeGrep(const GrepParams& params,
@@ -1295,18 +1603,40 @@ pike::Result<std::string> NativeGrep(const GrepParams& params,
   if (cancel_token.IsCancelled()) {
     return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
   }
+  const bool literal_fast = IsLiteralFastPath(params);
+  std::optional<CompiledPcre2> compiled_regex;
+  if (!literal_fast) {
+    PIKE_ASSIGN_OR_RETURN(compiled_regex,
+                          CompiledPcre2::Compile(params.pattern, params.literal,
+                                                 params.ignore_case));
+  }
+
   const std::string ws_prefix =
       params.structured ? ComputeWorkspacePrefix(workspace_root, search_path)
                         : std::string{};
   NativeGrepState st{
       .params = params,
-      .needle = params.ignore_case ? pike::ToLowerAscii(params.pattern)
-                                   : params.pattern,
+      .matcher =
+          GrepMatcher{
+              .needle = literal_fast ? (params.ignore_case
+                                            ? pike::ToLowerAscii(params.pattern)
+                                            : params.pattern)
+                                     : std::string{},
+              .ignore_case = params.ignore_case,
+              .use_regex = !literal_fast,
+              .regex =
+                  compiled_regex.has_value() ? &(*compiled_regex) : nullptr,
+          },
       .glob = std::nullopt,
       .effective_limit = std::max<std::uint64_t>(1, params.limit),
       .cancel_token = cancel_token,
   };
   st.output.structured = params.structured;
+#if defined(PIKE_HAVE_PCRE2)
+  if (!literal_fast && compiled_regex.has_value()) {
+    st.match_data = Pcre2MatchData{compiled_regex->code};
+  }
+#endif
   if (params.glob.has_value() && !params.glob->empty()) {
     st.glob = CompiledGlob::Compile(*params.glob, /*allow_negation=*/true,
                                     /*ignore_case_flag=*/false);
@@ -1334,11 +1664,21 @@ pike::Result<std::string> NativeGrep(const GrepParams& params,
             : FormatGrepPath(search_path, search_path, false);
     PIKE_TRY(ScanFdForGrep(st, f.Get(), display));
   } else {
+    constexpr std::size_t kInlineFileWarmup = 8U;
+    constexpr std::size_t kParallelBatchSize = 32U;
+    std::size_t scanned_inline = 0U;
+    std::vector<PendingGrepFile> batch;
+    batch.reserve(kParallelBatchSize);
+    const std::string root_slash =
+        (!search_path.empty() && search_path.back() == '/')
+            ? search_path
+            : (search_path + "/");
     PIKE_TRY(WalkSearchRoot(
-        search_path, ".rgignore", st.cancel_token, st.files_visited,
-        [&st, &ws_prefix](int dir_fd, const DirEntry& ent,
-                          const std::string& rel,
-                          bool is_ignored) -> pike::Result<WalkAction> {
+        search_path, workspace_root, ".rgignore", st.cancel_token,
+        st.files_visited,
+        [&st, &ws_prefix, &scanned_inline, &batch, &root_slash](
+            int dir_fd, const DirEntry& ent, const std::string& rel,
+            bool is_ignored) -> pike::Result<WalkAction> {
           if (st.match_limit_reached) return WalkAction::kStop;
           if (ent.is_dir) {
             if (st.glob.has_value()) {
@@ -1353,24 +1693,34 @@ pike::Result<std::string> NativeGrep(const GrepParams& params,
           if (st.glob.has_value()) {
             const bool matched =
                 st.glob->Matches(rel, ent.name, /*is_dir=*/false);
-            // Positive --glob overrides .gitignore (matching ripgrep); negated
-            // --glob adds exclusions on top of .gitignore.
             if (st.glob->negated ? (is_ignored || matched) : !matched) {
               return WalkAction::kContinue;
             }
           } else if (is_ignored) {
             return WalkAction::kContinue;
           }
-          const int file_fd = ::openat(dir_fd, ent.name.c_str(),
-                                       O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-          if (file_fd < 0) return WalkAction::kContinue;
-          pike::UniqueFd f{file_fd};
           const std::string display =
               st.params.structured ? JoinWorkspacePath(ws_prefix, rel) : rel;
-          PIKE_TRY(ScanFdForGrep(st, f.Get(), display));
+          if (scanned_inline < kInlineFileWarmup) {
+            ++scanned_inline;
+            const int file_fd = ::openat(dir_fd, ent.name.c_str(),
+                                         O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (file_fd < 0) return WalkAction::kContinue;
+            pike::UniqueFd f{file_fd};
+            PIKE_TRY(ScanFdForGrep(st, f.Get(), display));
+          } else {
+            batch.push_back(PendingGrepFile{.full_path = root_slash + rel,
+                                            .display_path = display});
+            if (batch.size() >= kParallelBatchSize) {
+              PIKE_TRY(FlushParallelGrepBatch(st, batch));
+            }
+          }
           return st.match_limit_reached ? WalkAction::kStop
                                         : WalkAction::kContinue;
         }));
+    if (!st.match_limit_reached && !batch.empty()) {
+      PIKE_TRY(FlushParallelGrepBatch(st, batch));
+    }
   }
 
   if (params.structured) {
@@ -1415,7 +1765,8 @@ pike::Result<std::string> NativeFind(const FindParams& params,
   };
 
   PIKE_TRY(WalkSearchRoot(
-      search_path, ".fdignore", st.cancel_token, st.entries_visited,
+      search_path, workspace_root, ".fdignore", st.cancel_token,
+      st.entries_visited,
       [&st, structured = params.structured, &ws_prefix](
           int dir_fd, const DirEntry& ent, const std::string& rel,
           bool is_ignored) -> pike::Result<WalkAction> {
@@ -1471,91 +1822,125 @@ std::string DecodeRgTextField(pike::json::View obj) {
   return {};
 }
 
-pike::Result<std::string> ParseRgJsonOutput(const std::string& stdout_data,
-                                            const std::string& search_path,
-                                            bool is_directory,
-                                            std::uint64_t effective_limit,
-                                            std::uint64_t context_value,
-                                            bool structured,
-                                            std::string_view workspace_root) {
-  const std::string ws_prefix =
-      structured ? ComputeWorkspacePrefix(workspace_root, search_path)
-                 : std::string{};
-  GrepOutputBuffer output;
-  output.structured = structured;
-  std::string last_file;
-  auto push_line = [&](const std::string& file_path, std::uint64_t line_number,
-                       std::string_view line_text, bool is_match) {
-    last_file = file_path;
+class RgStreamParser {
+ public:
+  RgStreamParser(std::string search_path, bool is_directory,
+                 std::uint64_t effective_limit, std::uint64_t context_value,
+                 bool structured, std::string_view workspace_root)
+      : search_path_(std::move(search_path)),
+        ws_prefix_(structured
+                       ? ComputeWorkspacePrefix(workspace_root, search_path_)
+                       : std::string{}),
+        is_directory_(is_directory),
+        effective_limit_(effective_limit),
+        context_value_(context_value),
+        structured_(structured) {
+    output_.structured = structured;
+  }
+
+  bool FeedChunk(std::string_view chunk) {
+    if (done_) return true;
+    line_buf_.append(chunk);
+    std::size_t pos = 0U;
+    for (;;) {
+      const std::size_t nl = line_buf_.find('\n', pos);
+      if (nl == std::string::npos) break;
+      if (ProcessLine(std::string_view{line_buf_}.substr(pos, nl - pos))) {
+        done_ = true;
+        line_buf_.clear();
+        return true;
+      }
+      pos = nl + 1U;
+    }
+    if (pos > 0U) line_buf_.erase(0U, pos);
+    return done_;
+  }
+
+  void Flush() {
+    if (!done_ && !line_buf_.empty()) {
+      (void)ProcessLine(line_buf_);
+    }
+    line_buf_.clear();
+  }
+
+  [[nodiscard]] pike::Result<std::string> Finalize() const {
+    if (structured_) {
+      return FormatStructuredGrepJson(output_.structured_matches, match_count_,
+                                      match_limit_reached_);
+    }
+    if (match_count_ == 0U) return std::string{"No matches found"};
+    return FinalizeBoundedLines(output_.lines, "matches", effective_limit_,
+                                match_limit_reached_, true,
+                                output_.lines_truncated);
+  }
+
+ private:
+  void PushLine(const std::string& file_path, std::uint64_t line_number,
+                std::string_view line_text, bool is_match) {
+    last_file_ = file_path;
     const std::string rel =
-        FormatGrepPath(file_path, search_path, is_directory);
+        FormatGrepPath(file_path, search_path_, is_directory_);
     const std::string display =
-        structured ? (is_directory ? JoinWorkspacePath(ws_prefix, rel)
-                                   : (ws_prefix.empty() ? rel : ws_prefix))
-                   : rel;
-    output.PushLine(display, line_number, line_text, is_match);
-  };
+        structured_ ? (is_directory_ ? JoinWorkspacePath(ws_prefix_, rel)
+                                     : (ws_prefix_.empty() ? rel : ws_prefix_))
+                    : rel;
+    output_.PushLine(display, line_number, line_text, is_match);
+  }
 
-  std::uint64_t match_count = 0, trailing_context_end = 0;
-  bool match_limit_reached = false, limit_hit = false;
-
-  for (std::size_t pos = 0; pos < stdout_data.size();) {
-    const std::size_t nl = stdout_data.find('\n', pos);
-    const std::string_view line =
-        nl == std::string::npos
-            ? std::string_view{stdout_data}.substr(pos)
-            : std::string_view{stdout_data}.substr(pos, nl - pos);
-    pos = nl == std::string::npos ? stdout_data.size() : nl + 1;
-    if (line.empty()) continue;
-
+  bool ProcessLine(std::string_view line) {
+    if (line.empty()) return false;
     auto doc = pike::json::ParseDoc(line);
-    if (!doc.has_value() || !doc->Root().IsObject()) continue;
+    if (!doc.has_value() || !doc->Root().IsObject()) return false;
     const pike::json::View root = doc->Root();
     const auto ev_type = root.GetString("type");
     if (!ev_type.has_value() ||
         (*ev_type != "match" && *ev_type != "context")) {
-      continue;
+      return false;
     }
     const bool is_match = (*ev_type == "match");
     const pike::json::View data = root.Find("data");
-    if (!data.IsObject()) continue;
+    if (!data.IsObject()) return false;
     const pike::json::View ln = data.Find("line_number");
-    if (!data.Find("path") || !ln.IsNumber() || !data.Find("lines")) continue;
-    std::string file_path = DecodeRgTextField(data.Find("path"));
-    if (file_path.empty()) continue;
+    if (!data.Find("path") || !ln.IsNumber() || !data.Find("lines")) {
+      return false;
+    }
+    const std::string file_path = DecodeRgTextField(data.Find("path"));
+    if (file_path.empty()) return false;
     const std::uint64_t line_number = ln.AsUint64().value_or(
         static_cast<std::uint64_t>(ln.AsDouble().value_or(0.0)));
     const std::string line_text = DecodeRgTextField(data.Find("lines"));
 
-    if (!limit_hit) {
-      push_line(file_path, line_number, line_text, is_match);
-      if (is_match && ++match_count >= effective_limit) {
-        limit_hit = true;
-        trailing_context_end = line_number + context_value;
+    if (!limit_hit_) {
+      PushLine(file_path, line_number, line_text, is_match);
+      if (is_match && ++match_count_ >= effective_limit_) {
+        limit_hit_ = true;
+        trailing_context_end_ = line_number + context_value_;
       }
-      continue;
+      return false;
     }
     const bool in_window =
-        (file_path == last_file && line_number <= trailing_context_end);
-    if (in_window) {
-      push_line(file_path, line_number, line_text, false);
-    }
-    if (is_match) match_limit_reached = true;
-    if (match_limit_reached &&
-        !(in_window && line_number < trailing_context_end)) {
-      break;
-    }
+        (file_path == last_file_ && line_number <= trailing_context_end_);
+    if (in_window) PushLine(file_path, line_number, line_text, false);
+    if (is_match) match_limit_reached_ = true;
+    return match_limit_reached_ &&
+           !(in_window && line_number < trailing_context_end_);
   }
 
-  if (structured) {
-    return FormatStructuredGrepJson(output.structured_matches, match_count,
-                                    match_limit_reached);
-  }
-  if (match_count == 0) return std::string{"No matches found"};
-  return FinalizeBoundedLines(output.lines, "matches", effective_limit,
-                              match_limit_reached, true,
-                              output.lines_truncated);
-}
+  std::string search_path_{};
+  std::string ws_prefix_{};
+  bool is_directory_{false};
+  std::uint64_t effective_limit_{1};
+  std::uint64_t context_value_{0};
+  bool structured_{false};
+  GrepOutputBuffer output_{};
+  std::string last_file_{};
+  std::string line_buf_{};
+  std::uint64_t match_count_{0};
+  std::uint64_t trailing_context_end_{0};
+  bool match_limit_reached_{false};
+  bool limit_hit_{false};
+  bool done_{false};
+};
 
 // ---- Offload & Subprocess Plumbings ----------------------------------------
 
@@ -1643,27 +2028,6 @@ std::string FormatProcStderrFallback(const pike::ProcDriver::Outcome& outcome,
   return msg.empty() ? (std::string{exe_label} + " exited with code " +
                         std::to_string(outcome.exit_code))
                      : std::string{msg};
-}
-
-template <typename Handler>
-pike::AsyncOp SpawnSearchProc(pike::ProcDriver& procs,
-                              std::vector<std::string> argv,
-                              pike::ProcDriver::SpawnConfig spawn_cfg,
-                              SearchCallback on_complete, Handler on_outcome) {
-  auto cb_ptr = std::make_shared<SearchCallback>(std::move(on_complete));
-  auto spawned = procs.Spawn(
-      std::move(argv), std::move(spawn_cfg), {},
-      [cb_ptr, on_outcome = std::move(on_outcome)](
-          pike::OpId, const pike::ProcDriver::Outcome& outcome) mutable {
-        if (auto cb = std::move(*cb_ptr)) cb(on_outcome(outcome));
-      });
-  if (!spawned.has_value()) {
-    if (*cb_ptr) (*cb_ptr)(std::unexpected(spawned.error()));
-    return {};
-  }
-  const pike::OpId op = *spawned;
-  return pike::AsyncOp{.op = op,
-                       .cancel = [&procs, op]() { (void)procs.Cancel(op); }};
 }
 
 }  // namespace
@@ -1755,9 +2119,13 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
         });
   }
 
-  std::vector<std::string> argv{*rg_path,          "--no-config",   "--json",
-                                "--line-number",   "--color=never", "--hidden",
-                                "--no-require-git"};
+  std::vector<std::string> argv{*rg_path,        "--no-config",   "--json",
+                                "--line-number", "--color=never", "--hidden"};
+  const std::string git_probe =
+      is_directory ? search_path : pike::DirectoryOfPath(search_path);
+  if (!HasGitAncestor(git_probe)) {
+    argv.push_back("--no-require-git");
+  }
   if (params.ignore_case) argv.push_back("--ignore-case");
   if (params.literal) argv.push_back("--fixed-strings");
   if (params.glob.has_value() && !params.glob->empty()) {
@@ -1772,29 +2140,78 @@ pike::AsyncOp StartGrep(pike::EventLoop& loop, pike::ProcDriver& procs,
   argv.push_back(params.pattern);
   argv.push_back(is_directory ? "." : search_path);
 
-  pike::ProcDriver::SpawnConfig spawn_cfg{.max_output_bytes = std::size_t{4}
-                                                              << 20};
+  pike::ProcDriver::SpawnConfig spawn_cfg{.retain_output = false};
   if (is_directory) spawn_cfg.working_directory = search_path;
 
-  return SpawnSearchProc(
-      procs, std::move(argv), std::move(spawn_cfg), std::move(on_complete),
-      [search_path, is_directory, effective_limit,
-       context_value = params.context, structured = params.structured,
-       workspace_root =
-           std::move(workspace_root)](const pike::ProcDriver::Outcome& outcome)
-          -> pike::Result<std::string> {
+  struct StreamingRgState {
+    RgStreamParser parser;
+    std::string stderr_buf{};
+    pike::OpId op{0};
+    bool early_stopped{false};
+    SearchCallback on_complete{};
+  };
+  auto state = std::make_shared<StreamingRgState>(StreamingRgState{
+      .parser =
+          RgStreamParser{search_path, is_directory, effective_limit,
+                         params.context, params.structured, workspace_root},
+      .on_complete = std::move(on_complete),
+  });
+  auto spawned = procs.Spawn(
+      std::move(argv), std::move(spawn_cfg),
+      [state, &procs](pike::ProcDriver::Stream stream, std::string_view data) {
+        if (stream == pike::ProcDriver::Stream::kStderr) {
+          constexpr std::size_t kMaxStderr = 65536U;
+          if (state->stderr_buf.size() < kMaxStderr) {
+            state->stderr_buf.append(
+                data.substr(0U, kMaxStderr - state->stderr_buf.size()));
+          }
+          return;
+        }
+        if (state->parser.FeedChunk(data) && !state->early_stopped &&
+            state->op != 0) {
+          state->early_stopped = true;
+          (void)procs.Cancel(state->op);
+        }
+      },
+      [state](pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+        auto cb = std::move(state->on_complete);
+        if (!cb) return;
+        if (state->early_stopped) {
+          cb(state->parser.Finalize());
+          return;
+        }
         if (auto err = CheckCommonProcError(outcome, "grep", "rg")) {
-          return std::unexpected(std::move(*err));
+          cb(std::unexpected(std::move(*err)));
+          return;
         }
         if (outcome.reason != pike::ProcDriver::ExitReason::kExited ||
             (outcome.exit_code != 0 && outcome.exit_code != 1)) {
-          return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
-                            FormatProcStderrFallback(outcome, "ripgrep"));
+          pike::ProcDriver::Outcome with_err = outcome;
+          if (with_err.stderr_data.empty()) {
+            with_err.stderr_data = std::move(state->stderr_buf);
+          }
+          cb(pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                        FormatProcStderrFallback(with_err, "ripgrep")));
+          return;
         }
-        return ParseRgJsonOutput(outcome.stdout_data, search_path, is_directory,
-                                 effective_limit, context_value, structured,
-                                 workspace_root);
+        state->parser.Flush();
+        cb(state->parser.Finalize());
       });
+  if (!spawned.has_value()) {
+    if (auto cb = std::move(state->on_complete)) {
+      cb(std::unexpected(spawned.error()));
+    }
+    return {};
+  }
+  state->op = *spawned;
+  return pike::AsyncOp{
+      .op = state->op,
+      .cancel =
+          [&procs, op = state->op, state]() {
+            state->early_stopped = false;
+            (void)procs.Cancel(op);
+          },
+  };
 }
 
 pike::AsyncOp StartFind(pike::EventLoop& loop, const FindParams& params,

@@ -29,8 +29,8 @@ constexpr std::array<std::string_view, 3> kEncodingNames = {"utf-8", "utf-16le",
                                                             "utf-16be"};
 constexpr std::array<std::string_view, 5> kLineEndingNames = {
     "none", "lf", "crlf", "cr", "mixed"};
-constexpr std::array<std::string_view, 4> kImageMimeNames = {
-    "image/png", "image/jpeg", "image/gif", "image/webp"};
+constexpr std::array<std::string_view, 5> kImageMimeNames = {
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"};
 constexpr std::array<std::string_view, 3> kPastEofNames = {"none", "at_eof",
                                                            "tail_fallback"};
 constexpr std::array<std::string_view, 5> kStopNames = {
@@ -264,6 +264,17 @@ pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
             }
             return out;
           },
+          [&](const PdfProjection& pdf) -> pike::Result<std::string> {
+            if (pdf.page_count.has_value()) {
+              return pike::StrCat({"File: ", path, " (application/pdf, ",
+                                   std::to_string(*pdf.page_count), " ",
+                                   Plural(*pdf.page_count, "page", "pages"),
+                                   ", ", std::to_string(pdf.bytes.size()),
+                                   " bytes)"});
+            }
+            return pike::StrCat({"File: ", path, " (application/pdf, ",
+                                 std::to_string(pdf.bytes.size()), " bytes)"});
+          },
           [&](const DirectoryProjection& dir) -> pike::Result<std::string> {
             if (std::holds_alternative<EmptyFile>(dir.stop)) {
               return dir.past_end
@@ -419,6 +430,16 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
             }
             w.EndObject();
           },
+          [&](const PdfProjection& pdf) {
+            WriteCommonHeader(w, canon, outcome.file_kind, outcome.identity,
+                              pdf.page_hash);
+            w.Field("mutated_during_read", outcome.mutated_during_read);
+            w.BeginObject("pdf_meta");
+            w.Field("mime_type", "application/pdf");
+            w.Field("byte_size", pdf.bytes.size());
+            w.OptField("page_count", pdf.page_count);
+            w.EndObject();
+          },
       },
       outcome.content);
   w.EndObject();
@@ -483,9 +504,39 @@ pike::Result<std::string> RenderScriptReadJson(const ReadOutcome& outcome,
             w.EndObject();
             return w.Finish();
           },
-          [](const ImageProjection&) -> pike::Result<std::string> {
-            return pike::Fail(pike::ErrorCode::kInternal,
-                              "structured image read is unavailable");
+          [&](const ImageProjection& img) -> pike::Result<std::string> {
+            pike::json::Writer w;
+            w.BeginObject();
+            w.Field("type", "image");
+            w.Field("path", path);
+            w.Field("mimeType", ImageMimeName(img.mime));
+            w.Field("data",
+                    pike::Base64Encode(std::span<const std::uint8_t>{
+                        reinterpret_cast<const std::uint8_t*>(img.bytes.data()),
+                        img.bytes.size()}));
+            w.Field("width", img.width);
+            w.Field("height", img.height);
+            if (img.was_resized) {
+              const std::string note = pike::FormatResizedImageDimensionNote(
+                  img.original_width, img.original_height, img.width,
+                  img.height);
+              if (!note.empty()) {
+                w.Field("note", note);
+              }
+            }
+            w.EndObject();
+            return w.Finish();
+          },
+          [&](const PdfProjection& pdf) -> pike::Result<std::string> {
+            pike::json::Writer w;
+            w.BeginObject();
+            w.Field("type", "document");
+            w.Field("path", path);
+            w.Field("mimeType", "application/pdf");
+            w.Field("byte_size", pdf.bytes.size());
+            w.OptField("page_count", pdf.page_count);
+            w.EndObject();
+            return w.Finish();
           },
       },
       outcome.content);
@@ -531,11 +582,11 @@ pike::Error RenderReadError(const ReadError& error,
                               e.detected_kind, ", ",
                               std::to_string(e.size_bytes), " bytes)"}));
           },
-          [&](const CapabilityUnsupported& e) {
-            return pike::MakeError(
-                pike::ErrorCode::kToolExecutionFailed,
-                img_prefix(e.mime, e.width, e.height, e.size_bytes) +
-                    "active model does not support image input");
+          [&](const PdfTooLarge& e) {
+            return pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                   pike::StrCat({"cannot read PDF '", p, "' (",
+                                                 std::to_string(e.size_bytes),
+                                                 " bytes): ", e.reason}));
           },
           [&](const ImageTooLarge& e) {
             return pike::MakeError(

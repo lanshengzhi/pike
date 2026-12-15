@@ -244,6 +244,37 @@ std::size_t OffloadPool::ThreadCount() const noexcept {
   return impl_->workers.size();
 }
 
+void OffloadPool::RunParallelSlices(
+    std::size_t max_workers, std::size_t item_count,
+    const std::function<void(std::size_t worker_id, std::size_t worker_count)>&
+        fn) {
+  if (item_count == 0U || !fn) return;
+  const std::size_t hw =
+      std::max<std::size_t>(1U, std::thread::hardware_concurrency());
+  const std::size_t workers =
+      std::min<std::size_t>({max_workers, hw, item_count});
+  if (workers <= 1U) {
+    fn(0U, 1U);
+    return;
+  }
+  const sigset_t worker_mask = BuildWorkerSignalMask();
+  sigset_t prev_mask{};
+  const bool mask_swapped =
+      (::pthread_sigmask(SIG_SETMASK, &worker_mask, &prev_mask) == 0);
+  std::vector<std::thread> threads;
+  threads.reserve(workers - 1U);
+  for (std::size_t t = 1U; t < workers; ++t) {
+    threads.emplace_back([&fn, t, workers]() { fn(t, workers); });
+  }
+  if (mask_swapped) {
+    (void)::pthread_sigmask(SIG_SETMASK, &prev_mask, nullptr);
+  }
+  fn(0U, workers);
+  for (std::thread& th : threads) {
+    if (th.joinable()) th.join();
+  }
+}
+
 EventLoop& OffloadPool::Loop() const noexcept { return impl_->loop; }
 
 void OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,

@@ -3,9 +3,16 @@
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/UniqueFd.hpp"
 
+#include <dirent.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#if __has_include(<linux/landlock.h>)
+#include <linux/landlock.h>
+#define PIKE_HAVE_LANDLOCK 1
+#endif
 #endif
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -16,11 +23,15 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace pike {
@@ -504,11 +515,101 @@ ProcDriver::~ProcDriver() {
 
 namespace {
 
+struct PreparedSandbox {
+  bool enabled{false};
+  const char* const* writable_paths{nullptr};
+  std::size_t writable_count{0};
+  std::uint64_t max_memory_bytes{0};
+  std::uint64_t max_processes{0};
+};
+
+void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
+  if (!sb.enabled) return;
+  if (sb.max_memory_bytes > 0U) {
+    struct rlimit rl{};
+    rl.rlim_cur = static_cast<rlim_t>(sb.max_memory_bytes);
+    rl.rlim_max = static_cast<rlim_t>(sb.max_memory_bytes);
+    (void)::setrlimit(RLIMIT_AS, &rl);
+  }
+  if (sb.max_processes > 0U) {
+    struct rlimit rl{};
+    rl.rlim_cur = static_cast<rlim_t>(sb.max_processes);
+    rl.rlim_max = static_cast<rlim_t>(sb.max_processes);
+    (void)::setrlimit(RLIMIT_NPROC, &rl);
+  }
+#if defined(__linux__) && defined(PIKE_HAVE_LANDLOCK) &&                      \
+    defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_add_rule) && \
+    defined(SYS_landlock_restrict_self)
+  const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr,
+                             std::size_t{0}, LANDLOCK_CREATE_RULESET_VERSION);
+  if (abi < 1) {
+    return;
+  }
+  if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+    return;
+  }
+  constexpr std::uint64_t kReadAccess = LANDLOCK_ACCESS_FS_EXECUTE |
+                                        LANDLOCK_ACCESS_FS_READ_FILE |
+                                        LANDLOCK_ACCESS_FS_READ_DIR;
+  std::uint64_t write_dir_access =
+      LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_REMOVE_DIR |
+      LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_CHAR |
+      LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
+      LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO |
+      LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SYM;
+  std::uint64_t write_file_access = LANDLOCK_ACCESS_FS_WRITE_FILE;
+#ifdef LANDLOCK_ACCESS_FS_REFER
+  if (abi >= 2) {
+    write_dir_access |= LANDLOCK_ACCESS_FS_REFER;
+  }
+#endif
+#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
+  if (abi >= 3) {
+    write_dir_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    write_file_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
+  }
+#endif
+  struct landlock_ruleset_attr attr{};
+  attr.handled_access_fs = kReadAccess | write_dir_access;
+  const int ruleset_fd = static_cast<int>(
+      ::syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0U));
+  if (ruleset_fd < 0) {
+    return;
+  }
+  auto add_path_rule = [ruleset_fd](const char* path,
+                                    std::uint64_t allowed) noexcept {
+    if (path == nullptr || path[0] == '\0') return;
+    const int pfd = ::open(path, O_PATH | O_CLOEXEC);
+    if (pfd < 0) return;
+    struct landlock_path_beneath_attr rule{};
+    rule.allowed_access = allowed;
+    rule.parent_fd = pfd;
+    (void)::syscall(SYS_landlock_add_rule, ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH, &rule, 0U);
+    ::close(pfd);
+  };
+  add_path_rule("/", kReadAccess);
+  for (std::size_t i = 0; i < sb.writable_count; ++i) {
+    const char* p = sb.writable_paths[i];
+    if (p == nullptr || p[0] == '\0') continue;
+    struct stat st{};
+    if (::stat(p, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      add_path_rule(p, kReadAccess | write_dir_access);
+    } else {
+      add_path_rule(p, LANDLOCK_ACCESS_FS_READ_FILE | write_file_access);
+    }
+  }
+  (void)::syscall(SYS_landlock_restrict_self, ruleset_fd, 0U);
+  ::close(ruleset_fd);
+#endif
+}
+
 [[noreturn]] void ExecInChild(
     int in_read_fd, int out_write_fd, int err_write_fd, int exec_write_fd,
     pid_t parent_pid, const CaughtSignals& caught_signals,
-    const std::optional<std::string>& working_directory, char* const* argv_ptrs,
-    char** envp_ptrs) {
+    const std::optional<std::string>& working_directory,
+    const PreparedSandbox& sandbox, char* const* argv_ptrs, char** envp_ptrs) {
   // Child: only async-signal-safe setup, no allocation, then exec.
   setsid();
   if (in_read_fd >= 0) {
@@ -566,6 +667,7 @@ namespace {
   if (envp_ptrs != nullptr) {
     ::environ = envp_ptrs;
   }
+  ApplyChildSandbox(sandbox);
   ResetCaughtSignalsToDefault(caught_signals);
   // Start every child with an empty signal mask so parent signalfd masks
   // (e.g., SIGTERM/SIGHUP/SIGTSTP/SIGWINCH/SIGPIPE in TUI mode) never block
@@ -700,11 +802,29 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
       config.merge_stderr ? out_pipe.write_fd.Get() : err_pipe.write_fd.Get();
   const int exec_write_fd = exec_pipe.write_fd.Get();
 
+  std::vector<const char*> sandbox_writable_ptrs;
+  PreparedSandbox prepared_sandbox{};
+  if (config.sandbox.enabled) {
+    sandbox_writable_ptrs.reserve(config.sandbox.writable_paths.size());
+    for (const std::string& p : config.sandbox.writable_paths) {
+      if (!p.empty() && !ContainsNul(p)) {
+        sandbox_writable_ptrs.push_back(p.c_str());
+      }
+    }
+    prepared_sandbox.enabled = true;
+    prepared_sandbox.writable_paths = sandbox_writable_ptrs.data();
+    prepared_sandbox.writable_count = sandbox_writable_ptrs.size();
+    prepared_sandbox.max_memory_bytes =
+        config.sandbox.max_memory_bytes.value_or(0U);
+    prepared_sandbox.max_processes = config.sandbox.max_processes.value_or(0U);
+  }
+
   const pid_t pid = fork();
   if (pid == 0) {
     ExecInChild(in_read_fd, out_write_fd, err_write_fd, exec_write_fd,
                 parent_pid, caught_signals, config.working_directory,
-                argv_ptrs.data(), has_custom_env ? envp_ptrs.data() : nullptr);
+                prepared_sandbox, argv_ptrs.data(),
+                has_custom_env ? envp_ptrs.data() : nullptr);
   }
   const int fork_errno = errno;
   if (sigmask_saved) {
@@ -968,6 +1088,83 @@ bool ProcDriver::Cancel(OpId op) noexcept {
   }
   BeginTermination(op, ExitReason::kCancelled);
   return true;
+}
+
+namespace {
+
+std::string ReadSmallProcFile(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return {};
+  UniqueFd guard{fd};
+  std::array<char, 256> buf{};
+  const ssize_t n = ::read(fd, buf.data(), buf.size());
+  if (n <= 0) return {};
+  std::string out(buf.data(), static_cast<std::size_t>(n));
+  while (!out.empty() &&
+         (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+    out.pop_back();
+  }
+  return out;
+}
+
+bool IsInteractiveBlockingWchan(std::string_view wchan) noexcept {
+  return wchan == "n_tty_read" || wchan == "tty_read" || wchan == "pipe_read" ||
+         wchan == "pipe_wait" || wchan == "pipe_wait_readable" ||
+         wchan == "fifo_open" || wchan == "wait_for_partner" ||
+         wchan == "wait_woken";
+}
+
+void EnqueueChildPids(pid_t pid, std::deque<pid_t>& queue,
+                      std::unordered_set<pid_t>& seen, std::size_t max_pids) {
+  const std::string task_dir = "/proc/" + std::to_string(pid) + "/task";
+  DIR* dir = ::opendir(task_dir.c_str());
+  if (dir == nullptr) return;
+  while (struct dirent* ent = ::readdir(dir)) {
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+    const std::string kids_path = task_dir + "/" + ent->d_name + "/children";
+    const std::string content = ReadSmallProcFile(kids_path);
+    const char* p = content.c_str();
+    while (*p != '\0' && seen.size() < max_pids) {
+      while (*p == ' ' || *p == '\t') ++p;
+      if (*p == '\0') break;
+      char* end = nullptr;
+      const long val = std::strtol(p, &end, 10);
+      if (end == p) break;
+      p = end;
+      if (val > 0 && seen.insert(static_cast<pid_t>(val)).second) {
+        queue.push_back(static_cast<pid_t>(val));
+      }
+    }
+  }
+  ::closedir(dir);
+}
+
+}  // namespace
+
+std::optional<std::string> ProcDriver::InspectBlockingWaitChannel(
+    OpId op) const {
+  const auto it = children_.find(op);
+  if (it == children_.end() || it->second->pid <= 0) {
+    return std::nullopt;
+  }
+  constexpr std::size_t kMaxInspectPids = 32U;
+  std::deque<pid_t> queue;
+  std::unordered_set<pid_t> seen;
+  queue.push_back(it->second->pid);
+  seen.insert(it->second->pid);
+  while (!queue.empty()) {
+    const pid_t cur = queue.front();
+    queue.pop_front();
+    const std::string wchan =
+        ReadSmallProcFile("/proc/" + std::to_string(cur) + "/wchan");
+    if (IsInteractiveBlockingWchan(wchan)) {
+      return wchan;
+    }
+    if (seen.size() < kMaxInspectPids) {
+      EnqueueChildPids(cur, queue, seen, kMaxInspectPids);
+    }
+  }
+  return std::nullopt;
 }
 
 void ProcDriver::BeginTermination(OpId op, ExitReason reason) noexcept {

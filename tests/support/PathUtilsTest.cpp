@@ -65,8 +65,46 @@ TEST_CASE(
   nul += "def";
   for (const auto& [p, cwd] :
        std::initializer_list<std::pair<std::string_view, std::string_view>>{
-           {"   @   ", "/tmp"}, {nul, "/tmp"}, {"file.txt", nul}}) {
+           {"   @   ", "/tmp"},
+           {nul, "/tmp"},
+           {"file.txt", nul},
+           {"file://example.com/path/to/file.txt", "/tmp"},
+           {"file:///tmp/bad%00name.txt", "/tmp"}}) {
     INFO("p=" << p.size() << " cwd=" << cwd.size());
     CheckErr(ResolvePathToCwd(p, cwd), ErrorCode::kInvalidArgument);
   }
+
+  // Local file:// URI decoding (including percent-encoding and localhost).
+  for (const auto& [in, exp] :
+       std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"file:///tmp/my%20file.txt", "/tmp/my file.txt"},
+           {"FILE://localhost/tmp/a%20b/c.txt", "/tmp/a b/c.txt"},
+           {"@file:///tmp/prefixed%20doc.pdf", "/tmp/prefixed doc.pdf"}}) {
+    CAPTURE(in);
+    auto r = ResolvePathToCwd(in, "/tmp");
+    REQUIRE(r.has_value());
+    CHECK(*r == exp);
+  }
+
+  // Candidate resolution preserves literal Unicode-space files when present,
+  // and falls back to ASCII-space normalized paths otherwise.
+  const std::string nbsp_name =
+      "shot\xC2\xA0"
+      "1.png";
+  const std::string ascii_name = "shot 1.png";
+  auto cands = ResolvePathCandidates(nbsp_name, rs);
+  REQUIRE(cands.has_value());
+  REQUIRE(cands->size() == 2U);
+  CHECK((*cands)[0] == rs + "/" + nbsp_name);
+  CHECK((*cands)[1] == rs + "/" + ascii_name);
+
+  WriteFile(root / ascii_name, "ascii");
+  auto best_ascii = ResolveBestPathToCwd(nbsp_name, rs);
+  REQUIRE(best_ascii.has_value());
+  CHECK(*best_ascii == rs + "/" + ascii_name);
+
+  WriteFile(root / nbsp_name, "nbsp");
+  auto best_nbsp = ResolveBestPathToCwd(nbsp_name, rs);
+  REQUIRE(best_nbsp.has_value());
+  CHECK(*best_nbsp == rs + "/" + nbsp_name);
 }

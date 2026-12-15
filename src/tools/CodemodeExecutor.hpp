@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -41,15 +42,26 @@ struct NestedCallHost {
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
   std::optional<WorkspaceEnvWire> workspace_env{};
+  std::vector<std::string> pending_namespaces{};
   std::size_t max_concurrent_nested_calls{kDefaultMaxConcurrentNestedCalls};
   std::size_t max_tool_calls{kDefaultMaxToolCalls};
   std::function<bool(std::string_view tool_name)> is_read_only{};
+  // Optional fine-grained lock key for file-scoped mutations (e.g. `edit`,
+  // `write`). When non-empty, concurrent mutations with distinct lock keys
+  // may run in parallel while mutations sharing a key serialize strictly.
+  // Returning nullopt treats the mutating call as a global barrier.
+  std::function<std::optional<std::string>(std::string_view tool_name,
+                                           std::string_view arguments_json)>
+      mutation_lock_key{};
   std::function<pike::AsyncOp(
       std::uint64_t call_id, std::string tool_name, std::string arguments_json,
       pike::CancelToken cancel_token, ApprovalWaitObserver on_approval_wait,
       NestedCompletionCallback on_complete)>
       start_call{};
   std::function<HostReply(const WorkerDiscoverWire&)> handle_discover{};
+  std::function<pike::AsyncOp(
+      std::string_view ns, std::move_only_function<void(bool ready)> on_done)>
+      wait_pending_namespace{};
 };
 
 class CodemodeExecutor {
@@ -92,8 +104,10 @@ class CodemodeExecutor {
   struct WorkerPipe;
 
   void ReturnWarmWorker(std::shared_ptr<WorkerPipe> pipe);
-  void ReapIdleWorker();
+  void ReapIdleWorkers();
   void ReleaseSession(const std::shared_ptr<RunSession>& session);
+
+  static constexpr std::size_t kMaxWarmWorkers = 4U;
 
   pike::EventLoop& loop_;
   pike::ProcDriver& procs_;
@@ -102,7 +116,7 @@ class CodemodeExecutor {
   std::string artifacts_dir_{};
   ToolPipeline::ProgressObserver progress_observer_{};
   std::string fallback_spill_dir_{};
-  std::shared_ptr<WorkerPipe> idle_worker_{};
+  std::deque<std::shared_ptr<WorkerPipe>> idle_workers_{};
   pike::ScopedLoopTimer idle_worker_timer_{};
   std::uint64_t warm_worker_reuses_{0};
   std::unordered_set<std::shared_ptr<RunSession>> active_sessions_{};

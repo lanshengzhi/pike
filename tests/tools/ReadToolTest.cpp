@@ -307,12 +307,11 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     }
 
     for (const auto& [name, data] :
-         std::array<std::pair<const char*, std::string>, 5>{
+         std::array<std::pair<const char*, std::string>, 4>{
              {{"bin.elf", std::string("\x7F"
                                       "ELF\x02\x01\x01\x00",
                                       8) +
                               std::string(32, '\0')},
-              {"doc.pdf", "%PDF-1.7\nbody\n"},
               {"arc.zip", std::string("PK\x03\x04\x14\x00\x00\x00", 8)},
               {"nul.txt", std::string("abc\0def", 7)},
               {"ctl.txt", std::string(11, '\x01') + std::string(89, 'a')}}}) {
@@ -327,10 +326,47 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     CHECK(f.Read(R"({"path":"mz_text.txt"})").success);
   }
 
-  SUBCASE("images: capability gating, valid formats, malformed, oversized") {
+  SUBCASE("pdf: native DocumentBlock attachment and page-limit guard") {
+    const std::string small_pdf =
+        "%PDF-1.7\n1 0 obj\n<< /Type /Pages /Count 3 >>\nendobj\n%%EOF\n";
+    f.Write("spec.pdf", small_pdf);
+    const auto out = f.Read(R"({"path":"spec.pdf"})");
+    REQUIRE(out.success);
+    CheckContainsAll(out.content,
+                     {"File: spec.pdf", "application/pdf", "3 pages"});
+    REQUIRE(out.content_blocks.size() == 2U);
+    const auto* doc = std::get_if<ai::DocumentBlock>(&out.content_blocks[1]);
+    REQUIRE(doc != nullptr);
+    CHECK(doc->media_type == "application/pdf");
+    CHECK(doc->filename == "spec.pdf");
+    CHECK(doc->page_count == std::optional<std::uint32_t>{3U});
+    const auto decoded = Base64Decode(doc->data_base64);
+    REQUIRE(decoded.has_value());
+    CHECK(*decoded == small_pdf);
+    const auto det = ToolDetails(out);
+    const auto& meta = RequireField(det, "pdf_meta");
+    CHECK(meta.GetString("mime_type") == "application/pdf");
+    CHECK(meta.GetInt64("page_count") == 3);
+
+    const std::string huge_pages_pdf =
+        "%PDF-1.7\n1 0 obj\n<< /Type /Pages /Count 150 >>\nendobj\n%%EOF\n";
+    f.Write("huge.pdf", huge_pages_pdf);
+    const auto fail_pages = f.Read(R"({"path":"huge.pdf"})");
+    CheckReadFail(fail_pages, ErrorCode::kToolExecutionFailed);
+    CheckContainsAll(fail_pages.error.message, {"150 pages", "100-page"});
+  }
+
+  SUBCASE(
+      "images: non-vision persistence, BMP transcode, formats, malformed, "
+      "oversized") {
     f.Write("sample.dat", MakeMinimalPng(4, 2));
-    CheckReadFail(f.Read(R"({"path":"sample.dat"})"),
-                  ErrorCode::kToolExecutionFailed);
+    // Non-vision context still persists ImageBlock for later model switching
+    // (ContextPipeline filters per-request).
+    const auto non_vision_out = f.Read(R"({"path":"sample.dat"})");
+    REQUIRE(non_vision_out.success);
+    REQUIRE(non_vision_out.content_blocks.size() == 2U);
+    CHECK(std::holds_alternative<ai::ImageBlock>(
+        non_vision_out.content_blocks[1]));
 
     f.Write("photo.jpg", MakeMinimalJpeg(6, 4));
     f.Write("anim.gif", MakeMinimalGif(3, 5));
@@ -363,18 +399,43 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
       CHECK_FALSE(det.Contains("data"));
     }
 
+    // Valid 2x3 24-bit BMP is transcoded to PNG/JPEG cleanly.
+    // Row stride for 2 pixels at 24bpp = 6 bytes, padded to 4-byte boundary = 8
+    // bytes; 3 rows = 24 bytes; total = 54 + 24 = 78 bytes.
+    std::string valid_bmp(78, '\0');
+    valid_bmp[0] = 'B';
+    valid_bmp[1] = 'M';
+    valid_bmp[2] = 78;
+    valid_bmp[10] = 54;
+    valid_bmp[14] = 40;
+    valid_bmp[18] = 2;
+    valid_bmp[22] = 3;
+    valid_bmp[26] = 1;
+    valid_bmp[28] = 24;
+    f.Write("valid.bmp", valid_bmp);
+    const auto bmp_out = f.Read(R"({"path":"valid.bmp"})", "r", vision);
+    REQUIRE(bmp_out.success);
+    REQUIRE(bmp_out.content_blocks.size() == 2U);
+    const auto* bmp_img =
+        std::get_if<ai::ImageBlock>(&bmp_out.content_blocks[1]);
+    REQUIRE(bmp_img != nullptr);
+    CHECK((bmp_img->mime_type == "image/png" ||
+           bmp_img->mime_type == "image/jpeg"));
+    CheckHas(bmp_out.content, "2x3");
+
     std::string bad_riff = MakeMinimalWebpVp8x(8, 5);
     bad_riff[4] = '\x7F';
-    std::string bmp(58, '\0');
-    bmp[0] = 'B';
-    bmp[1] = 'M';
-    bmp[2] = 58;
-    bmp[10] = 54;
-    bmp[14] = 40;
-    bmp[18] = 2;
-    bmp[22] = 3;
-    bmp[26] = 1;
-    bmp[28] = 24;
+    // Truncated BMP (58 bytes for 2x3 24-bit needs 78 bytes).
+    std::string bad_bmp(58, '\0');
+    bad_bmp[0] = 'B';
+    bad_bmp[1] = 'M';
+    bad_bmp[2] = 58;
+    bad_bmp[10] = 54;
+    bad_bmp[14] = 40;
+    bad_bmp[18] = 2;
+    bad_bmp[22] = 3;
+    bad_bmp[26] = 1;
+    bad_bmp[28] = 24;
     for (const auto& [name, data] :
          std::array<std::pair<const char*, std::string>, 7>{
              {{"no_iend.png", MakeMinimalPng(4, 2, 0, false).substr(0, 29)},
@@ -383,7 +444,7 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
               {"no_sos.jpg", MakeMinimalJpeg(4, 4, false)},
               {"no_trailer.gif", MakeMinimalGif(2, 2).substr(0, 12)},
               {"bad_riff.webp", bad_riff},
-              {"icon.bmp", bmp}}}) {
+              {"bad.bmp", bad_bmp}}}) {
       CAPTURE(name);
       f.Write(name, data);
       CheckReadFail(f.Read(MakeReadArgs(name), "r", vision),
@@ -450,6 +511,16 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
         f.Read(R"({"path":"too_wide_no_resize.png"})", "r", no_resize);
     CheckReadFail(fail_wide, ErrorCode::kToolExecutionFailed);
     CheckContainsAll(fail_wide.error.message, {"8001x2", "magick"});
+
+    // Model-adaptive max_image_dimension override (e.g. Claude 1568px).
+    ToolBatchContext claude_vision = vision;
+    claude_vision.max_image_dimension = 1568U;
+    const auto claude_resized =
+        f.Read(R"({"path":"large_banner.png"})", "r", claude_vision);
+    REQUIRE(claude_resized.success);
+    CheckHas(claude_resized.content, "1568x261");
+    const auto claude_det = ToolDetails(claude_resized);
+    CHECK(RequireField(claude_det, "image_meta").GetInt64("width") == 1568);
   }
 
   SUBCASE("directories, special files, path recovery, and cancellation") {

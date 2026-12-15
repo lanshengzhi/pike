@@ -178,6 +178,8 @@ struct ValidatedCall {
 struct ReadExecutionOptions {
   bool supports_image_input{false};
   bool auto_resize_images{true};
+  std::optional<std::uint32_t> max_image_dimension{};
+  std::optional<std::size_t> max_image_base64_bytes{};
   bool structured_content{false};
 };
 

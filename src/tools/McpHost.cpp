@@ -928,8 +928,15 @@ struct McpHost::Impl {
   ToolPipeline* pipeline{nullptr};
   pike::EventLoop* event_loop{nullptr};
   std::vector<std::string> resource_tools{};
+  struct NamespaceWaiter {
+    std::uint64_t id{0};
+    std::string ns{};
+    std::move_only_function<void(bool ready)> on_done{};
+  };
+
   std::vector<std::pair<std::uint64_t, std::move_only_function<void()>>>
       active_ops{};
+  std::vector<NamespaceWaiter> namespace_waiters{};
   std::uint64_t next_op_id{1};
   pike::LifetimeOwner<Impl> lifetime{this};
 
@@ -1164,7 +1171,76 @@ struct McpHost::Impl {
     }
   }
 
+  [[nodiscard]] std::vector<std::string> ListConnectingNamespaces() const {
+    std::vector<std::string> out;
+    for (const auto& ep : entries) {
+      if (ep->snapshot.state == McpServerState::kConnecting &&
+          ep->snapshot.exposure != ToolExposure::kHidden) {
+        std::string ns = SanitizeIdentifierChars(ep->def.Name());
+        if (!ns.empty() && std::find(out.begin(), out.end(), ns) == out.end()) {
+          out.push_back(std::move(ns));
+        }
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::optional<McpServerState> NamespaceState(
+      std::string_view ns) const {
+    for (const auto& ep : entries) {
+      if (SanitizeIdentifierChars(ep->def.Name()) == ns) {
+        return ep->snapshot.state;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void WakeSettledNamespaceWaiters() {
+    std::vector<std::pair<std::move_only_function<void(bool)>, bool>> to_fire;
+    std::vector<NamespaceWaiter> remaining;
+    for (NamespaceWaiter& w : namespace_waiters) {
+      const auto st = NamespaceState(w.ns);
+      if (!st.has_value() || *st != McpServerState::kConnecting) {
+        to_fire.emplace_back(std::move(w.on_done),
+                             st == McpServerState::kConnected);
+      } else {
+        remaining.push_back(std::move(w));
+      }
+    }
+    namespace_waiters = std::move(remaining);
+    for (auto& [cb, ready] : to_fire) {
+      if (cb) cb(ready);
+    }
+  }
+
+  pike::AsyncOp WaitForNamespace(
+      std::string_view ns, std::move_only_function<void(bool ready)> on_done) {
+    const auto st = NamespaceState(ns);
+    if (!st.has_value() || *st != McpServerState::kConnecting) {
+      if (on_done) on_done(st == McpServerState::kConnected);
+      return {};
+    }
+    const std::uint64_t wid = next_op_id++;
+    namespace_waiters.push_back(NamespaceWaiter{
+        .id = wid,
+        .ns = std::string{ns},
+        .on_done = std::move(on_done),
+    });
+    const auto weak = lifetime.Weak();
+    return pike::AsyncOp{
+        .cancel =
+            [weak, wid]() {
+              if (Impl* cur = weak.Get()) {
+                std::erase_if(
+                    cur->namespace_waiters,
+                    [wid](const NamespaceWaiter& w) { return w.id == wid; });
+              }
+            },
+    };
+  }
+
   void NotifyStateChanged() {
+    WakeSettledNamespaceWaiters();
     auto cb = on_state_changed;
     if (cb) cb();
   }
@@ -2026,6 +2102,14 @@ struct McpHost::Impl {
 
   void Stop() noexcept {
     lifetime.Invalidate();
+    auto waiters = std::move(namespace_waiters);
+    namespace_waiters.clear();
+    for (NamespaceWaiter& w : waiters) {
+      if (w.on_done) w.on_done(false);
+    }
+    if (pipeline != nullptr) {
+      pipeline->SetPendingNamespaceHooks({}, {});
+    }
     StopEntries();
     pipeline = nullptr;
     if (owned_http &&
@@ -2063,6 +2147,23 @@ McpHost McpHost::Create(pike::EventLoop& loop, ToolPipeline& pipeline,
   impl->workspace_root = std::move(options.workspace_root);
   impl->artifacts_dir = std::move(options.artifacts_dir);
   impl->fail_fast = options.fail_fast;
+  const auto weak = impl->lifetime.Weak();
+  pipeline.SetPendingNamespaceHooks(
+      [weak]() -> std::vector<std::string> {
+        const Impl* cur = weak.Get();
+        return cur != nullptr ? cur->ListConnectingNamespaces()
+                              : std::vector<std::string>{};
+      },
+      [weak](
+          std::string_view ns,
+          std::move_only_function<void(bool ready)> on_done) -> pike::AsyncOp {
+        Impl* cur = weak.Get();
+        if (cur == nullptr) {
+          if (on_done) on_done(false);
+          return {};
+        }
+        return cur->WaitForNamespace(ns, std::move(on_done));
+      });
   return McpHost{std::move(impl)};
 }
 

@@ -1653,6 +1653,11 @@ void SessionCoordinator::Impl::PublishMcpState(McpStateUpdated patch) {
 
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   const auto info = models.Catalog().ResolveModel(config.model);
+  std::optional<std::uint32_t> max_image_dim;
+  if (info.has_value() &&
+      (info->provider == "anthropic" || info->id.starts_with("claude"))) {
+    max_image_dim = 1568U;
+  }
   return {
       .bash_session_env = BuildBashSessionEnv(),
       .supports_image_input = info && info->SupportsImageInput(),
@@ -1661,6 +1666,7 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
               ? std::optional<bool>{current_resources->settings.merged.tui
                                         .images.auto_resize}
               : std::nullopt,
+      .max_image_dimension = max_image_dim,
       .codemode_store = history.CollectCodemodeStore(),
   };
 }

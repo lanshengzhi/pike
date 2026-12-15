@@ -45,6 +45,7 @@ struct Signaled {
 
 struct TimedOut {
   std::uint64_t timeout_ms{0};
+  std::string wait_channel{};
 };
 
 struct OrphanedPipe {

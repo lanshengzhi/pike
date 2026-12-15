@@ -651,7 +651,7 @@ std::string_view CodemodeBaseDescription() noexcept {
            "offered, plus the tools and namespaces in `<codemode>` (and batch "
            "helpers `read_many` / `edit_many`; `read`/`find`/`grep` accept "
            "`structured: true`). Calls resolve to JSON values or text and "
-           "reject on failure. Only what you `return`, `text()`, or "
+           "reject on failure. Only what you `return`, `text()`, `image()`, or "
            "`console.*` comes back, so filter and aggregate inside the "
            "script.\n"
            "Before first use, `return await api(...)` inspects APIs: a "
@@ -679,15 +679,14 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .prompt_guidelines = kReadGuidelines,
           .description =
               "Read the contents of a file or directory. Supports text files, "
-              "directories, and images (jpg, png, gif, webp). Images are sent "
-              "as attachments when the active model supports image input. For "
-              "text files, each line is prefixed with its 1-based line number "
-              "(N→); the prefix is for reference only and is not part of the "
-              "file—omit it in edit. Output is truncated to 2000 lines or 50K "
-              "chars (whichever is hit first). Use offset (1-based; negative "
-              "counts backwards from EOF for files) and limit for large files. "
-              "When you need the full file, continue with offset until "
-              "complete.",
+              "directories, images (jpg, png, gif, webp, bmp), and PDFs. "
+              "Images and PDFs are sent as attachments. For text files, each "
+              "line is prefixed with its 1-based line number (N→); the prefix "
+              "is for reference only and is not part of the file—omit it in "
+              "edit. Output is truncated to 2000 lines or 50K chars "
+              "(whichever is hit first). Use offset (1-based; negative counts "
+              "backwards from EOF for files) and limit for large files. When "
+              "you need the full file, continue with offset until complete.",
           .parameters_schema = CachedSchema<ReadArgs, ExcludeStructuredField>(),
       },
       {

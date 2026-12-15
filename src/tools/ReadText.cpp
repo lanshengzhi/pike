@@ -1,6 +1,7 @@
 #include "ReadKernel.hpp"
 
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -92,10 +93,11 @@ struct TextClass {
 struct ImageClass {
   ImageMime mime{ImageMime::kPng};
 };
+struct PdfClass {};
 struct BinaryClass {
   std::string detected_kind{};
 };
-using FileClass = std::variant<TextClass, ImageClass, BinaryClass>;
+using FileClass = std::variant<TextClass, ImageClass, PdfClass, BinaryClass>;
 
 struct ReadBudget {
   std::uint64_t max_lines{kDefaultLineLimit};
@@ -717,18 +719,25 @@ std::optional<ImageMime> DetectImageMagic(
       StartsWithBytes(b, 8U, "WEBP")) {
     return ImageMime::kWebp;
   }
+  if (b.size() >= 26U && StartsWithBytes(b, 0U, "BM")) {
+    const std::span<const std::uint8_t> raw{
+        reinterpret_cast<const std::uint8_t*>(b.data()), b.size()};
+    if (const auto mime = pike::DetectSupportedImageMimeType(raw);
+        mime.has_value() && *mime == "image/bmp") {
+      return ImageMime::kBmp;
+    }
+  }
   return std::nullopt;
 }
 
 std::optional<std::string_view> DetectBinaryMagic(
     std::span<const std::byte> b) noexcept {
   using namespace std::string_view_literals;
-  static constexpr std::array<std::pair<std::string_view, std::string_view>, 20>
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 19>
       kTable{{
           {"\x7F"
            "ELF"sv,
            "elf"sv},
-          {"%PDF-"sv, "pdf"sv},
           {"PK\x03\x04"sv, "zip"sv},
           {"PK\x05\x06"sv, "zip"sv},
           {"PK\x07\x08"sv, "zip"sv},
@@ -852,6 +861,9 @@ FileClass ClassifyHeader(std::span<const std::byte> peek_bytes,
   if (const auto mime = DetectImageMagic(peek_bytes)) {
     return ImageClass{.mime = *mime};
   }
+  if (StartsWithBytes(peek_bytes, 0U, "%PDF-")) {
+    return PdfClass{};
+  }
   if (const auto kind = DetectBinaryMagic(peek_bytes)) {
     return BinaryClass{.detected_kind = std::string{*kind}};
   }
@@ -937,6 +949,14 @@ ImageDims BestEffortDims(std::span<const std::byte> b,
       }
       pos += len;
     }
+  }
+  if (mime == ImageMime::kBmp) {
+    const std::span<const std::uint8_t> raw{
+        reinterpret_cast<const std::uint8_t*>(b.data()), b.size()};
+    if (const auto dims = pike::ParseImageDimensions(raw, "image/bmp")) {
+      return ImageDims{dims->width, dims->height};
+    }
+    return {};
   }
   return {};
 }
@@ -1140,9 +1160,39 @@ std::expected<ImageDims, MalformedImage> ValidateWebp(
   return *dims;
 }
 
+std::expected<ImageDims, MalformedImage> ValidateBmp(
+    std::span<const std::byte> b) {
+  const std::span<const std::uint8_t> raw{
+      reinterpret_cast<const std::uint8_t*>(b.data()), b.size()};
+  const auto dims = pike::ParseImageDimensions(raw, "image/bmp");
+  if (!dims.has_value() || dims->width == 0U || dims->height == 0U) {
+    return std::unexpected(
+        MalformedImage{ImageMime::kBmp, "invalid or truncated BMP header"});
+  }
+  if (b.size() >= 34U) {
+    const std::uint32_t pixel_off = ReadU32Le(b, 10U);
+    const std::uint32_t dib_size = ReadU32Le(b, 14U);
+    const std::uint16_t bpp = ReadU16Le(b, 28U);
+    const std::uint32_t compression = dib_size >= 40U ? ReadU32Le(b, 30U) : 0U;
+    if (compression == 0U && bpp > 0U) {
+      const std::uint64_t row_bits =
+          static_cast<std::uint64_t>(dims->width) * bpp;
+      const std::uint64_t row_stride = ((row_bits + 31U) / 32U) * 4U;
+      const std::uint64_t needed =
+          static_cast<std::uint64_t>(pixel_off) +
+          row_stride * static_cast<std::uint64_t>(dims->height);
+      if (needed > b.size()) {
+        return std::unexpected(
+            MalformedImage{ImageMime::kBmp, "truncated BMP pixel data"});
+      }
+    }
+  }
+  return ImageDims{dims->width, dims->height};
+}
+
 std::string BuildResizeHint(std::string_view display_path, ImageMime mime) {
-  static constexpr std::array<std::string_view, 4> kExt = {"png", "jpg", "gif",
-                                                           "webp"};
+  static constexpr std::array<std::string_view, 5> kExt = {"png", "jpg", "gif",
+                                                           "webp", "bmp"};
   auto sq = [](std::string_view v) {
     std::string out{"'"};
     for (const char c : v) {
@@ -1170,6 +1220,7 @@ ImageMime ParseImageMimeName(std::string_view mime_name,
   if (mime_name == "image/jpeg") return ImageMime::kJpeg;
   if (mime_name == "image/gif") return ImageMime::kGif;
   if (mime_name == "image/webp") return ImageMime::kWebp;
+  if (mime_name == "image/bmp") return ImageMime::kBmp;
   return fallback;
 }
 
@@ -1210,11 +1261,6 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
     const OsByteSource& source, std::span<const std::byte> peek_bytes,
     ImageMime initial_mime, std::string_view display_path,
     const ReadCapabilities& capabilities, const StopCheck& stop) {
-  if (!capabilities.image_input) {
-    const ImageDims d = BestEffortDims(peek_bytes, initial_mime);
-    return std::unexpected(CapabilityUnsupported{
-        initial_mime, d.width, d.height, source.initial_identity.size});
-  }
   const std::uint64_t raw_read_cap =
       capabilities.auto_resize_images ? kMaxRawImageReadBytes : kMaxImageBytes;
   if (source.initial_identity.size > raw_read_cap) {
@@ -1281,6 +1327,8 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
         return ValidateGif(bytes);
       case ImageMime::kWebp:
         return ValidateWebp(bytes);
+      case ImageMime::kBmp:
+        return ValidateBmp(bytes);
     }
     return std::expected<ImageDims, MalformedImage>{
         std::unexpected(MalformedImage{mime, "unsupported image format"})};
@@ -1293,19 +1341,41 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
   const std::uint32_t orig_height = dims->height;
   bool was_resized = false;
 
-  if (capabilities.auto_resize_images &&
-      (bytes.size() > kMaxImageBytes || dims->width > kAutoResizeMaxDimension ||
-       dims->height > kAutoResizeMaxDimension)) {
+  const std::uint32_t max_dim = capabilities.max_image_dimension > 0U
+                                    ? capabilities.max_image_dimension
+                                    : kAutoResizeMaxDimension;
+  const std::size_t max_b64 = capabilities.max_image_base64_bytes > 0U
+                                  ? capabilities.max_image_base64_bytes
+                                  : kAutoResizeMaxBase64Bytes;
+  const std::size_t est_b64 = ((bytes.size() + 2U) / 3U) * 4U;
+
+  if (mime == ImageMime::kBmp && !capabilities.auto_resize_images) {
+    const std::span<const std::uint8_t> raw_span{
+        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
+    auto png = pike::TranscodeImageToPng(raw_span, "image/bmp");
+    if (!png.has_value()) {
+      return std::unexpected(
+          MalformedImage{ImageMime::kBmp, png.error().message});
+    }
+    mime = ImageMime::kPng;
+    bytes.resize(png->size());
+    if (!bytes.empty()) {
+      std::memcpy(bytes.data(), png->data(), bytes.size());
+    }
+  } else if ((mime == ImageMime::kBmp) ||
+             (capabilities.auto_resize_images &&
+              (bytes.size() > kMaxImageBytes || dims->width > max_dim ||
+               dims->height > max_dim || est_b64 > max_b64))) {
     const pike::ImageResizeOptions resize_opts{
-        .max_width = kAutoResizeMaxDimension,
-        .max_height = kAutoResizeMaxDimension,
-        .max_base64_bytes = kAutoResizeMaxBase64Bytes,
+        .max_width = max_dim,
+        .max_height = max_dim,
+        .max_base64_bytes = max_b64,
     };
     const std::span<const std::uint8_t> raw_span{
         reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
-    if (auto resized =
-            pike::ResizeImageBytes(raw_span, ImageMimeName(mime), resize_opts);
-        resized.has_value()) {
+    auto resized =
+        pike::ResizeImageBytes(raw_span, ImageMimeName(mime), resize_opts);
+    if (resized.has_value()) {
       mime = ParseImageMimeName(resized->mime_type, mime);
       bytes.resize(resized->bytes.size());
       if (!bytes.empty()) {
@@ -1314,6 +1384,9 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
       out_width = resized->width;
       out_height = resized->height;
       was_resized = resized->was_resized;
+    } else if (mime == ImageMime::kBmp) {
+      return std::unexpected(
+          MalformedImage{ImageMime::kBmp, resized.error().message});
     }
   }
 
@@ -1333,6 +1406,89 @@ std::expected<ReadOutcome, ReadError> ProjectImage(
       .content =
           ImageProjection{mime, out_width, out_height, orig_width, orig_height,
                           was_resized, hasher.Finalize(), std::move(bytes)},
+  };
+}
+
+std::expected<ReadOutcome, ReadError> ProjectPdf(
+    const OsByteSource& source, std::span<const std::byte> peek_bytes,
+    const StopCheck& stop) {
+  constexpr std::uint64_t kMaxPdfBytes = pike::kMaxPdfAttachmentBytes;
+  if (source.initial_identity.size > kMaxPdfBytes) {
+    return std::unexpected(PdfTooLarge{
+        .size_bytes = source.initial_identity.size,
+        .page_count = std::nullopt,
+        .reason = "PDF exceeds 20 MiB limit; extract specific pages with "
+                  "bash (e.g. pdftotext or qpdf)",
+    });
+  }
+
+  FileIdentity id = source.initial_identity;
+  std::vector<std::byte> bytes;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (id.size > kMaxPdfBytes) {
+      return std::unexpected(PdfTooLarge{
+          .size_bytes = id.size,
+          .page_count = std::nullopt,
+          .reason = "PDF exceeds 20 MiB limit; extract specific pages with "
+                    "bash (e.g. pdftotext or qpdf)",
+      });
+    }
+    if (attempt == 0 && peek_bytes.size() < kPeekChunkBytes) {
+      bytes.assign(peek_bytes.begin(), peek_bytes.end());
+    } else {
+      std::vector<std::byte> prefix;
+      if (attempt == 0) prefix.assign(peek_bytes.begin(), peek_bytes.end());
+      auto full = ReadAllBytes(source, std::move(prefix), id.size,
+                               kMaxPdfBytes + 1U, stop);
+      if (!full.has_value()) return std::unexpected(std::move(full.error()));
+      bytes = std::move(*full);
+    }
+    auto post = source.Stat();
+    if (!post.has_value()) return std::unexpected(std::move(post.error()));
+    if (*post != id) {
+      if (attempt == 0) {
+        id = *post;
+        continue;
+      }
+      return std::unexpected(ImageMutatedDuringRead{});
+    }
+    break;
+  }
+
+  if (bytes.size() > kMaxPdfBytes) {
+    return std::unexpected(PdfTooLarge{
+        .size_bytes = bytes.size(),
+        .page_count = std::nullopt,
+        .reason = "PDF exceeds 20 MiB limit; extract specific pages with "
+                  "bash (e.g. pdftotext or qpdf)",
+    });
+  }
+
+  const std::span<const std::uint8_t> raw_span{
+      reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
+  const std::optional<std::uint32_t> pages =
+      pike::EstimatePdfPageCount(raw_span);
+  if (pages.has_value() && *pages > pike::kMaxActivePdfPages) {
+    return std::unexpected(PdfTooLarge{
+        .size_bytes = bytes.size(),
+        .page_count = pages,
+        .reason = "PDF has " + std::to_string(*pages) +
+                  " pages, exceeding the " +
+                  std::to_string(pike::kMaxActivePdfPages) +
+                  "-page limit; extract specific pages with bash (e.g. "
+                  "pdftotext or qpdf)",
+    });
+  }
+
+  PageHasher hasher;
+  hasher.Update(bytes);
+  return ReadOutcome{
+      .canonical_path = source.canonical_path,
+      .file_kind = FileKind::kRegular,
+      .identity = id,
+      .content = PdfProjection{.page_count = pages,
+                               .page_hash = hasher.Finalize(),
+                               .bytes = std::move(bytes)},
   };
 }
 
@@ -2160,6 +2316,9 @@ std::expected<ReadOutcome, ReadError> ReadFromFile(
           [&](const ImageClass& img) -> std::expected<ReadOutcome, ReadError> {
             return ProjectImage(file, peek, img.mime, request.display_path,
                                 capabilities, stop);
+          },
+          [&](const PdfClass&) -> std::expected<ReadOutcome, ReadError> {
+            return ProjectPdf(file, peek, stop);
           },
           [&](const TextClass& tc) -> std::expected<ReadOutcome, ReadError> {
             auto proj =
