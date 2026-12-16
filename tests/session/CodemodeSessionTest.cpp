@@ -802,7 +802,8 @@ TEST_CASE(
   REQUIRE(reqs.size() == 1U);
   CheckContainsAll(
       reqs[0].system,
-      {"- codemode:", "Prefer codemode over sequential tool calls",
+      {"- codemode:",
+       "use codemode to chain dependent discovery->read->filter steps",
        "Load a skill's file when the task matches its description.",
        "check-skill", "<codemode>", "cat or sed", "PIKE_*"});
   const std::size_t cm_pos = reqs[0].system.find("<codemode>");
