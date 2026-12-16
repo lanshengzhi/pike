@@ -24,6 +24,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -99,7 +100,214 @@ struct RenderOptions {
   bash_kernel::BashBudget output_budget{};
   bash_kernel::RollingSpillConfig spill_config{};
   std::map<std::string, std::string> initial_store{};
+  std::vector<std::string> available_tool_names{};
 };
+
+constexpr std::size_t kMaxFailureHintChars = 240U;
+
+std::string FormatSingleLinePreview(std::string_view raw,
+                                    std::size_t max_bytes);
+
+std::string FormatAvailableToolsList(std::span<const std::string> names,
+                                     std::string_view prefix,
+                                     std::size_t max_chars) {
+  if (names.empty()) {
+    return FormatSingleLinePreview(
+        std::string{prefix} + "none available in this session.", max_chars);
+  }
+  std::string out{prefix};
+  for (std::size_t i = 0U; i < names.size(); ++i) {
+    const std::string_view sep = i == 0U ? std::string_view{} : ", ";
+    const std::size_t remaining_after = names.size() - (i + 1U);
+    const std::string tail =
+        remaining_after > 0U
+            ? (", ... (+" + std::to_string(remaining_after) + " more)")
+            : std::string{};
+    if (out.size() + sep.size() + names[i].size() + tail.size() <= max_chars) {
+      out.append(sep);
+      out.append(names[i]);
+      continue;
+    }
+    if (i == 0U) {
+      return FormatSingleLinePreview(std::string{prefix} + names[0], max_chars);
+    }
+    out += ", ... (+" + std::to_string(names.size() - i) + " more)";
+    break;
+  }
+  return FormatSingleLinePreview(out, max_chars);
+}
+
+std::string FormatAvailableToolsHint(std::span<const std::string> names) {
+  if (names.empty()) {
+    return "Hint: No tools.* methods are available in this session.";
+  }
+  return FormatAvailableToolsList(
+      names, "Hint: Available tools.*: ", kMaxFailureHintChars);
+}
+
+std::optional<std::string_view> ExtractMissingReferenceIdent(
+    std::string_view err) noexcept {
+  constexpr std::string_view kRefPrefix = "ReferenceError: ";
+  constexpr std::string_view kSuffix = " is not defined";
+  if (!err.starts_with(kRefPrefix)) {
+    return std::nullopt;
+  }
+  const std::size_t pos = err.find(kSuffix, kRefPrefix.size());
+  if (pos == std::string_view::npos) {
+    return std::nullopt;
+  }
+  std::string_view ident =
+      err.substr(kRefPrefix.size(), pos - kRefPrefix.size());
+  if (ident.size() >= 2U && ident.front() == '\'' && ident.back() == '\'') {
+    ident = ident.substr(1U, ident.size() - 2U);
+  }
+  if (ident.empty() || ident.find(' ') != std::string_view::npos) {
+    return std::nullopt;
+  }
+  return ident;
+}
+
+bool IsUnavailableRuntimeGlobal(std::string_view ident) noexcept {
+  static constexpr std::array<std::string_view, 14> kHostGlobals{{
+      "fs",
+      "path",
+      "process",
+      "require",
+      "fetch",
+      "Buffer",
+      "__dirname",
+      "__filename",
+      "setTimeout",
+      "setInterval",
+      "window",
+      "document",
+      "Deno",
+      "Bun",
+  }};
+  return std::ranges::find(kHostGlobals, ident) != kHostGlobals.end();
+}
+
+std::string BuildCodemodeFailureHint(const ScriptRunResult& result,
+                                     const RenderOptions& options) {
+  if (result.declined_by_user || result.stop == ScriptStop::kAborted ||
+      result.stop == ScriptStop::kWorkerFailed ||
+      result.stop == ScriptStop::kCompleted) {
+    return {};
+  }
+  switch (result.stop) {
+    case ScriptStop::kTimedOut:
+      return FormatSingleLinePreview(
+          "Hint: Narrow the work or set // @options: {\"timeout_ms\": 60000} "
+          "on line 1.",
+          kMaxFailureHintChars);
+    case ScriptStop::kStalled:
+      return FormatSingleLinePreview(
+          "Hint: Ensure every awaited Promise settles; avoid unresolved new "
+          "Promise(() => {}).",
+          kMaxFailureHintChars);
+    case ScriptStop::kMemoryLimit:
+      return FormatSingleLinePreview(
+          "Hint: Process results incrementally and avoid retaining large "
+          "buffers in memory.",
+          kMaxFailureHintChars);
+    case ScriptStop::kCallLimitExceeded:
+      return FormatSingleLinePreview(
+          "Hint: Batch calls with tools.read_many / tools.edit_many or "
+          "structured grep/find to stay under the call limit.",
+          kMaxFailureHintChars);
+    case ScriptStop::kCompleted:
+    case ScriptStop::kAborted:
+    case ScriptStop::kWorkerFailed:
+      return {};
+    case ScriptStop::kScriptError:
+      break;
+  }
+
+  const std::string_view err = result.error_message.has_value()
+                                   ? std::string_view{*result.error_message}
+                                   : std::string_view{};
+  if (err.find("Unknown tool '") != std::string_view::npos ||
+      err.find("unknown tool '") != std::string_view::npos ||
+      err.find("is a namespace, not a tool") != std::string_view::npos ||
+      err.find("not a function") != std::string_view::npos) {
+    return FormatAvailableToolsHint(options.available_tool_names);
+  }
+  if (err.starts_with("ReferenceError:")) {
+    if (err.find("is not initialized") != std::string_view::npos) {
+      return FormatSingleLinePreview(
+          "Hint: Rename your local variable so it does not shadow the global "
+          "with the same name.",
+          kMaxFailureHintChars);
+    }
+    if (const auto ident = ExtractMissingReferenceIdent(err);
+        ident.has_value()) {
+      if (std::ranges::find(options.available_tool_names, *ident) !=
+          options.available_tool_names.end()) {
+        return FormatSingleLinePreview(
+            "Hint: '" + std::string{*ident} +
+                "' is a tool on tools; call await tools." +
+                std::string{*ident} + "(args).",
+            kMaxFailureHintChars);
+      }
+      if (IsUnavailableRuntimeGlobal(*ident)) {
+        return FormatAvailableToolsList(
+            options.available_tool_names,
+            "Hint: No Node/browser globals in sandbox; use ENV and tools.*: ",
+            kMaxFailureHintChars);
+      }
+      return FormatSingleLinePreview(
+          "Hint: '" + std::string{*ident} +
+              "' is not defined; check spelling or use globals (tools, api, "
+              "searchTools, describeTool, batch, parallel, store, load, ENV, "
+              "text).",
+          kMaxFailureHintChars);
+    }
+  }
+  if (err.starts_with("SyntaxError:")) {
+    if (err.find('`') != std::string_view::npos) {
+      return FormatSingleLinePreview(
+          "Hint: Pass raw JavaScript only (no markdown ``` code fences); "
+          "top-level await and return are supported.",
+          kMaxFailureHintChars);
+    }
+    if (err.find("import") != std::string_view::npos ||
+        err.find("export") != std::string_view::npos) {
+      return FormatSingleLinePreview(
+          "Hint: ES module import/export is unsupported; write an async "
+          "function body using tools.<name>(args).",
+          kMaxFailureHintChars);
+    }
+    return FormatSingleLinePreview(
+        "Hint: Code runs inside an async function body (no code fences or "
+        "import/export); check JS syntax and async callbacks.",
+        kMaxFailureHintChars);
+  }
+  if (err.find("Expected signature: tools.") != std::string_view::npos ||
+      err.find("arguments are not valid JSON") != std::string_view::npos) {
+    return FormatSingleLinePreview(
+        "Hint: Pass a single JSON object matching the expected signature; use "
+        "await api(\"<name>\") for full docs.",
+        kMaxFailureHintChars);
+  }
+  if (err.starts_with("TypeError:")) {
+    if (err.find("of undefined") != std::string_view::npos ||
+        err.find("of null") != std::string_view::npos ||
+        err.find("undefined or null") != std::string_view::npos) {
+      return FormatSingleLinePreview(
+          "Hint: read/grep/find return plain text unless { structured: true } "
+          "is passed, and tools.* calls are async (use await).",
+          kMaxFailureHintChars);
+    }
+    return FormatSingleLinePreview(
+        "Hint: Check argument/return types and await all tools.<name>(args) "
+        "calls; use await api(\"<name>\") to inspect schemas.",
+        kMaxFailureHintChars);
+  }
+  return FormatSingleLinePreview(
+      "Hint: Handle recoverable tool errors with try/catch or verify paths and "
+      "arguments before calling tools.*.",
+      kMaxFailureHintChars);
+}
 
 struct CallCounts {
   std::uint64_t total{0};
@@ -676,6 +884,10 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
     AppendSection(body, shaped.body);
     append_notices(body);
     AppendSection(body, FormatExecutedCallsSummary(result, counts));
+    if (const std::string hint = BuildCodemodeFailureHint(result, options);
+        !hint.empty()) {
+      AppendSection(body, hint);
+    }
     const std::string err_summary =
         (result.error_message.has_value() && !result.error_message->empty())
             ? *result.error_message
@@ -1775,6 +1987,18 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
                                       default_tokens);
     }
   }
+  std::vector<std::string> available_tool_names;
+  available_tool_names.reserve(host.callable_tools.size());
+  {
+    std::unordered_set<std::string> seen_names;
+    for (const CallableToolEntryWire& entry : host.callable_tools) {
+      const std::string& name =
+          !entry.js_name.empty() ? entry.js_name : entry.raw_name;
+      if (!name.empty() && seen_names.insert(name).second) {
+        available_tool_names.push_back(name);
+      }
+    }
+  }
   RenderOptions render_opts{
       .output_budget = output_budget,
       .spill_config =
@@ -1786,6 +2010,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
                   bash_kernel::SanitizeSpillSegment(request.id, "codemode"),
           },
       .initial_store = host.initial_store,
+      .available_tool_names = std::move(available_tool_names),
   };
 
   const auto started_at = pike::EventLoop::Now();

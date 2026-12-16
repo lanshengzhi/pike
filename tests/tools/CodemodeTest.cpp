@@ -2589,4 +2589,124 @@ TEST_CASE(
     CheckContainsAll(out.GetString("err").value_or(""),
                      {"Expected signature: tools.read(", "path: string"});
   }
+
+  SUBCASE(
+      "failure hints guide unknown tools, not-a-function, validation, "
+      "ReferenceError, and SyntaxError without affecting valid scripts") {
+    auto extract_hint = [](std::string_view content) -> std::string_view {
+      const std::size_t pos = content.rfind("\n\nHint: ");
+      if (pos == std::string_view::npos) {
+        return {};
+      }
+      return content.substr(pos + 2U);
+    };
+    auto check_single_line_hint =
+        [&](const ToolOutcome& r) -> std::string_view {
+      const std::string_view hint = extract_hint(r.content);
+      REQUIRE_FALSE(hint.empty());
+      CHECK(hint.size() <= 240U);
+      CHECK(hint.find('\n') == std::string_view::npos);
+      CHECK(hint.find('\r') == std::string_view::npos);
+      return hint;
+    };
+
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    h.Register(MakeStaticDynamicTool(
+        "session_probe", "ok", ToolExposure::kCodemode, true,
+        ToolNamespace{.name = "probe"}, "Probe tool.",
+        R"({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})"));
+    h.Register(
+        MakeStaticDynamicTool("hidden_probe", "ok", ToolExposure::kHidden));
+    h.Register(MakeStaticDynamicTool("model_only_probe", "ok",
+                                     ToolExposure::kModelOnly));
+
+    // (a) Calling nonexistent tools.foo() / tools.search() / tools.editFile()
+    // and calling tools as a function returns an error containing the exact
+    // session-available tools.* names hint within <= 240 chars.
+    for (std::string_view bad_code :
+         {"await tools.foo();", "await tools.search({ pattern: 'x' });",
+          "await tools.editFile({ path: 'x' });",
+          "await tools('read', { path: 'x' });",
+          "await tools.read.foo({ path: 'x' });"}) {
+      CAPTURE(bad_code);
+      const auto r = h.Code(bad_code);
+      CheckStop(r, ErrorCode::kToolExecutionFailed, "script_error");
+      const std::string_view hint = check_single_line_hint(r);
+      CheckContainsAll(
+          hint, {"Hint: Available tools.*:", "read", "bash", "edit", "write",
+                 "grep", "find", "read_many", "edit_many", "session_probe"});
+      CheckContainsNone(hint, {"hidden_probe", "model_only_probe"});
+    }
+
+    // Session tool selection is reflected exactly in the hint.
+    ToolHarness restricted{{.selection = {.cli_tools = std::vector<std::string>{
+                                              "+codemode", "read", "grep"}}}};
+    const auto r_sub = restricted.Code("await tools.foo();");
+    CheckStop(r_sub, ErrorCode::kToolExecutionFailed, "script_error");
+    const std::string_view sub_hint = check_single_line_hint(r_sub);
+    CheckContainsAll(sub_hint,
+                     {"Hint: Available tools.*:", "read", "grep", "read_many"});
+    CheckContainsNone(sub_hint, {"bash", "edit", "write", "find", "edit_many"});
+
+    // Deterministic across repeated runs.
+    CHECK(extract_hint(h.Code("await tools.foo();").content) ==
+          extract_hint(h.Code("await tools.foo();").content));
+
+    // Batch helpers and dynamic tools with required schema properties return
+    // compact TS signatures on invalid argument shapes.
+    for (const auto& [code, sig] :
+         std::vector<std::pair<std::string_view, std::string_view>>{
+             {"await tools.read_many({});",
+              "Expected signature: tools.read_many("},
+             {"await tools.edit_many({});",
+              "Expected signature: tools.edit_many("},
+             {"await tools.session_probe({});",
+              "Expected signature: tools.session_probe("}}) {
+      CAPTURE(code);
+      const auto r = h.Code(code);
+      CheckStop(r, ErrorCode::kToolExecutionFailed, "script_error", {sig});
+      const std::string_view hint = check_single_line_hint(r);
+      CheckHas(hint, "expected signature");
+    }
+
+    // ReferenceError & SyntaxError guidance.
+    const auto ref_tool = h.Code("await read({ path: 'a.txt' });");
+    CheckStop(ref_tool, ErrorCode::kToolExecutionFailed, "script_error");
+    CheckContainsAll(check_single_line_hint(ref_tool),
+                     {"'read' is a tool on tools", "await tools.read(args)"});
+
+    const auto ref_node = h.Code("fs.readFileSync('a.txt');");
+    CheckStop(ref_node, ErrorCode::kToolExecutionFailed, "script_error");
+    CheckContainsAll(check_single_line_hint(ref_node),
+                     {"No Node/browser globals", "tools.*:"});
+
+    const auto syn_fence = h.Code("```js\nreturn 1;\n```");
+    CheckStop(syn_fence, ErrorCode::kToolExecutionFailed, "script_error",
+              {"SyntaxError"});
+    CheckHas(check_single_line_hint(syn_fence), "code fences");
+
+    const auto syn_import = h.Code("import fs from 'fs';");
+    CheckStop(syn_import, ErrorCode::kToolExecutionFailed, "script_error",
+              {"SyntaxError"});
+    CheckHas(check_single_line_hint(syn_import), "import/export");
+
+    const auto syn_bad = h.Code("const broken = ;");
+    CheckStop(syn_bad, ErrorCode::kToolExecutionFailed, "script_error",
+              {"SyntaxError"});
+    CheckHas(check_single_line_hint(syn_bad), "async function body");
+
+    // (b) Valid codemode scripts remain unaffected (exact output, no Hint).
+    h.Write("valid.txt", "ok-line\n");
+    const auto ok_ret = h.Code("return { sum: 21 + 21 };");
+    REQUIRE(ok_ret.success);
+    CHECK(StripCodemodeHeader(ok_ret.content) == "{\n  \"sum\": 42\n}");
+    CheckLacks(ok_ret.content, "Hint:");
+
+    const auto ok_tool = h.Code(
+        "const txt = await tools.read({ path: 'valid.txt' });\n"
+        "text(txt);");
+    REQUIRE(ok_tool.success);
+    CHECK(StripCodemodeHeader(ok_tool.content) == "ok-line");
+    CheckLacks(ok_tool.content, "Hint:");
+  }
 }

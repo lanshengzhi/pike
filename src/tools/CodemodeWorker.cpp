@@ -188,16 +188,27 @@ constexpr std::string_view kPreludeSource = R"JS(
 
   // Single-pass build of `tools`, suggestion index, and `ALL_TOOLS`.
   const rawToolsTarget = createObj(null);
-  const suggestionNames = [], pendingAliases = [], allToolsList = [];
-  const seenSuggestion = new SetCtor();
+  const suggestionNames = [], availableJsNames = [], pendingAliases = [], allToolsList = [];
+  const seenSuggestion = new SetCtor(), seenAvailableJs = new SetCtor();
   const addSuggestion = (name) => {
     if (typeof name === "string" && name.length > 0 && !seenSuggestion.has(name)) {
       seenSuggestion.add(name);
       suggestionNames.push(name);
     }
   };
+  const addAvailableJs = (name) => {
+    if (typeof name === "string" && name.length > 0 && !seenAvailableJs.has(name)) {
+      seenAvailableJs.add(name);
+      availableJsNames.push(name);
+    }
+  };
   const makeToolFn = (rawName) => freeze((args) => {
-    const s = args === undefined ? "{}" : stringify(args);
+    let s;
+    try {
+      s = args === undefined ? "{}" : stringify(args);
+    } catch (err) {
+      return PromiseCtor.reject(new TypeErrorCtor("tools." + rawName + ": arguments must be JSON-serializable: " + formatValue(err, false)));
+    }
     return __callTool(rawName, typeof s === "string" ? s : "null");
   });
 
@@ -242,6 +253,7 @@ constexpr std::string_view kPreludeSource = R"JS(
       defineRO(rawToolsTarget, rawName, makeToolFn(rawName), true);
       if (typeof entry.js_name === "string" && entry.js_name) addSuggestion(entry.js_name);
       addSuggestion(rawName);
+      addAvailableJs(jsName);
       registerComparable(comparableToolMap, ambiguousToolNames, rawName, rawName);
       if (jsName !== rawName) registerComparable(comparableToolMap, ambiguousToolNames, jsName, rawName);
     }
@@ -530,9 +542,9 @@ constexpr std::string_view kPreludeSource = R"JS(
       if (suggestions.length > 0) {
         throw new TypeErrorCtor("Unknown tool '" + prop + "'. Did you mean: " + suggestions.join(", ") + "? await api(\"" + prop + "\") shows matching APIs.");
       }
-      const preview = suggestionNames.slice(0, 10);
+      const preview = availableJsNames.slice(0, 10);
       const suffix = preview.length > 0
-        ? " Available tools: " + preview.join(", ") + (suggestionNames.length > 10 ? ", ..." : "")
+        ? " Available tools: " + preview.join(", ") + (availableJsNames.length > 10 ? ", ..." : ".")
         : " No callable tools are available.";
       throw new TypeErrorCtor("Unknown tool '" + prop + "'." + suffix + " await api(\"" + prop + "\") shows matching APIs.");
     },
@@ -2123,6 +2135,29 @@ WorkerCompleteWire ExecuteScript(
     cached_prelude_bc = std::move(*compiled);
   }
   const auto& prelude_bc = *cached_prelude_bc;
+
+  {
+    std::string_view trimmed_code{start.code};
+    while (!trimmed_code.empty() &&
+           (trimmed_code.front() == ' ' || trimmed_code.front() == '\t' ||
+            trimmed_code.front() == '\n' || trimmed_code.front() == '\r')) {
+      trimmed_code.remove_prefix(1U);
+    }
+    if (trimmed_code.starts_with("```")) {
+      SetScriptError(
+          reply,
+          ExtractedException{
+              .message =
+                  "SyntaxError: markdown code fences (```) are not allowed",
+              .stack = "    at " + std::string{kScriptFilename} + ":1",
+          });
+      clean_for_reuse = state.pending_host_frames.empty() && !state.cancelled &&
+                        !state.timed_out && !state.call_limit_exceeded &&
+                        !state.alloc_state.oom_triggered;
+      pending_frames = std::move(state.pending_host_frames);
+      return reply;
+    }
+  }
 
   std::string wrapped_code;
   wrapped_code.reserve(start.code.size() + 40U);

@@ -1642,6 +1642,17 @@ codemode::HostReply GateRejectionToHostReply(
 }
 
 template <typename ImplT>
+std::string AppendCompactSignatureHint(const ImplT& impl,
+                                       std::string_view tool_name,
+                                       std::string message) {
+  if (const auto view = ResolveToolView(impl, tool_name); view.has_value()) {
+    message += "\nExpected signature: tools.";
+    message += RenderToolSignature(*view, 1200U, /*compact=*/true);
+  }
+  return message;
+}
+
+template <typename ImplT>
 pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
     pike::WeakHandle<ImplT> owner, NestedOnlyToolKind kind, ToolCallRequest req,
     std::string parent_call_id, pike::CancelToken token,
@@ -1658,8 +1669,10 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
     case NestedOnlyToolKind::kReadMany: {
       auto parsed = detail::ValidateReadManyArguments(req.arguments);
       if (!parsed.has_value()) {
-        co_return codemode::HostReply{.ok = false,
-                                      .value = parsed.error().message};
+        co_return codemode::HostReply{
+            .ok = false,
+            .value = AppendCompactSignatureHint(
+                *impl, req.name, std::move(parsed.error().message))};
       }
       std::vector<std::string> resolved_paths;
       resolved_paths.reserve(parsed->paths.size());
@@ -1700,8 +1713,10 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
     case NestedOnlyToolKind::kEditMany: {
       auto parsed = detail::ValidateEditManyArguments(req.arguments);
       if (!parsed.has_value()) {
-        co_return codemode::HostReply{.ok = false,
-                                      .value = parsed.error().message};
+        co_return codemode::HostReply{
+            .ok = false,
+            .value = AppendCompactSignatureHint(
+                *impl, req.name, std::move(parsed.error().message))};
       }
       std::vector<std::string> resolved_paths;
       resolved_paths.reserve(parsed->files.size());
@@ -1813,17 +1828,6 @@ std::optional<std::string> ResolveUniqueDynamicComparable(
 }
 
 template <typename ImplT>
-std::string AppendCompactSignatureHint(const ImplT& impl,
-                                       std::string_view tool_name,
-                                       std::string message) {
-  if (const auto view = ResolveToolView(impl, tool_name); view.has_value()) {
-    message += "\nExpected signature: tools.";
-    message += RenderToolSignature(*view, 1200U, /*compact=*/true);
-  }
-  return message;
-}
-
-template <typename ImplT>
 pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     pike::WeakHandle<ImplT> owner, ToolCallRequest req,
     std::string parent_call_id, BashSessionEnv bash_env,
@@ -1897,7 +1901,8 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     validated = {.request = req, .spec = spec, .args = std::move(*checked)};
   } else if (const DynamicTool* dyn = impl->FindDynamic(req.name)) {
     if (const pike::Status arg_ok =
-            detail::ValidateDynamicArgumentsJson(req.name, req.arguments);
+            detail::ValidateDynamicArgumentsAgainstSchema(
+                req.name, req.arguments, dyn->schema.parameters_json);
         !arg_ok.has_value()) {
       co_return err_reply(AppendCompactSignatureHint(
           *impl, req.name, std::move(arg_ok.error().message)));
