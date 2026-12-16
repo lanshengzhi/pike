@@ -1,5 +1,6 @@
 #include "TestDsl.hpp"
 #include "pike/cli/PrintMode.hpp"
+#include "pike/support/ImageUtils.hpp"
 #include "pike/tui/TuiApp.hpp"
 
 #include <array>

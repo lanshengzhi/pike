@@ -87,6 +87,11 @@ class SessionChannel {
     // instead of creating a per-session HttpClient. Caller must keep it alive
     // until the SessionChannel is destroyed.
     pike::HttpClient* shared_http_client{nullptr};
+    // Optional non-owning ModelRuntime (only valid with OpenOnLoop). When
+    // provided, reuses the caller's in-process ModelRuntime instead of opening
+    // a new runtime from disk/env. Caller must keep it alive until the
+    // SessionChannel is destroyed.
+    pike::ai::ModelRuntime* shared_model_runtime{nullptr};
   };
 
   using ModelCycleResult = pike::session::SessionCoordinator::ModelCycleResult;

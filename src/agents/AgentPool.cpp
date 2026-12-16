@@ -181,6 +181,21 @@ struct AgentPool::Impl {
     active.clear();
     pending.clear();
     explore_pending.clear();
+    if (async_explore_active) {
+      async_explore_active = false;
+      draining = false;
+      active_explore_options = nullptr;
+      active_explore_options_storage.reset();
+      explore_results.clear();
+      const pike::OpId op = std::exchange(async_explore_op, 0);
+      auto cb = std::move(async_explore_on_complete);
+      async_explore_on_complete = {};
+      if (op != 0) loop.Complete(op);
+      if (cb) {
+        cb(pike::Fail(pike::ErrorCode::kCancelled,
+                      "agent pool destroyed before fan-out completed"));
+      }
+    }
   }
 
   Impl(const Impl&) = delete;
@@ -228,6 +243,9 @@ struct AgentPool::Impl {
       ++stats.warm_groups_completed;
     }
     if (drain_op != 0) loop.Complete(drain_op);
+    if (async_explore_active && !in_cancel_all) {
+      AdvanceAsyncExplore();
+    }
   }
 
   void StartWarmGate(const std::string& group) {
@@ -359,6 +377,9 @@ struct AgentPool::Impl {
     }
     MaybeMarkGroupWarm(slot.warm_group);
     if (drain_op != 0) loop.Complete(drain_op);
+    if (async_explore_active && !in_cancel_all) {
+      AdvanceAsyncExplore();
+    }
   }
 
   void OnChannelEvent(Active& slot,
@@ -558,8 +579,8 @@ struct AgentPool::Impl {
     return std::move(results);
   }
 
-  pike::Result<ExploreReport> RunReadOnlyFanOut(
-      std::vector<ExploreTask> tasks, ExploreOptions explore_options) {
+  pike::Result<std::size_t> PrepareExploreFanOut(
+      std::vector<ExploreTask>& tasks, const ExploreOptions& explore_options) {
     if (draining) {
       return pike::Fail(pike::ErrorCode::kBusy,
                         "agent pool is already draining");
@@ -572,7 +593,7 @@ struct AgentPool::Impl {
       return pike::Fail(pike::ErrorCode::kCancelled,
                         "agent pool cancellation is in progress");
     }
-    if (tasks.empty()) return ExploreReport{};
+    if (tasks.empty()) return std::size_t{0};
 
     std::unordered_set<std::string> branch_ids;
     branch_ids.reserve(tasks.size());
@@ -609,21 +630,17 @@ struct AgentPool::Impl {
       explore_pending.push_back(
           QueuedExplore{.index = i, .task = std::move(tasks[i])});
     }
-    active_explore_options = &explore_options;
+    active_explore_options_storage = explore_options;
+    active_explore_options = &*active_explore_options_storage;
     draining = true;
+    return concurrency_limit;
+  }
 
-    const pike::Status st =
-        PumpUntilDrained(concurrency_limit, /*is_explore=*/true);
-
+  ExploreReport FinalizeExploreReport() {
     draining = false;
     active_explore_options = nullptr;
+    active_explore_options_storage.reset();
     explore_pending.clear();
-    if (!st) {
-      active.clear();
-      explore_results.clear();
-      cancel_requested = false;
-      return std::unexpected(st.error());
-    }
     cancel_requested = false;
 
     ExploreReport report{};
@@ -646,8 +663,114 @@ struct AgentPool::Impl {
     return report;
   }
 
+  void CleanupFailedExplore() {
+    draining = false;
+    active_explore_options = nullptr;
+    active_explore_options_storage.reset();
+    explore_pending.clear();
+    active.clear();
+    explore_results.clear();
+    cancel_requested = false;
+  }
+
+  void FinishAsyncExplore(pike::Status st) {
+    if (!async_explore_active) return;
+    async_explore_active = false;
+    const pike::OpId op = std::exchange(async_explore_op, 0);
+    auto cb = std::move(async_explore_on_complete);
+    async_explore_on_complete = {};
+
+    if (!st) {
+      CleanupFailedExplore();
+      if (op != 0) loop.Complete(op);
+      if (cb) cb(std::unexpected(st.error()));
+      return;
+    }
+
+    ExploreReport report = FinalizeExploreReport();
+    if (op != 0) loop.Complete(op);
+    if (cb) cb(std::move(report));
+  }
+
+  void AdvanceAsyncExplore() {
+    if (!async_explore_active || in_advance_async_explore || in_cancel_all) {
+      return;
+    }
+    in_advance_async_explore = true;
+    const auto weak = lifetime.Weak();
+    while (true) {
+      const std::size_t pending_before = explore_pending.size();
+      const std::size_t active_before = active.size();
+      StartAvailable(async_explore_concurrency, /*is_explore=*/true);
+      ReapFinished();
+      if (!weak.Alive()) return;
+      if (active.empty() && explore_pending.empty()) {
+        in_advance_async_explore = false;
+        FinishAsyncExplore(pike::Ok());
+        return;
+      }
+      if (cancel_requested || explore_pending.empty() ||
+          active.size() >= async_explore_concurrency ||
+          (explore_pending.size() == pending_before &&
+           active.size() == active_before)) {
+        break;
+      }
+    }
+    in_advance_async_explore = false;
+  }
+
+  pike::Result<ExploreReport> RunReadOnlyFanOut(
+      std::vector<ExploreTask> tasks, ExploreOptions explore_options) {
+    PIKE_ASSIGN_OR_RETURN(const std::size_t concurrency_limit,
+                          PrepareExploreFanOut(tasks, explore_options));
+    if (explore_pending.empty()) return ExploreReport{};
+
+    const pike::Status st =
+        PumpUntilDrained(concurrency_limit, /*is_explore=*/true);
+    if (!st) {
+      CleanupFailedExplore();
+      return std::unexpected(st.error());
+    }
+    return FinalizeExploreReport();
+  }
+
+  pike::AsyncOp StartReadOnlyFanOut(
+      std::vector<ExploreTask> tasks, ExploreOptions explore_options,
+      std::move_only_function<void(pike::Result<ExploreReport>)> on_complete) {
+    auto prepared = PrepareExploreFanOut(tasks, explore_options);
+    if (!prepared.has_value()) {
+      if (on_complete) on_complete(std::unexpected(prepared.error()));
+      return {};
+    }
+    if (explore_pending.empty()) {
+      if (on_complete) on_complete(ExploreReport{});
+      return {};
+    }
+
+    async_explore_active = true;
+    async_explore_concurrency = *prepared;
+    async_explore_on_complete = std::move(on_complete);
+    async_explore_op = loop.CreateOp();
+
+    AdvanceAsyncExplore();
+    if (!async_explore_active) return {};
+
+    const auto weak = lifetime.Weak();
+    const pike::OpId op = async_explore_op;
+    return pike::AsyncOp{
+        .op = op,
+        .cancel =
+            [weak]() {
+              if (Impl* self = weak.Get(); self != nullptr) {
+                self->CancelAll();
+              }
+            },
+    };
+  }
+
   void CancelAll() {
     if (pending.empty() && explore_pending.empty() && active.empty()) return;
+    in_cancel_all = true;
     cancel_requested = true;
     warm_timers.clear();
     for (auto& task : pending) {
@@ -670,7 +793,9 @@ struct AgentPool::Impl {
             pike::session::SessionCommand{pike::session::InterruptRun{}});
       }
     }
+    in_cancel_all = false;
     if (active.empty() && drain_op != 0) loop.Complete(drain_op);
+    if (async_explore_active) AdvanceAsyncExplore();
   }
 
   pike::EventLoop& loop;
@@ -681,6 +806,7 @@ struct AgentPool::Impl {
   std::vector<std::unique_ptr<Active>> active{};
   std::vector<AgentResult> results{};
   std::vector<ExploreBranchResult> explore_results{};
+  std::optional<ExploreOptions> active_explore_options_storage{};
   const ExploreOptions* active_explore_options{nullptr};
   std::unordered_set<std::string> ids{};
   std::unordered_map<std::string, WarmState> warm_states{};
@@ -689,6 +815,13 @@ struct AgentPool::Impl {
   pike::OpId drain_op{0};
   bool draining{false};
   bool cancel_requested{false};
+  bool async_explore_active{false};
+  bool in_advance_async_explore{false};
+  bool in_cancel_all{false};
+  std::size_t async_explore_concurrency{0};
+  pike::OpId async_explore_op{0};
+  std::move_only_function<void(pike::Result<ExploreReport>)>
+      async_explore_on_complete{};
 };
 
 AgentPool::AgentPool(pike::EventLoop& loop, AgentPoolOptions options)
@@ -706,6 +839,13 @@ pike::Result<std::vector<AgentResult>> AgentPool::Drain() {
 pike::Result<ExploreReport> AgentPool::RunReadOnlyFanOut(
     std::vector<ExploreTask> tasks, ExploreOptions explore_options) {
   return impl_->RunReadOnlyFanOut(std::move(tasks), std::move(explore_options));
+}
+
+pike::AsyncOp AgentPool::StartReadOnlyFanOut(
+    std::vector<ExploreTask> tasks, ExploreOptions explore_options,
+    std::move_only_function<void(pike::Result<ExploreReport>)> on_complete) {
+  return impl_->StartReadOnlyFanOut(
+      std::move(tasks), std::move(explore_options), std::move(on_complete));
 }
 
 void AgentPool::CancelAll() { impl_->CancelAll(); }

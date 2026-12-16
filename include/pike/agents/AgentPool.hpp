@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -127,6 +128,13 @@ class AgentPool {
   // output ordering matching the input task vector.
   [[nodiscard]] pike::Result<ExploreReport> RunReadOnlyFanOut(
       std::vector<ExploreTask> tasks, ExploreOptions explore_options = {});
+  // Asynchronous counterpart to RunReadOnlyFanOut() that drives all branches on
+  // the caller's EventLoop via callbacks without calling EventLoop::RunUntil().
+  // Safe to invoke from inside an active RunUntil() pump (such as
+  // ToolPipeline::ExecuteBatch) and cancellable via the returned AsyncOp.
+  [[nodiscard]] pike::AsyncOp StartReadOnlyFanOut(
+      std::vector<ExploreTask> tasks, ExploreOptions explore_options,
+      std::move_only_function<void(pike::Result<ExploreReport>)> on_complete);
   // Interrupts active Prompt Runs and marks queued tasks Aborted.
   void CancelAll();
   [[nodiscard]] AgentPoolStats Stats() const noexcept;

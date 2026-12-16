@@ -291,6 +291,7 @@ struct DynamicTool {
   std::optional<std::string> mcp_server{};
   std::optional<std::string> mcp_tool_name{};
   bool read_only{false};
+  bool default_active{true};
   std::optional<std::string> output_schema_json{};
   std::function<pike::AsyncOp(const ToolCallRequest&, CompletionCallback)>
       start{};

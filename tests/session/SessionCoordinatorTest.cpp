@@ -1,5 +1,6 @@
 #include "McpHttpFixtures.hpp"
 #include "TestDsl.hpp"
+#include "pike/config/AgentPaths.hpp"
 #include "pike/support/ImageUtils.hpp"
 
 #include <unistd.h>
