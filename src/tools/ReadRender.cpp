@@ -4,9 +4,16 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StrFormat.hpp"
+#include "pike/support/StringUtils.hpp"
+#include "pike/support/UniqueFd.hpp"
+#include "pike/support/Utf8.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -20,7 +27,154 @@ namespace pike::tools::read_kernel {
 
 namespace {
 
-constexpr std::string_view kLineArrow = "\xE2\x86\x92";
+constexpr std::uint64_t kSymbolScanMaxBytes = std::uint64_t{512} * 1024U;
+constexpr std::size_t kSymbolMaxEntries = 12U;
+constexpr std::size_t kSymbolMaxSigBytes = 36U;
+constexpr std::size_t kSymbolMaxNoteBytes = 420U;
+
+constexpr std::array<std::string_view, 17> kSymbolDefPrefixes = {{
+    "export function ",
+    "export class ",
+    "export interface ",
+    "export type ",
+    "async def ",
+    "pub struct ",
+    "pub enum ",
+    "pub fn ",
+    "namespace ",
+    "interface ",
+    "function ",
+    "struct ",
+    "class ",
+    "enum ",
+    "func ",
+    "def ",
+    "fn ",
+}};
+
+bool HasAtMostOneIndentLevel(std::string_view line,
+                             std::size_t& out_indent_len) noexcept {
+  std::size_t spaces = 0U;
+  std::size_t tabs = 0U;
+  std::size_t i = 0U;
+  while (i < line.size()) {
+    if (line[i] == ' ') {
+      ++spaces;
+      ++i;
+    } else if (line[i] == '\t') {
+      ++tabs;
+      ++i;
+    } else {
+      break;
+    }
+  }
+  out_indent_len = i;
+  if (tabs == 0U) return spaces <= 4U;
+  if (spaces == 0U) return tabs <= 1U;
+  return false;
+}
+
+bool MatchesSymbolDefPrefix(std::string_view trimmed) noexcept {
+  for (const std::string_view prefix : kSymbolDefPrefixes) {
+    if (trimmed.starts_with(prefix)) return true;
+  }
+  return false;
+}
+
+std::string FormatCompactSignature(std::string_view trimmed) {
+  std::string collapsed;
+  collapsed.reserve(std::min(trimmed.size(), kSymbolMaxSigBytes + 8U));
+  bool prev_space = false;
+  for (const char ch : trimmed) {
+    if (ch == ' ' || ch == '\t') {
+      if (!prev_space && !collapsed.empty()) {
+        collapsed.push_back(' ');
+        prev_space = true;
+      }
+    } else {
+      collapsed.push_back(ch);
+      prev_space = false;
+    }
+  }
+  while (!collapsed.empty() &&
+         (collapsed.back() == ' ' || collapsed.back() == '{' ||
+          collapsed.back() == ':' || collapsed.back() == ';')) {
+    collapsed.pop_back();
+  }
+  if (collapsed.size() > kSymbolMaxSigBytes) {
+    const std::size_t cut =
+        pike::utf8::SafeCutHead(collapsed, kSymbolMaxSigBytes);
+    collapsed.resize(cut);
+    while (!collapsed.empty() && collapsed.back() == ' ') {
+      collapsed.pop_back();
+    }
+  }
+  return SanitizeUtf8(collapsed);
+}
+
+std::string ExtractRemainingSymbolsJumpMap(const std::string& canonical_path,
+                                           std::int64_t last_shown_line) {
+  if (canonical_path.empty() || last_shown_line < 1) return {};
+  const int raw_fd = ::open(canonical_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (raw_fd < 0) return {};
+  pike::UniqueFd fd{raw_fd};
+
+  std::string buf;
+  buf.reserve(std::min<std::size_t>(kSymbolScanMaxBytes, 65536U));
+  std::array<char, 16384> chunk{};
+  while (buf.size() < kSymbolScanMaxBytes) {
+    const std::size_t want =
+        std::min<std::size_t>(chunk.size(), kSymbolScanMaxBytes - buf.size());
+    const ssize_t n = ::read(fd.Get(), chunk.data(), want);
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return {};
+    }
+    buf.append(chunk.data(), static_cast<std::size_t>(n));
+  }
+  if (buf.empty()) return {};
+
+  constexpr std::string_view kPrefix = "[Remaining symbols: ";
+  constexpr std::string_view kSuffix = "]";
+  std::string out{kPrefix};
+  std::size_t count = 0U;
+  std::int64_t line_no = 1;
+  std::size_t pos = 0U;
+  while (pos < buf.size() && count < kSymbolMaxEntries) {
+    const std::size_t nl = buf.find('\n', pos);
+    const std::size_t line_end = nl == std::string::npos ? buf.size() : nl;
+    if (line_no > last_shown_line) {
+      std::string_view line{buf.data() + pos, line_end - pos};
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1U);
+      std::size_t indent_len = 0U;
+      if (HasAtMostOneIndentLevel(line, indent_len)) {
+        const std::string_view trimmed = line.substr(indent_len);
+        if (MatchesSymbolDefPrefix(trimmed)) {
+          const std::string sig = FormatCompactSignature(trimmed);
+          if (!sig.empty()) {
+            const std::string entry =
+                pike::StrCat({"L", std::to_string(line_no), " ", sig});
+            const std::size_t sep_len = count > 0U ? 2U : 0U;
+            if (out.size() + sep_len + entry.size() + kSuffix.size() >
+                kSymbolMaxNoteBytes) {
+              break;
+            }
+            if (count > 0U) out += ", ";
+            out += entry;
+            ++count;
+          }
+        }
+      }
+    }
+    if (nl == std::string::npos) break;
+    pos = nl + 1U;
+    ++line_no;
+  }
+  if (count == 0U) return {};
+  out += kSuffix;
+  return out;
+}
 
 constexpr std::array<std::string_view, 7> kFileKindNames = {
     "regular",     "directory",    "fifo",   "socket",
@@ -173,6 +327,82 @@ std::string FormatTextHeader(const ReadOutcome& outcome,
                        text.has_more ? "truncated" : "end of file", ")"});
 }
 
+std::string FormatRangeFooter(const ReadOutcome& outcome,
+                              const TextProjection& text,
+                              const ReadRequest& req) {
+  if (text.past_eof == PastEofKind::kTailFallback && !text.page.lines.empty()) {
+    const std::uint64_t total = text.total_lines.value_or(0U);
+    if (text.line_numbers_omitted) {
+      const std::uint64_t c = text.page.lines.size();
+      return pike::StrCat({"[offset ", std::to_string(text.requested_offset),
+                           " is past EOF; file has ", std::to_string(total),
+                           " ", Plural(total, "line", "lines"),
+                           " — showing last ", std::to_string(c), " ",
+                           Plural(c, "line", "lines"),
+                           "; line numbers omitted]"});
+    }
+    return pike::StrCat(
+        {"[offset ", std::to_string(text.requested_offset),
+         " is past EOF; file has ", std::to_string(total), " ",
+         Plural(total, "line", "lines"), " — showing lines ",
+         std::to_string(text.page.lines.front().line_number), "-",
+         std::to_string(text.page.lines.back().line_number), "]"});
+  }
+  if (text.line_numbers_omitted) {
+    const std::uint64_t c = text.page.lines.size();
+    const std::string sz = FormatByteSize(outcome.identity.size);
+    return text.has_more
+               ? pike::StrCat({"[Showing ", std::to_string(c), " ",
+                               Plural(c, "line", "lines"), " from tail of ", sz,
+                               " file; line numbers omitted, truncated]"})
+               : pike::StrCat({"[Last ", std::to_string(c), " ",
+                               Plural(c, "line", "lines"), " of ", sz,
+                               " file; line numbers omitted]"});
+  }
+  if (text.page.lines.empty()) {
+    return {};
+  }
+  const std::int64_t first = text.page.lines.front().line_number;
+  const std::int64_t last = text.page.lines.back().line_number;
+  if (text.has_more) {
+    const auto next = NextCursorOf(text.stop);
+    std::string range =
+        text.total_lines.has_value()
+            ? pike::StrCat({"Showing lines ", std::to_string(first), "-",
+                            std::to_string(last), " of ",
+                            std::to_string(*text.total_lines)})
+            : pike::StrCat({"Showing lines ", std::to_string(first), "-",
+                            std::to_string(last), " of ",
+                            FormatByteSize(outcome.identity.size),
+                            " file (scanned ",
+                            FormatByteSize(text.bytes_scanned), " / ",
+                            FormatByteSize(outcome.identity.size), ")"});
+    if (next.has_value()) {
+      return pike::StrCat({"[", range, ". Continue with ",
+                           FormatContinueArgs(*next, req), ".]"});
+    }
+    return pike::StrCat({"[", range,
+                         ". Line exceeded page budget; showing prefix. Inspect "
+                         "full line with bash/jq/python.]"});
+  }
+  if (std::holds_alternative<LineTruncated>(text.stop)) {
+    return "[Line exceeded page budget; showing prefix. Inspect full line with "
+           "bash/jq/python.]";
+  }
+  if (first > 1) {
+    return text.total_lines.has_value()
+               ? pike::StrCat({"[Lines ", std::to_string(first), "-",
+                               std::to_string(last), " of ",
+                               std::to_string(*text.total_lines),
+                               " (end of file).]"})
+               : pike::StrCat({"[Lines ", std::to_string(first), "-",
+                               std::to_string(last), " of ",
+                               FormatByteSize(outcome.identity.size),
+                               " file (end of file).]"});
+  }
+  return {};
+}
+
 std::string FormatContinuationFooter(
     const PageStop& stop, const ReadRequest& req, std::string_view label,
     std::optional<std::pair<std::uint64_t, std::uint64_t>> unknown_scan = {}) {
@@ -317,20 +547,14 @@ pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
             return out;
           },
           [&](const TextProjection& text) -> pike::Result<std::string> {
-            std::string out = FormatTextHeader(outcome, text, path);
             if (text.past_eof == PastEofKind::kAtEof ||
                 std::holds_alternative<EmptyFile>(text.stop)) {
-              return out;
+              return FormatTextHeader(outcome, text, path);
             }
+            std::string out;
             if (!text.page.lines.empty()) {
-              out.push_back('\n');
-              out.reserve(out.size() + text.page.arena.size() +
-                          text.page.lines.size() * 10U);
+              out.reserve(text.page.arena.size() + text.page.lines.size());
               for (const LineSlice& s : text.page.lines) {
-                if (!text.line_numbers_omitted) {
-                  out += std::to_string(s.line_number);
-                  out.append(kLineArrow);
-                }
                 out.append(text.page.arena, s.byte_offset, s.byte_len);
                 if (s.soft_truncated_kept_chars > 0U) {
                   pike::StrAppend(
@@ -341,16 +565,28 @@ pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
                 out.push_back('\n');
               }
             }
-            const auto unknown_scan =
-                !text.total_lines.has_value()
-                    ? std::optional<std::pair<
-                          std::uint64_t, std::uint64_t>>{{text.bytes_scanned,
-                                                          outcome.identity
-                                                              .size}}
-                    : std::nullopt;
+            const bool is_full_from_start =
+                text.past_eof == PastEofKind::kNone &&
+                !text.line_numbers_omitted && !text.has_more &&
+                !text.page.lines.empty() &&
+                text.page.lines.front().line_number == 1;
+            const std::string range_footer =
+                is_full_from_start &&
+                        !std::holds_alternative<LineTruncated>(text.stop)
+                    ? std::string{}
+                    : FormatRangeFooter(outcome, text, req);
+            std::string symbols_footer;
+            if (!text.page.lines.empty() &&
+                text.page.lines.front().line_number == 1 && text.has_more &&
+                !text.line_numbers_omitted && !outcome.canonical_path.empty() &&
+                outcome.identity.size <= kSymbolScanMaxBytes &&
+                text.encoding == TextEncoding::kUtf8) {
+              symbols_footer = ExtractRemainingSymbolsJumpMap(
+                  outcome.canonical_path, text.page.lines.back().line_number);
+            }
             for (const std::string& footer : {
-                     FormatContinuationFooter(text.stop, req, "Line",
-                                              unknown_scan),
+                     range_footer,
+                     symbols_footer,
                      FormatTextNotes(outcome, text),
                  }) {
               if (!footer.empty()) {

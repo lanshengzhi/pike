@@ -710,38 +710,68 @@ std::string MaybeStoreOverflowReturn(
     const ScriptRunResult& result, const bash_kernel::BashOutputSummary& shaped,
     const RenderOptions& options,
     std::map<std::string, std::optional<std::string>>& committed_store_writes) {
-  if (!shaped.truncated || !result.return_value.has_value() ||
-      result.return_value->empty() ||
-      (result.return_value->front() != '{' &&
-       result.return_value->front() != '[') ||
-      result.return_value->size() > kMaxStoreValueBytes) {
+  if (!shaped.truncated) {
     return {};
   }
-  auto parsed_overflow = pike::json::ParseDoc(*result.return_value);
-  if (!parsed_overflow.has_value()) {
-    return {};
-  }
-  constexpr std::string_view kOverflowKey = "_overflow";
-  std::map<std::string, std::string> projected_store = options.initial_store;
-  for (const auto& [k, v] : committed_store_writes) {
-    if (v.has_value()) {
-      projected_store[k] = *v;
+  constexpr std::size_t kMaxOverflowParseBytes = std::size_t{2} * 1024U * 1024U;
+  if (result.return_value.has_value() && !result.return_value->empty() &&
+      (result.return_value->front() == '{' ||
+       result.return_value->front() == '[')) {
+    const std::size_t sz = result.return_value->size();
+    if (sz <= kMaxStoreValueBytes) {
+      auto parsed_overflow = pike::json::ParseDoc(*result.return_value);
+      if (parsed_overflow.has_value()) {
+        const std::string summary =
+            SummarizeJsonSchema(parsed_overflow->Root());
+        constexpr std::string_view kOverflowKey = "_overflow";
+        std::map<std::string, std::string> projected_store =
+            options.initial_store;
+        for (const auto& [k, v] : committed_store_writes) {
+          if (v.has_value()) {
+            projected_store[k] = *v;
+          } else {
+            projected_store.erase(k);
+          }
+        }
+        projected_store[std::string{kOverflowKey}] = *result.return_value;
+        std::size_t total_store_bytes = 0U;
+        for (const auto& [k, v] : projected_store) {
+          total_store_bytes += k.size() + v.size();
+        }
+        if (total_store_bytes <= kMaxStoreTotalBytes) {
+          committed_store_writes[std::string{kOverflowKey}] =
+              *result.return_value;
+          return "[Full JSON return (" + std::to_string(sz) +
+                 " bytes) saved to Script Store: load(\"_overflow\") | "
+                 "schema: " +
+                 summary + "]";
+        }
+        return "[Oversized JSON return (" + std::to_string(sz) +
+               " bytes) exceeded Script Store cap | schema: " + summary +
+               " \xE2\x80\x94 filter/map/slice inside script before returning]";
+      }
+    } else if (sz <= kMaxOverflowParseBytes) {
+      auto parsed_overflow = pike::json::ParseDoc(*result.return_value);
+      if (parsed_overflow.has_value()) {
+        return "[Oversized JSON return (" + std::to_string(sz) +
+               " bytes) exceeded Script Store cap | schema: " +
+               SummarizeJsonSchema(parsed_overflow->Root()) +
+               " \xE2\x80\x94 filter/map/slice inside script before returning]";
+      }
     } else {
-      projected_store.erase(k);
+      const std::string_view kind_summary = result.return_value->front() == '['
+                                                ? "Array (unparsed, >2 MiB)"
+                                                : "Object (unparsed, >2 MiB)";
+      return "[Oversized JSON return (" + std::to_string(sz) +
+             " bytes) exceeded Script Store cap | schema: " +
+             std::string{kind_summary} +
+             " \xE2\x80\x94 filter/map/slice inside script before returning]";
     }
   }
-  projected_store[std::string{kOverflowKey}] = *result.return_value;
-  std::size_t total_store_bytes = 0U;
-  for (const auto& [k, v] : projected_store) {
-    total_store_bytes += k.size() + v.size();
-  }
-  if (total_store_bytes > kMaxStoreTotalBytes) {
-    return {};
-  }
-  committed_store_writes[std::string{kOverflowKey}] = *result.return_value;
-  return "[Full JSON return (" + std::to_string(result.return_value->size()) +
-         " bytes) saved to Script Store: load(\"_overflow\") | schema: " +
-         SummarizeJsonSchema(parsed_overflow->Root()) + "]";
+  return "[Oversized script output (" + std::to_string(shaped.total_bytes) +
+         " bytes, " + std::to_string(shaped.total_lines) +
+         " lines) truncated \xE2\x80\x94 filter/slice inside script before "
+         "returning]";
 }
 
 std::string_view ImageExtensionForMime(std::string_view mime) noexcept {

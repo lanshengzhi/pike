@@ -871,7 +871,7 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
     }
   }
   for (const auto& entry : dynamic_tools) {
-    if (entry->exposure == ToolExposure::kDirect && entry->default_active) {
+    if (entry->exposure == ToolExposure::kDirect) {
       base.push_back(entry->schema.name);
     }
   }
@@ -1629,15 +1629,13 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
 
   const std::string name = tool.schema.name;
   const ToolExposure exposure = tool.exposure;
-  const bool default_active = tool.default_active;
   impl_->dynamic_tools.push_back(
       std::make_unique<DynamicTool>(std::move(tool)));
 
   if (exposure != ToolExposure::kHidden &&
       exposure != ToolExposure::kCodemode && !impl_->selection.no_tools &&
       !impl_->IsExcludedBySelection(name)) {
-    bool should_activate =
-        (exposure == ToolExposure::kDirect && default_active);
+    bool should_activate = (exposure == ToolExposure::kDirect);
     if (const auto& cli_opt = impl_->selection.cli_tools;
         cli_opt.has_value() && !cli_opt->empty()) {
       const auto& cli = *cli_opt;

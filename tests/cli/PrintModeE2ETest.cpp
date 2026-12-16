@@ -542,21 +542,21 @@ TEST_CASE("Print mode E2E: --mode json events, codemode, and wire api") {
     CHECK(def.exit_code == 0);
     const auto def_req = ReadJsonFile(fx.captures.Path() + "/request-0.json");
     REQUIRE(def_req.has_value());
-    CHECK_FALSE(has_tool(*def_req, "codemode"));
+    CHECK(has_tool(*def_req, "codemode"));
     CHECK(has_tool(*def_req, "read"));
     CHECK(has_tool(*def_req, "grep"));
     CHECK(has_tool(*def_req, "find"));
 
-    TempDir opt_in_cap;
-    const auto opt_in =
-        RunPike({"--no-session", "--tools", "+codemode", "-p", "hi"},
+    TempDir opt_out_cap;
+    const auto opt_out =
+        RunPike({"--no-session", "--tools", "-codemode", "-p", "hi"},
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
-                 "PIKE_MOCK_CAPTURE_DIR=" + opt_in_cap.Path()},
+                 "PIKE_MOCK_CAPTURE_DIR=" + opt_out_cap.Path()},
                 fx.workspace.Path());
-    CHECK(opt_in.exit_code == 0);
-    const auto opt_req = ReadJsonFile(opt_in_cap.Path() + "/request-0.json");
+    CHECK(opt_out.exit_code == 0);
+    const auto opt_req = ReadJsonFile(opt_out_cap.Path() + "/request-0.json");
     REQUIRE(opt_req.has_value());
-    CHECK(has_tool(*opt_req, "codemode"));
+    CHECK_FALSE(has_tool(*opt_req, "codemode"));
 
     TempDir excl_cap;
     const auto excl =

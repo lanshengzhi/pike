@@ -62,14 +62,9 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
     CHECK_FALSE(bad_zero_limit.success);
     CHECK(bad_zero_limit.error.code == ErrorCode::kToolValidationFailed);
 
-    const auto fd = CheckReadOk(f, R"({"path":"  notes.txt  ","offset":0})",
-                                "File: notes.txt (", "end_of_file",
-                                {"\n1\xE2\x86\x92"
-                                 "alpha\n2\xE2\x86\x92"
-                                 "beta\n3\xE2\x86\x92"
-                                 "gamma\n4\xE2\x86\x92"
-                                 "delta\n"},
-                                {"[Note:"});
+    const auto fd = CheckReadOk(
+        f, R"({"path":"  notes.txt  ","offset":0})", "alpha\n", "end_of_file",
+        {"alpha\nbeta\ngamma\ndelta\n"}, {"File:", "\xE2\x86\x92", "[Note:"});
     const auto& id = RequireField(fd, "file_identity");
     REQUIRE(id.IsObject());
     CHECK(id.Contains("dev"));
@@ -84,13 +79,12 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
         {{"start_line", 1U}, {"end_line", 4U}, {"total_lines", 4U}});
     CHECK_FALSE(fd.Contains("content"));
 
-    const auto pd =
-        CheckReadOk(f, R"({"path":"notes.txt","offset":2,"limit":2})",
-                    "File: notes.txt (", "line_limit_reached",
-                    {"\n2\xE2\x86\x92"
-                     "beta\n3\xE2\x86\x92"
-                     "gamma\n"},
-                    {"1\xE2\x86\x92", "4\xE2\x86\x92"});
+    const auto pd = CheckReadOk(
+        f, R"({"path":"notes.txt","offset":2,"limit":2})", "beta\n",
+        "line_limit_reached",
+        {"beta\ngamma\n",
+         "[Showing lines 2-3 of 4. Continue with offset=4, limit=2.]"},
+        {"alpha\n", "delta\n", "\xE2\x86\x92"});
     CheckUintFields(
         RequireField(pd, "range_returned"),
         {{"start_line", 2U}, {"end_line", 3U}, {"total_lines", 4U}});
@@ -98,9 +92,8 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
     CHECK(cur.GetString("path") == "notes.txt");
     CheckUintFields(cur, {{"offset", 4U}, {"limit", 2U}});
 
-    (void)CheckReadOk(f, R"({"path":"bare.txt"})", "File: bare.txt (",
-                      "end_of_file",
-                      {"\n1\xE2\x86\x92one\n2\xE2\x86\x92two\n"});
+    (void)CheckReadOk(f, R"({"path":"bare.txt"})", "one\n", "end_of_file",
+                      {"one\ntwo\n"}, {"File:", "\xE2\x86\x92"});
   }
 
   SUBCASE("empty files and soft past-EOF semantics") {
@@ -140,11 +133,10 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
         {R"({"path":"notes.txt","offset":5})", "File: notes.txt (",
          "end_of_file", "at_eof", "", true, false, 0U, 4U},
         {R"({"path":"notes.txt","offset":99})",
-         "File: notes.txt (",
+         "alpha\n",
          "end_of_file",
          "tail_fallback",
-         "4\xE2\x86\x92"
-         "delta\n",
+         "delta\n[offset 99 is past EOF; file has 4 lines",
          false,
          false,
          {},
@@ -168,11 +160,10 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
   }
 
   SUBCASE("negative offset tail, large offset, multi-budget caps, long line") {
-    const auto td = CheckReadOk(f, R"({"path":"notes.txt","offset":-2})",
-                                "File: notes.txt (", "end_of_file",
-                                {"\n3\xE2\x86\x92gamma\n4\xE2\x86\x92"
-                                 "delta\n"},
-                                {"2\xE2\x86\x92"});
+    const auto td = CheckReadOk(
+        f, R"({"path":"notes.txt","offset":-2})", "gamma\n", "end_of_file",
+        {"gamma\ndelta\n", "[Lines 3-4 of 4 (end of file).]"},
+        {"beta\n", "\xE2\x86\x92"});
     CheckUintFields(RequireField(td, "range_returned"),
                     {{"start_line", 3U}, {"end_line", 4U}});
 
@@ -185,7 +176,7 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
     f.Write("big_tail.log", big_t);
     const auto big = f.Read(R"({"path":"big_tail.log","offset":-3})");
     REQUIRE(big.success);
-    CHECK(big.content.starts_with("File: big_tail.log ("));
+    CheckHas(big.content, "line numbers omitted]");
     const auto bd = ToolDetails(big);
     CHECK(bd.GetString("page_stop") == "end_of_file");
     CHECK(RequireField(bd, "range_returned").GetBool("line_numbers_omitted") ==
@@ -211,9 +202,10 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
     f.Write("cjk.txt", cjk);
 
     const auto md = CheckReadOk(
-        f, R"({"path":"huge.log","offset":12000,"limit":50})",
-        "File: huge.log (", "line_limit_reached",
-        {"\n12000\xE2\x86\x92row_12000_", "\n12049\xE2\x86\x92row_12049_"});
+        f, R"({"path":"huge.log","offset":12000,"limit":50})", "row_12000_",
+        "line_limit_reached",
+        {"row_12000_", "row_12049_", "Continue with offset=12050, limit=50."},
+        {"\xE2\x86\x92"});
     CheckUintFields(RequireField(md, "range_returned"),
                     {{"start_line", 12000U},
                      {"end_line", 12049U},
@@ -222,9 +214,10 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
                     {{"offset", 12050U}, {"limit", 50U}});
 
     const auto ld = CheckReadOk(
-        f, R"({"path":"many.txt"})", "File: many.txt (", "line_limit_reached",
-        {"\n1\xE2\x86\x92L1\n", "\n2000\xE2\x86\x92L2000\n"},
-        {"\n2001\xE2\x86\x92"});
+        f, R"({"path":"many.txt"})", "L1\n", "line_limit_reached",
+        {"L1\n", "L2000\n",
+         "[Showing lines 1-2000 of 2500. Continue with offset=2001.]"},
+        {"L2001\n", "\xE2\x86\x92"});
     CheckUintFields(
         RequireField(ld, "range_returned"),
         {{"start_line", 1U}, {"end_line", 2000U}, {"total_lines", 2500U}});
@@ -234,8 +227,8 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
          std::array<std::pair<const char*, const char*>, 2>{
              {{"huge.log", "chars"}, {"cjk.txt", "est_tokens"}}}) {
       CAPTURE(path);
-      const auto d =
-          CheckReadOk(f, MakeReadArgs(path), "File: ", "budget_exhausted");
+      const auto d = CheckReadOk(f, MakeReadArgs(path), "", "budget_exhausted",
+                                 {"Continue with offset="}, {"\xE2\x86\x92"});
       CHECK(RequireField(d, "next_read").GetUint64("offset").value_or(0U) > 1U);
       CHECK(RequireField(d, "budget_used").GetUint64(metric).value_or(0U) > 0U);
     }
@@ -258,24 +251,23 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
 
   SUBCASE("UTF-8/16 encodings, line endings, and binary rejection") {
     f.Write("crlf.txt", "\xEF\xBB\xBFhello\r\nworld\r\n");
-    const auto cd = CheckReadOk(
-        f, R"({"path":"crlf.txt"})", "File: crlf.txt (", "end_of_file",
-        {"1\xE2\x86\x92hello\n2\xE2\x86\x92world\n", "[Note:"});
+    const auto cd =
+        CheckReadOk(f, R"({"path":"crlf.txt"})", "hello\n", "end_of_file",
+                    {"hello\nworld\n", "[Note:"}, {"File:", "\xE2\x86\x92"});
     CheckStrFields(cd, {{"encoding", "utf-8"}, {"line_endings", "crlf"}});
     CHECK(cd.GetBool("bom") == true);
 
     f.Write("mixed.txt", "a\r\nb\nc\r");
-    CHECK(CheckReadOk(f, R"({"path":"mixed.txt"})", "File: ", "end_of_file",
+    CHECK(CheckReadOk(f, R"({"path":"mixed.txt"})", "a\n", "end_of_file",
                       {"[Note:"})
               .GetString("line_endings") == "mixed");
     f.Write("lossy.txt", "caf\xE9\n\xC0\xAF\n");
-    CHECK(CheckReadOk(f, R"({"path":"lossy.txt"})", "File: ", "end_of_file",
-                      {"caf\xEF\xBF\xBD"})
+    CHECK(CheckReadOk(f, R"({"path":"lossy.txt"})", "caf\xEF\xBF\xBD",
+                      "end_of_file", {"caf\xEF\xBF\xBD"})
               .GetBool("lossy") == true);
     f.Write("chunk_utf8.txt", std::string(65534U, 'a') + "\xF0\x9F\x98\x80\n");
-    CHECK(
-        CheckReadOk(f, R"({"path":"chunk_utf8.txt"})", "File: ", "end_of_file")
-            .GetBool("lossy") == false);
+    CHECK(CheckReadOk(f, R"({"path":"chunk_utf8.txt"})", "aaaa", "end_of_file")
+              .GetBool("lossy") == false);
 
     struct U16 {
       const char *name, *needle, *enc;
@@ -283,14 +275,11 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
       bool bom;
     };
     for (const auto& tc : std::vector<U16>{
-             {"u16le.txt", "1\xE2\x86\x92hi \xE4\xB8\xAD\n", "utf-16le",
+             {"u16le.txt", "hi \xE4\xB8\xAD\n", "utf-16le",
               EncodeUtf16(u"hi \x4E2D\nnext\n", false, true), true},
-             {"u16be.txt",
-              "1\xE2\x86\x92"
-              "be\n",
-              "utf-16be", EncodeUtf16(u"be\n", true, true), true},
-             {"u16_nobom.txt", "1\xE2\x86\x92plain ascii line one\n",
-              "utf-16le",
+             {"u16be.txt", "be\n", "utf-16be", EncodeUtf16(u"be\n", true, true),
+              true},
+             {"u16_nobom.txt", "plain ascii line one\n", "utf-16le",
               EncodeUtf16(u"plain ascii line one\nplain ascii line two\n",
                           false, false),
               false}}) {
@@ -573,10 +562,8 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     f.Write("src/Screen\xE2\x80\xAFShot.txt", "found\n");
     f.Write("src/ReadRender.hpp", "hdr\n");
     f.Write("src/ReadRender.cpp", "impl\n");
-    (void)CheckReadOk(f, R"({"path":"src/Screen Shot.txt"})",
-                      "File: ", "end_of_file",
-                      {"1\xE2\x86\x92"
-                       "found\n"});
+    (void)CheckReadOk(f, R"({"path":"src/Screen Shot.txt"})", "found\n",
+                      "end_of_file", {"found\n"}, {"File:", "\xE2\x86\x92"});
     const auto sug = f.Read(R"({"path":"src/ReadRender.h"})");
     CheckReadFail(sug, ErrorCode::kNotFound);
     CheckContainsAll(sug.error.message,
@@ -605,19 +592,62 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
           "line-" + std::to_string(i) + "-" + std::string(64U, 'x') + "\n";
     }
     f.Write("big_skip.log", big_log);
-    const auto d = CheckReadOk(
-        f, MakeReadArgs("big_skip.log", 4500, 3), "File: big_skip.log",
-        "line_limit_reached",
-        {"4500\xE2\x86\x92line-4500-", "4502\xE2\x86\x92line-4502-"});
+    const auto d = CheckReadOk(f, MakeReadArgs("big_skip.log", 4500, 3),
+                               "line-4500-", "line_limit_reached",
+                               {"line-4500-", "line-4502-"}, {"\xE2\x86\x92"});
     CheckStrFields(d, {{"encoding", "utf-8"}, {"line_endings", "lf"}});
     CHECK(d.GetBool("lossy") == false);
 
     std::string mega(320U * 1024U, 'm');
     mega += "\nsecond-line-ok\n";
     f.Write("mega_line.txt", mega);
-    const auto md = CheckReadOk(
-        f, MakeReadArgs("mega_line.txt", 1, 5), "File: mega_line.txt",
-        "end_of_file", {"1\xE2\x86\x92mmmm", "2\xE2\x86\x92second-line-ok\n"});
+    const auto md = CheckReadOk(f, MakeReadArgs("mega_line.txt", 1, 5), "mmmm",
+                                "end_of_file", {"mmmm", "second-line-ok\n"},
+                                {"\xE2\x86\x92"});
     CHECK(md.GetBool("lossy") == false);
+  }
+
+  SUBCASE("raw un-prefixed read and truncated symbol jump-map") {
+    std::string src;
+    src += "// file header\n";
+    src += "class EarlyClass {\n";
+    src += "  int x;\n";
+    src += "};\n";
+    for (int i = 5; i <= 20; ++i) {
+      src += "// filler line " + std::to_string(i) + "\n";
+    }
+    src += "class RemainingWidget {\n";
+    src += "    def nested_method(self, arg):\n";
+    src += "        def deeply_nested_ignored():\n";
+    src += "            pass\n";
+    src += "};\n";
+    src += "export function buildPipeline(cfg) {\n";
+    src += "  return cfg;\n";
+    src += "}\n";
+    src += "pub fn execute_plan() {\n";
+    src += "}\n";
+    f.Write("symbols.cpp", src);
+
+    // Full read from line 1 emits strictly raw lines with no header or arrows.
+    const auto full = f.Read(R"({"path":"symbols.cpp"})");
+    REQUIRE(full.success);
+    CHECK(full.content == src);
+    CheckContainsNone(full.content,
+                      {"File:", "\xE2\x86\x92", "[Remaining symbols:"});
+
+    // Truncated read from line 1 appends [Remaining symbols: ...] for defs
+    // strictly after the returned page, skipping >4-space nested defs.
+    const auto trunc = f.Read(R"({"path":"symbols.cpp","limit":10})");
+    REQUIRE(trunc.success);
+    const std::size_t sym_pos = trunc.content.find("[Remaining symbols: ");
+    REQUIRE(sym_pos != std::string::npos);
+    const std::string_view sym_note =
+        std::string_view{trunc.content}.substr(sym_pos);
+    CheckContainsAll(sym_note, {"L21 class RemainingWidget",
+                                "L22 def nested_method(self, arg)",
+                                "L26 export function buildPipeline(cfg)",
+                                "L29 pub fn execute_plan()"});
+    CheckContainsNone(sym_note, {"EarlyClass", "deeply_nested_ignored"});
+    CheckLacks(trunc.content, "\xE2\x86\x92");
   }
 }

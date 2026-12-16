@@ -141,29 +141,33 @@ TEST_CASE("Built-in tool names and argument schemas use snake_case") {
   }
 }
 
-TEST_CASE("Default Tool Exposure excludes codemode and allows opt-in") {
+TEST_CASE("Default Tool Exposure includes codemode and allows opt-out") {
   using S = std::vector<std::string>;
 
   ToolHarness fg;
   CHECK(fg.pipeline.ActiveToolNames() ==
-        S{"read", "bash", "edit", "write", "grep", "find"});
-  CHECK_FALSE(fg.HasActive("codemode"));
-  CHECK_FALSE(FindToolSchema(fg.pipeline, "codemode").has_value());
+        S{"read", "bash", "edit", "write", "grep", "find", "codemode"});
+  CHECK(fg.HasActive("codemode"));
+  const auto def_schema = FindToolSchema(fg.pipeline, "codemode");
+  REQUIRE(def_schema.has_value());
+  AssertJsonSnakeCase("tool_schema:codemode", def_schema->parameters_json,
+                      true);
   CHECK(fg.pipeline.HasTool("codemode"));
   CHECK_FALSE(fg.pipeline.HasTool("ask_user"));
   CHECK_FALSE(fg.pipeline.HasTool("update_todo"));
   CHECK_FALSE(fg.pipeline.HasTool("propose_plan"));
   CHECK_FALSE(fg.pipeline.HasTool("bash_stop"));
 
-  ToolHarness via_cli{{.selection = {.cli_tools = S{"+codemode"}}}};
-  CHECK(via_cli.HasActive("codemode"));
-  const auto cli_schema = FindToolSchema(via_cli.pipeline, "codemode");
-  REQUIRE(cli_schema.has_value());
-  AssertJsonSnakeCase("tool_schema:codemode", cli_schema->parameters_json,
-                      true);
+  ToolHarness opt_out_cli{{.selection = {.cli_tools = S{"-codemode"}}}};
+  CHECK_FALSE(opt_out_cli.HasActive("codemode"));
+  CHECK_FALSE(FindToolSchema(opt_out_cli.pipeline, "codemode").has_value());
+
+  ToolHarness explicit_cli{{.selection = {.cli_tools = S{"read", "bash"}}}};
+  CHECK_FALSE(explicit_cli.HasActive("codemode"));
+  CHECK_FALSE(FindToolSchema(explicit_cli.pipeline, "codemode").has_value());
 
   ToolHarness via_config{
-      {.selection = {.settings_default_tools = S{"+codemode"}}}};
-  CHECK(via_config.HasActive("codemode"));
-  CHECK(FindToolSchema(via_config.pipeline, "codemode").has_value());
+      {.selection = {.settings_default_tools = S{"-codemode"}}}};
+  CHECK_FALSE(via_config.HasActive("codemode"));
+  CHECK_FALSE(FindToolSchema(via_config.pipeline, "codemode").has_value());
 }

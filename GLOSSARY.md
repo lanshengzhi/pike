@@ -163,7 +163,7 @@ An **Interaction Request** raised by the **Tool Pipeline** before executing a di
 _Avoid_: Project Trust, workspace trust, sandbox prompt
 
 **Read Projection**:
-The literal, deterministic text page, directory listing, or validated image produced by a single `read` invocation alongside its structured file metadata and continuation coordinates.
+The literal, raw un-prefixed text page (without per-line `N→` prefixes or redundant headers on full reads, plus optional truncated symbol jump-maps and continuation footers), directory listing, or validated image produced by a single `read` invocation alongside its structured file metadata and continuation coordinates.
 _Avoid_: Read Model, file dump, cached snippet
 
 **Read Budget**:

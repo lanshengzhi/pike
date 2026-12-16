@@ -598,8 +598,9 @@ std::string NormalizeForFuzzyMatch(std::string_view text) {
 }
 
 constexpr std::size_t kClosestMatchMaxLines = 10'000U;
-constexpr std::size_t kClosestMatchMaxHintLines = 8U;
+constexpr std::size_t kClosestMatchMaxHintLines = 12U;
 constexpr std::size_t kClosestMatchMaxLineChars = 240U;
+constexpr std::size_t kSelfHealSnippetMaxBytes = 600U;
 constexpr int kClosestMatchMinScore = 500;
 
 std::string StripAllAsciiSpace(std::string_view text) {
@@ -701,7 +702,8 @@ std::vector<SampledNeedleLine> SampleNeedleLinesAroundAnchor(
 }
 
 std::string FormatClosestMatchHint(std::string_view content,
-                                   std::string_view needle) {
+                                   std::string_view needle,
+                                   std::string_view display_path) {
   std::string_view needle_trimmed_nl = needle;
   if (!needle_trimmed_nl.empty() && needle_trimmed_nl.back() == '\n') {
     needle_trimmed_nl.remove_suffix(1U);
@@ -767,25 +769,41 @@ std::string FormatClosestMatchHint(std::string_view content,
 
   const std::size_t span =
       std::min(kClosestMatchMaxHintLines,
-               std::max<std::size_t>(needle_lines.size() + 2U, 3U));
-  std::size_t start = best_win_start > 0U ? best_win_start - 1U : 0U;
+               std::max<std::size_t>(needle_lines.size() + 4U, 10U));
+  std::size_t start = best_win_start >= 2U ? best_win_start - 2U : 0U;
   if (best_anchor_line >= start + span) {
     start = best_anchor_line > span / 2U ? (best_anchor_line - span / 2U) : 0U;
   }
-  const std::size_t end = std::min(lines.size(), start + span);
-
-  std::string hint = "\nClosest match (lines " + std::to_string(start + 1U) +
-                     "-" + std::to_string(end) + "):";
-  for (std::size_t i = start; i < end; ++i) {
-    hint += "\n" + std::to_string(i + 1U) + "\xE2\x86\x92";
-    if (lines[i].size() > kClosestMatchMaxLineChars) {
-      hint.append(lines[i].substr(0U, kClosestMatchMaxLineChars));
-      hint += "...";
-    } else {
-      hint.append(lines[i]);
-    }
+  std::size_t end = std::min(lines.size(), start + span);
+  if (end == lines.size() && end - start < span && end > span) {
+    start = end - span;
   }
-  return hint;
+
+  std::string body;
+  std::size_t actual_end = start;
+  for (std::size_t i = start; i < end; ++i) {
+    const std::size_t sep = body.empty() ? 0U : 1U;
+    const std::string_view line = lines[i];
+    if (!body.empty() &&
+        body.size() + sep + line.size() > kSelfHealSnippetMaxBytes) {
+      break;
+    }
+    if (sep > 0U) body.push_back('\n');
+    if (line.size() > kSelfHealSnippetMaxBytes) {
+      const std::size_t cut =
+          pike::utf8::SafeCutHead(line, kSelfHealSnippetMaxBytes);
+      body.append(line.substr(0U, cut));
+      actual_end = i + 1U;
+      break;
+    }
+    body.append(line);
+    actual_end = i + 1U;
+  }
+  if (actual_end <= start) return {};
+
+  return "\nActual lines " + std::to_string(start + 1U) + "-" +
+         std::to_string(actual_end) + " in " + std::string{display_path} +
+         ":\n" + body;
 }
 
 std::string FormatLineList(std::span<const std::size_t> lines_1based,
@@ -801,9 +819,8 @@ std::string FormatLineList(std::span<const std::size_t> lines_1based,
   return out;
 }
 
-std::string FormatOccurrenceLines(std::string_view haystack,
-                                  std::string_view needle,
-                                  std::size_t total_count) {
+std::vector<std::size_t> CollectOccurrenceLines(std::string_view haystack,
+                                                std::string_view needle) {
   if (needle.empty()) return {};
   constexpr std::size_t kMaxShown = 5U;
   std::vector<std::size_t> line_nums;
@@ -819,7 +836,67 @@ std::string FormatOccurrenceLines(std::string_view haystack,
     line_nums.push_back(cur_line);
     at += needle.size();
   }
-  return FormatLineList(line_nums, total_count);
+  return line_nums;
+}
+
+std::string FormatAmbiguousContextBlocks(
+    std::string_view content, std::span<const std::size_t> occ_lines_1based) {
+  if (occ_lines_1based.empty()) return {};
+  const auto lines = SplitLinesView(content);
+  if (lines.empty()) return {};
+
+  const std::size_t block_count =
+      std::min<std::size_t>(2U, occ_lines_1based.size());
+  const std::size_t per_block_budget = block_count == 1U
+                                           ? kSelfHealSnippetMaxBytes
+                                           : (kSelfHealSnippetMaxBytes / 2U);
+  std::string out;
+  for (std::size_t k = 0U; k < block_count; ++k) {
+    if (occ_lines_1based[k] == 0U || occ_lines_1based[k] > lines.size()) {
+      continue;
+    }
+    const std::size_t idx = occ_lines_1based[k] - 1U;
+    std::size_t start = idx >= 2U ? (idx - 2U) : 0U;
+    const std::size_t end = std::min(lines.size(), start + 5U);
+    if (end == lines.size() && end - start < 5U && end > 5U) {
+      start = end - 5U;
+    }
+
+    std::string block_body;
+    std::size_t actual_end = start;
+    const std::string header = "\nOccurrence " + std::to_string(k + 1U) +
+                               " (lines " + std::to_string(start + 1U) + "-" +
+                               std::to_string(end) + "):\n";
+    const std::size_t body_cap = per_block_budget > header.size()
+                                     ? (per_block_budget - header.size())
+                                     : 64U;
+    for (std::size_t i = start; i < end; ++i) {
+      const std::size_t sep = block_body.empty() ? 0U : 1U;
+      const std::string_view line = lines[i];
+      if (!block_body.empty() &&
+          block_body.size() + sep + line.size() > body_cap) {
+        break;
+      }
+      if (sep > 0U) block_body.push_back('\n');
+      if (line.size() > body_cap) {
+        const std::size_t cut = pike::utf8::SafeCutHead(line, body_cap);
+        block_body.append(line.substr(0U, cut));
+        actual_end = i + 1U;
+        break;
+      }
+      block_body.append(line);
+      actual_end = i + 1U;
+    }
+    if (actual_end <= start) continue;
+    const std::string block = "\nOccurrence " + std::to_string(k + 1U) +
+                              " (lines " + std::to_string(start + 1U) + "-" +
+                              std::to_string(actual_end) + "):\n" + block_body;
+    if (out.size() + block.size() > kSelfHealSnippetMaxBytes && !out.empty()) {
+      break;
+    }
+    out += block;
+  }
+  return out;
 }
 
 std::string_view LeadingHorizontalWs(std::string_view line) noexcept {
@@ -1015,17 +1092,19 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
       used_fuzzy ? std::string_view{fuzzy_content} : std::string_view{content};
 
   auto make_ambiguous_error = [&](std::size_t edit_idx, std::size_t occ,
-                                  std::string_view line_hint) {
+                                  std::span<const std::size_t> occ_lines) {
+    const std::string line_hint = FormatLineList(occ_lines, occ);
     std::string msg =
         total == 1
             ? ("Found " + std::to_string(occ) + " occurrences of old_text in " +
-               p + std::string{line_hint} +
+               p + line_hint +
                ". The old_text must be unique. Please provide more context "
                "to make it unique.")
             : ("Found " + std::to_string(occ) + " occurrences of edits[" +
-               std::to_string(edit_idx) + "] in " + p + std::string{line_hint} +
+               std::to_string(edit_idx) + "] in " + p + line_hint +
                ". Each old_text must be unique. Please provide more context "
                "to make it unique.");
+    msg += FormatAmbiguousContextBlocks(content, occ_lines);
     return pike::Fail(pike::ErrorCode::kToolExecutionFailed, std::move(msg));
   };
 
@@ -1046,8 +1125,7 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
       auto ind = TryMatchIndentedBlock(fuzzy_content, fuzzy_old_texts[i],
                                        new_texts[i]);
       if (ind.kind == IndentMatchOutcome::Kind::kAmbiguous) {
-        return make_ambiguous_error(
-            i, ind.count, FormatLineList(ind.sample_lines, ind.count));
+        return make_ambiguous_error(i, ind.count, ind.sample_lines);
       }
       if (ind.kind == IndentMatchOutcome::Kind::kUnique) {
         match = {ind.index, ind.length};
@@ -1065,16 +1143,16 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
               : ("Could not find edits[" + std::to_string(i) + "] in " + p +
                  ". Each old_text must match exactly including all whitespace "
                  "and newlines.");
-      msg += FormatClosestMatchHint(content, old_texts[i]);
+      msg += FormatClosestMatchHint(content, old_texts[i], p);
       return pike::Fail(pike::ErrorCode::kToolExecutionFailed, std::move(msg));
     }
     if (!matched_via_indent) {
       if (const std::size_t occ =
               CountOccurrences(fuzzy_content, fuzzy_old_texts[i]);
           occ > 1) {
-        return make_ambiguous_error(
-            i, occ,
-            FormatOccurrenceLines(fuzzy_content, fuzzy_old_texts[i], occ));
+        const auto occ_lines =
+            CollectOccurrenceLines(fuzzy_content, fuzzy_old_texts[i]);
+        return make_ambiguous_error(i, occ, occ_lines);
       }
     }
     replacements.push_back(
@@ -1761,8 +1839,12 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
     return FailOutcome(request, pike::MakeError(pike::ErrorCode::kCancelled,
                                                 "Operation aborted"));
   }
+  const std::int64_t line_offset = args.offset.value_or(1);
   const std::uint64_t line_limit =
       args.limit.value_or(read_kernel::kDefaultLineLimit);
+  const bool has_pattern = args.pattern.has_value() && !args.pattern->empty();
+  const std::string_view pattern_sv =
+      has_pattern ? std::string_view{*args.pattern} : std::string_view{};
   std::uint64_t ok_count = 0U;
   std::uint64_t error_count = 0U;
 
@@ -1787,7 +1869,7 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
     }
     const read_kernel::ReadRequest kernel_req{
         .display_path = raw_path,
-        .offset = 1,
+        .offset = line_offset,
         .limit = line_limit,
         .max_chars = read_kernel::kNestedReadMaxChars,
     };
@@ -1803,6 +1885,43 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
       w.Field("error", err.message);
       w.EndObject();
       continue;
+    }
+    if (has_pattern) {
+      if (const auto* text =
+              std::get_if<read_kernel::TextProjection>(&projected->content)) {
+        ++ok_count;
+        w.BeginObject();
+        w.Field("ok", true);
+        w.Field("path", !projected->resolved_display_path.empty()
+                            ? std::string_view{projected->resolved_display_path}
+                            : std::string_view{raw_path});
+        w.Field("kind", "file");
+        w.OptField("total_lines", text->total_lines);
+        w.BeginArray("matches");
+        std::uint64_t match_count = 0U;
+        for (const read_kernel::LineSlice& line : text->page.lines) {
+          const std::string_view line_sv =
+              std::string_view{text->page.arena}.substr(line.byte_offset,
+                                                        line.byte_len);
+          if (line_sv.find(pattern_sv) != std::string_view::npos) {
+            ++match_count;
+            w.BeginObject();
+            w.Field("line", line.line_number);
+            w.Field("text", line_sv);
+            w.EndObject();
+          }
+        }
+        w.EndArray();
+        w.Field("match_count", match_count);
+        w.Field("truncated",
+                text->has_more ||
+                    std::ranges::any_of(
+                        text->page.lines, [](const read_kernel::LineSlice& l) {
+                          return l.soft_truncated_kept_chars > 0U;
+                        }));
+        w.EndObject();
+        continue;
+      }
     }
     auto rendered = read_kernel::RenderScriptReadJson(*projected, kernel_req);
     if (!rendered.has_value() || rendered->size() < 2U ||

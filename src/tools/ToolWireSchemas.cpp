@@ -256,10 +256,18 @@ struct JsonStruct<pike::tools::detail::ReadManyArgs> {
             {.description = "Non-empty list of file or directory paths to read",
              .required = true,
              .min_items = 1}),
+        Field("offset", &T::offset,
+              {.description =
+                   "Optional 1-based line number to start reading from per "
+                   "file (default: 1; negative counts backwards from EOF)"}),
         Field("limit", &T::limit,
               {.description =
                    "Optional maximum number of lines to return per file",
                .minimum = 0}),
+        Field("pattern", &T::pattern,
+              {.description =
+                   "Optional literal substring filter applied in C++ before "
+                   "returning matching lines"}),
     };
   }
 };
@@ -331,8 +339,8 @@ std::string_view CachedSchema() {
   return kSchema;
 }
 
-constexpr std::array<std::string_view, 6> kDefaultActiveTools = {
-    "read", "bash", "edit", "write", "grep", "find"};
+constexpr std::array<std::string_view, 7> kDefaultActiveTools = {
+    "read", "bash", "edit", "write", "grep", "find", "codemode"};
 
 template <typename T>
 pike::Result<T> ParseArgs(std::string_view tool, std::string_view arguments,
@@ -644,26 +652,20 @@ std::optional<std::string> NormalizeEditArgumentsJson(std::string_view raw) {
 }  // namespace
 
 std::string_view CodemodeBaseDescription() noexcept {
-  static const std::string kDescription = [] {
-    const std::string max_tokens =
-        std::to_string(CodemodeConfig::kDefaultMaxOutputTokens);
-    return "Run JavaScript in a sandbox: the input is the raw body of an async "
-           "function (top-level await/return, no code fence). Tools are `await "
-           "tools.<name>(args)`: the tools you are offered, plus the tools and "
-           "namespaces in `<codemode>` (and batch helpers `read_many` / "
-           "`edit_many`). Calls resolve to JSON values, or text for tools "
-           "without an output type, and reject on failure. Only what you "
-           "`return`, `text()`, `image()`, or `console.*` comes back, so "
-           "filter, join, and count inside the script.\n"
-           "Before first use of an unfamiliar tool/namespace, `return await "
-           "api(...)` shows compact TypeScript APIs (namespace, tool names, or "
-           "`{ query, namespace?, limit? }`). Ask for everything you need in "
-           "one call.\n"
-           "Also: `exit()`, `batch(items, fn, concurrency?)`, `parallel(tasks, "
-           "concurrency?)`, `ENV`, `store(k, v)`/`load(k)` across calls, and "
-           "an optional first line `// @options: {\"max_output_tokens\": " +
-           max_tokens + ", \"timeout_ms\": 60000}`.";
-  }();
+  static constexpr std::string_view kDescription =
+      "Run JavaScript in a sandbox (raw async function body, top-level "
+      "await/return, no code fences). Only return/text()/image()/console.* "
+      "comes back—filter and aggregate in-script.\n"
+      "Core APIs: tools.read(path | {path, offset?, limit?}), "
+      "tools.read_many(paths | {paths, offset?, limit?, pattern?}), "
+      "tools.grep(pattern | {pattern, path?, glob?, structured?}), "
+      "tools.find(pattern | {pattern, path?, structured?}), "
+      "tools.edit({path, edits: [{old_text, new_text}]}), "
+      "tools.edit_many({files: [{path, edits}], atomic?}), "
+      "tools.write(path, content | {path, content}), "
+      "tools.bash(cmd | {command, timeout?}), Promise.all, "
+      "batch(items, fn, concurrency?), store(k, v)/load(k), ENV, "
+      "// @options: {\"timeout_ms\": 60000, \"max_output_tokens\": 10000}.";
   return kDescription;
 }
 
@@ -680,13 +682,11 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .description =
               "Read the contents of a file or directory. Supports text files, "
               "directories, images (jpg, png, gif, webp, bmp), and PDFs. "
-              "Images and PDFs are sent as attachments. For text files, each "
-              "line is prefixed with its 1-based line number (N→); the prefix "
-              "is for reference only and is not part of the file—omit it in "
-              "edit. Output is truncated to 2000 lines or 50K chars "
-              "(whichever is hit first). Use offset (1-based; negative counts "
-              "backwards from EOF for files) and limit for large files. When "
-              "you need the full file, continue with offset until complete.",
+              "Images and PDFs are sent as attachments. Output is truncated to "
+              "2000 lines or 50K chars (whichever is hit first). Use offset "
+              "(1-based; negative counts backwards from EOF for files) and "
+              "limit for large files. When you need the full file, continue "
+              "with offset until complete.",
           .parameters_schema = CachedSchema<ReadArgs, ExcludeStructuredField>(),
       },
       {
@@ -820,7 +820,7 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .kind = ToolKind::kCodemode,
           .read_only = false,
           .exposure = ToolExposure::kModelOnly,
-          .default_active = false,
+          .default_active = true,
           .prompt_snippet = "Run JavaScript that calls other tools",
           .prompt_guidelines = kCodemodeGuidelines,
           .description = CodemodeBaseDescription(),
@@ -1040,6 +1040,10 @@ pike::Result<ReadManyArgs> ValidateReadManyArguments(
     std::string_view arguments) {
   PIKE_ASSIGN_OR_RETURN(auto args,
                         ParseArgs<ReadManyArgs>("read_many", arguments));
+  if (args.offset.has_value() && *args.offset == 0) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "read_many: offset must not be 0");
+  }
   for (std::size_t i = 0U; i < args.paths.size(); ++i) {
     if (!pike::HasNonWhitespace(args.paths[i])) {
       return pike::Fail(pike::ErrorCode::kToolValidationFailed,

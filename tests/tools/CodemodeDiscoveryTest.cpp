@@ -294,7 +294,7 @@ TEST_CASE(
     };
     const std::string d_on0 = desc_of(h_on.pipeline);
     REQUIRE(!d_on0.empty());
-    CheckContainsAll(d_on0, {"api(...)", "<codemode>", "tools.<name>(args)"});
+    CheckContainsAll(d_on0, {"tools.read(", "tools.read_many(", "tools.bash("});
     CheckContainsNone(d_on0,
                       {"declare const tools:", "mcp__demo__structured_ok"});
     CHECK(h_on.pipeline.RenderCodemodeSection().empty());
@@ -422,7 +422,14 @@ TEST_CASE(
       const fallbackView = await api("directory contacts");
       const emptyView = await api();
       const combined = await api("crm", "read");
-      return { nsView, toolView, searchView, fallbackView, emptyView, combined };
+      return {
+        nsView,
+        toolView,
+        searchView,
+        fallbackHead: fallbackView.slice(0, 500),
+        emptyView,
+        combined,
+      };
     )JS");
     CheckContainsAll(
         *p.GetString("nsView"),
@@ -432,7 +439,7 @@ TEST_CASE(
     CheckContainsAll(
         *p.GetString("searchView"),
         {"best matches for \"invoice\" in crm", "mcp__crm__lookup_invoice"});
-    CheckContainsAll(*p.GetString("fallbackView"),
+    CheckContainsAll(*p.GetString("fallbackHead"),
                      {"no namespace or tool named \"directory contacts\"",
                       "mcp__crm__list_contacts"});
     CheckHas(*p.GetString("emptyView"), "api() takes tool and namespace names");

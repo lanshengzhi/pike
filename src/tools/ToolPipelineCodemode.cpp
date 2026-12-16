@@ -72,11 +72,13 @@ constexpr std::string_view kNestedGrepDescription =
     "Search file contents (respects .gitignore). Use `structured: true` for "
     "workspace-relative `{path, line, text}` matches.";
 constexpr std::string_view kReadManyDescription =
-    "Batch-read multiple files in one call; returns structured lines and exact "
-    "`total_lines` per file.";
+    "Batch-read multiple files in one call (`offset`, `limit`, and optional "
+    "C++-side literal `pattern` filter); returns structured lines or filtered "
+    "`matches` and exact `total_lines` per file.";
 constexpr std::string_view kReadManyReturnType =
     "{ files: Array<{ ok: boolean; path: string; kind?: string; "
-    "lines?: string[]; total_lines?: number; truncated?: boolean; "
+    "lines?: string[]; matches?: Array<{ line: number; text: string; }>; "
+    "match_count?: number; total_lines?: number; truncated?: boolean; "
     "error?: string; }>; ok_count: number; error_count: number; }";
 constexpr std::string_view kEditManyDescription =
     "Batch-edit multiple files in one call (`atomic: true` by default; "
@@ -2286,7 +2288,8 @@ std::string RenderCodemodeInlineToolsBlock(
 
 std::string ToolPipeline::Impl::DecorateDescriptionForCodemode(
     std::string_view raw_name, std::string_view base_description) const {
-  if (!IsCodemodeActive() || config.codemode.mode != CodemodeMode::kOn) {
+  if (!IsCodemodeActive() || config.codemode.mode != CodemodeMode::kOn ||
+      detail::IsCoreBuiltinToolName(raw_name)) {
     return std::string{base_description};
   }
   const auto view = ResolveToolView(*this, raw_name);

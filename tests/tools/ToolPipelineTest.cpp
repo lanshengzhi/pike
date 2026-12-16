@@ -146,19 +146,19 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
 
     ToolHarness bg_default;
     const auto bg_scs = bg_default.pipeline.ToolSchemas();
-    REQUIRE(bg_scs.size() == 6);
+    REQUIRE(bg_scs.size() == 7);
     std::set<std::string> bg_names;
     for (const auto& x : bg_scs) bg_names.insert(x.name);
     CHECK(bg_names == std::set<std::string>{"read", "bash", "edit", "write",
-                                            "grep", "find"});
-    CHECK_FALSE(bg_default.HasActive("codemode"));
+                                            "grep", "find", "codemode"});
+    CHECK(bg_default.HasActive("codemode"));
 
     ToolHarness bg{{.selection = {.settings_default_tools = S{"-write"}}}};
     CHECK(bg.HasActive("read"));
     CHECK(bg.HasActive("grep"));
     CHECK(bg.HasActive("find"));
     CHECK_FALSE(bg.HasActive("write"));
-    CHECK_FALSE(bg.HasActive("codemode"));
+    CHECK(bg.HasActive("codemode"));
 
     ToolHarness modified{
         {.selection = {.settings_default_tools = S{"-grep", "-find", "+ls"}}}};
@@ -166,13 +166,12 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     CHECK(modified.HasActive("ls"));
     CHECK_FALSE(modified.HasActive("grep"));
     CHECK_FALSE(modified.HasActive("find"));
-    CHECK_FALSE(modified.HasActive("codemode"));
+    CHECK(modified.HasActive("codemode"));
 
-    ToolHarness cli_cm{{.selection = {.cli_tools = S{"+codemode"}}}};
-    CHECK(cli_cm.HasActive("codemode"));
-    CHECK(cli_cm.HasActive("read"));
-    CHECK(cli_cm.HasActive("find"));
-    CHECK(FindToolSchema(cli_cm.pipeline, "codemode").has_value());
+    ToolHarness opt_out_cm{{.selection = {.cli_tools = S{"-codemode"}}}};
+    CHECK_FALSE(opt_out_cm.HasActive("codemode"));
+    CHECK(opt_out_cm.HasActive("read"));
+    CHECK_FALSE(FindToolSchema(opt_out_cm.pipeline, "codemode").has_value());
 
     ToolHarness cfg_cm{
         {.selection = {.settings_default_tools = S{"+codemode"}}}};
@@ -194,12 +193,12 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
 
     ToolHarness s;
     const auto scs = s.pipeline.ToolSchemas();
-    REQUIRE(scs.size() == 6);
+    REQUIRE(scs.size() == 7);
     std::set<std::string> names;
     for (const auto& x : scs) names.insert(x.name);
     CHECK(names == std::set<std::string>{"read", "bash", "edit", "write",
-                                         "grep", "find"});
-    CHECK_FALSE(s.HasActive("codemode"));
+                                         "grep", "find", "codemode"});
+    CHECK(s.HasActive("codemode"));
     CHECK(s.pipeline.HasTool("codemode"));
     CHECK(RequireField(ToolParameters(s.pipeline, "read"), "properties")
               .Contains("offset"));
@@ -510,15 +509,16 @@ TEST_CASE(
         "near");
     CheckFail(near_miss, ErrorCode::kToolExecutionFailed);
     CheckContainsAll(near_miss.error.message,
-                     {"old_text", "Closest match",
-                      "2\xE2\x86\x92  test.each([\"#L10\", "
+                     {"old_text", "Actual lines ", " in near.ts:\n",
+                      "  test.each([\"#L10\", "
                       "\"#L10-L20\"])('accepts %p', (h) => {"});
+    CheckLacks(near_miss.error.message, "\xE2\x86\x92");
     const auto far_miss = h.Call(
         "edit",
         R"({"path":"near.ts","edits":[{"old_text":"zzzz_completely_unrelated_symbol_9999","new_text":"x"}]})",
         "far");
     CheckFail(far_miss, ErrorCode::kToolExecutionFailed);
-    CheckLacks(far_miss.error.message, "Closest match");
+    CheckLacks(far_miss.error.message, "Actual lines ");
     CheckLacks(far_miss.error.message, "oldText");
 
     // Multi-line closest match uses distinctive anchor even past line 6.
@@ -541,7 +541,36 @@ TEST_CASE(
         "ml");
     CheckFail(ml_miss, ErrorCode::kToolExecutionFailed);
     CheckContainsAll(ml_miss.error.message,
-                     {"Closest match", "ProcessUniqueOrder(order_id, ctx);"});
+                     {"Actual lines ", " in multi_hint.cpp:\n",
+                      "  ProcessUniqueOrder(order_id, ctx);"});
+    CheckLacks(ml_miss.error.message, "\xE2\x86\x92");
+
+    // Ambiguous match reports line numbers and verbatim 5-line context blocks
+    // around the first 2 occurrence sites for 1-turn self-healing.
+    h.Write("ambig_ctx.cpp",
+            "void alpha() {\n"
+            "  int x = 1;\n"
+            "  DoWork();\n"
+            "  int y = 2;\n"
+            "}\n"
+            "void middle() {\n"
+            "  int z = 3;\n"
+            "}\n"
+            "void beta() {\n"
+            "  int p = 4;\n"
+            "  DoWork();\n"
+            "  int q = 5;\n"
+            "}\n");
+    const auto ambig_ctx = h.Call(
+        "edit",
+        R"({"path":"ambig_ctx.cpp","edits":[{"old_text":"  DoWork();","new_text":"  DoBetterWork();"}]})",
+        "ambig_ctx");
+    CheckFail(ambig_ctx, ErrorCode::kToolExecutionFailed);
+    CheckContainsAll(
+        ambig_ctx.error.message,
+        {"2 occurrences", "(lines 3, 11)", "Occurrence 1 (lines 1-5):\n",
+         "void alpha() {", "Occurrence 2 (lines 9-13):\n", "void beta() {"});
+    CheckLacks(ambig_ctx.error.message, "\xE2\x86\x92");
 
     // Ambiguous match reports line numbers.
     const auto dup_err = h.Call(
@@ -549,7 +578,9 @@ TEST_CASE(
         R"({"path":"code.txt","edits":[{"old_text":"dup","new_text":"x"}]})",
         "dup_lines");
     CheckFail(dup_err, ErrorCode::kToolExecutionFailed);
-    CheckContainsAll(dup_err.error.message, {"2 occurrences", "(lines 2, 3)"});
+    CheckContainsAll(dup_err.error.message,
+                     {"2 occurrences", "(lines 2, 3)", "Occurrence 1 (lines ",
+                      "Occurrence 2 (lines "});
     CheckFail(
         h.Call(
             "edit",
@@ -656,7 +687,7 @@ TEST_CASE("ToolPipeline bash: exec, env isolation, spills, timeout, orphan") {
     CHECK(ad.spill_path == ao.spilled_output_path);
     const auto ra = art.ReadSpill(*ao.spilled_output_path, 300, 1);
     REQUIRE(ra.success);
-    CheckHas(ra.content, "300\xE2\x86\x92LINE_0299_");
+    CheckContainsAll(ra.content, {"LINE_0299_", "Showing lines 300-300 of"});
     CHECK(RequireField(ToolDetails(ra), "file_identity").GetUint64("size") ==
           static_cast<std::uint64_t>(ao.raw_byte_size));
 
@@ -668,8 +699,8 @@ TEST_CASE("ToolPipeline bash: exec, env isolation, spills, timeout, orphan") {
     REQUIRE(bb.success);
     CheckContainsAll(bb.content, {"item-1-abcdef\n", "item-120-abcdef\n"});
     REQUIRE(bb.spilled_output_path.has_value());
-    CheckHas(cap.ReadSpill(*bb.spilled_output_path, 60, 1).content,
-             "60\xE2\x86\x92item-60-abcdef\n");
+    CheckContainsAll(cap.ReadSpill(*bb.spilled_output_path, 60, 1).content,
+                     {"item-60-abcdef\n", "Showing lines 60-60 of"});
 
     ToolHarness def;
     const auto bl = def.Bash(

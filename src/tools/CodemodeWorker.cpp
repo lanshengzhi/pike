@@ -65,7 +65,7 @@ constexpr bool kAddressSanitizerActive = false;
 constexpr std::string_view kPreludeSource = R"JS(
 (function(__emitText, __emitConsole, __emitImage, __triggerExit, __callTool, __discover, __callableToolsJson, __storeSet, __storeDelete, __storeLoad, __workspaceEnvJson, __pendingNamespacesJson) {
   "use strict";
-  const { defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, create: createObj, freeze } = Object;
+  const { defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, create: createObj, assign: assignObj, freeze } = Object;
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   const { stringify, parse: parseJson } = JSON;
   const ErrorCtor = Error, TypeErrorCtor = TypeError, StringCtor = String;
@@ -202,10 +202,35 @@ constexpr std::string_view kPreludeSource = R"JS(
       availableJsNames.push(name);
     }
   };
-  const makeToolFn = (rawName) => freeze((args) => {
+  const isPlainObj = (v) => v !== null && typeof v === "object" && !ArrayCtor.isArray(v);
+  const makeToolFn = (rawName) => freeze((args, second) => {
+    let payload = args;
+    if (rawName === "read" && typeof args === "string") {
+      payload = isPlainObj(second) ? assignObj({ path: args }, second) : { path: args };
+    } else if (rawName === "read_many" && ArrayCtor.isArray(args)) {
+      payload = isPlainObj(second) ? assignObj({ paths: args }, second) : { paths: args };
+    } else if (rawName === "write" && typeof args === "string" && typeof second === "string") {
+      payload = { path: args, content: second };
+    } else if (rawName === "bash" && typeof args === "string") {
+      if (typeof second === "number") {
+        payload = { command: args, timeout: second };
+      } else {
+        payload = isPlainObj(second) ? assignObj({ command: args }, second) : { command: args };
+      }
+    } else if ((rawName === "grep" || rawName === "find") && typeof args === "string") {
+      if (typeof second === "string") {
+        payload = { pattern: args, path: second };
+      } else {
+        payload = isPlainObj(second) ? assignObj({ pattern: args }, second) : { pattern: args };
+      }
+    } else if (rawName === "ls" && typeof args === "string") {
+      payload = isPlainObj(second) ? assignObj({ path: args }, second) : { path: args };
+    } else if (rawName === "edit_many" && ArrayCtor.isArray(args)) {
+      payload = isPlainObj(second) ? assignObj({ files: args }, second) : { files: args };
+    }
     let s;
     try {
-      s = args === undefined ? "{}" : stringify(args);
+      s = payload === undefined ? "{}" : stringify(payload);
     } catch (err) {
       return PromiseCtor.reject(new TypeErrorCtor("tools." + rawName + ": arguments must be JSON-serializable: " + formatValue(err, false)));
     }

@@ -203,7 +203,9 @@ struct ReadExecutionOptions {
 
 struct ReadManyArgs {
   std::vector<std::string> paths{};
+  std::optional<std::int64_t> offset{};
   std::optional<std::uint64_t> limit{};
+  std::optional<std::string> pattern{};
 };
 
 struct EditManyFileEntry {

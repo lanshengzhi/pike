@@ -227,7 +227,8 @@ TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
     CheckHas(bo.content, "of 7000)");
     const auto ro = h.Read(MakeReadArgs(*bo.spilled_output_path, 7000, 1));
     CHECK(ro.success);
-    CheckHas(ro.content, "7000\xE2\x86\x92row-07000");
+    CheckContainsAll(ro.content,
+                     {"row-07000", "[Lines 7000-7000 of 7000 (end of file).]"});
   }
 
   SUBCASE("spill first-error line anchor points into omitted middle") {
@@ -365,9 +366,9 @@ TEST_CASE("BashSpill: coding-aware middle diagnostic preservation") {
         *bo.spilled_output_path, static_cast<std::int64_t>(parsed.first_line),
         static_cast<std::int64_t>(parsed.last_line - parsed.first_line + 1U));
     REQUIRE(read_back.success);
-    CheckHas(read_back.content, "src/mod_45.cpp:45: fatal error:");
-    CheckHas(read_back.content,
-             std::to_string(parsed.last_line) + "\xE2\x86\x92");
+    CheckContainsAll(read_back.content,
+                     {"src/mod_45.cpp:45: fatal error:",
+                      "src/mod_" + std::to_string(parsed.last_line) + ".cpp:"});
 
     const auto py_bo = h.Bash(
         R"({"command":"python3 -c 'for i in range(1, 25): print(f\"step {i}\")\nprint(\"Traceback (most recent call last):\")\nprint(\"  File \\\"app.py\\\", line 7, in run\")\nprint(\"AssertionError: expected 1\")\nfor i in range(28, 65): print(f\"after {i}\")'"})",
@@ -409,5 +410,37 @@ TEST_CASE("BashSpill: coding-aware middle diagnostic preservation") {
     CheckHas(p2.payload, "FAILED: boom");
     CheckValidUtf8WithoutReplacement(p2.payload);
     CheckValidUtf8WithoutReplacement(bo_mid_cut.content);
+  }
+
+  SUBCASE(
+      "three widely separated error anchors in >100 KiB spill are all surfaced "
+      "within 2 KiB diagnostic cap") {
+    ToolHarness h{{.bash = {.max_output_lines = 40U}}, true};
+    const auto bo = h.Bash(
+        R"({"command":"python3 -c 'pad = \"x\" * 90\nfor i in range(1, 1501):\n  if i == 300: print(f\"src/a.cpp:10: error: cluster_one_failure {pad}\")\n  elif i == 750: print(f\"tests/b_test.cpp:20: FAILED: cluster_two_failure {pad}\")\n  elif i == 1200: print(f\"src/c.cpp:30: error: cluster_three_failure {pad}\")\n  else: print(f\"log line {i:04d} {pad}\")'"})",
+        "spill_3_clusters");
+    REQUIRE(bo.success);
+    REQUIRE(bo.spilled_output_path.has_value());
+    CHECK(bo.raw_byte_size > 100U * 1024U);
+
+    const std::size_t hdr_start =
+        bo.content.find("[Diagnostic excerpt from omitted middle, lines ");
+    REQUIRE(hdr_start != std::string::npos);
+    const std::size_t hdr_end = bo.content.find('\n', hdr_start);
+    REQUIRE(hdr_end != std::string::npos);
+    const std::size_t end_marker =
+        bo.content.find("[... end diagnostic excerpt ...]", hdr_end);
+    REQUIRE(end_marker != std::string::npos);
+    const std::string_view header =
+        std::string_view{bo.content}.substr(hdr_start, hdr_end - hdr_start);
+    const std::string_view body = std::string_view{bo.content}.substr(
+        hdr_end + 1U, end_marker - (hdr_end + 1U));
+
+    CheckHas(header, "(3 of 3 error lines shown)");
+    CheckContainsAll(body, {"cluster_one_failure", "cluster_two_failure",
+                            "cluster_three_failure", "-- lines "});
+    // Combined diagnostic payload (plus 2 tiny divider lines) stays bounded
+    // within the 2 KiB cap + divider overhead.
+    CHECK(body.size() <= 2048U + 80U);
   }
 }

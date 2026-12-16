@@ -96,8 +96,8 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     using S = std::vector<std::string>;
     ToolHarness def;
     CHECK(def.pipeline.HasTool("codemode"));
-    CHECK_FALSE(def.HasActive("codemode"));
-    CHECK_FALSE(FindToolSchema(def.pipeline, "codemode").has_value());
+    CHECK(def.HasActive("codemode"));
+    CHECK(FindToolSchema(def.pipeline, "codemode").has_value());
     for (std::string_view t :
          {"read", "bash", "edit", "write", "grep", "find"}) {
       CAPTURE(t);
@@ -108,8 +108,10 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     }
     CHECK_FALSE(BuiltinToolPromptSnippet("codemode").empty());
 
-    // Inactive codemode with mode = kOnly leaves direct tools untouched.
-    ToolHarness inactive_only{{.codemode = {.mode = CodemodeMode::kOnly}}};
+    // Explicitly opted-out codemode with mode = kOnly leaves direct tools
+    // untouched.
+    ToolHarness inactive_only{{.codemode = {.mode = CodemodeMode::kOnly},
+                               .selection = {.cli_tools = S{"-codemode"}}}};
     CHECK_FALSE(inactive_only.HasActive("codemode"));
     CHECK(FindToolSchema(inactive_only.pipeline, "read").has_value());
     CHECK(FindToolSchema(inactive_only.pipeline, "bash").has_value());
@@ -134,22 +136,16 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     REQUIRE(sc.has_value());
     CHECK_FALSE(sc->description.empty());
     CheckLacks(sc->description, "Codemode:");
-    CheckContainsAll(sc->description, {"\"max_output_tokens\": 10000",
-                                       "// @options:", "read_many", "edit_many",
-                                       "batch", "parallel", "store", "load",
-                                       "ENV", "api(...)", "<codemode>"});
+    CheckContainsAll(sc->description,
+                     {"\"max_output_tokens\": 10000", "// @options:",
+                      "tools.read(", "tools.read_many(", "tools.edit_many(",
+                      "tools.bash(", "batch(", "store(", "load(", "ENV"});
     CheckLacks(sc->description, "4000");
-    // Mode = "on": only tools whose default script return value is not plain
-    // text carry Codemode: return hints; text-returning tools (read, edit,
-    // write, find, grep, plain_direct) stay undecorated to minimize prompt
-    // bloat.
-    const auto bs_on = FindToolSchema(h.pipeline, "bash");
-    REQUIRE(bs_on.has_value());
-    CheckContainsAll(
-        bs_on->description,
-        {"Codemode: `tools.bash(args)` resolves to", "output", "exit_code",
-         "execution_stop", "truncated", "spill_path?", "wall_time_ms"});
-    for (std::string_view t : {"read", "edit", "write", "find", "grep"}) {
+    // Mode = "on": core built-in tools (including bash) skip redundant
+    // Codemode: decoration, while non-built-in dynamic tools with output
+    // schemas still carry Codemode: return hints.
+    for (std::string_view t :
+         {"read", "bash", "edit", "write", "find", "grep"}) {
       CAPTURE(t);
       const auto s = FindToolSchema(h.pipeline, t);
       REQUIRE(s.has_value());
@@ -948,14 +944,11 @@ TEST_CASE(
   CHECK(out.GetInt64("lineCount") == 2);
   CHECK(out.GetString("pkgName") == "pike");
 
-  // Direct top-level read still renders header + line numbers for LLM editing.
+  // Direct top-level read emits raw lines without header or line-number arrows.
   const auto direct = h.Read(R"({"path":"nested/value.txt"})");
   REQUIRE(direct.success);
-  CheckContainsAll(direct.content, {"File: nested/value.txt (lines 1-2 of 2)",
-                                    "1\xE2\x86\x92"
-                                    "alpha\n",
-                                    "2\xE2\x86\x92"
-                                    "beta\n"});
+  CHECK(direct.content == "alpha\nbeta\n");
+  CheckContainsNone(direct.content, {"File:", "\xE2\x86\x92"});
 
   const auto top_level =
       h.Read(R"({"path":"nested/value.txt","structured":true})");
@@ -2708,5 +2701,83 @@ TEST_CASE(
     REQUIRE(ok_tool.success);
     CHECK(StripCodemodeHeader(ok_tool.content) == "ok-line");
     CheckLacks(ok_tool.content, "Hint:");
+  }
+
+  SUBCASE(
+      "positional JS shorthands, read_many C++ pre-filtering, and >256 KiB / "
+      "plain-text overflow summaries") {
+    ToolHarness h;
+    h.Write("a.txt", "line1\nmatch_alpha here\nline3\nmatch_beta here\n");
+    h.Write("b.txt", "first\nsecond\nmatch_alpha again\nfourth\n");
+
+    const auto shorthands = h.CodeJson(R"JS(
+      await tools.write("written.txt", "hello positional\nsecond line\n");
+      const r1 = await tools.read("written.txt");
+      const r2 = await tools.read("written.txt", { offset: 2, limit: 1 });
+      const rm = await tools.read_many(["a.txt", "b.txt"], {
+        offset: 1,
+        limit: 10,
+        pattern: "match_alpha",
+      });
+      const gr = await tools.grep("match_alpha", "a.txt");
+      const fn = await tools.find("*.txt", ".");
+      const sh = await tools.bash("echo hi-pos", 5);
+      const em = await tools.edit_many([
+        { path: "written.txt", edits: [{ old_text: "hello positional", new_text: "edited positional" }] }
+      ]);
+      const rAfter = await tools.read("written.txt");
+      return {
+        r1,
+        r2,
+        rmOk: rm.ok_count,
+        aHasLines: "lines" in rm.files[0],
+        aMatchCount: rm.files[0].match_count,
+        aFirstLine: rm.files[0].matches[0].line,
+        bMatchCount: rm.files[1].match_count,
+        bFirstLine: rm.files[1].matches[0].line,
+        grHas: gr.includes("match_alpha"),
+        fnHas: fn.includes("written.txt"),
+        shOut: sh.output.trim(),
+        emEdits: em.total_edits,
+        rAfter,
+      };
+    )JS");
+    CHECK(shorthands.GetString("r1") == "hello positional\nsecond line");
+    CHECK(shorthands.GetString("r2") == "second line");
+    CHECK(shorthands.GetInt64("rmOk") == 2);
+    CHECK(shorthands.GetBool("aHasLines") == false);
+    CHECK(shorthands.GetInt64("aMatchCount") == 1);
+    CHECK(shorthands.GetInt64("aFirstLine") == 2);
+    CHECK(shorthands.GetInt64("bMatchCount") == 1);
+    CHECK(shorthands.GetInt64("bFirstLine") == 3);
+    CHECK(shorthands.GetBool("grHas") == true);
+    CHECK(shorthands.GetBool("fnHas") == true);
+    CHECK(shorthands.GetString("shOut") == "hi-pos");
+    CHECK(shorthands.GetInt64("emEdits") == 1);
+    CHECK(shorthands.GetString("rAfter") == "edited positional\nsecond line");
+
+    // Oversized JSON return > 256 KiB emits schema summary without crashing.
+    const auto big_json = h.Code(R"JS(
+      const rows = [];
+      const pad = "x".repeat(120);
+      for (let i = 0; i < 2400; ++i) rows.push({ id: i, payload: pad });
+      return rows;
+    )JS");
+    REQUIRE(big_json.success);
+    CheckContainsAll(big_json.content,
+                     {"[Oversized JSON return (",
+                      "exceeded Script Store cap | schema: Array<2400>",
+                      "filter/map/slice inside script before returning]"});
+
+    // Oversized plain-text output emits plain-text truncation summary.
+    const auto big_text = h.Code(R"JS(
+      const lines = [];
+      for (let i = 0; i < 2500; ++i) lines.push("plain-row-" + i + "-" + "y".repeat(30));
+      return lines.join("\n");
+    )JS");
+    REQUIRE(big_text.success);
+    CheckContainsAll(big_text.content,
+                     {"[Oversized script output (", "lines) truncated",
+                      "filter/slice inside script before returning]"});
   }
 }

@@ -43,6 +43,9 @@ constexpr std::size_t kCopyBufferBytes = std::size_t{64} * 1024U;
 constexpr std::uint64_t kLineAlignScanBytes = 64ULL * 1024U;
 constexpr std::size_t kSpillHeadTailBudgetBytes = std::size_t{6} * 1024U;
 constexpr std::size_t kSpillDiagnosticMaxBytes = std::size_t{2} * 1024U;
+constexpr std::size_t kMaxDiagnosticClusters = 3U;
+constexpr std::uint64_t kDiagnosticClusterMinGapLines = 15U;
+constexpr std::size_t kDiagnosticMultiClusterMaxBytes = 680U;
 constexpr std::size_t kDiagnosticContextLinesBefore = 2U;
 constexpr std::size_t kDiagnosticContextBeforeMaxBytes = 256U;
 constexpr std::size_t kDiagnosticReadChunkBytes = std::size_t{64} * 1024U;
@@ -413,198 +416,293 @@ std::optional<std::uint64_t> FindFirstErrorLineInSpan(
   return start_line_1based + CountNewlinesFast(text.substr(0U, *earliest));
 }
 
-struct DiagnosticExcerpt {
+struct DiagnosticCluster {
   std::uint64_t first_line{0};
   std::uint64_t last_line{0};
   std::string text{};
 };
 
-// Extracts a line-aligned, UTF-8-safe excerpt (<= kSpillDiagnosticMaxBytes)
-// centered on the first error marker inside `omitted`. Returns std::nullopt
+struct DiagnosticExcerpt {
+  std::vector<DiagnosticCluster> clusters{};
+  std::uint64_t total_error_lines{0};
+};
+
+[[nodiscard]] DiagnosticCluster SliceSingleOversizedErrorLine(
+    std::string_view line_sv, std::uint64_t line_num, std::size_t max_bytes) {
+  const std::optional<std::size_t> rel = FindFirstErrorByteInSpan(line_sv);
+  const std::size_t rel_err = rel.value_or(0U);
+  const std::size_t pre_cap =
+      std::min<std::size_t>(kDiagnosticContextBeforeMaxBytes, max_bytes / 4U);
+  const std::size_t slice_start =
+      rel_err + (max_bytes / 4U) <= max_bytes
+          ? 0U
+          : pike::utf8::SafeCutTail(line_sv.substr(0U, rel_err), pre_cap);
+  const std::string_view remaining = line_sv.substr(slice_start);
+  const std::size_t slice_len = pike::utf8::SafeCutHead(remaining, max_bytes);
+  return DiagnosticCluster{
+      .first_line = line_num,
+      .last_line = line_num,
+      .text = std::string{remaining.substr(0U, slice_len)},
+  };
+}
+
+// Extracts up to 3 line-aligned, UTF-8-safe non-overlapping error clusters
+// (<= kSpillDiagnosticMaxBytes total) from `omitted`. Returns std::nullopt
 // when no error marker is present.
 [[nodiscard]] std::optional<DiagnosticExcerpt> ExtractDiagnosticExcerpt(
     std::string_view omitted, std::uint64_t omitted_start_line,
     bool start_is_line_aligned, bool end_is_line_aligned) {
-  const std::optional<std::size_t> err_pos = FindFirstErrorByteInSpan(omitted);
-  if (!err_pos.has_value()) return std::nullopt;
-
-  const std::size_t prev_nl = omitted.rfind('\n', *err_pos);
-  const std::size_t err_line_start =
-      prev_nl == std::string_view::npos ? 0U : (prev_nl + 1U);
-  const std::size_t next_nl = omitted.find('\n', *err_pos);
-  const std::size_t err_line_end =
-      next_nl == std::string_view::npos ? omitted.size() : (next_nl + 1U);
-  const std::size_t err_line_len = err_line_end - err_line_start;
-
-  if (err_line_len > kSpillDiagnosticMaxBytes) {
-    const std::string_view line_sv =
-        omitted.substr(err_line_start, err_line_len);
-    const std::size_t rel_err = *err_pos - err_line_start;
-    const std::size_t slice_start =
-        rel_err + 512U <= kSpillDiagnosticMaxBytes
-            ? 0U
-            : pike::utf8::SafeCutTail(line_sv.substr(0U, rel_err),
-                                      kDiagnosticContextBeforeMaxBytes);
-    const std::string_view remaining = line_sv.substr(slice_start);
-    const std::size_t slice_len =
-        pike::utf8::SafeCutHead(remaining, kSpillDiagnosticMaxBytes);
-    const std::uint64_t line_num =
-        omitted_start_line +
-        CountNewlinesFast(omitted.substr(0U, err_line_start));
-    return DiagnosticExcerpt{
-        .first_line = line_num,
-        .last_line = line_num,
-        .text = std::string{remaining.substr(0U, slice_len)},
-    };
-  }
-
-  std::size_t excerpt_start = err_line_start;
   std::size_t min_start = 0U;
+  std::uint64_t scan_line = omitted_start_line;
   if (!start_is_line_aligned) {
     const std::size_t first_nl = omitted.find('\n');
-    min_start =
-        first_nl == std::string_view::npos ? omitted.size() : (first_nl + 1U);
+    if (first_nl == std::string_view::npos) {
+      // Single partial line: still inspect if it contains an error anchor.
+      const std::optional<std::size_t> err_pos =
+          FindFirstErrorByteInSpan(omitted);
+      if (!err_pos.has_value()) return std::nullopt;
+      DiagnosticExcerpt ex;
+      ex.total_error_lines = 1U;
+      ex.clusters.push_back(SliceSingleOversizedErrorLine(
+          omitted, omitted_start_line, kSpillDiagnosticMaxBytes));
+      return ex;
+    }
+    min_start = first_nl + 1U;
+    ++scan_line;
   }
-  const std::size_t max_before =
-      std::min<std::size_t>(kDiagnosticContextBeforeMaxBytes,
-                            kSpillDiagnosticMaxBytes - err_line_len);
-  for (std::size_t lines_back = 0U;
-       lines_back < kDiagnosticContextLinesBefore && excerpt_start > min_start;
-       ++lines_back) {
-    const std::size_t prev_end = excerpt_start - 1U;
-    const std::size_t prev_line_nl = prev_end == 0U
-                                         ? std::string_view::npos
-                                         : omitted.rfind('\n', prev_end - 1U);
-    const std::size_t candidate_start =
-        prev_line_nl == std::string_view::npos ? 0U : (prev_line_nl + 1U);
-    if (candidate_start < min_start) break;
-    if (err_line_start - candidate_start > max_before) break;
-    excerpt_start = candidate_start;
-  }
-
-  std::size_t excerpt_end = err_line_end;
   std::size_t max_end = omitted.size();
   if (!end_is_line_aligned) {
     const std::size_t last_nl = omitted.rfind('\n');
-    max_end = last_nl == std::string_view::npos ? 0U : (last_nl + 1U);
+    if (last_nl != std::string_view::npos) {
+      max_end = last_nl + 1U;
+    }
   }
-  while (excerpt_end < max_end) {
-    const std::size_t nl = omitted.find('\n', excerpt_end);
-    const std::size_t candidate_end =
-        nl == std::string_view::npos ? max_end : (nl + 1U);
-    if (candidate_end <= excerpt_end) break;
-    if (candidate_end - excerpt_start > kSpillDiagnosticMaxBytes) break;
-    excerpt_end = candidate_end;
-  }
+  if (min_start >= max_end) return std::nullopt;
 
-  const std::string_view text =
-      omitted.substr(excerpt_start, excerpt_end - excerpt_start);
-  const std::uint64_t first_line =
-      omitted_start_line + CountNewlinesFast(omitted.substr(0U, excerpt_start));
-  std::string_view trimmed = text;
-  if (!trimmed.empty() && trimmed.back() == '\n') {
-    trimmed.remove_suffix(1U);
-  }
-  const std::uint64_t last_line = first_line + CountNewlinesFast(trimmed);
-  return DiagnosticExcerpt{
-      .first_line = first_line,
-      .last_line = last_line,
-      .text = std::string{text},
+  struct AnchorHit {
+    std::uint64_t line_no{0};
+    std::size_t line_start{0};
+    std::size_t line_end{0};
   };
+  std::vector<AnchorHit> anchors;
+  anchors.reserve(kMaxDiagnosticClusters);
+  std::uint64_t total_error_lines = 0U;
+
+  std::size_t pos = min_start;
+  std::uint64_t cur_line = scan_line;
+  while (pos < max_end) {
+    const std::size_t nl = omitted.find('\n', pos);
+    const std::size_t line_end =
+        (nl == std::string_view::npos || nl >= max_end) ? max_end : (nl + 1U);
+    const std::string_view line_sv = omitted.substr(pos, line_end - pos);
+    if (LooksLikeErrorAnchorLine(line_sv)) {
+      ++total_error_lines;
+      if (anchors.size() < kMaxDiagnosticClusters &&
+          (anchors.empty() || cur_line >= anchors.back().line_no +
+                                              kDiagnosticClusterMinGapLines)) {
+        anchors.push_back({cur_line, pos, line_end});
+      }
+    }
+    pos = line_end;
+    ++cur_line;
+  }
+  if (anchors.empty()) return std::nullopt;
+
+  const std::size_t cluster_cap = anchors.size() == 1U
+                                      ? kSpillDiagnosticMaxBytes
+                                      : kDiagnosticMultiClusterMaxBytes;
+  const std::size_t pre_lines_cap =
+      anchors.size() == 1U ? kDiagnosticContextLinesBefore : 1U;
+
+  DiagnosticExcerpt excerpt;
+  excerpt.total_error_lines = total_error_lines;
+  excerpt.clusters.reserve(anchors.size());
+  std::size_t prev_cluster_end = min_start;
+
+  for (std::size_t k = 0U; k < anchors.size(); ++k) {
+    const AnchorHit& hit = anchors[k];
+    const std::size_t err_line_len = hit.line_end - hit.line_start;
+    if (err_line_len > cluster_cap) {
+      excerpt.clusters.push_back(SliceSingleOversizedErrorLine(
+          omitted.substr(hit.line_start, err_line_len), hit.line_no,
+          cluster_cap));
+      prev_cluster_end = hit.line_end;
+      continue;
+    }
+
+    const std::size_t lower_bound = std::max(min_start, prev_cluster_end);
+    std::size_t excerpt_start = hit.line_start;
+    const std::size_t max_before = std::min<std::size_t>(
+        kDiagnosticContextBeforeMaxBytes, cluster_cap - err_line_len);
+    for (std::size_t lines_back = 0U;
+         lines_back < pre_lines_cap && excerpt_start > lower_bound;
+         ++lines_back) {
+      const std::size_t prev_end = excerpt_start - 1U;
+      const std::size_t prev_line_nl = prev_end == 0U
+                                           ? std::string_view::npos
+                                           : omitted.rfind('\n', prev_end - 1U);
+      const std::size_t candidate_start =
+          prev_line_nl == std::string_view::npos ? 0U : (prev_line_nl + 1U);
+      if (candidate_start < lower_bound) break;
+      if (hit.line_start - candidate_start > max_before) break;
+      excerpt_start = candidate_start;
+    }
+
+    const std::size_t upper_bound =
+        (k + 1U < anchors.size()) ? anchors[k + 1U].line_start : max_end;
+    std::size_t excerpt_end = hit.line_end;
+    while (excerpt_end < upper_bound) {
+      const std::size_t nl = omitted.find('\n', excerpt_end);
+      const std::size_t candidate_end =
+          (nl == std::string_view::npos || nl >= upper_bound) ? upper_bound
+                                                              : (nl + 1U);
+      if (candidate_end <= excerpt_end) break;
+      if (candidate_end - excerpt_start > cluster_cap) break;
+      excerpt_end = candidate_end;
+    }
+
+    const std::string_view text =
+        omitted.substr(excerpt_start, excerpt_end - excerpt_start);
+    const std::uint64_t first_line =
+        omitted_start_line +
+        CountNewlinesFast(omitted.substr(0U, excerpt_start));
+    std::string_view trimmed = text;
+    if (!trimmed.empty() && trimmed.back() == '\n') {
+      trimmed.remove_suffix(1U);
+    }
+    const std::uint64_t last_line = first_line + CountNewlinesFast(trimmed);
+    excerpt.clusters.push_back(DiagnosticCluster{
+        .first_line = first_line,
+        .last_line = last_line,
+        .text = std::string{text},
+    });
+    prev_cluster_end = excerpt_end;
+  }
+  return excerpt;
 }
 
-struct DiagnosticWindowReader {
-  std::uint64_t err_line{0};
+struct StreamingClusterCollector {
+  struct ClusterState {
+    std::uint64_t anchor_line{0};
+    std::uint64_t first_line{0};
+    std::uint64_t last_line{0};
+    std::vector<std::pair<std::uint64_t, std::string>> lines{};
+    std::size_t bytes{0};
+    std::size_t max_bytes{0};
+    bool full{false};
+  };
+
+  std::uint64_t first_omitted{1};
   std::uint64_t last_omitted{0};
   std::uint64_t cur_line{1};
-  std::uint64_t window_first_line{1};
-  std::string window{};
-  std::size_t pre_line_start{0};
-  bool oversized_pre_line{false};
-  std::size_t err_line_bytes{0};
-  std::size_t post_err_bytes{0};
-  std::size_t cur_post_line_start{0};
-  bool capturing{false};
+  std::uint64_t total_error_lines{0};
+  std::deque<std::pair<std::uint64_t, std::string>> pre_ring{};
+  std::vector<ClusterState> clusters{};
+  std::string line_buf{};
+  bool line_oversized{false};
   bool done{false};
 
-  void TrimFrontPreContext() {
-    if (oversized_pre_line) {
-      window.clear();
-      window_first_line = cur_line + 1U;
-      oversized_pre_line = false;
+  void CommitLine(std::string_view line_with_nl) {
+    if (cur_line < first_omitted) {
       return;
     }
-    while (window.size() > kDiagnosticContextBeforeMaxBytes) {
-      const std::size_t front_nl = window.find('\n');
-      if (front_nl == std::string_view::npos) {
-        window.clear();
-        window_first_line = cur_line + 1U;
-        return;
-      }
-      window.erase(0U, front_nl + 1U);
-      ++window_first_line;
-    }
-  }
-
-  void FeedSegment(std::string_view seg, bool has_nl) {
-    if (cur_line < err_line) {
-      if (!oversized_pre_line && window.size() - pre_line_start + seg.size() <=
-                                     kDiagnosticContextBeforeMaxBytes) {
-        window.append(seg);
-      } else {
-        oversized_pre_line = true;
-      }
-      if (has_nl) {
-        TrimFrontPreContext();
-        ++cur_line;
-        pre_line_start = window.size();
-      }
-      return;
-    }
-    if (cur_line == err_line) {
-      const std::size_t room =
-          err_line_bytes < kDiagnosticSingleLineReadCapBytes
-              ? (kDiagnosticSingleLineReadCapBytes - err_line_bytes)
-              : 0U;
-      const std::size_t take = std::min(seg.size(), room);
-      window.append(seg.substr(0U, take));
-      err_line_bytes += take;
-      post_err_bytes += take;
-      if (has_nl && take == seg.size()) {
-        ++cur_line;
-        cur_post_line_start = window.size();
-      } else if (err_line_bytes >= kDiagnosticSingleLineReadCapBytes) {
-        done = true;
-      }
-      return;
-    }
-    if (post_err_bytes >= kSpillDiagnosticMaxBytes ||
-        seg.size() > kSpillDiagnosticMaxBytes - post_err_bytes) {
-      window.resize(cur_post_line_start);
+    if (cur_line > last_omitted) {
       done = true;
       return;
     }
-    window.append(seg);
-    post_err_bytes += seg.size();
-    if (has_nl) {
-      ++cur_line;
-      cur_post_line_start = window.size();
+
+    const bool is_error = LooksLikeErrorAnchorLine(line_with_nl);
+    if (is_error) {
+      ++total_error_lines;
+    }
+
+    const bool start_new_cluster =
+        is_error && clusters.size() < kMaxDiagnosticClusters &&
+        (clusters.empty() || cur_line >= clusters.back().anchor_line +
+                                             kDiagnosticClusterMinGapLines);
+
+    if (start_new_cluster) {
+      if (!clusters.empty()) {
+        clusters.back().full = true;
+      }
+      const std::size_t cap = clusters.empty()
+                                  ? kSpillDiagnosticMaxBytes
+                                  : kDiagnosticMultiClusterMaxBytes;
+      const std::size_t pre_limit =
+          clusters.empty() ? kDiagnosticContextLinesBefore : 1U;
+      const std::uint64_t min_pre_line =
+          clusters.empty() ? first_omitted : (clusters.back().last_line + 1U);
+
+      ClusterState cs{};
+      cs.anchor_line = cur_line;
+      cs.max_bytes = cap;
+
+      if (line_with_nl.size() > cap) {
+        std::string anchor_text =
+            SliceSingleOversizedErrorLine(line_with_nl, cur_line, cap).text;
+        cs.first_line = cur_line;
+        cs.last_line = cur_line;
+        cs.bytes = anchor_text.size();
+        cs.lines.emplace_back(cur_line, std::move(anchor_text));
+        cs.full = true;
+      } else {
+        std::string anchor_text{line_with_nl};
+        const std::size_t max_pre_bytes =
+            anchor_text.size() < cap
+                ? std::min<std::size_t>(kDiagnosticContextBeforeMaxBytes,
+                                        cap - anchor_text.size())
+                : 0U;
+        std::vector<std::pair<std::uint64_t, std::string>> chosen_pre;
+        std::size_t pre_bytes = 0U;
+        for (auto it = pre_ring.rbegin();
+             it != pre_ring.rend() && chosen_pre.size() < pre_limit; ++it) {
+          if (it->first < min_pre_line) break;
+          if (pre_bytes + it->second.size() > max_pre_bytes) break;
+          chosen_pre.push_back(*it);
+          pre_bytes += it->second.size();
+        }
+        std::reverse(chosen_pre.begin(), chosen_pre.end());
+        for (auto& p : chosen_pre) {
+          if (cs.lines.empty()) cs.first_line = p.first;
+          cs.last_line = p.first;
+          cs.bytes += p.second.size();
+          cs.lines.push_back(std::move(p));
+        }
+        if (cs.lines.empty()) cs.first_line = cur_line;
+        cs.last_line = cur_line;
+        cs.bytes += anchor_text.size();
+        cs.lines.emplace_back(cur_line, std::move(anchor_text));
+      }
+      clusters.push_back(std::move(cs));
+    } else if (!clusters.empty() && !clusters.back().full) {
+      ClusterState& cur = clusters.back();
+      if (cur.bytes + line_with_nl.size() <= cur.max_bytes) {
+        cur.last_line = cur_line;
+        cur.bytes += line_with_nl.size();
+        cur.lines.emplace_back(cur_line, std::string{line_with_nl});
+      } else {
+        cur.full = true;
+      }
+    }
+
+    if (line_with_nl.size() <= kDiagnosticContextBeforeMaxBytes) {
+      pre_ring.emplace_back(cur_line, std::string{line_with_nl});
+      while (pre_ring.size() > kDiagnosticContextLinesBefore) {
+        pre_ring.pop_front();
+      }
+    } else {
+      pre_ring.clear();
     }
   }
 
-  void FeedChunk(std::string_view chunk, std::uint64_t window_start_line) {
+  void FeedChunk(std::string_view chunk) {
     std::size_t pos = 0U;
     while (pos < chunk.size() && !done) {
-      if (!capturing) {
+      if (cur_line < first_omitted) {
         const std::size_t nl = chunk.find('\n', pos);
         if (nl == std::string_view::npos) return;
         ++cur_line;
         pos = nl + 1U;
-        if (cur_line >= window_start_line) {
-          capturing = true;
-          window_first_line = cur_line;
-          pre_line_start = window.size();
-        }
         continue;
       }
       if (cur_line > last_omitted) {
@@ -614,16 +712,105 @@ struct DiagnosticWindowReader {
       const std::size_t nl = chunk.find('\n', pos);
       const std::size_t seg_end =
           nl == std::string_view::npos ? chunk.size() : (nl + 1U);
-      FeedSegment(chunk.substr(pos, seg_end - pos),
-                  nl != std::string_view::npos);
+      const std::string_view seg = chunk.substr(pos, seg_end - pos);
+      if (line_buf.size() < kDiagnosticSingleLineReadCapBytes) {
+        const std::size_t room =
+            kDiagnosticSingleLineReadCapBytes - line_buf.size();
+        const std::size_t take = std::min(seg.size(), room);
+        line_buf.append(seg.substr(0U, take));
+        if (take < seg.size()) line_oversized = true;
+      } else {
+        line_oversized = true;
+      }
       pos = seg_end;
+      if (nl != std::string_view::npos) {
+        CommitLine(line_buf);
+        line_buf.clear();
+        line_oversized = false;
+        ++cur_line;
+      }
     }
+  }
+
+  void FinishEof() {
+    if (!done && !line_buf.empty() && cur_line >= first_omitted &&
+        cur_line <= last_omitted) {
+      CommitLine(line_buf);
+      line_buf.clear();
+    }
+  }
+
+  [[nodiscard]] std::optional<DiagnosticExcerpt> Build() {
+    if (clusters.empty()) return std::nullopt;
+    // If multiple clusters were found, trim cluster 0 down to the multi-cluster
+    // cap so total combined bytes stay <= kSpillDiagnosticMaxBytes (2048 B).
+    if (clusters.size() > 1U &&
+        clusters[0].bytes > kDiagnosticMultiClusterMaxBytes) {
+      ClusterState& c0 = clusters[0];
+      std::vector<std::pair<std::uint64_t, std::string>> trimmed;
+      std::size_t used = 0U;
+      std::size_t anchor_idx = 0U;
+      for (std::size_t i = 0U; i < c0.lines.size(); ++i) {
+        if (c0.lines[i].first == c0.anchor_line) {
+          anchor_idx = i;
+          break;
+        }
+      }
+      // Keep at most 1 pre-context line before anchor when trimming.
+      if (anchor_idx > 0U) {
+        const auto& pre = c0.lines[anchor_idx - 1U];
+        const auto& anc = c0.lines[anchor_idx];
+        if (pre.second.size() + anc.second.size() <=
+            kDiagnosticMultiClusterMaxBytes) {
+          trimmed.push_back(pre);
+          used += pre.second.size();
+        }
+      }
+      for (std::size_t i = anchor_idx; i < c0.lines.size(); ++i) {
+        const auto& item = c0.lines[i];
+        if (trimmed.empty() &&
+            item.second.size() > kDiagnosticMultiClusterMaxBytes) {
+          auto sliced = SliceSingleOversizedErrorLine(
+              item.second, item.first, kDiagnosticMultiClusterMaxBytes);
+          trimmed.emplace_back(item.first, std::move(sliced.text));
+          break;
+        }
+        if (used + item.second.size() > kDiagnosticMultiClusterMaxBytes) break;
+        trimmed.push_back(item);
+        used += item.second.size();
+      }
+      c0.lines = std::move(trimmed);
+      if (!c0.lines.empty()) {
+        c0.first_line = c0.lines.front().first;
+        c0.last_line = c0.lines.back().first;
+      }
+    }
+
+    DiagnosticExcerpt out;
+    out.total_error_lines = total_error_lines;
+    out.clusters.reserve(clusters.size());
+    for (const ClusterState& cs : clusters) {
+      if (cs.lines.empty()) continue;
+      std::string text;
+      for (const auto& [ln, s] : cs.lines) {
+        (void)ln;
+        text.append(s);
+      }
+      out.clusters.push_back(DiagnosticCluster{
+          .first_line = cs.first_line,
+          .last_line = cs.last_line,
+          .text = std::move(text),
+      });
+    }
+    return out.clusters.empty()
+               ? std::nullopt
+               : std::optional<DiagnosticExcerpt>{std::move(out)};
   }
 };
 
-// Streams `spill_path` up to `err_line` without retaining earlier output,
-// captures a bounded window across [first_omitted, last_omitted], and extracts
-// the diagnostic excerpt around `err_line`.
+// Streams `spill_path` across [first_omitted, last_omitted] in O(1) RAM and
+// extracts up to 3 non-overlapping error clusters (<=
+// kSpillDiagnosticMaxBytes).
 [[nodiscard]] std::optional<DiagnosticExcerpt> ReadOmittedDiagnosticExcerpt(
     const std::string& spill_path, std::uint64_t first_omitted,
     std::uint64_t last_omitted, std::uint64_t err_line) {
@@ -633,42 +820,60 @@ struct DiagnosticWindowReader {
   const pike::UniqueFd fd{::open(spill_path.c_str(), O_RDONLY | O_CLOEXEC)};
   if (!fd) return std::nullopt;
 
-  const std::uint64_t window_start_line = std::max<std::uint64_t>(
-      first_omitted, err_line > kDiagnosticContextLinesBefore
-                         ? (err_line - kDiagnosticContextLinesBefore)
-                         : 1U);
-  DiagnosticWindowReader reader{
-      .err_line = err_line,
+  StreamingClusterCollector collector{
+      .first_omitted = first_omitted,
       .last_omitted = last_omitted,
-      .window_first_line = window_start_line,
-      .capturing = (window_start_line == 1U),
   };
 
   std::array<char, kDiagnosticReadChunkBytes> buf{};
-  while (!reader.done) {
+  while (!collector.done) {
     const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
     if (n == 0) break;
     if (n < 0) {
       if (errno == EINTR) continue;
       return std::nullopt;
     }
-    reader.FeedChunk(std::string_view{buf.data(), static_cast<std::size_t>(n)},
-                     window_start_line);
+    collector.FeedChunk(
+        std::string_view{buf.data(), static_cast<std::size_t>(n)});
   }
-
-  return ExtractDiagnosticExcerpt(reader.window, reader.window_first_line,
-                                  /*start_is_line_aligned=*/true,
-                                  /*end_is_line_aligned=*/true);
+  collector.FinishEof();
+  return collector.Build();
 }
 
 void AppendDiagnosticExcerpt(std::string& out, const DiagnosticExcerpt& excerpt,
                              std::string_view spill_path) {
-  if (excerpt.text.empty()) return;
-  out += "[Diagnostic excerpt from omitted middle, lines " +
-         std::to_string(excerpt.first_line) + "-" +
-         std::to_string(excerpt.last_line) + " of " + std::string{spill_path} +
-         "]\n";
-  out.append(excerpt.text);
+  if (excerpt.clusters.empty()) return;
+  if (excerpt.clusters.size() == 1U) {
+    const DiagnosticCluster& c = excerpt.clusters.front();
+    if (c.text.empty()) return;
+    out += "[Diagnostic excerpt from omitted middle, lines " +
+           std::to_string(c.first_line) + "-" + std::to_string(c.last_line) +
+           " of " + std::string{spill_path} + "]\n";
+    out.append(c.text);
+    if (!out.empty() && out.back() != '\n') {
+      out.push_back('\n');
+    }
+    out += "[... end diagnostic excerpt ...]\n";
+    return;
+  }
+
+  out += "[Diagnostic excerpt from omitted middle, lines ";
+  for (std::size_t i = 0U; i < excerpt.clusters.size(); ++i) {
+    if (i > 0U) out += ", ";
+    out += std::to_string(excerpt.clusters[i].first_line) + "-" +
+           std::to_string(excerpt.clusters[i].last_line);
+  }
+  out += " (" + std::to_string(excerpt.clusters.size()) + " of " +
+         std::to_string(excerpt.total_error_lines) + " error lines shown) of " +
+         std::string{spill_path} + "]\n";
+  for (std::size_t i = 0U; i < excerpt.clusters.size(); ++i) {
+    if (i > 0U) {
+      if (!out.empty() && out.back() != '\n') out.push_back('\n');
+      out += "-- lines " + std::to_string(excerpt.clusters[i].first_line) +
+             "-" + std::to_string(excerpt.clusters[i].last_line) + " --\n";
+    }
+    out.append(excerpt.clusters[i].text);
+  }
   if (!out.empty() && out.back() != '\n') {
     out.push_back('\n');
   }
@@ -1807,8 +2012,9 @@ void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
 
   const std::string log_path_str = log_file.generic_string();
   std::string formatted;
-  formatted.reserve(head.size() + tail.size() + log_path_str.size() +
-                    (excerpt.has_value() ? excerpt->text.size() + 192U : 128U));
+  formatted.reserve(
+      head.size() + tail.size() + log_path_str.size() +
+      (excerpt.has_value() ? kSpillDiagnosticMaxBytes + 256U : 128U));
   formatted.append(head);
   if (!formatted.empty() && formatted.back() != '\n') formatted.push_back('\n');
   formatted += "[... " + std::to_string(omitted.size()) + " bytes / " +
