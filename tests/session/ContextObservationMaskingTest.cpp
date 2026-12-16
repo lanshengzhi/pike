@@ -80,8 +80,9 @@ InferenceRequest BuildSampleMultiTurnRequest(std::size_t total_turns,
   for (std::size_t i = 0; i < total_turns; ++i) {
     const std::string cid = "call_" + std::to_string(i);
     req.messages.push_back(MakeUser("prompt " + std::to_string(i)));
-    req.messages.push_back(
-        MakeAssistantToolCall(cid, (i % 2 == 0) ? "read" : "bash"));
+    req.messages.push_back(MakeAssistantToolCall(
+        cid, (i % 2 == 0) ? "read" : "grep",
+        R"({"path":"file_)" + std::to_string(i) + R"(.txt"})"));
     req.messages.push_back(
         MakeToolResult(cid, MakeLines(100, (stale_bytes + 99) / 100,
                                       static_cast<char>('a' + (i % 26)))));
@@ -93,24 +94,29 @@ InferenceRequest BuildSampleMultiTurnRequest(std::size_t total_turns,
 }  // namespace
 
 TEST_CASE(
-    "Context observation masking: below watermark preserves KV-cache prefix "
-    "byte-identically") {
+    "Context observation masking: defaults, soft trigger, and below-watermark "
+    "no-op") {
   const ObservationMaskingConfig cfg{};
   REQUIRE(cfg.enabled);
   REQUIRE(cfg.keep_recent_turns == 6);
-  REQUIRE(cfg.min_mask_bytes == 4096);
+  REQUIRE(cfg.epoch_step_turns == 12);
+  REQUIRE(cfg.soft_trigger_tokens == 64'000);
   REQUIRE(cfg.trigger_ratio == doctest::Approx(0.75));
+  REQUIRE(cfg.min_batch_saved_bytes == 32'768);
+  REQUIRE(cfg.min_mask_bytes == 4'096);
+  REQUIRE(cfg.min_superseded_read_bytes == 512);
+  REQUIRE(cfg.min_superseded_bash_bytes == 2'048);
 
-  InferenceRequest req = BuildSampleMultiTurnRequest(10, 6000);
+  InferenceRequest req = BuildSampleMultiTurnRequest(20, 6000);
   const std::vector<ModelMessage> snapshot_messages = req.messages;
   const std::string snapshot_system = req.system;
   const std::string snapshot_suffix = req.system_suffix;
   const std::vector<ToolSchema> snapshot_tools = req.tools;
   const CachePlan snapshot_cache = req.cache;
 
-  SUBCASE("estimated tokens strictly below 75% watermark is a strict no-op") {
-    CHECK_FALSE(ShouldMaskObservations(74'999, 100'000, cfg));
-    const auto res = MaskStaleToolOutputs(req, cfg, 100'000, 74'999);
+  SUBCASE("below both soft trigger and ratio watermark is a strict no-op") {
+    CHECK_FALSE(ShouldMaskObservations(63'999, 100'000, cfg));
+    const auto res = MaskStaleToolOutputs(req, cfg, 100'000, 63'999);
     CHECK_FALSE(res.active);
     CHECK(res.masked_count == 0);
     CHECK(res.bytes_before == 0);
@@ -122,11 +128,20 @@ TEST_CASE(
     CHECK(req.cache == snapshot_cache);
   }
 
-  SUBCASE("unknown context window (0) stays inactive and byte-identical") {
-    CHECK_FALSE(ShouldMaskObservations(90'000, 0, cfg));
-    const auto res = MaskStaleToolOutputs(req, cfg, 0, 90'000);
+  SUBCASE("soft_trigger_tokens activates even on 1M-window or unknown window") {
+    CHECK(ShouldMaskObservations(64'000, 1'000'000, cfg));
+    CHECK(ShouldMaskObservations(64'000, 0, cfg));
+    CHECK_FALSE(ShouldMaskObservations(63'999, 1'000'000, cfg));
+  }
+
+  SUBCASE("soft_trigger_tokens=0 relies solely on trigger_ratio * window") {
+    ObservationMaskingConfig ratio_only = cfg;
+    ratio_only.soft_trigger_tokens = 0;
+    CHECK_FALSE(ShouldMaskObservations(74'999, 100'000, ratio_only));
+    CHECK(ShouldMaskObservations(75'000, 100'000, ratio_only));
+    CHECK_FALSE(ShouldMaskObservations(90'000, 0, ratio_only));
+    const auto res = MaskStaleToolOutputs(req, ratio_only, 0, 90'000);
     CHECK_FALSE(res.active);
-    CHECK(res.masked_count == 0);
     CHECK(req.messages == snapshot_messages);
   }
 
@@ -143,130 +158,241 @@ TEST_CASE(
     CHECK_FALSE(r2.active);
     CHECK(req.messages == snapshot_messages);
   }
-
-  SUBCASE("implicit token estimate below watermark is a strict no-op") {
-    // 10 turns * ~6000 chars ~ 15k tokens << 75% of 100k context window.
-    const auto res = MaskStaleToolOutputs(req, cfg, 100'000);
-    CHECK_FALSE(res.active);
-    CHECK(res.masked_count == 0);
-    CHECK(req.messages == snapshot_messages);
-  }
 }
 
 TEST_CASE(
-    "Context observation masking: above watermark masks only stale oversized "
-    "tool results") {
+    "Context observation masking: epoch-quantized frontier is KV-cache "
+    "invariant between epochs") {
+  ObservationMaskingConfig cfg{};
+  cfg.keep_recent_turns = 6;
+  cfg.epoch_step_turns = 12;
+  cfg.min_batch_saved_bytes = 0;
+  cfg.min_mask_bytes = 4'096;
+
+  // Turn 17: eligible = 17 - 6 = 11 < 12 -> quantized_turns = 0 -> no-op.
+  {
+    InferenceRequest req17 = BuildSampleMultiTurnRequest(17, 5'000);
+    const auto original17 = req17.messages;
+    const auto res17 = MaskStaleToolOutputs(req17, cfg, 200'000, 70'000);
+    CHECK_FALSE(res17.active);
+    CHECK(res17.masked_count == 0);
+    CHECK(req17.messages == original17);
+  }
+
+  // Turn 18: eligible = 12 -> quantized_turns = 12 -> first 12 tool results
+  // masked; turns 12..17 untouched.
+  InferenceRequest req18 = BuildSampleMultiTurnRequest(18, 5'000);
+  const auto res18 = MaskStaleToolOutputs(req18, cfg, 200'000, 70'000);
+  CHECK(res18.active);
+  CHECK(res18.masked_count == 12);
+
+  // Turns 19..29: quantized_turns remains 12; prefix messages [0..req18.size())
+  // are 100% byte-identical to req18!
+  for (std::size_t turns = 19; turns <= 29; ++turns) {
+    InferenceRequest req_n = BuildSampleMultiTurnRequest(turns, 5'000);
+    const auto res_n = MaskStaleToolOutputs(req_n, cfg, 200'000, 70'000);
+    CAPTURE(turns);
+    CHECK(res_n.active);
+    CHECK(res_n.masked_count == 12);
+    REQUIRE(req_n.messages.size() > req18.messages.size());
+    for (std::size_t m = 0; m < req18.messages.size(); ++m) {
+      CAPTURE(m);
+      CHECK(req_n.messages[m] == req18.messages[m]);
+    }
+  }
+
+  // Turn 30: eligible = 24 -> quantized_turns advances to 24.
+  InferenceRequest req30 = BuildSampleMultiTurnRequest(30, 5'000);
+  const auto res30 = MaskStaleToolOutputs(req30, cfg, 200'000, 70'000);
+  CHECK(res30.active);
+  CHECK(res30.masked_count == 24);
+}
+
+TEST_CASE(
+    "Context observation masking: causal-lossless folding for superseded read, "
+    "superseded bash, and oversized outputs") {
+  ObservationMaskingConfig cfg{};
+  cfg.keep_recent_turns = 2;
+  cfg.epoch_step_turns = 1;
+  cfg.min_batch_saved_bytes = 0;
+  cfg.min_mask_bytes = 4'096;
+  cfg.min_superseded_read_bytes = 512;
+  cfg.min_superseded_bash_bytes = 2'048;
+
   InferenceRequest req;
   req.model = "mock-model";
   req.system = "Frozen system prompt";
-  req.system_suffix = "<cwd>/workspace</cwd>";
-  req.tools.push_back(ToolSchema{.name = "read", .parameters_json = "{}"});
 
-  const std::string old_big_read = MakeLines(100, 50, 'R');     // 5000 bytes
-  const std::string old_small_bash = "exit 0\n";                // 7 bytes
-  const std::string old_big_grep = MakeLines(60, 100, 'G');     // 6000 bytes
-  const std::string old_boundary(4096, 'B');                    // == 4096 bytes
-  const std::string recent_big_read = MakeLines(120, 50, 'N');  // 6000 bytes
+  const std::string superseded_read_body(800, 'R');   // >= 512, < 4096
+  const std::string failed_edit_read_body(800, 'U');  // >= 512, < 4096
+  const std::string below_general_body(4095, 'B');    // < 4096
+  const std::string exact_general_body(4096, 'G');    // == 4096
+  const std::string old_bash_body =
+      "$ cmake --build build\n"
+      "Compiling foo.cpp...\n"
+      "src/foo.cpp:42:5: error: missing semicolon\n" +
+      MakeLines(60, 50, 'b');  // > 2048
+  const std::string latest_bash_body =
+      "$ ctest\n" + MakeLines(45, 60, 'L');  // > 2048, < 4096
 
-  // Turn 1 (stale): oversized read
-  req.messages.push_back(MakeUser("user turn 1"));
-  req.messages.push_back(MakeAssistantToolCall("c1", "read"));
-  req.messages.push_back(MakeToolResult("c1", old_big_read));
-
-  // Turn 2 (stale): small bash
-  req.messages.push_back(MakeUser("user turn 2"));
-  req.messages.push_back(MakeAssistantToolCall("c2", "bash"));
-  req.messages.push_back(MakeToolResult("c2", old_small_bash));
-
-  // Turn 3 (stale): parallel tool calls (one > 4096, one == 4096)
+  // Turn 1: read ./src/foo.cpp (will be superseded by later succeeded edit)
+  req.messages.push_back(MakeUser("read foo"));
   req.messages.push_back(
-      MakeAssistantParallelCalls({{"c3a", "grep"}, {"c3b", "read"}}));
-  req.messages.push_back(MakeToolResult("c3a", old_big_grep));
-  req.messages.push_back(MakeToolResult("c3b", old_boundary));
+      MakeAssistantToolCall("r1", "read", R"({"path":"./src/foo.cpp"})"));
+  req.messages.push_back(MakeToolResult("r1", superseded_read_body));
 
-  // Turns 4..9: 6 recent assistant turns (indices 9..20), including oversized
-  // results at the boundary (turn 4) and at the tail (turn 9).
-  for (int t = 4; t <= 9; ++t) {
-    const std::string cid = "c" + std::to_string(t);
-    req.messages.push_back(MakeUser("user turn " + std::to_string(t)));
-    req.messages.push_back(MakeAssistantToolCall(cid, "read"));
-    req.messages.push_back(MakeToolResult(
-        cid, (t == 4 || t == 9) ? recent_big_read : "small recent\n"));
-  }
-  req.cache.message_breakpoints.push_back(req.messages.size() - 1);
+  // Turn 2: read src/bar.cpp (later edit FAILS -> must NOT be superseded)
+  req.messages.push_back(MakeUser("read bar"));
+  req.messages.push_back(
+      MakeAssistantToolCall("r2", "read", R"({"path":"src/bar.cpp"})"));
+  req.messages.push_back(MakeToolResult("r2", failed_edit_read_body));
 
-  const std::vector<ModelMessage> original = req.messages;
+  // Turn 3: stale bash with error marker (followed by later bash in turn 6)
+  req.messages.push_back(MakeUser("build"));
+  req.messages.push_back(MakeAssistantToolCall("b1", "bash", R"({"cmd":"b"})"));
+  req.messages.push_back(MakeToolResult("b1", old_bash_body));
 
-  // Exactly at 75% watermark (75,000 / 100,000).
-  REQUIRE(ShouldMaskObservations(75'000, 100'000));
-  const ObservationMaskingResult res =
-      MaskStaleToolOutputs(req, ObservationMaskingConfig{}, 100'000, 75'000);
+  // Turn 4: parallel grep: one 4095 bytes (verbatim), one 4096 bytes (masked)
+  req.messages.push_back(
+      MakeAssistantParallelCalls({{"g1", "grep"}, {"g2", "grep"}}));
+  req.messages.push_back(MakeToolResult("g1", below_general_body));
+  req.messages.push_back(MakeToolResult("g2", exact_general_body));
+
+  // Turn 5: failed edit on src/bar.cpp (must not supersede r2)
+  req.messages.push_back(
+      MakeAssistantToolCall("e_fail", "edit", R"({"path":"src/bar.cpp"})"));
+  req.messages.push_back(
+      MakeToolResult("e_fail", "Error[InvalidArgument]: old_text not found"));
+
+  // Turn 6 (recent window starts here, keep_recent_turns = 2):
+  // succeeded edit on src//./foo.cpp (normalizes to src/foo.cpp)
+  req.messages.push_back(
+      MakeAssistantToolCall("e_ok", "edit", R"({"path":"src//./foo.cpp"})"));
+  req.messages.push_back(MakeToolResult("e_ok", "Edited src/foo.cpp"));
+
+  // Turn 7 (recent): latest bash (not superseded, also inside recent window)
+  req.messages.push_back(MakeAssistantToolCall("b2", "bash", R"({"cmd":"t"})"));
+  req.messages.push_back(MakeToolResult("b2", latest_bash_body));
+
+  const auto original = req.messages;
+  const auto res = MaskStaleToolOutputs(req, cfg, 100'000, 80'000);
 
   CHECK(res.active);
-  CHECK(res.masked_count == 2);
-  CHECK(res.bytes_before == old_big_read.size() + old_big_grep.size());
+  CHECK(res.masked_count == 3);
   CHECK(res.bytes_after < res.bytes_before);
 
-  // Message vector length and cache breakpoint index preserved.
-  REQUIRE(req.messages.size() == original.size());
-  CHECK(req.cache.message_breakpoints ==
-        std::vector<std::size_t>{original.size() - 1});
-  CHECK(req.system == "Frozen system prompt");
-  CHECK(req.system_suffix == "<cwd>/workspace</cwd>");
-
-  // Turn 1: stale oversized read is masked with exact format and pairing.
-  CHECK(req.messages[2].role == MessageRole::kTool);
-  CHECK(req.messages[2].tool_call_id == "c1");
+  // Case 1: superseded read of ./src/foo.cpp -> normalized src/foo.cpp
+  CHECK(req.messages[2].tool_call_id == "r1");
   CHECK(req.messages[2].content ==
-        "[masked stale tool output: read (5000 bytes, 100 lines) "
-        "\xE2\x80\x94 re-read file or inspect spill log if needed]");
+        "[stale read of src/foo.cpp (800 bytes) superseded by later edit]");
 
-  // Turn 2: stale small bash is kept verbatim.
+  // Failed edit did NOT supersede r2
   CHECK(req.messages[5] == original[5]);
 
-  // Turn 3: oversized grep masked, exact-4096-byte boundary read kept verbatim.
-  CHECK(req.messages[7].role == MessageRole::kTool);
-  CHECK(req.messages[7].tool_call_id == "c3a");
-  CHECK(req.messages[7].content ==
-        "[masked stale tool output: grep (6000 bytes, 60 lines) "
-        "\xE2\x80\x94 re-read file or inspect spill log if needed]");
-  CHECK(req.messages[8] == original[8]);
+  // Case 2: superseded bash compact causal summary <= 280 bytes
+  CHECK(req.messages[8].tool_call_id == "b1");
+  CHECK(req.messages[8].content.size() <= 280U);
+  CheckHas(req.messages[8].content, "$ cmake --build build");
+  CheckHas(req.messages[8].content,
+           "src/foo.cpp:42:5: error: missing semicolon");
+  CheckHas(req.messages[8].content, "[... stale bash output (");
+  CheckHas(req.messages[8].content, " pruned ...]");
 
-  // User, assistant, and all recent 6 turns' tool messages remain untouched.
-  CHECK(req.messages[0] == original[0]);
-  CHECK(req.messages[1] == original[1]);
-  CHECK(req.messages[3] == original[3]);
-  CHECK(req.messages[4] == original[4]);
-  CHECK(req.messages[6] == original[6]);
-  for (std::size_t i = 9; i < req.messages.size(); ++i) {
+  // Case 3: 4095 bytes kept verbatim, 4096 bytes masked
+  CHECK(req.messages[10] == original[10]);
+  CHECK(req.messages[11].tool_call_id == "g2");
+  CHECK(req.messages[11].content ==
+        "[masked stale tool output: grep (4096 bytes, 1 lines) "
+        "\xE2\x80\x94 re-read file or inspect spill log if needed]");
+
+  // Recent turns untouched
+  for (std::size_t i = 14; i < req.messages.size(); ++i) {
     CAPTURE(i);
     CHECK(req.messages[i] == original[i]);
   }
 
-  // Idempotent on re-invocation with the same thresholds, and already-masked
-  // placeholders are never re-masked even under a tiny min_mask_bytes.
-  const std::vector<ModelMessage> after_first = req.messages;
-  const auto res2 =
-      MaskStaleToolOutputs(req, ObservationMaskingConfig{}, 100'000, 90'000);
+  // Idempotent on re-invocation with the same config.
+  const auto after_first = req.messages;
+  const auto res2 = MaskStaleToolOutputs(req, cfg, 100'000, 90'000);
   CHECK(res2.active);
   CHECK(res2.masked_count == 0);
   CHECK(req.messages == after_first);
 
-  InferenceRequest single_masked;
-  single_masked.messages.push_back(MakeAssistantToolCall("s1", "read"));
-  single_masked.messages.push_back(
-      MakeToolResult("s1", after_first[2].content));
-  const auto res3 = MaskStaleToolOutputs(
-      single_masked, {.keep_recent_turns = 0, .min_mask_bytes = 10}, 0,
-      std::nullopt, /*active_override=*/true);
+  // Already-masked placeholders (all 3 formats) are never re-masked even under
+  // tiny byte thresholds.
+  InferenceRequest placeholders_only;
+  placeholders_only.messages.push_back(
+      MakeAssistantToolCall("p1", "read", R"({"path":"src/foo.cpp"})"));
+  placeholders_only.messages.push_back(
+      MakeToolResult("p1", after_first[2].content));
+  placeholders_only.messages.push_back(
+      MakeAssistantToolCall("p2", "bash", R"({"cmd":"b"})"));
+  placeholders_only.messages.push_back(
+      MakeToolResult("p2", after_first[8].content));
+  placeholders_only.messages.push_back(MakeAssistantToolCall("p3", "grep"));
+  placeholders_only.messages.push_back(
+      MakeToolResult("p3", after_first[11].content));
+  placeholders_only.messages.push_back(
+      MakeAssistantToolCall("p4", "edit", R"({"path":"src/foo.cpp"})"));
+  placeholders_only.messages.push_back(MakeToolResult("p4", "ok"));
+  placeholders_only.messages.push_back(
+      MakeAssistantToolCall("p5", "bash", R"({"cmd":"t"})"));
+  placeholders_only.messages.push_back(MakeToolResult("p5", "ok"));
+
+  ObservationMaskingConfig tiny = cfg;
+  tiny.keep_recent_turns = 2;
+  tiny.min_mask_bytes = 10;
+  tiny.min_superseded_read_bytes = 10;
+  tiny.min_superseded_bash_bytes = 10;
+  const auto res3 = MaskStaleToolOutputs(placeholders_only, tiny, 100'000,
+                                         90'000, /*active_override=*/true);
   CHECK(res3.active);
   CHECK(res3.masked_count == 0);
-  CHECK(single_masked.messages[1].content == after_first[2].content);
+  CHECK(placeholders_only.messages[1].content == after_first[2].content);
+  CHECK(placeholders_only.messages[3].content == after_first[8].content);
+  CHECK(placeholders_only.messages[5].content == after_first[11].content);
+}
+
+TEST_CASE(
+    "Context observation masking: net-savings gate prevents low-value prefix "
+    "churn") {
+  ObservationMaskingConfig cfg{};
+  cfg.keep_recent_turns = 1;
+  cfg.epoch_step_turns = 1;
+  cfg.min_batch_saved_bytes = 32'768;
+  cfg.min_mask_bytes = 4'096;
+
+  // Only 1 stale tool result of 6,000 bytes -> saves < 32,768 -> no-op.
+  InferenceRequest req = BuildSampleMultiTurnRequest(2, 6'000);
+  const auto original = req.messages;
+  const auto res_gated = MaskStaleToolOutputs(req, cfg, 100'000, 80'000);
+  CHECK_FALSE(res_gated.active);
+  CHECK(res_gated.masked_count == 0);
+  CHECK(req.messages == original);
+
+  // active_override bypasses the net-savings gate.
+  const auto res_override =
+      MaskStaleToolOutputs(req, cfg, 100'000, 80'000, /*active_override=*/true);
+  CHECK(res_override.active);
+  CHECK(res_override.masked_count == 1);
+
+  // Enough aggregate savings (>= 32,768 bytes) passes the gate cleanly.
+  InferenceRequest big_req = BuildSampleMultiTurnRequest(8, 6'000);
+  const auto res_pass = MaskStaleToolOutputs(big_req, cfg, 100'000, 80'000);
+  CHECK(res_pass.active);
+  CHECK(res_pass.masked_count == 7);
+  CHECK(res_pass.bytes_before - res_pass.bytes_after >= 32'768U);
 }
 
 TEST_CASE(
     "Context observation masking: multimodal content_blocks, "
     "keep_recent_turns=0, and line counting") {
+  ObservationMaskingConfig cfg{};
+  cfg.keep_recent_turns = 0;
+  cfg.epoch_step_turns = 1;
+  cfg.min_batch_saved_bytes = 0;
+  cfg.min_mask_bytes = 4'096;
+
   SUBCASE(
       "text-only content_blocks collapses to masked content; media preserved") {
     InferenceRequest req;
@@ -289,9 +415,8 @@ TEST_CASE(
             },
     });
 
-    const auto res = MaskStaleToolOutputs(
-        req, {.keep_recent_turns = 0, .min_mask_bytes = 4096}, 0, std::nullopt,
-        /*active_override=*/true);
+    const auto res = MaskStaleToolOutputs(req, cfg, 0, std::nullopt,
+                                          /*active_override=*/true);
     CHECK(res.active);
     CHECK(res.masked_count == 2);
 
@@ -319,9 +444,8 @@ TEST_CASE(
   SUBCASE("missing ToolUseBlock falls back to 'tool'") {
     InferenceRequest req;
     req.messages.push_back(MakeToolResult("orphan_id", std::string(5000, 'Q')));
-    const auto res = MaskStaleToolOutputs(
-        req, {.keep_recent_turns = 0, .min_mask_bytes = 4096}, 0, std::nullopt,
-        /*active_override=*/true);
+    const auto res = MaskStaleToolOutputs(req, cfg, 0, std::nullopt,
+                                          /*active_override=*/true);
     CHECK(res.active);
     CHECK(res.masked_count == 1);
     CHECK(req.messages[0].tool_call_id == "orphan_id");
@@ -332,15 +456,11 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Context observation masking: PromptRun activates before compaction and "
+    "Context observation masking: PromptRun anchors to provider tokens and "
     "preserves KV prefix below watermark") {
   SessionTestFixture f;
   auto& [loop, ws, pipe] = f;
 
-  // Big file read in turn 1 (~12,000 bytes -> ~3,000 tokens), followed by
-  // subsequent turns that push total context over the 75% watermark (15,000
-  // of 20,000) while staying below full compaction limit (18,000 = 20,000 -
-  // 2,000).
   const std::string big_file = MakeLines(200, 60, 'F');  // 12,000 bytes
   WriteFile(ws.Path() + "/big_log.txt", big_file);
   const std::string pad_a(20'000, 'A');
@@ -373,27 +493,23 @@ TEST_CASE(
   cfg.compaction.reserve_tokens = 2'000;  // Compaction limit = 18,000.
   cfg.compaction.keep_recent_tokens = 200;
   cfg.compaction.observation_masking.keep_recent_turns = 2;
-  cfg.compaction.observation_masking.min_mask_bytes = 4096;
+  cfg.compaction.observation_masking.epoch_step_turns = 2;
+  cfg.compaction.observation_masking.soft_trigger_tokens = 0;
+  cfg.compaction.observation_masking.min_batch_saved_bytes = 8'000;
+  cfg.compaction.observation_masking.min_mask_bytes = 4'096;
   cfg.compaction.observation_masking.trigger_ratio = 0.75;  // 15,000 tokens.
 
   auto c = OpenInMemorySession(loop, rt, pipe, "s-obs-mask", cfg);
 
-  // Turn 1: user -> tool call -> tool result -> assistant text.
-  // Estimated tokens ~3,200 << 15,000 -> masking inactive.
+  // Turns 1..4 stay below the 15,000-token watermark.
   REQUIRE(PromptSync(loop, *c, "read big_log.txt").has_value());
-  // Turn 2: adds 20,000 chars (~5,000 tokens) -> ~8,200 tokens << 15,000.
   REQUIRE(PromptSync(loop, *c, "step 2").has_value());
-  // Turn 3: adds 20,000 chars (~5,000 tokens) -> ~13,200 tokens < 15,000.
   REQUIRE(PromptSync(loop, *c, "step 3").has_value());
-  // Turn 4: adds 12,000 chars (~3,000 tokens) at the end of turn 4, so the
-  // request sent at the start of turn 4 (reqs[4]) is still ~13,200 < 15,000.
   REQUIRE(PromptSync(loop, *c, "step 4").has_value());
 
   {
     const auto reqs = rt.Inference().RecordedRequests();
     REQUIRE(reqs.size() == 5);
-    // Below watermark: every earlier prefix is 100% byte-identical and
-    // r_stale carries its verbatim output.
     for (std::size_t idx = 1; idx < reqs.size(); ++idx) {
       REQUIRE(reqs[idx].messages.size() > reqs[idx - 1].messages.size());
       for (std::size_t m = 0; m < reqs[idx - 1].messages.size(); ++m) {
@@ -409,10 +525,9 @@ TEST_CASE(
     CHECK(it->content.find(std::string(59, 'F')) != std::string::npos);
   }
 
-  // Turn 5: total unmasked ~16,200 tokens >= 15,000 (75% watermark) and
-  // < 18,000 (compaction limit). r_stale is now older than keep_recent_turns=2.
+  // Turn 5: crosses 15,000 watermark and epoch boundary -> r_stale masked.
   REQUIRE(PromptSync(loop, *c, "step 5").has_value());
-  // Turn 6: stays masked and preserves reqs[5]'s prefix byte-identically.
+  // Turn 6: stays in the same epoch -> prefix 100% byte-identical to reqs[5].
   REQUIRE(PromptSync(loop, *c, "step 6").has_value());
 
   // Full compaction did NOT trigger.
@@ -433,7 +548,6 @@ TEST_CASE(
         std::string::npos);
   CHECK(masked_it->content.find(std::string(59, 'F')) == std::string::npos);
 
-  // Once masked, reqs[6] preserves reqs[5]'s prefix 100% byte-identically.
   REQUIRE(reqs[6].messages.size() > reqs[5].messages.size());
   for (std::size_t m = 0; m < reqs[5].messages.size(); ++m) {
     CAPTURE(m);

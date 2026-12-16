@@ -4,7 +4,6 @@
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/config/ContextFiles.hpp"
 #include "pike/config/ResourceLoader.hpp"
-#include "pike/session/CacheWarmer.hpp"
 #include "pike/session/CompactionConfig.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -213,15 +212,6 @@ class SessionCoordinator {
     std::string active_cursor{};
   };
 
-  struct CacheWarmerSnapshot {
-    CacheWarmerController::State state{CacheWarmerController::State::kInactive};
-    std::optional<CacheWarmerController::TimePoint> next_warm_at{};
-    std::uint32_t refreshes_in_idle{0};
-    pike::session::CacheWarmerStats stats{};
-
-    bool operator==(const CacheWarmerSnapshot&) const = default;
-  };
-
   struct Config {
     std::string system_prompt{};
     // Optional structured system prompt sections built from pike_config.
@@ -291,10 +281,6 @@ class SessionCoordinator {
     // When false (batch CLI `-p`, `--mode json`), no interaction handler is
     // attached so any `ask` rule fails closed immediately instead of hanging.
     bool allow_interactions{true};
-    // Optional cost-aware prompt-cache keepalive warming policy. Disabled by
-    // default (`enabled == false`) so idle sessions never send background
-    // requests unless explicitly opted in.
-    CacheWarmingConfig cache_warming{};
   };
 
   ~SessionCoordinator();
@@ -323,10 +309,6 @@ class SessionCoordinator {
   // True while a Prompt Run, UserBash subprocess, or manual compaction is in
   // flight on the reactor.
   [[nodiscard]] bool HasActiveWork() const noexcept;
-
-  // Current state, next scheduled refresh deadline, and cumulative telemetry
-  // counters for the session's prompt-cache warmer.
-  [[nodiscard]] CacheWarmerSnapshot CacheWarmerStatus() const noexcept;
 
   // True when no Prompt Run is active and no queued prompts remain.
   [[nodiscard]] bool turn_settled() const noexcept;

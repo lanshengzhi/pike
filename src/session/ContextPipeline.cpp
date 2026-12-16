@@ -2124,6 +2124,13 @@ constexpr std::string_view kMaskedToolOutputPrefix =
     "[masked stale tool output: ";
 constexpr std::string_view kMaskedToolOutputSuffix =
     " \xE2\x80\x94 re-read file or inspect spill log if needed]";
+constexpr std::string_view kSupersededReadPrefix = "[stale read of ";
+constexpr std::string_view kSupersededReadSuffix = " superseded by later edit]";
+constexpr std::string_view kPrunedBashMarker = "[... stale bash output (";
+constexpr std::string_view kPrunedBashSuffix = " pruned ...]";
+constexpr std::size_t kMaxBashSummaryBytes = 280;
+constexpr std::size_t kMaxBashFirstLineBytes = 100;
+constexpr std::size_t kMaxBashErrorLineBytes = 120;
 
 std::size_t CountTextLines(std::string_view text) noexcept {
   if (text.empty()) {
@@ -2142,8 +2149,111 @@ std::size_t CountTextLines(std::string_view text) noexcept {
 }
 
 bool IsMaskedToolOutput(std::string_view text) noexcept {
-  return text.starts_with(kMaskedToolOutputPrefix) &&
-         text.ends_with(kMaskedToolOutputSuffix);
+  if (text.starts_with(kMaskedToolOutputPrefix) &&
+      text.ends_with(kMaskedToolOutputSuffix)) {
+    return true;
+  }
+  if (text.starts_with(kSupersededReadPrefix) &&
+      text.ends_with(kSupersededReadSuffix)) {
+    return true;
+  }
+  return text.find(kPrunedBashMarker) != std::string_view::npos &&
+         text.ends_with(kPrunedBashSuffix);
+}
+
+std::string NormalizeLexicalPath(std::string_view raw) {
+  if (raw.empty()) {
+    return {};
+  }
+  const bool is_absolute = raw.front() == '/';
+  std::vector<std::string_view> parts;
+  std::size_t pos = 0;
+  while (pos < raw.size()) {
+    while (pos < raw.size() && raw[pos] == '/') {
+      ++pos;
+    }
+    if (pos >= raw.size()) {
+      break;
+    }
+    const std::size_t end = raw.find('/', pos);
+    const std::string_view seg = (end == std::string_view::npos)
+                                     ? raw.substr(pos)
+                                     : raw.substr(pos, end - pos);
+    pos = (end == std::string_view::npos) ? raw.size() : end + 1;
+    if (seg.empty() || seg == ".") {
+      continue;
+    }
+    if (seg == "..") {
+      if (!parts.empty() && parts.back() != "..") {
+        parts.pop_back();
+      } else if (!is_absolute) {
+        parts.push_back(seg);
+      }
+      continue;
+    }
+    parts.push_back(seg);
+  }
+  std::string out;
+  out.reserve(raw.size());
+  if (is_absolute) {
+    out.push_back('/');
+  }
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) {
+      out.push_back('/');
+    }
+    out.append(parts[i]);
+  }
+  return out;
+}
+
+struct ToolCallMeta {
+  std::string_view name{};
+  std::string target_path{};
+};
+
+std::unordered_map<std::string_view, ToolCallMeta> BuildToolCallMetaById(
+    std::span<const pike::ai::ModelMessage> messages) {
+  std::unordered_map<std::string_view, ToolCallMeta> meta_by_id;
+  for (const pike::ai::ModelMessage& msg : messages) {
+    if (msg.role != pike::ai::MessageRole::kAssistant) {
+      continue;
+    }
+    for (const pike::ai::AssistantBlock& blk : msg.blocks) {
+      if (const auto* tu = std::get_if<pike::ai::ToolUseBlock>(&blk)) {
+        if (tu->id.empty() || tu->name.empty()) {
+          continue;
+        }
+        ToolCallMeta meta{.name = tu->name};
+        if ((tu->name == "read" || tu->name == "edit" || tu->name == "write") &&
+            !tu->input_json.empty()) {
+          if (const auto doc = pike::json::ParseDoc(tu->input_json);
+              doc && doc->Root().IsObject()) {
+            if (const auto path = doc->Root().GetString("path");
+                path && !path->empty()) {
+              meta.target_path = NormalizeLexicalPath(*path);
+            }
+          }
+        }
+        meta_by_id.emplace(tu->id, std::move(meta));
+      }
+    }
+  }
+  return meta_by_id;
+}
+
+bool IsToolResultError(const pike::ai::ModelMessage& msg) noexcept {
+  std::string_view text = msg.content;
+  if (text.empty()) {
+    for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
+      if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+        text = tb->text;
+        break;
+      }
+    }
+  }
+  return text.starts_with("Error[") || text.starts_with("Error:") ||
+         text.starts_with("error:");
 }
 
 std::string FormatMaskedToolOutput(std::string_view tool_name,
@@ -2164,112 +2274,173 @@ std::string FormatMaskedToolOutput(std::string_view tool_name,
   return out;
 }
 
-std::unordered_map<std::string_view, std::string_view> BuildToolNamesById(
-    std::span<const pike::ai::ModelMessage> messages) {
-  std::unordered_map<std::string_view, std::string_view> names;
-  for (const pike::ai::ModelMessage& msg : messages) {
-    if (msg.role != pike::ai::MessageRole::kAssistant) {
-      continue;
-    }
-    for (const pike::ai::AssistantBlock& blk : msg.blocks) {
-      if (const auto* tu = std::get_if<pike::ai::ToolUseBlock>(&blk)) {
-        if (!tu->id.empty() && !tu->name.empty()) {
-          names.emplace(tu->id, tu->name);
-        }
-      }
-    }
-  }
-  return names;
+std::string FormatSupersededReadOutput(std::string_view target_path,
+                                       std::size_t bytes) {
+  std::string out;
+  out.reserve(kSupersededReadPrefix.size() + target_path.size() + 24U +
+              kSupersededReadSuffix.size());
+  out.append(kSupersededReadPrefix);
+  out.append(target_path);
+  out.append(" (");
+  out.append(std::to_string(bytes));
+  out.append(" bytes)");
+  out.append(kSupersededReadSuffix);
+  return out;
 }
 
-std::size_t ResolveMaskCutoffIndex(
+bool ContainsBashErrorMarker(std::string_view line) noexcept {
+  constexpr std::array<std::string_view, 8> kErrorMarkers{
+      "error:",         "ERROR:",    "FAILED", "FAIL:",
+      "AssertionError", "Traceback", "panic:", "undefined reference",
+  };
+  for (const std::string_view marker : kErrorMarkers) {
+    if (line.find(marker) != std::string_view::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasNonWhitespace(std::string_view line) noexcept {
+  for (const char c : line) {
+    if (std::isspace(static_cast<unsigned char>(c)) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string FormatSupersededBashOutput(std::string_view text, std::size_t bytes,
+                                       std::size_t lines) {
+  std::string_view first_line{};
+  std::size_t first_line_idx = std::numeric_limits<std::size_t>::max();
+  std::string_view error_line{};
+
+  std::size_t pos = 0;
+  std::size_t line_idx = 0;
+  while (pos < text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    std::string_view line = (nl == std::string_view::npos)
+                                ? text.substr(pos)
+                                : text.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    if (first_line_idx == std::numeric_limits<std::size_t>::max() &&
+        HasNonWhitespace(line)) {
+      first_line = line;
+      first_line_idx = line_idx;
+    } else if (error_line.empty() && line_idx != first_line_idx &&
+               ContainsBashErrorMarker(line)) {
+      error_line = line;
+    }
+    if (first_line_idx != std::numeric_limits<std::size_t>::max() &&
+        !error_line.empty()) {
+      break;
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    pos = nl + 1;
+    ++line_idx;
+  }
+
+  const std::string suffix = "\n[... stale bash output (" +
+                             std::to_string(bytes) + " bytes, " +
+                             std::to_string(lines) + " lines) pruned ...]";
+  std::string body;
+  if (!first_line.empty()) {
+    body = TruncateUtf8(first_line, kMaxBashFirstLineBytes);
+  }
+  if (!error_line.empty()) {
+    std::string err = TruncateUtf8(error_line, kMaxBashErrorLineBytes);
+    if (!body.empty()) {
+      body.push_back('\n');
+    }
+    body += err;
+  }
+
+  if (body.empty()) {
+    return suffix.substr(1);
+  }
+  if (body.size() + suffix.size() > kMaxBashSummaryBytes) {
+    if (suffix.size() < kMaxBashSummaryBytes) {
+      body = TruncateUtf8(body, kMaxBashSummaryBytes - suffix.size());
+    } else {
+      body.clear();
+    }
+  }
+  if (body.empty()) {
+    return suffix.substr(1);
+  }
+  return body + suffix;
+}
+
+std::size_t ResolveEpochMaskCutoffIndex(
     std::span<const pike::ai::ModelMessage> messages,
-    std::size_t keep_recent_turns) noexcept {
-  if (keep_recent_turns == 0) {
+    std::size_t keep_recent_turns, std::size_t epoch_step_turns) noexcept {
+  if (keep_recent_turns == 0 && epoch_step_turns <= 1) {
     return messages.size();
   }
-  std::size_t assistant_turns = 0;
-  for (std::size_t i = messages.size(); i > 0; --i) {
-    if (messages[i - 1].role == pike::ai::MessageRole::kAssistant) {
-      ++assistant_turns;
-      if (assistant_turns == keep_recent_turns) {
-        return i - 1;
+  std::size_t total_assistant = 0;
+  for (const pike::ai::ModelMessage& msg : messages) {
+    if (msg.role == pike::ai::MessageRole::kAssistant) {
+      ++total_assistant;
+    }
+  }
+  if (total_assistant <= keep_recent_turns) {
+    return 0;
+  }
+  const std::size_t eligible_turns = total_assistant - keep_recent_turns;
+  const std::size_t quantized_turns =
+      (epoch_step_turns > 1)
+          ? ((eligible_turns / epoch_step_turns) * epoch_step_turns)
+          : eligible_turns;
+  if (quantized_turns == 0) {
+    return 0;
+  }
+  if (quantized_turns >= total_assistant) {
+    return messages.size();
+  }
+  std::size_t assistant_seen = 0;
+  for (std::size_t i = 0; i < messages.size(); ++i) {
+    if (messages[i].role == pike::ai::MessageRole::kAssistant) {
+      if (assistant_seen == quantized_turns) {
+        return i;
       }
+      ++assistant_seen;
     }
   }
   return 0;
 }
 
-void MaskToolPlainContent(pike::ai::ModelMessage& msg,
-                          std::string_view tool_name,
-                          std::size_t min_mask_bytes,
-                          ObservationMaskingResult& result) {
-  if (IsMaskedToolOutput(msg.content) || msg.content.size() <= min_mask_bytes) {
+struct PendingToolMask {
+  std::size_t msg_idx{0};
+  std::size_t orig_bytes{0};
+  std::string replacement{};
+  bool use_content_blocks{false};
+  bool has_media_block{false};
+};
+
+void ApplyPendingToolMask(pike::ai::ModelMessage& msg,
+                          PendingToolMask& pending) {
+  if (!pending.use_content_blocks) {
+    msg.content = std::move(pending.replacement);
     return;
   }
-  const std::size_t bytes = msg.content.size();
-  const std::size_t lines = CountTextLines(msg.content);
-  std::string placeholder = FormatMaskedToolOutput(tool_name, bytes, lines);
-  result.bytes_before += bytes;
-  result.bytes_after += placeholder.size();
-  ++result.masked_count;
-  msg.content = std::move(placeholder);
-}
-
-void MaskSingleToolMessage(pike::ai::ModelMessage& msg,
-                           std::string_view tool_name,
-                           std::size_t min_mask_bytes,
-                           ObservationMaskingResult& result) {
-  if (msg.content_blocks.empty()) {
-    MaskToolPlainContent(msg, tool_name, min_mask_bytes, result);
-    return;
-  }
-
-  bool has_text_block = false;
-  bool has_media_block = false;
-  std::size_t text_bytes = 0;
-  std::size_t text_lines = 0;
-  std::size_t text_block_count = 0;
-  std::string_view single_text;
-  for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
-    if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
-      has_text_block = true;
-      ++text_block_count;
-      single_text = tb->text;
-      text_bytes += tb->text.size();
-      text_lines += CountTextLines(tb->text);
-    } else {
-      has_media_block = true;
-    }
-  }
-
-  if (!has_text_block) {
-    MaskToolPlainContent(msg, tool_name, min_mask_bytes, result);
-    return;
-  }
-  if ((text_block_count == 1U && IsMaskedToolOutput(single_text)) ||
-      text_bytes <= min_mask_bytes) {
-    return;
-  }
-
-  std::string placeholder =
-      FormatMaskedToolOutput(tool_name, text_bytes, text_lines);
-  result.bytes_before += text_bytes;
-  result.bytes_after += placeholder.size();
-  ++result.masked_count;
-  msg.content = placeholder;
-  if (!has_media_block) {
+  msg.content = pending.replacement;
+  if (!pending.has_media_block) {
     msg.content_blocks.clear();
     return;
   }
-
   std::vector<pike::ai::ContentBlock> updated;
   updated.reserve(msg.content_blocks.size());
   bool placed_placeholder = false;
   for (pike::ai::ContentBlock& blk : msg.content_blocks) {
     if (std::holds_alternative<pike::ai::TextBlock>(blk)) {
       if (!placed_placeholder) {
-        updated.push_back(pike::ai::TextBlock{.text = placeholder});
+        updated.push_back(
+            pike::ai::TextBlock{.text = std::move(pending.replacement)});
         placed_placeholder = true;
       }
     } else {
@@ -2286,13 +2457,21 @@ void MaskSingleToolMessage(pike::ai::ModelMessage& msg,
 bool ShouldMaskObservations(std::size_t estimated_tokens,
                             std::size_t context_window_tokens,
                             const ObservationMaskingConfig& config) noexcept {
-  if (!config.enabled || context_window_tokens == 0 ||
-      !(config.trigger_ratio > 0.0)) {
+  if (!config.enabled) {
     return false;
   }
-  const double watermark =
-      config.trigger_ratio * static_cast<double>(context_window_tokens);
-  return static_cast<double>(estimated_tokens) >= watermark;
+  if (config.soft_trigger_tokens > 0 &&
+      estimated_tokens >= config.soft_trigger_tokens) {
+    return true;
+  }
+  if (context_window_tokens > 0 && config.trigger_ratio > 0.0) {
+    const double watermark =
+        config.trigger_ratio * static_cast<double>(context_window_tokens);
+    if (static_cast<double>(estimated_tokens) >= watermark) {
+      return true;
+    }
+  }
+  return false;
 }
 
 ObservationMaskingResult MaskStaleToolOutputs(
@@ -2304,8 +2483,9 @@ ObservationMaskingResult MaskStaleToolOutputs(
   bool active = false;
   if (active_override.has_value()) {
     active = *active_override;
-  } else if (config.enabled && context_window_tokens > 0 &&
-             config.trigger_ratio > 0.0) {
+  } else if (config.enabled &&
+             (config.soft_trigger_tokens > 0 ||
+              (context_window_tokens > 0 && config.trigger_ratio > 0.0))) {
     const std::size_t tokens =
         estimated_tokens.has_value()
             ? *estimated_tokens
@@ -2315,30 +2495,154 @@ ObservationMaskingResult MaskStaleToolOutputs(
   if (!active) {
     return result;
   }
-  result.active = true;
 
-  const std::size_t cutoff = ctx_detail::ResolveMaskCutoffIndex(
-      request.messages, config.keep_recent_turns);
+  const std::size_t cutoff = ctx_detail::ResolveEpochMaskCutoffIndex(
+      request.messages, config.keep_recent_turns, config.epoch_step_turns);
   if (cutoff == 0) {
     return result;
   }
 
-  const auto tool_names_by_id =
-      ctx_detail::BuildToolNamesById(request.messages);
+  const auto meta_by_id = ctx_detail::BuildToolCallMetaById(request.messages);
+
+  // Identify succeeded mutations and the latest bash execution across all
+  // messages so causal supersession is detected accurately.
+  std::unordered_map<std::string_view, std::size_t> last_mutation_msg_idx;
+  std::optional<std::size_t> last_bash_msg_idx;
+  for (std::size_t i = 0; i < request.messages.size(); ++i) {
+    const pike::ai::ModelMessage& msg = request.messages[i];
+    if (msg.role != pike::ai::MessageRole::kTool || msg.tool_call_id.empty()) {
+      continue;
+    }
+    const auto it = meta_by_id.find(msg.tool_call_id);
+    if (it == meta_by_id.end()) {
+      continue;
+    }
+    const ctx_detail::ToolCallMeta& meta = it->second;
+    if (meta.name == "bash") {
+      last_bash_msg_idx = i;
+    } else if ((meta.name == "edit" || meta.name == "write") &&
+               !meta.target_path.empty() &&
+               !ctx_detail::IsToolResultError(msg)) {
+      auto& slot = last_mutation_msg_idx[meta.target_path];
+      slot = std::max(slot, i);
+    }
+  }
+
+  std::vector<ctx_detail::PendingToolMask> pending;
+  std::size_t total_saved_bytes = 0;
+
   for (std::size_t i = 0; i < cutoff; ++i) {
-    pike::ai::ModelMessage& msg = request.messages[i];
+    const pike::ai::ModelMessage& msg = request.messages[i];
     if (msg.role != pike::ai::MessageRole::kTool) {
       continue;
     }
+
     std::string_view tool_name = "tool";
+    std::string_view target_path{};
     if (!msg.tool_call_id.empty()) {
-      if (const auto it = tool_names_by_id.find(msg.tool_call_id);
-          it != tool_names_by_id.end()) {
-        tool_name = it->second;
+      if (const auto it = meta_by_id.find(msg.tool_call_id);
+          it != meta_by_id.end()) {
+        tool_name = it->second.name;
+        target_path = it->second.target_path;
       }
     }
-    ctx_detail::MaskSingleToolMessage(msg, tool_name, config.min_mask_bytes,
-                                      result);
+
+    bool use_content_blocks = false;
+    bool has_media_block = false;
+    std::size_t orig_bytes = 0;
+    std::size_t orig_lines = 0;
+    std::string_view text_view{};
+    std::string joined_text;
+
+    if (!msg.content_blocks.empty()) {
+      bool has_text_block = false;
+      std::size_t text_block_count = 0;
+      std::string_view single_text{};
+      for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
+        if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+          has_text_block = true;
+          ++text_block_count;
+          single_text = tb->text;
+          orig_bytes += tb->text.size();
+          orig_lines += ctx_detail::CountTextLines(tb->text);
+        } else {
+          has_media_block = true;
+        }
+      }
+      if (has_text_block) {
+        if (text_block_count == 1U &&
+            ctx_detail::IsMaskedToolOutput(single_text)) {
+          continue;
+        }
+        use_content_blocks = true;
+        if (text_block_count == 1U) {
+          text_view = single_text;
+        } else {
+          joined_text.reserve(orig_bytes);
+          for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
+            if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+              joined_text += tb->text;
+            }
+          }
+          text_view = joined_text;
+        }
+      }
+    }
+
+    if (!use_content_blocks) {
+      if (ctx_detail::IsMaskedToolOutput(msg.content)) {
+        continue;
+      }
+      orig_bytes = msg.content.size();
+      orig_lines = ctx_detail::CountTextLines(msg.content);
+      text_view = msg.content;
+    }
+
+    std::string replacement;
+    if (tool_name == "read" && !target_path.empty() &&
+        orig_bytes >= config.min_superseded_read_bytes) {
+      if (const auto it = last_mutation_msg_idx.find(target_path);
+          it != last_mutation_msg_idx.end() && it->second > i) {
+        replacement =
+            ctx_detail::FormatSupersededReadOutput(target_path, orig_bytes);
+      }
+    }
+    if (replacement.empty() && tool_name == "bash" &&
+        last_bash_msg_idx.has_value() && *last_bash_msg_idx > i &&
+        orig_bytes >= config.min_superseded_bash_bytes) {
+      replacement = ctx_detail::FormatSupersededBashOutput(
+          text_view, orig_bytes, orig_lines);
+    }
+    if (replacement.empty() && orig_bytes >= config.min_mask_bytes) {
+      replacement =
+          ctx_detail::FormatMaskedToolOutput(tool_name, orig_bytes, orig_lines);
+    }
+
+    if (replacement.empty() || replacement.size() >= orig_bytes) {
+      continue;
+    }
+
+    total_saved_bytes += (orig_bytes - replacement.size());
+    pending.push_back(ctx_detail::PendingToolMask{
+        .msg_idx = i,
+        .orig_bytes = orig_bytes,
+        .replacement = std::move(replacement),
+        .use_content_blocks = use_content_blocks,
+        .has_media_block = has_media_block,
+    });
+  }
+
+  if (!active_override.has_value() && config.min_batch_saved_bytes > 0 &&
+      total_saved_bytes < config.min_batch_saved_bytes) {
+    return ObservationMaskingResult{.active = false};
+  }
+
+  result.active = true;
+  for (ctx_detail::PendingToolMask& item : pending) {
+    result.bytes_before += item.orig_bytes;
+    result.bytes_after += item.replacement.size();
+    ++result.masked_count;
+    ctx_detail::ApplyPendingToolMask(request.messages[item.msg_idx], item);
   }
   return result;
 }

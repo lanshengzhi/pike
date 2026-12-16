@@ -125,8 +125,7 @@ struct SessionChannel::Impl {
   pike::EventLoop& loop;
   std::unique_ptr<pike::HttpClient> owned_http_client{};
   pike::HttpClient* http_client{nullptr};
-  std::unique_ptr<pike::ai::ModelRuntime> owned_model_runtime{};
-  pike::ai::ModelRuntime* model_runtime{nullptr};
+  std::unique_ptr<pike::ai::ModelRuntime> model_runtime{};
   std::unique_ptr<pike::OffloadPool> offload_pool{};
   std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
   std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
@@ -145,8 +144,7 @@ struct SessionChannel::Impl {
     coordinator.reset();
     pipeline.reset();
     offload_pool.reset();
-    model_runtime = nullptr;
-    owned_model_runtime.reset();
+    model_runtime.reset();
     http_client = nullptr;
     owned_http_client.reset();
     if (set_all_proxy_env) {
@@ -367,35 +365,25 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
 
   const std::vector<std::string> split_scopes =
       SplitCsvTokens(options.spec.models);
-  if (options.shared_model_runtime != nullptr) {
-    if (impl->owned_loop != nullptr) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "shared_model_runtime is only valid with SessionChannel::OpenOnLoop");
-    }
-    impl->model_runtime = options.shared_model_runtime;
-  } else {
-    pike::ai::OpenOptions model_opts{
-        .cwd = resource_opts.cwd,
-        .config_dir = impl->config_dir,
-        .project_trusted = initial_resources.trust.trusted,
-        .provider_override = options.spec.provider,
-        .api_key_override = options.spec.api_key,
-        .model_pattern = options.spec.model,
-        .model_scope_patterns = split_scopes,
-        .offline = options.spec.offline,
-        .allow_env_mock = true,
-        .cache_ttl = options.catalog_cache_ttl,
-    };
-    PIKE_ASSIGN_OR_RETURN(pike::ai::ModelRuntime opened_runtime,
-                          pike::ai::ModelRuntime::Open(*impl->http_client,
-                                                       std::move(model_opts)));
-    impl->owned_model_runtime =
-        std::make_unique<pike::ai::ModelRuntime>(std::move(opened_runtime));
-    impl->model_runtime = impl->owned_model_runtime.get();
+  pike::ai::OpenOptions model_opts{
+      .cwd = resource_opts.cwd,
+      .config_dir = impl->config_dir,
+      .project_trusted = initial_resources.trust.trusted,
+      .provider_override = options.spec.provider,
+      .api_key_override = options.spec.api_key,
+      .model_pattern = options.spec.model,
+      .model_scope_patterns = split_scopes,
+      .offline = options.spec.offline,
+      .allow_env_mock = true,
+      .cache_ttl = options.catalog_cache_ttl,
+  };
+  PIKE_ASSIGN_OR_RETURN(
+      pike::ai::ModelRuntime opened_runtime,
+      pike::ai::ModelRuntime::Open(*impl->http_client, std::move(model_opts)));
+  impl->model_runtime =
+      std::make_unique<pike::ai::ModelRuntime>(std::move(opened_runtime));
 
-    PIKE_TRY(impl->RunPrepareForExecutionSync(options));
-  }
+  PIKE_TRY(impl->RunPrepareForExecutionSync(options));
 
   for (std::string& diag : impl->model_runtime->Catalog().Diagnostics()) {
     impl->startup_diagnostics.push_back(std::move(diag));
@@ -426,8 +414,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   const bool is_mock = impl->model_runtime->Inference().IsMock();
   const bool catalogless_mock =
       is_mock && impl->model_runtime->Catalog().AvailableModels().empty();
-  if (options.shared_model_runtime == nullptr && is_mock &&
-      split_scopes.empty() && !selection.scoped_models.empty()) {
+  if (is_mock && split_scopes.empty() && !selection.scoped_models.empty()) {
     impl->model_runtime->Catalog().SetScopedModels(selection.scoped_models);
   }
 
@@ -443,9 +430,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   }
   if (!selection.model_key.empty() &&
       !(catalogless_mock && options.spec.model.empty())) {
-    if (options.shared_model_runtime == nullptr) {
-      PIKE_TRY(impl->model_runtime->Catalog().SelectModel(selection.model_key));
-    }
+    PIKE_TRY(impl->model_runtime->Catalog().SelectModel(selection.model_key));
     session_config.model = selection.model_key;
   }
   session_config.provider = selection.provider;

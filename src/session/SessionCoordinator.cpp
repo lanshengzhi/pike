@@ -804,27 +804,6 @@ Result<std::string> ResolveSwitchBranchTarget(
   return std::string{};
 }
 
-CacheWarmingPricing ResolveCacheWarmingPricing(
-    const pike::ai::ModelRuntime& models, std::string_view model_spec,
-    pike::ai::CacheRetention retention) {
-  const auto info = models.Catalog().ResolveModel(model_spec);
-  if (!info || !info->pricing) {
-    return {};
-  }
-  const auto& p = *info->pricing;
-  double write_price = p.cache_write_per_million;
-  if (retention == pike::ai::CacheRetention::kLong &&
-      p.cache_write_1h_per_million.has_value() &&
-      *p.cache_write_1h_per_million > 0.0) {
-    write_price = *p.cache_write_1h_per_million;
-  }
-  return CacheWarmingPricing{
-      .cache_read_price_per_m = p.cache_read_per_million,
-      .cache_write_price_per_m = write_price,
-      .uncached_input_price_per_m = p.input_per_million,
-  };
-}
-
 }  // namespace coord_detail
 
 void SessionCoordinator::Impl::FinalizeUserBash(
@@ -1557,8 +1536,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
           current_resources,
           {.provider = &baseline_provider,
            .model = &baseline_model,
-           .thinking = &baseline_thinking})),
-      cache_warmer(config.cache_warming) {
+           .thinking = &baseline_thinking})) {
   FinishConstruction();
 }
 
@@ -1694,118 +1672,11 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
 }
 
 void SessionCoordinator::Impl::OnPromptRunFinished(
-    const void* run_ptr, std::optional<pike::Error> error,
-    std::optional<CompletedWarmContext> warm_context) {
+    const void* run_ptr, std::optional<pike::Error> error) {
   if (active_run.get() == run_ptr) {
     active_run.reset();
   }
   last_run_error = std::move(error);
-  const bool has_other_active_work =
-      active_run != nullptr || active_user_bash.Active() ||
-      active_compact.Active() || active_branch_summary.Active() ||
-      active_reload.Active() || active_mcp.Active();
-  if (!last_run_error && warm_context && !has_other_active_work &&
-      broker.State().queued_prompts.empty() &&
-      broker.State().status != SessionStatus::kClosed) {
-    last_warm_request = std::move(warm_context->request);
-    last_warm_prompt_tokens = warm_context->prompt_tokens;
-    const auto pricing = coord_detail::ResolveCacheWarmingPricing(
-        models, config.model, last_warm_request->cache.retention);
-    cache_warmer.RecordRealTurnCompleted(pike::EventLoop::Now(),
-                                         last_warm_prompt_tokens, pricing);
-    ArmCacheWarmTimerIfScheduled();
-  } else {
-    CancelCacheWarming(/*clear_request=*/true);
-  }
-}
-
-void SessionCoordinator::Impl::CancelCacheWarming(bool clear_request) noexcept {
-  cache_warmer.CancelOnUserActivity();
-  cache_warm_timer.Cancel();
-  if (clear_request) {
-    last_warm_request.reset();
-    last_warm_prompt_tokens = 0;
-  }
-  active_cache_warm.Cancel();
-}
-
-void SessionCoordinator::Impl::ArmCacheWarmTimerIfScheduled() {
-  if (!lifetime.Alive() || broker.State().status == SessionStatus::kClosed ||
-      cache_warmer.state() != CacheWarmerController::State::kScheduled) {
-    cache_warm_timer.Cancel();
-    return;
-  }
-  const auto next_at = cache_warmer.NextWarmAt();
-  if (!next_at.has_value()) {
-    cache_warm_timer.Cancel();
-    return;
-  }
-  const auto now = pike::EventLoop::Now();
-  const auto deadline = std::max(*next_at, now + std::chrono::milliseconds{1});
-  const auto weak = lifetime.Weak();
-  cache_warm_timer.Schedule(loop, deadline, [weak]() {
-    if (Impl* self = weak.Get()) {
-      self->OnCacheWarmTimer();
-    }
-  });
-}
-
-void SessionCoordinator::Impl::OnCacheWarmTimer() {
-  if (!lifetime.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return;
-  }
-  if (HasActiveWork() || !last_warm_request.has_value()) {
-    CancelCacheWarming(/*clear_request=*/false);
-    return;
-  }
-  const auto now = pike::EventLoop::Now();
-  const CacheWarmingDecision decision = cache_warmer.PollDecision(now);
-  switch (decision.action) {
-    case CacheWarmingAction::kWarm:
-      StartCacheWarmRefresh();
-      break;
-    case CacheWarmingAction::kSkip:
-      ArmCacheWarmTimerIfScheduled();
-      break;
-    case CacheWarmingAction::kStop:
-      cache_warm_timer.Cancel();
-      break;
-  }
-}
-
-void SessionCoordinator::Impl::StartCacheWarmRefresh() {
-  if (!lifetime.Alive() || !last_warm_request.has_value()) {
-    return;
-  }
-  pike::ai::InferenceRequest req = *last_warm_request;
-  req.sampling.max_tokens = 1;
-  const auto weak = lifetime.Weak();
-  (void)active_cache_warm.Start(
-      loop,
-      [this, req = std::move(req)](pike::CancelToken token) mutable {
-        return models.Inference().Stream(
-            std::move(req), [](const pike::ai::StreamEvent&) {},
-            std::move(token));
-      },
-      [weak](pike::Status st) {
-        Impl* self = weak.Get();
-        if (!self || self->broker.State().status == SessionStatus::kClosed) {
-          return;
-        }
-        const auto now = pike::EventLoop::Now();
-        self->cache_warmer.CompleteRefresh(now, st.has_value());
-        self->ArmCacheWarmTimerIfScheduled();
-      });
-}
-
-SessionCoordinator::CacheWarmerSnapshot
-SessionCoordinator::Impl::CacheWarmerStatus() const noexcept {
-  return {
-      .state = cache_warmer.state(),
-      .next_warm_at = cache_warmer.NextWarmAt(),
-      .refreshes_in_idle = cache_warmer.refreshes_in_idle(),
-      .stats = cache_warmer.stats(),
-  };
 }
 
 void SessionCoordinator::Impl::AttachPipelineObservers() {
@@ -2591,16 +2462,9 @@ void SessionCoordinator::Impl::FinishReloadWithSnapshot(
 
 void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
-  const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive()) {
-    return;
-  }
   CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed, true);
-  if (!weak.Alive()) {
-    return;
-  }
   pipeline.ClearSessionGrants();
+  const auto weak = lifetime.Weak();
   const std::string previous_cwd = broker.State().cwd;
   prompt_sections_by_record_id.clear();
   pending_mcp_topology_deltas.clear();
@@ -2727,11 +2591,6 @@ SessionCoordinator::Impl::SubmitInjectHistory(
   if (HasActiveWork()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
-  }
-  const auto cancel_weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!cancel_weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
   if (command.context.empty() && command.messages.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
@@ -3074,11 +2933,6 @@ Result<void> SessionCoordinator::Impl::AdmitOrEnqueuePrompt(
 
 Result<void> SessionCoordinator::Impl::SubmitPromptRun(
     const SubmitPrompt& command) {
-  const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/false);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   if (command.reject_if_busy &&
       (HasActiveWork() || !broker.State().queued_prompts.empty())) {
     return Fail(ErrorCode::kBusy, "Prompt already in progress");
@@ -3128,10 +2982,6 @@ Result<void> SessionCoordinator::Impl::SubmitResumeRun(
                 "cannot resume run: active branch has no conversation context");
   }
   const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/false);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   const std::string turn_id = detail::GenerateSessionId();
   last_run_error.reset();
   Publish(PromptAdmitted{.prompt = {}, .turn_id = turn_id});
@@ -3154,16 +3004,12 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   }
   PIKE_ASSIGN_OR_RETURN(const auto selected,
                         catalog.SelectModel(command.model));
-  const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   config.model = command.model;
   if (const auto& eff = selected ? selected : selected_info) {
     coord_detail::ApplyModelMetadataToConfig(config, *eff);
   }
   RebuildSystemPromptSections();
+  const auto weak = lifetime.Weak();
   const std::string eff_scope{
       pike::ai::PromptCacheScopeName(EffectivePromptCacheScope())};
   if (!history.entries().empty()) {
@@ -3253,10 +3099,6 @@ void SessionCoordinator::Impl::ClearActiveModel() {
     return;
   }
   const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return;
-  }
   const bool changed = !config.model.empty() || !config.provider.empty() ||
                        !broker.State().model.empty() ||
                        !broker.State().provider.empty();
@@ -3330,11 +3172,6 @@ SessionCoordinator::Impl::CycleThinkingLevel() {
 
 Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
     const SetThinkingLevel& command) {
-  const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   pike::ai::ThinkingLevel effective = command.level;
   if (const auto info = models.Catalog().ResolveModel(config.model)) {
     effective = info->ClampThinking(command.level);
@@ -3352,11 +3189,6 @@ Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
 
 Result<void> SessionCoordinator::Impl::SubmitSetCachePolicy(
     const SetCachePolicy& command) {
-  const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   if (command.cache_retention.has_value()) {
     config.cache_retention = command.cache_retention;
   }
@@ -3866,10 +3698,6 @@ std::string SessionCoordinator::Impl::EffectiveWorkspaceSystemSuffix() {
 Result<void> SessionCoordinator::Impl::SubmitCompact(
     const CompactSession& command) {
   const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   Publish(CompactionStarted{
       .reason = "manual", .compaction_attempt = 1, .trigger = "manual"});
   if (!weak.Alive()) {
@@ -4035,10 +3863,6 @@ bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
 Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
     const InterruptRun& command) {
   const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive()) {
-    return Ok();
-  }
   if (command.clear_user_queue) {
     ClearAllQueuedPrompts();
     if (!weak.Alive()) {
@@ -4084,10 +3908,6 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
     std::string summary, std::optional<pike::ai::TokenUsage> usage,
     std::string details_json) {
   const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive()) {
-    return Ok();
-  }
   if (target_id.empty()) {
     history.ResetCursor();
   } else {
@@ -4168,10 +3988,6 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   PIKE_ASSIGN_OR_RETURN(
       std::string resolved_target_id,
       coord_detail::ResolveSwitchBranchTarget(history, value));
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   active_branch_summary.Cancel();
   const std::string previous_leaf{history.active_cursor()};
 
@@ -4298,14 +4114,10 @@ Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
 
 Result<void> SessionCoordinator::Impl::SubmitReloadResources(
     const ReloadResources& /*command*/) {
-  const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   CancelInFlightMcpWork();
   EnsureResourceLoader();
   if (config.offload_pool != nullptr && !config.offload_pool->IsInline()) {
+    const auto weak = lifetime.Weak();
     auto opts = resource_loader->options();
     (void)active_reload.Start(
         loop,
@@ -4369,10 +4181,6 @@ Result<void> SessionCoordinator::Impl::SubmitSetDisabledSkills(
   }
 
   const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/true);
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
   if (current_resources.has_value()) {
     pike::config::ResourceSnapshot& res = *current_resources;
     if (!newly_enabled.empty()) {
@@ -4533,10 +4341,6 @@ void SessionCoordinator::Impl::StartNextReconcile() {
           };
           auto sections = self->config.system_prompt_sections;
           if (!self->active_run) {
-            self->CancelCacheWarming(/*clear_request=*/true);
-            if (!weak.Alive()) {
-              return;
-            }
             if (auto id = self->CommitRecord(delta); id && !id->empty()) {
               self->RecordPromptSections(std::move(*id), std::move(sections));
             }
@@ -4741,10 +4545,6 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           },
           [&](const CloseSession&) -> Result<void> {
             const auto weak = lifetime.Weak();
-            CancelCacheWarming(/*clear_request=*/true);
-            if (!weak.Alive()) {
-              return Ok();
-            }
             CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
                                          true);
             if (!weak.Alive()) {
@@ -4823,7 +4623,6 @@ SessionCoordinator::SessionCoordinator(PassKey, std::unique_ptr<Impl> impl)
 SessionCoordinator::~SessionCoordinator() {
   impl_->coordinator_lifetime.Invalidate();
   impl_->lifetime.Invalidate();
-  impl_->CancelCacheWarming(/*clear_request=*/true);
   impl_->catalog_subscription.Reset();
   impl_->pipeline.SetApprovalHandler({});
   impl_->CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
@@ -4842,10 +4641,6 @@ Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
 }
 bool SessionCoordinator::HasActiveWork() const noexcept {
   return impl_->HasActiveWork();
-}
-SessionCoordinator::CacheWarmerSnapshot SessionCoordinator::CacheWarmerStatus()
-    const noexcept {
-  return impl_->CacheWarmerStatus();
 }
 bool SessionCoordinator::turn_settled() const noexcept {
   return impl_->broker.State().turn_settled();

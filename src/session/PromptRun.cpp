@@ -478,21 +478,6 @@ bool IsRecoverableLengthStop(const StreamedTurn& turn,
   return false;
 }
 
-std::size_t ComputeWarmPromptTokens(const StreamedTurn& turn,
-                                    const pike::ai::InferenceRequest& request,
-                                    const ContextCompaction& compaction) {
-  if (turn.usage.has_value()) {
-    const std::int64_t measured =
-        std::max<std::int64_t>(0, turn.usage->input) +
-        std::max<std::int64_t>(0, turn.usage->cache_read) +
-        std::max<std::int64_t>(0, turn.usage->cache_write);
-    if (measured > 0) {
-      return static_cast<std::size_t>(measured);
-    }
-  }
-  return compaction.EstimateRequestTokens(request);
-}
-
 }  // namespace prun_detail
 
 struct SessionCoordinator::Impl::PromptRun
@@ -535,9 +520,6 @@ struct SessionCoordinator::Impl::PromptRun
 
   pike::ai::InferenceRequest current_request{};
   prun_detail::StreamedTurn streamed{};
-  std::optional<pike::ai::InferenceRequest> last_completed_request{};
-  std::size_t last_completed_prompt_tokens{0};
-  bool compacted_after_last_turn{false};
 
   pike::CancelSource run_cancel{};
   pike::CancelSource retry_cancel{};
@@ -750,8 +732,11 @@ struct SessionCoordinator::Impl::PromptRun
                              host.config.model, opts);
     }
     req.thinking = host.config.thinking;
+    const std::size_t est_tokens =
+        compaction.EstimateContextTokens(host.history, extra, req);
     (void)MaskStaleToolOutputs(req, compaction.config().observation_masking,
-                               compaction.config().context_window_tokens);
+                               compaction.config().context_window_tokens,
+                               est_tokens);
     return req;
   }
 
@@ -1212,9 +1197,6 @@ struct SessionCoordinator::Impl::PromptRun
       Finish(*host, std::unexpected(std::move(compacted.error())));
       co_return false;
     }
-    if (*compacted) {
-      compacted_after_last_turn = true;
-    }
     co_return true;
   }
 
@@ -1374,10 +1356,6 @@ struct SessionCoordinator::Impl::PromptRun
         Finish(*host, std::unexpected(committed.error()));
         co_return;
       }
-      last_completed_request = current_request;
-      last_completed_prompt_tokens = prun_detail::ComputeWarmPromptTokens(
-          streamed, current_request, compaction);
-      compacted_after_last_turn = false;
 
       if (streamed.tool_calls.empty()) {
         streamed.Reset();
@@ -1461,18 +1439,7 @@ struct SessionCoordinator::Impl::PromptRun
       finish_patch.error_message = err.message;
       terminal_error = err;
     }
-    std::optional<Host::CompletedWarmContext> warm_context;
-    if (result && !compacted_after_last_turn &&
-        last_completed_request.has_value() &&
-        !last_completed_request->messages.empty()) {
-      warm_context = Host::CompletedWarmContext{
-          .request = std::move(*last_completed_request),
-          .prompt_tokens = last_completed_prompt_tokens,
-      };
-    }
-    last_completed_request.reset();
-    host.OnPromptRunFinished(this, std::move(terminal_error),
-                             std::move(warm_context));
+    host.OnPromptRunFinished(this, std::move(terminal_error));
 
     if (!result) {
       const bool has_partial = !streamed.text.empty() ||
@@ -1511,11 +1478,6 @@ SessionCoordinator::Impl::ActiveRunCacheRetention() const noexcept {
 
 void SessionCoordinator::Impl::StartPromptRun(std::string turn_id,
                                               UserPromptRecord prompt_record) {
-  const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/false);
-  if (!weak.Alive()) {
-    return;
-  }
   auto run = std::make_shared<PromptRun>(*this, std::move(turn_id),
                                          std::move(prompt_record));
   active_run = run;
@@ -1523,11 +1485,6 @@ void SessionCoordinator::Impl::StartPromptRun(std::string turn_id,
 }
 
 void SessionCoordinator::Impl::StartResumeRun(std::string turn_id) {
-  const auto weak = lifetime.Weak();
-  CancelCacheWarming(/*clear_request=*/false);
-  if (!weak.Alive()) {
-    return;
-  }
   auto run = std::make_shared<PromptRun>(*this, std::move(turn_id));
   active_run = run;
   run->Start();
