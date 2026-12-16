@@ -151,6 +151,25 @@ class TidyTest(unittest.TestCase):
                 for banned in ('cmake_pch', '-include-pch', '-Winvalid-pch', '-fno-pch-timestamp', 'ccache'):
                     self.assertNotIn(banned, cmd)
 
+    def test_cache_key_is_portable_across_build_directories(self):
+        with tempfile.TemporaryDirectory(prefix='pike-tidy-portable-') as tmp_str:
+            tmp = pathlib.Path(tmp_str)
+            repo1, build1, (owned1, _, _) = _make_fake_repo(tmp / 'wt1')
+            repo2, build2, (owned2, _, _) = _make_fake_repo(tmp / 'wt2')
+            fg1, _ = tidy._build_include_graphs(root=repo1)
+            fg2, _ = tidy._build_include_graphs(root=repo2)
+            cc1 = tidy._load_compile_commands(build1, root=repo1)
+            cc2 = tidy._load_compile_commands(build2, root=repo2)
+            key1 = tidy.compute_tu_cache_key(
+                owned1, tidy_version='LLVM 23', tidy_config_hash='cfg',
+                compile_entry=cc1[owned1], forward_graph=fg1, file_hash_memo={}, root=repo1, build_dir=build1,
+            )
+            key2 = tidy.compute_tu_cache_key(
+                owned2, tidy_version='LLVM 23', tidy_config_hash='cfg',
+                compile_entry=cc2[owned2], forward_graph=fg2, file_hash_memo={}, root=repo2, build_dir=build2,
+            )
+            self.assertEqual(key1, key2)
+
 
 if __name__ == '__main__':
     unittest.main()

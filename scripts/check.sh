@@ -193,7 +193,79 @@ if [[ "${run_lint}" == "1" ]]; then
   fi
 fi
 
-# 5. Run single doctest executable.
+is_doctest_sharding_blocked() {
+  local arg flag
+  for arg in "$@"; do
+    flag="${arg%%=*}"
+    case "${flag}" in
+      --dt-*) flag="${flag#--dt-}" ;;
+      -dt-*)  flag="${flag#-dt-}" ;;
+      --*)    flag="${flag#--}" ;;
+      -*)     flag="${flag#-}" ;;
+      *)      continue ;;
+    esac
+    case "${flag}" in
+      f|first|l|last|o|out|r|reporters|d|duration|aa|abort-after|ob|order-by|ni|no-intro|nv|no-version)
+        return 0 ;;
+    esac
+  done
+  return 1
+}
+
+run_pike_tests_once() {
+  local bin="$1" jobs="$2"
+  shift 2
+  if [[ "${jobs}" -le 1 ]] || ! command -v python3 >/dev/null 2>&1 \
+     || is_doctest_query_only "$@" || is_doctest_sharding_blocked "$@"; then
+    "${bin}" "$@" >"${tmp_log}" 2>&1
+    return $?
+  fi
+  python3 - "${bin}" "${jobs}" "$@" >"${tmp_log}" 2>&1 <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import re, subprocess, sys
+
+bin_path, jobs = sys.argv[1], max(1, int(sys.argv[2]))
+extra = sys.argv[3:]
+cnt = subprocess.run([bin_path, *extra, '--count'], capture_output=True, text=True)
+m = re.search(r'unskipped test cases passing the current filters:\s*(\d+)', cnt.stdout) if cnt.returncode == 0 else None
+total = int(m.group(1)) if m else 0
+if total < 16:
+    res = subprocess.run([bin_path, *extra])
+    sys.exit(res.returncode)
+
+n_chunks = min(total, jobs * 6)
+chunk_size = (total + n_chunks - 1) // n_chunks
+ranges = [(i + 1, min(total, i + chunk_size)) for i in range(0, total, chunk_size)]
+
+def run_shard(rng):
+    first, last = rng
+    return subprocess.run([bin_path, *extra, f'--first={first}', f'--last={last}'], capture_output=True, text=True)
+
+as_total = as_passed = 0
+first_fail_rc = 0
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    for res in pool.map(run_shard, ranges):
+        if res.returncode != 0:
+            if first_fail_rc == 0:
+                first_fail_rc = res.returncode
+            if res.stdout:
+                sys.stdout.write(res.stdout)
+            if res.stderr:
+                sys.stderr.write(res.stderr)
+            continue
+        ma = re.search(r'\[doctest\] assertions:\s*(\d+)\s*\|\s*(\d+)\s*passed', res.stdout)
+        if ma:
+            as_total += int(ma.group(1))
+            as_passed += int(ma.group(2))
+
+if first_fail_rc != 0:
+    sys.exit(first_fail_rc)
+print(f'[doctest] test cases: {total} | {total} passed | 0 failed | 0 skipped')
+print(f'[doctest] assertions: {as_total} | {as_passed} passed | 0 failed |')
+PY
+}
+
+# 5. Run single doctest executable (sharded across physical cores for large suites).
 progress_log "tests"
 if [[ "${use_sanitize}" == "1" && -z "${ASAN_OPTIONS:-}" ]]; then
   export ASAN_OPTIONS="detect_stack_use_after_return=1:strict_string_checks=1:detect_leaks=1"
@@ -201,8 +273,18 @@ fi
 repeat_count=1
 [[ "${TEST_REPEAT}" =~ ^[1-9][0-9]*$ ]] && repeat_count="${TEST_REPEAT}"
 
+if [[ -n "${PIKE_TEST_JOBS:-}" && "${PIKE_TEST_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+  test_jobs="${PIKE_TEST_JOBS}"
+else
+  cpu_count="$(nproc 2>/dev/null || echo 4)"
+  max_test_jobs="$([[ "${use_sanitize}" == "1" ]] && echo 2 || echo 4)"
+  test_jobs="$(( cpu_count / 2 ))"
+  (( test_jobs < 1 )) && test_jobs=1
+  (( test_jobs > max_test_jobs )) && test_jobs="${max_test_jobs}"
+fi
+
 for ((iter = 1; iter <= repeat_count; ++iter)); do
-  "${BUILD_DIR}/pike_tests" "${test_args[@]}" >"${tmp_log}" 2>&1
+  run_pike_tests_once "${BUILD_DIR}/pike_tests" "${test_jobs}" "${test_args[@]}"
   test_rc=$?
   if [[ ${test_rc} -ne 0 ]]; then
     [[ ${repeat_count} -gt 1 ]] && printf 'FAIL: pike_tests failed on repeat %d/%d\n' "${iter}" "${repeat_count}" >&2

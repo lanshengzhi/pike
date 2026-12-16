@@ -59,6 +59,16 @@ jobs:
           path: ~/.cache/pike-fetchcontent
           key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/Dependencies.cmake') }}
 
+      - name: Cache static-analysis pass stamps
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/clang/.clang-tidy-cache
+            build/clang/.headers-cache
+          key: ${{ runner.os }}-static-analysis-v2-${{ hashFiles('.clang-tidy', 'cmake/Dependencies.cmake') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-static-analysis-v2-${{ hashFiles('.clang-tidy', 'cmake/Dependencies.cmake') }}-
+
       - name: Configure compile_commands.json
         run: cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - name: Check public header self-containment (Clang)
@@ -148,6 +158,15 @@ jobs:
       - name: Report ccache stats
         if: matrix.cache != 'cold'
         run: ccache -s
+
+      - name: Cache GCC header self-containment pass stamps
+        if: matrix.compiler == 'gcc' && matrix.cache == 'warm' && matrix.build_type == 'Debug'
+        uses: actions/cache@v4
+        with:
+          path: build/dev/.headers-cache
+          key: ${{ runner.os }}-headers-gcc-v1-${{ hashFiles('cmake/Dependencies.cmake') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-headers-gcc-v1-${{ hashFiles('cmake/Dependencies.cmake') }}-
 
       - name: Check public header self-containment (GCC)
         if: matrix.compiler == 'gcc' && matrix.cache == 'warm' && matrix.build_type == 'Debug'

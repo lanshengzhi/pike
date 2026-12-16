@@ -140,6 +140,8 @@ class RegexRule:
     view: str = 'code'
     call: bool = False
     skip_deleted_member: bool = False
+    needles: tuple = ()
+    lower_pattern: re.Pattern | None = None
 
 
 _THREAD_HDR_DIAG = (
@@ -166,11 +168,13 @@ RULES = {
             re.compile(f'{_PTHREAD_RE}|\\bstd\\s*::\\s*(?:thread|jthread|async|mutex|recursive_mutex|'
                        r'timed_mutex|shared_mutex|condition_variable|condition_variable_any)\b'),
             _THREAD_SYM_DIAG, exempt=(OFFLOAD_POOL_IMPL_PATH,),
+            needles=('pthread_', 'thread', 'async', 'mutex', 'condition_variable'),
         ),
         RegexRule(
             re.compile(f'{_PTHREAD_RE}|\\bstd\\s*::\\s*(?:jthread|async|recursive_mutex|timed_mutex|'
                        r'shared_mutex|condition_variable_any)\b'),
             _THREAD_SYM_DIAG, only=(OFFLOAD_POOL_IMPL_PATH,),
+            needles=('pthread_', 'thread', 'async', 'mutex', 'condition_variable'),
         ),
     ),
     'no_throwing_stdlib': (
@@ -179,7 +183,8 @@ RULES = {
                     '(throwing stdlib APIs abort under -fno-exceptions)'),
         RegexRule(re.compile(r'\bstd\s*::\s*(?:stoi|stol|stoll|stoul|stoull|stof|stod|stold|regex|wregex|smatch|cmatch)\b'),
                   'forbidden throwing stdlib symbol "{match}" under -fno-exceptions '
-                  '(use std::from_chars or explicit parsing instead)'),
+                  '(use std::from_chars or explicit parsing instead)',
+                  needles=('stoi', 'stol', 'stoul', 'stof', 'stod', 'regex', 'smatch', 'cmatch')),
     ),
     'no_c_assert': (
         IncludeRule(frozenset({'cassert', 'assert.h'}),
@@ -187,7 +192,8 @@ RULES = {
                     '(High-SNR Diagnostics / -fno-exceptions: return pike::Fail / pike::Status instead of assert)'),
         RegexRule(re.compile(r'(?<![.\w>])assert\s*\('),
                   'forbidden bare assert() call (High-SNR Diagnostics / -fno-exceptions: '
-                  'assert() vanishes under -DNDEBUG or aborts without structured ErrorCode/frames; return pike::Fail instead)'),
+                  'assert() vanishes under -DNDEBUG or aborts without structured ErrorCode/frames; return pike::Fail instead)',
+                  needles=('assert',)),
     ),
     'json_backend_isolation': IncludeRule(
         lambda inc: inc == 'yyjson.h' or inc.endswith('/yyjson.h'),
@@ -198,7 +204,7 @@ RULES = {
     'no_bare_nolint': RegexRule(
         re.compile(r'\bNOLINT(?:NEXTLINE|BEGIN)?\b(?!\s*\([^)\n]+\))'),
         'bare "{match}" without explicit check name (specify checks explicitly, e.g. NOLINT(check-name))',
-        view='comments',
+        view='comments', needles=('NOLINT',),
     ),
     'no_private_test_includes': IncludeRule(
         lambda inc: 'src' in pathlib.PurePosixPath(inc).parts,
@@ -210,60 +216,70 @@ RULES = {
         'forbidden blocking process call "{match}()" outside ProcDriver '
         '(spawn subprocesses via ProcDriver on EventLoop)',
         exempt=('src/support/ProcDriver.cpp', 'src/tui/TuiApp.cpp'), call=True,
+        needles=('fork', 'waitpid', 'waitid', 'popen', 'system'),
     ),
     'blocking_wait': RegexRule(
         re.compile(r'(?<![.\w>])(?:sleep|usleep|nanosleep|select|pselect|poll|ppoll|epoll_wait|epoll_pwait)\s*\('),
         'forbidden blocking wait call "{match}()" outside EventLoop '
         '(suspend via EventLoop timers/fd watches and co_await)',
         exempt=('src/support/EventLoop.cpp',), call=True,
+        needles=('sleep', 'select', 'poll'),
     ),
     'capturing_coroutine_lambdas': RegexRule(
         re.compile(r'\[\s*[^\s\]]+[^\]]*\]\s*(?:\([^)]*\))?\s*(?:mutable\s+)?(?:noexcept\s+)?->\s*(?:pike\s*::\s*)?Task\b'),
         'forbidden capturing lambda coroutine (C++ Core Guidelines CP.51: capturing lambda closures dangle '
         'across suspension; use a captureless [] lambda with explicit parameters or pass Task directly to StartTask)',
+        needles=('Task',),
     ),
     'raw_heap_management': (
         RegexRule(re.compile(r'\bnew\b'),
-                  'forbidden raw "new" expression (use std::make_unique / std::make_shared / value semantics instead)'),
+                  'forbidden raw "new" expression (use std::make_unique / std::make_shared / value semantics instead)',
+                  needles=('new',)),
         RegexRule(re.compile(r'\bdelete\b'),
                   'forbidden raw "delete" expression (use RAII smart pointers instead of manual delete)',
-                  skip_deleted_member=True),
+                  skip_deleted_member=True, needles=('delete',)),
         RegexRule(re.compile(r'(?<![.\w>])(?:\(\s*)?(?:(?:std)?\s*::\s*)?(?:malloc|calloc|realloc|free)(?:\s*\))?\s*\('),
                   'forbidden C heap allocator "{match}()" (use std::vector / std::string / std::unique_ptr instead)',
-                  call=True),
+                  call=True, needles=('malloc', 'calloc', 'realloc', 'free')),
     ),
     'raw_fd_or_file_handles': (
         RegexRule(re.compile(r'(?<![.\w>])(?:\(\s*)?(?:::\s*)?close(?:\s*\))?\s*\('),
                   'forbidden raw close() call outside UniqueFd / ProcDriver (manage POSIX file descriptors with pike::UniqueFd)',
-                  exempt=('include/pike/support/UniqueFd.hpp', 'src/support/ProcDriver.cpp')),
+                  exempt=('include/pike/support/UniqueFd.hpp', 'src/support/ProcDriver.cpp'),
+                  needles=('close',)),
         RegexRule(re.compile(r'(?<![.\w>])(?:\(\s*)?(?:(?:std)?\s*::\s*)?(?:fopen|fclose)(?:\s*\))?\s*\('),
                   'forbidden raw "{match}()" call outside UniqueFd.hpp '
                   '(manage FILE* streams with pike::OpenFile / pike::UniqueFile / pike::CloseFile)',
-                  exempt=('include/pike/support/UniqueFd.hpp',), call=True),
+                  exempt=('include/pike/support/UniqueFd.hpp',), call=True,
+                  needles=('fopen', 'fclose')),
     ),
     'ignored_permission_syscalls': RegexRule(
         re.compile(r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?f?chmod\s*\('),
         'ignored chmod()/fchmod() return value (check the return code and fail closed with errno)',
+        needles=('chmod',),
     ),
     'ignored_io_setup': (
         RegexRule(re.compile(r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:[A-Za-z_]\w*(?:\.|->))?RegisterFd\s*\('),
                   'ignored RegisterFd() return value '
-                  '(check the Status and fail closed so queued I/O is never stranded)'),
+                  '(check the Status and fail closed so queued I/O is never stranded)',
+                  needles=('RegisterFd',)),
         RegexRule(re.compile(r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?fcntl\s*\([^;\n]*\bF_SETFL\b'),
                   'ignored fcntl(..., F_SETFL, ...) return value '
                   '(verify O_NONBLOCK setup or fail closed with errno)',
-                  prefixes=('src/cli/', 'src/frontend/', 'src/support/', 'src/tui/')),
+                  prefixes=('src/cli/', 'src/frontend/', 'src/support/', 'src/tui/'),
+                  needles=('F_SETFL',)),
     ),
     'shared_bool_liveness_guard': RegexRule(
         re.compile(r'\b(?:std\s*::\s*)?shared_ptr\s*<\s*bool\s*>\s+[A-Za-z_]*alive\w*\b'),
         'forbidden shared_ptr<bool> liveness token "{match}" '
         '(use pike::LifetimeOwner<T> and pike::WeakHandle<T> from pike/support/LifetimeGuard.hpp)',
+        needles=('shared_ptr',),
     ),
     'version_macro_ssot': RegexRule(
         re.compile(r'\bPIKE_VERSION_STRING\b'),
         f'direct PIKE_VERSION_STRING usage outside {VERSION_SSOT_HEADER} '
         '(include "pike/support/Version.hpp" and use pike::kVersion)',
-        exempt=(VERSION_SSOT_HEADER,),
+        exempt=(VERSION_SSOT_HEADER,), needles=('PIKE_VERSION_STRING',),
     ),
     'run_until': RegexRule(
         re.compile(r'\bRunUntil\b'),
@@ -271,12 +287,14 @@ RULES = {
         '(co_await pike::Task<T> instead; RunUntil is confined to outer '
         'CLI/agents/test boundaries that drive sessions, not to library layers)',
         prefixes=_CORE_PREFIXES, exempt=('src/support/EventLoop.cpp', 'include/pike/support/EventLoop.hpp'),
+        needles=('RunUntil',),
     ),
     'terminal_escapes': RegexRule(
         re.compile(r'\\x1[bB]|\\033|\\u001[bB]|\\e[\[\]()78]|\x1b'),
         'forbidden terminal escape sequence "{match}" in Headless Core '
         '(Headless Core knows nothing about terminal escape codes)',
         prefixes=_CORE_PREFIXES, view='comments_removed',
+        needles=('\\x1', '\\033', '\\u001', '\\e', '\x1b'),
     ),
     'frontend_session_encapsulation': (
         IncludeRule(
@@ -290,6 +308,7 @@ RULES = {
             'frontend layer must not reference "{match}" directly '
             '(talk to sessions exclusively via SessionChannel, SessionCommand, and ReadModel)',
             prefixes=('include/pike/cli/', 'src/cli/', 'include/pike/tui/', 'src/tui/'),
+            needles=('SessionCoordinator',),
         ),
     ),
     'read_kernel_decoupling': IncludeRule(
@@ -310,6 +329,7 @@ RULES = {
         'forbidden retired symbol name "{match}" '
         '(use canonical names: ModelRuntime, PromptRun, SessionChannel, TerminalPort)',
         view='code',
+        needles=('ModelRouter', 'TurnEngine', 'SessionTransport', 'TerminalHost', 'ProviderAdapter', 'LookupBuiltinPricing'),
     ),
     'raw_timer_cancel': RegexRule(
         re.compile(r'\bCancelTimer\s*\('),
@@ -324,13 +344,13 @@ RULES = {
             'src/tui/RenderScheduler.cpp',
             'src/tui/TuiController.cpp',
         ),
-        call=True,
+        call=True, needles=('CancelTimer',),
     ),
     'private_pimpl': RegexRule(
         re.compile(r'\b(?:struct|class)\s+Impl\s*;'),
         'forbidden private-only Pimpl forward declaration "{match}" under src/ '
         '(keep Pimpl firewalls confined to public include/pike/ facades)',
-        prefixes=('src/',), suffixes=('.hpp',),
+        prefixes=('src/',), suffixes=('.hpp',), needles=('Impl',),
     ),
     'legacy_debt_tokens': RegexRule(
         re.compile(
@@ -341,6 +361,10 @@ RULES = {
         'forbidden historical debt token "{match}" '
         '(keep codebase free of legacy compatibility traces)',
         view='raw',
+        lower_pattern=re.compile(
+            r'\b(?:ftxui|magpie\w*|pistopreason|pi-tui|pi\s+v\d+\.\d+|pi\s+parity|'
+            r"pi's|like\s+pi|aligned\s+with\s+pi|matching\s+pi|jsonl\s+v3|slice\s+\d+|journalwriter)\b"
+        ),
     ),
 }
 
@@ -386,13 +410,25 @@ def check_rules(rel_path, source, *groups, includes=None, views=None):
             else:
                 if not rel_path.endswith(rule.suffixes):
                     continue
+                if rule.view == 'comments' and rule.needles and not any(n in source for n in rule.needles):
+                    continue
                 text = scans.get(rule.view)
                 if text is None:
                     text = scans[rule.view] = _VIEW_BUILDERS[rule.view](source)
-                for m in rule.pattern.finditer(text):
+                if rule.needles and not any(n in text for n in rule.needles):
+                    continue
+                pattern = rule.pattern
+                scan_text = text
+                if rule.lower_pattern is not None:
+                    lowered = text.lower()
+                    if len(lowered) == len(text):
+                        pattern = rule.lower_pattern
+                        scan_text = lowered
+                for m in pattern.finditer(scan_text):
                     if rule.skip_deleted_member and text[:m.start()].rstrip().endswith('='):
                         continue
-                    token = m.group().rstrip('(').strip() if rule.call else m.group()
+                    raw_match = text[m.start():m.end()]
+                    token = raw_match.rstrip('(').strip() if rule.call else raw_match
                     line = text.count('\n', 0, m.start()) + 1
                     errors.append(f'{rel_path}:{line}: {rule.diagnostic.format(match=token)}')
     return errors
@@ -471,6 +507,8 @@ def _count_call_args(source, open_idx):
 
 
 def _check_fs_nonthrowing(rel_path, code_only):
+    if 'filesystem' not in code_only and 'fs::' not in code_only and 'fs ' not in code_only and 'fs\t' not in code_only and 'fs\n' not in code_only:
+        return []
     errors = []
     suffix = '(pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
     for m in _FS_CALL_RE.finditer(code_only):
@@ -721,6 +759,8 @@ def check_duplicate_json_codec_specializations(entries, code_by_path=None):
     seen, errors = {}, []
     for rel, content in entries:
         code = code_by_path[rel] if code_by_path and rel in code_by_path else strip_comments_and_literals(content)
+        if 'JsonStruct' not in code and 'JsonValueCodec' not in code:
+            continue
         aliases = {m.group(1): re.sub(r'\s+', '', m.group(2)) for m in _NS_ALIAS_RE.finditer(code)}
         for m in _JSON_CODEC_SPEC_RE.finditer(code):
             raw_arg = _extract_template_arg(code, m.end() - 1)

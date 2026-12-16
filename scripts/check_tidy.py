@@ -15,19 +15,25 @@ import time
 from _common import (
     ROOT,
     atomic_write_text,
+    build_include_graphs as _common_build_include_graphs,
+    cache_stamp_path as _common_cache_stamp_path,
     changed_paths,
-    collect_files as _collect_repo_files,
     entry_tokens,
-    iter_includes,
+    file_sha256 as _file_sha256,
+    memory_bounded_jobs,
+    normalize_cache_paths,
     parallel_results,
     read_compile_commands,
+    read_tool_version as _read_clang_tidy_version,
     resolve_build_dir,
+    resolve_include_path as _resolve_include_path,
     resolve_tool,
+    transitive_headers as _transitive_headers,
     unwrap_launcher,
 )
 
 _UNITY_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+\.cpp)"\s*$', re.MULTILINE)
-_CACHE_SCHEMA_VERSION = 'v1'
+_CACHE_SCHEMA_VERSION = 'v2'
 _AUTO_PROGRESS_THRESHOLD = 8
 
 
@@ -148,35 +154,8 @@ def _load_compile_commands(build_dir, root=None):
     return entries_by_file
 
 
-def _resolve_include_path(including_file, inc_token, base_root):
-    candidates = []
-    if inc_token.startswith('pike/'):
-        candidates.append(base_root / 'include' / inc_token)
-    if inc_token.endswith(('.hpp', '.h')):
-        candidates.extend((including_file.parent / inc_token, base_root / 'src' / inc_token))
-    for cand in candidates:
-        resolved = cand.resolve()
-        if resolved.is_file():
-            return resolved
-    return None
-
-
 def _build_include_graphs(root=None):
-    base_root = (root or ROOT).resolve()
-    forward, reverse = collections.defaultdict(list), collections.defaultdict(list)
-    for fpath in _collect_repo_files(base_root, ('include', 'src')):
-        try:
-            text = fpath.read_text(encoding='utf-8')
-        except (OSError, UnicodeError):
-            continue
-        seen = set()
-        for _, inc in iter_includes(text):
-            target = _resolve_include_path(fpath, inc, base_root)
-            if target is not None and target not in seen:
-                seen.add(target)
-                forward[fpath].append(target)
-                reverse[target].append(fpath)
-    return forward, reverse
+    return _common_build_include_graphs(root=root or ROOT)
 
 
 def _map_headers_to_tus(changed_headers, _direct_cpp_files, build_dir, root=None):
@@ -237,31 +216,13 @@ def collect_files(explicit_files, changed, base_ref, build_dir=None, root=None):
     return sorted(cpp_files)
 
 
-def _file_sha256(path, memo):
-    if path not in memo:
-        try:
-            memo[path] = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            memo[path] = 'MISSING'
-    return memo[path]
-
-
-def _transitive_headers(tu_path, forward_graph):
-    visited, queue = set(), collections.deque(forward_graph.get(tu_path, ()))
-    while queue:
-        cur = queue.popleft()
-        if cur not in visited:
-            visited.add(cur)
-            queue.extend(nxt for nxt in forward_graph.get(cur, ()) if nxt not in visited)
-    return sorted(visited)
-
-
-def compute_tu_cache_key(tu_path, *, tidy_version, tidy_config_hash, compile_entry, forward_graph, file_hash_memo, root=None):
+def compute_tu_cache_key(tu_path, *, tidy_version, tidy_config_hash, compile_entry, forward_graph, file_hash_memo, root=None, build_dir=None):
     base_root = (root or ROOT).resolve()
     tu_path = pathlib.Path(tu_path).resolve()
+    norm_entry = tuple(normalize_cache_paths(str(part), root=base_root, build_dir=build_dir) for part in compile_entry)
     parts = [
         _CACHE_SCHEMA_VERSION, tidy_version, tidy_config_hash,
-        json.dumps(compile_entry, sort_keys=True), _file_sha256(tu_path, file_hash_memo),
+        json.dumps(norm_entry, sort_keys=True), _file_sha256(tu_path, file_hash_memo),
     ]
     for hdr in _transitive_headers(tu_path, forward_graph):
         rel = hdr.relative_to(base_root).as_posix() if hdr.is_relative_to(base_root) else str(hdr)
@@ -270,24 +231,13 @@ def compute_tu_cache_key(tu_path, *, tidy_version, tidy_config_hash, compile_ent
 
 
 def _cache_stamp_path(cache_dir, tu_path, root=None):
-    base_root = (root or ROOT).resolve()
-    resolved = tu_path.resolve()
-    rel = resolved.relative_to(base_root).as_posix() if resolved.is_relative_to(base_root) else str(resolved)
-    return cache_dir / f'{hashlib.sha256(rel.encode("utf-8")).hexdigest()[:24]}.ok'
-
-
-def _read_clang_tidy_version(clang_tidy):
-    try:
-        res = subprocess.run([clang_tidy, '--version'], capture_output=True, text=True, check=False)
-        return (res.stdout or res.stderr or clang_tidy).strip()
-    except OSError:
-        return clang_tidy
+    return _common_cache_stamp_path(cache_dir, tu_path, root=root or ROOT)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-p', '--build-dir', help='Build directory containing compile_commands.json (default: build/dev).')
-    parser.add_argument('-j', '--jobs', type=int, default=min(8, os.cpu_count() or 4), help='Parallel clang-tidy workers.')
+    parser.add_argument('-j', '--jobs', type=int, default=memory_bounded_jobs(per_job_mb=768), help='Parallel clang-tidy workers.')
     parser.add_argument('--changed', action='store_true', help='Only check modified/untracked src/**/*.cpp files.')
     parser.add_argument('--base', default='HEAD', help='Git ref for --changed diff (default: HEAD).')
     parser.add_argument('--no-cache', action='store_true', help='Bypass per-TU pass cache.')
@@ -317,7 +267,8 @@ def main():
         return 0
 
     use_cache = not args.no_cache and os.environ.get('PIKE_TIDY_NO_CACHE', '0') != '1'
-    cache_dir = build_dir / '.clang-tidy-cache'
+    cache_dir_override = os.environ.get('PIKE_TIDY_CACHE_DIR', '').strip()
+    cache_dir = pathlib.Path(cache_dir_override) if cache_dir_override else (build_dir / '.clang-tidy-cache')
     to_run, cache_keys, cached_hits = [], {}, 0
 
     if use_cache:
@@ -329,7 +280,8 @@ def main():
         for resolved in (p.resolve() for p in files):
             key = compute_tu_cache_key(
                 resolved, tidy_version=tidy_version, tidy_config_hash=cfg_hash,
-                compile_entry=cc_map.get(resolved, ('', '')), forward_graph=forward_graph, file_hash_memo=memo,
+                compile_entry=cc_map.get(resolved, ('', '')), forward_graph=forward_graph,
+                file_hash_memo=memo, build_dir=build_dir,
             )
             stamp = _cache_stamp_path(cache_dir, resolved)
             try:
@@ -342,6 +294,16 @@ def main():
             to_run.append(resolved)
     else:
         to_run = [p.resolve() for p in files]
+
+    # Schedule largest TUs first (LPT) so slow analyzers like ToolRenderers/Json
+    # start immediately instead of running solo at the tail.
+    def _file_size_desc(path):
+        try:
+            return (-path.stat().st_size, str(path))
+        except OSError:
+            return (0, str(path))
+
+    to_run.sort(key=_file_size_desc)
 
     show_progress = args.progress or os.environ.get('PIKE_PROGRESS', '0') == '1' or len(to_run) > _AUTO_PROGRESS_THRESHOLD
     if show_progress:

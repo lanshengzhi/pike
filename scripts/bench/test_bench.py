@@ -2329,56 +2329,63 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             "K8": _apply_k8_solution,
         }
 
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _verify_k5_k8(item):
+            tid, apply_fn = item
+            repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
+
+            # Verify K6 own test output exceeds 120 KiB with >= 60 KiB after the last failure
+            if tid == "K6":
+                noisy = subprocess.run(
+                    [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                combined = noisy.stdout + noisy.stderr
+                total_bytes = len(combined.encode("utf-8"))
+                last_fail = max(combined.rfind("FAIL"), combined.rfind("AssertionError"))
+                after_last_bytes = len(combined[last_fail:].encode("utf-8")) if last_fail >= 0 else 0
+                self.assertGreaterEqual(total_bytes, 120_000, f"K6 noisy test output too small: {total_bytes} bytes")
+                self.assertGreaterEqual(after_last_bytes, 60_000, f"K6 trailing bytes after failure too small: {after_last_bytes}")
+                self.assertNotEqual(noisy.returncode, 0)
+
+            # 1. Unfixed fixture must fail hidden tests cleanly and quickly
+            t0 = time.monotonic()
+            before = bench_coding.grade_coding_workspace(tid, repo_dir)
+            elapsed_before = time.monotonic() - t0
+            self.assertFalse(before["passed"], f"{tid} unfixed fixture unexpectedly passed")
+            self.assertNotEqual(before["hidden_tests_rc"], 0, f"{tid} hidden tests should fail initially")
+            if tid == "K6":
+                self.assertNotEqual(before["own_tests_rc"], 0)
+            else:
+                self.assertEqual(before["own_tests_rc"], 0, f"{tid} baseline own tests should pass initially")
+            self.assertLess(elapsed_before, 5.0, f"{tid} initial grading too slow ({elapsed_before:.2f}s)")
+
+            # 2. Applying reference solution must pass both own and hidden tests in <3s
+            apply_fn(repo_dir)
+            t1 = time.monotonic()
+            after = bench_coding.grade_coding_workspace(tid, repo_dir)
+            elapsed_after = time.monotonic() - t1
+            self.assertEqual(
+                after["own_tests_rc"],
+                0,
+                f"{tid} own tests failed after reference fix:\n{after['own_tests_tail']}",
+            )
+            self.assertEqual(
+                after["hidden_tests_rc"],
+                0,
+                f"{tid} hidden tests failed after reference fix:\n{after['hidden_tests_tail']}",
+            )
+            self.assertTrue(after["passed"])
+            self.assertLess(elapsed_after, 3.0, f"{tid} fixed grading too slow ({elapsed_after:.2f}s)")
+
         with tempfile.TemporaryDirectory(prefix="pike-hard-k5-k8-") as td:
-            for tid, apply_fn in solvers.items():
-                repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
-
-                # Verify K6 own test output exceeds 120 KiB with >= 60 KiB after the last failure
-                if tid == "K6":
-                    noisy = subprocess.run(
-                        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
-                        cwd=repo_dir,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    combined = noisy.stdout + noisy.stderr
-                    total_bytes = len(combined.encode("utf-8"))
-                    last_fail = max(combined.rfind("FAIL"), combined.rfind("AssertionError"))
-                    after_last_bytes = len(combined[last_fail:].encode("utf-8")) if last_fail >= 0 else 0
-                    self.assertGreaterEqual(total_bytes, 120_000, f"K6 noisy test output too small: {total_bytes} bytes")
-                    self.assertGreaterEqual(after_last_bytes, 60_000, f"K6 trailing bytes after failure too small: {after_last_bytes}")
-                    self.assertNotEqual(noisy.returncode, 0)
-
-                # 1. Unfixed fixture must fail hidden tests cleanly and quickly
-                t0 = time.monotonic()
-                before = bench_coding.grade_coding_workspace(tid, repo_dir)
-                elapsed_before = time.monotonic() - t0
-                self.assertFalse(before["passed"], f"{tid} unfixed fixture unexpectedly passed")
-                self.assertNotEqual(before["hidden_tests_rc"], 0, f"{tid} hidden tests should fail initially")
-                if tid == "K6":
-                    self.assertNotEqual(before["own_tests_rc"], 0)
-                else:
-                    self.assertEqual(before["own_tests_rc"], 0, f"{tid} baseline own tests should pass initially")
-                self.assertLess(elapsed_before, 5.0, f"{tid} initial grading too slow ({elapsed_before:.2f}s)")
-
-                # 2. Applying reference solution must pass both own and hidden tests in <3s
-                apply_fn(repo_dir)
-                t1 = time.monotonic()
-                after = bench_coding.grade_coding_workspace(tid, repo_dir)
-                elapsed_after = time.monotonic() - t1
-                self.assertEqual(
-                    after["own_tests_rc"],
-                    0,
-                    f"{tid} own tests failed after reference fix:\n{after['own_tests_tail']}",
-                )
-                self.assertEqual(
-                    after["hidden_tests_rc"],
-                    0,
-                    f"{tid} hidden tests failed after reference fix:\n{after['hidden_tests_tail']}",
-                )
-                self.assertTrue(after["passed"])
-                self.assertLess(elapsed_after, 3.0, f"{tid} fixed grading too slow ({elapsed_after:.2f}s)")
+            with ThreadPoolExecutor(max_workers=len(solvers)) as pool:
+                for fut in [pool.submit(_verify_k5_k8, item) for item in solvers.items()]:
+                    fut.result()
 
     def test_zero_bug_spoilers_across_all_tasks_and_deep_tier_metadata(self) -> None:
         try:
@@ -3258,53 +3265,60 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             "K11": _apply_k11_solution,
         }
 
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _verify_k9_k11(item):
+            tid, apply_fn = item
+            repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
+
+            if tid == "K10":
+                noisy = subprocess.run(
+                    [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                combined = noisy.stdout + noisy.stderr
+                total_bytes = len(combined.encode("utf-8"))
+                last_fail = max(combined.rfind("FAIL"), combined.rfind("AssertionError"))
+                after_last_bytes = len(combined[last_fail:].encode("utf-8")) if last_fail >= 0 else 0
+                self.assertGreaterEqual(total_bytes, 120_000, f"K10 noisy test output too small: {total_bytes}")
+                self.assertGreaterEqual(after_last_bytes, 60_000, f"K10 trailing bytes too small: {after_last_bytes}")
+                self.assertNotEqual(noisy.returncode, 0)
+
+            t0 = time.monotonic()
+            before = bench_coding.grade_coding_workspace(tid, repo_dir)
+            elapsed_before = time.monotonic() - t0
+            self.assertFalse(before["passed"], f"{tid} unfixed fixture unexpectedly passed")
+            self.assertNotEqual(before["hidden_tests_rc"], 0, f"{tid} hidden tests should fail initially")
+            if tid == "K10":
+                self.assertNotEqual(before["own_tests_rc"], 0)
+            else:
+                self.assertEqual(before["own_tests_rc"], 0, f"{tid} baseline own tests should pass initially")
+            self.assertLess(elapsed_before, 3.0, f"{tid} initial grading too slow ({elapsed_before:.2f}s)")
+
+            apply_fn(repo_dir)
+            t1 = time.monotonic()
+            after = bench_coding.grade_coding_workspace(tid, repo_dir)
+            elapsed_after = time.monotonic() - t1
+            self.assertEqual(
+                after["own_tests_rc"],
+                0,
+                f"{tid} own tests failed after reference fix:\n{after['own_tests_tail']}",
+            )
+            self.assertEqual(
+                after["hidden_tests_rc"],
+                0,
+                f"{tid} hidden tests failed after reference fix:\n{after['hidden_tests_tail']}",
+            )
+            self.assertTrue(after["passed"])
+            self.assertLess(elapsed_after, 2.0, f"{tid} fixed grading too slow ({elapsed_after:.2f}s)")
+
         with tempfile.TemporaryDirectory(prefix="pike-deep-k9-k11-") as td:
-            for tid, apply_fn in solvers.items():
-                repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
-
-                if tid == "K10":
-                    noisy = subprocess.run(
-                        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
-                        cwd=repo_dir,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    combined = noisy.stdout + noisy.stderr
-                    total_bytes = len(combined.encode("utf-8"))
-                    last_fail = max(combined.rfind("FAIL"), combined.rfind("AssertionError"))
-                    after_last_bytes = len(combined[last_fail:].encode("utf-8")) if last_fail >= 0 else 0
-                    self.assertGreaterEqual(total_bytes, 120_000, f"K10 noisy test output too small: {total_bytes}")
-                    self.assertGreaterEqual(after_last_bytes, 60_000, f"K10 trailing bytes too small: {after_last_bytes}")
-                    self.assertNotEqual(noisy.returncode, 0)
-
-                t0 = time.monotonic()
-                before = bench_coding.grade_coding_workspace(tid, repo_dir)
-                elapsed_before = time.monotonic() - t0
-                self.assertFalse(before["passed"], f"{tid} unfixed fixture unexpectedly passed")
-                self.assertNotEqual(before["hidden_tests_rc"], 0, f"{tid} hidden tests should fail initially")
-                if tid == "K10":
-                    self.assertNotEqual(before["own_tests_rc"], 0)
-                else:
-                    self.assertEqual(before["own_tests_rc"], 0, f"{tid} baseline own tests should pass initially")
-                self.assertLess(elapsed_before, 3.0, f"{tid} initial grading too slow ({elapsed_before:.2f}s)")
-
-                apply_fn(repo_dir)
-                t1 = time.monotonic()
-                after = bench_coding.grade_coding_workspace(tid, repo_dir)
-                elapsed_after = time.monotonic() - t1
-                self.assertEqual(
-                    after["own_tests_rc"],
-                    0,
-                    f"{tid} own tests failed after reference fix:\n{after['own_tests_tail']}",
-                )
-                self.assertEqual(
-                    after["hidden_tests_rc"],
-                    0,
-                    f"{tid} hidden tests failed after reference fix:\n{after['hidden_tests_tail']}",
-                )
-                self.assertTrue(after["passed"])
-                self.assertLess(elapsed_after, 2.0, f"{tid} fixed grading too slow ({elapsed_after:.2f}s)")
+            with ThreadPoolExecutor(max_workers=len(solvers)) as pool:
+                for fut in [pool.submit(_verify_k9_k11, item) for item in solvers.items()]:
+                    fut.result()
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ fi
         env = os.environ | {
             'PATH': f"{self.bin}:{os.environ['PATH']}", 'PIKE_BUILD_DIR': str(self.build),
             'TEST_CHECK_LOG': str(self.log), 'TEST_CHECK_SUITE': str(self.suite),
-            'PIKE_SKIP_LINT': '1',
+            'PIKE_SKIP_LINT': '1', 'PIKE_TEST_JOBS': '1',
         } | overrides
         result = subprocess.run(
             [self.scripts / 'check.sh', *args], cwd=self.repo, env=env, capture_output=True, text=True,
@@ -181,6 +181,33 @@ install "$TEST_CHECK_SUITE" "$2/pike_tests"
         res2, calls2 = self.run_check('Unit*', CMAKE_BUILD_PARALLEL_LEVEL='3')
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertTrue(calls2[0].startswith('cmake:jobs=3:'), calls2[0])
+
+    def test_parallel_sharding_splits_large_suite_and_aggregates_counts(self):
+        write_executable(self.suite, '''#!/usr/bin/env bash
+printf 'pike_tests:%s\n' "$*" >>"$TEST_CHECK_LOG"
+for arg in "$@"; do
+  if [[ "$arg" == "--count" ]]; then
+    echo '[doctest] unskipped test cases passing the current filters: 24'
+    exit 0
+  fi
+done
+if [[ -n "${TEST_CHECK_FAIL_RANGE:-}" && "$*" == *"${TEST_CHECK_FAIL_RANGE}"* ]]; then
+  echo 'sharded fixture failure' >&2
+  exit 3
+fi
+printf '%s\n' '[doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped' \
+  '[doctest] assertions: 5 | 5 passed | 0 failed |'
+''')
+        res, calls = self.run_check(PIKE_TEST_JOBS='2')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        shard_calls = [c for c in calls if '--first=' in c]
+        self.assertEqual(len(shard_calls), 12)
+        self.assertIn('PASS: pike_tests (24/24 test cases, 60/60 assertions)', res.stdout)
+
+        # Shard failure propagates non-zero exit code and stderr.
+        res_fail, _ = self.run_check(PIKE_TEST_JOBS='2', TEST_CHECK_FAIL_RANGE='--first=1 ')
+        self.assertEqual(res_fail.returncode, 3)
+        self.assertIn('sharded fixture failure', res_fail.stderr)
 
 
 if __name__ == '__main__':
