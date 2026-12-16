@@ -18,6 +18,7 @@
 #include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -628,10 +629,22 @@ struct SessionCoordinator::Impl {
       std::pair<RuntimeContextDeltaRecord,
                 std::vector<pike::config::SystemPromptSection>>>
   TakePendingMcpTopologyDeltas();
+  struct CompletedWarmContext {
+    pike::ai::InferenceRequest request{};
+    std::size_t prompt_tokens{0};
+  };
+
   [[nodiscard]] bool HasCommittedGenesis() const noexcept;
   [[nodiscard]] pike::tools::ToolBatchContext BeginToolBatch();
-  void OnPromptRunFinished(const void* run_ptr,
-                           std::optional<pike::Error> error);
+  void OnPromptRunFinished(
+      const void* run_ptr, std::optional<pike::Error> error,
+      std::optional<CompletedWarmContext> warm_context = std::nullopt);
+  void CancelCacheWarming(bool clear_request = false) noexcept;
+  void ArmCacheWarmTimerIfScheduled();
+  void OnCacheWarmTimer();
+  void StartCacheWarmRefresh();
+  [[nodiscard]] SessionCoordinator::CacheWarmerSnapshot CacheWarmerStatus()
+      const noexcept;
 
   // Implemented in src/session/PromptRun.cpp.
   [[nodiscard]] std::optional<pike::ai::CacheRetention>
@@ -808,6 +821,11 @@ struct SessionCoordinator::Impl {
   std::string cached_suffix_cwd{};
   std::string cached_system_suffix{};
   std::optional<pike::ai::CacheRetention> last_assistant_cache_retention{};
+  CacheWarmerController cache_warmer{};
+  std::optional<pike::ai::InferenceRequest> last_warm_request{};
+  std::size_t last_warm_prompt_tokens{0};
+  pike::ScopedLoopTimer cache_warm_timer{};
+  pike::ActiveTaskSlot active_cache_warm{};
 };
 
 }  // namespace pike::session

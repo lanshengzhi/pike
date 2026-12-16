@@ -1,9 +1,12 @@
 #include "TestDsl.hpp"
 #include "pike/session/CacheWarmer.hpp"
+#include "pike/session/SessionCoordinator.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -12,11 +15,23 @@ using namespace std::chrono_literals;
 
 using Clock = CacheWarmerController::Clock;
 using TimePoint = CacheWarmerController::TimePoint;
+using namespace pike;
+using namespace pike::ai;
+using namespace pike::test;
+using namespace pike::testing;
+using namespace pike::tools;
 
 CacheWarmingConfig EnabledConfig() {
   CacheWarmingConfig cfg;
   cfg.enabled = true;
   return cfg;
+}
+
+void WaitLoopMs(EventLoop& loop, std::chrono::milliseconds delay) {
+  const OpId done = loop.CreateOp();
+  ScopedLoopTimer timer{loop};
+  timer.ScheduleAfter(delay, [&]() { loop.Complete(done); });
+  REQUIRE(loop.RunUntil(done, EventLoop::Now() + delay + 2s).has_value());
 }
 
 }  // namespace
@@ -394,5 +409,387 @@ TEST_CASE(
     CHECK_FALSE(ctrl.NextWarmAt().has_value());
     CHECK(ctrl.stats().refreshes_completed == 0);
     CHECK(ctrl.stats().stops == 1);
+  }
+}
+
+TEST_CASE(
+    "CacheWarmer integration: disabled by default sends zero warm requests") {
+  SessionTestFixture f;
+  SessionTestFixture::Run run{
+      f.loop,
+      f.pipeline,
+      {.turns = {UsageTurn("hello back",
+                           TokenUsage{.input = 20'000, .output = 10})}},
+      "s-warm-disabled",
+      {.system_prompt = "You are a helpful assistant.", .model = "mock"}};
+
+  REQUIRE(PromptSync(f.loop, run.coordinator, "hello").has_value());
+  const auto status = run.coordinator.CacheWarmerStatus();
+  CHECK(status.state == CacheWarmerController::State::kInactive);
+  CHECK_FALSE(status.next_warm_at.has_value());
+  CHECK(status.stats == CacheWarmerStats{});
+
+  WaitLoopMs(f.loop, 40ms);
+  CHECK(run.models.Inference().RecordedRequests().size() == 1U);
+  CHECK(run.coordinator.CacheWarmerStatus().stats == CacheWarmerStats{});
+}
+
+TEST_CASE(
+    "CacheWarmer integration: replays exact prefix with max_tokens=1 and "
+    "leaves history untouched") {
+  SUBCASE("mock runtime verifies byte-identical InferenceRequest prefix") {
+    SessionTestFixture f;
+    CacheWarmingConfig warm_cfg;
+    warm_cfg.enabled = true;
+    warm_cfg.cache_ttl = 25ms;
+    warm_cfg.lead_time = 10ms;
+    warm_cfg.max_idle_age = 2s;
+    warm_cfg.max_refreshes_per_idle = 2;
+    warm_cfg.min_prompt_tokens = 100;
+
+    SessionTestFixture::Run run{
+        f.loop,
+        f.pipeline,
+        {.turns = {UsageTurn("turn-reply",
+                             TokenUsage{.input = 8'000, .output = 12}),
+                   TextTurn("ignored-warm-1"), TextTurn("ignored-warm-2")}},
+        "s-warm-replay",
+        {.system_prompt = "Deterministic system prompt.",
+         .model = "mock",
+         .thinking = ThinkingLevel::kOff,
+         .cache_retention = CacheRetention::kShort,
+         .cache_warming = warm_cfg}};
+
+    REQUIRE(
+        PromptSync(f.loop, run.coordinator, "initial question").has_value());
+
+    const ReadModelBase snapshot_after_turn = run.coordinator.Snapshot();
+    const auto initial_status = run.coordinator.CacheWarmerStatus();
+    CHECK(initial_status.state == CacheWarmerController::State::kScheduled);
+    CHECK(initial_status.next_warm_at.has_value());
+    CHECK(initial_status.refreshes_in_idle == 0);
+
+    StreamRecorder recorder{run.coordinator};
+
+    REQUIRE(PumpUntil(
+        f.loop,
+        [&]() {
+          const auto st = run.coordinator.CacheWarmerStatus();
+          return st.stats.refreshes_completed == 2 &&
+                 st.state == CacheWarmerController::State::kInactive;
+        },
+        2s));
+
+    const auto final_status = run.coordinator.CacheWarmerStatus();
+    CHECK(final_status.stats.refreshes_completed == 2);
+    CHECK(final_status.stats.stops == 1);
+    CHECK(final_status.refreshes_in_idle == 2);
+    CHECK_FALSE(final_status.next_warm_at.has_value());
+
+    const auto recorded = run.models.Inference().RecordedRequests();
+    REQUIRE(recorded.size() == 3U);
+    const InferenceRequest& real_req = recorded[0];
+    for (std::size_t i = 1; i < recorded.size(); ++i) {
+      CAPTURE(i);
+      const InferenceRequest& warm_req = recorded[i];
+      CHECK(warm_req.sampling.max_tokens == std::optional<std::int32_t>{1});
+      CHECK(warm_req.model == real_req.model);
+      CHECK(warm_req.system == real_req.system);
+      CHECK(warm_req.system_suffix == real_req.system_suffix);
+      CHECK(warm_req.tools == real_req.tools);
+      CHECK(warm_req.messages == real_req.messages);
+      CHECK(warm_req.thinking == real_req.thinking);
+      CHECK(warm_req.session_id == real_req.session_id);
+      CHECK(warm_req.cache == real_req.cache);
+    }
+
+    // Warm refreshes must not mutate ReadModel / ConversationHistory or emit
+    // patches.
+    CHECK(recorder.Captured().patches.empty());
+    const ReadModelBase& after_warm = run.coordinator.Snapshot();
+    CHECK(after_warm.records == snapshot_after_turn.records);
+    CHECK(after_warm.lineage == snapshot_after_turn.lineage);
+    CHECK(after_warm.active_cursor == snapshot_after_turn.active_cursor);
+    CHECK(after_warm.turn_telemetry == snapshot_after_turn.turn_telemetry);
+    CHECK(after_warm.last_outcome == RunOutcome::kCompleted);
+    CHECK(run.coordinator.turn_settled());
+  }
+
+  SUBCASE("loopback HTTP provider sends max_output_tokens=1 wire payload") {
+    EventLoop loop;
+    TempDir ws;
+    std::vector<std::string> bodies;
+    LoopbackHttpServer srv{
+        loop, [&](std::string_view raw) {
+          const auto sep = raw.find("\r\n\r\n");
+          bodies.emplace_back(
+              sep == std::string_view::npos ? raw : raw.substr(sep + 4));
+          return sse::StreamBuilder{}
+              .ResponsesTextDelta("ok")
+              .ResponsesCompleted(
+                  R"({"usage":{"input_tokens":10000,"output_tokens":8,"input_tokens_details":{"cached_tokens":9000}}})")
+              .Response();
+        }};
+    REQUIRE(srv.ok());
+    auto http = HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+
+    RuntimeConfig rcfg;
+    rcfg.providers["local"] = {
+        .protocol = ProviderProtocol::kOpenAiResponses,
+        .base_url = srv.BaseUrl() + "/v1",
+    };
+    rcfg.declared_models["local"] = {{
+        .id = "test-model",
+        .context_window = 200'000,
+        .pricing =
+            ModelPricing{
+                .input_per_million = 3.00,
+                .output_per_million = 15.00,
+                .cache_read_per_million = 0.30,
+                .cache_write_per_million = 3.75,
+            },
+    }};
+    rcfg.default_model = "local/test-model";
+    auto models = ModelRuntime::FromConfig(*http, std::move(rcfg));
+
+    CacheWarmingConfig warm_cfg;
+    warm_cfg.enabled = true;
+    warm_cfg.cache_ttl = 25ms;
+    warm_cfg.lead_time = 10ms;
+    warm_cfg.max_idle_age = 2s;
+    warm_cfg.max_refreshes_per_idle = 1;
+    warm_cfg.min_prompt_tokens = 100;
+
+    auto coord = OpenInMemorySession(loop, models, pipe, "s-warm-http",
+                                     {.system_prompt = "Loopback warm test.",
+                                      .model = "local/test-model",
+                                      .cache_warming = warm_cfg});
+
+    REQUIRE(PromptSync(loop, *coord, "ping").has_value());
+    REQUIRE(PumpUntil(
+        loop,
+        [&]() {
+          return coord->CacheWarmerStatus().stats.refreshes_completed == 1;
+        },
+        2s));
+
+    REQUIRE(bodies.size() == 2U);
+    const auto real_json = ParseJson(bodies[0]);
+    const auto warm_json = ParseJson(bodies[1]);
+    CHECK_FALSE(real_json.Contains("max_output_tokens"));
+    CHECK(warm_json.GetInt64("max_output_tokens") == 1);
+    CHECK(warm_json.GetString("instructions") ==
+          real_json.GetString("instructions"));
+    CHECK(warm_json.GetString("prompt_cache_key") ==
+          real_json.GetString("prompt_cache_key"));
+  }
+}
+
+TEST_CASE(
+    "CacheWarmer integration: user prompt, error, and destruction cancel "
+    "warming cleanly") {
+  SUBCASE("submitting prompt before timer fires cancels scheduled warm") {
+    EventLoop loop;
+    TempDir ws;
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    ManualStreamRuntime manual{1};
+
+    CacheWarmingConfig warm_cfg;
+    warm_cfg.enabled = true;
+    warm_cfg.cache_ttl = 80ms;
+    warm_cfg.lead_time = 10ms;
+    warm_cfg.max_idle_age = 2s;
+    warm_cfg.max_refreshes_per_idle = 2;
+    warm_cfg.min_prompt_tokens = 100;
+
+    auto coord =
+        OpenInMemorySession(loop, manual.Runtime(), pipe, "s-warm-cancel-sched",
+                            {.system_prompt = "System.",
+                             .model = "mock",
+                             .cache_warming = warm_cfg});
+
+    REQUIRE(coord->Submit(SubmitPrompt{"turn 1"}).has_value());
+    REQUIRE(manual.Streams().size() == 1U);
+    const OpId op1 = manual.Streams()[0].op;
+    manual.EmitEvent(op1, TokenUsage{.input = 5'000, .output = 10});
+    manual.CompleteStream(op1, "reply 1");
+
+    REQUIRE(coord->CacheWarmerStatus().state ==
+            CacheWarmerController::State::kScheduled);
+
+    // Submit a second prompt before the 70ms warm timer fires.
+    REQUIRE(
+        coord->Submit(SubmitPrompt{.prompt = "turn 2", .reject_if_busy = true})
+            .has_value());
+    CHECK(coord->CacheWarmerStatus().state ==
+          CacheWarmerController::State::kInactive);
+    CHECK_FALSE(coord->CacheWarmerStatus().next_warm_at.has_value());
+
+    // Wait past the original 70ms deadline while turn 2 is still running.
+    WaitLoopMs(loop, 90ms);
+    CHECK(manual.StartedCount() == 2);
+    CHECK(manual.Streams().size() == 1U);
+    CHECK(coord->CacheWarmerStatus().stats.refreshes_completed == 0);
+
+    const OpId op2 = manual.Streams()[0].op;
+    manual.EmitEvent(op2, TokenUsage{.input = 5'000, .output = 10});
+    manual.CompleteStream(op2, "reply 2");
+    CHECK(LastAssistantText(coord->Snapshot()) == "reply 2");
+    CHECK(coord->CacheWarmerStatus().state ==
+          CacheWarmerController::State::kScheduled);
+  }
+
+  SUBCASE("submitting prompt while refreshing cancels in-flight warm request") {
+    EventLoop loop;
+    TempDir ws;
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    ManualStreamRuntime manual{10};
+
+    CacheWarmingConfig warm_cfg;
+    warm_cfg.enabled = true;
+    warm_cfg.cache_ttl = 20ms;
+    warm_cfg.lead_time = 5ms;
+    warm_cfg.max_idle_age = 2s;
+    warm_cfg.max_refreshes_per_idle = 2;
+    warm_cfg.min_prompt_tokens = 100;
+
+    auto coord = OpenInMemorySession(loop, manual.Runtime(), pipe,
+                                     "s-warm-cancel-inflight",
+                                     {.system_prompt = "System.",
+                                      .model = "mock",
+                                      .cache_warming = warm_cfg});
+
+    REQUIRE(coord->Submit(SubmitPrompt{"turn 1"}).has_value());
+    REQUIRE(manual.Streams().size() == 1U);
+    const OpId op1 = manual.Streams()[0].op;
+    manual.EmitEvent(op1, TokenUsage{.input = 5'000, .output = 10});
+    manual.CompleteStream(op1, "reply 1");
+
+    REQUIRE(PumpUntil(loop, [&]() { return manual.StartedCount() == 2; }, 2s));
+    REQUIRE(manual.Streams().size() == 1U);
+    const OpId warm_op = manual.Streams()[0].op;
+    CHECK(coord->CacheWarmerStatus().state ==
+          CacheWarmerController::State::kRefreshing);
+    CHECK_FALSE(coord->HasActiveWork());
+
+    // User prompt arrives while warm refresh is in-flight; must not fail kBusy.
+    REQUIRE(
+        coord->Submit(SubmitPrompt{.prompt = "turn 2", .reject_if_busy = true})
+            .has_value());
+    CHECK(manual.CancelledOps() == std::vector<OpId>{warm_op});
+    CHECK(coord->CacheWarmerStatus().state ==
+          CacheWarmerController::State::kInactive);
+    CHECK(coord->CacheWarmerStatus().stats.refreshes_completed == 0);
+    REQUIRE(manual.Streams().size() == 1U);
+
+    const OpId op2 = manual.Streams()[0].op;
+    manual.CompleteStream(op2, "reply 2");
+    CHECK(LastAssistantText(coord->Snapshot()) == "reply 2");
+  }
+
+  SUBCASE("destroying coordinator while refreshing cancels cleanly") {
+    EventLoop loop;
+    TempDir ws;
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    ManualStreamRuntime manual{20};
+
+    CacheWarmingConfig warm_cfg;
+    warm_cfg.enabled = true;
+    warm_cfg.cache_ttl = 20ms;
+    warm_cfg.lead_time = 5ms;
+    warm_cfg.max_idle_age = 2s;
+    warm_cfg.max_refreshes_per_idle = 2;
+    warm_cfg.min_prompt_tokens = 100;
+
+    auto coord =
+        OpenInMemorySession(loop, manual.Runtime(), pipe, "s-warm-destroy",
+                            {.system_prompt = "System.",
+                             .model = "mock",
+                             .cache_warming = warm_cfg});
+
+    REQUIRE(coord->Submit(SubmitPrompt{"turn 1"}).has_value());
+    const OpId op1 = manual.Streams()[0].op;
+    manual.EmitEvent(op1, TokenUsage{.input = 5'000, .output = 10});
+    manual.CompleteStream(op1, "reply 1");
+
+    REQUIRE(PumpUntil(loop, [&]() { return manual.StartedCount() == 2; }, 2s));
+    const OpId warm_op = manual.Streams()[0].op;
+    CHECK(coord->CacheWarmerStatus().state ==
+          CacheWarmerController::State::kRefreshing);
+
+    coord.reset();
+    CHECK(manual.CancelledOps() == std::vector<OpId>{warm_op});
+    WaitLoopMs(loop, 20ms);
+  }
+
+  SUBCASE("failed warm refresh stops silently without mutating session error") {
+    SessionTestFixture f;
+    CacheWarmingConfig warm_cfg;
+    warm_cfg.enabled = true;
+    warm_cfg.cache_ttl = 20ms;
+    warm_cfg.lead_time = 5ms;
+    warm_cfg.max_idle_age = 2s;
+    warm_cfg.max_refreshes_per_idle = 3;
+    warm_cfg.min_prompt_tokens = 100;
+
+    SessionTestFixture::Run run{
+        f.loop,
+        f.pipeline,
+        {.turns = {UsageTurn("ok", TokenUsage{.input = 5'000, .output = 10}),
+                   ErrorTurn(ErrorCode::kRateLimited, "429")}},
+        "s-warm-fail",
+        {.system_prompt = "System.",
+         .model = "mock",
+         .cache_warming = warm_cfg}};
+
+    REQUIRE(PromptSync(f.loop, run.coordinator, "hi").has_value());
+    REQUIRE(PumpUntil(
+        f.loop,
+        [&]() {
+          const auto st = run.coordinator.CacheWarmerStatus();
+          return st.stats.stops == 1 &&
+                 st.state == CacheWarmerController::State::kInactive;
+        },
+        2s));
+
+    CHECK(run.coordinator.CacheWarmerStatus().stats.refreshes_completed == 0);
+    CHECK_FALSE(run.coordinator.LastRunError().has_value());
+    CHECK(run.coordinator.Snapshot().last_outcome == RunOutcome::kCompleted);
+  }
+
+  SUBCASE("NewSession cancels scheduled warming cleanly") {
+    SessionTestFixture f;
+    CacheWarmingConfig warm_cfg;
+    warm_cfg.enabled = true;
+    warm_cfg.cache_ttl = 40ms;
+    warm_cfg.lead_time = 10ms;
+    warm_cfg.max_idle_age = 2s;
+    warm_cfg.max_refreshes_per_idle = 2;
+    warm_cfg.min_prompt_tokens = 100;
+
+    SessionTestFixture::Run run{
+        f.loop,
+        f.pipeline,
+        {.turns = {UsageTurn("ok", TokenUsage{.input = 5'000, .output = 10}),
+                   TextTurn("should-not-fire")}},
+        "s-warm-new-sess",
+        {.system_prompt = "System.",
+         .model = "mock",
+         .cache_warming = warm_cfg}};
+
+    REQUIRE(PromptSync(f.loop, run.coordinator, "hi").has_value());
+    REQUIRE(run.coordinator.CacheWarmerStatus().state ==
+            CacheWarmerController::State::kScheduled);
+
+    REQUIRE(run.coordinator.Submit(NewSession{}).has_value());
+    CHECK(run.coordinator.CacheWarmerStatus().state ==
+          CacheWarmerController::State::kInactive);
+    CHECK_FALSE(run.coordinator.CacheWarmerStatus().next_warm_at.has_value());
+
+    WaitLoopMs(f.loop, 50ms);
+    CHECK(run.models.Inference().RecordedRequests().size() == 1U);
+    CHECK(run.coordinator.CacheWarmerStatus().stats.refreshes_completed == 0);
   }
 }
