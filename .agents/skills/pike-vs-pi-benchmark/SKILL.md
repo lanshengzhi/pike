@@ -43,6 +43,8 @@ python3 scripts/bench/run_bench.py --suite long --compare scripts/bench/baseline
 python3 scripts/bench/run_bench.py --suite host_features --compare scripts/bench/baselines/v13.json
 python3 scripts/bench/run_bench.py --suite core
 python3 scripts/bench/run_bench.py --suite coding --pi-repo /home/lansy/Work/github/coding-agent/pi -- --trials 3
+# Optional coding tier shortcuts: --tier core (K1-K4), --tier hard (K5-K8), --tier deep (K9-K11, 155-240 KiB non-saturated repos), --tier all (K1-K11)
+python3 scripts/bench/run_bench.py --suite coding --pi-repo /home/lansy/Work/github/coding-agent/pi -- --tier deep --trials 3
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only c2 --trials 3
 # Or run only the live multi-tool codemode & Script Store parity scenarios (C1-C4):
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only codemode --trials 3

@@ -1986,7 +1986,6 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             )
             src = src.replace(
                 "    total = 0\n"
-                "    # BUG 2: sums each clipped window independently without merging overlapping intervals\n"
                 "    for w_start, w_end in windows:\n"
                 "        lo = max(start_min, w_start)\n"
                 "        hi = min(end_min, w_end)\n"
@@ -2021,7 +2020,6 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             )
             src = src.replace(
                 "        if hour >= 24:\n"
-                "            # BUG 4: resets hour to 0 without incrementing day!\n"
                 "            hour = 0\n"
                 "            return TimePoint(day, sorted_hours[0], sorted_mins[0]).to_total_minutes()",
                 "        if hour >= 24:\n"
@@ -2248,7 +2246,6 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
                 "                return\n"
                 "            self._cancelled = True\n"
                 "            cbs = list(self._callbacks)\n"
-                "            # BUG A helper: invokes callbacks while holding token._lock\n"
                 "            for cb in cbs:\n"
                 "                cb()",
                 "        with self._lock:\n"
@@ -2266,7 +2263,6 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             sched_src = sched_p.read_text(encoding="utf-8")
             sched_src = sched_src.replace(
                 "    def cancel(self) -> None:\n"
-                "        # BUG A: holds self._lock while calling self._token.cancel() -> AB/BA deadlock!\n"
                 "        with self._lock:\n"
                 "            self._token.cancel()",
                 "    def cancel(self) -> None:\n"
@@ -2275,7 +2271,6 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             )
             sched_src = sched_src.replace(
                 "        self._latch.mark_finished(node_id, notify=True)\n"
-                "        # BUG A2: invokes on_complete while holding self._lock\n"
                 "        if self._on_complete is not None:\n"
                 "            self._on_complete(node_id, NodeState.DONE)",
                 "        self._latch.mark_finished(node_id, notify=True)",
@@ -2338,7 +2333,7 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             for tid, apply_fn in solvers.items():
                 repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
 
-                # Verify K6 own test output exceeds 85 KiB before fix
+                # Verify K6 own test output exceeds 120 KiB with >= 60 KiB after the last failure
                 if tid == "K6":
                     noisy = subprocess.run(
                         [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
@@ -2347,8 +2342,12 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
                         text=True,
                         timeout=30,
                     )
-                    total_bytes = len((noisy.stdout + noisy.stderr).encode("utf-8"))
-                    self.assertGreater(total_bytes, 85 * 1024, f"K6 noisy test output too small: {total_bytes} bytes")
+                    combined = noisy.stdout + noisy.stderr
+                    total_bytes = len(combined.encode("utf-8"))
+                    last_fail = max(combined.rfind("FAIL"), combined.rfind("AssertionError"))
+                    after_last_bytes = len(combined[last_fail:].encode("utf-8")) if last_fail >= 0 else 0
+                    self.assertGreaterEqual(total_bytes, 120_000, f"K6 noisy test output too small: {total_bytes} bytes")
+                    self.assertGreaterEqual(after_last_bytes, 60_000, f"K6 trailing bytes after failure too small: {after_last_bytes}")
                     self.assertNotEqual(noisy.returncode, 0)
 
                 # 1. Unfixed fixture must fail hidden tests cleanly and quickly
@@ -2380,6 +2379,932 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
                 )
                 self.assertTrue(after["passed"])
                 self.assertLess(elapsed_after, 3.0, f"{tid} fixed grading too slow ({elapsed_after:.2f}s)")
+
+    def test_zero_bug_spoilers_across_all_tasks_and_deep_tier_metadata(self) -> None:
+        try:
+            from bench import bench_coding
+        except ImportError:
+            from scripts.bench import bench_coding
+
+        self.assertEqual(bench_coding.TASK_TIERS["deep"], ("K9", "K10", "K11"))
+        self.assertEqual(
+            bench_coding.TASK_TIERS["all"],
+            ("K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9", "K10", "K11"),
+        )
+        # Symptom-only prompt checks for K6, K8, K10
+        for forbidden in ("parse_cron_field", "compute_blackout_overlap", "resolve_effective_priority", "next_valid_minute"):
+            self.assertNotIn(forbidden, bench_coding.K6_PROMPT)
+        for forbidden in ("cancellation.py", "scheduler.py", "PENDING -> READY", "notify=False"):
+            self.assertNotIn(forbidden, bench_coding.K8_PROMPT)
+        for forbidden in ("bind_and_pushdown", "HashJoinExecutor", "apply_keyset_pagination", "_eval_having"):
+            self.assertNotIn(forbidden, bench_coding.K10_PROMPT)
+
+        with tempfile.TemporaryDirectory(prefix="pike-deleak-all-") as td:
+            sizes: dict[str, int] = {}
+            for tid in bench_coding.TASK_TIERS["all"]:
+                repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
+                total_bytes = 0
+                for p in repo_dir.rglob("*"):
+                    if p.is_file() and ".git" not in p.parts:
+                        text = p.read_text(encoding="utf-8")
+                        self.assertNotIn("# BUG", text, f"Spoiler '# BUG' leaked in {tid}:{p.relative_to(repo_dir)}")
+                        total_bytes += len(text.encode("utf-8"))
+                sizes[tid] = total_bytes
+
+            self.assertGreaterEqual(sizes["K9"], 200_000, f"K9 too small: {sizes['K9']} bytes")
+            self.assertGreaterEqual(sizes["K10"], 160_000, f"K10 too small: {sizes['K10']} bytes")
+            self.assertGreaterEqual(sizes["K11"], 150_000, f"K11 too small: {sizes['K11']} bytes")
+            self.assertEqual(len(bench_coding.K9_FILES), 28)
+            self.assertEqual(len(bench_coding.K10_FILES), 16)
+            self.assertEqual(len(bench_coding.K11_FILES), 14)
+            self.assertEqual(len(bench_coding.K11_PROMPTS), 8)
+
+    def test_k9_to_k11_deep_tier_fixtures_fail_initially_and_pass_with_reference_solutions(self) -> None:
+        import subprocess
+        import sys
+        import time
+
+        try:
+            from bench import bench_coding
+        except ImportError:
+            from scripts.bench import bench_coding
+
+        def _patch_file(path: Path, old: str, new: str) -> None:
+            src = path.read_text(encoding="utf-8")
+            self.assertIn(old, src, f"Expected snippet not found in {path}")
+            path.write_text(src.replace(old, new, 1), encoding="utf-8")
+
+        def _apply_k9_solution(repo: Path) -> None:
+            _patch_file(
+                repo / "meshflow" / "core" / "types.py",
+                "from dataclasses import dataclass, field\n"
+                "import hashlib\n"
+                "import json\n"
+                "from typing import Any\n",
+                "from dataclasses import dataclass, field\n"
+                "from enum import Enum\n"
+                "import hashlib\n"
+                "import json\n"
+                "from typing import Any\n\n\n"
+                "class RpcStatus(Enum):\n"
+                '    OK = "ok"\n'
+                '    ERROR = "error"\n'
+                '    TIMEOUT = "timeout"\n'
+                '    REJECTED = "rejected"\n'
+                '    RATE_LIMITED = "rate_limited"\n'
+                '    CIRCUIT_OPEN = "circuit_open"\n'
+                '    NOT_FOUND = "not_found"\n\n\n'
+                "@dataclass(frozen=True)\n"
+                "class RequestContext:\n"
+                "    trace_id: str\n"
+                "    tenant_id: str\n"
+                "    deadline_ms: int\n"
+                "    headers: tuple[tuple[str, str], ...] = ()\n\n"
+                "    def header(self, name: str, default: str | None = None) -> str | None:\n"
+                "        target = name.strip().lower()\n"
+                "        for k, v in self.headers:\n"
+                "            if k.strip().lower() == target:\n"
+                "                return v\n"
+                "        return default\n\n"
+                "    def with_deadline(self, deadline_ms: int) -> 'RequestContext':\n"
+                "        return RequestContext(self.trace_id, self.tenant_id, int(deadline_ms), self.headers)\n\n\n"
+                "@dataclass(frozen=True)\n"
+                "class RpcFrame:\n"
+                "    service: str\n"
+                "    method: str\n"
+                "    payload: dict[str, Any]\n"
+                "    ctx: RequestContext\n\n\n"
+                "@dataclass(frozen=True)\n"
+                "class RpcOutcome:\n"
+                "    status: RpcStatus\n"
+                "    data: dict[str, Any] | None = None\n"
+                "    error_code: str | None = None\n"
+                "    retryable: bool = False\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "core" / "__init__.py",
+                "from .types import (\n",
+                "from .types import (\n"
+                "    RequestContext,\n"
+                "    RpcFrame,\n"
+                "    RpcOutcome,\n"
+                "    RpcStatus,\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "__init__.py",
+                "from .core.types import (\n",
+                "from .core.types import (\n"
+                "    RequestContext,\n"
+                "    RpcFrame,\n"
+                "    RpcOutcome,\n"
+                "    RpcStatus,\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "codecs" / "json_codec.py",
+                "from ..core.types import STATUS_OK\n\n\n"
+                "class JsonCodec:\n"
+                "    def encode_call(self, payload: dict[str, Any], meta: dict[str, Any]) -> str:\n"
+                '        return json.dumps({"payload": payload, "meta": meta}, sort_keys=True)\n\n'
+                "    def decode_response(self, raw: str) -> tuple[int, dict[str, Any]]:\n"
+                "        obj = json.loads(raw)\n"
+                '        return int(obj.get("status", STATUS_OK)), dict(obj.get("data") or {})\n',
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n\n\n"
+                "class JsonCodec:\n"
+                "    def encode_frame(self, frame: RpcFrame) -> str:\n"
+                '        return json.dumps({"service": frame.service, "method": frame.method, "payload": frame.payload, "trace_id": frame.ctx.trace_id, "tenant_id": frame.ctx.tenant_id, "deadline_ms": frame.ctx.deadline_ms}, sort_keys=True)\n\n'
+                "    def decode_outcome(self, raw: str) -> RpcOutcome:\n"
+                "        obj = json.loads(raw)\n"
+                '        return RpcOutcome(RpcStatus(obj.get("status", "ok")), data=obj.get("data"), error_code=obj.get("error_code"), retryable=bool(obj.get("retryable", False)))\n',
+            )
+            _patch_file(
+                repo / "meshflow" / "codecs" / "binary_codec.py",
+                "from ..core.types import STATUS_OK\n\n"
+                "_HDR = struct.Struct('>II')\n\n\n"
+                "class BinaryFrameCodec:\n"
+                "    def pack_call(self, payload: dict[str, Any], meta: dict[str, Any]) -> bytes:\n"
+                '        body = json.dumps({"payload": payload, "meta": meta}, sort_keys=True).encode("utf-8")\n'
+                "        crc = zlib.crc32(body) & 0xFFFFFFFF\n"
+                "        return _HDR.pack(len(body), crc) + body\n\n"
+                "    def unpack_reply(self, blob: bytes) -> tuple[int, dict[str, Any]]:\n"
+                "        if len(blob) < _HDR.size:\n"
+                '            raise ValueError("truncated binary frame")\n'
+                "        length, expected_crc = _HDR.unpack_from(blob, 0)\n"
+                "        body = blob[_HDR.size : _HDR.size + length]\n"
+                "        if len(body) != length or (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:\n"
+                '            raise ValueError("corrupt binary frame")\n'
+                '        obj = json.loads(body.decode("utf-8"))\n'
+                '        return int(obj.get("status", STATUS_OK)), dict(obj.get("data") or {})\n',
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n\n"
+                "_HDR = struct.Struct('>II')\n\n\n"
+                "class BinaryFrameCodec:\n"
+                "    def pack_frame(self, frame: RpcFrame) -> bytes:\n"
+                '        body = json.dumps({"service": frame.service, "method": frame.method, "payload": frame.payload, "trace_id": frame.ctx.trace_id}, sort_keys=True).encode("utf-8")\n'
+                "        crc = zlib.crc32(body) & 0xFFFFFFFF\n"
+                "        return _HDR.pack(len(body), crc) + body\n\n"
+                "    def unpack_outcome(self, blob: bytes) -> RpcOutcome:\n"
+                "        if len(blob) < _HDR.size:\n"
+                '            raise ValueError("truncated binary frame")\n'
+                "        length, expected_crc = _HDR.unpack_from(blob, 0)\n"
+                "        body = blob[_HDR.size : _HDR.size + length]\n"
+                "        if len(body) != length or (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:\n"
+                '            raise ValueError("corrupt binary frame")\n'
+                '        obj = json.loads(body.decode("utf-8"))\n'
+                '        return RpcOutcome(RpcStatus(obj.get("status", "ok")), data=obj.get("data"), error_code=obj.get("error_code"), retryable=bool(obj.get("retryable", False)))\n',
+            )
+            _patch_file(
+                repo / "meshflow" / "transports" / "inproc.py",
+                "from ..core.types import STATUS_NOT_FOUND\n\n\n"
+                "class InProcTransport:\n"
+                "    def __init__(self) -> None:\n"
+                "        self._handlers: dict[str, Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]]] = {}\n"
+                "        self.sent_count = 0\n\n"
+                "    def register(self, service: str, handler: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]]) -> None:\n"
+                "        self._handlers[service] = handler\n\n"
+                "    def send(self, service: str, payload: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+                "        self.sent_count += 1\n"
+                "        handler = self._handlers.get(service)\n"
+                "        if handler is None:\n"
+                '            return (STATUS_NOT_FOUND, {"error": ERR_ROUTE_NOT_FOUND})\n'
+                "        return handler(payload, meta)\n",
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n\n\n"
+                "class InProcTransport:\n"
+                "    def __init__(self) -> None:\n"
+                "        self._handlers: dict[str, Callable[[RpcFrame], RpcOutcome]] = {}\n"
+                "        self.sent_count = 0\n\n"
+                "    def register(self, service: str, handler: Callable[[RpcFrame], RpcOutcome]) -> None:\n"
+                "        self._handlers[service] = handler\n\n"
+                "    def send(self, frame: RpcFrame) -> RpcOutcome:\n"
+                "        self.sent_count += 1\n"
+                "        handler = self._handlers.get(frame.service)\n"
+                "        if handler is None:\n"
+                "            return RpcOutcome(RpcStatus.NOT_FOUND, error_code=ERR_ROUTE_NOT_FOUND, retryable=False)\n"
+                "        return handler(frame)\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "transports" / "http_bridge.py",
+                "from .inproc import InProcTransport\n\n\n"
+                "class HttpBridgeTransport:\n"
+                "    def __init__(self, backend: InProcTransport) -> None:\n"
+                "        self.backend = backend\n"
+                "        self.bridged_requests = 0\n\n"
+                "    def send(self, service: str, payload: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+                "        self.bridged_requests += 1\n"
+                "        return self.backend.send(service, payload, meta)\n",
+                "from ..core.types import RpcFrame, RpcOutcome\n"
+                "from .inproc import InProcTransport\n\n\n"
+                "class HttpBridgeTransport:\n"
+                "    def __init__(self, backend: InProcTransport) -> None:\n"
+                "        self.backend = backend\n"
+                "        self.bridged_requests = 0\n\n"
+                "    def send(self, frame: RpcFrame) -> RpcOutcome:\n"
+                "        self.bridged_requests += 1\n"
+                "        return self.backend.send(frame)\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "transports" / "retry_transport.py",
+                "from ..core.clock import ManualClock\n"
+                "from ..core.types import STATUS_ERR, STATUS_OK\n\n\n"
+                "class RetryTransport:\n"
+                "    def __init__(self, inner: Any, *, clock: ManualClock, max_retries: int = 2, backoff_ms: int = 10) -> None:\n"
+                "        self.inner = inner\n"
+                "        self.clock = clock\n"
+                "        self.max_retries = max_retries\n"
+                "        self.backoff_ms = backoff_ms\n"
+                "        self.attempts = 0\n\n"
+                "    def send(self, service: str, payload: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+                "        last = (STATUS_ERR, {})\n"
+                "        for attempt in range(self.max_retries + 1):\n"
+                "            self.attempts += 1\n"
+                "            last = self.inner.send(service, payload, meta)\n"
+                "            if last[0] == STATUS_OK:\n"
+                "                return last\n"
+                "            if attempt < self.max_retries:\n"
+                "                self.clock.advance_ms(self.backoff_ms)\n"
+                "        return last\n",
+                "from ..core.clock import ManualClock\n"
+                "from ..core.errors import ERR_DEADLINE_EXCEEDED\n"
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n\n\n"
+                "class RetryTransport:\n"
+                "    def __init__(self, inner: Any, *, clock: ManualClock, max_retries: int = 2, backoff_ms: int = 10) -> None:\n"
+                "        self.inner = inner\n"
+                "        self.clock = clock\n"
+                "        self.max_retries = max_retries\n"
+                "        self.backoff_ms = backoff_ms\n"
+                "        self.attempts = 0\n\n"
+                "    def send(self, frame: RpcFrame) -> RpcOutcome:\n"
+                "        last = RpcOutcome(RpcStatus.ERROR)\n"
+                "        for attempt in range(self.max_retries + 1):\n"
+                "            if self.clock.now_ms() >= frame.ctx.deadline_ms:\n"
+                "                return RpcOutcome(RpcStatus.TIMEOUT, error_code=ERR_DEADLINE_EXCEEDED, retryable=False)\n"
+                "            self.attempts += 1\n"
+                "            last = self.inner.send(frame)\n"
+                "            if last.status == RpcStatus.OK or not last.retryable:\n"
+                "                return last\n"
+                "            if attempt < self.max_retries:\n"
+                "                self.clock.advance_ms(self.backoff_ms)\n"
+                "        return last\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "middleware" / "auth.py",
+                "from ..core.types import STATUS_REJECTED\n\n\n"
+                "class AuthMiddleware:\n"
+                "    def __init__(self, allowed_tenants: set[str], valid_tokens: set[str]) -> None:\n"
+                "        self.allowed_tenants = set(allowed_tenants)\n"
+                "        self.valid_tokens = set(valid_tokens)\n\n"
+                "    def __call__(\n"
+                "        self,\n"
+                "        payload: dict[str, Any],\n"
+                "        meta: dict[str, Any],\n"
+                "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+                "    ) -> tuple[int, dict[str, Any]]:\n"
+                '        tenant = meta.get("tenant_id", "")\n'
+                '        token = meta.get("auth_token", "")\n'
+                "        if tenant not in self.allowed_tenants or token not in self.valid_tokens:\n"
+                '            return (STATUS_REJECTED, {"error": ERR_AUTH_FAILED})\n'
+                "        return next_fn(payload, meta)\n",
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n\n\n"
+                "class AuthMiddleware:\n"
+                "    def __init__(self, allowed_tenants: set[str], valid_tokens: set[str]) -> None:\n"
+                "        self.allowed_tenants = set(allowed_tenants)\n"
+                "        self.valid_tokens = set(valid_tokens)\n\n"
+                "    def __call__(self, frame: RpcFrame, next_fn: Callable[[RpcFrame], RpcOutcome]) -> RpcOutcome:\n"
+                '        token = frame.ctx.header("x-auth-token") or frame.ctx.header("authorization") or ""\n'
+                "        if frame.ctx.tenant_id not in self.allowed_tenants or token not in self.valid_tokens:\n"
+                "            return RpcOutcome(RpcStatus.REJECTED, error_code=ERR_AUTH_FAILED, retryable=False)\n"
+                "        return next_fn(frame)\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "middleware" / "rate_limit.py",
+                "from ..core.types import STATUS_RATE_LIMITED\n\n\n"
+                "class RateLimitMiddleware:\n"
+                "    def __init__(self, max_per_tenant: int = 10) -> None:\n"
+                "        self.max_per_tenant = max_per_tenant\n"
+                "        self._counts: dict[str, int] = {}\n\n"
+                "    def __call__(\n"
+                "        self,\n"
+                "        payload: dict[str, Any],\n"
+                "        meta: dict[str, Any],\n"
+                "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+                "    ) -> tuple[int, dict[str, Any]]:\n"
+                '        tenant = str(meta.get("tenant_id", "default"))\n'
+                "        used = self._counts.get(tenant, 0)\n"
+                "        if used >= self.max_per_tenant:\n"
+                '            return (STATUS_RATE_LIMITED, {"error": ERR_RATE_LIMITED})\n'
+                "        self._counts[tenant] = used + 1\n"
+                "        return next_fn(payload, meta)\n",
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n\n\n"
+                "class RateLimitMiddleware:\n"
+                "    def __init__(self, max_per_tenant: int = 10) -> None:\n"
+                "        self.max_per_tenant = max_per_tenant\n"
+                "        self._counts: dict[str, int] = {}\n\n"
+                "    def __call__(self, frame: RpcFrame, next_fn: Callable[[RpcFrame], RpcOutcome]) -> RpcOutcome:\n"
+                "        tenant = frame.ctx.tenant_id\n"
+                "        used = self._counts.get(tenant, 0)\n"
+                "        if used >= self.max_per_tenant:\n"
+                "            return RpcOutcome(RpcStatus.RATE_LIMITED, error_code=ERR_RATE_LIMITED, retryable=True)\n"
+                "        self._counts[tenant] = used + 1\n"
+                "        return next_fn(frame)\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "middleware" / "deadline.py",
+                "from ..core.types import STATUS_TIMEOUT\n\n\n"
+                "class DeadlineMiddleware:\n"
+                "    def __init__(self, clock: ManualClock, max_hop_ms: int | None = None) -> None:\n"
+                "        self.clock = clock\n"
+                "        self.max_hop_ms = max_hop_ms\n\n"
+                "    def __call__(\n"
+                "        self,\n"
+                "        payload: dict[str, Any],\n"
+                "        meta: dict[str, Any],\n"
+                "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+                "    ) -> tuple[int, dict[str, Any]]:\n"
+                '        deadline_ms = int(meta.get("deadline_ms", self.clock.now_ms() + 1000))\n'
+                "        if self.clock.now_ms() >= deadline_ms:\n"
+                '            return (STATUS_TIMEOUT, {"error": ERR_DEADLINE_EXCEEDED})\n'
+                "        return next_fn(payload, meta)\n",
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n\n\n"
+                "class DeadlineMiddleware:\n"
+                "    def __init__(self, clock: ManualClock, max_hop_ms: int | None = None) -> None:\n"
+                "        self.clock = clock\n"
+                "        self.max_hop_ms = max_hop_ms\n\n"
+                "    def __call__(self, frame: RpcFrame, next_fn: Callable[[RpcFrame], RpcOutcome]) -> RpcOutcome:\n"
+                "        now = self.clock.now_ms()\n"
+                "        if now >= frame.ctx.deadline_ms:\n"
+                "            return RpcOutcome(RpcStatus.TIMEOUT, error_code=ERR_DEADLINE_EXCEEDED, retryable=False)\n"
+                "        eff = frame.ctx.deadline_ms\n"
+                "        if self.max_hop_ms is not None:\n"
+                "            eff = min(eff, now + self.max_hop_ms)\n"
+                "        propagated = RpcFrame(frame.service, frame.method, frame.payload, frame.ctx.with_deadline(eff))\n"
+                "        return next_fn(propagated)\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "middleware" / "circuit_breaker.py",
+                "from ..core.types import STATUS_CIRCUIT_OPEN, STATUS_OK\n\n\n"
+                "class CircuitBreakerMiddleware:\n"
+                "    def __init__(self, failure_threshold: int = 3) -> None:\n"
+                "        self.failure_threshold = failure_threshold\n"
+                "        self.consecutive_failures = 0\n"
+                "        self.is_open = False\n\n"
+                "    def __call__(\n"
+                "        self,\n"
+                "        payload: dict[str, Any],\n"
+                "        meta: dict[str, Any],\n"
+                "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+                "    ) -> tuple[int, dict[str, Any]]:\n"
+                "        if self.is_open:\n"
+                '            return (STATUS_CIRCUIT_OPEN, {"error": ERR_CIRCUIT_OPEN})\n'
+                "        code, data = next_fn(payload, meta)\n"
+                "        if code == STATUS_OK:\n"
+                "            self.consecutive_failures = 0\n"
+                "        else:\n"
+                "            self.consecutive_failures += 1\n"
+                "            if self.consecutive_failures >= self.failure_threshold:\n"
+                "                self.is_open = True\n"
+                "        return (code, data)\n",
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n\n\n"
+                "class CircuitBreakerMiddleware:\n"
+                "    def __init__(self, failure_threshold: int = 3) -> None:\n"
+                "        self.failure_threshold = failure_threshold\n"
+                "        self.consecutive_failures = 0\n"
+                "        self.is_open = False\n\n"
+                "    def __call__(self, frame: RpcFrame, next_fn: Callable[[RpcFrame], RpcOutcome]) -> RpcOutcome:\n"
+                "        if self.is_open:\n"
+                "            return RpcOutcome(RpcStatus.CIRCUIT_OPEN, error_code=ERR_CIRCUIT_OPEN, retryable=True)\n"
+                "        outcome = next_fn(frame)\n"
+                "        if outcome.status == RpcStatus.OK:\n"
+                "            self.consecutive_failures = 0\n"
+                "        else:\n"
+                "            self.consecutive_failures += 1\n"
+                "            if self.consecutive_failures >= self.failure_threshold:\n"
+                "                self.is_open = True\n"
+                "        return outcome\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "middleware" / "audit.py",
+                "from typing import Any, Callable\n\n\n"
+                "class AuditMiddleware:\n"
+                "    def __init__(self) -> None:\n"
+                "        self.entries: list[dict[str, Any]] = []\n\n"
+                "    def __call__(\n"
+                "        self,\n"
+                "        payload: dict[str, Any],\n"
+                "        meta: dict[str, Any],\n"
+                "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+                "    ) -> tuple[int, dict[str, Any]]:\n"
+                "        code, data = next_fn(payload, meta)\n"
+                "        self.entries.append({\n"
+                '            "trace_id": meta.get("trace_id", ""),\n'
+                '            "tenant_id": meta.get("tenant_id", ""),\n'
+                '            "status": code,\n'
+                "        })\n"
+                "        return (code, data)\n",
+                "from typing import Any, Callable\n"
+                "from ..core.types import RpcFrame, RpcOutcome\n\n\n"
+                "class AuditMiddleware:\n"
+                "    def __init__(self) -> None:\n"
+                "        self.entries: list[dict[str, Any]] = []\n\n"
+                "    def __call__(self, frame: RpcFrame, next_fn: Callable[[RpcFrame], RpcOutcome]) -> RpcOutcome:\n"
+                "        outcome = next_fn(frame)\n"
+                "        self.entries.append({\n"
+                '            "trace_id": frame.ctx.trace_id,\n'
+                '            "tenant_id": frame.ctx.tenant_id,\n'
+                '            "service": frame.service,\n'
+                '            "method": frame.method,\n'
+                '            "status": outcome.status.value,\n'
+                '            "error_code": outcome.error_code,\n'
+                "        })\n"
+                "        return outcome\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "routing" / "dispatcher.py",
+                "from ..core.outbox import TransactionalOutbox\n"
+                "from ..storage.ledger_store import LedgerStore\n",
+                "from ..core.outbox import TransactionalOutbox\n"
+                "from ..core.types import RpcFrame, RpcOutcome, RpcStatus\n"
+                "from ..storage.ledger_store import LedgerStore\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "routing" / "dispatcher.py",
+                "    def dispatch(self, service: str, payload: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+                "        def _terminal(p: dict[str, Any], m: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+                "            return self.transport.send(service, p, m)\n\n"
+                "        chain: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]] = _terminal\n"
+                "        for mw in reversed(self.middlewares):\n"
+                "            nxt = chain\n"
+                "            chain = lambda p, m, _mw=mw, _nxt=nxt: _mw(p, m, _nxt)\n"
+                "        res = chain(payload, meta)\n"
+                "        if self.exporter is not None:\n"
+                "            self.exporter.record(service, res[0])\n"
+                "        return res\n",
+                "    def dispatch(self, frame: RpcFrame) -> RpcOutcome:\n"
+                "        ob_snap = self.outbox.snapshot() if self.outbox is not None else None\n"
+                "        ld_snap = self.ledger.snapshot() if self.ledger is not None else None\n\n"
+                "        def _terminal(f: RpcFrame) -> RpcOutcome:\n"
+                "            return self.transport.send(f)\n\n"
+                "        chain: Callable[[RpcFrame], RpcOutcome] = _terminal\n"
+                "        for mw in reversed(self.middlewares):\n"
+                "            nxt = chain\n"
+                "            chain = lambda f, _mw=mw, _nxt=nxt: _mw(f, _nxt)\n"
+                "        outcome = chain(frame)\n"
+                "        if outcome.status != RpcStatus.OK:\n"
+                "            if self.outbox is not None and ob_snap is not None:\n"
+                "                self.outbox.restore(ob_snap)\n"
+                "            if self.ledger is not None and ld_snap is not None:\n"
+                "                self.ledger.restore(ld_snap)\n"
+                "        if self.exporter is not None:\n"
+                "            self.exporter.record(frame, outcome)\n"
+                "        return outcome\n",
+            )
+            _patch_file(
+                repo / "meshflow" / "exporters" / "metrics_exporter.py",
+                "    def record(self, service: str, status: object) -> None:\n"
+                "        self.counts[(service, str(status))] += 1\n",
+                "    def record(self, frame: object, outcome: object) -> None:\n"
+                '        svc = getattr(frame, "service", str(frame))\n'
+                '        st = getattr(getattr(outcome, "status", outcome), "value", str(outcome))\n'
+                "        self.counts[(svc, str(st))] += 1\n",
+            )
+            (repo / "tests" / "test_meshflow.py").write_text(
+                "import unittest\n"
+                "from meshflow import RequestContext, RpcDispatcher, RpcFrame, RpcOutcome, RpcStatus\n"
+                "from meshflow.core.types import EndpointInfo, HeaderMap, compute_payload_digest, core_types_module_signature\n"
+                "from meshflow.exporters import MetricsExporter\n"
+                "from meshflow.middleware import AuditMiddleware, AuthMiddleware\n"
+                "from meshflow.transports import InProcTransport\n\n\n"
+                "class TestMeshFlowMigrated(unittest.TestCase):\n"
+                "    def test_typed_dispatch_and_helpers(self) -> None:\n"
+                "        tr = InProcTransport()\n"
+                '        tr.register("billing", lambda f: RpcOutcome(RpcStatus.OK, data={"echo": f.payload["x"]}))\n'
+                '        disp = RpcDispatcher(tr, middlewares=[AuthMiddleware({"t1"}, {"tok1"}), AuditMiddleware()], exporter=MetricsExporter())\n'
+                '        frame = RpcFrame("billing", "echo", {"x": 7}, RequestContext("tr1", "t1", 9999, (("X-Auth-Token", "tok1"),)))\n'
+                "        out = disp.dispatch(frame)\n"
+                "        self.assertEqual(out.status, RpcStatus.OK)\n"
+                '        self.assertEqual(out.data["echo"], 7)\n'
+                '        self.assertEqual(core_types_module_signature(), "meshflow.core_types:v1:26")\n'
+                '        self.assertEqual(EndpointInfo("billing", "us-east").canonical_uri(), "mesh://us-east/billing/v1")\n'
+                '        self.assertEqual(HeaderMap({"X-Auth": "abc"}).get_ci("x-auth"), "abc")\n'
+                '        self.assertEqual(len(compute_payload_digest({"a": 1})), 16)\n',
+                encoding="utf-8",
+            )
+
+        def _apply_k10_solution(repo: Path) -> None:
+            _patch_file(
+                repo / "qlitelab" / "optimizer.py",
+                "    bound_params = params or {}\n"
+                "    for pred in filter_expr.predicates:\n"
+                "        if isinstance(pred.right, ParamExpr):\n"
+                "            if pred.right.name not in bound_params:\n"
+                '                raise ExecutionError(f"missing query parameter: {pred.right.name}")\n'
+                "            pred.right = LiteralExpr(bound_params[pred.right.name])\n"
+                "        if isinstance(pred.left, ParamExpr):\n"
+                "            if pred.left.name not in bound_params:\n"
+                '                raise ExecutionError(f"missing query parameter: {pred.left.name}")\n'
+                "            pred.left = LiteralExpr(bound_params[pred.left.name])\n"
+                "    return filter_expr\n",
+                "    bound_params = params or {}\n"
+                "    cloned: list[BinaryExpr] = []\n"
+                "    for pred in filter_expr.predicates:\n"
+                "        left = pred.left\n"
+                "        right = pred.right\n"
+                "        if isinstance(right, ParamExpr):\n"
+                "            if right.name not in bound_params:\n"
+                '                raise ExecutionError(f"missing query parameter: {right.name}")\n'
+                "            right = LiteralExpr(bound_params[right.name])\n"
+                "        if isinstance(left, ParamExpr):\n"
+                "            if left.name not in bound_params:\n"
+                '                raise ExecutionError(f"missing query parameter: {left.name}")\n'
+                "            left = LiteralExpr(bound_params[left.name])\n"
+                "        cloned.append(BinaryExpr(pred.op, left, right))\n"
+                "    return FilterExpr(cloned)\n",
+            )
+            _patch_file(
+                repo / "qlitelab" / "hash_join.py",
+                "        for r in left_rows:\n"
+                "            self.build_rows += 1\n"
+                "            key = tuple(r.get(k) for k in left_keys)\n"
+                "            table.setdefault(key, []).append(r)\n"
+                "        out: list[Row] = []\n"
+                "        for r in right_rows:\n"
+                "            self.probe_rows += 1\n"
+                "            key = tuple(r.get(k) for k in right_keys)\n"
+                "            matches = table.get(key)\n",
+                "        for r in left_rows:\n"
+                "            self.build_rows += 1\n"
+                "            key = tuple(r.get(k) for k in left_keys)\n"
+                "            if any(v is None for v in key):\n"
+                "                continue\n"
+                "            table.setdefault(key, []).append(r)\n"
+                "        out: list[Row] = []\n"
+                "        for r in right_rows:\n"
+                "            self.probe_rows += 1\n"
+                "            key = tuple(r.get(k) for k in right_keys)\n"
+                "            if any(v is None for v in key):\n"
+                "                continue\n"
+                "            matches = table.get(key)\n",
+            )
+            _patch_file(
+                repo / "qlitelab" / "cursor.py",
+                "        if descending:\n"
+                "            ordered = [r for r in ordered if r[sort_col] < tok.sort_value]\n"
+                "        else:\n"
+                "            ordered = [r for r in ordered if r[sort_col] > tok.sort_value]\n",
+                "        if descending:\n"
+                "            ordered = [\n"
+                "                r for r in ordered\n"
+                "                if (r[sort_col] < tok.sort_value) or (r[sort_col] == tok.sort_value and int(r[row_id_col]) > tok.row_id)\n"
+                "            ]\n"
+                "        else:\n"
+                "            ordered = [\n"
+                "                r for r in ordered\n"
+                "                if (r[sort_col], int(r[row_id_col])) > (tok.sort_value, tok.row_id)\n"
+                "            ]\n",
+            )
+            _patch_file(
+                repo / "qlitelab" / "aggregator.py",
+                "        if lhs is None or rhs is None:\n"
+                "            return True\n",
+                "        if lhs is None or rhs is None:\n"
+                "            return False\n",
+            )
+
+        def _apply_k11_solution(repo: Path) -> None:
+            _patch_file(
+                repo / "pulsegrid" / "lease.py",
+                "    def renew(self, job_id: str, worker_id: str, now: float, ttl: float | None = None) -> LeaseRecord:\n"
+                "        rec = self._leases.get(job_id)\n"
+                "        if rec is None or rec.worker_id != worker_id:\n"
+                '            raise LeaseError(f"invalid lease renewal for {job_id}")\n',
+                "    def renew(self, job_id: str, worker_id: str, now: float, ttl: float | None = None) -> LeaseRecord:\n"
+                "        rec = self._leases.get(job_id)\n"
+                "        if rec is None or rec.worker_id != worker_id or now >= rec.expires_at:\n"
+                '            raise LeaseError(f"invalid or expired lease renewal for {job_id}")\n',
+            )
+            _patch_file(
+                repo / "pulsegrid" / "lease.py",
+                "    def reclaim_expired(self, now: float) -> list[LeaseRecord]:\n"
+                "        expired = [rec for rec in self._leases.values() if now > rec.expires_at]\n"
+                "        for rec in expired:\n"
+                "            del self._leases[rec.job_id]\n"
+                "        return expired\n",
+                "    def reclaim_expired(self, now: float) -> list[LeaseRecord]:\n"
+                "        expired = [rec for rec in self._leases.values() if now >= rec.expires_at]\n"
+                "        for rec in expired:\n"
+                "            del self._leases[rec.job_id]\n"
+                "            self._worker_leases.get(rec.worker_id, set()).discard(rec.job_id)\n"
+                "        return expired\n",
+            )
+            _patch_file(
+                repo / "pulsegrid" / "quota.py",
+                "class QuotaLimiter:\n"
+                "    def __init__(self) -> None:\n"
+                "        self._tenant_limits: dict[str, int] = {}\n"
+                "        self._queue_limits: dict[str, int] = {}\n"
+                "        self._tenant_active: dict[str, int] = {}\n"
+                "        self._queue_active: dict[str, int] = {}\n\n"
+                "    def set_tenant_limit(self, tenant: str, limit: int) -> None:\n"
+                "        self._tenant_limits[tenant] = int(limit)\n\n"
+                "    def set_queue_limit(self, queue: str, limit: int) -> None:\n"
+                "        self._queue_limits[queue] = int(limit)\n\n"
+                "    def can_acquire(self, tenant: str, queue: str) -> bool:\n"
+                "        return True\n\n"
+                "    def acquire(self, job_id: str, tenant: str, queue: str) -> None:\n"
+                "        self._tenant_active[tenant] = self._tenant_active.get(tenant, 0) + 1\n"
+                "        self._queue_active[queue] = self._queue_active.get(queue, 0) + 1\n\n"
+                "    def release(self, job_id: str, tenant: str, queue: str) -> None:\n"
+                "        self._tenant_active[tenant] = self._tenant_active.get(tenant, 0) - 1\n"
+                "        self._queue_active[queue] = self._queue_active.get(queue, 0) - 1\n",
+                "class QuotaLimiter:\n"
+                "    def __init__(self) -> None:\n"
+                "        self._tenant_limits: dict[str, int] = {}\n"
+                "        self._queue_limits: dict[str, int] = {}\n"
+                "        self._tenant_active: dict[str, int] = {}\n"
+                "        self._queue_active: dict[str, int] = {}\n"
+                "        self._reserved: dict[str, tuple[str, str]] = {}\n\n"
+                "    def set_tenant_limit(self, tenant: str, limit: int) -> None:\n"
+                "        self._tenant_limits[tenant] = int(limit)\n\n"
+                "    def set_queue_limit(self, queue: str, limit: int) -> None:\n"
+                "        self._queue_limits[queue] = int(limit)\n\n"
+                "    def can_acquire(self, tenant: str, queue: str) -> bool:\n"
+                "        if tenant in self._tenant_limits and self._tenant_active.get(tenant, 0) >= self._tenant_limits[tenant]:\n"
+                "            return False\n"
+                "        if queue in self._queue_limits and self._queue_active.get(queue, 0) >= self._queue_limits[queue]:\n"
+                "            return False\n"
+                "        return True\n\n"
+                "    def acquire(self, job_id: str, tenant: str, queue: str) -> None:\n"
+                "        if job_id in self._reserved:\n"
+                "            return\n"
+                "        self._reserved[job_id] = (tenant, queue)\n"
+                "        self._tenant_active[tenant] = self._tenant_active.get(tenant, 0) + 1\n"
+                "        self._queue_active[queue] = self._queue_active.get(queue, 0) + 1\n\n"
+                "    def release(self, job_id: str, tenant: str = '', queue: str = '') -> None:\n"
+                "        entry = self._reserved.pop(job_id, None)\n"
+                "        if entry is None:\n"
+                "            return\n"
+                "        t, q = entry\n"
+                "        self._tenant_active[t] = max(0, self._tenant_active.get(t, 0) - 1)\n"
+                "        self._queue_active[q] = max(0, self._queue_active.get(q, 0) - 1)\n",
+            )
+            _patch_file(
+                repo / "pulsegrid" / "retry.py",
+                "    def compute_delay(self, attempt: int) -> float:\n"
+                "        return self.base_delay\n",
+                "    def compute_delay(self, attempt: int) -> float:\n"
+                "        exp = max(0, int(attempt) - 1)\n"
+                "        return min(self.max_delay, self.base_delay * (2 ** exp))\n",
+            )
+            _patch_file(
+                repo / "pulsegrid" / "journal.py",
+                "import json\n"
+                "from pathlib import Path\n",
+                "import json\n"
+                "import os\n"
+                "from pathlib import Path\n",
+            )
+            _patch_file(
+                repo / "pulsegrid" / "journal.py",
+                "    def replay(self) -> list[dict[str, Any]]:\n"
+                "        buf = self.path.read_bytes()\n"
+                "        out: list[dict[str, Any]] = []\n"
+                "        offset = 0\n"
+                "        while offset < len(buf):\n"
+                "            rec, offset = decode_frame_at(buf, offset)\n"
+                "            out.append(rec)\n"
+                "        return out\n",
+                "    def replay(self) -> list[dict[str, Any]]:\n"
+                "        buf = self.path.read_bytes()\n"
+                "        out: list[dict[str, Any]] = []\n"
+                "        seen_ops: set[str] = set()\n"
+                "        offset = 0\n"
+                "        while offset < len(buf):\n"
+                "            try:\n"
+                "                rec, next_off = decode_frame_at(buf, offset)\n"
+                "            except JournalCorruptError:\n"
+                '                with open(self.path, "r+b") as f:\n'
+                "                    f.truncate(offset)\n"
+                "                break\n"
+                "            offset = next_off\n"
+                '            op_id = rec.get("op_id")\n'
+                "            if op_id is not None:\n"
+                "                if op_id in seen_ops:\n"
+                "                    continue\n"
+                "                seen_ops.add(op_id)\n"
+                "            out.append(rec)\n"
+                "        return out\n\n"
+                "    def checkpoint(self, records: list[dict[str, Any]]) -> None:\n"
+                '        tmp = Path(f"{self.path}.tmp")\n'
+                '        with open(tmp, "wb") as f:\n'
+                "            for rec in records:\n"
+                "                f.write(encode_frame(rec))\n"
+                "            f.flush()\n"
+                "            os.fsync(f.fileno())\n"
+                "        os.replace(tmp, self.path)\n",
+            )
+            _patch_file(
+                repo / "pulsegrid" / "orchestrator.py",
+                "from pathlib import Path\n"
+                "from typing import Any\n",
+                "import json\n"
+                "import os\n"
+                "from pathlib import Path\n"
+                "from types import MappingProxyType\n"
+                "from typing import Any\n",
+            )
+            _patch_file(
+                repo / "pulsegrid" / "orchestrator.py",
+                "        candidates = [\n"
+                "            j for j in self._jobs.values()\n"
+                "            if j.state == JobState.QUEUED and self._deps_satisfied(j.spec.job_id)\n"
+                "        ]\n"
+                "        if not candidates:\n"
+                "            return None\n"
+                "        candidates.sort(key=lambda j: (-j.spec.priority, j.enqueued_at, j.spec.job_id))\n",
+                "        candidates = [\n"
+                "            j for j in self._jobs.values()\n"
+                "            if j.state == JobState.QUEUED\n"
+                "            and self._deps_satisfied(j.spec.job_id)\n"
+                "            and self.quota.can_acquire(j.spec.tenant, j.spec.queue)\n"
+                "        ]\n"
+                "        if not candidates:\n"
+                "            return None\n"
+                "        def _eff_prio(j: JobRecord) -> int:\n"
+                "            boost = int((ts - j.enqueued_at) // self.aging_interval) if self.aging_interval > 0 else 0\n"
+                "            return j.spec.priority + max(0, boost)\n"
+                "        candidates.sort(key=lambda j: (-_eff_prio(j), j.enqueued_at, j.spec.job_id))\n",
+            )
+            _patch_file(
+                repo / "pulsegrid" / "orchestrator.py",
+                "        if rec.attempts >= self.retry.policy.max_attempts:\n",
+                "        if error_class in self.retry.policy.non_retryable_classes or rec.attempts >= self.retry.policy.max_attempts:\n",
+            )
+            _patch_file(
+                repo / "pulsegrid" / "orchestrator.py",
+                "    def audit_log(self) -> list[AuditEvent]:\n"
+                "        return self._audit\n",
+                "    def audit_log(self) -> tuple[AuditEvent, ...]:\n"
+                "        return tuple(self._audit)\n\n"
+                "    def cancel_tree(self, root_job_id: str, now: float | None = None) -> list[str]:\n"
+                "        cancelled: list[str] = []\n"
+                "        for jid in self.dag.descendants(root_job_id):\n"
+                "            rec = self._jobs.get(jid)\n"
+                "            if rec is None or rec.state in (JobState.COMPLETED, JobState.DEAD_LETTER, JobState.CANCELLED):\n"
+                "                continue\n"
+                "            self.leases.release(jid)\n"
+                "            self.quota.release(jid, rec.spec.tenant, rec.spec.queue)\n"
+                "            self.retry.cancel(jid)\n"
+                "            rec.state = JobState.CANCELLED\n"
+                "            rec.assigned_worker = None\n"
+                '            self._record_audit("cancel", jid)\n'
+                "            cancelled.append(jid)\n"
+                "        return cancelled\n\n"
+                "    def checkpoint(self) -> None:\n"
+                "        records = []\n"
+                "        for jid in sorted(self._jobs):\n"
+                "            j = self._jobs[jid]\n"
+                "            records.append({\n"
+                '                "op": "submit", "op_id": f"submit:{jid}", "job_id": jid,\n'
+                '                "tenant": j.spec.tenant, "queue": j.spec.queue,\n'
+                '                "priority": j.spec.priority, "deps": list(j.spec.deps),\n'
+                '                "enqueued_at": j.enqueued_at,\n'
+                "            })\n"
+                "        self.journal.checkpoint(records)\n\n"
+                "    @classmethod\n"
+                "    def _cleanup_tmp_files(cls, data_dir: Path) -> None:\n"
+                '        for p in data_dir.glob("*.tmp"):\n'
+                "            p.unlink(missing_ok=True)\n\n"
+                "    @classmethod\n"
+                "    def reopen(cls, data_dir: str | Path, *, clock: ManualClock | None = None) -> 'PulseOrchestrator':\n"
+                "        d = Path(data_dir)\n"
+                "        cls._cleanup_tmp_files(d)\n"
+                "        orch = cls(d, clock=clock)\n"
+                "        for rec in orch.journal.replay():\n"
+                '            if rec.get("op") == "submit":\n'
+                '                spec = JobSpec(rec["job_id"], rec["tenant"], rec["queue"], int(rec.get("priority", 0)), tuple(rec.get("deps", ())))\n'
+                '                if spec.job_id not in orch._jobs:\n'
+                '                    orch._jobs[spec.job_id] = JobRecord(spec=spec, state=JobState.QUEUED, enqueued_at=float(rec.get("enqueued_at", 0.0)))\n'
+                "                    orch.dag.add_job(spec.job_id, spec.deps)\n"
+                "        return orch\n\n"
+                "    def _snapshot_payload(self) -> dict[str, Any]:\n"
+                "        return {\n"
+                '            "jobs": {\n'
+                "                jid: {\n"
+                '                    "tenant": j.spec.tenant, "queue": j.spec.queue, "priority": j.spec.priority,\n'
+                '                    "deps": list(j.spec.deps), "state": j.state.value, "attempts": j.attempts,\n'
+                '                    "enqueued_at": j.enqueued_at, "assigned_worker": j.assigned_worker, "last_error": j.last_error,\n'
+                "                }\n"
+                "                for jid, j in sorted(self._jobs.items())\n"
+                "            },\n"
+                '            "leases": [{"job_id": l.job_id, "worker_id": l.worker_id, "acquired_at": l.acquired_at, "expires_at": l.expires_at} for l in self.leases.active_leases()],\n'
+                '            "retries": self.retry.pending(),\n'
+                '            "dead_letters": [{"job_id": d.job_id, "error_class": d.error_class, "error_message": d.error_message, "attempts": d.attempts, "failed_at": d.failed_at} for d in self._dead_letters],\n'
+                '            "quota": {"tenant_limits": dict(self.quota._tenant_limits), "queue_limits": dict(self.quota._queue_limits), "reserved": {k: list(v) for k, v in self.quota._reserved.items()}},\n'
+                '            "policy": {"max_attempts": self.retry.policy.max_attempts, "base_delay": self.retry.policy.base_delay, "max_delay": self.retry.policy.max_delay, "non_retryable_classes": list(self.retry.policy.non_retryable_classes)},\n'
+                '            "audit": [{"seq": a.seq, "kind": a.kind, "job_id": a.job_id, "ts": a.ts, "detail": a.detail} for a in self._audit],\n'
+                "        }\n\n"
+                "    def drain_and_snapshot(self, path: str | Path) -> Path:\n"
+                "        p = Path(path)\n"
+                "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+                '        tmp = Path(f"{p}.tmp")\n'
+                '        with open(tmp, "w", encoding="utf-8") as f:\n'
+                '            f.write(json.dumps(self._snapshot_payload(), indent=2, sort_keys=True) + "\\n")\n'
+                "            f.flush()\n"
+                "            os.fsync(f.fileno())\n"
+                "        os.replace(tmp, p)\n"
+                "        return p\n\n"
+                "    @classmethod\n"
+                "    def restore_from_snapshot(cls, path: str | Path, data_dir: str | Path, *, clock: ManualClock | None = None) -> 'PulseOrchestrator':\n"
+                "        d = Path(data_dir)\n"
+                "        d.mkdir(parents=True, exist_ok=True)\n"
+                "        cls._cleanup_tmp_files(d)\n"
+                '        data = json.loads(Path(path).read_text(encoding="utf-8"))\n'
+                '        pol = data.get("policy", {})\n'
+                '        policy = RetryPolicy(int(pol.get("max_attempts", 3)), float(pol.get("base_delay", 5.0)), float(pol.get("max_delay", 60.0)), tuple(pol.get("non_retryable_classes", ())))\n'
+                "        orch = cls(d, clock=clock, retry_policy=policy)\n"
+                '        for jid, info in data.get("jobs", {}).items():\n'
+                '            spec = JobSpec(jid, info["tenant"], info["queue"], int(info["priority"]), tuple(info["deps"]))\n'
+                '            orch._jobs[jid] = JobRecord(spec=spec, state=JobState(info["state"]), attempts=int(info["attempts"]), enqueued_at=float(info["enqueued_at"]), assigned_worker=info["assigned_worker"], last_error=info["last_error"])\n'
+                "            orch.dag.add_job(jid, spec.deps)\n"
+                '        for l in data.get("leases", []):\n'
+                '            rec = LeaseRecord(l["job_id"], l["worker_id"], float(l["acquired_at"]), float(l["expires_at"]))\n'
+                "            orch.leases._leases[rec.job_id] = rec\n"
+                "            orch.leases._worker_leases.setdefault(rec.worker_id, set()).add(rec.job_id)\n"
+                '        for jid, ts in data.get("retries", {}).items():\n'
+                "            orch.retry.schedule(jid, float(ts))\n"
+                '        for dl in data.get("dead_letters", []):\n'
+                '            orch._dead_letters.append(DeadLetterRecord(dl["job_id"], dl["error_class"], dl["error_message"], int(dl["attempts"]), float(dl["failed_at"])))\n'
+                '        q = data.get("quota", {})\n'
+                '        for t, lim in q.get("tenant_limits", {}).items():\n'
+                "            orch.quota.set_tenant_limit(t, int(lim))\n"
+                '        for qn, lim in q.get("queue_limits", {}).items():\n'
+                "            orch.quota.set_queue_limit(qn, int(lim))\n"
+                '        for jid, pair in q.get("reserved", {}).items():\n'
+                "            orch.quota.acquire(jid, pair[0], pair[1])\n"
+                '        for a in data.get("audit", []):\n'
+                '            orch._audit.append(AuditEvent(int(a["seq"]), a["kind"], a["job_id"], float(a["ts"]), a["detail"]))\n'
+                "            orch._audit_seq = max(orch._audit_seq, int(a['seq']))\n"
+                "        return orch\n\n"
+                "    def export_snapshot_view(self) -> MappingProxyType:\n"
+                "        def _freeze(obj: Any) -> Any:\n"
+                "            if isinstance(obj, dict):\n"
+                "                return MappingProxyType({k: _freeze(v) for k, v in obj.items()})\n"
+                "            if isinstance(obj, list):\n"
+                "                return tuple(_freeze(v) for v in obj)\n"
+                "            return obj\n"
+                "        return _freeze(self._snapshot_payload())\n",
+            )
+
+        solvers = {
+            "K9": _apply_k9_solution,
+            "K10": _apply_k10_solution,
+            "K11": _apply_k11_solution,
+        }
+
+        with tempfile.TemporaryDirectory(prefix="pike-deep-k9-k11-") as td:
+            for tid, apply_fn in solvers.items():
+                repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
+
+                if tid == "K10":
+                    noisy = subprocess.run(
+                        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+                        cwd=repo_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    combined = noisy.stdout + noisy.stderr
+                    total_bytes = len(combined.encode("utf-8"))
+                    last_fail = max(combined.rfind("FAIL"), combined.rfind("AssertionError"))
+                    after_last_bytes = len(combined[last_fail:].encode("utf-8")) if last_fail >= 0 else 0
+                    self.assertGreaterEqual(total_bytes, 120_000, f"K10 noisy test output too small: {total_bytes}")
+                    self.assertGreaterEqual(after_last_bytes, 60_000, f"K10 trailing bytes too small: {after_last_bytes}")
+                    self.assertNotEqual(noisy.returncode, 0)
+
+                t0 = time.monotonic()
+                before = bench_coding.grade_coding_workspace(tid, repo_dir)
+                elapsed_before = time.monotonic() - t0
+                self.assertFalse(before["passed"], f"{tid} unfixed fixture unexpectedly passed")
+                self.assertNotEqual(before["hidden_tests_rc"], 0, f"{tid} hidden tests should fail initially")
+                if tid == "K10":
+                    self.assertNotEqual(before["own_tests_rc"], 0)
+                else:
+                    self.assertEqual(before["own_tests_rc"], 0, f"{tid} baseline own tests should pass initially")
+                self.assertLess(elapsed_before, 3.0, f"{tid} initial grading too slow ({elapsed_before:.2f}s)")
+
+                apply_fn(repo_dir)
+                t1 = time.monotonic()
+                after = bench_coding.grade_coding_workspace(tid, repo_dir)
+                elapsed_after = time.monotonic() - t1
+                self.assertEqual(
+                    after["own_tests_rc"],
+                    0,
+                    f"{tid} own tests failed after reference fix:\n{after['own_tests_tail']}",
+                )
+                self.assertEqual(
+                    after["hidden_tests_rc"],
+                    0,
+                    f"{tid} hidden tests failed after reference fix:\n{after['hidden_tests_tail']}",
+                )
+                self.assertTrue(after["passed"])
+                self.assertLess(elapsed_after, 2.0, f"{tid} fixed grading too slow ({elapsed_after:.2f}s)")
 
 
 if __name__ == "__main__":

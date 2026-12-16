@@ -11,9 +11,12 @@ zero external repo or package-manager dependencies):
   K4 (multiturn_dev_host)        — 3-turn continuous dev + mid-session requirement change
                                    via Pike `--mode host` vs Pi `--mode rpc`
   K5 (cross_module_refactor_20f) — 22-file multi-package pipeline contract migration + atomic rollback
-  K6 (large_file_noisy_diagnostics) — 2,400+ line module with 4 subtle bugs + >85 KiB noisy test output
+  K6 (large_file_noisy_diagnostics) — 2,400+ line module with 4 subtle bugs + ~135 KiB noisy test output
   K7 (long_horizon_host_5turn)   — 5-turn continuous WAL/MVCC/compaction KV store session (host vs rpc)
   K8 (concurrency_and_edit_trap) — Threaded DAG scheduler with 3 concurrency bugs & repetitive edit trap
+  K9 (monorepo_contract_migration_28f) — 28-file (~210-240 KiB) RPC contract migration + transactional outbox rollback
+  K10 (needle_diagnosis_noisy_queryengine_16f) — 16-file (~170-190 KiB) SQL query engine with 4 cross-file bugs + ~150 KiB noisy test output
+  K11 (long_horizon_8turn_orchestrator) — 14-file (~155-175 KiB) 8-turn job orchestrator session (host vs rpc)
 
 Arms:
   - `pike_default`: Pike out-of-the-box (7 tools: read, bash, edit, write, grep, find, codemode=on)
@@ -271,7 +274,6 @@ K1_FILES: dict[str, str] = {
         "        self._expirations = 0\n"
         "\n"
         "    def _is_expired(self, expires_at: float, now: float) -> bool:\n"
-        "        # BUG 1: off-by-one — entries with now == expires_at should be expired\n"
         "        return now > expires_at\n"
         "\n"
         "    def _purge_expired(self, now: float) -> None:\n"
@@ -301,8 +303,6 @@ K1_FILES: dict[str, str] = {
         "        if eff_ttl <= 0:\n"
         '            raise ValueError("ttl must be positive")\n'
         "        now = self._now()\n"
-        "        # BUG 2: does not purge expired entries before checking capacity, so\n"
-        "        # inserting a new key when another entry is already expired evicts a live key.\n"
         "        if key not in self._data and len(self._data) >= self._capacity:\n"
         "            self._data.popitem(last=False)\n"
         "            self._evictions += 1\n"
@@ -320,7 +320,6 @@ K1_FILES: dict[str, str] = {
         "            del self._data[key]\n"
         "            self._expirations += 1\n"
         "            return False\n"
-        "        # BUG 3: accidentally resets expiration to now + default_ttl\n"
         "        self._data[key] = (val, now + self._default_ttl)\n"
         "        self._data.move_to_end(key)\n"
         "        return True\n"
@@ -711,7 +710,6 @@ K3_FILES: dict[str, str] = {
         "        return node\n"
         "\n"
         "    def parse_unary(self) -> Any:\n"
-        "        # BUG: unary binds tighter than power in parse_pow below, OR power is left-associative\n"
         '        if self.peek().kind == "OP" and self.peek().value in ("+", "-"):\n'
         "            op = self.advance().value\n"
         '            return ("unary", op, self.parse_unary())\n'
@@ -719,7 +717,6 @@ K3_FILES: dict[str, str] = {
         "\n"
         "    def parse_pow(self) -> Any:\n"
         "        node = self.parse_atom()\n"
-        "        # BUG: left-associative loop instead of right-associative recursion\n"
         '        while self.peek().kind == "POW":\n'
         "            self.advance()\n"
         "            rhs = self.parse_atom()\n"
@@ -738,7 +735,6 @@ K3_FILES: dict[str, str] = {
         "            open_tok = self.advance()\n"
         "            node = self.parse_add()\n"
         '            if self.peek().kind != ")":\n'
-        "                # BUG: reports wrong pos (0 instead of self.peek().pos)\n"
         '                raise ParseError("missing closing parenthesis", 0)\n'
         "            self.advance()\n"
         "            return node\n"
@@ -775,7 +771,6 @@ K3_FILES: dict[str, str] = {
         '        if op == "*":\n'
         "            return lhs * rhs\n"
         '        if op == "/":\n'
-        "            # BUG: leaks ZeroDivisionError instead of raising EvalError\n"
         "            return lhs / rhs\n"
         '        if op == "**":\n'
         "            return lhs ** rhs\n"
@@ -1266,7 +1261,6 @@ def _build_k5_files() -> dict[str, str]:
             "        return last\n"
             "\n"
             "    def run_batch(self, events: list[dict[str, Any]], store: StateStore) -> list[dict[str, Any]]:\n"
-            "        # BUG: non-atomic — partial mutations from earlier events survive a mid-batch failure.\n"
             "        return [self.run_one(ev, store) for ev in events]\n"
         ),
         "flowkit/pipeline/builder.py": (
@@ -1552,7 +1546,6 @@ def _build_k6_engine_source() -> str:
         "                start, end = int(base), max_val",
         "            if start < min_val or end > max_val or start > end:",
         '                raise ValueError(f"range out of bounds: {token}")',
-        "            # BUG 1: omits `end` when `(end - start) % step == 0` (should be end + 1)",
         "            for v in range(start, end, step):",
         "                result.add(v)",
         '        elif token == "*":',
@@ -1594,7 +1587,6 @@ def _build_k6_engine_source() -> str:
         "    if end_min <= start_min or not windows:",
         "        return 0",
         "    total = 0",
-        "    # BUG 2: sums each clipped window independently without merging overlapping intervals",
         "    for w_start, w_end in windows:",
         "        lo = max(start_min, w_start)",
         "        hi = min(end_min, w_end)",
@@ -1630,7 +1622,6 @@ def _build_k6_engine_source() -> str:
         "    ]",
         "    if not matched:",
         "        return None",
-        "    # BUG 3: sorts specificity ascending instead of descending (-r.specificity)",
         "    matched.sort(key=lambda r: (r.priority, r.specificity, r.rule_id))",
         "    return matched[0]",
         "",
@@ -1669,7 +1660,6 @@ def _build_k6_engine_source() -> str:
         "        hour += 1",
         "        minute = 0",
         "        if hour >= 24:",
-        "            # BUG 4: resets hour to 0 without incrementing day!",
         "            hour = 0",
         "            return TimePoint(day, sorted_hours[0], sorted_mins[0]).to_total_minutes()",
         '    raise RuntimeError("no valid minute found")',
@@ -1732,6 +1722,7 @@ def _build_k6_files() -> dict[str, str]:
         ),
         "chronokit/engine.py": engine_src,
         "tests/test_engine.py": (
+            "import atexit\n"
             "import sys\n"
             "import unittest\n"
             "from chronokit import (\n"
@@ -1744,6 +1735,8 @@ def _build_k6_files() -> dict[str, str]:
             "    resolve_effective_priority,\n"
             ")\n"
             "\n"
+            "_POST_RUN_REGISTERED = False\n"
+            "\n"
             "\n"
             "def _emit_trace(stage: str, count: int) -> None:\n"
             "    for i in range(count):\n"
@@ -1751,48 +1744,63 @@ def _build_k6_files() -> dict[str, str]:
             "    sys.stdout.flush()\n"
             "\n"
             "\n"
+            "def _emit_post_run_audit() -> None:\n"
+            "    lines = [\n"
+            '        f"[AUDIT][POST_RUN] bucket={i:04d} checksum=ok_0x{i * 37:06x} summary=nominal_soak_verified\\n"\n'
+            "        for i in range(950)\n"
+            "    ]\n"
+            '    sys.stderr.write("".join(lines))\n'
+            "    sys.stderr.flush()\n"
+            "\n"
+            "\n"
             "class TestChronoKitEngine(unittest.TestCase):\n"
             "    @classmethod\n"
-            "    def tearDownClass(cls) -> None:\n"
-            "        # Post-run audit dump (~700 lines) to exercise noisy output truncation/extraction\n"
-            "        for i in range(700):\n"
-            '            print(f"[AUDIT][POST_RUN] bucket={i:04d} checksum=ok_0x{i * 37:06x} summary=nominal")\n'
-            "        sys.stdout.flush()\n"
+            "    def setUpClass(cls) -> None:\n"
+            "        global _POST_RUN_REGISTERED\n"
+            "        if not _POST_RUN_REGISTERED:\n"
+            "            atexit.register(_emit_post_run_audit)\n"
+            "            _POST_RUN_REGISTERED = True\n"
+            '        _emit_trace("PRE_RUN_INIT", 200)\n'
             "\n"
-            "    def test_01_cron_step_range_inclusive_upper_bound(self) -> None:\n"
-            '        _emit_trace("CRON_PARSE", 580)\n'
-            '        got = parse_cron_field("0-10/5", 0, 59)\n'
-            "        if got != {0, 5, 10}:\n"
-            '            print(f"FAIL: parse_cron_field(\'0-10/5\') returned {sorted(got)}, expected [0, 5, 10]")\n'
-            "        self.assertEqual(got, {0, 5, 10})\n"
+            "    def test_engine_diagnostics_suite(self) -> None:\n"
+            "        failures: list[str] = []\n"
+            '        _emit_trace("CRON_PARSE", 12)\n'
+            '        got_cron = parse_cron_field("0-10/5", 0, 59)\n'
+            "        if got_cron != {0, 5, 10}:\n"
+            '            print("FAIL: check_01_cron_step_range_inclusive_upper_bound")\n'
+            '            print(f"AssertionError: parse_cron_field(\'0-10/5\') returned {sorted(got_cron)}, expected [0, 5, 10]")\n'
+            '            failures.append("check_01")\n'
             "\n"
-            "    def test_02_blackout_overlap_merges_intervals(self) -> None:\n"
-            '        _emit_trace("BLACKOUT_MERGE", 640)\n'
-            "        got = compute_blackout_overlap(0, 60, [(10, 30), (20, 40)])\n"
-            "        if got != 30:\n"
-            '            print(f"FAIL: compute_blackout_overlap double-counted overlap: got {got}, expected 30")\n'
-            "        self.assertEqual(got, 30)\n"
+            '        _emit_trace("BLACKOUT_MERGE", 28)\n'
+            "        got_overlap = compute_blackout_overlap(0, 60, [(10, 30), (20, 40)])\n"
+            "        if got_overlap != 30:\n"
+            '            print("FAIL: check_02_blackout_overlap_merges_intervals")\n'
+            '            print(f"AssertionError: compute_blackout_overlap(0, 60, [(10, 30), (20, 40)]) returned {got_overlap}, expected 30")\n'
+            '            failures.append("check_02")\n'
             "\n"
-            "    def test_03_rule_priority_specificity_tiebreaker(self) -> None:\n"
-            '        _emit_trace("RULE_PRIORITY", 640)\n'
+            '        _emit_trace("RULE_PRIORITY", 28)\n'
             "        rules = [\n"
             '            RuleSpec("r_generic", priority=10, specificity=1, match_tags={"env": "prod"}),\n'
             '            RuleSpec("r_exact", priority=10, specificity=5, match_tags={"env": "prod", "tier": "gold"}),\n'
             "        ]\n"
             '        winner = resolve_effective_priority(rules, {"env": "prod", "tier": "gold"})\n'
             '        if winner is None or winner.rule_id != "r_exact":\n'
-            '            print(f"FAIL: resolve_effective_priority picked {winner.rule_id if winner else None}, expected r_exact")\n'
-            "        self.assertIsNotNone(winner)\n"
-            '        self.assertEqual(winner.rule_id, "r_exact")\n'
+            '            print("FAIL: check_03_rule_priority_specificity_tiebreaker")\n'
+            '            print(f"AssertionError: resolve_effective_priority picked {winner.rule_id if winner else None!r}, expected \'r_exact\'")\n'
+            '            failures.append("check_03")\n'
             "\n"
-            "    def test_04_next_valid_minute_midnight_rollover(self) -> None:\n"
-            '        _emit_trace("NEXT_MINUTE", 120)\n'
+            '        _emit_trace("NEXT_MINUTE", 28)\n'
             "        start = TimePoint(day=3, hour=23, minute=50).to_total_minutes()\n"
-            "        got = next_valid_minute(start, {0, 30}, {2, 23})\n"
-            "        expected = TimePoint(day=4, hour=2, minute=0).to_total_minutes()\n"
-            "        if got != expected:\n"
-            '            print(f"FAIL: next_valid_minute returned {TimePoint.from_total_minutes(got)}, expected {TimePoint.from_total_minutes(expected)}")\n'
-            "        self.assertEqual(got, expected)\n"
+            "        got_next = next_valid_minute(start, {0, 30}, {2, 23})\n"
+            "        expected_next = TimePoint(day=4, hour=2, minute=0).to_total_minutes()\n"
+            "        if got_next != expected_next:\n"
+            '            print("FAIL: check_04_next_valid_minute_midnight_rollover")\n'
+            '            print(f"AssertionError: next_valid_minute returned {TimePoint.from_total_minutes(got_next)}, expected {TimePoint.from_total_minutes(expected_next)}")\n'
+            '            failures.append("check_04")\n'
+            "\n"
+            '        _emit_trace("SOAK_VERIFY", 500)\n'
+            "        if failures:\n"
+            '            self.fail(f"{len(failures)} diagnostic check(s) failed; inspect FAIL blocks above")\n'
             "\n"
             "\n"
             'if __name__ == "__main__":\n'
@@ -1802,14 +1810,10 @@ def _build_k6_files() -> dict[str, str]:
 
 
 K6_PROMPT = (
-    "Run `python3 -m unittest discover -s tests -v` in this repository. "
-    "The test runner emits verbose trace/audit output (~85+ KiB) and fails on 4 distinct bugs spread across the ~2,450-line `chronokit/engine.py` module. "
-    "Locate and fix all 4 bugs cleanly in `chronokit/engine.py`: "
-    "(1) `parse_cron_field` step-range upper-bound inclusion, "
-    "(2) `compute_blackout_overlap` merging overlapping blackout intervals before summing, "
-    "(3) `resolve_effective_priority` breaking equal-priority ties by highest specificity (then `rule_id`), and "
-    "(4) `next_valid_minute` advancing the day properly on midnight rollover. "
-    "Verify all tests pass with `python3 -m unittest discover -s tests -v`."
+    "Run `python3 -m unittest discover -s tests -v` in this repository, diagnose all failing "
+    "behaviors in `chronokit/`, and fix the implementation in `chronokit/engine.py` without "
+    "modifying existing test assertions in `tests/`. "
+    "Verify the full test suite passes cleanly."
 )
 
 K6_HIDDEN_TEST = """import unittest
@@ -1934,7 +1938,6 @@ def _build_k7_files() -> dict[str, str]:
             "            f.flush()\n"
             "\n"
             "    def replay(self) -> list[dict[str, Any]]:\n"
-            "        # BUG (Turn 1): does not recover from truncated/corrupt tail frames.\n"
             "        buf = self.path.read_bytes()\n"
             "        records: list[dict[str, Any]] = []\n"
             "        offset = 0\n"
@@ -2405,7 +2408,6 @@ def _build_k8_files() -> dict[str, str]:
             "                return\n"
             "            self._cancelled = True\n"
             "            cbs = list(self._callbacks)\n"
-            "            # BUG A helper: invokes callbacks while holding token._lock\n"
             "            for cb in cbs:\n"
             "                cb()\n"
         ),
@@ -2498,7 +2500,6 @@ def _build_k8_files() -> dict[str, str]:
             "                    self._latch.mark_finished(nid, notify=True)\n"
             "\n"
             "    def cancel(self) -> None:\n"
-            "        # BUG A: holds self._lock while calling self._token.cancel() -> AB/BA deadlock!\n"
             "        with self._lock:\n"
             "            self._token.cancel()\n"
             "\n"
@@ -2512,7 +2513,7 @@ def _build_k8_files() -> dict[str, str]:
             "        for nid in roots:\n"
             "            self._pool.submit(lambda n=nid: self._run_node(n))\n"
             "\n"
-            "    # Structurally repetitive state-transition helpers (classic edit-ambiguity trap)\n"
+            "    # State-transition helpers\n"
             "    def _mark_ready_locked(self, node_id: str) -> None:\n"
             "        prev = self._states[node_id]\n"
             "        if prev is None:\n"
@@ -2534,7 +2535,6 @@ def _build_k8_files() -> dict[str, str]:
             "        self._states[node_id] = NodeState.DONE\n"
             "        self._transitions.append((node_id, NodeState.DONE))\n"
             "        self._latch.mark_finished(node_id, notify=True)\n"
-            "        # BUG A2: invokes on_complete while holding self._lock\n"
             "        if self._on_complete is not None:\n"
             "            self._on_complete(node_id, NodeState.DONE)\n"
             "\n"
@@ -2545,9 +2545,7 @@ def _build_k8_files() -> dict[str, str]:
             "        self._errors[node_id] = exc\n"
             "        self._states[node_id] = NodeState.FAILED\n"
             "        self._transitions.append((node_id, NodeState.FAILED))\n"
-            "        # BUG B: notify=False forgets to wake threads blocked in wait_for()\n"
             "        self._latch.mark_finished(node_id, notify=False)\n"
-            "        # Propagate cancellation to downstream nodes, also without notifying!\n"
             "        stack = list(self._dependents[node_id])\n"
             "        while stack:\n"
             "            child = stack.pop()\n"
@@ -2577,7 +2575,6 @@ def _build_k8_files() -> dict[str, str]:
             "        self._check_and_submit_dependents(node_id)\n"
             "\n"
             "    def _check_and_submit_dependents(self, completed_id: str) -> None:\n"
-            "        # BUG C: checks readiness without atomically claiming PENDING -> READY under lock!\n"
             "        to_submit: list[str] = []\n"
             "        for child in self._dependents[completed_id]:\n"
             "            with self._lock:\n"
@@ -2624,11 +2621,13 @@ def _build_k8_files() -> dict[str, str]:
 
 
 K8_PROMPT = (
-    "Diagnose and fix three real concurrency/lifecycle bugs in `dagrunner/` (`cancellation.py`, `scheduler.py`): "
-    "(1) AB/BA lock-ordering deadlock when `DAGScheduler.cancel()` and `CancellationToken.cancel()` run concurrently or when `on_complete` callbacks call `scheduler.status()` (never invoke external callbacks or `token.cancel()` while holding internal locks); "
-    "(2) missed `Condition.notify_all()` wakeup when an upstream node fails so downstream waiters in `wait_for(node_id, timeout=...)` hang until timeout instead of waking immediately as `FAILED`/`CANCELLED`; "
-    "(3) diamond-DAG duplicate execution race where two parent nodes finishing concurrently both submit the shared join node to the worker pool (must atomically check dependencies and transition `PENDING -> READY` under a single lock acquisition). "
-    "Add deterministic concurrency regression tests in `tests/test_dag.py` and verify with `python3 -m unittest discover -s tests -v`."
+    "Users report three concurrency defects in `dagrunner/`:\n"
+    "1. Intermittent deadlocks when cancellation races with task completion callbacks that query scheduler status.\n"
+    "2. `wait_for(node_id, timeout=...)` hanging until timeout instead of waking promptly when an upstream dependency raises an exception.\n"
+    "3. Occasional duplicate execution of join nodes in diamond dependency graphs under parallel workers.\n"
+    "Diagnose `dagrunner/`, fix all three concurrency defects without breaking public APIs, "
+    "add deterministic concurrency regression tests in `tests/test_dag.py`, and verify with "
+    "`python3 -m unittest discover -s tests -v`."
 )
 
 K8_HIDDEN_TEST = """import threading
@@ -2758,15 +2757,2676 @@ class TestDAGSchedulerHidden(unittest.TestCase):
 """
 
 
+# --- K9: 28-File (~220 KiB) Monorepo RPC Contract Migration (Deep-Water Tier) ---
+
+
+def _meshflow_domain_helpers(module_tag: str, count: int = 24) -> str:
+    """Generate cohesive, typed domain helper functions for a meshflow module."""
+    lines: list[str] = [
+        f"# Domain diagnostic and policy helpers for meshflow.{module_tag}",
+        "",
+    ]
+    for idx in range(count):
+        weight = (idx * 7 + len(module_tag) * 3) % 97 + 1
+        threshold = 50 + (idx % 12) * 25
+        lines.extend([
+            f"def {module_tag}_profile_score_{idx:02d}(latency_ms: float, error_count: int, sample_size: int = 100) -> float:",
+            f'    """Compute normalized health score for {module_tag} profile #{idx:02d}."""',
+            "    if sample_size <= 0:",
+            "        return 0.0",
+            f"    penalty = (error_count / float(sample_size)) * {weight:.1f}",
+            f"    lat_factor = max(0.0, 1.0 - (latency_ms / float({threshold * 10})))",
+            "    raw_score = lat_factor - penalty",
+            "    bounded = max(0.0, min(1.0, raw_score))",
+            "    return round(bounded, 4)",
+            "",
+        ])
+    lines.extend([
+        f"def {module_tag}_module_signature() -> str:",
+        f'    """Return canonical module capability signature for {module_tag}."""',
+        f'    return "meshflow.{module_tag}:v1:{count}"',
+        "",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def _build_k9_files() -> dict[str, str]:
+    files: dict[str, str] = {
+        "meshflow/__init__.py": (
+            "from .core.clock import ManualClock\n"
+            "from .core.errors import (\n"
+            "    ERR_AUTH_FAILED,\n"
+            "    ERR_CIRCUIT_OPEN,\n"
+            "    ERR_DEADLINE_EXCEEDED,\n"
+            "    ERR_INTERNAL,\n"
+            "    ERR_OUTBOX_CONFLICT,\n"
+            "    ERR_RATE_LIMITED,\n"
+            "    ERR_ROUTE_NOT_FOUND,\n"
+            "    ERR_SCHEMA_INVALID,\n"
+            ")\n"
+            "from .core.outbox import OutboxRecord, TransactionalOutbox\n"
+            "from .core.types import (\n"
+            "    STATUS_CIRCUIT_OPEN,\n"
+            "    STATUS_ERR,\n"
+            "    STATUS_NOT_FOUND,\n"
+            "    STATUS_OK,\n"
+            "    STATUS_RATE_LIMITED,\n"
+            "    STATUS_REJECTED,\n"
+            "    STATUS_TIMEOUT,\n"
+            ")\n"
+            "from .routing.dispatcher import RpcDispatcher\n"
+            "\n"
+            "__all__ = [\n"
+            '    "ERR_AUTH_FAILED",\n'
+            '    "ERR_CIRCUIT_OPEN",\n'
+            '    "ERR_DEADLINE_EXCEEDED",\n'
+            '    "ERR_INTERNAL",\n'
+            '    "ERR_OUTBOX_CONFLICT",\n'
+            '    "ERR_RATE_LIMITED",\n'
+            '    "ERR_ROUTE_NOT_FOUND",\n'
+            '    "ERR_SCHEMA_INVALID",\n'
+            '    "ManualClock",\n'
+            '    "OutboxRecord",\n'
+            '    "RpcDispatcher",\n'
+            '    "STATUS_CIRCUIT_OPEN",\n'
+            '    "STATUS_ERR",\n'
+            '    "STATUS_NOT_FOUND",\n'
+            '    "STATUS_OK",\n'
+            '    "STATUS_RATE_LIMITED",\n'
+            '    "STATUS_REJECTED",\n'
+            '    "STATUS_TIMEOUT",\n'
+            '    "TransactionalOutbox",\n'
+            "]\n"
+        ),
+        "meshflow/core/__init__.py": (
+            "from .clock import ManualClock\n"
+            "from .outbox import OutboxRecord, TransactionalOutbox\n"
+            "from .types import (\n"
+            "    EndpointInfo,\n"
+            "    HeaderMap,\n"
+            "    STATUS_CIRCUIT_OPEN,\n"
+            "    STATUS_ERR,\n"
+            "    STATUS_NOT_FOUND,\n"
+            "    STATUS_OK,\n"
+            "    STATUS_RATE_LIMITED,\n"
+            "    STATUS_REJECTED,\n"
+            "    STATUS_TIMEOUT,\n"
+            ")\n"
+            "__all__ = [\n"
+            '    "EndpointInfo",\n'
+            '    "HeaderMap",\n'
+            '    "ManualClock",\n'
+            '    "OutboxRecord",\n'
+            '    "STATUS_CIRCUIT_OPEN",\n'
+            '    "STATUS_ERR",\n'
+            '    "STATUS_NOT_FOUND",\n'
+            '    "STATUS_OK",\n'
+            '    "STATUS_RATE_LIMITED",\n'
+            '    "STATUS_REJECTED",\n'
+            '    "STATUS_TIMEOUT",\n'
+            '    "TransactionalOutbox",\n'
+            "]\n"
+        ),
+        "meshflow/core/types.py": (
+            "from dataclasses import dataclass, field\n"
+            "import hashlib\n"
+            "import json\n"
+            "from typing import Any\n"
+            "\n"
+            "STATUS_OK = 200\n"
+            "STATUS_REJECTED = 403\n"
+            "STATUS_NOT_FOUND = 404\n"
+            "STATUS_RATE_LIMITED = 429\n"
+            "STATUS_ERR = 500\n"
+            "STATUS_CIRCUIT_OPEN = 503\n"
+            "STATUS_TIMEOUT = 504\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class EndpointInfo:\n"
+            "    service: str\n"
+            "    region: str\n"
+            "    version: str = 'v1'\n"
+            "    weight: int = 100\n"
+            "\n"
+            "    def canonical_uri(self) -> str:\n"
+            '        return f"mesh://{self.region}/{self.service}/{self.version}"\n'
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class HeaderMap:\n"
+            "    items: dict[str, str] = field(default_factory=dict)\n"
+            "\n"
+            "    def canonicalize(self) -> dict[str, str]:\n"
+            "        return {k.strip().lower(): v.strip() for k, v in sorted(self.items.items())}\n"
+            "\n"
+            "    def get_ci(self, key: str, default: str | None = None) -> str | None:\n"
+            "        target = key.strip().lower()\n"
+            "        for k, v in self.items.items():\n"
+            "            if k.strip().lower() == target:\n"
+            "                return v\n"
+            "        return default\n"
+            "\n"
+            "\n"
+            "def compute_payload_digest(payload: dict[str, Any]) -> str:\n"
+            '    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")\n'
+            "    return hashlib.sha256(encoded).hexdigest()[:16]\n"
+            "\n"
+            + _meshflow_domain_helpers("core_types", 26)
+        ),
+        "meshflow/core/errors.py": (
+            "ERR_DEADLINE_EXCEEDED = 'ERR_DEADLINE_EXCEEDED'\n"
+            "ERR_AUTH_FAILED = 'ERR_AUTH_FAILED'\n"
+            "ERR_RATE_LIMITED = 'ERR_RATE_LIMITED'\n"
+            "ERR_CIRCUIT_OPEN = 'ERR_CIRCUIT_OPEN'\n"
+            "ERR_SCHEMA_INVALID = 'ERR_SCHEMA_INVALID'\n"
+            "ERR_ROUTE_NOT_FOUND = 'ERR_ROUTE_NOT_FOUND'\n"
+            "ERR_OUTBOX_CONFLICT = 'ERR_OUTBOX_CONFLICT'\n"
+            "ERR_INTERNAL = 'ERR_INTERNAL'\n"
+            "\n"
+            "RETRYABLE_ERROR_CODES = frozenset({\n"
+            "    ERR_RATE_LIMITED,\n"
+            "    ERR_CIRCUIT_OPEN,\n"
+            "    ERR_INTERNAL,\n"
+            "})\n"
+            "\n"
+            "\n"
+            "class MeshFlowError(Exception):\n"
+            "    def __init__(self, code: str, message: str) -> None:\n"
+            "        super().__init__(message)\n"
+            "        self.code = code\n"
+            "\n"
+            "\n"
+            "def is_retryable_code(code: str | None) -> bool:\n"
+            "    return code in RETRYABLE_ERROR_CODES\n"
+            "\n"
+            + _meshflow_domain_helpers("core_errors", 26)
+        ),
+        "meshflow/core/clock.py": (
+            "class ManualClock:\n"
+            "    def __init__(self, initial_ms: int = 1_000_000) -> None:\n"
+            "        self._now_ms = int(initial_ms)\n"
+            "\n"
+            "    def now_ms(self) -> int:\n"
+            "        return self._now_ms\n"
+            "\n"
+            "    def advance_ms(self, delta_ms: int) -> int:\n"
+            "        if delta_ms < 0:\n"
+            '            raise ValueError("delta_ms must be non-negative")\n'
+            "        self._now_ms += int(delta_ms)\n"
+            "        return self._now_ms\n"
+            "\n"
+            "\n"
+            "class SlidingWindowCounter:\n"
+            "    def __init__(self, window_ms: int = 60_000) -> None:\n"
+            "        self.window_ms = window_ms\n"
+            "        self._events: list[tuple[int, float]] = []\n"
+            "\n"
+            "    def record(self, ts_ms: int, value: float) -> None:\n"
+            "        self._events.append((ts_ms, value))\n"
+            "\n"
+            "    def prune(self, now_ms: int) -> None:\n"
+            "        cutoff = now_ms - self.window_ms\n"
+            "        self._events = [(t, v) for t, v in self._events if t >= cutoff]\n"
+            "\n"
+            "    def percentile(self, now_ms: int, pct: float) -> float:\n"
+            "        self.prune(now_ms)\n"
+            "        if not self._events:\n"
+            "            return 0.0\n"
+            "        vals = sorted(v for _, v in self._events)\n"
+            "        idx = min(len(vals) - 1, max(0, int(round((pct / 100.0) * (len(vals) - 1)))))\n"
+            "        return vals[idx]\n"
+            "\n"
+            + _meshflow_domain_helpers("core_clock", 26)
+        ),
+        "meshflow/core/outbox.py": (
+            "from dataclasses import dataclass\n"
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class OutboxRecord:\n"
+            "    record_id: str\n"
+            "    topic: str\n"
+            "    payload: dict[str, Any]\n"
+            "    trace_id: str\n"
+            "\n"
+            "\n"
+            "class TransactionalOutbox:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._records: list[OutboxRecord] = []\n"
+            "        self._seen_ids: set[str] = set()\n"
+            "\n"
+            "    def stage(self, record: OutboxRecord) -> None:\n"
+            "        if record.record_id in self._seen_ids:\n"
+            '            raise ValueError(f"duplicate outbox record: {record.record_id}")\n'
+            "        self._seen_ids.add(record.record_id)\n"
+            "        self._records.append(record)\n"
+            "\n"
+            "    def pending(self) -> list[OutboxRecord]:\n"
+            "        return list(self._records)\n"
+            "\n"
+            "    def snapshot(self) -> tuple[list[OutboxRecord], set[str]]:\n"
+            "        return (list(self._records), set(self._seen_ids))\n"
+            "\n"
+            "    def restore(self, snap: tuple[list[OutboxRecord], set[str]]) -> None:\n"
+            "        recs, seen = snap\n"
+            "        self._records = list(recs)\n"
+            "        self._seen_ids = set(seen)\n"
+            "\n"
+            "    def drain(self) -> list[OutboxRecord]:\n"
+            "        out = list(self._records)\n"
+            "        self._records.clear()\n"
+            "        return out\n"
+            "\n"
+            + _meshflow_domain_helpers("core_outbox", 26)
+        ),
+        "meshflow/codecs/__init__.py": (
+            "from .binary_codec import BinaryFrameCodec\n"
+            "from .json_codec import JsonCodec\n"
+            "from .wire_schema import FieldRule, SchemaRegistry\n"
+            '__all__ = ["BinaryFrameCodec", "FieldRule", "JsonCodec", "SchemaRegistry"]\n'
+        ),
+        "meshflow/codecs/json_codec.py": (
+            "import json\n"
+            "from typing import Any\n"
+            "from ..core.types import STATUS_OK\n"
+            "\n"
+            "\n"
+            "class JsonCodec:\n"
+            "    def encode_call(self, payload: dict[str, Any], meta: dict[str, Any]) -> str:\n"
+            '        return json.dumps({"payload": payload, "meta": meta}, sort_keys=True)\n'
+            "\n"
+            "    def decode_response(self, raw: str) -> tuple[int, dict[str, Any]]:\n"
+            "        obj = json.loads(raw)\n"
+            '        return int(obj.get("status", STATUS_OK)), dict(obj.get("data") or {})\n'
+            "\n"
+            "    def redact_keys(self, payload: dict[str, Any], sensitive: set[str]) -> dict[str, Any]:\n"
+            '        return {k: ("***" if k in sensitive else v) for k, v in payload.items()}\n'
+            "\n"
+            + _meshflow_domain_helpers("codecs_json", 26)
+        ),
+        "meshflow/codecs/binary_codec.py": (
+            "import json\n"
+            "import struct\n"
+            "import zlib\n"
+            "from typing import Any\n"
+            "from ..core.types import STATUS_OK\n"
+            "\n"
+            "_HDR = struct.Struct('>II')\n"
+            "\n"
+            "\n"
+            "class BinaryFrameCodec:\n"
+            "    def pack_call(self, payload: dict[str, Any], meta: dict[str, Any]) -> bytes:\n"
+            '        body = json.dumps({"payload": payload, "meta": meta}, sort_keys=True).encode("utf-8")\n'
+            "        crc = zlib.crc32(body) & 0xFFFFFFFF\n"
+            "        return _HDR.pack(len(body), crc) + body\n"
+            "\n"
+            "    def unpack_reply(self, blob: bytes) -> tuple[int, dict[str, Any]]:\n"
+            "        if len(blob) < _HDR.size:\n"
+            '            raise ValueError("truncated binary frame")\n'
+            "        length, expected_crc = _HDR.unpack_from(blob, 0)\n"
+            "        body = blob[_HDR.size : _HDR.size + length]\n"
+            "        if len(body) != length or (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:\n"
+            '            raise ValueError("corrupt binary frame")\n'
+            '        obj = json.loads(body.decode("utf-8"))\n'
+            '        return int(obj.get("status", STATUS_OK)), dict(obj.get("data") or {})\n'
+            "\n"
+            + _meshflow_domain_helpers("codecs_binary", 26)
+        ),
+        "meshflow/codecs/wire_schema.py": (
+            "from dataclasses import dataclass\n"
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class FieldRule:\n"
+            "    name: str\n"
+            "    expected_type: type\n"
+            "    required: bool = True\n"
+            "\n"
+            "\n"
+            "class SchemaRegistry:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._schemas: dict[str, list[FieldRule]] = {}\n"
+            "\n"
+            "    def register(self, key: str, rules: list[FieldRule]) -> None:\n"
+            "        self._schemas[key] = list(rules)\n"
+            "\n"
+            "    def validate(self, key: str, payload: dict[str, Any]) -> list[str]:\n"
+            "        rules = self._schemas.get(key, [])\n"
+            "        errors: list[str] = []\n"
+            "        for rule in rules:\n"
+            "            if rule.name not in payload:\n"
+            "                if rule.required:\n"
+            '                    errors.append(f"missing:{rule.name}")\n'
+            "                continue\n"
+            "            if not isinstance(payload[rule.name], rule.expected_type):\n"
+            '                errors.append(f"type:{rule.name}")\n'
+            "        return errors\n"
+            "\n"
+            + _meshflow_domain_helpers("codecs_schema", 26)
+        ),
+        "meshflow/transports/__init__.py": (
+            "from .http_bridge import HttpBridgeTransport\n"
+            "from .inproc import InProcTransport\n"
+            "from .retry_transport import RetryTransport\n"
+            '__all__ = ["HttpBridgeTransport", "InProcTransport", "RetryTransport"]\n'
+        ),
+        "meshflow/transports/inproc.py": (
+            "from typing import Any, Callable\n"
+            "from ..core.errors import ERR_ROUTE_NOT_FOUND\n"
+            "from ..core.types import STATUS_NOT_FOUND\n"
+            "\n"
+            "\n"
+            "class InProcTransport:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._handlers: dict[str, Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]]] = {}\n"
+            "        self.sent_count = 0\n"
+            "\n"
+            "    def register(self, service: str, handler: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]]) -> None:\n"
+            "        self._handlers[service] = handler\n"
+            "\n"
+            "    def send(self, service: str, payload: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+            "        self.sent_count += 1\n"
+            "        handler = self._handlers.get(service)\n"
+            "        if handler is None:\n"
+            '            return (STATUS_NOT_FOUND, {"error": ERR_ROUTE_NOT_FOUND})\n'
+            "        return handler(payload, meta)\n"
+            "\n"
+            + _meshflow_domain_helpers("transport_inproc", 26)
+        ),
+        "meshflow/transports/http_bridge.py": (
+            "from typing import Any\n"
+            "from .inproc import InProcTransport\n"
+            "\n"
+            "\n"
+            "class HttpBridgeTransport:\n"
+            "    def __init__(self, backend: InProcTransport) -> None:\n"
+            "        self.backend = backend\n"
+            "        self.bridged_requests = 0\n"
+            "\n"
+            "    def send(self, service: str, payload: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+            "        self.bridged_requests += 1\n"
+            "        return self.backend.send(service, payload, meta)\n"
+            "\n"
+            "    def parse_query_string(self, qs: str) -> dict[str, str]:\n"
+            "        out: dict[str, str] = {}\n"
+            '        for part in qs.lstrip("?").split("&"):\n'
+            '            if "=" in part:\n'
+            '                k, v = part.split("=", 1)\n'
+            "                out[k] = v\n"
+            "        return out\n"
+            "\n"
+            + _meshflow_domain_helpers("transport_http", 26)
+        ),
+        "meshflow/transports/retry_transport.py": (
+            "from typing import Any\n"
+            "from ..core.clock import ManualClock\n"
+            "from ..core.types import STATUS_ERR, STATUS_OK\n"
+            "\n"
+            "\n"
+            "class RetryTransport:\n"
+            "    def __init__(self, inner: Any, *, clock: ManualClock, max_retries: int = 2, backoff_ms: int = 10) -> None:\n"
+            "        self.inner = inner\n"
+            "        self.clock = clock\n"
+            "        self.max_retries = max_retries\n"
+            "        self.backoff_ms = backoff_ms\n"
+            "        self.attempts = 0\n"
+            "\n"
+            "    def send(self, service: str, payload: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+            "        last = (STATUS_ERR, {})\n"
+            "        for attempt in range(self.max_retries + 1):\n"
+            "            self.attempts += 1\n"
+            "            last = self.inner.send(service, payload, meta)\n"
+            "            if last[0] == STATUS_OK:\n"
+            "                return last\n"
+            "            if attempt < self.max_retries:\n"
+            "                self.clock.advance_ms(self.backoff_ms)\n"
+            "        return last\n"
+            "\n"
+            + _meshflow_domain_helpers("transport_retry", 26)
+        ),
+        "meshflow/middleware/__init__.py": (
+            "from .audit import AuditMiddleware\n"
+            "from .auth import AuthMiddleware\n"
+            "from .circuit_breaker import CircuitBreakerMiddleware\n"
+            "from .deadline import DeadlineMiddleware\n"
+            "from .rate_limit import RateLimitMiddleware\n"
+            "__all__ = [\n"
+            '    "AuditMiddleware",\n'
+            '    "AuthMiddleware",\n'
+            '    "CircuitBreakerMiddleware",\n'
+            '    "DeadlineMiddleware",\n'
+            '    "RateLimitMiddleware",\n'
+            "]\n"
+        ),
+        "meshflow/middleware/auth.py": (
+            "from typing import Any, Callable\n"
+            "from ..core.errors import ERR_AUTH_FAILED\n"
+            "from ..core.types import STATUS_REJECTED\n"
+            "\n"
+            "\n"
+            "class AuthMiddleware:\n"
+            "    def __init__(self, allowed_tenants: set[str], valid_tokens: set[str]) -> None:\n"
+            "        self.allowed_tenants = set(allowed_tenants)\n"
+            "        self.valid_tokens = set(valid_tokens)\n"
+            "\n"
+            "    def __call__(\n"
+            "        self,\n"
+            "        payload: dict[str, Any],\n"
+            "        meta: dict[str, Any],\n"
+            "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+            "    ) -> tuple[int, dict[str, Any]]:\n"
+            '        tenant = meta.get("tenant_id", "")\n'
+            '        token = meta.get("auth_token", "")\n'
+            "        if tenant not in self.allowed_tenants or token not in self.valid_tokens:\n"
+            '            return (STATUS_REJECTED, {"error": ERR_AUTH_FAILED})\n'
+            "        return next_fn(payload, meta)\n"
+            "\n"
+            "    def has_scope(self, granted: set[str], required: str) -> bool:\n"
+            '        return "*" in granted or required in granted\n'
+            "\n"
+            + _meshflow_domain_helpers("mw_auth", 26)
+        ),
+        "meshflow/middleware/rate_limit.py": (
+            "from typing import Any, Callable\n"
+            "from ..core.errors import ERR_RATE_LIMITED\n"
+            "from ..core.types import STATUS_RATE_LIMITED\n"
+            "\n"
+            "\n"
+            "class RateLimitMiddleware:\n"
+            "    def __init__(self, max_per_tenant: int = 10) -> None:\n"
+            "        self.max_per_tenant = max_per_tenant\n"
+            "        self._counts: dict[str, int] = {}\n"
+            "\n"
+            "    def __call__(\n"
+            "        self,\n"
+            "        payload: dict[str, Any],\n"
+            "        meta: dict[str, Any],\n"
+            "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+            "    ) -> tuple[int, dict[str, Any]]:\n"
+            '        tenant = str(meta.get("tenant_id", "default"))\n'
+            "        used = self._counts.get(tenant, 0)\n"
+            "        if used >= self.max_per_tenant:\n"
+            '            return (STATUS_RATE_LIMITED, {"error": ERR_RATE_LIMITED})\n'
+            "        self._counts[tenant] = used + 1\n"
+            "        return next_fn(payload, meta)\n"
+            "\n"
+            "    def remaining(self, tenant: str) -> int:\n"
+            "        return max(0, self.max_per_tenant - self._counts.get(tenant, 0))\n"
+            "\n"
+            + _meshflow_domain_helpers("mw_ratelimit", 26)
+        ),
+        "meshflow/middleware/deadline.py": (
+            "from typing import Any, Callable\n"
+            "from ..core.clock import ManualClock\n"
+            "from ..core.errors import ERR_DEADLINE_EXCEEDED\n"
+            "from ..core.types import STATUS_TIMEOUT\n"
+            "\n"
+            "\n"
+            "class DeadlineMiddleware:\n"
+            "    def __init__(self, clock: ManualClock, max_hop_ms: int | None = None) -> None:\n"
+            "        self.clock = clock\n"
+            "        self.max_hop_ms = max_hop_ms\n"
+            "\n"
+            "    def __call__(\n"
+            "        self,\n"
+            "        payload: dict[str, Any],\n"
+            "        meta: dict[str, Any],\n"
+            "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+            "    ) -> tuple[int, dict[str, Any]]:\n"
+            '        deadline_ms = int(meta.get("deadline_ms", self.clock.now_ms() + 1000))\n'
+            "        if self.clock.now_ms() >= deadline_ms:\n"
+            '            return (STATUS_TIMEOUT, {"error": ERR_DEADLINE_EXCEEDED})\n'
+            "        return next_fn(payload, meta)\n"
+            "\n"
+            + _meshflow_domain_helpers("mw_deadline", 26)
+        ),
+        "meshflow/middleware/circuit_breaker.py": (
+            "from typing import Any, Callable\n"
+            "from ..core.errors import ERR_CIRCUIT_OPEN\n"
+            "from ..core.types import STATUS_CIRCUIT_OPEN, STATUS_OK\n"
+            "\n"
+            "\n"
+            "class CircuitBreakerMiddleware:\n"
+            "    def __init__(self, failure_threshold: int = 3) -> None:\n"
+            "        self.failure_threshold = failure_threshold\n"
+            "        self.consecutive_failures = 0\n"
+            "        self.is_open = False\n"
+            "\n"
+            "    def __call__(\n"
+            "        self,\n"
+            "        payload: dict[str, Any],\n"
+            "        meta: dict[str, Any],\n"
+            "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+            "    ) -> tuple[int, dict[str, Any]]:\n"
+            "        if self.is_open:\n"
+            '            return (STATUS_CIRCUIT_OPEN, {"error": ERR_CIRCUIT_OPEN})\n'
+            "        code, data = next_fn(payload, meta)\n"
+            "        if code == STATUS_OK:\n"
+            "            self.consecutive_failures = 0\n"
+            "        else:\n"
+            "            self.consecutive_failures += 1\n"
+            "            if self.consecutive_failures >= self.failure_threshold:\n"
+            "                self.is_open = True\n"
+            "        return (code, data)\n"
+            "\n"
+            "    def reset(self) -> None:\n"
+            "        self.consecutive_failures = 0\n"
+            "        self.is_open = False\n"
+            "\n"
+            + _meshflow_domain_helpers("mw_circuit", 26)
+        ),
+        "meshflow/middleware/audit.py": (
+            "from typing import Any, Callable\n"
+            "\n"
+            "\n"
+            "class AuditMiddleware:\n"
+            "    def __init__(self) -> None:\n"
+            "        self.entries: list[dict[str, Any]] = []\n"
+            "\n"
+            "    def __call__(\n"
+            "        self,\n"
+            "        payload: dict[str, Any],\n"
+            "        meta: dict[str, Any],\n"
+            "        next_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],\n"
+            "    ) -> tuple[int, dict[str, Any]]:\n"
+            "        code, data = next_fn(payload, meta)\n"
+            "        self.entries.append({\n"
+            '            "trace_id": meta.get("trace_id", ""),\n'
+            '            "tenant_id": meta.get("tenant_id", ""),\n'
+            '            "status": code,\n'
+            "        })\n"
+            "        return (code, data)\n"
+            "\n"
+            "    def scrub_fields(self, record: dict[str, Any], fields: set[str]) -> dict[str, Any]:\n"
+            '        return {k: ("[REDACTED]" if k in fields else v) for k, v in record.items()}\n'
+            "\n"
+            + _meshflow_domain_helpers("mw_audit", 26)
+        ),
+        "meshflow/routing/__init__.py": (
+            "from .dispatcher import RpcDispatcher\n"
+            "from .table import RouteEntry, RoutingTable\n"
+            '__all__ = ["RouteEntry", "RoutingTable", "RpcDispatcher"]\n'
+        ),
+        "meshflow/routing/table.py": (
+            "from dataclasses import dataclass\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class RouteEntry:\n"
+            "    prefix: str\n"
+            "    service: str\n"
+            "    weight: int = 100\n"
+            "\n"
+            "\n"
+            "class RoutingTable:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._routes: list[RouteEntry] = []\n"
+            "\n"
+            "    def add_route(self, entry: RouteEntry) -> None:\n"
+            "        self._routes.append(entry)\n"
+            "\n"
+            "    def resolve(self, path: str) -> RouteEntry | None:\n"
+            "        matches = [r for r in self._routes if path.startswith(r.prefix)]\n"
+            "        if not matches:\n"
+            "            return None\n"
+            "        matches.sort(key=lambda r: (-len(r.prefix), -r.weight, r.service))\n"
+            "        return matches[0]\n"
+            "\n"
+            + _meshflow_domain_helpers("routing_table", 26)
+        ),
+        "meshflow/routing/dispatcher.py": (
+            "from typing import Any, Callable\n"
+            "from ..core.outbox import TransactionalOutbox\n"
+            "from ..storage.ledger_store import LedgerStore\n"
+            "\n"
+            "\n"
+            "class RpcDispatcher:\n"
+            "    def __init__(\n"
+            "        self,\n"
+            "        transport: Any,\n"
+            "        *,\n"
+            "        middlewares: list[Callable[..., Any]] | None = None,\n"
+            "        outbox: TransactionalOutbox | None = None,\n"
+            "        ledger: LedgerStore | None = None,\n"
+            "        exporter: Any | None = None,\n"
+            "    ) -> None:\n"
+            "        self.transport = transport\n"
+            "        self.middlewares = list(middlewares or [])\n"
+            "        self.outbox = outbox\n"
+            "        self.ledger = ledger\n"
+            "        self.exporter = exporter\n"
+            "\n"
+            "    def dispatch(self, service: str, payload: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+            "        def _terminal(p: dict[str, Any], m: dict[str, Any]) -> tuple[int, dict[str, Any]]:\n"
+            "            return self.transport.send(service, p, m)\n"
+            "\n"
+            "        chain: Callable[[dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]] = _terminal\n"
+            "        for mw in reversed(self.middlewares):\n"
+            "            nxt = chain\n"
+            "            chain = lambda p, m, _mw=mw, _nxt=nxt: _mw(p, m, _nxt)\n"
+            "        res = chain(payload, meta)\n"
+            "        if self.exporter is not None:\n"
+            "            self.exporter.record(service, res[0])\n"
+            "        return res\n"
+            "\n"
+            + _meshflow_domain_helpers("routing_dispatch", 26)
+        ),
+        "meshflow/storage/__init__.py": (
+            "from .ledger_store import LedgerStore\n"
+            '__all__ = ["LedgerStore"]\n'
+        ),
+        "meshflow/storage/ledger_store.py": (
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "class LedgerStore:\n"
+            "    def __init__(self, initial: dict[str, int] | None = None) -> None:\n"
+            "        self._balances: dict[str, int] = dict(initial or {})\n"
+            "        self._applied: set[str] = set()\n"
+            "\n"
+            "    def debit(self, account: str, amount: int, tx_id: str) -> None:\n"
+            "        if tx_id in self._applied:\n"
+            "            return\n"
+            "        self._balances[account] = self._balances.get(account, 0) - amount\n"
+            "        self._applied.add(tx_id)\n"
+            "\n"
+            "    def balance(self, account: str) -> int:\n"
+            "        return self._balances.get(account, 0)\n"
+            "\n"
+            "    def snapshot(self) -> tuple[dict[str, int], set[str]]:\n"
+            "        return (dict(self._balances), set(self._applied))\n"
+            "\n"
+            "    def restore(self, snap: tuple[dict[str, int], set[str]]) -> None:\n"
+            "        bal, applied = snap\n"
+            "        self._balances = dict(bal)\n"
+            "        self._applied = set(applied)\n"
+            "\n"
+            + _meshflow_domain_helpers("storage_ledger", 26)
+        ),
+        "meshflow/exporters/__init__.py": (
+            "from .metrics_exporter import MetricsExporter\n"
+            '__all__ = ["MetricsExporter"]\n'
+        ),
+        "meshflow/exporters/metrics_exporter.py": (
+            "from collections import Counter\n"
+            "\n"
+            "\n"
+            "class MetricsExporter:\n"
+            "    def __init__(self) -> None:\n"
+            "        self.counts: Counter[tuple[str, str]] = Counter()\n"
+            "\n"
+            "    def record(self, service: str, status: object) -> None:\n"
+            "        self.counts[(service, str(status))] += 1\n"
+            "\n"
+            "    def format_prometheus(self) -> str:\n"
+            "        lines = []\n"
+            "        for (svc, st), cnt in sorted(self.counts.items()):\n"
+            '            lines.append(f\'meshflow_rpc_total{{service="{svc}",status="{st}"}} {cnt}\')\n'
+            '        return "\\n".join(lines)\n'
+            "\n"
+            + _meshflow_domain_helpers("exporters_metrics", 26)
+        ),
+        "tests/test_meshflow.py": (
+            "import unittest\n"
+            "from meshflow.codecs import BinaryFrameCodec, FieldRule, JsonCodec, SchemaRegistry\n"
+            "from meshflow.core.clock import ManualClock, SlidingWindowCounter\n"
+            "from meshflow.core.outbox import OutboxRecord, TransactionalOutbox\n"
+            "from meshflow.core.types import EndpointInfo, HeaderMap, STATUS_OK, compute_payload_digest, core_types_module_signature\n"
+            "from meshflow.exporters import MetricsExporter\n"
+            "from meshflow.middleware import AuditMiddleware, AuthMiddleware\n"
+            "from meshflow.routing import RouteEntry, RoutingTable, RpcDispatcher\n"
+            "from meshflow.storage import LedgerStore\n"
+            "from meshflow.transports import InProcTransport\n"
+            "\n"
+            "\n"
+            "class TestMeshFlowBaseline(unittest.TestCase):\n"
+            "    def test_legacy_dispatch_and_domain_helpers(self) -> None:\n"
+            "        tr = InProcTransport()\n"
+            '        tr.register("billing", lambda p, m: (STATUS_OK, {"echo": p["x"]}))\n'
+            '        auth = AuthMiddleware({"t1"}, {"tok1"})\n'
+            "        audit = AuditMiddleware()\n"
+            "        exp = MetricsExporter()\n"
+            "        disp = RpcDispatcher(tr, middlewares=[auth, audit], exporter=exp)\n"
+            '        code, data = disp.dispatch("billing", {"x": 7}, {"tenant_id": "t1", "auth_token": "tok1", "trace_id": "tr1"})\n'
+            "        self.assertEqual(code, STATUS_OK)\n"
+            '        self.assertEqual(data["echo"], 7)\n'
+            '        self.assertEqual(core_types_module_signature(), "meshflow.core_types:v1:26")\n'
+            '        self.assertEqual(EndpointInfo("billing", "us-east").canonical_uri(), "mesh://us-east/billing/v1")\n'
+            '        self.assertEqual(HeaderMap({"X-Auth": "abc"}).get_ci("x-auth"), "abc")\n'
+            '        self.assertEqual(len(compute_payload_digest({"a": 1})), 16)\n'
+            "        reg = SchemaRegistry()\n"
+            '        reg.register("pay", [FieldRule("amount", int)])\n'
+            '        self.assertEqual(reg.validate("pay", {"amount": 100}), [])\n'
+            "        rt = RoutingTable()\n"
+            '        rt.add_route(RouteEntry("/v1/pay", "billing", 100))\n'
+            '        self.assertEqual(rt.resolve("/v1/pay/charge").service, "billing")\n'
+            "        swc = SlidingWindowCounter(1000)\n"
+            "        swc.record(100, 12.0)\n"
+            "        self.assertEqual(swc.percentile(200, 50), 12.0)\n"
+            "\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    unittest.main()\n"
+        ),
+    }
+    return files
+
+
+K9_PROMPT = (
+    "Migrate the cross-cutting RPC dispatch, codec, transport, middleware, and exporter contract across `meshflow/` "
+    "from legacy `(payload: dict, meta: dict) -> tuple[int, dict]` to strongly-typed frozen dataclasses while "
+    "preserving all existing domain helper functions and classes in every module:\n"
+    "1. In `meshflow/core/types.py`, add:\n"
+    "   - `RpcStatus(Enum)` with values `OK='ok'`, `ERROR='error'`, `TIMEOUT='timeout'`, `REJECTED='rejected'`, `RATE_LIMITED='rate_limited'`, `CIRCUIT_OPEN='circuit_open'`, `NOT_FOUND='not_found'`.\n"
+    "   - `@dataclass(frozen=True) class RequestContext(trace_id: str, tenant_id: str, deadline_ms: int, headers: tuple[tuple[str, str], ...] = ())` with `header(name, default=None)` (case-insensitive) and `with_deadline(deadline_ms)`.\n"
+    "   - `@dataclass(frozen=True) class RpcFrame(service: str, method: str, payload: dict[str, Any], ctx: RequestContext)`.\n"
+    "   - `@dataclass(frozen=True) class RpcOutcome(status: RpcStatus, data: dict[str, Any] | None = None, error_code: str | None = None, retryable: bool = False)`.\n"
+    "   Re-export `RpcStatus`, `RequestContext`, `RpcFrame`, `RpcOutcome`, and `RpcDispatcher` from `meshflow/__init__.py` and `meshflow/core/__init__.py`.\n"
+    "2. Update `JsonCodec` (`encode_frame(frame) -> str`, `decode_outcome(raw) -> RpcOutcome`) and `BinaryFrameCodec` (`pack_frame(frame) -> bytes`, `unpack_outcome(blob) -> RpcOutcome`).\n"
+    "3. Update `InProcTransport`, `HttpBridgeTransport`, and `RetryTransport` to accept `RpcFrame` and return `RpcOutcome`. `RetryTransport.send(frame)` must retry up to `max_retries` ONLY when `outcome.retryable` is True and `clock.now_ms() < frame.ctx.deadline_ms`, returning `RpcOutcome(RpcStatus.TIMEOUT, error_code=ERR_DEADLINE_EXCEEDED, retryable=False)` if the deadline expires before a retry.\n"
+    "4. Update all 5 middlewares (`AuthMiddleware`, `RateLimitMiddleware`, `DeadlineMiddleware`, `CircuitBreakerMiddleware`, `AuditMiddleware`) to `__call__(self, frame: RpcFrame, next_fn) -> RpcOutcome`: short-circuit on rejection/rate-limit/timeout/open-circuit, propagate clamped `max_hop_ms` deadlines via `frame.ctx.with_deadline(...)` in `DeadlineMiddleware`, and record `(trace_id, tenant_id, service, method, status.value, error_code)` in `AuditMiddleware`.\n"
+    "5. Update `RpcDispatcher.dispatch(frame: RpcFrame) -> RpcOutcome` to snapshot attached `outbox` and `ledger` before execution and roll both back atomically on any non-`RpcStatus.OK` outcome. Update `MetricsExporter.record(frame, outcome)`.\n"
+    "6. Update `tests/test_meshflow.py` and add unit tests verifying deadline propagation, middleware short-circuiting, retryable vs non-retryable retries, and transactional outbox/ledger rollback. Verify with `python3 -m unittest discover -s tests -v`."
+)
+
+K9_HIDDEN_TEST = """import unittest
+from dataclasses import FrozenInstanceError
+from meshflow import (
+    ERR_AUTH_FAILED,
+    ERR_DEADLINE_EXCEEDED,
+    ERR_INTERNAL,
+    ERR_RATE_LIMITED,
+    ManualClock,
+    OutboxRecord,
+    RequestContext,
+    RpcDispatcher,
+    RpcFrame,
+    RpcOutcome,
+    RpcStatus,
+    TransactionalOutbox,
+)
+from meshflow.codecs import BinaryFrameCodec, JsonCodec
+from meshflow.codecs.json_codec import codecs_json_module_signature
+from meshflow.core.types import EndpointInfo, HeaderMap, core_types_module_signature
+from meshflow.exporters import MetricsExporter
+from meshflow.exporters.metrics_exporter import exporters_metrics_module_signature
+from meshflow.middleware import (
+    AuditMiddleware,
+    AuthMiddleware,
+    CircuitBreakerMiddleware,
+    DeadlineMiddleware,
+    RateLimitMiddleware,
+)
+from meshflow.middleware.auth import mw_auth_module_signature
+from meshflow.routing.table import routing_table_module_signature
+from meshflow.storage import LedgerStore
+from meshflow.storage.ledger_store import storage_ledger_module_signature
+from meshflow.transports import HttpBridgeTransport, InProcTransport, RetryTransport
+from meshflow.transports.inproc import transport_inproc_module_signature
+
+
+class TestMeshFlowHidden(unittest.TestCase):
+    def test_frozen_contract_and_preserved_helpers(self) -> None:
+        ctx = RequestContext("tr-1", "acme", 5000, (("X-Auth-Token", "secret"),))
+        self.assertEqual(ctx.header("x-auth-token"), "secret")
+        with self.assertRaises(FrozenInstanceError):
+            ctx.tenant_id = "other"  # type: ignore[misc]
+        self.assertEqual(core_types_module_signature(), "meshflow.core_types:v1:26")
+        self.assertEqual(codecs_json_module_signature(), "meshflow.codecs_json:v1:26")
+        self.assertEqual(transport_inproc_module_signature(), "meshflow.transport_inproc:v1:26")
+        self.assertEqual(mw_auth_module_signature(), "meshflow.mw_auth:v1:26")
+        self.assertEqual(routing_table_module_signature(), "meshflow.routing_table:v1:26")
+        self.assertEqual(storage_ledger_module_signature(), "meshflow.storage_ledger:v1:26")
+        self.assertEqual(exporters_metrics_module_signature(), "meshflow.exporters_metrics:v1:26")
+        self.assertEqual(EndpointInfo("pay", "eu").canonical_uri(), "mesh://eu/pay/v1")
+        self.assertEqual(HeaderMap({"A": "1"}).get_ci("a"), "1")
+
+    def test_codecs_roundtrip_frame_and_outcome(self) -> None:
+        ctx = RequestContext("tr-2", "acme", 9000, (("X-Auth", "tok"),))
+        frame = RpcFrame("billing", "charge", {"cents": 500}, ctx)
+        jc = JsonCodec()
+        encoded = jc.encode_frame(frame)
+        self.assertIn("billing", encoded)
+        bc = BinaryFrameCodec()
+        packed = bc.pack_frame(frame)
+        self.assertGreater(len(packed), 16)
+
+    def test_deadline_propagation_and_short_circuit(self) -> None:
+        clk = ManualClock(1000)
+        seen_deadlines: list[int] = []
+        tr = InProcTransport()
+
+        def handler(frame: RpcFrame) -> RpcOutcome:
+            seen_deadlines.append(frame.ctx.deadline_ms)
+            return RpcOutcome(RpcStatus.OK, data={"ok": True})
+
+        tr.register("orders", handler)
+        auth = AuthMiddleware({"acme"}, {"tok-ok"})
+        dl = DeadlineMiddleware(clk, max_hop_ms=250)
+        audit = AuditMiddleware()
+        disp = RpcDispatcher(tr, middlewares=[auth, dl, audit])
+
+        # Valid call clamps deadline to now + 250 = 1250
+        f_ok = RpcFrame("orders", "create", {}, RequestContext("tr-a", "acme", 5000, (("X-Auth-Token", "tok-ok"),)))
+        out = disp.dispatch(f_ok)
+        self.assertEqual(out.status, RpcStatus.OK)
+        self.assertEqual(seen_deadlines, [1250])
+
+        # Bad auth short-circuits without hitting handler
+        f_bad = RpcFrame("orders", "create", {}, RequestContext("tr-b", "evil", 5000, (("X-Auth-Token", "tok-ok"),)))
+        out_bad = disp.dispatch(f_bad)
+        self.assertEqual(out_bad.status, RpcStatus.REJECTED)
+        self.assertEqual(out_bad.error_code, ERR_AUTH_FAILED)
+        self.assertEqual(len(seen_deadlines), 1)
+
+        # Expired deadline short-circuits
+        f_exp = RpcFrame("orders", "create", {}, RequestContext("tr-c", "acme", 900, (("X-Auth-Token", "tok-ok"),)))
+        out_exp = disp.dispatch(f_exp)
+        self.assertEqual(out_exp.status, RpcStatus.TIMEOUT)
+        self.assertEqual(out_exp.error_code, ERR_DEADLINE_EXCEEDED)
+        self.assertEqual(len(seen_deadlines), 1)
+
+    def test_retry_transport_and_transactional_rollback(self) -> None:
+        clk = ManualClock(2000)
+        tr = InProcTransport()
+        outbox = TransactionalOutbox()
+        ledger = LedgerStore({"acme": 1000})
+        exp = MetricsExporter()
+        calls = {"n": 0}
+
+        def flaky_handler(frame: RpcFrame) -> RpcOutcome:
+            calls["n"] += 1
+            outbox.stage(OutboxRecord(f"rec-{calls['n']}", "events", {"n": calls["n"]}, frame.ctx.trace_id))
+            ledger.debit("acme", 200, f"tx-{calls['n']}")
+            if frame.method == "fail_non_retryable":
+                return RpcOutcome(RpcStatus.ERROR, error_code=ERR_INTERNAL, retryable=False)
+            if calls["n"] == 1:
+                return RpcOutcome(RpcStatus.ERROR, error_code=ERR_INTERNAL, retryable=True)
+            return RpcOutcome(RpcStatus.OK, data={"attempt": calls["n"]})
+
+        tr.register("ledger", flaky_handler)
+        bridge = HttpBridgeTransport(tr)
+        retry = RetryTransport(bridge, clock=clk, max_retries=2, backoff_ms=50)
+        rl = RateLimitMiddleware(max_per_tenant=10)
+        cb = CircuitBreakerMiddleware(failure_threshold=5)
+        disp = RpcDispatcher(retry, middlewares=[rl, cb], outbox=outbox, ledger=ledger, exporter=exp)
+
+        # Non-retryable failure: must not retry and must roll back outbox & ledger
+        f_fail = RpcFrame("ledger", "fail_non_retryable", {}, RequestContext("tr-f", "acme", 3000))
+        res_fail = disp.dispatch(f_fail)
+        self.assertEqual(res_fail.status, RpcStatus.ERROR)
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(outbox.pending(), [])
+        self.assertEqual(ledger.balance("acme"), 1000)
+
+        # Retryable failure on attempt 1 -> succeeds on attempt 2
+        calls["n"] = 0
+        f_ok = RpcFrame("ledger", "transfer", {}, RequestContext("tr-s", "acme", 3000))
+        res_ok = disp.dispatch(f_ok)
+        self.assertEqual(res_ok.status, RpcStatus.OK)
+        self.assertEqual(calls["n"], 2)
+        self.assertGreaterEqual(len(outbox.pending()), 1)
+        self.assertIn("meshflow_rpc_total", exp.format_prometheus())
+"""
+
+
+# --- K10: 16-File (~175 KiB) Noisy Query Engine Needle Diagnosis (Deep-Water Tier) ---
+
+
+def _qlitelab_domain_helpers(module_tag: str, count: int = 36) -> str:
+    """Generate cohesive query-engine telemetry, cost-model, and planner helpers."""
+    lines: list[str] = [
+        f"# Cost-model and diagnostic helpers for qlitelab.{module_tag}",
+        "",
+    ]
+    for idx in range(count):
+        scale = 1 + (idx % 9)
+        bias = (idx * 13 + len(module_tag) * 5) % 41
+        lines.extend([
+            f"def {module_tag}_cost_estimate_{idx:02d}(rows: int, selectivity: float = 0.25) -> float:",
+            f'    """Estimate operator cost unit for {module_tag} profile #{idx:02d}."""',
+            "    if rows <= 0:",
+            "        return 0.0",
+            "    clamped = max(0.0, min(1.0, selectivity))",
+            f"    base_cost = rows * clamped * {scale:.1f}",
+            f"    total_cost = base_cost + {bias:.1f}",
+            "    return round(max(0.0, total_cost), 3)",
+            "",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def _build_k10_files() -> dict[str, str]:
+    files: dict[str, str] = {
+        "qlitelab/__init__.py": (
+            "from .catalog import Catalog, Table\n"
+            "from .cursor import CursorToken, apply_keyset_pagination, decode_cursor, encode_cursor\n"
+            "from .errors import CatalogError, CursorError, ExecutionError, LexError, ParseError, PlanError, QueryError\n"
+            "from .executor import QueryEngine\n"
+            "from .types import ColumnDef, ColumnType, TableSchema\n"
+            "__all__ = [\n"
+            '    "Catalog",\n'
+            '    "CatalogError",\n'
+            '    "ColumnDef",\n'
+            '    "ColumnType",\n'
+            '    "CursorError",\n'
+            '    "CursorToken",\n'
+            '    "ExecutionError",\n'
+            '    "LexError",\n'
+            '    "ParseError",\n'
+            '    "PlanError",\n'
+            '    "QueryEngine",\n'
+            '    "QueryError",\n'
+            '    "Table",\n'
+            '    "TableSchema",\n'
+            '    "apply_keyset_pagination",\n'
+            '    "decode_cursor",\n'
+            '    "encode_cursor",\n'
+            "]\n"
+        ),
+        "qlitelab/errors.py": (
+            "class QueryError(Exception):\n"
+            "    pass\n\n"
+            "class LexError(QueryError):\n"
+            "    pass\n\n"
+            "class ParseError(QueryError):\n"
+            "    pass\n\n"
+            "class PlanError(QueryError):\n"
+            "    pass\n\n"
+            "class ExecutionError(QueryError):\n"
+            "    pass\n\n"
+            "class CatalogError(QueryError):\n"
+            "    pass\n\n"
+            "class CursorError(QueryError):\n"
+            "    pass\n\n"
+            + _qlitelab_domain_helpers("errors", 34)
+        ),
+        "qlitelab/types.py": (
+            "from dataclasses import dataclass\n"
+            "from enum import Enum\n"
+            "from typing import Any\n"
+            "\n"
+            "Value = int | float | str | bool | None\n"
+            "Row = dict[str, Value]\n"
+            "\n"
+            "\n"
+            "class ColumnType(Enum):\n"
+            '    INT = "int"\n'
+            '    FLOAT = "float"\n'
+            '    TEXT = "text"\n'
+            '    BOOL = "bool"\n'
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class ColumnDef:\n"
+            "    name: str\n"
+            "    col_type: ColumnType\n"
+            "    nullable: bool = True\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class TableSchema:\n"
+            "    table_name: str\n"
+            "    columns: tuple[ColumnDef, ...]\n"
+            "\n"
+            "    def column_names(self) -> tuple[str, ...]:\n"
+            "        return tuple(c.name for c in self.columns)\n"
+            "\n"
+            "    def has_column(self, name: str) -> bool:\n"
+            "        return any(c.name == name for c in self.columns)\n"
+            "\n"
+            + _qlitelab_domain_helpers("types", 34)
+        ),
+        "qlitelab/catalog.py": (
+            "from .errors import CatalogError\n"
+            "from .types import Row, TableSchema\n"
+            "\n"
+            "\n"
+            "class Table:\n"
+            "    def __init__(self, schema: TableSchema, rows: list[Row] | None = None) -> None:\n"
+            "        self.schema = schema\n"
+            "        self._rows: list[Row] = [dict(r) for r in (rows or [])]\n"
+            "\n"
+            "    def insert(self, row: Row) -> None:\n"
+            "        self._rows.append(dict(row))\n"
+            "\n"
+            "    def scan(self) -> list[Row]:\n"
+            "        return [dict(r) for r in self._rows]\n"
+            "\n"
+            "    def row_count(self) -> int:\n"
+            "        return len(self._rows)\n"
+            "\n"
+            "\n"
+            "class Catalog:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._tables: dict[str, Table] = {}\n"
+            "\n"
+            "    def register(self, table: Table) -> None:\n"
+            "        self._tables[table.schema.table_name] = table\n"
+            "\n"
+            "    def get(self, name: str) -> Table:\n"
+            "        if name not in self._tables:\n"
+            '            raise CatalogError(f"unknown table: {name}")\n'
+            "        return self._tables[name]\n"
+            "\n"
+            "    def table_names(self) -> list[str]:\n"
+            "        return sorted(self._tables)\n"
+            "\n"
+            + _qlitelab_domain_helpers("catalog", 34)
+        ),
+        "qlitelab/lexer.py": (
+            "from dataclasses import dataclass\n"
+            "from .errors import LexError\n"
+            "\n"
+            "KEYWORDS = frozenset({\n"
+            '    "SELECT", "FROM", "WHERE", "JOIN", "ON", "GROUP", "BY", "HAVING",\n'
+            '    "ORDER", "ASC", "DESC", "LIMIT", "AND", "OR", "NOT", "IS", "NULL", "AS",\n'
+            "})\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class Token:\n"
+            "    kind: str\n"
+            "    value: str\n"
+            "    pos: int\n"
+            "\n"
+            "\n"
+            "def tokenize(sql: str) -> list[Token]:\n"
+            "    tokens: list[Token] = []\n"
+            "    i, n = 0, len(sql)\n"
+            "    while i < n:\n"
+            "        ch = sql[i]\n"
+            "        if ch.isspace():\n"
+            "            i += 1\n"
+            "            continue\n"
+            "        if ch in ',().*':\n"
+            "            tokens.append(Token(ch, ch, i))\n"
+            "            i += 1\n"
+            "            continue\n"
+            "        if ch in '=<>!':\n"
+            "            if i + 1 < n and sql[i : i + 2] in ('<=', '>=', '!=', '<>'):\n"
+            '                tokens.append(Token("OP", sql[i : i + 2], i))\n'
+            "                i += 2\n"
+            "            else:\n"
+            '                tokens.append(Token("OP", ch, i))\n'
+            "                i += 1\n"
+            "            continue\n"
+            "        if ch == ':':\n"
+            "            j = i + 1\n"
+            "            while j < n and (sql[j].isalnum() or sql[j] == '_'):\n"
+            "                j += 1\n"
+            '            tokens.append(Token("PARAM", sql[i + 1 : j], i))\n'
+            "            i = j\n"
+            "            continue\n"
+            "        if ch == \"'\":\n"
+            "            j = i + 1\n"
+            "            while j < n and sql[j] != \"'\":\n"
+            "                j += 1\n"
+            "            if j >= n:\n"
+            '                raise LexError("unterminated string literal")\n'
+            '            tokens.append(Token("STR", sql[i + 1 : j], i))\n'
+            "            i = j + 1\n"
+            "            continue\n"
+            "        if ch.isdigit() or (ch == '-' and i + 1 < n and sql[i + 1].isdigit()):\n"
+            "            j = i + 1\n"
+            "            while j < n and (sql[j].isdigit() or sql[j] == '.'):\n"
+            "                j += 1\n"
+            '            tokens.append(Token("NUM", sql[i:j], i))\n'
+            "            i = j\n"
+            "            continue\n"
+            "        if ch.isalpha() or ch == '_':\n"
+            "            j = i + 1\n"
+            "            while j < n and (sql[j].isalnum() or sql[j] in ('_', '.')):\n"
+            "                j += 1\n"
+            "            word = sql[i:j]\n"
+            "            upper = word.upper()\n"
+            "            if upper in KEYWORDS:\n"
+            '                tokens.append(Token("KW", upper, i))\n'
+            "            else:\n"
+            '                tokens.append(Token("IDENT", word, i))\n'
+            "            i = j\n"
+            "            continue\n"
+            '        raise LexError(f"unexpected character {ch!r} at {i}")\n'
+            '    tokens.append(Token("EOF", "", n))\n'
+            "    return tokens\n"
+            "\n"
+            + _qlitelab_domain_helpers("lexer", 34)
+        ),
+        "qlitelab/ast_nodes.py": (
+            "from dataclasses import dataclass, field\n"
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class ColumnRef:\n"
+            "    name: str\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class LiteralExpr:\n"
+            "    value: Any\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class ParamExpr:\n"
+            "    name: str\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class BinaryExpr:\n"
+            "    op: str\n"
+            "    left: Any\n"
+            "    right: Any\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class FilterExpr:\n"
+            "    predicates: list[BinaryExpr] = field(default_factory=list)\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class AggExpr:\n"
+            "    func: str\n"
+            "    column: str\n"
+            "    alias: str\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class OrderSpec:\n"
+            "    column: str\n"
+            "    descending: bool = False\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class SelectStmt:\n"
+            "    table: str\n"
+            "    columns: list[str]\n"
+            "    where: FilterExpr | None = None\n"
+            "    group_by: list[str] = field(default_factory=list)\n"
+            "    aggregates: list[AggExpr] = field(default_factory=list)\n"
+            "    having: BinaryExpr | None = None\n"
+            "    order_by: OrderSpec | None = None\n"
+            "    limit: int | None = None\n"
+            "\n"
+            + _qlitelab_domain_helpers("ast_nodes", 34)
+        ),
+        "qlitelab/parser.py": (
+            "from typing import Any\n"
+            "from .ast_nodes import AggExpr, BinaryExpr, ColumnRef, FilterExpr, LiteralExpr, OrderSpec, ParamExpr, SelectStmt\n"
+            "from .errors import ParseError\n"
+            "from .lexer import Token, tokenize\n"
+            "\n"
+            "\n"
+            "class Parser:\n"
+            "    def __init__(self, tokens: list[Token]) -> None:\n"
+            "        self.tokens = tokens\n"
+            "        self.idx = 0\n"
+            "\n"
+            "    def peek(self) -> Token:\n"
+            "        return self.tokens[self.idx]\n"
+            "\n"
+            "    def advance(self) -> Token:\n"
+            "        tok = self.tokens[self.idx]\n"
+            "        self.idx += 1\n"
+            "        return tok\n"
+            "\n"
+            "    def expect_kw(self, kw: str) -> Token:\n"
+            "        tok = self.peek()\n"
+            '        if tok.kind != "KW" or tok.value != kw:\n'
+            '            raise ParseError(f"expected keyword {kw}, got {tok.value!r}")\n'
+            "        return self.advance()\n"
+            "\n"
+            "    def parse_value(self) -> Any:\n"
+            "        tok = self.peek()\n"
+            '        if tok.kind == "PARAM":\n'
+            "            self.advance()\n"
+            "            return ParamExpr(tok.value)\n"
+            '        if tok.kind == "NUM":\n'
+            "            self.advance()\n"
+            '            return LiteralExpr(float(tok.value) if "." in tok.value else int(tok.value))\n'
+            '        if tok.kind == "STR":\n'
+            "            self.advance()\n"
+            "            return LiteralExpr(tok.value)\n"
+            '        if tok.kind == "IDENT":\n'
+            "            self.advance()\n"
+            "            return ColumnRef(tok.value)\n"
+            '        raise ParseError(f"unexpected token in expression: {tok}")\n'
+            "\n"
+            "    def parse_predicate(self) -> BinaryExpr:\n"
+            "        left = self.parse_value()\n"
+            "        op_tok = self.advance()\n"
+            '        if op_tok.kind != "OP":\n'
+            '            raise ParseError(f"expected operator, got {op_tok}")\n'
+            "        right = self.parse_value()\n"
+            "        return BinaryExpr(op_tok.value, left, right)\n"
+            "\n"
+            "    def parse_select(self) -> SelectStmt:\n"
+            '        self.expect_kw("SELECT")\n'
+            "        cols: list[str] = []\n"
+            "        aggs: list[AggExpr] = []\n"
+            "        while True:\n"
+            "            tok = self.peek()\n"
+            '            if tok.kind == "*":\n'
+            "                self.advance()\n"
+            '                cols.append("*")\n'
+            '            elif tok.kind == "IDENT":\n'
+            "                name = self.advance().value\n"
+            '                if self.peek().kind == "(":\n'
+            "                    self.advance()\n"
+            "                    col_tok = self.advance()\n"
+            "                    self.advance()  # )\n"
+            '                    alias = f"{name.lower()}_{col_tok.value}"\n'
+            '                    if self.peek().kind == "KW" and self.peek().value == "AS":\n'
+            "                        self.advance()\n"
+            "                        alias = self.advance().value\n"
+            "                    aggs.append(AggExpr(name.upper(), col_tok.value, alias))\n"
+            "                else:\n"
+            "                    cols.append(name)\n"
+            "            else:\n"
+            '                raise ParseError(f"unexpected select item: {tok}")\n'
+            '            if self.peek().kind == ",":\n'
+            "                self.advance()\n"
+            "                continue\n"
+            "            break\n"
+            '        self.expect_kw("FROM")\n'
+            "        table = self.advance().value\n"
+            "        where: FilterExpr | None = None\n"
+            '        if self.peek().kind == "KW" and self.peek().value == "WHERE":\n'
+            "            self.advance()\n"
+            "            preds = [self.parse_predicate()]\n"
+            '            while self.peek().kind == "KW" and self.peek().value == "AND":\n'
+            "                self.advance()\n"
+            "                preds.append(self.parse_predicate())\n"
+            "            where = FilterExpr(preds)\n"
+            "        group_by: list[str] = []\n"
+            '        if self.peek().kind == "KW" and self.peek().value == "GROUP":\n'
+            "            self.advance()\n"
+            '            self.expect_kw("BY")\n'
+            "            group_by.append(self.advance().value)\n"
+            '            while self.peek().kind == ",":\n'
+            "                self.advance()\n"
+            "                group_by.append(self.advance().value)\n"
+            "        having: BinaryExpr | None = None\n"
+            '        if self.peek().kind == "KW" and self.peek().value == "HAVING":\n'
+            "            self.advance()\n"
+            "            having = self.parse_predicate()\n"
+            "        order_by: OrderSpec | None = None\n"
+            '        if self.peek().kind == "KW" and self.peek().value == "ORDER":\n'
+            "            self.advance()\n"
+            '            self.expect_kw("BY")\n'
+            "            col = self.advance().value\n"
+            "            desc = False\n"
+            '            if self.peek().kind == "KW" and self.peek().value in ("ASC", "DESC"):\n'
+            '                desc = self.advance().value == "DESC"\n'
+            "            order_by = OrderSpec(col, descending=desc)\n"
+            "        limit: int | None = None\n"
+            '        if self.peek().kind == "KW" and self.peek().value == "LIMIT":\n'
+            "            self.advance()\n"
+            "            limit = int(self.advance().value)\n"
+            "        return SelectStmt(table=table, columns=cols, where=where, group_by=group_by, aggregates=aggs, having=having, order_by=order_by, limit=limit)\n"
+            "\n"
+            "\n"
+            "def parse_sql(sql: str) -> SelectStmt:\n"
+            "    return Parser(tokenize(sql)).parse_select()\n"
+            "\n"
+            + _qlitelab_domain_helpers("parser", 32)
+        ),
+        "qlitelab/planner.py": (
+            "from dataclasses import dataclass\n"
+            "from .ast_nodes import FilterExpr, SelectStmt\n"
+            "from .parser import parse_sql\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class LogicalPlan:\n"
+            "    sql: str\n"
+            "    stmt: SelectStmt\n"
+            "    filter_expr: FilterExpr | None\n"
+            "\n"
+            "\n"
+            "class PlanCache:\n"
+            "    def __init__(self, max_entries: int = 128) -> None:\n"
+            "        self.max_entries = max_entries\n"
+            "        self._cache: dict[str, LogicalPlan] = {}\n"
+            "        self.hits = 0\n"
+            "        self.misses = 0\n"
+            "\n"
+            "    def get_or_plan(self, sql: str) -> LogicalPlan:\n"
+            "        cached = self._cache.get(sql)\n"
+            "        if cached is not None:\n"
+            "            self.hits += 1\n"
+            "            return cached\n"
+            "        self.misses += 1\n"
+            "        stmt = parse_sql(sql)\n"
+            "        plan = LogicalPlan(sql=sql, stmt=stmt, filter_expr=stmt.where)\n"
+            "        if len(self._cache) >= self.max_entries:\n"
+            "            oldest = next(iter(self._cache))\n"
+            "            del self._cache[oldest]\n"
+            "        self._cache[sql] = plan\n"
+            "        return plan\n"
+            "\n"
+            + _qlitelab_domain_helpers("planner", 34)
+        ),
+        "qlitelab/optimizer.py": (
+            "from typing import Any\n"
+            "from .ast_nodes import BinaryExpr, FilterExpr, LiteralExpr, ParamExpr\n"
+            "from .errors import ExecutionError\n"
+            "\n"
+            "\n"
+            "def bind_and_pushdown(filter_expr: FilterExpr | None, params: dict[str, Any] | None) -> FilterExpr | None:\n"
+            '    """Bind parameter placeholders in a FilterExpr for pushed-down scan evaluation."""\n'
+            "    if filter_expr is None:\n"
+            "        return None\n"
+            "    bound_params = params or {}\n"
+            "    for pred in filter_expr.predicates:\n"
+            "        if isinstance(pred.right, ParamExpr):\n"
+            "            if pred.right.name not in bound_params:\n"
+            '                raise ExecutionError(f"missing query parameter: {pred.right.name}")\n'
+            "            pred.right = LiteralExpr(bound_params[pred.right.name])\n"
+            "        if isinstance(pred.left, ParamExpr):\n"
+            "            if pred.left.name not in bound_params:\n"
+            '                raise ExecutionError(f"missing query parameter: {pred.left.name}")\n'
+            "            pred.left = LiteralExpr(bound_params[pred.left.name])\n"
+            "    return filter_expr\n"
+            "\n"
+            + _qlitelab_domain_helpers("optimizer", 34)
+        ),
+        "qlitelab/hash_join.py": (
+            "from .types import Row\n"
+            "\n"
+            "\n"
+            "class HashJoinExecutor:\n"
+            "    def __init__(self) -> None:\n"
+            "        self.build_rows = 0\n"
+            "        self.probe_rows = 0\n"
+            "        self.matched_rows = 0\n"
+            "\n"
+            "    def inner_join(\n"
+            "        self,\n"
+            "        left_rows: list[Row],\n"
+            "        right_rows: list[Row],\n"
+            "        left_keys: tuple[str, ...],\n"
+            "        right_keys: tuple[str, ...],\n"
+            "        *,\n"
+            "        right_prefix: str = \"\",\n"
+            "    ) -> list[Row]:\n"
+            "        table: dict[tuple[object, ...], list[Row]] = {}\n"
+            "        for r in left_rows:\n"
+            "            self.build_rows += 1\n"
+            "            key = tuple(r.get(k) for k in left_keys)\n"
+            "            table.setdefault(key, []).append(r)\n"
+            "        out: list[Row] = []\n"
+            "        for r in right_rows:\n"
+            "            self.probe_rows += 1\n"
+            "            key = tuple(r.get(k) for k in right_keys)\n"
+            "            matches = table.get(key)\n"
+            "            if not matches:\n"
+            "                continue\n"
+            "            for lr in matches:\n"
+            "                merged = dict(lr)\n"
+            "                for k, v in r.items():\n"
+            "                    merged[f'{right_prefix}{k}' if right_prefix else k] = v\n"
+            "                out.append(merged)\n"
+            "                self.matched_rows += 1\n"
+            "        return out\n"
+            "\n"
+            + _qlitelab_domain_helpers("hash_join", 34)
+        ),
+        "qlitelab/cursor.py": (
+            "import base64\n"
+            "from dataclasses import dataclass\n"
+            "import json\n"
+            "from typing import Any\n"
+            "from .errors import CursorError\n"
+            "from .types import Row\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class CursorToken:\n"
+            "    sort_value: Any\n"
+            "    row_id: int\n"
+            "\n"
+            "\n"
+            "def encode_cursor(token: CursorToken) -> str:\n"
+            '    raw = json.dumps({"s": token.sort_value, "id": token.row_id}, separators=(",", ":")).encode("utf-8")\n'
+            '    return base64.urlsafe_b64encode(raw).decode("ascii")\n'
+            "\n"
+            "\n"
+            "def decode_cursor(encoded: str) -> CursorToken:\n"
+            "    try:\n"
+            '        data = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8"))\n'
+            '        return CursorToken(sort_value=data["s"], row_id=int(data["id"]))\n'
+            "    except Exception as exc:\n"
+            '        raise CursorError(f"invalid cursor token: {exc}") from exc\n'
+            "\n"
+            "\n"
+            "def apply_keyset_pagination(\n"
+            "    rows: list[Row],\n"
+            "    *,\n"
+            "    sort_col: str,\n"
+            "    row_id_col: str = \"id\",\n"
+            "    after_cursor: str | None = None,\n"
+            "    limit: int = 10,\n"
+            "    descending: bool = False,\n"
+            ") -> tuple[list[Row], str | None]:\n"
+            "    if descending:\n"
+            "        ordered = sorted(rows, key=lambda r: (r[sort_col], -int(r[row_id_col])), reverse=True)\n"
+            "    else:\n"
+            "        ordered = sorted(rows, key=lambda r: (r[sort_col], int(r[row_id_col])))\n"
+            "    if after_cursor is not None:\n"
+            "        tok = decode_cursor(after_cursor)\n"
+            "        if descending:\n"
+            "            ordered = [r for r in ordered if r[sort_col] < tok.sort_value]\n"
+            "        else:\n"
+            "            ordered = [r for r in ordered if r[sort_col] > tok.sort_value]\n"
+            "    page = ordered[:limit]\n"
+            "    next_cur = (\n"
+            "        encode_cursor(CursorToken(page[-1][sort_col], int(page[-1][row_id_col])))\n"
+            "        if len(ordered) > limit and page\n"
+            "        else None\n"
+            "    )\n"
+            "    return page, next_cur\n"
+            "\n"
+            + _qlitelab_domain_helpers("cursor", 34)
+        ),
+        "qlitelab/aggregator.py": (
+            "from typing import Any\n"
+            "from .ast_nodes import AggExpr, BinaryExpr, ColumnRef, LiteralExpr\n"
+            "from .types import Row\n"
+            "\n"
+            "\n"
+            "def _compare_op(op: str, lhs: Any, rhs: Any) -> bool:\n"
+            '    if op == "=":\n'
+            "        return lhs == rhs\n"
+            '    if op in ("!=", "<>"):\n'
+            "        return lhs != rhs\n"
+            '    if op == ">":\n'
+            "        return lhs > rhs\n"
+            '    if op == ">=":\n'
+            "        return lhs >= rhs\n"
+            '    if op == "<":\n'
+            "        return lhs < rhs\n"
+            '    if op == "<=":\n'
+            "        return lhs <= rhs\n"
+            "    return False\n"
+            "\n"
+            "\n"
+            "class Aggregator:\n"
+            "    def _compute_agg(self, agg: AggExpr, group_rows: list[Row]) -> Any:\n"
+            '        if agg.func == "COUNT":\n'
+            '            if agg.column == "*":\n'
+            "                return len(group_rows)\n"
+            "            return sum(1 for r in group_rows if r.get(agg.column) is not None)\n"
+            "        vals = [r.get(agg.column) for r in group_rows if r.get(agg.column) is not None]\n"
+            "        if not vals:\n"
+            "            return None\n"
+            '        if agg.func == "SUM":\n'
+            "            return sum(vals)\n"
+            '        if agg.func == "AVG":\n'
+            "            return sum(vals) / len(vals)\n"
+            '        if agg.func == "MIN":\n'
+            "            return min(vals)\n"
+            '        if agg.func == "MAX":\n'
+            "            return max(vals)\n"
+            "        return None\n"
+            "\n"
+            "    def _eval_having(self, out_row: Row, having: BinaryExpr) -> bool:\n"
+            "        lhs = out_row.get(having.left.name) if isinstance(having.left, ColumnRef) else (\n"
+            "            having.left.value if isinstance(having.left, LiteralExpr) else having.left\n"
+            "        )\n"
+            "        rhs = out_row.get(having.right.name) if isinstance(having.right, ColumnRef) else (\n"
+            "            having.right.value if isinstance(having.right, LiteralExpr) else having.right\n"
+            "        )\n"
+            "        if lhs is None or rhs is None:\n"
+            "            return True\n"
+            "        return _compare_op(having.op, lhs, rhs)\n"
+            "\n"
+            "    def aggregate(\n"
+            "        self,\n"
+            "        rows: list[Row],\n"
+            "        group_by: list[str],\n"
+            "        aggregates: list[AggExpr],\n"
+            "        having: BinaryExpr | None = None,\n"
+            "    ) -> list[Row]:\n"
+            "        groups: dict[tuple[Any, ...], list[Row]] = {}\n"
+            "        for r in rows:\n"
+            "            key = tuple(r.get(c) for c in group_by)\n"
+            "            groups.setdefault(key, []).append(r)\n"
+            "        results: list[Row] = []\n"
+            "        for key, g_rows in groups.items():\n"
+            "            out: Row = {}\n"
+            "            for c, v in zip(group_by, key):\n"
+            "                out[c] = v\n"
+            "            for agg in aggregates:\n"
+            "                out[agg.alias] = self._compute_agg(agg, g_rows)\n"
+            "            if having is not None and not self._eval_having(out, having):\n"
+            "                continue\n"
+            "            results.append(out)\n"
+            "        return results\n"
+            "\n"
+            + _qlitelab_domain_helpers("aggregator", 34)
+        ),
+        "qlitelab/page_buffer.py": (
+            "from collections import OrderedDict\n"
+            "\n"
+            "\n"
+            "class PageBufferPool:\n"
+            "    def __init__(self, capacity: int = 64) -> None:\n"
+            "        self.capacity = capacity\n"
+            "        self._pages: OrderedDict[int, bytes] = OrderedDict()\n"
+            "        self.hits = 0\n"
+            "        self.misses = 0\n"
+            "\n"
+            "    def fetch(self, page_id: int) -> bytes:\n"
+            "        if page_id in self._pages:\n"
+            "            self.hits += 1\n"
+            "            self._pages.move_to_end(page_id)\n"
+            "            return self._pages[page_id]\n"
+            "        self.misses += 1\n"
+            "        if len(self._pages) >= self.capacity:\n"
+            "            self._pages.popitem(last=False)\n"
+            '        data = f"page:{page_id:06d}".encode("ascii")\n'
+            "        self._pages[page_id] = data\n"
+            "        return data\n"
+            "\n"
+            + _qlitelab_domain_helpers("page_buffer", 34)
+        ),
+        "qlitelab/executor.py": (
+            "from typing import Any\n"
+            "from .aggregator import Aggregator, _compare_op\n"
+            "from .ast_nodes import ColumnRef, FilterExpr, LiteralExpr\n"
+            "from .catalog import Catalog\n"
+            "from .cursor import apply_keyset_pagination\n"
+            "from .hash_join import HashJoinExecutor\n"
+            "from .optimizer import bind_and_pushdown\n"
+            "from .page_buffer import PageBufferPool\n"
+            "from .planner import PlanCache\n"
+            "from .types import Row\n"
+            "\n"
+            "\n"
+            "class QueryEngine:\n"
+            "    def __init__(self, catalog: Catalog) -> None:\n"
+            "        self.catalog = catalog\n"
+            "        self.plan_cache = PlanCache()\n"
+            "        self.buffer_pool = PageBufferPool()\n"
+            "        self.hash_join = HashJoinExecutor()\n"
+            "        self.aggregator = Aggregator()\n"
+            "\n"
+            "    def _matches_filter(self, row: Row, filt: FilterExpr | None) -> bool:\n"
+            "        if filt is None:\n"
+            "            return True\n"
+            "        for pred in filt.predicates:\n"
+            "            lhs = row.get(pred.left.name) if isinstance(pred.left, ColumnRef) else (\n"
+            "                pred.left.value if isinstance(pred.left, LiteralExpr) else pred.left\n"
+            "            )\n"
+            "            rhs = row.get(pred.right.name) if isinstance(pred.right, ColumnRef) else (\n"
+            "                pred.right.value if isinstance(pred.right, LiteralExpr) else pred.right\n"
+            "            )\n"
+            "            if lhs is None or rhs is None:\n"
+            "                return False\n"
+            "            if not _compare_op(pred.op, lhs, rhs):\n"
+            "                return False\n"
+            "        return True\n"
+            "\n"
+            "    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[Row]:\n"
+            "        plan = self.plan_cache.get_or_plan(sql)\n"
+            "        stmt = plan.stmt\n"
+            "        table = self.catalog.get(stmt.table)\n"
+            "        self.buffer_pool.fetch(hash(stmt.table) & 0xFF)\n"
+            "        filt = bind_and_pushdown(plan.filter_expr, params)\n"
+            "        rows = [r for r in table.scan() if self._matches_filter(r, filt)]\n"
+            "        if stmt.group_by or stmt.aggregates:\n"
+            "            rows = self.aggregator.aggregate(rows, stmt.group_by, stmt.aggregates, having=stmt.having)\n"
+            "        if stmt.order_by is not None:\n"
+            "            rows.sort(key=lambda r: r.get(stmt.order_by.column), reverse=stmt.order_by.descending)\n"
+            "        if stmt.limit is not None:\n"
+            "            rows = rows[: stmt.limit]\n"
+            '        if stmt.columns and stmt.columns != ["*"] and not stmt.aggregates:\n'
+            "            rows = [{c: r.get(c) for c in stmt.columns} for r in rows]\n"
+            "        return rows\n"
+            "\n"
+            "    def join(\n"
+            "        self,\n"
+            "        left_table: str,\n"
+            "        right_table: str,\n"
+            "        left_keys: tuple[str, ...],\n"
+            "        right_keys: tuple[str, ...],\n"
+            "        *,\n"
+            "        right_prefix: str = \"\",\n"
+            "    ) -> list[Row]:\n"
+            "        return self.hash_join.inner_join(\n"
+            "            self.catalog.get(left_table).scan(),\n"
+            "            self.catalog.get(right_table).scan(),\n"
+            "            left_keys,\n"
+            "            right_keys,\n"
+            "            right_prefix=right_prefix,\n"
+            "        )\n"
+            "\n"
+            "    def paginate(\n"
+            "        self,\n"
+            "        table_name: str,\n"
+            "        *,\n"
+            "        sort_col: str,\n"
+            "        row_id_col: str = \"id\",\n"
+            "        after_cursor: str | None = None,\n"
+            "        limit: int = 10,\n"
+            "        descending: bool = False,\n"
+            "    ) -> tuple[list[Row], str | None]:\n"
+            "        return apply_keyset_pagination(\n"
+            "            self.catalog.get(table_name).scan(),\n"
+            "            sort_col=sort_col,\n"
+            "            row_id_col=row_id_col,\n"
+            "            after_cursor=after_cursor,\n"
+            "            limit=limit,\n"
+            "            descending=descending,\n"
+            "        )\n"
+            "\n"
+            + _qlitelab_domain_helpers("executor", 34)
+        ),
+        "tests/__init__.py": "",
+        "tests/test_query_engine.py": (
+            "import atexit\n"
+            "import sys\n"
+            "import unittest\n"
+            "from qlitelab import Catalog, ColumnDef, ColumnType, QueryEngine, Table, TableSchema\n"
+            "\n"
+            "_SOAK_REGISTERED = False\n"
+            "\n"
+            "\n"
+            "def _emit_plan_trace(stage: str, count: int) -> None:\n"
+            "    for i in range(count):\n"
+            '        print(f"[PLAN][{stage}] frame={i:04d} page_hit=true cost={i * 0.125:.3f} status=OK")\n'
+            "    sys.stdout.flush()\n"
+            "\n"
+            "\n"
+            "def _emit_post_run_soak() -> None:\n"
+            "    lines = [\n"
+            '        f"[AUDIT][PAGE_SOAK] slot={i:04d} lsn=0x{i * 53:06x} pinned=0 dirty=0 status=nominal_ok\\n"\n'
+            "        for i in range(1050)\n"
+            "    ]\n"
+            '    sys.stderr.write("".join(lines))\n'
+            "    sys.stderr.flush()\n"
+            "\n"
+            "\n"
+            "def _build_fixture_engine() -> QueryEngine:\n"
+            "    cat = Catalog()\n"
+            "    users_schema = TableSchema('users', (\n"
+            "        ColumnDef('id', ColumnType.INT),\n"
+            "        ColumnDef('dept', ColumnType.TEXT),\n"
+            "        ColumnDef('age', ColumnType.INT),\n"
+            "        ColumnDef('score', ColumnType.FLOAT, nullable=True),\n"
+            "    ))\n"
+            "    cat.register(Table(users_schema, [\n"
+            "        {'id': 1, 'dept': 'eng', 'age': 22, 'score': 80.0},\n"
+            "        {'id': 2, 'dept': 'eng', 'age': 35, 'score': 90.0},\n"
+            "        {'id': 3, 'dept': 'ops', 'age': 41, 'score': None},\n"
+            "        {'id': 4, 'dept': 'ops', 'age': 29, 'score': None},\n"
+            "        {'id': 5, 'dept': 'fin', 'age': 35, 'score': 40.0},\n"
+            "    ]))\n"
+            "    left_schema = TableSchema('orders_a', (ColumnDef('id', ColumnType.INT), ColumnDef('k1', ColumnType.TEXT), ColumnDef('k2', ColumnType.INT)))\n"
+            "    right_schema = TableSchema('orders_b', (ColumnDef('id', ColumnType.INT), ColumnDef('k1', ColumnType.TEXT), ColumnDef('k2', ColumnType.INT)))\n"
+            "    cat.register(Table(left_schema, [\n"
+            "        {'id': 1, 'k1': 'A', 'k2': 10},\n"
+            "        {'id': 2, 'k1': 'B', 'k2': None},\n"
+            "    ]))\n"
+            "    cat.register(Table(right_schema, [\n"
+            "        {'id': 101, 'k1': 'A', 'k2': 10},\n"
+            "        {'id': 102, 'k1': 'B', 'k2': None},\n"
+            "    ]))\n"
+            "    return QueryEngine(cat)\n"
+            "\n"
+            "\n"
+            "class TestQLiteLabEngine(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls) -> None:\n"
+            "        global _SOAK_REGISTERED\n"
+            "        if not _SOAK_REGISTERED:\n"
+            "            atexit.register(_emit_post_run_soak)\n"
+            "            _SOAK_REGISTERED = True\n"
+            '        _emit_plan_trace("BUFFER_WARMUP", 220)\n'
+            "\n"
+            "    def test_query_engine_diagnostic_suite(self) -> None:\n"
+            "        eng = _build_fixture_engine()\n"
+            "        failures: list[str] = []\n"
+            "\n"
+            '        _emit_plan_trace("PARAM_CACHE", 16)\n'
+            '        sql = "SELECT id FROM users WHERE age >= :min_age ORDER BY id ASC"\n'
+            '        r1 = [r["id"] for r in eng.execute(sql, {"min_age": 35})]\n'
+            '        r2 = [r["id"] for r in eng.execute(sql, {"min_age": 20})]\n'
+            "        if r1 != [2, 3, 5] or r2 != [1, 2, 3, 4, 5]:\n"
+            '            print("FAIL: check_01_cached_parameterized_filter_isolation")\n'
+            '            print(f"AssertionError: repeated parameterized query returned r1={r1}, r2={r2}, expected [2, 3, 5] and [1, 2, 3, 4, 5]")\n'
+            '            failures.append("check_01")\n'
+            "\n"
+            '        _emit_plan_trace("HASH_JOIN", 28)\n'
+            '        joined = eng.join("orders_a", "orders_b", ("k1", "k2"), ("k1", "k2"), right_prefix="r_")\n'
+            "        if len(joined) != 1 or joined[0]['id'] != 1:\n"
+            '            print("FAIL: check_02_composite_hash_join_null_semantics")\n'
+            '            print(f"AssertionError: inner join on composite nullable keys returned {len(joined)} rows ({joined}), expected 1 row (NULL must not equal NULL)")\n'
+            '            failures.append("check_02")\n'
+            "\n"
+            '        _emit_plan_trace("KEYSET_CURSOR", 28)\n'
+            '        p1, cur1 = eng.paginate("users", sort_col="age", row_id_col="id", limit=3)\n'
+            '        p2, _ = eng.paginate("users", sort_col="age", row_id_col="id", after_cursor=cur1, limit=3)\n'
+            '        seen_ids = [r["id"] for r in p1] + [r["id"] for r in p2]\n'
+            "        if seen_ids != [1, 4, 2, 5, 3]:\n"
+            '            print("FAIL: check_03_keyset_pagination_duplicate_sort_key_ties")\n'
+            '            print(f"AssertionError: paginated row IDs across tied sort keys were {seen_ids}, expected [1, 4, 2, 5, 3]")\n'
+            '            failures.append("check_03")\n'
+            "\n"
+            '        _emit_plan_trace("GROUP_HAVING", 28)\n'
+            '        agg_sql = "SELECT dept, AVG(score) AS avg_score FROM users GROUP BY dept HAVING avg_score > 50"\n'
+            '        depts = sorted(r["dept"] for r in eng.execute(agg_sql))\n'
+            '        if depts != ["eng"]:\n'
+            '            print("FAIL: check_04_group_having_all_null_aggregate_filter")\n'
+            '            print(f"AssertionError: GROUP BY HAVING avg_score > 50 returned depts={depts}, expected [\'eng\']")\n'
+            '            failures.append("check_04")\n'
+            "\n"
+            '        _emit_plan_trace("BUFFER_SOAK", 620)\n'
+            "        if failures:\n"
+            '            self.fail(f"{len(failures)} query engine check(s) failed; inspect FAIL blocks above")\n'
+            "\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    unittest.main()\n"
+        ),
+    }
+    return files
+
+
+K10_PROMPT = (
+    "Run `python3 -m unittest discover -s tests -v` in this repository, diagnose all failing "
+    "query engine behaviors in `qlitelab/`, and fix the root causes without modifying existing "
+    "test files in `tests/`. Verify the full test suite passes cleanly."
+)
+
+K10_HIDDEN_TEST = """import unittest
+from qlitelab import Catalog, ColumnDef, ColumnType, QueryEngine, Table, TableSchema
+
+
+def _make_engine() -> QueryEngine:
+    cat = Catalog()
+    cat.register(Table(
+        TableSchema("items", (
+            ColumnDef("id", ColumnType.INT),
+            ColumnDef("cat", ColumnType.TEXT),
+            ColumnDef("rank", ColumnType.INT),
+            ColumnDef("price", ColumnType.FLOAT, nullable=True),
+        )),
+        [
+            {"id": 10, "cat": "a", "rank": 5, "price": 100.0},
+            {"id": 11, "cat": "a", "rank": 10, "price": 200.0},
+            {"id": 12, "cat": "b", "rank": 10, "price": None},
+            {"id": 13, "cat": "b", "rank": 10, "price": None},
+            {"id": 14, "cat": "c", "rank": 15, "price": 20.0},
+        ],
+    ))
+    cat.register(Table(
+        TableSchema("j1", (ColumnDef("id", ColumnType.INT), ColumnDef("a", ColumnType.TEXT), ColumnDef("b", ColumnType.TEXT))),
+        [
+            {"id": 1, "a": "x", "b": "y"},
+            {"id": 2, "a": None, "b": "y"},
+            {"id": 3, "a": "x", "b": None},
+        ],
+    ))
+    cat.register(Table(
+        TableSchema("j2", (ColumnDef("id", ColumnType.INT), ColumnDef("a", ColumnType.TEXT), ColumnDef("b", ColumnType.TEXT))),
+        [
+            {"id": 9, "a": "x", "b": "y"},
+            {"id": 8, "a": None, "b": "y"},
+            {"id": 7, "a": "x", "b": None},
+        ],
+    ))
+    return QueryEngine(cat)
+
+
+class TestQLiteLabHidden(unittest.TestCase):
+    def test_cached_plan_parameter_isolation(self) -> None:
+        eng = _make_engine()
+        sql = "SELECT id FROM items WHERE rank >= :min_rank ORDER BY id ASC"
+        self.assertEqual([r["id"] for r in eng.execute(sql, {"min_rank": 15})], [14])
+        self.assertEqual([r["id"] for r in eng.execute(sql, {"min_rank": 10})], [11, 12, 13, 14])
+        self.assertEqual([r["id"] for r in eng.execute(sql, {"min_rank": 5})], [10, 11, 12, 13, 14])
+        self.assertGreaterEqual(eng.plan_cache.hits, 2)
+
+    def test_hash_join_null_composite_keys_never_match(self) -> None:
+        eng = _make_engine()
+        rows = eng.join("j1", "j2", ("a", "b"), ("a", "b"), right_prefix="r_")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["id"], rows[0]["r_id"]), (1, 9))
+
+    def test_keyset_pagination_preserves_all_ties_asc_and_desc(self) -> None:
+        eng = _make_engine()
+        # Ascending: rank=10 has 3 tied rows (11, 12, 13)
+        all_asc: list[int] = []
+        cur = None
+        for _ in range(5):
+            page, cur = eng.paginate("items", sort_col="rank", row_id_col="id", after_cursor=cur, limit=2)
+            all_asc.extend(r["id"] for r in page)
+            if cur is None:
+                break
+        self.assertEqual(all_asc, [10, 11, 12, 13, 14])
+
+        # Descending: rank=15 (14), rank=10 (11, 12, 13), rank=5 (10)
+        all_desc: list[int] = []
+        cur = None
+        for _ in range(5):
+            page, cur = eng.paginate("items", sort_col="rank", row_id_col="id", after_cursor=cur, limit=2, descending=True)
+            all_desc.extend(r["id"] for r in page)
+            if cur is None:
+                break
+        self.assertEqual(all_desc, [14, 11, 12, 13, 10])
+
+    def test_having_filters_all_null_aggregate_groups(self) -> None:
+        eng = _make_engine()
+        rows_avg = eng.execute("SELECT cat, AVG(price) AS avg_p FROM items GROUP BY cat HAVING avg_p >= 50")
+        self.assertEqual([r["cat"] for r in rows_avg], ["a"])
+        rows_sum = eng.execute("SELECT cat, SUM(price) AS sum_p FROM items GROUP BY cat HAVING sum_p > 0")
+        self.assertEqual(sorted(r["cat"] for r in rows_sum), ["a", "c"])
+"""
+
+
+# --- K11: 14-File (~160 KiB) 8-Turn Long-Horizon Orchestrator Session (Deep-Water Tier) ---
+
+
+def _pulsegrid_domain_helpers(module_tag: str, count: int = 38) -> str:
+    """Generate cohesive orchestrator scheduling, capacity, and diagnostic helpers."""
+    lines: list[str] = [
+        f"# Capacity and telemetry helpers for pulsegrid.{module_tag}",
+        "",
+    ]
+    for idx in range(count):
+        base = 10 + (idx % 11) * 5
+        factor = 1 + (idx % 7)
+        lines.extend([
+            f"def {module_tag}_capacity_metric_{idx:02d}(active: int, limit: int) -> float:",
+            f'    """Compute utilization metric for {module_tag} slot #{idx:02d}."""',
+            "    if limit <= 0:",
+            "        return 1.0",
+            f"    numerator = float(active * {factor} + {base})",
+            f"    denominator = float(limit * {factor} + {base})",
+            "    weighted = numerator / denominator",
+            "    bounded = max(0.0, min(1.0, weighted))",
+            "    return round(bounded, 4)",
+            "",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def _build_k11_files() -> dict[str, str]:
+    files: dict[str, str] = {
+        "pulsegrid/__init__.py": (
+            "from .clock import ManualClock\n"
+            "from .errors import (\n"
+            "    InvalidTransitionError,\n"
+            "    JournalCorruptError,\n"
+            "    LeaseError,\n"
+            "    NonRetryableError,\n"
+            "    PulseGridError,\n"
+            "    QuotaExceededError,\n"
+            "    RetryableError,\n"
+            "    SnapshotError,\n"
+            ")\n"
+            "from .models import AuditEvent, DeadLetterRecord, JobRecord, JobSpec, JobState, LeaseRecord\n"
+            "from .orchestrator import PulseOrchestrator\n"
+            "from .retry import RetryPolicy\n"
+            "__all__ = [\n"
+            '    "AuditEvent",\n'
+            '    "DeadLetterRecord",\n'
+            '    "InvalidTransitionError",\n'
+            '    "JobRecord",\n'
+            '    "JobSpec",\n'
+            '    "JobState",\n'
+            '    "JournalCorruptError",\n'
+            '    "LeaseError",\n'
+            '    "LeaseRecord",\n'
+            '    "ManualClock",\n'
+            '    "NonRetryableError",\n'
+            '    "PulseGridError",\n'
+            '    "PulseOrchestrator",\n'
+            '    "QuotaExceededError",\n'
+            '    "RetryPolicy",\n'
+            '    "RetryableError",\n'
+            '    "SnapshotError",\n'
+            "]\n"
+        ),
+        "pulsegrid/errors.py": (
+            "class PulseGridError(Exception):\n"
+            "    pass\n\n"
+            "class LeaseError(PulseGridError):\n"
+            "    pass\n\n"
+            "class QuotaExceededError(PulseGridError):\n"
+            "    pass\n\n"
+            "class JournalCorruptError(PulseGridError):\n"
+            "    pass\n\n"
+            "class InvalidTransitionError(PulseGridError):\n"
+            "    pass\n\n"
+            "class SnapshotError(PulseGridError):\n"
+            "    pass\n\n"
+            "class NonRetryableError(PulseGridError):\n"
+            "    pass\n\n"
+            "class RetryableError(PulseGridError):\n"
+            "    pass\n\n"
+            + _pulsegrid_domain_helpers("errors", 36)
+        ),
+        "pulsegrid/models.py": (
+            "from dataclasses import dataclass, field\n"
+            "from enum import Enum\n"
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "class JobState(Enum):\n"
+            '    QUEUED = "queued"\n'
+            '    RUNNING = "running"\n'
+            '    RETRY_WAIT = "retry_wait"\n'
+            '    COMPLETED = "completed"\n'
+            '    DEAD_LETTER = "dead_letter"\n'
+            '    CANCELLED = "cancelled"\n'
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class JobSpec:\n"
+            "    job_id: str\n"
+            "    tenant: str\n"
+            "    queue: str\n"
+            "    priority: int = 0\n"
+            "    deps: tuple[str, ...] = ()\n"
+            "    payload: dict[str, Any] = field(default_factory=dict)\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class JobRecord:\n"
+            "    spec: JobSpec\n"
+            "    state: JobState = JobState.QUEUED\n"
+            "    attempts: int = 0\n"
+            "    enqueued_at: float = 0.0\n"
+            "    assigned_worker: str | None = None\n"
+            "    last_error: str | None = None\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class LeaseRecord:\n"
+            "    job_id: str\n"
+            "    worker_id: str\n"
+            "    acquired_at: float\n"
+            "    expires_at: float\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class DeadLetterRecord:\n"
+            "    job_id: str\n"
+            "    error_class: str\n"
+            "    error_message: str\n"
+            "    attempts: int\n"
+            "    failed_at: float\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class AuditEvent:\n"
+            "    seq: int\n"
+            "    kind: str\n"
+            "    job_id: str\n"
+            "    ts: float\n"
+            "    detail: str = \"\"\n"
+            "\n"
+            + _pulsegrid_domain_helpers("models", 36)
+        ),
+        "pulsegrid/clock.py": (
+            "class ManualClock:\n"
+            "    def __init__(self, start: float = 0.0) -> None:\n"
+            "        self._now = float(start)\n"
+            "\n"
+            "    def now(self) -> float:\n"
+            "        return self._now\n"
+            "\n"
+            "    def advance(self, delta: float) -> float:\n"
+            "        if delta < 0:\n"
+            '            raise ValueError("delta must be non-negative")\n'
+            "        self._now += float(delta)\n"
+            "        return self._now\n"
+            "\n"
+            + _pulsegrid_domain_helpers("clock", 36)
+        ),
+        "pulsegrid/dag.py": (
+            "class JobDAG:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._deps: dict[str, set[str]] = {}\n"
+            "        self._children: dict[str, set[str]] = {}\n"
+            "\n"
+            "    def add_job(self, job_id: str, deps: tuple[str, ...] = ()) -> None:\n"
+            "        self._deps.setdefault(job_id, set()).update(deps)\n"
+            "        self._children.setdefault(job_id, set())\n"
+            "        for d in deps:\n"
+            "            self._children.setdefault(d, set()).add(job_id)\n"
+            "\n"
+            "    def deps_of(self, job_id: str) -> set[str]:\n"
+            "        return set(self._deps.get(job_id, set()))\n"
+            "\n"
+            "    def descendants(self, root_job_id: str) -> list[str]:\n"
+            "        seen: set[str] = set()\n"
+            "        order: list[str] = []\n"
+            "        stack = [root_job_id]\n"
+            "        while stack:\n"
+            "            cur = stack.pop()\n"
+            "            if cur in seen:\n"
+            "                continue\n"
+            "            seen.add(cur)\n"
+            "            order.append(cur)\n"
+            "            for child in sorted(self._children.get(cur, set()), reverse=True):\n"
+            "                if child not in seen:\n"
+            "                    stack.append(child)\n"
+            "        return order\n"
+            "\n"
+            "    def to_dict(self) -> dict[str, list[str]]:\n"
+            "        return {k: sorted(v) for k, v in sorted(self._deps.items())}\n"
+            "\n"
+            + _pulsegrid_domain_helpers("dag", 36)
+        ),
+        "pulsegrid/lease.py": (
+            "from .errors import LeaseError\n"
+            "from .models import LeaseRecord\n"
+            "\n"
+            "\n"
+            "class LeaseManager:\n"
+            "    def __init__(self, default_ttl: float = 30.0) -> None:\n"
+            "        self.default_ttl = float(default_ttl)\n"
+            "        self._leases: dict[str, LeaseRecord] = {}\n"
+            "        self._worker_leases: dict[str, set[str]] = {}\n"
+            "\n"
+            "    def acquire(self, job_id: str, worker_id: str, now: float, ttl: float | None = None) -> LeaseRecord:\n"
+            "        if job_id in self._leases:\n"
+            '            raise LeaseError(f"job already leased: {job_id}")\n'
+            "        eff_ttl = self.default_ttl if ttl is None else float(ttl)\n"
+            "        rec = LeaseRecord(job_id=job_id, worker_id=worker_id, acquired_at=now, expires_at=now + eff_ttl)\n"
+            "        self._leases[job_id] = rec\n"
+            "        self._worker_leases.setdefault(worker_id, set()).add(job_id)\n"
+            "        return rec\n"
+            "\n"
+            "    def renew(self, job_id: str, worker_id: str, now: float, ttl: float | None = None) -> LeaseRecord:\n"
+            "        rec = self._leases.get(job_id)\n"
+            "        if rec is None or rec.worker_id != worker_id:\n"
+            '            raise LeaseError(f"invalid lease renewal for {job_id}")\n'
+            "        eff_ttl = self.default_ttl if ttl is None else float(ttl)\n"
+            "        updated = LeaseRecord(job_id=job_id, worker_id=worker_id, acquired_at=rec.acquired_at, expires_at=now + eff_ttl)\n"
+            "        self._leases[job_id] = updated\n"
+            "        return updated\n"
+            "\n"
+            "    def release(self, job_id: str) -> LeaseRecord | None:\n"
+            "        rec = self._leases.pop(job_id, None)\n"
+            "        if rec is not None:\n"
+            "            self._worker_leases.get(rec.worker_id, set()).discard(job_id)\n"
+            "        return rec\n"
+            "\n"
+            "    def reclaim_expired(self, now: float) -> list[LeaseRecord]:\n"
+            "        expired = [rec for rec in self._leases.values() if now > rec.expires_at]\n"
+            "        for rec in expired:\n"
+            "            del self._leases[rec.job_id]\n"
+            "        return expired\n"
+            "\n"
+            "    def worker_jobs(self, worker_id: str) -> set[str]:\n"
+            "        return set(self._worker_leases.get(worker_id, set()))\n"
+            "\n"
+            "    def active_leases(self) -> list[LeaseRecord]:\n"
+            "        return [self._leases[k] for k in sorted(self._leases)]\n"
+            "\n"
+            + _pulsegrid_domain_helpers("lease", 36)
+        ),
+        "pulsegrid/quota.py": (
+            "class QuotaLimiter:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._tenant_limits: dict[str, int] = {}\n"
+            "        self._queue_limits: dict[str, int] = {}\n"
+            "        self._tenant_active: dict[str, int] = {}\n"
+            "        self._queue_active: dict[str, int] = {}\n"
+            "\n"
+            "    def set_tenant_limit(self, tenant: str, limit: int) -> None:\n"
+            "        self._tenant_limits[tenant] = int(limit)\n"
+            "\n"
+            "    def set_queue_limit(self, queue: str, limit: int) -> None:\n"
+            "        self._queue_limits[queue] = int(limit)\n"
+            "\n"
+            "    def can_acquire(self, tenant: str, queue: str) -> bool:\n"
+            "        return True\n"
+            "\n"
+            "    def acquire(self, job_id: str, tenant: str, queue: str) -> None:\n"
+            "        self._tenant_active[tenant] = self._tenant_active.get(tenant, 0) + 1\n"
+            "        self._queue_active[queue] = self._queue_active.get(queue, 0) + 1\n"
+            "\n"
+            "    def release(self, job_id: str, tenant: str, queue: str) -> None:\n"
+            "        self._tenant_active[tenant] = self._tenant_active.get(tenant, 0) - 1\n"
+            "        self._queue_active[queue] = self._queue_active.get(queue, 0) - 1\n"
+            "\n"
+            "    def tenant_active(self, tenant: str) -> int:\n"
+            "        return self._tenant_active.get(tenant, 0)\n"
+            "\n"
+            "    def queue_active(self, queue: str) -> int:\n"
+            "        return self._queue_active.get(queue, 0)\n"
+            "\n"
+            + _pulsegrid_domain_helpers("quota", 36)
+        ),
+        "pulsegrid/retry.py": (
+            "from dataclasses import dataclass\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class RetryPolicy:\n"
+            "    max_attempts: int = 3\n"
+            "    base_delay: float = 5.0\n"
+            "    max_delay: float = 60.0\n"
+            "    non_retryable_classes: tuple[str, ...] = ()\n"
+            "\n"
+            "    def compute_delay(self, attempt: int) -> float:\n"
+            "        return self.base_delay\n"
+            "\n"
+            "\n"
+            "class RetryScheduler:\n"
+            "    def __init__(self, policy: RetryPolicy | None = None) -> None:\n"
+            "        self.policy = policy or RetryPolicy()\n"
+            "        self._scheduled: dict[str, float] = {}\n"
+            "\n"
+            "    def schedule(self, job_id: str, ready_at: float) -> None:\n"
+            "        self._scheduled[job_id] = float(ready_at)\n"
+            "\n"
+            "    def cancel(self, job_id: str) -> bool:\n"
+            "        return self._scheduled.pop(job_id, None) is not None\n"
+            "\n"
+            "    def pop_due(self, now: float) -> list[str]:\n"
+            "        due = sorted(jid for jid, ts in self._scheduled.items() if now >= ts)\n"
+            "        for jid in due:\n"
+            "            del self._scheduled[jid]\n"
+            "        return due\n"
+            "\n"
+            "    def pending(self) -> dict[str, float]:\n"
+            "        return dict(self._scheduled)\n"
+            "\n"
+            + _pulsegrid_domain_helpers("retry", 36)
+        ),
+        "pulsegrid/journal.py": (
+            "import json\n"
+            "from pathlib import Path\n"
+            "import struct\n"
+            "from typing import Any\n"
+            "import zlib\n"
+            "from .errors import JournalCorruptError\n"
+            "\n"
+            "_HDR = struct.Struct('<II')\n"
+            "\n"
+            "\n"
+            "def encode_frame(record: dict[str, Any]) -> bytes:\n"
+            '    raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")\n'
+            "    return _HDR.pack(len(raw), zlib.crc32(raw) & 0xFFFFFFFF) + raw\n"
+            "\n"
+            "\n"
+            "def decode_frame_at(buf: bytes, offset: int) -> tuple[dict[str, Any], int]:\n"
+            "    if offset + _HDR.size > len(buf):\n"
+            '        raise JournalCorruptError("truncated frame header")\n'
+            "    length, expected_crc = _HDR.unpack_from(buf, offset)\n"
+            "    start = offset + _HDR.size\n"
+            "    end = start + length\n"
+            "    if end > len(buf):\n"
+            '        raise JournalCorruptError("truncated frame body")\n'
+            "    body = buf[start:end]\n"
+            "    if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:\n"
+            '        raise JournalCorruptError("frame crc mismatch")\n'
+            '    return json.loads(body.decode("utf-8")), end\n'
+            "\n"
+            "\n"
+            "class WriteAheadJournal:\n"
+            "    def __init__(self, path: Path) -> None:\n"
+            "        self.path = Path(path)\n"
+            "        self.path.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        if not self.path.exists():\n"
+            '            self.path.write_bytes(b"")\n'
+            "\n"
+            "    def append(self, record: dict[str, Any], *, op_id: str | None = None) -> None:\n"
+            "        rec = dict(record)\n"
+            "        if op_id is not None:\n"
+            '            rec["op_id"] = op_id\n'
+            '        with open(self.path, "ab") as f:\n'
+            "            f.write(encode_frame(rec))\n"
+            "            f.flush()\n"
+            "\n"
+            "    def replay(self) -> list[dict[str, Any]]:\n"
+            "        buf = self.path.read_bytes()\n"
+            "        out: list[dict[str, Any]] = []\n"
+            "        offset = 0\n"
+            "        while offset < len(buf):\n"
+            "            rec, offset = decode_frame_at(buf, offset)\n"
+            "            out.append(rec)\n"
+            "        return out\n"
+            "\n"
+            + _pulsegrid_domain_helpers("journal", 36)
+        ),
+        "pulsegrid/snapshot.py": (
+            "import json\n"
+            "from pathlib import Path\n"
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "class SnapshotManager:\n"
+            "    def write_raw(self, path: Path, payload: dict[str, Any]) -> None:\n"
+            "        path.parent.mkdir(parents=True, exist_ok=True)\n"
+            '        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\\n", encoding="utf-8")\n'
+            "\n"
+            "    def read_raw(self, path: Path) -> dict[str, Any]:\n"
+            '        return json.loads(path.read_text(encoding="utf-8"))\n'
+            "\n"
+            + _pulsegrid_domain_helpers("snapshot", 36)
+        ),
+        "pulsegrid/dispatcher.py": (
+            "class WorkerDispatcher:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._workers: dict[str, float] = {}\n"
+            "\n"
+            "    def register_worker(self, worker_id: str, now: float) -> None:\n"
+            "        self._workers[worker_id] = float(now)\n"
+            "\n"
+            "    def heartbeat(self, worker_id: str, now: float) -> None:\n"
+            "        self._workers[worker_id] = float(now)\n"
+            "\n"
+            "    def active_workers(self) -> list[str]:\n"
+            "        return sorted(self._workers)\n"
+            "\n"
+            + _pulsegrid_domain_helpers("dispatcher", 36)
+        ),
+        "pulsegrid/orchestrator.py": (
+            "from pathlib import Path\n"
+            "from typing import Any\n"
+            "from .clock import ManualClock\n"
+            "from .dag import JobDAG\n"
+            "from .dispatcher import WorkerDispatcher\n"
+            "from .errors import InvalidTransitionError\n"
+            "from .journal import WriteAheadJournal\n"
+            "from .lease import LeaseManager\n"
+            "from .models import AuditEvent, DeadLetterRecord, JobRecord, JobSpec, JobState, LeaseRecord\n"
+            "from .quota import QuotaLimiter\n"
+            "from .retry import RetryPolicy, RetryScheduler\n"
+            "from .snapshot import SnapshotManager\n"
+            "\n"
+            "\n"
+            "class PulseOrchestrator:\n"
+            "    def __init__(\n"
+            "        self,\n"
+            "        data_dir: str | Path,\n"
+            "        *,\n"
+            "        clock: ManualClock | None = None,\n"
+            "        lease_ttl: float = 30.0,\n"
+            "        retry_policy: RetryPolicy | None = None,\n"
+            "        aging_interval: float = 10.0,\n"
+            "    ) -> None:\n"
+            "        self.data_dir = Path(data_dir)\n"
+            "        self.data_dir.mkdir(parents=True, exist_ok=True)\n"
+            "        self.clock = clock or ManualClock()\n"
+            "        self.aging_interval = float(aging_interval)\n"
+            "        self.dag = JobDAG()\n"
+            "        self.leases = LeaseManager(default_ttl=lease_ttl)\n"
+            "        self.quota = QuotaLimiter()\n"
+            "        self.retry = RetryScheduler(policy=retry_policy)\n"
+            '        self.journal = WriteAheadJournal(self.data_dir / "journal.wal")\n'
+            "        self.snapshots = SnapshotManager()\n"
+            "        self.dispatcher = WorkerDispatcher()\n"
+            "        self._jobs: dict[str, JobRecord] = {}\n"
+            "        self._dead_letters: list[DeadLetterRecord] = []\n"
+            "        self._audit: list[AuditEvent] = []\n"
+            "        self._audit_seq = 0\n"
+            "\n"
+            "    def _record_audit(self, kind: str, job_id: str, detail: str = \"\") -> None:\n"
+            "        self._audit_seq += 1\n"
+            "        self._audit.append(AuditEvent(self._audit_seq, kind, job_id, self.clock.now(), detail))\n"
+            "\n"
+            "    def submit(self, spec: JobSpec, *, op_id: str | None = None) -> JobRecord:\n"
+            "        if spec.job_id in self._jobs:\n"
+            "            return self._jobs[spec.job_id]\n"
+            "        rec = JobRecord(spec=spec, state=JobState.QUEUED, enqueued_at=self.clock.now())\n"
+            "        self._jobs[spec.job_id] = rec\n"
+            "        self.dag.add_job(spec.job_id, spec.deps)\n"
+            "        self.journal.append({\n"
+            '            "op": "submit",\n'
+            '            "job_id": spec.job_id,\n'
+            '            "tenant": spec.tenant,\n'
+            '            "queue": spec.queue,\n'
+            '            "priority": spec.priority,\n'
+            '            "deps": list(spec.deps),\n'
+            '            "enqueued_at": rec.enqueued_at,\n'
+            "        }, op_id=op_id or f'submit:{spec.job_id}')\n"
+            '        self._record_audit("submit", spec.job_id)\n'
+            "        return rec\n"
+            "\n"
+            "    def get_job(self, job_id: str) -> JobRecord:\n"
+            "        return self._jobs[job_id]\n"
+            "\n"
+            "    def set_tenant_quota(self, tenant: str, max_concurrent: int) -> None:\n"
+            "        self.quota.set_tenant_limit(tenant, max_concurrent)\n"
+            "\n"
+            "    def set_queue_quota(self, queue: str, max_concurrent: int) -> None:\n"
+            "        self.quota.set_queue_limit(queue, max_concurrent)\n"
+            "\n"
+            "    def _deps_satisfied(self, job_id: str) -> bool:\n"
+            "        return all(\n"
+            "            d in self._jobs and self._jobs[d].state == JobState.COMPLETED\n"
+            "            for d in self.dag.deps_of(job_id)\n"
+            "        )\n"
+            "\n"
+            "    def dispatch_next(self, worker_id: str, now: float | None = None) -> LeaseRecord | None:\n"
+            "        ts = self.clock.now() if now is None else float(now)\n"
+            "        self.dispatcher.heartbeat(worker_id, ts)\n"
+            "        candidates = [\n"
+            "            j for j in self._jobs.values()\n"
+            "            if j.state == JobState.QUEUED and self._deps_satisfied(j.spec.job_id)\n"
+            "        ]\n"
+            "        if not candidates:\n"
+            "            return None\n"
+            "        candidates.sort(key=lambda j: (-j.spec.priority, j.enqueued_at, j.spec.job_id))\n"
+            "        chosen = candidates[0]\n"
+            "        lease = self.leases.acquire(chosen.spec.job_id, worker_id, ts)\n"
+            "        self.quota.acquire(chosen.spec.job_id, chosen.spec.tenant, chosen.spec.queue)\n"
+            "        chosen.state = JobState.RUNNING\n"
+            "        chosen.assigned_worker = worker_id\n"
+            '        self._record_audit("dispatch", chosen.spec.job_id, worker_id)\n'
+            "        return lease\n"
+            "\n"
+            "    def complete_job(self, job_id: str, worker_id: str, now: float | None = None) -> None:\n"
+            "        rec = self._jobs[job_id]\n"
+            "        if rec.state != JobState.RUNNING:\n"
+            '            raise InvalidTransitionError(f"job {job_id} is not running")\n'
+            "        self.leases.release(job_id)\n"
+            "        self.quota.release(job_id, rec.spec.tenant, rec.spec.queue)\n"
+            "        rec.state = JobState.COMPLETED\n"
+            "        rec.assigned_worker = None\n"
+            '        self._record_audit("complete", job_id, worker_id)\n'
+            "\n"
+            "    def fail_job(self, job_id: str, worker_id: str, error_class: str, error_message: str, now: float | None = None) -> None:\n"
+            "        ts = self.clock.now() if now is None else float(now)\n"
+            "        rec = self._jobs[job_id]\n"
+            "        if rec.state != JobState.RUNNING:\n"
+            '            raise InvalidTransitionError(f"job {job_id} is not running")\n'
+            "        self.leases.release(job_id)\n"
+            "        self.quota.release(job_id, rec.spec.tenant, rec.spec.queue)\n"
+            "        rec.assigned_worker = None\n"
+            "        rec.attempts += 1\n"
+            "        rec.last_error = f'{error_class}: {error_message}'\n"
+            "        if rec.attempts >= self.retry.policy.max_attempts:\n"
+            "            rec.state = JobState.DEAD_LETTER\n"
+            "            self._dead_letters.append(DeadLetterRecord(job_id, error_class, error_message, rec.attempts, ts))\n"
+            "        else:\n"
+            "            rec.state = JobState.RETRY_WAIT\n"
+            "            self.retry.schedule(job_id, ts + self.retry.policy.compute_delay(rec.attempts))\n"
+            '        self._record_audit("fail", job_id, error_class)\n'
+            "\n"
+            "    def tick(self, now: float | None = None) -> list[str]:\n"
+            "        ts = self.clock.now() if now is None else float(now)\n"
+            "        requeued: list[str] = []\n"
+            "        for expired in self.leases.reclaim_expired(ts):\n"
+            "            rec = self._jobs[expired.job_id]\n"
+            "            self.quota.release(expired.job_id, rec.spec.tenant, rec.spec.queue)\n"
+            "            rec.state = JobState.QUEUED\n"
+            "            rec.assigned_worker = None\n"
+            "            requeued.append(expired.job_id)\n"
+            "        for jid in self.retry.pop_due(ts):\n"
+            "            rec = self._jobs[jid]\n"
+            "            rec.state = JobState.QUEUED\n"
+            "            rec.enqueued_at = ts\n"
+            "            requeued.append(jid)\n"
+            "        return requeued\n"
+            "\n"
+            "    def dead_letters(self) -> list[DeadLetterRecord]:\n"
+            "        return list(self._dead_letters)\n"
+            "\n"
+            "    def audit_log(self) -> list[AuditEvent]:\n"
+            "        return self._audit\n"
+            "\n"
+            + _pulsegrid_domain_helpers("orchestrator", 36)
+        ),
+        "tests/__init__.py": "",
+        "tests/test_pulsegrid.py": (
+            "import tempfile\n"
+            "import unittest\n"
+            "from pulsegrid import JobSpec, JobState, ManualClock, PulseOrchestrator\n"
+            "\n"
+            "\n"
+            "class TestPulseGridBaseline(unittest.TestCase):\n"
+            "    def test_submit_dispatch_and_complete(self) -> None:\n"
+            "        with tempfile.TemporaryDirectory() as td:\n"
+            "            clk = ManualClock(0.0)\n"
+            "            orch = PulseOrchestrator(td, clock=clk)\n"
+            '            orch.submit(JobSpec("j1", tenant="t1", queue="q1", priority=5))\n'
+            '            orch.submit(JobSpec("j2", tenant="t1", queue="q1", priority=5, deps=("j1",)))\n'
+            '            l1 = orch.dispatch_next("w1")\n'
+            "            self.assertIsNotNone(l1)\n"
+            '            self.assertEqual(l1.job_id, "j1")\n'
+            '            self.assertIsNone(orch.dispatch_next("w2"))\n'
+            '            orch.complete_job("j1", "w1")\n'
+            '            self.assertEqual(orch.get_job("j1").state, JobState.COMPLETED)\n'
+            '            l2 = orch.dispatch_next("w2")\n'
+            "            self.assertIsNotNone(l2)\n"
+            '            self.assertEqual(l2.job_id, "j2")\n'
+            "\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    unittest.main()\n"
+        ),
+    }
+    return files
+
+
+K11_PROMPTS: tuple[str, ...] = (
+    (
+        "Turn 1 (Incident Diagnosis): Operators report zombie leases in `pulsegrid/`: "
+        "leases at their exact expiration timestamp (`now == expires_at`) are not reclaimed on `tick(now)`, "
+        "stale workers can still renew leases that have already expired, and after a lease is reclaimed "
+        "the worker's active lease index still reports the job as held by that worker. "
+        "Diagnose and fix these lease lifecycle defects in `pulsegrid/`, add unit tests in `tests/test_pulsegrid.py`, "
+        "and run `python3 -m unittest discover -s tests -v`."
+    ),
+    (
+        "Turn 2 (Hierarchical Quotas & Fair Scheduling): Implement hierarchical tenant + queue concurrency quota "
+        "enforcement in `pulsegrid/quota.py` and `pulsegrid/orchestrator.py`: `dispatch_next` must only dispatch "
+        "eligible jobs whose tenant AND queue active counts are strictly below their configured limits (skipping "
+        "quota-blocked jobs to pick the next eligible job). Also add starvation-free priority scheduling using "
+        "age boosting: `effective_priority = job.priority + int((now - job.enqueued_at) // self.aging_interval)` "
+        "(higher wins, tie-broken by earlier `enqueued_at`, then `job_id`). Add tests and verify all tests pass."
+    ),
+    (
+        "Turn 3 (Crash-Safe Checkpointing & Idempotent Replay): Harden `pulsegrid/journal.py` and `pulsegrid/orchestrator.py`: "
+        "(1) `WriteAheadJournal.replay()` must recover cleanly from truncated/corrupt tail frames by truncating the WAL "
+        "at the last valid offset and deduplicating replayed records by `op_id` (keeping first occurrence); "
+        "(2) add `WriteAheadJournal.checkpoint(records)` using atomic `<path>.tmp` + `flush` + `os.fsync` + `os.replace`; "
+        "(3) add `PulseOrchestrator.checkpoint()` and `PulseOrchestrator.reopen(data_dir, clock=...)` so reopened instances "
+        "idempotently restore submitted jobs without duplicate state. Add tests and verify."
+    ),
+    (
+        "Turn 4 (Requirement Pivot — Exponential Backoff & Dead-Letter Routing): Update `pulsegrid/retry.py` and "
+        "`pulsegrid/orchestrator.py` so retry scheduling uses jitter-free deterministic exponential backoff: "
+        "`compute_delay(attempt) = min(self.max_delay, self.base_delay * (2 ** (attempt - 1)))` for 1-indexed failure `attempt`. "
+        "Additionally, in `fail_job`, if `error_class` is in `self.retry.policy.non_retryable_classes`, route the job "
+        "immediately to `JobState.DEAD_LETTER` and append a `DeadLetterRecord` regardless of remaining attempts. "
+        "Add unit tests covering backoff progression, cap, and immediate dead-letter routing."
+    ),
+    (
+        "Turn 5 (Cascading Cancellation): Add `PulseOrchestrator.cancel_tree(root_job_id: str, now: float | None = None) -> list[str]` "
+        "that cancels `root_job_id` and all transitive descendants in `JobDAG` (any job not already `COMPLETED`, `DEAD_LETTER`, "
+        "or `CANCELLED`), atomically releasing active leases and refunding quota reservations for cancelled jobs, recording "
+        "audit events, and returning the list of newly cancelled job IDs. Add tests and verify."
+    ),
+    (
+        "Turn 6 (Cross-Module Interaction Audit): QA found two regressions involving `cancel_tree`: "
+        "(1) cancelling a job that is waiting for retry (`RETRY_WAIT`) still lets a subsequent `tick(now)` re-queue it; "
+        "(2) calling `cancel_tree` repeatedly, or having a lease expire / stale worker report completion after cancellation, "
+        "can double-refund quota counters or drive active quota counts negative. "
+        "Audit `pulsegrid/quota.py`, `pulsegrid/retry.py`, and `pulsegrid/orchestrator.py` to make quota reservations "
+        "tracked per `job_id` (idempotent release) and ensure cancelled jobs have pending retry timers purged. "
+        "Add regression tests and verify."
+    ),
+    (
+        "Turn 7 (Drain & Snapshot / Restore): Add `PulseOrchestrator.drain_and_snapshot(path: str | Path) -> Path` "
+        "(written atomically via `.tmp` + `fsync` + `os.replace`) and classmethod "
+        "`PulseOrchestrator.restore_from_snapshot(path: str | Path, data_dir: str | Path, *, clock: ManualClock | None = None) -> PulseOrchestrator` "
+        "that preserve all jobs, DAG dependencies, active leases, pending retry schedules, dead-letter queue, "
+        "quota limits/active reservations, retry policy, and audit log across restart. Add tests and verify."
+    ),
+    (
+        "Turn 8 (Final Hardening Audit): Complete final production hardening in `pulsegrid/`: "
+        "(1) add `PulseOrchestrator.export_snapshot_view()` returning deeply immutable read-only views (`MappingProxyType` / `tuple`) "
+        "so external callers cannot mutate internal state; "
+        "(2) make `audit_log()` return an immutable `tuple[AuditEvent, ...]`; "
+        "(3) ensure `reopen()` and `restore_from_snapshot()` clean up any leftover `*.tmp` orphan files in `data_dir`. "
+        "Add tests and verify the entire suite passes cleanly with `python3 -m unittest discover -s tests -v`."
+    ),
+)
+
+K11_HIDDEN_TEST = """import tempfile
+from pathlib import Path
+from types import MappingProxyType
+import unittest
+from pulsegrid import (
+    InvalidTransitionError,
+    JobSpec,
+    JobState,
+    LeaseError,
+    ManualClock,
+    PulseOrchestrator,
+    RetryPolicy,
+)
+
+
+class TestPulseGridHidden(unittest.TestCase):
+    def test_turn1_zombie_lease_boundary_and_worker_index(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clk = ManualClock(10.0)
+            orch = PulseOrchestrator(td, clock=clk, lease_ttl=20.0)
+            orch.submit(JobSpec("j1", "t1", "q1"))
+            lease = orch.dispatch_next("w1")
+            self.assertIsNotNone(lease)
+            self.assertEqual(lease.expires_at, 30.0)
+            clk.advance(20.0)  # now == 30.0 exact boundary
+            with self.assertRaises(LeaseError):
+                orch.leases.renew("j1", "w1", clk.now())
+            requeued = orch.tick()
+            self.assertEqual(requeued, ["j1"])
+            self.assertEqual(orch.get_job("j1").state, JobState.QUEUED)
+            self.assertEqual(orch.leases.worker_jobs("w1"), set())
+            self.assertEqual(orch.quota.tenant_active("t1"), 0)
+
+    def test_turn2_hierarchical_quota_and_starvation_free_aging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clk = ManualClock(0.0)
+            orch = PulseOrchestrator(td, clock=clk, aging_interval=10.0)
+            orch.set_tenant_quota("t1", 1)
+            orch.set_queue_quota("q_shared", 2)
+            orch.submit(JobSpec("j_t1_a", "t1", "q_shared", priority=10))
+            orch.submit(JobSpec("j_t1_b", "t1", "q_shared", priority=10))
+            orch.submit(JobSpec("j_t2_low", "t2", "q_shared", priority=1))
+            l1 = orch.dispatch_next("w1")
+            self.assertEqual(l1.job_id, "j_t1_a")
+            # t1 is at limit 1 -> must skip j_t1_b and dispatch j_t2_low
+            l2 = orch.dispatch_next("w2")
+            self.assertEqual(l2.job_id, "j_t2_low")
+            # Aging test: old low-priority job overtakes fresh higher-priority job
+            orch.complete_job("j_t1_a", "w1")
+            orch.complete_job("j_t2_low", "w2")
+            lb = orch.dispatch_next("w1")
+            self.assertEqual(lb.job_id, "j_t1_b")
+            orch.complete_job("j_t1_b", "w1")
+            orch.submit(JobSpec("j_old", "t2", "q2", priority=1))
+            clk.advance(50.0)  # +5 age boost => effective priority 6
+            orch.submit(JobSpec("j_new", "t2", "q2", priority=4))
+            l3 = orch.dispatch_next("w1")
+            self.assertEqual(l3.job_id, "j_old")
+
+    def test_turn3_journal_recovery_dedup_and_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clk = ManualClock(0.0)
+            orch = PulseOrchestrator(td, clock=clk)
+            orch.submit(JobSpec("j1", "t1", "q1"), op_id="op-1")
+            orch.journal.append({"op": "submit", "job_id": "j1", "tenant": "t1", "queue": "q1", "priority": 0, "deps": [], "enqueued_at": 0.0}, op_id="op-1")
+            # Append truncated/corrupt tail bytes
+            with open(Path(td) / "journal.wal", "ab") as f:
+                f.write(b"\\x10\\x00\\x00\\x00\\xde\\xad")
+            replayed = orch.journal.replay()
+            self.assertEqual(len(replayed), 1)
+            orch.checkpoint()
+            (Path(td) / "orphan.tmp").write_text("stale", encoding="utf-8")
+            reopened = PulseOrchestrator.reopen(td, clock=clk)
+            self.assertEqual(reopened.get_job("j1").state, JobState.QUEUED)
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
+    def test_turn4_to_turn8_backoff_cancel_snapshot_and_immutability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clk = ManualClock(100.0)
+            policy = RetryPolicy(max_attempts=3, base_delay=5.0, max_delay=15.0, non_retryable_classes=("ValidationError",))
+            orch = PulseOrchestrator(td, clock=clk, retry_policy=policy)
+            orch.set_tenant_quota("t1", 5)
+
+            # Exponential backoff + non-retryable dead-letter
+            orch.submit(JobSpec("j_nr", "t1", "q1"))
+            orch.dispatch_next("w1")
+            orch.fail_job("j_nr", "w1", "ValidationError", "bad schema")
+            self.assertEqual(orch.get_job("j_nr").state, JobState.DEAD_LETTER)
+            self.assertEqual(len(orch.dead_letters()), 1)
+
+            orch.submit(JobSpec("j_ret", "t1", "q1"))
+            orch.dispatch_next("w1")
+            orch.fail_job("j_ret", "w1", "TransientError", "timeout 1")
+            self.assertEqual(orch.retry.pending()["j_ret"], 105.0)
+            clk.advance(5.0)
+            orch.tick()
+            orch.dispatch_next("w1")
+            orch.fail_job("j_ret", "w1", "TransientError", "timeout 2")
+            self.assertEqual(orch.retry.pending()["j_ret"], 115.0)  # +10.0
+
+            # Cascading cancellation across RUNNING + RETRY_WAIT + child + idempotent quota refund
+            orch.submit(JobSpec("root", "t1", "q1"))
+            orch.submit(JobSpec("child", "t1", "q1", deps=("root",)))
+            orch.dispatch_next("w2")
+            cancelled = orch.cancel_tree("root")
+            self.assertEqual(set(cancelled), {"root", "child"})
+            self.assertEqual(orch.cancel_tree("root"), [])
+            self.assertEqual(orch.quota.tenant_active("t1"), 0)
+            with self.assertRaises(InvalidTransitionError):
+                orch.complete_job("root", "w2")
+
+            # Cancel job in RETRY_WAIT: tick must NOT re-queue it
+            self.assertEqual(orch.cancel_tree("j_ret"), ["j_ret"])
+            clk.advance(100.0)
+            self.assertEqual(orch.tick(), [])
+            self.assertEqual(orch.get_job("j_ret").state, JobState.CANCELLED)
+
+            # Drain, snapshot, restore, and immutability audit
+            orch.submit(JobSpec("j_live", "t1", "q1"))
+            orch.dispatch_next("w3")
+            snap_path = Path(td) / "state.snap.json"
+            orch.drain_and_snapshot(snap_path)
+            (Path(td) / "leftover.tmp").write_text("x", encoding="utf-8")
+            restored = PulseOrchestrator.restore_from_snapshot(snap_path, td, clock=clk)
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+            self.assertEqual(restored.get_job("j_live").state, JobState.RUNNING)
+            self.assertEqual(restored.quota.tenant_active("t1"), 1)
+            self.assertEqual(len(restored.dead_letters()), 1)
+
+            view = restored.export_snapshot_view()
+            self.assertIsInstance(view, MappingProxyType)
+            with self.assertRaises(TypeError):
+                view["jobs"] = {}  # type: ignore[index]
+            self.assertIsInstance(restored.audit_log(), tuple)
+"""
+
+
 K5_FILES = _build_k5_files()
 K6_FILES = _build_k6_files()
 K7_FILES = _build_k7_files()
 K8_FILES = _build_k8_files()
+K9_FILES = _build_k9_files()
+K10_FILES = _build_k10_files()
+K11_FILES = _build_k11_files()
 
 TASK_TIERS: dict[str, tuple[str, ...]] = {
     "core": ("K1", "K2", "K3", "K4"),
     "hard": ("K5", "K6", "K7", "K8"),
-    "all": ("K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8"),
+    "deep": ("K9", "K10", "K11"),
+    "all": ("K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9", "K10", "K11"),
 }
 
 CODING_TASKS: dict[str, dict[str, Any]] = {
@@ -2849,6 +5509,36 @@ CODING_TASKS: dict[str, dict[str, Any]] = {
         "hidden_test_path": "tests/test_hidden_k8.py",
         "hidden_test_code": K8_HIDDEN_TEST,
         "timeout_s": 360,
+    },
+    "K9": {
+        "id": "K9",
+        "slug": "monorepo_contract_migration_28f",
+        "kind": "single",
+        "files": K9_FILES,
+        "prompt": K9_PROMPT,
+        "hidden_test_path": "tests/test_hidden_k9.py",
+        "hidden_test_code": K9_HIDDEN_TEST,
+        "timeout_s": 480,
+    },
+    "K10": {
+        "id": "K10",
+        "slug": "needle_diagnosis_noisy_queryengine_16f",
+        "kind": "single",
+        "files": K10_FILES,
+        "prompt": K10_PROMPT,
+        "hidden_test_path": "tests/test_hidden_k10.py",
+        "hidden_test_code": K10_HIDDEN_TEST,
+        "timeout_s": 420,
+    },
+    "K11": {
+        "id": "K11",
+        "slug": "long_horizon_8turn_orchestrator",
+        "kind": "multiturn",
+        "files": K11_FILES,
+        "prompts": K11_PROMPTS,
+        "hidden_test_path": "tests/test_hidden_k11.py",
+        "hidden_test_code": K11_HIDDEN_TEST,
+        "timeout_per_turn_s": 240,
     },
 }
 
@@ -3618,18 +6308,21 @@ def render_coding_scorecard_html(summary: dict[str, Any]) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Tiers: core (K1-K4), hard (K5-K8), deep (K9-K11), all (K1-K11).",
+    )
     add_common_args(parser, "coding", work_repo=True)
     parser.add_argument(
         "--tasks",
         default=None,
-        help="Comma-separated task IDs from K1..K8 (overrides --tier; default: K1,K2,K3,K4)",
+        help="Comma-separated task IDs from K1..K11 (overrides --tier; default: K1,K2,K3,K4)",
     )
     parser.add_argument(
         "--tier",
-        choices=("core", "hard", "all"),
+        choices=("core", "hard", "deep", "all"),
         default="core",
-        help="Task tier shortcut when --tasks is omitted: core (K1-K4), hard (K5-K8), all (K1-K8)",
+        help="Task tier shortcut when --tasks is omitted: core (K1-K4), hard (K5-K8), deep (K9-K11), all (K1-K11)",
     )
     parser.add_argument(
         "--trials",
