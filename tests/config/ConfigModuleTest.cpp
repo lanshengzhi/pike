@@ -260,7 +260,7 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     const auto def = ld(false);
     CHECK(def.diagnostics.empty());
     CHECK(def.merged.codemode.mode == "on");
-    CHECK(def.merged.codemode.inline_budget == 3000U);
+    CHECK(def.merged.codemode.inline_budget == 0U);
 
     wu(R"({"codemode":{"mode":"only","inline_budget":1500}})");
     wp(R"({"codemode":{"inline_budget":0}})");
@@ -283,7 +283,7 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     wu(R"({"codemode":{"mode":"bogus","inline_budget":-5,"extra":true}})");
     const auto bad = ld(false);
     CHECK(bad.merged.codemode.mode == "on");
-    CHECK(bad.merged.codemode.inline_budget == 3000U);
+    CHECK(bad.merged.codemode.inline_budget == 0U);
     for (std::string_view k :
          {"codemode.mode", "codemode.inline_budget", "codemode.extra"}) {
       CAPTURE(k);
@@ -293,7 +293,7 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     wu(R"({"codemode":{"mode":123,"inline_budget":12.5}})");
     const auto bad_types = ld(false);
     CHECK(bad_types.merged.codemode.mode == "on");
-    CHECK(bad_types.merged.codemode.inline_budget == 3000U);
+    CHECK(bad_types.merged.codemode.inline_budget == 0U);
     CHECK(HasDiag(bad_types.diagnostics, Sev::kWarning, "codemode.mode"));
     CHECK(HasDiag(bad_types.diagnostics, Sev::kWarning,
                   "codemode.inline_budget"));

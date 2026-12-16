@@ -138,6 +138,7 @@ struct ToolMetadataView {
   std::string_view namespace_instructions{};
   std::span<const std::string> namespace_aliases{};
   std::string_view description{};
+  std::span<const std::string_view> prompt_guidelines{};
   std::string_view input_schema_json{};
   std::optional<std::string_view> output_schema_json{};
   std::optional<std::string_view> return_type_override{};
@@ -918,7 +919,15 @@ std::string RenderToolSignature(const ToolMetadataView& tool,
 
 std::string RenderMemberBlock(const ToolMetadataView& tool,
                               std::size_t input_max_chars) {
-  std::string out = FormatDocComment(tool.description, kIndent);
+  std::string desc{tool.description};
+  for (const std::string_view g : tool.prompt_guidelines) {
+    const std::string_view trimmed = pike::TrimAscii(g);
+    if (trimmed.empty()) continue;
+    if (!desc.empty()) desc.push_back('\n');
+    desc += "- ";
+    desc.append(trimmed);
+  }
+  std::string out = FormatDocComment(desc, kIndent);
   const std::string js_name =
       codemode::NormalizeCodemodeIdentifier(tool.raw_name);
   if (!tool.raw_name.empty() && tool.raw_name != js_name) {
@@ -1001,6 +1010,7 @@ std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
         .raw_name = spec->name,
         .namespace_name = "builtin",
         .description = desc,
+        .prompt_guidelines = spec->prompt_guidelines,
         .input_schema_json = schema,
         .return_type_override = ret,
         .exposure = spec->exposure,
@@ -1773,6 +1783,46 @@ std::optional<std::string> ExtractReadImageJson(const ToolOutcome& outcome,
   return w.Finish();
 }
 
+std::string ComparableToolKey(std::string_view name) {
+  std::string out;
+  out.reserve(name.size());
+  for (const char raw : name) {
+    const auto ch = static_cast<unsigned char>(raw);
+    if (ch >= 'A' && ch <= 'Z') {
+      out.push_back(static_cast<char>(ch - 'A' + 'a'));
+    } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  return out;
+}
+
+template <typename ImplT>
+std::optional<std::string> ResolveUniqueDynamicComparable(
+    const ImplT& impl, std::string_view raw_name) {
+  const std::string wanted = ComparableToolKey(raw_name);
+  if (wanted.empty()) return std::nullopt;
+  std::optional<std::string> match;
+  for (const std::unique_ptr<DynamicTool>& dyn : impl.dynamic_tools) {
+    if (ComparableToolKey(dyn->schema.name) == wanted) {
+      if (match.has_value()) return std::nullopt;
+      match = dyn->schema.name;
+    }
+  }
+  return match;
+}
+
+template <typename ImplT>
+std::string AppendCompactSignatureHint(const ImplT& impl,
+                                       std::string_view tool_name,
+                                       std::string message) {
+  if (const auto view = ResolveToolView(impl, tool_name); view.has_value()) {
+    message += "\nExpected signature: tools.";
+    message += RenderToolSignature(*view, 1200U, /*compact=*/true);
+  }
+  return message;
+}
+
 template <typename ImplT>
 pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     pike::WeakHandle<ImplT> owner, ToolCallRequest req,
@@ -1796,8 +1846,12 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
       impl->namespace_ready_waiter) {
     const std::vector<std::string> pending =
         impl->pending_namespaces_provider();
-    if (std::find(pending.begin(), pending.end(), *mcp_ns) != pending.end()) {
-      const std::string ns_str{*mcp_ns};
+    const auto it =
+        std::find_if(pending.begin(), pending.end(), [&](const std::string& p) {
+          return ComparableToolKey(p) == ComparableToolKey(*mcp_ns);
+        });
+    if (it != pending.end()) {
+      const std::string& ns_str = *it;
       auto waiter = impl->namespace_ready_waiter;
       (void)co_await pike::AwaitAsyncOp<bool>(
           [waiter = std::move(waiter),
@@ -1808,6 +1862,14 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
       if (impl == nullptr || token.IsCancelled()) {
         co_return err_reply("Operation aborted");
       }
+    }
+  }
+  if (impl->FindBuiltin(req.name) == nullptr &&
+      FindNestedOnlyBuiltin(req.name) == nullptr &&
+      impl->FindDynamic(req.name) == nullptr) {
+    if (auto resolved_name = ResolveUniqueDynamicComparable(*impl, req.name);
+        resolved_name.has_value()) {
+      req.name = std::move(*resolved_name);
     }
   }
   if (const pike::Status vis = CheckNestedVisibility(*impl, req.name);
@@ -1829,14 +1891,16 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
         spec->kind, req,
         {.allow_structured_read = true, .allow_structured_search = true});
     if (!checked.has_value()) {
-      co_return err_reply(checked.error().message);
+      co_return err_reply(AppendCompactSignatureHint(
+          *impl, req.name, std::move(checked.error().message)));
     }
     validated = {.request = req, .spec = spec, .args = std::move(*checked)};
   } else if (const DynamicTool* dyn = impl->FindDynamic(req.name)) {
     if (const pike::Status arg_ok =
             detail::ValidateDynamicArgumentsJson(req.name, req.arguments);
         !arg_ok.has_value()) {
-      co_return err_reply(arg_ok.error().message);
+      co_return err_reply(AppendCompactSignatureHint(
+          *impl, req.name, std::move(arg_ok.error().message)));
     }
     has_output_schema = dyn->output_schema_json.has_value() &&
                         !pike::TrimAscii(*dyn->output_schema_json).empty();
@@ -1909,12 +1973,13 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
         std::get<detail::FindParams>(validated.args).structured) ||
        (validated.spec->kind == detail::ToolKind::kGrep &&
         std::get<detail::GrepParams>(validated.args).structured));
-  ToolOutcome outcome =
-      co_await ImplT::RunToolBody(owner, validated, bash_env,
-                                  {.supports_image_input = false,
-                                   .structured_content = structured_read,
-                                   .raw_script_text = !structured_read},
-                                  std::move(token));
+  ToolOutcome outcome = co_await ImplT::RunToolBody(
+      owner, validated, bash_env,
+      {.supports_image_input = false,
+       .structured_content = structured_read,
+       .raw_script_text = !structured_read,
+       .max_chars = codemode::kNestedBashMaxOutputBytes},
+      std::move(token));
 
   if ((structured_read || structured_search) && outcome.success) {
     co_return codemode::HostReply{
@@ -2017,24 +2082,9 @@ std::optional<std::string> DescribeOutputUnionFields(pike::json::View schema,
 
 std::string FormatCodemodeReturnHint(const ToolMetadataView& tool) {
   if (tool.is_builtin) {
-    if (tool.raw_name == "read") {
-      return "a string (default) or `{ path, kind, lines?, entries?, "
-             "total_lines?, total_entries?, next_offset?, truncated }` with "
-             "`structured: true`";
-    }
     if (tool.raw_name == "bash") {
       return "`{ output, exit_code, execution_stop, truncated, spill_path?, "
              "wall_time_ms }`";
-    }
-    if (tool.raw_name == "find") {
-      return "a string (default) or `{ root, files: [{ path, rel_path, "
-             "is_dir, size_bytes }], total, truncated }` with "
-             "`structured: true`";
-    }
-    if (tool.raw_name == "grep") {
-      return "a string (default) or `{ matches: [{ path, line, text }], "
-             "files_matched, total_matches, truncated }` with "
-             "`structured: true`";
     }
     return "a string";
   }
@@ -2116,47 +2166,111 @@ std::string RenderCodemodeNamespacesBlock(
   return out;
 }
 
+std::string RenderInlineToolMember(const ToolMetadataView& tool,
+                                   bool include_guidelines) {
+  constexpr std::size_t kPerToolCap = 1'600U;
+  std::string member;
+  if (!tool.is_builtin) {
+    if (const std::string summary = detail::FirstLine(tool.description);
+        !summary.empty()) {
+      member.append(kIndent);
+      member += "// " + SanitizeSingleLineComment(summary) + "\n";
+    }
+  }
+  if (include_guidelines) {
+    for (const std::string_view g : tool.prompt_guidelines) {
+      const std::string_view trimmed = pike::TrimAscii(g);
+      if (trimmed.empty()) continue;
+      member.append(kIndent);
+      member += "// - " + SanitizeSingleLineComment(trimmed) + "\n";
+    }
+  }
+  member.append(kIndent);
+  member += IndentMultiline(
+      RenderToolSignature(tool, kPerToolCap, /*compact=*/tool.is_builtin),
+      kIndent);
+  member.push_back('\n');
+  return member;
+}
+
 std::string RenderCodemodeInlineToolsBlock(
-    std::span<const ToolMetadataView> listed_tools, std::size_t inline_budget) {
-  if (listed_tools.empty()) return {};
-  if (inline_budget == 0U) {
+    std::span<const ToolMetadataView> force_inline_tools,
+    std::span<const ToolMetadataView> budgeted_tools,
+    std::size_t inline_budget) {
+  if (force_inline_tools.empty() && budgeted_tools.empty()) return {};
+
+  struct RenderedBudgetEntry {
+    std::size_t index{0};
+    std::string member{};
+    std::size_t tokens{0};
+  };
+
+  std::vector<std::size_t> selected_budgeted;
+  if (inline_budget > 0U && !budgeted_tools.empty()) {
+    // Fair round-robin across namespaces (cheapest remaining tool per group
+    // per round), so one large MCP server cannot starve other namespaces.
+    std::map<std::string_view, std::vector<RenderedBudgetEntry>> groups;
+    for (std::size_t i = 0U; i < budgeted_tools.size(); ++i) {
+      std::string member = RenderInlineToolMember(budgeted_tools[i],
+                                                  /*include_guidelines=*/false);
+      const std::size_t tokens =
+          (member.size() + kCharsPerToken - 1U) / kCharsPerToken;
+      groups[budgeted_tools[i].namespace_name].push_back(
+          {.index = i, .member = std::move(member), .tokens = tokens});
+    }
+    struct GroupQueue {
+      std::vector<RenderedBudgetEntry> items{};
+      std::size_t cursor{0};
+    };
+    std::vector<GroupQueue> queues;
+    queues.reserve(groups.size());
+    for (auto& [ns, items] : groups) {
+      std::stable_sort(
+          items.begin(), items.end(),
+          [](const RenderedBudgetEntry& a, const RenderedBudgetEntry& b) {
+            return a.tokens < b.tokens;
+          });
+      queues.push_back({.items = std::move(items), .cursor = 0U});
+    }
+    std::size_t remaining = inline_budget;
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      for (GroupQueue& q : queues) {
+        if (q.cursor >= q.items.size()) continue;
+        if (q.items[q.cursor].tokens > remaining) {
+          q.cursor = q.items.size();
+          continue;
+        }
+        remaining -= q.items[q.cursor].tokens;
+        selected_budgeted.push_back(q.items[q.cursor].index);
+        ++q.cursor;
+        progress = true;
+      }
+    }
+    std::sort(selected_budgeted.begin(), selected_budgeted.end());
+  }
+
+  const std::size_t omitted_budgeted =
+      budgeted_tools.size() - selected_budgeted.size();
+  if (force_inline_tools.empty() && selected_budgeted.empty()) {
     return "Inline tool declarations are omitted (`inline_budget = 0`); "
            "use `api(...)` to inspect callable tools.";
   }
+
   std::string block =
       "Tools on `tools`:\n```ts\n"
       "declare const tools: {\n";
-  std::size_t used_tokens = 0U;
-  std::size_t omitted = 0U;
-  constexpr std::size_t kPerToolCap = 1'600U;
-  for (std::size_t i = 0U; i < listed_tools.size(); ++i) {
-    std::string member;
-    if (!listed_tools[i].is_builtin) {
-      if (const std::string summary =
-              detail::FirstLine(listed_tools[i].description);
-          !summary.empty()) {
-        member.append(kIndent);
-        member += "// " + SanitizeSingleLineComment(summary) + "\n";
-      }
-    }
-    member.append(kIndent);
-    member += IndentMultiline(
-        RenderToolSignature(listed_tools[i], kPerToolCap,
-                            /*compact=*/listed_tools[i].is_builtin),
-        kIndent);
-    member.push_back('\n');
-    const std::size_t member_tokens =
-        (member.size() + kCharsPerToken - 1U) / kCharsPerToken;
-    if (used_tokens + member_tokens > inline_budget) {
-      omitted = listed_tools.size() - i;
-      break;
-    }
-    block += member;
-    used_tokens += member_tokens;
+  for (const ToolMetadataView& tool : force_inline_tools) {
+    block += RenderInlineToolMember(tool, /*include_guidelines=*/true);
   }
-  if (omitted > 0U) {
+  for (const std::size_t idx : selected_budgeted) {
+    block += RenderInlineToolMember(budgeted_tools[idx],
+                                    /*include_guidelines=*/false);
+  }
+  if (omitted_budgeted > 0U) {
     block.append(kIndent);
-    block += "// ... " + std::to_string(omitted) +
+    block += "// ... " + std::to_string(omitted_budgeted) +
              " more tool(s) omitted; use api(...) to inspect.\n";
   }
   block += "};\n```";
@@ -2218,13 +2332,13 @@ std::string ToolPipeline::Impl::RenderCodemodeSection() const {
   }
   std::ranges::sort(namespaces, {}, &CodemodeNsInfo::name);
 
-  std::vector<ToolMetadataView> listed_tools;
+  std::vector<ToolMetadataView> force_inline_tools;
   if (config.codemode.mode == CodemodeMode::kOnly) {
     auto push_inline = [&](std::string_view name) {
       if (!CheckNestedVisibility(*this, name).has_value()) return;
       if (const auto view = ResolveToolView(*this, name);
           view.has_value() && !view->IsUndeclaredExposure()) {
-        listed_tools.push_back(*view);
+        force_inline_tools.push_back(*view);
       }
     };
     std::unordered_set<std::string_view> added_nested;
@@ -2241,12 +2355,10 @@ std::string ToolPipeline::Impl::RenderCodemodeSection() const {
       if (added_nested.insert(nested.name).second) push_inline(nested.name);
     }
   }
-  listed_tools.insert(listed_tools.end(), codemode_tools.begin(),
-                      codemode_tools.end());
 
   std::string out = RenderCodemodeNamespacesBlock(namespaces);
   if (const std::string tools_block = RenderCodemodeInlineToolsBlock(
-          listed_tools, config.codemode.inline_budget);
+          force_inline_tools, codemode_tools, config.codemode.inline_budget);
       !tools_block.empty()) {
     if (!out.empty()) out += "\n\n";
     out += tools_block;

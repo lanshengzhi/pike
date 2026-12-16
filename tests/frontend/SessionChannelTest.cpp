@@ -632,9 +632,10 @@ TEST_CASE(
       CheckLacks(rd->description, "Codemode:");
     }
 
-    // 3. Settings default_tools +codemode with codemode.mode = "only" and
-    // inline_budget applies mode = "only", preserves model-only tools,
-    // and omits deferred MCP from inline declarations.
+    // 3. Settings default_tools +codemode with codemode.mode = "only"
+    // applies mode = "only", keeps hidden direct tools inlined even when
+    // inline_budget = 0, preserves model-only tools, and omits deferred MCP
+    // from inline declarations.
     auto count_direct_decls = [](std::string_view desc) {
       std::size_t count = 0U;
       for (std::string_view sig :
@@ -643,11 +644,9 @@ TEST_CASE(
       }
       return count;
     };
-    std::size_t small_budget_desc_size = 0U;
-    std::size_t small_budget_direct_count = 0U;
     REQUIRE(TryWriteFile(
         agent + "/config.json",
-        R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":250}})"));
+        R"({"default_tools":["+codemode"],"codemode":{"mode":"only","inline_budget":0}})"));
     {
       auto ch = OpenCh({.spec = InMemSpec()});
       REQUIRE(
@@ -657,8 +656,7 @@ TEST_CASE(
       REQUIRE(reqs.size() == 1U);
       const auto* cm = find_tool(reqs[0].tools, "codemode");
       REQUIRE(cm != nullptr);
-      small_budget_desc_size = reqs[0].system.size();
-      small_budget_direct_count = count_direct_decls(reqs[0].system);
+      CHECK(count_direct_decls(reqs[0].system) == 6U);
       CheckHas(reqs[0].system, "<codemode>");
       CheckLacks(cm->description, "declare const tools:");
       CheckLacks(reqs[0].system, "mcp__demo__structured_ok");
@@ -680,13 +678,16 @@ TEST_CASE(
       REQUIRE(reqs.size() == 1U);
       CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
       const auto* rd = find_tool(reqs[0].tools, "read");
+      const auto* bs = find_tool(reqs[0].tools, "bash");
       REQUIRE(rd != nullptr);
-      CHECK(find_tool(reqs[0].tools, "bash") != nullptr);
-      CheckHas(rd->description, "Codemode: `tools.read(args)` resolves to");
+      REQUIRE(bs != nullptr);
+      CheckLacks(rd->description, "Codemode:");
+      CheckHas(bs->description, "Codemode: `tools.bash(args)` resolves to");
     }
 
     // 5. CLI --codemode-mode only implicitly activates codemode without
-    // --tools +codemode and uses default inline_budget (larger than 250).
+    // --tools +codemode and keeps hidden direct tools inlined even at the
+    // default inline_budget (0).
     REQUIRE(TryWriteFile(agent + "/config.json", "{}"));
     {
       auto ch =
@@ -699,8 +700,7 @@ TEST_CASE(
       const auto* cm = find_tool(reqs[0].tools, "codemode");
       REQUIRE(cm != nullptr);
       CheckLacks(cm->description, "declare const tools:");
-      CHECK(small_budget_desc_size < reqs[0].system.size());
-      CHECK(small_budget_direct_count < count_direct_decls(reqs[0].system));
+      CHECK(count_direct_decls(reqs[0].system) == 6U);
       CHECK(find_tool(reqs[0].tools, "ask_user") == nullptr);
       CHECK(find_tool(reqs[0].tools, "read") == nullptr);
       CHECK(find_tool(reqs[0].tools, "bash") == nullptr);
@@ -884,8 +884,11 @@ TEST_CASE(
       REQUIRE(reqs.size() == 1U);
       CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
       const auto* rd = find_tool(reqs[0].tools, "read");
+      const auto* bs = find_tool(reqs[0].tools, "bash");
       REQUIRE(rd != nullptr);
-      CheckHas(rd->description, "Codemode:");
+      REQUIRE(bs != nullptr);
+      CheckLacks(rd->description, "Codemode:");
+      CheckHas(bs->description, "Codemode:");
       CHECK(reqs[0].cache.retention == ai::CacheRetention::kLong);
       CHECK(reqs[0].cache.routing_key.starts_with("pike-p-"));
     }

@@ -1605,6 +1605,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
       .display_path = args.path,
       .offset = args.offset.value_or(1),
       .limit = args.limit.value_or(read_kernel::kDefaultLineLimit),
+      .max_chars = options.max_chars,
   };
   auto projected = read_kernel::ReadFromPath(
       resolved, kernel_req,
@@ -1788,6 +1789,7 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
         .display_path = raw_path,
         .offset = 1,
         .limit = line_limit,
+        .max_chars = read_kernel::kNestedReadMaxChars,
     };
     auto projected = read_kernel::ReadFromPath(
         *resolved, kernel_req, read_kernel::ReadCapabilities{}, stop);

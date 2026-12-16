@@ -2321,9 +2321,14 @@ std::expected<ReadOutcome, ReadError> ReadFromFile(
             return ProjectPdf(file, peek, stop);
           },
           [&](const TextClass& tc) -> std::expected<ReadOutcome, ReadError> {
-            auto proj =
-                ProjectText(file, peek, tc, request,
-                            ReadBudget{.max_lines = request.limit}, stop);
+            const std::uint64_t max_chars =
+                request.max_chars.value_or(kDefaultMaxChars);
+            const ReadBudget text_budget{
+                .max_lines = request.limit,
+                .max_chars = max_chars,
+                .max_est_tokens = (max_chars + 3U) / 4U,
+            };
+            auto proj = ProjectText(file, peek, tc, request, text_budget, stop);
             if (!proj.has_value()) {
               return std::unexpected(std::move(proj.error()));
             }

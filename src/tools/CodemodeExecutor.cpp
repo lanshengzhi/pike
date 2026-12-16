@@ -1,6 +1,8 @@
 #include "CodemodeExecutor.hpp"
 
 #include "BashSpill.hpp"
+#include "pike/support/FileUtils.hpp"
+#include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/PipeFramer.hpp"
@@ -534,6 +536,42 @@ std::string MaybeStoreOverflowReturn(
          SummarizeJsonSchema(parsed_overflow->Root()) + "]";
 }
 
+std::string_view ImageExtensionForMime(std::string_view mime) noexcept {
+  if (mime == "image/png") return ".png";
+  if (mime == "image/jpeg" || mime == "image/jpg") return ".jpg";
+  if (mime == "image/gif") return ".gif";
+  if (mime == "image/webp") return ".webp";
+  return ".bin";
+}
+
+std::optional<std::string> SaveEmittedImage(
+    const pike::ai::ImageBlock& img, std::size_t index,
+    const bash_kernel::RollingSpillConfig& spill_config) {
+  if (spill_config.spill_dir.empty() || img.data.empty()) {
+    return std::nullopt;
+  }
+  const auto decoded = pike::Base64Decode(img.data);
+  if (!decoded.has_value()) {
+    return std::nullopt;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(spill_config.spill_dir, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  const std::string stem = spill_config.file_stem.empty()
+                               ? std::string{"codemode"}
+                               : spill_config.file_stem;
+  const std::filesystem::path target =
+      std::filesystem::path{spill_config.spill_dir} /
+      (stem + "-image-" + std::to_string(index + 1U) +
+       std::string{ImageExtensionForMime(img.mime_type)});
+  if (!pike::WriteFileAtomically(target.string(), *decoded).has_value()) {
+    return std::nullopt;
+  }
+  return target.string();
+}
+
 ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
                                 const ScriptRunResult& result,
                                 const RenderOptions& options) {
@@ -648,12 +686,30 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
                           err_summary);
   }
 
+  std::vector<std::optional<std::string>> saved_image_paths;
+  if (!result.emitted_images.empty()) {
+    saved_image_paths.reserve(result.emitted_images.size());
+    for (std::size_t i = 0U; i < result.emitted_images.size(); ++i) {
+      saved_image_paths.push_back(
+          SaveEmittedImage(result.emitted_images[i], i, options.spill_config));
+    }
+    if (const auto& saved0 = saved_image_paths[0]; saved0.has_value()) {
+      AppendSection(body, "[image saved to " + *saved0 + "]");
+    }
+  }
+
   std::vector<pike::ai::ContentBlock> content_blocks;
-  if (ok && !result.emitted_images.empty()) {
-    content_blocks.reserve(1U + result.emitted_images.size());
+  if (!result.emitted_images.empty()) {
+    content_blocks.reserve(result.emitted_images.size() * 2U);
     content_blocks.push_back(pike::ai::TextBlock{.text = body});
-    for (const pike::ai::ImageBlock& img : result.emitted_images) {
-      content_blocks.push_back(img);
+    content_blocks.push_back(result.emitted_images[0]);
+    for (std::size_t i = 1U; i < result.emitted_images.size(); ++i) {
+      if (const auto& saved = saved_image_paths[i]; saved.has_value()) {
+        const std::string note = "[image saved to " + *saved + "]";
+        AppendSection(body, note);
+        content_blocks.push_back(pike::ai::TextBlock{.text = note});
+      }
+      content_blocks.push_back(result.emitted_images[i]);
     }
   }
 

@@ -357,38 +357,45 @@ TEST_CASE(
       host->Stop();
     }
 
-    for (int i = 0; i < 60; ++i)
-      h_only.Register(MakeStaticDynamicTool(
-          "direct_bulk_tool_" + std::to_string(i), "ok", ToolExposure::kDirect,
-          true, std::nullopt, "Bulk direct tool " + std::to_string(i),
-          R"({"type":"object","properties":{"alpha":{"type":"string","description":"Alpha param"},"beta":{"type":"integer","minimum":1,"maximum":100,"description":"Beta param"}}})"));
-    const std::string sb = h_only.pipeline.RenderCodemodeSection();
-    CHECK(sb.size() < 16'000U);
-    CheckHas(sb, "direct_bulk_tool_0");
-    CheckLacks(sb, "direct_bulk_tool_59");
-
-    auto count_direct_decls = [](std::string_view text) {
-      std::size_t count = 0U;
-      for (std::string_view sig :
-           {"read(", "bash(", "edit(", "write(", "grep(", "find("}) {
-        if (text.find(sig) != std::string_view::npos) ++count;
-      }
-      return count;
-    };
-    ToolHarness h_small{
-        {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 250U},
+    // Codemode-exposed tools across namespaces obey inline_budget with fair
+    // round-robin selection (so no single large namespace starves others),
+    // while direct tools hidden by mode = "only" stay force-inlined even at
+    // inline_budget = 0 and carry their prompt_guidelines.
+    ToolHarness h_budget{
+        {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 350U},
          .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
-    const std::string ss = h_small.pipeline.RenderCodemodeSection();
-    CHECK(ss.size() < s0.size());
-    CHECK(count_direct_decls(ss) < count_direct_decls(s0));
+    for (int i = 0; i < 30; ++i) {
+      h_budget.Register(MakeStaticDynamicTool(
+          "mcp__alpha__op_" + std::to_string(i), "ok", ToolExposure::kCodemode,
+          true,
+          ToolNamespace{.name = "mcp__alpha", .description = "Alpha tools"},
+          "Alpha codemode tool " + std::to_string(i),
+          R"({"type":"object","properties":{"alpha":{"type":"string","description":"Alpha param"},"beta":{"type":"integer","minimum":1,"maximum":100,"description":"Beta param"}}})"));
+    }
+    h_budget.Register(MakeStaticDynamicTool(
+        "mcp__zeta__ping", "pong", ToolExposure::kCodemode, true,
+        ToolNamespace{.name = "mcp__zeta", .description = "Zeta tools"},
+        "Zeta ping.",
+        R"({"type":"object","properties":{"id":{"type":"string"}}})"));
+    const std::string sb = h_budget.pipeline.RenderCodemodeSection();
+    CheckContainsAll(
+        sb, {"read(", "bash(", "Use read to examine files", "mcp__alpha__op_0",
+             "mcp__zeta__ping", "more tool(s) omitted"});
+    CheckLacks(sb, "mcp__alpha__op_29");
 
     ToolHarness h_zero{
         {.codemode = {.mode = CodemodeMode::kOnly, .inline_budget = 0U},
          .selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
+    h_zero.Register(MakeStaticDynamicTool(
+        "mcp__zeta__ping", "pong", ToolExposure::kCodemode, true,
+        ToolNamespace{.name = "mcp__zeta", .description = "Zeta tools"},
+        "Zeta ping.",
+        R"({"type":"object","properties":{"id":{"type":"string"}}})"));
     const std::string sz = h_zero.pipeline.RenderCodemodeSection();
-    CheckLacks(sz, "declare const tools:");
-    CheckLacks(sz, "read(");
-    CheckContainsAll(sz, {"inline_budget = 0", "api(...)"});
+    CheckContainsAll(sz, {"declare const tools:", "read(", "bash(",
+                          "Use edit for targeted changes", "mcp__zeta (1 tool)",
+                          "more tool(s) omitted", "api(...)"});
+    CheckLacks(sz, "mcp__zeta__ping(");
   }
 
   SUBCASE("unified api() global inspects namespaces, tools, and searches") {

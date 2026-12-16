@@ -172,9 +172,10 @@ struct CodemodeConfig {
   // top-level declarations and listed inside `codemode`'s description up to
   // `inline_budget`, while `model-only` tools remain declared directly).
   CodemodeMode mode{CodemodeMode::kOn};
-  // Estimated token budget (~4 chars/token) for inline tool declarations in
-  // `codemode`'s description when `mode == kOnly`. Zero omits inline docs.
-  std::size_t inline_budget{3'000U};
+  // Estimated token budget (~4 chars/token) for inline tool declarations of
+  // non-direct `codemode`-exposed tools in `<codemode>`. Zero omits optional
+  // declarations while keeping direct tools hidden by `mode == kOnly` inlined.
+  std::size_t inline_budget{0U};
   // Maximum concurrent in-flight nested tool calls per Script Execution
   // (`read_only` calls run concurrently up to this cap; non-`read_only` calls
   // serialize on the host). Zero disables the concurrency cap.

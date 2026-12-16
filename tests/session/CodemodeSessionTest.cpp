@@ -802,12 +802,15 @@ TEST_CASE(
   REQUIRE(reqs.size() == 1U);
   CheckContainsAll(
       reqs[0].system,
-      {"- codemode:",
-       "Use codemode to batch independent tool calls (Promise.allSettled)",
+      {"- codemode:", "Prefer codemode over sequential tool calls",
        "Load a skill's file when the task matches its description.",
-       "check-skill"});
+       "check-skill", "<codemode>", "cat or sed", "PIKE_*"});
+  const std::size_t cm_pos = reqs[0].system.find("<codemode>");
+  REQUIRE(cm_pos != std::string::npos);
+  const std::string_view before_codemode =
+      std::string_view{reqs[0].system}.substr(0U, cm_pos);
   CheckContainsNone(
-      reqs[0].system,
+      before_codemode,
       {"- read:", "- bash:", "- edit:", "- write:", "cat or sed", "PIKE_*",
        "Use the read tool to load", "Use bash to load", "single bash call"});
 }

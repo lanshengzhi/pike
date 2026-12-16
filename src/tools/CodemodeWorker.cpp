@@ -10,6 +10,12 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -62,7 +68,7 @@ constexpr std::string_view kPreludeSource = R"JS(
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   const { stringify, parse: parseJson } = JSON;
   const ErrorCtor = Error, TypeErrorCtor = TypeError, StringCtor = String;
-  const SetCtor = Set, ArrayCtor = Array, MathObj = Math, NumberCtor = Number;
+  const MapCtor = Map, SetCtor = Set, ArrayCtor = Array, MathObj = Math, NumberCtor = Number;
   const PromiseCtor = Promise, ProxyCtor = Proxy, ReflectObj = Reflect;
   const defineRO = (obj, key, value, enumerable) =>
     defineProperty(obj, key, { value, writable: false, enumerable, configurable: false });
@@ -142,13 +148,31 @@ constexpr std::string_view kPreludeSource = R"JS(
     }
   }
 
+  function rewriteTdzMessage(err) {
+    const msg = StringCtor(err && err.message !== undefined ? err.message : "");
+    if (!err || err.name !== "ReferenceError") return msg;
+    const m = /^'?([^'\s]+)'? is not initialized$/.exec(msg);
+    const id = m && m[1];
+    if (id && (id in globalThis)) {
+      return msg + ": the script declares its own " + id +
+             ", which hides the global " + id + "; name the variable differently";
+    }
+    return msg;
+  }
+
   function formatValue(value, pretty) {
     const t = typeof value;
     if (t === "string") return value;
     if (value === undefined) return "undefined";
     if (value === null) return "null";
     if (t !== "object") return StringCtor(value);
-    if (value instanceof ErrorCtor) return StringCtor(value.stack || value);
+    if (value instanceof ErrorCtor) {
+      const msg = rewriteTdzMessage(value);
+      const head = msg ? (StringCtor(value.name) + ": " + msg) : StringCtor(value.name);
+      const stack = typeof value.stack === "string" ? value.stack : "";
+      if (!stack) return head;
+      return stack.startsWith(head) ? stack : (head + "\n" + stack);
+    }
     if (!pretty) return safeStringify(value, 0);
     const compact = safeStringify(value, 0);
     if (compact.length <= 2048) return safeStringify(value, 2);
@@ -176,6 +200,19 @@ constexpr std::string_view kPreludeSource = R"JS(
     return __callTool(rawName, typeof s === "string" ? s : "null");
   });
 
+  const comparable = (name) => StringCtor(name).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const segmentsOf = (name) => StringCtor(name).split("__").map(comparable);
+  const startsWithSegs = (segs, prefix) =>
+    prefix.length > 0 && prefix.every((seg, i) => segs[i] === seg);
+
+  const comparableToolMap = new MapCtor();
+  const registerComparable = (map, key, val) => {
+    const norm = comparable(key);
+    if (!norm) return;
+    if (!map.has(norm)) map.set(norm, val);
+    else if (map.get(norm) !== val) map.set(norm, null);
+  };
+
   for (const entry of parseJson(__callableToolsJson || "[]")) {
     const rawName = entry && entry.raw_name;
     if (typeof rawName !== "string" || !rawName) continue;
@@ -184,6 +221,8 @@ constexpr std::string_view kPreludeSource = R"JS(
       defineRO(rawToolsTarget, rawName, makeToolFn(rawName), true);
       if (typeof entry.js_name === "string" && entry.js_name) addSuggestion(entry.js_name);
       addSuggestion(rawName);
+      registerComparable(comparableToolMap, rawName, rawName);
+      if (jsName !== rawName) registerComparable(comparableToolMap, jsName, rawName);
     }
     if (jsName !== rawName) pendingAliases.push([jsName, rawName]);
     allToolsList.push(freeze({
@@ -255,49 +294,163 @@ constexpr std::string_view kPreludeSource = R"JS(
     return scored.slice(0, 5).map((item) => item.name);
   }
 
-  const pendingNsSet = new SetCtor();
+  const rejectTrap = () => false;
+  const pendingNamespaces = [];
   for (const ns of parseJson(__pendingNamespacesJson || "[]")) {
-    if (typeof ns === "string" && ns.length > 0) pendingNsSet.add(ns);
+    if (typeof ns !== "string" || !ns) continue;
+    const canonical = ns.startsWith("mcp__") ? ns : ("mcp__" + ns);
+    pendingNamespaces.push({ name: canonical, shortName: ns, segments: segmentsOf(canonical), shortSegments: segmentsOf(ns) });
   }
-  const pendingNsProxies = createObj(null);
-  const makePendingNsProxy = (ns) => {
-    if (hasOwn(pendingNsProxies, ns)) return pendingNsProxies[ns];
-    const p = new ProxyCtor(createObj(null), {
-      get(_t, method) {
-        if (typeof method !== "string" || method === "then" || method === "toJSON") return undefined;
-        return makeToolFn("mcp__" + ns + "__" + method);
+
+  const toolEntries = allToolsList.map((entry) => ({
+    entry,
+    segments: segmentsOf(entry.js_name),
+    rawSegments: entry.js_name.split("__"),
+    nsNorm: comparable(entry.namespace),
+    shortNsNorm: entry.namespace.startsWith("mcp__")
+      ? comparable(entry.namespace.slice(5))
+      : comparable(entry.namespace),
+  }));
+
+  const namespaceCache = new MapCtor();
+
+  function pendingOf(prefix) {
+    const segs = segmentsOf(prefix);
+    const rawParts = prefix.split("__");
+    let matchedNs = null;
+    let matchedLen = 0;
+    let isAncestor = false;
+    for (const pn of pendingNamespaces) {
+      for (const candidateSegs of [pn.segments, pn.shortSegments]) {
+        if (segs.length > candidateSegs.length && startsWithSegs(segs, candidateSegs)) {
+          if (candidateSegs.length > matchedLen) {
+            matchedNs = pn;
+            matchedLen = candidateSegs.length;
+          }
+        } else if (segs.length <= candidateSegs.length && startsWithSegs(candidateSegs, segs)) {
+          isAncestor = true;
+        }
+      }
+    }
+    if (!matchedNs && !isAncestor) return undefined;
+    const label = "tools." + prefix;
+    const callName = matchedNs
+      ? [matchedNs.name, ...rawParts.slice(matchedLen)].join("__")
+      : "";
+    const target = matchedNs ? makeToolFn(callName) : (() => {});
+    return new ProxyCtor(target, {
+      get(obj, prop, receiver) {
+        if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
+        if (matchedNs && prop in obj) return ReflectObj.get(obj, prop, receiver);
+        const child = namespaceOf(prefix + "__" + prop);
+        if (child === undefined) {
+          throw new TypeErrorCtor("Unknown tool '" + label + "." + prop + "'. await api(\"" + prefix + "\") shows matching APIs.");
+        }
+        return child;
+      },
+      apply(obj, self, args) {
+        if (matchedNs) return ReflectObj.apply(obj, self, args);
+        throw new TypeErrorCtor(label + " is a namespace, not a tool: call one of its tools, " + label + ".<tool>(args). await api(\"" + prefix + "\") shows them.");
       },
       set: rejectTrap, defineProperty: rejectTrap, deleteProperty: rejectTrap, setPrototypeOf: rejectTrap,
     });
-    pendingNsProxies[ns] = p;
-    return p;
-  };
-  const extractMcpNamespace = (prop) => {
-    if (typeof prop !== "string" || !prop.startsWith("mcp__")) return "";
-    const sep = prop.indexOf("__", 5);
-    return sep > 5 ? prop.slice(5, sep) : "";
-  };
+  }
 
-  const rejectTrap = () => false;
+  function namespaceOf(prefix) {
+    const cacheKey = comparable(prefix) + "::" + segmentsOf(prefix).join("__");
+    if (namespaceCache.has(cacheKey)) return namespaceCache.get(cacheKey);
+    const segs = segmentsOf(prefix);
+    const members = () => {};
+    const keys = [];
+    const seenKeys = new SetCtor();
+    const memberComparable = new MapCtor();
+    const addMember = (key, fn) => {
+      if (!key || seenKeys.has(key)) return;
+      seenKeys.add(key);
+      keys.push(key);
+      defineRO(members, key, fn, true);
+      registerComparable(memberComparable, key, key);
+    };
+
+    for (const item of toolEntries) {
+      if (item.segments.length > segs.length && startsWithSegs(item.segments, segs)) {
+        const key = item.rawSegments.slice(segs.length).join("__");
+        addMember(key, rawToolsTarget[item.entry.name]);
+      }
+    }
+    if (keys.length === 0 && segs.length === 1) {
+      const wantedNs = segs[0];
+      for (const item of toolEntries) {
+        if ((item.nsNorm && item.nsNorm === wantedNs) ||
+            (item.shortNsNorm && item.shortNsNorm === wantedNs)) {
+          const nsPrefix = item.entry.namespace + "__";
+          const prefixMcp = item.entry.namespace.startsWith("mcp__")
+            ? nsPrefix
+            : ("mcp__" + item.entry.namespace + "__");
+          const shortKey = item.entry.js_name.startsWith(prefixMcp)
+            ? item.entry.js_name.slice(prefixMcp.length)
+            : (item.entry.js_name.startsWith(nsPrefix)
+                ? item.entry.js_name.slice(nsPrefix.length)
+                : (item.rawSegments.length > 1 ? item.rawSegments.slice(item.rawSegments.length - 1).join("__") : item.entry.js_name));
+          addMember(shortKey, rawToolsTarget[item.entry.name]);
+        }
+      }
+    }
+
+    let value;
+    if (keys.length === 0) {
+      value = pendingOf(prefix);
+    } else {
+      freeze(members);
+      const label = "tools." + prefix;
+      value = new ProxyCtor(members, {
+        apply() {
+          throw new TypeErrorCtor(
+            label + " is a namespace, not a tool: call one of its tools, e.g. " +
+            label + "." + keys[0] + "(args). await api(\"" + prefix + "\") shows them."
+          );
+        },
+        get(obj, prop, receiver) {
+          if (typeof prop === "symbol") return ReflectObj.get(obj, prop, receiver);
+          if (hasOwn(obj, prop)) return obj[prop];
+          if (prop === "then" || prop === "toJSON") return undefined;
+          const unique = memberComparable.get(comparable(prop));
+          if (typeof unique === "string" && hasOwn(obj, unique)) return obj[unique];
+          const child = namespaceOf(prefix + "__" + prop);
+          if (child !== undefined) return child;
+          const wanted = comparable(prop);
+          const close = keys.filter((k) => wanted && (comparable(k).includes(wanted) || wanted.includes(comparable(k))));
+          let msg = "Unknown tool '" + label + "." + prop + "'.";
+          if (close.length > 0) msg += " Did you mean: " + close.slice(0, 5).map((k) => label + "." + k).join(", ") + "?";
+          else if (keys.length <= 20) msg += " Available in " + label + ": " + keys.join(", ") + ".";
+          msg += " await api(\"" + prefix + "\") shows its tools.";
+          throw new TypeErrorCtor(msg);
+        },
+        set: rejectTrap, defineProperty: rejectTrap, deleteProperty: rejectTrap, setPrototypeOf: rejectTrap,
+      });
+    }
+    namespaceCache.set(cacheKey, value);
+    return value;
+  }
+
   const toolsProxy = new ProxyCtor(rawToolsTarget, {
     get(target, prop, receiver) {
       if (typeof prop === "symbol") return ReflectObj.get(target, prop, receiver);
       if (hasOwn(target, prop)) return target[prop];
       if (prop === "then" || prop === "toJSON") return undefined;
-      if (pendingNsSet.size > 0) {
-        const mcpNs = extractMcpNamespace(prop);
-        if (mcpNs && pendingNsSet.has(mcpNs)) return makeToolFn(prop);
-        if (pendingNsSet.has(prop)) return makePendingNsProxy(prop);
-      }
+      const unique = comparableToolMap.get(comparable(prop));
+      if (typeof unique === "string" && hasOwn(target, unique)) return target[unique];
+      const ns = namespaceOf(prop);
+      if (ns !== undefined) return ns;
       const suggestions = rankNearMatches(prop);
       if (suggestions.length > 0) {
-        throw new TypeErrorCtor("Unknown tool '" + prop + "'. Did you mean: " + suggestions.join(", ") + "?");
+        throw new TypeErrorCtor("Unknown tool '" + prop + "'. Did you mean: " + suggestions.join(", ") + "? await api(\"" + prop + "\") shows matching APIs.");
       }
       const preview = suggestionNames.slice(0, 10);
       const suffix = preview.length > 0
         ? " Available tools: " + preview.join(", ") + (suggestionNames.length > 10 ? ", ..." : "")
         : " No callable tools are available.";
-      throw new TypeErrorCtor("Unknown tool '" + prop + "'." + suffix);
+      throw new TypeErrorCtor("Unknown tool '" + prop + "'." + suffix + " await api(\"" + prop + "\") shows matching APIs.");
     },
     set: rejectTrap, defineProperty: rejectTrap, deleteProperty: rejectTrap, setPrototypeOf: rejectTrap,
   });
@@ -442,26 +595,35 @@ constexpr std::string_view kPreludeSource = R"JS(
     top_entries: freeze(ArrayCtor.isArray(envRaw.top_entries) ? envRaw.top_entries.slice() : []),
   });
 
+  const parseDataUrl = (url) => {
+    if (typeof url !== "string" || !url.startsWith("data:")) {
+      throw new TypeErrorCtor("image(): string input must be a data:<mime>;base64,<data> URL");
+    }
+    const comma = url.indexOf(",");
+    const meta = comma > 5 ? url.slice(5, comma) : "";
+    if (!meta.endsWith(";base64")) {
+      throw new TypeErrorCtor("image(): data URL must be base64-encoded");
+    }
+    return [meta.slice(0, meta.length - 7), url.slice(comma + 1)];
+  };
+
   const imageFn = freeze(function image(input) {
     let mime = "";
     let data = "";
     if (typeof input === "string") {
-      if (!input.startsWith("data:")) {
-        throw new TypeErrorCtor("image(): string input must be a data:<mime>;base64,<data> URL");
-      }
-      const comma = input.indexOf(",");
-      const meta = comma > 5 ? input.slice(5, comma) : "";
-      if (!meta.endsWith(";base64")) {
-        throw new TypeErrorCtor("image(): data URL must be base64-encoded");
-      }
-      mime = meta.slice(0, meta.length - 7);
-      data = input.slice(comma + 1);
+      [mime, data] = parseDataUrl(input);
     } else if (input !== null && typeof input === "object") {
-      mime = typeof input.mimeType === "string" ? input.mimeType
-           : (typeof input.mime_type === "string" ? input.mime_type : "");
-      data = typeof input.data === "string" ? input.data : "";
+      if (typeof input.image_url === "string") {
+        [mime, data] = parseDataUrl(input.image_url);
+      } else if (input.image_url && typeof input.image_url === "object" && typeof input.image_url.url === "string") {
+        [mime, data] = parseDataUrl(input.image_url.url);
+      } else {
+        mime = typeof input.mimeType === "string" ? input.mimeType
+             : (typeof input.mime_type === "string" ? input.mime_type : "");
+        data = typeof input.data === "string" ? input.data : "";
+      }
     } else {
-      throw new TypeErrorCtor("image(): expected { type: \"image\", data, mimeType } or a base64 data URL");
+      throw new TypeErrorCtor("image(): expected a base64 data URL, { image_url }, or { type: \"image\", data, mimeType }");
     }
     if (!mime || !data) {
       throw new TypeErrorCtor("image(): mimeType and base64 data must be non-empty");
@@ -768,6 +930,76 @@ struct WorkerState {
   bool cancelled{false};
 };
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+void InstallWorkerSeccompFilter() noexcept {
+  if constexpr (kAddressSanitizerActive) {
+    return;
+  }
+#if defined(__x86_64__)
+  constexpr std::uint32_t kExpectedArch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+  constexpr std::uint32_t kExpectedArch = AUDIT_ARCH_AARCH64;
+#endif
+  constexpr auto kAllowSyscalls = std::to_array<std::uint32_t>({
+      __NR_read,         __NR_write,          __NR_fcntl,
+      __NR_brk,          __NR_mmap,           __NR_munmap,
+      __NR_mprotect,     __NR_mremap,         __NR_madvise,
+      __NR_futex,        __NR_clock_gettime,  __NR_rt_sigreturn,
+      __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_sigaltstack,
+      __NR_exit,         __NR_exit_group,     __NR_restart_syscall,
+      __NR_sched_yield,  __NR_getpid,         __NR_gettid,
+      __NR_tgkill,
+#ifdef __NR_gettimeofday
+      __NR_gettimeofday,
+#endif
+#ifdef __NR_getrandom
+      __NR_getrandom,
+#endif
+#ifdef __NR_rseq
+      __NR_rseq,
+#endif
+#ifdef __NR_poll
+      __NR_poll,
+#endif
+#ifdef __NR_ppoll
+      __NR_ppoll,
+#endif
+  });
+
+  constexpr std::size_t kAllowCount = kAllowSyscalls.size();
+  static_assert(kAllowCount < 200U, "BPF jump offset fits in uint8_t");
+  std::array<struct sock_filter, kAllowCount + 6U> prog{};
+  std::size_t idx = 0U;
+  // Verify syscall architecture matches host native ABI.
+  prog[idx++] =
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+               static_cast<std::uint32_t>(offsetof(struct seccomp_data, arch)));
+  prog[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, kExpectedArch, 1, 0);
+  prog[idx++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+  // Load syscall number.
+  prog[idx++] =
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+               static_cast<std::uint32_t>(offsetof(struct seccomp_data, nr)));
+  for (std::size_t i = 0U; i < kAllowCount; ++i) {
+    const auto jump_to_allow = static_cast<std::uint8_t>(kAllowCount - i);
+    prog[idx++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, kAllowSyscalls[i],
+                           jump_to_allow, 0);
+  }
+  // Default deny: return EPERM (blocks
+  // open/openat/socket/connect/execve/clone/etc.).
+  prog[idx++] = BPF_STMT(
+      BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (static_cast<std::uint32_t>(EPERM) &
+                                            SECCOMP_RET_DATA));
+  prog[idx++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+  struct sock_fprog fprog{
+      .len = static_cast<unsigned short>(idx),
+      .filter = prog.data(),
+  };
+  (void)::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog);
+}
+#endif
+
 void ApplyWorkerHardening() noexcept {
   (void)std::signal(SIGPIPE, SIG_IGN);
   (void)::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -783,6 +1015,9 @@ void ApplyWorkerHardening() noexcept {
   if constexpr (!kAddressSanitizerActive) {
     (void)::setrlimit(RLIMIT_NPROC, &zero);
   }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  InstallWorkerSeccompFilter();
+#endif
 }
 
 bool SetStdinNonBlocking(bool enable) noexcept {
@@ -1353,6 +1588,32 @@ ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
   {
     const JsCString msg{ctx, exc};
     out.message = msg.Valid() ? msg.Copy() : "Uncaught JavaScript exception";
+  }
+  // Clarify QuickJS TDZ shadowing errors such as `const api = await api(...)`.
+  constexpr std::string_view kRefPrefix = "ReferenceError: ";
+  constexpr std::string_view kTdzSuffix = " is not initialized";
+  if (out.message.starts_with(kRefPrefix) &&
+      out.message.ends_with(kTdzSuffix)) {
+    std::string_view ident = std::string_view{out.message}.substr(
+        kRefPrefix.size(),
+        out.message.size() - kRefPrefix.size() - kTdzSuffix.size());
+    if (ident.size() >= 2U && ident.front() == '\'' && ident.back() == '\'') {
+      ident = ident.substr(1U, ident.size() - 2U);
+    }
+    if (!ident.empty() && ident.find(' ') == std::string_view::npos) {
+      const JsVal global{ctx, JS_GetGlobalObject(ctx)};
+      const JSAtom atom = JS_NewAtomLen(ctx, ident.data(), ident.size());
+      const int has_global = JS_HasProperty(ctx, global.Get(), atom);
+      JS_FreeAtom(ctx, atom);
+      if (has_global == 1) {
+        const std::string ident_copy{ident};
+        out.message += ": the script declares its own ";
+        out.message.append(ident_copy);
+        out.message += ", which hides the global ";
+        out.message.append(ident_copy);
+        out.message += "; name the variable differently";
+      }
+    }
   }
   if (JS_IsObject(exc)) {
     const JsVal stack_val{ctx, JS_GetPropertyStr(ctx, exc, "stack")};

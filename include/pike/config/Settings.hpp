@@ -155,7 +155,8 @@ struct RetrySettings {
 struct CodemodeSettings {
   std::string mode{"on"};  // "on" | "only"
   std::size_t inline_budget{
-      3000};  // estimated tokens (~4 chars/token); 0 = off
+      0};  // estimated tokens (~4 chars/token) for extra codemode tools; 0 =
+           // omit (only-mode direct tools stay inlined)
 
   bool operator==(const CodemodeSettings&) const = default;
 };

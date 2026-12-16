@@ -55,6 +55,7 @@ struct ReadArgs {
 constexpr std::size_t kPeekChunkBytes = std::size_t{64} * 1024U;
 constexpr std::uint64_t kDefaultLineLimit = 2000U;
 constexpr std::uint64_t kDefaultMaxChars = 50'000U;
+constexpr std::uint64_t kNestedReadMaxChars = std::uint64_t{1024} * 1024U;
 constexpr std::uint64_t kDefaultPerLineSoftCap = 2000U;
 constexpr std::uint64_t kPastEofTailLines = 100U;
 constexpr std::size_t kMaxRecoveryScanEntries = 2048U;
@@ -229,6 +230,7 @@ struct ReadRequest {
   std::string display_path{};
   std::int64_t offset{1};
   std::uint64_t limit{kDefaultLineLimit};
+  std::optional<std::uint64_t> max_chars{};
 };
 
 [[nodiscard]] inline ReadRequest NormalizeReadRequest(

@@ -2537,7 +2537,8 @@ TEST_CASE(
       const std::string cm_sec = ch.pipeline.RenderCodemodeSection();
       CheckContainsAll(cm_sec,
                        {"Namespaces of tools scripts can call", "mcp__cm_srv",
-                        "Codemode MCP demo server", "mcp__cm_srv__echo"});
+                        "Codemode MCP demo server", "api(...)"});
+      CheckLacks(cm_sec, "mcp__cm_srv__echo");
 
       const auto res = ch.Code(
           R"JS(

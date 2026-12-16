@@ -320,6 +320,10 @@ constexpr bool ExcludeStructuredField(std::string_view key) noexcept {
   return key != "structured";
 }
 
+constexpr bool ExcludeCodemodeOptionFields(std::string_view key) noexcept {
+  return key == "code";
+}
+
 template <typename T, bool (*IncludeField)(std::string_view) = nullptr>
 std::string_view CachedSchema() {
   static const std::string kSchema =
@@ -533,8 +537,9 @@ constexpr std::array<std::string_view, 1> kWriteGuidelines = {
     "Use write only for new files or complete rewrites.",
 };
 constexpr std::array<std::string_view, 1> kCodemodeGuidelines = {
-    "Use codemode to batch independent tool calls (Promise.allSettled), chain "
-    "them, or filter large output, instead of many separate calls.",
+    "Prefer codemode over sequential tool calls when reading/searching 3+ "
+    "files, editing multiple files, chaining dependent steps, or filtering "
+    "large output (use Promise.allSettled / batch / read_many / edit_many).",
 };
 
 bool IsSingleEditObject(pike::json::View v) noexcept {
@@ -642,26 +647,21 @@ std::string_view CodemodeBaseDescription() noexcept {
   static const std::string kDescription = [] {
     const std::string max_tokens =
         std::to_string(CodemodeConfig::kDefaultMaxOutputTokens);
-    return "Run JavaScript in a stateless, process-isolated QuickJS sandbox: "
-           "the input is the body of an async function (top-level "
-           "await/return, "
-           "no code fence; frozen globalThis, use const/let; no direct "
-           "filesystem, network, timer, or import access). Tools are `await "
-           "tools.<name>(args)` (or `tools[\"<raw>\"]`): the tools you are "
-           "offered, plus the tools and namespaces in `<codemode>` (and batch "
-           "helpers `read_many` / `edit_many`; `read`/`find`/`grep` accept "
-           "`structured: true`). Calls resolve to JSON values or text and "
-           "reject on failure. Only what you `return`, `text()`, `image()`, or "
-           "`console.*` comes back, so filter and aggregate inside the "
-           "script.\n"
-           "Before first use, `return await api(...)` inspects APIs: a "
-           "namespace (signatures, or an index when large), tool names (full "
-           "declarations), or `{ query: \"what you want to do\", namespace?, "
-           "limit? }` to search. Ask for everything you need in one call.\n"
+    return "Run JavaScript in a sandbox: the input is the raw body of an async "
+           "function (top-level await/return, no code fence). Tools are `await "
+           "tools.<name>(args)`: the tools you are offered, plus the tools and "
+           "namespaces in `<codemode>` (and batch helpers `read_many` / "
+           "`edit_many`). Calls resolve to JSON values, or text for tools "
+           "without an output type, and reject on failure. Only what you "
+           "`return`, `text()`, `image()`, or `console.*` comes back, so "
+           "filter, join, and count inside the script.\n"
+           "Before first use of an unfamiliar tool/namespace, `return await "
+           "api(...)` shows compact TypeScript APIs (namespace, tool names, or "
+           "`{ query, namespace?, limit? }`). Ask for everything you need in "
+           "one call.\n"
            "Also: `exit()`, `batch(items, fn, concurrency?)`, `parallel(tasks, "
-           "concurrency?)`, `ENV`, `store(k, v)`/`load(k)` (branch-scoped JSON "
-           "across turns), and an optional first line `// @options: "
-           "{\"max_output_tokens\": " +
+           "concurrency?)`, `ENV`, `store(k, v)`/`load(k)` across calls, and "
+           "an optional first line `// @options: {\"max_output_tokens\": " +
            max_tokens + ", \"timeout_ms\": 60000}`.";
   }();
   return kDescription;
@@ -824,7 +824,8 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .prompt_snippet = "Run JavaScript that calls other tools",
           .prompt_guidelines = kCodemodeGuidelines,
           .description = CodemodeBaseDescription(),
-          .parameters_schema = CachedSchema<CodemodeArgs>(),
+          .parameters_schema =
+              CachedSchema<CodemodeArgs, ExcludeCodemodeOptionFields>(),
       },
   }};
   return kSpecs;

@@ -134,44 +134,27 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     REQUIRE(sc.has_value());
     CHECK_FALSE(sc->description.empty());
     CheckLacks(sc->description, "Codemode:");
-    CheckContainsAll(
-        sc->description,
-        {"\"max_output_tokens\": 10000", "// @options:", "frozen globalThis",
-         "read_many", "edit_many", "structured: true", "batch", "parallel",
-         "store", "load", "ENV", "api(...)", "<codemode>"});
+    CheckContainsAll(sc->description, {"\"max_output_tokens\": 10000",
+                                       "// @options:", "read_many", "edit_many",
+                                       "batch", "parallel", "store", "load",
+                                       "ENV", "api(...)", "<codemode>"});
     CheckLacks(sc->description, "4000");
-    // Mode = "on": only tools whose script return value is not plain text carry
-    // Codemode: return hints; plain-text tools stay undecorated.
-    const auto rd_on = FindToolSchema(h.pipeline, "read");
-    REQUIRE(rd_on.has_value());
-    CheckContainsAll(
-        rd_on->description,
-        {"Codemode: `tools.read(args)` resolves to", "structured: true",
-         "lines", "entries", "next_offset", "truncated"});
+    // Mode = "on": only tools whose default script return value is not plain
+    // text carry Codemode: return hints; text-returning tools (read, edit,
+    // write, find, grep, plain_direct) stay undecorated to minimize prompt
+    // bloat.
     const auto bs_on = FindToolSchema(h.pipeline, "bash");
     REQUIRE(bs_on.has_value());
     CheckContainsAll(
         bs_on->description,
         {"Codemode: `tools.bash(args)` resolves to", "output", "exit_code",
          "execution_stop", "truncated", "spill_path?", "wall_time_ms"});
-    for (std::string_view t : {"edit", "write"}) {
+    for (std::string_view t : {"read", "edit", "write", "find", "grep"}) {
       CAPTURE(t);
       const auto s = FindToolSchema(h.pipeline, t);
       REQUIRE(s.has_value());
       CheckLacks(s->description, "Codemode:");
     }
-    const auto fn_on = FindToolSchema(h.pipeline, "find");
-    REQUIRE(fn_on.has_value());
-    CheckContainsAll(
-        fn_on->description,
-        {"Codemode: `tools.find(args)` resolves to", "structured: true",
-         "files", "rel_path", "total", "truncated"});
-    const auto gp_on = FindToolSchema(h.pipeline, "grep");
-    REQUIRE(gp_on.has_value());
-    CheckContainsAll(
-        gp_on->description,
-        {"Codemode: `tools.grep(args)` resolves to", "structured: true",
-         "matches", "files_matched", "total_matches", "truncated"});
     const auto acme_on = FindToolSchema(h.pipeline, "acme.widget-inspect");
     REQUIRE(acme_on.has_value());
     CheckContainsAll(acme_on->description,
@@ -249,16 +232,11 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     CHECK(p.GetBool("additionalProperties") == false);
     const auto& props = RequireField(p, "properties");
     REQUIRE(props.AsObject() != nullptr);
-    CHECK(props.AsObject()->size() == 3U);
+    // Exposed schema stays minimal (only `code`); per-call options travel via
+    // `// @options: {...}` while JSON fields remain accepted for compatibility.
+    CHECK(props.AsObject()->size() == 1U);
     CHECK(RequireField(props, "code").GetString("type") == "string");
-    CHECK(RequireField(props, "timeout_ms").GetString("type") == "integer");
-    CHECK(RequireField(props, "max_output_tokens").GetString("type") ==
-          "integer");
-    REQUIRE(RequireField(props, "max_output_tokens")
-                .GetString("description")
-                .has_value());
-    CheckHas(*RequireField(props, "max_output_tokens").GetString("description"),
-             "default: 10000");
+    CHECK(CodemodeConfig{}.inline_budget == 0U);
     CHECK(CodemodeConfig{}.max_output_est_tokens == 10'000U);
     CHECK(CodemodeConfig{}.max_output_chars == 40'000U);
     const auto& req = RequireArray(p, "required", 1U);
@@ -2413,5 +2391,118 @@ TEST_CASE(
     CheckHas(out.GetString("e2").value_or(""), "edited p2.txt");
     CHECK(h.ReadDisk("p1.txt") == "ALPHA\n");
     CHECK(h.ReadDisk("p2.txt") == "BETA\n");
+  }
+}
+
+TEST_CASE(
+    "Codemode: proxy ergonomics, TDZ hints, image persistence, nested caps, "
+    "and TS validation errors") {
+  SUBCASE("case/punctuation normalization and multi-level namespace chaining") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    h.Write("hello.txt", "world\n");
+    h.Register(MakeStaticDynamicTool(
+        "mcp__acme__get_status", "ok-status", ToolExposure::kCodemode, true,
+        ToolNamespace{.name = "mcp__acme", .description = "Acme ops"},
+        "Get acme status."));
+    const auto out = h.CodeJson(R"JS(
+      const b = await tools.Bash({ command: "printf hi" });
+      const r = await tools.READ({ path: "hello.txt" });
+      const rm = await tools.readMany({ paths: ["hello.txt"] });
+      const n1 = await tools.mcp.acme.get_status({});
+      const n2 = await tools.mcp__acme.get_status({});
+      const n3 = await tools.MCP.Acme.GetStatus({});
+      const n4 = await tools.acme.get_status({});
+      let nsErr = "";
+      try { tools.mcp.acme({}); } catch (e) { nsErr = String(e); }
+      return { b: b.output, r, rmOk: rm.ok_count, n1, n2, n3, n4, nsErr };
+    )JS");
+    CHECK(out.GetString("b") == "hi");
+    CHECK(out.GetString("r") == "world");
+    CHECK(out.GetUint64("rmOk") == 1U);
+    CHECK(out.GetString("n1") == "ok-status");
+    CHECK(out.GetString("n2") == "ok-status");
+    CHECK(out.GetString("n3") == "ok-status");
+    CHECK(out.GetString("n4") == "ok-status");
+    CheckContainsAll(out.GetString("nsErr").value_or(""),
+                     {"is a namespace, not a tool", "api("});
+  }
+
+  SUBCASE("QuickJS TDZ shadowing error explains global hiding") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    const auto res = h.CodeRaw(R"JS(
+      const api = await api("read");
+      return api;
+    )JS");
+    CHECK_FALSE(res.success);
+    CheckContainsAll(res.content, {"ReferenceError", "hides the global api",
+                                   "name the variable differently"});
+  }
+
+  SUBCASE(
+      "image() supports image_url, persists to disk, and survives script "
+      "failure") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    // 1x1 transparent PNG
+    constexpr std::string_view kPngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+"
+        "M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const std::string code = "image({ image_url: \"data:image/png;base64," +
+                             std::string{kPngB64} +
+                             "\" });\nthrow new Error(\"boom after image\");\n";
+    const auto res = h.CodeRaw(code);
+    CHECK_FALSE(res.success);
+    CheckContainsAll(res.content, {"boom after image", "[image saved to "});
+    // Must preserve the emitted ImageBlock + saved path block even on failure.
+    bool saw_image = false;
+    bool saw_path_block = false;
+    std::string saved_path;
+    for (const auto& blk : res.content_blocks) {
+      if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+        const std::size_t pos = tb->text.find("[image saved to ");
+        if (pos != std::string::npos) {
+          saw_path_block = true;
+          const std::size_t end = tb->text.find(']', pos);
+          if (end != std::string::npos) {
+            saved_path = tb->text.substr(pos + 16U, end - (pos + 16U));
+          }
+        }
+      } else if (const auto* ib = std::get_if<pike::ai::ImageBlock>(&blk)) {
+        saw_image = (ib->mime_type == "image/png" && ib->data == kPngB64);
+      }
+    }
+    CHECK(saw_image);
+    CHECK(saw_path_block);
+    REQUIRE(!saved_path.empty());
+    CHECK(std::filesystem::exists(saved_path));
+    CHECK(std::filesystem::file_size(saved_path) > 20U);
+  }
+
+  SUBCASE("nested read inside codemode honors 1 MiB cap beyond 50KB") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    std::string big;
+    big.reserve(90'000U);
+    for (int i = 0; i < 900; ++i) {
+      big += "LINE_" + std::to_string(i) + "_" + std::string(85U, 'x') + "\n";
+    }
+    h.Write("big.txt", big);
+    const auto out = h.CodeJson(R"JS(
+      const raw = await tools.read({ path: "big.txt" });
+      const st = await tools.read({ path: "big.txt", structured: true });
+      return { rawLen: raw.length, lines: st.lines.length, truncated: st.truncated };
+    )JS");
+    CHECK(out.GetUint64("rawLen") == big.size() - 1U);
+    CHECK(out.GetUint64("lines") == 900U);
+    CHECK(out.GetBool("truncated") == false);
+  }
+
+  SUBCASE("nested tool validation failure includes compact TS signature") {
+    ToolHarness h{{.selection = {.implicit_activate_codemode = true}}};
+    const auto out = h.CodeJson(R"JS(
+      let err = "";
+      try { await tools.read({}); } catch (e) { err = String(e); }
+      return { err };
+    )JS");
+    CheckContainsAll(out.GetString("err").value_or(""),
+                     {"Expected signature: tools.read(", "path: string"});
   }
 }
