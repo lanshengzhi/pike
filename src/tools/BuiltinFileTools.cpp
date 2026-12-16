@@ -701,6 +701,24 @@ std::vector<SampledNeedleLine> SampleNeedleLinesAroundAnchor(
   return samples;
 }
 
+int ScoreNeedleWindow(std::span<const std::string_view> lines,
+                      std::size_t anchor_line_idx, std::size_t anchor_offset,
+                      int anchor_score,
+                      std::span<const SampledNeedleLine> samples) {
+  if (samples.size() <= 1U) return anchor_score;
+  int sum = 0;
+  for (const SampledNeedleLine& s : samples) {
+    if (anchor_line_idx + s.idx < anchor_offset) continue;
+    const std::size_t fi = anchor_line_idx + s.idx - anchor_offset;
+    if (fi >= lines.size()) continue;
+    sum += (s.idx == anchor_offset)
+               ? anchor_score
+               : ScoreTrimmedLine(pike::TrimAscii(lines[fi]), s.trimmed,
+                                  s.stripped);
+  }
+  return sum / static_cast<int>(samples.size());
+}
+
 std::string FormatClosestMatchHint(std::string_view content,
                                    std::string_view needle,
                                    std::string_view display_path) {
@@ -744,20 +762,8 @@ std::string FormatClosestMatchHint(std::string_view content,
     const int anchor_score = ScoreTrimmedLine(trimmed, anchor, stripped_anchor);
     if (anchor_score < 350) continue;
 
-    int score = anchor_score;
-    if (samples.size() > 1U) {
-      int sum = 0;
-      for (const SampledNeedleLine& s : samples) {
-        if (i + s.idx < anchor_offset) continue;
-        const std::size_t fi = i + s.idx - anchor_offset;
-        if (fi >= lines.size()) continue;
-        sum += (s.idx == anchor_offset)
-                   ? anchor_score
-                   : ScoreTrimmedLine(pike::TrimAscii(lines[fi]), s.trimmed,
-                                      s.stripped);
-      }
-      score = sum / static_cast<int>(samples.size());
-    }
+    const int score =
+        ScoreNeedleWindow(lines, i, anchor_offset, anchor_score, samples);
     if (score > best_score) {
       best_score = score;
       best_anchor_line = i;
@@ -1679,11 +1685,29 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
     return FailOutcome(request, read_kernel::RenderReadError(
                                     read_kernel::Cancelled{}, args.path));
   }
+  const std::int64_t effective_offset = args.offset.value_or(1);
+  std::uint64_t effective_limit =
+      args.limit.value_or(read_kernel::kDefaultLineLimit);
+  std::optional<std::uint64_t> effective_max_chars = options.max_chars;
+  const bool is_direct_model_read = !options.structured_content &&
+                                    !options.raw_script_text &&
+                                    !options.max_chars.has_value();
+  if (is_direct_model_read && !args.limit.has_value() &&
+      (effective_offset == 1 || effective_offset == 0)) {
+    struct stat st{};
+    if (::stat(resolved.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size > 0 &&
+        static_cast<std::uint64_t>(st.st_size) >
+            read_kernel::kBlindLargeFileThresholdBytes) {
+      effective_limit = read_kernel::kBlindLargeFilePreviewLines;
+      effective_max_chars = read_kernel::kBlindLargeFilePreviewMaxChars;
+    }
+  }
   const read_kernel::ReadRequest kernel_req{
       .display_path = args.path,
-      .offset = args.offset.value_or(1),
-      .limit = args.limit.value_or(read_kernel::kDefaultLineLimit),
-      .max_chars = options.max_chars,
+      .offset = effective_offset,
+      .limit = effective_limit,
+      .max_chars = effective_max_chars,
   };
   auto projected = read_kernel::ReadFromPath(
       resolved, kernel_req,
@@ -1949,19 +1973,124 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
   return OkOutcome(request, w.Finish());
 }
 
+namespace {
+
+struct PlannedFileEdit {
+  std::string display_path{};
+  std::string write_target{};
+  std::string original{};
+  std::string updated{};
+  std::optional<DeviceInode> identity{};
+  std::size_t edit_count{0};
+  bool existed_before{true};
+  bool create_parents{false};
+};
+
+pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
+                                                std::string write_target,
+                                                std::size_t max_read_bytes) {
+  if (entry.content.has_value()) {
+    struct stat st{};
+    if (::lstat(write_target.c_str(), &st) == 0) {
+      if (!S_ISREG(st.st_mode)) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "cannot write '" + entry.path + "': not a regular file");
+      }
+      PIKE_ASSIGN_OR_RETURN(
+          auto snapshot,
+          ReadWholeFile(write_target, max_read_bytes, std::nullopt));
+      return PlannedFileEdit{
+          .display_path = entry.path,
+          .write_target = std::move(write_target),
+          .original = std::move(snapshot.data),
+          .updated = *entry.content,
+          .identity = snapshot.identity,
+          .edit_count = 1U,
+          .existed_before = true,
+          .create_parents = false,
+      };
+    }
+    if (errno == ENOENT) {
+      return PlannedFileEdit{
+          .display_path = entry.path,
+          .write_target = std::move(write_target),
+          .original = {},
+          .updated = *entry.content,
+          .identity = std::nullopt,
+          .edit_count = 1U,
+          .existed_before = false,
+          .create_parents = true,
+      };
+    }
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        "cannot stat '" + entry.path + "': " + std::strerror(errno));
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      auto snapshot, ReadWholeFile(write_target, max_read_bytes, std::nullopt));
+  PIKE_ASSIGN_OR_RETURN(auto planned,
+                        BuildEditPlan(snapshot.data, entry.edits, entry.path));
+  return PlannedFileEdit{
+      .display_path = entry.path,
+      .write_target = std::move(write_target),
+      .original = std::move(snapshot.data),
+      .updated = std::move(planned.updated),
+      .identity = snapshot.identity,
+      .edit_count = planned.edit_count,
+      .existed_before = true,
+      .create_parents = false,
+  };
+}
+
+pike::Status CommitPlannedFileEdit(const PlannedFileEdit& p) {
+  if (p.create_parents) {
+    const std::string parent_dir = pike::DirectoryOfPath(p.write_target);
+    if (!parent_dir.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(std::filesystem::path{parent_dir},
+                                          ec);
+      if (ec) {
+        return pike::Fail(pike::ErrorCode::kIoError,
+                          "cannot create parent directory for '" +
+                              p.display_path + "': " + ec.message());
+      }
+    }
+  }
+  return WriteFileAtomicallyWithIdentity(p.write_target, p.updated, 0644,
+                                         p.identity);
+}
+
+std::string RollbackPlannedFileEdits(std::span<const PlannedFileEdit> plans,
+                                     std::size_t count) {
+  std::string rollback_notes;
+  auto append_note = [&](const std::string& path, const std::string& msg) {
+    if (!rollback_notes.empty()) rollback_notes += "; ";
+    rollback_notes += path + " (" + msg + ")";
+  };
+  for (std::size_t j = count; j > 0U; --j) {
+    const PlannedFileEdit& prev = plans[j - 1U];
+    if (prev.existed_before) {
+      if (const pike::Status rb = WriteFileAtomicallyWithIdentity(
+              prev.write_target, prev.original, 0644, std::nullopt);
+          !rb.has_value()) {
+        append_note(prev.display_path, rb.error().message);
+      }
+    } else {
+      std::error_code rm_ec;
+      std::filesystem::remove(std::filesystem::path{prev.write_target}, rm_ec);
+      if (rm_ec) append_note(prev.display_path, rm_ec.message());
+    }
+  }
+  return rollback_notes;
+}
+
+}  // namespace
+
 ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
                             const EditManyArgs& args,
                             const std::string& workspace_root,
                             std::size_t max_read_bytes) {
-  struct PlannedFileEdit {
-    std::string display_path{};
-    std::string write_target{};
-    std::string original{};
-    std::string updated{};
-    std::optional<DeviceInode> identity{};
-    std::size_t edit_count{0};
-  };
-
   std::vector<PlannedFileEdit> plans;
   plans.reserve(args.files.size());
   std::unordered_set<std::string> seen_targets;
@@ -1975,9 +2104,7 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
   for (const EditManyFileEntry& entry : args.files) {
     auto resolved = pike::ResolveBestPathToCwd(entry.path, workspace_root);
     if (!resolved.has_value()) {
-      if (args.atomic) {
-        return FailOutcome(request, std::move(resolved.error()));
-      }
+      if (args.atomic) return FailOutcome(request, std::move(resolved.error()));
       failures.push_back({entry.path, resolved.error().message});
       continue;
     }
@@ -1996,30 +2123,14 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
                           "edit_many: duplicate target path '" + entry.path +
                               "'; combine edits for the same file"));
     }
-    auto snapshot = ReadWholeFile(*write_target, max_read_bytes, std::nullopt);
-    if (!snapshot.has_value()) {
-      if (args.atomic) {
-        return FailOutcome(request, std::move(snapshot.error()));
-      }
-      failures.push_back({entry.path, snapshot.error().message});
-      continue;
-    }
-    auto planned = BuildEditPlan(snapshot->data, entry.edits, entry.path);
+    auto planned =
+        PlanEditManyEntry(entry, std::move(*write_target), max_read_bytes);
     if (!planned.has_value()) {
-      if (args.atomic) {
-        return FailOutcome(request, std::move(planned.error()));
-      }
+      if (args.atomic) return FailOutcome(request, std::move(planned.error()));
       failures.push_back({entry.path, planned.error().message});
       continue;
     }
-    plans.push_back(PlannedFileEdit{
-        .display_path = entry.path,
-        .write_target = std::move(*write_target),
-        .original = std::move(snapshot->data),
-        .updated = std::move(planned->updated),
-        .identity = snapshot->identity,
-        .edit_count = planned->edit_count,
-    });
+    plans.push_back(std::move(*planned));
   }
 
   std::uint64_t total_edits = 0U;
@@ -2030,26 +2141,12 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
   std::uint64_t edited_files = 0U;
   for (std::size_t i = 0U; i < plans.size(); ++i) {
     const PlannedFileEdit& p = plans[i];
-    if (const pike::Status st = WriteFileAtomicallyWithIdentity(
-            p.write_target, p.updated, 0644, p.identity);
-        !st.has_value()) {
+    if (const pike::Status st = CommitPlannedFileEdit(p); !st.has_value()) {
       if (args.atomic) {
-        std::string rollback_notes;
-        for (std::size_t j = i; j > 0U; --j) {
-          const PlannedFileEdit& prev = plans[j - 1U];
-          if (const pike::Status rb = WriteFileAtomicallyWithIdentity(
-                  prev.write_target, prev.original, 0644, std::nullopt);
-              !rb.has_value()) {
-            if (!rollback_notes.empty()) {
-              rollback_notes += "; ";
-            }
-            rollback_notes +=
-                prev.display_path + " (" + rb.error().message + ")";
-          }
-        }
         pike::Error err = st.error();
-        if (!rollback_notes.empty()) {
-          err.message += "; rollback failed for: " + rollback_notes;
+        if (const std::string notes = RollbackPlannedFileEdits(plans, i);
+            !notes.empty()) {
+          err.message += "; rollback failed for: " + notes;
         }
         return FailOutcome(request, std::move(err));
       }

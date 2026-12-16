@@ -249,16 +249,17 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
           "You can inspect PIKE_* environment variables for current model and "
           "session details.");
     REQUIRE(BuiltinToolPromptGuidelines("codemode").size() == 1U);
-    CheckHas(BuiltinToolPromptGuidelines("codemode")[0], "Promise.allSettled");
+    CheckHas(BuiltinToolPromptGuidelines("codemode")[0],
+             "parallel direct tool calls");
     CHECK(BuiltinToolPromptGuidelines("grep").empty());
     CHECK(BuiltinToolPromptGuidelines("unknown_tool").empty());
 
     CheckContainsAll(FindToolSchema(s.pipeline, "bash")->description,
-                     {"2000 lines", "50KB", "head and tail", "saved to a file",
+                     {"300 lines", "12KB", "error clusters", "spill log",
                       "no default timeout"});
-    CheckHas(FindToolSchema(s.pipeline, "read")->description,
-             "When you need the full file, continue with offset until "
-             "complete.");
+    CheckContainsAll(
+        FindToolSchema(s.pipeline, "read")->description,
+        {"Files >24KB", "500 lines", "20KB", "[Remaining symbols]"});
     CHECK(FindToolSchema(s.pipeline, "edit")->description ==
           "Edit a single file using exact text replacement. Every "
           "edits[].old_text must match a unique, non-overlapping region of the "
@@ -707,8 +708,8 @@ TEST_CASE("ToolPipeline bash: exec, env isolation, spills, timeout, orphan") {
         R"({"command":"i=1; while [ $i -le 2200 ]; do echo \"L$i\"; i=$((i+1)); done"})",
         "bl");
     REQUIRE(bl.success);
-    CheckContainsAll(bl.content, {"L250\n", "L451\n", "L2200\n"});
-    CheckContainsNone(bl.content, {"L251\n", "L450\n"});
+    CheckContainsAll(bl.content, {"L37\n", "L1938\n", "L2200\n"});
+    CheckContainsNone(bl.content, {"L38\n", "L1937\n"});
     REQUIRE(bl.spilled_output_path.has_value());
     const auto ld = ParseBashDetails(bl);
     CHECK(ld.truncated);

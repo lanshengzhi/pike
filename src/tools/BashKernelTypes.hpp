@@ -17,10 +17,10 @@ struct BashArgs {
   std::optional<double> timeout{};
 };
 
-constexpr std::uint64_t kDefaultMaxLines = 2'000U;
-constexpr std::uint64_t kDefaultMaxChars = 50'000U;
+constexpr std::uint64_t kDefaultMaxLines = 300U;
+constexpr std::uint64_t kDefaultMaxChars = 12'000U;
 constexpr std::uint64_t kDefaultPerLineCap = 2'000U;
-constexpr std::uint64_t kDefaultMaxEstTokens = 16'000U;
+constexpr std::uint64_t kDefaultMaxEstTokens = 3'500U;
 constexpr std::size_t kHeadBudgetDivisor = 8U;
 constexpr std::uint64_t kSpillCompactWatermarkBytes = 32ULL * 1024U * 1024U;
 constexpr std::uint64_t kSpillHeadBytes = 3ULL * 1024U * 1024U;

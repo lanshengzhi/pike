@@ -650,4 +650,47 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     CheckContainsNone(sym_note, {"EarlyClass", "deeply_nested_ignored"});
     CheckLacks(trunc.content, "\xE2\x86\x92");
   }
+
+  SUBCASE(
+      "adaptive blind large-file read preview (>24KB) and 24-symbol jump-map") {
+    std::string big;
+    for (int i = 1; i <= 700; ++i) {
+      big += "const line_" + std::to_string(i) + " = \"" +
+             std::string(30, 'a') + "\";\n";
+    }
+    // Add 20 top-level symbols strictly after line 500.
+    for (int s = 1; s <= 20; ++s) {
+      big += "export function sym_" + std::to_string(s) + "() {}\n";
+    }
+    REQUIRE(big.size() > 24'000U);
+    f.Write("large.ts", big);
+
+    // Blind read without limit or offset>1 caps at 500 lines / 20KB and emits
+    // expanded [Remaining symbols: ...] with >12 symbols.
+    const auto blind = f.Read(R"({"path":"large.ts"})");
+    REQUIRE(blind.success);
+    const auto blind_det = ToolDetails(blind);
+    const auto end_line =
+        RequireField(blind_det, "range_returned").GetUint64("end_line");
+    REQUIRE(end_line.has_value());
+    CHECK(*end_line <= 500U);
+    CHECK(blind.content.size() <= 22'000U);
+    const std::size_t sym_pos = blind.content.find("[Remaining symbols: ");
+    REQUIRE(sym_pos != std::string::npos);
+    const std::string_view sym_note =
+        std::string_view{blind.content}.substr(sym_pos);
+    CheckContainsAll(sym_note, {"sym_1()", "sym_13()", "sym_18()"});
+
+    // Explicit limit bypasses blind preview cap and uses full 50K/2000 budget.
+    const auto explicit_lim = f.Read(R"({"path":"large.ts","limit":800})");
+    REQUIRE(explicit_lim.success);
+    CHECK(RequireField(ToolDetails(explicit_lim), "range_returned")
+              .GetUint64("end_line") == 720U);
+
+    // Explicit offset != 1 also bypasses blind preview cap.
+    const auto explicit_off = f.Read(R"({"path":"large.ts","offset":2})");
+    REQUIRE(explicit_off.success);
+    CHECK(RequireField(ToolDetails(explicit_off), "range_returned")
+              .GetUint64("end_line") == 720U);
+  }
 }

@@ -211,6 +211,7 @@ struct ReadManyArgs {
 struct EditManyFileEntry {
   std::string path{};
   std::vector<EditPair> edits{};
+  std::optional<std::string> content{};
 };
 
 struct EditManyArgs {

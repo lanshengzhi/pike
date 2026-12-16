@@ -77,12 +77,14 @@ constexpr std::string_view kReadManyDescription =
     "`matches` and exact `total_lines` per file.";
 constexpr std::string_view kReadManyReturnType =
     "{ files: Array<{ ok: boolean; path: string; kind?: string; "
-    "lines?: string[]; matches?: Array<{ line: number; text: string; }>; "
-    "match_count?: number; total_lines?: number; truncated?: boolean; "
-    "error?: string; }>; ok_count: number; error_count: number; }";
+    "text?: string; lines?: string[]; matches?: Array<{ line: number; "
+    "text: string; }>; match_count?: number; total_lines?: number; "
+    "truncated?: boolean; error?: string; }>; ok_count: number; "
+    "error_count: number; }";
 constexpr std::string_view kEditManyDescription =
-    "Batch-edit multiple files in one call (`atomic: true` by default; "
-    "validates all files before writing any).";
+    "Batch-edit or write multiple files in one call ({path, edits} | "
+    "{path, content}; `atomic: true` by default; validates all files before "
+    "writing any).";
 constexpr std::string_view kEditManyReturnType =
     "{ edited: Array<{ path: string; edits: number; }>; total_files: number; "
     "total_edits: number; errors?: Array<{ path: string; error: string; }>; }";

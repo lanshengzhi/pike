@@ -27,10 +27,10 @@ namespace pike::tools::read_kernel {
 
 namespace {
 
-constexpr std::uint64_t kSymbolScanMaxBytes = std::uint64_t{512} * 1024U;
-constexpr std::size_t kSymbolMaxEntries = 12U;
+constexpr std::uint64_t kSymbolScanMaxBytes = std::uint64_t{1024} * 1024U;
+constexpr std::size_t kSymbolMaxEntries = 24U;
 constexpr std::size_t kSymbolMaxSigBytes = 36U;
-constexpr std::size_t kSymbolMaxNoteBytes = 420U;
+constexpr std::size_t kSymbolMaxNoteBytes = 760U;
 
 constexpr std::array<std::string_view, 17> kSymbolDefPrefixes = {{
     "export function ",

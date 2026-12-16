@@ -278,12 +278,16 @@ struct JsonStruct<pike::tools::detail::EditManyFileEntry> {
     using T = pike::tools::detail::EditManyFileEntry;
     return std::tuple{
         Field("path", &T::path,
-              {.description = "Path to the file to edit (relative or absolute)",
+              {.description =
+                   "Path to the file to edit or write (relative or absolute)",
                .required = true}),
         Field("edits", &T::edits,
-              {.description = "One or more targeted replacements for this file",
-               .required = true,
-               .min_items = 1}),
+              {.description = "One or more targeted replacements for this file "
+                              "(mutually exclusive with content)"}),
+        Field("content", &T::content,
+              {.description =
+                   "Full file content to create or overwrite this file "
+                   "(mutually exclusive with edits)"}),
     };
   }
 };
@@ -545,9 +549,11 @@ constexpr std::array<std::string_view, 1> kWriteGuidelines = {
     "Use write only for new files or complete rewrites.",
 };
 constexpr std::array<std::string_view, 1> kCodemodeGuidelines = {
-    "Prefer codemode over sequential tool calls when reading/searching 3+ "
-    "files, editing multiple files, chaining dependent steps, or filtering "
-    "large output (use Promise.allSettled / batch / read_many / edit_many).",
+    "Use parallel direct tool calls in one turn for known-target reads or "
+    "small localized edits; use codemode to chain dependent "
+    "discovery->read->filter steps in one turn, compress large outputs "
+    "in-script, or apply programmatic JS text transforms across multiple "
+    "files without retyping unchanged code.",
 };
 
 bool IsSingleEditObject(pike::json::View v) noexcept {
@@ -655,13 +661,16 @@ std::string_view CodemodeBaseDescription() noexcept {
   static constexpr std::string_view kDescription =
       "Run JavaScript in a sandbox (raw async function body, top-level "
       "await/return, no code fences). Only return/text()/image()/console.* "
-      "comes back—filter and aggregate in-script.\n"
+      "comes back (return val auto-serializes JSON)—filter and aggregate "
+      "in-script.\n"
       "Core APIs: tools.read(path | {path, offset?, limit?}), "
-      "tools.read_many(paths | {paths, offset?, limit?, pattern?}), "
+      "tools.read_many(paths | {paths, offset?, limit?, pattern?}) -> "
+      "{files: [{path, text, lines, matches?}]}, "
       "tools.grep(pattern | {pattern, path?, glob?, structured?}), "
       "tools.find(pattern | {pattern, path?, structured?}), "
       "tools.edit({path, edits: [{old_text, new_text}]}), "
-      "tools.edit_many({files: [{path, edits}], atomic?}), "
+      "tools.edit_many(files | {files: [{path, edits} | {path, content}], "
+      "atomic?}), "
       "tools.write(path, content | {path, content}), "
       "tools.bash(cmd | {command, timeout?}), Promise.all, "
       "batch(items, fn, concurrency?), store(k, v)/load(k), ENV, "
@@ -682,11 +691,11 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .description =
               "Read the contents of a file or directory. Supports text files, "
               "directories, images (jpg, png, gif, webp, bmp), and PDFs. "
-              "Images and PDFs are sent as attachments. Output is truncated to "
-              "2000 lines or 50K chars (whichever is hit first). Use offset "
-              "(1-based; negative counts backwards from EOF for files) and "
-              "limit for large files. When you need the full file, continue "
-              "with offset until complete.",
+              "Images and PDFs are sent as attachments. Files >24KB read "
+              "without limit show the first 500 lines or 20KB plus a "
+              "[Remaining symbols] jump-map; pass offset (1-based; negative "
+              "counts backwards from EOF for files) and limit (up to 2000 "
+              "lines / 50K chars) to read specific sections.",
           .parameters_schema = CachedSchema<ReadArgs, ExcludeStructuredField>(),
       },
       {
@@ -700,10 +709,10 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .description =
               "Execute a bash command in the current working directory. "
               "Returns combined stdout and stderr. Output is truncated to "
-              "2000 lines or 50KB (whichever is hit first), keeping the head "
-              "and tail; when truncated, the full output is saved to a file "
-              "whose path is included. Optionally provide a timeout in seconds "
-              "(no default timeout).",
+              "300 lines or 12KB inline (whichever is hit first), keeping the "
+              "head, error clusters, and tail; when truncated, the full output "
+              "is saved to a spill log whose path is included. Optionally "
+              "provide a timeout in seconds (no default timeout).",
           .parameters_schema = CachedSchema<BashArgs>(),
       },
       {
@@ -1059,13 +1068,24 @@ pike::Result<EditManyArgs> ValidateEditManyArguments(
   PIKE_ASSIGN_OR_RETURN(auto args,
                         ParseArgs<EditManyArgs>("edit_many", arguments));
   for (std::size_t i = 0U; i < args.files.size(); ++i) {
-    if (args.files[i].path.empty()) {
+    const EditManyFileEntry& entry = args.files[i];
+    if (entry.path.empty()) {
       return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                         "edit_many: files[" + std::to_string(i) +
                             "].path must be a non-empty string");
     }
-    for (std::size_t j = 0U; j < args.files[i].edits.size(); ++j) {
-      if (args.files[i].edits[j].old_text.empty()) {
+    const bool has_edits = !entry.edits.empty();
+    const bool has_content = entry.content.has_value();
+    if (has_edits == has_content) {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          has_edits ? ("edit_many: files[" + std::to_string(i) +
+                       "] must specify either 'edits' or 'content', not both")
+                    : ("edit_many: files[" + std::to_string(i) +
+                       "] must specify either non-empty 'edits' or 'content'"));
+    }
+    for (std::size_t j = 0U; j < entry.edits.size(); ++j) {
+      if (entry.edits[j].old_text.empty()) {
         return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                           "edit_many: files[" + std::to_string(i) + "].edits[" +
                               std::to_string(j) +

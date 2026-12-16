@@ -443,4 +443,29 @@ TEST_CASE("BashSpill: coding-aware middle diagnostic preservation") {
     // within the 2 KiB cap + divider overhead.
     CHECK(body.size() <= 2048U + 80U);
   }
+
+  SUBCASE(
+      "default direct bash budget spills at 300 lines / 12K chars with "
+      "3-cluster error excerpt") {
+    ToolHarness h;
+    // >300 lines with 3 error clusters triggers default spill + excerpt.
+    const auto line_spill = h.Bash(
+        R"({"command":"python3 -c 'for i in range(1, 501):\n  if i == 120: print(\"src/m1.cpp:1: error: def_cluster_1\")\n  elif i == 250: print(\"src/m2.cpp:2: FAILED: def_cluster_2\")\n  elif i == 380: print(\"src/m3.cpp:3: error: def_cluster_3\")\n  else: print(f\"ok-line-{i:04d}\")'"})",
+        "default_line_spill");
+    REQUIRE(line_spill.success);
+    REQUIRE(line_spill.spilled_output_path.has_value());
+    CHECK(ParseBashDetails(line_spill).truncated);
+    CheckContainsAll(line_spill.content,
+                     {"[Diagnostic excerpt from omitted middle, lines ",
+                      "def_cluster_1", "def_cluster_2", "def_cluster_3"});
+
+    // <300 lines but >12,000 chars also triggers default char spill.
+    const auto char_spill = h.Bash(
+        R"({"command":"python3 -c 'for i in range(1, 120): print(f\"line-{i:03d}-\" + \"a\" * 150)'"})",
+        "default_char_spill");
+    REQUIRE(char_spill.success);
+    REQUIRE(char_spill.spilled_output_path.has_value());
+    CHECK(ParseBashDetails(char_spill).truncated);
+    CHECK(char_spill.content.size() < 15'000U);
+  }
 }

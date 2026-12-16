@@ -70,7 +70,8 @@ constexpr std::string_view kPreludeSource = R"JS(
   const { stringify, parse: parseJson } = JSON;
   const ErrorCtor = Error, TypeErrorCtor = TypeError, StringCtor = String;
   const MapCtor = Map, SetCtor = Set, ArrayCtor = Array, MathObj = Math, NumberCtor = Number;
-  const PromiseCtor = Promise, ProxyCtor = Proxy, ReflectObj = Reflect;
+  const PromiseCtor = Promise, ProxyCtor = Proxy, ReflectObj = Reflect, SymbolCtor = Symbol;
+  const arrayJoin = ArrayCtor.prototype.join;
   const defineRO = (obj, key, value, enumerable) =>
     defineProperty(obj, key, { value, writable: false, enumerable, configurable: false });
 
@@ -234,7 +235,59 @@ constexpr std::string_view kPreludeSource = R"JS(
     } catch (err) {
       return PromiseCtor.reject(new TypeErrorCtor("tools." + rawName + ": arguments must be JSON-serializable: " + formatValue(err, false)));
     }
-    return __callTool(rawName, typeof s === "string" ? s : "null");
+    const callPromise = __callTool(rawName, typeof s === "string" ? s : "null");
+    if (rawName !== "read_many") return callPromise;
+    return callPromise.then((res) => {
+      if (res && typeof res === "object" && ArrayCtor.isArray(res.files)) {
+        const files = res.files;
+        for (let i = 0; i < files.length; ++i) {
+          const f = files[i];
+          if (f && typeof f === "object") {
+            if (typeof f.text !== "string" && ArrayCtor.isArray(f.lines)) {
+              f.text = arrayJoin.call(f.lines, "\n");
+            }
+            defineProperty(f, "toString", {
+              value: function() {
+                return typeof f.text === "string"
+                  ? f.text
+                  : (f.error ? ("Error: " + f.error) : safeStringify(f, 0));
+              },
+              writable: false,
+              enumerable: false,
+              configurable: true,
+            });
+          }
+          defineProperty(res, i, {
+            value: f,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        defineProperty(res, "length", {
+          value: files.length,
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+        defineProperty(res, SymbolCtor.iterator, {
+          value: function() {
+            let idx = 0;
+            return {
+              next() {
+                return idx < files.length
+                  ? { value: files[idx++], done: false }
+                  : { value: undefined, done: true };
+              },
+            };
+          },
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      return res;
+    });
   });
 
   const comparable = (name) => StringCtor(name).toLowerCase().replace(/[^a-z0-9]/g, "");

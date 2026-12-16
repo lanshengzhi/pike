@@ -102,10 +102,10 @@ struct BashConfig {
   // Post-`pidfd`-exit pipe drain window before killing surviving
   // pipe-holding descendants and classifying the run as `OrphanedPipe`.
   std::chrono::milliseconds orphan_pipe_drain{std::chrono::milliseconds{200}};
-  // Bash inline output budget (`Read Budget`-aligned defaults).
-  std::uint64_t max_output_lines{2000U};
-  std::uint64_t max_output_chars{50'000U};
-  std::uint64_t max_output_est_tokens{12'500U};
+  // Bash inline output budget (high-SNR defaults; full output spills to disk).
+  std::uint64_t max_output_lines{300U};
+  std::uint64_t max_output_chars{12'000U};
+  std::uint64_t max_output_est_tokens{3'500U};
   // Disk-driven rolling spill compaction thresholds (never kills child).
   std::uint64_t spill_compact_watermark_bytes{std::uint64_t{32} * 1024U *
                                               1024U};

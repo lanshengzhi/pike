@@ -1993,16 +1993,18 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
 
   static_assert(kDefaultMaxOutputTokens ==
                 CodemodeConfig::kDefaultMaxOutputTokens);
+  constexpr std::uint64_t kDefaultScriptMaxLines = 2'000U;
   const std::uint64_t default_lines =
-      OrDefault(config_.max_output_lines, bash_kernel::kDefaultMaxLines);
+      OrDefault(config_.max_output_lines, kDefaultScriptMaxLines);
   const std::uint64_t default_tokens =
       OrDefault(config_.max_output_est_tokens, kDefaultMaxOutputTokens);
+  const std::uint64_t default_max_chars =
+      OrDefault(config_.max_output_chars, kDefaultMaxOutputTokens * 4U);
   bash_kernel::BashBudget output_budget{
       .max_lines = default_lines,
-      .max_chars =
-          OrDefault(config_.max_output_chars, kDefaultMaxOutputTokens * 4U),
+      .max_chars = default_max_chars,
       .max_est_tokens = default_tokens,
-      .per_line_cap = bash_kernel::kDefaultPerLineCap,
+      .per_line_cap = default_max_chars,
   };
   if (args.max_output_tokens.has_value()) {
     const std::uint64_t tok =
@@ -2011,6 +2013,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
     output_budget.max_chars = tok > (kDefaultWorkerMaxOutputChars / 4U)
                                   ? kDefaultWorkerMaxOutputChars
                                   : (tok * 4U);
+    output_budget.per_line_cap = output_budget.max_chars;
     if (tok > default_tokens) {
       output_budget.max_lines =
           std::max(default_lines, (default_lines * tok + default_tokens - 1U) /

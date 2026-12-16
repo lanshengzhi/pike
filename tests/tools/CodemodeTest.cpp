@@ -2780,4 +2780,106 @@ TEST_CASE(
                      {"[Oversized script output (", "lines) truncated",
                       "filter/slice inside script before returning]"});
   }
+
+  SUBCASE(
+      "codemode single-line >2KB JSON preserved, read_many array/text bridge, "
+      "and edit_many full-file content + atomic rollback") {
+    ToolHarness h;
+    h.Write("f1.txt", "alpha\nbeta\n");
+    h.Write("f2.txt", "gamma\ndelta\n");
+
+    // 1. Single-line JSON output >2KB is NOT chopped at bash's 2KB
+    // per_line_cap.
+    const auto wide_line = h.Code(R"JS(
+      const blob = "z".repeat(4500);
+      return JSON.stringify({ blob, tail: "END_MARKER" });
+    )JS");
+    REQUIRE(wide_line.success);
+    CheckContainsAll(wide_line.content, {"END_MARKER"});
+    CHECK_FALSE(wide_line.spilled_output_path.has_value());
+
+    const auto wide_opt = h.Code(R"JS(// @options: {"max_output_tokens": 2000}
+      return JSON.stringify({ blob: "q".repeat(5000), tail: "OPT_END" });
+    )JS");
+    REQUIRE(wide_opt.success);
+    CheckContainsAll(wide_opt.content, {"OPT_END"});
+    CHECK_FALSE(wide_opt.spilled_output_path.has_value());
+
+    // 2. read_many exposes .text, non-enumerable length/indexers/iterator,
+    //    and toString() while keeping Object.keys & JSON.stringify clean.
+    const auto rm_bridge = h.CodeJson(R"JS(
+      const r = await tools.read_many(["f1.txt", "f2.txt"]);
+      const iterated = [];
+      for (const f of r) iterated.push(f.path + ":" + f.text);
+      const serialized = JSON.parse(JSON.stringify(r));
+      return {
+        len: r.length,
+        idx0Text: r[0].text,
+        idx1Str: `${r[1]}`,
+        iterated,
+        keys: Object.keys(r),
+        serializedHasLen: "length" in serialized,
+        serializedHas0: "0" in serialized,
+        okCount: r.ok_count,
+      };
+    )JS");
+    CHECK(rm_bridge.GetInt64("len") == 2);
+    CHECK(rm_bridge.GetString("idx0Text") == "alpha\nbeta");
+    CHECK(rm_bridge.GetString("idx1Str") == "gamma\ndelta");
+    CHECK(rm_bridge.GetBool("serializedHasLen") == false);
+    CHECK(rm_bridge.GetBool("serializedHas0") == false);
+    CHECK(rm_bridge.GetInt64("okCount") == 2);
+    const auto& keys_v = RequireField(rm_bridge, "keys");
+    REQUIRE(keys_v.AsArray() != nullptr);
+    CHECK(keys_v.AsArray()->size() == 3U);
+
+    // 3. edit_many supports full-file { path, content } (overwrite + create
+    //    with nested dirs) mixed with { path, edits }.
+    const auto em_mixed = h.CodeJson(R"JS(
+      return await tools.edit_many({
+        files: [
+          { path: "f1.txt", content: "replaced-f1\n" },
+          { path: "nested/dir/created.txt", content: "brand-new\n" },
+          { path: "f2.txt", edits: [{ old_text: "gamma", new_text: "GAMMA" }] }
+        ],
+        atomic: true
+      });
+    )JS");
+    CHECK(em_mixed.GetInt64("total_files") == 3);
+    CHECK(em_mixed.GetInt64("total_edits") == 3);
+    CHECK(h.ReadDisk("f1.txt") == "replaced-f1\n");
+    CHECK(h.ReadDisk("nested/dir/created.txt") == "brand-new\n");
+    CHECK(h.ReadDisk("f2.txt") == "GAMMA\ndelta\n");
+
+    // 4. edit_many rejects entries with both edits+content or neither.
+    const auto em_both = h.Code(R"JS(
+      await tools.edit_many({
+        files: [{ path: "f1.txt", content: "x", edits: [{ old_text: "replaced", new_text: "y" }] }]
+      });
+    )JS");
+    CheckStop(em_both, ErrorCode::kToolExecutionFailed, "script_error",
+              {"either 'edits' or 'content', not both"});
+
+    const auto em_neither = h.Code(R"JS(
+      await tools.edit_many({ files: [{ path: "f1.txt" }] });
+    )JS");
+    CheckStop(em_neither, ErrorCode::kToolExecutionFailed, "script_error",
+              {"either non-empty 'edits' or 'content'"});
+
+    // 5. edit_many atomic failure leaves existing files untouched and does not
+    //    leave newly created files behind.
+    const auto em_fail = h.Code(R"JS(
+      await tools.edit_many({
+        files: [
+          { path: "f1.txt", content: "should-not-persist\n" },
+          { path: "should_not_exist.txt", content: "temp\n" },
+          { path: "f2.txt", edits: [{ old_text: "MISSING_TEXT", new_text: "X" }] }
+        ],
+        atomic: true
+      });
+    )JS");
+    CheckStop(em_fail, ErrorCode::kToolExecutionFailed, "script_error");
+    CHECK(h.ReadDisk("f1.txt") == "replaced-f1\n");
+    CHECK_FALSE(std::filesystem::exists(h.Path("should_not_exist.txt")));
+  }
 }
