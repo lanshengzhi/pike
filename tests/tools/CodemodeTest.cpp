@@ -636,6 +636,90 @@ TEST_CASE("Codemode: nested bridge, visibility, concurrency, MCP, and bash") {
     CheckHas(fo.GetString("mErr").value_or(""), "model-only");
   }
 
+  SUBCASE("normalized aliases report ambiguity instead of rerouting") {
+    ToolHarness a;
+    auto reg = [&](std::string name, std::string tag) {
+      a.Register(
+          {.schema = {.name = std::move(name),
+                      .description = "echo",
+                      .parameters_json = R"({"type":"object"})"},
+           .read_only = true,
+           .start = [t = std::move(tag)](const auto&, auto d) -> AsyncOp {
+             d(DynamicToolResult{.content = t});
+             return {};
+           }});
+    };
+    reg("alpha.one", "dotted");
+    reg("alpha_one", "plain");
+    reg("svc__fooBar", "svc-camel");
+    reg("svc__foo_bar", "svc-snake");
+    McpConfig cfg;
+    cfg.servers = {
+        MakeFakeStdioMcpServer("acme", "normal", ToolExposure::kDeferred),
+        MakeFakeStdioMcpServer("Acme", "normal", ToolExposure::kDeferred)};
+    auto host = StartMcpHostSync(a.loop, a.pipeline, cfg);
+    REQUIRE(host.has_value());
+    a.pipeline.SetPendingNamespaceHooks(
+        []() -> std::vector<std::string> { return {"pend", "Pend", "PEND"}; },
+        [&](std::string_view ns,
+            std::move_only_function<void(bool)> done) -> AsyncOp {
+          if (ns == "pend") {
+            a.Register({
+                .schema = {.name = "mcp__pend__ping",
+                           .description = "pending ping",
+                           .parameters_json = R"({"type":"object"})"},
+                .exposure = ToolExposure::kCodemode,
+                .tool_namespace = ToolNamespace{.name = "mcp__pend"},
+                .read_only = true,
+                .start = [](const auto&, auto d) -> AsyncOp {
+                  d(DynamicToolResult{.content = "pend-ok"});
+                  return {};
+                },
+            });
+          }
+          if (done) done(ns == "pend");
+          return {};
+        });
+    const auto out = a.CodeJson(R"(
+      let amb="", nsAmb="", nsNormAmb="", nsMemAmb="", pendTie="";
+      try { void tools.ALPHA_ONE; } catch(e) { amb = String(e.message||e); }
+      try { void tools.acme.echo; } catch(e) { nsAmb = String(e.message||e); }
+      try { void tools.acme.ECHO; } catch(e) { nsNormAmb = String(e.message||e); }
+      try { void tools.svc.FOO_BAR; } catch(e) { nsMemAmb = String(e.message||e); }
+      try { void tools.pe_nd.ping; } catch(e) { pendTie = String(e.message||e); }
+      return {amb, nsAmb, nsNormAmb, nsMemAmb, pendTie,
+        plain: await tools.alpha_one({}),
+        dotted: await tools["alpha.one"]({}),
+        svcSnake: await tools.svc.foo_bar({}),
+        svcCamel: await tools.svc.fooBar({}),
+        nsExact: await tools.mcp__acme__echo({text:"hi"}),
+        pendExact: await tools.pend.ping({})};
+    )");
+    CheckHas(out.GetString("amb").value_or(""), "ambiguous");
+    CheckHas(out.GetString("amb").value_or(""), "alpha.one");
+    CheckHas(out.GetString("amb").value_or(""), "alpha_one");
+    CheckHas(out.GetString("nsAmb").value_or(""), "ambiguous");
+    CheckHas(out.GetString("nsAmb").value_or(""), "mcp__acme__echo");
+    CheckHas(out.GetString("nsAmb").value_or(""), "mcp__Acme__echo");
+    CheckHas(out.GetString("nsNormAmb").value_or(""), "ambiguous");
+    CheckHas(out.GetString("nsNormAmb").value_or(""), "mcp__acme__echo");
+    CheckHas(out.GetString("nsNormAmb").value_or(""), "mcp__Acme__echo");
+    CheckHas(out.GetString("nsMemAmb").value_or(""), "ambiguous");
+    CheckHas(out.GetString("nsMemAmb").value_or(""), "fooBar");
+    CheckHas(out.GetString("nsMemAmb").value_or(""), "foo_bar");
+    CheckHas(out.GetString("pendTie").value_or(""), "ambiguous");
+    CheckHas(out.GetString("pendTie").value_or(""), "mcp__pend");
+    CheckHas(out.GetString("pendTie").value_or(""), "mcp__Pend");
+    CheckHas(out.GetString("pendTie").value_or(""), "mcp__PEND");
+    CHECK(out.GetString("plain") == "plain");
+    CHECK(out.GetString("dotted") == "dotted");
+    CHECK(out.GetString("svcSnake") == "svc-snake");
+    CHECK(out.GetString("svcCamel") == "svc-camel");
+    CheckHas(out.GetString("nsExact").value_or(""), "hi");
+    CHECK(out.GetString("pendExact") == "pend-ok");
+    host->Stop();
+  }
+
   SUBCASE("bounded concurrency, write serialization, call cap, and big IPC") {
     ToolHarness h{{.codemode = {.max_concurrent_nested_calls = 3U}}};
     std::size_t rc = 0, rp = 0, wc = 0, wp = 0;

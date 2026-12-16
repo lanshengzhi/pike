@@ -8,6 +8,7 @@ Linux-native C++23 coding-agent runtime (`-fno-exceptions -fno-rtti`).
 - Sanitizers (ASan/UBSan): `./scripts/check.sh --sanitize "<test-pattern>"`
 - Finish gate (required before completion): `./scripts/check.sh`
 - Testing module internals: tests can't include `src/` headers (enforced by the architecture rules); lift the seam to `include/pike/<module>/` like `RenderScheduler.hpp`.
+- Worker sandbox audit: `python3 scripts/audit_worker_syscalls.py --pike build/release/pike` diffs the codemode worker's real syscalls (traced with `PIKE_CODEMODE_SECCOMP=off`) against its seccomp allowlist.
 
 ## Agent skills
 

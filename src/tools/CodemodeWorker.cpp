@@ -24,6 +24,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -206,11 +207,31 @@ constexpr std::string_view kPreludeSource = R"JS(
     prefix.length > 0 && prefix.every((seg, i) => segs[i] === seg);
 
   const comparableToolMap = new MapCtor();
-  const registerComparable = (map, key, val) => {
+  const ambiguousToolNames = new MapCtor();
+  const addUnique = (map, key, items) => {
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    for (const item of items) {
+      if (typeof item === "string" && !list.includes(item)) list.push(item);
+    }
+  };
+  const ambiguousError = (subject, matches, kind) =>
+    new TypeErrorCtor(subject + " is ambiguous: it matches " +
+      matches.join(", ") + ". Use the exact " + kind + " name.");
+  const registerComparable = (map, ambiguous, key, val) => {
     const norm = comparable(key);
     if (!norm) return;
-    if (!map.has(norm)) map.set(norm, val);
-    else if (map.get(norm) !== val) map.set(norm, null);
+    if (!map.has(norm)) {
+      map.set(norm, val);
+      return;
+    }
+    const prev = map.get(norm);
+    if (prev === val) return;
+    map.set(norm, null);
+    addUnique(ambiguous, norm, [prev, val]);
   };
 
   for (const entry of parseJson(__callableToolsJson || "[]")) {
@@ -221,8 +242,8 @@ constexpr std::string_view kPreludeSource = R"JS(
       defineRO(rawToolsTarget, rawName, makeToolFn(rawName), true);
       if (typeof entry.js_name === "string" && entry.js_name) addSuggestion(entry.js_name);
       addSuggestion(rawName);
-      registerComparable(comparableToolMap, rawName, rawName);
-      if (jsName !== rawName) registerComparable(comparableToolMap, jsName, rawName);
+      registerComparable(comparableToolMap, ambiguousToolNames, rawName, rawName);
+      if (jsName !== rawName) registerComparable(comparableToolMap, ambiguousToolNames, jsName, rawName);
     }
     if (jsName !== rawName) pendingAliases.push([jsName, rawName]);
     allToolsList.push(freeze({
@@ -299,7 +320,15 @@ constexpr std::string_view kPreludeSource = R"JS(
   for (const ns of parseJson(__pendingNamespacesJson || "[]")) {
     if (typeof ns !== "string" || !ns) continue;
     const canonical = ns.startsWith("mcp__") ? ns : ("mcp__" + ns);
-    pendingNamespaces.push({ name: canonical, shortName: ns, segments: segmentsOf(canonical), shortSegments: segmentsOf(ns) });
+    const shortRaw = ns.startsWith("mcp__") ? ns.slice(5) : ns;
+    pendingNamespaces.push({
+      name: canonical,
+      shortName: shortRaw,
+      rawSegments: canonical.split("__"),
+      shortRawSegments: shortRaw.split("__"),
+      segments: segmentsOf(canonical),
+      shortSegments: segmentsOf(shortRaw),
+    });
   }
 
   const toolEntries = allToolsList.map((entry) => ({
@@ -317,20 +346,45 @@ constexpr std::string_view kPreludeSource = R"JS(
   function pendingOf(prefix) {
     const segs = segmentsOf(prefix);
     const rawParts = prefix.split("__");
-    let matchedNs = null;
-    let matchedLen = 0;
+    let exactNs = null, exactLen = 0, exactTies = null;
+    let normNs = null, normLen = 0, normTies = null;
     let isAncestor = false;
+    const recordMatch = (pn, len, curNs, curLen, curTies) => {
+      if (len > curLen) return [pn, len, null];
+      if (len === curLen && curNs && curNs.name !== pn.name) {
+        const list = curTies ? curTies : [curNs.name];
+        if (!list.includes(pn.name)) list.push(pn.name);
+        return [curNs, curLen, list];
+      }
+      return [curNs, curLen, curTies];
+    };
     for (const pn of pendingNamespaces) {
-      for (const candidateSegs of [pn.segments, pn.shortSegments]) {
-        if (segs.length > candidateSegs.length && startsWithSegs(segs, candidateSegs)) {
-          if (candidateSegs.length > matchedLen) {
-            matchedNs = pn;
-            matchedLen = candidateSegs.length;
-          }
-        } else if (segs.length <= candidateSegs.length && startsWithSegs(candidateSegs, segs)) {
+      for (const candRaw of [pn.rawSegments, pn.shortRawSegments]) {
+        if (rawParts.length > candRaw.length && startsWithSegs(rawParts, candRaw)) {
+          [exactNs, exactLen, exactTies] = recordMatch(pn, candRaw.length, exactNs, exactLen, exactTies);
+        }
+      }
+      for (const candSegs of [pn.segments, pn.shortSegments]) {
+        if (segs.length > candSegs.length && startsWithSegs(segs, candSegs)) {
+          [normNs, normLen, normTies] = recordMatch(pn, candSegs.length, normNs, normLen, normTies);
+        } else if (segs.length <= candSegs.length && startsWithSegs(candSegs, segs)) {
           isAncestor = true;
         }
       }
+    }
+    let matchedNs = null;
+    let matchedLen = 0;
+    if (exactTies) {
+      throw ambiguousError("tools." + prefix, exactTies, "namespace");
+    }
+    if (exactNs) {
+      matchedNs = exactNs;
+      matchedLen = exactLen;
+    } else if (normTies) {
+      throw ambiguousError("tools." + prefix, normTies, "namespace");
+    } else if (normNs) {
+      matchedNs = normNs;
+      matchedLen = normLen;
     }
     if (!matchedNs && !isAncestor) return undefined;
     const label = "tools." + prefix;
@@ -357,25 +411,41 @@ constexpr std::string_view kPreludeSource = R"JS(
   }
 
   function namespaceOf(prefix) {
-    const cacheKey = comparable(prefix) + "::" + segmentsOf(prefix).join("__");
-    if (namespaceCache.has(cacheKey)) return namespaceCache.get(cacheKey);
+    if (namespaceCache.has(prefix)) return namespaceCache.get(prefix);
     const segs = segmentsOf(prefix);
     const members = () => {};
     const keys = [];
     const seenKeys = new SetCtor();
     const memberComparable = new MapCtor();
-    const addMember = (key, fn) => {
-      if (!key || seenKeys.has(key)) return;
+    const ambiguousMemberNames = new MapCtor();
+    const ambiguousMemberKeys = new MapCtor();
+    const memberOwners = new MapCtor();
+    const addMember = (key, fn, rawName) => {
+      if (!key) return;
+      if (seenKeys.has(key)) {
+        if (hasOwn(members, key) && members[key] === fn) return;
+        const owner = memberOwners.get(key);
+        addUnique(ambiguousMemberKeys, key, [owner, rawName]);
+        const norm = comparable(key);
+        if (norm) {
+          const prev = memberComparable.get(norm);
+          memberComparable.set(norm, null);
+          addUnique(ambiguousMemberNames, norm,
+            prev !== key ? [prev, owner, rawName] : [owner, rawName]);
+        }
+        return;
+      }
       seenKeys.add(key);
       keys.push(key);
+      memberOwners.set(key, rawName);
       defineRO(members, key, fn, true);
-      registerComparable(memberComparable, key, key);
+      registerComparable(memberComparable, ambiguousMemberNames, key, key);
     };
 
     for (const item of toolEntries) {
       if (item.segments.length > segs.length && startsWithSegs(item.segments, segs)) {
         const key = item.rawSegments.slice(segs.length).join("__");
-        addMember(key, rawToolsTarget[item.entry.name]);
+        addMember(key, rawToolsTarget[item.entry.name], item.entry.name);
       }
     }
     if (keys.length === 0 && segs.length === 1) {
@@ -392,7 +462,7 @@ constexpr std::string_view kPreludeSource = R"JS(
             : (item.entry.js_name.startsWith(nsPrefix)
                 ? item.entry.js_name.slice(nsPrefix.length)
                 : (item.rawSegments.length > 1 ? item.rawSegments.slice(item.rawSegments.length - 1).join("__") : item.entry.js_name));
-          addMember(shortKey, rawToolsTarget[item.entry.name]);
+          addMember(shortKey, rawToolsTarget[item.entry.name], item.entry.name);
         }
       }
     }
@@ -412,10 +482,19 @@ constexpr std::string_view kPreludeSource = R"JS(
         },
         get(obj, prop, receiver) {
           if (typeof prop === "symbol") return ReflectObj.get(obj, prop, receiver);
+          const exactAmbiguous = ambiguousMemberKeys.get(prop);
+          if (exactAmbiguous) {
+            throw ambiguousError(label + "." + prop, exactAmbiguous, "tool");
+          }
           if (hasOwn(obj, prop)) return obj[prop];
           if (prop === "then" || prop === "toJSON") return undefined;
-          const unique = memberComparable.get(comparable(prop));
+          const norm = comparable(prop);
+          const unique = memberComparable.get(norm);
           if (typeof unique === "string" && hasOwn(obj, unique)) return obj[unique];
+          const nearAmbiguous = ambiguousMemberNames.get(norm);
+          if (nearAmbiguous) {
+            throw ambiguousError(label + "." + prop, nearAmbiguous, "tool");
+          }
           const child = namespaceOf(prefix + "__" + prop);
           if (child !== undefined) return child;
           const wanted = comparable(prop);
@@ -429,7 +508,7 @@ constexpr std::string_view kPreludeSource = R"JS(
         set: rejectTrap, defineProperty: rejectTrap, deleteProperty: rejectTrap, setPrototypeOf: rejectTrap,
       });
     }
-    namespaceCache.set(cacheKey, value);
+    namespaceCache.set(prefix, value);
     return value;
   }
 
@@ -438,8 +517,13 @@ constexpr std::string_view kPreludeSource = R"JS(
       if (typeof prop === "symbol") return ReflectObj.get(target, prop, receiver);
       if (hasOwn(target, prop)) return target[prop];
       if (prop === "then" || prop === "toJSON") return undefined;
-      const unique = comparableToolMap.get(comparable(prop));
+      const norm = comparable(prop);
+      const unique = comparableToolMap.get(norm);
       if (typeof unique === "string" && hasOwn(target, unique)) return target[unique];
+      const ambiguous = ambiguousToolNames.get(norm);
+      if (ambiguous) {
+        throw ambiguousError("Tool name '" + prop + "'", ambiguous, "tool");
+      }
       const ns = namespaceOf(prop);
       if (ns !== undefined) return ns;
       const suggestions = rankNearMatches(prop);
@@ -931,6 +1015,14 @@ struct WorkerState {
 };
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+// Diagnostic escape hatch used by `scripts/audit_worker_syscalls.py` to trace
+// the syscall surface the filter must cover. It only reads the parent-supplied
+// environment, so it grants nothing an operator could not already do.
+bool SeccompDisabledByEnv() noexcept {
+  const char* value = std::getenv("PIKE_CODEMODE_SECCOMP");
+  return value != nullptr && std::string_view{value} == "off";
+}
+
 void InstallWorkerSeccompFilter() noexcept {
   if constexpr (kAddressSanitizerActive) {
     return;
@@ -1000,9 +1092,18 @@ void InstallWorkerSeccompFilter() noexcept {
 }
 #endif
 
-void ApplyWorkerHardening() noexcept {
+// Returns the pre-filter RLIMIT_STACK soft limit so ExecuteScript() never
+// needs prlimit64 after seccomp is installed (allowing prlimit64 without
+// argument filtering would let a compromised worker alter other same-UID
+// processes' rlimits).
+rlim_t ApplyWorkerHardening() noexcept {
   (void)std::signal(SIGPIPE, SIG_IGN);
   (void)::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+  rlim_t stack_limit_bytes = RLIM_INFINITY;
+  struct rlimit stack_lim{};
+  if (::getrlimit(RLIMIT_STACK, &stack_lim) == 0) {
+    stack_limit_bytes = stack_lim.rlim_cur;
+  }
   const struct rlimit zero{.rlim_cur = 0, .rlim_max = 0};
   (void)::setrlimit(RLIMIT_CORE, &zero);
   struct rlimit nofile{};
@@ -1016,8 +1117,11 @@ void ApplyWorkerHardening() noexcept {
     (void)::setrlimit(RLIMIT_NPROC, &zero);
   }
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-  InstallWorkerSeccompFilter();
+  if (!SeccompDisabledByEnv()) {
+    InstallWorkerSeccompFilter();
+  }
 #endif
+  return stack_limit_bytes;
 }
 
 bool SetStdinNonBlocking(bool enable) noexcept {
@@ -1940,7 +2044,7 @@ WorkerCompleteWire ExecuteScript(
     const HostStartScriptWire& start, pike::PipeFramer& ipc_framer,
     std::deque<std::string>& pending_frames,
     std::optional<std::vector<std::uint8_t>>& cached_prelude_bc,
-    bool& clean_for_reuse) {
+    rlim_t stack_limit_bytes, bool& clean_for_reuse) {
   clean_for_reuse = false;
   WorkerCompleteWire reply{};
   WorkerState state{};
@@ -1997,10 +2101,8 @@ WorkerCompleteWire ExecuteScript(
           ? std::max<std::size_t>(static_cast<std::size_t>(req_stack),
                                   std::size_t{2} * 1024U * 1024U)
           : static_cast<std::size_t>(req_stack);
-  struct rlimit stack_lim{};
-  if (::getrlimit(RLIMIT_STACK, &stack_lim) == 0 &&
-      stack_lim.rlim_cur != RLIM_INFINITY && stack_lim.rlim_cur > 0U) {
-    const auto safe_cap = static_cast<std::size_t>(stack_lim.rlim_cur / 2U);
+  if (stack_limit_bytes != RLIM_INFINITY && stack_limit_bytes > 0U) {
+    const auto safe_cap = static_cast<std::size_t>(stack_limit_bytes / 2U);
     if (safe_cap >= std::size_t{64} * 1024U) {
       effective_stack = std::min(effective_stack, safe_cap);
     }
@@ -2167,7 +2269,7 @@ WorkerCompleteWire ExecuteScript(
 }  // namespace
 
 int RunCodemodeWorkerProcess() noexcept {
-  ApplyWorkerHardening();
+  const rlim_t stack_limit_bytes = ApplyWorkerHardening();
   pike::PipeFramer ipc_framer{pike::PipeFramerLimits{
       .max_inbound_line_bytes = kMaxIpcFrameBytes,
       .max_outbound_bytes = kMaxIpcFrameBytes,
@@ -2200,8 +2302,9 @@ int RunCodemodeWorkerProcess() noexcept {
     }
     handled_any = true;
     bool clean_for_reuse = false;
-    WorkerCompleteWire result = ExecuteScript(
-        *start, ipc_framer, pending_frames, cached_prelude_bc, clean_for_reuse);
+    WorkerCompleteWire result =
+        ExecuteScript(*start, ipc_framer, pending_frames, cached_prelude_bc,
+                      stack_limit_bytes, clean_for_reuse);
     const ScriptStop stop = ParseScriptStopName(result.script_stop);
     const bool keep_alive =
         start->persistent && clean_for_reuse &&
