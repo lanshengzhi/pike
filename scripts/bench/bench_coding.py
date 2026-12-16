@@ -3610,20 +3610,20 @@ class TestMeshFlowHidden(unittest.TestCase):
         disp = RpcDispatcher(tr, middlewares=[auth, dl, audit])
 
         # Valid call clamps deadline to now + 250 = 1250
-        f_ok = RpcFrame("orders", "create", {}, RequestContext("tr-a", "acme", 5000, (("X-Auth-Token", "tok-ok"),)))
+        f_ok = RpcFrame("orders", "create", {}, RequestContext("tr-a", "acme", 5000, (("auth_token", "tok-ok"), ("X-Auth-Token", "tok-ok"))))
         out = disp.dispatch(f_ok)
         self.assertEqual(out.status, RpcStatus.OK)
         self.assertEqual(seen_deadlines, [1250])
 
         # Bad auth short-circuits without hitting handler
-        f_bad = RpcFrame("orders", "create", {}, RequestContext("tr-b", "evil", 5000, (("X-Auth-Token", "tok-ok"),)))
+        f_bad = RpcFrame("orders", "create", {}, RequestContext("tr-b", "evil", 5000, (("auth_token", "tok-ok"), ("X-Auth-Token", "tok-ok"))))
         out_bad = disp.dispatch(f_bad)
         self.assertEqual(out_bad.status, RpcStatus.REJECTED)
         self.assertEqual(out_bad.error_code, ERR_AUTH_FAILED)
         self.assertEqual(len(seen_deadlines), 1)
 
         # Expired deadline short-circuits
-        f_exp = RpcFrame("orders", "create", {}, RequestContext("tr-c", "acme", 900, (("X-Auth-Token", "tok-ok"),)))
+        f_exp = RpcFrame("orders", "create", {}, RequestContext("tr-c", "acme", 900, (("auth_token", "tok-ok"), ("X-Auth-Token", "tok-ok"))))
         out_exp = disp.dispatch(f_exp)
         self.assertEqual(out_exp.status, RpcStatus.TIMEOUT)
         self.assertEqual(out_exp.error_code, ERR_DEADLINE_EXCEEDED)

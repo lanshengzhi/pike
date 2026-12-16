@@ -1850,6 +1850,9 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
     } else if (std::holds_alternative<UsageRecord>(*e.record) ||
                std::holds_alternative<CompactionBoundaryRecord>(*e.record) ||
                std::holds_alternative<BranchSummaryRecord>(*e.record)) {
+      if (std::holds_alternative<CompactionBoundaryRecord>(*e.record)) {
+        observation_masking_latched = false;
+      }
       touched_telemetry = true;
       if (e.turn_id && !e.turn_id->empty()) {
         telemetry_turn_id = e.turn_id;
@@ -2471,6 +2474,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   cached_suffix_cwd.clear();
   cached_system_suffix.clear();
   last_assistant_cache_retention.reset();
+  observation_masking_latched = false;
   const SessionContextSettings ctx = history.ContextSettings();
   const std::string next_provider =
       !ctx.provider.empty() ? ctx.provider : baseline_provider;
@@ -3955,6 +3959,7 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
     return Ok();
   }
   last_assistant_cache_retention.reset();
+  observation_masking_latched = false;
   const auto branch_turn =
       coord_detail::LatestActiveLineageTurnId(broker.State());
   PublishTurnTelemetryIfChanged(

@@ -52,6 +52,7 @@ struct ToolUseBlock {
   std::string id{};          // Provider tool-call id (answers via kTool).
   std::string name{};        // Tool name.
   std::string input_json{};  // Verbatim JSON object text.
+  std::string item_id{};     // Optional provider item id (e.g. fc_*/ctc_*).
   bool operator==(const ToolUseBlock&) const = default;
 };
 

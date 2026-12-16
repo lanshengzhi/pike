@@ -549,11 +549,11 @@ constexpr std::array<std::string_view, 1> kWriteGuidelines = {
     "Use write only for new files or complete rewrites.",
 };
 constexpr std::array<std::string_view, 1> kCodemodeGuidelines = {
-    "Use parallel direct tool calls in one turn for known-target reads or "
-    "small localized edits; use codemode to chain dependent "
-    "discovery->read->filter steps in one turn, compress large outputs "
-    "in-script, or apply programmatic JS text transforms across multiple "
-    "files without retyping unchanged code.",
+    "Prefer codemode to batch-read or filter 4+ files in one shot (read_many), "
+    "chain dependent discovery->read->filter steps without round-trips, or "
+    "apply programmatic multi-file edits (edit_many) without retyping "
+    "unchanged code; for 1-3 known files or simple localized edits, use "
+    "parallel direct tool calls.",
 };
 
 bool IsSingleEditObject(pike::json::View v) noexcept {

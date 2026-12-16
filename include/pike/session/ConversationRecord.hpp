@@ -30,6 +30,7 @@ struct ToolCallRecord {
   std::string arguments{};
   std::string thought_signature{};
   std::string tool_namespace{};
+  std::string item_id{};
   bool operator==(const ToolCallRecord&) const = default;
 };
 

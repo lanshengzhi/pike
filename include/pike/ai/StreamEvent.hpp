@@ -125,6 +125,7 @@ struct ToolCall {
   std::string id{};
   std::string name{};
   std::string arguments{};
+  std::string item_id{};
   bool operator==(const ToolCall&) const = default;
 };
 

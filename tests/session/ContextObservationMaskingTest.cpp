@@ -495,6 +495,11 @@ TEST_CASE(
   const std::string pad_b(20'000, 'B');
   const std::string pad_c(12'000, 'C');
 
+  MockTurn post_mask_turn = TextTurn("masked reply without compaction");
+  post_mask_turn.events.insert(
+      post_mask_turn.events.begin(),
+      TokenUsage{.input = 200, .output = 20, .cache_read = 8'300});
+
   auto rt = ModelRuntime::CreateMock({
       .turns =
           {
@@ -504,7 +509,7 @@ TEST_CASE(
               TextTurn(pad_a),
               TextTurn(pad_b),
               TextTurn(pad_c),
-              TextTurn("masked reply without compaction"),
+              std::move(post_mask_turn),
               TextTurn("still masked and prefix-identical"),
           },
       .models = {{.id = "mask-model",

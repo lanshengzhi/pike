@@ -803,7 +803,7 @@ TEST_CASE(
   CheckContainsAll(
       reqs[0].system,
       {"- codemode:",
-       "use codemode to chain dependent discovery->read->filter steps",
+       "Prefer codemode to batch-read or filter 4+ files in one shot",
        "Load a skill's file when the task matches its description.",
        "check-skill", "<codemode>", "cat or sed", "PIKE_*"});
   const std::size_t cm_pos = reqs[0].system.find("<codemode>");

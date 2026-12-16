@@ -808,6 +808,7 @@ struct SessionCoordinator::Impl {
   std::string cached_suffix_cwd{};
   std::string cached_system_suffix{};
   std::optional<pike::ai::CacheRetention> last_assistant_cache_retention{};
+  bool observation_masking_latched{false};
 };
 
 }  // namespace pike::session

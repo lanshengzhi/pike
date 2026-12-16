@@ -215,8 +215,10 @@ pike::ai::ModelMessage CompileAssistantTurn(const AssistantTurnRecord& rec) {
       msg.blocks.push_back(
           pike::ai::ThinkingBlock{.signature = call.thought_signature});
     }
-    msg.blocks.push_back(pike::ai::ToolUseBlock{
-        .id = call.id, .name = call.name, .input_json = call.arguments});
+    msg.blocks.push_back(pike::ai::ToolUseBlock{.id = call.id,
+                                                .name = call.name,
+                                                .input_json = call.arguments,
+                                                .item_id = call.item_id});
   }
   return msg;
 }

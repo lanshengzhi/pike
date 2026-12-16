@@ -1324,6 +1324,7 @@ TEST_CASE(
     CHECK(col.tool_call_arg_deltas >= 2U);
     REQUIRE(col.calls.size() == 1U);
     CHECK(col.calls[0].id == "call_cm_1");
+    CHECK(col.calls[0].item_id == "ctc_1");
     CHECK(col.calls[0].name == "codemode");
     const auto decoded_args = ParseJson(col.calls[0].arguments);
     CHECK(decoded_args.GetString("code") == raw_js);
@@ -1339,9 +1340,14 @@ TEST_CASE(
                  .system = "sys",
                  .messages =
                      {User("run script"),
-                      Asst({ToolUse("call_cm_1", "codemode",
-                                    col.calls[0].arguments),
-                            ToolUse("call_rd_1", "read", R"({"path":"a.txt"})"),
+                      Asst({ToolUseBlock{.id = "call_cm_1",
+                                         .name = "codemode",
+                                         .input_json = col.calls[0].arguments,
+                                         .item_id = col.calls[0].item_id},
+                            ToolUseBlock{.id = "call_rd_1",
+                                         .name = "read",
+                                         .input_json = R"({"path":"a.txt"})",
+                                         .item_id = "fc_rd_1"},
                             ToolUse("call_cm_raw", "codemode", "return 7;")}),
                       Tool("call_cm_1", "[codemode completed] 42"),
                       Tool("call_rd_1", "file body"),
@@ -1352,6 +1358,7 @@ TEST_CASE(
     const auto req2 = ParseJson(last_body);
     const auto& in = RequireArray(req2, "input", 7U);
     CHECK(in[1].GetString("type") == "custom_tool_call");
+    CHECK(in[1].GetString("id") == "ctc_1");
     CHECK(in[1].GetString("status") == "completed");
     CHECK(in[1].GetString("call_id") == "call_cm_1");
     CHECK(in[1].GetString("name") == "codemode");
@@ -1359,6 +1366,7 @@ TEST_CASE(
     CHECK_FALSE(in[1].Contains("arguments"));
 
     CHECK(in[2].GetString("type") == "function_call");
+    CHECK(in[2].GetString("id") == "fc_rd_1");
     CHECK(in[2].GetString("status") == "completed");
     CHECK(in[2].GetString("call_id") == "call_rd_1");
     CHECK(in[2].GetString("arguments") == R"({"path":"a.txt"})");

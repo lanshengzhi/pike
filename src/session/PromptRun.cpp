@@ -383,7 +383,8 @@ struct StreamedTurn {
               }
               pike::ai::ToolUseBlock use_blk{.id = item.id,
                                              .name = item.name,
-                                             .input_json = item.arguments};
+                                             .input_json = item.arguments,
+                                             .item_id = item.item_id};
               if (slot) {
                 slot->finalized = true;
                 slot->id = item.id;
@@ -436,6 +437,7 @@ AssistantTurnRecord BuildAssistantTurnRecord(
         .thought_signature = i < turn.tool_thought_signatures.size()
                                  ? turn.tool_thought_signatures[i]
                                  : std::string{},
+        .item_id = c.item_id,
     });
   }
   return rec;
@@ -733,10 +735,16 @@ struct SessionCoordinator::Impl::PromptRun
     }
     req.thinking = host.config.thinking;
     const std::size_t est_tokens =
-        compaction.EstimateContextTokens(host.history, extra, req);
-    (void)MaskStaleToolOutputs(req, compaction.config().observation_masking,
-                               compaction.config().context_window_tokens,
-                               est_tokens);
+        std::max(compaction.EstimateContextTokens(host.history, extra, req),
+                 compaction.EstimateRequestTokens(req));
+    const auto mask_res = MaskStaleToolOutputs(
+        req, compaction.config().observation_masking,
+        compaction.config().context_window_tokens, est_tokens,
+        host.observation_masking_latched ? std::optional<bool>{true}
+                                         : std::nullopt);
+    if (mask_res.active) {
+      host.observation_masking_latched = true;
+    }
     return req;
   }
 

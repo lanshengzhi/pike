@@ -1874,7 +1874,7 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
 
  private:
   struct PendingCall {
-    std::string id{}, name{}, args{};
+    std::string id{}, item_id{}, name{}, args{};
     bool is_custom{false};
   };
 
@@ -1883,7 +1883,8 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
             .name = fc.name,
             .arguments = fc.is_custom
                              ? WrapCustomToolInputJson(fc.args)
-                             : (fc.args.empty() ? std::string{"{}"} : fc.args)};
+                             : (fc.args.empty() ? std::string{"{}"} : fc.args),
+            .item_id = fc.item_id};
   }
 
   pike::Status FailInner(pike::json::View e) const {
@@ -1906,10 +1907,12 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
     }
     auto& fc = calls_[idx];
     fc.is_custom = (itype == "custom_tool_call");
-    if (auto cid = FindStr(it, "call_id"))
+    if (auto cid = FindStr(it, "call_id")) {
       fc.id = std::move(*cid);
-    else if (auto id = FindStr(it, "id"))
+      if (auto iid = FindStr(it, "id")) fc.item_id = std::move(*iid);
+    } else if (auto id = FindStr(it, "id")) {
       fc.id = std::move(*id);
+    }
     if (auto nm = FindStr(it, "name")) fc.name = std::move(*nm);
     std::string initial_fragment;
     if (fc.is_custom) {
@@ -2012,6 +2015,7 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
       if (is_custom) fc.is_custom = true;
       if (auto cid = FindStr(it, "call_id")) {
         fc.id = std::move(*cid);
+        if (auto iid = FindStr(it, "id")) fc.item_id = std::move(*iid);
       } else if (is_custom && fc.id.empty()) {
         if (auto id = FindStr(it, "id")) fc.id = std::move(*id);
       }
@@ -2086,12 +2090,18 @@ void WriteResponsesToolUseItem(
   w.BeginObject();
   if (custom_tool_names.contains(tu.name)) {
     w.Field("type", "custom_tool_call");
+    if (tu.item_id.starts_with("ctc_") && tu.item_id.size() <= 64U) {
+      w.Field("id", tu.item_id);
+    }
     w.Field("status", "completed");
     w.Field("call_id", tu.id);
     w.Field("name", tu.name);
     w.Field("input", UnwrapCustomToolInput(tu.input_json));
   } else {
     w.Field("type", "function_call");
+    if (tu.item_id.starts_with("fc_") && tu.item_id.size() <= 64U) {
+      w.Field("id", tu.item_id);
+    }
     w.Field("status", "completed");
     w.Field("call_id", tu.id);
     w.Field("name", tu.name);

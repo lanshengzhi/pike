@@ -236,6 +236,7 @@ struct JsonValueCodec<pike::ai::AssistantBlock> {
           .id = std::string{view.GetString("id").value_or("")},
           .name = std::string{view.GetString("name").value_or("")},
           .input_json = std::string{view.GetString("input_json").value_or("")},
+          .item_id = std::string{view.GetString("item_id").value_or("")},
       };
       return Ok();
     }
@@ -270,6 +271,9 @@ struct JsonValueCodec<pike::ai::AssistantBlock> {
                      if (!item.input_json.empty()) {
                        writer.Field("input_json", item.input_json);
                      }
+                     if (!item.item_id.empty()) {
+                       writer.Field("item_id", item.item_id);
+                     }
                      writer.EndObject();
                    },
                },
@@ -285,7 +289,8 @@ struct JsonStruct<pike::session::ToolCallRecord> {
         Field("id", &T::id), Field("name", &T::name),
         Field("arguments", &T::arguments, {.omit_empty = true}),
         Field("thought_signature", &T::thought_signature, {.omit_empty = true}),
-        Field("tool_namespace", &T::tool_namespace, {.omit_empty = true}));
+        Field("tool_namespace", &T::tool_namespace, {.omit_empty = true}),
+        Field("item_id", &T::item_id, {.omit_empty = true}));
   }
 };
 
