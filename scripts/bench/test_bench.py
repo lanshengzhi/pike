@@ -1135,5 +1135,187 @@ class PikeProtocolAdapterTest(unittest.TestCase):
         self.assertGreater(traj["effective_cost_usd"], 0.0)
 
 
+class CodingBenchAndPiRepoTest(unittest.TestCase):
+    def test_resolve_pi_target_for_local_repo_flavors_and_runner_forwarding(self):
+        try:
+            from bench import common as bench_common
+        except ImportError:
+            from scripts.bench import common as bench_common
+
+        with tempfile.TemporaryDirectory(prefix="pike-pi-repo-test-") as td:
+            repo = Path(td)
+            pkg_dist = repo / "packages" / "coding-agent" / "dist"
+            (pkg_dist / "bundle").mkdir(parents=True)
+            node_cli = pkg_dist / "bundle" / "cli.js"
+            node_cli.write_text("#!/usr/bin/env node\nconsole.log('pi');\n", encoding="utf-8")
+            bun_bin = pkg_dist / "pi"
+            bun_bin.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
+
+            resolved_node, meta_node = bench_common.resolve_pi_target("pi", pi_repo=str(repo), pi_flavor="node")
+            self.assertEqual(resolved_node, str(node_cli.resolve()))
+            self.assertEqual(meta_node["pi_flavor"], "node-bundle")
+            self.assertEqual(meta_node["pi_repo"], str(repo.resolve()))
+
+            resolved_bun, meta_bun = bench_common.resolve_pi_target("pi", pi_repo=str(repo), pi_flavor="bun")
+            self.assertEqual(resolved_bun, str(bun_bin.resolve()))
+            self.assertEqual(meta_bun["pi_flavor"], "bun-binary")
+
+            resolved_auto, meta_auto = bench_common.resolve_pi_target("pi", pi_repo=str(repo), pi_flavor="auto")
+            self.assertEqual(resolved_auto, str(node_cli.resolve()))
+            self.assertEqual(meta_auto["pi_flavor"], "node-bundle")
+
+            bun_bin.unlink()
+            with self.assertRaises(FileNotFoundError):
+                bench_common.resolve_pi_target("pi", pi_repo=str(repo), pi_flavor="bun")
+
+            args = run_bench.parse_args(
+                ["--suite", "coding", "--pi-repo", str(repo), "--pi-flavor", "node", "--", "--trials", "3"]
+            )
+            cmd, _ = run_bench.suite_command("coding", args, Path(td) / "out")
+            self.assertIn("bench_coding.py", cmd[1])
+            self.assertIn("--pi-repo", cmd)
+            self.assertIn(str(repo), cmd)
+            self.assertIn("--pi-flavor", cmd)
+            self.assertIn("node", cmd)
+            self.assertEqual(cmd[-2:], ["--trials", "3"])
+
+    def test_harbor_pi_agent_command_and_trajectory_parsing(self):
+        try:
+            from bench import harbor_pi_agent
+        except ImportError:
+            from scripts.bench import harbor_pi_agent
+
+        cmd_default = harbor_pi_agent.build_pi_harbor_command(
+            pi_bin="/usr/local/bin/pi",
+            provider="kimi-coding",
+            model="kimi-for-coding",
+            thinking="high",
+            prompt="fix bug",
+        )
+        self.assertNotIn("--tools", cmd_default)
+        self.assertIn("--mode", cmd_default)
+        self.assertIn("json", cmd_default)
+
+        cmd_aligned = harbor_pi_agent.build_pi_harbor_command(
+            pi_bin="/usr/local/bin/pi",
+            provider="kimi-coding",
+            model="kimi-for-coding",
+            thinking="high",
+            prompt="fix bug",
+            tools="+grep,+find",
+        )
+        self.assertIn("--tools", cmd_aligned)
+        self.assertIn("+grep,+find", cmd_aligned)
+
+        pi_ndjson = "\n".join([
+            json.dumps({"type": "turn_start"}),
+            json.dumps({
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "done"}],
+                    "stopReason": "stop",
+                    "usage": {"input": 2000, "output": 300, "cacheRead": 8000, "cacheWrite": 0},
+                },
+            }),
+        ])
+        traj = harbor_pi_agent.parse_pi_json_trajectory(
+            pi_ndjson, provider="kimi-coding", model="kimi-for-coding"
+        )
+        self.assertEqual(traj["turns"], 1)
+        self.assertEqual(traj["n_input_tokens"], 2000)
+        self.assertEqual(traj["n_cache_tokens"], 8000)
+        self.assertEqual(traj["final_text"], "done")
+        self.assertGreater(traj["effective_cost_usd"], 0.0)
+
+        agent = harbor_pi_agent.PiHarborAgent()
+        cmds = agent.create_run_agent_commands("fix test")
+        self.assertEqual(len(cmds), 1)
+        cmd_str = cmds[0]["command"] if isinstance(cmds[0], dict) else cmds[0].command
+        self.assertIn("--mode json", cmd_str)
+        self.assertIn("pi_events.jsonl", cmd_str)
+
+    def test_coding_arms_rotation_fixtures_and_four_quadrant_scorecard(self):
+        try:
+            from bench import bench_coding
+        except ImportError:
+            from scripts.bench import bench_coding
+
+        arms_default = bench_coding.build_coding_arms()
+        self.assertEqual([a.arm_id for a in arms_default], ["pike_default", "pi_default", "pi_aligned"])
+        self.assertIn("+grep,+find", arms_default[2].extra_args)
+
+        arms_cm = bench_coding.build_coding_arms(include_codemode=True)
+        self.assertEqual(
+            [a.arm_id for a in arms_cm],
+            ["pike_default", "pi_default", "pi_aligned", "pike_codemode", "pi_codemode"],
+        )
+
+        # Trial order alternation rotates the arm sequence cleanly
+        rot0 = [a.arm_id for a in bench_coding.rotate_arms_for_trial(arms_default, 0)]
+        rot1 = [a.arm_id for a in bench_coding.rotate_arms_for_trial(arms_default, 1)]
+        rot2 = [a.arm_id for a in bench_coding.rotate_arms_for_trial(arms_default, 2)]
+        self.assertEqual(rot0, ["pike_default", "pi_default", "pi_aligned"])
+        self.assertEqual(rot1, ["pi_default", "pi_aligned", "pike_default"])
+        self.assertEqual(rot2, ["pi_aligned", "pike_default", "pi_default"])
+
+        # All 4 self-contained fixtures materialize cleanly and fail their hidden graders initially
+        with tempfile.TemporaryDirectory(prefix="pike-coding-fixtures-") as td:
+            for tid in ("K1", "K2", "K3", "K4"):
+                repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
+                grade = bench_coding.grade_coding_workspace(tid, repo_dir)
+                self.assertFalse(grade["passed"], f"{tid} unfixed fixture should not pass hidden grader")
+                self.assertNotEqual(grade["hidden_tests_rc"], 0, f"{tid} hidden tests should fail before fix")
+                if tid == "K3":
+                    self.assertNotEqual(grade["own_tests_rc"], 0, "K3 ships with failing own tests")
+                else:
+                    self.assertEqual(grade["own_tests_rc"], 0, f"{tid} baseline own tests should pass initially")
+
+        # Four-quadrant scorecard + strict paired accounting with a blocked pair
+        def _fake_run(passed: bool, *, infra_error: bool = False, turns: int = 4, edits: int = 2, edit_errs: int = 0, cost: float = 0.05):
+            return {
+                "rc": 1 if infra_error else 0,
+                "infra_error": infra_error,
+                "wall_s": 12.0,
+                "accuracy": {"passed": passed, "score_pct": 100.0 if passed else 0.0},
+                "agent": {
+                    "turns": turns,
+                    "total_tool_calls": 6,
+                    "tool_errors": edit_errs,
+                    "edit_calls": edits,
+                    "edit_errors": edit_errs,
+                    "ttft_ms": 400.0,
+                    "tokens": {"cache_hit_pct": 85.0, "in_session_cache_collapses": 0},
+                },
+                "proc": {"self_cpu_ms": 20.0, "self_peak_pss_mb": 10.0},
+                "effective_cost_usd": cost,
+            }
+
+        trials_by_task = {
+            "K1": {
+                "pike_default": [_fake_run(True, turns=3, edits=2, edit_errs=0, cost=0.04), _fake_run(True, cost=0.06)],
+                "pi_aligned": [_fake_run(False, turns=6, edits=4, edit_errs=2, cost=0.08), _fake_run(False, infra_error=True)],
+            }
+        }
+        sc = bench_coding.summarize_coding_scorecard(trials_by_task)
+        q_pike = sc["quadrants"]["pike_default"]
+        self.assertEqual(q_pike["quality"]["passed"], 2)
+        self.assertEqual(q_pike["quality"]["pass_rate"], 1.0)
+        self.assertAlmostEqual(q_pike["economics"]["cost_per_solved_task_usd"], 0.05, places=6)
+        self.assertEqual(q_pike["efficiency"]["edit_error_rate_pct"], 0.0)
+
+        q_pi = sc["quadrants"]["pi_aligned"]
+        self.assertEqual(q_pi["quality"]["infra_errors"], 1)
+        self.assertEqual(q_pi["efficiency"]["edit_error_rate_pct"], 50.0)
+        self.assertIsNone(q_pi["economics"]["cost_per_solved_task_usd"])
+
+        paired = sc["paired_vs_pike_default"]["pi_aligned"]
+        self.assertEqual(paired["total_pairs"], 2)
+        self.assertEqual(paired["valid_pairs"], 1)
+        self.assertEqual(paired["blocked_pairs"], 1)
+        self.assertEqual(paired["pike_wins"], 1)
+        self.assertTrue(paired["headline_withheld"])
+
+
 if __name__ == "__main__":
     unittest.main()

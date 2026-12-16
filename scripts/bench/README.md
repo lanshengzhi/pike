@@ -4,7 +4,7 @@ Linux-only, on-demand benchmarks for Pike and (optionally) Pi. They use real PTY
 
 ## Safety and defaults
 
-- Pike defaults to `build/release/pike`; Pi comes from `PI_BIN` or `PATH`. Override either with `--pike-bin` / `--pi-bin` (or `PIKE_BIN` / `PI_BIN`).
+- Pike defaults to `build/release/pike`; Pi comes from `PI_BIN` or `PATH`. Override either with `--pike-bin` / `--pi-bin` (or `PIKE_BIN` / `PI_BIN`), or point directly at a local Pi source checkout via `--pi-repo /path/to/pi [--pi-flavor auto|node|bun]` (or `PI_REPO` / `PI_FLAVOR`) to pin its git commit and Node-bundle vs Bun-binary flavor.
 - Results default below `build/bench/`. Every run creates an isolated `/tmp/pike-bench-*` tree, redirects `HOME`, XDG state, and agent directories there, and removes it in `finally`. User `~/.pike` and `~/.pi` state is never used.
 - The TUI resize/typing fixture is synthetic by default. `--history-jsonl PATH` can supply another history without embedding a machine-specific path.
 - Real JSONL inputs are opt-in and read-only. The harness hashes originals before and after, verifies each staged/working copy with SHA-256, and removes all copies.
@@ -44,11 +44,16 @@ python3 scripts/bench/run_bench.py --suite host_features
 # Core offline scenarios: process startup, 10/20-way host/RPC concurrency, abort cleanup.
 python3 scripts/bench/run_bench.py --suite core
 
+# Self-contained Coding Agent PK suite (K1-K4: bugfix, multi-file refactor, edit-test-fix, 3-turn host/rpc dev).
+# Compares pike_default (6 tools) vs pi_default (4 tools) vs pi_aligned (+grep,+find) with alternating trial order.
+python3 scripts/bench/run_bench.py --suite coding --pi-repo /home/lansy/Work/github/coding-agent/pi -- --trials 3
+
 # Synthetic 10/20 MiB JSONL plus tool-boundary & codemode multi-tool live scenarios (supports --trials N for pass@k / pass^k).
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode -- --only c2 --trials 3
 
-# Harbor / Terminal-Bench pluggable agent adapter:
+# Harbor / Terminal-Bench pluggable agent adapters (symmetric Pike vs Pi):
 # harbor run --dataset terminal-bench@2.0 --agent-import-path scripts.bench.harbor_pike_agent:PikeHarborAgent --model kimi-coding/kimi-for-coding
+# PI_HARBOR_TOOLS=+grep,+find harbor run --dataset terminal-bench@2.0 --agent-import-path scripts.bench.harbor_pi_agent:PiHarborAgent --model kimi-coding/kimi-for-coding
 # Run only the live codemode parity scenarios (C1-C3 7-arm Pike/Pi matrix + C4 multi-turn Script Store store/load):
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/opencode -- --only codemode --protocol openai_responses
 # Run only the C4 multi-turn Script Store verification scenario:

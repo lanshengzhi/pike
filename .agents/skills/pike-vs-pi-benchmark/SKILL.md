@@ -16,8 +16,8 @@ Record, into the result header:
 
 - `git -C <pike-repo> rev-parse --short HEAD`
 - `build/release/pike --version`
-- `pi --version`
-- exact provider, model id, thinking level, aligned wire protocol (use `--protocol openai_responses` / `PIKE_BENCH_PROTOCOL=openai_responses` on OpenAI/Codex models so isolated Pike and Pi configs both exercise Freeform Lark grammar), and active tool set (`codemode` is off by default for standard arms; opt in via `--tools +codemode` or `--codemode-mode only` for the dedicated multi-tool aggregation suite and `C1`–`C4` arms)
+- `pi --version` (when comparing against a local Pi source checkout such as `/home/lansy/Work/github/coding-agent/pi`, also record `git -C <pi-repo> rev-parse --short HEAD`, rebuild `npm --prefix <pi-repo>/packages/coding-agent run build`, and pass `--pi-repo <pi-repo> --pi-flavor node|bun` so Node-bundle vs Bun-binary overhead is never mixed silently)
+- exact provider, model id, thinking level, aligned wire protocol (use `--protocol openai_responses` / `PIKE_BENCH_PROTOCOL=openai_responses` on OpenAI/Codex models so isolated Pike and Pi configs both exercise Freeform Lark grammar), and active tool set (Pike defaults to 6 tools `read,bash,edit,write,grep,find`; Pi defaults to 4 tools `read,bash,edit,write`, so coding PK runs separate `pi_default` from `pi_aligned` (`--tools +grep,+find`); `codemode` is off by default and opted in via `--tools +codemode` / `--include-codemode`)
 
 Completion: the header contains every pinned value and both `--version` commands returned 0.
 
@@ -42,11 +42,13 @@ python3 scripts/bench/run_bench.py --suite codemode --compare scripts/bench/base
 python3 scripts/bench/run_bench.py --suite long --compare scripts/bench/baselines/v13.json
 python3 scripts/bench/run_bench.py --suite host_features --compare scripts/bench/baselines/v13.json
 python3 scripts/bench/run_bench.py --suite core
+python3 scripts/bench/run_bench.py --suite coding --pi-repo /home/lansy/Work/github/coding-agent/pi -- --trials 3
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only c2 --trials 3
 # Or run only the live multi-tool codemode & Script Store parity scenarios (C1-C4):
 python3 scripts/bench/run_bench.py --suite tools --work-repo /path/to/target-repo -- --only codemode --trials 3
-# Optional containerized Terminal-Bench / Harbor cross-harness evaluation:
+# Optional containerized Terminal-Bench / Harbor cross-harness PK (symmetric Pike vs Pi adapters):
 # harbor run --dataset terminal-bench@2.0 --agent-import-path scripts.bench.harbor_pike_agent:PikeHarborAgent --model kimi-coding/kimi-for-coding
+# PI_HARBOR_TOOLS=+grep,+find harbor run --dataset terminal-bench@2.0 --agent-import-path scripts.bench.harbor_pi_agent:PiHarborAgent --model kimi-coding/kimi-for-coding
 ```
 
 Set `PIKE_BENCH_PROVIDER`, `PIKE_BENCH_MODEL`, `PIKE_BENCH_THINKING` (and optionally `PIKE_BENCH_PROTOCOL`) to the same values pinned in step 1. Supply JSONL samples through `PIKE_BENCH_JSONL_MANIFEST` or `--sample` — keep private paths out of committed manifests. Read `scripts/bench/README.md` for each harness's own flags.
@@ -72,7 +74,7 @@ Completion: the regression list is empty (or every regression is explained in th
 
 ## 6. Report
 
-Build an HTML comparison with `html_preview` then `html_render`: one panel per axis, Pike (cold / `--daemon`) and Pi side by side with ratios, plus a short "remaining gaps" section. Include measured numbers, not adjectives. Name the raw `summary.json` paths and the pinned versions. State limitations (host load, scripted vs live evidence, model/protocol alignment, provider-side cache behaviour) next to the number they qualify.
+Build an HTML comparison with `html_preview` then `html_render`: for Coding PK (`--suite coding`), present the four-quadrant scorecard (**Quality**: `pass@k`/`pass^k`/paired win-tie-loss, **Efficiency**: turns/wall/edit-error rate, **Economics**: USD per solved task/cache hit %, **Runtime**: Self CPU/PSS/TTFT) alongside Pike vs `pi_default` (4 tools) and `pi_aligned` (6 tools); for runtime suites, one panel per axis with Pike (cold / `--daemon`) and Pi side by side with ratios, plus a short "remaining gaps" section. Include measured numbers, not adjectives. Name the raw `summary.json` paths and the pinned versions. State limitations (host load, scripted vs live evidence, model/protocol alignment, blocked pairs if any, provider-side cache behaviour) next to the number they qualify.
 
 Completion: the visual was rendered above the reply, and the reply names the raw result paths and the repo state (branch, commits, pushed or not).
 

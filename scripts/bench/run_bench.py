@@ -14,11 +14,11 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .common import REPO_ROOT, default_pi_bin, default_pike_bin
+    from .common import PI_FLAVORS, REPO_ROOT, default_pi_bin, default_pi_repo, default_pike_bin
 except ImportError:  # Direct execution: python3 scripts/bench/run_bench.py
-    from common import REPO_ROOT, default_pi_bin, default_pike_bin
+    from common import PI_FLAVORS, REPO_ROOT, default_pi_bin, default_pi_repo, default_pike_bin
 
-SUITES = ("offline", "tui", "jsonl", "daemon", "search", "codemode", "long", "host_features", "core", "tools", "all")
+SUITES = ("offline", "tui", "jsonl", "daemon", "search", "codemode", "long", "host_features", "core", "tools", "coding", "all")
 
 
 @dataclass(frozen=True)
@@ -37,6 +37,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--threshold-abs", type=float, default=0.0, help="Minimum absolute regression allowance")
     parser.add_argument("--pike-bin", default=default_pike_bin())
     parser.add_argument("--pi-bin", default=default_pi_bin())
+    parser.add_argument("--pi-repo", default=default_pi_repo(),
+                        help="Local Pi source repo checkout (or PI_REPO)")
+    parser.add_argument("--pi-flavor", choices=PI_FLAVORS, default=os.environ.get("PI_FLAVOR", "auto"),
+                        help="Pi binary flavor when --pi-repo is set: auto, node, or bun")
     parser.add_argument("--work-repo", default=os.environ.get("PIKE_BENCH_WORK_REPO", str(REPO_ROOT)))
     parser.add_argument("--output-dir", default=os.environ.get("PIKE_BENCH_OUTPUT_DIR", str(REPO_ROOT / "build" / "bench")))
     parser.add_argument("harness_args", nargs=argparse.REMAINDER,
@@ -93,6 +97,8 @@ def suite_command(suite: str, args: argparse.Namespace, output_dir: Path) -> tup
     summary_path = output_dir / "summary.json"
     common = ["--pike-bin", args.pike_bin, "--pi-bin", args.pi_bin,
               "--output-dir", str(output_dir)]
+    if getattr(args, "pi_repo", None):
+        common.extend(["--pi-repo", args.pi_repo, "--pi-flavor", getattr(args, "pi_flavor", "auto")])
     if suite == "offline":
         command = [sys.executable, str(REPO_ROOT / "scripts" / "bench_offline.py"),
                    "--release-dir", str(Path(args.pike_bin).expanduser().resolve().parent),
@@ -103,9 +109,10 @@ def suite_command(suite: str, args: argparse.Namespace, output_dir: Path) -> tup
                   "codemode": "bench_codemode.py",
                   "long": "bench_long_session.py",
                   "host_features": "bench_host_features.py",
-                  "core": "bench_core.py", "tools": "bench_tools.py"}[suite]
+                  "core": "bench_core.py", "tools": "bench_tools.py",
+                  "coding": "bench_coding.py"}[suite]
         command = [sys.executable, str(REPO_ROOT / "scripts" / "bench" / script), *common]
-        if suite in ("core", "tools"):
+        if suite in ("core", "tools", "coding"):
             command.extend(["--work-repo", args.work_repo])
     command.extend(args.harness_args)
     return command, summary_path
