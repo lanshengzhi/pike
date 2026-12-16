@@ -527,10 +527,9 @@ def parse_agent_events(
         "total": totals["total"],
         "cache_hit_pct": cache_hit_pct,
         "steady_cache_hit_pct": steady_hit_pct,
+        "t01_cache_hit_pct": t01_hit_pct,
+        "in_session_cache_collapses": in_session_collapses,
     }
-    if not detailed:
-        tokens["t01_cache_hit_pct"] = t01_hit_pct
-        tokens["in_session_cache_collapses"] = in_session_collapses
 
     result: dict[str, Any] = {
         "agent_start_ms": round(agent_start_s * 1000, 1) if agent_start_s is not None else None,
@@ -839,10 +838,14 @@ def convert_pi_v3_jsonl_to_pike_v4(src_path: Path, dst_path: Path) -> dict[str, 
 # ---------------------------------------------------------------------------
 # Reliability (pass@k / pass^k), Effective Cost (Harness Tax), and Pi OAuth Bridge
 # ---------------------------------------------------------------------------
+# Cache-aware list pricing (USD per 1M tokens) used for Harness Tax normalization.
+# Gateway-routed model IDs (e.g. provider="magpie", model="kimi-code-cn/kimi-for-coding")
+# resolve via basename fallback against these canonical catalog entries.
 MODEL_LIST_PRICING_PER_M: dict[str, dict[str, float]] = {
     "kimi-coding/kimi-for-coding": {"input": 0.95, "output": 4.0, "cache_read": 0.19, "cache_write": 0.0},
     "kimi-coding/kimi-for-coding-highspeed": {"input": 1.9, "output": 8.0, "cache_read": 0.38, "cache_write": 0.0},
     "kimi-coding/k3": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 0.0},
+    "kimi-coding/k3.1-pro": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 0.0},
     "anthropic/claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
     "anthropic/claude-opus-4-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
 }
@@ -904,6 +907,25 @@ def compute_pass_pow_k(n: int, c: int, k: int) -> float:
     return round(p**k, 4)
 
 
+def _lookup_model_pricing(provider: str, model: str) -> dict[str, float] | None:
+    """Resolve list pricing by exact catalog key, model key, or gateway-stripped basename."""
+    provider_clean = provider.strip()
+    model_clean = model.strip()
+    if not model_clean:
+        return None
+    for candidate in (f"{provider_clean}/{model_clean}" if provider_clean else model_clean, model_clean):
+        if candidate in MODEL_LIST_PRICING_PER_M:
+            return MODEL_LIST_PRICING_PER_M[candidate]
+    basename = model_clean.rsplit("/", 1)[-1]
+    if not basename:
+        return None
+    for suffix in (f"/{model_clean}", f"/{basename}"):
+        for catalog_key, pricing in MODEL_LIST_PRICING_PER_M.items():
+            if catalog_key.endswith(suffix) or catalog_key == basename:
+                return pricing
+    return None
+
+
 def compute_effective_cost_usd(
     tokens: dict[str, Any] | None,
     provider: str = "",
@@ -912,13 +934,7 @@ def compute_effective_cost_usd(
     """Estimate cache-aware list-price USD cost from token counts for Harness Tax comparisons."""
     if not isinstance(tokens, dict):
         return None
-    key = f"{provider}/{model}" if provider and model else model
-    pricing = MODEL_LIST_PRICING_PER_M.get(key)
-    if pricing is None:
-        for k, v in MODEL_LIST_PRICING_PER_M.items():
-            if model and k.endswith(f"/{model}"):
-                pricing = v
-                break
+    pricing = _lookup_model_pricing(provider, model)
     if pricing is None:
         return None
     inp = int(tokens.get("input", 0) or 0)

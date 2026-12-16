@@ -1316,6 +1316,238 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
         self.assertEqual(paired["pike_wins"], 1)
         self.assertTrue(paired["headline_withheld"])
 
+    def test_compute_effective_cost_usd_resolves_gateway_prefixed_models(self):
+        try:
+            from bench import bench_tools, pike_protocol
+        except ImportError:
+            from scripts.bench import bench_tools, pike_protocol
+
+        tokens = {"input": 100_000, "output": 10_000, "cache_read": 1_000_000, "cache_write": 0}
+        canonical = pike_protocol.compute_effective_cost_usd(
+            tokens, provider="kimi-coding", model="kimi-for-coding"
+        )
+        gateway = pike_protocol.compute_effective_cost_usd(
+            tokens, provider="magpie", model="kimi-code-cn/kimi-for-coding"
+        )
+        self.assertIsNotNone(canonical)
+        self.assertGreater(canonical, 0.0)
+        self.assertEqual(gateway, canonical)
+
+        for model_name in ("k3", "k3.1-pro"):
+            direct = pike_protocol.compute_effective_cost_usd(tokens, provider="kimi-coding", model=model_name)
+            routed = pike_protocol.compute_effective_cost_usd(
+                tokens, provider="magpie", model=f"kimi-code-cn/{model_name}"
+            )
+            self.assertIsNotNone(direct)
+            self.assertGreater(direct, 0.0)
+            self.assertEqual(routed, direct)
+
+        self.assertIsNone(
+            pike_protocol.compute_effective_cost_usd(tokens, provider="magpie", model="unknown/nonexistent")
+        )
+
+        # Detailed JSONL parser also preserves in_session_cache_collapses for coding scorecard
+        collapse_events = [
+            (0.1, {"type": "event", "event": "patch", "patch": {"kind": "record_appended", "record": {"type": "assistant", "usage": {"input": 100, "output": 10, "cache_read": 900}}}}),
+            (0.2, {"type": "event", "event": "patch", "patch": {"kind": "record_appended", "record": {"type": "assistant", "usage": {"input": 500, "output": 10, "cache_read": 0}}}}),
+        ]
+        detailed = bench_tools.parse_jsonl_events(collapse_events)
+        self.assertEqual(detailed["tokens"]["in_session_cache_collapses"], 1)
+
+    def test_k4_single_arm_trial_extracts_multiturn_telemetry(self):
+        from unittest import mock
+
+        try:
+            from bench import bench_coding, bench_tools, pike_protocol
+        except ImportError:
+            from scripts.bench import bench_coding, bench_tools, pike_protocol
+
+        arm = bench_coding.build_coding_arms(arm_filter="pike_default")[0]
+        tok = {
+            "input": 50_000,
+            "output": 4_000,
+            "cache_read": 200_000,
+            "cache_write": 0,
+            "cache_hit_pct": 80.0,
+            "in_session_cache_collapses": 1,
+        }
+        fake_rpc_res = {
+            "scenario": "k4_pike_default_t1",
+            "profile": "pike",
+            "rc": 0,
+            "ready_ok": True,
+            "timed_out": False,
+            "wall_s": 18.45,
+            "proc": {"self_cpu_ms": 120.5, "self_peak_pss_mb": 14.2, "self_peak_rss_mb": 18.0},
+            "agent": {
+                "turns": 7,
+                "total_tool_calls": 11,
+                "tool_calls_by_name": {"read": 4, "edit": 5, "bash": 2},
+                "tool_errors": 2,
+                "tool_errors_by_name": {"edit": 1, "bash": 1},
+                "tool_records": [
+                    {"name": "edit", "is_error": False},
+                    {"name": "edit", "is_error": True},
+                ],
+                "ttft_ms": 310.0,
+                "tokens": tok,
+            },
+            "turns": [{"user_turn": 1}, {"user_turn": 2}, {"user_turn": 3}],
+        }
+
+        prev_tmp = bench_coding.TMP_ROOT
+        with tempfile.TemporaryDirectory(prefix="pike-k4-unit-", dir="/tmp") as td:
+            bench_coding.TMP_ROOT = Path(td)
+            try:
+                with mock.patch.object(
+                    bench_tools, "run_rpc_multi_turn_scenario", return_value=fake_rpc_res
+                ) as mocked_rpc:
+                    trial = bench_coding._run_single_arm_trial(
+                        "K4",
+                        arm,
+                        0,
+                        provider="magpie",
+                        model="kimi-code-cn/kimi-for-coding",
+                    )
+                mocked_rpc.assert_called_once()
+            finally:
+                bench_coding.TMP_ROOT = prev_tmp
+
+        expected_cost = pike_protocol.compute_effective_cost_usd(
+            tok, provider="kimi-coding", model="kimi-for-coding"
+        )
+        self.assertFalse(trial["infra_error"])
+        self.assertAlmostEqual(trial["wall_s"], 18.45, places=2)
+        self.assertEqual(trial["agent"]["turns"], 7)
+        self.assertEqual(trial["agent"]["total_tool_calls"], 11)
+        self.assertEqual(trial["agent"]["edit_calls"], 5)
+        self.assertEqual(trial["agent"]["edit_errors"], 1)
+        self.assertEqual(trial["effective_cost_usd"], expected_cost)
+        self.assertGreater(trial["effective_cost_usd"], 0.0)
+        self.assertFalse(trial["accuracy"]["passed"])
+
+    def test_render_coding_scorecard_html_and_cli_export(self):
+        try:
+            from bench import bench_coding
+        except ImportError:
+            from scripts.bench import bench_coding
+
+        trials_by_task = {
+            "K1": {
+                "pike_default": [
+                    {
+                        "task_id": "K1",
+                        "arm_id": "pike_default",
+                        "trial": 1,
+                        "rc": 0,
+                        "infra_error": False,
+                        "wall_s": 9.5,
+                        "accuracy": {"passed": True, "score_pct": 100.0, "own_tests_rc": 0, "hidden_tests_rc": 0, "files_changed": 2, "lines_added": 12, "lines_deleted": 4},
+                        "agent": {"turns": 3, "total_tool_calls": 6, "edit_calls": 2, "edit_errors": 0, "ttft_ms": 250.0, "tokens": {"cache_hit_pct": 88.5, "in_session_cache_collapses": 0}},
+                        "proc": {"self_cpu_ms": 18.0, "self_peak_pss_mb": 11.4},
+                        "effective_cost_usd": 0.0215,
+                    }
+                ],
+                "pi_aligned": [
+                    {
+                        "task_id": "K1",
+                        "arm_id": "pi_aligned",
+                        "trial": 1,
+                        "rc": 1,
+                        "infra_error": True,
+                        "wall_s": 14.2,
+                        "accuracy": {"passed": False, "score_pct": 0.0, "own_tests_rc": 1, "hidden_tests_rc": 1, "files_changed": 1, "lines_added": 3, "lines_deleted": 2},
+                        "agent": {"turns": 5, "total_tool_calls": 9, "edit_calls": 3, "edit_errors": 1, "ttft_ms": 410.0, "tokens": {"cache_hit_pct": 62.0, "in_session_cache_collapses": 1}},
+                        "proc": {"self_cpu_ms": 95.0, "self_peak_pss_mb": 142.0},
+                        "effective_cost_usd": 0.0480,
+                    }
+                ],
+            },
+            "K4": {
+                "pike_default": [
+                    {
+                        "task_id": "K4",
+                        "arm_id": "pike_default",
+                        "trial": 1,
+                        "rc": 0,
+                        "infra_error": False,
+                        "wall_s": 21.0,
+                        "accuracy": {"passed": True, "score_pct": 100.0, "own_tests_rc": 0, "hidden_tests_rc": 0, "files_changed": 2, "lines_added": 28, "lines_deleted": 3},
+                        "agent": {"turns": 6, "total_tool_calls": 10, "edit_calls": 3, "edit_errors": 0, "ttft_ms": 280.0, "tokens": {"cache_hit_pct": 91.0, "in_session_cache_collapses": 0}},
+                        "proc": {"self_cpu_ms": 24.0, "self_peak_pss_mb": 12.1},
+                        "effective_cost_usd": 0.0390,
+                    }
+                ],
+                "pi_aligned": [
+                    {
+                        "task_id": "K4",
+                        "arm_id": "pi_aligned",
+                        "trial": 1,
+                        "rc": 0,
+                        "infra_error": False,
+                        "wall_s": 31.4,
+                        "accuracy": {"passed": False, "score_pct": 50.0, "own_tests_rc": 0, "hidden_tests_rc": 1, "files_changed": 2, "lines_added": 20, "lines_deleted": 5},
+                        "agent": {"turns": 9, "total_tool_calls": 16, "edit_calls": 5, "edit_errors": 2, "ttft_ms": 520.0, "tokens": {"cache_hit_pct": 74.0, "in_session_cache_collapses": 0}},
+                        "proc": {"self_cpu_ms": 110.0, "self_peak_pss_mb": 148.5},
+                        "effective_cost_usd": 0.0710,
+                    }
+                ],
+            },
+        }
+        summary = {
+            "env": {
+                "provider": "magpie",
+                "model": "kimi-code-cn/kimi-for-coding<test>",
+                "thinking": "high",
+                "pike_protocol": "anthropic_messages",
+                "pi_protocol": "anthropic_messages",
+                "timestamp": "2026-12-16T14:00:00+0900",
+            },
+            "tasks": ["K1", "K4"],
+            "trials": 1,
+            "arms": [
+                {"arm_id": "pike_default", "profile": "pike", "label": "Pike default (6 tools)"},
+                {"arm_id": "pi_aligned", "profile": "pi_clean", "label": "Pi aligned (6 tools: +grep,+find)"},
+            ],
+            "scorecard": bench_coding.summarize_coding_scorecard(
+                trials_by_task, provider="magpie", model="kimi-code-cn/kimi-for-coding"
+            ),
+            "results": trials_by_task,
+        }
+
+        html_doc = bench_coding.render_coding_scorecard_html(summary)
+        self.assertTrue(html_doc.startswith("<!DOCTYPE html>"))
+        self.assertIn("</html>", html_doc)
+        self.assertNotIn("<script", html_doc.lower())
+        self.assertNotIn("http://", html_doc)
+        self.assertNotIn("https://", html_doc)
+        self.assertIn("&lt;test&gt;", html_doc)
+
+        for heading in ("Quality", "Efficiency", "Economics", "Runtime", "Per-Task Results", "Paired Outcomes"):
+            self.assertIn(heading, html_doc)
+        for token in (
+            "Pike default (6 tools)",
+            "Pi aligned (6 tools: +grep,+find)",
+            "pike_default",
+            "pi_aligned",
+            "K1 · bugfix_cache_ttl",
+            "K4 · multiturn_dev_host",
+            "INFRA ERR",
+            "PASS",
+            "FAIL",
+            "HEADLINE WITHHELD",
+        ):
+            self.assertIn(token, html_doc)
+
+        with tempfile.TemporaryDirectory(prefix="pike-coding-html-") as td:
+            summary_path = Path(td) / "summary.json"
+            html_path = Path(td) / "scorecard.html"
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            rc = bench_coding.main(["--summary-json", str(summary_path), "--export-html", str(html_path)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(html_path.is_file())
+            self.assertEqual(html_path.read_text(encoding="utf-8"), html_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

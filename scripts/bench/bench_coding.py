@@ -28,6 +28,7 @@ Design principles:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import shutil
@@ -1110,8 +1111,11 @@ def _extract_edit_metrics(agent: dict[str, Any]) -> tuple[int, int]:
     """Return (edit_calls, edit_errors) from parsed agent trajectory."""
     by_name = agent.get("tool_calls_by_name") or {}
     edit_calls = int(by_name.get("edit", 0) or 0)
+    errors_by_name = agent.get("tool_errors_by_name")
+    if isinstance(errors_by_name, dict) and "edit" in errors_by_name:
+        return edit_calls, int(errors_by_name.get("edit", 0) or 0)
     edit_errors = 0
-    for call in agent.get("tool_calls") or []:
+    for call in agent.get("tool_records") or agent.get("tool_calls") or []:
         if isinstance(call, dict) and call.get("name") == "edit" and call.get("is_error"):
             edit_errors += 1
     return edit_calls, edit_errors
@@ -1130,9 +1134,11 @@ def _run_single_arm_trial(
     work_dir = TMP_ROOT / "workspaces" / f"{task_id}_{arm.arm_id}_t{trial_idx + 1}"
     materialize_coding_fixture(task_id, work_dir)
     pi_agent_dir = TMP_ROOT / "pi-agent"
-    bench_tools.apply_pi_agent_settings(pi_agent_dir, arm.pi_settings if arm.profile == "pi_clean" else None)
+    pi_settings = arm.pi_settings if arm.profile == "pi_clean" else None
+    bench_tools.apply_pi_agent_settings(pi_agent_dir, pi_settings)
 
     run_id = f"{task_id.lower()}_{arm.arm_id}_t{trial_idx + 1}"
+    ready_ok = True
     if spec["kind"] == "single":
         raw = bench_tools.run_print_scenario(
             run_id,
@@ -1141,11 +1147,12 @@ def _run_single_arm_trial(
             str(work_dir),
             timeout_s=spec["timeout_s"],
             extra_args=list(arm.extra_args),
+            pi_settings=pi_settings,
         )
         agent = raw.get("agent") or {}
         proc = raw.get("proc") or {}
         wall_s = float(raw.get("wall_s") or 0.0)
-        rc = int(raw.get("rc", -1))
+        rc = int(raw["rc"]) if raw.get("rc") is not None else -1
         timed_out = bool(raw.get("timed_out", False))
     else:
         session_dir = TMP_ROOT / "sessions" / run_id
@@ -1158,18 +1165,24 @@ def _run_single_arm_trial(
             session_dir,
             timeout_per_turn_s=spec["timeout_per_turn_s"],
             extra_args=list(arm.extra_args),
-            pi_settings=arm.pi_settings if arm.profile == "pi_clean" else None,
+            pi_settings=pi_settings,
         )
         agent = raw.get("agent") or raw.get("overall_agent") or {}
         proc = raw.get("proc") or {}
         wall_s = float(raw.get("wall_s") or raw.get("total_wall_s") or 0.0)
-        rc = int(raw.get("rc", 0))
+        if raw.get("rc") is not None:
+            rc = int(raw["rc"])
+        elif "rc" in raw:
+            rc = -1
+        else:
+            rc = 0
         timed_out = bool(raw.get("timed_out", False))
+        ready_ok = raw.get("ready_ok") is not False
 
     grading = grade_coding_workspace(task_id, work_dir)
     tok = agent.get("tokens") or {}
     edit_calls, edit_errors = _extract_edit_metrics(agent)
-    infra_error = timed_out or rc != 0
+    infra_error = timed_out or rc != 0 or not ready_ok
     return {
         "task_id": task_id,
         "arm_id": arm.arm_id,
@@ -1345,6 +1358,453 @@ def summarize_coding_scorecard(
     }
 
 
+def _html_esc(value: Any) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def _fmt_num(value: Any, *, digits: int = 2, suffix: str = "") -> str:
+    if not isinstance(value, (int, float)):
+        return "—"
+    return f"{float(value):.{digits}f}{suffix}"
+
+
+def _fmt_int(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "—"
+    return str(int(value))
+
+
+def _fmt_usd(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "—"
+    v = float(value)
+    digits = 6 if 0.0 < abs(v) < 0.0001 else 4
+    return f"${v:.{digits}f}"
+
+
+def _fmt_pct(value: Any, *, fraction: bool = False) -> str:
+    if not isinstance(value, (int, float)):
+        return "—"
+    pct = float(value) * 100.0 if fraction else float(value)
+    return f"{pct:.1f}%"
+
+
+def _resolve_trial_cost(trial: dict[str, Any], *, provider: str, model: str) -> float | None:
+    cost = trial.get("effective_cost_usd")
+    if isinstance(cost, (int, float)):
+        return float(cost)
+    tok = (trial.get("agent") or {}).get("tokens") or {}
+    if isinstance(tok, dict) and any(
+        k in tok for k in ("input", "output", "cache_read", "cacheRead", "cache_write", "cacheWrite")
+    ):
+        return compute_effective_cost_usd(tok, provider=provider, model=model)
+    return None
+
+
+def _render_arm_rows(
+    arm_meta: list[dict[str, str]],
+    quadrants: dict[str, dict[str, Any]],
+    section: str,
+    columns: list[tuple[str, Any]],
+) -> str:
+    rows: list[str] = []
+    for arm in arm_meta:
+        arm_id = arm["arm_id"]
+        q = (quadrants.get(arm_id) or {}).get(section) or {}
+        cells = "".join(f"<td class=\"num\">{_html_esc(fn(q))}</td>" for _, fn in columns)
+        rows.append(
+            f"<tr>"
+            f"<td><div class=\"arm-name\">{_html_esc(arm['label'])}</div>"
+            f"<div class=\"arm-id\">{_html_esc(arm_id)}</div></td>"
+            f"{cells}"
+            f"</tr>"
+        )
+    return "\n".join(rows)
+
+
+def _render_quadrant_card(
+    title: str,
+    subtitle: str,
+    arm_meta: list[dict[str, str]],
+    quadrants: dict[str, dict[str, Any]],
+    section: str,
+    columns: list[tuple[str, Any]],
+) -> str:
+    headers = "".join(f"<th class=\"num\">{_html_esc(col)}</th>" for col, _ in columns)
+    body = _render_arm_rows(arm_meta, quadrants, section, columns)
+    return (
+        "<article class=\"card quadrant-card\">"
+        f"<header class=\"card-head\"><h2>{_html_esc(title)}</h2>"
+        f"<span class=\"card-sub\">{_html_esc(subtitle)}</span></header>"
+        "<div class=\"table-wrap\"><table>"
+        f"<thead><tr><th>Arm</th>{headers}</tr></thead>"
+        f"<tbody>{body}</tbody>"
+        "</table></div>"
+        "</article>"
+    )
+
+
+def _render_paired_section(paired: dict[str, dict[str, Any]], arm_labels: dict[str, str]) -> str:
+    if not paired:
+        return ""
+    cards: list[str] = []
+    for other_id, info in paired.items():
+        label = arm_labels.get(other_id, other_id)
+        blocked = int(info.get("blocked_pairs", 0) or 0)
+        withheld = bool(info.get("headline_withheld"))
+        badge = (
+            f"<span class=\"pill pill-warn\">HEADLINE WITHHELD ({blocked} blocked)</span>"
+            if withheld
+            else "<span class=\"pill pill-ok\">PAIRED CLEAN</span>"
+        )
+        cards.append(
+            "<div class=\"paired-item\">"
+            f"<div class=\"paired-title\">pike_default vs {_html_esc(label)} {badge}</div>"
+            "<div class=\"paired-stats\">"
+            f"<span>W-L-T: <strong>{int(info.get('pike_wins', 0) or 0)}-"
+            f"{int(info.get('other_wins', 0) or 0)}-{int(info.get('ties', 0) or 0)}</strong></span>"
+            f"<span>Valid pairs: <strong>{int(info.get('valid_pairs', 0) or 0)}/"
+            f"{int(info.get('total_pairs', 0) or 0)}</strong></span>"
+            "</div></div>"
+        )
+    return (
+        "<section class=\"card paired-section\">"
+        "<header class=\"card-head\"><h2>Paired Outcomes vs pike_default</h2>"
+        "<span class=\"card-sub\">Strict paired accounting (infra errors isolated)</span></header>"
+        f"<div class=\"paired-grid\">{''.join(cards)}</div>"
+        "</section>"
+    )
+
+
+def _render_per_task_table(
+    task_ids: list[str],
+    arm_meta: list[dict[str, str]],
+    results: dict[str, dict[str, list[dict[str, Any]]]],
+    *,
+    provider: str,
+    model: str,
+) -> str:
+    arm_labels = {a["arm_id"]: a["label"] for a in arm_meta}
+    rows: list[str] = []
+    for tid in task_ids:
+        task_arms = results.get(tid) or {}
+        slug = str((CODING_TASKS.get(tid) or {}).get("slug") or "")
+        ordered_arms = [a["arm_id"] for a in arm_meta if a["arm_id"] in task_arms]
+        for extra_id in task_arms:
+            if extra_id not in ordered_arms:
+                ordered_arms.append(extra_id)
+        for arm_id in ordered_arms:
+            for idx, tr in enumerate(task_arms.get(arm_id) or [], start=1):
+                acc = tr.get("accuracy") or {}
+                ag = tr.get("agent") or {}
+                tok = ag.get("tokens") or {}
+                proc = tr.get("proc") or {}
+                infra = bool(tr.get("infra_error"))
+                passed = bool(acc.get("passed")) and not infra
+                if infra:
+                    status_html = "<span class=\"pill pill-warn\">INFRA ERR</span>"
+                elif passed:
+                    status_html = "<span class=\"pill pill-ok\">PASS</span>"
+                else:
+                    status_html = "<span class=\"pill pill-fail\">FAIL</span>"
+                own_rc = acc.get("own_tests_rc")
+                hid_rc = acc.get("hidden_tests_rc")
+                tests_rc = (
+                    f"{own_rc if own_rc is not None else '—'} / {hid_rc if hid_rc is not None else '—'}"
+                )
+                edits = int(ag.get("edit_calls", 0) or 0)
+                edit_errs = int(ag.get("edit_errors", 0) or 0)
+                tools = int(ag.get("total_tool_calls", 0) or 0)
+                cost = _resolve_trial_cost(tr, provider=provider, model=model)
+                files_chg = acc.get("files_changed")
+                added = acc.get("lines_added")
+                deleted = acc.get("lines_deleted")
+                diff_str = (
+                    f"{int(files_chg)}f +{int(added or 0)}/-{int(deleted or 0)}"
+                    if isinstance(files_chg, int)
+                    else "—"
+                )
+                task_label = f"{tid} · {slug}" if slug else tid
+                rows.append(
+                    "<tr>"
+                    f"<td><strong>{_html_esc(task_label)}</strong></td>"
+                    f"<td>{_html_esc(arm_labels.get(arm_id, arm_id))}</td>"
+                    f"<td class=\"num\">{_html_esc(tr.get('trial', idx))}</td>"
+                    f"<td>{status_html}</td>"
+                    f"<td class=\"num\">{_html_esc(_fmt_pct(acc.get('score_pct')))}</td>"
+                    f"<td class=\"num\">{_html_esc(tests_rc)}</td>"
+                    f"<td class=\"num\">{_html_esc(_fmt_int(ag.get('turns')))}</td>"
+                    f"<td class=\"num\">{tools} ({edit_errs}/{edits} edit err)</td>"
+                    f"<td class=\"num\">{_html_esc(_fmt_num(tr.get('wall_s'), suffix='s'))}</td>"
+                    f"<td class=\"num\">{_html_esc(_fmt_pct(tok.get('cache_hit_pct')))}</td>"
+                    f"<td class=\"num\">{_html_esc(_fmt_usd(cost))}</td>"
+                    f"<td class=\"num\">{_html_esc(_fmt_num(proc.get('self_peak_pss_mb'), suffix=' MB'))}</td>"
+                    f"<td class=\"num\">{_html_esc(diff_str)}</td>"
+                    "</tr>"
+                )
+    body = "\n".join(rows) if rows else "<tr><td colspan=\"13\" class=\"empty\">No trial rows recorded.</td></tr>"
+    return (
+        "<section class=\"card per-task-card\">"
+        "<header class=\"card-head\"><h2>Per-Task Results</h2>"
+        "<span class=\"card-sub\">Trial-level accuracy, tool usage, cost, and memory</span></header>"
+        "<div class=\"table-wrap\"><table>"
+        "<thead><tr>"
+        "<th>Task</th><th>Arm</th><th class=\"num\">Trial</th><th>Status</th>"
+        "<th class=\"num\">Score</th><th class=\"num\">Own / Hidden RC</th>"
+        "<th class=\"num\">Turns</th><th class=\"num\">Tools (Edit Err)</th>"
+        "<th class=\"num\">Wall</th><th class=\"num\">Cache Hit</th>"
+        "<th class=\"num\">Cost</th><th class=\"num\">Peak PSS</th>"
+        "<th class=\"num\">Diff</th>"
+        "</tr></thead>"
+        f"<tbody>{body}</tbody>"
+        "</table></div></section>"
+    )
+
+
+_SCORECARD_CSS = """
+:root {
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --border: #e2e8f0;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #2563eb;
+  --ok-bg: #dcfce7;
+  --ok-fg: #166534;
+  --fail-bg: #fee2e2;
+  --fail-fg: #991b1b;
+  --warn-bg: #fef3c7;
+  --warn-fg: #92400e;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  line-height: 1.45;
+}
+.container { max-width: 1320px; margin: 0 auto; display: grid; gap: 16px; }
+.hero {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 18px 22px;
+}
+.hero h1 { margin: 0 0 8px 0; font-size: 1.35rem; }
+.meta-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  background: #f1f5f9;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.chip strong { color: var(--text); }
+.quadrants-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+@media (max-width: 960px) {
+  .quadrants-grid { grid-template-columns: 1fr; }
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+}
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+.card-head h2 { margin: 0; font-size: 1.05rem; }
+.card-sub { font-size: 0.8rem; color: var(--muted); }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+th, td {
+  padding: 7px 8px;
+  border-bottom: 1px solid #f1f5f9;
+  text-align: left;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.arm-name { font-weight: 600; }
+.arm-id { font-size: 0.75rem; color: var(--muted); font-family: ui-monospace, SFMono-Regular, monospace; }
+.paired-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+.paired-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #f8fafc;
+}
+.paired-title { font-weight: 600; font-size: 0.9rem; margin-bottom: 6px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.paired-stats { display: flex; gap: 14px; font-size: 0.82rem; color: var(--muted); }
+.pill {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+.pill-ok { background: var(--ok-bg); color: var(--ok-fg); }
+.pill-fail { background: var(--fail-bg); color: var(--fail-fg); }
+.pill-warn { background: var(--warn-bg); color: var(--warn-fg); }
+.empty { text-align: center; color: var(--muted); padding: 16px; }
+"""
+
+
+def render_coding_scorecard_html(summary: dict[str, Any]) -> str:
+    """Render a self-contained four-quadrant Coding PK HTML scorecard from summary data."""
+    env = summary.get("env") or {}
+    results = summary.get("results") or {}
+    provider = str(env.get("provider") or "")
+    model = str(env.get("model") or "")
+    scorecard = summary.get("scorecard") or summarize_coding_scorecard(
+        results, provider=provider, model=model
+    )
+    quadrants = scorecard.get("quadrants") or {}
+    paired = scorecard.get("paired_vs_pike_default") or {}
+
+    arm_meta: list[dict[str, str]] = []
+    seen_arms: set[str] = set()
+    for item in summary.get("arms") or []:
+        if isinstance(item, dict) and item.get("arm_id"):
+            aid = str(item["arm_id"])
+            seen_arms.add(aid)
+            arm_meta.append({
+                "arm_id": aid,
+                "label": str(item.get("label") or aid),
+                "profile": str(item.get("profile") or ""),
+            })
+    for aid in quadrants:
+        if aid not in seen_arms:
+            seen_arms.add(aid)
+            arm_meta.append({"arm_id": aid, "label": aid, "profile": ""})
+    for task_arms in results.values():
+        if isinstance(task_arms, dict):
+            for aid in task_arms:
+                if aid not in seen_arms:
+                    seen_arms.add(aid)
+                    arm_meta.append({"arm_id": aid, "label": aid, "profile": ""})
+
+    task_ids = [str(t) for t in (summary.get("tasks") or list(results.keys()))]
+    arm_labels = {a["arm_id"]: a["label"] for a in arm_meta}
+
+    chips = [
+        ("Provider/Model", f"{provider or 'unknown'}/{model or 'unknown'}"),
+        ("Thinking", str(env.get("thinking") or "—")),
+        ("Protocols", f"pike={env.get('pike_protocol') or '—'} | pi={env.get('pi_protocol') or '—'}"),
+        ("Tasks", ", ".join(task_ids) if task_ids else "—"),
+        ("Trials", str(summary.get("trials") or "—")),
+        ("Timestamp", str(env.get("timestamp") or "—")),
+    ]
+    chips_html = "".join(
+        f"<span class=\"chip\"><strong>{_html_esc(k)}:</strong> {_html_esc(v)}</span>"
+        for k, v in chips
+    )
+
+    quality_card = _render_quadrant_card(
+        "Quality",
+        "Pass rate & multi-trial consistency",
+        arm_meta,
+        quadrants,
+        "quality",
+        [
+            ("Passed/Runs", lambda q: f"{_fmt_int(q.get('passed'))}/{_fmt_int(q.get('runs'))}"),
+            ("Pass Rate", lambda q: _fmt_pct(q.get("pass_rate"), fraction=True)),
+            ("pass@k", lambda q: _fmt_pct(q.get("pass_at_k_mean"), fraction=True)),
+            ("pass^k", lambda q: _fmt_pct(q.get("pass_pow_k_mean"), fraction=True)),
+            ("Infra Err", lambda q: _fmt_int(q.get("infra_errors"))),
+        ],
+    )
+    efficiency_card = _render_quadrant_card(
+        "Efficiency",
+        "Turns, wall latency & edit precision",
+        arm_meta,
+        quadrants,
+        "efficiency",
+        [
+            ("Med Turns", lambda q: _fmt_num(q.get("median_turns"), digits=1)),
+            ("Med Wall", lambda q: _fmt_num(q.get("median_wall_s"), suffix="s")),
+            ("Tools", lambda q: _fmt_int(q.get("total_tool_calls"))),
+            ("Tool Err", lambda q: _fmt_pct(q.get("tool_error_rate_pct"))),
+            ("Edits", lambda q: _fmt_int(q.get("edit_calls"))),
+            ("Edit Err", lambda q: _fmt_pct(q.get("edit_error_rate_pct"))),
+        ],
+    )
+    economics_card = _render_quadrant_card(
+        "Economics",
+        "Effective cost & prompt cache stability",
+        arm_meta,
+        quadrants,
+        "economics",
+        [
+            ("Total Cost", lambda q: _fmt_usd(q.get("total_effective_cost_usd"))),
+            ("Med Cost", lambda q: _fmt_usd(q.get("median_effective_cost_usd"))),
+            ("Cost/Solved", lambda q: _fmt_usd(q.get("cost_per_solved_task_usd"))),
+            ("Cache Hit", lambda q: _fmt_pct(q.get("median_cache_hit_pct"))),
+            ("Collapses", lambda q: _fmt_int(q.get("total_cache_collapses"))),
+        ],
+    )
+    runtime_card = _render_quadrant_card(
+        "Runtime",
+        "Process CPU, memory & TTFT",
+        arm_meta,
+        quadrants,
+        "runtime",
+        [
+            ("Med CPU", lambda q: _fmt_num(q.get("median_self_cpu_ms"), digits=1, suffix=" ms")),
+            ("Med Peak PSS", lambda q: _fmt_num(q.get("median_peak_pss_mb"), suffix=" MB")),
+            ("Med TTFT", lambda q: _fmt_num(q.get("median_ttft_ms"), digits=1, suffix=" ms")),
+        ],
+    )
+
+    paired_html = _render_paired_section(paired, arm_labels)
+    per_task_html = _render_per_task_table(
+        task_ids, arm_meta, results, provider=provider, model=model
+    )
+
+    return (
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        "<title>Pike Coding PK Scorecard</title>\n"
+        f"<style>{_SCORECARD_CSS}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        "<main class=\"container\">\n"
+        "<section class=\"hero\">\n"
+        "<h1>Pike Coding PK Scorecard</h1>\n"
+        f"<div class=\"meta-chips\">{chips_html}</div>\n"
+        "</section>\n"
+        f"{paired_html}\n"
+        "<section class=\"quadrants-grid\">\n"
+        f"{quality_card}\n"
+        f"{efficiency_card}\n"
+        f"{economics_card}\n"
+        f"{runtime_card}\n"
+        "</section>\n"
+        f"{per_task_html}\n"
+        "</main>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_args(parser, "coding", work_repo=True)
@@ -1374,12 +1834,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional comma-separated substring filter for arm IDs (e.g. 'pike_default,pi_aligned')",
     )
+    parser.add_argument(
+        "--summary-json",
+        default=None,
+        help="Render HTML from an existing coding summary.json instead of running live trials",
+    )
+    parser.add_argument(
+        "--export-html",
+        default=None,
+        help="Export a self-contained four-quadrant HTML scorecard to PATH",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     global TMP_ROOT, PROTOCOL_OVERRIDE
     args = parse_args(argv)
+    if args.summary_json:
+        summary_in = Path(args.summary_json).expanduser().resolve()
+        summary_data = json.loads(summary_in.read_text(encoding="utf-8"))
+        html_out = (
+            Path(args.export_html).expanduser().resolve()
+            if args.export_html
+            else summary_in.with_suffix(".html")
+        )
+        html_out.parent.mkdir(parents=True, exist_ok=True)
+        html_out.write_text(render_coding_scorecard_html(summary_data), encoding="utf-8")
+        print(f"[DONE] Exported coding PK HTML scorecard to {html_out}", flush=True)
+        return 0
+
     PROTOCOL_OVERRIDE = args.protocol or None
     apply_common_args(sys.modules[__name__], args, work_repo=True)
 
@@ -1483,6 +1966,11 @@ def main(argv: list[str] | None = None) -> int:
         summary_path = OUT_DIR / "summary.json"
         summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[DONE] Saved coding PK summary to {summary_path}", flush=True)
+        if args.export_html:
+            html_out = Path(args.export_html).expanduser().resolve()
+            html_out.parent.mkdir(parents=True, exist_ok=True)
+            html_out.write_text(render_coding_scorecard_html(summary), encoding="utf-8")
+            print(f"[DONE] Exported coding PK HTML scorecard to {html_out}", flush=True)
         return 0
     finally:
         shutil.rmtree(TMP_ROOT, ignore_errors=True)
