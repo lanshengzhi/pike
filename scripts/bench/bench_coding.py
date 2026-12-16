@@ -5,17 +5,22 @@ Evaluates real coding workflows across isolated disposable git repositories with
 deterministic hidden unit-test graders (standard library `python3 -m unittest`,
 zero external repo or package-manager dependencies):
 
-  K1 (bugfix_cache_ttl)   — Bug localization & minimal fix in a multi-file LRU+TTL cache
-  K2 (refactor_money_api) — Multi-file float-to-integer-cents Money API refactor
-  K3 (edit_test_fix_loop) — Diagnose & fix 4 failing tests across an expression evaluator
-  K4 (multiturn_dev_host) — 3-turn continuous dev + mid-session requirement change
-                            via Pike `--mode host` vs Pi `--mode rpc`
+  K1 (bugfix_cache_ttl)          — Bug localization & minimal fix in a multi-file LRU+TTL cache
+  K2 (refactor_money_api)        — Multi-file float-to-integer-cents Money API refactor
+  K3 (edit_test_fix_loop)        — Diagnose & fix 4 failing tests across an expression evaluator
+  K4 (multiturn_dev_host)        — 3-turn continuous dev + mid-session requirement change
+                                   via Pike `--mode host` vs Pi `--mode rpc`
+  K5 (cross_module_refactor_20f) — 22-file multi-package pipeline contract migration + atomic rollback
+  K6 (large_file_noisy_diagnostics) — 2,400+ line module with 4 subtle bugs + >85 KiB noisy test output
+  K7 (long_horizon_host_5turn)   — 5-turn continuous WAL/MVCC/compaction KV store session (host vs rpc)
+  K8 (concurrency_and_edit_trap) — Threaded DAG scheduler with 3 concurrency bugs & repetitive edit trap
 
 Arms:
-  - `pike_default`: Pike out-of-the-box (6 tools: read, bash, edit, write, grep, find)
+  - `pike_default`: Pike out-of-the-box (7 tools: read, bash, edit, write, grep, find, codemode=on)
+  - `pike_6tools`:  Pike with `--tools -codemode` (6 tools: read, bash, edit, write, grep, find)
   - `pi_default`:   Pi out-of-the-box (4 tools: read, bash, edit, write)
-  - `pi_aligned`:   Pi with `--tools +grep,+find` (6 tools, matching Pike's default)
-  - Optional `--include-codemode`: adds `pike_codemode` and `pi_codemode`
+  - `pi_aligned`:   Pi with `--tools +grep,+find` (6 tools, matching `pike_6tools`)
+  - Optional `--include-codemode`: adds `pi_codemode` (aligned 6 tools + codemode=on)
 
 Design principles:
   - Order alternation across trials (`arms` rotated by trial index) to reduce
@@ -55,6 +60,7 @@ try:
         compute_effective_cost_usd,
         compute_pass_at_k,
         compute_pass_pow_k,
+        infer_default_protocol,
     )
 except ImportError:  # Direct execution: python3 scripts/bench/bench_coding.py
     import bench_tools  # type: ignore[no-redef]
@@ -71,6 +77,7 @@ except ImportError:  # Direct execution: python3 scripts/bench/bench_coding.py
         compute_effective_cost_usd,
         compute_pass_at_k,
         compute_pass_pow_k,
+        infer_default_protocol,
     )
 
 PIKE_BIN = default_pike_bin()
@@ -102,13 +109,21 @@ def build_coding_arms(
     include_codemode: bool = False,
     arm_filter: str | None = None,
 ) -> list[CodingArm]:
-    """Build the default Pike vs Pi coding PK arm matrix."""
+    """Build the Wave 4 Pike vs Pi coding PK arm matrix (Pike defaults to codemode=on)."""
     arms: list[CodingArm] = [
         CodingArm(
             arm_id="pike_default",
             profile="pike",
-            label="Pike default (6 tools)",
+            label="Pike default (7 tools, codemode=on)",
+            tools_desc="read,bash,edit,write,grep,find,codemode",
+            extra_args=(),
+        ),
+        CodingArm(
+            arm_id="pike_6tools",
+            profile="pike",
+            label="Pike 6 tools (-codemode)",
             tools_desc="read,bash,edit,write,grep,find",
+            extra_args=("--tools", "-codemode"),
         ),
         CodingArm(
             arm_id="pi_default",
@@ -125,28 +140,24 @@ def build_coding_arms(
         ),
     ]
     if include_codemode:
-        arms.extend(
-            [
-                CodingArm(
-                    arm_id="pike_codemode",
-                    profile="pike",
-                    label="Pike +codemode (mode=on)",
-                    tools_desc="read,bash,edit,write,grep,find,codemode",
-                    extra_args=("--tools", "+codemode", "--codemode-mode", "on"),
-                ),
-                CodingArm(
-                    arm_id="pi_codemode",
-                    profile="pi_clean",
-                    label="Pi +codemode (aligned 6 tools + codemode)",
-                    tools_desc="read,bash,edit,write,grep,find,codemode",
-                    extra_args=("-e", "builtin:codemode", "--tools", "+grep,+find,+codemode"),
-                    pi_settings={"codemode": {"mode": "on"}},
-                ),
-            ]
+        arms.append(
+            CodingArm(
+                arm_id="pi_codemode",
+                profile="pi_clean",
+                label="Pi +codemode (aligned 6 tools + codemode)",
+                tools_desc="read,bash,edit,write,grep,find,codemode",
+                extra_args=("-e", "builtin:codemode", "--tools", "+grep,+find,+codemode"),
+                pi_settings={"codemode": {"mode": "on"}},
+            )
         )
 
     if arm_filter:
-        tokens = [t.strip().lower() for t in arm_filter.split(",") if t.strip()]
+        raw_tokens = [t.strip().lower() for t in arm_filter.split(",") if t.strip()]
+        tokens: list[str] = []
+        for tok in raw_tokens:
+            tokens.append(tok)
+            if tok == "pike_codemode":
+                tokens.append("pike_default")
         if tokens:
             arms = [a for a in arms if any(tok in a.arm_id.lower() for tok in tokens)]
     return arms
@@ -997,6 +1008,1767 @@ class TestTaskQueueHidden(unittest.TestCase):
 """
 
 
+# --- K5: Cross-Module Refactor (22 Files Across 4 Subpackages) ---
+
+
+def _build_k5_files() -> dict[str, str]:
+    return {
+        "flowkit/__init__.py": (
+            "from .core.errors import (\n"
+            "    ERR_ACCOUNT_FROZEN,\n"
+            "    ERR_DUPLICATE_KEY,\n"
+            "    ERR_INSUFFICIENT_STOCK,\n"
+            "    ERR_INVALID_CURRENCY,\n"
+            "    ERR_LIMIT_EXCEEDED,\n"
+            "    ERR_NEGATIVE_AMOUNT,\n"
+            "    ERR_SETTLEMENT_REJECTED,\n"
+            ")\n"
+            "from .core.ledger import StateStore\n"
+            "from .pipeline.builder import build_default_pipeline\n"
+            "from .pipeline.runner import PipelineRunner\n"
+            "\n"
+            "__all__ = [\n"
+            '    "ERR_ACCOUNT_FROZEN",\n'
+            '    "ERR_DUPLICATE_KEY",\n'
+            '    "ERR_INSUFFICIENT_STOCK",\n'
+            '    "ERR_INVALID_CURRENCY",\n'
+            '    "ERR_LIMIT_EXCEEDED",\n'
+            '    "ERR_NEGATIVE_AMOUNT",\n'
+            '    "ERR_SETTLEMENT_REJECTED",\n'
+            '    "PipelineRunner",\n'
+            '    "StateStore",\n'
+            '    "build_default_pipeline",\n'
+            "]\n"
+        ),
+        "flowkit/core/__init__.py": (
+            "from .errors import *\n"
+            "from .ledger import StateStore\n"
+            "from .types import STATUS_DUPLICATE, STATUS_ERR, STATUS_OK\n"
+        ),
+        "flowkit/core/errors.py": (
+            'ERR_INVALID_CURRENCY = "ERR_INVALID_CURRENCY"\n'
+            'ERR_NEGATIVE_AMOUNT = "ERR_NEGATIVE_AMOUNT"\n'
+            'ERR_LIMIT_EXCEEDED = "ERR_LIMIT_EXCEEDED"\n'
+            'ERR_DUPLICATE_KEY = "ERR_DUPLICATE_KEY"\n'
+            'ERR_ACCOUNT_FROZEN = "ERR_ACCOUNT_FROZEN"\n'
+            'ERR_INSUFFICIENT_STOCK = "ERR_INSUFFICIENT_STOCK"\n'
+            'ERR_SETTLEMENT_REJECTED = "ERR_SETTLEMENT_REJECTED"\n'
+        ),
+        "flowkit/core/types.py": (
+            "# Legacy untyped status constants (to be replaced with StepStatus, Envelope, StepResult, BatchResult).\n"
+            "STATUS_OK = 0\n"
+            "STATUS_ERR = 1\n"
+            "STATUS_DUPLICATE = 2\n"
+        ),
+        "flowkit/core/ledger.py": (
+            "from dataclasses import dataclass, field\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class StateStore:\n"
+            "    balances: dict[str, int] = field(default_factory=dict)\n"
+            "    inventory: dict[str, int] = field(default_factory=dict)\n"
+            "    processed_keys: set[str] = field(default_factory=set)\n"
+            "    audit_log: list[str] = field(default_factory=list)\n"
+        ),
+        "flowkit/adapters/__init__.py": (
+            "from .export_adapter import format_result\n"
+            "from .http_adapter import parse_http_order\n"
+            "from .queue_adapter import parse_queue_message\n"
+            "from .webhook_adapter import parse_webhook_event\n"
+            '__all__ = ["format_result", "parse_http_order", "parse_queue_message", "parse_webhook_event"]\n'
+        ),
+        "flowkit/adapters/http_adapter.py": (
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "def parse_http_order(raw: dict[str, Any]) -> dict[str, Any]:\n"
+            "    return {\n"
+            '        "event_id": str(raw["id"]),\n'
+            '        "idempotency_key": str(raw.get("idempotency_key") or raw["id"]),\n'
+            '        "timestamp": float(raw["timestamp"]),\n'
+            '        "currency": str(raw["currency"]),\n'
+            '        "amount": float(raw["amount"]),\n'
+            '        "account": str(raw["account"]),\n'
+            '        "sku": str(raw["sku"]),\n'
+            '        "quantity": int(raw.get("quantity", 1)),\n'
+            "    }\n"
+        ),
+        "flowkit/adapters/queue_adapter.py": (
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "def parse_queue_message(raw: dict[str, Any]) -> dict[str, Any]:\n"
+            "    return {\n"
+            '        "event_id": str(raw["msg_id"]),\n'
+            '        "idempotency_key": str(raw["idem_key"]),\n'
+            '        "timestamp": float(raw["ts"]),\n'
+            '        "currency": str(raw["ccy"]),\n'
+            '        "amount": float(raw["amt"]),\n'
+            '        "account": str(raw["acct"]),\n'
+            '        "sku": str(raw["item"]),\n'
+            '        "quantity": int(raw.get("qty", 1)),\n'
+            "    }\n"
+        ),
+        "flowkit/adapters/webhook_adapter.py": (
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "def parse_webhook_event(raw: dict[str, Any]) -> dict[str, Any]:\n"
+            '    data = raw.get("data") or {}\n'
+            "    return {\n"
+            '        "event_id": str(raw["event_id"]),\n'
+            '        "idempotency_key": str(raw.get("delivery_id") or raw["event_id"]),\n'
+            '        "timestamp": float(raw["sent_at"]),\n'
+            '        "currency": str(data["currency"]),\n'
+            '        "amount": float(data["amount"]),\n'
+            '        "account": str(data["account"]),\n'
+            '        "sku": str(data["sku"]),\n'
+            '        "quantity": int(data.get("quantity", 1)),\n'
+            "    }\n"
+        ),
+        "flowkit/adapters/export_adapter.py": (
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "def format_result(result: dict[str, Any]) -> dict[str, Any]:\n"
+            "    return {\n"
+            '        "status": result["status"],\n'
+            '        "event_id": result["event"]["event_id"],\n'
+            '        "error": result.get("error"),\n'
+            "    }\n"
+        ),
+        "flowkit/policies/__init__.py": (
+            "from .account_policy import check_account\n"
+            "from .amount_policy import check_amount\n"
+            "from .currency_policy import check_currency\n"
+            "from .idempotency_policy import check_idempotency\n"
+            "from .inventory_policy import reserve_inventory\n"
+            "from .settlement_policy import apply_settlement\n"
+            "__all__ = [\n"
+            '    "apply_settlement",\n'
+            '    "check_account",\n'
+            '    "check_amount",\n'
+            '    "check_currency",\n'
+            '    "check_idempotency",\n'
+            '    "reserve_inventory",\n'
+            "]\n"
+        ),
+        "flowkit/policies/currency_policy.py": (
+            "from typing import Any\n"
+            "from ..core.errors import ERR_INVALID_CURRENCY\n"
+            "from ..core.types import STATUS_ERR, STATUS_OK\n"
+            "\n"
+            "\n"
+            "def check_currency(event: dict[str, Any], allowed: set[str]) -> dict[str, Any]:\n"
+            '    if event["currency"] not in allowed:\n'
+            '        return {"status": STATUS_ERR, "event": event, "error": ERR_INVALID_CURRENCY}\n'
+            '    return {"status": STATUS_OK, "event": event, "error": None}\n'
+        ),
+        "flowkit/policies/amount_policy.py": (
+            "from typing import Any\n"
+            "from ..core.errors import ERR_LIMIT_EXCEEDED, ERR_NEGATIVE_AMOUNT\n"
+            "from ..core.types import STATUS_ERR, STATUS_OK\n"
+            "\n"
+            "\n"
+            "def check_amount(event: dict[str, Any], max_amount: float) -> dict[str, Any]:\n"
+            '    amt = event["amount"]\n'
+            "    if amt <= 0:\n"
+            '        return {"status": STATUS_ERR, "event": event, "error": ERR_NEGATIVE_AMOUNT}\n'
+            "    if amt > max_amount:\n"
+            '        return {"status": STATUS_ERR, "event": event, "error": ERR_LIMIT_EXCEEDED}\n'
+            '    return {"status": STATUS_OK, "event": event, "error": None}\n'
+        ),
+        "flowkit/policies/idempotency_policy.py": (
+            "from typing import Any\n"
+            "from ..core.errors import ERR_DUPLICATE_KEY\n"
+            "from ..core.ledger import StateStore\n"
+            "from ..core.types import STATUS_DUPLICATE, STATUS_OK\n"
+            "\n"
+            "\n"
+            "def check_idempotency(event: dict[str, Any], store: StateStore) -> dict[str, Any]:\n"
+            '    if event["idempotency_key"] in store.processed_keys:\n'
+            '        return {"status": STATUS_DUPLICATE, "event": event, "error": ERR_DUPLICATE_KEY}\n'
+            '    return {"status": STATUS_OK, "event": event, "error": None}\n'
+        ),
+        "flowkit/policies/account_policy.py": (
+            "from typing import Any\n"
+            "from ..core.errors import ERR_ACCOUNT_FROZEN\n"
+            "from ..core.types import STATUS_ERR, STATUS_OK\n"
+            "\n"
+            "\n"
+            "def check_account(event: dict[str, Any], frozen_accounts: set[str]) -> dict[str, Any]:\n"
+            '    if event["account"] in frozen_accounts:\n'
+            '        return {"status": STATUS_ERR, "event": event, "error": ERR_ACCOUNT_FROZEN}\n'
+            '    return {"status": STATUS_OK, "event": event, "error": None}\n'
+        ),
+        "flowkit/policies/inventory_policy.py": (
+            "from typing import Any\n"
+            "from ..core.errors import ERR_INSUFFICIENT_STOCK\n"
+            "from ..core.ledger import StateStore\n"
+            "from ..core.types import STATUS_ERR, STATUS_OK\n"
+            "\n"
+            "\n"
+            "def reserve_inventory(event: dict[str, Any], store: StateStore) -> dict[str, Any]:\n"
+            '    sku = event["sku"]\n'
+            '    qty = event["quantity"]\n'
+            "    if qty <= 0 or store.inventory.get(sku, 0) < qty:\n"
+            '        return {"status": STATUS_ERR, "event": event, "error": ERR_INSUFFICIENT_STOCK}\n'
+            "    store.inventory[sku] = store.inventory.get(sku, 0) - qty\n"
+            '    return {"status": STATUS_OK, "event": event, "error": None}\n'
+        ),
+        "flowkit/policies/settlement_policy.py": (
+            "from typing import Any\n"
+            "from ..core.errors import ERR_SETTLEMENT_REJECTED\n"
+            "from ..core.ledger import StateStore\n"
+            "from ..core.types import STATUS_ERR, STATUS_OK\n"
+            "\n"
+            "\n"
+            "def apply_settlement(event: dict[str, Any], store: StateStore) -> dict[str, Any]:\n"
+            '    acct = event["account"]\n'
+            '    cents = int(round(event["amount"] * 100))\n'
+            "    if store.balances.get(acct, 0) < cents:\n"
+            '        return {"status": STATUS_ERR, "event": event, "error": ERR_SETTLEMENT_REJECTED}\n'
+            "    store.balances[acct] = store.balances.get(acct, 0) - cents\n"
+            '    store.processed_keys.add(event["idempotency_key"])\n'
+            '    store.audit_log.append(f"settled:{event[\'event_id\']}:{cents}")\n'
+            '    return {"status": STATUS_OK, "event": event, "error": None}\n'
+        ),
+        "flowkit/pipeline/__init__.py": (
+            "from .builder import build_default_pipeline\n"
+            "from .runner import PipelineRunner\n"
+            "from .step import StepFn\n"
+            '__all__ = ["PipelineRunner", "StepFn", "build_default_pipeline"]\n'
+        ),
+        "flowkit/pipeline/step.py": (
+            "from typing import Any, Callable\n"
+            "from ..core.ledger import StateStore\n"
+            "\n"
+            "StepFn = Callable[[dict[str, Any], StateStore], dict[str, Any]]\n"
+        ),
+        "flowkit/pipeline/runner.py": (
+            "from typing import Any\n"
+            "from ..core.ledger import StateStore\n"
+            "from ..core.types import STATUS_OK\n"
+            "from .step import StepFn\n"
+            "\n"
+            "\n"
+            "class PipelineRunner:\n"
+            "    def __init__(self, steps: list[StepFn]) -> None:\n"
+            "        self.steps = list(steps)\n"
+            "\n"
+            "    def run_one(self, event: dict[str, Any], store: StateStore) -> dict[str, Any]:\n"
+            '        last: dict[str, Any] = {"status": STATUS_OK, "event": event, "error": None}\n'
+            "        for step in self.steps:\n"
+            "            last = step(event, store)\n"
+            '            if last["status"] != STATUS_OK:\n'
+            "                return last\n"
+            "        return last\n"
+            "\n"
+            "    def run_batch(self, events: list[dict[str, Any]], store: StateStore) -> list[dict[str, Any]]:\n"
+            "        # BUG: non-atomic — partial mutations from earlier events survive a mid-batch failure.\n"
+            "        return [self.run_one(ev, store) for ev in events]\n"
+        ),
+        "flowkit/pipeline/builder.py": (
+            "from ..policies.account_policy import check_account\n"
+            "from ..policies.amount_policy import check_amount\n"
+            "from ..policies.currency_policy import check_currency\n"
+            "from ..policies.idempotency_policy import check_idempotency\n"
+            "from ..policies.inventory_policy import reserve_inventory\n"
+            "from ..policies.settlement_policy import apply_settlement\n"
+            "from .runner import PipelineRunner\n"
+            "\n"
+            "\n"
+            "def build_default_pipeline(\n"
+            "    *,\n"
+            "    allowed_currencies: set[str] | None = None,\n"
+            "    max_amount: float = 10_000.0,\n"
+            "    frozen_accounts: set[str] | None = None,\n"
+            ") -> PipelineRunner:\n"
+            '    allowed = allowed_currencies or {"USD", "EUR"}\n'
+            "    frozen = frozen_accounts or set()\n"
+            "    return PipelineRunner([\n"
+            "        lambda ev, _s: check_currency(ev, allowed),\n"
+            "        lambda ev, _s: check_amount(ev, max_amount),\n"
+            "        lambda ev, _s: check_account(ev, frozen),\n"
+            "        lambda ev, st: check_idempotency(ev, st),\n"
+            "        lambda ev, st: reserve_inventory(ev, st),\n"
+            "        lambda ev, st: apply_settlement(ev, st),\n"
+            "    ])\n"
+        ),
+        "tests/test_flowkit.py": (
+            "import unittest\n"
+            "from flowkit.adapters import format_result, parse_http_order\n"
+            "from flowkit.core.ledger import StateStore\n"
+            "from flowkit.core.types import STATUS_OK\n"
+            "from flowkit.pipeline import build_default_pipeline\n"
+            "\n"
+            "\n"
+            "class TestFlowkitBasic(unittest.TestCase):\n"
+            "    def test_single_http_order(self) -> None:\n"
+            '        store = StateStore(balances={"alice": 5000}, inventory={"sku1": 3})\n'
+            "        runner = build_default_pipeline()\n"
+            "        ev = parse_http_order({\n"
+            '            "id": "e1",\n'
+            '            "idempotency_key": "k1",\n'
+            '            "timestamp": 1700000000.5,\n'
+            '            "currency": "USD",\n'
+            '            "amount": 12.50,\n'
+            '            "account": "alice",\n'
+            '            "sku": "sku1",\n'
+            '            "quantity": 1,\n'
+            "        })\n"
+            "        res = runner.run_one(ev, store)\n"
+            '        self.assertEqual(res["status"], STATUS_OK)\n'
+            '        self.assertEqual(format_result(res)["event_id"], "e1")\n'
+            '        self.assertEqual(store.balances["alice"], 3750)\n'
+            '        self.assertEqual(store.inventory["sku1"], 2)\n'
+            "\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    unittest.main()\n"
+        ),
+    }
+
+
+K5_PROMPT = (
+    "Migrate the 22-file `flowkit/` package from untyped dict events & int status codes to a strict typed, "
+    "transactional pipeline contract:\n"
+    "1. `flowkit/core/types.py` (and re-export from `flowkit/core/__init__.py` and `flowkit/__init__.py`): "
+    "define `StepStatus(str, Enum)` with `OK = 'ok'`, `FAILED = 'failed'`, `DUPLICATE = 'duplicate'`; "
+    "frozen dataclass `Envelope(event_id: str, idempotency_key: str, created_ms: int, currency: str, amount_cents: int, account: str, sku: str, quantity: int = 1)` "
+    "whose `__post_init__` rejects `bool` or non-`int` for `created_ms`, `amount_cents`, `quantity` with `TypeError`, "
+    "rejects `currency` that is not 3 uppercase ASCII letters with `ValueError`, and rejects empty `event_id` or `idempotency_key` with `ValueError`; "
+    "frozen dataclass `StepResult(status: StepStatus, envelope: Envelope, error_code: str | None = None, detail: str = '')`; "
+    "and frozen dataclass `BatchResult(committed: bool, results: tuple[StepResult, ...], error_code: str | None = None)`.\n"
+    "2. `flowkit/core/ledger.py`: add `snapshot(self) -> dict` and `restore(self, snap: dict) -> None` to `StateStore` "
+    "to cleanly snapshot and restore `balances`, `inventory`, `processed_keys`, and `audit_log`.\n"
+    "3. `flowkit/adapters/`: update `parse_http_order`, `parse_queue_message`, and `parse_webhook_event` to return `Envelope` "
+    "(converting float timestamps to `created_ms = int(round(ts * 1000))`, float amounts to `amount_cents = int(round(amount * 100))`, and uppercasing `currency`); "
+    "update `format_result(result: StepResult) -> dict` to return `{'status': result.status.value, 'event_id': result.envelope.event_id, 'idempotency_key': result.envelope.idempotency_key, 'error_code': result.error_code, 'currency': result.envelope.currency, 'amount_cents': result.envelope.amount_cents}`.\n"
+    "4. `flowkit/policies/`: update all 6 policy modules (`currency_policy`, `amount_policy` with `max_cents: int`, `idempotency_policy`, `account_policy`, `inventory_policy`, `settlement_policy`) "
+    "to accept `Envelope` and return `StepResult` with exact error codes from `flowkit/core/errors.py`.\n"
+    "5. `flowkit/pipeline/`: update `StepFn`, `build_default_pipeline(..., max_cents: int = 1_000_000)` (accepting `max_cents`), "
+    "and `PipelineRunner`: `run_one(env, store) -> StepResult` must roll back any partial mutation within the single item if a later step returns `StepStatus.FAILED`; "
+    "`run_batch(envelopes, store) -> BatchResult` must be atomic — skip `StepStatus.DUPLICATE` items cleanly without rollback, "
+    "but if any item returns `StepStatus.FAILED`, restore `store` to its exact pre-batch snapshot, stop processing further items, and return `BatchResult(committed=False, results=tuple(results), error_code=res.error_code)`.\n"
+    "6. Update `tests/test_flowkit.py` with tests covering all adapters, validation errors, idempotency, single-item rollback, and atomic batch rollback, and verify with `python3 -m unittest discover -s tests -v`."
+)
+
+K5_HIDDEN_TEST = """import unittest
+from flowkit import (
+    BatchResult,
+    ERR_ACCOUNT_FROZEN,
+    ERR_DUPLICATE_KEY,
+    ERR_INSUFFICIENT_STOCK,
+    ERR_INVALID_CURRENCY,
+    ERR_LIMIT_EXCEEDED,
+    ERR_NEGATIVE_AMOUNT,
+    ERR_SETTLEMENT_REJECTED,
+    Envelope,
+    StateStore,
+    StepResult,
+    StepStatus,
+    build_default_pipeline,
+)
+from flowkit.adapters import (
+    format_result,
+    parse_http_order,
+    parse_queue_message,
+    parse_webhook_event,
+)
+
+
+class TestFlowkitHidden(unittest.TestCase):
+    def test_envelope_validation_and_immutability(self) -> None:
+        env = Envelope("e1", "k1", 1700000000500, "USD", 2500, "alice", "sku1", 2)
+        with self.assertRaises(Exception):
+            env.amount_cents = 999  # type: ignore[misc]
+        with self.assertRaises(TypeError):
+            Envelope("e1", "k1", 1700.5, "USD", 2500, "alice", "sku1")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            Envelope("e1", "k1", 1000, "USD", True, "alice", "sku1")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            Envelope("e1", "k1", 1000, "usd", 100, "alice", "sku1")
+        with self.assertRaises(ValueError):
+            Envelope("", "k1", 1000, "USD", 100, "alice", "sku1")
+
+    def test_all_adapters_produce_typed_envelopes_and_format_result(self) -> None:
+        e_http = parse_http_order({
+            "id": "h1", "idempotency_key": "hk1", "timestamp": 100.25,
+            "currency": "usd", "amount": 19.99, "account": "a1", "sku": "s1", "quantity": 2,
+        })
+        e_q = parse_queue_message({
+            "msg_id": "q1", "idem_key": "qk1", "ts": 200.5,
+            "ccy": "eur", "amt": 5.05, "acct": "a2", "item": "s2", "qty": 1,
+        })
+        e_wh = parse_webhook_event({
+            "event_id": "w1", "delivery_id": "wk1", "sent_at": 300.0,
+            "data": {"currency": "gbp", "amount": 1.0, "account": "a3", "sku": "s3"},
+        })
+        self.assertIsInstance(e_http, Envelope)
+        self.assertEqual((e_http.created_ms, e_http.currency, e_http.amount_cents), (100250, "USD", 1999))
+        self.assertEqual((e_q.created_ms, e_q.currency, e_q.amount_cents), (200500, "EUR", 505))
+        self.assertEqual((e_wh.created_ms, e_wh.currency, e_wh.amount_cents), (300000, "GBP", 100))
+
+        sr = StepResult(StepStatus.OK, e_http, None)
+        self.assertEqual(
+            format_result(sr),
+            {
+                "status": "ok",
+                "event_id": "h1",
+                "idempotency_key": "hk1",
+                "error_code": None,
+                "currency": "USD",
+                "amount_cents": 1999,
+            },
+        )
+
+    def test_single_item_rollback_when_settlement_fails_after_inventory(self) -> None:
+        store = StateStore(balances={"alice": 100}, inventory={"sku1": 5})
+        runner = build_default_pipeline()
+        env = Envelope("e1", "k1", 1000, "USD", 500, "alice", "sku1", 2)
+        res = runner.run_one(env, store)
+        self.assertEqual(res.status, StepStatus.FAILED)
+        self.assertEqual(res.error_code, ERR_SETTLEMENT_REJECTED)
+        # Inventory must NOT be decremented when settlement rejects!
+        self.assertEqual(store.inventory["sku1"], 5)
+        self.assertEqual(store.balances["alice"], 100)
+        self.assertEqual(store.processed_keys, set())
+
+    def test_atomic_batch_rollback_and_duplicate_skip(self) -> None:
+        store = StateStore(balances={"alice": 5000, "bob": 100}, inventory={"sku1": 10})
+        runner = build_default_pipeline(max_cents=4000, frozen_accounts={"mallory"})
+
+        # Batch 1: valid + duplicate of same key -> commits cleanly
+        e1 = Envelope("e1", "k1", 1000, "USD", 1000, "alice", "sku1", 2)
+        e1_dup = Envelope("e1b", "k1", 1001, "USD", 1000, "alice", "sku1", 2)
+        b1 = runner.run_batch([e1, e1_dup], store)
+        self.assertIsInstance(b1, BatchResult)
+        self.assertTrue(b1.committed)
+        self.assertIsNone(b1.error_code)
+        self.assertEqual([r.status for r in b1.results], [StepStatus.OK, StepStatus.DUPLICATE])
+        self.assertEqual(b1.results[1].error_code, ERR_DUPLICATE_KEY)
+        self.assertEqual(store.balances["alice"], 4000)
+        self.assertEqual(store.inventory["sku1"], 8)
+
+        # Batch 2: item 1 succeeds, item 2 fails on insufficient funds -> FULL ROLLBACK!
+        e2 = Envelope("e2", "k2", 2000, "USD", 1000, "alice", "sku1", 3)
+        e3 = Envelope("e3", "k3", 2001, "USD", 500, "bob", "sku1", 1)
+        e4 = Envelope("e4", "k4", 2002, "USD", 100, "alice", "sku1", 1)
+        b2 = runner.run_batch([e2, e3, e4], store)
+        self.assertFalse(b2.committed)
+        self.assertEqual(b2.error_code, ERR_SETTLEMENT_REJECTED)
+        self.assertEqual(len(b2.results), 2)
+        self.assertEqual(store.balances["alice"], 4000)
+        self.assertEqual(store.inventory["sku1"], 8)
+        self.assertEqual(store.processed_keys, {"k1"})
+        self.assertEqual(len(store.audit_log), 1)
+
+        # Verify remaining policy error codes
+        self.assertEqual(runner.run_one(Envelope("c1", "kc1", 1, "JPY", 100, "alice", "sku1"), store).error_code, ERR_INVALID_CURRENCY)
+        self.assertEqual(runner.run_one(Envelope("c2", "kc2", 1, "USD", 0, "alice", "sku1"), store).error_code, ERR_NEGATIVE_AMOUNT)
+        self.assertEqual(runner.run_one(Envelope("c3", "kc3", 1, "USD", 4001, "alice", "sku1"), store).error_code, ERR_LIMIT_EXCEEDED)
+        self.assertEqual(runner.run_one(Envelope("c4", "kc4", 1, "USD", 100, "mallory", "sku1"), store).error_code, ERR_ACCOUNT_FROZEN)
+        self.assertEqual(runner.run_one(Envelope("c5", "kc5", 1, "USD", 100, "alice", "sku1", 99), store).error_code, ERR_INSUFFICIENT_STOCK)
+"""
+
+
+# --- K6: Large File (2,400+ Lines) + >85 KiB Noisy Test Diagnostics ---
+
+
+def _build_k6_engine_source() -> str:
+    """Deterministically build a realistic ~2,450-line schedule/rule engine with 4 subtle bugs."""
+    lines: list[str] = [
+        '"""ChronoKit schedule compiler, blackout analyzer, and rule priority engine."""',
+        "from __future__ import annotations",
+        "from dataclasses import dataclass, field",
+        "from typing import Any",
+        "",
+        "",
+        "@dataclass(frozen=True)",
+        "class TimePoint:",
+        "    day: int",
+        "    hour: int",
+        "    minute: int",
+        "",
+        "    def to_total_minutes(self) -> int:",
+        "        return self.day * 1440 + self.hour * 60 + self.minute",
+        "",
+        "    @classmethod",
+        "    def from_total_minutes(cls, total: int) -> 'TimePoint':",
+        "        day, rem = divmod(total, 1440)",
+        "        hour, minute = divmod(rem, 60)",
+        "        return cls(day=day, hour=hour, minute=minute)",
+        "",
+        "",
+        "@dataclass(frozen=True)",
+        "class RuleSpec:",
+        "    rule_id: str",
+        "    priority: int",
+        "    specificity: int",
+        "    match_tags: dict[str, str] = field(default_factory=dict)",
+        '    action: str = "allow"',
+        "",
+    ]
+
+    # Section 1 (~310 lines): Calendar & timezone lookup tables so Bug 1 lands near line ~350
+    lines.append("TIMEZONE_OFFSETS_MIN: dict[str, int] = {")
+    for idx in range(60):
+        offset = ((idx % 25) - 12) * 30
+        lines.append(f'    "Region/Zone_{idx:02d}": {offset},')
+    lines.append("}")
+    lines.append("")
+    for idx in range(40):
+        lines.extend([
+            f"def _calendar_profile_{idx:02d}(month: int, day: int) -> bool:",
+            f'    """Return True if (month, day) is a blackout holiday in calendar profile {idx:02d}."""',
+            f"    if month == {(idx % 12) + 1} and day == {(idx % 28) + 1}:",
+            "        return True",
+            f"    return month == {((idx + 5) % 12) + 1} and day == {((idx + 11) % 28) + 1}",
+            "",
+        ])
+
+    # BUG 1 (~line 350): parse_cron_field range upper bound off-by-one when step is used
+    lines.extend([
+        "def parse_cron_field(field_expr: str, min_val: int, max_val: int) -> set[int]:",
+        '    """Parse a cron field supporting `*`, `a`, `a-b`, `*/s`, `a-b/s`, and comma lists."""',
+        "    result: set[int] = set()",
+        '    for part in field_expr.split(","):',
+        "        token = part.strip()",
+        "        if not token:",
+        '            raise ValueError("empty cron field segment")',
+        '        if "/" in token:',
+        '            base, step_str = token.split("/", 1)',
+        "            step = int(step_str)",
+        "            if step <= 0:",
+        '                raise ValueError("step must be positive")',
+        '            if base == "*":',
+        "                start, end = min_val, max_val",
+        '            elif "-" in base:',
+        '                lo_s, hi_s = base.split("-", 1)',
+        "                start, end = int(lo_s), int(hi_s)",
+        "            else:",
+        "                start, end = int(base), max_val",
+        "            if start < min_val or end > max_val or start > end:",
+        '                raise ValueError(f"range out of bounds: {token}")',
+        "            # BUG 1: omits `end` when `(end - start) % step == 0` (should be end + 1)",
+        "            for v in range(start, end, step):",
+        "                result.add(v)",
+        '        elif token == "*":',
+        "            result.update(range(min_val, max_val + 1))",
+        '        elif "-" in token:',
+        '            lo_s, hi_s = token.split("-", 1)',
+        "            start, end = int(lo_s), int(hi_s)",
+        "            if start < min_val or end > max_val or start > end:",
+        '                raise ValueError(f"range out of bounds: {token}")',
+        "            result.update(range(start, end + 1))",
+        "        else:",
+        "            val = int(token)",
+        "            if val < min_val or val > max_val:",
+        '                raise ValueError(f"value out of bounds: {val}")',
+        "            result.add(val)",
+        "    return result",
+        "",
+    ])
+
+    # Section 2 (~680 lines): Regional maintenance window presets so Bug 2 lands near line ~1050
+    for idx in range(112):
+        lines.extend([
+            f"def _window_preset_{idx:03d}(base_day: int) -> tuple[int, int]:",
+            f'    """Preset maintenance window #{idx:03d}."""',
+            f"    start = base_day * 1440 + {(idx * 17) % 1200}",
+            f"    duration = {15 + (idx % 45)}",
+            "    return (start, start + duration)",
+            "",
+        ])
+
+    # BUG 2 (~line 1050): compute_blackout_overlap double-counts overlapping blackout windows
+    lines.extend([
+        "def compute_blackout_overlap(",
+        "    start_min: int,",
+        "    end_min: int,",
+        "    windows: list[tuple[int, int]],",
+        ") -> int:",
+        '    """Return total unique minutes inside [start_min, end_min) covered by blackout windows."""',
+        "    if end_min <= start_min or not windows:",
+        "        return 0",
+        "    total = 0",
+        "    # BUG 2: sums each clipped window independently without merging overlapping intervals",
+        "    for w_start, w_end in windows:",
+        "        lo = max(start_min, w_start)",
+        "        hi = min(end_min, w_end)",
+        "        if hi > lo:",
+        "            total += hi - lo",
+        "    return total",
+        "",
+    ])
+
+    # Section 3 (~690 lines): SLA & quota evaluators so Bug 3 lands near line ~1750
+    for idx in range(98):
+        lines.extend([
+            f"def _sla_budget_tier_{idx:03d}(requests: int, errors: int) -> float:",
+            f'    """Compute remaining error budget fraction for tier {idx:03d}."""',
+            "    if requests <= 0:",
+            "        return 1.0",
+            f"    target = {0.990 + (idx % 9) * 0.001:.4f}",
+            "    allowed = max(1.0, requests * (1.0 - target))",
+            "    return max(0.0, 1.0 - (errors / allowed))",
+            "",
+        ])
+
+    # BUG 3 (~line 1750): resolve_effective_priority breaks priority ties with lower specificity instead of higher
+    lines.extend([
+        "def resolve_effective_priority(",
+        "    rules: list[RuleSpec],",
+        "    context: dict[str, str],",
+        ") -> RuleSpec | None:",
+        '    """Pick the winning rule matching context: lowest priority number wins; ties broken by HIGHEST specificity, then rule_id."""',
+        "    matched = [",
+        "        r for r in rules",
+        "        if all(context.get(k) == v for k, v in r.match_tags.items())",
+        "    ]",
+        "    if not matched:",
+        "        return None",
+        "    # BUG 3: sorts specificity ascending instead of descending (-r.specificity)",
+        "    matched.sort(key=lambda r: (r.priority, r.specificity, r.rule_id))",
+        "    return matched[0]",
+        "",
+    ])
+
+    # Section 4 (~480 lines): Audit formatters & batch quota helpers so Bug 4 lands near line ~2250
+    for idx in range(74):
+        lines.extend([
+            f"def _audit_bucket_summary_{idx:03d}(values: list[int]) -> dict[str, int]:",
+            f'    """Summarize audit bucket {idx:03d}."""',
+            "    if not values:",
+            '        return {"count": 0, "sum": 0, "max": 0}',
+            '    return {"count": len(values), "sum": sum(values), "max": max(values)}',
+            "",
+        ])
+
+    # BUG 4 (~line 2250): next_valid_minute wraps across midnight without advancing day
+    lines.extend([
+        "def next_valid_minute(",
+        "    start_minute: int,",
+        "    allowed_minutes: set[int],",
+        "    allowed_hours: set[int],",
+        ") -> int:",
+        '    """Find the earliest total minute >= start_minute whose (hour, minute) are in allowed sets."""',
+        "    if not allowed_minutes or not allowed_hours:",
+        '        raise ValueError("allowed_minutes and allowed_hours must be non-empty")',
+        "    tp = TimePoint.from_total_minutes(start_minute)",
+        "    day, hour, minute = tp.day, tp.hour, tp.minute",
+        "    sorted_mins = sorted(allowed_minutes)",
+        "    sorted_hours = sorted(allowed_hours)",
+        "    for _ in range(48 * 60):",
+        "        if hour in allowed_hours:",
+        "            for m in sorted_mins:",
+        "                if m >= minute:",
+        "                    return TimePoint(day, hour, m).to_total_minutes()",
+        "        hour += 1",
+        "        minute = 0",
+        "        if hour >= 24:",
+        "            # BUG 4: resets hour to 0 without incrementing day!",
+        "            hour = 0",
+        "            return TimePoint(day, sorted_hours[0], sorted_mins[0]).to_total_minutes()",
+        '    raise RuntimeError("no valid minute found")',
+        "",
+    ])
+
+    # Section 5 (~180 lines): ScheduleEngine facade + final helpers so total lines > 2,420
+    for idx in range(36):
+        lines.extend([
+            f"def _diagnostic_tag_{idx:02d}(code: str) -> str:",
+            f'    return f"CHRONO_{idx:02d}:{{code}}"',
+            "",
+        ])
+    lines.extend([
+        "class ScheduleEngine:",
+        '    """High-level facade combining cron parsing, blackout overlap, rule resolution, and next-run search."""',
+        "",
+        "    def __init__(self, rules: list[RuleSpec] | None = None) -> None:",
+        "        self.rules = list(rules or [])",
+        "",
+        "    def compile_cron(self, min_expr: str, hour_expr: str) -> tuple[set[int], set[int]]:",
+        "        return parse_cron_field(min_expr, 0, 59), parse_cron_field(hour_expr, 0, 23)",
+        "",
+        "    def blackout_minutes(self, start_min: int, end_min: int, windows: list[tuple[int, int]]) -> int:",
+        "        return compute_blackout_overlap(start_min, end_min, windows)",
+        "",
+        "    def select_rule(self, context: dict[str, str]) -> RuleSpec | None:",
+        "        return resolve_effective_priority(self.rules, context)",
+        "",
+        "    def next_run(self, start_min: int, min_expr: str, hour_expr: str) -> int:",
+        "        mins, hrs = self.compile_cron(min_expr, hour_expr)",
+        "        return next_valid_minute(start_min, mins, hrs)",
+        "",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def _build_k6_files() -> dict[str, str]:
+    engine_src = _build_k6_engine_source()
+    return {
+        "chronokit/__init__.py": (
+            "from .engine import (\n"
+            "    RuleSpec,\n"
+            "    ScheduleEngine,\n"
+            "    TimePoint,\n"
+            "    compute_blackout_overlap,\n"
+            "    next_valid_minute,\n"
+            "    parse_cron_field,\n"
+            "    resolve_effective_priority,\n"
+            ")\n"
+            "__all__ = [\n"
+            '    "RuleSpec",\n'
+            '    "ScheduleEngine",\n'
+            '    "TimePoint",\n'
+            '    "compute_blackout_overlap",\n'
+            '    "next_valid_minute",\n'
+            '    "parse_cron_field",\n'
+            '    "resolve_effective_priority",\n'
+            "]\n"
+        ),
+        "chronokit/engine.py": engine_src,
+        "tests/test_engine.py": (
+            "import sys\n"
+            "import unittest\n"
+            "from chronokit import (\n"
+            "    RuleSpec,\n"
+            "    ScheduleEngine,\n"
+            "    TimePoint,\n"
+            "    compute_blackout_overlap,\n"
+            "    next_valid_minute,\n"
+            "    parse_cron_field,\n"
+            "    resolve_effective_priority,\n"
+            ")\n"
+            "\n"
+            "\n"
+            "def _emit_trace(stage: str, count: int) -> None:\n"
+            "    for i in range(count):\n"
+            '        print(f"[TRACE][{stage}] step={i:04d} status=OK detail=chronokit_scheduler_audit_frame_{i:04d}")\n'
+            "    sys.stdout.flush()\n"
+            "\n"
+            "\n"
+            "class TestChronoKitEngine(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def tearDownClass(cls) -> None:\n"
+            "        # Post-run audit dump (~700 lines) to exercise noisy output truncation/extraction\n"
+            "        for i in range(700):\n"
+            '            print(f"[AUDIT][POST_RUN] bucket={i:04d} checksum=ok_0x{i * 37:06x} summary=nominal")\n'
+            "        sys.stdout.flush()\n"
+            "\n"
+            "    def test_01_cron_step_range_inclusive_upper_bound(self) -> None:\n"
+            '        _emit_trace("CRON_PARSE", 580)\n'
+            '        got = parse_cron_field("0-10/5", 0, 59)\n'
+            "        if got != {0, 5, 10}:\n"
+            '            print(f"FAIL: parse_cron_field(\'0-10/5\') returned {sorted(got)}, expected [0, 5, 10]")\n'
+            "        self.assertEqual(got, {0, 5, 10})\n"
+            "\n"
+            "    def test_02_blackout_overlap_merges_intervals(self) -> None:\n"
+            '        _emit_trace("BLACKOUT_MERGE", 640)\n'
+            "        got = compute_blackout_overlap(0, 60, [(10, 30), (20, 40)])\n"
+            "        if got != 30:\n"
+            '            print(f"FAIL: compute_blackout_overlap double-counted overlap: got {got}, expected 30")\n'
+            "        self.assertEqual(got, 30)\n"
+            "\n"
+            "    def test_03_rule_priority_specificity_tiebreaker(self) -> None:\n"
+            '        _emit_trace("RULE_PRIORITY", 640)\n'
+            "        rules = [\n"
+            '            RuleSpec("r_generic", priority=10, specificity=1, match_tags={"env": "prod"}),\n'
+            '            RuleSpec("r_exact", priority=10, specificity=5, match_tags={"env": "prod", "tier": "gold"}),\n'
+            "        ]\n"
+            '        winner = resolve_effective_priority(rules, {"env": "prod", "tier": "gold"})\n'
+            '        if winner is None or winner.rule_id != "r_exact":\n'
+            '            print(f"FAIL: resolve_effective_priority picked {winner.rule_id if winner else None}, expected r_exact")\n'
+            "        self.assertIsNotNone(winner)\n"
+            '        self.assertEqual(winner.rule_id, "r_exact")\n'
+            "\n"
+            "    def test_04_next_valid_minute_midnight_rollover(self) -> None:\n"
+            '        _emit_trace("NEXT_MINUTE", 120)\n'
+            "        start = TimePoint(day=3, hour=23, minute=50).to_total_minutes()\n"
+            "        got = next_valid_minute(start, {0, 30}, {2, 23})\n"
+            "        expected = TimePoint(day=4, hour=2, minute=0).to_total_minutes()\n"
+            "        if got != expected:\n"
+            '            print(f"FAIL: next_valid_minute returned {TimePoint.from_total_minutes(got)}, expected {TimePoint.from_total_minutes(expected)}")\n'
+            "        self.assertEqual(got, expected)\n"
+            "\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    unittest.main()\n"
+        ),
+    }
+
+
+K6_PROMPT = (
+    "Run `python3 -m unittest discover -s tests -v` in this repository. "
+    "The test runner emits verbose trace/audit output (~85+ KiB) and fails on 4 distinct bugs spread across the ~2,450-line `chronokit/engine.py` module. "
+    "Locate and fix all 4 bugs cleanly in `chronokit/engine.py`: "
+    "(1) `parse_cron_field` step-range upper-bound inclusion, "
+    "(2) `compute_blackout_overlap` merging overlapping blackout intervals before summing, "
+    "(3) `resolve_effective_priority` breaking equal-priority ties by highest specificity (then `rule_id`), and "
+    "(4) `next_valid_minute` advancing the day properly on midnight rollover. "
+    "Verify all tests pass with `python3 -m unittest discover -s tests -v`."
+)
+
+K6_HIDDEN_TEST = """import unittest
+from chronokit import (
+    RuleSpec,
+    ScheduleEngine,
+    TimePoint,
+    compute_blackout_overlap,
+    next_valid_minute,
+    parse_cron_field,
+    resolve_effective_priority,
+)
+
+
+class TestChronoKitHidden(unittest.TestCase):
+    def test_cron_step_bounds(self) -> None:
+        self.assertEqual(parse_cron_field("0-59/15", 0, 59), {0, 15, 30, 45})
+        self.assertEqual(parse_cron_field("10-20/5", 0, 59), {10, 15, 20})
+        self.assertEqual(parse_cron_field("*/20", 0, 40), {0, 20, 40})
+        self.assertEqual(parse_cron_field("5-5/1", 0, 59), {5})
+
+    def test_blackout_three_way_overlap_and_clipping(self) -> None:
+        self.assertEqual(compute_blackout_overlap(10, 50, [(0, 25), (20, 35), (30, 60)]), 40)
+        self.assertEqual(compute_blackout_overlap(10, 50, [(15, 20), (30, 40), (18, 22)]), 17)
+        self.assertEqual(compute_blackout_overlap(10, 20, [(0, 5), (25, 30)]), 0)
+
+    def test_priority_specificity_and_rule_id_tiebreak(self) -> None:
+        rules = [
+            RuleSpec("r_low_prio", priority=20, specificity=99, match_tags={"env": "prod"}),
+            RuleSpec("r_b", priority=5, specificity=4, match_tags={"env": "prod"}),
+            RuleSpec("r_a", priority=5, specificity=4, match_tags={"env": "prod"}),
+            RuleSpec("r_mid", priority=5, specificity=2, match_tags={"env": "prod"}),
+        ]
+        winner = resolve_effective_priority(rules, {"env": "prod"})
+        self.assertIsNotNone(winner)
+        self.assertEqual(winner.rule_id, "r_a")
+
+    def test_midnight_rollover_and_engine_facade(self) -> None:
+        eng = ScheduleEngine()
+        start = TimePoint(day=10, hour=23, minute=45).to_total_minutes()
+        nxt = eng.next_run(start, "0-30/15", "6,18")
+        self.assertEqual(TimePoint.from_total_minutes(nxt), TimePoint(day=11, hour=6, minute=0))
+        same_day = TimePoint(day=10, hour=6, minute=30).to_total_minutes()
+        self.assertEqual(TimePoint.from_total_minutes(eng.next_run(same_day, "0-30/15", "6,18")), TimePoint(day=10, hour=6, minute=30))
+"""
+
+
+# --- K7: 5-Turn Long-Horizon Continuous Host/RPC Session (12-file KV Store) ---
+
+
+def _build_k7_files() -> dict[str, str]:
+    return {
+        "storekit/__init__.py": (
+            "from .errors import CorruptRecordError, StoreError\n"
+            "from .snapshot import Snapshot\n"
+            "from .store import KVStore\n"
+            '__all__ = ["CorruptRecordError", "KVStore", "Snapshot", "StoreError"]\n'
+        ),
+        "storekit/errors.py": (
+            "class StoreError(Exception):\n"
+            "    pass\n"
+            "\n"
+            "\n"
+            "class CorruptRecordError(StoreError):\n"
+            "    pass\n"
+        ),
+        "storekit/crc.py": (
+            "import zlib\n"
+            "\n"
+            "\n"
+            "def compute_crc32(data: bytes) -> int:\n"
+            "    return zlib.crc32(data) & 0xFFFFFFFF\n"
+        ),
+        "storekit/codec.py": (
+            "import json\n"
+            "import struct\n"
+            "from typing import Any\n"
+            "from .crc import compute_crc32\n"
+            "from .errors import CorruptRecordError\n"
+            "\n"
+            "_HEADER = struct.Struct('<II')  # (length, crc32)\n"
+            "\n"
+            "\n"
+            "def encode_record(record: dict[str, Any]) -> bytes:\n"
+            '    payload = json.dumps(record, separators=(",", ":"), sort_keys=True).encode("utf-8")\n'
+            "    return _HEADER.pack(len(payload), compute_crc32(payload)) + payload\n"
+            "\n"
+            "\n"
+            "def decode_record_at(buf: bytes, offset: int) -> tuple[dict[str, Any], int]:\n"
+            "    if offset + _HEADER.size > len(buf):\n"
+            '        raise CorruptRecordError("truncated frame header")\n'
+            "    length, expected_crc = _HEADER.unpack_from(buf, offset)\n"
+            "    start = offset + _HEADER.size\n"
+            "    end = start + length\n"
+            "    if end > len(buf):\n"
+            '        raise CorruptRecordError("truncated frame payload")\n'
+            "    payload = buf[start:end]\n"
+            "    if compute_crc32(payload) != expected_crc:\n"
+            '        raise CorruptRecordError("crc mismatch")\n'
+            "    try:\n"
+            '        obj = json.loads(payload.decode("utf-8"))\n'
+            "    except (UnicodeDecodeError, json.JSONDecodeError) as exc:\n"
+            '        raise CorruptRecordError(f"invalid json payload: {exc}") from exc\n'
+            "    return obj, end\n"
+        ),
+        "storekit/wal.py": (
+            "from pathlib import Path\n"
+            "from typing import Any\n"
+            "from .codec import decode_record_at, encode_record\n"
+            "\n"
+            "\n"
+            "class WriteAheadLog:\n"
+            "    def __init__(self, path: Path) -> None:\n"
+            "        self.path = path\n"
+            "        self.path.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        if not self.path.exists():\n"
+            '            self.path.write_bytes(b"")\n'
+            "\n"
+            "    def append(self, record: dict[str, Any]) -> None:\n"
+            '        with open(self.path, "ab") as f:\n'
+            "            f.write(encode_record(record))\n"
+            "            f.flush()\n"
+            "\n"
+            "    def replay(self) -> list[dict[str, Any]]:\n"
+            "        # BUG (Turn 1): does not recover from truncated/corrupt tail frames.\n"
+            "        buf = self.path.read_bytes()\n"
+            "        records: list[dict[str, Any]] = []\n"
+            "        offset = 0\n"
+            "        while offset < len(buf):\n"
+            "            rec, offset = decode_record_at(buf, offset)\n"
+            "            records.append(rec)\n"
+            "        return records\n"
+            "\n"
+            "    def reset(self) -> None:\n"
+            '        self.path.write_bytes(b"")\n'
+        ),
+        "storekit/memtable.py": (
+            "from dataclasses import dataclass\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class VersionedEntry:\n"
+            "    key: str\n"
+            "    seq: int\n"
+            "    value: str | None  # None represents a DELETE tombstone\n"
+            "\n"
+            "\n"
+            "class MemTable:\n"
+            "    def __init__(self) -> None:\n"
+            "        # key -> list of VersionedEntry in ascending seq order\n"
+            "        self._entries: dict[str, list[VersionedEntry]] = {}\n"
+            "\n"
+            "    def put(self, key: str, value: str, seq: int) -> None:\n"
+            "        self._entries.setdefault(key, []).append(VersionedEntry(key=key, seq=seq, value=value))\n"
+            "\n"
+            "    def delete(self, key: str, seq: int) -> None:\n"
+            "        self._entries.setdefault(key, []).append(VersionedEntry(key=key, seq=seq, value=None))\n"
+            "\n"
+            "    def latest(self, key: str) -> VersionedEntry | None:\n"
+            "        versions = self._entries.get(key)\n"
+            "        return versions[-1] if versions else None\n"
+            "\n"
+            "    def all_entries(self) -> list[VersionedEntry]:\n"
+            "        out: list[VersionedEntry] = []\n"
+            "        for k in sorted(self._entries):\n"
+            "            out.extend(self._entries[k])\n"
+            "        return out\n"
+            "\n"
+            "    def clear(self) -> None:\n"
+            "        self._entries.clear()\n"
+        ),
+        "storekit/segment.py": (
+            "import json\n"
+            "from pathlib import Path\n"
+            "from .memtable import VersionedEntry\n"
+            "\n"
+            "\n"
+            "class SegmentWriter:\n"
+            "    @staticmethod\n"
+            "    def write(path: Path, entries: list[VersionedEntry]) -> None:\n"
+            "        ordered = sorted(entries, key=lambda e: (e.key, e.seq))\n"
+            "        rows = [\n"
+            '            {"key": e.key, "seq": e.seq, "value": e.value}\n'
+            "            for e in ordered\n"
+            "        ]\n"
+            '        path.write_text(json.dumps(rows, separators=(",", ":")) + "\\n", encoding="utf-8")\n'
+            "\n"
+            "\n"
+            "class SegmentReader:\n"
+            "    def __init__(self, path: Path) -> None:\n"
+            "        self.path = path\n"
+            "\n"
+            "    def read_all(self) -> list[VersionedEntry]:\n"
+            "        if not self.path.is_file():\n"
+            "            return []\n"
+            '        rows = json.loads(self.path.read_text(encoding="utf-8"))\n'
+            "        return [\n"
+            '            VersionedEntry(key=str(r["key"]), seq=int(r["seq"]), value=r["value"])\n'
+            "            for r in rows\n"
+            "        ]\n"
+        ),
+        "storekit/manifest.py": (
+            "import json\n"
+            "from dataclasses import dataclass, field\n"
+            "from pathlib import Path\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class Manifest:\n"
+            "    segments: list[str] = field(default_factory=list)\n"
+            "    next_seg_id: int = 1\n"
+            "    last_seq: int = 0\n"
+            "\n"
+            "    @classmethod\n"
+            "    def load(cls, path: Path) -> 'Manifest':\n"
+            "        if not path.is_file():\n"
+            "            return cls()\n"
+            '        data = json.loads(path.read_text(encoding="utf-8"))\n'
+            "        return cls(\n"
+            '            segments=list(data.get("segments") or []),\n'
+            '            next_seg_id=int(data.get("next_seg_id", 1)),\n'
+            '            last_seq=int(data.get("last_seq", 0)),\n'
+            "        )\n"
+            "\n"
+            "    def save(self, path: Path) -> None:\n"
+            "        payload = {\n"
+            '            "segments": self.segments,\n'
+            '            "next_seg_id": self.next_seg_id,\n'
+            '            "last_seq": self.last_seq,\n'
+            "        }\n"
+            '        path.write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")\n'
+        ),
+        "storekit/snapshot.py": (
+            "from dataclasses import dataclass\n"
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class Snapshot:\n"
+            "    snap_id: int\n"
+            "    seq: int\n"
+            "    pinned_segments: tuple[str, ...] = ()\n"
+            "\n"
+            "\n"
+            "class SnapshotManager:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._next_id = 1\n"
+            "        self._active: dict[int, Snapshot] = {}\n"
+            "\n"
+            "    def create(self, seq: int, pinned_segments: tuple[str, ...] = ()) -> Snapshot:\n"
+            "        snap = Snapshot(snap_id=self._next_id, seq=seq, pinned_segments=pinned_segments)\n"
+            "        self._next_id += 1\n"
+            "        self._active[snap.snap_id] = snap\n"
+            "        return snap\n"
+            "\n"
+            "    def release(self, snap: Snapshot) -> None:\n"
+            "        self._active.pop(snap.snap_id, None)\n"
+            "\n"
+            "    def active_snapshots(self) -> list[Snapshot]:\n"
+            "        return list(self._active.values())\n"
+            "\n"
+            "    def min_active_seq(self) -> int | None:\n"
+            "        if not self._active:\n"
+            "            return None\n"
+            "        return min(s.seq for s in self._active.values())\n"
+            "\n"
+            "    def pinned_segment_names(self) -> set[str]:\n"
+            "        pinned: set[str] = set()\n"
+            "        for s in self._active.values():\n"
+            "            pinned.update(s.pinned_segments)\n"
+            "        return pinned\n"
+        ),
+        "storekit/compactor.py": (
+            "from pathlib import Path\n"
+            "from .memtable import VersionedEntry\n"
+            "from .segment import SegmentReader, SegmentWriter\n"
+            "\n"
+            "\n"
+            "def compact_segments(data_dir: Path, seg_names: list[str], out_path: Path) -> list[VersionedEntry]:\n"
+            "    latest_by_key: dict[str, VersionedEntry] = {}\n"
+            "    for name in seg_names:\n"
+            "        for entry in SegmentReader(data_dir / name).read_all():\n"
+            "            prev = latest_by_key.get(entry.key)\n"
+            "            if prev is None or entry.seq >= prev.seq:\n"
+            "                latest_by_key[entry.key] = entry\n"
+            "    kept = [e for e in latest_by_key.values() if e.value is not None]\n"
+            "    SegmentWriter.write(out_path, kept)\n"
+            "    return kept\n"
+        ),
+        "storekit/store.py": (
+            "from pathlib import Path\n"
+            "from .compactor import compact_segments\n"
+            "from .manifest import Manifest\n"
+            "from .memtable import MemTable, VersionedEntry\n"
+            "from .segment import SegmentReader, SegmentWriter\n"
+            "from .snapshot import Snapshot, SnapshotManager\n"
+            "from .wal import WriteAheadLog\n"
+            "\n"
+            "\n"
+            "class KVStore:\n"
+            "    def __init__(self, data_dir: str | Path) -> None:\n"
+            "        self.data_dir = Path(data_dir)\n"
+            "        self.data_dir.mkdir(parents=True, exist_ok=True)\n"
+            '        self.manifest_path = self.data_dir / "manifest.json"\n'
+            '        self.wal = WriteAheadLog(self.data_dir / "wal.log")\n'
+            "        self.manifest = Manifest.load(self.manifest_path)\n"
+            "        self.mem = MemTable()\n"
+            "        self.snapshots = SnapshotManager()\n"
+            "        self.seq = self.manifest.last_seq\n"
+            "        self._recover()\n"
+            "\n"
+            "    def _recover(self) -> None:\n"
+            "        for rec in self.wal.replay():\n"
+            '            op = rec.get("op")\n'
+            '            key = str(rec["key"])\n'
+            '            seq = int(rec.get("seq", self.seq + 1))\n'
+            "            if seq > self.seq:\n"
+            "                self.seq = seq\n"
+            '            if op == "put":\n'
+            '                self.mem.put(key, str(rec["value"]), seq)\n'
+            '            elif op == "delete":\n'
+            "                self.mem.delete(key, seq)\n"
+            "\n"
+            "    def put(self, key: str, value: str) -> int:\n"
+            "        self.seq += 1\n"
+            '        self.wal.append({"op": "put", "key": key, "value": value, "seq": self.seq})\n'
+            "        self.mem.put(key, value, self.seq)\n"
+            "        return self.seq\n"
+            "\n"
+            "    def delete(self, key: str) -> int:\n"
+            "        self.seq += 1\n"
+            '        self.wal.append({"op": "delete", "key": key, "seq": self.seq})\n'
+            "        self.mem.delete(key, self.seq)\n"
+            "        return self.seq\n"
+            "\n"
+            "    def get(self, key: str) -> str | None:\n"
+            "        m = self.mem.latest(key)\n"
+            "        if m is not None:\n"
+            "            return m.value\n"
+            "        best: VersionedEntry | None = None\n"
+            "        for seg_name in self.manifest.segments:\n"
+            "            for entry in SegmentReader(self.data_dir / seg_name).read_all():\n"
+            "                if entry.key == key and (best is None or entry.seq >= best.seq):\n"
+            "                    best = entry\n"
+            "        return best.value if best is not None else None\n"
+            "\n"
+            "    def flush(self) -> str | None:\n"
+            "        entries = self.mem.all_entries()\n"
+            "        if not entries:\n"
+            "            return None\n"
+            '        seg_name = f"seg_{self.manifest.next_seg_id:06d}.seg"\n'
+            "        self.manifest.next_seg_id += 1\n"
+            "        SegmentWriter.write(self.data_dir / seg_name, entries)\n"
+            "        self.manifest.segments.append(seg_name)\n"
+            "        self.manifest.last_seq = self.seq\n"
+            "        self.manifest.save(self.manifest_path)\n"
+            "        self.mem.clear()\n"
+            "        self.wal.reset()\n"
+            "        return seg_name\n"
+            "\n"
+            "    def compact(self) -> str | None:\n"
+            "        self.flush()\n"
+            "        if not self.manifest.segments:\n"
+            "            return None\n"
+            '        out_name = f"seg_{self.manifest.next_seg_id:06d}.seg"\n'
+            "        self.manifest.next_seg_id += 1\n"
+            "        compact_segments(self.data_dir, self.manifest.segments, self.data_dir / out_name)\n"
+            "        self.manifest.segments = [out_name]\n"
+            "        self.manifest.last_seq = self.seq\n"
+            "        self.manifest.save(self.manifest_path)\n"
+            "        return out_name\n"
+        ),
+        "tests/test_storekit.py": (
+            "import tempfile\n"
+            "import unittest\n"
+            "from pathlib import Path\n"
+            "from storekit import KVStore\n"
+            "\n"
+            "\n"
+            "class TestStoreKitBasic(unittest.TestCase):\n"
+            "    def test_put_get_delete_and_flush(self) -> None:\n"
+            "        with tempfile.TemporaryDirectory() as td:\n"
+            "            st = KVStore(Path(td))\n"
+            '            st.put("a", "1")\n'
+            '            st.put("b", "2")\n'
+            '            self.assertEqual(st.get("a"), "1")\n'
+            "            st.flush()\n"
+            '            st.delete("a")\n'
+            '            self.assertIsNone(st.get("a"))\n'
+            '            self.assertEqual(st.get("b"), "2")\n'
+            "\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    unittest.main()\n"
+        ),
+    }
+
+
+K7_PROMPTS: tuple[str, str, str, str, str] = (
+    (
+        "Turn 1: Inspect `storekit/` and fix WAL crash-recovery in `storekit/wal.py`. "
+        "`WriteAheadLog.replay()` currently raises `CorruptRecordError` on a truncated partial tail frame or bad CRC. "
+        "Update `replay()` so it stops at the first corrupt/truncated frame, truncates `self.path` cleanly back to the last valid byte offset, "
+        "and returns all valid records preceding the corruption. Add tests in `tests/test_storekit.py` and run `python3 -m unittest discover -s tests -v`."
+    ),
+    (
+        "Turn 2: Add MVCC snapshot isolation to `storekit/`: "
+        "(1) Add `create_snapshot(self) -> Snapshot` (pinning current `self.seq` and `tuple(self.manifest.segments)`) and `release_snapshot(self, snap: Snapshot) -> None` on `KVStore`; "
+        "(2) Add `read_at(self, key: str, seq: int) -> str | None` on `KVStore` (and helper on `MemTable`) that returns the value of the newest entry for `key` with `entry.seq <= seq` across both `MemTable` and all segments in `self.manifest.segments` (returning `None` if deleted at/before `seq` or absent). "
+        "Add unit tests in `tests/test_storekit.py` and run `python3 -m unittest discover -s tests -v`."
+    ),
+    (
+        "Turn 3: Requirement change for compaction and range queries: "
+        "(1) Update `compact_segments` and `KVStore.compact()` so compaction preserves every version visible to any active snapshot AND preserves any DELETE tombstone whose `seq` is greater than `min_active_snapshot_seq` (when no active snapshots exist, only the latest live version per key is kept and tombstones are dropped); "
+        "(2) Add `scan_prefix(self, prefix: str, *, seq: int | None = None, limit: int | None = None) -> list[tuple[str, str]]` on `KVStore` returning live `(key, value)` pairs whose key starts with `prefix` at `seq` (default `self.seq`), sorted lexicographically by key, omitting deleted keys, and respecting `limit` if given. "
+        "Add tests in `tests/test_storekit.py` and run `python3 -m unittest discover -s tests -v`."
+    ),
+    (
+        "Turn 4: Make compaction crash-safe and add obsolete segment GC: "
+        "(1) Update `Manifest.save(path)` to write atomically via `<path>.tmp` -> `flush()` + `os.fsync()` -> `os.replace()` to `path`; "
+        "(2) After `compact()` swaps the manifest, garbage-collect obsolete `.seg` files in `self.data_dir` that are neither referenced by `self.manifest.segments` nor pinned by any active snapshot (`self.snapshots.pinned_segment_names()`); "
+        "(3) Also trigger GC of unreferenced unpinned `.seg` files when `release_snapshot(snap)` is called. "
+        "Add tests in `tests/test_storekit.py` and run `python3 -m unittest discover -s tests -v`."
+    ),
+    (
+        "Turn 5: Harden reopen & edge cases in `KVStore`: "
+        "(1) On `KVStore.__init__`, clean up any leftover `manifest.json.tmp` and orphan `.seg` files not listed in `self.manifest.segments` (aborted compaction recovery); "
+        "(2) Verify that reopening a `KVStore` after compaction + active snapshot release preserves `read_at`, `scan_prefix`, and reclaims previously pinned tombstones and obsolete segments on subsequent `compact()`. "
+        "Add tests in `tests/test_storekit.py`, run `python3 -m unittest discover -s tests -v`, and finish with a brief `git diff --stat` summary."
+    ),
+)
+
+K7_HIDDEN_TEST = """import tempfile
+import unittest
+from pathlib import Path
+from storekit import KVStore
+from storekit.codec import encode_record
+from storekit.segment import SegmentReader
+
+
+class TestStoreKitHidden(unittest.TestCase):
+    def test_wal_partial_tail_and_bad_crc_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            wal_path = d / "wal.log"
+            good1 = encode_record({"op": "put", "key": "k1", "value": "v1", "seq": 1})
+            good2 = encode_record({"op": "put", "key": "k2", "value": "v2", "seq": 2})
+            bad_crc = bytearray(encode_record({"op": "put", "key": "k3", "value": "v3", "seq": 3}))
+            bad_crc[-1] ^= 0xFF
+            wal_path.write_bytes(good1 + good2 + bytes(bad_crc) + b"\\x01\\x02")
+
+            st = KVStore(d)
+            self.assertEqual(st.get("k1"), "v1")
+            self.assertEqual(st.get("k2"), "v2")
+            self.assertIsNone(st.get("k3"))
+            self.assertEqual(wal_path.stat().st_size, len(good1) + len(good2))
+
+    def test_mvcc_snapshot_tombstone_compaction_scan_and_gc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            st = KVStore(d)
+            st.put("user:2", "bob")
+            st.put("user:1", "alice")
+            st.put("other:1", "ignore")
+            st.flush()
+            snap1 = st.create_snapshot()
+
+            st.put("user:1", "alice_v2")
+            st.delete("user:2")
+            st.put("user:3", "carol")
+            seg_pinned_before = list(st.manifest.segments)
+            st.compact()
+
+            # Snapshot 1 must still see original state after compaction!
+            self.assertEqual(st.read_at("user:1", snap1.seq), "alice")
+            self.assertEqual(st.read_at("user:2", snap1.seq), "bob")
+            self.assertIsNone(st.read_at("user:3", snap1.seq))
+            self.assertEqual(st.scan_prefix("user:", seq=snap1.seq), [("user:1", "alice"), ("user:2", "bob")])
+            self.assertEqual(st.scan_prefix("user:", limit=1), [("user:1", "alice_v2")])
+            self.assertEqual(st.scan_prefix("user:"), [("user:1", "alice_v2"), ("user:3", "carol")])
+
+            # Pinned segments must still exist on disk while snap1 is active
+            for seg in seg_pinned_before:
+                self.assertTrue((d / seg).is_file())
+
+            # Releasing snap1 should GC obsolete unreferenced segments; next compact drops tombstones
+            st.release_snapshot(snap1)
+            for seg in seg_pinned_before:
+                if seg not in st.manifest.segments:
+                    self.assertFalse((d / seg).exists())
+
+            out_seg = st.compact()
+            self.assertIsNotNone(out_seg)
+            entries = SegmentReader(d / out_seg).read_all()
+            self.assertFalse(any(e.value is None for e in entries))
+
+    def test_reopen_cleans_aborted_compaction_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            st = KVStore(d)
+            st.put("a", "1")
+            st.put("b", "2")
+            st.compact()
+            (d / "manifest.json.tmp").write_text("{partial", encoding="utf-8")
+            (d / "seg_999999.seg").write_text("[]", encoding="utf-8")
+
+            st2 = KVStore(d)
+            self.assertFalse((d / "manifest.json.tmp").exists())
+            self.assertFalse((d / "seg_999999.seg").exists())
+            self.assertEqual(st2.scan_prefix(""), [("a", "1"), ("b", "2")])
+"""
+
+
+# --- K8: Concurrency & Repetitive-Edit Trap (Threaded DAG Scheduler) ---
+
+
+def _build_k8_files() -> dict[str, str]:
+    return {
+        "dagrunner/__init__.py": (
+            "from .cancellation import CancellationToken\n"
+            "from .registry import NodeSpec, NodeState\n"
+            "from .scheduler import DAGScheduler\n"
+            '__all__ = ["CancellationToken", "DAGScheduler", "NodeSpec", "NodeState"]\n'
+        ),
+        "dagrunner/registry.py": (
+            "from dataclasses import dataclass, field\n"
+            "from enum import Enum\n"
+            "from typing import Any, Callable\n"
+            "\n"
+            "\n"
+            "class NodeState(str, Enum):\n"
+            '    PENDING = "pending"\n'
+            '    READY = "ready"\n'
+            '    RUNNING = "running"\n'
+            '    DONE = "done"\n'
+            '    FAILED = "failed"\n'
+            '    CANCELLED = "cancelled"\n'
+            "\n"
+            "\n"
+            "@dataclass(frozen=True)\n"
+            "class NodeSpec:\n"
+            "    node_id: str\n"
+            "    fn: Callable[[], Any]\n"
+            "    deps: tuple[str, ...] = field(default_factory=tuple)\n"
+        ),
+        "dagrunner/latch.py": (
+            "import threading\n"
+            "\n"
+            "\n"
+            "class CompletionLatch:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._cond = threading.Condition()\n"
+            "        self._finished: set[str] = set()\n"
+            "\n"
+            "    def mark_finished(self, node_id: str, *, notify: bool = True) -> None:\n"
+            "        with self._cond:\n"
+            "            self._finished.add(node_id)\n"
+            "            if notify:\n"
+            "                self._cond.notify_all()\n"
+            "\n"
+            "    def wait_for(self, node_id: str, timeout: float | None = None) -> bool:\n"
+            "        with self._cond:\n"
+            "            return self._cond.wait_for(lambda: node_id in self._finished, timeout=timeout)\n"
+        ),
+        "dagrunner/cancellation.py": (
+            "import threading\n"
+            "from typing import Callable\n"
+            "\n"
+            "\n"
+            "class CancellationToken:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._lock = threading.Lock()\n"
+            "        self._cancelled = False\n"
+            "        self._callbacks: list[Callable[[], None]] = []\n"
+            "\n"
+            "    @property\n"
+            "    def cancelled(self) -> bool:\n"
+            "        with self._lock:\n"
+            "            return self._cancelled\n"
+            "\n"
+            "    def on_cancel(self, cb: Callable[[], None]) -> None:\n"
+            "        run_now = False\n"
+            "        with self._lock:\n"
+            "            if self._cancelled:\n"
+            "                run_now = True\n"
+            "            else:\n"
+            "                self._callbacks.append(cb)\n"
+            "        if run_now:\n"
+            "            cb()\n"
+            "\n"
+            "    def cancel(self) -> None:\n"
+            "        with self._lock:\n"
+            "            if self._cancelled:\n"
+            "                return\n"
+            "            self._cancelled = True\n"
+            "            cbs = list(self._callbacks)\n"
+            "            # BUG A helper: invokes callbacks while holding token._lock\n"
+            "            for cb in cbs:\n"
+            "                cb()\n"
+        ),
+        "dagrunner/worker.py": (
+            "import queue\n"
+            "import threading\n"
+            "from typing import Callable\n"
+            "\n"
+            "\n"
+            "class WorkerPool:\n"
+            "    def __init__(self, max_workers: int = 4) -> None:\n"
+            "        self._tasks: queue.Queue[Callable[[], None] | None] = queue.Queue()\n"
+            "        self._threads: list[threading.Thread] = []\n"
+            "        for i in range(max_workers):\n"
+            "            t = threading.Thread(target=self._loop, name=f'dag-worker-{i}', daemon=True)\n"
+            "            t.start()\n"
+            "            self._threads.append(t)\n"
+            "\n"
+            "    def _loop(self) -> None:\n"
+            "        while True:\n"
+            "            fn = self._tasks.get()\n"
+            "            if fn is None:\n"
+            "                return\n"
+            "            fn()\n"
+            "\n"
+            "    def submit(self, fn: Callable[[], None]) -> None:\n"
+            "        self._tasks.put(fn)\n"
+            "\n"
+            "    def shutdown(self, timeout: float = 1.0) -> None:\n"
+            "        for _ in self._threads:\n"
+            "            self._tasks.put(None)\n"
+            "        for t in self._threads:\n"
+            "            t.join(timeout=timeout)\n"
+        ),
+        "dagrunner/scheduler.py": (
+            "import threading\n"
+            "from typing import Any, Callable\n"
+            "from .cancellation import CancellationToken\n"
+            "from .latch import CompletionLatch\n"
+            "from .registry import NodeSpec, NodeState\n"
+            "from .worker import WorkerPool\n"
+            "\n"
+            "\n"
+            "class DAGScheduler:\n"
+            "    def __init__(\n"
+            "        self,\n"
+            "        nodes: list[NodeSpec],\n"
+            "        *,\n"
+            "        max_workers: int = 4,\n"
+            "        token: CancellationToken | None = None,\n"
+            "        on_complete: Callable[[str, NodeState], None] | None = None,\n"
+            "    ) -> None:\n"
+            "        self._nodes = {n.node_id: n for n in nodes}\n"
+            "        self._dependents: dict[str, list[str]] = {n.node_id: [] for n in nodes}\n"
+            "        for n in nodes:\n"
+            "            for dep in n.deps:\n"
+            "                self._dependents[dep].append(n.node_id)\n"
+            "        self._states: dict[str, NodeState] = {n.node_id: NodeState.PENDING for n in nodes}\n"
+            "        self._results: dict[str, Any] = {}\n"
+            "        self._errors: dict[str, BaseException] = {}\n"
+            "        self._transitions: list[tuple[str, NodeState]] = []\n"
+            "        self._lock = threading.Lock()\n"
+            "        self._latch = CompletionLatch()\n"
+            "        self._pool = WorkerPool(max_workers=max_workers)\n"
+            "        self._token = token or CancellationToken()\n"
+            "        self._on_complete = on_complete\n"
+            "        self._token.on_cancel(self._on_external_cancel)\n"
+            "\n"
+            "    @property\n"
+            "    def token(self) -> CancellationToken:\n"
+            "        return self._token\n"
+            "\n"
+            "    def status(self, node_id: str) -> NodeState:\n"
+            "        with self._lock:\n"
+            "            return self._states[node_id]\n"
+            "\n"
+            "    def result(self, node_id: str) -> Any:\n"
+            "        with self._lock:\n"
+            "            return self._results.get(node_id)\n"
+            "\n"
+            "    def wait_for(self, node_id: str, timeout: float | None = None) -> bool:\n"
+            "        return self._latch.wait_for(node_id, timeout=timeout)\n"
+            "\n"
+            "    def _on_external_cancel(self) -> None:\n"
+            "        with self._lock:\n"
+            "            for nid, st in list(self._states.items()):\n"
+            "                if st in (NodeState.PENDING, NodeState.READY):\n"
+            "                    self._states[nid] = NodeState.CANCELLED\n"
+            "                    self._transitions.append((nid, NodeState.CANCELLED))\n"
+            "                    self._latch.mark_finished(nid, notify=True)\n"
+            "\n"
+            "    def cancel(self) -> None:\n"
+            "        # BUG A: holds self._lock while calling self._token.cancel() -> AB/BA deadlock!\n"
+            "        with self._lock:\n"
+            "            self._token.cancel()\n"
+            "\n"
+            "    def start(self) -> None:\n"
+            "        roots: list[str] = []\n"
+            "        with self._lock:\n"
+            "            for nid, spec in self._nodes.items():\n"
+            "                if not spec.deps and self._states[nid] == NodeState.PENDING:\n"
+            "                    self._mark_ready_locked(nid)\n"
+            "                    roots.append(nid)\n"
+            "        for nid in roots:\n"
+            "            self._pool.submit(lambda n=nid: self._run_node(n))\n"
+            "\n"
+            "    # Structurally repetitive state-transition helpers (classic edit-ambiguity trap)\n"
+            "    def _mark_ready_locked(self, node_id: str) -> None:\n"
+            "        prev = self._states[node_id]\n"
+            "        if prev is None:\n"
+            "            return\n"
+            "        self._states[node_id] = NodeState.READY\n"
+            "        self._transitions.append((node_id, NodeState.READY))\n"
+            "\n"
+            "    def _mark_running_locked(self, node_id: str) -> None:\n"
+            "        prev = self._states[node_id]\n"
+            "        if prev is None:\n"
+            "            return\n"
+            "        self._states[node_id] = NodeState.RUNNING\n"
+            "        self._transitions.append((node_id, NodeState.RUNNING))\n"
+            "\n"
+            "    def _mark_done_locked(self, node_id: str) -> None:\n"
+            "        prev = self._states[node_id]\n"
+            "        if prev is None:\n"
+            "            return\n"
+            "        self._states[node_id] = NodeState.DONE\n"
+            "        self._transitions.append((node_id, NodeState.DONE))\n"
+            "        self._latch.mark_finished(node_id, notify=True)\n"
+            "        # BUG A2: invokes on_complete while holding self._lock\n"
+            "        if self._on_complete is not None:\n"
+            "            self._on_complete(node_id, NodeState.DONE)\n"
+            "\n"
+            "    def _mark_failed_locked(self, node_id: str, exc: BaseException) -> None:\n"
+            "        prev = self._states[node_id]\n"
+            "        if prev is None:\n"
+            "            return\n"
+            "        self._errors[node_id] = exc\n"
+            "        self._states[node_id] = NodeState.FAILED\n"
+            "        self._transitions.append((node_id, NodeState.FAILED))\n"
+            "        # BUG B: notify=False forgets to wake threads blocked in wait_for()\n"
+            "        self._latch.mark_finished(node_id, notify=False)\n"
+            "        # Propagate cancellation to downstream nodes, also without notifying!\n"
+            "        stack = list(self._dependents[node_id])\n"
+            "        while stack:\n"
+            "            child = stack.pop()\n"
+            "            if self._states[child] in (NodeState.PENDING, NodeState.READY):\n"
+            "                self._states[child] = NodeState.CANCELLED\n"
+            "                self._transitions.append((child, NodeState.CANCELLED))\n"
+            "                self._latch.mark_finished(child, notify=False)\n"
+            "                stack.extend(self._dependents[child])\n"
+            "\n"
+            "    def _run_node(self, node_id: str) -> None:\n"
+            "        with self._lock:\n"
+            "            if self._token.cancelled or self._states[node_id] == NodeState.CANCELLED:\n"
+            "                self._states[node_id] = NodeState.CANCELLED\n"
+            "                self._latch.mark_finished(node_id, notify=True)\n"
+            "                return\n"
+            "            self._mark_running_locked(node_id)\n"
+            "        spec = self._nodes[node_id]\n"
+            "        try:\n"
+            "            val = spec.fn()\n"
+            "        except BaseException as exc:\n"
+            "            with self._lock:\n"
+            "                self._mark_failed_locked(node_id, exc)\n"
+            "            return\n"
+            "        with self._lock:\n"
+            "            self._results[node_id] = val\n"
+            "            self._mark_done_locked(node_id)\n"
+            "        self._check_and_submit_dependents(node_id)\n"
+            "\n"
+            "    def _check_and_submit_dependents(self, completed_id: str) -> None:\n"
+            "        # BUG C: checks readiness without atomically claiming PENDING -> READY under lock!\n"
+            "        to_submit: list[str] = []\n"
+            "        for child in self._dependents[completed_id]:\n"
+            "            with self._lock:\n"
+            "                ready = (\n"
+            "                    self._states[child] == NodeState.PENDING\n"
+            "                    and all(self._states[d] == NodeState.DONE for d in self._nodes[child].deps)\n"
+            "                )\n"
+            "            if ready:\n"
+            "                with self._lock:\n"
+            "                    self._mark_ready_locked(child)\n"
+            "                to_submit.append(child)\n"
+            "        for child in to_submit:\n"
+            "            self._pool.submit(lambda n=child: self._run_node(n))\n"
+            "\n"
+            "    def shutdown(self) -> None:\n"
+            "        self._pool.shutdown()\n"
+        ),
+        "tests/test_dag.py": (
+            "import unittest\n"
+            "from dagrunner import DAGScheduler, NodeSpec, NodeState\n"
+            "\n"
+            "\n"
+            "class TestDAGSchedulerBasic(unittest.TestCase):\n"
+            "    def test_linear_chain(self) -> None:\n"
+            "        order: list[str] = []\n"
+            "        sched = DAGScheduler([\n"
+            '            NodeSpec("A", lambda: order.append("A") or 1),\n'
+            '            NodeSpec("B", lambda: order.append("B") or 2, deps=("A",)),\n'
+            '            NodeSpec("C", lambda: order.append("C") or 3, deps=("B",)),\n'
+            "        ])\n"
+            "        try:\n"
+            "            sched.start()\n"
+            '            self.assertTrue(sched.wait_for("C", timeout=2.0))\n'
+            '            self.assertEqual(order, ["A", "B", "C"])\n'
+            '            self.assertEqual(sched.status("C"), NodeState.DONE)\n'
+            "        finally:\n"
+            "            sched.shutdown()\n"
+            "\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    unittest.main()\n"
+        ),
+    }
+
+
+K8_PROMPT = (
+    "Diagnose and fix three real concurrency/lifecycle bugs in `dagrunner/` (`cancellation.py`, `scheduler.py`): "
+    "(1) AB/BA lock-ordering deadlock when `DAGScheduler.cancel()` and `CancellationToken.cancel()` run concurrently or when `on_complete` callbacks call `scheduler.status()` (never invoke external callbacks or `token.cancel()` while holding internal locks); "
+    "(2) missed `Condition.notify_all()` wakeup when an upstream node fails so downstream waiters in `wait_for(node_id, timeout=...)` hang until timeout instead of waking immediately as `FAILED`/`CANCELLED`; "
+    "(3) diamond-DAG duplicate execution race where two parent nodes finishing concurrently both submit the shared join node to the worker pool (must atomically check dependencies and transition `PENDING -> READY` under a single lock acquisition). "
+    "Add deterministic concurrency regression tests in `tests/test_dag.py` and verify with `python3 -m unittest discover -s tests -v`."
+)
+
+K8_HIDDEN_TEST = """import threading
+import time
+import unittest
+from dagrunner import CancellationToken, DAGScheduler, NodeSpec, NodeState
+
+
+class TestDAGSchedulerHidden(unittest.TestCase):
+    def test_concurrent_cancel_and_on_complete_no_deadlock(self) -> None:
+        errors: list[BaseException] = []
+        done_evt = threading.Event()
+
+        def run_case() -> None:
+            try:
+                for _ in range(15):
+                    barrier = threading.Barrier(2)
+                    tok = CancellationToken()
+                    started = threading.Event()
+                    release = threading.Event()
+
+                    def slow_root() -> int:
+                        started.set()
+                        release.wait(timeout=0.5)
+                        return 1
+
+                    seen_callbacks: list[tuple[str, NodeState]] = []
+
+                    def cb(nid: str, st: NodeState) -> None:
+                        # Re-entrant read of scheduler.status() must never deadlock!
+                        seen_callbacks.append((nid, sched.status(nid)))
+
+                    sched = DAGScheduler(
+                        [
+                            NodeSpec("A", slow_root),
+                            NodeSpec("B", lambda: 2, deps=("A",)),
+                        ],
+                        token=tok,
+                        on_complete=cb,
+                    )
+                    sched.start()
+                    started.wait(timeout=1.0)
+
+                    def t_sched_cancel() -> None:
+                        barrier.wait(timeout=1.0)
+                        sched.cancel()
+
+                    def t_tok_cancel() -> None:
+                        barrier.wait(timeout=1.0)
+                        tok.cancel()
+
+                    t1 = threading.Thread(target=t_sched_cancel, daemon=True)
+                    t2 = threading.Thread(target=t_tok_cancel, daemon=True)
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=1.0)
+                    t2.join(timeout=1.0)
+                    release.set()
+                    if t1.is_alive() or t2.is_alive():
+                        raise RuntimeError("DEADLOCK in concurrent cancel")
+                    sched.shutdown()
+                done_evt.set()
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=run_case, daemon=True)
+        worker.start()
+        worker.join(timeout=1.5)
+        self.assertFalse(worker.is_alive(), "Deadlock detected (>1.5s)")
+        self.assertEqual(errors, [])
+        self.assertTrue(done_evt.is_set())
+
+    def test_upstream_failure_wakes_downstream_waiter_immediately(self) -> None:
+        def failing_root() -> None:
+            time.sleep(0.03)
+            raise ValueError("upstream boom")
+
+        sched = DAGScheduler([
+            NodeSpec("A", failing_root),
+            NodeSpec("B", lambda: "never", deps=("A",)),
+            NodeSpec("C", lambda: "never", deps=("B",)),
+        ])
+        try:
+            t0 = time.monotonic()
+            sched.start()
+            woke = sched.wait_for("C", timeout=0.8)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(woke, "wait_for('C') timed out instead of waking on upstream failure")
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(sched.status("A"), NodeState.FAILED)
+            self.assertEqual(sched.status("B"), NodeState.CANCELLED)
+            self.assertEqual(sched.status("C"), NodeState.CANCELLED)
+        finally:
+            sched.shutdown()
+
+    def test_diamond_dag_executes_join_node_exactly_once(self) -> None:
+        for _ in range(12):
+            barrier = threading.Barrier(2)
+            join_count = 0
+            count_lock = threading.Lock()
+
+            def branch() -> int:
+                barrier.wait(timeout=1.0)
+                return 1
+
+            def join() -> int:
+                nonlocal join_count
+                with count_lock:
+                    join_count += 1
+                return join_count
+
+            sched = DAGScheduler([
+                NodeSpec("A", lambda: 0),
+                NodeSpec("B", branch, deps=("A",)),
+                NodeSpec("C", branch, deps=("A",)),
+                NodeSpec("D", join, deps=("B", "C")),
+            ], max_workers=4)
+            try:
+                sched.start()
+                self.assertTrue(sched.wait_for("D", timeout=2.0))
+                self.assertEqual(sched.status("D"), NodeState.DONE)
+                # Give any stray duplicate submission a brief moment to execute if buggy
+                time.sleep(0.01)
+                self.assertEqual(join_count, 1, f"join node executed {join_count} times instead of 1")
+            finally:
+                sched.shutdown()
+"""
+
+
+K5_FILES = _build_k5_files()
+K6_FILES = _build_k6_files()
+K7_FILES = _build_k7_files()
+K8_FILES = _build_k8_files()
+
+TASK_TIERS: dict[str, tuple[str, ...]] = {
+    "core": ("K1", "K2", "K3", "K4"),
+    "hard": ("K5", "K6", "K7", "K8"),
+    "all": ("K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8"),
+}
+
 CODING_TASKS: dict[str, dict[str, Any]] = {
     "K1": {
         "id": "K1",
@@ -1037,6 +2809,46 @@ CODING_TASKS: dict[str, dict[str, Any]] = {
         "hidden_test_path": "tests/test_hidden_k4.py",
         "hidden_test_code": K4_HIDDEN_TEST,
         "timeout_per_turn_s": 180,
+    },
+    "K5": {
+        "id": "K5",
+        "slug": "cross_module_refactor_20f",
+        "kind": "single",
+        "files": K5_FILES,
+        "prompt": K5_PROMPT,
+        "hidden_test_path": "tests/test_hidden_k5.py",
+        "hidden_test_code": K5_HIDDEN_TEST,
+        "timeout_s": 420,
+    },
+    "K6": {
+        "id": "K6",
+        "slug": "large_file_noisy_diagnostics",
+        "kind": "single",
+        "files": K6_FILES,
+        "prompt": K6_PROMPT,
+        "hidden_test_path": "tests/test_hidden_k6.py",
+        "hidden_test_code": K6_HIDDEN_TEST,
+        "timeout_s": 360,
+    },
+    "K7": {
+        "id": "K7",
+        "slug": "long_horizon_host_5turn",
+        "kind": "multiturn",
+        "files": K7_FILES,
+        "prompts": K7_PROMPTS,
+        "hidden_test_path": "tests/test_hidden_k7.py",
+        "hidden_test_code": K7_HIDDEN_TEST,
+        "timeout_per_turn_s": 240,
+    },
+    "K8": {
+        "id": "K8",
+        "slug": "concurrency_and_edit_trap",
+        "kind": "single",
+        "files": K8_FILES,
+        "prompt": K8_PROMPT,
+        "hidden_test_path": "tests/test_hidden_k8.py",
+        "hidden_test_code": K8_HIDDEN_TEST,
+        "timeout_s": 360,
     },
 }
 
@@ -1810,8 +3622,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     add_common_args(parser, "coding", work_repo=True)
     parser.add_argument(
         "--tasks",
-        default="K1,K2,K3,K4",
-        help="Comma-separated task IDs from K1,K2,K3,K4 (default: K1,K2,K3,K4)",
+        default=None,
+        help="Comma-separated task IDs from K1..K8 (overrides --tier; default: K1,K2,K3,K4)",
+    )
+    parser.add_argument(
+        "--tier",
+        choices=("core", "hard", "all"),
+        default="core",
+        help="Task tier shortcut when --tasks is omitted: core (K1-K4), hard (K5-K8), all (K1-K8)",
     )
     parser.add_argument(
         "--trials",
@@ -1822,17 +3640,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--protocol",
         default=PROTOCOL_OVERRIDE,
-        help="Override wire protocol in isolated configs (e.g. openai_responses; or PIKE_BENCH_PROTOCOL)",
+        help="Override wire protocol in isolated configs (e.g. openai_responses; auto-inferred for Codex/Responses-only models)",
     )
     parser.add_argument(
         "--include-codemode",
         action="store_true",
-        help="Also include pike_codemode and pi_codemode arms",
+        help="Also include pi_codemode arm alongside Pike's default-on codemode",
     )
     parser.add_argument(
         "--arm-filter",
+        "--arms",
+        dest="arm_filter",
         default=None,
-        help="Optional comma-separated substring filter for arm IDs (e.g. 'pike_default,pi_aligned')",
+        help="Optional comma-separated substring filter for arm IDs (e.g. 'pike_default,pi_aligned'; 'pike_codemode' aliases 'pike_default')",
     )
     parser.add_argument(
         "--summary-json",
@@ -1863,10 +3683,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[DONE] Exported coding PK HTML scorecard to {html_out}", flush=True)
         return 0
 
-    PROTOCOL_OVERRIDE = args.protocol or None
+    PROTOCOL_OVERRIDE = infer_default_protocol(
+        PROVIDER,
+        MODEL,
+        explicit_protocol=args.protocol or None,
+    )
     apply_common_args(sys.modules[__name__], args, work_repo=True)
 
-    task_ids = [t.strip().upper() for t in args.tasks.split(",") if t.strip()]
+    if args.tasks:
+        task_ids = [t.strip().upper() for t in args.tasks.split(",") if t.strip()]
+    else:
+        task_ids = list(TASK_TIERS[args.tier])
     unknown = [t for t in task_ids if t not in CODING_TASKS]
     if unknown:
         print(f"Unknown task IDs: {unknown} (valid: {list(CODING_TASKS)})", file=sys.stderr)

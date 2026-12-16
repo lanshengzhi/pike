@@ -1242,22 +1242,31 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             from scripts.bench import bench_coding
 
         arms_default = bench_coding.build_coding_arms()
-        self.assertEqual([a.arm_id for a in arms_default], ["pike_default", "pi_default", "pi_aligned"])
-        self.assertIn("+grep,+find", arms_default[2].extra_args)
+        self.assertEqual(
+            [a.arm_id for a in arms_default],
+            ["pike_default", "pike_6tools", "pi_default", "pi_aligned"],
+        )
+        self.assertEqual(arms_default[0].extra_args, ())
+        self.assertIn("codemode", arms_default[0].tools_desc)
+        self.assertEqual(arms_default[1].extra_args, ("--tools", "-codemode"))
+        self.assertIn("+grep,+find", arms_default[3].extra_args)
 
         arms_cm = bench_coding.build_coding_arms(include_codemode=True)
         self.assertEqual(
             [a.arm_id for a in arms_cm],
-            ["pike_default", "pi_default", "pi_aligned", "pike_codemode", "pi_codemode"],
+            ["pike_default", "pike_6tools", "pi_default", "pi_aligned", "pi_codemode"],
         )
+        # Backward-compatible arm filter alias: pike_codemode -> pike_default
+        arms_alias = bench_coding.build_coding_arms(include_codemode=True, arm_filter="pike_codemode,pi_codemode")
+        self.assertEqual([a.arm_id for a in arms_alias], ["pike_default", "pi_codemode"])
 
         # Trial order alternation rotates the arm sequence cleanly
         rot0 = [a.arm_id for a in bench_coding.rotate_arms_for_trial(arms_default, 0)]
         rot1 = [a.arm_id for a in bench_coding.rotate_arms_for_trial(arms_default, 1)]
         rot2 = [a.arm_id for a in bench_coding.rotate_arms_for_trial(arms_default, 2)]
-        self.assertEqual(rot0, ["pike_default", "pi_default", "pi_aligned"])
-        self.assertEqual(rot1, ["pi_default", "pi_aligned", "pike_default"])
-        self.assertEqual(rot2, ["pi_aligned", "pike_default", "pi_default"])
+        self.assertEqual(rot0, ["pike_default", "pike_6tools", "pi_default", "pi_aligned"])
+        self.assertEqual(rot1, ["pike_6tools", "pi_default", "pi_aligned", "pike_default"])
+        self.assertEqual(rot2, ["pi_default", "pi_aligned", "pike_default", "pike_6tools"])
 
         # All 4 self-contained fixtures materialize cleanly and fail their hidden graders initially
         with tempfile.TemporaryDirectory(prefix="pike-coding-fixtures-") as td:
@@ -1547,6 +1556,830 @@ class CodingBenchAndPiRepoTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(html_path.is_file())
             self.assertEqual(html_path.read_text(encoding="utf-8"), html_doc)
+
+    def test_pricing_static_codex_and_gateway_models_probe(self):
+        import http.server
+        import threading
+
+        try:
+            from bench import common as bench_common, pike_protocol
+        except ImportError:
+            from scripts.bench import common as bench_common, pike_protocol
+
+        pike_protocol._clear_gateway_models_cache()
+        tokens = {
+            "input": 1_000_000,
+            "output": 1_000_000,
+            "cache_read": 1_000_000,
+            "cache_write": 1_000_000,
+        }
+        # Static table lookup for codex/gpt-6-luna and OpenAI GPT-5 entries
+        luna_cost = pike_protocol.compute_effective_cost_usd(
+            tokens, provider="magpie", model="codex/gpt-6-luna"
+        )
+        self.assertAlmostEqual(luna_cost, 0.10 + 0.50 + 0.01 + 0.125, places=6)
+        gpt5_cost = pike_protocol.compute_effective_cost_usd(
+            tokens, provider="openai", model="gpt-5-codex"
+        )
+        self.assertAlmostEqual(gpt5_cost, 1.25 + 10.0 + 0.125 + 0.0, places=6)
+
+        # Mock local /v1/models gateway returning per-token USD strings & native_endpoints
+        hits = {"count": 0}
+        models_payload = {
+            "object": "list",
+            "data": [
+                {
+                    "id": "custom/live-per-token",
+                    "native_endpoints": ["/v1/responses"],
+                    "pricing": {
+                        "prompt": "0.0000002",
+                        "completion": "0.0000008",
+                        "input_cache_read": "0.00000002",
+                        "input_cache_write": "0.00000025",
+                    },
+                },
+                {
+                    "id": "custom/dual-endpoint",
+                    "native_endpoints": ["/v1/responses", "/v1/chat/completions"],
+                    "pricing": {
+                        "prompt": "2.0",
+                        "completion": "8.0",
+                        "input_cache_read": "0.2",
+                        "input_cache_write": "0.0",
+                    },
+                },
+            ],
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits["count"] += 1
+                body = json.dumps(models_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}/v1"
+            live_cost = pike_protocol.compute_effective_cost_usd(
+                tokens, provider="magpie", model="custom/live-per-token", base_url=base_url
+            )
+            # 0.20 + 0.80 + 0.02 + 0.25 = 1.27
+            self.assertAlmostEqual(live_cost, 1.27, places=6)
+            # Already per-1M pricing (>= 0.01) is not scaled by 1e6
+            dual_cost = pike_protocol.compute_effective_cost_usd(
+                tokens, provider="magpie", model="custom/dual-endpoint", base_url=base_url
+            )
+            self.assertAlmostEqual(dual_cost, 10.2, places=6)
+
+            # Protocol auto-alignment via /v1/models native_endpoints
+            self.assertEqual(
+                bench_common.infer_default_protocol(
+                    "magpie", "custom/live-per-token", base_url=base_url
+                ),
+                "openai_responses",
+            )
+            self.assertIsNone(
+                bench_common.infer_default_protocol(
+                    "magpie", "custom/dual-endpoint", base_url=base_url
+                )
+            )
+            # Explicit override always wins
+            self.assertEqual(
+                pike_protocol.infer_default_protocol(
+                    "magpie",
+                    "custom/live-per-token",
+                    explicit_protocol="openai_chat_completions",
+                    base_url=base_url,
+                ),
+                "openai_chat_completions",
+            )
+            # Process cache ensures /v1/models was only probed once for this URL
+            self.assertEqual(hits["count"], 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # Heuristic fallback when offline/unreachable
+        self.assertEqual(
+            pike_protocol.infer_default_protocol(
+                "magpie", "codex/gpt-6-luna", base_url="http://127.0.0.1:1/v1"
+            ),
+            "openai_responses",
+        )
+        self.assertIsNone(
+            pike_protocol.infer_default_protocol(
+                "kimi-coding", "kimi-for-coding", base_url="http://127.0.0.1:1/v1"
+            )
+        )
+
+    def test_k5_to_k8_fixtures_fail_initially_and_pass_with_reference_solutions(self):
+        import subprocess
+        import sys
+        import time
+
+        try:
+            from bench import bench_coding
+        except ImportError:
+            from scripts.bench import bench_coding
+
+        # Structural guarantees on K5-K8
+        self.assertGreaterEqual(len(bench_coding.K5_FILES), 20)
+        self.assertGreaterEqual(len(bench_coding.K6_FILES["chronokit/engine.py"].splitlines()), 2400)
+        self.assertEqual(len(bench_coding.K7_FILES), 12)
+        self.assertEqual(len(bench_coding.K7_PROMPTS), 5)
+        self.assertEqual(len(bench_coding.K8_FILES), 7)
+
+        def _apply_k5_solution(repo: Path) -> None:
+            (repo / "flowkit" / "core" / "types.py").write_text(
+                "from dataclasses import dataclass\n"
+                "from enum import Enum\n\n\n"
+                "class StepStatus(str, Enum):\n"
+                '    OK = "ok"\n'
+                '    FAILED = "failed"\n'
+                '    DUPLICATE = "duplicate"\n\n\n'
+                "@dataclass(frozen=True)\n"
+                "class Envelope:\n"
+                "    event_id: str\n"
+                "    idempotency_key: str\n"
+                "    created_ms: int\n"
+                "    currency: str\n"
+                "    amount_cents: int\n"
+                "    account: str\n"
+                "    sku: str\n"
+                "    quantity: int = 1\n\n"
+                "    def __post_init__(self) -> None:\n"
+                "        for name, val in (('created_ms', self.created_ms), ('amount_cents', self.amount_cents), ('quantity', self.quantity)):\n"
+                "            if isinstance(val, bool) or not isinstance(val, int):\n"
+                "                raise TypeError(f'{name} must be int')\n"
+                "        if not self.event_id or not self.idempotency_key:\n"
+                "            raise ValueError('event_id and idempotency_key must be non-empty')\n"
+                "        if len(self.currency) != 3 or not (self.currency.isascii() and self.currency.isalpha() and self.currency.isupper()):\n"
+                "            raise ValueError('currency must be 3 uppercase ASCII letters')\n\n\n"
+                "@dataclass(frozen=True)\n"
+                "class StepResult:\n"
+                "    status: StepStatus\n"
+                "    envelope: Envelope\n"
+                "    error_code: str | None = None\n"
+                '    detail: str = ""\n\n\n'
+                "@dataclass(frozen=True)\n"
+                "class BatchResult:\n"
+                "    committed: bool\n"
+                "    results: tuple[StepResult, ...]\n"
+                "    error_code: str | None = None\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "core" / "__init__.py").write_text(
+                "from .errors import *\n"
+                "from .ledger import StateStore\n"
+                "from .types import BatchResult, Envelope, StepResult, StepStatus\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "__init__.py").write_text(
+                "from .core.errors import (\n"
+                "    ERR_ACCOUNT_FROZEN, ERR_DUPLICATE_KEY, ERR_INSUFFICIENT_STOCK,\n"
+                "    ERR_INVALID_CURRENCY, ERR_LIMIT_EXCEEDED, ERR_NEGATIVE_AMOUNT, ERR_SETTLEMENT_REJECTED,\n"
+                ")\n"
+                "from .core.ledger import StateStore\n"
+                "from .core.types import BatchResult, Envelope, StepResult, StepStatus\n"
+                "from .pipeline.builder import build_default_pipeline\n"
+                "from .pipeline.runner import PipelineRunner\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "core" / "ledger.py").write_text(
+                "from dataclasses import dataclass, field\n"
+                "from typing import Any\n\n\n"
+                "@dataclass\n"
+                "class StateStore:\n"
+                "    balances: dict[str, int] = field(default_factory=dict)\n"
+                "    inventory: dict[str, int] = field(default_factory=dict)\n"
+                "    processed_keys: set[str] = field(default_factory=set)\n"
+                "    audit_log: list[str] = field(default_factory=list)\n\n"
+                "    def snapshot(self) -> dict[str, Any]:\n"
+                "        return {\n"
+                '            "balances": dict(self.balances),\n'
+                '            "inventory": dict(self.inventory),\n'
+                '            "processed_keys": set(self.processed_keys),\n'
+                '            "audit_log": list(self.audit_log),\n'
+                "        }\n\n"
+                "    def restore(self, snap: dict[str, Any]) -> None:\n"
+                '        self.balances = dict(snap["balances"])\n'
+                '        self.inventory = dict(snap["inventory"])\n'
+                '        self.processed_keys = set(snap["processed_keys"])\n'
+                '        self.audit_log = list(snap["audit_log"])\n',
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "adapters" / "http_adapter.py").write_text(
+                "from typing import Any\n"
+                "from ..core.types import Envelope\n\n"
+                "def parse_http_order(raw: dict[str, Any]) -> Envelope:\n"
+                "    return Envelope(\n"
+                '        event_id=str(raw["id"]),\n'
+                '        idempotency_key=str(raw.get("idempotency_key") or raw["id"]),\n'
+                '        created_ms=int(round(float(raw["timestamp"]) * 1000)),\n'
+                '        currency=str(raw["currency"]).upper(),\n'
+                '        amount_cents=int(round(float(raw["amount"]) * 100)),\n'
+                '        account=str(raw["account"]),\n'
+                '        sku=str(raw["sku"]),\n'
+                '        quantity=int(raw.get("quantity", 1)),\n'
+                "    )\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "adapters" / "queue_adapter.py").write_text(
+                "from typing import Any\n"
+                "from ..core.types import Envelope\n\n"
+                "def parse_queue_message(raw: dict[str, Any]) -> Envelope:\n"
+                "    return Envelope(\n"
+                '        event_id=str(raw["msg_id"]),\n'
+                '        idempotency_key=str(raw["idem_key"]),\n'
+                '        created_ms=int(round(float(raw["ts"]) * 1000)),\n'
+                '        currency=str(raw["ccy"]).upper(),\n'
+                '        amount_cents=int(round(float(raw["amt"]) * 100)),\n'
+                '        account=str(raw["acct"]),\n'
+                '        sku=str(raw["item"]),\n'
+                '        quantity=int(raw.get("qty", 1)),\n'
+                "    )\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "adapters" / "webhook_adapter.py").write_text(
+                "from typing import Any\n"
+                "from ..core.types import Envelope\n\n"
+                "def parse_webhook_event(raw: dict[str, Any]) -> Envelope:\n"
+                '    data = raw.get("data") or {}\n'
+                "    return Envelope(\n"
+                '        event_id=str(raw["event_id"]),\n'
+                '        idempotency_key=str(raw.get("delivery_id") or raw["event_id"]),\n'
+                '        created_ms=int(round(float(raw["sent_at"]) * 1000)),\n'
+                '        currency=str(data["currency"]).upper(),\n'
+                '        amount_cents=int(round(float(data["amount"]) * 100)),\n'
+                '        account=str(data["account"]),\n'
+                '        sku=str(data["sku"]),\n'
+                '        quantity=int(data.get("quantity", 1)),\n'
+                "    )\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "adapters" / "export_adapter.py").write_text(
+                "from typing import Any\n"
+                "from ..core.types import StepResult\n\n"
+                "def format_result(result: StepResult) -> dict[str, Any]:\n"
+                "    return {\n"
+                '        "status": result.status.value,\n'
+                '        "event_id": result.envelope.event_id,\n'
+                '        "idempotency_key": result.envelope.idempotency_key,\n'
+                '        "error_code": result.error_code,\n'
+                '        "currency": result.envelope.currency,\n'
+                '        "amount_cents": result.envelope.amount_cents,\n'
+                "    }\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "policies" / "currency_policy.py").write_text(
+                "from ..core.errors import ERR_INVALID_CURRENCY\n"
+                "from ..core.types import Envelope, StepResult, StepStatus\n\n"
+                "def check_currency(env: Envelope, allowed: set[str]) -> StepResult:\n"
+                "    if env.currency not in allowed:\n"
+                "        return StepResult(StepStatus.FAILED, env, ERR_INVALID_CURRENCY)\n"
+                "    return StepResult(StepStatus.OK, env)\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "policies" / "amount_policy.py").write_text(
+                "from ..core.errors import ERR_LIMIT_EXCEEDED, ERR_NEGATIVE_AMOUNT\n"
+                "from ..core.types import Envelope, StepResult, StepStatus\n\n"
+                "def check_amount(env: Envelope, max_cents: int) -> StepResult:\n"
+                "    if env.amount_cents <= 0:\n"
+                "        return StepResult(StepStatus.FAILED, env, ERR_NEGATIVE_AMOUNT)\n"
+                "    if env.amount_cents > max_cents:\n"
+                "        return StepResult(StepStatus.FAILED, env, ERR_LIMIT_EXCEEDED)\n"
+                "    return StepResult(StepStatus.OK, env)\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "policies" / "idempotency_policy.py").write_text(
+                "from ..core.errors import ERR_DUPLICATE_KEY\n"
+                "from ..core.ledger import StateStore\n"
+                "from ..core.types import Envelope, StepResult, StepStatus\n\n"
+                "def check_idempotency(env: Envelope, store: StateStore) -> StepResult:\n"
+                "    if env.idempotency_key in store.processed_keys:\n"
+                "        return StepResult(StepStatus.DUPLICATE, env, ERR_DUPLICATE_KEY)\n"
+                "    return StepResult(StepStatus.OK, env)\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "policies" / "account_policy.py").write_text(
+                "from ..core.errors import ERR_ACCOUNT_FROZEN\n"
+                "from ..core.types import Envelope, StepResult, StepStatus\n\n"
+                "def check_account(env: Envelope, frozen_accounts: set[str]) -> StepResult:\n"
+                "    if env.account in frozen_accounts:\n"
+                "        return StepResult(StepStatus.FAILED, env, ERR_ACCOUNT_FROZEN)\n"
+                "    return StepResult(StepStatus.OK, env)\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "policies" / "inventory_policy.py").write_text(
+                "from ..core.errors import ERR_INSUFFICIENT_STOCK\n"
+                "from ..core.ledger import StateStore\n"
+                "from ..core.types import Envelope, StepResult, StepStatus\n\n"
+                "def reserve_inventory(env: Envelope, store: StateStore) -> StepResult:\n"
+                "    if env.quantity <= 0 or store.inventory.get(env.sku, 0) < env.quantity:\n"
+                "        return StepResult(StepStatus.FAILED, env, ERR_INSUFFICIENT_STOCK)\n"
+                "    store.inventory[env.sku] = store.inventory.get(env.sku, 0) - env.quantity\n"
+                "    return StepResult(StepStatus.OK, env)\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "policies" / "settlement_policy.py").write_text(
+                "from ..core.errors import ERR_SETTLEMENT_REJECTED\n"
+                "from ..core.ledger import StateStore\n"
+                "from ..core.types import Envelope, StepResult, StepStatus\n\n"
+                "def apply_settlement(env: Envelope, store: StateStore) -> StepResult:\n"
+                "    if store.balances.get(env.account, 0) < env.amount_cents:\n"
+                "        return StepResult(StepStatus.FAILED, env, ERR_SETTLEMENT_REJECTED)\n"
+                "    store.balances[env.account] = store.balances.get(env.account, 0) - env.amount_cents\n"
+                "    store.processed_keys.add(env.idempotency_key)\n"
+                '    store.audit_log.append(f"settled:{env.event_id}:{env.amount_cents}")\n'
+                "    return StepResult(StepStatus.OK, env)\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "pipeline" / "step.py").write_text(
+                "from typing import Callable\n"
+                "from ..core.ledger import StateStore\n"
+                "from ..core.types import Envelope, StepResult\n\n"
+                "StepFn = Callable[[Envelope, StateStore], StepResult]\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "pipeline" / "runner.py").write_text(
+                "from ..core.ledger import StateStore\n"
+                "from ..core.types import BatchResult, Envelope, StepResult, StepStatus\n"
+                "from .step import StepFn\n\n\n"
+                "class PipelineRunner:\n"
+                "    def __init__(self, steps: list[StepFn]) -> None:\n"
+                "        self.steps = list(steps)\n\n"
+                "    def run_one(self, env: Envelope, store: StateStore) -> StepResult:\n"
+                "        snap = store.snapshot()\n"
+                "        last = StepResult(StepStatus.OK, env)\n"
+                "        for step in self.steps:\n"
+                "            last = step(env, store)\n"
+                "            if last.status != StepStatus.OK:\n"
+                "                if last.status == StepStatus.FAILED:\n"
+                "                    store.restore(snap)\n"
+                "                return last\n"
+                "        return last\n\n"
+                "    def run_batch(self, envelopes: list[Envelope], store: StateStore) -> BatchResult:\n"
+                "        snap = store.snapshot()\n"
+                "        results: list[StepResult] = []\n"
+                "        for env in envelopes:\n"
+                "            res = self.run_one(env, store)\n"
+                "            results.append(res)\n"
+                "            if res.status == StepStatus.FAILED:\n"
+                "                store.restore(snap)\n"
+                "                return BatchResult(committed=False, results=tuple(results), error_code=res.error_code)\n"
+                "        return BatchResult(committed=True, results=tuple(results), error_code=None)\n",
+                encoding="utf-8",
+            )
+            (repo / "flowkit" / "pipeline" / "builder.py").write_text(
+                "from ..policies.account_policy import check_account\n"
+                "from ..policies.amount_policy import check_amount\n"
+                "from ..policies.currency_policy import check_currency\n"
+                "from ..policies.idempotency_policy import check_idempotency\n"
+                "from ..policies.inventory_policy import reserve_inventory\n"
+                "from ..policies.settlement_policy import apply_settlement\n"
+                "from .runner import PipelineRunner\n\n"
+                "def build_default_pipeline(*, allowed_currencies: set[str] | None = None, max_cents: int = 1_000_000, frozen_accounts: set[str] | None = None) -> PipelineRunner:\n"
+                '    allowed = allowed_currencies or {"USD", "EUR"}\n'
+                "    frozen = frozen_accounts or set()\n"
+                "    return PipelineRunner([\n"
+                "        lambda ev, _s: check_currency(ev, allowed),\n"
+                "        lambda ev, _s: check_amount(ev, max_cents),\n"
+                "        lambda ev, _s: check_account(ev, frozen),\n"
+                "        lambda ev, st: check_idempotency(ev, st),\n"
+                "        lambda ev, st: reserve_inventory(ev, st),\n"
+                "        lambda ev, st: apply_settlement(ev, st),\n"
+                "    ])\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_flowkit.py").write_text(
+                "import unittest\n"
+                "from flowkit import StateStore, StepStatus, build_default_pipeline\n"
+                "from flowkit.adapters import format_result, parse_http_order\n\n"
+                "class TestFlowkitBasic(unittest.TestCase):\n"
+                "    def test_single_http_order(self) -> None:\n"
+                '        store = StateStore(balances={"alice": 5000}, inventory={"sku1": 3})\n'
+                "        runner = build_default_pipeline()\n"
+                '        ev = parse_http_order({"id": "e1", "idempotency_key": "k1", "timestamp": 1700000000.5, "currency": "USD", "amount": 12.50, "account": "alice", "sku": "sku1", "quantity": 1})\n'
+                "        res = runner.run_one(ev, store)\n"
+                "        self.assertEqual(res.status, StepStatus.OK)\n"
+                '        self.assertEqual(format_result(res)["event_id"], "e1")\n',
+                encoding="utf-8",
+            )
+
+        def _apply_k6_solution(repo: Path) -> None:
+            p = repo / "chronokit" / "engine.py"
+            src = p.read_text(encoding="utf-8")
+            src = src.replace(
+                "for v in range(start, end, step):",
+                "for v in range(start, end + 1, step):",
+                1,
+            )
+            src = src.replace(
+                "    total = 0\n"
+                "    # BUG 2: sums each clipped window independently without merging overlapping intervals\n"
+                "    for w_start, w_end in windows:\n"
+                "        lo = max(start_min, w_start)\n"
+                "        hi = min(end_min, w_end)\n"
+                "        if hi > lo:\n"
+                "            total += hi - lo\n"
+                "    return total",
+                "    clipped = []\n"
+                "    for w_start, w_end in windows:\n"
+                "        lo = max(start_min, w_start)\n"
+                "        hi = min(end_min, w_end)\n"
+                "        if hi > lo:\n"
+                "            clipped.append((lo, hi))\n"
+                "    if not clipped:\n"
+                "        return 0\n"
+                "    clipped.sort()\n"
+                "    merged_lo, merged_hi = clipped[0]\n"
+                "    total = 0\n"
+                "    for lo, hi in clipped[1:]:\n"
+                "        if lo <= merged_hi:\n"
+                "            merged_hi = max(merged_hi, hi)\n"
+                "        else:\n"
+                "            total += merged_hi - merged_lo\n"
+                "            merged_lo, merged_hi = lo, hi\n"
+                "    total += merged_hi - merged_lo\n"
+                "    return total",
+                1,
+            )
+            src = src.replace(
+                "matched.sort(key=lambda r: (r.priority, r.specificity, r.rule_id))",
+                "matched.sort(key=lambda r: (r.priority, -r.specificity, r.rule_id))",
+                1,
+            )
+            src = src.replace(
+                "        if hour >= 24:\n"
+                "            # BUG 4: resets hour to 0 without incrementing day!\n"
+                "            hour = 0\n"
+                "            return TimePoint(day, sorted_hours[0], sorted_mins[0]).to_total_minutes()",
+                "        if hour >= 24:\n"
+                "            day += 1\n"
+                "            hour = 0\n"
+                "            return TimePoint(day, sorted_hours[0], sorted_mins[0]).to_total_minutes()",
+                1,
+            )
+            p.write_text(src, encoding="utf-8")
+
+        def _apply_k7_solution(repo: Path) -> None:
+            (repo / "storekit" / "wal.py").write_text(
+                "from pathlib import Path\n"
+                "from typing import Any\n"
+                "from .codec import decode_record_at, encode_record\n"
+                "from .errors import CorruptRecordError\n\n\n"
+                "class WriteAheadLog:\n"
+                "    def __init__(self, path: Path) -> None:\n"
+                "        self.path = path\n"
+                "        self.path.parent.mkdir(parents=True, exist_ok=True)\n"
+                "        if not self.path.exists():\n"
+                '            self.path.write_bytes(b"")\n\n'
+                "    def append(self, record: dict[str, Any]) -> None:\n"
+                '        with open(self.path, "ab") as f:\n'
+                "            f.write(encode_record(record))\n"
+                "            f.flush()\n\n"
+                "    def replay(self) -> list[dict[str, Any]]:\n"
+                "        buf = self.path.read_bytes()\n"
+                "        records: list[dict[str, Any]] = []\n"
+                "        offset = 0\n"
+                "        while offset < len(buf):\n"
+                "            try:\n"
+                "                rec, next_off = decode_record_at(buf, offset)\n"
+                "            except CorruptRecordError:\n"
+                '                with open(self.path, "r+b") as f:\n'
+                "                    f.truncate(offset)\n"
+                "                break\n"
+                "            records.append(rec)\n"
+                "            offset = next_off\n"
+                "        return records\n\n"
+                "    def reset(self) -> None:\n"
+                '        self.path.write_bytes(b"")\n',
+                encoding="utf-8",
+            )
+            (repo / "storekit" / "manifest.py").write_text(
+                "import json\n"
+                "import os\n"
+                "from dataclasses import dataclass, field\n"
+                "from pathlib import Path\n\n\n"
+                "@dataclass\n"
+                "class Manifest:\n"
+                "    segments: list[str] = field(default_factory=list)\n"
+                "    next_seg_id: int = 1\n"
+                "    last_seq: int = 0\n\n"
+                "    @classmethod\n"
+                "    def load(cls, path: Path) -> 'Manifest':\n"
+                "        if not path.is_file():\n"
+                "            return cls()\n"
+                '        data = json.loads(path.read_text(encoding="utf-8"))\n'
+                '        return cls(segments=list(data.get("segments") or []), next_seg_id=int(data.get("next_seg_id", 1)), last_seq=int(data.get("last_seq", 0)))\n\n'
+                "    def save(self, path: Path) -> None:\n"
+                '        payload = {"segments": self.segments, "next_seg_id": self.next_seg_id, "last_seq": self.last_seq}\n'
+                '        tmp_path = Path(f"{path}.tmp")\n'
+                '        with open(tmp_path, "w", encoding="utf-8") as f:\n'
+                '            f.write(json.dumps(payload, indent=2) + "\\n")\n'
+                "            f.flush()\n"
+                "            os.fsync(f.fileno())\n"
+                "        os.replace(tmp_path, path)\n",
+                encoding="utf-8",
+            )
+            (repo / "storekit" / "compactor.py").write_text(
+                "from pathlib import Path\n"
+                "from .memtable import VersionedEntry\n"
+                "from .segment import SegmentReader, SegmentWriter\n\n\n"
+                "def compact_segments(\n"
+                "    data_dir: Path,\n"
+                "    seg_names: list[str],\n"
+                "    out_path: Path,\n"
+                "    *,\n"
+                "    active_snapshot_seqs: list[int] | None = None,\n"
+                ") -> list[VersionedEntry]:\n"
+                "    by_key: dict[str, list[VersionedEntry]] = {}\n"
+                "    for name in seg_names:\n"
+                "        for entry in SegmentReader(data_dir / name).read_all():\n"
+                "            by_key.setdefault(entry.key, []).append(entry)\n"
+                "    snap_seqs = sorted(active_snapshot_seqs or [])\n"
+                "    min_snap = snap_seqs[0] if snap_seqs else None\n"
+                "    kept: list[VersionedEntry] = []\n"
+                "    for key in sorted(by_key):\n"
+                "        versions = sorted(by_key[key], key=lambda e: e.seq)\n"
+                "        if min_snap is None:\n"
+                "            latest = versions[-1]\n"
+                "            if latest.value is not None:\n"
+                "                kept.append(latest)\n"
+                "            continue\n"
+                "        keep_seqs: set[int] = set()\n"
+                "        for s in snap_seqs:\n"
+                "            vis = [v for v in versions if v.seq <= s]\n"
+                "            if vis:\n"
+                "                keep_seqs.add(vis[-1].seq)\n"
+                "        latest = versions[-1]\n"
+                "        if latest.value is not None or latest.seq > min_snap:\n"
+                "            keep_seqs.add(latest.seq)\n"
+                "        for v in versions:\n"
+                "            if v.seq in keep_seqs:\n"
+                "                kept.append(v)\n"
+                "    SegmentWriter.write(out_path, kept)\n"
+                "    return kept\n",
+                encoding="utf-8",
+            )
+            (repo / "storekit" / "store.py").write_text(
+                "from pathlib import Path\n"
+                "from .compactor import compact_segments\n"
+                "from .manifest import Manifest\n"
+                "from .memtable import MemTable, VersionedEntry\n"
+                "from .segment import SegmentReader, SegmentWriter\n"
+                "from .snapshot import Snapshot, SnapshotManager\n"
+                "from .wal import WriteAheadLog\n\n\n"
+                "class KVStore:\n"
+                "    def __init__(self, data_dir: str | Path) -> None:\n"
+                "        self.data_dir = Path(data_dir)\n"
+                "        self.data_dir.mkdir(parents=True, exist_ok=True)\n"
+                '        self.manifest_path = self.data_dir / "manifest.json"\n'
+                '        tmp_manifest = Path(f"{self.manifest_path}.tmp")\n'
+                "        if tmp_manifest.exists():\n"
+                "            tmp_manifest.unlink()\n"
+                '        self.wal = WriteAheadLog(self.data_dir / "wal.log")\n'
+                "        self.manifest = Manifest.load(self.manifest_path)\n"
+                "        self.mem = MemTable()\n"
+                "        self.snapshots = SnapshotManager()\n"
+                "        self.seq = self.manifest.last_seq\n"
+                "        self._gc_segments()\n"
+                "        self._recover()\n\n"
+                "    def _recover(self) -> None:\n"
+                "        for rec in self.wal.replay():\n"
+                '            op = rec.get("op")\n'
+                '            key = str(rec["key"])\n'
+                '            seq = int(rec.get("seq", self.seq + 1))\n'
+                "            if seq > self.seq:\n"
+                "                self.seq = seq\n"
+                '            if op == "put":\n'
+                '                self.mem.put(key, str(rec["value"]), seq)\n'
+                '            elif op == "delete":\n'
+                "                self.mem.delete(key, seq)\n\n"
+                "    def _gc_segments(self) -> None:\n"
+                "        live = set(self.manifest.segments) | self.snapshots.pinned_segment_names()\n"
+                '        for p in self.data_dir.glob("*.seg"):\n'
+                "            if p.name not in live:\n"
+                "                p.unlink(missing_ok=True)\n\n"
+                "    def put(self, key: str, value: str) -> int:\n"
+                "        self.seq += 1\n"
+                '        self.wal.append({"op": "put", "key": key, "value": value, "seq": self.seq})\n'
+                "        self.mem.put(key, value, self.seq)\n"
+                "        return self.seq\n\n"
+                "    def delete(self, key: str) -> int:\n"
+                "        self.seq += 1\n"
+                '        self.wal.append({"op": "delete", "key": key, "seq": self.seq})\n'
+                "        self.mem.delete(key, self.seq)\n"
+                "        return self.seq\n\n"
+                "    def create_snapshot(self) -> Snapshot:\n"
+                "        return self.snapshots.create(self.seq, tuple(self.manifest.segments))\n\n"
+                "    def release_snapshot(self, snap: Snapshot) -> None:\n"
+                "        self.snapshots.release(snap)\n"
+                "        self._gc_segments()\n\n"
+                "    def _all_entries(self) -> list[VersionedEntry]:\n"
+                "        entries: list[VersionedEntry] = []\n"
+                "        for seg_name in self.manifest.segments:\n"
+                "            entries.extend(SegmentReader(self.data_dir / seg_name).read_all())\n"
+                "        entries.extend(self.mem.all_entries())\n"
+                "        return entries\n\n"
+                "    def read_at(self, key: str, seq: int) -> str | None:\n"
+                "        best: VersionedEntry | None = None\n"
+                "        for entry in self._all_entries():\n"
+                "            if entry.key == key and entry.seq <= seq and (best is None or entry.seq >= best.seq):\n"
+                "                best = entry\n"
+                "        return best.value if best is not None else None\n\n"
+                "    def get(self, key: str) -> str | None:\n"
+                "        return self.read_at(key, self.seq)\n\n"
+                "    def scan_prefix(self, prefix: str, *, seq: int | None = None, limit: int | None = None) -> list[tuple[str, str]]:\n"
+                "        eff_seq = self.seq if seq is None else seq\n"
+                "        best_by_key: dict[str, VersionedEntry] = {}\n"
+                "        for entry in self._all_entries():\n"
+                "            if entry.seq <= eff_seq and entry.key.startswith(prefix):\n"
+                "                prev = best_by_key.get(entry.key)\n"
+                "                if prev is None or entry.seq >= prev.seq:\n"
+                "                    best_by_key[entry.key] = entry\n"
+                "        out = [(k, best_by_key[k].value) for k in sorted(best_by_key) if best_by_key[k].value is not None]\n"
+                "        return out[:limit] if limit is not None else out\n\n"
+                "    def flush(self) -> str | None:\n"
+                "        entries = self.mem.all_entries()\n"
+                "        if not entries:\n"
+                "            return None\n"
+                '        seg_name = f"seg_{self.manifest.next_seg_id:06d}.seg"\n'
+                "        self.manifest.next_seg_id += 1\n"
+                "        SegmentWriter.write(self.data_dir / seg_name, entries)\n"
+                "        self.manifest.segments.append(seg_name)\n"
+                "        self.manifest.last_seq = self.seq\n"
+                "        self.manifest.save(self.manifest_path)\n"
+                "        self.mem.clear()\n"
+                "        self.wal.reset()\n"
+                "        return seg_name\n\n"
+                "    def compact(self) -> str | None:\n"
+                "        self.flush()\n"
+                "        if not self.manifest.segments:\n"
+                "            return None\n"
+                '        out_name = f"seg_{self.manifest.next_seg_id:06d}.seg"\n'
+                "        self.manifest.next_seg_id += 1\n"
+                "        snap_seqs = [s.seq for s in self.snapshots.active_snapshots()]\n"
+                "        compact_segments(self.data_dir, self.manifest.segments, self.data_dir / out_name, active_snapshot_seqs=snap_seqs)\n"
+                "        self.manifest.segments = [out_name]\n"
+                "        self.manifest.last_seq = self.seq\n"
+                "        self.manifest.save(self.manifest_path)\n"
+                "        self._gc_segments()\n"
+                "        return out_name\n",
+                encoding="utf-8",
+            )
+
+        def _apply_k8_solution(repo: Path) -> None:
+            cancel_p = repo / "dagrunner" / "cancellation.py"
+            cancel_src = cancel_p.read_text(encoding="utf-8")
+            cancel_src = cancel_src.replace(
+                "        with self._lock:\n"
+                "            if self._cancelled:\n"
+                "                return\n"
+                "            self._cancelled = True\n"
+                "            cbs = list(self._callbacks)\n"
+                "            # BUG A helper: invokes callbacks while holding token._lock\n"
+                "            for cb in cbs:\n"
+                "                cb()",
+                "        with self._lock:\n"
+                "            if self._cancelled:\n"
+                "                return\n"
+                "            self._cancelled = True\n"
+                "            cbs = list(self._callbacks)\n"
+                "        for cb in cbs:\n"
+                "            cb()",
+                1,
+            )
+            cancel_p.write_text(cancel_src, encoding="utf-8")
+
+            sched_p = repo / "dagrunner" / "scheduler.py"
+            sched_src = sched_p.read_text(encoding="utf-8")
+            sched_src = sched_src.replace(
+                "    def cancel(self) -> None:\n"
+                "        # BUG A: holds self._lock while calling self._token.cancel() -> AB/BA deadlock!\n"
+                "        with self._lock:\n"
+                "            self._token.cancel()",
+                "    def cancel(self) -> None:\n"
+                "        self._token.cancel()",
+                1,
+            )
+            sched_src = sched_src.replace(
+                "        self._latch.mark_finished(node_id, notify=True)\n"
+                "        # BUG A2: invokes on_complete while holding self._lock\n"
+                "        if self._on_complete is not None:\n"
+                "            self._on_complete(node_id, NodeState.DONE)",
+                "        self._latch.mark_finished(node_id, notify=True)",
+                1,
+            )
+            sched_src = sched_src.replace(
+                "        with self._lock:\n"
+                "            self._results[node_id] = val\n"
+                "            self._mark_done_locked(node_id)\n"
+                "        self._check_and_submit_dependents(node_id)",
+                "        with self._lock:\n"
+                "            self._results[node_id] = val\n"
+                "            self._mark_done_locked(node_id)\n"
+                "        if self._on_complete is not None:\n"
+                "            self._on_complete(node_id, NodeState.DONE)\n"
+                "        self._check_and_submit_dependents(node_id)",
+                1,
+            )
+            sched_src = sched_src.replace(
+                "self._latch.mark_finished(node_id, notify=False)",
+                "self._latch.mark_finished(node_id, notify=True)",
+                1,
+            )
+            sched_src = sched_src.replace(
+                "self._latch.mark_finished(child, notify=False)",
+                "self._latch.mark_finished(child, notify=True)",
+                1,
+            )
+            sched_src = sched_src.replace(
+                "        for child in self._dependents[completed_id]:\n"
+                "            with self._lock:\n"
+                "                ready = (\n"
+                "                    self._states[child] == NodeState.PENDING\n"
+                "                    and all(self._states[d] == NodeState.DONE for d in self._nodes[child].deps)\n"
+                "                )\n"
+                "            if ready:\n"
+                "                with self._lock:\n"
+                "                    self._mark_ready_locked(child)\n"
+                "                to_submit.append(child)",
+                "        with self._lock:\n"
+                "            for child in self._dependents[completed_id]:\n"
+                "                if (\n"
+                "                    self._states[child] == NodeState.PENDING\n"
+                "                    and all(self._states[d] == NodeState.DONE for d in self._nodes[child].deps)\n"
+                "                ):\n"
+                "                    self._mark_ready_locked(child)\n"
+                "                    to_submit.append(child)",
+                1,
+            )
+            sched_p.write_text(sched_src, encoding="utf-8")
+
+        solvers = {
+            "K5": _apply_k5_solution,
+            "K6": _apply_k6_solution,
+            "K7": _apply_k7_solution,
+            "K8": _apply_k8_solution,
+        }
+
+        with tempfile.TemporaryDirectory(prefix="pike-hard-k5-k8-") as td:
+            for tid, apply_fn in solvers.items():
+                repo_dir = bench_coding.materialize_coding_fixture(tid, Path(td) / tid)
+
+                # Verify K6 own test output exceeds 85 KiB before fix
+                if tid == "K6":
+                    noisy = subprocess.run(
+                        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+                        cwd=repo_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    total_bytes = len((noisy.stdout + noisy.stderr).encode("utf-8"))
+                    self.assertGreater(total_bytes, 85 * 1024, f"K6 noisy test output too small: {total_bytes} bytes")
+                    self.assertNotEqual(noisy.returncode, 0)
+
+                # 1. Unfixed fixture must fail hidden tests cleanly and quickly
+                t0 = time.monotonic()
+                before = bench_coding.grade_coding_workspace(tid, repo_dir)
+                elapsed_before = time.monotonic() - t0
+                self.assertFalse(before["passed"], f"{tid} unfixed fixture unexpectedly passed")
+                self.assertNotEqual(before["hidden_tests_rc"], 0, f"{tid} hidden tests should fail initially")
+                if tid == "K6":
+                    self.assertNotEqual(before["own_tests_rc"], 0)
+                else:
+                    self.assertEqual(before["own_tests_rc"], 0, f"{tid} baseline own tests should pass initially")
+                self.assertLess(elapsed_before, 5.0, f"{tid} initial grading too slow ({elapsed_before:.2f}s)")
+
+                # 2. Applying reference solution must pass both own and hidden tests in <3s
+                apply_fn(repo_dir)
+                t1 = time.monotonic()
+                after = bench_coding.grade_coding_workspace(tid, repo_dir)
+                elapsed_after = time.monotonic() - t1
+                self.assertEqual(
+                    after["own_tests_rc"],
+                    0,
+                    f"{tid} own tests failed after reference fix:\n{after['own_tests_tail']}",
+                )
+                self.assertEqual(
+                    after["hidden_tests_rc"],
+                    0,
+                    f"{tid} hidden tests failed after reference fix:\n{after['hidden_tests_tail']}",
+                )
+                self.assertTrue(after["passed"])
+                self.assertLess(elapsed_after, 3.0, f"{tid} fixed grading too slow ({elapsed_after:.2f}s)")
 
 
 if __name__ == "__main__":

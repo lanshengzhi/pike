@@ -6,6 +6,8 @@ import json
 import math
 import os
 import re
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -848,7 +850,13 @@ MODEL_LIST_PRICING_PER_M: dict[str, dict[str, float]] = {
     "kimi-coding/k3.1-pro": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 0.0},
     "anthropic/claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
     "anthropic/claude-opus-4-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
+    "codex/gpt-6-luna": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},
+    "openai/gpt-5": {"input": 1.25, "output": 10.0, "cache_read": 0.125, "cache_write": 0.0},
+    "openai/gpt-5-codex": {"input": 1.25, "output": 10.0, "cache_read": 0.125, "cache_write": 0.0},
 }
+
+_GATEWAY_MODELS_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
+_DEFAULT_MAGPIE_BASE_URL = "http://127.0.0.1:3425/v1"
 
 _PI_OAUTH_PROVIDER_PROFILES: dict[str, dict[str, Any]] = {
     "kimi-coding": {
@@ -907,22 +915,211 @@ def compute_pass_pow_k(n: int, c: int, k: int) -> float:
     return round(p**k, 4)
 
 
-def _lookup_model_pricing(provider: str, model: str) -> dict[str, float] | None:
-    """Resolve list pricing by exact catalog key, model key, or gateway-stripped basename."""
+def _clear_gateway_models_cache() -> None:
+    """Clear the process-level /v1/models metadata cache (primarily for unit tests)."""
+    _GATEWAY_MODELS_CACHE.clear()
+
+
+def _normalize_models_endpoint(base_url: str) -> str:
+    clean = base_url.strip().rstrip("/")
+    if not clean:
+        return ""
+    if clean.endswith("/v1/models"):
+        return clean
+    if clean.endswith("/v1"):
+        return f"{clean}/models"
+    return f"{clean}/v1/models"
+
+
+def _resolve_provider_base_url(provider: str, base_url: str | None = None) -> str | None:
+    """Resolve a provider's gateway base URL from explicit arg, env, config.json, or magpie default."""
+    if base_url and base_url.strip():
+        return base_url.strip()
+    env_url = os.environ.get("PIKE_BENCH_BASE_URL", "").strip()
+    if env_url:
+        return env_url
+    prov = provider.strip()
+    if prov:
+        candidates: list[Path] = []
+        agent_dir = os.environ.get("PIKE_AGENT_DIR", "").strip()
+        if agent_dir:
+            candidates.append(Path(agent_dir) / "config.json")
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg_cfg:
+            candidates.append(Path(xdg_cfg) / "pike" / "config.json")
+        candidates.append(Path.home() / ".config" / "pike" / "config.json")
+        for cfg_path in candidates:
+            if not cfg_path.is_file():
+                continue
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                prov_obj = (cfg.get("providers") or {}).get(prov) if isinstance(cfg, dict) else None
+                if isinstance(prov_obj, dict) and prov_obj.get("base_url"):
+                    return str(prov_obj["base_url"]).strip()
+            except (OSError, json.JSONDecodeError):
+                continue
+    if prov == "magpie":
+        return _DEFAULT_MAGPIE_BASE_URL
+    return None
+
+
+def resolve_gateway_models_metadata(
+    base_url: str | None,
+    *,
+    timeout_s: float = 1.5,
+) -> dict[str, dict[str, Any]]:
+    """Probe a gateway's `/v1/models` endpoint once per process, failing open silently when unreachable."""
+    if not base_url or not base_url.strip():
+        return {}
+    endpoint = _normalize_models_endpoint(base_url)
+    if not endpoint:
+        return {}
+    if endpoint in _GATEWAY_MODELS_CACHE:
+        return _GATEWAY_MODELS_CACHE[endpoint]
+
+    models_map: dict[str, dict[str, Any]] = {}
+    try:
+        req = urllib.request.Request(endpoint, headers={"Accept": "application/json"}, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        entries = payload.get("data") if isinstance(payload, dict) else payload
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("id"):
+                    models_map[str(entry["id"])] = entry
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+        models_map = {}
+
+    _GATEWAY_MODELS_CACHE[endpoint] = models_map
+    return models_map
+
+
+def _match_gateway_model_entry(
+    models_map: dict[str, dict[str, Any]],
+    provider: str,
+    model: str,
+) -> dict[str, Any] | None:
+    if not models_map or not model:
+        return None
+    prov_clean = provider.strip()
+    model_clean = model.strip()
+    for key in (model_clean, f"{prov_clean}/{model_clean}" if prov_clean else model_clean):
+        if key in models_map:
+            return models_map[key]
+    basename = model_clean.rsplit("/", 1)[-1]
+    if basename and basename in models_map:
+        return models_map[basename]
+    return None
+
+
+def _parse_gateway_pricing_entry(entry: dict[str, Any]) -> dict[str, float] | None:
+    """Convert gateway `/v1/models` pricing dict (per-token or per-1M USD) into per-1M USD rates."""
+    pricing = entry.get("pricing")
+    if not isinstance(pricing, dict):
+        return None
+
+    def _to_float(keys: tuple[str, ...], default: float | None = None) -> float | None:
+        for k in keys:
+            val = pricing.get(k)
+            if val is None or val == "":
+                continue
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return None
+        return default
+
+    prompt = _to_float(("prompt", "input"))
+    completion = _to_float(("completion", "output"))
+    if prompt is None and completion is None:
+        return None
+    inp = float(prompt or 0.0)
+    outp = float(completion or 0.0)
+    cr = float(_to_float(("input_cache_read", "cache_read", "cacheRead"), 0.0) or 0.0)
+    cw = float(_to_float(("input_cache_write", "cache_write", "cacheWrite"), 0.0) or 0.0)
+    if inp < 0 or outp < 0 or cr < 0 or cw < 0:
+        return None
+
+    # Guard heuristic: per-token USD values (e.g. "0.0000001" == $0.10 / 1M) are < 0.01.
+    scale = 1_000_000.0 if (inp < 0.01 and outp < 0.01) or (prompt is not None and inp < 0.01) else 1.0
+    return {
+        "input": round(inp * scale, 6),
+        "output": round(outp * scale, 6),
+        "cache_read": round(cr * scale, 6),
+        "cache_write": round(cw * scale, 6),
+    }
+
+
+def _lookup_model_pricing(
+    provider: str,
+    model: str,
+    *,
+    base_url: str | None = None,
+) -> dict[str, float] | None:
+    """Resolve list pricing via explicit gateway `/v1/models`, static catalog, or inferred gateway probe."""
     provider_clean = provider.strip()
     model_clean = model.strip()
     if not model_clean:
         return None
+
+    if base_url is not None:
+        models_map = resolve_gateway_models_metadata(base_url)
+        entry = _match_gateway_model_entry(models_map, provider_clean, model_clean)
+        if entry is not None:
+            parsed = _parse_gateway_pricing_entry(entry)
+            if parsed is not None:
+                return parsed
+
     for candidate in (f"{provider_clean}/{model_clean}" if provider_clean else model_clean, model_clean):
         if candidate in MODEL_LIST_PRICING_PER_M:
             return MODEL_LIST_PRICING_PER_M[candidate]
     basename = model_clean.rsplit("/", 1)[-1]
-    if not basename:
+    if basename:
+        for suffix in (f"/{model_clean}", f"/{basename}"):
+            for catalog_key, pricing in MODEL_LIST_PRICING_PER_M.items():
+                if catalog_key.endswith(suffix) or catalog_key == basename:
+                    return pricing
+
+    if base_url is None:
+        inferred_url = _resolve_provider_base_url(provider_clean)
+        if inferred_url:
+            models_map = resolve_gateway_models_metadata(inferred_url)
+            entry = _match_gateway_model_entry(models_map, provider_clean, model_clean)
+            if entry is not None:
+                parsed = _parse_gateway_pricing_entry(entry)
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def infer_default_protocol(
+    provider: str,
+    model: str,
+    explicit_protocol: str | None = None,
+    base_url: str | None = None,
+) -> str | None:
+    """Select wire protocol automatically when a model requires native OpenAI Responses."""
+    if explicit_protocol is not None and str(explicit_protocol).strip():
+        return str(explicit_protocol).strip()
+
+    model_clean = model.strip()
+    if not model_clean:
         return None
-    for suffix in (f"/{model_clean}", f"/{basename}"):
-        for catalog_key, pricing in MODEL_LIST_PRICING_PER_M.items():
-            if catalog_key.endswith(suffix) or catalog_key == basename:
-                return pricing
+
+    eff_base_url = _resolve_provider_base_url(provider, base_url=base_url)
+    if eff_base_url:
+        models_map = resolve_gateway_models_metadata(eff_base_url)
+        entry = _match_gateway_model_entry(models_map, provider, model_clean)
+        if entry is not None:
+            endpoints = entry.get("native_endpoints")
+            if isinstance(endpoints, list):
+                ep_set = {str(e).strip() for e in endpoints}
+                if "/v1/responses" in ep_set and "/v1/chat/completions" not in ep_set:
+                    return "openai_responses"
+
+    lowered = model_clean.lower()
+    if lowered.startswith("codex/") or "codex" in lowered:
+        return "openai_responses"
     return None
 
 
@@ -930,11 +1127,13 @@ def compute_effective_cost_usd(
     tokens: dict[str, Any] | None,
     provider: str = "",
     model: str = "",
+    *,
+    base_url: str | None = None,
 ) -> float | None:
     """Estimate cache-aware list-price USD cost from token counts for Harness Tax comparisons."""
     if not isinstance(tokens, dict):
         return None
-    pricing = _lookup_model_pricing(provider, model)
+    pricing = _lookup_model_pricing(provider, model, base_url=base_url)
     if pricing is None:
         return None
     inp = int(tokens.get("input", 0) or 0)

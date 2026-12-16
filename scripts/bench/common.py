@@ -10,8 +10,28 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+try:
+    from .pike_protocol import infer_default_protocol
+except ImportError:  # Direct script execution
+    from pike_protocol import infer_default_protocol  # type: ignore[no-redef]
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PI_FLAVORS = ("auto", "node", "bun")
+
+__all__ = [
+    "PI_FLAVORS",
+    "REPO_ROOT",
+    "add_common_args",
+    "apply_common_args",
+    "default_pi_bin",
+    "default_pi_repo",
+    "default_pike_bin",
+    "detect_pi_flavor",
+    "infer_default_protocol",
+    "isolate_home",
+    "resolve_pi_target",
+    "temporary_root",
+]
 
 
 def default_pike_bin() -> str:
