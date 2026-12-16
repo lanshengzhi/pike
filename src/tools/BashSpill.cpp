@@ -42,6 +42,12 @@ constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kCopyBufferBytes = std::size_t{64} * 1024U;
 constexpr std::uint64_t kLineAlignScanBytes = 64ULL * 1024U;
 constexpr std::size_t kSpillHeadTailBudgetBytes = std::size_t{6} * 1024U;
+constexpr std::size_t kSpillDiagnosticMaxBytes = std::size_t{2} * 1024U;
+constexpr std::size_t kDiagnosticContextLinesBefore = 2U;
+constexpr std::size_t kDiagnosticContextBeforeMaxBytes = 256U;
+constexpr std::size_t kDiagnosticReadChunkBytes = std::size_t{64} * 1024U;
+constexpr std::size_t kDiagnosticSingleLineReadCapBytes =
+    std::size_t{16} * 1024U;
 constexpr std::size_t kMaxRecycledLineCapacity = std::size_t{4} * 1024U;
 constexpr std::size_t kMaxSanitizerPendingLineBytes = std::size_t{16} * 1024U;
 constexpr std::size_t kMaxCsiBytes = 256U;
@@ -357,16 +363,18 @@ read_kernel::CodepointSlice SliceUtf8SuffixToBudget(
   };
 }
 
-constexpr std::array<std::string_view, 11> kErrorAnchorMarkers{{
+constexpr std::array<std::string_view, 13> kErrorAnchorMarkers{{
     "error:",
     "ERROR:",
     "FAILED",
     "FAIL:",
     "Assertion ",
+    "AssertionError",
     "Traceback (most recent call last):",
     "panic:",
     "panicked at ",
     "Segmentation fault",
+    "undefined reference to",
     "AddressSanitizer",
     "UndefinedBehaviorSanitizer",
 }};
@@ -381,8 +389,8 @@ bool LooksLikeErrorAnchorLine(std::string_view line) noexcept {
   return false;
 }
 
-std::optional<std::uint64_t> FindFirstErrorLineInSpan(
-    std::string_view text, std::uint64_t start_line_1based) noexcept {
+[[nodiscard]] std::optional<std::size_t> FindFirstErrorByteInSpan(
+    std::string_view text) noexcept {
   if (text.empty()) return std::nullopt;
   std::size_t earliest = std::string_view::npos;
   for (const std::string_view marker : kErrorAnchorMarkers) {
@@ -395,7 +403,276 @@ std::optional<std::uint64_t> FindFirstErrorLineInSpan(
     }
   }
   if (earliest == std::string_view::npos) return std::nullopt;
-  return start_line_1based + CountNewlinesFast(text.substr(0U, earliest));
+  return earliest;
+}
+
+std::optional<std::uint64_t> FindFirstErrorLineInSpan(
+    std::string_view text, std::uint64_t start_line_1based) noexcept {
+  const std::optional<std::size_t> earliest = FindFirstErrorByteInSpan(text);
+  if (!earliest.has_value()) return std::nullopt;
+  return start_line_1based + CountNewlinesFast(text.substr(0U, *earliest));
+}
+
+struct DiagnosticExcerpt {
+  std::uint64_t first_line{0};
+  std::uint64_t last_line{0};
+  std::string text{};
+};
+
+// Extracts a line-aligned, UTF-8-safe excerpt (<= kSpillDiagnosticMaxBytes)
+// centered on the first error marker inside `omitted`. Returns std::nullopt
+// when no error marker is present.
+[[nodiscard]] std::optional<DiagnosticExcerpt> ExtractDiagnosticExcerpt(
+    std::string_view omitted, std::uint64_t omitted_start_line,
+    bool start_is_line_aligned, bool end_is_line_aligned) {
+  const std::optional<std::size_t> err_pos = FindFirstErrorByteInSpan(omitted);
+  if (!err_pos.has_value()) return std::nullopt;
+
+  const std::size_t prev_nl = omitted.rfind('\n', *err_pos);
+  const std::size_t err_line_start =
+      prev_nl == std::string_view::npos ? 0U : (prev_nl + 1U);
+  const std::size_t next_nl = omitted.find('\n', *err_pos);
+  const std::size_t err_line_end =
+      next_nl == std::string_view::npos ? omitted.size() : (next_nl + 1U);
+  const std::size_t err_line_len = err_line_end - err_line_start;
+
+  if (err_line_len > kSpillDiagnosticMaxBytes) {
+    const std::string_view line_sv =
+        omitted.substr(err_line_start, err_line_len);
+    const std::size_t rel_err = *err_pos - err_line_start;
+    const std::size_t slice_start =
+        rel_err + 512U <= kSpillDiagnosticMaxBytes
+            ? 0U
+            : pike::utf8::SafeCutTail(line_sv.substr(0U, rel_err),
+                                      kDiagnosticContextBeforeMaxBytes);
+    const std::string_view remaining = line_sv.substr(slice_start);
+    const std::size_t slice_len =
+        pike::utf8::SafeCutHead(remaining, kSpillDiagnosticMaxBytes);
+    const std::uint64_t line_num =
+        omitted_start_line +
+        CountNewlinesFast(omitted.substr(0U, err_line_start));
+    return DiagnosticExcerpt{
+        .first_line = line_num,
+        .last_line = line_num,
+        .text = std::string{remaining.substr(0U, slice_len)},
+    };
+  }
+
+  std::size_t excerpt_start = err_line_start;
+  std::size_t min_start = 0U;
+  if (!start_is_line_aligned) {
+    const std::size_t first_nl = omitted.find('\n');
+    min_start =
+        first_nl == std::string_view::npos ? omitted.size() : (first_nl + 1U);
+  }
+  const std::size_t max_before =
+      std::min<std::size_t>(kDiagnosticContextBeforeMaxBytes,
+                            kSpillDiagnosticMaxBytes - err_line_len);
+  for (std::size_t lines_back = 0U;
+       lines_back < kDiagnosticContextLinesBefore && excerpt_start > min_start;
+       ++lines_back) {
+    const std::size_t prev_end = excerpt_start - 1U;
+    const std::size_t prev_line_nl = prev_end == 0U
+                                         ? std::string_view::npos
+                                         : omitted.rfind('\n', prev_end - 1U);
+    const std::size_t candidate_start =
+        prev_line_nl == std::string_view::npos ? 0U : (prev_line_nl + 1U);
+    if (candidate_start < min_start) break;
+    if (err_line_start - candidate_start > max_before) break;
+    excerpt_start = candidate_start;
+  }
+
+  std::size_t excerpt_end = err_line_end;
+  std::size_t max_end = omitted.size();
+  if (!end_is_line_aligned) {
+    const std::size_t last_nl = omitted.rfind('\n');
+    max_end = last_nl == std::string_view::npos ? 0U : (last_nl + 1U);
+  }
+  while (excerpt_end < max_end) {
+    const std::size_t nl = omitted.find('\n', excerpt_end);
+    const std::size_t candidate_end =
+        nl == std::string_view::npos ? max_end : (nl + 1U);
+    if (candidate_end <= excerpt_end) break;
+    if (candidate_end - excerpt_start > kSpillDiagnosticMaxBytes) break;
+    excerpt_end = candidate_end;
+  }
+
+  const std::string_view text =
+      omitted.substr(excerpt_start, excerpt_end - excerpt_start);
+  const std::uint64_t first_line =
+      omitted_start_line + CountNewlinesFast(omitted.substr(0U, excerpt_start));
+  std::string_view trimmed = text;
+  if (!trimmed.empty() && trimmed.back() == '\n') {
+    trimmed.remove_suffix(1U);
+  }
+  const std::uint64_t last_line = first_line + CountNewlinesFast(trimmed);
+  return DiagnosticExcerpt{
+      .first_line = first_line,
+      .last_line = last_line,
+      .text = std::string{text},
+  };
+}
+
+struct DiagnosticWindowReader {
+  std::uint64_t err_line{0};
+  std::uint64_t last_omitted{0};
+  std::uint64_t cur_line{1};
+  std::uint64_t window_first_line{1};
+  std::string window{};
+  std::size_t pre_line_start{0};
+  bool oversized_pre_line{false};
+  std::size_t err_line_bytes{0};
+  std::size_t post_err_bytes{0};
+  std::size_t cur_post_line_start{0};
+  bool capturing{false};
+  bool done{false};
+
+  void TrimFrontPreContext() {
+    if (oversized_pre_line) {
+      window.clear();
+      window_first_line = cur_line + 1U;
+      oversized_pre_line = false;
+      return;
+    }
+    while (window.size() > kDiagnosticContextBeforeMaxBytes) {
+      const std::size_t front_nl = window.find('\n');
+      if (front_nl == std::string_view::npos) {
+        window.clear();
+        window_first_line = cur_line + 1U;
+        return;
+      }
+      window.erase(0U, front_nl + 1U);
+      ++window_first_line;
+    }
+  }
+
+  void FeedSegment(std::string_view seg, bool has_nl) {
+    if (cur_line < err_line) {
+      if (!oversized_pre_line && window.size() - pre_line_start + seg.size() <=
+                                     kDiagnosticContextBeforeMaxBytes) {
+        window.append(seg);
+      } else {
+        oversized_pre_line = true;
+      }
+      if (has_nl) {
+        TrimFrontPreContext();
+        ++cur_line;
+        pre_line_start = window.size();
+      }
+      return;
+    }
+    if (cur_line == err_line) {
+      const std::size_t room =
+          err_line_bytes < kDiagnosticSingleLineReadCapBytes
+              ? (kDiagnosticSingleLineReadCapBytes - err_line_bytes)
+              : 0U;
+      const std::size_t take = std::min(seg.size(), room);
+      window.append(seg.substr(0U, take));
+      err_line_bytes += take;
+      post_err_bytes += take;
+      if (has_nl && take == seg.size()) {
+        ++cur_line;
+        cur_post_line_start = window.size();
+      } else if (err_line_bytes >= kDiagnosticSingleLineReadCapBytes) {
+        done = true;
+      }
+      return;
+    }
+    if (post_err_bytes >= kSpillDiagnosticMaxBytes ||
+        seg.size() > kSpillDiagnosticMaxBytes - post_err_bytes) {
+      window.resize(cur_post_line_start);
+      done = true;
+      return;
+    }
+    window.append(seg);
+    post_err_bytes += seg.size();
+    if (has_nl) {
+      ++cur_line;
+      cur_post_line_start = window.size();
+    }
+  }
+
+  void FeedChunk(std::string_view chunk, std::uint64_t window_start_line) {
+    std::size_t pos = 0U;
+    while (pos < chunk.size() && !done) {
+      if (!capturing) {
+        const std::size_t nl = chunk.find('\n', pos);
+        if (nl == std::string_view::npos) return;
+        ++cur_line;
+        pos = nl + 1U;
+        if (cur_line >= window_start_line) {
+          capturing = true;
+          window_first_line = cur_line;
+          pre_line_start = window.size();
+        }
+        continue;
+      }
+      if (cur_line > last_omitted) {
+        done = true;
+        return;
+      }
+      const std::size_t nl = chunk.find('\n', pos);
+      const std::size_t seg_end =
+          nl == std::string_view::npos ? chunk.size() : (nl + 1U);
+      FeedSegment(chunk.substr(pos, seg_end - pos),
+                  nl != std::string_view::npos);
+      pos = seg_end;
+    }
+  }
+};
+
+// Streams `spill_path` up to `err_line` without retaining earlier output,
+// captures a bounded window across [first_omitted, last_omitted], and extracts
+// the diagnostic excerpt around `err_line`.
+[[nodiscard]] std::optional<DiagnosticExcerpt> ReadOmittedDiagnosticExcerpt(
+    const std::string& spill_path, std::uint64_t first_omitted,
+    std::uint64_t last_omitted, std::uint64_t err_line) {
+  if (err_line < first_omitted || err_line > last_omitted) {
+    return std::nullopt;
+  }
+  const pike::UniqueFd fd{::open(spill_path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (!fd) return std::nullopt;
+
+  const std::uint64_t window_start_line = std::max<std::uint64_t>(
+      first_omitted, err_line > kDiagnosticContextLinesBefore
+                         ? (err_line - kDiagnosticContextLinesBefore)
+                         : 1U);
+  DiagnosticWindowReader reader{
+      .err_line = err_line,
+      .last_omitted = last_omitted,
+      .window_first_line = window_start_line,
+      .capturing = (window_start_line == 1U),
+  };
+
+  std::array<char, kDiagnosticReadChunkBytes> buf{};
+  while (!reader.done) {
+    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return std::nullopt;
+    }
+    reader.FeedChunk(std::string_view{buf.data(), static_cast<std::size_t>(n)},
+                     window_start_line);
+  }
+
+  return ExtractDiagnosticExcerpt(reader.window, reader.window_first_line,
+                                  /*start_is_line_aligned=*/true,
+                                  /*end_is_line_aligned=*/true);
+}
+
+void AppendDiagnosticExcerpt(std::string& out, const DiagnosticExcerpt& excerpt,
+                             std::string_view spill_path) {
+  if (excerpt.text.empty()) return;
+  out += "[Diagnostic excerpt from omitted middle, lines " +
+         std::to_string(excerpt.first_line) + "-" +
+         std::to_string(excerpt.last_line) + " of " + std::string{spill_path} +
+         "]\n";
+  out.append(excerpt.text);
+  if (!out.empty() && out.back() != '\n') {
+    out.push_back('\n');
+  }
+  out += "[... end diagnostic excerpt ...]\n";
 }
 
 std::string FormatTruncationHint(
@@ -1392,6 +1669,17 @@ BashOutputSummary OutputShaper::BuildSummary(bool include_live_pending) const {
       summary.body += "-" + std::to_string(last_omitted);
     }
     summary.body += " of " + std::to_string(total_lines_) + ") ...]\n";
+    if (!include_live_pending && summary.spill_elided_bytes == 0U &&
+        first_error_line_.has_value() && *first_error_line_ >= first_omitted &&
+        *first_error_line_ <= last_omitted && summary.spill_path.has_value() &&
+        !summary.spill_path->empty()) {
+      if (const auto excerpt =
+              ReadOmittedDiagnosticExcerpt(*summary.spill_path, first_omitted,
+                                           last_omitted, *first_error_line_);
+          excerpt.has_value()) {
+        AppendDiagnosticExcerpt(summary.body, *excerpt, *summary.spill_path);
+      }
+    }
   }
   for (const ShapedLine& line : tail_.lines) summary.body.append(line.text);
 
@@ -1510,15 +1798,26 @@ void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
   const auto omitted_lines = static_cast<std::size_t>(
       std::count(omitted.begin(), omitted.end(), '\n'));
 
+  const std::uint64_t omitted_start_line = 1U + CountNewlinesFast(head);
+  const bool start_aligned = head_end == 0U || source[head_end - 1U] == '\n';
+  const bool end_aligned =
+      tail_start == source.size() || source[tail_start - 1U] == '\n';
+  const std::optional<DiagnosticExcerpt> excerpt = ExtractDiagnosticExcerpt(
+      omitted, omitted_start_line, start_aligned, end_aligned);
+
   const std::string log_path_str = log_file.generic_string();
   std::string formatted;
-  formatted.reserve(head.size() + tail.size() + log_path_str.size() + 128U);
+  formatted.reserve(head.size() + tail.size() + log_path_str.size() +
+                    (excerpt.has_value() ? excerpt->text.size() + 192U : 128U));
   formatted.append(head);
   if (!formatted.empty() && formatted.back() != '\n') formatted.push_back('\n');
   formatted += "[... " + std::to_string(omitted.size()) + " bytes / " +
                std::to_string(omitted_lines) +
                " lines omitted — full output saved at " + log_path_str +
                " ...]\n";
+  if (excerpt.has_value()) {
+    AppendDiagnosticExcerpt(formatted, *excerpt, log_path_str);
+  }
   formatted.append(tail);
 
   outcome.spilled_output_path = log_path_str;

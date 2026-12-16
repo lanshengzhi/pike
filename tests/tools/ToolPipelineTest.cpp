@@ -1,4 +1,5 @@
 #include "TestDsl.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -965,6 +966,52 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     const std::string spilled = ReadFile(*outs[0].spilled_output_path);
     CHECK(spilled.size() == outs[0].raw_byte_size);
     CheckHas(spilled, "MATCH_TOKEN_line_30_");
+    CheckLacks(outs[0].content, "[Diagnostic excerpt from omitted middle");
+
+    // Large >16 KiB grep spillover (exercising 6 KiB head/tail + omitted
+    // middle) with buried error markers preserves <= 2 KiB excerpt & valid
+    // UTF-8.
+    std::string big_err;
+    for (int i = 1; i <= 100; ++i) {
+      big_err += "MATCH_ERR_row_" + std::to_string(i) + "_" +
+                 std::string(64, 'a') + "\n";
+    }
+    for (int i = 101; i <= 150; ++i) {
+      big_err += "MATCH_ERR_row_" + std::to_string(i) + ": error: fail_" +
+                 std::string(60, 'b') + "_\xE6\xBC\xA2\xF0\x9F\x9A\x80\n";
+    }
+    for (int i = 151; i <= 260; ++i) {
+      big_err += "MATCH_ERR_row_" + std::to_string(i) + "_" +
+                 std::string(64, 'c') + "\n";
+    }
+    WriteFile(ws.Path() + "/big_grep_err.txt", big_err);
+    const auto err_outs = ExecuteBatchSync(
+        loop, sp,
+        Reqs{Req(
+            "gs_err", "grep",
+            R"({"pattern":"MATCH_ERR_row_","path":"big_grep_err.txt","limit":300})")});
+    REQUIRE(err_outs.size() == 1U);
+    REQUIRE(err_outs[0].success);
+    REQUIRE(err_outs[0].spilled_output_path.has_value());
+    const std::string_view ec = err_outs[0].content;
+    const std::string hdr_prefix =
+        "[Diagnostic excerpt from omitted middle, lines ";
+    const std::size_t hp = ec.find(hdr_prefix);
+    REQUIRE(hp != std::string_view::npos);
+    const std::size_t he = ec.find('\n', hp);
+    REQUIRE(he != std::string_view::npos);
+    CHECK(ec.substr(hp, he - hp)
+              .ends_with(" of " + *err_outs[0].spilled_output_path + "]"));
+    const std::size_t em =
+        ec.find("[... end diagnostic excerpt ...]\n", he + 1);
+    REQUIRE(em != std::string_view::npos);
+    const std::string_view excerpt_body = ec.substr(he + 1U, em - (he + 1U));
+    CHECK(excerpt_body.size() <= 2048U);
+    CheckHas(excerpt_body, "MATCH_ERR_row_101: error: fail_");
+    for (std::size_t idx = 0U; idx < ec.size();) {
+      char32_t cp = 0U;
+      REQUIRE(pike::utf8::DecodeNext(ec, idx, cp));
+    }
   }
 
   SUBCASE(

@@ -1,4 +1,5 @@
 #include "TestDsl.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <doctest/doctest.h>
 
@@ -268,5 +269,144 @@ TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
       CheckHas(deny_out.content, "Permission denied");
       CHECK_FALSE(std::filesystem::exists(escape_target));
     }
+  }
+}
+
+namespace {
+
+void CheckValidUtf8WithoutReplacement(std::string_view text) {
+  std::size_t idx = 0U;
+  while (idx < text.size()) {
+    char32_t cp = 0U;
+    REQUIRE(pike::utf8::DecodeNext(text, idx, cp));
+    CHECK(cp != 0xFFFDU);
+  }
+}
+
+struct ParsedDiagnosticExcerpt {
+  std::uint64_t first_line{0};
+  std::uint64_t last_line{0};
+  std::string payload{};
+};
+
+ParsedDiagnosticExcerpt ExtractAndCheckExcerpt(std::string_view content,
+                                               std::string_view spill_path) {
+  const std::string prefix = "[Diagnostic excerpt from omitted middle, lines ";
+  const std::size_t hdr_pos = content.find(prefix);
+  REQUIRE(hdr_pos != std::string_view::npos);
+  const std::size_t hdr_end = content.find('\n', hdr_pos);
+  REQUIRE(hdr_end != std::string_view::npos);
+  const std::string_view hdr = content.substr(hdr_pos, hdr_end - hdr_pos);
+  const std::string suffix = "]";  // check suffix via spill_path
+  CHECK(hdr.ends_with(" of " + std::string{spill_path} + suffix));
+
+  const std::size_t range_start = hdr_pos + prefix.size();
+  const std::size_t dash = content.find('-', range_start);
+  REQUIRE(dash != std::string_view::npos);
+  const std::size_t of_pos = content.find(" of ", dash);
+  REQUIRE(of_pos != std::string_view::npos);
+
+  ParsedDiagnosticExcerpt out;
+  const auto p1 = std::from_chars(content.data() + range_start,
+                                  content.data() + dash, out.first_line);
+  REQUIRE(p1.ec == std::errc{});
+  const auto p2 = std::from_chars(content.data() + dash + 1U,
+                                  content.data() + of_pos, out.last_line);
+  REQUIRE(p2.ec == std::errc{});
+  CHECK(out.first_line >= 1U);
+  CHECK(out.last_line >= out.first_line);
+
+  const std::string_view end_marker = "[... end diagnostic excerpt ...]\n";
+  const std::size_t end_pos = content.find(end_marker, hdr_end + 1U);
+  REQUIRE(end_pos != std::string_view::npos);
+  out.payload =
+      std::string{content.substr(hdr_end + 1U, end_pos - (hdr_end + 1U))};
+  CHECK(out.payload.size() <= 2048U);
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("BashSpill: coding-aware middle diagnostic preservation") {
+  SUBCASE("spilled output with no error markers stays unchanged") {
+    ToolHarness h{{.bash = {.max_output_lines = 16U}}, true};
+    const auto bo = h.Bash(
+        R"({"command":"awk 'BEGIN{for(i=1;i<=60;i++) print \"ok line \" i}'"})",
+        "spill_clean");
+    REQUIRE(bo.success);
+    REQUIRE(bo.spilled_output_path.has_value());
+    CheckContainsAll(bo.content,
+                     {"ok line 1\n", "ok line 60\n", "lines omitted (lines "});
+    CheckContainsNone(
+        bo.content, {"[Diagnostic excerpt from omitted middle",
+                     "[... end diagnostic excerpt ...]", "First error match"});
+  }
+
+  SUBCASE(
+      "spilled output with buried compiler/test errors includes bounded "
+      "excerpt with exact line numbers") {
+    ToolHarness h{{.bash = {.max_output_lines = 16U}}, true};
+    const auto bo = h.Bash(
+        R"({"command":"python3 -c 'print(\"\\n\".join([f\"ok line {i}\" for i in range(1, 45)] + [f\"src/mod_{i}.cpp:{i}: fatal error: undefined reference to sym_{i} \" + \"x\" * 120 for i in range(45, 95)] + [f\"tail line {i}\" for i in range(95, 131)]))'"})",
+        "spill_compiler_err");
+    REQUIRE(bo.success);
+    REQUIRE(bo.spilled_output_path.has_value());
+
+    const auto parsed =
+        ExtractAndCheckExcerpt(bo.content, *bo.spilled_output_path);
+    CHECK(parsed.first_line <= 45U);
+    CHECK(parsed.last_line >= 45U);
+    CheckContainsAll(parsed.payload,
+                     {"src/mod_45.cpp:45: fatal error: undefined reference to "
+                      "sym_45"});
+
+    const auto read_back = h.ReadSpill(
+        *bo.spilled_output_path, static_cast<std::int64_t>(parsed.first_line),
+        static_cast<std::int64_t>(parsed.last_line - parsed.first_line + 1U));
+    REQUIRE(read_back.success);
+    CheckHas(read_back.content, "src/mod_45.cpp:45: fatal error:");
+    CheckHas(read_back.content,
+             std::to_string(parsed.last_line) + "\xE2\x86\x92");
+
+    const auto py_bo = h.Bash(
+        R"({"command":"python3 -c 'for i in range(1, 25): print(f\"step {i}\")\nprint(\"Traceback (most recent call last):\")\nprint(\"  File \\\"app.py\\\", line 7, in run\")\nprint(\"AssertionError: expected 1\")\nfor i in range(28, 65): print(f\"after {i}\")'"})",
+        "spill_py_tb");
+    REQUIRE(py_bo.success);
+    REQUIRE(py_bo.spilled_output_path.has_value());
+    const auto py_parsed =
+        ExtractAndCheckExcerpt(py_bo.content, *py_bo.spilled_output_path);
+    CHECK(py_parsed.first_line <= 25U);
+    CHECK(py_parsed.last_line >= 27U);
+    CheckContainsAll(py_parsed.payload, {"Traceback (most recent call last):",
+                                         "AssertionError: expected 1"});
+  }
+
+  SUBCASE("multi-byte UTF-8 near diagnostic cut boundary stays valid UTF-8") {
+    ToolHarness h{{.bash = {.max_output_lines = 10U}}, true};
+    const auto bo_head_cut = h.Bash(
+        R"({"command":"python3 -c 'for i in range(1, 15): print(f\"pre-{i}\")\nprint(\"src/utf8.cpp:15: error: \" + (\"漢🚀\" * 500))\nfor i in range(16, 35): print(f\"post-{i}\")'"})",
+        "spill_utf8_end_cut");
+    REQUIRE(bo_head_cut.success);
+    REQUIRE(bo_head_cut.spilled_output_path.has_value());
+    const auto p1 = ExtractAndCheckExcerpt(bo_head_cut.content,
+                                           *bo_head_cut.spilled_output_path);
+    CHECK(p1.first_line == 15U);
+    CHECK(p1.last_line == 15U);
+    CheckHas(p1.payload, "src/utf8.cpp:15: error:");
+    CheckValidUtf8WithoutReplacement(p1.payload);
+    CheckValidUtf8WithoutReplacement(bo_head_cut.content);
+
+    const auto bo_mid_cut = h.Bash(
+        R"({"command":"python3 -c 'for i in range(1, 15): print(f\"pre-{i}\")\nprint((\"漢\" * 750) + \" FAILED: boom \" + (\"🚀\" * 400))\nfor i in range(16, 35): print(f\"post-{i}\")'"})",
+        "spill_utf8_both_cuts");
+    REQUIRE(bo_mid_cut.success);
+    REQUIRE(bo_mid_cut.spilled_output_path.has_value());
+    const auto p2 = ExtractAndCheckExcerpt(bo_mid_cut.content,
+                                           *bo_mid_cut.spilled_output_path);
+    CHECK(p2.first_line == 15U);
+    CHECK(p2.last_line == 15U);
+    CheckHas(p2.payload, "FAILED: boom");
+    CheckValidUtf8WithoutReplacement(p2.payload);
+    CheckValidUtf8WithoutReplacement(bo_mid_cut.content);
   }
 }
