@@ -363,17 +363,23 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
     }
   }
 
-  const PromptCacheScope default_cache_scope =
+  const std::optional<PromptCacheScope> global_cache_scope =
       loaded.merged.prompt_cache_scope
           ? ParsePromptCacheScope(*loaded.merged.prompt_cache_scope)
-                .value_or(PromptCacheScope::kPrefix)
-          : PromptCacheScope::kPrefix;
+          : std::nullopt;
+  auto default_scope_for = [&](std::optional<ProviderProtocol> proto) {
+    if (global_cache_scope) return *global_cache_scope;
+    return proto == ProviderProtocol::kOpenAiResponses
+               ? PromptCacheScope::kSession
+               : PromptCacheScope::kPrefix;
+  };
   for (const auto& [name, ep] : loaded.merged.providers) {
     const auto proto = ParseProviderProtocol(ep.protocol);
+    const PromptCacheScope proto_default = default_scope_for(proto);
     const auto scope = ep.prompt_cache_scope
                            ? ParsePromptCacheScope(*ep.prompt_cache_scope)
-                                 .value_or(default_cache_scope)
-                           : default_cache_scope;
+                                 .value_or(proto_default)
+                           : proto_default;
     ProviderRouteConfig route{
         .protocol = proto,
         .protocol_name =
@@ -407,7 +413,8 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
             .protocol_name = std::string{ProviderProtocolName(
                 ProviderProtocol::kOpenAiChatCompletions)},
             .base_url = "https://api.individual.githubcopilot.com",
-            .prompt_cache_scope = default_cache_scope,
+            .prompt_cache_scope =
+                default_scope_for(ProviderProtocol::kOpenAiChatCompletions),
             .auth_mode = RouteAuthMode::kOAuthBearer,
             .is_subscription = gh->second.is_subscription,
             .stored_oauth = gh->second,
@@ -463,12 +470,14 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
       it->second.api_key = options.api_key_override;
     } else if (const auto* preset = FindProviderPreset(target)) {
       cfg.providers.emplace(
-          target, ProviderRouteConfig{
-                      .protocol = preset->protocol,
-                      .protocol_name =
-                          std::string{ProviderProtocolName(preset->protocol)},
-                      .base_url = std::string{preset->default_base_url},
-                      .api_key = options.api_key_override});
+          target,
+          ProviderRouteConfig{
+              .protocol = preset->protocol,
+              .protocol_name =
+                  std::string{ProviderProtocolName(preset->protocol)},
+              .base_url = std::string{preset->default_base_url},
+              .api_key = options.api_key_override,
+              .prompt_cache_scope = default_scope_for(preset->protocol)});
     }
   }
   return out;

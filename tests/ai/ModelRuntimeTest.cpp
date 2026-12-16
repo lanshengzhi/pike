@@ -1352,16 +1352,19 @@ TEST_CASE(
     const auto req2 = ParseJson(last_body);
     const auto& in = RequireArray(req2, "input", 7U);
     CHECK(in[1].GetString("type") == "custom_tool_call");
+    CHECK(in[1].GetString("status") == "completed");
     CHECK(in[1].GetString("call_id") == "call_cm_1");
     CHECK(in[1].GetString("name") == "codemode");
     CHECK(in[1].GetString("input") == raw_js);
     CHECK_FALSE(in[1].Contains("arguments"));
 
     CHECK(in[2].GetString("type") == "function_call");
+    CHECK(in[2].GetString("status") == "completed");
     CHECK(in[2].GetString("call_id") == "call_rd_1");
     CHECK(in[2].GetString("arguments") == R"({"path":"a.txt"})");
 
     CHECK(in[3].GetString("type") == "custom_tool_call");
+    CHECK(in[3].GetString("status") == "completed");
     CHECK(in[3].GetString("call_id") == "call_cm_raw");
     CHECK(in[3].GetString("input") == "return 7;");
 
@@ -2138,6 +2141,268 @@ TEST_CASE("ModelRuntime::FromConfig: auth, concurrency, prompt_cache_scope") {
     CHECK_FALSE(ParseJson(reqs[1].body).Contains("prompt_cache_key"));
     CHECK(ParseJson(reqs[1].body).GetString("prompt_cache_retention") == "24h");
     CHECK_FALSE(ParseJson(reqs[2].body).Contains("prompt_cache_key"));
+  }
+
+  SUBCASE(
+      "OpenAI Responses item-replay fidelity, parallel_tool_calls, and "
+      "session affinity headers") {
+    std::vector<RecordedHttpRequest> reqs;
+    std::function<HttpResponseScript(const RecordedHttpRequest&)> responder =
+        [](const RecordedHttpRequest&) {
+          return sse::StreamBuilder{}.ResponsesCompleted().Response();
+        };
+    LoopbackHttpServer srv(loop, [&](std::string_view raw) {
+      auto rec = ParseRecordedRequest(raw);
+      auto resp = responder(rec);
+      reqs.push_back(std::move(rec));
+      return resp;
+    });
+    REQUIRE(srv.ok());
+
+    RuntimeConfig cfg{};
+    cfg.providers["oai"] = Route(P::kOpenAiResponses, srv.BaseUrl() + "/v1");
+    cfg.providers["oai_hdr"] = {
+        .protocol = P::kOpenAiResponses,
+        .base_url = srv.BaseUrl() + "/v1",
+        .extra_headers = {{"Session-Id", "override-sess"},
+                          {"X-Client-Request-Id", "override-req"}}};
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+
+    // 1. Decode rs_* reasoning id, msg_* + phase, and guard duplicate
+    // output_item.done.
+    responder = [](const RecordedHttpRequest&) {
+      return sse::StreamBuilder{}
+          .Data(
+              R"({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_abc123","encrypted_content":"gAAAA_enc"}})")
+          .Data(
+              R"({"type":"response.output_text.delta","delta":"Checking..."})")
+          .Data(
+              R"({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","phase":"commentary","status":"completed"}})")
+          .Data(
+              R"({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","phase":"commentary","status":"completed"}})")
+          .Data(
+              R"({"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"msg_2","phase":"final_answer","status":"completed"}})")
+          .Data(
+              R"({"type":"response.output_item.done","output_index":3,"item":{"type":"message","id":"msg_3","phase":"unknown_phase","status":"completed"}})")
+          .Data(
+              R"({"type":"response.output_item.done","output_index":4,"item":{"type":"reasoning","id":"non_rs_id","encrypted_content":"gAAAA_plain"}})")
+          .ResponsesCompleted()
+          .Response();
+    };
+    StreamEventCollector col;
+    REQUIRE(StreamSync(loop, rt,
+                       {.model = "oai/gpt-5.4",
+                        .messages = {User("hi")},
+                        .session_id = "sess-affinity-1"},
+                       &col)
+                .has_value());
+
+    std::vector<std::string> think_sigs, text_sigs;
+    for (const auto& ev : col.raw) {
+      if (const auto* ts = std::get_if<ThinkingSignature>(&ev)) {
+        think_sigs.push_back(ts->signature);
+      } else if (const auto* tx = std::get_if<TextSignature>(&ev)) {
+        text_sigs.push_back(tx->signature);
+      }
+    }
+    REQUIRE(think_sigs.size() == 2U);
+    CHECK(think_sigs[0] == "rs_abc123|gAAAA_enc");
+    CHECK(think_sigs[1] == "gAAAA_plain");
+    REQUIRE(text_sigs.size() == 3U);
+    CHECK(text_sigs[0] == "msg_1|commentary");
+    CHECK(text_sigs[1] == "msg_2|final_answer");
+    CHECK(text_sigs[2] == "msg_3");
+
+    // Session affinity headers emitted when session_id is non-empty, and
+    // parallel_tool_calls omitted when tools is empty.
+    REQUIRE(reqs.size() == 1U);
+    CHECK(reqs[0].Header("session-id") == "sess-affinity-1");
+    CHECK(reqs[0].Header("x-client-request-id") == "sess-affinity-1");
+    CHECK_FALSE(ParseJson(reqs[0].body).Contains("parallel_tool_calls"));
+
+    // 2. Replay reasoning id, assistant message status/id/phase/annotations,
+    // function_call status, parallel_tool_calls: true, and empty-blocks
+    // assistant message.
+    reqs.clear();
+    responder = [](const RecordedHttpRequest&) {
+      return sse::StreamBuilder{}.ResponsesCompleted().Response();
+    };
+    REQUIRE(
+        StreamSync(
+            loop, rt,
+            {.model = "oai/gpt-5.4",
+             .messages = {User("check"),
+                          Asst({Think("plan", "rs_abc123|gAAAA_enc"),
+                                Think("legacy", "gAAAA_legacy"),
+                                TextBlock{.text = "Checking...",
+                                          .signature = "msg_1|commentary"},
+                                TextBlock{.text = "Done.",
+                                          .signature = "msg_2|final_answer"},
+                                ToolUse("call_1", "read",
+                                        R"({"path":"a.txt"})")}),
+                          Tool("call_1", "contents"),
+                          ModelMessage{.role = MessageRole::kAssistant,
+                                       .content = "plain reply"}},
+             .tools = {{.name = "read",
+                        .description = "Read file",
+                        .parameters_json = R"({"type":"object"})"}}})
+            .has_value());
+    REQUIRE(reqs.size() == 1U);
+    CHECK(reqs[0].Header("session-id").empty());
+    CHECK(reqs[0].Header("x-client-request-id").empty());
+    const auto body = ParseJson(reqs[0].body);
+    CHECK(body.GetBool("parallel_tool_calls") == true);
+
+    const auto& in = RequireArray(body, "input", 8U);
+    // input[0]: user message (input_text has no annotations)
+    CHECK(JsonPath(in[0], "content", 0U).GetString("type") == "input_text");
+    CHECK_FALSE(JsonPath(in[0], "content", 0U).Contains("annotations"));
+    // input[1]: reasoning with rs_* id
+    CHECK(in[1].GetString("type") == "reasoning");
+    CHECK(in[1].GetString("id") == "rs_abc123");
+    CHECK(in[1].GetString("encrypted_content") == "gAAAA_enc");
+    CHECK_FALSE(JsonPath(in[1], "summary", 0U).Contains("annotations"));
+    // input[2]: legacy reasoning without rs_* prefix
+    CHECK(in[2].GetString("type") == "reasoning");
+    CHECK_FALSE(in[2].Contains("id"));
+    CHECK(in[2].GetString("encrypted_content") == "gAAAA_legacy");
+    // input[3]: commentary assistant message
+    CHECK(in[3].GetString("type") == "message");
+    CHECK(in[3].GetString("role") == "assistant");
+    CHECK(in[3].GetString("status") == "completed");
+    CHECK(in[3].GetString("id") == "msg_1");
+    CHECK(in[3].GetString("phase") == "commentary");
+    const auto& c3 = JsonPath(in[3], "content", 0U);
+    CHECK(c3.GetString("type") == "output_text");
+    CHECK(c3.GetString("text") == "Checking...");
+    RequireArray(c3, "annotations", 0U);
+    // input[4]: final_answer assistant message
+    CHECK(in[4].GetString("type") == "message");
+    CHECK(in[4].GetString("status") == "completed");
+    CHECK(in[4].GetString("id") == "msg_2");
+    CHECK(in[4].GetString("phase") == "final_answer");
+    RequireArray(JsonPath(in[4], "content", 0U), "annotations", 0U);
+    // input[5]: function_call with status completed
+    CHECK(in[5].GetString("type") == "function_call");
+    CHECK(in[5].GetString("status") == "completed");
+    // input[7]: empty-blocks assistant message
+    CHECK(in[7].GetString("type") == "message");
+    CHECK(in[7].GetString("status") == "completed");
+    CHECK_FALSE(in[7].Contains("id"));
+    CHECK_FALSE(in[7].Contains("phase"));
+    RequireArray(JsonPath(in[7], "content", 0U), "annotations", 0U);
+
+    // 3. User extra_headers override session-id / x-client-request-id
+    // case-insensitively without duplicates.
+    reqs.clear();
+    REQUIRE(StreamSync(loop, rt,
+                       {.model = "oai_hdr/gpt-5.4",
+                        .messages = {User("hi")},
+                        .session_id = "sess-should-be-overridden"})
+                .has_value());
+    REQUIRE(reqs.size() == 1U);
+    CHECK(reqs[0].Header("session-id") == "override-sess");
+    CHECK(reqs[0].Header("x-client-request-id") == "override-req");
+    int sess_hdr_count = 0, req_hdr_count = 0;
+    for (const auto& [k, _] : reqs[0].headers) {
+      std::string lk = k;
+      for (char& ch : lk) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      if (lk == "session-id") ++sess_hdr_count;
+      if (lk == "x-client-request-id") ++req_hdr_count;
+    }
+    CHECK(sess_hdr_count == 1);
+    CHECK(req_hdr_count == 1);
+  }
+
+  SUBCASE(
+      "openai_responses defaults to PromptCacheScope::kSession on loaded "
+      "config and built-in preset") {
+    // Built-in openai preset defaults to kSession when not explicitly
+    // overridden in config.providers, while raw FromConfig routes keep kPrefix.
+    RuntimeConfig raw_cfg{};
+    raw_cfg.providers["resp_raw"] = {.protocol = P::kOpenAiResponses,
+                                     .base_url = "https://example.invalid/v1"};
+    ModelRuntime raw_rt = ModelRuntime::FromConfig(http, std::move(raw_cfg));
+    CHECK(raw_rt.Catalog().PromptCacheScopeFor("openai/gpt-5", "") ==
+          PromptCacheScope::kSession);
+    CHECK(raw_rt.Catalog().PromptCacheScopeFor(
+              "anthropic/claude-sonnet-4-5", "") == PromptCacheScope::kPrefix);
+    CHECK(raw_rt.Catalog().PromptCacheScopeFor("resp_raw/m", "") ==
+          PromptCacheScope::kPrefix);
+
+    // Loaded disk config defaults openai_responses providers to kSession while
+    // keeping kPrefix for other protocols and respecting explicit overrides.
+    IsolatedConfigEnv cfg_env;
+    std::filesystem::create_directories(cfg_env.ConfigDir());
+    WriteFile(cfg_env.ConfigDir() + "/config.json",
+              R"({
+          "providers": {
+            "resp_default": {
+              "protocol": "openai_responses",
+              "base_url": "https://resp.example.invalid/v1"
+            },
+            "resp_off": {
+              "protocol": "openai_responses",
+              "base_url": "https://resp.example.invalid/v1",
+              "prompt_cache_scope": "off"
+            },
+            "chat_default": {
+              "protocol": "openai_chat_completions",
+              "base_url": "https://chat.example.invalid/v1"
+            },
+            "anth_default": {
+              "protocol": "anthropic_messages",
+              "base_url": "https://anth.example.invalid/v1"
+            },
+            "gem_default": {
+              "protocol": "gemini_generate_content",
+              "base_url": "https://gem.example.invalid/v1beta"
+            }
+          }
+        })");
+    auto opened =
+        ModelRuntime::Open(http, {.cwd = cfg_env.Root(),
+                                  .config_dir = cfg_env.ConfigDir(),
+                                  .data_dir = cfg_env.DataDir(),
+                                  .state_dir = cfg_env.Root() + "/state",
+                                  .offline = true});
+    REQUIRE(opened.has_value());
+    CHECK(opened->Catalog().PromptCacheScopeFor("resp_default/m", "") ==
+          PromptCacheScope::kSession);
+    CHECK(opened->Catalog().PromptCacheScopeFor("resp_off/m", "") ==
+          PromptCacheScope::kOff);
+    CHECK(opened->Catalog().PromptCacheScopeFor("chat_default/m", "") ==
+          PromptCacheScope::kPrefix);
+    CHECK(opened->Catalog().PromptCacheScopeFor("anth_default/m", "") ==
+          PromptCacheScope::kPrefix);
+    CHECK(opened->Catalog().PromptCacheScopeFor("gem_default/m", "") ==
+          PromptCacheScope::kPrefix);
+    CHECK(opened->Catalog().PromptCacheScopeFor("openai/gpt-5", "") ==
+          PromptCacheScope::kSession);
+
+    // Global prompt_cache_scope explicitly set to "prefix" overrides the
+    // openai_responses default.
+    WriteFile(cfg_env.ConfigDir() + "/config.json",
+              R"({
+          "prompt_cache_scope": "prefix",
+          "providers": {
+            "resp_default": {
+              "protocol": "openai_responses",
+              "base_url": "https://resp.example.invalid/v1"
+            }
+          }
+        })");
+    auto opened_global =
+        ModelRuntime::Open(http, {.cwd = cfg_env.Root(),
+                                  .config_dir = cfg_env.ConfigDir(),
+                                  .data_dir = cfg_env.DataDir(),
+                                  .state_dir = cfg_env.Root() + "/state",
+                                  .offline = true});
+    REQUIRE(opened_global.has_value());
+    CHECK(opened_global->Catalog().PromptCacheScopeFor("resp_default/m", "") ==
+          PromptCacheScope::kPrefix);
   }
 }
 

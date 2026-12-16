@@ -1151,7 +1151,6 @@ std::string BuildRulesSectionBody(
   const bool has_grep = HasToolName(declared_tools, "grep");
   const bool has_find = HasToolName(declared_tools, "find");
   const bool has_ls = HasToolName(declared_tools, "ls");
-  const bool has_codemode = HasToolName(declared_tools, "codemode");
   if (has_bash && !has_grep && !has_find && !has_ls) {
     add_rule("Use bash for file operations like ls, rg, find");
   } else if (has_bash && (has_grep || has_find)) {
@@ -1166,13 +1165,11 @@ std::string BuildRulesSectionBody(
     if (it == options.tool_guidelines.end()) continue;
     for (const std::string& g : it->second) add_rule(g);
   }
-  if (!has_codemode && declared_tools.size() > 1U) {
+  if (declared_tools.size() > 1U) {
     add_rule(has_bash
                  ? "Batch independent tool calls in parallel in one turn, and "
                    "chain related build and test commands in a single bash call"
                  : "Batch independent tool calls in parallel in one turn");
-  } else if (has_codemode && has_bash) {
-    add_rule("Chain related build and test commands in a single bash call");
   }
   if (options.has_direct_mcp_tools) {
     add_rule(

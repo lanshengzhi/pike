@@ -780,6 +780,10 @@ std::optional<ProviderRouteConfig> CatalogEngine::EffectiveRoute(
     route.protocol = preset->protocol;
     route.protocol_name = std::string{ProviderProtocolName(preset->protocol)};
     route.base_url = std::string{preset->default_base_url};
+    route.prompt_cache_scope =
+        preset->protocol == ProviderProtocol::kOpenAiResponses
+            ? PromptCacheScope::kSession
+            : PromptCacheScope::kPrefix;
   }
   if (route.stored_api_key.empty()) {
     if (const auto sit = config_.stored_api_keys.find(key);

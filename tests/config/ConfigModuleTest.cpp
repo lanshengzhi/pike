@@ -786,9 +786,12 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
              "Prefer grep and find over bash for searching file contents and "
              "finding files");
     const auto with_codemode = rules({"bash", "codemode"});
-    CheckLacks(with_codemode, "Batch independent tool calls in parallel");
     CheckHas(with_codemode,
-             "Chain related build and test commands in a single bash call");
+             "Batch independent tool calls in parallel in one turn, and chain "
+             "related build and test commands in a single bash call");
+    const auto with_codemode_no_bash = rules({"read", "codemode"});
+    CheckHas(with_codemode_no_bash,
+             "- Batch independent tool calls in parallel in one turn\n");
     CheckLacks(with_both, "MCP server tools are available under");
     CheckHas(
         rules({"bash"}, /*has_direct_mcp=*/true),

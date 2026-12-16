@@ -1730,6 +1730,35 @@ void WriteResponsesText(pike::json::Writer& w, std::string_view type,
   w.EndObject();
 }
 
+void WriteResponsesOutputText(pike::json::Writer& w, std::string_view text) {
+  w.BeginObject();
+  w.Field("type", "output_text");
+  w.Field("text", text);
+  w.BeginArray("annotations");
+  w.EndArray();
+  w.EndObject();
+}
+
+struct ParsedAssistantTextMeta {
+  std::string_view id{};
+  std::string_view phase{};
+};
+
+ParsedAssistantTextMeta ParseAssistantTextSignature(std::string_view sig) {
+  if (sig.empty()) return {};
+  std::string_view id = sig;
+  std::string_view phase;
+  if (const auto sep = sig.find('|'); sep != std::string_view::npos) {
+    id = sig.substr(0, sep);
+    const std::string_view candidate = sig.substr(sep + 1);
+    if (candidate == "commentary" || candidate == "final_answer") {
+      phase = candidate;
+    }
+  }
+  if (!id.starts_with("msg_") || id.size() > 64U) id = {};
+  return {.id = id, .phase = phase};
+}
+
 void WriteResponsesInputPart(pike::json::Writer& w, const ContentBlock& block) {
   std::visit(pike::Overloaded{
                  [&](const TextBlock& t) {
@@ -1954,7 +1983,26 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
     if (itype == "reasoning") {
       if (const auto sig = FindStr(it, "encrypted_content");
           sig && !sig->empty()) {
-        Emit(ThinkingSignature{.signature = *sig});
+        if (const auto id = FindStr(it, "id");
+            id && !id->empty() && id->starts_with("rs_") &&
+            id->find('|') == std::string::npos) {
+          Emit(ThinkingSignature{.signature = *id + "|" + *sig});
+        } else {
+          Emit(ThinkingSignature{.signature = *sig});
+        }
+      }
+      return pike::Ok();
+    }
+    if (itype == "message") {
+      std::string id = FindStr(it, "id").value_or("");
+      std::string phase = FindStr(it, "phase").value_or("");
+      if (phase != "commentary" && phase != "final_answer") {
+        phase.clear();
+      }
+      if ((!id.empty() || !phase.empty()) &&
+          emitted_text_sig_indices_.insert(idx).second) {
+        Emit(TextSignature{.signature = phase.empty() ? std::move(id)
+                                                      : (id + "|" + phase)});
       }
       return pike::Ok();
     }
@@ -2007,7 +2055,52 @@ class OpenAiResponsesDecoder final : public StreamDecoderBase {
   }
 
   std::map<std::size_t, PendingCall> calls_{};
+  std::unordered_set<std::size_t> emitted_text_sig_indices_{};
 };
+
+void WriteResponsesReasoningItem(pike::json::Writer& w,
+                                 const ThinkingBlock& th) {
+  std::string_view rs_id;
+  std::string_view enc_content = th.signature;
+  if (enc_content.starts_with("rs_")) {
+    if (const auto sep = enc_content.find('|'); sep != std::string_view::npos) {
+      rs_id = enc_content.substr(0, sep);
+      enc_content = enc_content.substr(sep + 1);
+    }
+  }
+  w.BeginObject();
+  w.Field("type", "reasoning");
+  if (!rs_id.empty() && rs_id.size() <= 64U) w.Field("id", rs_id);
+  w.Field("encrypted_content", enc_content);
+  w.BeginArray("summary");
+  if (!th.thinking.empty()) {
+    WriteResponsesText(w, "summary_text", th.thinking);
+  }
+  w.EndArray();
+  w.EndObject();
+}
+
+void WriteResponsesToolUseItem(
+    pike::json::Writer& w, const ToolUseBlock& tu,
+    const std::unordered_set<std::string_view>& custom_tool_names) {
+  w.BeginObject();
+  if (custom_tool_names.contains(tu.name)) {
+    w.Field("type", "custom_tool_call");
+    w.Field("status", "completed");
+    w.Field("call_id", tu.id);
+    w.Field("name", tu.name);
+    w.Field("input", UnwrapCustomToolInput(tu.input_json));
+  } else {
+    w.Field("type", "function_call");
+    w.Field("status", "completed");
+    w.Field("call_id", tu.id);
+    w.Field("name", tu.name);
+    w.Field("arguments", tu.input_json.empty()
+                             ? std::string_view{"{}"}
+                             : std::string_view{tu.input_json});
+  }
+  w.EndObject();
+}
 
 void WriteResponsesMessage(
     pike::json::Writer& w, const ModelMessage& msg,
@@ -2047,11 +2140,14 @@ void WriteResponsesMessage(
   if (msg.role != MessageRole::kAssistant) return;
 
   bool in_text = false;
-  auto open_text = [&]() {
+  auto open_text = [&](ParsedAssistantTextMeta meta = {}) {
     if (!in_text) {
       w.BeginObject();
       w.Field("type", "message");
       w.Field("role", "assistant");
+      w.Field("status", "completed");
+      if (!meta.id.empty()) w.Field("id", meta.id);
+      if (!meta.phase.empty()) w.Field("phase", meta.phase);
       w.BeginArray("content");
       in_text = true;
     }
@@ -2065,47 +2161,32 @@ void WriteResponsesMessage(
   };
   if (msg.blocks.empty()) {
     open_text();
-    WriteResponsesText(w, "output_text", msg.content);
+    WriteResponsesOutputText(w, msg.content);
   } else {
     for (const auto& b : msg.blocks) {
       std::visit(pike::Overloaded{
                      [&](const ThinkingBlock& th) {
                        if (th.signature.empty()) return;
                        flush_text();
-                       w.BeginObject();
-                       w.Field("type", "reasoning");
-                       w.Field("encrypted_content", th.signature);
-                       w.BeginArray("summary");
-                       if (!th.thinking.empty()) {
-                         WriteResponsesText(w, "summary_text", th.thinking);
-                       }
-                       w.EndArray();
-                       w.EndObject();
+                       WriteResponsesReasoningItem(w, th);
                      },
                      [&](const TextBlock& t) {
-                       if (!t.text.empty()) {
+                       if (t.text.empty()) return;
+                       const auto meta =
+                           ParseAssistantTextSignature(t.signature);
+                       if (!meta.id.empty() || !meta.phase.empty()) {
+                         flush_text();
+                         open_text(meta);
+                         WriteResponsesOutputText(w, t.text);
+                         flush_text();
+                       } else {
                          open_text();
-                         WriteResponsesText(w, "output_text", t.text);
+                         WriteResponsesOutputText(w, t.text);
                        }
                      },
                      [&](const ToolUseBlock& tu) {
                        flush_text();
-                       w.BeginObject();
-                       if (custom_tool_names.contains(tu.name)) {
-                         w.Field("type", "custom_tool_call");
-                         w.Field("call_id", tu.id);
-                         w.Field("name", tu.name);
-                         w.Field("input", UnwrapCustomToolInput(tu.input_json));
-                       } else {
-                         w.Field("type", "function_call");
-                         w.Field("call_id", tu.id);
-                         w.Field("name", tu.name);
-                         w.Field("arguments",
-                                 tu.input_json.empty()
-                                     ? std::string_view{"{}"}
-                                     : std::string_view{tu.input_json});
-                       }
-                       w.EndObject();
+                       WriteResponsesToolUseItem(w, tu, custom_tool_names);
                      },
                  },
                  b);
@@ -2118,6 +2199,24 @@ struct OpenAiResponsesTraits {
   static constexpr ProviderProtocol kProtocol =
       ProviderProtocol::kOpenAiResponses;
   using Decoder = OpenAiResponsesDecoder;
+
+  static std::vector<pike::HttpHeader> ExtraHeaders(
+      const InferenceRequest& req, const detail::ProtocolAdapterConfig& cfg) {
+    std::vector<pike::HttpHeader> extra;
+    if (req.session_id.empty()) return extra;
+    auto has_override = [&](std::string_view name) {
+      return std::ranges::any_of(cfg.extra_headers, [&](const auto& kv) {
+        return ToLowerAscii(kv.first) == name;
+      });
+    };
+    if (!has_override("session-id")) {
+      extra.push_back({"session-id", req.session_id});
+    }
+    if (!has_override("x-client-request-id")) {
+      extra.push_back({"x-client-request-id", req.session_id});
+    }
+    return extra;
+  }
 
   static pike::Result<std::string> EncodeRequest(
       const InferenceRequest& req, const detail::ProtocolAdapterConfig& cfg) {
@@ -2199,6 +2298,7 @@ struct OpenAiResponsesTraits {
         w.EndObject();
       }
       w.EndArray();
+      w.Field("parallel_tool_calls", true);
     }
     std::unordered_map<std::string_view, std::string_view> tool_names_by_id;
     for (const auto& m : req.messages) {
