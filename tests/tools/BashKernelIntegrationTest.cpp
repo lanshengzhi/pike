@@ -242,7 +242,8 @@ TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
   }
 
   SUBCASE("timeout inspects /proc/<pid>/wchan for pipe/interactive wait") {
-    ToolHarness h{{.bash = {.termination_grace = 50ms}}};
+    ToolHarness h{
+        {.bash = {.termination_grace = std::chrono::milliseconds{50}}}};
     const auto bo = h.Bash(
         R"({"command":"mkfifo wait_fifo && cat wait_fifo","timeout":0.25})",
         "wchan_pipe");

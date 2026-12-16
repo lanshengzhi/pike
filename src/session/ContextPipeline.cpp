@@ -1,5 +1,6 @@
 #include "SessionInternal.hpp"
 
+#include "pike/session/ObservationMasking.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -2116,7 +2118,230 @@ pike::Task<Result<std::optional<BranchSummaryResult>>> SummarizeBranchTask(
   }};
 }
 
+// ---- Observation masking helpers --------------------------------------------
+
+constexpr std::string_view kMaskedToolOutputPrefix =
+    "[masked stale tool output: ";
+constexpr std::string_view kMaskedToolOutputSuffix =
+    " \xE2\x80\x94 re-read file or inspect spill log if needed]";
+
+std::size_t CountTextLines(std::string_view text) noexcept {
+  if (text.empty()) {
+    return 0;
+  }
+  std::size_t lines = 1;
+  for (const char c : text) {
+    if (c == '\n') {
+      ++lines;
+    }
+  }
+  if (text.back() == '\n' && lines > 0) {
+    --lines;
+  }
+  return lines;
+}
+
+bool IsMaskedToolOutput(std::string_view text) noexcept {
+  return text.starts_with(kMaskedToolOutputPrefix) &&
+         text.ends_with(kMaskedToolOutputSuffix);
+}
+
+std::string FormatMaskedToolOutput(std::string_view tool_name,
+                                   std::size_t bytes, std::size_t lines) {
+  const std::string_view effective_name =
+      tool_name.empty() ? std::string_view{"tool"} : tool_name;
+  std::string out;
+  out.reserve(kMaskedToolOutputPrefix.size() + effective_name.size() + 32U +
+              kMaskedToolOutputSuffix.size());
+  out.append(kMaskedToolOutputPrefix);
+  out.append(effective_name);
+  out.append(" (");
+  out.append(std::to_string(bytes));
+  out.append(" bytes, ");
+  out.append(std::to_string(lines));
+  out.append(" lines)");
+  out.append(kMaskedToolOutputSuffix);
+  return out;
+}
+
+std::unordered_map<std::string_view, std::string_view> BuildToolNamesById(
+    std::span<const pike::ai::ModelMessage> messages) {
+  std::unordered_map<std::string_view, std::string_view> names;
+  for (const pike::ai::ModelMessage& msg : messages) {
+    if (msg.role != pike::ai::MessageRole::kAssistant) {
+      continue;
+    }
+    for (const pike::ai::AssistantBlock& blk : msg.blocks) {
+      if (const auto* tu = std::get_if<pike::ai::ToolUseBlock>(&blk)) {
+        if (!tu->id.empty() && !tu->name.empty()) {
+          names.emplace(tu->id, tu->name);
+        }
+      }
+    }
+  }
+  return names;
+}
+
+std::size_t ResolveMaskCutoffIndex(
+    std::span<const pike::ai::ModelMessage> messages,
+    std::size_t keep_recent_turns) noexcept {
+  if (keep_recent_turns == 0) {
+    return messages.size();
+  }
+  std::size_t assistant_turns = 0;
+  for (std::size_t i = messages.size(); i > 0; --i) {
+    if (messages[i - 1].role == pike::ai::MessageRole::kAssistant) {
+      ++assistant_turns;
+      if (assistant_turns == keep_recent_turns) {
+        return i - 1;
+      }
+    }
+  }
+  return 0;
+}
+
+void MaskToolPlainContent(pike::ai::ModelMessage& msg,
+                          std::string_view tool_name,
+                          std::size_t min_mask_bytes,
+                          ObservationMaskingResult& result) {
+  if (IsMaskedToolOutput(msg.content) || msg.content.size() <= min_mask_bytes) {
+    return;
+  }
+  const std::size_t bytes = msg.content.size();
+  const std::size_t lines = CountTextLines(msg.content);
+  std::string placeholder = FormatMaskedToolOutput(tool_name, bytes, lines);
+  result.bytes_before += bytes;
+  result.bytes_after += placeholder.size();
+  ++result.masked_count;
+  msg.content = std::move(placeholder);
+}
+
+void MaskSingleToolMessage(pike::ai::ModelMessage& msg,
+                           std::string_view tool_name,
+                           std::size_t min_mask_bytes,
+                           ObservationMaskingResult& result) {
+  if (msg.content_blocks.empty()) {
+    MaskToolPlainContent(msg, tool_name, min_mask_bytes, result);
+    return;
+  }
+
+  bool has_text_block = false;
+  bool has_media_block = false;
+  std::size_t text_bytes = 0;
+  std::size_t text_lines = 0;
+  std::size_t text_block_count = 0;
+  std::string_view single_text;
+  for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
+    if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+      has_text_block = true;
+      ++text_block_count;
+      single_text = tb->text;
+      text_bytes += tb->text.size();
+      text_lines += CountTextLines(tb->text);
+    } else {
+      has_media_block = true;
+    }
+  }
+
+  if (!has_text_block) {
+    MaskToolPlainContent(msg, tool_name, min_mask_bytes, result);
+    return;
+  }
+  if ((text_block_count == 1U && IsMaskedToolOutput(single_text)) ||
+      text_bytes <= min_mask_bytes) {
+    return;
+  }
+
+  std::string placeholder =
+      FormatMaskedToolOutput(tool_name, text_bytes, text_lines);
+  result.bytes_before += text_bytes;
+  result.bytes_after += placeholder.size();
+  ++result.masked_count;
+  msg.content = placeholder;
+  if (!has_media_block) {
+    msg.content_blocks.clear();
+    return;
+  }
+
+  std::vector<pike::ai::ContentBlock> updated;
+  updated.reserve(msg.content_blocks.size());
+  bool placed_placeholder = false;
+  for (pike::ai::ContentBlock& blk : msg.content_blocks) {
+    if (std::holds_alternative<pike::ai::TextBlock>(blk)) {
+      if (!placed_placeholder) {
+        updated.push_back(pike::ai::TextBlock{.text = placeholder});
+        placed_placeholder = true;
+      }
+    } else {
+      updated.push_back(std::move(blk));
+    }
+  }
+  msg.content_blocks = std::move(updated);
+}
+
 }  // namespace ctx_detail
+
+// ---- Observation masking ----------------------------------------------------
+
+bool ShouldMaskObservations(std::size_t estimated_tokens,
+                            std::size_t context_window_tokens,
+                            const ObservationMaskingConfig& config) noexcept {
+  if (!config.enabled || context_window_tokens == 0 ||
+      !(config.trigger_ratio > 0.0)) {
+    return false;
+  }
+  const double watermark =
+      config.trigger_ratio * static_cast<double>(context_window_tokens);
+  return static_cast<double>(estimated_tokens) >= watermark;
+}
+
+ObservationMaskingResult MaskStaleToolOutputs(
+    pike::ai::InferenceRequest& request, const ObservationMaskingConfig& config,
+    std::size_t context_window_tokens,
+    std::optional<std::size_t> estimated_tokens,
+    std::optional<bool> active_override) {
+  ObservationMaskingResult result{};
+  bool active = false;
+  if (active_override.has_value()) {
+    active = *active_override;
+  } else if (config.enabled && context_window_tokens > 0 &&
+             config.trigger_ratio > 0.0) {
+    const std::size_t tokens =
+        estimated_tokens.has_value()
+            ? *estimated_tokens
+            : ctx_detail::EstimateRequestTokensImpl(request);
+    active = ShouldMaskObservations(tokens, context_window_tokens, config);
+  }
+  if (!active) {
+    return result;
+  }
+  result.active = true;
+
+  const std::size_t cutoff = ctx_detail::ResolveMaskCutoffIndex(
+      request.messages, config.keep_recent_turns);
+  if (cutoff == 0) {
+    return result;
+  }
+
+  const auto tool_names_by_id =
+      ctx_detail::BuildToolNamesById(request.messages);
+  for (std::size_t i = 0; i < cutoff; ++i) {
+    pike::ai::ModelMessage& msg = request.messages[i];
+    if (msg.role != pike::ai::MessageRole::kTool) {
+      continue;
+    }
+    std::string_view tool_name = "tool";
+    if (!msg.tool_call_id.empty()) {
+      if (const auto it = tool_names_by_id.find(msg.tool_call_id);
+          it != tool_names_by_id.end()) {
+        tool_name = it->second;
+      }
+    }
+    ctx_detail::MaskSingleToolMessage(msg, tool_name, config.min_mask_bytes,
+                                      result);
+  }
+  return result;
+}
 
 // ---- ContextCompiler --------------------------------------------------------
 

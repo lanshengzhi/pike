@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/config/Settings.hpp"
+#include "pike/session/ObservationMasking.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +38,10 @@ struct CompactionConfig {
   // Optional explicit summary byte cap (0 = uncapped, bounded only by model
   // output capacity).
   std::size_t max_summary_bytes{0};
+
+  // Pre-compaction observation masking policy for stale oversized tool
+  // outputs when context pressure approaches the window limit.
+  ObservationMaskingConfig observation_masking{};
 
   // Resolves effective per-model token budgets (`provider/modelId` exact key),
   // falling back independently per field to the ordinary settings without

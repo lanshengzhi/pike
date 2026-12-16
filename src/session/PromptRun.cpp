@@ -2,6 +2,7 @@
 
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/ContextFiles.hpp"
+#include "pike/session/ObservationMasking.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <algorithm>
@@ -731,6 +732,8 @@ struct SessionCoordinator::Impl::PromptRun
                              host.config.model, opts);
     }
     req.thinking = host.config.thinking;
+    (void)MaskStaleToolOutputs(req, compaction.config().observation_masking,
+                               compaction.config().context_window_tokens);
     return req;
   }
 
