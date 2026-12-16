@@ -2520,7 +2520,9 @@ TEST_CASE(
     //    codemode's description (even in mode==kOn), and lets scripts invoke
     //    the MCP tool directly.
     {
-      ToolHarness ch;
+      ToolHarness ch{
+          {.selection = {.settings_default_tools =
+                             std::vector<std::string>{"-codemode"}}}};
       CHECK_FALSE(has_schema(ch.pipeline, "codemode"));
       auto def = Stdio("cm_srv", "normal", ToolExposure::kCodemode);
       def.description = "Codemode MCP demo server";
@@ -2560,9 +2562,12 @@ TEST_CASE(
       host->Stop();
     }
 
-    // 2. auto_enable_codemode=false does NOT activate codemode.
+    // 2. auto_enable_codemode=false does NOT activate codemode when disabled in
+    //    settings_default_tools.
     {
-      ToolHarness ch;
+      ToolHarness ch{
+          {.selection = {.settings_default_tools =
+                             std::vector<std::string>{"-codemode"}}}};
       McpConfig cfg{
           .servers = {Stdio("cm_off", "normal", ToolExposure::kCodemode)},
           .auto_enable_codemode = false};

@@ -846,8 +846,8 @@ def convert_pi_v3_jsonl_to_pike_v4(src_path: Path, dst_path: Path) -> dict[str, 
 MODEL_LIST_PRICING_PER_M: dict[str, dict[str, float]] = {
     "kimi-coding/kimi-for-coding": {"input": 0.95, "output": 4.0, "cache_read": 0.19, "cache_write": 0.0},
     "kimi-coding/kimi-for-coding-highspeed": {"input": 1.9, "output": 8.0, "cache_read": 0.38, "cache_write": 0.0},
-    "kimi-coding/k3": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 0.0},
-    "kimi-coding/k3.1-pro": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 0.0},
+    "kimi-coding/k3": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.0},
+    "kimi-coding/k3.1-pro": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.0},
     "anthropic/claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
     "anthropic/claude-opus-4-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
     "codex/gpt-6-luna": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},
@@ -1062,8 +1062,9 @@ def _lookup_model_pricing(
     if not model_clean:
         return None
 
-    if base_url is not None:
-        models_map = resolve_gateway_models_metadata(base_url)
+    eff_base_url = _resolve_provider_base_url(provider_clean, base_url=base_url)
+    if eff_base_url:
+        models_map = resolve_gateway_models_metadata(eff_base_url)
         entry = _match_gateway_model_entry(models_map, provider_clean, model_clean)
         if entry is not None:
             parsed = _parse_gateway_pricing_entry(entry)
@@ -1079,16 +1080,6 @@ def _lookup_model_pricing(
             for catalog_key, pricing in MODEL_LIST_PRICING_PER_M.items():
                 if catalog_key.endswith(suffix) or catalog_key == basename:
                     return pricing
-
-    if base_url is None:
-        inferred_url = _resolve_provider_base_url(provider_clean)
-        if inferred_url:
-            models_map = resolve_gateway_models_metadata(inferred_url)
-            entry = _match_gateway_model_entry(models_map, provider_clean, model_clean)
-            if entry is not None:
-                parsed = _parse_gateway_pricing_entry(entry)
-                if parsed is not None:
-                    return parsed
     return None
 
 

@@ -110,7 +110,7 @@ pike::Result<ResolvedProbeDirs> ResolveProbeDirs(
 
 std::string ResolveDefaultCodemode(const pike::config::Settings& settings) {
   if (!settings.default_tools.has_value()) {
-    return "off";
+    return settings.codemode.mode == "only" ? "only" : "on";
   }
   const auto& entries = *settings.default_tools;
   std::vector<std::string> explicit_base;
@@ -131,11 +131,10 @@ std::string ResolveDefaultCodemode(const pike::config::Settings& settings) {
   }
   std::vector<std::string> resolved;
   if (!has_explicit) {
-    if (has_modifier) {
-      std::vector<std::string> base{"read", "grep",  "find",
-                                    "edit", "write", "bash"};
-      resolved = pike::config::ApplyToolModifiers(base, entries);
-    }
+    std::vector<std::string> base{"read",  "grep", "find",    "edit",
+                                  "write", "bash", "codemode"};
+    resolved = has_modifier ? pike::config::ApplyToolModifiers(base, entries)
+                            : std::move(base);
   } else {
     resolved = pike::config::ApplyToolModifiers(explicit_base, entries);
   }

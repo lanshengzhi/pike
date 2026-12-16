@@ -2253,7 +2253,8 @@ bool IsToolResultError(const pike::ai::ModelMessage& msg) noexcept {
     }
   }
   return text.starts_with("Error[") || text.starts_with("Error:") ||
-         text.starts_with("error:");
+         text.starts_with("error:") || text.starts_with("Could not find ") ||
+         text.starts_with("Found ") || text.starts_with("cannot ");
 }
 
 std::string FormatMaskedToolOutput(std::string_view tool_name,
@@ -2376,11 +2377,16 @@ std::string FormatSupersededBashOutput(std::string_view text, std::size_t bytes,
   return body + suffix;
 }
 
-std::size_t ResolveEpochMaskCutoffIndex(
+struct EpochMaskBounds {
+  std::size_t cutoff{0};
+  std::size_t observe_limit{0};
+};
+
+EpochMaskBounds ResolveEpochMaskBounds(
     std::span<const pike::ai::ModelMessage> messages,
     std::size_t keep_recent_turns, std::size_t epoch_step_turns) noexcept {
   if (keep_recent_turns == 0 && epoch_step_turns <= 1) {
-    return messages.size();
+    return {.cutoff = messages.size(), .observe_limit = messages.size()};
   }
   std::size_t total_assistant = 0;
   for (const pike::ai::ModelMessage& msg : messages) {
@@ -2389,7 +2395,7 @@ std::size_t ResolveEpochMaskCutoffIndex(
     }
   }
   if (total_assistant <= keep_recent_turns) {
-    return 0;
+    return {};
   }
   const std::size_t eligible_turns = total_assistant - keep_recent_turns;
   const std::size_t quantized_turns =
@@ -2397,21 +2403,25 @@ std::size_t ResolveEpochMaskCutoffIndex(
           ? ((eligible_turns / epoch_step_turns) * epoch_step_turns)
           : eligible_turns;
   if (quantized_turns == 0) {
-    return 0;
+    return {};
   }
-  if (quantized_turns >= total_assistant) {
-    return messages.size();
-  }
+  const std::size_t epoch_total_turns = quantized_turns + keep_recent_turns;
+  EpochMaskBounds bounds{.cutoff = messages.size(),
+                         .observe_limit = messages.size()};
   std::size_t assistant_seen = 0;
   for (std::size_t i = 0; i < messages.size(); ++i) {
     if (messages[i].role == pike::ai::MessageRole::kAssistant) {
       if (assistant_seen == quantized_turns) {
-        return i;
+        bounds.cutoff = i;
+      }
+      if (assistant_seen == epoch_total_turns) {
+        bounds.observe_limit = i;
+        break;
       }
       ++assistant_seen;
     }
   }
-  return 0;
+  return bounds;
 }
 
 struct PendingToolMask {
@@ -2421,6 +2431,91 @@ struct PendingToolMask {
   bool use_content_blocks{false};
   bool has_media_block{false};
 };
+
+struct ExtractedToolText {
+  std::string_view text_view{};
+  std::string joined_storage{};
+  std::size_t orig_bytes{0};
+  std::size_t orig_lines{0};
+  bool use_content_blocks{false};
+  bool has_media_block{false};
+  bool already_masked{false};
+};
+
+ExtractedToolText ExtractUnmaskedToolText(const pike::ai::ModelMessage& msg) {
+  ExtractedToolText out{};
+  if (!msg.content_blocks.empty()) {
+    std::size_t text_block_count = 0;
+    std::string_view single_text{};
+    for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
+      if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+        ++text_block_count;
+        single_text = tb->text;
+        out.orig_bytes += tb->text.size();
+        out.orig_lines += CountTextLines(tb->text);
+      } else {
+        out.has_media_block = true;
+      }
+    }
+    if (text_block_count > 0U) {
+      if (text_block_count == 1U && IsMaskedToolOutput(single_text)) {
+        out.already_masked = true;
+        return out;
+      }
+      out.use_content_blocks = true;
+      if (text_block_count == 1U) {
+        out.text_view = single_text;
+      } else {
+        out.joined_storage.reserve(out.orig_bytes);
+        for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
+          if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+            out.joined_storage += tb->text;
+          }
+        }
+        out.text_view = out.joined_storage;
+      }
+      return out;
+    }
+  }
+  if (IsMaskedToolOutput(msg.content)) {
+    out.already_masked = true;
+    return out;
+  }
+  out.orig_bytes = msg.content.size();
+  out.orig_lines = CountTextLines(msg.content);
+  out.text_view = msg.content;
+  return out;
+}
+
+struct SupersessionIndex {
+  std::unordered_map<std::string_view, std::size_t> last_mutation_msg_idx{};
+  std::optional<std::size_t> last_bash_msg_idx{};
+};
+
+SupersessionIndex BuildSupersessionIndex(
+    std::span<const pike::ai::ModelMessage> messages,
+    const std::unordered_map<std::string_view, ToolCallMeta>& meta_by_id) {
+  SupersessionIndex idx{};
+  for (std::size_t i = 0; i < messages.size(); ++i) {
+    const pike::ai::ModelMessage& msg = messages[i];
+    if (msg.role != pike::ai::MessageRole::kTool || msg.tool_call_id.empty()) {
+      continue;
+    }
+    const auto it = meta_by_id.find(msg.tool_call_id);
+    if (it == meta_by_id.end()) {
+      continue;
+    }
+    const ToolCallMeta& meta = it->second;
+    if (meta.name == "bash") {
+      idx.last_bash_msg_idx = i;
+    } else if ((meta.name == "edit" || meta.name == "write") &&
+               !meta.target_path.empty() && !IsToolResultError(msg)) {
+      auto& slot = idx.last_mutation_msg_idx[meta.target_path];
+      slot = std::max(slot, i);
+    }
+  }
+  return idx;
+}
 
 void ApplyPendingToolMask(pike::ai::ModelMessage& msg,
                           PendingToolMask& pending) {
@@ -2496,37 +2591,19 @@ ObservationMaskingResult MaskStaleToolOutputs(
     return result;
   }
 
-  const std::size_t cutoff = ctx_detail::ResolveEpochMaskCutoffIndex(
+  const auto bounds = ctx_detail::ResolveEpochMaskBounds(
       request.messages, config.keep_recent_turns, config.epoch_step_turns);
+  const std::size_t cutoff = bounds.cutoff;
   if (cutoff == 0) {
     return result;
   }
 
-  const auto meta_by_id = ctx_detail::BuildToolCallMetaById(request.messages);
-
-  // Identify succeeded mutations and the latest bash execution across all
-  // messages so causal supersession is detected accurately.
-  std::unordered_map<std::string_view, std::size_t> last_mutation_msg_idx;
-  std::optional<std::size_t> last_bash_msg_idx;
-  for (std::size_t i = 0; i < request.messages.size(); ++i) {
-    const pike::ai::ModelMessage& msg = request.messages[i];
-    if (msg.role != pike::ai::MessageRole::kTool || msg.tool_call_id.empty()) {
-      continue;
-    }
-    const auto it = meta_by_id.find(msg.tool_call_id);
-    if (it == meta_by_id.end()) {
-      continue;
-    }
-    const ctx_detail::ToolCallMeta& meta = it->second;
-    if (meta.name == "bash") {
-      last_bash_msg_idx = i;
-    } else if ((meta.name == "edit" || meta.name == "write") &&
-               !meta.target_path.empty() &&
-               !ctx_detail::IsToolResultError(msg)) {
-      auto& slot = last_mutation_msg_idx[meta.target_path];
-      slot = std::max(slot, i);
-    }
-  }
+  const auto observed =
+      std::span<const pike::ai::ModelMessage>{request.messages}.subspan(
+          0, bounds.observe_limit);
+  const auto meta_by_id = ctx_detail::BuildToolCallMetaById(observed);
+  const auto supersession =
+      ctx_detail::BuildSupersessionIndex(observed, meta_by_id);
 
   std::vector<ctx_detail::PendingToolMask> pending;
   std::size_t total_saved_bytes = 0;
@@ -2539,96 +2616,49 @@ ObservationMaskingResult MaskStaleToolOutputs(
 
     std::string_view tool_name = "tool";
     std::string_view target_path{};
-    if (!msg.tool_call_id.empty()) {
-      if (const auto it = meta_by_id.find(msg.tool_call_id);
-          it != meta_by_id.end()) {
-        tool_name = it->second.name;
-        target_path = it->second.target_path;
-      }
+    if (const auto it = meta_by_id.find(msg.tool_call_id);
+        !msg.tool_call_id.empty() && it != meta_by_id.end()) {
+      tool_name = it->second.name;
+      target_path = it->second.target_path;
     }
 
-    bool use_content_blocks = false;
-    bool has_media_block = false;
-    std::size_t orig_bytes = 0;
-    std::size_t orig_lines = 0;
-    std::string_view text_view{};
-    std::string joined_text;
-
-    if (!msg.content_blocks.empty()) {
-      bool has_text_block = false;
-      std::size_t text_block_count = 0;
-      std::string_view single_text{};
-      for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
-        if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
-          has_text_block = true;
-          ++text_block_count;
-          single_text = tb->text;
-          orig_bytes += tb->text.size();
-          orig_lines += ctx_detail::CountTextLines(tb->text);
-        } else {
-          has_media_block = true;
-        }
-      }
-      if (has_text_block) {
-        if (text_block_count == 1U &&
-            ctx_detail::IsMaskedToolOutput(single_text)) {
-          continue;
-        }
-        use_content_blocks = true;
-        if (text_block_count == 1U) {
-          text_view = single_text;
-        } else {
-          joined_text.reserve(orig_bytes);
-          for (const pike::ai::ContentBlock& blk : msg.content_blocks) {
-            if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
-              joined_text += tb->text;
-            }
-          }
-          text_view = joined_text;
-        }
-      }
-    }
-
-    if (!use_content_blocks) {
-      if (ctx_detail::IsMaskedToolOutput(msg.content)) {
-        continue;
-      }
-      orig_bytes = msg.content.size();
-      orig_lines = ctx_detail::CountTextLines(msg.content);
-      text_view = msg.content;
+    const auto extracted = ctx_detail::ExtractUnmaskedToolText(msg);
+    if (extracted.already_masked) {
+      continue;
     }
 
     std::string replacement;
     if (tool_name == "read" && !target_path.empty() &&
-        orig_bytes >= config.min_superseded_read_bytes) {
-      if (const auto it = last_mutation_msg_idx.find(target_path);
-          it != last_mutation_msg_idx.end() && it->second > i) {
-        replacement =
-            ctx_detail::FormatSupersededReadOutput(target_path, orig_bytes);
+        extracted.orig_bytes >= config.min_superseded_read_bytes) {
+      if (const auto it = supersession.last_mutation_msg_idx.find(target_path);
+          it != supersession.last_mutation_msg_idx.end() && it->second > i) {
+        replacement = ctx_detail::FormatSupersededReadOutput(
+            target_path, extracted.orig_bytes);
       }
     }
     if (replacement.empty() && tool_name == "bash" &&
-        last_bash_msg_idx.has_value() && *last_bash_msg_idx > i &&
-        orig_bytes >= config.min_superseded_bash_bytes) {
+        supersession.last_bash_msg_idx.has_value() &&
+        *supersession.last_bash_msg_idx > i &&
+        extracted.orig_bytes >= config.min_superseded_bash_bytes) {
       replacement = ctx_detail::FormatSupersededBashOutput(
-          text_view, orig_bytes, orig_lines);
+          extracted.text_view, extracted.orig_bytes, extracted.orig_lines);
     }
-    if (replacement.empty() && orig_bytes >= config.min_mask_bytes) {
-      replacement =
-          ctx_detail::FormatMaskedToolOutput(tool_name, orig_bytes, orig_lines);
+    if (replacement.empty() && extracted.orig_bytes >= config.min_mask_bytes) {
+      replacement = ctx_detail::FormatMaskedToolOutput(
+          tool_name, extracted.orig_bytes, extracted.orig_lines);
     }
 
-    if (replacement.empty() || replacement.size() >= orig_bytes) {
+    if (replacement.empty() || replacement.size() >= extracted.orig_bytes) {
       continue;
     }
 
-    total_saved_bytes += (orig_bytes - replacement.size());
+    total_saved_bytes += (extracted.orig_bytes - replacement.size());
     pending.push_back(ctx_detail::PendingToolMask{
         .msg_idx = i,
-        .orig_bytes = orig_bytes,
+        .orig_bytes = extracted.orig_bytes,
         .replacement = std::move(replacement),
-        .use_content_blocks = use_content_blocks,
-        .has_media_block = has_media_block,
+        .use_content_blocks = extracted.use_content_blocks,
+        .has_media_block = extracted.has_media_block,
     });
   }
 

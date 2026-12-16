@@ -206,6 +206,34 @@ TEST_CASE(
   const auto res30 = MaskStaleToolOutputs(req30, cfg, 200'000, 70'000);
   CHECK(res30.active);
   CHECK(res30.masked_count == 24);
+
+  // Mid-epoch edits/bash added AFTER epoch 1 activates (turns 19..29) MUST NOT
+  // retroactively fold an unmasked pre-cutoff read (< 4096 B) until turn 30!
+  InferenceRequest req_mid;
+  req_mid.messages.push_back(MakeUser("start"));
+  req_mid.messages.push_back(
+      MakeAssistantToolCall("early_r", "read", R"({"path":"src/stable.cpp"})"));
+  req_mid.messages.push_back(
+      MakeToolResult("early_r", std::string(900, 'S')));  // >= 512, < 4096
+  for (std::size_t t = 2; t <= 18; ++t) {
+    const std::string id = "t" + std::to_string(t);
+    req_mid.messages.push_back(MakeAssistantToolCall(id, "grep"));
+    req_mid.messages.push_back(MakeToolResult(id, std::string(5'000, 'G')));
+  }
+  InferenceRequest snap18 = req_mid;
+  (void)MaskStaleToolOutputs(snap18, cfg, 200'000, 70'000);
+  CHECK(snap18.messages[2].content == std::string(900, 'S'));
+
+  // Turn 19 edits src/stable.cpp mid-epoch: early_r MUST stay untouched at T19!
+  req_mid.messages.push_back(MakeAssistantToolCall(
+      "mid_edit", "edit", R"({"path":"src/stable.cpp"})"));
+  req_mid.messages.push_back(
+      MakeToolResult("mid_edit", "edited src/stable.cpp"));
+  InferenceRequest snap19 = req_mid;
+  (void)MaskStaleToolOutputs(snap19, cfg, 200'000, 70'000);
+  for (std::size_t m = 0; m < snap18.messages.size(); ++m) {
+    CHECK(snap19.messages[m] == snap18.messages[m]);
+  }
 }
 
 TEST_CASE(

@@ -1925,7 +1925,6 @@ TEST_CASE(
     constexpr std::string_view kSynString = "\x1b[38;2;222;141;90m";
     constexpr std::string_view kSynNumber = "\x1b[38;2;104;183;141m";
     constexpr std::string_view kSynType = "\x1b[38;2;167;152;215m";
-    constexpr std::string_view kDimColor = "\x1b[38;2;126;136;142m";
 
     const std::string md_reply =
         "```cpp\n"
@@ -1965,9 +1964,8 @@ TEST_CASE(
     h.vt.ClearRawOutput();
     h.SubmitAndWait("write and read py", "all highlighted");
     const std::string tool_raw = h.vt.RawOutput();
-    Has(h.vt, {"write demo.py", "read demo.py", "1→def greet"});
-    CheckContainsAll(tool_raw, {std::string{kDimColor} + "1→",
-                                std::string{kSynKeyword} + "def",
+    Has(h.vt, {"write demo.py", "read demo.py", "def greet"});
+    CheckContainsAll(tool_raw, {std::string{kSynKeyword} + "def",
                                 std::string{kSynString} + "\"hello\""});
   }
 

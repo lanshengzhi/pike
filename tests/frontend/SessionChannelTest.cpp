@@ -601,24 +601,25 @@ TEST_CASE(
         mcp_path, MakeFakeProjectMcpJson("demo", "structured", "deferred")));
     MockProviderEnvironment env{ws, agent, {.mcp_config = mcp_path}};
 
-    // 1. Default: codemode inactive, no Codemode: hints on direct tools.
+    // 1. Default: codemode active in mode=on, no Codemode: hints on core
+    // built-in tools.
     {
       auto ch = OpenCh({.spec = InMemSpec()});
       REQUIRE(
           ch->Submit(session::SubmitPrompt{.prompt = "default"}).has_value());
       const auto reqs = ch->Models().Inference().RecordedRequests();
       REQUIRE(reqs.size() == 1U);
-      CHECK(find_tool(reqs[0].tools, "codemode") == nullptr);
+      CHECK(find_tool(reqs[0].tools, "codemode") != nullptr);
       const auto* rd = find_tool(reqs[0].tools, "read");
       REQUIRE(rd != nullptr);
       CheckLacks(rd->description, "Codemode:");
     }
 
-    // 2. Settings codemode.mode = "only" alone keeps codemode opt-in
-    // (inactive).
-    REQUIRE(
-        TryWriteFile(agent + "/config.json",
-                     R"({"codemode":{"mode":"only","inline_budget":250}})"));
+    // 2. Settings default_tools -codemode opts out even if codemode.mode =
+    // "only" is set.
+    REQUIRE(TryWriteFile(
+        agent + "/config.json",
+        R"({"default_tools":["-codemode"],"codemode":{"mode":"only","inline_budget":250}})"));
     {
       auto ch = OpenCh({.spec = InMemSpec()});
       REQUIRE(
@@ -682,7 +683,7 @@ TEST_CASE(
       REQUIRE(rd != nullptr);
       REQUIRE(bs != nullptr);
       CheckLacks(rd->description, "Codemode:");
-      CheckHas(bs->description, "Codemode: `tools.bash(args)` resolves to");
+      CheckLacks(bs->description, "Codemode:");
     }
 
     // 5. CLI --codemode-mode only implicitly activates codemode without
@@ -888,7 +889,7 @@ TEST_CASE(
       REQUIRE(rd != nullptr);
       REQUIRE(bs != nullptr);
       CheckLacks(rd->description, "Codemode:");
-      CheckHas(bs->description, "Codemode:");
+      CheckLacks(bs->description, "Codemode:");
       CHECK(reqs[0].cache.retention == ai::CacheRetention::kLong);
       CHECK(reqs[0].cache.routing_key.starts_with("pike-p-"));
     }
