@@ -316,8 +316,22 @@ TEST_CASE("McpHost: stdio paging, faults, resource fan-out, and reconnect") {
       int to_ms;
     };
     for (const auto& tc : std::vector<Fault>{
-             {"flaky", "crash-call", "{}", "", false, false, {}, 5000},
-             {"badframe", "malformed-call", "{}", "", false, true, {}, 5000},
+             {"flaky",
+              "crash-call",
+              R"({"text":"x"})",
+              "",
+              false,
+              false,
+              {},
+              5000},
+             {"badframe",
+              "malformed-call",
+              R"({"text":"x"})",
+              "",
+              false,
+              true,
+              {},
+              5000},
              {"srvreq",
               "server-request",
               R"({"text":"ok"})",
@@ -326,9 +340,9 @@ TEST_CASE("McpHost: stdio paging, faults, resource fan-out, and reconnect") {
               false,
               {},
               5000},
-             {"rpcerr", "rpc-error", "{}", "Invalid params", false, false,
-              ErrorCode::kToolExecutionFailed, 5000},
-             {"slow", "slow-call", "{}", "timed out", false, false,
+             {"rpcerr", "rpc-error", R"({"text":"x"})", "Invalid params", false,
+              false, ErrorCode::kToolExecutionFailed, 5000},
+             {"slow", "slow-call", R"({"text":"x"})", "timed out", false, false,
               ErrorCode::kTimeout, 120}}) {
       CAPTURE(tc.name);
       auto def = Stdio(std::string{tc.name}, std::string{tc.mode});

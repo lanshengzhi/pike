@@ -115,6 +115,15 @@ struct ToolPipeline::Impl {
   [[nodiscard]] std::expected<detail::ValidatedCall, detail::PrepareFailure>
   PrepareCall(const ToolCallRequest& request,
               detail::ResultFor result_for) const;
+  // The MCP server `request` needs that is still connecting, if any. Looks
+  // through `tool_call`.
+  [[nodiscard]] std::optional<std::string> FindConnectingNamespace(
+      const ToolCallRequest& request, detail::ResultFor result_for) const;
+  // `PrepareCall`, after waiting for that server to connect or fail.
+  [[nodiscard]] static pike::Task<
+      std::expected<detail::ValidatedCall, detail::PrepareFailure>>
+  PrepareCallWhenReady(pike::WeakHandle<Impl> owner, ToolCallRequest request,
+                       detail::ResultFor result_for, pike::CancelToken token);
   // Resolves targets only now, so they reflect calls that ran before this one.
   [[nodiscard]] static pike::Task<detail::CallResult> ExecuteCall(
       pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
@@ -127,7 +136,7 @@ struct ToolPipeline::Impl {
                                                const DynamicTool* dynamic,
                                                detail::CallRoute route) const;
   [[nodiscard]] std::expected<detail::ValidatedCall, detail::PrepareFailure>
-  PrepareTarget(const ToolCallRequest& request, detail::CallRoute route) const;
+  PrepareTarget(ToolCallRequest request, detail::CallRoute route) const;
 
   enum class GateOutcomeKind : std::uint8_t {
     kAllow = 0,

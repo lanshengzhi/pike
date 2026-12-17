@@ -1450,43 +1450,6 @@ std::string AppendCompactSignatureHint(const ImplT& impl,
   return message;
 }
 
-std::optional<std::string_view> ExtractMcpNamespaceName(
-    std::string_view tool_name) noexcept {
-  if (!tool_name.starts_with("mcp__")) return std::nullopt;
-  const std::size_t sep = tool_name.find("__", 5U);
-  if (sep == std::string_view::npos || sep <= 5U) return std::nullopt;
-  return tool_name.substr(5U, sep - 5U);
-}
-
-std::string ComparableToolKey(std::string_view name) {
-  std::string out;
-  out.reserve(name.size());
-  for (const char raw : name) {
-    const auto ch = static_cast<unsigned char>(raw);
-    if (ch >= 'A' && ch <= 'Z') {
-      out.push_back(static_cast<char>(ch - 'A' + 'a'));
-    } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
-      out.push_back(static_cast<char>(ch));
-    }
-  }
-  return out;
-}
-
-template <typename ImplT>
-std::optional<std::string> ResolveUniqueDynamicComparable(
-    const ImplT& impl, std::string_view raw_name) {
-  const std::string wanted = ComparableToolKey(raw_name);
-  if (wanted.empty()) return std::nullopt;
-  std::optional<std::string> match;
-  for (const std::unique_ptr<DynamicTool>& dyn : impl.dynamic_tools) {
-    if (ComparableToolKey(dyn->schema.name) == wanted) {
-      if (match.has_value()) return std::nullopt;
-      match = dyn->schema.name;
-    }
-  }
-  return match;
-}
-
 codemode::HostReply ToHostReply(detail::CallResult result) {
   if (result.script_json.has_value()) {
     return {
@@ -1519,52 +1482,17 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     std::string parent_call_id, BashSessionEnv bash_env,
     pike::CancelToken token,
     codemode::NestedCallHost::ApprovalWaitObserver on_approval_wait) {
-  auto err_reply = [](std::string msg) {
-    return codemode::HostReply{.ok = false, .value = std::move(msg)};
-  };
-  ImplT* impl = owner.Get();
-  if (impl == nullptr || token.IsCancelled()) {
-    co_return err_reply("Operation aborted");
-  }
-  // If the script called an MCP tool belonging to a namespace that is still
-  // connecting, transparently await server readiness before validating/running.
-  if (const auto mcp_ns = ExtractMcpNamespaceName(req.name);
-      mcp_ns.has_value() && impl->pending_namespaces_provider &&
-      impl->namespace_ready_waiter) {
-    const std::vector<std::string> pending =
-        impl->pending_namespaces_provider();
-    const auto it =
-        std::find_if(pending.begin(), pending.end(), [&](const std::string& p) {
-          return ComparableToolKey(p) == ComparableToolKey(*mcp_ns);
-        });
-    if (it != pending.end()) {
-      const std::string& ns_str = *it;
-      auto waiter = impl->namespace_ready_waiter;
-      (void)co_await pike::AwaitAsyncOp<bool>(
-          [waiter = std::move(waiter),
-           ns_str](std::move_only_function<void(bool)> done) mutable
-              -> pike::AsyncOp { return waiter(ns_str, std::move(done)); },
-          []() { return false; }, token);
-      impl = owner.Get();
-      if (impl == nullptr || token.IsCancelled()) {
-        co_return err_reply("Operation aborted");
-      }
-    }
-  }
-  if (detail::FindScriptTool(req.name) == nullptr &&
-      impl->FindDynamic(req.name) == nullptr) {
-    if (auto resolved_name = ResolveUniqueDynamicComparable(*impl, req.name);
-        resolved_name.has_value()) {
-      req.name = std::move(*resolved_name);
-    }
-  }
-  auto prepared = impl->PrepareCall(req, detail::ResultFor::kScript);
+  auto prepared = co_await ImplT::PrepareCallWhenReady(
+      owner, std::move(req), detail::ResultFor::kScript, token);
   if (!prepared.has_value()) {
-    std::string message = std::move(prepared.error().outcome.error.message);
-    co_return err_reply(
-        prepared.error().invalid_arguments
-            ? AppendCompactSignatureHint(*impl, req.name, std::move(message))
-            : std::move(message));
+    ToolOutcome& failed = prepared.error().outcome;
+    const ImplT* impl = owner.Get();
+    if (impl != nullptr && prepared.error().invalid_arguments) {
+      failed.error.message = AppendCompactSignatureHint(
+          *impl, failed.name, std::move(failed.error.message));
+    }
+    co_return codemode::HostReply{.ok = false,
+                                  .value = std::move(failed.error.message)};
   }
   co_return ToHostReply(co_await ImplT::ExecuteCall(
       std::move(owner), std::move(*prepared),

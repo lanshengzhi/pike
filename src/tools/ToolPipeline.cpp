@@ -95,12 +95,6 @@ std::vector<ToolOutcome> CancelledOutcomes(
   return out;
 }
 
-bool IsReadOnlyCall(const detail::ValidatedCall& call) noexcept {
-  return call.spec != nullptr
-             ? call.spec->read_only
-             : (call.dynamic != nullptr && call.dynamic->read_only);
-}
-
 template <typename ImplT>
 bool ShouldDeclareTopLevel(const ImplT& impl, ToolExposure exposure) noexcept {
   if (exposure == ToolExposure::kHidden ||
@@ -386,6 +380,14 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
 
 namespace {
 
+struct BatchCall {
+  // Empty once the call has an outcome, or while `awaits_server` is set.
+  std::optional<detail::ValidatedCall> prepared{};
+  // Names a tool on an MCP server that was still connecting when the batch
+  // began. Prepared in turn, and runs alone.
+  bool awaits_server{false};
+};
+
 struct BatchStep {
   bool concurrent_group{false};
   std::size_t begin{0};
@@ -408,20 +410,19 @@ std::optional<detail::WriteTarget> WriteTargetOf(
   return std::nullopt;
 }
 
-BatchStep NextBatchStep(
-    const std::vector<std::optional<detail::ValidatedCall>>& validated,
-    std::size_t begin, std::string_view workspace_root) {
-  const auto& first_opt = validated[begin];
+BatchStep NextBatchStep(std::span<const BatchCall> batch, std::size_t begin,
+                        std::string_view workspace_root) {
+  const auto& first_opt = batch[begin].prepared;
   if (!first_opt.has_value()) {
     return BatchStep{
         .concurrent_group = false, .begin = begin, .end = begin + 1};
   }
   const detail::ValidatedCall& first = *first_opt;
-  if (IsReadOnlyCall(first)) {
+  if (first.read_only) {
     std::size_t end = begin + 1;
-    while (end < validated.size()) {
-      const auto& next_opt = validated[end];
-      if (!next_opt.has_value() || !IsReadOnlyCall(*next_opt)) break;
+    while (end < batch.size()) {
+      const auto& next_opt = batch[end].prepared;
+      if (!next_opt.has_value() || !next_opt->read_only) break;
       ++end;
     }
     return BatchStep{.concurrent_group = true, .begin = begin, .end = end};
@@ -435,8 +436,8 @@ BatchStep NextBatchStep(
     std::vector<detail::WriteTarget> wave_targets;
     wave_targets.push_back(std::move(*first_target));
     std::size_t end = begin + 1;
-    while (end < validated.size()) {
-      const auto& next_opt = validated[end];
+    while (end < batch.size()) {
+      const auto& next_opt = batch[end].prepared;
       if (!next_opt.has_value() || !IsFileWriteOrEditCall(*next_opt)) break;
       auto target = WriteTargetOf(*next_opt, workspace_root);
       if (!target.has_value()) break;
@@ -470,27 +471,18 @@ void ApplyCodemodeStoreWrites(std::map<std::string, std::string>& store,
   }
 }
 
-void CancelValidatedRange(
-    std::vector<std::optional<detail::ValidatedCall>>& validated,
-    std::vector<ToolOutcome>& outcomes, std::size_t begin, std::size_t end) {
-  for (std::size_t i = begin; i < end; ++i) {
-    if (const auto& opt = validated[i]; opt.has_value()) {
-      outcomes[i] = CancelledOutcome(opt->request);
-      if (opt->is_unwrapped_tool_call) {
-        outcomes[i].resolved_arguments_json = opt->request.arguments;
-      }
-    }
-  }
-}
-
-void SkipValidatedRangeAfterDecline(
-    std::vector<std::optional<detail::ValidatedCall>>& validated,
-    std::vector<ToolOutcome>& outcomes, std::size_t begin, std::size_t end) {
-  for (std::size_t i = begin; i < end; ++i) {
-    if (const auto& opt = validated[i]; opt.has_value()) {
-      outcomes[i] = detail::SkippedAfterDeclineOutcome(opt->request);
-      if (opt->is_unwrapped_tool_call) {
-        outcomes[i].resolved_arguments_json = opt->request.arguments;
+// Gives every call from `begin` on that has no outcome yet the same one.
+void SettleRemaining(std::span<const ToolCallRequest> calls,
+                     std::span<const BatchCall> batch,
+                     std::vector<ToolOutcome>& outcomes, std::size_t begin,
+                     ToolOutcome (*make_outcome)(const ToolCallRequest&)) {
+  for (std::size_t i = begin; i < batch.size(); ++i) {
+    if (batch[i].awaits_server) {
+      outcomes[i] = make_outcome(calls[i]);
+    } else if (const auto& prepared = batch[i].prepared; prepared.has_value()) {
+      outcomes[i] = make_outcome(prepared->request);
+      if (prepared->is_unwrapped_tool_call) {
+        outcomes[i].resolved_arguments_json = prepared->request.arguments;
       }
     }
   }
@@ -518,13 +510,18 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
   if (impl == nullptr || token.IsCancelled()) {
     co_return CancelledOutcomes(calls);
   }
-  std::vector<std::optional<detail::ValidatedCall>> validated(calls.size());
+  std::vector<BatchCall> batch(calls.size());
   for (std::size_t i = 0; i < calls.size(); ++i) {
+    if (impl->FindConnectingNamespace(calls[i], detail::ResultFor::kModel)
+            .has_value()) {
+      batch[i].awaits_server = true;
+      continue;
+    }
     auto checked = impl->PrepareCall(calls[i], detail::ResultFor::kModel);
     if (!checked.has_value()) {
       outcomes[i] = std::move(checked.error().outcome);
     } else {
-      validated[i] = std::move(*checked);
+      batch[i].prepared = std::move(*checked);
     }
   }
 
@@ -548,26 +545,39 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
       .skip_unstarted = declined->Token(),
   };
 
-  for (std::size_t cursor = 0; cursor < validated.size();) {
-    if (!validated[cursor].has_value()) {
+  for (std::size_t cursor = 0; cursor < batch.size();) {
+    if (!batch[cursor].prepared.has_value() && !batch[cursor].awaits_server) {
       ++cursor;
       continue;
     }
     Impl* cur = owner.Get();
     if (cur == nullptr || token.IsCancelled()) {
-      CancelValidatedRange(validated, outcomes, cursor, validated.size());
+      SettleRemaining(calls, batch, outcomes, cursor, &CancelledOutcome);
       break;
     }
     if (declined->Token().IsCancelled()) {
-      SkipValidatedRangeAfterDecline(validated, outcomes, cursor,
-                                     validated.size());
+      SettleRemaining(calls, batch, outcomes, cursor,
+                      &detail::SkippedAfterDeclineOutcome);
       break;
     }
+    if (batch[cursor].awaits_server) {
+      auto checked = co_await PrepareCallWhenReady(
+          owner, calls[cursor], detail::ResultFor::kModel, token);
+      batch[cursor].awaits_server = false;
+      if (!checked.has_value()) {
+        outcomes[cursor] = std::move(checked.error().outcome);
+      } else {
+        outcomes[cursor] = co_await ExecuteBatchCall(
+            owner, std::move(*checked), call_context, token, declined);
+      }
+      ++cursor;
+      continue;
+    }
     const BatchStep step =
-        NextBatchStep(validated, cursor, cur->config.workspace_root);
+        NextBatchStep(batch, cursor, cur->config.workspace_root);
     cursor = step.end;
     if (!step.concurrent_group) {
-      if (auto& call = validated[step.begin]; call.has_value()) {
+      if (auto& call = batch[step.begin].prepared; call.has_value()) {
         outcomes[step.begin] = co_await ExecuteBatchCall(
             owner, std::move(*call), call_context, token, declined);
         ApplyCodemodeStoreWrites(codemode_store, outcomes[step.begin]);
@@ -579,7 +589,7 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
     tasks.reserve(step.end - step.begin);
     launched.reserve(step.end - step.begin);
     for (std::size_t i = step.begin; i < step.end; ++i) {
-      if (auto& call = validated[i]; call.has_value()) {
+      if (auto& call = batch[i].prepared; call.has_value()) {
         launched.push_back(i);
         tasks.push_back(ExecuteBatchCall(owner, std::move(*call), call_context,
                                          token, declined));
