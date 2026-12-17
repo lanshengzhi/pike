@@ -1745,13 +1745,9 @@ struct McpHost::Impl {
     std::vector<ServerEntry*> launched{};
   };
 
-  static void SettleBatch(const pike::WeakHandle<Impl>& weak,
-                          const std::shared_ptr<BatchState>& batch, Status st) {
-    if (batch->done) return;
-    batch->done = true;
-    if (Impl* cur = weak.Get()) {
-      cur->RemoveActiveOp(batch->track_id);
-    }
+  // Reports a batch already marked `done`. The callback may own the host, so
+  // nothing may touch the host afterwards.
+  static void ReportBatch(const std::shared_ptr<BatchState>& batch, Status st) {
     auto cb = std::move(batch->on_complete);
     const pike::OpId op_id = batch->op;
     pike::EventLoop* loop_ptr = batch->loop;
@@ -1759,13 +1755,20 @@ struct McpHost::Impl {
     if (op_id != 0) loop_ptr->Complete(op_id);
   }
 
+  static void SettleBatch(const pike::WeakHandle<Impl>& weak,
+                          const std::shared_ptr<BatchState>& batch, Status st) {
+    if (batch->done) return;
+    batch->done = true;
+    if (Impl* cur = weak.Get()) {
+      cur->RemoveActiveOp(batch->track_id);
+    }
+    ReportBatch(batch, std::move(st));
+  }
+
   static void CancelBatch(const pike::WeakHandle<Impl>& weak,
                           const std::shared_ptr<BatchState>& batch) {
     if (batch->done) return;
     batch->done = true;
-    auto cb = std::move(batch->on_complete);
-    const pike::OpId op_id = batch->op;
-    pike::EventLoop* loop_ptr = batch->loop;
     if (Impl* live = weak.Get()) {
       live->RemoveActiveOp(batch->track_id);
       for (ServerEntry* ep : batch->launched) {
@@ -1777,8 +1780,7 @@ struct McpHost::Impl {
         cur->RebuildResourceToolsAndAutoActivation();
       }
     }
-    if (cb) cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
-    if (op_id != 0) loop_ptr->Complete(op_id);
+    ReportBatch(batch, Fail(ErrorCode::kCancelled, "Operation aborted"));
   }
 
   static void CompleteBatchEntry(const pike::WeakHandle<Impl>& weak,
@@ -1786,11 +1788,15 @@ struct McpHost::Impl {
                                  bool batch_fail_fast, Status st) {
     if (batch->done) return;
     if (!st.has_value() && batch_fail_fast) {
+      // `Stop` cancels the servers still connecting, and their callbacks
+      // re-enter here. Marking the batch done first keeps them from reporting
+      // it, which could destroy the host while `Stop` is still running.
+      batch->done = true;
       if (Impl* live = weak.Get()) {
         live->RemoveActiveOp(batch->track_id);
         live->Stop();
       }
-      SettleBatch(weak, batch, std::move(st));
+      ReportBatch(batch, std::move(st));
       return;
     }
     if (batch->remaining > 0) --batch->remaining;
