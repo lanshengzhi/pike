@@ -121,7 +121,7 @@ struct ToolPipeline::Impl {
       detail::CallContext ctx, pike::CancelToken token);
 
   // Fails unless selection, exposure, and activation let `route` call `name`.
-  // Exactly one of `spec` and `dynamic` is set.
+  // `spec` or `dynamic` is its definition; both are null for an unknown tool.
   [[nodiscard]] pike::Status CheckToolCallable(std::string_view name,
                                                const detail::ToolSpec* spec,
                                                const DynamicTool* dynamic,

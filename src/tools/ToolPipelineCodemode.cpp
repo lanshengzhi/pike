@@ -966,9 +966,8 @@ bool IsCallableFromScript(const ImplT& impl, std::string_view name) {
   const detail::ToolSpec* spec = detail::FindScriptTool(name);
   const DynamicTool* dynamic =
       spec == nullptr ? impl.FindDynamic(name) : nullptr;
-  return (spec != nullptr || dynamic != nullptr) &&
-         impl.CheckToolCallable(name, spec, dynamic, detail::CallRoute::kScript)
-             .has_value();
+  return impl.CheckToolCallable(name, spec, dynamic, detail::CallRoute::kScript)
+      .has_value();
 }
 
 template <typename ImplT>

@@ -387,6 +387,24 @@ pike::Task<ToolOutcome> RunBashForScript(pike::WeakHandle<ImplT> owner,
   co_return MapBashOutcomeForScript(call.request, std::move(res));
 }
 
+// Rejects each target modified externally since the model last saw it.
+template <typename ImplT>
+std::vector<detail::EditManyTarget> RejectStaleTargets(
+    const ImplT& impl, const detail::EditManyArgs& args,
+    std::vector<detail::EditManyTarget> targets) {
+  for (std::size_t i = 0U; i < targets.size(); ++i) {
+    if (targets[i].rejected.has_value()) continue;
+    const detail::EditManyFileEntry& entry = args.files[i];
+    if (pike::Status stale = impl.CheckExternalModification(
+            targets[i].resolved_path, entry.path,
+            entry.content.has_value() ? "overwriting" : "editing");
+        !stale.has_value()) {
+      targets[i].rejected = std::move(stale.error());
+    }
+  }
+  return targets;
+}
+
 // Runs an authorized `read_many` / `edit_many` off-thread and records the
 // identity of every file it read or wrote.
 template <typename ImplT, typename WorkFn>
@@ -470,6 +488,10 @@ pike::Status ToolPipeline::Impl::CheckToolCallable(
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "tool '" + std::string{name} + "' " + std::string{why});
   };
+  if (spec == nullptr && dynamic == nullptr) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "unknown tool '" + std::string{name} + "'");
+  }
   if (selection.no_tools) return fail("is disabled by tool selection");
   if (IsExcludedBySelection(name)) return fail("is excluded by tool selection");
   if (spec != nullptr && !spec->script_only_parent.empty()) {
@@ -525,10 +547,6 @@ ToolPipeline::Impl::PrepareTarget(const ToolCallRequest& request,
                                      : FindBuiltin(request.name);
   const DynamicTool* dynamic =
       spec == nullptr ? FindDynamic(request.name) : nullptr;
-  if (spec == nullptr && dynamic == nullptr) {
-    return fail(pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                                "unknown tool '" + request.name + "'"));
-  }
   if (pike::Status callable =
           CheckToolCallable(request.name, spec, dynamic, route);
       !callable.has_value()) {
@@ -963,17 +981,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           });
     case detail::ToolKind::kEditMany: {
       const auto& args = std::get<detail::EditManyArgs>(call.args);
-      std::vector<detail::EditManyTarget> targets = call.edit_many_targets;
-      for (std::size_t i = 0U; i < targets.size(); ++i) {
-        if (targets[i].rejected.has_value()) continue;
-        const detail::EditManyFileEntry& entry = args.files[i];
-        if (pike::Status stale = impl->CheckExternalModification(
-                targets[i].resolved_path, entry.path,
-                entry.content.has_value() ? "overwriting" : "editing");
-            !stale.has_value()) {
-          targets[i].rejected = std::move(stale.error());
-        }
-      }
+      std::vector<detail::EditManyTarget> targets =
+          RejectStaleTargets(*impl, args, call.edit_many_targets);
       co_return co_await RunMultiFileWork(
           std::move(owner), pool, call.request, std::move(token),
           [req = call.request, args, targets = std::move(targets),
@@ -1052,11 +1061,11 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
   switch (gate.kind) {
     case GateOutcomeKind::kAllow:
     case GateOutcomeKind::kCancelled:
-      if (!owner.Alive() || token.IsCancelled()) {
-        outcome = CancelledOutcome(call.request);
-      } else if (ctx.skip_unstarted.IsCancelled()) {
+      if (owner.Alive() && !token.IsCancelled() &&
+          ctx.skip_unstarted.IsCancelled()) {
         outcome = detail::SkippedAfterDeclineOutcome(call.request);
-      } else if (gate.kind == GateOutcomeKind::kCancelled) {
+      } else if (!owner.Alive() || token.IsCancelled() ||
+                 gate.kind == GateOutcomeKind::kCancelled) {
         outcome = CancelledOutcome(call.request);
       } else {
         outcome = co_await RunToolBody(owner, call, ctx, token);
