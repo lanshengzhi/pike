@@ -767,6 +767,7 @@ TEST_CASE(
     w.EndArray();
   });
   REQUIRE(ParseJson(client.WaitResponse("rec-1")).GetBool("success") == true);
+  WaitForMcpReady(client, "ephem");
   client.Close();
 
   // Cleanly stop the daemon.
