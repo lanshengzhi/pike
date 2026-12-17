@@ -208,7 +208,11 @@ class HostTestClient {
 
   void SendLine(std::string_view json_line, bool record = true) {
     if (record) {
-      transcript_.push_back({.dir = "c2s", .line = std::string{json_line}});
+      // Goes before the frames the test has not read yet. Otherwise its place
+      // would depend on how many of them happened to arrive before this send.
+      const auto unread = static_cast<std::ptrdiff_t>(inbox_.size());
+      transcript_.insert(transcript_.end() - unread,
+                         {.dir = "c2s", .line = std::string{json_line}});
     }
     if (has_proc_) {
       REQUIRE(proc_op_ != 0U);
@@ -553,6 +557,7 @@ class HostTestClient {
       .skip_empty_lines = true,
   }};
   std::deque<std::string> inbox_{};
+  // Every frame; the last `inbox_.size()` entries are the unread ones.
   std::vector<RecordedHostFrame> transcript_{};
   std::string stderr_text_{};
   std::string last_error_{};
