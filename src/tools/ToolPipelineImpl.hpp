@@ -3,6 +3,7 @@
 #include "BashExecutor.hpp"
 #include "CodemodeExecutor.hpp"
 #include "ExecutionPolicyInternal.hpp"
+#include "ToolInvocation.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/CancelToken.hpp"
@@ -15,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <map>
 #include <memory>
 #include <optional>
@@ -89,13 +91,6 @@ struct ToolPipeline::Impl {
   [[nodiscard]] bool IsExcludedByCliTools(
       std::string_view name, bool enforce_positive_allowlist) const;
   [[nodiscard]] bool IsActiveTool(std::string_view name) const;
-  // Fails unless tool selection, exposure, and activation allow `name` to run.
-  // Exactly one of `spec` and `dynamic` is set. Shared by direct calls and
-  // `tool_call`; only direct calls may reach `model-only` tools.
-  [[nodiscard]] pike::Status CheckToolCallable(std::string_view name,
-                                               const detail::ToolSpec* spec,
-                                               const DynamicTool* dynamic,
-                                               bool allow_model_only) const;
   [[nodiscard]] bool IsCodemodeActive() const;
   [[nodiscard]] bool IsCodemodeOnlyActive() const;
   void SetActiveTools(std::vector<std::string> names);
@@ -113,12 +108,31 @@ struct ToolPipeline::Impl {
       std::string parent_call_id, BashSessionEnv bash_env,
       std::map<std::string, std::string> initial_store = {});
 
-  // Execution & unified pre-execution policy gate (ToolPipeline.cpp)
+  // The life of one call, identical on every route (ToolInvocation.cpp)
+
+  // Checks that the tool may be called and its arguments are valid. Unwraps
+  // `tool_call` into the call it names.
+  [[nodiscard]] std::expected<detail::ValidatedCall, detail::PrepareFailure>
+  PrepareCall(const ToolCallRequest& request,
+              detail::ResultFor result_for) const;
+  // Resolves targets only now, so they reflect calls that ran before this one.
+  [[nodiscard]] static pike::Task<detail::CallResult> ExecuteCall(
+      pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
+      detail::CallContext ctx, pike::CancelToken token);
+
+  // Fails unless selection, exposure, and activation let `route` call `name`.
+  // Exactly one of `spec` and `dynamic` is set.
+  [[nodiscard]] pike::Status CheckToolCallable(std::string_view name,
+                                               const detail::ToolSpec* spec,
+                                               const DynamicTool* dynamic,
+                                               detail::CallRoute route) const;
+  [[nodiscard]] std::expected<detail::ValidatedCall, detail::PrepareFailure>
+  PrepareTarget(const ToolCallRequest& request, detail::CallRoute route) const;
+
   enum class GateOutcomeKind : std::uint8_t {
     kAllow = 0,
     kDeniedByPolicy,
     kDeclinedByUser,
-    kSkippedAfterDecline,
     kCancelled,
   };
   struct GateResult {
@@ -145,9 +159,9 @@ struct ToolPipeline::Impl {
       detail::ValidatedCall& call) const;
   [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
       pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-      const BashSessionEnv& bash_env, detail::ReadExecutionOptions read_options,
-      pike::CancelToken token,
-      const std::map<std::string, std::string>* codemode_store = nullptr);
+      const detail::CallContext& ctx, pike::CancelToken token);
+
+  // Batch scheduling (ToolPipeline.cpp)
   [[nodiscard]] static pike::Task<std::vector<ToolOutcome>> RunBatchCore(
       pike::WeakHandle<Impl> owner, std::vector<ToolCallRequest> calls,
       ToolBatchContext context, pike::CancelToken token);

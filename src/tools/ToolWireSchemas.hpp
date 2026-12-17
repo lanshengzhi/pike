@@ -34,6 +34,8 @@ enum class ToolKind : std::uint8_t {
   kToolSearch,
   kToolCall,
   kCodemode,
+  kReadMany,
+  kEditMany,
 };
 
 struct ToolSpec {
@@ -46,6 +48,8 @@ struct ToolSpec {
   std::span<const std::string_view> prompt_guidelines{};
   std::string_view description;
   std::string_view parameters_schema;
+  // Set for tools only scripts can call: the tool whose visibility they follow.
+  std::string_view script_only_parent{};
 };
 
 using read_kernel::ReadArgs;
@@ -115,20 +119,41 @@ struct CodemodeArgs {
   std::optional<std::uint64_t> max_output_tokens{};
 };
 
-using ValidatedArgs = std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs,
-                                   GrepParams, FindParams, LsParams,
-                                   ToolSearchArgs, ToolCallArgs, CodemodeArgs>;
+struct ReadManyArgs {
+  std::vector<std::string> paths{};
+  std::optional<std::int64_t> offset{};
+  std::optional<std::uint64_t> limit{};
+  std::optional<std::string> pattern{};
+};
 
+struct EditManyFileEntry {
+  std::string path{};
+  std::vector<EditPair> edits{};
+  std::optional<std::string> content{};
+};
+
+struct EditManyArgs {
+  std::vector<EditManyFileEntry> files{};
+  bool atomic{true};
+};
+
+using ValidatedArgs =
+    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
+                 FindParams, LsParams, ToolSearchArgs, ToolCallArgs,
+                 CodemodeArgs, ReadManyArgs, EditManyArgs>;
+
+// Built-ins the model can be offered. Excludes script-only tools.
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
+[[nodiscard]] std::span<const ToolSpec> ScriptOnlyToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view>
 DefaultActiveToolNames() noexcept;
 [[nodiscard]] const ToolSpec* FindTool(std::string_view name) noexcept;
+// Like `FindTool`, plus script-only tools.
+[[nodiscard]] const ToolSpec* FindScriptTool(std::string_view name) noexcept;
 [[nodiscard]] std::string_view BashParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedReadParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedGrepParametersSchema() noexcept;
 [[nodiscard]] std::string_view NestedFindParametersSchema() noexcept;
-[[nodiscard]] std::string_view NestedReadManyParametersSchema() noexcept;
-[[nodiscard]] std::string_view NestedEditManyParametersSchema() noexcept;
 [[nodiscard]] std::string_view CodemodeBaseDescription() noexcept;
 [[nodiscard]] std::string_view CodemodeFreeformLarkGrammar() noexcept;
 [[nodiscard]] bool IsCoreBuiltinToolName(std::string_view name) noexcept;
@@ -165,6 +190,19 @@ struct DeviceInode {
   bool operator==(const DeviceInode&) const = default;
 };
 
+// One approved `edit_many` target, index-aligned with `EditManyArgs::files`.
+struct EditManyTarget {
+  std::string resolved_path{};
+  // Where the write lands once symlinks in `resolved_path` are followed.
+  // Fixed at approval time and never resolved again.
+  std::string write_target{};
+  // Identity at approval time; empty when the file did not exist yet.
+  std::optional<DeviceInode> authorized_identity{};
+  // Set when the target was rejected before execution. Fails the whole call
+  // when `atomic`, otherwise only this entry.
+  std::optional<pike::Error> rejected{};
+};
+
 struct ValidatedCall {
   ToolCallRequest request;
   const ToolSpec* spec{nullptr};
@@ -172,6 +210,10 @@ struct ValidatedCall {
   ValidatedArgs args{ReadArgs{}};
   std::string resolved_path{};
   std::optional<DeviceInode> authorized_identity{};
+  // Index-aligned with `ReadManyArgs::paths`.
+  std::vector<std::string> read_many_paths{};
+  // Index-aligned with `EditManyArgs::files`.
+  std::vector<EditManyTarget> edit_many_targets{};
   bool is_unwrapped_tool_call{false};
 };
 
@@ -200,42 +242,6 @@ struct ReadExecutionOptions {
     const ToolCallRequest& request, const EditArgs& args,
     const std::string& resolved, std::size_t max_read_bytes,
     std::optional<DeviceInode> authorized_identity);
-
-struct ReadManyArgs {
-  std::vector<std::string> paths{};
-  std::optional<std::int64_t> offset{};
-  std::optional<std::uint64_t> limit{};
-  std::optional<std::string> pattern{};
-};
-
-struct EditManyFileEntry {
-  std::string path{};
-  std::vector<EditPair> edits{};
-  std::optional<std::string> content{};
-};
-
-struct EditManyArgs {
-  std::vector<EditManyFileEntry> files{};
-  bool atomic{true};
-};
-
-[[nodiscard]] pike::Result<ReadManyArgs> ValidateReadManyArguments(
-    std::string_view arguments);
-[[nodiscard]] pike::Result<EditManyArgs> ValidateEditManyArguments(
-    std::string_view arguments);
-
-// One approved `edit_many` target, index-aligned with `EditManyArgs::files`.
-struct EditManyTarget {
-  std::string resolved_path{};
-  // Where the write lands once symlinks in `resolved_path` are followed.
-  // Fixed at approval time and never resolved again.
-  std::string write_target{};
-  // Identity at approval time; empty when the file did not exist yet.
-  std::optional<DeviceInode> authorized_identity{};
-  // Set when the target was rejected before execution. Fails the whole call
-  // when `atomic`, otherwise only this entry.
-  std::optional<pike::Error> rejected{};
-};
 
 [[nodiscard]] pike::Result<EditManyTarget> InspectEditManyTarget(
     const std::string& resolved, std::string_view display_path);

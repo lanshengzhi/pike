@@ -315,9 +315,103 @@ ResolveMcpToolIdentity(const DynamicTool& dyn) {
   return {std::nullopt, std::nullopt};
 }
 
+namespace {
+
+// Builds one atomic request covering every target of a multi-file call.
+// `acts_as` names the single-target tools whose `tool_rules` also govern it.
+ToolApprovalRequest BuildApprovalRequestForMultiPath(
+    const ToolCallRequest& raw_req, std::string parent_tool_call_id,
+    bool is_edit, std::vector<std::string> acts_as,
+    std::span<const std::string> resolved_paths,
+    std::span<const std::string> canonical_roots) {
+  ToolApprovalRequest req{
+      .tool_call_id = raw_req.id,
+      .parent_tool_call_id = std::move(parent_tool_call_id),
+      .tool_name = raw_req.name,
+      .acts_as = std::move(acts_as),
+      .arguments_json = raw_req.arguments,
+      .nested_in_codemode = true,
+      .read_only = !is_edit,
+  };
+  bool any_inside = false;
+  bool any_outside = false;
+  for (const std::string& resolved : resolved_paths) {
+    const std::optional<std::string> canon =
+        CanonicalizePathFailClosed(resolved);
+    const std::string recorded = canon.has_value() ? *canon : resolved;
+    req.target_paths.push_back(recorded);
+    if (canon.has_value() && IsInsideAnyRoot(*canon, canonical_roots)) {
+      any_inside = true;
+    } else {
+      any_outside = true;
+      req.outside_root_paths.push_back(recorded);
+      if (canon.has_value()) {
+        const std::string dir = ParentDirectoryOf(*canon);
+        PushUniqueGrant(
+            req.proposed_session_grants,
+            SessionGrant{
+                .kind = is_edit ? SessionGrantKind::kOutsideEditDir
+                                : SessionGrantKind::kOutsideReadDir,
+                .directory = dir,
+                .label = std::string{is_edit ? "Allow edits under "
+                                             : "Allow reads under "} +
+                         dir + " for this session",
+            });
+      }
+    }
+  }
+  req.touches_workspace = any_inside;
+  if (is_edit && any_inside) {
+    PushUniqueGrant(req.proposed_session_grants,
+                    SessionGrant{
+                        .kind = SessionGrantKind::kWorkspaceEdits,
+                        .label = "Allow workspace edits for this session",
+                    });
+  }
+  if (is_edit) {
+    req.category = any_outside ? ToolCategory::kEditOutsideWorkspace
+                               : ToolCategory::kEditWorkspace;
+    req.reason = any_outside
+                     ? ("Edit " + std::to_string(req.target_paths.size()) +
+                        " files (including outside allowed roots)")
+                     : ("Edit " + std::to_string(req.target_paths.size()) +
+                        " workspace files");
+  } else {
+    req.category = any_outside ? ToolCategory::kReadOutsideWorkspace
+                               : ToolCategory::kReadWorkspace;
+    req.reason = any_outside
+                     ? ("Read " + std::to_string(req.target_paths.size()) +
+                        " files (including outside allowed roots)")
+                     : ("Read " + std::to_string(req.target_paths.size()) +
+                        " workspace files");
+  }
+  return req;
+}
+
+}  // namespace
+
 ToolApprovalRequest BuildApprovalRequestForCall(
     const ValidatedCall& call, std::span<const std::string> canonical_roots,
     bool nested_in_codemode, std::string parent_tool_call_id) {
+  if (std::holds_alternative<ReadManyArgs>(call.args)) {
+    return BuildApprovalRequestForMultiPath(
+        call.request, std::move(parent_tool_call_id), /*is_edit=*/false,
+        {"read"}, call.read_many_paths, canonical_roots);
+  }
+  if (const auto* edit_many = std::get_if<EditManyArgs>(&call.args)) {
+    std::vector<std::string> acts_as;
+    std::vector<std::string> paths;
+    for (const EditManyFileEntry& file : edit_many->files) {
+      const std::string_view tool = file.content.has_value() ? "write" : "edit";
+      if (!std::ranges::contains(acts_as, tool)) acts_as.emplace_back(tool);
+    }
+    for (const EditManyTarget& target : call.edit_many_targets) {
+      paths.push_back(target.resolved_path);
+    }
+    return BuildApprovalRequestForMultiPath(
+        call.request, std::move(parent_tool_call_id), /*is_edit=*/true,
+        std::move(acts_as), paths, canonical_roots);
+  }
   ToolApprovalRequest req{
       .tool_call_id = call.request.id,
       .parent_tool_call_id = std::move(parent_tool_call_id),
@@ -417,6 +511,8 @@ ToolApprovalRequest BuildApprovalRequestForCall(
       case ToolKind::kToolSearch:
       case ToolKind::kCodemode:
       case ToolKind::kToolCall:
+      case ToolKind::kReadMany:
+      case ToolKind::kEditMany:
         req.category = ToolCategory::kAutoAllowed;
         return req;
     }
@@ -465,75 +561,6 @@ ToolApprovalRequest BuildApprovalRequestForCall(
             .label = "Allow tool '" + req.tool_name + "' for this session",
         });
     req.reason = "Run dynamic tool '" + req.tool_name + "'";
-  }
-  return req;
-}
-
-ToolApprovalRequest BuildApprovalRequestForMultiPath(
-    const ToolCallRequest& raw_req, std::string parent_tool_call_id,
-    bool is_edit, std::vector<std::string> acts_as,
-    std::span<const std::string> resolved_paths,
-    std::span<const std::string> canonical_roots) {
-  ToolApprovalRequest req{
-      .tool_call_id = raw_req.id,
-      .parent_tool_call_id = std::move(parent_tool_call_id),
-      .tool_name = raw_req.name,
-      .acts_as = std::move(acts_as),
-      .arguments_json = raw_req.arguments,
-      .nested_in_codemode = true,
-      .read_only = !is_edit,
-  };
-  bool any_inside = false;
-  bool any_outside = false;
-  for (const std::string& resolved : resolved_paths) {
-    const std::optional<std::string> canon =
-        CanonicalizePathFailClosed(resolved);
-    const std::string recorded = canon.has_value() ? *canon : resolved;
-    req.target_paths.push_back(recorded);
-    if (canon.has_value() && IsInsideAnyRoot(*canon, canonical_roots)) {
-      any_inside = true;
-    } else {
-      any_outside = true;
-      req.outside_root_paths.push_back(recorded);
-      if (canon.has_value()) {
-        const std::string dir = ParentDirectoryOf(*canon);
-        PushUniqueGrant(
-            req.proposed_session_grants,
-            SessionGrant{
-                .kind = is_edit ? SessionGrantKind::kOutsideEditDir
-                                : SessionGrantKind::kOutsideReadDir,
-                .directory = dir,
-                .label = std::string{is_edit ? "Allow edits under "
-                                             : "Allow reads under "} +
-                         dir + " for this session",
-            });
-      }
-    }
-  }
-  req.touches_workspace = any_inside;
-  if (is_edit && any_inside) {
-    PushUniqueGrant(req.proposed_session_grants,
-                    SessionGrant{
-                        .kind = SessionGrantKind::kWorkspaceEdits,
-                        .label = "Allow workspace edits for this session",
-                    });
-  }
-  if (is_edit) {
-    req.category = any_outside ? ToolCategory::kEditOutsideWorkspace
-                               : ToolCategory::kEditWorkspace;
-    req.reason = any_outside
-                     ? ("Edit " + std::to_string(req.target_paths.size()) +
-                        " files (including outside allowed roots)")
-                     : ("Edit " + std::to_string(req.target_paths.size()) +
-                        " workspace files");
-  } else {
-    req.category = any_outside ? ToolCategory::kReadOutsideWorkspace
-                               : ToolCategory::kReadWorkspace;
-    req.reason = any_outside
-                     ? ("Read " + std::to_string(req.target_paths.size()) +
-                        " files (including outside allowed roots)")
-                     : ("Read " + std::to_string(req.target_paths.size()) +
-                        " workspace files");
   }
   return req;
 }

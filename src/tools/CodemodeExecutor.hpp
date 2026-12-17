@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CodemodeProtocol.hpp"
+#include "ToolInvocation.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
@@ -46,13 +47,11 @@ struct NestedCallHost {
   std::size_t max_concurrent_nested_calls{kDefaultMaxConcurrentNestedCalls};
   std::size_t max_tool_calls{kDefaultMaxToolCalls};
   std::function<bool(std::string_view tool_name)> is_read_only{};
-  // Optional fine-grained lock key for file-scoped mutations (e.g. `edit`,
-  // `write`). When non-empty, concurrent mutations with distinct lock keys
-  // may run in parallel while mutations sharing a key serialize strictly.
-  // Returning nullopt treats the mutating call as a global barrier.
-  std::function<std::optional<std::string>(std::string_view tool_name,
-                                           std::string_view arguments_json)>
-      mutation_lock_key{};
+  // The single file a mutating call changes. Calls whose targets do not
+  // conflict may run in parallel; a call without one is a global barrier.
+  std::function<std::optional<detail::WriteTarget>(
+      std::string_view tool_name, std::string_view arguments_json)>
+      write_target{};
   std::function<pike::AsyncOp(
       std::uint64_t call_id, std::string tool_name, std::string arguments_json,
       pike::CancelToken cancel_token, ApprovalWaitObserver on_approval_wait,
