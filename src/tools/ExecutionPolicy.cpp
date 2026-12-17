@@ -471,12 +471,14 @@ ToolApprovalRequest BuildApprovalRequestForCall(
 
 ToolApprovalRequest BuildApprovalRequestForMultiPath(
     const ToolCallRequest& raw_req, std::string parent_tool_call_id,
-    bool is_edit, std::span<const std::string> resolved_paths,
+    bool is_edit, std::vector<std::string> acts_as,
+    std::span<const std::string> resolved_paths,
     std::span<const std::string> canonical_roots) {
   ToolApprovalRequest req{
       .tool_call_id = raw_req.id,
       .parent_tool_call_id = std::move(parent_tool_call_id),
       .tool_name = raw_req.name,
+      .acts_as = std::move(acts_as),
       .arguments_json = raw_req.arguments,
       .nested_in_codemode = true,
       .read_only = !is_edit,
@@ -547,15 +549,26 @@ bool AllOutsidePathsCovered(std::span<const std::string> outside_paths,
       });
 }
 
-PolicyDisposition EvaluatePathRequest(
-    const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
+constexpr PolicyDisposition Strictest(PolicyDisposition a,
+                                      PolicyDisposition b) noexcept {
+  if (a == PolicyDisposition::kDeny || b == PolicyDisposition::kDeny) {
+    return PolicyDisposition::kDeny;
+  }
+  if (a == PolicyDisposition::kAsk || b == PolicyDisposition::kAsk) {
+    return PolicyDisposition::kAsk;
+  }
+  return PolicyDisposition::kAllow;
+}
+
+// Evaluates path dispositions under an optional explicit tool rule.
+PolicyDisposition EvaluatePathsUnderRule(
+    std::optional<PolicyDisposition> rule_opt,
+    std::span<const SessionGrant> session_grants,
     const ToolApprovalRequest& request, PolicyDisposition inside_disp,
     PolicyDisposition outside_disp, SessionGrantKind outside_grant_kind,
     std::optional<SessionGrantKind> inside_grant_kind) {
   bool tool_rule_asks = false;
-  if (const auto rule_opt =
-          FindToolRuleDisposition(policy.tool_rules, request.tool_name);
-      rule_opt.has_value()) {
+  if (rule_opt.has_value()) {
     const PolicyDisposition rule = *rule_opt;
     if (rule == PolicyDisposition::kDeny || rule == PolicyDisposition::kAllow) {
       return rule;
@@ -583,6 +596,38 @@ PolicyDisposition EvaluatePathRequest(
   }
   return (inside_uncovered || outside_uncovered) ? PolicyDisposition::kAsk
                                                  : PolicyDisposition::kAllow;
+}
+
+PolicyDisposition EvaluatePathRequest(
+    const ExecutionPolicy& policy, std::span<const SessionGrant> session_grants,
+    const ToolApprovalRequest& request, PolicyDisposition inside_disp,
+    PolicyDisposition outside_disp, SessionGrantKind outside_grant_kind,
+    std::optional<SessionGrantKind> inside_grant_kind) {
+  const std::optional<PolicyDisposition> own_rule =
+      FindToolRuleDisposition(policy.tool_rules, request.tool_name);
+  auto evaluate = [&](std::optional<PolicyDisposition> rule) {
+    return EvaluatePathsUnderRule(rule, session_grants, request, inside_disp,
+                                  outside_disp, outside_grant_kind,
+                                  inside_grant_kind);
+  };
+  if (request.acts_as.empty()) {
+    return evaluate(own_rule);
+  }
+  // Each acted-as tool is judged by the stricter of its own rule and the
+  // call's rule, falling back to category dispositions only when neither
+  // exists, so a rule for `edit` never relaxes a `write`.
+  PolicyDisposition result = PolicyDisposition::kAllow;
+  for (const std::string& name : request.acts_as) {
+    std::optional<PolicyDisposition> rule =
+        FindToolRuleDisposition(policy.tool_rules, name);
+    if (rule.has_value() && own_rule.has_value()) {
+      rule = Strictest(*rule, *own_rule);
+    } else if (!rule.has_value()) {
+      rule = own_rule;
+    }
+    result = Strictest(result, evaluate(rule));
+  }
+  return result;
 }
 
 PolicyDisposition EvaluateMcpRequest(

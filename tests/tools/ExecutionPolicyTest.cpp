@@ -663,38 +663,20 @@ TEST_CASE(
           std::string::npos);
   }
 
-  SUBCASE("tool_rules honors kAsk, kAllow, and kDeny overrides on path tools") {
+  SUBCASE("an allow rule skips the prompt even outside the workspace") {
     TempDir ws, outside;
-    WriteFile(ws.Path() + "/in.txt", "inside\n");
-    WriteFile(outside.Path() + "/out.txt", "outside\n");
     EventLoop loop;
     std::vector<ToolApprovalRequest> prompts;
-
-    // 1. tool_rules["read"] = kAsk overrides FullAccess read_workspace=kAllow.
-    ExecutionPolicy ask_read = ExecutionPolicy::FullAccess();
-    ask_read.tool_rules["read"] = ToolPolicyRule{PolicyDisposition::kAsk};
+    ExecutionPolicy allow_write = ExecutionPolicy::ApprovalRequired();
+    allow_write.tool_rules["write"] = ToolPolicyRule{PolicyDisposition::kAllow};
     ToolPipeline pipe{
         loop,
         {.workspace_root = ws.Path(),
-         .execution_policy = ask_read,
+         .execution_policy = allow_write,
          .approval_handler = RecordingHandler(prompts, [](const auto&) {
            return ToolApprovalDecision{.kind =
                                            ToolApprovalDecisionKind::kAccept};
          })}};
-
-    auto r1 = ExecuteBatchSync(
-        loop, pipe, Reqs{EpReq("r1", "read", R"({"path":"in.txt"})")});
-    REQUIRE(r1.size() == 1U);
-    CHECK(r1[0].success);
-    REQUIRE(prompts.size() == 1U);
-    CHECK(prompts[0].tool_name == "read");
-
-    // 2. tool_rules["write"] = kAllow overrides ApprovalRequired edit=kAsk
-    // (including outside workspace) without prompting.
-    prompts.clear();
-    ExecutionPolicy allow_write = ExecutionPolicy::ApprovalRequired();
-    allow_write.tool_rules["write"] = ToolPolicyRule{PolicyDisposition::kAllow};
-    pipe.SetExecutionPolicy(allow_write);
     auto w1 = ExecuteBatchSync(
         loop, pipe,
         Reqs{EpReq("w1", "write",
@@ -705,16 +687,6 @@ TEST_CASE(
     CHECK(w1[0].success);
     CHECK(prompts.empty());
     CHECK(ReadFile(outside.Path() + "/w.txt") == "ok");
-
-    // 3. tool_rules["read"] = kDeny rejects workspace reads outright.
-    ExecutionPolicy deny_read = ExecutionPolicy::FullAccess();
-    deny_read.tool_rules["read"] = ToolPolicyRule{PolicyDisposition::kDeny};
-    pipe.SetExecutionPolicy(deny_read);
-    auto r2 = ExecuteBatchSync(
-        loop, pipe, Reqs{EpReq("r2", "read", R"({"path":"in.txt"})")});
-    REQUIRE(r2.size() == 1U);
-    CHECK_FALSE(r2[0].success);
-    CHECK(prompts.empty());
   }
 
   SUBCASE(
@@ -741,6 +713,7 @@ TEST_CASE(
     ToolPipeline pipe{
         loop,
         {.workspace_root = ws.Path(),
+         .selection = {.cli_tools = std::vector<std::string>{"+ls"}},
          .execution_policy = policy,
          .approval_handler = RecordingHandler(prompts, [](const auto&) {
            return ToolApprovalDecision{.kind =

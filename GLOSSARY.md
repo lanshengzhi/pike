@@ -151,7 +151,7 @@ _Avoid_: user prompt, callback hook, extension UI event
 ### Tools and MCP
 
 **Tool Pipeline**:
-The ordered validation, path-resolution, scheduling, execution, and result-normalization sequence applied to every tool call batch.
+The ordered validation, path-resolution, scheduling, execution, and result-normalization sequence applied identically to every tool call, whether issued directly, through `tool_call`, or nested inside **Script Execution**.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 
 **Execution Policy**:

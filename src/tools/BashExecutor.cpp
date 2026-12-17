@@ -563,7 +563,7 @@ struct BashExecutor::Execution {
             std::string display_cmd, bash_kernel::BashBudget budget,
             bash_kernel::RollingSpillConfig spill_cfg, ToolCallRequest req,
             ToolCallback cb, RawBashCallback raw_cb, bool emit_output,
-            std::optional<std::uint64_t> timeout_ms)
+            std::optional<std::uint64_t> hard_timeout_ms)
       : started_at(start_time),
         display_command(std::move(display_cmd)),
         shaper(budget, std::move(spill_cfg)),
@@ -571,7 +571,7 @@ struct BashExecutor::Execution {
         on_complete(std::move(cb)),
         on_raw_complete(std::move(raw_cb)),
         emit_output_observer(emit_output),
-        timeout_ms(timeout_ms),
+        timeout_ms(hard_timeout_ms),
         settle_timer(loop_ref),
         hard_timeout_timer(loop_ref) {}
 

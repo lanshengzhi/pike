@@ -772,7 +772,9 @@ struct StreamingClusterCollector {
             item.second.size() > kDiagnosticMultiClusterMaxBytes) {
           auto sliced = SliceSingleOversizedErrorLine(
               item.second, item.first, kDiagnosticMultiClusterMaxBytes);
-          trimmed.emplace_back(item.first, std::move(sliced.text));
+          // `trimmed` is empty here. Assigning rather than appending also keeps
+          // GCC 13 from reporting a false -Wnull-dereference.
+          trimmed.assign(1U, {item.first, std::move(sliced.text)});
           break;
         }
         if (used + item.second.size() > kDiagnosticMultiClusterMaxBytes) break;
