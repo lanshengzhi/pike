@@ -166,6 +166,7 @@ class CatalogEngine {
   struct Config {
     std::map<std::string, ProviderRouteConfig> providers{};
     std::map<std::string, std::string> stored_api_keys{};
+    std::map<std::string, OAuthCredentialData> stored_oauth_credentials{};
     std::map<std::string, std::vector<DeclaredModelEntry>> declared_models{};
     std::string cache_path{};
     std::chrono::seconds cache_ttl{kDefaultCacheTtl};

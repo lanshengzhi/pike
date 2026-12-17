@@ -1,6 +1,7 @@
 #include "pike/ai/ModelRuntime.hpp"
 
 #include "AiInternal.hpp"
+#include "pike/ai/OAuthLogin.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
@@ -45,11 +46,6 @@ struct LoadedDiskState {
   std::vector<std::string> settings_diagnostics{};
   std::string api_key_override_target{};
 };
-
-bool IsBuiltinOAuthProvider(std::string_view name) noexcept {
-  return name == "anthropic" || name == "openai" || name == "openrouter" ||
-         name == "github-copilot";
-}
 
 OAuthCredentialData ToOAuthCredentialData(
     const pike::config::ProviderCredential& cred) {
@@ -632,7 +628,7 @@ pike::Result<std::string> PersistLoginOAuthProvider(
   }
   const auto loaded = LoadEffectiveSettings(dirs, project_trusted);
   const std::string name_s{name};
-  if (!FindProviderPreset(name) && !IsBuiltinOAuthProvider(name) &&
+  if (!FindProviderPreset(name) && !SupportsBuiltinOAuth(name) &&
       !loaded.merged.providers.contains(name_s)) {
     return pike::Fail(pike::ErrorCode::kNotFound,
                       "Unknown provider '" + name_s +
@@ -779,6 +775,7 @@ struct ModelRuntime::Impl {
     }
     return {.providers = std::move(providers),
             .stored_api_keys = std::move(stored_keys),
+            .stored_oauth_credentials = cfg.stored_oauth_credentials,
             .declared_models = cfg.declared_models,
             .cache_path = cfg.cache_path,
             .cache_ttl = cfg.cache_ttl,

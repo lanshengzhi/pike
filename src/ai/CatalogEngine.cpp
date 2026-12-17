@@ -418,12 +418,26 @@ std::optional<pike::HttpRequest> BuildCatalogRefreshRequest(
   if (!if_none_match.empty()) {
     req.headers.push_back({"if-none-match", std::string{if_none_match}});
   }
-  if (auto av = FormatProtocolAuthValue(spec, auth.api_key); !av.empty()) {
-    req.headers.push_back({std::string{spec.auth_header_name}, std::move(av)});
+  const bool use_oauth_bearer =
+      auth.auth_mode == RouteAuthMode::kOAuthBearer ||
+      (*route.protocol == ProviderProtocol::kAnthropicMessages &&
+       IsAnthropicOAuthToken(auth.api_key));
+  if (!auth.api_key.empty()) {
+    if (use_oauth_bearer) {
+      req.headers.push_back({"authorization", "Bearer " + auth.api_key});
+    } else if (auto av = FormatProtocolAuthValue(spec, auth.api_key);
+               !av.empty()) {
+      req.headers.push_back(
+          {std::string{spec.auth_header_name}, std::move(av)});
+    }
   }
   if (!spec.default_api_version_header.empty()) {
     req.headers.push_back({std::string{spec.default_api_version_header},
                            std::string{spec.default_api_version_value}});
+  }
+  if (*route.protocol == ProviderProtocol::kAnthropicMessages &&
+      use_oauth_bearer) {
+    req.headers.push_back({"anthropic-beta", "oauth-2025-04-20"});
   }
   for (const auto& [k, v] : route.extra_headers) req.headers.push_back({k, v});
   return req;
@@ -782,6 +796,16 @@ std::optional<ProviderRouteConfig> CatalogEngine::EffectiveRoute(
     route.base_url = std::string{preset->default_base_url};
     route.prompt_cache_scope = DefaultPromptCacheScope(preset->protocol);
   }
+  if (!route.stored_oauth.has_value()) {
+    if (const auto oit = config_.stored_oauth_credentials.find(key);
+        oit != config_.stored_oauth_credentials.end() &&
+        !oit->second.access_token.empty()) {
+      route.stored_oauth = oit->second;
+      route.auth_mode = RouteAuthMode::kOAuthBearer;
+      route.is_subscription =
+          route.is_subscription || oit->second.is_subscription;
+    }
+  }
   if (route.stored_api_key.empty()) {
     if (const auto sit = config_.stored_api_keys.find(key);
         sit != config_.stored_api_keys.end() && !sit->second.empty()) {
@@ -928,9 +952,12 @@ std::optional<ProviderStatus> CatalogEngine::FindProviderStatus(
       .ready = ready,
       .has_stored_key =
           !route->stored_api_key.empty() ||
+          (route->stored_oauth.has_value() &&
+           !route->stored_oauth->access_token.empty()) ||
           (sit != config_.stored_api_keys.end() && !sit->second.empty()) ||
           auth.source == ProviderAuthSource::kStored,
       .auth_source = auth.source,
+      .auth_mode = auth.auth_mode,
       .missing_reason = ready ? std::string{} : auth.missing_hint,
       .model_count =
           ready ? AssembleProviderModels(provider_name, *route).size() : 0,

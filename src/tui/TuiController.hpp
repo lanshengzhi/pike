@@ -12,6 +12,7 @@
 #include "TranscriptView.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ModelRuntime.hpp"
+#include "pike/ai/OAuthLogin.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/SessionChannel.hpp"
@@ -272,7 +273,8 @@ class TuiController final {
   void OpenForkSelector();
   void OpenTrustSelector();
   void OpenMcpOverlay();
-  void OpenProviderOverlay(std::string initial_login_provider = {});
+  void OpenLoginOverlay(std::string initial_query = {});
+  void OpenLogoutOverlay();
   void OpenHotkeysOverlay();
 
   [[nodiscard]] std::vector<pike::ai::ModelInfo> ScopedModelInfos() const;
@@ -286,7 +288,8 @@ class TuiController final {
                          pike::Result<pike::ai::ProviderProbeResult>)>
           on_done);
   void ProbeSavedProvider(const std::string& name, std::string probing_msg,
-                          std::string ok_prefix, std::string fail_prefix);
+                          std::string ok_prefix, std::string fail_prefix,
+                          bool announce_auto_model = false);
   void FinishProviderOverlayUpdate(std::string status_banner,
                                    ThemeToken status_color,
                                    bool return_to_list = true);
@@ -318,6 +321,10 @@ class TuiController final {
   void ResolveMissingSessionCwd(const std::string& action);
   void HandleMcpSubcommand(const std::string& argument);
   void ProviderLogin(const std::string& name, const std::string& api_key);
+  void CancelActiveOAuthSession() noexcept;
+  void ProviderOAuthStart(const std::string& name, bool device_code);
+  void ProviderOAuthSubmitManual(std::string_view input);
+  void ProviderOAuthCancel();
   void ProviderLogout(const std::string& name);
   void ProviderRemove(const std::string& name);
   void ProviderTest(const std::string& name);
@@ -426,6 +433,7 @@ class TuiController final {
   std::unordered_set<std::string> in_flight_delete_paths_{};
 
   pike::CancelSlot active_provider_op_{};
+  std::unique_ptr<pike::ai::OAuthLoginSession> active_oauth_session_{};
   std::optional<WorkspaceFileIndex> workspace_file_cache_{};
   pike::EventLoop::Deadline workspace_file_cache_expires_{};
   std::string workspace_scan_root_{};

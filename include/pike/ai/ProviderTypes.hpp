@@ -221,7 +221,7 @@ struct DeclaredModelEntry {
 
 // Authoritative readiness and metadata status for a configured provider or
 // built-in Provider Preset (shared by `pike --list-models --all`, `pike
-// provider list`, and TUI `/provider`).
+// provider list`, and TUI `/login`).
 struct ProviderStatus {
   std::string name{};
   // Engaged for valid protocols; `std::nullopt` when `config.json` specified
@@ -236,6 +236,7 @@ struct ProviderStatus {
   bool ready{false};
   bool has_stored_key{false};
   ProviderAuthSource auth_source{ProviderAuthSource::kMissing};
+  RouteAuthMode auth_mode{RouteAuthMode::kStaticApiKey};
   std::string missing_reason{};
   std::size_t model_count{0};
   bool has_cache{false};

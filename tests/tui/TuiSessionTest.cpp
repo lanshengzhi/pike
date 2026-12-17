@@ -140,7 +140,7 @@ TEST_CASE("TuiSession: startup, input/clipboard, tools, overlays, suspend") {
                 {"/model", "Select model"},
                 {"/tree", "Session tree"},
                 {"/resume", "Select session"},
-                {"/provider", "Providers"}}}) {
+                {"/login", "Select a provider to sign in"}}}) {
         CAPTURE(cmd);
         REQUIRE_FALSE(ho.vt.Contains(title));
         ho.SubmitLine(cmd);
@@ -655,10 +655,30 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
   }
 }
 
-TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
-  SUBCASE("/provider add, test, reload, remove + trace isolation") {
+TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
+  SUBCASE("/login add, test, reload, remove, /model bridge + trace isolation") {
     TuiHarness h{TuiHarness::LiveTag{}};
-    Has(h.vt, {"no provider (/provider)", "No providers configured"});
+    Has(h.vt, {"no provider (/login)", "No providers configured"});
+
+    // /provider is removed (zero legacy baggage).
+    h.SubmitLine("/provider");
+    REQUIRE(h.vt.Contains("unknown command /provider"));
+
+    // Empty /model jumps straight to /login on Enter.
+    h.SubmitLine("/model");
+    Has(h.vt, {"Select model", "No ready models", "connect provider"});
+    h.Type("\r");
+    Has(h.vt, {"Select a provider to sign in", "github-copilot",
+               "OAuth \u00b7 API key", "+ Add custom gateway"});
+    Lacks(h.vt, {"Login / Providers", "[preset]", "Missing API key"});
+    h.Type("\x1b[27u");
+    REQUIRE_FALSE(h.vt.Contains("Select a provider to sign in"));
+
+    // /logout with zero stored credentials explains scope without opening modal.
+    h.SubmitLine("/logout");
+    Has(h.vt, {"No stored credentials to remove", "config.json"});
+    CHECK_FALSE(h.vt.Contains("Logout provider"));
+
     std::size_t mhits = 0, chits = 0;
     bool third = false;
     testing::LoopbackHttpServer srv{
@@ -682,11 +702,23 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
         }};
     REQUIRE(srv.ok());
 
-    h.SubmitLine("/provider");
-    Has(h.vt, {"Providers", "+ Add custom gateway"});
-    const auto npre = h.channel->Models().Catalog().ProviderStatuses().size();
-    REQUIRE(npre >= 1);
-    for (std::size_t i = 0; i < npre; ++i) h.Type("\x1b[B");
+    h.SubmitLine("/login");
+    Has(h.vt, {"Select a provider to sign in", "+ Add custom gateway"});
+    // Unconfigured OAuth+API-key preset opens the auth method chooser first.
+    h.Type("\r");
+    Has(h.vt, {"Login: anthropic", "Select authentication method:",
+               "Sign in with Claude Pro/Max", "Enter API key"});
+    h.Type("\x1b[B\r");
+    Has(h.vt, {"API Key: anthropic"});
+    CHECK_FALSE(h.vt.Contains("--oauth"));
+    h.Type("\x1b[27u");
+    REQUIRE(h.vt.Contains("Login: anthropic"));
+    h.Type("\x1b[27u");
+    REQUIRE(h.vt.Contains("Select a provider to sign in"));
+
+    // Fuzzy filter directly to "+ Add custom gateway" and run wizard.
+    h.Type("custom");
+    REQUIRE(h.vt.Contains("+ Add custom gateway"));
     h.Type("\r");
     REQUIRE(h.vt.Contains("Add custom gateway (1/4: Name)"));
     h.SubmitLine("localgw");
@@ -698,7 +730,8 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
     h.Type("\x1b[B\x1b[B\r");
     REQUIRE(h.WaitUntil([&] {
       return h.vt.Contains("Added localgw") &&
-             h.vt.Contains("ready · 2 models");
+             h.vt.Contains("ready \u00b7 2 models") &&
+             h.vt.Contains("selected");
     }));
     CHECK(mhits == 1);
     CheckContainsNone(ReadFileOrEmpty(h.trace_path),
@@ -709,9 +742,9 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
     CHECK(st->model_count == 2);
     CHECK(h.channel->Models().Catalog().AvailableModels().size() == 2);
 
-    for (std::size_t i = 0; i <= npre; ++i) h.Type("\x1b[A");
+    // Filter is cleared on return to list; localgw is focused at top.
     third = true;
-    h.Type("t");
+    h.Type("\x14");  // Ctrl+T tests highlighted provider.
     REQUIRE(h.WaitUntil([&] {
       return h.vt.Contains("Tested localgw") && h.vt.Contains("3 models");
     }));
@@ -719,14 +752,14 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
     CHECK(h.channel->Models().Catalog().AvailableModels().size() == 3);
     CheckLacks(ReadFileOrEmpty(h.trace_path), "/v1/models");
 
-    h.Type("r");
+    h.Type("\x12");  // Ctrl+R reloads providers & catalog.
     REQUIRE(h.WaitUntil(
         [&] { return h.vt.Contains("Reloaded providers and catalog"); }));
     CHECK(mhits == 3);
     CheckLacks(ReadFileOrEmpty(h.trace_path), "/v1/models");
 
     h.Type("\x1b[27u");
-    REQUIRE_FALSE(h.vt.Contains("Manage ready providers"));
+    REQUIRE_FALSE(h.vt.Contains("Select a provider to sign in"));
     CHECK_FALSE(h.vt.Contains("No providers configured"));
     h.SubmitLine("/model gw-alpha");
     CHECK(h.channel->Snapshot().model == "gw-alpha");
@@ -738,7 +771,7 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
     CheckContainsAll(tr, {": PIKE_TRACE v1\n", "live gateway reply"});
     CheckLacks(tr, "/v1/models");
 
-    h.SubmitLine("/provider");
+    h.SubmitLine("/login");
     REQUIRE(h.vt.Contains("localgw"));
     h.Type("\r");
     REQUIRE(h.vt.Contains("Provider: localgw"));
@@ -749,7 +782,7 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
     CHECK(h.channel->Models().Catalog().AvailableModels().empty());
   }
 
-  SUBCASE("/login, /logout masked input + reactive /model & /scoped-models") {
+  SUBCASE("/login smart query, /logout picker + reactive /model") {
     {
       TuiHarness h{TuiHarness::LiveTag{}};
       std::size_t hits = 0;
@@ -783,15 +816,34 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
               .has_value());
       CHECK_FALSE(h.channel->Models().Catalog().FindProvider("authgw")->ready);
 
+      // Multi-match query pre-fills the /login filter instead of failing.
+      h.SubmitLine("/login open");
+      Has(h.vt, {"Select a provider to sign in", "openai", "openrouter"});
+      CHECK_FALSE(h.vt.Contains("Unknown provider"));
+      h.Type("\x1b[27u");  // Clears filter.
+      h.Type("\x1b[27u");  // Closes overlay.
+      REQUIRE_FALSE(h.vt.Contains("Select a provider to sign in"));
+
+      // Unique fuzzy match on OAuth+API-key preset jumps to auth method picker.
+      h.SubmitLine("/login anth");
+      Has(h.vt, {"Login: anthropic", "Sign in with Claude Pro/Max",
+                 "Enter API key"});
+      h.Type("\x1b[27u");
+      REQUIRE_FALSE(h.vt.Contains("Login: anthropic"));
+      REQUIRE_FALSE(h.vt.Contains("Select a provider to sign in"));
+
+      // Exact match on API-key-only provider enters masked API key input,
+      // probes, and auto-selects model.
       h.SubmitLine("/login authgw");
       REQUIRE(h.vt.Contains("API Key: authgw"));
       h.Type("sk-tui-secret-123");
       CHECK_FALSE(h.vt.Contains("sk-tui-secret-123"));
-      CHECK(h.vt.Contains("•"));
+      CHECK(h.vt.Contains("\u2022"));
       h.Type("\r");
       REQUIRE(h.WaitUntil([&] {
         return h.vt.Contains("Saved key for authgw") &&
-               h.vt.Contains("ready · 1 model");
+               h.vt.Contains("ready \u00b7 1 model") &&
+               h.vt.Contains("[api key]") && h.vt.Contains("selected");
       }));
       CHECK(hits == 1);
       CHECK(auth == "Bearer sk-tui-secret-123");
@@ -802,8 +854,15 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
       CHECK(rst->has_stored_key);
       CHECK(rst->model_count == 1);
       h.Type("\x1b[27u");
-      h.SubmitLine("/logout authgw");
-      CHECK(h.vt.Contains("Removed stored API key for authgw"));
+
+      // /logout (no arg) opens Logout provider showing ONLY stored credentials.
+      h.SubmitLine("/logout");
+      Has(h.vt, {"Logout provider", "authgw"});
+      CHECK_FALSE(h.vt.Contains("+ Add custom gateway"));
+      CHECK_FALSE(h.vt.Contains("anthropic"));
+      h.Type("\r");
+      REQUIRE(h.vt.Contains("Logged out authgw"));
+      REQUIRE_FALSE(h.vt.Contains("Logout provider"));
       const auto lo = h.channel->Models().Catalog().FindProvider("authgw");
       CHECK_FALSE(lo->ready);
       CHECK_FALSE(lo->has_stored_key);
@@ -812,7 +871,7 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
       TuiHarness hr{
           TuiHarness::LiveTag{},
           R"({"providers":{"broken":{"protocol":"bogus_proto","base_url":"https://broken.example/v1"}}})"};
-      hr.SubmitLine("/provider");
+      hr.SubmitLine("/login");
       Has(hr.vt, {"broken", "bogus_proto"});
       hr.Type("\x1b[27u");
       testing::LoopbackHttpServer srv2{
@@ -848,6 +907,242 @@ TEST_CASE("TuiSession: live /provider, /login, /logout, reactive catalog") {
       hr.Type(" \x13");
       CHECK(hr.channel->Models().Catalog().ScopedModels().size() == 1);
       hr.Type("\x1b[27u");
+    }
+  }
+
+  SUBCASE("native TUI OAuth: PKCE callback, manual paste, Esc cancel, device "
+          "code") {
+    TuiHarness h{TuiHarness::LiveTag{}};
+    ScopedEnv no_browser{"PIKE_OAUTH_NO_BROWSER", "1"};
+    ScopedEnv cb_port{"PIKE_OAUTH_CALLBACK_PORT", "0"};
+
+    std::size_t anth_token_hits = 0;
+    std::size_t or_key_hits = 0;
+    std::size_t device_code_hits = 0;
+    std::size_t device_poll_hits = 0;
+    testing::LoopbackHttpServer srv{
+        h.channel->Loop(),
+        [&](std::string_view req) -> testing::HttpResponseScript {
+          const auto p = testing::ParseRecordedRequest(req);
+          if (p.method == "POST" && p.target == "/oauth/anth-token") {
+            ++anth_token_hits;
+            if (p.body.find("anth-manual-code") != std::string::npos) {
+              return JsonResponse(
+                  R"({"access_token":"tok-anth-oauth","refresh_token":"ref-anth","expires_in":3600})");
+            }
+            return JsonResponse(R"({"error":"bad_code"})", 400, {},
+                                "Bad Request");
+          }
+          if (p.method == "GET" && p.target == "/anth/v1/models") {
+            if (p.Header("authorization") == "Bearer tok-anth-oauth") {
+              return JsonResponse(
+                  R"({"data":[{"id":"claude-oauth-1","context_length":200000}]})");
+            }
+            return JsonResponse(R"({"error":"unauthorized"})", 401, {},
+                                "Unauthorized");
+          }
+          if (p.method == "POST" && p.target == "/oauth/or-keys") {
+            ++or_key_hits;
+            if (p.body.find("or-cb-code-77") != std::string::npos) {
+              return JsonResponse(R"({"key":"sk-or-oauth-77"})");
+            }
+            return JsonResponse(R"({"error":"bad_code"})", 400, {},
+                                "Bad Request");
+          }
+          if (p.method == "GET" && p.target == "/or/v1/models") {
+            if (p.Header("authorization") == "Bearer sk-or-oauth-77") {
+              return JsonResponse(
+                  R"({"data":[{"id":"or-oauth-model","context_length":128000}]})");
+            }
+            return JsonResponse(R"({"error":"unauthorized"})", 401, {},
+                                "Unauthorized");
+          }
+          if (p.method == "POST" && p.target == "/oauth/device/code") {
+            ++device_code_hits;
+            return JsonResponse(
+                R"({"device_code":"dev-code-1","user_code":"ABCD-1234","verification_uri":"https://github.example/device","expires_in":60,"interval":0})");
+          }
+          if (p.method == "POST" && p.target == "/oauth/device/token") {
+            ++device_poll_hits;
+            if (device_poll_hits == 1) {
+              return JsonResponse(R"({"error":"authorization_pending"})");
+            }
+            return JsonResponse(
+                R"({"access_token":"tok-gh-copilot","token_type":"bearer","scope":"read:user"})");
+          }
+          if (p.method == "GET" && p.target == "/gh/v1/models") {
+            if (p.Header("authorization") == "Bearer tok-gh-copilot") {
+              return JsonResponse(
+                  R"({"data":[{"id":"copilot-chat","context_length":128000}]})");
+            }
+            return JsonResponse(R"({"error":"unauthorized"})", 401, {},
+                                "Unauthorized");
+          }
+          return {.status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+        }};
+    REQUIRE(srv.ok());
+
+    // Point providers at our loopback server (unconfigured until OAuth runs).
+    REQUIRE(
+        h.channel->Models()
+            .Providers()
+            .Add({.name = "anthropic",
+                  .base_url = srv.BaseUrl() + "/anth",
+                  .protocol = ai::ProviderProtocol::kAnthropicMessages,
+                  .auth_mode = ai::ProviderAuthMode::kEnvVar,
+                  .api_key_env = "PIKE_TUI_UNSET_ANTH_OAUTH_KEY",
+                  .allow_insecure_http = true})
+            .has_value());
+    REQUIRE(
+        h.channel->Models()
+            .Providers()
+            .Add({.name = "openrouter",
+                  .base_url = srv.BaseUrl() + "/or/v1",
+                  .protocol = ai::ProviderProtocol::kOpenAiChatCompletions,
+                  .auth_mode = ai::ProviderAuthMode::kEnvVar,
+                  .api_key_env = "PIKE_TUI_UNSET_OR_OAUTH_KEY",
+                  .allow_insecure_http = true})
+            .has_value());
+    REQUIRE(
+        h.channel->Models()
+            .Providers()
+            .Add({.name = "github-copilot",
+                  .base_url = srv.BaseUrl() + "/gh/v1",
+                  .protocol = ai::ProviderProtocol::kOpenAiChatCompletions,
+                  .auth_mode = ai::ProviderAuthMode::kEnvVar,
+                  .api_key_env = "PIKE_TUI_UNSET_GH_OAUTH_KEY",
+                  .allow_insecure_http = true})
+            .has_value());
+
+    // 1. Anthropic PKCE: Esc cancel -> retry -> invalid manual paste keeps
+    //    session alive -> valid manual paste completes OAuth & shows [oauth].
+    {
+      ScopedEnv auth_url{"PIKE_OAUTH_AUTHORIZE_URL",
+                         "https://claude.example/authorize"};
+      ScopedEnv tok_url{"PIKE_OAUTH_TOKEN_URL",
+                        srv.BaseUrl() + "/oauth/anth-token"};
+      h.SubmitLine("/login anth");
+      Has(h.vt, {"Login: anthropic", "Sign in with Claude Pro/Max"});
+      h.Type("\r");
+      Has(h.vt, {"Sign in: anthropic", "Open in browser:",
+                 "https://claude.example/authorize", "Code/URL:"});
+
+      // Esc cancels OAuth and returns cleanly to auth method picker.
+      h.Type("\x1b[27u");
+      Has(h.vt, {"Login: anthropic", "Select authentication method:"});
+
+      // Restart OAuth, submit an invalid callback error URL, verify inline
+      // error while staying in kOAuthFlow, then paste a valid code.
+      h.Type("\r");
+      Has(h.vt, {"Sign in: anthropic", "Code/URL:"});
+      h.Type("http://localhost/callback?error=access_denied\r");
+      Has(h.vt, {"Sign in: anthropic", "access_denied"});
+      h.Type("\x15" "anth-manual-code\r");
+      REQUIRE(h.WaitUntil([&] {
+        return h.vt.Contains("Signed in to anthropic") &&
+               h.vt.Contains("ready \u00b7 1 model") &&
+               h.vt.Contains("[oauth]");
+      }));
+      CHECK(anth_token_hits == 1);
+      const auto st = h.channel->Models().Catalog().FindProvider("anthropic");
+      REQUIRE(st.has_value());
+      CHECK(st->ready);
+      CHECK(st->has_stored_key);
+      CHECK(st->auth_mode == ai::RouteAuthMode::kOAuthBearer);
+      h.Type("\x1b[27u");
+    }
+
+    // 2. OpenRouter PKCE via live loopback HTTP callback to the bound port.
+    {
+      ScopedEnv auth_url{"PIKE_OAUTH_AUTHORIZE_URL",
+                         "https://openrouter.example/auth"};
+      ScopedEnv tok_url{"PIKE_OAUTH_TOKEN_URL",
+                        srv.BaseUrl() + "/oauth/or-keys"};
+      h.SubmitLine("/login openrouter");
+      Has(h.vt, {"Login: openrouter", "Sign in with OpenRouter"});
+      h.Type("\r");
+      Has(h.vt, {"Sign in: openrouter", "Waiting for browser callback on "});
+
+      // Extract the bound loopback callback URL from the rendered screen
+      // (stripping any box border/newline wrapping if the terminal is narrow).
+      const std::string screen = h.vt.ScreenText();
+      const std::string needle = "Waiting for browser callback on ";
+      const std::size_t pos = screen.find(needle);
+      REQUIRE(pos != std::string::npos);
+      const std::size_t url_start = pos + needle.size();
+      const std::size_t url_end = screen.find("...", url_start);
+      REQUIRE(url_end != std::string::npos);
+      std::string raw_cb = screen.substr(url_start, url_end - url_start);
+      std::string cb_base;
+      for (std::size_t i = 0; i < raw_cb.size();) {
+        const unsigned char c = static_cast<unsigned char>(raw_cb[i]);
+        if (c <= 0x20U) {
+          ++i;
+          continue;
+        }
+        if (raw_cb.compare(i, 3, "\xe2\x94\x82") == 0) {
+          i += 3;
+          continue;
+        }
+        cb_base.push_back(raw_cb[i]);
+        ++i;
+      }
+      const std::string cb_url = cb_base + "?code=or-cb-code-77";
+
+      pike::HttpRequest cb_req;
+      cb_req.method = "GET";
+      cb_req.url = cb_url;
+      bool cb_done = false;
+      long cb_status = 0;
+      REQUIRE(h.channel->Http()
+                  .StartBuffered(std::move(cb_req), 65536U,
+                                 [&](pike::Result<pike::HttpResponse> resp) {
+                                   cb_done = true;
+                                   if (resp) cb_status = resp->http_status;
+                                 })
+                  .has_value());
+      REQUIRE(h.WaitUntil([&] {
+        return cb_done && h.vt.Contains("Signed in to openrouter") &&
+               h.vt.Contains("[api key]");
+      }));
+      CHECK(cb_status == 200);
+      CHECK(or_key_hits == 1);
+      h.Type("\x1b[27u");
+    }
+
+    // 3. GitHub Copilot Device Code: /login github-copilot jumps straight into
+    //    device flow, displays URI + user code, polls past pending -> ready.
+    {
+      ScopedEnv dc_url{"PIKE_OAUTH_DEVICE_CODE_URL",
+                       srv.BaseUrl() + "/oauth/device/code"};
+      ScopedEnv tok_url{"PIKE_OAUTH_TOKEN_URL",
+                        srv.BaseUrl() + "/oauth/device/token"};
+      h.SubmitLine("/login github-copilot");
+      REQUIRE(h.WaitUntil([&] {
+        return h.vt.Contains("Sign in: github-copilot") &&
+               h.vt.Contains("ABCD-1234") &&
+               h.vt.Contains("https://github.example/device");
+      }));
+      REQUIRE(h.WaitUntil([&] {
+        return h.vt.Contains("Signed in to github-copilot") &&
+               h.vt.Contains("ready \u00b7 1 model") &&
+               h.vt.Contains("[oauth]");
+      }));
+      CHECK(device_code_hits == 1);
+      CHECK(device_poll_hits >= 2);
+      const auto st =
+          h.channel->Models().Catalog().FindProvider("github-copilot");
+      REQUIRE(st.has_value());
+      CHECK(st->ready);
+      CHECK(st->has_stored_key);
+      CHECK(st->auth_mode == ai::RouteAuthMode::kOAuthBearer);
+      h.Type("\x1b[27u");
+
+      // /logout lists all three stored providers (OAuth + API key).
+      h.SubmitLine("/logout");
+      Has(h.vt,
+          {"Logout provider", "anthropic", "github-copilot", "openrouter"});
+      h.Type("\x1b[27u");
     }
   }
 }

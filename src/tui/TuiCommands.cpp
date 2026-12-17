@@ -1152,13 +1152,11 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
        [](TuiController& c, const std::string& a) {
          a.empty() ? c.OpenMcpOverlay() : c.HandleMcpSubcommand(a);
        }},
-      {"/provider",
-       [](TuiController& c, const std::string&) { c.OpenProviderOverlay(); }},
       {"/login", [](TuiController& c,
-                    const std::string& a) { c.OpenProviderOverlay(a); }},
+                    const std::string& a) { c.OpenLoginOverlay(a); }},
       {"/logout",
        [](TuiController& c, const std::string& a) {
-         a.empty() ? c.OpenProviderOverlay() : c.ProviderLogout(a);
+         a.empty() ? c.OpenLogoutOverlay() : c.ProviderLogout(a);
        }},
       {"/skills",
        [](TuiController& c, const std::string& a) {
@@ -1764,7 +1762,9 @@ void TuiController::OpenHotkeysOverlay() {
 std::vector<ProviderOverlayEntry> TuiController::BuildProviderOverlayEntries()
     const {
   std::vector<ProviderOverlayEntry> ready, inactive;
+  std::unordered_set<std::string> seen;
   for (auto& st : channel_.Models().Catalog().ProviderStatuses()) {
+    seen.insert(st.name);
     ProviderOverlayEntry e{.has_stored_key = st.has_stored_key};
     if (const auto it = provider_unreachable_reasons_.find(st.name);
         it != provider_unreachable_reasons_.end()) {
@@ -1777,6 +1777,20 @@ std::vector<ProviderOverlayEntry> TuiController::BuildProviderOverlayEntries()
     e.status = std::move(st);
     (e.status.ready ? ready : inactive).push_back(std::move(e));
   }
+  for (const auto& info : pike::ai::BuiltinOAuthProviders()) {
+    std::string oauth_name{info.name};
+    if (seen.contains(oauth_name)) continue;
+    ProviderOverlayEntry synthetic{};
+    synthetic.status.name = std::move(oauth_name);
+    synthetic.status.protocol =
+        pike::ai::ProviderProtocol::kOpenAiChatCompletions;
+    synthetic.status.protocol_name = std::string{pike::ai::ProviderProtocolName(
+        pike::ai::ProviderProtocol::kOpenAiChatCompletions)};
+    synthetic.status.is_preset = true;
+    synthetic.status.ready = false;
+    synthetic.status.configured = false;
+    inactive.push_back(std::move(synthetic));
+  }
   auto by_name = [](const auto& a, const auto& b) {
     return a.status.name < b.status.name;
   };
@@ -1788,9 +1802,33 @@ std::vector<ProviderOverlayEntry> TuiController::BuildProviderOverlayEntries()
   return ready;
 }
 
-void TuiController::OpenProviderOverlay(std::string initial_login_provider) {
-  overlays_.OpenProvider(BuildProviderOverlayEntries(),
-                         std::move(initial_login_provider));
+void TuiController::OpenLoginOverlay(std::string initial_query) {
+  CancelActiveOAuthSession();
+  const auto immediate = overlays_.OpenLogin(BuildProviderOverlayEntries(),
+                                             std::move(initial_query));
+  Render();
+  if (immediate) {
+    ProviderOAuthStart(immediate->name, immediate->device_code);
+  }
+}
+
+void TuiController::OpenLogoutOverlay() {
+  CancelActiveOAuthSession();
+  std::vector<ProviderOverlayEntry> stored;
+  for (auto& e : BuildProviderOverlayEntries()) {
+    if (!e.is_add_custom &&
+        (e.has_stored_key ||
+         e.status.auth_source == pike::ai::ProviderAuthSource::kStored)) {
+      stored.push_back(std::move(e));
+    }
+  }
+  if (stored.empty()) {
+    SetTransientStatus(
+        "No stored credentials to remove (env vars & config.json unchanged)");
+    Render();
+    return;
+  }
+  overlays_.OpenLogout(std::move(stored));
   Render();
 }
 
@@ -1833,18 +1871,27 @@ void TuiController::RunProviderProbe(
 void TuiController::ProbeSavedProvider(const std::string& name,
                                        std::string probing_msg,
                                        std::string ok_prefix,
-                                       std::string fail_prefix) {
+                                       std::string fail_prefix,
+                                       bool announce_auto_model) {
   RunProviderProbe(
       std::move(probing_msg), pike::ai::SavedProviderTarget{.name = name},
       [name, ok_prefix = std::move(ok_prefix),
-       fail_prefix = std::move(fail_prefix)](
+       fail_prefix = std::move(fail_prefix), announce_auto_model](
           TuiController& self,
           pike::Result<pike::ai::ProviderProbeResult> res) {
         if (res && res->ok) {
           self.provider_unreachable_reasons_.erase(name);
           self.provider_probe_notes_[name] = FormatProbeSummary(*res);
-          self.FinishProviderOverlayUpdate(ok_prefix + FormatProbeSummary(*res),
-                                           ThemeToken::kSuccess);
+          const std::string& active = !self.base_.model.empty()
+                                          ? self.base_.model
+                                          : self.channel_.Snapshot().model;
+          const std::string auto_note =
+              (announce_auto_model && !active.empty())
+                  ? (" \u00b7 selected " + active)
+                  : "";
+          self.FinishProviderOverlayUpdate(
+              ok_prefix + FormatProbeSummary(*res) + auto_note,
+              ThemeToken::kSuccess);
         } else {
           const std::string err = ExtractProbeFailure(res);
           self.provider_unreachable_reasons_[name] = err;
@@ -1873,14 +1920,118 @@ void TuiController::OnCatalogUpdated() {
 
 void TuiController::ProviderLogin(const std::string& name,
                                   const std::string& api_key) {
+  const bool announce_auto_model =
+      base_.model.empty() || HasZeroReadyProviders();
   const auto weak = lifetime_.Weak();
   const auto saved = channel_.Models().Providers().Login(name, api_key);
   if (!weak.Alive()) return;
   if (!saved)
     return FailProviderAction(saved.error(), ProviderOverlayMode::kActions);
   ProbeSavedProvider(name, "Saved key for " + name + "; probing /models...",
-                     "Saved key for " + name + " · ",
-                     "Saved key for " + name + ", but /models probe failed: ");
+                     "Saved key for " + name + " \u00b7 ",
+                     "Saved key for " + name + ", but /models probe failed: ",
+                     announce_auto_model);
+}
+
+void TuiController::CancelActiveOAuthSession() noexcept {
+  if (auto session = std::move(active_oauth_session_)) {
+    session->Cancel();
+  }
+}
+
+void TuiController::ProviderOAuthStart(const std::string& name,
+                                       bool device_code) {
+  CancelActiveOAuthSession();
+  active_provider_op_.Cancel();
+  const bool announce_auto_model =
+      base_.model.empty() || HasZeroReadyProviders();
+  active_oauth_session_ = std::make_unique<pike::ai::OAuthLoginSession>(
+      channel_.Loop(), channel_.Http());
+  pike::ai::OAuthLoginOptions opts{.device_code = device_code};
+  const auto weak = lifetime_.Weak();
+  pike::ai::OAuthLoginCallbacks callbacks{
+      .on_authorize_url =
+          [weak](std::string_view authorize_url,
+                 std::string_view redirect_uri) {
+            auto* self = weak.Get();
+            if (!self || self->exit_requested_) return;
+            self->overlays_.SetProviderOAuthAuthorizeUrl(
+                std::string{authorize_url}, std::string{redirect_uri});
+            self->Render();
+          },
+      .on_device_code =
+          [weak](std::string_view verification_uri,
+                 std::string_view user_code) {
+            auto* self = weak.Get();
+            if (!self || self->exit_requested_) return;
+            self->overlays_.SetProviderOAuthDeviceCode(
+                std::string{verification_uri}, std::string{user_code});
+            self->Render();
+          },
+      .on_status =
+          [weak](std::string_view status) {
+            auto* self = weak.Get();
+            if (!self || self->exit_requested_) return;
+            const bool exchanging =
+                status.find("Exchanging") != std::string_view::npos;
+            self->overlays_.SetProviderOAuthStatus(std::string{status},
+                                                   exchanging);
+            self->Render();
+          },
+      .on_complete =
+          [weak, name, announce_auto_model](
+              pike::Result<pike::ai::OAuthLoginOutcome> res) {
+            auto* self = weak.Get();
+            if (!self || self->exit_requested_) return;
+            auto finished = std::move(self->active_oauth_session_);
+            if (!res.has_value()) {
+              self->SetPersistentStatus(ResultMessage(res.error()));
+              self->overlays_.FailProviderOAuth(res.error().message);
+              self->Render();
+              return;
+            }
+            const pike::Result<pike::ai::LoginProviderResult> saved =
+                res->oauth.has_value()
+                    ? self->channel_.Models().Providers().LoginOAuth(
+                          name, *res->oauth)
+                    : self->channel_.Models().Providers().Login(name,
+                                                                res->api_key);
+            if (!weak.Alive()) return;
+            if (!saved.has_value()) {
+              self->SetPersistentStatus(ResultMessage(saved.error()));
+              self->overlays_.FailProviderOAuth(saved.error().message);
+              self->Render();
+              return;
+            }
+            self->ProbeSavedProvider(
+                name, "Signed in to " + name + "; probing /models...",
+                "Signed in to " + name + " \u00b7 ",
+                "Signed in to " + name + ", but /models probe failed: ",
+                announce_auto_model);
+          },
+  };
+  active_oauth_session_->Start(name, std::move(opts), std::move(callbacks));
+}
+
+void TuiController::ProviderOAuthSubmitManual(std::string_view input) {
+  if (!active_oauth_session_ || !active_oauth_session_->Active()) {
+    overlays_.FailProviderOAuth("No active OAuth sign-in session");
+    Render();
+    return;
+  }
+  const pike::Status st = active_oauth_session_->SubmitManualInput(input);
+  if (!st.has_value()) {
+    overlays_.SetProviderError(st.error().message);
+    Render();
+    return;
+  }
+  overlays_.ClearProviderOAuthManualInput();
+  Render();
+}
+
+void TuiController::ProviderOAuthCancel() {
+  CancelActiveOAuthSession();
+  Render();
 }
 
 void TuiController::ProviderLogout(const std::string& name) {
@@ -1891,10 +2042,11 @@ void TuiController::ProviderLogout(const std::string& name) {
     return FailProviderAction(removed.error(), ProviderOverlayMode::kActions);
   provider_unreachable_reasons_.erase(name);
   provider_probe_notes_.erase(name);
-  FinishProviderOverlayUpdate(*removed
-                                  ? ("Removed stored API key for " + name)
-                                  : ("No stored API key found for " + name),
-                              ThemeToken::kSuccess);
+  FinishProviderOverlayUpdate(
+      *removed ? ("Logged out " + name + " (env vars & config.json unchanged)")
+               : ("No stored credentials for " + name +
+                  " (env vars & config.json unchanged)"),
+      ThemeToken::kSuccess);
 }
 
 void TuiController::ProviderRemove(const std::string& name) {
@@ -1913,10 +2065,12 @@ void TuiController::ProviderRemove(const std::string& name) {
 
 void TuiController::ProviderTest(const std::string& name) {
   ProbeSavedProvider(name, "Testing " + name + " /models...",
-                     "Tested " + name + " · ", name + " unreachable: ");
+                     "Tested " + name + " \u00b7 ", name + " unreachable: ");
 }
 
 void TuiController::ProviderAdd(const ProviderAddDraft& draft) {
+  const bool announce_auto_model =
+      base_.model.empty() || HasZeroReadyProviders();
   auto make_add_req = [](const ProviderAddDraft& d) {
     return pike::ai::AddProviderRequest{
         .name = d.name,
@@ -1962,7 +2116,7 @@ void TuiController::ProviderAdd(const ProviderAddDraft& draft) {
                          : std::string{},
           .allow_insecure_http = draft.allow_insecure_http,
       },
-      [weak, draft, make_add_req](
+      [weak, draft, make_add_req, announce_auto_model](
           TuiController& self,
           pike::Result<pike::ai::ProviderProbeResult> res) {
         if (!res || !res->ok) {
@@ -1982,8 +2136,16 @@ void TuiController::ProviderAdd(const ProviderAddDraft& draft) {
                                            ProviderOverlayMode::kList);
         alive->provider_unreachable_reasons_.erase(draft.name);
         alive->provider_probe_notes_[draft.name] = FormatProbeSummary(*res);
+        const std::string& active = !alive->base_.model.empty()
+                                        ? alive->base_.model
+                                        : alive->channel_.Snapshot().model;
+        const std::string auto_note =
+            (announce_auto_model && !active.empty())
+                ? (" \u00b7 selected " + active)
+                : "";
         alive->FinishProviderOverlayUpdate(
-            "Added " + draft.name + " · " + FormatProbeSummary(*res),
+            "Added " + draft.name + " \u00b7 " + FormatProbeSummary(*res) +
+                auto_note,
             ThemeToken::kSuccess);
       });
 }

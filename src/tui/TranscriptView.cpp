@@ -969,7 +969,7 @@ std::vector<std::string> RenderStartupHeaderLines(
     AppendWrappedPadded(
         out,
         theme.Fg(ThemeToken::kText,
-                 "Run /provider to connect a preset or custom gateway (or "
+                 "Run /login to connect a preset or custom gateway (or "
                  "'pike provider add' in your shell)."),
         layout);
   } else {

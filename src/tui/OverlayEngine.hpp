@@ -80,7 +80,10 @@ struct SettingsItemSpec {
 
 enum class ProviderOverlayMode : std::uint8_t {
   kList = 0,
+  kLogoutList,
   kActions,
+  kAuthMethod,
+  kOAuthFlow,
   kApiKeyInput,
   kAddName,
   kAddUrl,
@@ -217,6 +220,32 @@ struct ProviderCommandIntent {
   std::string name{};
 };
 
+struct OpenLoginIntent {};
+
+struct ProviderOAuthStartIntent {
+  std::string name{};
+  bool device_code{false};
+};
+
+struct ProviderOAuthManualInputIntent {
+  std::string input{};
+
+  ProviderOAuthManualInputIntent() = default;
+  explicit ProviderOAuthManualInputIntent(std::string in)
+      : input(std::move(in)) {}
+  ~ProviderOAuthManualInputIntent() { WipeSecretString(input); }
+  ProviderOAuthManualInputIntent(ProviderOAuthManualInputIntent&&) noexcept =
+      default;
+  ProviderOAuthManualInputIntent& operator=(
+      ProviderOAuthManualInputIntent&&) noexcept = default;
+  ProviderOAuthManualInputIntent(const ProviderOAuthManualInputIntent&) =
+      delete;
+  ProviderOAuthManualInputIntent& operator=(
+      const ProviderOAuthManualInputIntent&) = delete;
+};
+
+struct ProviderOAuthCancelIntent {};
+
 struct ProviderAddIntent {
   ProviderAddDraft draft{};
 
@@ -265,10 +294,12 @@ using OverlayIntent = std::variant<
     SetProjectTrustIntent, MissingSessionCwdIntent, ThemeIntent,
     SetModelThinkingLevelIntent, CycleSettingItemIntent, SelectModelIntent,
     SelectDefaultModelIntent, ApplyScopedModelsIntent, ThinkingLevelIntent,
-    McpSubcommandIntent, ProviderLoginIntent, ProviderCommandIntent,
-    ProviderAddIntent, CopyTreeNodeIntent, SwitchBranchIntent,
-    SetEntryLabelIntent, SelectSessionIntent, ToggleSessionScopeIntent,
-    RenameSessionIntent, DeleteSessionIntent>;
+    McpSubcommandIntent, OpenLoginIntent, ProviderLoginIntent,
+    ProviderOAuthStartIntent, ProviderOAuthManualInputIntent,
+    ProviderOAuthCancelIntent, ProviderCommandIntent, ProviderAddIntent,
+    CopyTreeNodeIntent, SwitchBranchIntent, SetEntryLabelIntent,
+    SelectSessionIntent, ToggleSessionScopeIntent, RenameSessionIntent,
+    DeleteSessionIntent>;
 
 struct OverlayKeyResult {
   bool handled{false};
@@ -340,7 +371,9 @@ struct ScopedModelRow {
 };
 
 enum class ProviderActionKind : std::uint8_t {
-  kSetApiKey = 0,
+  kOAuthLogin = 0,
+  kOAuthDeviceCode,
+  kSetApiKey,
   kTestConnection,
   kLogoutKey,
   kRemoveProvider,
@@ -349,6 +382,43 @@ enum class ProviderActionKind : std::uint8_t {
 struct ProviderOverlayAction {
   ProviderActionKind kind{ProviderActionKind::kSetApiKey};
   std::string label{}, detail{};
+};
+
+enum class ProviderAuthChoiceKind : std::uint8_t {
+  kOAuthBrowser = 0,
+  kOAuthDeviceCode,
+  kApiKey,
+};
+
+struct ProviderAuthChoice {
+  ProviderAuthChoiceKind kind{ProviderAuthChoiceKind::kApiKey};
+  std::string label{}, detail{};
+};
+
+struct ProviderOAuthUiState {
+  bool is_device_code{false};
+  bool exchanging{false};
+  bool direct_entry{false};
+  ProviderOverlayMode back_mode{ProviderOverlayMode::kList};
+  std::string authorize_url{};
+  std::string redirect_uri{};
+  std::string verification_uri{};
+  std::string user_code{};
+  std::string status_text{};
+  TextInputState manual_input{};
+
+  void Clear() noexcept {
+    is_device_code = false;
+    exchanging = false;
+    direct_entry = false;
+    back_mode = ProviderOverlayMode::kList;
+    authorize_url.clear();
+    redirect_uri.clear();
+    verification_uri.clear();
+    user_code.clear();
+    status_text.clear();
+    manual_input.Wipe();
+  }
 };
 
 enum class SessionSortMode : std::uint8_t { kThreaded = 0, kRecent, kMessages };
@@ -439,10 +509,17 @@ struct McpOverlay {
 struct ProviderOverlay {
   ProviderOverlayMode mode{ProviderOverlayMode::kList};
   std::vector<ProviderOverlayEntry> entries{};
-  std::size_t list_index{0};
+  std::vector<std::size_t> visible_indices{};
+  FilteredListState list{};
   std::string target_provider{};
   std::vector<ProviderOverlayAction> actions{};
+  std::vector<ProviderAuthChoice> auth_choices{};
   std::size_t sub_index{0};
+  ProviderOverlayMode api_key_back_mode{ProviderOverlayMode::kActions};
+  bool api_key_direct_entry{false};
+  ProviderOverlayMode auth_method_back_mode{ProviderOverlayMode::kList};
+  bool auth_method_direct_entry{false};
+  ProviderOAuthUiState oauth{};
   TextInputState input{};
   TextInputState secret{.masked = true};
   ProviderAddDraft draft{};
@@ -453,6 +530,7 @@ struct ProviderOverlay {
   ProviderOverlay() = default;
   ~ProviderOverlay() {
     secret.Wipe();
+    oauth.manual_input.Wipe();
     WipeSecretString(draft.api_key);
   }
   ProviderOverlay(ProviderOverlay&&) noexcept = default;
@@ -572,12 +650,21 @@ class OverlayEngine {
   void OpenThinking(ThinkingOverlayInit init);
   void OpenMcp(std::vector<pike::tools::McpServerSnapshot> servers);
   void RefreshMcp(std::vector<pike::tools::McpServerSnapshot> servers);
-  void OpenProvider(std::vector<ProviderOverlayEntry> entries,
-                    std::string initial_login_provider = {});
+  [[nodiscard]] std::optional<ProviderOAuthStartIntent> OpenLogin(
+      std::vector<ProviderOverlayEntry> entries,
+      std::string initial_query = {});
+  void OpenLogout(std::vector<ProviderOverlayEntry> entries);
   void RefreshProvider(std::vector<ProviderOverlayEntry> entries,
                        std::string status_banner = {},
                        ThemeToken status_color = ThemeToken::kMuted,
                        bool return_to_list = true);
+  void SetProviderOAuthAuthorizeUrl(std::string authorize_url,
+                                    std::string redirect_uri);
+  void SetProviderOAuthDeviceCode(std::string verification_uri,
+                                  std::string user_code);
+  void SetProviderOAuthStatus(std::string status, bool exchanging = false);
+  void ClearProviderOAuthManualInput() noexcept;
+  void FailProviderOAuth(std::string error_message);
   void SetProviderProbing(std::string message);
   void SetProviderError(
       std::string error_message,

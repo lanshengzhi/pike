@@ -650,6 +650,7 @@ void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
   OnLiveStateStop();
   lifetime_.Invalidate();
   CancelPendingSessionDeletes();
+  CancelActiveOAuthSession();
   active_provider_op_.Cancel();
   active_model_refresh_op_.Cancel();
   InvalidateWorkspaceFileCache();
@@ -786,7 +787,7 @@ void TuiController::Start() {
   } else {
     if (status_message_.empty() && HasZeroReadyProviders()) {
       SetPersistentStatus(
-          "No providers configured — run /provider to connect a preset or "
+          "No providers configured \u2014 run /login to connect a preset or "
           "custom gateway",
           StatusKind::kNoReadyProviders);
     }
@@ -2376,6 +2377,7 @@ void TuiController::HandleCtrlC() {
   }
   if (overlays_.IsOpen()) {
     last_ctrl_c_at_.reset();
+    CancelActiveOAuthSession();
     overlays_.Close();
     return Render();
   }
@@ -2804,13 +2806,13 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
           ? "mock"
       : (!channel_.Models().Catalog().HasReadyProvider() &&
          channel_.Models().Catalog().AvailableModels().empty())
-          ? "no provider (/provider)"
+          ? "no provider (/login)"
           : "no-model";
   if ((info && info->SupportsReasoning()) ||
       (!base_.thinking_level.empty() && base_.thinking_level != "off")) {
     const std::string lvl =
         base_.thinking_level.empty() ? "off" : base_.thinking_level;
-    right += lvl == "off" ? " • thinking off" : (" • " + lvl);
+    right += lvl == "off" ? " \u2022 thinking off" : (" \u2022 " + lvl);
   }
 
   std::string_view first_prov;
@@ -2899,7 +2901,15 @@ void TuiController::ApplyOverlayIntent(OverlayIntent intent) {
                            : SetThinkingLevel(i.level);
           },
           [&](McpSubcommandIntent& i) { HandleMcpSubcommand(i.argument); },
+          [&](OpenLoginIntent&) { OpenLoginOverlay(); },
           [&](ProviderLoginIntent& i) { ProviderLogin(i.name, i.api_key); },
+          [&](ProviderOAuthStartIntent& i) {
+            ProviderOAuthStart(i.name, i.device_code);
+          },
+          [&](ProviderOAuthManualInputIntent& i) {
+            ProviderOAuthSubmitManual(i.input);
+          },
+          [&](ProviderOAuthCancelIntent&) { ProviderOAuthCancel(); },
           [&](ProviderCommandIntent& i) {
             switch (i.op) {
               case ProviderCommandIntent::Op::kTest:

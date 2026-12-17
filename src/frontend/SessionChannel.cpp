@@ -505,6 +505,10 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
 
 pike::EventLoop& SessionChannel::Loop() noexcept { return impl_->loop; }
 
+pike::HttpClient& SessionChannel::Http() noexcept {
+  return *impl_->http_client;
+}
+
 pike::OffloadPool& SessionChannel::Offload() noexcept {
   return *impl_->offload_pool;
 }
