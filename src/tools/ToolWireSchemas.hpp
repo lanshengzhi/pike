@@ -174,9 +174,6 @@ struct BuiltinValidationOptions {
     ToolKind kind, const ToolCallRequest& call,
     const BuiltinValidationOptions& options = {});
 
-[[nodiscard]] pike::Status ValidateDynamicArgumentsJson(
-    std::string_view tool_name, std::string_view arguments);
-
 [[nodiscard]] pike::Status ValidateDynamicArgumentsAgainstSchema(
     std::string_view tool_name, std::string_view arguments,
     std::string_view schema_json);
@@ -208,6 +205,7 @@ struct ValidatedCall {
   const ToolSpec* spec{nullptr};
   const DynamicTool* dynamic{nullptr};
   ValidatedArgs args{ReadArgs{}};
+  bool read_only{false};
   std::string resolved_path{};
   std::optional<DeviceInode> authorized_identity{};
   // Index-aligned with `ReadManyArgs::paths`.

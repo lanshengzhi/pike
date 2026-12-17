@@ -12,7 +12,8 @@
 #include <string_view>
 
 // The life of one tool call, shared by every route: `Impl::PrepareCall` checks
-// visibility and arguments, then `Impl::ExecuteCall` resolves targets, asks for
+// visibility and arguments (`Impl::PrepareCallWhenReady` first waits for a
+// connecting MCP server), then `Impl::ExecuteCall` resolves targets, asks for
 // approval, guards against external modification, runs, and normalizes. Batch
 // and script schedulers decide only when to run a prepared call.
 namespace pike::tools::detail {

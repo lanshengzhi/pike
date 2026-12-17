@@ -427,3 +427,167 @@ TEST_CASE("Tool routes: only writes that cannot conflict overlap") {
     }
   }
 }
+
+namespace {
+
+constexpr Route kSingleCallRoutes[] = {Route::kDirect, Route::kToolCall,
+                                       Route::kNested};
+
+// Calls the dynamic tool `name` with JSON `args`.
+ToolOutcome RunDynamic(ToolHarness& h, Route route, const std::string& name,
+                       const std::string& args) {
+  switch (route) {
+    case Route::kDirect:
+      return h.Call(name, args);
+    case Route::kToolCall:
+      return h.Call("tool_call",
+                    R"({"name":")" + name + R"(","arguments":)" + args + "}");
+    case Route::kNested:
+    case Route::kNestedMany:
+      return h.Code("return await tools." + name + "(" + args + ");");
+  }
+  return {};
+}
+
+DynamicTool PingTool(std::string name, std::vector<std::string>& runs) {
+  return {
+      .schema =
+          {.name = name,
+           .description = "Ping",
+           .parameters_json =
+               R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]})"},
+      .exposure = ToolExposure::kDeferred,
+      .read_only = true,
+      .start = [name, &runs](const ToolCallRequest& req, auto done) -> AsyncOp {
+        runs.push_back(name);
+        done(DynamicToolResult{.content = "pong:" + req.arguments});
+        return {};
+      },
+  };
+}
+
+// An MCP server `slow` that connects when told to.
+struct SlowServer {
+  bool connecting{true};
+  std::vector<std::move_only_function<void(bool)>> waiters{};
+
+  void Attach(ToolHarness& h) {
+    h.pipeline.SetPendingNamespaceHooks(
+        [this] {
+          return connecting ? std::vector<std::string>{"slow"}
+                            : std::vector<std::string>{};
+        },
+        [this](std::string_view ns,
+               std::move_only_function<void(bool)> done) -> AsyncOp {
+          CHECK(ns == "slow");
+          waiters.push_back(std::move(done));
+          return {.cancel = [this] { waiters.clear(); }};
+        });
+  }
+  void Settle(bool connected) {
+    connecting = false;
+    for (auto& wake : std::exchange(waiters, {})) wake(connected);
+  }
+};
+
+}  // namespace
+
+TEST_CASE("Tool routes: dynamic tool arguments are checked before the call") {
+  for (const Route route : kSingleCallRoutes) {
+    CAPTURE(RouteName(route));
+    ToolHarness h{AllRoutesConfig()};
+    std::vector<std::string> runs;
+    h.Register(PingTool("mcp__srv__ping", runs));
+    const auto bad = RunDynamic(h, route, "mcp__srv__ping", R"({"n":"x"})");
+    CHECK_FALSE(bad.success);
+    CHECK(runs.empty());
+    // The caller is shown what the tool expects.
+    CheckHas(bad.content, route == Route::kNested ? "Expected signature"
+                                                  : "Expected inputSchema");
+    CheckHas(bad.content, "integer");
+    CHECK(RunDynamic(h, route, "mcp__srv__ping", R"({"n":1})").success);
+    CHECK(runs.size() == 1U);
+  }
+}
+
+TEST_CASE("Tool routes: a call waits for its MCP server to connect") {
+  for (const Route route : kSingleCallRoutes) {
+    for (const bool connects : {true, false}) {
+      CAPTURE(RouteName(route));
+      CAPTURE(connects);
+      // `tool_call` is activated only once the server is known.
+      ToolHarness h;
+      SlowServer server;
+      server.Attach(h);
+      std::vector<std::string> runs;
+      (void)h.loop.ScheduleTimer(
+          EventLoop::Now() + std::chrono::milliseconds{25}, [&] {
+            if (connects) h.Register(PingTool("mcp__slow__ping", runs));
+            h.pipeline.ApplyMcpAutoActivation(true);
+            server.Settle(connects);
+          });
+      const auto out = RunDynamic(h, route, "mcp__slow__ping", R"({"n":1})");
+      CAPTURE(out.content);
+      CHECK(out.success == connects);
+      CHECK(runs.size() == (connects ? 1U : 0U));
+      if (!connects) {
+        CheckHas(out.error.message + out.content,
+                 "unknown tool 'mcp__slow__ping'");
+      }
+    }
+  }
+}
+
+TEST_CASE("Tool routes: a direct call that waits for a server runs alone") {
+  ToolHarness h{AllRoutesConfig()};
+  SlowServer server;
+  server.Attach(h);
+  std::vector<std::string> runs;
+  h.Register(PingTool("mcp__fast__ping", runs));
+  h.Write("a.txt", "alpha\n");
+  std::vector<std::string> finished;
+  h.pipeline.SetExecutionObserver(
+      [&](const ToolCallRequest& req, ToolPipeline::ExecutionPhase phase) {
+        if (phase == ToolPipeline::ExecutionPhase::kFinished) {
+          finished.push_back(req.id);
+        }
+      });
+  const ToolCallRequest calls[] = {
+      {.id = "r1", .name = "read", .arguments = R"({"path":"a.txt"})"},
+      {.id = "slow", .name = "mcp__slow__ping", .arguments = R"({"n":1})"},
+      {.id = "fast", .name = "mcp__fast__ping", .arguments = R"({"n":2})"},
+      {.id = "r2", .name = "read", .arguments = R"({"path":"a.txt"})"},
+  };
+
+  SUBCASE("earlier calls finish first and later ones wait") {
+    (void)h.loop.ScheduleTimer(
+        EventLoop::Now() + std::chrono::milliseconds{25}, [&] {
+          CHECK(finished == std::vector<std::string>{"r1"});
+          // Another server replacing its tools meanwhile is harmless.
+          CHECK(h.pipeline.UnregisterTool("mcp__fast__ping"));
+          h.Register(PingTool("mcp__fast__ping", runs));
+          h.Register(PingTool("mcp__slow__ping", runs));
+          server.Settle(true);
+        });
+    for (const auto& out : h.Batch(calls)) CHECK(out.success);
+    CHECK(runs ==
+          std::vector<std::string>{"mcp__slow__ping", "mcp__fast__ping"});
+    REQUIRE(finished.size() == 4U);
+    CHECK(finished[1] == "slow");
+  }
+
+  SUBCASE("cancelling the batch ends the wait") {
+    CancelSource cancel;
+    (void)h.loop.ScheduleTimer(EventLoop::Now() + std::chrono::milliseconds{25},
+                               [&] { cancel.Cancel(); });
+    const auto out =
+        RunTaskSync(h.loop, h.pipeline.ExecuteBatch(calls, {}, cancel.Token()));
+    REQUIRE(out.size() == 4U);
+    CHECK(out[0].success);
+    for (std::size_t i = 1U; i < out.size(); ++i) {
+      CheckFail(out[i], ErrorCode::kCancelled);
+      CHECK(out[i].tool_call_id == calls[i].id);
+    }
+    CHECK(runs.empty());
+  }
+}

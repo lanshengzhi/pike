@@ -1154,15 +1154,6 @@ pike::Status ValidateJsonObject(std::string_view raw_json, pike::ErrorCode code,
   return pike::Ok();
 }
 
-pike::Status ValidateDynamicArgumentsJson(std::string_view tool_name,
-                                          std::string_view raw_arguments) {
-  return ValidateJsonObject(
-      raw_arguments.empty() ? std::string_view{"{}"} : raw_arguments,
-      pike::ErrorCode::kToolValidationFailed,
-      std::string{tool_name} + ": arguments are not valid JSON: ",
-      std::string{tool_name} + ": arguments must be a JSON object");
-}
-
 namespace {
 
 constexpr std::size_t kMaxSchemaValidationDepth = 32U;
