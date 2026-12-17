@@ -678,8 +678,13 @@ std::string_view CodemodeBaseDescription() noexcept {
   return kDescription;
 }
 
-std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
-  static const std::array<ToolSpec, 10> kSpecs{{
+namespace {
+
+constexpr std::size_t kScriptOnlyToolCount = 2U;
+
+// Script-only tools come last.
+std::span<const ToolSpec> AllToolSpecs() noexcept {
+  static const std::array<ToolSpec, 10U + kScriptOnlyToolCount> kSpecs{{
       {
           .name = "read",
           .kind = ToolKind::kRead,
@@ -836,8 +841,51 @@ std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
           .parameters_schema =
               CachedSchema<CodemodeArgs, ExcludeCodemodeOptionFields>(),
       },
+      {
+          .name = "read_many",
+          .kind = ToolKind::kReadMany,
+          .read_only = true,
+          .exposure = ToolExposure::kDirect,
+          .prompt_snippet = {},
+          .description =
+              "Batch-read multiple files in one call (`offset`, `limit`, and "
+              "optional C++-side literal `pattern` filter); returns structured "
+              "lines or filtered `matches` and exact `total_lines` per file.",
+          .parameters_schema = CachedSchema<ReadManyArgs>(),
+          .script_only_parent = "read",
+      },
+      {
+          .name = "edit_many",
+          .kind = ToolKind::kEditMany,
+          .read_only = false,
+          .exposure = ToolExposure::kDirect,
+          .prompt_snippet = {},
+          .description =
+              "Batch-edit or write multiple files in one call ({path, edits} | "
+              "{path, content}; `atomic: true` by default; validates all files "
+              "before writing any).",
+          .parameters_schema = CachedSchema<EditManyArgs>(),
+          .script_only_parent = "edit",
+      },
   }};
   return kSpecs;
+}
+
+const ToolSpec* FindSpec(std::span<const ToolSpec> specs,
+                         std::string_view name) noexcept {
+  const auto it = std::ranges::find(specs, name, &ToolSpec::name);
+  return it == specs.end() ? nullptr : &*it;
+}
+
+}  // namespace
+
+std::span<const ToolSpec> BuiltinToolSpecs() noexcept {
+  const auto all = AllToolSpecs();
+  return all.first(all.size() - kScriptOnlyToolCount);
+}
+
+std::span<const ToolSpec> ScriptOnlyToolSpecs() noexcept {
+  return AllToolSpecs().last(kScriptOnlyToolCount);
 }
 
 std::span<const std::string_view> DefaultActiveToolNames() noexcept {
@@ -845,12 +893,11 @@ std::span<const std::string_view> DefaultActiveToolNames() noexcept {
 }
 
 const ToolSpec* FindTool(std::string_view name) noexcept {
-  for (const ToolSpec& spec : BuiltinToolSpecs()) {
-    if (spec.name == name) {
-      return &spec;
-    }
-  }
-  return nullptr;
+  return FindSpec(BuiltinToolSpecs(), name);
+}
+
+const ToolSpec* FindScriptTool(std::string_view name) noexcept {
+  return FindSpec(AllToolSpecs(), name);
 }
 
 std::string_view BashParametersSchema() noexcept {
@@ -867,14 +914,6 @@ std::string_view NestedGrepParametersSchema() noexcept {
 
 std::string_view NestedFindParametersSchema() noexcept {
   return CachedSchema<FindParams>();
-}
-
-std::string_view NestedReadManyParametersSchema() noexcept {
-  return CachedSchema<ReadManyArgs>();
-}
-
-std::string_view NestedEditManyParametersSchema() noexcept {
-  return CachedSchema<EditManyArgs>();
 }
 
 std::string_view CodemodeFreeformLarkGrammar() noexcept {
@@ -931,6 +970,61 @@ ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
           .content = std::move(detail),
           .error = std::move(error)};
 }
+
+namespace {
+
+pike::Result<ReadManyArgs> ValidateReadManyArguments(
+    std::string_view arguments) {
+  PIKE_ASSIGN_OR_RETURN(auto args,
+                        ParseArgs<ReadManyArgs>("read_many", arguments));
+  if (args.offset.has_value() && *args.offset == 0) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "read_many: offset must not be 0");
+  }
+  for (std::size_t i = 0U; i < args.paths.size(); ++i) {
+    if (!pike::HasNonWhitespace(args.paths[i])) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "read_many: paths[" + std::to_string(i) +
+                            "] must be a non-empty string");
+    }
+  }
+  return args;
+}
+
+pike::Result<EditManyArgs> ValidateEditManyArguments(
+    std::string_view arguments) {
+  PIKE_ASSIGN_OR_RETURN(auto args,
+                        ParseArgs<EditManyArgs>("edit_many", arguments));
+  for (std::size_t i = 0U; i < args.files.size(); ++i) {
+    const EditManyFileEntry& entry = args.files[i];
+    if (entry.path.empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit_many: files[" + std::to_string(i) +
+                            "].path must be a non-empty string");
+    }
+    const bool has_edits = !entry.edits.empty();
+    const bool has_content = entry.content.has_value();
+    if (has_edits == has_content) {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          has_edits ? ("edit_many: files[" + std::to_string(i) +
+                       "] must specify either 'edits' or 'content', not both")
+                    : ("edit_many: files[" + std::to_string(i) +
+                       "] must specify either non-empty 'edits' or 'content'"));
+    }
+    for (std::size_t j = 0U; j < entry.edits.size(); ++j) {
+      if (entry.edits[j].old_text.empty()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit_many: files[" + std::to_string(i) + "].edits[" +
+                              std::to_string(j) +
+                              "].old_text must be a non-empty string");
+      }
+    }
+  }
+  return args;
+}
+
+}  // namespace
 
 pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     ToolKind kind, const ToolCallRequest& call,
@@ -1041,59 +1135,12 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       PIKE_TRY(ParseAndApplyCodemodeOptions(args));
       return ValidatedArgs{std::move(args)};
     }
+    case ToolKind::kReadMany:
+      return ValidateReadManyArguments(call.arguments);
+    case ToolKind::kEditMany:
+      return ValidateEditManyArguments(call.arguments);
   }
   return pike::Fail(pike::ErrorCode::kInternal, "unreachable tool kind");
-}
-
-pike::Result<ReadManyArgs> ValidateReadManyArguments(
-    std::string_view arguments) {
-  PIKE_ASSIGN_OR_RETURN(auto args,
-                        ParseArgs<ReadManyArgs>("read_many", arguments));
-  if (args.offset.has_value() && *args.offset == 0) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read_many: offset must not be 0");
-  }
-  for (std::size_t i = 0U; i < args.paths.size(); ++i) {
-    if (!pike::HasNonWhitespace(args.paths[i])) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "read_many: paths[" + std::to_string(i) +
-                            "] must be a non-empty string");
-    }
-  }
-  return args;
-}
-
-pike::Result<EditManyArgs> ValidateEditManyArguments(
-    std::string_view arguments) {
-  PIKE_ASSIGN_OR_RETURN(auto args,
-                        ParseArgs<EditManyArgs>("edit_many", arguments));
-  for (std::size_t i = 0U; i < args.files.size(); ++i) {
-    const EditManyFileEntry& entry = args.files[i];
-    if (entry.path.empty()) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "edit_many: files[" + std::to_string(i) +
-                            "].path must be a non-empty string");
-    }
-    const bool has_edits = !entry.edits.empty();
-    const bool has_content = entry.content.has_value();
-    if (has_edits == has_content) {
-      return pike::Fail(
-          pike::ErrorCode::kToolValidationFailed,
-          has_edits ? ("edit_many: files[" + std::to_string(i) +
-                       "] must specify either 'edits' or 'content', not both")
-                    : ("edit_many: files[" + std::to_string(i) +
-                       "] must specify either non-empty 'edits' or 'content'"));
-    }
-    for (std::size_t j = 0U; j < entry.edits.size(); ++j) {
-      if (entry.edits[j].old_text.empty()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "edit_many: files[" + std::to_string(i) + "].edits[" +
-                              std::to_string(j) +
-                              "].old_text must be a non-empty string");
-      }
-    }
-  }
-  return args;
 }
 
 pike::Status ValidateJsonObject(std::string_view raw_json, pike::ErrorCode code,

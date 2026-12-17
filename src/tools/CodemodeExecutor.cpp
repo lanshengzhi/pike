@@ -1035,7 +1035,7 @@ struct QueuedCall {
   std::string name{};
   std::string arguments_json{};
   bool read_only{false};
-  std::optional<std::string> lock_key{};
+  std::optional<detail::WriteTarget> write_target{};
 };
 
 }  // namespace
@@ -1403,9 +1403,9 @@ struct CodemodeExecutor::RunSession
     }
     ++total_calls_seen;
     const bool read_only = host.is_read_only && host.is_read_only(parsed->name);
-    std::optional<std::string> lock_key;
-    if (!read_only && host.mutation_lock_key) {
-      lock_key = host.mutation_lock_key(parsed->name, parsed->arguments_json);
+    std::optional<detail::WriteTarget> write_target;
+    if (!read_only && host.write_target) {
+      write_target = host.write_target(parsed->name, parsed->arguments_json);
     }
     call_index_by_id.emplace(parsed->call_id, result.calls.size());
     result.calls.push_back(NestedCallSummary{
@@ -1420,7 +1420,7 @@ struct CodemodeExecutor::RunSession
         .name = std::move(parsed->name),
         .arguments_json = std::move(parsed->arguments_json),
         .read_only = read_only,
-        .lock_key = std::move(lock_key),
+        .write_target = std::move(write_target),
     });
     MarkProgressDirty();
     if (!finished) {
@@ -1432,11 +1432,15 @@ struct CodemodeExecutor::RunSession
     if (global_barrier_in_flight) return false;
     if (max_concurrent > 0U && in_flight_calls >= max_concurrent) return false;
     if (next.read_only) {
-      return active_lock_keys.empty();
+      return active_write_targets.empty();
     }
-    if (next.lock_key.has_value()) {
+    if (next.write_target.has_value()) {
       return in_flight_read_only == 0U &&
-             !active_lock_keys.contains(*next.lock_key);
+             std::ranges::none_of(active_write_targets,
+                                  [&](const auto& active) {
+                                    return detail::WriteTargetsConflict(
+                                        active.second, *next.write_target);
+                                  });
     }
     return in_flight_calls == 0U;
   }
@@ -1467,14 +1471,13 @@ struct CodemodeExecutor::RunSession
     ++in_flight_calls;
     if (call.read_only) {
       ++in_flight_read_only;
-    } else if (call.lock_key.has_value()) {
-      active_lock_keys.insert(*call.lock_key);
+    } else if (call.write_target.has_value()) {
+      active_write_targets.emplace(call.call_id, std::move(*call.write_target));
     } else {
       global_barrier_in_flight = true;
     }
     const std::uint64_t cid = call.call_id;
     const bool was_read_only = call.read_only;
-    std::optional<std::string> held_lock_key = std::move(call.lock_key);
     call_started_at.emplace(cid, pike::EventLoop::Now());
     auto completed_sync = std::make_shared<bool>(false);
     auto self = shared_from_this();
@@ -1491,11 +1494,9 @@ struct CodemodeExecutor::RunSession
             }
           }
         },
-        [self, cid, was_read_only, lock_key = std::move(held_lock_key),
-         completed_sync](HostReply res) mutable {
+        [self, cid, was_read_only, completed_sync](HostReply res) mutable {
           *completed_sync = true;
-          self->OnNestedCallFinished(cid, was_read_only, std::move(lock_key),
-                                     std::move(res));
+          self->OnNestedCallFinished(cid, was_read_only, std::move(res));
         });
     if (!*completed_sync && nested_op.cancel) {
       active_nested_ops.emplace(cid, std::move(nested_op));
@@ -1516,7 +1517,6 @@ struct CodemodeExecutor::RunSession
   }
 
   void OnNestedCallFinished(std::uint64_t call_id, bool was_read_only,
-                            std::optional<std::string> lock_key,
                             HostReply res) {
     auto keep_alive = shared_from_this();
     active_nested_ops.erase(call_id);
@@ -1525,9 +1525,7 @@ struct CodemodeExecutor::RunSession
     }
     if (was_read_only) {
       if (in_flight_read_only > 0U) --in_flight_read_only;
-    } else if (lock_key.has_value()) {
-      active_lock_keys.erase(*lock_key);
-    } else {
+    } else if (active_write_targets.erase(call_id) == 0U) {
       global_barrier_in_flight = false;
     }
     if (const auto idx_it = call_index_by_id.find(call_id);
@@ -1856,7 +1854,7 @@ struct CodemodeExecutor::RunSession
   std::size_t in_flight_read_only{0};
   std::size_t total_calls_seen{0};
   bool global_barrier_in_flight{false};
-  std::unordered_set<std::string> active_lock_keys{};
+  std::unordered_map<std::uint64_t, detail::WriteTarget> active_write_targets{};
   bool draining_queue{false};
   bool abort_nested_requested{false};
   bool has_complete{false};

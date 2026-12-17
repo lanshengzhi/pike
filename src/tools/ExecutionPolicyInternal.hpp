@@ -42,15 +42,6 @@ ResolveMcpToolIdentity(const DynamicTool& dyn);
     const ValidatedCall& call, std::span<const std::string> canonical_roots,
     bool nested_in_codemode = false, std::string parent_tool_call_id = {});
 
-// Builds an atomic multi-path `ToolApprovalRequest` for nested `read_many` or
-// `edit_many` calls, evaluating all target paths up front. `acts_as` names the
-// single-target tools whose `tool_rules` also govern the call.
-[[nodiscard]] ToolApprovalRequest BuildApprovalRequestForMultiPath(
-    const ToolCallRequest& req, std::string parent_tool_call_id, bool is_edit,
-    std::vector<std::string> acts_as,
-    std::span<const std::string> resolved_paths,
-    std::span<const std::string> canonical_roots);
-
 struct PolicyEvaluation {
   PolicyDisposition disposition{PolicyDisposition::kDeny};
 };

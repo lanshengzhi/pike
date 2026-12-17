@@ -71,69 +71,15 @@ constexpr std::string_view kNestedGrepReturnType =
 constexpr std::string_view kNestedGrepDescription =
     "Search file contents (respects .gitignore). Use `structured: true` for "
     "workspace-relative `{path, line, text}` matches.";
-constexpr std::string_view kReadManyDescription =
-    "Batch-read multiple files in one call (`offset`, `limit`, and optional "
-    "C++-side literal `pattern` filter); returns structured lines or filtered "
-    "`matches` and exact `total_lines` per file.";
 constexpr std::string_view kReadManyReturnType =
     "{ files: Array<{ ok: boolean; path: string; kind?: string; "
     "text?: string; lines?: string[]; matches?: Array<{ line: number; "
     "text: string; }>; match_count?: number; total_lines?: number; "
     "truncated?: boolean; error?: string; }>; ok_count: number; "
     "error_count: number; }";
-constexpr std::string_view kEditManyDescription =
-    "Batch-edit or write multiple files in one call ({path, edits} | "
-    "{path, content}; `atomic: true` by default; validates all files before "
-    "writing any).";
 constexpr std::string_view kEditManyReturnType =
     "{ edited: Array<{ path: string; edits: number; }>; total_files: number; "
     "total_edits: number; errors?: Array<{ path: string; error: string; }>; }";
-
-enum class NestedOnlyToolKind : std::uint8_t {
-  kReadMany = 0,
-  kEditMany,
-};
-
-struct NestedOnlyBuiltinDesc {
-  std::string_view name;
-  NestedOnlyToolKind kind;
-  std::string_view parent_tool;
-  std::string_view description;
-  std::string_view (*schema_fn)() noexcept;
-  std::string_view return_type;
-  bool read_only;
-};
-
-constexpr std::array<NestedOnlyBuiltinDesc, 2> kNestedOnlyBuiltins{{
-    {
-        .name = "read_many",
-        .kind = NestedOnlyToolKind::kReadMany,
-        .parent_tool = "read",
-        .description = kReadManyDescription,
-        .schema_fn = &detail::NestedReadManyParametersSchema,
-        .return_type = kReadManyReturnType,
-        .read_only = true,
-    },
-    {
-        .name = "edit_many",
-        .kind = NestedOnlyToolKind::kEditMany,
-        .parent_tool = "edit",
-        .description = kEditManyDescription,
-        .schema_fn = &detail::NestedEditManyParametersSchema,
-        .return_type = kEditManyReturnType,
-        .read_only = false,
-    },
-}};
-
-const NestedOnlyBuiltinDesc* FindNestedOnlyBuiltin(
-    std::string_view name) noexcept {
-  for (const NestedOnlyBuiltinDesc& desc : kNestedOnlyBuiltins) {
-    if (desc.name == name) {
-      return &desc;
-    }
-  }
-  return nullptr;
-}
 
 struct ToolMetadataView {
   std::string_view raw_name{};
@@ -197,30 +143,7 @@ struct SearchToolHitWire {
   }
 };
 
-struct NestedBashResultWire {
-  std::string output{};
-  int exit_code{0};
-  std::string execution_stop{};
-  bool truncated{false};
-  std::optional<std::string> spill_path{};
-  std::uint64_t wall_time_ms{0};
-
-  static constexpr auto JsonFields() noexcept {
-    using pike::json::Field;
-    using T = NestedBashResultWire;
-    return std::tuple{
-        Field("output", &T::output),
-        Field("exit_code", &T::exit_code),
-        Field("execution_stop", &T::execution_stop),
-        Field("truncated", &T::truncated),
-        Field("spill_path", &T::spill_path),
-        Field("wall_time_ms", &T::wall_time_ms),
-    };
-  }
-};
-
 static_assert(pike::json::IsValidWireStruct<SearchToolHitWire>());
-static_assert(pike::json::IsValidWireStruct<NestedBashResultWire>());
 
 // ---- JSON Schema -> TypeScript declaration renderer ------------------------
 
@@ -974,19 +897,7 @@ bool ToolMatchesNamespace(const ToolMetadataView& tool,
 template <typename ImplT>
 std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
                                                 std::string_view raw_name) {
-  if (const NestedOnlyBuiltinDesc* nested = FindNestedOnlyBuiltin(raw_name)) {
-    return ToolMetadataView{
-        .raw_name = nested->name,
-        .namespace_name = "builtin",
-        .description = nested->description,
-        .input_schema_json = nested->schema_fn(),
-        .return_type_override = nested->return_type,
-        .exposure = ToolExposure::kDirect,
-        .read_only = nested->read_only,
-        .is_builtin = true,
-    };
-  }
-  if (const detail::ToolSpec* spec = impl.FindBuiltin(raw_name)) {
+  if (const detail::ToolSpec* spec = detail::FindScriptTool(raw_name)) {
     const bool is_bash = spec->kind == detail::ToolKind::kBash;
     const bool is_read = spec->kind == detail::ToolKind::kRead;
     const bool is_find = spec->kind == detail::ToolKind::kFind;
@@ -1009,6 +920,10 @@ std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
       desc = kNestedGrepDescription;
       schema = detail::NestedGrepParametersSchema();
       ret = kNestedGrepReturnType;
+    } else if (spec->kind == detail::ToolKind::kReadMany) {
+      ret = kReadManyReturnType;
+    } else if (spec->kind == detail::ToolKind::kEditMany) {
+      ret = kEditManyReturnType;
     }
     return ToolMetadataView{
         .raw_name = spec->name,
@@ -1047,44 +962,12 @@ std::optional<ToolMetadataView> ResolveToolView(const ImplT& impl,
 }
 
 template <typename ImplT>
-pike::Status CheckNestedVisibility(const ImplT& impl, std::string_view name) {
-  auto fail = [&](std::string_view msg) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "tool '" + std::string{name} + "' " + std::string{msg});
-  };
-  if (impl.selection.no_tools) {
-    return fail("is disabled by tool selection");
-  }
-  if (impl.IsExcludedBySelection(name)) {
-    return fail("is excluded by tool selection");
-  }
-  if (const NestedOnlyBuiltinDesc* nested = FindNestedOnlyBuiltin(name)) {
-    return CheckNestedVisibility(impl, nested->parent_tool);
-  }
-  const auto view = ResolveToolView(impl, name);
-  if (!view.has_value()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "unknown tool '" + std::string{name} + "'");
-  }
-  if (view->exposure == ToolExposure::kModelOnly) {
-    return fail("is model-only and cannot be called from codemode");
-  }
-  if (view->exposure == ToolExposure::kHidden) {
-    return fail("is hidden");
-  }
-  if (view->is_builtin && impl.selection.no_builtin_tools &&
-      detail::IsCoreBuiltinToolName(view->raw_name)) {
-    return fail("is disabled by tool selection");
-  }
-  if (impl.IsExcludedByCliTools(
-          view->raw_name, !view->is_builtin && view->IsUndeclaredExposure())) {
-    return fail("is excluded by tool selection");
-  }
-  if (view->exposure == ToolExposure::kDirect &&
-      !impl.IsActiveTool(view->raw_name)) {
-    return fail("is not active");
-  }
-  return pike::Ok();
+bool IsCallableFromScript(const ImplT& impl, std::string_view name) {
+  const detail::ToolSpec* spec = detail::FindScriptTool(name);
+  const DynamicTool* dynamic =
+      spec == nullptr ? impl.FindDynamic(name) : nullptr;
+  return impl.CheckToolCallable(name, spec, dynamic, detail::CallRoute::kScript)
+      .has_value();
 }
 
 template <typename ImplT>
@@ -1092,7 +975,7 @@ std::vector<ToolMetadataView> CollectCallableToolViews(const ImplT& impl) {
   std::vector<ToolMetadataView> views;
   std::unordered_set<std::string_view> seen;
   auto try_add = [&](std::string_view name) {
-    if (seen.contains(name) || !CheckNestedVisibility(impl, name).has_value()) {
+    if (seen.contains(name) || !IsCallableFromScript(impl, name)) {
       return;
     }
     if (const auto view = ResolveToolView(impl, name); view.has_value()) {
@@ -1103,7 +986,7 @@ std::vector<ToolMetadataView> CollectCallableToolViews(const ImplT& impl) {
   for (const std::string& name : impl.active_tools) {
     try_add(name);
   }
-  for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
+  for (const detail::ToolSpec& nested : detail::ScriptOnlyToolSpecs()) {
     try_add(nested.name);
   }
   for (const std::unique_ptr<DynamicTool>& dyn : impl.dynamic_tools) {
@@ -1541,72 +1424,6 @@ codemode::HostReply HandleDiscover(const ImplT& impl,
           .value = "unsupported discovery action '" + req.action + "'"};
 }
 
-codemode::HostReply MapBashOutcomeForScript(
-    pike::Result<bash_kernel::BashOutcome> res) {
-  if (!res.has_value()) {
-    return {.ok = false, .value = res.error().message};
-  }
-  const bash_kernel::BashOutcome& outcome = *res;
-  auto serialize_resolved = [&](int exit_code, std::string_view stop_name) {
-    const NestedBashResultWire wire{
-        .output = outcome.output.body,
-        .exit_code = exit_code,
-        .execution_stop = std::string{stop_name},
-        .truncated = outcome.output.truncated,
-        .spill_path = (outcome.output.spill_path.has_value() &&
-                       !outcome.output.spill_path->empty())
-                          ? outcome.output.spill_path
-                          : std::nullopt,
-        .wall_time_ms = outcome.wall_time_ms,
-    };
-    std::string json = pike::json::ToJsonString(wire);
-    return json.empty()
-               ? codemode::HostReply{.ok = false,
-                                     .value =
-                                         "bash: failed to serialize script "
-                                         "result"}
-               : codemode::HostReply{
-                     .ok = true, .is_json = true, .value = std::move(json)};
-  };
-
-  return std::visit(
-      [&](const auto& s) -> codemode::HostReply {
-        using T = std::decay_t<decltype(s)>;
-        if constexpr (std::same_as<T, bash_kernel::Exited>) {
-          return serialize_resolved(s.exit_code, "exited");
-        } else if constexpr (std::same_as<T, bash_kernel::OrphanedPipe>) {
-          return serialize_resolved(s.shell_exit_code, "orphaned_pipe");
-        } else if constexpr (std::same_as<T, bash_kernel::TimedOut>) {
-          const std::uint64_t ms = s.timeout_ms > 0U
-                                       ? s.timeout_ms
-                                       : outcome.timeout_ms.value_or(0U);
-          std::string msg = "Command timed out after " +
-                            bash_kernel::FormatDurationSeconds(ms);
-          if (!outcome.output.body.empty()) {
-            msg += "\n" + outcome.output.body;
-          }
-          return {.ok = false, .value = std::move(msg)};
-        } else if constexpr (std::same_as<T, bash_kernel::Aborted>) {
-          return {.ok = false, .value = "Command aborted"};
-        } else if constexpr (std::same_as<T, bash_kernel::SpawnFailed>) {
-          return {.ok = false,
-                  .value = s.detail.empty()
-                               ? std::string{"bash: failed to spawn subprocess"}
-                               : s.detail};
-        } else if constexpr (std::same_as<T, bash_kernel::Signaled>) {
-          const std::string sig_name = !s.signal_name.empty()
-                                           ? s.signal_name
-                                           : bash_kernel::SignalName(s.signal);
-          return {.ok = false,
-                  .value = "Command terminated by signal " + sig_name + " (" +
-                           std::to_string(128 + s.signal) + ")"};
-        } else {
-          static_assert(false, "unhandled ExecutionStop alternative");
-        }
-      },
-      outcome.stop);
-}
-
 codemode::WorkspaceEnvWire BuildWorkspaceEnv(
     const std::string& workspace_root) {
   constexpr std::size_t kMaxTopEntries = 40U;
@@ -1623,29 +1440,6 @@ codemode::WorkspaceEnvWire BuildWorkspaceEnv(
 }
 
 template <typename ImplT>
-codemode::HostReply GateRejectionToHostReply(
-    const typename ImplT::GateResult& gate) {
-  switch (gate.kind) {
-    case ImplT::GateOutcomeKind::kDeniedByPolicy:
-      return codemode::HostReply{.ok = false, .value = gate.message};
-    case ImplT::GateOutcomeKind::kDeclinedByUser: {
-      const bool has_feedback = !pike::TrimAscii(gate.feedback).empty();
-      return codemode::HostReply{
-          .ok = false,
-          .value = gate.message,
-          .terminate_script_declined = has_feedback,
-      };
-    }
-    case ImplT::GateOutcomeKind::kSkippedAfterDecline:
-    case ImplT::GateOutcomeKind::kCancelled:
-      return codemode::HostReply{.ok = false, .value = "Operation aborted"};
-    case ImplT::GateOutcomeKind::kAllow:
-      return codemode::HostReply{.ok = true};
-  }
-  return codemode::HostReply{.ok = false, .value = "Operation aborted"};
-}
-
-template <typename ImplT>
 std::string AppendCompactSignatureHint(const ImplT& impl,
                                        std::string_view tool_name,
                                        std::string message) {
@@ -1656,201 +1450,12 @@ std::string AppendCompactSignatureHint(const ImplT& impl,
   return message;
 }
 
-// Runs an authorized `read_many` / `edit_many` off-thread and records the
-// identity of every file it read or wrote.
-template <typename ImplT, typename WorkFn>
-pike::Task<ToolOutcome> RunMultiFileWork(pike::WeakHandle<ImplT> owner,
-                                         pike::OffloadPool* pool,
-                                         ToolCallRequest req,
-                                         pike::CancelToken token, WorkFn work) {
-  pike::Result<detail::MultiFileOutcome> done =
-      pool == nullptr ? work()
-                      : co_await pool->Run(std::move(work), std::move(token));
-  if (!done.has_value()) {
-    co_return detail::UnwrapOffloadedOutcome(
-        req, std::unexpected(std::move(done.error())));
-  }
-  if (auto* cur = owner.Get(); cur != nullptr) {
-    for (const std::string& path : done->observed_paths) {
-      cur->RecordObservedFile(path);
-    }
-  }
-  co_return std::move(done->outcome);
-}
-
-template <typename ImplT>
-pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
-    pike::WeakHandle<ImplT> owner, NestedOnlyToolKind kind, ToolCallRequest req,
-    std::string parent_call_id, pike::CancelToken token,
-    codemode::NestedCallHost::ApprovalWaitObserver on_approval_wait) {
-  ImplT* impl = owner.Get();
-  if (impl == nullptr || token.IsCancelled()) {
-    co_return codemode::HostReply{.ok = false, .value = "Operation aborted"};
-  }
-  const std::string ws_root = impl->config.workspace_root;
-  const std::size_t max_read = impl->config.max_read_bytes;
-  pike::OffloadPool* pool = impl->config.offload_pool;
-  ToolOutcome outcome{};
-  switch (kind) {
-    case NestedOnlyToolKind::kReadMany: {
-      auto parsed = detail::ValidateReadManyArguments(req.arguments);
-      if (!parsed.has_value()) {
-        co_return codemode::HostReply{
-            .ok = false,
-            .value = AppendCompactSignatureHint(
-                *impl, req.name, std::move(parsed.error().message))};
-      }
-      std::vector<std::string> resolved_paths;
-      resolved_paths.reserve(parsed->paths.size());
-      for (const std::string& raw : parsed->paths) {
-        auto resolved = pike::ResolveBestPathToCwd(raw, ws_root);
-        if (!resolved.has_value()) {
-          co_return codemode::HostReply{.ok = false,
-                                        .value = resolved.error().message};
-        }
-        resolved_paths.push_back(std::move(*resolved));
-      }
-      const ToolApprovalRequest approval_req =
-          detail::BuildApprovalRequestForMultiPath(
-              req, std::move(parent_call_id), /*is_edit=*/false, {"read"},
-              resolved_paths, impl->canonical_roots);
-      const auto gate = co_await ImplT::GateAndAuthorizeCall(
-          owner, approval_req, token, std::move(on_approval_wait));
-      if (gate.kind != ImplT::GateOutcomeKind::kAllow) {
-        co_return GateRejectionToHostReply<ImplT>(gate);
-      }
-      if (!owner.Alive() || token.IsCancelled()) {
-        co_return codemode::HostReply{.ok = false,
-                                      .value = "Operation aborted"};
-      }
-      outcome = co_await RunMultiFileWork<ImplT>(
-          owner, pool, req, token,
-          [req, args = std::move(*parsed), paths = std::move(resolved_paths),
-           stop = token]() -> pike::Result<detail::MultiFileOutcome> {
-            return detail::ExecuteReadMany(req, args, paths, stop);
-          });
-      break;
-    }
-    case NestedOnlyToolKind::kEditMany: {
-      auto parsed = detail::ValidateEditManyArguments(req.arguments);
-      if (!parsed.has_value()) {
-        co_return codemode::HostReply{
-            .ok = false,
-            .value = AppendCompactSignatureHint(
-                *impl, req.name, std::move(parsed.error().message))};
-      }
-      const bool has_edits = std::ranges::any_of(
-          parsed->files, [](const auto& f) { return !f.content.has_value(); });
-      const bool has_content = std::ranges::any_of(
-          parsed->files, [](const auto& f) { return f.content.has_value(); });
-      std::vector<std::string> acts_as;
-      if (has_edits) acts_as.emplace_back("edit");
-      if (has_content) {
-        // Whole-file entries write, so they need `write` itself to be usable.
-        if (const pike::Status writable = CheckNestedVisibility(*impl, "write");
-            !writable.has_value()) {
-          co_return codemode::HostReply{
-              .ok = false,
-              .value = "edit_many: files[].content requires write: " +
-                       writable.error().message};
-        }
-        acts_as.emplace_back("write");
-      }
-      std::vector<std::string> resolved_paths;
-      std::vector<detail::EditManyTarget> targets;
-      resolved_paths.reserve(parsed->files.size());
-      targets.reserve(parsed->files.size());
-      for (const detail::EditManyFileEntry& entry : parsed->files) {
-        auto resolved = pike::ResolveBestPathToCwd(entry.path, ws_root);
-        if (!resolved.has_value()) {
-          co_return codemode::HostReply{.ok = false,
-                                        .value = resolved.error().message};
-        }
-        auto target = detail::InspectEditManyTarget(*resolved, entry.path);
-        if (target.has_value()) {
-          targets.push_back(std::move(*target));
-        } else if (parsed->atomic) {
-          co_return codemode::HostReply{
-              .ok = false, .value = std::move(target.error().message)};
-        } else {
-          targets.push_back({.rejected = std::move(target.error())});
-        }
-        resolved_paths.push_back(std::move(*resolved));
-      }
-      const ToolApprovalRequest approval_req =
-          detail::BuildApprovalRequestForMultiPath(
-              req, std::move(parent_call_id), /*is_edit=*/true,
-              std::move(acts_as), resolved_paths, impl->canonical_roots);
-      const auto gate = co_await ImplT::GateAndAuthorizeCall(
-          owner, approval_req, token, std::move(on_approval_wait));
-      if (gate.kind != ImplT::GateOutcomeKind::kAllow) {
-        co_return GateRejectionToHostReply<ImplT>(gate);
-      }
-      if (!owner.Alive() || token.IsCancelled()) {
-        co_return codemode::HostReply{.ok = false,
-                                      .value = "Operation aborted"};
-      }
-      impl = owner.Get();
-      for (std::size_t i = 0U; i < targets.size(); ++i) {
-        if (targets[i].rejected.has_value()) continue;
-        const detail::EditManyFileEntry& entry = parsed->files[i];
-        if (pike::Status stale = impl->CheckExternalModification(
-                targets[i].resolved_path, entry.path,
-                entry.content.has_value() ? "overwriting" : "editing");
-            !stale.has_value()) {
-          targets[i].rejected = std::move(stale.error());
-        }
-      }
-      outcome = co_await RunMultiFileWork<ImplT>(
-          owner, pool, req, token,
-          [req, args = std::move(*parsed), targets = std::move(targets),
-           max_read]() -> pike::Result<detail::MultiFileOutcome> {
-            return detail::ExecuteEditMany(req, args, targets, max_read);
-          });
-      break;
-    }
-  }
-  if (outcome.success) {
-    co_return codemode::HostReply{
-        .ok = true, .is_json = true, .value = std::move(outcome.content)};
-  }
-  co_return codemode::HostReply{
-      .ok = false,
-      .value = !outcome.error.message.empty()
-                   ? std::move(outcome.error.message)
-                   : ("tool '" + req.name + "' failed")};
-}
-
 std::optional<std::string_view> ExtractMcpNamespaceName(
     std::string_view tool_name) noexcept {
   if (!tool_name.starts_with("mcp__")) return std::nullopt;
   const std::size_t sep = tool_name.find("__", 5U);
   if (sep == std::string_view::npos || sep <= 5U) return std::nullopt;
   return tool_name.substr(5U, sep - 5U);
-}
-
-std::optional<std::string> ExtractReadImageJson(const ToolOutcome& outcome,
-                                                std::string_view display_path) {
-  const pike::ai::ImageBlock* img = nullptr;
-  for (const pike::ai::ContentBlock& blk : outcome.content_blocks) {
-    if (const auto* ib = std::get_if<pike::ai::ImageBlock>(&blk)) {
-      img = ib;
-      break;
-    }
-  }
-  if (img == nullptr) return std::nullopt;
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", "image");
-  w.Field("path", display_path);
-  w.Field("mimeType", img->mime_type);
-  w.Field("data", img->data);
-  if (const std::size_t nl = outcome.content.find('\n');
-      nl != std::string::npos && nl + 1U < outcome.content.size()) {
-    w.Field("note", std::string_view{outcome.content}.substr(nl + 1U));
-  }
-  w.EndObject();
-  return w.Finish();
 }
 
 std::string ComparableToolKey(std::string_view name) {
@@ -1882,6 +1487,32 @@ std::optional<std::string> ResolveUniqueDynamicComparable(
   return match;
 }
 
+codemode::HostReply ToHostReply(detail::CallResult result) {
+  if (result.script_json.has_value()) {
+    return {
+        .ok = true, .is_json = true, .value = std::move(*result.script_json)};
+  }
+  ToolOutcome& out = result.outcome;
+  if (out.success) return {.ok = true, .value = std::move(out.content)};
+  codemode::HostReply reply{
+      .ok = false,
+      .terminate_script_declined =
+          result.decline_feedback.has_value() &&
+          !pike::TrimAscii(*result.decline_feedback).empty(),
+  };
+  const bool prefer_content =
+      out.error_presentation == ToolErrorPresentation::kToolRenderedBody ||
+      out.error.message.empty();
+  if (prefer_content && !out.content.empty()) {
+    reply.value = std::move(out.content);
+  } else if (!out.error.message.empty()) {
+    reply.value = std::move(out.error.message);
+  } else {
+    reply.value = "tool '" + out.name + "' failed";
+  }
+  return reply;
+}
+
 template <typename ImplT>
 pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     pike::WeakHandle<ImplT> owner, ToolCallRequest req,
@@ -1894,9 +1525,6 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
   ImplT* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
     co_return err_reply("Operation aborted");
-  }
-  if (impl->config_error.has_value()) {
-    co_return err_reply(impl->config_error->message);
   }
   // If the script called an MCP tool belonging to a namespace that is still
   // connecting, transparently await server readiness before validating/running.
@@ -1923,159 +1551,28 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
       }
     }
   }
-  if (impl->FindBuiltin(req.name) == nullptr &&
-      FindNestedOnlyBuiltin(req.name) == nullptr &&
+  if (detail::FindScriptTool(req.name) == nullptr &&
       impl->FindDynamic(req.name) == nullptr) {
     if (auto resolved_name = ResolveUniqueDynamicComparable(*impl, req.name);
         resolved_name.has_value()) {
       req.name = std::move(*resolved_name);
     }
   }
-  if (const pike::Status vis = CheckNestedVisibility(*impl, req.name);
-      !vis.has_value()) {
-    co_return err_reply(vis.error().message);
+  auto prepared = impl->PrepareCall(req, detail::ResultFor::kScript);
+  if (!prepared.has_value()) {
+    std::string message = std::move(prepared.error().outcome.error.message);
+    co_return err_reply(
+        prepared.error().invalid_arguments
+            ? AppendCompactSignatureHint(*impl, req.name, std::move(message))
+            : std::move(message));
   }
-
-  if (const NestedOnlyBuiltinDesc* nested = FindNestedOnlyBuiltin(req.name)) {
-    co_return co_await ExecuteBatchFileToolCoroutine(
-        std::move(owner), nested->kind, std::move(req),
-        std::move(parent_call_id), std::move(token),
-        std::move(on_approval_wait));
-  }
-
-  detail::ValidatedCall validated{};
-  bool has_output_schema = false;
-  if (const detail::ToolSpec* spec = impl->FindBuiltin(req.name)) {
-    auto checked = detail::ValidateBuiltinArguments(
-        spec->kind, req,
-        {.allow_structured_read = true, .allow_structured_search = true});
-    if (!checked.has_value()) {
-      co_return err_reply(AppendCompactSignatureHint(
-          *impl, req.name, std::move(checked.error().message)));
-    }
-    validated = {.request = req, .spec = spec, .args = std::move(*checked)};
-  } else if (const DynamicTool* dyn = impl->FindDynamic(req.name)) {
-    if (const pike::Status arg_ok =
-            detail::ValidateDynamicArgumentsAgainstSchema(
-                req.name, req.arguments, dyn->schema.parameters_json);
-        !arg_ok.has_value()) {
-      co_return err_reply(AppendCompactSignatureHint(
-          *impl, req.name, std::move(arg_ok.error().message)));
-    }
-    has_output_schema = dyn->output_schema_json.has_value() &&
-                        !pike::TrimAscii(*dyn->output_schema_json).empty();
-    validated = {
-        .request = req,
-        .spec = nullptr,
-        .dynamic = dyn,
-        .args = detail::ReadArgs{},
-    };
-  } else {
-    co_return err_reply("unknown tool '" + req.name + "'");
-  }
-
-  if (const pike::Status resolved = impl->ResolveCallTargets(validated);
-      !resolved.has_value()) {
-    co_return err_reply(resolved.error().message);
-  }
-
-  const ToolApprovalRequest approval_req = detail::BuildApprovalRequestForCall(
-      validated, impl->canonical_roots, /*nested_in_codemode=*/true,
-      std::move(parent_call_id));
-  const auto gate = co_await ImplT::GateAndAuthorizeCall(
-      owner, approval_req, token, std::move(on_approval_wait));
-  if (gate.kind != ImplT::GateOutcomeKind::kAllow) {
-    co_return GateRejectionToHostReply<ImplT>(gate);
-  }
-  if (!owner.Alive() || token.IsCancelled()) {
-    co_return err_reply("Operation aborted");
-  }
-
-  if (validated.spec != nullptr &&
-      validated.spec->kind == detail::ToolKind::kBash) {
-    const detail::BashArgs bash_args =
-        std::get<detail::BashArgs>(validated.args);
-    const bash_kernel::BashBudget nested_budget{
-        .max_lines = codemode::kNestedBashMaxOutputBytes,
-        .max_chars = codemode::kNestedBashMaxOutputBytes,
-        .max_est_tokens = codemode::kNestedBashMaxOutputBytes,
-        .per_line_cap = codemode::kNestedBashMaxOutputBytes,
-    };
-    auto bash_res =
-        co_await pike::AwaitAsyncOp<pike::Result<bash_kernel::BashOutcome>>(
-            [owner, req, bash_args, bash_env, nested_budget](
-                detail::BashExecutor::RawBashCallback done) -> pike::AsyncOp {
-              ImplT* cur = owner.Get();
-              if (cur == nullptr) {
-                if (done) {
-                  done(
-                      bash_kernel::BashOutcome{.stop = bash_kernel::Aborted{}});
-                }
-                return {};
-              }
-              return cur->bash_executor.StartBashForScript(
-                  req, bash_args, bash_env, nested_budget, std::move(done));
-            },
-            []() -> pike::Result<bash_kernel::BashOutcome> {
-              return bash_kernel::BashOutcome{.stop = bash_kernel::Aborted{}};
-            },
-            std::move(token), pike::AsyncCancelMode::kGracefulSettle);
-    co_return MapBashOutcomeForScript(std::move(bash_res));
-  }
-
-  const bool structured_read =
-      validated.spec != nullptr &&
-      validated.spec->kind == detail::ToolKind::kRead &&
-      std::get<detail::ReadArgs>(validated.args).structured;
-  const bool structured_search =
-      validated.spec != nullptr &&
-      ((validated.spec->kind == detail::ToolKind::kFind &&
-        std::get<detail::FindParams>(validated.args).structured) ||
-       (validated.spec->kind == detail::ToolKind::kGrep &&
-        std::get<detail::GrepParams>(validated.args).structured));
-  ToolOutcome outcome = co_await ImplT::RunToolBody(
-      owner, validated, bash_env,
-      {.supports_image_input = false,
-       .structured_content = structured_read,
-       .raw_script_text = !structured_read,
-       .max_chars = codemode::kNestedBashMaxOutputBytes},
-      std::move(token));
-
-  if ((structured_read || structured_search) && outcome.success) {
-    co_return codemode::HostReply{
-        .ok = true, .is_json = true, .value = std::move(outcome.content)};
-  }
-  if (validated.spec != nullptr &&
-      validated.spec->kind == detail::ToolKind::kRead && outcome.success) {
-    if (auto img_json = ExtractReadImageJson(
-            outcome, std::get<detail::ReadArgs>(validated.args).path);
-        img_json.has_value()) {
-      co_return codemode::HostReply{
-          .ok = true, .is_json = true, .value = std::move(*img_json)};
-    }
-  }
-  if (validated.spec == nullptr && has_output_schema) {
-    if (std::optional<std::string> structured =
-            std::move(outcome.structured_json);
-        structured.has_value() && !pike::TrimAscii(*structured).empty()) {
-      co_return codemode::HostReply{
-          .ok = true, .is_json = true, .value = std::move(*structured)};
-    }
-  }
-  if (outcome.success) {
-    co_return codemode::HostReply{.ok = true,
-                                  .value = std::move(outcome.content)};
-  }
-  if (outcome.error_presentation == ToolErrorPresentation::kToolRenderedBody &&
-      !outcome.content.empty()) {
-    co_return err_reply(std::move(outcome.content));
-  }
-  if (!outcome.error.message.empty()) {
-    co_return err_reply(std::move(outcome.error.message));
-  }
-  co_return err_reply(!outcome.content.empty()
-                          ? std::move(outcome.content)
-                          : ("tool '" + outcome.name + "' failed"));
+  co_return ToHostReply(co_await ImplT::ExecuteCall(
+      std::move(owner), std::move(*prepared),
+      {.result_for = detail::ResultFor::kScript,
+       .bash_env = std::move(bash_env),
+       .parent_call_id = std::move(parent_call_id),
+       .on_approval_wait = std::move(on_approval_wait)},
+      std::move(token)));
 }
 
 std::optional<std::string> DescribeOutputObjectFields(pike::json::View schema,
@@ -2374,7 +1871,7 @@ std::string ToolPipeline::Impl::RenderCodemodeSection() const {
         dyn->exposure != ToolExposure::kDeferred) {
       continue;
     }
-    if (!CheckNestedVisibility(*this, dyn->schema.name).has_value()) continue;
+    if (!IsCallableFromScript(*this, dyn->schema.name)) continue;
     const auto view = ResolveToolView(*this, dyn->schema.name);
     if (!view.has_value()) continue;
     if (dyn->exposure == ToolExposure::kCodemode) {
@@ -2396,7 +1893,7 @@ std::string ToolPipeline::Impl::RenderCodemodeSection() const {
   std::vector<ToolMetadataView> force_inline_tools;
   if (config.codemode.mode == CodemodeMode::kOnly) {
     auto push_inline = [&](std::string_view name) {
-      if (!CheckNestedVisibility(*this, name).has_value()) return;
+      if (!IsCallableFromScript(*this, name)) return;
       if (const auto view = ResolveToolView(*this, name);
           view.has_value() && !view->IsUndeclaredExposure()) {
         force_inline_tools.push_back(*view);
@@ -2405,14 +1902,14 @@ std::string ToolPipeline::Impl::RenderCodemodeSection() const {
     std::unordered_set<std::string_view> added_nested;
     for (const std::string& name : active_tools) {
       push_inline(name);
-      for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
-        if (nested.parent_tool == name &&
+      for (const detail::ToolSpec& nested : detail::ScriptOnlyToolSpecs()) {
+        if (nested.script_only_parent == name &&
             added_nested.insert(nested.name).second) {
           push_inline(nested.name);
         }
       }
     }
-    for (const NestedOnlyBuiltinDesc& nested : kNestedOnlyBuiltins) {
+    for (const detail::ToolSpec& nested : detail::ScriptOnlyToolSpecs()) {
       if (added_nested.insert(nested.name).second) push_inline(nested.name);
     }
   }
@@ -2464,9 +1961,9 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
         const auto view = ResolveToolView(*cur, tool_name);
         return !view.has_value() || view->read_only;
       },
-      .mutation_lock_key = [weak](std::string_view tool_name,
-                                  std::string_view arguments_json)
-          -> std::optional<std::string> {
+      .write_target = [weak](std::string_view tool_name,
+                             std::string_view arguments_json)
+          -> std::optional<detail::WriteTarget> {
         if (tool_name != "edit" && tool_name != "write") {
           return std::nullopt;
         }
@@ -2476,17 +1973,8 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
         if (!doc.has_value() || !doc->Root().IsObject()) return std::nullopt;
         const auto raw_path = doc->Root().GetString("path");
         if (!raw_path.has_value() || raw_path->empty()) return std::nullopt;
-        const auto resolved =
-            pike::ResolveBestPathToCwd(*raw_path, cur->config.workspace_root);
-        if (!resolved.has_value()) return std::nullopt;
-        const auto canon = detail::CanonicalizePathFailClosed(*resolved);
-        if (!canon.has_value()) return std::nullopt;
-        struct stat st{};
-        if (::stat(canon->c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-          return "ino:" + std::to_string(st.st_dev) + ":" +
-                 std::to_string(st.st_ino);
-        }
-        return "path:" + *canon;
+        return detail::ResolveWriteTarget(*raw_path,
+                                          cur->config.workspace_root);
       },
       .start_call =
           [weak, parent_call_id = std::move(parent_call_id),

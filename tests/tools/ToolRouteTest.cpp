@@ -8,6 +8,8 @@
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -108,6 +110,21 @@ ToolPipeline::ToolApprovalHandler AcceptingHandler(
     if (on_prompt) on_prompt();
     return AcceptTask();
   };
+}
+
+// Counts approvals that are pending at the same time. Calls wait for approval
+// only once the scheduler has started them, so this shows which calls overlap.
+struct OverlapProbe {
+  int pending{0};
+  int max_pending{0};
+};
+
+pike::Task<pike::Result<ToolApprovalDecision>> AcceptLaterTask(
+    EventLoop& loop, OverlapProbe& probe) {
+  probe.max_pending = std::max(probe.max_pending, ++probe.pending);
+  (void)co_await pike::Sleep(loop, std::chrono::milliseconds{30});
+  --probe.pending;
+  co_return ToolApprovalDecision{.kind = ToolApprovalDecisionKind::kAccept};
 }
 
 }  // namespace
@@ -362,5 +379,51 @@ TEST_CASE("Tool routes: edit_many writes only the targets that were approved") {
     CHECK(ReadFile(secret) == "alpha\n");
     CHECK_FALSE(std::filesystem::exists(planted));
     CHECK(prompts.size() == 2U);
+  }
+}
+
+TEST_CASE("Tool routes: only writes that cannot conflict overlap") {
+  struct Case {
+    std::string_view label;
+    std::string_view first;
+    std::string_view second;
+    int max_pending;
+  };
+  const Case cases[] = {
+      {"unrelated files", "x.txt", "y.txt", 2},
+      {"sibling files in a new directory", "d/x.txt", "d/y.txt", 2},
+      {"names sharing only a prefix", "dir", "dir2", 2},
+      {"the same file", "x.txt", "./x.txt", 1},
+      {"a hard link to the same file", "a.txt", "linked.txt", 1},
+      {"a path and a file below it", "d", "d/x.txt", 1},
+      {"a file and the path above it", "d/x.txt", "d", 1},
+  };
+  for (const Case& c : cases) {
+    for (const bool nested : {false, true}) {
+      CAPTURE(c.label);
+      CAPTURE(nested);
+      ToolHarness h{AllRoutesConfig()};
+      OverlapProbe probe;
+      h.pipeline.SetExecutionPolicy(ExecutionPolicy::ApprovalRequired());
+      h.pipeline.SetApprovalHandler(
+          [&](ToolApprovalRequest, pike::CancelToken) {
+            return AcceptLaterTask(h.loop, probe);
+          });
+      h.Write("a.txt", "alpha\n");
+      REQUIRE(::link(h.Path("a.txt").c_str(), h.Path("linked.txt").c_str()) ==
+              0);
+      const std::string one =
+          R"({"path":)" + json::QuoteString(c.first) + R"(,"content":"1"})";
+      const std::string two =
+          R"({"path":)" + json::QuoteString(c.second) + R"(,"content":"2"})";
+      if (nested) {
+        (void)h.Code("return await Promise.allSettled([tools.write(" + one +
+                     "), tools.write(" + two + ")]);");
+      } else {
+        (void)h.Batch({{.id = "w1", .name = "write", .arguments = one},
+                       {.id = "w2", .name = "write", .arguments = two}});
+      }
+      CHECK(probe.max_pending == c.max_pending);
+    }
   }
 }
