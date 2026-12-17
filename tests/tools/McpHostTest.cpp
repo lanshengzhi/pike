@@ -83,6 +83,10 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
         ErrorCode::kAlreadyExists);
     CHECK_FALSE(h.pipeline.HasTool("mcp__first__echo"));
     CHECK(h.pipeline.HasTool("mcp__second__echo"));
+    // The failure, not the rollback of a server still connecting, is reported.
+    CheckErr(
+        start(CfgOf({Stdio("stuck", "slow-init"), Stdio("second", "normal")})),
+        ErrorCode::kAlreadyExists);
 
     McpServerDefinition broken;
     broken.transport = McpTransport::kStdio;
