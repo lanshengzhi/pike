@@ -1046,9 +1046,30 @@ bool TuiController::EnsureHistoryHydrated() {
   return true;
 }
 
+namespace {
+
+std::string PendingPromptFromSnapshot(
+    const pike::session::ReadModelBase& base) {
+  if (base.status != pike::session::SessionStatus::kRunning ||
+      base.prompt.empty()) {
+    return {};
+  }
+  const bool committed = std::any_of(
+      base.records.begin(), base.records.end(),
+      [&](const pike::session::ReadRecord& r) {
+        return r.turn_id == base.active_turn_id && r.record &&
+               std::holds_alternative<pike::session::UserPromptRecord>(
+                   *r.record);
+      });
+  return committed ? std::string{} : base.prompt;
+}
+
+}  // namespace
+
 void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
+    pending_prompt_ = PendingPromptFromSnapshot(base_);
     active_tool_started_at_.clear();
     const auto now = pike::EventLoop::Now();
     for (const auto& tool : base_.active_tools) {
@@ -2618,6 +2639,7 @@ void TuiController::RenderFrameNow() {
           active_tool_elapsed_ms.empty() ? nullptr : &active_tool_elapsed_ms,
       .inline_media_blobs =
           inline_media_blobs_.empty() ? nullptr : &inline_media_blobs_,
+      .pending_prompt = pending_prompt_,
       .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
   FrameInput frame{.theme = &theme_};
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
