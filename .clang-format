@@ -1,3 +1,8 @@
 BasedOnStyle: Google
 Standard: Latest
 SortIncludes: Never
+
+# Guards: verified to produce zero reformat on the current tree with clang-format 23.
+LineEnding: LF
+InsertNewlineAtEOF: true
+QualifierAlignment: Left

@@ -1159,10 +1159,10 @@ std::string FormatModelNameSuffix(const pike::ai::ModelInfo& m) {
 }
 
 std::string FormatNoModelsMessage(bool empty_source, bool empty_filter) {
-  return empty_source && empty_filter
-             ? "  No ready models \u2014 press Enter to run /login and connect a "
-               "provider"
-             : "  No matching models";
+  return empty_source && empty_filter ? "  No ready models \u2014 press Enter "
+                                        "to run /login and connect a "
+                                        "provider"
+                                      : "  No matching models";
 }
 
 const std::vector<pike::ai::ModelInfo>& ActiveModelList(const ModelOverlay& m) {
@@ -1831,10 +1831,10 @@ std::vector<ProviderOverlayAction> BuildProviderActions(
     }
   }
   if (oauth == nullptr || oauth->supports_api_key) {
-    acts.push_back({ProviderActionKind::kSetApiKey,
-                    e.has_stored_key ? "Update stored API key"
-                                     : "Enter API key (masked)",
-                    "Saved to mode-0600 credential store"});
+    acts.push_back(
+        {ProviderActionKind::kSetApiKey,
+         e.has_stored_key ? "Update stored API key" : "Enter API key (masked)",
+         "Saved to mode-0600 credential store"});
   }
   acts.push_back({ProviderActionKind::kTestConnection,
                   "Test /models connection",
@@ -2043,12 +2043,12 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
       } else {
         p.list.Clamp(p.visible_indices.size());
         const int name_col_w = ComputeProviderNameColumnWidth(p.entries);
-        RenderListWindowed(
-            p.list, frame, p.visible_indices.size(), rows,
-            [&](std::size_t i, bool sel) {
-              return FormatProviderListRow(p.entries[p.visible_indices[i]], sel,
-                                           name_col_w, t);
-            });
+        RenderListWindowed(p.list, frame, p.visible_indices.size(), rows,
+                           [&](std::size_t i, bool sel) {
+                             return FormatProviderListRow(
+                                 p.entries[p.visible_indices[i]], sel,
+                                 name_col_w, t);
+                           });
       }
       break;
     }
@@ -2061,9 +2061,8 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
         const std::string url = SanitizeUntrustedOneLine(e->status.base_url);
         frame.Muted("  Protocol: " + proto +
                     "  URL: " + (url.empty() ? "\u2014" : url));
-        const bool has_config_error =
-            !e->status.protocol.has_value() &&
-            !e->status.missing_reason.empty();
+        const bool has_config_error = !e->status.protocol.has_value() &&
+                                      !e->status.missing_reason.empty();
         const std::string st =
             e->status.ready
                 ? (e->unreachable
@@ -2108,37 +2107,34 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
           frame.WrappedBlock(SanitizeUntrustedOneLine(p.oauth.verification_uri),
                              3, ThemeToken::kAccent);
           frame.Blank();
-          frame.Row(
-              "  " + t.Fg(ThemeToken::kMuted, "2. Enter code: ") +
-              t.Bold(t.Fg(ThemeToken::kAccent,
-                          SanitizeUntrustedOneLine(p.oauth.user_code))));
+          frame.Row("  " + t.Fg(ThemeToken::kMuted, "2. Enter code: ") +
+                    t.Bold(t.Fg(ThemeToken::kAccent,
+                                SanitizeUntrustedOneLine(p.oauth.user_code))));
           frame.Blank();
-          frame.Row(t.Fg(p.oauth.exchanging ? ThemeToken::kAccent
-                                            : ThemeToken::kMuted,
-                         "  " + SanitizeUntrustedOneLine(
-                                    p.oauth.status_text.empty()
-                                        ? "Waiting for authorization..."
-                                        : p.oauth.status_text)));
+          frame.Row(t.Fg(
+              p.oauth.exchanging ? ThemeToken::kAccent : ThemeToken::kMuted,
+              "  " +
+                  SanitizeUntrustedOneLine(p.oauth.status_text.empty()
+                                               ? "Waiting for authorization..."
+                                               : p.oauth.status_text)));
         }
       } else {
         if (p.oauth.authorize_url.empty()) {
-          frame.Row(t.Fg(ThemeToken::kAccent,
-                         "  " + SanitizeUntrustedOneLine(
-                                    p.oauth.status_text.empty()
-                                        ? "Starting OAuth login..."
-                                        : p.oauth.status_text)));
+          frame.Row(t.Fg(
+              ThemeToken::kAccent,
+              "  " + SanitizeUntrustedOneLine(p.oauth.status_text.empty()
+                                                  ? "Starting OAuth login..."
+                                                  : p.oauth.status_text)));
         } else {
           frame.Muted("  Open in browser:");
           frame.WrappedBlock(SanitizeUntrustedOneLine(p.oauth.authorize_url), 5,
                              ThemeToken::kAccent);
           frame.Blank();
           frame.WrappedBlock(
-              SanitizeUntrustedOneLine(
-                  p.oauth.status_text.empty()
-                      ? "Waiting for browser callback..."
-                      : p.oauth.status_text),
-              2,
-              p.oauth.exchanging ? ThemeToken::kAccent : ThemeToken::kMuted);
+              SanitizeUntrustedOneLine(p.oauth.status_text.empty()
+                                           ? "Waiting for browser callback..."
+                                           : p.oauth.status_text),
+              2, p.oauth.exchanging ? ThemeToken::kAccent : ThemeToken::kMuted);
           if (!p.oauth.exchanging) {
             frame.Muted("  Or paste the redirect URL / authorization code:");
             frame.InputRow("  Code/URL: ",
@@ -2214,30 +2210,29 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
 
   const std::string c = KeyLabel(ctx.kb, "tui.select.confirm", "enter");
   const std::string x = KeyLabel(ctx.kb, "tui.select.cancel", "esc");
-  frame.Footer(
-      p.mode == ProviderOverlayMode::kList
-          ? (c + " select \u00b7 " + x + " close")
-      : p.mode == ProviderOverlayMode::kLogoutList
-          ? (c + " logout \u00b7 " + x + " cancel")
-      : p.mode == ProviderOverlayMode::kActions
-          ? (c + " run \u00b7 " + x + " back")
-      : p.mode == ProviderOverlayMode::kAuthMethod
-          ? (c + " select \u00b7 " + x +
-             (p.auth_method_direct_entry ? " close" : " back"))
-      : p.mode == ProviderOverlayMode::kOAuthFlow
-          ? ((!p.oauth.is_device_code && !p.oauth.exchanging &&
-              !p.oauth.authorize_url.empty())
-                 ? (c + " submit code \u00b7 " + x +
-                    (p.oauth.direct_entry ? " cancel" : " back"))
-                 : (x + (p.oauth.direct_entry ? " cancel" : " back")))
-      : p.mode == ProviderOverlayMode::kApiKeyInput
-          ? (c + " save & probe \u00b7 " + x +
-             (p.api_key_direct_entry ? " close" : " back"))
-      : p.mode == ProviderOverlayMode::kAddConfirmHttp
-          ? (c + "/y confirm insecure http:// \u00b7 " + x + "/n back")
-      : p.mode == ProviderOverlayMode::kProbing ? (x + " close")
-                                                : (c + " next \u00b7 " + x +
-                                                   " back"));
+  frame.Footer(p.mode == ProviderOverlayMode::kList
+                   ? (c + " select \u00b7 " + x + " close")
+               : p.mode == ProviderOverlayMode::kLogoutList
+                   ? (c + " logout \u00b7 " + x + " cancel")
+               : p.mode == ProviderOverlayMode::kActions
+                   ? (c + " run \u00b7 " + x + " back")
+               : p.mode == ProviderOverlayMode::kAuthMethod
+                   ? (c + " select \u00b7 " + x +
+                      (p.auth_method_direct_entry ? " close" : " back"))
+               : p.mode == ProviderOverlayMode::kOAuthFlow
+                   ? ((!p.oauth.is_device_code && !p.oauth.exchanging &&
+                       !p.oauth.authorize_url.empty())
+                          ? (c + " submit code \u00b7 " + x +
+                             (p.oauth.direct_entry ? " cancel" : " back"))
+                          : (x + (p.oauth.direct_entry ? " cancel" : " back")))
+               : p.mode == ProviderOverlayMode::kApiKeyInput
+                   ? (c + " save & probe \u00b7 " + x +
+                      (p.api_key_direct_entry ? " close" : " back"))
+               : p.mode == ProviderOverlayMode::kAddConfirmHttp
+                   ? (c + "/y confirm insecure http:// \u00b7 " + x + "/n back")
+               : p.mode == ProviderOverlayMode::kProbing
+                   ? (x + " close")
+                   : (c + " next \u00b7 " + x + " back"));
   return frame.Finish();
 }
 
@@ -2466,8 +2461,8 @@ OverlayKeyStep HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
                 oauth->default_flow == pike::ai::OAuthFlowKind::kDeviceCode;
             BeginProviderOAuth(p, dev, ProviderOverlayMode::kList,
                                /*direct_entry=*/false);
-            return IntentStep(ProviderOAuthStartIntent{
-                .name = e.status.name, .device_code = dev});
+            return IntentStep(ProviderOAuthStartIntent{.name = e.status.name,
+                                                       .device_code = dev});
           }
           p.auth_choices = BuildProviderAuthChoices(e.status.name);
           p.auth_method_back_mode = ProviderOverlayMode::kList;
@@ -2482,12 +2477,12 @@ OverlayKeyStep HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
       }
       return go(ProviderOverlayMode::kActions);
     }
-    return DispatchStandardListKeys(
-        p.list, ctx, p.visible_indices.size(), [&]() {
-          SetProviderBanner(p);
-          RebuildProviderVisible(p);
-          p.list.index = 0;
-        });
+    return DispatchStandardListKeys(p.list, ctx, p.visible_indices.size(),
+                                    [&]() {
+                                      SetProviderBanner(p);
+                                      RebuildProviderVisible(p);
+                                      p.list.index = 0;
+                                    });
   }
   if (p.mode == ProviderOverlayMode::kLogoutList) {
     if (confirm && p.list.index < p.visible_indices.size()) {
@@ -2497,12 +2492,12 @@ OverlayKeyStep HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
                                 .name = e.status.name},
           /*close=*/true);
     }
-    return DispatchStandardListKeys(
-        p.list, ctx, p.visible_indices.size(), [&]() {
-          SetProviderBanner(p);
-          RebuildProviderVisible(p);
-          p.list.index = 0;
-        });
+    return DispatchStandardListKeys(p.list, ctx, p.visible_indices.size(),
+                                    [&]() {
+                                      SetProviderBanner(p);
+                                      RebuildProviderVisible(p);
+                                      p.list.index = 0;
+                                    });
   }
   if (p.mode == ProviderOverlayMode::kOAuthFlow) {
     if (ctx.event.IsCtrl('c')) {
@@ -2526,9 +2521,8 @@ OverlayKeyStep HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
       if (confirm) {
         std::string raw{pike::TrimAscii(p.oauth.manual_input.value)};
         if (raw.empty()) {
-          SetProviderBanner(
-              p, "Paste the redirect URL or authorization code",
-              ThemeToken::kError);
+          SetProviderBanner(p, "Paste the redirect URL or authorization code",
+                            ThemeToken::kError);
           return HandledStep(/*needs_render=*/true);
         }
         SetProviderBanner(p);
@@ -2580,14 +2574,14 @@ OverlayKeyStep HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
             BeginProviderOAuth(p, /*device_code=*/false,
                                ProviderOverlayMode::kAuthMethod,
                                /*direct_entry=*/false);
-            return IntentStep(ProviderOAuthStartIntent{
-                .name = target, .device_code = false});
+            return IntentStep(
+                ProviderOAuthStartIntent{.name = target, .device_code = false});
           case ProviderAuthChoiceKind::kOAuthDeviceCode:
             BeginProviderOAuth(p, /*device_code=*/true,
                                ProviderOverlayMode::kAuthMethod,
                                /*direct_entry=*/false);
-            return IntentStep(ProviderOAuthStartIntent{
-                .name = target, .device_code = true});
+            return IntentStep(
+                ProviderOAuthStartIntent{.name = target, .device_code = true});
           case ProviderAuthChoiceKind::kApiKey:
             p.secret.Wipe();
             p.api_key_direct_entry = false;
@@ -2612,14 +2606,14 @@ OverlayKeyStep HandleOverlayKey(ProviderOverlay& p, const OverlayKeyCtx& ctx) {
             BeginProviderOAuth(p, /*device_code=*/false,
                                ProviderOverlayMode::kActions,
                                /*direct_entry=*/false);
-            return IntentStep(ProviderOAuthStartIntent{
-                .name = target, .device_code = false});
+            return IntentStep(
+                ProviderOAuthStartIntent{.name = target, .device_code = false});
           case ProviderActionKind::kOAuthDeviceCode:
             BeginProviderOAuth(p, /*device_code=*/true,
                                ProviderOverlayMode::kActions,
                                /*direct_entry=*/false);
-            return IntentStep(ProviderOAuthStartIntent{
-                .name = target, .device_code = true});
+            return IntentStep(
+                ProviderOAuthStartIntent{.name = target, .device_code = true});
           case ProviderActionKind::kSetApiKey:
             p.secret.Wipe();
             p.api_key_direct_entry = false;
@@ -2995,11 +2989,10 @@ void OverlayEngine::SetProviderOAuthAuthorizeUrl(std::string authorize_url,
   if (p == nullptr || p->mode != ProviderOverlayMode::kOAuthFlow) return;
   p->oauth.authorize_url = std::move(authorize_url);
   p->oauth.redirect_uri = std::move(redirect_uri);
-  p->oauth.status_text =
-      p->oauth.redirect_uri.empty()
-          ? "Waiting for authorization code..."
-          : ("Waiting for browser callback on " + p->oauth.redirect_uri +
-             "...");
+  p->oauth.status_text = p->oauth.redirect_uri.empty()
+                             ? "Waiting for authorization code..."
+                             : ("Waiting for browser callback on " +
+                                p->oauth.redirect_uri + "...");
 }
 
 void OverlayEngine::SetProviderOAuthDeviceCode(std::string verification_uri,

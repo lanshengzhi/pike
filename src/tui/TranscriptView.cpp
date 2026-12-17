@@ -1218,6 +1218,22 @@ std::vector<std::string> RenderAssistantRecord(
   return out;
 }
 
+std::vector<std::string> RenderUserPromptBox(
+    std::string_view display, int width, const Theme& theme,
+    const TranscriptRenderOptions& opts) {
+  std::vector<std::string> out;
+  if (TrimAscii(display).empty()) return out;
+  const auto layout = ComputeOutputLayout(opts.output_pad, width);
+  if (auto md = RenderMarkdownLines(display, layout.content_w, theme,
+                                    MakeMdOpts(opts));
+      !md.empty()) {
+    out = RenderBoxedLines(md, width, layout.pad, ThemeToken::kUserMessageBg,
+                           theme.FgSgr(ThemeToken::kUserMessageText), theme);
+    ApplyOsc133Zone(out);
+  }
+  return out;
+}
+
 std::vector<std::string> TranscriptView::RenderRecord(
     const std::string& record_id,
     const pike::session::ConversationRecord& record, int width,
@@ -1228,19 +1244,8 @@ std::vector<std::string> TranscriptView::RenderRecord(
       [&](const auto& v) -> std::vector<std::string> {
         using T = std::decay_t<decltype(v)>;
         if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
-          std::vector<std::string> out;
-          const auto layout = ComputeOutputLayout(opts.output_pad, width);
-          const std::string display = FormatUserPromptDisplay(v);
-          if (!TrimAscii(display).empty()) {
-            if (auto md = RenderMarkdownLines(display, layout.content_w, theme,
-                                              MakeMdOpts(opts));
-                !md.empty()) {
-              out = RenderBoxedLines(
-                  md, width, layout.pad, ThemeToken::kUserMessageBg,
-                  theme.FgSgr(ThemeToken::kUserMessageText), theme);
-              ApplyOsc133Zone(out);
-            }
-          }
+          std::vector<std::string> out = RenderUserPromptBox(
+              FormatUserPromptDisplay(v), width, theme, opts);
           if (!v.attachments.empty()) {
             AppendMoved(
                 out, RenderUserAttachmentRefs(
@@ -1512,6 +1517,10 @@ void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
                                     int width, const Theme& theme,
                                     const TranscriptRenderOptions& opts,
                                     std::vector<std::string>& lines) const {
+  if (!opts.pending_prompt.empty()) {
+    AppendBlock(lines,
+                RenderUserPromptBox(opts.pending_prompt, width, theme, opts));
+  }
   if (!opts.hide_thinking) {
     UpdateStreamingMarkdownCache(live_reasoning_cache_,
                                  base.streaming_reasoning, width, theme, opts,

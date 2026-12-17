@@ -1152,8 +1152,8 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
        [](TuiController& c, const std::string& a) {
          a.empty() ? c.OpenMcpOverlay() : c.HandleMcpSubcommand(a);
        }},
-      {"/login", [](TuiController& c,
-                    const std::string& a) { c.OpenLoginOverlay(a); }},
+      {"/login",
+       [](TuiController& c, const std::string& a) { c.OpenLoginOverlay(a); }},
       {"/logout",
        [](TuiController& c, const std::string& a) {
          a.empty() ? c.OpenLogoutOverlay() : c.ProviderLogout(a);
@@ -1876,19 +1876,18 @@ void TuiController::ProbeSavedProvider(const std::string& name,
   RunProviderProbe(
       std::move(probing_msg), pike::ai::SavedProviderTarget{.name = name},
       [name, ok_prefix = std::move(ok_prefix),
-       fail_prefix = std::move(fail_prefix), announce_auto_model](
-          TuiController& self,
-          pike::Result<pike::ai::ProviderProbeResult> res) {
+       fail_prefix = std::move(fail_prefix),
+       announce_auto_model](TuiController& self,
+                            pike::Result<pike::ai::ProviderProbeResult> res) {
         if (res && res->ok) {
           self.provider_unreachable_reasons_.erase(name);
           self.provider_probe_notes_[name] = FormatProbeSummary(*res);
           const std::string& active = !self.base_.model.empty()
                                           ? self.base_.model
                                           : self.channel_.Snapshot().model;
-          const std::string auto_note =
-              (announce_auto_model && !active.empty())
-                  ? (" \u00b7 selected " + active)
-                  : "";
+          const std::string auto_note = (announce_auto_model && !active.empty())
+                                            ? (" \u00b7 selected " + active)
+                                            : "";
           self.FinishProviderOverlayUpdate(
               ok_prefix + FormatProbeSummary(*res) + auto_note,
               ThemeToken::kSuccess);
@@ -1979,8 +1978,8 @@ void TuiController::ProviderOAuthStart(const std::string& name,
             self->Render();
           },
       .on_complete =
-          [weak, name, announce_auto_model](
-              pike::Result<pike::ai::OAuthLoginOutcome> res) {
+          [weak, name,
+           announce_auto_model](pike::Result<pike::ai::OAuthLoginOutcome> res) {
             auto* self = weak.Get();
             if (!self || self->exit_requested_) return;
             auto finished = std::move(self->active_oauth_session_);
@@ -2139,14 +2138,13 @@ void TuiController::ProviderAdd(const ProviderAddDraft& draft) {
         const std::string& active = !alive->base_.model.empty()
                                         ? alive->base_.model
                                         : alive->channel_.Snapshot().model;
-        const std::string auto_note =
-            (announce_auto_model && !active.empty())
-                ? (" \u00b7 selected " + active)
-                : "";
-        alive->FinishProviderOverlayUpdate(
-            "Added " + draft.name + " \u00b7 " + FormatProbeSummary(*res) +
-                auto_note,
-            ThemeToken::kSuccess);
+        const std::string auto_note = (announce_auto_model && !active.empty())
+                                          ? (" \u00b7 selected " + active)
+                                          : "";
+        alive->FinishProviderOverlayUpdate("Added " + draft.name + " \u00b7 " +
+                                               FormatProbeSummary(*res) +
+                                               auto_note,
+                                           ThemeToken::kSuccess);
       });
 }
 

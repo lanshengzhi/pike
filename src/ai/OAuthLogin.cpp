@@ -525,9 +525,10 @@ PkceProviderDefaults GetPkceProviderDefaults(bool is_anthropic,
     return {.auth_url = "https://claude.ai/oauth/authorize",
             .tok_url = "https://platform.claude.com/v1/oauth/token",
             .client_id = "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-            .scope = "org:create_api_key user:profile user:inference "
-                     "user:sessions:claude_code user:mcp_servers "
-                     "user:file_upload",
+            .scope =
+                "org:create_api_key user:profile user:inference "
+                "user:sessions:claude_code user:mcp_servers "
+                "user:file_upload",
             .port = 53692,
             .cb_path = "/callback"};
   }
@@ -706,9 +707,9 @@ struct OAuthLoginSession::Impl {
         {}, {});
   }
 
-  void PostHttp(pike::HttpRequest req,
-                std::function<void(Impl&, pike::Result<pike::HttpResponse>)>
-                    on_resp) {
+  void PostHttp(
+      pike::HttpRequest req,
+      std::function<void(Impl&, pike::Result<pike::HttpResponse>)> on_resp) {
     req.record_trace = false;
     if (req.total_timeout.count() <= 0) req.total_timeout = kOAuthHttpTimeout;
     const auto weak = lifetime.Weak();
@@ -731,12 +732,12 @@ struct OAuthLoginSession::Impl {
                          std::string message) {
     if (budget.count() <= 0) return;
     const auto weak = lifetime.Weak();
-    timeout_timer.ScheduleAfter(
-        loop, budget, [weak, msg = std::move(message)]() {
-          auto* self = weak.Get();
-          if (!self || !self->active) return;
-          self->Finish(Fail(ErrorCode::kTimeout, msg));
-        });
+    timeout_timer.ScheduleAfter(loop, budget,
+                                [weak, msg = std::move(message)]() {
+                                  auto* self = weak.Get();
+                                  if (!self || !self->active) return;
+                                  self->Finish(Fail(ErrorCode::kTimeout, msg));
+                                });
   }
 
   // ---- PKCE / OpenRouter Loopback + Token Exchange -------------------------
@@ -752,8 +753,8 @@ struct OAuthLoginSession::Impl {
       listen_fd = std::move(bound->fd);
       port = bound->port;
     }
-    redirect_uri = pike::StrCat({"http://", redirect_host, ":",
-                                 std::to_string(port), callback_path});
+    redirect_uri = pike::StrCat(
+        {"http://", redirect_host, ":", std::to_string(port), callback_path});
     const std::string auth_url = build_auth_url(redirect_uri);
 
     if (listen_fd.Valid()) {
@@ -806,7 +807,8 @@ struct OAuthLoginSession::Impl {
 
   void OnClientReadable(int raw_cfd) {
     if (!active || !waiting_for_code) return;
-    const bool eof = DrainNonBlockingSocket(raw_cfd, client_bufs[raw_cfd], 32768U);
+    const bool eof =
+        DrainNonBlockingSocket(raw_cfd, client_bufs[raw_cfd], 32768U);
     const std::string& req = client_bufs[raw_cfd];
     if (req.find("\r\n\r\n") == std::string::npos &&
         req.find("\n\n") == std::string::npos && !eof) {
@@ -849,39 +851,37 @@ struct OAuthLoginSession::Impl {
       w.Field("code_challenge_method", "S256");
       w.EndObject();
       req.body = w.Finish();
-      PostHttp(std::move(req),
-               [](Impl& self, pike::Result<pike::HttpResponse> resp) {
-                 if (!resp.has_value()) {
-                   self.Finish(std::unexpected(std::move(resp.error())));
-                   return;
-                 }
-                 if (resp->http_status < 200 || resp->http_status >= 300) {
-                   self.Finish(Fail(
-                       ErrorCode::kAuthError,
-                       "OpenRouter OAuth key exchange failed (HTTP " +
-                           std::to_string(resp->http_status) + ")"));
-                   return;
-                 }
-                 const auto doc = pike::json::ParseDoc(resp->body);
-                 const auto key =
-                     (doc && doc->Root().IsObject())
-                         ? (doc->Root().GetString("key")
-                                ? doc->Root().GetString("key")
-                                : doc->Root().GetString("access_token"))
-                         : std::nullopt;
-                 if (!key || key->empty()) {
-                   self.Finish(Fail(ErrorCode::kAuthError,
-                                    "OpenRouter OAuth response missing key"));
-                   return;
-                 }
-                 self.Finish(OAuthLoginOutcome{.api_key = std::string{*key}});
-               });
+      PostHttp(std::move(req), [](Impl& self,
+                                  pike::Result<pike::HttpResponse> resp) {
+        if (!resp.has_value()) {
+          self.Finish(std::unexpected(std::move(resp.error())));
+          return;
+        }
+        if (resp->http_status < 200 || resp->http_status >= 300) {
+          self.Finish(Fail(ErrorCode::kAuthError,
+                           "OpenRouter OAuth key exchange failed (HTTP " +
+                               std::to_string(resp->http_status) + ")"));
+          return;
+        }
+        const auto doc = pike::json::ParseDoc(resp->body);
+        const auto key = (doc && doc->Root().IsObject())
+                             ? (doc->Root().GetString("key")
+                                    ? doc->Root().GetString("key")
+                                    : doc->Root().GetString("access_token"))
+                             : std::nullopt;
+        if (!key || key->empty()) {
+          self.Finish(Fail(ErrorCode::kAuthError,
+                           "OpenRouter OAuth response missing key"));
+          return;
+        }
+        self.Finish(OAuthLoginOutcome{.api_key = std::string{*key}});
+      });
       return;
     }
 
-    auto tok_req = BuildPkceTokenExchangeRequest(
-        is_anthropic, token_url, client_id, code, state, redirect_uri,
-        pkce_verifier);
+    auto tok_req =
+        BuildPkceTokenExchangeRequest(is_anthropic, token_url, client_id, code,
+                                      state, redirect_uri, pkce_verifier);
     PostHttp(std::move(tok_req),
              [](Impl& self, pike::Result<pike::HttpResponse> resp) {
                if (!resp.has_value()) {
@@ -907,8 +907,8 @@ struct OAuthLoginSession::Impl {
                            std::string_view def_tok_url) {
     flow_kind = OAuthFlowKind::kDeviceCode;
     is_subscription = true;
-    client_id = PickOverride(options.client_id, "PIKE_OAUTH_CLIENT_ID",
-                             def_client);
+    client_id =
+        PickOverride(options.client_id, "PIKE_OAUTH_CLIENT_ID", def_client);
     scope = PickOverride(options.scope, "PIKE_OAUTH_SCOPE", def_scope);
     const std::string dc_url = PickOverride(
         options.device_code_url, "PIKE_OAUTH_DEVICE_CODE_URL", def_dc_url);
@@ -929,66 +929,62 @@ struct OAuthLoginSession::Impl {
         {{{"client_id", client_id}, {"scope", scope}}};
     dc_req.body = BuildQueryString(params);
 
-    PostHttp(std::move(dc_req),
-             [](Impl& self, pike::Result<pike::HttpResponse> resp) {
-               if (!resp.has_value()) {
-                 self.Finish(std::unexpected(std::move(resp.error())));
-                 return;
-               }
-               if (resp->http_status < 200 || resp->http_status >= 300) {
-                 self.Finish(Fail(
-                     ErrorCode::kAuthError,
-                     "OAuth device code request failed (HTTP " +
-                         std::to_string(resp->http_status) + "): " +
-                         std::string{TrimAscii(resp->body).substr(0, 256)}));
-                 return;
-               }
-               const auto doc = pike::json::ParseDoc(resp->body);
-               if (!doc || !doc->Root().IsObject()) {
-                 self.Finish(
-                     Fail(ErrorCode::kParseError,
-                          "OAuth device code response is not valid JSON"));
-                 return;
-               }
-               const auto root = doc->Root();
-               const auto dc = root.GetString("device_code");
-               const auto uc = root.GetString("user_code");
-               const auto uri = root.GetString("verification_uri");
-               if (!dc || dc->empty() || !uc || uc->empty() || !uri ||
-                   uri->empty()) {
-                 self.Finish(Fail(
-                     ErrorCode::kParseError,
-                     "OAuth device code response missing required fields"));
-                 return;
-               }
-               self.device_code = std::string{*dc};
-               self.poll_interval_sec =
-                   std::max<std::int64_t>(0, root.GetInt64("interval").value_or(5));
-               const std::int64_t expires_in =
-                   std::max<std::int64_t>(1, root.GetInt64("expires_in").value_or(900));
-               const auto budget = std::min(
-                   self.options.timeout,
-                   std::chrono::milliseconds{expires_in * 1000});
-               self.deadline = pike::EventLoop::Now() + budget;
-               self.StartTimeoutTimer(
-                   budget, "OAuth device code authorization timed out");
-               self.TryOpenBrowserAsync(*uri);
+    PostHttp(std::move(dc_req), [](Impl& self,
+                                   pike::Result<pike::HttpResponse> resp) {
+      if (!resp.has_value()) {
+        self.Finish(std::unexpected(std::move(resp.error())));
+        return;
+      }
+      if (resp->http_status < 200 || resp->http_status >= 300) {
+        self.Finish(Fail(
+            ErrorCode::kAuthError,
+            "OAuth device code request failed (HTTP " +
+                std::to_string(resp->http_status) +
+                "): " + std::string{TrimAscii(resp->body).substr(0, 256)}));
+        return;
+      }
+      const auto doc = pike::json::ParseDoc(resp->body);
+      if (!doc || !doc->Root().IsObject()) {
+        self.Finish(Fail(ErrorCode::kParseError,
+                         "OAuth device code response is not valid JSON"));
+        return;
+      }
+      const auto root = doc->Root();
+      const auto dc = root.GetString("device_code");
+      const auto uc = root.GetString("user_code");
+      const auto uri = root.GetString("verification_uri");
+      if (!dc || dc->empty() || !uc || uc->empty() || !uri || uri->empty()) {
+        self.Finish(Fail(ErrorCode::kParseError,
+                         "OAuth device code response missing required fields"));
+        return;
+      }
+      self.device_code = std::string{*dc};
+      self.poll_interval_sec =
+          std::max<std::int64_t>(0, root.GetInt64("interval").value_or(5));
+      const std::int64_t expires_in =
+          std::max<std::int64_t>(1, root.GetInt64("expires_in").value_or(900));
+      const auto budget = std::min(
+          self.options.timeout, std::chrono::milliseconds{expires_in * 1000});
+      self.deadline = pike::EventLoop::Now() + budget;
+      self.StartTimeoutTimer(budget,
+                             "OAuth device code authorization timed out");
+      self.TryOpenBrowserAsync(*uri);
 
-               const auto w = self.lifetime.Weak();
-               if (self.callbacks.on_device_code) {
-                 auto cb = self.callbacks.on_device_code;
-                 cb(*uri, *uc);
-               }
-               if (!w.Alive() || !self.active) return;
-               self.EmitStatus("Waiting for authorization...");
-               if (!w.Alive() || !self.active) return;
+      const auto w = self.lifetime.Weak();
+      if (self.callbacks.on_device_code) {
+        auto cb = self.callbacks.on_device_code;
+        cb(*uri, *uc);
+      }
+      if (!w.Alive() || !self.active) return;
+      self.EmitStatus("Waiting for authorization...");
+      if (!w.Alive() || !self.active) return;
 
-               const auto first_delay =
-                   self.poll_interval_sec > 0
-                       ? std::chrono::milliseconds{self.poll_interval_sec * 1000}
-                       : std::chrono::milliseconds{0};
-               self.ScheduleDevicePoll(first_delay);
-             });
+      const auto first_delay =
+          self.poll_interval_sec > 0
+              ? std::chrono::milliseconds{self.poll_interval_sec * 1000}
+              : std::chrono::milliseconds{0};
+      self.ScheduleDevicePoll(first_delay);
+    });
   }
 
   void ScheduleDevicePoll(std::chrono::milliseconds delay) {
@@ -1027,65 +1023,62 @@ struct OAuthLoginSession::Impl {
         }};
     poll_req.body = BuildQueryString(params);
 
-    PostHttp(std::move(poll_req),
-             [](Impl& self, pike::Result<pike::HttpResponse> resp) {
-               if (!resp.has_value()) {
-                 self.Finish(std::unexpected(std::move(resp.error())));
-                 return;
-               }
-               const auto pdoc = pike::json::ParseDoc(resp->body);
-               if (pdoc && pdoc->Root().IsObject()) {
-                 const auto proot = pdoc->Root();
-                 if (const auto tok = proot.GetString("access_token");
-                     tok && !tok->empty()) {
-                   auto cred = ParseTokenEndpointJson(
-                       self.provider_name, *resp, self.token_url,
-                       self.client_id, self.scope, self.is_subscription);
-                   if (!cred.has_value()) {
-                     self.Finish(std::unexpected(std::move(cred.error())));
-                     return;
-                   }
-                   self.Finish(OAuthLoginOutcome{.oauth = std::move(*cred)});
-                   return;
-                 }
-                 if (const auto err = proot.GetString("error")) {
-                   if (*err == "authorization_pending") {
-                     const auto next_delay =
-                         self.poll_interval_sec > 0
-                             ? std::chrono::milliseconds{
-                                   self.poll_interval_sec * 1000}
-                             : std::chrono::milliseconds{25};
-                     self.ScheduleDevicePoll(next_delay);
-                     return;
-                   }
-                   if (*err == "slow_down") {
-                     self.poll_interval_sec += 5;
-                     self.ScheduleDevicePoll(std::chrono::milliseconds{
-                         self.poll_interval_sec * 1000});
-                     return;
-                   }
-                   const auto desc =
-                       proot.GetString("error_description").value_or("");
-                   self.Finish(Fail(
-                       ErrorCode::kAuthError,
-                       "OAuth device flow failed (" + std::string{*err} + ")" +
-                           (desc.empty() ? std::string{}
-                                         : (": " + std::string{desc}))));
-                   return;
-                 }
-               }
-               if (resp->http_status >= 400) {
-                 self.Finish(Fail(ErrorCode::kAuthError,
-                                  "OAuth device token poll failed (HTTP " +
-                                      std::to_string(resp->http_status) + ")"));
-                 return;
-               }
-               const auto next_delay =
-                   self.poll_interval_sec > 0
-                       ? std::chrono::milliseconds{self.poll_interval_sec * 1000}
-                       : std::chrono::milliseconds{25};
-               self.ScheduleDevicePoll(next_delay);
-             });
+    PostHttp(std::move(poll_req), [](Impl& self,
+                                     pike::Result<pike::HttpResponse> resp) {
+      if (!resp.has_value()) {
+        self.Finish(std::unexpected(std::move(resp.error())));
+        return;
+      }
+      const auto pdoc = pike::json::ParseDoc(resp->body);
+      if (pdoc && pdoc->Root().IsObject()) {
+        const auto proot = pdoc->Root();
+        if (const auto tok = proot.GetString("access_token");
+            tok && !tok->empty()) {
+          auto cred = ParseTokenEndpointJson(self.provider_name, *resp,
+                                             self.token_url, self.client_id,
+                                             self.scope, self.is_subscription);
+          if (!cred.has_value()) {
+            self.Finish(std::unexpected(std::move(cred.error())));
+            return;
+          }
+          self.Finish(OAuthLoginOutcome{.oauth = std::move(*cred)});
+          return;
+        }
+        if (const auto err = proot.GetString("error")) {
+          if (*err == "authorization_pending") {
+            const auto next_delay =
+                self.poll_interval_sec > 0
+                    ? std::chrono::milliseconds{self.poll_interval_sec * 1000}
+                    : std::chrono::milliseconds{25};
+            self.ScheduleDevicePoll(next_delay);
+            return;
+          }
+          if (*err == "slow_down") {
+            self.poll_interval_sec += 5;
+            self.ScheduleDevicePoll(
+                std::chrono::milliseconds{self.poll_interval_sec * 1000});
+            return;
+          }
+          const auto desc = proot.GetString("error_description").value_or("");
+          self.Finish(Fail(
+              ErrorCode::kAuthError,
+              "OAuth device flow failed (" + std::string{*err} + ")" +
+                  (desc.empty() ? std::string{} : (": " + std::string{desc}))));
+          return;
+        }
+      }
+      if (resp->http_status >= 400) {
+        self.Finish(Fail(ErrorCode::kAuthError,
+                         "OAuth device token poll failed (HTTP " +
+                             std::to_string(resp->http_status) + ")"));
+        return;
+      }
+      const auto next_delay =
+          self.poll_interval_sec > 0
+              ? std::chrono::milliseconds{self.poll_interval_sec * 1000}
+              : std::chrono::milliseconds{25};
+      self.ScheduleDevicePoll(next_delay);
+    });
   }
 
   // ---- Flow Dispatch -------------------------------------------------------
@@ -1112,8 +1105,7 @@ struct OAuthLoginSession::Impl {
     }
     if (is_openai && options.device_code) {
       StartDeviceCodeFlow(
-          "app_EMoamEEZ73f0CkXaXp7hrann",
-          "openid profile email offline_access",
+          "app_EMoamEEZ73f0CkXaXp7hrann", "openid profile email offline_access",
           "https://auth.openai.com/api/accounts/deviceauth/usercode",
           "https://auth.openai.com/oauth/token");
       return;
@@ -1191,8 +1183,8 @@ struct OAuthLoginSession::Impl {
         options.authorize_url, "PIKE_OAUTH_AUTHORIZE_URL", defs.auth_url);
     token_url =
         PickOverride(options.token_url, "PIKE_OAUTH_TOKEN_URL", defs.tok_url);
-    client_id = PickOverride(options.client_id, "PIKE_OAUTH_CLIENT_ID",
-                             defs.client_id);
+    client_id =
+        PickOverride(options.client_id, "PIKE_OAUTH_CLIENT_ID", defs.client_id);
     scope = PickOverride(options.scope, "PIKE_OAUTH_SCOPE", defs.scope);
     const std::uint16_t pref_port = PickPortOverride(
         options.callback_port, "PIKE_OAUTH_CALLBACK_PORT", defs.port);

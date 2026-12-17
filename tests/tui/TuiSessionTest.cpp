@@ -674,7 +674,8 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
     h.Type("\x1b[27u");
     REQUIRE_FALSE(h.vt.Contains("Select a provider to sign in"));
 
-    // /logout with zero stored credentials explains scope without opening modal.
+    // /logout with zero stored credentials explains scope without opening
+    // modal.
     h.SubmitLine("/logout");
     Has(h.vt, {"No stored credentials to remove", "config.json"});
     CHECK_FALSE(h.vt.Contains("Logout provider"));
@@ -826,8 +827,8 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
 
       // Unique fuzzy match on OAuth+API-key preset jumps to auth method picker.
       h.SubmitLine("/login anth");
-      Has(h.vt, {"Login: anthropic", "Sign in with Claude Pro/Max",
-                 "Enter API key"});
+      Has(h.vt,
+          {"Login: anthropic", "Sign in with Claude Pro/Max", "Enter API key"});
       h.Type("\x1b[27u");
       REQUIRE_FALSE(h.vt.Contains("Login: anthropic"));
       REQUIRE_FALSE(h.vt.Contains("Select a provider to sign in"));
@@ -910,8 +911,9 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
     }
   }
 
-  SUBCASE("native TUI OAuth: PKCE callback, manual paste, Esc cancel, device "
-          "code") {
+  SUBCASE(
+      "native TUI OAuth: PKCE callback, manual paste, Esc cancel, device "
+      "code") {
     TuiHarness h{TuiHarness::LiveTag{}};
     ScopedEnv no_browser{"PIKE_OAUTH_NO_BROWSER", "1"};
     ScopedEnv cb_port{"PIKE_OAUTH_CALLBACK_PORT", "0"};
@@ -983,36 +985,33 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
     REQUIRE(srv.ok());
 
     // Point providers at our loopback server (unconfigured until OAuth runs).
-    REQUIRE(
-        h.channel->Models()
-            .Providers()
-            .Add({.name = "anthropic",
-                  .base_url = srv.BaseUrl() + "/anth",
-                  .protocol = ai::ProviderProtocol::kAnthropicMessages,
-                  .auth_mode = ai::ProviderAuthMode::kEnvVar,
-                  .api_key_env = "PIKE_TUI_UNSET_ANTH_OAUTH_KEY",
-                  .allow_insecure_http = true})
-            .has_value());
-    REQUIRE(
-        h.channel->Models()
-            .Providers()
-            .Add({.name = "openrouter",
-                  .base_url = srv.BaseUrl() + "/or/v1",
-                  .protocol = ai::ProviderProtocol::kOpenAiChatCompletions,
-                  .auth_mode = ai::ProviderAuthMode::kEnvVar,
-                  .api_key_env = "PIKE_TUI_UNSET_OR_OAUTH_KEY",
-                  .allow_insecure_http = true})
-            .has_value());
-    REQUIRE(
-        h.channel->Models()
-            .Providers()
-            .Add({.name = "github-copilot",
-                  .base_url = srv.BaseUrl() + "/gh/v1",
-                  .protocol = ai::ProviderProtocol::kOpenAiChatCompletions,
-                  .auth_mode = ai::ProviderAuthMode::kEnvVar,
-                  .api_key_env = "PIKE_TUI_UNSET_GH_OAUTH_KEY",
-                  .allow_insecure_http = true})
-            .has_value());
+    REQUIRE(h.channel->Models()
+                .Providers()
+                .Add({.name = "anthropic",
+                      .base_url = srv.BaseUrl() + "/anth",
+                      .protocol = ai::ProviderProtocol::kAnthropicMessages,
+                      .auth_mode = ai::ProviderAuthMode::kEnvVar,
+                      .api_key_env = "PIKE_TUI_UNSET_ANTH_OAUTH_KEY",
+                      .allow_insecure_http = true})
+                .has_value());
+    REQUIRE(h.channel->Models()
+                .Providers()
+                .Add({.name = "openrouter",
+                      .base_url = srv.BaseUrl() + "/or/v1",
+                      .protocol = ai::ProviderProtocol::kOpenAiChatCompletions,
+                      .auth_mode = ai::ProviderAuthMode::kEnvVar,
+                      .api_key_env = "PIKE_TUI_UNSET_OR_OAUTH_KEY",
+                      .allow_insecure_http = true})
+                .has_value());
+    REQUIRE(h.channel->Models()
+                .Providers()
+                .Add({.name = "github-copilot",
+                      .base_url = srv.BaseUrl() + "/gh/v1",
+                      .protocol = ai::ProviderProtocol::kOpenAiChatCompletions,
+                      .auth_mode = ai::ProviderAuthMode::kEnvVar,
+                      .api_key_env = "PIKE_TUI_UNSET_GH_OAUTH_KEY",
+                      .allow_insecure_http = true})
+                .has_value());
 
     // 1. Anthropic PKCE: Esc cancel -> retry -> invalid manual paste keeps
     //    session alive -> valid manual paste completes OAuth & shows [oauth].
@@ -1037,7 +1036,9 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
       Has(h.vt, {"Sign in: anthropic", "Code/URL:"});
       h.Type("http://localhost/callback?error=access_denied\r");
       Has(h.vt, {"Sign in: anthropic", "access_denied"});
-      h.Type("\x15" "anth-manual-code\r");
+      h.Type(
+          "\x15"
+          "anth-manual-code\r");
       REQUIRE(h.WaitUntil([&] {
         return h.vt.Contains("Signed in to anthropic") &&
                h.vt.Contains("ready \u00b7 1 model") &&
@@ -2619,5 +2620,49 @@ TEST_CASE(
       }
     }
     CHECK(saw_skill);
+  }
+
+  SUBCASE("submitted user prompt renders immediately while model is pending") {
+    for (const char* mode : {"fullscreen", "regular"}) {
+      CAPTURE(mode);
+      const std::string cfg =
+          std::string{R"({"providers":{},"tui":{"mode":")"} + mode + R"("}})";
+      TuiHarness h{TuiHarness::LiveTag{}, cfg, 100, 28};
+      testing::LoopbackHttpServer srv{
+          h.channel->Loop(),
+          [](std::string_view req) -> testing::HttpResponseScript {
+            if (req.starts_with("GET /v1/models")) {
+              return JsonResponse(
+                  R"({"data":[{"id":"slow-model","context_length":64000}]})");
+            }
+            if (req.starts_with("POST /v1/chat/completions")) {
+              return SseResponse({ChatTurn("delayed reply")}, {350});
+            }
+            return {
+                .status = 404, .status_text = "Not Found", .chunks = {"{}"}};
+          }};
+      REQUIRE(srv.ok());
+      h.AddNoAuthProvider("localslow", srv.BaseUrl() + "/v1");
+      h.RefreshCatalog();
+      REQUIRE(h.channel->SwitchModel("localslow/slow-model").has_value());
+
+      h.SubmitLine("UNIQUE_IMMEDIATE_PROMPT");
+      // Immediately after submit (before the delayed model reply arrives),
+      // the run is active, no UserPromptRecord is committed yet, and the
+      // submitted user message must already be visible in the transcript.
+      REQUIRE(h.channel->Snapshot().status == session::SessionStatus::kRunning);
+      CHECK(h.channel->Snapshot().records.empty());
+      CHECK(h.vt.Contains("UNIQUE_IMMEDIATE_PROMPT"));
+      CHECK_FALSE(h.vt.Contains("delayed reply"));
+
+      h.WaitSettled("delayed reply");
+      const std::string screen = h.vt.ScreenText();
+      const auto first = screen.find("UNIQUE_IMMEDIATE_PROMPT");
+      REQUIRE(first != std::string::npos);
+      // Must not be duplicated once UserPromptRecord is committed.
+      CHECK(screen.find("UNIQUE_IMMEDIATE_PROMPT", first + 1) ==
+            std::string::npos);
+      CHECK(screen.find("delayed reply") != std::string::npos);
+    }
   }
 }

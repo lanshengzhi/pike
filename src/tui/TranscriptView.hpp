@@ -91,6 +91,7 @@ struct TranscriptRenderOptions {
       nullptr};
   const std::unordered_map<std::string, std::string>* inline_media_blobs{
       nullptr};
+  std::string_view pending_prompt{};
   int tail_only_min_rows{0};
 };
 

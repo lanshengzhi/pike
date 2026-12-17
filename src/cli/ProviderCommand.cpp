@@ -992,10 +992,9 @@ int RunOAuthLoginFlow(CliModelRuntime& cli_rt, const std::string& name,
             std::fflush(stdout);
 
             saved_stdin_flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
-            stdin_nonblock_ok =
-                saved_stdin_flags >= 0 &&
-                ::fcntl(STDIN_FILENO, F_SETFL,
-                        saved_stdin_flags | O_NONBLOCK) == 0;
+            stdin_nonblock_ok = saved_stdin_flags >= 0 &&
+                                ::fcntl(STDIN_FILENO, F_SETFL,
+                                        saved_stdin_flags | O_NONBLOCK) == 0;
             if (stdin_nonblock_ok) {
               if (cli_rt.loop
                       .RegisterFd(
@@ -1032,7 +1031,8 @@ int RunOAuthLoginFlow(CliModelRuntime& cli_rt, const std::string& name,
               } else if (!session.IsLoopbackListening()) {
                 cleanup_stdin();
                 const std::string line = ReadTrimmedStdin();
-                if (auto st = session.SubmitManualInput(line); !st.has_value()) {
+                if (auto st = session.SubmitManualInput(line);
+                    !st.has_value()) {
                   fail_now(std::move(st.error()));
                 }
               }
@@ -1054,8 +1054,8 @@ int RunOAuthLoginFlow(CliModelRuntime& cli_rt, const std::string& name,
   session.Start(name, opts, std::move(callbacks));
   if (!outcome.has_value()) {
     const auto budget = opts.timeout + std::chrono::seconds{40};
-    if (auto waited = cli_rt.loop.RunUntil(wait_op, pike::EventLoop::Now() +
-                                                        budget);
+    if (auto waited =
+            cli_rt.loop.RunUntil(wait_op, pike::EventLoop::Now() + budget);
         !waited.has_value() && !outcome.has_value()) {
       session.Cancel();
       outcome = std::unexpected(std::move(waited.error()));
