@@ -187,11 +187,12 @@ struct DeviceInode {
   bool operator==(const DeviceInode&) const = default;
 };
 
-// One approved `edit_many` target, index-aligned with `EditManyArgs::files`.
-struct EditManyTarget {
+// The file a `write`, `edit`, or `edit_many` entry was approved to change.
+struct ApprovedTarget {
   std::string resolved_path{};
-  // Where the write lands once symlinks in `resolved_path` are followed.
-  // Fixed at approval time and never resolved again.
+  // Where the write lands once every symlink in `resolved_path`, including in
+  // its parent directories, is followed. Fixed before approval; the write is
+  // refused when `resolved_path` leads elsewhere by then.
   std::string write_target{};
   // Identity at approval time; empty when the file did not exist yet.
   std::optional<DeviceInode> authorized_identity{};
@@ -207,11 +208,12 @@ struct ValidatedCall {
   ValidatedArgs args{ReadArgs{}};
   bool read_only{false};
   std::string resolved_path{};
-  std::optional<DeviceInode> authorized_identity{};
+  // Set for `write` and `edit`.
+  ApprovedTarget approved_target{};
   // Index-aligned with `ReadManyArgs::paths`.
   std::vector<std::string> read_many_paths{};
   // Index-aligned with `EditManyArgs::files`.
-  std::vector<EditManyTarget> edit_many_targets{};
+  std::vector<ApprovedTarget> edit_many_targets{};
   bool is_unwrapped_tool_call{false};
 };
 
@@ -225,24 +227,20 @@ struct ReadExecutionOptions {
   std::optional<std::uint64_t> max_chars{};
 };
 
-[[nodiscard]] pike::Result<std::optional<DeviceInode>> InspectFileTarget(
+[[nodiscard]] pike::Result<ApprovedTarget> InspectWriteTarget(
     const std::string& resolved, std::string_view display_path);
 [[nodiscard]] ToolOutcome ExecuteRead(const ToolCallRequest& request,
                                       const ReadArgs& args,
                                       const std::string& resolved,
                                       const ReadExecutionOptions& options = {},
                                       pike::CancelToken cancel_token = {});
-[[nodiscard]] ToolOutcome ExecuteWrite(
-    const ToolCallRequest& request, const WriteArgs& args,
-    const std::string& resolved,
-    std::optional<DeviceInode> authorized_identity);
-[[nodiscard]] ToolOutcome ExecuteEdit(
-    const ToolCallRequest& request, const EditArgs& args,
-    const std::string& resolved, std::size_t max_read_bytes,
-    std::optional<DeviceInode> authorized_identity);
-
-[[nodiscard]] pike::Result<EditManyTarget> InspectEditManyTarget(
-    const std::string& resolved, std::string_view display_path);
+[[nodiscard]] ToolOutcome ExecuteWrite(const ToolCallRequest& request,
+                                       const WriteArgs& args,
+                                       const ApprovedTarget& target);
+[[nodiscard]] ToolOutcome ExecuteEdit(const ToolCallRequest& request,
+                                      const EditArgs& args,
+                                      const ApprovedTarget& target,
+                                      std::size_t max_read_bytes);
 
 struct MultiFileOutcome {
   ToolOutcome outcome{};
@@ -259,7 +257,7 @@ struct MultiFileOutcome {
 // `targets` is index-aligned with `args.files`.
 [[nodiscard]] MultiFileOutcome ExecuteEditMany(
     const ToolCallRequest& request, const EditManyArgs& args,
-    std::span<const EditManyTarget> targets, std::size_t max_read_bytes);
+    std::span<const ApprovedTarget> targets, std::size_t max_read_bytes);
 
 [[nodiscard]] pike::Result<std::string> ExecuteLs(
     const std::string& resolved_dir, std::uint64_t limit);

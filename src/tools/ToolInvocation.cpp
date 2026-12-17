@@ -426,9 +426,9 @@ pike::Task<ToolOutcome> RunBashForScript(pike::WeakHandle<ImplT> owner,
 
 // Rejects each target modified externally since the model last saw it.
 template <typename ImplT>
-std::vector<detail::EditManyTarget> RejectStaleTargets(
+std::vector<detail::ApprovedTarget> RejectStaleTargets(
     const ImplT& impl, const detail::EditManyArgs& args,
-    std::vector<detail::EditManyTarget> targets) {
+    std::vector<detail::ApprovedTarget> targets) {
   for (std::size_t i = 0U; i < targets.size(); ++i) {
     if (targets[i].rejected.has_value()) continue;
     const detail::EditManyFileEntry& entry = args.files[i];
@@ -758,8 +758,8 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
                                    ? std::get<detail::WriteArgs>(call.args).path
                                    : std::get<detail::EditArgs>(call.args).path;
       PIKE_TRY(resolve(raw));
-      PIKE_ASSIGN_OR_RETURN(call.authorized_identity,
-                            detail::InspectFileTarget(call.resolved_path, raw));
+      PIKE_ASSIGN_OR_RETURN(call.approved_target, detail::InspectWriteTarget(
+                                                      call.resolved_path, raw));
       return pike::Ok();
     }
     case detail::ToolKind::kGrep:
@@ -780,10 +780,10 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
       for (const detail::EditManyFileEntry& entry : args.files) {
         PIKE_TRY(resolve(entry.path));
         auto target =
-            detail::InspectEditManyTarget(call.resolved_path, entry.path);
+            detail::InspectWriteTarget(call.resolved_path, entry.path);
         if (!target.has_value()) {
           if (args.atomic) return std::unexpected(std::move(target.error()));
-          target = detail::EditManyTarget{
+          target = detail::ApprovedTarget{
               .resolved_path = call.resolved_path,
               .rejected = std::move(target.error()),
           };
@@ -970,9 +970,9 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       }
       ToolOutcome out = co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
-          [req = call.request, args = write_args, resolved = call.resolved_path,
-           auth_id = call.authorized_identity]() -> pike::Result<ToolOutcome> {
-            return detail::ExecuteWrite(req, args, resolved, auth_id);
+          [req = call.request, args = write_args,
+           target = call.approved_target]() -> pike::Result<ToolOutcome> {
+            return detail::ExecuteWrite(req, args, target);
           });
       if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
         cur->RecordObservedFile(call.resolved_path);
@@ -988,10 +988,10 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       }
       ToolOutcome out = co_await RunMaybeOffloaded(
           pool, call.request, std::move(token),
-          [req = call.request, args = edit_args, resolved = call.resolved_path,
-           max_read = impl->config.max_read_bytes,
-           auth_id = call.authorized_identity]() -> pike::Result<ToolOutcome> {
-            return detail::ExecuteEdit(req, args, resolved, max_read, auth_id);
+          [req = call.request, args = edit_args, target = call.approved_target,
+           max_read =
+               impl->config.max_read_bytes]() -> pike::Result<ToolOutcome> {
+            return detail::ExecuteEdit(req, args, target, max_read);
           });
       if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
         cur->RecordObservedFile(call.resolved_path);
@@ -1088,7 +1088,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           });
     case detail::ToolKind::kEditMany: {
       const auto& args = std::get<detail::EditManyArgs>(call.args);
-      std::vector<detail::EditManyTarget> targets =
+      std::vector<detail::ApprovedTarget> targets =
           RejectStaleTargets(*impl, args, call.edit_many_targets);
       co_return co_await RunMultiFileWork(
           std::move(owner), pool, call.request, std::move(token),
