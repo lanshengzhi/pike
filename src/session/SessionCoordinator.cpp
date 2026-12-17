@@ -3839,17 +3839,19 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
       loop,
       [this, weak,
        instructions = command.instructions](pike::CancelToken token) mutable {
+        CompactionRunSpec spec{
+            .reason = "manual",
+            .provider = config.provider,
+            .model = config.model,
+            .system_prompt = config.system_prompt,
+            .fallback_tools = pipeline.ToolSchemas(),
+            .custom_instructions = std::move(instructions),
+            .loop = &loop,
+            .retry_policy = LiveRetryPolicy(),
+        };
         return RunCompactionCommit(
             EffectiveCompactionConfig(), history, models.Inference(),
-            {.reason = "manual",
-             .provider = config.provider,
-             .model = config.model,
-             .system_prompt = config.system_prompt,
-             .fallback_tools = pipeline.ToolSchemas(),
-             .custom_instructions = std::move(instructions),
-             .loop = &loop,
-             .retry_policy = LiveRetryPolicy()},
-            [weak]() { return weak.Alive(); },
+            std::move(spec), [weak]() { return weak.Alive(); },
             [this](const ConversationRecord& rec) -> pike::Status {
               PIKE_TRY(CommitRecord(rec));
               return pike::Ok();
