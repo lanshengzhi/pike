@@ -212,6 +212,46 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("SessionChannel: named model and thinking beat history and config") {
+  TempDir dir;
+  const std::string agent = dir.Path() + "/agent", ws = dir.Path() + "/ws";
+  REQUIRE(TryWriteFileWithParents(agent + "/config.json",
+                                  R"({"default_thinking":"high"})"));
+  REQUIRE(TryWriteFileWithParents(ws + "/README", "x"));
+  MockProviderEnvironment env{ws, agent, {.models = R"([
+      {"id":"big","provider":"mock","context_window":128000,"reasoning_levels":["low","high"]},
+      {"id":"small","provider":"mock","context_window":64000,"reasoning_levels":["low"]}
+    ])"}};
+  ScopedEnv eh{"HOME", dir.Path() + "/home"},
+      es{"PIKE_SESSION_DIR", dir.Path() + "/sessions"};
+
+  auto off = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kInMemory,
+                              .model = "big",
+                              .thinking = ai::ThinkingLevel::kOff}});
+  CHECK(off->Snapshot().thinking_level == "off");
+
+  std::string locator;
+  {
+    auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kNew,
+                               .model = "big"}});
+    CHECK(ch->Snapshot().thinking_level == "high");
+    REQUIRE(ch->Submit(session::SubmitPrompt{.prompt = "t1"}).has_value());
+    locator = ch->Snapshot().session_locator;
+  }
+  const auto resume = [&](std::string model,
+                          std::optional<ai::ThinkingLevel> thinking) {
+    auto ch = OpenCh({.spec = {.session_mode = SessionOpenSpec::Mode::kOpen,
+                               .session_arg = locator,
+                               .model = std::move(model),
+                               .thinking = thinking}});
+    return ch->Snapshot().model + "/" + ch->Snapshot().thinking_level;
+  };
+  CHECK(resume({}, std::nullopt) == "big/high");
+  CHECK(resume({}, ai::ThinkingLevel::kOff) == "big/off");
+  CHECK(resume("small", std::nullopt) == "small/low");
+  CHECK(resume("big:low", std::nullopt) == "big/low");
+}
+
 TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
   TempDir dir;
   const std::string agent = dir.Path() + "/agent", ws = dir.Path() + "/ws";

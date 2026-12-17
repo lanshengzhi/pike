@@ -112,6 +112,10 @@ _Avoid_: Session metadata, auth token
 The session-lifetime owner responsible for command admission, active branch selection, activity serialization, and coordinated history commits.
 _Avoid_: UI controller
 
+**Session Settings**:
+The values in effect for one session's active model, thinking level, prompt-cache policy, automatic compaction, automatic retry, and queue delivery, each resolved from what the user chose for this session, the active branch's history, and `config.json`. The **Read Model** shows exactly the values that inference uses.
+_Avoid_: Runtime config, user settings (the `config.json` file), Execution Policy
+
 **Prompt Run**:
 The single-request lifecycle object governing one admitted user prompt from initial model streaming through tool batches, structured recovery, queued message injection, and terminal completion, anchored by a durable identity for **External Host** turn correlation, rollback, and fork boundaries.
 _Avoid_: raw agent loop, Turn Engine, provider turn

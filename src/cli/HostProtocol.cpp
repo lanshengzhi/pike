@@ -1525,9 +1525,6 @@ void WritePatchFields(pike::json::Writer& w,
                       const pike::session::ResourcesReloaded& p) {
   w.Key("resources");
   host_detail::WriteReadResources(w, p.resources);
-  w.OptField("thinking_level", p.thinking_level);
-  w.OptField("cache_retention", p.cache_retention);
-  w.OptField("prompt_cache_scope", p.prompt_cache_scope);
 }
 
 void WritePatchFields(pike::json::Writer& w,

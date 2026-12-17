@@ -1412,6 +1412,25 @@ TEST_CASE(
 TEST_CASE(
     "TuiSession: settings cleanup, Ctrl+T persistence, Esc dequeue, !bash, "
     "clipboard") {
+  SUBCASE("/settings says when the project config overrides a saved value") {
+    TuiHarness h{{}, ModeOpts("fullscreen"), 140, 30};
+    h.SubmitLine("/settings");
+    h.Type("Auto retry\r");
+    CHECK(h.vt.Contains("auto_retry=false"));
+    CHECK_FALSE(h.vt.Contains("this project's config"));
+
+    WriteFileWithParents(h.workspace.Path() + "/.pike/config.json",
+                         R"({"retry":{"enabled":false}})");
+    h.Type("\x1b[27u\x1b[27u");
+    h.SubmitLine("/reload");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("reloaded resources"); }));
+    h.SubmitLine("/settings");
+    h.Type("Auto retry\r");
+    CHECK(h.channel->Snapshot().auto_retry_enabled);
+    CHECK(
+        h.vt.Contains("auto_retry=true (saved; this project's config keeps "
+                      "new sessions at false)"));
+  }
   SUBCASE(
       "/settings omits removed keys and Ctrl+T persists hide_thinking_block") {
     TuiHarness h{{StreamBuilder{}

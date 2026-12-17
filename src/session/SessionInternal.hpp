@@ -75,7 +75,40 @@ struct DeferredPrefixIndex {
 struct SessionContextSettings {
   std::string provider{};
   std::string model_id{};
-  std::string thinking_level{"off"};
+  // Level in effect at the end of the branch; empty when none was recorded.
+  std::string thinking_level{};
+  // Level the user chose; empty when the branch has no change record. A change
+  // record outranks assistant turns, which only report the level they ran at
+  // (a turn can commit after the user already picked another level).
+  std::string chosen_thinking_level{};
+
+  void ApplyThinkingChange(const ThinkingLevelChangeRecord& change) {
+    thinking_level = change.thinking_level;
+    chosen_thinking_level = !change.requested_level.empty()
+                                ? change.requested_level
+                                : change.thinking_level;
+  }
+};
+
+// Values set for this session only. They outrank `config.json`, survive
+// `/reload`, and are never written to disk or history.
+struct SettingOverrides {
+  std::optional<bool> auto_compaction{};
+  std::optional<bool> auto_retry{};
+  std::optional<pike::config::QueueDeliveryMode> steering_mode{};
+  std::optional<pike::config::QueueDeliveryMode> follow_up_mode{};
+};
+
+struct ThinkingState {
+  // What the user chose. Kept across model switches, so a level that one model
+  // cannot reach comes back with the next model that can.
+  std::optional<pike::ai::ThinkingLevel> chosen{};
+  // What the active model should run at, before clamping to what it supports.
+  pike::ai::ThinkingLevel target{pike::ai::ThinkingLevel::kOff};
+  // What requests use and the Read Model shows.
+  pike::ai::ThinkingLevel effective{pike::ai::ThinkingLevel::kOff};
+  // True until history records `chosen`; the next Prompt Run commits it.
+  bool unrecorded{false};
 };
 
 struct SessionSnapshot {
@@ -657,9 +690,18 @@ struct SessionCoordinator::Impl {
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
   void SyncRuntimeWorkspace(std::string_view cwd);
   void EnsureResourceLoader();
-  void ApplySettingsToRuntime(const pike::config::Settings& merged);
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
+  // Re-derives provider, model, and thinking from the active branch.
+  void RestoreSettingsFromHistory();
+  // The thinking choice still missing from history, if any.
+  [[nodiscard]] std::optional<ThinkingLevelChangeRecord>
+  UnrecordedThinkingChoice() const;
+  // Settings whose effective value differs from the Read Model.
+  [[nodiscard]] SessionSettingsChanged SettingsDelta() const;
+  // Publishes `SettingsDelta()` plus what it affects: the unknown-window
+  // diagnostic and turn telemetry.
+  void PublishSettingsIfChanged();
   void PublishUnknownContextDiagnosticIfChanged();
   [[nodiscard]] TurnTelemetryOptions BuildTurnTelemetryOptions(
       std::optional<pike::ai::CacheRetention> retention_override =
@@ -720,8 +762,12 @@ struct SessionCoordinator::Impl {
                                     std::string summary,
                                     std::optional<pike::ai::TokenUsage> usage,
                                     std::string details_json = {});
-  Result<void> SubmitSwitchModel(const SwitchModel& command);
+  // `scoped_thinking` is the level named beside the model in the scoped list.
+  Result<void> SubmitSwitchModel(
+      const SwitchModel& command,
+      std::optional<pike::ai::ThinkingLevel> scoped_thinking = std::nullopt);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
+  Result<void> CommitThinkingChoice();
   Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
   Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
   Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
@@ -751,6 +797,9 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitManageMcp(const ManageMcp& command);
   Result<void> SubmitReconcileMcpServers(const ReconcileMcpServers& command);
   void StartNextReconcile();
+  Result<void> SubmitSettingOverrides(const SettingOverrides& changes);
+  // Session commands apply to one session; the next one starts without them.
+  void DropSessionOverrides();
   Result<void> SubmitUpdateUserSettings(const UpdateUserSettings& command);
   static void FinalizeUserBash(pike::WeakHandle<Impl> weak,
                                UserBashRecord record,
@@ -768,7 +817,12 @@ struct SessionCoordinator::Impl {
   SessionCoordinator::Config config;
   std::string baseline_provider{};
   std::string baseline_model{};
-  pike::ai::ThinkingLevel baseline_thinking{pike::ai::ThinkingLevel::kOff};
+  ThinkingState thinking{};
+  SettingOverrides setting_overrides{};
+  // What the session was launched with, for the next session in this process.
+  SettingOverrides launch_settings{};
+  std::optional<pike::ai::CacheRetention> launch_cache_retention{};
+  std::optional<pike::ai::PromptCacheScope> launch_prompt_cache_scope{};
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
   std::vector<std::string> active_disabled_skills{};

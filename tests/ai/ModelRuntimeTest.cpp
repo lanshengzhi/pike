@@ -2573,18 +2573,15 @@ TEST_CASE(
     rt.Catalog().SetScopedModels(sel->scoped_models);
     CHECK(rt.Catalog().ScopedModels().size() == 2);
 
-    const auto nxt =
-        rt.Catalog().PlanModelCycle("gw/claude-sonnet-4", TL::kHigh, false);
+    const auto nxt = rt.Catalog().PlanModelCycle("gw/claude-sonnet-4", false);
     REQUIRE(nxt.has_value());
     CHECK(nxt->model.id == "free-local");
     CHECK(nxt->is_scoped);
-    CHECK(nxt->effective_thinking == TL::kOff);
-    CHECK(nxt->set_thinking == TL::kOff);
-    const auto prv =
-        rt.Catalog().PlanModelCycle("gw/free-local", TL::kOff, true);
+    CHECK_FALSE(nxt->scoped_thinking.has_value());
+    const auto prv = rt.Catalog().PlanModelCycle("gw/free-local", true);
     REQUIRE(prv.has_value());
     CHECK(prv->model.id == "claude-sonnet-4");
-    CHECK(prv->set_thinking == TL::kMedium);
+    CHECK(prv->scoped_thinking == TL::kMedium);
     CHECK(rt.Catalog().PlanThinkingCycle("gw/claude-sonnet-4", TL::kOff) ==
           TL::kMinimal);
     CHECK_FALSE(rt.Catalog().PlanThinkingCycle("gw/free-local", TL::kOff));

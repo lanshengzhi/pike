@@ -247,8 +247,8 @@ struct ProviderWireInfo {
 struct ModelCyclePlan {
   ModelInfo model{};
   std::string model_key{};
-  std::optional<ThinkingLevel> set_thinking{};
-  ThinkingLevel effective_thinking{ThinkingLevel::kOff};
+  // Level named beside the model in the scoped list (`model:level`).
+  std::optional<ThinkingLevel> scoped_thinking{};
   bool is_scoped{false};
 
   bool operator==(const ModelCyclePlan&) const = default;

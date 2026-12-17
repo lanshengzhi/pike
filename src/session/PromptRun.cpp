@@ -490,17 +490,10 @@ struct SessionCoordinator::Impl::PromptRun
             UserPromptRecord prompt_record_in)
       : host_handle(host_ref.lifetime.Weak()),
         turn_id(std::move(turn_id_in)),
-        prompt_record(std::move(prompt_record_in)),
-        recovery_config(
-            detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
-        compaction(host_ref.EffectiveCompactionConfig()) {}
+        prompt_record(std::move(prompt_record_in)) {}
 
   PromptRun(Host& host_ref, std::string turn_id_in)
-      : host_handle(host_ref.lifetime.Weak()),
-        turn_id(std::move(turn_id_in)),
-        recovery_config(
-            detail::NormalizeRecoveryConfig(host_ref.config.recovery)),
-        compaction(host_ref.EffectiveCompactionConfig()) {}
+      : host_handle(host_ref.lifetime.Weak()), turn_id(std::move(turn_id_in)) {}
 
   pike::WeakHandle<Host> host_handle;
   std::string turn_id{};
@@ -514,8 +507,6 @@ struct SessionCoordinator::Impl::PromptRun
   bool inference_started{false};
   std::size_t committed_records{0};
 
-  RecoveryConfig recovery_config;
-  ContextCompaction compaction;
   std::uint32_t retries_used{0};
   std::uint32_t compactions_used{0};
   std::uint32_t proactive_compactions_used{0};
@@ -529,6 +520,15 @@ struct SessionCoordinator::Impl::PromptRun
   bool waiting_retry{false};
   bool retry_aborted{false};
   bool finished{false};
+
+  // Read at every decision rather than captured at the start of the run, so a
+  // setting changed mid-run applies to the next one.
+  static RecoveryConfig Recovery(const Host& host) {
+    return detail::NormalizeRecoveryConfig(host.config.recovery);
+  }
+  static ContextCompaction Compaction(const Host& host) {
+    return ContextCompaction{host.EffectiveCompactionConfig()};
+  }
 
   pike::Status CommitSingle(Host& host, const ConversationRecord& record) {
     PIKE_TRY(host.CommitRecord(record, turn_id));
@@ -550,6 +550,10 @@ struct SessionCoordinator::Impl::PromptRun
       delta_slot = batch.size();
       batch.push_back(*pending_delta);
     }
+    const auto thinking_choice = host.UnrecordedThinkingChoice();
+    if (thinking_choice) {
+      batch.push_back(*thinking_choice);
+    }
     if (prompt_pending && prompt_record) {
       includes_prompt = true;
       batch.push_back(*prompt_record);
@@ -560,6 +564,9 @@ struct SessionCoordinator::Impl::PromptRun
     }
     PIKE_ASSIGN_OR_RETURN(auto ids, host.CommitRecords(batch, turn_id));
     committed_records += ids.size();
+    if (thinking_choice) {
+      host.thinking.unrecorded = false;
+    }
     if (genesis_slot) {
       pending_genesis.reset();
       auto gen_secs = std::exchange(pending_genesis_sections, {});
@@ -733,7 +740,8 @@ struct SessionCoordinator::Impl::PromptRun
       req = compiler.Compile(host.config.system_prompt, host.history,
                              host.config.model, opts);
     }
-    req.thinking = host.config.thinking;
+    req.thinking = host.thinking.effective;
+    const ContextCompaction compaction = Compaction(host);
     const std::size_t est_tokens =
         std::max(compaction.EstimateContextTokens(host.history, extra, req),
                  compaction.EstimateRequestTokens(req));
@@ -756,6 +764,7 @@ struct SessionCoordinator::Impl::PromptRun
   prun_detail::RecoveryDecision DecideRecovery(
       const Host& host, const pike::Error& error) const noexcept {
     prun_detail::RecoveryDecision d;
+    const RecoveryConfig recovery_config = Recovery(host);
     if (error.partial_output_emitted) {
       return d;
     }
@@ -792,7 +801,8 @@ struct SessionCoordinator::Impl::PromptRun
     auto self = shared_from_this();
     const bool will_retry = will_retry_override.value_or(reason == "overflow");
     co_return co_await RunCompactionCommit(
-        compaction.config(), host->history, host->models.Inference(),
+        host->EffectiveCompactionConfig(), host->history,
+        host->models.Inference(),
         {.reason = std::move(reason),
          .provider = host->config.provider,
          .model = host->config.model,
@@ -801,7 +811,7 @@ struct SessionCoordinator::Impl::PromptRun
          .force = force,
          .will_retry_on_success = will_retry,
          .loop = &host->loop,
-         .recovery = recovery_config,
+         .recovery = Recovery(*host),
          .retry_enabled = host->config.auto_retry_enabled},
         [self]() { return self->host_handle.Alive() && !self->finished; },
         [self, force](ConversationRecord rec) -> pike::Status {
@@ -823,7 +833,11 @@ struct SessionCoordinator::Impl::PromptRun
 
   pike::Task<pike::Status> MaybeProactiveCompact() {
     Host* host = host_handle.Get();
-    if (!host || finished || !compaction.ProactiveEnabled() ||
+    if (!host || finished) {
+      co_return pike::Ok();
+    }
+    const ContextCompaction compaction = Compaction(*host);
+    if (!compaction.ProactiveEnabled() ||
         proactive_compactions_used >=
             compaction.config().max_proactive_compactions) {
       co_return pike::Ok();
@@ -886,7 +900,7 @@ struct SessionCoordinator::Impl::PromptRun
           std::chrono::duration_cast<std::chrono::milliseconds>(retry_at - now);
       const auto step =
           std::max(std::chrono::milliseconds{1},
-                   std::min(recovery_config.countdown_tick, rem_dur));
+                   std::min(Recovery(*host).countdown_tick, rem_dur));
       const auto slept =
           co_await pike::Sleep(host->loop, step, retry_cancel.Token());
       host = host_handle.Get();
@@ -1005,9 +1019,9 @@ struct SessionCoordinator::Impl::PromptRun
         co_return false;
       }
       if (stream_st) {
-        const auto& ccfg = compaction.config();
+        const CompactionConfig ccfg = host->EffectiveCompactionConfig();
         if (streamed.tool_calls.empty() && host->config.compaction.enabled &&
-            compactions_used < recovery_config.max_compactions &&
+            compactions_used < Recovery(*host).max_compactions &&
             prun_detail::IsRecoverableLengthStop(
                 streamed, ccfg.context_window_tokens, ccfg.max_output_tokens)) {
           ++compactions_used;
@@ -1187,7 +1201,7 @@ struct SessionCoordinator::Impl::PromptRun
     Host* host = host_handle.Get();
     if (!host || finished || !silent_overflow ||
         !host->config.compaction.enabled ||
-        compactions_used >= recovery_config.max_compactions) {
+        compactions_used >= Recovery(*host).max_compactions) {
       co_return true;
     }
     ++compactions_used;
@@ -1354,7 +1368,7 @@ struct SessionCoordinator::Impl::PromptRun
 
       retries_used = 0;
       const bool silent_overflow = prun_detail::IsSilentOverflow(
-          streamed, compaction.config().context_window_tokens);
+          streamed, host->EffectiveCompactionConfig().context_window_tokens);
       const auto fr = streamed.finish_reason;
       const auto committed =
           Commit(*host, prun_detail::BuildAssistantTurnRecord(
@@ -1459,7 +1473,7 @@ struct SessionCoordinator::Impl::PromptRun
       if (should_commit_terminal) {
         const auto eff_thinking = !current_request.messages.empty()
                                       ? current_request.thinking
-                                      : host.config.thinking;
+                                      : host.thinking.effective;
         (void)Commit(host, prun_detail::BuildAssistantTurnRecord(
                                host.config, streamed, eff_thinking,
                                FormatStopReason(finish_patch.finish_reason,

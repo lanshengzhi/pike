@@ -1468,14 +1468,12 @@ struct ModelRuntime::Impl {
   }
 
   std::optional<ModelCyclePlan> PlanModelCycle(std::string_view active_spec,
-                                               ThinkingLevel active_thinking,
                                                bool backward) const {
     const auto avail = AvailableModels();
     const bool is_scoped = !scoped_models.empty();
     struct Cand {
       ModelInfo model{};
       std::optional<ThinkingLevel> thinking{};
-      bool has_caps{true};
     };
     std::vector<Cand> list;
     if (is_scoped) {
@@ -1483,13 +1481,12 @@ struct ModelRuntime::Impl {
         if (avail.empty() || std::ranges::any_of(avail, [&](const auto& m) {
               return MatchesModelInfo(m, sm.model);
             })) {
-          list.push_back({sm.model, sm.thinking_level,
-                          !avail.empty() || sm.model.SupportsReasoning()});
+          list.push_back({sm.model, sm.thinking_level});
         }
       }
     } else {
       for (const auto& m : avail) {
-        if (m.kind == ModelKind::kChat) list.push_back({m, std::nullopt, true});
+        if (m.kind == ModelKind::kChat) list.push_back({m, std::nullopt});
       }
     }
     if (list.empty()) return std::nullopt;
@@ -1509,21 +1506,10 @@ struct ModelRuntime::Impl {
                                           (backward ? list.size() - 1 : 1)) %
                                              list.size();
     const auto& ch = list[next];
-    ModelCyclePlan plan{.model = ch.model,
-                        .model_key = FormatModelKey(ch.model),
-                        .effective_thinking = active_thinking,
-                        .is_scoped = is_scoped};
-    if (ch.thinking) {
-      const auto tgt =
-          ch.has_caps ? ch.model.ClampThinking(*ch.thinking) : *ch.thinking;
-      plan.set_thinking = tgt;
-      plan.effective_thinking = tgt;
-    } else if (ch.has_caps) {
-      const auto cl = ch.model.ClampThinking(active_thinking);
-      if (cl != active_thinking) plan.set_thinking = cl;
-      plan.effective_thinking = cl;
-    }
-    return plan;
+    return ModelCyclePlan{.model = ch.model,
+                          .model_key = FormatModelKey(ch.model),
+                          .scoped_thinking = ch.thinking,
+                          .is_scoped = is_scoped};
   }
 
   pike::HttpClient* http{nullptr};
@@ -2699,10 +2685,8 @@ std::vector<ScopedModel> ModelRuntime::ConstCatalogView::ScopedModels() const {
   return ConstImpl() ? ConstImpl()->scoped_models : std::vector<ScopedModel>{};
 }
 std::optional<ModelCyclePlan> ModelRuntime::ConstCatalogView::PlanModelCycle(
-    std::string_view active_model, ThinkingLevel active_thinking,
-    bool backward) const {
-  return ConstImpl() ? ConstImpl()->PlanModelCycle(active_model,
-                                                   active_thinking, backward)
+    std::string_view active_model, bool backward) const {
+  return ConstImpl() ? ConstImpl()->PlanModelCycle(active_model, backward)
                      : std::nullopt;
 }
 std::optional<ThinkingLevel> ModelRuntime::ConstCatalogView::PlanThinkingCycle(

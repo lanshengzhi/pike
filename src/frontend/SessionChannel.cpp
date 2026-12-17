@@ -420,23 +420,22 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
 
   pike::session::SessionCoordinator::Config session_config{};
   session_config.env_recovery_max_retries = max_retries;
-  if (max_retries.has_value()) {
-    session_config.recovery.max_retries = *max_retries;
-  } else {
-    session_config.recovery.max_retries =
-        initial_resources.settings.merged.retry.enabled
-            ? initial_resources.settings.merged.retry.max_retries
-            : 0;
-  }
+  session_config.recovery.max_retries =
+      max_retries.value_or(initial_resources.settings.merged.retry.max_retries);
   if (!selection.model_key.empty() &&
       !(catalogless_mock && options.spec.model.empty())) {
     PIKE_TRY(impl->model_runtime->Catalog().SelectModel(selection.model_key));
     session_config.model = selection.model_key;
   }
   session_config.provider = selection.provider;
-  if (selection.thinking_level.has_value()) {
-    session_config.thinking = *selection.thinking_level;
-  }
+  session_config.explicit_model = !options.spec.model.empty();
+  session_config.thinking = options.spec.thinking.has_value()
+                                ? options.spec.thinking
+                                : selection.thinking_level;
+  // `--model name:level` names the level as plainly as `--thinking level`.
+  session_config.explicit_thinking =
+      options.spec.thinking.has_value() ||
+      (session_config.explicit_model && selection.thinking_level.has_value());
   session_config.cache_retention = options.spec.cache_retention;
   session_config.prompt_cache_scope = options.spec.prompt_cache_scope;
   session_config.execution_policy = options.spec.execution_policy.value_or(

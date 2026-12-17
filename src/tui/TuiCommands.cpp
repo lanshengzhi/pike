@@ -664,26 +664,33 @@ void TuiController::CycleModel(int delta) {
   Render();
 }
 
-void TuiController::ApplyModelThinkingOverrideAfterSwitch(
-    std::string_view chosen_provider, const std::string& model_id,
-    const std::optional<pike::ai::ModelInfo>& chosen_info) {
-  if (chosen_provider.empty()) return;
-  const auto& ovs = EffectiveSettings().tui.model_thinking_levels;
-  const auto it = ovs.find(MakeFullModelId(chosen_provider, model_id));
-  if (it == ovs.end()) return;
-  const auto parsed = pike::ai::ParseThinkingLevel(it->second);
-  if (!parsed) return;
-  const auto eff = chosen_info ? chosen_info->ClampThinking(*parsed) : *parsed;
-  if (channel_.Submit(pike::session::SessionCommand{
-          pike::session::SetThinkingLevel{.level = eff}})) {
-    SetTransientStatus(status_message_ + " (thinking=" +
-                       std::string{pike::ai::ThinkingLevelName(eff)} + ")");
-  }
+std::string TuiController::ProjectOverrideNote(const Patch& patch) const {
+  if (base_.resources.config_dir.empty()) return {};
+  const auto& now = base_.resources.settings;
+  std::string kept;
+  const auto check = [&](const auto& saved, const auto& configured,
+                         const auto& name) {
+    if (saved && configured != *saved) kept = name(configured);
+  };
+  const auto bool_name = [](bool v) { return v ? "true" : "false"; };
+  check(patch.auto_compaction_enabled, now.compaction.enabled, bool_name);
+  check(patch.auto_retry_enabled, now.retry.enabled, bool_name);
+  check(patch.steering_mode, now.steering_mode,
+        pike::config::QueueDeliveryModeName);
+  check(patch.follow_up_mode, now.follow_up_mode,
+        pike::config::QueueDeliveryModeName);
+  check(patch.default_thinking, now.default_thinking.value_or("off"),
+        [](const std::string& level) { return level; });
+  return kept.empty()
+             ? kept
+             : " (saved; this project's config keeps new sessions at " + kept +
+                   ")";
 }
 
 void TuiController::SelectModelImpl(std::string_view provider,
                                     const std::string& model_id,
                                     bool save_default) {
+  const std::string previous_thinking = base_.thinking_level;
   if (SubmitCmd(pike::session::SwitchModel{.model = model_id})) {
     auto info = CurrentModelInfo();
     std::string prov =
@@ -701,10 +708,12 @@ void TuiController::SelectModelImpl(std::string_view provider,
         }
       }
     }
-    SetTransientStatus(save_default
-                           ? ("model=" + model_id + " (saved as default)")
-                           : ("model=" + model_id));
-    ApplyModelThinkingOverrideAfterSwitch(prov, model_id, info);
+    std::string msg = "model=" + model_id;
+    if (save_default) msg += " (saved as default)";
+    if (base_.thinking_level != previous_thinking) {
+      msg += " (thinking=" + base_.thinking_level + ")";
+    }
+    SetTransientStatus(std::move(msg));
     if (save_default) {
       Patch patch;
       patch.default_provider = prov;
@@ -738,18 +747,21 @@ void TuiController::SaveDefaultThinking(pike::ai::ThinkingLevel level) {
   const bool has_ov =
       !key.empty() &&
       EffectiveSettings().tui.model_thinking_levels.contains(key);
-  SetTransientStatus("thinking=" + name + " (saved as default)");
   Patch patch;
   if (has_ov)
     patch.model_thinking_levels.emplace(key, name);
   else
     patch.default_thinking = name;
-  (void)PersistSettings(std::move(patch), [&]() {
-    if (has_ov)
-      local_settings_.tui.model_thinking_levels[key] = name;
-    else
-      local_settings_.default_thinking = name;
-  });
+  if (PersistSettings(patch, [&]() {
+        if (has_ov)
+          local_settings_.tui.model_thinking_levels[key] = name;
+        else
+          local_settings_.default_thinking = name;
+      })) {
+    const std::string note = ProjectOverrideNote(patch);
+    SetTransientStatus("thinking=" + name +
+                       (note.empty() ? " (saved as default)" : note));
+  }
   Render();
 }
 
@@ -1649,6 +1661,7 @@ void TuiController::CycleSettingItem(const std::string& key) {
       })) {
     return Render();
   }
+  out.status += ProjectOverrideNote(out.patch);
   if (out.apply_post) out.apply_post();
   if (out.patch.show_terminal_progress) UpdateProgramStatus();
   if (out.header) RefreshStartupHeader();

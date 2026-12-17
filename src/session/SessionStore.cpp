@@ -1770,7 +1770,7 @@ SessionContextSettings ConversationHistory::ContextSettings() const {
   for (const HistoryEntry* entry : ActiveLineage()) {
     if (const auto* t =
             std::get_if<ThinkingLevelChangeRecord>(entry->record.get())) {
-      settings.thinking_level = t->thinking_level;
+      settings.ApplyThinkingChange(*t);
     } else if (const auto* mc =
                    std::get_if<ModelChangeRecord>(entry->record.get())) {
       if (!mc->provider.empty()) {
@@ -1787,7 +1787,8 @@ SessionContextSettings ConversationHistory::ContextSettings() const {
       if (!a->model.empty()) {
         settings.model_id = a->model;
       }
-      if (!a->thinking_level.empty()) {
+      if (!a->thinking_level.empty() &&
+          settings.chosen_thinking_level.empty()) {
         settings.thinking_level = a->thinking_level;
       }
     }

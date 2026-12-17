@@ -705,7 +705,8 @@ TEST_CASE(
     CHECK(lazy_snap.session_name == "initial-title");
     CHECK(lazy_snap.provider == "anthropic");
     CHECK(lazy_snap.model == "claude-sonnet-4");
-    CHECK(lazy_snap.thinking_level == "high");
+    // The change record outranks the level a later assistant turn ran at.
+    CHECK(lazy_snap.thinking_level == "low");
     CHECK(lazy_snap.active_cursor == "a_after");
     REQUIRE(lazy_snap.labels.size() == 1U);
     CHECK(lazy_snap.labels[0].target_id == "g0");

@@ -381,8 +381,7 @@ class ModelRuntime {
         const SelectionSpec& spec) const;
     [[nodiscard]] std::vector<ScopedModel> ScopedModels() const;
     [[nodiscard]] std::optional<ModelCyclePlan> PlanModelCycle(
-        std::string_view active_model, ThinkingLevel active_thinking,
-        bool backward = false) const;
+        std::string_view active_model, bool backward = false) const;
     [[nodiscard]] std::optional<ThinkingLevel> PlanThinkingCycle(
         std::string_view active_model, ThinkingLevel active_thinking) const;
 

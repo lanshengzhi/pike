@@ -147,7 +147,11 @@ struct ModelChangeRecord {
 
 struct ThinkingLevelChangeRecord {
   static constexpr std::string_view kKind = "thinking_level_change";
+  // Level in effect, already clamped to the active model.
   std::string thinking_level{};
+  // Level the user chose, when the active model or its own setting made
+  // `thinking_level` differ. Restored by the next model that supports it.
+  std::string requested_level{};
   bool operator==(const ThinkingLevelChangeRecord&) const = default;
 };
 

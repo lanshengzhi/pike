@@ -260,6 +260,10 @@ struct LoadedSettings {
   std::string project_path{};
   bool project_loaded{false};
   std::vector<ResourceDiagnostic> diagnostics{};
+  // Documents the values above were decoded from (empty when absent), kept so
+  // `ApplyUserSettingsPatch` can change a patch's keys and nothing else.
+  std::string user_json{};
+  std::string project_json{};
 };
 
 // Reads user `<config_dir>/config.json` and (when `project_trusted == true`)
@@ -323,5 +327,10 @@ struct UserSettingsPatch {
 
 [[nodiscard]] pike::Status UpdateUserSettings(std::string_view config_dir,
                                               const UserSettingsPatch& patch);
+
+// `loaded` as it would read had its user file contained `patch`. Never touches
+// disk, so edits made to either file since `loaded` was read stay invisible.
+[[nodiscard]] LoadedSettings ApplyUserSettingsPatch(
+    const LoadedSettings& loaded, const UserSettingsPatch& patch);
 
 }  // namespace pike::config

@@ -57,6 +57,14 @@ Routine `daemon_attach` connections can stay lightweight on `metadata_only` and 
 - `tool_rules` keys are tool names; an explicit rule replaces the per-category disposition for that tool. A multi-file call is also judged as the single-file tools it acts as: `read_many` as `read`, `edit_many` entries with `edits` as `edit`, and `edit_many` entries with `content` as `write`. Rules named `read_many` / `edit_many` still apply, the strictest result wins (`deny` > `ask` > `allow`), and absent rules do not take part. For example, `{"edit": "deny", "edit_many": "allow"}` denies every `edit_many` call that carries `edits`.
 - Every root is canonicalized via `realpath` (invalid roots fail closed). Read tools (`read`, `grep`, `find`, `ls`, `read_many`) targeting paths inside `extra_read_roots` evaluate as `read_workspace`, while write/edit tools (`write`, `edit`, `edit_many`) targeting paths only in `extra_read_roots` (outside `cwd` and `extra_roots`) still evaluate as `edit_outside_workspace`.
 
+## Session Settings (`ADR-0012`)
+
+- **One event**: `session_settings_changed` is the only patch that reports a change to `provider`, `model`, `thinking_level`, `cache_retention`, `prompt_cache_scope`, `steering_mode`, `follow_up_mode`, `auto_compaction_enabled`, or `auto_retry_enabled` on its own. It carries only the fields that changed. `branch_switched` and `session_replaced` still carry the model and thinking level they move to, as do `model_change` and `thinking_level_change` records.
+- `resources_reloaded` reports files on disk and no longer carries or implies these values. A host that derived them from `resources_reloaded.resources.settings` must read `session_settings_changed` instead.
+- `set_auto_retry`, `set_auto_compaction`, `set_queue_mode`, and `set_cache_policy` affect this session only. They survive `reload`, outrank `config.json`, and never write to it. They are not stored in history and end with the session: after `new_session`, `resume_session`, `fork_session`, `clone_session`, or `import_session`, the values come from `config.json` again and a `session_settings_changed` patch reports any difference.
+- `thinking_level` is always the level in effect, clamped to the active model. A `thinking_level_change` record adds `requested_level` when the user asked for a different one; the next model that supports it gets it back.
+- When a session is opened with an existing history, `session_spec.model` and `session_spec.thinking` win over that history. Omit them to continue with what the history recorded.
+
 ## Structured Skills and Headless Slash Command Registry (`ADR-0009`)
 
 - Legacy `enable_skill_commands` and `/skill:<name>` prefix expansion are removed.
