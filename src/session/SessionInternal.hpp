@@ -10,6 +10,7 @@
 #include "pike/session/RunOutcome.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/session/SessionSettings.hpp"
 #include "pike/support/ActiveTaskSlot.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
@@ -72,43 +73,28 @@ struct DeferredPrefixIndex {
   std::vector<DeferredLineRef> entries{};
 };
 
-struct SessionContextSettings {
-  std::string provider{};
-  std::string model_id{};
-  // Level in effect at the end of the branch; empty when none was recorded.
-  std::string thinking_level{};
-  // Level the user chose; empty when the branch has no change record. A change
-  // record outranks assistant turns, which only report the level they ran at
-  // (a turn can commit after the user already picked another level).
-  std::string chosen_thinking_level{};
-
-  void ApplyThinkingChange(const ThinkingLevelChangeRecord& change) {
-    thinking_level = change.thinking_level;
-    chosen_thinking_level = !change.requested_level.empty()
-                                ? change.requested_level
-                                : change.thinking_level;
+// Folds history records, newest first, into what their branch recorded.
+class BranchSettingsScan {
+ public:
+  void Visit(const ConversationRecord& record);
+  // No older record can add anything.
+  [[nodiscard]] bool Done() const noexcept {
+    return HasModel() && found_thinking_change_;
   }
-};
+  // Only an older `ThinkingLevelChangeRecord` can still add something.
+  [[nodiscard]] bool NeedsOnlyThinkingChange() const noexcept {
+    return HasModel() && !found_.thinking_level.empty();
+  }
+  // Fills what is still missing from `older`, the records before the scan.
+  [[nodiscard]] BranchSettings Finish(const BranchSettings& older = {}) const;
 
-// Values set for this session only. They outrank `config.json`, survive
-// `/reload`, and are never written to disk or history.
-struct SettingOverrides {
-  std::optional<bool> auto_compaction{};
-  std::optional<bool> auto_retry{};
-  std::optional<pike::config::QueueDeliveryMode> steering_mode{};
-  std::optional<pike::config::QueueDeliveryMode> follow_up_mode{};
-};
+ private:
+  [[nodiscard]] bool HasModel() const noexcept {
+    return !found_.provider.empty() && !found_.model.empty();
+  }
 
-struct ThinkingState {
-  // What the user chose. Kept across model switches, so a level that one model
-  // cannot reach comes back with the next model that can.
-  std::optional<pike::ai::ThinkingLevel> chosen{};
-  // What the active model should run at, before clamping to what it supports.
-  pike::ai::ThinkingLevel target{pike::ai::ThinkingLevel::kOff};
-  // What requests use and the Read Model shows.
-  pike::ai::ThinkingLevel effective{pike::ai::ThinkingLevel::kOff};
-  // True until history records `chosen`; the next Prompt Run commits it.
-  bool unrecorded{false};
+  BranchSettings found_{};
+  bool found_thinking_change_{false};
 };
 
 struct SessionSnapshot {
@@ -118,7 +104,7 @@ struct SessionSnapshot {
   std::size_t unsupported_record_count{0};
   bool has_deferred_prefix{false};
   DeferredPrefixIndex deferred_index{};
-  std::optional<SessionContextSettings> deferred_context_settings{};
+  std::optional<BranchSettings> deferred_context_settings{};
   std::uint64_t deferred_compaction_count{0};
 };
 
@@ -393,7 +379,7 @@ class ConversationHistory {
       std::string_view from_id) const;
   [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
   [[nodiscard]] std::map<std::string, std::string> CollectCodemodeStore() const;
-  [[nodiscard]] SessionContextSettings ContextSettings() const;
+  [[nodiscard]] BranchSettings RecordedSettings() const;
   [[nodiscard]] std::uint64_t CompactionCount() const;
   [[nodiscard]] const std::vector<HistoryEntry>& entries() const noexcept {
     return entries_;
@@ -422,7 +408,7 @@ class ConversationHistory {
   std::size_t unsupported_record_count_{0};
   bool has_deferred_prefix_{false};
   DeferredPrefixIndex deferred_index_{};
-  std::optional<SessionContextSettings> deferred_context_settings_{};
+  std::optional<BranchSettings> deferred_context_settings_{};
   std::uint64_t deferred_compaction_count_{0};
   std::unordered_map<std::string, std::size_t, TransparentStringHash,
                      std::equal_to<>>
@@ -640,10 +626,6 @@ struct SessionCoordinator::Impl {
        SessionCoordinator::Config cfg);
   ~Impl();
 
-  [[nodiscard]] CompactionConfig EffectiveCompactionConfig() const;
-  [[nodiscard]] pike::ai::CacheRetention EffectiveCacheRetention()
-      const noexcept;
-  [[nodiscard]] pike::ai::PromptCacheScope EffectivePromptCacheScope() const;
   [[nodiscard]] std::string EffectiveWorkspaceSystemSuffix();
   [[nodiscard]] bool IsInterruptRequested() const noexcept {
     return broker.State().interrupt_requested;
@@ -697,18 +679,12 @@ struct SessionCoordinator::Impl {
   void EnsureResourceLoader();
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
-  // Re-derives provider, model, and thinking from the active branch. With
-  // `launching`, a model or level named at launch outranks the branch.
-  void RestoreSettingsFromHistory(bool launching = false);
   [[nodiscard]] RetryPolicySource LiveRetryPolicy() const;
-  // The thinking choice still missing from history, if any.
-  [[nodiscard]] std::optional<ThinkingLevelChangeRecord>
-  UnrecordedThinkingChoice() const;
-  // Settings whose effective value differs from the Read Model.
-  [[nodiscard]] SessionSettingsChanged SettingsDelta() const;
-  // Publishes `SettingsDelta()` plus what it affects: the unknown-window
-  // diagnostic and turn telemetry.
-  void PublishSettingsIfChanged();
+  // Publishes the current values of `changed` plus what they affect: the
+  // unknown-window diagnostic and turn telemetry.
+  void PublishSettings(const SettingsDelta& changed);
+  // For commands that change settings and nothing else.
+  Result<void> ApplyAndPublish(const SettingsChange& change);
   void PublishUnknownContextDiagnosticIfChanged();
   [[nodiscard]] TurnTelemetryOptions BuildTurnTelemetryOptions(
       std::optional<pike::ai::CacheRetention> retention_override =
@@ -778,8 +754,8 @@ struct SessionCoordinator::Impl {
   // Publishes the new settings in one patch before their history records, so no
   // subscriber sees a new model beside the old thinking level.
   Result<void> PublishSettingsThenCommit(
+      const SettingsDelta& changed,
       std::span<const ConversationRecord> records);
-  Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
   Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
   Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
   pike::AsyncOp StartToolApproval(
@@ -808,9 +784,6 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitManageMcp(const ManageMcp& command);
   Result<void> SubmitReconcileMcpServers(const ReconcileMcpServers& command);
   void StartNextReconcile();
-  Result<void> SubmitSettingOverrides(const SettingOverrides& changes);
-  // Session commands apply to one session; the next one starts without them.
-  void DropSessionOverrides();
   Result<void> SubmitUpdateUserSettings(const UpdateUserSettings& command);
   static void FinalizeUserBash(pike::WeakHandle<Impl> weak,
                                UserBashRecord record,
@@ -826,14 +799,9 @@ struct SessionCoordinator::Impl {
   pike::LifetimeOwner<SessionCoordinator> coordinator_lifetime{nullptr};
   pike::ai::CatalogSubscription catalog_subscription{};
   SessionCoordinator::Config config;
-  std::string baseline_provider{};
-  std::string baseline_model{};
-  ThinkingState thinking{};
-  SettingOverrides setting_overrides{};
-  // What the session was launched with, for the next session in this process.
-  SettingOverrides launch_settings{};
-  std::optional<pike::ai::CacheRetention> launch_cache_retention{};
-  std::optional<pike::ai::PromptCacheScope> launch_prompt_cache_scope{};
+  // Every read of a setting goes through here; the same fields in `config` are
+  // only the launch input.
+  SessionSettings settings;
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
   std::vector<std::string> active_disabled_skills{};

@@ -9,6 +9,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/session/SessionSettings.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
@@ -153,19 +154,6 @@ class ReadModelSubscription {
 
   pike::WeakHandle<SessionCoordinator> owner_{};
   std::uint64_t id_{0};
-};
-
-// Structured recovery budgets and reactor backoff policy for one Prompt Run.
-// Decisions inspect only ErrorCode and
-// structured Error fields, never human-readable message text.
-struct RecoveryConfig {
-  std::uint32_t max_retries{4};
-  std::uint32_t max_compactions{2};
-  std::chrono::milliseconds base_retry_delay{250};
-  std::chrono::milliseconds max_retry_delay{8000};
-  // How often the retry countdown is projected into the Read Model while the
-  // reactor waits for the backoff timer.
-  std::chrono::milliseconds countdown_tick{100};
 };
 
 enum class SessionMcpMode : std::uint8_t {

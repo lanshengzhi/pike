@@ -409,17 +409,18 @@ struct StreamedTurn {
   }
 };
 
-AssistantTurnRecord BuildAssistantTurnRecord(
-    const SessionCoordinator::Config& cfg, const StreamedTurn& turn,
-    pike::ai::ThinkingLevel thinking, std::string_view stop_reason,
-    std::string error_message = {}) {
+AssistantTurnRecord BuildAssistantTurnRecord(const EffectiveSettings& settings,
+                                             const StreamedTurn& turn,
+                                             pike::ai::ThinkingLevel thinking,
+                                             std::string_view stop_reason,
+                                             std::string error_message = {}) {
   AssistantTurnRecord rec{
       .text = turn.text,
       .text_signature = turn.text_signature,
       .reasoning = turn.reasoning,
       .reasoning_signature = turn.signature,
-      .provider = cfg.provider,
-      .model = cfg.model,
+      .provider = settings.provider,
+      .model = settings.model,
       .thinking_level = std::string{pike::ai::ThinkingLevelName(thinking)},
       .usage = turn.usage,
       .stop_reason = std::string{stop_reason},
@@ -524,10 +525,10 @@ struct SessionCoordinator::Impl::PromptRun
   // Read at every decision rather than captured at the start of the run, so a
   // setting changed mid-run applies to the next one.
   static RecoveryConfig Recovery(const Host& host) {
-    return detail::NormalizeRecoveryConfig(host.config.recovery);
+    return detail::NormalizeRecoveryConfig(host.settings.Effective().recovery);
   }
   static ContextCompaction Compaction(const Host& host) {
-    return ContextCompaction{host.EffectiveCompactionConfig()};
+    return ContextCompaction{host.settings.Effective().compaction};
   }
 
   pike::Status CommitSingle(Host& host, const ConversationRecord& record) {
@@ -550,9 +551,9 @@ struct SessionCoordinator::Impl::PromptRun
       delta_slot = batch.size();
       batch.push_back(*pending_delta);
     }
-    const auto thinking_choice = host.UnrecordedThinkingChoice();
-    if (thinking_choice) {
-      batch.push_back(*thinking_choice);
+    const bool records_thinking = host.settings.ThinkingUnrecorded();
+    if (records_thinking) {
+      batch.push_back(host.settings.ThinkingRecord());
     }
     if (prompt_pending && prompt_record) {
       includes_prompt = true;
@@ -571,8 +572,8 @@ struct SessionCoordinator::Impl::PromptRun
     if (!host_handle.Alive()) {
       return pike::Ok();
     }
-    if (thinking_choice) {
-      host.thinking.unrecorded = false;
+    if (records_thinking) {
+      host.settings.MarkThinkingRecorded();
     }
     if (genesis_slot) {
       pending_genesis.reset();
@@ -718,9 +719,9 @@ struct SessionCoordinator::Impl::PromptRun
         .fallback_tools = host.pipeline.ToolSchemas(),
         .session_id = std::string{host.history.session_id()},
         .system_suffix = host.EffectiveWorkspaceSystemSuffix(),
-        .cache_retention = host.EffectiveCacheRetention(),
-        .cache_scope = host.EffectivePromptCacheScope(),
-        .cache_scope_override = host.EffectivePromptCacheScope(),
+        .cache_retention = host.settings.Effective().cache_retention,
+        .cache_scope = host.settings.Effective().prompt_cache_scope,
+        .cache_scope_override = host.settings.Effective().prompt_cache_scope,
         .read_media_blob =
             [&host](std::string_view sha256) {
               return host.ReadMediaBlob(sha256);
@@ -729,7 +730,8 @@ struct SessionCoordinator::Impl::PromptRun
             [&host](std::string_view sha256) {
               return host.ReadMediaBlobBase64(sha256);
             },
-        .active_model = host.models.Catalog().ResolveModel(host.config.model),
+        .active_model =
+            host.models.Catalog().ResolveModel(host.settings.Effective().model),
         .active_protocol = host.ActiveProviderProtocol(),
         .media_notices = media_notices,
     };
@@ -738,12 +740,12 @@ struct SessionCoordinator::Impl::PromptRun
       auto staged = host.history.ActiveRecords();
       staged.insert(staged.end(), extra.begin(), extra.end());
       req = compiler.Compile(host.config.system_prompt, staged,
-                             host.config.model, opts);
+                             host.settings.Effective().model, opts);
     } else {
       req = compiler.Compile(host.config.system_prompt, host.history,
-                             host.config.model, opts);
+                             host.settings.Effective().model, opts);
     }
-    req.thinking = host.thinking.effective;
+    req.thinking = host.settings.Effective().thinking;
     const ContextCompaction compaction = Compaction(host);
     const std::size_t est_tokens =
         std::max(compaction.EstimateContextTokens(host.history, extra, req),
@@ -772,13 +774,13 @@ struct SessionCoordinator::Impl::PromptRun
       return d;
     }
     if (error.code == pike::ErrorCode::kContextLengthExceeded) {
-      if (host.config.compaction.enabled &&
+      if (host.settings.Effective().compaction.enabled &&
           compactions_used < recovery_config.max_compactions) {
         d.action = prun_detail::RecoveryAction::kCompact;
       }
       return d;
     }
-    if (host.config.auto_retry_enabled &&
+    if (host.settings.Effective().auto_retry &&
         detail::IsTransientError(error.code) &&
         retries_used < recovery_config.max_retries) {
       d.action = prun_detail::RecoveryAction::kRetry;
@@ -804,11 +806,11 @@ struct SessionCoordinator::Impl::PromptRun
     auto self = shared_from_this();
     const bool will_retry = will_retry_override.value_or(reason == "overflow");
     co_return co_await RunCompactionCommit(
-        host->EffectiveCompactionConfig(), host->history,
+        host->settings.Effective().compaction, host->history,
         host->models.Inference(),
         {.reason = std::move(reason),
-         .provider = host->config.provider,
-         .model = host->config.model,
+         .provider = host->settings.Effective().provider,
+         .model = host->settings.Effective().model,
          .system_prompt = host->config.system_prompt,
          .fallback_tools = host->pipeline.ToolSchemas(),
          .force = force,
@@ -1021,8 +1023,9 @@ struct SessionCoordinator::Impl::PromptRun
         co_return false;
       }
       if (stream_st) {
-        const CompactionConfig ccfg = host->EffectiveCompactionConfig();
-        if (streamed.tool_calls.empty() && host->config.compaction.enabled &&
+        const CompactionConfig ccfg = host->settings.Effective().compaction;
+        if (streamed.tool_calls.empty() &&
+            host->settings.Effective().compaction.enabled &&
             compactions_used < Recovery(*host).max_compactions &&
             prun_detail::IsRecoverableLengthStop(
                 streamed, ccfg.context_window_tokens, ccfg.max_output_tokens)) {
@@ -1202,7 +1205,7 @@ struct SessionCoordinator::Impl::PromptRun
   pike::Task<bool> MaybeSilentOverflowCompact(bool silent_overflow) {
     Host* host = host_handle.Get();
     if (!host || finished || !silent_overflow ||
-        !host->config.compaction.enabled ||
+        !host->settings.Effective().compaction.enabled ||
         compactions_used >= Recovery(*host).max_compactions) {
       co_return true;
     }
@@ -1370,11 +1373,13 @@ struct SessionCoordinator::Impl::PromptRun
 
       retries_used = 0;
       const bool silent_overflow = prun_detail::IsSilentOverflow(
-          streamed, host->EffectiveCompactionConfig().context_window_tokens);
+          streamed,
+          host->settings.Effective().compaction.context_window_tokens);
       const auto fr = streamed.finish_reason;
       const auto committed =
           Commit(*host, prun_detail::BuildAssistantTurnRecord(
-                            host->config, streamed, current_request.thinking,
+                            host->settings.Effective(), streamed,
+                            current_request.thinking,
                             FormatStopReason(fr, RunOutcome::kCompleted)));
       if (!committed) {
         Finish(*host, std::unexpected(committed.error()));
@@ -1475,12 +1480,13 @@ struct SessionCoordinator::Impl::PromptRun
       if (should_commit_terminal) {
         const auto eff_thinking = !current_request.messages.empty()
                                       ? current_request.thinking
-                                      : host.thinking.effective;
-        (void)Commit(host, prun_detail::BuildAssistantTurnRecord(
-                               host.config, streamed, eff_thinking,
-                               FormatStopReason(finish_patch.finish_reason,
-                                                finish_patch.outcome),
-                               finish_patch.error_message));
+                                      : host.settings.Effective().thinking;
+        (void)Commit(host,
+                     prun_detail::BuildAssistantTurnRecord(
+                         host.settings.Effective(), streamed, eff_thinking,
+                         FormatStopReason(finish_patch.finish_reason,
+                                          finish_patch.outcome),
+                         finish_patch.error_message));
       }
     }
     finish_patch.turn_id = turn_id;

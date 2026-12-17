@@ -494,4 +494,38 @@ TEST_CASE("Session settings: an unknown model has an unknown window") {
   CHECK(HasCompactionWarning(*c));
 }
 
+TEST_CASE("Session settings: `Apply` reports exactly what moved") {
+  const SettingsRig rig{"{}"};
+  SessionSettings settings{
+      rig.models, {.provider = "mock", .model = "big", .thinking = kHigh}};
+  const auto apply = [&](const SettingsChange& change) {
+    return settings.Apply(change);
+  };
+
+  CHECK(apply(SetAutoRetry{.enabled = false}) ==
+        SettingsDelta{.auto_retry = true});
+  CHECK(apply(SetAutoRetry{.enabled = false}) == SettingsDelta{});
+
+  // One switch moves the model and the level it clamps.
+  CHECK(apply(ModelSwitched{.model = "small"}) ==
+        SettingsDelta{.model = true, .thinking = true});
+  CHECK(settings.Effective().thinking == kLow);
+  CHECK(settings.Effective().compaction.context_window_tokens == 64000);
+
+  // The choice changes, but this model already runs at its ceiling.
+  CHECK(apply(SetThinkingLevel{.level = ThinkingLevel::kMedium}) ==
+        SettingsDelta{});
+  CHECK(settings.ThinkingUnrecorded());
+  CHECK(settings.ThinkingRecord().requested_level == "medium");
+
+  // Losing the model (a logout) leaves the level as it was.
+  CHECK(apply(ModelCleared{}) ==
+        SettingsDelta{.provider = true, .model = true});
+
+  CHECK(apply(HistoryOpened{}) == SettingsDelta{.provider = true,
+                                                .model = true,
+                                                .thinking = true,
+                                                .auto_retry = true});
+}
+
 }  // namespace

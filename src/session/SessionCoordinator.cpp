@@ -88,36 +88,25 @@ std::string JoinNonEmpty(const std::vector<std::string>& parts) {
   return out;
 }
 
-void ApplySettingsToConfig(SessionCoordinator::Config& config,
-                           const pike::config::Settings& merged) {
-  config.compaction.enabled = merged.compaction.enabled;
-  config.compaction.reserve_tokens = merged.compaction.reserve_tokens;
-  config.compaction.keep_recent_tokens = merged.compaction.keep_recent_tokens;
-  config.compaction.model_overrides = merged.compaction.model_overrides;
-  config.steering_mode = merged.steering_mode;
-  config.follow_up_mode = merged.follow_up_mode;
-  config.auto_retry_enabled = merged.retry.enabled;
-  config.recovery.max_retries =
-      config.env_recovery_max_retries.value_or(merged.retry.max_retries);
-  config.recovery.base_retry_delay =
-      std::chrono::milliseconds{merged.retry.base_delay_ms};
-  config.recovery.max_retry_delay =
-      std::chrono::milliseconds{merged.retry.max_agent_delay_ms};
-}
-
-void ApplyOverridesToConfig(SessionCoordinator::Config& config,
-                            const SettingOverrides& overrides) {
-  config.compaction.enabled =
-      overrides.auto_compaction.value_or(config.compaction.enabled);
-  config.auto_retry_enabled =
-      overrides.auto_retry.value_or(config.auto_retry_enabled);
-  config.steering_mode = overrides.steering_mode.value_or(config.steering_mode);
-  config.follow_up_mode =
-      overrides.follow_up_mode.value_or(config.follow_up_mode);
+LaunchSettings LaunchSettingsFrom(const SessionCoordinator::Config& config) {
+  return {.provider = config.provider,
+          .model = config.model,
+          .thinking = config.thinking,
+          .explicit_model = config.explicit_model,
+          .explicit_thinking = config.explicit_thinking,
+          .cache_retention = config.cache_retention,
+          .prompt_cache_scope = config.prompt_cache_scope,
+          .steering_mode = config.steering_mode,
+          .follow_up_mode = config.follow_up_mode,
+          .compaction = config.compaction,
+          .auto_retry = config.auto_retry_enabled,
+          .recovery = config.recovery,
+          .retry_budget = config.env_recovery_max_retries};
 }
 
 void RebuildSystemPromptForSnapshot(
-    SessionCoordinator::Config& config, const pike::ai::ModelRuntime& models,
+    SessionCoordinator::Config& config, const EffectiveSettings& settings,
+    const pike::ai::ModelRuntime& models,
     const pike::tools::ToolPipeline& pipeline,
     const pike::config::ResourceSnapshot& snapshot,
     std::string mcp_servers_section = {}) {
@@ -153,11 +142,11 @@ void RebuildSystemPromptForSnapshot(
       tool_guidelines.emplace(name, std::move(bullets));
     }
   }
-  std::string model_id = config.model;
+  std::string model_id = settings.model;
   std::string model_name;
-  std::string model_provider = config.provider;
-  if (!config.model.empty()) {
-    if (const auto info = models.Catalog().ResolveModel(config.model)) {
+  std::string model_provider = settings.provider;
+  if (!settings.model.empty()) {
+    if (const auto info = models.Catalog().ResolveModel(settings.model)) {
       if (!info->id.empty()) {
         model_id = info->id;
       }
@@ -268,21 +257,21 @@ ReadResources ProjectResources(
   };
 }
 
-void SyncUnknownContextWindowDiagnostic(
-    ReadResources& resources, const SessionCoordinator::Config& config) {
+void SyncUnknownContextWindowDiagnostic(ReadResources& resources,
+                                        const EffectiveSettings& settings) {
   std::erase_if(resources.diagnostics,
                 [](const pike::config::ResourceDiagnostic& d) {
                   return d.scope == "compaction";
                 });
-  if (!config.compaction.enabled || config.model.empty() ||
-      config.compaction.context_window_tokens > 0) {
+  if (!settings.compaction.enabled || settings.model.empty() ||
+      settings.compaction.context_window_tokens > 0) {
     return;
   }
-  std::string provider_label = config.provider;
+  std::string provider_label = settings.provider;
   if (provider_label.empty()) {
-    const std::size_t slash = config.model.find('/');
+    const std::size_t slash = settings.model.find('/');
     provider_label = (slash != std::string::npos && slash > 0)
-                         ? config.model.substr(0, slash)
+                         ? settings.model.substr(0, slash)
                          : "<name>";
   }
   resources.diagnostics.push_back({
@@ -292,106 +281,13 @@ void SyncUnknownContextWindowDiagnostic(
                   ? (resources.config_dir + "/config.json")
                   : "config.json",
       .message =
-          "Proactive compaction disabled for model '" + config.model +
+          "Proactive compaction disabled for model '" + settings.model +
           "': context_window is unknown (reactive overflow compaction remains "
           "active). Declare providers." +
           provider_label +
           ".models[].context_window in config.json to enable proactive "
           "compaction.",
   });
-}
-
-void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
-                                const pike::ai::ModelInfo& info) {
-  if (config.model.empty()) {
-    config.model = info.id;
-  }
-  if (!info.provider.empty()) {
-    config.provider = info.provider;
-  }
-  config.compaction.context_window_tokens =
-      info.context_window > 0 ? static_cast<std::size_t>(info.context_window)
-                              : 0;
-  config.compaction.max_output_tokens =
-      info.max_output_tokens > 0
-          ? static_cast<std::size_t>(info.max_output_tokens)
-          : 0;
-}
-
-void ClearModelWindow(SessionCoordinator::Config& config) {
-  config.compaction.context_window_tokens = 0;
-  config.compaction.max_output_tokens = 0;
-}
-
-// Refreshes provider and window from the catalog. A model the catalog does not
-// know has an unknown window, never the previous model's.
-void SyncModelMetadata(SessionCoordinator::Config& config,
-                       const pike::ai::ModelRuntime& models) {
-  ClearModelWindow(config);
-  if (config.model.empty()) {
-    return;
-  }
-  if (const auto info = models.Catalog().ResolveModel(config.model)) {
-    ApplyModelMetadataToConfig(config, *info);
-  }
-}
-
-ThinkingLevelChangeRecord MakeThinkingRecord(
-    const ThinkingState& thinking, pike::ai::ThinkingLevel default_level) {
-  ThinkingLevelChangeRecord record{
-      .thinking_level =
-          std::string{pike::ai::ThinkingLevelName(thinking.effective)}};
-  if (const auto chosen = thinking.chosen.value_or(default_level);
-      chosen != thinking.effective) {
-    record.requested_level = std::string{pike::ai::ThinkingLevelName(chosen)};
-  }
-  return record;
-}
-
-pike::ai::CacheRetention ResolveEffectiveCacheRetention(
-    const SessionCoordinator::Config& config,
-    const std::optional<pike::config::ResourceSnapshot>& resources) noexcept {
-  if (config.cache_retention.has_value()) {
-    return *config.cache_retention;
-  }
-  if (resources && resources->settings.merged.cache_retention) {
-    if (const auto parsed = pike::ai::ParseCacheRetention(
-            *resources->settings.merged.cache_retention)) {
-      return *parsed;
-    }
-  }
-  return pike::ai::CacheRetention::kShort;
-}
-
-pike::ai::PromptCacheScope ResolveEffectivePromptCacheScope(
-    const SessionCoordinator::Config& config,
-    const pike::ai::ModelRuntime& models,
-    const std::optional<pike::config::ResourceSnapshot>& resources) {
-  if (config.prompt_cache_scope.has_value()) {
-    return *config.prompt_cache_scope;
-  }
-  if (!resources) {
-    return models.Catalog().PromptCacheScopeFor(config.model, config.provider);
-  }
-  // The catalog keeps the scopes `config.json` had at startup, so the current
-  // file answers first and the catalog only supplies the provider's default.
-  const pike::config::Settings& merged = resources->settings.merged;
-  const auto info = models.Catalog().ResolveModel(config.model);
-  const auto it = merged.providers.find(
-      info && !info->provider.empty() ? info->provider : config.provider);
-  for (const auto& configured :
-       {it != merged.providers.end() ? it->second.prompt_cache_scope
-                                     : std::optional<std::string>{},
-        merged.prompt_cache_scope}) {
-    if (!configured) {
-      continue;
-    }
-    if (const auto parsed = pike::ai::ParsePromptCacheScope(*configured)) {
-      return *parsed;
-    }
-  }
-  return models.Catalog().DefaultPromptCacheScopeFor(config.model,
-                                                     config.provider);
 }
 
 std::optional<std::string> LatestActiveLineageTurnId(
@@ -407,159 +303,24 @@ std::optional<std::string> LatestActiveLineageTurnId(
 }
 
 TurnTelemetryOptions ResolveTelemetryOptions(
-    const SessionCoordinator::Config& config,
-    const pike::ai::ModelRuntime& models,
-    const std::optional<pike::config::ResourceSnapshot>& resources,
+    const EffectiveSettings& settings, const pike::ai::ModelRuntime& models,
     std::optional<pike::ai::CacheRetention> retention_override) {
-  const auto info = models.Catalog().ResolveModel(config.model);
-  std::string provider = config.provider;
-  std::string model_id = config.model;
-  if (info) {
-    if (!info->provider.empty()) {
-      provider = info->provider;
-    }
-    if (!info->id.empty()) {
-      model_id = info->id;
-    }
-  }
+  const auto info = models.Catalog().ResolveModel(settings.model);
+  const std::string& provider =
+      info && !info->provider.empty() ? info->provider : settings.provider;
   std::optional<pike::ai::ProviderProtocol> protocol;
   if (!provider.empty()) {
     if (const auto st = models.Catalog().FindProvider(provider)) {
       protocol = st->protocol;
     }
   }
-  const CompactionConfig eff_comp =
-      config.compaction.ResolvedForModel(provider, model_id);
   return TurnTelemetryOptions{
       .active_model = info,
       .protocol = protocol,
-      .cache_retention = retention_override.value_or(
-          ResolveEffectiveCacheRetention(config, resources)),
-      .reserve_tokens = eff_comp.reserve_tokens,
-      .auto_compaction_enabled = eff_comp.enabled,
+      .cache_retention = retention_override.value_or(settings.cache_retention),
+      .reserve_tokens = settings.compaction.reserve_tokens,
+      .auto_compaction_enabled = settings.compaction.enabled,
   };
-}
-
-pike::ai::ThinkingLevel DefaultThinking(
-    const std::optional<pike::config::ResourceSnapshot>& resources) {
-  if (!resources || !resources->settings.merged.default_thinking) {
-    return pike::ai::ThinkingLevel::kOff;
-  }
-  return pike::ai::ParseThinkingLevel(
-             *resources->settings.merged.default_thinking)
-      .value_or(pike::ai::ThinkingLevel::kOff);
-}
-
-// The active model's entry in `tui.model_thinking_levels`.
-std::optional<pike::ai::ThinkingLevel> ModelThinking(
-    const SessionCoordinator::Config& config,
-    const pike::ai::ModelRuntime& models,
-    const std::optional<pike::config::ResourceSnapshot>& resources) {
-  if (!resources) {
-    return std::nullopt;
-  }
-  const auto& levels = resources->settings.merged.tui.model_thinking_levels;
-  if (levels.empty()) {
-    return std::nullopt;
-  }
-  const auto info = models.Catalog().ResolveModel(config.model);
-  const auto it = levels.find(info ? info->provider + "/" + info->id
-                                   : config.provider + "/" + config.model);
-  return it != levels.end() ? pike::ai::ParseThinkingLevel(it->second)
-                            : std::nullopt;
-}
-
-void ClampThinkingToModel(ThinkingState& thinking,
-                          const SessionCoordinator::Config& config,
-                          const pike::ai::ModelRuntime& models) {
-  const auto info = models.Catalog().ResolveModel(config.model);
-  thinking.effective =
-      info ? info->ClampThinking(thinking.target) : thinking.target;
-}
-
-// Thinking for a model the session just moved to.
-void ResolveThinkingForNewModel(
-    ThinkingState& thinking, const SessionCoordinator::Config& config,
-    const pike::ai::ModelRuntime& models,
-    const std::optional<pike::config::ResourceSnapshot>& resources,
-    std::optional<pike::ai::ThinkingLevel> scoped = std::nullopt) {
-  if (!scoped) {
-    scoped = ModelThinking(config, models, resources);
-  }
-  thinking.target =
-      scoped ? *scoped : thinking.chosen.value_or(DefaultThinking(resources));
-  ClampThinkingToModel(thinking, config, models);
-}
-
-// Thinking for a branch: what it recorded, else the launch level, else the
-// configured default.
-ThinkingState ThinkingFromHistory(
-    const SessionContextSettings& ctx, const SessionCoordinator::Config& config,
-    const pike::ai::ModelRuntime& models,
-    const std::optional<pike::config::ResourceSnapshot>& resources) {
-  ThinkingState out;
-  out.chosen = pike::ai::ParseThinkingLevel(ctx.chosen_thinking_level);
-  if (const auto recorded = pike::ai::ParseThinkingLevel(ctx.thinking_level)) {
-    out.target = *recorded;
-  } else if (config.thinking) {
-    out.chosen = out.target = *config.thinking;
-    out.unrecorded = true;
-  } else {
-    ResolveThinkingForNewModel(out, config, models, resources);
-  }
-  ClampThinkingToModel(out, config, models);
-  return out;
-}
-
-bool IsSameModel(const pike::ai::ModelRuntime& models, const std::string& a,
-                 const std::string& b) {
-  if (a == b) {
-    return true;
-  }
-  const auto left = models.Catalog().ResolveModel(a);
-  const auto right = models.Catalog().ResolveModel(b);
-  return left && right && left->id == right->id &&
-         left->provider == right->provider;
-}
-
-struct LaunchValues {
-  const std::string& provider;
-  const std::string& model;
-  // A model or level named at launch outranks the history.
-  bool explicit_choices{false};
-};
-
-// Moves `config` to the provider and model a branch recorded, or to the launch
-// ones, and returns the thinking that goes with them.
-ThinkingState RestoreSettings(
-    SessionCoordinator::Config& config, const SessionContextSettings& ctx,
-    const LaunchValues& launch, const pike::ai::ModelRuntime& models,
-    const std::optional<pike::config::ResourceSnapshot>& resources) {
-  const bool keep_launch_model =
-      launch.explicit_choices && config.explicit_model && !launch.model.empty();
-  const auto pick = [&](const std::string& recorded,
-                        const std::string& launched) {
-    return keep_launch_model || recorded.empty() ? launched : recorded;
-  };
-  const std::string previous_model =
-      std::exchange(config.model, pick(ctx.model_id, launch.model));
-  config.provider = pick(ctx.provider, launch.provider);
-  if (const auto info = models.Catalog().ResolveModel(config.model)) {
-    ApplyModelMetadataToConfig(config, *info);
-  } else if (config.model != previous_model) {
-    ClearModelWindow(config);
-  }
-  ThinkingState thinking = ThinkingFromHistory(ctx, config, models, resources);
-  if (launch.explicit_choices && config.explicit_thinking && config.thinking) {
-    thinking.chosen = thinking.target = *config.thinking;
-    ClampThinkingToModel(thinking, config, models);
-    thinking.unrecorded = true;
-  } else if (keep_launch_model && !ctx.model_id.empty() &&
-             !IsSameModel(models, ctx.model_id, config.model)) {
-    ResolveThinkingForNewModel(thinking, config, models, resources);
-    thinking.unrecorded = true;
-  }
-  return thinking;
 }
 
 ReadModelBase BuildInitialReadModel(
@@ -568,18 +329,13 @@ ReadModelBase BuildInitialReadModel(
     const JsonlSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources,
-    std::string& baseline_provider, std::string& baseline_model,
-    ThinkingState& thinking) {
+    SessionSettings& settings) {
   if (config.mcp.mode != SessionMcpMode::kDisabled) {
     // Keep `tool_search` + `tool_call` available in turn-1 Session Genesis on
     // MCP-capable sessions even if 0 servers connect initially (e.g., timeout,
     // undecided `.pike/mcp.json`, or later `reconcile_mcp_servers`).
     pipeline.ApplyMcpAutoActivation(true, /*respect_allowlist=*/true);
   }
-  if (const auto info = models.Catalog().ResolveModel(config.model)) {
-    ApplyModelMetadataToConfig(config, *info);
-  }
-
   if (config.resources) {
     pike::config::ResourceLoaderOptions opts = *config.resources;
     if (!history.cwd().empty() && opts.cwd != history.cwd()) {
@@ -595,8 +351,7 @@ ReadModelBase BuildInitialReadModel(
     }
     config.initial_resources.reset();
     if (snapshot) {
-      ApplySettingsToConfig(config, snapshot->settings.merged);
-      RebuildSystemPromptForSnapshot(config, models, pipeline, *snapshot);
+      (void)settings.Apply(ConfigLoaded{.merged = snapshot->settings.merged});
       current_resources = std::move(*snapshot);
     }
   } else if (const std::string_view host_inst =
@@ -616,16 +371,11 @@ ReadModelBase BuildInitialReadModel(
     }
   }
 
-  baseline_provider = config.provider;
-  baseline_model = config.model;
-
-  thinking = RestoreSettings(config, history.ContextSettings(),
-                             {.provider = baseline_provider,
-                              .model = baseline_model,
-                              .explicit_choices = true},
-                             models, current_resources);
-  if (current_resources && config.model != baseline_model) {
-    RebuildSystemPromptForSnapshot(config, models, pipeline,
+  (void)settings.Apply(
+      HistoryOpened{.recorded = history.RecordedSettings(), .launching = true});
+  const EffectiveSettings& now = settings.Effective();
+  if (current_resources) {
+    RebuildSystemPromptForSnapshot(config, now, models, pipeline,
                                    *current_resources);
   }
 
@@ -638,18 +388,17 @@ ReadModelBase BuildInitialReadModel(
   base.cwd = std::string{history.cwd()};
   base.parent_session = std::string{history.parent_session()};
   base.session_name = history.SessionName();
-  base.provider = config.provider;
-  base.model = config.model;
-  base.thinking_level =
-      std::string{pike::ai::ThinkingLevelName(thinking.effective)};
-  base.cache_retention = std::string{pike::ai::CacheRetentionName(
-      ResolveEffectiveCacheRetention(config, current_resources))};
-  base.prompt_cache_scope = std::string{pike::ai::PromptCacheScopeName(
-      ResolveEffectivePromptCacheScope(config, models, current_resources))};
-  base.steering_mode = QueueModeName(config.steering_mode);
-  base.follow_up_mode = QueueModeName(config.follow_up_mode);
-  base.auto_compaction_enabled = config.compaction.enabled;
-  base.auto_retry_enabled = config.auto_retry_enabled;
+  base.provider = now.provider;
+  base.model = now.model;
+  base.thinking_level = std::string{pike::ai::ThinkingLevelName(now.thinking)};
+  base.cache_retention =
+      std::string{pike::ai::CacheRetentionName(now.cache_retention)};
+  base.prompt_cache_scope =
+      std::string{pike::ai::PromptCacheScopeName(now.prompt_cache_scope)};
+  base.steering_mode = QueueModeName(now.steering_mode);
+  base.follow_up_mode = QueueModeName(now.follow_up_mode);
+  base.auto_compaction_enabled = now.compaction.enabled;
+  base.auto_retry_enabled = now.auto_retry;
   base.persisted = store != nullptr && store->is_persisted();
   base.active_cursor = std::string{history.active_cursor()};
   base.lineage = ProjectLineage(history.LineageIds());
@@ -674,10 +423,10 @@ ReadModelBase BuildInitialReadModel(
     base.resources.slash_commands =
         pike::config::BuildSlashCommandRegistry({}, {}).commands;
   }
-  SyncUnknownContextWindowDiagnostic(base.resources, config);
+  SyncUnknownContextWindowDiagnostic(base.resources, now);
   base.execution_policy = config.execution_policy;
   const TurnTelemetryOptions tel_opts =
-      ResolveTelemetryOptions(config, models, current_resources, std::nullopt);
+      ResolveTelemetryOptions(now, models, std::nullopt);
   base.context_occupancy = ComputeContextOccupancy(base, tel_opts);
   if (const auto latest_tid = LatestActiveLineageTurnId(base)) {
     base.turn_telemetry = ComputeTurnTelemetry(base, *latest_tid, tel_opts);
@@ -1641,10 +1390,11 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
+      settings(models, coord_detail::LaunchSettingsFrom(config)),
       mcp(std::make_unique<McpRuntime>(*this)),
       broker(coord_detail::BuildInitialReadModel(
           history, models, pipeline, config, owned->store, resource_loader,
-          current_resources, baseline_provider, baseline_model, thinking)) {
+          current_resources, settings)) {
   FinishConstruction();
 }
 
@@ -1702,12 +1452,6 @@ void SessionCoordinator::Impl::SyncMcpState(std::string status_message) {
 }
 
 void SessionCoordinator::Impl::FinishConstruction() {
-  launch_settings = {.auto_compaction = config.compaction.enabled,
-                     .auto_retry = config.auto_retry_enabled,
-                     .steering_mode = config.steering_mode,
-                     .follow_up_mode = config.follow_up_mode};
-  launch_cache_retention = config.cache_retention;
-  launch_prompt_cache_scope = config.prompt_cache_scope;
   active_disabled_skills = broker.State().resources.disabled_skills;
   if (!config.data_dir.empty()) {
     media_blob_store.emplace(config.data_dir);
@@ -1766,7 +1510,7 @@ void SessionCoordinator::Impl::PublishMcpState(McpStateUpdated patch) {
 }
 
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
-  const auto info = models.Catalog().ResolveModel(config.model);
+  const auto info = models.Catalog().ResolveModel(settings.Effective().model);
   std::optional<std::uint32_t> max_image_dim;
   if (info.has_value() &&
       (info->provider == "anthropic" || info->id.starts_with("claude"))) {
@@ -1896,13 +1640,13 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
 
 pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
     const {
-  const auto info = models.Catalog().ResolveModel(config.model);
+  const auto info = models.Catalog().ResolveModel(settings.Effective().model);
   return {
       .session_id = std::string{history.session_id()},
       .session_locator = std::string{history.session_locator()},
-      .model = config.model,
-      .reasoning_level =
-          std::string{pike::ai::ThinkingLevelName(thinking.effective)},
+      .model = settings.Effective().model,
+      .reasoning_level = std::string{pike::ai::ThinkingLevelName(
+          settings.Effective().thinking)},
       .provider = (info && !info->provider.empty()) ? info->provider : "",
   };
 }
@@ -1955,8 +1699,8 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
       if (asst->usage && asst->stop_reason != "aborted" &&
           asst->stop_reason != "error" &&
           detail::CalculateContextTokens(*asst->usage) > 0) {
-        last_assistant_cache_retention =
-            ActiveRunCacheRetention().value_or(EffectiveCacheRetention());
+        last_assistant_cache_retention = ActiveRunCacheRetention().value_or(
+            settings.Effective().cache_retention);
       }
       if (e.turn_id && !e.turn_id->empty()) {
         telemetry_turn_id = e.turn_id;
@@ -2038,8 +1782,9 @@ Result<void> SessionCoordinator::Impl::EnqueuePrompt(PreparedPrompt prepared,
 
 std::vector<QueuedPrompt> SessionCoordinator::Impl::TakeQueuedPrompts(
     PromptDelivery delivery) {
-  const auto mode = delivery == PromptDelivery::kSteer ? config.steering_mode
-                                                       : config.follow_up_mode;
+  const auto mode = delivery == PromptDelivery::kSteer
+                        ? settings.Effective().steering_mode
+                        : settings.Effective().follow_up_mode;
   std::vector<QueuedPrompt> taken, remaining;
   remaining.reserve(broker.State().queued_prompts.size());
   for (const QueuedPrompt& item : broker.State().queued_prompts) {
@@ -2071,41 +1816,30 @@ void SessionCoordinator::Impl::EnsureResourceLoader() {
 
 void SessionCoordinator::Impl::RebuildSystemPromptSections() {
   if (current_resources) {
-    coord_detail::RebuildSystemPromptForSnapshot(config, models, pipeline,
-                                                 *current_resources,
-                                                 RenderMcpServersSection());
+    coord_detail::RebuildSystemPromptForSnapshot(
+        config, settings.Effective(), models, pipeline, *current_resources,
+        RenderMcpServersSection());
   }
 }
 
 void SessionCoordinator::Impl::ApplyResourceSnapshot(
     pike::config::ResourceSnapshot snapshot) {
-  coord_detail::ApplySettingsToConfig(config, snapshot.settings.merged);
-  coord_detail::ApplyOverridesToConfig(config, setting_overrides);
-  coord_detail::RebuildSystemPromptForSnapshot(
-      config, models, pipeline, snapshot, RenderMcpServersSection());
+  const SettingsDelta changed = settings.Apply(
+      ConfigLoaded{.merged = snapshot.settings.merged,
+                   .branch_has_thinking =
+                       !history.RecordedSettings().thinking_level.empty()});
+  const auto& resources = current_resources.emplace(std::move(snapshot));
+  RebuildSystemPromptSections();
   ++reload_generation;
   ReadResources projected = coord_detail::ProjectResources(
-      snapshot, reload_generation, active_disabled_skills);
-  coord_detail::SyncUnknownContextWindowDiagnostic(projected, config);
-  current_resources = std::move(snapshot);
-  if (!thinking.chosen && history.ContextSettings().thinking_level.empty()) {
-    coord_detail::ResolveThinkingForNewModel(thinking, config, models,
-                                             current_resources);
-  }
+      resources, reload_generation, active_disabled_skills);
+  coord_detail::SyncUnknownContextWindowDiagnostic(projected,
+                                                   settings.Effective());
   const auto weak = lifetime.Weak();
   Publish(ResourcesReloaded{.resources = std::move(projected)});
   if (weak.Alive()) {
-    PublishSettingsIfChanged();
+    PublishSettings(changed);
   }
-}
-
-void SessionCoordinator::Impl::RestoreSettingsFromHistory(bool launching) {
-  thinking = coord_detail::RestoreSettings(config, history.ContextSettings(),
-                                           {.provider = baseline_provider,
-                                            .model = baseline_model,
-                                            .explicit_choices = launching},
-                                           models, current_resources);
-  RebuildSystemPromptSections();
 }
 
 RetryPolicySource SessionCoordinator::Impl::LiveRetryPolicy() const {
@@ -2114,53 +1848,51 @@ RetryPolicySource SessionCoordinator::Impl::LiveRetryPolicy() const {
     if (self == nullptr) {
       return {.enabled = false};
     }
-    return {.enabled = self->config.auto_retry_enabled,
-            .recovery = self->config.recovery};
+    const EffectiveSettings& now = self->settings.Effective();
+    return {.enabled = now.auto_retry, .recovery = now.recovery};
   };
 }
 
-std::optional<ThinkingLevelChangeRecord>
-SessionCoordinator::Impl::UnrecordedThinkingChoice() const {
-  if (!thinking.unrecorded) {
-    return std::nullopt;
+namespace coord_detail {
+namespace {
+
+// Carries the current values, not the ones at the time of the change: a
+// subscriber may have changed a setting again since.
+SessionSettingsChanged SettingsPatch(const SettingsDelta& changed,
+                                     const EffectiveSettings& now) {
+  SessionSettingsChanged patch;
+  if (changed.provider) patch.provider = now.provider;
+  if (changed.model) patch.model = now.model;
+  if (changed.thinking) {
+    patch.thinking_level = pike::ai::ThinkingLevelName(now.thinking);
   }
-  return coord_detail::MakeThinkingRecord(
-      thinking, coord_detail::DefaultThinking(current_resources));
+  if (changed.cache_retention) {
+    patch.cache_retention = pike::ai::CacheRetentionName(now.cache_retention);
+  }
+  if (changed.prompt_cache_scope) {
+    patch.prompt_cache_scope =
+        pike::ai::PromptCacheScopeName(now.prompt_cache_scope);
+  }
+  if (changed.steering_mode) {
+    patch.steering_mode = QueueModeName(now.steering_mode);
+  }
+  if (changed.follow_up_mode) {
+    patch.follow_up_mode = QueueModeName(now.follow_up_mode);
+  }
+  if (changed.auto_compaction) {
+    patch.auto_compaction_enabled = now.compaction.enabled;
+  }
+  if (changed.auto_retry) patch.auto_retry_enabled = now.auto_retry;
+  return patch;
 }
 
-SessionSettingsChanged SessionCoordinator::Impl::SettingsDelta() const {
-  const ReadModelBase& shown = broker.State();
-  SessionSettingsChanged delta;
-  const auto diff = [](auto& out, const auto& before, auto now) {
-    if (before != now) {
-      out = std::move(now);
-    }
-  };
-  diff(delta.provider, shown.provider, config.provider);
-  diff(delta.model, shown.model, config.model);
-  diff(delta.thinking_level, shown.thinking_level,
-       std::string{pike::ai::ThinkingLevelName(thinking.effective)});
-  diff(delta.cache_retention, shown.cache_retention,
-       std::string{pike::ai::CacheRetentionName(EffectiveCacheRetention())});
-  diff(
-      delta.prompt_cache_scope, shown.prompt_cache_scope,
-      std::string{pike::ai::PromptCacheScopeName(EffectivePromptCacheScope())});
-  diff(delta.steering_mode, shown.steering_mode,
-       coord_detail::QueueModeName(config.steering_mode));
-  diff(delta.follow_up_mode, shown.follow_up_mode,
-       coord_detail::QueueModeName(config.follow_up_mode));
-  diff(delta.auto_compaction_enabled, shown.auto_compaction_enabled,
-       config.compaction.enabled);
-  diff(delta.auto_retry_enabled, shown.auto_retry_enabled,
-       config.auto_retry_enabled);
-  return delta;
-}
+}  // namespace
+}  // namespace coord_detail
 
-void SessionCoordinator::Impl::PublishSettingsIfChanged() {
+void SessionCoordinator::Impl::PublishSettings(const SettingsDelta& changed) {
   const auto weak = lifetime.Weak();
-  if (SessionSettingsChanged delta = SettingsDelta();
-      delta != SessionSettingsChanged{}) {
-    Publish(std::move(delta));
+  if (changed != SettingsDelta{}) {
+    Publish(coord_detail::SettingsPatch(changed, settings.Effective()));
   }
   if (weak.Alive()) {
     PublishUnknownContextDiagnosticIfChanged();
@@ -2168,6 +1900,12 @@ void SessionCoordinator::Impl::PublishSettingsIfChanged() {
   if (weak.Alive()) {
     PublishTurnTelemetryIfChanged();
   }
+}
+
+Result<void> SessionCoordinator::Impl::ApplyAndPublish(
+    const SettingsChange& change) {
+  PublishSettings(settings.Apply(change));
+  return Ok();
 }
 
 Result<pike::MediaRef> SessionCoordinator::Impl::StoreMediaBytes(
@@ -2266,8 +2004,8 @@ void SessionCoordinator::Impl::PublishMediaDiagnostics(
 
 std::optional<pike::ai::ProviderProtocol>
 SessionCoordinator::Impl::ActiveProviderProtocol() const {
-  const auto info = models.Catalog().ResolveModel(config.model);
-  std::string provider = config.provider;
+  const auto info = models.Catalog().ResolveModel(settings.Effective().model);
+  std::string provider = settings.Effective().provider;
   if (info && !info->provider.empty()) {
     provider = info->provider;
   }
@@ -2441,7 +2179,8 @@ SessionCoordinator::Impl::PreparePromptSubmission(const SubmitPrompt& command) {
                       " per turn");
     }
 
-    const auto model_info = models.Catalog().ResolveModel(config.model);
+    const auto model_info =
+        models.Catalog().ResolveModel(settings.Effective().model);
     const bool known_modalities =
         model_info.has_value() && model_info->input_modalities_provenance !=
                                       pike::ai::MetadataProvenance::kUnknown;
@@ -2550,7 +2289,8 @@ SessionCoordinator::Impl::TakePendingMcpTopologyDeltas() {
 
 void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
   ReadResources updated = broker.State().resources;
-  coord_detail::SyncUnknownContextWindowDiagnostic(updated, config);
+  coord_detail::SyncUnknownContextWindowDiagnostic(updated,
+                                                   settings.Effective());
   if (updated.diagnostics != broker.State().resources.diagnostics) {
     Publish(ResourcesReloaded{.resources = std::move(updated)});
   }
@@ -2559,7 +2299,7 @@ void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
 TurnTelemetryOptions SessionCoordinator::Impl::BuildTurnTelemetryOptions(
     std::optional<pike::ai::CacheRetention> retention_override) const {
   return coord_detail::ResolveTelemetryOptions(
-      config, models, current_resources,
+      settings.Effective(), models,
       retention_override.has_value() ? retention_override
                                      : last_assistant_cache_retention);
 }
@@ -2651,8 +2391,11 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   cached_system_suffix.clear();
   last_assistant_cache_retention.reset();
   observation_masking_latched = false;
-  DropSessionOverrides();
-  RestoreSettingsFromHistory(launching);
+  SettingsDelta changed = settings.Apply(HistoryOpened{
+      .recorded = history.RecordedSettings(), .launching = launching});
+  // `SessionReplaced` carries these itself.
+  changed.provider = changed.model = changed.thinking = false;
+  RebuildSystemPromptSections();
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
   auto next_records = coord_detail::ProjectRecords(history);
   ReadModelBase preview{.lineage = next_lineage, .records = next_records};
@@ -2673,10 +2416,10 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .cwd = std::string{history.cwd()},
       .parent_session = std::string{history.parent_session()},
       .session_name = history.SessionName(),
-      .provider = config.provider,
-      .model = config.model,
-      .thinking_level =
-          std::string{pike::ai::ThinkingLevelName(thinking.effective)},
+      .provider = settings.Effective().provider,
+      .model = settings.Effective().model,
+      .thinking_level = std::string{pike::ai::ThinkingLevelName(
+          settings.Effective().thinking)},
       .persisted = owned && owned->store && owned->store->is_persisted(),
       .active_cursor = std::string{history.active_cursor()},
       .lineage = std::move(next_lineage),
@@ -2690,7 +2433,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .compaction_count = history.CompactionCount(),
   });
   if (weak.Alive()) {
-    PublishSettingsIfChanged();
+    PublishSettings(changed);
   }
   if (!weak.Alive()) {
     return;
@@ -3163,49 +2906,34 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
     const SwitchModel& command,
     std::optional<pike::ai::ThinkingLevel> scoped_thinking) {
   const auto catalog = models.Catalog();
-  const auto previous_info = catalog.ResolveModel(config.model);
+  const auto previous_info = catalog.ResolveModel(settings.Effective().model);
   const auto selected_info = catalog.ResolveModel(command.model);
   if (previous_info && !selected_info) {
     return Fail(ErrorCode::kNotFound,
                 "model '" + command.model +
                     "' has no resolvable metadata in the active model catalog");
   }
-  PIKE_ASSIGN_OR_RETURN(const auto selected,
-                        catalog.SelectModel(command.model));
-  // Hosts re-select the current model on every attach; that is not a switch,
-  // so it must not undo a level picked since.
-  const bool same_model =
-      coord_detail::IsSameModel(models, config.model, command.model);
-  config.model = command.model;
-  if (const auto& eff = selected ? selected : selected_info) {
-    coord_detail::ApplyModelMetadataToConfig(config, *eff);
-  }
+  PIKE_TRY(catalog.SelectModel(command.model));
+  const SettingsDelta changed = settings.Apply(ModelSwitched{
+      .model = command.model, .scoped_thinking = scoped_thinking});
   RebuildSystemPromptSections();
-  const pike::ai::ThinkingLevel previous_level = thinking.effective;
-  if (!same_model || scoped_thinking) {
-    coord_detail::ResolveThinkingForNewModel(
-        thinking, config, models, current_resources, scoped_thinking);
-  }
   std::vector<ConversationRecord> records;
   if (!history.entries().empty()) {
-    records.emplace_back(ModelChangeRecord{.provider = config.provider,
-                                           .model_id = config.model});
-    if (thinking.effective != previous_level) {
-      // Recording the pre-clamp level makes it the choice, here and on resume.
-      thinking.chosen = thinking.chosen.value_or(
-          coord_detail::DefaultThinking(current_resources));
-      thinking.unrecorded = false;
-      records.emplace_back(coord_detail::MakeThinkingRecord(
-          thinking, coord_detail::DefaultThinking(current_resources)));
+    records.emplace_back(
+        ModelChangeRecord{.provider = settings.Effective().provider,
+                          .model_id = settings.Effective().model});
+    if (changed.thinking) {
+      records.emplace_back(settings.ThinkingRecord());
+      settings.MarkThinkingRecorded();
     }
   }
-  return PublishSettingsThenCommit(records);
+  return PublishSettingsThenCommit(changed, records);
 }
 
 Result<void> SessionCoordinator::Impl::PublishSettingsThenCommit(
-    std::span<const ConversationRecord> records) {
+    const SettingsDelta& changed, std::span<const ConversationRecord> records) {
   const auto weak = lifetime.Weak();
-  PublishSettingsIfChanged();
+  PublishSettings(changed);
   if (weak.Alive()) {
     PIKE_TRY(CommitRecords(records));
   }
@@ -3223,8 +2951,9 @@ void SessionCoordinator::Impl::OnCatalogUpdated() {
     RefreshModelMetadata();
     return;
   }
-  const auto resolved =
-      !config.model.empty() ? catalog.ResolveModel(config.model) : std::nullopt;
+  const auto resolved = !settings.Effective().model.empty()
+                            ? catalog.ResolveModel(settings.Effective().model)
+                            : std::nullopt;
   if ((resolved && coord_detail::IsProviderReadyForModel(
                        catalog, resolved->provider, is_mock)) ||
       HasActiveWork()) {
@@ -3241,29 +2970,26 @@ void SessionCoordinator::Impl::OnCatalogUpdated() {
 }
 
 void SessionCoordinator::Impl::RefreshModelMetadata() {
-  if (broker.State().status == SessionStatus::kClosed || config.model.empty()) {
+  const std::string& model = settings.Effective().model;
+  if (broker.State().status == SessionStatus::kClosed || model.empty()) {
     return;
   }
-  const bool known = models.Catalog().ResolveModel(config.model).has_value();
-  coord_detail::SyncModelMetadata(config, models);
-  if (known && !HasCommittedGenesis()) {
+  const SettingsDelta changed = settings.Apply(CatalogRefreshed{});
+  if (!HasCommittedGenesis() && models.Catalog().ResolveModel(model)) {
     RebuildSystemPromptSections();
   }
-  coord_detail::ClampThinkingToModel(thinking, config, models);
-  PublishSettingsIfChanged();
+  PublishSettings(changed);
 }
 
 void SessionCoordinator::Impl::ClearActiveModel() {
   if (broker.State().status == SessionStatus::kClosed) {
     return;
   }
-  config.model.clear();
-  config.provider.clear();
-  coord_detail::SyncModelMetadata(config, models);
+  const SettingsDelta changed = settings.Apply(ModelCleared{});
   if (!HasCommittedGenesis()) {
     RebuildSystemPromptSections();
   }
-  PublishSettingsIfChanged();
+  PublishSettings(changed);
 }
 
 Result<std::optional<SessionCoordinator::ModelCycleResult>>
@@ -3277,7 +3003,7 @@ SessionCoordinator::Impl::CycleModel(bool backward) {
   }
   const auto& snap = broker.State();
   const std::string_view active_id =
-      !snap.model.empty() ? snap.model : config.model;
+      !snap.model.empty() ? snap.model : settings.Effective().model;
   const auto plan = models.Catalog().PlanModelCycle(active_id, backward);
   if (!plan) {
     return std::optional<SessionCoordinator::ModelCycleResult>{std::nullopt};
@@ -3290,7 +3016,7 @@ SessionCoordinator::Impl::CycleModel(bool backward) {
   }
   return std::optional<SessionCoordinator::ModelCycleResult>{
       {.model = plan->model,
-       .thinking_level = thinking.effective,
+       .thinking_level = settings.Effective().thinking,
        .is_scoped = plan->is_scoped}};
 }
 
@@ -3301,9 +3027,9 @@ SessionCoordinator::Impl::CycleThinkingLevel() {
   }
   const auto& snap = broker.State();
   const std::string_view active_id =
-      !snap.model.empty() ? snap.model : config.model;
-  const auto next =
-      models.Catalog().PlanThinkingCycle(active_id, thinking.effective);
+      !snap.model.empty() ? snap.model : settings.Effective().model;
+  const auto next = models.Catalog().PlanThinkingCycle(
+      active_id, settings.Effective().thinking);
   if (!next) {
     return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
   }
@@ -3313,31 +3039,14 @@ SessionCoordinator::Impl::CycleThinkingLevel() {
 
 Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
     const SetThinkingLevel& command) {
-  thinking.chosen = thinking.target = command.level;
-  coord_detail::ClampThinkingToModel(thinking, config, models);
+  const SettingsDelta changed = settings.Apply(command);
   if (history.entries().empty()) {
-    thinking.unrecorded = true;
-    PublishSettingsIfChanged();
+    PublishSettings(changed);
     return Ok();
   }
-  thinking.unrecorded = false;
-  const ConversationRecord record = coord_detail::MakeThinkingRecord(
-      thinking, coord_detail::DefaultThinking(current_resources));
-  return PublishSettingsThenCommit({&record, 1});
-}
-
-Result<void> SessionCoordinator::Impl::SubmitSetCachePolicy(
-    const SetCachePolicy& command) {
-  if (command.cache_retention.has_value()) {
-    config.cache_retention = command.cache_retention;
-  }
-  if (command.prompt_cache_scope.has_value()) {
-    config.prompt_cache_scope = command.prompt_cache_scope;
-  } else if (command.clear_prompt_cache_scope) {
-    config.prompt_cache_scope.reset();
-  }
-  PublishSettingsIfChanged();
-  return Ok();
+  const ConversationRecord record = settings.ThinkingRecord();
+  settings.MarkThinkingRecorded();
+  return PublishSettingsThenCommit(changed, {&record, 1});
 }
 
 pike::AsyncOp SessionCoordinator::Impl::StartToolApproval(
@@ -3754,32 +3463,6 @@ Result<void> SessionCoordinator::Impl::SubmitResolveInteraction(
   return Ok();
 }
 
-CompactionConfig SessionCoordinator::Impl::EffectiveCompactionConfig() const {
-  std::string provider = config.provider;
-  std::string model_id = config.model;
-  if (const auto info = models.Catalog().ResolveModel(config.model)) {
-    if (!info->provider.empty()) {
-      provider = info->provider;
-    }
-    if (!info->id.empty()) {
-      model_id = info->id;
-    }
-  }
-  return config.compaction.ResolvedForModel(provider, model_id);
-}
-
-pike::ai::CacheRetention SessionCoordinator::Impl::EffectiveCacheRetention()
-    const noexcept {
-  return coord_detail::ResolveEffectiveCacheRetention(config,
-                                                      current_resources);
-}
-
-pike::ai::PromptCacheScope SessionCoordinator::Impl::EffectivePromptCacheScope()
-    const {
-  return coord_detail::ResolveEffectivePromptCacheScope(config, models,
-                                                        current_resources);
-}
-
 namespace {
 
 std::string FormatWorkspaceSystemSuffix(const std::string& cwd) {
@@ -3841,8 +3524,8 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
        instructions = command.instructions](pike::CancelToken token) mutable {
         CompactionRunSpec spec{
             .reason = "manual",
-            .provider = config.provider,
-            .model = config.model,
+            .provider = settings.Effective().provider,
+            .model = settings.Effective().model,
             .system_prompt = config.system_prompt,
             .fallback_tools = pipeline.ToolSchemas(),
             .custom_instructions = std::move(instructions),
@@ -3850,7 +3533,7 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
             .retry_policy = LiveRetryPolicy(),
         };
         return RunCompactionCommit(
-            EffectiveCompactionConfig(), history, models.Inference(),
+            settings.Effective().compaction, history, models.Inference(),
             std::move(spec), [weak]() { return weak.Alive(); },
             [this](const ConversationRecord& rec) -> pike::Status {
               PIKE_TRY(CommitRecord(rec));
@@ -4054,16 +3737,20 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
       return Ok();
     }
   }
-  RestoreSettingsFromHistory();
+  SettingsDelta changed =
+      settings.Apply(BranchEntered{.recorded = history.RecordedSettings()});
+  // `BranchSwitched` carries these itself.
+  changed.provider = changed.model = changed.thinking = false;
+  RebuildSystemPromptSections();
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
   Publish(BranchSwitched{
       .active_cursor = std::string{history.active_cursor()},
       .lineage = std::move(next_lineage),
       .session_name = history.SessionName(),
-      .provider = config.provider,
-      .model = config.model,
-      .thinking_level =
-          std::string{pike::ai::ThinkingLevelName(thinking.effective)},
+      .provider = settings.Effective().provider,
+      .model = settings.Effective().model,
+      .thinking_level = std::string{pike::ai::ThinkingLevelName(
+          settings.Effective().thinking)},
       .compaction_count = history.CompactionCount(),
   });
   if (!weak.Alive()) {
@@ -4077,7 +3764,7 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
       branch_turn ? std::optional<std::string_view>{*branch_turn}
                   : std::optional<std::string_view>{""});
   if (weak.Alive()) {
-    PublishSettingsIfChanged();
+    PublishSettings(changed);
   }
   if (!weak.Alive()) {
     return Ok();
@@ -4090,8 +3777,8 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
         .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
         .details_json = std::move(details_json),
         .usage = std::move(usage),
-        .provider = from_model ? config.provider : std::string{},
-        .model = from_model ? config.model : std::string{},
+        .provider = from_model ? settings.Effective().provider : std::string{},
+        .model = from_model ? settings.Effective().model : std::string{},
     }));
   }
   return Ok();
@@ -4116,7 +3803,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   }
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
   BranchSummaryRequest req{
-      .model = config.model,
+      .model = settings.Effective().model,
       .old_leaf_id = previous_leaf,
       .target_id = resolved_target_id,
       .custom_instructions = value.summary_instructions,
@@ -4128,8 +3815,9 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   (void)active_branch_summary.Start(
       loop,
       [this, req = std::move(req)](pike::CancelToken token) mutable {
-        return ContextCompaction{EffectiveCompactionConfig()}.SummarizeBranch(
-            history, models.Inference(), std::move(req), std::move(token));
+        return ContextCompaction{settings.Effective().compaction}
+            .SummarizeBranch(history, models.Inference(), std::move(req),
+                             std::move(token));
       },
       [weak, sync_result, target_id = std::move(resolved_target_id),
        previous_leaf](
@@ -4324,7 +4012,8 @@ Result<void> SessionCoordinator::Impl::SubmitSetDisabledSkills(
     RebuildSystemPromptSections();
     ReadResources projected = coord_detail::ProjectResources(
         res, reload_generation, active_disabled_skills);
-    coord_detail::SyncUnknownContextWindowDiagnostic(projected, config);
+    coord_detail::SyncUnknownContextWindowDiagnostic(projected,
+                                                     settings.Effective());
     Publish(ResourcesReloaded{.resources = std::move(projected)});
   } else {
     ReadResources updated = broker.State().resources;
@@ -4478,33 +4167,6 @@ void SessionCoordinator::Impl::StartNextReconcile() {
   }
 }
 
-Result<void> SessionCoordinator::Impl::SubmitSettingOverrides(
-    const SettingOverrides& changes) {
-  const auto merge = [](auto& current, const auto& next) {
-    if (next) {
-      current = next;
-    }
-  };
-  merge(setting_overrides.auto_compaction, changes.auto_compaction);
-  merge(setting_overrides.auto_retry, changes.auto_retry);
-  merge(setting_overrides.steering_mode, changes.steering_mode);
-  merge(setting_overrides.follow_up_mode, changes.follow_up_mode);
-  coord_detail::ApplyOverridesToConfig(config, setting_overrides);
-  PublishSettingsIfChanged();
-  return Ok();
-}
-
-void SessionCoordinator::Impl::DropSessionOverrides() {
-  setting_overrides = {};
-  coord_detail::ApplyOverridesToConfig(config, launch_settings);
-  if (current_resources) {
-    coord_detail::ApplySettingsToConfig(config,
-                                        current_resources->settings.merged);
-  }
-  config.cache_retention = launch_cache_retention;
-  config.prompt_cache_scope = launch_prompt_cache_scope;
-}
-
 Result<void> SessionCoordinator::Impl::SubmitUpdateUserSettings(
     const UpdateUserSettings& command) {
   std::string config_dir;
@@ -4521,48 +4183,23 @@ Result<void> SessionCoordinator::Impl::SubmitUpdateUserSettings(
                 "config directory is not configured");
   }
   PIKE_TRY(pike::config::UpdateUserSettings(config_dir, command.patch));
-  // The saved value reaches this session through config, so a session override
-  // of the same setting has served its purpose. Keep one only when config does
-  // not produce the value just asked for, i.e. the project overrides it.
-  const auto& patch = command.patch;
-  const auto settle = [&](auto& override_value, const auto& asked,
-                          const auto& configured) {
-    if (!asked) {
-      return;
-    }
-    if (current_resources && configured == *asked) {
-      override_value.reset();
-    } else {
-      override_value = asked;
-    }
-  };
+  UserSettingsSaved saved{.patch = command.patch};
   if (current_resources) {
     current_resources->settings = pike::config::ApplyUserSettingsPatch(
-        current_resources->settings, patch);
+        current_resources->settings, command.patch);
+    saved.merged = current_resources->settings.merged;
   }
-  const pike::config::Settings merged =
-      current_resources ? current_resources->settings.merged
-                        : pike::config::LoadSettings(history.cwd(), config_dir,
-                                                     /*project_trusted=*/false)
-                              .merged;
-  settle(setting_overrides.auto_compaction, patch.auto_compaction_enabled,
-         merged.compaction.enabled);
-  settle(setting_overrides.auto_retry, patch.auto_retry_enabled,
-         merged.retry.enabled);
-  settle(setting_overrides.steering_mode, patch.steering_mode,
-         merged.steering_mode);
-  settle(setting_overrides.follow_up_mode, patch.follow_up_mode,
-         merged.follow_up_mode);
-  if (current_resources) {
-    coord_detail::ApplySettingsToConfig(config, merged);
-  }
-  coord_detail::ApplyOverridesToConfig(config, setting_overrides);
-  SessionSettingsChanged ev = SettingsDelta();
-  ev.user_settings = merged;
+  SessionSettingsChanged ev =
+      coord_detail::SettingsPatch(settings.Apply(saved), settings.Effective());
+  ev.user_settings = saved.merged
+                         ? std::move(*saved.merged)
+                         : pike::config::LoadSettings(history.cwd(), config_dir,
+                                                      /*project_trusted=*/false)
+                               .merged;
   const auto weak = lifetime.Weak();
   Publish(std::move(ev));
   if (weak.Alive()) {
-    PublishSettingsIfChanged();
+    PublishSettings({});
   }
   return Ok();
 }
@@ -4591,7 +4228,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           },
           [&](const SwitchModel& c) { return SubmitSwitchModel(c); },
           [&](const SetThinkingLevel& c) { return SubmitSetThinkingLevel(c); },
-          [&](const SetCachePolicy& c) { return SubmitSetCachePolicy(c); },
+          [&](const SetCachePolicy& c) { return ApplyAndPublish(c); },
           [&](const SetExecutionPolicy& c) {
             return SubmitSetExecutionPolicy(c);
           },
@@ -4599,16 +4236,9 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
             return SubmitResolveInteraction(c);
           },
           [&](const CompactSession& c) { return SubmitCompact(c); },
-          [&](const SetAutoCompaction& c) {
-            return SubmitSettingOverrides({.auto_compaction = c.enabled});
-          },
-          [&](const SetQueueMode& c) {
-            return SubmitSettingOverrides({.steering_mode = c.steering_mode,
-                                           .follow_up_mode = c.follow_up_mode});
-          },
-          [&](const SetAutoRetry& c) {
-            return SubmitSettingOverrides({.auto_retry = c.enabled});
-          },
+          [&](const SetAutoCompaction& c) { return ApplyAndPublish(c); },
+          [&](const SetQueueMode& c) { return ApplyAndPublish(c); },
+          [&](const SetAutoRetry& c) { return ApplyAndPublish(c); },
           [&](const AbortRetry&) -> Result<void> {
             AbortActiveRetry();
             return Ok();
@@ -4782,7 +4412,8 @@ const ReadModelBase& SessionCoordinator::Snapshot() const noexcept {
 }
 std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo()
     const {
-  return impl_->models.Catalog().ResolveModel(impl_->config.model);
+  return impl_->models.Catalog().ResolveModel(
+      impl_->settings.Effective().model);
 }
 Result<std::optional<SessionCoordinator::ModelCycleResult>>
 SessionCoordinator::CycleModel(bool backward) {
