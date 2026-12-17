@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1762,38 +1763,60 @@ std::vector<ConversationRecord> ConversationHistory::ActiveRecords() const {
   return records;
 }
 
-SessionContextSettings ConversationHistory::ContextSettings() const {
-  SessionContextSettings settings =
-      (has_deferred_prefix_ && deferred_context_settings_)
-          ? *deferred_context_settings_
-          : SessionContextSettings{};
-  for (const HistoryEntry* entry : ActiveLineage()) {
-    if (const auto* t =
-            std::get_if<ThinkingLevelChangeRecord>(entry->record.get())) {
-      settings.ApplyThinkingChange(*t);
-    } else if (const auto* mc =
-                   std::get_if<ModelChangeRecord>(entry->record.get())) {
-      if (!mc->provider.empty()) {
-        settings.provider = mc->provider;
-      }
-      if (!mc->model_id.empty()) {
-        settings.model_id = mc->model_id;
-      }
-    } else if (const auto* a =
-                   std::get_if<AssistantTurnRecord>(entry->record.get())) {
-      if (!a->provider.empty()) {
-        settings.provider = a->provider;
-      }
-      if (!a->model.empty()) {
-        settings.model_id = a->model;
-      }
-      if (!a->thinking_level.empty() &&
-          settings.chosen_thinking_level.empty()) {
-        settings.thinking_level = a->thinking_level;
-      }
+BranchSettings ConversationHistory::RecordedSettings() const {
+  BranchSettingsScan scan;
+  for (const HistoryEntry* entry : ActiveLineage() | std::views::reverse) {
+    if (scan.Done()) break;
+    scan.Visit(*entry->record);
+  }
+  return has_deferred_prefix_ && deferred_context_settings_
+             ? scan.Finish(*deferred_context_settings_)
+             : scan.Finish();
+}
+
+void BranchSettingsScan::Visit(const ConversationRecord& record) {
+  const auto fill = [](std::string& found, const std::string& recorded) {
+    if (found.empty()) {
+      found = recorded;
+    }
+  };
+  if (const auto* change = std::get_if<ThinkingLevelChangeRecord>(&record)) {
+    // A change record outranks the turns after it, which only report the level
+    // they ran at: a turn can commit after the user already picked another.
+    if (!found_thinking_change_) {
+      found_.thinking_level = change->thinking_level;
+      found_.chosen_thinking_level = !change->requested_level.empty()
+                                         ? change->requested_level
+                                         : change->thinking_level;
+      found_thinking_change_ = true;
+    }
+  } else if (const auto* model = std::get_if<ModelChangeRecord>(&record)) {
+    fill(found_.provider, model->provider);
+    fill(found_.model, model->model_id);
+  } else if (const auto* turn = std::get_if<AssistantTurnRecord>(&record)) {
+    fill(found_.provider, turn->provider);
+    fill(found_.model, turn->model);
+    if (!found_thinking_change_) {
+      fill(found_.thinking_level, turn->thinking_level);
     }
   }
-  return settings;
+}
+
+BranchSettings BranchSettingsScan::Finish(const BranchSettings& older) const {
+  BranchSettings out = found_;
+  if (out.provider.empty()) {
+    out.provider = older.provider;
+  }
+  if (out.model.empty()) {
+    out.model = older.model;
+  }
+  const bool older_change_wins =
+      !found_thinking_change_ && !older.chosen_thinking_level.empty();
+  if (older_change_wins || out.thinking_level.empty()) {
+    out.thinking_level = older.thinking_level;
+    out.chosen_thinking_level = older.chosen_thinking_level;
+  }
+  return out;
 }
 
 std::uint64_t ConversationHistory::CompactionCount() const {

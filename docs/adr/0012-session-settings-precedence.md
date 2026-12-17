@@ -13,6 +13,7 @@
 
 ## Consequences
 
+- **Owner**: `SessionSettings` (`include/pike/session/SessionSettings.hpp`) holds every source and applies these rules. It does no I/O: the **Session Coordinator** feeds it changes and publishes what moved, and a **Prompt Run** only reads the resolved values.
 - **Thinking**: `off` is a choice like any other level; only a branch that recorded no level uses the default. `thinking_level_change` records keep the level in effect in `thinking_level` and add an optional `requested_level` when it differs from the choice. A change record outranks assistant turns, which can commit after the user already picked another level.
 - **Launch values**: a model or thinking level named on the command line or in `SessionSpec` outranks the history of the session being resumed, including one picked from the `pike --resume` list. Later resumes in the same process follow history.
 - **Branches**: `switch_branch` restores the branch's model and thinking level (`ADR-0007`). Pi keeps the current ones.

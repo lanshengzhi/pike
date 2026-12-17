@@ -1463,56 +1463,26 @@ Status PreadExactLine(int fd, std::uint64_t offset, std::uint32_t length,
   return Ok();
 }
 
-Result<SessionContextSettings> ResolveDeferredContextSettings(
+Result<BranchSettings> ResolveDeferredSettings(
     int fd, const LazyIndexScan& scan,
     std::span<const std::size_t> context_indices, std::string_view resolved,
     std::string& line_buf) {
-  SessionContextSettings settings;
-  bool has_provider = false;
-  bool has_model = false;
-  bool has_thinking_change = false;
+  BranchSettingsScan settings;
   for (auto it = context_indices.rbegin(); it != context_indices.rend(); ++it) {
-    if (has_provider && has_model && has_thinking_change) break;
+    if (settings.Done()) break;
     const LazyLineEntry& meta = scan.entries[*it];
-    // Only an explicit change record can still add anything.
-    if (has_provider && has_model && !settings.thinking_level.empty() &&
+    if (settings.NeedsOnlyThinkingChange() &&
         meta.kind != LazyEntryKind::kThinkingLevelChange) {
       continue;
     }
     PIKE_TRY(PreadExactLine(fd, meta.offset, meta.length, line_buf, resolved));
     auto doc = pike::json::ParseDoc(TrimLine(line_buf));
     if (!doc || !doc->Root().IsObject()) continue;
-    auto decoded = DecodeEntry(doc->Root(), 0);
-    if (!decoded) continue;
-    if (const auto* t = std::get_if<ThinkingLevelChangeRecord>(&*decoded)) {
-      if (!has_thinking_change) {
-        settings.ApplyThinkingChange(*t);
-        has_thinking_change = true;
-      }
-    } else if (const auto* mc = std::get_if<ModelChangeRecord>(&*decoded)) {
-      if (!has_provider && !mc->provider.empty()) {
-        settings.provider = mc->provider;
-        has_provider = true;
-      }
-      if (!has_model && !mc->model_id.empty()) {
-        settings.model_id = mc->model_id;
-        has_model = true;
-      }
-    } else if (const auto* a = std::get_if<AssistantTurnRecord>(&*decoded)) {
-      if (!has_provider && !a->provider.empty()) {
-        settings.provider = a->provider;
-        has_provider = true;
-      }
-      if (!has_model && !a->model.empty()) {
-        settings.model_id = a->model;
-        has_model = true;
-      }
-      if (!has_thinking_change && settings.thinking_level.empty()) {
-        settings.thinking_level = a->thinking_level;
-      }
+    if (const auto decoded = DecodeEntry(doc->Root(), 0)) {
+      settings.Visit(*decoded);
     }
   }
-  return settings;
+  return settings.Finish();
 }
 
 Result<std::optional<SessionSnapshot>> TryParseLazyPreCompactionFromFd(
@@ -1606,9 +1576,9 @@ Result<std::optional<SessionSnapshot>> TryParseLazyPreCompactionFromFd(
   snap.has_deferred_prefix = plan.is_lazy;
   if (plan.is_lazy) {
     PIKE_ASSIGN_OR_RETURN(
-        SessionContextSettings deferred_ctx,
-        ResolveDeferredContextSettings(
-            fd, scan, plan.pre_window_context_indices, resolved, line_buf));
+        BranchSettings deferred_ctx,
+        ResolveDeferredSettings(fd, scan, plan.pre_window_context_indices,
+                                resolved, line_buf));
     snap.deferred_context_settings = std::move(deferred_ctx);
     snap.deferred_compaction_count = plan.deferred_compaction_count;
     snap.deferred_index.entries.reserve(scan.entries.size());
