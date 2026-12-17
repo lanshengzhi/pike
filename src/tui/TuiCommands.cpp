@@ -664,26 +664,42 @@ void TuiController::CycleModel(int delta) {
   Render();
 }
 
-void TuiController::ApplyModelThinkingOverrideAfterSwitch(
-    std::string_view chosen_provider, const std::string& model_id,
-    const std::optional<pike::ai::ModelInfo>& chosen_info) {
-  if (chosen_provider.empty()) return;
-  const auto& ovs = EffectiveSettings().tui.model_thinking_levels;
-  const auto it = ovs.find(MakeFullModelId(chosen_provider, model_id));
-  if (it == ovs.end()) return;
-  const auto parsed = pike::ai::ParseThinkingLevel(it->second);
-  if (!parsed) return;
-  const auto eff = chosen_info ? chosen_info->ClampThinking(*parsed) : *parsed;
-  if (channel_.Submit(pike::session::SessionCommand{
-          pike::session::SetThinkingLevel{.level = eff}})) {
-    SetTransientStatus(status_message_ + " (thinking=" +
-                       std::string{pike::ai::ThinkingLevelName(eff)} + ")");
+std::string TuiController::ProjectOverrideNote(const Patch& patch) const {
+  if (base_.resources.config_dir.empty()) return {};
+  const auto& now = base_.resources.settings;
+  std::string kept;
+  const auto check = [&](const auto& saved, const auto& configured,
+                         const auto& name) {
+    if (saved && configured != *saved) kept = name(configured);
+  };
+  const auto bool_name = [](bool v) { return v ? "true" : "false"; };
+  check(patch.auto_compaction_enabled, now.compaction.enabled, bool_name);
+  check(patch.auto_retry_enabled, now.retry.enabled, bool_name);
+  check(patch.steering_mode, now.steering_mode,
+        pike::config::QueueDeliveryModeName);
+  check(patch.follow_up_mode, now.follow_up_mode,
+        pike::config::QueueDeliveryModeName);
+  const auto text = [](const std::string& v) { return v; };
+  check(patch.default_thinking, now.default_thinking.value_or("off"), text);
+  check(patch.default_provider, now.tui.default_provider.value_or(""), text);
+  check(patch.default_model, now.default_model.value_or(""), text);
+  for (const auto& [model, saved] : patch.model_thinking_levels) {
+    const auto it = now.tui.model_thinking_levels.find(model);
+    const auto configured = it != now.tui.model_thinking_levels.end()
+                                ? std::optional{it->second}
+                                : std::nullopt;
+    if (configured && configured != saved) kept = *configured;
   }
+  return kept.empty()
+             ? kept
+             : " (saved; this project's config keeps new sessions at " + kept +
+                   ")";
 }
 
 void TuiController::SelectModelImpl(std::string_view provider,
                                     const std::string& model_id,
                                     bool save_default) {
+  const std::string previous_thinking = base_.thinking_level;
   if (SubmitCmd(pike::session::SwitchModel{.model = model_id})) {
     auto info = CurrentModelInfo();
     std::string prov =
@@ -701,19 +717,24 @@ void TuiController::SelectModelImpl(std::string_view provider,
         }
       }
     }
-    SetTransientStatus(save_default
-                           ? ("model=" + model_id + " (saved as default)")
-                           : ("model=" + model_id));
-    ApplyModelThinkingOverrideAfterSwitch(prov, model_id, info);
+    std::string msg = "model=" + model_id;
+    if (base_.thinking_level != previous_thinking) {
+      msg += " (thinking=" + base_.thinking_level + ")";
+    }
+    bool saved = true;
     if (save_default) {
       Patch patch;
       patch.default_provider = prov;
       patch.default_model = model_id;
-      (void)PersistSettings(std::move(patch), [&]() {
+      saved = PersistSettings(patch, [&]() {
         local_settings_.tui.default_provider = prov;
         local_settings_.default_model = model_id;
       });
+      const std::string note = ProjectOverrideNote(patch);
+      msg += note.empty() ? " (saved as default)" : note;
     }
+    // A failed save has already put its error in the status line.
+    if (saved) SetTransientStatus(std::move(msg));
   }
   overlays_.Close();
   Render();
@@ -738,18 +759,21 @@ void TuiController::SaveDefaultThinking(pike::ai::ThinkingLevel level) {
   const bool has_ov =
       !key.empty() &&
       EffectiveSettings().tui.model_thinking_levels.contains(key);
-  SetTransientStatus("thinking=" + name + " (saved as default)");
   Patch patch;
   if (has_ov)
     patch.model_thinking_levels.emplace(key, name);
   else
     patch.default_thinking = name;
-  (void)PersistSettings(std::move(patch), [&]() {
-    if (has_ov)
-      local_settings_.tui.model_thinking_levels[key] = name;
-    else
-      local_settings_.default_thinking = name;
-  });
+  if (PersistSettings(patch, [&]() {
+        if (has_ov)
+          local_settings_.tui.model_thinking_levels[key] = name;
+        else
+          local_settings_.default_thinking = name;
+      })) {
+    const std::string note = ProjectOverrideNote(patch);
+    SetTransientStatus("thinking=" + name +
+                       (note.empty() ? " (saved as default)" : note));
+  }
   Render();
 }
 
@@ -821,7 +845,7 @@ void TuiController::SetModelThinkingLevel(
                                : std::nullopt;
   Patch patch;
   patch.model_thinking_levels.emplace(key, level_str);
-  if (!PersistSettings(std::move(patch), [&]() {
+  if (!PersistSettings(patch, [&]() {
         if (level_str)
           local_settings_.tui.model_thinking_levels[key] = *level_str;
         else
@@ -829,15 +853,16 @@ void TuiController::SetModelThinkingLevel(
       })) {
     return Render();
   }
+  const std::string note = ProjectOverrideNote(patch);
   if (level) {
-    SetTransientStatus(key + " thinking=" + *level_str);
+    SetTransientStatus(key + " thinking=" + *level_str + note);
     const auto [cp, cid] = CurrentProviderAndModel();
     if (cid == model_id && (provider.empty() || cp.empty() || cp == provider)) {
       (void)channel_.Submit(pike::session::SessionCommand{
           pike::session::SetThinkingLevel{.level = *level}});
     }
   } else {
-    SetTransientStatus("cleared thinking override for " + key);
+    SetTransientStatus("cleared thinking override for " + key + note);
   }
   RefreshSettingsOverlayIfOpen();
   Render();
@@ -1395,10 +1420,17 @@ void TuiController::SwitchSession(const std::string& session_path_or_id) {
       return;
     }
   }
-  if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
-                                                  session_path_or_id})) {
+  if (!ResumeSession(session_path_or_id)) {
     Render();
   }
+}
+
+bool TuiController::ResumeSession(const std::string& session_path_or_id) {
+  // Under `pike --resume` the first session picked is the one being launched.
+  const bool launching = open_resume_picker_ && base_.records.empty();
+  return SubmitCmd(
+      pike::session::ResumeSession{.session_path_or_id = session_path_or_id,
+                                   .keep_launch_choices = launching});
 }
 
 void TuiController::ResolveMissingSessionCwd(const std::string& action) {
@@ -1410,8 +1442,7 @@ void TuiController::ResolveMissingSessionCwd(const std::string& action) {
   }
   if (action == "continue") {
     pending_continue_cwd_override_ = pending->fallback_cwd;
-    if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
-                                                    pending->session_path})) {
+    if (!ResumeSession(pending->session_path)) {
       pending_continue_cwd_override_.reset();
       Render();
       return;
@@ -1433,8 +1464,7 @@ void TuiController::ResolveMissingSessionCwd(const std::string& action) {
       Render();
       return;
     }
-    if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
-                                                    forked->session_locator})) {
+    if (!ResumeSession(forked->session_locator)) {
       Render();
       return;
     }
@@ -1649,6 +1679,7 @@ void TuiController::CycleSettingItem(const std::string& key) {
       })) {
     return Render();
   }
+  out.status += ProjectOverrideNote(out.patch);
   if (out.apply_post) out.apply_post();
   if (out.patch.show_terminal_progress) UpdateProgramStatus();
   if (out.header) RefreshStartupHeader();

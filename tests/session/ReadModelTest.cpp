@@ -168,11 +168,15 @@ TEST_CASE("ReadModel: patch algebra, validation, recovery, queues, terminals") {
         {15, RecordAppended{"l1", "r1", LabelRecord{"r1", "v1"},
                             "2026-03-01T10:00:03.000Z"}},
         {16, RecordAppended{"m1", "l1", ModelChangeRecord{"openai", "gpt-5"}}},
-        {17, SessionSettingsChanged{.session_locator = "/tmp/s.jsonl",
+        {17, SessionSettingsChanged{.thinking_level = "high",
+                                    .steering_mode = "all",
+                                    .follow_up_mode = "all",
+                                    .auto_compaction_enabled = false,
+                                    .auto_retry_enabled = false,
+                                    .session_locator = "/tmp/s.jsonl",
                                     .user_settings = upd}},
-        {18, ResourcesReloaded{.resources = {.reload_generation = 2,
-                                             .settings = upd},
-                               .thinking_level = "high"}},
+        // Reports the files on disk; settings in effect do not move.
+        {18, ResourcesReloaded{.resources = {.reload_generation = 2}}},
     };
     const auto a2 = ApplyReadModelPatches(b2, p2);
     REQUIRE(a2.has_value());

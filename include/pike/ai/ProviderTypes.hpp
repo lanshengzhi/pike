@@ -124,6 +124,14 @@ struct OAuthCredentialData {
   return token.find("sk-ant-oat") != std::string_view::npos;
 }
 
+// The scope a protocol gets when nothing configures one.
+[[nodiscard]] constexpr PromptCacheScope DefaultPromptCacheScope(
+    std::optional<ProviderProtocol> protocol) noexcept {
+  return protocol == ProviderProtocol::kOpenAiResponses
+             ? PromptCacheScope::kSession
+             : PromptCacheScope::kPrefix;
+}
+
 struct ProviderRouteConfig {
   // Engaged for valid protocols; `std::nullopt` represents an invalid
   // `config.json` protocol string whose raw value is preserved in
@@ -137,6 +145,8 @@ struct ProviderRouteConfig {
   std::string stored_api_key{};
   std::map<std::string, std::string> extra_headers{};
   PromptCacheScope prompt_cache_scope{PromptCacheScope::kPrefix};
+  // `prompt_cache_scope` came from `config.json`, not from the protocol.
+  bool prompt_cache_scope_configured{false};
   ProviderCompat compat{};
   RouteAuthMode auth_mode{RouteAuthMode::kStaticApiKey};
   bool is_subscription{false};
@@ -247,8 +257,8 @@ struct ProviderWireInfo {
 struct ModelCyclePlan {
   ModelInfo model{};
   std::string model_key{};
-  std::optional<ThinkingLevel> set_thinking{};
-  ThinkingLevel effective_thinking{ThinkingLevel::kOff};
+  // Level named beside the model in the scoped list (`model:level`).
+  std::optional<ThinkingLevel> scoped_thinking{};
   bool is_scoped{false};
 
   bool operator==(const ModelCyclePlan&) const = default;

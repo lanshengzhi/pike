@@ -1925,9 +1925,9 @@ pike::Task<Result<StreamedSummary>> StreamSummary(
 
 pike::Task<Result<StreamedSummary>> StreamSummaryWithRetry(
     pike::EventLoop* loop, pike::ai::ModelRuntime::InferenceView inference,
-    const pike::ai::InferenceRequest& request, const RecoveryConfig& recovery,
-    bool retry_enabled, std::string_view label, pike::CancelToken token) {
-  const RecoveryConfig norm = detail::NormalizeRecoveryConfig(recovery);
+    const pike::ai::InferenceRequest& request,
+    const RetryPolicySource& retry_policy, std::string_view label,
+    pike::CancelToken token) {
   std::uint32_t attempt = 0;
   while (true) {
     auto res = co_await StreamSummary(inference, request, label, token);
@@ -1937,7 +1937,10 @@ pike::Task<Result<StreamedSummary>> StreamSummaryWithRetry(
     if (token.IsCancelled() || res.error().code == ErrorCode::kCancelled) {
       co_return std::unexpected(std::move(res.error()));
     }
-    if (!retry_enabled || !detail::IsTransientError(res.error().code) ||
+    const RetryPolicy policy = retry_policy ? retry_policy() : RetryPolicy{};
+    const RecoveryConfig norm =
+        detail::NormalizeRecoveryConfig(policy.recovery);
+    if (!policy.enabled || !detail::IsTransientError(res.error().code) ||
         attempt >= norm.max_retries) {
       co_return std::unexpected(std::move(res.error()));
     }
@@ -2020,8 +2023,8 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
           request.model, kSummarizationSystemPrompt,
           BuildHistorySummaryPrompt(plan), plan.max_summary_tokens);
       auto hist_res = co_await StreamSummaryWithRetry(
-          request.loop, inference, hist_req, request.recovery,
-          request.retry_enabled, "Summarization", token);
+          request.loop, inference, hist_req, request.retry_policy,
+          "Summarization", token);
       if (!hist_res.has_value()) {
         co_return std::unexpected(std::move(hist_res.error()));
       }
@@ -2033,8 +2036,8 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
         request.model, kSummarizationSystemPrompt,
         BuildTurnPrefixSummaryPrompt(plan), plan.max_summary_tokens);
     auto prefix_res = co_await StreamSummaryWithRetry(
-        request.loop, inference, prefix_req, request.recovery,
-        request.retry_enabled, "Turn prefix summarization", token);
+        request.loop, inference, prefix_req, request.retry_policy,
+        "Turn prefix summarization", token);
     if (!prefix_res.has_value()) {
       co_return std::unexpected(std::move(prefix_res.error()));
     }
@@ -2048,8 +2051,8 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
         request.model, kSummarizationSystemPrompt,
         BuildHistorySummaryPrompt(plan), plan.max_summary_tokens);
     auto streamed = co_await StreamSummaryWithRetry(
-        request.loop, inference, hist_req, request.recovery,
-        request.retry_enabled, "Summarization", std::move(token));
+        request.loop, inference, hist_req, request.retry_policy,
+        "Summarization", std::move(token));
     if (!streamed.has_value()) {
       co_return std::unexpected(std::move(streamed.error()));
     }
@@ -2103,7 +2106,7 @@ pike::Task<Result<std::optional<BranchSummaryResult>>> SummarizeBranchTask(
       BuildSummaryInferenceRequest(request.model, kBranchSummarySystemPrompt,
                                    std::move(prompt), plan.max_summary_tokens);
   auto streamed = co_await StreamSummaryWithRetry(
-      request.loop, inference, sum_req, request.recovery, request.retry_enabled,
+      request.loop, inference, sum_req, request.retry_policy,
       "Branch summarization", std::move(token));
   if (!streamed.has_value()) {
     co_return std::unexpected(std::move(streamed.error()));
@@ -2804,8 +2807,7 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
        .custom_instructions = std::move(spec.custom_instructions),
        .force = spec.force,
        .loop = spec.loop,
-       .recovery = spec.recovery,
-       .retry_enabled = spec.retry_enabled},
+       .retry_policy = std::move(spec.retry_policy)},
       token);
   if (is_active && !is_active()) {
     co_return false;

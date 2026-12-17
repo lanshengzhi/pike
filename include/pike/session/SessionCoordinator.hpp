@@ -227,9 +227,14 @@ class SessionCoordinator {
     std::string host_system_suffix{};
     std::string model{};
     std::string provider{};
-    // Unified thinking level for Prompt Run requests. ModelRuntime clamps it
-    // to the active model's capability before dispatch.
-    pike::ai::ThinkingLevel thinking{pike::ai::ThinkingLevel::kOff};
+    // Thinking level chosen at launch, before clamping to the active model.
+    // nullopt falls back to the model's own setting, then `default_thinking`.
+    std::optional<pike::ai::ThinkingLevel> thinking{};
+    // True when the caller named `model` / `thinking` itself (a CLI flag or a
+    // SessionSpec field). Named values outrank the history of a session being
+    // resumed; otherwise the history wins.
+    bool explicit_model{false};
+    bool explicit_thinking{false};
     // Queue drain policy for Steering and Follow-Up messages.
     pike::config::QueueDeliveryMode steering_mode{
         pike::config::QueueDeliveryMode::kOneAtATime};

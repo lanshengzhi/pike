@@ -676,7 +676,7 @@ void SanitizeSettings(Settings& s, const std::string* path,
   }
 }
 
-std::optional<pike::json::Doc> ReadConfigDoc(
+std::optional<std::string> ReadConfigText(
     const std::string& path, std::string_view scope_label,
     std::vector<ResourceDiagnostic>& diags) {
   std::error_code ec;
@@ -690,9 +690,17 @@ std::optional<pike::json::Doc> ReadConfigDoc(
                  " config.json: " + raw.error().message);
     return std::nullopt;
   }
-  std::string_view content = *raw;
-  if (content.starts_with("\xEF\xBB\xBF")) content.remove_prefix(3);
-  auto parsed = pike::json::ParseDoc(content);
+  if (raw->starts_with("\xEF\xBB\xBF")) raw->erase(0, 3);
+  return std::move(*raw);
+}
+
+std::optional<pike::json::Doc> ParseConfigText(
+    const std::optional<std::string>& content, const std::string& path,
+    std::string_view scope_label, std::vector<ResourceDiagnostic>& diags) {
+  if (!content) {
+    return std::nullopt;
+  }
+  auto parsed = pike::json::ParseDoc(*content);
   if (!parsed) {
     EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to parse " + std::string{scope_label} +
@@ -952,23 +960,20 @@ std::vector<std::string> ApplyToolModifiers(
   return result;
 }
 
-LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
-                            bool project_trusted) {
-  LoadedSettings out;
-  out.user_path =
-      config_dir.empty() ? std::string{} : UserConfigPath(config_dir);
-  out.project_path = ProjectConfigPath(ResolvePath(cwd));
+namespace {
 
-  if (auto user_doc = ReadConfigDoc(out.user_path, "user", out.diagnostics)) {
+// Decodes `user_json` and `project_json` into the three `Settings` values.
+void DecodeLoadedSettings(LoadedSettings& out) {
+  if (const auto user_doc = ParseConfigText(out.user_json, out.user_path,
+                                            "user", out.diagnostics)) {
     out.user = DecodeSettingsDoc(user_doc->Root(), out.user_path, "user",
                                  out.diagnostics);
   }
   out.merged = out.user;
-  if (!project_trusted) return out;
 
-  const auto proj_doc =
-      ReadConfigDoc(out.project_path, "project", out.diagnostics);
-  if (!proj_doc) return out;
+  const auto proj_doc = ParseConfigText(out.project_json, out.project_path,
+                                        "project", out.diagnostics);
+  if (!proj_doc) return;
 
   out.project_loaded = true;
   out.project = DecodeSettingsDoc(proj_doc->Root(), out.project_path, "project",
@@ -1014,6 +1019,38 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
     out.merged.default_tools = std::move(combined);
   }
   SanitizeSettings(out.merged, nullptr, "merged", nullptr);
+}
+
+}  // namespace
+
+LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
+                            bool project_trusted) {
+  LoadedSettings out;
+  out.user_path =
+      config_dir.empty() ? std::string{} : UserConfigPath(config_dir);
+  out.project_path = ProjectConfigPath(ResolvePath(cwd));
+  out.user_json = ReadConfigText(out.user_path, "user", out.diagnostics);
+  if (project_trusted) {
+    out.project_json =
+        ReadConfigText(out.project_path, "project", out.diagnostics);
+  }
+  DecodeLoadedSettings(out);
+  return out;
+}
+
+LoadedSettings ApplyUserSettingsPatch(const LoadedSettings& loaded,
+                                      const UserSettingsPatch& patch) {
+  LoadedSettings out;
+  out.user_path = loaded.user_path;
+  out.project_path = loaded.project_path;
+  out.project_json = loaded.project_json;
+  auto root = pike::json::Parse(loaded.user_json.value_or("{}"));
+  if (!root || !root->IsObject()) {
+    root = pike::json::Value{pike::json::Object{}};
+  }
+  ApplyPatchToJsonObject(*root->AsObject(), patch);
+  out.user_json = pike::json::WritePretty(*root);
+  DecodeLoadedSettings(out);
   return out;
 }
 

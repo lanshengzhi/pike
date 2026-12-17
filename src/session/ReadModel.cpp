@@ -615,25 +615,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [&](const SessionExported& v) {
             next.last_export_path = v.output_path;
           },
-          [&](const ResourcesReloaded& v) {
-            next.resources = v.resources;
-            const auto& m = v.resources.settings;
-            next.steering_mode = std::string{
-                pike::config::QueueDeliveryModeName(m.steering_mode)};
-            next.follow_up_mode = std::string{
-                pike::config::QueueDeliveryModeName(m.follow_up_mode)};
-            next.auto_compaction_enabled = m.compaction.enabled;
-            next.auto_retry_enabled = m.retry.enabled;
-            if (v.thinking_level) {
-              next.thinking_level = *v.thinking_level;
-            }
-            if (v.cache_retention) {
-              next.cache_retention = *v.cache_retention;
-            }
-            if (v.prompt_cache_scope) {
-              next.prompt_cache_scope = *v.prompt_cache_scope;
-            }
-          },
+          [&](const ResourcesReloaded& v) { next.resources = v.resources; },
           [&](const McpStateUpdated& v) {
             next.mcp_servers = v.servers;
             next.last_mcp_status = v.status_message;

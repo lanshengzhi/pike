@@ -368,10 +368,7 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
           ? ParsePromptCacheScope(*loaded.merged.prompt_cache_scope)
           : std::nullopt;
   auto default_scope_for = [&](std::optional<ProviderProtocol> proto) {
-    if (global_cache_scope) return *global_cache_scope;
-    return proto == ProviderProtocol::kOpenAiResponses
-               ? PromptCacheScope::kSession
-               : PromptCacheScope::kPrefix;
+    return global_cache_scope.value_or(DefaultPromptCacheScope(proto));
   };
   for (const auto& [name, ep] : loaded.merged.providers) {
     const auto proto = ParseProviderProtocol(ep.protocol);
@@ -388,6 +385,8 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
         .api_key_env = ep.api_key_env,
         .extra_headers = ep.extra_headers,
         .prompt_cache_scope = scope,
+        .prompt_cache_scope_configured =
+            ep.prompt_cache_scope || global_cache_scope,
         .compat =
             ep.compat ? ConvertProviderCompat(*ep.compat) : ProviderCompat{}};
     if (const auto oit = cfg.stored_oauth_credentials.find(name);
@@ -415,6 +414,7 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
             .base_url = "https://api.individual.githubcopilot.com",
             .prompt_cache_scope =
                 default_scope_for(ProviderProtocol::kOpenAiChatCompletions),
+            .prompt_cache_scope_configured = global_cache_scope.has_value(),
             .auth_mode = RouteAuthMode::kOAuthBearer,
             .is_subscription = gh->second.is_subscription,
             .stored_oauth = gh->second,
@@ -477,7 +477,8 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
                   std::string{ProviderProtocolName(preset->protocol)},
               .base_url = std::string{preset->default_base_url},
               .api_key = options.api_key_override,
-              .prompt_cache_scope = default_scope_for(preset->protocol)});
+              .prompt_cache_scope = default_scope_for(preset->protocol),
+              .prompt_cache_scope_configured = global_cache_scope.has_value()});
     }
   }
   return out;
@@ -1468,14 +1469,12 @@ struct ModelRuntime::Impl {
   }
 
   std::optional<ModelCyclePlan> PlanModelCycle(std::string_view active_spec,
-                                               ThinkingLevel active_thinking,
                                                bool backward) const {
     const auto avail = AvailableModels();
     const bool is_scoped = !scoped_models.empty();
     struct Cand {
       ModelInfo model{};
       std::optional<ThinkingLevel> thinking{};
-      bool has_caps{true};
     };
     std::vector<Cand> list;
     if (is_scoped) {
@@ -1483,13 +1482,12 @@ struct ModelRuntime::Impl {
         if (avail.empty() || std::ranges::any_of(avail, [&](const auto& m) {
               return MatchesModelInfo(m, sm.model);
             })) {
-          list.push_back({sm.model, sm.thinking_level,
-                          !avail.empty() || sm.model.SupportsReasoning()});
+          list.push_back({sm.model, sm.thinking_level});
         }
       }
     } else {
       for (const auto& m : avail) {
-        if (m.kind == ModelKind::kChat) list.push_back({m, std::nullopt, true});
+        if (m.kind == ModelKind::kChat) list.push_back({m, std::nullopt});
       }
     }
     if (list.empty()) return std::nullopt;
@@ -1509,21 +1507,10 @@ struct ModelRuntime::Impl {
                                           (backward ? list.size() - 1 : 1)) %
                                              list.size();
     const auto& ch = list[next];
-    ModelCyclePlan plan{.model = ch.model,
-                        .model_key = FormatModelKey(ch.model),
-                        .effective_thinking = active_thinking,
-                        .is_scoped = is_scoped};
-    if (ch.thinking) {
-      const auto tgt =
-          ch.has_caps ? ch.model.ClampThinking(*ch.thinking) : *ch.thinking;
-      plan.set_thinking = tgt;
-      plan.effective_thinking = tgt;
-    } else if (ch.has_caps) {
-      const auto cl = ch.model.ClampThinking(active_thinking);
-      if (cl != active_thinking) plan.set_thinking = cl;
-      plan.effective_thinking = cl;
-    }
-    return plan;
+    return ModelCyclePlan{.model = ch.model,
+                          .model_key = FormatModelKey(ch.model),
+                          .scoped_thinking = ch.thinking,
+                          .is_scoped = is_scoped};
   }
 
   pike::HttpClient* http{nullptr};
@@ -2637,10 +2624,11 @@ std::string ModelRuntime::ConstCatalogView::ExtractProviderPrefix(
     std::string_view spec) const {
   return ConstImpl() ? ConstImpl()->ExtractProviderPrefix(spec) : std::string{};
 }
-PromptCacheScope ModelRuntime::ConstCatalogView::PromptCacheScopeFor(
+std::optional<ProviderRouteConfig>
+ModelRuntime::ConstCatalogView::EffectiveRouteFor(
     std::string_view spec, std::string_view provider_hint) const {
   const auto* i = ConstImpl();
-  if (!i || i->is_mock || !i->catalog) return PromptCacheScope::kPrefix;
+  if (!i || i->is_mock || !i->catalog) return std::nullopt;
   const auto res = spec.empty()
                        ? i->ResolveRoute(spec)
                        : i->ResolveRouteExplicit(
@@ -2652,9 +2640,20 @@ PromptCacheScope ModelRuntime::ConstCatalogView::PromptCacheScopeFor(
           ? res->provider
           : (!provider_hint.empty() ? std::string{provider_hint}
                                     : i->ExtractProviderPrefix(spec));
-  if (prov.empty()) return PromptCacheScope::kPrefix;
-  const auto r = i->catalog->EffectiveRoute(prov);
-  return r ? r->prompt_cache_scope : PromptCacheScope::kPrefix;
+  return prov.empty() ? std::nullopt : i->catalog->EffectiveRoute(prov);
+}
+PromptCacheScope ModelRuntime::ConstCatalogView::PromptCacheScopeFor(
+    std::string_view spec, std::string_view provider_hint) const {
+  const auto route = EffectiveRouteFor(spec, provider_hint);
+  return route ? route->prompt_cache_scope : PromptCacheScope::kPrefix;
+}
+PromptCacheScope ModelRuntime::ConstCatalogView::DefaultPromptCacheScopeFor(
+    std::string_view spec, std::string_view provider_hint) const {
+  const auto route = EffectiveRouteFor(spec, provider_hint);
+  if (!route) return PromptCacheScope::kPrefix;
+  return route->prompt_cache_scope_configured
+             ? DefaultPromptCacheScope(route->protocol)
+             : route->prompt_cache_scope;
 }
 std::vector<ThinkingLevel>
 ModelRuntime::ConstCatalogView::AvailableThinkingLevels(
@@ -2699,10 +2698,8 @@ std::vector<ScopedModel> ModelRuntime::ConstCatalogView::ScopedModels() const {
   return ConstImpl() ? ConstImpl()->scoped_models : std::vector<ScopedModel>{};
 }
 std::optional<ModelCyclePlan> ModelRuntime::ConstCatalogView::PlanModelCycle(
-    std::string_view active_model, ThinkingLevel active_thinking,
-    bool backward) const {
-  return ConstImpl() ? ConstImpl()->PlanModelCycle(active_model,
-                                                   active_thinking, backward)
+    std::string_view active_model, bool backward) const {
+  return ConstImpl() ? ConstImpl()->PlanModelCycle(active_model, backward)
                      : std::nullopt;
 }
 std::optional<ThinkingLevel> ModelRuntime::ConstCatalogView::PlanThinkingCycle(

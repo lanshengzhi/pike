@@ -483,9 +483,9 @@ struct CompactionFinished {
   bool operator==(const CompactionFinished&) const = default;
 };
 
-// Published when session-scoped runtime settings mutate (`SwitchModel` on an
-// empty session, `SetThinkingLevel`, `SetAutoCompaction`, `SetQueueMode`,
-// `SetAutoRetry`).
+// The only patch that changes a setting in effect, apart from the records and
+// `BranchSwitched` / `SessionReplaced`, which carry the model and thinking
+// level of the branch they move to. Holds just the fields that changed.
 struct SessionSettingsChanged {
   static constexpr std::string_view kKind = "session_settings_changed";
   std::optional<std::string> provider{};
@@ -569,11 +569,6 @@ struct SessionExported {
 struct ResourcesReloaded {
   static constexpr std::string_view kKind = "resources_reloaded";
   ReadResources resources{};
-  // Set when reload updates the initial thinking level on an empty session.
-  std::optional<std::string> thinking_level{};
-  // Effective cache policy after reload.
-  std::optional<std::string> cache_retention{};
-  std::optional<std::string> prompt_cache_scope{};
   bool operator==(const ResourcesReloaded&) const = default;
 };
 

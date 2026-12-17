@@ -93,6 +93,9 @@ struct NewSession {
 struct ResumeSession {
   static constexpr std::string_view kKind = "resume_session";
   std::string session_path_or_id{};
+  // Set when the resume completes a launch (`pike --resume`): a model or
+  // thinking level named at launch then outranks the session's history.
+  bool keep_launch_choices{false};
 };
 
 struct SetSessionName {

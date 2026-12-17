@@ -239,6 +239,7 @@ class TuiController final {
   void HandleShell(std::string command, bool exclude_from_context);
   void InterruptRun();
   void SwitchSession(const std::string& session_path_or_id);
+  bool ResumeSession(const std::string& session_path_or_id);
   void StartNewSession();
 
   [[nodiscard]] std::string_view CurrentActiveModel() const noexcept;
@@ -251,9 +252,10 @@ class TuiController final {
       const;
   void SelectModelImpl(std::string_view provider, const std::string& model_id,
                        bool save_default);
-  void ApplyModelThinkingOverrideAfterSwitch(
-      std::string_view chosen_provider, const std::string& model_id,
-      const std::optional<pike::ai::ModelInfo>& chosen_info);
+  // Non-empty when `.pike/config.json` overrides a session setting in `patch`
+  // that was just saved to the user's config.
+  [[nodiscard]] std::string ProjectOverrideNote(
+      const pike::config::UserSettingsPatch& patch) const;
   [[nodiscard]] std::vector<SettingsItemSpec> BuildSettingsItems() const;
   void RefreshSettingsOverlayIfOpen();
   void RefreshModelsAsync();
