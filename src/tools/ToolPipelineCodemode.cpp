@@ -1667,7 +1667,8 @@ pike::Task<ToolOutcome> RunMultiFileWork(pike::WeakHandle<ImplT> owner,
       pool == nullptr ? work()
                       : co_await pool->Run(std::move(work), std::move(token));
   if (!done.has_value()) {
-    co_return detail::FailOutcome(req, std::move(done.error()));
+    co_return detail::UnwrapOffloadedOutcome(
+        req, std::unexpected(std::move(done.error())));
   }
   if (auto* cur = owner.Get(); cur != nullptr) {
     for (const std::string& path : done->observed_paths) {
