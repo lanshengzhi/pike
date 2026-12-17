@@ -239,6 +239,7 @@ class TuiController final {
   void HandleShell(std::string command, bool exclude_from_context);
   void InterruptRun();
   void SwitchSession(const std::string& session_path_or_id);
+  bool ResumeSession(const std::string& session_path_or_id);
   void StartNewSession();
 
   [[nodiscard]] std::string_view CurrentActiveModel() const noexcept;

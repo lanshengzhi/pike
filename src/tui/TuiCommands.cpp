@@ -679,8 +679,17 @@ std::string TuiController::ProjectOverrideNote(const Patch& patch) const {
         pike::config::QueueDeliveryModeName);
   check(patch.follow_up_mode, now.follow_up_mode,
         pike::config::QueueDeliveryModeName);
-  check(patch.default_thinking, now.default_thinking.value_or("off"),
-        [](const std::string& level) { return level; });
+  const auto text = [](const std::string& v) { return v; };
+  check(patch.default_thinking, now.default_thinking.value_or("off"), text);
+  check(patch.default_provider, now.tui.default_provider.value_or(""), text);
+  check(patch.default_model, now.default_model.value_or(""), text);
+  for (const auto& [model, saved] : patch.model_thinking_levels) {
+    const auto it = now.tui.model_thinking_levels.find(model);
+    const auto configured = it != now.tui.model_thinking_levels.end()
+                                ? std::optional{it->second}
+                                : std::nullopt;
+    if (configured && configured != saved) kept = *configured;
+  }
   return kept.empty()
              ? kept
              : " (saved; this project's config keeps new sessions at " + kept +
@@ -709,20 +718,23 @@ void TuiController::SelectModelImpl(std::string_view provider,
       }
     }
     std::string msg = "model=" + model_id;
-    if (save_default) msg += " (saved as default)";
     if (base_.thinking_level != previous_thinking) {
       msg += " (thinking=" + base_.thinking_level + ")";
     }
-    SetTransientStatus(std::move(msg));
+    bool saved = true;
     if (save_default) {
       Patch patch;
       patch.default_provider = prov;
       patch.default_model = model_id;
-      (void)PersistSettings(std::move(patch), [&]() {
+      saved = PersistSettings(patch, [&]() {
         local_settings_.tui.default_provider = prov;
         local_settings_.default_model = model_id;
       });
+      const std::string note = ProjectOverrideNote(patch);
+      msg += note.empty() ? " (saved as default)" : note;
     }
+    // A failed save has already put its error in the status line.
+    if (saved) SetTransientStatus(std::move(msg));
   }
   overlays_.Close();
   Render();
@@ -833,7 +845,7 @@ void TuiController::SetModelThinkingLevel(
                                : std::nullopt;
   Patch patch;
   patch.model_thinking_levels.emplace(key, level_str);
-  if (!PersistSettings(std::move(patch), [&]() {
+  if (!PersistSettings(patch, [&]() {
         if (level_str)
           local_settings_.tui.model_thinking_levels[key] = *level_str;
         else
@@ -841,15 +853,16 @@ void TuiController::SetModelThinkingLevel(
       })) {
     return Render();
   }
+  const std::string note = ProjectOverrideNote(patch);
   if (level) {
-    SetTransientStatus(key + " thinking=" + *level_str);
+    SetTransientStatus(key + " thinking=" + *level_str + note);
     const auto [cp, cid] = CurrentProviderAndModel();
     if (cid == model_id && (provider.empty() || cp.empty() || cp == provider)) {
       (void)channel_.Submit(pike::session::SessionCommand{
           pike::session::SetThinkingLevel{.level = *level}});
     }
   } else {
-    SetTransientStatus("cleared thinking override for " + key);
+    SetTransientStatus("cleared thinking override for " + key + note);
   }
   RefreshSettingsOverlayIfOpen();
   Render();
@@ -1407,10 +1420,17 @@ void TuiController::SwitchSession(const std::string& session_path_or_id) {
       return;
     }
   }
-  if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
-                                                  session_path_or_id})) {
+  if (!ResumeSession(session_path_or_id)) {
     Render();
   }
+}
+
+bool TuiController::ResumeSession(const std::string& session_path_or_id) {
+  // Under `pike --resume` the first session picked is the one being launched.
+  const bool launching = open_resume_picker_ && base_.records.empty();
+  return SubmitCmd(
+      pike::session::ResumeSession{.session_path_or_id = session_path_or_id,
+                                   .keep_launch_choices = launching});
 }
 
 void TuiController::ResolveMissingSessionCwd(const std::string& action) {
@@ -1422,8 +1442,7 @@ void TuiController::ResolveMissingSessionCwd(const std::string& action) {
   }
   if (action == "continue") {
     pending_continue_cwd_override_ = pending->fallback_cwd;
-    if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
-                                                    pending->session_path})) {
+    if (!ResumeSession(pending->session_path)) {
       pending_continue_cwd_override_.reset();
       Render();
       return;
@@ -1445,8 +1464,7 @@ void TuiController::ResolveMissingSessionCwd(const std::string& action) {
       Render();
       return;
     }
-    if (!SubmitCmd(pike::session::ResumeSession{.session_path_or_id =
-                                                    forked->session_locator})) {
+    if (!ResumeSession(forked->session_locator)) {
       Render();
       return;
     }

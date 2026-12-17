@@ -260,10 +260,11 @@ struct LoadedSettings {
   std::string project_path{};
   bool project_loaded{false};
   std::vector<ResourceDiagnostic> diagnostics{};
-  // Documents the values above were decoded from (empty when absent), kept so
-  // `ApplyUserSettingsPatch` can change a patch's keys and nothing else.
-  std::string user_json{};
-  std::string project_json{};
+  // Documents the values above were decoded from (unset when there is no file),
+  // kept so `ApplyUserSettingsPatch` can change a patch's keys and nothing
+  // else.
+  std::optional<std::string> user_json{};
+  std::optional<std::string> project_json{};
 };
 
 // Reads user `<config_dir>/config.json` and (when `project_trusted == true`)

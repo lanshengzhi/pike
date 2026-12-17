@@ -760,6 +760,31 @@ TEST_CASE(
           std::vector<std::string>{"b.txt"});
   }
 
+  SUBCASE("turning retry off mid-summary stops further attempts") {
+    auto rt = ModelRuntime::CreateMock({
+        .turns = {TextTurn("ans 1 " + std::string(100, 'a')),
+                  TextTurn("ans 2 " + std::string(100, 'b')),
+                  ErrorTurn(ErrorCode::kRateLimited, "429 one"),
+                  ErrorTurn(ErrorCode::kRateLimited, "429 two"),
+                  TextTurn("unreached")},
+    });
+    SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
+    cfg.compaction.keep_recent_tokens = 20;
+    cfg.recovery.max_retries = 3;
+    cfg.recovery.base_retry_delay = 1ms;
+    auto c = OpenInMemorySession(loop, rt, pipe, "s-sum-retry-off", cfg);
+    REQUIRE(PromptSync(loop, *c, "q1").has_value());
+    REQUIRE(PromptSync(loop, *c, "q2").has_value());
+    const std::size_t before = rt.Inference().RecordedRequests().size();
+
+    REQUIRE(c->Submit(CompactSession{}).has_value());
+    // The first retry is already scheduled; only the decision after it changes.
+    REQUIRE(c->Submit(SetAutoRetry{.enabled = false}).has_value());
+    REQUIRE(PumpUntil(loop, [&] { return !c->HasActiveWork(); }, 3s));
+    CHECK(rt.Inference().RecordedRequests().size() == before + 2U);
+    CHECK(Boundaries(c->Snapshot()).empty());
+  }
+
   SUBCASE(
       "transient summarization errors retry with backoff; auth fails fast") {
     auto rt = ModelRuntime::CreateMock({

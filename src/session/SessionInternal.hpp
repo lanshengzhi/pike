@@ -462,6 +462,14 @@ class ContextCompiler {
       std::string_view model, const Options& options) const;
 };
 
+// Whether and how to retry a failed inference. Summaries take a callable and
+// ask it after each failure, so a setting changed meanwhile counts.
+struct RetryPolicy {
+  bool enabled{true};
+  RecoveryConfig recovery{};
+};
+using RetryPolicySource = std::function<RetryPolicy()>;
+
 struct CompactionRequest {
   std::string provider{};
   std::string model{};
@@ -470,8 +478,7 @@ struct CompactionRequest {
   std::string custom_instructions{};
   bool force{false};
   pike::EventLoop* loop{nullptr};
-  RecoveryConfig recovery{};
-  bool retry_enabled{true};
+  RetryPolicySource retry_policy{};
 };
 
 struct BranchSummaryRequest {
@@ -481,8 +488,7 @@ struct BranchSummaryRequest {
   std::string custom_instructions{};
   std::size_t reserve_tokens{16384};
   pike::EventLoop* loop{nullptr};
-  RecoveryConfig recovery{};
-  bool retry_enabled{true};
+  RetryPolicySource retry_policy{};
 };
 
 struct BranchSummaryResult {
@@ -537,8 +543,7 @@ struct CompactionRunSpec {
   bool will_retry_on_success{false};
   std::string nothing_to_compact_error{};
   pike::EventLoop* loop{nullptr};
-  RecoveryConfig recovery{};
-  bool retry_enabled{true};
+  RetryPolicySource retry_policy{};
 };
 
 [[nodiscard]] pike::Task<pike::Result<bool>> RunCompactionCommit(
@@ -692,8 +697,10 @@ struct SessionCoordinator::Impl {
   void EnsureResourceLoader();
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
-  // Re-derives provider, model, and thinking from the active branch.
-  void RestoreSettingsFromHistory();
+  // Re-derives provider, model, and thinking from the active branch. With
+  // `launching`, a model or level named at launch outranks the branch.
+  void RestoreSettingsFromHistory(bool launching = false);
+  [[nodiscard]] RetryPolicySource LiveRetryPolicy() const;
   // The thinking choice still missing from history, if any.
   [[nodiscard]] std::optional<ThinkingLevelChangeRecord>
   UnrecordedThinkingChoice() const;
@@ -730,7 +737,8 @@ struct SessionCoordinator::Impl {
   [[nodiscard]] std::optional<pike::ai::ProviderProtocol>
   ActiveProviderProtocol() const;
   void PublishSessionReplaced(std::string reason,
-                              std::string forked_editor_text = {});
+                              std::string forked_editor_text = {},
+                              bool launching = false);
   void PublishQueue(std::vector<QueuedPrompt> prompts);
   void ClearAllQueuedPrompts();
   Result<void> EnqueuePrompt(PreparedPrompt prepared, PromptDelivery delivery);
@@ -767,7 +775,10 @@ struct SessionCoordinator::Impl {
       const SwitchModel& command,
       std::optional<pike::ai::ThinkingLevel> scoped_thinking = std::nullopt);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
-  Result<void> CommitThinkingChoice();
+  // Publishes the new settings in one patch before their history records, so no
+  // subscriber sees a new model beside the old thinking level.
+  Result<void> PublishSettingsThenCommit(
+      std::span<const ConversationRecord> records);
   Result<void> SubmitSetCachePolicy(const SetCachePolicy& command);
   Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
   Result<void> SubmitResolveInteraction(const ResolveInteraction& command);

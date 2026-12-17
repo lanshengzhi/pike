@@ -977,6 +977,7 @@ void TuiController::HandleSessionReplaced(
   pending_initial_attachments_.clear();
   initial_msg_timer_.Cancel();
   pending_missing_cwd_resume_.reset();
+  open_resume_picker_ = false;
   active_tool_started_at_.clear();
   session_cwd_override_ =
       std::exchange(pending_continue_cwd_override_, std::nullopt);

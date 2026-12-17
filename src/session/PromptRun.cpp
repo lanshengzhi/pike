@@ -564,6 +564,13 @@ struct SessionCoordinator::Impl::PromptRun
     }
     PIKE_ASSIGN_OR_RETURN(auto ids, host.CommitRecords(batch, turn_id));
     committed_records += ids.size();
+    if (includes_prompt) {
+      prompt_pending = false;
+      prompt_committed = true;
+    }
+    if (!host_handle.Alive()) {
+      return pike::Ok();
+    }
     if (thinking_choice) {
       host.thinking.unrecorded = false;
     }
@@ -580,10 +587,6 @@ struct SessionCoordinator::Impl::PromptRun
       if (*delta_slot < ids.size() && !delta_secs.empty()) {
         host.RecordPromptSections(ids[*delta_slot], std::move(delta_secs));
       }
-    }
-    if (includes_prompt) {
-      prompt_pending = false;
-      prompt_committed = true;
     }
     return pike::Ok();
   }
@@ -717,7 +720,7 @@ struct SessionCoordinator::Impl::PromptRun
         .system_suffix = host.EffectiveWorkspaceSystemSuffix(),
         .cache_retention = host.EffectiveCacheRetention(),
         .cache_scope = host.EffectivePromptCacheScope(),
-        .cache_scope_override = host.config.prompt_cache_scope,
+        .cache_scope_override = host.EffectivePromptCacheScope(),
         .read_media_blob =
             [&host](std::string_view sha256) {
               return host.ReadMediaBlob(sha256);
@@ -811,8 +814,7 @@ struct SessionCoordinator::Impl::PromptRun
          .force = force,
          .will_retry_on_success = will_retry,
          .loop = &host->loop,
-         .recovery = Recovery(*host),
-         .retry_enabled = host->config.auto_retry_enabled},
+         .retry_policy = host->LiveRetryPolicy()},
         [self]() { return self->host_handle.Alive() && !self->finished; },
         [self, force](ConversationRecord rec) -> pike::Status {
           Host* live = self->host_handle.Get();

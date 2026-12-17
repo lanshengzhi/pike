@@ -676,35 +676,31 @@ void SanitizeSettings(Settings& s, const std::string* path,
   }
 }
 
-std::string ReadConfigText(const std::string& path,
-                           std::string_view scope_label,
-                           std::vector<ResourceDiagnostic>& diags) {
+std::optional<std::string> ReadConfigText(
+    const std::string& path, std::string_view scope_label,
+    std::vector<ResourceDiagnostic>& diags) {
   std::error_code ec;
   if (path.empty() || !fs::exists(fs::path{path}, ec) || ec) {
-    return {};
+    return std::nullopt;
   }
   auto raw = pike::ReadFileToString(path);
   if (!raw) {
     EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to read " + std::string{scope_label} +
                  " config.json: " + raw.error().message);
-    return {};
+    return std::nullopt;
   }
   if (raw->starts_with("\xEF\xBB\xBF")) raw->erase(0, 3);
-  if (raw->empty()) {
-    // Distinct from an absent file: an empty document is reported as invalid.
-    return " ";
-  }
   return std::move(*raw);
 }
 
 std::optional<pike::json::Doc> ParseConfigText(
-    std::string_view content, const std::string& path,
+    const std::optional<std::string>& content, const std::string& path,
     std::string_view scope_label, std::vector<ResourceDiagnostic>& diags) {
-  if (content.empty()) {
+  if (!content) {
     return std::nullopt;
   }
-  auto parsed = pike::json::ParseDoc(content);
+  auto parsed = pike::json::ParseDoc(*content);
   if (!parsed) {
     EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to parse " + std::string{scope_label} +
@@ -1048,7 +1044,7 @@ LoadedSettings ApplyUserSettingsPatch(const LoadedSettings& loaded,
   out.user_path = loaded.user_path;
   out.project_path = loaded.project_path;
   out.project_json = loaded.project_json;
-  auto root = pike::json::Parse(loaded.user_json);
+  auto root = pike::json::Parse(loaded.user_json.value_or("{}"));
   if (!root || !root->IsObject()) {
     root = pike::json::Value{pike::json::Object{}};
   }

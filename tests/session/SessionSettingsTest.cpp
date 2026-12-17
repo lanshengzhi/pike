@@ -254,6 +254,21 @@ TEST_CASE(
     c.reset();
     CHECK(r.Resume(locator)->Snapshot().thinking_level == "off");
   }
+  SUBCASE("both named, session picked after launch") {
+    auto c = r.Open(SessionOpenSpec::New({}, r.sessions.path()),
+                    {.model = "small",
+                     .thinking = kOff,
+                     .explicit_model = true,
+                     .explicit_thinking = true});
+    REQUIRE(c->Submit(ResumeSession{.session_path_or_id = locator,
+                                    .keep_launch_choices = true}));
+    CHECK(c->Snapshot().model == "small");
+    CHECK(c->Snapshot().thinking_level == "off");
+    // A later resume is not a launch.
+    REQUIRE(c->Submit(ResumeSession{.session_path_or_id = locator}));
+    CHECK(c->Snapshot().model == "big");
+    CHECK(c->Snapshot().thinking_level == "high");
+  }
   SUBCASE("model named at launch") {
     auto c = r.Resume(locator, {.model = "small", .explicit_model = true});
     CHECK(c->Snapshot().model == "small");
@@ -366,6 +381,105 @@ TEST_CASE("Session settings: saving a setting drops its session override") {
   r.env.WriteUserConfig(R"({"retry":{"enabled":false}})");
   r.Reload(*c);
   CHECK_FALSE(c->Snapshot().auto_retry_enabled);
+}
+
+TEST_CASE("Session settings: a model switch is one settings patch") {
+  SettingsRig r{"{}"};
+  auto c = r.OpenNew();
+  REQUIRE(c->Submit(SetThinkingLevel{.level = kHigh}));
+  REQUIRE(PromptSync(r.loop, *c, "one"));
+  std::vector<SessionSettingsChanged> changes;
+  auto sub = c->Subscribe([&](const ReadModelEvent& ev) {
+    const auto* p = std::get_if<ReadModelPatch>(&ev);
+    if (p == nullptr) return;
+    if (const auto* s = std::get_if<SessionSettingsChanged>(&p->payload)) {
+      changes.push_back(*s);
+    }
+    // `small` cannot run at `high`, so nobody may see the two together.
+    CHECK(c->Snapshot().thinking_level ==
+          (c->Snapshot().model == "small" ? "low" : "high"));
+  });
+  REQUIRE(c->Submit(SwitchModel{.model = "small"}));
+  REQUIRE(changes.size() == 1);
+  CHECK(changes[0].model == "small");
+  CHECK(changes[0].thinking_level == "low");
+}
+
+TEST_CASE("Session settings: a subscriber may close the session on a change") {
+  SettingsRig r{"{}"};
+  auto c = r.OpenNew();
+  const auto close_on = [&](auto wanted) {
+    return c->Subscribe([&c, wanted](const ReadModelEvent& ev) {
+      const auto* p = std::get_if<ReadModelPatch>(&ev);
+      if (p != nullptr && wanted(p->payload)) c.reset();
+    });
+  };
+  SUBCASE("while cycling models") {
+    REQUIRE(PromptSync(r.loop, *c, "one"));
+    auto sub = close_on([](const auto& payload) {
+      return std::holds_alternative<SessionSettingsChanged>(payload);
+    });
+    CHECK_FALSE(c->CycleModel().has_value());
+  }
+  SUBCASE("while a run records the thinking choice") {
+    REQUIRE(c->Submit(SetThinkingLevel{.level = kHigh}));
+    auto sub = close_on([](const auto& payload) {
+      return std::holds_alternative<RecordAppended>(payload);
+    });
+    (void)c->Submit(SubmitPrompt{.prompt = "go"});
+    CHECK(PumpUntil(r.loop, [&] { return c == nullptr; }));
+  }
+  CHECK(c == nullptr);
+}
+
+TEST_CASE("Session settings: `prompt_cache_scope` edits apply on /reload") {
+  IsolatedConfigEnv env;
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  tools::ToolPipeline pipeline{
+      loop,
+      {.workspace_root = env.Root(), .artifacts_dir = env.Root() + "/art"}};
+  const auto write = [&](std::string_view global, std::string_view provider) {
+    env.WriteUserConfig(
+        "{" + std::string{global} +
+        R"("providers":{"gw":{"protocol":"openai_responses",)" +
+        std::string{provider} +
+        R"("base_url":"http://127.0.0.1:9/v1","models":[{"id":"m"}]}}})");
+  };
+  write(R"("prompt_cache_scope":"off",)", "");
+  auto models = ModelRuntime::Open(http, env.MakeOpenOptions(true));
+  REQUIRE(models.has_value());
+  auto c = OpenInMemorySession(
+      loop, *models, pipeline, "scope",
+      {.model = "m",
+       .provider = "gw",
+       .resources = config::ResourceLoaderOptions{
+           .cwd = env.Root(), .config_dir = env.ConfigDir()}});
+  CHECK(c->Snapshot().prompt_cache_scope == "off");
+  const auto after_reload = [&] {
+    REQUIRE(SubmitAndWaitPatch<ResourcesReloaded>(loop, *c, ReloadResources{}));
+    return c->Snapshot().prompt_cache_scope;
+  };
+  write(R"("prompt_cache_scope":"prefix",)", "");
+  CHECK(after_reload() == "prefix");
+  write(R"("prompt_cache_scope":"prefix",)", R"("prompt_cache_scope":"off",)");
+  CHECK(after_reload() == "off");
+  write("", "");
+  CHECK(after_reload() == "session");
+}
+
+TEST_CASE("Session settings: resuming a removed model has no known window") {
+  SettingsRig r{"{}"};
+  std::string locator;
+  {
+    auto c =
+        r.Open(SessionOpenSpec::New({}, r.sessions.path()), {.model = "ghost"});
+    REQUIRE(PromptSync(r.loop, *c, "one"));
+    locator = c->Snapshot().session_locator;
+  }
+  auto c = r.Resume(locator, {.model = "big"});
+  CHECK(c->Snapshot().model == "ghost");
+  CHECK(HasCompactionWarning(*c));
 }
 
 TEST_CASE("Session settings: an unknown model has an unknown window") {

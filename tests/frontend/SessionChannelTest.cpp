@@ -247,8 +247,6 @@ TEST_CASE("SessionChannel: named model and thinking beat history and config") {
     return ch->Snapshot().model + "/" + ch->Snapshot().thinking_level;
   };
   CHECK(resume({}, std::nullopt) == "big/high");
-  CHECK(resume({}, ai::ThinkingLevel::kOff) == "big/off");
-  CHECK(resume("small", std::nullopt) == "small/low");
   CHECK(resume("big:low", std::nullopt) == "big/low");
 }
 

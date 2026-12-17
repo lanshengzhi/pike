@@ -31,6 +31,19 @@ TuiOptions ModeOpts(const char* mode, std::string prompt = {}) {
 
 }  // namespace
 
+// True when the screen row holding `key` also names every value in `values`.
+bool StatusNames(const VirtualTerminal& vt, std::string_view key,
+                 std::initializer_list<std::string_view> values) {
+  for (int r = 0; r < vt.Rows(); ++r) {
+    const auto row = vt.Row(r);
+    if (row.contains(key)) {
+      return std::ranges::all_of(
+          values, [&](std::string_view v) { return row.contains(v); });
+    }
+  }
+  return false;
+}
+
 TEST_CASE("TuiSession: startup, input/clipboard, tools, overlays, suspend") {
   SUBCASE(
       "fullscreen/regular startup, resize, /quit, EOF, editing, clipboard") {
@@ -1423,13 +1436,29 @@ TEST_CASE(
                          R"({"retry":{"enabled":false}})");
     h.Type("\x1b[27u\x1b[27u");
     h.SubmitLine("/reload");
-    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("reloaded resources"); }));
+    REQUIRE(h.WaitUntil([&] {
+      return !h.channel->Snapshot().resources.settings.retry.enabled;
+    }));
     h.SubmitLine("/settings");
     h.Type("Auto retry\r");
     CHECK(h.channel->Snapshot().auto_retry_enabled);
-    CHECK(
-        h.vt.Contains("auto_retry=true (saved; this project's config keeps "
-                      "new sessions at false)"));
+    CHECK(StatusNames(h.vt, "auto_retry=true", {"project", "false"}));
+  }
+  SUBCASE("saving a default model says when the project config overrides it") {
+    ScopedEnv models{"PIKE_MOCK_MODELS",
+                     R"([{"id":"alpha","provider":"mock"},
+                         {"id":"beta","provider":"mock"}])"};
+    TuiHarness h{{}, ModeOpts("fullscreen"), 140, 30};
+    WriteFileWithParents(h.workspace.Path() + "/.pike/config.json",
+                         R"({"default_model":"alpha"})");
+    h.SubmitLine("/reload");
+    REQUIRE(h.WaitUntil([&] {
+      return h.channel->Snapshot().resources.settings.default_model == "alpha";
+    }));
+    h.SubmitLine("/model");
+    h.Type("beta\x13");
+    CHECK(h.channel->Snapshot().model == "beta");
+    CHECK(StatusNames(h.vt, "model=beta", {"project", "alpha"}));
   }
   SUBCASE(
       "/settings omits removed keys and Ctrl+T persists hide_thinking_block") {
@@ -2190,6 +2219,7 @@ TEST_CASE(
       TuiOptions opts = ModeOpts("fullscreen");
       opts.runtime.spec.cwd = old_ws_path;
       opts.runtime.spec.session_dir = shared_sessions.Path();
+      opts.runtime.spec.model = "old-model";
       TuiHarness old_h{{ChatTurn("reply from deleted dir")}, opts, 90, 24};
       old_h.SubmitAndWait("remembered from deleted dir",
                           "reply from deleted dir");
@@ -2201,6 +2231,26 @@ TEST_CASE(
     std::error_code rm_ec;
     std::filesystem::remove_all(old_ws_path, rm_ec);
     REQUIRE_FALSE(std::filesystem::is_directory(old_ws_path, rm_ec));
+
+    // `pike --resume --model X`: the picked session keeps the launch model,
+    // even through the missing-directory prompt.
+    {
+      TuiOptions pick = ModeOpts("fullscreen");
+      pick.runtime.spec.session_dir = shared_sessions.Path();
+      pick.runtime.spec.model = "launch-model";
+      pick.open_resume_picker = true;
+      TuiHarness h{{ChatTurn("reply")}, pick, 100, 28};
+      h.Type("\x1b");
+      h.SubmitLine("/resume " + old_session_path);
+      h.Type("\r");
+      CHECK(h.channel->Snapshot().session_id == old_session_id);
+      CHECK(h.channel->Snapshot().model == "launch-model");
+      h.SubmitLine("/new");
+      h.SubmitLine("/resume " + old_session_path);
+      h.Type("\r");
+      CHECK(h.channel->Snapshot().session_id == old_session_id);
+      CHECK(h.channel->Snapshot().model == "old-model");
+    }
 
     // 2. Open TUI in a valid workspace sharing the session directory.
     TuiOptions cur_opts = ModeOpts("fullscreen");

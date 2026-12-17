@@ -1470,9 +1470,9 @@ Result<SessionContextSettings> ResolveDeferredContextSettings(
   SessionContextSettings settings;
   bool has_provider = false;
   bool has_model = false;
-  bool has_thinking = false;
+  bool has_thinking_change = false;
   for (auto it = context_indices.rbegin(); it != context_indices.rend(); ++it) {
-    if (has_provider && has_model && has_thinking) break;
+    if (has_provider && has_model && has_thinking_change) break;
     const LazyLineEntry& meta = scan.entries[*it];
     // Only an explicit change record can still add anything.
     if (has_provider && has_model && !settings.thinking_level.empty() &&
@@ -1485,9 +1485,9 @@ Result<SessionContextSettings> ResolveDeferredContextSettings(
     auto decoded = DecodeEntry(doc->Root(), 0);
     if (!decoded) continue;
     if (const auto* t = std::get_if<ThinkingLevelChangeRecord>(&*decoded)) {
-      if (!has_thinking) {
+      if (!has_thinking_change) {
         settings.ApplyThinkingChange(*t);
-        has_thinking = true;
+        has_thinking_change = true;
       }
     } else if (const auto* mc = std::get_if<ModelChangeRecord>(&*decoded)) {
       if (!has_provider && !mc->provider.empty()) {
@@ -1507,7 +1507,7 @@ Result<SessionContextSettings> ResolveDeferredContextSettings(
         settings.model_id = a->model;
         has_model = true;
       }
-      if (!has_thinking && settings.thinking_level.empty()) {
+      if (!has_thinking_change && settings.thinking_level.empty()) {
         settings.thinking_level = a->thinking_level;
       }
     }

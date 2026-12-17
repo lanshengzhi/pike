@@ -367,6 +367,9 @@ class ModelRuntime {
         std::string_view spec) const;
     [[nodiscard]] PromptCacheScope PromptCacheScopeFor(
         std::string_view spec, std::string_view provider_hint = {}) const;
+    // The scope that route has when `config.json` sets none.
+    [[nodiscard]] PromptCacheScope DefaultPromptCacheScopeFor(
+        std::string_view spec, std::string_view provider_hint = {}) const;
     [[nodiscard]] std::vector<ThinkingLevel> AvailableThinkingLevels(
         std::string_view model) const;
     [[nodiscard]] std::vector<ModelInfo> FilterModels(
@@ -392,6 +395,9 @@ class ModelRuntime {
     [[nodiscard]] Impl* MutableImpl() const noexcept { return impl_; }
 
    private:
+    [[nodiscard]] std::optional<ProviderRouteConfig> EffectiveRouteFor(
+        std::string_view spec, std::string_view provider_hint) const;
+
     Impl* impl_{nullptr};
   };
 

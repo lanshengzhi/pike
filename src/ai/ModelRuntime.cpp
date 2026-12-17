@@ -368,10 +368,7 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
           ? ParsePromptCacheScope(*loaded.merged.prompt_cache_scope)
           : std::nullopt;
   auto default_scope_for = [&](std::optional<ProviderProtocol> proto) {
-    if (global_cache_scope) return *global_cache_scope;
-    return proto == ProviderProtocol::kOpenAiResponses
-               ? PromptCacheScope::kSession
-               : PromptCacheScope::kPrefix;
+    return global_cache_scope.value_or(DefaultPromptCacheScope(proto));
   };
   for (const auto& [name, ep] : loaded.merged.providers) {
     const auto proto = ParseProviderProtocol(ep.protocol);
@@ -388,6 +385,8 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
         .api_key_env = ep.api_key_env,
         .extra_headers = ep.extra_headers,
         .prompt_cache_scope = scope,
+        .prompt_cache_scope_configured =
+            ep.prompt_cache_scope || global_cache_scope,
         .compat =
             ep.compat ? ConvertProviderCompat(*ep.compat) : ProviderCompat{}};
     if (const auto oit = cfg.stored_oauth_credentials.find(name);
@@ -415,6 +414,7 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
             .base_url = "https://api.individual.githubcopilot.com",
             .prompt_cache_scope =
                 default_scope_for(ProviderProtocol::kOpenAiChatCompletions),
+            .prompt_cache_scope_configured = global_cache_scope.has_value(),
             .auth_mode = RouteAuthMode::kOAuthBearer,
             .is_subscription = gh->second.is_subscription,
             .stored_oauth = gh->second,
@@ -477,7 +477,8 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
                   std::string{ProviderProtocolName(preset->protocol)},
               .base_url = std::string{preset->default_base_url},
               .api_key = options.api_key_override,
-              .prompt_cache_scope = default_scope_for(preset->protocol)});
+              .prompt_cache_scope = default_scope_for(preset->protocol),
+              .prompt_cache_scope_configured = global_cache_scope.has_value()});
     }
   }
   return out;
@@ -2623,10 +2624,11 @@ std::string ModelRuntime::ConstCatalogView::ExtractProviderPrefix(
     std::string_view spec) const {
   return ConstImpl() ? ConstImpl()->ExtractProviderPrefix(spec) : std::string{};
 }
-PromptCacheScope ModelRuntime::ConstCatalogView::PromptCacheScopeFor(
+std::optional<ProviderRouteConfig>
+ModelRuntime::ConstCatalogView::EffectiveRouteFor(
     std::string_view spec, std::string_view provider_hint) const {
   const auto* i = ConstImpl();
-  if (!i || i->is_mock || !i->catalog) return PromptCacheScope::kPrefix;
+  if (!i || i->is_mock || !i->catalog) return std::nullopt;
   const auto res = spec.empty()
                        ? i->ResolveRoute(spec)
                        : i->ResolveRouteExplicit(
@@ -2638,9 +2640,20 @@ PromptCacheScope ModelRuntime::ConstCatalogView::PromptCacheScopeFor(
           ? res->provider
           : (!provider_hint.empty() ? std::string{provider_hint}
                                     : i->ExtractProviderPrefix(spec));
-  if (prov.empty()) return PromptCacheScope::kPrefix;
-  const auto r = i->catalog->EffectiveRoute(prov);
-  return r ? r->prompt_cache_scope : PromptCacheScope::kPrefix;
+  return prov.empty() ? std::nullopt : i->catalog->EffectiveRoute(prov);
+}
+PromptCacheScope ModelRuntime::ConstCatalogView::PromptCacheScopeFor(
+    std::string_view spec, std::string_view provider_hint) const {
+  const auto route = EffectiveRouteFor(spec, provider_hint);
+  return route ? route->prompt_cache_scope : PromptCacheScope::kPrefix;
+}
+PromptCacheScope ModelRuntime::ConstCatalogView::DefaultPromptCacheScopeFor(
+    std::string_view spec, std::string_view provider_hint) const {
+  const auto route = EffectiveRouteFor(spec, provider_hint);
+  if (!route) return PromptCacheScope::kPrefix;
+  return route->prompt_cache_scope_configured
+             ? DefaultPromptCacheScope(route->protocol)
+             : route->prompt_cache_scope;
 }
 std::vector<ThinkingLevel>
 ModelRuntime::ConstCatalogView::AvailableThinkingLevels(
