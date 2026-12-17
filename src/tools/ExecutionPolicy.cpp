@@ -405,7 +405,7 @@ ToolApprovalRequest BuildApprovalRequestForCall(
       const std::string_view tool = file.content.has_value() ? "write" : "edit";
       if (!std::ranges::contains(acts_as, tool)) acts_as.emplace_back(tool);
     }
-    for (const EditManyTarget& target : call.edit_many_targets) {
+    for (const ApprovedTarget& target : call.edit_many_targets) {
       paths.push_back(target.resolved_path);
     }
     return BuildApprovalRequestForMultiPath(

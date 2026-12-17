@@ -339,47 +339,114 @@ TEST_CASE("Tool routes: edit_many without write runs only edits") {
   CHECK(h.ReadDisk("a.txt") == "MUTATED\n");
 }
 
-TEST_CASE("Tool routes: edit_many writes only the targets that were approved") {
-  TempDir outside;
-  const std::string secret = outside.Path() + "/secret.txt";
-  const std::string planted = outside.Path() + "/planted.txt";
-  std::function<void()> swap;
-  std::vector<ToolApprovalRequest> prompts;
-  auto cfg = AllRoutesConfig();
-  cfg.execution_policy = ExecutionPolicy::ApprovalRequired();
-  cfg.approval_handler = AcceptingHandler(prompts, [&swap] { swap(); });
-  ToolHarness h{std::move(cfg)};
-  h.Write("a.txt", "alpha\n");
-  WriteFile(secret, "alpha\n");
-
-  SUBCASE("an existing file replaced by a symlink while approval is pending") {
-    swap = [&] {
-      std::filesystem::remove(h.Path("a.txt"));
-      REQUIRE(::symlink(secret.c_str(), h.Path("a.txt").c_str()) == 0);
-    };
+TEST_CASE("Tool routes: a write lands only on the target that was approved") {
+  struct Swap {
+    std::string_view name;
+    std::string_view path;    // What the call writes or edits.
+    std::string_view victim;  // What a followed swap would change.
+    bool exists;              // Whether `path` exists when approved.
+    std::function<void(ToolHarness&, const std::string& outside)> run;
+  };
+  auto link = [](const std::string& to, const std::string& from) {
+    std::filesystem::remove_all(from);
+    REQUIRE(::symlink(to.c_str(), from.c_str()) == 0);
+  };
+  const std::vector<Swap> swaps{
+      {"an existing file became a symlink", "a.txt", "out/secret.txt", true,
+       [&](ToolHarness& h, const std::string& outside) {
+         link(outside + "/secret.txt", h.Path("a.txt"));
+       }},
+      {"the parent of an existing file became a symlink", "dir/secret.txt",
+       "out/secret.txt", true,
+       [&](ToolHarness& h, const std::string& outside) {
+         link(outside, h.Path("dir"));
+       }},
+      {"a missing file became a symlink", "new.txt", "out/secret.txt", false,
+       [&](ToolHarness& h, const std::string& outside) {
+         link(outside + "/secret.txt", h.Path("new.txt"));
+       }},
+      {"a missing file became a dangling symlink", "new.txt", "out/planted.txt",
+       false,
+       [&](ToolHarness& h, const std::string& outside) {
+         link(outside + "/planted.txt", h.Path("new.txt"));
+       }},
+      {"a missing file was created", "new.txt", "new.txt", false,
+       [](ToolHarness& h, const std::string&) {
+         h.Write("new.txt", "alpha\n");
+       }},
+      {"a missing parent became a symlink", "gone/planted.txt",
+       "out/planted.txt", false,
+       [&](ToolHarness& h, const std::string& outside) {
+         link(outside, h.Path("gone"));
+       }},
+      {"the parent of a missing file became a symlink", "dir/planted.txt",
+       "out/planted.txt", false,
+       [&](ToolHarness& h, const std::string& outside) {
+         link(outside, h.Path("dir"));
+       }},
+  };
+  for (const Route route : kAllRoutes) {
     for (const Op op : {Op::kEdit, Op::kWrite}) {
-      CAPTURE(OpName(op));
-      std::filesystem::remove(h.Path("a.txt"));
-      h.Write("a.txt", "alpha\n");
-      CHECK_FALSE(RunOp(h, Route::kNestedMany, op, "a.txt").success);
-      CHECK(ReadFile(secret) == "alpha\n");
+      for (const Swap& swap : swaps) {
+        CAPTURE(RouteName(route));
+        CAPTURE(OpName(op));
+        CAPTURE(swap.name);
+        TempDir outside;
+        WriteFile(outside.Path() + "/secret.txt", "alpha\n");
+        std::function<void()> on_prompt;
+        std::vector<ToolApprovalRequest> prompts;
+        auto cfg = AllRoutesConfig();
+        cfg.execution_policy = ExecutionPolicy::ApprovalRequired();
+        cfg.approval_handler =
+            AcceptingHandler(prompts, [&on_prompt] { on_prompt(); });
+        ToolHarness h{std::move(cfg)};
+        on_prompt = [&] { swap.run(h, outside.Path()); };
+        h.Write("a.txt", "alpha\n");
+        h.Write("dir/secret.txt", "alpha\n");
+
+        CHECK_FALSE(RunOp(h, route, op, swap.path).success);
+        CHECK(prompts.size() == 1U);
+        const std::string victim =
+            swap.victim.starts_with("out/")
+                ? outside.Path() + std::string{swap.victim.substr(3U)}
+                : h.Path(std::string{swap.victim});
+        if (std::filesystem::exists(victim)) {
+          CHECK(ReadFile(victim) == "alpha\n");
+        } else {
+          CHECK(swap.victim == "out/planted.txt");
+        }
+      }
     }
-    CHECK(prompts.size() == 2U);
+  }
+}
+
+TEST_CASE("Tool routes: an unchanged symlink or missing target is written") {
+  for (const Route route : kAllRoutes) {
+    CAPTURE(RouteName(route));
+    ToolHarness h{AllRoutesConfig()};
+    h.Write("real/a.txt", "alpha\n");
+    REQUIRE(::symlink("real/a.txt", h.Path("link.txt").c_str()) == 0);
+    REQUIRE(::symlink("real/made.txt", h.Path("dangling.txt").c_str()) == 0);
+    REQUIRE(::symlink("real", h.Path("linkdir").c_str()) == 0);
+
+    CHECK(RunOp(h, route, Op::kEdit, "link.txt").success);
+    CHECK(h.ReadDisk("real/a.txt") == "MUTATED\n");
+    CHECK(std::filesystem::is_symlink(h.Path("link.txt")));
+    CHECK(RunOp(h, route, Op::kWrite, "dangling.txt").success);
+    CHECK(h.ReadDisk("real/made.txt") == "MUTATED\n");
+    CHECK(RunOp(h, route, Op::kWrite, "linkdir/sub/deep.txt").success);
+    CHECK(h.ReadDisk("real/sub/deep.txt") == "MUTATED\n");
+    CHECK(RunOp(h, route, Op::kWrite, "x/y/new.txt").success);
+    CHECK(h.ReadDisk("x/y/new.txt") == "MUTATED\n");
   }
 
-  SUBCASE("a missing file that became a symlink while approval is pending") {
-    for (const std::string& destination : {secret, planted}) {
-      CAPTURE(destination);
-      std::filesystem::remove(h.Path("new.txt"));
-      swap = [&] {
-        REQUIRE(::symlink(destination.c_str(), h.Path("new.txt").c_str()) == 0);
-      };
-      CHECK_FALSE(RunOp(h, Route::kNestedMany, Op::kWrite, "new.txt").success);
-    }
-    CHECK(ReadFile(secret) == "alpha\n");
-    CHECK_FALSE(std::filesystem::exists(planted));
-    CHECK(prompts.size() == 2U);
-  }
+  INFO("parallel script writes to one new file run one after the other");
+  ToolHarness h{AllRoutesConfig()};
+  CHECK(h.Code(R"(return await Promise.all([
+    tools.write({path: "same.txt", content: "1\n"}),
+    tools.write({path: "same.txt", content: "2\n"})]);)")
+            .success);
+  CHECK(h.ReadDisk("same.txt") == "2\n");
 }
 
 TEST_CASE("Tool routes: only writes that cannot conflict overlap") {

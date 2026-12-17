@@ -1,5 +1,6 @@
 #include "ToolWireSchemas.hpp"
 
+#include "ExecutionPolicyInternal.hpp"
 #include "ReadKernel.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
@@ -285,32 +286,19 @@ pike::Status WriteFileAtomicallyWithIdentity(
   return pike::Ok();
 }
 
-pike::Result<std::string> ResolveSymlinkChainForWrite(const std::string& path) {
-  namespace fs = std::filesystem;
-  std::string current = path;
-  for (int hop = 0; hop < 40; ++hop) {
-    struct stat st{};
-    if (::lstat(current.c_str(), &st) != 0) {
-      if (errno == ENOENT) return current;
-      return pike::Fail(
-          pike::ErrorCode::kIoError,
-          "cannot stat '" + current + "': " + std::strerror(errno));
-    }
-    if (!S_ISLNK(st.st_mode)) return current;
-    std::error_code ec;
-    fs::path target = fs::read_symlink(fs::path{current}, ec);
-    if (ec) {
-      return pike::Fail(
-          pike::ErrorCode::kIoError,
-          "cannot read symlink '" + current + "': " + ec.message());
-    }
-    if (target.is_relative()) target = fs::path{current}.parent_path() / target;
-    current = target.lexically_normal().generic_string();
-    while (current.size() > 1 && current.back() == '/') current.pop_back();
+// Fails when the approved path now leads to another place, or to a file that
+// did not exist when it was approved. A replaced file is caught by its identity
+// when it is read or written.
+pike::Status CheckStillApproved(const ApprovedTarget& target,
+                                std::string_view display_path) {
+  struct stat st{};
+  const bool appeared = !target.authorized_identity.has_value() &&
+                        ::lstat(target.write_target.c_str(), &st) == 0;
+  if (appeared ||
+      CanonicalizePathFailClosed(target.resolved_path) != target.write_target) {
+    return std::unexpected(TargetChanged("write", display_path));
   }
-  return pike::Fail(
-      pike::ErrorCode::kIoError,
-      "cannot resolve '" + path + "': too many levels of symbolic links");
+  return pike::Ok();
 }
 
 // ---- Multi-Edit Matcher (verbatim + line-widened fuzzy fallback) -----------
@@ -1657,30 +1645,28 @@ UnifiedDiffResult MakeUnifiedDiff(std::string_view old_text,
 
 }  // namespace
 
-pike::Result<std::optional<DeviceInode>> InspectFileTarget(
-    const std::string& resolved, std::string_view display_path) {
+pike::Result<ApprovedTarget> InspectWriteTarget(const std::string& resolved,
+                                                std::string_view display_path) {
+  ApprovedTarget target{.resolved_path = resolved};
   struct stat st{};
-  if (::stat(resolved.c_str(), &st) != 0) {
-    if (errno == ENOENT) return std::optional<DeviceInode>{};
+  if (::stat(resolved.c_str(), &st) == 0) {
+    if (!S_ISREG(st.st_mode)) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "cannot access '" + std::string{display_path} +
+                            "': not a regular file");
+    }
+    target.authorized_identity = IdentityOf(st);
+  } else if (errno != ENOENT) {
     return pike::Fail(pike::ErrorCode::kIoError,
                       "cannot stat '" + std::string{display_path} +
                           "': " + std::strerror(errno));
   }
-  if (!S_ISREG(st.st_mode)) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "cannot access '" + std::string{display_path} +
-                          "': not a regular file");
+  std::optional<std::string> canonical = CanonicalizePathFailClosed(resolved);
+  if (!canonical.has_value()) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot resolve '" + std::string{display_path} + "'");
   }
-  return std::optional<DeviceInode>{IdentityOf(st)};
-}
-
-pike::Result<EditManyTarget> InspectEditManyTarget(
-    const std::string& resolved, std::string_view display_path) {
-  EditManyTarget target{.resolved_path = resolved};
-  PIKE_ASSIGN_OR_RETURN(target.write_target,
-                        ResolveSymlinkChainForWrite(resolved));
-  PIKE_ASSIGN_OR_RETURN(target.authorized_identity,
-                        InspectFileTarget(resolved, display_path));
+  target.write_target = std::move(*canonical);
   return target;
 }
 
@@ -1780,19 +1766,18 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
 }
 
 ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
-                         const std::string& resolved,
-                         std::optional<DeviceInode> authorized_identity) {
-  auto write_target = ResolveSymlinkChainForWrite(resolved);
-  if (!write_target.has_value()) {
-    return FailOutcome(request, std::move(write_target.error()));
+                         const ApprovedTarget& target) {
+  if (pike::Status st = CheckStillApproved(target, args.path);
+      !st.has_value()) {
+    return FailOutcome(request, std::move(st.error()));
   }
   if (const pike::Status st = pike::MakeDirectories(
-          pike::DirectoryOfPath(*write_target), 0755, false, "directory");
+          pike::DirectoryOfPath(target.write_target), 0755, false, "directory");
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
   if (const pike::Status st = WriteFileAtomicallyWithIdentity(
-          *write_target, args.content, 0644, authorized_identity);
+          target.write_target, args.content, 0644, target.authorized_identity);
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
@@ -1801,14 +1786,14 @@ ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
 }
 
 ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
-                        const std::string& resolved, std::size_t max_read_bytes,
-                        std::optional<DeviceInode> authorized_identity) {
-  auto write_target = ResolveSymlinkChainForWrite(resolved);
-  if (!write_target.has_value()) {
-    return FailOutcome(request, std::move(write_target.error()));
+                        const ApprovedTarget& target,
+                        std::size_t max_read_bytes) {
+  if (pike::Status st = CheckStillApproved(target, args.path);
+      !st.has_value()) {
+    return FailOutcome(request, std::move(st.error()));
   }
-  auto snapshot =
-      ReadWholeFile(*write_target, max_read_bytes, authorized_identity);
+  auto snapshot = ReadWholeFile(target.write_target, max_read_bytes,
+                                target.authorized_identity);
   if (!snapshot.has_value()) {
     return FailOutcome(request, std::move(snapshot.error()));
   }
@@ -1817,7 +1802,7 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
     return FailOutcome(request, std::move(planned.error()));
   }
   if (const pike::Status st = WriteFileAtomicallyWithIdentity(
-          *write_target, planned->updated, 0644, snapshot->identity);
+          target.write_target, planned->updated, 0644, snapshot->identity);
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
@@ -1999,15 +1984,11 @@ struct PlannedFileEdit {
 };
 
 pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
-                                                const EditManyTarget& target,
+                                                const ApprovedTarget& target,
                                                 std::size_t max_read_bytes) {
+  PIKE_TRY(CheckStillApproved(target, entry.path));
   const std::string& write_target = target.write_target;
   struct stat st{};
-  if (!target.authorized_identity.has_value() &&
-      ::lstat(write_target.c_str(), &st) == 0) {
-    // Absent when approved, present now: not the target that was approved.
-    return std::unexpected(TargetChanged("write", entry.path));
-  }
   if (entry.content.has_value()) {
     if (::lstat(write_target.c_str(), &st) == 0) {
       if (!S_ISREG(st.st_mode)) {
@@ -2114,13 +2095,13 @@ std::string RollbackPlannedFileEdits(std::span<const PlannedFileEdit> plans,
 
 MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
                                  const EditManyArgs& args,
-                                 std::span<const EditManyTarget> targets,
+                                 std::span<const ApprovedTarget> targets,
                                  std::size_t max_read_bytes) {
   auto fail = [&](pike::Error err) {
     return MultiFileOutcome{.outcome = FailOutcome(request, std::move(err))};
   };
   if (args.atomic) {
-    for (const EditManyTarget& target : targets) {
+    for (const ApprovedTarget& target : targets) {
       if (target.rejected.has_value()) return fail(*target.rejected);
     }
   }
@@ -2136,7 +2117,7 @@ MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
 
   for (std::size_t i = 0U; i < args.files.size(); ++i) {
     const EditManyFileEntry& entry = args.files[i];
-    const EditManyTarget& target = targets[i];
+    const ApprovedTarget& target = targets[i];
     if (target.rejected.has_value()) {
       failures.push_back({entry.path, target.rejected->message});
       continue;
