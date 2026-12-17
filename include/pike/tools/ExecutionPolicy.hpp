@@ -243,6 +243,10 @@ struct ToolApprovalRequest {
   // Parent `codemode` tool_call_id when `nested_in_codemode` is true.
   std::string parent_tool_call_id{};
   std::string tool_name{};
+  // Single-target tools a multi-target call acts as (`read_many` -> `read`;
+  // `edit_many` -> `edit` and/or `write`). `tool_rules` for each one govern the
+  // call alongside rules for `tool_name`, and the strictest result wins.
+  std::vector<std::string> acts_as{};
   std::string arguments_json{};
   ToolCategory category{ToolCategory::kOtherDynamic};
   bool nested_in_codemode{false};

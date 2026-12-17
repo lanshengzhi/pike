@@ -190,16 +190,6 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateToolCallWrapper(
     return std::unexpected(detail::FailOutcome(wrapper_call, std::move(err)));
   };
   const std::string& target_name = wrapper_args.name;
-  if (impl.selection.no_tools) {
-    return fail_wrapper(pike::MakeError(
-        pike::ErrorCode::kToolValidationFailed,
-        "tool '" + target_name + "' is disabled by tool selection"));
-  }
-  if (impl.IsExcludedBySelection(target_name)) {
-    return fail_wrapper(pike::MakeError(
-        pike::ErrorCode::kToolValidationFailed,
-        "tool '" + target_name + "' is excluded by tool selection"));
-  }
   const detail::ToolSpec* target_spec = impl.FindBuiltin(target_name);
   const DynamicTool* target_dyn =
       target_spec == nullptr ? impl.FindDynamic(target_name) : nullptr;
@@ -224,35 +214,14 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateToolCallWrapper(
     out.resolved_arguments_json = target_req.arguments;
     return std::unexpected(std::move(out));
   };
+  if (const pike::Status callable =
+          impl.CheckToolCallable(target_name, target_spec, target_dyn,
+                                 /*allow_model_only=*/false);
+      !callable.has_value()) {
+    return fail_target(callable.error());
+  }
 
   if (target_spec != nullptr) {
-    if (target_spec->exposure == ToolExposure::kHidden) {
-      return fail_target(
-          pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                          "tool '" + target_name + "' is hidden"));
-    }
-    if (target_spec->exposure == ToolExposure::kModelOnly) {
-      return fail_target(pike::MakeError(
-          pike::ErrorCode::kToolValidationFailed,
-          "tool '" + target_name +
-              "' is model-only and cannot be invoked via tool_call"));
-    }
-    if (impl.selection.no_builtin_tools &&
-        detail::IsCoreBuiltinToolName(target_spec->name)) {
-      return fail_target(pike::MakeError(
-          pike::ErrorCode::kToolValidationFailed,
-          "tool '" + target_name + "' is disabled by tool selection"));
-    }
-    if (impl.IsExcludedByCliTools(target_spec->name, false)) {
-      return fail_target(pike::MakeError(
-          pike::ErrorCode::kToolValidationFailed,
-          "tool '" + target_name + "' is excluded by tool selection"));
-    }
-    if (!impl.IsActiveTool(target_spec->name)) {
-      return fail_target(
-          pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                          "tool '" + target_name + "' is not active"));
-    }
     auto checked = detail::ValidateBuiltinArguments(
         target_spec->kind, target_req, detail::BuiltinValidationOptions{});
     if (!checked.has_value()) {
@@ -268,30 +237,6 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateToolCallWrapper(
     };
   }
 
-  if (target_dyn->exposure == ToolExposure::kHidden) {
-    return fail_target(pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                                       "tool '" + target_name + "' is hidden"));
-  }
-  if (target_dyn->exposure == ToolExposure::kModelOnly) {
-    return fail_target(pike::MakeError(
-        pike::ErrorCode::kToolValidationFailed,
-        "tool '" + target_name +
-            "' is model-only and cannot be invoked via tool_call"));
-  }
-  if (impl.IsExcludedByCliTools(
-          target_dyn->schema.name,
-          target_dyn->exposure == ToolExposure::kDeferred ||
-              target_dyn->exposure == ToolExposure::kCodemode)) {
-    return fail_target(pike::MakeError(
-        pike::ErrorCode::kToolValidationFailed,
-        "tool '" + target_name + "' is excluded by tool selection"));
-  }
-  if (target_dyn->exposure == ToolExposure::kDirect &&
-      !impl.IsActiveTool(target_dyn->schema.name)) {
-    return fail_target(
-        pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                        "tool '" + target_name + "' is not active"));
-  }
   if (const pike::Status st = detail::ValidateDynamicArgumentsAgainstSchema(
           target_dyn->schema.name, target_req.arguments,
           target_dyn->schema.parameters_json);
@@ -318,10 +263,11 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateCall(
           call, pike::MakeError(pike::ErrorCode::kToolValidationFailed,
                                 "unknown tool '" + call.name + "'")));
     }
-    if (dynamic->exposure == ToolExposure::kHidden) {
-      return std::unexpected(detail::FailOutcome(
-          call, pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                                "tool '" + call.name + "' is hidden")));
+    if (const pike::Status callable =
+            impl.CheckToolCallable(call.name, nullptr, dynamic,
+                                   /*allow_model_only=*/true);
+        !callable.has_value()) {
+      return std::unexpected(detail::FailOutcome(call, callable.error()));
     }
     if (const pike::Status st =
             detail::ValidateDynamicArgumentsJson(call.name, call.arguments);
@@ -330,6 +276,12 @@ std::expected<detail::ValidatedCall, ToolOutcome> ValidateCall(
     }
     return detail::ValidatedCall{
         .request = call, .dynamic = dynamic, .args = detail::ReadArgs{}};
+  }
+  if (const pike::Status callable =
+          impl.CheckToolCallable(call.name, spec, nullptr,
+                                 /*allow_model_only=*/true);
+      !callable.has_value()) {
+    return std::unexpected(detail::FailOutcome(call, callable.error()));
   }
   auto args = detail::ValidateBuiltinArguments(
       spec->kind, call, detail::BuiltinValidationOptions{});
@@ -806,6 +758,37 @@ bool ToolPipeline::Impl::IsExcludedByCliTools(
 bool ToolPipeline::Impl::IsActiveTool(std::string_view name) const {
   return std::find(active_tools.begin(), active_tools.end(), name) !=
          active_tools.end();
+}
+
+pike::Status ToolPipeline::Impl::CheckToolCallable(
+    std::string_view name, const detail::ToolSpec* spec,
+    const DynamicTool* dynamic, bool allow_model_only) const {
+  auto fail = [&](std::string_view why) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "tool '" + std::string{name} + "' " + std::string{why});
+  };
+  if (selection.no_tools) return fail("is disabled by tool selection");
+  if (IsExcludedBySelection(name)) return fail("is excluded by tool selection");
+  const ToolExposure exposure =
+      spec != nullptr ? spec->exposure : dynamic->exposure;
+  if (exposure == ToolExposure::kHidden) return fail("is hidden");
+  if (exposure == ToolExposure::kModelOnly && !allow_model_only) {
+    return fail("is model-only and cannot be invoked via tool_call");
+  }
+  if (spec != nullptr && selection.no_builtin_tools &&
+      detail::IsCoreBuiltinToolName(name)) {
+    return fail("is disabled by tool selection");
+  }
+  // Deferred and codemode-only dynamic tools are never active, so a positive
+  // CLI allowlist has to be enforced here instead.
+  const bool undeclared =
+      dynamic != nullptr && (exposure == ToolExposure::kDeferred ||
+                             exposure == ToolExposure::kCodemode);
+  if (IsExcludedByCliTools(name, undeclared)) {
+    return fail("is excluded by tool selection");
+  }
+  if (!undeclared && !IsActiveTool(name)) return fail("is not active");
+  return pike::Ok();
 }
 
 bool ToolPipeline::Impl::IsCodemodeActive() const {

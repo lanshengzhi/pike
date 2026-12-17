@@ -928,8 +928,12 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     auto pool = OffloadPool::Create(loop, 2);
     REQUIRE(pool.has_value());
     TempDir ws, art;
-    ToolPipeline pipe{
-        loop, {.workspace_root = ws.Path(), .offload_pool = pool->get()}};
+    const ToolSelectionOptions search_tools{
+        .cli_tools = std::vector<std::string>{"+ls", "+find", "+grep"}};
+    ToolPipeline pipe{loop,
+                      {.workspace_root = ws.Path(),
+                       .selection = search_tools,
+                       .offload_pool = pool->get()}};
     auto call = [&](std::string id, std::string name, std::string args) {
       const auto o = ExecuteBatchSync(loop, pipe, Reqs{Req(id, name, args)});
       REQUIRE(o.size() == 1U);
@@ -981,6 +985,7 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
                     {.workspace_root = ws.Path(),
                      .artifacts_dir = art.Path(),
                      .spillover_threshold_bytes = 512U,
+                     .selection = search_tools,
                      .bash_session_env = {.session_id = "sess-grep-spill"},
                      .offload_pool = pool->get()}};
     const auto outs = ExecuteBatchSync(

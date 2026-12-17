@@ -224,14 +224,38 @@ struct EditManyArgs {
 [[nodiscard]] pike::Result<EditManyArgs> ValidateEditManyArguments(
     std::string_view arguments);
 
-[[nodiscard]] ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
-                                          const ReadManyArgs& args,
-                                          const std::string& workspace_root,
-                                          pike::CancelToken cancel_token = {});
-[[nodiscard]] ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
-                                          const EditManyArgs& args,
-                                          const std::string& workspace_root,
-                                          std::size_t max_read_bytes);
+// One approved `edit_many` target, index-aligned with `EditManyArgs::files`.
+struct EditManyTarget {
+  std::string resolved_path{};
+  // Where the write lands once symlinks in `resolved_path` are followed.
+  // Fixed at approval time and never resolved again.
+  std::string write_target{};
+  // Identity at approval time; empty when the file did not exist yet.
+  std::optional<DeviceInode> authorized_identity{};
+  // Set when the target was rejected before execution. Fails the whole call
+  // when `atomic`, otherwise only this entry.
+  std::optional<pike::Error> rejected{};
+};
+
+[[nodiscard]] pike::Result<EditManyTarget> InspectEditManyTarget(
+    const std::string& resolved, std::string_view display_path);
+
+struct MultiFileOutcome {
+  ToolOutcome outcome{};
+  // Files whose current on-disk content this call read or wrote, so their
+  // identities may be recorded as observed.
+  std::vector<std::string> observed_paths{};
+};
+
+// `resolved_paths` is index-aligned with `args.paths`.
+[[nodiscard]] MultiFileOutcome ExecuteReadMany(
+    const ToolCallRequest& request, const ReadManyArgs& args,
+    std::span<const std::string> resolved_paths,
+    pike::CancelToken cancel_token = {});
+// `targets` is index-aligned with `args.files`.
+[[nodiscard]] MultiFileOutcome ExecuteEditMany(
+    const ToolCallRequest& request, const EditManyArgs& args,
+    std::span<const EditManyTarget> targets, std::size_t max_read_bytes);
 
 [[nodiscard]] pike::Result<std::string> ExecuteLs(
     const std::string& resolved_dir, std::uint64_t limit);

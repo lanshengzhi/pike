@@ -1674,6 +1674,16 @@ pike::Result<std::optional<DeviceInode>> InspectFileTarget(
   return std::optional<DeviceInode>{IdentityOf(st)};
 }
 
+pike::Result<EditManyTarget> InspectEditManyTarget(
+    const std::string& resolved, std::string_view display_path) {
+  EditManyTarget target{.resolved_path = resolved};
+  PIKE_ASSIGN_OR_RETURN(target.write_target,
+                        ResolveSymlinkChainForWrite(resolved));
+  PIKE_ASSIGN_OR_RETURN(target.authorized_identity,
+                        InspectFileTarget(resolved, display_path));
+  return target;
+}
+
 ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                         const std::string& resolved,
                         const ReadExecutionOptions& options,
@@ -1852,17 +1862,24 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
   return outcome;
 }
 
-ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
-                            const ReadManyArgs& args,
-                            const std::string& workspace_root,
-                            pike::CancelToken cancel_token) {
+MultiFileOutcome ExecuteReadMany(const ToolCallRequest& request,
+                                 const ReadManyArgs& args,
+                                 std::span<const std::string> resolved_paths,
+                                 pike::CancelToken cancel_token) {
   const read_kernel::StopCheck stop = [cancel_token]() noexcept {
     return cancel_token.IsCancelled();
   };
+  auto aborted = [&]() {
+    return MultiFileOutcome{
+        .outcome = FailOutcome(
+            request,
+            pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"))};
+  };
   if (read_kernel::IsStopped(stop)) {
-    return FailOutcome(request, pike::MakeError(pike::ErrorCode::kCancelled,
-                                                "Operation aborted"));
+    return aborted();
   }
+  std::vector<std::string> observed;
+  observed.reserve(resolved_paths.size());
   const std::int64_t line_offset = args.offset.value_or(1);
   const std::uint64_t line_limit =
       args.limit.value_or(read_kernel::kDefaultLineLimit);
@@ -1876,20 +1893,11 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
   w.BeginObject();
   w.Key("files");
   w.BeginArray();
-  for (const std::string& raw_path : args.paths) {
+  for (std::size_t i = 0U; i < args.paths.size(); ++i) {
+    const std::string& raw_path = args.paths[i];
+    const std::string& resolved = resolved_paths[i];
     if (read_kernel::IsStopped(stop)) {
-      return FailOutcome(request, pike::MakeError(pike::ErrorCode::kCancelled,
-                                                  "Operation aborted"));
-    }
-    const auto resolved = pike::ResolveBestPathToCwd(raw_path, workspace_root);
-    if (!resolved.has_value()) {
-      ++error_count;
-      w.BeginObject();
-      w.Field("path", raw_path);
-      w.Field("ok", false);
-      w.Field("error", resolved.error().message);
-      w.EndObject();
-      continue;
+      return aborted();
     }
     const read_kernel::ReadRequest kernel_req{
         .display_path = raw_path,
@@ -1898,7 +1906,7 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
         .max_chars = read_kernel::kNestedReadMaxChars,
     };
     auto projected = read_kernel::ReadFromPath(
-        *resolved, kernel_req, read_kernel::ReadCapabilities{}, stop);
+        resolved, kernel_req, read_kernel::ReadCapabilities{}, stop);
     if (!projected.has_value()) {
       ++error_count;
       const pike::Error err =
@@ -1914,6 +1922,7 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
       if (const auto* text =
               std::get_if<read_kernel::TextProjection>(&projected->content)) {
         ++ok_count;
+        observed.push_back(resolved);
         w.BeginObject();
         w.Field("ok", true);
         w.Field("path", !projected->resolved_display_path.empty()
@@ -1960,6 +1969,7 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
       continue;
     }
     ++ok_count;
+    observed.push_back(resolved);
     std::string entry;
     entry.reserve(rendered->size() + 12U);
     entry.append(R"({"ok":true,)");
@@ -1970,13 +1980,15 @@ ToolOutcome ExecuteReadMany(const ToolCallRequest& request,
   w.Field("ok_count", ok_count);
   w.Field("error_count", error_count);
   w.EndObject();
-  return OkOutcome(request, w.Finish());
+  return {.outcome = OkOutcome(request, w.Finish()),
+          .observed_paths = std::move(observed)};
 }
 
 namespace {
 
 struct PlannedFileEdit {
   std::string display_path{};
+  std::string resolved_path{};
   std::string write_target{};
   std::string original{};
   std::string updated{};
@@ -1987,22 +1999,29 @@ struct PlannedFileEdit {
 };
 
 pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
-                                                std::string write_target,
+                                                const EditManyTarget& target,
                                                 std::size_t max_read_bytes) {
+  const std::string& write_target = target.write_target;
+  struct stat st{};
+  if (!target.authorized_identity.has_value() &&
+      ::lstat(write_target.c_str(), &st) == 0) {
+    // Absent when approved, present now: not the target that was approved.
+    return std::unexpected(TargetChanged("write", entry.path));
+  }
   if (entry.content.has_value()) {
-    struct stat st{};
     if (::lstat(write_target.c_str(), &st) == 0) {
       if (!S_ISREG(st.st_mode)) {
         return pike::Fail(
             pike::ErrorCode::kInvalidArgument,
             "cannot write '" + entry.path + "': not a regular file");
       }
-      PIKE_ASSIGN_OR_RETURN(
-          auto snapshot,
-          ReadWholeFile(write_target, max_read_bytes, std::nullopt));
+      PIKE_ASSIGN_OR_RETURN(auto snapshot,
+                            ReadWholeFile(write_target, max_read_bytes,
+                                          target.authorized_identity));
       return PlannedFileEdit{
           .display_path = entry.path,
-          .write_target = std::move(write_target),
+          .resolved_path = target.resolved_path,
+          .write_target = write_target,
           .original = std::move(snapshot.data),
           .updated = *entry.content,
           .identity = snapshot.identity,
@@ -2012,9 +2031,13 @@ pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
       };
     }
     if (errno == ENOENT) {
+      if (target.authorized_identity.has_value()) {
+        return std::unexpected(TargetChanged("write", entry.path));
+      }
       return PlannedFileEdit{
           .display_path = entry.path,
-          .write_target = std::move(write_target),
+          .resolved_path = target.resolved_path,
+          .write_target = write_target,
           .original = {},
           .updated = *entry.content,
           .identity = std::nullopt,
@@ -2028,12 +2051,14 @@ pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
         "cannot stat '" + entry.path + "': " + std::strerror(errno));
   }
   PIKE_ASSIGN_OR_RETURN(
-      auto snapshot, ReadWholeFile(write_target, max_read_bytes, std::nullopt));
+      auto snapshot,
+      ReadWholeFile(write_target, max_read_bytes, target.authorized_identity));
   PIKE_ASSIGN_OR_RETURN(auto planned,
                         BuildEditPlan(snapshot.data, entry.edits, entry.path));
   return PlannedFileEdit{
       .display_path = entry.path,
-      .write_target = std::move(write_target),
+      .resolved_path = target.resolved_path,
+      .write_target = write_target,
       .original = std::move(snapshot.data),
       .updated = std::move(planned.updated),
       .identity = snapshot.identity,
@@ -2087,10 +2112,18 @@ std::string RollbackPlannedFileEdits(std::span<const PlannedFileEdit> plans,
 
 }  // namespace
 
-ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
-                            const EditManyArgs& args,
-                            const std::string& workspace_root,
-                            std::size_t max_read_bytes) {
+MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
+                                 const EditManyArgs& args,
+                                 std::span<const EditManyTarget> targets,
+                                 std::size_t max_read_bytes) {
+  auto fail = [&](pike::Error err) {
+    return MultiFileOutcome{.outcome = FailOutcome(request, std::move(err))};
+  };
+  if (args.atomic) {
+    for (const EditManyTarget& target : targets) {
+      if (target.rejected.has_value()) return fail(*target.rejected);
+    }
+  }
   std::vector<PlannedFileEdit> plans;
   plans.reserve(args.files.size());
   std::unordered_set<std::string> seen_targets;
@@ -2101,32 +2134,22 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
   };
   std::vector<FailedFileEdit> failures;
 
-  for (const EditManyFileEntry& entry : args.files) {
-    auto resolved = pike::ResolveBestPathToCwd(entry.path, workspace_root);
-    if (!resolved.has_value()) {
-      if (args.atomic) return FailOutcome(request, std::move(resolved.error()));
-      failures.push_back({entry.path, resolved.error().message});
+  for (std::size_t i = 0U; i < args.files.size(); ++i) {
+    const EditManyFileEntry& entry = args.files[i];
+    const EditManyTarget& target = targets[i];
+    if (target.rejected.has_value()) {
+      failures.push_back({entry.path, target.rejected->message});
       continue;
     }
-    auto write_target = ResolveSymlinkChainForWrite(*resolved);
-    if (!write_target.has_value()) {
-      if (args.atomic) {
-        return FailOutcome(request, std::move(write_target.error()));
-      }
-      failures.push_back({entry.path, write_target.error().message});
-      continue;
+    if (!seen_targets.insert(target.write_target).second) {
+      return fail(pike::MakeError(pike::ErrorCode::kToolValidationFailed,
+                                  "edit_many: duplicate target path '" +
+                                      entry.path +
+                                      "'; combine edits for the same file"));
     }
-    if (!seen_targets.insert(*write_target).second) {
-      return FailOutcome(
-          request,
-          pike::MakeError(pike::ErrorCode::kToolValidationFailed,
-                          "edit_many: duplicate target path '" + entry.path +
-                              "'; combine edits for the same file"));
-    }
-    auto planned =
-        PlanEditManyEntry(entry, std::move(*write_target), max_read_bytes);
+    auto planned = PlanEditManyEntry(entry, target, max_read_bytes);
     if (!planned.has_value()) {
-      if (args.atomic) return FailOutcome(request, std::move(planned.error()));
+      if (args.atomic) return fail(std::move(planned.error()));
       failures.push_back({entry.path, planned.error().message});
       continue;
     }
@@ -2139,6 +2162,8 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
   w.Key("edited");
   w.BeginArray();
   std::uint64_t edited_files = 0U;
+  std::vector<std::string> observed;
+  observed.reserve(plans.size());
   for (std::size_t i = 0U; i < plans.size(); ++i) {
     const PlannedFileEdit& p = plans[i];
     if (const pike::Status st = CommitPlannedFileEdit(p); !st.has_value()) {
@@ -2148,12 +2173,16 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
             !notes.empty()) {
           err.message += "; rollback failed for: " + notes;
         }
-        return FailOutcome(request, std::move(err));
+        // Rolled-back files carry content this call planned from, under new
+        // inodes.
+        return {.outcome = FailOutcome(request, std::move(err)),
+                .observed_paths = std::move(observed)};
       }
       failures.push_back({p.display_path, st.error().message});
       continue;
     }
     ++edited_files;
+    observed.push_back(p.resolved_path);
     total_edits += static_cast<std::uint64_t>(p.edit_count);
     w.BeginObject();
     w.Field("path", p.display_path);
@@ -2175,7 +2204,8 @@ ToolOutcome ExecuteEditMany(const ToolCallRequest& request,
     w.EndArray();
   }
   w.EndObject();
-  return OkOutcome(request, w.Finish());
+  return {.outcome = OkOutcome(request, w.Finish()),
+          .observed_paths = std::move(observed)};
 }
 
 }  // namespace pike::tools::detail

@@ -89,6 +89,13 @@ struct ToolPipeline::Impl {
   [[nodiscard]] bool IsExcludedByCliTools(
       std::string_view name, bool enforce_positive_allowlist) const;
   [[nodiscard]] bool IsActiveTool(std::string_view name) const;
+  // Fails unless tool selection, exposure, and activation allow `name` to run.
+  // Exactly one of `spec` and `dynamic` is set. Shared by direct calls and
+  // `tool_call`; only direct calls may reach `model-only` tools.
+  [[nodiscard]] pike::Status CheckToolCallable(std::string_view name,
+                                               const detail::ToolSpec* spec,
+                                               const DynamicTool* dynamic,
+                                               bool allow_model_only) const;
   [[nodiscard]] bool IsCodemodeActive() const;
   [[nodiscard]] bool IsCodemodeOnlyActive() const;
   void SetActiveTools(std::vector<std::string> names);

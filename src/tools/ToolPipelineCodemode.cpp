@@ -1656,6 +1656,27 @@ std::string AppendCompactSignatureHint(const ImplT& impl,
   return message;
 }
 
+// Runs an authorized `read_many` / `edit_many` off-thread and records the
+// identity of every file it read or wrote.
+template <typename ImplT, typename WorkFn>
+pike::Task<ToolOutcome> RunMultiFileWork(pike::WeakHandle<ImplT> owner,
+                                         pike::OffloadPool* pool,
+                                         ToolCallRequest req,
+                                         pike::CancelToken token, WorkFn work) {
+  pike::Result<detail::MultiFileOutcome> done =
+      pool == nullptr ? work()
+                      : co_await pool->Run(std::move(work), std::move(token));
+  if (!done.has_value()) {
+    co_return detail::FailOutcome(req, std::move(done.error()));
+  }
+  if (auto* cur = owner.Get(); cur != nullptr) {
+    for (const std::string& path : done->observed_paths) {
+      cur->RecordObservedFile(path);
+    }
+  }
+  co_return std::move(done->outcome);
+}
+
 template <typename ImplT>
 pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
     pike::WeakHandle<ImplT> owner, NestedOnlyToolKind kind, ToolCallRequest req,
@@ -1690,8 +1711,8 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
       }
       const ToolApprovalRequest approval_req =
           detail::BuildApprovalRequestForMultiPath(
-              req, std::move(parent_call_id), /*is_edit=*/false, resolved_paths,
-              impl->canonical_roots);
+              req, std::move(parent_call_id), /*is_edit=*/false, {"read"},
+              resolved_paths, impl->canonical_roots);
       const auto gate = co_await ImplT::GateAndAuthorizeCall(
           owner, approval_req, token, std::move(on_approval_wait));
       if (gate.kind != ImplT::GateOutcomeKind::kAllow) {
@@ -1701,17 +1722,12 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
         co_return codemode::HostReply{.ok = false,
                                       .value = "Operation aborted"};
       }
-      outcome = co_await detail::RunMaybeOffloaded(
-          pool, req, token,
-          [req, args = std::move(*parsed), ws_root,
-           stop = token]() -> pike::Result<ToolOutcome> {
-            return detail::ExecuteReadMany(req, args, ws_root, stop);
+      outcome = co_await RunMultiFileWork<ImplT>(
+          owner, pool, req, token,
+          [req, args = std::move(*parsed), paths = std::move(resolved_paths),
+           stop = token]() -> pike::Result<detail::MultiFileOutcome> {
+            return detail::ExecuteReadMany(req, args, paths, stop);
           });
-      if (auto* cur = owner.Get(); cur != nullptr && outcome.success) {
-        for (const std::string& rp : resolved_paths) {
-          cur->RecordObservedFile(rp);
-        }
-      }
       break;
     }
     case NestedOnlyToolKind::kEditMany: {
@@ -1722,20 +1738,48 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
             .value = AppendCompactSignatureHint(
                 *impl, req.name, std::move(parsed.error().message))};
       }
+      const bool has_edits = std::ranges::any_of(
+          parsed->files, [](const auto& f) { return !f.content.has_value(); });
+      const bool has_content = std::ranges::any_of(
+          parsed->files, [](const auto& f) { return f.content.has_value(); });
+      std::vector<std::string> acts_as;
+      if (has_edits) acts_as.emplace_back("edit");
+      if (has_content) {
+        // Whole-file entries write, so they need `write` itself to be usable.
+        if (const pike::Status writable = CheckNestedVisibility(*impl, "write");
+            !writable.has_value()) {
+          co_return codemode::HostReply{
+              .ok = false,
+              .value = "edit_many: files[].content requires write: " +
+                       writable.error().message};
+        }
+        acts_as.emplace_back("write");
+      }
       std::vector<std::string> resolved_paths;
+      std::vector<detail::EditManyTarget> targets;
       resolved_paths.reserve(parsed->files.size());
+      targets.reserve(parsed->files.size());
       for (const detail::EditManyFileEntry& entry : parsed->files) {
         auto resolved = pike::ResolveBestPathToCwd(entry.path, ws_root);
         if (!resolved.has_value()) {
           co_return codemode::HostReply{.ok = false,
                                         .value = resolved.error().message};
         }
+        auto target = detail::InspectEditManyTarget(*resolved, entry.path);
+        if (target.has_value()) {
+          targets.push_back(std::move(*target));
+        } else if (parsed->atomic) {
+          co_return codemode::HostReply{
+              .ok = false, .value = std::move(target.error().message)};
+        } else {
+          targets.push_back({.rejected = std::move(target.error())});
+        }
         resolved_paths.push_back(std::move(*resolved));
       }
       const ToolApprovalRequest approval_req =
           detail::BuildApprovalRequestForMultiPath(
-              req, std::move(parent_call_id), /*is_edit=*/true, resolved_paths,
-              impl->canonical_roots);
+              req, std::move(parent_call_id), /*is_edit=*/true,
+              std::move(acts_as), resolved_paths, impl->canonical_roots);
       const auto gate = co_await ImplT::GateAndAuthorizeCall(
           owner, approval_req, token, std::move(on_approval_wait));
       if (gate.kind != ImplT::GateOutcomeKind::kAllow) {
@@ -1745,17 +1789,23 @@ pike::Task<codemode::HostReply> ExecuteBatchFileToolCoroutine(
         co_return codemode::HostReply{.ok = false,
                                       .value = "Operation aborted"};
       }
-      outcome = co_await detail::RunMaybeOffloaded(
-          pool, req, token,
-          [req, args = std::move(*parsed), ws_root,
-           max_read]() -> pike::Result<ToolOutcome> {
-            return detail::ExecuteEditMany(req, args, ws_root, max_read);
-          });
-      if (auto* cur = owner.Get(); cur != nullptr && outcome.success) {
-        for (const std::string& rp : resolved_paths) {
-          cur->RecordObservedFile(rp);
+      impl = owner.Get();
+      for (std::size_t i = 0U; i < targets.size(); ++i) {
+        if (targets[i].rejected.has_value()) continue;
+        const detail::EditManyFileEntry& entry = parsed->files[i];
+        if (pike::Status stale = impl->CheckExternalModification(
+                targets[i].resolved_path, entry.path,
+                entry.content.has_value() ? "overwriting" : "editing");
+            !stale.has_value()) {
+          targets[i].rejected = std::move(stale.error());
         }
       }
+      outcome = co_await RunMultiFileWork<ImplT>(
+          owner, pool, req, token,
+          [req, args = std::move(*parsed), targets = std::move(targets),
+           max_read]() -> pike::Result<detail::MultiFileOutcome> {
+            return detail::ExecuteEditMany(req, args, targets, max_read);
+          });
       break;
     }
   }
