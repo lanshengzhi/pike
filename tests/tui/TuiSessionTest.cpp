@@ -2712,7 +2712,7 @@ TEST_CASE(
          ChatTurn("All done.")},
         ModeOpts("fullscreen"),
         100,
-        30};
+        42};
     h.SubmitAndWait("inspect files", "All done.");
 
     // Default state: compact single-line thinking & tool rows, no body spam.
@@ -2728,13 +2728,19 @@ TEST_CASE(
     CHECK(r_pos->first == w_pos->first + 1);
 
     // Click the read tool row to expand it into a fixed-height scrollable pane.
+    // Expanding must NOT insert a blank line above the header or shift it down.
     h.Type(VirtualTerminal::SgrClick(r_pos->second, r_pos->first));
     Has(h.vt, {"● ▾ read alpha.txt", "1–12/", "FILE-LINE-01"});
     CHECK_FALSE(h.vt.Contains("FILE-LINE-40"));
 
-    // Verify inner vertical scrollbar is drawn on the 12 visible body rows.
+    // Verify inner vertical scrollbar is drawn on the 12 visible body rows,
+    // and that the expanded header stays directly below the previous tool row.
+    const auto w_pos_after = h.vt.FindCell("write alpha.txt");
     const auto exp_hdr = h.vt.FindCell("read alpha.txt");
+    REQUIRE(w_pos_after.has_value());
     REQUIRE(exp_hdr.has_value());
+    CHECK(exp_hdr->first == w_pos_after->first + 1);
+    CHECK(exp_hdr->first == r_pos->first);
     const int body_top = exp_hdr->first + 1;
     const int body_bot = body_top + 11;
     int inner_sb_col = -1;
@@ -2753,7 +2759,7 @@ TEST_CASE(
           len = 4;
         const std::string_view glyph{row.data() + pos,
                                      std::min(len, row.size() - pos)};
-        if (col < 98 && (glyph == "┃" || glyph == "│")) inner_sb_col = col;
+        if (col < 99 && (glyph == "┃" || glyph == "│")) inner_sb_col = col;
         col += 1;
         pos += len;
       }
@@ -2782,10 +2788,9 @@ TEST_CASE(
                                     body_bot));
     CHECK(h.vt.Contains("FILE-LINE-40"));
 
-    // Clicking the expanded header collapses the read card back to 1 line.
-    const auto hdr_now = h.vt.FindCell("read alpha.txt");
-    REQUIRE(hdr_now.has_value());
-    h.Type(VirtualTerminal::SgrClick(hdr_now->second, hdr_now->first));
+    // Clicking the exact same header position collapses the read card back to 1
+    // line.
+    h.Type(VirtualTerminal::SgrClick(r_pos->second, r_pos->first));
     CHECK(h.vt.Contains("● ▸ read alpha.txt"));
     CHECK_FALSE(h.vt.Contains("FILE-LINE-40"));
 

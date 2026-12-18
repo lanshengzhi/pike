@@ -1108,7 +1108,7 @@ void TranscriptView::AppendRecordEntry(const pike::session::ReadRecord* rec,
                                        const CachedEntry& entry, int width,
                                        const Theme& theme,
                                        std::vector<std::string>& out,
-                                       bool& last_was_compact_tool) {
+                                       bool& last_was_tool) {
   if (entry.card.has_value()) {
     int scroll_off = 0;
     if (const auto sit = card_scroll_offsets_.find(rec->id);
@@ -1125,7 +1125,7 @@ void TranscriptView::AppendRecordEntry(const pike::session::ReadRecord* rec,
     }
     if (rec_lines.empty()) return;
     if (entry.apply_osc133) ApplyOsc133Zone(rec_lines);
-    if (!out.empty() && !(last_was_compact_tool && entry.is_compact_tool)) {
+    if (!out.empty() && !(last_was_tool && entry.is_tool)) {
       out.emplace_back();
     }
     const int sr = static_cast<int>(out.size());
@@ -1146,7 +1146,7 @@ void TranscriptView::AppendRecordEntry(const pike::session::ReadRecord* rec,
         .is_tool = entry.is_tool,
         .is_thinking = entry.is_thinking,
     });
-    last_was_compact_tool = entry.is_compact_tool;
+    last_was_tool = entry.is_tool;
     return;
   }
 
@@ -1158,7 +1158,7 @@ void TranscriptView::AppendRecordEntry(const pike::session::ReadRecord* rec,
       std::holds_alternative<pike::session::UserPromptRecord>(*rec->record)) {
     last_layout_meta_.prompt_rows.push_back(sr);
   }
-  last_was_compact_tool = false;
+  last_was_tool = false;
 }
 
 std::vector<std::string> TranscriptView::Render(
@@ -1187,7 +1187,7 @@ std::vector<std::string> TranscriptView::Render(
     last_layout_meta_ = prefix_cache_.layout_meta;
     std::vector<std::string> lines = prefix_cache_.lines;
     AppendLiveTail(base, width, theme, opts, lines,
-                   prefix_cache_.last_was_compact_tool);
+                   prefix_cache_.last_was_tool);
     return lines;
   }
 
@@ -1209,7 +1209,7 @@ std::vector<std::string> TranscriptView::Render(
     return n;
   };
 
-  bool last_was_compact_tool = false;
+  bool last_was_tool = false;
   std::vector<std::string> lines;
   if (opts.tail_only_min_rows > 0 && active_records.size() > 24U) {
     std::vector<std::string> notice_lines;
@@ -1238,23 +1238,23 @@ std::vector<std::string> TranscriptView::Render(
       const auto* rec = active_records[i];
       AppendRecordEntry(
           rec, EnsureRecordCached(rec, base_key, width, theme, opts, base.cwd),
-          width, theme, lines, last_was_compact_tool);
+          width, theme, lines, last_was_tool);
     }
     if (!notice_lines.empty()) {
       AppendBlock(lines, std::move(notice_lines));
-      last_was_compact_tool = false;
+      last_was_tool = false;
     }
   } else {
     lines = startup_header_lines_;
     for (const auto* rec : active_records) {
       AppendRecordEntry(
           rec, EnsureRecordCached(rec, base_key, width, theme, opts, base.cwd),
-          width, theme, lines, last_was_compact_tool);
+          width, theme, lines, last_was_tool);
     }
     for (const auto& n : notices_) {
       if (auto nl = RenderNotice(n, width, theme, opts); !nl.empty()) {
         AppendBlock(lines, std::move(nl));
-        last_was_compact_tool = false;
+        last_was_tool = false;
       }
     }
   }
@@ -1264,9 +1264,9 @@ std::vector<std::string> TranscriptView::Render(
   prefix_cache_.tail_only_min_rows = opts.tail_only_min_rows;
   prefix_cache_.lines = lines;
   prefix_cache_.layout_meta = last_layout_meta_;
-  prefix_cache_.last_was_compact_tool = last_was_compact_tool;
+  prefix_cache_.last_was_tool = last_was_tool;
   prefix_cache_.valid = true;
-  AppendLiveTail(base, width, theme, opts, lines, last_was_compact_tool);
+  AppendLiveTail(base, width, theme, opts, lines, last_was_tool);
   return lines;
 }
 
@@ -1381,9 +1381,6 @@ TranscriptView::CachedEntry TranscriptView::BuildRecordEntry(
                 image_ids_, kitty_png_cache_, next_kitty_image_id_);
           }
           entry.is_tool = true;
-          entry.is_compact_tool = !opts.expand_tools &&
-                                  entry.card->collapsed_sublines.empty() &&
-                                  entry.suffix_lines.empty();
         } else if constexpr (std::is_same_v<T, pike::session::UserBashRecord>) {
           std::vector<std::string> st{"__record__"};
           if (v.cancelled) {
@@ -1708,7 +1705,7 @@ bool TranscriptView::AppendLiveReasoningAndText(
 void TranscriptView::AppendLiveToolCards(
     const pike::session::ReadModelBase& base, int width, const Theme& theme,
     const TranscriptRenderOptions& opts, std::vector<std::string>& lines,
-    bool& prev_was_compact_tool) const {
+    bool& prev_was_tool) const {
   auto append_live_tool = [&](const ToolCardInput& input, bool scroll_to_tail) {
     const auto card = PrepareToolExecutionCard(
         input, width, theme,
@@ -1717,17 +1714,15 @@ void TranscriptView::AppendLiveToolCards(
          .max_visible_lines = opts.expanded_card_max_lines,
          .output_pad = opts.output_pad,
          .workspace_root = base.cwd});
-    const bool is_compact =
-        !opts.expand_tools && card.collapsed_sublines.empty();
     auto mat = MaterializeCard(
         card, scroll_to_tail ? std::numeric_limits<int>::max() : 0, width,
         theme);
     if (mat.lines.empty()) return;
-    if (!lines.empty() && !(prev_was_compact_tool && is_compact)) {
+    if (!lines.empty() && !prev_was_tool) {
       lines.emplace_back();
     }
     AppendMoved(lines, std::move(mat.lines));
-    prev_was_compact_tool = is_compact;
+    prev_was_tool = true;
   };
   for (const auto& tc : base.streaming_tool_calls) {
     if (tc.name.empty()) continue;
@@ -1771,16 +1766,16 @@ void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
                                     int width, const Theme& theme,
                                     const TranscriptRenderOptions& opts,
                                     std::vector<std::string>& lines,
-                                    bool prev_was_compact_tool) const {
+                                    bool prev_was_tool) const {
   if (!opts.pending_prompt.empty()) {
     AppendBlock(lines,
                 RenderUserPromptBox(opts.pending_prompt, width, theme, opts));
-    prev_was_compact_tool = false;
+    prev_was_tool = false;
   }
   if (AppendLiveReasoningAndText(base, width, theme, opts, lines)) {
-    prev_was_compact_tool = false;
+    prev_was_tool = false;
   }
-  AppendLiveToolCards(base, width, theme, opts, lines, prev_was_compact_tool);
+  AppendLiveToolCards(base, width, theme, opts, lines, prev_was_tool);
   if (opts.live_user_bash && opts.live_user_bash->active) {
     const auto& b = *opts.live_user_bash;
     const ThemeToken tok =

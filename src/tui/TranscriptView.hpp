@@ -205,7 +205,6 @@ class TranscriptView {
     std::vector<std::string> suffix_lines{};
     bool is_tool{false};
     bool is_thinking{false};
-    bool is_compact_tool{false};
     bool apply_osc133{false};
   };
   struct StreamingMarkdownCache {
@@ -268,7 +267,7 @@ class TranscriptView {
   void AppendRecordEntry(const pike::session::ReadRecord* rec,
                          const CachedEntry& entry, int width,
                          const Theme& theme, std::vector<std::string>& out,
-                         bool& last_was_compact_tool);
+                         bool& last_was_tool);
   CachedEntry BuildRecordEntry(const std::string& record_id,
                                const pike::session::ConversationRecord& record,
                                int width, const Theme& theme,
@@ -285,12 +284,12 @@ class TranscriptView {
                            const Theme& theme,
                            const TranscriptRenderOptions& options,
                            std::vector<std::string>& lines,
-                           bool& prev_was_compact_tool) const;
+                           bool& prev_was_tool) const;
   void AppendLiveTail(const pike::session::ReadModelBase& base, int width,
                       const Theme& theme,
                       const TranscriptRenderOptions& options,
                       std::vector<std::string>& lines,
-                      bool prev_was_compact_tool) const;
+                      bool prev_was_tool) const;
 
   struct PrefixCache {
     CacheKey base_key{};
@@ -299,7 +298,7 @@ class TranscriptView {
     int tail_only_min_rows{0};
     std::vector<std::string> lines{};
     TranscriptLayoutMeta layout_meta{};
-    bool last_was_compact_tool{false};
+    bool last_was_tool{false};
     bool valid{false};
   };
 
