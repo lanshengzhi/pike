@@ -1,5 +1,6 @@
 #include "ToolRenderers.hpp"
 
+#include "MarkdownRenderer.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "pike/support/JsonCodec.hpp"
@@ -506,9 +507,12 @@ std::vector<std::string> RenderBoxedLines(
 namespace {
 
 struct CardCtx {
-  int w{1};
+  int content_w{1};
+  int max_visible{kExpandedCardVisibleLines};
+  int layout_pad{1};
   const Theme& t;
   bool exp{false};
+  bool scrollable{true};
   std::string_view root{};
 };
 
@@ -557,14 +561,6 @@ void AppendWrap(std::vector<std::string>& out, std::string_view line, int w) {
              std::make_move_iterator(wr.end()));
 }
 
-void AppendWrapColored(std::vector<std::string>& out,
-                       const std::vector<std::string>& lines, ThemeToken tok,
-                       const CardCtx& c) {
-  for (const auto& l : lines) {
-    AppendWrap(out, l.empty() ? std::string{} : c.t.Fg(tok, l), c.w);
-  }
-}
-
 std::vector<std::string> PrepOutput(std::string_view raw) {
   if (raw.empty()) return {};
   auto lines = SplitLines(ExpandTabs(SanitizeUntrustedOutput(raw)));
@@ -572,38 +568,79 @@ std::vector<std::string> PrepOutput(std::string_view raw) {
   return lines;
 }
 
-void AppendErrBody(std::vector<std::string>& out, const ToolCardInput& in,
-                   const CardCtx& c) {
-  const auto lines =
-      PrepOutput(!in.content.empty() ? in.content : in.error_message);
-  if (lines.empty()) return;
-  out.emplace_back();
-  AppendWrapColored(out, lines, ThemeToken::kError, c);
+std::string ToolStatusPrefix(ToolCardState state, bool expanded,
+                             const Theme& t) {
+  const ThemeToken dot = state == ToolCardState::kPending ? ThemeToken::kWarning
+                         : state == ToolCardState::kError
+                             ? ThemeToken::kError
+                             : ThemeToken::kSuccess;
+  return t.Fg(dot, "●") + " " + t.Fg(ThemeToken::kDim, expanded ? "▾" : "▸") +
+         " ";
 }
 
-void AppendBody(std::vector<std::string>& out, const ToolCardInput& in,
-                std::size_t limit, const CardCtx& c) {
-  if (in.state == ToolCardState::kError) return AppendErrBody(out, in, c);
-  (void)AppendExecutionOutput(out, PrepOutput(in.content), c.w, c.t,
-                              {.preview_lines = limit,
-                               .expanded = c.exp,
-                               .line_token = ThemeToken::kToolOutput});
+std::string ThinkingStatusPrefix(bool expanded, const Theme& t) {
+  return t.Fg(ThemeToken::kAccent, "●") + " " +
+         t.Fg(ThemeToken::kDim, expanded ? "▾" : "▸") + " ";
 }
 
-std::vector<std::string> SimpleCard(const ToolCardInput& in,
-                                    std::string_view header, std::size_t limit,
-                                    const CardCtx& c) {
+std::string CompactCountTag(std::size_t n, std::string_view singular,
+                            std::string_view plural, const Theme& t) {
+  if (n == 0U) return {};
+  return " " + t.Fg(ThemeToken::kDim,
+                    "(" + std::to_string(n) + " " +
+                        std::string{n == 1U ? singular : plural} + ")");
+}
+
+std::vector<std::string> StyleLines(const std::vector<std::string>& lines,
+                                    ThemeToken tok, const Theme& t) {
   std::vector<std::string> out;
-  AppendWrap(out, header, c.w);
-  AppendBody(out, in, limit, c);
+  out.reserve(lines.size());
+  for (const auto& l : lines) {
+    out.push_back(l.empty() ? std::string{} : t.Fg(tok, l));
+  }
   return out;
 }
 
-void AppendSpill(std::vector<std::string>& out, bool trunc,
-                 const std::optional<std::string>& path, std::string_view lbl,
-                 const std::optional<std::string>& err, const CardCtx& c) {
+std::vector<std::string> CompactSublinesWithBranch(
+    const std::vector<std::string>& items, ThemeToken branch_tok,
+    const Theme& t) {
+  std::vector<std::string> out;
+  out.reserve(items.size());
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    out.push_back((i == 0U ? t.Fg(branch_tok, "⎿ ") : std::string{"  "}) +
+                  items[i]);
+  }
+  return out;
+}
+
+std::vector<std::string> CompactErrorSublines(const ToolCardInput& in,
+                                              const Theme& t) {
+  const auto lines =
+      PrepOutput(!in.content.empty() ? in.content : in.error_message);
+  std::vector<std::string> picked;
+  for (const auto& l : lines) {
+    if (TrimAscii(l).empty()) continue;
+    picked.push_back(t.Fg(ThemeToken::kError, l));
+    if (picked.size() >= 2U) break;
+  }
+  if (picked.empty()) {
+    const std::string fb =
+        !in.error_message.empty()
+            ? SanitizeUntrustedOneLine(in.error_message)
+            : (!in.error_code.empty()
+                   ? ("(" + SanitizeUntrustedOneLine(in.error_code) + ")")
+                   : std::string{"(failed)"});
+    picked.push_back(t.Fg(ThemeToken::kError, fb));
+  }
+  return CompactSublinesWithBranch(picked, ThemeToken::kError, t);
+}
+
+std::string FormatSpillNote(bool trunc, const std::optional<std::string>& path,
+                            std::string_view lbl,
+                            const std::optional<std::string>& err,
+                            const Theme& t) {
   const bool hp = path && !path->empty(), he = err && !err->empty();
-  if (!trunc && !hp && !he) return;
+  if (!trunc && !hp && !he) return {};
   std::vector<std::string> parts;
   if (trunc) parts.emplace_back("truncated");
   if (hp) {
@@ -611,10 +648,80 @@ void AppendSpill(std::vector<std::string>& out, bool trunc,
                     ShortenHomePath(SanitizeUntrustedOneLine(*path)));
   }
   if (he) parts.push_back("spill error: " + SanitizeUntrustedOneLine(*err));
-  out.emplace_back();
-  AppendWrap(out,
-             c.t.Fg(ThemeToken::kMuted, "(" + JoinStrings(parts, "; ") + ")"),
-             c.w);
+  return t.Fg(ThemeToken::kMuted, "(" + JoinStrings(parts, "; ") + ")");
+}
+
+struct WrappedCardBody {
+  std::vector<std::string> lines{};
+  int body_content_w{1};
+  bool has_scrollbar{false};
+};
+
+WrappedCardBody WrapBodyForCard(const std::vector<std::string>& raw_lines,
+                                int content_w, int max_visible,
+                                bool scrollable) {
+  const int rail_w = content_w >= 6 ? 4 : (content_w >= 3 ? 2 : 0);
+  const int plain_w = std::max(1, content_w - rail_w);
+  const bool can_sb = scrollable && (content_w >= rail_w + 3);
+  const int sb_w = can_sb ? std::max(1, content_w - rail_w - 2) : plain_w;
+  const int vis_cap = std::max(1, max_visible);
+
+  auto wrap_all = [](const std::vector<std::string>& src, int w) {
+    std::vector<std::string> out;
+    out.reserve(src.size());
+    for (const auto& l : src) {
+      if (l.empty()) {
+        out.emplace_back();
+      } else {
+        auto wr = WrapAnsiText(l, w);
+        out.insert(out.end(), std::make_move_iterator(wr.begin()),
+                   std::make_move_iterator(wr.end()));
+      }
+    }
+    return out;
+  };
+
+  if (can_sb && static_cast<int>(raw_lines.size()) > vis_cap) {
+    return {.lines = wrap_all(raw_lines, sb_w),
+            .body_content_w = sb_w,
+            .has_scrollbar = true};
+  }
+  auto lines = wrap_all(raw_lines, plain_w);
+  if (can_sb && static_cast<int>(lines.size()) > vis_cap) {
+    return {.lines = wrap_all(raw_lines, sb_w),
+            .body_content_w = sb_w,
+            .has_scrollbar = true};
+  }
+  return {.lines = std::move(lines),
+          .body_content_w = plain_w,
+          .has_scrollbar = false};
+}
+
+PreparedCard FinalizeCard(std::string header,
+                          std::vector<std::string> collapsed_sublines,
+                          const std::vector<std::string>& raw_body_lines,
+                          ThemeToken rail_token, const CardCtx& c) {
+  PreparedCard card;
+  card.header = std::move(header);
+  card.max_visible_lines = std::max(1, c.max_visible);
+  card.layout_pad = c.layout_pad;
+  card.content_w = c.content_w;
+  card.expanded = c.exp;
+  card.scrollable = c.scrollable;
+  card.rail_token = rail_token;
+  if (!c.exp) {
+    const int sub_w = std::max(1, c.content_w - 2);
+    for (const auto& s : collapsed_sublines) {
+      AppendWrap(card.collapsed_sublines, s, sub_w);
+    }
+    return card;
+  }
+  auto wrapped =
+      WrapBodyForCard(raw_body_lines, c.content_w, c.max_visible, c.scrollable);
+  card.body_lines = std::move(wrapped.lines);
+  card.body_content_w = wrapped.body_content_w;
+  card.has_scrollbar = wrapped.has_scrollbar;
+  return card;
 }
 
 std::string FmtMs(std::uint64_t ms) {
@@ -1141,30 +1248,37 @@ ParsedDiff BuildPendingEditPreviewDiff(const BuiltinToolCall& call,
   return d;
 }
 
-std::vector<std::string> RenderReadCard(const ToolCardInput& in,
-                                        const BuiltinToolCall& call,
-                                        const CardCtx& c) {
-  std::string hdr = c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("read")) + " " +
+PreparedCard BuildReadCard(const ToolCardInput& in, const BuiltinToolCall& call,
+                           const CardCtx& c) {
+  std::string hdr = ToolStatusPrefix(in.state, c.exp, c.t) +
+                    c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("read")) + " " +
                     ToolPath(call.path, c.t);
   if (const auto r = FormatReadRange(call); !r.empty()) {
     hdr += c.t.Fg(ThemeToken::kWarning, r);
   }
-  std::vector<std::string> out;
-  AppendWrap(out, hdr, c.w);
   if (in.state == ToolCardState::kError) {
-    AppendErrBody(out, in, c);
-    return out;
+    const auto err_lines = StyleLines(
+        PrepOutput(!in.content.empty() ? in.content : in.error_message),
+        ThemeToken::kError, c.t);
+    return FinalizeCard(
+        std::move(hdr),
+        c.exp ? std::vector<std::string>{} : CompactErrorSublines(in, c.t),
+        err_lines, ThemeToken::kError, c);
   }
   const auto lines = PrepOutput(in.content);
+  if (!c.exp) {
+    if (in.state == ToolCardState::kSuccess && !lines.empty()) {
+      hdr += CompactCountTag(lines.size(), "line", "lines", c.t);
+    }
+    return FinalizeCard(std::move(hdr), {}, {}, ThemeToken::kBorderMuted, c);
+  }
   const SyntaxLanguage lang = call.path
                                   ? DetectSyntaxLanguageFromPath(*call.path)
                                   : SyntaxLanguage::kPlain;
   if (lang == SyntaxLanguage::kPlain) {
-    (void)AppendExecutionOutput(out, lines, c.w, c.t,
-                                {.preview_lines = 10,
-                                 .expanded = c.exp,
-                                 .line_token = ThemeToken::kToolOutput});
-    return out;
+    return FinalizeCard(std::move(hdr), {},
+                        StyleLines(lines, ThemeToken::kToolOutput, c.t),
+                        ThemeToken::kBorderMuted, c);
   }
   std::vector<std::string> styled;
   styled.reserve(lines.size());
@@ -1197,15 +1311,11 @@ std::vector<std::string> RenderReadCard(const ToolCardInput& in,
     styled.push_back(HighlightSyntaxLine(line, lang, hl_state, c.t,
                                          ThemeToken::kToolOutput));
   }
-  (void)AppendExecutionOutput(
-      out, styled, c.w, c.t,
-      {.preview_lines = 10, .expanded = c.exp, .line_token = std::nullopt});
-  return out;
+  return FinalizeCard(std::move(hdr), {}, styled, ThemeToken::kBorderMuted, c);
 }
 
-std::vector<std::string> RenderEditCard(const ToolCardInput& in,
-                                        const BuiltinToolCall& call,
-                                        const CardCtx& c) {
+PreparedCard BuildEditCard(const ToolCardInput& in, const BuiltinToolCall& call,
+                           const CardCtx& c) {
   ParsedDiff d;
   if (in.state != ToolCardState::kError) {
     const auto det = DecodeWire<EditDetailsWire>(
@@ -1224,31 +1334,54 @@ std::vector<std::string> RenderEditCard(const ToolCardInput& in,
       d.first_changed = static_cast<std::size_t>(*det.first_changed_line);
     }
   }
-  std::string hdr = c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("edit")) + " " +
+  std::size_t added = 0, removed = 0;
+  for (const auto& l : d.lines) {
+    if (l.kind == DiffLine::Kind::kAdd) ++added;
+    if (l.kind == DiffLine::Kind::kRem) ++removed;
+  }
+  std::string hdr = ToolStatusPrefix(in.state, c.exp, c.t) +
+                    c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("edit")) + " " +
                     ToolPath(call.path, c.t);
   if (d.first_changed) {
     hdr += c.t.Fg(ThemeToken::kWarning, ":" + std::to_string(*d.first_changed));
   }
-  std::vector<std::string> out;
-  AppendWrap(out, hdr, c.w);
-  if (in.state == ToolCardState::kError) {
-    AppendErrBody(out, in, c);
-  } else {
-    (void)AppendExecutionOutput(
-        out, RenderParsedDiff(d, c.t), c.w, c.t,
-        {.preview_lines = 15, .expanded = c.exp, .line_token = std::nullopt});
+  if (added > 0U || removed > 0U) {
+    hdr += " " +
+           c.t.Fg(ThemeToken::kToolDiffAdded, "+" + std::to_string(added)) +
+           " " +
+           c.t.Fg(ThemeToken::kToolDiffRemoved, "-" + std::to_string(removed));
   }
-  return out;
+  if (in.state == ToolCardState::kError) {
+    const auto err_lines = StyleLines(
+        PrepOutput(!in.content.empty() ? in.content : in.error_message),
+        ThemeToken::kError, c.t);
+    return FinalizeCard(
+        std::move(hdr),
+        c.exp ? std::vector<std::string>{} : CompactErrorSublines(in, c.t),
+        err_lines, ThemeToken::kError, c);
+  }
+  const auto diff_lines = RenderParsedDiff(d, c.t);
+  if (!c.exp) {
+    std::vector<std::string> sub;
+    if (in.state == ToolCardState::kPending && !diff_lines.empty()) {
+      const std::size_t preview_n = std::min<std::size_t>(diff_lines.size(), 6);
+      sub.reserve(preview_n);
+      for (std::size_t i = 0; i < preview_n; ++i) {
+        sub.push_back(c.t.Fg(ThemeToken::kBorderMuted, "│ ") + diff_lines[i]);
+      }
+    }
+    return FinalizeCard(std::move(hdr), std::move(sub), {},
+                        ThemeToken::kBorderMuted, c);
+  }
+  return FinalizeCard(std::move(hdr), {}, diff_lines, ThemeToken::kBorderMuted,
+                      c);
 }
 
-std::vector<std::string> RenderWriteCard(const ToolCardInput& in,
-                                         const BuiltinToolCall& call,
-                                         const CardCtx& c) {
-  std::vector<std::string> out;
-  AppendWrap(out,
-             c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("write")) + " " +
-                 ToolPath(call.path, c.t),
-             c.w);
+PreparedCard BuildWriteCard(const ToolCardInput& in,
+                            const BuiltinToolCall& call, const CardCtx& c) {
+  std::string hdr = ToolStatusPrefix(in.state, c.exp, c.t) +
+                    c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("write")) + " " +
+                    ToolPath(call.path, c.t);
   std::vector<std::string> preview;
   bool is_code_content = false;
   if (call.content && !call.content->empty()) {
@@ -1257,23 +1390,61 @@ std::vector<std::string> RenderWriteCard(const ToolCardInput& in,
   } else if (in.state != ToolCardState::kError && !in.content.empty()) {
     preview = PrepOutput(in.content);
   }
+  if (!c.exp) {
+    if (in.state == ToolCardState::kError) {
+      return FinalizeCard(std::move(hdr), CompactErrorSublines(in, c.t), {},
+                          ThemeToken::kError, c);
+    }
+    if (in.state == ToolCardState::kSuccess && !preview.empty()) {
+      hdr += CompactCountTag(preview.size(), "line", "lines", c.t);
+    }
+    return FinalizeCard(std::move(hdr), {}, {}, ThemeToken::kBorderMuted, c);
+  }
+  std::vector<std::string> body;
   const SyntaxLanguage lang = (is_code_content && call.path)
                                   ? DetectSyntaxLanguageFromPath(*call.path)
                                   : SyntaxLanguage::kPlain;
   if (lang != SyntaxLanguage::kPlain && !preview.empty()) {
-    const auto styled =
-        HighlightCodeLines(preview, lang, c.t, ThemeToken::kToolOutput);
-    (void)AppendExecutionOutput(
-        out, styled, c.w, c.t,
-        {.preview_lines = 10, .expanded = c.exp, .line_token = std::nullopt});
+    body = HighlightCodeLines(preview, lang, c.t, ThemeToken::kToolOutput);
   } else {
-    (void)AppendExecutionOutput(out, preview, c.w, c.t,
-                                {.preview_lines = 10,
-                                 .expanded = c.exp,
-                                 .line_token = ThemeToken::kToolOutput});
+    body = StyleLines(preview, ThemeToken::kToolOutput, c.t);
   }
-  if (in.state == ToolCardState::kError) AppendErrBody(out, in, c);
-  return out;
+  if (in.state == ToolCardState::kError) {
+    const auto err = StyleLines(
+        PrepOutput(!in.content.empty() ? in.content : in.error_message),
+        ThemeToken::kError, c.t);
+    if (!err.empty()) {
+      if (!body.empty()) body.emplace_back();
+      body.insert(body.end(), err.begin(), err.end());
+    }
+  }
+  return FinalizeCard(std::move(hdr), {}, body,
+                      in.state == ToolCardState::kError
+                          ? ThemeToken::kError
+                          : ThemeToken::kBorderMuted,
+                      c);
+}
+
+std::string PickCompactErrorExcerpt(const std::vector<std::string>& lines) {
+  auto is_boilerplate = [](std::string_view l) {
+    const auto t = TrimAscii(l);
+    return t.empty() || t.starts_with("Command exited with code ") ||
+           t.starts_with("Command terminated by signal ") ||
+           t.starts_with("Command timed out") || t == "Command aborted" ||
+           t.starts_with("[Note: ") || t.starts_with("[codemode ") ||
+           t.starts_with("at ");
+  };
+  std::string fallback;
+  for (const auto& l : lines) {
+    if (is_boilerplate(l)) continue;
+    const auto t = TrimAscii(l);
+    if (t.find("Error") != std::string_view::npos ||
+        t.find("error") != std::string_view::npos) {
+      return l;
+    }
+    fallback = l;
+  }
+  return fallback;
 }
 
 std::string FallbackToolError(const ToolCardInput& in) {
@@ -1284,20 +1455,89 @@ std::string FallbackToolError(const ToolCardInput& in) {
   return "(failed)";
 }
 
-std::vector<std::string> RenderBashCard(const ToolCardInput& in,
-                                        const BuiltinToolCall& call,
-                                        const CardCtx& c) {
+std::string FormatBashErrorTag(
+    const ToolCardInput& in,
+    const std::optional<pike::tools::bash_kernel::BashDetailsWire>& det,
+    std::string_view stop) {
+  if (det && (stop == "exited" || stop == "orphaned_pipe") && det->exit_code &&
+      *det->exit_code != 0) {
+    return "(exit " + std::to_string(*det->exit_code) +
+           (stop == "orphaned_pipe" ? ", orphaned processes killed)" : ")");
+  }
+  if (det && stop == "signaled") {
+    const std::string sn =
+        (det->signal_name && !det->signal_name->empty())
+            ? SanitizeUntrustedOneLine(*det->signal_name)
+            : (det->signal ? pike::tools::bash_kernel::SignalName(*det->signal)
+                           : std::string{"signal"});
+    return det->signal ? ("(signal " + sn + ", " +
+                          std::to_string(128 + *det->signal) + ")")
+                       : ("(signal " + sn + ")");
+  }
+  if (det && stop == "timed_out") {
+    return (det->timeout_ms && *det->timeout_ms > 0U)
+               ? ("(timed out after " +
+                  pike::tools::bash_kernel::FormatDurationSeconds(
+                      *det->timeout_ms) +
+                  ")")
+               : "(timed out)";
+  }
+  if (det && stop == "aborted") return "(aborted)";
+  return FallbackToolError(in);
+}
+
+std::vector<std::string> BuildBashCollapsedSublines(
+    const ToolCardInput& in, bool is_err,
+    const std::vector<std::string>& out_lines, std::string_view err_tag,
+    const Theme& t) {
+  if (is_err) {
+    std::vector<std::string> items;
+    if (auto excerpt = PickCompactErrorExcerpt(out_lines); !excerpt.empty()) {
+      items.push_back(t.Fg(ThemeToken::kToolOutput, std::move(excerpt)));
+    }
+    if (!err_tag.empty()) {
+      items.push_back(t.Fg(ThemeToken::kError, err_tag));
+    }
+    return CompactSublinesWithBranch(items, ThemeToken::kError, t);
+  }
+  if (in.state == ToolCardState::kPending && !out_lines.empty()) {
+    const std::size_t n = std::min<std::size_t>(out_lines.size(), 3);
+    std::vector<std::string> tail;
+    for (std::size_t i = out_lines.size() - n; i < out_lines.size(); ++i) {
+      tail.push_back(t.Fg(ThemeToken::kToolOutput, out_lines[i]));
+    }
+    return CompactSublinesWithBranch(tail, ThemeToken::kBorderMuted, t);
+  }
+  return {};
+}
+
+PreparedCard BuildBashCard(const ToolCardInput& in, const BuiltinToolCall& call,
+                           const CardCtx& c) {
   const auto det =
       DecodeWire<pike::tools::bash_kernel::BashDetailsWire>(in.details_json);
   const std::string cmd = (call.command && !call.command->empty())
                               ? pike::tools::StripLeadingWorkspaceCdForDisplay(
                                     *call.command, c.root)
                               : std::string{};
-  std::string hdr = !cmd.empty()
-                        ? c.t.Fg(ThemeToken::kToolTitle,
-                                 c.t.Bold("$ " + SanitizeUntrustedOneLine(cmd)))
-                        : c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("$ ")) +
-                              c.t.Fg(ThemeToken::kToolOutput, "...");
+  const std::string_view stop =
+      det ? std::string_view{det->execution_stop} : "";
+  const bool has_subproc_stop = stop == "exited" || stop == "orphaned_pipe" ||
+                                stop == "signaled" || stop == "timed_out" ||
+                                stop == "aborted";
+  const bool failed_det = det.has_value() && !stop.empty() &&
+                          (((stop == "exited" || stop == "orphaned_pipe") &&
+                            det->exit_code && *det->exit_code != 0) ||
+                           stop == "signaled" || stop == "timed_out" ||
+                           stop == "aborted" || stop == "spawn_failed");
+  const bool is_err = in.state == ToolCardState::kError || failed_det;
+  const ToolCardState eff_state = is_err ? ToolCardState::kError : in.state;
+
+  std::string hdr =
+      ToolStatusPrefix(eff_state, c.exp, c.t) +
+      (!cmd.empty() ? c.t.Fg(ThemeToken::kToolTitle,
+                             c.t.Bold("$ " + SanitizeUntrustedOneLine(cmd)))
+                    : c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("$ ")) +
+                          c.t.Fg(ThemeToken::kToolOutput, "..."));
   if (call.timeout && *call.timeout > 0.0) {
     hdr += c.t.Fg(
         ThemeToken::kMuted,
@@ -1309,60 +1549,42 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& in,
     hdr += c.t.Fg(ThemeToken::kMuted,
                   " (" + FormatElapsedDuration(*in.elapsed_ms) + ")");
   }
-  std::vector<std::string> out;
-  AppendWrap(out, hdr, c.w);
-  const std::string_view stop =
-      det ? std::string_view{det->execution_stop} : "";
-  const bool has_subproc_stop = stop == "exited" || stop == "orphaned_pipe" ||
-                                stop == "signaled" || stop == "timed_out" ||
-                                stop == "aborted";
-  if (!(in.state == ToolCardState::kError && !has_subproc_stop &&
-        (!in.error_message.empty() || !in.error_code.empty()))) {
-    (void)AppendExecutionOutput(out, PrepOutput(in.content), c.w, c.t,
-                                {.preview_lines = 20,
-                                 .expanded = c.exp,
-                                 .tail_window = true,
-                                 .line_token = ThemeToken::kToolOutput,
-                                 .hidden_unit = "earlier lines"});
-  }
-  if (det) AppendSpill(out, det->truncated, det->spill_path, "log: ", {}, c);
-  const bool failed_det = det.has_value() && !stop.empty() &&
-                          (((stop == "exited" || stop == "orphaned_pipe") &&
-                            det->exit_code && *det->exit_code != 0) ||
-                           stop == "signaled" || stop == "timed_out" ||
-                           stop == "aborted" || stop == "spawn_failed");
-  if (in.state == ToolCardState::kError || failed_det) {
-    std::string err;
-    if (det && (stop == "exited" || stop == "orphaned_pipe") &&
-        det->exit_code && *det->exit_code != 0) {
-      err = "(exit " + std::to_string(*det->exit_code) +
-            (stop == "orphaned_pipe" ? ", orphaned processes killed)" : ")");
-    } else if (det && stop == "signaled") {
-      const std::string sn =
-          (det->signal_name && !det->signal_name->empty())
-              ? SanitizeUntrustedOneLine(*det->signal_name)
-              : (det->signal
-                     ? pike::tools::bash_kernel::SignalName(*det->signal)
-                     : std::string{"signal"});
-      err = det->signal ? ("(signal " + sn + ", " +
-                           std::to_string(128 + *det->signal) + ")")
-                        : ("(signal " + sn + ")");
-    } else if (det && stop == "timed_out") {
-      err = (det->timeout_ms && *det->timeout_ms > 0U)
-                ? ("(timed out after " +
-                   pike::tools::bash_kernel::FormatDurationSeconds(
-                       *det->timeout_ms) +
-                   ")")
-                : "(timed out)";
-    } else if (det && stop == "aborted") {
-      err = "(aborted)";
-    } else {
-      err = FallbackToolError(in);
+
+  const bool skip_output =
+      in.state == ToolCardState::kError && !has_subproc_stop &&
+      (!in.error_message.empty() || !in.error_code.empty());
+  const auto out_lines =
+      skip_output ? std::vector<std::string>{} : PrepOutput(in.content);
+  const std::string err_tag =
+      is_err ? FormatBashErrorTag(in, det, stop) : std::string{};
+  const ThemeToken rail =
+      is_err ? ThemeToken::kError : ThemeToken::kBorderMuted;
+
+  if (!c.exp) {
+    if (!is_err && in.state == ToolCardState::kSuccess && !out_lines.empty()) {
+      hdr += CompactCountTag(out_lines.size(), "line", "lines", c.t);
     }
-    out.emplace_back();
-    AppendWrap(out, c.t.Fg(ThemeToken::kError, err), c.w);
+    return FinalizeCard(
+        std::move(hdr),
+        BuildBashCollapsedSublines(in, is_err, out_lines, err_tag, c.t), {},
+        rail, c);
   }
-  return out;
+
+  std::vector<std::string> body =
+      StyleLines(out_lines, ThemeToken::kToolOutput, c.t);
+  if (det) {
+    if (auto sp =
+            FormatSpillNote(det->truncated, det->spill_path, "log: ", {}, c.t);
+        !sp.empty()) {
+      if (!body.empty()) body.emplace_back();
+      body.push_back(std::move(sp));
+    }
+  }
+  if (!err_tag.empty()) {
+    if (!body.empty()) body.emplace_back();
+    body.push_back(c.t.Fg(ThemeToken::kError, err_tag));
+  }
+  return FinalizeCard(std::move(hdr), {}, body, rail, c);
 }
 
 std::string FmtCodemodeSummary(std::uint64_t total, std::uint64_t run,
@@ -1391,91 +1613,62 @@ ThemeToken CodemodeTok(std::string_view st, bool is_stop) noexcept {
 }
 
 template <typename CallsT>
-void AppendCodemodeCalls(std::vector<std::string>& out, const CallsT& calls,
-                         std::uint64_t total, bool trunc, const CardCtx& c) {
-  if (calls.empty()) return;
-  out.emplace_back();
+std::vector<std::string> FormatCodemodeCallLines(const CallsT& calls,
+                                                 std::uint64_t total,
+                                                 bool trunc, bool truncate_args,
+                                                 std::size_t max_tail,
+                                                 const Theme& t) {
+  std::vector<std::string> out;
+  if (calls.empty()) return out;
   std::size_t start = 0;
-  if (!c.exp && calls.size() > 5) {
-    start = calls.size() - 5;
+  if (max_tail > 0U && calls.size() > max_tail) {
+    start = calls.size() - max_tail;
     const std::size_t h =
-        total > 5 ? static_cast<std::size_t>(total - 5) : start;
-    AppendWrap(out,
-               ExpandHint(h, h == 1 ? "earlier call" : "earlier calls", c.t),
-               c.w);
+        total > max_tail ? static_cast<std::size_t>(total - max_tail) : start;
+    out.push_back(t.Fg(ThemeToken::kMuted,
+                       "... (" + std::to_string(h) +
+                           (h == 1 ? " earlier call)" : " earlier calls)")));
   } else if (trunc && total > calls.size()) {
     const auto om = total - calls.size();
-    AppendWrap(
-        out,
-        c.t.Fg(ThemeToken::kMuted, "... (" + std::to_string(om) +
-                                       (om == 1 ? " earlier call omitted)"
-                                                : " earlier calls omitted)")),
-        c.w);
+    out.push_back(t.Fg(
+        ThemeToken::kMuted,
+        "... (" + std::to_string(om) +
+            (om == 1 ? " earlier call omitted)" : " earlier calls omitted)")));
   }
   for (std::size_t i = start; i < calls.size(); ++i) {
     const auto& nc = calls[i];
     const std::string st =
         nc.status.empty() ? "unknown" : SanitizeUntrustedOneLine(nc.status);
     std::string line =
-        "  " + c.t.Fg(CodemodeTok(st, false), "[" + st + "]") + " " +
-        c.t.Fg(ThemeToken::kAccent,
-               nc.name.empty() ? "tool" : SanitizeUntrustedOneLine(nc.name));
+        t.Fg(CodemodeTok(st, false), "[" + st + "]") + " " +
+        t.Fg(ThemeToken::kAccent,
+             nc.name.empty() ? "tool" : SanitizeUntrustedOneLine(nc.name));
     if (!nc.args_preview.empty()) {
       auto a = SanitizeUntrustedOneLine(nc.args_preview);
-      if (!c.exp) a = TruncateToWidth(a, 60);
-      line += " " + c.t.Fg(ThemeToken::kMuted, a);
+      if (truncate_args) a = TruncateToWidth(a, 60);
+      line += " " + t.Fg(ThemeToken::kMuted, a);
     }
     if (nc.duration_ms) {
       line +=
-          " " + c.t.Fg(ThemeToken::kMuted, "(" + FmtMs(*nc.duration_ms) + ")");
+          " " + t.Fg(ThemeToken::kMuted, "(" + FmtMs(*nc.duration_ms) + ")");
     }
     if (nc.error_preview && !nc.error_preview->empty()) {
       auto e = SanitizeUntrustedOneLine(*nc.error_preview);
-      if (!c.exp) e = TruncateToWidth(e, 80);
-      line += " " + c.t.Fg(ThemeToken::kError, "— " + e);
+      if (truncate_args) e = TruncateToWidth(e, 80);
+      line += " " + t.Fg(ThemeToken::kError, "— " + e);
     }
-    AppendWrap(out, line, c.w);
+    out.push_back(std::move(line));
   }
+  return out;
 }
 
-void AppendCodemodeScriptPreview(std::vector<std::string>& out,
-                                 const std::optional<std::string>& code,
-                                 const CardCtx& c) {
-  if (!code || TrimAscii(*code).empty()) return;
-  const auto lines = PrepOutput(*code);
-  if (lines.empty()) return;
-  out.emplace_back();
-  const std::size_t shown =
-      c.exp ? lines.size() : std::min<std::size_t>(lines.size(), 4);
-  for (std::size_t i = 0; i < shown; ++i) {
-    AppendWrap(
-        out,
-        c.t.Fg(ThemeToken::kBorderMuted, "│ ") +
-            (lines[i].empty() ? "" : c.t.Fg(ThemeToken::kMuted, lines[i])),
-        c.w);
-  }
-  if (!c.exp && lines.size() > 4) {
-    const std::size_t h = lines.size() - 4;
-    AppendWrap(
-        out,
-        ExpandHint(h, h == 1 ? "more script line" : "more script lines", c.t),
-        c.w);
-  }
-}
-
-std::vector<std::string> RenderCodemodeCard(const ToolCardInput& in,
-                                            const BuiltinToolCall& call,
-                                            const CardCtx& c) {
-  const auto det =
-      DecodeWire<pike::tools::codemode::CodemodeDetailsWire>(in.details_json);
-  const auto prog =
-      in.state == ToolCardState::kPending
-          ? DecodeWire<pike::tools::codemode::CodemodeProgressWire>(
-                in.progress_json)
-          : std::nullopt;
-  const bool has_stop =
-      det && pike::tools::codemode::IsKnownCodemodeScriptStop(det->script_stop);
-  std::string hdr = c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("codemode"));
+std::string FormatCodemodeHeader(
+    const ToolCardInput& in, const BuiltinToolCall& call,
+    const std::optional<pike::tools::codemode::CodemodeDetailsWire>& det,
+    const std::optional<pike::tools::codemode::CodemodeProgressWire>& prog,
+    bool has_stop, ToolCardState eff_state, const CardCtx& c) {
+  std::string hdr = ToolStatusPrefix(eff_state, c.exp, c.t) +
+                    c.t.Fg(ThemeToken::kToolTitle, c.t.Bold("codemode"));
   if (call.timeout_ms && *call.timeout_ms > 0U) {
     hdr += c.t.Fg(ThemeToken::kMuted,
                   " (timeout " + FmtMs(*call.timeout_ms) + ")");
@@ -1491,7 +1684,9 @@ std::vector<std::string> RenderCodemodeCard(const ToolCardInput& in,
         hdr += c.t.Fg(ThemeToken::kMuted, " · " + s);
       }
     }
-  } else if (has_stop) {
+    return hdr;
+  }
+  if (det && has_stop) {
     const std::string ss = SanitizeUntrustedOneLine(det->script_stop);
     hdr += " " + c.t.Fg(CodemodeTok(ss, true), "[" + ss + "]") +
            c.t.Fg(ThemeToken::kMuted, " (" + FmtMs(det->wall_time_ms) + ")");
@@ -1503,54 +1698,183 @@ std::vector<std::string> RenderCodemodeCard(const ToolCardInput& in,
       hdr += c.t.Fg(ThemeToken::kMuted, " · " + s);
     }
   }
-  std::vector<std::string> out;
-  AppendWrap(out, hdr, c.w);
-  AppendCodemodeScriptPreview(out, call.code, c);
-  if (in.state == ToolCardState::kPending && prog) {
-    AppendCodemodeCalls(out, prog->calls, prog->nested_calls_total,
-                        prog->calls_truncated, c);
-  } else if (det) {
-    AppendCodemodeCalls(out, det->calls, det->nested_calls_total,
-                        det->calls_truncated, c);
-  }
-
-  if (!(in.state == ToolCardState::kError && !has_stop &&
-        (!in.error_message.empty() || !in.error_code.empty()))) {
-    auto lines = PrepOutput(in.content);
-    if (has_stop && !lines.empty() && lines.front().starts_with("[codemode ") &&
-        lines.front().ends_with("ms]")) {
-      lines.erase(lines.begin());
-      while (!lines.empty() && lines.front().empty())
-        lines.erase(lines.begin());
-    }
-    (void)AppendExecutionOutput(out, lines, c.w, c.t,
-                                {.preview_lines = 15,
-                                 .expanded = c.exp,
-                                 .line_token = ThemeToken::kToolOutput});
-  }
-  if (det) {
-    AppendSpill(out, det->truncated || det->worker_output_truncated,
-                det->spill_path, "spill: ", det->spill_error, c);
-  }
-  if (in.state == ToolCardState::kError ||
-      (has_stop && det->script_stop != "completed")) {
-    std::string err;
-    if (has_stop && det->script_stop != "completed") {
-      const std::string ss = SanitizeUntrustedOneLine(det->script_stop);
-      err = (ss == "timed_out" && det->effective_timeout_ms > 0U)
-                ? ("(timed_out after " + FmtMs(det->effective_timeout_ms) + ")")
-                : ("(" + ss + ")");
-    } else {
-      err = FallbackToolError(in);
-    }
-    out.emplace_back();
-    AppendWrap(out, c.t.Fg(ThemeToken::kError, err), c.w);
-  }
-  return out;
+  return hdr;
 }
 
-std::vector<std::string> RenderGenericCard(const ToolCardInput& in,
-                                           const CardCtx& c) {
+std::vector<std::string> BuildCodemodeCollapsedSublines(
+    const ToolCardInput& in, bool is_err,
+    const std::optional<pike::tools::codemode::CodemodeDetailsWire>& det,
+    const std::optional<pike::tools::codemode::CodemodeProgressWire>& prog,
+    const std::vector<std::string>& out_lines, std::string_view err_tag,
+    std::string_view spill_note, const Theme& t) {
+  if (in.state == ToolCardState::kPending && prog) {
+    return CompactSublinesWithBranch(
+        FormatCodemodeCallLines(prog->calls, prog->nested_calls_total,
+                                prog->calls_truncated, true, 5, t),
+        ThemeToken::kBorderMuted, t);
+  }
+  if (is_err) {
+    std::vector<std::string> items;
+    if (det) {
+      for (const auto& nc : det->calls) {
+        if (nc.status != "cancelled" && nc.status != "error") continue;
+        const std::string st = SanitizeUntrustedOneLine(nc.status);
+        items.push_back(
+            t.Fg(CodemodeTok(st, false), "[" + st + "]") + " " +
+            t.Fg(ThemeToken::kAccent,
+                 nc.name.empty() ? "tool" : SanitizeUntrustedOneLine(nc.name)));
+        if (items.size() >= 2U) break;
+      }
+    }
+    if (auto excerpt = PickCompactErrorExcerpt(out_lines); !excerpt.empty()) {
+      items.push_back(t.Fg(ThemeToken::kToolOutput, std::move(excerpt)));
+    }
+    if (!err_tag.empty()) {
+      items.push_back(t.Fg(ThemeToken::kError, err_tag));
+    }
+    return CompactSublinesWithBranch(items, ThemeToken::kError, t);
+  }
+  if (!spill_note.empty()) {
+    return CompactSublinesWithBranch({std::string{spill_note}},
+                                     ThemeToken::kBorderMuted, t);
+  }
+  return {};
+}
+
+std::vector<std::string> BuildCodemodeExpandedBody(
+    const ToolCardInput& in, const BuiltinToolCall& call,
+    const std::optional<pike::tools::codemode::CodemodeDetailsWire>& det,
+    const std::optional<pike::tools::codemode::CodemodeProgressWire>& prog,
+    const std::vector<std::string>& out_lines, std::string_view spill_note,
+    std::string_view err_tag, const Theme& t) {
+  std::vector<std::string> body;
+  if (call.code && !TrimAscii(*call.code).empty()) {
+    for (const auto& cl : PrepOutput(*call.code)) {
+      body.push_back(
+          t.Fg(ThemeToken::kBorderMuted, "│ ") +
+          (cl.empty() ? std::string{} : t.Fg(ThemeToken::kMuted, cl)));
+    }
+  }
+  const auto call_lines =
+      (in.state == ToolCardState::kPending && prog)
+          ? FormatCodemodeCallLines(prog->calls, prog->nested_calls_total,
+                                    prog->calls_truncated, false, 0, t)
+      : det ? FormatCodemodeCallLines(det->calls, det->nested_calls_total,
+                                      det->calls_truncated, false, 0, t)
+            : std::vector<std::string>{};
+  if (!call_lines.empty()) {
+    if (!body.empty()) body.emplace_back();
+    body.insert(body.end(), call_lines.begin(), call_lines.end());
+  }
+  if (!out_lines.empty()) {
+    if (!body.empty()) body.emplace_back();
+    auto styled = StyleLines(out_lines, ThemeToken::kToolOutput, t);
+    body.insert(body.end(), std::make_move_iterator(styled.begin()),
+                std::make_move_iterator(styled.end()));
+  }
+  if (!spill_note.empty()) {
+    if (!body.empty()) body.emplace_back();
+    body.emplace_back(spill_note);
+  }
+  if (!err_tag.empty()) {
+    if (!body.empty()) body.emplace_back();
+    body.push_back(t.Fg(ThemeToken::kError, err_tag));
+  }
+  return body;
+}
+
+PreparedCard BuildCodemodeCard(const ToolCardInput& in,
+                               const BuiltinToolCall& call, const CardCtx& c) {
+  const auto det =
+      DecodeWire<pike::tools::codemode::CodemodeDetailsWire>(in.details_json);
+  const auto prog =
+      in.state == ToolCardState::kPending
+          ? DecodeWire<pike::tools::codemode::CodemodeProgressWire>(
+                in.progress_json)
+          : std::nullopt;
+  const bool has_stop =
+      det && pike::tools::codemode::IsKnownCodemodeScriptStop(det->script_stop);
+  const bool is_err = in.state == ToolCardState::kError ||
+                      (has_stop && det->script_stop != "completed");
+  const ToolCardState eff_state = in.state == ToolCardState::kPending
+                                      ? ToolCardState::kPending
+                                  : is_err ? ToolCardState::kError
+                                           : ToolCardState::kSuccess;
+  std::string hdr =
+      FormatCodemodeHeader(in, call, det, prog, has_stop, eff_state, c);
+
+  std::vector<std::string> out_lines;
+  if (!(in.state == ToolCardState::kError && !has_stop &&
+        (!in.error_message.empty() || !in.error_code.empty()))) {
+    out_lines = PrepOutput(in.content);
+    if (has_stop && !out_lines.empty() &&
+        out_lines.front().starts_with("[codemode ") &&
+        out_lines.front().ends_with("ms]")) {
+      out_lines.erase(out_lines.begin());
+      while (!out_lines.empty() && out_lines.front().empty())
+        out_lines.erase(out_lines.begin());
+    }
+  }
+
+  std::string err_tag;
+  if (is_err) {
+    if (has_stop && det->script_stop != "completed") {
+      const std::string ss = SanitizeUntrustedOneLine(det->script_stop);
+      err_tag =
+          (ss == "timed_out" && det->effective_timeout_ms > 0U)
+              ? ("(timed_out after " + FmtMs(det->effective_timeout_ms) + ")")
+              : ("(" + ss + ")");
+    } else {
+      err_tag = FallbackToolError(in);
+    }
+  }
+
+  const std::string spill_note =
+      det ? FormatSpillNote(det->truncated || det->worker_output_truncated,
+                            det->spill_path, "spill: ", det->spill_error, c.t)
+          : std::string{};
+  const ThemeToken rail =
+      is_err ? ThemeToken::kError : ThemeToken::kBorderMuted;
+
+  if (!c.exp) {
+    return FinalizeCard(
+        std::move(hdr),
+        BuildCodemodeCollapsedSublines(in, is_err, det, prog, out_lines,
+                                       err_tag, spill_note, c.t),
+        {}, rail, c);
+  }
+  return FinalizeCard(std::move(hdr), {},
+                      BuildCodemodeExpandedBody(in, call, det, prog, out_lines,
+                                                spill_note, err_tag, c.t),
+                      rail, c);
+}
+
+PreparedCard BuildSimpleToolCard(const ToolCardInput& in, std::string hdr,
+                                 std::string_view unit_singular,
+                                 std::string_view unit_plural,
+                                 const CardCtx& c) {
+  if (in.state == ToolCardState::kError) {
+    const auto err_lines = StyleLines(
+        PrepOutput(!in.content.empty() ? in.content : in.error_message),
+        ThemeToken::kError, c.t);
+    return FinalizeCard(
+        std::move(hdr),
+        c.exp ? std::vector<std::string>{} : CompactErrorSublines(in, c.t),
+        err_lines, ThemeToken::kError, c);
+  }
+  const auto lines = PrepOutput(in.content);
+  if (!c.exp) {
+    if (in.state == ToolCardState::kSuccess && !lines.empty()) {
+      hdr += CompactCountTag(lines.size(), unit_singular, unit_plural, c.t);
+    }
+    return FinalizeCard(std::move(hdr), {}, {}, ThemeToken::kBorderMuted, c);
+  }
+  return FinalizeCard(std::move(hdr), {},
+                      StyleLines(lines, ThemeToken::kToolOutput, c.t),
+                      ThemeToken::kBorderMuted, c);
+}
+
+PreparedCard BuildGenericCard(const ToolCardInput& in, const CardCtx& c) {
   std::optional<pike::json::Doc> doc;
   std::vector<std::pair<std::string_view, pike::json::View>> args;
   if (!TrimAscii(in.arguments_json).empty()) {
@@ -1566,34 +1890,31 @@ std::vector<std::string> RenderGenericCard(const ToolCardInput& in,
   }
   const std::string nm = SanitizeUntrustedOneLine(in.tool_name);
   std::string hdr =
+      ToolStatusPrefix(in.state, c.exp, c.t) +
       c.t.Fg(ThemeToken::kToolTitle, c.t.Bold(nm.empty() ? "tool" : nm));
-  std::vector<std::string> out;
+
+  std::vector<std::string> body;
   if (!args.empty()) {
+    std::vector<std::string> pairs;
+    for (const auto& [k, v] : args) {
+      pairs.push_back(SanitizeUntrustedOneLine(k) + "=" +
+                      SanitizeUntrustedOneLine(v.AsRawJson()));
+    }
     if (!c.exp) {
-      std::vector<std::string> pairs;
-      for (const auto& [k, v] : args) {
-        pairs.push_back(SanitizeUntrustedOneLine(k) + "=" +
-                        SanitizeUntrustedOneLine(v.AsRawJson()));
-      }
-      AppendWrap(out,
-                 hdr + " " +
-                     c.t.Fg(ThemeToken::kMuted,
-                            TruncateToWidth(JoinStrings(pairs, " "), 100)),
-                 c.w);
+      hdr += " " + c.t.Fg(ThemeToken::kMuted,
+                          TruncateToWidth(JoinStrings(pairs, " "), 100));
     } else {
-      AppendWrap(out, hdr, c.w);
       for (const auto& [k, v] : args) {
         const std::string sk = SanitizeUntrustedOneLine(k);
         const auto s = v.AsString();
         const std::string raw = s ? std::string{} : v.AsRawJson();
         const auto vl = PrepOutput(s ? *s : std::string_view{raw});
         if (vl.empty()) {
-          AppendWrap(out, c.t.Fg(ThemeToken::kMuted, "  " + sk + ":"), c.w);
+          body.push_back(c.t.Fg(ThemeToken::kMuted, sk + ":"));
         } else {
-          AppendWrap(out, c.t.Fg(ThemeToken::kMuted, "  " + sk + ": " + vl[0]),
-                     c.w);
+          body.push_back(c.t.Fg(ThemeToken::kMuted, sk + ": " + vl[0]));
           for (std::size_t li = 1; li < vl.size(); ++li) {
-            AppendWrap(out, c.t.Fg(ThemeToken::kMuted, "    " + vl[li]), c.w);
+            body.push_back(c.t.Fg(ThemeToken::kMuted, "  " + vl[li]));
           }
         }
       }
@@ -1601,20 +1922,42 @@ std::vector<std::string> RenderGenericCard(const ToolCardInput& in,
   } else if (const auto tr = TrimAscii(in.arguments_json);
              !tr.empty() && tr != "{}") {
     if (!c.exp) {
-      AppendWrap(out,
-                 hdr + " " +
-                     c.t.Fg(ThemeToken::kMuted,
-                            TruncateToWidth(SanitizeUntrustedOneLine(tr), 100)),
-                 c.w);
+      hdr += " " + c.t.Fg(ThemeToken::kMuted,
+                          TruncateToWidth(SanitizeUntrustedOneLine(tr), 100));
     } else {
-      AppendWrap(out, hdr, c.w);
-      AppendWrapColored(out, PrepOutput(tr), ThemeToken::kMuted, c);
+      auto raw_args = StyleLines(PrepOutput(tr), ThemeToken::kMuted, c.t);
+      body.insert(body.end(), raw_args.begin(), raw_args.end());
     }
-  } else {
-    AppendWrap(out, hdr, c.w);
   }
-  AppendBody(out, in, 10, c);
-  return out;
+
+  if (in.state == ToolCardState::kError) {
+    if (!c.exp) {
+      return FinalizeCard(std::move(hdr), CompactErrorSublines(in, c.t), {},
+                          ThemeToken::kError, c);
+    }
+    auto err = StyleLines(
+        PrepOutput(!in.content.empty() ? in.content : in.error_message),
+        ThemeToken::kError, c.t);
+    if (!err.empty()) {
+      if (!body.empty()) body.emplace_back();
+      body.insert(body.end(), err.begin(), err.end());
+    }
+    return FinalizeCard(std::move(hdr), {}, body, ThemeToken::kError, c);
+  }
+  const auto out_lines = PrepOutput(in.content);
+  if (!c.exp) {
+    if (in.state == ToolCardState::kSuccess && !out_lines.empty()) {
+      hdr += CompactCountTag(out_lines.size(), "line", "lines", c.t);
+    }
+    return FinalizeCard(std::move(hdr), {}, {}, ThemeToken::kBorderMuted, c);
+  }
+  if (!out_lines.empty()) {
+    if (!body.empty()) body.emplace_back();
+    auto styled = StyleLines(out_lines, ThemeToken::kToolOutput, c.t);
+    body.insert(body.end(), std::make_move_iterator(styled.begin()),
+                std::make_move_iterator(styled.end()));
+  }
+  return FinalizeCard(std::move(hdr), {}, body, ThemeToken::kBorderMuted, c);
 }
 
 }  // namespace
@@ -1676,33 +2019,53 @@ ExecutionOutputSummary AppendExecutionOutput(
   return sum;
 }
 
-std::vector<std::string> RenderToolExecutionCard(const ToolCardInput& in,
-                                                 int width, const Theme& t,
-                                                 const ToolCardOptions& opts) {
+CardScrollbarThumb ComputeCardScrollbarThumb(int visible_rows, int total_rows,
+                                             int scroll_offset) noexcept {
+  if (total_rows <= visible_rows || visible_rows <= 0) {
+    return {0, std::max(0, visible_rows)};
+  }
+  const int max_top = total_rows - visible_rows;
+  const int clamped = std::clamp(scroll_offset, 0, max_top);
+  int h = std::max(
+      1, static_cast<int>(std::lround(
+             (static_cast<double>(visible_rows) * visible_rows) / total_rows)));
+  if (visible_rows > 1) h = std::min(h, visible_rows - 1);
+  const int range = std::max(1, visible_rows - h);
+  const int top = static_cast<int>(
+      std::lround((static_cast<double>(clamped) / max_top) * range));
+  return {top, h};
+}
+
+PreparedCard PrepareToolExecutionCard(const ToolCardInput& in, int width,
+                                      const Theme& t,
+                                      const ToolCardOptions& opts) {
   width = std::max(1, width);
   const auto layout = ComputeOutputLayout(opts.output_pad, width);
-  const CardCtx c{layout.content_w, t, opts.expanded, opts.workspace_root};
+  const CardCtx c{
+      .content_w = layout.content_w,
+      .max_visible = std::max(1, opts.max_visible_lines),
+      .layout_pad = layout.pad,
+      .t = t,
+      .exp = opts.expanded,
+      .scrollable = opts.scrollable,
+      .root = opts.workspace_root,
+  };
   const auto call = DecodeBuiltinToolCall(in.tool_name, in.arguments_json);
   auto title = [&](std::string_view name) {
     return t.Fg(ThemeToken::kToolTitle, t.Bold(name));
   };
-  std::vector<std::string> body;
   switch (call.kind) {
     case BuiltinToolCall::Kind::kRead:
-      body = RenderReadCard(in, call, c);
-      break;
+      return BuildReadCard(in, call, c);
     case BuiltinToolCall::Kind::kEdit:
-      body = RenderEditCard(in, call, c);
-      break;
+      return BuildEditCard(in, call, c);
     case BuiltinToolCall::Kind::kWrite:
-      body = RenderWriteCard(in, call, c);
-      break;
+      return BuildWriteCard(in, call, c);
     case BuiltinToolCall::Kind::kBash:
-      body = RenderBashCard(in, call, c);
-      break;
+      return BuildBashCard(in, call, c);
     case BuiltinToolCall::Kind::kGrep: {
       std::string hdr =
-          title("grep") + " " +
+          ToolStatusPrefix(in.state, c.exp, t) + title("grep") + " " +
           t.Fg(ThemeToken::kAccent,
                "/" +
                    (call.pattern ? SanitizeUntrustedOneLine(*call.pattern)
@@ -1717,12 +2080,11 @@ std::vector<std::string> RenderToolExecutionCard(const ToolCardInput& in,
         hdr += t.Fg(ThemeToken::kToolOutput,
                     " limit " + std::to_string(*call.limit));
       }
-      body = SimpleCard(in, hdr, 15, c);
-      break;
+      return BuildSimpleToolCard(in, std::move(hdr), "line", "lines", c);
     }
     case BuiltinToolCall::Kind::kFind: {
       std::string hdr =
-          title("find") + " " +
+          ToolStatusPrefix(in.state, c.exp, t) + title("find") + " " +
           t.Fg(ThemeToken::kAccent,
                call.pattern ? SanitizeUntrustedOneLine(*call.pattern) : "") +
           t.Fg(ThemeToken::kToolOutput, " in " + SafePath(call.path, "."));
@@ -1730,20 +2092,20 @@ std::vector<std::string> RenderToolExecutionCard(const ToolCardInput& in,
         hdr += t.Fg(ThemeToken::kToolOutput,
                     " (limit " + std::to_string(*call.limit) + ")");
       }
-      body = SimpleCard(in, hdr, 15, c);
-      break;
+      return BuildSimpleToolCard(in, std::move(hdr), "file", "files", c);
     }
     case BuiltinToolCall::Kind::kLs: {
-      std::string hdr = title("ls") + " " + ToolPath(call.path, t, ".");
+      std::string hdr = ToolStatusPrefix(in.state, c.exp, t) + title("ls") +
+                        " " + ToolPath(call.path, t, ".");
       if (call.limit) {
         hdr += t.Fg(ThemeToken::kToolOutput,
                     " (limit " + std::to_string(*call.limit) + ")");
       }
-      body = SimpleCard(in, hdr, 15, c);
-      break;
+      return BuildSimpleToolCard(in, std::move(hdr), "item", "items", c);
     }
     case BuiltinToolCall::Kind::kToolSearch: {
-      std::string hdr = title("tool_search");
+      std::string hdr =
+          ToolStatusPrefix(in.state, c.exp, t) + title("tool_search");
       if (call.query && !call.query->empty()) {
         hdr += " " +
                t.Fg(ThemeToken::kAccent, SanitizeUntrustedOneLine(*call.query));
@@ -1752,22 +2114,161 @@ std::vector<std::string> RenderToolExecutionCard(const ToolCardInput& in,
         hdr += t.Fg(ThemeToken::kToolOutput,
                     " (limit " + std::to_string(*call.limit) + ")");
       }
-      body = SimpleCard(in, hdr, 10, c);
-      break;
+      return BuildSimpleToolCard(in, std::move(hdr), "line", "lines", c);
     }
     case BuiltinToolCall::Kind::kCodemode:
-      body = RenderCodemodeCard(in, call, c);
-      break;
+      return BuildCodemodeCard(in, call, c);
     case BuiltinToolCall::Kind::kGeneric:
-      body = RenderGenericCard(in, c);
-      break;
+      return BuildGenericCard(in, c);
   }
-  const ThemeToken bg =
-      in.state == ToolCardState::kPending ? ThemeToken::kToolPendingBg
-      : in.state == ToolCardState::kError ? ThemeToken::kToolErrorBg
-                                          : ThemeToken::kToolSuccessBg;
-  return RenderBoxedLines(body, width, layout.pad, bg,
-                          t.FgSgr(ThemeToken::kToolOutput), t);
+  return BuildGenericCard(in, c);
+}
+
+PreparedCard PrepareThinkingCard(std::string_view reasoning, int width,
+                                 const Theme& theme,
+                                 const ThinkingCardOptions& opts) {
+  width = std::max(1, width);
+  const auto layout = ComputeOutputLayout(opts.output_pad, width);
+  const std::string fg = theme.FgSgr(ThemeToken::kThinkingText);
+  PreparedCard card;
+  card.header =
+      ThinkingStatusPrefix(opts.expanded, theme) +
+      ApplyBaseStyle(opts.streaming ? "Thinking..." : "Thinking", fg, "", true);
+  card.max_visible_lines = std::max(1, opts.max_visible_lines);
+  card.layout_pad = layout.pad;
+  card.content_w = layout.content_w;
+  card.expanded = opts.expanded;
+  card.scrollable = opts.scrollable;
+  card.rail_token = ThemeToken::kBorderMuted;
+
+  const auto tr = TrimAscii(reasoning);
+  if (!opts.expanded || tr.empty()) return card;
+
+  const int rail_w =
+      layout.content_w >= 6 ? 4 : (layout.content_w >= 3 ? 2 : 0);
+  const int plain_w = std::max(1, layout.content_w - rail_w);
+  const bool can_sb = opts.scrollable && (layout.content_w >= rail_w + 3);
+  const int sb_w =
+      can_sb ? std::max(1, layout.content_w - rail_w - 2) : plain_w;
+  const MarkdownRenderOptions md_opts{
+      .hyperlinks = opts.hyperlinks,
+      .code_block_indent = opts.code_block_indent,
+  };
+
+  auto render_md = [&](int w) {
+    auto raw = RenderMarkdownLines(tr, w, theme, md_opts);
+    for (auto& l : raw) {
+      if (!l.empty()) l = ApplyBaseStyle(l, fg, "", true);
+    }
+    return raw;
+  };
+
+  auto lines = render_md(plain_w);
+  if (can_sb && static_cast<int>(lines.size()) > card.max_visible_lines) {
+    lines = render_md(sb_w);
+    card.body_content_w = sb_w;
+    card.has_scrollbar = true;
+  } else {
+    card.body_content_w = plain_w;
+    card.has_scrollbar = false;
+  }
+  card.body_lines = std::move(lines);
+  return card;
+}
+
+MaterializedCard MaterializeCard(const PreparedCard& card, int scroll_offset,
+                                 int width, const Theme& theme) {
+  MaterializedCard out;
+  const int pad = std::max(0, card.layout_pad);
+  const int content_w = std::max(1, card.content_w);
+  const std::string left_pad(static_cast<std::size_t>(pad), ' ');
+
+  if (!card.expanded) {
+    for (const auto& w : WrapAnsiText(card.header, content_w)) {
+      out.lines.push_back(w.empty() ? std::string{} : (left_pad + w));
+    }
+    out.header_line_count = static_cast<int>(out.lines.size());
+    out.body_start_offset = out.header_line_count;
+    for (const auto& sub : card.collapsed_sublines) {
+      out.lines.push_back(sub.empty() ? std::string{}
+                                      : (left_pad + "  " + sub));
+    }
+    return out;
+  }
+
+  const int total = static_cast<int>(card.body_lines.size());
+  const int max_vis = std::max(1, card.max_visible_lines);
+  const bool windowed = card.scrollable && total > max_vis;
+  const int visible = windowed ? max_vis : total;
+  const int max_scroll = std::max(0, total - visible);
+  const int clamped = std::clamp(scroll_offset, 0, max_scroll);
+
+  std::string hdr = card.header;
+  if (windowed) {
+    hdr += "  " +
+           theme.Fg(ThemeToken::kDim, std::to_string(clamped + 1) + "–" +
+                                          std::to_string(clamped + visible) +
+                                          "/" + std::to_string(total));
+  }
+  for (const auto& w : WrapAnsiText(hdr, content_w)) {
+    out.lines.push_back(w.empty() ? std::string{} : (left_pad + w));
+  }
+  out.header_line_count = static_cast<int>(out.lines.size());
+  out.body_start_offset = out.header_line_count;
+  out.body_line_count = visible;
+  out.total_body_lines = total;
+  out.scroll_offset = clamped;
+  if (visible <= 0) return out;
+
+  const std::string rail =
+      content_w >= 6   ? (left_pad + "  " + theme.Fg(card.rail_token, "│ "))
+      : content_w >= 3 ? (left_pad + theme.Fg(card.rail_token, "│ "))
+                       : left_pad;
+  const bool show_sb = windowed && card.has_scrollbar &&
+                       (pad + content_w - 1) >= VisibleWidth(rail) + 1 &&
+                       (pad + content_w - 1) < std::max(1, width);
+  const int sb_col = show_sb ? (pad + content_w - 1) : -1;
+  out.scrollbar_col = sb_col;
+  const CardScrollbarThumb thumb =
+      show_sb ? ComputeCardScrollbarThumb(visible, total, clamped)
+              : CardScrollbarThumb{};
+  const std::string sb_thumb =
+      show_sb ? theme.Fg(ThemeToken::kScrollbarThumb, "┃") : std::string{};
+  const std::string sb_track =
+      show_sb ? theme.Fg(ThemeToken::kScrollbarTrack, "│") : std::string{};
+
+  out.lines.reserve(out.lines.size() + static_cast<std::size_t>(visible));
+  for (int i = 0; i < visible; ++i) {
+    std::string line =
+        rail + card.body_lines[static_cast<std::size_t>(clamped) +
+                               static_cast<std::size_t>(i)];
+    if (show_sb) {
+      int vis = VisibleWidth(line);
+      const int max_content_col = std::max(0, sb_col - 1);
+      if (vis > max_content_col) {
+        auto sliced = SliceByColumn(line, 0, max_content_col);
+        line = std::move(sliced.text);
+        vis = sliced.width;
+      }
+      if (!line.empty() && !line.ends_with("\x1b[0m")) {
+        line += "\x1b[0m";
+      }
+      if (vis < sb_col) {
+        line.append(static_cast<std::size_t>(sb_col - vis), ' ');
+      }
+      const bool on_thumb = i >= thumb.top && i < thumb.top + thumb.height;
+      line += on_thumb ? sb_thumb : sb_track;
+    }
+    out.lines.push_back(std::move(line));
+  }
+  return out;
+}
+
+std::vector<std::string> RenderToolExecutionCard(const ToolCardInput& in,
+                                                 int width, const Theme& t,
+                                                 const ToolCardOptions& opts) {
+  const auto prepared = PrepareToolExecutionCard(in, width, t, opts);
+  return MaterializeCard(prepared, 0, width, t).lines;
 }
 
 }  // namespace pike::tui

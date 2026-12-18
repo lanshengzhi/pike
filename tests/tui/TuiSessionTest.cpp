@@ -268,7 +268,7 @@ TEST_CASE("TuiSession: scrolling, selection, CJK snapping, UTF-8 search") {
     turns.push_back(ChatTurn("compaction summary"));
     turns.push_back(ChatTurn(numbered_body(kPreCompactTurns + 1, 40)));
     TuiHarness h{turns, ModeOpts("fullscreen"), 80, 16};
-    h.Type("\x14");  // Collapse thinking blocks so padding stays off-screen.
+    // Thinking blocks default to collapsed so padding stays off-screen.
     for (int t = 1; t <= kPreCompactTurns; ++t) {
       h.SubmitAndWait("question " + std::to_string(t),
                       "turn-" + std::to_string(t) + "-line-40");
@@ -552,17 +552,23 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
                     120,
                     70};
       hc.SubmitAndWait("run codemode", "cm done");
-      Has(hc.vt, {"codemode [completed]", "7 calls (7 ok)", "// script-line-1",
-                  "2 earlier calls, Ctrl+O to expand", "[ok] write",
-                  "\"f7.txt\"", "CM-OUT-01", "Ctrl+O to expand"});
+      Has(hc.vt, {"codemode [completed]", "7 calls (7 ok)"});
       CHECK((hc.vt.Contains("ms)") || hc.vt.Contains("s)")));
-      Lacks(hc.vt, {"code=\"// script-line-1",
+      Lacks(hc.vt, {"code=\"// script-line-1", "// script-line-1",
                     "// script-line-5-hidden-when-collapsed", "\"f1.txt\"",
                     "CM-OUT-20"});
       hc.Type("\x0f");
-      Has(hc.vt, {"// script-line-5-hidden-when-collapsed", "\"f1.txt\"",
-                  "CM-OUT-20"});
-      CHECK_FALSE(hc.vt.Contains("2 earlier calls, Ctrl+O to expand"));
+      Has(hc.vt, {"// script-line-1", "// script-line-5-hidden-when-collapsed",
+                  "1–12/"});
+      // Scroll inside the expanded fixed-height codemode card to reach the
+      // tail.
+      const auto cm_line = hc.vt.FindCell("// script-line-1");
+      REQUIRE(cm_line.has_value());
+      for (int i = 0; i < 30 && !hc.vt.Contains("CM-OUT-20"); ++i) {
+        hc.Type(VirtualTerminal::SgrMouse(65, cm_line->second, cm_line->first,
+                                          'M'));
+      }
+      CHECK(hc.vt.Contains("CM-OUT-20"));
       hc.Type("\x0f");
       Lacks(hc.vt, {"// script-line-5-hidden-when-collapsed", "\"f1.txt\"",
                     "CM-OUT-20"});
@@ -595,11 +601,11 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
           },
           10s));
       Has(hl.vt, {"codemode [running]", "3 calls (1 running, 1 ok, 1 error)",
-                  "// live-script-line-1", "before_abort.txt",
-                  "missing-for-error.txt"});
+                  "before_abort.txt", "missing-for-error.txt"});
       CHECK_FALSE(hl.vt.Contains("// live-script-line-5-expanded-only"));
       hl.Type("\x0f");
-      CHECK(hl.vt.Contains("// live-script-line-5-expanded-only"));
+      Has(hl.vt,
+          {"// live-script-line-5-expanded-only", "partial-live-output"});
       hl.Type("\x0f");
       CHECK_FALSE(hl.vt.Contains("// live-script-line-5-expanded-only"));
       hl.Type("\x1b[27u");
@@ -608,7 +614,9 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
             session::RunOutcome::kAborted);
       CHECK(hl.channel->Snapshot().active_tools.empty());
       Has(hl.vt, {"3 calls (1 ok, 1 error, 1 cancelled)", "[cancelled] bash",
-                  "partial-live-output", "(aborted)"});
+                  "(aborted)"});
+      hl.Type("\x0f");
+      CHECK(hl.vt.Contains("partial-live-output"));
     }
     {
       const std::string ea = MakeCodeArgs(
@@ -639,13 +647,16 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
       REQUIRE_FALSE(br->error_message.empty());
       REQUIRE(sr != nullptr);
       REQUIRE_FALSE(sr->spilled_output_path.empty());
-      Has(he.vt, {"codemode [script_error]", "1 call (1 ok)",
-                  "boom-from-script", "partial-err-out", "(script_error)",
-                  br->error_message, "codemode [completed]", "CM-SPILL-0001",
-                  "(truncated; spill:", "cm_spill.log"});
+      Has(he.vt,
+          {"codemode [script_error]", "1 call (1 ok)", "boom-from-script",
+           "(script_error)", br->error_message, "codemode [completed]",
+           "(truncated; spill:", "cm_spill.log"});
       Lacks(he.vt,
             {"Error[InvalidArgument]:", "Error[ToolExecutionFailed]:",
              "[codemode completed in ", "[codemode script_error after "});
+      he.Type("\x0f");
+      Has(he.vt, {"partial-err-out", "CM-SPILL-0001"});
+      he.Type("\x0f");
       const auto rel = he.ReopenPersisted(140, 90);
       Has(rel->vt,
           {"codemode [script_error]", "boom-from-script", "(script_error)",
@@ -1535,8 +1546,13 @@ TEST_CASE(
           100,
           40};
       he.SubmitAndWait("apply edit", "diff rendered");
+      Has(he.vt, {"edit diff.txt:1", "+1", "-1"});
+      Lacks(he.vt, {"alpha beta gamma", "alpha DELTA gamma"});
+      he.vt.ClearRawOutput();
+      he.Type("\x0f");
       Has(he.vt, {"edit diff.txt:1", "alpha beta gamma", "alpha DELTA gamma"});
       CheckHas(he.vt.RawOutput(), "\x1b[7m");
+      he.Type("\x0f");
       he.SubmitLine(
           "!for i in $(seq 1 25); do printf 'UB-%02d\\n' \"$i\"; done; exit 2");
       REQUIRE(he.WaitUntil([&] {
@@ -1780,27 +1796,29 @@ TEST_CASE(
     CHECK_FALSE(h.vt.Contains("Settings"));
 
     h.SubmitAndWait("explain", "visible answer");
-    CHECK(h.vt.Contains("secret reasoning trace"));
-
-    // Ctrl+T hides thinking blocks and persists tui.hide_thinking_block=true.
-    h.Type("\x14");
-    CHECK(h.vt.Contains("thinking blocks hidden"));
+    // Thinking blocks are collapsed by default.
+    CHECK(h.vt.Contains("Thinking"));
     CHECK_FALSE(h.vt.Contains("secret reasoning trace"));
-    CHECK(pike::config::LoadSettings(h.workspace.Path(), h.config_dir.Path(),
-                                     false)
-              .merged.tui.hide_thinking_block);
 
-    auto reopened = h.ReopenPersisted(110, 30);
-    CHECK(reopened->vt.Contains("visible answer"));
-    CHECK_FALSE(reopened->vt.Contains("secret reasoning trace"));
-
-    // Toggling back persists tui.hide_thinking_block=false.
-    reopened->session->SendInputBytes("\x14");
-    CHECK(reopened->vt.Contains("thinking blocks shown"));
-    CHECK(reopened->vt.Contains("secret reasoning trace"));
+    // Ctrl+T shows thinking blocks and persists tui.hide_thinking_block=false.
+    h.Type("\x14");
+    CHECK(h.vt.Contains("thinking blocks shown"));
+    CHECK(h.vt.Contains("secret reasoning trace"));
     CHECK_FALSE(pike::config::LoadSettings(h.workspace.Path(),
                                            h.config_dir.Path(), false)
                     .merged.tui.hide_thinking_block);
+
+    auto reopened = h.ReopenPersisted(110, 30);
+    CHECK(reopened->vt.Contains("visible answer"));
+    CHECK(reopened->vt.Contains("secret reasoning trace"));
+
+    // Toggling back persists tui.hide_thinking_block=true.
+    reopened->session->SendInputBytes("\x14");
+    CHECK(reopened->vt.Contains("thinking blocks hidden"));
+    CHECK_FALSE(reopened->vt.Contains("secret reasoning trace"));
+    CHECK(pike::config::LoadSettings(h.workspace.Path(), h.config_dir.Path(),
+                                     false)
+              .merged.tui.hide_thinking_block);
   }
 
   SUBCASE(
@@ -2305,8 +2323,11 @@ TEST_CASE(
          std::string{kSynKeyword} + "constexpr",
          std::string{kSynType} + "uint64_t", std::string{kSynNumber} + "0x2A"});
 
-    h.vt.ClearRawOutput();
     h.SubmitAndWait("write and read py", "all highlighted");
+    Has(h.vt, {"write demo.py", "read demo.py"});
+    CHECK_FALSE(h.vt.Contains("def greet"));
+    h.vt.ClearRawOutput();
+    h.Type("\x0f");
     const std::string tool_raw = h.vt.RawOutput();
     Has(h.vt, {"write demo.py", "read demo.py", "def greet"});
     CheckContainsAll(tool_raw, {std::string{kSynKeyword} + "def",
@@ -2664,5 +2685,130 @@ TEST_CASE(
             std::string::npos);
       CHECK(screen.find("delayed reply") != std::string::npos);
     }
+  }
+
+  SUBCASE("compact tool/thinking timeline with fixed-height scrollable panes") {
+    std::string file_body;
+    for (int i = 1; i <= 40; ++i) {
+      file_body += "FILE-LINE-" + (i < 10 ? std::string{"0"} : std::string{}) +
+                   std::to_string(i) + "\\n";
+    }
+    std::string reasoning;
+    for (int i = 1; i <= 30; ++i) {
+      if (i > 1) reasoning += "\n\n";
+      reasoning += "THINK-STEP-" + (i < 10 ? std::string{"0"} : std::string{}) +
+                   std::to_string(i);
+    }
+    TuiHarness h{
+        {sse::StreamBuilder{}
+             .ChatDelta("Reading files now.", reasoning)
+             .ChatToolCallDelta(
+                 0, "w_a", "write",
+                 R"({"path":"alpha.txt","content":")" + file_body + R"("})")
+             .ChatToolCallDelta(1, "r_a", "read", R"({"path":"alpha.txt"})")
+             .ChatDelta({}, {}, "tool_calls")
+             .ChatDone()
+             .Build(),
+         ChatTurn("All done.")},
+        ModeOpts("fullscreen"),
+        100,
+        30};
+    h.SubmitAndWait("inspect files", "All done.");
+
+    // Default state: compact single-line thinking & tool rows, no body spam.
+    Has(h.vt, {"● ▸ Thinking", "Reading files now.", "● ▸ write alpha.txt",
+               "● ▸ read alpha.txt", "All done."});
+    Lacks(h.vt, {"THINK-STEP-01", "FILE-LINE-01", "FILE-LINE-40"});
+
+    // Consecutive compact tool calls stack without blank lines between them.
+    const auto w_pos = h.vt.FindCell("write alpha.txt");
+    const auto r_pos = h.vt.FindCell("read alpha.txt");
+    REQUIRE(w_pos.has_value());
+    REQUIRE(r_pos.has_value());
+    CHECK(r_pos->first == w_pos->first + 1);
+
+    // Click the read tool row to expand it into a fixed-height scrollable pane.
+    h.Type(VirtualTerminal::SgrClick(r_pos->second, r_pos->first));
+    Has(h.vt, {"● ▾ read alpha.txt", "1–12/", "FILE-LINE-01"});
+    CHECK_FALSE(h.vt.Contains("FILE-LINE-40"));
+
+    // Verify inner vertical scrollbar is drawn on the 12 visible body rows.
+    const auto exp_hdr = h.vt.FindCell("read alpha.txt");
+    REQUIRE(exp_hdr.has_value());
+    const int body_top = exp_hdr->first + 1;
+    const int body_bot = body_top + 11;
+    int inner_sb_col = -1;
+    {
+      const std::string row = h.vt.Row(body_top);
+      // Scan rightmost thumb/track inside the card (left of outer scrollbar).
+      int col = 0;
+      for (std::size_t pos = 0; pos < row.size();) {
+        const auto ch = static_cast<unsigned char>(row[pos]);
+        std::size_t len = 1;
+        if ((ch & 0xE0) == 0xC0)
+          len = 2;
+        else if ((ch & 0xF0) == 0xE0)
+          len = 3;
+        else if ((ch & 0xF8) == 0xF0)
+          len = 4;
+        const std::string_view glyph{row.data() + pos,
+                                     std::min(len, row.size() - pos)};
+        if (col < 98 && (glyph == "┃" || glyph == "│")) inner_sb_col = col;
+        col += 1;
+        pos += len;
+      }
+    }
+    REQUIRE(inner_sb_col > 20);
+
+    // Clicking inside the expanded body does NOT collapse the card.
+    h.Type(VirtualTerminal::SgrClick(10, body_top + 2));
+    CHECK(h.vt.Contains("● ▾ read alpha.txt"));
+
+    // Mouse wheel down over the card body scrolls inside the card to line 40.
+    for (int i = 0; i < 40 && !h.vt.Contains("FILE-LINE-40"); ++i) {
+      h.Type(VirtualTerminal::SgrMouse(65, 12, body_top + 2, 'M'));
+    }
+    CHECK(h.vt.Contains("FILE-LINE-40"));
+    CHECK_FALSE(h.vt.Contains("FILE-LINE-01"));
+
+    // Dragging the card's vertical scrollbar to top jumps back to line 1.
+    h.Type(VirtualTerminal::SgrDrag(inner_sb_col, body_bot, inner_sb_col,
+                                    body_top));
+    CHECK(h.vt.Contains("FILE-LINE-01"));
+    CHECK_FALSE(h.vt.Contains("FILE-LINE-40"));
+
+    // Dragging the card's vertical scrollbar to bottom jumps to line 40.
+    h.Type(VirtualTerminal::SgrDrag(inner_sb_col, body_top, inner_sb_col,
+                                    body_bot));
+    CHECK(h.vt.Contains("FILE-LINE-40"));
+
+    // Clicking the expanded header collapses the read card back to 1 line.
+    const auto hdr_now = h.vt.FindCell("read alpha.txt");
+    REQUIRE(hdr_now.has_value());
+    h.Type(VirtualTerminal::SgrClick(hdr_now->second, hdr_now->first));
+    CHECK(h.vt.Contains("● ▸ read alpha.txt"));
+    CHECK_FALSE(h.vt.Contains("FILE-LINE-40"));
+
+    // Click Thinking header to expand it into a fixed-height scrollable pane.
+    const auto t_pos = h.vt.FindCell("Thinking");
+    REQUIRE(t_pos.has_value());
+    h.Type(VirtualTerminal::SgrClick(t_pos->second, t_pos->first));
+    Has(h.vt, {"● ▾ Thinking", "1–12/", "THINK-STEP-01"});
+    CHECK_FALSE(h.vt.Contains("THINK-STEP-30"));
+
+    // Scroll inside the Thinking pane via mouse wheel to reach THINK-STEP-30.
+    const auto t_exp = h.vt.FindCell("Thinking");
+    REQUIRE(t_exp.has_value());
+    for (int i = 0; i < 60 && !h.vt.Contains("THINK-STEP-30"); ++i) {
+      h.Type(VirtualTerminal::SgrMouse(65, 12, t_exp->first + 2, 'M'));
+    }
+    CHECK(h.vt.Contains("THINK-STEP-30"));
+
+    // Click Thinking header to collapse it again.
+    const auto t_hdr = h.vt.FindCell("Thinking");
+    REQUIRE(t_hdr.has_value());
+    h.Type(VirtualTerminal::SgrClick(t_hdr->second, t_hdr->first));
+    CHECK(h.vt.Contains("● ▸ Thinking"));
+    CHECK_FALSE(h.vt.Contains("THINK-STEP-30"));
   }
 }

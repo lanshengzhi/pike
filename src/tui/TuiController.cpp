@@ -807,6 +807,7 @@ void TuiController::Stop() {
   renderer_.viewport().ResetInteraction();
   last_left_click_.reset();
   left_press_.Reset();
+  card_scrollbar_drag_.Reset();
   prompt_jump_cursor_.reset();
   renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{});
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
@@ -995,6 +996,7 @@ void TuiController::HandleSessionReplaced(
   jump_mode_ = JumpMode::kNone;
   last_left_click_.reset();
   left_press_.Reset();
+  card_scrollbar_drag_.Reset();
   prompt_jump_cursor_.reset();
   transcript_.ClearNotices();
   transcript_.ClearRecordOverrides();
@@ -1717,26 +1719,82 @@ void TuiController::DispatchKey(const InputEvent& event,
   HandleEditorKey(event, key_id);
 }
 
-void TuiController::HandleMouse(const MouseEvent& m) {
-  if (renderer_.mode() != TuiMode::kFullscreen) return;
+void TuiController::HandleMouseWheel(const MouseEvent& m) {
+  auto& vp = renderer_.viewport();
+  prompt_jump_cursor_.reset();
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          pike::EventLoop::Now().time_since_epoch())
+                          .count();
+  const int step = vp.NextWheelStep(m.wheel_delta, now_ms);
+  const int delta = m.wheel_delta * step * (m.alt ? 5 : 1);
+  if (!overlays_.IsModalOpen() && TryWheelScrollCardAt(m.x, m.y, delta)) {
+    return Render();
+  }
+  if (m.wheel_delta < 0 && base_.has_deferred_prefix) {
+    if (!EnsureHistoryHydrated()) return;
+  }
+  vp.ScrollBy(delta);
+  Render();
+}
+
+void TuiController::HandleMouseLeftPress(const MouseEvent& m) {
   auto& vp = renderer_.viewport();
   auto clear_clicks = [&]() {
     last_left_click_.reset();
     left_press_.Reset();
   };
-  if (m.kind == MouseEventKind::kWheel) {
+  if (vp.IsPointOnScrollToEndIndicator(m.x, m.y)) {
+    clear_clicks();
     prompt_jump_cursor_.reset();
-    if (m.wheel_delta < 0 && base_.has_deferred_prefix) {
-      if (!EnsureHistoryHydrated()) return;
-    }
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            pike::EventLoop::Now().time_since_epoch())
-                            .count();
-    const int step = vp.NextWheelStep(m.wheel_delta, now_ms);
-    vp.ScrollBy(m.wheel_delta * step * (m.alt ? 5 : 1));
+    vp.ScrollToBottom();
     return Render();
   }
+  if (vp.BeginScrollbarDrag(m.x, m.y)) {
+    clear_clicks();
+    prompt_jump_cursor_.reset();
+    if (base_.has_deferred_prefix && !EnsureHistoryHydrated()) return;
+    return Render();
+  }
+  if (BeginCardScrollbarDrag(m.x, m.y)) {
+    clear_clicks();
+    prompt_jump_cursor_.reset();
+    vp.ClearSelection();
+    return Render();
+  }
+  const auto now = pike::EventLoop::Now();
+  const int clicks =
+      (last_left_click_ &&
+       (now - last_left_click_->timestamp) <= kMultiClickWindow &&
+       last_left_click_->x == m.x && last_left_click_->y == m.y)
+          ? ((last_left_click_->click_count % 3) + 1)
+          : 1;
+  last_left_click_ = {now, m.x, m.y, clicks};
+  left_press_ = {true, m.x, m.y, clicks, false};
+  if (clicks == 1)
+    vp.BeginSelection(m.x, m.y);
+  else if (clicks == 2)
+    (void)vp.SelectWordAt(m.x, m.y);
+  else
+    (void)vp.SelectLineAt(m.y);
+  Render();
+}
+
+void TuiController::HandleMouse(const MouseEvent& m) {
+  if (renderer_.mode() != TuiMode::kFullscreen) return;
+  if (m.kind == MouseEventKind::kWheel) return HandleMouseWheel(m);
   if (overlays_.IsModalOpen()) return;
+  auto& vp = renderer_.viewport();
+  if (card_scrollbar_drag_.active) {
+    prompt_jump_cursor_.reset();
+    if (m.kind == MouseEventKind::kDrag) {
+      UpdateCardScrollbarDrag(m.y);
+      Render();
+    } else if (m.kind == MouseEventKind::kRelease) {
+      card_scrollbar_drag_.Reset();
+      Render();
+    }
+    return;
+  }
   if (vp.scrollbar_dragging()) {
     prompt_jump_cursor_.reset();
     if (m.kind == MouseEventKind::kDrag) {
@@ -1750,45 +1808,21 @@ void TuiController::HandleMouse(const MouseEvent& m) {
   }
   if (vp.search_active() && m.kind == MouseEventKind::kPress && m.button == 0) {
     if (const int nav = vp.SearchNavDirectionAt(m.x, m.y); nav != 0) {
-      clear_clicks();
+      last_left_click_.reset();
+      left_press_.Reset();
       prompt_jump_cursor_.reset();
       nav < 0 ? vp.PreviousSearchMatch() : vp.NextSearchMatch();
       return Render();
     }
-    if (vp.IsPointInSearchBox(m.x, m.y)) return clear_clicks();
+    if (vp.IsPointInSearchBox(m.x, m.y)) {
+      last_left_click_.reset();
+      left_press_.Reset();
+      return;
+    }
   }
   if (m.button != 0) return;
   if (m.kind == MouseEventKind::kPress) {
-    if (vp.IsPointOnScrollToEndIndicator(m.x, m.y)) {
-      clear_clicks();
-      prompt_jump_cursor_.reset();
-      vp.ScrollToBottom();
-      return Render();
-    }
-    if (vp.BeginScrollbarDrag(m.x, m.y)) {
-      clear_clicks();
-      prompt_jump_cursor_.reset();
-      if (base_.has_deferred_prefix) {
-        if (!EnsureHistoryHydrated()) return;
-      }
-      return Render();
-    }
-    const auto now = pike::EventLoop::Now();
-    const int clicks =
-        (last_left_click_ &&
-         (now - last_left_click_->timestamp) <= kMultiClickWindow &&
-         last_left_click_->x == m.x && last_left_click_->y == m.y)
-            ? ((last_left_click_->click_count % 3) + 1)
-            : 1;
-    last_left_click_ = {now, m.x, m.y, clicks};
-    left_press_ = {true, m.x, m.y, clicks, false};
-    if (clicks == 1)
-      vp.BeginSelection(m.x, m.y);
-    else if (clicks == 2)
-      (void)vp.SelectWordAt(m.x, m.y);
-    else
-      (void)vp.SelectLineAt(m.y);
-    Render();
+    HandleMouseLeftPress(m);
   } else if (m.kind == MouseEventKind::kDrag && left_press_.active) {
     if (m.x != left_press_.x || m.y != left_press_.y) {
       left_press_.dragged = true;
@@ -1830,12 +1864,83 @@ bool TuiController::TryToggleCardAt(int screen_x, int screen_y) {
   const auto doc_row = vp.DocumentRowAt(screen_y);
   if (!doc_row) return false;
   for (const auto& span : transcript_.LastLayoutMeta().card_spans) {
-    if (*doc_row >= span.start_row && *doc_row < span.end_row) {
+    const int hit_end = span.expanded ? span.header_end_row : span.end_row;
+    if (*doc_row >= span.start_row && *doc_row < hit_end) {
       transcript_.ToggleRecordExpanded(span.record_id);
       return true;
     }
   }
   return false;
+}
+
+bool TuiController::TryWheelScrollCardAt(int screen_x, int screen_y,
+                                         int delta_lines) {
+  const auto& vp = renderer_.viewport();
+  if (vp.IsOnScrollbar(screen_x, screen_y) ||
+      vp.IsPointInSearchBox(screen_x, screen_y)) {
+    return false;
+  }
+  const auto doc_row = vp.DocumentRowAt(screen_y);
+  if (!doc_row) return false;
+  for (const auto& span : transcript_.LastLayoutMeta().card_spans) {
+    if (span.is_scrollable() && *doc_row >= span.body_start_row &&
+        *doc_row < span.body_end_row) {
+      return transcript_.ScrollCardBy(span.record_id, delta_lines);
+    }
+  }
+  return false;
+}
+
+bool TuiController::BeginCardScrollbarDrag(int screen_x, int screen_y) {
+  const auto& vp = renderer_.viewport();
+  if (vp.IsOnScrollbar(screen_x, screen_y) ||
+      vp.IsPointInSearchBox(screen_x, screen_y)) {
+    return false;
+  }
+  const auto doc_row = vp.DocumentRowAt(screen_y);
+  if (!doc_row) return false;
+  for (const auto& span : transcript_.LastLayoutMeta().card_spans) {
+    if (!span.is_scrollable() || screen_x != span.scrollbar_col ||
+        *doc_row < span.body_start_row || *doc_row >= span.body_end_row) {
+      continue;
+    }
+    const auto thumb = ComputeCardScrollbarThumb(
+        span.visible_body_lines, span.total_body_lines, span.scroll_offset);
+    const int local_y = *doc_row - span.body_start_row;
+    const bool on_thumb =
+        local_y >= thumb.top && local_y < thumb.top + thumb.height;
+    card_scrollbar_drag_ = {
+        .active = true,
+        .record_id = span.record_id,
+        .grab_offset = on_thumb ? (local_y - thumb.top) : (thumb.height / 2),
+    };
+    if (!on_thumb) UpdateCardScrollbarDrag(screen_y);
+    return true;
+  }
+  return false;
+}
+
+void TuiController::UpdateCardScrollbarDrag(int screen_y) {
+  if (!card_scrollbar_drag_.active) return;
+  const auto& vp = renderer_.viewport();
+  for (const auto& span : transcript_.LastLayoutMeta().card_spans) {
+    if (span.record_id != card_scrollbar_drag_.record_id) continue;
+    if (!span.is_scrollable()) return;
+    const int doc_row = vp.scroll_top() + screen_y;
+    const int local_y = doc_row - span.body_start_row;
+    const auto thumb = ComputeCardScrollbarThumb(
+        span.visible_body_lines, span.total_body_lines, span.scroll_offset);
+    const int max_off = std::max(0, span.visible_body_lines - thumb.height);
+    const int off =
+        std::clamp(local_y - card_scrollbar_drag_.grab_offset, 0, max_off);
+    const int max_s = span.max_scroll();
+    const int target = max_off == 0
+                           ? 0
+                           : static_cast<int>(std::lround(
+                                 (static_cast<double>(off) / max_off) * max_s));
+    (void)transcript_.SetCardScrollOffset(span.record_id, target);
+    return;
+  }
 }
 
 void TuiController::OpenFullscreenSearch() {
@@ -2628,6 +2733,8 @@ void TuiController::RenderFrameNow() {
   const TranscriptRenderOptions t_opts{
       .expand_tools = expand_tools_,
       .hide_thinking = hide_thinking_,
+      .scrollable_expanded_cards = renderer_.mode() == TuiMode::kFullscreen,
+      .expanded_card_max_lines = kExpandedCardVisibleLines,
       .show_images = s.tui.terminal.show_images,
       .image_width_cells = static_cast<int>(s.tui.terminal.image_width_cells),
       .output_pad = static_cast<int>(s.tui.output_pad),

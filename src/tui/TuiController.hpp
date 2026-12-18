@@ -112,6 +112,16 @@ class TuiController final {
     bool dragged{false};
     void Reset() noexcept { *this = {}; }
   };
+  struct CardScrollbarDragState {
+    bool active{false};
+    std::string record_id{};
+    int grab_offset{0};
+    void Reset() noexcept {
+      active = false;
+      record_id.clear();
+      grab_offset = 0;
+    }
+  };
   struct PendingMissingCwdResume {
     std::string session_path{};
     std::string missing_cwd{};
@@ -153,6 +163,8 @@ class TuiController final {
   void OnEvent(const pike::session::ReadModelEvent& event);
 
   void HandleMouse(const MouseEvent& m);
+  void HandleMouseWheel(const MouseEvent& m);
+  void HandleMouseLeftPress(const MouseEvent& m);
   bool HandleFullscreenScrollKey(const InputEvent& event,
                                  std::string_view key_id);
   bool HandleHistoryNavigationKey(std::string_view key_id);
@@ -166,6 +178,9 @@ class TuiController final {
     renderer_.viewport().ClearFlashMessage();
   }
   bool TryToggleCardAt(int screen_x, int screen_y);
+  bool TryWheelScrollCardAt(int screen_x, int screen_y, int delta_lines);
+  bool BeginCardScrollbarDrag(int screen_x, int screen_y);
+  void UpdateCardScrollbarDrag(int screen_y);
   void CopySelectedTextIfEnabled();
   bool HandleAppShortcutKey(std::string_view key_id);
   void HandleEditorKey(const InputEvent& event, std::string_view key_id);
@@ -381,7 +396,7 @@ class TuiController final {
   JumpMode jump_mode_{JumpMode::kNone};
   TerminalCapabilities caps_{};
   bool expand_tools_{false};
-  bool hide_thinking_{false};
+  bool hide_thinking_{true};
   bool open_resume_picker_{false};
   bool verbose_startup_{false};
   bool prompt_project_trust_on_startup_{false};
@@ -402,6 +417,7 @@ class TuiController final {
 
   std::optional<MouseClickState> last_left_click_{};
   LeftPressState left_press_{};
+  CardScrollbarDragState card_scrollbar_drag_{};
   std::optional<PromptJumpCursor> prompt_jump_cursor_{};
 
   std::optional<GitStatusWatcher> git_watcher_{};

@@ -5,14 +5,17 @@
 #include "MarkdownRenderer.hpp"
 #include "TerminalCapabilities.hpp"
 #include "Theme.hpp"
+#include "ToolRenderers.hpp"
 #include "pike/tui/SyntaxHighlight.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -67,9 +70,24 @@ struct LiveUserBashState {
 struct CardSpan {
   std::string record_id{};
   int start_row{0};
+  int header_end_row{0};
   int end_row{0};
+  int body_start_row{0};
+  int body_end_row{0};
+  int scrollbar_col{-1};
+  int total_body_lines{0};
+  int visible_body_lines{0};
+  int scroll_offset{0};
+  bool expanded{false};
   bool is_tool{false};
   bool is_thinking{false};
+
+  [[nodiscard]] int max_scroll() const noexcept {
+    return std::max(0, total_body_lines - visible_body_lines);
+  }
+  [[nodiscard]] bool is_scrollable() const noexcept {
+    return expanded && scrollbar_col >= 0 && max_scroll() > 0;
+  }
 };
 
 struct TranscriptLayoutMeta {
@@ -79,7 +97,9 @@ struct TranscriptLayoutMeta {
 
 struct TranscriptRenderOptions {
   bool expand_tools{false};
-  bool hide_thinking{false};
+  bool hide_thinking{true};
+  bool scrollable_expanded_cards{true};
+  int expanded_card_max_lines{kExpandedCardVisibleLines};
   bool show_images{true};
   int image_width_cells{60};
   int output_pad{1};
@@ -138,8 +158,11 @@ class TranscriptView {
     ++generation_;
   }
   void ToggleRecordExpanded(const std::string& record_id);
+  bool ScrollCardBy(const std::string& record_id, int delta_lines);
+  bool SetCardScrollOffset(const std::string& record_id, int offset);
   void ClearRecordOverrides() {
     record_overrides_.clear();
+    card_scroll_offsets_.clear();
     ++prefix_state_generation_;
   }
   void ClearToolOverrides();
@@ -162,7 +185,9 @@ class TranscriptView {
     int width{0};
     std::uint64_t generation{0};
     bool expand_tools{false};
-    bool hide_thinking{false};
+    bool hide_thinking{true};
+    bool scrollable_expanded_cards{true};
+    int expanded_card_max_lines{kExpandedCardVisibleLines};
     bool show_images{true};
     int image_width_cells{60};
     int output_pad{1};
@@ -176,7 +201,12 @@ class TranscriptView {
   struct CachedEntry {
     CacheKey key{};
     std::vector<std::string> lines{};
-    int thinking_line_count{0};
+    std::optional<PreparedCard> card{};
+    std::vector<std::string> suffix_lines{};
+    bool is_tool{false};
+    bool is_thinking{false};
+    bool is_compact_tool{false};
+    bool apply_osc133{false};
   };
   struct StreamingMarkdownCache {
     int width{0};
@@ -230,18 +260,37 @@ class TranscriptView {
                                     const TranscriptRenderOptions& opts,
                                     bool is_thinking) const;
 
-  std::vector<std::string> RenderRecord(
-      const std::string& record_id,
-      const pike::session::ConversationRecord& record, int width,
-      const Theme& theme, const TranscriptRenderOptions& options,
-      std::string_view workspace_root, int* thinking_lines_out = nullptr);
+  const CachedEntry& EnsureRecordCached(const pike::session::ReadRecord* rec,
+                                        const CacheKey& base_key, int width,
+                                        const Theme& theme,
+                                        const TranscriptRenderOptions& options,
+                                        std::string_view workspace_root);
+  void AppendRecordEntry(const pike::session::ReadRecord* rec,
+                         const CachedEntry& entry, int width,
+                         const Theme& theme, std::vector<std::string>& out,
+                         bool& last_was_compact_tool);
+  CachedEntry BuildRecordEntry(const std::string& record_id,
+                               const pike::session::ConversationRecord& record,
+                               int width, const Theme& theme,
+                               const TranscriptRenderOptions& options,
+                               std::string_view workspace_root);
   std::vector<std::string> RenderNotice(const TranscriptNotice& notice,
                                         int width, const Theme& theme,
                                         const TranscriptRenderOptions& options);
+  bool AppendLiveReasoningAndText(const pike::session::ReadModelBase& base,
+                                  int width, const Theme& theme,
+                                  const TranscriptRenderOptions& options,
+                                  std::vector<std::string>& lines) const;
+  void AppendLiveToolCards(const pike::session::ReadModelBase& base, int width,
+                           const Theme& theme,
+                           const TranscriptRenderOptions& options,
+                           std::vector<std::string>& lines,
+                           bool& prev_was_compact_tool) const;
   void AppendLiveTail(const pike::session::ReadModelBase& base, int width,
                       const Theme& theme,
                       const TranscriptRenderOptions& options,
-                      std::vector<std::string>& lines) const;
+                      std::vector<std::string>& lines,
+                      bool prev_was_compact_tool) const;
 
   struct PrefixCache {
     CacheKey base_key{};
@@ -250,6 +299,7 @@ class TranscriptView {
     int tail_only_min_rows{0};
     std::vector<std::string> lines{};
     TranscriptLayoutMeta layout_meta{};
+    bool last_was_compact_tool{false};
     bool valid{false};
   };
 
@@ -263,6 +313,7 @@ class TranscriptView {
   mutable StreamingMarkdownCache live_text_cache_{};
   PrefixCache prefix_cache_{};
   std::unordered_map<std::string, OverrideKind> record_overrides_{};
+  std::unordered_map<std::string, int> card_scroll_offsets_{};
   std::unordered_map<std::string, std::uint32_t> image_ids_{};
   std::unordered_map<std::string, KittyPngCacheEntry> kitty_png_cache_{};
   std::uint32_t next_kitty_image_id_{1};

@@ -194,7 +194,7 @@ struct TuiSettings {
   std::optional<std::string> theme{};
   std::string mode{"fullscreen"};      // "fullscreen" | "regular"
   std::string quiet_startup{"false"};  // "false" | "true" | "header"
-  bool hide_thinking_block{false};
+  bool hide_thinking_block{true};
   std::optional<std::string> external_editor{};
   std::string double_escape_action{"tree"};
   std::string tree_filter_mode{"default"};

@@ -116,7 +116,8 @@ std::string TailFitToWidth(std::string_view text, int max_width) {
 int ReanchorScrollTop(const std::vector<std::string>& prev,
                       const std::vector<std::string>& next, int old_top,
                       int viewport_h) {
-  if (old_top <= 0 || prev.empty() || next.empty() || viewport_h <= 0) {
+  if (old_top <= 0 || prev.empty() || next.empty() || viewport_h <= 0 ||
+      prev.size() == next.size()) {
     return old_top;
   }
   const int prev_n = static_cast<int>(prev.size());

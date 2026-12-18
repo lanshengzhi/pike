@@ -91,6 +91,40 @@ ExecutionOutputSummary AppendExecutionOutput(
     int content_w, const Theme& theme,
     const ExecutionOutputOptions& options = {});
 
+inline constexpr int kExpandedCardVisibleLines = 12;
+
+struct CardScrollbarThumb {
+  int top{0};
+  int height{0};
+};
+
+[[nodiscard]] CardScrollbarThumb ComputeCardScrollbarThumb(
+    int visible_rows, int total_rows, int scroll_offset) noexcept;
+
+struct PreparedCard {
+  std::string header{};
+  std::vector<std::string> collapsed_sublines{};
+  std::vector<std::string> body_lines{};
+  int max_visible_lines{kExpandedCardVisibleLines};
+  int layout_pad{1};
+  int content_w{1};
+  int body_content_w{1};
+  bool expanded{false};
+  bool scrollable{true};
+  bool has_scrollbar{false};
+  ThemeToken rail_token{ThemeToken::kBorderMuted};
+};
+
+struct MaterializedCard {
+  std::vector<std::string> lines{};
+  int header_line_count{0};
+  int body_start_offset{0};
+  int body_line_count{0};
+  int total_body_lines{0};
+  int scroll_offset{0};
+  int scrollbar_col{-1};
+};
+
 enum class ToolCardState : std::uint8_t { kPending = 0, kSuccess, kError };
 
 struct ToolCardInput {
@@ -107,9 +141,33 @@ struct ToolCardInput {
 
 struct ToolCardOptions {
   bool expanded{false};
+  bool scrollable{true};
+  int max_visible_lines{kExpandedCardVisibleLines};
   int output_pad{1};
   std::string_view workspace_root{};
 };
+
+struct ThinkingCardOptions {
+  bool expanded{false};
+  bool streaming{false};
+  bool scrollable{true};
+  int max_visible_lines{kExpandedCardVisibleLines};
+  int output_pad{1};
+  std::string code_block_indent{"  "};
+  bool hyperlinks{false};
+};
+
+[[nodiscard]] PreparedCard PrepareToolExecutionCard(
+    const ToolCardInput& input, int width, const Theme& theme,
+    const ToolCardOptions& options = {});
+
+[[nodiscard]] PreparedCard PrepareThinkingCard(
+    std::string_view reasoning, int width, const Theme& theme,
+    const ThinkingCardOptions& options = {});
+
+[[nodiscard]] MaterializedCard MaterializeCard(const PreparedCard& card,
+                                               int scroll_offset, int width,
+                                               const Theme& theme);
 
 [[nodiscard]] std::vector<std::string> RenderToolExecutionCard(
     const ToolCardInput& input, int width, const Theme& theme,

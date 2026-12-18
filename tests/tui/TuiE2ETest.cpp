@@ -128,15 +128,17 @@ TEST_CASE("TUI E2E: non-TTY usage, fullscreen, regular mode, resize, abort") {
     CHECK_FALSE(scr.vt.AltScreen());
     CHECK(scr.Write("first turn\r"));
     REQUIRE(scr.WaitUntil([](const auto& vt) {
-      return vt.Contains("REG-01") && vt.Contains("done regular");
+      return vt.Contains("write reg.txt") && vt.Contains("done regular");
     }));
     CHECK_FALSE(scr.vt.AltScreen());
+    CHECK_FALSE(scr.vt.Contains("REG-01"));
     CHECK_FALSE(scr.vt.Contains("REG-12"));
     CHECK(scr.vt.HasOsc("133;A"));
 
     CHECK(scr.Write("\x0f"));
     REQUIRE(scr.WaitUntil([](const auto& vt) {
-      return vt.Contains("REG-12") && vt.Contains("done regular");
+      return vt.Contains("REG-01") && vt.Contains("REG-12") &&
+             vt.Contains("done regular");
     }));
     CHECK_FALSE(scr.vt.AltScreen());
 
