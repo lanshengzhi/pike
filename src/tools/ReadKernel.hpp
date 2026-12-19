@@ -22,7 +22,9 @@ namespace pike::tools::read_kernel {
 struct ReadArgs {
   std::string path{};
   std::optional<std::int64_t> offset{};
+  std::optional<std::uint64_t> column_offset{};
   std::optional<std::uint64_t> limit{};
+  bool anchored{false};
   bool structured{false};
 
   static constexpr auto JsonFields() noexcept {
@@ -38,11 +40,24 @@ struct ReadArgs {
                  "1-based line number or directory entry to start reading from "
                  "(default: 1; negative counts backwards from EOF for files)"}),
         pike::json::Field(
+            "column_offset", &ReadArgs::column_offset,
+            {.description =
+                 "0-based Unicode codepoint offset within the first line of a "
+                 "forward file read; copy continuation arguments to resume a "
+                 "long line (default: 0)",
+             .minimum = 0}),
+        pike::json::Field(
             "limit", &ReadArgs::limit,
             {.description =
                  "Maximum number of lines or directory entries to read "
                  "(default: 2000)",
              .minimum = 1}),
+        pike::json::Field(
+            "anchored", &ReadArgs::anchored,
+            {.description =
+                 "For text files, return a numbered view with a whole-file "
+                 "snapshot token for line_edits; default raw view is "
+                 "unchanged"}),
         pike::json::Field(
             "structured", &ReadArgs::structured,
             {.description =
@@ -83,6 +98,7 @@ struct FileIdentity {
 
 struct ReadCursor {
   std::int64_t offset{1};
+  std::uint64_t column_offset{0};
 };
 
 enum class FileKind : std::uint8_t {
@@ -144,6 +160,8 @@ struct TextProjection {
   std::optional<std::uint64_t> total_lines{};
   std::uint64_t bytes_scanned{0};
   std::uint64_t page_hash{0};
+  std::optional<std::uint64_t> snapshot_hash{};
+  std::optional<ReadCursor> line_truncated_cursor{};
   BudgetUsage budget_used{};
   PageStop stop{EndOfFile{}};
 };
@@ -232,8 +250,10 @@ using ReadError =
 struct ReadRequest {
   std::string display_path{};
   std::int64_t offset{1};
+  std::uint64_t column_offset{0};
   std::uint64_t limit{kDefaultLineLimit};
   std::optional<std::uint64_t> max_chars{};
+  bool anchored{false};
 };
 
 [[nodiscard]] inline ReadRequest NormalizeReadRequest(
@@ -307,6 +327,9 @@ void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
 
 [[nodiscard]] std::string_view ImageMimeName(ImageMime mime) noexcept;
 
+[[nodiscard]] std::uint64_t HashReadSnapshotBytes(
+    std::string_view bytes) noexcept;
+[[nodiscard]] std::string FormatReadSnapshot(std::uint64_t hash);
 [[nodiscard]] pike::Result<std::string> RenderModelView(
     const ReadOutcome& outcome, const ReadRequest& request);
 [[nodiscard]] pike::Result<std::string> RenderScriptReadRawText(

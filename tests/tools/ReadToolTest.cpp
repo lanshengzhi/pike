@@ -607,6 +607,21 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     CHECK(md.GetBool("lossy") == false);
   }
 
+  SUBCASE("column offset resumes a soft-capped line") {
+    f.Write("unicode-long.txt", std::string(2200U, 'x') + "alpha\n");
+    const auto first = f.Read(R"({"path":"unicode-long.txt","limit":1})");
+    REQUIRE(first.success);
+
+    CheckContainsAll(first.content,
+                     {"Continue with offset=1, column_offset=2000, limit=1."});
+
+    const auto rest = f.Read(
+        R"({"path":"unicode-long.txt","offset":1,"column_offset":2000,"limit":1})");
+    REQUIRE(rest.success);
+
+    CHECK(rest.content.starts_with(std::string(200U, 'x') + "alpha\n"));
+  }
+
   SUBCASE("raw un-prefixed read and truncated symbol jump-map") {
     std::string src;
     src += "// file header\n";

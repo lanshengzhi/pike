@@ -1215,6 +1215,103 @@ pike::Result<EditPlan> BuildEditPlan(std::string_view raw_file,
                   .used_indent_shift = any_indent_shift};
 }
 
+pike::Result<EditPlan> BuildLineEditPlan(std::string_view raw_file,
+                                         std::span<const LineEdit> line_edits,
+                                         std::string_view display_path,
+                                         std::string_view snapshot) {
+  const std::string current_snapshot = read_kernel::FormatReadSnapshot(
+      read_kernel::HashReadSnapshotBytes(raw_file));
+  if (current_snapshot != snapshot) {
+    return pike::Fail(
+        pike::ErrorCode::kToolExecutionFailed,
+        "snapshot mismatch in " + std::string(display_path) +
+            ": the file changed since the anchored read; re-read with "
+            "anchored=true and retry");
+  }
+
+  const bool has_bom = raw_file.starts_with(kUtf8Bom);
+  const std::string_view original = pike::StripUtf8BomView(raw_file);
+  const std::string content = NormalizeLineEndingsToLf(original);
+  const auto lines = LineSpans(content);
+  if (lines.empty()) {
+    return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                      "line_edits cannot address an empty file: " +
+                          std::string(display_path));
+  }
+
+  std::vector<TextReplacement> replacements;
+  replacements.reserve(line_edits.size());
+  for (std::size_t i = 0; i < line_edits.size(); ++i) {
+    const auto& line = line_edits[i];
+    const std::uint64_t end_line = line.end_line.value_or(line.start_line);
+    if (line.start_line == 0 || end_line < line.start_line ||
+        end_line > lines.size()) {
+      return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                        "invalid line range in " + std::string(display_path) +
+                            " at line_edits[" + std::to_string(i) +
+                            "]: file has " + std::to_string(lines.size()) +
+                            " lines");
+    }
+    const auto& first = lines[static_cast<std::size_t>(line.start_line - 1U)];
+    const auto& last = lines[static_cast<std::size_t>(end_line - 1U)];
+    std::size_t start = first.start;
+    std::size_t finish = last.end;
+    if (!line.new_text.empty()) {
+      if (finish > start && content[finish - 1U] == '\n') --finish;
+    } else if (end_line == lines.size() && finish == content.size() &&
+               finish > start && content[finish - 1U] != '\n' && start > 0U &&
+               content[start - 1U] == '\n') {
+      --start;
+    }
+    replacements.push_back(TextReplacement{
+        .index = start,
+        .length = finish - start,
+        .new_text = NormalizeLineEndingsToLf(line.new_text),
+        .edit_index = i,
+    });
+  }
+
+  std::sort(replacements.begin(), replacements.end(),
+            [](const TextReplacement& a, const TextReplacement& b) {
+              return a.index < b.index;
+            });
+  std::size_t previous_end = 0;
+  for (const auto& r : replacements) {
+    if (r.index < previous_end) {
+      return pike::Fail(
+          pike::ErrorCode::kToolExecutionFailed,
+          "overlapping line_edits in " + std::string(display_path) +
+              ": every range is evaluated against the original file");
+    }
+    previous_end = r.index + r.length;
+  }
+
+  std::string new_text = ApplyReplacementsWithOrigin(content, replacements, 0);
+  if (new_text == content) {
+    return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                      "No changes made to " + std::string(display_path));
+  }
+  std::string updated;
+  if (content == original) {
+    updated = new_text;
+  } else {
+    auto spliced = ApplyReplacementsToOriginal(original, replacements);
+    if (!spliced.has_value()) {
+      return pike::Fail(pike::ErrorCode::kInternal,
+                        "edit: line replacement range is outside the original "
+                        "content");
+    }
+    updated = std::move(*spliced);
+  }
+  if (has_bom) updated.insert(0, kUtf8Bom);
+  return EditPlan{.updated = std::move(updated),
+                  .old_text = content,
+                  .new_text = std::move(new_text),
+                  .edit_count = replacements.size(),
+                  .used_fuzzy = false,
+                  .used_indent_shift = false};
+}
+
 // ---- Unified Diff (Myers divide-and-conquer + run sliding) -----------------
 
 constexpr std::size_t kDiffContextLines = 3;
@@ -1699,11 +1796,19 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
       effective_max_chars = read_kernel::kBlindLargeFilePreviewMaxChars;
     }
   }
+  if (args.column_offset.has_value() && effective_offset < 1) {
+    return FailOutcome(
+        request,
+        pike::MakeError(pike::ErrorCode::kInvalidArgument,
+                        "read: column_offset requires a forward offset"));
+  }
   const read_kernel::ReadRequest kernel_req{
       .display_path = args.path,
       .offset = effective_offset,
+      .column_offset = args.column_offset.value_or(0U),
       .limit = effective_limit,
       .max_chars = effective_max_chars,
+      .anchored = args.anchored,
   };
   auto projected = read_kernel::ReadFromPath(
       resolved, kernel_req,
@@ -1797,7 +1902,10 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
   if (!snapshot.has_value()) {
     return FailOutcome(request, std::move(snapshot.error()));
   }
-  auto planned = BuildEditPlan(snapshot->data, args.edits, args.path);
+  auto planned = !args.line_edits.empty()
+                     ? BuildLineEditPlan(snapshot->data, args.line_edits,
+                                         args.path, args.snapshot.value_or(""))
+                     : BuildEditPlan(snapshot->data, args.edits, args.path);
   if (!planned.has_value()) {
     return FailOutcome(request, std::move(planned.error()));
   }

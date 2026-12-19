@@ -225,11 +225,23 @@ std::optional<ReadCursor> NextCursorOf(const PageStop& stop) noexcept {
   return std::nullopt;
 }
 
+std::optional<ReadCursor> NextTextCursor(const TextProjection& text) noexcept {
+  if (text.line_truncated_cursor.has_value()) {
+    return text.line_truncated_cursor;
+  }
+  return NextCursorOf(text.stop);
+}
+
 std::string FormatContinueArgs(const ReadCursor& next, const ReadRequest& req) {
-  return req.limit != kDefaultLineLimit
-             ? pike::StrCat({"offset=", std::to_string(next.offset),
-                             ", limit=", std::to_string(req.limit)})
-             : pike::StrCat({"offset=", std::to_string(next.offset)});
+  std::string out = "offset=" + std::to_string(next.offset);
+  if (next.column_offset > 0) {
+    out += ", column_offset=" + std::to_string(next.column_offset);
+  }
+  if (req.limit != kDefaultLineLimit) {
+    out += ", limit=" + std::to_string(req.limit);
+  }
+  if (req.anchored) out += ", anchored=true";
+  return out;
 }
 
 std::string FormatTextNotes(const ReadOutcome& outcome,
@@ -364,8 +376,8 @@ std::string FormatRangeFooter(const ReadOutcome& outcome,
   }
   const std::int64_t first = text.page.lines.front().line_number;
   const std::int64_t last = text.page.lines.back().line_number;
-  if (text.has_more) {
-    const auto next = NextCursorOf(text.stop);
+  if (text.has_more || text.line_truncated_cursor.has_value()) {
+    const auto next = NextTextCursor(text);
     std::string range =
         text.total_lines.has_value()
             ? pike::StrCat({"Showing lines ", std::to_string(first), "-",
@@ -384,10 +396,6 @@ std::string FormatRangeFooter(const ReadOutcome& outcome,
     return pike::StrCat({"[", range,
                          ". Line exceeded page budget; showing prefix. Inspect "
                          "full line with bash/jq/python.]"});
-  }
-  if (std::holds_alternative<LineTruncated>(text.stop)) {
-    return "[Line exceeded page budget; showing prefix. Inspect full line with "
-           "bash/jq/python.]";
   }
   if (first > 1) {
     return text.total_lines.has_value()
@@ -425,10 +433,7 @@ std::string FormatContinuationFooter(
             return pike::StrCat({"[Truncated at budget limit. Continue with ",
                                  FormatContinueArgs(s.next, req), ".]"});
           },
-          [](const LineTruncated&) -> std::string {
-            return "[Line exceeded page budget; showing prefix. Inspect full "
-                   "line with bash/jq/python.]";
-          },
+          [](const LineTruncated&) -> std::string { return {}; },
       },
       stop);
 }
@@ -447,22 +452,88 @@ void WriteCommonHeader(pike::json::Writer& w, std::string_view canon,
   w.Field("page_hash", pike::FormatHex16(page_hash));
 }
 
-void WriteStopBudgetAndNext(pike::json::Writer& w, const PageStop& stop,
-                            const BudgetUsage& budget, std::string_view disp,
-                            const ReadRequest& req) {
+void WriteStopBudgetAndNext(
+    pike::json::Writer& w, const PageStop& stop, const BudgetUsage& budget,
+    std::string_view disp, const ReadRequest& req,
+    const std::optional<ReadCursor>& line_truncated_cursor = std::nullopt) {
   w.Field("page_stop", kStopNames[stop.index()]);
   w.BeginObject("budget_used");
   w.Field("lines", budget.lines);
   w.Field("chars", budget.chars);
   w.Field("est_tokens", budget.est_tokens);
   w.EndObject();
-  if (const auto next = NextCursorOf(stop); next.has_value()) {
+  const auto next = line_truncated_cursor.has_value() ? line_truncated_cursor
+                                                      : NextCursorOf(stop);
+  if (next.has_value()) {
     w.BeginObject("next_read");
     w.Field("path", disp);
     w.Field("offset", next->offset);
+    if (next->column_offset > 0) {
+      w.Field("column_offset", next->column_offset);
+    }
     w.Field("limit", req.limit);
+    if (req.anchored) w.Field("anchored", true);
     w.EndObject();
   }
+}
+
+pike::Result<std::string> RenderTextModelView(const ReadOutcome& outcome,
+                                              const TextProjection& text,
+                                              std::string_view path,
+                                              const ReadRequest& req) {
+  if (text.past_eof == PastEofKind::kAtEof ||
+      std::holds_alternative<EmptyFile>(text.stop)) {
+    return FormatTextHeader(outcome, text, path);
+  }
+  std::string out;
+  if (req.anchored && text.snapshot_hash.has_value()) {
+    pike::StrAppend(out, {"Anchored file: ", path, " (snapshot ",
+                          FormatReadSnapshot(*text.snapshot_hash), ")\n"});
+  }
+  if (!text.page.lines.empty()) {
+    out.reserve(text.page.arena.size() + text.page.lines.size());
+    for (const LineSlice& s : text.page.lines) {
+      if (req.anchored) {
+        pike::StrAppend(out, {std::to_string(s.line_number), "\t"});
+      }
+      out.append(text.page.arena, s.byte_offset, s.byte_len);
+      if (s.soft_truncated_kept_chars > 0U) {
+        pike::StrAppend(out,
+                        {" ... [line truncated at ",
+                         std::to_string(s.soft_truncated_kept_chars),
+                         " chars; inspect full line with bash/jq/python]"});
+      }
+      out.push_back('\n');
+    }
+  }
+  const bool is_full_from_start =
+      text.past_eof == PastEofKind::kNone && !text.line_numbers_omitted &&
+      !text.has_more && !text.line_truncated_cursor.has_value() &&
+      !text.page.lines.empty() && text.page.lines.front().line_number == 1;
+  const std::string range_footer =
+      is_full_from_start && !std::holds_alternative<LineTruncated>(text.stop)
+          ? std::string{}
+          : FormatRangeFooter(outcome, text, req);
+  std::string symbols_footer;
+  if (!text.page.lines.empty() && text.page.lines.front().line_number == 1 &&
+      text.has_more && !text.line_numbers_omitted &&
+      !outcome.canonical_path.empty() &&
+      outcome.identity.size <= kSymbolScanMaxBytes &&
+      text.encoding == TextEncoding::kUtf8) {
+    symbols_footer = ExtractRemainingSymbolsJumpMap(
+        outcome.canonical_path, text.page.lines.back().line_number);
+  }
+  for (const std::string& footer : {
+           range_footer,
+           symbols_footer,
+           FormatTextNotes(outcome, text),
+       }) {
+    if (!footer.empty()) {
+      if (!out.empty() && out.back() != '\n') out.push_back('\n');
+      out += footer;
+    }
+  }
+  return out;
 }
 
 }  // namespace
@@ -547,54 +618,7 @@ pike::Result<std::string> RenderModelView(const ReadOutcome& outcome,
             return out;
           },
           [&](const TextProjection& text) -> pike::Result<std::string> {
-            if (text.past_eof == PastEofKind::kAtEof ||
-                std::holds_alternative<EmptyFile>(text.stop)) {
-              return FormatTextHeader(outcome, text, path);
-            }
-            std::string out;
-            if (!text.page.lines.empty()) {
-              out.reserve(text.page.arena.size() + text.page.lines.size());
-              for (const LineSlice& s : text.page.lines) {
-                out.append(text.page.arena, s.byte_offset, s.byte_len);
-                if (s.soft_truncated_kept_chars > 0U) {
-                  pike::StrAppend(
-                      out, {" ... [line truncated at ",
-                            std::to_string(s.soft_truncated_kept_chars),
-                            " chars; inspect full line with bash/jq/python]"});
-                }
-                out.push_back('\n');
-              }
-            }
-            const bool is_full_from_start =
-                text.past_eof == PastEofKind::kNone &&
-                !text.line_numbers_omitted && !text.has_more &&
-                !text.page.lines.empty() &&
-                text.page.lines.front().line_number == 1;
-            const std::string range_footer =
-                is_full_from_start &&
-                        !std::holds_alternative<LineTruncated>(text.stop)
-                    ? std::string{}
-                    : FormatRangeFooter(outcome, text, req);
-            std::string symbols_footer;
-            if (!text.page.lines.empty() &&
-                text.page.lines.front().line_number == 1 && text.has_more &&
-                !text.line_numbers_omitted && !outcome.canonical_path.empty() &&
-                outcome.identity.size <= kSymbolScanMaxBytes &&
-                text.encoding == TextEncoding::kUtf8) {
-              symbols_footer = ExtractRemainingSymbolsJumpMap(
-                  outcome.canonical_path, text.page.lines.back().line_number);
-            }
-            for (const std::string& footer : {
-                     range_footer,
-                     symbols_footer,
-                     FormatTextNotes(outcome, text),
-                 }) {
-              if (!footer.empty()) {
-                if (!out.empty() && out.back() != '\n') out.push_back('\n');
-                out += footer;
-              }
-            }
-            return out;
+            return RenderTextModelView(outcome, text, path, req);
           },
       },
       outcome.content);
@@ -604,6 +628,7 @@ pike::Result<std::string> RenderScriptReadRawText(
     const ReadOutcome& outcome, const ReadRequest& raw_request) {
   const ReadRequest req = NormalizeReadRequest(raw_request);
   const std::string path = EffectiveDisplayPath(outcome, req);
+  if (req.anchored) return RenderModelView(outcome, raw_request);
   return std::visit(
       pike::Overloaded{
           [&](const ImageProjection&) -> pike::Result<std::string> {
@@ -702,8 +727,13 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
             w.Field("bytes_scanned", text.bytes_scanned);
             w.Field("line_numbers_omitted", text.line_numbers_omitted);
             w.Field("past_eof", EnumName(text.past_eof, kPastEofNames, "none"));
+            if (text.snapshot_hash.has_value()) {
+              w.Field("snapshot", FormatReadSnapshot(*text.snapshot_hash));
+            }
+            if (req.anchored) w.Field("anchored", true);
             w.EndObject();
-            WriteStopBudgetAndNext(w, text.stop, text.budget_used, disp, req);
+            WriteStopBudgetAndNext(w, text.stop, text.budget_used, disp, req,
+                                   text.line_truncated_cursor);
           },
           [&](const DirectoryProjection& dir) {
             WriteCommonHeader(w, canon, outcome.file_kind, outcome.identity,
@@ -773,9 +803,16 @@ pike::Result<std::string> RenderScriptReadJson(const ReadOutcome& outcome,
                                                               line.byte_len));
             }
             w.EndArray();
-            if (const auto next = NextCursorOf(text.stop); next.has_value()) {
+            if (const auto next = NextTextCursor(text); next.has_value()) {
               w.Field("next_offset", next->offset);
+              if (next->column_offset > 0) {
+                w.Field("next_column_offset", next->column_offset);
+              }
             }
+            if (text.snapshot_hash.has_value()) {
+              w.Field("snapshot", FormatReadSnapshot(*text.snapshot_hash));
+            }
+            if (req.anchored) w.Field("anchored", true);
             w.Field("truncated",
                     text.has_more ||
                         std::ranges::any_of(

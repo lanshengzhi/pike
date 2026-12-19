@@ -54,6 +54,26 @@ struct JsonStruct<pike::tools::detail::EditPair> {
 };
 
 template <>
+struct JsonStruct<pike::tools::detail::LineEdit> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::tools::detail::LineEdit;
+    return std::tuple{
+        Field("start_line", &T::start_line,
+              {.description = "1-based first line from the anchored read",
+               .required = true,
+               .minimum = 1}),
+        Field(
+            "end_line", &T::end_line,
+            {.description = "1-based inclusive last line (default: start_line)",
+             .minimum = 1}),
+        Field("new_text", &T::new_text,
+              {.description = "Replacement text; empty deletes the range",
+               .required = true}),
+    };
+  }
+};
+
+template <>
 struct JsonStruct<pike::tools::detail::EditArgs> {
   static constexpr auto Fields() noexcept {
     using T = pike::tools::detail::EditArgs;
@@ -67,8 +87,16 @@ struct JsonStruct<pike::tools::detail::EditArgs> {
                    "against the original file, not incrementally. Do not "
                    "include overlapping or nested edits; if two changes touch "
                    "the same block or nearby lines, merge them into one edit "
-                   "instead.",
-               .required = true,
+                   "instead. Mutually exclusive with line_edits.",
+               .min_items = 1}),
+        Field("snapshot", &T::snapshot,
+              {.description =
+                   "Whole-file snapshot returned by read with anchored=true; "
+                   "required with line_edits"}),
+        Field("line_edits", &T::line_edits,
+              {.description =
+                   "Snapshot-checked line replacements/deletions for an "
+                   "anchored read (mutually exclusive with edits)",
                .min_items = 1}),
     };
   }
@@ -316,6 +344,7 @@ namespace {
 static_assert(pike::json::IsValidWireStruct<ReadArgs>());
 static_assert(pike::json::IsValidWireStruct<WriteArgs>());
 static_assert(pike::json::IsValidWireStruct<EditPair>());
+static_assert(pike::json::IsValidWireStruct<LineEdit>());
 static_assert(pike::json::IsValidWireStruct<EditArgs>());
 static_assert(pike::json::IsValidWireStruct<BashArgs>());
 static_assert(pike::json::IsValidWireStruct<GrepParams>());
@@ -530,20 +559,24 @@ bool LooksLikeMalformedJsonObject(std::string_view raw) noexcept {
   return false;
 }
 
-constexpr std::array<std::string_view, 2> kReadGuidelines = {
+constexpr std::array<std::string_view, 3> kReadGuidelines = {
     "Use read to examine files instead of cat or sed.",
     "Do not re-read a file solely to verify a successful edit or write.",
+    "For line-range edits, use read anchored=true and pass its snapshot and "
+    "1-based line ranges to edit.line_edits; re-read if the snapshot is stale.",
 };
 constexpr std::array<std::string_view, 1> kBashGuidelines = {
     "You can inspect PIKE_* environment variables for current model and "
     "session details.",
 };
-constexpr std::array<std::string_view, 2> kEditGuidelines = {
+constexpr std::array<std::string_view, 3> kEditGuidelines = {
     "Use edit for targeted changes. Batch changes to one file in a single "
     "call.",
     "Each edits[].old_text must exactly and uniquely match the original file. "
     "Keep matches short and non-overlapping; merge nearby changes without "
     "including large unchanged regions.",
+    "Use line_edits with a snapshot from read anchored=true when replacing "
+    "or deleting whole line ranges without reproducing old text.",
 };
 constexpr std::array<std::string_view, 1> kWriteGuidelines = {
     "Use write only for new files or complete rewrites.",
@@ -700,7 +733,9 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
               "without limit show the first 500 lines or 20KB plus a "
               "[Remaining symbols] jump-map; pass offset (1-based; negative "
               "counts backwards from EOF for files) and limit (up to 2000 "
-              "lines / 50K chars) to read specific sections.",
+              "lines / 50K chars) to read specific sections. column_offset "
+              "resumes a long line; anchored=true returns numbered lines and "
+              "a snapshot for edit.line_edits.",
           .parameters_schema = CachedSchema<ReadArgs, ExcludeStructuredField>(),
       },
       {
@@ -731,12 +766,14 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
               "multiple disjoint edits in one call",
           .prompt_guidelines = kEditGuidelines,
           .description =
-              "Edit a single file using exact text replacement. Every "
-              "edits[].old_text must match a unique, non-overlapping region of "
-              "the original file. If two changes affect the same block or "
-              "nearby lines, merge them into one edit instead of emitting "
-              "overlapping edits. Do not include large unchanged regions just "
-              "to connect distant changes.",
+              "Edit a single file using either exact text replacement or "
+              "snapshot-checked line_edits. Exact edits[].old_text must match "
+              "a unique, non-overlapping region of the original file. "
+              "line_edits replaces or deletes inclusive 1-based line ranges "
+              "from the same snapshot returned by read anchored=true; an "
+              "empty new_text deletes the range. The two modes are mutually "
+              "exclusive. Merge nearby exact edits instead of emitting "
+              "overlapping edits.",
           .parameters_schema = CachedSchema<EditArgs>(),
       },
       {
@@ -1053,11 +1090,29 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       PIKE_ASSIGN_OR_RETURN(auto args,
                             ParseArgs<EditArgs>(call.name, effective_args));
       PIKE_TRY(CheckNonEmpty(call.name, "path", args.path));
+      if (args.edits.empty() == args.line_edits.empty()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit: provide exactly one of edits or line_edits");
+      }
+      if ((args.line_edits.empty() && args.snapshot.has_value()) ||
+          (!args.line_edits.empty() && !args.snapshot.has_value())) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit: snapshot is required with line_edits and is "
+                          "invalid with edits");
+      }
       for (std::size_t i = 0; i < args.edits.size(); ++i) {
         if (args.edits[i].old_text.empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "edit: edits[" + std::to_string(i) +
                                 "].old_text must be a non-empty string");
+        }
+      }
+      for (std::size_t i = 0; i < args.line_edits.size(); ++i) {
+        const auto& line = args.line_edits[i];
+        if (line.start_line == 0 ||
+            (line.end_line.has_value() && *line.end_line == 0)) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "edit: line_edits line numbers are 1-based");
         }
       }
       return ValidatedArgs{std::move(args)};

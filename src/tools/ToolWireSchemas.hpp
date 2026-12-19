@@ -64,9 +64,17 @@ struct EditPair {
   std::string new_text{};
 };
 
+struct LineEdit {
+  std::uint64_t start_line{};
+  std::optional<std::uint64_t> end_line{};
+  std::string new_text{};
+};
+
 struct EditArgs {
   std::string path{};
   std::vector<EditPair> edits{};
+  std::optional<std::string> snapshot{};
+  std::vector<LineEdit> line_edits{};
 };
 
 using bash_kernel::BashArgs;

@@ -1619,6 +1619,26 @@ std::expected<std::uint64_t, ReadError> CountTotalLines(
   return CountRemainingLines(source, peek.size(), {}, cur, dec, stop);
 }
 
+std::expected<std::uint64_t, ReadError> HashWholeFile(
+    const OsByteSource& source, const StopCheck& stop) {
+  PageHasher hasher;
+  std::vector<std::byte> buffer(kPeekChunkBytes);
+  std::uint64_t offset = 0;
+  const std::uint64_t size = source.initial_identity.size;
+  while (offset < size) {
+    if (IsStopped(stop)) return std::unexpected(Cancelled{});
+    const std::size_t want = static_cast<std::size_t>(
+        std::min<std::uint64_t>(buffer.size(), size - offset));
+    std::span<std::byte> chunk{buffer.data(), want};
+    auto n = source.ReadFullChunk(offset, chunk, stop);
+    if (!n.has_value()) return std::unexpected(std::move(n.error()));
+    if (*n == 0) break;
+    hasher.Update({buffer.data(), *n});
+    offset += *n;
+  }
+  return hasher.Finalize();
+}
+
 std::uint16_t ReadUnit(std::span<const std::byte> b, std::size_t pos,
                        TextEncoding enc) noexcept {
   if (enc == TextEncoding::kUtf8) return ByteAt(b, pos);
@@ -1737,6 +1757,9 @@ struct ProjectionState {
   std::uint64_t current_line{1};
   std::uint64_t completed_lines{0};
   std::optional<std::int64_t> tail_cursor_start{};
+  std::uint64_t column_skip{0};
+  std::uint64_t line_column_base{0};
+  std::optional<ReadCursor> line_cursor{};
   std::uint64_t used_q{0};
   std::uint64_t max_q{0};
   bool soft_cap_active{false};
@@ -1783,14 +1806,24 @@ struct ProjectionState {
       return;
     }
     std::string_view eff = seg;
+    if (column_skip > 0) {
+      const CodepointSlice prefix = SliceUtf8(eff, column_skip, UINT64_MAX);
+      if (prefix.codepoints < column_skip) {
+        column_skip -= prefix.codepoints;
+        return;
+      }
+      eff.remove_prefix(prefix.byte_len);
+      column_skip = 0;
+      if (eff.empty()) return;
+    }
     bool hit_soft = false;
     if (soft_cap_active) {
       const std::uint64_t room = budget.per_line_soft_cap > line_cps
                                      ? (budget.per_line_soft_cap - line_cps)
                                      : 0U;
-      const CodepointSlice capped = SliceUtf8(seg, room, UINT64_MAX);
-      if (capped.byte_len < seg.size()) {
-        eff = seg.substr(0U, capped.byte_len);
+      const CodepointSlice capped = SliceUtf8(eff, room, UINT64_MAX);
+      if (capped.byte_len < eff.size()) {
+        eff = eff.substr(0U, capped.byte_len);
         hit_soft = true;
       }
     }
@@ -1830,6 +1863,7 @@ struct ProjectionState {
     proj.budget_used.chars += PrefixChars() + cps;
     used_q += PrefixQuarters() + quarters;
     proj.budget_used.est_tokens = (used_q + 3U) / 4U;
+    line_cursor = ReadCursor{CursorOffset(), line_column_base + cps};
   }
 
   void HandleOverflow(bool mid_line) {
@@ -1837,7 +1871,8 @@ struct ProjectionState {
     stop_scanning = true;
     stopped_mid_line = mid_line;
     if (proj.budget_used.lines >= 1U) {
-      proj.stop = BudgetExhausted{.next = ReadCursor{CursorOffset()}};
+      proj.stop = BudgetExhausted{
+          .next = ReadCursor{CursorOffset(), line_column_base + line_cps}};
       return;
     }
     const auto [ac, aq] = PayloadRoom();
@@ -1854,6 +1889,8 @@ struct ProjectionState {
     line_overflowed = false;
     line_soft_truncated = false;
     in_line = false;
+    line_column_base = 0;
+    column_skip = 0;
   }
 
   void FlushLine(LineEndings ending) {
@@ -1873,7 +1910,11 @@ struct ProjectionState {
       ResetLine();
       return;
     }
-    CommitLine(line_buf, line_cps, lq, line_soft_truncated ? line_cps : 0U);
+    const bool soft_truncated = line_soft_truncated;
+    CommitLine(line_buf, line_cps, lq, soft_truncated ? line_cps : 0U);
+    if (soft_truncated && line_cursor.has_value()) {
+      proj.line_truncated_cursor = *line_cursor;
+    }
     ResetLine();
     ++completed_lines;
     ++current_line;
@@ -2057,9 +2098,14 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
   };
   st.proj.encoding = tc.encoding;
   st.proj.has_bom = tc.has_bom;
-  st.proj.line_numbers_omitted = true;
+  st.proj.line_numbers_omitted = !req.anchored;
   st.proj.requested_offset = req.offset;
   st.proj.bytes_scanned = tail->reverse_bytes_scanned;
+  if (req.anchored) {
+    st.start_line =
+        known_total.has_value() ? *known_total - tail->line_count + 1U : 1U;
+    st.current_line = st.start_line;
+  }
   st.decode = {.encoding = tc.encoding,
                .strip_leading_bom = (tail->start_offset == 0U)};
 
@@ -2092,7 +2138,8 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
 std::expected<TextProjection, ReadError> RunForwardProjection(
     const OsByteSource& source, const FileIdentity& id,
     std::span<const std::byte> peek, const TextClass& tc,
-    std::uint64_t start_line, std::int64_t req_offset, const ReadBudget& budget,
+    std::uint64_t start_line, std::int64_t req_offset,
+    std::uint64_t column_offset, const ReadBudget& budget,
     std::optional<std::uint64_t> known_total, const StopCheck& stop) {
   ProjectionState st{
       .budget = budget,
@@ -2103,6 +2150,8 @@ std::expected<TextProjection, ReadError> RunForwardProjection(
   st.proj.encoding = tc.encoding;
   st.proj.has_bom = tc.has_bom;
   st.proj.requested_offset = req_offset;
+  st.line_column_base = column_offset;
+  st.column_skip = column_offset;
   st.decode = {.encoding = tc.encoding, .strip_leading_bom = true};
 
   std::string decoded;
@@ -2185,8 +2234,15 @@ std::expected<TextProjection, ReadError> ProjectText(
     const std::uint64_t tail_count =
         std::uint64_t{0} - static_cast<std::uint64_t>(req.offset);
     if (id.size > kSmallFileLineCountThreshold) {
+      std::optional<std::uint64_t> tail_total{};
+      if (req.anchored) {
+        auto total = CountTotalLines(source, initial_peek, text_class, stop);
+        if (!total.has_value())
+          return std::unexpected(std::move(total.error()));
+        tail_total = *total;
+      }
       return ProjectLargeFileTail(source, id, text_class, req, budget,
-                                  tail_count, std::nullopt, stop);
+                                  tail_count, tail_total, stop);
     }
     auto total = CountTotalLines(source, initial_peek, text_class, stop);
     if (!total.has_value()) return std::unexpected(std::move(total.error()));
@@ -2200,9 +2256,9 @@ std::expected<TextProjection, ReadError> ProjectText(
     start_line = static_cast<std::uint64_t>(req.offset);
   }
 
-  auto result =
-      RunForwardProjection(source, id, initial_peek, text_class, start_line,
-                           req.offset, budget, known_total, stop);
+  auto result = RunForwardProjection(source, id, initial_peek, text_class,
+                                     start_line, req.offset, req.column_offset,
+                                     budget, known_total, stop);
   if (!result.has_value()) return result;
   // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
   // track optionals through result-> member indirection.
@@ -2222,7 +2278,7 @@ std::expected<TextProjection, ReadError> ProjectText(
                   ? ProjectLargeFileTail(source, id, text_class, req,
                                          tail_budget, eff_tail, total, stop)
                   : RunForwardProjection(source, id, initial_peek, text_class,
-                                         total - eff_tail + 1U, req.offset,
+                                         total - eff_tail + 1U, req.offset, 0U,
                                          tail_budget, total, stop);
     if (!fb.has_value()) return fb;
     fb->past_eof = PastEofKind::kTailFallback;
@@ -2332,6 +2388,13 @@ std::expected<ReadOutcome, ReadError> ReadFromFile(
             if (!proj.has_value()) {
               return std::unexpected(std::move(proj.error()));
             }
+            if (request.anchored) {
+              auto snapshot = HashWholeFile(file, stop);
+              if (!snapshot.has_value()) {
+                return std::unexpected(std::move(snapshot.error()));
+              }
+              proj->snapshot_hash = *snapshot;
+            }
             auto post = file.Stat();
             if (!post.has_value()) {
               return std::unexpected(std::move(post.error()));
@@ -2349,6 +2412,22 @@ std::expected<ReadOutcome, ReadError> ReadFromFile(
 }
 
 }  // namespace
+
+std::uint64_t HashReadSnapshotBytes(std::string_view bytes) noexcept {
+  PageHasher hasher;
+  hasher.Update(bytes);
+  return hasher.Finalize();
+}
+
+std::string FormatReadSnapshot(std::uint64_t hash) {
+  constexpr std::string_view kHex = "0123456789abcdef";
+  std::string out(16, '0');
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    out[out.size() - 1U - i] = kHex[hash & 0x0fU];
+    hash >>= 4U;
+  }
+  return out;
+}
 
 void DecodeChunk(std::span<const std::byte> input, bool is_eof, DecodeState& st,
                  std::string& out) {
@@ -2453,6 +2532,12 @@ std::expected<ReadOutcome, ReadError> ReadFromPath(
                  *acquired);
   if (result.has_value() && !recovered_display.empty()) {
     result->resolved_display_path = std::move(recovered_display);
+  }
+  if (result.has_value() && (request.column_offset > 0 || request.anchored) &&
+      !std::holds_alternative<TextProjection>(result->content)) {
+    return std::unexpected(InvalidArgument{
+        .detail =
+            "column_offset and anchored reads require a regular text file"});
   }
   return result;
 }

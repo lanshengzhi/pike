@@ -125,6 +125,43 @@ TEST_CASE(
     if (!tc.expected) CHECK(out.error.code == ErrorCode::kToolExecutionFailed);
     CHECK(h.ReadDisk(tc.file) == tc.expected.value_or(tc.initial));
   }
+
+  SUBCASE("anchored read line edits use whole-file snapshot") {
+    const std::string path = "anchored.cpp";
+    h.Write(path, "alpha\nbeta\ngamma\ndelta\n");
+    const auto read =
+        h.Call("read", R"({"path":"anchored.cpp","anchored":true})", "read");
+    REQUIRE(read.success);
+    CheckContainsAll(read.content, {"Anchored file: anchored.cpp (snapshot ",
+                                    "1\talpha\n", "2\tbeta\n"});
+    const std::string marker = "(snapshot ";
+    const auto begin = read.content.find(marker);
+    REQUIRE(begin != std::string::npos);
+    const auto end = read.content.find(')', begin + marker.size());
+    REQUIRE(end != std::string::npos);
+    const std::string snapshot =
+        read.content.substr(begin + marker.size(), end - begin - marker.size());
+    CHECK(snapshot.size() == 16U);
+
+    const std::string edit_args =
+        R"({"path":"anchored.cpp","snapshot":")" + snapshot +
+        R"(","line_edits":[{"start_line":2,"end_line":3,"new_text":"BETA\nGAMMA"},{"start_line":4,"new_text":""}]})";
+    const auto edited = h.Call("edit", edit_args, "edit");
+    REQUIRE(edited.success);
+    CHECK(h.ReadDisk(path) == "alpha\nBETA\nGAMMA\n");
+
+    const auto stale = h.Call("edit", edit_args, "edit");
+    CHECK_FALSE(stale.success);
+    CHECK(stale.error.code == ErrorCode::kToolExecutionFailed);
+    CheckContainsAll(stale.error.message, {"snapshot mismatch"});
+    CHECK(h.ReadDisk(path) == "alpha\nBETA\nGAMMA\n");
+
+    const auto missing_snapshot = h.Call(
+        "edit",
+        R"({"path":"anchored.cpp","line_edits":[{"start_line":1,"new_text":"x"}]})");
+    CHECK_FALSE(missing_snapshot.success);
+    CHECK(missing_snapshot.error.code == ErrorCode::kToolValidationFailed);
+  }
 }
 
 TEST_CASE("Built-in tool names and argument schemas use snake_case") {

@@ -231,19 +231,21 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
           "Search file contents for patterns (respects .gitignore)");
     CHECK(BuiltinToolPromptSnippet("find") ==
           "Find files by glob pattern (respects .gitignore)");
-    REQUIRE(BuiltinToolPromptGuidelines("read").size() == 2U);
+    REQUIRE(BuiltinToolPromptGuidelines("read").size() == 3U);
     CHECK(BuiltinToolPromptGuidelines("read")[0] ==
           "Use read to examine files instead of cat or sed.");
     CHECK(BuiltinToolPromptGuidelines("read")[1] ==
           "Do not re-read a file solely to verify a successful edit or write.");
+    CheckHas(BuiltinToolPromptGuidelines("read")[2], "anchored=true");
     REQUIRE(BuiltinToolPromptGuidelines("write").size() == 1U);
     CHECK(BuiltinToolPromptGuidelines("write")[0] ==
           "Use write only for new files or complete rewrites.");
-    REQUIRE(BuiltinToolPromptGuidelines("edit").size() == 2U);
+    REQUIRE(BuiltinToolPromptGuidelines("edit").size() == 3U);
     CHECK(BuiltinToolPromptGuidelines("edit")[0] ==
           "Use edit for targeted changes. Batch changes to one file in a "
           "single call.");
     CheckHas(BuiltinToolPromptGuidelines("edit")[1], "edits[].old_text");
+    CheckHas(BuiltinToolPromptGuidelines("edit")[2], "line_edits");
     REQUIRE(BuiltinToolPromptGuidelines("bash").size() == 1U);
     CHECK(BuiltinToolPromptGuidelines("bash")[0] ==
           "You can inspect PIKE_* environment variables for current model and "
@@ -261,12 +263,14 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
         FindToolSchema(s.pipeline, "read")->description,
         {"Files >24KB", "500 lines", "20KB", "[Remaining symbols]"});
     CHECK(FindToolSchema(s.pipeline, "edit")->description ==
-          "Edit a single file using exact text replacement. Every "
-          "edits[].old_text must match a unique, non-overlapping region of the "
-          "original file. If two changes affect the same block or nearby "
-          "lines, merge them into one edit instead of emitting overlapping "
-          "edits. Do not include large unchanged regions just to connect "
-          "distant changes.");
+          "Edit a single file using either exact text replacement or "
+          "snapshot-checked line_edits. Exact edits[].old_text must match "
+          "a unique, non-overlapping region of the original file. "
+          "line_edits replaces or deletes inclusive 1-based line ranges "
+          "from the same snapshot returned by read anchored=true; an "
+          "empty new_text deletes the range. The two modes are mutually "
+          "exclusive. Merge nearby exact edits instead of emitting "
+          "overlapping edits.");
     CHECK(FindToolSchema(s.pipeline, "write")->description ==
           "Write content to a file. Creates the file if it doesn't exist, "
           "overwrites if it does. Automatically creates parent directories.");
