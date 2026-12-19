@@ -2835,7 +2835,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
       std::size_t next = caret;
       std::string at = " ";
       if (caret < text.size() && text[caret] != '\n') {
-        next = NextCodepoint(text, caret);
+        next = NextGrapheme(text, caret).end;
         at = text.substr(caret, next - caret);
       }
       row += caps_.hardware_cursor ? at : theme_.Inverse(at);

@@ -66,6 +66,10 @@ struct Grapheme {
                                          std::int32_t& state) noexcept;
 [[nodiscard]] Grapheme NextGrapheme(std::string_view text,
                                     std::size_t pos) noexcept;
+// Returns the start of the grapheme containing `pos`, or the grapheme
+// immediately preceding `pos` when `pos` is already on a boundary.
+[[nodiscard]] std::size_t PreviousGrapheme(std::string_view text,
+                                           std::size_t pos) noexcept;
 
 namespace unicode_detail {
 struct ToLowerRun {

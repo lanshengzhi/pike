@@ -1480,6 +1480,8 @@ class VirtualTerminal final : public tui::TerminalPort {
     return alt_screen_during_suspend_;
   }
   bool CursorVisible() const noexcept { return cursor_visible_; }
+  int CursorRow() const noexcept { return row_; }
+  int CursorCol() const noexcept { return col_; }
   const std::string& RawOutput() const noexcept { return raw_output_; }
   const std::vector<std::string>& OscPayloads() const noexcept {
     return osc_payloads_;

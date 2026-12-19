@@ -1111,16 +1111,21 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
                        uploaded_kitty_ids_, out);
   }
   prev_had_overlay_or_ui_ = has_overlay_or_ui;
-  if (caps_.hardware_cursor && frame.dock_cursor.visible && !frame.overlay &&
-      !viewport_.search_active()) {
+  // Always keep the terminal's cursor at the editor caret, even when the
+  // hardware cursor is hidden behind a drawn cursor or an overlay: terminals
+  // use the cursor position to anchor IME candidate windows.
+  const bool dock_cursor_valid =
+      frame.dock_cursor.visible && !viewport_.search_active();
+  if (dock_cursor_valid) {
     hardware_cursor_row_ =
         std::clamp(transcript_h + frame.dock_cursor.row - dock_start, 0, h - 1);
     hardware_cursor_col_ = std::clamp(frame.dock_cursor.col, 0, w - 1);
     out += "\x1b[" + std::to_string(hardware_cursor_row_ + 1) + ";" +
-           std::to_string(hardware_cursor_col_ + 1) + "H\x1b[?25h";
-  } else {
-    out += "\x1b[?25l";
+           std::to_string(hardware_cursor_col_ + 1) + "H";
   }
+  out += (caps_.hardware_cursor && dock_cursor_valid && !frame.overlay)
+             ? "\x1b[?25h"
+             : "\x1b[?25l";
   out += kEndSync;
   Write(out);
   previous_lines_ = std::move(screen);
@@ -1170,11 +1175,14 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
       (first || need_clear)
           ? ChangedLineRange{}
           : FindChangedLineRange(previous_lines_, lines, std::max(0, pn - h));
-  const bool focused = frame.dock_cursor.visible && !frame.overlay;
+  const bool dock_cursor_valid = frame.dock_cursor.visible;
+  const bool focused = dock_cursor_valid && !frame.overlay;
   const int cur_r =
-      focused ? std::clamp(dock_offset + frame.dock_cursor.row, 0, nn - 1)
-              : (nn - 1);
-  const int cur_c = focused ? std::clamp(frame.dock_cursor.col, 0, w - 1) : 0;
+      dock_cursor_valid
+          ? std::clamp(dock_offset + frame.dock_cursor.row, 0, nn - 1)
+          : (nn - 1);
+  const int cur_c =
+      dock_cursor_valid ? std::clamp(frame.dock_cursor.col, 0, w - 1) : 0;
 
   std::string out;
   out.reserve(static_cast<std::size_t>(w) * 16 + 256);

@@ -208,4 +208,17 @@ Grapheme NextGrapheme(std::string_view text, std::size_t pos) noexcept {
   return {pos, cur, w, fcp};
 }
 
+std::size_t PreviousGrapheme(std::string_view text, std::size_t pos) noexcept {
+  if (pos == 0U) return 0U;
+  pos = std::min(pos, text.size());
+  std::size_t prev = 0U;
+  for (std::size_t i = 0U; i < pos;) {
+    const Grapheme g = NextGrapheme(text, i);
+    if (g.end >= pos) return i;
+    prev = i;
+    i = g.end;
+  }
+  return prev;
+}
+
 }  // namespace pike::tui

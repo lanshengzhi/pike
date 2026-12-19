@@ -155,11 +155,10 @@ std::size_t OffsetForCol(std::string_view text, const EditorLine& l, int col) {
   std::size_t idx = l.begin;
   int w = 0;
   while (idx < l.end) {
-    const std::size_t nxt = NextCodepoint(text, idx);
-    const int g = DisplayWidth(text.substr(idx, nxt - idx));
-    if (w + g > col) break;
-    w += g;
-    idx = nxt;
+    const Grapheme g = NextGrapheme(text, idx);
+    if (w + g.width > col) break;
+    w += g.width;
+    idx = g.end;
   }
   return idx;
 }
@@ -171,10 +170,10 @@ std::size_t WordBoundary(std::string_view text, std::size_t cur,
   if (cur == limit) return fwd ? cur + 1 : cur - 1;
   const Boundary bnd = fwd ? Boundary::kStart : Boundary::kEnd;
   auto step = [&](std::size_t p) {
-    return fwd ? NextCodepoint(text, p) : PreviousCodepoint(text, p);
+    return fwd ? NextGrapheme(text, p).end : PreviousGrapheme(text, p);
   };
   auto cls_step = [&](std::size_t p) {
-    return ClassifyAt(text, fwd ? p : PreviousCodepoint(text, p));
+    return ClassifyAt(text, fwd ? p : PreviousGrapheme(text, p));
   };
   std::size_t pos = cur;
   while (pos != limit && !FindSpan(spans, pos, bnd) &&
@@ -268,16 +267,15 @@ EditorLayout LayoutEditor(std::string_view text, std::size_t cursor,
       lw = 0;
       continue;
     }
-    const std::size_t nxt = NextCodepoint(text, idx);
-    const int g = DisplayWidth(text.substr(idx, nxt - idx));
-    if (lw > 0 && lw + g > wrap_w) {
+    const Grapheme g = NextGrapheme(text, idx);
+    if (lw > 0 && lw + g.width > wrap_w) {
       layout.lines.push_back({lb, idx, lw});
       lb = idx;
       lw = 0;
       continue;
     }
-    lw += g;
-    idx = nxt;
+    lw += g.width;
+    idx = g.end;
   }
   for (std::size_t i = 0; i < layout.lines.size(); ++i) {
     if (cursor >= layout.lines[i].begin && cursor <= layout.lines[i].end) {
@@ -304,10 +302,9 @@ int AdjustEditorScroll(int scroll, int cursor_line, int visible_lines,
 
 void PromptEditor::SnapCursor() {
   cursor_ = std::min(cursor_, text_.size());
-  while (cursor_ > 0 && cursor_ < text_.size() &&
-         pike::utf8::IsContinuationByte(
-             static_cast<unsigned char>(text_[cursor_]))) {
-    --cursor_;
+  if (cursor_ > 0U && cursor_ < text_.size()) {
+    const std::size_t gstart = PreviousGrapheme(text_, cursor_);
+    if (NextGrapheme(text_, gstart).end > cursor_) cursor_ = gstart;
   }
   if (const auto m = FindPaste(text_, cursor_, Boundary::kInside, pastes_)) {
     cursor_ = m->begin;
@@ -503,7 +500,7 @@ bool PromptEditor::Backspace() {
     return false;
   }
   const auto m = FindPaste(text_, cursor_, Boundary::kEnd, pastes_);
-  return DeleteRange(m ? m->begin : PreviousCodepoint(text_, cursor_), cursor_,
+  return DeleteRange(m ? m->begin : PreviousGrapheme(text_, cursor_), cursor_,
                      false, false);
 }
 
@@ -513,8 +510,8 @@ bool PromptEditor::DeleteAtCursor() {
     return false;
   }
   const auto m = FindPaste(text_, cursor_, Boundary::kStart, pastes_);
-  return DeleteRange(cursor_, m ? m->end : NextCodepoint(text_, cursor_), false,
-                     false);
+  return DeleteRange(cursor_, m ? m->end : NextGrapheme(text_, cursor_).end,
+                     false, false);
 }
 
 bool PromptEditor::EraseToLineStart() {
@@ -590,7 +587,7 @@ bool PromptEditor::MoveLeft() {
   ResetActionState();
   if (cursor_ == 0) return false;
   const auto m = FindPaste(text_, cursor_, Boundary::kEnd, pastes_);
-  cursor_ = m ? m->begin : PreviousCodepoint(text_, cursor_);
+  cursor_ = m ? m->begin : PreviousGrapheme(text_, cursor_);
   return true;
 }
 
@@ -598,7 +595,7 @@ bool PromptEditor::MoveRight() {
   ResetActionState();
   if (cursor_ >= text_.size()) return false;
   const auto m = FindPaste(text_, cursor_, Boundary::kStart, pastes_);
-  cursor_ = m ? m->end : NextCodepoint(text_, cursor_);
+  cursor_ = m ? m->end : NextGrapheme(text_, cursor_).end;
   return true;
 }
 
@@ -656,11 +653,11 @@ bool PromptEditor::JumpTo(std::string_view ch, bool fwd) {
   ResetActionState();
   if (ch.empty() || (fwd ? cursor_ >= text_.size() : cursor_ == 0))
     return false;
-  const auto needle = ch.substr(0, NextCodepoint(ch, 0));
+  const auto needle = ch.substr(0, NextGrapheme(ch, 0).end);
   const auto spans = FindPastes(text_, pastes_);
   std::size_t from = fwd ? [&] {
     const auto* m = FindSpan(spans, cursor_, Boundary::kStart);
-    return m ? m->end : NextCodepoint(text_, cursor_);
+    return m ? m->end : NextGrapheme(text_, cursor_).end;
   }()
                          : cursor_ - 1;
   for (;;) {
