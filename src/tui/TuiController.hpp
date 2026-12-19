@@ -178,7 +178,6 @@ class TuiController final {
     renderer_.viewport().ClearFlashMessage();
   }
   bool TryToggleCardAt(int screen_x, int screen_y);
-  bool TryWheelScrollCardAt(int screen_x, int screen_y, int delta_lines);
   bool BeginCardScrollbarDrag(int screen_x, int screen_y);
   void UpdateCardScrollbarDrag(int screen_y);
   void CopySelectedTextIfEnabled();

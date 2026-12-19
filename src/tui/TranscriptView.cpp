@@ -1005,23 +1005,6 @@ void TranscriptView::ToggleRecordExpanded(const std::string& record_id) {
   ++prefix_state_generation_;
 }
 
-bool TranscriptView::ScrollCardBy(const std::string& record_id,
-                                  int delta_lines) {
-  if (record_id.empty() || delta_lines == 0) return false;
-  for (const auto& s : last_layout_meta_.card_spans) {
-    if (s.record_id != record_id) continue;
-    const int max_s = s.max_scroll();
-    if (!s.expanded || max_s <= 0) return false;
-    const int cur = std::clamp(s.scroll_offset, 0, max_s);
-    const int next = std::clamp(cur + delta_lines, 0, max_s);
-    if (next == cur) return false;
-    card_scroll_offsets_[record_id] = next;
-    ++prefix_state_generation_;
-    return true;
-  }
-  return false;
-}
-
 bool TranscriptView::SetCardScrollOffset(const std::string& record_id,
                                          int offset) {
   if (record_id.empty()) return false;

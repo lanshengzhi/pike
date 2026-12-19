@@ -158,7 +158,6 @@ class TranscriptView {
     ++generation_;
   }
   void ToggleRecordExpanded(const std::string& record_id);
-  bool ScrollCardBy(const std::string& record_id, int delta_lines);
   bool SetCardScrollOffset(const std::string& record_id, int offset);
   void ClearRecordOverrides() {
     record_overrides_.clear();

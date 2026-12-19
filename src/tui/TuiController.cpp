@@ -1727,9 +1727,6 @@ void TuiController::HandleMouseWheel(const MouseEvent& m) {
                           .count();
   const int step = vp.NextWheelStep(m.wheel_delta, now_ms);
   const int delta = m.wheel_delta * step * (m.alt ? 5 : 1);
-  if (!overlays_.IsModalOpen() && TryWheelScrollCardAt(m.x, m.y, delta)) {
-    return Render();
-  }
   if (m.wheel_delta < 0 && base_.has_deferred_prefix) {
     if (!EnsureHistoryHydrated()) return;
   }
@@ -1868,24 +1865,6 @@ bool TuiController::TryToggleCardAt(int screen_x, int screen_y) {
     if (*doc_row >= span.start_row && *doc_row < hit_end) {
       transcript_.ToggleRecordExpanded(span.record_id);
       return true;
-    }
-  }
-  return false;
-}
-
-bool TuiController::TryWheelScrollCardAt(int screen_x, int screen_y,
-                                         int delta_lines) {
-  const auto& vp = renderer_.viewport();
-  if (vp.IsOnScrollbar(screen_x, screen_y) ||
-      vp.IsPointInSearchBox(screen_x, screen_y)) {
-    return false;
-  }
-  const auto doc_row = vp.DocumentRowAt(screen_y);
-  if (!doc_row) return false;
-  for (const auto& span : transcript_.LastLayoutMeta().card_spans) {
-    if (span.is_scrollable() && *doc_row >= span.body_start_row &&
-        *doc_row < span.body_end_row) {
-      return transcript_.ScrollCardBy(span.record_id, delta_lines);
     }
   }
   return false;

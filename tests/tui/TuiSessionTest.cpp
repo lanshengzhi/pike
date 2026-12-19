@@ -560,14 +560,37 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
       hc.Type("\x0f");
       Has(hc.vt, {"// script-line-1", "// script-line-5-hidden-when-collapsed",
                   "1–12/"});
-      // Scroll inside the expanded fixed-height codemode card to reach the
-      // tail.
+      // The card's scrollbar still scrolls inside the expanded fixed-height
+      // codemode card to reach the tail.
       const auto cm_line = hc.vt.FindCell("// script-line-1");
       REQUIRE(cm_line.has_value());
-      for (int i = 0; i < 30 && !hc.vt.Contains("CM-OUT-20"); ++i) {
-        hc.Type(VirtualTerminal::SgrMouse(65, cm_line->second, cm_line->first,
-                                          'M'));
+      const int body_top = cm_line->first;
+      const int body_bot = body_top + 11;
+      int inner_sb_col = -1;
+      {
+        const std::string row = hc.vt.Row(body_top);
+        int col = 0;
+        for (std::size_t pos = 0; pos < row.size();) {
+          const auto ch = static_cast<unsigned char>(row[pos]);
+          std::size_t len = 1;
+          if ((ch & 0xE0) == 0xC0)
+            len = 2;
+          else if ((ch & 0xF0) == 0xE0)
+            len = 3;
+          else if ((ch & 0xF8) == 0xF0)
+            len = 4;
+          const std::string_view glyph{row.data() + pos,
+                                       std::min(len, row.size() - pos)};
+          if (col < 119 && (glyph == "┃" || glyph == "│")) {
+            inner_sb_col = col;
+          }
+          col += 1;
+          pos += len;
+        }
       }
+      REQUIRE(inner_sb_col > 20);
+      hc.Type(VirtualTerminal::SgrDrag(inner_sb_col, body_top, inner_sb_col,
+                                       body_bot));
       CHECK(hc.vt.Contains("CM-OUT-20"));
       hc.Type("\x0f");
       Lacks(hc.vt, {"// script-line-5-hidden-when-collapsed", "\"f1.txt\"",
@@ -2770,23 +2793,24 @@ TEST_CASE(
     h.Type(VirtualTerminal::SgrClick(10, body_top + 2));
     CHECK(h.vt.Contains("● ▾ read alpha.txt"));
 
-    // Mouse wheel down over the card body scrolls inside the card to line 40.
-    for (int i = 0; i < 40 && !h.vt.Contains("FILE-LINE-40"); ++i) {
+    // Wheel events over the card body belong to the outer transcript; they
+    // must not trap scrolling by advancing the card's internal offset.
+    for (int i = 0; i < 40; ++i) {
       h.Type(VirtualTerminal::SgrMouse(65, 12, body_top + 2, 'M'));
     }
+    CHECK(h.vt.Contains("FILE-LINE-01"));
+    CHECK_FALSE(h.vt.Contains("FILE-LINE-40"));
+
+    // Dragging the card's vertical scrollbar still scrolls the card itself.
+    h.Type(VirtualTerminal::SgrDrag(inner_sb_col, body_top, inner_sb_col,
+                                    body_bot));
     CHECK(h.vt.Contains("FILE-LINE-40"));
     CHECK_FALSE(h.vt.Contains("FILE-LINE-01"));
 
-    // Dragging the card's vertical scrollbar to top jumps back to line 1.
     h.Type(VirtualTerminal::SgrDrag(inner_sb_col, body_bot, inner_sb_col,
                                     body_top));
     CHECK(h.vt.Contains("FILE-LINE-01"));
     CHECK_FALSE(h.vt.Contains("FILE-LINE-40"));
-
-    // Dragging the card's vertical scrollbar to bottom jumps to line 40.
-    h.Type(VirtualTerminal::SgrDrag(inner_sb_col, body_top, inner_sb_col,
-                                    body_bot));
-    CHECK(h.vt.Contains("FILE-LINE-40"));
 
     // Clicking the exact same header position collapses the read card back to 1
     // line.
@@ -2801,13 +2825,14 @@ TEST_CASE(
     Has(h.vt, {"● ▾ Thinking", "1–12/", "THINK-STEP-01"});
     CHECK_FALSE(h.vt.Contains("THINK-STEP-30"));
 
-    // Scroll inside the Thinking pane via mouse wheel to reach THINK-STEP-30.
+    // Thinking panes follow the same outer-transcript wheel behavior.
     const auto t_exp = h.vt.FindCell("Thinking");
     REQUIRE(t_exp.has_value());
-    for (int i = 0; i < 60 && !h.vt.Contains("THINK-STEP-30"); ++i) {
+    for (int i = 0; i < 60; ++i) {
       h.Type(VirtualTerminal::SgrMouse(65, 12, t_exp->first + 2, 'M'));
     }
-    CHECK(h.vt.Contains("THINK-STEP-30"));
+    CHECK(h.vt.Contains("THINK-STEP-01"));
+    CHECK_FALSE(h.vt.Contains("THINK-STEP-30"));
 
     // Click Thinking header to collapse it again.
     const auto t_hdr = h.vt.FindCell("Thinking");
