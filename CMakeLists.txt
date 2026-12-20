@@ -229,9 +229,14 @@ if(PIKE_PCRE2_INCLUDE_DIR AND PIKE_PCRE2_8_LIBRARY)
 endif()
 pike_enable_fast_build(pike_tools STD)
 
+include(cmake/GenerateSessionExportHtmlAssets.cmake)
+pike_embed_session_export_html(PIKE_SESSION_EXPORT_HTML_ASSETS)
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
-add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
-target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
+add_library(pike_session STATIC ${PIKE_SESSION_SOURCES} ${PIKE_SESSION_EXPORT_HTML_ASSETS})
+target_include_directories(pike_session PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/session
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
+)
 target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
 )

@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -719,6 +720,10 @@ Theme Theme::System(const TerminalColors& colors, bool true_color,
   return t;
 }
 
+namespace {
+[[nodiscard]] std::string ColorEntryToHex(const ThemeColorEntry& entry);
+}
+
 pike::Result<Theme> Theme::LoadFromJsonString(
     std::string_view json_text, std::string_view label, bool true_color,
     std::vector<std::string>* warnings) {
@@ -745,8 +750,8 @@ pike::Result<Theme> Theme::LoadFromJsonString(
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "theme \"" + name + "\" missing colors object");
   }
-  constexpr std::array<std::string_view, 5> kTopKeys = {
-      "$schema", "name", "appearance", "vars", "colors"};
+  constexpr std::array<std::string_view, 6> kTopKeys = {
+      "$schema", "name", "appearance", "vars", "colors", "export"};
   for (auto it = root.ObjectIter(); it.Next();) {
     if (std::find(kTopKeys.begin(), kTopKeys.end(), it.Key()) ==
         kTopKeys.end()) {
@@ -823,7 +828,81 @@ pike::Result<Theme> Theme::LoadFromJsonString(
                       HexRgb(light ? kTokens[i].light : kTokens[i].dark)};
     }
   }
+  if (const auto ev = root.Find("export"); ev.IsObject()) {
+    auto read_export_bg =
+        [&](std::string_view key) -> std::optional<std::string> {
+      const auto val = ev.Find(key);
+      if (!val) return std::nullopt;
+      const auto entry = ResolveColorView(val, vars);
+      if (!entry) {
+        warn("invalid theme export color '" + std::string{key} +
+             "' in theme \"" + name + "\"");
+        return std::nullopt;
+      }
+      return ColorEntryToHex(*entry);
+    };
+    t.export_page_bg_ = read_export_bg("pageBg");
+    t.export_card_bg_ = read_export_bg("cardBg");
+    t.export_info_bg_ = read_export_bg("infoBg");
+  }
   return t;
+}
+
+namespace {
+std::optional<RgbColor> Ansi256ToRgb(std::uint8_t idx) noexcept {
+  static constexpr std::array<RgbColor, 16> kBase = {{
+      {0, 0, 0},
+      {128, 0, 0},
+      {0, 128, 0},
+      {128, 128, 0},
+      {0, 0, 128},
+      {128, 0, 128},
+      {0, 128, 128},
+      {192, 192, 192},
+      {128, 128, 128},
+      {255, 0, 0},
+      {0, 255, 0},
+      {255, 255, 0},
+      {0, 0, 255},
+      {255, 0, 255},
+      {0, 255, 255},
+      {255, 255, 255},
+  }};
+  if (idx < 16) return kBase[idx];
+  static constexpr std::array<std::uint8_t, 6> kCube = {0,   95,  135,
+                                                        175, 215, 255};
+  if (idx < 232) {
+    const std::size_t v = static_cast<std::size_t>(idx - 16);
+    return RgbColor{kCube[(v / 36) % 6], kCube[(v / 6) % 6], kCube[v % 6]};
+  }
+  const std::uint8_t g = static_cast<std::uint8_t>(8 + (idx - 232) * 10);
+  return RgbColor{g, g, g};
+}
+
+std::string ColorEntryToHex(const ThemeColorEntry& entry) {
+  RgbColor rgb = entry.rgb;
+  if (entry.kind == ThemeColorEntry::Kind::kAnsi256) {
+    rgb = Ansi256ToRgb(entry.index).value_or(RgbColor{});
+  } else if (entry.kind == ThemeColorEntry::Kind::kDefault) {
+    rgb = RgbColor{212, 212, 212};
+  }
+  std::array<char, 8> buf{};
+  std::snprintf(buf.data(), buf.size(), "#%02x%02x%02x", rgb.r, rgb.g, rgb.b);
+  return std::string{buf.data()};
+}
+
+}  // namespace
+
+pike::session::ExportSessionTheme Theme::ExportTheme() const {
+  pike::session::ExportSessionTheme out;
+  for (std::size_t i = 0; i < kTokenCount; ++i) {
+    out.colors.emplace(std::string{kTokens[i].name},
+                       ColorEntryToHex(colors_[i]));
+  }
+  out.page_bg = export_page_bg_;
+  out.card_bg = export_card_bg_;
+  out.info_bg = export_info_bg_;
+  return out;
 }
 
 pike::Result<Theme> Theme::LoadFromFile(std::string_view path, bool true_color,

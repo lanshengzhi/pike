@@ -12,6 +12,7 @@
 #include "pike/tools/McpHost.hpp"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -124,11 +125,33 @@ struct ImportSession {
   std::string input_path{};
 };
 
-// Exports the active session to a session JSONL file (`/export`). Idle-only.
-// Publishes SessionExported on the Read Model stream with the written path.
+enum class ExportSessionFormat : std::uint8_t {
+  // A `.jsonl` output path exports JSONL; an empty path or any other suffix
+  // exports a self-contained HTML session viewer.
+  kAuto = 0,
+  kJsonl,
+  kHtml,
+};
+
+// Optional resolved theme palette for HTML exports. Keys are theme token
+// names ("userMessageBg", "toolSuccessBg", ...); values are CSS colors
+// ("#rrggbb"). Unset tokens use a built-in dark palette, and page/card/info
+// backgrounds derive from "userMessageBg" unless explicitly set.
+struct ExportSessionTheme {
+  std::map<std::string, std::string, std::less<>> colors{};
+  std::optional<std::string> page_bg{};
+  std::optional<std::string> card_bg{};
+  std::optional<std::string> info_bg{};
+  bool operator==(const ExportSessionTheme&) const = default;
+};
+
+// Exports the active session branch (`/export`). Idle-only. Publishes
+// SessionExported on the Read Model stream with the format and written path.
 struct ExportSession {
   static constexpr std::string_view kKind = "export_session";
   std::string output_path{};
+  ExportSessionFormat format{ExportSessionFormat::kAuto};
+  ExportSessionTheme theme{};
 };
 
 enum class ProjectTrustAction : std::uint8_t {

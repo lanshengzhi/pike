@@ -212,6 +212,23 @@ namespace {
 
 using Patch = pike::config::UserSettingsPatch;
 
+// Accepts a quoted path ('...' or "...") or the first whitespace-delimited
+// token after the slash command.
+// Returns nullopt for empty or unterminated-quoted input.
+[[nodiscard]] std::optional<std::string> ParseSlashPathArgument(
+    std::string_view args) {
+  const std::string trimmed = TrimAscii(args);
+  if (trimmed.empty()) return std::nullopt;
+  if (trimmed.front() == '"' || trimmed.front() == '\'') {
+    const std::size_t close = trimmed.find(trimmed.front(), 1);
+    if (close == std::string_view::npos) return std::nullopt;
+    return std::string{trimmed.substr(1, close - 1)};
+  }
+  const std::size_t ws = trimmed.find_first_of(" \t\r\n\f\v");
+  if (ws == std::string_view::npos) return std::string{trimmed};
+  return std::string{trimmed.substr(0, ws)};
+}
+
 std::string FormatHttpIdleTimeout(std::optional<std::uint64_t> ms) {
   if (!ms) return "5 min";
   switch (*ms) {
@@ -1129,17 +1146,23 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
        }},
       {"/import",
        [](TuiController& c, const std::string& a) {
-         if (a.empty()) {
+         const auto path = ParseSlashPathArgument(a);
+         if (!path.has_value()) {
            c.SetTransientStatus("usage: /import <path.jsonl>");
            c.Render();
          } else if (!c.SubmitCmd(
-                        pike::session::ImportSession{.input_path = a})) {
+                        pike::session::ImportSession{.input_path = *path})) {
            c.Render();
          }
        }},
       {"/export",
        [](TuiController& c, const std::string& a) {
-         c.SubmitCmdAndRender(pike::session::ExportSession{.output_path = a});
+         const auto path = ParseSlashPathArgument(a);
+         c.SubmitCmdAndRender(pike::session::ExportSession{
+             .output_path = path.value_or(""),
+             .format = pike::session::ExportSessionFormat::kAuto,
+             .theme = c.theme_.ExportTheme(),
+         });
        }},
       {"/compact",
        [](TuiController& c, const std::string& a) {

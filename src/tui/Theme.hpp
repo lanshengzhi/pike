@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/session/ReadModel.hpp"
+#include "pike/session/SessionCommand.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/Result.hpp"
@@ -161,6 +162,9 @@ class Theme {
   [[nodiscard]] std::string Inverse(std::string_view text) const;
   [[nodiscard]] ThemeToken ThinkingBorderToken(
       std::string_view thinking_level) const noexcept;
+  // Resolves the active palette (and optional `export.*` overrides) into
+  // CSS hex colors for `/export` HTML pages.
+  [[nodiscard]] pike::session::ExportSessionTheme ExportTheme() const;
 
  private:
   std::string name_{"dark"};
@@ -168,6 +172,9 @@ class Theme {
   bool true_color_{true};
   std::array<ThemeColorEntry, static_cast<std::size_t>(ThemeToken::kCount)>
       colors_{};
+  std::optional<std::string> export_page_bg_{};
+  std::optional<std::string> export_card_bg_{};
+  std::optional<std::string> export_info_bg_{};
 };
 
 // Watches the active custom theme JSON file via Linux inotify on EventLoop and
