@@ -3126,12 +3126,19 @@ void OverlayEngine::AppendCompletionDock(std::vector<std::string>& dock,
                                          int rows, int visible_lines) const {
   const auto* c = std::get_if<CompletionOverlay>(&active_);
   if (c == nullptr || c->items.empty()) return;
+  const std::string_view header = [&]() -> std::string_view {
+    switch (c->request.kind) {
+      case CompletionRequest::Kind::kSlashCommand:
+        return "commands";
+      case CompletionRequest::Kind::kSkill:
+        return "skills";
+      case CompletionRequest::Kind::kFilePath:
+        return "paths";
+    }
+    return "paths";
+  }();
   dock.push_back(TruncateToWidth(
-      theme.Bold(c->request.kind == CompletionRequest::Kind::kSlashCommand
-                     ? "commands"
-                     : "paths") +
-          theme.Dim("  (up/down, Enter, Esc)"),
-      width));
+      theme.Bold(header) + theme.Dim("  (up/down, Enter, Esc)"), width));
   const int list_rows = std::min(std::max(1, autocomplete_max_visible_),
                                  std::max(1, rows - 5 - visible_lines));
   const auto [start, end] =

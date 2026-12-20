@@ -694,10 +694,6 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
     TuiHarness h{TuiHarness::LiveTag{}};
     Has(h.vt, {"no provider (/login)", "No providers configured"});
 
-    // /provider is removed (zero legacy baggage).
-    h.SubmitLine("/provider");
-    REQUIRE(h.vt.Contains("unknown command /provider"));
-
     // Empty /model jumps straight to /login on Enter.
     h.SubmitLine("/model");
     Has(h.vt, {"Select model", "No ready models", "connect provider"});
@@ -1590,12 +1586,12 @@ TEST_CASE(
 
   SUBCASE("/settings, /thinking, /trust, /mcp, /fork, /tree, /resume, cmds") {
     ScopedEnv e52{"PIKE_CLIPBOARD_OSC52", "1"};
-    TuiHarness h{
-        {ChatTurn("reply one"), ChatTurn("reply two"), ChatTurn("alpha reply"),
-         ChatTurn("beta reply"), ChatTurn("stats reply")},
-        {},
-        110,
-        32};
+    TuiHarness h{{ChatTurn("reply one"), ChatTurn("reply two"),
+                  ChatTurn("alpha reply"), ChatTurn("beta reply"),
+                  ChatTurn("stats reply"), ChatTurn("path reply")},
+                 {},
+                 110,
+                 32};
 
     h.SubmitLine("/settings");
     REQUIRE(h.vt.Contains("Settings"));
@@ -1737,8 +1733,13 @@ TEST_CASE(
     CHECK(h.vt.Contains("usage: /import"));
     h.SubmitLine("/reload");
     CHECK(h.vt.Contains("reloaded resources"));
-    h.SubmitLine("/does-not-exist");
-    CHECK(h.vt.Contains("unknown command /does-not-exist"));
+    // Unmatched `/...` (including absolute paths) is sent as an ordinary
+    // prompt rather than rejected as an unknown slash command.
+    h.SubmitAndWait("/home/lansy/.ServiceHub/ ", "path reply");
+    const auto path_reqs = h.channel->Models().Inference().RecordedRequests();
+    REQUIRE_FALSE(path_reqs.empty());
+    CHECK(path_reqs.back().messages.back().content.find(
+              "/home/lansy/.ServiceHub/") != std::string::npos);
   }
 
   SUBCASE("estimated cost is marked in the footer and session stats") {
@@ -2632,38 +2633,107 @@ TEST_CASE(
     CHECK(std::filesystem::is_regular_file(old_session_path, rm_ec));
   }
 
-  SUBCASE("/skills invokes structured invoked_skills without legacy /skill:") {
+  SUBCASE("$ inline skill mentions stay in text and dispatch invoked_skills") {
     TuiOptions opts = ModeOpts("fullscreen");
     opts.runtime.spec.project_trust_override = true;
-    TuiHarness h{{ChatTurn("skill applied")}, opts, 100, 28};
+    opts.runtime.spec.disabled_skills = {"muted"};
+    TuiHarness h{{ChatTurn("plain slash reply"), ChatTurn("skill applied")},
+                 opts,
+                 100,
+                 28};
     WriteFileWithParents(
         h.workspace.Path() + "/.pike/skills/triage/SKILL.md",
         "---\nname: triage\ndescription: Triage helper\n---\nTRIAGE_BODY_99");
+    WriteFileWithParents(
+        h.workspace.Path() + "/.pike/skills/review/SKILL.md",
+        "---\nname: review\ndescription: Review helper\n---\nREVIEW_BODY_42");
+    WriteFileWithParents(
+        h.workspace.Path() + "/.pike/skills/internal-only/SKILL.md",
+        "---\nname: internal-only\ndescription: Hidden\n"
+        "user-invocable: false\n---\nHIDDEN_BODY");
+    WriteFileWithParents(
+        h.workspace.Path() + "/.pike/skills/muted/SKILL.md",
+        "---\nname: muted\ndescription: Disabled\n---\nMUTED_BODY");
     h.SubmitLine("/reload");
     REQUIRE(h.WaitUntil(
-        [&] { return !h.channel->Snapshot().resources.skills.empty(); }));
+        [&] { return h.channel->Snapshot().resources.skills.size() == 3U; }));
 
-    // Legacy `/skill:triage` is NOT expanded and rejected as unknown command.
-    h.SubmitLine("/skill:triage hi");
-    CHECK(h.vt.Contains("unknown command /skill:triage"));
+    // Slash completion excludes skills, `/skills`, and `/skill:<name>`.
+    h.Type("/sk");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("/sk"); }));
+    CHECK_FALSE(h.vt.Contains("/skills"));
+    CHECK_FALSE(h.vt.Contains("/skill:triage"));
+    h.Type("\x15");
 
-    // Structured `/skills triage check bug` dispatches via invoked_skills[].
-    h.SubmitLine("/skills triage check bug");
+    // Legacy `/skill:triage` and removed `/skills` are not intercepted as
+    // commands; they pass through as plain prompt text without skill blocks.
+    h.SubmitAndWait("/skill:triage hi", "plain slash reply");
+    const auto plain_reqs = h.channel->Models().Inference().RecordedRequests();
+    REQUIRE_FALSE(plain_reqs.empty());
+    bool saw_skill_block = false;
+    for (const auto& msg : plain_reqs.back().messages) {
+      if (msg.content.find("TRIAGE_BODY_99") != std::string::npos) {
+        saw_skill_block = true;
+      }
+    }
+    CHECK_FALSE(saw_skill_block);
+
+    // `$` opens skill picker with only user-invocable enabled skills.
+    h.Type("$");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("$triage"); }));
+    CHECK(h.vt.Contains("$review"));
+    CHECK_FALSE(h.vt.Contains("$internal-only"));
+    CHECK_FALSE(h.vt.Contains("$muted"));
+    h.Type("\x15");
+
+    // Selecting a skill keeps `$skill` inline in the sentence without chips.
+    h.Type("summarize $tri\t");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("summarize $triage"); }));
+
+    // Multiple inline mentions compose in order, deduplicated.
+    h.Type("& $rev");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("& $rev"); }));
+    h.Type("\t");
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("$triage & $review"); }));
+    h.Type("& $rev and $PATH\r");
     REQUIRE(h.WaitUntil([&] {
-      return h.channel->Snapshot().prompt_runs == 1U &&
+      return h.channel->Snapshot().prompt_runs == 2U &&
              h.channel->Snapshot().turn_settled() &&
              h.vt.Contains("skill applied");
     }));
-    const auto reqs = h.channel->Models().Inference().RecordedRequests();
-    REQUIRE(reqs.size() == 1U);
-    bool saw_skill = false;
-    for (const auto& msg : reqs[0].messages) {
-      if (msg.content.find("TRIAGE_BODY_99") != std::string::npos &&
-          msg.content.find("check bug") != std::string::npos) {
-        saw_skill = true;
+    CHECK(h.vt.Contains("[skills: triage, review]"));
+
+    const auto snap = h.channel->Snapshot();
+    const session::UserPromptRecord* prompt = nullptr;
+    for (const auto& rec : snap.records) {
+      if (const auto* up =
+              std::get_if<session::UserPromptRecord>(rec.record.get())) {
+        prompt = up;
       }
     }
-    CHECK(saw_skill);
+    REQUIRE(prompt != nullptr);
+    CHECK(prompt->invoked_skills ==
+          std::vector<std::string>{"triage", "review"});
+    CHECK(prompt->text == "summarize $triage & $review & $rev and $PATH");
+
+    const auto reqs = h.channel->Models().Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 2U);
+    bool saw_triage = false, saw_review = false, saw_raw = false;
+    for (const auto& msg : reqs.back().messages) {
+      if (msg.content.find("TRIAGE_BODY_99") != std::string::npos) {
+        saw_triage = true;
+      }
+      if (msg.content.find("REVIEW_BODY_42") != std::string::npos) {
+        saw_review = true;
+      }
+      if (msg.content.find("summarize $triage & $review & $rev and $PATH") !=
+          std::string::npos) {
+        saw_raw = true;
+      }
+    }
+    CHECK(saw_triage);
+    CHECK(saw_review);
+    CHECK(saw_raw);
   }
 
   SUBCASE("submitted user prompt renders immediately while model is pending") {

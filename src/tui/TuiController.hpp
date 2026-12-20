@@ -245,8 +245,7 @@ class TuiController final {
   void CycleModel(int delta);
   void SelectModelByPattern(const std::string& pattern);
   void SubmitPromptLine(const std::string& line,
-                        pike::session::PromptDelivery delivery,
-                        std::vector<std::string> invoked_skills = {});
+                        pike::session::PromptDelivery delivery);
   void SubmitEditorPrompt(pike::session::PromptDelivery delivery);
   void HandleSlash(const std::string& line,
                    pike::session::PromptDelivery delivery);

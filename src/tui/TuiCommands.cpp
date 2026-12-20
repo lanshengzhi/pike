@@ -898,6 +898,21 @@ pike::Task<pike::Result<WorkspaceFileIndex>> ScanWorkspaceFilesTask(
       std::move(token));
 }
 
+std::vector<SkillCompletionOption> InvocableSkillOptions(
+    const pike::session::ReadModelBase& base) {
+  std::vector<SkillCompletionOption> skills;
+  skills.reserve(base.resources.skills.size());
+  for (const auto& s : base.resources.skills) {
+    if (!s.user_invocable) continue;
+    if (std::ranges::find(base.resources.disabled_skills, s.name) !=
+        base.resources.disabled_skills.end()) {
+      continue;
+    }
+    skills.push_back({s.name, s.description});
+  }
+  return skills;
+}
+
 }  // namespace
 
 void TuiController::InvalidateWorkspaceFileCache() noexcept {
@@ -938,6 +953,11 @@ void TuiController::RefreshCompletion(bool allow_exact) {
     for (const auto& rc : rcs) extras.push_back({rc.name, rc.description});
     return ApplyCompletionItems(*req, CompleteSlashCommands(req->token, extras),
                                 allow_exact);
+  }
+  if (req->kind == CompletionRequest::Kind::kSkill) {
+    return ApplyCompletionItems(
+        *req, CompleteSkills(req->token, InvocableSkillOptions(base_)),
+        allow_exact);
   }
   const std::string ws_root{channel_.WorkspaceRoot()};
   const bool explicit_path =
@@ -990,11 +1010,12 @@ void TuiController::RefreshCompletion(bool allow_exact) {
 }
 
 void TuiController::SubmitPromptLine(const std::string& line,
-                                     pike::session::PromptDelivery delivery,
-                                     std::vector<std::string> invoked_skills) {
+                                     pike::session::PromptDelivery delivery) {
   const bool queued = base_.status == pike::session::SessionStatus::kRunning;
   auto attachments = std::move(pending_attachments_);
   auto image_meta = std::move(pending_image_meta_);
+  auto invoked_skills =
+      ExtractSkillMentions(line, InvocableSkillOptions(base_));
   ClearEditor();
   if (queued) {
     SetTransientStatus(delivery == pike::session::PromptDelivery::kFollowUp
@@ -1015,8 +1036,8 @@ void TuiController::SubmitPromptLine(const std::string& line,
         base_.prompt_runs == runs_before + 1 &&
         base_.last_outcome == pike::session::RunOutcome::kAborted;
     if (!aborted) {
-      pending_attachments_ =
-          std::move(std::get<pike::session::SubmitPrompt>(cmd).attachments);
+      auto& failed = std::get<pike::session::SubmitPrompt>(cmd);
+      pending_attachments_ = std::move(failed.attachments);
       pending_image_meta_ = std::move(image_meta);
       SetPersistentStatus(ResultMessage(sub.error()));
     }
@@ -1158,28 +1179,6 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
        [](TuiController& c, const std::string& a) {
          a.empty() ? c.OpenLogoutOverlay() : c.ProviderLogout(a);
        }},
-      {"/skills",
-       [](TuiController& c, const std::string& a) {
-         if (a.empty()) {
-           std::string list;
-           for (const auto& s : c.base_.resources.skills) {
-             if (!s.user_invocable) continue;
-             if (!list.empty()) list += ", ";
-             list += s.name;
-           }
-           c.SetTransientStatus(list.empty()
-                                    ? "no user-invocable skills available"
-                                    : "skills: " + list +
-                                          " (use /skills <name> [prompt])");
-           return c.Render();
-         }
-         const auto sp = a.find_first_of(" \t\r\n");
-         const std::string name = sp == std::string::npos ? a : a.substr(0, sp);
-         const std::string prompt =
-             sp == std::string::npos ? "" : TrimAscii(a.substr(sp + 1));
-         c.SubmitPromptLine(prompt, pike::session::PromptDelivery::kSteer,
-                            {name});
-       }},
   }};
   for (const auto& h : kHandlers) {
     if (h.name == cmd) return &h;
@@ -1205,13 +1204,9 @@ void TuiController::HandleSlash(const std::string& line,
       return h->run(*this, arg);
     }
   }
-  const std::string_view res_name = std::string_view{cmd}.substr(1);
-  for (const auto& rc : pike::session::ListResourceCommands(base_)) {
-    if (rc.name == res_name) return SubmitPromptLine(line, delivery);
-  }
-  SetTransientStatus("unknown command " + cmd);
-  ClearEditor();
-  Render();
+  // Unmatched `/...` tokens (absolute paths like `/home/...` or prompt
+  // templates expanded by Headless Core) are sent as ordinary prompt text.
+  return SubmitPromptLine(line, delivery);
 }
 
 void TuiController::ShowSessionStats() {

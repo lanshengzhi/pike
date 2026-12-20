@@ -1414,7 +1414,10 @@ std::string FormatSkillsForPrompt(const std::vector<Skill>& skills,
   out +=
       "Resolve relative paths against the skill's directory (parent of "
       "SKILL.md). Resolve relative skill locations against the current working "
-      "directory, and use the resolved paths in tool calls.\n\n"
+      "directory, and use the resolved paths in tool calls.\n"
+      "When the user explicitly invokes a skill, its instructions appear in "
+      "the conversation as a <skill> block; a skill already present this way "
+      "does not need to be loaded again.\n\n"
       "<available_skills>\n";
   for (const Skill* s : visible) {
     out +=

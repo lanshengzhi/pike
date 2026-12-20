@@ -36,7 +36,7 @@ struct FuzzyMatchResult {
                                           std::string_view text);
 
 struct CompletionRequest {
-  enum class Kind : std::uint8_t { kSlashCommand = 0, kFilePath };
+  enum class Kind : std::uint8_t { kSlashCommand = 0, kFilePath, kSkill };
   Kind kind{Kind::kSlashCommand};
   std::string token{};
   std::size_t replace_begin{0};
@@ -80,9 +80,23 @@ struct ExtraSlashCommand {
   std::string_view description{};
 };
 
+struct SkillCompletionOption {
+  std::string_view name{};
+  std::string_view description{};
+};
+
 [[nodiscard]] std::vector<CompletionItem> CompleteSlashCommands(
     std::string_view prefix,
     std::span<const ExtraSlashCommand> extra_commands = {});
+
+[[nodiscard]] std::vector<CompletionItem> CompleteSkills(
+    std::string_view prefix, std::span<const SkillCompletionOption> skills);
+
+// Scans a prompt for inline `$skill-name` mentions outside double quotes and
+// shell `$$` expansions. Returns matching option names in order of first
+// appearance, deduplicated; unmatched `$VAR` tokens are left as plain text.
+[[nodiscard]] std::vector<std::string> ExtractSkillMentions(
+    std::string_view text, std::span<const SkillCompletionOption> skills);
 
 // Pure filesystem scan respecting `.gitignore` / `.ignore` rules. Safe to run
 // off the UI thread on `pike::OffloadPool`.

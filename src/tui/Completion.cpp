@@ -37,7 +37,6 @@ constexpr auto kSlashCommands = std::to_array<SlashCommandSpec>({
     {"/scoped-models", "configure models in the quick-cycle list", true},
     {"/session", "show current session statistics", true},
     {"/settings", "open interactive settings", true},
-    {"/skills", "list or invoke available skills", false},
     {"/thinking", "set or pick the thinking level", true},
     {"/tree", "navigate the session branch tree", false},
     {"/trust", "manage project trust for this workspace", false},
@@ -56,6 +55,36 @@ bool IsPathLikePrefix(std::string_view prefix) {
                              prefix.front() == '.' || prefix.front() == '~');
 }
 bool IsTokenBreak(char c) { return c == ' ' || c == '\t' || c == '\n'; }
+bool IsSkillNameChar(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+// Shared `$name` boundary rules for the picker and submit-time extraction.
+// Quoted references ("$name", '$name', `$name`, “$name”) are prose, not
+// invocations; only a bare mention with a valid left boundary is invoked.
+bool IsSkillMentionStart(std::string_view text, std::size_t dollar) {
+  return (dollar == 0 ||
+          (!IsSkillNameChar(text[dollar - 1]) && text[dollar - 1] != '$')) &&
+         !(dollar + 1 < text.size() && text[dollar + 1] == '$');
+}
+
+std::size_t ScanSkillNameEnd(std::string_view text, std::size_t dollar) {
+  std::size_t end = dollar + 1;
+  while (end < text.size() && IsSkillNameChar(text[end])) ++end;
+  return end;
+}
+
+bool IsQuotedSkillMention(std::string_view text, std::size_t dollar,
+                          std::size_t name_end) {
+  if (dollar == 0 || name_end >= text.size()) return false;
+  const char prev = text[dollar - 1];
+  if ((prev == '"' || prev == '\'' || prev == '`') && text[name_end] == prev) {
+    return true;
+  }
+  return text.substr(0, dollar).ends_with("“") &&
+         text.substr(name_end).starts_with("”");
+}
 bool IsQuerySep(char c) { return pike::IsAsciiSpace(c) || c == '/'; }
 bool IsOpenWrap(char c) {
   return c == '(' || c == '[' || c == '{' || c == '<' || c == '`';
@@ -230,6 +259,10 @@ CompletionInsertion FormatCompletionInsertion(const CompletionRequest& req,
     std::string out = item.insert + " ";
     return {out, out.size()};
   }
+  if (req.kind == CompletionRequest::Kind::kSkill) {
+    std::string out = "$" + item.insert + " ";
+    return {out, out.size()};
+  }
   // `@` only opens file search; strip the trigger prefix on insert so models
   // receive clean paths. Prefix leading `!` with `./` so paths at the start of
   // a prompt cannot trigger bash mode, and quote single-segment `/foo` paths so
@@ -329,6 +362,22 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
                              false,
                              true};
   }
+  if (const auto dollar = tok.rfind('$'); !in_quotes &&
+                                          dollar != std::string_view::npos &&
+                                          IsSkillMentionStart(tok, dollar)) {
+    const std::string_view trimmed = pike::TrimAscii(text);
+    if (!trimmed.starts_with('!')) {
+      const std::size_t qend = ScanSkillNameEnd(tok, dollar);
+      // A closed mention (e.g. `$why:` or a paired quote) is no longer being
+      // typed; don't reopen the picker after it.
+      if (qend == tok.size() &&
+          !IsQuotedSkillMention(text, begin + dollar, begin + qend)) {
+        return CompletionRequest{CompletionRequest::Kind::kSkill,
+                                 std::string{tok.substr(dollar, qend - dollar)},
+                                 begin + dollar, begin + qend, false};
+      }
+    }
+  }
   if (begin == 0 && !tok.empty() && tok.front() == '/' &&
       tok.find('/', 1) == std::string_view::npos) {
     return CompletionRequest{CompletionRequest::Kind::kSlashCommand,
@@ -364,17 +413,74 @@ std::vector<CompletionItem> CompleteSlashCommands(
     if (raw.empty()) continue;
     std::string cmd = "/" + std::string{raw};
     if (seen.contains(cmd)) continue;
-    const bool is_skill = raw.starts_with("skill:");
-    const auto bm = FuzzyMatch(q, is_skill ? raw.substr(6) : raw);
-    const auto fm = is_skill ? FuzzyMatch(q, raw) : FuzzyMatchResult{};
-    if (!bm.matches && !fm.matches) continue;
+    const auto m = FuzzyMatch(q, raw);
+    if (!m.matches) continue;
     seen.insert(cmd);
     scored.push_back(
         {{cmd + "  " + std::string{e.description}, std::move(cmd), false},
-         bm.matches ? bm.score : fm.score,
-         is_skill && !bm.matches});
+         m.score,
+         false});
   }
   return FinalizeScored(scored);
+}
+
+std::vector<CompletionItem> CompleteSkills(
+    std::string_view prefix, std::span<const SkillCompletionOption> skills) {
+  const std::string_view q =
+      prefix.starts_with('$') ? prefix.substr(1) : prefix;
+  std::vector<ScoredCompletion> scored;
+  scored.reserve(skills.size());
+  for (const auto& s : skills) {
+    if (s.name.empty()) continue;
+    const auto m = FuzzyMatch(q, s.name);
+    if (!m.matches) continue;
+    std::string label = "$" + std::string{s.name};
+    if (!s.description.empty()) {
+      label += "  ";
+      label += s.description;
+    }
+    scored.push_back(
+        {{std::move(label), std::string{s.name}, false}, m.score, false});
+  }
+  return FinalizeScored(scored);
+}
+
+std::vector<std::string> ExtractSkillMentions(
+    std::string_view text, std::span<const SkillCompletionOption> skills) {
+  if (pike::TrimAscii(text).starts_with('!')) return {};
+  std::vector<std::string> out;
+  bool in_quotes = false;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const char c = text[i];
+    if (c == '"') {
+      in_quotes = !in_quotes;
+      ++i;
+      continue;
+    }
+    if (c != '$') {
+      ++i;
+      continue;
+    }
+    if (in_quotes || !IsSkillMentionStart(text, i)) {
+      ++i;
+      continue;
+    }
+    const std::size_t end = ScanSkillNameEnd(text, i);
+    if (IsQuotedSkillMention(text, i, end)) {
+      i = end;
+      continue;
+    }
+    const std::string_view name = text.substr(i + 1, end - (i + 1));
+    if (!name.empty() &&
+        std::ranges::any_of(
+            skills, [&](const auto& opt) { return opt.name == name; }) &&
+        std::ranges::find(out, name) == out.end()) {
+      out.emplace_back(name);
+    }
+    i = end;
+  }
+  return out;
 }
 
 namespace {

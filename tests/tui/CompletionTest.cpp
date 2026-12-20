@@ -15,6 +15,7 @@ using pike::tui::CompleteFilePaths;
 using pike::tui::CompletionItem;
 using pike::tui::CompletionRequest;
 using pike::tui::DetectCompletion;
+using pike::tui::ExtractSkillMentions;
 using pike::tui::FileSearchLimits;
 using pike::tui::FormatCompletionInsertion;
 
@@ -251,4 +252,97 @@ TEST_CASE("CompleteFilePaths: '../' lists parent directory entries") {
   REQUIRE(dir_pos != inserts.end());
   REQUIRE(file_pos != inserts.end());
   CHECK(dir_pos < file_pos);
+}
+
+TEST_CASE("DetectCompletion and CompleteSkills: '$' triggers skill picker") {
+  using pike::tui::CompleteSkills;
+  using pike::tui::SkillCompletionOption;
+
+  SUBCASE("bare '$' and '$query' trigger kSkill") {
+    const auto bare = DetectCompletion("$", 1);
+    REQUIRE(bare.has_value());
+    CHECK(bare->kind == CompletionRequest::Kind::kSkill);
+    CHECK(bare->token == "$");
+    CHECK(bare->replace_begin == 0U);
+    CHECK(bare->replace_end == 1U);
+
+    const auto mid = DetectCompletion("please ($tri)", 12);
+    REQUIRE(mid.has_value());
+    CHECK(mid->kind == CompletionRequest::Kind::kSkill);
+    CHECK(mid->token == "$tri");
+    CHECK(mid->replace_begin == 8U);
+    CHECK(mid->replace_end == 12U);
+  }
+
+  SUBCASE(
+      "ignores mid-word '$', '$$', quoted '$', closed mentions, and bash "
+      "mode") {
+    CHECK_FALSE(DetectCompletion("foo$bar", 7).has_value());
+    CHECK_FALSE(DetectCompletion("$$pid", 5).has_value());
+    CHECK_FALSE(DetectCompletion("\"$HOME\"", 6).has_value());
+    CHECK_FALSE(DetectCompletion("'$why'", 6).has_value());
+    CHECK_FALSE(DetectCompletion("`$why`", 6).has_value());
+    const std::string cjk_quoted = "“$why”";
+    CHECK_FALSE(DetectCompletion(cjk_quoted, cjk_quoted.size()).has_value());
+    CHECK_FALSE(DetectCompletion("$why:", 5).has_value());
+    const auto before_colon = DetectCompletion("$why:", 4);
+    REQUIRE(before_colon.has_value());
+    CHECK(before_colon->kind == CompletionRequest::Kind::kSkill);
+    CHECK_FALSE(DetectCompletion("!echo $tri", 10).has_value());
+
+    const std::string cjk = "项目的$tri";
+    const auto cjk_req = DetectCompletion(cjk, cjk.size());
+    REQUIRE(cjk_req.has_value());
+    CHECK(cjk_req->kind == CompletionRequest::Kind::kSkill);
+    CHECK(cjk_req->token == "$tri");
+    CHECK(cjk_req->replace_begin == std::string_view("项目的").size());
+  }
+
+  SUBCASE("FormatCompletionInsertion keeps $skill inline with trailing space") {
+    const CompletionRequest req{CompletionRequest::Kind::kSkill, "$tri", 8, 12,
+                                false};
+    const auto ins =
+        FormatCompletionInsertion(req, CompletionItem{"$triage", "triage"});
+    CHECK(ins.text == "$triage ");
+    CHECK(ins.cursor_offset == ins.text.size());
+  }
+
+  SUBCASE("ExtractSkillMentions resolves inline $skill and leaves $VAR alone") {
+    const std::vector<SkillCompletionOption> skills = {
+        {"why", "Why helper"},
+        {"how", "How helper"},
+    };
+    CHECK(ExtractSkillMentions("请给出这个项目的 $why & $how", skills) ==
+          std::vector<std::string>{"why", "how"});
+    CHECK(ExtractSkillMentions("项目的$why，再看$how", skills) ==
+          std::vector<std::string>{"why", "how"});
+    CHECK(ExtractSkillMentions("$how then $why and $how", skills) ==
+          std::vector<std::string>{"how", "why"});
+    CHECK(ExtractSkillMentions("explain $why: please", skills) ==
+          std::vector<std::string>{"why"});
+    CHECK(
+        ExtractSkillMentions("\"$why\" '$why' `$why` “$why”", skills).empty());
+    CHECK(ExtractSkillMentions("don't $why", skills) ==
+          std::vector<std::string>{"why"});
+    CHECK(ExtractSkillMentions("check $PATH and $UNKNOWN", skills).empty());
+    CHECK(ExtractSkillMentions("foo$why $$why \"$why\"", skills).empty());
+    CHECK(ExtractSkillMentions("!echo $why", skills).empty());
+  }
+
+  SUBCASE("CompleteSkills fuzzy-matches names and ignores unmatched $VAR") {
+    const std::vector<SkillCompletionOption> skills = {
+        {"triage", "Triage helper"},
+        {"code-review", "Review changes"},
+    };
+    const auto all = CompleteSkills("$", skills);
+    CHECK(HasInsert(all, "triage"));
+    CHECK(HasInsert(all, "code-review"));
+
+    const auto matched = CompleteSkills("$rev", skills);
+    REQUIRE(matched.size() == 1U);
+    CHECK(matched[0].insert == "code-review");
+    CHECK(matched[0].label == "$code-review  Review changes");
+
+    CHECK(CompleteSkills("$PATH", skills).empty());
+  }
 }
