@@ -2213,6 +2213,13 @@ struct OpenAiResponsesTraits {
   static std::vector<pike::HttpHeader> ExtraHeaders(
       const InferenceRequest& req, const detail::ProtocolAdapterConfig& cfg) {
     std::vector<pike::HttpHeader> extra;
+    if (cfg.openai_codex) {
+      extra.push_back({"originator", "pike"});
+      extra.push_back({"OpenAI-Beta", "responses=experimental"});
+      if (!cfg.oauth_account_id.empty()) {
+        extra.push_back({"chatgpt-account-id", cfg.oauth_account_id});
+      }
+    }
     if (req.session_id.empty()) return extra;
     auto has_override = [&](std::string_view name) {
       return std::ranges::any_of(cfg.extra_headers, [&](const auto& kv) {
@@ -2226,6 +2233,14 @@ struct OpenAiResponsesTraits {
       extra.push_back({"x-client-request-id", req.session_id});
     }
     return extra;
+  }
+
+  static std::string BuildUrl(const InferenceRequest&,
+                              const detail::ProtocolAdapterConfig& cfg,
+                              const detail::ProtocolSpec& spec) {
+    if (cfg.openai_codex) return cfg.base_url + "/responses";
+    return detail::BuildEndpointUrl(cfg.base_url, spec.default_base_url,
+                                    spec.version_prefix, spec.stream_path);
   }
 
   static pike::Result<std::string> EncodeRequest(

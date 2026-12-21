@@ -1996,7 +1996,7 @@ void TuiController::ProviderOAuthStart(const std::string& name,
             self->Render();
           },
       .on_complete =
-          [weak, name,
+          [weak, name, device_code,
            announce_auto_model](pike::Result<pike::ai::OAuthLoginOutcome> res) {
             auto* self = weak.Get();
             if (!self || self->exit_requested_) return;
@@ -2018,6 +2018,14 @@ void TuiController::ProviderOAuthStart(const std::string& name,
               self->SetPersistentStatus(ResultMessage(saved.error()));
               self->overlays_.FailProviderOAuth(saved.error().message);
               self->Render();
+              return;
+            }
+            if (device_code && name == "openai") {
+              self->provider_unreachable_reasons_.erase(name);
+              self->provider_probe_notes_[name] = "Codex device flow";
+              self->FinishProviderOverlayUpdate(
+                  "Signed in to " + name + " \u00b7 Codex device flow",
+                  ThemeToken::kSuccess);
               return;
             }
             self->ProbeSavedProvider(

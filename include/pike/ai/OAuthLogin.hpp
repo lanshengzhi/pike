@@ -23,6 +23,7 @@ enum class OAuthFlowKind : std::uint8_t {
   kNone = 0,
   kPkceBrowser,
   kOpenRouterPkce,
+  kOpenAiDeviceCode,
   kDeviceCode,
 };
 
@@ -54,7 +55,7 @@ struct OAuthLoginOptions {
   std::optional<std::string> client_id{};
   std::optional<std::string> scope{};
   std::optional<std::uint16_t> callback_port{};
-  std::chrono::milliseconds timeout{std::chrono::seconds{300}};
+  std::chrono::milliseconds timeout{std::chrono::minutes{15}};
 };
 
 struct OAuthLoginOutcome {
@@ -69,7 +70,7 @@ struct OAuthLoginCallbacks {
   std::function<void(std::string_view authorize_url,
                      std::string_view redirect_uri)>
       on_authorize_url{};
-  // Invoked for RFC 8628 Device Code flows once user verification info arrives.
+  // Invoked for device code flows once user verification info arrives.
   std::function<void(std::string_view verification_uri,
                      std::string_view user_code)>
       on_device_code{};
@@ -83,7 +84,7 @@ struct OAuthLoginCallbacks {
 // Non-blocking, EventLoop-driven OAuth login controller shared by CLI
 // (`pike provider login --oauth`) and TUI (`/login`). Supports browser PKCE
 // with loopback callback + manual URL/code paste, OpenRouter PKCE key
-// exchange, and RFC 8628 Device Code polling with cooperative cancellation.
+// exchange, and device code polling with cooperative cancellation.
 class OAuthLoginSession {
  public:
   OAuthLoginSession(pike::EventLoop& loop, pike::HttpClient& http);

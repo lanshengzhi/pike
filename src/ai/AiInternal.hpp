@@ -125,6 +125,8 @@ struct ProtocolAdapterConfig {
   bool require_api_key{true};
   RouteAuthMode auth_mode{RouteAuthMode::kStaticApiKey};
   bool is_subscription{false};
+  bool openai_codex{false};
+  std::string oauth_account_id{};
   std::string anthropic_version{"2023-06-01"};
   std::map<std::string, std::string> extra_headers{};
   std::optional<ModelPricing> pricing{};

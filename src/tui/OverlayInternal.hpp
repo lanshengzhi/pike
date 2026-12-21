@@ -169,6 +169,7 @@ struct OverlayRenderCtx {
   const Theme& theme;
   int screen_w{0};
   int screen_h{0};
+  bool hyperlinks{false};
   const KeybindingsManager* kb{nullptr};
 };
 

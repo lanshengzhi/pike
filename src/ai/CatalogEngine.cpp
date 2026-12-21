@@ -886,6 +886,50 @@ std::vector<ModelInfo> CatalogEngine::AssembleProviderModels(
           provider_name, {}, &decls[i], nullptr, MetadataProvenance::kUnknown));
     }
   }
+  if (out.empty() && IsOpenAiCodexOAuthRoute(route)) {
+    static const std::vector<DeclaredModelEntry> kCodexFallback = [] {
+      const std::vector<ThinkingLevel> reasoning = {
+          ThinkingLevel::kMinimal, ThinkingLevel::kLow,
+          ThinkingLevel::kMedium, ThinkingLevel::kHigh,
+          ThinkingLevel::kXHigh};
+      std::vector<DeclaredModelEntry> models;
+      for (const auto& [id, name, context_window] :
+           std::initializer_list<
+               std::tuple<std::string_view, std::string_view, std::int64_t>>{
+               {"gpt-5.6-luna", "GPT-5.6 Luna", 272000},
+               {"gpt-5.6-sol", "GPT-5.6 Sol", 272000},
+               {"gpt-5.6-terra", "GPT-5.6 Terra", 272000},
+               {"gpt-6-astra", "GPT-6 Astra", 272000},
+               {"gpt-6-luna", "GPT-6 Luna", 272000},
+               {"gpt-6-sol", "GPT-6 Sol", 272000},
+               {"gpt-6.1-sol", "GPT-6.1 Sol", 500000},
+               {"gpt-6.1-terra", "GPT-6.1 Terra", 500000},
+               {"gpt-6.3-astra", "GPT-6.3 Astra", 272000},
+               {"gpt-6.2-astra", "GPT-6.2 Astra", 272000},
+               {"gpt-6.2-sol", "GPT-6.2 Sol", 500000}}) {
+        const bool no_minimal = id == "gpt-6.3-astra";
+        models.push_back({
+            .id = std::string{id},
+            .name = std::string{name},
+            .context_window = context_window,
+            .max_output_tokens = 128000,
+            .input_modalities = {InputModality::kText, InputModality::kImage},
+            .reasoning_levels = no_minimal
+                                 ? std::vector<ThinkingLevel>{
+                                       ThinkingLevel::kLow,
+                                       ThinkingLevel::kMedium,
+                                       ThinkingLevel::kHigh,
+                                       ThinkingLevel::kXHigh}
+                                 : reasoning});
+      }
+      return models;
+    }();
+    out.reserve(kCodexFallback.size());
+    for (const auto& model : kCodexFallback) {
+      out.push_back(catalog_detail::ResolveModelFromTiers(
+          provider_name, {}, &model, nullptr, MetadataProvenance::kDeclared));
+    }
+  }
   return out;
 }
 
@@ -900,7 +944,6 @@ std::vector<ModelInfo> CatalogEngine::ReadyModels() const {
   }
   return out;
 }
-
 std::vector<ModelInfo> CatalogEngine::ModelsForProvider(
     std::string_view name, bool include_unready) const {
   const auto route = EffectiveRoute(name);
@@ -1048,6 +1091,13 @@ void CatalogEngine::PlanRefreshTarget(
     results.push_back({.provider = name,
                        .outcome = ProviderRefreshOutcome::kSkippedNotReady,
                        .error_message = auth.missing_hint});
+    return;
+  }
+  if (IsOpenAiCodexOAuthRoute(*route)) {
+    results.push_back({
+        .provider = name,
+        .outcome = ProviderRefreshOutcome::kSkippedFresh,
+        .model_count = AssembleProviderModels(name, *route).size()});
     return;
   }
   const std::string ep = catalog_detail::ResolveModelsEndpointUrl(*route);

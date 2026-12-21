@@ -1226,13 +1226,21 @@ struct ModelRuntime::Impl {
     detail::ProtocolAdapterConfig cfg{
         .provider_name = resolved.provider,
         .base_url =
-            route->base_url.empty()
-                ? std::string{DefaultBaseUrlForProtocol(*route->protocol)}
-                : route->base_url,
+            route->stored_oauth.has_value() &&
+                    IsOpenAiCodexOAuthCredential(*route->stored_oauth)
+                ? "https://chatgpt.com/backend-api"
+                : (route->base_url.empty()
+                       ? std::string{DefaultBaseUrlForProtocol(*route->protocol)}
+                       : route->base_url),
         .api_key = auth.api_key,
         .require_api_key = auth.required,
         .auth_mode = auth.auth_mode,
         .is_subscription = auth.is_subscription,
+        .openai_codex = route->stored_oauth.has_value() &&
+                        IsOpenAiCodexOAuthCredential(*route->stored_oauth),
+        .oauth_account_id = route->stored_oauth.has_value()
+                               ? route->stored_oauth->account_id
+                               : std::string{},
         .extra_headers =
             pike::config::ResolveConfigHeaders(route->extra_headers),
         .pricing =

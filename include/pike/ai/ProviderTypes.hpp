@@ -116,7 +116,14 @@ struct OAuthCredentialData {
   bool operator==(const OAuthCredentialData&) const = default;
 };
 
-// Returns true when `token` carries an Anthropic OAuth access-token prefix
+[[nodiscard]] inline bool IsOpenAiCodexOAuthCredential(
+    const OAuthCredentialData& credential) noexcept {
+  return credential.is_subscription &&
+         credential.token_endpoint.find("/api/accounts/oauth/token") ==
+             std::string::npos &&
+         credential.scope == "openid profile email offline_access";
+}
+
 // (`sk-ant-oat...`), which must be sent as `Authorization: Bearer` instead of
 // `x-api-key`.
 [[nodiscard]] inline bool IsAnthropicOAuthToken(
@@ -152,6 +159,13 @@ struct ProviderRouteConfig {
   bool is_subscription{false};
   std::optional<OAuthCredentialData> stored_oauth{};
 };
+
+[[nodiscard]] inline bool IsOpenAiCodexOAuthRoute(
+    const ProviderRouteConfig& route) noexcept {
+  return route.protocol == ProviderProtocol::kOpenAiResponses &&
+         route.stored_oauth.has_value() &&
+         IsOpenAiCodexOAuthCredential(*route.stored_oauth);
+}
 
 enum class ProviderAuthMode : std::uint8_t {
   kStoredKey = 0,

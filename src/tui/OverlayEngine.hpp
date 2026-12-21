@@ -683,7 +683,8 @@ class OverlayEngine {
   [[nodiscard]] std::optional<OverlaySpec> BuildModalOverlay(
       const pike::session::ReadModelBase& base, const Theme& theme,
       int screen_width, int screen_height,
-      const KeybindingsManager* keybindings = nullptr);
+      const KeybindingsManager* keybindings = nullptr,
+      bool hyperlinks_enabled = false);
   void AppendCompletionDock(std::vector<std::string>& dock, const Theme& theme,
                             int width, int rows, int visible_lines) const;
   [[nodiscard]] OverlayKeyResult HandleKey(

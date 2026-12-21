@@ -1,4 +1,5 @@
 #include "TestDsl.hpp"
+#include "pike/ai/OAuthLogin.hpp"
 #include "pike/cli/PrintMode.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/tui/TuiApp.hpp"
@@ -944,6 +945,7 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
   SUBCASE(
       "native TUI OAuth: PKCE callback, manual paste, Esc cancel, device "
       "code") {
+    ScopedEnv hyperlinks{"PIKE_HYPERLINKS", "1"};
     TuiHarness h{TuiHarness::LiveTag{}};
     ScopedEnv no_browser{"PIKE_OAUTH_NO_BROWSER", "1"};
     ScopedEnv cb_port{"PIKE_OAUTH_CALLBACK_PORT", "0"};
@@ -952,6 +954,10 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
     std::size_t or_key_hits = 0;
     std::size_t device_code_hits = 0;
     std::size_t device_poll_hits = 0;
+    std::size_t openai_device_code_hits = 0;
+    std::size_t openai_device_poll_hits = 0;
+    std::size_t openai_token_hits = 0;
+    std::size_t openai_models_hits = 0;
     testing::LoopbackHttpServer srv{
         h.channel->Loop(),
         [&](std::string_view req) -> testing::HttpResponseScript {
@@ -989,6 +995,46 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
             return JsonResponse(R"({"error":"unauthorized"})", 401, {},
                                 "Unauthorized");
           }
+          if (p.method == "POST" &&
+              p.target.ends_with("/api/accounts/deviceauth/usercode")) {
+            ++openai_device_code_hits;
+            CHECK(p.Header("content-type") == "application/json");
+            CHECK(p.body.find("\"client_id\":\"app_EMoamEEZ73f0CkXaXp7hrann\"") !=
+                  std::string::npos);
+            CHECK(p.body.find("scope") == std::string::npos);
+            return JsonResponse(
+                R"({"device_auth_id":"openai-device-auth-1","user_code":"WXYZ-9876","interval":1,"expires_in":60})");
+          }
+          if (p.method == "POST" &&
+              p.target.ends_with("/api/accounts/deviceauth/token")) {
+            ++openai_device_poll_hits;
+            CHECK(p.Header("content-type") == "application/json");
+            CHECK(p.body.find("openai-device-auth-1") != std::string::npos);
+            CHECK(p.body.find("WXYZ-9876") != std::string::npos);
+            if (openai_device_poll_hits == 1) {
+              return JsonResponse(
+                  R"({"error":"deviceauth_authorization_pending"})", 403,
+                                  {}, "Forbidden");
+            }
+            return JsonResponse(
+                R"({"authorization_code":"openai-auth-code","code_challenge":"openai-challenge","code_verifier":"openai-verifier"})");
+          }
+          if (p.method == "POST" && p.target == "/oauth/openai-token") {
+            ++openai_token_hits;
+            CHECK(p.body.find("grant_type=authorization_code") !=
+                  std::string::npos);
+            CHECK(p.body.find("client_id=app_EMoamEEZ73f0CkXaXp7hrann") !=
+                  std::string::npos);
+            CHECK(p.body.find("code=openai-auth-code") != std::string::npos);
+            CHECK(p.body.find("code_verifier=openai-verifier") !=
+                  std::string::npos);
+            CHECK(p.body.find("redirect_uri=http%3A%2F%2F") !=
+                  std::string::npos);
+            CHECK(p.body.find("deviceauth%2Fcallback") !=
+                  std::string::npos);
+            return JsonResponse(
+                R"({"access_token":"eyJhbGciOiJub25lIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1vcGVuYWkifX0.sig","refresh_token":"ref-openai","expires_in":3600})");
+          }
           if (p.method == "POST" && p.target == "/oauth/device/code") {
             ++device_code_hits;
             return JsonResponse(
@@ -1001,6 +1047,16 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
             }
             return JsonResponse(
                 R"({"access_token":"tok-gh-copilot","token_type":"bearer","scope":"read:user"})");
+          }
+          if (p.method == "GET" && p.target == "/openai/v1/models") {
+            ++openai_models_hits;
+            if (p.Header("authorization") ==
+                "Bearer eyJhbGciOiJub25lIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1vcGVuYWkifX0.sig") {
+              return JsonResponse(
+                  R"({"data":[{"id":"openai-oauth-model","context_length":128000}]})");
+            }
+            return JsonResponse(R"({"error":"unauthorized"})", 401, {},
+                                "Unauthorized");
           }
           if (p.method == "GET" && p.target == "/gh/v1/models") {
             if (p.Header("authorization") == "Bearer tok-gh-copilot") {
@@ -1035,6 +1091,13 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
                 .has_value());
     REQUIRE(h.channel->Models()
                 .Providers()
+                .Add({.name = "openai",
+                      .base_url = srv.BaseUrl() + "/openai/v1",
+                      .protocol = ai::ProviderProtocol::kOpenAiResponses,
+                      .allow_insecure_http = true})
+                .has_value());
+    REQUIRE(h.channel->Models()
+                .Providers()
                 .Add({.name = "github-copilot",
                       .base_url = srv.BaseUrl() + "/gh/v1",
                       .protocol = ai::ProviderProtocol::kOpenAiChatCompletions,
@@ -1046,15 +1109,27 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
     // 1. Anthropic PKCE: Esc cancel -> retry -> invalid manual paste keeps
     //    session alive -> valid manual paste completes OAuth & shows [oauth].
     {
-      ScopedEnv auth_url{"PIKE_OAUTH_AUTHORIZE_URL",
-                         "https://claude.example/authorize"};
+      const std::string long_authorize_base =
+          "https://claude.example/authorize/" + std::string(160, 'x');
+      ScopedEnv auth_url{"PIKE_OAUTH_AUTHORIZE_URL", long_authorize_base};
       ScopedEnv tok_url{"PIKE_OAUTH_TOKEN_URL",
                         srv.BaseUrl() + "/oauth/anth-token"};
       h.SubmitLine("/login anth");
       Has(h.vt, {"Login: anthropic", "Sign in with Claude Pro/Max"});
       h.Type("\r");
-      Has(h.vt, {"Sign in: anthropic", "Open in browser:",
-                 "https://claude.example/authorize", "Code/URL:"});
+      Has(h.vt, {"Sign in: anthropic", "Open in browser:", "Code/URL:"});
+      const std::string auth_link_prefix = "\x1b]8;;" + long_authorize_base;
+      const std::string raw_auth_output = h.vt.RawOutput();
+      const std::size_t auth_link_pos = raw_auth_output.find(auth_link_prefix);
+      REQUIRE(auth_link_pos != std::string::npos);
+      const std::size_t auth_link_end = raw_auth_output.find('\x07', auth_link_pos);
+      REQUIRE(auth_link_end != std::string::npos);
+      const std::string auth_target = raw_auth_output.substr(
+          auth_link_pos + 5, auth_link_end - auth_link_pos - 5);
+      CHECK(auth_target.starts_with(long_authorize_base));
+      CHECK(auth_target.find("response_type=code") != std::string::npos);
+      CHECK(auth_target.find('\n') == std::string::npos);
+
 
       // Esc cancels OAuth and returns cleanly to auth method picker.
       h.Type("\x1b[27u");
@@ -1169,10 +1244,54 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
       CHECK(st->auth_mode == ai::RouteAuthMode::kOAuthBearer);
       h.Type("\x1b[27u");
 
-      // /logout lists all three stored providers (OAuth + API key).
+      // 4. OpenAI's device flow uses JSON device endpoints, then exchanges
+      // the returned authorization code through the OAuth token endpoint.
+      {
+        const std::string openai_auth_prefix =
+            std::string{"/"} + std::string(96, 'x');
+        ScopedEnv dc_url_openai{
+            "PIKE_OAUTH_DEVICE_CODE_URL",
+            srv.BaseUrl() + openai_auth_prefix +
+                "/api/accounts/deviceauth/usercode"};
+        ScopedEnv tok_url_openai{
+            "PIKE_OAUTH_TOKEN_URL", srv.BaseUrl() + "/oauth/openai-token"};
+        h.vt.ClearRawOutput();
+        h.SubmitLine("/login openai");
+        h.Type("\x1b[B\r");
+        REQUIRE(h.WaitUntil([&] {
+          return h.vt.Contains("Sign in: openai") &&
+                 h.vt.Contains("WXYZ-9876") &&
+                 h.vt.Contains("/codex/device");
+        }));
+        const std::string expected_device_link =
+            "\x1b]8;;" + srv.BaseUrl() + openai_auth_prefix +
+            "/codex/device\x07";
+        CHECK(h.vt.RawOutput().find(expected_device_link) !=
+              std::string::npos);
+        REQUIRE(h.WaitUntil([&] {
+          return h.vt.Contains("Signed in to openai") &&
+                 h.vt.Contains("ready \u00b7 11 models") &&
+                 h.vt.Contains("[oauth]");
+        }));
+        CHECK(openai_device_code_hits == 1);
+        CHECK(openai_device_poll_hits >= 2);
+        CHECK(openai_token_hits == 1);
+        CHECK(openai_models_hits == 0);
+        const auto openai_st =
+            h.channel->Models().Catalog().FindProvider("openai");
+        REQUIRE(openai_st.has_value());
+        CHECK(openai_st->ready);
+        CHECK(openai_st->has_stored_key);
+        CHECK(openai_st->auth_mode == ai::RouteAuthMode::kOAuthBearer);
+        CHECK(openai_st->model_count == 11);
+        h.Type("\x1b[27u");
+      }
+
+      // /logout lists all four stored providers.
       h.SubmitLine("/logout");
       Has(h.vt,
-          {"Logout provider", "anthropic", "github-copilot", "openrouter"});
+          {"Logout provider", "anthropic", "github-copilot", "openai",
+           "openrouter"});
       h.Type("\x1b[27u");
     }
   }
@@ -2934,4 +3053,403 @@ TEST_CASE(
     CHECK(h.vt.Contains("● ▸ Thinking"));
     CHECK_FALSE(h.vt.Contains("THINK-STEP-30"));
   }
+}
+
+namespace {
+
+using pike::ai::OAuthLoginCallbacks;
+using pike::ai::OAuthLoginOptions;
+using pike::ai::OAuthLoginOutcome;
+using pike::ai::OAuthLoginSession;
+using pike::testing::LoopbackHttpServer;
+using pike::test::PumpUntil;
+using pike::test::sse::JsonResponse;
+using pike::testing::ParseRecordedRequest;
+using pike::testing::HttpResponseScript;
+
+OAuthLoginOptions OpenAiTestOptions(const std::string& base_url,
+                                    std::chrono::milliseconds timeout = 2s) {
+  OAuthLoginOptions options;
+  options.no_browser = true;
+  options.device_code = true;
+  options.device_code_url =
+      base_url + "/api/accounts/deviceauth/usercode";
+  options.token_url = base_url + "/oauth/token";
+  options.timeout = timeout;
+  return options;
+}
+
+struct OAuthTestCompletion {
+  bool done{false};
+  std::optional<OAuthLoginOutcome> outcome{};
+  std::optional<pike::Error> error{};
+
+  void operator()(pike::Result<OAuthLoginOutcome> result) {
+    if (result.has_value())
+      outcome.emplace(std::move(*result));
+    else
+      error.emplace(std::move(result.error()));
+    done = true;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") {
+  SUBCASE("rejects a missing or malformed interval") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+    std::size_t poll_hits = 0;
+    LoopbackHttpServer server{
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          const auto request = ParseRecordedRequest(raw);
+          if (request.target == "/api/accounts/deviceauth/usercode") {
+            return JsonResponse(
+                R"({"device_auth_id":"device-1","user_code":"ABCD-1234","interval":"not-a-number"})");
+          }
+          if (request.target == "/api/accounts/deviceauth/token") {
+            ++poll_hits;
+            return JsonResponse(R"({"error":"unexpected"})", 500, {},
+                                "Error");
+          }
+          return JsonResponse(R"({"error":"not found"})", 404, {},
+                              "Not Found");
+        }};
+    REQUIRE(server.ok());
+
+    OAuthLoginSession session{loop, http};
+    OAuthTestCompletion completion;
+    OAuthLoginCallbacks callbacks;
+    callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+      completion(std::move(r));
+    };
+    session.Start("openai", OpenAiTestOptions(server.BaseUrl()),
+                  std::move(callbacks));
+
+    REQUIRE(PumpUntil(loop, [&] { return completion.done; }));
+    REQUIRE(completion.error.has_value());
+    CHECK(completion.error->code == pike::ErrorCode::kParseError);
+    CHECK(poll_hits == 0);
+  }
+
+  SUBCASE("rejects malformed device code JSON") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+    std::size_t poll_hits = 0;
+    LoopbackHttpServer server{
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          const auto request = ParseRecordedRequest(raw);
+          if (request.target == "/api/accounts/deviceauth/usercode")
+            return JsonResponse("{", 200, {}, "OK");
+          if (request.target == "/api/accounts/deviceauth/token") {
+            ++poll_hits;
+            return JsonResponse(R"({"error":"unexpected"})", 500, {},
+                                "Error");
+          }
+          return JsonResponse(R"({"error":"not found"})", 404, {},
+                              "Not Found");
+        }};
+    REQUIRE(server.ok());
+
+    OAuthLoginSession session{loop, http};
+    OAuthTestCompletion completion;
+    OAuthLoginCallbacks callbacks;
+    callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+      completion(std::move(r));
+    };
+    session.Start("openai", OpenAiTestOptions(server.BaseUrl()),
+                  std::move(callbacks));
+
+    REQUIRE(PumpUntil(loop, [&] { return completion.done; }));
+    REQUIRE(completion.error.has_value());
+    CHECK(completion.error->code == pike::ErrorCode::kParseError);
+    CHECK(poll_hits == 0);
+  }
+
+  SUBCASE("treats HTTP 404 device token responses as pending") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+    std::size_t poll_hits = 0;
+    LoopbackHttpServer server{
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          const auto request = ParseRecordedRequest(raw);
+          if (request.target == "/api/accounts/deviceauth/usercode") {
+            return JsonResponse(
+                R"({"device_auth_id":"device-1","user_code":"ABCD-1234","interval":0})");
+          }
+          if (request.target == "/api/accounts/deviceauth/token") {
+            ++poll_hits;
+            return JsonResponse(R"({"error":"not_found"})", 404, {},
+                                "Not Found");
+          }
+          return JsonResponse(R"({"error":"not found"})", 404, {},
+                              "Not Found");
+        }};
+    REQUIRE(server.ok());
+
+    OAuthLoginSession session{loop, http};
+    OAuthTestCompletion completion;
+    OAuthLoginCallbacks callbacks;
+    callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+      completion(std::move(r));
+    };
+    session.Start("openai", OpenAiTestOptions(server.BaseUrl(), 30ms),
+                  std::move(callbacks));
+
+    REQUIRE(PumpUntil(loop, [&] { return completion.done; }, 500ms));
+    REQUIRE(completion.error.has_value());
+    CHECK(completion.error->code == pike::ErrorCode::kTimeout);
+    CHECK(poll_hits >= 1);
+  }
+
+  SUBCASE("reports when device code login is unavailable") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+    LoopbackHttpServer server{
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          const auto request = ParseRecordedRequest(raw);
+          if (request.target == "/api/accounts/deviceauth/usercode") {
+            return JsonResponse(R"({"error":"not_found"})", 404, {},
+                                "Not Found");
+          }
+          return JsonResponse(R"({"error":"not found"})", 404, {},
+                              "Not Found");
+        }};
+    REQUIRE(server.ok());
+
+    OAuthLoginSession session{loop, http};
+    OAuthTestCompletion completion;
+    OAuthLoginCallbacks callbacks;
+    callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+      completion(std::move(r));
+    };
+    session.Start("openai", OpenAiTestOptions(server.BaseUrl()),
+                  std::move(callbacks));
+
+    REQUIRE(PumpUntil(loop, [&] { return completion.done; }));
+    REQUIRE(completion.error.has_value());
+    CHECK(completion.error->code == pike::ErrorCode::kAuthError);
+    CHECK(completion.error->message.find("not enabled") != std::string::npos);
+  }
+
+  SUBCASE("keeps error diagnostics to a safe error code") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+    LoopbackHttpServer server{
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          const auto request = ParseRecordedRequest(raw);
+          if (request.target == "/api/accounts/deviceauth/usercode") {
+            return JsonResponse(
+                R"({"error":"invalid_client","error_description":"device_auth_id=secret-code"})",
+                400, {}, "Bad Request");
+          }
+          return JsonResponse(R"({"error":"not found"})", 404, {},
+                              "Not Found");
+        }};
+    REQUIRE(server.ok());
+
+    OAuthLoginSession session{loop, http};
+    OAuthTestCompletion completion;
+    OAuthLoginCallbacks callbacks;
+    callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+      completion(std::move(r));
+    };
+    session.Start("openai", OpenAiTestOptions(server.BaseUrl()),
+                  std::move(callbacks));
+
+    REQUIRE(PumpUntil(loop, [&] { return completion.done; }));
+    REQUIRE(completion.error.has_value());
+    CHECK(completion.error->code == pike::ErrorCode::kAuthError);
+    CHECK(completion.error->message.find("invalid_client") !=
+          std::string::npos);
+    CHECK(completion.error->message.find("secret-code") == std::string::npos);
+  }
+
+  SUBCASE("does not treat a successful HTTP slow_down body as pending") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+    std::size_t poll_hits = 0;
+    LoopbackHttpServer server{
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          const auto request = ParseRecordedRequest(raw);
+          if (request.target == "/api/accounts/deviceauth/usercode") {
+            return JsonResponse(
+                R"({"device_auth_id":"device-1","user_code":"ABCD-1234","interval":0})");
+          }
+          if (request.target == "/api/accounts/deviceauth/token") {
+            ++poll_hits;
+            return JsonResponse(R"({"error":"slow_down"})");
+          }
+          return JsonResponse(R"({"error":"not found"})", 404, {},
+                              "Not Found");
+        }};
+    REQUIRE(server.ok());
+
+    OAuthLoginSession session{loop, http};
+    OAuthTestCompletion completion;
+    OAuthLoginCallbacks callbacks;
+    callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+      completion(std::move(r));
+    };
+    session.Start("openai", OpenAiTestOptions(server.BaseUrl()),
+                  std::move(callbacks));
+
+    REQUIRE(PumpUntil(loop, [&] { return completion.done; }));
+    REQUIRE(completion.error.has_value());
+    CHECK(completion.error->code == pike::ErrorCode::kParseError);
+    CHECK(poll_hits == 1);
+  }
+
+  SUBCASE("fails an explicit denial returned with HTTP 400") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+    std::size_t poll_hits = 0;
+    LoopbackHttpServer server{
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          const auto request = ParseRecordedRequest(raw);
+          if (request.target == "/api/accounts/deviceauth/usercode") {
+            return JsonResponse(
+                R"({"device_auth_id":"device-1","user_code":"ABCD-1234","interval":0})");
+          }
+          if (request.target == "/api/accounts/deviceauth/token") {
+            ++poll_hits;
+            return JsonResponse(R"({"error":"access_denied"})", 400, {},
+                                "Forbidden");
+          }
+          return JsonResponse(R"({"error":"not found"})", 404, {},
+                              "Not Found");
+        }};
+    REQUIRE(server.ok());
+
+    OAuthLoginSession session{loop, http};
+    OAuthTestCompletion completion;
+    OAuthLoginCallbacks callbacks;
+    callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+      completion(std::move(r));
+    };
+    session.Start("openai", OpenAiTestOptions(server.BaseUrl()),
+                  std::move(callbacks));
+
+    REQUIRE(PumpUntil(loop, [&] { return completion.done; }));
+    REQUIRE(completion.error.has_value());
+    CHECK(completion.error->code == pike::ErrorCode::kAuthError);
+    CHECK(completion.error->message.find("access_denied") !=
+          std::string::npos);
+    CHECK(poll_hits == 1);
+  }
+
+  SUBCASE("requires refresh token and expiry in the exchange response") {
+    EventLoop loop;
+    HttpClient http = HttpClient::CreateUntraced(loop);
+    std::size_t exchange_hits = 0;
+    LoopbackHttpServer server{
+        loop, [&](std::string_view raw) -> HttpResponseScript {
+          const auto request = ParseRecordedRequest(raw);
+          if (request.target == "/api/accounts/deviceauth/usercode") {
+            return JsonResponse(
+                R"({"device_auth_id":"device-1","user_code":"ABCD-1234","interval":0})");
+          }
+          if (request.target == "/api/accounts/deviceauth/token") {
+            return JsonResponse(
+                R"({"authorization_code":"auth-code","code_verifier":"verifier"})");
+          }
+          if (request.target == "/oauth/token") {
+            ++exchange_hits;
+            return JsonResponse(R"({"access_token":"access-only"})");
+          }
+          return JsonResponse(R"({"error":"not found"})", 404, {},
+                              "Not Found");
+        }};
+    REQUIRE(server.ok());
+
+    OAuthLoginSession session{loop, http};
+    OAuthTestCompletion completion;
+    OAuthLoginCallbacks callbacks;
+    callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+      completion(std::move(r));
+    };
+    session.Start("openai", OpenAiTestOptions(server.BaseUrl()),
+                  std::move(callbacks));
+
+    REQUIRE(PumpUntil(loop, [&] { return completion.done; }));
+    REQUIRE(completion.error.has_value());
+    CHECK(completion.error->code == pike::ErrorCode::kAuthError);
+    CHECK(exchange_hits == 1);
+  }
+}
+
+TEST_CASE("OAuthLoginSession: OpenAI device flow handles callback cancellation") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  std::size_t poll_hits = 0;
+  LoopbackHttpServer server{
+      loop, [&](std::string_view raw) -> HttpResponseScript {
+        const auto request = ParseRecordedRequest(raw);
+        if (request.target == "/api/accounts/deviceauth/usercode") {
+          return JsonResponse(
+              R"({"device_auth_id":"device-1","user_code":"ABCD-1234","interval":1})");
+        }
+        if (request.target == "/api/accounts/deviceauth/token") {
+          ++poll_hits;
+          return JsonResponse(R"({"error":"unexpected"})", 500, {},
+                              "Error");
+        }
+        return JsonResponse(R"({"error":"not found"})", 404, {},
+                            "Not Found");
+      }};
+  REQUIRE(server.ok());
+
+  OAuthLoginSession session{loop, http};
+  bool device_code_seen = false;
+  OAuthLoginCallbacks callbacks;
+  callbacks.on_device_code = [&](std::string_view,
+                                 std::string_view user_code) {
+    CHECK(user_code == "ABCD-1234");
+    device_code_seen = true;
+    session.Cancel();
+  };
+  session.Start("openai", OpenAiTestOptions(server.BaseUrl()),
+                std::move(callbacks));
+
+  REQUIRE(PumpUntil(loop, [&] { return device_code_seen; }));
+  CHECK_FALSE(session.Active());
+  CHECK_FALSE(PumpUntil(loop, [&] { return poll_hits > 0; }, 100ms));
+  CHECK(poll_hits == 0);
+}
+
+TEST_CASE("OAuthLoginSession: OpenAI slow_down timeout is bounded and diagnosed") {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  std::size_t poll_hits = 0;
+  LoopbackHttpServer server{
+      loop, [&](std::string_view raw) -> HttpResponseScript {
+        const auto request = ParseRecordedRequest(raw);
+        if (request.target == "/api/accounts/deviceauth/usercode") {
+          return JsonResponse(
+              R"({"device_auth_id":"device-1","user_code":"ABCD-1234","interval":0})");
+        }
+        if (request.target == "/api/accounts/deviceauth/token") {
+          ++poll_hits;
+          return JsonResponse(R"({"error":"slow_down"})", 400, {},
+                              "Error");
+        }
+        return JsonResponse(R"({"error":"not found"})", 404, {},
+                            "Not Found");
+      }};
+  REQUIRE(server.ok());
+
+  OAuthLoginSession session{loop, http};
+  OAuthTestCompletion completion;
+  OAuthLoginCallbacks callbacks;
+  callbacks.on_complete = [&completion](pike::Result<OAuthLoginOutcome> r) {
+    completion(std::move(r));
+  };
+  session.Start("openai", OpenAiTestOptions(server.BaseUrl(), 50ms),
+                std::move(callbacks));
+
+  REQUIRE(PumpUntil(loop, [&] { return completion.done; }, 500ms));
+  REQUIRE(completion.error.has_value());
+  CHECK(completion.error->message.find("slow_down") != std::string::npos);
+  CHECK(poll_hits >= 1);
+  CHECK(poll_hits <= 2);
 }

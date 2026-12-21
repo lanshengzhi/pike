@@ -2081,7 +2081,7 @@ void RenderProviderActionsBody(ProviderOverlay& p, ModalFrame& frame,
 }
 
 void RenderProviderOAuthBody(const ProviderOverlay& p, ModalFrame& frame,
-                             const Theme& t) {
+                             const Theme& t, bool hyperlinks_enabled) {
   if (p.oauth.is_device_code) {
     if (p.oauth.verification_uri.empty()) {
       frame.Row(t.Fg(ThemeToken::kAccent,
@@ -2093,8 +2093,11 @@ void RenderProviderOAuthBody(const ProviderOverlay& p, ModalFrame& frame,
       return;
     }
     frame.Muted("  1. Open this URL in any browser:");
-    frame.WrappedBlock(SanitizeUntrustedOneLine(p.oauth.verification_uri), 3,
-                       ThemeToken::kAccent);
+    const std::string verification_uri =
+        SanitizeUntrustedOneLine(p.oauth.verification_uri);
+    frame.WrappedBlock(
+        FormatHyperlink(verification_uri, verification_uri, hyperlinks_enabled),
+        3, ThemeToken::kAccent);
     frame.Blank();
     frame.Row("  " + t.Fg(ThemeToken::kMuted, "2. Enter code: ") +
               t.Bold(t.Fg(ThemeToken::kAccent,
@@ -2116,8 +2119,11 @@ void RenderProviderOAuthBody(const ProviderOverlay& p, ModalFrame& frame,
     return;
   }
   frame.Muted("  Open in browser:");
-  frame.WrappedBlock(SanitizeUntrustedOneLine(p.oauth.authorize_url), 5,
-                     ThemeToken::kAccent);
+  const std::string authorize_url =
+      SanitizeUntrustedOneLine(p.oauth.authorize_url);
+  frame.WrappedBlock(
+      FormatHyperlink(authorize_url, authorize_url, hyperlinks_enabled), 5,
+      ThemeToken::kAccent);
   frame.Blank();
   frame.WrappedBlock(
       SanitizeUntrustedOneLine(p.oauth.status_text.empty()
@@ -2188,7 +2194,7 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
           });
       break;
     case ProviderOverlayMode::kOAuthFlow:
-      RenderProviderOAuthBody(p, frame, t);
+      RenderProviderOAuthBody(p, frame, t, ctx.hyperlinks);
       break;
     case ProviderOverlayMode::kApiKeyInput:
       RenderProviderTextStep(frame,
@@ -3104,10 +3110,10 @@ void OverlayEngine::SetProviderError(
 std::optional<OverlaySpec> OverlayEngine::BuildModalOverlay(
     const pike::session::ReadModelBase& base, const Theme& theme,
     int screen_width, int screen_height,
-    const KeybindingsManager* keybindings) {
+    const KeybindingsManager* keybindings, bool hyperlinks_enabled) {
   if (!IsModalOpen()) return std::nullopt;
   const OverlayRenderCtx ctx{base, theme, screen_width, screen_height,
-                             keybindings};
+                             hyperlinks_enabled, keybindings};
   return std::visit(
       [&](auto& state) -> std::optional<OverlaySpec> {
         using T = std::decay_t<decltype(state)>;

@@ -2729,8 +2729,8 @@ void TuiController::RenderFrameNow() {
       .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
   FrameInput frame{.theme = &theme_};
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
-  frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows,
-                                              &keybindings_);
+  frame.overlay = overlays_.BuildModalOverlay(
+      base_, theme_, content_w, rows, &keybindings_, caps_.hyperlinks);
   const std::string jump_key = FormatActionKeyLabel(
       keybindings_, "tui.alt_screen.bottom", "Ctrl+End", true);
   const std::string jump_label =
