@@ -37,6 +37,10 @@ endif()
 # Release / MinSizeRel binary-size optimization (applied globally including static deps).
 option(PIKE_RELEASE_FULL_LTO "Use single-threaded Full LTO in Release/MinSizeRel instead of parallel ThinLTO" OFF)
 
+# Guarantee NDEBUG in Release/MinSizeRel even when CMAKE_*_FLAGS_RELEASE is overridden/empty,
+# so assert() and SourceLoc::__builtin_FUNCTION() strings are always stripped.
+add_compile_definitions($<$<CONFIG:Release,MinSizeRel>:NDEBUG>)
+
 set(_pike_rel_compile_flags
   -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
   -fvisibility=hidden -fno-jump-tables -fmerge-all-constants -fomit-frame-pointer -fno-ident)
@@ -72,7 +76,26 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     endforeach()
   endif()
 else()
-  add_compile_options($<$<CONFIG:Release,MinSizeRel>:-Os>)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "12")
+    set(_pike_gcc_size_opt -Oz)
+  else()
+    set(_pike_gcc_size_opt -Os)
+  endif()
+  add_compile_options($<$<CONFIG:Release,MinSizeRel>:${_pike_gcc_size_opt}>)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    if(PIKE_RELEASE_FULL_LTO)
+      add_compile_options($<$<CONFIG:Release,MinSizeRel>:-flto=1>)
+      add_link_options(
+        $<$<CONFIG:Release,MinSizeRel>:-flto=1>
+        $<$<CONFIG:Release,MinSizeRel>:-flto-partition=one>
+        $<$<CONFIG:Release,MinSizeRel>:${_pike_gcc_size_opt}>)
+    else()
+      add_compile_options($<$<CONFIG:Release,MinSizeRel>:-flto=auto>)
+      add_link_options(
+        $<$<CONFIG:Release,MinSizeRel>:-flto=auto>
+        $<$<CONFIG:Release,MinSizeRel>:${_pike_gcc_size_opt}>)
+    endif()
+  endif()
   if(PIKE_MOLD_PROGRAM OR PIKE_LLD_PROGRAM)
     add_link_options($<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=all>)
   endif()

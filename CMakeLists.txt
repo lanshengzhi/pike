@@ -215,9 +215,14 @@ pike_enable_fast_build(pike_ai STD)
 find_path(PIKE_PCRE2_INCLUDE_DIR pcre2.h)
 find_library(PIKE_PCRE2_8_LIBRARY pcre2-8)
 
+include(cmake/GenerateSessionExportHtmlAssets.cmake)
+pike_embed_codemode_prelude(PIKE_CODEMODE_PRELUDE_ASSET)
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")
-add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES})
-target_include_directories(pike_tools PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)
+add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES} ${PIKE_CODEMODE_PRELUDE_ASSET})
+target_include_directories(pike_tools PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
+)
 target_link_libraries(pike_tools
   PUBLIC pike_ai pike_support pike_compile_options
   PRIVATE pike_config qjs
@@ -229,7 +234,6 @@ if(PIKE_PCRE2_INCLUDE_DIR AND PIKE_PCRE2_8_LIBRARY)
 endif()
 pike_enable_fast_build(pike_tools STD)
 
-include(cmake/GenerateSessionExportHtmlAssets.cmake)
 pike_embed_session_export_html(PIKE_SESSION_EXPORT_HTML_ASSETS)
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
 add_library(pike_session STATIC ${PIKE_SESSION_SOURCES} ${PIKE_SESSION_EXPORT_HTML_ASSETS})

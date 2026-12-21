@@ -438,11 +438,16 @@ std::string View::AsRawJson() const {
   if (raw_ == nullptr) {
     return {};
   }
-  std::size_t len = 0;
-  yyjson_write_err err{};
-  char* raw = yyjson_val_write_opts(AsVal(raw_), YYJSON_WRITE_NOFLAG, nullptr,
-                                    &len, &err);
-  return TakeJsonString(raw, len);
+  UniqueMutDoc doc(yyjson_mut_doc_new(nullptr));
+  if (!doc) {
+    return {};
+  }
+  yyjson_mut_val* root = yyjson_val_mut_copy(doc.get(), AsVal(raw_));
+  if (root == nullptr) {
+    return {};
+  }
+  yyjson_mut_doc_set_root(doc.get(), root);
+  return WriteMutDoc(doc.get(), YYJSON_WRITE_NOFLAG);
 }
 
 std::size_t View::Size() const noexcept {
@@ -1091,6 +1096,571 @@ void WriteStructSchemaFooter(Writer& writer,
   if (!is_root || !options.additional_properties) {
     writer.Field("additionalProperties", false);
   }
+}
+
+namespace {
+
+template <typename T>
+void EncodeBuiltinScalar(Writer& writer, const T& value) {
+  if constexpr (std::same_as<T, bool> || std::same_as<T, Value> ||
+                std::same_as<T, RawJson>) {
+    writer.Elem(value);
+  } else if constexpr (std::same_as<T, std::int32_t> ||
+                       std::same_as<T, std::int64_t>) {
+    writer.Elem(static_cast<std::int64_t>(value));
+  } else if constexpr (std::same_as<T, std::uint32_t> ||
+                       std::same_as<T, std::uint64_t>) {
+    writer.Elem(static_cast<std::uint64_t>(value));
+  } else if constexpr (std::same_as<T, double> || std::same_as<T, float>) {
+    writer.Elem(static_cast<double>(value));
+  } else if constexpr (std::same_as<T, std::string>) {
+    writer.Elem(std::string_view{value});
+  } else if constexpr (std::same_as<T, std::vector<std::string>>) {
+    writer.BeginArray();
+    for (const std::string& item : value) {
+      writer.Elem(std::string_view{item});
+    }
+    writer.EndArray();
+  } else if constexpr (std::same_as<T, std::map<std::string, std::string>>) {
+    writer.BeginObject();
+    for (const auto& [k, v] : value) {
+      writer.Key(std::string_view{k});
+      writer.Elem(std::string_view{v});
+    }
+    writer.EndObject();
+  }
+}
+
+template <typename T>
+bool BuiltinIsEmpty(const T& value) noexcept {
+  if constexpr (std::same_as<T, std::string> ||
+                std::same_as<T, std::vector<std::string>> ||
+                std::same_as<T, std::map<std::string, std::string>>) {
+    return value.empty();
+  } else if constexpr (std::same_as<T, RawJson>) {
+    return value.str.empty();
+  } else {
+    return false;
+  }
+}
+
+template <typename T>
+void EncodeBuiltinField(Writer& writer, const void* ptr, std::string_view key,
+                        std::uint8_t flags) {
+  const auto& v = *static_cast<const T*>(ptr);
+  if ((flags & kFlagOmitEmpty) != 0U && BuiltinIsEmpty(v)) {
+    return;
+  }
+  writer.Key(key);
+  EncodeBuiltinScalar(writer, v);
+}
+
+template <typename T>
+void EncodeBuiltinOptField(Writer& writer, const void* ptr,
+                           std::string_view key, std::uint8_t flags) {
+  const auto& opt = *static_cast<const std::optional<T>*>(ptr);
+  if (!opt.has_value()) {
+    if ((flags & kFlagEmitNull) != 0U) {
+      writer.NullField(key);
+    }
+    return;
+  }
+  if ((flags & kFlagOmitEmpty) != 0U && BuiltinIsEmpty(*opt)) {
+    return;
+  }
+  writer.Key(key);
+  EncodeBuiltinScalar(writer, *opt);
+}
+
+Status DecodeVecString(View view, std::vector<std::string>& out,
+                       const DecodePolicy& policy, const PathNode* path) {
+  if (!view.IsArray()) {
+    return FailField(path, "must be an array");
+  }
+  std::vector<std::string> items;
+  items.reserve(view.Size());
+  std::size_t idx = 0;
+  for (auto it = view.ArrayIter(); it.Next(); ++idx) {
+    const PathNode elem_path{.parent = path, .index = idx};
+    std::string elem;
+    Status st = DecodeStringScalar(it.Value(), elem, &elem_path);
+    if (!st.has_value()) {
+      Status handled = HandleDecodeFailure(std::move(st), policy, &elem_path,
+                                           std::string_view{});
+      if (!handled.has_value()) {
+        return handled;
+      }
+      continue;
+    }
+    items.push_back(std::move(elem));
+  }
+  out = std::move(items);
+  return Ok();
+}
+
+Status DecodeMapStringString(View view, std::map<std::string, std::string>& out,
+                             const DecodePolicy& policy, const PathNode* path) {
+  if (!view.IsObject()) {
+    return FailField(path, "must be a JSON object");
+  }
+  std::map<std::string, std::string> entries =
+      policy.merge_maps ? out : std::map<std::string, std::string>{};
+  for (auto it = view.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    const PathNode entry_path{.parent = path, .key = key};
+    std::string key_str{key};
+    std::string mapped;
+    Status st = DecodeStringScalar(it.Value(), mapped, &entry_path);
+    if (!st.has_value()) {
+      Status handled =
+          HandleDecodeFailure(std::move(st), policy, &entry_path, key);
+      if (!handled.has_value()) {
+        return handled;
+      }
+      continue;
+    }
+    entries.insert_or_assign(std::move(key_str), std::move(mapped));
+  }
+  out = std::move(entries);
+  return Ok();
+}
+
+template <typename T>
+Status DecodeBuiltinValue(View val, T& candidate, const FieldOptions* extras,
+                          std::uint8_t flags, const DecodePolicy& policy,
+                          const PathNode* path) {
+  if constexpr (std::same_as<T, bool>) {
+    return DecodeBoolScalar(val, candidate, path);
+  } else if constexpr (std::same_as<T, std::int32_t> ||
+                       std::same_as<T, std::int64_t>) {
+    std::int64_t n = 0;
+    PIKE_TRY(DecodeSignedIntScalar(
+        val, n, static_cast<std::int64_t>(std::numeric_limits<T>::min()),
+        static_cast<std::int64_t>(std::numeric_limits<T>::max()), path));
+    if (extras != nullptr) {
+      PIKE_TRY(CheckSignedIntConstraints(n, *extras, path));
+    }
+    candidate = static_cast<T>(n);
+    return Ok();
+  } else if constexpr (std::same_as<T, std::uint32_t> ||
+                       std::same_as<T, std::uint64_t>) {
+    std::uint64_t u = 0;
+    PIKE_TRY(DecodeUnsignedIntScalar(
+        val, u, static_cast<std::uint64_t>(std::numeric_limits<T>::max()),
+        path));
+    if (extras != nullptr) {
+      PIKE_TRY(CheckUnsignedIntConstraints(u, *extras, path));
+    }
+    candidate = static_cast<T>(u);
+    return Ok();
+  } else if constexpr (std::same_as<T, double>) {
+    double d = 0.0;
+    PIKE_TRY(DecodeDoubleScalar(val, d, path));
+    if (extras != nullptr) {
+      PIKE_TRY(CheckFloatConstraints(d, *extras, path));
+    }
+    candidate = d;
+    return Ok();
+  } else if constexpr (std::same_as<T, float>) {
+    float f = 0.0F;
+    PIKE_TRY(DecodeFloatScalar(val, f, path));
+    if (extras != nullptr) {
+      PIKE_TRY(CheckFloatConstraints(static_cast<double>(f), *extras, path));
+    }
+    candidate = f;
+    return Ok();
+  } else if constexpr (std::same_as<T, std::string>) {
+    std::string s;
+    PIKE_TRY(DecodeStringScalar(val, s, path));
+    if ((flags & kFlagNonEmpty) != 0U && s.empty()) {
+      return FailField(path, "must be a non-empty string");
+    }
+    if (extras != nullptr) {
+      PIKE_TRY(CheckStringConstraints(s, *extras, path));
+    }
+    candidate = std::move(s);
+    return Ok();
+  } else if constexpr (std::same_as<T, Value>) {
+    candidate = val.ToValue();
+    return Ok();
+  } else if constexpr (std::same_as<T, RawJson>) {
+    candidate = RawJson{val.AsRawJson()};
+    return Ok();
+  } else if constexpr (std::same_as<T, std::vector<std::string>>) {
+    std::vector<std::string> vec;
+    PIKE_TRY(DecodeVecString(val, vec, policy, path));
+    if (extras != nullptr) {
+      PIKE_TRY(CheckArraySizeConstraints(vec.size(), *extras, path));
+    }
+    candidate = std::move(vec);
+    return Ok();
+  } else if constexpr (std::same_as<T, std::map<std::string, std::string>>) {
+    return DecodeMapStringString(val, candidate, policy, path);
+  }
+}
+
+template <typename T>
+Status DecodeBuiltinField(View val, void* ptr, const FieldOptions* extras,
+                          std::uint8_t flags, const DecodePolicy& policy,
+                          const PathNode* path) {
+  auto& dest = *static_cast<T*>(ptr);
+  if (val.IsNull()) {
+    if constexpr (std::same_as<T, Value>) {
+      dest = Value{Null{}};
+      return Ok();
+    } else if constexpr (std::same_as<T, RawJson>) {
+      dest = RawJson{"null"};
+      return Ok();
+    } else {
+      if ((flags & kFlagNullable) == 0U) {
+        return FailField(path, "must not be null");
+      }
+      dest = T{};
+      return Ok();
+    }
+  }
+  if constexpr (std::same_as<T, std::map<std::string, std::string>>) {
+    return DecodeMapStringString(val, dest, policy, path);
+  } else {
+    T candidate{};
+    PIKE_TRY(DecodeBuiltinValue(val, candidate, extras, flags, policy, path));
+    dest = std::move(candidate);
+    return Ok();
+  }
+}
+
+template <typename T>
+Status DecodeBuiltinOptField(View val, void* ptr, const FieldOptions* extras,
+                             std::uint8_t flags, const DecodePolicy& policy,
+                             const PathNode* path) {
+  auto& dest = *static_cast<std::optional<T>*>(ptr);
+  if (val.IsNull()) {
+    if ((flags & kFlagRequired) != 0U && (flags & kFlagNullable) == 0U) {
+      return FailField(path, "must not be null");
+    }
+    dest.reset();
+    return Ok();
+  }
+  T candidate{};
+  PIKE_TRY(DecodeBuiltinValue(val, candidate, extras, flags, policy, path));
+  dest = std::move(candidate);
+  return Ok();
+}
+
+Status CheckUnknownKeysInTable(View obj,
+                               std::span<const CompactDecodeField> fields,
+                               const DecodePolicy& policy, const PathNode* path,
+                               bool is_root) {
+  if (policy.unknown_keys == UnknownKeyPolicy::kIgnore) {
+    return Ok();
+  }
+  for (auto it = obj.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    if (is_root && std::ranges::find(policy.ignored_root_keys, key) !=
+                       policy.ignored_root_keys.end()) {
+      continue;
+    }
+    const bool allowed_by_gate = !is_root ||
+                                 policy.include_root_field == nullptr ||
+                                 policy.include_root_field(key);
+    bool known = false;
+    if (allowed_by_gate) {
+      for (const CompactDecodeField& f : fields) {
+        if (std::string_view{f.key_data, f.key_len} == key) {
+          known = true;
+          break;
+        }
+      }
+    }
+    if (known) {
+      continue;
+    }
+    const PathNode unknown_path{.parent = path, .key = key};
+    const std::string full = FormatPath(&unknown_path);
+    std::string msg = "unknown JSON key '" + full + "'";
+    if (policy.unknown_keys == UnknownKeyPolicy::kReject) {
+      return Fail(ErrorCode::kInvalidArgument, std::move(msg));
+    }
+    RecordWarning(policy, DecodeWarningKind::kUnknownKey, &unknown_path, key,
+                  std::move(msg));
+  }
+  return Ok();
+}
+
+}  // namespace
+
+void EncodeStructByTable(Writer& writer, const void* obj,
+                         std::span<const CompactEncodeField> fields,
+                         const std::uint32_t* offsets) {
+  const auto* base = static_cast<const char*>(obj);
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    const CompactEncodeField& f = fields[i];
+    const void* ptr = base + offsets[i];
+    const std::string_view key{f.key_data, f.key_len};
+    switch (f.tag) {
+      case FieldTag::kCustom:
+        f.custom_encode(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kBool:
+        EncodeBuiltinField<bool>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptBool:
+        EncodeBuiltinOptField<bool>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kInt32:
+        EncodeBuiltinField<std::int32_t>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptInt32:
+        EncodeBuiltinOptField<std::int32_t>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kInt64:
+        EncodeBuiltinField<std::int64_t>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptInt64:
+        EncodeBuiltinOptField<std::int64_t>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kUint32:
+        EncodeBuiltinField<std::uint32_t>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptUint32:
+        EncodeBuiltinOptField<std::uint32_t>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kUint64:
+        EncodeBuiltinField<std::uint64_t>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptUint64:
+        EncodeBuiltinOptField<std::uint64_t>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kDouble:
+        EncodeBuiltinField<double>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptDouble:
+        EncodeBuiltinOptField<double>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kFloat:
+        EncodeBuiltinField<float>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptFloat:
+        EncodeBuiltinOptField<float>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kString:
+        EncodeBuiltinField<std::string>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptString:
+        EncodeBuiltinOptField<std::string>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kValue:
+        EncodeBuiltinField<Value>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptValue:
+        EncodeBuiltinOptField<Value>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kRawJson:
+        EncodeBuiltinField<RawJson>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptRawJson:
+        EncodeBuiltinOptField<RawJson>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kVecString:
+        EncodeBuiltinField<std::vector<std::string>>(writer, ptr, key, f.flags);
+        break;
+      case FieldTag::kOptVecString:
+        EncodeBuiltinOptField<std::vector<std::string>>(writer, ptr, key,
+                                                        f.flags);
+        break;
+      case FieldTag::kMapStringString:
+        EncodeBuiltinField<std::map<std::string, std::string>>(writer, ptr, key,
+                                                               f.flags);
+        break;
+      case FieldTag::kOptMapStringString:
+        EncodeBuiltinOptField<std::map<std::string, std::string>>(writer, ptr,
+                                                                  key, f.flags);
+        break;
+    }
+  }
+}
+
+Status DecodeStructByTable(View view, void* obj,
+                           std::span<const CompactDecodeField> fields,
+                           const std::uint32_t* offsets,
+                           const DecodePolicy& policy, const PathNode* path,
+                           bool is_root) {
+  if (!view.IsObject()) {
+    return FailField(path, "must be a JSON object");
+  }
+  PIKE_TRY(CheckUnknownKeysInTable(view, fields, policy, path, is_root));
+
+  auto* base = static_cast<char*>(obj);
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    const CompactDecodeField& f = fields[i];
+    const std::string_view key{f.key_data, f.key_len};
+    if (is_root && policy.include_root_field != nullptr &&
+        !policy.include_root_field(key)) {
+      continue;
+    }
+    const PathNode field_path{.parent = path, .key = key};
+    const View val = view.Find(key);
+    Status st = Ok();
+    if (!val) {
+      if ((f.flags & kFlagRequired) != 0U) {
+        st = FailMissingRequired(&field_path);
+      }
+    } else {
+      void* ptr = base + offsets[i];
+      switch (f.tag) {
+        case FieldTag::kCustom:
+          st = f.custom_decode(val, ptr, f.extras, policy, &field_path,
+                               f.flags);
+          break;
+        case FieldTag::kBool:
+          st = DecodeBuiltinField<bool>(val, ptr, f.extras, f.flags, policy,
+                                        &field_path);
+          break;
+        case FieldTag::kOptBool:
+          st = DecodeBuiltinOptField<bool>(val, ptr, f.extras, f.flags, policy,
+                                           &field_path);
+          break;
+        case FieldTag::kInt32:
+          st = DecodeBuiltinField<std::int32_t>(val, ptr, f.extras, f.flags,
+                                                policy, &field_path);
+          break;
+        case FieldTag::kOptInt32:
+          st = DecodeBuiltinOptField<std::int32_t>(val, ptr, f.extras, f.flags,
+                                                   policy, &field_path);
+          break;
+        case FieldTag::kInt64:
+          st = DecodeBuiltinField<std::int64_t>(val, ptr, f.extras, f.flags,
+                                                policy, &field_path);
+          break;
+        case FieldTag::kOptInt64:
+          st = DecodeBuiltinOptField<std::int64_t>(val, ptr, f.extras, f.flags,
+                                                   policy, &field_path);
+          break;
+        case FieldTag::kUint32:
+          st = DecodeBuiltinField<std::uint32_t>(val, ptr, f.extras, f.flags,
+                                                 policy, &field_path);
+          break;
+        case FieldTag::kOptUint32:
+          st = DecodeBuiltinOptField<std::uint32_t>(val, ptr, f.extras, f.flags,
+                                                    policy, &field_path);
+          break;
+        case FieldTag::kUint64:
+          st = DecodeBuiltinField<std::uint64_t>(val, ptr, f.extras, f.flags,
+                                                 policy, &field_path);
+          break;
+        case FieldTag::kOptUint64:
+          st = DecodeBuiltinOptField<std::uint64_t>(val, ptr, f.extras, f.flags,
+                                                    policy, &field_path);
+          break;
+        case FieldTag::kDouble:
+          st = DecodeBuiltinField<double>(val, ptr, f.extras, f.flags, policy,
+                                          &field_path);
+          break;
+        case FieldTag::kOptDouble:
+          st = DecodeBuiltinOptField<double>(val, ptr, f.extras, f.flags,
+                                             policy, &field_path);
+          break;
+        case FieldTag::kFloat:
+          st = DecodeBuiltinField<float>(val, ptr, f.extras, f.flags, policy,
+                                         &field_path);
+          break;
+        case FieldTag::kOptFloat:
+          st = DecodeBuiltinOptField<float>(val, ptr, f.extras, f.flags, policy,
+                                            &field_path);
+          break;
+        case FieldTag::kString:
+          st = DecodeBuiltinField<std::string>(val, ptr, f.extras, f.flags,
+                                               policy, &field_path);
+          break;
+        case FieldTag::kOptString:
+          st = DecodeBuiltinOptField<std::string>(val, ptr, f.extras, f.flags,
+                                                  policy, &field_path);
+          break;
+        case FieldTag::kValue:
+          st = DecodeBuiltinField<Value>(val, ptr, f.extras, f.flags, policy,
+                                         &field_path);
+          break;
+        case FieldTag::kOptValue:
+          st = DecodeBuiltinOptField<Value>(val, ptr, f.extras, f.flags, policy,
+                                            &field_path);
+          break;
+        case FieldTag::kRawJson:
+          st = DecodeBuiltinField<RawJson>(val, ptr, f.extras, f.flags, policy,
+                                           &field_path);
+          break;
+        case FieldTag::kOptRawJson:
+          st = DecodeBuiltinOptField<RawJson>(val, ptr, f.extras, f.flags,
+                                              policy, &field_path);
+          break;
+        case FieldTag::kVecString:
+          st = DecodeBuiltinField<std::vector<std::string>>(
+              val, ptr, f.extras, f.flags, policy, &field_path);
+          break;
+        case FieldTag::kOptVecString:
+          st = DecodeBuiltinOptField<std::vector<std::string>>(
+              val, ptr, f.extras, f.flags, policy, &field_path);
+          break;
+        case FieldTag::kMapStringString:
+          st = DecodeBuiltinField<std::map<std::string, std::string>>(
+              val, ptr, f.extras, f.flags, policy, &field_path);
+          break;
+        case FieldTag::kOptMapStringString:
+          st = DecodeBuiltinOptField<std::map<std::string, std::string>>(
+              val, ptr, f.extras, f.flags, policy, &field_path);
+          break;
+      }
+    }
+    if (!st.has_value()) {
+      Status handled =
+          HandleDecodeFailure(std::move(st), policy, &field_path, key);
+      if (!handled.has_value()) {
+        return handled;
+      }
+    }
+  }
+  return Ok();
+}
+
+Status DecodeArrayByCallback(View view, const DecodePolicy& policy,
+                             const PathNode* path, void* ctx,
+                             DecodeArrayElemFn decode_elem) {
+  if (!view.IsArray()) {
+    return FailField(path, "must be an array");
+  }
+  std::size_t idx = 0;
+  for (auto it = view.ArrayIter(); it.Next(); ++idx) {
+    const PathNode elem_path{.parent = path, .index = idx};
+    Status st = decode_elem(it.Value(), ctx, policy, &elem_path);
+    if (!st.has_value()) {
+      Status handled = HandleDecodeFailure(std::move(st), policy, &elem_path,
+                                           std::string_view{});
+      if (!handled.has_value()) {
+        return handled;
+      }
+    }
+  }
+  return Ok();
+}
+
+Status DecodeObjectByCallback(View view, const DecodePolicy& policy,
+                              const PathNode* path, void* ctx,
+                              DecodeObjectEntryFn decode_entry) {
+  if (!view.IsObject()) {
+    return FailField(path, "must be a JSON object");
+  }
+  for (auto it = view.ObjectIter(); it.Next();) {
+    const std::string_view key = it.Key();
+    const PathNode entry_path{.parent = path, .key = key};
+    Status st = decode_entry(key, it.Value(), ctx, policy, &entry_path);
+    if (!st.has_value()) {
+      Status handled =
+          HandleDecodeFailure(std::move(st), policy, &entry_path, key);
+      if (!handled.has_value()) {
+        return handled;
+      }
+    }
+  }
+  return Ok();
 }
 
 }  // namespace detail

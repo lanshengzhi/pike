@@ -51,6 +51,55 @@ template <typename ResultT, typename CancelledFn>
   }
 }
 
+struct AsyncOpAwaiterStateBase {
+  AsyncOpAwaiterStateBase(std::coroutine_handle<> awaiting_in,
+                          AsyncCancelMode mode_in) noexcept
+      : awaiting(awaiting_in), cancel_mode(mode_in) {}
+
+  std::coroutine_handle<> awaiting{};
+  AsyncOp op{};
+  AsyncCancelMode cancel_mode{AsyncCancelMode::kImmediate};
+  bool suspending{false};
+  bool done{false};
+  bool detached{false};
+  bool cancel_requested{false};
+};
+
+[[gnu::noinline]] void DetachAsyncOpAwaiterState(
+    std::shared_ptr<AsyncOpAwaiterStateBase> state,
+    CancelToken::Registration& cancel_reg) noexcept;
+
+[[gnu::noinline]] void CompleteAsyncOpAwaiterState(
+    const std::shared_ptr<AsyncOpAwaiterStateBase>& state) noexcept;
+
+[[gnu::noinline]] bool FinishAsyncOpAwaiterSuspend(
+    const std::shared_ptr<AsyncOpAwaiterStateBase>& state, AsyncOp op,
+    const CancelToken& token, CancelToken::Registration& cancel_reg);
+
+template <typename ResultT>
+struct AsyncOpSharedState : AsyncOpAwaiterStateBase {
+  using AsyncOpAwaiterStateBase::AsyncOpAwaiterStateBase;
+  std::optional<ResultT> result{};
+};
+
+template <typename ResultT>
+struct AsyncOpCompleteCallback {
+  std::shared_ptr<AsyncOpSharedState<ResultT>> state;
+
+  void operator()(ResultT result) const {
+    // Keep SharedState alive on the stack even if clearing `op` destroys this
+    // callback mid-call.
+    // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+    auto self = state;
+    if (self->done) {
+      return;
+    }
+    self->done = true;
+    self->result.emplace(std::move(result));
+    CompleteAsyncOpAwaiterState(self);
+  }
+};
+
 }  // namespace detail
 
 // Lifetime-guarded, cancellation-aware coroutine awaiter bridging any
@@ -73,6 +122,7 @@ class AsyncOpAwaiter {
   static constexpr bool kHasOwner = !std::is_void_v<OwnerT>;
   using OwnerStorage = std::conditional_t<kHasOwner, WeakHandle<OwnerT>,
                                           detail::EmptyAwaiterOwner>;
+  using SharedState = detail::AsyncOpSharedState<ResultT>;
 
  public:
   AsyncOpAwaiter(StartFn start_fn, CancelledFn make_cancelled,
@@ -100,16 +150,7 @@ class AsyncOpAwaiter {
   AsyncOpAwaiter& operator=(AsyncOpAwaiter&&) = delete;
 
   ~AsyncOpAwaiter() {
-    cancel_reg_.Reset();
-    if (auto state = std::move(state_)) {
-      state->detached = true;
-      state->awaiting = {};
-      if (!state->done) {
-        state->done = true;
-        AsyncOp inner = std::exchange(state->op, {});
-        inner.Cancel();
-      }
-    }
+    detail::DetachAsyncOpAwaiterState(std::move(state_), cancel_reg_);
   }
 
   [[nodiscard]] bool await_ready() {
@@ -139,28 +180,11 @@ class AsyncOpAwaiter {
       }
     }
 
-    auto state = std::make_shared<SharedState>(awaiting, cancel_mode_,
-                                               std::move(make_cancelled_));
+    auto state = std::make_shared<SharedState>(awaiting, cancel_mode_);
     state->suspending = true;
     state_ = state;
 
-    auto on_complete = [state](ResultT result) {
-      // Keep SharedState alive on the stack even if clearing `op` destroys the
-      // active `on_complete` closure mid-call.
-      // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
-      auto self = state;
-      if (self->done) {
-        return;
-      }
-      self->done = true;
-      self->result.emplace(std::move(result));
-      AsyncOp old_op = std::exchange(self->op, {});
-      old_op = {};
-      if (!self->suspending && !self->detached && self->awaiting) {
-        const auto handle = std::exchange(self->awaiting, {});
-        handle.resume();
-      }
-    };
+    detail::AsyncOpCompleteCallback<ResultT> on_complete{state};
 
     AsyncOp op = [&]() -> AsyncOp {
       if constexpr (kHasOwner) {
@@ -170,49 +194,8 @@ class AsyncOpAwaiter {
       }
     }();
 
-    if (state->done) {
-      state->awaiting = {};
-      state->suspending = false;
-      return false;
-    }
-
-    state->op = std::move(op);
-    if (token_.CanBeCancelled()) {
-      cancel_reg_ = token_.OnCancel([state]() {
-        // Keep SharedState alive on the stack across `inner.Cancel()`.
-        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
-        auto self = state;
-        if (self->done || self->detached) {
-          return;
-        }
-        if (self->cancel_mode == AsyncCancelMode::kGracefulSettle) {
-          if (self->cancel_requested) {
-            return;
-          }
-          self->cancel_requested = true;
-          AsyncOp inner = std::exchange(self->op, {});
-          inner.Cancel();
-          return;
-        }
-        self->done = true;
-        self->result.emplace(detail::InvokeAbortResult<ResultT>(
-            self->make_cancelled, AsyncAbortReason::kCancelled));
-        AsyncOp inner = std::exchange(self->op, {});
-        inner.Cancel();
-        if (!self->suspending && !self->detached && self->awaiting) {
-          const auto handle = std::exchange(self->awaiting, {});
-          handle.resume();
-        }
-      });
-    }
-
-    state->suspending = false;
-    if (state->done) {
-      cancel_reg_.Reset();
-      state->awaiting = {};
-      return false;
-    }
-    return true;
+    return detail::FinishAsyncOpAwaiterSuspend(state, std::move(op), token_,
+                                               cancel_reg_);
   }
 
   [[nodiscard]] ResultT await_resume() {
@@ -229,36 +212,11 @@ class AsyncOpAwaiter {
     if (immediate_.has_value()) {
       return std::move(*immediate_);
     }
-    if (immediate_.has_value()) {
-      return std::move(*immediate_);
-    }
-    if (state_ != nullptr) {
-      return detail::InvokeAbortResult<ResultT>(state_->make_cancelled,
-                                                AsyncAbortReason::kCancelled);
-    }
     return detail::InvokeAbortResult<ResultT>(make_cancelled_,
                                               AsyncAbortReason::kCancelled);
   }
 
  private:
-  struct SharedState {
-    SharedState(std::coroutine_handle<> awaiting_in, AsyncCancelMode mode_in,
-                CancelledFn make_cancelled_in)
-        : awaiting(awaiting_in),
-          cancel_mode(mode_in),
-          make_cancelled(std::move(make_cancelled_in)) {}
-
-    std::coroutine_handle<> awaiting{};
-    AsyncOp op{};
-    std::optional<ResultT> result{};
-    AsyncCancelMode cancel_mode{AsyncCancelMode::kImmediate};
-    bool suspending{false};
-    bool done{false};
-    bool detached{false};
-    bool cancel_requested{false};
-    CancelledFn make_cancelled;
-  };
-
   [[no_unique_address]] OwnerStorage owner_{};
   StartFn start_fn_;
   CancelledFn make_cancelled_;

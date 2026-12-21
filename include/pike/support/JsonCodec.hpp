@@ -4,6 +4,7 @@
 #include "pike/support/Result.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -217,6 +218,59 @@ struct PathNode {
   std::optional<std::size_t> index{};
 };
 
+inline constexpr std::uint8_t kFlagRequired = 1U << 0;
+inline constexpr std::uint8_t kFlagNullable = 1U << 1;
+inline constexpr std::uint8_t kFlagEmitNull = 1U << 2;
+inline constexpr std::uint8_t kFlagOmitEmpty = 1U << 3;
+inline constexpr std::uint8_t kFlagNonEmpty = 1U << 4;
+
+enum class FieldTag : std::uint8_t {
+  kCustom = 0,
+  kBool,
+  kOptBool,
+  kInt32,
+  kOptInt32,
+  kInt64,
+  kOptInt64,
+  kUint32,
+  kOptUint32,
+  kUint64,
+  kOptUint64,
+  kDouble,
+  kOptDouble,
+  kFloat,
+  kOptFloat,
+  kString,
+  kOptString,
+  kValue,
+  kOptValue,
+  kRawJson,
+  kOptRawJson,
+  kVecString,
+  kOptVecString,
+  kMapStringString,
+  kOptMapStringString,
+};
+
+struct CompactEncodeField {
+  const char* key_data{nullptr};
+  std::uint16_t key_len{0};
+  FieldTag tag{FieldTag::kCustom};
+  std::uint8_t flags{0};
+  void (*custom_encode)(Writer&, const void*, std::string_view,
+                        std::uint8_t flags){nullptr};
+};
+
+struct CompactDecodeField {
+  const char* key_data{nullptr};
+  std::uint16_t key_len{0};
+  FieldTag tag{FieldTag::kCustom};
+  std::uint8_t flags{0};
+  Status (*custom_decode)(View, void*, const FieldOptions*, const DecodePolicy&,
+                          const PathNode*, std::uint8_t flags){nullptr};
+  const FieldOptions* extras{nullptr};
+};
+
 std::string FormatPath(const PathNode* node);
 std::string FieldErrorPrefix(const PathNode* path);
 [[gnu::noinline]] Status FailField(const PathNode* path,
@@ -257,6 +311,26 @@ Status DecodeUnsignedIntScalar(View view, std::uint64_t& out,
 Status DecodeDoubleScalar(View view, double& out, const PathNode* path);
 Status DecodeFloatScalar(View view, float& out, const PathNode* path);
 Status DecodeStringScalar(View view, std::string& out, const PathNode* path);
+[[gnu::noinline]] void EncodeStructByTable(
+    Writer& writer, const void* obj,
+    std::span<const CompactEncodeField> fields, const std::uint32_t* offsets);
+[[gnu::noinline]] Status DecodeStructByTable(
+    View view, void* obj, std::span<const CompactDecodeField> fields,
+    const std::uint32_t* offsets, const DecodePolicy& policy,
+    const PathNode* path, bool is_root);
+using DecodeArrayElemFn = Status (*)(View elem_view, void* ctx,
+                                     const DecodePolicy& policy,
+                                     const PathNode* elem_path);
+using DecodeObjectEntryFn = Status (*)(std::string_view key, View val_view,
+                                       void* ctx, const DecodePolicy& policy,
+                                       const PathNode* entry_path);
+[[gnu::noinline]] Status DecodeArrayByCallback(View view,
+                                               const DecodePolicy& policy,
+                                               const PathNode* path, void* ctx,
+                                               DecodeArrayElemFn decode_elem);
+[[gnu::noinline]] Status DecodeObjectByCallback(
+    View view, const DecodePolicy& policy, const PathNode* path, void* ctx,
+    DecodeObjectEntryFn decode_entry);
 void WriteSchemaType(Writer& writer, std::string_view type_name, bool nullable);
 [[gnu::noinline]] void WriteStringSchema(Writer& writer,
                                          const FieldOptions& opts);
@@ -369,34 +443,75 @@ consteval bool ValidateSingleField(const FieldT& field,
   return true;
 }
 
-constexpr FieldOptions kDefaultFieldOptions{};
-
-consteval bool HasDecodeOptions(const FieldOptions& opts) noexcept {
-  return opts.required || opts.nullable || opts.non_empty ||
-         opts.minimum.has_value() || opts.maximum.has_value() ||
+consteval bool HasDecodeExtras(const FieldOptions& opts) noexcept {
+  return opts.minimum.has_value() || opts.maximum.has_value() ||
          opts.min_number.has_value() || opts.max_number.has_value() ||
          opts.min_items.has_value() || opts.max_items.has_value() ||
          !opts.allowed_values.empty();
 }
 
+consteval std::uint8_t PackEncodeFlags(const FieldOptions& opts) noexcept {
+  std::uint8_t f = 0;
+  if (opts.emit_null) {
+    f |= kFlagEmitNull;
+  }
+  if (opts.omit_empty) {
+    f |= kFlagOmitEmpty;
+  }
+  return f;
+}
+
+consteval std::uint8_t PackDecodeFlags(const FieldOptions& opts) noexcept {
+  std::uint8_t f = 0;
+  if (opts.required) {
+    f |= kFlagRequired;
+  }
+  if (opts.nullable) {
+    f |= kFlagNullable;
+  }
+  if (opts.non_empty) {
+    f |= kFlagNonEmpty;
+  }
+  return f;
+}
+
 template <typename BaseT>
-Status CheckFieldConstraints(const BaseT& value, const FieldOptions& opts,
-                             const PathNode* path) {
+Status CheckFieldConstraints(const BaseT& value, const FieldOptions* opts,
+                             std::uint8_t flags, const PathNode* path) {
   if constexpr (SignedIntType<BaseT>) {
-    return CheckSignedIntConstraints(static_cast<std::int64_t>(value), opts,
-                                     path);
-  } else if constexpr (UnsignedIntType<BaseT>) {
-    return CheckUnsignedIntConstraints(static_cast<std::uint64_t>(value), opts,
+    if (opts != nullptr) {
+      return CheckSignedIntConstraints(static_cast<std::int64_t>(value), *opts,
                                        path);
+    }
+    return Ok();
+  } else if constexpr (UnsignedIntType<BaseT>) {
+    if (opts != nullptr) {
+      return CheckUnsignedIntConstraints(static_cast<std::uint64_t>(value),
+                                         *opts, path);
+    }
+    return Ok();
   } else if constexpr (std::floating_point<BaseT>) {
-    return CheckFloatConstraints(static_cast<double>(value), opts, path);
+    if (opts != nullptr) {
+      return CheckFloatConstraints(static_cast<double>(value), *opts, path);
+    }
+    return Ok();
   } else if constexpr (std::same_as<BaseT, std::string>) {
-    return CheckStringConstraints(value, opts, path);
+    if ((flags & kFlagNonEmpty) != 0U && value.empty()) {
+      return FailField(path, "must be a non-empty string");
+    }
+    if (opts != nullptr) {
+      return CheckStringConstraints(value, *opts, path);
+    }
+    return Ok();
   } else if constexpr (IsVector<BaseT>::value) {
-    return CheckArraySizeConstraints(value.size(), opts, path);
+    if (opts != nullptr) {
+      return CheckArraySizeConstraints(value.size(), *opts, path);
+    }
+    return Ok();
   } else {
     (void)value;
     (void)opts;
+    (void)flags;
     (void)path;
     return Ok();
   }
@@ -425,36 +540,32 @@ concept HasCustomJsonSchema =
 
 template <JsonWireStruct T>
 [[nodiscard]] consteval auto WireStructKeys() noexcept {
-  constexpr auto kTable = detail::GetFieldTable<T>();
-  constexpr std::size_t kCount = std::tuple_size_v<decltype(kTable)>;
-  std::array<std::string_view, kCount> keys{};
-  if constexpr (kCount > 0) {
-    std::size_t idx = 0;
-    std::apply([&](const auto&... field) { ((keys[idx++] = field.key), ...); },
-               kTable);
-  }
-  return keys;
+  constexpr std::size_t kCount =
+      std::tuple_size_v<decltype(detail::GetFieldTable<T>())>;
+  return []<std::size_t... Is>(std::index_sequence<Is...>) consteval {
+    return std::array<std::string_view, kCount>{
+        std::get<Is>(detail::GetFieldTable<T>()).key...};
+  }(std::make_index_sequence<kCount>{});
 }
 
 template <JsonWireStruct T>
 [[nodiscard]] consteval bool IsValidWireStruct() noexcept {
-  constexpr auto kTable = detail::GetFieldTable<T>();
-  constexpr std::size_t kCount = std::tuple_size_v<decltype(kTable)>;
+  constexpr std::size_t kCount =
+      std::tuple_size_v<decltype(detail::GetFieldTable<T>())>;
   if constexpr (kCount == 0) {
     return true;
   } else {
     constexpr bool kAllowNonSnakeCase = detail::StructAllowsNonSnakeCase<T>();
-    // NOTE: expand over std::get on the constexpr table instead of
-    // std::apply pack parameters; GCC <= 14 rejects passing pack lambda
-    // parameters to consteval callees ("not a constant expression").
-    return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      const bool valid = (... && detail::ValidateSingleField(
-                                     std::get<Is>(kTable), kAllowNonSnakeCase));
+    return []<std::size_t... Is>(std::index_sequence<Is...>) consteval {
+      const bool valid =
+          (... && detail::ValidateSingleField(
+                      std::get<Is>(detail::GetFieldTable<T>()),
+                      kAllowNonSnakeCase));
       if (!valid) {
         return false;
       }
       const std::array<std::string_view, kCount> keys{
-          std::get<Is>(kTable).key...};
+          std::get<Is>(detail::GetFieldTable<T>()).key...};
       for (std::size_t i = 0; i < kCount; ++i) {
         for (std::size_t j = i + 1; j < kCount; ++j) {
           if (keys[i] == keys[j]) {
@@ -468,6 +579,66 @@ template <JsonWireStruct T>
 }
 
 namespace detail {
+
+template <typename T>
+consteval FieldTag ClassifyFieldTag() noexcept {
+  if constexpr (HasJsonValueCodec<T> || HasJsonValueCodec<UnwrapOptional<T>>) {
+    return FieldTag::kCustom;
+  } else if constexpr (std::same_as<T, bool>) {
+    return FieldTag::kBool;
+  } else if constexpr (std::same_as<T, std::optional<bool>>) {
+    return FieldTag::kOptBool;
+  } else if constexpr (std::same_as<T, std::int32_t>) {
+    return FieldTag::kInt32;
+  } else if constexpr (std::same_as<T, std::optional<std::int32_t>>) {
+    return FieldTag::kOptInt32;
+  } else if constexpr (std::same_as<T, std::int64_t>) {
+    return FieldTag::kInt64;
+  } else if constexpr (std::same_as<T, std::optional<std::int64_t>>) {
+    return FieldTag::kOptInt64;
+  } else if constexpr (std::same_as<T, std::uint32_t>) {
+    return FieldTag::kUint32;
+  } else if constexpr (std::same_as<T, std::optional<std::uint32_t>>) {
+    return FieldTag::kOptUint32;
+  } else if constexpr (std::same_as<T, std::uint64_t>) {
+    return FieldTag::kUint64;
+  } else if constexpr (std::same_as<T, std::optional<std::uint64_t>>) {
+    return FieldTag::kOptUint64;
+  } else if constexpr (std::same_as<T, double>) {
+    return FieldTag::kDouble;
+  } else if constexpr (std::same_as<T, std::optional<double>>) {
+    return FieldTag::kOptDouble;
+  } else if constexpr (std::same_as<T, float>) {
+    return FieldTag::kFloat;
+  } else if constexpr (std::same_as<T, std::optional<float>>) {
+    return FieldTag::kOptFloat;
+  } else if constexpr (std::same_as<T, std::string>) {
+    return FieldTag::kString;
+  } else if constexpr (std::same_as<T, std::optional<std::string>>) {
+    return FieldTag::kOptString;
+  } else if constexpr (std::same_as<T, Value>) {
+    return FieldTag::kValue;
+  } else if constexpr (std::same_as<T, std::optional<Value>>) {
+    return FieldTag::kOptValue;
+  } else if constexpr (std::same_as<T, RawJson>) {
+    return FieldTag::kRawJson;
+  } else if constexpr (std::same_as<T, std::optional<RawJson>>) {
+    return FieldTag::kOptRawJson;
+  } else if constexpr (std::same_as<T, std::vector<std::string>>) {
+    return FieldTag::kVecString;
+  } else if constexpr (std::same_as<T,
+                                    std::optional<std::vector<std::string>>>) {
+    return FieldTag::kOptVecString;
+  } else if constexpr (std::same_as<T, std::map<std::string, std::string>>) {
+    return FieldTag::kMapStringString;
+  } else if constexpr (std::same_as<
+                           T, std::optional<
+                                  std::map<std::string, std::string>>>) {
+    return FieldTag::kOptMapStringString;
+  } else {
+    return FieldTag::kCustom;
+  }
+}
 
 template <typename T>
 bool IsEmptyValue(const T& value) noexcept {
@@ -490,22 +661,23 @@ template <typename T>
 void EncodeValue(Writer& writer, const T& value);
 
 template <typename MemberT>
-void EncodeStructField(Writer& writer, std::string_view key,
-                       const MemberT& value, const FieldOptions& options) {
+void EncodeCustomFieldThunk(Writer& writer, const void* field_ptr,
+                            std::string_view key, std::uint8_t flags) {
+  const auto& value = *static_cast<const MemberT*>(field_ptr);
   if constexpr (IsOptional<MemberT>::value) {
     if (!value.has_value()) {
-      if (options.emit_null) {
+      if ((flags & kFlagEmitNull) != 0U) {
         writer.NullField(key);
       }
       return;
     }
-    if (options.omit_empty && IsEmptyValue(*value)) {
+    if ((flags & kFlagOmitEmpty) != 0U && IsEmptyValue(*value)) {
       return;
     }
     writer.Key(key);
     EncodeValue(writer, *value);
   } else {
-    if (options.omit_empty && IsEmptyValue(value)) {
+    if ((flags & kFlagOmitEmpty) != 0U && IsEmptyValue(value)) {
       return;
     }
     writer.Key(key);
@@ -513,19 +685,68 @@ void EncodeStructField(Writer& writer, std::string_view key,
   }
 }
 
+template <typename StructT, typename MemberT>
+inline std::uint32_t MemberByteOffset(MemberT StructT::* member) noexcept {
+  static_assert(sizeof(member) == sizeof(std::ptrdiff_t));
+  return static_cast<std::uint32_t>(std::bit_cast<std::ptrdiff_t>(member));
+}
+
+template <JsonWireStruct T, std::size_t I>
+inline std::uint32_t FieldOffsetAt() noexcept {
+  constexpr auto kMember = std::get<I>(GetFieldTable<T>()).member;
+  return MemberByteOffset(kMember);
+}
+
+template <JsonWireStruct T>
+const std::uint32_t* StructOffsets() noexcept {
+  constexpr std::size_t kCount = std::tuple_size_v<decltype(GetFieldTable<T>())>;
+  if constexpr (kCount == 0) {
+    return nullptr;
+  } else {
+    static const std::array<std::uint32_t, kCount> kOffsets =
+        []<std::size_t... Is>(std::index_sequence<Is...>) {
+          return std::array<std::uint32_t, kCount>{FieldOffsetAt<T, Is>()...};
+        }(std::make_index_sequence<kCount>{});
+    return kOffsets.data();
+  }
+}
+
+template <JsonWireStruct T, std::size_t I>
+consteval CompactEncodeField MakeCompactEncodeField() noexcept {
+  constexpr auto kField = std::get<I>(GetFieldTable<T>());
+  using MemberT = typename decltype(kField)::MemberType;
+  constexpr FieldTag kTag = ClassifyFieldTag<MemberT>();
+  return CompactEncodeField{
+      .key_data = kField.key.data(),
+      .key_len = static_cast<std::uint16_t>(kField.key.size()),
+      .tag = kTag,
+      .flags = PackEncodeFlags(kField.options),
+      .custom_encode =
+          (kTag == FieldTag::kCustom) ? &EncodeCustomFieldThunk<MemberT>
+                                      : nullptr,
+  };
+}
+
+template <JsonWireStruct T>
+struct StructEncodeTable {
+  static constexpr std::size_t kCount =
+      std::tuple_size_v<decltype(GetFieldTable<T>())>;
+  static constexpr auto kFields =
+      []<std::size_t... Is>(std::index_sequence<Is...>) consteval {
+        return std::array<CompactEncodeField, kCount>{
+            MakeCompactEncodeField<T, Is>()...};
+      }(std::make_index_sequence<kCount>{});
+};
+
 template <JsonWireStruct T>
 void EncodeStructFields(Writer& writer, const T& value) {
   static_assert(IsValidWireStruct<T>(),
                 "Wire Struct field descriptor table has empty or duplicate "
                 "keys or invalid constraints");
-  constexpr auto kTable = GetFieldTable<T>();
-  std::apply(
-      [&](const auto&... field) {
-        ((EncodeStructField(writer, field.key, value.*(field.member),
-                            field.options)),
-         ...);
-      },
-      kTable);
+  if constexpr (StructEncodeTable<T>::kCount > 0) {
+    EncodeStructByTable(writer, &value, StructEncodeTable<T>::kFields,
+                        StructOffsets<T>());
+  }
 }
 
 template <typename T>
@@ -611,27 +832,20 @@ Status DecodeScalar(View view, T& out, const PathNode* path) {
 template <typename VecT>
 Status DecodeVector(View view, VecT& out, const DecodePolicy& policy,
                     const PathNode* path) {
-  if (!view.IsArray()) {
-    return FailField(path, "must be an array");
-  }
   using ElemT = typename IsVector<VecT>::ElemType;
   VecT items;
-  items.reserve(view.Size());
-  std::size_t idx = 0;
-  for (auto it = view.ArrayIter(); it.Next(); ++idx) {
-    const PathNode elem_path{.parent = path, .index = idx};
-    ElemT elem{};
-    Status st = DecodeValue(it.Value(), elem, policy, &elem_path, false);
-    if (!st.has_value()) {
-      Status handled = HandleDecodeFailure(std::move(st), policy, &elem_path,
-                                           std::string_view{});
-      if (!handled.has_value()) {
-        return handled;
-      }
-      continue;
-    }
-    items.push_back(std::move(elem));
+  if (view.IsArray()) {
+    items.reserve(view.Size());
   }
+  PIKE_TRY(DecodeArrayByCallback(
+      view, policy, path, &items,
+      [](View elem_view, void* ctx, const DecodePolicy& pol,
+         const PathNode* elem_path) -> Status {
+        ElemT elem{};
+        PIKE_TRY(DecodeValue(elem_view, elem, pol, elem_path, false));
+        static_cast<VecT*>(ctx)->push_back(std::move(elem));
+        return Ok();
+      }));
   out = std::move(items);
   return Ok();
 }
@@ -639,61 +853,37 @@ Status DecodeVector(View view, VecT& out, const DecodePolicy& policy,
 template <typename MapT>
 Status DecodeStringMap(View view, MapT& out, const DecodePolicy& policy,
                        const PathNode* path) {
-  if (!view.IsObject()) {
-    return FailField(path, "must be a JSON object");
-  }
   using MappedT = typename IsStringMap<MapT>::MappedType;
-  MapT entries = policy.merge_maps ? out : MapT{};
-  for (auto it = view.ObjectIter(); it.Next();) {
-    const std::string_view key = it.Key();
-    const PathNode entry_path{.parent = path, .key = key};
-    std::string key_str{key};
-    MappedT mapped{};
-    if (policy.merge_maps) {
-      if (const auto existing = entries.find(key_str);
-          existing != entries.end()) {
-        mapped = existing->second;
-      }
-    }
-    Status st = DecodeValue(it.Value(), mapped, policy, &entry_path, false);
-    if (!st.has_value()) {
-      Status handled =
-          HandleDecodeFailure(std::move(st), policy, &entry_path, key);
-      if (!handled.has_value()) {
-        return handled;
-      }
-      continue;
-    }
-    entries.insert_or_assign(std::move(key_str), std::move(mapped));
-  }
+  MapT entries = (policy.merge_maps && view.IsObject()) ? out : MapT{};
+  PIKE_TRY(DecodeObjectByCallback(
+      view, policy, path, &entries,
+      [](std::string_view key, View val_view, void* ctx,
+         const DecodePolicy& pol, const PathNode* entry_path) -> Status {
+        auto& map = *static_cast<MapT*>(ctx);
+        std::string key_str{key};
+        MappedT mapped{};
+        if (pol.merge_maps) {
+          if (const auto existing = map.find(key_str); existing != map.end()) {
+            mapped = existing->second;
+          }
+        }
+        PIKE_TRY(DecodeValue(val_view, mapped, pol, entry_path, false));
+        map.insert_or_assign(std::move(key_str), std::move(mapped));
+        return Ok();
+      }));
   out = std::move(entries);
   return Ok();
 }
 
 template <typename MemberT>
-Status DecodeTypedFieldStrict(View obj, MemberT& dest, std::string_view key,
-                              const FieldOptions& options,
-                              Status (*custom_decode)(View, MemberT&),
+Status DecodeCustomFieldThunk(View val, void* field_ptr,
+                              const FieldOptions* extras,
                               const DecodePolicy& policy,
-                              const PathNode* field_path) {
-  const View val = obj.Find(key);
-  if (!val) {
-    if (options.required) {
-      return FailMissingRequired(field_path);
-    }
-    return Ok();
-  }
-
-  if (custom_decode != nullptr) {
-    Status st = custom_decode(val, dest);
-    if (!st.has_value()) {
-      return PrefixFieldError(std::move(st), field_path);
-    }
-    return Ok();
-  }
+                              const PathNode* field_path, std::uint8_t flags) {
+  auto& dest = *static_cast<MemberT*>(field_ptr);
   if (val.IsNull()) {
     if constexpr (IsOptional<MemberT>::value) {
-      if (options.required && !options.nullable) {
+      if ((flags & kFlagRequired) != 0U && (flags & kFlagNullable) == 0U) {
         return FailField(field_path, "must not be null");
       }
       dest.reset();
@@ -705,7 +895,7 @@ Status DecodeTypedFieldStrict(View obj, MemberT& dest, std::string_view key,
       dest = RawJson{"null"};
       return Ok();
     } else {
-      if (!options.nullable) {
+      if ((flags & kFlagNullable) == 0U) {
         return FailField(field_path, "must not be null");
       }
       dest = MemberT{};
@@ -717,7 +907,7 @@ Status DecodeTypedFieldStrict(View obj, MemberT& dest, std::string_view key,
     using InnerT = UnwrapOptional<MemberT>;
     InnerT candidate{};
     PIKE_TRY(DecodeValue(val, candidate, policy, field_path, false));
-    PIKE_TRY(CheckFieldConstraints(candidate, options, field_path));
+    PIKE_TRY(CheckFieldConstraints(candidate, extras, flags, field_path));
     dest = std::move(candidate);
     return Ok();
   } else if constexpr (JsonWireStruct<MemberT> || IsStringMap<MemberT>::value) {
@@ -725,29 +915,105 @@ Status DecodeTypedFieldStrict(View obj, MemberT& dest, std::string_view key,
   } else {
     MemberT candidate{};
     PIKE_TRY(DecodeValue(val, candidate, policy, field_path, false));
-    PIKE_TRY(CheckFieldConstraints(candidate, options, field_path));
+    PIKE_TRY(CheckFieldConstraints(candidate, extras, flags, field_path));
     dest = std::move(candidate);
     return Ok();
   }
 }
 
-template <typename MemberT>
-[[gnu::noinline]] Status DecodeTypedField(
-    View obj, MemberT& dest, std::string_view key, const FieldOptions& options,
-    Status (*custom_decode)(View, MemberT&), const DecodePolicy& policy,
-    const PathNode* path, bool is_root) {
-  if (is_root && policy.include_root_field != nullptr &&
-      !policy.include_root_field(key)) {
-    return Ok();
-  }
-  const PathNode field_path{.parent = path, .key = key};
-  Status st = DecodeTypedFieldStrict(obj, dest, key, options, custom_decode,
-                                     policy, &field_path);
+template <typename MemberT, Status (*CustomDecodeFn)(View, MemberT&)>
+Status DecodeUserCustomFieldThunk(View val, void* field_ptr,
+                                  const FieldOptions* /*extras*/,
+                                  const DecodePolicy& /*policy*/,
+                                  const PathNode* field_path,
+                                  std::uint8_t /*flags*/) {
+  Status st = CustomDecodeFn(val, *static_cast<MemberT*>(field_ptr));
   if (!st.has_value()) {
-    return HandleDecodeFailure(std::move(st), policy, &field_path, key);
+    return PrefixFieldError(std::move(st), field_path);
   }
   return Ok();
 }
+
+template <JsonWireStruct T, std::size_t I>
+Status DecodeNullableResetFieldThunk(View val, void* field_ptr,
+                                     const FieldOptions* extras,
+                                     const DecodePolicy& policy,
+                                     const PathNode* field_path,
+                                     std::uint8_t flags) {
+  constexpr auto kField = std::get<I>(GetFieldTable<T>());
+  using MemberT = typename decltype(kField)::MemberType;
+  if (val.IsNull()) {
+    *static_cast<MemberT*>(field_ptr) = T{}.*(kField.member);
+    return Ok();
+  }
+  return DecodeCustomFieldThunk<MemberT>(val, field_ptr, extras, policy,
+                                         field_path, flags);
+}
+
+template <JsonWireStruct T, std::size_t I>
+struct FieldExtrasHolder {
+  static constexpr FieldOptions kValue = []() consteval {
+    constexpr auto kOpts = std::get<I>(GetFieldTable<T>()).options;
+    return FieldOptions{
+        .required = kOpts.required,
+        .nullable = kOpts.nullable,
+        .non_empty = kOpts.non_empty,
+        .minimum = kOpts.minimum,
+        .maximum = kOpts.maximum,
+        .min_number = kOpts.min_number,
+        .max_number = kOpts.max_number,
+        .min_items = kOpts.min_items,
+        .max_items = kOpts.max_items,
+        .allowed_values = kOpts.allowed_values,
+    };
+  }();
+};
+
+template <JsonWireStruct T, std::size_t I>
+consteval CompactDecodeField MakeCompactDecodeField() noexcept {
+  constexpr auto kField = std::get<I>(GetFieldTable<T>());
+  using MemberT = typename decltype(kField)::MemberType;
+  constexpr bool kHasCustomDecode = (kField.custom_decode != nullptr);
+  constexpr bool kNeedsNullableReset =
+      kField.options.nullable && !kHasCustomDecode &&
+      !IsOptional<MemberT>::value && !std::same_as<MemberT, Value> &&
+      !std::same_as<MemberT, RawJson> && std::default_initializable<T>;
+  constexpr FieldTag kTag =
+      (kHasCustomDecode || kNeedsNullableReset) ? FieldTag::kCustom
+                                                : ClassifyFieldTag<MemberT>();
+  const FieldOptions* extras = nullptr;
+  if constexpr (!kHasCustomDecode && HasDecodeExtras(kField.options)) {
+    extras = &FieldExtrasHolder<T, I>::kValue;
+  }
+  CompactDecodeField entry{
+      .key_data = kField.key.data(),
+      .key_len = static_cast<std::uint16_t>(kField.key.size()),
+      .tag = kTag,
+      .flags = PackDecodeFlags(kField.options),
+      .custom_decode = nullptr,
+      .extras = extras,
+  };
+  if constexpr (kHasCustomDecode) {
+    entry.custom_decode =
+        &DecodeUserCustomFieldThunk<MemberT, kField.custom_decode>;
+  } else if constexpr (kNeedsNullableReset) {
+    entry.custom_decode = &DecodeNullableResetFieldThunk<T, I>;
+  } else if constexpr (kTag == FieldTag::kCustom) {
+    entry.custom_decode = &DecodeCustomFieldThunk<MemberT>;
+  }
+  return entry;
+}
+
+template <JsonWireStruct T>
+struct StructDecodeTable {
+  static constexpr std::size_t kCount =
+      std::tuple_size_v<decltype(GetFieldTable<T>())>;
+  static constexpr auto kFields =
+      []<std::size_t... Is>(std::index_sequence<Is...>) consteval {
+        return std::array<CompactDecodeField, kCount>{
+            MakeCompactDecodeField<T, Is>()...};
+      }(std::make_index_sequence<kCount>{});
+};
 
 template <JsonWireStruct T>
 Status DecodeStruct(View view, T& out, const DecodePolicy& policy,
@@ -755,62 +1021,12 @@ Status DecodeStruct(View view, T& out, const DecodePolicy& policy,
   static_assert(IsValidWireStruct<T>(),
                 "Wire Struct field descriptor table has empty or duplicate "
                 "keys or invalid constraints");
-  if (!view.IsObject()) {
-    return FailField(path, "must be a JSON object");
+  if constexpr (StructDecodeTable<T>::kCount == 0) {
+    return DecodeStructByTable(view, &out, {}, nullptr, policy, path, is_root);
+  } else {
+    return DecodeStructByTable(view, &out, StructDecodeTable<T>::kFields,
+                               StructOffsets<T>(), policy, path, is_root);
   }
-
-  constexpr auto kTable = GetFieldTable<T>();
-  constexpr auto kKeys = WireStructKeys<T>();
-  PIKE_TRY(CheckUnknownKeys(view, kKeys, policy, path, is_root));
-
-  constexpr std::size_t kCount = std::tuple_size_v<decltype(kTable)>;
-  Status status = Ok();
-  [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-    (([&] {
-       if (!status.has_value()) {
-         return;
-       }
-       constexpr auto kField = std::get<Is>(kTable);
-       using MemberT = typename decltype(kField)::MemberType;
-       if constexpr (kField.options.nullable &&
-                     kField.custom_decode == nullptr &&
-                     !IsOptional<MemberT>::value &&
-                     !std::same_as<MemberT, Value> &&
-                     !std::same_as<MemberT, RawJson> &&
-                     std::default_initializable<T>) {
-         if (!is_root || policy.include_root_field == nullptr ||
-             policy.include_root_field(kField.key)) {
-           if (const View val = view.Find(kField.key); val && val.IsNull()) {
-             out.*(kField.member) = T{}.*(kField.member);
-             return;
-           }
-         }
-       }
-       if constexpr (HasDecodeOptions(kField.options)) {
-         constexpr FieldOptions kDecodeOpts{
-             .required = kField.options.required,
-             .nullable = kField.options.nullable,
-             .non_empty = kField.options.non_empty,
-             .minimum = kField.options.minimum,
-             .maximum = kField.options.maximum,
-             .min_number = kField.options.min_number,
-             .max_number = kField.options.max_number,
-             .min_items = kField.options.min_items,
-             .max_items = kField.options.max_items,
-             .allowed_values = kField.options.allowed_values,
-         };
-         status = DecodeTypedField(view, out.*(kField.member), kField.key,
-                                   kDecodeOpts, kField.custom_decode, policy,
-                                   path, is_root);
-       } else {
-         status = DecodeTypedField(view, out.*(kField.member), kField.key,
-                                   kDefaultFieldOptions, kField.custom_decode,
-                                   policy, path, is_root);
-       }
-     }()),
-     ...);
-  }(std::make_index_sequence<kCount>{});
-  return status;
 }
 
 template <typename T>
@@ -859,27 +1075,26 @@ void WriteStructSchemaBody(Writer& writer, const SchemaOptions& options,
                 "Wire Struct field descriptor table has empty or duplicate "
                 "keys or invalid constraints");
   WriteStructSchemaHeader(writer, is_root, outer_opts);
-  constexpr auto kTable = GetFieldTable<T>();
+  constexpr std::size_t kCount =
+      std::tuple_size_v<decltype(GetFieldTable<T>())>;
   std::vector<std::string_view> required;
-  std::apply(
-      [&](const auto&... field) {
-        (([&] {
-           if (is_root && options.include_root_field != nullptr &&
-               !options.include_root_field(field.key)) {
-             return;
-           }
-           writer.BeginObject(field.key);
-           WriteValueSchema<UnwrapOptional<
-               typename std::decay_t<decltype(field)>::MemberType>>(
-               writer, field.options);
-           writer.EndObject();
-           if (field.options.required) {
-             required.push_back(field.key);
-           }
-         }()),
-         ...);
-      },
-      kTable);
+  [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+    (([&] {
+       constexpr auto kField = std::get<Is>(GetFieldTable<T>());
+       if (is_root && options.include_root_field != nullptr &&
+           !options.include_root_field(kField.key)) {
+         return;
+       }
+       writer.BeginObject(kField.key);
+       WriteValueSchema<UnwrapOptional<typename decltype(kField)::MemberType>>(
+           writer, kField.options);
+       writer.EndObject();
+       if constexpr (kField.options.required) {
+         required.push_back(kField.key);
+       }
+     }()),
+     ...);
+  }(std::make_index_sequence<kCount>{});
   WriteStructSchemaFooter(writer, required, is_root, options);
 }
 

@@ -1,4 +1,5 @@
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/Zlib.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,14 +27,8 @@
 #define STBI_WRITE_NO_STDIO
 #define STBIW_ASSERT(x) ((void)(x))
 
-#define STBIR_ASSERT(x) ((void)(x))
-// Avoid out-of-bounds negative pointer arithmetic in stb_image_resize2's SIMD
-// sRGB table lookup (`fp32_to_srgb8_tab4 - (127-13)*8`), which triggers UBSan.
-#define STBIR_NO_SIMD
-
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
-#define STB_IMAGE_RESIZE_IMPLEMENTATION
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -59,7 +54,6 @@
 #endif
 
 #include <stb_image.h>
-#include <stb_image_resize2.h>
 #include <stb_image_write.h>
 
 #if defined(__clang__)
@@ -259,22 +253,185 @@ std::vector<std::uint8_t> CompositeRgbaOverWhite(
   return rgb;
 }
 
+float MitchellWeight(float x) noexcept {
+  const float ax = std::fabs(x);
+  if (ax >= 2.0F) {
+    return 0.0F;
+  }
+  // Mitchell-Netravali cubic filter with B = 1/3, C = 1/3.
+  const float ax2 = ax * ax;
+  const float ax3 = ax2 * ax;
+  if (ax < 1.0F) {
+    return ((7.0F * ax3) - (12.0F * ax2) + (16.0F / 3.0F)) * (1.0F / 6.0F);
+  }
+  return ((-7.0F / 3.0F) * ax3 + (12.0F * ax2) - (20.0F * ax) +
+          (32.0F / 3.0F)) *
+         (1.0F / 6.0F);
+}
+
+std::array<float, 256> BuildSrgbToLinearLut() noexcept {
+  std::array<float, 256> lut{};
+  for (std::size_t i = 0U; i < 256U; ++i) {
+    const float c = static_cast<float>(i) / 255.0F;
+    lut[i] = (c <= 0.04045F) ? (c / 12.92F)
+                             : std::pow((c + 0.055F) / 1.055F, 2.4F);
+  }
+  return lut;
+}
+
+std::uint8_t LinearToSrgb8(float v) noexcept {
+  const float clamped = std::clamp(v, 0.0F, 1.0F);
+  const float srgb = (clamped <= 0.0031308F)
+                         ? (clamped * 12.92F)
+                         : (1.055F * std::pow(clamped, 1.0F / 2.4F) - 0.055F);
+  const int rounded = static_cast<int>(std::lround(srgb * 255.0F));
+  return static_cast<std::uint8_t>(std::clamp(rounded, 0, 255));
+}
+
+struct AxisTap {
+  std::uint32_t first{0};
+  std::uint32_t count{0};
+  std::uint32_t weight_offset{0};
+};
+
+struct AxisPlan {
+  std::vector<AxisTap> taps{};
+  std::vector<float> weights{};
+};
+
+AxisPlan BuildAxisPlan(std::uint32_t src_len, std::uint32_t dst_len) {
+  AxisPlan plan;
+  plan.taps.resize(dst_len);
+  const float scale =
+      static_cast<float>(dst_len) / static_cast<float>(src_len);
+  const float filter_scale = (scale < 1.0F) ? scale : 1.0F;
+  const float support = 2.0F / filter_scale;
+  const auto max_taps =
+      static_cast<std::size_t>(std::ceil(support * 2.0F)) + 2U;
+  plan.weights.reserve(static_cast<std::size_t>(dst_len) * max_taps);
+
+  for (std::uint32_t dst_i = 0U; dst_i < dst_len; ++dst_i) {
+    const float center =
+        (static_cast<float>(dst_i) + 0.5F) / scale - 0.5F;
+    const int left =
+        std::max(0, static_cast<int>(std::floor(center - support)));
+    const int right = std::min(
+        static_cast<int>(src_len) - 1,
+        static_cast<int>(std::ceil(center + support)));
+    const auto w_offset = static_cast<std::uint32_t>(plan.weights.size());
+    float sum = 0.0F;
+    for (int s = left; s <= right; ++s) {
+      const float w =
+          MitchellWeight((static_cast<float>(s) - center) * filter_scale);
+      plan.weights.push_back(w);
+      sum += w;
+    }
+    const auto count = static_cast<std::uint32_t>(right - left + 1);
+    if (sum != 0.0F) {
+      const float inv = 1.0F / sum;
+      for (std::uint32_t k = 0U; k < count; ++k) {
+        plan.weights[w_offset + k] *= inv;
+      }
+    } else if (count > 0U) {
+      plan.weights[w_offset] = 1.0F;
+    }
+    plan.taps[dst_i] = AxisTap{
+        .first = static_cast<std::uint32_t>(left),
+        .count = count,
+        .weight_offset = w_offset,
+    };
+  }
+  return plan;
+}
+
 Result<std::vector<std::uint8_t>> ResizePixels(
     std::span<const std::uint8_t> src, std::uint32_t src_w, std::uint32_t src_h,
     std::uint32_t dst_w, std::uint32_t dst_h, int channels) {
   if (src_w == dst_w && src_h == dst_h) {
     return std::vector<std::uint8_t>(src.begin(), src.end());
   }
-  const std::size_t dst_size = static_cast<std::size_t>(dst_w) *
-                               static_cast<std::size_t>(dst_h) *
-                               static_cast<std::size_t>(channels);
-  std::vector<std::uint8_t> dst(dst_size);
-  const stbir_pixel_layout layout = channels == 4 ? STBIR_RGBA : STBIR_RGB;
-  unsigned char* res = stbir_resize_uint8_srgb(
-      src.data(), static_cast<int>(src_w), static_cast<int>(src_h), 0,
-      dst.data(), static_cast<int>(dst_w), static_cast<int>(dst_h), 0, layout);
-  if (res == nullptr) {
+  if (src_w == 0U || src_h == 0U || dst_w == 0U || dst_h == 0U ||
+      (channels != 3 && channels != 4)) {
     return Fail(ErrorCode::kInternal, "failed to resize image pixels");
+  }
+  const auto ch = static_cast<std::size_t>(channels);
+  const auto srgb_lut = BuildSrgbToLinearLut();
+  const AxisPlan x_plan = BuildAxisPlan(src_w, dst_w);
+  const AxisPlan y_plan = BuildAxisPlan(src_h, dst_h);
+
+  // Horizontal pass: sRGB uint8 -> linear float (premultiplied RGB for RGBA).
+  std::vector<float> tmp(static_cast<std::size_t>(src_h) *
+                         static_cast<std::size_t>(dst_w) * ch);
+  std::vector<float> row_lin(static_cast<std::size_t>(src_w) * ch);
+  for (std::uint32_t y = 0U; y < src_h; ++y) {
+    const std::size_t src_row =
+        static_cast<std::size_t>(y) * static_cast<std::size_t>(src_w) * ch;
+    for (std::uint32_t x = 0U; x < src_w; ++x) {
+      const std::size_t idx = static_cast<std::size_t>(x) * ch;
+      if (ch == 4U) {
+        const float a = static_cast<float>(src[src_row + idx + 3U]) / 255.0F;
+        row_lin[idx] = srgb_lut[src[src_row + idx]] * a;
+        row_lin[idx + 1U] = srgb_lut[src[src_row + idx + 1U]] * a;
+        row_lin[idx + 2U] = srgb_lut[src[src_row + idx + 2U]] * a;
+        row_lin[idx + 3U] = a;
+      } else {
+        row_lin[idx] = srgb_lut[src[src_row + idx]];
+        row_lin[idx + 1U] = srgb_lut[src[src_row + idx + 1U]];
+        row_lin[idx + 2U] = srgb_lut[src[src_row + idx + 2U]];
+      }
+    }
+    const std::size_t dst_row =
+        static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) * ch;
+    for (std::uint32_t dx = 0U; dx < dst_w; ++dx) {
+      const AxisTap& tap = x_plan.taps[dx];
+      std::array<float, 4> acc{0.0F, 0.0F, 0.0F, 0.0F};
+      for (std::uint32_t k = 0U; k < tap.count; ++k) {
+        const float w = x_plan.weights[tap.weight_offset + k];
+        const std::size_t sidx = static_cast<std::size_t>(tap.first + k) * ch;
+        for (std::size_t c = 0U; c < ch; ++c) {
+          acc[c] += row_lin[sidx + c] * w;
+        }
+      }
+      const std::size_t didx = dst_row + static_cast<std::size_t>(dx) * ch;
+      for (std::size_t c = 0U; c < ch; ++c) {
+        tmp[didx + c] = acc[c];
+      }
+    }
+  }
+
+  // Vertical pass: linear float -> sRGB uint8.
+  std::vector<std::uint8_t> dst(static_cast<std::size_t>(dst_h) *
+                                static_cast<std::size_t>(dst_w) * ch);
+  const std::size_t dst_stride = static_cast<std::size_t>(dst_w) * ch;
+  for (std::uint32_t dy = 0U; dy < dst_h; ++dy) {
+    const AxisTap& tap = y_plan.taps[dy];
+    const std::size_t out_row = static_cast<std::size_t>(dy) * dst_stride;
+    for (std::uint32_t dx = 0U; dx < dst_w; ++dx) {
+      const std::size_t col = static_cast<std::size_t>(dx) * ch;
+      std::array<float, 4> acc{0.0F, 0.0F, 0.0F, 0.0F};
+      for (std::uint32_t k = 0U; k < tap.count; ++k) {
+        const float w = y_plan.weights[tap.weight_offset + k];
+        const std::size_t tidx =
+            static_cast<std::size_t>(tap.first + k) * dst_stride + col;
+        for (std::size_t c = 0U; c < ch; ++c) {
+          acc[c] += tmp[tidx + c] * w;
+        }
+      }
+      const std::size_t oidx = out_row + col;
+      if (ch == 4U) {
+        const float a = std::clamp(acc[3], 0.0F, 1.0F);
+        const float inv_a = (a > 1e-6F) ? (1.0F / a) : 0.0F;
+        dst[oidx] = LinearToSrgb8(acc[0] * inv_a);
+        dst[oidx + 1U] = LinearToSrgb8(acc[1] * inv_a);
+        dst[oidx + 2U] = LinearToSrgb8(acc[2] * inv_a);
+        dst[oidx + 3U] = static_cast<std::uint8_t>(
+            std::clamp(static_cast<int>(std::lround(a * 255.0F)), 0, 255));
+      } else {
+        dst[oidx] = LinearToSrgb8(acc[0]);
+        dst[oidx + 1U] = LinearToSrgb8(acc[1]);
+        dst[oidx + 2U] = LinearToSrgb8(acc[2]);
+      }
+    }
   }
   return dst;
 }
@@ -536,6 +693,27 @@ Result<std::string> TranscodeImageToPng(std::span<const std::uint8_t> bytes,
   PIKE_ASSIGN_OR_RETURN(DecodedImage decoded, DecodeSafeWithStb(bytes));
   return EncodePngBuffer(decoded.pixels, decoded.width, decoded.height,
                          decoded.channels);
+}
+
+Result<std::string> ZlibDecompress(std::span<const std::uint8_t> compressed) {
+  if (compressed.empty() ||
+      compressed.size() >
+          static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "invalid compressed payload length");
+  }
+  int out_len = 0;
+  char* raw = stbi_zlib_decode_malloc(
+      reinterpret_cast<const char*>(compressed.data()),
+      static_cast<int>(compressed.size()), &out_len);
+  if (raw == nullptr || out_len < 0) {
+    if (raw != nullptr) {
+      stbi_image_free(raw);
+    }
+    return Fail(ErrorCode::kInternal, "failed to decompress zlib asset");
+  }
+  StbiPixels guard{reinterpret_cast<unsigned char*>(raw)};
+  return std::string{raw, static_cast<std::size_t>(out_len)};
 }
 
 }  // namespace pike

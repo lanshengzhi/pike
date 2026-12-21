@@ -56,6 +56,9 @@ struct IsPikeExpected : std::false_type {};
 template <typename V>
 struct IsPikeExpected<std::expected<V, Error>> : std::true_type {};
 
+template <typename V>
+struct IsPikeExpected<Result<V>> : std::true_type {};
+
 }  // namespace detail
 
 // Controlled background worker pool attached to `EventLoop` via Linux

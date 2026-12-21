@@ -144,46 +144,113 @@ std::string Error::Format() const {
   return out;
 }
 
-ErrorBuilder::ErrorBuilder(Error err) noexcept : err_(std::move(err)) {}
-ErrorBuilder::~ErrorBuilder() = default;
-ErrorBuilder::ErrorBuilder(ErrorBuilder&&) noexcept = default;
-ErrorBuilder& ErrorBuilder::operator=(ErrorBuilder&&) noexcept = default;
+namespace detail {
+
+Error* BoxNewError(Error&& err) {
+  return std::make_unique<Error>(std::move(err)).release();
+}
+
+Error* BoxCopyError(const Error& err) {
+  return std::make_unique<Error>(err).release();
+}
+
+Error* BoxCloneError(const Error* err) {
+  return err != nullptr ? std::make_unique<Error>(*err).release() : nullptr;
+}
+
+void BoxDeleteError(Error* err) noexcept {
+  std::unique_ptr<Error> owner{err};
+  owner.reset();
+}
+
+BoxedError PropagateBoxedError(Error* err, SourceLoc loc) {
+  if (err != nullptr) {
+    err->PushFrame(loc);
+  }
+  return BoxedError{err};
+}
+
+}  // namespace detail
+
+ErrorBuilder::ErrorBuilder(Error err)
+    : err_(detail::BoxNewError(std::move(err))) {}
+ErrorBuilder::ErrorBuilder(detail::BoxedError boxed) noexcept
+    : err_(boxed.ptr) {}
+ErrorBuilder::~ErrorBuilder() {
+  if (err_ != nullptr) {
+    detail::BoxDeleteError(err_);
+  }
+}
+ErrorBuilder::ErrorBuilder(ErrorBuilder&& other) noexcept
+    : err_(std::exchange(other.err_, nullptr)) {}
+ErrorBuilder& ErrorBuilder::operator=(ErrorBuilder&& other) noexcept {
+  if (this != &other) {
+    if (err_ != nullptr) {
+      detail::BoxDeleteError(err_);
+    }
+    err_ = std::exchange(other.err_, nullptr);
+  }
+  return *this;
+}
 
 ErrorBuilder& ErrorBuilder::WithSysOrHttpCode(
     std::int64_t code_val) & noexcept {
-  err_.sys_or_http_code = code_val;
+  if (err_ != nullptr) {
+    err_->sys_or_http_code = code_val;
+  }
   return *this;
 }
 ErrorBuilder&& ErrorBuilder::WithSysOrHttpCode(
     std::int64_t code_val) && noexcept {
-  err_.sys_or_http_code = code_val;
+  if (err_ != nullptr) {
+    err_->sys_or_http_code = code_val;
+  }
   return std::move(*this);
 }
 
 ErrorBuilder& ErrorBuilder::WithRetryAfterMs(std::uint64_t ms) & noexcept {
-  err_.retry_after_ms = ms;
+  if (err_ != nullptr) {
+    err_->retry_after_ms = ms;
+  }
   return *this;
 }
 ErrorBuilder&& ErrorBuilder::WithRetryAfterMs(std::uint64_t ms) && noexcept {
-  err_.retry_after_ms = ms;
+  if (err_ != nullptr) {
+    err_->retry_after_ms = ms;
+  }
   return std::move(*this);
 }
 
 ErrorBuilder& ErrorBuilder::WithPartialOutputEmitted(bool emitted) & noexcept {
-  err_.partial_output_emitted = emitted;
+  if (err_ != nullptr) {
+    err_->partial_output_emitted = emitted;
+  }
   return *this;
 }
 ErrorBuilder&& ErrorBuilder::WithPartialOutputEmitted(
     bool emitted) && noexcept {
-  err_.partial_output_emitted = emitted;
+  if (err_ != nullptr) {
+    err_->partial_output_emitted = emitted;
+  }
   return std::move(*this);
 }
 
-ErrorBuilder::operator std::unexpected<Error>() && noexcept {
-  return std::unexpected<Error>(std::move(err_));
+ErrorBuilder::operator detail::BoxedError() && noexcept {
+  return detail::BoxedError{std::exchange(err_, nullptr)};
 }
 
-ErrorBuilder::operator Error() && noexcept { return std::move(err_); }
+ErrorBuilder::operator std::unexpected<Error>() && noexcept {
+  return std::unexpected<Error>(std::move(*this).operator Error());
+}
+
+ErrorBuilder::operator Error() && noexcept {
+  Error out;
+  if (err_ != nullptr) {
+    out = std::move(*err_);
+    detail::BoxDeleteError(std::exchange(err_, nullptr));
+  }
+  return out;
+}
 
 Error MakeError(ErrorCode code, std::string message, SourceLoc loc) {
   Error err;
@@ -198,11 +265,15 @@ Error MakeError(ErrorCode code, const char* message, SourceLoc loc) {
 }
 
 ErrorBuilder Fail(ErrorCode code, std::string message, SourceLoc loc) {
-  return ErrorBuilder(MakeError(code, std::move(message), loc));
+  auto err = std::make_unique<Error>();
+  err->code = code;
+  err->message = std::move(message);
+  err->PushFrame(loc);
+  return ErrorBuilder(detail::BoxedError{err.release()});
 }
 
 ErrorBuilder Fail(ErrorCode code, const char* message, SourceLoc loc) {
-  return ErrorBuilder(MakeError(code, message, loc));
+  return Fail(code, std::string(message != nullptr ? message : ""), loc);
 }
 
 std::string_view ErrorCodeName(ErrorCode code) noexcept {

@@ -1,14 +1,15 @@
 #pragma once
 
-#include <string_view>
+#include <cstdint>
+#include <span>
 
 namespace pike::session::export_html_assets {
 
-extern const std::string_view kTemplateHtml;
-extern const std::string_view kTemplateCss;
-extern const std::string_view kTemplateJs;
-extern const std::string_view kMarkedJs;
-extern const std::string_view kMarkedCjkFriendlyJs;
-extern const std::string_view kHighlightJs;
+extern const std::span<const std::uint8_t> kTemplateHtmlZlib;
+extern const std::span<const std::uint8_t> kTemplateCssZlib;
+extern const std::span<const std::uint8_t> kTemplateJsZlib;
+extern const std::span<const std::uint8_t> kMarkedJsZlib;
+extern const std::span<const std::uint8_t> kMarkedCjkFriendlyJsZlib;
+extern const std::span<const std::uint8_t> kHighlightJsZlib;
 
 }  // namespace pike::session::export_html_assets

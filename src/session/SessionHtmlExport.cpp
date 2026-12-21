@@ -7,6 +7,7 @@
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/Zlib.hpp"
 
 #include <algorithm>
 #include <array>
@@ -691,20 +692,31 @@ Result<std::string> ExportSnapshotToHtmlFile(
   const std::string theme_vars =
       BuildThemeVars(theme, &body_bg, &container_bg, &info_bg);
 
-  std::string css{export_html_assets::kTemplateCss};
+  PIKE_ASSIGN_OR_RETURN(std::string css,
+                        pike::ZlibDecompress(export_html_assets::kTemplateCssZlib));
   ReplaceAll(css, "{{THEME_VARS}}", theme_vars);
   ReplaceAll(css, "{{BODY_BG}}", body_bg);
   ReplaceAll(css, "{{CONTAINER_BG}}", container_bg);
   ReplaceAll(css, "{{INFO_BG}}", info_bg);
 
-  std::string html{export_html_assets::kTemplateHtml};
+  PIKE_ASSIGN_OR_RETURN(std::string html,
+                        pike::ZlibDecompress(export_html_assets::kTemplateHtmlZlib));
+  PIKE_ASSIGN_OR_RETURN(std::string marked_js,
+                        pike::ZlibDecompress(export_html_assets::kMarkedJsZlib));
+  PIKE_ASSIGN_OR_RETURN(
+      std::string marked_cjk_js,
+      pike::ZlibDecompress(export_html_assets::kMarkedCjkFriendlyJsZlib));
+  PIKE_ASSIGN_OR_RETURN(std::string highlight_js,
+                        pike::ZlibDecompress(export_html_assets::kHighlightJsZlib));
+  PIKE_ASSIGN_OR_RETURN(std::string template_js,
+                        pike::ZlibDecompress(export_html_assets::kTemplateJsZlib));
+
   ReplaceAll(html, "{{CSS}}", css);
   ReplaceAll(html, "{{SESSION_DATA}}", encoded);
-  ReplaceAll(html, "{{MARKED_JS}}", export_html_assets::kMarkedJs);
-  ReplaceAll(html, "{{MARKED_CJK_FRIENDLY_JS}}",
-             export_html_assets::kMarkedCjkFriendlyJs);
-  ReplaceAll(html, "{{HIGHLIGHT_JS}}", export_html_assets::kHighlightJs);
-  ReplaceAll(html, "{{JS}}", export_html_assets::kTemplateJs);
+  ReplaceAll(html, "{{MARKED_JS}}", marked_js);
+  ReplaceAll(html, "{{MARKED_CJK_FRIENDLY_JS}}", marked_cjk_js);
+  ReplaceAll(html, "{{HIGHLIGHT_JS}}", highlight_js);
+  ReplaceAll(html, "{{JS}}", template_js);
 
   PIKE_TRY(pike::WriteFileAtomically(
       target_path, html,
