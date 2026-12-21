@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -67,6 +68,22 @@ inline constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
     sv.remove_prefix(kUtf8Bom.size());
   }
   return sv;
+}
+
+[[nodiscard]] constexpr int HexDigitValue(char ch) noexcept {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+  if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+  return -1;
+}
+
+// Counts '\n' bytes in [data, data + len) using SSE2 when available.
+[[nodiscard]] std::uint64_t CountNewlinesFast(const char* data,
+                                              std::size_t len) noexcept;
+
+[[nodiscard]] inline std::uint64_t CountNewlinesFast(
+    std::string_view sv) noexcept {
+  return CountNewlinesFast(sv.data(), sv.size());
 }
 
 }  // namespace pike

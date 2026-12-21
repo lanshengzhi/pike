@@ -634,174 +634,6 @@ constexpr std::size_t kMaxIgnoreFileBytes = std::size_t{256} * 1024U;
 constexpr std::array<std::string_view, 3> kIgnoreFileNames = {
     ".gitignore", ".ignore", ".fdignore"};
 
-bool MatchCharClass(std::string_view pat, std::size_t& idx, char ch) noexcept {
-  if (ch == '/') return false;
-  std::size_t i = idx + 1U;
-  if (i >= pat.size()) return false;
-  bool negate = false;
-  if (pat[i] == '!' || pat[i] == '^') {
-    negate = true;
-    ++i;
-  }
-  bool matched = false;
-  bool first = true;
-  while (i < pat.size() && (first || pat[i] != ']')) {
-    first = false;
-    const char start_ch = pat[i++];
-    if (i + 1U < pat.size() && pat[i] == '-' && pat[i + 1U] != ']') {
-      const char end_ch = pat[i + 1U];
-      i += 2U;
-      if (static_cast<unsigned char>(ch) >=
-              static_cast<unsigned char>(start_ch) &&
-          static_cast<unsigned char>(ch) <=
-              static_cast<unsigned char>(end_ch)) {
-        matched = true;
-      }
-    } else if (ch == start_ch) {
-      matched = true;
-    }
-  }
-  if (i >= pat.size() || pat[i] != ']') return false;
-  idx = i;
-  return negate ? !matched : matched;
-}
-
-void StepGlobDoubleStar(bool slash_after, std::string_view text,
-                        const std::vector<std::uint8_t>& prev,
-                        std::vector<std::uint8_t>& curr) noexcept {
-  const std::size_t tlen = text.size();
-  bool seen = false;
-  for (std::size_t j = 0; j <= tlen; ++j) {
-    if (prev[j] != 0U) {
-      seen = true;
-      curr[j] = 1U;
-    }
-    if (!seen) continue;
-    if (!slash_after || (j > 0U && text[j - 1U] == '/')) curr[j] = 1U;
-  }
-}
-
-void StepGlobSingleStar(std::string_view text,
-                        const std::vector<std::uint8_t>& prev,
-                        std::vector<std::uint8_t>& curr) noexcept {
-  const std::size_t tlen = text.size();
-  for (std::size_t j = 0; j <= tlen; ++j) {
-    if (prev[j] != 0U) curr[j] = 1U;
-    if (j > 0U && curr[j - 1U] != 0U && text[j - 1U] != '/') curr[j] = 1U;
-  }
-}
-
-void StepGlobBracket(std::string_view pat, std::size_t& idx,
-                     std::string_view text,
-                     const std::vector<std::uint8_t>& prev,
-                     std::vector<std::uint8_t>& curr) noexcept {
-  const std::size_t plen = pat.size();
-  const std::size_t tlen = text.size();
-  std::size_t close_idx = std::string_view::npos;
-  for (std::size_t k = idx + 2U; k < plen; ++k) {
-    if (pat[k] == ']') {
-      close_idx = k;
-      break;
-    }
-  }
-  if (close_idx == std::string_view::npos) {
-    for (std::size_t j = 0; j < tlen; ++j) {
-      if (prev[j] != 0U && text[j] == '[') curr[j + 1U] = 1U;
-    }
-    return;
-  }
-  for (std::size_t j = 0; j < tlen; ++j) {
-    if (prev[j] == 0U) continue;
-    std::size_t probe = idx;
-    if (MatchCharClass(pat, probe, text[j])) curr[j + 1U] = 1U;
-  }
-  idx = close_idx;
-}
-
-void StepGlobLiteral(char lit, bool is_question, std::string_view text,
-                     const std::vector<std::uint8_t>& prev,
-                     std::vector<std::uint8_t>& curr) noexcept {
-  const std::size_t tlen = text.size();
-  for (std::size_t j = 0; j < tlen; ++j) {
-    if (prev[j] == 0U) continue;
-    const bool ok = is_question ? (text[j] != '/') : (text[j] == lit);
-    if (ok) curr[j + 1U] = 1U;
-  }
-}
-
-bool MatchIgnoreGlob(std::string_view pat, std::string_view text) {
-  const std::size_t plen = pat.size();
-  const std::size_t tlen = text.size();
-  std::vector<std::uint8_t> prev(tlen + 1U, 0U);
-  std::vector<std::uint8_t> curr(tlen + 1U, 0U);
-  prev[0] = 1U;
-
-  for (std::size_t i = 0; i < plen; ++i) {
-    std::fill(curr.begin(), curr.end(), std::uint8_t{0U});
-    if (pat[i] == '*' && i + 1U < plen && pat[i + 1U] == '*') {
-      const bool slash_after = (i + 2U < plen && pat[i + 2U] == '/');
-      StepGlobDoubleStar(slash_after, text, prev, curr);
-      i += slash_after ? 2U : 1U;
-    } else if (pat[i] == '*') {
-      StepGlobSingleStar(text, prev, curr);
-    } else if (pat[i] == '[') {
-      StepGlobBracket(pat, i, text, prev, curr);
-    } else {
-      bool is_q = (pat[i] == '?');
-      char lit = pat[i];
-      if (lit == '\\' && i + 1U < plen) {
-        lit = pat[++i];
-        is_q = false;
-      }
-      StepGlobLiteral(lit, is_q, text, prev, curr);
-    }
-    std::swap(prev, curr);
-  }
-  return prev[tlen] != 0U;
-}
-
-template <typename RuleT>
-void ParseIgnoreFileContent(std::string_view content, std::vector<RuleT>& out) {
-  std::size_t pos = 0;
-  while (pos < content.size()) {
-    const std::size_t nl = content.find('\n', pos);
-    std::string_view line = nl == std::string_view::npos
-                                ? content.substr(pos)
-                                : content.substr(pos, nl - pos);
-    pos = nl == std::string_view::npos ? content.size() : nl + 1U;
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1U);
-    while (!line.empty() && line.back() == ' ') {
-      if (line.size() >= 2U && line[line.size() - 2U] == '\\') break;
-      line.remove_suffix(1U);
-    }
-    if (line.empty() || line.front() == '#') continue;
-
-    RuleT rule;
-    if (line.front() == '!') {
-      rule.negated = true;
-      line.remove_prefix(1U);
-    }
-    if (line.starts_with("\\#") || line.starts_with("\\!")) {
-      line.remove_prefix(1U);
-    }
-    if (line.empty()) continue;
-
-    if (line.back() == '/') {
-      rule.dir_only = true;
-      while (!line.empty() && line.back() == '/') line.remove_suffix(1U);
-    }
-    if (line.empty()) continue;
-
-    const bool leading_slash = (line.front() == '/');
-    if (leading_slash) line.remove_prefix(1U);
-    if (line.empty()) continue;
-
-    rule.anchored = leading_slash || (line.find('/') != std::string_view::npos);
-    rule.pattern.assign(line);
-    out.push_back(std::move(rule));
-  }
-}
-
 template <typename RuleT>
 void AppendIgnoreRulesFromFile(const fs::path& file_path,
                                std::vector<RuleT>& out) {
@@ -810,7 +642,7 @@ void AppendIgnoreRulesFromFile(const fs::path& file_path,
   const auto sz = fs::file_size(file_path, ec);
   if (ec || sz == 0 || sz > kMaxIgnoreFileBytes) return;
   if (const auto text = ReadTextFile(file_path.string())) {
-    ParseIgnoreFileContent(*text, out);
+    pike::ParseGitIgnoreContent(*text, out);
   }
 }
 
@@ -919,9 +751,7 @@ bool GitIgnoreStack::IsIgnored(std::string_view rel_path,
       rel_to_layer = rel_path;
     }
     for (const Rule& rule : layer.rules) {
-      if (rule.dir_only && !is_dir) continue;
-      const std::string_view target = rule.anchored ? rel_to_layer : basename;
-      if (res_detail::MatchIgnoreGlob(rule.pattern, target)) {
+      if (pike::MatchGitIgnoreRule(rule, rel_to_layer, basename, is_dir)) {
         ignored = !rule.negated;
       }
     }

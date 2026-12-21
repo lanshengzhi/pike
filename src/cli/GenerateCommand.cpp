@@ -7,6 +7,7 @@
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
+#include "pike/cli/HostProtocol.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/frontend/SessionSpec.hpp"
@@ -49,59 +50,7 @@ constexpr std::uint32_t kMaxInvestigateMaxTurns = 64U;
 constexpr std::uint64_t kDefaultInvestigateTimeoutMs = 120'000U;
 constexpr std::size_t kMaxRedactedErrorChars = 256U;
 
-std::string_view ErrorCodeSnake(pike::ErrorCode code) noexcept {
-  switch (code) {
-    case pike::ErrorCode::kUnknown:
-      return "unknown";
-    case pike::ErrorCode::kInvalidArgument:
-      return "invalid_argument";
-    case pike::ErrorCode::kNotFound:
-      return "not_found";
-    case pike::ErrorCode::kAlreadyExists:
-      return "already_exists";
-    case pike::ErrorCode::kPermissionDenied:
-      return "permission_denied";
-    case pike::ErrorCode::kIoError:
-      return "io_error";
-    case pike::ErrorCode::kTimeout:
-      return "timeout";
-    case pike::ErrorCode::kCancelled:
-      return "cancelled";
-    case pike::ErrorCode::kParseError:
-      return "parse_error";
-    case pike::ErrorCode::kInternal:
-      return "internal";
-    case pike::ErrorCode::kNetworkError:
-      return "network_error";
-    case pike::ErrorCode::kRateLimited:
-      return "rate_limited";
-    case pike::ErrorCode::kContextLengthExceeded:
-      return "context_length_exceeded";
-    case pike::ErrorCode::kAuthError:
-      return "auth_error";
-    case pike::ErrorCode::kUpstreamServerError:
-      return "upstream_server_error";
-    case pike::ErrorCode::kUpstreamBadRequest:
-      return "upstream_bad_request";
-    case pike::ErrorCode::kProtocolError:
-      return "protocol_error";
-    case pike::ErrorCode::kSubprocessFailed:
-      return "subprocess_failed";
-    case pike::ErrorCode::kToolExecutionFailed:
-      return "tool_execution_failed";
-    case pike::ErrorCode::kToolValidationFailed:
-      return "tool_validation_failed";
-    case pike::ErrorCode::kDatabaseError:
-      return "database_error";
-    case pike::ErrorCode::kRecursionLimitExceeded:
-      return "recursion_limit_exceeded";
-    case pike::ErrorCode::kBusy:
-      return "busy";
-    case pike::ErrorCode::kValidationError:
-      return "validation_error";
-  }
-  return "unknown";
-}
+using pike::cli::ErrorCodeSnakeName;
 
 std::string RedactErrorMessage(const pike::Error& err) {
   std::string msg = err.message;
@@ -149,7 +98,7 @@ std::string RedactErrorMessage(const pike::Error& err) {
       return "Upstream request failed (HTTP " +
              std::to_string(err.sys_or_http_code) + ")";
     }
-    return std::string{ErrorCodeSnake(err.code)};
+    return std::string{ErrorCodeSnakeName(err.code)};
   }
   return msg;
 }
@@ -1087,7 +1036,7 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
               bridge->result.finished = true;
               bridge->result.outcome = pike::session::RunOutcome::kError;
               bridge->result.error_code =
-                  std::string{ErrorCodeSnake(submitted.error().code)};
+                  std::string{ErrorCodeSnakeName(submitted.error().code)};
               bridge->result.error_message = submitted.error().message;
               auto cb = std::exchange(bridge->on_complete, {});
               if (cb) {
@@ -1183,7 +1132,7 @@ std::string EncodeGenerateCliErrorJson(const pike::Error& err) {
 
 GenerateErrorWire MakeGenerateErrorWire(const pike::Error& err) {
   GenerateErrorWire out{
-      .code = std::string{generate_detail::ErrorCodeSnake(err.code)},
+      .code = std::string{generate_detail::ErrorCodeSnakeName(err.code)},
       .message = generate_detail::RedactErrorMessage(err),
   };
   if (err.sys_or_http_code >= 100 && err.sys_or_http_code < 600) {

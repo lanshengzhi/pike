@@ -97,26 +97,19 @@ constexpr auto kDefaultDarkColors =
   return std::nullopt;
 }
 
-[[nodiscard]] int HexDigit(char c) noexcept {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
 [[nodiscard]] std::optional<Rgb> ParseHexColor(std::string_view hex) noexcept {
   if (hex.size() != 4 && hex.size() != 7) return std::nullopt;
   if (hex.front() != '#') return std::nullopt;
   if (hex.size() == 4) {
-    const int r = HexDigit(hex[1]);
-    const int g = HexDigit(hex[2]);
-    const int b = HexDigit(hex[3]);
+    const int r = pike::HexDigitValue(hex[1]);
+    const int g = pike::HexDigitValue(hex[2]);
+    const int b = pike::HexDigitValue(hex[3]);
     if (r < 0 || g < 0 || b < 0) return std::nullopt;
     return Rgb{r * 17, g * 17, b * 17};
   }
-  const int r1 = HexDigit(hex[1]), r2 = HexDigit(hex[2]);
-  const int g1 = HexDigit(hex[3]), g2 = HexDigit(hex[4]);
-  const int b1 = HexDigit(hex[5]), b2 = HexDigit(hex[6]);
+  const int r1 = pike::HexDigitValue(hex[1]), r2 = pike::HexDigitValue(hex[2]);
+  const int g1 = pike::HexDigitValue(hex[3]), g2 = pike::HexDigitValue(hex[4]);
+  const int b1 = pike::HexDigitValue(hex[5]), b2 = pike::HexDigitValue(hex[6]);
   if (r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0) {
     return std::nullopt;
   }

@@ -2,18 +2,16 @@
 
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
-#include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/OAuthUtils.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
-#include "pike/support/Sha256.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -22,16 +20,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <limits>
 #include <map>
-#include <netinet/in.h>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <sys/epoll.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <utility>
@@ -112,145 +107,6 @@ std::int64_t CurrentUnixSeconds() {
       .count();
 }
 
-std::string Base64UrlEncode(std::span<const std::uint8_t> bytes) {
-  std::string out = pike::Base64Encode(bytes);
-  for (char& c : out) {
-    if (c == '+')
-      c = '-';
-    else if (c == '/')
-      c = '_';
-  }
-  while (!out.empty() && out.back() == '=') out.pop_back();
-  return out;
-}
-
-pike::Result<std::string> GenerateRandomBase64Url(std::size_t num_bytes) {
-  std::vector<std::uint8_t> buf(num_bytes);
-  std::size_t filled = 0;
-  while (filled < buf.size()) {
-    const ssize_t n = ::getrandom(buf.data() + filled, buf.size() - filled, 0U);
-    if (n > 0) {
-      filled += static_cast<std::size_t>(n);
-      continue;
-    }
-    if (n < 0 && errno == EINTR) continue;
-    pike::UniqueFd urand{::open("/dev/urandom", O_RDONLY | O_CLOEXEC)};
-    if (!urand.Valid()) {
-      return Fail(ErrorCode::kIoError,
-                  "failed to read random bytes for OAuth PKCE");
-    }
-    while (filled < buf.size()) {
-      const ssize_t r =
-          ::read(urand.Get(), buf.data() + filled, buf.size() - filled);
-      if (r > 0) {
-        filled += static_cast<std::size_t>(r);
-      } else if (r < 0 && errno == EINTR) {
-        continue;
-      } else {
-        return Fail(ErrorCode::kIoError,
-                    "failed to read /dev/urandom for OAuth PKCE");
-      }
-    }
-  }
-  return Base64UrlEncode(buf);
-}
-
-struct PkcePair {
-  std::string verifier{};
-  std::string challenge{};
-};
-
-pike::Result<PkcePair> GeneratePkcePair() {
-  PIKE_ASSIGN_OR_RETURN(std::string verifier, GenerateRandomBase64Url(32));
-  const auto digest = pike::Sha256Digest(verifier);
-  return PkcePair{.verifier = std::move(verifier),
-                  .challenge = Base64UrlEncode(digest)};
-}
-
-std::string UrlEncode(std::string_view text) {
-  constexpr std::string_view kHex = "0123456789ABCDEF";
-  std::string out;
-  out.reserve(text.size() * 3U / 2U);
-  for (const char ch : text) {
-    const auto c = static_cast<unsigned char>(ch);
-    const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                            (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-                            c == '.' || c == '~';
-    if (unreserved) {
-      out.push_back(ch);
-    } else {
-      out.push_back('%');
-      out.push_back(kHex[(c >> 4U) & 0x0FU]);
-      out.push_back(kHex[c & 0x0FU]);
-    }
-  }
-  return out;
-}
-
-int HexVal(char c) noexcept {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-  return -1;
-}
-
-std::string UrlDecode(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (std::size_t i = 0; i < text.size(); ++i) {
-    if (text[i] == '+') {
-      out.push_back(' ');
-    } else if (text[i] == '%' && i + 2 < text.size()) {
-      const int hi = HexVal(text[i + 1]);
-      const int lo = HexVal(text[i + 2]);
-      if (hi >= 0 && lo >= 0) {
-        out.push_back(static_cast<char>((hi << 4) | lo));
-        i += 2;
-      } else {
-        out.push_back(text[i]);
-      }
-    } else {
-      out.push_back(text[i]);
-    }
-  }
-  return out;
-}
-
-std::string BuildQueryString(
-    std::span<const std::pair<std::string_view, std::string_view>> params) {
-  std::string out;
-  for (const auto& [k, v] : params) {
-    if (v.empty()) continue;
-    if (!out.empty()) out.push_back('&');
-    out += UrlEncode(k);
-    out.push_back('=');
-    out += UrlEncode(v);
-  }
-  return out;
-}
-
-std::map<std::string, std::string> ParseQueryParams(std::string_view query) {
-  std::map<std::string, std::string> out;
-  for (std::size_t pos = 0; pos <= query.size();) {
-    const std::size_t amp = query.find('&', pos);
-    const std::string_view pair = amp == std::string_view::npos
-                                      ? query.substr(pos)
-                                      : query.substr(pos, amp - pos);
-    if (!pair.empty()) {
-      const std::size_t eq = pair.find('=');
-      if (eq == std::string_view::npos) {
-        out.emplace(UrlDecode(pair), std::string{});
-      } else {
-        out.insert_or_assign(UrlDecode(pair.substr(0, eq)),
-                             UrlDecode(pair.substr(eq + 1)));
-      }
-    }
-    if (amp == std::string_view::npos) break;
-    pos = amp + 1;
-  }
-  return out;
-}
-
 std::string SanitizeOAuthDiagnosticCode(std::string_view value) {
   if (value.empty() || value.size() > 64) return {};
   for (const char c : value) {
@@ -293,7 +149,7 @@ ParsedAuthInput ParseAuthorizationInput(std::string_view raw) {
       const std::string_view query = frag == std::string_view::npos
                                          ? val.substr(q + 1)
                                          : val.substr(q + 1, frag - (q + 1));
-      auto params = ParseQueryParams(query);
+      auto params = pike::ParseQueryParams(query);
       return {.code = params["code"],
               .state = params["state"], .error = params["error"]};
     }
@@ -304,7 +160,7 @@ ParsedAuthInput ParseAuthorizationInput(std::string_view raw) {
             .state = std::string{val.substr(hash + 1)}};
   }
   if (val.find("code=") != std::string_view::npos) {
-    auto params = ParseQueryParams(val);
+    auto params = pike::ParseQueryParams(val);
     return {.code = params["code"],
             .state = params["state"], .error = params["error"]};
   }
@@ -316,15 +172,7 @@ std::string ExtractOpenAiAccountIdFromJwt(std::string_view jwt) {
   if (p1 == std::string_view::npos) return {};
   const std::size_t p2 = jwt.find('.', p1 + 1);
   if (p2 == std::string_view::npos) return {};
-  std::string payload{jwt.substr(p1 + 1, p2 - p1 - 1)};
-  for (char& c : payload) {
-    if (c == '-')
-      c = '+';
-    else if (c == '_')
-      c = '/';
-  }
-  while (payload.size() % 4U != 0U) payload.push_back('=');
-  auto decoded = pike::Base64Decode(payload);
+  auto decoded = pike::Base64UrlDecode(jwt.substr(p1 + 1, p2 - p1 - 1));
   if (!decoded.has_value()) return {};
   auto doc = pike::json::ParseDoc(*decoded);
   if (!doc || !doc->Root().IsObject()) return {};
@@ -337,67 +185,10 @@ std::string ExtractOpenAiAccountIdFromJwt(std::string_view jwt) {
   return {};
 }
 
-struct LoopbackBindResult {
-  pike::UniqueFd fd{};
-  std::uint16_t port{0};
-};
-
-pike::Result<LoopbackBindResult> BindLoopbackListener(
-    std::string_view host, std::uint16_t preferred_port) {
-  auto try_bind = [&](std::uint16_t port) -> pike::Result<LoopbackBindResult> {
-    pike::UniqueFd fd{
-        ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
-    if (!fd.Valid()) {
-      return Fail(ErrorCode::kIoError,
-                  std::string{"failed to create OAuth loopback socket: "} +
-                      std::strerror(errno));
-    }
-    int one = 1;
-    (void)::setsockopt(fd.Get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    const std::string bind_host = (host.empty() || host == "localhost")
-                                      ? std::string{"127.0.0.1"}
-                                      : std::string{host};
-    if (::inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1) {
-      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    }
-    if (::bind(fd.Get(), reinterpret_cast<const sockaddr*>(&addr),
-               sizeof(addr)) != 0) {
-      return Fail(ErrorCode::kIoError,
-                  std::string{"failed to bind OAuth loopback listener: "} +
-                      std::strerror(errno));
-    }
-    if (::listen(fd.Get(), 8) != 0) {
-      return Fail(ErrorCode::kIoError,
-                  std::string{"failed to listen on OAuth loopback socket: "} +
-                      std::strerror(errno));
-    }
-    sockaddr_in actual{};
-    socklen_t len = sizeof(actual);
-    if (::getsockname(fd.Get(), reinterpret_cast<sockaddr*>(&actual), &len) !=
-        0) {
-      return Fail(ErrorCode::kIoError, "failed to inspect OAuth loopback port");
-    }
-    return LoopbackBindResult{.fd = std::move(fd),
-                              .port = ntohs(actual.sin_port)};
-  };
-
-  auto bound = try_bind(preferred_port);
-  if (!bound.has_value() && preferred_port != 0) {
-    bound = try_bind(0);
-  }
-  return bound;
-}
-
 void SendHttpResponse(int client_fd, int status, std::string_view status_text,
                       std::string_view html_body) {
-  const std::string resp = pike::StrCat(
-      {"HTTP/1.1 ", std::to_string(status), " ", status_text,
-       "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ",
-       std::to_string(html_body.size()), "\r\nConnection: close\r\n\r\n",
-       html_body});
+  const std::string resp =
+      pike::FormatLoopbackHtmlResponse(status, status_text, html_body);
   std::size_t off = 0;
   while (off < resp.size()) {
     const ssize_t n =
@@ -465,7 +256,7 @@ std::optional<pike::Result<LoopbackCodeResult>> HandleCallbackHttpRequest(
   }
   const std::string_view query =
       q == std::string_view::npos ? std::string_view{} : target.substr(q + 1);
-  auto qparams = ParseQueryParams(query);
+  auto qparams = pike::ParseQueryParams(query);
   if (!qparams["error"].empty()) {
     SendHttpResponse(cfd, 400, "Bad Request", kErrHtml);
     const std::string error_code =
@@ -608,7 +399,7 @@ pike::HttpRequest BuildPkceTokenExchangeRequest(
         {"code_verifier", verifier},
         {"redirect_uri", redirect_uri},
     }};
-    tok_req.body = BuildQueryString(form);
+    tok_req.body = pike::BuildQueryString(form);
   }
   return tok_req;
 }
@@ -883,7 +674,12 @@ struct OAuthLoginSession::Impl {
       std::uint16_t preferred_port, std::string cb_path,
       const std::function<std::string(std::string_view)>& build_auth_url) {
     callback_path = std::move(cb_path);
-    auto bound = BindLoopbackListener(callback_host, preferred_port);
+    auto bound = pike::BindLoopbackListener({
+        .bind_ipv6 = false,
+        .host = callback_host,
+        .preferred_port = preferred_port,
+        .fallback_ephemeral_port = true,
+    });
     std::uint16_t port = preferred_port;
     if (bound.has_value()) {
       listen_fd = std::move(bound->fd);
@@ -1298,7 +1094,7 @@ struct OAuthLoginSession::Impl {
         {"content-type", "application/x-www-form-urlencoded"});
     const std::array<std::pair<std::string_view, std::string_view>, 2> params =
         {{{"client_id", client_id}, {"scope", scope}}};
-    dc_req.body = BuildQueryString(params);
+    dc_req.body = pike::BuildQueryString(params);
 
     PostHttp(std::move(dc_req), [](Impl& self,
                                    pike::Result<pike::HttpResponse> resp) {
@@ -1392,7 +1188,7 @@ struct OAuthLoginSession::Impl {
             {"device_code", device_code},
             {"grant_type", "urn:ietf:params:oauth:grant-type:device_code"},
         }};
-    poll_req.body = BuildQueryString(params);
+    poll_req.body = pike::BuildQueryString(params);
 
     PostHttp(std::move(poll_req), [](Impl& self,
                                      pike::Result<pike::HttpResponse> resp) {
@@ -1476,7 +1272,7 @@ struct OAuthLoginSession::Impl {
 
     if (provider_name == "openrouter") {
       flow_kind = OAuthFlowKind::kOpenRouterPkce;
-      auto pkce = GeneratePkcePair();
+      auto pkce = pike::GeneratePkcePair();
       if (!pkce.has_value()) {
         Finish(std::unexpected(std::move(pkce.error())));
         return;
@@ -1500,7 +1296,7 @@ struct OAuthLoginSession::Impl {
         OnAuthorizationCodeReceived(parsed.code, parsed.state);
         return;
       }
-      auto suffix = GenerateRandomBase64Url(12);
+      auto suffix = pike::GenerateRandomBase64Url(12);
       const std::string path =
           "/oauth/callback/" + (suffix ? *suffix : std::string{"cb"});
       const std::uint16_t pref_port = PickPortOverride(
@@ -1512,7 +1308,7 @@ struct OAuthLoginSession::Impl {
                 q = {{{"callback_url", redir},
                       {"code_challenge", challenge},
                       {"code_challenge_method", "S256"}}};
-            return auth_url + "?" + BuildQueryString(q);
+            return auth_url + "?" + pike::BuildQueryString(q);
           });
       return;
     }
@@ -1530,14 +1326,14 @@ struct OAuthLoginSession::Impl {
               provider_name + "'"));
       return;
     }
-    auto pkce = GeneratePkcePair();
+    auto pkce = pike::GeneratePkcePair();
     if (!pkce.has_value()) {
       Finish(std::unexpected(std::move(pkce.error())));
       return;
     }
     pkce_verifier = std::move(pkce->verifier);
     const std::string challenge = std::move(pkce->challenge);
-    auto rand_state = GenerateRandomBase64Url(16);
+    auto rand_state = pike::GenerateRandomBase64Url(16);
     expected_state = is_anthropic ? pkce_verifier
                                   : (rand_state ? *rand_state : pkce_verifier);
 
@@ -1602,7 +1398,7 @@ struct OAuthLoginSession::Impl {
             q.emplace_back("codex_cli_simplified_flow", "true");
             q.emplace_back("originator", "pike");
           }
-          return auth_url + "?" + BuildQueryString(q);
+          return auth_url + "?" + pike::BuildQueryString(q);
         });
   }
 

@@ -5,15 +5,12 @@
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
+#include "pike/support/OAuthUtils.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
-#include "pike/support/Sha256.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
-#include <fcntl.h>
-#include <netinet/in.h>
 #include <sys/epoll.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -248,137 +245,6 @@ McpProtocolError OAuthCancelled(std::string server) {
           .server = std::move(server)};
 }
 
-std::string Base64UrlEncode(std::span<const std::uint8_t> bytes) {
-  std::string out = pike::Base64Encode(bytes);
-  while (!out.empty() && out.back() == '=') out.pop_back();
-  for (char& ch : out) {
-    if (ch == '+')
-      ch = '-';
-    else if (ch == '/')
-      ch = '_';
-  }
-  return out;
-}
-
-Result<void> FillRandom(std::span<std::uint8_t> out) {
-  std::size_t filled = 0;
-  while (filled < out.size()) {
-    const ssize_t n = ::getrandom(out.data() + filled, out.size() - filled, 0);
-    if (n > 0)
-      filled += static_cast<std::size_t>(n);
-    else if (n < 0 && errno != EINTR)
-      break;
-  }
-  if (filled == out.size()) return Ok();
-  pike::UniqueFd fd{::open("/dev/urandom", O_RDONLY | O_CLOEXEC)};
-  if (!fd) {
-    return Fail(ErrorCode::kIoError,
-                "cannot read randomness for the OAuth flow: " +
-                    std::string{std::strerror(errno)});
-  }
-  while (filled < out.size()) {
-    const ssize_t n =
-        ::read(fd.Get(), out.data() + filled, out.size() - filled);
-    if (n > 0) {
-      filled += static_cast<std::size_t>(n);
-    } else if (!(n < 0 && errno == EINTR)) {
-      return Fail(ErrorCode::kIoError,
-                  "cannot read randomness for the OAuth flow: " +
-                      std::string{std::strerror(errno)});
-    }
-  }
-  return Ok();
-}
-
-std::string PercentEncode(std::string_view text) {
-  static constexpr std::string_view kHex = "0123456789ABCDEF";
-  std::string out;
-  out.reserve(text.size());
-  for (const char raw : text) {
-    const auto c = static_cast<unsigned char>(raw);
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-        (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
-        c == '~') {
-      out.push_back(raw);
-    } else {
-      out.push_back('%');
-      out.push_back(kHex[(c >> 4U) & 0x0fU]);
-      out.push_back(kHex[c & 0x0fU]);
-    }
-  }
-  return out;
-}
-
-void AppendParam(std::string& dst, std::string_view key, std::string_view val,
-                 char sep = '&') {
-  if (sep != '\0') dst.push_back(sep);
-  dst += PercentEncode(key) + "=" + PercentEncode(val);
-}
-
-int HexDigit(char c) noexcept {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-Result<std::string> PercentDecode(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (std::size_t i = 0; i < text.size(); ++i) {
-    const char c = text[i];
-    if (c == '+') {
-      out.push_back(' ');
-    } else if (c != '%') {
-      out.push_back(c);
-    } else if (i + 2U >= text.size()) {
-      return Fail(ErrorCode::kParseError,
-                  "truncated percent escape in '" + std::string{text} + "'");
-    } else {
-      const int hi = HexDigit(text[i + 1U]), lo = HexDigit(text[i + 2U]);
-      if (hi < 0 || lo < 0) {
-        return Fail(ErrorCode::kParseError,
-                    "invalid percent escape in '" + std::string{text} + "'");
-      }
-      out.push_back(static_cast<char>((hi << 4) | lo));
-      i += 2U;
-    }
-  }
-  return out;
-}
-
-Result<std::vector<std::pair<std::string, std::string>>> ParseQuery(
-    std::string_view query) {
-  std::vector<std::pair<std::string, std::string>> pairs;
-  for (std::size_t start = 0; start <= query.size();) {
-    const std::size_t amp = query.find('&', start);
-    const std::string_view entry = query.substr(
-        start,
-        amp == std::string_view::npos ? std::string_view::npos : amp - start);
-    if (!entry.empty()) {
-      const std::size_t eq = entry.find('=');
-      PIKE_ASSIGN_OR_RETURN(std::string key,
-                            PercentDecode(entry.substr(0, eq)));
-      PIKE_ASSIGN_OR_RETURN(
-          std::string val,
-          PercentDecode(eq == std::string_view::npos ? std::string_view{}
-                                                     : entry.substr(eq + 1)));
-      pairs.emplace_back(std::move(key), std::move(val));
-    }
-    if (amp == std::string_view::npos) break;
-    start = amp + 1;
-  }
-  return pairs;
-}
-
-std::string_view QueryValue(
-    const std::vector<std::pair<std::string, std::string>>& pairs,
-    std::string_view key) {
-  for (const auto& [k, v] : pairs) {
-    if (k == key) return v;
-  }
-  return {};
-}
 
 struct CallbackEndpoint {
   bool bind_ipv6{false};
@@ -475,22 +341,24 @@ Result<CallbackEndpoint> ResolveCallbackEndpoint(const McpOAuthConfig& cfg) {
 
 Result<std::string> ExtractCodeFromQuery(std::string_view query,
                                          std::string_view expected_state) {
-  PIKE_ASSIGN_OR_RETURN(const auto pairs, ParseQuery(query));
-  if (const std::string_view err = QueryValue(pairs, "error"); !err.empty()) {
+  PIKE_ASSIGN_OR_RETURN(const auto pairs, pike::ParseQueryPairs(query));
+  if (const std::string_view err = pike::QueryParamValue(pairs, "error");
+      !err.empty()) {
     std::string msg =
         "authorization server returned error '" + std::string{err} + "'";
-    if (const std::string_view d = QueryValue(pairs, "error_description");
+    if (const std::string_view d =
+            pike::QueryParamValue(pairs, "error_description");
         !d.empty()) {
       msg += ": " + std::string{d};
     }
     return Fail(ErrorCode::kAuthError, std::move(msg));
   }
-  if (QueryValue(pairs, "state") != expected_state) {
+  if (pike::QueryParamValue(pairs, "state") != expected_state) {
     return Fail(
         ErrorCode::kAuthError,
         "OAuth redirect state does not match the authorization request");
   }
-  const std::string_view c = QueryValue(pairs, "code");
+  const std::string_view c = pike::QueryParamValue(pairs, "code");
   if (c.empty()) {
     return Fail(ErrorCode::kProtocolError,
                 "OAuth redirect is missing the authorization code");
@@ -540,7 +408,7 @@ Result<std::string> ExtractCodeFromPastedRedirectUrl(
 std::string BuildBasicAuthHeader(std::string_view client_id,
                                  std::string_view client_secret) {
   const std::string credentials =
-      PercentEncode(client_id) + ":" + PercentEncode(client_secret);
+      pike::UrlEncode(client_id) + ":" + pike::UrlEncode(client_secret);
   const std::span<const std::uint8_t> bytes{
       reinterpret_cast<const std::uint8_t*>(credentials.data()),
       credentials.size()};
@@ -560,61 +428,17 @@ struct LoopbackListener {
   static Result<std::unique_ptr<LoopbackListener>> Bind(
       pike::EventLoop& loop, const CallbackEndpoint& endpoint) {
     auto l = std::make_unique<LoopbackListener>(loop, endpoint);
-    const int family = endpoint.bind_ipv6 ? AF_INET6 : AF_INET;
-    pike::UniqueFd fd{
-        ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
-    if (!fd) {
-      return Fail(ErrorCode::kIoError,
-                  "cannot create the OAuth loopback socket: " +
-                      std::string{std::strerror(errno)});
-    }
-    int one = 1;
-    (void)::setsockopt(fd.Get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (endpoint.bind_ipv6) {
-      sockaddr_in6 addr{};
-      addr.sin6_family = AF_INET6;
-      addr.sin6_addr = in6addr_loopback;
-      addr.sin6_port = htons(endpoint.bind_port);
-      if (::bind(fd.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
-              0 ||
-          ::listen(fd.Get(), 8) != 0) {
-        return Fail(ErrorCode::kIoError,
-                    "cannot bind the OAuth loopback listener to [::1]:" +
-                        std::to_string(endpoint.bind_port) + ": " +
-                        std::string{std::strerror(errno)});
-      }
-      socklen_t len = sizeof(addr);
-      if (::getsockname(fd.Get(), reinterpret_cast<sockaddr*>(&addr), &len) !=
-          0) {
-        return Fail(ErrorCode::kIoError,
-                    "cannot read the OAuth loopback port: " +
-                        std::string{std::strerror(errno)});
-      }
-      l->port = ntohs(addr.sin6_port);
-    } else {
-      sockaddr_in addr{};
-      addr.sin_family = AF_INET;
-      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      addr.sin_port = htons(endpoint.bind_port);
-      if (::bind(fd.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
-              0 ||
-          ::listen(fd.Get(), 8) != 0) {
-        return Fail(ErrorCode::kIoError,
-                    "cannot bind the OAuth loopback listener to 127.0.0.1:" +
-                        std::to_string(endpoint.bind_port) + ": " +
-                        std::string{std::strerror(errno)});
-      }
-      socklen_t len = sizeof(addr);
-      if (::getsockname(fd.Get(), reinterpret_cast<sockaddr*>(&addr), &len) !=
-          0) {
-        return Fail(ErrorCode::kIoError,
-                    "cannot read the OAuth loopback port: " +
-                        std::string{std::strerror(errno)});
-      }
-      l->port = ntohs(addr.sin_port);
-    }
-    const int raw_fd = fd.Get();
-    l->listen_fd = std::move(fd);
+    PIKE_ASSIGN_OR_RETURN(
+        auto bound,
+        pike::BindLoopbackListener({
+            .bind_ipv6 = endpoint.bind_ipv6,
+            .host = "127.0.0.1",
+            .preferred_port = endpoint.bind_port,
+            .fallback_ephemeral_port = false,
+        }));
+    l->port = bound.port;
+    const int raw_fd = bound.fd.Get();
+    l->listen_fd = std::move(bound.fd);
     if (const Status reg = loop.RegisterFd(
             raw_fd, EPOLLIN,
             [raw = l.get()](std::uint32_t) { raw->AcceptReady(); });
@@ -706,11 +530,7 @@ struct LoopbackListener {
     if (it == conns.end()) return;
     it->second.responded = true;
     it->second.pending_write =
-        "HTTP/1.1 " + std::to_string(status) + " " + std::string{text} +
-        "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
-        std::to_string(body.size()) +
-        "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" +
-        std::string{body};
+        pike::FormatLoopbackHtmlResponse(status, text, body);
     Flush(fd);
   }
 
@@ -1189,29 +1009,28 @@ Status McpOAuthSession::ValidateEndpoints(bool needs_auth_endpoint) const {
   return Ok();
 }
 
-pike::AsyncOp McpOAuthSession::StartGetJson(
-    std::string url,
+pike::AsyncOp McpOAuthSession::StartOAuthHttp(
+    std::string method, std::string url, std::vector<pike::HttpHeader> headers,
+    std::string body, std::string_view resp_label,
     std::move_only_function<void(Result<FormResponse>)> on_complete) {
   pike::HttpRequest req{
-      .method = "GET",
+      .method = std::move(method),
       .url = std::move(url),
-      .headers =
-          {
-              {"Accept", "application/json"},
-              {"MCP-Protocol-Version", std::string{kMcpProtocolVersion}},
-          },
+      .headers = std::move(headers),
+      .body = std::move(body),
       .connect_timeout = config_.token_timeout,
       .total_timeout = config_.token_timeout,
   };
   return detail::StartBufferedHttp(
       http_, lifetime_.Weak(), std::move(req), kMaxOAuthResponseBytes,
-      [cb = std::move(on_complete)](Result<pike::HttpResponse> resp) mutable {
+      [cb = std::move(on_complete), label = std::string{resp_label}](
+          Result<pike::HttpResponse> resp) mutable {
         if (!cb) return;
         if (!resp.has_value()) {
           cb(std::unexpected(std::move(resp.error())));
         } else if (resp->truncated) {
           cb(Fail(ErrorCode::kProtocolError,
-                  "OAuth metadata response exceeded " +
+                  label + " exceeded " +
                       std::to_string(kMaxOAuthResponseBytes) + " bytes"));
         } else {
           cb(FormResponse{resp->http_status, std::move(resp->body)});
@@ -1219,35 +1038,24 @@ pike::AsyncOp McpOAuthSession::StartGetJson(
       });
 }
 
+pike::AsyncOp McpOAuthSession::StartGetJson(
+    std::string url,
+    std::move_only_function<void(Result<FormResponse>)> on_complete) {
+  return StartOAuthHttp(
+      "GET", std::move(url),
+      {{"Accept", "application/json"},
+       {"MCP-Protocol-Version", std::string{kMcpProtocolVersion}}},
+      {}, "OAuth metadata response", std::move(on_complete));
+}
+
 pike::AsyncOp McpOAuthSession::StartPostJson(
     std::string url, std::string json_body,
     std::move_only_function<void(Result<FormResponse>)> on_complete) {
-  pike::HttpRequest req{
-      .method = "POST",
-      .url = std::move(url),
-      .headers =
-          {
-              {"Content-Type", "application/json"},
-              {"Accept", "application/json"},
-          },
-      .body = std::move(json_body),
-      .connect_timeout = config_.token_timeout,
-      .total_timeout = config_.token_timeout,
-  };
-  return detail::StartBufferedHttp(
-      http_, lifetime_.Weak(), std::move(req), kMaxOAuthResponseBytes,
-      [cb = std::move(on_complete)](Result<pike::HttpResponse> resp) mutable {
-        if (!cb) return;
-        if (!resp.has_value()) {
-          cb(std::unexpected(std::move(resp.error())));
-        } else if (resp->truncated) {
-          cb(Fail(ErrorCode::kProtocolError,
-                  "OAuth registration response exceeded " +
-                      std::to_string(kMaxOAuthResponseBytes) + " bytes"));
-        } else {
-          cb(FormResponse{resp->http_status, std::move(resp->body)});
-        }
-      });
+  return StartOAuthHttp("POST", std::move(url),
+                        {{"Content-Type", "application/json"},
+                         {"Accept", "application/json"}},
+                        std::move(json_body), "OAuth registration response",
+                        std::move(on_complete));
 }
 
 pike::AsyncOp McpOAuthSession::StartPostForm(
@@ -1260,28 +1068,9 @@ pike::AsyncOp McpOAuthSession::StartPostForm(
   if (!basic_auth_header.empty()) {
     headers.push_back({"Authorization", std::move(basic_auth_header)});
   }
-  pike::HttpRequest req{
-      .method = "POST",
-      .url = token_endpoint_,
-      .headers = std::move(headers),
-      .body = std::move(body),
-      .connect_timeout = config_.token_timeout,
-      .total_timeout = config_.token_timeout,
-  };
-  return detail::StartBufferedHttp(
-      http_, lifetime_.Weak(), std::move(req), kMaxOAuthResponseBytes,
-      [cb = std::move(on_complete)](Result<pike::HttpResponse> resp) mutable {
-        if (!cb) return;
-        if (!resp.has_value()) {
-          cb(std::unexpected(std::move(resp.error())));
-        } else if (resp->truncated) {
-          cb(Fail(ErrorCode::kProtocolError,
-                  "OAuth token endpoint response exceeded " +
-                      std::to_string(kMaxOAuthResponseBytes) + " bytes"));
-        } else {
-          cb(FormResponse{resp->http_status, std::move(resp->body)});
-        }
-      });
+  return StartOAuthHttp("POST", token_endpoint_, std::move(headers),
+                        std::move(body), "OAuth token endpoint response",
+                        std::move(on_complete));
 }
 
 McpResult<void> McpOAuthSession::ApplyProtectedResourceMetadata(
@@ -1642,9 +1431,9 @@ McpOAuthSession::PostTokenWithSecretFallback(
         });
   }
   std::string post_form = base_form;
-  AppendParam(post_form, "client_id", self->client_id_);
+  pike::AppendQueryParam(post_form, "client_id", self->client_id_);
   if (!self->client_secret_.empty()) {
-    AppendParam(post_form, "client_secret", self->client_secret_);
+    pike::AppendQueryParam(post_form, "client_secret", self->client_secret_);
   }
   auto resp = co_await pike::AwaitAsyncOp<Result<FormResponse>>(
       [self, body = std::move(post_form)](auto cb) mutable {
@@ -1801,9 +1590,9 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRefresh(
   const std::string prev_scope = self->credential_->scope;
   const std::string resource = self->EffectiveResource();
   std::string form;
-  AppendParam(form, "grant_type", "refresh_token", '\0');
-  AppendParam(form, "refresh_token", prev_refresh);
-  if (!resource.empty()) AppendParam(form, "resource", resource);
+  pike::AppendQueryParam(form, "grant_type", "refresh_token", '\0');
+  pike::AppendQueryParam(form, "refresh_token", prev_refresh);
+  if (!resource.empty()) pike::AppendQueryParam(form, "resource", resource);
 
   auto resp = co_await PostTokenWithSecretFallback(owner, std::move(form));
   self = owner.Get();
@@ -1840,15 +1629,16 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
         self->AuthRequired("MCP server requires OAuth sign-in", 401));
   }
 
-  std::array<std::uint8_t, 32> verifier_bytes{};
+  auto pkce = pike::GeneratePkcePair();
+  if (!pkce.has_value()) {
+    co_return std::unexpected(self->MapTokenError(pkce.error()));
+  }
+  const std::string verifier = std::move(pkce->verifier);
+  const std::string code_challenge = std::move(pkce->challenge);
   std::array<std::uint8_t, 16> state_bytes{};
-  if (const Status r = FillRandom(verifier_bytes); !r.has_value()) {
+  if (const Status r = pike::FillRandomBytes(state_bytes); !r.has_value()) {
     co_return std::unexpected(self->MapTokenError(r.error()));
   }
-  if (const Status r = FillRandom(state_bytes); !r.has_value()) {
-    co_return std::unexpected(self->MapTokenError(r.error()));
-  }
-  const std::string verifier = Base64UrlEncode(verifier_bytes);
   static constexpr std::string_view kHex = "0123456789abcdef";
   std::string state_token;
   state_token.reserve(32);
@@ -1889,18 +1679,19 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
   const std::string resource = self->EffectiveResource();
   if (presenter) {
     std::string auth_url = self->auth_endpoint_;
-    AppendParam(auth_url, "response_type", "code",
+    pike::AppendQueryParam(auth_url, "response_type", "code",
                 auth_url.find('?') == std::string::npos ? '?' : '&');
-    AppendParam(auth_url, "client_id", self->client_id_);
-    AppendParam(auth_url, "redirect_uri", redirect_uri);
-    AppendParam(auth_url, "code_challenge",
-                Base64UrlEncode(pike::Sha256Digest(verifier)));
-    AppendParam(auth_url, "code_challenge_method", "S256");
-    AppendParam(auth_url, "state", state_token);
+    pike::AppendQueryParam(auth_url, "client_id", self->client_id_);
+    pike::AppendQueryParam(auth_url, "redirect_uri", redirect_uri);
+    pike::AppendQueryParam(auth_url, "code_challenge", code_challenge);
+    pike::AppendQueryParam(auth_url, "code_challenge_method", "S256");
+    pike::AppendQueryParam(auth_url, "state", state_token);
     if (!requested_scope.empty()) {
-      AppendParam(auth_url, "scope", requested_scope);
+      pike::AppendQueryParam(auth_url, "scope", requested_scope);
     }
-    if (!resource.empty()) AppendParam(auth_url, "resource", resource);
+    if (!resource.empty()) {
+      pike::AppendQueryParam(auth_url, "resource", resource);
+    }
     presenter(auth_url);
     self = owner.Get();
     if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
@@ -1924,11 +1715,11 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
     co_return std::unexpected(self->MapTokenError(code.error()));
   }
   std::string form;
-  AppendParam(form, "grant_type", "authorization_code", '\0');
-  AppendParam(form, "code", *code);
-  AppendParam(form, "redirect_uri", redirect_uri);
-  AppendParam(form, "code_verifier", verifier);
-  if (!resource.empty()) AppendParam(form, "resource", resource);
+  pike::AppendQueryParam(form, "grant_type", "authorization_code", '\0');
+  pike::AppendQueryParam(form, "code", *code);
+  pike::AppendQueryParam(form, "redirect_uri", redirect_uri);
+  pike::AppendQueryParam(form, "code_verifier", verifier);
+  if (!resource.empty()) pike::AppendQueryParam(form, "resource", resource);
 
   auto resp = co_await PostTokenWithSecretFallback(owner, std::move(form));
   self = owner.Get();

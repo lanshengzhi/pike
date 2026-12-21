@@ -171,19 +171,6 @@ std::string JoinStrings(const Range& items, std::string_view sep) {
   return out;
 }
 
-int HexDigitValue(char c) noexcept {
-  if (c >= '0' && c <= '9') {
-    return c - '0';
-  }
-  if (c >= 'a' && c <= 'f') {
-    return 10 + (c - 'a');
-  }
-  if (c >= 'A' && c <= 'F') {
-    return 10 + (c - 'A');
-  }
-  return -1;
-}
-
 std::optional<std::string> DecodeJsonPointerSegment(std::string_view raw) {
   std::string decoded;
   decoded.reserve(raw.size());
@@ -192,8 +179,8 @@ std::optional<std::string> DecodeJsonPointerSegment(std::string_view raw) {
       if (i + 2U >= raw.size()) {
         return std::nullopt;
       }
-      const int hi = HexDigitValue(raw[i + 1U]);
-      const int lo = HexDigitValue(raw[i + 2U]);
+      const int hi = pike::HexDigitValue(raw[i + 1U]);
+      const int lo = pike::HexDigitValue(raw[i + 2U]);
       if (hi < 0 || lo < 0) {
         return std::nullopt;
       }

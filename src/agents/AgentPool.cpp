@@ -19,24 +19,6 @@
 #include <vector>
 
 namespace pike::agents {
-namespace {
-
-void AddUsage(pike::ai::TokenUsage& total, const pike::ai::TokenUsage& turn) {
-  total.input += turn.input;
-  total.output += turn.output;
-  total.cache_read += turn.cache_read;
-  total.cache_write += turn.cache_write;
-  total.total_tokens += turn.total_tokens;
-  if (turn.cache_write_1h) {
-    total.cache_write_1h =
-        total.cache_write_1h.value_or(0) + *turn.cache_write_1h;
-  }
-  if (turn.reasoning) {
-    total.reasoning = total.reasoning.value_or(0) + *turn.reasoning;
-  }
-}
-
-}  // namespace
 
 struct AgentPool::Impl {
   enum class WarmState : std::uint8_t {
@@ -172,7 +154,7 @@ struct AgentPool::Impl {
                         &appended->record)) {
               ++raw->result.turns;
               raw->result.text = turn->text;
-              if (turn->usage) AddUsage(raw->result.usage, *turn->usage);
+              if (turn->usage) raw->result.usage.Accumulate(*turn->usage);
               if (self->options.warm_prefix_cache) {
                 self->MarkGroupWarm(raw->warm_group, /*timed_out=*/false);
               }

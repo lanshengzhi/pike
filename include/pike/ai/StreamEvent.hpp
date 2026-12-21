@@ -96,6 +96,20 @@ struct TokenUsage {
   // pricing; nullopt when neither is available.
   std::optional<TokenCost> cost{};
   bool operator==(const TokenUsage&) const = default;
+
+  constexpr void Accumulate(const TokenUsage& turn) noexcept {
+    input += turn.input;
+    output += turn.output;
+    cache_read += turn.cache_read;
+    cache_write += turn.cache_write;
+    total_tokens += turn.total_tokens;
+    if (turn.cache_write_1h) {
+      cache_write_1h = cache_write_1h.value_or(0) + *turn.cache_write_1h;
+    }
+    if (turn.reasoning) {
+      reasoning = reasoning.value_or(0) + *turn.reasoning;
+    }
+  }
 };
 
 enum class FinishReason : std::uint8_t {
@@ -104,6 +118,21 @@ enum class FinishReason : std::uint8_t {
   kToolCalls,
   kContentFilter,
 };
+
+[[nodiscard]] constexpr std::string_view FinishReasonName(
+    FinishReason reason) noexcept {
+  switch (reason) {
+    case FinishReason::kStop:
+      return "stop";
+    case FinishReason::kLength:
+      return "length";
+    case FinishReason::kToolCalls:
+      return "tool_calls";
+    case FinishReason::kContentFilter:
+      return "content_filter";
+  }
+  return "stop";
+}
 
 // Incremental fragment of one tool call, keyed by the provider's stream
 // index. `id` and `name` are set only on the first fragment for an index;

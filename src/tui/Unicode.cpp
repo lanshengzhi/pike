@@ -73,19 +73,15 @@ Utf8Decoded DecodeUtf8(std::string_view text) noexcept {
   if (text.empty()) return {};
   const auto b0 = static_cast<unsigned char>(text[0]);
   if (b0 < 0x80U) return {static_cast<std::int32_t>(b0), 1};
-  if (b0 < 0xC2U || b0 > 0xF4U) return {};
-  const std::size_t len = b0 < 0xE0U ? 2U : (b0 < 0xF0U ? 3U : 4U);
-  if (text.size() < len) return {};
-  std::uint32_t cp = b0 & (len == 2 ? 0x1FU : (len == 3 ? 0x0FU : 0x07U));
-  for (std::size_t i = 1; i < len; ++i) {
-    const auto bi = static_cast<unsigned char>(text[i]);
-    if (!pike::utf8::IsContinuationByte(bi)) return {};
-    cp = (cp << 6U) | (bi & 0x3FU);
+  const auto len = pike::utf8::SequenceLength(b0);
+  if (len == 1U || text.size() < len ||
+      !pike::utf8::IsValidSequence(
+          reinterpret_cast<const unsigned char*>(text.data()), len)) {
+    return {};
   }
-  const auto b1 = static_cast<unsigned char>(text[1]);
-  if (len == 3 && ((b0 == 0xEDU && b1 > 0x9FU) || cp < 0x800U)) return {};
-  if (len == 4 &&
-      ((b0 == 0xF0U && b1 < 0x90U) || (b0 == 0xF4U && b1 > 0x8FU))) {
+  std::size_t idx = 0;
+  char32_t cp = 0;
+  if (!pike::utf8::DecodeNext(text.substr(0, len), idx, cp) || idx != len) {
     return {};
   }
   return {static_cast<std::int32_t>(cp), len};

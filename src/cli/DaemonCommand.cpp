@@ -1,6 +1,7 @@
 #include "pike/cli/DaemonCommand.hpp"
 
 #include "CliUtils.hpp"
+#include "StdoutLineWriter.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
@@ -199,19 +200,7 @@ struct DaemonRequestWire {
   }
 };
 
-std::string_view FinishReasonName(pike::ai::FinishReason reason) noexcept {
-  switch (reason) {
-    case pike::ai::FinishReason::kStop:
-      return "stop";
-    case pike::ai::FinishReason::kLength:
-      return "length";
-    case pike::ai::FinishReason::kToolCalls:
-      return "tool_calls";
-    case pike::ai::FinishReason::kContentFilter:
-      return "content_filter";
-  }
-  return "stop";
-}
+using pike::ai::FinishReasonName;
 
 std::vector<std::string> CollectStartupWarnings(
     const pike::frontend::SessionChannel& channel) {
@@ -231,21 +220,6 @@ constexpr pike::json::DecodePolicy kDaemonDecodePolicy{
     .unknown_keys = pike::json::UnknownKeyPolicy::kReject,
     .invalid_fields = pike::json::InvalidFieldPolicy::kFail,
 };
-
-void AddUsage(pike::ai::TokenUsage& total, const pike::ai::TokenUsage& turn) {
-  total.input += turn.input;
-  total.output += turn.output;
-  total.cache_read += turn.cache_read;
-  total.cache_write += turn.cache_write;
-  total.total_tokens += turn.total_tokens;
-  if (turn.cache_write_1h) {
-    total.cache_write_1h =
-        total.cache_write_1h.value_or(0) + *turn.cache_write_1h;
-  }
-  if (turn.reasoning) {
-    total.reasoning = total.reasoning.value_or(0) + *turn.reasoning;
-  }
-}
 
 pike::Result<sockaddr_un> MakeUnixAddr(std::string_view path) {
   if (path.empty()) {
@@ -452,21 +426,7 @@ pike::Status NormalizeDaemonRequest(DaemonRequestWire& req) {
   return pike::Ok();
 }
 
-pike::Status EnableNonBlockingFd(int fd, std::string_view label) {
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags < 0) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      pike::StrCat({"fcntl(", label, ", F_GETFL) failed: ",
-                                    std::strerror(errno)}));
-  }
-  if ((flags & O_NONBLOCK) == 0 &&
-      ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      pike::StrCat({"fcntl(", label, ", F_SETFL) failed: ",
-                                    std::strerror(errno)}));
-  }
-  return pike::Ok();
-}
+using pike::cli::detail::EnableNonBlockingFd;
 
 pike::Status EnableNonBlockingStdout(int fd) {
   struct stat st{};
@@ -549,10 +509,11 @@ struct ScopedSignalFd {
 
 pike::Result<std::string> SendOneLineOnConnectedFd(
     pike::EventLoop& loop, int fd, std::string_view request_json,
-    pike::EventLoop::Deadline deadline) {
+    pike::EventLoop::Deadline deadline,
+    std::size_t max_outbound_bytes = kMaxDaemonOutboundBytes) {
   pike::PipeFramer framer{pike::PipeFramerLimits{
       .max_inbound_line_bytes = kMaxDaemonFrameBytes,
-      .max_outbound_bytes = kMaxDaemonOutboundBytes,
+      .max_outbound_bytes = max_outbound_bytes,
       .skip_empty_lines = true,
   }};
   PIKE_TRY(framer.EnqueueLine(request_json));
@@ -1819,7 +1780,7 @@ struct DaemonServer::Impl {
         ++sess->active_run->turns;
         sess->active_run->text = turn->text;
         if (turn->usage) {
-          daemon_detail::AddUsage(sess->active_run->usage, *turn->usage);
+          sess->active_run->usage.Accumulate(*turn->usage);
         }
       }
       restore_event_key();
@@ -2847,105 +2808,9 @@ pike::Result<std::string> SendDaemonRequest(std::string_view socket_path,
       pike::EventLoop::Now() + std::chrono::milliseconds{timeout_ms};
   PIKE_ASSIGN_OR_RETURN(pike::UniqueFd fd, daemon_detail::ConnectUnixSocket(
                                                loop, socket_path, deadline));
-
-  pike::PipeFramer framer{pike::PipeFramerLimits{
-      .max_inbound_line_bytes = daemon_detail::kMaxDaemonFrameBytes,
-      .max_outbound_bytes = daemon_detail::kMaxDaemonFrameBytes,
-      .skip_empty_lines = true,
-  }};
-  PIKE_TRY(framer.EnqueueLine(request_json));
-
-  const pike::OpId op = loop.CreateOp();
-  std::optional<std::string> response;
-  std::optional<pike::Error> io_err;
-  bool write_armed = true;
-
-  auto fail_io = [&](pike::Error err) {
-    if (!io_err.has_value()) io_err = std::move(err);
-    loop.Complete(op);
-  };
-
-  auto flush_out = [&]() {
-    if (!framer.HasPendingWrite()) return;
-    const auto res = framer.FlushToFd(fd.Get());
-    if (!res.has_value()) {
-      fail_io(res.error());
-      return;
-    }
-    if (!framer.HasPendingWrite() && write_armed) {
-      write_armed = false;
-      (void)loop.ModifyFd(fd.Get(), EPOLLIN | EPOLLRDHUP);
-    }
-  };
-
-  PIKE_TRY(loop.RegisterFd(
-      fd.Get(), EPOLLIN | EPOLLOUT | EPOLLRDHUP, [&](std::uint32_t events) {
-        if (response.has_value() || io_err.has_value()) return;
-        if ((events & EPOLLOUT) != 0U) {
-          flush_out();
-          if (io_err.has_value()) return;
-        }
-        if ((events & EPOLLIN) != 0U) {
-          std::array<char, daemon_detail::kSocketReadChunkBytes> buf{};
-          for (;;) {
-            const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
-            if (n > 0) {
-              const auto feed = framer.Feed(
-                  std::string_view{buf.data(), static_cast<std::size_t>(n)},
-                  [&response](std::string_view line) {
-                    if (!response.has_value()) response = std::string{line};
-                  });
-              if (!feed.has_value()) {
-                fail_io(feed.error());
-                return;
-              }
-              if (response.has_value()) {
-                loop.Complete(op);
-                return;
-              }
-              continue;
-            }
-            if (n == 0) {
-              fail_io(pike::MakeError(
-                  pike::ErrorCode::kIoError,
-                  "pike daemon closed connection before responding"));
-              return;
-            }
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            fail_io(pike::MakeError(
-                pike::ErrorCode::kIoError,
-                std::string{"read() from daemon socket failed: "} +
-                    std::strerror(errno)));
-            return;
-          }
-        }
-        if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0U &&
-            !response.has_value()) {
-          fail_io(pike::MakeError(
-              pike::ErrorCode::kIoError,
-              "pike daemon closed connection before responding"));
-        }
-      }));
-
-  flush_out();
-  if (!io_err.has_value() && !response.has_value()) {
-    const pike::Status wait = loop.RunUntil(op, deadline);
-    if (!wait.has_value() && !io_err.has_value() && !response.has_value()) {
-      io_err = pike::MakeError(pike::ErrorCode::kTimeout,
-                               "timed out waiting for pike daemon response");
-    }
-  }
-  (void)loop.RemoveFd(fd.Get());
-
-  if (io_err.has_value()) {
-    return std::unexpected(std::move(*io_err));
-  }
-  if (!response.has_value()) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "pike daemon returned no response");
-  }
-  return std::move(*response);
+  return daemon_detail::SendOneLineOnConnectedFd(
+      loop, fd.Get(), request_json, deadline,
+      daemon_detail::kMaxDaemonFrameBytes);
 }
 
 namespace daemon_detail {

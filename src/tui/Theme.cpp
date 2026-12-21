@@ -219,18 +219,11 @@ double WcagContrast(RgbColor a, RgbColor b) {
   return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
 }
 
-int HexDigit(char c) noexcept {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-  return -1;
-}
-
 std::optional<std::uint8_t> ParseOscHex(std::string_view ch) {
   if (ch.empty() || ch.size() > 4) return std::nullopt;
   unsigned long val = 0, max = 1;
   for (const char c : ch) {
-    const int d = HexDigit(c);
+    const int d = pike::HexDigitValue(c);
     if (d < 0) return std::nullopt;
     val = (val << 4) | static_cast<unsigned long>(d);
     max <<= 4;
@@ -576,7 +569,9 @@ std::optional<RgbColor> ParseColorString(std::string_view spec) {
   if (spec.front() == '#') {
     const auto h = spec.substr(1);
     if (h.size() == 3) {
-      const int r = HexDigit(h[0]), g = HexDigit(h[1]), b = HexDigit(h[2]);
+      const int r = pike::HexDigitValue(h[0]);
+      const int g = pike::HexDigitValue(h[1]);
+      const int b = pike::HexDigitValue(h[2]);
       if (r < 0 || g < 0 || b < 0) return std::nullopt;
       return RgbColor{static_cast<std::uint8_t>(r * 17),
                       static_cast<std::uint8_t>(g * 17),
@@ -585,7 +580,7 @@ std::optional<RgbColor> ParseColorString(std::string_view spec) {
     if (h.size() == 6) {
       std::array<int, 6> d{};
       for (std::size_t i = 0; i < 6; ++i) {
-        d[i] = HexDigit(h[i]);
+        d[i] = pike::HexDigitValue(h[i]);
         if (d[i] < 0) return std::nullopt;
       }
       return RgbColor{static_cast<std::uint8_t>((d[0] << 4) | d[1]),

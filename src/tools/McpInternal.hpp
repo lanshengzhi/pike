@@ -529,6 +529,11 @@ class McpOAuthSession {
       bool is_step_up, std::string_view challenge_scope) const;
   void SeedFromCredential(const McpOAuthCredential& cred);
   [[nodiscard]] Status PersistCurrentRecord(const McpOAuthCredential& record);
+  [[nodiscard]] pike::AsyncOp StartOAuthHttp(
+      std::string method, std::string url,
+      std::vector<pike::HttpHeader> headers, std::string body,
+      std::string_view resp_label,
+      std::move_only_function<void(Result<FormResponse>)> on_complete);
   [[nodiscard]] pike::AsyncOp StartGetJson(
       std::string url,
       std::move_only_function<void(Result<FormResponse>)> on_complete);

@@ -10,6 +10,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/OAuthUtils.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -76,26 +77,6 @@ pike::config::ProviderCredential FromOAuthCredentialData(
   };
 }
 
-std::string UrlEncodeFormComponent(std::string_view text) {
-  constexpr std::string_view kHex = "0123456789ABCDEF";
-  std::string out;
-  out.reserve(text.size() * 3U / 2U);
-  for (const char ch : text) {
-    const auto c = static_cast<unsigned char>(ch);
-    const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                            (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-                            c == '.' || c == '~';
-    if (unreserved) {
-      out.push_back(ch);
-    } else {
-      out.push_back('%');
-      out.push_back(kHex[(c >> 4U) & 0x0FU]);
-      out.push_back(kHex[c & 0x0FU]);
-    }
-  }
-  return out;
-}
-
 pike::HttpRequest BuildOAuthRefreshHttpRequest(
     std::string_view provider_name, const OAuthCredentialData& oauth) {
   const std::string lower_ep = pike::ToLowerAscii(oauth.token_endpoint);
@@ -122,9 +103,9 @@ pike::HttpRequest BuildOAuthRefreshHttpRequest(
     req.headers.push_back(
         {"content-type", "application/x-www-form-urlencoded"});
     std::string form = "grant_type=refresh_token&refresh_token=" +
-                       UrlEncodeFormComponent(oauth.refresh_token);
+                       pike::UrlEncode(oauth.refresh_token);
     if (!oauth.client_id.empty()) {
-      form += "&client_id=" + UrlEncodeFormComponent(oauth.client_id);
+      form += "&client_id=" + pike::UrlEncode(oauth.client_id);
     }
     req.body = std::move(form);
   }

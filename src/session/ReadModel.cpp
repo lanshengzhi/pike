@@ -111,6 +111,52 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
        .turn_id = std::move(turn_id)});
 }
 
+void AccumulateUsageCost(
+    const pike::ai::TokenUsage& u, std::string_view record_model,
+    const std::optional<pike::ai::ModelInfo>& active_model,
+    double& total_cost_usd, std::optional<double>& list_cost_usd,
+    bool& has_known_cost, pike::ai::CostSource& cost_source) noexcept {
+  if (u.cost) {
+    total_cost_usd += u.cost->total;
+    has_known_cost = true;
+    if (u.cost->Source() == pike::ai::CostSource::kEstimated ||
+        cost_source == pike::ai::CostSource::kUnknown) {
+      cost_source = u.cost->Source();
+    }
+    if (u.cost->list_total) {
+      // Earlier turns without a list price count at their total.
+      if (!list_cost_usd) list_cost_usd = total_cost_usd - u.cost->total;
+      *list_cost_usd += *u.cost->list_total;
+    } else if (list_cost_usd) {
+      *list_cost_usd += u.cost->total;
+    }
+    return;
+  }
+  if (!active_model || !active_model->pricing ||
+      (!record_model.empty() && !active_model->id.empty() &&
+       record_model != active_model->id)) {
+    return;
+  }
+  const pike::ai::ModelPricing& p = *active_model->pricing;
+  const std::int64_t write_1h =
+      std::max<std::int64_t>(0, u.cache_write_1h.value_or(0));
+  const std::int64_t write_5m =
+      std::max<std::int64_t>(0, u.cache_write - write_1h);
+  const double rate_1h =
+      p.cache_write_1h_per_million.value_or(p.cache_write_per_million);
+  const double est =
+      (static_cast<double>(u.input) * p.input_per_million +
+       static_cast<double>(u.output) * p.output_per_million +
+       static_cast<double>(u.cache_read) * p.cache_read_per_million +
+       static_cast<double>(write_5m) * p.cache_write_per_million +
+       static_cast<double>(write_1h) * rate_1h) /
+      1'000'000.0;
+  total_cost_usd += est;
+  if (list_cost_usd) *list_cost_usd += est;
+  has_known_cost = true;
+  cost_source = pike::ai::CostSource::kEstimated;
+}
+
 void AccumulateStatsUsage(
     const pike::ai::TokenUsage& u, SessionStats& stats,
     std::string_view record_model,
@@ -121,44 +167,9 @@ void AccumulateStatsUsage(
   stats.cache_write_tokens += u.cache_write;
   const std::int64_t sum = u.input + u.output + u.cache_read + u.cache_write;
   stats.total_tokens += sum > 0 ? sum : u.total_tokens;
-  if (u.cost) {
-    stats.total_cost_usd += u.cost->total;
-    stats.has_known_cost = true;
-    if (u.cost->Source() == pike::ai::CostSource::kEstimated ||
-        stats.cost_source == pike::ai::CostSource::kUnknown) {
-      stats.cost_source = u.cost->Source();
-    }
-    if (u.cost->list_total) {
-      // Earlier turns without a list price count at their total.
-      if (!stats.list_cost_usd) {
-        stats.list_cost_usd = stats.total_cost_usd - u.cost->total;
-      }
-      *stats.list_cost_usd += *u.cost->list_total;
-    } else if (stats.list_cost_usd) {
-      *stats.list_cost_usd += u.cost->total;
-    }
-  } else if (active_model && active_model->pricing &&
-             (record_model.empty() || active_model->id.empty() ||
-              record_model == active_model->id)) {
-    const pike::ai::ModelPricing& p = *active_model->pricing;
-    const std::int64_t write_1h =
-        std::max<std::int64_t>(0, u.cache_write_1h.value_or(0));
-    const std::int64_t write_5m =
-        std::max<std::int64_t>(0, u.cache_write - write_1h);
-    const double rate_1h =
-        p.cache_write_1h_per_million.value_or(p.cache_write_per_million);
-    const double est =
-        (static_cast<double>(u.input) * p.input_per_million +
-         static_cast<double>(u.output) * p.output_per_million +
-         static_cast<double>(u.cache_read) * p.cache_read_per_million +
-         static_cast<double>(write_5m) * p.cache_write_per_million +
-         static_cast<double>(write_1h) * rate_1h) /
-        1'000'000.0;
-    stats.total_cost_usd += est;
-    if (stats.list_cost_usd) *stats.list_cost_usd += est;
-    stats.has_known_cost = true;
-    stats.cost_source = pike::ai::CostSource::kEstimated;
-  }
+  AccumulateUsageCost(u, record_model, active_model, stats.total_cost_usd,
+                      stats.list_cost_usd, stats.has_known_cost,
+                      stats.cost_source);
 }
 
 void AccumulateBilledUsage(
@@ -179,43 +190,9 @@ void AccumulateBilledUsage(
   }
   const std::int64_t sum = u.input + u.output + u.cache_read + u.cache_write;
   billed.total_tokens += sum > 0 ? sum : u.total_tokens;
-  if (u.cost) {
-    billed.total_cost_usd += u.cost->total;
-    billed.has_known_cost = true;
-    if (u.cost->Source() == pike::ai::CostSource::kEstimated ||
-        billed.cost_source == pike::ai::CostSource::kUnknown) {
-      billed.cost_source = u.cost->Source();
-    }
-    if (u.cost->list_total) {
-      if (!billed.list_cost_usd) {
-        billed.list_cost_usd = billed.total_cost_usd - u.cost->total;
-      }
-      *billed.list_cost_usd += *u.cost->list_total;
-    } else if (billed.list_cost_usd) {
-      *billed.list_cost_usd += u.cost->total;
-    }
-  } else if (active_model && active_model->pricing &&
-             (record_model.empty() || active_model->id.empty() ||
-              record_model == active_model->id)) {
-    const pike::ai::ModelPricing& p = *active_model->pricing;
-    const std::int64_t write_1h =
-        std::max<std::int64_t>(0, u.cache_write_1h.value_or(0));
-    const std::int64_t write_5m =
-        std::max<std::int64_t>(0, u.cache_write - write_1h);
-    const double rate_1h =
-        p.cache_write_1h_per_million.value_or(p.cache_write_per_million);
-    const double est =
-        (static_cast<double>(u.input) * p.input_per_million +
-         static_cast<double>(u.output) * p.output_per_million +
-         static_cast<double>(u.cache_read) * p.cache_read_per_million +
-         static_cast<double>(write_5m) * p.cache_write_per_million +
-         static_cast<double>(write_1h) * rate_1h) /
-        1'000'000.0;
-    billed.total_cost_usd += est;
-    if (billed.list_cost_usd) *billed.list_cost_usd += est;
-    billed.has_known_cost = true;
-    billed.cost_source = pike::ai::CostSource::kEstimated;
-  }
+  AccumulateUsageCost(u, record_model, active_model, billed.total_cost_usd,
+                      billed.list_cost_usd, billed.has_known_cost,
+                      billed.cost_source);
 }
 
 std::optional<std::int64_t> ResolvePromptCacheTtlMs(

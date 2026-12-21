@@ -2,6 +2,7 @@
 
 #include "ReadKernel.hpp"
 #include "pike/support/FileUtils.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 #include "pike/support/Utf8.hpp"
 
@@ -90,28 +91,7 @@ constexpr std::string_view kSpillEmDash = "\xE2\x80\x94";
   return i;
 }
 
-[[nodiscard]] std::uint64_t CountNewlinesFast(std::string_view sv) noexcept {
-  const char* data = sv.data();
-  const std::size_t len = sv.size();
-  std::uint64_t count = 0U;
-  std::size_t i = 0U;
-#if defined(__SSE2__)
-  const __m128i lf = _mm_set1_epi8('\n');
-  while (i + 16U <= len) {
-    __m128i v;
-    std::memcpy(&v, data + i, sizeof(v));
-    const unsigned mask =
-        static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, lf)));
-    count += static_cast<std::uint64_t>(std::popcount(mask));
-    i += 16U;
-  }
-#endif
-  while (i < len) {
-    if (data[i] == '\n') ++count;
-    ++i;
-  }
-  return count;
-}
+using pike::CountNewlinesFast;
 
 constexpr std::uint64_t CeilingTokens(std::uint64_t token_quarters) noexcept {
   return (token_quarters + 3U) / 4U;

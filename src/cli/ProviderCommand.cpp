@@ -13,6 +13,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/OAuthUtils.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/Task.hpp"
@@ -858,39 +859,6 @@ pike::Result<pike::HttpResponse> PostHttpSync(
   return std::move(*result);
 }
 
-std::string UrlEncode(std::string_view text) {
-  constexpr std::string_view kHex = "0123456789ABCDEF";
-  std::string out;
-  out.reserve(text.size() * 3U / 2U);
-  for (const char ch : text) {
-    const auto c = static_cast<unsigned char>(ch);
-    const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                            (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-                            c == '.' || c == '~';
-    if (unreserved) {
-      out.push_back(ch);
-    } else {
-      out.push_back('%');
-      out.push_back(kHex[(c >> 4U) & 0x0FU]);
-      out.push_back(kHex[c & 0x0FU]);
-    }
-  }
-  return out;
-}
-
-std::string BuildQueryString(
-    std::span<const std::pair<std::string_view, std::string_view>> params) {
-  std::string out;
-  for (const auto& [k, v] : params) {
-    if (v.empty()) continue;
-    if (!out.empty()) out.push_back('&');
-    out += UrlEncode(k);
-    out.push_back('=');
-    out += UrlEncode(v);
-  }
-  return out;
-}
-
 pike::Result<pike::ai::OAuthCredentialData> ParseTokenEndpointJson(
     std::string_view provider_name, const pike::HttpResponse& resp,
     std::string_view token_endpoint, std::string_view client_id,
@@ -1179,44 +1147,30 @@ int CmdLogin(std::span<const std::string_view> args) {
     return 1;
   }
 
-  if (use_oauth) {
-    if (name != "github-copilot") {
-      const auto existing = (*cli_rt)->Runtime().Catalog().FindProvider(name);
-      if (!existing) {
-        const Status err =
-            Fail(ErrorCode::kNotFound, "Unknown provider '" + name +
-                                           "'. Run 'pike provider add " + name +
-                                           " --url <url>' first.");
-        EmitErr(pike::FormatError(err.error()));
-        return 1;
-      }
-      if (!existing->protocol) {
-        const Status err = Fail(ErrorCode::kInvalidArgument,
-                                "Invalid protocol '" + existing->protocol_name +
-                                    "' configured for provider '" + name + "'");
-        EmitErr(pike::FormatError(err.error()));
-        return 1;
-      }
+  auto validate_provider = [&]() -> bool {
+    const auto existing = (*cli_rt)->Runtime().Catalog().FindProvider(name);
+    if (!existing) {
+      const Status err =
+          Fail(ErrorCode::kNotFound, "Unknown provider '" + name +
+                                         "'. Run 'pike provider add " + name +
+                                         " --url <url>' first.");
+      EmitErr(pike::FormatError(err.error()));
+      return false;
     }
+    if (!existing->protocol) {
+      const Status err = Fail(ErrorCode::kInvalidArgument,
+                              "Invalid protocol '" + existing->protocol_name +
+                                  "' configured for provider '" + name + "'");
+      EmitErr(pike::FormatError(err.error()));
+      return false;
+    }
+    return true;
+  };
+  if (use_oauth) {
+    if (name != "github-copilot" && !validate_provider()) return 1;
     return RunOAuthLoginFlow(**cli_rt, name, oauth_opts);
   }
-
-  const auto existing = (*cli_rt)->Runtime().Catalog().FindProvider(name);
-  if (!existing) {
-    const Status err =
-        Fail(ErrorCode::kNotFound, "Unknown provider '" + name +
-                                       "'. Run 'pike provider add " + name +
-                                       " --url <url>' first.");
-    EmitErr(pike::FormatError(err.error()));
-    return 1;
-  }
-  if (!existing->protocol) {
-    const Status err = Fail(ErrorCode::kInvalidArgument,
-                            "Invalid protocol '" + existing->protocol_name +
-                                "' configured for provider '" + name + "'");
-    EmitErr(pike::FormatError(err.error()));
-    return 1;
-  }
+  if (!validate_provider()) return 1;
   std::string api_key;
   if (api_key_stdin || !IsStdinTty()) {
     api_key = ReadTrimmedStdin();
@@ -1356,7 +1310,7 @@ int CmdPrintBearerToken(std::span<const std::string_view> args) {
               form = {{{"grant_type", "refresh_token"},
                        {"refresh_token", current.refresh_token},
                        {"client_id", current.client_id}}};
-          req.body = BuildQueryString(form);
+          req.body = pike::BuildQueryString(form);
         }
         PIKE_ASSIGN_OR_RETURN(const auto resp,
                               PostHttpSync(loop, http, std::move(req)));

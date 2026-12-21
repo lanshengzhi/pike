@@ -6,6 +6,7 @@
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
+#include "pike/support/Glob.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
@@ -38,12 +39,7 @@ class GitIgnoreStack {
                                std::string_view basename, bool is_dir) const;
 
  private:
-  struct Rule {
-    std::string pattern{};
-    bool negated{false};
-    bool dir_only{false};
-    bool anchored{false};
-  };
+  using Rule = pike::GitIgnoreRule;
   struct Layer {
     std::string sub_prefix{};
     std::string ancestor_rel{};

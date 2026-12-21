@@ -479,20 +479,7 @@ constexpr std::string_view ReadToolStreamName(
   return stream == pike::session::ReadToolStream::kStderr ? "stderr" : "stdout";
 }
 
-constexpr std::string_view FinishReasonName(
-    pike::ai::FinishReason reason) noexcept {
-  switch (reason) {
-    case pike::ai::FinishReason::kStop:
-      return "stop";
-    case pike::ai::FinishReason::kLength:
-      return "length";
-    case pike::ai::FinishReason::kToolCalls:
-      return "tool_calls";
-    case pike::ai::FinishReason::kContentFilter:
-      return "content_filter";
-  }
-  return "stop";
-}
+using pike::ai::FinishReasonName;
 
 constexpr std::string_view McpScopeName(
     pike::tools::McpConfigScope scope) noexcept {
