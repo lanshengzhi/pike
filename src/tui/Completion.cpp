@@ -264,25 +264,25 @@ CompletionInsertion FormatCompletionInsertion(const CompletionRequest& req,
     std::string out = "$" + item.insert + " ";
     return {out, out.size()};
   }
-  // `@` only opens file search; strip the trigger prefix on insert so models
-  // receive clean paths. Prefix leading `!` with `./` so paths at the start of
-  // a prompt cannot trigger bash mode, and quote single-segment `/foo` paths so
-  // they cannot trigger slash commands.
-  std::string text = (req.at_prefix && item.insert.starts_with('!'))
-                         ? ("./" + item.insert)
-                         : item.insert;
-  const bool single_segment_abs = req.at_prefix && text.size() > 1U &&
-                                  text.front() == '/' &&
-                                  text.find('/', 1U) == std::string::npos;
+  // Keep the `@` trigger on insert (like `$skill`) so the mention stays
+  // visible in the editor. Bare paths starting with `!` get a `./` prefix so
+  // they cannot start bash mode, and bare single-segment `/foo` paths are
+  // quoted so they cannot trigger slash commands; `@` already keeps both inert.
+  const bool bare_bang = !req.at_prefix && item.insert.starts_with('!');
+  const bool bare_single_segment_abs =
+      !req.at_prefix && item.insert.size() > 1U && item.insert.front() == '/' &&
+      item.insert.find('/', 1U) == std::string::npos;
+  const std::string path = bare_bang ? ("./" + item.insert) : item.insert;
+  const std::string_view pfx = req.at_prefix ? "@" : "";
   const bool needs_quotes = req.quoted ||
-                            text.find_first_of(" \t") != std::string::npos ||
-                            single_segment_abs;
-  if (!needs_quotes) {
-    const std::size_t off = text.size();
-    return {std::move(text), off};
-  }
-  std::string out = "\"" + text + "\"";
-  const std::size_t off = item.directory ? out.size() - 1 : out.size();
+                            path.find_first_of(" \t") != std::string::npos ||
+                            bare_single_segment_abs;
+  std::string out{pfx};
+  if (needs_quotes) out += '"';
+  out += path;
+  if (needs_quotes) out += '"';
+  const std::size_t off =
+      needs_quotes && item.directory ? out.size() - 1 : out.size();
   return {std::move(out), off};
 }
 

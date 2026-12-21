@@ -958,116 +958,673 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
     std::size_t openai_device_poll_hits = 0;
     std::size_t openai_token_hits = 0;
     std::size_t openai_models_hits = 0;
-    testing::LoopbackHttpServer srv{
-        h.channel->Loop(),
-        [&](std::string_view req) -> testing::HttpResponseScript {
-          const auto p = testing::ParseRecordedRequest(req);
-          if (p.method == "POST" && p.target == "/oauth/anth-token") {
-            ++anth_token_hits;
-            if (p.body.find("anth-manual-code") != std::string::npos) {
-              return JsonResponse(
-                  R"({"access_token":"tok-anth-oauth","refresh_token":"ref-anth","expires_in":3600})");
-            }
-            return JsonResponse(R"({"error":"bad_code"})", 400, {},
-                                "Bad Request");
-          }
-          if (p.method == "GET" && p.target == "/anth/v1/models") {
-            if (p.Header("authorization") == "Bearer tok-anth-oauth") {
-              return JsonResponse(
-                  R"({"data":[{"id":"claude-oauth-1","context_length":200000}]})");
-            }
-            return JsonResponse(R"({"error":"unauthorized"})", 401, {},
-                                "Unauthorized");
-          }
-          if (p.method == "POST" && p.target == "/oauth/or-keys") {
-            ++or_key_hits;
-            if (p.body.find("or-cb-code-77") != std::string::npos) {
-              return JsonResponse(R"({"key":"sk-or-oauth-77"})");
-            }
-            return JsonResponse(R"({"error":"bad_code"})", 400, {},
-                                "Bad Request");
-          }
-          if (p.method == "GET" && p.target == "/or/v1/models") {
-            if (p.Header("authorization") == "Bearer sk-or-oauth-77") {
-              return JsonResponse(
-                  R"({"data":[{"id":"or-oauth-model","context_length":128000}]})");
-            }
-            return JsonResponse(R"({"error":"unauthorized"})", 401, {},
-                                "Unauthorized");
-          }
-          if (p.method == "POST" &&
-              p.target.ends_with("/api/accounts/deviceauth/usercode")) {
-            ++openai_device_code_hits;
-            CHECK(p.Header("content-type") == "application/json");
-            CHECK(p.body.find("\"client_id\":\"app_EMoamEEZ73f0CkXaXp7hrann\"") !=
-                  std::string::npos);
-            CHECK(p.body.find("scope") == std::string::npos);
-            return JsonResponse(
-                R"({"device_auth_id":"openai-device-auth-1","user_code":"WXYZ-9876","interval":1,"expires_in":60})");
-          }
-          if (p.method == "POST" &&
-              p.target.ends_with("/api/accounts/deviceauth/token")) {
-            ++openai_device_poll_hits;
-            CHECK(p.Header("content-type") == "application/json");
-            CHECK(p.body.find("openai-device-auth-1") != std::string::npos);
-            CHECK(p.body.find("WXYZ-9876") != std::string::npos);
-            if (openai_device_poll_hits == 1) {
-              return JsonResponse(
-                  R"({"error":"deviceauth_authorization_pending"})", 403,
-                                  {}, "Forbidden");
-            }
-            return JsonResponse(
-                R"({"authorization_code":"openai-auth-code","code_challenge":"openai-challenge","code_verifier":"openai-verifier"})");
-          }
-          if (p.method == "POST" && p.target == "/oauth/openai-token") {
-            ++openai_token_hits;
-            CHECK(p.body.find("grant_type=authorization_code") !=
-                  std::string::npos);
-            CHECK(p.body.find("client_id=app_EMoamEEZ73f0CkXaXp7hrann") !=
-                  std::string::npos);
-            CHECK(p.body.find("code=openai-auth-code") != std::string::npos);
-            CHECK(p.body.find("code_verifier=openai-verifier") !=
-                  std::string::npos);
-            CHECK(p.body.find("redirect_uri=http%3A%2F%2F") !=
-                  std::string::npos);
-            CHECK(p.body.find("deviceauth%2Fcallback") !=
-                  std::string::npos);
-            return JsonResponse(
-                R"({"access_token":"eyJhbGciOiJub25lIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1vcGVuYWkifX0.sig","refresh_token":"ref-openai","expires_in":3600})");
-          }
-          if (p.method == "POST" && p.target == "/oauth/device/code") {
-            ++device_code_hits;
-            return JsonResponse(
-                R"({"device_code":"dev-code-1","user_code":"ABCD-1234","verification_uri":"https://github.example/device","expires_in":60,"interval":0})");
-          }
-          if (p.method == "POST" && p.target == "/oauth/device/token") {
-            ++device_poll_hits;
-            if (device_poll_hits == 1) {
-              return JsonResponse(R"({"error":"authorization_pending"})");
-            }
-            return JsonResponse(
-                R"({"access_token":"tok-gh-copilot","token_type":"bearer","scope":"read:user"})");
-          }
-          if (p.method == "GET" && p.target == "/openai/v1/models") {
-            ++openai_models_hits;
-            if (p.Header("authorization") ==
-                "Bearer eyJhbGciOiJub25lIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1vcGVuYWkifX0.sig") {
-              return JsonResponse(
-                  R"({"data":[{"id":"openai-oauth-model","context_length":128000}]})");
-            }
-            return JsonResponse(R"({"error":"unauthorized"})", 401, {},
-                                "Unauthorized");
-          }
-          if (p.method == "GET" && p.target == "/gh/v1/models") {
-            if (p.Header("authorization") == "Bearer tok-gh-copilot") {
-              return JsonResponse(
-                  R"({"data":[{"id":"copilot-chat","context_length":128000}]})");
-            }
-            return JsonResponse(R"({"error":"unauthorized"})", 401, {},
-                                "Unauthorized");
-          }
-          return {.status = 404, .status_text = "Not Found", .chunks = {"{}"}};
-        }};
+    testing::LoopbackHttpServer srv{h.channel->Loop(),
+                                    [&](std::
+                                            string_view req) -> testing::
+                                                                 HttpResponseScript {
+                                                                   const auto p =
+                                                                       testing::
+                                                                           ParseRecordedRequest(
+                                                                               req);
+                                                                   if (p.method ==
+                                                                           "POS"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/oa"
+                                                                           "uth"
+                                                                           "/an"
+                                                                           "th-"
+                                                                           "tok"
+                                                                           "e"
+                                                                           "n") {
+                                                                     ++anth_token_hits;
+                                                                     if (p.body.find(
+                                                                             "a"
+                                                                             "n"
+                                                                             "t"
+                                                                             "h"
+                                                                             "-"
+                                                                             "m"
+                                                                             "a"
+                                                                             "n"
+                                                                             "u"
+                                                                             "a"
+                                                                             "l"
+                                                                             "-"
+                                                                             "c"
+                                                                             "o"
+                                                                             "d"
+                                                                             "e") !=
+                                                                         std::string::
+                                                                             npos) {
+                                                                       return JsonResponse(
+                                                                           R"({"access_token":"tok-anth-oauth","refresh_token":"ref-anth","expires_in":3600})");
+                                                                     }
+                                                                     return JsonResponse(
+                                                                         R"({"error":"bad_code"})",
+                                                                         400,
+                                                                         {},
+                                                                         "Bad "
+                                                                         "Reque"
+                                                                         "st");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "GE"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/an"
+                                                                           "th/"
+                                                                           "v1/"
+                                                                           "mod"
+                                                                           "el"
+                                                                           "s") {
+                                                                     if (p.Header(
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "o"
+                                                                             "r"
+                                                                             "i"
+                                                                             "z"
+                                                                             "a"
+                                                                             "t"
+                                                                             "i"
+                                                                             "o"
+                                                                             "n") ==
+                                                                         "Beare"
+                                                                         "r "
+                                                                         "tok-"
+                                                                         "anth-"
+                                                                         "oaut"
+                                                                         "h") {
+                                                                       return JsonResponse(
+                                                                           R"({"data":[{"id":"claude-oauth-1","context_length":200000}]})");
+                                                                     }
+                                                                     return JsonResponse(
+                                                                         R"({"error":"unauthorized"})",
+                                                                         401,
+                                                                         {},
+                                                                         "Unaut"
+                                                                         "horiz"
+                                                                         "ed");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "POS"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/oa"
+                                                                           "uth"
+                                                                           "/or"
+                                                                           "-ke"
+                                                                           "y"
+                                                                           "s") {
+                                                                     ++or_key_hits;
+                                                                     if (p.body.find(
+                                                                             "o"
+                                                                             "r"
+                                                                             "-"
+                                                                             "c"
+                                                                             "b"
+                                                                             "-"
+                                                                             "c"
+                                                                             "o"
+                                                                             "d"
+                                                                             "e"
+                                                                             "-"
+                                                                             "7"
+                                                                             "7") !=
+                                                                         std::string::
+                                                                             npos) {
+                                                                       return JsonResponse(
+                                                                           R"({"key":"sk-or-oauth-77"})");
+                                                                     }
+                                                                     return JsonResponse(
+                                                                         R"({"error":"bad_code"})",
+                                                                         400,
+                                                                         {},
+                                                                         "Bad "
+                                                                         "Reque"
+                                                                         "st");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "GE"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/or"
+                                                                           "/v1"
+                                                                           "/mo"
+                                                                           "del"
+                                                                           "s") {
+                                                                     if (p.Header(
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "o"
+                                                                             "r"
+                                                                             "i"
+                                                                             "z"
+                                                                             "a"
+                                                                             "t"
+                                                                             "i"
+                                                                             "o"
+                                                                             "n") ==
+                                                                         "Beare"
+                                                                         "r "
+                                                                         "sk-"
+                                                                         "or-"
+                                                                         "oauth"
+                                                                         "-7"
+                                                                         "7") {
+                                                                       return JsonResponse(
+                                                                           R"({"data":[{"id":"or-oauth-model","context_length":128000}]})");
+                                                                     }
+                                                                     return JsonResponse(
+                                                                         R"({"error":"unauthorized"})",
+                                                                         401,
+                                                                         {},
+                                                                         "Unaut"
+                                                                         "horiz"
+                                                                         "ed");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "POS"
+                                                                           "T" &&
+                                                                       p.target.ends_with(
+                                                                           "/ap"
+                                                                           "i/"
+                                                                           "acc"
+                                                                           "oun"
+                                                                           "ts/"
+                                                                           "dev"
+                                                                           "ice"
+                                                                           "aut"
+                                                                           "h/"
+                                                                           "use"
+                                                                           "rco"
+                                                                           "d"
+                                                                           "e")) {
+                                                                     ++openai_device_code_hits;
+                                                                     CHECK(
+                                                                         p.Header(
+                                                                             "c"
+                                                                             "o"
+                                                                             "n"
+                                                                             "t"
+                                                                             "e"
+                                                                             "n"
+                                                                             "t"
+                                                                             "-"
+                                                                             "t"
+                                                                             "y"
+                                                                             "p"
+                                                                             "e") ==
+                                                                         "appli"
+                                                                         "catio"
+                                                                         "n/"
+                                                                         "jso"
+                                                                         "n");
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "\"client_id\":\"app_EMoamEEZ73f0CkXaXp7hrann\"") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "s"
+                                                                             "c"
+                                                                             "o"
+                                                                             "p"
+                                                                             "e") ==
+                                                                         std::string::
+                                                                             npos);
+                                                                     return JsonResponse(
+                                                                         R"({"device_auth_id":"openai-device-auth-1","user_code":"WXYZ-9876","interval":1,"expires_in":60})");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "POS"
+                                                                           "T" &&
+                                                                       p.target.ends_with(
+                                                                           "/ap"
+                                                                           "i/"
+                                                                           "acc"
+                                                                           "oun"
+                                                                           "ts/"
+                                                                           "dev"
+                                                                           "ice"
+                                                                           "aut"
+                                                                           "h/"
+                                                                           "tok"
+                                                                           "e"
+                                                                           "n")) {
+                                                                     ++openai_device_poll_hits;
+                                                                     CHECK(
+                                                                         p.Header(
+                                                                             "c"
+                                                                             "o"
+                                                                             "n"
+                                                                             "t"
+                                                                             "e"
+                                                                             "n"
+                                                                             "t"
+                                                                             "-"
+                                                                             "t"
+                                                                             "y"
+                                                                             "p"
+                                                                             "e") ==
+                                                                         "appli"
+                                                                         "catio"
+                                                                         "n/"
+                                                                         "jso"
+                                                                         "n");
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "o"
+                                                                             "p"
+                                                                             "e"
+                                                                             "n"
+                                                                             "a"
+                                                                             "i"
+                                                                             "-"
+                                                                             "d"
+                                                                             "e"
+                                                                             "v"
+                                                                             "i"
+                                                                             "c"
+                                                                             "e"
+                                                                             "-"
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "-"
+                                                                             "1") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "W"
+                                                                             "X"
+                                                                             "Y"
+                                                                             "Z"
+                                                                             "-"
+                                                                             "9"
+                                                                             "8"
+                                                                             "7"
+                                                                             "6") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     if (openai_device_poll_hits ==
+                                                                         1) {
+                                                                       return JsonResponse(
+                                                                           R"({"error":"deviceauth_authorization_pending"})",
+                                                                           403,
+                                                                           {},
+                                                                           "For"
+                                                                           "bid"
+                                                                           "de"
+                                                                           "n");
+                                                                     }
+                                                                     return JsonResponse(
+                                                                         R"({"authorization_code":"openai-auth-code","code_challenge":"openai-challenge","code_verifier":"openai-verifier"})");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "POS"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/oa"
+                                                                           "uth"
+                                                                           "/op"
+                                                                           "ena"
+                                                                           "i-"
+                                                                           "tok"
+                                                                           "e"
+                                                                           "n") {
+                                                                     ++openai_token_hits;
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "g"
+                                                                             "r"
+                                                                             "a"
+                                                                             "n"
+                                                                             "t"
+                                                                             "_"
+                                                                             "t"
+                                                                             "y"
+                                                                             "p"
+                                                                             "e"
+                                                                             "="
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "o"
+                                                                             "r"
+                                                                             "i"
+                                                                             "z"
+                                                                             "a"
+                                                                             "t"
+                                                                             "i"
+                                                                             "o"
+                                                                             "n"
+                                                                             "_"
+                                                                             "c"
+                                                                             "o"
+                                                                             "d"
+                                                                             "e") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "c"
+                                                                             "l"
+                                                                             "i"
+                                                                             "e"
+                                                                             "n"
+                                                                             "t"
+                                                                             "_"
+                                                                             "i"
+                                                                             "d"
+                                                                             "="
+                                                                             "a"
+                                                                             "p"
+                                                                             "p"
+                                                                             "_"
+                                                                             "E"
+                                                                             "M"
+                                                                             "o"
+                                                                             "a"
+                                                                             "m"
+                                                                             "E"
+                                                                             "E"
+                                                                             "Z"
+                                                                             "7"
+                                                                             "3"
+                                                                             "f"
+                                                                             "0"
+                                                                             "C"
+                                                                             "k"
+                                                                             "X"
+                                                                             "a"
+                                                                             "X"
+                                                                             "p"
+                                                                             "7"
+                                                                             "h"
+                                                                             "r"
+                                                                             "a"
+                                                                             "n"
+                                                                             "n") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "c"
+                                                                             "o"
+                                                                             "d"
+                                                                             "e"
+                                                                             "="
+                                                                             "o"
+                                                                             "p"
+                                                                             "e"
+                                                                             "n"
+                                                                             "a"
+                                                                             "i"
+                                                                             "-"
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "-"
+                                                                             "c"
+                                                                             "o"
+                                                                             "d"
+                                                                             "e") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "c"
+                                                                             "o"
+                                                                             "d"
+                                                                             "e"
+                                                                             "_"
+                                                                             "v"
+                                                                             "e"
+                                                                             "r"
+                                                                             "i"
+                                                                             "f"
+                                                                             "i"
+                                                                             "e"
+                                                                             "r"
+                                                                             "="
+                                                                             "o"
+                                                                             "p"
+                                                                             "e"
+                                                                             "n"
+                                                                             "a"
+                                                                             "i"
+                                                                             "-"
+                                                                             "v"
+                                                                             "e"
+                                                                             "r"
+                                                                             "i"
+                                                                             "f"
+                                                                             "i"
+                                                                             "e"
+                                                                             "r") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "r"
+                                                                             "e"
+                                                                             "d"
+                                                                             "i"
+                                                                             "r"
+                                                                             "e"
+                                                                             "c"
+                                                                             "t"
+                                                                             "_"
+                                                                             "u"
+                                                                             "r"
+                                                                             "i"
+                                                                             "="
+                                                                             "h"
+                                                                             "t"
+                                                                             "t"
+                                                                             "p"
+                                                                             "%"
+                                                                             "3"
+                                                                             "A"
+                                                                             "%"
+                                                                             "2"
+                                                                             "F"
+                                                                             "%"
+                                                                             "2"
+                                                                             "F") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     CHECK(
+                                                                         p.body.find(
+                                                                             "d"
+                                                                             "e"
+                                                                             "v"
+                                                                             "i"
+                                                                             "c"
+                                                                             "e"
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "%"
+                                                                             "2"
+                                                                             "F"
+                                                                             "c"
+                                                                             "a"
+                                                                             "l"
+                                                                             "l"
+                                                                             "b"
+                                                                             "a"
+                                                                             "c"
+                                                                             "k") !=
+                                                                         std::string::
+                                                                             npos);
+                                                                     return JsonResponse(
+                                                                         R"({"access_token":"eyJhbGciOiJub25lIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1vcGVuYWkifX0.sig","refresh_token":"ref-openai","expires_in":3600})");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "POS"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/oa"
+                                                                           "uth"
+                                                                           "/de"
+                                                                           "vic"
+                                                                           "e/"
+                                                                           "cod"
+                                                                           "e") {
+                                                                     ++device_code_hits;
+                                                                     return JsonResponse(
+                                                                         R"({"device_code":"dev-code-1","user_code":"ABCD-1234","verification_uri":"https://github.example/device","expires_in":60,"interval":0})");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "POS"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/oa"
+                                                                           "uth"
+                                                                           "/de"
+                                                                           "vic"
+                                                                           "e/"
+                                                                           "tok"
+                                                                           "e"
+                                                                           "n") {
+                                                                     ++device_poll_hits;
+                                                                     if (device_poll_hits ==
+                                                                         1) {
+                                                                       return JsonResponse(
+                                                                           R"({"error":"authorization_pending"})");
+                                                                     }
+                                                                     return JsonResponse(
+                                                                         R"({"access_token":"tok-gh-copilot","token_type":"bearer","scope":"read:user"})");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "GE"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/op"
+                                                                           "ena"
+                                                                           "i/"
+                                                                           "v1/"
+                                                                           "mod"
+                                                                           "el"
+                                                                           "s") {
+                                                                     ++openai_models_hits;
+                                                                     if (p.Header(
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "o"
+                                                                             "r"
+                                                                             "i"
+                                                                             "z"
+                                                                             "a"
+                                                                             "t"
+                                                                             "i"
+                                                                             "o"
+                                                                             "n") ==
+                                                                         "Beare"
+                                                                         "r "
+                                                                         "eyJhb"
+                                                                         "GciOi"
+                                                                         "Jub25"
+                                                                         "lIn0."
+                                                                         "eyJod"
+                                                                         "HRwcz"
+                                                                         "ovL2F"
+                                                                         "waS5v"
+                                                                         "cGVuY"
+                                                                         "WkuY2"
+                                                                         "9tL2F"
+                                                                         "1dGgi"
+                                                                         "OnsiY"
+                                                                         "2hhdG"
+                                                                         "dwdF9"
+                                                                         "hY2Nv"
+                                                                         "dW50X"
+                                                                         "2lkIj"
+                                                                         "oiYWN"
+                                                                         "jdC1v"
+                                                                         "cGVuY"
+                                                                         "WkifX"
+                                                                         "0."
+                                                                         "si"
+                                                                         "g") {
+                                                                       return JsonResponse(
+                                                                           R"({"data":[{"id":"openai-oauth-model","context_length":128000}]})");
+                                                                     }
+                                                                     return JsonResponse(
+                                                                         R"({"error":"unauthorized"})",
+                                                                         401,
+                                                                         {},
+                                                                         "Unaut"
+                                                                         "horiz"
+                                                                         "ed");
+                                                                   }
+                                                                   if (p.method ==
+                                                                           "GE"
+                                                                           "T" &&
+                                                                       p.target ==
+                                                                           "/gh"
+                                                                           "/v1"
+                                                                           "/mo"
+                                                                           "del"
+                                                                           "s") {
+                                                                     if (p.Header(
+                                                                             "a"
+                                                                             "u"
+                                                                             "t"
+                                                                             "h"
+                                                                             "o"
+                                                                             "r"
+                                                                             "i"
+                                                                             "z"
+                                                                             "a"
+                                                                             "t"
+                                                                             "i"
+                                                                             "o"
+                                                                             "n") ==
+                                                                         "Beare"
+                                                                         "r "
+                                                                         "tok-"
+                                                                         "gh-"
+                                                                         "copil"
+                                                                         "ot") {
+                                                                       return JsonResponse(
+                                                                           R"({"data":[{"id":"copilot-chat","context_length":128000}]})");
+                                                                     }
+                                                                     return JsonResponse(
+                                                                         R"({"error":"unauthorized"})",
+                                                                         401,
+                                                                         {},
+                                                                         "Unaut"
+                                                                         "horiz"
+                                                                         "ed");
+                                                                   }
+                                                                   return {
+                                                                       .status =
+                                                                           404,
+                                                                       .status_text =
+                                                                           "Not"
+                                                                           " Fo"
+                                                                           "un"
+                                                                           "d",
+                                                                       .chunks = {
+                                                                           "{"
+                                                                           "}"}};
+                                                                 }};
     REQUIRE(srv.ok());
 
     // Point providers at our loopback server (unconfigured until OAuth runs).
@@ -1122,14 +1679,14 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
       const std::string raw_auth_output = h.vt.RawOutput();
       const std::size_t auth_link_pos = raw_auth_output.find(auth_link_prefix);
       REQUIRE(auth_link_pos != std::string::npos);
-      const std::size_t auth_link_end = raw_auth_output.find('\x07', auth_link_pos);
+      const std::size_t auth_link_end =
+          raw_auth_output.find('\x07', auth_link_pos);
       REQUIRE(auth_link_end != std::string::npos);
       const std::string auth_target = raw_auth_output.substr(
           auth_link_pos + 5, auth_link_end - auth_link_pos - 5);
       CHECK(auth_target.starts_with(long_authorize_base));
       CHECK(auth_target.find("response_type=code") != std::string::npos);
       CHECK(auth_target.find('\n') == std::string::npos);
-
 
       // Esc cancels OAuth and returns cleanly to auth method picker.
       h.Type("\x1b[27u");
@@ -1249,25 +1806,22 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
       {
         const std::string openai_auth_prefix =
             std::string{"/"} + std::string(96, 'x');
-        ScopedEnv dc_url_openai{
-            "PIKE_OAUTH_DEVICE_CODE_URL",
-            srv.BaseUrl() + openai_auth_prefix +
-                "/api/accounts/deviceauth/usercode"};
-        ScopedEnv tok_url_openai{
-            "PIKE_OAUTH_TOKEN_URL", srv.BaseUrl() + "/oauth/openai-token"};
+        ScopedEnv dc_url_openai{"PIKE_OAUTH_DEVICE_CODE_URL",
+                                srv.BaseUrl() + openai_auth_prefix +
+                                    "/api/accounts/deviceauth/usercode"};
+        ScopedEnv tok_url_openai{"PIKE_OAUTH_TOKEN_URL",
+                                 srv.BaseUrl() + "/oauth/openai-token"};
         h.vt.ClearRawOutput();
         h.SubmitLine("/login openai");
         h.Type("\x1b[B\r");
         REQUIRE(h.WaitUntil([&] {
           return h.vt.Contains("Sign in: openai") &&
-                 h.vt.Contains("WXYZ-9876") &&
-                 h.vt.Contains("/codex/device");
+                 h.vt.Contains("WXYZ-9876") && h.vt.Contains("/codex/device");
         }));
-        const std::string expected_device_link =
-            "\x1b]8;;" + srv.BaseUrl() + openai_auth_prefix +
-            "/codex/device\x07";
-        CHECK(h.vt.RawOutput().find(expected_device_link) !=
-              std::string::npos);
+        const std::string expected_device_link = "\x1b]8;;" + srv.BaseUrl() +
+                                                 openai_auth_prefix +
+                                                 "/codex/device\x07";
+        CHECK(h.vt.RawOutput().find(expected_device_link) != std::string::npos);
         REQUIRE(h.WaitUntil([&] {
           return h.vt.Contains("Signed in to openai") &&
                  h.vt.Contains("ready \u00b7 11 models") &&
@@ -1289,9 +1843,8 @@ TEST_CASE("TuiSession: live /login, /logout, gateways, reactive catalog") {
 
       // /logout lists all four stored providers.
       h.SubmitLine("/logout");
-      Has(h.vt,
-          {"Logout provider", "anthropic", "github-copilot", "openai",
-           "openrouter"});
+      Has(h.vt, {"Logout provider", "anthropic", "github-copilot", "openai",
+                 "openrouter"});
       h.Type("\x1b[27u");
     }
   }
@@ -2228,8 +2781,7 @@ TEST_CASE(
     return bytes;
   };
 
-  SUBCASE(
-      "async gitignore-aware @ completion strips '@' and guards leading '!'") {
+  SUBCASE("async gitignore-aware @ completion preserves '@' prefix on insert") {
     TuiHarness h;
     const std::string ws = h.workspace.Path();
     CreateDirectories(ws + "/.git");
@@ -2244,21 +2796,19 @@ TEST_CASE(
     REQUIRE(h.WaitUntil([&] { return h.vt.Contains("readme.md"); }));
     CHECK_FALSE(h.vt.Contains("secret.log"));
     h.Type("\t");
-    // '@' trigger prefix must be stripped on insertion.
-    CHECK(h.vt.Contains("readme.md"));
-    CHECK_FALSE(h.vt.Contains("@readme.md"));
+    // '@' trigger prefix must be preserved on insertion.
+    CHECK(h.vt.Contains("@readme.md"));
 
     // Clear editor and verify gitignored files never appear.
     h.Type("\x15@sec");
     REQUIRE(h.WaitUntil([&] { return h.vt.Contains("@sec"); }));
     CHECK_FALSE(h.vt.Contains("secret.log"));
 
-    // Leading '!' filename from '@' completion gets prefixed with './!'.
+    // Leading '!' filename from '@' completion stays inert behind '@'.
     h.Type("\x15@!ba");
     REQUIRE(h.WaitUntil([&] { return h.vt.Contains("!bang.txt"); }));
     h.Type("\t");
-    CHECK(h.vt.Contains("./!bang.txt"));
-    CHECK_FALSE(h.vt.Contains("@!bang.txt"));
+    CHECK(h.vt.Contains("@!bang.txt"));
   }
 
   SUBCASE("CLI @file expansion and multi-message auto-submit on TUI launch") {
@@ -3061,19 +3611,18 @@ using pike::ai::OAuthLoginCallbacks;
 using pike::ai::OAuthLoginOptions;
 using pike::ai::OAuthLoginOutcome;
 using pike::ai::OAuthLoginSession;
-using pike::testing::LoopbackHttpServer;
 using pike::test::PumpUntil;
 using pike::test::sse::JsonResponse;
-using pike::testing::ParseRecordedRequest;
 using pike::testing::HttpResponseScript;
+using pike::testing::LoopbackHttpServer;
+using pike::testing::ParseRecordedRequest;
 
 OAuthLoginOptions OpenAiTestOptions(const std::string& base_url,
                                     std::chrono::milliseconds timeout = 2s) {
   OAuthLoginOptions options;
   options.no_browser = true;
   options.device_code = true;
-  options.device_code_url =
-      base_url + "/api/accounts/deviceauth/usercode";
+  options.device_code_url = base_url + "/api/accounts/deviceauth/usercode";
   options.token_url = base_url + "/oauth/token";
   options.timeout = timeout;
   return options;
@@ -3095,7 +3644,8 @@ struct OAuthTestCompletion {
 
 }  // namespace
 
-TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") {
+TEST_CASE(
+    "OAuthLoginSession: OpenAI device flow validates protocol responses") {
   SUBCASE("rejects a missing or malformed interval") {
     EventLoop loop;
     HttpClient http = HttpClient::CreateUntraced(loop);
@@ -3109,11 +3659,9 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
           }
           if (request.target == "/api/accounts/deviceauth/token") {
             ++poll_hits;
-            return JsonResponse(R"({"error":"unexpected"})", 500, {},
-                                "Error");
+            return JsonResponse(R"({"error":"unexpected"})", 500, {}, "Error");
           }
-          return JsonResponse(R"({"error":"not found"})", 404, {},
-                              "Not Found");
+          return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
         }};
     REQUIRE(server.ok());
 
@@ -3143,11 +3691,9 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
             return JsonResponse("{", 200, {}, "OK");
           if (request.target == "/api/accounts/deviceauth/token") {
             ++poll_hits;
-            return JsonResponse(R"({"error":"unexpected"})", 500, {},
-                                "Error");
+            return JsonResponse(R"({"error":"unexpected"})", 500, {}, "Error");
           }
-          return JsonResponse(R"({"error":"not found"})", 404, {},
-                              "Not Found");
+          return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
         }};
     REQUIRE(server.ok());
 
@@ -3182,8 +3728,7 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
             return JsonResponse(R"({"error":"not_found"})", 404, {},
                                 "Not Found");
           }
-          return JsonResponse(R"({"error":"not found"})", 404, {},
-                              "Not Found");
+          return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
         }};
     REQUIRE(server.ok());
 
@@ -3212,8 +3757,7 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
             return JsonResponse(R"({"error":"not_found"})", 404, {},
                                 "Not Found");
           }
-          return JsonResponse(R"({"error":"not found"})", 404, {},
-                              "Not Found");
+          return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
         }};
     REQUIRE(server.ok());
 
@@ -3243,8 +3787,7 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
                 R"({"error":"invalid_client","error_description":"device_auth_id=secret-code"})",
                 400, {}, "Bad Request");
           }
-          return JsonResponse(R"({"error":"not found"})", 404, {},
-                              "Not Found");
+          return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
         }};
     REQUIRE(server.ok());
 
@@ -3280,8 +3823,7 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
             ++poll_hits;
             return JsonResponse(R"({"error":"slow_down"})");
           }
-          return JsonResponse(R"({"error":"not found"})", 404, {},
-                              "Not Found");
+          return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
         }};
     REQUIRE(server.ok());
 
@@ -3316,8 +3858,7 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
             return JsonResponse(R"({"error":"access_denied"})", 400, {},
                                 "Forbidden");
           }
-          return JsonResponse(R"({"error":"not found"})", 404, {},
-                              "Not Found");
+          return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
         }};
     REQUIRE(server.ok());
 
@@ -3333,8 +3874,7 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
     REQUIRE(PumpUntil(loop, [&] { return completion.done; }));
     REQUIRE(completion.error.has_value());
     CHECK(completion.error->code == pike::ErrorCode::kAuthError);
-    CHECK(completion.error->message.find("access_denied") !=
-          std::string::npos);
+    CHECK(completion.error->message.find("access_denied") != std::string::npos);
     CHECK(poll_hits == 1);
   }
 
@@ -3357,8 +3897,7 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
             ++exchange_hits;
             return JsonResponse(R"({"access_token":"access-only"})");
           }
-          return JsonResponse(R"({"error":"not found"})", 404, {},
-                              "Not Found");
+          return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
         }};
     REQUIRE(server.ok());
 
@@ -3378,7 +3917,8 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow validates protocol responses") 
   }
 }
 
-TEST_CASE("OAuthLoginSession: OpenAI device flow handles callback cancellation") {
+TEST_CASE(
+    "OAuthLoginSession: OpenAI device flow handles callback cancellation") {
   EventLoop loop;
   HttpClient http = HttpClient::CreateUntraced(loop);
   std::size_t poll_hits = 0;
@@ -3391,19 +3931,16 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow handles callback cancellation")
         }
         if (request.target == "/api/accounts/deviceauth/token") {
           ++poll_hits;
-          return JsonResponse(R"({"error":"unexpected"})", 500, {},
-                              "Error");
+          return JsonResponse(R"({"error":"unexpected"})", 500, {}, "Error");
         }
-        return JsonResponse(R"({"error":"not found"})", 404, {},
-                            "Not Found");
+        return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
       }};
   REQUIRE(server.ok());
 
   OAuthLoginSession session{loop, http};
   bool device_code_seen = false;
   OAuthLoginCallbacks callbacks;
-  callbacks.on_device_code = [&](std::string_view,
-                                 std::string_view user_code) {
+  callbacks.on_device_code = [&](std::string_view, std::string_view user_code) {
     CHECK(user_code == "ABCD-1234");
     device_code_seen = true;
     session.Cancel();
@@ -3417,7 +3954,8 @@ TEST_CASE("OAuthLoginSession: OpenAI device flow handles callback cancellation")
   CHECK(poll_hits == 0);
 }
 
-TEST_CASE("OAuthLoginSession: OpenAI slow_down timeout is bounded and diagnosed") {
+TEST_CASE(
+    "OAuthLoginSession: OpenAI slow_down timeout is bounded and diagnosed") {
   EventLoop loop;
   HttpClient http = HttpClient::CreateUntraced(loop);
   std::size_t poll_hits = 0;
@@ -3430,11 +3968,9 @@ TEST_CASE("OAuthLoginSession: OpenAI slow_down timeout is bounded and diagnosed"
         }
         if (request.target == "/api/accounts/deviceauth/token") {
           ++poll_hits;
-          return JsonResponse(R"({"error":"slow_down"})", 400, {},
-                              "Error");
+          return JsonResponse(R"({"error":"slow_down"})", 400, {}, "Error");
         }
-        return JsonResponse(R"({"error":"not found"})", 404, {},
-                            "Not Found");
+        return JsonResponse(R"({"error":"not found"})", 404, {}, "Not Found");
       }};
   REQUIRE(server.ok());
 

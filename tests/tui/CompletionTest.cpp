@@ -147,8 +147,8 @@ TEST_CASE("CompleteFilePaths: '~' expands to the home directory") {
 }
 
 TEST_CASE(
-    "FormatCompletionInsertion: strips '@' trigger and guards leading '!' and "
-    "single-segment absolute paths") {
+    "FormatCompletionInsertion: preserves '@' trigger and guards bare leading "
+    "'!' and single-segment absolute paths") {
   SUBCASE("bare directory path is inserted as typed") {
     const CompletionRequest req{
         CompletionRequest::Kind::kFilePath, "../pi", 0, 5, false, false};
@@ -158,27 +158,45 @@ TEST_CASE(
     CHECK(ins.cursor_offset == ins.text.size());
   }
 
-  SUBCASE("'@' trigger prefix is stripped on insert") {
+  SUBCASE("'@' trigger prefix is preserved on insert") {
     const CompletionRequest req{
         CompletionRequest::Kind::kFilePath, "../pi", 0, 6, false, true};
     const auto ins = FormatCompletionInsertion(
         req, CompletionItem{"../pike/", "../pike/", true});
-    CHECK(ins.text == "../pike/");
+    CHECK(ins.text == "@../pike/");
     CHECK(ins.cursor_offset == ins.text.size());
   }
 
-  SUBCASE("leading '!' filename from '@' completion is prefixed with './'") {
+  SUBCASE("leading '!' filename from '@' completion keeps '@' prefix") {
     const CompletionRequest req{
         CompletionRequest::Kind::kFilePath, "!da", 0, 4, false, true};
+    const auto ins = FormatCompletionInsertion(
+        req, CompletionItem{"!date.txt", "!date.txt", false});
+    CHECK(ins.text == "@!date.txt");
+    CHECK(ins.cursor_offset == ins.text.size());
+  }
+
+  SUBCASE("single-segment absolute path from '@' completion keeps '@'") {
+    const CompletionRequest req{
+        CompletionRequest::Kind::kFilePath, "/ex", 0, 4, false, true};
+    const auto ins = FormatCompletionInsertion(
+        req, CompletionItem{"/export", "/export", false});
+    CHECK(ins.text == "@/export");
+    CHECK(ins.cursor_offset == ins.text.size());
+  }
+
+  SUBCASE("bare leading '!' path is prefixed with './'") {
+    const CompletionRequest req{
+        CompletionRequest::Kind::kFilePath, "./!da", 0, 5, false, false};
     const auto ins = FormatCompletionInsertion(
         req, CompletionItem{"!date.txt", "!date.txt", false});
     CHECK(ins.text == "./!date.txt");
     CHECK(ins.cursor_offset == ins.text.size());
   }
 
-  SUBCASE("single-segment absolute path from '@' completion is quoted") {
+  SUBCASE("bare single-segment absolute path is quoted") {
     const CompletionRequest req{
-        CompletionRequest::Kind::kFilePath, "/ex", 0, 4, false, true};
+        CompletionRequest::Kind::kFilePath, "/ex", 0, 3, false, false};
     const auto ins = FormatCompletionInsertion(
         req, CompletionItem{"/export", "/export", false});
     CHECK(ins.text == "\"/export\"");
@@ -191,6 +209,15 @@ TEST_CASE(
     const auto ins = FormatCompletionInsertion(
         req, CompletionItem{"../my dir/", "../my dir/", true});
     CHECK(ins.text == "\"../my dir/\"");
+    CHECK(ins.cursor_offset == ins.text.size() - 1);
+  }
+
+  SUBCASE("'@' path with spaces keeps '@' outside the quotes") {
+    const CompletionRequest req{
+        CompletionRequest::Kind::kFilePath, "../my", 0, 6, false, true};
+    const auto ins = FormatCompletionInsertion(
+        req, CompletionItem{"../my dir/", "../my dir/", true});
+    CHECK(ins.text == "@\"../my dir/\"");
     CHECK(ins.cursor_offset == ins.text.size() - 1);
   }
 
