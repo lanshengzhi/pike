@@ -172,6 +172,21 @@ struct LineageEntry {
   const ConversationRecord* record{nullptr};
 };
 
+struct BranchTools : pike::tools::ToolSelectionState {
+  std::vector<pike::ai::ToolSchema> schemas{};
+  bool initialized{false};
+  void Fold(const ConversationRecord& record);
+  void Begin(const SessionGenesisRecord& genesis);
+  // True if the declaration order also changed beyond the recorded edits.
+  bool Apply(const ToolSelectionDelta& delta);
+  [[nodiscard]] std::optional<RuntimeContextDeltaRecord> Diff(
+      const pike::tools::ToolPipeline& pipeline) const;
+};
+[[nodiscard]] std::optional<BranchTools> ReplayTools(
+    const ConversationHistory& history);
+void RestoreBranchTools(const ConversationHistory& history,
+                        pike::tools::ToolPipeline& pipeline, bool reset);
+
 struct ActiveWindow {
   std::size_t last_boundary{0};
   std::size_t span_start{0};
@@ -671,7 +686,8 @@ struct SessionCoordinator::Impl {
   [[nodiscard]] std::vector<pike::tools::McpServerSnapshot> SnapshotMcpServers()
       const;
   [[nodiscard]] pike::AsyncOp WatchMcpStartup(
-      std::move_only_function<void(pike::Status)> on_complete);
+      std::move_only_function<void(pike::Status)> on_complete,
+      bool declarations_only = false);
   void SyncMcpState(std::string status_message);
   void AttachPipelineObservers();
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;

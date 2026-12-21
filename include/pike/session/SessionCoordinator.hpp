@@ -180,6 +180,7 @@ struct SessionMcpConfig {
   // async terminal failures on `WatchMcpStartup()`). When false, startup
   // degrades non-fatally via `on_diagnostic` and Read Model status updates.
   bool fail_fast{false};
+  bool strict_config{false};
 };
 
 // Session-lifetime owner of command admission, active branch selection,

@@ -39,12 +39,12 @@ A domain fact recorded in an ongoing session history, including session genesis,
 _Avoid_: Provider message, wire payload, raw JSON line
 
 **Session Genesis**:
-The Conversation Record written once at the start of a session that freezes its directory-independent initial system prompt (including host-supplied static instructions) and immutable declared tool schemas so subsequent turns preserve a strictly append-only prefix. Per-session uncached suffix context lives outside this frozen prefix.
+The first **Conversation Record** that captures the branch’s original system prompt and tool declarations. Later **Tool Selection Deltas** leave this record unchanged. The uncached workspace suffix lives outside it.
 _Avoid_: Mutable system message, retroactive header edit
 
 **Runtime Context Delta**:
 An append-only Conversation Record capturing mid-session context reminders or state transitions (such as MCP topology changes) at the message tail without mutating frozen **Session Genesis** instructions or declared **Tool Schemas**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
-_Avoid_: Retroactive system rewrite, in-place history edit, mid-session tool-list mutation
+_Avoid_: Retroactive system rewrite, in-place history edit
 
 **Context Compiler**:
 The stateless policy step that selects, orders, formats, and plans cache breakpoints across a branch's Conversation Records into the strictly append-only model-visible window for a single inference call.
@@ -71,7 +71,7 @@ The explicit prompt-caching policy on an Inference Request specifying cache rete
 _Avoid_: Implicit provider heuristic, scattered cache flags
 
 **Cache Routing Key**:
-The deterministic sticky-routing identifier carried on a Cache Plan to align upstream KV-cache replica routing. Scoped per provider route as prefix-shared (reusing cold-start KV cache across fresh sessions and equivalent working directories with identical frozen instructions and tool declarations while preventing mid-session replica drift), session-isolated (partitioned per session), or disabled (omitted).
+The deterministic sticky-routing identifier carried on a Cache Plan to align upstream KV-cache replica routing. Scoped per provider route as prefix-shared (reusing cold-start KV cache across fresh sessions and equivalent working directories with identical system instructions and tool declarations in the cacheable prefix), session-isolated (partitioned per session), or disabled (omitted).
 _Avoid_: Hardcoded endpoint URL checks, adapter-side session-id fallback
 
 **Model Runtime**:
@@ -226,8 +226,32 @@ _Avoid_: VM heap state, global cache, temp file store
 The model-facing declaration of a tool's name, description, and input shape (either a JSON schema derived from a **Wire Struct** or received from a remote server, or a grammar-constrained freeform input for supported **Provider Adapters**), carried in every **Inference Request**.
 _Avoid_: Function signature, JSON blob, tool descriptor
 
+**Registered Tool**:
+A tool known to the **Tool Pipeline**. Registration alone implies neither activation nor callability.
+_Avoid_: Enabled tool, active tool as a synonym for registered
+
+**Tool Selection**:
+The rules that determine which tools the **Tool Pipeline** retains, activates, and makes callable on each route under the current **Tool Exposure**. Automatic and manual activation respect explicit exclusions, preserve the relative order of tools that remain active, and append newly active tools.
+_Avoid_: Tool Exposure, Execution Policy
+
+**Active Tool**:
+A **Registered Tool** selected for the current model-facing tool set. An active tool can remain callable through **Script Execution** when its direct declaration is suppressed, and changes to the active set leave frozen **Session Genesis** declarations intact.
+_Avoid_: Registered tool as a synonym for active, frozen declaration
+
+**Declared Tool**:
+A tool whose **Tool Schema** the model received for a specific **Inference Request**, either in the initial list or through an update. A direct call must match a declaration from that request and remain eligible at execution time.
+_Avoid_: Registered tool, active tool as a synonym for declared
+
+**Tool Selection Delta**:
+A structured **Runtime Context Delta** recording added or revised **Tool Schemas**, removed names, ordered active names, and promoted names. Replaying the deltas on the active branch recovers its selection across compaction, resume and fork.
+_Avoid_: Text reminder, tool result
+
+**Callable Tool**:
+A **Registered Tool** available on a particular route under **Tool Selection** and **Tool Exposure**. Each invocation remains subject to **Execution Policy** and may require **Tool Approval**.
+_Avoid_: Approved tool, active tool as a synonym for callable
+
 **Tool Exposure**:
-The visibility policy governing whether a registered tool is declared directly to the model, deferred until discovered via `tool_search` and invoked via fixed `tool_call` (or inside **Script Execution**) without mutating frozen **Session Genesis** declarations, restricted to direct model calls only (`model-only`, preventing nested script recursion), or hidden.
+The visibility policy governing whether a **Registered Tool** is eligible for direct declaration (`direct`), restricted to direct model calls (`model-only`), exposed indirectly (`deferred` or `codemode`), or hidden. Both indirect modes allow **Script Execution**. Discovery through `tool_search` or explicit activation can promote either mode for declaration on the next request, subject to **Tool Selection**.
 _Avoid_: Tool filter, MCP visibility
 
 **Wire Struct**:

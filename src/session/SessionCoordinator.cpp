@@ -331,12 +331,7 @@ ReadModelBase BuildInitialReadModel(
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources,
     SessionSettings& settings) {
-  if (config.mcp.mode != SessionMcpMode::kDisabled) {
-    // Keep `tool_search` + `tool_call` available in turn-1 Session Genesis on
-    // MCP-capable sessions even if 0 servers connect initially (e.g., timeout,
-    // undecided `.pike/mcp.json`, or later `reconcile_mcp_servers`).
-    pipeline.ApplyMcpAutoActivation(true, /*respect_allowlist=*/true);
-  }
+  detail::RestoreBranchTools(history, pipeline, false);
   if (config.resources) {
     pike::config::ResourceLoaderOptions opts = *config.resources;
     if (!history.cwd().empty() && opts.cwd != history.cwd()) {
@@ -828,6 +823,7 @@ struct SessionCoordinator::Impl::McpRuntime {
   struct StartupWaiter {
     pike::OpId op{0};
     bool cancelled{false};
+    bool declarations_only{false};
     std::move_only_function<void(Status)> callback{};
   };
 
@@ -881,7 +877,18 @@ struct SessionCoordinator::Impl::McpRuntime {
 
   void FinishStartup(Status status) {
     last_startup_status = status;
+    SettleWatchers(status, false);
+  }
+  void SettleWatchers(const Status& status, bool declarations_only) {
     auto waiters = std::exchange(startup_waiters, {});
+    // Initial startup and a later reconciliation can overlap. Each watcher
+    // settles against its own readiness condition.
+    const bool pending = status && mcp_host.HasPendingDeclarations();
+    std::erase_if(waiters, [&](const auto& w) {
+      const bool keep = w->declarations_only ? pending : declarations_only;
+      if (keep) startup_waiters.push_back(w);
+      return keep;
+    });
     pike::EventLoop& loop_ref = owner.loop;
     for (const auto& w : waiters) {
       if (w->cancelled) {
@@ -925,8 +932,14 @@ struct SessionCoordinator::Impl::McpRuntime {
               if (Impl* self = weak.Get();
                   self && self->mcp && !self->mcp->stopped) {
                 self->mcp->SyncStateToOwner(!fail_fast);
+                self = weak.Get();
+                if (self && self->mcp &&
+                    !self->mcp->mcp_host.HasPendingDeclarations()) {
+                  self->mcp->SettleWatchers(Ok(), true);
+                }
               }
             },
+        .on_diagnostic = owner.config.mcp.on_diagnostic,
         .on_elicitation = on_elicitation,
         .fail_fast = fail_fast,
     };
@@ -1017,7 +1030,7 @@ struct SessionCoordinator::Impl::McpRuntime {
     last_startup_status.reset();
     auto cfg = BuildMcpConfig(project_trusted);
     if (!cfg) {
-      if (fail_fast) {
+      if (fail_fast || owner.config.mcp.strict_config) {
         last_startup_status = std::unexpected(cfg.error());
         return std::unexpected(std::move(cfg.error()));
       }
@@ -1106,9 +1119,10 @@ struct SessionCoordinator::Impl::McpRuntime {
     return sync_error ? Status{std::unexpected(std::move(*sync_error))} : Ok();
   }
 
-  pike::AsyncOp WatchStartup(
-      std::move_only_function<void(Status)> on_complete) {
-    if (stopped || !startup_slot.Active()) {
+  pike::AsyncOp WatchStartup(std::move_only_function<void(Status)> on_complete,
+                             bool declarations_only) {
+    if (stopped || (declarations_only ? !mcp_host.HasPendingDeclarations()
+                                      : !startup_slot.Active())) {
       if (on_complete) {
         on_complete(stopped ? Fail(ErrorCode::kCancelled, "MCP host stopped")
                             : last_startup_status.value_or(Ok()));
@@ -1118,6 +1132,7 @@ struct SessionCoordinator::Impl::McpRuntime {
     const pike::OpId op = owner.loop.CreateOp();
     auto waiter = std::make_shared<StartupWaiter>();
     waiter->op = op;
+    waiter->declarations_only = declarations_only;
     waiter->callback = std::move(on_complete);
     startup_waiters.push_back(waiter);
     const auto weak = owner.lifetime.Weak();
@@ -1431,14 +1446,15 @@ SessionCoordinator::Impl::SnapshotMcpServers() const {
 }
 
 pike::AsyncOp SessionCoordinator::Impl::WatchMcpStartup(
-    std::move_only_function<void(pike::Status)> on_complete) {
+    std::move_only_function<void(pike::Status)> on_complete,
+    bool declarations_only) {
   if (!mcp) {
     if (on_complete) {
       on_complete(Ok());
     }
     return {};
   }
-  return mcp->WatchStartup(std::move(on_complete));
+  return mcp->WatchStartup(std::move(on_complete), declarations_only);
 }
 
 void SessionCoordinator::Impl::SyncMcpState(std::string status_message) {
@@ -1829,6 +1845,7 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
       ConfigLoaded{.merged = snapshot.settings.merged,
                    .branch_has_thinking =
                        !history.RecordedSettings().thinking_level.empty()});
+  pipeline.ReloadDefaultTools(snapshot.settings.merged.default_tools);
   const auto& resources = current_resources.emplace(std::move(snapshot));
   RebuildSystemPromptSections();
   ++reload_generation;
@@ -2396,6 +2413,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .recorded = history.RecordedSettings(), .launching = launching});
   // `SessionReplaced` carries these itself.
   changed.provider = changed.model = changed.thinking = false;
+  detail::RestoreBranchTools(history, pipeline, true);
   RebuildSystemPromptSections();
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
   auto next_records = coord_detail::ProjectRecords(history);
@@ -3755,6 +3773,7 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
       settings.Apply(BranchEntered{.recorded = history.RecordedSettings()});
   // `BranchSwitched` carries these itself.
   changed.provider = changed.model = changed.thinking = false;
+  detail::RestoreBranchTools(history, pipeline, true);
   RebuildSystemPromptSections();
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
   Publish(BranchSwitched{

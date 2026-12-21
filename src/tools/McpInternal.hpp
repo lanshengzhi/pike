@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -627,6 +628,13 @@ using McpHeadersUpdatedCallback =
     McpOAuthSession::RedirectUrlProvider redirect_url_provider = {},
     McpNotificationHandler on_notification = {});
 
+[[nodiscard]] ToolExposure ResolveMcpToolExposure(
+    ToolExposure server_exposure,
+    const std::vector<std::pair<std::string, ToolExposure>>& tool_exposure,
+    std::string_view raw_tool_name);
+[[nodiscard]] std::string McpQualifiedToolName(
+    std::string_view server, std::string_view tool,
+    const std::unordered_set<std::string>& taken = {});
 [[nodiscard]] std::string McpNamespace(std::string_view server);
 [[nodiscard]] std::string McpServerSummary(std::string_view description,
                                            std::string_view instructions);

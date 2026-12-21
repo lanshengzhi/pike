@@ -14,6 +14,7 @@
 
 namespace pike::tools {
 
+inline constexpr ToolExposure kDefaultMcpExposure = ToolExposure::kCodemode;
 inline constexpr std::size_t kDefaultMaxMcpFrameBytes = 4u << 20;
 
 // Transport selected for one configured MCP server.
@@ -90,7 +91,7 @@ struct McpServerDefinition {
   McpServerConfig stdio{};     // transport == kStdio
   McpHttpServerConfig http{};  // transport == kHttp
   bool enabled{true};
-  ToolExposure exposure{ToolExposure::kDeferred};
+  ToolExposure exposure{kDefaultMcpExposure};
   std::vector<std::pair<std::string, ToolExposure>> tool_exposure{};
   std::string description{};
   McpConfigScope scope{McpConfigScope::kUser};

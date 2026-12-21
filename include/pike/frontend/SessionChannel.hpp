@@ -61,6 +61,7 @@ class SessionChannel {
     // inside a bounded cancellable pre-genesis barrier before freezing Session
     // Genesis.
     bool async_mcp_startup{false};
+    bool strict_mcp_config{false};
     // When true (headless print/RPC mode), runs catalog readiness before
     // opening the session: 0ms warm cache (with async background ETag refresh
     // if stale), bounded cold `/models` probe when uncached and online, zero

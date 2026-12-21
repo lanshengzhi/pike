@@ -217,6 +217,7 @@ class FakeMcpHttpServer {
     bool paged_tools{false};
     bool annotated_tools{false};
     bool elicitation_tools{false};
+    bool advertise_resources{false};
   };
   explicit FakeMcpHttpServer(pike::EventLoop& loop)
       : FakeMcpHttpServer(loop, Config{}) {}
@@ -287,12 +288,16 @@ class FakeMcpHttpServer {
       std::vector<std::pair<std::string, std::string>> h;
       if (!cfg_.session_id.empty())
         h.emplace_back("Mcp-Session-Id", cfg_.session_id);
-      return Rpc(
-          id,
-          R"("result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":)" +
-              pike::json::QuoteString(cfg_.server_name) + R"(,"version":)" +
-              pike::json::QuoteString(cfg_.server_version) + "}}",
-          std::move(h));
+      const std::string capabilities = cfg_.advertise_resources
+                                           ? R"({"tools":{},"resources":{}})"
+                                           : R"({"tools":{}})";
+      return Rpc(id,
+                 R"("result":{"protocolVersion":"2025-06-18","capabilities":)" +
+                     capabilities + R"(,"serverInfo":{"name":)" +
+                     pike::json::QuoteString(cfg_.server_name) +
+                     R"(,"version":)" +
+                     pike::json::QuoteString(cfg_.server_version) + "}}",
+                 std::move(h));
     }
     if (m.empty() && doc && doc->Find("id") &&
         (doc->Find("result") || doc->Find("error"))) {

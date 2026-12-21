@@ -1413,8 +1413,11 @@ TEST_CASE(
     "branch-replay hydration") {
   TempDir ws;
   EventLoop loop;
-  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
-  pipe.SetActiveTools({"read", "write", "edit", "bash", "codemode"});
+  ToolPipeline pipe{
+      loop,
+      {.workspace_root = ws.Path(),
+       .selection = {.cli_tools = std::vector<std::string>{
+                         "read", "write", "edit", "bash", "codemode"}}}};
   auto rt = ModelRuntime::CreateMock(MockScript{
       .turns =
           {

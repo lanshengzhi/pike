@@ -305,6 +305,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenOnLoop(
 pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
     std::unique_ptr<pike::EventLoop> owned_loop, pike::EventLoop* external_loop,
     Options options, OAuthPromptCallback on_oauth) {
+  PIKE_TRY(pike::tools::ValidateToolList(options.spec.tools));
   auto impl = std::make_unique<Impl>(std::move(owned_loop), *external_loop);
   impl->on_oauth = std::move(on_oauth);
   impl->no_mcp = options.spec.no_mcp;
@@ -461,9 +462,10 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   session_config.user_bash_working_directory = open_spec.cwd;
   session_config.offload_pool = impl->offload_pool.get();
 
+  auto tool_config =
+      impl->BuildToolConfig(options, initial_resources, open_spec.cwd);
   impl->pipeline = std::make_unique<pike::tools::ToolPipeline>(
-      impl->loop,
-      impl->BuildToolConfig(options, initial_resources, open_spec.cwd));
+      impl->loop, std::move(tool_config));
 
   const pike::session::SessionMcpMode resolved_mcp_mode =
       options.spec.mcp_mode.value_or(
@@ -488,6 +490,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
             }
           },
       .fail_fast = !effective_async_mcp,
+      .strict_config = options.strict_mcp_config,
   };
 
   if (initial_resources.cwd == open_spec.cwd) {

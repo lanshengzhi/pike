@@ -529,7 +529,7 @@ Status DecodeSingleServerEntry(const std::string& name, pike::json::View obj,
   McpServerDefinition def{
       .transport = transport,
       .enabled = policy.enabled.value_or(true),
-      .exposure = policy.exposure.value_or(ToolExposure::kDeferred),
+      .exposure = policy.exposure.value_or(kDefaultMcpExposure),
       .tool_exposure =
           std::move(policy.tool_exposure)
               .value_or(std::vector<std::pair<std::string, ToolExposure>>{}),
@@ -852,7 +852,7 @@ Status AddMcpServerConfig(const std::string& path,
   PIKE_ASSIGN_OR_RETURN(pike::json::Value root, ReadOrCreateConfigDom(path));
   PIKE_ASSIGN_OR_RETURN(pike::json::Object entry, BuildServerDom(server));
   if (!server.enabled) entry["enabled"] = false;
-  if (server.exposure != ToolExposure::kDeferred) {
+  if (server.exposure != kDefaultMcpExposure) {
     entry["exposure"] = std::string{ToolExposureToString(server.exposure)};
   }
   if (!server.tool_exposure.empty()) {
@@ -907,7 +907,7 @@ Status UpdateMcpServerConfig(const std::string& path,
       entry["enabled"] = *enabled;
   }
   if (exposure.has_value()) {
-    if (*exposure == ToolExposure::kDeferred && !keep_defaults) {
+    if (*exposure == kDefaultMcpExposure && !keep_defaults) {
       entry.erase("exposure");
     } else {
       entry["exposure"] = std::string{ToolExposureToString(*exposure)};

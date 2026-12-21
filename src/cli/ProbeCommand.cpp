@@ -1,6 +1,7 @@
 #include "pike/cli/ProbeCommand.hpp"
 
 #include "CliUtils.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelRuntime.hpp"
@@ -109,35 +110,7 @@ pike::Result<ResolvedProbeDirs> ResolveProbeDirs(
 }
 
 std::string ResolveDefaultCodemode(const pike::config::Settings& settings) {
-  if (!settings.default_tools.has_value()) {
-    return settings.codemode.mode == "only" ? "only" : "on";
-  }
-  const auto& entries = *settings.default_tools;
-  std::vector<std::string> explicit_base;
-  bool has_explicit = false;
-  bool has_modifier = false;
-  for (const std::string& raw : entries) {
-    const std::string_view trimmed = pike::TrimAscii(raw);
-    if (trimmed.empty()) continue;
-    if (pike::config::IsToolModifier(trimmed)) {
-      has_modifier = true;
-    } else {
-      has_explicit = true;
-      if (std::find(explicit_base.begin(), explicit_base.end(), trimmed) ==
-          explicit_base.end()) {
-        explicit_base.emplace_back(trimmed);
-      }
-    }
-  }
-  std::vector<std::string> resolved;
-  if (!has_explicit) {
-    std::vector<std::string> base{"read",  "grep", "find",    "edit",
-                                  "write", "bash", "codemode"};
-    resolved = has_modifier ? pike::config::ApplyToolModifiers(base, entries)
-                            : std::move(base);
-  } else {
-    resolved = pike::config::ApplyToolModifiers(explicit_base, entries);
-  }
+  const auto resolved = pike::tools::DefaultToolNames(settings.default_tools);
   const bool active =
       std::find(resolved.begin(), resolved.end(), "codemode") != resolved.end();
   if (!active) {

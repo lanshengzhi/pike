@@ -64,8 +64,8 @@ constexpr std::string_view kHelpText =
     "connecting (list)\n"
     "  --url <url>                         Streamable HTTP server URL (add)\n"
     "  --transport <stdio|http>            Explicit transport (add)\n"
-    "  --exposure <mode>                   deferred (default), direct, "
-    "codemode, hidden\n"
+    "  --exposure <mode>                   codemode (default), direct, "
+    "deferred, hidden\n"
     "  --disabled                          Add server in disabled state\n"
     "  --description <text>                One-line server description\n"
     "  --cwd <dir>                         Working directory for stdio "
@@ -422,7 +422,7 @@ int CmdList(std::span<const std::string_view> args, std::string_view cwd,
 struct AddOptions {
   bool project_scope{false}, enabled{true}, has_oauth{false};
   std::string transport_opt{}, url_opt{}, description{}, server_cwd{};
-  pike::tools::ToolExposure exposure{pike::tools::ToolExposure::kDeferred};
+  pike::tools::ToolExposure exposure{pike::tools::kDefaultMcpExposure};
   std::vector<std::pair<std::string, std::string>> env{}, headers{};
   std::optional<std::string> bearer_env{};
   pike::tools::McpOAuthConfig oauth{};

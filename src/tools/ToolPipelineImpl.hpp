@@ -4,6 +4,7 @@
 #include "CodemodeExecutor.hpp"
 #include "ExecutionPolicyInternal.hpp"
 #include "ToolInvocation.hpp"
+#include "ToolSelection.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/CancelToken.hpp"
@@ -86,17 +87,8 @@ struct ToolPipeline::Impl {
   [[nodiscard]] const detail::ToolSpec* FindBuiltin(
       std::string_view name) const noexcept;
   [[nodiscard]] const DynamicTool* FindDynamic(std::string_view name) const;
-  [[nodiscard]] DynamicTool* FindDynamicMutable(std::string_view name);
-  [[nodiscard]] bool IsExcludedBySelection(std::string_view name) const;
-  [[nodiscard]] bool IsExcludedByCliTools(
-      std::string_view name, bool enforce_positive_allowlist) const;
   [[nodiscard]] bool IsActiveTool(std::string_view name) const;
   [[nodiscard]] bool IsCodemodeActive() const;
-  [[nodiscard]] bool IsCodemodeOnlyActive() const;
-  void SetActiveTools(std::vector<std::string> names);
-  [[nodiscard]] std::vector<pike::ai::ToolSchema> ActivateTools(
-      std::span<const std::string> names);
-  void RecomputeActiveTools();
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ToolSchemas() const;
   void ApplyWorkspaceRoot(std::string root);
 
@@ -113,8 +105,8 @@ struct ToolPipeline::Impl {
   // Checks that the tool may be called and its arguments are valid. Unwraps
   // `tool_call` into the call it names.
   [[nodiscard]] std::expected<detail::ValidatedCall, detail::PrepareFailure>
-  PrepareCall(const ToolCallRequest& request,
-              detail::ResultFor result_for) const;
+  PrepareCall(const ToolCallRequest& request, detail::ResultFor result_for,
+              bool declared = true) const;
   // The MCP server `request` needs that is still connecting, if any. Looks
   // through `tool_call`.
   [[nodiscard]] std::optional<std::string> FindConnectingNamespace(
@@ -123,7 +115,8 @@ struct ToolPipeline::Impl {
   [[nodiscard]] static pike::Task<
       std::expected<detail::ValidatedCall, detail::PrepareFailure>>
   PrepareCallWhenReady(pike::WeakHandle<Impl> owner, ToolCallRequest request,
-                       detail::ResultFor result_for, pike::CancelToken token);
+                       detail::ResultFor result_for, pike::CancelToken token,
+                       bool declared = true);
   // Resolves targets only now, so they reflect calls that ran before this one.
   [[nodiscard]] static pike::Task<detail::CallResult> ExecuteCall(
       pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
@@ -190,9 +183,7 @@ struct ToolPipeline::Impl {
   std::vector<std::string> canonical_roots{};
   std::vector<SessionGrant> session_grants{};
   ToolPipeline::ToolApprovalHandler approval_handler{};
-  ToolSelectionOptions selection{};
-  std::vector<std::string> active_tools{};
-  std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
+  detail::ToolSelection selection;
   std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
   std::unordered_map<std::string, read_kernel::FileIdentity>
       observed_file_identities{};

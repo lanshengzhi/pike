@@ -312,13 +312,12 @@ TEST_CASE(
       const auto ts_on =
           h_on.Call("tool_search", R"({"query":"structured object"})", "ts_on");
       REQUIRE(ts_on.success);
-      CheckContainsAll(ts_on.content,
-                       {"mcp__demo__structured_ok", "inputSchema"});
-      CHECK_FALSE(h_on.HasActive("mcp__demo__structured_ok"));
+      CheckContainsAll(ts_on.content, {"mcp__demo__structured_ok", "usage"});
+      CHECK(h_on.HasActive("mcp__demo__structured_ok"));
       CHECK(desc_of(h_on.pipeline) == d_on0);
       CHECK(h_on.pipeline.RenderCodemodeSection() == sec_on);
-      CHECK_FALSE(FindToolSchema(h_on.pipeline, "mcp__demo__structured_ok")
-                      .has_value());
+      CHECK(FindToolSchema(h_on.pipeline, "mcp__demo__structured_ok")
+                .has_value());
       host->Stop();
     }
 
@@ -349,8 +348,7 @@ TEST_CASE(
       const auto ts_only = h_only.Call(
           "tool_search", R"({"query":"structured object"})", "ts_only");
       REQUIRE(ts_only.success);
-      CheckContainsAll(ts_only.content,
-                       {"mcp__demo__structured_ok", "inputSchema"});
+      CheckContainsAll(ts_only.content, {"mcp__demo__structured_ok", "usage"});
       CHECK_FALSE(FindToolSchema(h_only.pipeline, "mcp__demo__structured_ok")
                       .has_value());
       CHECK(h_only.pipeline.RenderCodemodeSection() == s_mcp);
@@ -448,9 +446,10 @@ TEST_CASE(
   }
 
   SUBCASE("positive --tools allowlist and constraint tags / escaping") {
-    ToolHarness h{{.selection = {.cli_tools = std::vector<std::string>{
-                                     "codemode", "mcp__allowed__*",
-                                     "-mcp__allowed__denied"}}}};
+    ToolHarness h{
+        {.selection = {.cli_tools = std::vector<std::string>{"codemode",
+                                                             "mcp__allowed__*"},
+                       .exclude_tools = {"mcp__allowed__denied"}}}};
     h.Register(MakeStaticDynamicTool(
         "mcp__allowed__ok", "allowed-ok", ToolExposure::kDeferred, true,
         ToolNamespace{.name = "mcp__allowed", .aliases = {"allowed"}},
@@ -458,7 +457,7 @@ TEST_CASE(
     h.Register(MakeStaticDynamicTool(
         "mcp__allowed__denied", "denied-reply", ToolExposure::kDeferred, true,
         ToolNamespace{.name = "mcp__allowed", .aliases = {"allowed"}},
-        "Modifier-denied deferred MCP tool."));
+        "Excluded deferred MCP tool."));
     h.Register(MakeStaticDynamicTool(
         "mcp__other__secret", "secret-reply", ToolExposure::kDeferred, true,
         ToolNamespace{.name = "mcp__other", .aliases = {"other"}},
@@ -561,7 +560,8 @@ TEST_CASE(
     CHECK(FirstStr(res, "ko") == "mcp__docs__ko_deploy");
 
     // Also verify direct `tool_search` tool handles Chinese & Japanese queries.
-    const auto ts_zh = h.Call("tool_search", R"({"query":"搜索源文件"})");
+    const auto ts_zh =
+        h.Call("tool_search", R"({"query":"搜索源文件","limit":1})");
     REQUIRE(ts_zh.success);
     CheckHas(ts_zh.content, "mcp__docs__zh_code_search");
 

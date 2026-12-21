@@ -292,6 +292,7 @@ TEST_CASE(
                               }})
           .has_value());
   pipe.ApplyMcpAutoActivation(true);
+  pipe.ReloadDefaultTools(std::vector<std::string>{"+tool_call"});
 
   // tool_search ALWAYS auto-allows even when all categories deny.
   auto ts = ExecuteBatchSync(

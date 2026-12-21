@@ -622,7 +622,7 @@ void MergeUserMessage(pike::ai::ModelMessage& dst, pike::ai::ModelMessage src) {
 }
 
 std::string ComputePrefixRoutingKey(
-    std::string_view system, const std::vector<pike::ai::ToolSchema>& tools) {
+    std::string_view system, std::span<const pike::ai::ToolSchema> tools) {
   if (system.empty() && tools.empty()) {
     return {};
   }
@@ -671,20 +671,13 @@ pike::ai::InferenceRequest CompileEntries(
       break;
     }
   }
-  std::unordered_set<std::string> active_tools;
-  auto append_tools = [&](const std::vector<pike::ai::ToolSchema>& tools) {
-    for (const pike::ai::ToolSchema& t : tools) {
-      if (!t.name.empty() && active_tools.insert(t.name).second) {
-        req.tools.push_back(t);
-      }
-    }
-  };
-  if (genesis != nullptr) {
+  detail::BranchTools tools;
+  if (genesis) {
     req.system = genesis->frozen_system_prompt;
-    append_tools(genesis->frozen_tools);
+    tools.Begin(*genesis);
   } else {
-    req.system.assign(system_prompt.data(), system_prompt.size());
-    append_tools(options.fallback_tools);
+    req.system.assign(system_prompt);
+    tools.Begin(SessionGenesisRecord{.frozen_tools = options.fallback_tools});
   }
 
   MediaHydrationState media_state{options};
@@ -697,9 +690,38 @@ pike::ai::InferenceRequest CompileEntries(
         CompileRecord(*entries[window.last_boundary].record, media_state));
   }
 
+  // Replay the entire branch, including records outside the compacted window.
+  auto apply_tools = [&](const ConversationRecord& rec, bool in_window) {
+    const auto* d = std::get_if<RuntimeContextDeltaRecord>(&rec);
+    if (!d || !d->tool_selection) return;
+    const auto before = tools.schemas.size();
+    const auto& change = *d->tool_selection;
+    if (in_window && (!change.added.empty() || !change.removed.empty())) {
+      if (req.tool_changes.empty()) req.initial_tools = tools.schemas;
+      req.tool_changes.push_back({.message_index = req.messages.size(),
+                                  .added = change.added,
+                                  .removed = change.removed});
+    }
+    const bool reordered = tools.Apply(change);
+    // Native append events cannot insert declarations before a retained tool.
+    if (reordered) {
+      req.initial_tools.clear();
+      req.tool_changes.clear();
+    }
+    if (reordered || !in_window || !change.removed.empty() ||
+        before + change.added.size() != tools.schemas.size()) {
+      req.tool_additions.clear();
+    } else if (tools.schemas.size() > before) {
+      req.tool_additions.push_back(
+          {.message_index = req.messages.size(), .first_tool = before});
+    }
+  };
+  for (std::size_t i = 0; i < window.span_start; ++i)
+    apply_tools(*entries[i].record, false);
   bool saw_elided_assistant = false;
   for (std::size_t i = window.span_start; i < count; ++i) {
     const ConversationRecord& rec = *entries[i].record;
+    apply_tools(rec, true);
     if (!detail::IsVisibleContent(rec)) {
       if (detail::IsAbortedOrErrorAssistant(rec)) {
         saw_elided_assistant = true;
@@ -740,6 +762,7 @@ pike::ai::InferenceRequest CompileEntries(
     }
   }
 
+  req.tools = std::move(tools.schemas);
   req.cache.retention = options.cache_retention;
   req.cache.scope_override = options.cache_scope_override;
   req.cache.cache_system =
@@ -750,6 +773,11 @@ pike::ai::InferenceRequest CompileEntries(
   if (options.cache_retention != pike::ai::CacheRetention::kNone) {
     if (options.cache_scope == pike::ai::PromptCacheScope::kPrefix) {
       req.cache.routing_key = ComputePrefixRoutingKey(req.system, req.tools);
+      if (!req.tool_additions.empty()) {
+        req.tool_prefix_key = ComputePrefixRoutingKey(
+            req.system,
+            std::span{req.tools}.first(req.tool_additions.front().first_tool));
+      }
     } else if (options.cache_scope == pike::ai::PromptCacheScope::kSession &&
                !req.session_id.empty()) {
       req.cache.routing_key = req.session_id.substr(0, 64);

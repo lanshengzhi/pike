@@ -240,6 +240,7 @@ struct JsonStruct<c::ProviderCompatConfig> {
         Field("supports_usage_in_streaming", &T::supports_usage_in_streaming),
         Field("cache_control_format", &T::cache_control_format, kOmit),
         Field("force_adaptive_thinking", &T::force_adaptive_thinking),
+        Field("tool_updates", &T::tool_updates, {.omit_empty = true}),
     };
   }
 };
@@ -565,6 +566,7 @@ ProviderCompatConfig MergeCompatConfig(const ProviderCompatConfig& base,
   if (!over.cache_control_format.empty()) {
     out.cache_control_format = over.cache_control_format;
   }
+  if (!over.tool_updates.empty()) out.tool_updates = over.tool_updates;
   if (over.force_adaptive_thinking.has_value()) {
     out.force_adaptive_thinking = over.force_adaptive_thinking;
   }
@@ -929,10 +931,15 @@ std::optional<QueueDeliveryMode> ParseQueueDeliveryMode(
   return std::nullopt;
 }
 
+std::optional<ToolModifier> ParseToolModifier(std::string_view entry) noexcept {
+  const auto trimmed = pike::TrimAscii(entry);
+  if (trimmed.size() < 2 || (trimmed.front() != '+' && trimmed.front() != '-'))
+    return std::nullopt;
+  return ToolModifier{pike::TrimAscii(trimmed.substr(1)),
+                      trimmed.front() == '+'};
+}
 bool IsToolModifier(std::string_view entry) noexcept {
-  const std::string_view trimmed = pike::TrimAscii(entry);
-  return trimmed.size() > 1 &&
-         (trimmed.front() == '+' || trimmed.front() == '-');
+  return ParseToolModifier(entry).has_value();
 }
 
 std::vector<std::string> ApplyToolModifiers(
@@ -947,11 +954,10 @@ std::vector<std::string> ApplyToolModifiers(
     }
   }
   for (const std::string& raw : entries) {
-    const std::string_view trimmed = pike::TrimAscii(raw);
-    if (!IsToolModifier(trimmed)) continue;
-    const std::string name{pike::TrimAscii(trimmed.substr(1))};
-    if (name.empty()) continue;
-    if (trimmed.front() == '+') {
+    const auto modifier = ParseToolModifier(raw);
+    if (!modifier) continue;
+    const std::string name{modifier->name};
+    if (modifier->enable) {
       if (seen.insert(name).second) result.push_back(name);
     } else if (seen.erase(name) > 0) {
       std::erase(result, name);

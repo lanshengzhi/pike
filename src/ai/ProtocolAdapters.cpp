@@ -1537,6 +1537,51 @@ std::int32_t ResolveAnthropicBudget(ThinkingLevel level,
   return 0;
 }
 
+bool NativeAnthropicTools(const InferenceRequest& req) {
+  if (req.compat.tool_updates != ToolUpdateMode::kChanges) return false;
+  if (req.tool_changes.empty()) return !req.tools.empty();
+  return !req.initial_tools.empty() &&
+         req.tool_changes.back().message_index <= req.messages.size();
+}
+
+void WriteAnthropicDefinition(pike::json::Writer& w, const ToolSchema& t) {
+  w.Field("name", t.name);
+  if (!t.description.empty()) w.Field("description", t.description);
+  WriteObjectFieldOrEmpty(w, "input_schema", t.parameters_json, true);
+}
+
+void WriteAnthropicChanges(pike::json::Writer& w,
+                           const InferenceRequest::ToolChange& change) {
+  w.BeginObject();
+  w.Field("role", "system");
+  w.BeginArray("content");
+  for (const auto& name : change.removed) {
+    if (std::ranges::find(change.added, name, &ToolSchema::name) !=
+        change.added.end())
+      continue;
+    w.BeginObject();
+    w.Field("type", "tool_removal");
+    w.BeginObject("tool");
+    w.Field("type", "tool_reference");
+    w.Field("name", name);
+    w.EndObject();
+    w.EndObject();
+  }
+  for (const auto& tool : change.added) {
+    w.BeginObject();
+    w.Field("type", "tool_addition");
+    w.BeginObject("tool");
+    w.Field("type", "tool_definition");
+    w.BeginObject("definition");
+    WriteAnthropicDefinition(w, tool);
+    w.EndObject();
+    w.EndObject();
+    w.EndObject();
+  }
+  w.EndArray();
+  w.EndObject();
+}
+
 struct AnthropicTraits {
   static constexpr ProviderProtocol kProtocol =
       ProviderProtocol::kAnthropicMessages;
@@ -1562,6 +1607,7 @@ struct AnthropicTraits {
     if (req.cache.retention == CacheRetention::kLong) {
       add_beta("extended-cache-ttl-2025-04-11");
     }
+    if (NativeAnthropicTools(req)) add_beta("inline-tools-2026-09-15");
     if (!betas.empty()) {
       extra.push_back({"anthropic-beta", std::move(betas)});
     }
@@ -1677,17 +1723,25 @@ struct AnthropicTraits {
       }
       w.EndArray();
     }
-    if (!req.tools.empty()) {
+    const bool native = NativeAnthropicTools(req);
+    const auto& initial =
+        native && !req.tool_changes.empty() ? req.initial_tools : req.tools;
+    if (!initial.empty()) {
       w.BeginArray("tools");
-      for (std::size_t i = 0; i < req.tools.size(); ++i) {
-        const auto& t = req.tools[i];
+      for (std::size_t i = 0; i < initial.size(); ++i) {
         w.BeginObject();
-        w.Field("name", t.name);
-        if (!t.description.empty()) w.Field("description", t.description);
-        WriteObjectFieldOrEmpty(w, "input_schema", t.parameters_json, true);
-        if (i + 1 == req.tools.size() && req.cache.cache_tools) {
+        WriteAnthropicDefinition(w, initial[i]);
+        if (i + 1 == initial.size() && req.cache.cache_tools)
           WriteAnthropicCache(w, ret);
-        }
+        w.EndObject();
+      }
+      if (native) {
+        w.BeginObject();
+        w.Field("name", "__pike_deferred_placeholder__");
+        w.Field("description", "Reserved placeholder. Never call this tool.");
+        w.RawField("input_schema",
+                   R"({"type":"object","properties":{},"required":[]})");
+        w.Field("defer_loading", true);
         w.EndObject();
       }
       w.EndArray();
@@ -1697,7 +1751,14 @@ struct AnthropicTraits {
       return r == MessageRole::kAssistant ? "assistant" : "user";
     };
     w.BeginArray("messages");
+    std::size_t change = 0;
+    auto emit_updates = [&](std::size_t end) {
+      while (native && change < req.tool_changes.size() &&
+             req.tool_changes[change].message_index <= end)
+        WriteAnthropicChanges(w, req.tool_changes[change++]);
+    };
     for (std::size_t i = 0; i < req.messages.size();) {
+      if (req.messages[i].role == MessageRole::kAssistant) emit_updates(i);
       const auto role = wire_role(req.messages[i].role);
       std::size_t run_end = i + 1;
       while (run_end < req.messages.size() &&
@@ -1714,6 +1775,7 @@ struct AnthropicTraits {
       w.EndObject();
       i = run_end;
     }
+    emit_updates(req.messages.size());
     w.EndArray();
     w.EndObject();
     return FinishRequestJson(w, "Anthropic");
@@ -2084,11 +2146,43 @@ void WriteResponsesReasoningItem(pike::json::Writer& w,
   w.EndObject();
 }
 
+// Resolve call and result types against the declarations at the time of
+// each call. Gateways may omit the provider item ID.
+std::unordered_set<std::string_view> ResponsesCustomCalls(
+    const InferenceRequest& req) {
+  std::unordered_set<std::string_view> names, calls;
+  auto update = [&](const auto& schemas) {
+    for (const auto& schema : schemas) {
+      if (schema.openai_lark_grammar && !schema.openai_lark_grammar->empty())
+        names.insert(schema.name);
+      else
+        names.erase(schema.name);
+    }
+  };
+  update(req.tool_changes.empty() ? req.tools : req.initial_tools);
+  auto change = req.tool_changes.begin();
+  for (std::size_t i = 0; i < req.messages.size(); ++i) {
+    while (change != req.tool_changes.end() && change->message_index <= i) {
+      for (const auto& name : change->removed) names.erase(name);
+      update(change->added);
+      ++change;
+    }
+    for (const auto& block : req.messages[i].blocks) {
+      const auto* tool = std::get_if<ToolUseBlock>(&block);
+      if (!tool || tool->id.empty()) continue;
+      if (tool->item_id.starts_with("ctc_") ||
+          (!tool->item_id.starts_with("fc_") && names.contains(tool->name)))
+        calls.insert(tool->id);
+    }
+  }
+  return calls;
+}
+
 void WriteResponsesToolUseItem(
     pike::json::Writer& w, const ToolUseBlock& tu,
-    const std::unordered_set<std::string_view>& custom_tool_names) {
+    const std::unordered_set<std::string_view>& custom_calls) {
   w.BeginObject();
-  if (custom_tool_names.contains(tu.name)) {
+  if (custom_calls.contains(tu.id)) {
     w.Field("type", "custom_tool_call");
     if (tu.item_id.starts_with("ctc_") && tu.item_id.size() <= 64U) {
       w.Field("id", tu.item_id);
@@ -2114,9 +2208,7 @@ void WriteResponsesToolUseItem(
 
 void WriteResponsesMessage(
     pike::json::Writer& w, const ModelMessage& msg,
-    const std::unordered_set<std::string_view>& custom_tool_names,
-    const std::unordered_map<std::string_view, std::string_view>&
-        tool_names_by_id,
+    const std::unordered_set<std::string_view>& custom_calls,
     std::string_view system_role) {
   if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem) {
     w.BeginObject();
@@ -2133,9 +2225,7 @@ void WriteResponsesMessage(
     return;
   }
   if (msg.role == MessageRole::kTool) {
-    const auto it = tool_names_by_id.find(msg.tool_call_id);
-    const bool is_custom =
-        it != tool_names_by_id.end() && custom_tool_names.contains(it->second);
+    const bool is_custom = custom_calls.contains(msg.tool_call_id);
     w.BeginObject();
     w.Field("type",
             is_custom ? "custom_tool_call_output" : "function_call_output");
@@ -2196,7 +2286,7 @@ void WriteResponsesMessage(
                      },
                      [&](const ToolUseBlock& tu) {
                        flush_text();
-                       WriteResponsesToolUseItem(w, tu, custom_tool_names);
+                       WriteResponsesToolUseItem(w, tu, custom_calls);
                      },
                  },
                  b);
@@ -2264,10 +2354,33 @@ struct OpenAiResponsesTraits {
     if (!req.system.empty()) {
       w.Field("instructions", req.system);
     }
+    const bool changes = req.compat.tool_updates == ToolUpdateMode::kChanges &&
+                         req.compat.supports_developer_role.value_or(true);
+    bool incremental =
+        (changes || req.compat.tool_updates == ToolUpdateMode::kAdditions) &&
+        !req.tool_additions.empty();
+    std::size_t last_message = 0, last_tool = 0;
+    for (const auto& add : req.tool_additions) {
+      if (add.message_index < last_message ||
+          add.message_index > req.messages.size() ||
+          add.first_tool < last_tool || add.first_tool >= req.tools.size())
+        incremental = false;
+      last_message = add.message_index;
+      last_tool = add.first_tool + 1;
+    }
+    if (incremental && !changes) {
+      for (std::size_t i = req.tool_additions.front().first_tool;
+           i < req.tools.size(); ++i) {
+        if (req.tools[i].openai_lark_grammar) incremental = false;
+      }
+    }
+    const auto& routing_key = incremental && !req.tool_prefix_key.empty()
+                                  ? req.tool_prefix_key
+                                  : req.cache.routing_key;
     if (req.cache.retention != CacheRetention::kNone) {
-      if (cfg.allow_prompt_cache_key && !req.cache.routing_key.empty()) {
+      if (cfg.allow_prompt_cache_key && !routing_key.empty()) {
         w.Field("prompt_cache_key",
-                std::string_view{req.cache.routing_key}.substr(0, 64));
+                std::string_view{routing_key}.substr(0, 64));
       }
       if (req.cache.retention == CacheRetention::kLong) {
         w.Field("prompt_cache_retention", "24h");
@@ -2298,14 +2411,12 @@ struct OpenAiResponsesTraits {
       w.EndObject();
       w.EndObject();
     }
-    std::unordered_set<std::string_view> custom_tool_names;
-    if (!req.tools.empty()) {
+    auto write_tools = [&](std::span<const ToolSchema> tools, bool deferred) {
       w.BeginArray("tools");
-      for (const auto& t : req.tools) {
+      for (const auto& t : tools) {
         w.BeginObject();
         if (t.openai_lark_grammar.has_value() &&
             !t.openai_lark_grammar->empty()) {
-          custom_tool_names.insert(t.name);
           w.Field("type", "custom");
           w.Field("name", t.name);
           if (!t.description.empty()) w.Field("description", t.description);
@@ -2316,6 +2427,7 @@ struct OpenAiResponsesTraits {
           w.EndObject();
         } else {
           w.Field("type", "function");
+          if (deferred) w.Field("defer_loading", true);
           w.Field("name", t.name);
           if (!t.description.empty()) w.Field("description", t.description);
           WriteObjectFieldOrEmpty(w, "parameters", t.parameters_json, true);
@@ -2323,30 +2435,73 @@ struct OpenAiResponsesTraits {
         w.EndObject();
       }
       w.EndArray();
+    };
+    const auto tools = std::span{req.tools};
+    const auto initial_count =
+        incremental ? req.tool_additions.front().first_tool : tools.size();
+    if (!tools.empty()) {
+      if (!changes && initial_count)
+        write_tools(tools.first(initial_count), false);
       w.Field("parallel_tool_calls", true);
     }
-    std::unordered_map<std::string_view, std::string_view> tool_names_by_id;
-    for (const auto& m : req.messages) {
-      for (const auto& b : m.blocks) {
-        if (const auto* tu = std::get_if<ToolUseBlock>(&b);
-            tu && !tu->id.empty() && !tu->name.empty()) {
-          tool_names_by_id[tu->id] = tu->name;
-        }
-      }
-    }
+    const auto custom_calls = ResponsesCustomCalls(req);
     const std::string_view system_role =
         req.compat.supports_developer_role.value_or(true) ? "developer"
                                                           : "system";
     w.BeginArray("input");
+    auto additional = [&](std::span<const ToolSchema> items) {
+      w.BeginObject();
+      w.Field("type", "additional_tools");
+      w.Field("role", "developer");
+      write_tools(items, false);
+      w.EndObject();
+    };
+    if (changes && initial_count) additional(tools.first(initial_count));
     if (!req.system_suffix.empty()) {
       WriteResponsesMessage(w,
                             ModelMessage{.role = MessageRole::kSystem,
                                          .content = req.system_suffix},
-                            custom_tool_names, tool_names_by_id, system_role);
+                            custom_calls, system_role);
     }
-    for (const auto& msg : req.messages) {
-      WriteResponsesMessage(w, msg, custom_tool_names, tool_names_by_id,
-                            system_role);
+    std::size_t update = 0;
+    for (std::size_t i = 0; i <= req.messages.size(); ++i) {
+      while (incremental && update < req.tool_additions.size() &&
+             req.tool_additions[update].message_index == i) {
+        const auto first = req.tool_additions[update++].first_tool;
+        const auto end = update == req.tool_additions.size()
+                             ? tools.size()
+                             : req.tool_additions[update].first_tool;
+        const auto items = tools.subspan(first, end - first);
+        if (changes) {
+          additional(items);
+          continue;
+        }
+        const auto id =
+            "pike_tool_load_" + std::to_string(i) + "_" + std::to_string(first);
+        std::string query;
+        for (const auto& tool : items) {
+          if (!query.empty()) query.push_back(' ');
+          query += tool.name;
+        }
+        for (bool output : {false, true}) {
+          w.BeginObject();
+          w.Field("type", output ? "tool_search_output" : "tool_search_call");
+          w.Field("call_id", id);
+          w.Field("execution", "client");
+          w.Field("status", "completed");
+          if (output)
+            write_tools(items, true);
+          else {
+            w.BeginObject("arguments");
+            w.Field("query", query);
+            w.Field("limit", items.size());
+            w.EndObject();
+          }
+          w.EndObject();
+        }
+      }
+      if (i < req.messages.size())
+        WriteResponsesMessage(w, req.messages[i], custom_calls, system_role);
     }
     w.EndArray();
     w.EndObject();

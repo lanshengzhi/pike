@@ -165,10 +165,7 @@ TEST_CASE(
 }
 
 TEST_CASE("Built-in tool names and argument schemas use snake_case") {
-  ToolHarness h;
-  const auto all = h.pipeline.AllToolNames();
-  REQUIRE(!all.empty());
-  h.pipeline.SetActiveTools(all);
+  ToolHarness h{{.selection = {.cli_tools = std::vector<std::string>{"*"}}}};
   const auto schemas = h.pipeline.ToolSchemas();
   REQUIRE(!schemas.empty());
   for (const auto& s : schemas) {

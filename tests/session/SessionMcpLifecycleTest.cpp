@@ -83,6 +83,66 @@ TEST_CASE("SessionCoordinator owns MCP startup and teardown per session") {
     h.Reset();
   }
 
+  SUBCASE("only initial direct declarations delay an unrelated prompt") {
+    McpSessionHarness h{ws.Path()};
+    h.models = ModelRuntime::CreateMock({.turns = {TextTurn("first")}});
+    const auto slow =
+        MakeFakeStdioMcpServer("slow", "gate-init", ToolExposure::kDeferred,
+                               {ws.Path() + "/gate", ws.Path() + "/pid"});
+    const auto direct =
+        MakeFakeStdioMcpServer("direct", "normal", ToolExposure::kDirect);
+    REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-background"), {slow, direct},
+                   false)
+                .has_value());
+    REQUIRE(PromptSync(h.loop, *h.coordinator, "unrelated").has_value());
+    const auto& requests = h.models.Inference().RecordedRequests();
+    REQUIRE(requests.size() == 1);
+    const auto& schemas = requests.front().tools;
+    CHECK(std::ranges::find(schemas, "mcp__direct__echo", &ToolSchema::name) !=
+          schemas.end());
+    CHECK(std::ranges::find(schemas, "tool_search", &ToolSchema::name) !=
+          schemas.end());
+    CHECK(std::ranges::any_of(
+        h.coordinator->Snapshot().mcp_servers, [](const auto& server) {
+          return server.name == "slow" &&
+                 server.state == McpServerState::kConnecting;
+        }));
+    h.Reset();
+  }
+
+  SUBCASE(
+      "a newly reconciled direct server delays the next declaration snapshot") {
+    McpSessionHarness h{ws.Path()};
+    h.models = ModelRuntime::CreateMock({.turns = {TextTurn("ready")}});
+    REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-reconcile-ready"), {}, false)
+                .has_value());
+    REQUIRE(WaitForMcpStartup(h.loop, *h.coordinator, 5s).has_value());
+    const auto gate = ws.Path() + "/gate";
+    const auto server =
+        MakeFakeStdioMcpServer("added", "gate-init", ToolExposure::kDirect,
+                               {gate, ws.Path() + "/pid"});
+    REQUIRE(
+        h.coordinator
+            ->Submit(ReconcileMcpServers{.operations = {{.server = server}}})
+            .has_value());
+    REQUIRE(
+        h.coordinator->Submit(SubmitPrompt{.prompt = "use the current tools"})
+            .has_value());
+    CHECK(h.models.Inference().RecordedRequests().empty());
+    WriteFile(gate, "ready");
+    REQUIRE(PumpUntil(
+        h.loop,
+        [&] {
+          return h.coordinator->Snapshot().turn_settled() &&
+                 h.coordinator->Snapshot().prompt_runs == 1;
+        },
+        5s));
+    const auto& requests = h.models.Inference().RecordedRequests();
+    REQUIRE(requests.size() == 1);
+    CHECK(std::ranges::find(requests.front().tools, "mcp__added__echo",
+                            &ToolSchema::name) != requests.front().tools.end());
+  }
+
   SUBCASE("destruction cancels pending async MCP startup cleanly") {
     McpSessionHarness h{ws.Path()};
     REQUIRE(h.Open(SessionOpenSpec::InMemory("mcp-slow"),

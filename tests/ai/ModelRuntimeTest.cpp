@@ -836,6 +836,54 @@ TEST_CASE("ModelRuntime::FromConfig: four-protocol streaming & wire encoding") {
       CHECK(etr[0].GetString("text") == "fallback text");
       CHECK(etr[1].GetString("type") == "image");
     }
+    // Gate incremental declarations by explicit transport capabilities.
+    {
+      InferenceRequest update{
+          .model = "oai/gpt-5",
+          .messages = {User("lookup")},
+          .tools = {{"read", "Read", "{}"}, {"lookup", "Lookup", "{}"}},
+          .tool_additions = {{.message_index = 1, .first_tool = 1}},
+          .tool_prefix_key = "base",
+          .cache = {.routing_key = "current"}};
+      auto snapshot = send(update);
+      CHECK(snapshot.GetString("prompt_cache_key") == "current");
+      CHECK(RequireArray(snapshot, "tools", 2).size() == 2);
+      update.compat.tool_updates = pike::ai::ToolUpdateMode::kAdditions;
+      auto appended = send(update);
+      CHECK(appended.GetString("prompt_cache_key") == "base");
+      CHECK(RequireArray(appended, "tools", 1).size() == 1);
+      CHECK(JsonPath(appended, "input", 1U).GetString("type") ==
+            "tool_search_call");
+      CHECK(JsonPath(appended, "input", 2U, "tools", 0U).GetString("name") ==
+            "lookup");
+      CHECK(JsonPath(appended, "input", 2U, "tools", 0U)
+                .GetBool("defer_loading") == true);
+      update.compat.tool_updates = pike::ai::ToolUpdateMode::kChanges;
+      auto replaced = send(update);
+      CHECK_FALSE(replaced.Contains("tools"));
+      CHECK(JsonPath(replaced, "input", 0U).GetString("type") ==
+            "additional_tools");
+      CHECK(JsonPath(replaced, "input", 2U, "tools", 0U).GetString("name") ==
+            "lookup");
+      update.model = "ant/claude-sonnet-4-5";
+      update.initial_tools = {update.tools.front()};
+      update.tool_changes = {{.message_index = 1,
+                              .added = {update.tools.back()},
+                              .removed = {"read"}}};
+      update.tools.erase(update.tools.begin());
+      update.tool_additions.clear();
+      auto native = send(update);
+      CHECK(JsonPath(native, "tools", 0U).GetString("name") == "read");
+      CHECK(JsonPath(native, "messages", 1U, "content", 0U).GetString("type") ==
+            "tool_removal");
+      CHECK(
+          JsonPath(native, "messages", 1U, "content", 1U, "tool", "definition")
+              .GetString("name") == "lookup");
+      update.compat.tool_updates = pike::ai::ToolUpdateMode::kSnapshot;
+      auto fallback = send(update);
+      CHECK(JsonPath(fallback, "tools", 0U).GetString("name") == "lookup");
+      CHECK(RequireArray(fallback, "messages", 1).size() == 1);
+    }
     // OpenAI Responses
     {
       const auto d = send(
@@ -1387,6 +1435,47 @@ TEST_CASE(
     CHECK(in[6].GetString("type") == "custom_tool_call_output");
     CHECK(in[6].GetString("call_id") == "call_cm_raw");
     CHECK(in[6].GetString("output") == "[codemode completed] 7");
+
+    // Replaying a withdrawn tool must retain the recorded Responses item type.
+    REQUIRE(StreamSync(loop, rt,
+                       {.model = "oai/gpt-5.2-codex",
+                        .messages = {User("run script"),
+                                     Asst({ToolUseBlock{
+                                         .id = "call_cm_1",
+                                         .name = "codemode",
+                                         .input_json = col.calls[0].arguments,
+                                         .item_id = col.calls[0].item_id}}),
+                                     Tool("call_cm_1", "42")}})
+                .has_value());
+    const auto withdrawn = ParseJson(last_body);
+    CHECK_FALSE(withdrawn.Contains("tools"));
+    const auto& replay = RequireArray(withdrawn, "input", 3U);
+    CHECK(replay[1].GetString("type") == "custom_tool_call");
+    CHECK(replay[1].GetString("id") == "ctc_1");
+    CHECK(replay[1].GetString("input") == raw_js);
+    CHECK(replay[2].GetString("type") == "custom_tool_call_output");
+
+    // A gateway without item IDs can use the historical declaration instead.
+    REQUIRE(
+        StreamSync(loop, rt,
+                   {.model = "oai/gpt-5.2-codex",
+                    .messages = {User("run script"),
+                                 Asst({ToolUse("cm_old", "codemode",
+                                               col.calls[0].arguments)}),
+                                 Tool("cm_old", "42"),
+                                 Asst({ToolUse("cm_new", "codemode", "{}")}),
+                                 Tool("cm_new", "done")},
+                    .tools = {{.name = "codemode"}},
+                    .initial_tools = tools,
+                    .tool_changes = {{.message_index = 2,
+                                      .added = {{.name = "codemode"}}}}})
+            .has_value());
+    const auto changed = ParseJson(last_body);
+    const auto& history = RequireArray(changed, "input", 5U);
+    CHECK(history[1].GetString("type") == "custom_tool_call");
+    CHECK(history[2].GetString("type") == "custom_tool_call_output");
+    CHECK(history[3].GetString("type") == "function_call");
+    CHECK(history[4].GetString("type") == "function_call_output");
 
     // Deltas-only custom_tool_call without input on output_item.done still
     // reconstructs the complete raw JS source.

@@ -49,6 +49,14 @@ cmake --install build/release --prefix ~/.local
 - **Host Protocol & Execution Policy**: Unified `attachments[]` backed by a content-addressed **Media Blob Store**, read-only `extra_read_roots` alongside writable `extra_roots`, structured `invoked_skills[]` + Headless Slash Command Registry, top-level `shell_path` / `shell_command_prefix` for `bash`, and offline-first `pike probe --json` / `daemon_probe`.
 - **Differential TUI**: Multi-language syntax highlighting, live edit diff previews, bash elapsed timer, auto wheel velocity (`tui.fullscreen_wheel_scroll_lines: "auto"`), `.gitignore`-aware file completion, CLI `@file` launch, and missing-cwd recovery.
 
+### Tool selection
+
+Pike starts with `read,bash,edit,write,grep,find,codemode`. Use `--tools read,grep` for a fixed selection or `--tools +ls,-write` to adjust defaults in order. Only the first form accepts `*` patterns. Settings in `default_tools` can combine a base list and exact modifiers. `--no-tools` starts empty and `--no-builtin-tools` skips built-in defaults. Both allow explicit additions. An exact modifier such as `--tools +mcp__docs__lookup` activates the named tool when its server registers it, including deferred tools. Hidden tools and explicit exclusions still take precedence.
+
+MCP servers default to `codemode`. Set a server’s exposure to `deferred` to enable discovery with `tool_search`. Search results become directly callable on the next model turn unless codemode-only mode suppresses the declaration. Use `--tools read,tool_search,mcp__docs__*` to restrict discovery to one server. A list without an `mcp__` entry keeps indirect MCP tools reachable through selected helpers. Use `--exclude-tools` for a persistent exclusion across all routes. Resuming a session applies the current built-in selection and restores eligible MCP promotions in their recorded order. Print mode fails on malformed local MCP configuration even when connections start in the background.
+
+See [the host protocol](docs/host-protocol.md#mcp-runtime-exposure-modes-and-live-transport-adr-0005) for the wire format and [ADR-0005](docs/adr/0005-ephemeral-mcp-and-immutable-session-genesis.md) for provider capabilities.
+
 ### XDG Configuration & State Paths
 
 - **Config (`$PIKE_CONFIG_DIR`, `$PIKE_AGENT_DIR`, or `$XDG_CONFIG_HOME/pike`, default `~/.config/pike`):** `config.json`, `trust.json`, `mcp.json`, `keybindings.json`, `skills/`, `prompts/`, `themes/` (plus trusted workspace `.pike/config.json` and `.pike/*` resources). Passing `--agent-dir <dir>` unifies config, data, and state under one directory. All Pike-owned JSON contracts use `snake_case`.

@@ -248,7 +248,8 @@ struct McpServerWire {
   std::map<std::string, std::string> env{};
   std::string cwd{};
   bool enabled{true};
-  std::string exposure{"deferred"};
+  std::string exposure{
+      pike::tools::ToolExposureToString(pike::tools::kDefaultMcpExposure)};
   std::map<std::string, std::string> tool_exposure{};
   std::string description{};
   std::optional<std::uint64_t> initialize_timeout_ms{};

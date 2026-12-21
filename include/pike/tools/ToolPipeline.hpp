@@ -32,6 +32,8 @@ class EventLoop;
 
 namespace pike::tools {
 
+struct McpServerDefinition;
+
 enum class ToolExposure : std::uint8_t {
   kDirect = 0,
   kDeferred,
@@ -213,8 +215,21 @@ struct ToolBatchContext {
   std::optional<std::uint32_t> max_image_dimension{};
   std::optional<std::size_t> max_image_base64_bytes{};
   std::map<std::string, std::string> codemode_store{};
+  // A model response can only use names declared in its own request. Local
+  // callers without an inference request use the live selection.
+  std::optional<std::vector<std::string>> declared_tools{};
 
   bool operator==(const ToolBatchContext&) const = default;
+};
+
+[[nodiscard]] std::vector<std::string> DefaultToolNames(
+    const std::optional<std::vector<std::string>>& settings);
+[[nodiscard]] Status ValidateToolList(std::span<const std::string> entries);
+
+struct ToolSelectionState {
+  std::vector<std::string> active{};
+  std::vector<std::string> promoted{};
+  std::vector<std::string> removed{};
 };
 
 struct ToolSelectionOptions {
@@ -333,7 +348,6 @@ class ToolPipeline {
     std::string artifacts_dir{};
     std::size_t spillover_threshold_bytes{std::size_t{16} * 1024U};
     ToolSelectionOptions selection{};
-    std::vector<std::string> initial_active_tools{};
     BashSessionEnv bash_session_env{};
     ExecutionPolicy execution_policy{};
     ToolApprovalHandler approval_handler{};
@@ -357,13 +371,17 @@ class ToolPipeline {
   [[nodiscard]] std::vector<std::string> ActiveToolNames() const;
   [[nodiscard]] std::vector<std::string> AllToolNames() const;
 
-  void SetActiveTools(std::vector<std::string> names);
-  std::vector<pike::ai::ToolSchema> ActivateTools(
-      std::span<const std::string> names);
-  void ConfigureToolSelection(const ToolSelectionOptions& options);
   void ApplyMcpAutoActivation(bool has_deferred_mcp,
-                              bool respect_allowlist = false,
                               bool auto_enable_codemode = false);
+  void ReloadDefaultTools(std::optional<std::vector<std::string>> defaults);
+  [[nodiscard]] std::vector<std::string> PromotedToolNames() const;
+  void ResetToolSelection();
+  void RestoreToolSelection(const ToolSelectionState& state);
+  [[nodiscard]] bool ScriptOnlyMode() const;
+  [[nodiscard]] bool CanReachTool(std::string_view name) const;
+  // Suspend definitions during a refresh. Forget any missing names with
+  // UnregisterTool once the new inventory is known.
+  void SuspendTool(std::string_view name);
 
   [[nodiscard]] pike::OpId StartBatch(std::span<const ToolCallRequest> calls,
                                       ToolBatchContext context,
@@ -382,6 +400,8 @@ class ToolPipeline {
   [[nodiscard]] Status RegisterTool(DynamicTool tool);
   bool UnregisterTool(std::string_view name);
   bool UpdateToolExposure(std::string_view name, ToolExposure exposure);
+  [[nodiscard]] bool MayDeclareMcpTools(
+      const McpServerDefinition& server) const;
   [[nodiscard]] bool HasTool(std::string_view name) const;
 
   void SetExecutionObserver(ExecutionObserver observer);

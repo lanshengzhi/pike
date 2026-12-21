@@ -118,7 +118,7 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     REQUIRE(host.has_value());
     CHECK(host->ServerCount() == 2);
     CHECK(FindToolSchema(h.pipeline, "tool_search").has_value());
-    CHECK(FindToolSchema(h.pipeline, "tool_call").has_value());
+    CHECK_FALSE(FindToolSchema(h.pipeline, "tool_call").has_value());
     CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__cm__echo").has_value());
     CHECK(h.pipeline.HasTool("list_mcp_resources"));
     CHECK(h.pipeline.HasTool("read_mcp_resource"));
@@ -127,6 +127,13 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     CheckHas(sec, "Fake MCP server with resources");
     CheckLacks(sec, "Second line ignored");
 
+    const auto ts_out =
+        h.Call("tool_search", R"({"query":"mcp__cm__echo"})", "ts");
+    REQUIRE(ts_out.success);
+    CheckHas(ts_out.content, "mcp__cm__echo");
+    CHECK(FindToolSchema(h.pipeline, "mcp__cm__echo").has_value());
+    REQUIRE(
+        h.Call("tool_search", R"({"query":"resources","limit":10})").success);
     const auto ro = h.Batch(
         {{.id = "r1", .name = "list_mcp_resources", .arguments = "{}"},
          {.id = "r2", .name = "list_mcp_resource_templates", .arguments = "{}"},
@@ -143,15 +150,8 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     CheckHas(ro[2].content, "Hello from MCP resource!");
     CHECK_FALSE(ro[3].success);
 
-    const auto ts_out =
-        h.Call("tool_search", R"({"query":"mcp__cm__echo"})", "ts");
-    REQUIRE(ts_out.success);
-    CheckContainsAll(ts_out.content, {"mcp__cm__echo", "inputSchema"});
-    CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__cm__echo").has_value());
-    const auto tc_out = h.Call(
-        "tool_call",
-        R"({"name":"mcp__cm__echo","arguments":{"text":"via-tool-call"}})",
-        "tc");
+    const auto tc_out =
+        h.Call("mcp__cm__echo", R"({"text":"via-tool-call"})", "tc");
     REQUIRE(tc_out.success);
     CHECK(tc_out.name == "mcp__cm__echo");
     CheckHas(tc_out.content, "via-tool-call");
@@ -180,8 +180,9 @@ TEST_CASE("McpHost: lifecycle, rollback, exposure, resources, and toggle") {
     CHECK(h.pipeline.HasTool("mcp__t3-code__echo"));
     CHECK_FALSE(h.pipeline.HasTool("mcp__t3_code__echo"));
     const std::string sec = host->RenderMcpServersSection();
-    CheckContainsAll(
-        sec, {"- mcp__t3-code (tool_search)", "tool_search", "tool_call"});
+    CheckHas(sec, "mcp__t3-code");
+    REQUIRE(h.Call("tool_search", R"({"query":"mcp__t3-code__echo"})").success);
+    CHECK(FindToolSchema(h.pipeline, "mcp__t3-code__echo").has_value());
     CheckContainsNone(sec, {"top-secret-bearer", srv.McpUrl(), "http://"});
     host->Stop();
   }
@@ -422,6 +423,7 @@ TEST_CASE("McpHost: readOnlyHint classification and resource read-only tools") {
   FakeMcpHttpServer http_srv{h.loop, {.annotated_tools = true}};
   REQUIRE(http_srv.ok());
 
+  h.pipeline.ReloadDefaultTools(std::vector<std::string>{"+tool_call"});
   auto stdio_def = Stdio("ann", "annotations", ToolExposure::kDeferred);
   auto http_def = MakeHttpMcpServer("http_ann", http_srv.McpUrl());
   http_def.exposure = ToolExposure::kDirect;
@@ -444,6 +446,7 @@ TEST_CASE("McpHost: readOnlyHint classification and resource read-only tools") {
   CHECK(prompts.empty());
 
   // 2. Built-in MCP resource read tools auto-allow as kMcpReadOnly.
+  REQUIRE(h.Call("tool_search", R"({"query":"resources","limit":10})").success);
   const auto res_out = h.Batch(
       {{.id = "r1", .name = "list_mcp_resources", .arguments = "{}"},
        {.id = "r2", .name = "list_mcp_resource_templates", .arguments = "{}"},
@@ -1457,6 +1460,8 @@ TEST_CASE(
         "                {'name':'tool_v3','description':'New "
         "v3','inputSchema':{'type':'object'}},\n"
         "            ]\n"
+        "        "
+        "tools.append({'name':'retained','inputSchema':{'type':'object'}})\n"
         "        send({'jsonrpc':'2.0','id':mid,'result':{'tools':tools}})\n"
         "    elif m == 'tools/call':\n"
         "        name = msg.get('params', {}).get('name', '')\n"
@@ -1481,6 +1486,7 @@ TEST_CASE(
     McpServerDefinition def;
     def.transport = McpTransport::kStdio;
     def.exposure = ToolExposure::kDirect;
+    def.tool_exposure.emplace_back("retained", ToolExposure::kDeferred);
     def.stdio = {
         .name = "dyn_stdio",
         .argv = {"python3", "-u", script},
@@ -1504,6 +1510,9 @@ TEST_CASE(
     REQUIRE(host.has_value());
     CHECK(h.pipeline.HasTool("mcp__dyn_stdio__trigger_reload"));
     CHECK_FALSE(h.pipeline.HasTool("mcp__dyn_stdio__tool_v2"));
+    REQUIRE(h.Call("tool_search", R"({"query":"mcp__dyn_stdio__retained"})")
+                .success);
+    REQUIRE(h.HasActive("mcp__dyn_stdio__retained"));
     const int changes_before = state_changes;
 
     const auto trig = h.Call("mcp__dyn_stdio__trigger_reload", "{}", "c1");
@@ -1525,10 +1534,15 @@ TEST_CASE(
 
     const auto snaps = host->ServerSnapshots();
     REQUIRE(snaps.size() == 1U);
-    CHECK(snaps[0].tool_count == 2U);
+    CHECK(snaps[0].tool_count == 3U);
     CHECK(snaps[0].tool_names ==
           std::vector<std::string>{"mcp__dyn_stdio__tool_v2",
-                                   "mcp__dyn_stdio__tool_v3"});
+                                   "mcp__dyn_stdio__tool_v3",
+                                   "mcp__dyn_stdio__retained"});
+    CHECK(h.Call("mcp__dyn_stdio__retained", "{}").success);
+    const auto active = h.pipeline.ActiveToolNames();
+    CHECK(std::ranges::find(active, "mcp__dyn_stdio__retained") <
+          std::ranges::find(active, "mcp__dyn_stdio__tool_v2"));
 
     // Burst of two notifications coalesced into 1 refresh (list_count == 2).
     const auto v2_out = h.Call("mcp__dyn_stdio__tool_v2", "{}", "c2");
@@ -2571,8 +2585,7 @@ TEST_CASE(
       CheckContainsAll(res.content, {"via-codemode", "\"hasNs\": true"});
 
       // Also searchable via tool_search when tool_search is active.
-      (void)ch.pipeline.ActivateTools(
-          std::array<std::string, 1>{"tool_search"});
+      ch.pipeline.ReloadDefaultTools(std::vector<std::string>{"+tool_search"});
       const auto searched =
           ch.Call("tool_search", R"({"query":"echo"})", "ts_cm");
       REQUIRE(searched.success);
@@ -2620,4 +2633,190 @@ TEST_CASE(
       host->Stop();
     }
   }
+}
+
+TEST_CASE(
+    "McpHost: diagnostic destruction cancels initial and incremental startup") {
+  ToolHarness h{{.selection = {.no_tools = true}}};
+  std::optional<McpHost> host;
+  host.emplace(
+      McpHost::Create(h.loop, h.pipeline,
+                      {.on_diagnostic = [&](std::string) { host.reset(); }}));
+  const auto server = Stdio("docs", "normal", ToolExposure::kDeferred);
+  std::optional<ErrorCode> result;
+  auto finish = [&](auto status) {
+    REQUIRE_FALSE(status.has_value());
+    result = status.error().code;
+  };
+  SUBCASE("initial startup") {
+    (void)host->StartInitialServers(CfgOf({server}), finish);
+  }
+  SUBCASE("incremental reconciliation") {
+    (void)host->StartReconcile({McpReconcileOp{.server = server}}, finish);
+  }
+  CHECK_FALSE(host.has_value());
+  CHECK(result == ErrorCode::kCancelled);
+}
+
+TEST_CASE(
+    "McpHost: reconnect preserves promoted declarations and their positions") {
+  ToolHarness h;
+  auto host = StartMcpHostSync(
+      h.loop, h.pipeline,
+      CfgOf({Stdio("docs", "normal", ToolExposure::kDeferred)}));
+  REQUIRE(host.has_value());
+  REQUIRE(h.Call("tool_search", R"({"query":"mcp__docs__echo"})").success);
+  REQUIRE(h.HasActive("mcp__docs__echo"));
+  h.Register(MakeStaticDynamicTool("later", "ok", ToolExposure::kDirect));
+  const auto before = h.pipeline.ToolSchemas();
+  const auto result = RunOpSync<Status>(
+      h.loop,
+      [&](auto done) {
+        return host->StartReconnect(h.loop, "docs", std::move(done));
+      },
+      5s, Fail(ErrorCode::kTimeout, "reconnect timed out"));
+  REQUIRE(result.has_value());
+  CHECK(h.pipeline.ToolSchemas() == before);
+  REQUIRE(host->SetServerExposure("docs", ToolExposure::kDirect).has_value());
+  const auto active = h.pipeline.ActiveToolNames();
+  CHECK(std::ranges::find(active, "mcp__docs__echo") <
+        std::ranges::find(active, "later"));
+}
+
+TEST_CASE("McpHost: reconnect waits for a promoted resource declaration") {
+  ToolHarness h;
+  FakeMcpHttpServer http{h.loop, {.advertise_resources = true}};
+  REQUIRE(http.ok());
+  http.RequireBearer("first");
+  auto server =
+      MakeHttpMcpServer("docs", http.McpUrl(), ToolExposure::kDeferred);
+  server.scope = McpConfigScope::kExplicit;
+  server.http.headers.emplace_back("Authorization", "Bearer first");
+  auto host = StartMcpHostSync(h.loop, h.pipeline, CfgOf({server}));
+  REQUIRE(host.has_value());
+  REQUIRE(h.Call("tool_search", R"({"query":"read_mcp_resource","limit":1})")
+              .success);
+  REQUIRE(h.pipeline.PromotedToolNames() ==
+          std::vector<std::string>{"read_mcp_resource"});
+  const auto before = h.pipeline.ToolSchemas();
+  http.RequireBearer("second");
+  server.http.headers = {{"Authorization", "Bearer second"}};
+  auto op = host->StartReconcile({McpReconcileOp{.server = server}},
+                                 [](Result<McpReconcileResult> result) {
+                                   REQUIRE(result.has_value());
+                                   CHECK_FALSE(result->topology_changed);
+                                 });
+  CHECK(host->HasPendingDeclarations());
+  REQUIRE(h.loop.RunUntil(op.op, EventLoop::Now() + 5s).has_value());
+  CHECK_FALSE(host->HasPendingDeclarations());
+  CHECK(http.CountRpcMethod("initialize") == 2);
+  CHECK(h.pipeline.ToolSchemas() == before);
+}
+
+TEST_CASE("McpHost: declaration readiness respects exact direct overrides") {
+  for (bool excluded : {false, true}) {
+    CAPTURE(excluded);
+    ToolPipeline::Config config;
+    if (excluded) config.selection.exclude_tools = {"mcp__docs__echo"};
+    ToolHarness h{std::move(config)};
+    auto server = Stdio("docs", "normal", ToolExposure::kHidden);
+    server.tool_exposure.emplace_back("echo", ToolExposure::kDirect);
+    auto host = McpHost::Create(h.loop, h.pipeline);
+    auto op = host.StartInitialServers(
+        CfgOf({server}), [](Status result) { CHECK(result.has_value()); });
+    CHECK(host.HasPendingDeclarations() == !excluded);
+    REQUIRE(h.loop.RunUntil(op.op, EventLoop::Now() + 5s).has_value());
+    CHECK_FALSE(host.HasPendingDeclarations());
+    CHECK(FindToolSchema(h.pipeline, "mcp__docs__echo").has_value() ==
+          !excluded);
+  }
+}
+
+TEST_CASE(
+    "McpHost: a qualified search only promotes tools owned by the requested "
+    "server") {
+  for (const std::string target : {"docs", "docs__api"}) {
+    CAPTURE(target);
+    ToolHarness h;
+    auto host = StartMcpHostSync(
+        h.loop, h.pipeline,
+        CfgOf({Stdio("docs", "normal", ToolExposure::kDeferred),
+               Stdio("docs__api", "normal", ToolExposure::kDeferred)}));
+    REQUIRE(host.has_value());
+    const auto name = "mcp__" + target + "__echo";
+    REQUIRE(h.Call("tool_search", "{\"query\":\"" + name + "\"}").success);
+    CHECK(h.HasActive("mcp__docs__echo") == (target == "docs"));
+    CHECK(h.HasActive("mcp__docs__api__echo") == (target == "docs__api"));
+  }
+}
+
+TEST_CASE("McpHost: a qualified search waits only for the exact namespace") {
+  struct Case {
+    std::string target;
+    std::string slow;
+    std::string query;
+    bool override_only{false};
+  };
+  for (const auto& [target_name, slow_name, query, override_only] :
+       {Case{"docs-api", "docs_api", "mcp__docs-api"},
+        Case{"docs-api", "docs_api", "mcp__docs-api__echo"},
+        Case{"docs__api", "docs", "mcp__docs__api"},
+        Case{"docs__api", "docs", "mcp__docs__api__echo"},
+        Case{"docs__api", "docs", "mcp__docs__api__echo", true}}) {
+    CAPTURE(query);
+    ToolHarness h;
+    auto slow =
+        MakeFakeStdioMcpServer(slow_name, "gate-init", ToolExposure::kDeferred,
+                               {h.Path("gate"), h.Path("ready")});
+    auto target = Stdio(target_name, "normal", ToolExposure::kDeferred);
+    if (override_only) {
+      target.exposure = ToolExposure::kHidden;
+      target.tool_exposure.emplace_back("echo", ToolExposure::kDeferred);
+    }
+    auto host = McpHost::Create(h.loop, h.pipeline);
+    auto op = host.StartInitialServers(CfgOf({slow, target}), [](Status) {});
+    const auto result = h.Call("tool_search", "{\"query\":\"" + query + "\"}");
+    REQUIRE(result.success);
+    CHECK(h.HasActive("mcp__" + target_name + "__echo"));
+    const auto snapshots = host.ServerSnapshots();
+    CHECK(std::ranges::any_of(snapshots, [&](const auto& s) {
+      return s.name == slow_name && s.state == McpServerState::kConnecting;
+    }));
+    h.Write("gate", "go");
+    REQUIRE(h.loop.RunUntil(op.op, EventLoop::Now() + 5s).has_value());
+    REQUIRE(h.Call("tool_search", "{\"query\":\"" + query + "\"}").success);
+    CHECK_FALSE(h.HasActive("mcp__" + slow_name + "__echo"));
+  }
+}
+
+TEST_CASE(
+    "McpHost: an undeclared call still holds its batch until the namespace is "
+    "ready") {
+  ToolHarness h;
+  const auto server = MakeFakeStdioMcpServer("delayed__tools", "gate-init",
+                                             ToolExposure::kDirect,
+                                             {h.Path("gate"), h.Path("ready")});
+  auto host = McpHost::Create(h.loop, h.pipeline);
+  auto startup = host.StartInitialServers(CfgOf({server}), [](Status) {});
+  const std::vector<ToolCallRequest> calls{
+      {.id = "early", .name = "mcp__delayed__tools__echo", .arguments = "{}"},
+      {.id = "later",
+       .name = "write",
+       .arguments = R"({"path":"done","content":"ok"})"}};
+  std::vector<ToolOutcome> outcomes;
+  const auto batch = h.pipeline.StartBatch(
+      calls, {.declared_tools = std::vector<std::string>{"write"}},
+      [&](auto out) { outcomes = std::move(out); });
+  REQUIRE(PumpUntil(
+      h.loop, [&] { return ::access(h.Path("ready").c_str(), F_OK) == 0; },
+      3s));
+  CHECK(::access(h.Path("done").c_str(), F_OK) != 0);
+  h.Write("gate", "ready");
+  REQUIRE(h.loop.RunUntil(batch, EventLoop::Now() + 5s).has_value());
+  REQUIRE(outcomes.size() == 2);
+  CHECK_FALSE(outcomes[0].success);
+  CHECK(outcomes[0].error.code == ErrorCode::kToolValidationFailed);
+  CHECK(outcomes[1].success);
+  CHECK(h.ReadDisk("done") == "ok");
+  REQUIRE(h.loop.RunUntil(startup.op, EventLoop::Now() + 5s).has_value());
 }

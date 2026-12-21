@@ -11,6 +11,7 @@
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/PathUtils.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/support/Utf8.hpp"
 
 #include <limits.h>
 #include <sys/stat.h>
@@ -25,6 +26,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -106,22 +108,48 @@ auto AwaitOwnedAsyncTool(
       std::move(token), cancel_mode);
 }
 
+std::string_view McpToolOwner(const DynamicTool& tool) {
+  if (tool.tool_namespace && tool.tool_namespace->name.starts_with("mcp__"))
+    return std::string_view{tool.tool_namespace->name}.substr(5);
+  if (tool.mcp_server) return *tool.mcp_server;
+  // A manually registered dynamic tool can lack MCP metadata.
+  std::string_view name = tool.schema.name;
+  if (!name.starts_with("mcp__")) return {};
+  name.remove_prefix(5);
+  return name.substr(0, name.find("__"));
+}
+
+// Server names can themselves contain "__". Keep the longest whole namespace
+// from the live catalog or the connecting servers. The view borrows the query,
+// never a catalog entry that may be replaced while waiting.
+std::optional<std::string_view> ResolveMcpNamespace(
+    std::string_view query, const detail::ToolSelection& selection,
+    std::span<const std::string> pending) {
+  if (!query.starts_with("mcp__")) return std::nullopt;
+  query.remove_prefix(5);
+  if (query.empty()) return std::nullopt;
+  std::size_t length = 0;
+  const auto consider = [&](std::string_view ns) {
+    if (ns.size() > length && query.starts_with(ns) &&
+        (query == ns || query.substr(ns.size()).starts_with("__")))
+      length = ns.size();
+  };
+  for (const auto& ns : pending) consider(ns);
+  for (const auto& tool : selection.Catalog()) consider(McpToolOwner(*tool));
+  // An unknown qualified query must not fall back to an unqualified search.
+  return length == 0 ? query : query.substr(0, length);
+}
+
 template <typename ImplT>
-ToolOutcome ExecuteToolSearch(const ImplT& impl, const ToolCallRequest& request,
-                              const detail::ToolSearchArgs& args) {
-  std::unordered_set<std::string> active_set(impl.active_tools.begin(),
-                                             impl.active_tools.end());
+ToolOutcome ExecuteToolSearch(ImplT& impl, const ToolCallRequest& request,
+                              const detail::ToolSearchArgs& args,
+                              std::optional<std::string_view> wanted) {
   std::vector<const DynamicTool*> candidates;
   std::optional<std::string_view> single_ns;
   bool multi_ns = false;
-  for (const auto& entry : impl.dynamic_tools) {
-    const bool is_searchable = entry->exposure == ToolExposure::kDeferred ||
-                               entry->exposure == ToolExposure::kCodemode;
-    if (!is_searchable || active_set.contains(entry->schema.name) ||
-        impl.IsExcludedBySelection(entry->schema.name) ||
-        impl.IsExcludedByCliTools(entry->schema.name, true)) {
-      continue;
-    }
+  for (const auto& entry : impl.selection.Catalog()) {
+    if (wanted && McpToolOwner(*entry) != *wanted) continue;
+    if (!impl.selection.Searchable(*entry)) continue;
     candidates.push_back(entry.get());
     const std::string_view ns_name =
         entry->tool_namespace ? std::string_view{entry->tool_namespace->name}
@@ -161,27 +189,28 @@ ToolOutcome ExecuteToolSearch(const ImplT& impl, const ToolCallRequest& request,
   pike::json::Writer w;
   w.BeginObject();
   w.BeginArray("tools");
+  std::vector<std::string> names;
   for (const auto& m : matches) {
     const auto it = by_name.find(m.name);
     if (it == by_name.end() || it->second == nullptr) continue;
     const DynamicTool& dyn = *it->second;
     w.BeginObject();
     w.Field("name", dyn.schema.name);
-    w.Field("description", dyn.schema.description);
-    w.RawField("inputSchema",
-               dyn.schema.parameters_json.empty()
-                   ? std::string_view{R"({"type":"object"})"}
-                   : std::string_view{dyn.schema.parameters_json});
-    if (dyn.output_schema_json.has_value() &&
-        !dyn.output_schema_json->empty()) {
-      w.RawField("outputSchema", *dyn.output_schema_json);
+    auto summary = detail::FirstLine(dyn.schema.description);
+    if (summary.size() > 240) {
+      summary.resize(pike::utf8::SafeCutHead(summary, 237));
+      summary += "...";
     }
+    w.Field("description", summary);
+    names.push_back(dyn.schema.name);
     w.EndObject();
   }
   w.EndArray();
+  impl.selection.Activate(names);
   w.Field("usage",
-          "Invoke any returned tool via tool_call({\"name\": \"<tool_name>\", "
-          "\"arguments\": {...}}).");
+          impl.selection.ScriptOnlyMode()
+              ? "Call these tools from codemode scripts."
+              : "These tools are available directly on the next model turn.");
   w.EndObject();
   std::string body = w.Finish();
   ToolOutcome out = detail::OkOutcome(request, body);
@@ -354,12 +383,12 @@ std::optional<std::string> TakeScriptJson(const detail::ValidatedCall& call,
   return std::nullopt;
 }
 
-std::optional<std::string_view> ExtractMcpNamespaceName(
-    std::string_view tool_name) noexcept {
-  if (!tool_name.starts_with("mcp__")) return std::nullopt;
-  const std::size_t sep = tool_name.find("__", 5U);
-  if (sep == std::string_view::npos || sep <= 5U) return std::nullopt;
-  return tool_name.substr(5U, sep - 5U);
+detail::CallRoute RouteFor(const detail::ValidatedCall& call,
+                           detail::ResultFor result_for) {
+  if (result_for == detail::ResultFor::kScript)
+    return detail::CallRoute::kScript;
+  return call.is_unwrapped_tool_call ? detail::CallRoute::kToolCall
+                                     : detail::CallRoute::kDirect;
 }
 
 std::string ComparableToolKey(std::string_view name) {
@@ -382,7 +411,7 @@ std::optional<std::string> ResolveUniqueDynamicComparable(
   const std::string wanted = ComparableToolKey(raw_name);
   if (wanted.empty()) return std::nullopt;
   std::optional<std::string> match;
-  for (const std::unique_ptr<DynamicTool>& dyn : impl.dynamic_tools) {
+  for (const auto& dyn : impl.selection.Catalog()) {
     if (ComparableToolKey(dyn->schema.name) == wanted) {
       if (match.has_value()) return std::nullopt;
       match = dyn->schema.name;
@@ -521,44 +550,22 @@ pike::Status ToolPipeline::Impl::CheckExternalModification(
 pike::Status ToolPipeline::Impl::CheckToolCallable(
     std::string_view name, const detail::ToolSpec* spec,
     const DynamicTool* dynamic, detail::CallRoute route) const {
-  auto fail = [&](std::string_view why) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "tool '" + std::string{name} + "' " + std::string{why});
-  };
   if (spec == nullptr && dynamic == nullptr) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "unknown tool '" + std::string{name} + "'");
   }
-  if (selection.no_tools) return fail("is disabled by tool selection");
-  if (IsExcludedBySelection(name)) return fail("is excluded by tool selection");
   if (spec != nullptr && !spec->script_only_parent.empty()) {
+    if (selection.Excluded(name))
+      return Fail(
+          ErrorCode::kToolValidationFailed,
+          "tool '" + std::string{name} + "' is excluded by tool selection");
     return CheckToolCallable(spec->script_only_parent,
                              detail::FindTool(spec->script_only_parent),
                              nullptr, route);
   }
   const ToolExposure exposure =
       spec != nullptr ? spec->exposure : dynamic->exposure;
-  if (exposure == ToolExposure::kHidden) return fail("is hidden");
-  if (exposure == ToolExposure::kModelOnly &&
-      route != detail::CallRoute::kDirect) {
-    return fail(route == detail::CallRoute::kToolCall
-                    ? "is model-only and cannot be invoked via tool_call"
-                    : "is model-only and cannot be called from codemode");
-  }
-  if (spec != nullptr && selection.no_builtin_tools &&
-      detail::IsCoreBuiltinToolName(name)) {
-    return fail("is disabled by tool selection");
-  }
-  // Deferred and codemode-only dynamic tools are never active, so a positive
-  // CLI allowlist has to be enforced here instead.
-  const bool undeclared =
-      dynamic != nullptr && (exposure == ToolExposure::kDeferred ||
-                             exposure == ToolExposure::kCodemode);
-  if (IsExcludedByCliTools(name, undeclared)) {
-    return fail("is excluded by tool selection");
-  }
-  if (!undeclared && !IsActiveTool(name)) return fail("is not active");
-  return pike::Ok();
+  return selection.Check(name, exposure, route);
 }
 
 std::expected<detail::ValidatedCall, detail::PrepareFailure>
@@ -589,10 +596,9 @@ ToolPipeline::Impl::PrepareTarget(ToolCallRequest request,
   const detail::ToolSpec* spec = for_script
                                      ? detail::FindScriptTool(request.name)
                                      : FindBuiltin(request.name);
-  const DynamicTool* dynamic =
-      spec == nullptr ? FindDynamic(request.name) : nullptr;
+  auto dynamic = spec == nullptr ? selection.Pin(request.name) : nullptr;
   if (pike::Status callable =
-          CheckToolCallable(request.name, spec, dynamic, route);
+          CheckToolCallable(request.name, spec, dynamic.get(), route);
       !callable.has_value()) {
     return fail(std::move(callable.error()));
   }
@@ -642,7 +648,8 @@ ToolPipeline::Impl::PrepareTarget(ToolCallRequest request,
 
 std::expected<detail::ValidatedCall, detail::PrepareFailure>
 ToolPipeline::Impl::PrepareCall(const ToolCallRequest& request,
-                                detail::ResultFor result_for) const {
+                                detail::ResultFor result_for,
+                                bool declared) const {
   auto fail = [&](pike::Error error) {
     return std::unexpected(detail::PrepareFailure{
         .outcome = detail::FailOutcome(request, std::move(error))});
@@ -650,6 +657,15 @@ ToolPipeline::Impl::PrepareCall(const ToolCallRequest& request,
   if (config_error.has_value()) return fail(*config_error);
   if (result_for == detail::ResultFor::kScript) {
     return PrepareTarget(request, detail::CallRoute::kScript);
+  }
+  if (!declared) {
+    auto status = CheckToolCallable(request.name, FindBuiltin(request.name),
+                                    FindDynamic(request.name),
+                                    detail::CallRoute::kDirect);
+    if (!status) return fail(std::move(status.error()));
+    return fail(MakeError(
+        ErrorCode::kToolValidationFailed,
+        "tool '" + request.name + "' was not declared in this request"));
   }
   auto direct = PrepareTarget(request, detail::CallRoute::kDirect);
   if (!direct.has_value()) return direct;
@@ -683,8 +699,6 @@ std::optional<std::string> ToolPipeline::Impl::FindConnectingNamespace(
   if (!pending_namespaces_provider || !namespace_ready_waiter) {
     return std::nullopt;
   }
-  const std::vector<std::string> connecting = pending_namespaces_provider();
-  if (connecting.empty()) return std::nullopt;
   std::string name = request.name;
   if (result_for == detail::ResultFor::kModel && name == "tool_call") {
     const auto args =
@@ -692,10 +706,15 @@ std::optional<std::string> ToolPipeline::Impl::FindConnectingNamespace(
     if (!args.has_value()) return std::nullopt;
     name = std::get<detail::ToolCallArgs>(*args).name;
   }
-  const auto wanted = ExtractMcpNamespaceName(name);
-  if (!wanted.has_value()) return std::nullopt;
-  const auto it = std::ranges::find(connecting, ComparableToolKey(*wanted),
-                                    &ComparableToolKey);
+  if (!name.starts_with("mcp__")) return std::nullopt;
+  const auto weak = lifetime.Weak();
+  const auto provider = pending_namespaces_provider;
+  const auto connecting = provider();
+  const auto* current = weak.Get();
+  if (!current || connecting.empty()) return std::nullopt;
+  const auto wanted = ResolveMcpNamespace(name, current->selection, connecting);
+  if (!wanted) return std::nullopt;
+  const auto it = std::ranges::find(connecting, *wanted);
   if (it == connecting.end()) return std::nullopt;
   return *it;
 }
@@ -704,12 +723,14 @@ pike::Task<std::expected<detail::ValidatedCall, detail::PrepareFailure>>
 ToolPipeline::Impl::PrepareCallWhenReady(pike::WeakHandle<Impl> owner,
                                          ToolCallRequest request,
                                          detail::ResultFor result_for,
-                                         pike::CancelToken token) {
+                                         pike::CancelToken token,
+                                         bool declared) {
   const Impl* impl = owner.Get();
   if (impl != nullptr && !token.IsCancelled()) {
-    if (const auto connecting =
-            impl->FindConnectingNamespace(request, result_for);
-        connecting.has_value()) {
+    const auto connecting = impl->FindConnectingNamespace(request, result_for);
+    impl = owner.Get();
+    if (connecting && impl && !token.IsCancelled() &&
+        impl->namespace_ready_waiter) {
       // A server that fails to connect leaves the tool unknown, which the
       // checks below report.
       (void)co_await pike::AwaitAsyncOp<bool>(
@@ -725,19 +746,18 @@ ToolPipeline::Impl::PrepareCallWhenReady(pike::WeakHandle<Impl> owner,
     co_return std::unexpected(
         detail::PrepareFailure{.outcome = CancelledOutcome(request)});
   }
-  co_return impl->PrepareCall(request, result_for);
+  co_return impl->PrepareCall(request, result_for, declared);
 }
 
 pike::Status ToolPipeline::Impl::ResolveCallTargets(
     detail::ValidatedCall& call) const {
   if (call.spec == nullptr) {
     // An MCP server may have replaced its tools since the call was prepared.
-    call.dynamic = FindDynamic(call.request.name);
-    return call.dynamic != nullptr
+    return call.dynamic && call.dynamic.get() == FindDynamic(call.request.name)
                ? pike::Ok()
-               : pike::Fail(
-                     pike::ErrorCode::kToolValidationFailed,
-                     "tool '" + call.request.name + "' is no longer available");
+               : pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "tool '" + call.request.name +
+                                "' changed or is no longer available");
   }
   auto resolve = [&](std::string_view raw_path) -> pike::Status {
     PIKE_ASSIGN_OR_RETURN(
@@ -909,14 +929,22 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
   if (impl == nullptr || token.IsCancelled()) {
     co_return CancelledOutcome(call.request);
   }
-  if (call.spec == nullptr) {
-    const DynamicTool* dyn = impl->FindDynamic(call.request.name);
-    if (dyn == nullptr || !dyn->start) {
-      co_return detail::FailOutcome(
-          call.request, pike::MakeError(pike::ErrorCode::kInternal,
-                                        "dynamic tool '" + call.request.name +
-                                            "' has no registry entry"));
-    }
+  const auto route = RouteFor(call, ctx.result_for);
+  if (call.dynamic &&
+      call.dynamic.get() != impl->FindDynamic(call.request.name)) {
+    co_return detail::FailOutcome(
+        call.request,
+        MakeError(ErrorCode::kToolValidationFailed,
+                  "tool '" + call.request.name +
+                      "' changed during approval; retry the call"));
+  }
+  if (auto status = impl->CheckToolCallable(call.request.name, call.spec,
+                                            call.dynamic.get(), route);
+      !status) {
+    co_return detail::FailOutcome(call.request, std::move(status.error()));
+  }
+  if (call.dynamic) {
+    const auto* dyn = call.dynamic.get();
     auto start_fn = dyn->start;
     const ToolCallRequest req = call.request;
     co_return co_await AwaitAsyncTool(
@@ -998,9 +1026,33 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       }
       co_return out;
     }
-    case detail::ToolKind::kToolSearch:
-      co_return ExecuteToolSearch(*impl, call.request,
-                                  std::get<detail::ToolSearchArgs>(call.args));
+    case detail::ToolKind::kToolSearch: {
+      const auto& args = std::get<detail::ToolSearchArgs>(call.args);
+      std::vector<std::string> pending;
+      if (impl->pending_namespaces_provider && impl->namespace_ready_waiter) {
+        const auto provider = impl->pending_namespaces_provider;
+        pending = provider();
+        impl = owner.Get();
+        if (!impl || token.IsCancelled())
+          co_return CancelledOutcome(call.request);
+      }
+      const auto wanted =
+          ResolveMcpNamespace(TrimAscii(args.query), impl->selection, pending);
+      for (const auto& ns : pending) {
+        if (wanted && *wanted != ns) continue;
+        if (!impl->namespace_ready_waiter) break;
+        (void)co_await pike::AwaitAsyncOp<bool>(
+            [waiter = impl->namespace_ready_waiter,
+             ns](std::move_only_function<void(bool)> done) {
+              return waiter(ns, std::move(done));
+            },
+            []() { return false; }, token);
+        impl = owner.Get();
+        if (!impl || token.IsCancelled())
+          co_return CancelledOutcome(call.request);
+      }
+      co_return ExecuteToolSearch(*impl, call.request, args, wanted);
+    }
     case detail::ToolKind::kToolCall:
       co_return detail::FailOutcome(
           call.request,
@@ -1014,12 +1066,16 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                                ? *ctx.codemode_store
                                : std::map<std::string, std::string>{}](
               Impl& cur, SingleToolCallback done) mutable -> pike::AsyncOp {
+            const auto weak = cur.lifetime.Weak();
+            auto host = cur.BuildCodemodeHost(parent_id, bash_env,
+                                              std::move(initial_store));
+            if (!weak.Alive()) {
+              done(CancelledOutcome(call.request));
+              return {};
+            }
             return cur.codemode_executor.StartScript(
                 call.request, std::get<detail::CodemodeArgs>(call.args),
-                bash_env.session_id,
-                cur.BuildCodemodeHost(parent_id, bash_env,
-                                      std::move(initial_store)),
-                std::move(done));
+                bash_env.session_id, std::move(host), std::move(done));
           },
           std::move(token), pike::AsyncCancelMode::kGracefulSettle);
     case detail::ToolKind::kGrep:
@@ -1126,6 +1182,26 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
     co_return finish(CancelledOutcome(call.request));
+  }
+  const auto route = RouteFor(call, ctx.result_for);
+  // A queued call has not been approved yet. Revalidate a refreshed definition
+  // before authorization, without upgrading a concurrent read to a write.
+  if (call.dynamic &&
+      impl->FindDynamic(call.request.name) != call.dynamic.get()) {
+    auto fresh = impl->PrepareTarget(call.request, route);
+    if (!fresh) co_return finish(std::move(fresh.error().outcome));
+    if (call.read_only && !fresh->read_only)
+      co_return finish(detail::FailOutcome(
+          call.request,
+          MakeError(ErrorCode::kToolValidationFailed,
+                    "tool is no longer read-only; retry the call")));
+    fresh->is_unwrapped_tool_call = call.is_unwrapped_tool_call;
+    call = std::move(*fresh);
+  } else if (auto status = impl->CheckToolCallable(call.request.name, call.spec,
+                                                   call.dynamic.get(), route);
+             !status) {
+    co_return finish(
+        detail::FailOutcome(call.request, std::move(status.error())));
   }
   if (pike::Status resolved = impl->ResolveCallTargets(call);
       !resolved.has_value()) {

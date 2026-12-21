@@ -544,6 +544,8 @@ pike::AsyncOp StartReadResourceTool(
       });
 }
 
+}  // namespace
+
 ToolExposure ResolveMcpToolExposure(
     ToolExposure server_exposure,
     const std::vector<std::pair<std::string, ToolExposure>>& tool_exposure,
@@ -576,6 +578,8 @@ std::string McpQualifiedToolName(std::string_view server, std::string_view tool,
       std::min(sanitized.size(), kMaxMcpToolNameLength - hash.size() - 1);
   return sanitized.substr(0, prefix) + "_" + hash;
 }
+
+namespace {
 
 Status RegisterServerTools(
     ToolPipeline& pipeline, McpToolSource& source,
@@ -853,14 +857,14 @@ struct TopologyToolSig {
   std::string description{};
   std::string input_schema_json{};
   std::string output_schema_json{};
-  ToolExposure exposure{ToolExposure::kDeferred};
+  ToolExposure exposure{ToolExposure::kCodemode};
   bool operator==(const TopologyToolSig&) const = default;
 };
 
 struct TopologyServerSig {
   std::string name{};
   std::string summary{};
-  ToolExposure exposure{ToolExposure::kDeferred};
+  ToolExposure exposure{ToolExposure::kCodemode};
   bool has_resources{false};
   std::vector<TopologyToolSig> tools{};
   bool operator==(const TopologyServerSig&) const = default;
@@ -906,6 +910,7 @@ struct McpHost::Impl {
     std::unique_ptr<McpToolSource> client{};
     McpServerSnapshot snapshot{};
     std::vector<std::string> registered_tools{};
+    std::vector<std::string> suspended_tools{};
     pike::ActiveTaskSlot connect_slot{};
     pike::ActiveTaskSlot refresh_slot{};
     pike::ScopedLoopTimer refresh_debounce_timer{};
@@ -924,10 +929,12 @@ struct McpHost::Impl {
   std::string artifacts_dir{};
   bool fail_fast{true};
   bool auto_enable_codemode{true};
+  bool warned_unreachable{false};
   std::vector<std::unique_ptr<ServerEntry>> entries{};
   ToolPipeline* pipeline{nullptr};
   pike::EventLoop* event_loop{nullptr};
   std::vector<std::string> resource_tools{};
+  std::vector<std::string> suspended_resources{};
   struct NamespaceWaiter {
     std::uint64_t id{0};
     std::string ns{};
@@ -1005,8 +1012,7 @@ struct McpHost::Impl {
       std::size_t omitted) {
     if (omitted == 0U) return {};
     return "\n- ... " + std::to_string(omitted) + " more server" +
-           (omitted == 1U ? "" : "s") +
-           "; find their tools with api() or tool_search.";
+           (omitted == 1U ? "" : "s") + ".";
   }
 
   [[nodiscard]] std::string RenderMcpServersSection() const {
@@ -1023,6 +1029,13 @@ struct McpHost::Impl {
     bool any_codemode = false;
     bool any_tool_search = false;
     bool any_resources = false;
+    if (!pipeline) return {};
+    const auto active = pipeline->ActiveToolNames();
+    const bool can_search =
+        std::ranges::find(active, "tool_search") != active.end();
+    const bool can_script =
+        std::ranges::find(active, "codemode") != active.end();
+    if (!can_search && !can_script) return {};
 
     for (const auto& ep : entries) {
       const auto& e = *ep;
@@ -1034,10 +1047,11 @@ struct McpHost::Impl {
           InspectIndirectExposures(e, connected);
       if (!flags.has_codemode && !flags.has_deferred) continue;
 
-      const std::string_view reach =
-          flags.has_codemode ? "codemode" : "tool_search";
-      any_codemode |= flags.has_codemode;
-      any_tool_search |= (!flags.has_codemode && flags.has_deferred);
+      const bool script = can_script && (pipeline->ScriptOnlyMode() ||
+                                         flags.has_codemode || !can_search);
+      const std::string_view reach = script ? "codemode" : "tool_search";
+      any_codemode |= script;
+      any_tool_search |= !script;
       any_resources |= (connected && e.snapshot.has_resources);
       listed.push_back({.entry = &e, .reach = reach, .connecting = connecting});
     }
@@ -1049,14 +1063,14 @@ struct McpHost::Impl {
                 return a.entry->snapshot.name < b.entry->snapshot.name;
               });
 
-    std::string intro = "MCP servers whose tools are not declared to you.";
+    std::string intro = "MCP servers with tools available on demand.";
     if (any_codemode) {
       intro += " Call the tools of `codemode` servers from codemode scripts.";
     }
     if (any_tool_search) {
       intro +=
           " Discover tools of `tool_search` servers with `tool_search` and "
-          "invoke them with `tool_call`.";
+          "call matches directly on the next turn.";
     }
 
     std::vector<std::string> heads;
@@ -1070,7 +1084,9 @@ struct McpHost::Impl {
     }
 
     const std::string resource_note =
-        any_resources
+        any_resources && pipeline->CanReachTool("list_mcp_resources") &&
+                pipeline->CanReachTool("list_mcp_resource_templates") &&
+                pipeline->CanReachTool("read_mcp_resource")
             ? "\nUse `list_mcp_resources`, `list_mcp_resource_templates`, and "
               "`read_mcp_resource` to inspect server resources."
             : std::string{};
@@ -1174,13 +1190,15 @@ struct McpHost::Impl {
   [[nodiscard]] std::vector<std::string> ListConnectingNamespaces() const {
     std::vector<std::string> out;
     for (const auto& ep : entries) {
-      if (ep->snapshot.state == McpServerState::kConnecting &&
-          ep->snapshot.exposure != ToolExposure::kHidden) {
-        std::string ns = SanitizeIdentifierChars(ep->def.Name());
-        if (!ns.empty() && std::find(out.begin(), out.end(), ns) == out.end()) {
-          out.push_back(std::move(ns));
-        }
-      }
+      if (ep->snapshot.state != McpServerState::kConnecting) continue;
+      if (ep->def.exposure == ToolExposure::kHidden &&
+          std::ranges::none_of(ep->def.tool_exposure, [](const auto& rule) {
+            return rule.second != ToolExposure::kHidden;
+          }))
+        continue;
+      std::string ns = SanitizeIdentifierChars(ep->def.Name());
+      if (!ns.empty() && !std::ranges::contains(out, ns))
+        out.push_back(std::move(ns));
     }
     return out;
   }
@@ -1240,7 +1258,9 @@ struct McpHost::Impl {
   }
 
   void NotifyStateChanged() {
+    const auto weak = lifetime.Weak();
     WakeSettledNamespaceWaiters();
+    if (!weak.Alive()) return;
     auto cb = on_state_changed;
     if (cb) cb();
   }
@@ -1304,17 +1324,17 @@ struct McpHost::Impl {
     const TopologySignature before_sig =
         CaptureTopologySignature(RenderMcpServersSection());
     const std::vector<std::string> old_tools = entry.registered_tools;
-    UnregisterServerTools(entry);
+    SuspendServerTools(entry);
 
     const Status reg = RegisterServerTools(
         *pipeline, *entry.client, entry.def, artifacts_dir,
         entry.registered_tools, MakeCallResultObserver(&entry));
+    ForgetMissingTools(entry);
     if (!reg.has_value()) {
       entry.snapshot.state = McpServerState::kFailed;
       entry.snapshot.error_message = reg.error().message;
       entry.client.reset();
-      RebuildResourceToolsAndAutoActivation();
-      NotifyStateChanged();
+      if (RebuildResourceToolsAndAutoActivation()) NotifyStateChanged();
       return;
     }
     entry.snapshot.tool_names = entry.registered_tools;
@@ -1322,7 +1342,7 @@ struct McpHost::Impl {
     entry.snapshot.has_resources = entry.client->HasResources();
     entry.snapshot.summary =
         McpServerSummary(entry.def.description, entry.client->Instructions());
-    RebuildResourceToolsAndAutoActivation();
+    if (!RebuildResourceToolsAndAutoActivation()) return;
 
     const TopologySignature after_sig =
         CaptureTopologySignature(RenderMcpServersSection());
@@ -1519,6 +1539,7 @@ struct McpHost::Impl {
     const Status reg = RegisterServerTools(
         *pipeline, *entry.client, entry.def, artifacts_dir,
         entry.registered_tools, MakeCallResultObserver(&entry));
+    ForgetMissingTools(entry);
     if (!reg.has_value()) {
       entry.snapshot.state = McpServerState::kFailed;
       entry.snapshot.error_message = reg.error().message;
@@ -1549,13 +1570,28 @@ struct McpHost::Impl {
 
   void UnregisterResourceTools() noexcept {
     if (pipeline != nullptr) {
+      for (const auto& n : suspended_resources) pipeline->UnregisterTool(n);
       for (const std::string& n : resource_tools) {
         (void)pipeline->UnregisterTool(n);
       }
     }
     resource_tools.clear();
+    suspended_resources.clear();
   }
 
+  void SuspendServerTools(ServerEntry& entry) {
+    if (entry.registered_tools.empty()) return;
+    for (const auto& name : entry.registered_tools) pipeline->SuspendTool(name);
+    entry.suspended_tools = std::exchange(entry.registered_tools, {});
+    entry.snapshot.tool_names.clear();
+    entry.snapshot.tool_count = 0;
+  }
+  void ForgetMissingTools(ServerEntry& entry) {
+    for (const auto& name : entry.suspended_tools)
+      if (!std::ranges::contains(entry.registered_tools, name))
+        pipeline->UnregisterTool(name);
+    entry.suspended_tools.clear();
+  }
   void UnregisterServerTools(ServerEntry& entry) noexcept {
     if (pipeline != nullptr) {
       for (const std::string& n : entry.registered_tools) {
@@ -1563,13 +1599,18 @@ struct McpHost::Impl {
       }
     }
     entry.registered_tools.clear();
+    if (pipeline) ForgetMissingTools(entry);
     entry.snapshot.tool_names.clear();
     entry.snapshot.tool_count = 0;
   }
 
-  void RebuildResourceToolsAndAutoActivation() noexcept {
-    UnregisterResourceTools();
-    if (pipeline == nullptr) return;
+  // Diagnostics are synchronous and may stop or destroy the host.
+  bool RebuildResourceToolsAndAutoActivation() noexcept {
+    if (pipeline == nullptr) return true;
+    if (!resource_tools.empty()) {
+      suspended_resources = std::exchange(resource_tools, {});
+      for (const auto& name : suspended_resources) pipeline->SuspendTool(name);
+    }
     bool has_deferred = false;
     bool has_codemode = false;
     std::vector<McpToolSource*> resource_sources;
@@ -1577,17 +1618,9 @@ struct McpHost::Impl {
     for (const auto& ep : entries) {
       const ServerEntry& e = *ep;
       if (e.def.enabled) {
-        if (e.def.exposure == ToolExposure::kDeferred) {
-          has_deferred = true;
-        } else {
-          for (const auto& [tool_name, exp] : e.def.tool_exposure) {
-            (void)tool_name;
-            if (exp == ToolExposure::kDeferred) {
-              has_deferred = true;
-              break;
-            }
-          }
-        }
+        const auto flags = InspectIndirectExposures(e, false);
+        has_deferred |= flags.has_deferred;
+        has_codemode |= flags.has_codemode;
       }
       if (e.snapshot.state != McpServerState::kConnected ||
           e.client == nullptr || !e.client->Running()) {
@@ -1619,9 +1652,32 @@ struct McpHost::Impl {
         if (widest == ToolExposure::kCodemode) has_codemode = true;
       }
     }
+    if (!resource_tools.empty()) {
+      suspended_resources.clear();
+    } else if (!suspended_resources.empty() &&
+               std::ranges::none_of(entries, [](const auto& e) {
+                 return e->snapshot.state == McpServerState::kConnecting;
+               })) {
+      UnregisterResourceTools();
+    }
     pipeline->ApplyMcpAutoActivation(
-        has_deferred, /*respect_allowlist=*/false,
+        has_deferred,
         /*auto_enable_codemode=*/auto_enable_codemode && has_codemode);
+    const auto active = pipeline->ActiveToolNames();
+    const bool unreachable = (has_deferred || has_codemode) &&
+                             std::ranges::none_of(active, [](const auto& name) {
+                               return name == "codemode" ||
+                                      name == "tool_search" ||
+                                      name == "tool_call";
+                             });
+    const bool warn = unreachable && !warned_unreachable;
+    warned_unreachable = unreachable;
+    if (!warn) return true;
+    const auto weak = lifetime.Weak();
+    NotifyDiagnostic(
+        "MCP discovery unavailable. Neither codemode nor tool_search is "
+        "active.");
+    return weak.Alive();
   }
 
   // Starts (or restarts) a single ServerEntry asynchronously without affecting
@@ -1630,7 +1686,10 @@ struct McpHost::Impl {
                          std::move_only_function<void(Status)> on_done) {
     CancelEntryRefresh(entry);
     entry.connect_slot.Cancel();
-    UnregisterServerTools(entry);
+    if (entry.def.enabled)
+      SuspendServerTools(entry);
+    else
+      UnregisterServerTools(entry);
     entry.client.reset();
     entry.snapshot.error_message.clear();
     entry.snapshot.authorization_url.clear();
@@ -1691,9 +1750,12 @@ struct McpHost::Impl {
             if (done) done(reg);
             return;
           }
-          self->RebuildResourceToolsAndAutoActivation();
-          self->NotifyStateChanged();
-          if (done) done(Ok());
+          if (self->RebuildResourceToolsAndAutoActivation())
+            self->NotifyStateChanged();
+          if (done)
+            done(weak.Alive()
+                     ? Ok()
+                     : Fail(ErrorCode::kCancelled, "Operation aborted"));
         });
     if (!started.has_value()) {
       if (Impl* self = weak.Get(); self != nullptr &&
@@ -1804,7 +1866,10 @@ struct McpHost::Impl {
       if (Impl* live = weak.Get()) {
         live->RebuildResourceToolsAndAutoActivation();
       }
-      SettleBatch(weak, batch, Ok());
+      SettleBatch(weak, batch,
+                  weak.Alive()
+                      ? Ok()
+                      : Fail(ErrorCode::kCancelled, "Operation aborted"));
     }
   }
 
@@ -1813,8 +1878,10 @@ struct McpHost::Impl {
       std::move_only_function<void(Status)> on_complete) {
     pike::EventLoop& lp = *event_loop;
     if (targets.empty()) {
-      RebuildResourceToolsAndAutoActivation();
-      return detail::CompleteNow<Status>(lp, on_complete, Ok());
+      const bool alive = RebuildResourceToolsAndAutoActivation();
+      return detail::CompleteNow<Status>(
+          lp, on_complete,
+          alive ? Ok() : Fail(ErrorCode::kCancelled, "Operation aborted"));
     }
 
     auto batch = std::make_shared<BatchState>();
@@ -2017,12 +2084,11 @@ struct McpHost::Impl {
     }
     if (!after_section.empty()) {
       summary += "\n\n" + after_section;
-    } else {
+    } else if (entries.empty()) {
       summary += "\nNo visible MCP servers are currently connected.";
+    } else {
+      summary += "\nUse only the tools currently declared to you.";
     }
-    summary +=
-        "\nUse `tool_search` and `tool_call` (or `codemode`) to discover and "
-        "invoke deferred MCP tools.";
     out.topology_summary = std::move(summary);
   }
 
@@ -2053,7 +2119,11 @@ struct McpHost::Impl {
       }
     }
 
-    RebuildResourceToolsAndAutoActivation();
+    if (!RebuildResourceToolsAndAutoActivation()) {
+      if (on_complete)
+        on_complete(Fail(ErrorCode::kCancelled, "Operation aborted"));
+      return {};
+    }
     if (to_connect.empty()) {
       FinalizeReconcileTopology(before_sig, result);
       if (state_mutated) {
@@ -2102,6 +2172,10 @@ struct McpHost::Impl {
           }
           live->FinalizeReconcileTopology(state->first, state->second);
           live->NotifyStateChanged();
+          if (!weak.Alive()) {
+            cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
+            return;
+          }
           cb(std::move(state->second));
         });
   }
@@ -2196,10 +2270,12 @@ pike::AsyncOp McpHost::StartInitialServers(
     impl.entries.push_back(std::move(entry));
   }
 
-  // Activate `tool_search` + `tool_call` up front for configured deferred
-  // servers so turn-1 Session Genesis includes them even if startup times out
-  // or fails.
-  impl.RebuildResourceToolsAndAutoActivation();
+  // Configure discovery before any background connection completes.
+  if (!impl.RebuildResourceToolsAndAutoActivation()) {
+    if (on_complete)
+      on_complete(Fail(ErrorCode::kCancelled, "Operation aborted"));
+    return {};
+  }
 
   // Project initial `connecting` / `disabled` states immediately.
   impl.NotifyStateChanged();
@@ -2290,6 +2366,15 @@ void McpHost::Stop() noexcept {
   if (impl_) impl_->Stop();
 }
 
+bool McpHost::HasPendingDeclarations() const {
+  if (!impl_ || !impl_->pipeline) return false;
+  for (const auto& entry : impl_->entries) {
+    if (entry->snapshot.state != McpServerState::kConnecting) continue;
+    if (impl_->pipeline->MayDeclareMcpTools(entry->def)) return true;
+  }
+  return false;
+}
+
 std::size_t McpHost::ServerCount() const noexcept {
   if (!impl_) return 0;
   return static_cast<std::size_t>(
@@ -2337,6 +2422,7 @@ Status McpHost::SetServerExposure(std::string_view server_name,
   for (auto& ep : impl_->entries) {
     auto& e = *ep;
     if (e.def.Name() != server_name) continue;
+    if (e.def.exposure == exposure) return Ok();
     e.def.exposure = exposure;
     e.snapshot.exposure = exposure;
     if (e.client != nullptr && e.client->Running()) {
@@ -2349,7 +2435,8 @@ Status McpHost::SetServerExposure(std::string_view server_name,
                                    raw_tools[i].name));
       }
     }
-    impl_->RebuildResourceToolsAndAutoActivation();
+    if (!impl_->RebuildResourceToolsAndAutoActivation())
+      return Fail(ErrorCode::kCancelled, "Operation aborted");
     return Ok();
   }
   return Fail(ErrorCode::kNotFound,
@@ -2373,7 +2460,8 @@ Status McpHost::DisableServer(std::string_view server_name) {
     e.snapshot.has_resources = false;
     e.snapshot.error_message.clear();
     e.snapshot.authorization_url.clear();
-    impl_->RebuildResourceToolsAndAutoActivation();
+    if (!impl_->RebuildResourceToolsAndAutoActivation())
+      return Fail(ErrorCode::kCancelled, "Operation aborted");
     return Ok();
   }
   return Fail(ErrorCode::kNotFound,

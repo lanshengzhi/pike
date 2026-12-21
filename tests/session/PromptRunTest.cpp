@@ -249,9 +249,9 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
 }
 
 TEST_CASE(
-    "PromptRun: immutable genesis tool_search + tool_call and reload deltas") {
+    "PromptRun: immutable genesis, tool_search activation and reload deltas") {
   SUBCASE(
-      "tool_search + tool_call keep genesis immutable across resume and branch "
+      "tool_search promotes a direct call across resume and branch "
       "switches") {
     EventLoop loop;
     TempDir ws;
@@ -275,17 +275,18 @@ TEST_CASE(
       return std::ranges::any_of(ts,
                                  [&](const auto& t) { return t.name == n; });
     };
-    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    const ToolPipeline::Config order_config{
+        .workspace_root = ws.Path(),
+        .selection = {.cli_tools = std::vector<std::string>{"read", "bash",
+                                                            "tool_search"}}};
+    ToolPipeline pipe{loop, order_config};
     REQUIRE(pipe.RegisterTool(mk_ord()).has_value());
-    pipe.SetActiveTools({"read", "bash", "tool_search", "tool_call"});
     auto rt = ModelRuntime::CreateMock(
-        {.turns = {
-             ToolTurn({MakeToolCall("ts", "tool_search",
-                                    R"({"query":"customer order"})")}),
-             ToolTurn({MakeToolCall(
-                 "ord", "tool_call",
-                 R"({"name":"mcp__t3-code__lookup_order","arguments":{"order_id":42}})")}),
-             TextTurn("done 1")}});
+        {.turns = {ToolTurn({MakeToolCall("ts", "tool_search",
+                                          R"({"query":"customer order"})")}),
+                   ToolTurn({MakeToolCall("ord", "mcp__t3-code__lookup_order",
+                                          R"({"order_id":42})")}),
+                   TextTurn("done 1")}});
     auto c = OpenDurableSession(loop, rt, pipe,
                                 SessionOpenSpec::New("ctx-delta", sdir.path()),
                                 {.model = "mock-model"});
@@ -305,16 +306,18 @@ TEST_CASE(
 
     const auto& reqs = rt.Inference().RecordedRequests();
     REQUIRE(reqs.size() == 3U);
+    CHECK_FALSE(has_t(reqs[0].tools, "mcp__t3-code__lookup_order"));
+    CHECK(has_t(reqs[1].tools, "mcp__t3-code__lookup_order"));
+    CHECK(reqs[1].tools == reqs[2].tools);
+    CHECK(reqs[1].tool_prefix_key == reqs[0].cache.routing_key);
+    CHECK(reqs[1].tool_additions.size() == 1);
+    CHECK(reqs[2].tool_additions == reqs[1].tool_additions);
     for (const auto& req : reqs) {
       CHECK(req.system == reqs[0].system);
-      CHECK(req.tools == reqs[0].tools);
-      CHECK(req.cache.routing_key == reqs[0].cache.routing_key);
-      CHECK_FALSE(has_t(req.tools, "mcp__t3-code__lookup_order"));
       CHECK(has_t(req.tools, "tool_search"));
-      CHECK(has_t(req.tools, "tool_call"));
+      CHECK_FALSE(has_t(req.tools, "tool_call"));
     }
 
-    // ReadModel projects the real underlying MCP tool identity for tool_call.
     REQUIRE(started_tools.size() == 2U);
     CHECK(started_tools[1].tool_call_id == "ord");
     CHECK(started_tools[1].tool_name == "mcp__t3-code__lookup_order");
@@ -328,36 +331,60 @@ TEST_CASE(
 
     const std::string tip = c->Snapshot().active_cursor,
                       loc = c->Snapshot().session_locator;
-    const auto frozen_tools = reqs[0].tools;
-    const std::string frozen_key = reqs[0].cache.routing_key;
+    const auto restored_tools = reqs[1].tools;
+    const std::string restored_key = reqs[1].cache.routing_key;
     sub.Reset();
     c.reset();
 
-    ToolPipeline rp{loop, {.workspace_root = ws.Path()}};
-    REQUIRE(rp.RegisterTool(mk_ord()).has_value());
-    rp.SetActiveTools({"read", "bash", "tool_search", "tool_call"});
+    ToolPipeline rp{loop, order_config};
     auto rrt = ModelRuntime::CreateMock(
-        {.turns = {TextTurn("resumed"), TextTurn("root"),
-                   TextTurn("restored")}});
+        {.turns = {TextTurn("resumed"), TextTurn("restored"),
+                   TextTurn("summary"), TextTurn("after compaction")}});
     auto rc = OpenDurableSession(loop, rrt, rp,
                                  SessionOpenSpec::Open(loc, sdir.path()));
     CHECK(rc->Snapshot().has_committed_genesis);
 
+    REQUIRE(rp.RegisterTool(mk_ord()).has_value());
     REQUIRE(PromptSync(loop, *rc, "on resumed").has_value());
-    CHECK(rrt.Inference().RecordedRequests().back().tools == frozen_tools);
+    CHECK(rrt.Inference().RecordedRequests().back().tools == restored_tools);
     CHECK(rrt.Inference().RecordedRequests().back().cache.routing_key ==
-          frozen_key);
+          restored_key);
 
     // Switching to empty root clears active-branch genesis until turn 1 commits
     // a new genesis; switching back restores has_committed_genesis.
     REQUIRE(rc->Submit(SwitchBranch{.record_id = ""}).has_value());
     CHECK_FALSE(rc->Snapshot().has_committed_genesis);
+    CHECK_FALSE(has_t(rp.ToolSchemas(), "mcp__t3-code__lookup_order"));
     REQUIRE(rc->Submit(SwitchBranch{.record_id = tip}).has_value());
     CHECK(rc->Snapshot().has_committed_genesis);
     REQUIRE(PromptSync(loop, *rc, "back on original").has_value());
-    CHECK(rrt.Inference().RecordedRequests().back().tools == frozen_tools);
+    CHECK(rrt.Inference().RecordedRequests().back().tools == restored_tools);
     CHECK(rrt.Inference().RecordedRequests().back().cache.routing_key ==
-          frozen_key);
+          restored_key);
+    REQUIRE(SubmitAndWaitPatch<CompactionFinished>(
+                loop, *rc, SessionCommand{CompactSession{}})
+                .has_value());
+    REQUIRE(PromptSync(loop, *rc, "after compaction").has_value());
+    CHECK(rrt.Inference().RecordedRequests().back().tools == restored_tools);
+    REQUIRE(rc->Submit(ForkSession{}).has_value());
+    CHECK(rp.ToolSchemas() == restored_tools);
+    rc.reset();
+
+    ToolPipeline restricted{
+        loop,
+        {.workspace_root = ws.Path(),
+         .selection = {.no_builtin_tools = true,
+                       .exclude_tools = {"mcp__t3-code__*"}}}};
+    REQUIRE(restricted.RegisterTool(mk_ord()).has_value());
+    auto filtered_rt =
+        ModelRuntime::CreateMock({.turns = {TextTurn("filtered")}});
+    auto filtered = OpenDurableSession(loop, filtered_rt, restricted,
+                                       SessionOpenSpec::Open(loc, sdir.path()));
+    REQUIRE(PromptSync(loop, *filtered, "filtered").has_value());
+    const auto& filtered_request =
+        filtered_rt.Inference().RecordedRequests().back();
+    CHECK(filtered_request.tools.empty());
+    CHECK(filtered_request.tool_additions.empty());
   }
 
   SUBCASE("resource reload delivers changed/removed sections via deltas") {

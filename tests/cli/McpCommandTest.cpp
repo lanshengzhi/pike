@@ -157,12 +157,12 @@ TEST_CASE("McpCommand: add/list/remove/logout/login, JSON, and validation") {
   CHECK(run({"add", "local_http", "--local", "--url",
              "https://l.example/mcp"}) == 0);
   CHECK(run({"add", "user_stdio", "--disabled", "--", "/bin/echo", "hi"}) == 0);
-  CHECK(list_json().GetArray("servers")->size() == 2);
+  const auto listed = list_json();
+  for (const auto& server : RequireArray(listed, "servers", 2))
+    CHECK(server.GetString("exposure") == "codemode");
   CHECK(run({"list", "--no-connect"}) == 0);
   CheckContainsAll(out,
-                   {"local_http  [project]  http  exposure=deferred",
-                    "user_stdio  [user]  stdio  exposure=deferred  [disabled]  "
-                    "/bin/echo hi"});
+                   {"local_http", "user_stdio", "[disabled]", "/bin/echo hi"});
   CHECK(run({"logout", "local_http", "-l"}) == 0);
   CHECK(run({"logout", "user_stdio", "-l"}) == 1);
   CHECK_FALSE(err.empty());

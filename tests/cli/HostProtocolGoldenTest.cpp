@@ -448,10 +448,10 @@ TEST_CASE(
       "\"context_window\":128000}]",
   });
   HostTestClient client{loop};
-  REQUIRE(client.SpawnStdio(
-      {"--mode", "host", "--no-session", "--approve", "--tools", "bash",
-       "--provider", "mock", "--model", "mock/mock-golden"},
-      env, cli.Root()));
+  REQUIRE(client.SpawnStdio({"--mode", "host", "--no-session", "--approve",
+                             "--tools", "bash,mcp__elicit_srv__*", "--provider",
+                             "mock", "--model", "mock/mock-golden"},
+                            env, cli.Root()));
 
   client.SendRequest("init-1", "initialize", [](json::Writer& w) {
     w.Field("protocol_version", kHostProtocolVersion);

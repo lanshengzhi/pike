@@ -2,9 +2,7 @@
 
 #include "BashSpill.hpp"
 #include "ToolPipelineImpl.hpp"
-#include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
-#include "pike/config/Settings.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/PathUtils.hpp"
@@ -35,56 +33,6 @@
 namespace pike::tools {
 namespace {
 
-bool CliAllModifiers(const std::vector<std::string>& cli) noexcept {
-  return std::all_of(cli.begin(), cli.end(), [](const std::string& e) {
-    return pike::config::IsToolModifier(e);
-  });
-}
-
-bool CliMatchesPositive(const std::vector<std::string>& cli,
-                        std::string_view name) noexcept {
-  return std::any_of(cli.begin(), cli.end(), [&](const std::string& pat) {
-    return !pike::config::IsToolModifier(pat) &&
-           detail::MatchesToolPattern(pat, name);
-  });
-}
-
-void ApplyCliModifierOverrides(const std::vector<std::string>& cli,
-                               std::string_view name, bool& active) noexcept {
-  for (const std::string& entry : cli) {
-    if (pike::config::IsToolModifier(entry) && entry.size() > 1U &&
-        detail::MatchesToolPattern(std::string_view{entry}.substr(1U), name)) {
-      active = (entry[0] == '+');
-    }
-  }
-}
-
-std::vector<std::string> ResolveDefaultTools(
-    const std::vector<std::string>& entries) {
-  std::vector<std::string> explicit_base;
-  bool has_explicit = false, has_modifier = false;
-  for (const std::string& raw : entries) {
-    const std::string_view trimmed = pike::TrimAscii(raw);
-    if (trimmed.empty()) continue;
-    if (pike::config::IsToolModifier(trimmed)) {
-      has_modifier = true;
-    } else {
-      has_explicit = true;
-      if (std::find(explicit_base.begin(), explicit_base.end(), trimmed) ==
-          explicit_base.end()) {
-        explicit_base.emplace_back(trimmed);
-      }
-    }
-  }
-  if (!has_explicit) {
-    if (!has_modifier) return {};
-    const auto defaults = detail::DefaultActiveToolNames();
-    std::vector<std::string> base(defaults.begin(), defaults.end());
-    return pike::config::ApplyToolModifiers(base, entries);
-  }
-  return pike::config::ApplyToolModifiers(explicit_base, entries);
-}
-
 using detail::CancelledOutcome;
 
 std::vector<ToolOutcome> CancelledOutcomes(
@@ -96,22 +44,16 @@ std::vector<ToolOutcome> CancelledOutcomes(
 }
 
 template <typename ImplT>
-bool ShouldDeclareTopLevel(const ImplT& impl, ToolExposure exposure) noexcept {
-  if (exposure == ToolExposure::kHidden ||
-      exposure == ToolExposure::kCodemode) {
-    return false;
-  }
-  if (!impl.IsCodemodeOnlyActive()) return true;
-  return exposure == ToolExposure::kModelOnly;
-}
-
-template <typename ImplT>
 pike::ai::ToolSchema BuildBuiltinSchema(const ImplT& impl,
                                         const detail::ToolSpec& spec) {
   std::string description =
       spec.kind == detail::ToolKind::kCodemode
           ? std::string{detail::CodemodeBaseDescription()}
           : impl.DecorateDescriptionForCodemode(spec.name, spec.description);
+  if (spec.kind == detail::ToolKind::kToolSearch &&
+      impl.selection.ScriptOnlyMode())
+    description =
+        "Search deferred tools by purpose. Call matches from codemode scripts.";
   pike::ai::ToolSchema schema{
       .name = std::string{spec.name},
       .description = std::move(description),
@@ -148,13 +90,8 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
                         std::move(config.progress_observer)),
       execution_policy(config.execution_policy),
       approval_handler(std::move(config.approval_handler)),
-      selection(config.selection) {
+      selection(config.selection, config.codemode.mode) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
-  if (!config.initial_active_tools.empty()) {
-    SetActiveTools(config.initial_active_tools);
-  } else {
-    RecomputeActiveTools();
-  }
 }
 
 ToolPipeline::Impl::~Impl() {
@@ -212,166 +149,28 @@ const detail::ToolSpec* ToolPipeline::Impl::FindBuiltin(
 
 const DynamicTool* ToolPipeline::Impl::FindDynamic(
     std::string_view name) const {
-  for (const auto& entry : dynamic_tools) {
-    if (entry->schema.name == name) return entry.get();
-  }
-  return nullptr;
-}
-
-DynamicTool* ToolPipeline::Impl::FindDynamicMutable(std::string_view name) {
-  for (const auto& tool : dynamic_tools) {
-    if (tool->schema.name == name) return tool.get();
-  }
-  return nullptr;
-}
-
-bool ToolPipeline::Impl::IsExcludedBySelection(std::string_view name) const {
-  return std::any_of(selection.exclude_tools.begin(),
-                     selection.exclude_tools.end(), [&](const std::string& p) {
-                       return detail::MatchesToolPattern(p, name);
-                     });
-}
-
-bool ToolPipeline::Impl::IsExcludedByCliTools(
-    std::string_view name, bool enforce_positive_allowlist) const {
-  if (!selection.cli_tools.has_value() || selection.cli_tools->empty()) {
-    return false;
-  }
-  const auto& cli = *selection.cli_tools;
-  bool allowed = (!enforce_positive_allowlist || CliAllModifiers(cli))
-                     ? true
-                     : CliMatchesPositive(cli, name);
-  ApplyCliModifierOverrides(cli, name, allowed);
-  return !allowed;
+  return selection.Find(name);
 }
 
 bool ToolPipeline::Impl::IsActiveTool(std::string_view name) const {
-  return std::find(active_tools.begin(), active_tools.end(), name) !=
-         active_tools.end();
+  return selection.Active(name);
 }
 
 bool ToolPipeline::Impl::IsCodemodeActive() const {
   return IsActiveTool("codemode");
 }
 
-bool ToolPipeline::Impl::IsCodemodeOnlyActive() const {
-  return config.codemode.mode == CodemodeMode::kOnly && IsCodemodeActive();
-}
-
-void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
-  active_tools.clear();
-  std::unordered_set<std::string> seen;
-  for (std::string& name : names) {
-    const DynamicTool* dyn = FindDynamic(name);
-    if (FindBuiltin(name) == nullptr &&
-        (dyn == nullptr || dyn->exposure == ToolExposure::kHidden ||
-         dyn->exposure == ToolExposure::kCodemode)) {
-      continue;
-    }
-    if (seen.insert(name).second) active_tools.push_back(std::move(name));
-  }
-}
-
-std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
-    std::span<const std::string> names) {
-  std::vector<pike::ai::ToolSchema> added;
-  std::unordered_set<std::string> existing(active_tools.begin(),
-                                           active_tools.end());
-  for (const std::string& name : names) {
-    if (existing.contains(name)) continue;
-    if (const detail::ToolSpec* spec = FindBuiltin(name)) {
-      active_tools.push_back(name);
-      existing.insert(name);
-      if (ShouldDeclareTopLevel(*this, spec->exposure)) {
-        added.push_back(BuildBuiltinSchema(*this, *spec));
-      }
-    } else if (const DynamicTool* dyn = FindDynamic(name);
-               dyn != nullptr && dyn->exposure != ToolExposure::kHidden &&
-               dyn->exposure != ToolExposure::kCodemode) {
-      active_tools.push_back(name);
-      existing.insert(name);
-      if (ShouldDeclareTopLevel(*this, dyn->exposure)) {
-        added.push_back(BuildDynamicSchema(*this, *dyn));
-      }
-    }
-  }
-  return added;
-}
-
-void ToolPipeline::Impl::RecomputeActiveTools() {
-  if (selection.no_tools) {
-    active_tools.clear();
-    return;
-  }
-  std::vector<std::string> base;
-  if (!selection.no_builtin_tools) {
-    if (selection.settings_default_tools.has_value()) {
-      base = ResolveDefaultTools(*selection.settings_default_tools);
-    } else {
-      const auto defs = detail::DefaultActiveToolNames();
-      base.assign(defs.begin(), defs.end());
-    }
-  }
-  for (const auto& entry : dynamic_tools) {
-    if (entry->exposure == ToolExposure::kDirect) {
-      base.push_back(entry->schema.name);
-    }
-  }
-
-  std::vector<std::string> result;
-  if (selection.cli_tools.has_value() && !selection.cli_tools->empty()) {
-    const auto& cli = *selection.cli_tools;
-    if (CliAllModifiers(cli)) {
-      result = pike::config::ApplyToolModifiers(base, cli);
-    } else {
-      const bool mentions_mcp = std::any_of(
-          cli.begin(), cli.end(),
-          [](const std::string& e) { return e.starts_with("mcp__"); });
-      for (const detail::ToolSpec& spec : detail::BuiltinToolSpecs()) {
-        if (selection.no_builtin_tools &&
-            detail::IsCoreBuiltinToolName(spec.name)) {
-          continue;
-        }
-        if (CliMatchesPositive(cli, spec.name)) result.emplace_back(spec.name);
-      }
-      for (const auto& entry : dynamic_tools) {
-        if (entry->exposure == ToolExposure::kHidden ||
-            entry->exposure == ToolExposure::kCodemode) {
-          continue;
-        }
-        const bool keep_mcp = !mentions_mcp &&
-                              entry->exposure == ToolExposure::kDirect &&
-                              detail::IsMcpToolName(entry->schema.name);
-        if (CliMatchesPositive(cli, entry->schema.name) || keep_mcp) {
-          result.push_back(entry->schema.name);
-        }
-      }
-      result = pike::config::ApplyToolModifiers(result, cli);
-    }
-  } else {
-    result = std::move(base);
-  }
-  if (selection.implicit_activate_codemode && !selection.no_builtin_tools &&
-      !IsExcludedByCliTools("codemode", /*enforce_positive_allowlist=*/false) &&
-      std::find(result.begin(), result.end(), "codemode") == result.end()) {
-    result.emplace_back("codemode");
-  }
-  std::erase_if(result, [this](const std::string& name) {
-    return IsExcludedBySelection(name);
-  });
-  SetActiveTools(std::move(result));
-}
-
 std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
   std::vector<pike::ai::ToolSchema> schemas;
-  schemas.reserve(active_tools.size());
-  for (const std::string& name : active_tools) {
+  schemas.reserve(selection.ActiveNames().size());
+  for (const std::string& name : selection.ActiveNames()) {
     if (const detail::ToolSpec* spec = FindBuiltin(name)) {
-      if (ShouldDeclareTopLevel(*this, spec->exposure)) {
+      if (selection.CanDeclareDirectly(name, spec->exposure)) {
         schemas.push_back(BuildBuiltinSchema(*this, *spec));
       }
     } else if (const DynamicTool* dyn = FindDynamic(name);
-               dyn != nullptr && ShouldDeclareTopLevel(*this, dyn->exposure)) {
+               dyn != nullptr &&
+               selection.CanDeclareDirectly(name, dyn->exposure)) {
       schemas.push_back(BuildDynamicSchema(*this, *dyn));
     }
   }
@@ -383,8 +182,8 @@ namespace {
 struct BatchCall {
   // Empty once the call has an outcome, or while `awaits_server` is set.
   std::optional<detail::ValidatedCall> prepared{};
-  // Names a tool on an MCP server that was still connecting when the batch
-  // began. Prepared in turn, and runs alone.
+  bool declared{true};
+  // A call waiting for its server is prepared in turn and runs alone.
   bool awaits_server{false};
 };
 
@@ -512,12 +311,19 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
   }
   std::vector<BatchCall> batch(calls.size());
   for (std::size_t i = 0; i < calls.size(); ++i) {
-    if (impl->FindConnectingNamespace(calls[i], detail::ResultFor::kModel)
-            .has_value()) {
+    const auto connecting =
+        impl->FindConnectingNamespace(calls[i], detail::ResultFor::kModel);
+    impl = owner.Get();
+    if (!impl || token.IsCancelled()) co_return CancelledOutcomes(calls);
+    batch[i].declared =
+        !context.declared_tools ||
+        std::ranges::contains(*context.declared_tools, calls[i].name);
+    if (connecting) {
       batch[i].awaits_server = true;
       continue;
     }
-    auto checked = impl->PrepareCall(calls[i], detail::ResultFor::kModel);
+    auto checked = impl->PrepareCall(calls[i], detail::ResultFor::kModel,
+                                     batch[i].declared);
     if (!checked.has_value()) {
       outcomes[i] = std::move(checked.error().outcome);
     } else {
@@ -562,7 +368,8 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
     }
     if (batch[cursor].awaits_server) {
       auto checked = co_await PrepareCallWhenReady(
-          owner, calls[cursor], detail::ResultFor::kModel, token);
+          owner, calls[cursor], detail::ResultFor::kModel, token,
+          batch[cursor].declared);
       batch[cursor].awaits_server = false;
       if (!checked.has_value()) {
         outcomes[cursor] = std::move(checked.error().outcome);
@@ -732,58 +539,51 @@ std::string ToolPipeline::RenderCodemodeSection() const {
   return impl_->RenderCodemodeSection();
 }
 std::vector<std::string> ToolPipeline::ActiveToolNames() const {
-  return impl_->active_tools;
+  return impl_->selection.ActiveNames();
 }
 
 std::vector<std::string> ToolPipeline::AllToolNames() const {
   const auto builtins = detail::BuiltinToolSpecs();
   std::vector<std::string> names;
-  names.reserve(builtins.size() + impl_->dynamic_tools.size());
+  names.reserve(builtins.size() + impl_->selection.Catalog().size());
   for (const detail::ToolSpec& spec : builtins) {
-    names.emplace_back(spec.name);
+    if (impl_->selection.Registered(spec.name)) names.emplace_back(spec.name);
   }
-  for (const auto& entry : impl_->dynamic_tools) {
-    names.push_back(entry->schema.name);
+  for (const auto& entry : impl_->selection.Catalog()) {
+    if (impl_->selection.Registered(entry->schema.name))
+      names.push_back(entry->schema.name);
   }
   return names;
 }
 
-void ToolPipeline::SetActiveTools(std::vector<std::string> names) {
-  impl_->SetActiveTools(std::move(names));
+void ToolPipeline::ApplyMcpAutoActivation(bool search, bool codemode) {
+  impl_->selection.Helpers(search, codemode);
 }
-std::vector<pike::ai::ToolSchema> ToolPipeline::ActivateTools(
-    std::span<const std::string> names) {
-  return impl_->ActivateTools(names);
+void ToolPipeline::ReloadDefaultTools(
+    std::optional<std::vector<std::string>> defaults) {
+  impl_->selection.Reload(std::move(defaults));
 }
-void ToolPipeline::ConfigureToolSelection(const ToolSelectionOptions& options) {
-  impl_->selection = options;
-  impl_->RecomputeActiveTools();
+std::vector<std::string> ToolPipeline::PromotedToolNames() const {
+  return impl_->selection.Promoted();
 }
-void ToolPipeline::ApplyMcpAutoActivation(bool has_deferred_mcp,
-                                          bool respect_allowlist,
-                                          bool auto_enable_codemode) {
-  if (impl_->selection.no_tools ||
-      (respect_allowlist && impl_->selection.no_builtin_tools)) {
-    return;
-  }
-  std::vector<std::string> to_activate;
-  if (has_deferred_mcp) {
-    if (!impl_->IsExcludedBySelection("tool_search") &&
-        !impl_->IsExcludedByCliTools("tool_search", respect_allowlist)) {
-      to_activate.emplace_back("tool_search");
-    }
-    if (!impl_->IsExcludedBySelection("tool_call") &&
-        !impl_->IsExcludedByCliTools("tool_call", respect_allowlist)) {
-      to_activate.emplace_back("tool_call");
-    }
-  }
-  if (auto_enable_codemode && !impl_->IsExcludedBySelection("codemode") &&
-      !impl_->IsExcludedByCliTools("codemode", respect_allowlist)) {
-    to_activate.emplace_back("codemode");
-  }
-  if (!to_activate.empty()) {
-    (void)impl_->ActivateTools(to_activate);
-  }
+void ToolPipeline::ResetToolSelection() { impl_->selection.Reset(); }
+void ToolPipeline::RestoreToolSelection(const ToolSelectionState& state) {
+  impl_->selection.Restore(state);
+}
+bool ToolPipeline::ScriptOnlyMode() const {
+  return impl_->selection.ScriptOnlyMode();
+}
+bool ToolPipeline::CanReachTool(std::string_view name) const {
+  const auto* tool = impl_->FindDynamic(name);
+  if (!tool) return false;
+  const auto& selection = impl_->selection;
+  return selection.CanDeclareDirectly(name, tool->exposure) ||
+         (selection.Active("codemode") &&
+          selection.Check(name, tool->exposure, detail::CallRoute::kScript)) ||
+         (selection.Active("tool_search") && selection.Searchable(*tool));
+}
+void ToolPipeline::SuspendTool(std::string_view name) {
+  impl_->selection.Remove(name, true);
 }
 
 Status ToolPipeline::RegisterTool(DynamicTool tool) {
@@ -811,66 +611,23 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
   PIKE_TRY(detail::ValidateDynamicParametersSchema(
       tool.schema.name, tool.schema.parameters_json));
 
-  const std::string name = tool.schema.name;
-  const ToolExposure exposure = tool.exposure;
-  impl_->dynamic_tools.push_back(
-      std::make_unique<DynamicTool>(std::move(tool)));
-
-  if (exposure != ToolExposure::kHidden &&
-      exposure != ToolExposure::kCodemode && !impl_->selection.no_tools &&
-      !impl_->IsExcludedBySelection(name)) {
-    bool should_activate = (exposure == ToolExposure::kDirect);
-    if (const auto& cli_opt = impl_->selection.cli_tools;
-        cli_opt.has_value() && !cli_opt->empty()) {
-      const auto& cli = *cli_opt;
-      if (!CliAllModifiers(cli)) {
-        const bool mentions_mcp = std::any_of(
-            cli.begin(), cli.end(),
-            [](const std::string& e) { return e.starts_with("mcp__"); });
-        if (CliMatchesPositive(cli, name)) {
-          should_activate = true;
-        } else if (mentions_mcp || !detail::IsMcpToolName(name)) {
-          should_activate = false;
-        }
-      }
-      ApplyCliModifierOverrides(cli, name, should_activate);
-    }
-    if (should_activate && !impl_->IsActiveTool(name)) {
-      impl_->active_tools.push_back(name);
-    }
-  }
+  impl_->selection.Register(std::move(tool));
   return Ok();
 }
 
 bool ToolPipeline::UnregisterTool(std::string_view name) {
-  for (auto it = impl_->dynamic_tools.begin(); it != impl_->dynamic_tools.end();
-       ++it) {
-    if ((*it)->schema.name == name) {
-      impl_->dynamic_tools.erase(it);
-      std::erase(impl_->active_tools, name);
-      return true;
-    }
-  }
-  return false;
+  return impl_->selection.Remove(name);
 }
-
 bool ToolPipeline::UpdateToolExposure(std::string_view name,
                                       ToolExposure exposure) {
-  DynamicTool* entry = impl_->FindDynamicMutable(name);
-  if (entry == nullptr) return false;
-  entry->exposure = exposure;
-  if (exposure == ToolExposure::kDirect && !impl_->selection.no_tools &&
-      !impl_->IsExcludedBySelection(name)) {
-    if (!impl_->IsActiveTool(name)) impl_->active_tools.emplace_back(name);
-  } else {
-    std::erase(impl_->active_tools, name);
-  }
-  return true;
+  return impl_->selection.Update(name, exposure);
 }
-
+bool ToolPipeline::MayDeclareMcpTools(const McpServerDefinition& server) const {
+  return impl_->selection.MayDeclareMcpTools(server);
+}
 bool ToolPipeline::HasTool(std::string_view name) const {
-  return impl_->FindBuiltin(name) != nullptr ||
-         impl_->FindDynamic(name) != nullptr;
+  return impl_->selection.Registered(name) &&
+         (impl_->FindBuiltin(name) || impl_->FindDynamic(name));
 }
 
 pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,

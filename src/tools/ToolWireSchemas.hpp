@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -212,7 +213,8 @@ struct ApprovedTarget {
 struct ValidatedCall {
   ToolCallRequest request;
   const ToolSpec* spec{nullptr};
-  const DynamicTool* dynamic{nullptr};
+  // Pin the definition whose arguments and approval were checked.
+  std::shared_ptr<const DynamicTool> dynamic{};
   ValidatedArgs args{ReadArgs{}};
   bool read_only{false};
   std::string resolved_path{};

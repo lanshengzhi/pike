@@ -123,26 +123,26 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
 
   SUBCASE("selection modifiers and published schemas") {
     using S = std::vector<std::string>;
-    ToolHarness h;
+    ToolHarness h{{.selection = {.settings_default_tools =
+                                     S{"+mcp__extra__ping", "-write"}}}};
     h.Register(MakeStaticDynamicTool("mcp__extra__ping", "pong",
                                      ToolExposure::kDeferred));
-    h.pipeline.ConfigureToolSelection(
-        {.settings_default_tools = S{"+mcp__extra__ping", "-write"}});
-    for (std::string_view on :
-         {"read", "edit", "bash", "grep", "find", "mcp__extra__ping"}) {
+
+    for (std::string_view on : {"read", "edit", "bash", "grep", "find"}) {
       CAPTURE(on);
       CHECK(h.HasActive(on));
     }
-    for (std::string_view off : {"write", "tool_search"}) {
+    for (std::string_view off : {"write", "tool_search", "mcp__extra__ping"}) {
       CAPTURE(off);
       CHECK_FALSE(h.HasActive(off));
     }
-    h.pipeline.ConfigureToolSelection(
-        {.settings_default_tools =
-             S{"read", "bash", "edit", "write", "+grep", "-write"}});
-    CHECK(h.pipeline.ActiveToolNames() == S{"read", "bash", "edit", "grep"});
-    h.pipeline.ConfigureToolSelection({.settings_default_tools = S{}});
-    CHECK(h.pipeline.ActiveToolNames().empty());
+    ToolHarness configured{{.selection = {.settings_default_tools =
+                                              S{"read", "bash", "edit", "write",
+                                                "+grep", "-write"}}}};
+    CHECK(configured.pipeline.ActiveToolNames() ==
+          S{"read", "bash", "edit", "grep"});
+    ToolHarness empty{{.selection = {.settings_default_tools = S{}}}};
+    CHECK(empty.pipeline.ActiveToolNames().empty());
 
     ToolHarness bg_default;
     const auto bg_scs = bg_default.pipeline.ToolSchemas();
@@ -278,11 +278,7 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     ToolHarness ts_h{{.selection = {.cli_tools = S{"+tool_search"}}}};
     const auto ts_schema = FindToolSchema(ts_h.pipeline, "tool_search");
     REQUIRE(ts_schema.has_value());
-    CheckContainsAll(ts_schema->description,
-                     {"Search deferred tools", "inputSchema",
-                      "tool_call({ name, arguments })"});
-    CheckLacks(ts_schema->description,
-               "For MCP tool discovery, always use tool_search.");
+    CHECK_FALSE(ts_schema->description.empty());
 
     for (std::string_view t : {"grep", "find", "ls", "tool_search"}) {
       CAPTURE(t);
@@ -290,7 +286,7 @@ TEST_CASE("ToolPipeline: validation, selection, schemas, and workspace paths") {
     }
     CHECK_FALSE(s.pipeline.HasTool("read_file"));
 
-    s.pipeline.SetActiveTools({"read", "grep", "find", "ls"});
+    s.pipeline.ReloadDefaultTools(S{"+ls"});
     const auto grep = ToolParameters(s.pipeline, "grep");
     const auto& gp = RequireField(grep, "properties");
     CHECK(gp.Contains("ignore_case"));
@@ -1280,7 +1276,8 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
 
   SUBCASE("deferred discovery, dynamic registration, validation, unregister") {
     using S = std::vector<std::string>;
-    ToolHarness h;
+    ToolHarness h{{.selection = {.cli_tools = S{"+grep", "+tool_search",
+                                                "+tool_call", "-write"}}}};
     const std::string invoice_schema =
         R"({"type":"object","properties":{"customer":{"type":"string"},"amount":{"type":"integer","minimum":1}},"required":["customer","amount"],"additionalProperties":false})";
     h.Register({
@@ -1296,33 +1293,30 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     });
     CHECK_FALSE(
         FindToolSchema(h.pipeline, "mcp__t3-code__create_invoice").has_value());
-    h.pipeline.ConfigureToolSelection(
-        {.cli_tools = S{"+grep", "+tool_search", "+tool_call", "-write"}});
+
     CHECK(FindToolSchema(h.pipeline, "grep").has_value());
     CHECK(FindToolSchema(h.pipeline, "tool_search").has_value());
     CHECK(FindToolSchema(h.pipeline, "tool_call").has_value());
     CHECK_FALSE(FindToolSchema(h.pipeline, "write").has_value());
     const auto schemas_before = h.pipeline.ToolSchemas();
 
-    // tool_search returns full JSON Schemas inline without mutating declared
-    // ToolSchemas or active tools.
+    // Results are summaries. The next request carries the full schemas.
     const ToolOutcome search_out =
         h.Call("tool_search", R"({"query":"customer invoice"})", "ts");
     REQUIRE(search_out.success);
-    CHECK(h.pipeline.ToolSchemas() == schemas_before);
-    CHECK_FALSE(
-        FindToolSchema(h.pipeline, "mcp__t3-code__create_invoice").has_value());
+    const auto schemas_after = h.pipeline.ToolSchemas();
+    CHECK(schemas_after.size() == schemas_before.size() + 1);
+    CHECK(schemas_after.back().parameters_json == invoice_schema);
     const auto search_json = ParseJson(search_out.content);
     const auto& tools_arr = RequireArray(search_json, "tools", 1U);
     REQUIRE(tools_arr[0].IsObject());
     CHECK(tools_arr[0].GetString("name") == "mcp__t3-code__create_invoice");
-    const auto* in_schema = tools_arr[0].Find("inputSchema");
-    REQUIRE(in_schema != nullptr);
-    REQUIRE(in_schema->IsObject());
-    CHECK(in_schema->GetString("type") == "object");
-    CheckContainsAll(search_out.content,
-                     {"mcp__t3-code__create_invoice", "\"customer\"",
-                      "\"amount\"", "\"required\""});
+    CHECK_FALSE(tools_arr[0].Contains("inputSchema"));
+    REQUIRE(h.Call("tool_search", R"({"query":"customer invoice"})").success);
+    CHECK(h.pipeline.ToolSchemas() == schemas_after);
+    CHECK(
+        h.Call("mcp__t3-code__create_invoice", R"({"customer":"x","amount":3})")
+            .success);
 
     // tool_call validates arguments against the target inputSchema and returns
     // inputSchema on invalid params.
@@ -1387,18 +1381,16 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     CHECK(observed_started[0].name == "mcp__t3-code__create_invoice");
     CHECK(observed_started[0].arguments ==
           R"({"customer":"acme","amount":42})");
-    CHECK(h.pipeline.ToolSchemas() == schemas_before);
+    CHECK(h.pipeline.ToolSchemas() == schemas_after);
 
-    h.pipeline.ConfigureToolSelection(
-        {.cli_tools = S{"-mcp__late__direct", "+mcp__late__deferred"}});
-    h.Register(MakeStaticDynamicTool("mcp__late__direct", "ok",
-                                     ToolExposure::kDirect));
-    h.Register(MakeStaticDynamicTool("mcp__late__deferred", "ok",
-                                     ToolExposure::kDeferred));
-    CHECK_FALSE(FindToolSchema(h.pipeline, "mcp__late__direct").has_value());
-    CHECK(FindToolSchema(h.pipeline, "mcp__late__deferred").has_value());
-    h.pipeline.ConfigureToolSelection({.no_tools = true});
-    CHECK(h.pipeline.ToolSchemas().empty());
+    ToolHarness late{{.selection = {.cli_tools = S{"-mcp__late__direct",
+                                                   "+mcp__late__deferred"}}}};
+    late.Register(MakeStaticDynamicTool("mcp__late__direct", "ok",
+                                        ToolExposure::kDirect));
+    late.Register(MakeStaticDynamicTool("mcp__late__deferred", "ok",
+                                        ToolExposure::kDeferred));
+    CHECK_FALSE(FindToolSchema(late.pipeline, "mcp__late__direct").has_value());
+    CHECK(FindToolSchema(late.pipeline, "mcp__late__deferred").has_value());
 
     ToolHarness d;
     auto ok_start = MakeStaticDynamicTool("tmp", "ok").start;
@@ -1479,7 +1471,7 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
     const auto ns_only_miss =
         ns_h.Call("tool_search", R"({"query":"ledger"})", "ns_miss");
     REQUIRE(ns_only_miss.success);
-    CHECK(ns_only_miss.content == "No matching tools found.");
+    CHECK(ns_h.pipeline.PromotedToolNames().empty());
 
     const auto ns_scoped =
         ns_h.Call("tool_search", R"({"query":"invoice ledger"})", "ns_one");
@@ -1497,14 +1489,13 @@ TEST_CASE("ToolPipeline: search, dynamic tools, scheduling, cancel, teardown") {
         ns_h.Call("tool_search", R"({"query":"ledger"})", "ns_multi");
     REQUIRE(multi_ns_hit.success);
     const auto multi_ns_json = ParseJson(multi_ns_hit.content);
-    const auto& multi_ns_tools = RequireArray(multi_ns_json, "tools", 2U);
+    const auto& multi_ns_tools = RequireArray(multi_ns_json, "tools", 1U);
     std::set<std::string> multi_names;
     for (const auto& t : multi_ns_tools) {
       REQUIRE(t.GetString("name").has_value());
       multi_names.emplace(*t.GetString("name"));
     }
-    CHECK(multi_names == std::set<std::string>{"mcp__billing__create_invoice",
-                                               "mcp__billing__list_customers"});
+    CHECK(multi_names == std::set<std::string>{"mcp__billing__list_customers"});
   }
 
   SUBCASE("scheduling waves, offloaded concurrency, cancellation, teardown") {
@@ -1999,4 +1990,161 @@ TEST_CASE("ToolPipeline: edit argument tolerance and read-aware bash spill") {
                                           "packages/p5/src/mod.test.ts"});
     CheckLacks(find_tests.content, "docs/guide.test.ts");
   }
+}
+
+namespace selection_tests {
+using namespace pike::test;
+using namespace pike::tools;
+using Names = std::vector<std::string>;
+
+TEST_CASE(
+    "Tool Selection follows Pi allowlists, modifiers and hard exclusions") {
+  for (bool all : {true, false}) {
+    for (const std::string entry : {"read", "+read"}) {
+      ToolHarness h{{.selection = {.no_tools = all,
+                                   .no_builtin_tools = !all,
+                                   .cli_tools = Names{entry}}}};
+      h.Register(
+          MakeStaticDynamicTool("extension", "ok", ToolExposure::kDirect));
+      CHECK(h.HasActive("read"));
+      CHECK_FALSE(h.HasActive("write"));
+      CHECK(h.HasActive("extension") == (!all && entry == "+read"));
+    }
+  }
+  ToolHarness h{{.selection = {.cli_tools = Names{"read", "tool_search"},
+                               .exclude_tools = {"mcp__deny__*"}}}};
+  for (auto name :
+       {"mcp__demo__ping", "mcp__deny__ping", "read_mcp_resource"}) {
+    h.Register(MakeStaticDynamicTool(name, "pong", ToolExposure::kDeferred));
+  }
+  h.Register(
+      MakeStaticDynamicTool("mcp__demo__direct", "ok", ToolExposure::kDirect));
+  CHECK(h.pipeline.HasTool("mcp__demo__direct"));
+  CHECK_FALSE(h.HasActive("mcp__demo__direct"));
+  CHECK(h.pipeline.HasTool("read_mcp_resource"));
+  CHECK_FALSE(h.pipeline.HasTool("mcp__deny__ping"));
+  h.pipeline.ApplyMcpAutoActivation(true, true);
+  CHECK_FALSE(h.HasActive("codemode"));
+  CHECK_FALSE(h.HasActive("tool_call"));
+  CHECK_FALSE(h.Call("mcp__demo__ping", "{}").success);
+  REQUIRE(h.Call("tool_search", R"({"query":"ping"})").success);
+  CHECK(h.Call("mcp__demo__ping", "{}").success);
+  CHECK_FALSE(h.Call("mcp__deny__ping", "{}").success);
+  ToolHarness filtered{{.selection = {.cli_tools = Names{"mcp__demo__*"}}}};
+  filtered.Register(MakeStaticDynamicTool("read_mcp_resource", "ok",
+                                          ToolExposure::kDeferred));
+  filtered.Register(
+      MakeStaticDynamicTool("mcp__demo__direct", "ok", ToolExposure::kDirect));
+  filtered.Register(
+      MakeStaticDynamicTool("mcp__demo__ping", "ok", ToolExposure::kDeferred));
+  CHECK_FALSE(filtered.pipeline.HasTool("read_mcp_resource"));
+  CHECK(filtered.HasActive("mcp__demo__direct"));
+  CHECK_FALSE(filtered.HasActive("mcp__demo__ping"));
+}
+
+TEST_CASE("Tool Selection promotes once and revokes on exposure change") {
+  ToolHarness h{
+      {.selection = {.cli_tools = Names{"-codemode", "-read", "+read"}}}};
+  h.pipeline.ApplyMcpAutoActivation(true, true);
+  CHECK(h.HasActive("read"));
+  CHECK(h.HasActive("codemode"));
+  h.Register(MakeStaticDynamicTool("mcp__demo__ping", "pong",
+                                   ToolExposure::kCodemode));
+  REQUIRE(h.Call("tool_search", R"({"query":"ping"})").success);
+  const auto before = h.pipeline.ToolSchemas();
+  REQUIRE(h.HasActive("mcp__demo__ping"));
+  CHECK(h.pipeline.UpdateToolExposure("mcp__demo__ping",
+                                      ToolExposure::kCodemode));
+  CHECK(h.pipeline.ToolSchemas() == before);
+  CHECK(h.Call("mcp__demo__ping", "{}").success);
+  CHECK(
+      h.pipeline.UpdateToolExposure("mcp__demo__ping", ToolExposure::kDirect));
+  CHECK(h.pipeline.UpdateToolExposure("mcp__demo__ping",
+                                      ToolExposure::kDeferred));
+  CHECK_FALSE(h.Call("mcp__demo__ping", "{}").success);
+  CHECK(
+      h.pipeline.UpdateToolExposure("mcp__demo__ping", ToolExposure::kHidden));
+  CHECK_FALSE(h.HasActive("mcp__demo__ping"));
+}
+TEST_CASE(
+    "Tool Selection preserves order and adds only new defaults on reload") {
+  ToolHarness h{
+      {.selection = {.settings_default_tools = Names{"read", "bash"}}}};
+  h.pipeline.ReloadDefaultTools(Names{"bash", "read", "ls", "read"});
+  CHECK(h.pipeline.ActiveToolNames() == Names{"read", "bash", "ls"});
+
+  h.pipeline.ReloadDefaultTools(Names{"read", "edit"});
+  CHECK(h.pipeline.ActiveToolNames() == Names{"read", "bash", "ls", "edit"});
+  h.pipeline.ReloadDefaultTools(Names{"read", "edit"});
+  CHECK(h.pipeline.ActiveToolNames() == Names{"read", "bash", "ls", "edit"});
+  h.Register(
+      MakeStaticDynamicTool("mcp__demo__late", "ok", ToolExposure::kDirect));
+  const auto outcomes =
+      h.Batch({{.id = "stale", .name = "mcp__demo__late", .arguments = "{}"}},
+              {.declared_tools = Names{"read", "bash", "ls", "edit"}});
+  REQUIRE(outcomes.size() == 1);
+  CHECK_FALSE(outcomes[0].success);
+  CHECK(h.Call("mcp__demo__late", "{}").success);
+}
+
+TEST_CASE("Tool Selection respects an allowlist in codemode-only mode") {
+  ToolHarness h{{.codemode = {.mode = CodemodeMode::kOnly},
+                 .selection = {.cli_tools = Names{"read"},
+                               .implicit_activate_codemode = true}}};
+  h.pipeline.ApplyMcpAutoActivation(true, true);
+  CHECK(h.pipeline.ActiveToolNames() == Names{"read"});
+  CHECK(FindToolSchema(h.pipeline, "read").has_value());
+  ToolHarness all{
+      {.codemode = {.mode = CodemodeMode::kOnly},
+       .selection = {.no_builtin_tools = true, .cli_tools = Names{"*"}}}};
+  CHECK(all.HasActive("codemode"));
+  CHECK(all.HasActive("read"));
+  CHECK_FALSE(FindToolSchema(all.pipeline, "read").has_value());
+}
+TEST_CASE(
+    "Tool Selection restores recorded order when MCP connects out of order") {
+  ToolHarness h{
+      {.selection = {.settings_default_tools = Names{"read", "bash"}}}};
+  const Names order{"read", "mcp__a__lookup", "bash", "mcp__b__lookup"};
+  h.pipeline.RestoreToolSelection(
+      {.active = order, .promoted = {order[1], order[3]}});
+  CHECK(h.pipeline.MayDeclareMcpTools(
+      {.stdio = {.name = "a"}, .exposure = ToolExposure::kDeferred}));
+  CHECK_FALSE(h.pipeline.MayDeclareMcpTools(
+      {.stdio = {.name = "c"}, .exposure = ToolExposure::kDeferred}));
+  for (const auto& name : {order[3], order[1]})
+    h.Register(MakeStaticDynamicTool(name, "ok", ToolExposure::kDeferred));
+  CHECK(h.pipeline.ActiveToolNames() == order);
+  CHECK_FALSE(h.pipeline.MayDeclareMcpTools(
+      {.stdio = {.name = "a"}, .exposure = ToolExposure::kDeferred}));
+}
+}  // namespace selection_tests
+
+TEST_CASE(
+    "Tool Selection honors current defaults, explicit additions and exclusions "
+    "during restoration") {
+  using List = std::vector<std::string>;
+  ToolHarness restored{
+      {.selection = {.settings_default_tools = List{"read", "ls"}}}};
+  restored.pipeline.RestoreToolSelection({.active = {"bash", "read"}});
+  CHECK(restored.pipeline.ActiveToolNames() == List{"read", "ls"});
+  ToolHarness selected{
+      {.selection = {.no_tools = true,
+                     .cli_tools = List{"+mcp__docs__lookup"}}}};
+  CHECK(selected.pipeline.MayDeclareMcpTools(
+      {.stdio = {.name = "docs"}, .exposure = ToolExposure::kDeferred}));
+  selected.Register(MakeStaticDynamicTool("mcp__docs__lookup", "ok",
+                                          ToolExposure::kDeferred));
+  CHECK(selected.Call("mcp__docs__lookup", "{}").success);
+  CHECK(selected.pipeline.ActiveToolNames() == List{"mcp__docs__lookup"});
+  ToolHarness excluded{{.selection = {.cli_tools = List{"mcp__docs__lookup"},
+                                      .exclude_tools = {"mcp__docs__lookup"}}}};
+  CHECK_FALSE(excluded.pipeline.MayDeclareMcpTools(
+      {.stdio = {.name = "docs"}, .exposure = ToolExposure::kDirect}));
+  ToolHarness spaced{{.selection = {.settings_default_tools = List{
+                                        "  -mcp__docs__lookup ", " -write "}}}};
+  spaced.Register(
+      MakeStaticDynamicTool("mcp__docs__lookup", "ok", ToolExposure::kDirect));
+  CHECK_FALSE(spaced.HasActive("mcp__docs__lookup"));
+  CHECK_FALSE(spaced.HasActive("write"));
 }

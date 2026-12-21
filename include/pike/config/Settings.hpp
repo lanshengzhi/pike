@@ -71,6 +71,9 @@ struct ProviderCompatConfig {
   // "" (default "none") | "none" | "anthropic"
   std::string cache_control_format{};
   std::optional<bool> force_adaptive_thinking{};
+  // Responses gateways opt in to "additions" or "changes". Unknown values use
+  // snapshots.
+  std::string tool_updates{};
 
   bool operator==(const ProviderCompatConfig&) const = default;
 };
@@ -278,6 +281,12 @@ struct LoadedSettings {
                                           bool project_trusted);
 
 // Tool modifier helpers (`+name` / `-name`).
+struct ToolModifier {
+  std::string_view name;
+  bool enable;
+};
+[[nodiscard]] std::optional<ToolModifier> ParseToolModifier(
+    std::string_view entry) noexcept;
 [[nodiscard]] bool IsToolModifier(std::string_view entry) noexcept;
 [[nodiscard]] std::vector<std::string> ApplyToolModifiers(
     const std::vector<std::string>& base,

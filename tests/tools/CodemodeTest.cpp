@@ -129,8 +129,6 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     h.Register(MakeStaticDynamicTool("model_only_ctrl", "ok",
                                      ToolExposure::kModelOnly, true,
                                      std::nullopt, "Model-only control tool."));
-    const std::string mo_name = "model_only_ctrl";
-    (void)h.pipeline.ActivateTools(std::span<const std::string>{&mo_name, 1U});
     CHECK(h.HasActive("codemode"));
     const auto sc = FindToolSchema(h.pipeline, "codemode");
     REQUIRE(sc.has_value());
@@ -190,8 +188,6 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
     only_h.Register(
         MakeStaticDynamicTool("model_only_ctrl", "ok", ToolExposure::kModelOnly,
                               true, std::nullopt, "Model-only control tool."));
-    (void)only_h.pipeline.ActivateTools(
-        std::span<const std::string>{&mo_name, 1U});
     CHECK(only_h.HasActive("codemode"));
     const auto only_schemas = only_h.pipeline.ToolSchemas();
     CHECK(FindToolSchema(only_h.pipeline, "codemode").has_value());
@@ -265,8 +261,7 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
               {.exclude_tools = {"codemode"},
                .settings_default_tools = S{"+codemode"}}},
              {"no_builtin_tools", {.no_builtin_tools = true}},
-             {"no_builtin+star",
-              {.no_builtin_tools = true, .cli_tools = S{"*"}}},
+
              {"no_tools", {.no_tools = true}},
              {"cli_minus",
               {.cli_tools = S{"-codemode"},
@@ -795,6 +790,8 @@ TEST_CASE("Codemode: nested bridge, visibility, concurrency, MCP, and bash") {
     CHECK(out.GetBool("errOk") == false);
     CheckAllTrue(out, {"plainIsString", "plainHasWorld", "plainFailIsError"});
     CheckHas(out.GetString("plainFailMsg").value_or(""), "plain-boom");
+    REQUIRE(
+        h.Call("tool_search", R"({"query":"mcp__st__plain_echo"})").success);
     const auto top =
         h.Call("mcp__st__plain_echo", R"({"hello":"top"})", "mcp_top");
     CHECK(top.success);
@@ -2266,18 +2263,20 @@ TEST_CASE(
 
     ToolHarness ch{
         {.codemode = {.mode = CodemodeMode::kOn, .inline_budget = 2000U},
-         .selection = {.implicit_activate_codemode = true}}};
+         .selection = {
+             .cli_tools =
+                 std::vector<std::string>{"+mcp__docs__search", "+tool_search"},
+             .implicit_activate_codemode = true}}};
     register_cm_tool(ch.pipeline, "mcp__docs__search", "mcp__docs",
                      "Documentation search server", "Search project docs");
     register_cm_tool(ch.pipeline, "mcp__docs__get-page", "mcp__docs",
                      "Documentation search server", "Fetch one doc page");
 
-    // Excluded from top-level ToolSchemas(), even if ActivateTools is called.
-    (void)ch.pipeline.ActivateTools(
-        std::array<std::string, 1>{"mcp__docs__search"});
+    // Explicit activation promotes only the requested tool.
     const auto schemas = ch.pipeline.ToolSchemas();
+    CHECK(FindToolSchema(ch.pipeline, "mcp__docs__search").has_value());
     CHECK_FALSE(std::ranges::any_of(schemas, [](const auto& s) {
-      return s.name == "mcp__docs__search" || s.name == "mcp__docs__get-page";
+      return s.name == "mcp__docs__get-page";
     }));
 
     // Listed in RenderCodemodeSection() even in mode == kOn while codemode's
@@ -2320,17 +2319,21 @@ TEST_CASE(
     CHECK(script.GetBool("hasAll") == true);
 
     // Also searchable via tool_search when tool_search is active.
-    (void)ch.pipeline.ActivateTools(std::array<std::string, 1>{"tool_search"});
+
     const auto ts =
         ch.Call("tool_search", R"({"query":"project docs"})", "ts1");
     REQUIRE(ts.success);
-    CheckHas(ts.content, "mcp__docs__search");
+    CheckLacks(ts.content, "mcp__docs__search");
+    CheckHas(ts.content, "mcp__docs__get-page");
 
     // inline_budget = 0 still lists namespaces while omitting inline
     // signatures.
     ToolHarness zch{
         {.codemode = {.mode = CodemodeMode::kOn, .inline_budget = 0U},
-         .selection = {.implicit_activate_codemode = true}}};
+         .selection = {
+             .cli_tools =
+                 std::vector<std::string>{"+mcp__docs__search", "+tool_search"},
+             .implicit_activate_codemode = true}}};
     register_cm_tool(zch.pipeline, "mcp__docs__search", "mcp__docs",
                      "Documentation search server", "Search project docs");
     const std::string zsec = zch.pipeline.RenderCodemodeSection();
@@ -2633,7 +2636,7 @@ TEST_CASE(
 
     // Session tool selection is reflected exactly in the hint.
     ToolHarness restricted{{.selection = {.cli_tools = std::vector<std::string>{
-                                              "+codemode", "read", "grep"}}}};
+                                              "codemode", "read", "grep"}}}};
     const auto r_sub = restricted.Code("await tools.foo();");
     CheckStop(r_sub, ErrorCode::kToolExecutionFailed, "script_error");
     const std::string_view sub_hint = check_single_line_hint(r_sub);

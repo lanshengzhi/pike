@@ -47,6 +47,9 @@ TEST_CASE(
   TempDir ws;
   TempSessionDir sdir;
   ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+  REQUIRE(pipe.RegisterTool(MakeStaticDynamicTool("old_tool", "ok",
+                                                  tools::ToolExposure::kDirect))
+              .has_value());
 
   const std::string edit_path = ws.Path() + "/sample.txt";
   WriteFileWithParents(edit_path, "a\n");
@@ -60,6 +63,7 @@ TEST_CASE(
                      MakeToolCall("c1", "edit", "{\"path\":" + edit_args, 0),
                      BashCall("c2", "printf hello")}),
            TextTurn("done"),
+           TextTurn("changed"),
        }});
   auto c = OpenDurableSession(loop, rt, pipe,
                               SessionOpenSpec::New("html-export", sdir.path()),
@@ -82,6 +86,29 @@ TEST_CASE(
                                   .label = "important"})
               .has_value());
 
+  SUBCASE("branch tool changes export additions and withdrawals") {
+    REQUIRE(pipe.UnregisterTool("old_tool"));
+    pipe.ReloadDefaultTools(std::vector<std::string>{"+ls"});
+    REQUIRE(PromptSync(loop, *c, "new selection").has_value());
+    REQUIRE(c->Submit(ExportSession{}).has_value());
+    REQUIRE(exported.size() == 1);
+    const auto data =
+        ExtractEmbeddedSessionJson(ReadFile(exported[0].output_path));
+    const auto doc = json::ParseDoc(data);
+    REQUIRE(doc.has_value());
+    auto entries = doc->Root().Find("entries").ArrayIter();
+    bool found = false;
+    while (entries.Next()) {
+      const auto msg = entries.Value().Find("message");
+      if (!msg.Find("toolsRemoved").Size()) continue;
+      CHECK(msg.Find("toolsRemoved").Size() == 1);
+      CHECK(msg.Find("toolsRemoved").At(0).GetString("name") == "old_tool");
+      CHECK(msg.Find("toolsAdded").Size() == 1);
+      CHECK(msg.Find("toolsAdded").At(0).GetString("name") == "ls");
+      found = true;
+    }
+    CHECK(found);
+  }
   SUBCASE("empty path writes default HTML in cwd and escapes script tags") {
     REQUIRE(c->Submit(ExportSession{}).has_value());
     REQUIRE(exported.size() == 1);

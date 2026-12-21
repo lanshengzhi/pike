@@ -56,7 +56,7 @@ struct McpServerSnapshot {
   std::string override_path{};
   McpTransport transport{McpTransport::kStdio};
   bool enabled{true};
-  ToolExposure exposure{ToolExposure::kDeferred};
+  ToolExposure exposure{ToolExposure::kCodemode};
   McpServerState state{McpServerState::kDisabled};
   std::size_t tool_count{0};
   std::vector<std::string> tool_names{};
@@ -286,6 +286,7 @@ class McpHost {
   // running MCP clients. Safe to call repeatedly.
   void Stop() noexcept;
 
+  [[nodiscard]] bool HasPendingDeclarations() const;
   [[nodiscard]] std::size_t ServerCount() const noexcept;
   [[nodiscard]] std::size_t ToolCount() const noexcept;
   [[nodiscard]] bool HasTools() const noexcept { return ToolCount() > 0; }

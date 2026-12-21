@@ -98,10 +98,13 @@ Routine `daemon_attach` connections can stay lightweight on `metadata_only` and 
 ## MCP Runtime, Exposure Modes, and Live Transport (`ADR-0005`)
 
 - **Exposure modes**: `McpServerDefinition.exposure` (in `session_spec.explicit_mcp_servers`, `mcp.json`, `manage_mcp` with `action: "set_exposure"`, and `pike mcp add --exposure`) supports:
-  - `"deferred"` (default): discovered via `tool_search` and invoked via genesis-declared `tool_call` without mutating frozen **Session Genesis** **Tool Schemas**.
-  - `"direct"`: declared directly in frozen **Session Genesis** **Tool Schemas**.
-  - `"codemode"`: exposed inside **Script Execution** (auto-activating `codemode` when `auto_enable_codemode` is enabled unless disabled by `--no-tools` or explicit `codemode: "off"`).
-  - `"hidden"`: suppressed from model discovery and declaration.
+  - `"codemode"` is the default. Scripts can call these tools. The MCP host requests `codemode` activation when `auto_enable_codemode` is enabled.
+  - `"deferred"` requests `tool_search` activation. Scripts can also use these tools.
+  - `"direct"` declares selected tools directly.
+  - `"hidden"` disables discovery and invocation.
+- **Selection** accepts either names and `*` patterns or a sequence of exact `+name` and `-name` modifiers in `session_spec.tools`. An allowlist restricts helpers, too. Unless it is empty or includes an `mcp__` entry, indirect MCP tools remain available through permitted helpers. `exclude_tools` blocks registration, discovery and calls across routes.
+- **Search** promotes matching indirect tools for the next request. Mode `only` keeps script-callable tools out of direct declarations while `codemode` is active. Explicitly selected `tool_call` remains available for integration testing.
+- **History** stores `runtime_context_delta` with `kind="tool_selection"` and structured `tool_selection` fields `added`, `removed`, `active` and `promoted`. The original `session_genesis.frozen_tools` stays unchanged. A tool-only delta contributes no text message.
 - **Live server notifications**: `McpHost` handles `notifications/tools/list_changed` via debounced live `tools/list` refresh (re-registering updated server tools in **Tool Pipeline** and projecting updated `mcp_servers` via `mcp_state_updated` without mutating frozen **Session Genesis** declarations) and surfaces `notifications/message` entries as diagnostics.
 - **Streamable HTTP GET SSE and OAuth**: Streamable HTTP **MCP Peers** open an optional persistent `GET` SSE stream (with `Last-Event-ID` reconnect backoff) for asynchronous server notifications and requests. OAuth-protected HTTP servers support RFC 9728 Protected Resource Metadata and RFC 8414 Authorization Server Metadata (with OIDC fallback) auto-discovery, RFC 7591 Dynamic Client Registration (when `client_id` is omitted), RFC 8252 loopback PKCE S256 login, and HTTP `403` `insufficient_scope` step-up re-authorization; non-OAuth host-injected HTTP servers continue to use bidirectional `host_request(mcp_auth_refresh)` on `401`/`403`.
 - **CLI inspection**: `pike mcp list` probes live servers by default; pass `--offline` or `--no-connect` to inspect static configuration without opening connections.

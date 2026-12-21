@@ -312,7 +312,21 @@ struct JsonStruct<pike::session::SessionGenesisRecord> {
     return std::make_tuple(
         Field("frozen_system_prompt", &T::frozen_system_prompt),
         Field("frozen_tools", &T::frozen_tools, {.omit_empty = true}),
+        Field("active_tools", &T::active_tools, {.omit_empty = true}),
+        Field("promoted_tools", &T::promoted_tools, {.omit_empty = true}),
         Field("timestamp_ms", &T::timestamp_ms));
+  }
+};
+
+template <>
+struct JsonStruct<pike::session::ToolSelectionDelta> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::session::ToolSelectionDelta;
+    return std::make_tuple(
+        Field("added", &T::added, {.omit_empty = true}),
+        Field("removed", &T::removed, {.omit_empty = true}),
+        Field("active", &T::active),
+        Field("promoted", &T::promoted, {.omit_empty = true}));
   }
 };
 
@@ -321,6 +335,7 @@ struct JsonStruct<pike::session::RuntimeContextDeltaRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::RuntimeContextDeltaRecord;
     return std::make_tuple(
+        Field("tool_selection", &T::tool_selection, {.omit_empty = true}),
         Field("kind", &T::kind),
         Field("content", &T::content, {.omit_empty = true}),
         Field("details_json", &T::details_json, {.omit_empty = true}),

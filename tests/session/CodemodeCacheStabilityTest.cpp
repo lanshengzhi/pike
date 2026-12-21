@@ -139,19 +139,23 @@ TEST_CASE("Script Execution cache stability: Genesis excludes deferred tools") {
   CHECK(r2[2].tools == req0.tools);
   CHECK(r2[2].cache.routing_key == req0.cache.routing_key);
   CHECK(r2[3].system == req0.system);
-  CHECK(r2[3].tools == req0.tools);
-  CHECK(r2[3].cache.routing_key == req0.cache.routing_key);
-  CHECK(FindSchema(r2[3].tools, "mcp__demo__structured_ok") == nullptr);
+  CHECK(r2[3].tools.size() > req0.tools.size());
+  CHECK(r2[3].tool_prefix_key == req0.cache.routing_key);
+  CHECK(r2[3].cache.routing_key != req0.cache.routing_key);
+  CHECK(FindSchema(r2[3].tools, "mcp__demo__structured_ok") != nullptr);
   CHECK(FindSchema(r2[3].tools, "tool_search") != nullptr);
-  CHECK(FindSchema(r2[3].tools, "tool_call") != nullptr);
+  CHECK(FindSchema(r2[3].tools, "tool_call") == nullptr);
   CHECK(r2[3].cache.cache_system);
   CHECK(r2[3].cache.cache_tools);
   const auto* ts = FindToolRecord(h.coord->Snapshot(), "ts_1");
   REQUIRE(ts != nullptr);
   CHECK(ts->success);
-  CheckContainsAll(ts->content,
-                   {"mcp__demo__structured_ok", "inputSchema", "tool_call"});
-  CHECK(CollectDeltas(h.coord->Snapshot()).empty());
+  CheckHas(ts->content, "mcp__demo__structured_ok");
+  CheckLacks(ts->content, "inputSchema");
+  const auto changes = CollectDeltas(h.coord->Snapshot());
+  REQUIRE(changes.size() == 1);
+  REQUIRE(changes.front().tool_selection.has_value());
+  CHECK_FALSE(changes.front().tool_selection->added.empty());
 }
 
 TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
@@ -198,9 +202,9 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   CHECK(*FindGenesis(h.coord->Snapshot()) == g1);
   CHECK(rt2.system == rt1.system);
   CHECK(rt2a.system == rt1.system);
-  CHECK(rt2.tools == rt1.tools);
-  CHECK(rt2a.tools == rt1.tools);
-  CHECK(rt2.cache.routing_key == rt1.cache.routing_key);
+  CHECK(FindSchema(rt2.tools, "tool_search") != nullptr);
+  CHECK(rt2a.tools == rt2.tools);
+  CHECK(rt2.tool_prefix_key == rt1.cache.routing_key);
   CHECK(FindSchema(rt2.tools, "mcp__srv_deferred__structured_ok") == nullptr);
   REQUIRE(rt2.messages.size() >= 4U);
   CHECK(rt2.messages[0] == rt1.messages[0]);
@@ -220,8 +224,9 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   CHECK(CountGenesis(h.coord->Snapshot()) == 1U);
   CHECK(*FindGenesis(h.coord->Snapshot()) == g1);
   CHECK(rt3.system == rt1.system);
-  CHECK(rt3.tools == rt1.tools);
-  CHECK(rt3.cache.routing_key == rt1.cache.routing_key);
+  CHECK(FindSchema(rt3.tools, "mcp__srv_direct__echo") != nullptr);
+  CHECK(FindSchema(rt3.tools, "tool_search") == nullptr);
+  CHECK(rt3.cache.routing_key != rt1.cache.routing_key);
   CheckPrefixEq(rt2a.messages, rt3.messages);
 
   REQUIRE(::unlink(mj.c_str()) == 0);
@@ -238,7 +243,10 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   CHECK(*cm4 == *FindSchema(g1.frozen_tools, "codemode"));
   CheckPrefixEq(rt3.messages, rt4.messages);
 
-  const auto ds = CollectDeltas(h.coord->Snapshot());
+  auto ds = CollectDeltas(h.coord->Snapshot());
+  CHECK(std::erase_if(ds, [](const auto& d) {
+          return d.tool_selection.has_value();
+        }) == 3);
   REQUIRE(ds.size() == 3U);
   CHECK(ds[0].kind == "resources_reload");
   CheckContainsAll(
@@ -340,6 +348,44 @@ TEST_CASE(
   CHECK(r2[2].tools == req0.tools);
   CHECK(r2[3].system == req0.system);
   CHECK(r2[3].tools == req0.tools);
-  CHECK(CollectDeltas(coord->Snapshot()).empty());
+  const auto changes = CollectDeltas(coord->Snapshot());
+  REQUIRE(changes.size() == 1);
+  REQUIRE(changes.front().tool_selection.has_value());
+  CHECK(changes.front().tool_selection->added.empty());
   coord.reset();
+}
+
+TEST_CASE(
+    "Tool Selection replays a reordered branch without reporting schema "
+    "replacements") {
+  ToolHarness h{{.selection = {.no_builtin_tools = true}}};
+  auto make = [](std::string name) {
+    return MakeStaticDynamicTool(std::move(name), "ok", ToolExposure::kDirect);
+  };
+  h.Register(make("alpha"));
+  h.Register(make("beta"));
+  auto models = ModelRuntime::CreateMock(
+      {.turns = {TextTurn("first"), TextTurn("next"), TextTurn("replay")}});
+  auto coord = OpenInMemorySession(h.loop, models, h.pipeline,
+                                   "selection-order", {.model = "mock-model"});
+  REQUIRE(PromptSync(h.loop, *coord, "first").has_value());
+  REQUIRE(h.pipeline.UnregisterTool("alpha"));
+  h.Register(make("alpha"));
+  REQUIRE(PromptSync(h.loop, *coord, "next").has_value());
+  const auto deltas = CollectDeltas(coord->Snapshot());
+  REQUIRE(deltas.size() == 1U);
+  REQUIRE(deltas[0].tool_selection);
+  const auto& change = *deltas[0].tool_selection;
+  CHECK(change.removed.empty());
+  CHECK(change.added.empty());
+  CHECK(change.active == std::vector<std::string>{"beta", "alpha"});
+  REQUIRE(PromptSync(h.loop, *coord, "replay").has_value());
+  const auto& reqs = models.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 3U);
+  REQUIRE(reqs[1].tools.size() == 2U);
+  CHECK(reqs[1].tools[0].name == "beta");
+  CHECK(reqs[1].tools[1].name == "alpha");
+  CHECK(reqs[1].tools == reqs[2].tools);
+  CHECK(reqs[1].tool_additions.empty());
+  CHECK(CollectDeltas(coord->Snapshot()).size() == 1U);
 }

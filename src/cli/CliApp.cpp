@@ -159,13 +159,14 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
         "Exclude tools from the active set (comma-separated)",
         sp ? &sp->exclude_tools : nullptr),
       v("--codemode-mode", "", "MODE",
-        "Set codemode tool exposure mode: on (default) or only (implicitly "
-        "activates codemode)",
+        "Set codemode tool exposure mode: on (default) or only "
+        "(subject to --tools)",
         o ? &o->codemode_mode_arg : nullptr),
       b("--no-builtin-tools", "-nbt",
-        "Disable built-in tools while keeping MCP/dynamic tools",
+        "Start without built-ins and keep MCP/dynamic tools",
         sp ? &sp->no_builtin_tools : nullptr),
-      b("--no-tools", "-nt", "Disable all tools", sp ? &sp->no_tools : nullptr),
+      b("--no-tools", "-nt", "Start with no tools before applying --tools",
+        sp ? &sp->no_tools : nullptr),
       b("--no-mcp", "", "Disable MCP server loading and tools",
         sp ? &sp->no_mcp : nullptr),
       v("--system-prompt", "", "TEXT|FILE",
@@ -254,6 +255,7 @@ std::vector<std::string_view> SessionConflicts(const RawCliOptions& o,
 
 Status ValidateOptions(RawCliOptions& o,
                        std::optional<pike::ai::ThinkingLevel>& thinking) {
+  PIKE_TRY(pike::tools::ValidateToolList(o.spec.tools));
   if (o.agent_dir && o.agent_dir->empty()) {
     return BadArg("Error: Option '--agent-dir' requires a directory");
   }
@@ -747,7 +749,8 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   plan.agent_warm_prefix_cache = o.warm_cache_flag;
   plan.runtime = {
       .spec = std::move(o.spec),
-      .async_mcp_startup = is_tui || is_host,
+      .async_mcp_startup = true,
+      .strict_mcp_config = plan.action == CliAction::kPrint,
       .prepare_exec_catalog = !is_tui && !is_host,
   };
   plan.prompt_parts = std::move(o.prompt_parts);

@@ -970,13 +970,13 @@ std::vector<ToolMetadataView> CollectCallableToolViews(const ImplT& impl) {
       views.push_back(*view);
     }
   };
-  for (const std::string& name : impl.active_tools) {
+  for (const std::string& name : impl.selection.ActiveNames()) {
     try_add(name);
   }
   for (const detail::ToolSpec& nested : detail::ScriptOnlyToolSpecs()) {
     try_add(nested.name);
   }
-  for (const std::unique_ptr<DynamicTool>& dyn : impl.dynamic_tools) {
+  for (const auto& dyn : impl.selection.Catalog()) {
     if (dyn->exposure == ToolExposure::kDeferred ||
         dyn->exposure == ToolExposure::kCodemode) {
       try_add(dyn->schema.name);
@@ -1781,7 +1781,7 @@ std::string ToolPipeline::Impl::RenderCodemodeSection() const {
   std::vector<ToolMetadataView> codemode_tools;
   std::vector<CodemodeNsInfo> namespaces;
   std::unordered_map<std::string_view, std::size_t> ns_index;
-  for (const std::unique_ptr<DynamicTool>& dyn : dynamic_tools) {
+  for (const auto& dyn : selection.Catalog()) {
     if (dyn->exposure != ToolExposure::kCodemode &&
         dyn->exposure != ToolExposure::kDeferred) {
       continue;
@@ -1815,7 +1815,7 @@ std::string ToolPipeline::Impl::RenderCodemodeSection() const {
       }
     };
     std::unordered_set<std::string_view> added_nested;
-    for (const std::string& name : active_tools) {
+    for (const std::string& name : selection.ActiveNames()) {
       push_inline(name);
       for (const detail::ToolSpec& nested : detail::ScriptOnlyToolSpecs()) {
         if (nested.script_only_parent == name &&
@@ -1856,10 +1856,11 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
     });
   }
   std::vector<std::string> pending_ns;
-  if (pending_namespaces_provider) {
-    pending_ns = pending_namespaces_provider();
-  }
   const auto weak = lifetime.Weak();
+  if (auto provider = pending_namespaces_provider) {
+    pending_ns = provider();
+    if (!weak.Alive()) return {};
+  }
   return codemode::NestedCallHost{
       .callable_tools = std::move(entries),
       .initial_store = std::move(initial_store),
@@ -1937,7 +1938,8 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
           if (on_done) on_done(false);
           return {};
         }
-        return cur->namespace_ready_waiter(ns, std::move(on_done));
+        const auto waiter = cur->namespace_ready_waiter;
+        return waiter(ns, std::move(on_done));
       },
   };
 }

@@ -839,14 +839,10 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .read_only = true,
           .exposure = ToolExposure::kModelOnly,
           .default_active = false,
-          .prompt_snippet =
-              "Search deferred tools and inspect their full input schemas",
-          .description =
-              "Search deferred tools and return matching tools with their full "
-              "JSON `inputSchema` inline. Deferred tools (such as deferred MCP "
-              "server tools) are not declared upfront; use `tool_search` to "
-              "discover them, then invoke any returned tool via "
-              "`tool_call({ name, arguments })`.",
+          .prompt_snippet = "Search deferred tools and activate matches",
+          .description = "Search deferred tools by purpose. Matching tools and "
+                         "their input "
+                         "schemas become available on the next model turn.",
           .parameters_schema = CachedSchema<ToolSearchArgs>(),
       },
       {

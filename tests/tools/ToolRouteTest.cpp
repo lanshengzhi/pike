@@ -207,7 +207,7 @@ TEST_CASE("Tool routes: direct calls honor tool selection and activation") {
   REQUIRE_FALSE(h.HasActive("ls"));
   CheckFail(h.Call("ls", R"({"path":"."})"), ErrorCode::kToolValidationFailed);
   const std::vector<std::string> ls{"ls"};
-  (void)h.pipeline.ActivateTools(ls);
+  h.pipeline.ReloadDefaultTools(ls);
   CHECK(h.Call("ls", R"({"path":"."})").success);
 }
 
@@ -523,7 +523,7 @@ DynamicTool PingTool(std::string name, std::vector<std::string>& runs) {
            .description = "Ping",
            .parameters_json =
                R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]})"},
-      .exposure = ToolExposure::kDeferred,
+      .exposure = ToolExposure::kDirect,
       .read_only = true,
       .start = [name, &runs](const ToolCallRequest& req, auto done) -> AsyncOp {
         runs.push_back(name);
@@ -582,8 +582,7 @@ TEST_CASE("Tool routes: a call waits for its MCP server to connect") {
     for (const bool connects : {true, false}) {
       CAPTURE(RouteName(route));
       CAPTURE(connects);
-      // `tool_call` is activated only once the server is known.
-      ToolHarness h;
+      ToolHarness h{AllRoutesConfig()};
       SlowServer server;
       server.Attach(h);
       std::vector<std::string> runs;
@@ -657,4 +656,69 @@ TEST_CASE("Tool routes: a direct call that waits for a server runs alone") {
     }
     CHECK(runs.empty());
   }
+}
+
+TEST_CASE("Tool Selection binds approval to the validated dynamic definition") {
+  for (const Route route : kSingleCallRoutes) {
+    CAPTURE(RouteName(route));
+    auto cfg = AllRoutesConfig();
+    cfg.execution_policy = ExecutionPolicy::ApprovalRequired();
+    cfg.execution_policy.mcp_read_only = PolicyDisposition::kAsk;
+    ToolHarness h{std::move(cfg)};
+    std::vector<std::string> runs;
+    std::vector<ToolApprovalRequest> prompts;
+    const std::string name = "mcp__sample__ping";
+    auto make_tool = [&](std::vector<std::string>& calls) {
+      auto tool = PingTool(name, calls);
+      tool.mcp_server = "sample";
+      tool.mcp_tool_name = "ping";
+      return tool;
+    };
+    std::vector<std::string> replacement_runs;
+    h.Register(make_tool(runs));
+    h.pipeline.SetApprovalHandler(AcceptingHandler(prompts, [&] {
+      REQUIRE(h.pipeline.UnregisterTool(name));
+      // Only the callback changes. Validation and policy still accept the call.
+      h.Register(make_tool(replacement_runs));
+    }));
+    auto outcome = RunDynamic(h, route, name, R"({"n":1})");
+    CHECK_FALSE(outcome.success);
+    CHECK(prompts.size() == 1);
+    CHECK(runs.empty());
+    CHECK(replacement_runs.empty());
+  }
+}
+
+TEST_CASE("Tool Selection rechecks queued calls before asking for approval") {
+  ToolHarness h{{.codemode = {.mode = CodemodeMode::kOnly},
+                 .selection = {.settings_default_tools =
+                                   std::vector<std::string>{"bash", "write"}},
+                 .execution_policy = ExecutionPolicy::ApprovalRequired()}};
+  std::vector<ToolApprovalRequest> prompts;
+  h.pipeline.SetApprovalHandler(AcceptingHandler(
+      prompts, [&] { h.pipeline.ApplyMcpAutoActivation(false, true); }));
+  const auto out = h.Batch(
+      {{.id = "first", .name = "bash", .arguments = R"({"command":"true"})"},
+       {.id = "queued",
+        .name = "write",
+        .arguments = R"({"path":"out","content":"test"})"}});
+  REQUIRE(out.size() == 2);
+  CheckFail(out[1], ErrorCode::kToolValidationFailed);
+  CHECK_FALSE(std::filesystem::exists(h.Path("out")));
+  REQUIRE(prompts.size() == 1);
+  CHECK(prompts.front().tool_name == "bash");
+}
+
+TEST_CASE("Tool Selection rechecks built-in eligibility after approval") {
+  ToolHarness h{{.codemode = {.mode = CodemodeMode::kOnly},
+                 .selection = {.settings_default_tools =
+                                   std::vector<std::string>{"write"}},
+                 .execution_policy = ExecutionPolicy::ApprovalRequired()}};
+  std::vector<ToolApprovalRequest> prompts;
+  h.pipeline.SetApprovalHandler(AcceptingHandler(
+      prompts, [&] { h.pipeline.ApplyMcpAutoActivation(false, true); }));
+  const auto out = h.Call("write", R"({"path":"out","content":"test"})");
+  CHECK(prompts.size() == 1);
+  CheckFail(out, ErrorCode::kToolValidationFailed);
+  CHECK_FALSE(std::filesystem::exists(h.Path("out")));
 }

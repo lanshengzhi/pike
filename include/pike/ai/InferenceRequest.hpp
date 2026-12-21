@@ -109,6 +109,7 @@ struct SamplingParameters {
 
 // Declarative wire-compatibility overrides resolved from provider/model config
 // and threaded into protocol adapters.
+enum class ToolUpdateMode { kSnapshot, kAdditions, kChanges };
 struct ProviderCompat {
   // "" (default) | "max_tokens" | "max_completion_tokens"
   std::string max_tokens_field{};
@@ -121,6 +122,9 @@ struct ProviderCompat {
   // "" (default "none") | "none" | "anthropic"
   std::string cache_control_format{};
   std::optional<bool> force_adaptive_thinking{};
+  // Responses gateways opt in to "additions" or "changes". Unknown values use
+  // snapshots.
+  std::optional<ToolUpdateMode> tool_updates{};
 
   bool operator==(const ProviderCompat&) const = default;
 };
@@ -128,6 +132,8 @@ struct ProviderCompat {
 [[nodiscard]] inline ProviderCompat MergeProviderCompat(
     const ProviderCompat& base, const ProviderCompat& override_compat) {
   ProviderCompat out = base;
+  if (override_compat.tool_updates)
+    out.tool_updates = override_compat.tool_updates;
   if (!override_compat.max_tokens_field.empty()) {
     out.max_tokens_field = override_compat.max_tokens_field;
   }
@@ -193,6 +199,23 @@ struct InferenceRequest {
   SamplingParameters sampling{};
   // Tool descriptors advertised for this request; empty when tool-less.
   std::vector<ToolSchema> tools{};
+  // Consecutive suffixes of tools, anchored before the indicated message.
+  // A removal or redefinition folds previous changes into the base snapshot.
+  struct ToolAddition {
+    std::size_t message_index{};
+    std::size_t first_tool{};
+    bool operator==(const ToolAddition&) const = default;
+  };
+  std::vector<ToolAddition> tool_additions{};
+  std::string tool_prefix_key{};
+  // Native changes require the original declarations, including withdrawals.
+  struct ToolChange {
+    std::size_t message_index{};
+    std::vector<ToolSchema> added{};
+    std::vector<std::string> removed{};
+  };
+  std::vector<ToolSchema> initial_tools{};
+  std::vector<ToolChange> tool_changes{};
   // Unified thinking level clamped against the routed model's capabilities.
   ThinkingLevel thinking{ThinkingLevel::kOff};
   // Optional token-budget overrides for budget-based reasoning models.

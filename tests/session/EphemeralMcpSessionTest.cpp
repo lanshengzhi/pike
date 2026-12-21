@@ -297,7 +297,7 @@ TEST_CASE(
     CHECK(has_schema("mcp__t3-code__echo"));
     CHECK_FALSE(has_schema("mcp__t3-code__fail_tool"));
     CHECK(has_schema("tool_search"));
-    CHECK(has_schema("tool_call"));
+    CHECK_FALSE(has_schema("tool_call"));
 
     // Verify mcp.json files were untouched and JSONL v4 has zero secret leaks.
     CHECK(*ReadFileToString(user_mcp_path) == user_mcp_json);
@@ -579,6 +579,7 @@ TEST_CASE(
   SessionChannel::Options opts;
   opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
   opts.spec.session_id = "ephem-reconcile";
+  opts.spec.tools = {"+tool_call"};
   opts.spec.cwd = ws;
   opts.spec.mcp_mode = SessionMcpMode::kExplicitOnly;
   opts.spec.explicit_mcp_servers = {
@@ -835,6 +836,7 @@ TEST_CASE(
   SessionChannel::Options opts;
   opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
   opts.spec.session_id = "ephem-auth-refresh";
+  opts.spec.tools = {"+tool_call"};
   opts.spec.cwd = ws;
   opts.spec.mcp_mode = SessionMcpMode::kExplicitOnly;
   opts.spec.explicit_mcp_servers = {make_t3()};
@@ -1104,6 +1106,7 @@ TEST_CASE(
   SessionChannel::Options opts;
   opts.spec.session_mode = SessionOpenSpec::Mode::kInMemory;
   opts.spec.session_id = "trust-preserve-t3";
+  opts.spec.tools = {"+tool_call"};
   opts.spec.cwd = ws;
   opts.async_mcp_startup = true;
   opts.spec.mcp_mode = SessionMcpMode::kDiscoverConfig;

@@ -197,7 +197,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     REQUIRE(js.has_value());
     CHECK(js->action == CliAction::kPrint);
     CHECK(js->json_mode);
-    CHECK_FALSE(js->runtime.async_mcp_startup);
+    CHECK(js->runtime.async_mcp_startup);
     auto host = Parse({"pike", "--mode", "host"}, tty);
     REQUIRE(host.has_value());
     CHECK(host->action == CliAction::kHost);
@@ -209,7 +209,10 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
     REQUIRE(agents.has_value());
     CHECK(agents->action == CliAction::kAgents);
     CHECK(agents->agent_max_concurrency == 3U);
-    CHECK_FALSE(agents->runtime.async_mcp_startup);
+    CHECK(agents->runtime.async_mcp_startup);
+    CHECK_FALSE(
+        Parse({"pike", "--tools", "read,+bash", "hi"}, tty).has_value());
+    CHECK_FALSE(Parse({"pike", "--tools", "-mcp__*", "hi"}, tty).has_value());
 
     auto lm1 =
         Parse({"pike", "--list-models", "sonnet"}, {.env_offline = "TRUE"});

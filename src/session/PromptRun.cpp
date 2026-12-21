@@ -502,6 +502,10 @@ struct SessionCoordinator::Impl::PromptRun
   std::optional<SessionGenesisRecord> pending_genesis{};
   std::vector<pike::config::SystemPromptSection> pending_genesis_sections{};
   std::optional<RuntimeContextDeltaRecord> pending_delta{};
+  std::optional<RuntimeContextDeltaRecord> pending_tools{};
+  // Branch switching is disallowed during a run. Fold changes as they commit
+  // so a multi-step turn does not rescan the lineage after every tool batch.
+  detail::BranchTools committed_tools{};
   std::vector<pike::config::SystemPromptSection> pending_delta_sections{};
   bool prompt_pending{false};
   bool prompt_committed{false};
@@ -551,6 +555,7 @@ struct SessionCoordinator::Impl::PromptRun
       delta_slot = batch.size();
       batch.push_back(*pending_delta);
     }
+    if (pending_tools) batch.push_back(*pending_tools);
     const bool records_thinking = host.settings.ThinkingUnrecorded();
     if (records_thinking) {
       batch.push_back(host.settings.ThinkingRecord());
@@ -565,6 +570,8 @@ struct SessionCoordinator::Impl::PromptRun
     }
     PIKE_ASSIGN_OR_RETURN(auto ids, host.CommitRecords(batch, turn_id));
     committed_records += ids.size();
+    for (const auto& record : batch) committed_tools.Fold(record);
+    pending_tools.reset();
     if (includes_prompt) {
       prompt_pending = false;
       prompt_committed = true;
@@ -630,8 +637,10 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   void StagePrefixRecords(Host& host) {
+    committed_tools = {};
     pending_genesis.reset();
     pending_genesis_sections.clear();
+    pending_tools.reset();
     pending_delta.reset();
     pending_delta_sections.clear();
 
@@ -642,15 +651,18 @@ struct SessionCoordinator::Impl::PromptRun
       if (!entry) {
         continue;
       }
+      committed_tools.Fold(*entry->record);
       if (const auto* g =
               std::get_if<SessionGenesisRecord>(entry->record.get());
           g && !genesis) {
         genesis = g;
+
         latest_system = g->frozen_system_prompt;
       } else if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
                      entry->record.get());
-                 d && d->kind == "resources_reload" && !d->content.empty()) {
-        latest_system = d->content;
+                 d) {
+        if (d->kind == "resources_reload" && !d->content.empty())
+          latest_system = d->content;
       }
     }
 
@@ -665,7 +677,11 @@ struct SessionCoordinator::Impl::PromptRun
           .frozen_system_prompt = effective_system,
           .frozen_tools = host.pipeline.ToolSchemas(),
           .timestamp_ms = detail::NowMs(),
+          .promoted_tools = host.pipeline.PromotedToolNames(),
       };
+      const auto active = host.pipeline.ActiveToolNames();
+      if (active.size() != pending_genesis->frozen_tools.size())
+        pending_genesis->active_tools = active;
       return;
     }
 
@@ -705,6 +721,7 @@ struct SessionCoordinator::Impl::PromptRun
     if (pending_delta) {
       extra.push_back(*pending_delta);
     }
+    if (pending_tools) extra.push_back(*pending_tools);
     if (prompt_pending && prompt_record) {
       extra.push_back(*prompt_record);
     }
@@ -1116,8 +1133,12 @@ struct SessionCoordinator::Impl::PromptRun
     if (!host || finished) {
       co_return false;
     }
+    auto context = host->BeginToolBatch();
+    auto& declared = context.declared_tools.emplace();
+    for (const auto& tool : current_request.tools)
+      declared.push_back(tool.name);
     auto executed = co_await host->pipeline.ExecuteBatch(
-        batch, host->BeginToolBatch(), run_cancel.Token());
+        batch, std::move(context), run_cancel.Token());
     host = host_handle.Get();
     if (!host || finished) {
       co_return false;
@@ -1162,6 +1183,8 @@ struct SessionCoordinator::Impl::PromptRun
         });
       }
     }
+    if (auto change = committed_tools.Diff(host->pipeline))
+      batch_records.push_back(std::move(*change));
     if (const auto st = FlushPendingAndAppend(*host, batch_records); !st) {
       Finish(*host, std::unexpected(st.error()));
       co_return false;
@@ -1227,27 +1250,18 @@ struct SessionCoordinator::Impl::PromptRun
     co_return true;
   }
 
-  static bool HasCommittedGenesis(const Host& host) {
-    for (const HistoryEntry* entry : host.history.ActiveLineage()) {
-      if (entry != nullptr && entry->record != nullptr &&
-          std::holds_alternative<SessionGenesisRecord>(*entry->record)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  pike::Task<bool> AwaitPreGenesisMcpBarrier() {
+  pike::Task<bool> AwaitInitialDeclarations() {
     Host* host = host_handle.Get();
     if (!host || finished) {
       co_return false;
     }
-    if (HasCommittedGenesis(*host) || !host->IsMcpEnabled()) {
+    if (!host->IsMcpEnabled()) {
       co_return true;
     }
     (void)co_await pike::AwaitAsyncOp<pike::Status>(
         [host](std::move_only_function<void(pike::Status)> cb) {
-          return host->WatchMcpStartup(std::move(cb));
+          return host->WatchMcpStartup(std::move(cb),
+                                       /*declarations_only=*/true);
         },
         []() -> pike::Status {
           return pike::Fail(pike::ErrorCode::kCancelled,
@@ -1321,7 +1335,7 @@ struct SessionCoordinator::Impl::PromptRun
   pike::Task<void> RunCoroutine() {
     auto self = shared_from_this();
     (void)self;
-    if (!(co_await AwaitPreGenesisMcpBarrier())) {
+    if (!(co_await AwaitInitialDeclarations())) {
       co_return;
     }
     Host* host = host_handle.Get();
@@ -1361,6 +1375,9 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(*host, std::unexpected(compact_st.error()));
           co_return;
         }
+      }
+      if (!pending_genesis) {
+        pending_tools = committed_tools.Diff(host->pipeline);
       }
       if (!FlushPendingMcpTopologyDeltas(*host) ||
           !(co_await StreamTurnWithRecovery())) {

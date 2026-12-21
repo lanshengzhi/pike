@@ -41,12 +41,23 @@ struct SessionGenesisRecord {
   std::string frozen_system_prompt{};
   std::vector<pike::ai::ToolSchema> frozen_tools{};
   std::int64_t timestamp_ms{0};
+  // Omitted for the usual case where activation equals declaration.
+  std::vector<std::string> active_tools{};
+  std::vector<std::string> promoted_tools{};
   bool operator==(const SessionGenesisRecord&) const = default;
 };
 
-// Append-only mid-session context reminder at the message tail (e.g., `/reload`
-// or background-job wakeup injecting a `<system_reminder>`) without mutating
-// frozen Session Genesis instructions or declared Tool Schemas.
+// Only changed schemas are persisted. Active names retain order and include
+// tools whose direct declarations are suppressed by codemode-only mode.
+struct ToolSelectionDelta {
+  std::vector<pike::ai::ToolSchema> added{};
+  std::vector<std::string> removed{};
+  std::vector<std::string> active{};
+  std::vector<std::string> promoted{};
+  bool operator==(const ToolSelectionDelta&) const = default;
+};
+
+// Append-only context changes. Tool selection has no text reminder.
 struct RuntimeContextDeltaRecord {
   static constexpr std::string_view kKind = "runtime_context_delta";
   std::string kind{};
@@ -55,6 +66,7 @@ struct RuntimeContextDeltaRecord {
   // Optional strictly body-free structured JSON metadata (e.g. BashDetailsWire
   // for background job completions).
   std::string details_json{};
+  std::optional<ToolSelectionDelta> tool_selection{};
   bool operator==(const RuntimeContextDeltaRecord&) const = default;
 };
 

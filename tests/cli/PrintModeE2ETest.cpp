@@ -307,8 +307,17 @@ TEST_CASE("Print mode E2E: tools loop, MCP stdio/HTTP+OAuth, and resources") {
     const auto bad = RunPike(
         {"-p", "hi"}, {"PIKE_PROVIDER=mock", "PIKE_MCP_CONFIG=" + bad_cfg},
         fx.workspace.Path());
-    CHECK(bad.exit_code == 2);
-    CheckHas(bad.stderr_text, "broken");
+    // The missing indirect server cannot block an unrelated model turn.
+    CHECK(bad.exit_code == 0);
+    const auto rejected = RunPike({"-p", "--no-mcp", "--tools", "+", "hi"},
+                                  {"PIKE_PROVIDER=mock"}, fx.workspace.Path());
+    CHECK(rejected.exit_code != 0);
+    CheckHas(rejected.stderr_text, "--tools");
+    WriteFile(bad_cfg, "{invalid");
+    const auto malformed = RunPike(
+        {"-p", "hi"}, {"PIKE_PROVIDER=mock", "PIKE_MCP_CONFIG=" + bad_cfg},
+        fx.workspace.Path());
+    CHECK(malformed.exit_code != 0);
 
     EventLoop loop;
     testing::FakeMcpHttpServer srv{

@@ -480,7 +480,18 @@ void WriteRecordPayload(Writer& w, const ConversationRecord& record,
           w.Field("type", "message");
           w.Key("message");
           w.BeginObject();
-          WriteSystemMessage(w, rec.content, nullptr);
+          const auto* delta =
+              rec.tool_selection ? &*rec.tool_selection : nullptr;
+          WriteSystemMessage(w, rec.content, delta ? &delta->added : nullptr);
+          if (delta && !delta->removed.empty()) {
+            w.BeginArray("toolsRemoved");
+            for (const auto& name : delta->removed) {
+              w.BeginObject();
+              w.Field("name", name);
+              w.EndObject();
+            }
+            w.EndArray();
+          }
           w.EndObject();
         } else if constexpr (std::is_same_v<R, UserPromptRecord>) {
           w.Field("type", "message");
@@ -685,24 +696,29 @@ Result<std::string> ExportSnapshotToHtmlFile(
   const std::string theme_vars =
       BuildThemeVars(theme, &body_bg, &container_bg, &info_bg);
 
-  PIKE_ASSIGN_OR_RETURN(std::string css,
-                        pike::ZlibDecompress(export_html_assets::kTemplateCssZlib));
+  PIKE_ASSIGN_OR_RETURN(
+      std::string css,
+      pike::ZlibDecompress(export_html_assets::kTemplateCssZlib));
   ReplaceAll(css, "{{THEME_VARS}}", theme_vars);
   ReplaceAll(css, "{{BODY_BG}}", body_bg);
   ReplaceAll(css, "{{CONTAINER_BG}}", container_bg);
   ReplaceAll(css, "{{INFO_BG}}", info_bg);
 
-  PIKE_ASSIGN_OR_RETURN(std::string html,
-                        pike::ZlibDecompress(export_html_assets::kTemplateHtmlZlib));
-  PIKE_ASSIGN_OR_RETURN(std::string marked_js,
-                        pike::ZlibDecompress(export_html_assets::kMarkedJsZlib));
+  PIKE_ASSIGN_OR_RETURN(
+      std::string html,
+      pike::ZlibDecompress(export_html_assets::kTemplateHtmlZlib));
+  PIKE_ASSIGN_OR_RETURN(
+      std::string marked_js,
+      pike::ZlibDecompress(export_html_assets::kMarkedJsZlib));
   PIKE_ASSIGN_OR_RETURN(
       std::string marked_cjk_js,
       pike::ZlibDecompress(export_html_assets::kMarkedCjkFriendlyJsZlib));
-  PIKE_ASSIGN_OR_RETURN(std::string highlight_js,
-                        pike::ZlibDecompress(export_html_assets::kHighlightJsZlib));
-  PIKE_ASSIGN_OR_RETURN(std::string template_js,
-                        pike::ZlibDecompress(export_html_assets::kTemplateJsZlib));
+  PIKE_ASSIGN_OR_RETURN(
+      std::string highlight_js,
+      pike::ZlibDecompress(export_html_assets::kHighlightJsZlib));
+  PIKE_ASSIGN_OR_RETURN(
+      std::string template_js,
+      pike::ZlibDecompress(export_html_assets::kTemplateJsZlib));
 
   ReplaceAll(html, "{{CSS}}", css);
   ReplaceAll(html, "{{SESSION_DATA}}", encoded);
