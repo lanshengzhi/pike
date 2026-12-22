@@ -1,6 +1,7 @@
 #include "pike/tools/HookRunner.hpp"
 
 #include "pike/ai/ProviderTypes.hpp"
+#include "pike/config/AgentPaths.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -385,10 +386,60 @@ std::vector<std::string> BuildHookEnvUnset(
   return {keys.begin(), keys.end()};
 }
 
+void AddUniqueSandboxPath(std::vector<std::string>& paths, std::string path) {
+  if (path.empty()) return;
+  if (std::ranges::find(paths, path) == paths.end()) {
+    paths.push_back(std::move(path));
+  }
+}
+
+std::string ResolveSandboxPath(std::string_view raw, std::string_view cwd) {
+  if (!raw.empty() && raw.front() == '/') {
+    return std::string{raw};
+  }
+  return pike::config::ResolvePath(raw, cwd);
+}
+
+// Populates `ProcDriver` sandbox settings from the effective Lifecycle Hook
+// sandbox configuration. When disabled, leaves `cfg.sandbox` at defaults so
+// neither Landlock nor rlimits are applied by `ProcDriver`.
+void ApplyHookSandboxToSpawnConfig(
+    const config::HookDefinition& def, const HookRunRequest& request,
+    pike::ProcDriver::SpawnConfig::SandboxConfig& sandbox) {
+  const config::HookSandboxConfig effective =
+      config::EffectiveHookSandbox(def, request.default_sandbox);
+  if (!effective.enabled) {
+    return;
+  }
+  sandbox.enabled = true;
+  sandbox.max_memory_bytes = effective.max_memory_bytes;
+  sandbox.max_processes = effective.max_processes;
+
+  const std::string& cwd = request.context.cwd;
+  if (!effective.writable_paths.empty()) {
+    // Explicit writable_paths replace default roots (cwd is not implicitly
+    // added); relative entries resolve against the hook event cwd.
+    for (const std::string& raw : effective.writable_paths) {
+      AddUniqueSandboxPath(sandbox.writable_paths,
+                           ResolveSandboxPath(raw, cwd));
+    }
+  } else {
+    AddUniqueSandboxPath(sandbox.writable_paths, ResolveSandboxPath(cwd, cwd));
+    for (const std::string& raw : request.sandbox_writable_roots) {
+      AddUniqueSandboxPath(sandbox.writable_paths,
+                           ResolveSandboxPath(raw, cwd));
+    }
+  }
+  if (effective.allow_tmp) {
+    AddUniqueSandboxPath(sandbox.writable_paths, "/tmp");
+  }
+}
+
 pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
-    const config::HookDefinition& def, HookEventKind event_kind,
-    const HookCommonContext& context, std::string_view tool_name,
+    const config::HookDefinition& def, const HookRunRequest& request,
     const std::vector<std::string>& env_unset) {
+  const HookEventKind event_kind = request.event_kind;
+  const HookCommonContext& context = request.context;
   std::map<std::string, std::string> env_map;
   env_map["PIKE_EVENT"] = std::string{HookEventKindName(event_kind)};
   env_map["PIKE_SESSION_ID"] = context.session_id;
@@ -397,7 +448,7 @@ pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
   env_map["PIKE_HOOK_SOURCE"] = std::string{config::HookSourceName(def.source)};
   env_map["PIKE_HOOK_DEPTH"] = std::to_string(InheritedHookDepth() + 1U);
   if (IsToolHookEvent(event_kind)) {
-    env_map["PIKE_TOOL_NAME"] = std::string{tool_name};
+    env_map["PIKE_TOOL_NAME"] = request.matcher_subject;
   }
   for (const auto& [k, v] : def.env) {
     if (!IsValidHookEnvKey(k) || v.find('\0') != std::string::npos) continue;
@@ -417,6 +468,7 @@ pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
   if (!context.cwd.empty()) cfg.working_directory = context.cwd;
   cfg.env_unset = env_unset;
   for (const auto& [k, v] : env_map) cfg.env_set.emplace_back(k, v);
+  ApplyHookSandboxToSpawnConfig(def, request, cfg.sandbox);
   return cfg;
 }
 
@@ -594,9 +646,10 @@ bool HookRunner::HooksDisabledByDepth() noexcept {
 
 pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
     pike::WeakHandle<Impl> owner, std::string hook_run_id,
-    HookEventKind event_kind, config::HookDefinition def,
-    HookCommonContext context, std::string stdin_line, std::string tool_name,
-    pike::CancelToken token, std::vector<std::string> extra_env_unset) {
+    config::HookDefinition def, const HookRunRequest& request,
+    std::string stdin_line, std::vector<std::string> extra_env_unset) {
+  const HookEventKind event_kind = request.event_kind;
+  const pike::CancelToken token = request.cancel_token;
   const auto start_time = EventLoop::Now();
   if (token.IsCancelled()) {
     co_return MakeCancelledHookOutcome(def, std::move(hook_run_id), 0U);
@@ -632,8 +685,7 @@ pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
   st->stdin_data = std::move(stdin_line);
 
   const std::vector<std::string> env_unset = BuildHookEnvUnset(extra_env_unset);
-  auto spawn_cfg =
-      BuildHookSpawnConfig(def, event_kind, context, tool_name, env_unset);
+  auto spawn_cfg = BuildHookSpawnConfig(def, request, env_unset);
   const std::uint64_t timeout_ms =
       def.timeout_ms > 0U ? def.timeout_ms : std::uint64_t{2000};
 
@@ -804,10 +856,9 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
     }
 
     std::string stdin_line = BuildHookStdinLine(request);
-    HookRunOutcome out = co_await RunOneHookTask(
-        owner, hook_run_id, request.event_kind, def, request.context,
-        std::move(stdin_line), request.matcher_subject, request.cancel_token,
-        extra_env_unset);
+    HookRunOutcome out =
+        co_await RunOneHookTask(owner, hook_run_id, def, request,
+                                std::move(stdin_line), extra_env_unset);
 
     impl = owner.Get();
     if (impl != nullptr) {

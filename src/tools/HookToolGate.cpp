@@ -109,6 +109,10 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
   }
   hreq.context.model = ctx.bash_env.model;
   hreq.context.execution_policy = impl->execution_policy.preset;
+  hreq.default_sandbox = impl->hooks_config->sandbox;
+  // `canonical_roots` is canonical `[cwd, ...extra_roots]` recomputed on every
+  // `SetExecutionPolicy` (never includes read-only `extra_read_roots`).
+  hreq.sandbox_writable_roots = impl->canonical_roots;
   hreq.cancel_token = token;
 
   const std::string tool_name = call.request.name;
