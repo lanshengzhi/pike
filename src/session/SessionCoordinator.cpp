@@ -4451,6 +4451,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
               return Ok();
             }
             pipeline.ClearSessionGrants();
+            if (hook_runner) hook_runner->Shutdown();
             if (weak.Alive()) {
               history.ReleaseLock();
               Publish(SessionClosed{});

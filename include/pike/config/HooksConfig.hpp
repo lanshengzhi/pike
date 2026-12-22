@@ -68,7 +68,9 @@ class HookMatcher {
 
 // Snake_case Wire Struct for a single Lifecycle Hook entry in `hooks.json`.
 // On `hooks.json` wire input `name`, `matcher`, `env`, `timeout_ms`,
-// `on_error`, and `status_message` are optional (`command` is required).
+// `on_error`, `status_message`, and `async` (`is_async` in C++) are optional
+// (`command` is required). `is_async` marks fire-and-forget background hooks
+// with no control effects and no context injection.
 // `LoadHooksConfig` returns resolved entries where defaults and normalization
 // have been applied and provenance + compiled matcher populated:
 //   - `name`: non-empty (defaults to basename of `command[0]`)
@@ -87,6 +89,7 @@ struct HookDefinition {
   std::uint64_t timeout_ms{2000};
   HookErrorPolicy on_error{HookErrorPolicy::kWarn};
   std::string status_message{};
+  bool is_async{false};
 
   // Provenance and compiled state populated by `LoadHooksConfig` (excluded
   // from wire JSON so entries cannot spoof their own trust scope).
@@ -105,6 +108,7 @@ struct HookDefinition {
         Field("timeout_ms", &T::timeout_ms, {.minimum = 1}),
         Field("on_error", &T::on_error),
         Field("status_message", &T::status_message, {.omit_empty = true}),
+        Field("async", &T::is_async),
     };
   }
 

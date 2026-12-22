@@ -185,8 +185,12 @@ struct HookRunRequest {
 // One `HookRunner` per session is shared by `ToolPipeline` and
 // `SessionCoordinator` so `HookStarted`/`HookCompleted` observer patches, the
 // session-lifetime shutdown/cancel domain, and `PIKE_HOOK_DEPTH` handling are
-// uniform across all Lifecycle Hook events. `RunSync` runs matching hooks
-// sequentially and emits `HookStarted`/`HookCompleted` through its observers.
+// uniform across all Lifecycle Hook events. `RunSync` runs matching
+// non-`is_async` hooks sequentially and schedules matching `is_async` hooks
+// fire-and-forget onto a bounded per-session async pool (max 8 concurrent,
+// queued beyond 8) bound to session lifetime, emitting
+// `HookStarted`/`HookCompleted` for both through its observers. Async hook
+// outcomes are never included in `HookRunSummary::outcomes`.
 class HookRunner {
  public:
   using StartedObserver = std::function<void(const HookStarted&)>;
@@ -216,7 +220,11 @@ class HookRunner {
   // recursive Lifecycle Hook loops.
   [[nodiscard]] static bool HooksDisabledByDepth() noexcept;
 
-  // Executes matching synchronous hooks sequentially on `loop`.
+  // Runs matching synchronous (`is_async == false`) hooks sequentially on
+  // `loop` and schedules matching `is_async` hooks fire-and-forget on the
+  // per-session async pool. Returns without waiting for async hooks; async
+  // outcomes are never added to `summary.outcomes`. Bound to session lifetime
+  // (`Shutdown()`), not `request.cancel_token`.
   [[nodiscard]] pike::Task<HookRunSummary> RunSync(HookRunRequest request);
 
  private:
@@ -228,6 +236,10 @@ class HookRunner {
       HookEventKind event_kind, config::HookDefinition def,
       HookCommonContext context, std::string stdin_line, std::string tool_name,
       pike::CancelToken token, std::vector<std::string> extra_env_unset);
+
+  struct AsyncInput;
+  static pike::Task<void> RunAsyncHookTask(pike::WeakHandle<Impl> owner,
+                                           AsyncInput input);
 
   std::unique_ptr<Impl> impl_;
 };

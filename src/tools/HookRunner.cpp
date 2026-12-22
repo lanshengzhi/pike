@@ -1,5 +1,6 @@
 #include "pike/tools/HookRunner.hpp"
 
+#include "HookAsyncPool.hpp"
 #include "pike/ai/ProviderTypes.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/Json.hpp"
@@ -108,14 +109,20 @@ std::string DefaultHookDisplayName(const config::HookDefinition& def) {
   return slash == std::string::npos ? cmd0 : cmd0.substr(slash + 1);
 }
 
-std::string HookCompletedStatusName(const HookRunOutcome& o) {
+// `async_policy` strips control/feedback/context entries and never reports
+// "blocked": fire-and-forget hooks never apply control effects.
+std::string HookCompletedStatusName(const HookRunOutcome& o,
+                                    bool async_policy = false) {
   if (o.cancelled || o.hook_error) return "failed";
-  if (o.decision == HookDecision::kDeny) return "blocked";
-  if (!o.feedback.empty()) return "blocked";
+  if (!async_policy) {
+    if (o.decision == HookDecision::kDeny) return "blocked";
+    if (!o.feedback.empty()) return "blocked";
+  }
   return "completed";
 }
 
-std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o) {
+std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o,
+                                                 bool async_policy = false) {
   std::vector<HookEntry> entries;
   if (o.cancelled) return entries;
   if (o.hook_error && o.error_warned) {
@@ -123,17 +130,33 @@ std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o) {
   } else if (o.hook_error && o.decision == HookDecision::kDeny) {
     entries.push_back(HookEntry{.kind = "error", .text = o.reason});
   }
-  if (!o.hook_error) {
+  if (!async_policy && !o.hook_error) {
     if (o.decision == HookDecision::kDeny && !o.reason.empty()) {
       entries.push_back(HookEntry{.kind = "feedback", .text = o.reason});
     } else if (!o.feedback.empty()) {
       entries.push_back(HookEntry{.kind = "feedback", .text = o.feedback});
     }
+    // Model-visible `context` entries belong in this `!async_policy` block
+    // only: async hooks never inject `additional_context`.
   }
   if (!o.system_message.empty()) {
     entries.push_back(
         HookEntry{.kind = "system_message", .text = o.system_message});
   }
+  return entries;
+}
+
+// Async hooks only surface user-only `system_message` and hook-error
+// visibility entries (`warning` for `warn`, `error` for `deny` on a failed
+// hook, nothing for `ignore`). Control/feedback and `context` entries are
+// filtered defensively so async hooks never project blocking or model-
+// visible context patches regardless of shared entry-builder additions.
+std::vector<HookEntry> BuildAsyncHookCompletedEntries(const HookRunOutcome& o) {
+  std::vector<HookEntry> entries =
+      BuildHookCompletedEntries(o, /*async_policy=*/true);
+  std::erase_if(entries, [](const HookEntry& e) {
+    return e.kind == "context" || e.kind == "feedback";
+  });
   return entries;
 }
 
@@ -540,7 +563,8 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
 }  // namespace
 
 struct HookRunner::Impl {
-  explicit Impl(pike::EventLoop& lp) : loop(lp), procs(lp), lifetime(this) {}
+  explicit Impl(pike::EventLoop& lp)
+      : loop(lp), procs(lp), async_pool(lp), lifetime(this) {}
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
@@ -548,6 +572,7 @@ struct HookRunner::Impl {
 
   pike::EventLoop& loop;
   pike::ProcDriver procs;
+  AsyncHookPool async_pool;
   std::uint64_t next_hook_run_seq{0};
   pike::CancelSource session_cancel{};
   std::vector<std::string> extra_env_unset{};
@@ -561,6 +586,7 @@ struct HookRunner::Impl {
     shutdown = true;
     on_started = {};
     on_completed = {};
+    async_pool.Shutdown();
     session_cancel.Cancel();
     (void)procs.CancelAll();
     lifetime.Invalidate();
@@ -744,6 +770,75 @@ pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
                                    duration_ms);
 }
 
+// Self-contained input for one background (`async: true`) Lifecycle Hook run.
+// Built eagerly on the reactor thread at dispatch time so queued tasks never
+// touch caller-owned callbacks or stack context after `RunSync` returns.
+struct HookRunner::AsyncInput {
+  std::string hook_run_id{};
+  HookEventKind event_kind{HookEventKind::kPreToolUse};
+  config::HookDefinition def{};
+  HookCommonContext context{};
+  std::string stdin_line{};
+  std::string tool_name{};
+  std::string progress_tool_id{};
+  std::vector<std::string> extra_env_unset{};
+};
+
+pike::Task<void> HookRunner::RunAsyncHookTask(pike::WeakHandle<Impl> owner,
+                                              AsyncInput input) {
+  Impl* impl = owner.Get();
+  if (impl == nullptr || impl->shutdown || impl->session_cancel.IsCancelled()) {
+    co_return;
+  }
+  const pike::CancelToken session_tok = impl->session_cancel.Token();
+
+  HookStarted started{};
+  started.hook_run_id = input.hook_run_id;
+  started.event = std::string{HookEventKindName(input.event_kind)};
+  started.tool_call_id = input.progress_tool_id;
+  started.name = DefaultHookDisplayName(input.def);
+  started.source = std::string{config::HookSourceName(input.def.source)};
+  started.status_message = input.def.status_message;
+  started.status = "running";
+  started.duration_ms = 0;
+
+  // Snapshot completion metadata before spawning/suspending.
+  const std::string hook_run_id = input.hook_run_id;
+  const std::string event_name = started.event;
+  const std::string progress_tool_id = input.progress_tool_id;
+  const std::string status_message = input.def.status_message;
+
+  auto on_started = impl->on_started;
+  if (on_started) on_started(started);
+
+  impl = owner.Get();
+  if (impl == nullptr || impl->shutdown || session_tok.IsCancelled()) {
+    co_return;
+  }
+
+  HookRunOutcome out = co_await RunOneHookTask(
+      owner, hook_run_id, input.event_kind, input.def, input.context,
+      std::move(input.stdin_line), input.tool_name, session_tok,
+      std::move(input.extra_env_unset));
+
+  impl = owner.Get();
+  if (impl != nullptr && !impl->shutdown) {
+    HookCompleted completed{};
+    completed.hook_run_id = hook_run_id;
+    completed.event = event_name;
+    completed.tool_call_id = progress_tool_id;
+    completed.name = started.name;
+    completed.source = started.source;
+    completed.status_message = status_message;
+    completed.status = HookCompletedStatusName(out, /*async_policy=*/true);
+    completed.duration_ms = out.duration_ms;
+    completed.entries = BuildAsyncHookCompletedEntries(out);
+    auto on_completed = impl->on_completed;
+    if (on_completed) on_completed(completed);
+  }
+  co_return;
+}
+
 pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
                                                    HookRunRequest request) {
   HookRunSummary summary{};
@@ -758,15 +853,46 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
   }
 
   std::vector<config::HookDefinition> matching;
+  std::vector<config::HookDefinition> async_defs;
   for (const auto& def : request.hooks) {
-    if (def.Matches(request.matcher_subject)) matching.push_back(def);
+    if (!def.Matches(request.matcher_subject)) continue;
+    if (def.is_async) {
+      async_defs.push_back(def);
+    } else {
+      matching.push_back(def);
+    }
   }
-  if (matching.empty()) co_return summary;
+  if (matching.empty() && async_defs.empty()) co_return summary;
 
   std::vector<std::string> extra_env_unset = impl->extra_env_unset;
   for (const auto& key : request.extra_env_unset) {
     extra_env_unset.push_back(key);
   }
+
+  // Fire-and-forget handoff before the sync loop: async hooks never enter
+  // `summary.outcomes`, `on_hook_completed`, or `stop_when`, and bind only to
+  // `session_cancel` (session close), never `request.cancel_token` (Interrupt).
+  for (auto& def : async_defs) {
+    Impl* cur = owner.Get();
+    if (cur == nullptr || cur->shutdown) break;
+    AsyncInput item{};
+    item.hook_run_id = "hook_" + std::to_string(++cur->next_hook_run_seq);
+    item.event_kind = request.event_kind;
+    item.def = std::move(def);
+    item.context = request.context;
+    // Call write_event_fields fresh per hook synchronously on the EventLoop
+    // while the caller's frame/context is guaranteed alive (queued async
+    // tasks must never invoke caller callbacks after RunSync returns).
+    item.stdin_line = BuildHookStdinLine(request);
+    item.tool_name = request.matcher_subject;
+    item.progress_tool_id =
+        IsToolHookEvent(request.event_kind)
+            ? (request.tool_call_id.has_value() ? *request.tool_call_id : "")
+            : std::string{};
+    item.extra_env_unset = extra_env_unset;
+    cur->async_pool.Submit(RunAsyncHookTask(owner, std::move(item)));
+  }
+  if (matching.empty()) co_return summary;
 
   for (const auto& def : matching) {
     Impl* cur = owner.Get();
