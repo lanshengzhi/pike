@@ -83,6 +83,13 @@ struct SessionSpec {
 
   // Project Trust & resources:
   std::optional<bool> project_trust_override{};
+  // Lifecycle Hooks immutable creation settings: `no_hooks` disables all
+  // hooks (takes precedence over `hooks_config_path`); non-empty
+  // `hooks_config_path` selects an explicit hooks.json replacing discovery
+  // and fails session open fast if missing or invalid. Relative
+  // `hooks_config_path` is normalized by `ResolvePathsForWire()`.
+  bool no_hooks{false};
+  std::string hooks_config_path{};
   bool no_context_files{false};
   std::optional<std::string> system_prompt{};
   std::vector<std::string> append_system_prompt{};
@@ -132,6 +139,8 @@ struct SessionSpec {
         Field("execution_policy", &T::execution_policy),
         Field("allow_interactions", &T::allow_interactions),
         Field("project_trust_override", &T::project_trust_override),
+        Field("no_hooks", &T::no_hooks),
+        Field("hooks_config_path", &T::hooks_config_path, {.omit_empty = true}),
         Field("no_context_files", &T::no_context_files),
         Field("system_prompt", &T::system_prompt),
         Field("append_system_prompt", &T::append_system_prompt,
@@ -157,9 +166,10 @@ struct SessionSpec {
     };
   }
 
-  // Resolves relative client-side paths (`cwd`, `session_dir`, `.jsonl`
-  // `session_arg`) against the caller's process cwd before sending a
-  // `SessionSpec` to a Resident Daemon.
+  // Resolves relative client-side paths (`cwd`, `session_dir`, non-empty
+  // `hooks_config_path`, `.jsonl` `session_arg`) against the caller's process
+  // cwd before sending a `SessionSpec` to a Resident Daemon. Idempotent;
+  // empty `hooks_config_path` stays empty.
   [[nodiscard]] SessionSpec ResolvePathsForWire() const;
 
   // Builds the lower-level `SessionOpenSpec` consumed by `SessionCoordinator`.

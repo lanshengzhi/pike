@@ -637,6 +637,7 @@ std::string BuildDaemonPrintRunRequest(const PrintOptions& options,
 std::string BuildDaemonAttachRequest(const HostOptions& options,
                                      std::string_view session_key,
                                      bool defer_snapshot_until_initialize) {
+  const pike::frontend::SessionSpec spec = options.spec.ResolvePathsForWire();
   pike::json::Writer w;
   w.BeginObject();
   w.Field("type", "request");
@@ -649,7 +650,7 @@ std::string BuildDaemonAttachRequest(const HostOptions& options,
                                     options.spec.history_projection));
   w.Field("defer_snapshot_until_initialize", defer_snapshot_until_initialize);
   w.Key("session_spec");
-  pike::json::ToJson(w, options.spec);
+  pike::json::ToJson(w, spec);
   w.EndObject();
   w.EndObject();
   return w.Finish();
@@ -3833,9 +3834,10 @@ pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
   std::optional<std::string> max_sessions_arg;
   std::optional<std::string> parent_pid_arg;
   std::optional<std::string> parent_fd_arg;
+  std::optional<std::string> hooks_arg;
   bool parent_eof_stdin = false;
 
-  const std::array<detail::ArgSpec, 18> specs = {{
+  const std::array<detail::ArgSpec, 20> specs = {{
       detail::ArgSpec::Str("--socket", &plan.options.socket_path),
       detail::ArgSpec::Opt("--idle-ttl", &idle_ttl_arg),
       detail::ArgSpec::Opt("--max-sessions", &max_sessions_arg),
@@ -3852,6 +3854,8 @@ pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
       detail::ArgSpec::Flag("--no-tools", &plan.options.runtime.spec.no_tools,
                             "-nt"),
       detail::ArgSpec::Flag("--no-mcp", &plan.options.runtime.spec.no_mcp),
+      detail::ArgSpec::Opt("--hooks", &hooks_arg, "PATH"),
+      detail::ArgSpec::Flag("--no-hooks", &plan.options.runtime.spec.no_hooks),
       detail::ArgSpec::Flag("--no-context-files",
                             &plan.options.runtime.spec.no_context_files, "-nc"),
       detail::ArgSpec::Flag("--no-skills", &plan.options.runtime.spec.no_skills,
@@ -3874,6 +3878,17 @@ pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
     return pike::Fail(
         pike::ErrorCode::kInvalidArgument,
         "Error: 'pike daemon start' accepts no positional arguments");
+  }
+  if (hooks_arg.has_value()) {
+    if (hooks_arg->empty()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "Error: Option '--hooks' requires a value");
+    }
+    if (plan.options.runtime.spec.no_hooks) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "Error: --hooks cannot be combined with --no-hooks");
+    }
+    plan.options.runtime.spec.hooks_config_path = *hooks_arg;
   }
   if (thinking_arg.has_value()) {
     const auto lvl = pike::ai::ParseThinkingLevel(*thinking_arg);

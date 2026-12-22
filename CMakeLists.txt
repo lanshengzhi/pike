@@ -332,6 +332,14 @@ set_source_files_properties(
   tests/session/HookPreCompactTest.cpp
   tests/session/HookUserPromptSubmitTest.cpp
   tests/session/HookPostToolUseSessionTest.cpp
+  tests/frontend/SessionSpecHooksTest.cpp
+  tests/frontend/SessionChannelHooksForwardingTest.cpp
+  tests/cli/HooksCliOverridesE2ETest.cpp
+  tests/cli/HooksDaemonE2ETest.cpp
+  tests/cli/HooksUtilityInferenceTest.cpp
+  tests/cli/HooksListCompletenessTest.cpp
+  tests/cli/HookHostProtocolE2ETest.cpp
+  tests/cli/HookRecursionE2ETest.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 set_source_files_properties(

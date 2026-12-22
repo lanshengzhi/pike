@@ -357,6 +357,7 @@ SessionSpec MaskForStructuralDriftCheck(SessionSpec spec) {
   spec.session_dir.clear();
   spec.cwd.clear();
   spec.config_dir.clear();
+  spec.hooks_config_path.clear();
   // Clear explicitly hot-swappable runtime override fields.
   spec.provider.clear();
   spec.model.clear();
@@ -387,6 +388,9 @@ SessionSpec SessionSpec::ResolvePathsForWire() const {
   }
   if (!out.session_dir.empty()) {
     out.session_dir = pike::config::ResolvePath(out.session_dir);
+  }
+  if (!out.hooks_config_path.empty()) {
+    out.hooks_config_path = pike::config::ResolvePath(out.hooks_config_path);
   }
   if (!out.cwd.empty()) {
     out.cwd = pike::config::ResolvePath(out.cwd);
@@ -516,6 +520,26 @@ pike::Status CheckSessionReuseCompatibility(const SessionSpec& created,
   if (requested.offline != created.offline) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       key_prefix + "offline mode mismatch");
+  }
+  if (requested.no_hooks != created.no_hooks) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      key_prefix + "no_hooks mismatch (--no-hooks)");
+  }
+  const std::string hooks_base =
+      !active.cwd.empty() ? std::string{active.cwd} : created.cwd;
+  const std::string created_hooks_path =
+      created.hooks_config_path.empty()
+          ? std::string{}
+          : pike::config::ResolvePath(created.hooks_config_path, hooks_base);
+  const std::string requested_hooks_path =
+      requested.hooks_config_path.empty()
+          ? std::string{}
+          : pike::config::ResolvePath(requested.hooks_config_path, hooks_base);
+  if (requested_hooks_path != created_hooks_path) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        key_prefix + "hooks_config_path mismatch (--hooks): created='" +
+            created_hooks_path + "', requested='" + requested_hooks_path + "'");
   }
   if (requested.allow_interactions != created.allow_interactions) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
