@@ -4,6 +4,7 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ContextFiles.hpp"
+#include "pike/config/HooksConfig.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/Settings.hpp"
@@ -24,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -236,6 +238,51 @@ pike::tools::ExecutionPolicy ResolveExecutionPolicyReadRoots(
   return policy;
 }
 
+void ApplyHooksToResourceOptions(const SessionCoordinator::Config& config,
+                                 pike::config::ResourceLoaderOptions& opts) {
+  if (config.no_hooks) {
+    opts.no_hooks = true;
+  }
+  if (!config.hooks_config_path.empty()) {
+    opts.hooks_config_path = config.hooks_config_path;
+  }
+}
+
+// Hook-only open-time load for direct `SessionCoordinator::Open` callers that
+// leave `config.resources` unset. Only touches `ReadResources.diagnostics`
+// (never other default fields), and appends nothing when no hooks exist.
+std::vector<pike::config::ResourceDiagnostic> LoadInitialHookDiagnostics(
+    std::string_view cwd, const SessionCoordinator::Config& config) {
+  const std::string resolved_cwd =
+      cwd.empty() ? pike::config::ResolvePath(".") : std::string{cwd};
+  std::string cfg_dir;
+  if (auto c = pike::config::ResolveConfigDir({}); c.has_value()) {
+    cfg_dir = std::move(*c);
+  }
+  const auto user_only =
+      pike::config::LoadSettings(resolved_cwd, cfg_dir, false);
+  const auto trust = pike::config::ResolveProjectTrust({
+      .cwd = resolved_cwd,
+      .config_dir = cfg_dir,
+      .default_project_trust = user_only.user.default_project_trust,
+      .has_ui = false,
+  });
+  auto loaded = pike::config::LoadHooksConfig({
+      .cwd = resolved_cwd,
+      .config_dir = cfg_dir,
+      .project_trusted = trust.trusted,
+      .no_hooks = config.no_hooks,
+      .explicit_path = config.hooks_config_path,
+  });
+  if (!loaded.has_value()) {
+    return {{.severity = pike::config::DiagnosticSeverity::kError,
+             .scope = "hooks",
+             .path = config.hooks_config_path,
+             .message = loaded.error().message}};
+  }
+  return std::move(loaded->diagnostics);
+}
+
 ReadResources ProjectResources(
     const pike::config::ResourceSnapshot& snap, std::uint64_t reload_generation,
     const std::vector<std::string>& disabled_skills = {}) {
@@ -336,11 +383,13 @@ ReadModelBase BuildInitialReadModel(
     pike::config::ResourceLoaderOptions opts = *config.resources;
     if (!history.cwd().empty() && opts.cwd != history.cwd()) {
       opts.cwd = std::string{history.cwd()};
-      config.resources->cwd = opts.cwd;
     }
+    ApplyHooksToResourceOptions(config, opts);
+    *config.resources = opts;
     resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
     std::optional<pike::config::ResourceSnapshot> snapshot;
-    if (config.initial_resources && config.initial_resources->cwd == opts.cwd) {
+    if (!opts.no_hooks && opts.hooks_config_path.empty() &&
+        config.initial_resources && config.initial_resources->cwd == opts.cwd) {
       snapshot = std::move(*config.initial_resources);
     } else if (auto loaded = resource_loader->Reload()) {
       snapshot = std::move(*loaded);
@@ -418,6 +467,11 @@ ReadModelBase BuildInitialReadModel(
     base.resources.disabled_skills = initial_disabled_skills;
     base.resources.slash_commands =
         pike::config::BuildSlashCommandRegistry({}, {}).commands;
+    auto hook_diags = LoadInitialHookDiagnostics(base.cwd, config);
+    base.resources.diagnostics.insert(
+        base.resources.diagnostics.end(),
+        std::make_move_iterator(hook_diags.begin()),
+        std::make_move_iterator(hook_diags.end()));
   }
   SyncUnknownContextWindowDiagnostic(base.resources, now);
   base.execution_policy = config.execution_policy;
@@ -1828,6 +1882,7 @@ void SessionCoordinator::Impl::EnsureResourceLoader() {
   if (opts.cwd.empty() && !broker.State().cwd.empty()) {
     opts.cwd = broker.State().cwd;
   }
+  coord_detail::ApplyHooksToResourceOptions(config, opts);
   resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
 }
 
@@ -4377,6 +4432,15 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
         ErrorCode::kInvalidArgument,
         "Session id must be non-empty, contain only alphanumeric characters, "
         "'-', '_', and '.', and start and end with an alphanumeric character");
+  }
+  if (!config.no_hooks && !config.hooks_config_path.empty()) {
+    auto hooks_check = pike::config::LoadHooksConfig({
+        .cwd = spec.cwd,
+        .explicit_path = config.hooks_config_path,
+    });
+    if (!hooks_check.has_value()) {
+      return pike::Fail(hooks_check.error().code, hooks_check.error().message);
+    }
   }
   auto owned = std::make_unique<Impl::Owned>();
   if (spec.mode == SessionOpenSpec::Mode::kInMemory) {

@@ -76,6 +76,8 @@ inline constexpr std::string_view kProjectConfigDirName = ".pike";
 [[nodiscard]] std::string TrustStorePath(std::string_view config_dir);
 [[nodiscard]] std::string UserMcpConfigPath(std::string_view config_dir);
 [[nodiscard]] std::string ProjectMcpConfigPath(std::string_view cwd);
+[[nodiscard]] std::string UserHooksConfigPath(std::string_view config_dir);
+[[nodiscard]] std::string ProjectHooksConfigPath(std::string_view cwd);
 [[nodiscard]] std::string KeybindingsPath(std::string_view config_dir);
 [[nodiscard]] std::string UserSkillsDir(std::string_view config_dir);
 [[nodiscard]] std::string ProjectSkillsDir(std::string_view cwd);

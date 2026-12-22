@@ -29,6 +29,7 @@ enum class CliAction : std::uint8_t {
   kPrint,
   kHost,
   kAgents,
+  kHooks,
 };
 
 // Host environment facts supplied by main() (or faked in unit tests) so CLI
@@ -53,6 +54,10 @@ struct CliPlan {
   // kMcp: arguments following the leading `mcp` subcommand, forwarded verbatim
   // to RunMcpCommand.
   std::vector<std::string> mcp_args{};
+
+  // kHooks: arguments following the leading `hooks` subcommand, forwarded
+  // verbatim to RunHooksCommand.
+  std::vector<std::string> hooks_args{};
 
   // kProvider: arguments following the leading `provider` subcommand, forwarded
   // verbatim to RunProviderCommand.

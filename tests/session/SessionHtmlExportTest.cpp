@@ -2,6 +2,7 @@
 #include "TestDsl.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -16,6 +17,7 @@ using namespace pike;
 using namespace pike::ai;
 using namespace pike::session;
 using namespace pike::test;
+using pike::tools::ToolPipeline;
 
 [[nodiscard]] std::string ExtractEmbeddedSessionJson(std::string_view html) {
   constexpr std::string_view kOpen =

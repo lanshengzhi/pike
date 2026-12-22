@@ -2,6 +2,7 @@
 
 #include "pike/config/ContextFiles.hpp"
 #include "pike/config/Diagnostics.hpp"
+#include "pike/config/HooksConfig.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/Settings.hpp"
@@ -125,6 +126,11 @@ struct ResourceLoaderOptions {
   // Themes CLI flags.
   bool no_themes{false};
   std::vector<std::string> additional_theme_paths{};
+  // Lifecycle Hooks (`hooks.json` user + Project Trust-gated project):
+  // `no_hooks` disables all hooks; non-empty `hooks_config_path` is an
+  // explicit override file replacing discovery (fail-fast on error).
+  bool no_hooks{false};
+  std::string hooks_config_path{};
 };
 
 struct ResourceSnapshot {
@@ -142,6 +148,7 @@ struct ResourceSnapshot {
   std::vector<SlashCommandDescriptor> slash_commands{};
   std::vector<ThemeResource> themes{};
   KeybindingsResource keybindings{};
+  HooksConfig hooks{};
   std::vector<ResourceDiagnostic> diagnostics{};
 };
 

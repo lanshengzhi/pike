@@ -1,6 +1,7 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ContextFiles.hpp"
 #include "pike/config/Frontmatter.hpp"
+#include "pike/config/HooksConfig.hpp"
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/config/Skills.hpp"
@@ -1714,9 +1715,22 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
     }
   }
 
+  auto hooks_res = LoadHooksConfig({
+      .cwd = next.cwd,
+      .config_dir = next.config_dir,
+      .project_trusted = next.trust.trusted,
+      .no_hooks = options_.no_hooks,
+      .explicit_path = options_.hooks_config_path,
+  });
+  if (!hooks_res.has_value()) {
+    return pike::Fail(hooks_res.error().code, hooks_res.error().message);
+  }
+  next.hooks = std::move(hooks_res->config);
+
   for (const auto* src : {&next.trust.diagnostics, &next.settings.diagnostics,
                           &skills_res.diagnostics, &prompts_res.diagnostics,
-                          &slash_reg.diagnostics, &theme_diags, &kb_diags}) {
+                          &slash_reg.diagnostics, &theme_diags, &kb_diags,
+                          &hooks_res->diagnostics}) {
     next.diagnostics.insert(next.diagnostics.end(), src->begin(), src->end());
   }
 

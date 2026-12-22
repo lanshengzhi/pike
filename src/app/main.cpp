@@ -3,6 +3,7 @@
 #include "pike/cli/DaemonCommand.hpp"
 #include "pike/cli/GenerateCommand.hpp"
 #include "pike/cli/HostProtocol.hpp"
+#include "pike/cli/HooksCommand.hpp"
 #include "pike/cli/ListModelsCommand.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
@@ -150,6 +151,14 @@ int main(int argc, char** argv) {
         mcp_views.emplace_back(arg);
       }
       return pike::cli::RunMcpCommand(mcp_views);
+    }
+    case pike::cli::CliAction::kHooks: {
+      std::vector<std::string_view> hooks_views;
+      hooks_views.reserve(plan.hooks_args.size());
+      for (const std::string& arg : plan.hooks_args) {
+        hooks_views.emplace_back(arg);
+      }
+      return pike::cli::RunHooksCommand(hooks_views);
     }
     case pike::cli::CliAction::kProvider: {
       std::vector<std::string_view> provider_views;

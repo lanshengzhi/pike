@@ -245,6 +245,10 @@ class SessionCoordinator {
     // Optional pre-loaded initial resource snapshot (avoids duplicate startup
     // disk reads when SessionChannel resolves resources before Open()).
     std::optional<pike::config::ResourceSnapshot> initial_resources{};
+    // Lifecycle Hook overrides (`--no-hooks` / `--hooks <path>`). Applied to
+    // resource loading on open, `/reload`, and `set_project_trust`.
+    bool no_hooks{false};
+    std::string hooks_config_path{};
     // Optional data directory for `<data_dir>/blobs/<sha256>` MediaBlobStore.
     // When empty, persisted sessions default to `DefaultDataDir()` while pure
     // `InMemory` sessions keep attachment blobs in memory without touching

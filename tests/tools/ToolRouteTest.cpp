@@ -2,6 +2,7 @@
 // skip a check the others make.
 
 #include "TestDsl.hpp"
+#include "ToolsTestHelpers.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/ToolPipeline.hpp"

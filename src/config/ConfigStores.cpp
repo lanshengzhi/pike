@@ -231,8 +231,8 @@ namespace stores_detail {
 namespace fs = std::filesystem;
 
 constexpr auto kTrustResources = std::to_array<std::string_view>(
-    {"config.json", "mcp.json", "skills", "prompts", "themes", "SYSTEM.md",
-     "APPEND_SYSTEM.md"});
+    {"config.json", "mcp.json", "hooks.json", "skills", "prompts", "themes",
+     "SYSTEM.md", "APPEND_SYSTEM.md"});
 
 constexpr LockedJsonStoreOptions kTrustStoreOpts{
     .label = "trust store",
