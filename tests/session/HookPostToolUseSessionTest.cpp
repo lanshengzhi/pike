@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
 #include "pike/ai/ModelRuntime.hpp"
@@ -50,21 +51,6 @@ using pike::tools::PolicyDisposition;
 using pike::tools::ToolApprovalDecisionKind;
 using pike::tools::ToolPipeline;
 
-bool PathExists(const std::string& p) {
-  std::error_code ec;
-  return std::filesystem::exists(p, ec);
-}
-
-std::string WriteScript(const std::string& dir, std::string_view name,
-                        std::string_view body, bool python = true) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = python ? "#!/usr/bin/env python3\n" : "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
 std::string StdinLoggerBody(const std::string& log_path) {
   return "import os, sys\n"
          "data = sys.stdin.read()\n"
@@ -77,28 +63,6 @@ std::string StdinLoggerBody(const std::string& log_path) {
          "os.close(fd)\n";
 }
 
-std::string HookJson(std::string_view name, const std::string& script,
-                     std::string_view matcher = {},
-                     std::string_view extra_fields = {}) {
-  pike::json::Writer w;
-  w.BeginObject();
-  if (!name.empty()) w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
-  w.BeginArray("command");
-  w.Elem(script);
-  w.EndArray();
-  if (!extra_fields.empty()) {
-    auto extra = pike::json::ParseDoc(extra_fields);
-    REQUIRE(extra.has_value());
-    if (extra.has_value() && extra->Root().IsObject()) {
-      auto it = extra->Root().ObjectIter();
-      while (it.Next()) w.RawField(it.Key(), it.Value().AsRawJson());
-    }
-  }
-  w.EndObject();
-  return w.Finish();
-}
-
 std::string JoinJsonArray(const std::vector<std::string>& items) {
   std::string out{"["};
   for (std::size_t i = 0; i < items.size(); ++i) {
@@ -107,13 +71,6 @@ std::string JoinJsonArray(const std::vector<std::string>& items) {
   }
   out.push_back(']');
   return out;
-}
-
-const ToolExecutionRecord* MustTool(const pike::session::ReadModelBase& snap,
-                                    std::string_view call_id) {
-  const auto* rec = FindToolRecord(snap, call_id);
-  REQUIRE(rec != nullptr);
-  return rec;
 }
 
 const pike::json::Value* FindObj(const pike::json::Value& obj,
@@ -142,36 +99,10 @@ std::optional<bool> OptBool(const pike::json::Value& obj,
   return v->AsBool();
 }
 
-std::vector<pike::json::Value> ReadJsonLines(const std::string& path) {
-  std::vector<pike::json::Value> out;
-  const std::string text = ReadFileOrEmpty(path);
-  std::size_t pos = 0;
-  while (pos < text.size()) {
-    const std::size_t nl = text.find('\n', pos);
-    const std::string line = text.substr(
-        pos, nl == std::string::npos ? std::string::npos : nl - pos);
-    pos = nl == std::string::npos ? text.size() : nl + 1;
-    if (pike::TrimAscii(line).empty()) continue;
-    auto v = pike::json::Parse(line);
-    if (v.has_value()) out.push_back(std::move(*v));
-  }
-  return out;
-}
-
 const pike::json::Value* FindLineByCallId(
     const std::vector<pike::json::Value>& lines, std::string_view id) {
   for (const auto& v : lines) {
     if (OptStr(v, "tool_call_id") == id) return &v;
-  }
-  return nullptr;
-}
-
-const pike::ai::ModelMessage* FindToolMessage(
-    const pike::ai::InferenceRequest& req, std::string_view call_id) {
-  for (const auto& m : req.messages) {
-    if (m.role == pike::ai::MessageRole::kTool && m.tool_call_id == call_id) {
-      return &m;
-    }
   }
   return nullptr;
 }
@@ -272,25 +203,15 @@ struct PostToolEnv {
             ExecutionPolicy policy = ExecutionPolicy::FullAccess(),
             bool allow_interactions = true,
             std::function<void(ToolPipeline::Config&)> tune_pipe = {}) {
-    ToolPipeline::Config pc{};
-    pc.workspace_root = ws;
-    pc.artifacts_dir = root.Path() + "/artifacts";
-    pc.selection.cli_tools = {"+codemode", "+tool_call", "+tool_search",
-                              "+edit_many"};
+    auto pc =
+        pike::test::MakeHookToolPipelineConfig(ws, root.Path() + "/artifacts");
     if (tune_pipe) tune_pipe(pc);
     pipe = std::make_unique<ToolPipeline>(loop, std::move(pc));
 
     models = std::make_unique<ModelRuntime>(
         ModelRuntime::CreateMock(std::move(script)));
-    SessionCoordinator::Config cfg{};
-    cfg.model = "mock-model";
-    cfg.execution_policy = std::move(policy);
-    cfg.allow_interactions = allow_interactions;
-    pike::config::ResourceLoaderOptions ro{};
-    ro.cwd = ws;
-    ro.config_dir = cdir;
-    ro.project_trust_override = false;
-    cfg.resources = ro;
+    auto cfg = pike::test::MakeHookSessionConfig(ws, cdir, std::move(policy),
+                                                 allow_interactions);
 
     auto spec = SessionOpenSpec::InMemory("hook-post-tool-inmem");
     spec.cwd = ws;
@@ -307,11 +228,7 @@ struct PostToolEnv {
   }
 
   bool SubmitSettled(std::string_view text = "go") {
-    if (coord == nullptr) return false;
-    if (!coord->Submit(SubmitPrompt{.prompt = std::string{text}}).has_value()) {
-      return false;
-    }
-    return PumpUntil(loop, [&] { return coord->turn_settled(); }, 30s);
+    return pike::test::SubmitHookPromptAndWait(loop, coord.get(), text);
   }
 };
 
@@ -352,9 +269,10 @@ TEST_CASE(
   using namespace hook_post_tool_test;
   PostToolEnv env;
   const std::string log_path = env.root.Path() + "/post-inputs.jsonl";
-  const std::string logger =
-      WriteScript(env.root.Path(), "post_log.py", StdinLoggerBody(log_path));
-  env.WritePostHooks({HookJson("post-logger", logger, "bash|read")});
+  const std::string logger = pike::test::WriteHookTestScript(
+      env.root.Path(), "post_log.py", StdinLoggerBody(log_path), true);
+  env.WritePostHooks(
+      {pike::test::BuildHookJsonConfig("post-logger", logger, "bash|read")});
 
   const std::string cm_code =
       "const a = await tools.bash({command:'printf script_ok_payload'});"
@@ -394,7 +312,7 @@ TEST_CASE(
   CHECK(env.C().Snapshot().last_outcome == RunOutcome::kCompleted);
   VerifyPatchesMatchSnapshot(rec, env.C().Snapshot());
 
-  const auto lines = ReadJsonLines(log_path);
+  const auto lines = pike::test::ReadHookJsonLines(log_path);
   CAPTURE(lines.size());
   REQUIRE(lines.size() == 6U);
 
@@ -535,7 +453,7 @@ TEST_CASE(
 
   SUBCASE("pre_tool_use deny and fail-closed updated_arguments rewrite") {
     PostToolEnv env;
-    const std::string pre_py = WriteScript(
+    const std::string pre_py = pike::test::WriteHookTestScript(
         env.root.Path(), "pre_guard.py",
         "import json, sys\n"
         "o = json.loads(sys.stdin.read())\n"
@@ -544,12 +462,14 @@ TEST_CASE(
         "    print(json.dumps({'decision': 'deny', 'reason': "
         "'GUARD_DENY_X'}))\n"
         "elif 'bad_rewrite_cmd' in c:\n"
-        "    print(json.dumps({'updated_arguments': {'command': 12345}}))\n");
+        "    print(json.dumps({'updated_arguments': {'command': 12345}}))\n",
+        true);
     const std::string post_log = env.root.Path() + "/post_fired.log";
-    const std::string post_py =
-        WriteScript(env.root.Path(), "post_mark.py", StdinLoggerBody(post_log));
-    env.WritePostHooks({HookJson("post-mark", post_py, "*")},
-                       {HookJson("pre-guard", pre_py, "bash")});
+    const std::string post_py = pike::test::WriteHookTestScript(
+        env.root.Path(), "post_mark.py", StdinLoggerBody(post_log), true);
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("post-mark", post_py, "*")},
+        {pike::test::BuildHookJsonConfig("pre-guard", pre_py, "bash")});
 
     env.Open({.turns = {pike::test::ToolTurn(
                             {BashCall("b_pre_den", "echo deny_this_cmd"),
@@ -559,31 +479,36 @@ TEST_CASE(
              ExecutionPolicy::FullAccess(), true);
 
     REQUIRE(env.SubmitSettled());
-    const auto lines = ReadJsonLines(post_log);
+    const auto lines = pike::test::ReadHookJsonLines(post_log);
     REQUIRE(lines.size() == 1U);
     CHECK(FindLineByCallId(lines, "b_pre_ok") != nullptr);
     CHECK(FindLineByCallId(lines, "b_pre_den") == nullptr);
     CHECK(FindLineByCallId(lines, "b_pre_bad") == nullptr);
-    CHECK(MustTool(env.C().Snapshot(), "b_pre_ok")->success);
-    CHECK_FALSE(MustTool(env.C().Snapshot(), "b_pre_den")->success);
-    CHECK_FALSE(MustTool(env.C().Snapshot(), "b_pre_bad")->success);
+    CHECK(pike::test::MustHookToolRecord(env.C().Snapshot(), "b_pre_ok")
+              ->success);
+    CHECK_FALSE(pike::test::MustHookToolRecord(env.C().Snapshot(), "b_pre_den")
+                    ->success);
+    CHECK_FALSE(pike::test::MustHookToolRecord(env.C().Snapshot(), "b_pre_bad")
+                    ->success);
   }
 
   SUBCASE("Execution Policy deny, approval decline, batch skip") {
     PostToolEnv env;
-    const std::string pre_py =
-        WriteScript(env.root.Path(), "pre_ask.py",
-                    "import json, sys\n"
-                    "o = json.loads(sys.stdin.read())\n"
-                    "c = o['tool']['arguments'].get('command', '')\n"
-                    "if 'force_ask_marker' in c:\n"
-                    "    print(json.dumps({'decision': 'ask', 'reason': 'need "
-                    "human ok'}))\n");
+    const std::string pre_py = pike::test::WriteHookTestScript(
+        env.root.Path(), "pre_ask.py",
+        "import json, sys\n"
+        "o = json.loads(sys.stdin.read())\n"
+        "c = o['tool']['arguments'].get('command', '')\n"
+        "if 'force_ask_marker' in c:\n"
+        "    print(json.dumps({'decision': 'ask', 'reason': 'need "
+        "human ok'}))\n",
+        true);
     const std::string post_log = env.root.Path() + "/post_fired2.log";
-    const std::string post_py = WriteScript(env.root.Path(), "post_mark2.py",
-                                            StdinLoggerBody(post_log));
-    env.WritePostHooks({HookJson("post-mark2", post_py, "*")},
-                       {HookJson("pre-ask", pre_py, "bash")});
+    const std::string post_py = pike::test::WriteHookTestScript(
+        env.root.Path(), "post_mark2.py", StdinLoggerBody(post_log), true);
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("post-mark2", post_py, "*")},
+        {pike::test::BuildHookJsonConfig("pre-ask", pre_py, "bash")});
 
     ExecutionPolicy policy = ExecutionPolicy::FullAccess();
     policy.tool_rules["ls"] =
@@ -625,7 +550,7 @@ TEST_CASE(
     REQUIRE(settled);
     CHECK(declined_once);
 
-    const auto lines = ReadJsonLines(post_log);
+    const auto lines = pike::test::ReadHookJsonLines(post_log);
     REQUIRE(lines.size() == 1U);
     CHECK(FindLineByCallId(lines, "b_clean_after") != nullptr);
     CHECK(FindLineByCallId(lines, "ls_pol_den") == nullptr);
@@ -636,9 +561,10 @@ TEST_CASE(
   SUBCASE("Aborted slow tool body never fires post_tool_use") {
     PostToolEnv env;
     const std::string post_log = env.root.Path() + "/post_abort.log";
-    const std::string post_py = WriteScript(
-        env.root.Path(), "post_abort_log.py", StdinLoggerBody(post_log));
-    env.WritePostHooks({HookJson("post-abort-log", post_py, "bash")});
+    const std::string post_py = pike::test::WriteHookTestScript(
+        env.root.Path(), "post_abort_log.py", StdinLoggerBody(post_log), true);
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("post-abort-log", post_py, "bash")});
 
     env.Open(
         {.turns = {pike::test::ToolTurn({BashCall(
@@ -665,11 +591,12 @@ TEST_CASE(
     REQUIRE(PumpUntil(env.loop, [&] { return env.C().turn_settled(); }, 20s));
     REQUIRE(sent_interrupt);
     CHECK(env.C().Snapshot().last_outcome == RunOutcome::kAborted);
-    const auto* rec = MustTool(env.C().Snapshot(), "b_abort");
+    const auto* rec =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_abort");
     CHECK_FALSE(rec->success);
     CHECK(rec->error_code == "Cancelled");
     REQUIRE(PumpLoopFor(env.loop, 500ms).has_value());
-    CHECK(ReadJsonLines(post_log).empty());
+    CHECK(pike::test::ReadHookJsonLines(post_log).empty());
   }
 }
 
@@ -714,7 +641,8 @@ std::string WriteSpillSpyHook(const std::string& dir,
       "    f.write(json.dumps(rec) + '\\n')\n"
       "print(json.dumps({'updated_output': " +
       std::string{ret_expr} + "}))\n";
-  return WriteScript(dir, "spy_" + std::string{tag} + ".py", py);
+  return pike::test::WriteHookTestScript(dir, "spy_" + std::string{tag} + ".py",
+                                         py, true);
 }
 
 }  // namespace hook_post_tool_test
@@ -727,10 +655,10 @@ TEST_CASE(
   SUBCASE("edit formatter output matches Turn 2 old_text only after refresh") {
     PostToolEnv env;
     const std::string mark_log = env.root.Path() + "/fmt_edit_ran.log";
-    const std::string py = WriteScript(env.root.Path(), "fmt_edit.py",
-                                       InPlaceFormatterBody(mark_log));
-    env.WritePostHooks(
-        {HookJson("fmt-edit", py, "edit", R"({"timeout_ms":10000})")});
+    const std::string py = pike::test::WriteHookTestScript(
+        env.root.Path(), "fmt_edit.py", InPlaceFormatterBody(mark_log), true);
+    env.WritePostHooks({pike::test::BuildHookJsonConfig(
+        "fmt-edit", py, "edit", R"({"timeout_ms":10000})")});
     WriteFile(env.ws + "/fmt_edit.txt", "alpha\n");
 
     env.Open({.turns = {pike::test::ToolTurn({EditCall("ed_t1", "fmt_edit.txt",
@@ -746,8 +674,10 @@ TEST_CASE(
     CHECK(ReadFileOrEmpty(mark_log).find("edit:ed_t1") != std::string::npos);
 
     REQUIRE(env.SubmitSettled("second edit"));
-    const auto* r1 = MustTool(env.C().Snapshot(), "ed_t1");
-    const auto* r2 = MustTool(env.C().Snapshot(), "ed_t2");
+    const auto* r1 =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "ed_t1");
+    const auto* r2 =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "ed_t2");
     CAPTURE(r1->content);
     CAPTURE(r2->error_message);
     CHECK(r1->success);
@@ -758,11 +688,11 @@ TEST_CASE(
 
   SUBCASE("write followed by in-place formatter allows second write") {
     PostToolEnv env;
-    const std::string py =
-        WriteScript(env.root.Path(), "fmt_write.py",
-                    InPlaceFormatterBody(env.root.Path() + "/fmt_w_mark.log"));
-    env.WritePostHooks(
-        {HookJson("fmt-write", py, "write", R"({"timeout_ms":10000})")});
+    const std::string py = pike::test::WriteHookTestScript(
+        env.root.Path(), "fmt_write.py",
+        InPlaceFormatterBody(env.root.Path() + "/fmt_w_mark.log"), true);
+    env.WritePostHooks({pike::test::BuildHookJsonConfig(
+        "fmt-write", py, "write", R"({"timeout_ms":10000})")});
 
     env.Open({.turns = {pike::test::ToolTurn(
                             {WriteCall("w_t1", "fmt_w.txt", "hello   ")}),
@@ -776,8 +706,8 @@ TEST_CASE(
     CHECK(ReadFileOrEmpty(env.ws + "/fmt_w.txt") == "hello\n");
 
     REQUIRE(env.SubmitSettled("second write"));
-    CHECK(MustTool(env.C().Snapshot(), "w_t1")->success);
-    const auto* r2 = MustTool(env.C().Snapshot(), "w_t2");
+    CHECK(pike::test::MustHookToolRecord(env.C().Snapshot(), "w_t1")->success);
+    const auto* r2 = pike::test::MustHookToolRecord(env.C().Snapshot(), "w_t2");
     CAPTURE(r2->error_message);
     CHECK(r2->success);
     CHECK(r2->error_message.find("modified externally") == std::string::npos);
@@ -786,11 +716,11 @@ TEST_CASE(
 
   SUBCASE("edit_many refreshes File Identity for all formatted targets") {
     PostToolEnv env;
-    const std::string py = WriteScript(
+    const std::string py = pike::test::WriteHookTestScript(
         env.root.Path(), "fmt_many.py",
-        InPlaceFormatterBody(env.root.Path() + "/fmt_many_mark.log"));
-    env.WritePostHooks(
-        {HookJson("fmt-many", py, "edit_many", R"({"timeout_ms":10000})")});
+        InPlaceFormatterBody(env.root.Path() + "/fmt_many_mark.log"), true);
+    env.WritePostHooks({pike::test::BuildHookJsonConfig(
+        "fmt-many", py, "edit_many", R"({"timeout_ms":10000})")});
     WriteFile(env.ws + "/em1.txt", "one\n");
     WriteFile(env.ws + "/em2.txt", "two\n");
 
@@ -811,14 +741,18 @@ TEST_CASE(
     REQUIRE(env.SubmitSettled("first edit_many"));
     CHECK(ReadFileOrEmpty(env.ws + "/em1.txt") == "uno\n");
     CHECK(ReadFileOrEmpty(env.ws + "/em2.txt") == "dos\n");
-    CAPTURE(MustTool(env.C().Snapshot(), "cm_em_t1")->content);
-    CHECK(MustTool(env.C().Snapshot(), "cm_em_t1")->success);
+    CAPTURE(pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_em_t1")
+                ->content);
+    CHECK(pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_em_t1")
+              ->success);
 
     REQUIRE(env.SubmitSettled("edits after edit_many"));
     CHECK(ReadFileOrEmpty(env.root.Path() + "/fmt_many_mark.log")
               .find("edit_many") != std::string::npos);
-    const auto* r1 = MustTool(env.C().Snapshot(), "em_ed1");
-    const auto* r2 = MustTool(env.C().Snapshot(), "em_ed2");
+    const auto* r1 =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "em_ed1");
+    const auto* r2 =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "em_ed2");
     CAPTURE(r1->error_message);
     CAPTURE(r2->error_message);
     CHECK(r1->success);
@@ -830,9 +764,10 @@ TEST_CASE(
   SUBCASE("genuine inter-turn external modification still rejected") {
     PostToolEnv env;
     const std::string noop_log = env.root.Path() + "/noop_hook_ran.log";
-    const std::string noop_py =
-        WriteScript(env.root.Path(), "noop_post.py", StdinLoggerBody(noop_log));
-    env.WritePostHooks({HookJson("noop-post", noop_py, "edit")});
+    const std::string noop_py = pike::test::WriteHookTestScript(
+        env.root.Path(), "noop_post.py", StdinLoggerBody(noop_log), true);
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("noop-post", noop_py, "edit")});
     WriteFile(env.ws + "/ext.txt", "start_line\n");
 
     env.Open(
@@ -846,13 +781,14 @@ TEST_CASE(
         ExecutionPolicy::FullAccess(), true);
 
     REQUIRE(env.SubmitSettled("turn 1 external control"));
-    CHECK(ReadJsonLines(noop_log).size() == 1U);
+    CHECK(pike::test::ReadHookJsonLines(noop_log).size() == 1U);
     CHECK(ReadFileOrEmpty(env.ws + "/ext.txt") == "first_version\n");
 
     WriteFile(env.ws + "/ext.txt", "external_tamper\n");
     REQUIRE(env.SubmitSettled("turn 2 external control"));
-    CHECK(ReadJsonLines(noop_log).size() == 2U);
-    const auto* r2 = MustTool(env.C().Snapshot(), "ext_ed2");
+    CHECK(pike::test::ReadHookJsonLines(noop_log).size() == 2U);
+    const auto* r2 =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "ext_ed2");
     CAPTURE(r2->error_message);
     CAPTURE(r2->content);
     CHECK_FALSE(r2->success);
@@ -864,7 +800,7 @@ TEST_CASE(
   SUBCASE("read_many File Identity snapshot is never deferred") {
     PostToolEnv env;
     const std::string target = env.ws + "/rm.txt";
-    const std::string rm_py = WriteScript(
+    const std::string rm_py = pike::test::WriteHookTestScript(
         env.root.Path(), "rm_post.py",
         "import sys\n"
         "sys.stdin.read()\n"
@@ -872,8 +808,10 @@ TEST_CASE(
             pike::json::QuoteString(target) +
             ", 'w') as f:\n"
             "    f.write('rm_changed_by_post_hook\\n')\n"
-            "print('{\"additional_context\":\"READ_MANY_POST_CTX\"}')\n");
-    env.WritePostHooks({HookJson("rm-post", rm_py, "read_many")});
+            "print('{\"additional_context\":\"READ_MANY_POST_CTX\"}')\n",
+        true);
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("rm-post", rm_py, "read_many")});
     WriteFile(target, "rm_initial\n");
 
     env.Open(
@@ -892,7 +830,8 @@ TEST_CASE(
     CHECK(ReadFileOrEmpty(target) == "rm_changed_by_post_hook\n");
 
     REQUIRE(env.SubmitSettled("edit after read_many turn"));
-    const auto* r_edit = MustTool(env.C().Snapshot(), "ed_after_rm");
+    const auto* r_edit =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "ed_after_rm");
     CAPTURE(r_edit->error_message);
     CAPTURE(r_edit->content);
     CHECK_FALSE(r_edit->success);
@@ -909,22 +848,24 @@ TEST_CASE(
   using namespace hook_post_tool_test;
   PostToolEnv env;
 
-  const std::string pre_py = WriteScript(
+  const std::string pre_py = pike::test::WriteHookTestScript(
       env.root.Path(), "pre_args_rw.py",
       "import json, sys\n"
       "o = json.loads(sys.stdin.read())\n"
       "if 'orig_arg_cmd' in o['tool']['arguments'].get('command', ''):\n"
       "    print(json.dumps({'updated_arguments': {'command': \"printf "
-      "'SECRET_TOKEN_12345 rewritten_arg_out'\"}}))\n");
-  const std::string h1_py =
-      WriteScript(env.root.Path(), "redact1.py",
-                  "import json, sys\n"
-                  "o = json.loads(sys.stdin.read())\n"
-                  "out = o['tool']['output'].replace('SECRET_TOKEN_12345', "
-                  "'STAGE1_SAFE_TOKEN')\n"
-                  "print(json.dumps({'updated_output': out}))\n");
+      "'SECRET_TOKEN_12345 rewritten_arg_out'\"}}))\n",
+      true);
+  const std::string h1_py = pike::test::WriteHookTestScript(
+      env.root.Path(), "redact1.py",
+      "import json, sys\n"
+      "o = json.loads(sys.stdin.read())\n"
+      "out = o['tool']['output'].replace('SECRET_TOKEN_12345', "
+      "'STAGE1_SAFE_TOKEN')\n"
+      "print(json.dumps({'updated_output': out}))\n",
+      true);
   const std::string h2_log = env.root.Path() + "/h2_inputs.jsonl";
-  const std::string h2_py = WriteScript(
+  const std::string h2_py = pike::test::WriteHookTestScript(
       env.root.Path(), "redact2.py",
       "import json, sys\n"
       "data = sys.stdin.read()\n"
@@ -935,11 +876,13 @@ TEST_CASE(
           "o = json.loads(data)\n"
           "out = o['tool']['output'].replace('STAGE1_SAFE_TOKEN', "
           "'[REDACTED]')\n"
-          "print(json.dumps({'updated_output': out}))\n");
+          "print(json.dumps({'updated_output': out}))\n",
+      true);
 
-  env.WritePostHooks({HookJson("redact-one", h1_py, "bash"),
-                      HookJson("redact-two", h2_py, "bash")},
-                     {HookJson("pre-args-rw", pre_py, "bash")});
+  env.WritePostHooks(
+      {pike::test::BuildHookJsonConfig("redact-one", h1_py, "bash"),
+       pike::test::BuildHookJsonConfig("redact-two", h2_py, "bash")},
+      {pike::test::BuildHookJsonConfig("pre-args-rw", pre_py, "bash")});
 
   pike::ai::MockScript ms;
   ms.turns = {
@@ -965,7 +908,7 @@ TEST_CASE(
     if (c != nullptr) CHECK(c->status == "completed");
   }
 
-  const auto h2_lines = ReadJsonLines(h2_log);
+  const auto h2_lines = pike::test::ReadHookJsonLines(h2_log);
   REQUIRE(h2_lines.size() == 3U);
   for (const auto& v : h2_lines) {
     const auto* tool = FindObj(v, "tool");
@@ -1005,13 +948,13 @@ TEST_CASE(
   REQUIRE(reqs.size() >= 2U);
   for (const auto& e : expected) {
     CAPTURE(e.id);
-    const auto* rec = MustTool(env.C().Snapshot(), e.id);
+    const auto* rec = pike::test::MustHookToolRecord(env.C().Snapshot(), e.id);
     CHECK(rec->success);
     CHECK(rec->content == e.body);
     if (e.id == std::string_view{"b_arg_rw"}) {
       CHECK(rec->arguments_json.find("rewritten_arg_out") != std::string::npos);
     }
-    const auto* tm = FindToolMessage(reqs.back(), e.id);
+    const auto* tm = pike::test::FindToolResultMessage(reqs.back(), e.id);
     REQUIRE(tm != nullptr);
     if (tm != nullptr) CHECK(tm->content == e.body);
   }
@@ -1038,8 +981,9 @@ TEST_CASE(
         env.root.Path(), chain_log, "h1", "'CLEAN_SANITIZED_BASH_BODY'");
     const std::string h2_path =
         WriteSpillSpyHook(env.root.Path(), chain_log, "h2", "t['output']");
-    env.WritePostHooks({HookJson("sp-h1", h1_path, "bash"),
-                        HookJson("sp-h2", h2_path, "bash")});
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("sp-h1", h1_path, "bash"),
+         pike::test::BuildHookJsonConfig("sp-h2", h2_path, "bash")});
 
     pike::ai::MockScript ms;
     ms.turns = {
@@ -1068,7 +1012,7 @@ TEST_CASE(
       CHECK(found == 2);
     }
 
-    const auto chain = ReadJsonLines(chain_log);
+    const auto chain = pike::test::ReadHookJsonLines(chain_log);
     REQUIRE(chain.size() == 4U);
     int direct_entries = 0;
     int tc_entries = 0;
@@ -1085,7 +1029,7 @@ TEST_CASE(
         REQUIRE(sv.has_value());
         if (sv.has_value()) {
           unredacted_spill_file = *sv;
-          CHECK(PathExists(*sv));
+          CHECK(pike::test::HookFileExists(*sv));
           CHECK(ReadFileOrEmpty(*sv).find("SECRET_TOKEN_12345") !=
                 std::string::npos);
         }
@@ -1107,13 +1051,13 @@ TEST_CASE(
     REQUIRE(!reqs.empty());
     for (const std::string_view id : {"b_sp_d", "b_sp_tc"}) {
       CAPTURE(id);
-      const auto* rec = MustTool(env.C().Snapshot(), id);
+      const auto* rec = pike::test::MustHookToolRecord(env.C().Snapshot(), id);
       CHECK(rec->success);
       CHECK(rec->spilled_output_path.empty());
       CHECK(rec->content == "CLEAN_SANITIZED_BASH_BODY");
       CHECK(rec->details_json.find("spill_path") == std::string::npos);
       CHECK(rec->details_json.find(unredacted_spill_file) == std::string::npos);
-      const auto* tm = FindToolMessage(reqs.back(), id);
+      const auto* tm = pike::test::FindToolResultMessage(reqs.back(), id);
       REQUIRE(tm != nullptr);
       if (tm != nullptr) CHECK(tm->content == "CLEAN_SANITIZED_BASH_BODY");
     }
@@ -1121,10 +1065,11 @@ TEST_CASE(
 
   SUBCASE("no updated_output rewrite leaves output and spill path untouched") {
     PostToolEnv env;
-    const std::string ctx_only = WriteScript(
+    const std::string ctx_only = pike::test::WriteHookTestScript(
         env.root.Path(), "ctx_only.sh",
         "echo '{\"additional_context\":\"CTX_NO_REWRITE_SPILL\"}'\n", false);
-    env.WritePostHooks({HookJson("ctx-only", ctx_only, "bash")});
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("ctx-only", ctx_only, "bash")});
 
     pike::ai::MockScript ms;
     ms.turns = {pike::test::ToolTurn({BashCall("b_norw", BigSpillCommand())}),
@@ -1132,10 +1077,11 @@ TEST_CASE(
     env.Open(std::move(ms), ExecutionPolicy::FullAccess(), true);
     REQUIRE(env.SubmitSettled("no rewrite spill"));
 
-    const auto* rec = MustTool(env.C().Snapshot(), "b_norw");
+    const auto* rec =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_norw");
     CHECK(rec->success);
     CHECK_FALSE(rec->spilled_output_path.empty());
-    CHECK(PathExists(rec->spilled_output_path));
+    CHECK(pike::test::HookFileExists(rec->spilled_output_path));
     CHECK(rec->content.find("SECRET_TOKEN_12345") != std::string::npos);
     CHECK(rec->content.find("CTX_NO_REWRITE_SPILL") != std::string::npos);
     CHECK(rec->details_json.find(rec->spilled_output_path) !=
@@ -1151,7 +1097,7 @@ TEST_CASE(
   SUBCASE("nested bash updated_output rewrites before script_json packing") {
     PostToolEnv env;
     const std::string h1_log = env.root.Path() + "/nest_small_h1.jsonl";
-    const std::string h1_py = WriteScript(
+    const std::string h1_py = pike::test::WriteHookTestScript(
         env.root.Path(), "nest_small_redact.py",
         "import json, sys\n"
         "o = json.loads(sys.stdin.read())\n"
@@ -1164,8 +1110,10 @@ TEST_CASE(
             "    f.write(json.dumps({'out': t['output'], 'so_out': "
             "(t.get('structured_output') or {}).get('output')}) + '\\n')\n"
             "out = t['output'].replace('SECRET_TOKEN_12345', 'NEST_DLP_OK')\n"
-            "print(json.dumps({'updated_output': out}))\n");
-    env.WritePostHooks({HookJson("nest-redact", h1_py, "bash")});
+            "print(json.dumps({'updated_output': out}))\n",
+        true);
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("nest-redact", h1_py, "bash")});
 
     const std::string code =
         "const r = await tools.bash({command:'printf SECRET_TOKEN_12345'});"
@@ -1184,12 +1132,13 @@ TEST_CASE(
     REQUIRE(hc != nullptr);
     if (hc != nullptr) CHECK(hc->status == "completed");
 
-    const auto h1_lines = ReadJsonLines(h1_log);
+    const auto h1_lines = pike::test::ReadHookJsonLines(h1_log);
     REQUIRE(h1_lines.size() == 1U);
     CHECK(StrOrEmpty(h1_lines[0], "out") == StrOrEmpty(h1_lines[0], "so_out"));
     CHECK(StrOrEmpty(h1_lines[0], "out") == "SECRET_TOKEN_12345");
 
-    const auto* rec = MustTool(env.C().Snapshot(), "cm_nest_sm");
+    const auto* rec =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_nest_sm");
     CAPTURE(rec->content);
     CHECK(rec->success);
     CHECK(rec->content.find("OUT=NEST_DLP_OK|HAS_SP=false") !=
@@ -1197,7 +1146,8 @@ TEST_CASE(
     CHECK(rec->content.find("SECRET_TOKEN_12345") == std::string::npos);
     const auto& reqs = env.models->Inference().RecordedRequests();
     REQUIRE(!reqs.empty());
-    const auto* tm = FindToolMessage(reqs.back(), "cm_nest_sm");
+    const auto* tm =
+        pike::test::FindToolResultMessage(reqs.back(), "cm_nest_sm");
     REQUIRE(tm != nullptr);
     if (tm != nullptr) {
       CHECK(tm->content.find("OUT=NEST_DLP_OK|HAS_SP=false") !=
@@ -1215,8 +1165,9 @@ TEST_CASE(
         "'MISSED_SECRET') + '_REDACTED_BODY'");
     const std::string h2_path = WriteSpillSpyHook(
         env.root.Path(), chain_log, "nh2", "'FINAL_NESTED_CLEAN'");
-    env.WritePostHooks({HookJson("nest-sp-h1", h1_path, "bash"),
-                        HookJson("nest-sp-h2", h2_path, "bash")});
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("nest-sp-h1", h1_path, "bash"),
+         pike::test::BuildHookJsonConfig("nest-sp-h2", h2_path, "bash")});
 
     const std::string big_cmd =
         "python3 -c \"import sys; sys.stdout.write('SECRET_TOKEN_12345' + "
@@ -1243,7 +1194,7 @@ TEST_CASE(
       if (c != nullptr) CHECK(c->status == "completed");
     }
 
-    const auto chain = ReadJsonLines(chain_log);
+    const auto chain = pike::test::ReadHookJsonLines(chain_log);
     REQUIRE(chain.size() == 2U);
     CHECK(StrOrEmpty(chain[0], "h") == "nh1");
     CHECK(StrOrEmpty(chain[1], "h") == "nh2");
@@ -1251,7 +1202,7 @@ TEST_CASE(
     const auto inner_spill = OptStr(chain[0], "so_spill");
     REQUIRE(inner_spill.has_value());
     if (inner_spill.has_value()) {
-      CHECK(PathExists(*inner_spill));
+      CHECK(pike::test::HookFileExists(*inner_spill));
       CHECK(ReadFileOrEmpty(*inner_spill).find("SECRET_TOKEN_12345") !=
             std::string::npos);
     }
@@ -1262,7 +1213,8 @@ TEST_CASE(
     CHECK(!OptStr(chain[1], "so_spill").has_value());
     CHECK(OptBool(chain[1], "so_secret") == std::optional<bool>{false});
 
-    const auto* rec = MustTool(env.C().Snapshot(), "cm_nest_sp");
+    const auto* rec =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_nest_sp");
     REQUIRE(inner_spill.has_value());
     CAPTURE(rec->content);
     CHECK(rec->success);
@@ -1273,7 +1225,8 @@ TEST_CASE(
 
     const auto& reqs = env.models->Inference().RecordedRequests();
     REQUIRE(!reqs.empty());
-    const auto* tm = FindToolMessage(reqs.back(), "cm_nest_sp");
+    const auto* tm =
+        pike::test::FindToolResultMessage(reqs.back(), "cm_nest_sp");
     REQUIRE(tm != nullptr);
     if (tm != nullptr) {
       CHECK(tm->content.find("FINAL_NESTED_CLEAN") != std::string::npos);
@@ -1288,7 +1241,7 @@ TEST_CASE(
     "and redacts error text on direct and script routes") {
   using namespace hook_post_tool_test;
   PostToolEnv env;
-  const std::string fail_redact = WriteScript(
+  const std::string fail_redact = pike::test::WriteHookTestScript(
       env.root.Path(), "fail_redact.py",
       "import json, sys\n"
       "o = json.loads(sys.stdin.read())\n"
@@ -1299,8 +1252,10 @@ TEST_CASE(
       "    print(json.dumps({'updated_output': ''}))\n"
       "else:\n"
       "    print(json.dumps({'updated_output': "
-      "'SAFE_REDACTED_FAILURE_TEXT'}))\n");
-  env.WritePostHooks({HookJson("fail-redact", fail_redact, "bash|read")});
+      "'SAFE_REDACTED_FAILURE_TEXT'}))\n",
+      true);
+  env.WritePostHooks({pike::test::BuildHookJsonConfig(
+      "fail-redact", fail_redact, "bash|read")});
 
   const std::string code =
       "try { await tools.read({path: 'SECRET_TOKEN_12345_nope_file.txt'});"
@@ -1327,20 +1282,23 @@ TEST_CASE(
   CHECK(completed.size() == 3U);
   for (const auto& c : completed) CHECK(c.status == "completed");
 
-  const auto* rf = MustTool(env.C().Snapshot(), "b_fail_rw");
+  const auto* rf =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "b_fail_rw");
   CAPTURE(rf->content);
   CHECK_FALSE(rf->success);
   CHECK(rf->content.find("SAFE_REDACTED_FAILURE_TEXT") != std::string::npos);
   CHECK(rf->content.find("SECRET_TOKEN_12345") == std::string::npos);
   CHECK(rf->error_message.find("SECRET_TOKEN_12345") == std::string::npos);
 
-  const auto* re = MustTool(env.C().Snapshot(), "b_empty_rw");
+  const auto* re =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "b_empty_rw");
   CAPTURE(re->content);
   CHECK_FALSE(re->success);
   CHECK(re->content.find("SECRET_TOKEN_12345") == std::string::npos);
   CHECK(re->error_message.find("SECRET_TOKEN_12345") == std::string::npos);
 
-  const auto* rc = MustTool(env.C().Snapshot(), "cm_fail_rw");
+  const auto* rc =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_fail_rw");
   CAPTURE(rc->content);
   CHECK(rc->success);
   CHECK(rc->content.find("CAUGHT=SAFE_REDACTED_FAILURE_TEXT") !=
@@ -1356,30 +1314,33 @@ TEST_CASE(
   const std::string h1_out_file = env.root.Path() + "/h1_out.txt";
   const std::string h2_out_file = env.root.Path() + "/h2_out.txt";
 
-  const std::string h1_py =
-      WriteScript(env.root.Path(), "ctx_redact.py",
-                  "import json, sys\n"
-                  "o = json.loads(sys.stdin.read())\n"
-                  "out = o['tool']['output']\n"
-                  "with open(" +
-                      pike::json::QuoteString(h1_out_file) +
-                      ", 'w') as f:\n"
-                      "    f.write(out)\n"
-                      "print(json.dumps({'updated_output': "
-                      "out.replace('SECRET_TOKEN_12345', 'REDACTED_OK'), "
-                      "'additional_context': 'DIAG_1'}))\n");
-  const std::string h2_py =
-      WriteScript(env.root.Path(), "exit2_feedback.py",
-                  "import json, sys\n"
-                  "o = json.loads(sys.stdin.read())\n"
-                  "with open(" +
-                      pike::json::QuoteString(h2_out_file) +
-                      ", 'w') as f:\n"
-                      "    f.write(o['tool']['output'])\n"
-                      "sys.stderr.write('LINT_FEEDBACK_2')\n"
-                      "sys.exit(2)\n");
+  const std::string h1_py = pike::test::WriteHookTestScript(
+      env.root.Path(), "ctx_redact.py",
+      "import json, sys\n"
+      "o = json.loads(sys.stdin.read())\n"
+      "out = o['tool']['output']\n"
+      "with open(" +
+          pike::json::QuoteString(h1_out_file) +
+          ", 'w') as f:\n"
+          "    f.write(out)\n"
+          "print(json.dumps({'updated_output': "
+          "out.replace('SECRET_TOKEN_12345', 'REDACTED_OK'), "
+          "'additional_context': 'DIAG_1'}))\n",
+      true);
+  const std::string h2_py = pike::test::WriteHookTestScript(
+      env.root.Path(), "exit2_feedback.py",
+      "import json, sys\n"
+      "o = json.loads(sys.stdin.read())\n"
+      "with open(" +
+          pike::json::QuoteString(h2_out_file) +
+          ", 'w') as f:\n"
+          "    f.write(o['tool']['output'])\n"
+          "sys.stderr.write('LINT_FEEDBACK_2')\n"
+          "sys.exit(2)\n",
+      true);
   env.WritePostHooks(
-      {HookJson("ctx-one", h1_py, "bash"), HookJson("ctx-two", h2_py, "bash")});
+      {pike::test::BuildHookJsonConfig("ctx-one", h1_py, "bash"),
+       pike::test::BuildHookJsonConfig("ctx-two", h2_py, "bash")});
 
   env.Open({.turns = {pike::test::ToolTurn({BashCall(
                           "b_ctx", "printf 'SECRET_TOKEN_12345_RUN'")}),
@@ -1391,7 +1352,7 @@ TEST_CASE(
       env.C(), [&](const HookCompleted& h) { completed.push_back(h); });
 
   REQUIRE(env.SubmitSettled("run hook context"));
-  const auto* rec = MustTool(env.C().Snapshot(), "b_ctx");
+  const auto* rec = pike::test::MustHookToolRecord(env.C().Snapshot(), "b_ctx");
   CHECK(rec->success);
   const std::string expected =
       "REDACTED_OK_RUN\n\n<hook_context>\nDIAG_1\n\nLINT_FEEDBACK_2\n"
@@ -1403,7 +1364,7 @@ TEST_CASE(
 
   const auto& reqs = env.models->Inference().RecordedRequests();
   REQUIRE(reqs.size() >= 2U);
-  const auto* tm = FindToolMessage(reqs.back(), "b_ctx");
+  const auto* tm = pike::test::FindToolResultMessage(reqs.back(), "b_ctx");
   REQUIRE(tm != nullptr);
   if (tm != nullptr) CHECK(tm->content == expected);
 
@@ -1432,15 +1393,17 @@ TEST_CASE(
   PostToolEnv env;
   const std::string outer_seen_file = env.root.Path() + "/outer_post_seen.txt";
 
-  const std::string pre_py = WriteScript(
+  const std::string pre_py = pike::test::WriteHookTestScript(
       env.root.Path(), "pre_nest_ctx.py",
       "import json\n"
-      "print(json.dumps({'additional_context': 'PRE_NEST_CTX'}))\n");
-  const std::string post_py = WriteScript(
+      "print(json.dumps({'additional_context': 'PRE_NEST_CTX'}))\n",
+      true);
+  const std::string post_py = pike::test::WriteHookTestScript(
       env.root.Path(), "post_nest_ctx.py",
       "import json\n"
-      "print(json.dumps({'additional_context': 'POST_NEST_CTX'}))\n");
-  const std::string outer_post_py = WriteScript(
+      "print(json.dumps({'additional_context': 'POST_NEST_CTX'}))\n",
+      true);
+  const std::string outer_post_py = pike::test::WriteHookTestScript(
       env.root.Path(), "outer_post_rw.py",
       "import json, sys\n"
       "o = json.loads(sys.stdin.read())\n"
@@ -1450,11 +1413,14 @@ TEST_CASE(
           pike::json::QuoteString(outer_seen_file) +
           ", 'w') as f:\n"
           "        f.write(o['tool']['output'])\n"
-          "    print(json.dumps({'updated_output': 'OUTER_REWRITTEN'}))\n");
+          "    print(json.dumps({'updated_output': 'OUTER_REWRITTEN'}))\n",
+      true);
 
-  env.WritePostHooks({HookJson("post-nest", post_py, "bash"),
-                      HookJson("outer-post-rw", outer_post_py, "codemode")},
-                     {HookJson("pre-nest", pre_py, "bash")});
+  env.WritePostHooks(
+      {pike::test::BuildHookJsonConfig("post-nest", post_py, "bash"),
+       pike::test::BuildHookJsonConfig("outer-post-rw", outer_post_py,
+                                       "codemode")},
+      {pike::test::BuildHookJsonConfig("pre-nest", pre_py, "bash")});
 
   const std::string inner_code =
       "const r = await tools.bash({command: 'printf inner_body_one'});"
@@ -1479,7 +1445,8 @@ TEST_CASE(
   CHECK(outer_seen.find("PRE_NEST_CTX") == std::string::npos);
   CHECK(outer_seen.find("POST_NEST_CTX") == std::string::npos);
 
-  const auto* r1 = MustTool(env.C().Snapshot(), "cm_nest_ctx");
+  const auto* r1 =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_nest_ctx");
   CAPTURE(r1->content);
   CHECK(r1->success);
   CHECK(r1->content.find("OUTER_REWRITTEN") != std::string::npos);
@@ -1489,7 +1456,8 @@ TEST_CASE(
 
   const auto& reqs1 = env.models->Inference().RecordedRequests();
   REQUIRE(reqs1.size() >= 2U);
-  const auto* tm1 = FindToolMessage(reqs1.back(), "cm_nest_ctx");
+  const auto* tm1 =
+      pike::test::FindToolResultMessage(reqs1.back(), "cm_nest_ctx");
   REQUIRE(tm1 != nullptr);
   if (tm1 != nullptr) {
     CHECK(tm1->content.find("POST_NEST_CTX") != std::string::npos);
@@ -1497,7 +1465,8 @@ TEST_CASE(
   }
 
   REQUIRE(env.SubmitSettled("outer two"));
-  const auto* r2 = MustTool(env.C().Snapshot(), "cm_clean_ctx");
+  const auto* r2 =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_clean_ctx");
   CAPTURE(r2->content);
   CHECK(r2->content.find("CLEAN_OUTER") != std::string::npos);
   CHECK(r2->content.find("<hook_context>") == std::string::npos);
@@ -1529,15 +1498,17 @@ TEST_CASE(
     const std::string payload_file =
         env.root.Path() + "/" + std::string{name} + "_payload.txt";
     WriteFile(payload_file, big_ctx);
-    const std::string py =
-        WriteScript(env.root.Path(), std::string{name} + ".py",
-                    "import json\n"
-                    "with open(" +
-                        pike::json::QuoteString(payload_file) +
-                        ") as f:\n"
-                        "    txt = f.read()\n"
-                        "print(json.dumps({'additional_context': txt}))\n");
-    env.WritePostHooks({HookJson(name, py, "bash", limit_json)});
+    const std::string py = pike::test::WriteHookTestScript(
+        env.root.Path(), std::string{name} + ".py",
+        "import json\n"
+        "with open(" +
+            pike::json::QuoteString(payload_file) +
+            ") as f:\n"
+            "    txt = f.read()\n"
+            "print(json.dumps({'additional_context': txt}))\n",
+        true);
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig(name, py, "bash", limit_json)});
   };
 
   SUBCASE(
@@ -1549,7 +1520,8 @@ TEST_CASE(
              ExecutionPolicy::FullAccess(), true);
     REQUIRE(env.SubmitSettled());
 
-    const auto* rec = MustTool(env.C().Snapshot(), "b_spctx");
+    const auto* rec =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_spctx");
     CHECK(rec->success);
     const std::string inner = inner_block(rec->content);
     CAPTURE(inner);
@@ -1566,7 +1538,7 @@ TEST_CASE(
     REQUIRE(path_end != std::string::npos);
     const std::string spill_path =
         inner.substr(path_start, path_end - path_start);
-    CHECK(PathExists(spill_path));
+    CHECK(pike::test::HookFileExists(spill_path));
     CHECK(ReadFileOrEmpty(spill_path) == big_ctx);
   }
 
@@ -1578,7 +1550,8 @@ TEST_CASE(
              ExecutionPolicy::FullAccess(), true);
     REQUIRE(env.SubmitSettled());
 
-    const auto* rec = MustTool(env.C().Snapshot(), "b_spctx0");
+    const auto* rec =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_spctx0");
     CHECK(rec->success);
     CHECK(inner_block(rec->content) == big_ctx);
     CHECK(rec->content.find("bytes omitted") == std::string::npos);
@@ -1592,34 +1565,39 @@ TEST_CASE(
   PostToolEnv env;
 
   const std::string bad_json_py =
-      WriteScript(env.root.Path(), "bad_json_hook.py",
-                  "import sys\n"
-                  "sys.stdin.read()\n"
-                  "print('this is { not json')\n");
+      pike::test::WriteHookTestScript(env.root.Path(), "bad_json_hook.py",
+                                      "import sys\n"
+                                      "sys.stdin.read()\n"
+                                      "print('this is { not json')\n",
+                                      true);
   const std::string exit1_ignore_py =
-      WriteScript(env.root.Path(), "exit1_ignore.py",
-                  "import sys\n"
-                  "sys.stdin.read()\n"
-                  "sys.stderr.write('silent_fail_detail')\n"
-                  "sys.exit(1)\n");
-  const std::string exit1_deny_py =
-      WriteScript(env.root.Path(), "exit1_deny_cfg.py",
-                  "import sys\n"
-                  "sys.stdin.read()\n"
-                  "sys.stderr.write('deny_cfg_fail_detail')\n"
-                  "sys.exit(1)\n");
-  const std::string good_py = WriteScript(
+      pike::test::WriteHookTestScript(env.root.Path(), "exit1_ignore.py",
+                                      "import sys\n"
+                                      "sys.stdin.read()\n"
+                                      "sys.stderr.write('silent_fail_detail')\n"
+                                      "sys.exit(1)\n",
+                                      true);
+  const std::string exit1_deny_py = pike::test::WriteHookTestScript(
+      env.root.Path(), "exit1_deny_cfg.py",
+      "import sys\n"
+      "sys.stdin.read()\n"
+      "sys.stderr.write('deny_cfg_fail_detail')\n"
+      "sys.exit(1)\n",
+      true);
+  const std::string good_py = pike::test::WriteHookTestScript(
       env.root.Path(), "good_after_err.py",
       "import json, sys\n"
       "sys.stdin.read()\n"
-      "print(json.dumps({'updated_output': 'SURVIVED_HOOK_ERRORS'}))\n");
+      "print(json.dumps({'updated_output': 'SURVIVED_HOOK_ERRORS'}))\n",
+      true);
 
   env.WritePostHooks({
-      HookJson("h-warn-badjson", bad_json_py, "bash"),
-      HookJson("h-ignore-exit1", exit1_ignore_py, "bash",
-               R"({"on_error":"ignore"})"),
-      HookJson("h-deny-cfg", exit1_deny_py, "bash", R"({"on_error":"deny"})"),
-      HookJson("h-good", good_py, "bash"),
+      pike::test::BuildHookJsonConfig("h-warn-badjson", bad_json_py, "bash"),
+      pike::test::BuildHookJsonConfig("h-ignore-exit1", exit1_ignore_py, "bash",
+                                      R"({"on_error":"ignore"})"),
+      pike::test::BuildHookJsonConfig("h-deny-cfg", exit1_deny_py, "bash",
+                                      R"({"on_error":"deny"})"),
+      pike::test::BuildHookJsonConfig("h-good", good_py, "bash"),
   });
 
   env.Open({.turns = {pike::test::ToolTurn(
@@ -1633,8 +1611,8 @@ TEST_CASE(
 
   REQUIRE(env.SubmitSettled());
   CHECK(env.C().Snapshot().last_outcome == RunOutcome::kCompleted);
-  CHECK(MustTool(env.C().Snapshot(), "b_errs")->success);
-  CHECK(MustTool(env.C().Snapshot(), "b_errs")->content ==
+  CHECK(pike::test::MustHookToolRecord(env.C().Snapshot(), "b_errs")->success);
+  CHECK(pike::test::MustHookToolRecord(env.C().Snapshot(), "b_errs")->content ==
         "SURVIVED_HOOK_ERRORS");
 
   const auto* cw = FindCompletedByName(completed, "h-warn-badjson");

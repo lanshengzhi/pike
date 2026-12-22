@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "ProcTestHelpers.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
@@ -38,16 +39,6 @@ using pike::tools::HookRunRequest;
 using pike::tools::HookRunSummary;
 using pike::tools::HookStarted;
 
-std::string WriteScript(const std::string& dir, std::string_view name,
-                        std::string_view body, bool python = false) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = python ? "#!/usr/bin/env python3\n" : "#!/bin/sh\n";
-  content.append(body);
-  pike::test::WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
 pike::config::HookDefinition MakeHook(const std::string& script,
                                       std::string name = {},
                                       HookSource source = HookSource::kUser) {
@@ -77,30 +68,6 @@ HookRunSummary RunSync(EventLoop& loop, HookRunner& runner,
                        HookRunRequest req) {
   return pike::test::RunTaskSync(loop, runner.RunSync(std::move(req)),
                                  std::chrono::seconds{15});
-}
-
-bool ProcessGone(pid_t pid) {
-  if (pid <= 1) return true;
-  auto stat_text =
-      pike::ReadFileToString("/proc/" + std::to_string(pid) + "/stat");
-  if (!stat_text.has_value()) return true;
-  const std::size_t rparen = stat_text->rfind(')');
-  if (rparen == std::string::npos || rparen + 2 >= stat_text->size()) {
-    return true;
-  }
-  const char state = (*stat_text)[rparen + 2];
-  return state == 'Z' || state == 'X';
-}
-
-bool HasEntry(const std::vector<HookEntry>& entries, std::string_view kind,
-              std::string_view text_substr = {}) {
-  for (const auto& e : entries) {
-    if (e.kind == kind && (text_substr.empty() ||
-                           e.text.find(text_substr) != std::string::npos)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 struct ProgressLog {
@@ -133,9 +100,10 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
   log.Attach(runner);
 
   SUBCASE("empty and whitespace stdout map to pass") {
-    auto blank =
-        WriteScript(dir.Path(), "blank.sh", "cat >/dev/null\nexit 0\n");
-    auto ws = WriteScript(dir.Path(), "ws.sh", "printf '  \\n\\t\\n'\n");
+    auto blank = pike::test::WriteHookTestScript(dir.Path(), "blank.sh",
+                                                 "cat >/dev/null\nexit 0\n");
+    auto ws = pike::test::WriteHookTestScript(dir.Path(), "ws.sh",
+                                              "printf '  \\n\\t\\n'\n");
     auto s = RunSync(loop, runner,
                      BaseRequest(HookEventKind::kPreToolUse,
                                  {MakeHook(blank), MakeHook(ws)}, dir.Path()));
@@ -151,21 +119,21 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
   }
 
   SUBCASE("explicit decisions, optional fields, and project allow downgrade") {
-    auto allow_u = WriteScript(
+    auto allow_u = pike::test::WriteHookTestScript(
         dir.Path(), "allow_u.sh",
         "echo '{\"decision\":\"allow\",\"reason\":\"safe cmd\","
         "\"system_message\":\"auto-approved\",\"additional_context\":"
         "\"ctx-data\"}'\n");
-    auto ask_u = WriteScript(
+    auto ask_u = pike::test::WriteHookTestScript(
         dir.Path(), "ask_u.sh",
         "echo '{\"decision\":\"ask\",\"reason\":\"check please\"}'\n");
-    auto deny_u = WriteScript(
+    auto deny_u = pike::test::WriteHookTestScript(
         dir.Path(), "deny_u.sh",
         "echo '{\"decision\":\"deny\",\"reason\":\"blocked cmd\"}'\n");
-    auto pass_explicit =
-        WriteScript(dir.Path(), "pass.sh", "echo '{\"decision\":\"pass\"}'\n");
-    auto no_dec = WriteScript(dir.Path(), "nodec.sh",
-                              "echo '{\"reason\":\"only reason\"}'\n");
+    auto pass_explicit = pike::test::WriteHookTestScript(
+        dir.Path(), "pass.sh", "echo '{\"decision\":\"pass\"}'\n");
+    auto no_dec = pike::test::WriteHookTestScript(
+        dir.Path(), "nodec.sh", "echo '{\"reason\":\"only reason\"}'\n");
 
     auto h1 = MakeHook(allow_u, "u-allow", HookSource::kUser);
     h1.status_message = "checking safety";
@@ -194,13 +162,16 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
     CHECK(log.completed[2].status == "blocked");
     CHECK(log.completed[0].tool_call_id == "tc-42");
     CHECK(log.completed[0].status_message == "checking safety");
-    CHECK(
-        HasEntry(log.completed[0].entries, "system_message", "auto-approved"));
-    CHECK(HasEntry(log.completed[2].entries, "feedback", "blocked cmd"));
+    CHECK(pike::test::HookHasEntry(log.completed[0].entries, "system_message",
+                                   "auto-approved"));
+    CHECK(pike::test::HookHasEntry(log.completed[2].entries, "feedback",
+                                   "blocked cmd"));
     // additional_context projects a context entry; system_message never does.
-    CHECK(HasEntry(log.completed[0].entries, "context", "ctx-data"));
-    CHECK_FALSE(HasEntry(log.completed[0].entries, "context", "auto-approved"));
-    CHECK_FALSE(HasEntry(log.completed[1].entries, "context"));
+    CHECK(pike::test::HookHasEntry(log.completed[0].entries, "context",
+                                   "ctx-data"));
+    CHECK_FALSE(pike::test::HookHasEntry(log.completed[0].entries, "context",
+                                         "auto-approved"));
+    CHECK_FALSE(pike::test::HookHasEntry(log.completed[1].entries, "context"));
 
     // Project-scoped allow downgrades to pass; project ask and deny stay.
     log.started.clear();
@@ -222,9 +193,10 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
   SUBCASE("deterministic order and default hook names") {
     const std::string order_file = dir.Path() + "/order.txt";
     auto mk = [&](std::string_view tag, std::string_view script_name) {
-      auto p = WriteScript(dir.Path(), script_name,
-                           "printf '%s\\n' '" + std::string{tag} + "' >> \"" +
-                               order_file + "\"\nexit 0\n");
+      auto p = pike::test::WriteHookTestScript(
+          dir.Path(), script_name,
+          "printf '%s\\n' '" + std::string{tag} + "' >> \"" + order_file +
+              "\"\nexit 0\n");
       auto def = MakeHook(p, "", HookSource::kUser);
       def.env["ORDER_FILE"] = order_file;
       return def;
@@ -245,7 +217,7 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
   SUBCASE(
       "exit 0 decodes additional_context, updated_arguments, updated_output "
       "types") {
-    auto ok = WriteScript(
+    auto ok = pike::test::WriteHookTestScript(
         dir.Path(), "okfields.sh",
         "echo '{\"additional_context\":\"ctx\",\"updated_arguments\":"
         "{\"command\":\"ls\"},\"updated_output\":\"new out\"}'\n");
@@ -284,7 +256,8 @@ with open(os.environ["DUMP_FILE"], "w") as f:
     json.dump({"stdin": obj, "env": env, "cwd": os.getcwd()}, f)
 print('{"decision":"pass","reason":"captured"}')
 )PY";
-    auto script = WriteScript(dir.Path(), "capture.py", py_body, true);
+    auto script = pike::test::WriteHookTestScript(dir.Path(), "capture.py",
+                                                  py_body, true);
     auto def = MakeHook(script, "cap-hook", HookSource::kExplicit);
     def.env["DUMP_FILE"] = dump_path;
     def.env["CUSTOM_OVERLAY"] = "custom-val";
@@ -370,13 +343,13 @@ print('{"decision":"pass","reason":"captured"}')
     CHECK(root.GetString("cwd") == std::optional<std::string_view>{dir.Path()});
 
     // Null optionals serialize as JSON null, not strings.
-    auto null_script =
-        WriteScript(dir.Path(), "nulls.py",
-                    "import json,sys\no=json.loads(sys.stdin.read())\n"
-                    "assert o['session_locator'] is None, o\n"
-                    "assert o['parent_tool_call_id'] is None, o\n"
-                    "print('{\"decision\":\"pass\"}')\n",
-                    true);
+    auto null_script = pike::test::WriteHookTestScript(
+        dir.Path(), "nulls.py",
+        "import json,sys\no=json.loads(sys.stdin.read())\n"
+        "assert o['session_locator'] is None, o\n"
+        "assert o['parent_tool_call_id'] is None, o\n"
+        "print('{\"decision\":\"pass\"}')\n",
+        true);
     auto nreq = BaseRequest(HookEventKind::kPreToolUse, {MakeHook(null_script)},
                             dir.Path());
     nreq.tool_call_id = "tc-null";
@@ -388,9 +361,9 @@ print('{"decision":"pass","reason":"captured"}')
   }
 
   SUBCASE("hook env overlays Pike PIKE_* variables last") {
-    auto script =
-        WriteScript(dir.Path(), "overlay.sh",
-                    "printf '%s' \"$PIKE_CWD\" > \"$OUT_FILE\"\nexit 0\n");
+    auto script = pike::test::WriteHookTestScript(
+        dir.Path(), "overlay.sh",
+        "printf '%s' \"$PIKE_CWD\" > \"$OUT_FILE\"\nexit 0\n");
     auto def = MakeHook(script);
     def.env["OUT_FILE"] = dir.Path() + "/cwd_override.txt";
     def.env["PIKE_CWD"] = "/hook/overridden/cwd";
@@ -406,10 +379,11 @@ print('{"decision":"pass","reason":"captured"}')
 
   SUBCASE("early stdin close is honored and child exit code still wins") {
     // Script exits immediately without reading a large stdin payload.
-    auto deny_fast = WriteScript(dir.Path(), "fast_deny.sh",
-                                 "echo 'stop right there' >&2\nexit 2\n");
-    auto allow_fast = WriteScript(dir.Path(), "fast_allow.sh",
-                                  "echo '{\"decision\":\"allow\"}'\nexit 0\n");
+    auto deny_fast = pike::test::WriteHookTestScript(
+        dir.Path(), "fast_deny.sh", "echo 'stop right there' >&2\nexit 2\n");
+    auto allow_fast = pike::test::WriteHookTestScript(
+        dir.Path(), "fast_allow.sh",
+        "echo '{\"decision\":\"allow\"}'\nexit 0\n");
     const std::string big_text(256U * 1024U, 'q');
     for (const auto& script : {deny_fast, allow_fast}) {
       auto def = MakeHook(script);
@@ -432,7 +406,7 @@ print('{"decision":"pass","reason":"captured"}')
   }
 
   SUBCASE("non-blocking backpressure delivers multi-megabyte stdin") {
-    auto script = WriteScript(
+    auto script = pike::test::WriteHookTestScript(
         dir.Path(), "drain.py",
         "import json,sys\nraw=sys.stdin.read()\no=json.loads(raw)\n"
         "print(json.dumps({'decision':'ask','reason':str(len(o['pad']))}))\n",
@@ -460,8 +434,8 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
   SUBCASE(
       "exit 2 with stderr denies on blocking events and feeds back on "
       "post_tool_use") {
-    auto ex2 = WriteScript(dir.Path(), "ex2.sh",
-                           "echo '  policy violation  ' >&2\nexit 2\n");
+    auto ex2 = pike::test::WriteHookTestScript(
+        dir.Path(), "ex2.sh", "echo '  policy violation  ' >&2\nexit 2\n");
     auto s = RunSync(
         loop, runner,
         BaseRequest(HookEventKind::kPreToolUse, {MakeHook(ex2)}, dir.Path()));
@@ -481,7 +455,8 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
     CHECK_FALSE(post_s.outcomes[0].hook_error);
     REQUIRE(log.completed.size() == 1U);
     CHECK(log.completed[0].status == "blocked");
-    CHECK(HasEntry(log.completed[0].entries, "feedback", "policy violation"));
+    CHECK(pike::test::HookHasEntry(log.completed[0].entries, "feedback",
+                                   "policy violation"));
 
     // user_prompt_submit and stop also block on exit 2 + stderr.
     for (auto kind : {HookEventKind::kUserPromptSubmit, HookEventKind::kStop}) {
@@ -493,8 +468,8 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
   }
 
   SUBCASE("exit 2 blank stderr is hook_error") {
-    auto ex2_blank =
-        WriteScript(dir.Path(), "ex2b.sh", "echo '   ' >&2\nexit 2\n");
+    auto ex2_blank = pike::test::WriteHookTestScript(
+        dir.Path(), "ex2b.sh", "echo '   ' >&2\nexit 2\n");
     auto s = RunSync(loop, runner,
                      BaseRequest(HookEventKind::kPreToolUse,
                                  {MakeHook(ex2_blank)}, dir.Path()));
@@ -505,8 +480,10 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
   }
 
   SUBCASE("non-zero exit, signal, and spawn failure are hook_error") {
-    auto ex1 = WriteScript(dir.Path(), "ex1.sh", "echo out\nexit 1\n");
-    auto sig = WriteScript(dir.Path(), "sig.sh", "kill -TERM $$\n");
+    auto ex1 = pike::test::WriteHookTestScript(dir.Path(), "ex1.sh",
+                                               "echo out\nexit 1\n");
+    auto sig = pike::test::WriteHookTestScript(dir.Path(), "sig.sh",
+                                               "kill -TERM $$\n");
     auto missing = MakeHook(dir.Path() + "/does-not-exist-xyz");
     auto s = RunSync(
         loop, runner,
@@ -542,11 +519,11 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
     std::vector<pike::config::HookDefinition> hooks;
     for (std::size_t i = 0; i < bad_outputs.size(); ++i) {
       const std::string script_name = "bad_" + std::to_string(i) + ".py";
-      hooks.push_back(MakeHook(
-          WriteScript(dir.Path(), script_name,
-                      "import sys\nsys.stdout.write(" +
-                          pike::json::QuoteString(bad_outputs[i]) + ")\n",
-                      true)));
+      hooks.push_back(MakeHook(pike::test::WriteHookTestScript(
+          dir.Path(), script_name,
+          "import sys\nsys.stdout.write(" +
+              pike::json::QuoteString(bad_outputs[i]) + ")\n",
+          true)));
     }
     ProgressLog log;
     log.Attach(runner);
@@ -562,15 +539,16 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
       CHECK(s.outcomes[i].error_warned);
       CHECK_FALSE(s.outcomes[i].error_detail.empty());
       CHECK(log.completed[i].status == "failed");
-      CHECK(HasEntry(log.completed[i].entries, "warning"));
+      CHECK(pike::test::HookHasEntry(log.completed[i].entries, "warning"));
     }
   }
 
   SUBCASE("on_error warn, ignore, and deny map hook errors distinctly") {
-    auto bad = WriteScript(dir.Path(), "bad.sh", "echo broken\n");
-    auto pass_marker =
-        WriteScript(dir.Path(), "after.sh",
-                    "touch \"$MARK\"\necho '{\"decision\":\"ask\"}'\n");
+    auto bad =
+        pike::test::WriteHookTestScript(dir.Path(), "bad.sh", "echo broken\n");
+    auto pass_marker = pike::test::WriteHookTestScript(
+        dir.Path(), "after.sh",
+        "touch \"$MARK\"\necho '{\"decision\":\"ask\"}'\n");
 
     // warn: continues to next hook, emits warning entry.
     {
@@ -588,7 +566,7 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
       CHECK(s.outcomes[1].decision == HookDecision::kAsk);
       REQUIRE(log.completed.size() == 2U);
       CHECK(log.completed[0].status == "failed");
-      CHECK(HasEntry(log.completed[0].entries, "warning"));
+      CHECK(pike::test::HookHasEntry(log.completed[0].entries, "warning"));
     }
 
     // ignore: continues silently with failed status and no warning entry.
@@ -646,16 +624,17 @@ TEST_CASE("HookRunner: 1 MiB stdout ceiling and 64 KiB stderr cap") {
     const std::size_t pad_len = kCap - prefix.size() - suffix.size();
     const std::string exact = prefix + std::string(pad_len, 'a') + suffix;
     REQUIRE(exact.size() == kCap);
-    auto exact_script = WriteScript(dir.Path(), "exact.py",
-                                    "import sys\nsys.stdout.write(" +
-                                        pike::json::QuoteString(exact) + ")\n",
-                                    true);
-    auto over_script =
-        WriteScript(dir.Path(), "over.py",
-                    "import sys\nsys.stdout.write(" +
-                        pike::json::QuoteString(exact + " ") + ")\n",
-                    true);
-    auto huge_script = WriteScript(
+    auto exact_script = pike::test::WriteHookTestScript(
+        dir.Path(), "exact.py",
+        "import sys\nsys.stdout.write(" + pike::json::QuoteString(exact) +
+            ")\n",
+        true);
+    auto over_script = pike::test::WriteHookTestScript(
+        dir.Path(), "over.py",
+        "import sys\nsys.stdout.write(" + pike::json::QuoteString(exact + " ") +
+            ")\n",
+        true);
+    auto huge_script = pike::test::WriteHookTestScript(
         dir.Path(), "huge.sh",
         "head -c 1200000 /dev/zero | tr '\\0' 'x'\necho '{\"decision\":"
         "\"deny\"}'\n");
@@ -687,7 +666,7 @@ TEST_CASE("HookRunner: 1 MiB stdout ceiling and 64 KiB stderr cap") {
   }
 
   SUBCASE("stderr ceiling bounds exit-2 reason at 64 KiB") {
-    auto noisy = WriteScript(
+    auto noisy = pike::test::WriteHookTestScript(
         dir.Path(), "noisy.sh",
         "python3 -c 'import sys; sys.stderr.write(\"e\" * 100000)'\nexit 2\n");
     auto s = RunSync(
@@ -721,7 +700,8 @@ TEST_CASE(
         pid_file +
         "\"\n"
         "sleep 30\n";
-    auto script = WriteScript(dir.Path(), "timeout_ign.sh", body);
+    auto script =
+        pike::test::WriteHookTestScript(dir.Path(), "timeout_ign.sh", body);
     auto def = MakeHook(script, "slow-guard");
     def.timeout_ms = 200;
     def.on_error = HookErrorPolicy::kDeny;  // timeout is hook_error, not cancel
@@ -757,18 +737,20 @@ TEST_CASE(
     // Grandchild may receive SIGKILL from the orphan-drain path immediately
     // before RunSync settles; allow reactor/kernel scheduling for exit.
     CHECK(pike::test::PumpUntil(
-        loop, [&] { return ProcessGone(gp); }, std::chrono::seconds{3}));
-    CHECK(ProcessGone(leader));
+        loop, [&] { return pike::test::HookProcessGone(gp); },
+        std::chrono::seconds{3}));
+    CHECK(pike::test::HookProcessGone(leader));
   }
 
   SUBCASE("orphan pipe holder killed on normal exit via 200ms drain window") {
     const std::string pid_file = dir.Path() + "/orphan.pid";
-    auto script = WriteScript(dir.Path(), "orphan.sh",
-                              "( trap '' TERM; sleep 30 ) &\n"
-                              "echo \"$!\" > \"" +
-                                  pid_file +
-                                  "\"\n"
-                                  "exit 0\n");
+    auto script =
+        pike::test::WriteHookTestScript(dir.Path(), "orphan.sh",
+                                        "( trap '' TERM; sleep 30 ) &\n"
+                                        "echo \"$!\" > \"" +
+                                            pid_file +
+                                            "\"\n"
+                                            "exit 0\n");
     const auto t0 = EventLoop::Now();
     auto s = RunSync(loop, runner,
                      BaseRequest(HookEventKind::kPreToolUse, {MakeHook(script)},
@@ -783,21 +765,22 @@ TEST_CASE(
     CHECK(elapsed_ms < 4000);
     const auto pid = ReadPidFile(pid_file);
     REQUIRE(pid.has_value());
-    CHECK(pike::test::PumpUntil(loop, [&] { return ProcessGone(*pid); }, 3s));
+    CHECK(pike::test::PumpUntil(
+        loop, [&] { return pike::test::HookProcessGone(*pid); }, 3s));
   }
 
   SUBCASE("Interrupt via CancelToken aborts promptly without on_error deny") {
     const std::string marker = dir.Path() + "/started.marker";
     const std::string pid_file = dir.Path() + "/hook.pid";
-    auto script = WriteScript(dir.Path(), "slow.sh",
-                              "trap '' TERM\n"
-                              "echo $$ > \"" +
-                                  pid_file +
-                                  "\"\n"
-                                  "touch \"" +
-                                  marker +
-                                  "\"\n"
-                                  "sleep 30\n");
+    auto script = pike::test::WriteHookTestScript(dir.Path(), "slow.sh",
+                                                  "trap '' TERM\n"
+                                                  "echo $$ > \"" +
+                                                      pid_file +
+                                                      "\"\n"
+                                                      "touch \"" +
+                                                      marker +
+                                                      "\"\n"
+                                                      "sleep 30\n");
     auto def = MakeHook(script, "slow-interrupt");
     def.timeout_ms = 30000;
     def.on_error = HookErrorPolicy::kDeny;
@@ -829,13 +812,14 @@ TEST_CASE(
     CHECK(summary.outcomes[0].decision == HookDecision::kPass);
     const auto pid = ReadPidFile(pid_file);
     REQUIRE(pid.has_value());
-    CHECK(pike::test::PumpUntil(loop, [&] { return ProcessGone(*pid); }, 3s));
+    CHECK(pike::test::PumpUntil(
+        loop, [&] { return pike::test::HookProcessGone(*pid); }, 3s));
   }
 
   SUBCASE("Shutdown during run cancels cleanly and suppresses later work") {
     const std::string marker = dir.Path() + "/shutdown_started";
-    auto script = WriteScript(dir.Path(), "sd.sh",
-                              "touch \"" + marker + "\"\nsleep 30\n");
+    auto script = pike::test::WriteHookTestScript(
+        dir.Path(), "sd.sh", "touch \"" + marker + "\"\nsleep 30\n");
     auto def = MakeHook(script);
     def.timeout_ms = 30000;
     def.on_error = HookErrorPolicy::kDeny;
@@ -870,7 +854,7 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
     ProgressLog log;
     log.Attach(runner);
     const std::string marker = dir.Path() + "/edit_hook_marker";
-    auto script = WriteScript(
+    auto script = pike::test::WriteHookTestScript(
         dir.Path(), "edit_hook.sh",
         "touch \"" + marker + "\"\necho '{\"decision\":\"deny\"}'\n");
     auto def = MakeHook(script);
@@ -899,12 +883,13 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
     HookRunner runner{loop};
     const std::string m1 = dir.Path() + "/m1";
     const std::string m2 = dir.Path() + "/m2";
-    auto h1s =
-        WriteScript(dir.Path(), "h1.sh",
-                    "touch \"" + m1 +
-                        "\"\n"
-                        "echo '{\"decision\":\"deny\",\"reason\":\"no\"}'\n");
-    auto h2s = WriteScript(dir.Path(), "h2.sh", "touch \"" + m2 + "\"\n");
+    auto h1s = pike::test::WriteHookTestScript(
+        dir.Path(), "h1.sh",
+        "touch \"" + m1 +
+            "\"\n"
+            "echo '{\"decision\":\"deny\",\"reason\":\"no\"}'\n");
+    auto h2s = pike::test::WriteHookTestScript(dir.Path(), "h2.sh",
+                                               "touch \"" + m2 + "\"\n");
     auto req = BaseRequest(
         HookEventKind::kPreToolUse,
         {MakeHook(h1s, "first-deny"), MakeHook(h2s, "second")}, dir.Path());
@@ -923,8 +908,8 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
     ProgressLog log;
     log.Attach(runner);
     const std::string marker = dir.Path() + "/depth_marker";
-    auto script =
-        WriteScript(dir.Path(), "depth.sh", "touch \"" + marker + "\"\n");
+    auto script = pike::test::WriteHookTestScript(dir.Path(), "depth.sh",
+                                                  "touch \"" + marker + "\"\n");
     pike::test::ScopedEnv depth_env{"PIKE_HOOK_DEPTH", "1"};
     CHECK(HookRunner::HooksDisabledByDepth());
     auto req =
@@ -943,7 +928,7 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
     HookRunner runner{loop};
     pike::test::ScopedEnv depth_env{"PIKE_HOOK_DEPTH", "garbage"};
     CHECK_FALSE(HookRunner::HooksDisabledByDepth());
-    auto script = WriteScript(
+    auto script = pike::test::WriteHookTestScript(
         dir.Path(), "depth_val.sh",
         "echo '{\"decision\":\"pass\",\"reason\":\"'\"$PIKE_HOOK_DEPTH\""
         "'\"}'\n");
@@ -957,8 +942,8 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
   SUBCASE("runner destroyed inside synchronous on_started observer is safe") {
     auto runner = std::make_unique<HookRunner>(loop);
     const std::string marker = dir.Path() + "/destroy_marker";
-    auto script = WriteScript(dir.Path(), "destroy.sh",
-                              "touch \"" + marker + "\"\nsleep 30\n");
+    auto script = pike::test::WriteHookTestScript(
+        dir.Path(), "destroy.sh", "touch \"" + marker + "\"\nsleep 30\n");
     runner->SetObservers([&](const HookStarted&) { runner.reset(); },
                          [](const HookCompleted&) {});
     auto req =
@@ -970,7 +955,8 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
 
   SUBCASE("runner Shutdown inside on_started observer cancels cleanly") {
     HookRunner runner{loop};
-    auto script = WriteScript(dir.Path(), "sd_obs.sh", "sleep 30\n");
+    auto script =
+        pike::test::WriteHookTestScript(dir.Path(), "sd_obs.sh", "sleep 30\n");
     runner.SetObservers([&](const HookStarted&) { runner.Shutdown(); },
                         [](const HookCompleted&) {});
     auto s = RunSync(loop, runner,

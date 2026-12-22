@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "MockProviderEnvironment.hpp"
 #include "ProcTestHelpers.hpp"
 #include "PikeE2ERunner.hpp"
@@ -52,21 +53,6 @@ using pike::session::ToolExecutionRecord;
 using pike::tools::ExecutionPolicy;
 using pike::tools::ToolPipeline;
 
-bool ExistsFile(const std::string& p) {
-  std::error_code ec;
-  return std::filesystem::exists(p, ec);
-}
-
-std::string WriteScript(const std::string& dir, std::string_view name,
-                        std::string_view body, bool python = false) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = python ? "#!/usr/bin/env python3\n" : "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
 std::string MakeHookJson(std::string_view name, const std::string& script,
                          std::string_view matcher,
                          std::string_view on_error = {},
@@ -88,34 +74,6 @@ std::string MakeHookJson(std::string_view name, const std::string& script,
   return w.Finish();
 }
 
-std::string PreToolHooksBody(const std::vector<std::string>& defs) {
-  std::string out = "{\"hooks\":{\"pre_tool_use\":[";
-  for (std::size_t i = 0; i < defs.size(); ++i) {
-    if (i != 0) out.push_back(',');
-    out.append(defs[i]);
-  }
-  out.append("]}}");
-  return out;
-}
-
-const ToolExecutionRecord* ToolRec(const ReadModelBase& snap,
-                                   std::string_view id) {
-  const auto* r = FindToolRecord(snap, id);
-  if (r == nullptr) FAIL("missing tool record");
-  return r;
-}
-
-bool ProcessGone(pid_t pid) {
-  if (pid <= 1) return true;
-  auto stat_text =
-      pike::ReadFileToString("/proc/" + std::to_string(pid) + "/stat");
-  if (!stat_text.has_value()) return true;
-  const std::size_t rp = stat_text->rfind(')');
-  if (rp == std::string::npos || rp + 2 >= stat_text->size()) return true;
-  const char state = (*stat_text)[rp + 2];
-  return state == 'Z' || state == 'X';
-}
-
 struct SessionRig {
   TempDir root{};
   std::string ws;
@@ -131,7 +89,8 @@ struct SessionRig {
   }
 
   void WriteUserHooks(const std::vector<std::string>& defs) {
-    WriteFileWithParents(cdir + "/hooks.json", PreToolHooksBody(defs));
+    WriteFileWithParents(cdir + "/hooks.json",
+                         pike::test::HookConfigFileBody(defs));
   }
 
   void Open(pike::ai::MockScript script,
@@ -167,11 +126,7 @@ struct SessionRig {
   [[nodiscard]] SessionCoordinator& C() { return *coord; }
 
   bool RunPrompt(std::string_view text = "go") {
-    if (coord == nullptr) return false;
-    if (!coord->Submit(SubmitPrompt{.prompt = std::string{text}}).has_value()) {
-      return false;
-    }
-    return PumpUntil(loop, [&] { return coord->turn_settled(); }, 30s);
+    return pike::test::SubmitHookPromptAndWait(loop, coord.get(), text);
   }
 };
 
@@ -198,8 +153,10 @@ TEST_CASE(
       "exit 0 blank pass runs tool; omitted on_error defaults to warn on "
       "invalid JSON and emits warning entry") {
     SessionRig rig;
-    auto pass_s = WriteScript(rig.root.Path(), "p.sh", "cat >/dev/null\n");
-    auto bad_s = WriteScript(rig.root.Path(), "bad.sh", "echo not-json\n");
+    auto pass_s = pike::test::WriteHookTestScript(rig.root.Path(), "p.sh",
+                                                  "cat >/dev/null\n");
+    auto bad_s = pike::test::WriteHookTestScript(rig.root.Path(), "bad.sh",
+                                                 "echo not-json\n");
     rig.WriteUserHooks({MakeHookJson("blank-pass", pass_s, ""),
                         MakeHookJson("default-warn", bad_s, "bash")});
 
@@ -213,7 +170,7 @@ TEST_CASE(
     StreamRecorder rec{rig.C()};
     REQUIRE(rig.RunPrompt());
 
-    const auto* r = ToolRec(rig.C().Snapshot(), "b1");
+    const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
     if (r != nullptr) CHECK(r->success);
     REQUIRE(completed.size() == 2U);
     CHECK(completed[0].status == "completed");
@@ -229,7 +186,8 @@ TEST_CASE(
   SUBCASE("on_error ignore continues silently and on_error deny blocks") {
     {
       SessionRig rig;
-      auto bad_s = WriteScript(rig.root.Path(), "bad.sh", "exit 9\n");
+      auto bad_s = pike::test::WriteHookTestScript(rig.root.Path(), "bad.sh",
+                                                   "exit 9\n");
       rig.WriteUserHooks({MakeHookJson("ig", bad_s, "bash", "ignore")});
       rig.Open({
           .turns = {pike::test::ToolTurn({BashCall("b1", "echo ignored-ok")}),
@@ -239,7 +197,7 @@ TEST_CASE(
       auto sub = pike::test::OnPatch<HookCompleted>(
           rig.C(), [&](const HookCompleted& c) { completed.push_back(c); });
       REQUIRE(rig.RunPrompt());
-      const auto* r = ToolRec(rig.C().Snapshot(), "b1");
+      const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
       if (r != nullptr) CHECK(r->success);
       REQUIRE(completed.size() == 1U);
       CHECK(completed[0].status == "failed");
@@ -247,7 +205,8 @@ TEST_CASE(
     }
     {
       SessionRig rig;
-      auto bad_s = WriteScript(rig.root.Path(), "bad.sh", "exit 1\n");
+      auto bad_s = pike::test::WriteHookTestScript(rig.root.Path(), "bad.sh",
+                                                   "exit 1\n");
       rig.WriteUserHooks({MakeHookJson("dn", bad_s, "bash", "deny")});
       const std::string out = rig.ws + "/denied-file.txt";
       rig.Open({
@@ -258,8 +217,8 @@ TEST_CASE(
       auto sub = pike::test::OnPatch<HookCompleted>(
           rig.C(), [&](const HookCompleted& c) { completed.push_back(c); });
       REQUIRE(rig.RunPrompt());
-      CHECK_FALSE(ExistsFile(out));
-      const auto* r = ToolRec(rig.C().Snapshot(), "b1");
+      CHECK_FALSE(pike::test::HookFileExists(out));
+      const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
       if (r != nullptr) {
         CHECK_FALSE(r->success);
         CHECK(r->error_code == "PermissionDenied");
@@ -279,8 +238,9 @@ TEST_CASE(
       "hook_error warn") {
     {
       SessionRig rig;
-      auto ex2 = WriteScript(rig.root.Path(), "ex2.sh",
-                             "echo 'shorthand guard block' >&2\nexit 2\n");
+      auto ex2 = pike::test::WriteHookTestScript(
+          rig.root.Path(), "ex2.sh",
+          "echo 'shorthand guard block' >&2\nexit 2\n");
       rig.WriteUserHooks({MakeHookJson("ex2", ex2, "bash")});
       const std::string out = rig.ws + "/never.txt";
       rig.Open({
@@ -291,8 +251,8 @@ TEST_CASE(
       auto sub = pike::test::OnPatch<HookCompleted>(
           rig.C(), [&](const HookCompleted& c) { completed.push_back(c); });
       REQUIRE(rig.RunPrompt());
-      CHECK_FALSE(ExistsFile(out));
-      const auto* r = ToolRec(rig.C().Snapshot(), "b1");
+      CHECK_FALSE(pike::test::HookFileExists(out));
+      const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
       if (r != nullptr) {
         CHECK_FALSE(r->success);
         CHECK(r->content.find("shorthand guard block") != std::string::npos);
@@ -302,25 +262,26 @@ TEST_CASE(
     }
     {
       SessionRig rig;
-      auto ex2b = WriteScript(rig.root.Path(), "ex2b.sh", "exit 2\n");
+      auto ex2b = pike::test::WriteHookTestScript(rig.root.Path(), "ex2b.sh",
+                                                  "exit 2\n");
       rig.WriteUserHooks({MakeHookJson("ex2b", ex2b, "bash")});
       rig.Open({
           .turns = {pike::test::ToolTurn({BashCall("b1", "echo still-runs")}),
                     pike::test::TextTurn("done")},
       });
       REQUIRE(rig.RunPrompt());
-      const auto* r = ToolRec(rig.C().Snapshot(), "b1");
+      const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
       if (r != nullptr) CHECK(r->success);
     }
   }
 
   SUBCASE(">1 MiB stdout is hook_error (deny blocks, never truncates JSON)") {
     SessionRig rig;
-    auto big =
-        WriteScript(rig.root.Path(), "big.py",
-                    "import sys\nsys.stdout.write('{\"decision\":\"pass\"}')\n"
-                    "sys.stdout.write(' ' * (1024*1024))\n",
-                    true);
+    auto big = pike::test::WriteHookTestScript(
+        rig.root.Path(), "big.py",
+        "import sys\nsys.stdout.write('{\"decision\":\"pass\"}')\n"
+        "sys.stdout.write(' ' * (1024*1024))\n",
+        true);
     rig.WriteUserHooks({MakeHookJson("big", big, "bash", "deny")});
     const std::string out = rig.ws + "/big-blocked.txt";
     rig.Open({
@@ -328,7 +289,7 @@ TEST_CASE(
                   pike::test::TextTurn("done")},
     });
     REQUIRE(rig.RunPrompt());
-    CHECK_FALSE(ExistsFile(out));
+    CHECK_FALSE(pike::test::HookFileExists(out));
   }
 
   SUBCASE(
@@ -336,7 +297,7 @@ TEST_CASE(
       "into model context or tool result") {
     SessionRig rig;
     const std::string secret_text = "USER_ONLY_SYSMSG_7f3a91";
-    auto sys_s = WriteScript(
+    auto sys_s = pike::test::WriteHookTestScript(
         rig.root.Path(), "sysmsg.py",
         "import json\nprint(json.dumps({'decision':'pass','reason':'ok',"
         "'system_message':'" +
@@ -368,7 +329,7 @@ TEST_CASE(
     }
     CHECK(found_sys);
 
-    const auto* rec = ToolRec(rig.C().Snapshot(), "b1");
+    const auto* rec = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
     if (rec != nullptr) {
       CHECK(rec->success);
       CHECK(rec->content.find(secret_text) == std::string::npos);
@@ -400,8 +361,8 @@ TEST_CASE(
     {
       SessionRig rig;
       const std::string marker = rig.root.Path() + "/no_hooks_mark";
-      auto s =
-          WriteScript(rig.root.Path(), "nh.sh", "touch \"" + marker + "\"\n");
+      auto s = pike::test::WriteHookTestScript(rig.root.Path(), "nh.sh",
+                                               "touch \"" + marker + "\"\n");
       rig.WriteUserHooks({MakeHookJson("nh", s, "bash")});
       rig.Open(
           {
@@ -411,7 +372,7 @@ TEST_CASE(
           pike::config::ResourceLoaderOptions{}, true);
       StreamRecorder rec{rig.C()};
       REQUIRE(rig.RunPrompt());
-      CHECK_FALSE(ExistsFile(marker));
+      CHECK_FALSE(pike::test::HookFileExists(marker));
       CHECK(CountPatches<HookStarted>(rec.Captured().patches) == 0U);
       CHECK(CountPatches<HookCompleted>(rec.Captured().patches) == 0U);
     }
@@ -421,11 +382,11 @@ TEST_CASE(
     pike::test::ScopedEnv depth{"PIKE_HOOK_DEPTH", "1"};
     SessionRig rig;
     const std::string marker = rig.root.Path() + "/inproc_depth_mark";
-    auto s =
-        WriteScript(rig.root.Path(), "d.sh",
-                    "touch \"" + marker +
-                        "\"\n"
-                        "echo '{\"decision\":\"deny\",\"reason\":\"no\"}'\n");
+    auto s = pike::test::WriteHookTestScript(
+        rig.root.Path(), "d.sh",
+        "touch \"" + marker +
+            "\"\n"
+            "echo '{\"decision\":\"deny\",\"reason\":\"no\"}'\n");
     rig.WriteUserHooks({MakeHookJson("depth-skip", s, "bash")});
     rig.Open({
         .turns = {pike::test::ToolTurn({BashCall("b1", "echo depth-ok")}),
@@ -433,24 +394,24 @@ TEST_CASE(
     });
     StreamRecorder rec{rig.C()};
     REQUIRE(rig.RunPrompt());
-    CHECK_FALSE(ExistsFile(marker));
+    CHECK_FALSE(pike::test::HookFileExists(marker));
     CHECK(CountPatches<HookStarted>(rec.Captured().patches) == 0U);
-    const auto* r = ToolRec(rig.C().Snapshot(), "b1");
+    const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
     if (r != nullptr) CHECK(r->success);
   }
 
   SUBCASE("PCRE2 metacharacter matcher works and regex matcher is three-tier") {
     SessionRig rig;
     const std::string marker = rig.root.Path() + "/regex_matcher";
-    auto s = WriteScript(rig.root.Path(), "rx.sh",
-                         "touch \"" + marker + "\"\nexit 0\n");
+    auto s = pike::test::WriteHookTestScript(
+        rig.root.Path(), "rx.sh", "touch \"" + marker + "\"\nexit 0\n");
     rig.WriteUserHooks({MakeHookJson("rx", s, "^(bash|read)$")});
     rig.Open({
         .turns = {pike::test::ToolTurn({BashCall("b1", "echo rx")}),
                   pike::test::TextTurn("done")},
     });
     REQUIRE(rig.RunPrompt());
-    CHECK(ExistsFile(marker));
+    CHECK(pike::test::HookFileExists(marker));
   }
 }
 
@@ -464,13 +425,14 @@ TEST_CASE(
       "SIGTERM-ignoring grandchild") {
     SessionRig rig;
     const std::string gc_pid_file = rig.root.Path() + "/gc.pid";
-    const std::string script = WriteScript(rig.root.Path(), "slow_timeout.sh",
-                                           "trap '' TERM\n"
-                                           "( trap '' TERM; sleep 30 ) &\n"
-                                           "echo \"$!\" > \"" +
-                                               gc_pid_file +
-                                               "\"\n"
-                                               "sleep 30\n");
+    const std::string script =
+        pike::test::WriteHookTestScript(rig.root.Path(), "slow_timeout.sh",
+                                        "trap '' TERM\n"
+                                        "( trap '' TERM; sleep 30 ) &\n"
+                                        "echo \"$!\" > \"" +
+                                            gc_pid_file +
+                                            "\"\n"
+                                            "sleep 30\n");
     rig.WriteUserHooks({MakeHookJson("slow-timeout", script, "bash", {}, 250)});
 
     const auto t0 = EventLoop::Now();
@@ -489,7 +451,7 @@ TEST_CASE(
             .count();
     CHECK(elapsed_ms < 8000);
     CHECK(rig.C().Snapshot().last_outcome == RunOutcome::kCompleted);
-    const auto* r = ToolRec(rig.C().Snapshot(), "b1");
+    const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
     if (r != nullptr) CHECK(r->success);
     REQUIRE(completed.size() == 1U);
     CHECK(completed[0].status == "failed");
@@ -497,7 +459,7 @@ TEST_CASE(
         rig.loop,
         [&] {
           auto pid = ReadPidFile(gc_pid_file);
-          return pid.has_value() && ProcessGone(*pid);
+          return pid.has_value() && pike::test::HookProcessGone(*pid);
         },
         4s));
     VerifyPatchesMatchSnapshot(rec, rig.C().Snapshot());
@@ -510,19 +472,20 @@ TEST_CASE(
     const std::string ready_file = rig.root.Path() + "/hook-ready";
     const std::string pid_file = rig.root.Path() + "/hook-leader.pid";
     const std::string gc_file = rig.root.Path() + "/hook-gc.pid";
-    const std::string script = WriteScript(rig.root.Path(), "slow_interrupt.sh",
-                                           "trap '' TERM\n"
-                                           "( trap '' TERM; sleep 30 ) &\n"
-                                           "echo \"$!\" > \"" +
-                                               gc_file +
-                                               "\"\n"
-                                               "echo \"$$\" > \"" +
-                                               pid_file +
-                                               "\"\n"
-                                               "touch \"" +
-                                               ready_file +
-                                               "\"\n"
-                                               "sleep 30\n");
+    const std::string script =
+        pike::test::WriteHookTestScript(rig.root.Path(), "slow_interrupt.sh",
+                                        "trap '' TERM\n"
+                                        "( trap '' TERM; sleep 30 ) &\n"
+                                        "echo \"$!\" > \"" +
+                                            gc_file +
+                                            "\"\n"
+                                            "echo \"$$\" > \"" +
+                                            pid_file +
+                                            "\"\n"
+                                            "touch \"" +
+                                            ready_file +
+                                            "\"\n"
+                                            "sleep 30\n");
     rig.WriteUserHooks({MakeHookJson("slow-int", script, "bash", {}, 30000)});
 
     const std::string never_file = rig.ws + "/never-ran.txt";
@@ -538,7 +501,10 @@ TEST_CASE(
     REQUIRE(
         rig.C().Submit(SubmitPrompt{.prompt = "start slow hook"}).has_value());
     REQUIRE(PumpUntil(
-        rig.loop, [&] { return ExistsFile(ready_file) && !started.empty(); },
+        rig.loop,
+        [&] {
+          return pike::test::HookFileExists(ready_file) && !started.empty();
+        },
         5s));
 
     const auto t0 = EventLoop::Now();
@@ -550,14 +516,19 @@ TEST_CASE(
             .count();
     CHECK(elapsed_ms < 6000);
     CHECK(rig.C().Snapshot().last_outcome == RunOutcome::kAborted);
-    CHECK_FALSE(ExistsFile(never_file));
+    CHECK_FALSE(pike::test::HookFileExists(never_file));
 
     const auto hp = ReadPidFile(pid_file);
     const auto gp = ReadPidFile(gc_file);
     REQUIRE(hp.has_value());
     REQUIRE(gp.has_value());
     CHECK(PumpUntil(
-        rig.loop, [&] { return ProcessGone(*hp) && ProcessGone(*gp); }, 4s));
+        rig.loop,
+        [&] {
+          return pike::test::HookProcessGone(*hp) &&
+                 pike::test::HookProcessGone(*gp);
+        },
+        4s));
     CHECK_FALSE(rig.models->Inference().RecordedRequests().size() >= 2U);
     VerifyPatchesMatchSnapshot(rec, rig.C().Snapshot());
   }
@@ -566,13 +537,14 @@ TEST_CASE(
     SessionRig rig;
     const std::string ready_file = rig.root.Path() + "/close-ready";
     const std::string pid_file = rig.root.Path() + "/close-pid";
-    const std::string script = WriteScript(rig.root.Path(), "close_hook.sh",
-                                           "echo \"$$\" > \"" + pid_file +
-                                               "\"\n"
-                                               "touch \"" +
-                                               ready_file +
-                                               "\"\n"
-                                               "sleep 30\n");
+    const std::string script =
+        pike::test::WriteHookTestScript(rig.root.Path(), "close_hook.sh",
+                                        "echo \"$$\" > \"" + pid_file +
+                                            "\"\n"
+                                            "touch \"" +
+                                            ready_file +
+                                            "\"\n"
+                                            "sleep 30\n");
     rig.WriteUserHooks(
         {MakeHookJson("close-guard", script, "bash", {}, 30000)});
     rig.Open({
@@ -580,7 +552,8 @@ TEST_CASE(
                   pike::test::TextTurn("done")},
     });
     REQUIRE(rig.coord->Submit(SubmitPrompt{.prompt = "run"}).has_value());
-    REQUIRE(PumpUntil(rig.loop, [&] { return ExistsFile(ready_file); }, 5s));
+    REQUIRE(PumpUntil(
+        rig.loop, [&] { return pike::test::HookFileExists(ready_file); }, 5s));
     const auto hp = ReadPidFile(pid_file);
     REQUIRE(hp.has_value());
 
@@ -588,7 +561,8 @@ TEST_CASE(
     rig.pipe.reset();
     rig.models.reset();
     PumpUntilChildrenReaped(rig.loop);
-    CHECK(PumpUntil(rig.loop, [&] { return ProcessGone(*hp); }, 4s));
+    CHECK(PumpUntil(
+        rig.loop, [&] { return pike::test::HookProcessGone(*hp); }, 4s));
   }
 }
 
@@ -602,20 +576,20 @@ TEST_CASE("HookLifecycle: SessionSpec.shell_env never leaks into hooks") {
   CreateDirectories(ws);
   CreateDirectories(prepend_dir);
 
-  const std::string hook_py =
-      WriteScript(dir.Path(), "env_probe.py",
-                  "import json, os\n"
-                  "env = dict(os.environ)\n"
-                  "out = {\n"
-                  "  'leak_probe': env.get('HOOK_LEAK_PROBE'),\n"
-                  "  'path_has_prepend': '" +
-                      prepend_dir +
-                      "' in env.get('PATH', '')\n"
-                      "}\n"
-                      "with open(os.environ['DUMP_JSON'], 'w') as f:\n"
-                      "    json.dump(out, f)\n"
-                      "print('{}')\n",
-                  true);
+  const std::string hook_py = pike::test::WriteHookTestScript(
+      dir.Path(), "env_probe.py",
+      "import json, os\n"
+      "env = dict(os.environ)\n"
+      "out = {\n"
+      "  'leak_probe': env.get('HOOK_LEAK_PROBE'),\n"
+      "  'path_has_prepend': '" +
+          prepend_dir +
+          "' in env.get('PATH', '')\n"
+          "}\n"
+          "with open(os.environ['DUMP_JSON'], 'w') as f:\n"
+          "    json.dump(out, f)\n"
+          "print('{}')\n",
+      true);
   pike::json::Writer hw;
   hw.BeginObject();
   hw.Field("name", "env-probe");
@@ -627,7 +601,8 @@ TEST_CASE("HookLifecycle: SessionSpec.shell_env never leaks into hooks") {
   hw.Field("DUMP_JSON", dump_file);
   hw.EndObject();
   hw.EndObject();
-  WriteFileWithParents(agent + "/hooks.json", PreToolHooksBody({hw.Finish()}));
+  WriteFileWithParents(agent + "/hooks.json",
+                       pike::test::HookConfigFileBody({hw.Finish()}));
 
   const std::string sse0 = sse::BashTurn(
       "b_env", R"({"command":"printf '%s' \"$HOOK_LEAK_PROBE\""})");
@@ -655,7 +630,7 @@ TEST_CASE("HookLifecycle: SessionSpec.shell_env never leaks into hooks") {
   REQUIRE(SubmitPromptAndWait(ch->Loop(), *ch,
                               SubmitPrompt{.prompt = "run shell env probe"})
               .has_value());
-  const auto* rec = ToolRec(ch->Snapshot(), "b_env");
+  const auto* rec = pike::test::MustHookToolRecord(ch->Snapshot(), "b_env");
   if (rec != nullptr) {
     CHECK(rec->success);
     CHECK(rec->content.find("shell-env-secret-xyz") != std::string::npos);
@@ -685,13 +660,13 @@ TEST_CASE(
       R"({"providers":{"customprov":{"api_key_env":"CUSTOM_PROVIDER_BEARER"}}})");
 
   const std::string env_dump_path = dir.Path() + "/child-hook-env.json";
-  const std::string env_script =
-      WriteScript(dir.Path(), "dump_child_env.py",
-                  "import json, os\n"
-                  "with open(os.environ['ENV_DUMP_OUT'], 'w') as f:\n"
-                  "    json.dump(dict(os.environ), f)\n"
-                  "print('{}')\n",
-                  true);
+  const std::string env_script = pike::test::WriteHookTestScript(
+      dir.Path(), "dump_child_env.py",
+      "import json, os\n"
+      "with open(os.environ['ENV_DUMP_OUT'], 'w') as f:\n"
+      "    json.dump(dict(os.environ), f)\n"
+      "print('{}')\n",
+      true);
   pike::json::Writer hw;
   hw.BeginObject();
   hw.Field("name", "child-env-dump");
@@ -704,7 +679,8 @@ TEST_CASE(
   hw.Field("HOOK_OVERLAY_VAR", "hook-overlay-ok");
   hw.EndObject();
   hw.EndObject();
-  WriteFileWithParents(cfg + "/hooks.json", PreToolHooksBody({hw.Finish()}));
+  WriteFileWithParents(cfg + "/hooks.json",
+                       pike::test::HookConfigFileBody({hw.Finish()}));
 
   CreateDirectories(sse_dir);
   sse::WriteTurns(
@@ -766,14 +742,14 @@ TEST_CASE(
 
   SUBCASE("PIKE_HOOK_DEPTH=1 on nested pike skips hook execution entirely") {
     const std::string depth_marker = dir.Path() + "/depth1-hook-marker";
-    const std::string deny_script =
-        WriteScript(dir.Path(), "deny_marker.sh",
-                    "touch \"" + depth_marker +
-                        "\"\n"
-                        "echo 'should never run' >&2\nexit 2\n");
-    WriteFileWithParents(
-        cfg + "/hooks.json",
-        PreToolHooksBody({MakeHookJson("depth-deny", deny_script, "bash")}));
+    const std::string deny_script = pike::test::WriteHookTestScript(
+        dir.Path(), "deny_marker.sh",
+        "touch \"" + depth_marker +
+            "\"\n"
+            "echo 'should never run' >&2\nexit 2\n");
+    WriteFileWithParents(cfg + "/hooks.json",
+                         pike::test::HookConfigFileBody({MakeHookJson(
+                             "depth-deny", deny_script, "bash")}));
 
     for (const std::string& depth_val : {std::string{"1"}, std::string{"3"}}) {
       std::vector<std::string> env_with_depth = base_env;
@@ -784,7 +760,7 @@ TEST_CASE(
       CAPTURE(r.stderr_text);
       REQUIRE(r.exit_code == 0);
       CHECK(r.stdout_text.find("child run finished") != std::string::npos);
-      CHECK_FALSE(ExistsFile(depth_marker));
+      CHECK_FALSE(pike::test::HookFileExists(depth_marker));
     }
   }
 }
@@ -832,16 +808,16 @@ TEST_CASE(
 
   // Ensure undecided trust in isolated store (no saved trust file ->
   // untrusted).
-  WriteFileWithParents(
-      ws + "/.pike/hooks.json",
-      PreToolHooksBody(
-          {MakeHookJson("proj-guard",
-                        WriteScript(dir.Path(), "proj_hook.sh",
-                                    "touch \"" + dir.Path() +
-                                        "/proj-hook-marker\"\n"
-                                        "echo '{\"decision\":\"deny\","
-                                        "\"reason\":\"project blocked\"}'\n"),
-                        "bash")}));
+  WriteFileWithParents(ws + "/.pike/hooks.json",
+                       pike::test::HookConfigFileBody({MakeHookJson(
+                           "proj-guard",
+                           pike::test::WriteHookTestScript(
+                               dir.Path(), "proj_hook.sh",
+                               "touch \"" + dir.Path() +
+                                   "/proj-hook-marker\"\n"
+                                   "echo '{\"decision\":\"deny\","
+                                   "\"reason\":\"project blocked\"}'\n"),
+                           "bash")}));
   const std::string proj_marker = dir.Path() + "/proj-hook-marker";
 
   auto ch_res = pike::frontend::SessionChannel::Open(std::move(opts));
@@ -857,23 +833,23 @@ TEST_CASE(
               .has_value());
   CHECK(GenesisOf(ch->Snapshot()).size() == 1U);
   const auto genesis_before = GenesisOf(ch->Snapshot());
-  const auto* b0 = ToolRec(ch->Snapshot(), "b0");
+  const auto* b0 = pike::test::MustHookToolRecord(ch->Snapshot(), "b0");
   if (b0 != nullptr) CHECK(b0->success);
 
   // /reload adding user deny hook -> b1 denied.
-  WriteFileWithParents(
-      agent + "/hooks.json",
-      PreToolHooksBody({MakeHookJson(
-          "user-deny",
-          WriteScript(dir.Path(), "user_deny.sh",
-                      "echo '{\"decision\":\"deny\",\"reason\":\"user "
-                      "hook blocked\"}'\n"),
-          "bash")}));
+  WriteFileWithParents(agent + "/hooks.json",
+                       pike::test::HookConfigFileBody({MakeHookJson(
+                           "user-deny",
+                           pike::test::WriteHookTestScript(
+                               dir.Path(), "user_deny.sh",
+                               "echo '{\"decision\":\"deny\",\"reason\":\"user "
+                               "hook blocked\"}'\n"),
+                           "bash")}));
   REQUIRE(SubmitChannelAndWaitPatch<ResourcesReloaded>(*ch, ReloadResources{})
               .has_value());
   REQUIRE(SubmitPromptAndWait(ch->Loop(), *ch, SubmitPrompt{.prompt = "second"})
               .has_value());
-  const auto* b1 = ToolRec(ch->Snapshot(), "b1");
+  const auto* b1 = pike::test::MustHookToolRecord(ch->Snapshot(), "b1");
   if (b1 != nullptr) {
     CHECK_FALSE(b1->success);
     CHECK(b1->content.find("user hook blocked") != std::string::npos);
@@ -886,15 +862,15 @@ TEST_CASE(
               .has_value());
   REQUIRE(SubmitPromptAndWait(ch->Loop(), *ch, SubmitPrompt{.prompt = "third"})
               .has_value());
-  const auto* b2 = ToolRec(ch->Snapshot(), "b2");
+  const auto* b2 = pike::test::MustHookToolRecord(ch->Snapshot(), "b2");
   if (b2 != nullptr) CHECK(b2->success);
 
   // set_project_trust kTrust -> project hook now active and denies b4.
   REQUIRE(SubmitPromptAndWait(ch->Loop(), *ch, SubmitPrompt{.prompt = "fourth"})
               .has_value());
-  const auto* b3 = ToolRec(ch->Snapshot(), "b3");
+  const auto* b3 = pike::test::MustHookToolRecord(ch->Snapshot(), "b3");
   if (b3 != nullptr) CHECK(b3->success);
-  CHECK_FALSE(ExistsFile(proj_marker));
+  CHECK_FALSE(pike::test::HookFileExists(proj_marker));
 
   REQUIRE(SubmitChannelAndWaitPatch<ResourcesReloaded>(
               *ch, SetProjectTrust{.action = ProjectTrustAction::kTrust})
@@ -902,12 +878,12 @@ TEST_CASE(
   CHECK(ch->Snapshot().resources.project_trusted);
   REQUIRE(SubmitPromptAndWait(ch->Loop(), *ch, SubmitPrompt{.prompt = "fifth"})
               .has_value());
-  const auto* b4 = ToolRec(ch->Snapshot(), "b4");
+  const auto* b4 = pike::test::MustHookToolRecord(ch->Snapshot(), "b4");
   if (b4 != nullptr) {
     CHECK_FALSE(b4->success);
     CHECK(b4->content.find("project blocked") != std::string::npos);
   }
-  CHECK(ExistsFile(proj_marker));
+  CHECK(pike::test::HookFileExists(proj_marker));
 
   // set_project_trust kUntrust -> project hook disabled again; b5 runs.
   REQUIRE(SubmitChannelAndWaitPatch<ResourcesReloaded>(
@@ -916,7 +892,7 @@ TEST_CASE(
   CHECK_FALSE(ch->Snapshot().resources.project_trusted);
   REQUIRE(SubmitPromptAndWait(ch->Loop(), *ch, SubmitPrompt{.prompt = "sixth"})
               .has_value());
-  const auto* b5 = ToolRec(ch->Snapshot(), "b5");
+  const auto* b5 = pike::test::MustHookToolRecord(ch->Snapshot(), "b5");
   if (b5 != nullptr) CHECK(b5->success);
 
   // Session Genesis remained frozen across all reloads and trust flips.
@@ -930,12 +906,13 @@ TEST_CASE(
   using namespace hook_life_test;
   SessionRig rig;
   const std::string gc_pid_file = rig.root.Path() + "/orphan-gc.pid";
-  const std::string script = WriteScript(rig.root.Path(), "fork_pipe_holder.sh",
-                                         "( trap '' TERM; sleep 30 ) &\n"
-                                         "echo \"$!\" > \"" +
-                                             gc_pid_file +
-                                             "\"\n"
-                                             "exit 0\n");
+  const std::string script =
+      pike::test::WriteHookTestScript(rig.root.Path(), "fork_pipe_holder.sh",
+                                      "( trap '' TERM; sleep 30 ) &\n"
+                                      "echo \"$!\" > \"" +
+                                          gc_pid_file +
+                                          "\"\n"
+                                          "exit 0\n");
   rig.WriteUserHooks({MakeHookJson("fork-bg", script, "bash")});
 
   rig.Open({
@@ -951,7 +928,7 @@ TEST_CASE(
                               EventLoop::Now() - t0)
                               .count();
   CHECK(elapsed_ms < 6000);
-  const auto* r = ToolRec(rig.C().Snapshot(), "b1");
+  const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
   if (r != nullptr) CHECK(r->success);
   REQUIRE(completed.size() == 1U);
   CHECK(completed[0].status == "completed");
@@ -959,7 +936,7 @@ TEST_CASE(
       rig.loop,
       [&] {
         auto pid = ReadPidFile(gc_pid_file);
-        return pid.has_value() && ProcessGone(*pid);
+        return pid.has_value() && pike::test::HookProcessGone(*pid);
       },
       4s));
 }

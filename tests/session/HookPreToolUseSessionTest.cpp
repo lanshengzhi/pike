@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
 #include "pike/ai/ModelRuntime.hpp"
@@ -52,56 +53,6 @@ using pike::tools::PolicyDisposition;
 using pike::tools::ToolApprovalDecisionKind;
 using pike::tools::ToolPipeline;
 
-bool FileExists(const std::string& p) {
-  std::error_code ec;
-  return std::filesystem::exists(p, ec);
-}
-
-std::string WriteHookScript(const std::string& dir, std::string_view name,
-                            std::string_view body, bool python = false) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = python ? "#!/usr/bin/env python3\n" : "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
-std::string HookJson(std::string_view name, const std::string& script,
-                     std::string_view matcher = {}) {
-  pike::json::Writer w;
-  w.BeginObject();
-  if (!name.empty()) w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
-  w.BeginArray("command");
-  w.Elem(script);
-  w.EndArray();
-  w.EndObject();
-  return w.Finish();
-}
-
-std::string HooksFileBody(const std::vector<std::string>& entries) {
-  std::string out = "{\"hooks\":{\"pre_tool_use\":[";
-  for (std::size_t i = 0; i < entries.size(); ++i) {
-    if (i != 0) out.push_back(',');
-    out.append(entries[i]);
-  }
-  out.append("]}}");
-  return out;
-}
-
-const ToolExecutionRecord* MustTool(const ReadModelBase& snap,
-                                    std::string_view call_id) {
-  const auto* rec = FindToolRecord(snap, call_id);
-  if (rec == nullptr) FAIL("missing ToolExecutionRecord for call id");
-  return rec;
-}
-
-bool PumpUntilSession(EventLoop& loop, std::function<bool()> pred,
-                      std::chrono::milliseconds timeout = 5s) {
-  return PumpUntil(loop, std::move(pred), timeout);
-}
-
 struct HookEnv {
   TempDir root{};
   std::string ws;
@@ -120,13 +71,15 @@ struct HookEnv {
   std::string ProjectHooksPath() const { return ws + "/.pike/hooks.json"; }
 
   void WriteUserHooks(const std::vector<std::string>& entries) {
-    WriteFileWithParents(UserHooksPath(), HooksFileBody(entries));
+    WriteFileWithParents(UserHooksPath(),
+                         pike::test::HookConfigFileBody(entries));
   }
   void WriteUserHooksRaw(std::string_view raw) {
     WriteFileWithParents(UserHooksPath(), std::string{raw});
   }
   void WriteProjectHooks(const std::vector<std::string>& entries) {
-    WriteFileWithParents(ProjectHooksPath(), HooksFileBody(entries));
+    WriteFileWithParents(ProjectHooksPath(),
+                         pike::test::HookConfigFileBody(entries));
   }
 
   void Open(pike::ai::MockScript script, ExecutionPolicy policy = {},
@@ -140,24 +93,15 @@ struct HookEnv {
         effective_policy.bash == PolicyDisposition::kAllow) {
       effective_policy = ExecutionPolicy::FullAccess();
     }
-    ToolPipeline::Config pc{};
-    pc.workspace_root = ws;
-    pc.selection.cli_tools = {"+codemode", "+tool_call", "+tool_search",
-                              "+edit_many"};
+    auto pc = pike::test::MakeHookToolPipelineConfig(ws);
     if (tune_pipe) tune_pipe(pc);
     pipe = std::make_unique<ToolPipeline>(loop, std::move(pc));
 
     models = std::make_unique<ModelRuntime>(
         ModelRuntime::CreateMock(std::move(script)));
-    pike::session::SessionCoordinator::Config cfg{};
-    cfg.model = "mock-model";
-    cfg.execution_policy = std::move(effective_policy);
-    cfg.allow_interactions = allow_interactions;
-    pike::config::ResourceLoaderOptions ro{};
-    ro.cwd = ws;
-    ro.config_dir = cdir;
-    ro.project_trust_override = project_trust;
-    cfg.resources = ro;
+    auto cfg =
+        pike::test::MakeHookSessionConfig(ws, cdir, std::move(effective_policy),
+                                          allow_interactions, project_trust);
 
     auto spec = pike::session::SessionOpenSpec::InMemory("hook-session");
     spec.cwd = ws;
@@ -174,10 +118,7 @@ struct HookEnv {
   }
 
   bool SubmitAndSettle(std::string_view text = "go") {
-    if (coord == nullptr) return false;
-    const auto st = coord->Submit(SubmitPrompt{.prompt = std::string{text}});
-    if (!st.has_value()) return false;
-    return PumpUntilSession(loop, [&] { return coord->turn_settled(); }, 30s);
+    return pike::test::SubmitHookPromptAndWait(loop, coord.get(), text);
   }
 };
 
@@ -239,10 +180,11 @@ TEST_CASE(
       "codemode") {
     HookEnv env;
     const std::string log_path = env.root.Path() + "/hook-inputs.jsonl";
-    const std::string script =
-        WriteHookScript(env.root.Path(), "log_hook.sh",
-                        "cat >> \"" + log_path + "\"\nexit 0\n");
-    auto hk = pike::json::Parse(HookJson("log-all", script, "*"));
+    const std::string script = pike::test::WriteHookTestScript(
+        env.root.Path(), "log_hook.sh",
+        "cat >> \"" + log_path + "\"\nexit 0\n");
+    auto hk = pike::json::Parse(
+        pike::test::BuildHookJsonConfig("log-all", script, "*"));
     REQUIRE(hk.has_value());
     // Write hook with env LOG_FILE instead of shell interpolation check.
     pike::json::Writer w;
@@ -256,7 +198,7 @@ TEST_CASE(
     w.Field("UNUSED", "1");
     w.EndObject();
     w.EndObject();
-    env.WriteUserHooksRaw(HooksFileBody({w.Finish()}));
+    env.WriteUserHooksRaw(pike::test::HookConfigFileBody({w.Finish()}));
 
     const std::string cm_code =
         "const r = await tools.bash({command:'echo nested-script-ok'});"
@@ -338,9 +280,12 @@ TEST_CASE(
     CHECK(saw_outer_codemode);
 
     // Nested bash executed with its script result; direct bash succeeded.
-    const auto* r_direct = MustTool(env.C().Snapshot(), "b_direct");
-    const auto* r_tc = MustTool(env.C().Snapshot(), "b_tc");
-    const auto* r_cm = MustTool(env.C().Snapshot(), "cm_outer");
+    const auto* r_direct =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_direct");
+    const auto* r_tc =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_tc");
+    const auto* r_cm =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_outer");
     if (r_direct != nullptr && r_tc != nullptr && r_cm != nullptr) {
       CHECK(r_direct->success);
       CHECK(r_tc->success);
@@ -354,7 +299,7 @@ TEST_CASE(
       "edit_many or codemode") {
     HookEnv env;
     const std::string mark = env.root.Path() + "/edit-hook-ran";
-    const std::string py_script = WriteHookScript(
+    const std::string py_script = pike::test::WriteHookTestScript(
         env.root.Path(), "edit_match.py",
         "import json,sys\n"
         "o=json.loads(sys.stdin.read())\n"
@@ -364,7 +309,8 @@ TEST_CASE(
             "    f.write(o['tool']['name'] + ':' + o['route'] + ':' + "
             "json.dumps(o['tool']['read_only']) + '\\n')\n",
         true);
-    env.WriteUserHooks({HookJson("edit-only", py_script, "edit")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("edit-only", py_script, "edit")});
     WriteFile(env.ws + "/f.txt", "alpha\n");
 
     const std::string many_code =
@@ -386,8 +332,10 @@ TEST_CASE(
 
     REQUIRE(env.SubmitAndSettle("edit calls"));
     CHECK(ReadFileOrEmpty(mark) == "edit:tool_call:false\n");
-    const auto* r_cm = MustTool(env.C().Snapshot(), "cm_many");
-    const auto* r_edit = MustTool(env.C().Snapshot(), "m2");
+    const auto* r_cm =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_many");
+    const auto* r_edit =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "m2");
     if (r_cm != nullptr && r_edit != nullptr) {
       CAPTURE(r_cm->content);
       CAPTURE(r_edit->content);
@@ -403,10 +351,11 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
 
   SUBCASE("user allow auto-approves policy ask (auto_accept_edits bash)") {
     HookEnv env;
-    const std::string s = WriteHookScript(
+    const std::string s = pike::test::WriteHookTestScript(
         env.root.Path(), "allow.sh",
         "echo '{\"decision\":\"allow\",\"reason\":\"safe\"}'\n");
-    env.WriteUserHooks({HookJson("auto-allow", s, "bash")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("auto-allow", s, "bash")});
 
     env.Open({.turns = {pike::test::ToolTurn({BashCall("b1", "echo hi")}),
                         pike::test::TextTurn("done")}},
@@ -416,16 +365,17 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
         env.C(), [&](const InteractionOpened&) { ++prompts; });
     REQUIRE(env.SubmitAndSettle());
     CHECK(prompts == 0);
-    const auto* r = MustTool(env.C().Snapshot(), "b1");
+    const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b1");
     if (r != nullptr) CHECK(r->success);
   }
 
   SUBCASE("user allow never overrides policy deny") {
     HookEnv env;
-    const std::string s = WriteHookScript(
+    const std::string s = pike::test::WriteHookTestScript(
         env.root.Path(), "allow.sh",
         "echo '{\"decision\":\"allow\",\"reason\":\"allow\"}'\n");
-    env.WriteUserHooks({HookJson("auto-allow", s, "bash")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("auto-allow", s, "bash")});
 
     ExecutionPolicy policy = ExecutionPolicy::FullAccess();
     policy.bash = PolicyDisposition::kDeny;
@@ -442,8 +392,8 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
         env.C(), [&](const InteractionOpened&) { ++prompts; });
     REQUIRE(env.SubmitAndSettle());
     CHECK(prompts == 0);
-    CHECK_FALSE(FileExists(target));
-    const auto* r = MustTool(env.C().Snapshot(), "b1");
+    CHECK_FALSE(pike::test::HookFileExists(target));
+    const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b1");
     if (r != nullptr) {
       CHECK_FALSE(r->success);
       CHECK(r->error_code == "PermissionDenied");
@@ -458,32 +408,34 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
     {
       HookEnv env;
       const std::string mark = env.root.Path() + "/proj-untrusted-ran";
-      const std::string s = WriteHookScript(
+      const std::string s = pike::test::WriteHookTestScript(
           env.root.Path(), "proj_deny.sh",
           "touch \"" + mark + "\"\necho '{\"decision\":\"deny\"}'\n");
-      env.WriteProjectHooks({HookJson("proj-deny", s, "bash")});
+      env.WriteProjectHooks(
+          {pike::test::BuildHookJsonConfig("proj-deny", s, "bash")});
       env.Open({.turns = {pike::test::ToolTurn({BashCall("b1", "echo ok")}),
                           pike::test::TextTurn("done")}},
                ExecutionPolicy::FullAccess(), true, false);
       REQUIRE(env.SubmitAndSettle());
-      CHECK_FALSE(FileExists(mark));
-      const auto* r = MustTool(env.C().Snapshot(), "b1");
+      CHECK_FALSE(pike::test::HookFileExists(mark));
+      const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b1");
       if (r != nullptr) CHECK(r->success);
     }
 
     // Trusted project allow downgrades to pass: policy ask STILL prompts.
     {
       HookEnv env;
-      const std::string s = WriteHookScript(
+      const std::string s = pike::test::WriteHookTestScript(
           env.root.Path(), "proj_allow.sh",
           "echo '{\"decision\":\"allow\",\"reason\":\"project allow\"}'\n");
-      env.WriteProjectHooks({HookJson("proj-allow", s, "bash")});
+      env.WriteProjectHooks(
+          {pike::test::BuildHookJsonConfig("proj-allow", s, "bash")});
       env.Open({.turns = {pike::test::ToolTurn({BashCall("b1", "echo ok")}),
                           pike::test::TextTurn("done")}},
                ExecutionPolicy::AutoAcceptEdits(), true, true);
 
       REQUIRE(env.C().Submit(SubmitPrompt{.prompt = "go"}).has_value());
-      REQUIRE(PumpUntilSession(env.loop, [&] {
+      REQUIRE(pike::test::PumpUntil(env.loop, [&] {
         return !env.C().Snapshot().pending_interactions.empty();
       }));
       const auto pi = FirstOpenApproval(env.C());
@@ -494,10 +446,10 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
         REQUIRE(ResolveApproval(env.C(), *pi, ToolApprovalDecisionKind::kAccept)
                     .has_value());
       }
-      REQUIRE(PumpUntilSession(
+      REQUIRE(pike::test::PumpUntil(
           env.loop, [&] { return env.C().turn_settled(); }, 15s));
       CHECK(env.C().Snapshot().last_outcome == RunOutcome::kCompleted);
-      const auto* r = MustTool(env.C().Snapshot(), "b1");
+      const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b1");
       if (r != nullptr) CHECK(r->success);
     }
   }
@@ -508,16 +460,17 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
     HookEnv env;
     const std::string m1 = env.root.Path() + "/first-ran";
     const std::string m2 = env.root.Path() + "/second-ran";
-    const std::string s1 = WriteHookScript(
+    const std::string s1 = pike::test::WriteHookTestScript(
         env.root.Path(), "deny1.sh",
         "touch \"" + m1 +
             "\"\n"
             "echo '{\"decision\":\"deny\",\"reason\":\"dangerous path "
             "blocked\"}'\n");
-    const std::string s2 =
-        WriteHookScript(env.root.Path(), "deny2.sh", "touch \"" + m2 + "\"\n");
+    const std::string s2 = pike::test::WriteHookTestScript(
+        env.root.Path(), "deny2.sh", "touch \"" + m2 + "\"\n");
     env.WriteUserHooks(
-        {HookJson("first-deny", s1, "write"), HookJson("second", s2, "write")});
+        {pike::test::BuildHookJsonConfig("first-deny", s1, "write"),
+         pike::test::BuildHookJsonConfig("second", s2, "write")});
 
     env.Open(
         {.turns =
@@ -542,15 +495,17 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
     REQUIRE(env.SubmitAndSettle());
 
     CHECK(env.C().Snapshot().last_outcome == RunOutcome::kCompleted);
-    CHECK(FileExists(m1));
-    CHECK_FALSE(FileExists(m2));
+    CHECK(pike::test::HookFileExists(m1));
+    CHECK_FALSE(pike::test::HookFileExists(m2));
     CHECK(hook_started_count == 1);
     CHECK(second_started == 0);
-    CHECK_FALSE(FileExists(env.ws + "/bad.txt"));
+    CHECK_FALSE(pike::test::HookFileExists(env.ws + "/bad.txt"));
     CHECK(ReadFileOrEmpty(env.ws + "/sib.txt") == "good\n");
 
-    const auto* bad_rec = MustTool(env.C().Snapshot(), "w_bad");
-    const auto* sib_rec = MustTool(env.C().Snapshot(), "b_sib");
+    const auto* bad_rec =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "w_bad");
+    const auto* sib_rec =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_sib");
     if (bad_rec != nullptr && sib_rec != nullptr) {
       CHECK_FALSE(bad_rec->success);
       CHECK(bad_rec->error_code == "PermissionDenied");
@@ -565,20 +520,22 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
       "strictest non-deny fold: ask beats user allow; project ask beats "
       "user allow") {
     HookEnv env;
-    const std::string allow_s = WriteHookScript(
+    const std::string allow_s = pike::test::WriteHookTestScript(
         env.root.Path(), "u_allow.sh", "echo '{\"decision\":\"allow\"}'\n");
-    const std::string ask_s = WriteHookScript(
+    const std::string ask_s = pike::test::WriteHookTestScript(
         env.root.Path(), "p_ask.sh",
         "echo '{\"decision\":\"ask\",\"reason\":\"tighten check\"}'\n");
-    env.WriteUserHooks({HookJson("u-allow", allow_s, "bash")});
-    env.WriteProjectHooks({HookJson("p-ask", ask_s, "bash")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("u-allow", allow_s, "bash")});
+    env.WriteProjectHooks(
+        {pike::test::BuildHookJsonConfig("p-ask", ask_s, "bash")});
 
     env.Open({.turns = {pike::test::ToolTurn({BashCall("b1", "echo ok")}),
                         pike::test::TextTurn("done")}},
              ExecutionPolicy::FullAccess(), true, true);
 
     REQUIRE(env.C().Submit(SubmitPrompt{.prompt = "go"}).has_value());
-    REQUIRE(PumpUntilSession(env.loop, [&] {
+    REQUIRE(pike::test::PumpUntil(env.loop, [&] {
       return !env.C().Snapshot().pending_interactions.empty();
     }));
     const auto pi = FirstOpenApproval(env.C());
@@ -591,7 +548,7 @@ TEST_CASE("Hook pre_tool_use: trust-scoped folding with Execution Policy") {
       REQUIRE(ResolveApproval(env.C(), *pi, ToolApprovalDecisionKind::kAccept)
                   .has_value());
     }
-    REQUIRE(PumpUntilSession(
+    REQUIRE(pike::test::PumpUntil(
         env.loop, [&] { return env.C().turn_settled(); }, 15s));
     CHECK(env.C().Snapshot().last_outcome == RunOutcome::kCompleted);
   }
@@ -606,7 +563,7 @@ TEST_CASE(
       "pre-existing SessionGrant and policy kAllow cannot bypass hook ask; "
       "omits proposed_session_grants and re-eval never auto-accepts") {
     HookEnv env;
-    const std::string py = WriteHookScript(
+    const std::string py = pike::test::WriteHookTestScript(
         env.root.Path(), "ask_force.py",
         "import json,sys\no=json.loads(sys.stdin.read())\n"
         "cmd = str(o.get('tool',{}).get('arguments',{}).get('command',''))\n"
@@ -616,7 +573,8 @@ TEST_CASE(
         "else:\n"
         "    print('{}')\n",
         true);
-    env.WriteUserHooks({HookJson("push-guard", py, "bash")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("push-guard", py, "bash")});
 
     env.Open(
         {.turns =
@@ -633,7 +591,7 @@ TEST_CASE(
 
     // Turn 1: acquire a kBash SessionGrant via accept_for_session.
     REQUIRE(env.C().Submit(SubmitPrompt{.prompt = "prime"}).has_value());
-    REQUIRE(PumpUntilSession(env.loop, [&] {
+    REQUIRE(pike::test::PumpUntil(env.loop, [&] {
       return !env.C().Snapshot().pending_interactions.empty();
     }));
     auto pi1 = FirstOpenApproval(env.C());
@@ -645,13 +603,13 @@ TEST_CASE(
                               ToolApprovalDecisionKind::kAcceptForSession)
                   .has_value());
     }
-    REQUIRE(PumpUntilSession(
+    REQUIRE(pike::test::PumpUntil(
         env.loop, [&] { return env.C().turn_settled(); }, 15s));
 
     // Turn 2: hook-forced ask under existing SessionGrant.
     REQUIRE(
         env.C().Submit(SubmitPrompt{.prompt = "force push now"}).has_value());
-    REQUIRE(PumpUntilSession(env.loop, [&] {
+    REQUIRE(pike::test::PumpUntil(env.loop, [&] {
       return !env.C().Snapshot().pending_interactions.empty();
     }));
     auto pi2 = FirstOpenApproval(env.C());
@@ -670,7 +628,7 @@ TEST_CASE(
                 .Submit(pike::session::SetExecutionPolicy{
                     .policy = ExecutionPolicy::AutoAcceptEdits()})
                 .has_value());
-    (void)PumpUntilSession(env.loop, [&] { return false; }, 30ms);
+    (void)pike::test::PumpUntil(env.loop, [&] { return false; }, 30ms);
     REQUIRE(env.C().Snapshot().pending_interactions.size() == 1U);
     CHECK(env.C().Snapshot().pending_interactions[0].interaction_id == pi2_id);
 
@@ -679,15 +637,16 @@ TEST_CASE(
                 .Submit(pike::session::SetExecutionPolicy{
                     .policy = ExecutionPolicy::FullAccess()})
                 .has_value());
-    (void)PumpUntilSession(env.loop, [&] { return false; }, 30ms);
+    (void)pike::test::PumpUntil(env.loop, [&] { return false; }, 30ms);
     REQUIRE(env.C().Snapshot().pending_interactions.size() == 1U);
 
     REQUIRE(ResolveApproval(env.C(), *pi2, ToolApprovalDecisionKind::kAccept)
                 .has_value());
-    REQUIRE(PumpUntilSession(
+    REQUIRE(pike::test::PumpUntil(
         env.loop, [&] { return env.C().turn_settled(); }, 15s));
     CHECK(env.C().Snapshot().last_outcome == RunOutcome::kCompleted);
-    const auto* r = MustTool(env.C().Snapshot(), "b_force");
+    const auto* r =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_force");
     if (r != nullptr) CHECK(r->success);
   }
 
@@ -695,11 +654,12 @@ TEST_CASE(
       "hook-forced ask under full_access omits grants; queued second hook "
       "ask survives accept_for_session grant") {
     HookEnv env;
-    const std::string s =
-        WriteHookScript(env.root.Path(), "ask_all.sh",
-                        "echo '{\"decision\":\"ask\",\"reason\":\"audit "
-                        "every bash\"}'\n");
-    env.WriteUserHooks({HookJson("audit-all", s, "bash")});
+    const std::string s = pike::test::WriteHookTestScript(
+        env.root.Path(), "ask_all.sh",
+        "echo '{\"decision\":\"ask\",\"reason\":\"audit "
+        "every bash\"}'\n");
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("audit-all", s, "bash")});
     const std::string f1 = env.ws + "/first.out";
     const std::string f2 = env.ws + "/second.out";
 
@@ -712,7 +672,7 @@ TEST_CASE(
         ExecutionPolicy::FullAccess(), true, false);
 
     REQUIRE(env.C().Submit(SubmitPrompt{.prompt = "two bash"}).has_value());
-    REQUIRE(PumpUntilSession(env.loop, [&] {
+    REQUIRE(pike::test::PumpUntil(env.loop, [&] {
       return !env.C().Snapshot().pending_interactions.empty();
     }));
     auto p1 = FirstOpenApproval(env.C());
@@ -729,13 +689,13 @@ TEST_CASE(
     REQUIRE(ResolveApproval(env.C(), *p1, ToolApprovalDecisionKind::kDecline,
                             "unsafe batch")
                 .has_value());
-    REQUIRE(PumpUntilSession(
+    REQUIRE(pike::test::PumpUntil(
         env.loop, [&] { return env.C().turn_settled(); }, 15s));
     CHECK(env.C().Snapshot().last_outcome == RunOutcome::kCompleted);
-    CHECK_FALSE(FileExists(f1));
-    CHECK_FALSE(FileExists(f2));
-    const auto* r1 = MustTool(env.C().Snapshot(), "b1");
-    const auto* r2 = MustTool(env.C().Snapshot(), "b2");
+    CHECK_FALSE(pike::test::HookFileExists(f1));
+    CHECK_FALSE(pike::test::HookFileExists(f2));
+    const auto* r1 = pike::test::MustHookToolRecord(env.C().Snapshot(), "b1");
+    const auto* r2 = pike::test::MustHookToolRecord(env.C().Snapshot(), "b2");
     if (r1 != nullptr && r2 != nullptr) {
       CHECK_FALSE(r1->success);
       CHECK(r1->content.find("unsafe batch") != std::string::npos);
@@ -746,7 +706,8 @@ TEST_CASE(
     // policy-ask preset where proposed grants are non-empty: second hook ask
     // must STILL prompt.
     HookEnv env2;
-    env2.WriteUserHooks({HookJson("audit-all", s, "bash")});
+    env2.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("audit-all", s, "bash")});
     env2.Open(
         {
             .turns = {pike::test::ToolTurn(
@@ -757,7 +718,7 @@ TEST_CASE(
         ExecutionPolicy::AutoAcceptEdits(), true, false);
 
     REQUIRE(env2.C().Submit(SubmitPrompt{.prompt = "two bash"}).has_value());
-    REQUIRE(PumpUntilSession(env2.loop, [&] {
+    REQUIRE(pike::test::PumpUntil(env2.loop, [&] {
       return env2.C().Snapshot().pending_interactions.size() == 1U;
     }));
     auto q1 = FirstOpenApproval(env2.C());
@@ -765,7 +726,7 @@ TEST_CASE(
     REQUIRE(ResolveApproval(env2.C(), *q1,
                             ToolApprovalDecisionKind::kAcceptForSession)
                 .has_value());
-    REQUIRE(PumpUntilSession(env2.loop, [&] {
+    REQUIRE(pike::test::PumpUntil(env2.loop, [&] {
       return env2.C().Snapshot().pending_interactions.size() == 1U &&
              env2.C().Snapshot().pending_interactions[0].interaction_id !=
                  q1->interaction_id;
@@ -777,15 +738,15 @@ TEST_CASE(
       REQUIRE(ResolveApproval(env2.C(), *q2, ToolApprovalDecisionKind::kAccept)
                   .has_value());
     }
-    REQUIRE(PumpUntilSession(
+    REQUIRE(pike::test::PumpUntil(
         env2.loop, [&] { return env2.C().turn_settled(); }, 15s));
-    CHECK(FileExists(env2.ws + "/c1.out"));
-    CHECK(FileExists(env2.ws + "/c2.out"));
+    CHECK(pike::test::HookFileExists(env2.ws + "/c1.out"));
+    CHECK(pike::test::HookFileExists(env2.ws + "/c2.out"));
   }
 
   SUBCASE("hook ask on tool_search and outer codemode under full_access") {
     HookEnv env;
-    const std::string py = WriteHookScript(
+    const std::string py = pike::test::WriteHookTestScript(
         env.root.Path(), "ask_meta.py",
         "import json,sys\no=json.loads(sys.stdin.read())\n"
         "n = o['tool']['name']\n"
@@ -794,7 +755,7 @@ TEST_CASE(
         "else:\n"
         "    print('{}')\n",
         true);
-    env.WriteUserHooks({HookJson("meta-guard", py)});
+    env.WriteUserHooks({pike::test::BuildHookJsonConfig("meta-guard", py)});
     const std::string cm_code = "text('cm-ok');";
     env.Open(
         {
@@ -810,7 +771,7 @@ TEST_CASE(
     REQUIRE(env.C().Submit(SubmitPrompt{.prompt = "meta tools"}).has_value());
     std::vector<std::string> seen_reasons;
     for (int step = 0; step < 4; ++step) {
-      if (!PumpUntilSession(env.loop, [&] {
+      if (!pike::test::PumpUntil(env.loop, [&] {
             return !env.C().Snapshot().pending_interactions.empty() ||
                    env.C().turn_settled();
           })) {
@@ -824,7 +785,7 @@ TEST_CASE(
       REQUIRE(ResolveApproval(env.C(), *pi, ToolApprovalDecisionKind::kAccept)
                   .has_value());
     }
-    REQUIRE(PumpUntilSession(
+    REQUIRE(pike::test::PumpUntil(
         env.loop, [&] { return env.C().turn_settled(); }, 15s));
     CHECK(seen_reasons.size() == 2U);
     CHECK(seen_reasons[0] == "meta gate tool_search");
@@ -836,11 +797,12 @@ TEST_CASE(
       "headless session fails closed on hook-forced ask without running "
       "tool") {
     HookEnv env;
-    const std::string s =
-        WriteHookScript(env.root.Path(), "ask.sh",
-                        "echo '{\"decision\":\"ask\",\"reason\":\"needs "
-                        "review\"}'\n");
-    env.WriteUserHooks({HookJson("need-review", s, "bash")});
+    const std::string s = pike::test::WriteHookTestScript(
+        env.root.Path(), "ask.sh",
+        "echo '{\"decision\":\"ask\",\"reason\":\"needs "
+        "review\"}'\n");
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("need-review", s, "bash")});
     const std::string out = env.ws + "/headless.out";
     env.Open(
         {
@@ -854,9 +816,9 @@ TEST_CASE(
         env.C(), [&](const InteractionOpened&) { ++prompts; });
     REQUIRE(env.SubmitAndSettle());
     CHECK(prompts == 0);
-    CHECK_FALSE(FileExists(out));
+    CHECK_FALSE(pike::test::HookFileExists(out));
     CHECK(env.C().Snapshot().last_outcome == RunOutcome::kCompleted);
-    const auto* r = MustTool(env.C().Snapshot(), "b1");
+    const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b1");
     if (r != nullptr) {
       CHECK_FALSE(r->success);
       CHECK(r->error_code == "PermissionDenied");
@@ -871,9 +833,9 @@ TEST_CASE(
     "keeps hook_run_id pairs symmetric") {
   using namespace hook_gate_test;
   HookEnv env;
-  env.WriteUserHooks({HookJson(
+  env.WriteUserHooks({pike::test::BuildHookJsonConfig(
       "path-guard",
-      WriteHookScript(
+      pike::test::WriteHookTestScript(
           env.root.Path(), "path_guard.py",
           "import json,sys,time\n"
           "o=json.loads(sys.stdin.read())\n"
@@ -910,8 +872,9 @@ TEST_CASE(
   StreamRecorder rec{env.C()};
   REQUIRE(env.SubmitAndSettle("parallel reads"));
 
-  const auto* bad = MustTool(env.C().Snapshot(), "r_bad");
-  const auto* good = MustTool(env.C().Snapshot(), "r_good");
+  const auto* bad = pike::test::MustHookToolRecord(env.C().Snapshot(), "r_bad");
+  const auto* good =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "r_good");
   if (bad != nullptr && good != nullptr) {
     CHECK_FALSE(bad->success);
     CHECK(bad->content.find("secret file off-limits") != std::string::npos);

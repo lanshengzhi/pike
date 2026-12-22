@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "ImageTestData.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
@@ -39,16 +40,6 @@ using pike::tools::DynamicTool;
 using pike::tools::DynamicToolResult;
 using pike::tools::ExecutionPolicy;
 using pike::tools::ToolPipeline;
-
-std::string WriteHookScript(const std::string& dir, std::string_view name,
-                            std::string_view body, bool python = true) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = python ? "#!/usr/bin/env python3\n" : "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
 
 std::string OneHookBody(std::string_view event, std::string_view name,
                         const std::string& script, std::string_view matcher,
@@ -99,23 +90,6 @@ bool HasImageBlock(const std::vector<pike::ai::ContentBlock>& blocks) {
     if (std::holds_alternative<pike::ai::ImageBlock>(b)) return true;
   }
   return false;
-}
-
-const ToolExecutionRecord* MustTool(const pike::session::ReadModelBase& snap,
-                                    std::string_view id) {
-  const auto* rec = FindToolRecord(snap, id);
-  REQUIRE(rec != nullptr);
-  return rec;
-}
-
-const pike::ai::ModelMessage* FindToolMsg(const pike::ai::InferenceRequest& req,
-                                          std::string_view id) {
-  for (const auto& m : req.messages) {
-    if (m.role == pike::ai::MessageRole::kTool && m.tool_call_id == id) {
-      return &m;
-    }
-  }
-  return nullptr;
 }
 
 // Asserts text is present/absent on every surface the wire serializers may
@@ -267,14 +241,15 @@ TEST_CASE(
   ScopedEnv depth_env("PIKE_HOOK_DEPTH", std::nullopt);
   constexpr std::string_view kSecret = "MCP_SECRET_TOKEN_7A9B3C";
   HookBlocksEnv env;
-  const std::string redact_py =
-      WriteHookScript(env.root.Path(), "mcp_redact.py",
-                      "import json, sys\n"
-                      "o = json.loads(sys.stdin.read())\n"
-                      "out = o['tool']['output'].replace('" +
-                          std::string{kSecret} +
-                          "', '[REDACTED]')\n"
-                          "print(json.dumps({'updated_output': out}))\n");
+  const std::string redact_py = pike::test::WriteHookTestScript(
+      env.root.Path(), "mcp_redact.py",
+      "import json, sys\n"
+      "o = json.loads(sys.stdin.read())\n"
+      "out = o['tool']['output'].replace('" +
+          std::string{kSecret} +
+          "', '[REDACTED]')\n"
+          "print(json.dumps({'updated_output': out}))\n",
+      true);
   env.WriteHooksRaw(
       OneHookBody("post_tool_use", "mcp-dlp", redact_py, "mcp__demo__echo"));
 
@@ -300,7 +275,7 @@ TEST_CASE(
   const auto& snap = env.coord->Snapshot();
   for (const std::string_view id : {"mcp_d", "mcp_tc"}) {
     CAPTURE(id);
-    const auto* rec = MustTool(snap, id);
+    const auto* rec = pike::test::MustHookToolRecord(snap, id);
     CHECK(rec->success);
     CHECK(rec->content.find(kSecret) == std::string::npos);
     CHECK(rec->content.find("[REDACTED]") != std::string::npos);
@@ -313,7 +288,7 @@ TEST_CASE(
     }
   }
 
-  const auto* outer = MustTool(snap, "cm_mcp_dlp");
+  const auto* outer = pike::test::MustHookToolRecord(snap, "cm_mcp_dlp");
   CAPTURE(outer->content);
   CHECK(outer->success);
   CHECK(outer->content.find("SCRIPT_SAW=") != std::string::npos);
@@ -322,12 +297,14 @@ TEST_CASE(
 
   const auto& reqs = env.models->Inference().RecordedRequests();
   REQUIRE(!reqs.empty());
-  CheckMessageTextClean(FindToolMsg(reqs.back(), "mcp_d"), kSecret,
-                        "[REDACTED]");
-  CheckMessageTextClean(FindToolMsg(reqs.back(), "mcp_tc"), kSecret,
-                        "[REDACTED]");
-  CheckMessageTextClean(FindToolMsg(reqs.back(), "cm_mcp_dlp"), kSecret,
-                        "[REDACTED]");
+  CheckMessageTextClean(pike::test::FindToolResultMessage(reqs.back(), "mcp_d"),
+                        kSecret, "[REDACTED]");
+  CheckMessageTextClean(
+      pike::test::FindToolResultMessage(reqs.back(), "mcp_tc"), kSecret,
+      "[REDACTED]");
+  CheckMessageTextClean(
+      pike::test::FindToolResultMessage(reqs.back(), "cm_mcp_dlp"), kSecret,
+      "[REDACTED]");
 }
 
 TEST_CASE(
@@ -339,7 +316,7 @@ TEST_CASE(
 
   SUBCASE("sibling stderr key is never served raw in details_json or script") {
     HookBlocksEnv env;
-    const std::string redact_py = WriteHookScript(
+    const std::string redact_py = pike::test::WriteHookTestScript(
         env.root.Path(), "dyn_redact.py",
         "print('{\"updated_output\":\"CLEAN_DYN_REDACTED\"}')\n", true);
     env.WriteHooksRaw(
@@ -373,13 +350,15 @@ TEST_CASE(
              {std::move(t)});
     REQUIRE(env.SubmitSettled());
 
-    const auto* rec = MustTool(env.coord->Snapshot(), "dyn_d");
+    const auto* rec =
+        pike::test::MustHookToolRecord(env.coord->Snapshot(), "dyn_d");
     CHECK(rec->success);
     CHECK(rec->content == "CLEAN_DYN_REDACTED");
     CHECK(rec->details_json.find(kSecret) == std::string::npos);
     CHECK(TextBlocksJoined(rec->content_blocks) == rec->content);
 
-    const auto* outer = MustTool(env.coord->Snapshot(), "cm_dyn_sib");
+    const auto* outer =
+        pike::test::MustHookToolRecord(env.coord->Snapshot(), "cm_dyn_sib");
     CAPTURE(outer->content);
     CHECK(outer->success);
     CHECK(outer->content.find("CLEAN_DYN_REDACTED") != std::string::npos);
@@ -387,16 +366,18 @@ TEST_CASE(
 
     const auto& reqs = env.models->Inference().RecordedRequests();
     REQUIRE(!reqs.empty());
-    CheckMessageTextClean(FindToolMsg(reqs.back(), "dyn_d"), kSecret,
-                          "CLEAN_DYN_REDACTED");
-    CheckMessageTextClean(FindToolMsg(reqs.back(), "cm_dyn_sib"), kSecret,
-                          "CLEAN_DYN_REDACTED");
+    CheckMessageTextClean(
+        pike::test::FindToolResultMessage(reqs.back(), "dyn_d"), kSecret,
+        "CLEAN_DYN_REDACTED");
+    CheckMessageTextClean(
+        pike::test::FindToolResultMessage(reqs.back(), "cm_dyn_sib"), kSecret,
+        "CLEAN_DYN_REDACTED");
   }
 
   SUBCASE(
       "multiple TextBlocks collapse into one at first position, media kept") {
     HookBlocksEnv env;
-    const std::string redact_sh = WriteHookScript(
+    const std::string redact_sh = pike::test::WriteHookTestScript(
         env.root.Path(), "media_redact.sh",
         "echo '{\"updated_output\":\"MEDIA_CLEAN_TEXT\"}'\n", false);
     env.WriteHooksRaw(
@@ -425,7 +406,8 @@ TEST_CASE(
              {std::move(t)});
     REQUIRE(env.SubmitSettled());
 
-    const auto* rec = MustTool(env.coord->Snapshot(), "dm_1");
+    const auto* rec =
+        pike::test::MustHookToolRecord(env.coord->Snapshot(), "dm_1");
     REQUIRE(rec->content_blocks.size() == 2U);
     const auto* tb0 = std::get_if<pike::ai::TextBlock>(&rec->content_blocks[0]);
     const auto* ib1 =
@@ -438,8 +420,9 @@ TEST_CASE(
 
     const auto& reqs = env.models->Inference().RecordedRequests();
     REQUIRE(!reqs.empty());
-    CheckMessageTextClean(FindToolMsg(reqs.back(), "dm_1"),
-                          "DYN_SIBLING_SECRET_5511", "MEDIA_CLEAN_TEXT");
+    CheckMessageTextClean(
+        pike::test::FindToolResultMessage(reqs.back(), "dm_1"),
+        "DYN_SIBLING_SECRET_5511", "MEDIA_CLEAN_TEXT");
   }
 }
 
@@ -450,15 +433,15 @@ TEST_CASE(
   using namespace hook_blocks_test;
   ScopedEnv depth_env("PIKE_HOOK_DEPTH", std::nullopt);
   HookBlocksEnv env;
-  const std::string pre_py = WriteHookScript(
+  const std::string pre_py = pike::test::WriteHookTestScript(
       env.root.Path(), "pre_ctx.py",
       "print('{\"additional_context\":\"PRE_CTX_ON_MCP_BLOCK\"}')\n", true);
-  const std::string post_py = WriteHookScript(
+  const std::string post_py = pike::test::WriteHookTestScript(
       env.root.Path(), "post_ctx.py",
       "print('{\"additional_context\":\"POST_CTX_ON_MCP_BLOCK\"}')\n", true);
-  const std::string ex2_sh =
-      WriteHookScript(env.root.Path(), "post_ex2.sh",
-                      "echo 'EXIT2_FEEDBACK_MCP_BLOCK' >&2\nexit 2\n", false);
+  const std::string ex2_sh = pike::test::WriteHookTestScript(
+      env.root.Path(), "post_ex2.sh",
+      "echo 'EXIT2_FEEDBACK_MCP_BLOCK' >&2\nexit 2\n", false);
 
   pike::json::Writer pw;
   pw.BeginObject();
@@ -485,7 +468,7 @@ TEST_CASE(
   REQUIRE(!reqs.empty());
   for (const std::string_view id : {"ctx_mcp_d", "ctx_mcp_tc"}) {
     CAPTURE(id);
-    const auto* tm = FindToolMsg(reqs.back(), id);
+    const auto* tm = pike::test::FindToolResultMessage(reqs.back(), id);
     REQUIRE(tm != nullptr);
     CHECK(HasTextBlock(tm->content_blocks));
     CheckMessageTextClean(tm, "", "<hook_context>");
@@ -493,7 +476,7 @@ TEST_CASE(
     CheckMessageTextClean(tm, "", "POST_CTX_ON_MCP_BLOCK");
     CheckMessageTextClean(tm, "", "EXIT2_FEEDBACK_MCP_BLOCK");
 
-    const auto* rec = MustTool(env.coord->Snapshot(), id);
+    const auto* rec = pike::test::MustHookToolRecord(env.coord->Snapshot(), id);
     CHECK(HasTextBlock(rec->content_blocks));
     const std::string rec_blocks = TextBlocksJoined(rec->content_blocks);
     CHECK(rec_blocks.find("PRE_CTX_ON_MCP_BLOCK") != std::string::npos);
@@ -508,10 +491,10 @@ TEST_CASE(
   using namespace hook_blocks_test;
   ScopedEnv depth_env("PIKE_HOOK_DEPTH", std::nullopt);
   HookBlocksEnv env;
-  const std::string pre_sh = WriteHookScript(
+  const std::string pre_sh = pike::test::WriteHookTestScript(
       env.root.Path(), "nest_pre_ctx.sh",
       "echo '{\"additional_context\":\"NESTED_PRE_CTX_WITH_IMG\"}'\n", false);
-  const std::string outer_post_sh = WriteHookScript(
+  const std::string outer_post_sh = pike::test::WriteHookTestScript(
       env.root.Path(), "outer_post_ctx.sh",
       "echo '{\"additional_context\":\"OUTER_CM_POST_CTX_IMG\"}'\n", false);
 
@@ -537,7 +520,8 @@ TEST_CASE(
                       pike::test::TextTurn("img turn done")}});
   REQUIRE(env.SubmitSettled());
 
-  const auto* rec = MustTool(env.coord->Snapshot(), "cm_with_img");
+  const auto* rec =
+      pike::test::MustHookToolRecord(env.coord->Snapshot(), "cm_with_img");
   CAPTURE(rec->content);
   CHECK(rec->success);
   CHECK(rec->content.find("IMG_SCRIPT_DONE") != std::string::npos);
@@ -547,7 +531,8 @@ TEST_CASE(
 
   const auto& reqs = env.models->Inference().RecordedRequests();
   REQUIRE(!reqs.empty());
-  const auto* tm = FindToolMsg(reqs.back(), "cm_with_img");
+  const auto* tm =
+      pike::test::FindToolResultMessage(reqs.back(), "cm_with_img");
   REQUIRE(tm != nullptr);
   REQUIRE(HasImageBlock(tm->content_blocks));
   CHECK(HasTextBlock(tm->content_blocks));

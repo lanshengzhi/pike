@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "MockProviderEnvironment.hpp"
 #include "ProcTestHelpers.hpp"
 #include "TestDsl.hpp"
@@ -53,21 +54,6 @@ using pike::session::ToolExecutionRecord;
 using pike::tools::ExecutionPolicy;
 using pike::tools::ToolPipeline;
 
-bool ExistsFile(const std::string& p) {
-  std::error_code ec;
-  return std::filesystem::exists(p, ec);
-}
-
-std::string WriteScript(const std::string& dir, std::string_view name,
-                        std::string_view body) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
 std::string MakeHookJson(std::string_view name, const std::string& script,
                          std::string_view matcher, bool async_flag,
                          std::uint64_t timeout_ms,
@@ -90,42 +76,6 @@ std::string MakeHookJson(std::string_view name, const std::string& script,
   return w.Finish();
 }
 
-std::string HooksBody(const std::vector<std::string>& entries) {
-  std::string out = "{\"hooks\":{\"pre_tool_use\":[";
-  for (std::size_t i = 0; i < entries.size(); ++i) {
-    if (i != 0) out.push_back(',');
-    out.append(entries[i]);
-  }
-  out.append("]}}");
-  return out;
-}
-
-const ToolExecutionRecord* MustToolRec(const pike::session::ReadModelBase& snap,
-                                       std::string_view id) {
-  const auto* rec = FindToolRecord(snap, id);
-  if (rec == nullptr) FAIL("missing ToolExecutionRecord");
-  return rec;
-}
-
-bool HasEntry(const std::vector<pike::tools::HookEntry>& entries,
-              std::string_view kind, std::string_view text = {}) {
-  for (const auto& e : entries) {
-    if (e.kind == kind &&
-        (text.empty() || e.text.find(text) != std::string_view::npos)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool AnyEntryKind(const std::vector<pike::tools::HookEntry>& entries,
-                  std::string_view kind) {
-  for (const auto& e : entries) {
-    if (e.kind == kind) return true;
-  }
-  return false;
-}
-
 const HookCompleted* FindCompleted(const std::vector<HookCompleted>& list,
                                    std::string_view name) {
   for (const auto& c : list) {
@@ -140,17 +90,6 @@ const HookStarted* FindStarted(const std::vector<HookStarted>& list,
     if (s.name == name) return &s;
   }
   return nullptr;
-}
-
-bool ProcessGone(pid_t pid) {
-  if (pid <= 1) return true;
-  auto stat_text =
-      pike::ReadFileToString("/proc/" + std::to_string(pid) + "/stat");
-  if (!stat_text.has_value()) return true;
-  const std::size_t rp = stat_text->rfind(')');
-  if (rp == std::string::npos || rp + 2 >= stat_text->size()) return true;
-  const char state = (*stat_text)[rp + 2];
-  return state == 'Z' || state == 'X';
 }
 
 bool MessageContains(const pike::ai::ModelMessage& m, std::string_view needle) {
@@ -188,13 +127,6 @@ bool RequestsContain(std::span<const pike::ai::InferenceRequest> reqs,
   return false;
 }
 
-void PumpBriefly(EventLoop& loop, std::chrono::milliseconds duration) {
-  const auto deadline = EventLoop::Now() + duration;
-  while (EventLoop::Now() < deadline) {
-    (void)PumpTick(loop, deadline, std::chrono::milliseconds{20});
-  }
-}
-
 struct SessionRig {
   TempDir root{};
   std::string ws;
@@ -210,7 +142,8 @@ struct SessionRig {
   }
 
   void WriteUserHooks(const std::vector<std::string>& defs) {
-    WriteFileWithParents(cdir + "/hooks.json", HooksBody(defs));
+    WriteFileWithParents(cdir + "/hooks.json",
+                         pike::test::HookConfigFileBody(defs));
   }
 
   void Open(pike::ai::MockScript script,
@@ -244,11 +177,7 @@ struct SessionRig {
   }
 
   bool RunPrompt(std::string_view text = "go") {
-    if (coord == nullptr) return false;
-    if (!coord->Submit(SubmitPrompt{.prompt = std::string{text}}).has_value()) {
-      return false;
-    }
-    return PumpUntil(loop, [&] { return coord->turn_settled(); }, 30s);
+    return pike::test::SubmitHookPromptAndWait(loop, coord.get(), text);
   }
 
   [[nodiscard]] std::span<const pike::ai::InferenceRequest> Recorded()
@@ -267,7 +196,7 @@ TEST_CASE(
 
   SessionRig rig;
   const std::string done_marker = rig.root.Path() + "/slow-async-done";
-  const std::string script = WriteScript(
+  const std::string script = pike::test::WriteHookTestScript(
       rig.root.Path(), "slow_audit.sh",
       "cat >/dev/null\nsleep 1.5\ntouch \"" + done_marker +
           "\"\necho '{\"system_message\":\"async finished after turn\"}'\n");
@@ -294,9 +223,9 @@ TEST_CASE(
 
   // Deterministic non-blocking proof: turn settled while async script is
   // still sleeping (marker not written), plus loose wall-time sanity bound.
-  CHECK_FALSE(ExistsFile(done_marker));
+  CHECK_FALSE(pike::test::HookFileExists(done_marker));
   CHECK(wall_ms < 2500);
-  const auto* r = MustToolRec(rig.C().Snapshot(), "b1");
+  const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
   if (r != nullptr) {
     CHECK(r->success);
     CHECK(r->content.find("async-nonblock-ok") != std::string::npos);
@@ -310,7 +239,7 @@ TEST_CASE(
   REQUIRE(PumpUntil(
       rig.loop,
       [&] {
-        return ExistsFile(done_marker) &&
+        return pike::test::HookFileExists(done_marker) &&
                FindCompleted(completed, "slow-audit") != nullptr;
       },
       8s));
@@ -319,7 +248,8 @@ TEST_CASE(
   CHECK(ac->hook_run_id == as->hook_run_id);
   CHECK(ac->status == "completed");
   CHECK(ac->duration_ms >= 1000U);
-  CHECK(HasEntry(ac->entries, "system_message", "async finished after turn"));
+  CHECK(pike::test::HookHasEntry(ac->entries, "system_message",
+                                 "async finished after turn"));
 
   // User-only system_message never enters model requests, even on later turns.
   REQUIRE(rig.RunPrompt("follow-up"));
@@ -336,25 +266,25 @@ TEST_CASE(
   ScopedEnv depth_env("PIKE_HOOK_DEPTH", std::nullopt);
 
   SessionRig rig;
-  const std::string s_decide = WriteScript(
+  const std::string s_decide = pike::test::WriteHookTestScript(
       rig.root.Path(), "decide.sh",
       "cat >/dev/null\necho '{\"decision\":\"deny\",\"reason\":\"async deny "
       "attempt\",\"updated_arguments\":{\"command\":\"echo "
       "INJECTED\"},\"additional_context\":\"ASYNC_SECRET_CONTEXT\","
       "\"system_message\":\"async notice ok\"}'\n");
-  const std::string s_ask = WriteScript(
+  const std::string s_ask = pike::test::WriteHookTestScript(
       rig.root.Path(), "ask.sh",
       "cat >/dev/null\necho '{\"decision\":\"ask\",\"reason\":\"async ask "
       "attempt\"}'\n");
-  const std::string s_ex2 =
-      WriteScript(rig.root.Path(), "ex2.sh",
-                  "cat >/dev/null\necho 'exit2 block attempt' >&2\nexit 2\n");
-  const std::string s_warn = WriteScript(
+  const std::string s_ex2 = pike::test::WriteHookTestScript(
+      rig.root.Path(), "ex2.sh",
+      "cat >/dev/null\necho 'exit2 block attempt' >&2\nexit 2\n");
+  const std::string s_warn = pike::test::WriteHookTestScript(
       rig.root.Path(), "warn.sh", "cat >/dev/null\necho oops >&2\nexit 1\n");
-  const std::string s_ignore =
-      WriteScript(rig.root.Path(), "ignore.sh", "cat >/dev/null\nexit 3\n");
-  const std::string s_err_deny =
-      WriteScript(rig.root.Path(), "err_deny.sh", "cat >/dev/null\nexit 7\n");
+  const std::string s_ignore = pike::test::WriteHookTestScript(
+      rig.root.Path(), "ignore.sh", "cat >/dev/null\nexit 3\n");
+  const std::string s_err_deny = pike::test::WriteHookTestScript(
+      rig.root.Path(), "err_deny.sh", "cat >/dev/null\nexit 7\n");
 
   rig.WriteUserHooks(
       {MakeHookJson("async-deny", s_decide, "bash", true, 5000),
@@ -364,9 +294,10 @@ TEST_CASE(
        MakeHookJson("async-ignore", s_ignore, "bash", true, 5000, "ignore"),
        MakeHookJson("async-err-deny", s_err_deny, "bash", true, 5000, "deny"),
        MakeHookJson("sync-pass",
-                    WriteScript(rig.root.Path(), "sync_pass.sh",
-                                "cat >/dev/null\necho '{\"system_message\":"
-                                "\"sync pipeline ran\"}'\n"),
+                    pike::test::WriteHookTestScript(
+                        rig.root.Path(), "sync_pass.sh",
+                        "cat >/dev/null\necho '{\"system_message\":"
+                        "\"sync pipeline ran\"}'\n"),
                     "bash", false, 5000)});
 
   rig.Open({.turns = {pike::test::ToolTurn(
@@ -380,7 +311,7 @@ TEST_CASE(
   StreamRecorder rec{rig.C()};
   REQUIRE(rig.RunPrompt("first prompt"));
 
-  const auto* r = MustToolRec(rig.C().Snapshot(), "b1");
+  const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
   REQUIRE(r != nullptr);
   CHECK(r->success);
   CHECK(r->content.find("ORIGINAL_CMD_OUTPUT") != std::string::npos);
@@ -416,19 +347,20 @@ TEST_CASE(
   REQUIRE(c_ignore != nullptr);
 
   CHECK(c_deny->status == "completed");
-  CHECK(HasEntry(c_deny->entries, "system_message", "async notice ok"));
-  CHECK_FALSE(AnyEntryKind(c_deny->entries, "context"));
-  CHECK_FALSE(AnyEntryKind(c_deny->entries, "feedback"));
+  CHECK(pike::test::HookHasEntry(c_deny->entries, "system_message",
+                                 "async notice ok"));
+  CHECK_FALSE(pike::test::HookAnyEntryKind(c_deny->entries, "context"));
+  CHECK_FALSE(pike::test::HookAnyEntryKind(c_deny->entries, "feedback"));
 
   CHECK(c_ask->status == "completed");
-  CHECK_FALSE(AnyEntryKind(c_ask->entries, "feedback"));
+  CHECK_FALSE(pike::test::HookAnyEntryKind(c_ask->entries, "feedback"));
 
   CHECK(c_ex2->status == "completed");
-  CHECK_FALSE(AnyEntryKind(c_ex2->entries, "feedback"));
-  CHECK_FALSE(AnyEntryKind(c_ex2->entries, "context"));
+  CHECK_FALSE(pike::test::HookAnyEntryKind(c_ex2->entries, "feedback"));
+  CHECK_FALSE(pike::test::HookAnyEntryKind(c_ex2->entries, "context"));
 
   CHECK(c_warn->status == "failed");
-  CHECK(HasEntry(c_warn->entries, "warning"));
+  CHECK(pike::test::HookHasEntry(c_warn->entries, "warning"));
 
   CHECK(c_ignore->status == "failed");
   CHECK(c_ignore->entries.empty());
@@ -438,12 +370,13 @@ TEST_CASE(
   const auto* c_err_deny = FindCompleted(completed, "async-err-deny");
   REQUIRE(c_err_deny != nullptr);
   CHECK(c_err_deny->status == "failed");
-  CHECK(HasEntry(c_err_deny->entries, "error"));
+  CHECK(pike::test::HookHasEntry(c_err_deny->entries, "error"));
 
   const auto* c_sync = FindCompleted(completed, "sync-pass");
   REQUIRE(c_sync != nullptr);
   CHECK(c_sync->status == "completed");
-  CHECK(HasEntry(c_sync->entries, "system_message", "sync pipeline ran"));
+  CHECK(pike::test::HookHasEntry(c_sync->entries, "system_message",
+                                 "sync pipeline ran"));
 
   // Run a subsequent turn AFTER all async hooks finished: proves neither
   // mid-turn nor cross-turn context injection from async hooks occurs.
@@ -470,7 +403,7 @@ TEST_CASE(
   const std::string gc_marker = dir + "/async-grandchild-finished";
   const std::string pid_file = dir + "/async.pid";
 
-  const std::string script = WriteScript(
+  const std::string script = pike::test::WriteHookTestScript(
       dir, "notify_long.sh",
       "cat >/dev/null\necho \"$$\" > \"" + pid_file + "\"\ntouch \"" +
           started_marker + "\"\nsh -c 'sleep 2; touch \"" + gc_marker +
@@ -494,7 +427,7 @@ TEST_CASE(
   REQUIRE(PumpUntil(
       rig.loop,
       [&] {
-        return ExistsFile(started_marker) &&
+        return pike::test::HookFileExists(started_marker) &&
                rig.C().Snapshot().status == SessionStatus::kRunning;
       },
       10s));
@@ -505,17 +438,17 @@ TEST_CASE(
 
   // Turn aborted well before the 2s async sleep finished; async hook and its
   // background grandchild continue running.
-  CHECK_FALSE(ExistsFile(finished_marker));
+  CHECK_FALSE(pike::test::HookFileExists(finished_marker));
   CHECK(FindCompleted(completed, "async-notify") == nullptr);
 
   REQUIRE(PumpUntil(
       rig.loop,
       [&] {
-        return ExistsFile(finished_marker) &&
+        return pike::test::HookFileExists(finished_marker) &&
                FindCompleted(completed, "async-notify") != nullptr;
       },
       10s));
-  CHECK(ExistsFile(gc_marker));
+  CHECK(pike::test::HookFileExists(gc_marker));
   const HookCompleted* ac = FindCompleted(completed, "async-notify");
   REQUIRE(ac != nullptr);
   CHECK(ac->status == "completed");
@@ -525,7 +458,8 @@ TEST_CASE(
 
   const auto pid = ReadPidFile(pid_file);
   REQUIRE(pid.has_value());
-  CHECK(PumpUntil(rig.loop, [&] { return ProcessGone(*pid); }, 4s));
+  CHECK(PumpUntil(
+      rig.loop, [&] { return pike::test::HookProcessGone(*pid); }, 4s));
   PumpUntilChildrenReaped(rig.loop);
 }
 
@@ -540,11 +474,11 @@ TEST_CASE(
   std::vector<std::string> defs;
   for (int i = 0; i < 10; ++i) {
     const std::string idx = std::to_string(i);
-    const std::string script =
-        WriteScript(dir, "cs_hook_" + idx + ".sh",
-                    "echo \"$$\" > \"" + dir + "/pid_" + idx + "\"\ntouch \"" +
-                        dir + "/started_" + idx + "\"\nsleep 30\ntouch \"" +
-                        dir + "/after_sleep_" + idx + "\"\n");
+    const std::string script = pike::test::WriteHookTestScript(
+        dir, "cs_hook_" + idx + ".sh",
+        "echo \"$$\" > \"" + dir + "/pid_" + idx + "\"\ntouch \"" + dir +
+            "/started_" + idx + "\"\nsleep 30\ntouch \"" + dir +
+            "/after_sleep_" + idx + "\"\n");
     defs.push_back(
         MakeHookJson("cs-async-" + idx, script, "bash", true, 60000));
   }
@@ -561,7 +495,7 @@ TEST_CASE(
       rig.C(), [&](const HookCompleted& c) { completed.push_back(c); });
 
   REQUIRE(rig.RunPrompt());
-  const auto* r = MustToolRec(rig.C().Snapshot(), "b1");
+  const auto* r = pike::test::MustHookToolRecord(rig.C().Snapshot(), "b1");
   if (r != nullptr) CHECK(r->success);
 
   auto all_eight_pids_ready = [&] {
@@ -575,7 +509,7 @@ TEST_CASE(
   REQUIRE(PumpUntil(
       rig.loop, [&] { return started.size() == 8U && all_eight_pids_ready(); },
       8s));
-  PumpBriefly(rig.loop, 150ms);
+  pike::test::PumpHooksBriefly(rig.loop, 150ms);
   // Pool cap is 8: two remaining hooks are queued, not spawned.
   CHECK(started.size() == 8U);
 
@@ -585,13 +519,13 @@ TEST_CASE(
 
   // Pump reactor after close: session stays alive as an object, so any leaked
   // async pool task or delayed spawn would be visible here.
-  PumpBriefly(rig.loop, 300ms);
+  pike::test::PumpHooksBriefly(rig.loop, 300ms);
   PumpUntilChildrenReaped(rig.loop);
 
   CHECK(started.size() == 8U);
   CHECK(completed.size() == completed_at_close);
-  CHECK_FALSE(ExistsFile(dir + "/started_8"));
-  CHECK_FALSE(ExistsFile(dir + "/started_9"));
+  CHECK_FALSE(pike::test::HookFileExists(dir + "/started_8"));
+  CHECK_FALSE(pike::test::HookFileExists(dir + "/started_9"));
 
   std::vector<pid_t> pids;
   for (int i = 0; i < 8; ++i) {
@@ -602,12 +536,13 @@ TEST_CASE(
   CHECK(PumpUntil(
       rig.loop,
       [&] {
-        return std::ranges::all_of(pids,
-                                   [](pid_t pid) { return ProcessGone(pid); });
+        return std::ranges::all_of(
+            pids, [](pid_t pid) { return pike::test::HookProcessGone(pid); });
       },
       4s));
   for (int i = 0; i < 10; ++i) {
-    CHECK_FALSE(ExistsFile(dir + "/after_sleep_" + std::to_string(i)));
+    CHECK_FALSE(
+        pike::test::HookFileExists(dir + "/after_sleep_" + std::to_string(i)));
   }
   sub_s.Reset();
   sub_c.Reset();
@@ -625,7 +560,7 @@ TEST_CASE(
       "async allow on AutoAcceptEdits bash still prompts and does not run") {
     SessionRig rig;
     const std::string marker = rig.root.Path() + "/ran-marker";
-    const std::string script = WriteScript(
+    const std::string script = pike::test::WriteHookTestScript(
         rig.root.Path(), "async_allow.sh",
         "cat >/dev/null\necho '{\"decision\":\"allow\",\"reason\":\"async "
         "allow\"}'\n");
@@ -640,19 +575,19 @@ TEST_CASE(
     REQUIRE(PumpUntil(
         rig.loop,
         [&] { return !rig.C().Snapshot().pending_interactions.empty(); }, 10s));
-    CHECK_FALSE(ExistsFile(marker));
+    CHECK_FALSE(pike::test::HookFileExists(marker));
 
     // Clean up the open approval with InterruptRun; tool never runs.
     REQUIRE(rig.C().Submit(pike::session::InterruptRun{}).has_value());
     REQUIRE(PumpUntil(rig.loop, [&] { return rig.C().turn_settled(); }, 8s));
-    CHECK_FALSE(ExistsFile(marker));
+    CHECK_FALSE(pike::test::HookFileExists(marker));
     PumpUntilChildrenReaped(rig.loop);
   }
 
   SUBCASE("sync allow on AutoAcceptEdits bash auto-approves without prompt") {
     SessionRig rig;
     const std::string marker = rig.root.Path() + "/ran-sync-marker";
-    const std::string script = WriteScript(
+    const std::string script = pike::test::WriteHookTestScript(
         rig.root.Path(), "sync_allow.sh",
         "cat >/dev/null\necho '{\"decision\":\"allow\",\"reason\":\"sync "
         "allow\"}'\n");
@@ -669,7 +604,7 @@ TEST_CASE(
         [&](const pike::session::InteractionOpened&) { ++approval_prompts; });
     REQUIRE(rig.RunPrompt());
     CHECK(approval_prompts == 0);
-    CHECK(ExistsFile(marker));
+    CHECK(pike::test::HookFileExists(marker));
     PumpUntilChildrenReaped(rig.loop);
   }
 }
@@ -695,13 +630,13 @@ TEST_CASE(
           sse::BashTurn("ch_b1", R"({"command":"echo channel-async-ok"})"),
           sse::ChatTurn("channel turn done")});
 
-  const std::string script =
-      WriteScript(dir.Path(), "ch_bg.sh",
-                  "echo \"$$\" > \"" + dir.Path() + "/ch.pid\"\ntouch \"" +
-                      dir.Path() + "/ch.started\"\nsleep 30\n");
-  WriteFileWithParents(
-      agent + "/hooks.json",
-      HooksBody({MakeHookJson("ch-async", script, "bash", true, 60000)}));
+  const std::string script = pike::test::WriteHookTestScript(
+      dir.Path(), "ch_bg.sh",
+      "echo \"$$\" > \"" + dir.Path() + "/ch.pid\"\ntouch \"" + dir.Path() +
+          "/ch.started\"\nsleep 30\n");
+  WriteFileWithParents(agent + "/hooks.json",
+                       pike::test::HookConfigFileBody({MakeHookJson(
+                           "ch-async", script, "bash", true, 60000)}));
 
   MockProviderEnvironment mock_env{
       ws, agent, {.sse = std::nullopt, .sse_directory = sse_dir}};
@@ -742,8 +677,9 @@ TEST_CASE(
                               .count();
     CHECK(close_ms < 5000);
 
-    PumpBriefly(loop, 200ms);
-    CHECK(PumpUntil(loop, [&] { return ProcessGone(*pid); }, 4s));
+    pike::test::PumpHooksBriefly(loop, 200ms);
+    CHECK(
+        PumpUntil(loop, [&] { return pike::test::HookProcessGone(*pid); }, 4s));
     PumpUntilChildrenReaped(loop);
   }
   CHECK(started.size() == 1U);
@@ -859,7 +795,8 @@ TEST_CASE(
   CHECK(rig.C().Snapshot().last_outcome == RunOutcome::kCompleted);
   // Turn settled without waiting for every queued fire-and-forget sleep.
   CHECK(completed.size() < kExpectedTotal);
-  const auto* tool_rec = MustToolRec(rig.C().Snapshot(), "b_cap");
+  const auto* tool_rec =
+      pike::test::MustHookToolRecord(rig.C().Snapshot(), "b_cap");
   CHECK(tool_rec->success);
   CHECK(tool_rec->content.find("cap_session_ok") != std::string::npos);
 

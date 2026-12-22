@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "MockProviderEnvironment.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
@@ -58,51 +59,13 @@ using pike::tools::HookCompleted;
 using pike::tools::HookStarted;
 using pike::tools::ToolPipeline;
 
-bool UpsPathExists(const std::string& path) {
-  std::error_code ec;
-  return std::filesystem::exists(std::filesystem::path{path}, ec);
-}
-
-std::string WriteUpsScript(const std::string& dir, std::string_view name,
-                           std::string_view body, bool python = false) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = python ? "#!/usr/bin/env python3\n" : "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
 std::string UpsHookJson(std::string_view name, const std::string& script,
                         std::string_view extra_fields = {}) {
-  pike::json::Writer w;
-  w.BeginObject();
-  if (!name.empty()) w.Field("name", std::string{name});
-  w.BeginArray("command");
-  w.Elem(script);
-  w.EndArray();
-  if (!extra_fields.empty()) {
-    const auto doc = pike::json::ParseDoc(extra_fields);
-    REQUIRE(doc.has_value());
-    if (doc.has_value() && doc->Root().IsObject()) {
-      auto it = doc->Root().ObjectIter();
-      while (it.Next()) {
-        w.RawField(it.Key(), it.Value().AsRawJson());
-      }
-    }
-  }
-  w.EndObject();
-  return w.Finish();
+  return pike::test::BuildHookJsonConfig(name, script, {}, extra_fields);
 }
 
 std::string UpsHooksFileBody(const std::vector<std::string>& entries) {
-  std::string out = "{\"hooks\":{\"user_prompt_submit\":[";
-  for (std::size_t i = 0; i < entries.size(); ++i) {
-    if (i != 0) out.push_back(',');
-    out.append(entries[i]);
-  }
-  out.append("]}}");
-  return out;
+  return pike::test::HookConfigFileBody(entries, "user_prompt_submit");
 }
 
 std::vector<std::string> UpsReadLines(const std::string& path) {
@@ -230,14 +193,14 @@ TEST_CASE(
   using namespace hook_ups_test;
 
   UpsRig rig;
-  const std::string s1 =
-      WriteUpsScript(rig.root.Path(), "h1.sh",
-                     "cat > '" + rig.root.Path() +
-                         "/stdin1.json'\n"
-                         "printf '%s\\n' "
-                         "'{\"additional_context\":\"CTX_ALPHA\",\"system_"
-                         "message\":\"user only note\"}'\n");
-  const std::string s2 = WriteUpsScript(
+  const std::string s1 = pike::test::WriteHookTestScript(
+      rig.root.Path(), "h1.sh",
+      "cat > '" + rig.root.Path() +
+          "/stdin1.json'\n"
+          "printf '%s\\n' "
+          "'{\"additional_context\":\"CTX_ALPHA\",\"system_"
+          "message\":\"user only note\"}'\n");
+  const std::string s2 = pike::test::WriteHookTestScript(
       rig.root.Path(), "h2.sh",
       "cat > '" + rig.root.Path() +
           "/stdin2.json'\n"
@@ -268,8 +231,8 @@ TEST_CASE(
   for (const std::string& name :
        {std::string{"stdin1.json"}, std::string{"stdin2.json"}}) {
     const std::string file_path = rig.root.Path() + "/" + name;
-    CHECK(UpsPathExists(file_path));
-    if (!UpsPathExists(file_path)) continue;
+    CHECK(pike::test::HookFileExists(file_path));
+    if (!pike::test::HookFileExists(file_path)) continue;
     const auto doc = pike::json::ParseDoc(ReadFileOrEmpty(file_path));
     CHECK(doc.has_value());
     if (!doc.has_value()) continue;
@@ -418,8 +381,9 @@ if 'block-me' in obj['prompt']:
     const std::string log_path = rig.root.Path() + "/calls.log";
     body.replace(body.find("LOG_PATH"), std::string("LOG_PATH").size(),
                  log_path);
-    const std::string script = WriteUpsScript(rig.root.Path(), "guard.py", body,
-                                              /*python=*/true);
+    const std::string script =
+        pike::test::WriteHookTestScript(rig.root.Path(), "guard.py", body,
+                                        /*python=*/true);
     rig.WriteUserHooks({UpsHookJson("json-deny", script)});
     rig.Open({.turns = {TextTurn("SHOULD_NOT_RUN"), TextTurn("clean reply")}});
     auto& coord = rig.C();
@@ -510,7 +474,7 @@ if 'block-me' in obj['prompt']:
 
   SUBCASE("exit 2 with stderr blocks with trimmed stderr reason") {
     UpsRig rig;
-    const std::string script = WriteUpsScript(
+    const std::string script = pike::test::WriteHookTestScript(
         rig.root.Path(), "ex2.sh",
         "cat >/dev/null\nprintf '  exit2 guard reason  \\n' >&2\nexit 2\n");
     rig.WriteUserHooks({UpsHookJson("ex2", script)});
@@ -536,7 +500,7 @@ if 'block-me' in obj['prompt']:
 
   SUBCASE("durable session denial emits session_locator and persists nothing") {
     UpsRig rig;
-    const std::string script = WriteUpsScript(
+    const std::string script = pike::test::WriteHookTestScript(
         rig.root.Path(), "capdeny.py",
         "import json, sys\n"
         "o = json.loads(sys.stdin.read())\n"
@@ -557,8 +521,8 @@ if 'block-me' in obj['prompt']:
     CHECK(snap.persisted);
     CHECK_FALSE(snap.session_locator.empty());
     CHECK(snap.records.empty());
-    CHECK(UpsPathExists(rig.root.Path() + "/stdin.json"));
-    if (!UpsPathExists(rig.root.Path() + "/stdin.json")) return;
+    CHECK(pike::test::HookFileExists(rig.root.Path() + "/stdin.json"));
+    if (!pike::test::HookFileExists(rig.root.Path() + "/stdin.json")) return;
     const auto doc =
         pike::json::ParseDoc(ReadFileOrEmpty(rig.root.Path() + "/stdin.json"));
     CHECK(doc.has_value());
@@ -575,7 +539,7 @@ TEST_CASE(
 
   SUBCASE("on_error deny blocks on hook_error with error entry") {
     UpsRig rig;
-    const std::string script = WriteUpsScript(
+    const std::string script = pike::test::WriteHookTestScript(
         rig.root.Path(), "exit7.sh", "echo 'boom detail' >&2\nexit 7\n");
     rig.WriteUserHooks(
         {UpsHookJson("strict-guard", script, R"({"on_error":"deny"})")});
@@ -609,12 +573,12 @@ TEST_CASE(
 
   SUBCASE("default on_error warn allows on exit 1, bad JSON, blank exit 2") {
     UpsRig rig;
-    const std::string e1 =
-        WriteUpsScript(rig.root.Path(), "e1.sh", "cat >/dev/null\nexit 1\n");
-    const std::string bad = WriteUpsScript(rig.root.Path(), "bad.sh",
-                                           "cat >/dev/null\necho 'not json'\n");
-    const std::string blank2 = WriteUpsScript(rig.root.Path(), "blank2.sh",
-                                              "cat >/dev/null\nexit 2\n");
+    const std::string e1 = pike::test::WriteHookTestScript(
+        rig.root.Path(), "e1.sh", "cat >/dev/null\nexit 1\n");
+    const std::string bad = pike::test::WriteHookTestScript(
+        rig.root.Path(), "bad.sh", "cat >/dev/null\necho 'not json'\n");
+    const std::string blank2 = pike::test::WriteHookTestScript(
+        rig.root.Path(), "blank2.sh", "cat >/dev/null\nexit 2\n");
     rig.WriteUserHooks({UpsHookJson("warn-1", e1),
                         UpsHookJson("warn-json", bad),
                         UpsHookJson("warn-blank2", blank2)});
@@ -649,21 +613,21 @@ TEST_CASE(
   SUBCASE("user hooks run before trusted project hooks in order") {
     UpsRig rig;
     const std::string order_log = rig.root.Path() + "/order.log";
-    const std::string u1 =
-        WriteUpsScript(rig.root.Path(), "u1.sh",
-                       "cat >/dev/null\necho user1 >> '" + order_log +
-                           "'\n"
-                           "echo '{\"additional_context\":\"U1\"}'\n");
-    const std::string u2 =
-        WriteUpsScript(rig.root.Path(), "u2.sh",
-                       "cat >/dev/null\necho user2 >> '" + order_log +
-                           "'\n"
-                           "echo '{\"additional_context\":\"U2\"}'\n");
-    const std::string p1 =
-        WriteUpsScript(rig.root.Path(), "p1.sh",
-                       "cat >/dev/null\necho proj1 >> '" + order_log +
-                           "'\n"
-                           "echo '{\"additional_context\":\"P1\"}'\n");
+    const std::string u1 = pike::test::WriteHookTestScript(
+        rig.root.Path(), "u1.sh",
+        "cat >/dev/null\necho user1 >> '" + order_log +
+            "'\n"
+            "echo '{\"additional_context\":\"U1\"}'\n");
+    const std::string u2 = pike::test::WriteHookTestScript(
+        rig.root.Path(), "u2.sh",
+        "cat >/dev/null\necho user2 >> '" + order_log +
+            "'\n"
+            "echo '{\"additional_context\":\"U2\"}'\n");
+    const std::string p1 = pike::test::WriteHookTestScript(
+        rig.root.Path(), "p1.sh",
+        "cat >/dev/null\necho proj1 >> '" + order_log +
+            "'\n"
+            "echo '{\"additional_context\":\"P1\"}'\n");
     rig.WriteUserHooks({UpsHookJson("u1", u1), UpsHookJson("u2", u2)});
     rig.WriteProjectHooks({UpsHookJson("p1", p1)});
     rig.Open({.turns = {TextTurn("ordered ok")}}, /*trust_project=*/true);
@@ -684,19 +648,19 @@ TEST_CASE(
   SUBCASE("any deny short-circuits later user and project hooks immediately") {
     UpsRig rig;
     const std::string order_log = rig.root.Path() + "/order.log";
-    const std::string d1 = WriteUpsScript(
+    const std::string d1 = pike::test::WriteHookTestScript(
         rig.root.Path(), "d1.sh",
         "cat >/dev/null\necho first >> '" + order_log +
             "'\n"
             "echo '{\"decision\":\"deny\",\"reason\":\"first denial\"}'\n");
-    const std::string d2 = WriteUpsScript(
+    const std::string d2 = pike::test::WriteHookTestScript(
         rig.root.Path(), "d2.sh",
         "cat >/dev/null\necho second >> '" + order_log +
             "'\n"
             "echo '{\"decision\":\"deny\",\"reason\":\"second denial\"}'\n");
-    const std::string dp =
-        WriteUpsScript(rig.root.Path(), "dp.sh",
-                       "cat >/dev/null\necho proj >> '" + order_log + "'\n");
+    const std::string dp = pike::test::WriteHookTestScript(
+        rig.root.Path(), "dp.sh",
+        "cat >/dev/null\necho proj >> '" + order_log + "'\n");
     rig.WriteUserHooks({UpsHookJson("d1", d1), UpsHookJson("d2", d2)});
     rig.WriteProjectHooks({UpsHookJson("dp", dp)});
     rig.Open({.turns = {TextTurn("SHOULD_NOT_RUN")}}, /*trust_project=*/true);
@@ -717,10 +681,10 @@ TEST_CASE(
 
   SUBCASE("matcher literal not matching empty subject is skipped; star runs") {
     UpsRig rig;
-    const std::string s_match = WriteUpsScript(rig.root.Path(), "m-star.sh",
-                                               "cat >/dev/null\necho '{}'\n");
-    const std::string s_skip = WriteUpsScript(rig.root.Path(), "m-lit.sh",
-                                              "cat >/dev/null\necho '{}'\n");
+    const std::string s_match = pike::test::WriteHookTestScript(
+        rig.root.Path(), "m-star.sh", "cat >/dev/null\necho '{}'\n");
+    const std::string s_skip = pike::test::WriteHookTestScript(
+        rig.root.Path(), "m-lit.sh", "cat >/dev/null\necho '{}'\n");
     std::string star_extra = R"({"matcher":"*"})";
     std::string lit_extra = R"({"matcher":"specific_tool_only"})";
     rig.WriteUserHooks({UpsHookJson("skip-lit", s_skip, lit_extra),
@@ -740,7 +704,7 @@ TEST_CASE(
   SUBCASE("PIKE_HOOK_DEPTH >= 1 skips all user_prompt_submit execution") {
     UpsRig rig;
     const std::string marker = rig.root.Path() + "/depth-ran";
-    const std::string script = WriteUpsScript(
+    const std::string script = pike::test::WriteHookTestScript(
         rig.root.Path(), "depth.sh",
         "cat >/dev/null\ntouch '" + marker +
             "'\n"
@@ -754,7 +718,7 @@ TEST_CASE(
         coord, [&](const auto& hs) { started.push_back(hs); });
 
     CHECK(PromptSync(rig.loop, coord, "under nested hook depth").has_value());
-    CHECK_FALSE(UpsPathExists(marker));
+    CHECK_FALSE(pike::test::HookFileExists(marker));
     CHECK(started.empty());
     CHECK(CountUpsPromptRecords(coord.Snapshot()) == 1U);
   }
@@ -770,8 +734,8 @@ import json, sys
 sys.stdin.read()
 print(json.dumps({'additional_context': ('a' * 5000) + 'TAIL_MARKER_99'}))
 )PY";
-    const std::string script =
-        WriteUpsScript(rig.root.Path(), "big.py", py, /*python=*/true);
+    const std::string script = pike::test::WriteHookTestScript(
+        rig.root.Path(), "big.py", py, /*python=*/true);
     rig.WriteUserHooks({UpsHookJson("big-ctx", script,
                                     R"({"additional_context_limit":100})")});
     rig.Open({.turns = {TextTurn("saw preview")}});
@@ -799,7 +763,7 @@ print(json.dumps({'additional_context': ('a' * 5000) + 'TAIL_MARKER_99'}))
     if (p1 == std::string::npos) return;
     const std::string spill_file =
         content.substr(p0 + key.size(), p1 - (p0 + key.size()));
-    CHECK(UpsPathExists(spill_file));
+    CHECK(pike::test::HookFileExists(spill_file));
     const std::string expected_full(5000U, 'a');
     CHECK(ReadFileOrEmpty(spill_file) == expected_full + "TAIL_MARKER_99");
   }
@@ -811,8 +775,8 @@ import json, sys
 sys.stdin.read()
 print(json.dumps({'additional_context': 'b' * 12000}))
 )PY";
-    const std::string script =
-        WriteUpsScript(rig.root.Path(), "nolimit.py", py, /*python=*/true);
+    const std::string script = pike::test::WriteHookTestScript(
+        rig.root.Path(), "nolimit.py", py, /*python=*/true);
     rig.WriteUserHooks(
         {UpsHookJson("no-spill", script, R"({"additional_context_limit":0})")});
     rig.Open({.turns = {TextTurn("saw full")}});
@@ -841,7 +805,7 @@ std::string WriteJsonlSpyHook(const std::string& dir, std::string_view name,
       "with open('" +
       log_path + "', 'a') as f:\n    f.write(json.dumps(obj) + '\\n')\n";
   body.append(extra_py);
-  return WriteUpsScript(dir, name, body, /*python=*/true);
+  return pike::test::WriteHookTestScript(dir, name, body, /*python=*/true);
 }
 
 std::vector<pike::json::Doc> ReadJsonlDocs(const std::string& path) {
@@ -1303,9 +1267,9 @@ TEST_CASE(
       "run hook") {
     UpsRig rig;
     const std::string log_path = rig.root.Path() + "/ran.log";
-    const std::string script =
-        WriteUpsScript(rig.root.Path(), "log-only.sh",
-                       "cat >/dev/null\necho ran >> '" + log_path + "'\n");
+    const std::string script = pike::test::WriteHookTestScript(
+        rig.root.Path(), "log-only.sh",
+        "cat >/dev/null\necho ran >> '" + log_path + "'\n");
     rig.WriteUserHooks({UpsHookJson("log-only", script)});
     rig.Open(
         {.turns = {TextTurn(std::string(300, 's')),
@@ -1376,44 +1340,31 @@ TEST_CASE(
     {
       UpsRig rig;
       const std::string marker = rig.root.Path() + "/proj-ran";
-      const std::string script =
-          WriteUpsScript(rig.root.Path(), "proj.sh",
-                         "cat >/dev/null\ntouch '" + marker + "'\n");
+      const std::string script = pike::test::WriteHookTestScript(
+          rig.root.Path(), "proj.sh",
+          "cat >/dev/null\ntouch '" + marker + "'\n");
       rig.WriteProjectHooks({UpsHookJson("proj-only", script)});
       rig.Open({.turns = {TextTurn("ok untrusted")}}, /*trust_project=*/false);
       CHECK(PromptSync(rig.loop, rig.C(), "prompt untrusted").has_value());
-      CHECK_FALSE(UpsPathExists(marker));
+      CHECK_FALSE(pike::test::HookFileExists(marker));
     }
     {
       UpsRig rig;
       const std::string marker = rig.root.Path() + "/user-nohooks-ran";
-      const std::string script =
-          WriteUpsScript(rig.root.Path(), "unh.sh",
-                         "cat >/dev/null\ntouch '" + marker + "'\n");
+      const std::string script = pike::test::WriteHookTestScript(
+          rig.root.Path(), "unh.sh",
+          "cat >/dev/null\ntouch '" + marker + "'\n");
       rig.WriteUserHooks({UpsHookJson("u-nohooks", script)});
       rig.Open({.turns = {TextTurn("ok no hooks")}}, /*trust_project=*/true,
                /*durable=*/false, ExecutionPolicy::FullAccess(),
                [](SessionCoordinator::Config& cfg) { cfg.no_hooks = true; });
       CHECK(PromptSync(rig.loop, rig.C(), "prompt with no_hooks").has_value());
-      CHECK_FALSE(UpsPathExists(marker));
+      CHECK_FALSE(pike::test::HookFileExists(marker));
     }
   }
 }
 
-namespace hook_ups_test {
-
-bool UpsProcessGone(pid_t pid) {
-  if (pid <= 1) return true;
-  const auto stat_text =
-      pike::ReadFileToString("/proc/" + std::to_string(pid) + "/stat");
-  if (!stat_text.has_value()) return true;
-  const std::size_t rp = stat_text->rfind(')');
-  if (rp == std::string::npos || rp + 2 >= stat_text->size()) return true;
-  const char state = (*stat_text)[rp + 2];
-  return state == 'Z' || state == 'X';
-}
-
-}  // namespace hook_ups_test
+namespace hook_ups_test {}  // namespace hook_ups_test
 
 TEST_CASE(
     "Hook user_prompt_submit: Interrupt cancels in-flight hook and drops "
@@ -1437,7 +1388,7 @@ TEST_CASE(
                               "'\n"
                               "sleep 30\n";
   const std::string script =
-      WriteUpsScript(rig.root.Path(), "slow-hook.sh", sh_body);
+      pike::test::WriteHookTestScript(rig.root.Path(), "slow-hook.sh", sh_body);
   rig.WriteUserHooks(
       {UpsHookJson("slow-prompt-hook", script, R"({"timeout_ms":60000})")});
   rig.Open({.turns = {TextTurn("SHOULD_NOT_INFER")}});
@@ -1452,8 +1403,9 @@ TEST_CASE(
 
   CHECK(
       coord.Submit(SubmitPrompt{.prompt = "interrupt slow hook"}).has_value());
-  CHECK(PumpUntil(loop, [&] { return UpsPathExists(started_marker); }, 5s));
-  CHECK(UpsPathExists(started_marker));
+  CHECK(PumpUntil(
+      loop, [&] { return pike::test::HookFileExists(started_marker); }, 5s));
+  CHECK(pike::test::HookFileExists(started_marker));
   CHECK(coord.Snapshot().status == pike::session::SessionStatus::kRunning);
 
   const auto t_intr = std::chrono::steady_clock::now();
@@ -1481,10 +1433,10 @@ TEST_CASE(
 
   // Process group (including grandchild) is killed and no post-sleep marker
   // appears.
-  CHECK(UpsPathExists(pids_file));
+  CHECK(pike::test::HookFileExists(pids_file));
   int parent_raw = -1;
   int child_raw = -1;
-  if (UpsPathExists(pids_file)) {
+  if (pike::test::HookFileExists(pids_file)) {
     const std::string pid_text = ReadFileOrEmpty(pids_file);
     CHECK(!pid_text.empty());
     const std::size_t sp = pid_text.find(' ');
@@ -1500,14 +1452,17 @@ TEST_CASE(
   CHECK(child_pid > 1);
   CHECK(PumpUntil(
       loop,
-      [&] { return UpsProcessGone(parent_pid) && UpsProcessGone(child_pid); },
+      [&] {
+        return pike::test::HookProcessGone(parent_pid) &&
+               pike::test::HookProcessGone(child_pid);
+      },
       4s));
-  CHECK(UpsProcessGone(parent_pid));
-  CHECK(UpsProcessGone(child_pid));
+  CHECK(pike::test::HookProcessGone(parent_pid));
+  CHECK(pike::test::HookProcessGone(child_pid));
 
   // Pump past the 1.5s grandchild timer window to prove grandchild died.
   (void)PumpUntil(loop, [] { return false; }, 1700ms);
-  CHECK_FALSE(UpsPathExists(late_marker));
+  CHECK_FALSE(pike::test::HookFileExists(late_marker));
   CHECK(started.size() == 1U);
 }
 
@@ -1528,7 +1483,7 @@ TEST_CASE(
   MockProviderEnvironment env{ws, agent};
 
   const std::string log_path = dir.Path() + "/ch-hooks.log";
-  const std::string script = WriteUpsScript(
+  const std::string script = pike::test::WriteHookTestScript(
       dir.Path(), "ch-ups.py",
       "import json, sys\n"
       "obj = json.loads(sys.stdin.read())\n"
@@ -1616,8 +1571,8 @@ TEST_CASE(
       started_marker +
       "', 'w').write('1')\n"
       "    time.sleep(30)\n";
-  const std::string script =
-      WriteUpsScript(rig.root.Path(), "slow-steer.py", body, /*python=*/true);
+  const std::string script = pike::test::WriteHookTestScript(
+      rig.root.Path(), "slow-steer.py", body, /*python=*/true);
   rig.WriteUserHooks(
       {UpsHookJson("slow-steer", script, R"({"timeout_ms":60000})")});
   rig.Open({.turns = {ToolTurn({BashCall("c1", "true")}),
@@ -1646,9 +1601,10 @@ TEST_CASE(
 
   CHECK(
       coord.Submit(SubmitPrompt{.prompt = "initial before steer"}).has_value());
-  CHECK(PumpUntil(loop, [&] { return UpsPathExists(started_marker); }, 5s));
+  CHECK(PumpUntil(
+      loop, [&] { return pike::test::HookFileExists(started_marker); }, 5s));
   sub.Reset();
-  CHECK(UpsPathExists(started_marker));
+  CHECK(pike::test::HookFileExists(started_marker));
   CHECK(coord.Snapshot().queued_prompts.empty());
 
   CHECK(coord.Submit(pike::session::InterruptRun{}).has_value());
@@ -1672,28 +1628,14 @@ TEST_CASE(
   CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
 }
 
-namespace hook_ups_test {
-
-bool UpsLandlockSupported() {
-#if defined(__linux__) && defined(SYS_landlock_create_ruleset) && \
-    defined(LANDLOCK_CREATE_RULESET_VERSION)
-  const long abi =
-      ::syscall(SYS_landlock_create_ruleset, nullptr, 0UL,
-                static_cast<unsigned long>(LANDLOCK_CREATE_RULESET_VERSION));
-  return abi >= 1;
-#else
-  return false;
-#endif
-}
-
-}  // namespace hook_ups_test
+namespace hook_ups_test {}  // namespace hook_ups_test
 
 TEST_CASE(
     "Hook user_prompt_submit: sandbox default and Execution Policy extra_roots "
     "apply") {
   using namespace hook_ups_test;
 
-  if (!UpsLandlockSupported()) {
+  if (!pike::test::HookLandlockAbiSupported()) {
     return;
   }
 
@@ -1718,8 +1660,8 @@ print(json.dumps({"additional_context": out}))
   const std::string quoted_target = "\"" + target_file + "\"";
   body.replace(body.find("TARGET_FILE_PLACEHOLDER"),
                std::string("TARGET_FILE_PLACEHOLDER").size(), quoted_target);
-  const std::string script =
-      WriteUpsScript(rig.root.Path(), "sbprobe.py", body, /*python=*/true);
+  const std::string script = pike::test::WriteHookTestScript(
+      rig.root.Path(), "sbprobe.py", body, /*python=*/true);
   const std::string hook_def = UpsHookJson("sb-probe", script);
   WriteFileWithParents(
       rig.cdir + "/hooks.json",
@@ -1735,7 +1677,7 @@ print(json.dumps({"additional_context": out}))
   // 1. Default roots only -> write outside cwd and outside /tmp is denied by
   // Landlock; hook reports via additional_context (exit 0 JSON).
   CHECK(PromptSync(rig.loop, coord, "before extra root").has_value());
-  CHECK_FALSE(UpsPathExists(target_file));
+  CHECK_FALSE(pike::test::HookFileExists(target_file));
   const auto* d1 = FindRecord<RuntimeContextDeltaRecord>(
       coord.Snapshot(), [](const auto& r) { return r.kind == "hook_context"; });
   CHECK(d1 != nullptr);
@@ -1751,8 +1693,8 @@ print(json.dumps({"additional_context": out}))
   CHECK(coord.Submit(pike::session::SetExecutionPolicy{.policy = widened})
             .has_value());
   CHECK(PromptSync(rig.loop, coord, "with extra root").has_value());
-  CHECK(UpsPathExists(target_file));
-  if (UpsPathExists(target_file)) {
+  CHECK(pike::test::HookFileExists(target_file));
+  if (pike::test::HookFileExists(target_file)) {
     CHECK(ReadFileOrEmpty(target_file) == "landlock-write-ok");
   }
 }
@@ -1763,14 +1705,14 @@ TEST_CASE(
   using namespace hook_ups_test;
 
   UpsRig rig;
-  const std::string script =
-      WriteUpsScript(rig.root.Path(), "per-item.py",
-                     "import json, sys\n"
-                     "o = json.loads(sys.stdin.read())\n"
-                     "if o['delivery'] == 'steer':\n"
-                     "    print(json.dumps({'additional_context': 'CTX_FOR:' + "
-                     "o['prompt']}))\n",
-                     /*python=*/true);
+  const std::string script = pike::test::WriteHookTestScript(
+      rig.root.Path(), "per-item.py",
+      "import json, sys\n"
+      "o = json.loads(sys.stdin.read())\n"
+      "if o['delivery'] == 'steer':\n"
+      "    print(json.dumps({'additional_context': 'CTX_FOR:' + "
+      "o['prompt']}))\n",
+      /*python=*/true);
   rig.WriteUserHooks({UpsHookJson("per-item", script)});
   rig.Open({.turns = {ToolTurn({BashCall("c1", "true")}),
                       TextTurn("after all steers"), TextTurn("extra turn")}});
@@ -1832,7 +1774,7 @@ TEST_CASE(
 
   UpsRig rig;
   const std::string async_marker = rig.root.Path() + "/async-ran";
-  const std::string sync_script = WriteUpsScript(
+  const std::string sync_script = pike::test::WriteHookTestScript(
       rig.root.Path(), "sync-ctx.sh",
       "cat >/dev/null\necho '{\"additional_context\":\"SYNC_ONLY_CTX\"}'\n");
   std::string async_body =
@@ -1844,7 +1786,7 @@ TEST_CASE(
       "print(json.dumps({'decision': 'deny', 'reason': 'async deny ignored', "
       "'additional_context': 'ASYNC_MUST_NOT_INJECT', "
       "'system_message': 'async sys message'}))\n";
-  const std::string async_script = WriteUpsScript(
+  const std::string async_script = pike::test::WriteHookTestScript(
       rig.root.Path(), "async-deny.py", async_body, /*python=*/true);
   rig.WriteUserHooks(
       {UpsHookJson("sync-ctx", sync_script),
@@ -1864,7 +1806,7 @@ TEST_CASE(
   CHECK(PumpUntil(
       loop,
       [&] {
-        if (!UpsPathExists(async_marker)) return false;
+        if (!pike::test::HookFileExists(async_marker)) return false;
         for (const auto& hc : completed) {
           if (hc.name == "async-deny") return true;
         }
@@ -1877,7 +1819,7 @@ TEST_CASE(
   const auto& snap = coord.Snapshot();
   CHECK(snap.last_outcome == RunOutcome::kCompleted);
   CHECK_FALSE(snap.last_prompt_dropped);
-  CHECK(UpsPathExists(async_marker));
+  CHECK(pike::test::HookFileExists(async_marker));
   CHECK(CountUpsPromptRecords(snap) == 1U);
 
   const auto* d = FindRecord<RuntimeContextDeltaRecord>(

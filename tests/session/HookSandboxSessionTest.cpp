@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "ProcTestHelpers.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
@@ -45,23 +46,6 @@ using pike::session::SetExecutionPolicy;
 using pike::session::SubmitPrompt;
 using pike::tools::ExecutionPolicy;
 using pike::tools::ToolPipeline;
-
-bool LandlockSupported() {
-#if defined(__linux__) && defined(SYS_landlock_create_ruleset) && \
-    defined(LANDLOCK_CREATE_RULESET_VERSION)
-  const long abi =
-      ::syscall(SYS_landlock_create_ruleset, nullptr, 0UL,
-                static_cast<unsigned long>(LANDLOCK_CREATE_RULESET_VERSION));
-  return abi >= 1;
-#else
-  return false;
-#endif
-}
-
-bool PathExists(const std::string& p) {
-  std::error_code ec;
-  return std::filesystem::exists(std::filesystem::path{p}, ec);
-}
 
 std::string WritePyHook(const std::string& dir, std::string_view name,
                         std::string_view body) {
@@ -166,7 +150,7 @@ struct ProbeResult {
 };
 
 ProbeResult ReadProbeJson(const std::string& path) {
-  REQUIRE(PathExists(path));
+  REQUIRE(pike::test::HookFileExists(path));
   auto raw = pike::ReadFileToString(path);
   REQUIRE(raw.has_value());
   auto doc = pike::json::ParseDoc(*raw);
@@ -300,8 +284,8 @@ TEST_CASE("HookSandbox: default and disabled sandbox run hooks unsandboxed") {
     const ProbeResult r = ReadProbeJson(probe_out);
     CHECK(r.Bool("cwd"));
     CHECK(r.Bool("outside"));
-    CHECK(PathExists(cwd_target));
-    CHECK(PathExists(outside_target));
+    CHECK(pike::test::HookFileExists(cwd_target));
+    CHECK(pike::test::HookFileExists(outside_target));
     rig.Close();
   }
 }
@@ -310,7 +294,7 @@ TEST_CASE(
     "HookSandbox: top-level sandbox confines writes to cwd and active "
     "Execution Policy extra_roots") {
   using namespace hook_sandbox_sess_test;
-  const bool ll = LandlockSupported();
+  const bool ll = pike::test::HookLandlockAbiSupported();
   INFO("Landlock ABI supported: ", ll);
 
   SUBCASE(
@@ -351,14 +335,16 @@ TEST_CASE(
     CHECK(r.Bool("cwd"));
     CHECK(r.Bool("extra_rw"));
     CHECK(r.Bool("read_ok"));
-    CHECK(PathExists(rig.ws + "/in/sub/cwd_ok.txt"));
-    CHECK(PathExists(extra_rw.Path() + "/sub/rw_ok.txt"));
+    CHECK(pike::test::HookFileExists(rig.ws + "/in/sub/cwd_ok.txt"));
+    CHECK(pike::test::HookFileExists(extra_rw.Path() + "/sub/rw_ok.txt"));
     if (ll) {
       CHECK_FALSE(r.Bool("outside"));
       CHECK_FALSE(r.Bool("extra_ro"));
       CHECK_FALSE(r.Bool("tmp"));
-      CHECK_FALSE(PathExists(rig.outside_dir.Path() + "/denied.txt"));
-      CHECK_FALSE(PathExists(extra_ro.Path() + "/ro_denied.txt"));
+      CHECK_FALSE(
+          pike::test::HookFileExists(rig.outside_dir.Path() + "/denied.txt"));
+      CHECK_FALSE(
+          pike::test::HookFileExists(extra_ro.Path() + "/ro_denied.txt"));
     } else {
       MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
     }
@@ -396,10 +382,11 @@ TEST_CASE(
     REQUIRE(rig.SubmitAndSettle());
     const ProbeResult r = ReadProbeJson(probe_out);
     CHECK(r.Bool("extra_rw"));
-    CHECK(PathExists(extra_b.Path() + "/b_ok.txt"));
+    CHECK(pike::test::HookFileExists(extra_b.Path() + "/b_ok.txt"));
     if (ll) {
       CHECK_FALSE(r.Bool("outside"));
-      CHECK_FALSE(PathExists(extra_a.Path() + "/a_now_outside.txt"));
+      CHECK_FALSE(
+          pike::test::HookFileExists(extra_a.Path() + "/a_now_outside.txt"));
     } else {
       MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
     }
@@ -411,7 +398,7 @@ TEST_CASE(
     "HookSandbox: per-hook override and explicit writable_paths with "
     "allow_tmp") {
   using namespace hook_sandbox_sess_test;
-  const bool ll = LandlockSupported();
+  const bool ll = pike::test::HookLandlockAbiSupported();
   INFO("Landlock ABI supported: ", ll);
 
   SUBCASE("per-hook sandbox enabled:false overrides enabled top-level") {
@@ -445,13 +432,13 @@ TEST_CASE(
     const ProbeResult inh = ReadProbeJson(inh_out);
     // Override hook is unsandboxed -> outside write always succeeds.
     CHECK(ov.Bool("outside"));
-    CHECK(PathExists(ov_target));
+    CHECK(pike::test::HookFileExists(ov_target));
     CHECK(inh.Bool("cwd"));
     if (ll) {
       // Top-level enabled:true defaults allow_tmp:true (allows /tmp, not
       // /var/tmp).
       CHECK_FALSE(inh.Bool("outside"));
-      CHECK_FALSE(PathExists(inh_target));
+      CHECK_FALSE(pike::test::HookFileExists(inh_target));
     } else {
       MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
     }
@@ -494,14 +481,14 @@ TEST_CASE(
     CHECK(r.Bool("custom"));
     CHECK(r.Bool(
         "cwd"));  // relative writable_paths entry resolved to <cwd>/rel_w
-    CHECK(PathExists(explicit_dir.Path() + "/sub/ok.txt"));
-    CHECK(PathExists(rig.ws + "/rel_w/rel_ok.txt"));
+    CHECK(pike::test::HookFileExists(explicit_dir.Path() + "/sub/ok.txt"));
+    CHECK(pike::test::HookFileExists(rig.ws + "/rel_w/rel_ok.txt"));
     if (ll) {
       // cwd itself is NOT implicitly added when writable_paths non-empty.
       CHECK_FALSE(r.Bool("extra_ro"));
       CHECK_FALSE(r.Bool("tmp"));
-      CHECK_FALSE(PathExists(rig.ws + "/should_not_write.txt"));
-      CHECK_FALSE(PathExists(tmp_target));
+      CHECK_FALSE(pike::test::HookFileExists(rig.ws + "/should_not_write.txt"));
+      CHECK_FALSE(pike::test::HookFileExists(tmp_target));
     } else {
       MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
     }
@@ -536,12 +523,12 @@ TEST_CASE(
     const ProbeResult r = ReadProbeJson(probe_out);
     CHECK(r.Bool("custom"));
     CHECK(r.Bool("tmp"));
-    CHECK(PathExists(explicit_dir.Path() + "/c.txt"));
-    CHECK(PathExists(tmp_ok.Path() + "/sub/t.txt"));
+    CHECK(pike::test::HookFileExists(explicit_dir.Path() + "/c.txt"));
+    CHECK(pike::test::HookFileExists(tmp_ok.Path() + "/sub/t.txt"));
     if (ll) {
       CHECK_FALSE(r.Bool("outside"));
-      CHECK_FALSE(
-          PathExists(rig.outside_dir.Path() + "/not-allowed-outside.txt"));
+      CHECK_FALSE(pike::test::HookFileExists(rig.outside_dir.Path() +
+                                             "/not-allowed-outside.txt"));
     } else {
       MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
     }
@@ -609,7 +596,7 @@ TEST_CASE("HookSandbox: rlimits propagate only when sandbox enabled") {
 
 TEST_CASE("HookSandbox: user and trusted project sources both apply sandbox") {
   using namespace hook_sandbox_sess_test;
-  const bool ll = LandlockSupported();
+  const bool ll = pike::test::HookLandlockAbiSupported();
   INFO("Landlock ABI supported: ", ll);
 
   HookSandboxRig rig;
@@ -645,13 +632,13 @@ TEST_CASE("HookSandbox: user and trusted project sources both apply sandbox") {
   const ProbeResult p = ReadProbeJson(p_out);
   CHECK(u.Bool("cwd"));
   CHECK(p.Bool("cwd"));
-  CHECK(PathExists(rig.ws + "/u_in.txt"));
-  CHECK(PathExists(rig.ws + "/p_in.txt"));
+  CHECK(pike::test::HookFileExists(rig.ws + "/u_in.txt"));
+  CHECK(pike::test::HookFileExists(rig.ws + "/p_in.txt"));
   if (ll) {
     CHECK_FALSE(u.Bool("outside"));
     CHECK_FALSE(p.Bool("outside"));
-    CHECK_FALSE(PathExists(u_target));
-    CHECK_FALSE(PathExists(p_target));
+    CHECK_FALSE(pike::test::HookFileExists(u_target));
+    CHECK_FALSE(pike::test::HookFileExists(p_target));
   } else {
     MESSAGE("Landlock unsupported on host: write-denial assertions skipped");
   }

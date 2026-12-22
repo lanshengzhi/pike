@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "HostClient.hpp"
 #include "MockProviderEnvironment.hpp"
 #include "TestDsl.hpp"
@@ -60,36 +61,9 @@ bool StopPathExists(const std::string& path) {
   return std::filesystem::exists(std::filesystem::path{path}, ec);
 }
 
-std::string WriteStopScript(const std::string& dir, std::string_view name,
-                            std::string_view body, bool python = false) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = python ? "#!/usr/bin/env python3\n" : "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
 std::string StopHookJson(std::string_view name, const std::string& script,
                          std::string_view extra_fields = {}) {
-  pike::json::Writer w;
-  w.BeginObject();
-  if (!name.empty()) w.Field("name", std::string{name});
-  w.BeginArray("command");
-  w.Elem(script);
-  w.EndArray();
-  if (!extra_fields.empty()) {
-    const auto doc = pike::json::ParseDoc(extra_fields);
-    REQUIRE(doc.has_value());
-    if (doc.has_value() && doc->Root().IsObject()) {
-      auto it = doc->Root().ObjectIter();
-      while (it.Next()) {
-        w.RawField(it.Key(), it.Value().AsRawJson());
-      }
-    }
-  }
-  w.EndObject();
-  return w.Finish();
+  return pike::test::BuildHookJsonConfig(name, script, {}, extra_fields);
 }
 
 std::string StopHooksFileBody(const std::vector<std::string>& entries,
@@ -283,7 +257,8 @@ std::string WriteCountingStopScript(const std::string& dir,
       "with open(os.path.join(d, stem + '.jsonl'), 'a') as f:\n"
       "    f.write(json.dumps(o) + '\\n')\n";
   py.append(body_py);
-  return WriteStopScript(dir, stem_s + ".py", py, /*python=*/true);
+  return pike::test::WriteHookTestScript(dir, stem_s + ".py", py,
+                                         /*python=*/true);
 }
 
 std::vector<HookStarted> StopStartedPatches(
@@ -332,8 +307,8 @@ TEST_CASE(
       "if not o['stop_hook_active']:\n"
       "    print(json.dumps({'decision': 'deny', 'reason': "
       "'tests failed: run ctest again'}))\n";
-  const std::string script =
-      WriteStopScript(dir, "stop-once.py", body, /*python=*/true);
+  const std::string script = pike::test::WriteHookTestScript(
+      dir, "stop-once.py", body, /*python=*/true);
   rig.WriteHooks({StopHookJson("stop-once", script)});
   rig.Open({.turns = {TextTurn("trying done"), TextTurn("fixed now")}});
   auto& coord = rig.C();
@@ -528,14 +503,14 @@ TEST_CASE(
 
   StopRig rig;
   const std::string dir = rig.root.Path();
-  const std::string s_pass = WriteStopScript(
+  const std::string s_pass = pike::test::WriteHookTestScript(
       dir, "mid-pass.py",
       "import json, sys\n"
       "sys.stdin.read()\n"
       "print(json.dumps({'decision': 'pass', 'reason': 'IGNORED_PASS_REASON', "
       "'additional_context': 'IGNORED_PASS_CTX'}))\n",
       /*python=*/true);
-  const std::string s_user = WriteStopScript(
+  const std::string s_user = pike::test::WriteHookTestScript(
       dir, "user-deny.py",
       "import json, sys\n"
       "o = json.loads(sys.stdin.read())\n"
@@ -543,7 +518,7 @@ TEST_CASE(
       "    print(json.dumps({'decision': 'deny', 'reason': 'R1_USER', "
       "'additional_context': 'C1_USER'}))\n",
       /*python=*/true);
-  const std::string s_proj = WriteStopScript(
+  const std::string s_proj = pike::test::WriteHookTestScript(
       dir, "proj-deny.py",
       "import json, sys\n"
       "o = json.loads(sys.stdin.read())\n"
@@ -610,13 +585,13 @@ TEST_CASE(
       "allow and pass outcomes settle with one model turn and zero deltas") {
     StopRig rig;
     const std::string dir = rig.root.Path();
-    const std::string s1 =
-        WriteStopScript(dir, "allow.py",
-                        "import json, sys\nsys.stdin.read()\n"
-                        "print(json.dumps({'decision':'allow','additional_"
-                        "context':'NO_ALLOW_CTX'}))\n",
-                        /*python=*/true);
-    const std::string s2 = WriteStopScript(
+    const std::string s1 = pike::test::WriteHookTestScript(
+        dir, "allow.py",
+        "import json, sys\nsys.stdin.read()\n"
+        "print(json.dumps({'decision':'allow','additional_"
+        "context':'NO_ALLOW_CTX'}))\n",
+        /*python=*/true);
+    const std::string s2 = pike::test::WriteHookTestScript(
         dir, "pass.py",
         "import json, sys\nsys.stdin.read()\n"
         "print(json.dumps({'decision':'pass','reason':'NO_PASS_R'}))\n",
@@ -633,7 +608,7 @@ TEST_CASE(
     StopRig rig;
     const std::string dir = rig.root.Path();
     const std::string marker = dir + "/should_not_exist";
-    const std::string s1 = WriteStopScript(
+    const std::string s1 = pike::test::WriteHookTestScript(
         dir, "nomatch.sh", "cat >/dev/null\ntouch '" + marker + "'\n");
     rig.WriteHooks({StopHookJson("strict-match", s1, R"({"matcher":"bash"})")});
     rig.Open({.turns = {TextTurn("no hooks matched")}});
@@ -822,8 +797,8 @@ o = json.loads(sys.stdin.read())
 if not o['stop_hook_active']:
     print(json.dumps({'decision': 'deny', 'reason': 'REASON_SHORT', 'additional_context': ('z' * 6000) + 'AC_TAIL_MARK'}))
 )PY";
-    const std::string script =
-        WriteStopScript(dir, "ac-limit.py", py, /*python=*/true);
+    const std::string script = pike::test::WriteHookTestScript(
+        dir, "ac-limit.py", py, /*python=*/true);
     rig.WriteHooks({StopHookJson("ac-limit", script,
                                  R"({"additional_context_limit":120})")});
     rig.Open({.turns = {TextTurn("first"), TextTurn("second")}});
@@ -1094,17 +1069,6 @@ TEST_CASE(
 
 namespace hook_stop_test {
 
-bool StopProcessGone(pid_t pid) {
-  if (pid <= 1) return true;
-  const auto stat_text =
-      pike::ReadFileToString("/proc/" + std::to_string(pid) + "/stat");
-  if (!stat_text.has_value()) return true;
-  const std::size_t rp = stat_text->rfind(')');
-  if (rp == std::string::npos || rp + 2 >= stat_text->size()) return true;
-  const char state = (*stat_text)[rp + 2];
-  return state == 'Z' || state == 'X';
-}
-
 bool ParseTwoPids(const std::string& text, pid_t& p1, pid_t& p2) {
   const std::size_t sp = text.find(' ');
   if (sp == std::string::npos) return false;
@@ -1149,7 +1113,8 @@ TEST_CASE(
                                 started_marker +
                                 "'\n"
                                 "sleep 30\n";
-    const std::string script = WriteStopScript(dir, "slow-stop.sh", sh_body);
+    const std::string script =
+        pike::test::WriteHookTestScript(dir, "slow-stop.sh", sh_body);
     rig.WriteHooks(
         {StopHookJson("slow-stop", script, R"({"timeout_ms":60000})")});
     rig.Open({.turns = {TextTurn("initial clean text answer")}});
@@ -1213,11 +1178,12 @@ TEST_CASE(
     CHECK(PumpUntil(
         loop,
         [&] {
-          return StopProcessGone(parent_pid) && StopProcessGone(child_pid);
+          return pike::test::HookProcessGone(parent_pid) &&
+                 pike::test::HookProcessGone(child_pid);
         },
         4s));
-    CHECK(StopProcessGone(parent_pid));
-    CHECK(StopProcessGone(child_pid));
+    CHECK(pike::test::HookProcessGone(parent_pid));
+    CHECK(pike::test::HookProcessGone(child_pid));
     (void)PumpUntil(loop, [] { return false; }, 1700ms);
     CHECK_FALSE(StopPathExists(late_marker));
 
@@ -1237,12 +1203,12 @@ TEST_CASE(
     const std::string second_started = dir + "/second-started";
     const std::string third_marker = dir + "/third-ran";
 
-    const std::string s1 =
-        WriteStopScript(dir, "first-pass.sh", "cat >/dev/null\nexit 0\n");
-    const std::string s2 = WriteStopScript(
+    const std::string s1 = pike::test::WriteHookTestScript(
+        dir, "first-pass.sh", "cat >/dev/null\nexit 0\n");
+    const std::string s2 = pike::test::WriteHookTestScript(
         dir, "second-slow.sh",
         "cat >/dev/null\ntouch '" + second_started + "'\nsleep 30\n");
-    const std::string s3 = WriteStopScript(
+    const std::string s3 = pike::test::WriteHookTestScript(
         dir, "third.sh", "cat >/dev/null\ntouch '" + third_marker + "'\n");
     rig.WriteHooks({StopHookJson("s1", s1),
                     StopHookJson("s2", s2, R"({"timeout_ms":60000})"),
@@ -1430,8 +1396,8 @@ TEST_CASE(
         "open('" +
         dir +
         "/tt.log', 'a').write((o['last_assistant_message'] or '') + '\\n')\n";
-    const std::string script =
-        WriteStopScript(dir, "toolturns.py", py, /*python=*/true);
+    const std::string script = pike::test::WriteHookTestScript(
+        dir, "toolturns.py", py, /*python=*/true);
     rig.WriteHooks({StopHookJson("tt-stop", script)});
     rig.Open({.turns = {ToolTurn({BashCall("t1", "true")}),
                         ToolTurn({BashCall("t2", "true")}),
@@ -1446,13 +1412,13 @@ TEST_CASE(
     StopRig rig;
     const std::string dir = rig.root.Path();
     const std::string script =
-        WriteStopScript(dir, "async-stop.py",
-                        "import sys, time\n"
-                        "sys.stdin.read()\n"
-                        "time.sleep(0.2)\n"
-                        "sys.stderr.write('async fail')\n"
-                        "sys.exit(2)\n",
-                        /*python=*/true);
+        pike::test::WriteHookTestScript(dir, "async-stop.py",
+                                        "import sys, time\n"
+                                        "sys.stdin.read()\n"
+                                        "time.sleep(0.2)\n"
+                                        "sys.stderr.write('async fail')\n"
+                                        "sys.exit(2)\n",
+                                        /*python=*/true);
     rig.WriteHooks({StopHookJson("async-stop", script, R"({"async":true})")});
     rig.Open({.turns = {TextTurn("settles immediately")}});
     CHECK(PromptSync(rig.loop, rig.C(), "go").has_value());

@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "MockProviderEnvironment.hpp"
 #include "ProcTestHelpers.hpp"
 #include "TestDsl.hpp"
@@ -45,56 +46,13 @@ using pike::tools::ToolPipeline;
 
 constexpr std::string_view kFocusMarker = "Additional focus for this summary: ";
 
-bool FileExists(const std::string& p) {
-  std::error_code ec;
-  return std::filesystem::exists(std::filesystem::path{p}, ec);
-}
-
-std::string WriteShScript(const std::string& dir, std::string_view name,
-                          std::string_view body) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
-std::string HookJson(std::string_view name, const std::string& script,
-                     std::string_view matcher = {},
-                     std::string_view extra_json = {},
-                     const std::map<std::string, std::string>& env_kv = {}) {
-  pike::json::Writer w;
-  w.BeginObject();
-  if (!name.empty()) w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
-  w.BeginArray("command");
-  w.Elem(script);
-  w.EndArray();
-  if (!env_kv.empty()) {
-    w.BeginObject("env");
-    for (const auto& [k, v] : env_kv) w.Field(k, v);
-    w.EndObject();
-  }
-  if (!extra_json.empty()) {
-    const auto extra = pike::json::ParseDoc(extra_json);
-    REQUIRE(extra.has_value());
-    if (extra.has_value()) {
-      auto it = extra->Root().ObjectIter();
-      while (it.Next()) w.RawField(it.Key(), it.Value().AsRawJson());
-    }
-  }
-  w.EndObject();
-  return w.Finish();
-}
-
 // Standard capture hook script body: appends each stdin JSON line to
 // $HOOK_IN and copies $HOOK_OUT (pre-built JSON) to stdout.
 std::string WriteCaptureScript(const std::string& dir, std::string_view name,
                                std::string_view prefix_sh = {}) {
   std::string body{prefix_sh};
   body += "cat >> \"$HOOK_IN\"\ncat \"$HOOK_OUT\"\n";
-  return WriteShScript(dir, name, body);
+  return pike::test::WriteHookTestScript(dir, name, body);
 }
 
 std::string CaptureHookJson(std::string_view name, const std::string& dir,
@@ -108,25 +66,9 @@ std::string CaptureHookJson(std::string_view name, const std::string& dir,
       dir + "/" + std::string{script_name} + ".out.json";
   WriteFile(out_path, std::string{stdout_json});
   const std::string script = WriteCaptureScript(dir, script_name, prefix_sh);
-  return HookJson(
+  return pike::test::BuildHookJsonConfig(
       name, script, matcher, extra_json,
       {{"HOOK_IN", std::string{stdin_path}}, {"HOOK_OUT", out_path}});
-}
-
-std::vector<pike::json::Value> ReadJsonLines(const std::string& path) {
-  std::vector<pike::json::Value> out;
-  const std::string raw = ReadFileOrEmpty(path);
-  std::size_t pos = 0;
-  while (pos < raw.size()) {
-    std::size_t nl = raw.find('\n', pos);
-    if (nl == std::string::npos) nl = raw.size();
-    const std::string_view line{raw.data() + pos, nl - pos};
-    if (line.find_first_not_of(" \t\r") != std::string_view::npos) {
-      out.push_back(ParseJson(line));
-    }
-    pos = nl + 1;
-  }
-  return out;
 }
 
 std::vector<std::string> ReadLines(const std::string& path) {
@@ -140,25 +82,6 @@ std::vector<std::string> ReadLines(const std::string& path) {
     pos = nl + 1;
   }
   return out;
-}
-
-bool HasEntry(const std::vector<pike::tools::HookEntry>& entries,
-              std::string_view kind, std::string_view text_needle = {}) {
-  for (const auto& e : entries) {
-    if (e.kind == kind && (text_needle.empty() ||
-                           e.text.find(text_needle) != std::string::npos)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool AnyEntryKind(const std::vector<pike::tools::HookEntry>& entries,
-                  std::string_view kind) {
-  for (const auto& e : entries) {
-    if (e.kind == kind) return true;
-  }
-  return false;
 }
 
 void PumpFor(EventLoop& loop, std::chrono::milliseconds duration) {
@@ -334,12 +257,12 @@ TEST_CASE(
   using namespace pike::session;
   hook_pc_test::Env env;
   const std::string in_file = env.root.Path() + "/hook-stdin.json";
-  const std::string script = hook_pc_test::WriteShScript(
+  const std::string script = pike::test::WriteHookTestScript(
       env.root.Path(), "pc_capture.sh",
       "cat > \"$HOOK_IN_FILE\"\n"
       "printf '%s' '{\"additional_context\":\"RETENTION_RULE_MANUAL\"}'\n");
-  env.WriteUserHooks({hook_pc_test::HookJson("pc-user", script, "*", "",
-                                             {{"HOOK_IN_FILE", in_file}})});
+  env.WriteUserHooks({pike::test::BuildHookJsonConfig(
+      "pc-user", script, "*", "", {{"HOOK_IN_FILE", in_file}})});
 
   auto cfg = pike::session::SessionCoordinator::Config{.model = "mock-model",
                                                        .provider = "mock"};
@@ -354,7 +277,7 @@ TEST_CASE(
   CHECK(fin.success);
   CHECK_FALSE(fin.aborted);
 
-  REQUIRE(hook_pc_test::FileExists(in_file));
+  REQUIRE(pike::test::HookFileExists(in_file));
   const auto input = ParseJson(ReadFileOrEmpty(in_file));
   CHECK(hook_pc_test::RequireStr(input, "event") == "pre_compact");
   CHECK(hook_pc_test::RequireStr(input, "trigger") == "manual");
@@ -423,7 +346,7 @@ TEST_CASE(
     REQUIRE(PromptSync(env.loop, env.C(), "turn 2").has_value());
     REQUIRE(Boundaries(env.C().Snapshot()).size() == 1U);
 
-    const auto lines = hook_pc_test::ReadJsonLines(in_file);
+    const auto lines = pike::test::ReadHookJsonLines(in_file);
     REQUIRE(lines.size() == 1U);
     if (lines.size() != 1U) return;
     CHECK(hook_pc_test::RequireStr(lines[0], "event") == "pre_compact");
@@ -468,7 +391,7 @@ TEST_CASE(
     CHECK(Boundaries(env.C().Snapshot())[0].summary.find("OVERFLOW_SUM") !=
           std::string::npos);
 
-    const auto lines = hook_pc_test::ReadJsonLines(in_file);
+    const auto lines = pike::test::ReadHookJsonLines(in_file);
     REQUIRE(lines.size() == 1U);
     if (lines.size() != 1U) return;
     CHECK(hook_pc_test::RequireStr(lines[0], "trigger") == "overflow");
@@ -524,9 +447,9 @@ TEST_CASE(
     CHECK_FALSE(Boundaries(env.C().Snapshot()).empty());
     CHECK(hook_pc_test::GenesisRecords(env.C().Snapshot()) == genesis_frozen);
 
-    CHECK(hook_pc_test::ReadJsonLines(in_manual).size() == 1U);
-    CHECK(hook_pc_test::ReadJsonLines(in_pro).empty());
-    CHECK(hook_pc_test::ReadJsonLines(in_re).size() == 1U);
+    CHECK(pike::test::ReadHookJsonLines(in_manual).size() == 1U);
+    CHECK(pike::test::ReadHookJsonLines(in_pro).empty());
+    CHECK(pike::test::ReadHookJsonLines(in_re).size() == 1U);
     {
       const auto instrs = hook_pc_test::SummaryCustomInstructions(
           env.models->Inference().RecordedRequests(), req0);
@@ -628,9 +551,9 @@ TEST_CASE(
     const std::size_t req0 = env.models->Inference().RecordedRequests().size();
     REQUIRE(PromptSync(env.loop, env.C(), "t2").has_value());
 
-    CHECK(hook_pc_test::ReadJsonLines(in_manual).empty());
-    CHECK(hook_pc_test::ReadJsonLines(in_re).empty());
-    const auto plines = hook_pc_test::ReadJsonLines(in_pro);
+    CHECK(pike::test::ReadHookJsonLines(in_manual).empty());
+    CHECK(pike::test::ReadHookJsonLines(in_re).empty());
+    const auto plines = pike::test::ReadHookJsonLines(in_pro);
     REQUIRE(plines.size() == 1U);
     if (!plines.empty()) {
       CHECK(hook_pc_test::RequireStr(plines[0], "trigger") == "proactive");
@@ -653,12 +576,12 @@ TEST_CASE(
     auto tagged = [&](std::string_view tag, std::string_view ctx) {
       const std::string in_path = root + "/" + std::string{tag} + ".jsonl";
       const std::string out_json = hook_pc_test::ContextStdout(ctx);
-      const std::string script = hook_pc_test::WriteShScript(
+      const std::string script = pike::test::WriteHookTestScript(
           root, std::string{tag} + ".sh",
           "cat >> '" + in_path + "'\n" + "printf '%s\\n' '" + std::string{tag} +
               "' >> '" + order_file + "'\n" + "printf '%s' '" + out_json +
               "'\n");
-      return hook_pc_test::HookJson(tag, script, "manual");
+      return pike::test::BuildHookJsonConfig(tag, script, "manual");
     };
     env.WriteUserHooks(
         {tagged("U1", "USER_CTX_A"), tagged("U2", "USER_CTX_B")});
@@ -735,10 +658,10 @@ TEST_CASE(
   for (const auto& c : cases) {
     CAPTURE(c.name);
     hook_pc_test::Env env;
-    const std::string script = hook_pc_test::WriteShScript(
+    const std::string script = pike::test::WriteHookTestScript(
         env.root.Path(), c.name + ".sh", c.script_body);
-    env.WriteUserHooks({hook_pc_test::HookJson("guard-" + c.name, script,
-                                               "manual", c.extra_fields_json)});
+    env.WriteUserHooks({pike::test::BuildHookJsonConfig(
+        "guard-" + c.name, script, "manual", c.extra_fields_json)});
     env.Open({.turns = {TextTurn("a1"), TextTurn("a2"),
                         TextTurn("SUM_AFTER_GUARD_" + c.name)}});
 
@@ -762,10 +685,10 @@ TEST_CASE(
     CHECK(completed[0].status ==
           (c.expect_failed_status ? "failed" : "completed"));
     CHECK_FALSE(completed[0].status == "blocked");
-    CHECK(hook_pc_test::HasEntry(completed[0].entries, "warning",
-                                 c.warning_needle));
-    CHECK_FALSE(hook_pc_test::AnyEntryKind(completed[0].entries, "error"));
-    CHECK_FALSE(hook_pc_test::AnyEntryKind(completed[0].entries, "feedback"));
+    CHECK(pike::test::HookHasEntry(completed[0].entries, "warning",
+                                   c.warning_needle));
+    CHECK_FALSE(pike::test::HookAnyEntryKind(completed[0].entries, "error"));
+    CHECK_FALSE(pike::test::HookAnyEntryKind(completed[0].entries, "feedback"));
 
     if (c.name == "on_error_deny_downgraded") {
       const auto& diags = env.C().Snapshot().resources.diagnostics;
@@ -785,11 +708,12 @@ TEST_CASE(
 
   SUBCASE("reactive overflow recovery still completes under deny hook") {
     hook_pc_test::Env env;
-    const std::string script = hook_pc_test::WriteShScript(
+    const std::string script = pike::test::WriteHookTestScript(
         env.root.Path(), "ov_deny.sh",
         "printf '%s' '{\"decision\":\"deny\",\"reason\":\"never block "
         "overflow\"}'\n");
-    env.WriteUserHooks({hook_pc_test::HookJson("ov-deny", script, "overflow")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("ov-deny", script, "overflow")});
     env.Open(
         {.turns = {TextTurn("a1"), TextTurn("a2"),
                    ErrorTurn(ErrorCode::kContextLengthExceeded, "too long"),
@@ -813,14 +737,14 @@ TEST_CASE(
   const std::string finished_marker = root + "/hook-finished";
   const std::string grandchild_marker = root + "/grandchild-survived";
 
-  const std::string script = hook_pc_test::WriteShScript(
+  const std::string script = pike::test::WriteHookTestScript(
       root, "pc_slow.sh",
       "touch '" + started_marker + "'\n" + "( sleep 1; touch '" +
           grandchild_marker + "' ) &\n" + "sleep 30\n" + "touch '" +
           finished_marker + "'\n" +
           "printf '%s' '{\"additional_context\":\"NEVER_APPLIES\"}'\n");
-  env.WriteUserHooks({hook_pc_test::HookJson("pc-slow", script, "manual",
-                                             "{\"timeout_ms\":60000}")});
+  env.WriteUserHooks({pike::test::BuildHookJsonConfig(
+      "pc-slow", script, "manual", "{\"timeout_ms\":60000}")});
 
   env.Open({.turns = {TextTurn("a1"), TextTurn("a2"),
                       TextTurn("SHOULD_NOT_SUMMARIZE")}});
@@ -841,8 +765,9 @@ TEST_CASE(
 
   REQUIRE(env.C().Submit(CompactSession{}).has_value());
   REQUIRE(PumpUntil(
-      env.loop, [&] { return hook_pc_test::FileExists(started_marker); }, 5s));
-  if (!hook_pc_test::FileExists(started_marker)) return;
+      env.loop, [&] { return pike::test::HookFileExists(started_marker); },
+      5s));
+  if (!pike::test::HookFileExists(started_marker)) return;
   CHECK(env.C().HasActiveWork());
 
   const auto t0 = std::chrono::steady_clock::now();
@@ -868,8 +793,8 @@ TEST_CASE(
   // Prove the whole process group (including the grandchild) was terminated
   // well before either the 1s grandchild timer or 30s parent sleep expired.
   hook_pc_test::PumpFor(env.loop, 1300ms);
-  CHECK_FALSE(hook_pc_test::FileExists(finished_marker));
-  CHECK_FALSE(hook_pc_test::FileExists(grandchild_marker));
+  CHECK_FALSE(pike::test::HookFileExists(finished_marker));
+  CHECK_FALSE(pike::test::HookFileExists(grandchild_marker));
 
   REQUIRE(started.size() == 1U);
   REQUIRE(completed.size() == 1U);
@@ -884,10 +809,10 @@ TEST_CASE(
     hook_pc_test::Env env2;
     const std::string root2 = env2.root.Path();
     const std::string started2 = root2 + "/started2";
-    const std::string script2 = hook_pc_test::WriteShScript(
+    const std::string script2 = pike::test::WriteHookTestScript(
         root2, "pc_slow2.sh", "touch '" + started2 + "'\nsleep 30\n");
-    env2.WriteUserHooks({hook_pc_test::HookJson("pc-slow2", script2, "overflow",
-                                                "{\"timeout_ms\":60000}")});
+    env2.WriteUserHooks({pike::test::BuildHookJsonConfig(
+        "pc-slow2", script2, "overflow", "{\"timeout_ms\":60000}")});
     env2.Open(
         {.turns = {TextTurn("x1"), TextTurn("x2"),
                    ErrorTurn(ErrorCode::kContextLengthExceeded, "too long")}});
@@ -901,8 +826,8 @@ TEST_CASE(
     REQUIRE(
         env2.C().Submit(SubmitPrompt{.prompt = "overflow please"}).has_value());
     REQUIRE(PumpUntil(
-        env2.loop, [&] { return hook_pc_test::FileExists(started2); }, 5s));
-    if (!hook_pc_test::FileExists(started2)) return;
+        env2.loop, [&] { return pike::test::HookFileExists(started2); }, 5s));
+    if (!pike::test::HookFileExists(started2)) return;
     REQUIRE(env2.C().Submit(InterruptRun{}).has_value());
     REQUIRE(PumpUntil(env2.loop, [&] { return fin.has_value(); }, 5s));
     if (!fin.has_value()) return;
@@ -949,7 +874,7 @@ TEST_CASE(
   REQUIRE(PromptSync(env.loop, env.C(), "overflow now").has_value());
   CHECK(started.empty());
   CHECK(completed.empty());
-  CHECK(hook_pc_test::ReadJsonLines(in_file).empty());
+  CHECK(pike::test::ReadHookJsonLines(in_file).empty());
   CHECK(hook_pc_test::SummaryCustomInstructions(
             env.models->Inference().RecordedRequests(), req0)
             .empty());
@@ -975,9 +900,10 @@ TEST_CASE(
   CHECK(completed[0].hook_run_id == started[0].hook_run_id);
   CHECK(completed[0].event == "pre_compact");
   CHECK(completed[0].status == "completed");
-  CHECK(hook_pc_test::HasEntry(completed[0].entries, "context", "CTX_RM_RULE"));
-  CHECK(hook_pc_test::HasEntry(completed[0].entries, "system_message",
-                               "USER_ONLY_COMPACT_NOTE"));
+  CHECK(
+      pike::test::HookHasEntry(completed[0].entries, "context", "CTX_RM_RULE"));
+  CHECK(pike::test::HookHasEntry(completed[0].entries, "system_message",
+                                 "USER_ONLY_COMPACT_NOTE"));
 
   const auto instrs = hook_pc_test::SummaryCustomInstructions(
       env.models->Inference().RecordedRequests(), req1);
@@ -1047,7 +973,7 @@ TEST_CASE(
     hook_pc_test::Env env;
     const std::string in_sync = env.root.Path() + "/sync-in.jsonl";
     const std::string async_marker = env.root.Path() + "/async-ran";
-    const std::string async_script = hook_pc_test::WriteShScript(
+    const std::string async_script = pike::test::WriteHookTestScript(
         env.root.Path(), "pc_async.sh",
         "touch '" + async_marker +
             "'\n"
@@ -1057,8 +983,8 @@ TEST_CASE(
         hook_pc_test::CaptureHookJson(
             "pc-sync", env.root.Path(), "pc_sync.sh", in_sync,
             hook_pc_test::ContextStdout("SYNC_CTX_OK"), "manual"),
-        hook_pc_test::HookJson("pc-async", async_script, "manual",
-                               "{\"async\":true}"),
+        pike::test::BuildHookJsonConfig("pc-async", async_script, "manual",
+                                        "{\"async\":true}"),
     });
     env.Open({.turns = {TextTurn("a1"), TextTurn("a2"), TextTurn("SUM_A")}});
     REQUIRE(PromptSync(env.loop, env.C(), "r1").has_value());
@@ -1068,7 +994,8 @@ TEST_CASE(
     const auto fin = env.CompactWait(CompactSession{});
     CHECK(fin.success);
     CHECK(PumpUntil(
-        env.loop, [&] { return hook_pc_test::FileExists(async_marker); }, 5s));
+        env.loop, [&] { return pike::test::HookFileExists(async_marker); },
+        5s));
     const auto instrs = hook_pc_test::SummaryCustomInstructions(
         env.models->Inference().RecordedRequests(), req0);
     CHECK_FALSE(instrs.empty());
@@ -1098,7 +1025,7 @@ TEST_CASE(
     CHECK(fin.success);
     CHECK(Boundaries(env.C().Snapshot()).size() == 1U);
     CHECK(started.empty());
-    CHECK(hook_pc_test::ReadJsonLines(in_file).empty());
+    CHECK(pike::test::ReadHookJsonLines(in_file).empty());
     const auto instrs = hook_pc_test::SummaryCustomInstructions(
         env.models->Inference().RecordedRequests(), req0);
     CHECK(instrs.empty());
@@ -1118,11 +1045,11 @@ TEST_CASE(
   WriteFile(out_file, hook_pc_test::ContextStdout("SANDBOX_CTX_OK"));
 
   const std::string script =
-      hook_pc_test::WriteShScript(env.root.Path(), "pc_sb.sh",
-                                  "echo ok > \"$EXTRA_DIR/probe.txt\"\n"
-                                  "cat >> \"$HOOK_IN\"\n"
-                                  "cat \"$HOOK_OUT\"\n");
-  const std::string hook_entry = hook_pc_test::HookJson(
+      pike::test::WriteHookTestScript(env.root.Path(), "pc_sb.sh",
+                                      "echo ok > \"$EXTRA_DIR/probe.txt\"\n"
+                                      "cat >> \"$HOOK_IN\"\n"
+                                      "cat \"$HOOK_OUT\"\n");
+  const std::string hook_entry = pike::test::BuildHookJsonConfig(
       "pc-sandbox", script, "manual", "",
       {{"EXTRA_DIR", extra_dir}, {"HOOK_IN", in_file}, {"HOOK_OUT", out_file}});
   WriteFileWithParents(env.cdir + "/hooks.json",
@@ -1148,7 +1075,7 @@ TEST_CASE(
   CHECK(fin.success);
 
   CHECK(hook_pc_test::ReadFileOrEmpty(extra_dir + "/probe.txt") == "ok\n");
-  const auto lines = hook_pc_test::ReadJsonLines(in_file);
+  const auto lines = pike::test::ReadHookJsonLines(in_file);
   REQUIRE(lines.size() == 1U);
   if (lines.empty()) return;
   CHECK(hook_pc_test::RequireStr(lines[0], "execution_policy") ==
@@ -1181,7 +1108,7 @@ TEST_CASE(
       agent + "/config.json",
       "{\"compaction\":{\"enabled\":true,\"keep_recent_tokens\":7}}");
   const std::string in_file = dir.Path() + "/ch-hook-in.jsonl";
-  const std::string script = hook_pc_test::WriteShScript(
+  const std::string script = pike::test::WriteHookTestScript(
       dir.Path(), "ch_pc.sh", "cat >> \"$HOOK_IN\"\ncat \"$HOOK_OUT\"\n");
 
   const std::string out_file = dir.Path() + "/ch-hook-out.json";
@@ -1189,7 +1116,7 @@ TEST_CASE(
   WriteFileWithParents(
       agent + "/hooks.json",
       EventHooksBody("pre_compact",
-                     {hook_pc_test::HookJson(
+                     {pike::test::BuildHookJsonConfig(
                          "ch-pc", script, "manual", "",
                          {{"HOOK_IN", in_file}, {"HOOK_OUT", out_file}})}));
 
@@ -1228,7 +1155,7 @@ TEST_CASE(
               std::chrono::seconds{15})
               .has_value());
 
-  const auto lines = hook_pc_test::ReadJsonLines(in_file);
+  const auto lines = pike::test::ReadHookJsonLines(in_file);
   REQUIRE(lines.size() == 1U);
   if (!lines.empty()) {
     CHECK(hook_pc_test::RequireStr(lines[0], "event") == "pre_compact");

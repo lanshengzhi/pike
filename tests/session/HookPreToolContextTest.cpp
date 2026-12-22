@@ -1,3 +1,4 @@
+#include "HookTestHelpers.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
 #include "pike/ai/ModelRuntime.hpp"
@@ -43,62 +44,6 @@ using pike::tools::HookCompleted;
 using pike::tools::PolicyDisposition;
 using pike::tools::ToolPipeline;
 
-bool FileExists(const std::string& p) {
-  std::error_code ec;
-  return std::filesystem::exists(p, ec);
-}
-
-std::string WriteHookScript(const std::string& dir, std::string_view name,
-                            std::string_view body, bool python = true) {
-  const std::string path = dir + "/" + std::string{name};
-  std::string content = python ? "#!/usr/bin/env python3\n" : "#!/bin/sh\n";
-  content.append(body);
-  WriteFile(path, content);
-  REQUIRE(::chmod(path.c_str(), 0755) == 0);
-  return path;
-}
-
-std::string HookJson(std::string_view name, const std::string& script,
-                     std::string_view matcher = {},
-                     std::string_view extra_fields = {}) {
-  pike::json::Writer w;
-  w.BeginObject();
-  if (!name.empty()) w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
-  w.BeginArray("command");
-  w.Elem(script);
-  w.EndArray();
-  if (!extra_fields.empty()) {
-    auto extra = pike::json::ParseDoc(extra_fields);
-    REQUIRE(extra.has_value());
-    if (extra.has_value() && extra->Root().IsObject()) {
-      auto it = extra->Root().ObjectIter();
-      while (it.Next()) {
-        w.RawField(it.Key(), it.Value().AsRawJson());
-      }
-    }
-  }
-  w.EndObject();
-  return w.Finish();
-}
-
-std::string HooksFileBody(const std::vector<std::string>& entries) {
-  std::string out = "{\"hooks\":{\"pre_tool_use\":[";
-  for (std::size_t i = 0; i < entries.size(); ++i) {
-    if (i != 0) out.push_back(',');
-    out.append(entries[i]);
-  }
-  out.append("]}}");
-  return out;
-}
-
-const ToolExecutionRecord* MustTool(const ReadModelBase& snap,
-                                    std::string_view call_id) {
-  const auto* rec = FindToolRecord(snap, call_id);
-  if (rec == nullptr) FAIL("missing ToolExecutionRecord");
-  return rec;
-}
-
 const pike::session::SessionGenesisRecord* FindGenesisRec(
     const ReadModelBase& snap) {
   const auto* e = FindRecord<pike::session::SessionGenesisRecord>(
@@ -106,16 +51,6 @@ const pike::session::SessionGenesisRecord* FindGenesisRec(
   return (e != nullptr && e->record != nullptr)
              ? &std::get<pike::session::SessionGenesisRecord>(*e->record)
              : nullptr;
-}
-
-const pike::ai::ModelMessage* FindToolMessage(
-    const pike::ai::InferenceRequest& req, std::string_view call_id) {
-  for (const auto& m : req.messages) {
-    if (m.role == pike::ai::MessageRole::kTool && m.tool_call_id == call_id) {
-      return &m;
-    }
-  }
-  return nullptr;
 }
 
 bool HasContextEntry(const HookCompleted& hc, std::string_view text) {
@@ -140,30 +75,21 @@ struct ContextEnv {
   }
 
   void WriteUserHooks(const std::vector<std::string>& entries) {
-    WriteFileWithParents(cdir + "/hooks.json", HooksFileBody(entries));
+    WriteFileWithParents(cdir + "/hooks.json",
+                         pike::test::HookConfigFileBody(entries));
   }
 
   void Open(pike::ai::MockScript script,
             ExecutionPolicy policy = ExecutionPolicy::FullAccess(),
             bool allow_interactions = true) {
-    ToolPipeline::Config pc{};
-    pc.workspace_root = ws;
-    pc.artifacts_dir = root.Path() + "/artifacts";
-    pc.selection.cli_tools = {"+codemode", "+tool_call", "+tool_search",
-                              "+edit_many"};
+    auto pc =
+        pike::test::MakeHookToolPipelineConfig(ws, root.Path() + "/artifacts");
     pipe = std::make_unique<ToolPipeline>(loop, std::move(pc));
 
     models = std::make_unique<ModelRuntime>(
         ModelRuntime::CreateMock(std::move(script)));
-    pike::session::SessionCoordinator::Config cfg{};
-    cfg.model = "mock-model";
-    cfg.execution_policy = std::move(policy);
-    cfg.allow_interactions = allow_interactions;
-    pike::config::ResourceLoaderOptions ro{};
-    ro.cwd = ws;
-    ro.config_dir = cdir;
-    ro.project_trust_override = false;
-    cfg.resources = ro;
+    auto cfg = pike::test::MakeHookSessionConfig(ws, cdir, std::move(policy),
+                                                 allow_interactions);
 
     auto spec = SessionOpenSpec::InMemory("hook-context-inmem");
     spec.cwd = ws;
@@ -180,11 +106,7 @@ struct ContextEnv {
   }
 
   bool SubmitSettled(std::string_view text = "go") {
-    if (coord == nullptr) return false;
-    if (!coord->Submit(SubmitPrompt{.prompt = std::string{text}}).has_value()) {
-      return false;
-    }
-    return PumpUntil(loop, [&] { return coord->turn_settled(); }, 30s);
+    return pike::test::SubmitHookPromptAndWait(loop, coord.get(), text);
   }
 };
 
@@ -195,12 +117,13 @@ TEST_CASE(
     "adjacent to tool result without system_message leak") {
   using namespace hook_ctx_test;
   ContextEnv env;
-  const std::string script = WriteHookScript(
+  const std::string script = pike::test::WriteHookTestScript(
       env.root.Path(), "ctx_pass.py",
       "echo '{\"decision\":\"pass\",\"additional_context\":"
       "\"CTX_DIRECT_RULE_42\",\"system_message\":\"USER_ONLY_NOTE_99\"}'\n",
       false);
-  env.WriteUserHooks({HookJson("ctx-pass", script, "bash")});
+  env.WriteUserHooks(
+      {pike::test::BuildHookJsonConfig("ctx-pass", script, "bash")});
 
   env.Open({.turns = {pike::test::ToolTurn(
                           {BashCall("b_ctx", "echo direct_tool_output")}),
@@ -218,7 +141,7 @@ TEST_CASE(
   CHECK(HasContextEntry(completed[0], "CTX_DIRECT_RULE_42"));
   CHECK_FALSE(HasContextEntry(completed[0], "USER_ONLY_NOTE_99"));
 
-  const auto* r = MustTool(env.C().Snapshot(), "b_ctx");
+  const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b_ctx");
   if (r == nullptr) return;
   CHECK(r->success);
   CHECK(r->content.find("direct_tool_output") != std::string::npos);
@@ -229,7 +152,7 @@ TEST_CASE(
 
   const auto& reqs = env.models->Inference().RecordedRequests();
   REQUIRE(reqs.size() >= 2U);
-  const auto* tm = FindToolMessage(reqs[1], "b_ctx");
+  const auto* tm = pike::test::FindToolResultMessage(reqs[1], "b_ctx");
   REQUIRE(tm != nullptr);
   if (tm != nullptr) {
     CHECK(tm->content == r->content);
@@ -252,16 +175,17 @@ TEST_CASE(
 
   SUBCASE("hook deny retains earlier hooks and denying hook context") {
     ContextEnv env;
-    const std::string s1 = WriteHookScript(
+    const std::string s1 = pike::test::WriteHookTestScript(
         env.root.Path(), "pre_ctx.py",
         "echo '{\"additional_context\":\"EARLY_CTX_BEFORE_DENY\"}'\n", false);
-    const std::string s2 = WriteHookScript(
+    const std::string s2 = pike::test::WriteHookTestScript(
         env.root.Path(), "deny_ctx.py",
         "echo '{\"decision\":\"deny\",\"reason\":\"DENY_REASON_X\","
         "\"additional_context\":\"DENY_CTX_Y\"}'\n",
         false);
     env.WriteUserHooks(
-        {HookJson("pre-ctx", s1, "write"), HookJson("deny-ctx", s2, "write")});
+        {pike::test::BuildHookJsonConfig("pre-ctx", s1, "write"),
+         pike::test::BuildHookJsonConfig("deny-ctx", s2, "write")});
 
     const std::string denied_file = env.ws + "/denied_file";
     env.Open(
@@ -283,13 +207,15 @@ TEST_CASE(
         env.C(), [&](const HookCompleted& hc) { completed.push_back(hc); });
     REQUIRE(env.SubmitSettled());
 
-    CHECK_FALSE(FileExists(denied_file));
+    CHECK_FALSE(pike::test::HookFileExists(denied_file));
     REQUIRE(completed.size() == 2U);
     CHECK(HasContextEntry(completed[0], "EARLY_CTX_BEFORE_DENY"));
     CHECK(HasContextEntry(completed[1], "DENY_CTX_Y"));
 
-    const auto* denied = MustTool(env.C().Snapshot(), "b_den");
-    const auto* sib = MustTool(env.C().Snapshot(), "b_sib2");
+    const auto* denied =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_den");
+    const auto* sib =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_sib2");
     if (denied != nullptr && sib != nullptr) {
       CHECK_FALSE(denied->success);
       CHECK(denied->error_code == "PermissionDenied");
@@ -304,12 +230,12 @@ TEST_CASE(
 
   SUBCASE("policy deny after pass hook keeps hook context on denial text") {
     ContextEnv env;
-    const std::string s =
-        WriteHookScript(env.root.Path(), "pol_ctx.sh",
-                        "echo '{\"decision\":\"pass\",\"additional_context\":"
-                        "\"CTX_ON_POLICY_DENY\"}'\n",
-                        false);
-    env.WriteUserHooks({HookJson("pol-ctx", s, "bash")});
+    const std::string s = pike::test::WriteHookTestScript(
+        env.root.Path(), "pol_ctx.sh",
+        "echo '{\"decision\":\"pass\",\"additional_context\":"
+        "\"CTX_ON_POLICY_DENY\"}'\n",
+        false);
+    env.WriteUserHooks({pike::test::BuildHookJsonConfig("pol-ctx", s, "bash")});
     ExecutionPolicy policy = ExecutionPolicy::FullAccess();
     policy.bash = PolicyDisposition::kDeny;
     env.Open({.turns = {pike::test::ToolTurn(
@@ -317,7 +243,7 @@ TEST_CASE(
                         pike::test::TextTurn("ok")}},
              policy, true);
     REQUIRE(env.SubmitSettled());
-    const auto* r = MustTool(env.C().Snapshot(), "b_pd");
+    const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b_pd");
     if (r != nullptr) {
       CHECK_FALSE(r->success);
       CHECK(r->content.find("denied by execution policy") != std::string::npos);
@@ -327,17 +253,19 @@ TEST_CASE(
 
   SUBCASE("tool body failure (success false) still carries context") {
     ContextEnv env;
-    const std::string s = WriteHookScript(
+    const std::string s = pike::test::WriteHookTestScript(
         env.root.Path(), "fail_ctx.sh",
         "echo '{\"additional_context\":\"CTX_ON_TOOL_FAILURE\"}'\n", false);
-    env.WriteUserHooks({HookJson("fail-ctx", s, "read")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("fail-ctx", s, "read")});
     env.Open({.turns = {pike::test::ToolTurn({MakeToolCall(
                             "r_fail", "read",
                             R"({"path":"no_such_file_xyz.txt"})")}),
                         pike::test::TextTurn("ok")}},
              ExecutionPolicy::FullAccess(), true);
     REQUIRE(env.SubmitSettled());
-    const auto* r = MustTool(env.C().Snapshot(), "r_fail");
+    const auto* r =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "r_fail");
     if (r != nullptr) {
       CHECK_FALSE(r->success);
       CHECK(r->content.find("CTX_ON_TOOL_FAILURE") != std::string::npos);
@@ -351,13 +279,14 @@ TEST_CASE(
     "result") {
   using namespace hook_ctx_test;
   ContextEnv env;
-  const std::string s = WriteHookScript(
+  const std::string s = pike::test::WriteHookTestScript(
       env.root.Path(), "tc_ctx.py",
       "import json,sys\no=json.loads(sys.stdin.read())\n"
       "assert o['route']=='tool_call'\n"
       "assert o['tool']['name']=='bash'\n"
-      "print(json.dumps({'additional_context':'CTX_ON_TOOL_CALL_ROUTE'}))\n");
-  env.WriteUserHooks({HookJson("tc-ctx", s, "bash")});
+      "print(json.dumps({'additional_context':'CTX_ON_TOOL_CALL_ROUTE'}))\n",
+      true);
+  env.WriteUserHooks({pike::test::BuildHookJsonConfig("tc-ctx", s, "bash")});
 
   env.Open(
       {.turns =
@@ -367,7 +296,8 @@ TEST_CASE(
             pike::test::TextTurn("ok")}},
       ExecutionPolicy::FullAccess(), true);
   REQUIRE(env.SubmitSettled());
-  const auto* r = MustTool(env.C().Snapshot(), "tc_wrap_ctx");
+  const auto* r =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "tc_wrap_ctx");
   if (r != nullptr) {
     CHECK(r->success);
     CHECK(r->content.find("tc_body_out") != std::string::npos);
@@ -375,7 +305,7 @@ TEST_CASE(
   }
   const auto& reqs = env.models->Inference().RecordedRequests();
   REQUIRE(reqs.size() >= 2U);
-  const auto* tm = FindToolMessage(reqs[1], "tc_wrap_ctx");
+  const auto* tm = pike::test::FindToolResultMessage(reqs[1], "tc_wrap_ctx");
   REQUIRE(tm != nullptr);
   if (tm != nullptr) {
     CHECK(tm->content.find("CTX_ON_TOOL_CALL_ROUTE") != std::string::npos);
@@ -388,7 +318,7 @@ TEST_CASE(
   using namespace hook_ctx_test;
   SUBCASE("parallel nested bash contexts plus outer codemode own context") {
     ContextEnv env;
-    const std::string s_inner = WriteHookScript(
+    const std::string s_inner = pike::test::WriteHookTestScript(
         env.root.Path(), "nest_inner.py",
         "import json,sys\n"
         "o=json.loads(sys.stdin.read())\n"
@@ -398,11 +328,13 @@ TEST_CASE(
         "elif 'inner_b' in cmd:\n"
         "    print(json.dumps({'additional_context':'NEST_CTX_BETA'}))\n",
         true);
-    const std::string s_outer = WriteHookScript(
+    const std::string s_outer = pike::test::WriteHookTestScript(
         env.root.Path(), "nest_outer.sh",
         "echo '{\"additional_context\":\"OUTER_CM_OWN_CTX\"}'\n", false);
-    env.WriteUserHooks({HookJson("inner-hook", s_inner, "bash"),
-                        HookJson("outer-cm-hook", s_outer, "codemode")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("inner-hook", s_inner, "bash"),
+         pike::test::BuildHookJsonConfig("outer-cm-hook", s_outer,
+                                         "codemode")});
 
     const std::string code1 =
         "const [ra, rb] = await Promise.all(["
@@ -423,7 +355,8 @@ TEST_CASE(
              ExecutionPolicy::FullAccess(), true);
 
     REQUIRE(env.SubmitSettled("first prompt"));
-    const auto* cm1 = MustTool(env.C().Snapshot(), "cm_par");
+    const auto* cm1 =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_par");
     if (cm1 != nullptr) {
       CAPTURE(cm1->content);
       CHECK(cm1->success);
@@ -436,7 +369,8 @@ TEST_CASE(
     }
 
     REQUIRE(env.SubmitSettled("second prompt"));
-    const auto* cm2 = MustTool(env.C().Snapshot(), "cm_later");
+    const auto* cm2 =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_later");
     if (cm2 != nullptr) {
       CAPTURE(cm2->content);
       CHECK(cm2->success);
@@ -452,7 +386,7 @@ TEST_CASE(
     const auto& reqs = env.models->Inference().RecordedRequests();
     bool saw_cm1_ctx_in_model = false;
     for (const auto& req : reqs) {
-      const auto* tm = FindToolMessage(req, "cm_par");
+      const auto* tm = pike::test::FindToolResultMessage(req, "cm_par");
       if (tm != nullptr &&
           tm->content.find("NEST_CTX_ALPHA") != std::string::npos &&
           tm->content.find("NEST_CTX_BETA") != std::string::npos) {
@@ -465,10 +399,11 @@ TEST_CASE(
   SUBCASE("inner read tool result text seen by script stays unpolluted") {
     ContextEnv env;
     WriteFile(env.ws + "/nested_read.txt", "clean body line\n");
-    const std::string s = WriteHookScript(
+    const std::string s = pike::test::WriteHookTestScript(
         env.root.Path(), "nest_read_ctx.sh",
         "echo '{\"additional_context\":\"READ_NESTED_HOOK_CTX\"}'\n", false);
-    env.WriteUserHooks({HookJson("read-ctx", s, "read")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("read-ctx", s, "read")});
     const std::string code =
         "const content = await tools.read({path:'nested_read.txt'});"
         "const txt = typeof content === 'string' ? content : "
@@ -481,7 +416,8 @@ TEST_CASE(
                         pike::test::TextTurn("done")}},
              ExecutionPolicy::FullAccess(), true);
     REQUIRE(env.SubmitSettled());
-    const auto* cm = MustTool(env.C().Snapshot(), "cm_read");
+    const auto* cm =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_read");
     if (cm != nullptr) {
       CAPTURE(cm->content);
       CHECK(cm->success);
@@ -500,14 +436,15 @@ TEST_CASE(
 
   SUBCASE("limit 100 spills 20k context and injects budgeted preview") {
     ContextEnv env;
-    const std::string py = WriteHookScript(
+    const std::string py = pike::test::WriteHookTestScript(
         env.root.Path(), "big_ctx.py",
         "import json\n"
         "ctx = 'HEAD_CTX_MARK\\n' + ('x'*20000) + '\\nTAIL_CTX_MARK'\n"
-        "print(json.dumps({'additional_context': ctx}))\n");
-    env.WriteUserHooks(
-        {HookJson("big-ctx", py, "bash",
-                  R"({"additional_context_limit":100,"timeout_ms":10000})")});
+        "print(json.dumps({'additional_context': ctx}))\n",
+        true);
+    env.WriteUserHooks({pike::test::BuildHookJsonConfig(
+        "big-ctx", py, "bash",
+        R"({"additional_context_limit":100,"timeout_ms":10000})")});
 
     env.Open(
         {.turns = {pike::test::ToolTurn({BashCall("b_spill", "echo body_out")}),
@@ -519,7 +456,8 @@ TEST_CASE(
         env.C(), [&](const HookCompleted& hc) { completed.push_back(hc); });
     REQUIRE(env.SubmitSettled());
 
-    const auto* r = MustTool(env.C().Snapshot(), "b_spill");
+    const auto* r =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_spill");
     if (r == nullptr) return;
     CAPTURE(r->content.size());
     CHECK(r->success);
@@ -553,7 +491,7 @@ TEST_CASE(
       REQUIRE(end != std::string::npos);
       if (start != std::string::npos && end != std::string::npos) {
         const std::string spill_file = block.substr(start, end - start);
-        CHECK(FileExists(spill_file));
+        CHECK(pike::test::HookFileExists(spill_file));
         CHECK(ReadFile(spill_file) == full_expected);
       }
     }
@@ -566,21 +504,23 @@ TEST_CASE(
 
   SUBCASE("limit 0 disables spill and injects full 20k context inline") {
     ContextEnv env;
-    const std::string py = WriteHookScript(
+    const std::string py = pike::test::WriteHookTestScript(
         env.root.Path(), "big_ctx0.py",
         "import json\n"
         "ctx = 'HEAD_CTX_MARK\\n' + ('x'*20000) + '\\nTAIL_CTX_MARK'\n"
-        "print(json.dumps({'additional_context': ctx}))\n");
-    env.WriteUserHooks(
-        {HookJson("big-ctx0", py, "bash",
-                  R"({"additional_context_limit":0,"timeout_ms":10000})")});
+        "print(json.dumps({'additional_context': ctx}))\n",
+        true);
+    env.WriteUserHooks({pike::test::BuildHookJsonConfig(
+        "big-ctx0", py, "bash",
+        R"({"additional_context_limit":0,"timeout_ms":10000})")});
 
     env.Open({.turns = {pike::test::ToolTurn(
                             {BashCall("b_spill0", "echo body_out")}),
                         pike::test::TextTurn("ok")}},
              ExecutionPolicy::FullAccess(), true);
     REQUIRE(env.SubmitSettled());
-    const auto* r = MustTool(env.C().Snapshot(), "b_spill0");
+    const auto* r =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_spill0");
     if (r != nullptr) {
       CHECK(r->content.find(full_expected) != std::string::npos);
       CHECK(r->content.find("full output in") == std::string::npos);
@@ -589,27 +529,31 @@ TEST_CASE(
 
   SUBCASE("each hook budgeted by its own additional_context_limit") {
     ContextEnv env;
-    const std::string py0 =
-        WriteHookScript(env.root.Path(), "perhook0.py",
-                        "import json\n"
-                        "ctx = 'KEEP_FULL_' + ('a'*20000)\n"
-                        "print(json.dumps({'additional_context': ctx}))\n");
-    const std::string py100 = WriteHookScript(
+    const std::string py0 = pike::test::WriteHookTestScript(
+        env.root.Path(), "perhook0.py",
+        "import json\n"
+        "ctx = 'KEEP_FULL_' + ('a'*20000)\n"
+        "print(json.dumps({'additional_context': ctx}))\n",
+        true);
+    const std::string py100 = pike::test::WriteHookTestScript(
         env.root.Path(), "perhook100.py",
         "import json\n"
         "ctx = 'SPILL_ME_HEAD\\n' + ('b'*20000) + '\\nSPILL_ME_TAIL'\n"
-        "print(json.dumps({'additional_context': ctx}))\n");
+        "print(json.dumps({'additional_context': ctx}))\n",
+        true);
     env.WriteUserHooks(
-        {HookJson("keep-full", py0, "bash",
-                  R"({"additional_context_limit":0,"timeout_ms":10000})"),
-         HookJson("spill-part", py100, "bash",
-                  R"({"additional_context_limit":100,"timeout_ms":10000})")});
+        {pike::test::BuildHookJsonConfig(
+             "keep-full", py0, "bash",
+             R"({"additional_context_limit":0,"timeout_ms":10000})"),
+         pike::test::BuildHookJsonConfig(
+             "spill-part", py100, "bash",
+             R"({"additional_context_limit":100,"timeout_ms":10000})")});
     env.Open(
         {.turns = {pike::test::ToolTurn({BashCall("b_mix", "echo mixed_body")}),
                    pike::test::TextTurn("ok")}},
         ExecutionPolicy::FullAccess(), true);
     REQUIRE(env.SubmitSettled());
-    const auto* r = MustTool(env.C().Snapshot(), "b_mix");
+    const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b_mix");
     if (r != nullptr) {
       CAPTURE(r->content.size());
       CHECK(r->content.find(std::string(20000, 'a')) != std::string::npos);
@@ -621,16 +565,18 @@ TEST_CASE(
 
   SUBCASE("small context under default 2500 limit unchanged") {
     ContextEnv env;
-    const std::string s = WriteHookScript(
+    const std::string s = pike::test::WriteHookTestScript(
         env.root.Path(), "small_ctx.sh",
         "echo '{\"additional_context\":\"SMALL_UNCHANGED_CTX\"}'\n", false);
-    env.WriteUserHooks({HookJson("small-ctx", s, "bash")});
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("small-ctx", s, "bash")});
     env.Open({.turns = {pike::test::ToolTurn(
                             {BashCall("b_small", "echo small_body")}),
                         pike::test::TextTurn("ok")}},
              ExecutionPolicy::FullAccess(), true);
     REQUIRE(env.SubmitSettled());
-    const auto* r = MustTool(env.C().Snapshot(), "b_small");
+    const auto* r =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_small");
     if (r != nullptr) {
       CHECK(r->content.find(
                 "<hook_context>\nSMALL_UNCHANGED_CTX\n</hook_context>") !=
@@ -645,10 +591,10 @@ TEST_CASE(
     "messages stay byte-identical across turns (KV-cache monotonicity)") {
   using namespace hook_ctx_test;
   ContextEnv env;
-  const std::string s = WriteHookScript(
+  const std::string s = pike::test::WriteHookTestScript(
       env.root.Path(), "mono_ctx.sh",
       "echo '{\"additional_context\":\"MONO_HOOK_CONTEXT_TURN1\"}'\n", false);
-  env.WriteUserHooks({HookJson("mono-ctx", s, "bash")});
+  env.WriteUserHooks({pike::test::BuildHookJsonConfig("mono-ctx", s, "bash")});
 
   env.Open({.turns = {pike::test::ToolTurn(
                           {BashCall("b_mono", "echo mono_tool_out")}),
