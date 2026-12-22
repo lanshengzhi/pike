@@ -4,6 +4,7 @@
 #include "pike/support/Glob.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/support/Regex.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -33,13 +34,6 @@
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
-#endif
-
-#if defined(PIKE_HAVE_PCRE2)
-#ifndef PCRE2_CODE_UNIT_WIDTH
-#define PCRE2_CODE_UNIT_WIDTH 8
-#endif
-#include <pcre2.h>
 #endif
 
 namespace pike::tools::detail {
@@ -333,115 +327,8 @@ bool CanUseNativeGrep(const GrepParams& params) noexcept {
       params.pattern.find('\r') != std::string::npos) {
     return false;
   }
-  if (IsLiteralFastPath(params)) return true;
-#if defined(PIKE_HAVE_PCRE2)
   return true;
-#else
-  return false;
-#endif
 }
-
-#if defined(PIKE_HAVE_PCRE2)
-struct Pcre2MatchData {
-  pcre2_match_data* raw{nullptr};
-  Pcre2MatchData() = default;
-  explicit Pcre2MatchData(const pcre2_code* code) noexcept
-      : raw(code != nullptr
-                ? pcre2_match_data_create_from_pattern(code, nullptr)
-                : nullptr) {}
-  ~Pcre2MatchData() noexcept {
-    if (raw != nullptr) pcre2_match_data_free(raw);
-  }
-  Pcre2MatchData(const Pcre2MatchData&) = delete;
-  Pcre2MatchData& operator=(const Pcre2MatchData&) = delete;
-  Pcre2MatchData(Pcre2MatchData&& other) noexcept : raw(other.raw) {
-    other.raw = nullptr;
-  }
-  Pcre2MatchData& operator=(Pcre2MatchData&& other) noexcept {
-    if (this != &other) {
-      if (raw != nullptr) pcre2_match_data_free(raw);
-      raw = other.raw;
-      other.raw = nullptr;
-    }
-    return *this;
-  }
-};
-
-struct CompiledPcre2 {
-  pcre2_code* code{nullptr};
-  CompiledPcre2() = default;
-  explicit CompiledPcre2(pcre2_code* c) noexcept : code(c) {}
-  ~CompiledPcre2() noexcept {
-    if (code != nullptr) pcre2_code_free(code);
-  }
-  CompiledPcre2(const CompiledPcre2&) = delete;
-  CompiledPcre2& operator=(const CompiledPcre2&) = delete;
-  CompiledPcre2(CompiledPcre2&& other) noexcept : code(other.code) {
-    other.code = nullptr;
-  }
-  CompiledPcre2& operator=(CompiledPcre2&& other) noexcept {
-    if (this != &other) {
-      if (code != nullptr) pcre2_code_free(code);
-      code = other.code;
-      other.code = nullptr;
-    }
-    return *this;
-  }
-
-  static pike::Result<CompiledPcre2> Compile(std::string_view pattern,
-                                             bool literal, bool ignore_case) {
-    std::uint32_t opts = PCRE2_UTF | PCRE2_UCP | PCRE2_MULTILINE;
-#ifdef PCRE2_MATCH_INVALID_UTF
-    opts |= PCRE2_MATCH_INVALID_UTF;
-#endif
-    if (literal) opts |= PCRE2_LITERAL;
-    if (ignore_case) opts |= PCRE2_CASELESS;
-    int err_code = 0;
-    PCRE2_SIZE err_off = 0;
-    pcre2_code* compiled =
-        pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern.data()),
-                      pattern.size(), opts, &err_code, &err_off, nullptr);
-    if (compiled == nullptr) {
-      std::array<PCRE2_UCHAR, 256> msg_buf{};
-      const int n =
-          pcre2_get_error_message(err_code, msg_buf.data(), msg_buf.size());
-      const std::string detail =
-          n > 0 ? std::string{reinterpret_cast<const char*>(msg_buf.data()),
-                              static_cast<std::size_t>(n)}
-                : std::string{"regex syntax error"};
-      return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
-                        "invalid regex pattern at offset " +
-                            std::to_string(err_off) + ": " + detail);
-    }
-    (void)pcre2_jit_compile(compiled, PCRE2_JIT_COMPLETE);
-    return CompiledPcre2{compiled};
-  }
-
-  [[nodiscard]] std::size_t FindNext(const char* buf, std::size_t len,
-                                     std::size_t start,
-                                     Pcre2MatchData& md) const noexcept {
-    if (code == nullptr || md.raw == nullptr || start > len) {
-      return std::string_view::npos;
-    }
-    const int rc = pcre2_match(code, reinterpret_cast<PCRE2_SPTR>(buf), len,
-                               start, 0U, md.raw, nullptr);
-    if (rc < 0) return std::string_view::npos;
-    const PCRE2_SIZE* ovec = pcre2_get_ovector_pointer(md.raw);
-    return static_cast<std::size_t>(ovec[0]);
-  }
-};
-#else
-struct Pcre2MatchData {};
-struct CompiledPcre2 {
-  static pike::Result<CompiledPcre2> Compile(std::string_view, bool, bool) {
-    return CompiledPcre2{};
-  }
-  [[nodiscard]] std::size_t FindNext(const char*, std::size_t, std::size_t,
-                                     Pcre2MatchData&) const noexcept {
-    return std::string_view::npos;
-  }
-};
-#endif
 
 bool HasGitAncestor(const std::string& start_dir) {
   std::string cur = start_dir;
@@ -1126,11 +1013,11 @@ struct GrepMatcher {
   bool prefilter_line_jump{false};
   bool ignore_case{false};
   bool use_regex{false};
-  const CompiledPcre2* regex{nullptr};
+  const pike::Regex* regex{nullptr};
 
-  [[nodiscard]] std::size_t FindNext(const char* buf, std::size_t len,
-                                     std::size_t start,
-                                     Pcre2MatchData& md) const noexcept {
+  [[nodiscard]] std::size_t FindNext(
+      const char* buf, std::size_t len, std::size_t start,
+      pike::RegexMatchContext& ctx) const noexcept {
     if (use_regex) {
       if (regex == nullptr) return std::string_view::npos;
       if (prefilter_line_jump && !prefilter.empty()) {
@@ -1141,7 +1028,7 @@ struct GrepMatcher {
         while (ls > start && buf[ls - 1U] != '\n') --ls;
         start = ls;
       }
-      return regex->FindNext(buf, len, start, md);
+      return regex->FindNext(std::string_view{buf, len}, start, ctx);
     }
     return FindLiteralSimd(buf, len, start, needle, ignore_case);
   }
@@ -1158,7 +1045,7 @@ struct NativeGrepState {
   bool match_limit_reached{false};
   std::size_t files_visited{0};
   std::string scratch{};
-  Pcre2MatchData match_data{};
+  pike::RegexMatchContext match_context{};
 };
 
 std::size_t FindLineStart(const char* buf, std::size_t pos) noexcept {
@@ -1240,7 +1127,7 @@ pike::Status ScanBufferForGrep(NativeGrepState& st,
       return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
     }
     const std::size_t hit =
-        st.matcher.FindNext(buf, len, scan_pos, st.match_data);
+        st.matcher.FindNext(buf, len, scan_pos, st.match_context);
     if (hit == std::string_view::npos) break;
 
     const std::size_t line_start = FindLineStart(buf, hit);
@@ -1663,11 +1550,9 @@ pike::Status RunParallelGrepTree(NativeGrepState& st,
           };
           local.output.structured = st.params.structured;
           local.scratch.reserve(65536U);
-#if defined(PIKE_HAVE_PCRE2)
           if (st.matcher.use_regex && st.matcher.regex != nullptr) {
-            local.match_data = Pcre2MatchData{st.matcher.regex->code};
+            local.match_context = st.matcher.regex->CreateMatchContext();
           }
-#endif
           DirTaskStack local_stack;
           local_stack.reserve(64U);
           bool holding_busy = false;
@@ -1725,12 +1610,22 @@ pike::Result<std::string> NativeGrep(const GrepParams& params,
     return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
   }
   const bool literal_fast = IsLiteralFastPath(params);
-  std::optional<CompiledPcre2> compiled_regex;
+  std::optional<pike::Regex> compiled_regex;
   RegexPrefilter prefilter;
   if (!literal_fast) {
-    PIKE_ASSIGN_OR_RETURN(compiled_regex,
-                          CompiledPcre2::Compile(params.pattern, params.literal,
-                                                 params.ignore_case));
+    auto re = pike::Regex::Compile(params.pattern,
+                                   pike::RegexOptions{
+                                       .ignore_case = params.ignore_case,
+                                       .multiline = true,
+                                       .literal = params.literal,
+                                       .jit = true,
+                                   });
+    if (!re.has_value()) {
+      // Preserve grep's caller-visible ErrorCode and diagnostic message.
+      return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
+                        re.error().message);
+    }
+    compiled_regex.emplace(std::move(*re));
     if (!params.literal) {
       prefilter = ExtractRegexPrefilter(params.pattern, params.ignore_case);
     }
@@ -1759,11 +1654,9 @@ pike::Result<std::string> NativeGrep(const GrepParams& params,
       .cancel_token = cancel_token,
   };
   st.output.structured = params.structured;
-#if defined(PIKE_HAVE_PCRE2)
   if (!literal_fast && compiled_regex.has_value()) {
-    st.match_data = Pcre2MatchData{compiled_regex->code};
+    st.match_context = compiled_regex->CreateMatchContext();
   }
-#endif
   if (params.glob.has_value() && !params.glob->empty()) {
     st.glob = CompiledGlob::Compile(*params.glob, /*allow_negation=*/true,
                                     /*ignore_case_flag=*/false);

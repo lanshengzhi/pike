@@ -184,12 +184,16 @@ endfunction()
 
 # ---- Headless Core ----
 
+find_path(PIKE_PCRE2_INCLUDE_DIR pcre2.h REQUIRED)
+find_library(PIKE_PCRE2_8_LIBRARY pcre2-8 REQUIRED)
+
 file(GLOB PIKE_SUPPORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/support/*.cpp")
 add_library(pike_support STATIC ${PIKE_SUPPORT_SOURCES})
 target_include_directories(pike_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(pike_support PRIVATE ${PIKE_PCRE2_INCLUDE_DIR})
 target_link_libraries(pike_support
   PUBLIC pike_compile_options
-  PRIVATE CURL::libcurl yyjson stb_headers
+  PRIVATE CURL::libcurl yyjson stb_headers ${PIKE_PCRE2_8_LIBRARY}
 )
 pike_enable_fast_build(pike_support STD)
 set_source_files_properties(src/support/ImageResize.cpp PROPERTIES
@@ -212,9 +216,6 @@ target_link_libraries(pike_ai
 )
 pike_enable_fast_build(pike_ai STD)
 
-find_path(PIKE_PCRE2_INCLUDE_DIR pcre2.h)
-find_library(PIKE_PCRE2_8_LIBRARY pcre2-8)
-
 include(cmake/GenerateSessionExportHtmlAssets.cmake)
 pike_embed_codemode_prelude(PIKE_CODEMODE_PRELUDE_ASSET)
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")
@@ -227,11 +228,6 @@ target_link_libraries(pike_tools
   PUBLIC pike_ai pike_support pike_compile_options
   PRIVATE pike_config qjs
 )
-if(PIKE_PCRE2_INCLUDE_DIR AND PIKE_PCRE2_8_LIBRARY)
-  target_include_directories(pike_tools PRIVATE ${PIKE_PCRE2_INCLUDE_DIR})
-  target_link_libraries(pike_tools PRIVATE ${PIKE_PCRE2_8_LIBRARY})
-  target_compile_definitions(pike_tools PRIVATE PIKE_HAVE_PCRE2=1)
-endif()
 pike_enable_fast_build(pike_tools STD)
 
 pike_embed_session_export_html(PIKE_SESSION_EXPORT_HTML_ASSETS)

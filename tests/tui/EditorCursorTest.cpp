@@ -9,7 +9,7 @@ using namespace pike;
 using namespace pike::test;
 using pike::tui::TuiOptions;
 
-TuiOptions ModeOpts(const char* mode) {
+TuiOptions EditorCursorModeOpts(const char* mode) {
   TuiOptions o;
   o.tui_mode = mode;
   return o;
@@ -32,7 +32,7 @@ TEST_CASE("TuiSession: editor cursor positioning and grapheme editing") {
       TempDir cfg;
       WriteFile(cfg.Path() + "/config.json", "{\"tui\":{\"editor_padding_x\":" +
                                                  std::to_string(pad_x) + "}}");
-      TuiOptions opts = ModeOpts("fullscreen");
+      TuiOptions opts = EditorCursorModeOpts("fullscreen");
       opts.runtime.spec.config_dir = cfg.Path();
       TuiHarness h{{}, std::move(opts), 90, 24};
 
@@ -52,7 +52,7 @@ TEST_CASE("TuiSession: editor cursor positioning and grapheme editing") {
     ScopedEnv hc{"PIKE_HARDWARE_CURSOR", "1"};
     for (const char* mode : {"fullscreen", "regular"}) {
       CAPTURE(mode);
-      TuiHarness h{{}, ModeOpts(mode), 90, 24};
+      TuiHarness h{{}, EditorCursorModeOpts(mode), 90, 24};
       h.Type(
           "\xe6\x88\x91"
           "j f d sa f");  // 我j f d sa f
@@ -66,7 +66,7 @@ TEST_CASE("TuiSession: editor cursor positioning and grapheme editing") {
 
   SUBCASE("backspace and cursor movement respect grapheme clusters") {
     ScopedEnv hc{"PIKE_HARDWARE_CURSOR", "1"};
-    TuiHarness h{{}, ModeOpts("regular"), 80, 24};
+    TuiHarness h{{}, EditorCursorModeOpts("regular"), 80, 24};
 
     // ZWJ emoji (U+1F468 U+200D U+1F4BB) is one grapheme of width 2.
     h.Type("q\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x92\xbb");
@@ -95,7 +95,7 @@ TEST_CASE("TuiSession: editor cursor positioning and grapheme editing") {
   }
 
   SUBCASE("ZWJ emoji wraps by display width rather than codepoint sum") {
-    TuiHarness h{{}, ModeOpts("regular"), 12, 24};
+    TuiHarness h{{}, EditorCursorModeOpts("regular"), 12, 24};
     const std::string emoji = "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x92\xbb";
     h.Type(emoji + emoji + emoji);  // 6 columns total
     int rows_with_emoji = 0;

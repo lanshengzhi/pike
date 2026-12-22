@@ -312,8 +312,8 @@ Status DecodeDoubleScalar(View view, double& out, const PathNode* path);
 Status DecodeFloatScalar(View view, float& out, const PathNode* path);
 Status DecodeStringScalar(View view, std::string& out, const PathNode* path);
 [[gnu::noinline]] void EncodeStructByTable(
-    Writer& writer, const void* obj,
-    std::span<const CompactEncodeField> fields, const std::uint32_t* offsets);
+    Writer& writer, const void* obj, std::span<const CompactEncodeField> fields,
+    const std::uint32_t* offsets);
 [[gnu::noinline]] Status DecodeStructByTable(
     View view, void* obj, std::span<const CompactDecodeField> fields,
     const std::uint32_t* offsets, const DecodePolicy& policy,
@@ -557,10 +557,9 @@ template <JsonWireStruct T>
   } else {
     constexpr bool kAllowNonSnakeCase = detail::StructAllowsNonSnakeCase<T>();
     return []<std::size_t... Is>(std::index_sequence<Is...>) consteval {
-      const bool valid =
-          (... && detail::ValidateSingleField(
-                      std::get<Is>(detail::GetFieldTable<T>()),
-                      kAllowNonSnakeCase));
+      const bool valid = (... && detail::ValidateSingleField(
+                                     std::get<Is>(detail::GetFieldTable<T>()),
+                                     kAllowNonSnakeCase));
       if (!valid) {
         return false;
       }
@@ -582,6 +581,8 @@ namespace detail {
 
 template <typename T>
 consteval FieldTag ClassifyFieldTag() noexcept {
+  // Custom-codec types and unclassified types both fall back to kCustom.
+  // NOLINTNEXTLINE(bugprone-branch-clone)
   if constexpr (HasJsonValueCodec<T> || HasJsonValueCodec<UnwrapOptional<T>>) {
     return FieldTag::kCustom;
   } else if constexpr (std::same_as<T, bool>) {
@@ -632,8 +633,8 @@ consteval FieldTag ClassifyFieldTag() noexcept {
   } else if constexpr (std::same_as<T, std::map<std::string, std::string>>) {
     return FieldTag::kMapStringString;
   } else if constexpr (std::same_as<
-                           T, std::optional<
-                                  std::map<std::string, std::string>>>) {
+                           T,
+                           std::optional<std::map<std::string, std::string>>>) {
     return FieldTag::kOptMapStringString;
   } else {
     return FieldTag::kCustom;
@@ -699,7 +700,8 @@ inline std::uint32_t FieldOffsetAt() noexcept {
 
 template <JsonWireStruct T>
 const std::uint32_t* StructOffsets() noexcept {
-  constexpr std::size_t kCount = std::tuple_size_v<decltype(GetFieldTable<T>())>;
+  constexpr std::size_t kCount =
+      std::tuple_size_v<decltype(GetFieldTable<T>())>;
   if constexpr (kCount == 0) {
     return nullptr;
   } else {
@@ -721,9 +723,9 @@ consteval CompactEncodeField MakeCompactEncodeField() noexcept {
       .key_len = static_cast<std::uint16_t>(kField.key.size()),
       .tag = kTag,
       .flags = PackEncodeFlags(kField.options),
-      .custom_encode =
-          (kTag == FieldTag::kCustom) ? &EncodeCustomFieldThunk<MemberT>
-                                      : nullptr,
+      .custom_encode = (kTag == FieldTag::kCustom)
+                           ? &EncodeCustomFieldThunk<MemberT>
+                           : nullptr,
   };
 }
 
@@ -978,9 +980,9 @@ consteval CompactDecodeField MakeCompactDecodeField() noexcept {
       kField.options.nullable && !kHasCustomDecode &&
       !IsOptional<MemberT>::value && !std::same_as<MemberT, Value> &&
       !std::same_as<MemberT, RawJson> && std::default_initializable<T>;
-  constexpr FieldTag kTag =
-      (kHasCustomDecode || kNeedsNullableReset) ? FieldTag::kCustom
-                                                : ClassifyFieldTag<MemberT>();
+  constexpr FieldTag kTag = (kHasCustomDecode || kNeedsNullableReset)
+                                ? FieldTag::kCustom
+                                : ClassifyFieldTag<MemberT>();
   const FieldOptions* extras = nullptr;
   if constexpr (!kHasCustomDecode && HasDecodeExtras(kField.options)) {
     extras = &FieldExtrasHolder<T, I>::kValue;
