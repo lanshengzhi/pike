@@ -43,8 +43,8 @@ TEST_CASE("Regex: compiles and matches modern PCRE2 syntax and anchors") {
   const auto plain = pike::Regex::Compile("edit");
   REQUIRE(plain.has_value());
   CHECK(plain->IsMatch("edit_many"));
-  CHECK_FALSE(plain->IsFullMatch("edit_many"));
-  CHECK(plain->IsFullMatch("edit"));
+  CHECK(plain->IsMatch("edit"));
+  CHECK(plain->IsMatch("prefix_edit_suffix"));
 }
 
 TEST_CASE("Regex: honors case, multiline, literal, and JIT options") {
@@ -89,7 +89,7 @@ TEST_CASE("Regex: honors case, multiline, literal, and JIT options") {
                                            pike::RegexOptions{.jit = false});
   REQUIRE(no_jit.has_value());
   CHECK(no_jit->IsMatch("42 foo"));
-  CHECK(no_jit->IsFullMatch("7 bar"));
+  CHECK(no_jit->IsMatch("7 bar"));
   CHECK_FALSE(no_jit->IsMatch("x foo"));
 
   const auto with_jit = pike::Regex::Compile(R"(^\d+\s+(?:foo|bar)$)",
@@ -124,41 +124,36 @@ TEST_CASE("Regex: handles empty patterns, empty subjects, and buffer slices") {
   const auto empty_pat = pike::Regex::Compile("");
   REQUIRE(empty_pat.has_value());
   CHECK(empty_pat->IsMatch(""));
-  CHECK(empty_pat->IsFullMatch(""));
   CHECK(empty_pat->IsMatch("abc"));
-  CHECK_FALSE(empty_pat->IsFullMatch("abc"));
 
   const std::string_view null_empty;
   CHECK(null_empty.data() == nullptr);
   CHECK(empty_pat->IsMatch(null_empty));
-  CHECK(empty_pat->IsFullMatch(null_empty));
 
   const auto star = pike::Regex::Compile("a*");
   REQUIRE(star.has_value());
   CHECK(star->IsMatch(null_empty));
-  CHECK(star->IsFullMatch(null_empty));
-  CHECK(star->IsFullMatch("aaa"));
-  CHECK_FALSE(star->IsFullMatch("aab"));
+  CHECK(star->IsMatch("aaa"));
+  CHECK(star->IsMatch("b"));
 
   const auto letter = pike::Regex::Compile("a");
   REQUIRE(letter.has_value());
   CHECK_FALSE(letter->IsMatch(""));
   CHECK_FALSE(letter->IsMatch(null_empty));
-  CHECK_FALSE(letter->IsFullMatch(null_empty));
+  CHECK(letter->IsMatch("ba"));
 
   const std::string backing = "xxedit_manyyy";
   const std::string_view slice{backing.data() + 2, 4};
   const auto exact = pike::Regex::Compile("edit");
   REQUIRE(exact.has_value());
   CHECK(exact->IsMatch(slice));
-  CHECK(exact->IsFullMatch(slice));
-  CHECK_FALSE(exact->IsFullMatch(std::string_view{backing}));
+  CHECK(exact->IsMatch(std::string_view{backing}));
 
   const auto alt_exact = pike::Regex::Compile("a|ab");
   REQUIRE(alt_exact.has_value());
-  CHECK(alt_exact->IsFullMatch("ab"));
-  CHECK(alt_exact->IsFullMatch("a"));
-  CHECK_FALSE(alt_exact->IsFullMatch("abc"));
+  CHECK(alt_exact->IsMatch("ab"));
+  CHECK(alt_exact->IsMatch("a"));
+  CHECK(alt_exact->IsMatch("abc"));
 
   const auto digit = pike::Regex::Compile(R"(\d)");
   REQUIRE(digit.has_value());
@@ -183,7 +178,8 @@ TEST_CASE("Regex: move semantics and reusable match contexts scan safely") {
     REQUIRE(first.has_value());
     pike::Regex moved{std::move(*first)};
     CHECK(moved.IsMatch("foo42"));
-    CHECK(moved.IsFullMatch("foo7"));
+    CHECK(moved.IsMatch("foo7"));
+    CHECK_FALSE(moved.IsMatch("xfoo7y"));
     CHECK_FALSE(moved.IsMatch("foo"));
 
     auto second = pike::Regex::Compile("^bar$");

@@ -204,7 +204,11 @@ TEST_CASE("Hooks list CLI subprocess flags and LoadHooksConfig precedence") {
       .explicit_path = malformed,
   });
   REQUIRE(skipped.has_value());
-  CHECK(skipped->empty());
+  CHECK(skipped->config.pre_tool_use.empty());
+  CHECK(skipped->config.post_tool_use.empty());
+  CHECK(skipped->config.user_prompt_submit.empty());
+  CHECK(skipped->config.pre_compact.empty());
+  CHECK(skipped->config.stop.empty());
   CHECK(skipped->diagnostics.empty());
 
   const auto checked = pike::config::LoadHooksConfig({

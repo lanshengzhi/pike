@@ -517,8 +517,8 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
       CHECK(o.hook_error);
       CHECK_FALSE(o.cancelled);
       CHECK(o.decision == HookDecision::kPass);
+      CHECK(o.error_detail.find("timed out") == std::string::npos);
     }
-    CHECK_FALSE(s.outcomes[1].timed_out);
   }
 
   SUBCASE("malformed or non-object or wrong-type stdout is hook_error") {
@@ -738,7 +738,7 @@ TEST_CASE(
             .count();
     REQUIRE(s.outcomes.size() == 1U);
     CHECK(s.outcomes[0].hook_error);
-    CHECK(s.outcomes[0].timed_out);
+    CHECK(s.outcomes[0].error_detail.find("timed out") != std::string::npos);
     CHECK_FALSE(s.outcomes[0].cancelled);
     CHECK(s.outcomes[0].decision == HookDecision::kDeny);
     CHECK(elapsed_ms < 5000);
@@ -930,7 +930,7 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
     auto req =
         BaseRequest(HookEventKind::kPreToolUse, {MakeHook(script)}, dir.Path());
     auto s = RunSync(loop, runner, std::move(req));
-    CHECK(s.skipped_depth);
+    CHECK_FALSE(s.cancelled);
     CHECK(s.outcomes.empty());
     CHECK(log.started.empty());
     CHECK(log.completed.empty());

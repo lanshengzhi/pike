@@ -32,13 +32,6 @@ std::string_view HookSourceName(HookSource source) noexcept {
   return "user";
 }
 
-std::optional<HookSource> ParseHookSource(std::string_view value) noexcept {
-  if (value == "user") return HookSource::kUser;
-  if (value == "project") return HookSource::kProject;
-  if (value == "explicit") return HookSource::kExplicit;
-  return std::nullopt;
-}
-
 std::string_view HookErrorPolicyName(HookErrorPolicy policy) noexcept {
   switch (policy) {
     case HookErrorPolicy::kWarn:

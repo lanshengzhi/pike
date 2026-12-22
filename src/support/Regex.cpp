@@ -133,18 +133,4 @@ bool Regex::IsMatch(std::string_view text) const noexcept {
   return FindNext(text, 0U, ctx) != std::string_view::npos;
 }
 
-bool Regex::IsFullMatch(std::string_view text) const noexcept {
-  if (impl_ == nullptr || !impl_->code) return false;
-  auto md = regexdetail::NewMatchData(impl_->code.get());
-  if (!md) return false;
-  std::uint32_t mopts = PCRE2_ANCHORED;
-#ifdef PCRE2_ENDANCHORED
-  mopts |= PCRE2_ENDANCHORED;
-#endif
-  const int rc =
-      pcre2_match(impl_->code.get(), regexdetail::SafePcre2Data(text),
-                  text.size(), 0U, mopts, md.get(), nullptr);
-  return rc >= 0;
-}
-
 }  // namespace pike

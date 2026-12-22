@@ -526,12 +526,10 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
   out.name = DefaultHookDisplayName(def);
   out.source = def.source;
   out.additional_context_limit = def.additional_context_limit;
-  out.exit_code = proc.exit_code;
   out.duration_ms = duration_ms;
 
   std::string error_detail;
   if (proc.timed_out || proc.reason == pike::ProcDriver::ExitReason::kTimeout) {
-    out.timed_out = true;
     error_detail =
         "hook timed out after " +
         std::to_string(def.timeout_ms > 0U ? def.timeout_ms : 2000U) + " ms";
@@ -917,7 +915,6 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
                                                    HookRunRequest request) {
   HookRunSummary summary{};
   if (HooksDisabledByDepth()) {
-    summary.skipped_depth = true;
     co_return summary;
   }
   Impl* impl = owner.Get();

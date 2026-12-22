@@ -214,7 +214,6 @@ TEST_CASE("HooksConfig: discovery merging, provenance, and defaults") {
     const auto res = LoadHooksConfig(
         {.cwd = ws, .config_dir = cdir, .project_trusted = true});
     REQUIRE(res.has_value());
-    CHECK(res->empty());
     CHECK(res->diagnostics.empty());
     CHECK(res->config.pre_tool_use.empty());
     CHECK(res->config.post_tool_use.empty());
@@ -630,7 +629,11 @@ TEST_CASE("HooksConfig: explicit override fail-fast and no_hooks") {
         .no_hooks = true,
     });
     REQUIRE(res.has_value());
-    CHECK(res->empty());
+    CHECK(res->config.pre_tool_use.empty());
+    CHECK(res->config.post_tool_use.empty());
+    CHECK(res->config.user_prompt_submit.empty());
+    CHECK(res->config.pre_compact.empty());
+    CHECK(res->config.stop.empty());
     CHECK(res->diagnostics.empty());
 
     const auto explicit_disabled = LoadHooksConfig({
@@ -640,7 +643,11 @@ TEST_CASE("HooksConfig: explicit override fail-fast and no_hooks") {
         .explicit_path = env.Root() + "/missing-explicit.json",
     });
     REQUIRE(explicit_disabled.has_value());
-    CHECK(explicit_disabled->empty());
+    CHECK(explicit_disabled->config.pre_tool_use.empty());
+    CHECK(explicit_disabled->config.post_tool_use.empty());
+    CHECK(explicit_disabled->config.user_prompt_submit.empty());
+    CHECK(explicit_disabled->config.pre_compact.empty());
+    CHECK(explicit_disabled->config.stop.empty());
     CHECK(explicit_disabled->diagnostics.empty());
   }
 }

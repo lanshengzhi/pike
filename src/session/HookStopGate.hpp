@@ -46,7 +46,6 @@ struct StopHookGateResult {
   // Non-empty when `max_stop_continuations` was already reached before this
   // settle check: caller publishes this warning diagnostic and settles cleanly.
   std::string cap_warning{};
-  bool cap_exceeded{false};
 };
 
 // True when a runner and `stop` config exist, hook depth allows hooks, and at

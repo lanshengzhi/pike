@@ -109,7 +109,6 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
 
   const std::uint64_t limit = input.active_hooks->max_stop_continuations;
   if (limit != 0U && input.stop_continuations_used >= limit) {
-    result.cap_exceeded = true;
     result.cap_warning = "stop Lifecycle Hooks continued this Prompt Run " +
                          std::to_string(input.stop_continuations_used) +
                          " times and reached max_stop_continuations limit (" +

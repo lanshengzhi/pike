@@ -25,8 +25,6 @@ enum class HookSource : std::uint8_t {
 };
 
 [[nodiscard]] std::string_view HookSourceName(HookSource source) noexcept;
-[[nodiscard]] std::optional<HookSource> ParseHookSource(
-    std::string_view value) noexcept;
 
 // Error policy when a hook fails to run or returns a hook error:
 // `warn` (default fail-open with warning), `deny` (opt-in fail-closed on
@@ -164,9 +162,6 @@ struct HookDefinition {
   bool operator==(const HookDefinition&) const = default;
 };
 
-// Alias for downstream consumers referring to a resolved/loaded hook entry.
-using LoadedHook = HookDefinition;
-
 // Resolved Lifecycle Hook configuration across the five v1 events in canonical
 // execution order. `LoadHooksConfig` fills each event vector in `user`-then-
 // `project` order (or solely `explicit` entries in explicit override mode).
@@ -218,12 +213,6 @@ struct HooksConfig {
 struct LoadedHooksConfig {
   HooksConfig config{};
   std::vector<ResourceDiagnostic> diagnostics{};
-
-  [[nodiscard]] bool empty() const noexcept {
-    return config.pre_tool_use.empty() && config.post_tool_use.empty() &&
-           config.user_prompt_submit.empty() && config.pre_compact.empty() &&
-           config.stop.empty();
-  }
 
   bool operator==(const LoadedHooksConfig&) const = default;
 };

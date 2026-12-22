@@ -60,9 +60,6 @@ class Regex {
   // substring search).
   [[nodiscard]] bool IsMatch(std::string_view text) const noexcept;
 
-  // Returns true only when `pattern` matches the entirety of `text`.
-  [[nodiscard]] bool IsFullMatch(std::string_view text) const noexcept;
-
   // Creates reusable match state for repeated `FindNext` scans of patterns
   // compiled from this `Regex`.
   [[nodiscard]] RegexMatchContext CreateMatchContext() const noexcept;

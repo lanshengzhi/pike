@@ -134,9 +134,7 @@ struct HookRunOutcome {
   // status stays `"completed"` (e.g. unsupported `deny` or exit-2 on
   // `pre_compact`, which never blocks compaction).
   std::string warning_message{};
-  bool timed_out{false};
   bool cancelled{false};
-  int exit_code{-1};
   std::uint64_t duration_ms{0};
 
   bool operator==(const HookRunOutcome&) const = default;
@@ -148,8 +146,6 @@ struct HookRunSummary {
   std::vector<HookRunOutcome> outcomes{};
   // True when cancelled via `request.cancel_token` or runner `Shutdown()`.
   bool cancelled{false};
-  // True when `PIKE_HOOK_DEPTH >= 1` skipped all hook execution.
-  bool skipped_depth{false};
 
   bool operator==(const HookRunSummary&) const = default;
 };

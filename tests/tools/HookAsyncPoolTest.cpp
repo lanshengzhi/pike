@@ -200,7 +200,6 @@ TEST_CASE(
   CHECK(summary.outcomes[0].name == "sync-one");
   CHECK(summary.outcomes[0].system_message == "sync ok");
   CHECK_FALSE(summary.cancelled);
-  CHECK_FALSE(summary.skipped_depth);
   CHECK(notified.size() == 1U);
   CHECK(ExistsFile(sync_done));
   CHECK_FALSE(ExistsFile(async_done));
@@ -368,7 +367,7 @@ TEST_CASE(
     auto summary =
         RunTaskSync(loop, runner.RunSync(MakeRequest({def}, root.Path())), 5s);
     CHECK(summary.outcomes.empty());
-    CHECK_FALSE(summary.skipped_depth);
+    CHECK_FALSE(summary.cancelled);
     CHECK(started.empty());
     PumpBriefly(loop, 150ms);
     CHECK_FALSE(ExistsFile(never1));
@@ -391,7 +390,7 @@ TEST_CASE(
                         {MakeAsyncHook(s1, "deep"), MakeAsyncHook(s2, "deep2")},
                         root.Path())),
                     5s);
-    CHECK(summary.skipped_depth);
+    CHECK_FALSE(summary.cancelled);
     CHECK(summary.outcomes.empty());
     CHECK(started.empty());
     PumpBriefly(loop, 150ms);
