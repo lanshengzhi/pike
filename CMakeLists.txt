@@ -334,6 +334,10 @@ set_source_files_properties(
   tests/session/HookPostToolUseSessionTest.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
+set_source_files_properties(
+  tests/session/HookStopSessionTest.cpp
+  PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+)
 target_include_directories(pike_tests
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/support

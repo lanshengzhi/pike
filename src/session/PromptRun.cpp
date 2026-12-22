@@ -1,4 +1,5 @@
 #include "SessionInternal.hpp"
+#include "HookStopGate.hpp"
 #include "PromptSubmitHooks.hpp"
 
 #include "pike/ai/Thinking.hpp"
@@ -530,6 +531,10 @@ struct SessionCoordinator::Impl::PromptRun
   bool waiting_retry{false};
   bool retry_aborted{false};
   bool finished{false};
+
+  // Lifecycle hook stop gate state
+  bool stop_hook_active{false};
+  std::uint64_t stop_continuations_used{0};
 
   // Read at every decision rather than captured at the start of the run, so a
   // setting changed mid-run applies to the next one.
@@ -1529,11 +1534,127 @@ struct SessionCoordinator::Impl::PromptRun
       co_return true;
     }
 
+    if (co_await HandleStopGateBeforeSettle()) {
+      co_return true;
+    }
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+
     if (const auto st = FlushPendingAndAppend(*host, {}); !st) {
       Finish(*host, std::unexpected(st.error()));
       co_return false;
     }
     Finish(*host, fr);
+    co_return false;
+  }
+
+  static std::optional<std::string> LastCommittedAssistantText(
+      const Host& host) {
+    const auto lineage = host.history.ActiveLineage();
+    for (std::size_t i = lineage.size(); i > 0; --i) {
+      const HistoryEntry* entry = lineage[i - 1];
+      if (entry == nullptr || !entry->record) {
+        continue;
+      }
+      if (const auto* asst =
+              std::get_if<AssistantTurnRecord>(entry->record.get())) {
+        return asst->text;
+      }
+    }
+    return std::nullopt;
+  }
+
+  static void PublishStopCapWarning(Host& host, const std::string& message) {
+    ReadResources updated = host.broker.State().resources;
+    std::erase_if(updated.diagnostics,
+                  [](const pike::config::ResourceDiagnostic& d) {
+                    return d.scope == "stop_hooks";
+                  });
+    updated.diagnostics.push_back(pike::config::ResourceDiagnostic{
+        .severity = pike::config::DiagnosticSeverity::kWarning,
+        .scope = "stop_hooks",
+        .message = message,
+    });
+    host.Publish(ResourcesReloaded{.resources = std::move(updated)});
+  }
+
+  pike::Task<stop_hook_detail::StopHookGateResult> RunStopHooks() {
+    stop_hook_detail::StopHookGateResult empty{};
+    Host* host = host_handle.Get();
+    if (!host || finished ||
+        !stop_hook_detail::HasMatchingStopHooks(host->hook_runner.get(),
+                                                host->active_hooks.get())) {
+      co_return empty;
+    }
+
+    stop_hook_detail::StopHookGateInput input{};
+    input.hook_runner = host->hook_runner;
+    input.active_hooks = host->active_hooks;
+    input.common.session_id = std::string{host->history.session_id()};
+    input.common.turn_id = turn_id;
+    input.common.cwd = std::string{host->history.cwd()};
+    if (input.common.cwd.empty()) {
+      input.common.cwd = host->pipeline.WorkspaceRoot();
+    }
+    const std::string loc{host->history.session_locator()};
+    if (!loc.empty()) input.common.session_locator = loc;
+    input.common.model = host->settings.Effective().model;
+    input.common.execution_policy =
+        host->broker.State().execution_policy.preset;
+    input.last_assistant_message = LastCommittedAssistantText(*host);
+    input.stop_hook_active = stop_hook_active;
+    input.stop_continuations_used = stop_continuations_used;
+    input.default_sandbox = host->active_hooks->sandbox;
+    input.sandbox_writable_roots =
+        prompt_hook_detail::BuildHookSandboxWritableRoots(
+            input.common.cwd,
+            host->broker.State().execution_policy.extra_roots);
+    input.cancel_token = run_cancel.Token();
+    co_return co_await stop_hook_detail::RunStopHookGate(std::move(input));
+  }
+
+  // Runs `stop` Lifecycle Hooks at clean-settle point (Steering and Follow-Up
+  // queues already drained). Returns true when a blocking `stop` committed a
+  // trailing context delta and the caller must continue the Prompt Run loop in
+  // the same turn_id. When false the caller re-checks `finished` (an abort may
+  // already have called `Finish`) and otherwise proceeds to clean `Finish`.
+  pike::Task<bool> HandleStopGateBeforeSettle() {
+    stop_hook_detail::StopHookGateResult stop_res = co_await RunStopHooks();
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (stop_res.cancelled) {
+      Finish(*host,
+             pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+      co_return false;
+    }
+    if (!stop_res.cap_warning.empty()) {
+      PublishStopCapWarning(*host, stop_res.cap_warning);
+      host = host_handle.Get();
+      if (!host || finished) {
+        co_return false;
+      }
+    }
+    if (stop_res.blocked) {
+      RuntimeContextDeltaRecord delta{
+          .kind = "hook_context",
+          .content = std::move(stop_res.context_text),
+          .timestamp_ms = detail::NowMs()};
+      if (const auto st = Commit(*host, std::move(delta)); !st) {
+        Finish(*host, std::unexpected(st.error()));
+        co_return false;
+      }
+      host = host_handle.Get();
+      if (!host || finished) {
+        co_return false;
+      }
+      ++stop_continuations_used;
+      stop_hook_active = true;
+      co_return true;
+    }
     co_return false;
   }
 
