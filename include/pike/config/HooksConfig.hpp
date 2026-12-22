@@ -4,6 +4,7 @@
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/Result.hpp"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -197,6 +198,22 @@ struct HooksConfig {
 
   bool operator==(const HooksConfig&) const = default;
 };
+
+// Single-source descriptor metadata for one of the five v1 Lifecycle Hook
+// events: wire key name, `HooksConfig` vector member pointer, default
+// `timeout_ms` when omitted, and whether `on_error: "deny"` is supported
+// (`false` downgrades to `"warn"`).
+struct HookEventSlot {
+  std::string_view name{};
+  std::vector<HookDefinition> HooksConfig::* member{};
+  std::uint64_t default_timeout_ms{2000};
+  bool allow_deny_on_error{true};
+};
+
+// Canonical v1 event slot descriptors in merge and inspection order.
+[[nodiscard]] const std::array<HookEventSlot, 5>& HookEventSlots() noexcept;
+[[nodiscard]] const HookEventSlot* FindHookEventSlot(
+    std::string_view name) noexcept;
 
 // Effective sandbox settings for one hook:
 //   1. `def.sandbox` when present (per-hook object overrides top-level as a

@@ -93,8 +93,8 @@ bool IsDenyBlockingEvent(HookEventKind kind) noexcept {
 }
 
 bool IsNonBlockingOnErrorDowngrade(HookEventKind kind) noexcept {
-  return kind == HookEventKind::kPostToolUse ||
-         kind == HookEventKind::kPreCompact;
+  const auto* slot = pike::config::FindHookEventSlot(HookEventKindName(kind));
+  return slot != nullptr && !slot->allow_deny_on_error;
 }
 
 bool IsValidHookEnvKey(std::string_view key) noexcept {
@@ -164,6 +164,39 @@ std::vector<HookEntry> BuildAsyncHookCompletedEntries(const HookRunOutcome& o) {
     return e.kind == "context" || e.kind == "feedback";
   });
   return entries;
+}
+
+HookStarted MakeHookStarted(std::string_view hook_run_id,
+                            std::string_view event_name,
+                            std::string_view progress_tool_id,
+                            const config::HookDefinition& def) {
+  HookStarted started{};
+  started.hook_run_id = std::string{hook_run_id};
+  started.event = std::string{event_name};
+  started.tool_call_id = std::string{progress_tool_id};
+  started.name = DefaultHookDisplayName(def);
+  started.source = std::string{config::HookSourceName(def.source)};
+  started.status_message = def.status_message;
+  started.status = "running";
+  started.duration_ms = 0;
+  return started;
+}
+
+HookCompleted MakeHookCompleted(const HookStarted& started,
+                                const HookRunOutcome& out, bool async_policy) {
+  HookCompleted completed{};
+  completed.hook_run_id = started.hook_run_id;
+  completed.event = started.event;
+  completed.tool_call_id = started.tool_call_id;
+  completed.name = started.name;
+  completed.source = started.source;
+  completed.status_message = started.status_message;
+  completed.status = HookCompletedStatusName(out, async_policy);
+  completed.duration_ms = out.duration_ms;
+  completed.entries =
+      async_policy ? BuildAsyncHookCompletedEntries(out)
+                   : BuildHookCompletedEntries(out, /*include_context=*/true);
+  return completed;
 }
 
 struct ParsedHookStdout {
@@ -865,21 +898,10 @@ pike::Task<void> HookRunner::RunAsyncHookTask(pike::WeakHandle<Impl> owner,
   }
   const pike::CancelToken session_tok = impl->session_cancel.Token();
 
-  HookStarted started{};
-  started.hook_run_id = input.hook_run_id;
-  started.event = std::string{HookEventKindName(input.request.event_kind)};
-  started.tool_call_id = input.progress_tool_id;
-  started.name = DefaultHookDisplayName(input.def);
-  started.source = std::string{config::HookSourceName(input.def.source)};
-  started.status_message = input.def.status_message;
-  started.status = "running";
-  started.duration_ms = 0;
-
-  // Snapshot completion metadata before spawning/suspending.
+  const HookStarted started = MakeHookStarted(
+      input.hook_run_id, HookEventKindName(input.request.event_kind),
+      input.progress_tool_id, input.def);
   const std::string hook_run_id = input.hook_run_id;
-  const std::string event_name = started.event;
-  const std::string progress_tool_id = input.progress_tool_id;
-  const std::string status_message = input.def.status_message;
 
   auto on_started = impl->on_started;
   if (on_started) on_started(started);
@@ -895,16 +917,8 @@ pike::Task<void> HookRunner::RunAsyncHookTask(pike::WeakHandle<Impl> owner,
 
   impl = owner.Get();
   if (impl != nullptr && !impl->shutdown) {
-    HookCompleted completed{};
-    completed.hook_run_id = hook_run_id;
-    completed.event = event_name;
-    completed.tool_call_id = progress_tool_id;
-    completed.name = started.name;
-    completed.source = started.source;
-    completed.status_message = status_message;
-    completed.status = HookCompletedStatusName(out, /*async_policy=*/true);
-    completed.duration_ms = out.duration_ms;
-    completed.entries = BuildAsyncHookCompletedEntries(out);
+    const HookCompleted completed =
+        MakeHookCompleted(started, out, /*async_policy=*/true);
     auto on_completed = impl->on_completed;
     if (on_completed) on_completed(completed);
   }
@@ -976,22 +990,14 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
     impl = cur;
     const std::string hook_run_id =
         "hook_" + std::to_string(++impl->next_hook_run_seq);
-    const std::string event_name{HookEventKindName(request.event_kind)};
-    const std::string display_name = DefaultHookDisplayName(def);
-    const std::string source_name{config::HookSourceName(def.source)};
     const std::string progress_tool_id =
         IsToolHookEvent(request.event_kind)
             ? (request.tool_call_id.has_value() ? *request.tool_call_id : "")
             : std::string{};
 
-    HookStarted started{};
-    started.hook_run_id = hook_run_id;
-    started.event = event_name;
-    started.tool_call_id = progress_tool_id;
-    started.name = display_name;
-    started.source = source_name;
-    started.status_message = def.status_message;
-    started.status = "running";
+    const HookStarted started =
+        MakeHookStarted(hook_run_id, HookEventKindName(request.event_kind),
+                        progress_tool_id, def);
 
     auto on_started = impl->on_started;
     if (on_started) on_started(started);
@@ -1009,17 +1015,8 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
 
     impl = owner.Get();
     if (impl != nullptr) {
-      HookCompleted completed{};
-      completed.hook_run_id = hook_run_id;
-      completed.event = event_name;
-      completed.tool_call_id = progress_tool_id;
-      completed.name = display_name;
-      completed.source = source_name;
-      completed.status_message = def.status_message;
-      completed.status = HookCompletedStatusName(out);
-      completed.duration_ms = out.duration_ms;
-      completed.entries =
-          BuildHookCompletedEntries(out, /*include_context=*/true);
+      const HookCompleted completed =
+          MakeHookCompleted(started, out, /*async_policy=*/false);
       auto on_completed = impl->on_completed;
       if (on_completed) on_completed(completed);
     }

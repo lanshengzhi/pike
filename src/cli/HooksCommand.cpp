@@ -10,7 +10,6 @@
 #include "pike/support/Result.hpp"
 #include "pike/support/StrFormat.hpp"
 
-#include <array>
 #include <optional>
 #include <span>
 #include <string>
@@ -40,14 +39,6 @@ constexpr std::string_view kHelpText =
     "instead of discovery\n"
     "  --no-hooks                          Show empty hook configuration\n";
 
-constexpr std::array<std::string_view, 5> kEventNames{{
-    "pre_tool_use",
-    "post_tool_use",
-    "user_prompt_submit",
-    "pre_compact",
-    "stop",
-}};
-
 std::string_view SeverityName(
     pike::config::DiagnosticSeverity severity) noexcept {
   switch (severity) {
@@ -59,15 +50,6 @@ std::string_view SeverityName(
       return "collision";
   }
   return "warning";
-}
-
-const std::vector<pike::config::HookDefinition>& EventHooks(
-    const pike::config::HooksConfig& cfg, std::string_view event) noexcept {
-  if (event == "pre_tool_use") return cfg.pre_tool_use;
-  if (event == "post_tool_use") return cfg.post_tool_use;
-  if (event == "user_prompt_submit") return cfg.user_prompt_submit;
-  if (event == "pre_compact") return cfg.pre_compact;
-  return cfg.stop;
 }
 
 void WriteSandboxJson(pike::json::Writer& w,
@@ -123,9 +105,9 @@ int EmitHooksJson(const pike::config::HooksConfig& cfg,
   w.Field("max_stop_continuations", cfg.max_stop_continuations);
   WriteSandboxJson(w, cfg.sandbox.value_or(pike::config::HookSandboxConfig{}));
   w.BeginObject("hooks");
-  for (std::string_view ev : kEventNames) {
-    w.BeginArray(ev);
-    for (const auto& h : EventHooks(cfg, ev)) {
+  for (const auto& slot : pike::config::HookEventSlots()) {
+    w.BeginArray(slot.name);
+    for (const auto& h : cfg.*(slot.member)) {
       WriteHookJson(w, h, cfg.sandbox);
     }
     w.EndArray();
@@ -190,10 +172,11 @@ void EmitHooksText(const pike::config::HooksConfig& cfg,
   EmitOut("sandbox: " + FormatSandboxSummary(cfg.sandbox.value_or(
                             pike::config::HookSandboxConfig{})),
           out);
-  for (std::string_view ev : kEventNames) {
-    const auto& hooks = EventHooks(cfg, ev);
+  for (const auto& slot : pike::config::HookEventSlots()) {
+    const auto& hooks = cfg.*(slot.member);
     EmitOut("", out);
-    EmitOut(std::string{ev} + " (" + std::to_string(hooks.size()) + "):", out);
+    EmitOut(std::string{slot.name} + " (" + std::to_string(hooks.size()) + "):",
+            out);
     if (hooks.empty()) {
       EmitOut("  (none)", out);
       continue;

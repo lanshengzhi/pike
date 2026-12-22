@@ -138,21 +138,6 @@ bool HookMatcher::operator==(const HookMatcher& other) const noexcept {
 
 namespace hooks_cfg_detail {
 
-struct HookEventSlot {
-  std::string_view name;
-  std::vector<HookDefinition> HooksConfig::* member;
-  std::uint64_t default_timeout_ms;
-};
-
-// Canonical v1 event order shared by config merging and inspection output.
-constexpr std::array<HookEventSlot, 5> kHookEventSlots{{
-    {"pre_tool_use", &HooksConfig::pre_tool_use, 2000},
-    {"post_tool_use", &HooksConfig::post_tool_use, 5000},
-    {"user_prompt_submit", &HooksConfig::user_prompt_submit, 2000},
-    {"pre_compact", &HooksConfig::pre_compact, 2000},
-    {"stop", &HooksConfig::stop, 30000},
-}};
-
 void AddHookDiag(std::vector<ResourceDiagnostic>& diags,
                  DiagnosticSeverity severity, const std::string& path,
                  std::string message) {
@@ -176,10 +161,6 @@ std::string ResolveCommandArg0(const std::string& raw,
 std::string BasenameOf(const std::string& path) {
   const std::string base = std::filesystem::path{path}.filename().string();
   return base.empty() ? path : base;
-}
-
-bool EventAllowsDenyOnError(std::string_view event) noexcept {
-  return event != "post_tool_use" && event != "pre_compact";
 }
 
 struct HooksFileLoad {
@@ -254,8 +235,7 @@ pike::Result<EntryDecodeResult> DecodeAndNormalizeEntry(
   }
   def.compiled_matcher = std::move(*matcher);
 
-  if (!EventAllowsDenyOnError(slot.name) &&
-      def.on_error == HookErrorPolicy::kDeny) {
+  if (!slot.allow_deny_on_error && def.on_error == HookErrorPolicy::kDeny) {
     AddHookDiag(
         diags, DiagnosticSeverity::kWarning, path,
         "hook '" + def.name + "' on " + std::string{slot.name} +
@@ -365,7 +345,7 @@ pike::Result<HooksFileLoad> ReadHooksFile(
 
   HooksFileLoad out{};
   out.config.max_stop_continuations = 3;
-  for (const auto& slot : kHookEventSlots) {
+  for (const auto& slot : HookEventSlots()) {
     const pike::json::View arr = events_view.Find(slot.name);
     if (!arr) {
       continue;
@@ -396,7 +376,7 @@ pike::Result<HooksFileLoad> ReadHooksFile(
 }
 
 void MergeHooksFile(HooksConfig& dst, HooksFileLoad src) {
-  for (const auto& slot : kHookEventSlots) {
+  for (const auto& slot : HookEventSlots()) {
     auto& from = src.config.*(slot.member);
     auto& to = dst.*(slot.member);
     to.insert(to.end(), std::make_move_iterator(from.begin()),
@@ -411,6 +391,24 @@ void MergeHooksFile(HooksConfig& dst, HooksFileLoad src) {
 }
 
 }  // namespace hooks_cfg_detail
+
+const std::array<HookEventSlot, 5>& HookEventSlots() noexcept {
+  static constexpr std::array<HookEventSlot, 5> kSlots{{
+      {"pre_tool_use", &HooksConfig::pre_tool_use, 2000, true},
+      {"post_tool_use", &HooksConfig::post_tool_use, 5000, false},
+      {"user_prompt_submit", &HooksConfig::user_prompt_submit, 2000, true},
+      {"pre_compact", &HooksConfig::pre_compact, 2000, false},
+      {"stop", &HooksConfig::stop, 30000, true},
+  }};
+  return kSlots;
+}
+
+const HookEventSlot* FindHookEventSlot(std::string_view name) noexcept {
+  for (const auto& slot : HookEventSlots()) {
+    if (slot.name == name) return &slot;
+  }
+  return nullptr;
+}
 
 HookSandboxConfig EffectiveHookSandbox(
     const HookDefinition& def,
