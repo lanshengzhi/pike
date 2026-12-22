@@ -672,7 +672,8 @@ struct SessionCoordinator::Impl {
   // Implemented in src/session/PromptRun.cpp.
   [[nodiscard]] std::optional<pike::ai::CacheRetention>
   ActiveRunCacheRetention() const noexcept;
-  void StartPromptRun(std::string turn_id, UserPromptRecord prompt_record);
+  void StartPromptRun(std::string turn_id, UserPromptRecord prompt_record,
+                      std::string delivery = "normal");
   void StartResumeRun(std::string turn_id);
   void CancelActiveRun();
   void ShutdownActiveRun();

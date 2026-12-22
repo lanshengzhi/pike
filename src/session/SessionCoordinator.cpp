@@ -1718,6 +1718,8 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
   const std::string turn_id = detail::GenerateSessionId();
   const std::string raw = next.raw_text.empty() ? next.text : next.raw_text;
   const std::string expanded = (next.text != raw) ? next.text : std::string{};
+  const std::string delivery =
+      next.delivery == PromptDelivery::kSteer ? "steer" : "follow_up";
   Publish(PromptAdmitted{.prompt = raw, .turn_id = turn_id});
   if (weak.Alive() && broker.State().status != SessionStatus::kClosed) {
     StartPromptRun(turn_id,
@@ -1728,7 +1730,8 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
                        .template_name = std::move(next.template_name),
                        .attachments = std::move(next.attachments),
                        .timestamp_ms = detail::NowMs(),
-                   });
+                   },
+                   delivery);
   }
 }
 
