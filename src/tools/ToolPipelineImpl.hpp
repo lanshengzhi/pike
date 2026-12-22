@@ -178,6 +178,27 @@ struct ToolPipeline::Impl {
   // (sorted deterministically by inner call id) onto `out_content`.
   void DrainPreToolNestedContext(std::string_view outer_call_id,
                                  std::string& out_content);
+  // Runs matching synchronous `post_tool_use` Lifecycle Hooks after a tool
+  // body actually executed, folding `updated_output` and applying budgeted
+  // `<hook_context>` context (or accumulating it for outer `codemode`).
+  // Never runs for pre-execution denials, declines, or Aborted calls, and
+  // never flips `outcome.success`.
+  [[nodiscard]] static pike::Task<ToolOutcome> RunPostToolUseHooks(
+      pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
+      detail::CallContext ctx, detail::CallRoute route, ToolOutcome outcome,
+      pike::CancelToken token);
+  // Attaches a budgeted `<hook_context>` block to `outcome.content` (direct
+  // and `tool_call` routes) or accumulates it onto the enclosing outer
+  // `codemode` result for nested Script Execution calls.
+  void ApplyPostToolHookContext(const detail::CallContext& ctx,
+                                std::string_view call_id,
+                                const std::string& context_block,
+                                ToolOutcome& outcome);
+  // Moves and removes all nested `post_tool_use` context accumulated under
+  // `outer_call_id` (sorted deterministically by inner call id) onto
+  // `out_content`.
+  void DrainPostToolNestedContext(std::string_view outer_call_id,
+                                  std::string& out_content);
   [[nodiscard]] std::shared_ptr<HookRunner> EnsureHookRunner();
 
   void RecordObservedFile(const std::string& resolved_path);
@@ -187,9 +208,13 @@ struct ToolPipeline::Impl {
 
   [[nodiscard]] pike::Status ResolveCallTargets(
       detail::ValidatedCall& call) const;
+  // `deferred_observed`, when non-null, collects paths written by `write`,
+  // `edit`, and `edit_many` instead of recording their File Identity inline
+  // so callers can snapshot after `post_tool_use` formatters complete.
   [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
       pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-      const detail::CallContext& ctx, pike::CancelToken token);
+      const detail::CallContext& ctx, pike::CancelToken token,
+      std::vector<std::string>* deferred_observed = nullptr);
 
   // Batch scheduling (ToolPipeline.cpp)
   [[nodiscard]] static pike::Task<std::vector<ToolOutcome>> RunBatchCore(
@@ -215,6 +240,8 @@ struct ToolPipeline::Impl {
   // touched on the reactor `loop` (all `ExecuteCall` frames run on `loop`).
   std::map<std::string, std::vector<std::pair<std::string, std::string>>>
       pre_tool_nested_contexts{};
+  std::map<std::string, std::vector<std::pair<std::string, std::string>>>
+      post_tool_nested_contexts{};
   std::vector<std::string> canonical_roots{};
   std::vector<SessionGrant> session_grants{};
   ToolPipeline::ToolApprovalHandler approval_handler{};
