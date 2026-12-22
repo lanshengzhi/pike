@@ -1921,6 +1921,41 @@ void SessionCoordinator::Impl::RebuildSystemPromptSections() {
   }
 }
 
+pike::tools::HookCommonContext SessionCoordinator::Impl::BuildHookCommonContext(
+    std::string_view turn_id) const {
+  const auto& snap = broker.State();
+  std::string effective_turn{turn_id};
+  if (effective_turn.empty()) effective_turn = snap.active_turn_id;
+  if (effective_turn.empty()) effective_turn = snap.last_turn_id;
+  if (effective_turn.empty()) effective_turn = detail::GenerateSessionId();
+  std::string cwd = snap.cwd;
+  if (cwd.empty()) cwd = pipeline.WorkspaceRoot();
+  pike::tools::HookCommonContext ctx{};
+  ctx.session_id = std::string{history.session_id()};
+  ctx.turn_id = std::move(effective_turn);
+  ctx.cwd = std::move(cwd);
+  if (!snap.session_locator.empty()) {
+    ctx.session_locator = snap.session_locator;
+  }
+  ctx.model = settings.Effective().model;
+  ctx.execution_policy = config.execution_policy.preset;
+  return ctx;
+}
+
+void SessionCoordinator::Impl::PopulateCompactionHooks(
+    CompactionRunSpec& spec, std::string_view turn_id) const {
+  spec.hook_runner = hook_runner;
+  spec.active_hooks = active_hooks;
+  spec.hook_context = BuildHookCommonContext(turn_id);
+  const std::string& cwd = spec.hook_context.cwd;
+  spec.hook_sandbox_writable_roots.clear();
+  for (const auto& root : config.execution_policy.extra_roots) {
+    if (root.empty()) continue;
+    spec.hook_sandbox_writable_roots.push_back(
+        pike::config::ResolvePath(root, cwd));
+  }
+}
+
 void SessionCoordinator::Impl::SyncHooksToPipeline() {
   auto next_hooks = std::make_shared<pike::config::HooksConfig>();
   std::vector<std::string> extra_env_unset;
@@ -3667,6 +3702,7 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
             .loop = &loop,
             .retry_policy = LiveRetryPolicy(),
         };
+        PopulateCompactionHooks(spec, /*turn_id=*/"");
         return RunCompactionCommit(
             settings.Effective().compaction, history, models.Inference(),
             std::move(spec), [weak]() { return weak.Alive(); },

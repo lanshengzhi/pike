@@ -453,6 +453,38 @@ pike::Task<ToolOutcome> RunBashForScript(pike::WeakHandle<ImplT> owner,
   co_return MapBashOutcomeForScript(call.request, std::move(res));
 }
 
+// Runs an authorized tool body, then `post_tool_use` Lifecycle Hooks (before
+// `TakeScriptJson` packing and before nested hook contexts are drained onto
+// `outcome.content` by `ExecuteCall`), refreshes deferred write File Identity
+// snapshots, and packs `script_json` from the post-hook outcome.
+template <typename ImplT>
+pike::Task<detail::CallResult> RunBodyAndPostToolHooks(
+    pike::WeakHandle<ImplT> owner, detail::ValidatedCall call,
+    detail::CallContext ctx, pike::CancelToken token) {
+  const bool for_script = ctx.result_for == detail::ResultFor::kScript;
+  const bool has_output_schema = HasOutputSchema(call);
+  const auto route = RouteFor(call, ctx.result_for);
+  std::vector<std::string> deferred_observed{};
+  ToolOutcome outcome =
+      co_await ImplT::RunToolBody(owner, call, ctx, token, &deferred_observed);
+  outcome = co_await ImplT::RunPostToolUseHooks(owner, call, ctx, route,
+                                                std::move(outcome), token);
+  // Write-tool File Identity snapshots refresh after `post_tool_use` (owner
+  // liveness re-checked after the hook suspension) so in-place formatters
+  // never trigger false external-modification rejections on later edits.
+  if (ImplT* cur = owner.Get(); cur != nullptr) {
+    for (const std::string& path : deferred_observed) {
+      cur->RecordObservedFile(path);
+    }
+  }
+  std::optional<std::string> script_json;
+  if (for_script) {
+    script_json = TakeScriptJson(call, has_output_schema, outcome);
+  }
+  co_return detail::CallResult{.outcome = std::move(outcome),
+                               .script_json = std::move(script_json)};
+}
+
 // Rejects each target modified externally since the model last saw it.
 template <typename ImplT>
 std::vector<detail::ApprovedTarget> RejectStaleTargets(
@@ -474,10 +506,10 @@ std::vector<detail::ApprovedTarget> RejectStaleTargets(
 // Runs an authorized `read_many` / `edit_many` off-thread and records the
 // identity of every file it read or wrote.
 template <typename ImplT, typename WorkFn>
-pike::Task<ToolOutcome> RunMultiFileWork(pike::WeakHandle<ImplT> owner,
-                                         pike::OffloadPool* pool,
-                                         ToolCallRequest req,
-                                         pike::CancelToken token, WorkFn work) {
+pike::Task<ToolOutcome> RunMultiFileWork(
+    pike::WeakHandle<ImplT> owner, pike::OffloadPool* pool, ToolCallRequest req,
+    pike::CancelToken token, WorkFn work,
+    std::vector<std::string>* deferred_observed = nullptr) {
   pike::Result<detail::MultiFileOutcome> done =
       pool == nullptr ? work()
                       : co_await pool->Run(std::move(work), std::move(token));
@@ -485,12 +517,28 @@ pike::Task<ToolOutcome> RunMultiFileWork(pike::WeakHandle<ImplT> owner,
     co_return detail::UnwrapOffloadedOutcome(
         req, std::unexpected(std::move(done.error())));
   }
-  if (auto* cur = owner.Get(); cur != nullptr) {
+  if (deferred_observed != nullptr) {
+    *deferred_observed = std::move(done->observed_paths);
+  } else if (auto* cur = owner.Get(); cur != nullptr) {
     for (const std::string& path : done->observed_paths) {
       cur->RecordObservedFile(path);
     }
   }
   co_return std::move(done->outcome);
+}
+
+template <typename ImplT>
+void RecordOrDeferWrittenFile(pike::WeakHandle<ImplT> owner,
+                              const std::string& path, bool success,
+                              std::vector<std::string>* deferred) {
+  if (!success) return;
+  if (deferred != nullptr) {
+    deferred->push_back(path);
+    return;
+  }
+  if (ImplT* cur = owner.Get(); cur != nullptr) {
+    cur->RecordObservedFile(path);
+  }
 }
 
 }  // namespace
@@ -932,9 +980,49 @@ ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
                        .reason_code = "unknown_decision"};
 }
 
+namespace {
+
+template <typename ImplT>
+pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
+                                          const detail::ValidatedCall& call,
+                                          pike::CancelToken token) {
+  ImplT* impl = owner.Get();
+  if (impl == nullptr) co_return CancelledOutcome(call.request);
+  const auto& args = std::get<detail::ToolSearchArgs>(call.args);
+  std::vector<std::string> pending;
+  if (impl->pending_namespaces_provider && impl->namespace_ready_waiter) {
+    const auto provider = impl->pending_namespaces_provider;
+    pending = provider();
+    impl = owner.Get();
+    if (impl == nullptr || token.IsCancelled()) {
+      co_return CancelledOutcome(call.request);
+    }
+  }
+  const auto wanted =
+      ResolveMcpNamespace(TrimAscii(args.query), impl->selection, pending);
+  for (const auto& ns : pending) {
+    if (wanted && *wanted != ns) continue;
+    if (!impl->namespace_ready_waiter) break;
+    (void)co_await pike::AwaitAsyncOp<bool>(
+        [waiter = impl->namespace_ready_waiter,
+         ns](std::move_only_function<void(bool)> done) {
+          return waiter(ns, std::move(done));
+        },
+        []() { return false; }, token);
+    impl = owner.Get();
+    if (impl == nullptr || token.IsCancelled()) {
+      co_return CancelledOutcome(call.request);
+    }
+  }
+  co_return ExecuteToolSearch(*impl, call.request, args, wanted);
+}
+
+}  // namespace
+
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-    const detail::CallContext& ctx, pike::CancelToken token) {
+    const detail::CallContext& ctx, pike::CancelToken token,
+    std::vector<std::string>* deferred_observed) {
   const bool for_script = ctx.result_for == detail::ResultFor::kScript;
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
@@ -1013,9 +1101,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            target = call.approved_target]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteWrite(req, args, target);
           });
-      if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
-        cur->RecordObservedFile(call.resolved_path);
-      }
+      RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
+                               deferred_observed);
       co_return out;
     }
     case detail::ToolKind::kEdit: {
@@ -1032,38 +1119,12 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                impl->config.max_read_bytes]() -> pike::Result<ToolOutcome> {
             return detail::ExecuteEdit(req, args, target, max_read);
           });
-      if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
-        cur->RecordObservedFile(call.resolved_path);
-      }
+      RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
+                               deferred_observed);
       co_return out;
     }
-    case detail::ToolKind::kToolSearch: {
-      const auto& args = std::get<detail::ToolSearchArgs>(call.args);
-      std::vector<std::string> pending;
-      if (impl->pending_namespaces_provider && impl->namespace_ready_waiter) {
-        const auto provider = impl->pending_namespaces_provider;
-        pending = provider();
-        impl = owner.Get();
-        if (!impl || token.IsCancelled())
-          co_return CancelledOutcome(call.request);
-      }
-      const auto wanted =
-          ResolveMcpNamespace(TrimAscii(args.query), impl->selection, pending);
-      for (const auto& ns : pending) {
-        if (wanted && *wanted != ns) continue;
-        if (!impl->namespace_ready_waiter) break;
-        (void)co_await pike::AwaitAsyncOp<bool>(
-            [waiter = impl->namespace_ready_waiter,
-             ns](std::move_only_function<void(bool)> done) {
-              return waiter(ns, std::move(done));
-            },
-            []() { return false; }, token);
-        impl = owner.Get();
-        if (!impl || token.IsCancelled())
-          co_return CancelledOutcome(call.request);
-      }
-      co_return ExecuteToolSearch(*impl, call.request, args, wanted);
-    }
+    case detail::ToolKind::kToolSearch:
+      co_return co_await RunToolSearchBody(owner, call, token);
     case detail::ToolKind::kToolCall:
       co_return detail::FailOutcome(
           call.request,
@@ -1163,7 +1224,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
            max_read = impl->config.max_read_bytes]()
               -> pike::Result<detail::MultiFileOutcome> {
             return detail::ExecuteEditMany(req, args, targets, max_read);
-          });
+          },
+          deferred_observed);
     }
   }
   co_return detail::FailOutcome(
@@ -1272,7 +1334,6 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
     skip_reg =
         ctx.skip_unstarted.OnCancel([&gate_cancel]() { gate_cancel.Cancel(); });
   }
-  const bool has_output_schema = HasOutputSchema(call);
   GateResult gate{};
   if (hook_gate.hook_allowed) {
     gate.kind = GateOutcomeKind::kAllow;
@@ -1297,10 +1358,10 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
                  gate.kind == GateOutcomeKind::kCancelled) {
         outcome = CancelledOutcome(call.request);
       } else {
-        outcome = co_await RunToolBody(owner, call, ctx, token);
-        if (for_script) {
-          script_json = TakeScriptJson(call, has_output_schema, outcome);
-        }
+        detail::CallResult body_res =
+            co_await RunBodyAndPostToolHooks(owner, call, ctx, token);
+        outcome = std::move(body_res.outcome);
+        script_json = std::move(body_res.script_json);
       }
       break;
     case GateOutcomeKind::kDeniedByPolicy:
@@ -1314,6 +1375,7 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
   }
   if (Impl* cur = owner.Get(); cur != nullptr) {
     cur->DrainPreToolNestedContext(call.request.id, outcome.content);
+    cur->DrainPostToolNestedContext(call.request.id, outcome.content);
   }
   notify(ExecutionPhase::kFinished);
   detail::CallResult result = finish(std::move(outcome));

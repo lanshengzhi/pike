@@ -546,6 +546,12 @@ struct CompactionRunSpec {
   std::string nothing_to_compact_error{};
   pike::EventLoop* loop{nullptr};
   RetryPolicySource retry_policy{};
+  // Lifecycle Hook `pre_compact` inputs (populated by
+  // `SessionCoordinator::Impl::PopulateCompactionHooks`).
+  std::shared_ptr<pike::tools::HookRunner> hook_runner{};
+  std::shared_ptr<const pike::config::HooksConfig> active_hooks{};
+  pike::tools::HookCommonContext hook_context{};
+  std::vector<std::string> hook_sandbox_writable_roots{};
 };
 
 [[nodiscard]] pike::Task<pike::Result<bool>> RunCompactionCommit(
@@ -698,6 +704,10 @@ struct SessionCoordinator::Impl {
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
   void SyncHooksToPipeline();
+  [[nodiscard]] pike::tools::HookCommonContext BuildHookCommonContext(
+      std::string_view turn_id = {}) const;
+  void PopulateCompactionHooks(CompactionRunSpec& spec,
+                               std::string_view turn_id) const;
   [[nodiscard]] RetryPolicySource LiveRetryPolicy() const;
   // Publishes the current values of `changed` plus what they affect: the
   // unknown-window diagnostic and turn telemetry.
