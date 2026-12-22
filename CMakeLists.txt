@@ -319,6 +319,13 @@ set_source_files_properties(
   tests/session/HookPreToolUseSessionTest.cpp
   tests/session/HookRunnerLifecycleTest.cpp
   tests/tools/HookRunnerTest.cpp
+  tests/config/HooksContextLimitTest.cpp
+  tests/tools/HookOutputSpillTest.cpp
+  tests/session/HookPreToolRewriteTest.cpp
+  tests/session/HookPreToolContextTest.cpp
+  tests/config/HooksSandboxConfigTest.cpp
+  tests/cli/HooksSandboxCommandTest.cpp
+  tests/session/HookSandboxSessionTest.cpp
   tests/config/HooksAsyncConfigTest.cpp
   tests/tools/HookAsyncPoolTest.cpp
   tests/session/HookAsyncSessionTest.cpp

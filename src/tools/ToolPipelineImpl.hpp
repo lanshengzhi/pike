@@ -25,6 +25,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <unordered_set>
 #include <vector>
 
@@ -157,12 +158,26 @@ struct ToolPipeline::Impl {
   struct PreToolHookGate {
     std::optional<ToolOutcome> early_outcome{};
     bool hook_allowed{false};
+    bool arguments_rewritten{false};
     ToolApprovalRequest approval_request{};
+    detail::ValidatedCall call{};
+    std::string additional_context_block{};
   };
   [[nodiscard]] static pike::Task<PreToolHookGate> RunPreToolUseHooks(
       pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
       detail::CallContext ctx, detail::CallRoute route,
       ToolApprovalRequest approval_request, pike::CancelToken token);
+  // Attaches a budgeted `<hook_context>` block to `outcome.content` (direct
+  // and `tool_call` routes) or accumulates it onto the enclosing outer
+  // `codemode` result for nested Script Execution calls.
+  void ApplyPreToolHookContext(const detail::CallContext& ctx,
+                               std::string_view call_id,
+                               const std::string& context_block,
+                               ToolOutcome& outcome);
+  // Moves and removes all nested context accumulated under `outer_call_id`
+  // (sorted deterministically by inner call id) onto `out_content`.
+  void DrainPreToolNestedContext(std::string_view outer_call_id,
+                                 std::string& out_content);
   [[nodiscard]] std::shared_ptr<HookRunner> EnsureHookRunner();
 
   void RecordObservedFile(const std::string& resolved_path);
@@ -195,6 +210,11 @@ struct ToolPipeline::Impl {
   ExecutionPolicy execution_policy{};
   std::shared_ptr<const pike::config::HooksConfig> hooks_config{};
   std::shared_ptr<HookRunner> hook_runner{};
+  // Outer `codemode` call id -> (inner call id, `<hook_context>` block)
+  // entries awaiting aggregation onto the outer `codemode` result. Only
+  // touched on the reactor `loop` (all `ExecuteCall` frames run on `loop`).
+  std::map<std::string, std::vector<std::pair<std::string, std::string>>>
+      pre_tool_nested_contexts{};
   std::vector<std::string> canonical_roots{};
   std::vector<SessionGrant> session_grants{};
   ToolPipeline::ToolApprovalHandler approval_handler{};

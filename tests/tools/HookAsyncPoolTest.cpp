@@ -160,7 +160,9 @@ TEST_CASE(
   const std::string async_done = root.Path() + "/async-done";
   const std::string sync_script = WriteScript(
       root.Path(), "sync.sh",
-      "touch \"" + sync_done + "\"\necho '{\"system_message\":\"sync ok\"}'\n");
+      "touch \"" + sync_done +
+          "\"\necho '{\"system_message\":\"sync ok\",\"additional_context\":"
+          "\"SYNC_CTX_OK\"}'\n");
   const std::string async_script = WriteScript(
       root.Path(), "async.sh",
       "cat >/dev/null\nsleep 0.5\ntouch \"" + async_done +
@@ -218,6 +220,8 @@ TEST_CASE(
   CHECK(async_started->source == "user");
   REQUIRE(completed.size() == 1U);
   CHECK(completed[0].name == "sync-one");
+  // Shared builder emits `context` for sync hooks, never for async hooks.
+  CHECK(HasEntry(completed[0].entries, "context", "SYNC_CTX_OK"));
   CHECK_FALSE(ExistsFile(async_done));
 
   REQUIRE(PumpUntil(
@@ -621,5 +625,69 @@ TEST_CASE(
                                    [](pid_t p) { return ProcessGone(p); });
       },
       4s));
+  PumpUntilChildrenReaped(loop);
+}
+
+TEST_CASE(
+    "HookAsyncPool: write_event_fields runs fresh per async hook on EventLoop "
+    "at dispatch and never after RunSync returns") {
+  using namespace hook_async_pool_test;
+
+  TempDir root{};
+  ScopedEnv depth_env("PIKE_HOOK_DEPTH", std::nullopt);
+  EventLoop loop{};
+
+  const std::string dir = root.Path();
+  std::vector<pike::config::HookDefinition> hooks;
+  for (int i = 0; i < 12; ++i) {
+    const std::string idx = std::to_string(i);
+    // Sleeps briefly so >8 hooks are still queued while later ones run; reads
+    // stdin to EOF and records whether the per-hook field arrived.
+    const std::string script =
+        WriteScript(dir, "stdin_check_" + idx + ".py",
+                    "import json, sys, time\n"
+                    "ok = json.loads(sys.stdin.read()).get('async_tag') == 42\n"
+                    "time.sleep(0.25)\n"
+                    "with open('" +
+                        dir + "/done_" + idx +
+                        "', 'w') as f:\n"
+                        "    f.write('ok' if ok else 'bad')\n",
+                    true);
+    hooks.push_back(MakeAsyncHook(script, "stdin-async-" + idx, 10000));
+  }
+
+  HookRunner runner(loop);
+  std::vector<HookCompleted> completed;
+  runner.SetObservers({},
+                      [&](const HookCompleted& c) { completed.push_back(c); });
+
+  {
+    int calls = 0;
+    auto req = MakeRequest(hooks, dir);
+    req.write_event_fields = [&](pike::json::Writer& w) {
+      ++calls;
+      w.Field("async_tag", 42);
+    };
+    auto summary = RunTaskSync(loop, runner.RunSync(std::move(req)), 10s);
+    CHECK(summary.outcomes.empty());
+    CHECK(calls == 12);
+  }
+  // `calls` stack variable is now out of scope; queued async hooks (9..12)
+  // will spawn during the next ~0.5s and must never call write_event_fields.
+
+  REQUIRE(PumpUntil(
+      loop,
+      [&] {
+        for (int i = 0; i < 12; ++i) {
+          if (!ExistsFile(dir + "/done_" + std::to_string(i))) return false;
+        }
+        return completed.size() == 12U;
+      },
+      15s));
+  CHECK(completed.size() == 12U);
+  for (int i = 0; i < 12; ++i) {
+    CHECK(ReadFile(dir + "/done_" + std::to_string(i)) == "ok");
+  }
+  runner.Shutdown();
   PumpUntilChildrenReaped(loop);
 }

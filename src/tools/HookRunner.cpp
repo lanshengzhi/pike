@@ -2,6 +2,7 @@
 
 #include "HookAsyncPool.hpp"
 #include "pike/ai/ProviderTypes.hpp"
+#include "pike/config/AgentPaths.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -122,7 +123,7 @@ std::string HookCompletedStatusName(const HookRunOutcome& o,
 }
 
 std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o,
-                                                 bool async_policy = false) {
+                                                 bool include_context = true) {
   std::vector<HookEntry> entries;
   if (o.cancelled) return entries;
   if (o.hook_error && o.error_warned) {
@@ -130,30 +131,32 @@ std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o,
   } else if (o.hook_error && o.decision == HookDecision::kDeny) {
     entries.push_back(HookEntry{.kind = "error", .text = o.reason});
   }
-  if (!async_policy && !o.hook_error) {
+  if (!o.hook_error) {
     if (o.decision == HookDecision::kDeny && !o.reason.empty()) {
       entries.push_back(HookEntry{.kind = "feedback", .text = o.reason});
     } else if (!o.feedback.empty()) {
       entries.push_back(HookEntry{.kind = "feedback", .text = o.feedback});
     }
-    // Model-visible `context` entries belong in this `!async_policy` block
-    // only: async hooks never inject `additional_context`.
   }
   if (!o.system_message.empty()) {
     entries.push_back(
         HookEntry{.kind = "system_message", .text = o.system_message});
+  }
+  if (include_context && !o.additional_context.empty()) {
+    entries.push_back(
+        HookEntry{.kind = "context", .text = o.additional_context});
   }
   return entries;
 }
 
 // Async hooks only surface user-only `system_message` and hook-error
 // visibility entries (`warning` for `warn`, `error` for `deny` on a failed
-// hook, nothing for `ignore`). Control/feedback and `context` entries are
-// filtered defensively so async hooks never project blocking or model-
-// visible context patches regardless of shared entry-builder additions.
+// hook, nothing for `ignore`). Reuses the shared entries builder with
+// `include_context=false` and defensively strips `context`/`feedback` kinds
+// so async hooks never project blocking or model-visible context patches.
 std::vector<HookEntry> BuildAsyncHookCompletedEntries(const HookRunOutcome& o) {
   std::vector<HookEntry> entries =
-      BuildHookCompletedEntries(o, /*async_policy=*/true);
+      BuildHookCompletedEntries(o, /*include_context=*/false);
   std::erase_if(entries, [](const HookEntry& e) {
     return e.kind == "context" || e.kind == "feedback";
   });
@@ -408,10 +411,60 @@ std::vector<std::string> BuildHookEnvUnset(
   return {keys.begin(), keys.end()};
 }
 
+void AddUniqueSandboxPath(std::vector<std::string>& paths, std::string path) {
+  if (path.empty()) return;
+  if (std::ranges::find(paths, path) == paths.end()) {
+    paths.push_back(std::move(path));
+  }
+}
+
+std::string ResolveSandboxPath(std::string_view raw, std::string_view cwd) {
+  if (!raw.empty() && raw.front() == '/') {
+    return std::string{raw};
+  }
+  return pike::config::ResolvePath(raw, cwd);
+}
+
+// Populates `ProcDriver` sandbox settings from the effective Lifecycle Hook
+// sandbox configuration. When disabled, leaves `cfg.sandbox` at defaults so
+// neither Landlock nor rlimits are applied by `ProcDriver`.
+void ApplyHookSandboxToSpawnConfig(
+    const config::HookDefinition& def, const HookRunRequest& request,
+    pike::ProcDriver::SpawnConfig::SandboxConfig& sandbox) {
+  const config::HookSandboxConfig effective =
+      config::EffectiveHookSandbox(def, request.default_sandbox);
+  if (!effective.enabled) {
+    return;
+  }
+  sandbox.enabled = true;
+  sandbox.max_memory_bytes = effective.max_memory_bytes;
+  sandbox.max_processes = effective.max_processes;
+
+  const std::string& cwd = request.context.cwd;
+  if (!effective.writable_paths.empty()) {
+    // Explicit writable_paths replace default roots (cwd is not implicitly
+    // added); relative entries resolve against the hook event cwd.
+    for (const std::string& raw : effective.writable_paths) {
+      AddUniqueSandboxPath(sandbox.writable_paths,
+                           ResolveSandboxPath(raw, cwd));
+    }
+  } else {
+    AddUniqueSandboxPath(sandbox.writable_paths, ResolveSandboxPath(cwd, cwd));
+    for (const std::string& raw : request.sandbox_writable_roots) {
+      AddUniqueSandboxPath(sandbox.writable_paths,
+                           ResolveSandboxPath(raw, cwd));
+    }
+  }
+  if (effective.allow_tmp) {
+    AddUniqueSandboxPath(sandbox.writable_paths, "/tmp");
+  }
+}
+
 pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
-    const config::HookDefinition& def, HookEventKind event_kind,
-    const HookCommonContext& context, std::string_view tool_name,
+    const config::HookDefinition& def, const HookRunRequest& request,
     const std::vector<std::string>& env_unset) {
+  const HookEventKind event_kind = request.event_kind;
+  const HookCommonContext& context = request.context;
   std::map<std::string, std::string> env_map;
   env_map["PIKE_EVENT"] = std::string{HookEventKindName(event_kind)};
   env_map["PIKE_SESSION_ID"] = context.session_id;
@@ -420,7 +473,7 @@ pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
   env_map["PIKE_HOOK_SOURCE"] = std::string{config::HookSourceName(def.source)};
   env_map["PIKE_HOOK_DEPTH"] = std::to_string(InheritedHookDepth() + 1U);
   if (IsToolHookEvent(event_kind)) {
-    env_map["PIKE_TOOL_NAME"] = std::string{tool_name};
+    env_map["PIKE_TOOL_NAME"] = request.matcher_subject;
   }
   for (const auto& [k, v] : def.env) {
     if (!IsValidHookEnvKey(k) || v.find('\0') != std::string::npos) continue;
@@ -440,6 +493,7 @@ pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
   if (!context.cwd.empty()) cfg.working_directory = context.cwd;
   cfg.env_unset = env_unset;
   for (const auto& [k, v] : env_map) cfg.env_set.emplace_back(k, v);
+  ApplyHookSandboxToSpawnConfig(def, request, cfg.sandbox);
   return cfg;
 }
 
@@ -450,6 +504,7 @@ HookRunOutcome MakeCancelledHookOutcome(const config::HookDefinition& def,
   out.hook_run_id = std::move(hook_run_id);
   out.name = DefaultHookDisplayName(def);
   out.source = def.source;
+  out.additional_context_limit = def.additional_context_limit;
   out.decision = HookDecision::kPass;
   out.cancelled = true;
   out.duration_ms = duration_ms;
@@ -467,6 +522,7 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
   out.hook_run_id = std::move(hook_run_id);
   out.name = DefaultHookDisplayName(def);
   out.source = def.source;
+  out.additional_context_limit = def.additional_context_limit;
   out.exit_code = proc.exit_code;
   out.duration_ms = duration_ms;
 
@@ -620,9 +676,10 @@ bool HookRunner::HooksDisabledByDepth() noexcept {
 
 pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
     pike::WeakHandle<Impl> owner, std::string hook_run_id,
-    HookEventKind event_kind, config::HookDefinition def,
-    HookCommonContext context, std::string stdin_line, std::string tool_name,
-    pike::CancelToken token, std::vector<std::string> extra_env_unset) {
+    config::HookDefinition def, const HookRunRequest& request,
+    std::string stdin_line, std::vector<std::string> extra_env_unset) {
+  const HookEventKind event_kind = request.event_kind;
+  const pike::CancelToken token = request.cancel_token;
   const auto start_time = EventLoop::Now();
   if (token.IsCancelled()) {
     co_return MakeCancelledHookOutcome(def, std::move(hook_run_id), 0U);
@@ -658,8 +715,7 @@ pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
   st->stdin_data = std::move(stdin_line);
 
   const std::vector<std::string> env_unset = BuildHookEnvUnset(extra_env_unset);
-  auto spawn_cfg =
-      BuildHookSpawnConfig(def, event_kind, context, tool_name, env_unset);
+  auto spawn_cfg = BuildHookSpawnConfig(def, request, env_unset);
   const std::uint64_t timeout_ms =
       def.timeout_ms > 0U ? def.timeout_ms : std::uint64_t{2000};
 
@@ -775,11 +831,11 @@ pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
 // touch caller-owned callbacks or stack context after `RunSync` returns.
 struct HookRunner::AsyncInput {
   std::string hook_run_id{};
-  HookEventKind event_kind{HookEventKind::kPreToolUse};
+  // Self-contained snapshot of hook-run inputs; `cancel_token` is rebound to
+  // the session cancel token and caller callbacks are cleared.
+  HookRunRequest request{};
   config::HookDefinition def{};
-  HookCommonContext context{};
   std::string stdin_line{};
-  std::string tool_name{};
   std::string progress_tool_id{};
   std::vector<std::string> extra_env_unset{};
 };
@@ -794,7 +850,7 @@ pike::Task<void> HookRunner::RunAsyncHookTask(pike::WeakHandle<Impl> owner,
 
   HookStarted started{};
   started.hook_run_id = input.hook_run_id;
-  started.event = std::string{HookEventKindName(input.event_kind)};
+  started.event = std::string{HookEventKindName(input.request.event_kind)};
   started.tool_call_id = input.progress_tool_id;
   started.name = DefaultHookDisplayName(input.def);
   started.source = std::string{config::HookSourceName(input.def.source)};
@@ -817,8 +873,7 @@ pike::Task<void> HookRunner::RunAsyncHookTask(pike::WeakHandle<Impl> owner,
   }
 
   HookRunOutcome out = co_await RunOneHookTask(
-      owner, hook_run_id, input.event_kind, input.def, input.context,
-      std::move(input.stdin_line), input.tool_name, session_tok,
+      owner, hook_run_id, input.def, input.request, std::move(input.stdin_line),
       std::move(input.extra_env_unset));
 
   impl = owner.Get();
@@ -877,14 +932,16 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
     if (cur == nullptr || cur->shutdown) break;
     AsyncInput item{};
     item.hook_run_id = "hook_" + std::to_string(++cur->next_hook_run_seq);
-    item.event_kind = request.event_kind;
+    item.request = request;
+    item.request.cancel_token = cur->session_cancel.Token();
+    item.request.write_event_fields = {};
+    item.request.on_hook_completed = {};
+    item.request.stop_when = {};
     item.def = std::move(def);
-    item.context = request.context;
     // Call write_event_fields fresh per hook synchronously on the EventLoop
     // while the caller's frame/context is guaranteed alive (queued async
     // tasks must never invoke caller callbacks after RunSync returns).
     item.stdin_line = BuildHookStdinLine(request);
-    item.tool_name = request.matcher_subject;
     item.progress_tool_id =
         IsToolHookEvent(request.event_kind)
             ? (request.tool_call_id.has_value() ? *request.tool_call_id : "")
@@ -930,10 +987,9 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
     }
 
     std::string stdin_line = BuildHookStdinLine(request);
-    HookRunOutcome out = co_await RunOneHookTask(
-        owner, hook_run_id, request.event_kind, def, request.context,
-        std::move(stdin_line), request.matcher_subject, request.cancel_token,
-        extra_env_unset);
+    HookRunOutcome out =
+        co_await RunOneHookTask(owner, hook_run_id, def, request,
+                                std::move(stdin_line), extra_env_unset);
 
     impl = owner.Get();
     if (impl != nullptr) {
@@ -946,7 +1002,8 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
       completed.status_message = def.status_message;
       completed.status = HookCompletedStatusName(out);
       completed.duration_ms = out.duration_ms;
-      completed.entries = BuildHookCompletedEntries(out);
+      completed.entries =
+          BuildHookCompletedEntries(out, /*include_context=*/true);
       auto on_completed = impl->on_completed;
       if (on_completed) on_completed(completed);
     }
