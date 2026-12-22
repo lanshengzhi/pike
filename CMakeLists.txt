@@ -330,6 +330,7 @@ set_source_files_properties(
   tests/tools/HookAsyncPoolTest.cpp
   tests/session/HookAsyncSessionTest.cpp
   tests/session/HookPreCompactTest.cpp
+  tests/session/HookUserPromptSubmitTest.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 target_include_directories(pike_tests
