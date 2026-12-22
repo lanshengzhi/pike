@@ -183,7 +183,9 @@ class ErrorBuilder {
 template <typename T>
 class Result {
  public:
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using value_type = T;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using error_type = Error;
 
   Result()
@@ -298,7 +300,8 @@ class Result {
       : val_(std::forward<Args>(args)...), has_val_(true) {}
 
   // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
-  Result(detail::BoxedError boxed) noexcept : err_(boxed.ptr), has_val_(false) {}
+  Result(detail::BoxedError boxed) noexcept
+      : err_(boxed.ptr), has_val_(false) {}
 
   // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
   Result(ErrorBuilder&& builder) noexcept
@@ -307,7 +310,7 @@ class Result {
 
   // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
   Result(std::unexpected<Error>&& unexp)
-      : err_(detail::BoxNewError(std::move(unexp.error()))), has_val_(false) {}
+      : err_(detail::BoxNewError(std::move(unexp).error())), has_val_(false) {}
 
   // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
   Result(const std::unexpected<Error>& unexp)
@@ -397,7 +400,9 @@ class Result {
 template <>
 class Result<void> {
  public:
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using value_type = void;
+  // NOLINTNEXTLINE(readability-identifier-naming)
   using error_type = Error;
 
   constexpr Result() noexcept = default;
@@ -447,7 +452,7 @@ class Result<void> {
 
   // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
   Result(std::unexpected<Error>&& unexp)
-      : err_(detail::BoxNewError(std::move(unexp.error()))) {}
+      : err_(detail::BoxNewError(std::move(unexp).error())) {}
 
   // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
   Result(const std::unexpected<Error>& unexp)
@@ -504,40 +509,40 @@ using Status = Result<void>;
 #define PIKE_CONCAT_IMPL(a, b) a##b
 #define PIKE_CONCAT(a, b) PIKE_CONCAT_IMPL(a, b)
 
-#define PIKE_TRY(expr)                                                  \
-  do {                                                                  \
-    auto PIKE_CONCAT(_pike_try_res_, __LINE__) = (expr);                \
-    if (!PIKE_CONCAT(_pike_try_res_, __LINE__).has_value()) [[unlikely]] { \
-      return pike::detail::PropagateBoxedError(                         \
-          PIKE_CONCAT(_pike_try_res_, __LINE__).ReleaseErrorPtr(),      \
-          pike::SourceLoc::Current());                                  \
-    }                                                                   \
-  } while (false)
-
-#define PIKE_ASSIGN_OR_RETURN(lhs, ...)                                    \
-  auto PIKE_CONCAT(_pike_assign_res_, __LINE__) = (__VA_ARGS__);           \
-  if (!PIKE_CONCAT(_pike_assign_res_, __LINE__).has_value()) [[unlikely]] { \
-    return pike::detail::PropagateBoxedError(                              \
-        PIKE_CONCAT(_pike_assign_res_, __LINE__).ReleaseErrorPtr(),        \
-        pike::SourceLoc::Current());                                       \
-  }                                                                        \
-  lhs = std::move(PIKE_CONCAT(_pike_assign_res_, __LINE__)).value()
-
-#define PIKE_CO_TRY(expr)                                                  \
+#define PIKE_TRY(expr)                                                     \
   do {                                                                     \
-    auto PIKE_CONCAT(_pike_cotry_res_, __LINE__) = (expr);                 \
-    if (!PIKE_CONCAT(_pike_cotry_res_, __LINE__).has_value()) [[unlikely]] { \
-      co_return pike::detail::PropagateBoxedError(                         \
-          PIKE_CONCAT(_pike_cotry_res_, __LINE__).ReleaseErrorPtr(),       \
+    auto PIKE_CONCAT(_pike_try_res_, __LINE__) = (expr);                   \
+    if (!PIKE_CONCAT(_pike_try_res_, __LINE__).has_value()) [[unlikely]] { \
+      return pike::detail::PropagateBoxedError(                            \
+          PIKE_CONCAT(_pike_try_res_, __LINE__).ReleaseErrorPtr(),         \
           pike::SourceLoc::Current());                                     \
     }                                                                      \
   } while (false)
 
-#define PIKE_CO_ASSIGN_OR_RETURN(lhs, ...)                                   \
-  auto PIKE_CONCAT(_pike_coassign_res_, __LINE__) = (__VA_ARGS__);           \
+#define PIKE_ASSIGN_OR_RETURN(lhs, ...)                                     \
+  auto PIKE_CONCAT(_pike_assign_res_, __LINE__) = (__VA_ARGS__);            \
+  if (!PIKE_CONCAT(_pike_assign_res_, __LINE__).has_value()) [[unlikely]] { \
+    return pike::detail::PropagateBoxedError(                               \
+        PIKE_CONCAT(_pike_assign_res_, __LINE__).ReleaseErrorPtr(),         \
+        pike::SourceLoc::Current());                                        \
+  }                                                                         \
+  lhs = std::move(PIKE_CONCAT(_pike_assign_res_, __LINE__)).value()
+
+#define PIKE_CO_TRY(expr)                                                    \
+  do {                                                                       \
+    auto PIKE_CONCAT(_pike_cotry_res_, __LINE__) = (expr);                   \
+    if (!PIKE_CONCAT(_pike_cotry_res_, __LINE__).has_value()) [[unlikely]] { \
+      co_return pike::detail::PropagateBoxedError(                           \
+          PIKE_CONCAT(_pike_cotry_res_, __LINE__).ReleaseErrorPtr(),         \
+          pike::SourceLoc::Current());                                       \
+    }                                                                        \
+  } while (false)
+
+#define PIKE_CO_ASSIGN_OR_RETURN(lhs, ...)                                    \
+  auto PIKE_CONCAT(_pike_coassign_res_, __LINE__) = (__VA_ARGS__);            \
   if (!PIKE_CONCAT(_pike_coassign_res_, __LINE__).has_value()) [[unlikely]] { \
-    co_return pike::detail::PropagateBoxedError(                             \
-        PIKE_CONCAT(_pike_coassign_res_, __LINE__).ReleaseErrorPtr(),        \
-        pike::SourceLoc::Current());                                         \
-  }                                                                          \
+    co_return pike::detail::PropagateBoxedError(                              \
+        PIKE_CONCAT(_pike_coassign_res_, __LINE__).ReleaseErrorPtr(),         \
+        pike::SourceLoc::Current());                                          \
+  }                                                                           \
   lhs = std::move(PIKE_CONCAT(_pike_coassign_res_, __LINE__)).value()
