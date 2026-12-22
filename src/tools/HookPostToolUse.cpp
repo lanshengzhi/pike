@@ -1,10 +1,10 @@
+#include "HookOutcomeBlocks.hpp"
 #include "ToolPipelineImpl.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/HookOutputSpill.hpp"
 #include "pike/tools/HookRunner.hpp"
 
-#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,32 +15,6 @@
 namespace pike::tools {
 
 namespace post_hook_detail {
-
-std::string_view RouteWireName(detail::CallRoute route) noexcept {
-  switch (route) {
-    case detail::CallRoute::kDirect:
-      return "direct";
-    case detail::CallRoute::kToolCall:
-      return "tool_call";
-    case detail::CallRoute::kScript:
-      return "script";
-  }
-  return "direct";
-}
-
-void AppendBlock(std::string& content, std::string_view block) {
-  if (block.empty()) return;
-  if (!content.empty()) content.append("\n\n");
-  content.append(block);
-}
-
-std::string ValidArgumentsObjectJson(std::string_view args_json) {
-  const auto doc = pike::json::ParseDoc(args_json);
-  if (doc.has_value() && doc->Root().IsObject()) {
-    return doc->Root().AsRawJson();
-  }
-  return "{}";
-}
 
 std::optional<std::string> StructuredOutputText(
     const std::optional<std::string>& structured_json) {
@@ -89,26 +63,27 @@ std::optional<std::string> ValidStructuredObjectJson(
 
 // Applies an `updated_output` rewrite to structured JSON so neither nested
 // `script_json` nor `ToolExecutionRecord.details_json` serves unredacted
-// output or stale `spill_path` references. For nested `bash`
-// (`NestedBashResultWire` has an `output` member) the object shape is kept so
-// scripts still receive `{output, exit_code, ...}`. For dynamic structured
-// results without an `output` member, disengages `structured_json` so
-// `TakeScriptJson` falls back to the rewritten text body.
+// output or stale `spill_path` references. For fixed-shape wire structs such
+// as nested `bash` (`NestedBashResultWire` carries only metadata siblings)
+// the object shape is kept with rewritten `output`. For dynamic structured
+// results, any sibling key besides `output` (e.g. `stderr`, raw `content`)
+// could carry unrewritten secret bytes, so disengage `structured_json` and
+// let `TakeScriptJson` / `details_json` fall back to rewritten `content`.
 void ApplyRewriteToStructuredJson(std::optional<std::string>& structured_json,
                                   std::string_view rewritten, bool is_dynamic) {
   if (!structured_json.has_value()) return;
   auto parsed = pike::json::Parse(*structured_json);
-  if (!parsed.has_value()) {
-    structured_json.reset();
-    return;
-  }
-  auto* obj = parsed->AsObject();
+  auto* obj = parsed.has_value() ? parsed->AsObject() : nullptr;
   if (obj == nullptr) {
     structured_json.reset();
     return;
   }
   obj->erase("spill_path");
   if (obj->find("output") != obj->end()) {
+    if (is_dynamic && obj->size() > 1U) {
+      structured_json.reset();
+      return;
+    }
     obj->insert_or_assign("output", pike::json::Value(std::string{rewritten}));
   } else if (is_dynamic) {
     structured_json.reset();
@@ -117,7 +92,7 @@ void ApplyRewriteToStructuredJson(std::optional<std::string>& structured_json,
   std::string serialized = pike::json::Write(*parsed);
   if (!serialized.empty()) {
     structured_json = std::move(serialized);
-  } else if (is_dynamic) {
+  } else {
     structured_json.reset();
   }
 }
@@ -144,14 +119,14 @@ std::string BuildPostToolContextBlock(
     if (!o.additional_context.empty()) {
       const std::string piece = BudgetHookAdditionalContext(
           o.additional_context, o.additional_context_limit, sctx);
-      AppendBlock(joined, piece);
+      AppendHookContextPiece(joined, piece);
     }
     if (!o.feedback.empty()) {
       HookOutputSpillContext fb_sctx = sctx;
       fb_sctx.label.append("-feedback");
       const std::string fb_piece = BudgetHookAdditionalContext(
           o.feedback, o.additional_context_limit, fb_sctx);
-      AppendBlock(joined, fb_piece);
+      AppendHookContextPiece(joined, fb_piece);
     }
   }
   return WrapHookContextBlock(joined);
@@ -179,37 +154,10 @@ void ApplyFinalRewrite(ToolOutcome& outcome, const PostToolChainState& chain) {
     outcome.error_presentation = ToolErrorPresentation::kToolRenderedBody;
     outcome.error.message = chain.current_output;
   }
+  hook_blocks::SyncHookOutcomeTextBlocks(outcome);
 }
 
 }  // namespace post_hook_detail
-
-void ToolPipeline::Impl::ApplyPostToolHookContext(
-    const detail::CallContext& ctx, std::string_view call_id,
-    const std::string& context_block, ToolOutcome& outcome) {
-  if (context_block.empty()) return;
-  if (ctx.result_for == detail::ResultFor::kScript &&
-      !ctx.parent_call_id.empty()) {
-    post_tool_nested_contexts[ctx.parent_call_id].emplace_back(
-        std::string{call_id}, context_block);
-    return;
-  }
-  post_hook_detail::AppendBlock(outcome.content, context_block);
-}
-
-void ToolPipeline::Impl::DrainPostToolNestedContext(
-    std::string_view outer_call_id, std::string& out_content) {
-  const auto it = post_tool_nested_contexts.find(std::string{outer_call_id});
-  if (it == post_tool_nested_contexts.end()) return;
-  auto items = std::move(it->second);
-  post_tool_nested_contexts.erase(it);
-  std::sort(items.begin(), items.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-  std::string joined;
-  for (const auto& item : items) {
-    post_hook_detail::AppendBlock(joined, item.second);
-  }
-  post_hook_detail::AppendBlock(out_content, joined);
-}
 
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
     pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
@@ -234,7 +182,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
   hreq.matcher_subject = call.request.name;
   hreq.tool_call_id = call.request.id;
   hreq.parent_tool_call_id = ctx.parent_call_id;
-  hreq.route = std::string{post_hook_detail::RouteWireName(route)};
+  hreq.route = std::string{hook_blocks::RouteWireName(route)};
   hreq.context.session_id = ctx.bash_env.session_id;
   hreq.context.turn_id = ctx.bash_env.turn_id;
   hreq.context.cwd = impl->config.workspace_root;
@@ -253,7 +201,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
       post_hook_detail::ValidStructuredObjectJson(outcome.structured_json);
 
   const std::string tool_name = call.request.name;
-  const std::string args_json = post_hook_detail::ValidArgumentsObjectJson(
+  const std::string args_json = hook_blocks::ValidArgumentsObjectJson(
       outcome.resolved_arguments_json.value_or(call.request.arguments));
   const std::vector<std::string> target_paths = approval.target_paths;
   const bool read_only = approval.read_only;
@@ -316,7 +264,8 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
   const std::string context_block = post_hook_detail::BuildPostToolContextBlock(
       summary.outcomes, artifacts_dir, workspace_root, session_id);
   if (Impl* cur = owner.Get(); cur != nullptr) {
-    cur->ApplyPostToolHookContext(ctx, call.request.id, context_block, outcome);
+    cur->ApplyToolHookContext(ctx, call.request.id, /*is_post_tool=*/true,
+                              context_block, outcome);
   }
   co_return outcome;
 }

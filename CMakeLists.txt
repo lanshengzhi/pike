@@ -332,6 +332,7 @@ set_source_files_properties(
   tests/session/HookPreCompactTest.cpp
   tests/session/HookUserPromptSubmitTest.cpp
   tests/session/HookPostToolUseSessionTest.cpp
+  tests/session/HookContentBlocksSessionTest.cpp
   tests/frontend/SessionSpecHooksTest.cpp
   tests/frontend/SessionChannelHooksForwardingTest.cpp
   tests/cli/HooksCliOverridesE2ETest.cpp

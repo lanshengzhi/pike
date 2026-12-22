@@ -1,4 +1,5 @@
 #include "ExecutionPolicyInternal.hpp"
+#include "HookOutcomeBlocks.hpp"
 #include "ToolPipelineImpl.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -18,32 +19,6 @@
 namespace pike::tools {
 
 namespace pre_hook_detail {
-
-std::string_view RouteWireName(detail::CallRoute route) noexcept {
-  switch (route) {
-    case detail::CallRoute::kDirect:
-      return "direct";
-    case detail::CallRoute::kToolCall:
-      return "tool_call";
-    case detail::CallRoute::kScript:
-      return "script";
-  }
-  return "direct";
-}
-
-std::string ValidArgumentsObjectJson(std::string_view args_json) {
-  const auto doc = pike::json::ParseDoc(args_json);
-  if (doc.has_value() && doc->Root().IsObject()) {
-    return doc->Root().AsRawJson();
-  }
-  return "{}";
-}
-
-void AppendBlockToContent(std::string& content, std::string_view block) {
-  if (block.empty()) return;
-  if (!content.empty()) content.append("\n\n");
-  content.append(block);
-}
 
 struct ArgumentChainState {
   std::string args_json{};
@@ -65,7 +40,7 @@ std::string BuildPreToolContextBlock(
     sctx.label = o.name + "-" + o.hook_run_id;
     const std::string piece = BudgetHookAdditionalContext(
         o.additional_context, o.additional_context_limit, sctx);
-    AppendBlockToContent(joined, piece);
+    AppendHookContextPiece(joined, piece);
   }
   return WrapHookContextBlock(joined);
 }
@@ -147,32 +122,40 @@ std::expected<detail::ValidatedCall, ToolOutcome> RevalidateRewrittenCall(
 
 }  // namespace pre_hook_detail
 
-void ToolPipeline::Impl::ApplyPreToolHookContext(
-    const detail::CallContext& ctx, std::string_view call_id,
-    const std::string& context_block, ToolOutcome& outcome) {
+void ToolPipeline::Impl::ApplyToolHookContext(const detail::CallContext& ctx,
+                                              std::string_view call_id,
+                                              bool is_post_tool,
+                                              const std::string& context_block,
+                                              ToolOutcome& outcome) {
   if (context_block.empty()) return;
   if (ctx.result_for == detail::ResultFor::kScript &&
       !ctx.parent_call_id.empty()) {
-    pre_tool_nested_contexts[ctx.parent_call_id].emplace_back(
-        std::string{call_id}, context_block);
+    nested_hook_contexts[ctx.parent_call_id].push_back(NestedHookContextItem{
+        .call_id = std::string{call_id},
+        .is_post_tool = is_post_tool,
+        .block = context_block,
+    });
     return;
   }
-  pre_hook_detail::AppendBlockToContent(outcome.content, context_block);
+  hook_blocks::AppendHookTextBlock(outcome, context_block);
 }
 
-void ToolPipeline::Impl::DrainPreToolNestedContext(
-    std::string_view outer_call_id, std::string& out_content) {
-  const auto it = pre_tool_nested_contexts.find(std::string{outer_call_id});
-  if (it == pre_tool_nested_contexts.end()) return;
+void ToolPipeline::Impl::DrainNestedHookContexts(std::string_view outer_call_id,
+                                                 ToolOutcome& outcome) {
+  const auto it = nested_hook_contexts.find(std::string{outer_call_id});
+  if (it == nested_hook_contexts.end()) return;
   auto items = std::move(it->second);
-  pre_tool_nested_contexts.erase(it);
-  std::sort(items.begin(), items.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
+  nested_hook_contexts.erase(it);
+  std::stable_sort(items.begin(), items.end(),
+                   [](const auto& a, const auto& b) {
+                     if (a.call_id != b.call_id) return a.call_id < b.call_id;
+                     return a.is_post_tool < b.is_post_tool;
+                   });
   std::string joined;
   for (const auto& item : items) {
-    pre_hook_detail::AppendBlockToContent(joined, item.second);
+    AppendHookContextPiece(joined, item.block);
   }
-  pre_hook_detail::AppendBlockToContent(out_content, joined);
+  hook_blocks::AppendHookTextBlock(outcome, joined);
 }
 
 pike::Task<ToolPipeline::Impl::PreToolHookGate>
@@ -207,7 +190,7 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
   hreq.matcher_subject = call.request.name;
   hreq.tool_call_id = call.request.id;
   hreq.parent_tool_call_id = ctx.parent_call_id;
-  hreq.route = std::string{pre_hook_detail::RouteWireName(route)};
+  hreq.route = std::string{hook_blocks::RouteWireName(route)};
   hreq.context.session_id = ctx.bash_env.session_id;
   hreq.context.turn_id = ctx.bash_env.turn_id;
   hreq.context.cwd = impl->config.workspace_root;
@@ -224,7 +207,7 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
 
   const auto chain = std::make_shared<pre_hook_detail::ArgumentChainState>();
   chain->args_json =
-      pre_hook_detail::ValidArgumentsObjectJson(call.request.arguments);
+      hook_blocks::ValidArgumentsObjectJson(call.request.arguments);
   const std::string tool_name = call.request.name;
   const auto target_paths = gate.approval_request.target_paths;
   const bool read_only = gate.approval_request.read_only;

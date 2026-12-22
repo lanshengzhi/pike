@@ -308,6 +308,9 @@ void FilterContentBlocksForModel(pike::ai::ModelMessage& msg,
     }
   }
   if (!modified) {
+    // Elements were moved into `out` above; move them back so
+    // `msg.content_blocks` is not left holding moved-from (empty) blocks.
+    msg.content_blocks = std::move(out);
     return;
   }
   if (!has_media) {

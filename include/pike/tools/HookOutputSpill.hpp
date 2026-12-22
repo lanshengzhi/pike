@@ -51,4 +51,9 @@ struct HookOutputSpillContext {
 // `budgeted_text` is empty so callers can append unconditionally.
 [[nodiscard]] std::string WrapHookContextBlock(std::string_view budgeted_text);
 
+// Appends non-empty `piece` to `dest` separated by a blank line (`"\n\n"`).
+// Empty `piece` is a no-op. Shared by Lifecycle Hook context folds across
+// `pike_tools` and `pike_session`.
+void AppendHookContextPiece(std::string& dest, std::string_view piece);
+
 }  // namespace pike::tools

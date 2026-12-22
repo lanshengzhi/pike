@@ -209,4 +209,10 @@ std::string WrapHookContextBlock(std::string_view budgeted_text) {
   return out;
 }
 
+void AppendHookContextPiece(std::string& dest, std::string_view piece) {
+  if (piece.empty()) return;
+  if (!dest.empty()) dest.append("\n\n");
+  dest.append(piece);
+}
+
 }  // namespace pike::tools

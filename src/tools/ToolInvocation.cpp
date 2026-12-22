@@ -1246,8 +1246,8 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
     }
     detail::CallResult res{.outcome = std::move(out)};
     if (Impl* cur = owner.Get(); cur != nullptr) {
-      cur->ApplyPreToolHookContext(ctx, call.request.id, hook_context_block,
-                                   res.outcome);
+      cur->ApplyToolHookContext(ctx, call.request.id, /*is_post_tool=*/false,
+                                hook_context_block, res.outcome);
     }
     return res;
   };
@@ -1374,8 +1374,7 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
       break;
   }
   if (Impl* cur = owner.Get(); cur != nullptr) {
-    cur->DrainPreToolNestedContext(call.request.id, outcome.content);
-    cur->DrainPostToolNestedContext(call.request.id, outcome.content);
+    cur->DrainNestedHookContexts(call.request.id, outcome);
   }
   notify(ExecutionPhase::kFinished);
   detail::CallResult result = finish(std::move(outcome));

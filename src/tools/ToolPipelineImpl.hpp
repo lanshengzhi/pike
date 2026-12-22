@@ -167,17 +167,20 @@ struct ToolPipeline::Impl {
       pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
       detail::CallContext ctx, detail::CallRoute route,
       ToolApprovalRequest approval_request, pike::CancelToken token);
-  // Attaches a budgeted `<hook_context>` block to `outcome.content` (direct
-  // and `tool_call` routes) or accumulates it onto the enclosing outer
-  // `codemode` result for nested Script Execution calls.
-  void ApplyPreToolHookContext(const detail::CallContext& ctx,
-                               std::string_view call_id,
-                               const std::string& context_block,
+  // Attaches a budgeted `<hook_context>` block to `outcome` text (and text
+  // `content_blocks`) on direct/`tool_call` routes, or accumulates it onto the
+  // enclosing outer `codemode` result for nested Script Execution calls.
+  // Shared by `pre_tool_use` (`is_post_tool == false`) and `post_tool_use`
+  // (`is_post_tool == true`).
+  void ApplyToolHookContext(const detail::CallContext& ctx,
+                            std::string_view call_id, bool is_post_tool,
+                            const std::string& context_block,
+                            ToolOutcome& outcome);
+  // Moves and removes all nested contexts accumulated under `outer_call_id`
+  // (sorted deterministically by inner call id, pre before post per inner
+  // call) and appends them to `outcome` via `AppendHookTextBlock`.
+  void DrainNestedHookContexts(std::string_view outer_call_id,
                                ToolOutcome& outcome);
-  // Moves and removes all nested context accumulated under `outer_call_id`
-  // (sorted deterministically by inner call id) onto `out_content`.
-  void DrainPreToolNestedContext(std::string_view outer_call_id,
-                                 std::string& out_content);
   // Runs matching synchronous `post_tool_use` Lifecycle Hooks after a tool
   // body actually executed, folding `updated_output` and applying budgeted
   // `<hook_context>` context (or accumulating it for outer `codemode`).
@@ -187,18 +190,6 @@ struct ToolPipeline::Impl {
       pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
       detail::CallContext ctx, detail::CallRoute route, ToolOutcome outcome,
       pike::CancelToken token);
-  // Attaches a budgeted `<hook_context>` block to `outcome.content` (direct
-  // and `tool_call` routes) or accumulates it onto the enclosing outer
-  // `codemode` result for nested Script Execution calls.
-  void ApplyPostToolHookContext(const detail::CallContext& ctx,
-                                std::string_view call_id,
-                                const std::string& context_block,
-                                ToolOutcome& outcome);
-  // Moves and removes all nested `post_tool_use` context accumulated under
-  // `outer_call_id` (sorted deterministically by inner call id) onto
-  // `out_content`.
-  void DrainPostToolNestedContext(std::string_view outer_call_id,
-                                  std::string& out_content);
   [[nodiscard]] std::shared_ptr<HookRunner> EnsureHookRunner();
 
   void RecordObservedFile(const std::string& resolved_path);
@@ -235,13 +226,16 @@ struct ToolPipeline::Impl {
   ExecutionPolicy execution_policy{};
   std::shared_ptr<const pike::config::HooksConfig> hooks_config{};
   std::shared_ptr<HookRunner> hook_runner{};
-  // Outer `codemode` call id -> (inner call id, `<hook_context>` block)
-  // entries awaiting aggregation onto the outer `codemode` result. Only
-  // touched on the reactor `loop` (all `ExecuteCall` frames run on `loop`).
-  std::map<std::string, std::vector<std::pair<std::string, std::string>>>
-      pre_tool_nested_contexts{};
-  std::map<std::string, std::vector<std::pair<std::string, std::string>>>
-      post_tool_nested_contexts{};
+  struct NestedHookContextItem {
+    std::string call_id{};
+    bool is_post_tool{false};
+    std::string block{};
+  };
+  // Outer `codemode` call id -> nested (`pre_tool_use` and `post_tool_use`)
+  // `<hook_context>` blocks awaiting aggregation onto the outer `codemode`
+  // result. Only touched on the reactor `loop` (`ExecuteCall` frames).
+  std::map<std::string, std::vector<NestedHookContextItem>>
+      nested_hook_contexts{};
   std::vector<std::string> canonical_roots{};
   std::vector<SessionGrant> session_grants{};
   ToolPipeline::ToolApprovalHandler approval_handler{};
