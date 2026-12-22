@@ -118,6 +118,8 @@ struct HookRunOutcome {
   std::string system_message{};
   // Model context candidate consumed by `additional_context` tickets.
   std::string additional_context{};
+  // Originating hook's Output Spill token limit (`0` disables spilling).
+  std::uint64_t additional_context_limit{2500};
   // Exit-code-2 feedback on non-blocking events (e.g.
   // `post_tool_use`/`pre_compact`).
   std::string feedback{};

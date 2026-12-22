@@ -112,6 +112,8 @@ struct HookSandboxConfig {
 //   - `command[0]`: relative paths containing `/` resolved against the owning
 //     `hooks.json` directory; bare names kept for `PATH`; absolute unchanged
 //   - `timeout_ms`: per-event default when omitted (positive when explicit)
+//   - `additional_context_limit`: Output Spill token budget (default `2500`,
+//     `0` disables spilling); non-negative integer only
 //   - `on_error`: downgraded from `deny` to `warn` on
 //   `post_tool_use`/`pre_compact`
 //   - `sandbox`: kept raw (`std::optional`); resolve effective settings via
@@ -126,6 +128,7 @@ struct HookDefinition {
   std::uint64_t timeout_ms{2000};
   HookErrorPolicy on_error{HookErrorPolicy::kWarn};
   std::string status_message{};
+  std::uint64_t additional_context_limit{2500};
   std::optional<HookSandboxConfig> sandbox{};
 
   // Provenance and compiled state populated by `LoadHooksConfig` (excluded
@@ -145,6 +148,7 @@ struct HookDefinition {
         Field("timeout_ms", &T::timeout_ms, {.minimum = 1}),
         Field("on_error", &T::on_error),
         Field("status_message", &T::status_message, {.omit_empty = true}),
+        Field("additional_context_limit", &T::additional_context_limit),
         Field("sandbox", &T::sandbox),
     };
   }

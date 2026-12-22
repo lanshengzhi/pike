@@ -100,6 +100,7 @@ void WriteHookJson(
   w.Field("matcher", h.matcher);
   w.StrArrayField("command", h.command);
   w.Field("timeout_ms", h.timeout_ms);
+  w.Field("additional_context_limit", h.additional_context_limit);
   w.Field("on_error", pike::config::HookErrorPolicyName(h.on_error));
   w.Field("status_message", h.status_message);
   w.StrMapField("env", h.env);
@@ -159,8 +160,9 @@ void EmitHookText(
   EmitOut(
       pike::StrCat({"  - name=", h.name,
                     " source=", pike::config::HookSourceName(h.source),
-                    " matcher=", h.matcher,
-                    " timeout_ms=", std::to_string(h.timeout_ms),
+                    " matcher=", h.matcher, " timeout_ms=",
+                    std::to_string(h.timeout_ms), " additional_context_limit=",
+                    std::to_string(h.additional_context_limit),
                     " on_error=", pike::config::HookErrorPolicyName(h.on_error),
                     " sandbox=", sb.enabled ? "enabled" : "disabled"}),
       out);

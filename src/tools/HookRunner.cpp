@@ -116,7 +116,8 @@ std::string HookCompletedStatusName(const HookRunOutcome& o) {
   return "completed";
 }
 
-std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o) {
+std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o,
+                                                 bool include_context = true) {
   std::vector<HookEntry> entries;
   if (o.cancelled) return entries;
   if (o.hook_error && o.error_warned) {
@@ -134,6 +135,10 @@ std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o) {
   if (!o.system_message.empty()) {
     entries.push_back(
         HookEntry{.kind = "system_message", .text = o.system_message});
+  }
+  if (include_context && !o.additional_context.empty()) {
+    entries.push_back(
+        HookEntry{.kind = "context", .text = o.additional_context});
   }
   return entries;
 }
@@ -479,6 +484,7 @@ HookRunOutcome MakeCancelledHookOutcome(const config::HookDefinition& def,
   out.hook_run_id = std::move(hook_run_id);
   out.name = DefaultHookDisplayName(def);
   out.source = def.source;
+  out.additional_context_limit = def.additional_context_limit;
   out.decision = HookDecision::kPass;
   out.cancelled = true;
   out.duration_ms = duration_ms;
@@ -496,6 +502,7 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
   out.hook_run_id = std::move(hook_run_id);
   out.name = DefaultHookDisplayName(def);
   out.source = def.source;
+  out.additional_context_limit = def.additional_context_limit;
   out.exit_code = proc.exit_code;
   out.duration_ms = duration_ms;
 
@@ -871,7 +878,8 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
       completed.status_message = def.status_message;
       completed.status = HookCompletedStatusName(out);
       completed.duration_ms = out.duration_ms;
-      completed.entries = BuildHookCompletedEntries(out);
+      completed.entries =
+          BuildHookCompletedEntries(out, /*include_context=*/true);
       auto on_completed = impl->on_completed;
       if (on_completed) on_completed(completed);
     }
