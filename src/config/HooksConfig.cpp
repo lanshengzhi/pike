@@ -289,6 +289,24 @@ pike::Result<std::optional<std::uint64_t>> DecodeMaxStopContinuations(
   return value;
 }
 
+pike::Result<std::optional<HookSandboxConfig>> DecodeTopLevelSandbox(
+    pike::json::View root) {
+  const pike::json::View sandbox_view = root.Find("sandbox");
+  if (!sandbox_view) {
+    return std::optional<HookSandboxConfig>{};
+  }
+  HookSandboxConfig sandbox{};
+  const pike::Status st = pike::json::FromJson(
+      sandbox_view, sandbox,
+      {.unknown_keys = pike::json::UnknownKeyPolicy::kReject,
+       .invalid_fields = pike::json::InvalidFieldPolicy::kFail});
+  if (!st.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "invalid top-level 'sandbox': " + st.error().message);
+  }
+  return sandbox;
+}
+
 // Loads one hooks.json file. In `fail_fast` mode any missing/unreadable or
 // invalid file/entry returns an error immediately. Otherwise returns a
 // non-`valid` `HooksFileLoad` for missing or file-invalid files after recording
@@ -335,6 +353,12 @@ pike::Result<HooksFileLoad> ReadHooksFile(
     return RejectFile(fail_fast, pike::ErrorCode::kInvalidArgument, path,
                       detail, diags);
   }
+  auto sandbox_res = DecodeTopLevelSandbox(root);
+  if (!sandbox_res.has_value()) {
+    const std::string detail = sandbox_res.error().message;
+    return RejectFile(fail_fast, pike::ErrorCode::kInvalidArgument, path,
+                      detail, diags);
+  }
 
   pike::json::View events_view = root;
   const pike::json::View hooks_obj = root.Find("hooks");
@@ -373,6 +397,7 @@ pike::Result<HooksFileLoad> ReadHooksFile(
   }
 
   out.max_stop_continuations = std::move(*ms_res);
+  out.config.sandbox = std::move(*sandbox_res);
   out.valid = true;
   return out;
 }
@@ -387,9 +412,24 @@ void MergeHooksFile(HooksConfig& dst, HooksFileLoad src) {
   if (src.max_stop_continuations.has_value()) {
     dst.max_stop_continuations = *src.max_stop_continuations;
   }
+  if (src.config.sandbox.has_value()) {
+    dst.sandbox = std::move(src.config.sandbox);
+  }
 }
 
 }  // namespace hooks_cfg_detail
+
+HookSandboxConfig EffectiveHookSandbox(
+    const HookDefinition& def,
+    const std::optional<HookSandboxConfig>& top_default) {
+  if (def.sandbox.has_value()) {
+    return *def.sandbox;
+  }
+  if (top_default.has_value()) {
+    return *top_default;
+  }
+  return HookSandboxConfig{};
+}
 
 pike::Result<LoadedHooksConfig> LoadHooksConfig(
     const LoadHooksConfigOptions& options) {

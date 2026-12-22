@@ -70,8 +70,29 @@ const std::vector<pike::config::HookDefinition>& EventHooks(
   return cfg.stop;
 }
 
-void WriteHookJson(pike::json::Writer& w,
-                   const pike::config::HookDefinition& h) {
+void WriteSandboxJson(pike::json::Writer& w,
+                      const pike::config::HookSandboxConfig& sb) {
+  w.BeginObject("sandbox");
+  w.Field("enabled", sb.enabled);
+  w.Field("allow_tmp", sb.allow_tmp);
+  w.StrArrayField("writable_paths", sb.writable_paths);
+  w.Field("max_memory_bytes", sb.max_memory_bytes);
+  w.Field("max_processes", sb.max_processes);
+  w.EndObject();
+}
+
+std::string FormatSandboxSummary(const pike::config::HookSandboxConfig& sb) {
+  return pike::StrCat(
+      {"enabled=", sb.enabled ? "true" : "false",
+       " allow_tmp=", sb.allow_tmp ? "true" : "false", " writable_paths=[",
+       detail::JoinStrings(sb.writable_paths, ","),
+       "] max_memory_bytes=", std::to_string(sb.max_memory_bytes),
+       " max_processes=", std::to_string(sb.max_processes)});
+}
+
+void WriteHookJson(
+    pike::json::Writer& w, const pike::config::HookDefinition& h,
+    const std::optional<pike::config::HookSandboxConfig>& default_sandbox) {
   w.BeginObject();
   w.Field("name", h.name);
   w.Field("source", pike::config::HookSourceName(h.source));
@@ -82,6 +103,7 @@ void WriteHookJson(pike::json::Writer& w,
   w.Field("on_error", pike::config::HookErrorPolicyName(h.on_error));
   w.Field("status_message", h.status_message);
   w.StrMapField("env", h.env);
+  WriteSandboxJson(w, pike::config::EffectiveHookSandbox(h, default_sandbox));
   w.EndObject();
 }
 
@@ -97,11 +119,12 @@ int EmitHooksJson(const pike::config::HooksConfig& cfg,
   w.Field("cwd", cwd);
   w.Field("config_dir", config_dir);
   w.Field("max_stop_continuations", cfg.max_stop_continuations);
+  WriteSandboxJson(w, cfg.sandbox.value_or(pike::config::HookSandboxConfig{}));
   w.BeginObject("hooks");
   for (std::string_view ev : kEventNames) {
     w.BeginArray(ev);
     for (const auto& h : EventHooks(cfg, ev)) {
-      WriteHookJson(w, h);
+      WriteHookJson(w, h, cfg.sandbox);
     }
     w.EndArray();
   }
@@ -127,15 +150,23 @@ int EmitHooksJson(const pike::config::HooksConfig& cfg,
   return 0;
 }
 
-void EmitHookText(const pike::config::HookDefinition& h, std::string* out) {
-  EmitOut(pike::StrCat(
-              {"  - name=", h.name, " source=",
-               pike::config::HookSourceName(h.source), " matcher=", h.matcher,
-               " timeout_ms=", std::to_string(h.timeout_ms),
-               " on_error=", pike::config::HookErrorPolicyName(h.on_error)}),
-          out);
+void EmitHookText(
+    const pike::config::HookDefinition& h,
+    const std::optional<pike::config::HookSandboxConfig>& default_sandbox,
+    std::string* out) {
+  const pike::config::HookSandboxConfig sb =
+      pike::config::EffectiveHookSandbox(h, default_sandbox);
+  EmitOut(
+      pike::StrCat({"  - name=", h.name,
+                    " source=", pike::config::HookSourceName(h.source),
+                    " matcher=", h.matcher,
+                    " timeout_ms=", std::to_string(h.timeout_ms),
+                    " on_error=", pike::config::HookErrorPolicyName(h.on_error),
+                    " sandbox=", sb.enabled ? "enabled" : "disabled"}),
+      out);
   EmitOut("    command: " + detail::JoinStrings(h.command, " "), out);
   EmitOut("    source_path: " + h.source_path, out);
+  EmitOut("    sandbox: " + FormatSandboxSummary(sb), out);
   if (!h.status_message.empty()) {
     EmitOut("    status_message: " + h.status_message, out);
   }
@@ -152,6 +183,9 @@ void EmitHooksText(const pike::config::HooksConfig& cfg,
   EmitOut(
       "max_stop_continuations: " + std::to_string(cfg.max_stop_continuations),
       out);
+  EmitOut("sandbox: " + FormatSandboxSummary(cfg.sandbox.value_or(
+                            pike::config::HookSandboxConfig{})),
+          out);
   for (std::string_view ev : kEventNames) {
     const auto& hooks = EventHooks(cfg, ev);
     EmitOut("", out);
@@ -161,7 +195,7 @@ void EmitHooksText(const pike::config::HooksConfig& cfg,
       continue;
     }
     for (const auto& h : hooks) {
-      EmitHookText(h, out);
+      EmitHookText(h, cfg.sandbox, out);
     }
   }
   EmitOut("", out);

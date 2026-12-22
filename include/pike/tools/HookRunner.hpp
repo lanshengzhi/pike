@@ -176,6 +176,19 @@ struct HookRunRequest {
   // Optional per-hook early-stop predicate (e.g. `pre_tool_use` stops on
   // `kDeny` so later hooks never spawn). Cancelled runs always stop.
   std::function<bool(const HookRunOutcome&)> stop_when{};
+  // Optional top-level default sandbox settings (`HooksConfig::sandbox`)
+  // applied to hooks whose per-hook `sandbox` is unset. `pike_session`
+  // callers should copy `hooks_config.sandbox` here.
+  std::optional<config::HookSandboxConfig> default_sandbox{};
+  // Active Execution Policy writable roots `[cwd, ...extra_roots]` (or just
+  // writable `extra_roots`, never `extra_read_roots`). Used together with
+  // `context.cwd` as default writable roots when an enabled sandbox has an
+  // empty `writable_paths` list (`HookRunner` always ensures `context.cwd` is
+  // included, resolves relative entries against `context.cwd`, and
+  // de-duplicates). Fill per run from current policy roots (e.g.
+  // `impl->canonical_roots` in `ToolPipeline` or coordinator policy
+  // `extra_roots`) so mid-session `SetExecutionPolicy` never goes stale.
+  std::vector<std::string> sandbox_writable_roots{};
 };
 
 // Synchronous out-of-process Lifecycle Hook executor built on `EventLoop`,
@@ -225,9 +238,8 @@ class HookRunner {
                                                 HookRunRequest request);
   static pike::Task<HookRunOutcome> RunOneHookTask(
       pike::WeakHandle<Impl> owner, std::string hook_run_id,
-      HookEventKind event_kind, config::HookDefinition def,
-      HookCommonContext context, std::string stdin_line, std::string tool_name,
-      pike::CancelToken token, std::vector<std::string> extra_env_unset);
+      config::HookDefinition def, const HookRunRequest& request,
+      std::string stdin_line, std::vector<std::string> extra_env_unset);
 
   std::unique_ptr<Impl> impl_;
 };
