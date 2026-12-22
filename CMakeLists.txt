@@ -329,6 +329,7 @@ set_source_files_properties(
   tests/config/HooksAsyncConfigTest.cpp
   tests/tools/HookAsyncPoolTest.cpp
   tests/session/HookAsyncSessionTest.cpp
+  tests/session/HookPreCompactTest.cpp
   tests/session/HookUserPromptSubmitTest.cpp
   tests/session/HookPostToolUseSessionTest.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
