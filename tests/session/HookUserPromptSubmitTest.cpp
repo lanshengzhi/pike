@@ -1824,3 +1824,97 @@ TEST_CASE(
   CHECK(d_b->kind == "hook_context");
   CHECK(d_b->content == "<hook_context>\nCTX_FOR:steer-B\n</hook_context>");
 }
+
+TEST_CASE(
+    "Hook user_prompt_submit: async hooks never block or inject context and "
+    "still project") {
+  using namespace hook_ups_test;
+
+  UpsRig rig;
+  const std::string async_marker = rig.root.Path() + "/async-ran";
+  const std::string sync_script = WriteUpsScript(
+      rig.root.Path(), "sync-ctx.sh",
+      "cat >/dev/null\necho '{\"additional_context\":\"SYNC_ONLY_CTX\"}'\n");
+  std::string async_body =
+      "import json, sys\n"
+      "sys.stdin.read()\n"
+      "open('" +
+      async_marker +
+      "', 'w').write('ran')\n"
+      "print(json.dumps({'decision': 'deny', 'reason': 'async deny ignored', "
+      "'additional_context': 'ASYNC_MUST_NOT_INJECT', "
+      "'system_message': 'async sys message'}))\n";
+  const std::string async_script = WriteUpsScript(
+      rig.root.Path(), "async-deny.py", async_body, /*python=*/true);
+  rig.WriteUserHooks(
+      {UpsHookJson("sync-ctx", sync_script),
+       UpsHookJson("async-deny", async_script, R"({"async":true})")});
+  rig.Open({.turns = {TextTurn("async pass reply")}});
+  auto& coord = rig.C();
+  EventLoop& loop = rig.loop;
+
+  std::vector<HookStarted> started;
+  std::vector<HookCompleted> completed;
+  auto hs_sub = OnPatch<HookStarted>(
+      coord, [&](const auto& hs) { started.push_back(hs); });
+  auto hc_sub = OnPatch<HookCompleted>(
+      coord, [&](const auto& hc) { completed.push_back(hc); });
+
+  CHECK(PromptSync(loop, coord, "prompt with async guard").has_value());
+  CHECK(PumpUntil(
+      loop,
+      [&] {
+        if (!UpsPathExists(async_marker)) return false;
+        for (const auto& hc : completed) {
+          if (hc.name == "async-deny") return true;
+        }
+        return false;
+      },
+      5s));
+  hs_sub.Reset();
+  hc_sub.Reset();
+
+  const auto& snap = coord.Snapshot();
+  CHECK(snap.last_outcome == RunOutcome::kCompleted);
+  CHECK_FALSE(snap.last_prompt_dropped);
+  CHECK(UpsPathExists(async_marker));
+  CHECK(CountUpsPromptRecords(snap) == 1U);
+
+  const auto* d = FindRecord<RuntimeContextDeltaRecord>(
+      snap, [](const auto& r) { return r.kind == "hook_context"; });
+  CHECK(d != nullptr);
+  if (d != nullptr && d->record) {
+    const auto& content =
+        std::get<RuntimeContextDeltaRecord>(*d->record).content;
+    CHECK(content == "<hook_context>\nSYNC_ONLY_CTX\n</hook_context>");
+    CHECK(content.find("ASYNC_MUST_NOT_INJECT") == std::string::npos);
+  }
+
+  const auto& reqs = rig.models->Inference().RecordedRequests();
+  CHECK(reqs.size() == 1U);
+  for (const auto& req : reqs) {
+    for (const auto& m : req.messages) {
+      CHECK(m.content.find("ASYNC_MUST_NOT_INJECT") == std::string::npos);
+      CHECK(m.content.find("async deny ignored") == std::string::npos);
+      CHECK(m.content.find("async sys message") == std::string::npos);
+    }
+  }
+
+  bool saw_async_started = false;
+  std::optional<std::string> async_hook_run_id;
+  for (const auto& hs : started) {
+    if (hs.name == "async-deny") {
+      saw_async_started = true;
+      async_hook_run_id = hs.hook_run_id;
+      CHECK(hs.event == "user_prompt_submit");
+    }
+  }
+  CHECK(saw_async_started);
+  bool saw_async_completed = false;
+  for (const auto& hc : completed) {
+    if (async_hook_run_id.has_value() && hc.hook_run_id == *async_hook_run_id) {
+      saw_async_completed = true;
+    }
+  }
+  CHECK(saw_async_completed);
+}

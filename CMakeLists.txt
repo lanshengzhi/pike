@@ -326,6 +326,9 @@ set_source_files_properties(
   tests/config/HooksSandboxConfigTest.cpp
   tests/cli/HooksSandboxCommandTest.cpp
   tests/session/HookSandboxSessionTest.cpp
+  tests/config/HooksAsyncConfigTest.cpp
+  tests/tools/HookAsyncPoolTest.cpp
+  tests/session/HookAsyncSessionTest.cpp
   tests/session/HookUserPromptSubmitTest.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )

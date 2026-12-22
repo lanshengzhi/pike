@@ -754,7 +754,10 @@ TEST_CASE(
     std::from_chars(pids_text->data(), pids_text->data() + nl, gp);
     std::from_chars(pids_text->data() + nl + 1,
                     pids_text->data() + pids_text->size(), leader);
-    CHECK(ProcessGone(gp));
+    // Grandchild may receive SIGKILL from the orphan-drain path immediately
+    // before RunSync settles; allow reactor/kernel scheduling for exit.
+    CHECK(pike::test::PumpUntil(
+        loop, [&] { return ProcessGone(gp); }, std::chrono::seconds{3}));
     CHECK(ProcessGone(leader));
   }
 
