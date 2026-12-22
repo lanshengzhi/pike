@@ -1002,19 +1002,10 @@ struct SessionCoordinator::Impl::PromptRun
     req.event_kind = pike::tools::HookEventKind::kUserPromptSubmit;
     req.hooks = host->active_hooks->user_prompt_submit;
     req.matcher_subject = "";
-    req.context.session_id = std::string{host->history.session_id()};
-    req.context.turn_id = turn_id;
-    req.context.cwd = std::string{host->history.cwd()};
-    if (req.context.cwd.empty())
-      req.context.cwd = host->pipeline.WorkspaceRoot();
-    const std::string loc{host->history.session_locator()};
-    if (!loc.empty()) req.context.session_locator = loc;
-    req.context.model = host->settings.Effective().model;
-    req.context.execution_policy = host->broker.State().execution_policy.preset;
+    req.context = host->BuildHookCommonContext(turn_id);
     req.default_sandbox = host->active_hooks->sandbox;
     req.sandbox_writable_roots =
-        prompt_hook_detail::BuildHookSandboxWritableRoots(
-            req.context.cwd, host->broker.State().execution_policy.extra_roots);
+        host->BuildHookSandboxWritableRoots(req.context.cwd);
     req.cancel_token = run_cancel.Token();
     req.write_event_fields = [fields](pike::json::Writer& w) {
       prompt_hook_detail::WriteUserPromptHookFields(w, fields);
@@ -1025,6 +1016,7 @@ struct SessionCoordinator::Impl::PromptRun
 
     const std::string cwd_copy = req.context.cwd;
     const std::string sid_copy = req.context.session_id;
+    const std::string artifacts_dir_copy = host->pipeline.ArtifactsDir();
     auto runner = host->hook_runner;
     const pike::tools::HookRunSummary summary =
         co_await runner->RunSync(std::move(req));
@@ -1040,7 +1032,7 @@ struct SessionCoordinator::Impl::PromptRun
       co_return result;
     }
     co_return prompt_hook_detail::FoldUserPromptSubmitOutcomes(
-        summary.outcomes, cwd_copy, sid_copy);
+        summary.outcomes, cwd_copy, sid_copy, artifacts_dir_copy);
   }
 
   pike::Task<prompt_hook_detail::UserPromptHookFold>
@@ -1592,25 +1584,14 @@ struct SessionCoordinator::Impl::PromptRun
     stop_hook_detail::StopHookGateInput input{};
     input.hook_runner = host->hook_runner;
     input.active_hooks = host->active_hooks;
-    input.common.session_id = std::string{host->history.session_id()};
-    input.common.turn_id = turn_id;
-    input.common.cwd = std::string{host->history.cwd()};
-    if (input.common.cwd.empty()) {
-      input.common.cwd = host->pipeline.WorkspaceRoot();
-    }
-    const std::string loc{host->history.session_locator()};
-    if (!loc.empty()) input.common.session_locator = loc;
-    input.common.model = host->settings.Effective().model;
-    input.common.execution_policy =
-        host->broker.State().execution_policy.preset;
+    input.common = host->BuildHookCommonContext(turn_id);
     input.last_assistant_message = LastCommittedAssistantText(*host);
     input.stop_hook_active = stop_hook_active;
     input.stop_continuations_used = stop_continuations_used;
     input.default_sandbox = host->active_hooks->sandbox;
     input.sandbox_writable_roots =
-        prompt_hook_detail::BuildHookSandboxWritableRoots(
-            input.common.cwd,
-            host->broker.State().execution_policy.extra_roots);
+        host->BuildHookSandboxWritableRoots(input.common.cwd);
+    input.artifacts_dir = host->pipeline.ArtifactsDir();
     input.cancel_token = run_cancel.Token();
     co_return co_await stop_hook_detail::RunStopHookGate(std::move(input));
   }

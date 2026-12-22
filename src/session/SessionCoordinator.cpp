@@ -1942,18 +1942,29 @@ pike::tools::HookCommonContext SessionCoordinator::Impl::BuildHookCommonContext(
   return ctx;
 }
 
+std::vector<std::string>
+SessionCoordinator::Impl::BuildHookSandboxWritableRoots(
+    std::string_view cwd) const {
+  std::vector<std::string> roots{};
+  roots.reserve(1U + config.execution_policy.extra_roots.size());
+  if (!cwd.empty()) {
+    roots.push_back(pike::config::ResolvePath(cwd));
+  }
+  for (const auto& root : config.execution_policy.extra_roots) {
+    if (root.empty()) continue;
+    roots.push_back(pike::config::ResolvePath(root, cwd));
+  }
+  return roots;
+}
+
 void SessionCoordinator::Impl::PopulateCompactionHooks(
     CompactionRunSpec& spec, std::string_view turn_id) const {
   spec.hook_runner = hook_runner;
   spec.active_hooks = active_hooks;
   spec.hook_context = BuildHookCommonContext(turn_id);
-  const std::string& cwd = spec.hook_context.cwd;
-  spec.hook_sandbox_writable_roots.clear();
-  for (const auto& root : config.execution_policy.extra_roots) {
-    if (root.empty()) continue;
-    spec.hook_sandbox_writable_roots.push_back(
-        pike::config::ResolvePath(root, cwd));
-  }
+  spec.hook_sandbox_writable_roots =
+      BuildHookSandboxWritableRoots(spec.hook_context.cwd);
+  spec.hook_artifacts_dir = pipeline.ArtifactsDir();
 }
 
 void SessionCoordinator::Impl::SyncHooksToPipeline() {

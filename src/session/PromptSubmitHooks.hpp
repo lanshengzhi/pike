@@ -34,11 +34,9 @@ struct UserPromptHookFold {
 void WriteUserPromptHookFields(pike::json::Writer& w,
                                const UserPromptHookInput& input);
 
-[[nodiscard]] std::vector<std::string> BuildHookSandboxWritableRoots(
-    const std::string& cwd, const std::vector<std::string>& extra_roots);
-
 [[nodiscard]] UserPromptHookFold FoldUserPromptSubmitOutcomes(
     const std::vector<pike::tools::HookRunOutcome>& outcomes,
-    std::string_view cwd, std::string_view session_id);
+    std::string_view cwd, std::string_view session_id,
+    std::string_view artifacts_dir);
 
 }  // namespace pike::session::prompt_hook_detail

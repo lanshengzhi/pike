@@ -1,6 +1,5 @@
 #include "PromptSubmitHooks.hpp"
 
-#include "pike/config/AgentPaths.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/tools/HookOutputSpill.hpp"
 
@@ -34,41 +33,13 @@ void WriteUserPromptHookFields(pike::json::Writer& w,
   w.StrArrayField("invoked_skills", input.invoked_skills);
 }
 
-std::vector<std::string> BuildHookSandboxWritableRoots(
-    const std::string& cwd, const std::vector<std::string>& extra_roots) {
-  std::vector<std::string> roots;
-  roots.reserve(1U + extra_roots.size());
-  if (!cwd.empty()) roots.push_back(cwd);
-  for (const auto& r : extra_roots) {
-    roots.push_back(r);
-  }
-  return roots;
-}
-
-namespace {
-
-std::string ResolveHookSpillArtifactsDir() {
-  if (auto state_dir = pike::config::ResolveStateDir();
-      state_dir.has_value() && !state_dir->empty()) {
-    return pike::config::ArtifactsDir(*state_dir);
-  }
-  return {};
-}
-
-void AppendJoined(std::string& joined, std::string_view piece) {
-  if (piece.empty()) return;
-  if (!joined.empty()) joined.append("\n\n");
-  joined.append(piece);
-}
-
-}  // namespace
-
 UserPromptHookFold FoldUserPromptSubmitOutcomes(
     const std::vector<pike::tools::HookRunOutcome>& outcomes,
-    std::string_view cwd, std::string_view session_id) {
+    std::string_view cwd, std::string_view session_id,
+    std::string_view artifacts_dir) {
   UserPromptHookFold fold{};
   pike::tools::HookOutputSpillContext base_spill{};
-  base_spill.artifacts_dir = ResolveHookSpillArtifactsDir();
+  base_spill.artifacts_dir = std::string{artifacts_dir};
   base_spill.cwd = std::string{cwd};
   base_spill.session_id = std::string{session_id};
   base_spill.label = "user_prompt_submit";
@@ -87,7 +58,7 @@ UserPromptHookFold FoldUserPromptSubmitOutcomes(
     if (o.additional_context.empty()) continue;
     const std::string budgeted = pike::tools::BudgetHookAdditionalContext(
         o.additional_context, o.additional_context_limit, base_spill);
-    AppendJoined(joined, budgeted);
+    pike::tools::AppendHookContextPiece(joined, budgeted);
   }
   fold.context_block = pike::tools::WrapHookContextBlock(joined);
   return fold;

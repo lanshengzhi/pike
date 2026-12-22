@@ -1,6 +1,5 @@
 #include "SessionInternal.hpp"
 
-#include "pike/config/AgentPaths.hpp"
 #include "pike/session/ObservationMasking.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
@@ -2848,12 +2847,8 @@ void AppendAdditionalContext(
   }
   if (!any_context) return;
 
-  std::string artifacts_dir;
-  if (auto state_dir = pike::config::ResolveStateDir(); state_dir.has_value()) {
-    artifacts_dir = pike::config::ArtifactsDir(*state_dir);
-  }
   pike::tools::HookOutputSpillContext spill{};
-  spill.artifacts_dir = std::move(artifacts_dir);
+  spill.artifacts_dir = spec.hook_artifacts_dir;
   spill.cwd = spec.hook_context.cwd;
   spill.session_id = spec.hook_context.session_id;
   spill.label = "pre_compact";
@@ -2863,14 +2858,10 @@ void AppendAdditionalContext(
     if (o.additional_context.empty()) continue;
     const std::string piece = pike::tools::BudgetHookAdditionalContext(
         o.additional_context, o.additional_context_limit, spill);
-    if (piece.empty()) continue;
-    if (!joined.empty()) joined += "\n\n";
-    joined += piece;
+    pike::tools::AppendHookContextPiece(joined, piece);
   }
   const std::string block = pike::tools::WrapHookContextBlock(joined);
-  if (block.empty()) return;
-  if (!spec.custom_instructions.empty()) spec.custom_instructions += "\n\n";
-  spec.custom_instructions += block;
+  pike::tools::AppendHookContextPiece(spec.custom_instructions, block);
 }
 
 pike::Task<pike::Status> RunHooks(CompactionRunSpec& spec,

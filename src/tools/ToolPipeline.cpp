@@ -520,6 +520,10 @@ const std::string& ToolPipeline::WorkspaceRoot() const noexcept {
   return impl_->config.workspace_root;
 }
 
+const std::string& ToolPipeline::ArtifactsDir() const noexcept {
+  return impl_->config.artifacts_dir;
+}
+
 bool ToolPipeline::Cancel(pike::OpId batch_op) {
   if (batch_op == 0) return false;
   for (const auto& batch : impl_->active_batches) {

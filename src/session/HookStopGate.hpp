@@ -32,6 +32,8 @@ struct StopHookGateInput {
   std::uint64_t stop_continuations_used{0};
   std::optional<pike::config::HookSandboxConfig> default_sandbox{};
   std::vector<std::string> sandbox_writable_roots{};
+  // Session artifacts directory shared with ToolPipeline for Output Spill.
+  std::string artifacts_dir{};
   pike::CancelToken cancel_token{};
 };
 

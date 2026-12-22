@@ -552,6 +552,7 @@ struct CompactionRunSpec {
   std::shared_ptr<const pike::config::HooksConfig> active_hooks{};
   pike::tools::HookCommonContext hook_context{};
   std::vector<std::string> hook_sandbox_writable_roots{};
+  std::string hook_artifacts_dir{};
 };
 
 [[nodiscard]] pike::Task<pike::Result<bool>> RunCompactionCommit(
@@ -706,6 +707,8 @@ struct SessionCoordinator::Impl {
   void SyncHooksToPipeline();
   [[nodiscard]] pike::tools::HookCommonContext BuildHookCommonContext(
       std::string_view turn_id = {}) const;
+  [[nodiscard]] std::vector<std::string> BuildHookSandboxWritableRoots(
+      std::string_view cwd) const;
   void PopulateCompactionHooks(CompactionRunSpec& spec,
                                std::string_view turn_id) const;
   [[nodiscard]] RetryPolicySource LiveRetryPolicy() const;

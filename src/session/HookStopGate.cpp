@@ -1,9 +1,9 @@
 #include "HookStopGate.hpp"
 
-#include "pike/config/AgentPaths.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/tools/HookOutputSpill.hpp"
 
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -11,28 +11,15 @@ namespace pike::session::stop_hook_detail {
 
 namespace {
 
-std::string ResolveStopSpillArtifactsDir() {
-  if (auto state_dir = pike::config::ResolveStateDir();
-      state_dir.has_value() && !state_dir->empty()) {
-    return pike::config::ArtifactsDir(*state_dir);
-  }
-  return {};
-}
-
 pike::tools::HookOutputSpillContext MakeStopSpillContext(
-    std::string_view cwd, std::string_view session_id) {
+    std::string_view cwd, std::string_view session_id,
+    std::string_view artifacts_dir) {
   pike::tools::HookOutputSpillContext spill{};
-  spill.artifacts_dir = ResolveStopSpillArtifactsDir();
+  spill.artifacts_dir = std::string{artifacts_dir};
   spill.cwd = std::string{cwd};
   spill.session_id = std::string{session_id};
   spill.label = "stop";
   return spill;
-}
-
-void AppendStopPiece(std::string& joined, std::string_view piece) {
-  if (piece.empty()) return;
-  if (!joined.empty()) joined.append("\n\n");
-  joined.append(piece);
 }
 
 bool HasCancelledStopOutcome(
@@ -57,14 +44,15 @@ std::string FoldStopBlockingText(
     if (o.decision != pike::tools::HookDecision::kDeny) continue;
     any_blocked = true;
     std::string hook_text;
-    AppendStopPiece(hook_text, o.reason);
+    pike::tools::AppendHookContextPiece(hook_text, o.reason);
     if (!o.additional_context.empty()) {
-      AppendStopPiece(hook_text, pike::tools::BudgetHookAdditionalContext(
-                                     o.additional_context,
-                                     o.additional_context_limit, spill));
+      pike::tools::AppendHookContextPiece(
+          hook_text,
+          pike::tools::BudgetHookAdditionalContext(
+              o.additional_context, o.additional_context_limit, spill));
     }
     if (hook_text.empty()) hook_text = "blocked by stop hook";
-    AppendStopPiece(combined, hook_text);
+    pike::tools::AppendHookContextPiece(combined, hook_text);
   }
   return any_blocked ? combined : std::string{};
 }
@@ -148,7 +136,7 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
     co_return result;
   }
   const pike::tools::HookOutputSpillContext spill =
-      MakeStopSpillContext(cwd_copy, sid_copy);
+      MakeStopSpillContext(cwd_copy, sid_copy, input.artifacts_dir);
   std::string combined = FoldStopBlockingText(summary.outcomes, spill);
   if (combined.empty()) {
     co_return result;

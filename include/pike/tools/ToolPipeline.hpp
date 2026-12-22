@@ -442,6 +442,9 @@ class ToolPipeline {
   // Canonical workspace root resolved by construction or the latest
   // UpdateWorkspaceRoot (the raw value when it failed to resolve).
   [[nodiscard]] const std::string& WorkspaceRoot() const noexcept;
+  // Base artifacts directory used for tool and Lifecycle Hook output/context
+  // spills (from `Config::artifacts_dir`).
+  [[nodiscard]] const std::string& ArtifactsDir() const noexcept;
 
   std::size_t CancelActive();
 
