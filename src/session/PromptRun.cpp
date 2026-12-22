@@ -1,8 +1,10 @@
 #include "SessionInternal.hpp"
+#include "PromptSubmitHooks.hpp"
 
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/ContextFiles.hpp"
 #include "pike/session/ObservationMasking.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
 
 #include <algorithm>
@@ -488,10 +490,12 @@ struct SessionCoordinator::Impl::PromptRun
   using Host = SessionCoordinator::Impl;
 
   PromptRun(Host& host_ref, std::string turn_id_in,
-            UserPromptRecord prompt_record_in)
+            UserPromptRecord prompt_record_in,
+            std::string prompt_delivery_in = "normal")
       : host_handle(host_ref.lifetime.Weak()),
         turn_id(std::move(turn_id_in)),
-        prompt_record(std::move(prompt_record_in)) {}
+        prompt_record(std::move(prompt_record_in)),
+        prompt_delivery(std::move(prompt_delivery_in)) {}
 
   PromptRun(Host& host_ref, std::string turn_id_in)
       : host_handle(host_ref.lifetime.Weak()), turn_id(std::move(turn_id_in)) {}
@@ -499,6 +503,7 @@ struct SessionCoordinator::Impl::PromptRun
   pike::WeakHandle<Host> host_handle;
   std::string turn_id{};
   std::optional<ConversationRecord> prompt_record{};
+  std::string prompt_delivery{"normal"};
   std::optional<SessionGenesisRecord> pending_genesis{};
   std::vector<pike::config::SystemPromptSection> pending_genesis_sections{};
   std::optional<RuntimeContextDeltaRecord> pending_delta{};
@@ -957,27 +962,202 @@ struct SessionCoordinator::Impl::PromptRun
     co_return true;
   }
 
-  bool TryDrainQueued(Host& host, PromptDelivery delivery,
-                      pike::Status& out_err) {
-    const auto queued = host.TakeQueuedPrompts(delivery);
+  static void RequeuePromptsFront(Host& host,
+                                  const std::vector<QueuedPrompt>& items,
+                                  std::size_t from_index) {
+    if (from_index >= items.size()) {
+      return;
+    }
+    std::vector<QueuedPrompt> merged;
+    const auto& current = host.broker.State().queued_prompts;
+    merged.reserve(items.size() - from_index + current.size());
+    for (std::size_t i = from_index; i < items.size(); ++i) {
+      merged.push_back(items[i]);
+    }
+    for (const auto& q : current) {
+      merged.push_back(q);
+    }
+    host.PublishQueue(std::move(merged));
+  }
+
+  pike::Task<prompt_hook_detail::UserPromptHookFold> RunUserPromptHooks(
+      prompt_hook_detail::UserPromptHookInput fields) {
+    prompt_hook_detail::UserPromptHookFold result{};
+    Host* host = host_handle.Get();
+    if (!host || finished ||
+        !prompt_hook_detail::HasMatchingUserPromptHooks(
+            host->hook_runner.get(), host->active_hooks.get())) {
+      co_return result;
+    }
+
+    pike::tools::HookRunRequest req{};
+    req.event_kind = pike::tools::HookEventKind::kUserPromptSubmit;
+    req.hooks = host->active_hooks->user_prompt_submit;
+    req.matcher_subject = "";
+    req.context.session_id = std::string{host->history.session_id()};
+    req.context.turn_id = turn_id;
+    req.context.cwd = std::string{host->history.cwd()};
+    if (req.context.cwd.empty())
+      req.context.cwd = host->pipeline.WorkspaceRoot();
+    const std::string loc{host->history.session_locator()};
+    if (!loc.empty()) req.context.session_locator = loc;
+    req.context.model = host->settings.Effective().model;
+    req.context.execution_policy = host->broker.State().execution_policy.preset;
+    req.default_sandbox = host->active_hooks->sandbox;
+    req.sandbox_writable_roots =
+        prompt_hook_detail::BuildHookSandboxWritableRoots(
+            req.context.cwd, host->broker.State().execution_policy.extra_roots);
+    req.cancel_token = run_cancel.Token();
+    req.write_event_fields = [fields](pike::json::Writer& w) {
+      prompt_hook_detail::WriteUserPromptHookFields(w, fields);
+    };
+    req.stop_when = [](const pike::tools::HookRunOutcome& o) {
+      return o.decision == pike::tools::HookDecision::kDeny;
+    };
+
+    const std::string cwd_copy = req.context.cwd;
+    const std::string sid_copy = req.context.session_id;
+    auto runner = host->hook_runner;
+    const pike::tools::HookRunSummary summary =
+        co_await runner->RunSync(std::move(req));
+
+    host = host_handle.Get();
+    if (!host || finished) {
+      result.cancelled = true;
+      co_return result;
+    }
+    if (summary.cancelled || run_cancel.IsCancelled() ||
+        host->IsInterruptRequested()) {
+      result.cancelled = true;
+      co_return result;
+    }
+    co_return prompt_hook_detail::FoldUserPromptSubmitOutcomes(
+        summary.outcomes, cwd_copy, sid_copy);
+  }
+
+  pike::Task<prompt_hook_detail::UserPromptHookFold>
+  RunInitialPromptSubmitHook() {
+    prompt_hook_detail::UserPromptHookFold empty{};
+    const Host* host = host_handle.Get();
+    if (!host || finished || !prompt_record.has_value() ||
+        !std::holds_alternative<UserPromptRecord>(*prompt_record)) {
+      co_return empty;
+    }
+    const auto& urec = std::get<UserPromptRecord>(*prompt_record);
+    prompt_hook_detail::UserPromptHookInput fields{};
+    fields.prompt = urec.text;
+    fields.delivery = prompt_delivery;
+    fields.template_name = urec.template_name;
+    fields.invoked_skills = urec.invoked_skills;
+    co_return co_await RunUserPromptHooks(std::move(fields));
+  }
+
+  pike::Task<bool> TryDrainQueued(PromptDelivery delivery, bool& out_drained) {
+    out_drained = false;
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    const auto queued = host->TakeQueuedPrompts(delivery);
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
     if (queued.empty()) {
-      return false;
+      co_return true;
     }
-    std::vector<ConversationRecord> batch;
-    batch.reserve(queued.size());
-    for (const auto& item : queued) {
+
+    std::vector<ConversationRecord> extra;
+    extra.reserve(queued.size() * 2U);
+    std::size_t committed_items = 0;
+    const std::string delivery_name =
+        delivery == PromptDelivery::kSteer ? "steer" : "follow_up";
+
+    for (std::size_t i = 0; i < queued.size(); ++i) {
+      host = host_handle.Get();
+      if (!host || finished) {
+        co_return false;
+      }
+      if (run_cancel.IsCancelled() || host->IsInterruptRequested()) {
+        RequeuePromptsFront(*host, queued, 0);
+        host = host_handle.Get();
+        if (!host || finished) {
+          co_return false;
+        }
+        Finish(*host, pike::Fail(pike::ErrorCode::kCancelled,
+                                 "prompt run interrupted"));
+        co_return false;
+      }
+
+      const auto& item = queued[i];
       const std::string raw = item.raw_text.empty() ? item.text : item.raw_text;
-      const std::string expanded =
-          (item.text != raw) ? item.text : std::string{};
-      batch.push_back(UserPromptRecord{.text = raw,
-                                       .expanded_text = expanded,
-                                       .invoked_skills = item.invoked_skills,
-                                       .template_name = item.template_name,
-                                       .attachments = item.attachments,
-                                       .timestamp_ms = detail::NowMs()});
+      prompt_hook_detail::UserPromptHookInput fields{};
+      fields.prompt = raw;
+      fields.delivery = delivery_name;
+      fields.template_name = item.template_name;
+      fields.invoked_skills = item.invoked_skills;
+
+      auto fold = co_await RunUserPromptHooks(std::move(fields));
+      host = host_handle.Get();
+      if (!host || finished) {
+        co_return false;
+      }
+      if (fold.cancelled || run_cancel.IsCancelled() ||
+          host->IsInterruptRequested()) {
+        RequeuePromptsFront(*host, queued, 0);
+        host = host_handle.Get();
+        if (!host || finished) {
+          co_return false;
+        }
+        Finish(*host, pike::Fail(pike::ErrorCode::kCancelled,
+                                 "prompt run interrupted"));
+        co_return false;
+      }
+      if (fold.denied) {
+        // Drop the denied item permanently, restore unprocessed later items,
+        // commit already-allowed earlier items, and fail with the hook reason.
+        RequeuePromptsFront(*host, queued, i + 1U);
+        host = host_handle.Get();
+        if (!host || finished) {
+          co_return false;
+        }
+        if (!extra.empty()) {
+          if (const auto st = FlushPendingAndAppend(*host, extra); !st) {
+            Finish(*host, std::unexpected(st.error()));
+            co_return false;
+          }
+          host = host_handle.Get();
+          if (!host || finished) {
+            co_return false;
+          }
+        }
+        Finish(*host, pike::Fail(pike::ErrorCode::kPermissionDenied,
+                                 std::move(fold.reason)));
+        co_return false;
+      }
+
+      extra.emplace_back(UserPromptRecord{
+          .text = raw,
+          .expanded_text = (item.text != raw) ? item.text : std::string{},
+          .invoked_skills = item.invoked_skills,
+          .template_name = item.template_name,
+          .attachments = item.attachments,
+          .timestamp_ms = detail::NowMs()});
+      if (!fold.context_block.empty()) {
+        extra.emplace_back(
+            RuntimeContextDeltaRecord{.kind = "hook_context",
+                                      .content = std::move(fold.context_block),
+                                      .timestamp_ms = detail::NowMs()});
+      }
+      ++committed_items;
     }
-    out_err = FlushPendingAndAppend(host, batch);
-    return true;
+
+    if (const auto st = FlushPendingAndAppend(*host, extra); !st) {
+      Finish(*host, std::unexpected(st.error()));
+      co_return false;
+    }
+    out_drained = committed_items > 0;
+    co_return true;
   }
 
   void HandleStreamEvent(Host& live, const pike::ai::StreamEvent& event) {
@@ -1297,39 +1477,120 @@ struct SessionCoordinator::Impl::PromptRun
     return true;
   }
 
-  bool HandleTurnPrelude(Host& host, bool& steering_boundary) {
-    if (host.IsInterruptRequested() || run_cancel.IsCancelled()) {
-      Finish(host,
+  pike::Task<bool> HandleTurnPrelude(bool& steering_boundary) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (host->IsInterruptRequested() || run_cancel.IsCancelled()) {
+      Finish(*host,
              pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
-      return false;
+      co_return false;
     }
     if (steering_boundary) {
       steering_boundary = false;
-      pike::Status steer_st = pike::Ok();
-      if (TryDrainQueued(host, PromptDelivery::kSteer, steer_st) && !steer_st) {
-        Finish(host, std::unexpected(steer_st.error()));
-        return false;
+      bool drained = false;
+      if (!(co_await TryDrainQueued(PromptDelivery::kSteer, drained))) {
+        co_return false;
       }
     }
-    return true;
+    co_return true;
   }
 
-  bool HandleNoToolTurnAfterCompact(Host& host, pike::ai::FinishReason fr) {
-    pike::Status qst = pike::Ok();
-    if (TryDrainQueued(host, PromptDelivery::kSteer, qst) ||
-        TryDrainQueued(host, PromptDelivery::kFollowUp, qst)) {
-      if (!qst) {
-        Finish(host, std::unexpected(qst.error()));
-        return false;
+  pike::Task<bool> HandleNoToolTurnAfterCompact(pike::ai::FinishReason fr) {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    bool steer_drained = false;
+    if (!(co_await TryDrainQueued(PromptDelivery::kSteer, steer_drained))) {
+      co_return false;
+    }
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (steer_drained) {
+      co_return true;
+    }
+
+    bool follow_drained = false;
+    if (!(co_await TryDrainQueued(PromptDelivery::kFollowUp, follow_drained))) {
+      co_return false;
+    }
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (follow_drained) {
+      co_return true;
+    }
+
+    if (const auto st = FlushPendingAndAppend(*host, {}); !st) {
+      Finish(*host, std::unexpected(st.error()));
+      co_return false;
+    }
+    Finish(*host, fr);
+    co_return false;
+  }
+
+  // Runs initial `user_prompt_submit` hooks before prefix staging/commit,
+  // commits any trailing hook context delta immediately after
+  // `UserPromptRecord`, and runs the initial proactive compaction check.
+  pike::Task<bool> RunInitialPromptHookStage() {
+    Host* host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    const bool had_prior_lineage = !host->history.ActiveLineage().empty();
+    prompt_hook_detail::UserPromptHookFold hook_fold =
+        co_await RunInitialPromptSubmitHook();
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return false;
+    }
+    if (hook_fold.cancelled || run_cancel.IsCancelled() ||
+        host->IsInterruptRequested()) {
+      prompt_pending = false;
+      Finish(*host,
+             pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+      co_return false;
+    }
+    if (hook_fold.denied) {
+      prompt_pending = false;
+      Finish(*host, pike::Fail(pike::ErrorCode::kPermissionDenied,
+                               std::move(hook_fold.reason)));
+      co_return false;
+    }
+    StagePrefixRecords(*host);
+    prompt_pending = prompt_record.has_value();
+    if (!hook_fold.context_block.empty()) {
+      RuntimeContextDeltaRecord delta{
+          .kind = "hook_context",
+          .content = std::move(hook_fold.context_block),
+          .timestamp_ms = detail::NowMs()};
+      if (const auto st = Commit(*host, std::move(delta)); !st) {
+        Finish(*host, std::unexpected(st.error()));
+        co_return false;
       }
-      return true;
+      host = host_handle.Get();
+      if (!host || finished) {
+        co_return false;
+      }
     }
-    if (const auto st = FlushPendingAndAppend(host, {}); !st) {
-      Finish(host, std::unexpected(st.error()));
-      return false;
+    if (had_prior_lineage) {
+      const auto compact_st = co_await MaybeProactiveCompact();
+      host = host_handle.Get();
+      if (!host || finished) {
+        co_return false;
+      }
+      if (!compact_st) {
+        Finish(*host, std::unexpected(compact_st.error()));
+        co_return false;
+      }
+      StagePrefixRecords(*host);
     }
-    Finish(host, fr);
-    return false;
+    co_return true;
   }
 
   pike::Task<void> RunCoroutine() {
@@ -1342,27 +1603,26 @@ struct SessionCoordinator::Impl::PromptRun
     if (!host || finished) {
       co_return;
     }
-    StagePrefixRecords(*host);
-    prompt_pending = prompt_record.has_value();
-
-    if (!host->history.ActiveLineage().empty()) {
-      const auto compact_st = co_await MaybeProactiveCompact();
-      host = host_handle.Get();
-      if (!host || finished) {
-        co_return;
-      }
-      if (!compact_st) {
-        Finish(*host, std::unexpected(compact_st.error()));
-        co_return;
-      }
-      StagePrefixRecords(*host);
+    if (!(co_await RunInitialPromptHookStage())) {
+      co_return;
+    }
+    host = host_handle.Get();
+    if (!host || finished) {
+      co_return;
     }
 
     std::size_t turn = 1;
     bool steering_boundary = false;
     while (!finished) {
       host = host_handle.Get();
-      if (!host || !HandleTurnPrelude(*host, steering_boundary)) {
+      if (!host) {
+        co_return;
+      }
+      if (!(co_await HandleTurnPrelude(steering_boundary))) {
+        co_return;
+      }
+      host = host_handle.Get();
+      if (!host || finished) {
         co_return;
       }
       if (turn > 1) {
@@ -1409,7 +1669,14 @@ struct SessionCoordinator::Impl::PromptRun
           co_return;
         }
         host = host_handle.Get();
-        if (!host || finished || !HandleNoToolTurnAfterCompact(*host, fr)) {
+        if (!host || finished) {
+          co_return;
+        }
+        if (!(co_await HandleNoToolTurnAfterCompact(fr))) {
+          co_return;
+        }
+        host = host_handle.Get();
+        if (!host || finished) {
           co_return;
         }
         ++turn;
@@ -1524,9 +1791,10 @@ SessionCoordinator::Impl::ActiveRunCacheRetention() const noexcept {
 }
 
 void SessionCoordinator::Impl::StartPromptRun(std::string turn_id,
-                                              UserPromptRecord prompt_record) {
-  auto run = std::make_shared<PromptRun>(*this, std::move(turn_id),
-                                         std::move(prompt_record));
+                                              UserPromptRecord prompt_record,
+                                              std::string delivery) {
+  auto run = std::make_shared<PromptRun>(
+      *this, std::move(turn_id), std::move(prompt_record), std::move(delivery));
   active_run = run;
   run->Start();
 }
