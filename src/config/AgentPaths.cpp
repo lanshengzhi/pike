@@ -185,6 +185,12 @@ std::string UserMcpConfigPath(std::string_view d) {
 std::string ProjectMcpConfigPath(std::string_view cwd) {
   return ResolvePath("mcp.json", ProjectConfigDir(cwd));
 }
+std::string UserHooksConfigPath(std::string_view d) {
+  return ResolvePath("hooks.json", d);
+}
+std::string ProjectHooksConfigPath(std::string_view cwd) {
+  return ResolvePath("hooks.json", ProjectConfigDir(cwd));
+}
 std::string KeybindingsPath(std::string_view d) {
   return ResolvePath("keybindings.json", d);
 }

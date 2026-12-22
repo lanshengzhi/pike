@@ -1,4 +1,5 @@
 #include "TestDsl.hpp"
+#include "ToolsTestHelpers.hpp"
 #include "pike/support/Utf8.hpp"
 
 #include <fcntl.h>
@@ -43,10 +44,6 @@ ToolCallRequest Req(std::string id, std::string name, std::string args = "{}") {
   return {.id = std::move(id),
           .name = std::move(name),
           .arguments = std::move(args)};
-}
-void CheckFail(const ToolOutcome& o, ErrorCode code) {
-  CHECK_FALSE(o.success);
-  CHECK(o.error.code == code);
 }
 void CheckMode(const std::string& p, mode_t mode) {
   struct stat st{};

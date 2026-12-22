@@ -225,8 +225,8 @@ target_include_directories(pike_tools PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 target_link_libraries(pike_tools
-  PUBLIC pike_ai pike_support pike_compile_options
-  PRIVATE pike_config qjs
+  PUBLIC pike_ai pike_support pike_config pike_compile_options
+  PRIVATE qjs
 )
 pike_enable_fast_build(pike_tools STD)
 
@@ -308,6 +308,14 @@ add_executable(pike_tests
 set_source_files_properties(tests/test_main.cpp PROPERTIES
   SKIP_UNITY_BUILD_INCLUSION ON
   SKIP_PRECOMPILE_HEADERS ON
+)
+# Lifecycle Hook suites compile standalone so their addition never shifts
+# existing unity batch boundaries (which rely on shared TU using-declarations).
+set_source_files_properties(
+  tests/config/HooksConfigTest.cpp
+  tests/cli/HooksCommandTest.cpp
+  tests/session/HooksSessionTest.cpp
+  PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 target_include_directories(pike_tests
   PRIVATE

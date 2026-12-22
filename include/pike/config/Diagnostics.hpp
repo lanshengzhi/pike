@@ -24,7 +24,7 @@ struct ResourceCollision {
 struct ResourceDiagnostic {
   DiagnosticSeverity severity{DiagnosticSeverity::kWarning};
   std::string scope{};  // "settings" | "trust" | "skill" | "prompt" | "theme" |
-                        // "keybindings" | "mcp"
+                        // "keybindings" | "mcp" | "hooks" | "config"
   std::string path{};
   std::string message{};
   std::optional<ResourceCollision> collision{};

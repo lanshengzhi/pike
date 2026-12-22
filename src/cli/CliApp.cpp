@@ -540,7 +540,8 @@ std::string FormatPikeHelp() {
       "  pike generate [OPTIONS]\n"
       "  pike probe [OPTIONS]\n"
       "  pike provider <list|add|remove|login|logout|test>\n"
-      "  pike mcp <add|remove|list|login|logout>\n\n"
+      "  pike mcp <add|remove|list|login|logout>\n"
+      "  pike hooks list\n\n"
       "Options:\n"
       "  -h, --help                 Show this help message and exit\n"
       "  -v, --version              Print version and exit\n";
@@ -582,6 +583,8 @@ std::string FormatPikeHelp() {
       "test)");
   detail::AppendHelpRow(out, "mcp",
                         "Manage MCP servers (add|remove|list|login|logout)");
+  detail::AppendHelpRow(out, "hooks",
+                        "Inspect effective Lifecycle Hooks (list)");
   return out;
 }
 
@@ -621,11 +624,18 @@ Result<std::optional<CliPlan>> TryParseLeadingSubcommand(
   }
   if (i >= args.size() ||
       (args[i] != "mcp" && args[i] != "provider" && args[i] != "probe" &&
-       args[i] != "session" && args[i] != "daemon" && args[i] != "generate")) {
+       args[i] != "session" && args[i] != "daemon" && args[i] != "generate" &&
+       args[i] != "hooks")) {
     return std::optional<CliPlan>{std::nullopt};
   }
   const std::string_view sub = args[i];
   const auto tail = args.subspan(i + 1);
+  if (sub == "hooks") {
+    CliPlan plan{.action = CliAction::kHooks,
+                 .agent_dir = std::move(leading_agent_dir)};
+    plan.hooks_args.assign(tail.begin(), tail.end());
+    return std::optional<CliPlan>{std::move(plan)};
+  }
   if (sub == "mcp" || sub == "provider" || sub == "probe" || sub == "daemon" ||
       sub == "generate") {
     CliPlan plan{.action = sub == "mcp"        ? CliAction::kMcp

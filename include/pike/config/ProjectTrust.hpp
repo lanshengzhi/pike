@@ -45,7 +45,7 @@ struct ProjectTrustOption {
 
 // Returns sorted relative/canonical descriptors of project-local resources
 // gated by Project Trust (empty when none exist):
-//   - `.pike/{config.json, mcp.json, skills, prompts, themes,
+//   - `.pike/{config.json, mcp.json, hooks.json, skills, prompts, themes,
 //             SYSTEM.md, APPEND_SYSTEM.md}`
 //   - `<dir>/.agents/skills` in `cwd` or any ancestor directory, excluding
 //     `$HOME/.agents/skills` (which is always a trusted user resource).
