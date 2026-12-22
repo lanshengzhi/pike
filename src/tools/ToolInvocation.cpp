@@ -1175,12 +1175,19 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
     pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
     detail::CallContext ctx, pike::CancelToken token) {
   const bool for_script = ctx.result_for == detail::ResultFor::kScript;
+  bool arguments_rewritten = false;
+  std::string hook_context_block{};
   auto finish = [&](ToolOutcome out) {
-    if (call.is_unwrapped_tool_call &&
+    if ((arguments_rewritten || call.is_unwrapped_tool_call) &&
         !out.resolved_arguments_json.has_value()) {
       out.resolved_arguments_json = call.request.arguments;
     }
-    return detail::CallResult{.outcome = std::move(out)};
+    detail::CallResult res{.outcome = std::move(out)};
+    if (Impl* cur = owner.Get(); cur != nullptr) {
+      cur->ApplyPreToolHookContext(ctx, call.request.id, hook_context_block,
+                                   res.outcome);
+    }
+    return res;
   };
   // A script's calls are reported as progress of the script itself.
   auto notify = [&](ExecutionPhase phase) {
@@ -1237,6 +1244,11 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
     if (impl == nullptr || token.IsCancelled()) {
       co_return finish(CancelledOutcome(call.request));
     }
+    if (hook_gate.arguments_rewritten) {
+      call = std::move(hook_gate.call);
+      arguments_rewritten = true;
+    }
+    hook_context_block = std::move(hook_gate.additional_context_block);
     if (hook_gate.early_outcome.has_value()) {
       co_return finish(std::move(*hook_gate.early_outcome));
     }
@@ -1299,6 +1311,9 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
       outcome = detail::DeclinedByUserOutcome(call.request, gate.feedback);
       decline_feedback = std::move(gate.feedback);
       break;
+  }
+  if (Impl* cur = owner.Get(); cur != nullptr) {
+    cur->DrainPreToolNestedContext(call.request.id, outcome.content);
   }
   notify(ExecutionPhase::kFinished);
   detail::CallResult result = finish(std::move(outcome));

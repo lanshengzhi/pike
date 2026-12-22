@@ -319,6 +319,10 @@ set_source_files_properties(
   tests/session/HookPreToolUseSessionTest.cpp
   tests/session/HookRunnerLifecycleTest.cpp
   tests/tools/HookRunnerTest.cpp
+  tests/config/HooksContextLimitTest.cpp
+  tests/tools/HookOutputSpillTest.cpp
+  tests/session/HookPreToolRewriteTest.cpp
+  tests/session/HookPreToolContextTest.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 target_include_directories(pike_tests

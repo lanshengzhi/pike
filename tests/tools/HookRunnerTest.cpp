@@ -197,8 +197,10 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
     CHECK(
         HasEntry(log.completed[0].entries, "system_message", "auto-approved"));
     CHECK(HasEntry(log.completed[2].entries, "feedback", "blocked cmd"));
-    // additional_context context entries are #183's job, never user-only leak.
-    CHECK_FALSE(HasEntry(log.completed[0].entries, "context"));
+    // additional_context projects a context entry; system_message never does.
+    CHECK(HasEntry(log.completed[0].entries, "context", "ctx-data"));
+    CHECK_FALSE(HasEntry(log.completed[0].entries, "context", "auto-approved"));
+    CHECK_FALSE(HasEntry(log.completed[1].entries, "context"));
 
     // Project-scoped allow downgrades to pass; project ask and deny stay.
     log.started.clear();
