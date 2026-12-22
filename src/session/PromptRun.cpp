@@ -1618,8 +1618,8 @@ struct SessionCoordinator::Impl::PromptRun
   // Runs `stop` Lifecycle Hooks at clean-settle point (Steering and Follow-Up
   // queues already drained). Returns true when a blocking `stop` committed a
   // trailing context delta and the caller must continue the Prompt Run loop in
-  // the same turn_id; false means proceed to normal clean `Finish` (or abort
-  // already handled via `Finish`).
+  // the same turn_id. When false the caller re-checks `finished` (an abort may
+  // already have called `Finish`) and otherwise proceeds to clean `Finish`.
   pike::Task<bool> HandleStopGateBeforeSettle() {
     stop_hook_detail::StopHookGateResult stop_res = co_await RunStopHooks();
     Host* host = host_handle.Get();

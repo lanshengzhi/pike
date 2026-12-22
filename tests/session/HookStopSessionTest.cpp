@@ -1461,4 +1461,40 @@ TEST_CASE(
     CHECK(StopDeltaRecords(rig.C().Snapshot()).empty());
     (void)PumpUntil(rig.loop, [] { return false; }, 350ms);
   }
+
+  SUBCASE("each Prompt Run resets stop_hook_active and continuation budget") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string script =
+        WriteCountingStopScript(dir, "tworuns",
+                                "if not o['stop_hook_active']:\n"
+                                "    print(json.dumps({'decision': 'deny', "
+                                "'reason': 'round %d' % n}))\n");
+    rig.WriteHooks({StopHookJson("two-run-stop", script)});
+    rig.Open({.turns = {TextTurn("run1 t1"), TextTurn("run1 t2"),
+                        TextTurn("run2 t1"), TextTurn("run2 t2")}});
+    auto& coord = rig.C();
+
+    CHECK(PromptSync(rig.loop, coord, "run one").has_value());
+    CHECK(PromptSync(rig.loop, coord, "run two").has_value());
+
+    CHECK(rig.models->Inference().RecordedRequests().size() == 4U);
+    const auto docs = StopReadJsonl(dir + "/tworuns.jsonl");
+    REQUIRE(docs.size() == 4U);
+    if (docs.size() != 4U) return;
+    // Run 1: stop called twice (active false then true). Run 2: active resets
+    // to false, blocks once, then called with true and passes.
+    CHECK(docs[0].Root().GetBool("stop_hook_active") ==
+          std::optional<bool>{false});
+    CHECK(docs[1].Root().GetBool("stop_hook_active") ==
+          std::optional<bool>{true});
+    CHECK(docs[2].Root().GetBool("stop_hook_active") ==
+          std::optional<bool>{false});
+    CHECK(docs[3].Root().GetBool("stop_hook_active") ==
+          std::optional<bool>{true});
+    CHECK(docs[0].Root().GetString("turn_id") !=
+          docs[2].Root().GetString("turn_id"));
+    CHECK(docs[2].Root().GetString("turn_id") ==
+          docs[3].Root().GetString("turn_id"));
+  }
 }
