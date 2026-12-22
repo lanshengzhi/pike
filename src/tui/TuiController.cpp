@@ -1068,6 +1068,39 @@ std::string PendingPromptFromSnapshot(
 
 }  // namespace
 
+void TuiController::HandleHookStartedPatch(
+    const pike::session::HookStarted& p) {
+  if (!p.status_message.empty()) {
+    SetTransientStatus(p.status_message);
+  } else {
+    SetTransientStatus("hook " + p.name + " running");
+  }
+}
+
+void TuiController::HandleHookCompletedPatch(
+    const pike::session::HookCompleted& p) {
+  ClearTransientStatus();
+  for (const auto& entry : p.entries) {
+    if (entry.kind == "system_message") {
+      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+                             .title = p.name,
+                             .body = entry.text});
+    } else if (entry.kind == "warning") {
+      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+                             .title = "hook warning: " + p.name,
+                             .body = entry.text});
+    } else if (entry.kind == "error") {
+      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kError,
+                             .title = "hook error: " + p.name,
+                             .body = entry.text});
+    } else if (entry.kind == "feedback" && p.status == "blocked") {
+      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+                             .title = "hook blocked: " + p.name,
+                             .body = entry.text});
+    }
+  }
+}
+
 void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
@@ -1282,6 +1315,14 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           },
           [this](const pike::session::InteractionResolved&) {
             UpdateProgramStatus();
+            return false;
+          },
+          [this](const pike::session::HookStarted& p) {
+            HandleHookStartedPatch(p);
+            return false;
+          },
+          [this](const pike::session::HookCompleted& p) {
+            HandleHookCompletedPatch(p);
             return false;
           },
           [](const auto& p) {
@@ -2729,8 +2770,8 @@ void TuiController::RenderFrameNow() {
       .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
   FrameInput frame{.theme = &theme_};
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
-  frame.overlay = overlays_.BuildModalOverlay(
-      base_, theme_, content_w, rows, &keybindings_, caps_.hyperlinks);
+  frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows,
+                                              &keybindings_, caps_.hyperlinks);
   const std::string jump_key = FormatActionKeyLabel(
       keybindings_, "tui.alt_screen.bottom", "Ctrl+End", true);
   const std::string jump_label =

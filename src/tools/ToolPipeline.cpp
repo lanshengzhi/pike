@@ -96,6 +96,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
 
 ToolPipeline::Impl::~Impl() {
   lifetime.Invalidate();
+  if (hook_runner) hook_runner->CancelAll();
   auto batches = std::move(active_batches);
   active_batches.clear();
   for (const auto& batch : batches) {
@@ -138,8 +139,19 @@ void ToolPipeline::Impl::RecomputeAllowedRoots() {
 
 PolicyDisposition ToolPipeline::Impl::EvaluateApprovalRequest(
     const ToolApprovalRequest& request) const {
+  if (request.hook_forced) {
+    const PolicyDisposition policy_only = detail::EvaluateToolApprovalRequest(
+        execution_policy, std::span<const SessionGrant>{}, request);
+    return policy_only == PolicyDisposition::kDeny ? PolicyDisposition::kDeny
+                                                   : PolicyDisposition::kAsk;
+  }
   return detail::EvaluateToolApprovalRequest(execution_policy, session_grants,
                                              request);
+}
+
+std::shared_ptr<HookRunner> ToolPipeline::Impl::EnsureHookRunner() {
+  if (!hook_runner) hook_runner = std::make_shared<HookRunner>(loop);
+  return hook_runner;
 }
 
 const detail::ToolSpec* ToolPipeline::Impl::FindBuiltin(
@@ -485,6 +497,13 @@ void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
   impl_->execution_policy = std::move(policy);
   impl_->session_grants.clear();
   impl_->RecomputeAllowedRoots();
+}
+void ToolPipeline::SetHooksConfig(
+    std::shared_ptr<const pike::config::HooksConfig> hooks) {
+  impl_->hooks_config = std::move(hooks);
+}
+void ToolPipeline::SetHookRunner(std::shared_ptr<HookRunner> runner) {
+  impl_->hook_runner = std::move(runner);
 }
 void ToolPipeline::AddSessionGrants(std::span<const SessionGrant> grants) {
   detail::AppendUniqueSessionGrants(impl_->session_grants, grants);

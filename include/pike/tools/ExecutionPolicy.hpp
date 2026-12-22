@@ -268,6 +268,11 @@ struct ToolApprovalRequest {
   // Narrow self-describing session grants proposed for `accept_for_session`.
   std::vector<SessionGrant> proposed_session_grants{};
   std::string reason{};
+  // Internal marker set when a `pre_tool_use` Lifecycle Hook forces `ask`:
+  // bypasses `SessionGrant` and policy `allow` auto-approval, and prevents
+  // session FIFO re-evaluation from auto-accepting. Not serialized on the
+  // Host Protocol `ToolApprovalRequest` wire.
+  bool hook_forced{false};
 
   bool operator==(const ToolApprovalRequest&) const = default;
 };

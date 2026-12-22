@@ -830,10 +830,21 @@ ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
   const detail::PolicyEvaluation eval =
       detail::EvaluateToolApprovalRequestDetailed(
           impl->execution_policy, impl->session_grants, request);
-  if (eval.disposition == PolicyDisposition::kAllow) {
+  PolicyDisposition effective = eval.disposition;
+  if (request.hook_forced) {
+    const PolicyDisposition policy_only = detail::EvaluateToolApprovalRequest(
+        impl->execution_policy, std::span<const SessionGrant>{}, request);
+    if (policy_only == PolicyDisposition::kAllow) {
+      request.proposed_session_grants.clear();
+    }
+    effective = policy_only == PolicyDisposition::kDeny
+                    ? PolicyDisposition::kDeny
+                    : PolicyDisposition::kAsk;
+  }
+  if (effective == PolicyDisposition::kAllow) {
     co_return GateResult{.kind = GateOutcomeKind::kAllow};
   }
-  if (eval.disposition == PolicyDisposition::kDeny) {
+  if (effective == PolicyDisposition::kDeny) {
     co_return GateResult{
         .kind = GateOutcomeKind::kDeniedByPolicy,
         .message =
@@ -1211,6 +1222,26 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
   if (ctx.skip_unstarted.IsCancelled()) {
     co_return finish(detail::SkippedAfterDeclineOutcome(call.request));
   }
+
+  // `pre_tool_use` Lifecycle Hooks run after target resolution on the
+  // unwrapped real tool name and before Tool Approval. Pre-execution hook
+  // denials return before `kStarted` (no tool body started, no batch skip).
+  PreToolHookGate hook_gate{};
+  hook_gate.approval_request = detail::BuildApprovalRequestForCall(
+      call, impl->canonical_roots, for_script, ctx.parent_call_id);
+  if (impl->hooks_config != nullptr &&
+      !impl->hooks_config->pre_tool_use.empty()) {
+    hook_gate = co_await RunPreToolUseHooks(
+        owner, call, ctx, route, std::move(hook_gate.approval_request), token);
+    impl = owner.Get();
+    if (impl == nullptr || token.IsCancelled()) {
+      co_return finish(CancelledOutcome(call.request));
+    }
+    if (hook_gate.early_outcome.has_value()) {
+      co_return finish(std::move(*hook_gate.early_outcome));
+    }
+  }
+
   notify(ExecutionPhase::kStarted);
   impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
@@ -1230,11 +1261,14 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
         ctx.skip_unstarted.OnCancel([&gate_cancel]() { gate_cancel.Cancel(); });
   }
   const bool has_output_schema = HasOutputSchema(call);
-  GateResult gate = co_await GateAndAuthorizeCall(
-      owner,
-      detail::BuildApprovalRequestForCall(call, impl->canonical_roots,
-                                          for_script, ctx.parent_call_id),
-      gate_cancel.Token(), std::move(ctx.on_approval_wait));
+  GateResult gate{};
+  if (hook_gate.hook_allowed) {
+    gate.kind = GateOutcomeKind::kAllow;
+  } else {
+    gate = co_await GateAndAuthorizeCall(
+        owner, std::move(hook_gate.approval_request), gate_cancel.Token(),
+        std::move(ctx.on_approval_wait));
+  }
   token_reg.Reset();
   skip_reg.Reset();
 

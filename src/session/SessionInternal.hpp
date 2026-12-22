@@ -20,6 +20,7 @@
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
+#include "pike/tools/HookRunner.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
@@ -695,6 +696,7 @@ struct SessionCoordinator::Impl {
   void EnsureResourceLoader();
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
+  void SyncHooksToPipeline();
   [[nodiscard]] RetryPolicySource LiveRetryPolicy() const;
   // Publishes the current values of `changed` plus what they affect: the
   // unknown-window diagnostic and turn telemetry.
@@ -820,6 +822,8 @@ struct SessionCoordinator::Impl {
   SessionSettings settings;
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
+  std::shared_ptr<pike::tools::HookRunner> hook_runner{};
+  std::shared_ptr<const pike::config::HooksConfig> active_hooks{};
   std::vector<std::string> active_disabled_skills{};
   std::optional<pike::MediaBlobStore> media_blob_store{};
   std::unordered_map<std::string, std::string> memory_blobs{};
