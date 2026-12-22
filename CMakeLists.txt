@@ -323,6 +323,9 @@ set_source_files_properties(
   tests/tools/HookOutputSpillTest.cpp
   tests/session/HookPreToolRewriteTest.cpp
   tests/session/HookPreToolContextTest.cpp
+  tests/config/HooksSandboxConfigTest.cpp
+  tests/cli/HooksSandboxCommandTest.cpp
+  tests/session/HookSandboxSessionTest.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 target_include_directories(pike_tests

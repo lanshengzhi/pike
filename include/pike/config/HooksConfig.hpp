@@ -66,9 +66,46 @@ class HookMatcher {
   std::shared_ptr<const Impl> impl_{};
 };
 
+// Opt-in Landlock write-allowlist and rlimit sandbox settings for Lifecycle
+// Hooks (`sandbox` object in `hooks.json`, top-level or per hook).
+//   - `enabled` (default `false`): master switch. When `false`, hooks run
+//     unsandboxed and `max_memory_bytes`/`max_processes` are not applied.
+//   - `allow_tmp` (default `true`): when `enabled` is `true`, also allow
+//     writes under `/tmp` (in addition to `writable_paths` or default roots).
+//   - `writable_paths` (default `{}`): explicit Landlock write allowlist.
+//     Relative entries are resolved against the hook event `cwd` at run time.
+//     When empty and `enabled` is `true`, default roots `[cwd, ...extra_roots]`
+//     from the active Execution Policy are used. When non-empty, `cwd` is not
+//     implicitly added unless listed.
+//   - `max_memory_bytes` / `max_processes` (default `0` = unlimited): passed to
+//     `ProcDriver`'s `RLIMIT_AS` / `RLIMIT_NPROC` sandbox limits (`0` disables
+//     that limit). Only applied when `enabled` is `true`.
+struct HookSandboxConfig {
+  bool enabled{false};
+  bool allow_tmp{true};
+  std::vector<std::string> writable_paths{};
+  std::uint64_t max_memory_bytes{0};
+  std::uint64_t max_processes{0};
+
+  static constexpr auto JsonFields() noexcept {
+    using pike::json::Field;
+    using T = HookSandboxConfig;
+    return std::tuple{
+        Field("enabled", &T::enabled),
+        Field("allow_tmp", &T::allow_tmp),
+        Field("writable_paths", &T::writable_paths),
+        Field("max_memory_bytes", &T::max_memory_bytes),
+        Field("max_processes", &T::max_processes),
+    };
+  }
+
+  bool operator==(const HookSandboxConfig&) const = default;
+};
+
 // Snake_case Wire Struct for a single Lifecycle Hook entry in `hooks.json`.
 // On `hooks.json` wire input `name`, `matcher`, `env`, `timeout_ms`,
-// `on_error`, and `status_message` are optional (`command` is required).
+// `on_error`, `status_message`, and `sandbox` are optional (`command` is
+// required).
 // `LoadHooksConfig` returns resolved entries where defaults and normalization
 // have been applied and provenance + compiled matcher populated:
 //   - `name`: non-empty (defaults to basename of `command[0]`)
@@ -79,6 +116,8 @@ class HookMatcher {
 //     `0` disables spilling); non-negative integer only
 //   - `on_error`: downgraded from `deny` to `warn` on
 //   `post_tool_use`/`pre_compact`
+//   - `sandbox`: kept raw (`std::optional`); resolve effective settings via
+//     `EffectiveHookSandbox(def, cfg.sandbox)`
 //   - `source` and `source_path`: owning file scope and path
 //   - `compiled_matcher`: precompiled three-tier matcher (`Matches(target)`)
 struct HookDefinition {
@@ -90,6 +129,7 @@ struct HookDefinition {
   HookErrorPolicy on_error{HookErrorPolicy::kWarn};
   std::string status_message{};
   std::uint64_t additional_context_limit{2500};
+  std::optional<HookSandboxConfig> sandbox{};
 
   // Provenance and compiled state populated by `LoadHooksConfig` (excluded
   // from wire JSON so entries cannot spoof their own trust scope).
@@ -109,6 +149,7 @@ struct HookDefinition {
         Field("on_error", &T::on_error),
         Field("status_message", &T::status_message, {.omit_empty = true}),
         Field("additional_context_limit", &T::additional_context_limit),
+        Field("sandbox", &T::sandbox),
     };
   }
 
@@ -125,9 +166,12 @@ using LoadedHook = HookDefinition;
 // Resolved Lifecycle Hook configuration across the five v1 events in canonical
 // execution order. `LoadHooksConfig` fills each event vector in `user`-then-
 // `project` order (or solely `explicit` entries in explicit override mode).
+// `sandbox` holds the optional top-level default sandbox settings; a later
+// merged file that sets top-level `sandbox` replaces the earlier file's
+// top-level `sandbox` object.
 // This is also a Wire Struct for the flat resolved model (`pre_tool_use`, ...,
-// `max_stop_continuations`); on-disk `hooks.json` nests event arrays under the
-// top-level `"hooks"` object, which `LoadHooksConfig` reads.
+// `max_stop_continuations`, `sandbox`); on-disk `hooks.json` nests event arrays
+// under the top-level `"hooks"` object, which `LoadHooksConfig` reads.
 struct HooksConfig {
   std::vector<HookDefinition> pre_tool_use{};
   std::vector<HookDefinition> post_tool_use{};
@@ -135,6 +179,7 @@ struct HooksConfig {
   std::vector<HookDefinition> pre_compact{};
   std::vector<HookDefinition> stop{};
   std::uint64_t max_stop_continuations{3};
+  std::optional<HookSandboxConfig> sandbox{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
@@ -147,11 +192,24 @@ struct HooksConfig {
         Field("pre_compact", &T::pre_compact, {.omit_empty = true}),
         Field("stop", &T::stop, {.omit_empty = true}),
         Field("max_stop_continuations", &T::max_stop_continuations),
+        Field("sandbox", &T::sandbox),
     };
   }
 
   bool operator==(const HooksConfig&) const = default;
 };
+
+// Effective sandbox settings for one hook:
+//   1. `def.sandbox` when present (per-hook object overrides top-level as a
+//      whole unit; omitted fields inside it use `HookSandboxConfig` defaults,
+//      not top-level values).
+//   2. Otherwise `top_default` (`HooksConfig::sandbox`) when present.
+//   3. Otherwise `HookSandboxConfig{}` (`enabled: false, allow_tmp: true`).
+// `writable_paths` entries are returned as configured (relative entries are
+// resolved against the hook run's `cwd` by the runner at spawn time).
+[[nodiscard]] HookSandboxConfig EffectiveHookSandbox(
+    const HookDefinition& def,
+    const std::optional<HookSandboxConfig>& top_default = std::nullopt);
 
 struct LoadedHooksConfig {
   HooksConfig config{};
