@@ -34,7 +34,7 @@ struct RawCliOptions {
       use_theme_arg{}, list_models_search{}, session_arg{}, session_id{},
       session_dir{}, fork_arg{}, session_name{}, system_prompt_arg{},
       max_concurrency_arg{}, daemon_socket_arg{}, daemon_key_arg{},
-      codemode_mode_arg{};
+      codemode_mode_arg{}, hooks_arg{};
   std::optional<DaemonRoutingMode> explicit_daemon_mode{};
   std::vector<std::string> models_args{}, prompt_parts{};
   bool print_flag{false}, list_models_flag{false}, list_models_refresh{false},
@@ -169,6 +169,11 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
         sp ? &sp->no_tools : nullptr),
       b("--no-mcp", "", "Disable MCP server loading and tools",
         sp ? &sp->no_mcp : nullptr),
+      v("--hooks", "", "PATH",
+        "Use explicit lifecycle hooks JSON config (replaces discovery)",
+        o ? &o->hooks_arg : nullptr),
+      b("--no-hooks", "", "Disable all lifecycle hooks for this run",
+        sp ? &sp->no_hooks : nullptr),
       v("--system-prompt", "", "TEXT|FILE",
         "Override default system prompt with text or file contents",
         o ? &o->system_prompt_arg : nullptr),
@@ -258,6 +263,12 @@ Status ValidateOptions(RawCliOptions& o,
   PIKE_TRY(pike::tools::ValidateToolList(o.spec.tools));
   if (o.agent_dir && o.agent_dir->empty()) {
     return BadArg("Error: Option '--agent-dir' requires a directory");
+  }
+  if (o.hooks_arg && o.hooks_arg->empty()) {
+    return BadArg("Error: Option '--hooks' requires a value");
+  }
+  if (o.hooks_arg && o.spec.no_hooks) {
+    return BadArg("Error: --hooks cannot be combined with --no-hooks");
   }
   for (const auto& [name, val] : std::array<
            std::pair<std::string_view, const std::optional<std::string>*>, 6>{
@@ -740,6 +751,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   cli_app_detail::PopulateSessionOpenFields(o, o.spec);
   if (o.system_prompt_arg)
     o.spec.system_prompt = std::move(*o.system_prompt_arg);
+  if (o.hooks_arg) o.spec.hooks_config_path = std::move(*o.hooks_arg);
   o.spec.provider = o.provider_arg.value_or("");
   o.spec.api_key = o.api_key_arg.value_or("");
   o.spec.model = o.model_arg.value_or("");

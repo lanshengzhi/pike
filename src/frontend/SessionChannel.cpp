@@ -336,6 +336,8 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
           options.spec.additional_prompt_template_paths,
       .no_themes = options.spec.no_themes,
       .additional_theme_paths = options.spec.additional_theme_paths,
+      .no_hooks = options.spec.no_hooks,
+      .hooks_config_path = options.spec.hooks_config_path,
   };
   pike::config::ResourceLoader loader{resource_opts};
   PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot initial_resources,
@@ -442,6 +444,8 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   session_config.execution_policy = options.spec.execution_policy.value_or(
       pike::tools::ExecutionPolicy::FullAccess());
   session_config.allow_interactions = options.spec.allow_interactions;
+  session_config.no_hooks = options.spec.no_hooks;
+  session_config.hooks_config_path = options.spec.hooks_config_path;
 
   const bool offline = impl->model_runtime->Catalog().IsOffline();
   PIKE_ASSIGN_OR_RETURN(impl->offload_pool,

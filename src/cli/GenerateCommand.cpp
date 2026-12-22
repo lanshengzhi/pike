@@ -834,6 +834,7 @@ pike::frontend::SessionChannel::Options BuildInvestigateChannelOptions(
   spec.allow_interactions = false;
   spec.no_context_files = true;
   spec.no_skills = true;
+  spec.no_hooks = true;
   spec.no_prompt_templates = true;
   spec.no_themes = true;
   spec.project_trust_override = false;
