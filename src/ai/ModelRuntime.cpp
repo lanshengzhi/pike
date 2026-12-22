@@ -1216,7 +1216,7 @@ struct ModelRuntime::Impl {
         .provider_name = resolved.provider,
         .base_url = route->stored_oauth.has_value() &&
                             IsOpenAiCodexOAuthCredential(*route->stored_oauth)
-                        ? "https://chatgpt.com/backend-api"
+                        ? "https://chatgpt.com/backend-api/codex"
                         : (route->base_url.empty()
                                ? std::string{DefaultBaseUrlForProtocol(
                                      *route->protocol)}
