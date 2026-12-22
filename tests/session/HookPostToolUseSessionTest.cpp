@@ -1,7 +1,6 @@
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
 #include "pike/ai/ModelRuntime.hpp"
-#include "pike/cli/HooksCommand.hpp"
 #include "pike/config/HooksConfig.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -319,8 +318,8 @@ struct PostToolEnv {
 }  // namespace hook_post_tool_test
 
 TEST_CASE(
-    "Hook post_tool_use: config defaults 5000ms warn, on_error deny downgrade "
-    "and hooks list") {
+    "Hook post_tool_use: config defaults 5000ms warn and on_error deny "
+    "downgrade") {
   using namespace hook_post_tool_test;
   TempDir dir;
   const std::string ws = dir.Path() + "/ws";
@@ -345,29 +344,6 @@ TEST_CASE(
   CHECK(loaded->config.post_tool_use[1].on_error ==
         pike::config::HookErrorPolicy::kWarn);
   CHECK_FALSE(loaded->diagnostics.empty());
-
-  std::string out, err;
-  const std::vector<std::string_view> json_args{"list", "--json"};
-  REQUIRE(pike::cli::RunHooksCommand(json_args, ws, cfg, &out, &err) == 0);
-  auto doc = pike::json::ParseDoc(out);
-  REQUIRE(doc.has_value());
-  const auto post = doc->Root().Find("hooks").Find("post_tool_use");
-  REQUIRE(post.IsArray());
-  REQUIRE(post.Size() == 2U);
-  CHECK(post.At(0).GetUint64("timeout_ms") ==
-        std::optional<std::uint64_t>{5000U});
-  CHECK(post.At(0).GetString("on_error") ==
-        std::optional<std::string_view>{"warn"});
-  CHECK(post.At(1).GetString("on_error") ==
-        std::optional<std::string_view>{"warn"});
-  const auto diags = doc->Root().Find("diagnostics");
-  REQUIRE(diags.IsArray());
-  CHECK(diags.Size() >= 1U);
-
-  out.clear();
-  const std::vector<std::string_view> text_args{"list"};
-  REQUIRE(pike::cli::RunHooksCommand(text_args, ws, cfg, &out, &err) == 0);
-  CHECK(out.find("timeout_ms=5000") != std::string::npos);
 }
 
 TEST_CASE(

@@ -219,6 +219,16 @@ TEST_CASE("HooksCommand: RunHooksCommand JSON, text, trust, and diagnostics") {
     CHECK(RequireArray(RequireField(doc, "hooks"), "pre_tool_use").empty());
   }
 
+  SUBCASE("explicit --hooks fail-fast surfaces exit 1 on malformed async") {
+    const std::string bad = env.Root() + "/bad-async-hooks.json";
+    WriteFileWithParents(
+        bad,
+        R"({"hooks":{"pre_tool_use":[{"name":"bad","command":["x"],"async":123}]}})");
+    std::string out, err;
+    CHECK(run({"list", "--json", "--hooks", bad}, &out, &err) == 1);
+    CheckContainsAll(err, {"async"});
+  }
+
   SUBCASE("help and usage errors follow exit code conventions") {
     std::string out, err;
     CHECK(run({}, &out, &err) == 0);

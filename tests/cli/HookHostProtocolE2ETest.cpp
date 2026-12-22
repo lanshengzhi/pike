@@ -6,7 +6,9 @@
 #include "TestUtils.hpp"
 #include "pike/cli/HostProtocol.hpp"
 #include "pike/config/ProjectTrust.hpp"
+#include "pike/session/ReadModel.hpp"
 #include "pike/support/Json.hpp"
+#include "pike/tools/HookRunner.hpp"
 
 #include <sys/stat.h>
 
@@ -273,4 +275,135 @@ TEST_CASE(
   }
   CHECK(nd_started == 1U);
   CHECK(nd_completed == 1U);
+}
+
+TEST_CASE(
+    "Hooks Host Protocol: EncodeHostPatchEvent unit encodes hook fields") {
+  using namespace pike;
+  using namespace pike::session;
+  using namespace pike::test;
+
+  auto entry = [](std::string kind, std::string text) {
+    return pike::tools::HookEntry{.kind = std::move(kind),
+                                  .text = std::move(text)};
+  };
+
+  pike::tools::HookStarted started{};
+  started.hook_run_id = "hook_7";
+  started.event = "pre_tool_use";
+  started.tool_call_id = "tc-99";
+  started.name = "guard-bash";
+  started.source = "user";
+  started.status_message = "Running safety guard";
+  started.status = "running";
+  started.duration_ms = 0;
+  started.entries = {entry("context", "initial")};
+
+  const std::string s_line =
+      EncodeHostPatchEvent(ReadModelPatch{.revision = 11, .payload = started});
+  AssertJsonLineSnakeCase(s_line);
+  {
+    const auto doc = json::ParseDoc(s_line);
+    REQUIRE(doc.has_value());
+    const auto root = doc->Root();
+    CHECK(root.GetString("type") == std::optional<std::string_view>{"event"});
+    CHECK(root.GetString("event") == std::optional<std::string_view>{"patch"});
+    CHECK(root.GetUint64("revision") == std::optional<std::uint64_t>{11});
+    const auto patch = root.Find("patch");
+    REQUIRE(patch.IsObject());
+    CHECK(patch.GetString("kind") ==
+          std::optional<std::string_view>{"hook_started"});
+    CHECK(patch.GetString("hook_run_id") ==
+          std::optional<std::string_view>{"hook_7"});
+    CHECK(patch.GetString("event") ==
+          std::optional<std::string_view>{"pre_tool_use"});
+    CHECK(patch.GetString("tool_call_id") ==
+          std::optional<std::string_view>{"tc-99"});
+    CHECK(patch.GetString("name") ==
+          std::optional<std::string_view>{"guard-bash"});
+    CHECK(patch.GetString("source") == std::optional<std::string_view>{"user"});
+    CHECK(patch.GetString("status_message") ==
+          std::optional<std::string_view>{"Running safety guard"});
+    CHECK(patch.GetString("status") ==
+          std::optional<std::string_view>{"running"});
+    CHECK(patch.GetUint64("duration_ms") == std::optional<std::uint64_t>{0});
+    const auto entries = patch.Find("entries");
+    REQUIRE(entries.IsArray());
+    REQUIRE(entries.Size() == 1U);
+    CHECK(entries.At(0).GetString("kind") ==
+          std::optional<std::string_view>{"context"});
+    CHECK(entries.At(0).GetString("text") ==
+          std::optional<std::string_view>{"initial"});
+  }
+
+  pike::tools::HookCompleted completed{};
+  completed.hook_run_id = "hook_7";
+  completed.event = "pre_tool_use";
+  completed.tool_call_id = "tc-99";
+  completed.name = "guard-bash";
+  completed.source = "user";
+  completed.status = "blocked";
+  completed.duration_ms = 42;
+  completed.entries = {
+      entry("context", "ctx body"),
+      entry("feedback", "do not force push"),
+      entry("system_message", "guard blocked push"),
+      entry("warning", "minor warning"),
+      entry("error", "hard error"),
+  };
+  const std::string c_line = EncodeHostPatchEvent(
+      ReadModelPatch{.revision = 12, .payload = completed});
+  AssertJsonLineSnakeCase(c_line);
+  {
+    const auto doc = json::ParseDoc(c_line);
+    REQUIRE(doc.has_value());
+    const auto patch = doc->Root().Find("patch");
+    REQUIRE(patch.IsObject());
+    CHECK(patch.GetString("kind") ==
+          std::optional<std::string_view>{"hook_completed"});
+    CHECK(patch.GetString("hook_run_id") ==
+          std::optional<std::string_view>{"hook_7"});
+    CHECK(patch.GetString("status") ==
+          std::optional<std::string_view>{"blocked"});
+    CHECK(patch.GetUint64("duration_ms") == std::optional<std::uint64_t>{42});
+    const auto entries = patch.Find("entries");
+    REQUIRE(entries.IsArray());
+    REQUIRE(entries.Size() == 5U);
+    const std::vector<std::string_view> expected_kinds{
+        "context", "feedback", "system_message", "warning", "error"};
+    const std::vector<std::string_view> expected_texts{
+        "ctx body", "do not force push", "guard blocked push", "minor warning",
+        "hard error"};
+    for (std::size_t i = 0; i < expected_kinds.size(); ++i) {
+      CAPTURE(i);
+      CHECK(entries.At(i).GetString("kind") ==
+            std::optional<std::string_view>{expected_kinds[i]});
+      CHECK(entries.At(i).GetString("text") ==
+            std::optional<std::string_view>{expected_texts[i]});
+    }
+  }
+
+  pike::tools::HookCompleted compact{};
+  compact.hook_run_id = "hook_8";
+  compact.event = "stop";
+  compact.name = "stop-gate";
+  compact.source = "project";
+  compact.status = "completed";
+  compact.duration_ms = 3;
+  const std::string compact_line =
+      EncodeHostPatchEvent(ReadModelPatch{.revision = 13, .payload = compact});
+  AssertJsonLineSnakeCase(compact_line);
+  {
+    const auto doc = json::ParseDoc(compact_line);
+    REQUIRE(doc.has_value());
+    const auto patch = doc->Root().Find("patch");
+    REQUIRE(patch.IsObject());
+    CHECK(!patch.Find("tool_call_id"));
+    CHECK(!patch.Find("status_message"));
+    CHECK(patch.Find("entries").IsArray());
+    CHECK(patch.GetString("source") ==
+          std::optional<std::string_view>{"project"});
+    CHECK(patch.GetString("status") ==
+          std::optional<std::string_view>{"completed"});
+  }
 }

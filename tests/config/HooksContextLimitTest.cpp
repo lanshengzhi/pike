@@ -1,13 +1,9 @@
 #include "TestUtils.hpp"
-#include "pike/cli/HooksCommand.hpp"
 #include "pike/config/HooksConfig.hpp"
-#include "pike/support/Json.hpp"
 
 #include <doctest/doctest.h>
 
-#include <optional>
 #include <string>
-#include <vector>
 
 namespace hooks_ctx_limit_test {
 
@@ -100,40 +96,4 @@ TEST_CASE(
   auto loaded = pike::config::LoadHooksConfig(opts);
   REQUIRE_FALSE(loaded.has_value());
   CHECK(loaded.error().code == pike::ErrorCode::kInvalidArgument);
-}
-
-TEST_CASE(
-    "Hooks additional_context_limit: pike hooks list JSON and text surface "
-    "the limit") {
-  using namespace pike::test;
-  TempDir dir;
-  const std::string ws = dir.Path() + "/ws";
-  const std::string cfg = dir.Path() + "/cfg";
-  WriteFileWithParents(
-      cfg + "/hooks.json",
-      R"({"hooks":{"pre_tool_use":[)"
-      R"({"name":"def-hook","command":["h1"]},)"
-      R"({"name":"zero-hook","command":["h2"],"additional_context_limit":0})"
-      R"(]}})");
-
-  std::string out, err;
-  const std::vector<std::string_view> json_args{"list", "--json"};
-  REQUIRE(pike::cli::RunHooksCommand(json_args, ws, cfg, &out, &err) == 0);
-  CHECK(err.empty());
-
-  auto doc = pike::json::ParseDoc(out);
-  REQUIRE(doc.has_value());
-  const auto pre = doc->Root().Find("hooks").Find("pre_tool_use");
-  REQUIRE(pre.IsArray());
-  REQUIRE(pre.Size() == 2U);
-  CHECK(pre.At(0).GetUint64("additional_context_limit") ==
-        std::optional<std::uint64_t>{2500U});
-  CHECK(pre.At(1).GetUint64("additional_context_limit") ==
-        std::optional<std::uint64_t>{0U});
-
-  out.clear();
-  const std::vector<std::string_view> text_args{"list"};
-  REQUIRE(pike::cli::RunHooksCommand(text_args, ws, cfg, &out, &err) == 0);
-  CHECK(out.find("additional_context_limit=2500") != std::string::npos);
-  CHECK(out.find("additional_context_limit=0") != std::string::npos);
 }

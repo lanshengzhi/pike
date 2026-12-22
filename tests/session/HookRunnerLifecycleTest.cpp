@@ -1,12 +1,9 @@
-#include "HostClient.hpp"
-#include "JsonTestHelpers.hpp"
 #include "MockProviderEnvironment.hpp"
 #include "ProcTestHelpers.hpp"
 #include "PikeE2ERunner.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
 #include "pike/ai/ModelRuntime.hpp"
-#include "pike/cli/HostProtocol.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/frontend/SessionChannel.hpp"
@@ -925,79 +922,6 @@ TEST_CASE(
   // Session Genesis remained frozen across all reloads and trust flips.
   CHECK(GenesisOf(ch->Snapshot()) == genesis_before);
   VerifyPatchesMatchSnapshot(rec, ch->Snapshot());
-}
-
-TEST_CASE(
-    "HookLifecycle: Host Protocol projects HookStarted and HookCompleted "
-    "frames") {
-  using namespace hook_life_test;
-  TempDir dir;
-  const std::string ws = dir.Path() + "/ws", cfg = dir.Path() + "/cfg";
-  const std::string sse_dir = dir.Path() + "/sse";
-  CreateDirectories(ws);
-  CreateDirectories(sse_dir);
-
-  sse::WriteTurns(sse_dir,
-                  std::vector<std::string>{
-                      sse::BashTurn("hb", R"({"command":"echo host-wire"})"),
-                      sse::ChatTurn("host done")});
-
-  const std::string guard_s =
-      WriteScript(dir.Path(), "host_guard.sh", "exit 0\n");
-  WriteFileWithParents(
-      cfg + "/hooks.json",
-      PreToolHooksBody({MakeHookJson("host-guard", guard_s, "bash", {}, {},
-                                     "guard label")}));
-
-  EventLoop loop;
-  pike::test::HostTestClient client{loop};
-  const std::vector<std::string> env = {
-      "PIKE_MOCK_SSE_DIR=" + sse_dir,
-      "PIKE_CONFIG_DIR=" + cfg,
-      "PIKE_SESSION_DIR=" + dir.Path() + "/sessions",
-  };
-  REQUIRE(client.SpawnStdio({"--mode", "host", "--no-session", "--no-mcp",
-                             "--provider", "mock", "--model", "mock/mock-a"},
-                            env, ws));
-  client.SendRequest("init", "initialize", [](pike::json::Writer& w) {
-    w.Field("protocol_version", pike::cli::kHostProtocolVersion);
-  });
-  REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
-  (void)client.WaitEvent("snapshot");
-
-  client.SendRequest("p1", "submit_prompt",
-                     [](pike::json::Writer& w) { w.Field("prompt", "go"); });
-  std::vector<std::string> skipped;
-  const std::string started_line = client.WaitPatch("hook_started", &skipped);
-  const std::string completed_line =
-      client.WaitPatch("hook_completed", &skipped);
-  (void)client.WaitPatch("run_finished", &skipped);
-  client.Close();
-
-  pike::test::AssertJsonLineSnakeCase(started_line);
-  pike::test::AssertJsonLineSnakeCase(completed_line);
-  const auto s_doc = pike::json::ParseDoc(started_line);
-  const auto c_doc = pike::json::ParseDoc(completed_line);
-  REQUIRE(s_doc.has_value());
-  REQUIRE(c_doc.has_value());
-  const auto sp = s_doc->Root().Find("patch");
-  const auto cp = c_doc->Root().Find("patch");
-  CHECK(sp.GetString("kind") ==
-        std::optional<std::string_view>{"hook_started"});
-  CHECK(cp.GetString("kind") ==
-        std::optional<std::string_view>{"hook_completed"});
-  const auto run_id = sp.GetString("hook_run_id");
-  CHECK(run_id.has_value());
-  CHECK(run_id == cp.GetString("hook_run_id"));
-  CHECK(sp.GetString("status") == std::optional<std::string_view>{"running"});
-  CHECK(cp.GetString("status") == std::optional<std::string_view>{"completed"});
-  CHECK(sp.GetString("name") == std::optional<std::string_view>{"host-guard"});
-  CHECK(sp.GetString("status_message") ==
-        std::optional<std::string_view>{"guard label"});
-  CHECK(sp.GetString("tool_call_id") == std::optional<std::string_view>{"hb"});
-  CHECK(sp.GetString("source") == std::optional<std::string_view>{"user"});
-  CHECK(cp.Find("entries").IsArray());
-  CHECK(cp.GetUint64("duration_ms").has_value());
 }
 
 TEST_CASE(

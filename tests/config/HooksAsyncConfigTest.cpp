@@ -1,11 +1,7 @@
-#include "HostClient.hpp"
-#include "JsonTestHelpers.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
-#include "pike/cli/HooksCommand.hpp"
 #include "pike/config/HooksConfig.hpp"
 #include "pike/config/ProjectTrust.hpp"
-#include "pike/support/Json.hpp"
 #include "pike/support/Result.hpp"
 
 #include <doctest/doctest.h>
@@ -39,13 +35,6 @@ std::size_t CountHookWarnings(
     }
   }
   return count;
-}
-
-std::string_view FieldStr(const pike::json::Value& obj, std::string_view key) {
-  const auto& v = RequireField(obj, key);
-  const auto* s = v.AsString();
-  REQUIRE(s != nullptr);
-  return std::string_view{*s};
 }
 
 }  // namespace hooks_async_cfg_test
@@ -152,59 +141,5 @@ TEST_CASE(
     CHECK(cfg.user_prompt_submit[0].is_async);
     CHECK(cfg.pre_compact[0].is_async);
     CHECK(cfg.stop[0].is_async);
-  }
-}
-
-TEST_CASE("HooksConfig async field surfaces in pike hooks list JSON and text") {
-  using namespace hooks_async_cfg_test;
-
-  TempDir root{};
-  const std::string ws = root.Path() + "/ws";
-  const std::string cdir = root.Path() + "/cfg";
-  CreateDirectories(ws);
-  CreateDirectories(cdir);
-  WriteFile(cdir + "/hooks.json",
-            R"({"hooks":{"pre_tool_use":[)"
-            R"({"name":"sync-guard","command":["guard"]},)"
-            R"({"name":"async-audit","command":["audit"],"async":true})"
-            R"(]}})");
-
-  SUBCASE("JSON output has snake_case async boolean per hook") {
-    std::string out, err;
-    const std::vector<std::string_view> args{"list", "--json"};
-    const int rc = pike::cli::RunHooksCommand(args, ws, cdir, &out, &err);
-    REQUIRE(rc == 0);
-    CHECK(err.empty());
-    AssertJsonLineSnakeCase(out);
-    const auto doc = ParseJson(out);
-    const auto& groups = RequireField(doc, "hooks");
-    const auto& pre = RequireArray(groups, "pre_tool_use", 2);
-    CHECK(FieldStr(pre[0], "name") == "sync-guard");
-    CHECK(RequireField(pre[0], "async").AsBool() == false);
-    CHECK(FieldStr(pre[1], "name") == "async-audit");
-    CHECK(RequireField(pre[1], "async").AsBool() == true);
-  }
-
-  SUBCASE("human-readable list shows async true/false per hook") {
-    std::string out, err;
-    const std::vector<std::string_view> args{"list"};
-    const int rc = pike::cli::RunHooksCommand(args, ws, cdir, &out, &err);
-    REQUIRE(rc == 0);
-    CHECK(err.empty());
-    CheckHas(out, "async=false");
-    CheckHas(out, "async=true");
-  }
-
-  SUBCASE("explicit --hooks fail-fast surfaces non-zero exit on bad async") {
-    const std::string explicit_path = root.Path() + "/bad-hooks.json";
-    WriteFile(explicit_path, R"({"hooks":{"pre_tool_use":[)"
-                             R"({"name":"bad","command":["x"],"async":123})"
-                             R"(]}})");
-    std::string out, err;
-    const std::vector<std::string_view> args{"list", "--json", "--hooks",
-                                             explicit_path};
-    const int rc = pike::cli::RunHooksCommand(args, ws, cdir, &out, &err);
-    CHECK(rc == 1);
-    CheckHas(err, "async");
   }
 }
