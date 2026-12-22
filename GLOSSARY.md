@@ -32,6 +32,10 @@ _Avoid_: Plugin, extension module
 A reusable Markdown prompt exposed as a slash command that expands with positional arguments when invoked.
 _Avoid_: Macro, canned message
 
+**Lifecycle Hook**:
+An out-of-process, non-interactive command configured at user or **Project Trust**-gated project scope that observes or intercepts **Headless Core** lifecycle events without mutating **Session Genesis** or letting project-scoped rules relax **Execution Policy**.
+_Avoid_: callback hook, plugin, extension script, tool hook
+
 ### Conversation, Context, and Inference
 
 **Conversation Record**:
