@@ -130,6 +130,10 @@ struct HookRunOutcome {
   bool hook_error{false};
   bool error_warned{false};
   std::string error_detail{};
+  // Non-fatal warning surfaced as a `"warning"` HookCompleted entry while
+  // status stays `"completed"` (e.g. unsupported `deny` or exit-2 on
+  // `pre_compact`, which never blocks compaction).
+  std::string warning_message{};
   bool timed_out{false};
   bool cancelled{false};
   int exit_code{-1};

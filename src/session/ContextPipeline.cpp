@@ -1,11 +1,13 @@
 #include "SessionInternal.hpp"
 
+#include "pike/config/AgentPaths.hpp"
 #include "pike/session/ObservationMasking.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/Sha256.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/tools/HookOutputSpill.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2810,6 +2812,94 @@ bool ContextCompaction::ShouldCompact(
 
 // ---- RunCompactionCommit ----------------------------------------------------
 
+namespace pre_compact_hook_detail {
+
+std::string_view HookTriggerForReason(std::string_view reason) noexcept {
+  if (reason == "manual") return "manual";
+  if (reason == "threshold" || reason == "proactive") return "proactive";
+  return "overflow";
+}
+
+bool ShouldRunHooks(const CompactionRunSpec& spec) {
+  if (spec.hook_runner == nullptr || spec.active_hooks == nullptr ||
+      spec.active_hooks->pre_compact.empty() ||
+      pike::tools::HookRunner::HooksDisabledByDepth()) {
+    return false;
+  }
+  const std::string_view hook_trigger = HookTriggerForReason(spec.reason);
+  for (const auto& def : spec.active_hooks->pre_compact) {
+    if (def.Matches(hook_trigger)) return true;
+  }
+  return false;
+}
+
+void AppendAdditionalContext(
+    CompactionRunSpec& spec,
+    const std::vector<pike::tools::HookRunOutcome>& outcomes) {
+  bool any_context = false;
+  for (const auto& o : outcomes) {
+    if (!o.additional_context.empty()) {
+      any_context = true;
+      break;
+    }
+  }
+  if (!any_context) return;
+
+  std::string artifacts_dir;
+  if (auto state_dir = pike::config::ResolveStateDir(); state_dir.has_value()) {
+    artifacts_dir = pike::config::ArtifactsDir(*state_dir);
+  }
+  pike::tools::HookOutputSpillContext spill{};
+  spill.artifacts_dir = std::move(artifacts_dir);
+  spill.cwd = spec.hook_context.cwd;
+  spill.session_id = spec.hook_context.session_id;
+  spill.label = "pre_compact";
+
+  std::string joined;
+  for (const auto& o : outcomes) {
+    if (o.additional_context.empty()) continue;
+    const std::string piece = pike::tools::BudgetHookAdditionalContext(
+        o.additional_context, o.additional_context_limit, spill);
+    if (piece.empty()) continue;
+    if (!joined.empty()) joined += "\n\n";
+    joined += piece;
+  }
+  const std::string block = pike::tools::WrapHookContextBlock(joined);
+  if (block.empty()) return;
+  if (!spec.custom_instructions.empty()) spec.custom_instructions += "\n\n";
+  spec.custom_instructions += block;
+}
+
+pike::Task<pike::Status> RunHooks(CompactionRunSpec& spec,
+                                  pike::CancelToken token) {
+  if (!ShouldRunHooks(spec)) {
+    co_return pike::Ok();
+  }
+  const std::string hook_trigger{HookTriggerForReason(spec.reason)};
+  pike::tools::HookRunRequest req{};
+  req.event_kind = pike::tools::HookEventKind::kPreCompact;
+  req.hooks = spec.active_hooks->pre_compact;
+  req.matcher_subject = hook_trigger;
+  req.context = spec.hook_context;
+  req.write_event_fields = [hook_trigger](pike::json::Writer& w) {
+    w.Field("trigger", hook_trigger);
+  };
+  req.default_sandbox = spec.active_hooks->sandbox;
+  req.sandbox_writable_roots = spec.hook_sandbox_writable_roots;
+  req.cancel_token = token;
+  // Never stop early on a decision: `pre_compact` hooks all run sequentially
+  // and `deny` is already normalized to a non-blocking warning by the runner.
+
+  const auto summary = co_await spec.hook_runner->RunSync(std::move(req));
+  if (summary.cancelled || token.IsCancelled()) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled, "compaction cancelled");
+  }
+  AppendAdditionalContext(spec, summary.outcomes);
+  co_return pike::Ok();
+}
+
+}  // namespace pre_compact_hook_detail
+
 pike::Task<pike::Result<bool>> RunCompactionCommit(
     CompactionConfig config, const ConversationHistory& history,
     pike::ai::ModelRuntime::InferenceView inference, CompactionRunSpec spec,
@@ -2826,20 +2916,6 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
   const bool will_retry = spec.will_retry_on_success;
   std::string empty_err = std::move(spec.nothing_to_compact_error);
 
-  auto boundary = co_await compaction.Compact(
-      history, inference,
-      {.provider = std::move(spec.provider),
-       .model = std::move(spec.model),
-       .system_prompt = system_prompt,
-       .fallback_tools = fallback_tools,
-       .custom_instructions = std::move(spec.custom_instructions),
-       .force = spec.force,
-       .loop = spec.loop,
-       .retry_policy = std::move(spec.retry_policy)},
-      token);
-  if (is_active && !is_active()) {
-    co_return false;
-  }
   auto publish_fail = [&](bool aborted, std::string msg) {
     publish(CompactionCompleted{
         .status = "failed",
@@ -2856,6 +2932,34 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
                                .will_retry = false,
                                .error_message = std::move(msg)});
   };
+
+  if (!token.IsCancelled()) {
+    pike::Status hook_st =
+        co_await pre_compact_hook_detail::RunHooks(spec, token);
+    if (is_active && !is_active()) {
+      co_return false;
+    }
+    if (!hook_st.has_value()) {
+      publish_fail(hook_st.error().code == pike::ErrorCode::kCancelled,
+                   hook_st.error().message);
+      co_return pike::Fail(hook_st.error().code, hook_st.error().message);
+    }
+  }
+
+  auto boundary = co_await compaction.Compact(
+      history, inference,
+      {.provider = std::move(spec.provider),
+       .model = std::move(spec.model),
+       .system_prompt = system_prompt,
+       .fallback_tools = fallback_tools,
+       .custom_instructions = std::move(spec.custom_instructions),
+       .force = spec.force,
+       .loop = spec.loop,
+       .retry_policy = std::move(spec.retry_policy)},
+      token);
+  if (is_active && !is_active()) {
+    co_return false;
+  }
   if (!boundary.has_value()) {
     publish_fail(boundary.error().code == pike::ErrorCode::kCancelled,
                  boundary.error().message);

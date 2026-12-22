@@ -822,18 +822,21 @@ struct SessionCoordinator::Impl::PromptRun
     }
     auto self = shared_from_this();
     const bool will_retry = will_retry_override.value_or(reason == "overflow");
+    CompactionRunSpec spec{
+        .reason = std::move(reason),
+        .provider = host->settings.Effective().provider,
+        .model = host->settings.Effective().model,
+        .system_prompt = host->config.system_prompt,
+        .fallback_tools = host->pipeline.ToolSchemas(),
+        .force = force,
+        .will_retry_on_success = will_retry,
+        .loop = &host->loop,
+        .retry_policy = host->LiveRetryPolicy(),
+    };
+    host->PopulateCompactionHooks(spec, turn_id);
     co_return co_await RunCompactionCommit(
         host->settings.Effective().compaction, host->history,
-        host->models.Inference(),
-        {.reason = std::move(reason),
-         .provider = host->settings.Effective().provider,
-         .model = host->settings.Effective().model,
-         .system_prompt = host->config.system_prompt,
-         .fallback_tools = host->pipeline.ToolSchemas(),
-         .force = force,
-         .will_retry_on_success = will_retry,
-         .loop = &host->loop,
-         .retry_policy = host->LiveRetryPolicy()},
+        host->models.Inference(), std::move(spec),
         [self]() { return self->host_handle.Alive() && !self->finished; },
         [self, force](ConversationRecord rec) -> pike::Status {
           Host* live = self->host_handle.Get();

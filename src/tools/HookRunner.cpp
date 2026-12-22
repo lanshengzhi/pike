@@ -131,6 +131,9 @@ std::vector<HookEntry> BuildHookCompletedEntries(const HookRunOutcome& o,
   } else if (o.hook_error && o.decision == HookDecision::kDeny) {
     entries.push_back(HookEntry{.kind = "error", .text = o.reason});
   }
+  if (!o.warning_message.empty()) {
+    entries.push_back(HookEntry{.kind = "warning", .text = o.warning_message});
+  }
   if (!o.hook_error) {
     if (o.decision == HookDecision::kDeny && !o.reason.empty()) {
       entries.push_back(HookEntry{.kind = "feedback", .text = o.reason});
@@ -566,6 +569,19 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
             out.decision == HookDecision::kAllow) {
           out.decision = HookDecision::kPass;
         }
+        if (event_kind == HookEventKind::kPreCompact &&
+            out.decision == HookDecision::kDeny) {
+          // `deny` is unsupported on `pre_compact`: normalize to a non-blocking
+          // warning and drop context from the rejected directive.
+          out.warning_message =
+              "pre_compact hook deny is not supported; ignoring decision";
+          if (!out.reason.empty()) out.warning_message += ": " + out.reason;
+          out.decision = HookDecision::kPass;
+          out.reason.clear();
+          out.additional_context.clear();
+          out.updated_arguments_json.reset();
+          out.updated_output.reset();
+        }
         return out;
       }
     }
@@ -577,6 +593,9 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
       out.reason = std::string{trimmed_err};
       if (IsDenyBlockingEvent(event_kind)) {
         out.decision = HookDecision::kDeny;
+      } else if (event_kind == HookEventKind::kPreCompact) {
+        out.decision = HookDecision::kPass;
+        out.warning_message = std::string{trimmed_err};
       } else {
         out.decision = HookDecision::kPass;
         out.feedback = std::string{trimmed_err};
