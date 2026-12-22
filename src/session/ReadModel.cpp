@@ -111,11 +111,13 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
        .turn_id = std::move(turn_id)});
 }
 
-void AccumulateUsageCost(
-    const pike::ai::TokenUsage& u, std::string_view record_model,
-    const std::optional<pike::ai::ModelInfo>& active_model,
-    double& total_cost_usd, std::optional<double>& list_cost_usd,
-    bool& has_known_cost, pike::ai::CostSource& cost_source) noexcept {
+void AccumulateUsageCost(const pike::ai::TokenUsage& u,
+                         std::string_view record_model,
+                         const std::optional<pike::ai::ModelInfo>& active_model,
+                         double& total_cost_usd,
+                         std::optional<double>& list_cost_usd,
+                         bool& has_known_cost,
+                         pike::ai::CostSource& cost_source) noexcept {
   if (u.cost) {
     total_cost_usd += u.cost->total;
     has_known_cost = true;
@@ -629,6 +631,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
               }
             }
           },
+          [&](const HookStarted&) {},
+          [&](const HookCompleted&) {},
           [&](const SessionClosed&) {
             next.status = SessionStatus::kClosed;
             next.active_turn_id.clear();

@@ -1560,6 +1560,46 @@ void WritePatchFields(pike::json::Writer& w,
   }
 }
 
+void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::HookStarted& p) {
+  w.Field("hook_run_id", p.hook_run_id);
+  w.Field("event", p.event);
+  if (!p.tool_call_id.empty()) w.Field("tool_call_id", p.tool_call_id);
+  w.Field("name", p.name);
+  w.Field("source", p.source);
+  if (!p.status_message.empty()) w.Field("status_message", p.status_message);
+  w.Field("status", p.status);
+  w.Field("duration_ms", p.duration_ms);
+  w.BeginArray("entries");
+  for (const auto& e : p.entries) {
+    w.BeginObject();
+    w.Field("kind", e.kind);
+    w.Field("text", e.text);
+    w.EndObject();
+  }
+  w.EndArray();
+}
+
+void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::HookCompleted& p) {
+  w.Field("hook_run_id", p.hook_run_id);
+  w.Field("event", p.event);
+  if (!p.tool_call_id.empty()) w.Field("tool_call_id", p.tool_call_id);
+  w.Field("name", p.name);
+  w.Field("source", p.source);
+  if (!p.status_message.empty()) w.Field("status_message", p.status_message);
+  w.Field("status", p.status);
+  w.Field("duration_ms", p.duration_ms);
+  w.BeginArray("entries");
+  for (const auto& e : p.entries) {
+    w.BeginObject();
+    w.Field("kind", e.kind);
+    w.Field("text", e.text);
+    w.EndObject();
+  }
+  w.EndArray();
+}
+
 void WritePatchFields(pike::json::Writer&,
                       const pike::session::SessionClosed&) {}
 

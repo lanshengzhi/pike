@@ -13,6 +13,7 @@
 #include "pike/support/OffloadPool.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Task.hpp"
+#include "pike/tools/HookRunner.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
@@ -152,6 +153,18 @@ struct ToolPipeline::Impl {
       pike::WeakHandle<Impl> owner, ToolApprovalRequest request,
       pike::CancelToken token, ApprovalWaitObserver on_wait_changed = {});
 
+  // Outcome of `pre_tool_use` Lifecycle Hook gating prior to policy approval.
+  struct PreToolHookGate {
+    std::optional<ToolOutcome> early_outcome{};
+    bool hook_allowed{false};
+    ToolApprovalRequest approval_request{};
+  };
+  [[nodiscard]] static pike::Task<PreToolHookGate> RunPreToolUseHooks(
+      pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
+      detail::CallContext ctx, detail::CallRoute route,
+      ToolApprovalRequest approval_request, pike::CancelToken token);
+  [[nodiscard]] std::shared_ptr<HookRunner> EnsureHookRunner();
+
   void RecordObservedFile(const std::string& resolved_path);
   [[nodiscard]] pike::Status CheckExternalModification(
       const std::string& resolved_path, std::string_view display_path,
@@ -180,6 +193,8 @@ struct ToolPipeline::Impl {
   codemode::CodemodeExecutor codemode_executor;
   std::optional<pike::Error> config_error;
   ExecutionPolicy execution_policy{};
+  std::shared_ptr<const pike::config::HooksConfig> hooks_config{};
+  std::shared_ptr<HookRunner> hook_runner{};
   std::vector<std::string> canonical_roots{};
   std::vector<SessionGrant> session_grants{};
   ToolPipeline::ToolApprovalHandler approval_handler{};

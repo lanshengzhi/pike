@@ -28,11 +28,16 @@ namespace pike {
 
 class EventLoop;
 
+namespace config {
+struct HooksConfig;
+}  // namespace config
+
 }  // namespace pike
 
 namespace pike::tools {
 
 struct McpServerDefinition;
+class HookRunner;
 
 enum class ToolExposure : std::uint8_t {
   kDirect = 0,
@@ -56,6 +61,8 @@ struct BashSessionEnv {
   std::string model{};
   std::string reasoning_level{};
   std::string provider{};
+  // Active Prompt Run turn identifier (supplies Lifecycle Hook `turn_id`).
+  std::string turn_id{};
   bool operator==(const BashSessionEnv&) const = default;
 };
 
@@ -417,6 +424,11 @@ class ToolPipeline {
                                 NamespaceReadyWaiter wait_ready);
 
   void SetExecutionPolicy(ExecutionPolicy policy);
+  // Lifecycle Hook configuration for `pre_tool_use` gating and shared
+  // per-session `HookRunner` (session-owned runner shares observer/Read Model
+  // publication, cancellation, and shutdown across hook call sites).
+  void SetHooksConfig(std::shared_ptr<const pike::config::HooksConfig> hooks);
+  void SetHookRunner(std::shared_ptr<HookRunner> runner);
   void AddSessionGrants(std::span<const SessionGrant> grants);
   void ClearSessionGrants();
   [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(

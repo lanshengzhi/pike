@@ -159,6 +159,8 @@ class TuiController final {
   void HandleRunFinished(const pike::session::RunFinished& p);
   void HandleSessionReplaced(const pike::session::SessionReplaced& p);
   void HandleSessionHistoryHydrated();
+  void HandleHookStartedPatch(const pike::session::HookStarted& p);
+  void HandleHookCompletedPatch(const pike::session::HookCompleted& p);
   bool EnsureHistoryHydrated();
   void OnEvent(const pike::session::ReadModelEvent& event);
 

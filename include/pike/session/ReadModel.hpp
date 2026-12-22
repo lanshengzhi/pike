@@ -16,6 +16,7 @@
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/ExecutionPolicy.hpp"
+#include "pike/tools/HookRunner.hpp"
 #include "pike/tools/McpHost.hpp"
 
 #include <cstddef>
@@ -619,6 +620,14 @@ struct SessionClosed {
   bool operator==(const SessionClosed&) const = default;
 };
 
+// Lifecycle Hook progress/completion payloads are defined in `pike_tools`
+// (`pike::tools`) so `ToolPipeline` and `HookRunner` emit them directly without
+// a `pike_session` dependency; alias them into `pike::session` for symmetry
+// with the rest of the Read Model patch types.
+using HookEntry = pike::tools::HookEntry;
+using HookStarted = pike::tools::HookStarted;
+using HookCompleted = pike::tools::HookCompleted;
+
 using ReadModelPatchPayload = std::variant<
     PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
     AssistantReasoningDelta, AssistantToolCallDelta, RecordAppended,
@@ -629,7 +638,7 @@ using ReadModelPatchPayload = std::variant<
     CompactionCompleted, SessionSettingsChanged, RunFinished, SessionReplaced,
     SessionHistoryHydrated, SessionExported, ResourcesReloaded, McpStateUpdated,
     TurnTelemetryUpdated, ExecutionPolicyChanged, InteractionOpened,
-    InteractionResolved, SessionClosed>;
+    InteractionResolved, SessionClosed, HookStarted, HookCompleted>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(

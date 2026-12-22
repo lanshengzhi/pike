@@ -248,10 +248,7 @@ void ApplyHooksToResourceOptions(const SessionCoordinator::Config& config,
   }
 }
 
-// Hook-only open-time load for direct `SessionCoordinator::Open` callers that
-// leave `config.resources` unset. Only touches `ReadResources.diagnostics`
-// (never other default fields), and appends nothing when no hooks exist.
-std::vector<pike::config::ResourceDiagnostic> LoadInitialHookDiagnostics(
+pike::Result<pike::config::LoadedHooksConfig> LoadCoordinatorInitialHooks(
     std::string_view cwd, const SessionCoordinator::Config& config) {
   const std::string resolved_cwd =
       cwd.empty() ? pike::config::ResolvePath(".") : std::string{cwd};
@@ -267,13 +264,21 @@ std::vector<pike::config::ResourceDiagnostic> LoadInitialHookDiagnostics(
       .default_project_trust = user_only.user.default_project_trust,
       .has_ui = false,
   });
-  auto loaded = pike::config::LoadHooksConfig({
+  return pike::config::LoadHooksConfig({
       .cwd = resolved_cwd,
       .config_dir = cfg_dir,
       .project_trusted = trust.trusted,
       .no_hooks = config.no_hooks,
       .explicit_path = config.hooks_config_path,
   });
+}
+
+// Hook-only open-time load for direct `SessionCoordinator::Open` callers that
+// leave `config.resources` unset. Only touches `ReadResources.diagnostics`
+// (never other default fields), and appends nothing when no hooks exist.
+std::vector<pike::config::ResourceDiagnostic> LoadInitialHookDiagnostics(
+    std::string_view cwd, const SessionCoordinator::Config& config) {
+  auto loaded = LoadCoordinatorInitialHooks(cwd, config);
   if (!loaded.has_value()) {
     return {{.severity = pike::config::DiagnosticSeverity::kError,
              .scope = "hooks",
@@ -1553,6 +1558,24 @@ void SessionCoordinator::Impl::FinishConstruction() {
     }
   });
   AttachPipelineObservers();
+  hook_runner = std::make_shared<pike::tools::HookRunner>(loop);
+  hook_runner->SetObservers(
+      [weak](const pike::tools::HookStarted& s) {
+        if (Impl* self = weak.Get();
+            self != nullptr &&
+            self->broker.State().status != SessionStatus::kClosed) {
+          self->Publish(s);
+        }
+      },
+      [weak](const pike::tools::HookCompleted& c) {
+        if (Impl* self = weak.Get();
+            self != nullptr &&
+            self->broker.State().status != SessionStatus::kClosed) {
+          self->Publish(c);
+        }
+      });
+  pipeline.SetHookRunner(hook_runner);
+  SyncHooksToPipeline();
 }
 
 void SessionCoordinator::Impl::SyncRuntimeWorkspace(std::string_view cwd) {
@@ -1719,6 +1742,7 @@ pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
       .reasoning_level = std::string{pike::ai::ThinkingLevelName(
           settings.Effective().thinking)},
       .provider = (info && !info->provider.empty()) ? info->provider : "",
+      .turn_id = broker.State().active_turn_id,
   };
 }
 
@@ -1894,6 +1918,26 @@ void SessionCoordinator::Impl::RebuildSystemPromptSections() {
   }
 }
 
+void SessionCoordinator::Impl::SyncHooksToPipeline() {
+  auto next_hooks = std::make_shared<pike::config::HooksConfig>();
+  std::vector<std::string> extra_env_unset;
+  if (current_resources.has_value()) {
+    *next_hooks = current_resources->hooks;
+    for (const auto& [name, ep] :
+         current_resources->settings.merged.providers) {
+      (void)name;
+      if (!ep.api_key_env.empty()) extra_env_unset.push_back(ep.api_key_env);
+    }
+  } else {
+    auto loaded =
+        coord_detail::LoadCoordinatorInitialHooks(broker.State().cwd, config);
+    if (loaded.has_value()) *next_hooks = std::move(loaded->config);
+  }
+  active_hooks = std::move(next_hooks);
+  pipeline.SetHooksConfig(active_hooks);
+  if (hook_runner) hook_runner->SetExtraEnvUnset(std::move(extra_env_unset));
+}
+
 void SessionCoordinator::Impl::ApplyResourceSnapshot(
     pike::config::ResourceSnapshot snapshot) {
   const SettingsDelta changed = settings.Apply(
@@ -1902,6 +1946,7 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
                        !history.RecordedSettings().thinking_level.empty()});
   pipeline.ReloadDefaultTools(snapshot.settings.merged.default_tools);
   const auto& resources = current_resources.emplace(std::move(snapshot));
+  SyncHooksToPipeline();
   RebuildSystemPromptSections();
   ++reload_generation;
   ReadResources projected = coord_detail::ProjectResources(
@@ -4480,6 +4525,12 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->coordinator_lifetime.Invalidate();
   impl_->lifetime.Invalidate();
   impl_->catalog_subscription.Reset();
+  if (impl_->hook_runner) {
+    impl_->hook_runner->Shutdown();
+  }
+  impl_->pipeline.SetHookRunner({});
+  impl_->pipeline.SetHooksConfig({});
+  impl_->hook_runner.reset();
   impl_->pipeline.SetApprovalHandler({});
   impl_->CancelAllPendingInteractions(InteractionCloseReason::kSessionClosed,
                                       false);
