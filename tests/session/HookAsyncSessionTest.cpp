@@ -21,6 +21,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -745,4 +747,157 @@ TEST_CASE(
     PumpUntilChildrenReaped(loop);
   }
   CHECK(started.size() == 1U);
+}
+
+namespace hook_async_session_test {
+
+std::optional<std::uint64_t> ReadCapStateField(const std::string& path,
+                                               std::string_view key) {
+  auto doc = pike::json::ParseDoc(ReadFileOrEmpty(path));
+  if (!doc.has_value() || !doc->Root().IsObject()) return std::nullopt;
+  return doc->Root().Find(key).AsUint64();
+}
+
+}  // namespace hook_async_session_test
+
+TEST_CASE(
+    "HookAsyncSession: session pool caps combined session and tool async hooks "
+    "at 8 concurrent subprocesses") {
+  using namespace hook_async_session_test;
+  ScopedEnv depth_env("PIKE_HOOK_DEPTH", std::nullopt);
+
+  SessionRig rig;
+  const std::string dir = rig.root.Path();
+  const std::string state_path = dir + "/cap_state.json";
+  const std::string lock_path = dir + "/cap.lock";
+  const std::string py =
+      "import fcntl, json, os, sys, time\n"
+      "sys.stdin.read()\n"
+      "lock_path = " +
+      pike::json::QuoteString(lock_path) +
+      "\n"
+      "state_path = " +
+      pike::json::QuoteString(state_path) +
+      "\n"
+      "def update(phase):\n"
+      "    with open(lock_path, 'w') as lf:\n"
+      "        fcntl.flock(lf, fcntl.LOCK_EX)\n"
+      "        st = {'cur': 0, 'max_seen': 0, 'started': 0, 'done_count': 0}\n"
+      "        if os.path.exists(state_path):\n"
+      "            with open(state_path) as sf:\n"
+      "                st = json.load(sf)\n"
+      "        if phase == 'start':\n"
+      "            st['cur'] += 1\n"
+      "            st['started'] += 1\n"
+      "            st['max_seen'] = max(st['max_seen'], st['cur'])\n"
+      "        else:\n"
+      "            st['cur'] -= 1\n"
+      "            st['done_count'] += 1\n"
+      "        with open(state_path, 'w') as sf:\n"
+      "            json.dump(st, sf)\n"
+      "        fcntl.flock(lf, fcntl.LOCK_UN)\n"
+      "update('start')\n"
+      "time.sleep(0.35)\n"
+      "update('done')\n"
+      "print('{}')\n";
+  const std::string script_path = dir + "/cap_track.py";
+  WriteFile(script_path, "#!/usr/bin/env python3\n" + py);
+  REQUIRE(::chmod(script_path.c_str(), 0755) == 0);
+
+  pike::json::Writer hw;
+  hw.BeginObject();
+  hw.BeginObject("hooks");
+  hw.BeginArray("pre_tool_use");
+  for (int i = 0; i < 12; ++i) {
+    hw.BeginObject();
+    hw.Field("name", "pre-cap-" + std::to_string(i));
+    hw.Field("matcher", "bash");
+    hw.StrArrayField("command",
+                     std::vector<std::string>{dir + "/cap_track.py"});
+    hw.Field("async", true);
+    hw.Field("timeout_ms", std::uint64_t{20000});
+    hw.EndObject();
+  }
+  hw.EndArray();
+  hw.BeginArray("user_prompt_submit");
+  for (int i = 0; i < 4; ++i) {
+    hw.BeginObject();
+    hw.Field("name", "ups-cap-" + std::to_string(i));
+    hw.StrArrayField("command",
+                     std::vector<std::string>{dir + "/cap_track.py"});
+    hw.Field("async", true);
+    hw.Field("timeout_ms", std::uint64_t{20000});
+    hw.EndObject();
+  }
+  hw.EndArray();
+  hw.EndObject();
+  hw.EndObject();
+  WriteFileWithParents(rig.cdir + "/hooks.json", hw.Finish());
+
+  rig.Open({.turns = {pike::test::ToolTurn(
+                          {BashCall("b_cap", "echo cap_session_ok")}),
+                      pike::test::TextTurn("cap turn settled")}});
+
+  constexpr std::size_t kExpectedTotal = 16U;
+  std::vector<HookStarted> started;
+  std::vector<HookCompleted> completed;
+  std::size_t active_from_patches = 0;
+  std::size_t max_active_from_patches = 0;
+  auto sub_s = OnPatch<HookStarted>(rig.C(), [&](const HookStarted& s) {
+    started.push_back(s);
+    ++active_from_patches;
+    max_active_from_patches =
+        std::max(max_active_from_patches, active_from_patches);
+  });
+  auto sub_c = OnPatch<HookCompleted>(rig.C(), [&](const HookCompleted& c) {
+    completed.push_back(c);
+    if (active_from_patches > 0) --active_from_patches;
+  });
+  StreamRecorder rec{rig.C()};
+
+  REQUIRE(rig.RunPrompt("run async cap batch"));
+  CHECK(rig.C().Snapshot().last_outcome == RunOutcome::kCompleted);
+  // Turn settled without waiting for every queued fire-and-forget sleep.
+  CHECK(completed.size() < kExpectedTotal);
+  const auto* tool_rec = MustToolRec(rig.C().Snapshot(), "b_cap");
+  CHECK(tool_rec->success);
+  CHECK(tool_rec->content.find("cap_session_ok") != std::string::npos);
+
+  REQUIRE(PumpUntil(
+      rig.loop,
+      [&] {
+        const auto done = ReadCapStateField(state_path, "done_count");
+        return done == std::optional<std::uint64_t>{kExpectedTotal} &&
+               completed.size() == kExpectedTotal;
+      },
+      20s));
+
+  CHECK(started.size() == kExpectedTotal);
+  CHECK(completed.size() == kExpectedTotal);
+  CHECK(active_from_patches == 0U);
+  CHECK(max_active_from_patches <= 8U);
+  CHECK(max_active_from_patches >= 2U);
+
+  std::set<std::string> started_ids;
+  std::set<std::string> completed_ids;
+  for (const auto& s : started) started_ids.insert(s.hook_run_id);
+  for (const auto& c : completed) {
+    completed_ids.insert(c.hook_run_id);
+    CHECK(c.status == "completed");
+  }
+  CHECK(started_ids == completed_ids);
+  CHECK(started_ids.size() == kExpectedTotal);
+
+  const auto max_seen = ReadCapStateField(state_path, "max_seen");
+  REQUIRE(max_seen.has_value());
+  CHECK(*max_seen <= 8U);
+  CHECK(*max_seen >= 2U);
+  CHECK(ReadCapStateField(state_path, "cur") ==
+        std::optional<std::uint64_t>{0U});
+  CHECK(ReadCapStateField(state_path, "started") ==
+        std::optional<std::uint64_t>{kExpectedTotal});
+  VerifyPatchesMatchSnapshot(rec, rig.C().Snapshot());
+
+  rig.coord.reset();
+  PumpUntilChildrenReaped(rig.loop);
 }
