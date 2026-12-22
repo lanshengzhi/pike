@@ -1,7 +1,9 @@
+#include "HostClient.hpp"
 #include "MockProviderEnvironment.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
 #include "pike/ai/ModelRuntime.hpp"
+#include "pike/cli/HostProtocol.hpp"
 #include "pike/config/HooksConfig.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/frontend/SessionSpec.hpp"
@@ -25,6 +27,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -247,8 +250,7 @@ std::string MessagesContainText(const pike::ai::InferenceRequest& req,
 }
 
 std::size_t CountRequestsWithText(
-    const std::vector<pike::ai::InferenceRequest>& reqs,
-    std::string_view needle) {
+    std::span<const pike::ai::InferenceRequest> reqs, std::string_view needle) {
   std::size_t n = 0;
   for (const auto& r : reqs) {
     if (!MessagesContainText(r, needle).empty()) ++n;
@@ -369,6 +371,14 @@ TEST_CASE(
   REQUIRE(msg1.has_value());
   CHECK(msg1->find("trying done") != std::string_view::npos);
   CHECK(root1.GetString("turn_id") == root2.GetString("turn_id"));
+
+  // Common Lifecycle Hook fields are populated on stop payloads.
+  CHECK(root1.GetString("session_id") == root2.GetString("session_id"));
+  CHECK(root1.GetString("session_id").has_value());
+  CHECK(root1.GetString("cwd") == std::optional<std::string_view>{rig.ws});
+  CHECK(root1.GetString("model") ==
+        std::optional<std::string_view>{"mock-model"});
+  CHECK(root1.GetString("execution_policy").has_value());
 
   // Continuation context appears in second model request inside reminder,
   // original request message prefix unchanged (KV-cache monotonic).
@@ -827,5 +837,628 @@ if not o['stop_hook_active']:
     CHECK(content.size() < 2000U);
     CHECK(content.find("REASON_SHORT") != std::string::npos);
     CHECK(content.find("full output in ") != std::string::npos);
+  }
+}
+
+TEST_CASE("Hook stop: Aborted and Error runs never trigger stop hooks") {
+  using namespace hook_stop_test;
+
+  SUBCASE("Error run (provider failure) skips stop even with prior tool work") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string script = WriteCountingStopScript(
+        dir, "errskip",
+        "print(json.dumps({'decision':'deny','reason':'NO'}))\n");
+    rig.WriteHooks({StopHookJson("never-on-error", script)});
+    rig.Open(
+        {.turns = {ToolTurn({BashCall("c1", "true")}),
+                   ErrorTurn(pike::ErrorCode::kAuthError, "provider denied")}});
+    auto& coord = rig.C();
+    StreamRecorder rec{coord};
+
+    CHECK_FALSE(PromptSync(rig.loop, coord, "will fail").has_value());
+    const auto& snap = coord.Snapshot();
+    const auto& patches = VerifyPatchesMatchSnapshot(rec, snap);
+    CHECK(snap.last_outcome == RunOutcome::kError);
+    CHECK_FALSE(StopPathExists(dir + "/errskip.count"));
+    CHECK_FALSE(StopPathExists(dir + "/errskip.jsonl"));
+    CHECK(StopStartedPatches(patches).empty());
+    CHECK(StopCompletedPatches(patches).empty());
+    CHECK(StopDeltaRecords(snap).empty());
+  }
+
+  SUBCASE("Aborted run interrupted during model stream skips stop") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string script = WriteCountingStopScript(
+        dir, "abrt", "print(json.dumps({'decision':'deny','reason':'NO'}))\n");
+    rig.WriteHooks({StopHookJson("never-on-abort", script)});
+    ManualStreamRuntime manual{701};
+    rig.OpenWithRuntime(manual.Runtime());
+    auto& coord = rig.C();
+
+    std::optional<RunFinished> fin;
+    auto sub = OnPatch<RunFinished>(coord, [&](const auto& rf) { fin = rf; });
+    StreamRecorder rec{coord};
+    REQUIRE(coord.Submit(SubmitPrompt{.prompt = "abort me"}).has_value());
+    CHECK(
+        PumpUntil(rig.loop, [&] { return manual.Streams().size() == 1U; }, 3s));
+    CHECK(coord.Submit(pike::session::InterruptRun{}).has_value());
+    CHECK(PumpUntil(rig.loop, [&] { return fin.has_value(); }, 3s));
+    sub.Reset();
+
+    CHECK(fin.has_value());
+    if (fin.has_value()) CHECK(fin->outcome == RunOutcome::kAborted);
+    CHECK(manual.StartedCount() == 1);
+    CHECK_FALSE(StopPathExists(dir + "/abrt.count"));
+    CHECK(StopStartedPatches(rec.Captured().patches).empty());
+    CHECK(StopDeltaRecords(coord.Snapshot()).empty());
+  }
+
+  SUBCASE(
+      "Interrupt landing right after assistant commit still skips stop and "
+      "aborts") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string script = WriteCountingStopScript(
+        dir, "raceabort",
+        "print(json.dumps({'decision':'deny','reason':'NO'}))\n");
+    rig.WriteHooks({StopHookJson("race-abort", script)});
+    rig.Open({.turns = {TextTurn("clean text ending")}});
+    auto& coord = rig.C();
+
+    std::optional<RunFinished> fin;
+    auto rf_sub =
+        OnPatch<RunFinished>(coord, [&](const auto& rf) { fin = rf; });
+    bool interrupted = false;
+    auto ra_sub = OnPatch<pike::session::RecordAppended>(
+        coord, [&](const pike::session::RecordAppended& ra) {
+          if (!interrupted &&
+              std::holds_alternative<AssistantTurnRecord>(ra.record)) {
+            interrupted = true;
+            CHECK(coord.Submit(pike::session::InterruptRun{}).has_value());
+          }
+        });
+    StreamRecorder rec{coord};
+
+    CHECK(coord.Submit(SubmitPrompt{.prompt = "race interrupt"}).has_value());
+    CHECK(PumpUntil(rig.loop, [&] { return fin.has_value(); }, 5s));
+    rf_sub.Reset();
+    ra_sub.Reset();
+
+    CHECK(interrupted);
+    CHECK(fin.has_value());
+    if (fin.has_value()) CHECK(fin->outcome == RunOutcome::kAborted);
+    CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
+    CHECK_FALSE(StopPathExists(dir + "/raceabort.count"));
+    CHECK(StopStartedPatches(rec.Captured().patches).empty());
+  }
+}
+
+namespace hook_stop_test {
+
+std::vector<pike::json::Doc> StopReadJsonl(const std::string& path) {
+  std::vector<pike::json::Doc> docs;
+  for (const auto& line : StopReadLines(path)) {
+    auto doc = pike::json::ParseDoc(line);
+    if (doc.has_value()) docs.push_back(std::move(*doc));
+  }
+  return docs;
+}
+
+std::size_t RecordIndexOfPrompt(const pike::session::ReadModelBase& snap,
+                                std::string_view text) {
+  for (std::size_t i = 0; i < snap.records.size(); ++i) {
+    if (const auto* u =
+            std::get_if<UserPromptRecord>(snap.records[i].record.get())) {
+      if (u->text == text) return i;
+    }
+  }
+  return snap.records.size();
+}
+
+std::size_t RecordIndexOfDeltaContaining(
+    const pike::session::ReadModelBase& snap, std::string_view needle) {
+  for (std::size_t i = 0; i < snap.records.size(); ++i) {
+    if (const auto* d = std::get_if<RuntimeContextDeltaRecord>(
+            snap.records[i].record.get())) {
+      if (d->kind == "hook_context" &&
+          d->content.find(needle) != std::string::npos) {
+        return i;
+      }
+    }
+  }
+  return snap.records.size();
+}
+
+}  // namespace hook_stop_test
+
+TEST_CASE(
+    "Hook stop: Follow-Up and Steering Messages drain before stop fires") {
+  using namespace hook_stop_test;
+
+  SUBCASE("steer and follow-up both drain in order before first stop") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string script = WriteCountingStopScript(
+        dir, "qstop",
+        "if n == 1:\n"
+        "    print(json.dumps({'decision': 'deny', 'reason': "
+        "'STOP_AFTER_BOTH_QUEUES'}))\n");
+    rig.WriteHooks({StopHookJson("queue-stop", script)});
+    rig.Open({.turns = {TextTurn("T1_INITIAL_ANSWER"),
+                        TextTurn("T2_AFTER_STEER_ANSWER"),
+                        TextTurn("T3_AFTER_FOLLOWUP_ANSWER"),
+                        TextTurn("T4_AFTER_STOP_ANSWER")}});
+    auto& coord = rig.C();
+
+    auto enqueue_once =
+        OnFirstPatch<pike::session::AssistantTextDelta>(coord, [&] {
+          CHECK(coord
+                    .Submit(SubmitPrompt{
+                        .prompt = "STEER_PROMPT_MARKER",
+                        .delivery = pike::session::PromptDelivery::kSteer})
+                    .has_value());
+          CHECK(coord
+                    .Submit(SubmitPrompt{
+                        .prompt = "FOLLOWUP_PROMPT_MARKER",
+                        .delivery = pike::session::PromptDelivery::kFollowUp})
+                    .has_value());
+        });
+
+    CHECK(PromptSync(rig.loop, coord, "initial prompt").has_value());
+    enqueue_once.Reset();
+
+    const auto& reqs = rig.models->Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 4U);
+    CHECK(CountRequestsWithText(reqs, "STEER_PROMPT_MARKER") == 3U);
+    // Steer appears from request 2 (index 1); follow-up from request 3 (index
+    // 2).
+    const std::string m1 = MessagesContainText(reqs[1], "STEER_PROMPT_MARKER");
+    CHECK(!m1.empty());
+    CHECK(MessagesContainText(reqs[1], "FOLLOWUP_PROMPT_MARKER").empty());
+    CHECK(!MessagesContainText(reqs[2], "FOLLOWUP_PROMPT_MARKER").empty());
+    CHECK(!MessagesContainText(reqs[3], "STOP_AFTER_BOTH_QUEUES").empty());
+    CHECK(MessagesContainText(reqs[2], "STOP_AFTER_BOTH_QUEUES").empty());
+
+    const auto docs = StopReadJsonl(dir + "/qstop.jsonl");
+    REQUIRE(docs.size() == 2U);
+    CHECK(docs[0].Root().GetBool("stop_hook_active") ==
+          std::optional<bool>{false});
+    CHECK(docs[1].Root().GetBool("stop_hook_active") ==
+          std::optional<bool>{true});
+    const auto last1 = docs[0].Root().GetString("last_assistant_message");
+    REQUIRE(last1.has_value());
+    if (last1.has_value()) {
+      CHECK(*last1 == "T3_AFTER_FOLLOWUP_ANSWER");
+    }
+
+    const auto& snap = coord.Snapshot();
+    const std::size_t fu_rec =
+        RecordIndexOfPrompt(snap, "FOLLOWUP_PROMPT_MARKER");
+    const std::size_t delta_rec =
+        RecordIndexOfDeltaContaining(snap, "STOP_AFTER_BOTH_QUEUES");
+    CHECK(fu_rec < snap.records.size());
+    CHECK(delta_rec < snap.records.size());
+    CHECK(fu_rec < delta_rec);
+    CHECK(CountPromptRecords(snap) == 3U);
+    CHECK(LastAssistantText(snap) == "T4_AFTER_STOP_ANSWER");
+    CHECK(snap.last_outcome == RunOutcome::kCompleted);
+  }
+
+  SUBCASE("follow-up alone drains before stop and stop sees its answer") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string script = WriteCountingStopScript(
+        dir, "fstop",
+        "if n == 1:\n"
+        "    print(json.dumps({'decision': 'deny', 'reason': "
+        "'STOP_AFTER_FOLLOWUP'}))\n");
+    rig.WriteHooks({StopHookJson("follow-stop", script)});
+    rig.Open({.turns = {TextTurn("first turn answer"),
+                        TextTurn("follow-up turn answer"),
+                        TextTurn("after stop fix")}});
+    auto& coord = rig.C();
+
+    auto enqueue_once =
+        OnFirstPatch<pike::session::AssistantTextDelta>(coord, [&] {
+          CHECK(coord
+                    .Submit(SubmitPrompt{
+                        .prompt = "ONLY_FOLLOWUP_MARKER",
+                        .delivery = pike::session::PromptDelivery::kFollowUp})
+                    .has_value());
+        });
+
+    CHECK(PromptSync(rig.loop, coord, "initial").has_value());
+    enqueue_once.Reset();
+
+    const auto& reqs = rig.models->Inference().RecordedRequests();
+    REQUIRE(reqs.size() == 3U);
+    CHECK(!MessagesContainText(reqs[1], "ONLY_FOLLOWUP_MARKER").empty());
+    CHECK(MessagesContainText(reqs[1], "STOP_AFTER_FOLLOWUP").empty());
+    CHECK(!MessagesContainText(reqs[2], "STOP_AFTER_FOLLOWUP").empty());
+
+    const auto docs = StopReadJsonl(dir + "/fstop.jsonl");
+    REQUIRE(docs.size() == 2U);
+    const auto last1 = docs[0].Root().GetString("last_assistant_message");
+    REQUIRE(last1.has_value());
+    if (last1.has_value()) CHECK(*last1 == "follow-up turn answer");
+
+    const auto& snap = coord.Snapshot();
+    CHECK(RecordIndexOfPrompt(snap, "ONLY_FOLLOWUP_MARKER") <
+          RecordIndexOfDeltaContaining(snap, "STOP_AFTER_FOLLOWUP"));
+    CHECK(CountPromptRecords(snap) == 2U);
+    CHECK(snap.last_outcome == RunOutcome::kCompleted);
+  }
+}
+
+namespace hook_stop_test {
+
+bool StopProcessGone(pid_t pid) {
+  if (pid <= 1) return true;
+  const auto stat_text =
+      pike::ReadFileToString("/proc/" + std::to_string(pid) + "/stat");
+  if (!stat_text.has_value()) return true;
+  const std::size_t rp = stat_text->rfind(')');
+  if (rp == std::string::npos || rp + 2 >= stat_text->size()) return true;
+  const char state = (*stat_text)[rp + 2];
+  return state == 'Z' || state == 'X';
+}
+
+bool ParseTwoPids(const std::string& text, pid_t& p1, pid_t& p2) {
+  const std::size_t sp = text.find(' ');
+  if (sp == std::string::npos) return false;
+  int a = -1;
+  int b = -1;
+  (void)std::from_chars(text.data(), text.data() + sp, a);
+  (void)std::from_chars(text.data() + sp + 1, text.data() + text.size(), b);
+  p1 = static_cast<pid_t>(a);
+  p2 = static_cast<pid_t>(b);
+  return p1 > 1 && p2 > 1;
+}
+
+}  // namespace hook_stop_test
+
+TEST_CASE(
+    "Hook stop: Interrupt kills slow stop hook process group and aborts "
+    "without another model turn") {
+  using namespace hook_stop_test;
+
+  SUBCASE("slow stop hook with grandchild is killed promptly") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string started_marker = dir + "/stop-started";
+    const std::string late_marker = dir + "/late-grandchild";
+    const std::string pids_file = dir + "/stop-pids.txt";
+    const std::string runs_log = dir + "/stop-runs.log";
+    const std::string stdin_copy = dir + "/slow_stop_stdin.json";
+
+    const std::string sh_body = "cat > '" + stdin_copy +
+                                "'\n"
+                                "echo run >> '" +
+                                runs_log +
+                                "'\n"
+                                "( sleep 1.5; touch '" +
+                                late_marker +
+                                "' ) &\n"
+                                "child=$!\n"
+                                "echo \"$$ $child\" > '" +
+                                pids_file +
+                                "'\n"
+                                "touch '" +
+                                started_marker +
+                                "'\n"
+                                "sleep 30\n";
+    const std::string script = WriteStopScript(dir, "slow-stop.sh", sh_body);
+    rig.WriteHooks(
+        {StopHookJson("slow-stop", script, R"({"timeout_ms":60000})")});
+    rig.Open({.turns = {TextTurn("initial clean text answer")}});
+    auto& coord = rig.C();
+    EventLoop& loop = rig.loop;
+
+    std::optional<RunFinished> fin;
+    auto rf_sub =
+        OnPatch<RunFinished>(coord, [&](const auto& rf) { fin = rf; });
+    StreamRecorder rec{coord};
+
+    CHECK(
+        coord.Submit(SubmitPrompt{.prompt = "trigger slow stop"}).has_value());
+    CHECK(PumpUntil(loop, [&] { return StopPathExists(started_marker); }, 5s));
+    CHECK(StopPathExists(started_marker));
+    CHECK(coord.Snapshot().status == pike::session::SessionStatus::kRunning);
+    CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
+
+    const auto t_intr = std::chrono::steady_clock::now();
+    CHECK(coord.Submit(pike::session::InterruptRun{}).has_value());
+    const bool finished_ok = PumpUntil(
+        loop, [&] { return fin.has_value() && coord.turn_settled(); }, 4s);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_intr)
+            .count();
+    CHECK(finished_ok);
+    CHECK(elapsed_ms < 4000);
+    rf_sub.Reset();
+
+    const auto& snap = coord.Snapshot();
+    VerifyPatchesMatchSnapshot(rec, snap);
+    CHECK(fin.has_value());
+    if (fin.has_value()) {
+      CHECK(fin->outcome == RunOutcome::kAborted);
+      CHECK(fin->error_code != "PermissionDenied");
+    }
+    CHECK(snap.last_outcome == RunOutcome::kAborted);
+    CHECK(snap.status == pike::session::SessionStatus::kIdle);
+    CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
+    CHECK(StopDeltaRecords(snap).empty());
+    CHECK(StopReadLines(runs_log).size() == 1U);
+
+    // stop input captured by slow hook carried clean-settle fields.
+    CHECK(!ReadFileOrEmpty(stdin_copy).empty());
+    const auto docs = StopReadJsonl(dir + "/nonexistent.jsonl");
+    CHECK(docs.empty());
+    const auto sdoc = pike::json::ParseDoc(ReadFileOrEmpty(stdin_copy));
+    REQUIRE(sdoc.has_value());
+    if (sdoc.has_value()) {
+      CHECK(sdoc->Root().GetBool("stop_hook_active") ==
+            std::optional<bool>{false});
+      CHECK(sdoc->Root().GetString("last_assistant_message") ==
+            std::optional<std::string_view>{"initial clean text answer"});
+    }
+
+    // Process group including grandchild is killed and never touches late file.
+    pid_t parent_pid = -1;
+    pid_t child_pid = -1;
+    CHECK(ParseTwoPids(ReadFileOrEmpty(pids_file), parent_pid, child_pid));
+    CHECK(PumpUntil(
+        loop,
+        [&] {
+          return StopProcessGone(parent_pid) && StopProcessGone(child_pid);
+        },
+        4s));
+    CHECK(StopProcessGone(parent_pid));
+    CHECK(StopProcessGone(child_pid));
+    (void)PumpUntil(loop, [] { return false; }, 1700ms);
+    CHECK_FALSE(StopPathExists(late_marker));
+
+    const auto started = StopStartedPatches(rec.Captured().patches);
+    const auto completed = StopCompletedPatches(rec.Captured().patches);
+    CHECK(started.size() == 1U);
+    REQUIRE(completed.size() == 1U);
+    if (!completed.empty() && !started.empty()) {
+      CHECK(completed[0].hook_run_id == started[0].hook_run_id);
+      CHECK(completed[0].status == "failed");
+    }
+  }
+
+  SUBCASE("Interrupt during second stop hook never spawns third hook") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string second_started = dir + "/second-started";
+    const std::string third_marker = dir + "/third-ran";
+
+    const std::string s1 =
+        WriteStopScript(dir, "first-pass.sh", "cat >/dev/null\nexit 0\n");
+    const std::string s2 = WriteStopScript(
+        dir, "second-slow.sh",
+        "cat >/dev/null\ntouch '" + second_started + "'\nsleep 30\n");
+    const std::string s3 = WriteStopScript(
+        dir, "third.sh", "cat >/dev/null\ntouch '" + third_marker + "'\n");
+    rig.WriteHooks({StopHookJson("s1", s1),
+                    StopHookJson("s2", s2, R"({"timeout_ms":60000})"),
+                    StopHookJson("s3", s3)});
+    rig.Open({.turns = {TextTurn("answer")}});
+    auto& coord = rig.C();
+
+    std::optional<RunFinished> fin;
+    auto rf_sub =
+        OnPatch<RunFinished>(coord, [&](const auto& rf) { fin = rf; });
+    CHECK(coord.Submit(SubmitPrompt{.prompt = "go"}).has_value());
+    CHECK(PumpUntil(
+        rig.loop, [&] { return StopPathExists(second_started); }, 5s));
+    CHECK(coord.Submit(pike::session::InterruptRun{}).has_value());
+    CHECK(PumpUntil(rig.loop, [&] { return fin.has_value(); }, 4s));
+    rf_sub.Reset();
+
+    CHECK(fin.has_value());
+    if (fin.has_value()) CHECK(fin->outcome == RunOutcome::kAborted);
+    CHECK_FALSE(StopPathExists(third_marker));
+    CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
+    CHECK(StopDeltaRecords(coord.Snapshot()).empty());
+  }
+}
+
+TEST_CASE("Hook stop: PIKE_HOOK_DEPTH skips stop hooks without patches") {
+  using namespace hook_stop_test;
+
+  StopRig rig;
+  const std::string dir = rig.root.Path();
+  const std::string script = WriteCountingStopScript(
+      dir, "depthskip",
+      "print(json.dumps({'decision':'deny','reason':'NO'}))\n");
+  rig.WriteHooks({StopHookJson("depth-stop", script)});
+  rig.Open({.turns = {TextTurn("settled under hook depth")}});
+  ScopedEnv depth_one{"PIKE_HOOK_DEPTH", "1"};
+  auto& coord = rig.C();
+  StreamRecorder rec{coord};
+
+  CHECK(PromptSync(rig.loop, coord, "nested run").has_value());
+  const auto& snap = coord.Snapshot();
+  const auto& patches = VerifyPatchesMatchSnapshot(rec, snap);
+  CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
+  CHECK(snap.last_outcome == RunOutcome::kCompleted);
+  CHECK_FALSE(StopPathExists(dir + "/depthskip.count"));
+  CHECK(StopStartedPatches(patches).empty());
+  CHECK(StopCompletedPatches(patches).empty());
+  CHECK(StopDeltaRecords(snap).empty());
+}
+
+TEST_CASE(
+    "Hook stop: SessionChannel end-to-end continuation, projection, and "
+    "same turn_id") {
+  using namespace hook_stop_test;
+
+  TempDir dir;
+  const std::string ws = dir.Path() + "/ws";
+  const std::string agent = dir.Path() + "/agent";
+  const std::string sse_dir = dir.Path() + "/sse";
+  CreateDirectories(ws);
+  CreateDirectories(agent);
+  CreateDirectories(sse_dir);
+  WriteFile(sse_dir + "/turn-0.sse",
+            pike::test::sse::ChatTurn("channel trying"));
+  WriteFile(sse_dir + "/turn-1.sse",
+            pike::test::sse::ChatTurn("channel fixed"));
+
+  ScopedEnv state_env{"PIKE_STATE_DIR", dir.Path() + "/state"};
+  ScopedEnv home_env{"HOME", dir.Path() + "/home"};
+  ScopedEnv depth_env{"PIKE_HOOK_DEPTH", std::nullopt};
+
+  MockProviderEnvironment::Script mscript;
+  mscript.sse = std::nullopt;
+  mscript.sse_directory = sse_dir;
+  MockProviderEnvironment env{ws, agent, mscript};
+
+  const std::string script = WriteCountingStopScript(
+      dir.Path(), "chstop",
+      "if not o['stop_hook_active']:\n"
+      "    print(json.dumps({'decision': 'deny', 'reason': "
+      "'channel gate reason'}))\n");
+  WriteFileWithParents(agent + "/hooks.json",
+                       StopHooksFileBody({StopHookJson("ch-stop", script)}));
+
+  pike::frontend::SessionSpec spec{};
+  spec.session_mode = pike::session::SessionOpenSpec::Mode::kInMemory;
+  spec.cwd = ws;
+  spec.config_dir = agent;
+  spec.no_mcp = true;
+  pike::frontend::SessionChannel::Options opts{};
+  opts.spec = spec;
+  auto ch_res = pike::frontend::SessionChannel::Open(std::move(opts));
+  REQUIRE(ch_res.has_value());
+  if (!ch_res.has_value()) return;
+  auto ch = std::move(*ch_res);
+
+  std::optional<RunFinished> fin;
+  auto rf_sub = OnPatch<RunFinished>(*ch, [&](const auto& rf) { fin = rf; });
+  StreamRecorder rec{*ch};
+
+  const auto r = SubmitPromptAndWait(
+      ch->Loop(), *ch, SubmitPrompt{.prompt = "channel stop prompt"});
+  CHECK(r.has_value());
+  rf_sub.Reset();
+
+  CHECK(fin.has_value());
+  if (fin.has_value()) {
+    CHECK(fin->outcome == RunOutcome::kCompleted);
+  }
+  const auto& snap = ch->Snapshot();
+  VerifyPatchesMatchSnapshot(rec, snap);
+  CHECK(snap.status == pike::session::SessionStatus::kIdle);
+  CHECK(snap.last_outcome == RunOutcome::kCompleted);
+
+  const auto& reqs = ch->Models().Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 2U);
+  CHECK(!MessagesContainText(reqs[1], "channel gate reason").empty());
+  CHECK(MessagesContainText(reqs[0], "channel gate reason").empty());
+  REQUIRE(reqs[1].messages.size() >= reqs[0].messages.size());
+  for (std::size_t i = 0; i < reqs[0].messages.size(); ++i) {
+    CHECK(reqs[1].messages[i].content == reqs[0].messages[i].content);
+  }
+
+  const auto docs = StopReadJsonl(dir.Path() + "/chstop.jsonl");
+  REQUIRE(docs.size() == 2U);
+  CHECK(docs[0].Root().GetBool("stop_hook_active") ==
+        std::optional<bool>{false});
+  CHECK(docs[1].Root().GetBool("stop_hook_active") ==
+        std::optional<bool>{true});
+  CHECK(docs[0].Root().GetString("last_assistant_message") ==
+        std::optional<std::string_view>{"channel trying"});
+
+  if (fin.has_value()) {
+    CHECK(docs[0].Root().GetString("turn_id") ==
+          std::optional<std::string_view>{fin->turn_id});
+    CHECK(docs[1].Root().GetString("turn_id") ==
+          std::optional<std::string_view>{fin->turn_id});
+  }
+
+  const auto deltas = StopDeltaRecords(snap);
+  REQUIRE(deltas.size() == 1U);
+  if (deltas[0] != nullptr && fin.has_value()) {
+    CHECK(deltas[0]->turn_id == std::optional<std::string>{fin->turn_id});
+  }
+  CHECK(CountPromptRecords(snap) == 1U);
+
+  const auto started = StopStartedPatches(rec.Captured().patches);
+  const auto completed = StopCompletedPatches(rec.Captured().patches);
+  CHECK(started.size() == 2U);
+  REQUIRE(completed.size() == 2U);
+  CHECK(completed[0].status == "blocked");
+  CHECK(completed[1].status == "completed");
+
+  // Host Protocol wire projection for stop patches stays snake_case clean.
+  for (const auto& p : rec.Captured().patches) {
+    if (const auto* hc = std::get_if<HookCompleted>(&p.payload)) {
+      if (hc->event != "stop") continue;
+      const std::string wire_line =
+          pike::cli::EncodeHostPatchEvent(pike::session::ReadModelPatch{
+              .revision = p.revision, .payload = *hc});
+      pike::test::AssertJsonLineSnakeCase(wire_line);
+      const auto wdoc = pike::json::ParseDoc(wire_line);
+      REQUIRE(wdoc.has_value());
+      if (!wdoc.has_value()) return;
+      const auto patch_v = wdoc->Root().Find("patch");
+      CHECK(patch_v.GetString("event") ==
+            std::optional<std::string_view>{"stop"});
+      CHECK(patch_v.GetString("kind") ==
+            std::optional<std::string_view>{"hook_completed"});
+    }
+  }
+}
+
+TEST_CASE(
+    "Hook stop: multi-tool turns run stop once at final clean settle and "
+    "async stop never blocks") {
+  using namespace hook_stop_test;
+
+  SUBCASE("tool-call steps do not fire stop until tool work finishes") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string py =
+        "import json, sys\n"
+        "o = json.loads(sys.stdin.read())\n"
+        "open('" +
+        dir +
+        "/tt.log', 'a').write((o['last_assistant_message'] or '') + '\\n')\n";
+    const std::string script =
+        WriteStopScript(dir, "toolturns.py", py, /*python=*/true);
+    rig.WriteHooks({StopHookJson("tt-stop", script)});
+    rig.Open({.turns = {ToolTurn({BashCall("t1", "true")}),
+                        ToolTurn({BashCall("t2", "true")}),
+                        TextTurn("final answer after tools")}});
+    CHECK(PromptSync(rig.loop, rig.C(), "use tools").has_value());
+    CHECK(rig.models->Inference().RecordedRequests().size() == 3U);
+    CHECK(StopReadLines(dir + "/tt.log").size() == 1U);
+    CHECK(ReadFileOrEmpty(dir + "/tt.log") == "final answer after tools\n");
+  }
+
+  SUBCASE("async stop hook exits 2 in background without blocking settle") {
+    StopRig rig;
+    const std::string dir = rig.root.Path();
+    const std::string script =
+        WriteStopScript(dir, "async-stop.py",
+                        "import sys, time\n"
+                        "sys.stdin.read()\n"
+                        "time.sleep(0.2)\n"
+                        "sys.stderr.write('async fail')\n"
+                        "sys.exit(2)\n",
+                        /*python=*/true);
+    rig.WriteHooks({StopHookJson("async-stop", script, R"({"async":true})")});
+    rig.Open({.turns = {TextTurn("settles immediately")}});
+    CHECK(PromptSync(rig.loop, rig.C(), "go").has_value());
+    CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
+    CHECK(rig.C().Snapshot().last_outcome == RunOutcome::kCompleted);
+    CHECK(StopDeltaRecords(rig.C().Snapshot()).empty());
+    (void)PumpUntil(rig.loop, [] { return false; }, 350ms);
   }
 }
