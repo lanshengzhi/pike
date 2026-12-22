@@ -102,6 +102,7 @@ void WriteHookJson(
   w.Field("timeout_ms", h.timeout_ms);
   w.Field("additional_context_limit", h.additional_context_limit);
   w.Field("on_error", pike::config::HookErrorPolicyName(h.on_error));
+  w.Field("async", h.is_async);
   w.Field("status_message", h.status_message);
   w.StrMapField("env", h.env);
   WriteSandboxJson(w, pike::config::EffectiveHookSandbox(h, default_sandbox));
@@ -164,6 +165,7 @@ void EmitHookText(
                     std::to_string(h.timeout_ms), " additional_context_limit=",
                     std::to_string(h.additional_context_limit),
                     " on_error=", pike::config::HookErrorPolicyName(h.on_error),
+                    " async=", (h.is_async ? "true" : "false"),
                     " sandbox=", sb.enabled ? "enabled" : "disabled"}),
       out);
   EmitOut("    command: " + detail::JoinStrings(h.command, " "), out);
