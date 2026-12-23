@@ -1,6 +1,7 @@
 #include "McpHttpFixtures.hpp"
 #include "PikeE2ERunner.hpp"
 #include "TestDsl.hpp"
+#include "pike/cli/PrintMode.hpp"
 
 #include <array>
 

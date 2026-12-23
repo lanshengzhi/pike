@@ -309,44 +309,6 @@ set_source_files_properties(tests/test_main.cpp PROPERTIES
   SKIP_UNITY_BUILD_INCLUSION ON
   SKIP_PRECOMPILE_HEADERS ON
 )
-# Lifecycle Hook suites compile standalone so their addition never shifts
-# existing unity batch boundaries (which rely on shared TU using-declarations).
-set_source_files_properties(
-  tests/config/HooksConfigTest.cpp
-  tests/cli/HooksCommandTest.cpp
-  tests/session/HooksSessionTest.cpp
-  tests/session/HookReadModelTest.cpp
-  tests/session/HookPreToolUseSessionTest.cpp
-  tests/session/HookRunnerLifecycleTest.cpp
-  tests/tools/HookRunnerTest.cpp
-  tests/config/HooksContextLimitTest.cpp
-  tests/tools/HookOutputSpillTest.cpp
-  tests/session/HookPreToolRewriteTest.cpp
-  tests/session/HookPreToolContextTest.cpp
-  tests/config/HooksSandboxConfigTest.cpp
-  tests/cli/HooksSandboxCommandTest.cpp
-  tests/session/HookSandboxSessionTest.cpp
-  tests/config/HooksAsyncConfigTest.cpp
-  tests/tools/HookAsyncPoolTest.cpp
-  tests/session/HookAsyncSessionTest.cpp
-  tests/session/HookPreCompactTest.cpp
-  tests/session/HookUserPromptSubmitTest.cpp
-  tests/session/HookPostToolUseSessionTest.cpp
-  tests/session/HookContentBlocksSessionTest.cpp
-  tests/frontend/SessionSpecHooksTest.cpp
-  tests/frontend/SessionChannelHooksForwardingTest.cpp
-  tests/cli/HooksCliOverridesE2ETest.cpp
-  tests/cli/HooksDaemonE2ETest.cpp
-  tests/cli/HooksUtilityInferenceTest.cpp
-  tests/cli/HooksListCompletenessTest.cpp
-  tests/cli/HookHostProtocolE2ETest.cpp
-  tests/cli/HookRecursionE2ETest.cpp
-  PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
-)
-set_source_files_properties(
-  tests/session/HookStopSessionTest.cpp
-  PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
-)
 target_include_directories(pike_tests
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/support

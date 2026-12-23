@@ -1,5 +1,6 @@
 #include "JsonContractChecks.hpp"
 #include "TestDsl.hpp"
+#include "pike/config/ProviderCredentialStore.hpp"
 
 #include <deque>
 #include <functional>
