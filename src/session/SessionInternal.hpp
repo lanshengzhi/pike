@@ -1,5 +1,6 @@
 #pragma once
 
+#include "InteractionQueue.hpp"
 #include "SessionMedia.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelRuntime.hpp"
@@ -623,27 +624,6 @@ struct SessionCoordinator::Impl {
   struct PromptRun;
   struct McpRuntime;
 
-  struct PendingInteractionEntry {
-    enum class Kind : std::uint8_t {
-      kToolApproval = 0,
-      kMcpElicitation,
-    };
-
-    Kind kind{Kind::kToolApproval};
-    std::uint64_t seq{0};
-    std::string interaction_id{};
-    std::string turn_id{};
-    std::string tool_call_id{};
-    pike::tools::ToolApprovalRequest approval_request{};
-    std::move_only_function<void(
-        pike::Result<pike::tools::ToolApprovalDecision>)>
-        approval_complete{};
-    pike::tools::McpElicitationRequest elicitation_request{};
-    pike::tools::McpElicitationCallback elicitation_complete{};
-    bool opened{false};
-    bool settled{false};
-  };
-
   Impl(pike::EventLoop& loop_ref, pike::ai::ModelRuntime& models_ref,
        pike::tools::ToolPipeline& pipeline_ref, std::unique_ptr<Owned> owned_in,
        SessionCoordinator::Config cfg);
@@ -784,18 +764,10 @@ struct SessionCoordinator::Impl {
       std::span<const ConversationRecord> records);
   Result<void> SubmitSetExecutionPolicy(const SetExecutionPolicy& command);
   Result<void> SubmitResolveInteraction(const ResolveInteraction& command);
-  pike::AsyncOp StartToolApproval(
-      pike::tools::ToolApprovalRequest request,
-      std::move_only_function<
-          void(pike::Result<pike::tools::ToolApprovalDecision>)>
-          on_complete);
   pike::AsyncOp StartMcpElicitation(
       pike::tools::McpElicitationRequest request,
       pike::tools::McpElicitationCallback on_complete);
-  void AdvanceInteractionQueue();
-  void ReevaluateOpenApproval();
-  void CancelAllPendingInteractions(InteractionCloseReason reason,
-                                    bool publish);
+  [[nodiscard]] InteractionQueue::Hooks MakeInteractionHooks();
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitUserBash(const RunUserBash& command);
   Result<void> SubmitNewSession(const NewSession& command);
@@ -855,10 +827,7 @@ struct SessionCoordinator::Impl {
                      std::vector<pike::config::SystemPromptSection>>
       prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
-  std::uint64_t next_interaction_seq{1};
-  std::uint64_t next_interaction_id{1};
-  std::deque<std::shared_ptr<PendingInteractionEntry>> interaction_queue{};
-  bool advancing_interaction_queue{false};
+  InteractionQueue interactions{pipeline, MakeInteractionHooks()};
   bool cached_suffix_initialized{false};
   std::string cached_suffix_cwd{};
   std::string cached_system_suffix{};
