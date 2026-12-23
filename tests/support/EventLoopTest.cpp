@@ -10,7 +10,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
+#include <memory>
 #include <fcntl.h>
 #include <string>
 #include <thread>
@@ -393,4 +395,90 @@ TEST_CASE(
     CHECK(loop.IsComplete(burst.back()));
     CHECK(IsEventLoopIdle(loop));
   }
+}
+
+TEST_CASE("EventLoop: ReleaseAfterFrames runs immediately outside any frame") {
+  pike::EventLoop loop;
+  bool released = false;
+  CHECK_FALSE(loop.InCallFrame());
+  loop.ReleaseAfterFrames([&] { released = true; });
+  CHECK(released);
+}
+
+TEST_CASE(
+    "EventLoop: ReleaseAfterFrames waits for the outermost CallFrame to "
+    "close") {
+  pike::EventLoop loop;
+  std::vector<std::string> order;
+  {
+    const pike::EventLoop::CallFrame outer{loop};
+    {
+      const pike::EventLoop::CallFrame inner{loop};
+      loop.ReleaseAfterFrames([&] { order.emplace_back("first"); });
+    }
+    CHECK(loop.InCallFrame());
+    loop.ReleaseAfterFrames([&] {
+      order.emplace_back("second");
+      // Runs at depth 0, so a release requested here is not parked.
+      loop.ReleaseAfterFrames([&] { order.emplace_back("nested"); });
+    });
+    CHECK(order.empty());
+  }
+  CHECK_FALSE(loop.InCallFrame());
+  CHECK(order == std::vector<std::string>{"first", "second", "nested"});
+}
+
+TEST_CASE(
+    "EventLoop: an object released from its own timer callback outlives the "
+    "callback") {
+  // The callback keeps touching its owner after asking to release it; under
+  // ASan this is a use-after-free unless the reactor's frame defers the free.
+  struct Owner {
+    std::string payload{"still-alive"};
+  };
+  pike::EventLoop loop;
+  auto owner = std::make_unique<Owner>();
+  Owner* raw = owner.get();
+  std::string seen;
+  bool in_frame = false;
+  const pike::OpId done = loop.CreateOp();
+  (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{0}, [&] {
+    in_frame = loop.InCallFrame();
+    loop.ReleaseAfterFrames(
+        [doomed = std::move(owner)]() mutable { doomed.reset(); });
+    seen = raw->payload;
+    loop.Complete(done);
+  });
+  REQUIRE(loop.RunUntil(done, pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  CHECK(in_frame);
+  CHECK(seen == "still-alive");
+  CHECK_FALSE(loop.InCallFrame());
+}
+
+TEST_CASE("EventLoop: fd readiness callbacks run inside a CallFrame") {
+  pike::EventLoop loop;
+  std::array<int, 2> fds{};
+  REQUIRE(::pipe2(fds.data(), O_NONBLOCK | O_CLOEXEC) == 0);
+  pike::UniqueFd read_end{fds[0]};
+  pike::UniqueFd write_end{fds[1]};
+  bool in_frame = false;
+  bool released_during_callback = false;
+  bool released = false;
+  const pike::OpId done = loop.CreateOp();
+  REQUIRE(loop.RegisterFd(read_end.Get(), EPOLLIN,
+                          [&](std::uint32_t) {
+                            in_frame = loop.InCallFrame();
+                            loop.ReleaseAfterFrames([&] { released = true; });
+                            released_during_callback = released;
+                            (void)loop.RemoveFd(read_end.Get());
+                            loop.Complete(done);
+                          })
+              .has_value());
+  REQUIRE(::write(write_end.Get(), "x", 1) == 1);
+  REQUIRE(loop.RunUntil(done, pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  CHECK(in_frame);
+  CHECK_FALSE(released_during_callback);
+  CHECK(released);
 }

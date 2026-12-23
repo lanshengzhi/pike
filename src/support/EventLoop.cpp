@@ -94,6 +94,38 @@ EventLoop::EventLoop()
 
 EventLoop::~EventLoop() = default;
 
+EventLoop::CallFrame::CallFrame(EventLoop& loop) noexcept : loop_(loop) {
+  ++loop_.frame_depth_;
+}
+
+EventLoop::CallFrame::~CallFrame() {
+  if (--loop_.frame_depth_ == 0) {
+    loop_.RunParkedReleases();
+  }
+}
+
+void EventLoop::ReleaseAfterFrames(std::move_only_function<void()> release) {
+  if (!release) {
+    return;
+  }
+  if (frame_depth_ == 0) {
+    release();
+    return;
+  }
+  parked_releases_.push_back(std::move(release));
+}
+
+void EventLoop::RunParkedReleases() noexcept {
+  // A release can destroy objects that release more; drain in rounds.
+  while (!parked_releases_.empty()) {
+    auto batch = std::move(parked_releases_);
+    parked_releases_.clear();
+    for (auto& release : batch) {
+      release();
+    }
+  }
+}
+
 OpId EventLoop::CreateOp() {
   const OpId id = next_op_id_++;
   pending_ops_.insert(id);
@@ -266,6 +298,7 @@ void EventLoop::FireExpiredTimers() {
     auto node = timers_.extract(timers_.begin());
     timer_index_.erase(node.value().id);
     ArmTimerFd();
+    const CallFrame frame{*this};
     node.value().callback();
   }
   ArmTimerFd();
@@ -361,6 +394,7 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
       if (it != fds_.end()) {
         // A callback may remove its own registration while it is running.
         auto callback = it->second.callback;
+        const CallFrame frame{*this};
         (*callback)(events[idx].events);
       }
     }
