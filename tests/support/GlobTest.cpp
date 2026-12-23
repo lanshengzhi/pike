@@ -110,8 +110,8 @@ TEST_CASE("Glob: ParseGitIgnoreContent and MatchGitIgnoreRule") {
 
   CHECK(rules[5].pattern == "important.log");
   CHECK(rules[5].negated);
-  CHECK(MatchGitIgnoreRule(rules[5], "x/important.log", "important.log",
-                           false));
+  CHECK(
+      MatchGitIgnoreRule(rules[5], "x/important.log", "important.log", false));
 
   CHECK(rules[6].pattern == "#hash");
   CHECK(MatchGitIgnoreRule(rules[6], "#hash", "#hash", false));

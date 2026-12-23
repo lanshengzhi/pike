@@ -62,7 +62,6 @@ constexpr bool kAddressSanitizerActive = false;
 constexpr bool kAddressSanitizerActive = false;
 #endif
 
-
 struct JsRuntimeDeleter {
   void operator()(JSRuntime* rt) const noexcept {
     if (rt != nullptr) {
@@ -1393,9 +1392,8 @@ WorkerCompleteWire ExecuteScript(
           ExtractedException{.message = prelude_src.error().message});
       return reply;
     }
-    auto compiled =
-        CompileToBytecode(rt.get(), *prelude_src, kPreludeFilename,
-                          state.alloc_state, compile_err);
+    auto compiled = CompileToBytecode(rt.get(), *prelude_src, kPreludeFilename,
+                                      state.alloc_state, compile_err);
     if (!compiled.has_value()) {
       SetWorkerOrOomError(reply, "failed to compile codemode prelude: ",
                           std::move(compile_err));

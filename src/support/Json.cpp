@@ -1509,8 +1509,8 @@ Status DecodeStructByTable(View view, void* obj,
       void* ptr = base + offsets[i];
       switch (f.tag) {
         case FieldTag::kCustom:
-          st = f.custom_decode(val, ptr, f.extras, policy, &field_path,
-                               f.flags);
+          st =
+              f.custom_decode(val, ptr, f.extras, policy, &field_path, f.flags);
           break;
         case FieldTag::kBool:
           st = DecodeBuiltinField<bool>(val, ptr, f.extras, f.flags, policy,

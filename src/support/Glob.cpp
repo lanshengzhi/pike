@@ -125,9 +125,9 @@ void StepGlobLiteral(char lit, bool is_q, bool ignore_case,
   const char folded = ignore_case ? ToLowerAsciiChar(lit) : lit;
   for (std::size_t j = 0; j < text.size(); ++j) {
     if (prev[j] == 0) continue;
-    const bool hit = is_q ? (text[j] != '/')
-                          : ((ignore_case ? ToLowerAsciiChar(text[j])
-                                          : text[j]) == folded);
+    const bool hit =
+        is_q ? (text[j] != '/')
+             : ((ignore_case ? ToLowerAsciiChar(text[j]) : text[j]) == folded);
     if (hit) curr[j + 1U] = 1;
   }
 }

@@ -2333,29 +2333,9 @@ struct OpenAiResponsesTraits {
                                     spec.version_prefix, spec.stream_path);
   }
 
-  static pike::Result<std::string> EncodeRequest(
-      const InferenceRequest& req, const detail::ProtocolAdapterConfig& cfg) {
-    const std::string bare = StripProviderPrefix(req.model, "openai");
-    if (bare.empty()) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "OpenAI Responses protocol adapter requires a non-empty model id");
-    }
-    pike::json::Writer w;
-    w.BeginObject();
-    w.Field("model", bare);
-    if (req.compat.supports_store.value_or(true)) {
-      w.Field("store", false);
-    }
-    w.Field("stream", true);
-    w.BeginArray("include");
-    w.Elem("reasoning.encrypted_content");
-    w.EndArray();
-    if (!req.system.empty()) {
-      w.Field("instructions", req.system);
-    }
-    const bool changes = req.compat.tool_updates == ToolUpdateMode::kChanges &&
-                         req.compat.supports_developer_role.value_or(true);
+  // True when tools added mid-conversation can be sent as incremental updates
+  // instead of redeclaring the whole list up front.
+  static bool UsesIncrementalTools(const InferenceRequest& req, bool changes) {
     bool incremental =
         (changes || req.compat.tool_updates == ToolUpdateMode::kAdditions) &&
         !req.tool_additions.empty();
@@ -2374,13 +2354,16 @@ struct OpenAiResponsesTraits {
         if (req.tools[i].openai_lark_grammar) incremental = false;
       }
     }
-    const auto& routing_key = incremental && !req.tool_prefix_key.empty()
-                                  ? req.tool_prefix_key
-                                  : req.cache.routing_key;
+    return incremental;
+  }
+
+  static void WriteCacheAndSampling(pike::json::Writer& w,
+                                    const InferenceRequest& req,
+                                    const detail::ProtocolAdapterConfig& cfg,
+                                    std::string_view routing_key) {
     if (req.cache.retention != CacheRetention::kNone) {
       if (cfg.allow_prompt_cache_key && !routing_key.empty()) {
-        w.Field("prompt_cache_key",
-                std::string_view{routing_key}.substr(0, 64));
+        w.Field("prompt_cache_key", routing_key.substr(0, 64));
       }
       if (req.cache.retention == CacheRetention::kLong) {
         w.Field("prompt_cache_retention", "24h");
@@ -2411,37 +2394,114 @@ struct OpenAiResponsesTraits {
       w.EndObject();
       w.EndObject();
     }
-    auto write_tools = [&](std::span<const ToolSchema> tools, bool deferred) {
-      w.BeginArray("tools");
-      for (const auto& t : tools) {
-        w.BeginObject();
-        if (t.openai_lark_grammar.has_value() &&
-            !t.openai_lark_grammar->empty()) {
-          w.Field("type", "custom");
-          w.Field("name", t.name);
-          if (!t.description.empty()) w.Field("description", t.description);
-          w.BeginObject("format");
-          w.Field("type", "grammar");
-          w.Field("syntax", "lark");
-          w.Field("definition", *t.openai_lark_grammar);
-          w.EndObject();
-        } else {
-          w.Field("type", "function");
-          if (deferred) w.Field("defer_loading", true);
-          w.Field("name", t.name);
-          if (!t.description.empty()) w.Field("description", t.description);
-          WriteObjectFieldOrEmpty(w, "parameters", t.parameters_json, true);
-        }
+  }
+
+  static void WriteTools(pike::json::Writer& w,
+                         std::span<const ToolSchema> tools, bool deferred) {
+    w.BeginArray("tools");
+    for (const auto& t : tools) {
+      w.BeginObject();
+      if (t.openai_lark_grammar.has_value() &&
+          !t.openai_lark_grammar->empty()) {
+        w.Field("type", "custom");
+        w.Field("name", t.name);
+        if (!t.description.empty()) w.Field("description", t.description);
+        w.BeginObject("format");
+        w.Field("type", "grammar");
+        w.Field("syntax", "lark");
+        w.Field("definition", *t.openai_lark_grammar);
+        w.EndObject();
+      } else {
+        w.Field("type", "function");
+        if (deferred) w.Field("defer_loading", true);
+        w.Field("name", t.name);
+        if (!t.description.empty()) w.Field("description", t.description);
+        WriteObjectFieldOrEmpty(w, "parameters", t.parameters_json, true);
+      }
+      w.EndObject();
+    }
+    w.EndArray();
+  }
+
+  static void WriteAdditionalTools(pike::json::Writer& w,
+                                   std::span<const ToolSchema> items) {
+    w.BeginObject();
+    w.Field("type", "additional_tools");
+    w.Field("role", "developer");
+    WriteTools(w, items, false);
+    w.EndObject();
+  }
+
+  // Declares `items` as loaded before message `message_index`: one
+  // `additional_tools` item when the route accepts tool changes, otherwise a
+  // completed client `tool_search` call/output pair.
+  static void WriteToolAddition(pike::json::Writer& w,
+                                std::span<const ToolSchema> items, bool changes,
+                                std::size_t message_index,
+                                std::size_t first_tool) {
+    if (changes) {
+      WriteAdditionalTools(w, items);
+      return;
+    }
+    const auto id = "pike_tool_load_" + std::to_string(message_index) + "_" +
+                    std::to_string(first_tool);
+    std::string query;
+    for (const auto& tool : items) {
+      if (!query.empty()) query.push_back(' ');
+      query += tool.name;
+    }
+    for (bool output : {false, true}) {
+      w.BeginObject();
+      w.Field("type", output ? "tool_search_output" : "tool_search_call");
+      w.Field("call_id", id);
+      w.Field("execution", "client");
+      w.Field("status", "completed");
+      if (output)
+        WriteTools(w, items, true);
+      else {
+        w.BeginObject("arguments");
+        w.Field("query", query);
+        w.Field("limit", items.size());
         w.EndObject();
       }
-      w.EndArray();
-    };
+      w.EndObject();
+    }
+  }
+
+  static pike::Result<std::string> EncodeRequest(
+      const InferenceRequest& req, const detail::ProtocolAdapterConfig& cfg) {
+    const std::string bare = StripProviderPrefix(req.model, "openai");
+    if (bare.empty()) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "OpenAI Responses protocol adapter requires a non-empty model id");
+    }
+    pike::json::Writer w;
+    w.BeginObject();
+    w.Field("model", bare);
+    if (req.compat.supports_store.value_or(true)) {
+      w.Field("store", false);
+    }
+    w.Field("stream", true);
+    w.BeginArray("include");
+    w.Elem("reasoning.encrypted_content");
+    w.EndArray();
+    if (!req.system.empty()) {
+      w.Field("instructions", req.system);
+    }
+    const bool changes = req.compat.tool_updates == ToolUpdateMode::kChanges &&
+                         req.compat.supports_developer_role.value_or(true);
+    const bool incremental = UsesIncrementalTools(req, changes);
+    const auto& routing_key = incremental && !req.tool_prefix_key.empty()
+                                  ? req.tool_prefix_key
+                                  : req.cache.routing_key;
+    WriteCacheAndSampling(w, req, cfg, routing_key);
     const auto tools = std::span{req.tools};
     const auto initial_count =
         incremental ? req.tool_additions.front().first_tool : tools.size();
     if (!tools.empty()) {
       if (!changes && initial_count)
-        write_tools(tools.first(initial_count), false);
+        WriteTools(w, tools.first(initial_count), false);
       w.Field("parallel_tool_calls", true);
     }
     const auto custom_calls = ResponsesCustomCalls(req);
@@ -2449,14 +2509,8 @@ struct OpenAiResponsesTraits {
         req.compat.supports_developer_role.value_or(true) ? "developer"
                                                           : "system";
     w.BeginArray("input");
-    auto additional = [&](std::span<const ToolSchema> items) {
-      w.BeginObject();
-      w.Field("type", "additional_tools");
-      w.Field("role", "developer");
-      write_tools(items, false);
-      w.EndObject();
-    };
-    if (changes && initial_count) additional(tools.first(initial_count));
+    if (changes && initial_count)
+      WriteAdditionalTools(w, tools.first(initial_count));
     if (!req.system_suffix.empty()) {
       WriteResponsesMessage(w,
                             ModelMessage{.role = MessageRole::kSystem,
@@ -2471,34 +2525,8 @@ struct OpenAiResponsesTraits {
         const auto end = update == req.tool_additions.size()
                              ? tools.size()
                              : req.tool_additions[update].first_tool;
-        const auto items = tools.subspan(first, end - first);
-        if (changes) {
-          additional(items);
-          continue;
-        }
-        const auto id =
-            "pike_tool_load_" + std::to_string(i) + "_" + std::to_string(first);
-        std::string query;
-        for (const auto& tool : items) {
-          if (!query.empty()) query.push_back(' ');
-          query += tool.name;
-        }
-        for (bool output : {false, true}) {
-          w.BeginObject();
-          w.Field("type", output ? "tool_search_output" : "tool_search_call");
-          w.Field("call_id", id);
-          w.Field("execution", "client");
-          w.Field("status", "completed");
-          if (output)
-            write_tools(items, true);
-          else {
-            w.BeginObject("arguments");
-            w.Field("query", query);
-            w.Field("limit", items.size());
-            w.EndObject();
-          }
-          w.EndObject();
-        }
+        WriteToolAddition(w, tools.subspan(first, end - first), changes, i,
+                          first);
       }
       if (i < req.messages.size())
         WriteResponsesMessage(w, req.messages[i], custom_calls, system_role);

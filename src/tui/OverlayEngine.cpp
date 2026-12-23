@@ -3109,11 +3109,12 @@ void OverlayEngine::SetProviderError(
 
 std::optional<OverlaySpec> OverlayEngine::BuildModalOverlay(
     const pike::session::ReadModelBase& base, const Theme& theme,
-    int screen_width, int screen_height,
-    const KeybindingsManager* keybindings, bool hyperlinks_enabled) {
+    int screen_width, int screen_height, const KeybindingsManager* keybindings,
+    bool hyperlinks_enabled) {
   if (!IsModalOpen()) return std::nullopt;
-  const OverlayRenderCtx ctx{base, theme, screen_width, screen_height,
-                             hyperlinks_enabled, keybindings};
+  const OverlayRenderCtx ctx{
+      base,       theme, screen_width, screen_height, hyperlinks_enabled,
+      keybindings};
   return std::visit(
       [&](auto& state) -> std::optional<OverlaySpec> {
         using T = std::decay_t<decltype(state)>;

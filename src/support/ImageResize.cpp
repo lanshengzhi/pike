@@ -273,8 +273,8 @@ std::array<float, 256> BuildSrgbToLinearLut() noexcept {
   std::array<float, 256> lut{};
   for (std::size_t i = 0U; i < 256U; ++i) {
     const float c = static_cast<float>(i) / 255.0F;
-    lut[i] = (c <= 0.04045F) ? (c / 12.92F)
-                             : std::pow((c + 0.055F) / 1.055F, 2.4F);
+    lut[i] =
+        (c <= 0.04045F) ? (c / 12.92F) : std::pow((c + 0.055F) / 1.055F, 2.4F);
   }
   return lut;
 }
@@ -302,8 +302,7 @@ struct AxisPlan {
 AxisPlan BuildAxisPlan(std::uint32_t src_len, std::uint32_t dst_len) {
   AxisPlan plan;
   plan.taps.resize(dst_len);
-  const float scale =
-      static_cast<float>(dst_len) / static_cast<float>(src_len);
+  const float scale = static_cast<float>(dst_len) / static_cast<float>(src_len);
   const float filter_scale = (scale < 1.0F) ? scale : 1.0F;
   const float support = 2.0F / filter_scale;
   const auto max_taps =
@@ -311,13 +310,11 @@ AxisPlan BuildAxisPlan(std::uint32_t src_len, std::uint32_t dst_len) {
   plan.weights.reserve(static_cast<std::size_t>(dst_len) * max_taps);
 
   for (std::uint32_t dst_i = 0U; dst_i < dst_len; ++dst_i) {
-    const float center =
-        (static_cast<float>(dst_i) + 0.5F) / scale - 0.5F;
+    const float center = (static_cast<float>(dst_i) + 0.5F) / scale - 0.5F;
     const int left =
         std::max(0, static_cast<int>(std::floor(center - support)));
-    const int right = std::min(
-        static_cast<int>(src_len) - 1,
-        static_cast<int>(std::ceil(center + support)));
+    const int right = std::min(static_cast<int>(src_len) - 1,
+                               static_cast<int>(std::ceil(center + support)));
     const auto w_offset = static_cast<std::uint32_t>(plan.weights.size());
     float sum = 0.0F;
     for (int s = left; s <= right; ++s) {
@@ -703,9 +700,9 @@ Result<std::string> ZlibDecompress(std::span<const std::uint8_t> compressed) {
                 "invalid compressed payload length");
   }
   int out_len = 0;
-  char* raw = stbi_zlib_decode_malloc(
-      reinterpret_cast<const char*>(compressed.data()),
-      static_cast<int>(compressed.size()), &out_len);
+  char* raw =
+      stbi_zlib_decode_malloc(reinterpret_cast<const char*>(compressed.data()),
+                              static_cast<int>(compressed.size()), &out_len);
   if (raw == nullptr || out_len < 0) {
     if (raw != nullptr) {
       stbi_image_free(raw);

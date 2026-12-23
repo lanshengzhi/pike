@@ -151,7 +151,8 @@ ParsedAuthInput ParseAuthorizationInput(std::string_view raw) {
                                          : val.substr(q + 1, frag - (q + 1));
       auto params = pike::ParseQueryParams(query);
       return {.code = params["code"],
-              .state = params["state"], .error = params["error"]};
+              .state = params["state"],
+              .error = params["error"]};
     }
     return {};
   }
@@ -162,7 +163,8 @@ ParsedAuthInput ParseAuthorizationInput(std::string_view raw) {
   if (val.find("code=") != std::string_view::npos) {
     auto params = pike::ParseQueryParams(val);
     return {.code = params["code"],
-            .state = params["state"], .error = params["error"]};
+            .state = params["state"],
+            .error = params["error"]};
   }
   return {.code = std::string{val}};
 }
@@ -291,8 +293,7 @@ pike::Result<OAuthCredentialData> ParseTokenEndpointJson(
                 "OAuth token exchange failed for '" +
                     std::string{provider_name} + "' (HTTP " +
                     std::to_string(resp.http_status) + ")" +
-                    (error_code.empty() ? std::string{}
-                                        : (": " + error_code)))
+                    (error_code.empty() ? std::string{} : (": " + error_code)))
         .WithSysOrHttpCode(resp.http_status);
   }
   const auto doc = pike::json::ParseDoc(resp.body);
@@ -310,7 +311,8 @@ pike::Result<OAuthCredentialData> ParseTokenEndpointJson(
   std::int64_t expires_at = 0;
   if (const auto exp_in = root.GetDouble("expires_in");
       exp_in && std::isfinite(*exp_in) && *exp_in > 0.0 &&
-      *exp_in <= static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+      *exp_in <=
+          static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
     const auto exp_seconds = static_cast<std::int64_t>(*exp_in);
     if (exp_seconds <= std::numeric_limits<std::int64_t>::max() - now)
       expires_at = now + exp_seconds;
@@ -414,9 +416,9 @@ std::optional<double> ParseFiniteJsonNumber(const pike::json::View& value) {
   const std::string_view trimmed = TrimAscii(*text);
   if (trimmed.empty()) return std::nullopt;
   double number = 0.0;
-  const auto [ptr, ec] = std::from_chars(
-      trimmed.data(), trimmed.data() + trimmed.size(), number,
-      std::chars_format::general);
+  const auto [ptr, ec] =
+      std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), number,
+                      std::chars_format::general);
   if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size() ||
       !std::isfinite(number)) {
     return std::nullopt;
@@ -430,8 +432,7 @@ std::optional<std::chrono::milliseconds> ParseOpenAiPollInterval(
   if (!value) return std::nullopt;
   const auto seconds = ParseFiniteJsonNumber(value);
   if (!seconds || *seconds < 0.0 ||
-      *seconds > static_cast<double>(
-                     std::numeric_limits<std::int64_t>::max()) /
+      *seconds > static_cast<double>(std::numeric_limits<std::int64_t>::max()) /
                      1000.0) {
     return std::nullopt;
   }
@@ -452,8 +453,7 @@ bool HasRequiredOpenAiTokenFields(std::string_view body) {
 
 std::chrono::milliseconds SecondsToMilliseconds(std::int64_t seconds) {
   seconds = std::max<std::int64_t>(0, seconds);
-  const auto max_seconds =
-      std::chrono::milliseconds::max().count() / 1000;
+  const auto max_seconds = std::chrono::milliseconds::max().count() / 1000;
   if (seconds > max_seconds) return std::chrono::milliseconds::max();
   return std::chrono::milliseconds{seconds * 1000};
 }
@@ -544,6 +544,10 @@ struct OAuthLoginSession::Impl {
     lifetime.Invalidate();
     Cleanup();
   }
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
 
   void CloseLoopbackSockets() noexcept {
     if (listen_fd.Valid()) {
@@ -654,17 +658,16 @@ struct OAuthLoginSession::Impl {
                          std::string message) {
     if (budget.count() <= 0) return;
     const auto weak = lifetime.Weak();
-    timeout_timer.ScheduleAfter(loop, budget,
-                                [weak, msg = std::move(message)]() {
-                                  auto* self = weak.Get();
-                                  if (!self || !self->active) return;
-                                  if (self->flow_kind ==
-                                      OAuthFlowKind::kOpenAiDeviceCode) {
-                                    self->FinishOpenAiDeviceTimeout();
-                                    return;
-                                  }
-                                  self->Finish(Fail(ErrorCode::kTimeout, msg));
-                                });
+    timeout_timer.ScheduleAfter(
+        loop, budget, [weak, msg = std::move(message)]() {
+          auto* self = weak.Get();
+          if (!self || !self->active) return;
+          if (self->flow_kind == OAuthFlowKind::kOpenAiDeviceCode) {
+            self->FinishOpenAiDeviceTimeout();
+            return;
+          }
+          self->Finish(Fail(ErrorCode::kTimeout, msg));
+        });
   }
 
   // ---- PKCE / OpenRouter Loopback + Token Exchange -------------------------
@@ -832,12 +835,12 @@ struct OAuthLoginSession::Impl {
   }
 
   void IncreasePollInterval() noexcept {
-    constexpr auto increment = std::chrono::seconds{5};
+    constexpr auto kIncrement = std::chrono::seconds{5};
     const auto max_interval = std::chrono::milliseconds::max();
-    if (poll_interval > max_interval - increment)
+    if (poll_interval > max_interval - kIncrement)
       poll_interval = max_interval;
     else
-      poll_interval += increment;
+      poll_interval += kIncrement;
   }
 
   void BeginDeviceAuthorization(std::string verification_uri,
@@ -868,8 +871,8 @@ struct OAuthLoginSession::Impl {
   void ExchangeOpenAiDeviceAuthorizationCode(std::string code,
                                              std::string verifier) {
     pkce_verifier = std::move(verifier);
-    redirect_uri = OpenAiDeviceAuthBaseUrl(device_token_url) +
-                   "/deviceauth/callback";
+    redirect_uri =
+        OpenAiDeviceAuthBaseUrl(device_token_url) + "/deviceauth/callback";
     const auto weak = lifetime.Weak();
     EmitStatus("Exchanging authorization code...");
     if (!weak.Alive() || !active) return;
@@ -885,13 +888,12 @@ struct OAuthLoginSession::Impl {
       }
       if (resp->http_status < 200 || resp->http_status >= 300) {
         const std::string error_code = SafeOAuthErrorCode(resp->body);
-        self.Finish(Fail(
-                       ErrorCode::kAuthError,
-                       "OpenAI token exchange failed (HTTP " +
-                           std::to_string(resp->http_status) +
-                           (error_code.empty() ? std::string{}
-                                               : (": " + error_code)))
-                       .WithSysOrHttpCode(resp->http_status));
+        self.Finish(
+            Fail(ErrorCode::kAuthError,
+                 "OpenAI token exchange failed (HTTP " +
+                     std::to_string(resp->http_status) +
+                     (error_code.empty() ? std::string{} : (": " + error_code)))
+                .WithSysOrHttpCode(resp->http_status));
         return;
       }
       if (!HasRequiredOpenAiTokenFields(resp->body)) {
@@ -899,17 +901,16 @@ struct OAuthLoginSession::Impl {
                          "OpenAI token response missing required fields"));
         return;
       }
-      auto cred = ParseTokenEndpointJson(
-          self.provider_name, *resp, self.token_url, self.client_id,
-          self.scope, self.is_subscription);
+      auto cred = ParseTokenEndpointJson(self.provider_name, *resp,
+                                         self.token_url, self.client_id,
+                                         self.scope, self.is_subscription);
       if (!cred.has_value()) {
         self.Finish(std::unexpected(std::move(cred.error())));
         return;
       }
       if (cred->account_id.empty()) {
-        self.Finish(Fail(
-            ErrorCode::kAuthError,
-            "OpenAI token response missing chatgpt_account_id"));
+        self.Finish(Fail(ErrorCode::kAuthError,
+                         "OpenAI token response missing chatgpt_account_id"));
         return;
       }
       self.Finish(OAuthLoginOutcome{.oauth = std::move(*cred)});
@@ -947,53 +948,50 @@ struct OAuthLoginSession::Impl {
     w.EndObject();
     dc_req.body = w.Finish();
 
-    PostHttp(std::move(dc_req),
-             [verification_uri](Impl& self,
-                                pike::Result<pike::HttpResponse> resp) {
-               if (!resp.has_value()) {
-                 self.Finish(std::unexpected(std::move(resp.error())));
-                 return;
-               }
-               if (resp->http_status < 200 || resp->http_status >= 300) {
-                 const std::string error_code = SafeOAuthErrorCode(resp->body);
-                 const std::string message =
-                     resp->http_status == 404
-                         ? "OpenAI device code login is not enabled for this "
-                           "server"
-                         : "OpenAI device code request failed (HTTP " +
-                               std::to_string(resp->http_status) +
-                               (error_code.empty()
-                                    ? std::string{}
-                                    : (": " + error_code));
-                 self.Finish(Fail(ErrorCode::kAuthError, message));
-                 return;
-               }
-               const auto doc = pike::json::ParseDoc(resp->body);
-               if (!doc || !doc->Root().IsObject()) {
-                 self.Finish(Fail(
-                     ErrorCode::kParseError,
-                     "OpenAI device code response is not valid JSON"));
-                 return;
-               }
-               const auto root = doc->Root();
-               const auto device_auth_id_value =
-                   root.GetString("device_auth_id");
-               const auto user_code = root.GetString("user_code");
-               const auto interval = ParseOpenAiPollInterval(root);
-               if (!device_auth_id_value || device_auth_id_value->empty() ||
-                   !user_code || user_code->empty() || !interval) {
-                 self.Finish(Fail(
-                     ErrorCode::kParseError,
+    PostHttp(
+        std::move(dc_req),
+        [verification_uri](Impl& self, pike::Result<pike::HttpResponse> resp) {
+          if (!resp.has_value()) {
+            self.Finish(std::unexpected(std::move(resp.error())));
+            return;
+          }
+          if (resp->http_status < 200 || resp->http_status >= 300) {
+            const std::string error_code = SafeOAuthErrorCode(resp->body);
+            const std::string message =
+                resp->http_status == 404
+                    ? "OpenAI device code login is not enabled for this "
+                      "server"
+                    : "OpenAI device code request failed (HTTP " +
+                          std::to_string(resp->http_status) +
+                          (error_code.empty() ? std::string{}
+                                              : (": " + error_code));
+            self.Finish(Fail(ErrorCode::kAuthError, message));
+            return;
+          }
+          const auto doc = pike::json::ParseDoc(resp->body);
+          if (!doc || !doc->Root().IsObject()) {
+            self.Finish(Fail(ErrorCode::kParseError,
+                             "OpenAI device code response is not valid JSON"));
+            return;
+          }
+          const auto root = doc->Root();
+          const auto device_auth_id_value = root.GetString("device_auth_id");
+          const auto user_code = root.GetString("user_code");
+          const auto interval = ParseOpenAiPollInterval(root);
+          if (!device_auth_id_value || device_auth_id_value->empty() ||
+              !user_code || user_code->empty() || !interval) {
+            self.Finish(
+                Fail(ErrorCode::kParseError,
                      "OpenAI device code response missing required fields"));
-                 return;
-               }
+            return;
+          }
 
-               self.device_auth_id = std::string{*device_auth_id_value};
-               const auto budget = std::min(self.options.timeout,
-                                            kOpenAiDeviceCodeTimeout);
-               self.BeginDeviceAuthorization(
-                   verification_uri, std::string{*user_code}, *interval, budget);
-             });
+          self.device_auth_id = std::string{*device_auth_id_value};
+          const auto budget =
+              std::min(self.options.timeout, kOpenAiDeviceCodeTimeout);
+          self.BeginDeviceAuthorization(
+              verification_uri, std::string{*user_code}, *interval, budget);
+        });
   }
 
   void PollOpenAiDeviceToken() {
@@ -1023,9 +1021,8 @@ struct OAuthLoginSession::Impl {
       if (resp->http_status >= 200 && resp->http_status < 300) {
         const auto doc = pike::json::ParseDoc(resp->body);
         if (!doc || !doc->Root().IsObject()) {
-          self.Finish(Fail(
-              ErrorCode::kParseError,
-              "OpenAI device token response is not valid JSON"));
+          self.Finish(Fail(ErrorCode::kParseError,
+                           "OpenAI device token response is not valid JSON"));
           return;
         }
         const auto root = doc->Root();
@@ -1033,9 +1030,9 @@ struct OAuthLoginSession::Impl {
         const auto code_verifier = root.GetString("code_verifier");
         if (!authorization_code || authorization_code->empty() ||
             !code_verifier || code_verifier->empty()) {
-          self.Finish(Fail(
-              ErrorCode::kParseError,
-              "OpenAI device token response missing required fields"));
+          self.Finish(
+              Fail(ErrorCode::kParseError,
+                   "OpenAI device token response missing required fields"));
           return;
         }
         self.ExchangeOpenAiDeviceAuthorizationCode(
@@ -1058,11 +1055,11 @@ struct OAuthLoginSession::Impl {
         self.ScheduleDevicePoll(self.poll_interval);
         return;
       }
-      self.Finish(Fail(ErrorCode::kAuthError,
-                       "OpenAI device token poll failed (HTTP " +
-                           std::to_string(resp->http_status) +
-                           (poll_error.empty() ? std::string{}
-                                               : (": " + poll_error))));
+      self.Finish(
+          Fail(ErrorCode::kAuthError,
+               "OpenAI device token poll failed (HTTP " +
+                   std::to_string(resp->http_status) +
+                   (poll_error.empty() ? std::string{} : (": " + poll_error))));
     });
   }
 
@@ -1108,8 +1105,7 @@ struct OAuthLoginSession::Impl {
             ErrorCode::kAuthError,
             "OAuth device code request failed (HTTP " +
                 std::to_string(resp->http_status) +
-                (error_code.empty() ? std::string{}
-                                    : (": " + error_code))));
+                (error_code.empty() ? std::string{} : (": " + error_code))));
         return;
       }
       const auto doc = pike::json::ParseDoc(resp->body);
@@ -1128,12 +1124,12 @@ struct OAuthLoginSession::Impl {
         return;
       }
       self.device_code = std::string{*dc};
-      const auto interval = SecondsToMilliseconds(
-          root.GetInt64("interval").value_or(5));
+      const auto interval =
+          SecondsToMilliseconds(root.GetInt64("interval").value_or(5));
       const std::int64_t expires_in =
           std::max<std::int64_t>(1, root.GetInt64("expires_in").value_or(900));
-      const auto budget = std::min(self.options.timeout,
-                                   SecondsToMilliseconds(expires_in));
+      const auto budget =
+          std::min(self.options.timeout, SecondsToMilliseconds(expires_in));
       self.TryOpenBrowserAsync(*uri);
       self.BeginDeviceAuthorization(std::string{*uri}, std::string{*uc},
                                     interval, budget);
@@ -1155,8 +1151,8 @@ struct OAuthLoginSession::Impl {
     const auto remaining =
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
     if (remaining <= std::chrono::milliseconds{1}) return;
-    const auto bounded_delay = std::min(
-        std::max(delay, std::chrono::milliseconds{0}), remaining);
+    const auto bounded_delay =
+        std::min(std::max(delay, std::chrono::milliseconds{0}), remaining);
     const auto weak = lifetime.Weak();
     poll_timer.ScheduleAfter(loop, bounded_delay, [weak]() {
       auto* self = weak.Get();
@@ -1353,10 +1349,10 @@ struct OAuthLoginSession::Impl {
       if (!parsed.error.empty()) {
         const std::string error_code =
             SanitizeOAuthDiagnosticCode(parsed.error);
-        Finish(Fail(ErrorCode::kAuthError,
-                    "OAuth redirect contains error: " +
-                        (error_code.empty() ? "authorization failed"
-                                            : error_code)));
+        Finish(Fail(
+            ErrorCode::kAuthError,
+            "OAuth redirect contains error: " +
+                (error_code.empty() ? "authorization failed" : error_code)));
         return;
       }
       if (parsed.code.empty()) {
@@ -1409,12 +1405,11 @@ struct OAuthLoginSession::Impl {
     }
     const auto parsed = ParseAuthorizationInput(raw_input);
     if (!parsed.error.empty()) {
-      const std::string error_code =
-          SanitizeOAuthDiagnosticCode(parsed.error);
-      return Fail(ErrorCode::kAuthError,
-                  "OAuth authorization failed: " +
-                      (error_code.empty() ? "authorization failed"
-                                          : error_code));
+      const std::string error_code = SanitizeOAuthDiagnosticCode(parsed.error);
+      return Fail(
+          ErrorCode::kAuthError,
+          "OAuth authorization failed: " +
+              (error_code.empty() ? "authorization failed" : error_code));
     }
     if (!expected_state.empty() && !parsed.state.empty() &&
         parsed.state != expected_state) {
