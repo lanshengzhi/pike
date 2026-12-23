@@ -751,11 +751,11 @@ struct SessionCoordinator::Impl::PromptRun
         .cache_scope_override = host.settings.Effective().prompt_cache_scope,
         .read_media_blob =
             [&host](std::string_view sha256) {
-              return host.ReadMediaBlob(sha256);
+              return host.media.Read(sha256);
             },
         .read_media_blob_base64 =
             [&host](std::string_view sha256) {
-              return host.ReadMediaBlobBase64(sha256);
+              return host.media.ReadBase64(sha256);
             },
         .active_model =
             host.models.Catalog().ResolveModel(host.settings.Effective().model),

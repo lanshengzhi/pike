@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SessionMedia.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/StreamEvent.hpp"
@@ -28,7 +29,6 @@
 #include <deque>
 #include <functional>
 #include <limits>
-#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -734,12 +734,6 @@ struct SessionCoordinator::Impl {
   };
   [[nodiscard]] Result<PreparedPrompt> PreparePromptSubmission(
       const SubmitPrompt& command);
-  [[nodiscard]] Result<pike::MediaRef> StoreMediaBytes(
-      std::span<const std::uint8_t> bytes, std::string filename);
-  [[nodiscard]] Result<std::string> ReadMediaBlob(
-      std::string_view sha256) const;
-  [[nodiscard]] Result<std::string> ReadMediaBlobBase64(
-      std::string_view sha256);
   void PublishMediaDiagnostics(
       const std::vector<pike::config::ResourceDiagnostic>& diagnostics);
   [[nodiscard]] std::optional<pike::ai::ProviderProtocol>
@@ -839,13 +833,7 @@ struct SessionCoordinator::Impl {
   std::shared_ptr<pike::tools::HookRunner> hook_runner{};
   std::shared_ptr<const pike::config::HooksConfig> active_hooks{};
   std::vector<std::string> active_disabled_skills{};
-  std::optional<pike::MediaBlobStore> media_blob_store{};
-  std::unordered_map<std::string, std::string> memory_blobs{};
-  using MediaBase64LruList = std::list<std::pair<std::string, std::string>>;
-  MediaBase64LruList media_base64_lru{};
-  std::unordered_map<std::string, MediaBase64LruList::iterator>
-      media_base64_index{};
-  std::size_t media_base64_bytes{0};
+  SessionMedia media{};
   std::optional<bool> session_trust_override{};
   std::uint64_t reload_generation{0};
   std::unique_ptr<McpRuntime> mcp{};
