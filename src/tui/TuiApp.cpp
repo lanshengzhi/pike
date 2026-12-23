@@ -9,7 +9,7 @@
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/support/UniqueFd.hpp"
-#include "pike/tui/TuiSession.hpp"
+#include "pike/tui/internal/TuiSession.hpp"
 
 #include <array>
 #include <cctype>

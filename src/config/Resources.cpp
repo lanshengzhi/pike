@@ -1,6 +1,6 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ContextFiles.hpp"
-#include "pike/config/Frontmatter.hpp"
+#include "Frontmatter.hpp"
 #include "pike/config/HooksConfig.hpp"
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/ResourceLoader.hpp"

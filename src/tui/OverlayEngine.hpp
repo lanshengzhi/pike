@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pike/tui/Completion.hpp"
+#include "pike/tui/internal/Completion.hpp"
 #include "DifferentialRenderer.hpp"
 #include "Keybindings.hpp"
 #include "TerminalInput.hpp"

@@ -1,4 +1,4 @@
-#include "pike/tui/SyntaxHighlight.hpp"
+#include "pike/tui/internal/SyntaxHighlight.hpp"
 
 #include <doctest/doctest.h>
 

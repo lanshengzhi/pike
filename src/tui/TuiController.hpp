@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pike/tui/Completion.hpp"
+#include "pike/tui/internal/Completion.hpp"
 #include "DifferentialRenderer.hpp"
 #include "GitStatus.hpp"
 #include "Keybindings.hpp"
@@ -26,9 +26,9 @@
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
-#include "pike/tui/RenderScheduler.hpp"
+#include "pike/tui/internal/RenderScheduler.hpp"
 #include "pike/tui/TuiApp.hpp"
-#include "pike/tui/TuiSession.hpp"
+#include "pike/tui/internal/TuiSession.hpp"
 
 #include <array>
 #include <cstdint>

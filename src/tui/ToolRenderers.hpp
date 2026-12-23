@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Theme.hpp"
-#include "pike/tui/SyntaxHighlight.hpp"
+#include "pike/tui/internal/SyntaxHighlight.hpp"
 
 #include <cstddef>
 #include <cstdint>

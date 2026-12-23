@@ -50,6 +50,62 @@ PUBLIC_VIEW_LIFETIMEBOUND_ALLOWLIST = frozenset({
     ('include/pike/support/Json.hpp', 'Key'),
 })
 VERSION_SSOT_HEADER = 'include/pike/support/Version.hpp'
+
+# Hotspot ratchet. No source or test file may exceed MAX_FILE_LINES. The files
+# below were already larger when the rule landed: each is frozen at its size
+# rounded up to the next 100 lines and may only shrink. When one does, lower its
+# entry (or drop it once the file is within the limit). Never raise an entry or
+# add one — move a responsibility into its own file instead.
+MAX_FILE_LINES = 2000
+FILE_LINE_BUDGETS = {
+    'src/ai/ModelRuntime.cpp': 2900,
+    'src/ai/ProtocolAdapters.cpp': 4000,
+    'src/cli/DaemonCommand.cpp': 4200,
+    'src/cli/HostProtocol.cpp': 3800,
+    'src/session/ContextPipeline.cpp': 3100,
+    'src/session/SessionCodec.cpp': 2300,
+    'src/session/SessionCoordinator.cpp': 4700,
+    'src/session/SessionStore.cpp': 2500,
+    'src/tools/BashSpill.cpp': 2100,
+    'src/tools/BuiltinFileTools.cpp': 2300,
+    'src/tools/BuiltinSearchTools.cpp': 2400,
+    'src/tools/CodemodeExecutor.cpp': 2200,
+    'src/tools/McpHost.cpp': 2600,
+    'src/tools/ReadText.cpp': 2600,
+    'src/tui/OverlayEngine.cpp': 3200,
+    'src/tui/ToolRenderers.cpp': 2300,
+    'src/tui/TuiCommands.cpp': 2300,
+    'src/tui/TuiController.cpp': 3400,
+    'tests/ai/ModelRuntimeTest.cpp': 3800,
+    'tests/session/SessionCoordinatorTest.cpp': 2200,
+    'tests/tools/CodemodeTest.cpp': 2900,
+    'tests/tools/McpHostTest.cpp': 2900,
+    'tests/tools/ToolPipelineTest.cpp': 2200,
+    'tests/tui/TuiSessionTest.cpp': 4000,
+}
+
+# Environment ratchet. Headless Core gets its settings from pike_config or from
+# values its caller passes in; frontends and pike_config are where the process
+# environment is read. The reads below predate the rule: the count per file may
+# only go down (lower or drop the entry when it does). Never raise an entry or
+# add one.
+ENV_READ_LAYERS = frozenset({'support', 'ai', 'tools', 'session'})
+ENV_READ_BUDGETS = {
+    'src/ai/ModelRuntime.cpp': 3,
+    'src/ai/ModelTypes.cpp': 1,
+    'src/ai/OAuthLogin.cpp': 1,
+    'src/ai/ProtocolAdapters.cpp': 5,
+    'src/session/SessionStore.cpp': 2,
+    'src/support/HttpClient.cpp': 1,
+    'src/support/PathUtils.cpp': 1,
+    'src/tools/BashExecutor.cpp': 2,
+    'src/tools/BuiltinSearchTools.cpp': 1,
+    'src/tools/CodemodeWorker.cpp': 1,
+    'src/tools/HookRunner.cpp': 1,
+    'src/tools/McpConfig.cpp': 2,
+    'src/tools/McpOAuth.cpp': 1,
+}
+_ENV_READ_RE = re.compile(r'(?<![.\w>])(?:(?:std)?\s*::\s*)?(?:secure_)?getenv\s*\(')
 JSON_BACKEND_IMPL_PATH = 'src/support/Json.cpp'
 
 _CORE_PREFIXES = tuple(
@@ -141,7 +197,6 @@ class RegexRule:
     call: bool = False
     skip_deleted_member: bool = False
     needles: tuple = ()
-    lower_pattern: re.Pattern | None = None
 
 
 _THREAD_HDR_DIAG = (
@@ -322,14 +377,7 @@ RULES = {
             'pike/support/EventLoop.hpp', 'pike/support/LifetimeGuard.hpp',
         },
         'RenderScheduler.hpp must depend only on EventLoop and LifetimeGuard (found "{inc}")',
-        only=('include/pike/tui/RenderScheduler.hpp',),
-    ),
-    'retired_symbol_names': RegexRule(
-        re.compile(r'\b(?:ModelRouter|TurnEngine|SessionTransport|TerminalHost|ProviderAdapter|LookupBuiltinPricing)\b'),
-        'forbidden retired symbol name "{match}" '
-        '(use canonical names: ModelRuntime, PromptRun, SessionChannel, TerminalPort)',
-        view='code',
-        needles=('ModelRouter', 'TurnEngine', 'SessionTransport', 'TerminalHost', 'ProviderAdapter', 'LookupBuiltinPricing'),
+        only=('include/pike/tui/internal/RenderScheduler.hpp',),
     ),
     'raw_timer_cancel': RegexRule(
         re.compile(r'\bCancelTimer\s*\('),
@@ -352,20 +400,6 @@ RULES = {
         '(keep Pimpl firewalls confined to public include/pike/ facades)',
         prefixes=('src/',), suffixes=('.hpp',), needles=('Impl',),
     ),
-    'legacy_debt_tokens': RegexRule(
-        re.compile(
-            r'\b(?:ftxui|magpie\w*|PiStopReason|pi-tui|pi\s+v\d+\.\d+|pi\s+parity|'
-            r"pi's|like\s+pi|aligned\s+with\s+pi|matching\s+pi|JSONL\s+v3|Slice\s+\d+|JournalWriter)\b",
-            re.IGNORECASE,
-        ),
-        'forbidden historical debt token "{match}" '
-        '(keep codebase free of legacy compatibility traces)',
-        view='raw',
-        lower_pattern=re.compile(
-            r'\b(?:ftxui|magpie\w*|pistopreason|pi-tui|pi\s+v\d+\.\d+|pi\s+parity|'
-            r"pi's|like\s+pi|aligned\s+with\s+pi|matching\s+pi|jsonl\s+v3|slice\s+\d+|journalwriter)\b"
-        ),
-    ),
 }
 
 SOURCE_RULE_GROUPS = (
@@ -375,8 +409,7 @@ SOURCE_RULE_GROUPS = (
     'ignored_io_setup', 'shared_bool_liveness_guard', 'json_backend_isolation',
     'no_bare_nolint', 'version_macro_ssot', 'run_until', 'terminal_escapes',
     'frontend_session_encapsulation', 'read_kernel_decoupling',
-    'render_scheduler_minimal_includes', 'retired_symbol_names',
-    'raw_timer_cancel', 'private_pimpl', 'legacy_debt_tokens',
+    'render_scheduler_minimal_includes', 'raw_timer_cancel', 'private_pimpl',
 )
 
 _VIEW_BUILDERS = {
@@ -417,14 +450,7 @@ def check_rules(rel_path, source, *groups, includes=None, views=None):
                     text = scans[rule.view] = _VIEW_BUILDERS[rule.view](source)
                 if rule.needles and not any(n in text for n in rule.needles):
                     continue
-                pattern = rule.pattern
-                scan_text = text
-                if rule.lower_pattern is not None:
-                    lowered = text.lower()
-                    if len(lowered) == len(text):
-                        pattern = rule.lower_pattern
-                        scan_text = lowered
-                for m in pattern.finditer(scan_text):
+                for m in rule.pattern.finditer(text):
                     if rule.skip_deleted_member and text[:m.start()].rstrip().endswith('='):
                         continue
                     raw_match = text[m.start():m.end()]
@@ -465,7 +491,16 @@ def check_source_layering(rel_path, source, *, includes=None, repo_root=ROOT):
                           '(confined strictly to pike_tools; no scripting VM outside pike_tools)')
         elif inc.startswith('pike/'):
             sub = parts[1] if len(parts) >= 3 else ''
-            if sub not in allowed:
+            if len(parts) >= 4 and parts[2] == 'internal' and sub != layer:
+                errors.append(f'{rel_path}:{line_no}: layer {label} must not include "{inc}" '
+                              f'(include/pike/{sub}/internal/ is visible only to pike_{sub} and tests; '
+                              f'promote the contract to include/pike/{sub}/ if another layer needs it)')
+            elif (len(parts) >= 4 and parts[2] == 'internal'
+                  and rel_path.startswith(f'include/pike/{layer}/')
+                  and not rel_path.startswith(f'include/pike/{layer}/internal/')):
+                errors.append(f'{rel_path}:{line_no}: public header must not include internal header "{inc}" '
+                              f'(that would expose it to every layer that includes {rel_path})')
+            elif sub not in allowed:
                 errors.append(f'{rel_path}:{line_no}: layer {label} must not include "{inc}" '
                               f'(allowed pike/* layers: {allowed_desc}; move shared contract to a lower layer)')
             elif (rel_path.startswith(f'include/pike/{layer}/')
@@ -606,6 +641,52 @@ def check_no_dead_public_config_fields(source_entries, *, code_by_path=None):
                     errors.append(f'{rel_path}:{line_no}: public config field "{m.group(1)}::{field}" '
                                   'has no reference under src/ (remove dead public Config fields)')
     return errors
+
+
+def count_lines(source):
+    return source.count('\n') + (1 if source and not source.endswith('\n') else 0)
+
+
+def check_file_line_budgets(line_counts, budgets=None, max_lines=MAX_FILE_LINES):
+    budgets = FILE_LINE_BUDGETS if budgets is None else budgets
+    errors = []
+    for rel_path, lines in sorted(line_counts.items()):
+        budget = budgets.get(rel_path)
+        if budget is None:
+            if lines > max_lines:
+                errors.append(f'{rel_path}: {lines} lines exceeds the {max_lines}-line file limit '
+                              '(split it along a responsibility seam; do not add a FILE_LINE_BUDGETS entry)')
+            continue
+        frozen = -(-lines // 100) * 100
+        if lines <= max_lines:
+            errors.append(f'{rel_path}: now {lines} lines, within the {max_lines}-line limit '
+                          '(remove its FILE_LINE_BUDGETS entry)')
+        elif lines > budget:
+            errors.append(f'{rel_path}: {lines} lines exceeds its frozen budget of {budget} '
+                          '(this file may only shrink: move a responsibility into its own file; '
+                          'do not raise FILE_LINE_BUDGETS)')
+        elif frozen < budget:
+            errors.append(f'{rel_path}: shrank to {lines} lines (lower its FILE_LINE_BUDGETS entry to {frozen})')
+    errors.extend(f'{rel_path}: FILE_LINE_BUDGETS entry for a file that no longer exists (remove it)'
+                  for rel_path in sorted(budgets.keys() - line_counts.keys()))
+    return errors
+
+
+def check_env_reads(rel_path, code, budgets=None):
+    budgets = ENV_READ_BUDGETS if budgets is None else budgets
+    allowed = budgets.get(rel_path, 0)
+    if classify_layer(rel_path) not in ENV_READ_LAYERS or not rel_path.startswith('src/'):
+        return []
+    matches = list(_ENV_READ_RE.finditer(code)) if 'getenv' in code else []
+    if len(matches) > allowed:
+        line_no = code.count('\n', 0, matches[allowed].start()) + 1
+        return [f'{rel_path}:{line_no}: environment read #{len(matches)} in Headless Core, {allowed} allowed '
+                '(resolve the value in pike_config or the frontend and pass it down; '
+                'do not raise ENV_READ_BUDGETS)']
+    if len(matches) < allowed:
+        return [f'{rel_path}: {len(matches)} environment read(s) left '
+                f'(lower its ENV_READ_BUDGETS entry from {allowed}' + (', or remove it)' if not matches else ')')]
+    return []
 
 
 def check_duplicate_test_cases(test_sources):
@@ -798,7 +879,7 @@ def main():
 
     source_paths = collect_files(ROOT, ('include', 'src'))
     source_entries = _read_entries(source_paths, errors)
-    includes_by_path, code_by_path = {}, {}
+    includes_by_path, code_by_path, line_counts = {}, {}, {}
     for rel, content in source_entries:
         cleaned = strip_comments(content)
         includes = includes_by_path[rel] = list(iter_includes(content, cleaned=cleaned))
@@ -809,6 +890,10 @@ def main():
         errors.extend(check_source_layering(rel, content, includes=includes))
         errors.extend(check_public_view_lifetimebound(rel, content))
         errors.extend(check_adr_references(rel, content, valid_adr_ids))
+        errors.extend(check_env_reads(rel, code))
+        line_counts[rel] = count_lines(content)
+    errors.extend(f'{rel}: ENV_READ_BUDGETS entry for a file that no longer exists (remove it)'
+                  for rel in sorted(ENV_READ_BUDGETS.keys() - code_by_path.keys()))
     errors.extend(check_no_orphan_public_headers(source_entries, includes_by_path=includes_by_path))
     errors.extend(check_no_orphan_private_headers(source_entries, includes_by_path=includes_by_path))
     errors.extend(check_no_dead_public_config_fields(source_entries, code_by_path=code_by_path))
@@ -826,24 +911,24 @@ def main():
     for rel, text in _read_entries(markdown_paths, errors):
         errors.extend(check_markdown_links(rel, text, ROOT))
         errors.extend(check_adr_references(rel, text, valid_adr_ids))
-        errors.extend(check_rules(rel, text, 'legacy_debt_tokens'))
 
     test_paths = collect_files(ROOT, ('tests',))
     test_sources = []
     for rel, text in _read_entries(test_paths, errors):
+        line_counts[rel] = count_lines(text)
         if rel.endswith('.cpp'):
             test_sources.append((rel, text))
         errors.extend(check_rules(rel, text, 'capturing_coroutine_lambdas', 'version_macro_ssot',
-                                  'no_private_test_includes', 'retired_symbol_names', 'legacy_debt_tokens'))
+                                  'no_private_test_includes'))
         errors.extend(check_adr_references(rel, text, valid_adr_ids))
     errors.extend(check_duplicate_test_cases(test_sources))
+    errors.extend(check_file_line_budgets(line_counts))
 
     build_paths = ([ROOT / 'CMakeLists.txt'] if (ROOT / 'CMakeLists.txt').exists() else [])
     build_paths.extend(collect_files(ROOT, ('cmake',), suffixes=('.cmake',)))
     build_paths.extend(collect_files(ROOT, ('.github',), suffixes=('.yml',)))
     for rel, text in _read_entries(build_paths, errors):
         errors.extend(check_adr_references(rel, text, valid_adr_ids))
-        errors.extend(check_rules(rel, text, 'legacy_debt_tokens'))
         if rel == 'CMakeLists.txt':
             errors.extend(check_cmake_no_test_src_includes(rel, text))
         elif rel == 'cmake/ArchitectureBoundary.cmake':

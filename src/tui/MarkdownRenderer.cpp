@@ -2,7 +2,7 @@
 
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
-#include "pike/tui/SyntaxHighlight.hpp"
+#include "pike/tui/internal/SyntaxHighlight.hpp"
 
 #include <md4c.h>
 
