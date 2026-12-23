@@ -281,6 +281,11 @@ class SessionCoordinator {
     bool allow_interactions{true};
   };
 
+  // Stops all session work and settles pending callbacks with kCancelled
+  // immediately. When destroyed from inside a reactor callback or a call into
+  // this coordinator (e.g. from a Read Model subscriber), the remaining state,
+  // including the session file lock, is freed once that frame unwinds
+  // (EventLoop::ReleaseAfterFrames).
   ~SessionCoordinator();
   SessionCoordinator(const SessionCoordinator&) = delete;
   SessionCoordinator& operator=(const SessionCoordinator&) = delete;

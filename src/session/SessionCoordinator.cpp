@@ -4514,9 +4514,21 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->CancelInFlightMcpWork();
   impl_->ShutdownMcp();
   (void)impl_->user_bash_procs.CancelAll();
+  // A reactor callback or facade call further up this stack may still be
+  // running inside Impl (a Read Model subscriber destroying its coordinator is
+  // the common case). Drop now what reaches into objects the owner may destroy
+  // next (pipeline, offload pool, model runtime); free the rest, including the
+  // session file lock, once every frame has unwound.
+  impl_->mcp.reset();
+  impl_->resource_loader.reset();
+  impl_->active_run.reset();
+  pike::EventLoop& loop = impl_->loop;
+  loop.ReleaseAfterFrames(
+      [impl = std::move(impl_)]() mutable { impl.reset(); });
 }
 
 Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->Submit(command);
 }
 bool SessionCoordinator::HasActiveWork() const noexcept {
@@ -4538,22 +4550,27 @@ std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo()
 }
 Result<std::optional<SessionCoordinator::ModelCycleResult>>
 SessionCoordinator::CycleModel(bool backward) {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->CycleModel(backward);
 }
 Result<std::optional<pike::ai::ThinkingLevel>>
 SessionCoordinator::CycleThinkingLevel() {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->CycleThinkingLevel();
 }
 Result<void> SessionCoordinator::EnsureFullHistoryLoaded() {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->EnsureFullHistoryLoaded();
 }
 
 Result<bool> SessionCoordinator::HasTurnOnActiveBranch(
     std::string_view turn_id) {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->HasTurnOnActiveBranch(turn_id);
 }
 Result<SessionCoordinator::InjectHistoryResult>
 SessionCoordinator::InjectHistory(const session::InjectHistory& command) {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->SubmitInjectHistory(command);
 }
 
@@ -4563,11 +4580,13 @@ Result<ForkSnapshotResult> SessionCoordinator::ForkSnapshot(
 }
 pike::AsyncOp SessionCoordinator::WatchMcpStartup(
     std::move_only_function<void(pike::Status)> on_complete) {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->WatchMcpStartup(std::move(on_complete));
 }
 
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::function<void(const ReadModelEvent&)> live) {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->Subscribe(std::move(live));
 }
 

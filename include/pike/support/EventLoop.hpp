@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace pike {
 
@@ -105,6 +106,30 @@ class EventLoop {
   // True while a RunUntil() pump is actively executing on this reactor.
   [[nodiscard]] bool IsPumping() const noexcept { return pumping_; }
 
+  // ---- Re-entrant destruction ----
+  // A CallFrame marks code that may synchronously call out to observers able
+  // to destroy the object the code is running in. The reactor opens one around
+  // every timer and fd callback it dispatches; facades open one around entry
+  // points callers can reach without the reactor. While any frame is open,
+  // ReleaseAfterFrames() parks `release` and runs it (in park order) when the
+  // outermost frame closes, so the memory it frees outlives every frame that
+  // may still be executing inside it. With no frame open, `release` runs
+  // immediately.
+  class CallFrame {
+   public:
+    explicit CallFrame(EventLoop& loop) noexcept;
+    ~CallFrame();
+    CallFrame(const CallFrame&) = delete;
+    CallFrame& operator=(const CallFrame&) = delete;
+    CallFrame(CallFrame&&) = delete;
+    CallFrame& operator=(CallFrame&&) = delete;
+
+   private:
+    EventLoop& loop_;
+  };
+  void ReleaseAfterFrames(std::move_only_function<void()> release);
+  [[nodiscard]] bool InCallFrame() const noexcept { return frame_depth_ > 0; }
+
   // ---- Diagnostics ----
   // Renders the reactor's live state as a deterministic, human-readable
   // listing, suitable for bug reports and test assertions:
@@ -137,6 +162,7 @@ class EventLoop {
     }
   };
 
+  void RunParkedReleases() noexcept;
   void ArmTimerFd();
   void DrainTimerFd();
   void FireExpiredTimers();
@@ -170,6 +196,9 @@ class EventLoop {
     std::shared_ptr<FdCallback> callback;
   };
   std::unordered_map<int, FdEntry> fds_;
+
+  std::size_t frame_depth_{0};
+  std::vector<std::move_only_function<void()>> parked_releases_{};
 };
 
 }  // namespace pike
