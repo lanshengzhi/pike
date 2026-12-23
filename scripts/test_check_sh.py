@@ -124,7 +124,7 @@ fi
     def stub_lint_scripts(self, *, log_args=False):
         logged = "' '.join([{name!r}, *sys.argv[1:]])" if log_args else '{name!r}'
         for name in ('check_architecture_rules.py', 'check_format.py', 'check_headers.py',
-                     'check_test_tus.py', 'check_tidy.py'):
+                     'check_test_tus.py', 'check_tidy.py', 'check_unity_batches.py'):
             (self.scripts / name).write_text(
                 f'import sys\nfrom pathlib import Path\nwith Path({str(self.log)!r}).open("a") as log:\n'
                 f'    print({logged.format(name=name)}, file=log)\n', encoding='utf-8',
@@ -136,7 +136,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [
             'check_architecture_rules.py', 'check_format.py', f'cmake:--build {self.build}',
-            'check_headers.py', 'check_test_tus.py', 'pike_tests:',
+            'check_headers.py', 'check_test_tus.py', 'check_unity_batches.py', 'pike_tests:',
         ])
         self.assertNotIn('NOTE:', result.stdout)
 
@@ -148,7 +148,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, ['check_architecture_rules.py', f'cmake:--build {self.build}', 'pike_tests:'])
         for step in ('clang-format (PIKE_SKIP_FORMAT_CHECK=1)',
-                     'header and test-file self-containment (PIKE_SKIP_HEADERS_CHECK=1)',
+                     'header, test-file, and unity-batch self-containment (PIKE_SKIP_HEADERS_CHECK=1)',
                      'clang-tidy (PIKE_SKIP_TIDY_CHECK=1)'):
             self.assertIn(f'NOTE: skipped {step}', result.stdout)
 

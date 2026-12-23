@@ -176,12 +176,14 @@ fi
 # 4. Changed-file self-containment (public headers, test files) and cached clang-tidy checks.
 if [[ "${run_lint}" == "1" ]]; then
   if [[ "${PIKE_SKIP_HEADERS_CHECK:-0}" == "1" ]]; then
-    notes+=("NOTE: skipped header and test-file self-containment (PIKE_SKIP_HEADERS_CHECK=1)")
+    notes+=("NOTE: skipped header, test-file, and unity-batch self-containment (PIKE_SKIP_HEADERS_CHECK=1)")
   else
     progress_log "headers --changed"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_headers.py" -p "${BUILD_DIR}" --changed --base "${CHANGED_BASE}"
     progress_log "test files standalone --changed"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_test_tus.py" -p "${BUILD_DIR}" --changed --base "${CHANGED_BASE}"
+    progress_log "unity batches under Clang"
+    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_unity_batches.py" -p "${BUILD_DIR}"
   fi
   if [[ "${PIKE_SKIP_TIDY_CHECK:-0}" == "1" ]]; then
     notes+=("NOTE: skipped clang-tidy (PIKE_SKIP_TIDY_CHECK=1)")

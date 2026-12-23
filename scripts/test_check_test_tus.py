@@ -117,5 +117,20 @@ class TestTusCheckTest(unittest.TestCase):
                 self.assertIn('(1/2 files failed)', res.stderr)
 
 
+class UnityBatchesTest(unittest.TestCase):
+    def test_frontend_command_targets_clang_and_drops_gcc_only_flags(self):
+        import check_unity_batches as ub
+        unity = pathlib.Path('/b/CMakeFiles/pike_tests.dir/Unity/unity_0_cxx.cxx')
+        toks = ['/usr/bin/c++', '-DX', '-Wno-dangling-reference', '-include', '/b/cmake_pch.hxx',
+                '-o', 'u.o', '-c', str(unity)]
+        self.assertEqual(ub.frontend_command(toks, unity, '/usr/bin/clang++', None),
+                         ['/usr/bin/clang++', '-Wno-unknown-warning-option', '-DX', '-fsyntax-only', str(unity)])
+        self.assertEqual(ub.frontend_command(toks, unity, None, '/t/clang-tidy'),
+                         ['/t/clang-tidy', '--checks=-*', '--allow-no-checks', '--quiet', str(unity), '--',
+                          '-Wno-unknown-warning-option', '-DX', '-fsyntax-only'])
+        self.assertTrue(ub.is_clang_command(['/usr/bin/ccache', '/usr/bin/clang++-23', '-c']))
+        self.assertFalse(ub.is_clang_command(['/usr/bin/c++', '-c']))
+
+
 if __name__ == '__main__':
     unittest.main()
