@@ -13,7 +13,11 @@ Linux-native C++23 coding-agent runtime (`-fno-exceptions -fno-rtti`).
 
 - Targeted tests: `./scripts/check.sh "<test-pattern>" ["<subcase-pattern>"]`
 - Sanitizers (ASan/UBSan): `./scripts/check.sh --sanitize "<test-pattern>"`
+- Core journeys: `./scripts/check_journeys.sh` (`--list` for the checklist) is a quick offline acceptance pass over critical user flows; it does not replace the finish gate.
+- Stop hook: `scripts/agent_stop_hook.py` runs the journeys when a Claude Code, Codex, or Pike turn ends with code changes since `main`; `PIKE_STOP_HOOK=0` opts out.
 - Finish gate (required before completion): `./scripts/check.sh`. It lints everything changed since the merge-base with `main` and fails when a lint tool is missing; install the pinned ones once per machine with `./scripts/install-lint-tools.sh`.
+- Bug fixes start with a failing test: reproduce the bug through public behaviour, watch the test fail for the expected reason before touching production code, then fix. Put the failing and passing output in the PR's Evidence section; if a test cannot reproduce it, say why there.
+- Acceptance expectations (E2E cases, Host Protocol goldens, verification scripts, CI; list in `scripts/check_acceptance_changes.py`): never change existing ones to make an implementation pass. Change them only when the required behaviour changed, and say so in the PR. Only the maintainer applies the `acceptance-change-approved` label.
 - Testing module internals: tests can't include `src/` headers (enforced by the architecture rules); lift the seam to `include/pike/<module>/internal/` like `RenderScheduler.hpp`.
 - Test files compile standalone: each includes what it uses instead of borrowing from unity-batch neighbours (`python3 scripts/check_test_tus.py` checks all of them), and unity batches compile under Clang as well as GCC (`python3 scripts/check_unity_batches.py`).
 - Worker sandbox audit: `python3 scripts/audit_worker_syscalls.py --pike build/release/pike` diffs the codemode worker's real syscalls (traced with `PIKE_CODEMODE_SECCOMP=off`) against its seccomp allowlist.
