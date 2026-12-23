@@ -261,7 +261,10 @@ jobs:
 
       - name: Build Clang Release (ThinLTO) and run E2E/codemode smoke tests
         run: |
-          ./scripts/check.sh "*PrintModeE2E*,*RpcModeE2E*,*Codemode*"
+          # One run per group, so a group that matches nothing fails the step.
+          ./scripts/check.sh "Print mode E2E:*"
+          ./scripts/check.sh "Host Protocol E2E:*"
+          ./scripts/check.sh "*Codemode*"
 
       - name: Report ccache stats
         run: ccache -s

@@ -38,6 +38,21 @@ if [[ -n "${TEST_CHECK_FAIL:-}" ]]; then
   echo 'fixture test failure'
   exit "$TEST_CHECK_FAIL"
 fi
+for arg in "$@"; do
+  case "$arg" in
+    --help|--version|-c|--count|--dt-list-test-cases|--no-run|--no-run=1)
+      echo 'fixture query output'
+      exit 0 ;;
+  esac
+done
+# Mirrors the run-stats listener in tests/test_main.cpp:
+# "<cases> <cases failed> <assertions> <assertions failed>".
+runs="$(grep -c '^pike_tests:' "$TEST_CHECK_LOG")"
+stats="${TEST_CHECK_STATS-1 0 2 0}"
+[[ "$runs" -ge 2 ]] && stats="${TEST_CHECK_LATER_STATS-$stats}"
+[[ -n "$stats" ]] && echo "$stats" >>"${PIKE_TEST_STATS_FILE:-/dev/null}"
+[[ -n "${TEST_CHECK_SILENT:-}" ]] && exit 0
+echo '[doctest] Status: SUCCESS!'
 printf '%s\n' '[doctest] test cases: 1 | 1 passed | 0 failed | 0 skipped' \
   '[doctest] assertions: 2 | 2 passed | 0 failed |'
 ''')
@@ -72,7 +87,8 @@ fi
         result = subprocess.run(
             [self.scripts / 'check.sh', *args], cwd=self.repo, env=env, capture_output=True, text=True,
         )
-        return result, self.log.read_text(encoding='utf-8').splitlines()
+        calls = self.log.read_text(encoding='utf-8').splitlines() if self.log.exists() else []
+        return result, calls
 
     def test_filtered_runs_build_runtime_fixtures_before_running(self):
         cases = (
@@ -109,6 +125,35 @@ fi
                 self.assertEqual(calls, [
                     f'cmake:--build {self.build} --target pike_tests', f'pike_tests:{" ".join(args)}',
                 ])
+                self.assertEqual(result.stdout.splitlines(), ['fixture query output'])
+
+    def test_run_that_verifies_nothing_fails(self):
+        cases = (
+            ('0 0 0 0', 'no test cases matched'),
+            ('1 0 0 0', 'no assertions ran'),
+            ('', 'pike_tests reported no run statistics'),
+        )
+        for stats, message in cases:
+            with self.subTest(stats=stats):
+                result, _ = self.run_check('Unit*', 'Sub*', TEST_CHECK_STATS=stats)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f'FAIL: {message}', result.stderr)
+                self.assertIn('[filter: Unit* Sub*]', result.stderr)
+                self.assertNotIn('PASS', result.stdout)
+                self.assertNotIn('SUCCESS!', result.stderr)
+
+    def test_every_repeat_must_run_assertions(self):
+        result, calls = self.run_check('Unit*', PIKE_TEST_REPEAT='3', TEST_CHECK_LATER_STATS='1 0 0 0')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('on repeat 2/3', result.stderr)
+        self.assertEqual(len(calls), 3)
+
+    def test_summary_does_not_depend_on_reporter_output(self):
+        for args in (('-tc=Unit*', '-q'), ('-tc=Unit*', '--reporters=xml')):
+            with self.subTest(args=args):
+                result, _ = self.run_check(*args, TEST_CHECK_SILENT='1')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('PASS: pike_tests (1/1 test cases, 2/2 assertions)', result.stdout)
 
     def test_configure_prefers_clang_and_respects_explicit_compilers(self):
         self.ninja.unlink()
@@ -124,7 +169,7 @@ fi
     def stub_lint_scripts(self, *, log_args=False):
         logged = "' '.join([{name!r}, *sys.argv[1:]])" if log_args else '{name!r}'
         for name in ('check_architecture_rules.py', 'check_format.py', 'check_headers.py',
-                     'check_test_tus.py', 'check_tidy.py', 'check_unity_batches.py'):
+                     'check_test_tus.py', 'check_tidy.py', 'check_unity_batches.py', 'check_acceptance_changes.py'):
             (self.scripts / name).write_text(
                 f'import sys\nfrom pathlib import Path\nwith Path({str(self.log)!r}).open("a") as log:\n'
                 f'    print({logged.format(name=name)}, file=log)\n', encoding='utf-8',
@@ -135,10 +180,25 @@ fi
         result, calls = self.run_check(PIKE_SKIP_LINT='0')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [
-            'check_architecture_rules.py', 'check_format.py', f'cmake:--build {self.build}',
+            'check_acceptance_changes.py', 'check_architecture_rules.py', 'check_format.py', f'cmake:--build {self.build}',
             'check_headers.py', 'check_test_tus.py', 'check_unity_batches.py', 'pike_tests:',
         ])
         self.assertNotIn('NOTE:', result.stdout)
+
+    def test_acceptance_note_is_reported_by_the_finish_gate_only(self):
+        self.stub_lint_scripts()
+        stub = self.scripts / 'check_acceptance_changes.py'
+        stub.write_text('print("NOTE: protected fixture")\n', encoding='utf-8')
+        result, _ = self.run_check(PIKE_SKIP_LINT='0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], 'NOTE: protected fixture')
+        result, _ = self.run_check('Unit*', PIKE_SKIP_LINT='0')
+        self.assertNotIn('NOTE:', result.stdout)
+
+        stub.write_text('import sys\nsys.exit("FAIL: stale list")\n', encoding='utf-8')
+        result, _ = self.run_check(PIKE_SKIP_LINT='0')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('FAIL: stale list', result.stderr)
 
     def test_lint_steps_are_skipped_only_explicitly_and_reported(self):
         self.stub_lint_scripts()
@@ -146,7 +206,9 @@ fi
             PIKE_SKIP_LINT='0', PIKE_SKIP_FORMAT_CHECK='1', PIKE_SKIP_HEADERS_CHECK='1', PIKE_SKIP_TIDY_CHECK='1',
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ['check_architecture_rules.py', f'cmake:--build {self.build}', 'pike_tests:'])
+        self.assertEqual(calls, [
+            'check_acceptance_changes.py', 'check_architecture_rules.py', f'cmake:--build {self.build}', 'pike_tests:',
+        ])
         for step in ('clang-format (PIKE_SKIP_FORMAT_CHECK=1)',
                      'header, test-file, and unity-batch self-containment (PIKE_SKIP_HEADERS_CHECK=1)',
                      'clang-tidy (PIKE_SKIP_TIDY_CHECK=1)'):
@@ -159,7 +221,7 @@ fi
         result, calls = self.run_check(PIKE_SKIP_LINT='0')
         self.assertEqual(result.returncode, 1)
         self.assertIn('FAIL: clang-format not found', result.stderr)
-        self.assertEqual(calls, ['check_architecture_rules.py'])
+        self.assertEqual(calls, ['check_acceptance_changes.py', 'check_architecture_rules.py'])
 
     def test_changed_files_are_diffed_against_merge_base_with_main(self):
         self.stub_lint_scripts(log_args=True)
@@ -275,6 +337,12 @@ if [[ -n "${TEST_CHECK_FAIL_RANGE:-}" && "$*" == *"${TEST_CHECK_FAIL_RANGE}"* ]]
   echo 'sharded fixture failure' >&2
   exit 3
 fi
+# Each shard starts two of the 24 matching cases.
+if [[ -n "${TEST_CHECK_EMPTY_RANGE:-}" && "$*" != *"${TEST_CHECK_EMPTY_RANGE}"* ]]; then
+  echo '2 0 0 0' >>"${PIKE_TEST_STATS_FILE:-/dev/null}"
+else
+  echo "2 0 ${TEST_CHECK_SHARD_ASSERTS:-5} 0" >>"${PIKE_TEST_STATS_FILE:-/dev/null}"
+fi
 printf '%s\n' '[doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped' \
   '[doctest] assertions: 5 | 5 passed | 0 failed |'
 ''')
@@ -283,6 +351,14 @@ printf '%s\n' '[doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped' \
         shard_calls = [c for c in calls if '--first=' in c]
         self.assertEqual(len(shard_calls), 12)
         self.assertIn('PASS: pike_tests (24/24 test cases, 60/60 assertions)', res.stdout)
+
+        # Only the aggregate has to be non-zero, not each shard.
+        res_one, _ = self.run_check(PIKE_TEST_JOBS='2', TEST_CHECK_EMPTY_RANGE='--first=1 ')
+        self.assertEqual(res_one.returncode, 0, res_one.stderr)
+        self.assertIn('24/24 test cases, 5/5 assertions', res_one.stdout)
+        res_none, _ = self.run_check(PIKE_TEST_JOBS='2', TEST_CHECK_SHARD_ASSERTS='0')
+        self.assertEqual(res_none.returncode, 1, res_none.stdout)
+        self.assertIn('FAIL: no assertions ran', res_none.stderr)
 
         # Shard failure propagates non-zero exit code and stderr.
         res_fail, _ = self.run_check(PIKE_TEST_JOBS='2', TEST_CHECK_FAIL_RANGE='--first=1 ')
