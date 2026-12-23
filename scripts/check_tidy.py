@@ -35,6 +35,9 @@ from _common import (
 _UNITY_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+\.cpp)"\s*$', re.MULTILINE)
 _CACHE_SCHEMA_VERSION = 'v2'
 _AUTO_PROGRESS_THRESHOLD = 8
+# GCC-configured build trees carry GCC-only -W flags; let clang-tidy ignore
+# them so any compile database works, not just a Clang one.
+_TIDY_EXTRA_ARGS = ('--extra-arg=-Wno-unknown-warning-option',)
 
 
 def _is_pch_header(arg):
@@ -132,7 +135,7 @@ def _prepare_tidy_compdb(build_dir, root=None):
 
 
 def resolve_clang_tidy():
-    return resolve_tool('PIKE_CLANG_TIDY', 'clang-tidy-23', 'clang-tidy')
+    return resolve_tool('PIKE_CLANG_TIDY', 'clang-tidy-23', 'clang-tidy', pinned='clang-tidy')
 
 
 def _load_compile_commands(build_dir, root=None):
@@ -248,7 +251,7 @@ def main():
 
     build_dir = resolve_build_dir(args.build_dir, 'PIKE_CLANG_TIDY_BUILD_DIR')
     if build_dir is None or not (build_dir / 'compile_commands.json').is_file():
-        print('FAIL: compile_commands.json not found — configure a Clang build first (e.g. `cmake --preset dev`)', file=sys.stderr)
+        print('FAIL: compile_commands.json not found — configure a build first (e.g. `cmake --preset dev`)', file=sys.stderr)
         return 1
 
     compdb_dir = _prepare_tidy_compdb(build_dir)
@@ -258,7 +261,7 @@ def main():
 
     clang_tidy = resolve_clang_tidy()
     if clang_tidy is None:
-        print('FAIL: clang-tidy not found (set PIKE_CLANG_TIDY or install clang-tidy)', file=sys.stderr)
+        print('FAIL: clang-tidy not found (run scripts/install-lint-tools.sh, or set PIKE_CLANG_TIDY)', file=sys.stderr)
         return 1
 
     files = collect_files(args.files, args.changed, args.base, compdb_dir)
@@ -310,7 +313,8 @@ def main():
         print(f'[tidy] {len(files)} files ({cached_hits} cached, {len(to_run)} to check)', file=sys.stderr, flush=True)
 
     def run_one(path):
-        res = subprocess.run([clang_tidy, '-p', str(compdb_dir), '--quiet', str(path)], capture_output=True, text=True)
+        res = subprocess.run([clang_tidy, '-p', str(compdb_dir), '--quiet', *_TIDY_EXTRA_ARGS, str(path)],
+                             capture_output=True, text=True)
         return path, res.returncode, res.stdout, res.stderr
 
     failed, completed, last_report = 0, 0, time.monotonic()

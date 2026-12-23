@@ -36,17 +36,38 @@ progress_log() {
   [[ "${PIKE_PROGRESS:-0}" == "1" ]] && printf '[check] %s\n' "$1" >&2 || true
 }
 
+# "Changed" means changed since the merge-base with main, so work already
+# committed on a branch is still linted. CI lints the whole tree in dedicated
+# jobs, so there it stays HEAD. Override with PIKE_CHANGED_BASE=<ref>.
+resolve_changed_base() {
+  if [[ -n "${PIKE_CHANGED_BASE:-}" ]]; then
+    printf '%s\n' "${PIKE_CHANGED_BASE}"
+    return
+  fi
+  local ref base
+  if [[ -z "${CI:-}" ]] && command -v git >/dev/null 2>&1; then
+    for ref in origin/main main; do
+      if base="$(git -C "${REPO_ROOT}" merge-base HEAD "${ref}" 2>/dev/null)" && [[ -n "${base}" ]]; then
+        printf '%s\n' "${base}"
+        return
+      fi
+    done
+  fi
+  printf 'HEAD\n'
+}
+CHANGED_BASE="$(resolve_changed_base)"
+
 has_changed_paths() {
   local p="$1"
   command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
-  [[ -n "$(git -C "${REPO_ROOT}" diff --name-only HEAD -- "${p}" 2>/dev/null || true)" ]] \
+  [[ -n "$(git -C "${REPO_ROOT}" diff --name-only "${CHANGED_BASE}" -- "${p}" 2>/dev/null || true)" ]] \
     || [[ -n "$(git -C "${REPO_ROOT}" status --porcelain -- "${p}" 2>/dev/null || true)" ]]
 }
 
 strip_build_noise() {
   local esc; esc="$(printf '\033')"
   sed -E "s/${esc}\[[0-9;]*[mK]//g" \
-    | grep -v -E '^(\[[0-9]+/[0-9]+\] (Building|Linking|Generating|Running|Automatic|Re-running|Creating|Copying|Updating)|-- |(Configuring|Generating) done|Build files have been written to:|ninja: no work to do\.|ninja: nothing to do|ninja: build stopped:|ninja: [Ee]ntering directory)' \
+    | grep -v -E '^(\[[0-9]+/[0-9]+\] (Building|Linking|Generating|Running|Automatic|Re-running|Re-checking|Creating|Copying|Updating)|-- |(Configuring|Generating) done|Build files have been written to:|The following files were (added|removed):|  [+-]/|ninja: no work to do\.|ninja: nothing to do|ninja: build stopped:|ninja: [Ee]ntering directory)' \
     || true
 }
 
@@ -80,20 +101,13 @@ is_doctest_query_only() {
   return 1
 }
 
-build_dir_uses_clang() {
-  local dir="$1"
-  if [[ -f "${dir}/CMakeCache.txt" ]]; then
-    grep -Eq '^CMAKE_CXX_COMPILER(:[A-Z]+)?=.*clang' "${dir}/CMakeCache.txt"
-  elif [[ -f "${dir}/compile_commands.json" ]]; then
-    grep -q 'clang' "${dir}/compile_commands.json"
-  else
-    return 1
-  fi
-}
-
 # L2 local finish gate (no filter args, unless PIKE_SKIP_LINT=1 or --sanitize).
+# A missing lint tool fails the gate (install with scripts/install-lint-tools.sh);
+# the only way to skip a lint step is its explicit PIKE_SKIP_* switch, which is
+# reported in the summary.
 run_lint=0
 [[ $# -eq 0 && "${PIKE_SKIP_LINT:-0}" != "1" && "${use_sanitize}" != "1" ]] && run_lint=1
+notes=()
 
 if [[ "${run_lint}" == "1" ]]; then
   if has_changed_paths "scripts"; then
@@ -102,12 +116,14 @@ if [[ "${run_lint}" == "1" ]]; then
   fi
   progress_log "architecture rules"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
-  if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-23 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
+  if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" == "1" ]]; then
+    notes+=("NOTE: skipped clang-format (PIKE_SKIP_FORMAT_CHECK=1)")
+  else
     progress_log "clang-format"
     if [[ -n "${CI:-}" ]]; then
       run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
     else
-      run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py" --fix --changed
+      run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py" --fix --changed --base "${CHANGED_BASE}"
     fi
   fi
 fi
@@ -157,38 +173,29 @@ if [[ "${use_sanitize}" != "1" && -f "${BUILD_DIR}/compile_commands.json" ]]; th
   ln -sfn "${compdb_src}" "${REPO_ROOT}/compile_commands.json"
 fi
 
-# 4. Changed-file header self-containment and cached clang-tidy checks.
-notes=()
+# 4. Changed-file self-containment (public headers, test files) and cached clang-tidy checks.
 if [[ "${run_lint}" == "1" ]]; then
-  if [[ "${PIKE_SKIP_HEADERS_CHECK:-0}" != "1" ]]; then
+  if [[ "${PIKE_SKIP_HEADERS_CHECK:-0}" == "1" ]]; then
+    notes+=("NOTE: skipped header and test-file self-containment (PIKE_SKIP_HEADERS_CHECK=1)")
+  else
     progress_log "headers --changed"
-    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_headers.py" -p "${BUILD_DIR}" --changed
+    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_headers.py" -p "${BUILD_DIR}" --changed --base "${CHANGED_BASE}"
+    progress_log "test files standalone --changed"
+    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_test_tus.py" -p "${BUILD_DIR}" --changed --base "${CHANGED_BASE}"
   fi
-  if [[ "${PIKE_SKIP_TIDY_CHECK:-0}" != "1" ]] && (has_changed_paths "src" || has_changed_paths "include"); then
-    has_tidy_bin=0
-    if [[ -n "${PIKE_CLANG_TIDY:-}" ]] || command -v clang-tidy-23 >/dev/null 2>&1 || command -v clang-tidy >/dev/null 2>&1; then
-      has_tidy_bin=1
-    fi
-    tidy_build_dir=""
+  if [[ "${PIKE_SKIP_TIDY_CHECK:-0}" == "1" ]]; then
+    notes+=("NOTE: skipped clang-tidy (PIKE_SKIP_TIDY_CHECK=1)")
+  elif has_changed_paths "src" || has_changed_paths "include"; then
+    tidy_build_dir="${BUILD_DIR}"
     if [[ -n "${PIKE_CLANG_TIDY_BUILD_DIR:-}" && -f "${PIKE_CLANG_TIDY_BUILD_DIR}/compile_commands.json" ]]; then
       tidy_build_dir="${PIKE_CLANG_TIDY_BUILD_DIR}"
-    elif [[ -f "${BUILD_DIR}/compile_commands.json" ]] && build_dir_uses_clang "${BUILD_DIR}"; then
-      tidy_build_dir="${BUILD_DIR}"
-    elif [[ -f "${REPO_ROOT}/build/clang/compile_commands.json" ]]; then
-      tidy_build_dir="${REPO_ROOT}/build/clang"
     fi
-    if [[ "${has_tidy_bin}" == "1" && -n "${tidy_build_dir}" ]]; then
-      progress_log "clang-tidy --changed"
-      tidy_cmd=(python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed)
-      [[ "${PIKE_PROGRESS:-0}" == "1" ]] && tidy_cmd+=(--progress)
-      if ! "${tidy_cmd[@]}" >"${tmp_log}"; then
-        cat "${tmp_log}" >&2
-        exit 1
-      fi
-    elif [[ "${has_tidy_bin}" == "0" ]]; then
-      notes+=("NOTE: skipped clang-tidy --changed (clang-tidy not found)")
-    else
-      notes+=("NOTE: skipped clang-tidy --changed (${BUILD_DIR} is not a Clang build; recreate with: rm -rf build/dev && cmake --preset dev)")
+    progress_log "clang-tidy --changed"
+    tidy_cmd=(python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed --base "${CHANGED_BASE}")
+    [[ "${PIKE_PROGRESS:-0}" == "1" ]] && tidy_cmd+=(--progress)
+    if ! "${tidy_cmd[@]}" >"${tmp_log}"; then
+      cat "${tmp_log}" >&2
+      exit 1
     fi
   fi
 fi
