@@ -250,26 +250,26 @@ TEST_CASE(
     "HooksCommand: ParsePikeCli routes hooks subcommand without session") {
   using namespace pike::cli;
   using pike::test::CheckContainsAll;
-  using S = std::vector<std::string>;
+  using Argv = std::vector<std::string>;
 
   auto p1 =
       ParsePikeCli(std::vector<std::string_view>{"pike", "hooks", "list"});
   REQUIRE(p1.has_value());
   CHECK(p1->action == CliAction::kHooks);
-  CHECK(p1->hooks_args == S{"list"});
+  CHECK(p1->hooks_args == Argv{"list"});
 
   auto p2 = ParsePikeCli(
       std::vector<std::string_view>{"pike", "hooks", "list", "--json"});
   REQUIRE(p2.has_value());
   CHECK(p2->action == CliAction::kHooks);
-  CHECK(p2->hooks_args == S{"list", "--json"});
+  CHECK(p2->hooks_args == Argv{"list", "--json"});
 
   auto p3 = ParsePikeCli(std::vector<std::string_view>{
       "pike", "--agent-dir", "/tmp/hooks-prof", "hooks", "list", "--json"});
   REQUIRE(p3.has_value());
   CHECK(p3->action == CliAction::kHooks);
   CHECK(p3->agent_dir == std::optional<std::string>{"/tmp/hooks-prof"});
-  CHECK(p3->hooks_args == S{"list", "--json"});
+  CHECK(p3->hooks_args == Argv{"list", "--json"});
 
   CheckContainsAll(FormatPikeHelp(), {"pike hooks list", "hooks"});
 }
