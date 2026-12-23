@@ -1,5 +1,7 @@
 #include "TestDsl.hpp"
 
+#include <chrono>
+
 namespace {
 
 using namespace pike;
@@ -7,6 +9,7 @@ using namespace pike::ai;
 using namespace pike::session;
 using namespace pike::test;
 using namespace pike::tools;
+using namespace std::chrono_literals;
 
 struct Seeded {
   std::string locator, first_user_id, leaf_id;

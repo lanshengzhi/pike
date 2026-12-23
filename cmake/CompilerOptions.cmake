@@ -18,11 +18,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_link_options("--ld-path=${PIKE_MOLD_PROGRAM}")
   endif()
 else()
+  # GCC LTO objects need a linker that loads GCC's LTO plugin. mold and the
+  # default GNU ld do; ld.lld does not (it fails with "undefined symbol: main"),
+  # so lld is confined to the non-LTO configurations.
   find_program(PIKE_LLD_PROGRAM ld.lld)
   if(PIKE_MOLD_PROGRAM)
     add_link_options(-fuse-ld=mold)
   elseif(PIKE_LLD_PROGRAM)
-    add_link_options(-fuse-ld=lld)
+    add_link_options($<$<NOT:$<CONFIG:Release,MinSizeRel>>:-fuse-ld=lld>)
   endif()
 endif()
 
@@ -96,7 +99,8 @@ else()
         $<$<CONFIG:Release,MinSizeRel>:${_pike_gcc_size_opt}>)
     endif()
   endif()
-  if(PIKE_MOLD_PROGRAM OR PIKE_LLD_PROGRAM)
+  # GNU ld has no --icf; only mold links GCC Release builds with it.
+  if(PIKE_MOLD_PROGRAM)
     add_link_options($<$<CONFIG:Release,MinSizeRel>:-Wl,--icf=all>)
   endif()
 endif()

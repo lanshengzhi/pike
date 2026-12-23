@@ -21,15 +21,13 @@ jobs:
         run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
       - name: Script self-tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
-      - name: Install clang-format 23.1.5 (pip pin)
+      - name: Install pinned lint tools (scripts/lint-requirements.txt)
         # apt.llvm.org ships floating patch snapshots whose formatting can
         # drift (23.1.8 formats differently from 23.1.5) — pin the exact
         # release so CI and local runs are byte-identical.
-        run: |
-          python3 -m venv /tmp/clang-tools
-          /tmp/clang-tools/bin/pip install -q clang-format==23.1.5
-      - name: Formatting (clang-format 23.1.5)
-        run: PIKE_CLANG_FORMAT=/tmp/clang-tools/bin/clang-format python3 scripts/check_format.py
+        run: PIKE_TOOLS_DIR=/tmp/clang-tools ./scripts/install-lint-tools.sh
+      - name: Formatting (pinned clang-format)
+        run: PIKE_TOOLS_DIR=/tmp/clang-tools python3 scripts/check_format.py
 
   static-analysis:
     name: Static analysis (Clang 23)
@@ -39,7 +37,7 @@ jobs:
       CXX: clang++-23
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain (clang-23) and pinned clang-tidy 23.1.5
+      - name: Install toolchain (clang-23) and pinned lint tools
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
@@ -48,11 +46,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache lld libcurl4-openssl-dev clang-23
-          # pip never published a clang-tidy 23.1.5 wheel; 23.1.6 is the
-          # closest available and is verified to produce identical findings
-          # on this tree (local Arch runs 23.1.5).
-          python3 -m venv /tmp/clang-tools
-          /tmp/clang-tools/bin/pip install -q clang-tidy==23.1.6
+          PIKE_TOOLS_DIR=/tmp/clang-tools ./scripts/install-lint-tools.sh
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
         with:
@@ -65,6 +59,7 @@ jobs:
           path: |
             build/clang/.clang-tidy-cache
             build/clang/.headers-cache
+            build/clang/.test-tus-cache
           key: ${{ runner.os }}-static-analysis-v2-${{ hashFiles('.clang-tidy', 'cmake/Dependencies.cmake') }}-${{ github.sha }}
           restore-keys: |
             ${{ runner.os }}-static-analysis-v2-${{ hashFiles('.clang-tidy', 'cmake/Dependencies.cmake') }}-
@@ -73,8 +68,10 @@ jobs:
         run: cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - name: Check public header self-containment (Clang)
         run: python3 scripts/check_headers.py -p build/clang
+      - name: Check test files compile standalone (Clang)
+        run: python3 scripts/check_test_tus.py -p build/clang
       - name: Run clang-tidy
-        run: PIKE_CLANG_TIDY=/tmp/clang-tools/bin/clang-tidy python3 scripts/check_tidy.py -p build/clang
+        run: PIKE_TOOLS_DIR=/tmp/clang-tools python3 scripts/check_tidy.py -p build/clang
 
   verify:
     name: ${{ matrix.compiler }} · ${{ matrix.build_type }} · ${{ matrix.cache }} cache

@@ -6,7 +6,7 @@
 #include "TerminalCapabilities.hpp"
 #include "Theme.hpp"
 #include "ToolRenderers.hpp"
-#include "pike/tui/SyntaxHighlight.hpp"
+#include "pike/tui/internal/SyntaxHighlight.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"

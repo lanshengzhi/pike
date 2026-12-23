@@ -1,4 +1,5 @@
 #include "HostClient.hpp"
+#include "HttpTestRequest.hpp"
 #include "PikeE2ERunner.hpp"
 #include "TestDsl.hpp"
 #include "pike/cli/HostProtocol.hpp"
@@ -309,7 +310,8 @@ TEST_CASE(
       loop, [&](std::string_view raw_req) -> testing::HttpResponseScript {
         ++req_count;
         last_if_none_match =
-            ParseRecordedRequest(raw_req).Header("if-none-match");
+            pike::testing::ParseRecordedRequest(raw_req).Header(
+                "if-none-match");
         if (delay_ms > 0) {
           auto slow = JsonResponse(R"({"data":[{"id":"too-slow"}]})", 200);
           slow.chunk_delays_ms = {delay_ms};
@@ -476,7 +478,8 @@ TEST_CASE(
   testing::LoopbackHttpServer srv{
       loop, [&](std::string_view raw_req) -> testing::HttpResponseScript {
         ++http_hits;
-        last_inm = ParseRecordedRequest(raw_req).Header("if-none-match");
+        last_inm = pike::testing::ParseRecordedRequest(raw_req).Header(
+            "if-none-match");
         if (return_304) {
           return testing::HttpResponseScript{
               .status = 304,

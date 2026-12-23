@@ -1,4 +1,4 @@
-#include "pike/tui/RenderScheduler.hpp"
+#include "pike/tui/internal/RenderScheduler.hpp"
 
 #include <algorithm>
 #include <chrono>

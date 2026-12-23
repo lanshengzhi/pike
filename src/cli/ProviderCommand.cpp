@@ -919,6 +919,48 @@ bool DrainNonBlockingStdin(std::string& out) {
 
 using OAuthLoginOptions = pike::ai::OAuthLoginOptions;
 
+// Reports a finished OAuth login and stores its credentials. Returns the
+// process exit code.
+int SaveOAuthLoginOutcome(
+    CliModelRuntime& cli_rt, const std::string& name,
+    const std::optional<pike::Result<pike::ai::OAuthLoginOutcome>>& outcome) {
+  if (!outcome.has_value()) {
+    EmitErr("Error: OAuth authorization did not complete");
+    return 1;
+  }
+  if (!outcome->has_value()) {
+    const auto& err = outcome->error();
+    if (err.code == ErrorCode::kInvalidArgument) {
+      EmitErr("Error: " + err.message);
+      return 2;
+    }
+    EmitErr(pike::FormatError(err));
+    return 1;
+  }
+
+  if (outcome->value().oauth.has_value()) {
+    auto saved =
+        cli_rt.Runtime().Providers().LoginOAuth(name, *outcome->value().oauth);
+    if (!saved.has_value()) {
+      EmitErr(pike::FormatError(saved.error()));
+      return 1;
+    }
+    EmitOut("Saved OAuth credentials for provider '" + saved->name + "' in " +
+            saved->credentials_path + " (mode 0600)");
+    return 0;
+  }
+
+  auto saved =
+      cli_rt.Runtime().Providers().Login(name, outcome->value().api_key);
+  if (!saved.has_value()) {
+    EmitErr(pike::FormatError(saved.error()));
+    return 1;
+  }
+  EmitOut("Saved API key for provider '" + saved->name + "' via OAuth in " +
+          saved->credentials_path + " (mode 0600)");
+  return 0;
+}
+
 int RunOAuthLoginFlow(CliModelRuntime& cli_rt, const std::string& name,
                       const OAuthLoginOptions& opts) {
   pike::ai::OAuthLoginSession session{cli_rt.loop, cli_rt.http};
@@ -1032,41 +1074,7 @@ int RunOAuthLoginFlow(CliModelRuntime& cli_rt, const std::string& name,
   session.Cancel();
   cleanup_stdin();
 
-  if (!outcome.has_value()) {
-    EmitErr("Error: OAuth authorization did not complete");
-    return 1;
-  }
-  if (!outcome->has_value()) {
-    const auto& err = outcome->error();
-    if (err.code == ErrorCode::kInvalidArgument) {
-      EmitErr("Error: " + err.message);
-      return 2;
-    }
-    EmitErr(pike::FormatError(err));
-    return 1;
-  }
-
-  if (outcome->value().oauth.has_value()) {
-    auto saved =
-        cli_rt.Runtime().Providers().LoginOAuth(name, *outcome->value().oauth);
-    if (!saved.has_value()) {
-      EmitErr(pike::FormatError(saved.error()));
-      return 1;
-    }
-    EmitOut("Saved OAuth credentials for provider '" + saved->name + "' in " +
-            saved->credentials_path + " (mode 0600)");
-    return 0;
-  }
-
-  auto saved =
-      cli_rt.Runtime().Providers().Login(name, outcome->value().api_key);
-  if (!saved.has_value()) {
-    EmitErr(pike::FormatError(saved.error()));
-    return 1;
-  }
-  EmitOut("Saved API key for provider '" + saved->name + "' via OAuth in " +
-          saved->credentials_path + " (mode 0600)");
-  return 0;
+  return SaveOAuthLoginOutcome(cli_rt, name, outcome);
 }
 
 int CmdLogin(std::span<const std::string_view> args) {

@@ -11,7 +11,7 @@
 #include "pike/support/SseParser.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 #include "pike/tui/TuiApp.hpp"
-#include "pike/tui/TuiSession.hpp"
+#include "pike/tui/internal/TuiSession.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -490,7 +490,7 @@ pike::Result<BenchResult> BenchTuiSessionFrames(bool quick) {
     if (!fin)
       PIKE_TRY(ch->Loop().RunUntil(
           done, pike::EventLoop::Now() + std::chrono::seconds{10}));
-    for (const auto [c, r] : std::initializer_list<std::pair<int, int>>{
+    for (const auto& [c, r] : std::initializer_list<std::pair<int, int>>{
              {100, 30}, {140, 42}, {80, 24}, {120, 36}}) {
       port.SetSize(c, r);
       sess.Resize(c, r);

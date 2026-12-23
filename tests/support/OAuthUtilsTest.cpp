@@ -58,8 +58,7 @@ TEST_CASE("OAuthUtils: URL encoding, decoding, and query helpers") {
   alias.reserve(alias.size());
   const std::string_view alias_val{alias};
   AppendQueryParam(alias, "longer_key_forcing_growth", alias_val);
-  CHECK(alias ==
-        "hello/world&longer_key_forcing_growth=hello%2Fworld");
+  CHECK(alias == "hello/world&longer_key_forcing_growth=hello%2Fworld");
 
   CHECK(UrlDecodeLenient("a+b%20c%2Fd") == "a b c/d");
   CHECK(UrlDecodeLenient("bad%ZZ%2") == "bad%ZZ%2");
@@ -95,8 +94,7 @@ TEST_CASE("OAuthUtils: URL encoding, decoding, and query helpers") {
   REQUIRE(pairs->size() == 4U);
   CHECK((*pairs)[0] == std::pair<std::string, std::string>{"a", "first"});
   CHECK((*pairs)[1] == std::pair<std::string, std::string>{"flag", ""});
-  CHECK((*pairs)[2] ==
-        std::pair<std::string, std::string>{"b", "two words"});
+  CHECK((*pairs)[2] == std::pair<std::string, std::string>{"b", "two words"});
   CHECK((*pairs)[3] == std::pair<std::string, std::string>{"a", "second"});
   CHECK(QueryParamValue(*pairs, "a") == "first");
   CHECK(QueryParamValue(*pairs, "missing").empty());
@@ -143,8 +141,7 @@ TEST_CASE("OAuthUtils: base64url, randomness, and PKCE") {
   const auto pkce = GeneratePkcePair();
   REQUIRE(pkce.has_value());
   CHECK(pkce->verifier.size() == 43U);
-  CHECK(pkce->challenge ==
-        Base64UrlEncode(pike::Sha256Digest(pkce->verifier)));
+  CHECK(pkce->challenge == Base64UrlEncode(pike::Sha256Digest(pkce->verifier)));
 }
 
 TEST_CASE("OAuthUtils: loopback listener binding and HTML response") {

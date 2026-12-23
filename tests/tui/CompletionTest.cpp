@@ -1,4 +1,4 @@
-#include "pike/tui/Completion.hpp"
+#include "pike/tui/internal/Completion.hpp"
 
 #include "TestUtils.hpp"
 

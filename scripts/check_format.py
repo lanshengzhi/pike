@@ -50,9 +50,9 @@ def main():
     parser.add_argument('-j', '--jobs', type=int, default=os.cpu_count() or 4, help='Parallel clang-format workers.')
     args = parser.parse_args()
 
-    clang_format = resolve_tool('PIKE_CLANG_FORMAT', 'clang-format-23', 'clang-format')
+    clang_format = resolve_tool('PIKE_CLANG_FORMAT', 'clang-format-23', 'clang-format', pinned='clang-format')
     if clang_format is None:
-        print('FAIL: clang-format not found (set PIKE_CLANG_FORMAT or install clang-format)', file=sys.stderr)
+        print('FAIL: clang-format not found (run scripts/install-lint-tools.sh, or set PIKE_CLANG_FORMAT)', file=sys.stderr)
         return 1
 
     files = collect_files(args.changed, args.base)

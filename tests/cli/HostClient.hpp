@@ -38,6 +38,16 @@ namespace pike::test {
   return std::string{PikeBin()};
 }
 
+// One OpenAI Chat Completions SSE turn that answers with `text` and stops.
+[[nodiscard]] inline std::string MakeMockSimpleText(std::string_view text) {
+  pike::json::Writer w;
+  w.Elem(text);
+  return R"(data: {"id":"t1","choices":[{"index":0,"delta":{"role":"assistant","content":)" +
+         w.Finish() +
+         R"(},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":10,"total_tokens":40}})"
+         "\n\ndata: [DONE]\n\n";
+}
+
 // Validates that `key` is strictly snake_case: `^[a-z][a-z0-9_]*$`.
 [[nodiscard]] inline bool IsStrictSnakeCase(std::string_view key) noexcept {
   if (key.empty()) return false;

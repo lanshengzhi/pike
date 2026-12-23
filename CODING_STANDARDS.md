@@ -1,6 +1,6 @@
 # Coding Standards (Judgement Calls)
 
-Consumed during PR and diff review (`/code-review`). Mechanical rules are enforced by `scripts/check_architecture_rules.py` and `scripts/check_tidy.py`; skip anything those scripts catch and check every judgement call below against the diff.
+Consumed during PR and diff review (`/code-review`). Mechanical rules are enforced by `scripts/check_architecture_rules.py`, `scripts/check_tidy.py`, and `scripts/check_test_tus.py`; skip anything those scripts catch and check every judgement call below against the diff.
 
 ## 1. RAII Member Destruction Order
 - **Handles last**: When a type owns a C handle or callback registration (`UniqueCurlEasy`, `UniqueCurlMulti`, subscriptions, timers) alongside state referenced by its cleanup callbacks (`handlers`, `request_headers`, `request_body`, maps), declare the handle **last** so reverse member destruction tears it down before any referenced state.
@@ -23,10 +23,12 @@ Consumed during PR and diff review (`/code-review`). Mechanical rules are enforc
 - **Handle overlapping requests explicitly**: Whenever async request state lives in `std::optional<PendingRequest>`, define overlap behavior explicitly—either reject the overlapping request with an error response or queue requests in a `std::vector<PendingRequest>` so every request ID receives an answer.
 
 ## 5. Public-Seam Specification Tests
-- **Specify public behavior independently**: Every new or modified test should read as a standalone capability specification exercising only public `include/pike/` seams against independent expected values. Flag side-channel state/file reads (e.g., inspecting internal `.jsonl` layouts instead of querying via public seams), tautological assertions against implementation constants, internal collaborator mocks, brittle non-contract prose matching, and cross-layer duplication of behavior already pinned in the owning module.
+- **Specify public behavior independently**: Every new or modified test should read as a standalone capability specification exercising only `include/pike/` seams (including a layer's own `internal/` test seams) against independent expected values. Flag side-channel state/file reads (e.g., inspecting internal `.jsonl` layouts instead of querying via public seams), tautological assertions against implementation constants, internal collaborator mocks, brittle non-contract prose matching, and cross-layer duplication of behavior already pinned in the owning module.
+- **One behavior per `TEST_CASE`**: Name each new `TEST_CASE` after the single behavior it pins and put variations in `SUBCASE`s, so a failing name localizes the regression and a `./scripts/check.sh "<pattern>"` run stays targeted. Flag new cases whose name is a comma-separated list of unrelated behaviors.
 - **Pin immediate effects in two steps**: Verify immediate/synchronous effects (e.g., uncoalesced flushes) with `PumpUntil(trigger)` followed immediately by `CHECK(effect)` rather than a combined `PumpUntil(trigger && effect)` that can pass via a delayed timer.
 
 ## 6. Public Surface, Error-Code Contracts & Dead Code
 - **Justify every public symbol**: Public types, methods, accessors, and `Config` knobs under `include/pike/` need a live production caller or writer in `src/`, except explicit public test seams (external-boundary doubles like `ModelRuntime::CreateMock`/`OffloadPool::CreateInline`, and numeric/duration scaling knobs such as timeouts, caps, budgets, or spill thresholds). Flag zero-caller or test-only public getters, test-only injection hooks, and speculative tests.
+- **Keep single-layer seams internal**: A header that only its own layer and tests include belongs in `include/pike/<layer>/internal/`, not the cross-layer `include/pike/<layer>/` surface. Flag new cross-layer headers with no includer outside their layer.
 - **Preserve caller-visible `ErrorCode` contracts**: When consolidating duplicate helpers across modules (e.g., lockfiles or readers), verify whether callers depend on a specific `ErrorCode` (`kBusy` vs `kIoError`) and preserve or explicitly document any change.
 - **Remove dead internal code**: When removing or refactoring a public knob or legacy path, verify no write-only or unreferenced internal fields, functions, constants, or policy structs remain under `src/`.

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Theme.hpp"
-#include "pike/tui/WheelScroll.hpp"
+#include "pike/tui/internal/WheelScroll.hpp"
 
 #include <cstddef>
 #include <cstdint>

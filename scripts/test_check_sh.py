@@ -121,17 +121,97 @@ fi
                 self.assertIn('-DCMAKE_BUILD_TYPE=Release', calls[0])
                 self.assertEqual('-DCMAKE_CXX_COMPILER=clang++' in calls[0], not cxx)
 
-    def test_finish_gate_builds_all_and_checks_headers_before_tests(self):
-        for name in ('check_architecture_rules.py', 'check_format.py', 'check_headers.py'):
+    def stub_lint_scripts(self, *, log_args=False):
+        logged = "' '.join([{name!r}, *sys.argv[1:]])" if log_args else '{name!r}'
+        for name in ('check_architecture_rules.py', 'check_format.py', 'check_headers.py',
+                     'check_test_tus.py', 'check_tidy.py', 'check_unity_batches.py'):
             (self.scripts / name).write_text(
-                f'from pathlib import Path\nwith Path({str(self.log)!r}).open("a") as log:\n'
-                f'    print({name!r}, file=log)\n', encoding='utf-8',
+                f'import sys\nfrom pathlib import Path\nwith Path({str(self.log)!r}).open("a") as log:\n'
+                f'    print({logged.format(name=name)}, file=log)\n', encoding='utf-8',
             )
-        result, calls = self.run_check(PIKE_SKIP_LINT='0', PIKE_SKIP_FORMAT_CHECK='1')
+
+    def test_finish_gate_builds_all_and_checks_self_containment_before_tests(self):
+        self.stub_lint_scripts()
+        result, calls = self.run_check(PIKE_SKIP_LINT='0')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [
-            'check_architecture_rules.py', f'cmake:--build {self.build}',
-            'check_headers.py', 'pike_tests:',
+            'check_architecture_rules.py', 'check_format.py', f'cmake:--build {self.build}',
+            'check_headers.py', 'check_test_tus.py', 'check_unity_batches.py', 'pike_tests:',
+        ])
+        self.assertNotIn('NOTE:', result.stdout)
+
+    def test_lint_steps_are_skipped_only_explicitly_and_reported(self):
+        self.stub_lint_scripts()
+        result, calls = self.run_check(
+            PIKE_SKIP_LINT='0', PIKE_SKIP_FORMAT_CHECK='1', PIKE_SKIP_HEADERS_CHECK='1', PIKE_SKIP_TIDY_CHECK='1',
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ['check_architecture_rules.py', f'cmake:--build {self.build}', 'pike_tests:'])
+        for step in ('clang-format (PIKE_SKIP_FORMAT_CHECK=1)',
+                     'header, test-file, and unity-batch self-containment (PIKE_SKIP_HEADERS_CHECK=1)',
+                     'clang-tidy (PIKE_SKIP_TIDY_CHECK=1)'):
+            self.assertIn(f'NOTE: skipped {step}', result.stdout)
+
+    def test_failing_lint_tool_fails_the_gate(self):
+        self.stub_lint_scripts()
+        (self.scripts / 'check_format.py').write_text(
+            'import sys\nprint("FAIL: clang-format not found", file=sys.stderr)\nsys.exit(1)\n', encoding='utf-8')
+        result, calls = self.run_check(PIKE_SKIP_LINT='0')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('FAIL: clang-format not found', result.stderr)
+        self.assertEqual(calls, ['check_architecture_rules.py'])
+
+    def test_changed_files_are_diffed_against_merge_base_with_main(self):
+        self.stub_lint_scripts(log_args=True)
+
+        def git(*args):
+            return subprocess.run(
+                ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                cwd=self.repo, check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git('init', '-q', '-b', 'main')
+        (self.repo / '.gitignore').write_text('custom-build/\nbin/\ncalls.log\nsuite\n', encoding='utf-8')
+        git('add', '-A')
+        git('commit', '-q', '-m', 'base')
+        base = git('rev-parse', 'HEAD')
+        git('checkout', '-q', '-b', 'feature')
+        (self.repo / 'src').mkdir()
+        (self.repo / 'src' / 'Committed.cpp').write_text('int x;\n', encoding='utf-8')
+        git('add', '-A')
+        git('commit', '-q', '-m', 'committed work')
+
+        # Committed-only work on a branch is still linted against main.
+        result, calls = self.run_check(PIKE_SKIP_LINT='0', CI='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'check_format.py --fix --changed --base {base}', calls)
+        self.assertIn(f'check_headers.py -p {self.build} --changed --base {base}', calls)
+        self.assertIn(f'check_test_tus.py -p {self.build} --changed --base {base}', calls)
+        self.assertIn(f'check_tidy.py -p {self.build} --changed --base {base}', calls)
+
+        # CI lints the whole tree in dedicated jobs; an explicit base still wins.
+        result, calls = self.run_check(PIKE_SKIP_LINT='0', CI='true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('check_format.py', calls)
+        self.assertIn(f'check_headers.py -p {self.build} --changed --base HEAD', calls)
+        self.assertFalse(any(c.startswith('check_tidy.py') for c in calls))
+        result, calls = self.run_check(PIKE_SKIP_LINT='0', CI='true', PIKE_CHANGED_BASE=base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'check_tidy.py -p {self.build} --changed --base {base}', calls)
+
+    def test_passing_build_hides_cmake_glob_recheck_noise(self):
+        write_executable(self.bin / 'cmake', '''#!/usr/bin/env bash
+printf 'cmake:%s\n' "$*" >>"$TEST_CHECK_LOG"
+printf '%s\n' '[0/2] Re-checking globbed directories...' 'The following files were added:' \
+  '  +/repo/tests/NewTest.cpp' 'The following files were removed:' '  -/repo/tests/OldTest.cpp' \
+  '[1/2] Building CXX object a.o' 'src/a.cpp:1:1: warning: kept diagnostic'
+install "$TEST_CHECK_SUITE" "$2/pike_tests"
+''')
+        result, _ = self.run_check('Unit*')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            'src/a.cpp:1:1: warning: kept diagnostic',
+            'PASS: pike_tests (1/1 test cases, 2/2 assertions) [filter: Unit*]',
         ])
 
     def test_repeat_and_exit_status(self):

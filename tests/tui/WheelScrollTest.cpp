@@ -1,4 +1,4 @@
-#include "pike/tui/WheelScroll.hpp"
+#include "pike/tui/internal/WheelScroll.hpp"
 
 #include <doctest/doctest.h>
 

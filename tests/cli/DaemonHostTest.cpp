@@ -173,15 +173,6 @@ std::string MakeMockMcpCallTurn(std::string_view id, std::string_view tool_name,
   return out;
 }
 
-std::string MakeMockSimpleText(std::string_view text) {
-  pike::json::Writer w;
-  w.Elem(text);
-  return R"(data: {"id":"t1","choices":[{"index":0,"delta":{"role":"assistant","content":)" +
-         w.Finish() +
-         R"(},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":10,"total_tokens":40}})"
-         "\n\ndata: [DONE]\n\n";
-}
-
 }  // namespace
 
 TEST_CASE(

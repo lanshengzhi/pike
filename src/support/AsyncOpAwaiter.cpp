@@ -4,9 +4,8 @@
 
 namespace pike::detail {
 
-void DetachAsyncOpAwaiterState(
-    std::shared_ptr<AsyncOpAwaiterStateBase> state,
-    CancelToken::Registration& cancel_reg) noexcept {
+void DetachAsyncOpAwaiterState(std::shared_ptr<AsyncOpAwaiterStateBase> state,
+                               CancelToken::Registration& cancel_reg) noexcept {
   cancel_reg.Reset();
   if (state != nullptr) {
     state->detached = true;

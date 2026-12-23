@@ -1,5 +1,5 @@
 #include "pike/config/AgentPaths.hpp"
-#include "pike/config/Frontmatter.hpp"
+#include "Frontmatter.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/support/AsyncOpAwaiter.hpp"

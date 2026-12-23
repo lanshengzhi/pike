@@ -445,7 +445,7 @@ TEST_CASE(
     "PromptQueue: InterruptRun clear_user_queue discards queued prompts") {
   EventLoop loop;
   TempDir ws;
-  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+  tools::ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
   ManualStreamRuntime manual{77};
   auto c = OpenInMemorySession(loop, manual.Runtime(), pipe, "s-int-clear-q",
                                {.model = "mock-model"});

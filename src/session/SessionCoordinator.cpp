@@ -1530,10 +1530,10 @@ void SessionCoordinator::Impl::SyncMcpState(std::string status_message) {
 void SessionCoordinator::Impl::FinishConstruction() {
   active_disabled_skills = broker.State().resources.disabled_skills;
   if (!config.data_dir.empty()) {
-    media_blob_store.emplace(config.data_dir);
+    media.UseDurableStore(config.data_dir);
   } else if (owned->store != nullptr && owned->store->is_persisted()) {
     if (auto d = pike::config::DefaultDataDir(); d.has_value() && !d->empty()) {
-      media_blob_store.emplace(std::move(*d));
+      media.UseDurableStore(std::move(*d));
     }
   }
   if (!config.execution_policy.extra_read_roots.empty() &&
@@ -2075,83 +2075,6 @@ Result<void> SessionCoordinator::Impl::ApplyAndPublish(
   return Ok();
 }
 
-Result<pike::MediaRef> SessionCoordinator::Impl::StoreMediaBytes(
-    std::span<const std::uint8_t> bytes, std::string filename) {
-  if (media_blob_store.has_value()) {
-    return media_blob_store->StoreBytes(bytes, std::move(filename));
-  }
-  PIKE_ASSIGN_OR_RETURN(const pike::ValidatedMedia validated,
-                        pike::ValidateMediaBytes(bytes));
-  memory_blobs.try_emplace(
-      validated.sha256,
-      std::string{reinterpret_cast<const char*>(bytes.data()), bytes.size()});
-  return pike::MediaRef{
-      .sha256 = validated.sha256,
-      .mime_type = validated.mime_type,
-      .byte_size = validated.byte_size,
-      .filename = std::move(filename),
-      .page_count = validated.page_count,
-  };
-}
-
-Result<std::string> SessionCoordinator::Impl::ReadMediaBlob(
-    std::string_view sha256) const {
-  if (const auto it = memory_blobs.find(std::string{sha256});
-      it != memory_blobs.end()) {
-    return it->second;
-  }
-  if (media_blob_store.has_value()) {
-    return media_blob_store->ReadBytes(sha256);
-  }
-  return Fail(ErrorCode::kNotFound,
-              "media blob not found: " + std::string{sha256});
-}
-
-Result<std::string> SessionCoordinator::Impl::ReadMediaBlobBase64(
-    std::string_view sha256) {
-  const std::string key_lookup{sha256};
-  if (const auto it = media_base64_index.find(key_lookup);
-      it != media_base64_index.end()) {
-    bool still_present = memory_blobs.contains(key_lookup);
-    if (!still_present && media_blob_store.has_value()) {
-      if (const auto path = media_blob_store->BlobPath(sha256);
-          path.has_value()) {
-        std::error_code ec;
-        still_present = std::filesystem::exists(*path, ec) && !ec;
-      }
-    }
-    if (still_present) {
-      media_base64_lru.splice(media_base64_lru.begin(), media_base64_lru,
-                              it->second);
-      return it->second->second;
-    }
-    media_base64_bytes -= it->second->second.size();
-    media_base64_lru.erase(it->second);
-    media_base64_index.erase(it);
-    return Fail(ErrorCode::kNotFound, "media blob not found: " + key_lookup);
-  }
-  auto raw = ReadMediaBlob(sha256);
-  if (!raw.has_value()) {
-    return std::unexpected(raw.error());
-  }
-  std::string b64 = pike::Base64Encode(std::span<const std::uint8_t>{
-      reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()});
-  if (b64.size() <= pike::kMaxActiveBase64Bytes) {
-    while (!media_base64_lru.empty() &&
-           media_base64_bytes + b64.size() > pike::kMaxActiveBase64Bytes) {
-      const auto& oldest = media_base64_lru.back();
-      media_base64_bytes -= oldest.second.size();
-      media_base64_index.erase(oldest.first);
-      media_base64_lru.pop_back();
-    }
-    std::string key{sha256};
-    media_base64_lru.emplace_front(key, b64);
-    media_base64_index.emplace(std::move(key), media_base64_lru.begin());
-    media_base64_bytes += b64.size();
-  }
-  return b64;
-}
-
 void SessionCoordinator::Impl::PublishMediaDiagnostics(
     const std::vector<pike::config::ResourceDiagnostic>& diagnostics) {
   if (diagnostics.empty()) {
@@ -2412,9 +2335,8 @@ SessionCoordinator::Impl::PreparePromptSubmission(const SubmitPrompt& command) {
         }
       }
 
-      PIKE_ASSIGN_OR_RETURN(
-          pike::MediaRef ref,
-          StoreMediaBytes(byte_span, std::move(loaded.filename)));
+      PIKE_ASSIGN_OR_RETURN(pike::MediaRef ref,
+                            media.Store(byte_span, std::move(loaded.filename)));
       out.attachments.push_back(std::move(ref));
     }
   }
@@ -2943,7 +2865,7 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
         detail::ExportSnapshotToHtmlFile(
             history.header(), records, history.active_cursor(), export_cwd,
             command.output_path, history.session_locator(), command.theme,
-            media_blob_store ? &*media_blob_store : nullptr));
+            media.DurableStore()));
     Publish(SessionExported{.format = "html", .output_path = written});
     return Ok();
   }

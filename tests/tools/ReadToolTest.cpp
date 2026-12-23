@@ -1,5 +1,6 @@
 #include "ImageTestData.hpp"
 #include "TestDsl.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <fcntl.h>
 #include <sys/socket.h>

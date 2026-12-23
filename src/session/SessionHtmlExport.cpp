@@ -464,6 +464,56 @@ void WriteSystemMessage(Writer& w, std::string_view content,
   }
 }
 
+void WriteRuntimeContextDeltaMessage(Writer& w,
+                                     const RuntimeContextDeltaRecord& rec) {
+  const auto* delta = rec.tool_selection ? &*rec.tool_selection : nullptr;
+  WriteSystemMessage(w, rec.content, delta ? &delta->added : nullptr);
+  if (delta == nullptr || delta->removed.empty()) return;
+  w.BeginArray("toolsRemoved");
+  for (const auto& name : delta->removed) {
+    w.BeginObject();
+    w.Field("name", name);
+    w.EndObject();
+  }
+  w.EndArray();
+}
+
+void WriteAssistantMessage(Writer& w, const AssistantTurnRecord& rec,
+                           std::string_view timestamp) {
+  w.Field("role", "assistant");
+  w.Key("content");
+  WriteAssistantContent(w, rec);
+  if (!rec.provider.empty()) w.Field("provider", rec.provider);
+  if (!rec.model.empty()) w.Field("model", rec.model);
+  w.Field("stopReason", rec.stop_reason);
+  if (!rec.error_message.empty()) {
+    w.Field("errorMessage", rec.error_message);
+  }
+  if (rec.usage.has_value()) {
+    w.Key("usage");
+    WriteUsage(w, *rec.usage);
+  }
+  w.Field("timestamp", timestamp);
+}
+
+void WriteCustomMessageFields(Writer& w, const CustomMessageRecord& rec) {
+  w.Field("customType", rec.custom_type);
+  if (!rec.content_blocks.empty()) {
+    w.Key("content");
+    w.BeginArray();
+    for (const auto& block : rec.content_blocks) {
+      WriteContentBlock(w, block);
+    }
+    w.EndArray();
+  } else {
+    w.Field("content", rec.text);
+  }
+  w.Field("display", rec.display);
+  if (auto details = ParseJsonObject(rec.details_json); details.has_value()) {
+    w.Field("details", *details);
+  }
+}
+
 void WriteRecordPayload(Writer& w, const ConversationRecord& record,
                         std::string_view timestamp,
                         const MediaBlobStore* media_blobs) {
@@ -480,18 +530,7 @@ void WriteRecordPayload(Writer& w, const ConversationRecord& record,
           w.Field("type", "message");
           w.Key("message");
           w.BeginObject();
-          const auto* delta =
-              rec.tool_selection ? &*rec.tool_selection : nullptr;
-          WriteSystemMessage(w, rec.content, delta ? &delta->added : nullptr);
-          if (delta && !delta->removed.empty()) {
-            w.BeginArray("toolsRemoved");
-            for (const auto& name : delta->removed) {
-              w.BeginObject();
-              w.Field("name", name);
-              w.EndObject();
-            }
-            w.EndArray();
-          }
+          WriteRuntimeContextDeltaMessage(w, rec);
           w.EndObject();
         } else if constexpr (std::is_same_v<R, UserPromptRecord>) {
           w.Field("type", "message");
@@ -506,20 +545,7 @@ void WriteRecordPayload(Writer& w, const ConversationRecord& record,
           w.Field("type", "message");
           w.Key("message");
           w.BeginObject();
-          w.Field("role", "assistant");
-          w.Key("content");
-          WriteAssistantContent(w, rec);
-          if (!rec.provider.empty()) w.Field("provider", rec.provider);
-          if (!rec.model.empty()) w.Field("model", rec.model);
-          w.Field("stopReason", rec.stop_reason);
-          if (!rec.error_message.empty()) {
-            w.Field("errorMessage", rec.error_message);
-          }
-          if (rec.usage.has_value()) {
-            w.Key("usage");
-            WriteUsage(w, *rec.usage);
-          }
-          w.Field("timestamp", timestamp);
+          WriteAssistantMessage(w, rec, timestamp);
           w.EndObject();
         } else if constexpr (std::is_same_v<R, ToolExecutionRecord>) {
           w.Field("type", "message");
@@ -535,22 +561,7 @@ void WriteRecordPayload(Writer& w, const ConversationRecord& record,
           w.EndObject();
         } else if constexpr (std::is_same_v<R, CustomMessageRecord>) {
           w.Field("type", "custom_message");
-          w.Field("customType", rec.custom_type);
-          if (!rec.content_blocks.empty()) {
-            w.Key("content");
-            w.BeginArray();
-            for (const auto& block : rec.content_blocks) {
-              WriteContentBlock(w, block);
-            }
-            w.EndArray();
-          } else {
-            w.Field("content", rec.text);
-          }
-          w.Field("display", rec.display);
-          if (auto details = ParseJsonObject(rec.details_json);
-              details.has_value()) {
-            w.Field("details", *details);
-          }
+          WriteCustomMessageFields(w, rec);
         } else if constexpr (std::is_same_v<R, ModelChangeRecord>) {
           w.Field("type", "model_change");
           w.Field("provider", rec.provider);

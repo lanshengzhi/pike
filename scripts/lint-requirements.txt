@@ -1,0 +1,5 @@
+# Pinned lint tools shared by the local finish gate and CI.
+# Install with scripts/install-lint-tools.sh.
+clang-format==23.1.5
+# PyPI never published a clang-tidy 23.1.5 wheel; 23.1.6 is the closest release.
+clang-tidy==23.1.6

@@ -245,7 +245,6 @@ McpProtocolError OAuthCancelled(std::string server) {
           .server = std::move(server)};
 }
 
-
 struct CallbackEndpoint {
   bool bind_ipv6{false};
   std::string redirect_host{"127.0.0.1"};
@@ -428,14 +427,12 @@ struct LoopbackListener {
   static Result<std::unique_ptr<LoopbackListener>> Bind(
       pike::EventLoop& loop, const CallbackEndpoint& endpoint) {
     auto l = std::make_unique<LoopbackListener>(loop, endpoint);
-    PIKE_ASSIGN_OR_RETURN(
-        auto bound,
-        pike::BindLoopbackListener({
-            .bind_ipv6 = endpoint.bind_ipv6,
-            .host = "127.0.0.1",
-            .preferred_port = endpoint.bind_port,
-            .fallback_ephemeral_port = false,
-        }));
+    PIKE_ASSIGN_OR_RETURN(auto bound, pike::BindLoopbackListener({
+                                          .bind_ipv6 = endpoint.bind_ipv6,
+                                          .host = "127.0.0.1",
+                                          .preferred_port = endpoint.bind_port,
+                                          .fallback_ephemeral_port = false,
+                                      }));
     l->port = bound.port;
     const int raw_fd = bound.fd.Get();
     l->listen_fd = std::move(bound.fd);
@@ -1051,11 +1048,11 @@ pike::AsyncOp McpOAuthSession::StartGetJson(
 pike::AsyncOp McpOAuthSession::StartPostJson(
     std::string url, std::string json_body,
     std::move_only_function<void(Result<FormResponse>)> on_complete) {
-  return StartOAuthHttp("POST", std::move(url),
-                        {{"Content-Type", "application/json"},
-                         {"Accept", "application/json"}},
-                        std::move(json_body), "OAuth registration response",
-                        std::move(on_complete));
+  return StartOAuthHttp(
+      "POST", std::move(url),
+      {{"Content-Type", "application/json"}, {"Accept", "application/json"}},
+      std::move(json_body), "OAuth registration response",
+      std::move(on_complete));
 }
 
 pike::AsyncOp McpOAuthSession::StartPostForm(
@@ -1680,7 +1677,7 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
   if (presenter) {
     std::string auth_url = self->auth_endpoint_;
     pike::AppendQueryParam(auth_url, "response_type", "code",
-                auth_url.find('?') == std::string::npos ? '?' : '&');
+                           auth_url.find('?') == std::string::npos ? '?' : '&');
     pike::AppendQueryParam(auth_url, "client_id", self->client_id_);
     pike::AppendQueryParam(auth_url, "redirect_uri", redirect_uri);
     pike::AppendQueryParam(auth_url, "code_challenge", code_challenge);

@@ -52,9 +52,25 @@ def resolve_build_dir(explicit, env_var):
                  if (p / 'compile_commands.json').is_file()), None)
 
 
-def resolve_tool(env_var, *candidates):
+def lint_tools_dir():
+    """Venv that scripts/install-lint-tools.sh fills with the pinned lint tools."""
+    override = os.environ.get('PIKE_TOOLS_DIR', '').strip()
+    if override:
+        return pathlib.Path(override)
+    cache = os.environ.get('XDG_CACHE_HOME', '').strip()
+    return (pathlib.Path(cache) if cache else pathlib.Path.home() / '.cache') / 'pike-tools'
+
+
+def resolve_tool(env_var, *candidates, pinned=None):
+    """Resolve a tool: explicit env override, then the pinned venv, then PATH."""
     override = os.environ.get(env_var, '').strip() if env_var else ''
-    return override or next((path for c in candidates if (path := shutil.which(c))), None)
+    if override:
+        return override
+    if pinned:
+        path = lint_tools_dir() / 'bin' / pinned
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return next((path for c in candidates if (path := shutil.which(c))), None)
 
 
 def git(root, *args):

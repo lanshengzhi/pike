@@ -26,7 +26,7 @@
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
-#include "pike/tui/TuiSession.hpp"
+#include "pike/tui/internal/TuiSession.hpp"
 
 #include <algorithm>
 #include <cerrno>

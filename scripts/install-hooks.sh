@@ -19,9 +19,7 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "${REPO_ROOT}"
 
 python3 scripts/check_architecture_rules.py
-if command -v clang-format-23 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1; then
-  python3 scripts/check_format.py --changed
-fi
+python3 scripts/check_format.py --changed
 EOF
 
 chmod +x "${HOOK_PATH}"

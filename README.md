@@ -68,6 +68,7 @@ Run `./build/dev/pike --help` for the complete CLI reference, or `/hotkeys` insi
 ## Verification
 
 ```bash
+./scripts/install-lint-tools.sh           # Once per machine: pinned clang-format / clang-tidy for the gate
 ./scripts/check.sh                        # Full gate: lint/format/architecture checks + build + full suite
 ./scripts/check.sh "*Task*"               # Fast targeted loop: incremental build + filtered doctest cases
 ./build/dev/pike_tests -tc="*Result*"     # Direct binary iteration
