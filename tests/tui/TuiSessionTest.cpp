@@ -1968,7 +1968,12 @@ TEST_CASE("TuiSession: pacing, regular freeze, Ctrl+C, Kitty, editor, themes") {
     {
       StreamBuilder b;
       for (int i = 0; i < 40; ++i) b.ChatDelta("tok" + std::to_string(i) + " ");
-      TuiHarness h1{{b.ChatDelta({}, {}, "stop").ChatDone().Build()}};
+      // A frame window longer than the whole run: with the default 16 ms, a
+      // slow host spans more windows and correctly paints more often.
+      tui::TuiOptions opts;
+      opts.render_frame_interval_ms = 1000;
+      TuiHarness h1{{b.ChatDelta({}, {}, "stop").ChatDone().Build()},
+                    std::move(opts)};
       h1.Type("burst stream");
       h1.vt.ClearRawOutput();
       h1.Type("\r");
