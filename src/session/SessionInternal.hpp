@@ -1,6 +1,6 @@
 #pragma once
 
-#include "InteractionQueue.hpp"
+#include "pike/session/internal/InteractionQueue.hpp"
 #include "SessionMedia.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelRuntime.hpp"

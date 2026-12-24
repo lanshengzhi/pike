@@ -1,4 +1,4 @@
-#include "InteractionQueue.hpp"
+#include "pike/session/internal/InteractionQueue.hpp"
 
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -250,7 +250,10 @@ Result<void> InteractionQueue::Resolve(const ResolveInteraction& command) {
     return Fail(ErrorCode::kInvalidArgument,
                 "interaction_id must not be empty");
   }
-  if (queue_.empty() || !queue_.front()->opened || queue_.front()->settled ||
+  // A closed queue takes no answer: it must publish nothing more, and
+  // CancelAll settles what it still holds.
+  if (!lifetime_.Alive() || queue_.empty() || !queue_.front()->opened ||
+      queue_.front()->settled ||
       queue_.front()->interaction_id != command.interaction_id) {
     return Fail(ErrorCode::kNotFound, "no pending interaction with id '" +
                                           command.interaction_id + "'");
