@@ -26,7 +26,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <iterator>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -105,106 +104,6 @@ LaunchSettings LaunchSettingsFrom(const SessionCoordinator::Config& config) {
           .auto_retry = config.auto_retry_enabled,
           .recovery = config.recovery,
           .retry_budget = config.env_recovery_max_retries};
-}
-
-void RebuildSystemPromptForSnapshot(
-    SessionCoordinator::Config& config, const EffectiveSettings& settings,
-    const pike::ai::ModelRuntime& models,
-    const pike::tools::ToolPipeline& pipeline,
-    const pike::config::ResourceSnapshot& snapshot,
-    std::string mcp_servers_section = {}) {
-  std::vector<std::string> selected_tools = pipeline.ActiveToolNames();
-  std::unordered_set<std::string> declared_names;
-  bool has_direct_mcp_tools = false;
-  for (const pike::ai::ToolSchema& schema : pipeline.ToolSchemas()) {
-    if (schema.name.starts_with("mcp__")) {
-      has_direct_mcp_tools = true;
-    }
-    declared_names.insert(schema.name);
-  }
-  std::vector<std::string> hidden_tools;
-  std::map<std::string, std::string> tool_snippets;
-  std::map<std::string, std::vector<std::string>> tool_guidelines;
-  for (const std::string& name : selected_tools) {
-    if (!declared_names.contains(name)) {
-      hidden_tools.push_back(name);
-      continue;
-    }
-    if (const std::string_view snippet =
-            pike::tools::BuiltinToolPromptSnippet(name);
-        !snippet.empty()) {
-      tool_snippets.emplace(name, std::string{snippet});
-    }
-    if (const auto guidelines = pike::tools::BuiltinToolPromptGuidelines(name);
-        !guidelines.empty()) {
-      std::vector<std::string> bullets;
-      bullets.reserve(guidelines.size());
-      for (const std::string_view g : guidelines) {
-        bullets.emplace_back(g);
-      }
-      tool_guidelines.emplace(name, std::move(bullets));
-    }
-  }
-  std::string model_id = settings.model;
-  std::string model_name;
-  std::string model_provider = settings.provider;
-  if (!settings.model.empty()) {
-    if (const auto info = models.Catalog().ResolveModel(settings.model)) {
-      if (!info->id.empty()) {
-        model_id = info->id;
-      }
-      if (!info->name.empty()) {
-        model_name = info->name;
-      }
-      if (!info->provider.empty()) {
-        model_provider = info->provider;
-      }
-    }
-  }
-  config.system_prompt_sections = pike::config::BuildSystemPromptSections({
-      .custom_prompt = snapshot.system_prompt,
-      .append_system_prompt = JoinNonEmpty(snapshot.append_system_prompt),
-      .host_instructions = config.host_instructions,
-      .selected_tools = std::move(selected_tools),
-      .hidden_tools = std::move(hidden_tools),
-      .tool_snippets = std::move(tool_snippets),
-      .tool_guidelines = std::move(tool_guidelines),
-      .has_direct_mcp_tools = has_direct_mcp_tools,
-      .codemode_section = pipeline.RenderCodemodeSection(),
-      .mcp_servers_section = std::move(mcp_servers_section),
-      .model_name = std::move(model_name),
-      .model_id = std::move(model_id),
-      .model_provider = std::move(model_provider),
-      .cwd = snapshot.cwd,
-      .context_files = snapshot.context_files,
-      .skills = snapshot.skills,
-  });
-  config.system_prompt =
-      pike::config::RenderSystemPromptSections(config.system_prompt_sections);
-}
-
-std::vector<std::string> NormalizeSkillNameList(
-    std::span<const std::string> raw) {
-  std::vector<std::string> out;
-  out.reserve(raw.size());
-  for (const std::string& item : raw) {
-    if (const std::string_view trimmed = pike::TrimAscii(item);
-        !trimmed.empty()) {
-      out.emplace_back(trimmed);
-    }
-  }
-  std::sort(out.begin(), out.end());
-  out.erase(std::unique(out.begin(), out.end()), out.end());
-  return out;
-}
-
-std::string JoinCommaSeparated(std::span<const std::string> items) {
-  std::string out;
-  for (std::size_t i = 0; i < items.size(); ++i) {
-    if (i > 0) out += ", ";
-    out += items[i];
-  }
-  return out;
 }
 
 std::string_view StripDataUrlPrefix(std::string_view input) noexcept {
@@ -382,8 +281,8 @@ ReadModelBase BuildInitialReadModel(
     const JsonlSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources,
-    SessionSettings& settings) {
-  detail::RestoreBranchTools(history, pipeline, false);
+    SessionSettings& settings, PromptPrefix& prefix) {
+  prefix.SyncBranch(history.ActiveRecordRefs(), pipeline, false);
   if (config.resources) {
     pike::config::ResourceLoaderOptions opts = *config.resources;
     if (!history.cwd().empty() && opts.cwd != history.cwd()) {
@@ -404,30 +303,11 @@ ReadModelBase BuildInitialReadModel(
       (void)settings.Apply(ConfigLoaded{.merged = snapshot->settings.merged});
       current_resources = std::move(*snapshot);
     }
-  } else if (const std::string_view host_inst =
-                 pike::TrimAscii(config.host_instructions);
-             !host_inst.empty()) {
-    if (config.system_prompt_sections.empty()) {
-      if (!config.system_prompt.empty()) {
-        config.system_prompt_sections.push_back(
-            {.name = "preamble", .text = config.system_prompt});
-      }
-      config.system_prompt_sections.push_back(
-          {.name = "host_instructions",
-           .text = "<host_instructions>\n" + std::string{host_inst} +
-                   "\n</host_instructions>"});
-      config.system_prompt = pike::config::RenderSystemPromptSections(
-          config.system_prompt_sections);
-    }
   }
 
   (void)settings.Apply(
       HistoryOpened{.recorded = history.RecordedSettings(), .launching = true});
   const EffectiveSettings& now = settings.Effective();
-  if (current_resources) {
-    RebuildSystemPromptForSnapshot(config, now, models, pipeline,
-                                   *current_resources);
-  }
 
   ReadModelBase base;
   base.session_id = std::string{history.session_id()};
@@ -455,15 +335,11 @@ ReadModelBase BuildInitialReadModel(
   base.records = ProjectRecords(history);
   base.unsupported_record_count = history.unsupported_record_count();
   base.has_deferred_prefix = history.has_deferred_prefix();
-  base.has_committed_genesis = std::ranges::any_of(
-      history.ActiveLineage(), [](const HistoryEntry* entry) {
-        return entry != nullptr && entry->record &&
-               std::holds_alternative<SessionGenesisRecord>(*entry->record);
-      });
+  base.has_committed_genesis = prefix.HasGenesis();
   base.labels = ProjectLabels(history);
   const std::vector<std::string> initial_disabled_skills =
       config.resources
-          ? NormalizeSkillNameList(config.resources->disabled_skills)
+          ? pike::config::NormalizeSkillNames(config.resources->disabled_skills)
           : std::vector<std::string>{};
   if (current_resources) {
     base.resources =
@@ -1237,8 +1113,7 @@ struct SessionCoordinator::Impl::McpRuntime {
     EnsureLiveHost(/*fail_fast=*/false);
     const std::uint64_t gen = reload_slot.Begin();
     pike::AsyncOp op = mcp_host.StartReconcileConfig(
-        *cfg, [weak, gen, done = std::move(done)](
-                  Result<pike::tools::McpReconcileResult> res) mutable {
+        *cfg, [weak, gen, done = std::move(done)](Status res) mutable {
           Impl* self = weak.Get();
           if (!self || !self->mcp || !self->mcp->reload_slot.IsCurrent(gen) ||
               self->mcp->stopped) {
@@ -1380,8 +1255,7 @@ struct SessionCoordinator::Impl::McpRuntime {
 
   std::move_only_function<void()> HandleReconcile(
       const ReconcileMcpServers& cmd,
-      std::move_only_function<void(Result<pike::tools::McpReconcileResult>)>
-          done) {
+      std::move_only_function<void(Status)> done) {
     if (IsDisabled() || stopped) {
       done(Fail(ErrorCode::kInvalidArgument, "MCP is disabled"));
       return {};
@@ -1422,8 +1296,7 @@ struct SessionCoordinator::Impl::McpRuntime {
     const std::uint64_t gen = reconcile_slot.Begin();
     pike::AsyncOp op = mcp_host.StartReconcile(
         cmd.operations,
-        [weak, gen, done = std::move(done)](
-            Result<pike::tools::McpReconcileResult> res) mutable {
+        [weak, gen, done = std::move(done)](Status res) mutable {
           auto cb = std::move(done);
           Impl* self = weak.Get();
           if (!self || !self->mcp ||
@@ -1469,7 +1342,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       mcp(std::make_unique<McpRuntime>(*this)),
       broker(coord_detail::BuildInitialReadModel(
           history, models, pipeline, config, owned->store, resource_loader,
-          current_resources, settings)) {
+          current_resources, settings, prefix)) {
   FinishConstruction();
 }
 
@@ -1520,7 +1393,6 @@ void SessionCoordinator::Impl::SyncMcpState(std::string status_message) {
   if (!lifetime.Alive() || broker.State().status == SessionStatus::kClosed) {
     return;
   }
-  RebuildSystemPromptSections();
   PublishMcpState(McpStateUpdated{
       .servers = SnapshotMcpServers(),
       .status_message = std::move(status_message),
@@ -1541,10 +1413,6 @@ void SessionCoordinator::Impl::FinishConstruction() {
     config.execution_policy = coord_detail::ResolveExecutionPolicyReadRoots(
         std::move(config.execution_policy), broker.State().cwd);
     pipeline.SetExecutionPolicy(config.execution_policy);
-  }
-  if (config.system_prompt.empty() && !config.system_prompt_sections.empty()) {
-    config.system_prompt =
-        pike::config::RenderSystemPromptSections(config.system_prompt_sections);
   }
   if (const std::string& cwd = broker.State().cwd;
       !config.user_bash_working_directory.empty() && !cwd.empty() &&
@@ -1750,45 +1618,37 @@ pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
   };
 }
 
-const std::vector<pike::config::SystemPromptSection>*
-SessionCoordinator::Impl::FindPromptSections(
-    std::string_view record_id) const noexcept {
-  if (record_id.empty()) {
-    return nullptr;
-  }
-  const auto it = prompt_sections_by_record_id.find(std::string{record_id});
-  return it != prompt_sections_by_record_id.end() ? &it->second : nullptr;
-}
-
-void SessionCoordinator::Impl::RecordPromptSections(
-    std::string record_id,
-    std::vector<pike::config::SystemPromptSection> sections) {
-  if (!record_id.empty() && !sections.empty()) {
-    prompt_sections_by_record_id.insert_or_assign(std::move(record_id),
-                                                  std::move(sections));
-  }
-}
-
 Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
     std::span<const ConversationRecord> records, std::string_view turn_id) {
   if (records.empty()) {
     return std::vector<std::string>{};
   }
-  const auto weak = lifetime.Weak();
-  const std::size_t before = history.entries().size();
-  const std::string before_file = broker.State().session_locator;
+  const HistoryMark mark = MarkHistory();
   PIKE_ASSIGN_OR_RETURN(std::vector<std::string> ids,
                         history.AppendBatch(records, turn_id));
+  PublishRecordsSince(mark);
+  return ids;
+}
+
+SessionCoordinator::Impl::HistoryMark SessionCoordinator::Impl::MarkHistory()
+    const {
+  return {.entry_count = history.entries().size(),
+          .session_locator = broker.State().session_locator};
+}
+
+void SessionCoordinator::Impl::PublishRecordsSince(const HistoryMark& mark) {
+  const auto weak = lifetime.Weak();
   if (const std::string after_file{history.session_locator()};
-      after_file != before_file) {
+      after_file != mark.session_locator) {
     Publish(SessionSettingsChanged{.session_locator = after_file});
     if (!weak.Alive()) {
-      return ids;
+      return;
     }
   }
   bool touched_telemetry = false;
   std::optional<std::string> telemetry_turn_id;
-  for (std::size_t idx = before; idx < history.entries().size(); ++idx) {
+  for (std::size_t idx = mark.entry_count; idx < history.entries().size();
+       ++idx) {
     const HistoryEntry& e = history.entries()[idx];
     if (!e.record) {
       continue;
@@ -1830,7 +1690,7 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
                              .turn_id = e.turn_id});
     }
     if (!weak.Alive()) {
-      return ids;
+      return;
     }
   }
   if (touched_telemetry) {
@@ -1838,7 +1698,6 @@ Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
         telemetry_turn_id ? std::optional<std::string_view>{*telemetry_turn_id}
                           : std::nullopt);
   }
-  return ids;
 }
 
 Result<std::string> SessionCoordinator::Impl::CommitRecord(
@@ -1912,14 +1771,6 @@ void SessionCoordinator::Impl::EnsureResourceLoader() {
   }
   coord_detail::ApplyHooksToResourceOptions(config, opts);
   resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
-}
-
-void SessionCoordinator::Impl::RebuildSystemPromptSections() {
-  if (current_resources) {
-    coord_detail::RebuildSystemPromptForSnapshot(
-        config, settings.Effective(), models, pipeline, *current_resources,
-        RenderMcpServersSection());
-  }
 }
 
 pike::tools::HookCommonContext SessionCoordinator::Impl::BuildHookCommonContext(
@@ -1997,7 +1848,6 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
   pipeline.ReloadDefaultTools(snapshot.settings.merged.default_tools);
   const auto& resources = current_resources.emplace(std::move(snapshot));
   SyncHooksToPipeline();
-  RebuildSystemPromptSections();
   ++reload_generation;
   ReadResources projected = coord_detail::ProjectResources(
       resources, reload_generation, active_disabled_skills);
@@ -2361,20 +2211,47 @@ void SessionCoordinator::Impl::CancelInFlightMcpWork() {
   }
 }
 
-bool SessionCoordinator::Impl::HasCommittedGenesis() const noexcept {
-  for (const HistoryEntry* entry : history.ActiveLineage()) {
-    if (entry != nullptr && entry->record != nullptr &&
-        std::holds_alternative<SessionGenesisRecord>(*entry->record)) {
-      return true;
+PrefixInput SessionCoordinator::Impl::BuildPrefixInput() const {
+  PrefixInput input;
+  const EffectiveSettings& now = settings.Effective();
+  input.host_instructions = config.host_instructions;
+  input.disabled_skills = active_disabled_skills;
+  input.model_id = now.model;
+  input.model_provider = now.provider;
+  if (!now.model.empty()) {
+    if (const auto info = models.Catalog().ResolveModel(now.model)) {
+      if (!info->id.empty()) {
+        input.model_id = info->id;
+      }
+      if (!info->name.empty()) {
+        input.model_name = info->name;
+      }
+      if (!info->provider.empty()) {
+        input.model_provider = info->provider;
+      }
     }
   }
-  return false;
-}
-
-std::vector<std::pair<RuntimeContextDeltaRecord,
-                      std::vector<pike::config::SystemPromptSection>>>
-SessionCoordinator::Impl::TakePendingMcpTopologyDeltas() {
-  return std::exchange(pending_mcp_topology_deltas, {});
+  input.tool_schemas = pipeline.ToolSchemas();
+  input.active_tools = pipeline.ActiveToolNames();
+  input.promoted_tools = pipeline.PromotedToolNames();
+  input.codemode_section = pipeline.RenderCodemodeSection();
+  input.mcp_servers_section = RenderMcpServersSection();
+  input.mcp_reconnecting =
+      mcp != nullptr && mcp->mcp_host.IsReplacingConnection();
+  if (current_resources.has_value()) {
+    const pike::config::ResourceSnapshot& res = *current_resources;
+    input.structured = true;
+    input.custom_prompt = res.system_prompt;
+    input.append_system_prompt =
+        coord_detail::JoinNonEmpty(res.append_system_prompt);
+    input.cwd = res.cwd;
+    input.context_files = res.context_files;
+    input.discovered_skills = res.discovered_skills;
+  } else {
+    input.structured = false;
+    input.opaque_prompt = config.system_prompt;
+  }
+  return input;
 }
 
 void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
@@ -2475,8 +2352,6 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   pipeline.ClearSessionGrants();
   const auto weak = lifetime.Weak();
   const std::string previous_cwd = broker.State().cwd;
-  prompt_sections_by_record_id.clear();
-  pending_mcp_topology_deltas.clear();
   cached_suffix_cwd.clear();
   cached_system_suffix.clear();
   last_assistant_cache_retention.reset();
@@ -2485,8 +2360,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .recorded = history.RecordedSettings(), .launching = launching});
   // `SessionReplaced` carries these itself.
   changed.provider = changed.model = changed.thinking = false;
-  detail::RestoreBranchTools(history, pipeline, true);
-  RebuildSystemPromptSections();
+  prefix.SyncBranch(history.ActiveRecordRefs(), pipeline);
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
   auto next_records = coord_detail::ProjectRecords(history);
   ReadModelBase preview{.lineage = next_lineage, .records = next_records};
@@ -3020,7 +2894,6 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   PIKE_TRY(catalog.SelectModel(command.model));
   const SettingsDelta changed = settings.Apply(ModelSwitched{
       .model = command.model, .scoped_thinking = scoped_thinking});
-  RebuildSystemPromptSections();
   std::vector<ConversationRecord> records;
   if (!history.entries().empty()) {
     records.emplace_back(
@@ -3079,9 +2952,6 @@ void SessionCoordinator::Impl::RefreshModelMetadata() {
     return;
   }
   const SettingsDelta changed = settings.Apply(CatalogRefreshed{});
-  if (!HasCommittedGenesis() && models.Catalog().ResolveModel(model)) {
-    RebuildSystemPromptSections();
-  }
   PublishSettings(changed);
 }
 
@@ -3090,9 +2960,6 @@ void SessionCoordinator::Impl::ClearActiveModel() {
     return;
   }
   const SettingsDelta changed = settings.Apply(ModelCleared{});
-  if (!HasCommittedGenesis()) {
-    RebuildSystemPromptSections();
-  }
   PublishSettings(changed);
 }
 
@@ -3262,12 +3129,14 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
       loop,
       [this, weak,
        instructions = command.instructions](pike::CancelToken token) mutable {
+        PromptPrefixFallback fallback =
+            PromptPrefix::MakeFallback(BuildPrefixInput());
         CompactionRunSpec spec{
             .reason = "manual",
             .provider = settings.Effective().provider,
             .model = settings.Effective().model,
-            .system_prompt = config.system_prompt,
-            .fallback_tools = pipeline.ToolSchemas(),
+            .system_prompt = std::move(fallback.system_prompt),
+            .fallback_tools = std::move(fallback.tools),
             .custom_instructions = std::move(instructions),
             .loop = &loop,
             .retry_policy = LiveRetryPolicy(),
@@ -3464,26 +3333,33 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
     std::string summary, std::optional<pike::ai::TokenUsage> usage,
     std::string details_json) {
   const auto weak = lifetime.Weak();
+  const std::string previous_cursor{history.active_cursor()};
+  const HistoryMark mark = MarkHistory();
   if (target_id.empty()) {
     history.ResetCursor();
   } else {
     PIKE_TRY(history.Fork(target_id));
   }
   if (!history.entries().empty()) {
-    PIKE_TRY(CommitRecord(BranchHeadRecord{
+    const ConversationRecord head{BranchHeadRecord{
         .target_id = target_id.empty() ? std::nullopt
                                        : std::optional<std::string>{target_id},
-    }));
-    if (!weak.Alive()) {
-      return Ok();
+    }};
+    if (const auto appended = history.AppendBatch({&head, 1}, {}); !appended) {
+      // Stay on the old branch, which all other state still describes.
+      PIKE_TRY(history.MoveCursor(previous_cursor));
+      return std::unexpected(appended.error());
     }
   }
   SettingsDelta changed =
       settings.Apply(BranchEntered{.recorded = history.RecordedSettings()});
   // `BranchSwitched` carries these itself.
   changed.provider = changed.model = changed.thinking = false;
-  detail::RestoreBranchTools(history, pipeline, true);
-  RebuildSystemPromptSections();
+  prefix.SyncBranch(history.ActiveRecordRefs(), pipeline);
+  PublishRecordsSince(mark);
+  if (!weak.Alive()) {
+    return Ok();
+  }
   auto next_lineage = coord_detail::ProjectLineage(history.LineageIds());
   Publish(BranchSwitched{
       .active_cursor = std::string{history.active_cursor()},
@@ -3698,26 +3574,9 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
 Result<void> SessionCoordinator::Impl::SubmitSetDisabledSkills(
     const SetDisabledSkills& command) {
   const std::vector<std::string> next_disabled =
-      coord_detail::NormalizeSkillNameList(command.disabled_skills);
+      pike::config::NormalizeSkillNames(command.disabled_skills);
   if (next_disabled == active_disabled_skills) {
     return Ok();
-  }
-
-  std::unordered_set<std::string_view> prev_set(active_disabled_skills.begin(),
-                                                active_disabled_skills.end());
-  std::unordered_set<std::string_view> next_set(next_disabled.begin(),
-                                                next_disabled.end());
-  std::vector<std::string> newly_disabled;
-  std::vector<std::string> newly_enabled;
-  for (const std::string& name : next_disabled) {
-    if (!prev_set.contains(name)) {
-      newly_disabled.push_back(name);
-    }
-  }
-  for (const std::string& name : active_disabled_skills) {
-    if (!next_set.contains(name)) {
-      newly_enabled.push_back(name);
-    }
   }
 
   active_disabled_skills = next_disabled;
@@ -3728,20 +3587,10 @@ Result<void> SessionCoordinator::Impl::SubmitSetDisabledSkills(
     resource_loader->SetDisabledSkills(active_disabled_skills);
   }
 
-  const auto weak = lifetime.Weak();
   if (current_resources.has_value()) {
     pike::config::ResourceSnapshot& res = *current_resources;
-    if (!newly_enabled.empty()) {
-      EnsureResourceLoader();
-      resource_loader->SetDisabledSkills(active_disabled_skills);
-      if (auto reloaded = resource_loader->Reload(); reloaded.has_value()) {
-        res.skills = std::move(reloaded->skills);
-      }
-    } else {
-      std::erase_if(res.skills, [&](const pike::config::Skill& s) {
-        return next_set.contains(s.name);
-      });
-    }
+    res.skills = pike::config::EnabledSkills(res.discovered_skills,
+                                             active_disabled_skills);
     auto reg = pike::config::BuildSlashCommandRegistry(res.prompt_templates,
                                                        res.skills);
     res.slash_commands = std::move(reg.commands);
@@ -3751,7 +3600,6 @@ Result<void> SessionCoordinator::Impl::SubmitSetDisabledSkills(
                   });
     res.diagnostics.insert(res.diagnostics.end(), reg.diagnostics.begin(),
                            reg.diagnostics.end());
-    RebuildSystemPromptSections();
     ReadResources projected = coord_detail::ProjectResources(
         res, reload_generation, active_disabled_skills);
     coord_detail::SyncUnknownContextWindowDiagnostic(projected,
@@ -3761,36 +3609,6 @@ Result<void> SessionCoordinator::Impl::SubmitSetDisabledSkills(
     ReadResources updated = broker.State().resources;
     updated.disabled_skills = active_disabled_skills;
     Publish(ResourcesReloaded{.resources = std::move(updated)});
-  }
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
-
-  if (HasCommittedGenesis() &&
-      (!newly_disabled.empty() || !newly_enabled.empty())) {
-    std::string note;
-    if (!newly_disabled.empty()) {
-      note +=
-          "The following skills are now disabled for this session and must "
-          "not be used: " +
-          coord_detail::JoinCommaSeparated(newly_disabled) + ".";
-    }
-    if (!newly_enabled.empty()) {
-      if (!note.empty()) note.push_back('\n');
-      note += "The following skills have been re-enabled for this session: " +
-              coord_detail::JoinCommaSeparated(newly_enabled) + ".";
-    }
-    RuntimeContextDeltaRecord delta{
-        .kind = "disabled_skills_changed",
-        .content = std::move(note),
-        .timestamp_ms = detail::NowMs(),
-    };
-    if (!HasActiveWork()) {
-      PIKE_TRY(CommitRecord(delta));
-    } else {
-      pending_mcp_topology_deltas.emplace_back(std::move(delta),
-                                               config.system_prompt_sections);
-    }
   }
   return Ok();
 }
@@ -3825,7 +3643,6 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
           return;
         }
         self->active_mcp.Clear(gen);
-        self->RebuildSystemPromptSections();
         self->PublishMcpState(McpStateUpdated{
             .servers = self->SnapshotMcpServers(),
             .status_message = res ? *res : pike::FormatError(res.error()),
@@ -3863,45 +3680,22 @@ void SessionCoordinator::Impl::StartNextReconcile() {
   pending_reconciles.pop_front();
   const std::uint64_t gen = active_reconcile.Begin();
   const auto weak = lifetime.Weak();
-  auto cancel = mcp->HandleReconcile(
-      next, [weak, gen](pike::Result<pike::tools::McpReconcileResult> res) {
-        Impl* self = weak.Get();
-        if (!self || !self->active_reconcile.IsCurrent(gen)) {
-          return;
-        }
-        self->active_reconcile.Clear(gen);
-        self->RebuildSystemPromptSections();
-        auto servers = self->SnapshotMcpServers();
-        std::string status_msg =
-            res ? coord_detail::FormatMcpStartupStatus(servers)
-                : pike::FormatError(res.error());
-        self->PublishMcpState(
-            McpStateUpdated{.servers = std::move(servers),
-                            .status_message = std::move(status_msg)});
-        self = weak.Get();
-        if (!self) {
-          return;
-        }
-        if (res && res->topology_changed && self->HasCommittedGenesis()) {
-          RuntimeContextDeltaRecord delta{
-              .kind = "mcp_topology_changed",
-              .content = std::move(res->topology_summary),
-              .timestamp_ms = detail::NowMs(),
-          };
-          auto sections = self->config.system_prompt_sections;
-          if (!self->active_run) {
-            if (auto id = self->CommitRecord(delta); id && !id->empty()) {
-              self->RecordPromptSections(std::move(*id), std::move(sections));
-            }
-          } else {
-            self->pending_mcp_topology_deltas.emplace_back(std::move(delta),
-                                                           std::move(sections));
-          }
-        }
-        if (Impl* live = weak.Get()) {
-          live->StartNextReconcile();
-        }
-      });
+  auto cancel = mcp->HandleReconcile(next, [weak, gen](pike::Status res) {
+    Impl* self = weak.Get();
+    if (!self || !self->active_reconcile.IsCurrent(gen)) {
+      return;
+    }
+    self->active_reconcile.Clear(gen);
+    auto servers = self->SnapshotMcpServers();
+    std::string status_msg = res ? coord_detail::FormatMcpStartupStatus(servers)
+                                 : pike::FormatError(res.error());
+    self->PublishMcpState(
+        McpStateUpdated{.servers = std::move(servers),
+                        .status_message = std::move(status_msg)});
+    if (Impl* live = weak.Get()) {
+      live->StartNextReconcile();
+    }
+  });
   if (weak.Alive() && active_reconcile.IsCurrent(gen) && cancel) {
     active_reconcile.AttachCancel(gen, std::move(cancel));
   } else if (cancel) {

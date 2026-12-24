@@ -1,5 +1,6 @@
 #include "SessionInternal.hpp"
 
+#include "pike/session/internal/PromptPrefix.hpp"
 #include "pike/session/ObservationMasking.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
@@ -50,7 +51,7 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
       pike::Overloaded{
           [](const UserPromptRecord&) { return true; },
           [](const ToolExecutionRecord&) { return true; },
-          [](const RuntimeContextDeltaRecord& r) { return !r.content.empty(); },
+          [](const RuntimeContextDeltaRecord& r) { return HasVisibleText(r); },
           [](const AssistantTurnRecord& r) {
             return r.stop_reason != "aborted" && r.stop_reason != "error";
           },
@@ -493,8 +494,8 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
           },
           [&](const RuntimeContextDeltaRecord& r) {
             msg.role = pike::ai::MessageRole::kUser;
-            msg.content =
-                "<system_reminder>\n" + r.content + "\n</system_reminder>";
+            msg.content = "<system_reminder>\n" + FormatContextDelta(r) +
+                          "\n</system_reminder>";
           },
           [&](const AssistantTurnRecord& r) { msg = CompileAssistantTurn(r); },
           [&](const ToolExecutionRecord& r) {
@@ -668,64 +669,39 @@ pike::ai::InferenceRequest CompileEntries(
   req.session_id = options.session_id;
   req.system_suffix = options.system_suffix;
 
-  const SessionGenesisRecord* genesis = nullptr;
-  for (const detail::LineageEntry& entry : entries) {
-    if (const auto* g = std::get_if<SessionGenesisRecord>(entry.record)) {
-      genesis = g;
-      break;
-    }
-  }
-  detail::BranchTools tools;
-  if (genesis) {
-    req.system = genesis->frozen_system_prompt;
-    tools.Begin(*genesis);
-  } else {
-    req.system.assign(system_prompt);
-    tools.Begin(SessionGenesisRecord{.frozen_tools = options.fallback_tools});
-  }
+  PromptPrefix::Replay prefix_replay(PromptPrefixFallback{
+      .system_prompt = std::string{system_prompt},
+      .tools = options.fallback_tools,
+  });
 
   MediaHydrationState media_state{options};
   const std::size_t count = entries.size();
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
   const bool has_boundary = window.last_boundary < count;
-  req.messages.reserve((has_boundary ? 1 : 0) + (count - window.span_start));
-  if (has_boundary) {
-    req.messages.push_back(
-        CompileRecord(*entries[window.last_boundary].record, media_state));
+
+  // Replay pre-window prefix records (Session Genesis, section patches,
+  // disabled-skill transitions, and tool selection deltas) into the post-
+  // compaction base.
+  for (std::size_t i = 0; i < window.span_start; ++i) {
+    prefix_replay.FoldPreWindow(*entries[i].record);
   }
 
-  // Replay the entire branch, including records outside the compacted window.
-  auto apply_tools = [&](const ConversationRecord& rec, bool in_window) {
-    const auto* d = std::get_if<RuntimeContextDeltaRecord>(&rec);
-    if (!d || !d->tool_selection) return;
-    const auto before = tools.schemas.size();
-    const auto& change = *d->tool_selection;
-    if (in_window && (!change.added.empty() || !change.removed.empty())) {
-      if (req.tool_changes.empty()) req.initial_tools = tools.schemas;
-      req.tool_changes.push_back({.message_index = req.messages.size(),
-                                  .added = change.added,
-                                  .removed = change.removed});
+  req.messages.reserve((has_boundary ? 2U : 0U) + (count - window.span_start));
+  if (has_boundary) {
+    pike::ai::ModelMessage summary =
+        CompileRecord(*entries[window.last_boundary].record, media_state);
+    if (const std::string reminder = prefix_replay.PostCompactionReminder();
+        !reminder.empty()) {
+      summary.content +=
+          "\n\n<system_reminder>\n" + reminder + "\n</system_reminder>";
     }
-    const bool reordered = tools.Apply(change);
-    // Native append events cannot insert declarations before a retained tool.
-    if (reordered) {
-      req.initial_tools.clear();
-      req.tool_changes.clear();
-    }
-    if (reordered || !in_window || !change.removed.empty() ||
-        before + change.added.size() != tools.schemas.size()) {
-      req.tool_additions.clear();
-    } else if (tools.schemas.size() > before) {
-      req.tool_additions.push_back(
-          {.message_index = req.messages.size(), .first_tool = before});
-    }
-  };
-  for (std::size_t i = 0; i < window.span_start; ++i)
-    apply_tools(*entries[i].record, false);
+    req.messages.push_back(std::move(summary));
+  }
+
   bool saw_elided_assistant = false;
   for (std::size_t i = window.span_start; i < count; ++i) {
     const ConversationRecord& rec = *entries[i].record;
-    apply_tools(rec, true);
+    prefix_replay.StepInWindow(rec, req.messages.size(), req);
     if (!detail::IsVisibleContent(rec)) {
       if (detail::IsAbortedOrErrorAssistant(rec)) {
         saw_elided_assistant = true;
@@ -766,7 +742,8 @@ pike::ai::InferenceRequest CompileEntries(
     }
   }
 
-  req.tools = std::move(tools.schemas);
+  req.system = prefix_replay.RenderSystem();
+  req.tools = prefix_replay.TakeTools();
   req.cache.retention = options.cache_retention;
   req.cache.scope_override = options.cache_scope_override;
   req.cache.cache_system =
@@ -1302,8 +1279,11 @@ std::string RenderRecord(const ConversationRecord& record,
       pike::Overloaded{
           [&](const UserPromptRecord& v) { text = RenderUserPromptSummary(v); },
           [&](const RuntimeContextDeltaRecord& v) {
-            if (include_runtime_and_tools && !v.content.empty()) {
-              text = "Runtime context (" + v.kind + "): " + v.content;
+            if (include_runtime_and_tools) {
+              const std::string formatted = FormatContextDelta(v);
+              if (!formatted.empty()) {
+                text = "Runtime context (" + v.kind + "): " + formatted;
+              }
             }
           },
           [&](const AssistantTurnRecord& v) {

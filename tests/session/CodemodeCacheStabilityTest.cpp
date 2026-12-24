@@ -187,7 +187,7 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   const SessionGenesisRecord g1 = *FindGenesis(h.coord->Snapshot());
   REQUIRE(h.adapter.Inference().RecordedRequests().size() == 1U);
   const InferenceRequest rt1 = h.adapter.Inference().RecordedRequests()[0];
-  CHECK(rt1.system == g1.frozen_system_prompt);
+  CHECK(rt1.system == RenderGenesis(g1));
   CHECK(rt1.tools == g1.frozen_tools);
   CHECK(rt1.cache.cache_system);
   CHECK(rt1.cache.cache_tools);
@@ -243,25 +243,25 @@ TEST_CASE("Script Execution cache stability: MCP reload via context deltas") {
   CHECK(*cm4 == *FindSchema(g1.frozen_tools, "codemode"));
   CheckPrefixEq(rt3.messages, rt4.messages);
 
-  auto ds = CollectDeltas(h.coord->Snapshot());
-  CHECK(std::erase_if(ds, [](const auto& d) {
-          return d.tool_selection.has_value();
-        }) == 3);
+  // Each MCP reload transition emits ONE atomic RuntimeContextDeltaRecord
+  // combining structured section patches and tool_selection.
+  const auto ds = CollectDeltas(h.coord->Snapshot());
   REQUIRE(ds.size() == 3U);
-  CHECK(ds[0].kind == "resources_reload");
+  CHECK(ds[0].tool_selection.has_value());
   CheckContainsAll(
-      ds[0].content,
+      FormatContextDelta(ds[0]),
       {"Updated system prompt section \"codemode\":",
        "Updated system prompt section \"mcp_servers\":", "srv_deferred"});
-  CHECK(ds[1].kind == "resources_reload");
-  CheckContainsAll(ds[1].content,
+  CHECK(ds[1].tool_selection.has_value());
+  CheckContainsAll(FormatContextDelta(ds[1]),
                    {"Updated system prompt section \"rules\":",
                     "MCP server tools are available under",
                     "Removed system prompt section \"codemode\".",
                     "Removed system prompt section \"mcp_servers\"."});
-  CHECK(ds[2].kind == "resources_reload");
-  CheckContainsAll(ds[2].content, {"Updated system prompt section \"rules\":"});
-  CheckLacks(ds[2].content, "MCP server tools are available under");
+  CHECK(ds[2].tool_selection.has_value());
+  CheckContainsAll(FormatContextDelta(ds[2]),
+                   {"Updated system prompt section \"rules\":"});
+  CheckLacks(FormatContextDelta(ds[2]), "MCP server tools are available under");
 }
 
 TEST_CASE(
@@ -320,10 +320,11 @@ TEST_CASE(
   REQUIRE(fcm != nullptr);
   CheckContainsNone(fcm->description,
                     {"declare const tools:", "mcp__demo__structured_ok"});
-  CheckContainsAll(frozen.frozen_system_prompt,
+  const std::string frozen_rendered = RenderGenesis(frozen);
+  CheckContainsAll(frozen_rendered,
                    {"- codemode:", "<codemode>", "read(", "bash("});
-  CheckLacks(frozen.frozen_system_prompt, "mcp__demo__structured_ok");
-  CheckContainsNone(frozen.frozen_system_prompt, {"- read:", "- bash:"});
+  CheckLacks(frozen_rendered, "mcp__demo__structured_ok");
+  CheckContainsNone(frozen_rendered, {"- read:", "- bash:"});
 
   const auto* cm = FindToolRecord(coord->Snapshot(), "cm_only_1");
   REQUIRE(cm != nullptr);

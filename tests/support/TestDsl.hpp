@@ -9,6 +9,7 @@
 
 #include "pike/ai/ModelRuntime.hpp"
 #include "pike/ai/ProviderTypes.hpp"
+#include "pike/config/ContextFiles.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -571,6 +572,13 @@ inline std::unique_ptr<session::SessionCoordinator> OpenInMemorySession(
   return OpenDurableSession(loop, models, pipeline,
                             session::SessionOpenSpec::InMemory(std::move(id)),
                             std::move(cfg));
+}
+
+// The system prompt a Session Genesis stands for.
+inline std::string RenderGenesis(const session::SessionGenesisRecord& genesis) {
+  return genesis.sections.empty()
+             ? genesis.content
+             : config::RenderSystemPromptSections(genesis.sections);
 }
 
 inline ai::MockTurn TextTurn(std::string t) {

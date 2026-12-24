@@ -330,9 +330,10 @@ TEST_CASE("SessionChannel: Project Trust, /trust, /reload, replay, cwd") {
               .has_value());
   CHECK(FindRecord<session::RuntimeContextDeltaRecord>(
             ch->Snapshot(), [](const auto& d) {
-              return d.kind == "resources_reload" &&
-                     d.content.find("workspace context v2") !=
-                         std::string::npos;
+              return std::ranges::any_of(d.sections, [](const auto& s) {
+                return s.value && s.value->find("workspace context v2") !=
+                                      std::string::npos;
+              });
             }) != nullptr);
   CHECK(
       FindRecord<session::UserPromptRecord>(ch->Snapshot(), [](const auto& p) {

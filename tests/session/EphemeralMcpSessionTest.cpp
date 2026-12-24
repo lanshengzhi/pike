@@ -714,16 +714,16 @@ TEST_CASE(
       loop,
       [&] {
         return ch.Snapshot().mcp_servers.size() == 3U &&
-               std::ranges::any_of(ch.Snapshot().mcp_servers,
-                                   [](const McpServerSnapshot& s) {
-                                     return s.name == "extra_srv" &&
-                                            s.state ==
-                                                McpServerState::kConnected;
-                                   }) &&
-               count_deltas() == 1U;
+               std::ranges::any_of(
+                   ch.Snapshot().mcp_servers, [](const McpServerSnapshot& s) {
+                     return s.name == "extra_srv" &&
+                            s.state == McpServerState::kConnected;
+                   });
       },
       5s));
   CHECK(srv_sibling.CountRpcMethod("initialize") == 1U);
+  // Lazy staging: no eager delta record is committed until the next turn.
+  CHECK(count_deltas() == 0U);
 
   REQUIRE(ch.Submit(SubmitPrompt{.prompt = "turn 3"}).has_value());
   REQUIRE(PumpUntil(
@@ -732,6 +732,7 @@ TEST_CASE(
         return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 3;
       },
       5s));
+  CHECK(count_deltas() == 1U);
   const auto reqs_after_t3 = ch.Models().Inference().RecordedRequests();
   REQUIRE(reqs_after_t3.size() == 4U);
   CHECK(reqs_after_t3[3].system == genesis_system);
@@ -745,7 +746,7 @@ TEST_CASE(
   CHECK(saw_add_reminder);
 
   // Topology drift: Remove extra_srv -> emits another tail <system_reminder>
-  // without mutating frozen_tools or disturbing sibling!
+  // on the next turn without mutating frozen_tools or disturbing sibling!
   REQUIRE(ch.Submit(ReconcileMcpServers{
                         .operations =
                             {
@@ -757,12 +758,9 @@ TEST_CASE(
                     })
               .has_value());
   REQUIRE(PumpUntil(
-      loop,
-      [&] {
-        return ch.Snapshot().mcp_servers.size() == 2U && count_deltas() == 2U;
-      },
-      5s));
+      loop, [&] { return ch.Snapshot().mcp_servers.size() == 2U; }, 5s));
   CHECK(srv_sibling.CountRpcMethod("initialize") == 1U);
+  CHECK(count_deltas() == 1U);
 
   REQUIRE(ch.Submit(SubmitPrompt{.prompt = "turn 4"}).has_value());
   REQUIRE(PumpUntil(
@@ -771,6 +769,7 @@ TEST_CASE(
         return ch.Snapshot().turn_settled() && ch.Snapshot().prompt_runs == 4;
       },
       5s));
+  CHECK(count_deltas() == 2U);
   const auto reqs_after_t4 = ch.Models().Inference().RecordedRequests();
   REQUIRE(reqs_after_t4.size() == 5U);
   CHECK(reqs_after_t4[4].system == genesis_system);

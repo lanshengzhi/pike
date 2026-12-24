@@ -106,6 +106,16 @@ struct BuildSystemPromptOptions {
   std::vector<Skill> skills{};
 };
 
+// The model-visible contents of the `<skills>` section `options` would produce.
+// Empty when no skill is visible or no tool can read skill files.
+struct SkillCatalog {
+  // Usage instructions preceding the list.
+  std::string instructions{};
+  std::vector<SkillEntry> entries{};
+};
+[[nodiscard]] SkillCatalog BuildSkillCatalog(
+    const BuildSystemPromptOptions& options);
+
 // Builds ordered system prompt sections from resolved configuration and
 // workspace resources.
 [[nodiscard]] std::vector<SystemPromptSection> BuildSystemPromptSections(

@@ -173,9 +173,9 @@ struct ReloadResources {
 };
 
 // Updates the active set of disabled skill names mid-session. Rejects disabled
-// entries in future `SubmitPrompt.invoked_skills[]` and appends a lightweight
-// `RuntimeContextDeltaRecord` note after Session Genesis without mutating
-// frozen Session Genesis.
+// entries in future `SubmitPrompt.invoked_skills[]`; the model is told by a
+// lightweight `RuntimeContextDeltaRecord` note on the next inference, without
+// mutating frozen Session Genesis.
 struct SetDisabledSkills {
   static constexpr std::string_view kKind = "set_disabled_skills";
   std::vector<std::string> disabled_skills{};
@@ -200,8 +200,10 @@ struct ManageMcp {
 // Server-keyed incremental MCP reconciliation (`Upsert` / `Remove` /
 // `Reconnect`) for memory-only host-injected servers. Updates only changed
 // servers: pure credential/URL rotation reconnects in place with zero
-// RuntimeContextDelta and zero KV-cache perturbation; topology drift emits a
-// tail `<system_reminder>` without mutating frozen Session Genesis tools.
+// RuntimeContextDelta and zero KV-cache perturbation once it settles (an
+// inference meanwhile sees directly declared tools removed); topology drift
+// reaches the model in a RuntimeContextDelta on the next inference, without
+// mutating frozen Session Genesis tools.
 struct ReconcileMcpServers {
   static constexpr std::string_view kKind = "reconcile_mcp_servers";
   std::vector<pike::tools::McpReconcileOp> operations{};

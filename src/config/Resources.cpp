@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstddef>
 #include <filesystem>
+#include <iterator>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -1025,31 +1026,16 @@ std::string BuildContextSectionBody(const std::vector<ContextFile>& files,
   return ctx;
 }
 
-std::string BuildSkillsSectionBody(
-    std::span<const std::string* const> declared_tools,
+std::vector<const std::string*> DeclaredTools(
     const BuildSystemPromptOptions& options) {
-  if (options.skills.empty()) return {};
-  // A hidden reader is still reachable through another tool (e.g. codemode),
-  // so skills remain advertised without naming a direct reader tool.
-  const bool has_selected_reader =
-      std::ranges::contains(options.selected_tools, "read") ||
-      std::ranges::contains(options.selected_tools, "bash");
-  const std::optional<SkillFileReadTool> reader =
-      HasToolName(declared_tools, "read")
-          ? std::optional{SkillFileReadTool::kRead}
-      : HasToolName(declared_tools, "bash")
-          ? std::optional{SkillFileReadTool::kBash}
-      : has_selected_reader ? std::optional{SkillFileReadTool::kIndirect}
-                            : std::nullopt;
-  if (!reader.has_value()) return {};
-
-  const std::string resolved_cwd = ResolvePath(options.cwd);
-  std::vector<Skill> prompt_skills = options.skills;
-  for (Skill& skill : prompt_skills) {
-    skill.file_path = PromptResourcePath(skill.file_path, resolved_cwd);
-    skill.base_dir = PromptResourcePath(skill.base_dir, resolved_cwd);
+  std::vector<const std::string*> declared_tools;
+  declared_tools.reserve(options.selected_tools.size());
+  for (const std::string& name : options.selected_tools) {
+    if (!std::ranges::contains(options.hidden_tools, name)) {
+      declared_tools.push_back(&name);
+    }
   }
-  return FormatSkillsForPrompt(prompt_skills, *reader);
+  return declared_tools;
 }
 
 std::string BuildModelSectionBody(const BuildSystemPromptOptions& options) {
@@ -1085,13 +1071,8 @@ std::string BuildModelSectionBody(const BuildSystemPromptOptions& options) {
 
 std::vector<SystemPromptSection> BuildSystemPromptSections(
     const BuildSystemPromptOptions& options) {
-  std::vector<const std::string*> declared_tools;
-  declared_tools.reserve(options.selected_tools.size());
-  for (const std::string& name : options.selected_tools) {
-    if (!std::ranges::contains(options.hidden_tools, name)) {
-      declared_tools.push_back(&name);
-    }
-  }
+  const std::vector<const std::string*> declared_tools =
+      res_detail::DeclaredTools(options);
 
   std::vector<SystemPromptSection> sections;
   auto push_tagged = [&](std::string name, std::string body) {
@@ -1120,8 +1101,11 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
               std::string{pike::TrimAscii(options.host_instructions)});
   push_tagged("project_context", res_detail::BuildContextSectionBody(
                                      options.context_files, options.cwd));
-  push_tagged("skills",
-              res_detail::BuildSkillsSectionBody(declared_tools, options));
+  if (const SkillCatalog catalog = BuildSkillCatalog(options);
+      !catalog.entries.empty()) {
+    push_tagged("skills",
+                catalog.instructions + FormatSkillEntries(catalog.entries));
+  }
   push_tagged("codemode", options.codemode_section);
   push_tagged("mcp_servers", options.mcp_servers_section);
   push_tagged("model", res_detail::BuildModelSectionBody(options));
@@ -1162,6 +1146,31 @@ std::vector<SystemPromptSectionDelta> DiffSystemPromptSections(
 }
 
 // ---- Skills ----
+
+std::vector<std::string> NormalizeSkillNames(std::span<const std::string> raw) {
+  std::vector<std::string> out;
+  out.reserve(raw.size());
+  for (const std::string& item : raw) {
+    if (const std::string_view trimmed = pike::TrimAscii(item);
+        !trimmed.empty()) {
+      out.emplace_back(trimmed);
+    }
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
+std::vector<Skill> EnabledSkills(std::span<const Skill> discovered,
+                                 std::span<const std::string> disabled) {
+  std::vector<Skill> out;
+  out.reserve(discovered.size());
+  std::ranges::copy_if(discovered, std::back_inserter(out),
+                       [&](const Skill& s) {
+                         return !std::ranges::binary_search(disabled, s.name);
+                       });
+  return out;
+}
 
 LoadSkillsResult LoadSkills(const LoadSkillsOptions& options) {
   namespace fs = std::filesystem;
@@ -1224,14 +1233,15 @@ LoadSkillsResult LoadSkills(const LoadSkillsOptions& options) {
   return out;
 }
 
-std::string FormatSkillsForPrompt(const std::vector<Skill>& skills,
-                                  SkillFileReadTool file_read_tool) {
-  std::vector<const Skill*> visible;
-  for (const auto& s : skills) {
-    if (!s.disable_model_invocation) visible.push_back(&s);
-  }
-  if (visible.empty()) return {};
+namespace res_detail {
 
+enum class SkillFileReadTool : std::uint8_t {
+  kRead = 0,
+  kBash,
+  kIndirect,
+};
+
+std::string SkillInstructions(SkillFileReadTool file_read_tool) {
   std::string out =
       "The following skills provide specialized instructions for specific "
       "tasks.\n";
@@ -1248,24 +1258,62 @@ std::string FormatSkillsForPrompt(const std::vector<Skill>& skills,
       "directory, and use the resolved paths in tool calls.\n"
       "When the user explicitly invokes a skill, its instructions appear in "
       "the conversation as a <skill> block; a skill already present this way "
-      "does not need to be loaded again.\n\n"
-      "<available_skills>\n";
-  for (const Skill* s : visible) {
-    out +=
-        "  <skill>\n"
-        "    <name>" +
-        res_detail::EscapeXml(s->name) +
-        "</name>\n"
-        "    <description>" +
-        res_detail::EscapeXml(s->description) +
-        "</description>\n"
-        "    <location>" +
-        res_detail::EscapeXml(s->file_path) +
-        "</location>\n"
-        "  </skill>\n";
-  }
+      "does not need to be loaded again.\n\n";
+  return out;
+}
+
+}  // namespace res_detail
+
+std::string FormatSkillEntry(const SkillEntry& entry) {
+  return "  <skill>\n"
+         "    <name>" +
+         res_detail::EscapeXml(entry.name) +
+         "</name>\n"
+         "    <description>" +
+         res_detail::EscapeXml(entry.description) +
+         "</description>\n"
+         "    <location>" +
+         res_detail::EscapeXml(entry.location) +
+         "</location>\n"
+         "  </skill>\n";
+}
+
+std::string FormatSkillEntries(std::span<const SkillEntry> entries) {
+  if (entries.empty()) return {};
+  std::string out = "<available_skills>\n";
+  for (const SkillEntry& entry : entries) out += FormatSkillEntry(entry);
   out += "</available_skills>";
   return out;
+}
+
+SkillCatalog BuildSkillCatalog(const BuildSystemPromptOptions& options) {
+  const auto declared_tools = res_detail::DeclaredTools(options);
+  // A hidden reader is still reachable through another tool (e.g. codemode),
+  // so skills remain advertised without naming a direct reader tool.
+  const bool has_selected_reader =
+      std::ranges::contains(options.selected_tools, "read") ||
+      std::ranges::contains(options.selected_tools, "bash");
+  if (!has_selected_reader) return {};
+  const res_detail::SkillFileReadTool reader =
+      res_detail::HasToolName(declared_tools, "read")
+          ? res_detail::SkillFileReadTool::kRead
+      : res_detail::HasToolName(declared_tools, "bash")
+          ? res_detail::SkillFileReadTool::kBash
+          : res_detail::SkillFileReadTool::kIndirect;
+
+  SkillCatalog catalog;
+  const std::string resolved_cwd = ResolvePath(options.cwd);
+  for (const Skill& skill : options.skills) {
+    if (skill.disable_model_invocation) continue;
+    catalog.entries.push_back({.name = skill.name,
+                               .description = skill.description,
+                               .location = res_detail::PromptResourcePath(
+                                   skill.file_path, resolved_cwd)});
+  }
+  if (!catalog.entries.empty()) {
+    catalog.instructions = res_detail::SkillInstructions(reader);
+  }
+  return catalog;
 }
 
 pike::Result<std::string> ExpandSkillBlock(const Skill& skill) {
@@ -1627,20 +1675,9 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
            next.settings.project.skill_dirs, next.settings.user.skill_dirs,
            next.cwd, next.config_dir, next.trust.trusted),
        .explicit_skill_paths = options_.additional_skill_paths});
-  next.skills = std::move(skills_res.skills);
-  if (!options_.disabled_skills.empty()) {
-    std::unordered_set<std::string_view> disabled;
-    disabled.reserve(options_.disabled_skills.size());
-    for (const std::string& raw : options_.disabled_skills) {
-      if (const std::string_view name = pike::TrimAscii(raw); !name.empty()) {
-        disabled.insert(name);
-      }
-    }
-    if (!disabled.empty()) {
-      std::erase_if(next.skills,
-                    [&](const Skill& s) { return disabled.contains(s.name); });
-    }
-  }
+  next.discovered_skills = std::move(skills_res.skills);
+  next.skills = EnabledSkills(next.discovered_skills,
+                              NormalizeSkillNames(options_.disabled_skills));
 
   auto prompts_res = LoadPromptTemplates(
       {.cwd = next.cwd,

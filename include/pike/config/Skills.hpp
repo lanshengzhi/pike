@@ -4,6 +4,7 @@
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +31,15 @@ struct Skill {
   bool operator==(const Skill&) const = default;
 };
 
+// One skill as the model sees it in `<available_skills>`.
+struct SkillEntry {
+  std::string name{};
+  std::string description{};
+  std::string location{};
+
+  bool operator==(const SkillEntry&) const = default;
+};
+
 struct LoadSkillsOptions {
   std::string cwd{};
   std::string config_dir{};
@@ -48,12 +58,6 @@ struct LoadSkillsResult {
   std::vector<ResourceDiagnostic> diagnostics{};
 };
 
-enum class SkillFileReadTool : std::uint8_t {
-  kRead = 0,
-  kBash,
-  kIndirect,
-};
-
 // Discovers and validates SKILL.md bundles from:
 //   - trusted `<cwd>/.pike/skills`
 //   - trusted ancestor `<dir>/.agents/skills` (up to git repo root or `/`,
@@ -65,11 +69,21 @@ enum class SkillFileReadTool : std::uint8_t {
 // First-seen wins on name collisions and emits a collision diagnostic.
 [[nodiscard]] LoadSkillsResult LoadSkills(const LoadSkillsOptions& options);
 
-// Formats visible skills (`!disable_model_invocation`) into the XML
-// `<available_skills>` system prompt block.
-[[nodiscard]] std::string FormatSkillsForPrompt(
-    const std::vector<Skill>& skills,
-    SkillFileReadTool file_read_tool = SkillFileReadTool::kRead);
+// Trims, sorts, and deduplicates `raw`, dropping blank names.
+[[nodiscard]] std::vector<std::string> NormalizeSkillNames(
+    std::span<const std::string> raw);
+
+// `discovered` without the skills named in `disabled`, which must be
+// normalized.
+[[nodiscard]] std::vector<Skill> EnabledSkills(
+    std::span<const Skill> discovered, std::span<const std::string> disabled);
+
+// Formats one `<skill>` entry exactly as it appears in `<available_skills>`.
+[[nodiscard]] std::string FormatSkillEntry(const SkillEntry& entry);
+
+// Formats a bare `<available_skills>` list, without the usage instructions.
+[[nodiscard]] std::string FormatSkillEntries(
+    std::span<const SkillEntry> entries);
 
 // Reads `skill.file_path`, strips YAML frontmatter, and formats the canonical
 // `<skill name="..." location="...">...</skill>` block for structured

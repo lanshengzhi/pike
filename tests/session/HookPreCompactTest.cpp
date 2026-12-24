@@ -518,7 +518,8 @@ TEST_CASE(
     const auto reqs_after = env.models->Inference().RecordedRequests();
     REQUIRE(reqs_after.size() > before_normal_turn);
     if (reqs_after.size() > before_normal_turn) {
-      CHECK(reqs_after.back().system == genesis_frozen[0].frozen_system_prompt);
+      CHECK(reqs_after.back().system ==
+            pike::test::RenderGenesis(genesis_frozen[0]));
     }
   }
 

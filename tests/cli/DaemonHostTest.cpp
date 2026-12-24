@@ -939,8 +939,7 @@ TEST_CASE(
     prev = id;
   };
   push("g0",
-       pike::session::SessionGenesisRecord{.frozen_system_prompt = "sys",
-                                           .timestamp_ms = 1},
+       pike::session::SessionGenesisRecord{.content = "sys", .timestamp_ms = 1},
        "turn-0");
   const std::string payload(16384U, 'h');
   std::string first_kept;

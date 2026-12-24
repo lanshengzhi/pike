@@ -143,6 +143,9 @@ struct ResourceSnapshot {
   std::optional<std::string> system_prompt_source_path{};
   std::vector<std::string> append_system_prompt{};
   std::vector<std::string> append_system_prompt_source_paths{};
+  // Unfiltered skills discovered from disk (before applying disabled_skills).
+  std::vector<Skill> discovered_skills{};
+  // Enabled skills after filtering out disabled_skills.
   std::vector<Skill> skills{};
   std::vector<PromptTemplate> prompt_templates{};
   std::vector<SlashCommandDescriptor> slash_commands{};

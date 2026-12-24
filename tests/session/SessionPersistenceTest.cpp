@@ -244,7 +244,12 @@ TEST_CASE(
         100, 40, 20,  10,
         5,   12, 170, TokenCost{0.001, 0.002, 0.0001, 0.0002, 0.0033, true}};
     const ToolSchema ts{"read", "Read file", R"({"type":"object"})"};
-    const SessionGenesisRecord gen{"sys prompt", {ts}, 1700000001000};
+    const SessionGenesisRecord gen{
+        .sections = {{.name = "preamble", .text = "sys prompt"},
+                     {.name = "skills", .text = "<skills>\n</skills>"}},
+        .frozen_tools = {ts},
+        .timestamp_ms = 1700000001000,
+        .disabled_skills = {"muted-skill"}};
     const UserPromptRecord up{
         .text = "look at this",
         .content_blocks = {TextBlock{"look at this", "tsig"},
@@ -288,10 +293,16 @@ TEST_CASE(
     const std::vector<SeedEntry> entries{
         {"r1", gen, "turn-1"},
         {"r2",
-         RuntimeContextDeltaRecord{.kind = "resources_reload",
-                                   .content = "updated mcp summary",
-                                   .timestamp_ms = 1700000002000,
-                                   .details_json = R"({"source":"mcp"})"},
+         RuntimeContextDeltaRecord{
+             .kind = "prefix_delta",
+             .content = "updated mcp summary",
+             .timestamp_ms = 1700000002000,
+             .details_json = R"({"source":"mcp"})",
+             .sections = {{.name = "mcp_servers",
+                           .value =
+                               std::string{"<mcp_servers>\n</mcp_servers>"}},
+                          {.name = "codemode", .value = std::nullopt}},
+             .disabled_skills = std::vector<std::string>{}},
          "turn-1"},
         {"r3", up, "turn-1"},
         {"r4",
@@ -612,7 +623,7 @@ TEST_CASE(
             "\n";
     push("g0",
          SessionGenesisRecord{
-             .frozen_system_prompt = "sys-prompt-v1",
+             .content = "sys-prompt-v1",
              .frozen_tools = {{"read", "read a file", R"({"type":"object"})"}},
              .timestamp_ms = 1700000000001,
          });
@@ -1079,8 +1090,7 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
       body.push_back('\n');
       prev = id;
     };
-    push("g0",
-         SessionGenesisRecord{.frozen_system_prompt = "sys", .timestamp_ms = 1},
+    push("g0", SessionGenesisRecord{.content = "sys", .timestamp_ms = 1},
          "turn-0");
     const std::string payload(16384U, 'y');
     std::string first_kept;
@@ -1173,8 +1183,7 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
       body.push_back('\n');
       prev = id;
     };
-    push("g0",
-         SessionGenesisRecord{.frozen_system_prompt = "sys", .timestamp_ms = 1},
+    push("g0", SessionGenesisRecord{.content = "sys", .timestamp_ms = 1},
          "turn-0");
     const std::string payload(16384U, 'z');
     for (int i = 0; i < 72; ++i) {
@@ -1273,9 +1282,7 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
       body.push_back('\n');
       prev = id;
     };
-    push("g0",
-         SessionGenesisRecord{.frozen_system_prompt = "frozen-sys",
-                              .timestamp_ms = 1},
+    push("g0", SessionGenesisRecord{.content = "frozen-sys", .timestamp_ms = 1},
          "turn-0");
     const std::string payload(16384U, 'z');
     std::string first_kept;
@@ -1574,8 +1581,7 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
       body.push_back('\n');
       prev = id;
     };
-    push("g0",
-         SessionGenesisRecord{.frozen_system_prompt = "sys", .timestamp_ms = 1},
+    push("g0", SessionGenesisRecord{.content = "sys", .timestamp_ms = 1},
          "turn-0");
     push("n_root", SessionInfoRecord{.name = std::string{"Root Name"}});
     push("u0", UserPromptRecord{.text = "root-q", .timestamp_ms = 2}, "turn-0");
@@ -1750,8 +1756,7 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     CHECK(encoded_pre.find("\"role\":\"assistant\"") != std::string::npos);
 
     push("h_pre", pre_handoff);
-    push("g0",
-         SessionGenesisRecord{.frozen_system_prompt = "sys", .timestamp_ms = 6},
+    push("g0", SessionGenesisRecord{.content = "sys", .timestamp_ms = 6},
          "turn-0");
     const std::string payload(16384U, 'z');
     std::string first_kept;

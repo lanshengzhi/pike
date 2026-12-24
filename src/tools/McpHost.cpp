@@ -876,15 +876,6 @@ struct TopologySignature {
   bool operator==(const TopologySignature&) const = default;
 };
 
-std::string JoinNamesCsv(const std::vector<std::string>& names) {
-  std::string out;
-  for (std::size_t i = 0; i < names.size(); ++i) {
-    if (i > 0) out += ", ";
-    out += names[i];
-  }
-  return out;
-}
-
 }  // namespace
 
 std::string McpNamespace(std::string_view server) {
@@ -905,12 +896,26 @@ std::string McpServerSummary(std::string_view description,
 // ---- McpHost ---------------------------------------------------------------
 
 struct McpHost::Impl {
+  struct IndirectExposureFlags {
+    bool has_codemode{false};
+    bool has_deferred{false};
+  };
+
+  // What `RenderMcpServersSection` said of a connected server.
+  struct ServerListing {
+    IndirectExposureFlags exposures{};
+    std::string summary{};
+    bool resource_note{false};
+  };
+
   struct ServerEntry {
     McpServerDefinition def{};
     std::unique_ptr<McpToolSource> client{};
     McpServerSnapshot snapshot{};
     std::vector<std::string> registered_tools{};
     std::vector<std::string> suspended_tools{};
+    // While connecting: the listing of the working connection being replaced.
+    std::optional<ServerListing> replaced_listing{};
     pike::ActiveTaskSlot connect_slot{};
     pike::ActiveTaskSlot refresh_slot{};
     pike::ScopedLoopTimer refresh_debounce_timer{};
@@ -970,10 +975,34 @@ struct McpHost::Impl {
     return nullptr;
   }
 
-  struct IndirectExposureFlags {
-    bool has_codemode{false};
-    bool has_deferred{false};
-  };
+  [[nodiscard]] bool CanReachResourceTools() const {
+    return pipeline->CanReachTool("list_mcp_resources") &&
+           pipeline->CanReachTool("list_mcp_resource_templates") &&
+           pipeline->CanReachTool("read_mcp_resource");
+  }
+
+  // Must run before anything of the old connection is torn down.
+  void MarkConnecting(ServerEntry& entry) {
+    if (entry.snapshot.state == McpServerState::kConnected) {
+      entry.replaced_listing =
+          ServerListing{.exposures = InspectIndirectExposures(entry, true),
+                        .summary = entry.snapshot.summary,
+                        .resource_note = entry.snapshot.has_resources &&
+                                         CanReachResourceTools()};
+    } else if (entry.snapshot.state != McpServerState::kConnecting) {
+      entry.replaced_listing.reset();
+    }
+    entry.snapshot.state = McpServerState::kConnecting;
+  }
+
+  // Null unless `e` is replacing a working connection.
+  [[nodiscard]] static const ServerListing* ReplacedListing(
+      const ServerEntry& e) noexcept {
+    return e.snapshot.state == McpServerState::kConnecting &&
+                   e.replaced_listing.has_value()
+               ? &*e.replaced_listing
+               : nullptr;
+  }
 
   [[nodiscard]] static IndirectExposureFlags InspectIndirectExposures(
       const ServerEntry& e, bool connected) noexcept {
@@ -1022,6 +1051,7 @@ struct McpHost::Impl {
     struct ListedServer {
       const ServerEntry* entry{nullptr};
       std::string_view reach{};
+      std::string_view summary{};
       bool connecting{false};
     };
 
@@ -1029,6 +1059,7 @@ struct McpHost::Impl {
     bool any_codemode = false;
     bool any_tool_search = false;
     bool any_resources = false;
+    bool keeps_resource_note = false;
     if (!pipeline) return {};
     const auto active = pipeline->ActiveToolNames();
     const bool can_search =
@@ -1043,8 +1074,11 @@ struct McpHost::Impl {
       const bool connecting = e.snapshot.state == McpServerState::kConnecting;
       if ((!connected && !connecting) || !e.def.enabled) continue;
 
+      // A reconnecting server is listed as before until it settles.
+      const ServerListing* replaced = ReplacedListing(e);
       const IndirectExposureFlags flags =
-          InspectIndirectExposures(e, connected);
+          replaced ? replaced->exposures
+                   : InspectIndirectExposures(e, connected);
       if (!flags.has_codemode && !flags.has_deferred) continue;
 
       const bool script = can_script && (pipeline->ScriptOnlyMode() ||
@@ -1053,7 +1087,12 @@ struct McpHost::Impl {
       any_codemode |= script;
       any_tool_search |= !script;
       any_resources |= (connected && e.snapshot.has_resources);
-      listed.push_back({.entry = &e, .reach = reach, .connecting = connecting});
+      keeps_resource_note |= replaced && replaced->resource_note;
+      listed.push_back(
+          {.entry = &e,
+           .reach = reach,
+           .summary = replaced ? replaced->summary : e.snapshot.summary,
+           .connecting = connecting && !replaced});
     }
 
     if (listed.empty()) return {};
@@ -1084,9 +1123,7 @@ struct McpHost::Impl {
     }
 
     const std::string resource_note =
-        any_resources && pipeline->CanReachTool("list_mcp_resources") &&
-                pipeline->CanReachTool("list_mcp_resource_templates") &&
-                pipeline->CanReachTool("read_mcp_resource")
+        keeps_resource_note || (any_resources && CanReachResourceTools())
             ? "\nUse `list_mcp_resources`, `list_mcp_resource_templates`, and "
               "`read_mcp_resource` to inspect server resources."
             : std::string{};
@@ -1111,8 +1148,8 @@ struct McpHost::Impl {
     for (std::size_t i = 0; i < kept; ++i) {
       section.push_back('\n');
       section += heads[i];
-      if (const std::string summary = TruncateServerSummary(
-              listed[i].entry->snapshot.summary, per_server);
+      if (const std::string summary =
+              TruncateServerSummary(listed[i].summary, per_server);
           !summary.empty()) {
         section += ": " + summary;
       }
@@ -1686,10 +1723,12 @@ struct McpHost::Impl {
                          std::move_only_function<void(Status)> on_done) {
     CancelEntryRefresh(entry);
     entry.connect_slot.Cancel();
-    if (entry.def.enabled)
+    if (entry.def.enabled) {
+      MarkConnecting(entry);
       SuspendServerTools(entry);
-    else
+    } else {
       UnregisterServerTools(entry);
+    }
     entry.client.reset();
     entry.snapshot.error_message.clear();
     entry.snapshot.authorization_url.clear();
@@ -1708,7 +1747,6 @@ struct McpHost::Impl {
       return;
     }
 
-    entry.snapshot.state = McpServerState::kConnecting;
     if (entry.def.transport == McpTransport::kHttp) {
       if (auto http = EnsureHttpClient(*event_loop); !http.has_value()) {
         entry.snapshot.state = McpServerState::kFailed;
@@ -1836,6 +1874,14 @@ struct McpHost::Impl {
       for (ServerEntry* ep : batch->launched) {
         if (Impl* cur = weak.Get(); cur != nullptr && cur->ContainsEntry(ep)) {
           ep->connect_slot.Cancel();
+          cur = weak.Get();
+          if (cur != nullptr && cur->ContainsEntry(ep) &&
+              ep->snapshot.state == McpServerState::kConnecting) {
+            // Not published: cancelling leaves the Read Model as it is until
+            // the next MCP change.
+            ep->snapshot.state = McpServerState::kFailed;
+            ep->snapshot.error_message = "Connection cancelled";
+          }
         }
       }
       if (Impl* cur = weak.Get()) {
@@ -1959,16 +2005,13 @@ struct McpHost::Impl {
     return Ok();
   }
 
-  bool ApplyReconcileOp(McpReconcileOp& op, McpReconcileResult& result,
+  bool ApplyReconcileOp(McpReconcileOp& op,
                         std::vector<ServerEntry*>& to_connect,
                         bool force_explicit_scope) {
     auto queue_connect = [&](ServerEntry* ep) {
       if (std::ranges::find(to_connect, ep) == to_connect.end()) {
         to_connect.push_back(ep);
       }
-    };
-    auto push_unique = [](std::vector<std::string>& vec, const std::string& s) {
-      if (std::ranges::find(vec, s) == vec.end()) vec.push_back(s);
     };
 
     switch (op.kind) {
@@ -1977,7 +2020,6 @@ struct McpHost::Impl {
         auto it = std::ranges::find_if(
             entries, [&](const auto& ep) { return ep->def.Name() == target; });
         if (it == entries.end()) {
-          push_unique(result.unchanged_servers, target);
           return false;
         }
         auto removed = std::move(*it);
@@ -1987,7 +2029,6 @@ struct McpHost::Impl {
         removed->connect_slot.Cancel();
         UnregisterServerTools(*removed);
         removed->client.reset();
-        push_unique(result.removed_servers, target);
         return true;
       }
       case McpReconcileOpKind::kReconnect: {
@@ -1995,13 +2036,11 @@ struct McpHost::Impl {
         if (op.server_name.empty()) {
           for (auto& ep : entries) {
             if (ep->def.enabled) {
-              push_unique(result.updated_servers, ep->def.Name());
               queue_connect(ep.get());
               mutated = true;
             }
           }
         } else if (ServerEntry* ep = FindEntryByName(op.server_name)) {
-          push_unique(result.updated_servers, ep->def.Name());
           queue_connect(ep);
           mutated = true;
         }
@@ -2030,27 +2069,23 @@ struct McpHost::Impl {
           entry->snapshot = MakeBaseSnapshot(entry->def);
           ServerEntry* ptr = entry.get();
           entries.push_back(std::move(entry));
-          push_unique(result.updated_servers, name);
           if (ptr->def.enabled) queue_connect(ptr);
           return true;
         }
         if (ServerDefsEqual(existing->def, def) &&
             (existing->snapshot.state == McpServerState::kConnected ||
              !existing->def.enabled)) {
-          push_unique(result.unchanged_servers, name);
           return false;
         }
         if (ServerTransportEqual(existing->def, def) &&
             existing->snapshot.state == McpServerState::kConnected &&
             existing->client != nullptr && existing->client->Running()) {
           ApplyPolicyOnlyUpdate(*existing, def);
-          push_unique(result.updated_servers, name);
           return true;
         }
+        if (def.enabled) MarkConnecting(*existing);
         existing->def = std::move(def);
-        push_unique(result.updated_servers, name);
         if (existing->def.enabled) {
-          existing->snapshot.state = McpServerState::kConnecting;
           existing->snapshot.enabled = true;
           queue_connect(existing);
         } else {
@@ -2066,55 +2101,24 @@ struct McpHost::Impl {
     return false;
   }
 
-  void FinalizeReconcileTopology(const TopologySignature& before_sig,
-                                 McpReconcileResult& out) const {
-    const std::string after_section = RenderMcpServersSection();
-    const TopologySignature after_sig = CaptureTopologySignature(after_section);
-    out.topology_changed = (before_sig != after_sig);
-    if (!out.topology_changed) {
-      out.topology_summary.clear();
-      return;
-    }
-    std::string summary = "MCP server topology updated.";
-    if (!out.updated_servers.empty()) {
-      summary += "\nUpdated servers: " + JoinNamesCsv(out.updated_servers);
-    }
-    if (!out.removed_servers.empty()) {
-      summary += "\nRemoved servers: " + JoinNamesCsv(out.removed_servers);
-    }
-    if (!after_section.empty()) {
-      summary += "\n\n" + after_section;
-    } else if (entries.empty()) {
-      summary += "\nNo visible MCP servers are currently connected.";
-    } else {
-      summary += "\nUse only the tools currently declared to you.";
-    }
-    out.topology_summary = std::move(summary);
-  }
-
   pike::AsyncOp RunReconcileOps(
       std::vector<McpReconcileOp> operations, bool force_explicit_scope,
-      bool validate_ops,
-      std::move_only_function<void(Result<McpReconcileResult>)> on_complete) {
+      bool validate_ops, std::move_only_function<void(Status)> on_complete) {
     pike::EventLoop& lp = *event_loop;
     const auto weak = lifetime.Weak();
 
     if (validate_ops) {
       if (const Status valid = ValidateReconcileOps(operations);
           !valid.has_value()) {
-        return detail::CompleteNow<Result<McpReconcileResult>>(
-            lp, on_complete, std::unexpected(valid.error()));
+        return detail::CompleteNow<Status>(lp, on_complete,
+                                           std::unexpected(valid.error()));
       }
     }
 
-    const TopologySignature before_sig =
-        CaptureTopologySignature(RenderMcpServersSection());
-
-    McpReconcileResult result{};
     std::vector<ServerEntry*> to_connect;
     bool state_mutated = false;
     for (McpReconcileOp& op : operations) {
-      if (ApplyReconcileOp(op, result, to_connect, force_explicit_scope)) {
+      if (ApplyReconcileOp(op, to_connect, force_explicit_scope)) {
         state_mutated = true;
       }
     }
@@ -2125,7 +2129,6 @@ struct McpHost::Impl {
       return {};
     }
     if (to_connect.empty()) {
-      FinalizeReconcileTopology(before_sig, result);
       if (state_mutated) {
         NotifyStateChanged();
         if (!weak.Alive()) {
@@ -2135,8 +2138,7 @@ struct McpHost::Impl {
           return {};
         }
       }
-      return detail::CompleteNow<Result<McpReconcileResult>>(lp, on_complete,
-                                                             std::move(result));
+      return detail::CompleteNow<Status>(lp, on_complete, Ok());
     }
 
     if (state_mutated) {
@@ -2149,16 +2151,12 @@ struct McpHost::Impl {
       }
     }
 
-    auto state =
-        std::make_shared<std::pair<TopologySignature, McpReconcileResult>>(
-            before_sig, std::move(result));
-    auto done_cb = std::make_shared<
-        std::move_only_function<void(Result<McpReconcileResult>)>>(
+    auto done_cb = std::make_shared<std::move_only_function<void(Status)>>(
         std::move(on_complete));
 
     return LaunchEntryBatch(
         std::move(to_connect), /*batch_fail_fast=*/false,
-        [weak, state, done_cb](Status st) mutable {
+        [weak, done_cb](Status st) mutable {
           auto cb = std::move(*done_cb);
           if (!cb) return;
           if (!st.has_value()) {
@@ -2170,13 +2168,12 @@ struct McpHost::Impl {
             cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
             return;
           }
-          live->FinalizeReconcileTopology(state->first, state->second);
           live->NotifyStateChanged();
           if (!weak.Alive()) {
             cb(Fail(ErrorCode::kCancelled, "Operation aborted"));
             return;
           }
-          cb(std::move(state->second));
+          cb(Ok());
         });
   }
 
@@ -2398,6 +2395,12 @@ std::vector<McpServerSnapshot> McpHost::ServerSnapshots() const {
   return out;
 }
 
+bool McpHost::IsReplacingConnection() const {
+  return impl_ && std::ranges::any_of(impl_->entries, [](const auto& ep) {
+           return Impl::ReplacedListing(*ep) != nullptr;
+         });
+}
+
 std::string McpHost::RenderMcpServersSection() const {
   return impl_ ? impl_->RenderMcpServersSection() : std::string{};
 }
@@ -2509,7 +2512,7 @@ pike::AsyncOp McpHost::StartReconnect(
 
 pike::AsyncOp McpHost::StartReconcile(
     std::vector<McpReconcileOp> operations,
-    std::move_only_function<void(Result<McpReconcileResult>)> on_complete) {
+    std::move_only_function<void(Status)> on_complete) {
   if (!impl_ || impl_->pipeline == nullptr || impl_->event_loop == nullptr) {
     if (on_complete) {
       on_complete(Fail(ErrorCode::kInvalidArgument, "MCP host is not active"));
@@ -2523,7 +2526,7 @@ pike::AsyncOp McpHost::StartReconcile(
 
 pike::AsyncOp McpHost::StartReconcileConfig(
     const McpConfig& config,
-    std::move_only_function<void(Result<McpReconcileResult>)> on_complete) {
+    std::move_only_function<void(Status)> on_complete) {
   if (!impl_ || impl_->pipeline == nullptr || impl_->event_loop == nullptr) {
     if (on_complete) {
       on_complete(Fail(ErrorCode::kInvalidArgument, "MCP host is not active"));

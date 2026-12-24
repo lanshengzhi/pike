@@ -3,6 +3,8 @@
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/config/ContextFiles.hpp"
+#include "pike/config/Skills.hpp"
 #include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Result.hpp"
 
@@ -38,12 +40,21 @@ struct ToolCallRecord {
 // request so subsequent turns never mutate the cached prefix.
 struct SessionGenesisRecord {
   static constexpr std::string_view kKind = "session_genesis";
-  std::string frozen_system_prompt{};
+  // Ordered structured system prompt sections; mutually exclusive with
+  // `content`.
+  std::vector<pike::config::SystemPromptSection> sections{};
+  // Opaque custom system prompt (populated only when `sections` is empty).
+  std::string content{};
   std::vector<pike::ai::ToolSchema> frozen_tools{};
   std::int64_t timestamp_ms{0};
   // Omitted for the usual case where activation equals declaration.
   std::vector<std::string> active_tools{};
   std::vector<std::string> promoted_tools{};
+  // Normalized (trimmed, deduplicated, sorted) skill names excluded at
+  // Session Genesis.
+  std::vector<std::string> disabled_skills{};
+  // Names of the skills listed in the `<skills>` section.
+  std::vector<std::string> listed_skills{};
   bool operator==(const SessionGenesisRecord&) const = default;
 };
 
@@ -57,7 +68,8 @@ struct ToolSelectionDelta {
   bool operator==(const ToolSelectionDelta&) const = default;
 };
 
-// Append-only context changes. Tool selection has no text reminder.
+// Append-only context changes. Pure tool-selection deltas emit no text
+// reminder; `kind` is purely informational/diagnostic.
 struct RuntimeContextDeltaRecord {
   static constexpr std::string_view kKind = "runtime_context_delta";
   std::string kind{};
@@ -66,9 +78,24 @@ struct RuntimeContextDeltaRecord {
   // Optional strictly body-free structured JSON metadata (e.g. BashDetailsWire
   // for background job completions).
   std::string details_json{};
+  // Structured system prompt section patches (`value == std::nullopt` removes
+  // the named section).
+  std::vector<pike::config::SystemPromptSectionDelta> sections{};
+  // Present only when the effective disabled-skill set changed; carries the
+  // full normalized disabled-skill list.
+  std::optional<std::vector<std::string>> disabled_skills{};
+  // With a `skills` section patch: names of the skills it lists.
+  std::vector<std::string> listed_skills{};
+  // Re-enabled skills whose current entry the model has not seen; rendered
+  // after `content`.
+  std::vector<pike::config::SkillEntry> introduced_skills{};
   std::optional<ToolSelectionDelta> tool_selection{};
   bool operator==(const RuntimeContextDeltaRecord&) const = default;
 };
+
+// The model-visible text of a delta: its note, then its section patches.
+[[nodiscard]] std::string FormatContextDelta(
+    const RuntimeContextDeltaRecord& delta);
 
 struct UserPromptRecord {
   static constexpr std::string_view kKind = "user";

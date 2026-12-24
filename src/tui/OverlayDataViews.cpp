@@ -1101,7 +1101,7 @@ void PopulateTreeNodeRecord(
           [&](const pike::session::RuntimeContextDeltaRecord& r) {
             n.role_tag =
                 r.kind.empty() ? "context" : SanitizeUntrustedOneLine(r.kind);
-            n.display_text = preview(r.content);
+            n.display_text = preview(pike::session::FormatContextDelta(r));
             n.timestamp_ms = r.timestamp_ms;
           },
           [&](const pike::session::CodemodeStoreRecord& r) {

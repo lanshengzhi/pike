@@ -298,8 +298,9 @@ TEST_CASE(
   const auto gens = UpsGenesisRecords(snap);
   CHECK(gens.size() == 1U);
   if (gens.empty()) return;
-  CHECK(gens[0].frozen_system_prompt.find("CTX_ALPHA") == std::string::npos);
-  CHECK(gens[0].frozen_system_prompt.find("hook_context") == std::string::npos);
+  const std::string frozen_sys = pike::test::RenderGenesis(gens[0]);
+  CHECK(frozen_sys.find("CTX_ALPHA") == std::string::npos);
+  CHECK(frozen_sys.find("hook_context") == std::string::npos);
 
   // Model request sees original prompt and then trailing <system_reminder>.
   const auto& reqs = rig.models->Inference().RecordedRequests();
@@ -1245,7 +1246,8 @@ TEST_CASE(
   const auto gens = UpsGenesisRecords(snap);
   CHECK(gens.size() == 1U);
   if (!gens.empty()) {
-    CHECK(gens[0].frozen_system_prompt.find("TPL_CTX") == std::string::npos);
+    CHECK(pike::test::RenderGenesis(gens[0]).find("TPL_CTX") ==
+          std::string::npos);
   }
   const auto& reqs = rig.models->Inference().RecordedRequests();
   CHECK(reqs.size() == 1U);
