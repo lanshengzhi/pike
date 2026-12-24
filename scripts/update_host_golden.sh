@@ -11,3 +11,5 @@ CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-2}" \
   cmake --build "${BUILD_DIR}" --target pike pike_fake_mcp_server pike_fake_mcp_http_server pike_tests
 PIKE_UPDATE_GOLDEN=1 "${BUILD_DIR}/pike_tests" --test-case="*Host Protocol Golden*"
 echo "Updated Host Protocol and Probe golden fixtures under ${REPO_ROOT}/tests/fixtures/host_protocol/"
+git -C "${REPO_ROOT}" diff --stat -- tests/fixtures/host_protocol
+echo "These fixtures are protected acceptance files: justify every change in the PR."

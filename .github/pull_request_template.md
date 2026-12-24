@@ -6,10 +6,16 @@
 ## Evidence
 
 <!-- Before/after output, test command, latency measurement, or screenshot.
-     Prefer execution-based evidence over prose. -->
+     Prefer execution-based evidence over prose. For a bug fix, Before is the
+     new test failing on the unfixed code. -->
 
 - **Before:**
 - **After:**
+
+## Acceptance Changes
+
+<!-- Protected files changed (./scripts/check.sh lists them) and which required
+     behaviour changed to justify each. Otherwise: none. -->
 
 ## Merge Danger
 

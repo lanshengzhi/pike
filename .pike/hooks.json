@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "stop": [
+      {
+        "command": ["../scripts/agent_stop_hook.py"],
+        "timeout_ms": 600000
+      }
+    ]
+  }
+}

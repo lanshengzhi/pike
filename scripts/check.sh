@@ -23,7 +23,8 @@ if [[ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" && -r /proc/meminfo ]]; then
   fi
 fi
 tmp_log="$(mktemp)"
-trap 'rm -f "${tmp_log}"' EXIT
+stats_log="$(mktemp)"
+trap 'rm -f "${tmp_log}" "${stats_log}"' EXIT
 
 run_quiet_on_pass() {
   if ! "$@" >"${tmp_log}" 2>&1; then
@@ -114,6 +115,13 @@ if [[ "${run_lint}" == "1" ]]; then
     progress_log "script self-tests"
     run_quiet_on_pass python3 -m unittest discover -s "${REPO_ROOT}/scripts" -p 'test_*.py'
   fi
+  progress_log "acceptance changes"
+  # Findings are only a note; a stale protected list still fails the gate.
+  if ! acceptance="$(python3 "${REPO_ROOT}/scripts/check_acceptance_changes.py" --base "${CHANGED_BASE}" 2>"${tmp_log}")"; then
+    cat "${tmp_log}" >&2
+    exit 1
+  fi
+  [[ -n "${acceptance}" ]] && notes+=("${acceptance}")
   progress_log "architecture rules"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
   if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" == "1" ]]; then
@@ -250,7 +258,6 @@ def run_shard(rng):
     first, last = rng
     return subprocess.run([bin_path, *extra, f'--first={first}', f'--last={last}'], capture_output=True, text=True)
 
-as_total = as_passed = 0
 first_fail_rc = 0
 with ThreadPoolExecutor(max_workers=jobs) as pool:
     for res in pool.map(run_shard, ranges):
@@ -261,16 +268,8 @@ with ThreadPoolExecutor(max_workers=jobs) as pool:
                 sys.stdout.write(res.stdout)
             if res.stderr:
                 sys.stderr.write(res.stderr)
-            continue
-        ma = re.search(r'\[doctest\] assertions:\s*(\d+)\s*\|\s*(\d+)\s*passed', res.stdout)
-        if ma:
-            as_total += int(ma.group(1))
-            as_passed += int(ma.group(2))
 
-if first_fail_rc != 0:
-    sys.exit(first_fail_rc)
-print(f'[doctest] test cases: {total} | {total} passed | 0 failed | 0 skipped')
-print(f'[doctest] assertions: {as_total} | {as_passed} passed | 0 failed |')
+sys.exit(first_fail_rc)
 PY
 }
 
@@ -292,27 +291,58 @@ else
   (( test_jobs > max_test_jobs )) && test_jobs="${max_test_jobs}"
 fi
 
-for ((iter = 1; iter <= repeat_count; ++iter)); do
-  run_pike_tests_once "${BUILD_DIR}/pike_tests" "${test_jobs}" "${test_args[@]}"
-  test_rc=$?
-  if [[ ${test_rc} -ne 0 ]]; then
-    [[ ${repeat_count} -gt 1 ]] && printf 'FAIL: pike_tests failed on repeat %d/%d\n' "${iter}" "${repeat_count}" >&2
+query_only=0
+is_doctest_query_only "${test_args[@]}" && query_only=1
+
+fail_run() {
+  [[ ${repeat_count} -gt 1 ]] && printf 'FAIL: pike_tests failed on repeat %d/%d\n' "${iter}" "${repeat_count}" >&2
+  if [[ $# -gt 1 ]]; then
+    printf 'FAIL: %s%s\n' "$2" "${filter_label}" >&2
+  else
     grep -v -E '^(\[doctest\] doctest version|\[doctest\] run with "--help")' "${tmp_log}" >&2 || cat "${tmp_log}" >&2
-    exit "${test_rc}"
   fi
+  exit "$1"
+}
+
+filter_label="${1:+ [filter: $*]}"
+tc_total=0 tc_passed=0 as_total=0 as_passed=0
+for ((iter = 1; iter <= repeat_count; ++iter)); do
+  : >"${stats_log}"
+  PIKE_TEST_STATS_FILE="${stats_log}" run_pike_tests_once "${BUILD_DIR}/pike_tests" "${test_jobs}" "${test_args[@]}"
+  test_rc=$?
+  [[ ${test_rc} -ne 0 ]] && fail_run "${test_rc}"
+  [[ ${query_only} -eq 1 ]] && continue
+
+  # One "<cases> <cases failed> <assertions> <assertions failed>" line per test
+  # process. Each shard reports only cases it started.
+  read -r reports tc_total tc_failed as_total as_failed < <(awk '
+    { n++; tc += $1; tf += $2; at += $3; af += $4 }
+    END { printf "%d %d %d %d %d\n", n, tc, tf, at, af }
+  ' "${stats_log}")
+  zero=""
+  if [[ ${reports} -eq 0 ]]; then zero="pike_tests reported no run statistics"
+  elif [[ ${tc_total} -eq 0 ]]; then zero="no test cases matched; check the test pattern and --first/--last"
+  elif [[ ${as_total} -eq 0 ]]; then
+    zero="no assertions ran in ${tc_total} matched test case(s); check the subcase pattern"
+  fi
+  if [[ -n "${zero}" ]]; then
+    fail_run 1 "${zero}"
+  fi
+  tc_passed=$((tc_total - tc_failed))
+  as_passed=$((as_total - as_failed))
 done
 
-# 6. Single-line summary on success.
-read -r tc_total tc_passed as_total as_passed < <(awk -F'[:|]' '
-  /^\[doctest\] test cases:/ { gsub(/[^0-9]/,"",$2); gsub(/[^0-9]/,"",$3); tt=$2; tp=$3 }
-  /^\[doctest\] assertions:/ { gsub(/[^0-9]/,"",$2); gsub(/[^0-9]/,"",$3); at=$2; ap=$3 }
-  END { printf "%d %d %d %d\n", tt+0, tp+0, at+0, ap+0 }
-' "${tmp_log}")
+# Queries (--count, --list-*, --help, ...) run no tests: show what was asked for.
+if [[ ${query_only} -eq 1 ]]; then
+  cat "${tmp_log}"
+  exit 0
+fi
 
+# 6. Single-line summary on success.
 summary="PASS: pike_tests (${tc_passed}/${tc_total} test cases, ${as_passed}/${as_total} assertions)"
 [[ "${use_sanitize}" == "1" ]] && summary+=" [sanitize]"
 [[ ${repeat_count} -gt 1 ]] && summary+=" [${repeat_count}x]"
-[[ $# -gt 0 ]] && summary+=" [filter: $*]"
+summary+="${filter_label}"
 printf '%s\n' "${summary}"
 for note in "${notes[@]}"; do printf '%s\n' "${note}"; done
 exit 0

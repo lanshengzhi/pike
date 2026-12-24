@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$(git rev-parse --show-toplevel)/scripts/agent_stop_hook.py\"",
+            "timeout": 600,
+            "statusMessage": "Running core journeys"
+          }
+        ]
+      }
+    ]
+  }
+}

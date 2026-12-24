@@ -1,0 +1,38 @@
+name: acceptance changes
+
+# pull_request_target runs this definition and the base's script, so a PR cannot
+# edit its own gate. Keep it that way: never check out or run PR code here.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  acceptance:
+    name: Protected acceptance files
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      # Approval counts only in the run started by adding the label, so a later
+      # push cannot inherit it. The cost: any later event, including another
+      # label change, fails again until the label is removed and re-added.
+      # Limit: the label approves whatever is at the head when it is added, so
+      # review that head. Anyone allowed to label this repository can approve.
+      - name: Check changed files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          APPROVED: ${{ github.event.action == 'labeled' && github.event.label.name == 'acceptance-change-approved' }}
+        run: |
+          args=(--ci)
+          if [[ "${APPROVED}" == "true" ]]; then args+=(--approved); fi
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[]' \
+            | python3 scripts/check_acceptance_changes.py "${args[@]}"
