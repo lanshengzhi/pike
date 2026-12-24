@@ -42,12 +42,16 @@ _Avoid_: callback hook, plugin, extension script, tool hook
 A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, context handoffs, user prompts, assistant turns, tool executions, user shell executions, branch summaries, branch heads, and compaction boundaries.
 _Avoid_: Provider message, wire payload, raw JSON line
 
+**Prompt Prefix**:
+The cacheable context the model already holds on the active branch: system prompt sections, **Tool Selection** declarations, and which skills it may use. **Session Genesis** starts it and later **Runtime Context Deltas** update it. The uncached workspace suffix lives outside it.
+_Avoid_: Prompt cache, system message
+
 **Session Genesis**:
-The first **Conversation Record** that captures the branch’s original system prompt and tool declarations. Later **Tool Selection Deltas** leave this record unchanged. The uncached workspace suffix lives outside it.
+The first **Conversation Record** that captures the branch’s original structured system prompt sections (or opaque custom prompt), tool declarations, and initial disabled skills. Later **Runtime Context Deltas** leave this record unchanged. The uncached workspace suffix lives outside it.
 _Avoid_: Mutable system message, retroactive header edit
 
 **Runtime Context Delta**:
-An append-only Conversation Record capturing mid-session context reminders or state transitions (such as MCP topology changes) at the message tail without mutating frozen **Session Genesis** instructions or declared **Tool Schemas**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
+An append-only Conversation Record capturing mid-session structured **Prompt Prefix** transitions (updated or removed system prompt sections, **Tool Selection Deltas**, and disabled-skill changes) or external reminders (such as **Lifecycle Hook** context) at the message tail without mutating frozen **Session Genesis**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
 _Avoid_: Retroactive system rewrite, in-place history edit
 
 **Context Compiler**:
@@ -247,8 +251,8 @@ A tool whose **Tool Schema** the model received for a specific **Inference Reque
 _Avoid_: Registered tool, active tool as a synonym for declared
 
 **Tool Selection Delta**:
-A structured **Runtime Context Delta** recording added or revised **Tool Schemas**, removed names, ordered active names, and promoted names. Replaying the deltas on the active branch recovers its selection across compaction, resume and fork.
-_Avoid_: Text reminder, tool result
+The part of a **Runtime Context Delta** recording added or revised **Tool Schemas**, removed names, ordered active names, and promoted names. Replaying the deltas on the active branch recovers its selection across compaction, resume and fork.
+_Avoid_: Separate record, tool result
 
 **Callable Tool**:
 A **Registered Tool** available on a particular route under **Tool Selection** and **Tool Exposure**. Each invocation remains subject to **Execution Policy** and may require **Tool Approval**.

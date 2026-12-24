@@ -1,6 +1,7 @@
 #include "SessionHtmlExport.hpp"
 
 #include "SessionExportHtmlAssets.hpp"
+#include "pike/session/internal/PromptPrefix.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Json.hpp"
@@ -448,15 +449,31 @@ void WriteUserBashMessage(Writer& w, const UserBashRecord& rec,
   w.Field("timestamp", timestamp);
 }
 
-void WriteSystemMessage(Writer& w, std::string_view content,
-                        const std::vector<pike::ai::ToolSchema>* tools) {
+void WriteSystemMessage(
+    Writer& w, std::string_view content,
+    std::span<const pike::config::SystemPromptSectionDelta> sections,
+    const std::vector<pike::ai::ToolSchema>* tools) {
   w.Field("role", "system");
   w.BeginArray("content");
-  w.BeginObject();
-  w.Field("type", "text");
-  w.Field("text", content);
-  w.EndObject();
+  if (!content.empty() || sections.empty()) {
+    w.BeginObject();
+    w.Field("type", "text");
+    w.Field("text", content);
+    w.EndObject();
+  }
   w.EndArray();
+  if (!sections.empty()) {
+    w.Key("sections");
+    w.BeginObject();
+    for (const auto& s : sections) {
+      if (s.value.has_value()) {
+        w.Field(s.name, *s.value);
+      } else {
+        w.NullField(s.name);
+      }
+    }
+    w.EndObject();
+  }
   if (tools != nullptr && !tools->empty()) {
     w.BeginArray("toolsAdded");
     for (const auto& tool : *tools) WriteToolSchema(w, tool);
@@ -467,7 +484,8 @@ void WriteSystemMessage(Writer& w, std::string_view content,
 void WriteRuntimeContextDeltaMessage(Writer& w,
                                      const RuntimeContextDeltaRecord& rec) {
   const auto* delta = rec.tool_selection ? &*rec.tool_selection : nullptr;
-  WriteSystemMessage(w, rec.content, delta ? &delta->added : nullptr);
+  WriteSystemMessage(w, FormatContextDeltaNote(rec), rec.sections,
+                     delta ? &delta->added : nullptr);
   if (delta == nullptr || delta->removed.empty()) return;
   w.BeginArray("toolsRemoved");
   for (const auto& name : delta->removed) {
@@ -524,7 +542,12 @@ void WriteRecordPayload(Writer& w, const ConversationRecord& record,
           w.Field("type", "message");
           w.Key("message");
           w.BeginObject();
-          WriteSystemMessage(w, rec.frozen_system_prompt, &rec.frozen_tools);
+          std::vector<pike::config::SystemPromptSectionDelta> sections;
+          sections.reserve(rec.sections.size());
+          for (const auto& s : rec.sections) {
+            sections.push_back({.name = s.name, .value = s.text});
+          }
+          WriteSystemMessage(w, rec.content, sections, &rec.frozen_tools);
           w.EndObject();
         } else if constexpr (std::is_same_v<R, RuntimeContextDeltaRecord>) {
           w.Field("type", "message");

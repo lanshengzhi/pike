@@ -207,19 +207,6 @@ struct McpReconcileOp {
   McpServerDefinition server{};
 };
 
-struct McpReconcileResult {
-  // True iff model-visible MCP topology changed (servers added/removed,
-  // exposure/summary changed, or a server's registered tool names/schemas/
-  // resources changed). False for pure bearer-token or URL rotation where the
-  // reconnected server exposes the identical model-visible topology.
-  bool topology_changed{false};
-  std::vector<std::string> updated_servers{};
-  std::vector<std::string> removed_servers{};
-  std::vector<std::string> unchanged_servers{};
-  // Secret-free model-readable summary when `topology_changed` is true.
-  std::string topology_summary{};
-};
-
 // Owns all configured MCP server clients (stdio and Streamable-HTTP) and
 // their dynamic tool + resource tool registrations on a ToolPipeline.
 //
@@ -294,9 +281,14 @@ class McpHost {
   // Per-server status snapshots (connected, disabled, failed, needs-auth).
   [[nodiscard]] std::vector<McpServerSnapshot> ServerSnapshots() const;
 
-  // Renders the system-prompt MCP Servers section for connected non-hidden
-  // servers (empty when none are visible).
+  // Renders the system-prompt MCP Servers section for the non-hidden servers
+  // that are connected or connecting (empty when none are visible). A server
+  // replacing a working connection is listed as before until it settles.
   [[nodiscard]] std::string RenderMcpServersSection() const;
+
+  // Whether a server that was connected is connecting again, so that its tools
+  // are missing for a moment.
+  [[nodiscard]] bool IsReplacingConnection() const;
 
   // Returns the configured HTTP URL for a named HTTP server, if any.
   [[nodiscard]] std::optional<std::string> ServerHttpUrl(
@@ -319,11 +311,10 @@ class McpHost {
       bool enable_if_disabled = false);
 
   // Applies server-keyed incremental reconciliation (`Upsert` / `Remove` /
-  // `Reconnect`), touching only changed servers and computing whether the
-  // model-visible topology changed.
+  // `Reconnect`), touching only changed servers.
   [[nodiscard]] pike::AsyncOp StartReconcile(
       std::vector<McpReconcileOp> operations,
-      std::move_only_function<void(Result<McpReconcileResult>)> on_complete);
+      std::move_only_function<void(Status)> on_complete);
 
   // Incrementally reconciles the live server set against a complete desired
   // `McpConfig` (removing servers absent from `config`, upserting changed or
@@ -331,7 +322,7 @@ class McpHost {
   // unchanged connected servers untouched).
   [[nodiscard]] pike::AsyncOp StartReconcileConfig(
       const McpConfig& config,
-      std::move_only_function<void(Result<McpReconcileResult>)> on_complete);
+      std::move_only_function<void(Status)> on_complete);
 
  private:
   struct Impl;

@@ -1763,6 +1763,15 @@ std::vector<ConversationRecord> ConversationHistory::ActiveRecords() const {
   return records;
 }
 
+std::vector<const ConversationRecord*> ConversationHistory::ActiveRecordRefs()
+    const {
+  std::vector<const ConversationRecord*> records;
+  for (const HistoryEntry* e : ActiveLineage()) {
+    if (e->record) records.push_back(e->record.get());
+  }
+  return records;
+}
+
 BranchSettings ConversationHistory::RecordedSettings() const {
   BranchSettingsScan scan;
   for (const HistoryEntry* entry : ActiveLineage() | std::views::reverse) {

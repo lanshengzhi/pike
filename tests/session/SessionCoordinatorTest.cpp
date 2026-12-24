@@ -1718,7 +1718,7 @@ TEST_CASE(
       c->Snapshot(), [](const auto&) { return true; });
   REQUIRE(gen1 != nullptr);
   const std::string frozen_sys =
-      std::get<SessionGenesisRecord>(*gen1->record).frozen_system_prompt;
+      RenderGenesis(std::get<SessionGenesisRecord>(*gen1->record));
   CheckHas(frozen_sys,
            "<model>\nYou are powered by the model Claude Sonnet 4 (id: "
            "claude-sonnet-4, provider: anthropic).\n</model>");
@@ -1731,7 +1731,7 @@ TEST_CASE(
   const auto* gen2 = FindRecord<SessionGenesisRecord>(
       c->Snapshot(), [](const auto&) { return true; });
   REQUIRE(gen2 != nullptr);
-  CHECK(std::get<SessionGenesisRecord>(*gen2->record).frozen_system_prompt ==
+  CHECK(RenderGenesis(std::get<SessionGenesisRecord>(*gen2->record)) ==
         frozen_sys);
 
   const auto reqs = rt.Inference().RecordedRequests();
@@ -2061,7 +2061,7 @@ TEST_CASE(
       coord->Snapshot(), [](const auto&) { return true; });
   REQUIRE(gen1 != nullptr);
   const std::string frozen_sys =
-      std::get<SessionGenesisRecord>(*gen1->record).frozen_system_prompt;
+      RenderGenesis(std::get<SessionGenesisRecord>(*gen1->record));
   CheckHas(frozen_sys, "<name>alpha</name>");
   CHECK(frozen_sys.find("off-at-open") == std::string::npos);
 
@@ -2091,9 +2091,10 @@ TEST_CASE(
   CHECK(reqs[1].messages[0].content.find("ALPHA_INSTRUCTIONS_V2") ==
         std::string::npos);
 
-  // Mid-session SetDisabledSkills disables `beta`: updates disabled_skills,
-  // rejects `beta` in future invoked_skills[], appends RuntimeContextDelta
-  // WITHOUT mutating frozen SessionGenesis!
+  // Mid-session SetDisabledSkills disables `beta`: updates disabled_skills and
+  // rejects `beta` in future invoked_skills[], while deferring the
+  // RuntimeContextDeltaRecord until the next inference turn (lazy staging)
+  // WITHOUT mutating frozen SessionGenesis or re-emitting `<skills>`!
   REQUIRE(coord
               ->Submit(
                   SetDisabledSkills{.disabled_skills = {"off-at-open", "beta"}})
@@ -2104,29 +2105,43 @@ TEST_CASE(
                SubmitPrompt{.prompt = "try beta", .invoked_skills = {"beta"}}),
            ErrorCode::kInvalidArgument);
 
-  const auto* delta_entry = FindRecord<RuntimeContextDeltaRecord>(
-      coord->Snapshot(), [](const RuntimeContextDeltaRecord& d) {
-        return d.kind == "disabled_skills_changed" &&
-               d.content.find("beta") != std::string::npos;
-      });
-  CHECK(delta_entry != nullptr);
+  // Lazy staging: no eager delta record is committed before turn 3.
+  CHECK(FindRecord<RuntimeContextDeltaRecord>(
+            coord->Snapshot(), [](const RuntimeContextDeltaRecord& d) {
+              return d.disabled_skills.has_value();
+            }) == nullptr);
 
   // Frozen SessionGenesis is completely unchanged!
   const auto* gen2 = FindRecord<SessionGenesisRecord>(
       coord->Snapshot(), [](const auto&) { return true; });
   REQUIRE(gen2 != nullptr);
-  CHECK(std::get<SessionGenesisRecord>(*gen2->record).frozen_system_prompt ==
+  CHECK(RenderGenesis(std::get<SessionGenesisRecord>(*gen2->record)) ==
         frozen_sys);
 
-  // Turn 3 delivers the RuntimeContextDelta as a `<system_reminder>` while
-  // keeping `req.system == frozen_sys`.
+  // Turn 3 commits the atomic RuntimeContextDeltaRecord (with structured
+  // disabled_skills, short note, and NO `<skills>` section rewrite) and
+  // delivers it as a `<system_reminder>` while keeping `req.system ==
+  // frozen_sys`.
   REQUIRE(PromptSync(loop, *coord, "turn 3").has_value());
+  const auto* delta_entry = FindRecord<RuntimeContextDeltaRecord>(
+      coord->Snapshot(), [](const RuntimeContextDeltaRecord& d) {
+        return d.disabled_skills.has_value() &&
+               d.content.find("beta") != std::string::npos;
+      });
+  REQUIRE(delta_entry != nullptr);
+  const auto& delta_rec =
+      std::get<RuntimeContextDeltaRecord>(*delta_entry->record);
+  CHECK(delta_rec.sections.empty());
+  CHECK(delta_rec.disabled_skills ==
+        std::optional<std::vector<std::string>>{{"beta", "off-at-open"}});
+
   const auto reqs3 = rt.Inference().RecordedRequests();
   REQUIRE(reqs3.size() == 3U);
   CHECK(reqs3[2].system == frozen_sys);
   CHECK(std::ranges::any_of(reqs3[2].messages, [](const auto& m) {
     return m.role == MessageRole::kUser &&
            m.content.find("<system_reminder>") != std::string::npos &&
-           m.content.find("beta") != std::string::npos;
+           m.content.find("beta") != std::string::npos &&
+           m.content.find("<skills>") == std::string::npos;
   }));
 }

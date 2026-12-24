@@ -163,7 +163,7 @@ TEST_CASE(
   const auto* genesis = FindGenesisRec(env.C().Snapshot());
   REQUIRE(genesis != nullptr);
   if (genesis != nullptr) {
-    CHECK(genesis->frozen_system_prompt.find("CTX_DIRECT_RULE_42") ==
+    CHECK(pike::test::RenderGenesis(*genesis).find("CTX_DIRECT_RULE_42") ==
           std::string::npos);
   }
 }

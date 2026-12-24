@@ -7,6 +7,7 @@
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/CompactionConfig.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/internal/PromptPrefix.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/RunOutcome.hpp"
@@ -173,21 +174,6 @@ struct LineageEntry {
   std::string_view record_id{};
   const ConversationRecord* record{nullptr};
 };
-
-struct BranchTools : pike::tools::ToolSelectionState {
-  std::vector<pike::ai::ToolSchema> schemas{};
-  bool initialized{false};
-  void Fold(const ConversationRecord& record);
-  void Begin(const SessionGenesisRecord& genesis);
-  // True if the declaration order also changed beyond the recorded edits.
-  bool Apply(const ToolSelectionDelta& delta);
-  [[nodiscard]] std::optional<RuntimeContextDeltaRecord> Diff(
-      const pike::tools::ToolPipeline& pipeline) const;
-};
-[[nodiscard]] std::optional<BranchTools> ReplayTools(
-    const ConversationHistory& history);
-void RestoreBranchTools(const ConversationHistory& history,
-                        pike::tools::ToolPipeline& pipeline, bool reset);
 
 struct ActiveWindow {
   std::size_t last_boundary{0};
@@ -395,6 +381,8 @@ class ConversationHistory {
   [[nodiscard]] std::vector<const HistoryEntry*> BranchLineage(
       std::string_view from_id) const;
   [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
+  // Like `ActiveRecords`, without copying; valid until the history changes.
+  [[nodiscard]] std::vector<const ConversationRecord*> ActiveRecordRefs() const;
   [[nodiscard]] std::map<std::string, std::string> CollectCodemodeStore() const;
   [[nodiscard]] BranchSettings RecordedSettings() const;
   [[nodiscard]] std::uint64_t CompactionCount() const;
@@ -637,21 +625,23 @@ struct SessionCoordinator::Impl {
   void PublishMcpState(McpStateUpdated patch);
   [[nodiscard]] Result<std::string> CommitRecord(
       const ConversationRecord& record, std::string_view turn_id = {});
+  // Appends `records` and publishes them.
   [[nodiscard]] Result<std::vector<std::string>> CommitRecords(
       std::span<const ConversationRecord> records,
       std::string_view turn_id = {});
-  [[nodiscard]] const std::vector<pike::config::SystemPromptSection>*
-  FindPromptSections(std::string_view record_id) const noexcept;
-  void RecordPromptSections(
-      std::string record_id,
-      std::vector<pike::config::SystemPromptSection> sections);
+  // The two halves of `CommitRecords`, for callers whose own state must match
+  // the history before a subscriber runs: append to `history`, update that
+  // state, then publish what was appended since the mark. A subscriber may
+  // destroy the session.
+  struct HistoryMark {
+    std::size_t entry_count{0};
+    std::string session_locator{};
+  };
+  [[nodiscard]] HistoryMark MarkHistory() const;
+  void PublishRecordsSince(const HistoryMark& mark);
   [[nodiscard]] std::vector<QueuedPrompt> TakeQueuedPrompts(
       PromptDelivery delivery);
-  [[nodiscard]] std::vector<
-      std::pair<RuntimeContextDeltaRecord,
-                std::vector<pike::config::SystemPromptSection>>>
-  TakePendingMcpTopologyDeltas();
-  [[nodiscard]] bool HasCommittedGenesis() const noexcept;
+  [[nodiscard]] PrefixInput BuildPrefixInput() const;
   [[nodiscard]] pike::tools::ToolBatchContext BeginToolBatch();
   void OnPromptRunFinished(const void* run_ptr,
                            std::optional<pike::Error> error);
@@ -682,7 +672,6 @@ struct SessionCoordinator::Impl {
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
   void SyncRuntimeWorkspace(std::string_view cwd);
   void EnsureResourceLoader();
-  void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
   void SyncHooksToPipeline();
   [[nodiscard]] pike::tools::HookCommonContext BuildHookCommonContext(
@@ -809,6 +798,7 @@ struct SessionCoordinator::Impl {
   std::optional<bool> session_trust_override{};
   std::uint64_t reload_generation{0};
   std::unique_ptr<McpRuntime> mcp{};
+  PromptPrefix prefix{};
   ReadModelBroker broker;
   std::shared_ptr<PromptRun> active_run{};
   std::optional<pike::Error> last_run_error{};
@@ -820,12 +810,6 @@ struct SessionCoordinator::Impl {
   pike::ActiveTaskSlot active_mcp{};
   pike::ActiveTaskSlot active_reconcile{};
   std::deque<ReconcileMcpServers> pending_reconciles{};
-  std::vector<std::pair<RuntimeContextDeltaRecord,
-                        std::vector<pike::config::SystemPromptSection>>>
-      pending_mcp_topology_deltas{};
-  std::unordered_map<std::string,
-                     std::vector<pike::config::SystemPromptSection>>
-      prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
   InteractionQueue interactions{pipeline, MakeInteractionHooks()};
   bool cached_suffix_initialized{false};

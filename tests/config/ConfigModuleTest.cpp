@@ -934,9 +934,11 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
                                 .project_trusted = false,
                                 .include_defaults = true});
     CHECK(us.skills.size() == 2);
-    const auto catalog = FormatSkillsForPrompt(us.skills);
-    CHECK(catalog.find("hidden-skill") == std::string::npos);
-    CheckHas(catalog, "does not need to be loaded again");
+    const auto catalog = BuildSkillCatalog(
+        {.selected_tools = {"read"}, .cwd = sub, .skills = us.skills});
+    REQUIRE(catalog.entries.size() == 1);
+    CheckLacks(catalog.entries[0].name, "hidden-skill");
+    CheckHas(catalog.instructions, "does not need to be loaded again");
     const auto ts = LoadSkills({.cwd = sub,
                                 .config_dir = cdir,
                                 .project_trusted = true,

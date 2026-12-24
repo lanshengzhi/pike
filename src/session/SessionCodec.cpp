@@ -306,14 +306,45 @@ struct JsonStruct<pike::session::SessionHeader> {
 };
 
 template <>
+struct JsonStruct<pike::config::SystemPromptSection> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::config::SystemPromptSection;
+    return std::make_tuple(Field("name", &T::name), Field("text", &T::text));
+  }
+};
+
+template <>
+struct JsonStruct<pike::config::SystemPromptSectionDelta> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::config::SystemPromptSectionDelta;
+    return std::make_tuple(
+        Field("name", &T::name),
+        Field("value", &T::value, {.nullable = true, .emit_null = true}));
+  }
+};
+
+template <>
+struct JsonStruct<pike::config::SkillEntry> {
+  static constexpr auto Fields() noexcept {
+    using T = pike::config::SkillEntry;
+    return std::make_tuple(Field("name", &T::name),
+                           Field("description", &T::description),
+                           Field("location", &T::location));
+  }
+};
+
+template <>
 struct JsonStruct<pike::session::SessionGenesisRecord> {
   static constexpr auto Fields() noexcept {
     using T = pike::session::SessionGenesisRecord;
     return std::make_tuple(
-        Field("frozen_system_prompt", &T::frozen_system_prompt),
+        Field("sections", &T::sections, {.omit_empty = true}),
+        Field("content", &T::content, {.omit_empty = true}),
         Field("frozen_tools", &T::frozen_tools, {.omit_empty = true}),
         Field("active_tools", &T::active_tools, {.omit_empty = true}),
         Field("promoted_tools", &T::promoted_tools, {.omit_empty = true}),
+        Field("disabled_skills", &T::disabled_skills, {.omit_empty = true}),
+        Field("listed_skills", &T::listed_skills, {.omit_empty = true}),
         Field("timestamp_ms", &T::timestamp_ms));
   }
 };
@@ -336,6 +367,10 @@ struct JsonStruct<pike::session::RuntimeContextDeltaRecord> {
     using T = pike::session::RuntimeContextDeltaRecord;
     return std::make_tuple(
         Field("tool_selection", &T::tool_selection, {.omit_empty = true}),
+        Field("sections", &T::sections, {.omit_empty = true}),
+        Field("disabled_skills", &T::disabled_skills),
+        Field("listed_skills", &T::listed_skills, {.omit_empty = true}),
+        Field("introduced_skills", &T::introduced_skills, {.omit_empty = true}),
         Field("kind", &T::kind),
         Field("content", &T::content, {.omit_empty = true}),
         Field("details_json", &T::details_json, {.omit_empty = true}),
@@ -547,6 +582,9 @@ static_assert(IsValidWireStruct<pike::ai::TokenUsage>());
 static_assert(IsValidWireStruct<pike::ai::ToolSchema>());
 static_assert(IsValidWireStruct<pike::session::ToolCallRecord>());
 static_assert(IsValidWireStruct<pike::session::SessionHeader>());
+static_assert(IsValidWireStruct<pike::config::SystemPromptSection>());
+static_assert(IsValidWireStruct<pike::config::SystemPromptSectionDelta>());
+static_assert(IsValidWireStruct<pike::config::SkillEntry>());
 static_assert(IsValidWireStruct<pike::session::SessionGenesisRecord>());
 static_assert(IsValidWireStruct<pike::session::RuntimeContextDeltaRecord>());
 static_assert(IsValidWireStruct<pike::session::UserPromptRecord>());

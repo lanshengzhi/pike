@@ -2701,16 +2701,45 @@ TEST_CASE("McpHost: reconnect waits for a promoted resource declaration") {
   const auto before = h.pipeline.ToolSchemas();
   http.RequireBearer("second");
   server.http.headers = {{"Authorization", "Bearer second"}};
-  auto op = host->StartReconcile({McpReconcileOp{.server = server}},
-                                 [](Result<McpReconcileResult> result) {
-                                   REQUIRE(result.has_value());
-                                   CHECK_FALSE(result->topology_changed);
-                                 });
+  auto op =
+      host->StartReconcile({McpReconcileOp{.server = server}},
+                           [](Status result) { REQUIRE(result.has_value()); });
   CHECK(host->HasPendingDeclarations());
   REQUIRE(h.loop.RunUntil(op.op, EventLoop::Now() + 5s).has_value());
   CHECK_FALSE(host->HasPendingDeclarations());
   CHECK(http.CountRpcMethod("initialize") == 2);
   CHECK(h.pipeline.ToolSchemas() == before);
+}
+
+TEST_CASE("McpHost: a reconnecting server stays listed as before") {
+  ToolHarness h;
+  FakeMcpHttpServer http{h.loop, {.advertise_resources = true}};
+  REQUIRE(http.ok());
+  auto server =
+      MakeHttpMcpServer("docs", http.McpUrl(), ToolExposure::kDeferred);
+  server.scope = McpConfigScope::kExplicit;
+  auto host = StartMcpHostSync(h.loop, h.pipeline, CfgOf({server}));
+  REQUIRE(host.has_value());
+  const std::string before = host->RenderMcpServersSection();
+  CheckContainsAll(before, {"mcp__docs", "list_mcp_resources"});
+  CHECK_FALSE(host->IsReplacingConnection());
+
+  server.http.headers = {{"Authorization", "Bearer second"}};
+  auto op = host->StartReconcile({McpReconcileOp{.server = server}},
+                                 [](const Status&) {});
+  CHECK(host->IsReplacingConnection());
+  CHECK(host->RenderMcpServersSection() == before);
+
+  SUBCASE("until it is connected again") {
+    REQUIRE(h.loop.RunUntil(op.op, EventLoop::Now() + 5s).has_value());
+    CHECK(host->RenderMcpServersSection() == before);
+  }
+  SUBCASE("until the connect is cancelled") {
+    op.Cancel();
+    CHECK(host->ServerSnapshots()[0].state == McpServerState::kFailed);
+    CHECK(host->RenderMcpServersSection().empty());
+  }
+  CHECK_FALSE(host->IsReplacingConnection());
 }
 
 TEST_CASE("McpHost: declaration readiness respects exact direct overrides") {

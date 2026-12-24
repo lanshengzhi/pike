@@ -561,7 +561,7 @@ TEST_CASE(
       prev = id;
     };
     push("g0", SessionGenesisRecord{
-                   .frozen_system_prompt = "sys",
+                   .content = "sys",
                    .frozen_tools = pipe.ToolSchemas(),
                    .timestamp_ms = 1700000000001,
                });
