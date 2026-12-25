@@ -16,8 +16,8 @@ Every NDJSON line is a JSON object carrying `"type"`:
 3. `event` (Pike → External Host):
    - `"event":"snapshot"`: initial **Read Model** snapshot scoped by `history_projection` (`"full"` | `"active_window"` | `"metadata_only"`)
    - `"event":"patch"`: monotonically numbered `ReadModelPatch` delta (`revision = previous + 1`)
-   - `"event":"interaction_cancelled"`: cancellation notification when an active `host_request` settles via policy change, **Interrupt**, or disconnect
-4. `host_request` (Pike → External Host): bidirectional mid-run pause for `tool_approval`, `mcp_elicitation`, or `mcp_auth_refresh`
+   - `"event":"interaction_cancelled"`: cancellation notification when an active `host_request` settles via policy change, **Interrupt**, disconnect, or the MCP server withdrawing its question
+4. `host_request` (Pike → External Host): a question for `tool_approval`, `mcp_elicitation`, or `mcp_auth_refresh`. An `mcp_elicitation` can arrive or stay open while no prompt runs; `run_finished` does not close it, and while it is open that server's requests do not time out. Only form mode is forwarded: Pike answers `"mode":"url"` with `-32602`
 5. `host_response` (External Host → Pike): reply correlated to a `host_request.id`
 
 ## Handshake and Capabilities

@@ -1,4 +1,5 @@
 #include "McpInternal.hpp"
+#include "McpServerRequests.hpp"
 
 #include "pike/support/PipeFramer.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -281,7 +282,7 @@ class McpStdioClient final : public McpToolSource {
     lifetime_.Invalidate();
     stop_timer_.Cancel();
     peer_.MarkEnded();
-    CancelAllServerOps();
+    server_requests_.CancelAll();
     FailAllPending(peer_.Error(McpErrorKind::kTransportClosed,
                                "MCP stdio client stopped"));
     if (server_op_ != 0 && !server_exited_) (void)procs_.Cancel(server_op_);
@@ -388,7 +389,7 @@ class McpStdioClient final : public McpToolSource {
   void Stop() override {
     const auto weak = lifetime_.Weak();
     peer_.MarkEnded();
-    CancelAllServerOps();
+    server_requests_.CancelAll();
     if (!weak.Alive()) return;
     FailAllPending(peer_.Error(McpErrorKind::kTransportClosed,
                                "MCP stdio client stopped"));
@@ -420,19 +421,10 @@ class McpStdioClient final : public McpToolSource {
     std::string method{};
     std::string tool_call_id{};
     pike::OpId op{0};
-    pike::ScopedLoopTimer timer{};
+    std::uint64_t clock_key{0};
     McpExchangeCallback on_complete{};
     bool done{false};
   };
-
-  void CancelAllServerOps() {
-    auto ops = std::move(active_server_ops_);
-    active_server_ops_.clear();
-    for (auto& [id, op] : ops) {
-      (void)id;
-      op.Cancel();
-    }
-  }
 
   std::string ResolveActiveToolCallId() const {
     std::string found;
@@ -449,7 +441,7 @@ class McpStdioClient final : public McpToolSource {
                       McpResult<McpIncoming> result) {
     if (req->done) return;
     req->done = true;
-    req->timer.Cancel();
+    request_clock_.Stop(req->clock_key);
     pending_requests_.erase(req->id);
     pike::EventLoop& loop_ref = loop_;
     const pike::OpId op = req->op;
@@ -463,11 +455,11 @@ class McpStdioClient final : public McpToolSource {
                   std::string_view tool_call_id,
                   McpExchangeCallback on_complete) -> pike::AsyncOp {
       const pike::OpId op = loop_.CreateOp();
-      auto req = std::make_shared<PendingRequest>(PendingRequest{
-          id, std::string{method}, std::string{tool_call_id}, op,
-          pike::ScopedLoopTimer{loop_}, std::move(on_complete), false});
+      auto req = std::make_shared<PendingRequest>(
+          PendingRequest{id, std::string{method}, std::string{tool_call_id}, op,
+                         /*clock_key=*/0, std::move(on_complete), false});
       const auto weak = lifetime_.Weak();
-      req->timer.ScheduleAfter(timeout, [weak, req, timeout]() {
+      req->clock_key = request_clock_.Start(timeout, [weak, req, timeout]() {
         if (McpStdioClient* self = weak.Get(); self != nullptr && !req->done) {
           self->abandoned_ids_.insert(req->id);
           self->ResolvePending(
@@ -556,7 +548,7 @@ class McpStdioClient final : public McpToolSource {
   void FailClient(McpProtocolError error) {
     const auto weak = lifetime_.Weak();
     peer_.Fail(std::move(error));
-    CancelAllServerOps();
+    server_requests_.CancelAll();
     if (!weak.Alive()) return;
     FailAllPending(TerminalErrorOrFallback());
     if (weak.Alive() && server_op_ != 0 && !server_exited_) {
@@ -614,7 +606,7 @@ class McpStdioClient final : public McpToolSource {
     server_exited_ = true;
     stop_timer_.Cancel();
     peer_.MarkEnded();
-    CancelAllServerOps();
+    server_requests_.CancelAll();
     if (!weak.Alive()) return;
     std::string msg = outcome.reason == ProcDriver::ExitReason::kSpawnFailed
                           ? "failed to spawn MCP server '" + config_.name +
@@ -629,27 +621,19 @@ class McpStdioClient final : public McpToolSource {
   void OnFrame(McpIncoming frame) {
     if (peer_.Ended()) return;
     if (frame.kind == McpIncoming::Kind::kNotification) {
-      peer_.HandleServerNotification(frame);
+      if (McpServerRequests::IsWithdrawal(frame)) {
+        server_requests_.Withdraw(frame);
+      } else {
+        peer_.HandleServerNotification(frame);
+      }
       return;
     }
     if (frame.kind == McpIncoming::Kind::kRequest) {
-      const auto weak = lifetime_.Weak();
-      const std::uint64_t op_id = next_server_op_id_++;
-      auto settled = std::make_shared<bool>(false);
-      pike::AsyncOp op = peer_.HandleServerRequest(
+      (void)server_requests_.Handle(
           std::move(frame), ResolveActiveToolCallId(),
-          [weak, op_id, settled](McpResult<std::string> reply) mutable {
-            if (*settled) return;
-            *settled = true;
+          [weak = lifetime_.Weak()](McpResult<std::string> reply) {
             McpStdioClient* self = weak.Get();
-            if (self == nullptr) return;
-            pike::AsyncOp owned_op{};
-            if (const auto it = self->active_server_ops_.find(op_id);
-                it != self->active_server_ops_.end()) {
-              owned_op = std::move(it->second);
-              self->active_server_ops_.erase(it);
-            }
-            if (self->peer_.Ended()) return;
+            if (self == nullptr || self->peer_.Ended()) return;
             if (!reply.has_value()) {
               self->FailClient(
                   self->peer_.RejectIncoming(std::move(reply.error())));
@@ -657,13 +641,6 @@ class McpStdioClient final : public McpToolSource {
               (void)self->QueueOutbound(*reply);
             }
           });
-      if (!*settled && op.cancel) {
-        if (weak.Alive() && !peer_.Ended()) {
-          active_server_ops_.emplace(op_id, std::move(op));
-        } else {
-          op.Cancel();
-        }
-      }
       return;
     }
     if (const auto id = ParseResponseId(frame); id.has_value()) {
@@ -745,8 +722,8 @@ class McpStdioClient final : public McpToolSource {
   std::unordered_map<std::int64_t, std::shared_ptr<PendingRequest>>
       pending_requests_{};
   std::unordered_set<std::int64_t> abandoned_ids_{};
-  std::unordered_map<std::uint64_t, pike::AsyncOp> active_server_ops_{};
-  std::uint64_t next_server_op_id_{1};
+  McpRequestClock request_clock_{loop_};
+  McpServerRequests server_requests_{peer_, request_clock_};
   pike::LifetimeOwner<McpStdioClient> lifetime_{this};
 };
 
@@ -881,7 +858,10 @@ class McpHttpClient final : public McpToolSource {
     std::optional<McpSseParser> sse_parser{};
     std::vector<McpIncoming> queued_requests{};
     pike::ScopedLoopTimer drain_timer;
-    std::vector<std::uint64_t> owned_server_op_ids{};
+    // The operator is asked on behalf of this exchange.
+    std::vector<std::uint64_t> server_request_keys{};
+    std::uint64_t clock_key{0};
+    bool timed_out{false};
     pike::OpId http_op{0};
     bool done{false};
     std::move_only_function<void(Result<ExchangeHttpResponse>)> on_complete{};
@@ -913,8 +893,15 @@ class McpHttpClient final : public McpToolSource {
         std::chrono::milliseconds{0}, [weak]() { DrainPendingMessages(weak); });
   }
 
-  void EnqueueNotification(McpIncoming frame) {
+  // `queued` are the requests that came on the same stream and that nobody has
+  // looked at yet.
+  void EnqueueNotification(McpIncoming frame,
+                           std::vector<McpIncoming>& queued) {
     if (peer_.Ended()) return;
+    if (McpServerRequests::IsWithdrawal(frame) &&
+        McpServerRequests::Withdraw(queued, frame)) {
+      return;
+    }
     pending_notifications_.push_back(std::move(frame));
     ScheduleMessageDrain();
   }
@@ -933,38 +920,27 @@ class McpHttpClient final : public McpToolSource {
     for (const McpIncoming& frame : notifications) {
       self = owner.Get();
       if (self == nullptr || self->peer_.Ended()) return;
-      self->peer_.HandleServerNotification(frame);
+      if (McpServerRequests::IsWithdrawal(frame)) {
+        self->server_requests_.Withdraw(frame);
+      } else {
+        self->peer_.HandleServerNotification(frame);
+      }
     }
     for (McpIncoming& frame : requests) {
       self = owner.Get();
       if (self == nullptr || self->peer_.Ended()) return;
-      const std::uint64_t op_id = self->next_server_op_id_++;
-      auto settled = std::make_shared<bool>(false);
-      pike::AsyncOp op = self->peer_.HandleServerRequest(
-          std::move(frame), {},
-          [owner, op_id, settled](McpResult<std::string> reply) mutable {
-            if (*settled) return;
-            *settled = true;
-            McpHttpClient* cur = owner.Get();
-            if (cur == nullptr) return;
-            pike::AsyncOp owned_op{};
-            if (const auto it = cur->active_server_ops_.find(op_id);
-                it != cur->active_server_ops_.end()) {
-              owned_op = std::move(it->second);
-              cur->active_server_ops_.erase(it);
-            }
-            if (cur->peer_.Ended() || !reply.has_value()) return;
-            cur->StartSendServerReply(std::move(*reply));
-          });
-      if (!*settled && op.cancel) {
-        self = owner.Get();
-        if (self != nullptr && !self->peer_.Ended()) {
-          self->active_server_ops_.emplace(op_id, std::move(op));
-        } else {
-          op.Cancel();
-        }
-      }
+      (void)self->server_requests_.Handle(std::move(frame), {},
+                                          SendReplyTo(owner));
     }
+  }
+
+  static McpServerRequests::Send SendReplyTo(
+      pike::WeakHandle<McpHttpClient> owner) {
+    return [owner = std::move(owner)](McpResult<std::string> reply) {
+      McpHttpClient* self = owner.Get();
+      if (self == nullptr || self->peer_.Ended() || !reply.has_value()) return;
+      self->StartSendServerReply(std::move(*reply));
+    };
   }
 
   void StartGetStream(bool reset_cursor) {
@@ -990,7 +966,7 @@ class McpHttpClient final : public McpToolSource {
     McpHttpClient* cur = owner.Get();
     if (cur == nullptr || cur->peer_.Ended()) return;
     if (frame->kind == McpIncoming::Kind::kNotification) {
-      cur->EnqueueNotification(std::move(*frame));
+      cur->EnqueueNotification(std::move(*frame), cur->pending_get_requests_);
     } else if (frame->kind == McpIncoming::Kind::kRequest) {
       cur->EnqueueGetServerRequest(std::move(*frame));
     }
@@ -1138,33 +1114,20 @@ class McpHttpClient final : public McpToolSource {
     }
   }
 
-  void CancelServerOps(const std::vector<std::uint64_t>& ids) {
-    std::vector<pike::AsyncOp> to_cancel;
-    to_cancel.reserve(ids.size());
-    for (const std::uint64_t id : ids) {
-      if (const auto it = active_server_ops_.find(id);
-          it != active_server_ops_.end()) {
-        to_cancel.push_back(std::move(it->second));
-        active_server_ops_.erase(it);
-      }
-    }
-    for (pike::AsyncOp& op : to_cancel) {
-      op.Cancel();
-    }
+  // The exchange is over: nobody waits for its answers, and its time limit
+  // no longer matters.
+  void ReleaseExchange(StreamExchangeState& state) {
+    request_clock_.Stop(state.clock_key);
+    server_requests_.Cancel(std::exchange(state.server_request_keys, {}));
   }
 
   void CancelAllInFlight() {
-    auto srv_ops = std::move(active_server_ops_);
-    active_server_ops_.clear();
     auto reply_ops = std::move(active_reply_ops_);
     active_reply_ops_.clear();
     auto http_ops = std::move(active_http_ops_);
     active_http_ops_.clear();
     pike::HttpClient& transport_ref = transport_;
-    for (auto& [id, op] : srv_ops) {
-      (void)id;
-      op.Cancel();
-    }
+    server_requests_.CancelAll();
     for (auto& [id, op] : reply_ops) {
       (void)id;
       op.Cancel();
@@ -1181,33 +1144,13 @@ class McpHttpClient final : public McpToolSource {
     for (McpIncoming& frame : batch) {
       McpHttpClient* self = owner.Get();
       if (self == nullptr || self->peer_.Ended() || state->done) return;
-      const std::uint64_t op_id = self->next_server_op_id_++;
-      auto settled = std::make_shared<bool>(false);
-      pike::AsyncOp op = self->peer_.HandleServerRequest(
-          std::move(frame), state->tool_call_id,
-          [owner, state, op_id, settled](McpResult<std::string> reply) mutable {
-            if (*settled) return;
-            *settled = true;
-            McpHttpClient* cur = owner.Get();
-            if (cur == nullptr) return;
-            pike::AsyncOp owned_op{};
-            if (const auto it = cur->active_server_ops_.find(op_id);
-                it != cur->active_server_ops_.end()) {
-              owned_op = std::move(it->second);
-              cur->active_server_ops_.erase(it);
-            }
-            std::erase(state->owned_server_op_ids, op_id);
-            if (cur->peer_.Ended() || state->done || !reply.has_value()) return;
-            cur->StartSendServerReply(std::move(*reply));
-          });
-      if (!*settled && op.cancel) {
-        self = owner.Get();
-        if (self != nullptr && !self->peer_.Ended() && !state->done) {
-          self->active_server_ops_.emplace(op_id, std::move(op));
-          state->owned_server_op_ids.push_back(op_id);
-        } else {
-          op.Cancel();
-        }
+      const std::uint64_t key = self->server_requests_.Handle(
+          std::move(frame), state->tool_call_id, SendReplyTo(owner));
+      if (key == 0) continue;
+      if (state->done) {
+        self->server_requests_.Cancel({key});
+      } else {
+        state->server_request_keys.push_back(key);
       }
     }
   }
@@ -1278,7 +1221,7 @@ class McpHttpClient final : public McpToolSource {
     }
     if (f->kind == McpIncoming::Kind::kNotification) {
       if (McpHttpClient* cur = owner.Get()) {
-        cur->EnqueueNotification(std::move(*f));
+        cur->EnqueueNotification(std::move(*f), cur_state->queued_requests);
       }
       return;
     }
@@ -1350,6 +1293,9 @@ class McpHttpClient final : public McpToolSource {
     state->tool_call_id = std::move(tool_call_id);
     state->max_bytes = max_bytes;
     state->on_complete = std::move(on_complete);
+    // The HTTP client cannot pause its own limit.
+    const auto timeout =
+        std::exchange(req.total_timeout, std::chrono::milliseconds{0});
 
     pike::HttpClient::Handlers handlers;
     handlers.on_headers =
@@ -1372,11 +1318,13 @@ class McpHttpClient final : public McpToolSource {
       state->sse_parser.reset();
       if (McpHttpClient* cur = owner.Get()) {
         cur->active_http_ops_.erase(op);
-        auto ids = std::exchange(state->owned_server_op_ids, {});
-        cur->CancelServerOps(ids);
+        cur->ReleaseExchange(*state);
       }
       if (auto cb = std::move(state->on_complete)) {
-        if (!res.ok()) {
+        if (state->timed_out) {
+          cb(pike::Fail(ErrorCode::kTimeout,
+                        "HttpClient transfer deadline exceeded"));
+        } else if (!res.ok()) {
           cb(std::unexpected(res.error));
         } else {
           cb(std::move(state->resp));
@@ -1395,6 +1343,12 @@ class McpHttpClient final : public McpToolSource {
     state->http_op = *started;
     if (!state->done) {
       active_http_ops_.insert(state->http_op);
+      state->clock_key = request_clock_.Start(timeout, [owner, state]() {
+        McpHttpClient* cur = owner.Get();
+        if (cur == nullptr || state->done) return;
+        state->timed_out = true;
+        (void)cur->transport_.Cancel(state->http_op);
+      });
     }
     return pike::AsyncOp{
         .op = state->http_op,
@@ -1403,11 +1357,11 @@ class McpHttpClient final : public McpToolSource {
               state->drain_timer.Cancel();
               state->queued_requests.clear();
               if (McpHttpClient* cur = owner.Get()) {
-                auto ids = std::exchange(state->owned_server_op_ids, {});
-                cur->CancelServerOps(ids);
-                if (!state->done) {
-                  (void)cur->transport_.Cancel(state->http_op);
-                }
+                cur->ReleaseExchange(*state);
+              }
+              if (McpHttpClient* cur = owner.Get();
+                  cur != nullptr && !state->done) {
+                (void)cur->transport_.Cancel(state->http_op);
               }
             },
     };
@@ -1913,10 +1867,10 @@ class McpHttpClient final : public McpToolSource {
   std::vector<McpIncoming> pending_get_requests_{};
   pike::ScopedLoopTimer get_reconnect_timer_;
   pike::ScopedLoopTimer message_drain_timer_;
-  std::unordered_map<std::uint64_t, pike::AsyncOp> active_server_ops_{};
+  McpRequestClock request_clock_{loop_};
+  McpServerRequests server_requests_{peer_, request_clock_};
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_reply_ops_{};
   std::unordered_set<pike::OpId> active_http_ops_{};
-  std::uint64_t next_server_op_id_{1};
   std::uint64_t next_reply_op_id_{1};
   pike::LifetimeOwner<McpHttpClient> lifetime_{this};
 };

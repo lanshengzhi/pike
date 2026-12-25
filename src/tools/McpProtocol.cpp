@@ -484,6 +484,13 @@ McpResult<McpElicitationRequest> ParseElicitationCreateParams(
     return std::unexpected(
         ProtocolError("elicitation/create \"message\" must be a string"));
   }
+  // Pike advertises form mode only, so MCP has it refuse any other.
+  if (const View mode_v = root.Find("mode");
+      mode_v && !mode_v.IsNull() && mode_v.AsString() != "form") {
+    return std::unexpected(ProtocolError(
+        "elicitation/create \"mode\" must be \"form\", the only one this "
+        "client supports"));
+  }
   McpElicitationRequest req{
       .server_name = std::string{server_name},
       .tool_call_id = std::move(tool_call_id),
