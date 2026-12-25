@@ -26,15 +26,15 @@ struct TuiProcess {
   void Start(const std::vector<std::string>& sse_turns,
              const std::vector<std::string>& args) {
     WriteTurns(turns.Path(), sse_turns);
-    process.emplace(OpenPtySession(
-        args,
-        {"PIKE_PROVIDER=mock", "TERM=xterm-256color",
-         "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home.Path(),
-         "PIKE_CONFIG_DIR=" + home.Path(),
-         "PIKE_DATA_DIR=" + home.Path() + "/data",
-         "PIKE_WORKSPACE=" + workspace.Path(),
-         "PIKE_MOCK_SSE_DIR=" + turns.Path()},
-        workspace.Path(), 100, 30));
+    process.emplace(
+        OpenPtySession(args,
+                       {"PIKE_PROVIDER=mock", "TERM=xterm-256color",
+                        "PATH=/usr/local/bin:/usr/bin:/bin",
+                        "HOME=" + home.Path(), "PIKE_CONFIG_DIR=" + home.Path(),
+                        "PIKE_DATA_DIR=" + home.Path() + "/data",
+                        "PIKE_WORKSPACE=" + workspace.Path(),
+                        "PIKE_MOCK_SSE_DIR=" + turns.Path()},
+                       workspace.Path(), 100, 30));
     REQUIRE(Shows("type a prompt"));
   }
   bool Shows(std::string_view needle, int timeout_ms = 10'000) {
@@ -80,11 +80,11 @@ TEST_CASE("TUI process: MCP servers are not told it can answer questions") {
   TuiProcess tui;
   WriteFile(tui.home.Path() + "/mcp.json",
             MakeFakeProjectMcpJson("demo", "elicitation"));
-  tui.Start({ToolCallTurn({{.id = "c1",
-                            .name = "mcp__demo__check_caps",
-                            .arguments = "{}"}}),
-             ChatTurn("final answer")},
-            {});
+  tui.Start(
+      {ToolCallTurn(
+           {{.id = "c1", .name = "mcp__demo__check_caps", .arguments = "{}"}}),
+       ChatTurn("final answer")},
+      {});
   REQUIRE(tui.process->Write("go\r"));
   REQUIRE(tui.Shows("final answer"));
   REQUIRE(tui.process->Write("\x0f"));

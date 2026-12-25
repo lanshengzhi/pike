@@ -222,6 +222,8 @@ class TuiController final {
   // anything Activity() depends on changes; OnEvent does so for each patch.
   void SyncActivity();
   void SetKeepAwake(bool active);
+  // Times each running bash call, not counting the wait for its approval.
+  void SyncToolClocks();
   void ScheduleTerminalProgressKeepalive();
   void ClearPendingOAuth();
   void SetPersistentStatus(std::string message,

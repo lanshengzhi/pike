@@ -867,7 +867,6 @@ void TuiController::HandleTerminalColorReply(std::string_view raw_seq) {
 }
 
 void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
-  active_tool_started_at_.clear();
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
   switch (p.outcome) {
@@ -1049,12 +1048,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
     base_ = *base;
     pending_prompt_ = PendingPromptFromSnapshot(base_);
     active_tool_started_at_.clear();
-    const auto now = pike::EventLoop::Now();
-    for (const auto& tool : base_.active_tools) {
-      if (tool.tool_name == "bash" && !tool.tool_call_id.empty()) {
-        active_tool_started_at_.emplace(tool.tool_call_id, now);
-      }
-    }
     OnLiveStateSessionChanged();
     RefreshStartupHeader();
     UpdateWindowTitle();
@@ -1099,7 +1092,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             return false;
           },
           [this](const pike::session::BranchSwitched& p) {
-            active_tool_started_at_.clear();
             ClearPendingOAuth();
             renderer_.viewport().CloseSearch();
             transcript_.ClearNotices();
@@ -1183,7 +1175,6 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             return false;
           },
           [this](const pike::session::SessionClosed&) {
-            active_tool_started_at_.clear();
             ClearPendingOAuth();
             resting_program_status_ = {.state = ProgramStatusState::kIdle};
             SetPersistentStatus("session closed");
@@ -1206,34 +1197,12 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             return false;
           },
           [this](const pike::session::ToolStarted& p) {
-            if (p.tool.tool_name == "bash" && !p.tool.tool_call_id.empty()) {
-              active_tool_started_at_.try_emplace(p.tool.tool_call_id,
-                                                  pike::EventLoop::Now());
-            }
             SetTransientStatus("tool " + p.tool.tool_name + " running");
-            return false;
-          },
-          [this](const pike::session::ToolCompleted& p) {
-            active_tool_started_at_.erase(p.tool_call_id);
             return false;
           },
           [this](const pike::session::UserBashOutputDelta& p) {
             AppendBoundedUserBashTail(live_user_bash_output_, p.text);
             return true;
-          },
-          [this](const pike::session::InteractionOpened& p) {
-            // A tool's run time does not include the wait for its approval.
-            active_tool_started_at_.erase(p.interaction.tool_call_id);
-            return false;
-          },
-          [this](const pike::session::InteractionResolved&) {
-            for (const auto& tool : base_.active_tools) {
-              if (tool.tool_name == "bash" && !tool.awaiting_interaction_id) {
-                active_tool_started_at_.try_emplace(tool.tool_call_id,
-                                                    pike::EventLoop::Now());
-              }
-            }
-            return false;
           },
           [this](const pike::session::BranchSummaryFinished& p) {
             if (p.aborted) {
@@ -1267,6 +1236,9 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::UserBashStarted> ||
                 std::is_same_v<T, pike::session::UserBashFinished> ||
                 std::is_same_v<T, pike::session::BranchSummaryStarted> ||
+                std::is_same_v<T, pike::session::ToolCompleted> ||
+                std::is_same_v<T, pike::session::InteractionOpened> ||
+                std::is_same_v<T, pike::session::InteractionResolved> ||
                 std::is_same_v<T, pike::session::CompactionStarted> ||
                 std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
                 std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
@@ -2362,7 +2334,23 @@ SessionActivity TuiController::Activity() const {
                          : CurrentActivity(base_, pending_oauth_.has_value());
 }
 
+void TuiController::SyncToolClocks() {
+  decltype(active_tool_started_at_) clocks;
+  for (const auto& tool : base_.active_tools) {
+    if (tool.tool_name != "bash" || tool.tool_call_id.empty() ||
+        tool.awaiting_interaction_id) {
+      continue;
+    }
+    const auto it = active_tool_started_at_.find(tool.tool_call_id);
+    clocks.emplace(tool.tool_call_id, it != active_tool_started_at_.end()
+                                          ? it->second
+                                          : pike::EventLoop::Now());
+  }
+  active_tool_started_at_ = std::move(clocks);
+}
+
 void TuiController::SyncActivity() {
+  SyncToolClocks();
   const SessionActivity activity = Activity();
   SetKeepAwake(activity.busy);
 
