@@ -462,7 +462,7 @@ struct CompactionCompleted {
   std::string summary{};
   std::size_t compacted_record_count{0};
   // Records the new boundary kept, or for "noop" all those in the Active
-  // Window.
+  // Window. Never counts a boundary.
   std::size_t kept_record_count{0};
   std::string first_kept_record_id{};
   bool aborted{false};

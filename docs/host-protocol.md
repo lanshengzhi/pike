@@ -135,7 +135,7 @@ Routine `daemon_attach` connections can stay lightweight on `metadata_only` and 
 
 - `compact_session` (`params`: `{ "instructions"?: string }`) and built-in `/compact [instructions]` trigger manual **Context Compaction**; proactive threshold and reactive overflow compactions share the same unified patch stream:
   - `compaction_started`: `{ "kind": "compaction_started", "reason": "manual" | "threshold" | "overflow", "trigger": "manual" | "proactive" | "reactive", "compaction_attempt": int, "error_code"?: string }`
-  - `compaction_completed`: `{ "kind": "compaction_completed", "status": "completed" | "noop" | "failed", "trigger": "manual" | "proactive" | "reactive", "before_tokens": int, "after_tokens": int, "summary": string, "compacted_record_count": int, "kept_record_count": int, "first_kept_record_id"?: string, "error"?: string }`
+  - `compaction_completed`: `{ "kind": "compaction_completed", "status": "completed" | "noop" | "failed", "trigger": "manual" | "proactive" | "reactive", "before_tokens": int, "after_tokens": int, "summary": string, "compacted_record_count": int, "kept_record_count": int, "first_kept_record_id"?: string, "error"?: string }` (`kept_record_count` counts the records the new boundary kept, or for `noop` all records in the **Active Window**; boundaries are never counted)
 - Manual compaction on an already-compact branch returns success with `status: "noop"` and emits `compaction_completed` (`status: "noop"`, `trigger: "manual"`).
 
 ## Offline-First JSON Probe and Workspace Snapshot

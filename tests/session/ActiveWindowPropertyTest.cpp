@@ -2,7 +2,6 @@
 #include "TestDsl.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -19,7 +18,6 @@ namespace active_window_property {
 
 using namespace pike;
 using namespace pike::session;
-using namespace std::chrono_literals;
 using pike::test::property::Property;
 using pike::test::property::Rng;
 
@@ -103,8 +101,19 @@ Marks MarksIn(std::string_view text, std::string_view kinds) {
   }
   return out;
 }
+
 constexpr std::string_view kMessages = "pat";  // Prompt, answer, tool result.
 constexpr std::string_view kSummary = "s";
+
+Marks MarksIn(const ai::InferenceRequest& request, std::string_view kinds) {
+  Marks out;
+  for (const auto& message : request.messages) {
+    for (auto& mark : MarksIn(message.content, kinds)) {
+      out.push_back(std::move(mark));
+    }
+  }
+  return out;
+}
 
 std::string Join(const Marks& marks) {
   std::string out = "[";
@@ -278,7 +287,18 @@ class Run {
       mark = tool->content;
     } else if (const auto* b = std::get_if<CompactionBoundaryRecord>(&record)) {
       const Node* previous = model_.Boundary();
-      if (previous != nullptr) node.summarized = previous->summarized;
+      // The summary before this one is summarized again, or copied into it.
+      Marks carried = MarksIn(b->summary, kSummary);
+      carried.insert(carried.end(), carried_.begin(), carried_.end());
+      carried_.clear();
+      if (previous != nullptr) {
+        node.summarized = previous->summarized;
+        for (const auto& earlier : summaries_[previous->id]) {
+          if (!std::ranges::contains(carried, earlier)) {
+            Fail("the new summary drops the earlier summary " + earlier);
+          }
+        }
+      }
       const Marks window = model_.Window();
       if (summarized_.size() > window.size() ||
           !std::equal(summarized_.begin(), summarized_.end(), window.begin())) {
@@ -366,21 +386,17 @@ class Run {
   }
 
   void ReadSummaryRequest(const ai::InferenceRequest& request) {
-    for (const auto& message : request.messages) {
-      for (auto& mark : MarksIn(message.content, kMessages)) {
-        summarized_.push_back(std::move(mark));
-      }
+    for (auto& mark : MarksIn(request, kMessages)) {
+      summarized_.push_back(std::move(mark));
+    }
+    for (auto& mark : MarksIn(request, kSummary)) {
+      carried_.push_back(std::move(mark));
     }
   }
 
   // The request holds the summary, then every message it does not cover.
   void CheckRequest(const ai::InferenceRequest& request) {
-    Marks sent;
-    for (const auto& message : request.messages) {
-      for (auto& mark : MarksIn(message.content, kMessages)) {
-        sent.push_back(std::move(mark));
-      }
-    }
+    const Marks sent = MarksIn(request, kMessages);
     Marks expected = model_.Window();
     expected.insert(expected.end(), staged_.begin(), staged_.end());
     if (sent != expected) {
@@ -506,6 +522,7 @@ class Run {
   Session model_{};
   Marks staged_{};      // The prompt, until it is committed.
   Marks summarized_{};  // What the summary being written is made from.
+  Marks carried_{};     // Earlier summaries it is made from.
   const Marks no_summary_{};
   std::map<std::string, Marks> summaries_{};  // By boundary id.
   std::optional<std::string> violation_{};

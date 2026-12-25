@@ -708,27 +708,27 @@ std::vector<const ReadRecord*> ActiveWindowRecords(const ReadModelBase& base) {
   } else {
     lineage = ActiveLineageRecords(base);
   }
-  const detail::ActiveWindowSpan window = detail::LocateActiveWindow(
+  const detail::ActiveWindowSpan span = detail::LocateActiveWindow(
       lineage.size(),
       [&](std::size_t i) { return std::string_view{lineage[i]->id}; },
       [&](std::size_t i) {
         return lineage[i]->record ? detail::FirstKeptId(*lineage[i]->record)
                                   : std::nullopt;
       });
-  if (!window.boundary) {
+  if (!span.boundary) {
     return lineage;
   }
 
   std::vector<const ReadRecord*> out;
-  out.reserve((lineage.size() - window.start) + 1U);
-  out.push_back(lineage[*window.boundary]);
-  for (std::size_t i = window.start; i < lineage.size(); ++i) {
+  out.reserve((lineage.size() - span.start) + 1U);
+  out.push_back(lineage[*span.boundary]);
+  for (std::size_t i = span.start; i < lineage.size(); ++i) {
     const ReadRecord* rec = lineage[i];
     if (!rec->record ||
         std::holds_alternative<CompactionBoundaryRecord>(*rec->record)) {
       continue;
     }
-    if (i < *window.boundary &&
+    if (i < *span.boundary &&
         std::holds_alternative<SessionGenesisRecord>(*rec->record)) {
       continue;
     }

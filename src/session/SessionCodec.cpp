@@ -1061,10 +1061,9 @@ enum class LazyEntryKind : std::uint8_t {
   kSessionGenesis = 7,
   kRuntimeDelta = 8,
   kUser = 9,
-  kToolResult = 10,
-  kAssistant = 11,
-  kCodemodeStore = 12,
-  kBranchHead = 13,
+  kAssistant = 10,
+  kCodemodeStore = 11,
+  kBranchHead = 12,
 };
 
 struct LazyLineEntry {
@@ -1097,7 +1096,6 @@ struct LazyIndexScan {
   }
   if (type == UserPromptRecord::kKind) return LazyEntryKind::kUser;
   if (type == AssistantTurnRecord::kKind) return LazyEntryKind::kAssistant;
-  if (type == ToolExecutionRecord::kKind) return LazyEntryKind::kToolResult;
   if (type == CompactionBoundaryRecord::kKind) {
     return LazyEntryKind::kCompaction;
   }
@@ -1109,7 +1107,8 @@ struct LazyIndexScan {
   if (type == LabelRecord::kKind) return LazyEntryKind::kLabel;
   if (type == CodemodeStoreRecord::kKind) return LazyEntryKind::kCodemodeStore;
   if (type == BranchHeadRecord::kKind) return LazyEntryKind::kBranchHead;
-  if (type == UserBashRecord::kKind || type == CustomMessageRecord::kKind ||
+  if (type == ToolExecutionRecord::kKind || type == UserBashRecord::kKind ||
+      type == CustomMessageRecord::kKind ||
       type == BranchSummaryRecord::kKind || type == UsageRecord::kKind ||
       type == ContextHandoffRecord::kKind) {
     return LazyEntryKind::kOther;
@@ -1330,6 +1329,8 @@ void PopulateLazyCompactionPlan(const LazyIndexScan& scan,
       plan.pre_window_context_indices.push_back(lineage[i]);
     } else if (k == LazyEntryKind::kSessionInfo) {
       last_info = i;
+    } else if (k == LazyEntryKind::kCompaction) {
+      ++plan.deferred_compaction_count;
     }
   }
   if (last_info < kept_start) pre_window_positions.push_back(last_info);
@@ -1337,13 +1338,6 @@ void PopulateLazyCompactionPlan(const LazyIndexScan& scan,
   pre_window_positions.erase(
       std::unique(pre_window_positions.begin(), pre_window_positions.end()),
       pre_window_positions.end());
-
-  plan.deferred_compaction_count = 0;
-  for (std::size_t i = 0; i < kept_start; ++i) {
-    if (scan.entries[lineage[i]].kind == LazyEntryKind::kCompaction) {
-      ++plan.deferred_compaction_count;
-    }
-  }
 
   plan.is_active_lineage.assign(scan.entries.size(), 0U);
   std::vector<std::uint8_t> selected_mask(scan.entries.size(), 0U);
@@ -1409,7 +1403,7 @@ LazySelectionPlan PlanLazySelection(const LazyIndexScan& scan) {
       }
       std::reverse(lineage.begin(), lineage.end());
 
-      const ActiveWindowSpan window = LocateActiveWindow(
+      const ActiveWindowSpan span = LocateActiveWindow(
           lineage.size(),
           [&](std::size_t i) {
             return std::string_view{scan.entries[lineage[i]].id};
@@ -1419,8 +1413,8 @@ LazySelectionPlan PlanLazySelection(const LazyIndexScan& scan) {
             if (it == scan.first_kept_ids.end()) return std::nullopt;
             return it->second;
           });
-      if (window.boundary && window.start >= kMinLazySkippedEntries) {
-        PopulateLazyCompactionPlan(scan, lineage, window.start, plan);
+      if (span.boundary && span.start >= kMinLazySkippedEntries) {
+        PopulateLazyCompactionPlan(scan, lineage, span.start, plan);
         return plan;
       }
     }

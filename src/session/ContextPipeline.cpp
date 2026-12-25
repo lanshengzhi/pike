@@ -1655,7 +1655,7 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
     }
     // Forced compaction (e.g. reactive overflow) where `cut` landed on the
     // first visible entry after non-visible prefix metadata (such as
-    // SessionGenesisRecord): compact the full active span instead of returning
+    // SessionGenesisRecord): compact the whole window instead of returning
     // noop.
     cut = count;
     is_split_turn = false;

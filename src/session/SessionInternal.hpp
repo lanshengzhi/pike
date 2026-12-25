@@ -364,7 +364,8 @@ class ConversationHistory {
   [[nodiscard]] std::vector<const HistoryEntry*> ActiveLineage() const;
   [[nodiscard]] std::vector<const HistoryEntry*> BranchLineage(
       std::string_view from_id) const;
-  // `staged` records are not appended yet; they end the window.
+  // `staged` records are not appended yet; they end the window, which points
+  // to them.
   [[nodiscard]] ActiveWindow ResolveActiveWindow(
       std::span<const ConversationRecord> staged = {}) const;
   // Every record of the active branch; valid until the history changes.

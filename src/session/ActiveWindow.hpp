@@ -10,8 +10,8 @@
 namespace pike::session {
 
 // The Active Window of a branch, resolved by
-// `ConversationHistory::ResolveActiveWindow`. Points into the history, so it is
-// valid until the history changes.
+// `ConversationHistory::ResolveActiveWindow`. Points into the history and the
+// staged records, so it is valid until the history changes or they are gone.
 struct ActiveWindow {
   struct Entry {
     std::string_view id{};  // Empty for a record not appended yet.

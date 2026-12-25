@@ -791,8 +791,8 @@ TEST_CASE(
     REQUIRE(full_snap.labels.size() == 1U);
     CHECK(full_snap.labels[0].label == "genesis-mark");
 
-    // Active context prior to the new prompt must match the prefix of the full
-    // hydrated active context 100% identically.
+    // The Active Window before the new prompt must match the start of the fully
+    // hydrated one exactly.
     const auto full_ctx = ActiveWindowRecords(full_snap);
     REQUIRE(full_ctx.size() >= lazy_ctx_ids.size() + 2U);
     for (std::size_t i = 0; i < lazy_ctx_ids.size(); ++i) {
