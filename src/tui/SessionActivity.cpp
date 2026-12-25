@@ -19,13 +19,12 @@ SessionActivity CurrentActivity(const pike::session::ReadModelBase& base,
     const bool approval =
         std::holds_alternative<pike::session::ToolApprovalInteraction>(
             base.pending_interactions.front().payload);
-    return {.kind =
-                approval ? Kind::kWaitingForApproval : Kind::kWaitingForAnswer,
-            .busy = std::ranges::any_of(
-                base.active_tools,
-                [](const pike::session::ActiveToolExecution& t) {
-                  return t.running && !t.awaiting_interaction_id;
-                })};
+    return {
+        .kind = approval ? Kind::kWaitingForApproval : Kind::kWaitingForAnswer,
+        .busy = std::ranges::any_of(
+            base.active_tools, [](const pike::session::ActiveToolExecution& t) {
+              return t.running && !t.awaiting_interaction_id;
+            })};
   }
   const Kind work =
       base.recovery.phase == RecoveryPhase::kRetryScheduled ? Kind::kRetrying
@@ -65,8 +64,7 @@ ActivityLabel LabelActivity(const SessionActivity& activity,
     case Kind::kCompacting: {
       const std::string_view reason = base.recovery.compaction_reason;
       const std::string_view what =
-          reason == "overflow"
-              ? "Context overflow detected, Auto-compacting..."
+          reason == "overflow" ? "Context overflow detected, Auto-compacting..."
           : reason == "threshold" ? "Auto-compacting..."
                                   : "Compacting context...";
       return {ThemeToken::kAccent, std::string{what} + to_cancel};

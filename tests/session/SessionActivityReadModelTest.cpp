@@ -27,9 +27,9 @@ struct TwoTurnSession {
   TwoTurnSession() {
     auto rt =
         ModelRuntime::CreateMock({.turns = {TextTurn("one"), TextTurn("two")}});
-    auto c =
-        OpenDurableSession(loop, rt, pipe, SessionOpenSpec::New("s", dir.path()),
-                           {.model = "mock-model"});
+    auto c = OpenDurableSession(loop, rt, pipe,
+                                SessionOpenSpec::New("s", dir.path()),
+                                {.model = "mock-model"});
     REQUIRE(PromptSync(loop, *c, std::string(400, 'x')).has_value());
     first_leaf = c->Snapshot().active_cursor;
     REQUIRE(PromptSync(loop, *c, "second").has_value());
@@ -39,8 +39,8 @@ struct TwoTurnSession {
   [[nodiscard]] std::unique_ptr<SessionCoordinator> Open(ModelRuntime& rt) {
     SessionCoordinator::Config cfg{.model = "mock-model"};
     cfg.compaction.keep_recent_tokens = 10;
-    return OpenDurableSession(
-        loop, rt, pipe, SessionOpenSpec::Open(locator, dir.path()), cfg);
+    return OpenDurableSession(loop, rt, pipe,
+                              SessionOpenSpec::Open(locator, dir.path()), cfg);
   }
   [[nodiscard]] SwitchBranch SummarizeToFirst() const {
     return {.record_id = first_leaf, .generate_summary = true};

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/tui/internal/Completion.hpp"
+#include "ApprovalPrompt.hpp"
 #include "DifferentialRenderer.hpp"
 #include "GitStatus.hpp"
 #include "Keybindings.hpp"
@@ -192,6 +193,10 @@ class TuiController final {
   void HandleEditorKey(const InputEvent& event, std::string_view key_id);
   void DispatchKey(const InputEvent& event, std::string_view key_id);
   void OnKey(const InputEvent& event);
+  void HandleApprovalKey(const InputEvent& event, std::string_view key_id);
+  [[nodiscard]] bool ModalShown() const noexcept {
+    return overlays_.IsModalOpen() && !approval_.IsOpen();
+  }
 
   void AfterEditorEdit();
   void ClearEditor();
@@ -237,6 +242,9 @@ class TuiController final {
   void RenderFrameNow();
   void BuildDock(std::vector<std::string>& dock, CursorPosition& cursor_out,
                  int width, int rows);
+  void AppendQueuedPrompts(std::vector<std::string>& dock, int width) const;
+  [[nodiscard]] std::string BuildActivityBorder(ThemeToken color, int width,
+                                                int hidden_above) const;
   [[nodiscard]] std::vector<std::string> BuildFooterLines(int width) const;
   [[nodiscard]] std::string FormatPendingImageChips() const;
   void OnLiveStateStart();
@@ -374,6 +382,8 @@ class TuiController final {
   FileSearchLimits completion_limits_{};
   InputHistory history_{};
   OverlayEngine overlays_{};
+  // Shown instead of the editor and any overlay, which keep their state.
+  ApprovalPrompt approval_{};
   std::string cli_tui_mode_{};
   std::string cli_use_theme_{};
   pike::config::Settings local_settings_{};

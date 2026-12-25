@@ -702,9 +702,9 @@ class PosixTerminalPort final : public TerminalPort {
     active ? keep_awake_.Acquire() : keep_awake_.Release();
   }
 
-  void NotifyTurnComplete() override {
+  void Notify(std::string_view message) override {
     if (const auto s =
-            FormatCompletionNotification(::isatty(STDOUT_FILENO) == 1);
+            FormatNotification(message, ::isatty(STDOUT_FILENO) == 1);
         !s.empty()) {
       WriteOutput(s);
     }

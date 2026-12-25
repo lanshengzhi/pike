@@ -55,12 +55,12 @@ Indicators Shown(const VirtualTerminal& vt) {
   const std::string border = TopBorder(vt);
   std::string program = vt.LastOscPrefix("7501;state=");
   program = program.substr(std::min(program.size(), std::size_t{11}));
-  return {.spinner = std::ranges::any_of(
-              kFrames, [&](std::string_view f) { return border.contains(f); }),
-          .progress = vt.LastOscPrefix("9;4;") == "9;4;3",
-          .awake =
-              !vt.KeepAwakeHistory().empty() && vt.KeepAwakeHistory().back(),
-          .program = program.substr(0, program.find(':'))};
+  return {
+      .spinner = std::ranges::any_of(
+          kFrames, [&](std::string_view f) { return border.contains(f); }),
+      .progress = vt.LastOscPrefix("9;4;") == "9;4;3",
+      .awake = !vt.KeepAwakeHistory().empty() && vt.KeepAwakeHistory().back(),
+      .program = program.substr(0, program.find(':'))};
 }
 
 const Indicators kWorking{
