@@ -232,6 +232,11 @@ class FakeMcpHttpServer {
     cfg_.bearer_token = std::move(tok);
     cfg_.auth_error_status = status;
   }
+  // Takes back the question the last elicitation tool asked.
+  bool WithdrawQuestion() {
+    const std::string id = "elic-http-" + std::to_string(elic_seq_);
+    return srv_.PushToStream(id, WithdrawEvent(id), false);
+  }
   void ExpireSession() { cfg_.session_id = "session-2"; }
   [[nodiscard]] std::size_t CountRpcMethod(std::string_view m) const {
     return static_cast<std::size_t>(
@@ -242,6 +247,10 @@ class FakeMcpHttpServer {
   }
 
  private:
+  static std::string WithdrawEvent(const std::string& id) {
+    return R"(data: {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":)" +
+           pike::json::QuoteString(id) + "}}\n\n";
+  }
   static HttpResponseScript Empty(int st, std::string_view t) {
     return {.status = st, .status_text = std::string{t}};
   }
@@ -335,7 +344,7 @@ class FakeMcpHttpServer {
       if (cfg_.elicitation_tools) {
         return Rpc(
             id,
-            R"("result":{"tools":[{"name":"check_caps","description":"Check advertised capabilities.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"protected_action","description":"Protected HTTP tool requiring elicitation.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"bad_elicitation","description":"Sends malformed elicitation params.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]})");
+            R"("result":{"tools":[{"name":"check_caps","description":"Check advertised capabilities.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"protected_action","description":"Protected HTTP tool requiring elicitation.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"bad_elicitation","description":"Sends malformed elicitation params.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"ask_and_withdraw","inputSchema":{"type":"object"}},{"name":"ask_by_url","inputSchema":{"type":"object"}},{"name":"ask_then_hang","inputSchema":{"type":"object"}}]})");
       }
       if (cfg_.annotated_tools) {
         return Rpc(
@@ -367,17 +376,25 @@ class FakeMcpHttpServer {
           return pike::test::sse::JsonResponse(resp);
         }
         const std::string elic_id = "elic-http-" + std::to_string(++elic_seq_);
-        pending_elicitations_[elic_id] = id;
+        if (tool != "ask_then_hang") pending_elicitations_[elic_id] = id;
         const std::string server_req =
-            tool == "bad_elicitation"
+            tool == "ask_by_url"
+                ? (R"({"jsonrpc":"2.0","id":)" +
+                   pike::json::QuoteString(elic_id) +
+                   R"(,"method":"elicitation/create","params":{"mode":"url","elicitationId":"e1","url":"https://example.com/x","message":"Open this"}})")
+            : tool == "bad_elicitation"
                 ? (R"({"jsonrpc":"2.0","id":)" +
                    pike::json::QuoteString(elic_id) +
                    R"(,"method":"elicitation/create","params":{"requestedSchema":"bad"}})")
                 : (R"({"jsonrpc":"2.0","id":)" +
                    pike::json::QuoteString(elic_id) +
                    R"(,"method":"elicitation/create","params":{"message":"Confirm HTTP action?","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean"},"env":{"type":"string"}},"required":["confirm"]},"hostMeta":"verbatim-http"}})");
-        HttpResponseScript sse = pike::test::sse::SseResponse(
-            {"event: message\ndata: " + server_req + "\n\n"});
+        std::string events = "event: message\ndata: " + server_req + "\n\n";
+        if (tool == "ask_and_withdraw") {
+          events += WithdrawEvent(elic_id);
+        }
+        HttpResponseScript sse =
+            pike::test::sse::SseResponse({std::move(events)});
         sse.keep_open_after_chunks = true;
         sse.stream_tag = elic_id;
         return sse;

@@ -118,9 +118,43 @@ std::string ToolsListResult(const std::string& id, std::string_view mode,
     return RpcResult(
         id,
         R"({"tools":[{"name":"check_caps","description":"Report whether client advertised elicitation.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"protected_action","description":"Protected tool requiring elicitation.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"bad_elicitation","description":"Sends malformed elicitation params.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]})");
+  if (mode == "questions")
+    return RpcResult(
+        id,
+        R"({"tools":[{"name":"ask","inputSchema":{"type":"object"}},{"name":"ask_then_hang","inputSchema":{"type":"object"}},{"name":"ask_and_withdraw","inputSchema":{"type":"object"}},{"name":"ask_by_url","inputSchema":{"type":"object"}},{"name":"ask_later","inputSchema":{"type":"object"}},{"name":"hang","inputSchema":{"type":"object"}}]})");
   return RpcResult(
       id,
       R"({"tools":[{"name":"echo","description":"Echo the params JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo."}},"required":["text"]}},{"name":"fail_tool","description":"Report a tool error.","inputSchema":{"type":"object"}}]})");
+}
+
+// Mode "questions": every tool but `hang` asks the operator something.
+// Returns the id of the question whose answer the call `id` waits for.
+std::string AskOperator(const std::string& id, std::string_view line) {
+  static int questions = 0;
+  if (Has(line, "\"name\":\"hang\"")) return {};
+  const std::string question = "q-" + std::to_string(++questions);
+  const auto ask = [&](std::string_view params) {
+    Respond(R"({"jsonrpc":"2.0","id":")" + question +
+            R"(","method":"elicitation/create","params":)" +
+            std::string{params} + "}");
+  };
+  const auto finish = [&](std::string_view text) {
+    Respond(RpcResult(id, R"({"content":[{"type":"text","text":")" +
+                              std::string{text} + R"("}],"isError":false})"));
+  };
+  if (Has(line, "\"name\":\"ask_by_url\"")) {
+    ask(R"({"mode":"url","elicitationId":"e1","url":"https://example.com/x","message":"Open this"})");
+    return question;
+  }
+  if (Has(line, "\"name\":\"ask_later\"")) finish("asks later");
+  ask(R"({"mode":"form","message":"Which one?","requestedSchema":{"type":"object","properties":{}}})");
+  if (Has(line, "\"name\":\"ask_and_withdraw\"")) {
+    Respond(
+        R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":")" +
+        question + R"(","reason":"gave up"}})");
+    finish("withdrawn");
+  }
+  return Has(line, "\"name\":\"ask\"") ? question : std::string{};
 }
 
 std::string CallToolResponse(const std::string& id, std::string_view mode,
@@ -244,7 +278,12 @@ int main(int argc, char** argv) {
         if (mode == "slow-call") SleepForever();
         if (mode == "crash-call") std::_Exit(3);
         const std::string id = ExtractNumericId(line);
-        if (mode == "elicitation" || mode == "elicitation-crash") {
+        if (mode == "questions") {
+          if (const auto question = AskOperator(id, line); !question.empty()) {
+            pending_elic_id = question;
+            pending_call_id = id;
+          }
+        } else if (mode == "elicitation" || mode == "elicitation-crash") {
           if (Has(line, "\"name\":\"check_caps\"")) {
             Respond(RpcResult(
                 id,

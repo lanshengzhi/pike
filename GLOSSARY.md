@@ -161,7 +161,7 @@ The session state in which no Prompt Run is active and no queued message remains
 _Avoid_: Idle, finished flag, fully drained
 
 **Interaction Request**:
-A cancelable mid-run pause initiated by **Headless Core** during an active **Prompt Run**, projected in the **Read Model**, that awaits a structured response from the operator (via an interactive frontend or an **External Host**) before resuming.
+A cancelable question from **Headless Core** to the operator, projected in the **Read Model**, whose asker waits for a structured response (via an interactive frontend or an **External Host**). A **Tool Approval** pauses its **Prompt Run**; an MCP server may ask at any time, even while the session is idle. One is open at a time, until it is answered or taken back.
 _Avoid_: user prompt, callback hook, extension UI event
 
 ### Tools and MCP

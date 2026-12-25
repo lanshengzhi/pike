@@ -365,12 +365,13 @@ std::string_view FormatStopReason(pike::ai::FinishReason reason,
 
 void ApplyReadModelPatchInPlace(ReadModelBase& next,
                                 const ReadModelPatch& patch) {
-  auto clear_transient = [&]() {
+  // Leaves pending_interactions alone: the queue behind them still waits for
+  // each answer, whatever happens to the Prompt Run.
+  auto clear_run_output = [&]() {
     next.streaming_text.clear();
     next.streaming_reasoning.clear();
     next.streaming_tool_calls.clear();
     next.active_tools.clear();
-    next.pending_interactions.clear();
   };
   auto end_recovery = [&]() {
     next.recovery.phase = RecoveryPhase::kIdle;
@@ -389,7 +390,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.prompt = v.prompt;
             next.active_turn_id = v.turn_id;
             next.last_prompt_dropped = false;
-            clear_transient();
+            clear_run_output();
             const std::uint64_t compactions = next.recovery.compaction_count;
             next.recovery = ReadRecoveryState{};
             next.recovery.compaction_count = compactions;
@@ -547,7 +548,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
                 !v.turn_id.empty() ? v.turn_id : next.active_turn_id;
             next.active_turn_id.clear();
             next.last_prompt_dropped = v.prompt_dropped;
-            clear_transient();
+            clear_run_output();
             next.interrupt_requested = false;
             end_recovery();
             next.last_outcome = v.outcome;
@@ -584,7 +585,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.active_turn_id.clear();
             next.last_turn_id.clear();
             next.last_prompt_dropped = false;
-            clear_transient();
+            clear_run_output();
+            next.pending_interactions.clear();
             next.recovery = ReadRecoveryState{};
             next.recovery.compaction_count = v.compaction_count;
             next.user_bash.reset();
@@ -652,7 +654,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           [&](const SessionClosed&) {
             next.status = SessionStatus::kClosed;
             next.active_turn_id.clear();
-            clear_transient();
+            clear_run_output();
+            next.pending_interactions.clear();
             end_recovery();
             next.user_bash.reset();
             next.summarizing_branch = false;
