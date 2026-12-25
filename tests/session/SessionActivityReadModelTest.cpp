@@ -1,10 +1,16 @@
 // What a session is doing besides a Prompt Run is part of the Read Model, so a
 // frontend never has to guess it from the commands it sent.
+#include "PropertyTest.hpp"
 #include "TestDsl.hpp"
+#include "pike/cli/HostProtocol.hpp"
 
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -155,4 +161,122 @@ TEST_CASE("Session Activity: the Read Model says why it is compacting") {
   CHECK(c->Snapshot().recovery.compaction_reason == "manual");
   REQUIRE(c->Submit(InterruptRun{}).has_value());
   CHECK(c->Snapshot().recovery.compaction_reason.empty());
+}
+
+TEST_CASE("Session Activity: External Hosts see it while it lasts") {
+  ReadModelBase base;
+  const auto patch = [](ReadModelPatchPayload payload) {
+    return cli::EncodeHostPatchEvent(ReadModelPatch{.payload = payload});
+  };
+  for (const std::string_view field :
+       {"user_bash", "summarizing_branch", "compaction_reason"}) {
+    CheckLacks(cli::EncodeHostSnapshotEvent(base), field);
+  }
+  base.user_bash =
+      ReadUserBash{.command = "make", .exclude_from_context = true};
+  base.summarizing_branch = true;
+  base.recovery.compaction_reason = "manual";
+  CheckContainsAll(
+      cli::EncodeHostSnapshotEvent(base),
+      {R"("user_bash":{"command":"make",)"
+       R"("exclude_from_context":true})",
+       R"("summarizing_branch":true)", R"("compaction_reason":"manual")"});
+  CheckContainsAll(patch(UserBashStarted{.request_id = "r1", .command = "ls"}),
+                   {R"("kind":"user_bash_started")", R"("request_id":"r1")",
+                    R"("command":"ls")", R"("exclude_from_context":false)"});
+  CheckHas(patch(BranchSummaryStarted{}), R"("kind":"branch_summary_started")");
+  CheckContainsAll(patch(BranchSummaryFinished{.success = false,
+                                               .error_code = "auth_error",
+                                               .error_message = "bad key"}),
+                   {R"("kind":"branch_summary_finished")", R"("success":false)",
+                    R"("aborted":false)", R"("error_code":"auth_error")",
+                    R"("error_message":"bad key")"});
+}
+
+TEST_CASE("Session Activity: the Read Model shows exactly the work that runs") {
+  enum class Op : std::uint8_t {
+    kPrompt,
+    kCompact,
+    kSummarize,
+    kUserBash,
+    kFinish,
+    kInterrupt,
+  };
+  constexpr std::array<std::string_view, 6> kNames = {
+      "prompt", "compact", "summarize", "user bash", "finish", "interrupt"};
+  const auto name = [&](Op op) {
+    return std::string{kNames[static_cast<std::size_t>(op)]};
+  };
+  // Which work the Read Model shows; "several" can never be right.
+  const auto shown = [&](const ReadModelBase& s) {
+    std::vector<Op> all;
+    if (s.status == SessionStatus::kRunning) all.push_back(Op::kPrompt);
+    if (s.recovery.phase == RecoveryPhase::kCompacting ||
+        !s.recovery.compaction_reason.empty()) {
+      all.push_back(Op::kCompact);
+    }
+    if (s.summarizing_branch) all.push_back(Op::kSummarize);
+    if (s.user_bash) all.push_back(Op::kUserBash);
+    return all.empty()       ? std::string{"nothing"}
+           : all.size() == 1 ? name(all.front())
+                             : std::string{"several"};
+  };
+
+  property::Property<Op> property;
+  property.print = name;
+  property.run = [&](const std::vector<Op>& ops) -> std::optional<std::string> {
+    EventLoop loop;
+    TempDir ws;
+    ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+    ManualStreamRuntime m;
+    SessionCoordinator::Config cfg{.model = "mock-model"};
+    cfg.compaction.keep_recent_tokens = 10;
+    auto c = OpenInMemorySession(loop, m.Runtime(), pipe, "s", cfg);
+    std::string first_leaf;
+    for (const std::string& text : {std::string(400, 'x'), std::string{"b"}}) {
+      if (!c->Submit(SubmitPrompt{text})) return "setup prompt refused";
+      m.CompleteStream(m.Streams().front().op, "reply");
+      if (!PumpUntil(loop, [&] { return !c->HasActiveWork(); }, 5s)) {
+        return "setup turn did not end";
+      }
+      if (first_leaf.empty()) first_leaf = c->Snapshot().active_cursor;
+    }
+
+    std::optional<Op> running;  // The model.
+    for (const Op op : ops) {
+      if (op == Op::kInterrupt) {
+        (void)c->Submit(InterruptRun{});
+        running.reset();
+      } else if (op == Op::kFinish) {
+        if (m.Streams().empty()) continue;
+        m.CompleteStream(m.Streams().front().op, "done");
+        running.reset();
+      } else {
+        if (running) continue;
+        const auto submitted =
+            op == Op::kPrompt    ? c->Submit(SubmitPrompt{"more"})
+            : op == Op::kCompact ? c->Submit(CompactSession{})
+            : op == Op::kSummarize
+                ? c->Submit(SwitchBranch{.record_id = first_leaf,
+                                         .generate_summary = true})
+                : c->Submit(RunUserBash{.command = "sleep 20"});
+        // There may be nothing left to compact or summarize.
+        const bool started = op == Op::kUserBash || !m.Streams().empty();
+        if (submitted && started) running = op;
+      }
+      if (!running &&
+          !PumpUntil(loop, [&] { return !c->HasActiveWork(); }, 5s)) {
+        return name(op) + " left work behind";
+      }
+      const std::string want = running ? name(*running) : "nothing";
+      if (const auto got = shown(c->Snapshot()); got != want) {
+        return "after " + name(op) + ": shows " + got + ", runs " + want;
+      }
+    }
+    return std::nullopt;
+  };
+  property::CheckExhaustive<Op>(property,
+                                {Op::kPrompt, Op::kCompact, Op::kSummarize,
+                                 Op::kUserBash, Op::kFinish, Op::kInterrupt},
+                                {.depth = 3});
 }

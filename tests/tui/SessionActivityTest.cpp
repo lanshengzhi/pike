@@ -6,8 +6,6 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
-#include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -153,10 +151,10 @@ TEST_CASE("Session Activity: all five indicators show the same work") {
     a.ExpectInterruptible();
   }
   SUBCASE("a ! command that ends") {
-    a.h.SubmitLine("!sleep 0.2; echo over");
+    a.h.SubmitLine("!sleep 0.2; echo over-$((40+2))");
     a.ExpectWorking("Running shell command...");
     REQUIRE(a.h.WaitUntil([&] { return Resting(a.h.vt); }));
-    CHECK(a.h.vt.Contains("over"));
+    CHECK(a.h.vt.Contains("over-42"));
   }
 }
 
@@ -190,5 +188,8 @@ TEST_CASE("Session Activity: MCP authorization waits only while idle") {
     CHECK(a.h.vt.Contains("MCP OAuth required for 'demo'"));
     a.h.Type("\x1b");
     REQUIRE(a.h.WaitUntil([&] { return Shown(a.h.vt) == kWaiting; }));
+    // "aborted" shows for a while, and then the link again.
+    REQUIRE(a.h.WaitUntil(
+        [&] { return a.h.vt.Contains("MCP OAuth required for 'demo'"); }));
   }
 }

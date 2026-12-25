@@ -34,5 +34,10 @@ class CtrlStrip {
 [[nodiscard]] std::string FlattenForDisplay(std::string_view text);
 [[nodiscard]] std::string SanitizeUntrustedOutput(std::string_view text);
 [[nodiscard]] std::string SanitizeUntrustedOneLine(std::string_view text);
+// For text the operator decides on: shows every control, invisible or invalid
+// character as an escape (`\x1b`, `\u{202e}`) instead of dropping it, because
+// dropped text may still do something. Keeps tabs, and newlines if asked.
+[[nodiscard]] std::string RevealUntrusted(std::string_view text,
+                                          bool keep_newlines);
 
 }  // namespace pike::tui

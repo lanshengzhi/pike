@@ -10,9 +10,9 @@
 
 namespace pike::tui::detail {
 
-// The one thing a session is doing right now, most urgent first. Every status
-// indicator (editor border, spinner, progress bar, program status, keep-awake)
-// is derived from it, so they cannot disagree.
+// The one thing a session is doing right now. Every status indicator (editor
+// border, spinner, progress bar, program status, keep-awake) is derived from
+// it, so they cannot disagree.
 struct SessionActivity {
   enum class Kind : std::uint8_t {
     kIdle = 0,

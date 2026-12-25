@@ -372,7 +372,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
     next.active_tools.clear();
     next.pending_interactions.clear();
   };
-  auto clear_compacting = [&]() {
+  auto end_recovery = [&]() {
     next.recovery.phase = RecoveryPhase::kIdle;
     next.recovery.retry_remaining_ms = 0;
     next.recovery.compaction_reason.clear();
@@ -428,7 +428,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
               }
             }
             if (std::holds_alternative<CompactionBoundaryRecord>(v.record)) {
-              clear_compacting();
+              end_recovery();
               next.recovery.error_code.clear();
               ++next.recovery.compaction_count;
             }
@@ -514,11 +514,11 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.streaming_tool_calls.clear();
           },
           [&](const CompactionFinished&) {
-            clear_compacting();
+            end_recovery();
             next.recovery.error_code.clear();
           },
           [&](const CompactionCompleted&) {
-            clear_compacting();
+            end_recovery();
             next.recovery.error_code.clear();
           },
           [&](const SessionSettingsChanged& v) {
@@ -549,7 +549,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.last_prompt_dropped = v.prompt_dropped;
             clear_transient();
             next.interrupt_requested = false;
-            clear_compacting();
+            end_recovery();
             next.last_outcome = v.outcome;
             if (v.outcome == RunOutcome::kError) {
               next.last_error_code = v.error_code;
@@ -653,7 +653,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.status = SessionStatus::kClosed;
             next.active_turn_id.clear();
             clear_transient();
-            clear_compacting();
+            end_recovery();
             next.user_bash.reset();
             next.summarizing_branch = false;
           },

@@ -420,7 +420,7 @@ class CountingTerminalPort final : public pike::tui::TerminalPort {
     return std::string{init};
   }
   void SetKeepAwake(bool) override {}
-  void NotifyTurnComplete() override {}
+  void Notify(std::string_view) override {}
   void SuspendProcess() override {}
   void RequestExit(int c) override { exit_ = c; }
   [[nodiscard]] std::uint64_t OutputBytes() const noexcept { return bytes_; }

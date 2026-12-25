@@ -63,7 +63,7 @@ std::string Bash(std::string_view command) {
 
 }  // namespace
 
-TEST_CASE("Tool Approval prompt: answers") {
+TEST_CASE("Tool Approval prompt: each key gives its answer") {
   ApprovalHarness a{Bash("echo tool-$((40+2))")};
   a.Ask();
   CHECK(a.h.vt.Contains("bash"));
@@ -121,7 +121,25 @@ TEST_CASE("Tool Approval prompt: answers") {
   }
 }
 
-TEST_CASE("Tool Approval prompt: what it asks") {
+TEST_CASE("Tool Approval prompt: it shows everything the answer depends on") {
+  SUBCASE("many session scopes are listed with the request, not the options") {
+    std::vector<TempDir> dirs(12);
+    std::string reads;
+    for (const auto& d : dirs) {
+      WriteFile(d.Path() + "/f", "x");
+      if (!reads.empty()) reads += ",";
+      reads += "'" + d.Path() + "/f'";
+    }
+    ApprovalHarness a{
+        CodemodeTurn("c1", "await tools.read_many({paths: [" + reads + "]});"),
+        100, 24};
+    a.Ask();
+    CHECK(a.h.vt.Contains("Allow read_many (called by a script)?"));
+    CHECK(a.h.vt.Contains("Allow for this session (12 scopes, see above)"));
+    for (int i = 0; i < 9; ++i) a.h.Type(kPageDown);
+    CHECK(a.h.vt.Contains("session scope: Allow reads under " +
+                          dirs.back().Path()));
+  }
   SUBCASE("allow for the session names the scope and stops asking for it") {
     ApprovalHarness a{ToolCallTurn(
         {{.id = "c0", .name = "bash", .arguments = R"({"command":"true"})"},
@@ -143,13 +161,17 @@ TEST_CASE("Tool Approval prompt: what it asks") {
     WriteFile(file, HookConfigFileBody({BuildHookJsonConfig("guard", script)}));
     tui::TuiOptions opts;
     opts.runtime.spec.hooks_config_path = file;
-    TuiHarness h{{Bash("echo hooked"), ChatTurn("final answer")}, opts};
+    TuiHarness h{{Bash("echo hooked-$((40+2))"), ChatTurn("final answer")},
+                 opts};
     h.SubmitLine("go");
     REQUIRE(h.WaitUntil([&] { return h.vt.Contains("touches prod"); }));
     CHECK_FALSE(h.vt.Contains("for this session"));
     h.Type(std::string{kUp} + "\r");
     h.WaitSettled("final answer");
-    CHECK(h.vt.Contains("hooked"));
+    const auto snap = h.channel->Snapshot();
+    const auto* rec = FindToolRecord(snap, "c1");
+    REQUIRE(rec != nullptr);
+    CheckHas(rec->content, "hooked-42");
   }
   SUBCASE("a path outside the workspace is marked") {
     TempDir other;
@@ -169,6 +191,21 @@ TEST_CASE("Tool Approval prompt: what it asks") {
     CHECK(a.h.vt.Contains("Allow write (called by a script)?"));
     CHECK(a.h.vt.Contains("a.txt"));
     CHECK(a.h.vt.Contains("content: from a script"));
+  }
+  SUBCASE("nothing in the command is hidden from the operator") {
+    // A shell runs what follows the ESC; a terminal would swallow it.
+    ApprovalHarness a{
+        Bash(R"(echo ok \u001b]; echo sneaky\u202e\u200b\rdone)")};
+    a.Ask();
+    CHECK(a.h.vt.Contains(
+        R"($ echo ok \x1b]; echo sneaky\u{202e}\u{200b}\x0ddone)"));
+  }
+  SUBCASE("an argument cannot pass for the hook's reason") {
+    ApprovalHarness a{CodemodeTurn(
+        "c1",
+        "await tools.write({path: 'a.txt', content: 'x\\nreason: fine'});")};
+    a.Ask();
+    CHECK(a.h.vt.Contains("\n    reason: fine"));
   }
   SUBCASE("control characters and forged lines stay inside the command") {
     ApprovalHarness a{
@@ -201,44 +238,48 @@ TEST_CASE("Tool Approval prompt: a long command scrolls in half the screen") {
   CHECK(a.Selected("Decline"));
 }
 
-TEST_CASE("Tool Approval prompt: the rest of the TUI") {
+TEST_CASE("Tool Approval prompt: the draft and an open modal come back") {
   ApprovalHarness a{Bash("echo tool-$((40+2))")};
-  SUBCASE("the draft and an open modal come back") {
-    a.h.Type("draft text");
-    a.h.Type("\x0c");
-    REQUIRE(a.h.vt.Contains("Select model"));
-    REQUIRE(a.h.channel->Submit(session::SubmitPrompt{"go"}).has_value());
-    REQUIRE(a.h.WaitUntil([&] { return a.Open(); }));
-    CHECK_FALSE(a.h.vt.Contains("draft text"));
-    CHECK_FALSE(a.h.vt.Contains("Select model"));
-    a.h.Type("typed while waiting");
-    a.h.Type("\r");
-    a.h.WaitSettled();
-    CHECK(a.h.vt.Contains("Select model"));
-    a.h.Type("\x1b");
-    REQUIRE(a.h.WaitUntil([&] { return !a.h.vt.Contains("Select model"); }));
-    CHECK(a.h.vt.Contains("draft text"));
-    CHECK_FALSE(a.h.vt.Contains("typed while waiting"));
-  }
-  SUBCASE("it notifies once and blocks the program status") {
-    a.Ask();
-    CHECK(std::ranges::count(a.h.vt.Notifications(),
-                             "pike: waiting for approval") == 1);
-    const auto program = a.h.vt.LastOscPrefix("7501;state=");
-    CheckContainsAll(program, {"state=blocked", "kind=permission"});
-    CHECK(a.h.vt.KeepAwakeHistory().back() == false);
-    a.h.Type(std::string{kUp} + std::string{kUp} + "\r");
-    CheckHas(a.Result(), "tool-42");
-    CHECK(std::ranges::count(a.h.vt.Notifications(),
-                             "pike: waiting for approval") == 1);
-  }
-  SUBCASE("it closes when the request goes away") {
-    a.Ask();
-    REQUIRE(a.h.channel
-                ->Submit(session::SetExecutionPolicy{
-                    .policy = tools::ExecutionPolicy::FullAccess()})
-                .has_value());
-    CheckHas(a.Result(), "tool-42");
-    CHECK_FALSE(a.Open());
-  }
+  a.h.Type("draft text");
+  a.h.Type("\x0c");
+  REQUIRE(a.h.vt.Contains("Select model"));
+  REQUIRE(a.h.channel->Submit(session::SubmitPrompt{"go"}).has_value());
+  REQUIRE(a.h.WaitUntil([&] { return a.Open(); }));
+  CHECK_FALSE(a.h.vt.Contains("draft text"));
+  CHECK_FALSE(a.h.vt.Contains("Select model"));
+  a.h.Type("typed while waiting");
+  a.h.Type("\r");
+  a.h.WaitSettled();
+  CHECK(a.h.vt.Contains("Select model"));
+  a.h.Type("\x1b");
+  REQUIRE(a.h.WaitUntil([&] { return !a.h.vt.Contains("Select model"); }));
+  CHECK(a.h.vt.Contains("draft text"));
+  CHECK_FALSE(a.h.vt.Contains("typed while waiting"));
+}
+
+TEST_CASE("Tool Approval prompt: the operator is notified once") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  const auto notified = [&] {
+    return std::ranges::count(a.h.vt.Notifications(),
+                              "pike: waiting for approval");
+  };
+  a.Ask();
+  CHECK(notified() == 1);
+  CheckContainsAll(a.h.vt.LastOscPrefix("7501;state="),
+                   {"state=blocked", "kind=permission"});
+  CHECK(a.h.vt.KeepAwakeHistory().back() == false);
+  a.h.Type(std::string{kUp} + std::string{kUp} + "\r");
+  CheckHas(a.Result(), "tool-42");
+  CHECK(notified() == 1);
+}
+
+TEST_CASE("Tool Approval prompt: it closes when the request goes away") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  a.Ask();
+  REQUIRE(a.h.channel
+              ->Submit(session::SetExecutionPolicy{
+                  .policy = tools::ExecutionPolicy::FullAccess()})
+              .has_value());
+  CheckHas(a.Result(), "tool-42");
+  CHECK_FALSE(a.Open());
 }

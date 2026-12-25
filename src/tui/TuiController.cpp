@@ -772,7 +772,7 @@ void TuiController::ShowOAuthPrompt(std::string_view server_name,
   pending_oauth_ = {
       .server = srv,
       .status = "MCP OAuth required for '" + srv + "': " + std::string{url}};
-  SetPersistentStatus(pending_oauth_->status, StatusKind::kOAuthRequired);
+  ClearStatus();
   SyncActivity();
   Render();
 }
@@ -872,9 +872,6 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
   switch (p.outcome) {
     case pike::session::RunOutcome::kCompleted:
       ClearStatus();
-      if (pending_oauth_) {
-        SetPersistentStatus(pending_oauth_->status, StatusKind::kOAuthRequired);
-      }
       resting_program_status_ = {.state = ProgramStatusState::kDone};
       if (!pending_initial_messages_.empty() && !exit_requested_) {
         const auto weak = lifetime_.Weak();
@@ -932,7 +929,7 @@ void TuiController::HandleSessionReplaced(
   InvalidateWorkspaceFileCache();
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
-  ClearPendingOAuth();
+  pending_oauth_.reset();
   resting_program_status_ = {.state = ProgramStatusState::kIdle};
   CancelFlashTimer();
   last_ctrl_c_at_.reset();
@@ -1092,7 +1089,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             return false;
           },
           [this](const pike::session::BranchSwitched& p) {
-            ClearPendingOAuth();
+            pending_oauth_.reset();
             renderer_.viewport().CloseSearch();
             transcript_.ClearNotices();
             transcript_.ClearRecordOverrides();
@@ -1107,7 +1104,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           [this](const pike::session::PromptAdmitted& p) {
             interrupt_retries_ = 0;
             interrupt_retry_timer_.Cancel();
-            ClearPendingOAuth();
+            pending_oauth_.reset();
             pending_prompt_ = p.prompt;
             ClearStatus();
             return false;
@@ -1158,7 +1155,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                       return s.name == pending_oauth_->server &&
                              s.state == pike::tools::McpServerState::kNeedsAuth;
                     })) {
-              ClearPendingOAuth();
+              pending_oauth_.reset();
             }
             if (overlays_.ActiveKind() == OverlayKind::kMcp)
               overlays_.RefreshMcp(base_.mcp_servers);
@@ -1175,7 +1172,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             return false;
           },
           [this](const pike::session::SessionClosed&) {
-            ClearPendingOAuth();
+            pending_oauth_.reset();
             resting_program_status_ = {.state = ProgramStatusState::kIdle};
             SetPersistentStatus("session closed");
             return false;
@@ -2398,9 +2395,10 @@ void TuiController::ScheduleTerminalProgressKeepalive() {
   });
 }
 
-void TuiController::ClearPendingOAuth() {
-  pending_oauth_.reset();
-  ClearStatusIf(StatusKind::kOAuthRequired);
+std::string_view TuiController::StatusLine() const noexcept {
+  return status_message_.empty() && pending_oauth_
+             ? std::string_view{pending_oauth_->status}
+             : std::string_view{status_message_};
 }
 void TuiController::ClearStatus() noexcept {
   status_timer_.Cancel();
@@ -2732,7 +2730,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
                      std::move(line));
     }
     dock.push_back(BuildBottomBorder(theme_, ThemeToken::kWarning, width, 0,
-                                     status_message_));
+                                     StatusLine()));
     for (auto& fl : BuildFooterLines(width)) dock.push_back(std::move(fl));
     return;
   }
@@ -2788,7 +2786,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   }
   dock.push_back(BuildBottomBorder(
       theme_, btok, width,
-      std::max(0, total_lines - (editor_scroll_ + rendered)), status_message_));
+      std::max(0, total_lines - (editor_scroll_ + rendered)), StatusLine()));
 
   std::vector<std::string> comp_lines;
   overlays_.AppendCompletionDock(comp_lines, theme_, content_w, rows,

@@ -313,7 +313,7 @@ The complete, self-sufficient, frontend-independent projection of session state,
 _Avoid_: Multi-channel event stream, push-only tool delta
 
 **Session Activity**:
-The one thing a session is doing right now, taken from the **Read Model**: waiting for the operator, retrying, compacting, summarizing a branch, running, running a `!` command, or nothing. Waiting for the operator outranks everything else. Every status indicator of a frontend shows the same one.
+The one thing a session is doing right now: waiting for the operator, retrying, compacting, summarizing a branch, running, running a `!` command, or nothing. An open **Interaction Request** outranks all work; an MCP server waiting for authorization counts only when nothing else goes on. Every status indicator of a frontend shows the same one.
 _Avoid_: Spinner state, busy flag, run status
 
 **Session Channel**:

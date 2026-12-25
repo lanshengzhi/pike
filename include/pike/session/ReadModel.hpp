@@ -425,8 +425,9 @@ struct BranchSummaryStarted {
   bool operator==(const BranchSummaryStarted&) const = default;
 };
 
-// Ends every BranchSummaryStarted. On success it follows the BranchSwitched of
-// the finished switch; otherwise the branch is unchanged.
+// Ends every BranchSummaryStarted. If the branch was switched, that
+// BranchSwitched comes first; `success` is false when saving the summary failed
+// after it.
 struct BranchSummaryFinished {
   static constexpr std::string_view kKind = "branch_summary_finished";
   bool success{true};

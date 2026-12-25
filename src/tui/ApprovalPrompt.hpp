@@ -24,7 +24,6 @@ class ApprovalPrompt {
  public:
   // Follows the Read Model. True when a new request has just appeared.
   bool Follow(const pike::session::ReadModelBase& base);
-  void Close() { *this = {}; }
   [[nodiscard]] bool IsOpen() const noexcept { return !id_.empty(); }
 
   // Takes every key while open. The result, if any, is the operator's answer.
@@ -48,9 +47,10 @@ class ApprovalPrompt {
   };
   struct Option {
     Choice choice{Choice::kDecline};
-    std::string text{};
+    std::string text{};  // Empty for kAllowForSession: it depends on the width.
   };
 
+  void Close() { *this = {}; }
   [[nodiscard]] pike::session::ResolveInteraction Answer(
       pike::tools::ToolApprovalDecisionKind kind,
       std::string feedback = {}) const;

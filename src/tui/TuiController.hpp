@@ -91,7 +91,6 @@ class TuiController final {
     kTransient,
     kPersistent,
     kNoReadyProviders,
-    kOAuthRequired,
   };
   enum class JumpMode : std::uint8_t { kNone = 0, kForward, kBackward };
 
@@ -130,7 +129,8 @@ class TuiController final {
     std::string fallback_cwd{};
     std::string session_dir{};
   };
-  // An MCP server the operator has yet to authorize.
+  // An MCP server the operator has yet to authorize. Its link is shown
+  // whenever there is no other status message.
   struct PendingOAuth {
     std::string server{};
     std::string status{};
@@ -218,18 +218,20 @@ class TuiController final {
 
   void UpdateWindowTitle();
   [[nodiscard]] SessionActivity Activity() const;
-  // Brings every status indicator in line with Activity(). Call it after
-  // anything Activity() depends on changes; OnEvent does so for each patch.
+  // Brings the approval prompt and every status indicator in line with the
+  // Read Model and Activity(). Call it after anything they depend on changes;
+  // OnEvent does so for each patch.
   void SyncActivity();
   void SetKeepAwake(bool active);
   // Times each running bash call, not counting the wait for its approval.
   void SyncToolClocks();
   void ScheduleTerminalProgressKeepalive();
-  void ClearPendingOAuth();
   void SetPersistentStatus(std::string message,
                            StatusKind kind = StatusKind::kPersistent);
   void ReportActionStatus(const pike::Status& status,
                           std::string success_message);
+  // The text in the editor's bottom border.
+  [[nodiscard]] std::string_view StatusLine() const noexcept;
   void ClearStatus() noexcept;
   void ClearStatusIf(StatusKind kind) noexcept {
     if (status_kind_ == kind) ClearStatus();

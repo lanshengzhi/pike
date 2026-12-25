@@ -144,7 +144,7 @@ The **Read Model** also says what a session does besides a **Prompt Run**, so an
 
 - `recovery.compaction_reason`: `"manual" | "threshold" | "overflow"`, the `reason` of the `compaction_started` in progress.
 - `user_bash`: `{ "command": string, "exclude_from_context": bool }`, the running operator shell command. It starts with `user_bash_started` (`{ "kind": "user_bash_started", "request_id"?: string, "command": string, "exclude_from_context": bool }`) and ends with `user_bash_finished`; the field already goes with the `record_appended` of its `bash_execution` record.
-- `summarizing_branch`: `true` while `switch_branch` with `generate_summary` summarizes the branch it leaves. It starts with `branch_summary_started` and always ends with `branch_summary_finished` (`{ "kind": "branch_summary_finished", "success": bool, "aborted": bool, "error_code"?: string, "error_message"?: string }`). On success `branch_switched` comes first; otherwise the branch has not changed.
+- `summarizing_branch`: `true` while `switch_branch` with `generate_summary` summarizes the branch it leaves. It starts with `branch_summary_started` and always ends with `branch_summary_finished` (`{ "kind": "branch_summary_finished", "success": bool, "aborted": bool, "error_code"?: string, "error_message"?: string }`). If the branch was switched, `branch_switched` comes first; `success` is `false` even then if the summary could not be saved.
 
 ## Offline-First JSON Probe and Workspace Snapshot
 

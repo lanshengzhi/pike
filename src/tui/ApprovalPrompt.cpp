@@ -22,83 +22,86 @@ namespace {
 using pike::tools::ToolApprovalDecisionKind;
 using pike::tools::ToolApprovalRequest;
 
-// Wraps untrusted text behind `prefix`. Every further line is indented as far
-// as the prefix, so the text cannot pass for another line of the prompt.
-void AppendUntrusted(std::vector<std::string>& out, const Theme& theme,
-                     std::string_view prefix, std::string_view text, int width,
-                     ThemeToken color) {
-  const int indent = std::min(VisibleWidth(prefix), std::max(0, width - 8));
-  const auto lines =
-      WrapAnsiText(SanitizeUntrustedOutput(text), std::max(1, width - indent));
-  const std::string hanging(static_cast<std::size_t>(indent), ' ');
-  for (std::size_t i = 0; i < std::max<std::size_t>(1, lines.size()); ++i) {
-    const std::string head =
-        i == 0
-            ? theme.Fg(ThemeToken::kMuted, TruncateToWidth(prefix, indent, ""))
-            : hanging;
-    out.push_back(
-        head + (i < lines.size() ? theme.Fg(color, lines[i]) : std::string{}));
+using Lines = std::vector<std::string>;
+
+// Wraps untrusted text behind `label`, which is ours. Every further line is
+// indented by `indent`, so the text cannot pass for a line of the prompt.
+void AppendUntrusted(Lines& out, const Theme& theme, std::string_view label,
+                     std::string_view text, int width, int indent = 2,
+                     ThemeToken color = ThemeToken::kText) {
+  constexpr int kMinTextWidth = 8;
+  std::string head = theme.Fg(ThemeToken::kMuted, label);
+  int first_width = width - VisibleWidth(label);
+  if (first_width < kMinTextWidth) {
+    for (auto& line : WrapAnsiText(head, width)) out.push_back(std::move(line));
+    head.assign(static_cast<std::size_t>(indent), ' ');
+    first_width = width - indent;
   }
+  const std::string hanging(static_cast<std::size_t>(indent), ' ');
+  const int text_width = std::max(1, std::min(first_width, width - indent));
+  bool first = true;
+  for (const auto& line : WrapAnsiText(
+           RevealUntrusted(text, /*keep_newlines=*/true), text_width)) {
+    out.push_back((first ? head : hanging) + theme.Fg(color, line));
+    first = false;
+  }
+  if (first) out.push_back(head);
 }
 
-void AppendArguments(std::vector<std::string>& out, const Theme& theme,
+// Indented below their own heading, so that no argument name looks like one of
+// the prompt's labels.
+void AppendArguments(Lines& out, const Theme& theme,
                      const ToolApprovalRequest& request, int width,
-                     std::string_view skip) {
+                     std::string_view already_shown = {}) {
   const auto parsed = pike::json::Parse(request.arguments_json);
   const pike::json::Object* args = parsed ? parsed->AsObject() : nullptr;
   if (args == nullptr) {
     if (!request.arguments_json.empty()) {
-      AppendUntrusted(out, theme, "arguments: ", request.arguments_json, width,
-                      ThemeToken::kText);
+      AppendUntrusted(out, theme, "arguments: ", request.arguments_json, width);
     }
     return;
   }
+  bool heading = false;
   for (const auto& [name, value] : *args) {
-    if (name == skip) continue;
+    if (name == already_shown) continue;
+    if (!std::exchange(heading, true)) {
+      out.push_back(theme.Fg(ThemeToken::kMuted, "arguments:"));
+    }
     const std::string* text = value.AsString();
-    AppendUntrusted(out, theme, SanitizeUntrustedOneLine(name) + ": ",
-                    text != nullptr ? *text : pike::json::Write(value), width,
-                    ThemeToken::kText);
+    AppendUntrusted(out, theme, "  ",
+                    RevealUntrusted(name, /*keep_newlines=*/false) + ": " +
+                        (text != nullptr ? *text : pike::json::Write(value)),
+                    width, /*indent=*/4);
   }
 }
 
 // What the operator needs to decide: the reason, then the whole command, or
-// the paths, or the arguments.
-std::vector<std::string> DescribeRequest(const ToolApprovalRequest& request,
-                                         const Theme& theme, int width) {
-  std::vector<std::string> out;
+// the paths and arguments.
+Lines DescribeRequest(const ToolApprovalRequest& request, const Theme& theme,
+                      int width) {
+  Lines out;
   if (!request.reason.empty()) {
-    AppendUntrusted(out, theme, "reason: ", request.reason, width,
-                    ThemeToken::kText);
+    AppendUntrusted(out, theme, "reason: ", request.reason, width);
   }
   if (!request.command.empty()) {
-    AppendUntrusted(out, theme, "$ ", request.command, width,
-                    ThemeToken::kText);
+    AppendUntrusted(out, theme, "$ ", request.command, width);
     AppendArguments(out, theme, request, width, "command");
     return out;
   }
   for (const std::string& path : request.target_paths) {
-    const bool outside = std::ranges::find(request.outside_root_paths, path) !=
-                         request.outside_root_paths.end();
-    AppendUntrusted(out, theme,
-                    outside ? "outside the workspace: " : "path: ", path, width,
-                    outside ? ThemeToken::kWarning : ThemeToken::kText);
+    if (std::ranges::contains(request.outside_root_paths, path)) {
+      AppendUntrusted(out, theme, "outside the workspace: ", path, width, 2,
+                      ThemeToken::kWarning);
+    } else {
+      AppendUntrusted(out, theme, "path: ", path, width);
+    }
   }
   // The transcript shows the arguments of a direct call, but not of a call
   // made by a script.
-  if (request.target_paths.empty() ||
-      (request.nested_in_codemode && !request.read_only)) {
-    AppendArguments(out, theme, request, width, {});
+  if (request.target_paths.empty() || request.nested_in_codemode) {
+    AppendArguments(out, theme, request, width);
   }
   return out;
-}
-
-std::string GrantScope(const ToolApprovalRequest& request) {
-  std::vector<std::string> labels;
-  for (const auto& grant : request.proposed_session_grants) {
-    labels.push_back(SanitizeUntrustedOneLine(grant.label));
-  }
-  return JoinStrings(labels, "; ");
 }
 
 }  // namespace
@@ -121,7 +124,7 @@ bool ApprovalPrompt::Follow(const pike::session::ReadModelBase& base) {
       std::get<pike::session::ToolApprovalInteraction>(open->payload).request;
   options_.push_back({Choice::kAllow, "Allow"});
   if (!request_.proposed_session_grants.empty()) {
-    options_.push_back({Choice::kAllowForSession, GrantScope(request_)});
+    options_.push_back({Choice::kAllowForSession, {}});
   }
   selected_ = options_.size();
   options_.push_back({Choice::kDecline, "Decline"});
@@ -184,6 +187,22 @@ std::vector<std::string> ApprovalPrompt::Render(const Theme& theme,
                                                 const KeybindingsManager& keys,
                                                 int width, int rows,
                                                 CursorPosition& cursor) {
+  auto body = DescribeRequest(request_, theme, width);
+  // One grant's label says it all. Longer ones scroll with the request, so
+  // that they cannot push it off the screen.
+  std::string for_session;
+  if (const auto& grants = request_.proposed_session_grants; !grants.empty()) {
+    for_session = RevealUntrusted(grants.front().label, false);
+    if (grants.size() > 1 || VisibleWidth(for_session) > width - 2) {
+      for_session = "Allow for this session (" + std::to_string(grants.size()) +
+                    (grants.size() == 1 ? " scope" : " scopes") +
+                    ", see above)";
+      for (const auto& grant : grants) {
+        AppendUntrusted(body, theme, "session scope: ", grant.label, width);
+      }
+    }
+  }
+
   std::vector<std::string> answer;
   if (writing_feedback_) {
     // Keep the end of a long line visible: that is where the typing is.
@@ -205,21 +224,20 @@ std::vector<std::string> ApprovalPrompt::Render(const Theme& theme,
   } else {
     for (std::size_t i = 0; i < options_.size(); ++i) {
       const bool on = i == selected_;
-      const auto lines = WrapAnsiText(options_[i].text, std::max(1, width - 2));
-      for (std::size_t l = 0; l < lines.size(); ++l) {
-        answer.push_back((l == 0 ? Cursor(on, theme) : std::string{"  "}) +
-                         Label(on, lines[l], theme));
-      }
+      const std::string& text = options_[i].choice == Choice::kAllowForSession
+                                    ? for_session
+                                    : options_[i].text;
+      answer.push_back(
+          TruncateToWidth(Cursor(on, theme) + Label(on, text, theme), width));
     }
   }
 
   std::vector<std::string> out;
   std::string title =
-      "Allow " + SanitizeUntrustedOneLine(request_.tool_name) +
+      "Allow " + RevealUntrusted(request_.tool_name, false) +
       (request_.nested_in_codemode ? " (called by a script)?" : "?");
   out.push_back(theme.Bold(TruncateToWidth(title, width)));
 
-  const auto body = DescribeRequest(request_, theme, width);
   const int total = static_cast<int>(body.size());
   const int room = std::max(1, rows / 2 - 3 - static_cast<int>(answer.size()));
   const int shown = total <= room ? total : std::max(1, room - 1);
