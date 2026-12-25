@@ -2,6 +2,11 @@ name: acceptance changes
 
 # pull_request_target runs this definition and the base's script, so a PR cannot
 # edit its own gate. Keep it that way: never check out or run PR code here.
+#
+# GitHub blocks pull_request_target in public repositories by default. The
+# repository's Actions policy (Settings > Actions > Policies) allows it for this
+# file's path only. Without it the run ends in startup_failure and the pull
+# request shows no failing check, so update the policy if this file moves.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled]
