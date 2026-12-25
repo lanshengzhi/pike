@@ -76,19 +76,25 @@ TEST_CASE("TUI process: the operator allows what a hook asks about") {
   tui.Quit();
 }
 
-TEST_CASE("TUI process: MCP servers are not told it can answer questions") {
+TEST_CASE("TUI process: the operator answers an MCP server's question") {
   TuiProcess tui;
   WriteFile(tui.home.Path() + "/mcp.json",
             MakeFakeProjectMcpJson("demo", "elicitation"));
-  tui.Start(
-      {ToolCallTurn(
-           {{.id = "c1", .name = "mcp__demo__check_caps", .arguments = "{}"}}),
-       ChatTurn("final answer")},
-      {});
+  tui.Start({ToolCallTurn({{.id = "c1",
+                            .name = "mcp__demo__protected_action",
+                            .arguments = "{}"}}),
+             ChatTurn("final answer")},
+            {});
   REQUIRE(tui.process->Write("go\r"));
+  REQUIRE(tui.Shows("Waiting for an answer"));
+  CHECK(tui.vt.Contains("Confirm protected action?"));
+  // Space sets `confirm` to true, then a note, then Submit.
+  REQUIRE(tui.process->Write(" \rfine by me\r"));
+  REQUIRE(tui.Shows("fine by me"));
+  REQUIRE(tui.process->Write("\r"));
   REQUIRE(tui.Shows("final answer"));
-  REQUIRE(tui.process->Write("\x0f"));
-  REQUIRE(tui.Shows("elicitation="));
-  CHECK(tui.vt.Contains("elicitation=false"));
+  REQUIRE(tui.process->Write("\x0f"));  // expands the tool card
+  CHECK(tui.Shows(R"("action":"accept","content":{"confirm":true)"));
+  CHECK(tui.vt.Contains(R"(fine by me"}})"));
   tui.Quit();
 }

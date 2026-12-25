@@ -7,6 +7,7 @@
 #include "Keybindings.hpp"
 #include "OverlayEngine.hpp"
 #include "PromptEditor.hpp"
+#include "QuestionPrompt.hpp"
 #include "SessionActivity.hpp"
 #include "TerminalCapabilities.hpp"
 #include "TerminalInput.hpp"
@@ -193,9 +194,13 @@ class TuiController final {
   void HandleEditorKey(const InputEvent& event, std::string_view key_id);
   void DispatchKey(const InputEvent& event, std::string_view key_id);
   void OnKey(const InputEvent& event);
-  void HandleApprovalKey(const InputEvent& event, std::string_view key_id);
+  // An Interaction Request has the editor's place.
+  [[nodiscard]] bool PromptShown() const noexcept {
+    return approval_.IsOpen() || question_.IsOpen();
+  }
+  void HandlePromptKey(const InputEvent& event, std::string_view key_id);
   [[nodiscard]] bool ModalShown() const noexcept {
-    return overlays_.IsModalOpen() && !approval_.IsOpen();
+    return overlays_.IsModalOpen() && !PromptShown();
   }
 
   void AfterEditorEdit();
@@ -388,6 +393,7 @@ class TuiController final {
   OverlayEngine overlays_{};
   // Shown instead of the editor and any overlay, which keep their state.
   ApprovalPrompt approval_{};
+  QuestionPrompt question_{};
   std::string cli_tui_mode_{};
   std::string cli_use_theme_{};
   pike::config::Settings local_settings_{};

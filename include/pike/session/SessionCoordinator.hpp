@@ -181,9 +181,6 @@ struct SessionMcpConfig {
   // degrades non-fatally via `on_diagnostic` and Read Model status updates.
   bool fail_fast{false};
   bool strict_config{false};
-  // Whether servers are told that the operator can answer their questions
-  // (`elicitation/create`). Never true without `Config::allow_interactions`.
-  bool elicitation{true};
 };
 
 // Session-lifetime owner of command admission, active branch selection,

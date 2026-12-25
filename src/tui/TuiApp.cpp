@@ -1141,7 +1141,6 @@ int RunTui(const TuiOptions& options) {
   auto rt_opts = options.runtime;
   rt_opts.has_ui = true;
   rt_opts.async_mcp_startup = true;
-  rt_opts.mcp_elicitation = false;
   if (!rt_opts.trust_prompt) {
     rt_opts.trust_prompt =
         [needs_trust, startup_check](

@@ -495,7 +495,6 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
           },
       .fail_fast = !effective_async_mcp,
       .strict_config = options.strict_mcp_config,
-      .elicitation = options.mcp_elicitation,
   };
 
   if (initial_resources.cwd == open_spec.cwd) {

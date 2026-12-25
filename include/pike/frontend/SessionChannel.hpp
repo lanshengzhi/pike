@@ -62,9 +62,6 @@ class SessionChannel {
     // Genesis.
     bool async_mcp_startup{false};
     bool strict_mcp_config{false};
-    // False for a frontend that answers Tool Approvals but has no way to answer
-    // an MCP server's questions; servers then do not ask.
-    bool mcp_elicitation{true};
     // When true (headless print/RPC mode), runs catalog readiness before
     // opening the session: 0ms warm cache (with async background ETag refresh
     // if stale), bounded cold `/models` probe when uncached and online, zero

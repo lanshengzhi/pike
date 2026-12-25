@@ -129,7 +129,8 @@ std::string ToolsListResult(const std::string& id, std::string_view mode,
 
 // Mode "questions": every tool but `hang` asks the operator something.
 // Returns the id of the question whose answer the call `id` waits for.
-std::string AskOperator(const std::string& id, std::string_view line) {
+std::string AskOperator(const std::string& id, std::string_view line,
+                        std::string_view form_params) {
   static int questions = 0;
   if (Has(line, "\"name\":\"hang\"")) return {};
   const std::string question = "q-" + std::to_string(++questions);
@@ -147,7 +148,7 @@ std::string AskOperator(const std::string& id, std::string_view line) {
     return question;
   }
   if (Has(line, "\"name\":\"ask_later\"")) finish("asks later");
-  ask(R"({"mode":"form","message":"Which one?","requestedSchema":{"type":"object","properties":{}}})");
+  ask(form_params);
   if (Has(line, "\"name\":\"ask_and_withdraw\"")) {
     Respond(
         R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":")" +
@@ -214,6 +215,10 @@ int main(int argc, char** argv) {
   std::string buf;
   char chunk[4096];
   bool advertised_elicitation = false;
+  const std::string form_params =
+      argc > 2
+          ? argv[2]
+          : R"({"mode":"form","message":"Which one?","requestedSchema":{"type":"object","properties":{}}})";
   std::string pending_call_id;
   std::string pending_elic_id;
   while (true) {
@@ -279,7 +284,8 @@ int main(int argc, char** argv) {
         if (mode == "crash-call") std::_Exit(3);
         const std::string id = ExtractNumericId(line);
         if (mode == "questions") {
-          if (const auto question = AskOperator(id, line); !question.empty()) {
+          if (const auto question = AskOperator(id, line, form_params);
+              !question.empty()) {
             pending_elic_id = question;
             pending_call_id = id;
           }
