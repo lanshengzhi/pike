@@ -134,7 +134,17 @@ struct ReadRecoveryState {
   std::uint64_t retry_remaining_ms{0};
   std::uint64_t compaction_count{0};
   std::string error_code{};
+  // `CompactionStarted::reason` while `phase` is kCompacting, else empty.
+  std::string compaction_reason{};
   bool operator==(const ReadRecoveryState&) const = default;
+};
+
+// The operator's `!` command that is running now. Its output is not kept here:
+// it arrives as UserBashOutputDelta patches, then in the UserBashRecord.
+struct ReadUserBash {
+  std::string command{};
+  bool exclude_from_context{false};
+  bool operator==(const ReadUserBash&) const = default;
 };
 
 // Maximum retained bytes of each live tool output preview.
@@ -249,6 +259,9 @@ struct ReadModelBase {
   // (FIFO-serialized for Tool Approvals).
   std::vector<PendingInteraction> pending_interactions{};
   ReadRecoveryState recovery{};
+  std::optional<ReadUserBash> user_bash{};
+  // True while the branch being left is summarized before a SwitchBranch.
+  bool summarizing_branch{false};
   // Steering/Follow-Up messages accepted but not yet injected into the active
   // (or next) Prompt Run, in submission order. This is the authoritative queue
   // projection: it survives an aborted or failed run so a frontend can render
@@ -378,6 +391,15 @@ struct ToolCompleted {
   bool operator==(const ToolCompleted&) const = default;
 };
 
+// Published once a RunUserBash command is running.
+struct UserBashStarted {
+  static constexpr std::string_view kKind = "user_bash_started";
+  std::optional<std::string> request_id{};
+  std::string command{};
+  bool exclude_from_context{false};
+  bool operator==(const UserBashStarted&) const = default;
+};
+
 // Incremental output chunk from an active RunUserBash command.
 struct UserBashOutputDelta {
   static constexpr std::string_view kKind = "user_bash_output_delta";
@@ -395,6 +417,23 @@ struct UserBashFinished {
   UserBashRecord record{};
   std::string persist_error{};
   bool operator==(const UserBashFinished&) const = default;
+};
+
+// Published when SwitchBranch starts summarizing the branch it leaves.
+struct BranchSummaryStarted {
+  static constexpr std::string_view kKind = "branch_summary_started";
+  bool operator==(const BranchSummaryStarted&) const = default;
+};
+
+// Ends every BranchSummaryStarted. On success it follows the BranchSwitched of
+// the finished switch; otherwise the branch is unchanged.
+struct BranchSummaryFinished {
+  static constexpr std::string_view kKind = "branch_summary_finished";
+  bool success{true};
+  bool aborted{false};
+  std::string error_code{};
+  std::string error_message{};
+  bool operator==(const BranchSummaryFinished&) const = default;
 };
 
 struct BranchSwitched {
@@ -634,7 +673,8 @@ using ReadModelPatchPayload = std::variant<
     PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
     AssistantReasoningDelta, AssistantToolCallDelta, RecordAppended,
     ToolStarted, ToolOutputDelta, ToolProgressUpdated, ToolPhaseChanged,
-    ToolCompleted, UserBashOutputDelta, UserBashFinished, BranchSwitched,
+    ToolCompleted, UserBashStarted, UserBashOutputDelta, UserBashFinished,
+    BranchSummaryStarted, BranchSummaryFinished, BranchSwitched,
     InterruptRequested, RecoveryRetryScheduled, RecoveryRetryCountdown,
     RecoveryRetryStarted, CompactionStarted, CompactionFinished,
     CompactionCompleted, SessionSettingsChanged, RunFinished, SessionReplaced,

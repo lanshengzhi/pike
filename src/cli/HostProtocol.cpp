@@ -955,7 +955,17 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   if (!snap.recovery.error_code.empty()) {
     w.Field("error_code", snap.recovery.error_code);
   }
+  if (!snap.recovery.compaction_reason.empty()) {
+    w.Field("compaction_reason", snap.recovery.compaction_reason);
+  }
   w.EndObject();
+  if (snap.user_bash.has_value()) {
+    w.BeginObject("user_bash");
+    w.Field("command", snap.user_bash->command);
+    w.Field("exclude_from_context", snap.user_bash->exclude_from_context);
+    w.EndObject();
+  }
+  if (snap.summarizing_branch) w.Field("summarizing_branch", true);
   w.BeginArray("queued_prompts");
   for (const auto& q : snap.queued_prompts) WriteQueuedPrompt(w, q);
   w.EndArray();
@@ -1317,6 +1327,13 @@ void WritePatchFields(pike::json::Writer& w,
 }
 
 void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::UserBashStarted& p) {
+  w.OptField("request_id", p.request_id);
+  w.Field("command", p.command);
+  w.Field("exclude_from_context", p.exclude_from_context);
+}
+
+void WritePatchFields(pike::json::Writer& w,
                       const pike::session::UserBashOutputDelta& p) {
   w.OptField("request_id", p.request_id);
   w.Field("stream", host_detail::ReadToolStreamName(p.stream));
@@ -1336,6 +1353,17 @@ void WritePatchFields(pike::json::Writer& w,
   if (!p.persist_error.empty()) {
     w.Field("persist_error", p.persist_error);
   }
+}
+
+void WritePatchFields(pike::json::Writer&,
+                      const pike::session::BranchSummaryStarted&) {}
+
+void WritePatchFields(pike::json::Writer& w,
+                      const pike::session::BranchSummaryFinished& p) {
+  w.Field("success", p.success);
+  w.Field("aborted", p.aborted);
+  if (!p.error_code.empty()) w.Field("error_code", p.error_code);
+  if (!p.error_message.empty()) w.Field("error_message", p.error_message);
 }
 
 void WritePatchFields(pike::json::Writer& w,

@@ -3246,7 +3246,10 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
     active_user_bash.Clear(gen);
     return std::unexpected(spawned.error());
   }
-  if (weak.Alive() && active_user_bash.IsCurrent(gen)) {
+  if (!weak.Alive()) {
+    return Ok();
+  }
+  if (active_user_bash.IsCurrent(gen)) {
     active_user_bash.AttachCancel(
         gen, [weak, op = *spawned, cmd = command.command, exclude,
               req_id = command.request_id]() {
@@ -3265,8 +3268,22 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
                                   .timestamp_ms = detail::NowMs()},
                                  req_id);
         });
+    Publish(UserBashStarted{.request_id = command.request_id,
+                            .command = command.command,
+                            .exclude_from_context = exclude});
   }
   return Ok();
+}
+
+void SessionCoordinator::Impl::AbortBranchSummary() {
+  if (!active_branch_summary.Active()) {
+    return;
+  }
+  const auto weak = lifetime.Weak();
+  active_branch_summary.Cancel();
+  if (weak.Alive()) {
+    Publish(BranchSummaryFinished{.success = false, .aborted = true});
+  }
 }
 
 bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
@@ -3293,7 +3310,7 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
   if (!weak.Alive()) {
     return Ok();
   }
-  active_branch_summary.Cancel();
+  AbortBranchSummary();
   if (!weak.Alive()) {
     return Ok();
   }
@@ -3403,12 +3420,15 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   PIKE_ASSIGN_OR_RETURN(
       std::string resolved_target_id,
       coord_detail::ResolveSwitchBranchTarget(history, value));
-  active_branch_summary.Cancel();
   const std::string previous_leaf{history.active_cursor()};
 
   if (!value.generate_summary || !value.summary.empty()) {
     return CompleteSwitchBranch(resolved_target_id, previous_leaf,
                                 value.summary, std::nullopt);
+  }
+  Publish(BranchSummaryStarted{});
+  if (!weak.Alive()) {
+    return Ok();
   }
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
   BranchSummaryRequest req{
@@ -3435,12 +3455,26 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         if (!self) {
           return;
         }
-        if (!outcome) {
-          if (outcome.error().code != ErrorCode::kCancelled) {
-            self->last_run_error = outcome.error();
+        auto finish = [&](Result<void> done) {
+          const bool aborted =
+              !done && done.error().code == ErrorCode::kCancelled;
+          if (!done && !aborted) {
+            self->last_run_error = done.error();
           }
-          *sync_result = std::unexpected(std::move(outcome.error()));
-          self->MaybeStartNextQueuedPrompt();
+          BranchSummaryFinished finished{.success = done.has_value(),
+                                         .aborted = aborted};
+          if (!done && !aborted) {
+            finished.error_code = std::string{ErrorCodeName(done.error().code)};
+            finished.error_message = done.error().message;
+          }
+          *sync_result = std::move(done);
+          self->Publish(std::move(finished));
+          if (Impl* live = weak.Get()) {
+            live->MaybeStartNextQueuedPrompt();
+          }
+        };
+        if (!outcome) {
+          finish(std::unexpected(std::move(outcome.error())));
           return;
         }
         auto done_res =
@@ -3455,11 +3489,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
         if (self == nullptr) {
           return;
         }
-        if (!done_res) {
-          self->last_run_error = done_res.error();
-        }
-        *sync_result = std::move(done_res);
-        self->MaybeStartNextQueuedPrompt();
+        finish(std::move(done_res));
       });
   if (!weak.Alive()) {
     return Ok();

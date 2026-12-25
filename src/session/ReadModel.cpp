@@ -372,6 +372,11 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
     next.active_tools.clear();
     next.pending_interactions.clear();
   };
+  auto clear_compacting = [&]() {
+    next.recovery.phase = RecoveryPhase::kIdle;
+    next.recovery.retry_remaining_ms = 0;
+    next.recovery.compaction_reason.clear();
+  };
   auto clear_error = [&]() {
     next.last_error_code.clear();
     next.last_error_message.clear();
@@ -423,10 +428,12 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
               }
             }
             if (std::holds_alternative<CompactionBoundaryRecord>(v.record)) {
-              next.recovery.phase = RecoveryPhase::kIdle;
-              next.recovery.retry_remaining_ms = 0;
+              clear_compacting();
               next.recovery.error_code.clear();
               ++next.recovery.compaction_count;
+            }
+            if (std::holds_alternative<UserBashRecord>(v.record)) {
+              next.user_bash.reset();
             }
           },
           [&](const ToolStarted& v) {
@@ -461,8 +468,17 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             rm_detail::AppendRecord(next, v.record_id, v.parent_id, v.record,
                                     v.timestamp, v.turn_id);
           },
+          [&](const UserBashStarted& v) {
+            next.user_bash =
+                ReadUserBash{.command = v.command,
+                             .exclude_from_context = v.exclude_from_context};
+          },
           [](const UserBashOutputDelta&) {},
-          [](const UserBashFinished&) {},
+          [&](const UserBashFinished&) { next.user_bash.reset(); },
+          [&](const BranchSummaryStarted&) { next.summarizing_branch = true; },
+          [&](const BranchSummaryFinished&) {
+            next.summarizing_branch = false;
+          },
           [&](const BranchSwitched& v) {
             rm_detail::ApplyBranchSwitched(next, v);
           },
@@ -490,6 +506,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           },
           [&](const CompactionStarted& v) {
             next.recovery.phase = RecoveryPhase::kCompacting;
+            next.recovery.compaction_reason = v.reason;
             next.recovery.retry_remaining_ms = 0;
             next.recovery.error_code = v.error_code;
             next.streaming_text.clear();
@@ -497,13 +514,11 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.streaming_tool_calls.clear();
           },
           [&](const CompactionFinished&) {
-            next.recovery.phase = RecoveryPhase::kIdle;
-            next.recovery.retry_remaining_ms = 0;
+            clear_compacting();
             next.recovery.error_code.clear();
           },
           [&](const CompactionCompleted&) {
-            next.recovery.phase = RecoveryPhase::kIdle;
-            next.recovery.retry_remaining_ms = 0;
+            clear_compacting();
             next.recovery.error_code.clear();
           },
           [&](const SessionSettingsChanged& v) {
@@ -534,8 +549,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.last_prompt_dropped = v.prompt_dropped;
             clear_transient();
             next.interrupt_requested = false;
-            next.recovery.phase = RecoveryPhase::kIdle;
-            next.recovery.retry_remaining_ms = 0;
+            clear_compacting();
             next.last_outcome = v.outcome;
             if (v.outcome == RunOutcome::kError) {
               next.last_error_code = v.error_code;
@@ -573,6 +587,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             clear_transient();
             next.recovery = ReadRecoveryState{};
             next.recovery.compaction_count = v.compaction_count;
+            next.user_bash.reset();
+            next.summarizing_branch = false;
             next.queued_prompts.clear();
             next.interrupt_requested = false;
             next.last_outcome = RunOutcome::kCompleted;
@@ -637,8 +653,9 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.status = SessionStatus::kClosed;
             next.active_turn_id.clear();
             clear_transient();
-            next.recovery.phase = RecoveryPhase::kIdle;
-            next.recovery.retry_remaining_ms = 0;
+            clear_compacting();
+            next.user_bash.reset();
+            next.summarizing_branch = false;
           },
       },
       patch.payload);

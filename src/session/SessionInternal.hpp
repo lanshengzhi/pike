@@ -787,6 +787,8 @@ struct SessionCoordinator::Impl {
   pike::ActiveTaskSlot active_user_bash{};
   pike::ActiveTaskSlot active_compact{};
   pike::ActiveTaskSlot active_branch_summary{};
+  // Cancels a running branch summary and publishes its end.
+  void AbortBranchSummary();
   pike::ActiveTaskSlot active_reload{};
   pike::ActiveTaskSlot active_mcp{};
   pike::ActiveTaskSlot active_reconcile{};

@@ -1337,7 +1337,10 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::RecoveryRetryCountdown>) {
               return true;
             } else if constexpr (
+                std::is_same_v<T, pike::session::UserBashStarted> ||
                 std::is_same_v<T, pike::session::UserBashFinished> ||
+                std::is_same_v<T, pike::session::BranchSummaryStarted> ||
+                std::is_same_v<T, pike::session::BranchSummaryFinished> ||
                 std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
                 std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
                 std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
