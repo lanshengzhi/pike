@@ -2,6 +2,7 @@
 
 #include "DifferentialRenderer.hpp"
 #include "Keybindings.hpp"
+#include "OperatorPrompt.hpp"
 #include "OverlayEngine.hpp"
 #include "TerminalInput.hpp"
 #include "Theme.hpp"
@@ -61,9 +62,7 @@ class ApprovalPrompt {
   std::size_t selected_{0};
   bool writing_feedback_{false};
   overlay_storage::TextInputState feedback_{};
-  // First visible line of the request, and how far a page key moves it.
-  int scroll_{0};
-  int page_{1};
+  ScrollingText scroll_{};
 };
 
 }  // namespace pike::tui::detail

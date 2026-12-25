@@ -1581,7 +1581,7 @@ void TuiController::HandleEditorKey(const InputEvent& event,
 }
 
 void TuiController::OnKey(const InputEvent& event) {
-  if (approval_.IsOpen() || overlays_.IsModalOpen()) {
+  if (PromptShown() || overlays_.IsModalOpen()) {
     jump_mode_ = JumpMode::kNone;
   } else if (jump_mode_ != JumpMode::kNone) {
     const JumpMode mode = std::exchange(jump_mode_, JumpMode::kNone);
@@ -1644,7 +1644,7 @@ void TuiController::DispatchKey(const InputEvent& event,
     last_escape_at_.reset();
     return HandleCtrlC();
   }
-  if (approval_.IsOpen()) return HandleApprovalKey(event, key_id);
+  if (PromptShown()) return HandlePromptKey(event, key_id);
   if (overlays_.IsOpen() && HandleOverlayKeyEvent(event, key_id)) {
     last_escape_at_.reset();
     return;
@@ -1658,15 +1658,17 @@ void TuiController::DispatchKey(const InputEvent& event,
   HandleEditorKey(event, key_id);
 }
 
-void TuiController::HandleApprovalKey(const InputEvent& event,
-                                      std::string_view key_id) {
+void TuiController::HandlePromptKey(const InputEvent& event,
+                                    std::string_view key_id) {
   last_escape_at_.reset();
   if (keybindings_.MatchesKeyId(key_id, "app.tools.expand") ||
       keybindings_.MatchesKeyId(key_id, "app.suspend")) {
     (void)HandleAppShortcutKey(key_id);
     return;
   }
-  if (auto answer = approval_.HandleKey(event, key_id, keybindings_)) {
+  if (auto answer = approval_.IsOpen()
+                        ? approval_.HandleKey(event, key_id, keybindings_)
+                        : question_.HandleKey(event, key_id, keybindings_)) {
     return SubmitCmdAndRender(std::move(*answer));
   }
   Render();
@@ -2371,6 +2373,7 @@ void TuiController::SyncActivity() {
 
   if (exit_requested_) return;
   if (approval_.Follow(base_)) port_.Notify("pike: waiting for approval");
+  if (question_.Follow(base_)) port_.Notify("pike: waiting for an answer");
   const ProgramStatus program = ActivityProgramStatus(
       activity, base_, resting_program_status_,
       pending_oauth_ ? "MCP OAuth (" + pending_oauth_->server + ")"
@@ -2717,10 +2720,13 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   editor_wrap_width_ = layout_w;
 
   AppendQueuedPrompts(dock, width);
-  if (approval_.IsOpen()) {
+  if (PromptShown()) {
     dock.push_back(BuildActivityBorder(ThemeToken::kWarning, width, 0));
-    auto lines =
-        approval_.Render(theme_, keybindings_, content_w, rows, cursor_out);
+    auto lines = approval_.IsOpen()
+                     ? approval_.Render(theme_, keybindings_, content_w, rows,
+                                        cursor_out)
+                     : question_.Render(theme_, keybindings_, content_w, rows,
+                                        cursor_out);
     if (cursor_out.visible) {
       cursor_out.row += static_cast<int>(dock.size());
       cursor_out.col += pad_x;

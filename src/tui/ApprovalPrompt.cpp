@@ -22,31 +22,7 @@ namespace {
 using pike::tools::ToolApprovalDecisionKind;
 using pike::tools::ToolApprovalRequest;
 
-using Lines = std::vector<std::string>;
-
-// Wraps untrusted text behind `label`, which is ours. Every further line is
-// indented by `indent`, so the text cannot pass for a line of the prompt.
-void AppendUntrusted(Lines& out, const Theme& theme, std::string_view label,
-                     std::string_view text, int width, int indent = 2,
-                     ThemeToken color = ThemeToken::kText) {
-  constexpr int kMinTextWidth = 8;
-  std::string head = theme.Fg(ThemeToken::kMuted, label);
-  int first_width = width - VisibleWidth(label);
-  if (first_width < kMinTextWidth) {
-    for (auto& line : WrapAnsiText(head, width)) out.push_back(std::move(line));
-    head.assign(static_cast<std::size_t>(indent), ' ');
-    first_width = width - indent;
-  }
-  const std::string hanging(static_cast<std::size_t>(indent), ' ');
-  const int text_width = std::max(1, std::min(first_width, width - indent));
-  bool first = true;
-  for (const auto& line : WrapAnsiText(
-           RevealUntrusted(text, /*keep_newlines=*/true), text_width)) {
-    out.push_back((first ? head : hanging) + theme.Fg(color, line));
-    first = false;
-  }
-  if (first) out.push_back(head);
-}
+using Lines = PromptLines;
 
 // Indented below their own heading, so that no argument name looks like one of
 // the prompt's labels.
@@ -107,12 +83,8 @@ Lines DescribeRequest(const ToolApprovalRequest& request, const Theme& theme,
 }  // namespace
 
 bool ApprovalPrompt::Follow(const pike::session::ReadModelBase& base) {
-  const pike::session::PendingInteraction* open = nullptr;
-  if (!base.pending_interactions.empty() &&
-      std::holds_alternative<pike::session::ToolApprovalInteraction>(
-          base.pending_interactions.front().payload)) {
-    open = &base.pending_interactions.front();
-  }
+  const auto* open =
+      OpenInteraction<pike::session::ToolApprovalInteraction>(base);
   if (open == nullptr) {
     if (IsOpen()) Close();
     return false;
@@ -144,11 +116,8 @@ std::optional<pike::session::ResolveInteraction> ApprovalPrompt::HandleKey(
     const KeybindingsManager& keys) {
   const bool confirm = keys.MatchesKeyId(key_id, "tui.select.confirm");
   const bool cancel = keys.MatchesKeyId(key_id, "tui.select.cancel");
-  if (keys.MatchesKeyId(key_id, "tui.select.page_up")) {
-    scroll_ -= page_;  // Render clamps it.
-  } else if (keys.MatchesKeyId(key_id, "tui.select.page_down")) {
-    scroll_ += page_;
-  } else if (writing_feedback_) {
+  if (scroll_.HandleKey(key_id, keys)) return std::nullopt;
+  if (writing_feedback_) {
     if (confirm) {
       return Answer(ToolApprovalDecisionKind::kDecline,
                     std::string{pike::TrimAscii(feedback_.value)});
@@ -205,18 +174,9 @@ std::vector<std::string> ApprovalPrompt::Render(const Theme& theme,
 
   std::vector<std::string> answer;
   if (writing_feedback_) {
-    // Keep the end of a long line visible: that is where the typing is.
-    const std::string prefix = "feedback: ";
-    std::string text = DisplayTextInput(feedback_);
-    const int room = std::max(1, width - VisibleWidth(prefix) - 1);
-    if (const int w = VisibleWidth(text); w > room) {
-      text = SliceByColumn(text, w - room, w).text;
-    }
-    cursor = {.visible = true,
-              .row = 0,
-              .col = VisibleWidth(prefix) + VisibleWidth(text)};
-    answer.push_back(theme.Fg(ThemeToken::kAccent, prefix) + text +
-                     theme.Inverse(" "));
+    answer.push_back(
+        RenderInputLine(theme, theme.Fg(ThemeToken::kAccent, "feedback: "),
+                        DisplayTextInput(feedback_), width, cursor));
     answer.push_back(theme.Dim(TruncateToWidth(
         KeyLabel(&keys, "tui.select.confirm", "Enter") + " declines, " +
             KeyLabel(&keys, "tui.select.cancel", "Esc") + " goes back",
@@ -238,24 +198,8 @@ std::vector<std::string> ApprovalPrompt::Render(const Theme& theme,
       (request_.nested_in_codemode ? " (called by a script)?" : "?");
   out.push_back(theme.Bold(TruncateToWidth(title, width)));
 
-  const int total = static_cast<int>(body.size());
-  const int room = std::max(1, rows / 2 - 3 - static_cast<int>(answer.size()));
-  const int shown = total <= room ? total : std::max(1, room - 1);
-  page_ = shown;
-  scroll_ = std::clamp(scroll_, 0, total - shown);
-  out.insert(out.end(), body.begin() + scroll_, body.begin() + scroll_ + shown);
-  if (shown < total) {
-    out.push_back(
-        theme.Fg(ThemeToken::kWarning,
-                 TruncateToWidth(
-                     std::to_string(total - shown) + " lines hidden (" +
-                         std::to_string(scroll_) + " above, " +
-                         std::to_string(total - shown - scroll_) + " below), " +
-                         KeyLabel(&keys, "tui.select.page_up", "PageUp") + "/" +
-                         KeyLabel(&keys, "tui.select.page_down", "PageDown") +
-                         " to scroll",
-                     width)));
-  }
+  scroll_.Append(out, body, rows / 2 - 3 - static_cast<int>(answer.size()),
+                 width, theme, keys);
   if (cursor.visible) cursor.row = static_cast<int>(out.size());
   out.insert(out.end(), answer.begin(), answer.end());
   return out;

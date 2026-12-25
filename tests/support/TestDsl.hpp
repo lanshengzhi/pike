@@ -1946,7 +1946,7 @@ struct TuiHarness {
     if (o.runtime.spec.config_dir.empty())
       o.runtime.spec.config_dir = config_dir.Path();
     o.runtime.spec.project_trust_override = true;
-    o.runtime.spec.no_mcp = true;
+    o.runtime.spec.no_mcp = o.runtime.spec.explicit_mcp_servers.empty();
     o.runtime.spec.offline = offline;
     o.runtime.has_ui = true;
   }

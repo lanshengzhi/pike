@@ -1,5 +1,6 @@
 #include "TerminalSanitize.hpp"
 
+#include "TextLayout.hpp"
 #include "Unicode.hpp"
 
 #include <cstddef>
@@ -202,7 +203,9 @@ std::string RevealUntrusted(std::string_view text, bool keep_newlines) {
     const auto byte = static_cast<unsigned char>(text[at]);
     if (byte < 0x80) {
       const bool shown = IsTextByte(byte) && (byte != '\n' || keep_newlines);
-      if (shown) {
+      if (byte == '\t') {
+        out += ExpandTabs("\t");
+      } else if (shown) {
         out.push_back(text[at]);
       } else {
         out += std::format("\\x{:02x}", byte);
