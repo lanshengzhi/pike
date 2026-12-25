@@ -37,7 +37,9 @@ struct CallContext {
   ReadExecutionOptions read_options{};
   // The `codemode` call that issued a script's call.
   std::string parent_call_id{};
-  std::function<void(bool waiting)> on_approval_wait{};
+  // Told when the call starts and stops waiting for the operator, be it for an
+  // approval or for the answer to an MCP server's question.
+  std::function<void(bool waiting)> on_operator_wait{};
   const std::map<std::string, std::string>* codemode_store{nullptr};
   // Cancelled once another call in the batch was declined. A call that has not
   // begun to run is then skipped; one already running is left alone.
