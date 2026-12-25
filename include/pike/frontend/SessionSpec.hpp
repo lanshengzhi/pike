@@ -86,8 +86,9 @@ struct SessionSpec {
   // Lifecycle Hooks immutable creation settings: `no_hooks` disables all
   // hooks (takes precedence over `hooks_config_path`); non-empty
   // `hooks_config_path` selects an explicit hooks.json replacing discovery
-  // and fails session open fast if missing or invalid. Relative
-  // `hooks_config_path` is normalized by `ResolvePathsForWire()`.
+  // and fails session open fast if missing or invalid. Frontends must set an
+  // absolute path: a relative one would resolve against the session's `cwd`,
+  // which may be an untrusted repo.
   bool no_hooks{false};
   std::string hooks_config_path{};
   bool no_context_files{false};

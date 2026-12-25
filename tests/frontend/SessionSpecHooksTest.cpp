@@ -146,13 +146,13 @@ TEST_CASE("SessionSpec hooks: CheckSessionReuseCompatibility rejects drift") {
     CHECK(st.error().code == ErrorCode::kInvalidArgument);
   }
 
-  SUBCASE("relative vs absolute same file does not false-drift") {
+  SUBCASE("unnormalized path to the same file does not false-drift") {
     SessionSpec abs_spec = created;
     abs_spec.hooks_config_path = ws + "/hooks-local.json";
     abs_spec.no_hooks = false;
-    SessionSpec rel_spec = abs_spec;
-    rel_spec.hooks_config_path = "./hooks-local.json";
-    CHECK(
-        CheckSessionReuseCompatibility(abs_spec, rel_spec, target).has_value());
+    SessionSpec dotted_spec = abs_spec;
+    dotted_spec.hooks_config_path = ws + "/./hooks-local.json";
+    CHECK(CheckSessionReuseCompatibility(abs_spec, dotted_spec, target)
+              .has_value());
   }
 }
