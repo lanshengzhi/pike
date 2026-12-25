@@ -772,7 +772,7 @@ struct SessionCoordinator::Impl::McpRuntime {
   explicit McpRuntime(SessionCoordinator::Impl& owner_ref)
       : owner(owner_ref),
         explicit_servers(owner_ref.config.mcp.explicit_servers) {
-    if (owner.config.allow_interactions) {
+    if (owner.config.allow_interactions && owner.config.mcp.elicitation) {
       const auto coord_weak = owner.lifetime.Weak();
       on_elicitation = [coord_weak](
                            pike::tools::McpElicitationRequest req,
