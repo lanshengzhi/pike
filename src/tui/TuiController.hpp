@@ -6,6 +6,7 @@
 #include "Keybindings.hpp"
 #include "OverlayEngine.hpp"
 #include "PromptEditor.hpp"
+#include "SessionActivity.hpp"
 #include "TerminalCapabilities.hpp"
 #include "TerminalInput.hpp"
 #include "Theme.hpp"
@@ -128,6 +129,11 @@ class TuiController final {
     std::string fallback_cwd{};
     std::string session_dir{};
   };
+  // An MCP server the operator has yet to authorize.
+  struct PendingOAuth {
+    std::string server{};
+    std::string status{};
+  };
   struct PromptJumpCursor {
     int scroll_top{-1};
     std::size_t prompt_index{0};
@@ -151,7 +157,6 @@ class TuiController final {
   [[nodiscard]] std::string EffectiveCwd() const;
   [[nodiscard]] ThemeAppearance CurrentTerminalAppearance() const noexcept;
   [[nodiscard]] bool HasZeroReadyProviders() const noexcept;
-  [[nodiscard]] bool WantTerminalProgress() const noexcept;
   void CancelTimersAndOps(bool include_flash) noexcept;
   void ResetClipboardState() noexcept;
   void ApplySettingsAndResources(bool is_reload);
@@ -207,11 +212,13 @@ class TuiController final {
   void RequestExit(int code);
 
   void UpdateWindowTitle();
-  void SyncTerminalProgress();
+  [[nodiscard]] SessionActivity Activity() const;
+  // Brings every status indicator in line with Activity(). Call it after
+  // anything Activity() depends on changes; OnEvent does so for each patch.
+  void SyncActivity();
+  void SetKeepAwake(bool active);
   void ScheduleTerminalProgressKeepalive();
-  [[nodiscard]] ProgramStatus ComputeProgramStatus() const;
-  void UpdateProgramStatus();
-  void ClearOAuthBlocked();
+  void ClearPendingOAuth();
   void SetPersistentStatus(std::string message,
                            StatusKind kind = StatusKind::kPersistent);
   void ReportActionStatus(const pike::Status& status,
@@ -235,9 +242,6 @@ class TuiController final {
   void OnLiveStateStart();
   void OnLiveStateStop() noexcept;
   void OnLiveStateSessionChanged();
-  void OnUserBashStarted(std::string command, bool exclude_from_context);
-  [[nodiscard]] bool HasActiveSpinnerWork() const noexcept;
-  void SyncSpinnerTimer();
   void ScheduleNextSpinnerTick();
 
   // Commands, settings, overlays & providers (implemented in TuiCommands.cpp).
@@ -410,8 +414,8 @@ class TuiController final {
 
   ProgramStatus resting_program_status_{.state = ProgramStatusState::kIdle};
   std::optional<ProgramStatus> last_program_status_report_{};
-  std::optional<std::string> oauth_blocked_server_{};
-  std::optional<std::string> oauth_blocked_message_{};
+  bool keep_awake_{false};
+  std::optional<PendingOAuth> pending_oauth_{};
   std::optional<pike::EventLoop::Deadline> last_ctrl_c_at_{};
   std::optional<pike::EventLoop::Deadline> last_escape_at_{};
 
@@ -422,11 +426,7 @@ class TuiController final {
 
   std::optional<GitStatusWatcher> git_watcher_{};
   std::optional<ThemeFileWatcher> theme_watcher_{};
-  LiveUserBashState live_user_bash_{};
-  std::string compaction_reason_{};
-  bool branch_summarizing_{false};
-  std::optional<std::pair<pike::ErrorCode, std::string>>
-      branch_summary_baseline_err_{};
+  std::string live_user_bash_output_{};
   std::unordered_map<std::string, pike::EventLoop::Deadline>
       active_tool_started_at_{};
   std::optional<PendingMissingCwdResume> pending_missing_cwd_resume_{};
