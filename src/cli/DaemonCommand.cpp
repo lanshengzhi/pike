@@ -402,6 +402,14 @@ pike::Result<pike::frontend::SessionSpec> ResolveRequestSessionSpec(
     PIKE_TRY(pike::json::FromJsonString(req.session_spec->str, spec,
                                         kDaemonDecodePolicy));
   }
+  // Guessing a base directory here could run an untrusted repo's hooks.
+  if (!spec.hooks_config_path.empty() &&
+      !std::filesystem::path{pike::config::ExpandTilde(spec.hooks_config_path)}
+           .is_absolute()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "session_spec.hooks_config_path must be absolute, got '" +
+                          spec.hooks_config_path + "'");
+  }
   if (req.history_projection.has_value()) {
     spec.history_projection = *req.history_projection;
   }
@@ -3888,7 +3896,11 @@ pike::Result<DaemonStartPlan> ParseDaemonStartArgs(
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "Error: --hooks cannot be combined with --no-hooks");
     }
-    plan.options.runtime.spec.hooks_config_path = *hooks_arg;
+    // Sessions open in other directories, so the path is only correct here.
+    // `cwd` stays unset: a default one would clash with every keyed session
+    // opened elsewhere.
+    plan.options.runtime.spec.hooks_config_path =
+        pike::config::ResolvePath(*hooks_arg);
   }
   if (thinking_arg.has_value()) {
     const auto lvl = pike::ai::ParseThinkingLevel(*thinking_arg);
@@ -4020,7 +4032,7 @@ int RunDaemonClientCommand(std::string_view sub,
     if (!key.empty()) req.Field("key", key);
     req.BeginObject("session_spec");
     if (key.empty()) req.Field("session_mode", "in_memory");
-    if (!cwd.empty()) req.Field("cwd", cwd);
+    if (!cwd.empty()) req.Field("cwd", pike::config::ResolvePath(cwd));
     if (!model.empty()) req.Field("model", model);
     req.EndObject();
   }

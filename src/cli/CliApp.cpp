@@ -3,6 +3,7 @@
 #include "CliUtils.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
+#include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/SessionSpec.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -751,7 +752,11 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   cli_app_detail::PopulateSessionOpenFields(o, o.spec);
   if (o.system_prompt_arg)
     o.spec.system_prompt = std::move(*o.system_prompt_arg);
-  if (o.hooks_arg) o.spec.hooks_config_path = std::move(*o.hooks_arg);
+  if (o.hooks_arg) {
+    // An agent task, a resumed session or PIKE_WORKSPACE can put the session in
+    // another directory, so the path is only correct here.
+    o.spec.hooks_config_path = pike::config::ResolvePath(*o.hooks_arg);
+  }
   o.spec.provider = o.provider_arg.value_or("");
   o.spec.api_key = o.api_key_arg.value_or("");
   o.spec.model = o.model_arg.value_or("");
