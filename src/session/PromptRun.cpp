@@ -460,19 +460,13 @@ struct SessionCoordinator::Impl::PromptRun
         .active_protocol = host.ActiveProviderProtocol(),
         .media_notices = media_notices,
     };
-    pike::ai::InferenceRequest req;
-    if (!extra.empty()) {
-      auto staged = host.history.ActiveRecords();
-      staged.insert(staged.end(), extra.begin(), extra.end());
-      req = compiler.Compile({}, staged, host.settings.Effective().model, opts);
-    } else {
-      req = compiler.Compile({}, host.history, host.settings.Effective().model,
-                             opts);
-    }
+    const ActiveWindow window = host.history.ResolveActiveWindow(extra);
+    pike::ai::InferenceRequest req =
+        compiler.Compile({}, window, host.settings.Effective().model, opts);
     req.thinking = host.settings.Effective().thinking;
     const ContextCompaction compaction = Compaction(host);
     const std::size_t est_tokens =
-        std::max(compaction.EstimateContextTokens(host.history, extra, req),
+        std::max(compaction.EstimateContextTokens(window, req),
                  compaction.EstimateRequestTokens(req));
     const auto mask_res = MaskStaleToolOutputs(
         req, compaction.config().observation_masking,
@@ -580,7 +574,7 @@ struct SessionCoordinator::Impl::PromptRun
       co_return pike::Ok();
     }
     const auto staged = CollectStagedRecords();
-    if (!compaction.ShouldCompact(host->history, staged,
+    if (!compaction.ShouldCompact(host->history.ResolveActiveWindow(staged),
                                   BuildTurnRequest(*host, staged))) {
       co_return pike::Ok();
     }

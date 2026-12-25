@@ -970,7 +970,6 @@ TEST_CASE(
            .summary = "daemon-lazy-sum",
            .compacted_record_count = 210,
            .first_kept_record_id = first_kept,
-           .kept_record_count = 6,
            .tokens_before = 80000,
            .provider = "mock",
            .model = "mock-model"},

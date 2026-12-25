@@ -32,10 +32,6 @@ namespace pike::session {
 
 namespace detail {
 
-bool IsCompactionBoundary(const ConversationRecord& record) noexcept {
-  return std::holds_alternative<CompactionBoundaryRecord>(record);
-}
-
 bool IsAbortedOrErrorAssistant(const ConversationRecord& record) noexcept {
   const auto* asst = std::get_if<AssistantTurnRecord>(&record);
   return asst != nullptr &&
@@ -72,76 +68,6 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
           },
       },
       record);
-}
-
-ActiveWindow ResolveActiveWindow(
-    std::span<const LineageEntry> entries) noexcept {
-  const std::size_t count = entries.size();
-  ActiveWindow window{.last_boundary = count, .span_start = 0};
-  for (std::size_t i = count; i > 0; --i) {
-    if (IsCompactionBoundary(*entries[i - 1].record)) {
-      window.last_boundary = i - 1;
-      break;
-    }
-  }
-  if (window.last_boundary == count) {
-    return window;
-  }
-
-  const auto& boundary =
-      std::get<CompactionBoundaryRecord>(*entries[window.last_boundary].record);
-  window.previous_summary = boundary.summary;
-
-  std::size_t kept_start = window.last_boundary;
-  bool resolved = false;
-  if (!boundary.first_kept_record_id.empty()) {
-    if (!entries[window.last_boundary].record_id.empty() &&
-        boundary.first_kept_record_id ==
-            entries[window.last_boundary].record_id) {
-      resolved = true;
-    } else {
-      for (std::size_t i = 0; i < window.last_boundary; ++i) {
-        if (entries[i].record_id == boundary.first_kept_record_id) {
-          kept_start = i;
-          resolved = true;
-          break;
-        }
-      }
-    }
-  }
-  if (!resolved && boundary.kept_record_count > 0 &&
-      boundary.kept_record_count <= window.last_boundary) {
-    kept_start = window.last_boundary - boundary.kept_record_count;
-  }
-
-  std::size_t min_start = 0;
-  for (std::size_t i = window.last_boundary; i > 0; --i) {
-    if (IsCompactionBoundary(*entries[i - 1].record)) {
-      min_start = i;
-      kept_start = std::max(kept_start, min_start);
-      break;
-    }
-  }
-  while (kept_start > min_start && kept_start < window.last_boundary &&
-         IsToolResult(*entries[kept_start].record)) {
-    --kept_start;
-  }
-  window.span_start = kept_start;
-  return window;
-}
-
-std::vector<LineageEntry> CollectLineageEntries(
-    const ConversationHistory& history) {
-  const auto active = history.ActiveLineage();
-  std::vector<LineageEntry> entries;
-  entries.reserve(active.size());
-  for (const HistoryEntry* entry : active) {
-    if (!entry->record) {
-      continue;
-    }
-    entries.push_back({.record_id = entry->id, .record = entry->record.get()});
-  }
-  return entries;
 }
 
 RecoveryConfig NormalizeRecoveryConfig(RecoveryConfig cfg) noexcept {
@@ -660,10 +586,9 @@ std::string ComputePrefixRoutingKey(
   return "pike-p-" + pike::Sha256Hex(canonical).substr(0, 32);
 }
 
-pike::ai::InferenceRequest CompileEntries(
+pike::ai::InferenceRequest CompileWindow(
     std::string_view system_prompt, std::string_view model,
-    std::span<const detail::LineageEntry> entries,
-    const ContextCompiler::Options& options) {
+    const ActiveWindow& window, const ContextCompiler::Options& options) {
   pike::ai::InferenceRequest req;
   req.model.assign(model.data(), model.size());
   req.session_id = options.session_id;
@@ -675,21 +600,19 @@ pike::ai::InferenceRequest CompileEntries(
   });
 
   MediaHydrationState media_state{options};
-  const std::size_t count = entries.size();
-  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
-  const bool has_boundary = window.last_boundary < count;
+  const bool has_boundary = window.boundary != nullptr;
 
   // Replay pre-window prefix records (Session Genesis, section patches,
   // disabled-skill transitions, and tool selection deltas) into the post-
   // compaction base.
-  for (std::size_t i = 0; i < window.span_start; ++i) {
-    prefix_replay.FoldPreWindow(*entries[i].record);
+  for (const ConversationRecord* record : window.before) {
+    prefix_replay.FoldPreWindow(*record);
   }
 
-  req.messages.reserve((has_boundary ? 2U : 0U) + (count - window.span_start));
+  req.messages.reserve((has_boundary ? 2U : 0U) + window.records.size());
   if (has_boundary) {
     pike::ai::ModelMessage summary =
-        CompileRecord(*entries[window.last_boundary].record, media_state);
+        CompileRecord(*window.boundary, media_state);
     if (const std::string reminder = prefix_replay.PostCompactionReminder();
         !reminder.empty()) {
       summary.content +=
@@ -699,8 +622,8 @@ pike::ai::InferenceRequest CompileEntries(
   }
 
   bool saw_elided_assistant = false;
-  for (std::size_t i = window.span_start; i < count; ++i) {
-    const ConversationRecord& rec = *entries[i].record;
+  for (const ActiveWindow::Entry& entry : window.records) {
+    const ConversationRecord& rec = *entry.record;
     prefix_replay.StepInWindow(rec, req.messages.size(), req);
     if (!detail::IsVisibleContent(rec)) {
       if (detail::IsAbortedOrErrorAssistant(rec)) {
@@ -1165,7 +1088,6 @@ std::optional<pike::ai::TokenUsage> CombineTokenUsage(
 
 struct CompactionPlan {
   std::size_t compacted_record_count{0};
-  std::size_t kept_record_count{0};
   std::string first_kept_record_id{};
   std::int64_t tokens_before{0};
   std::string transcript_digest{};
@@ -1482,13 +1404,11 @@ std::size_t EstimateRecordTokens(const ConversationRecord& record) {
 }
 
 std::optional<std::size_t> EstimateAnchoredContextTokens(
-    std::span<const detail::LineageEntry> entries,
-    const detail::ActiveWindow& window) {
+    const ActiveWindow& window) {
+  const auto& entries = window.records;
   const std::size_t count = entries.size();
-  const std::size_t usage_floor = window.last_boundary < count
-                                      ? (window.last_boundary + 1)
-                                      : window.span_start;
-  for (std::size_t i = count; i > usage_floor; --i) {
+  // Usage reported before the boundary measured the context it replaced.
+  for (std::size_t i = count; i > window.kept_count; --i) {
     const auto* asst = std::get_if<AssistantTurnRecord>(entries[i - 1].record);
     if (!asst || !asst->usage || asst->stop_reason == "aborted" ||
         asst->stop_reason == "error") {
@@ -1600,12 +1520,12 @@ std::string AssembleBoundedDigest(std::span<const std::string> rendered,
 }
 
 std::size_t ChooseCutPoint(const CompactionConfig& config,
-                           std::span<const detail::LineageEntry> entries,
-                           std::size_t span_start, bool force) {
+                           std::span<const ActiveWindow::Entry> entries,
+                           bool force) {
   const std::size_t count = entries.size();
   std::vector<std::size_t> cut_points;
-  cut_points.reserve(count - span_start);
-  for (std::size_t i = span_start; i < count; ++i) {
+  cut_points.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
     const ConversationRecord& rec = *entries[i].record;
     if (detail::IsVisibleContent(rec) && !detail::IsToolResult(rec)) {
       cut_points.push_back(i);
@@ -1615,7 +1535,7 @@ std::size_t ChooseCutPoint(const CompactionConfig& config,
     return count;
   }
   std::size_t accumulated = 0;
-  for (std::size_t i = count; i > span_start; --i) {
+  for (std::size_t i = count; i > 0; --i) {
     const ConversationRecord& rec = *entries[i - 1].record;
     if (!detail::IsVisibleContent(rec)) {
       continue;
@@ -1627,12 +1547,12 @@ std::size_t ChooseCutPoint(const CompactionConfig& config,
       return it != cut_points.end() ? *it : cut_points.back();
     }
   }
-  return force ? count : span_start;
+  return force ? count : 0;
 }
 
 std::vector<std::string> RenderVisibleRange(
     const CompactionConfig& config,
-    std::span<const detail::LineageEntry> entries, std::size_t begin,
+    std::span<const ActiveWindow::Entry> entries, std::size_t begin,
     std::size_t end) {
   std::vector<std::string> out;
   if (end <= begin) return out;
@@ -1652,14 +1572,13 @@ struct SplitCut {
   bool is_split_turn{false};
 };
 
-SplitCut ResolveSplitTurnCut(std::span<const detail::LineageEntry> entries,
-                             const detail::ActiveWindow& window,
-                             std::size_t cut) {
+SplitCut ResolveSplitTurnCut(const ActiveWindow& window, std::size_t cut) {
+  const auto& entries = window.records;
   const std::size_t count = entries.size();
   std::size_t turn_start = cut;
   bool is_split_turn = false;
   if (cut < count && !StartsTurn(*entries[cut].record)) {
-    for (std::size_t i = cut; i > window.span_start; --i) {
+    for (std::size_t i = cut; i > 0; --i) {
       const ConversationRecord& rec = *entries[i - 1].record;
       if (detail::IsVisibleContent(rec) && StartsTurn(rec)) {
         turn_start = i - 1;
@@ -1673,8 +1592,7 @@ SplitCut ResolveSplitTurnCut(std::span<const detail::LineageEntry> entries,
   // reply and avoids a redundant second LLM call). Multi-step turns (with tool
   // calls / intermediate records before `cut`) still split cleanly into two
   // summarization passes.
-  if (is_split_turn && turn_start > window.span_start &&
-      (window.last_boundary >= count || turn_start > window.last_boundary)) {
+  if (is_split_turn && turn_start > 0 && turn_start >= window.kept_count) {
     std::size_t prefix_visible = 0;
     for (std::size_t i = turn_start; i < cut; ++i) {
       if (detail::IsVisibleContent(*entries[i].record)) {
@@ -1682,7 +1600,7 @@ SplitCut ResolveSplitTurnCut(std::span<const detail::LineageEntry> entries,
       }
     }
     bool has_prior_visible = false;
-    for (std::size_t i = window.span_start; i < turn_start; ++i) {
+    for (std::size_t i = 0; i < turn_start; ++i) {
       if (detail::IsVisibleContent(*entries[i].record)) {
         has_prior_visible = true;
         break;
@@ -1697,24 +1615,23 @@ SplitCut ResolveSplitTurnCut(std::span<const detail::LineageEntry> entries,
 }
 
 Result<std::optional<CompactionPlan>> BuildCompactionPlan(
-    const CompactionConfig& config, const ConversationHistory& history,
+    const CompactionConfig& config, const ActiveWindow& window,
     const CompactionRequest& request) {
-  const auto entries = detail::CollectLineageEntries(history);
+  const auto& entries = window.records;
   const std::size_t count = entries.size();
   if (count == 0) {
     return std::optional<CompactionPlan>{std::nullopt};
   }
-  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
-  std::size_t cut =
-      ChooseCutPoint(config, entries, window.span_start, request.force);
-  if (cut <= window.span_start) {
+  std::size_t cut = ChooseCutPoint(config, entries, request.force);
+  if (cut == 0) {
     if (!request.force) {
       return std::optional<CompactionPlan>{std::nullopt};
     }
     cut = count;
   }
-  if (window.last_boundary < count && cut <= window.last_boundary) {
-    cut = window.last_boundary + 1;
+  // Records the last compaction kept are not kept again.
+  if (cut < window.kept_count) {
+    cut = window.kept_count;
     while (cut < count && (!detail::IsVisibleContent(*entries[cut].record) ||
                            detail::IsToolResult(*entries[cut].record))) {
       ++cut;
@@ -1722,12 +1639,12 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
   }
 
   auto [resolved_cut, turn_start, is_split_turn] =
-      ResolveSplitTurnCut(entries, window, cut);
+      ResolveSplitTurnCut(window, cut);
   cut = resolved_cut;
 
   const std::size_t history_end = is_split_turn ? turn_start : cut;
   std::vector<std::string> history_rendered =
-      RenderVisibleRange(config, entries, window.span_start, history_end);
+      RenderVisibleRange(config, entries, 0, history_end);
   std::vector<std::string> turn_prefix_rendered =
       is_split_turn ? RenderVisibleRange(config, entries, turn_start, cut)
                     : std::vector<std::string>{};
@@ -1742,39 +1659,37 @@ Result<std::optional<CompactionPlan>> BuildCompactionPlan(
     // noop.
     cut = count;
     is_split_turn = false;
-    history_rendered =
-        RenderVisibleRange(config, entries, window.span_start, cut);
+    history_rendered = RenderVisibleRange(config, entries, 0, cut);
     if (history_rendered.empty()) {
       return std::optional<CompactionPlan>{std::nullopt};
     }
   }
 
   FileOperations file_ops;
-  if (window.last_boundary < count) {
-    ExtractFileOpsFromRecord(*entries[window.last_boundary].record, file_ops);
+  if (window.boundary != nullptr) {
+    ExtractFileOpsFromRecord(*window.boundary, file_ops);
   }
-  for (std::size_t i = window.span_start; i < cut; ++i) {
+  for (std::size_t i = 0; i < cut; ++i) {
     ExtractFileOpsFromRecord(*entries[i].record, file_ops);
   }
 
   CompactionPlan plan;
   plan.compacted_record_count =
       history_rendered.size() + turn_prefix_rendered.size();
-  plan.kept_record_count = count - cut;
-  if (const auto anchored = EstimateAnchoredContextTokens(entries, window)) {
+  if (const auto anchored = EstimateAnchoredContextTokens(window)) {
     plan.tokens_before = static_cast<std::int64_t>(*anchored);
   } else {
     const ContextCompiler compiler;
     plan.tokens_before = static_cast<std::int64_t>(EstimateRequestTokensImpl(
-        compiler.Compile(request.system_prompt, history, request.model,
+        compiler.Compile(request.system_prompt, window, request.model,
                          {.fallback_tools = request.fallback_tools})));
   }
-  if (window.last_boundary < cut) {
-    plan.previous_summary = std::string{window.previous_summary};
+  if (window.boundary != nullptr) {
+    plan.previous_summary = window.boundary->summary;
   }
   plan.custom_instructions = request.custom_instructions;
-  if (cut < count && !entries[cut].record_id.empty()) {
-    plan.first_kept_record_id = std::string{entries[cut].record_id};
+  if (cut < count) {
+    plan.first_kept_record_id = std::string{entries[cut].id};
   }
   plan.is_split_turn = is_split_turn && !turn_prefix_rendered.empty();
   plan.max_summary_tokens = ResolveSummaryMaxTokens(config);
@@ -2009,7 +1924,8 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
   if (token.IsCancelled()) {
     co_return Fail(ErrorCode::kCancelled, "compaction cancelled");
   }
-  auto plan_res = BuildCompactionPlan(config, history, request);
+  auto plan_res =
+      BuildCompactionPlan(config, history.ResolveActiveWindow(), request);
   if (!plan_res.has_value()) {
     co_return std::unexpected(std::move(plan_res.error()));
   }
@@ -2084,7 +2000,6 @@ pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
       .summary = std::move(summary),
       .compacted_record_count = plan.compacted_record_count,
       .first_kept_record_id = std::move(plan.first_kept_record_id),
-      .kept_record_count = plan.kept_record_count,
       .tokens_before = plan.tokens_before,
       .usage = std::move(total_usage),
       .details_json = EncodeFileOpsDetailsJson(plan.file_lists),
@@ -2697,25 +2612,9 @@ ObservationMaskingResult MaskStaleToolOutputs(
 // ---- ContextCompiler --------------------------------------------------------
 
 pike::ai::InferenceRequest ContextCompiler::Compile(
-    std::string_view system_prompt, std::span<const ConversationRecord> records,
+    std::string_view system_prompt, const ActiveWindow& window,
     std::string_view model, const Options& options) const {
-  std::vector<detail::LineageEntry> entries;
-  entries.reserve(records.size());
-  for (const ConversationRecord& rec : records) {
-    entries.push_back({.record_id = {}, .record = &rec});
-  }
-  return ctx_detail::CompileEntries(system_prompt, model, entries, options);
-}
-
-pike::ai::InferenceRequest ContextCompiler::Compile(
-    std::string_view system_prompt, const ConversationHistory& history,
-    std::string_view model, const Options& options) const {
-  Options effective = options;
-  if (effective.session_id.empty() && !history.session_id().empty()) {
-    effective.session_id = std::string{history.session_id()};
-  }
-  return ctx_detail::CompileEntries(
-      system_prompt, model, detail::CollectLineageEntries(history), effective);
+  return ctx_detail::CompileWindow(system_prompt, model, window, options);
 }
 
 // ---- ContextCompaction ------------------------------------------------------
@@ -2750,17 +2649,9 @@ std::size_t ContextCompaction::EstimateRequestTokens(
 }
 
 std::size_t ContextCompaction::EstimateContextTokens(
-    const ConversationHistory& history,
-    std::span<const ConversationRecord> trailing_records,
+    const ActiveWindow& window,
     const pike::ai::InferenceRequest& fallback_request) const {
-  auto entries = detail::CollectLineageEntries(history);
-  entries.reserve(entries.size() + trailing_records.size());
-  for (const ConversationRecord& rec : trailing_records) {
-    entries.push_back({.record_id = {}, .record = &rec});
-  }
-  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
-  if (const auto anchored =
-          ctx_detail::EstimateAnchoredContextTokens(entries, window)) {
+  if (const auto anchored = ctx_detail::EstimateAnchoredContextTokens(window)) {
     return *anchored;
   }
   return EstimateRequestTokens(fallback_request);
@@ -2784,12 +2675,10 @@ bool ContextCompaction::ShouldCompact(
 }
 
 bool ContextCompaction::ShouldCompact(
-    const ConversationHistory& history,
-    std::span<const ConversationRecord> trailing_records,
+    const ActiveWindow& window,
     const pike::ai::InferenceRequest& fallback_request) const {
   return ProactiveEnabled() &&
-         ShouldCompact(EstimateContextTokens(history, trailing_records,
-                                             fallback_request));
+         ShouldCompact(EstimateContextTokens(window, fallback_request));
 }
 
 // ---- RunCompactionCommit ----------------------------------------------------
@@ -2949,17 +2838,13 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
       co_return pike::Fail(pike::ErrorCode::kInvalidArgument,
                            std::move(empty_err));
     }
-    const auto active_entries = detail::CollectLineageEntries(history);
-    std::size_t kept_count = 0;
+    const ActiveWindow window = history.ResolveActiveWindow();
     std::int64_t current_tokens = 0;
-    if (!active_entries.empty()) {
-      const detail::ActiveWindow window =
-          detail::ResolveActiveWindow(active_entries);
-      kept_count = active_entries.size() - window.span_start;
+    if (window.boundary != nullptr || !window.records.empty()) {
       const ContextCompiler compiler;
       current_tokens =
           static_cast<std::int64_t>(compaction.EstimateRequestTokens(
-              compiler.Compile(system_prompt, history, model_name,
+              compiler.Compile(system_prompt, window, model_name,
                                {.fallback_tools = fallback_tools})));
     }
     publish(CompactionCompleted{
@@ -2969,7 +2854,7 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
         .after_tokens = current_tokens,
         .summary = {},
         .compacted_record_count = 0,
-        .kept_record_count = kept_count,
+        .kept_record_count = window.records.size(),
     });
     if (is_active && !is_active()) {
       co_return false;
@@ -2987,7 +2872,6 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
 
   CompactionBoundaryRecord rec = std::move(*boundary_value);
   const std::size_t compacted_count = rec.compacted_record_count;
-  const std::size_t kept_count = rec.kept_record_count;
   CompactionFinished finished{
       .reason = reason,
       .success = true,
@@ -3010,10 +2894,12 @@ pike::Task<pike::Result<bool>> RunCompactionCommit(
     co_return std::unexpected(committed.error());
   }
 
+  const ActiveWindow window = history.ResolveActiveWindow();
+  const std::size_t kept_count = window.kept_count;
   const ContextCompiler compiler;
   const std::int64_t after_tokens =
       static_cast<std::int64_t>(compaction.EstimateRequestTokens(
-          compiler.Compile(system_prompt, history, model_name,
+          compiler.Compile(system_prompt, window, model_name,
                            {.fallback_tools = fallback_tools})));
   finished.estimated_tokens_after = after_tokens;
   publish(CompactionCompleted{

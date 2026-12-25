@@ -900,7 +900,7 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
     w.BeginArray("labels");
     w.EndArray();
   } else if (projection == pike::frontend::HistoryProjection::kActiveWindow) {
-    const auto window = pike::session::ActiveContextRecords(snap);
+    const auto window = pike::session::ActiveWindowRecords(snap);
     w.BeginArray("lineage");
     for (const pike::session::ReadRecord* r : window) {
       w.Elem(r->id);

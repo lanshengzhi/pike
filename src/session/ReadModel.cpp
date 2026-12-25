@@ -692,7 +692,7 @@ bool ActiveBranchHasTurn(const ReadModelBase& base, std::string_view turn_id) {
   });
 }
 
-std::vector<const ReadRecord*> ActiveContextRecords(const ReadModelBase& base) {
+std::vector<const ReadRecord*> ActiveWindowRecords(const ReadModelBase& base) {
   std::vector<const ReadRecord*> lineage;
   const bool dense_lineage =
       base.lineage.size() == base.records.size() &&
@@ -708,29 +708,27 @@ std::vector<const ReadRecord*> ActiveContextRecords(const ReadModelBase& base) {
   } else {
     lineage = ActiveLineageRecords(base);
   }
-  std::vector<detail::LineageEntry> entries;
-  entries.reserve(lineage.size());
-  for (const ReadRecord* rec : lineage) {
-    if (!rec->record) {
-      continue;
-    }
-    entries.push_back({.record_id = rec->id, .record = rec->record.get()});
-  }
-  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
-  if (window.last_boundary == lineage.size()) {
+  const detail::ActiveWindowSpan window = detail::LocateActiveWindow(
+      lineage.size(),
+      [&](std::size_t i) { return std::string_view{lineage[i]->id}; },
+      [&](std::size_t i) {
+        return lineage[i]->record ? detail::FirstKeptId(*lineage[i]->record)
+                                  : std::nullopt;
+      });
+  if (!window.boundary) {
     return lineage;
   }
 
   std::vector<const ReadRecord*> out;
-  out.reserve((lineage.size() - window.span_start) + 1U);
-  out.push_back(lineage[window.last_boundary]);
-  for (std::size_t i = window.span_start; i < lineage.size(); ++i) {
+  out.reserve((lineage.size() - window.start) + 1U);
+  out.push_back(lineage[*window.boundary]);
+  for (std::size_t i = window.start; i < lineage.size(); ++i) {
     const ReadRecord* rec = lineage[i];
     if (!rec->record ||
         std::holds_alternative<CompactionBoundaryRecord>(*rec->record)) {
       continue;
     }
-    if (i < window.last_boundary &&
+    if (i < *window.boundary &&
         std::holds_alternative<SessionGenesisRecord>(*rec->record)) {
       continue;
     }

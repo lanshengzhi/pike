@@ -1751,18 +1751,6 @@ Lineage ConversationHistory::LineageIds() const {
   return ids;
 }
 
-std::vector<ConversationRecord> ConversationHistory::ActiveRecords() const {
-  const auto active = ActiveLineage();
-  std::vector<ConversationRecord> records;
-  records.reserve(active.size());
-  for (const HistoryEntry* e : active) {
-    if (e->record) {
-      records.push_back(*e->record);
-    }
-  }
-  return records;
-}
-
 std::vector<const ConversationRecord*> ConversationHistory::ActiveRecordRefs()
     const {
   std::vector<const ConversationRecord*> records;

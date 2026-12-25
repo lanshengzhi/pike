@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/session/internal/InteractionQueue.hpp"
+#include "ActiveWindow.hpp"
 #include "SessionMedia.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelRuntime.hpp"
@@ -170,27 +171,10 @@ HydrateDeferredEntriesFromJsonlFile(
     std::span<const SessionSnapshot> snapshots, std::string_view query,
     std::size_t limit);
 
-struct LineageEntry {
-  std::string_view record_id{};
-  const ConversationRecord* record{nullptr};
-};
-
-struct ActiveWindow {
-  std::size_t last_boundary{0};
-  std::size_t span_start{0};
-  std::string_view previous_summary{};
-};
-
-[[nodiscard]] bool IsCompactionBoundary(
-    const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsAbortedOrErrorAssistant(
     const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsToolResult(const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsVisibleContent(const ConversationRecord& record) noexcept;
-[[nodiscard]] ActiveWindow ResolveActiveWindow(
-    std::span<const LineageEntry> entries) noexcept;
-[[nodiscard]] std::vector<LineageEntry> CollectLineageEntries(
-    const ConversationHistory& history);
 
 [[nodiscard]] inline std::int64_t CalculateContextTokens(
     const pike::ai::TokenUsage& u) noexcept {
@@ -380,8 +364,10 @@ class ConversationHistory {
   [[nodiscard]] std::vector<const HistoryEntry*> ActiveLineage() const;
   [[nodiscard]] std::vector<const HistoryEntry*> BranchLineage(
       std::string_view from_id) const;
-  [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
-  // Like `ActiveRecords`, without copying; valid until the history changes.
+  // `staged` records are not appended yet; they end the window.
+  [[nodiscard]] ActiveWindow ResolveActiveWindow(
+      std::span<const ConversationRecord> staged = {}) const;
+  // Every record of the active branch; valid until the history changes.
   [[nodiscard]] std::vector<const ConversationRecord*> ActiveRecordRefs() const;
   [[nodiscard]] std::map<std::string, std::string> CollectCodemodeStore() const;
   [[nodiscard]] BranchSettings RecordedSettings() const;
@@ -445,11 +431,7 @@ class ContextCompiler {
   };
 
   [[nodiscard]] pike::ai::InferenceRequest Compile(
-      std::string_view system_prompt,
-      std::span<const ConversationRecord> records, std::string_view model,
-      const Options& options) const;
-  [[nodiscard]] pike::ai::InferenceRequest Compile(
-      std::string_view system_prompt, const ConversationHistory& history,
+      std::string_view system_prompt, const ActiveWindow& window,
       std::string_view model, const Options& options) const;
 };
 
@@ -505,15 +487,13 @@ class ContextCompaction {
   [[nodiscard]] std::size_t EstimateRequestTokens(
       const pike::ai::InferenceRequest& request) const;
   [[nodiscard]] std::size_t EstimateContextTokens(
-      const ConversationHistory& history,
-      std::span<const ConversationRecord> trailing_records,
+      const ActiveWindow& window,
       const pike::ai::InferenceRequest& fallback_request) const;
   [[nodiscard]] bool ProactiveEnabled() const noexcept;
   [[nodiscard]] std::size_t ContextTokenLimit() const noexcept;
   [[nodiscard]] bool ShouldCompact(std::size_t estimated_tokens) const noexcept;
   [[nodiscard]] bool ShouldCompact(
-      const ConversationHistory& history,
-      std::span<const ConversationRecord> trailing_records,
+      const ActiveWindow& window,
       const pike::ai::InferenceRequest& fallback_request) const;
   [[nodiscard]] const CompactionConfig& config() const noexcept {
     return config_;

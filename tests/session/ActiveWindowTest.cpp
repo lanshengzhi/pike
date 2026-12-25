@@ -106,4 +106,52 @@ TEST_CASE("Active Window: a fork that drops a label from the kept records") {
   CHECK(t.NextRequest() == kLastTurnKept);
 }
 
+TEST_CASE("Active Window: a first-kept id naming no earlier record") {
+  EventLoop loop;
+  TempDir workspace;
+  TempSessionDir sessions;
+  tools::ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+  std::string first_kept;
+  SUBCASE("empty") {}
+  SUBCASE("the boundary's own id") { first_kept = "boundary"; }
+  SUBCASE("an id that is not in the file") { first_kept = "lost"; }
+
+  std::string file = EncodeSessionHeaderJson("s", "2026-01-01T00:00:00.000Z",
+                                             workspace.Path()) +
+                     "\n";
+  std::string parent;
+  const auto add = [&](const std::string& id, const ConversationRecord& rec) {
+    file += EncodeSessionEntryJson(id, parent, "2026-01-01T00:00:01.000Z", rec,
+                                   {}) +
+            "\n";
+    parent = id;
+  };
+  add("genesis", SessionGenesisRecord{.content = "sys"});
+  add("old", UserPromptRecord{.text = "OLD"});
+  add("boundary", CompactionBoundaryRecord{.summary = "SUMMARY",
+                                           .first_kept_record_id = first_kept});
+  add("new", UserPromptRecord{.text = "NEW"});
+  CreateDirectories(sessions.path());
+  const std::string path = sessions.path() + "/s.jsonl";
+  WriteFile(path, file);
+
+  auto models = ai::ModelRuntime::CreateMock({.turns = {TextTurn("ok")}});
+  auto session = OpenDurableSession(
+      loop, models, pipeline, SessionOpenSpec::Open(path, sessions.path()),
+      {.model = "mock-model"});
+  std::vector<std::string> shown;
+  for (const auto* r : ActiveWindowRecords(session->Snapshot())) {
+    shown.push_back(r->id);
+  }
+  CHECK(shown == std::vector<std::string>{"boundary", "new"});
+
+  REQUIRE(PromptSync(loop, *session, "PROMPT").has_value());
+  std::vector<std::string> sent;
+  for (const auto& message :
+       models.Inference().RecordedRequests().back().messages) {
+    sent.push_back(message.content.substr(0, message.content.find(' ')));
+  }
+  CHECK(sent == std::vector<std::string>{"[Compaction", "NEW", "PROMPT"});
+}
+
 }  // namespace active_window_test
