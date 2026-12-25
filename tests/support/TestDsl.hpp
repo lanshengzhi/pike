@@ -1464,7 +1464,7 @@ class VirtualTerminal final : public tui::TerminalPort {
     return edit_result_.value_or(std::string{init});
   }
   void SetKeepAwake(bool a) override { keep_awake_history_.push_back(a); }
-  void NotifyTurnComplete() override { ++notify_count_; }
+  void Notify(std::string_view m) override { notifications_.emplace_back(m); }
   void SuspendProcess() override {
     alt_screen_during_suspend_ = alt_screen_;
     ++suspend_count_;
@@ -1497,7 +1497,9 @@ class VirtualTerminal final : public tui::TerminalPort {
   const std::vector<bool>& KeepAwakeHistory() const noexcept {
     return keep_awake_history_;
   }
-  int NotifyCount() const noexcept { return notify_count_; }
+  const std::vector<std::string>& Notifications() const noexcept {
+    return notifications_;
+  }
   int SuspendCount() const noexcept { return suspend_count_; }
   int ClipboardReads() const noexcept { return clipboard_reads_; }
   std::optional<int> ExitCode() const noexcept { return exit_code_; }
@@ -1813,7 +1815,8 @@ class VirtualTerminal final : public tui::TerminalPort {
   std::optional<Result<std::string>> edit_result_{};
   std::function<void()> on_edit_{}, on_suspend_{};
   std::optional<bool> alt_screen_during_edit_{}, alt_screen_during_suspend_{};
-  int notify_count_{0}, suspend_count_{0}, clipboard_reads_{0};
+  std::vector<std::string> notifications_{};
+  int suspend_count_{0}, clipboard_reads_{0};
   std::optional<int> exit_code_{};
 };
 

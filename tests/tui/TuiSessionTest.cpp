@@ -79,7 +79,7 @@ TEST_CASE("TuiSession: startup, input/clipboard, tools, overlays, suspend") {
       he.Type("\r");
       he.WaitSettled("first answer");
       CHECK(he.vt.Contains("hello world"));
-      CHECK(he.vt.NotifyCount() >= 1);
+      CHECK(ContainsName(he.vt.Notifications(), "pike: ready"));
       REQUIRE(!he.vt.KeepAwakeHistory().empty());
       CHECK(he.vt.KeepAwakeHistory().front() == true);
       CHECK(he.vt.KeepAwakeHistory().back() == false);
@@ -2646,7 +2646,7 @@ TEST_CASE(
         return vt.EditExternally(cmd, init);
       }
       void SetKeepAwake(bool a) override { vt.SetKeepAwake(a); }
-      void NotifyTurnComplete() override { vt.NotifyTurnComplete(); }
+      void Notify(std::string_view m) override { vt.Notify(m); }
       void SuspendProcess() override { vt.SuspendProcess(); }
       void RequestExit(int c) override { vt.RequestExit(c); }
     };

@@ -59,7 +59,6 @@ struct TranscriptNotice {
 };
 
 struct LiveUserBashState {
-  bool active{false};
   std::string command{};
   bool exclude_from_context{false};
   std::string output{};

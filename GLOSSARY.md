@@ -312,6 +312,10 @@ _Avoid_: Direct state mutation, shared mutable pointer
 The complete, self-sufficient, frontend-independent projection of session state, including active tool execution progress, that allows any client to reconstruct current state deterministically.
 _Avoid_: Multi-channel event stream, push-only tool delta
 
+**Session Activity**:
+The one thing a session is doing right now: waiting for the operator, retrying, compacting, summarizing a branch, running, running a `!` command, or nothing. An open **Interaction Request** outranks all work; an MCP server waiting for authorization counts only when nothing else goes on. Every status indicator of a frontend shows the same one.
+_Avoid_: Spinner state, busy flag, run status
+
 **Session Channel**:
 The single in-process frontend seam owning the session runtime lifecycle through which built-in interactive frontends and the **Host Protocol** endpoint observe the **Read Model**, submit **Session Commands**, and manage active model selection.
 _Avoid_: Direct coordinator reference in UI, duplicated client facade, Session Transport

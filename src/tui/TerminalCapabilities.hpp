@@ -63,6 +63,7 @@ struct TerminalCapabilities {
 [[nodiscard]] std::string FormatProgramStatus(const ProgramStatus& status);
 [[nodiscard]] pike::Result<std::string> FormatOsc52Clipboard(
     std::string_view text);
-[[nodiscard]] std::string FormatCompletionNotification(bool is_tty);
+[[nodiscard]] std::string FormatNotification(std::string_view message,
+                                             bool is_tty);
 
 }  // namespace pike::tui

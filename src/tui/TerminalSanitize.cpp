@@ -3,6 +3,7 @@
 #include "Unicode.hpp"
 
 #include <cstddef>
+#include <format>
 #include <string>
 #include <string_view>
 
@@ -191,6 +192,42 @@ std::string SanitizeUntrustedOutput(std::string_view text) {
 }
 std::string SanitizeUntrustedOneLine(std::string_view text) {
   return FlattenForDisplay(StripTerminalControls(text));
+}
+std::string RevealUntrusted(std::string_view text, bool keep_newlines) {
+  constexpr int kMaxMarksPerCharacter = 8;
+  std::string out;
+  out.reserve(text.size());
+  int marks = 0;
+  for (std::size_t at = 0; at < text.size();) {
+    const auto byte = static_cast<unsigned char>(text[at]);
+    if (byte < 0x80) {
+      const bool shown = IsTextByte(byte) && (byte != '\n' || keep_newlines);
+      if (shown) {
+        out.push_back(text[at]);
+      } else {
+        out += std::format("\\x{:02x}", byte);
+      }
+      marks = 0;
+      ++at;
+      continue;
+    }
+    const auto decoded = DecodeUtf8(text.substr(at));
+    if (decoded.bytes == 0 || decoded.codepoint < 0) {
+      out += std::format("\\x{:02x}", byte);
+      marks = 0;
+      ++at;
+      continue;
+    }
+    const bool mark = CharWidth(decoded.codepoint) <= 0;
+    marks = mark ? marks + 1 : 0;
+    if (NeedsSubstitution(decoded.codepoint) || marks > kMaxMarksPerCharacter) {
+      out += std::format("\\u{{{:x}}}", decoded.codepoint);
+    } else {
+      out.append(text, at, decoded.bytes);
+    }
+    at += decoded.bytes;
+  }
+  return out;
 }
 
 }  // namespace pike::tui

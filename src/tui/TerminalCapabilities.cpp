@@ -249,18 +249,16 @@ pike::Result<std::string> FormatOsc52Clipboard(std::string_view text) {
   return "\x1b]52;c;" + enc + "\x07";
 }
 
-std::string FormatCompletionNotification(bool is_tty) {
+std::string FormatNotification(std::string_view message, bool is_tty) {
   if (!is_tty || ReadEnvLower("TERM") == "dumb") return {};
   const auto cfg = ReadEnvLower("PIKE_NOTIFY");
   if (cfg == "off") return {};
-  constexpr std::string_view kBel = "\x07";
-  constexpr std::string_view kOsc9 = "\x1b]9;pike: ready\x07";
-  constexpr std::string_view kTmuxOsc9 =
-      "\x1bPtmux;\x1b\x1b]9;pike: ready\x07\x1b\\";
   const bool tmux = HasEnv("TMUX");
-  if (cfg == "bel") return std::string{kBel};
-  if (cfg == "osc9") return std::string{tmux ? kTmuxOsc9 : kOsc9};
-  return std::string{(!tmux && TerminalSupportsOsc9()) ? kOsc9 : kBel};
+  if (cfg == "bel" || (cfg != "osc9" && (tmux || !TerminalSupportsOsc9()))) {
+    return "\x07";
+  }
+  const std::string osc9 = "\x1b]9;" + std::string{message} + "\x07";
+  return tmux ? "\x1bPtmux;\x1b" + osc9 + "\x1b\\" : osc9;
 }
 
 }  // namespace pike::tui

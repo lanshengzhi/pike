@@ -1759,7 +1759,7 @@ void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
     prev_was_tool = false;
   }
   AppendLiveToolCards(base, width, theme, opts, lines, prev_was_tool);
-  if (opts.live_user_bash && opts.live_user_bash->active) {
+  if (opts.live_user_bash) {
     const auto& b = *opts.live_user_bash;
     const ThemeToken tok =
         b.exclude_from_context ? ThemeToken::kDim : ThemeToken::kBashMode;

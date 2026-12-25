@@ -1343,32 +1343,18 @@ void TuiController::HandleShell(std::string command,
       (exclude_from_context ? "!!" : "!") + command;
   ClearEditor();
   SetTransientStatus("running shell command");
-  const std::string copy = command;
   if (SubmitCmd(pike::session::RunUserBash{
           .command = std::move(command),
           .exclude_from_context = exclude_from_context})) {
     history_.Add(history_entry);
     ResetHistoryCursor(history_cursor_, history_);
-    OnUserBashStarted(copy, exclude_from_context);
   }
   Render();
 }
 
 void TuiController::InterruptRun() {
-  const bool was_branch_summarizing = branch_summarizing_;
   ClearTransientStatus();
-  if (was_branch_summarizing) {
-    branch_summarizing_ = false;
-    branch_summary_baseline_err_.reset();
-    SyncSpinnerTimer();
-    SyncTerminalProgress();
-    UpdateProgramStatus();
-  }
   SubmitCmdAndRender(pike::session::InterruptRun{});
-  if (was_branch_summarizing) {
-    SetTransientStatus("branch summarization cancelled");
-    Render();
-  }
   if (base_.status == pike::session::SessionStatus::kRunning &&
       interrupt_retries_ < 50) {
     ++interrupt_retries_;
@@ -1691,13 +1677,12 @@ void TuiController::CycleSettingItem(const std::string& key) {
   if (!matched) return;
   if (!PersistSettings(out.patch, [&]() {
         if (out.apply_local) out.apply_local();
-        if (out.patch.show_terminal_progress) SyncTerminalProgress();
       })) {
     return Render();
   }
   out.status += ProjectOverrideNote(out.patch);
   if (out.apply_post) out.apply_post();
-  if (out.patch.show_terminal_progress) UpdateProgramStatus();
+  if (out.patch.show_terminal_progress) SyncActivity();
   if (out.header) RefreshStartupHeader();
   if (out.redraw) {
     transcript_.InvalidateAll();

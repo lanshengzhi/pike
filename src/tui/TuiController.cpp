@@ -258,64 +258,24 @@ void AppendBoundedUserBashTail(std::string& output, std::string_view chunk) {
   output.erase(0, drop);
 }
 
-struct EmbeddedStatusSpec {
-  bool active{false};
-  ThemeToken spinner_token{ThemeToken::kAccent};
-  std::string text{};
-};
-
-EmbeddedStatusSpec BuildEmbeddedStatus(const pike::session::ReadModelBase& base,
-                                       std::string_view compaction_reason,
-                                       bool branch_summarizing,
-                                       std::string_view interrupt_key) {
-  if (base.recovery.phase == pike::session::RecoveryPhase::kRetryScheduled) {
-    const auto rem = base.recovery.retry_remaining_ms > 0
-                         ? base.recovery.retry_remaining_ms
-                         : base.recovery.retry_delay_ms;
-    return {true, ThemeToken::kWarning,
-            "Retrying (" + std::to_string(base.recovery.retry_attempt) + "/" +
-                std::to_string(base.recovery.retry_budget) + ") in " +
-                std::to_string((rem + 999) / 1000) + "s... (" +
-                std::string{interrupt_key} + " to cancel)"};
-  }
-  if (base.recovery.phase == pike::session::RecoveryPhase::kCompacting) {
-    const std::string_view pfx =
-        compaction_reason == "overflow"
-            ? "Context overflow detected, Auto-compacting... ("
-        : compaction_reason == "threshold" ? "Auto-compacting... ("
-                                           : "Compacting context... (";
-    return {true, ThemeToken::kAccent,
-            std::string{pfx} + std::string{interrupt_key} + " to cancel)"};
-  }
-  if (branch_summarizing) {
-    return {
-        true, ThemeToken::kAccent,
-        "Summarizing branch... (" + std::string{interrupt_key} + " to cancel)"};
-  }
-  if (base.status == pike::session::SessionStatus::kRunning) {
-    return {true, ThemeToken::kAccent,
-            base.interrupt_requested ? "Stopping..." : "Working..."};
-  }
-  return {};
-}
-
 std::string BuildTopBorder(const Theme& theme, ThemeToken btok, int width,
-                           int hidden_above, const EmbeddedStatusSpec& spec,
-                           std::string_view spinner) {
+                           int hidden_above, const ActivityLabel& activity,
+                           std::string_view glyph) {
   if (width <= 0) return {};
-  if (!spec.active) return IdleBorder(theme, btok, "↑", hidden_above, width);
-  const std::string spin_only =
-      TruncateToWidth(theme.Fg(spec.spinner_token, spinner), width, "");
+  if (activity.text.empty())
+    return IdleBorder(theme, btok, "↑", hidden_above, width);
+  const std::string glyph_only =
+      TruncateToWidth(theme.Fg(activity.color, glyph), width, "");
   std::string status = TruncateToWidth(
-      theme.Fg(spec.spinner_token, spinner) + " " +
+      theme.Fg(activity.color, glyph) + " " +
           theme.Fg(ThemeToken::kMuted,
-                   TruncateToWidth(spec.text, std::max(1, width - 7), "")),
+                   TruncateToWidth(activity.text, std::max(1, width - 7), "")),
       std::max(1, width - 5), "");
   int sw = VisibleWidth(status);
   if (sw == 0) return IdleBorder(theme, btok, "↑", hidden_above, width);
   const std::string ov = OverflowTag("↑", hidden_above);
   if (!ov.empty() && ((width - VisibleWidth(ov)) / 2) - (sw + 4) < 1) {
-    status = spin_only;
+    status = glyph_only;
     sw = VisibleWidth(status);
   }
   if (auto f = FrameBorderWithStatus(theme, btok, width, "↑", hidden_above,
@@ -323,9 +283,9 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken btok, int width,
       !f.empty()) {
     return f;
   }
-  sw = VisibleWidth(spin_only);
+  sw = VisibleWidth(glyph_only);
   const int pfx = std::min(3, std::max(0, width - sw));
-  return theme.Fg(btok, RepeatRule(pfx)) + spin_only +
+  return theme.Fg(btok, RepeatRule(pfx)) + glyph_only +
          theme.Fg(btok, RepeatRule(std::max(0, width - pfx - sw)));
 }
 
@@ -680,14 +640,6 @@ bool TuiController::HasZeroReadyProviders() const noexcept {
   return !channel_.Models().Catalog().HasReadyProvider();
 }
 
-bool TuiController::WantTerminalProgress() const noexcept {
-  return !exit_requested_ &&
-         EffectiveSettings().tui.terminal.show_terminal_progress &&
-         (base_.status == pike::session::SessionStatus::kRunning ||
-          base_.recovery.phase == pike::session::RecoveryPhase::kCompacting ||
-          branch_summarizing_);
-}
-
 std::string TuiController::EffectiveCwd() const {
   if (session_cwd_override_ && !session_cwd_override_->empty()) {
     return *session_cwd_override_;
@@ -728,8 +680,7 @@ void TuiController::Start() {
   initial_msg_timer_.Cancel();
   resting_program_status_ = {.state = ProgramStatusState::kIdle};
   last_program_status_report_.reset();
-  oauth_blocked_server_.reset();
-  oauth_blocked_message_.reset();
+  pending_oauth_.reset();
   last_ctrl_c_at_.reset();
   last_escape_at_.reset();
   ClearStatus();
@@ -744,8 +695,7 @@ void TuiController::Start() {
   renderer_.Start();
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
   UpdateWindowTitle();
-  UpdateProgramStatus();
-  SyncTerminalProgress();
+  SyncActivity();
 
   if (active_theme_selector_.empty() || active_theme_selector_ == "system" ||
       active_theme_selector_.find('/') != std::string::npos) {
@@ -801,7 +751,7 @@ void TuiController::Stop() {
   CancelTimersAndOps(/*include_flash=*/true);
   pending_model_refresh_after_reload_ = false;
   ResetClipboardState();
-  port_.SetKeepAwake(false);
+  SetKeepAwake(false);
   catalog_subscription_ = {};
   subscription_ = {};
   renderer_.viewport().ResetInteraction();
@@ -819,12 +769,11 @@ void TuiController::ShowOAuthPrompt(std::string_view server_name,
   transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
                          .title = "MCP OAuth (" + srv + ")",
                          .body = "Open to authorize: " + std::string{url}});
-  SetPersistentStatus(
-      "MCP OAuth required for '" + srv + "': " + std::string{url},
-      StatusKind::kOAuthRequired);
-  oauth_blocked_server_ = srv;
-  oauth_blocked_message_ = "MCP OAuth (" + srv + ")";
-  UpdateProgramStatus();
+  pending_oauth_ = {
+      .server = srv,
+      .status = "MCP OAuth required for '" + srv + "': " + std::string{url}};
+  ClearStatus();
+  SyncActivity();
   Render();
 }
 
@@ -859,8 +808,6 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
     const auto& mode_str = !cli_tui_mode_.empty() ? cli_tui_mode_ : s.tui.mode;
     renderer_.SetMode(mode_str == "regular" ? TuiMode::kRegular
                                             : TuiMode::kFullscreen);
-  } else {
-    SyncTerminalProgress();
   }
 
   std::string kb_err;
@@ -920,9 +867,6 @@ void TuiController::HandleTerminalColorReply(std::string_view raw_seq) {
 }
 
 void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
-  port_.SetKeepAwake(false);
-  compaction_reason_.clear();
-  active_tool_started_at_.clear();
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
   switch (p.outcome) {
@@ -966,14 +910,11 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       }
       break;
   }
-  SyncTerminalProgress();
-  UpdateProgramStatus();
-  if (!exit_requested_) port_.NotifyTurnComplete();
+  if (!exit_requested_) port_.Notify("pike: ready");
 }
 
 void TuiController::HandleSessionReplaced(
     const pike::session::SessionReplaced& p) {
-  port_.SetKeepAwake(false);
   pending_prompt_.clear();
   pending_initial_messages_.clear();
   pending_initial_attachments_.clear();
@@ -988,7 +929,7 @@ void TuiController::HandleSessionReplaced(
   InvalidateWorkspaceFileCache();
   interrupt_retries_ = 0;
   interrupt_retry_timer_.Cancel();
-  ClearOAuthBlocked();
+  pending_oauth_.reset();
   resting_program_status_ = {.state = ProgramStatusState::kIdle};
   CancelFlashTimer();
   last_ctrl_c_at_.reset();
@@ -1017,8 +958,6 @@ void TuiController::HandleSessionReplaced(
                      : p.reason == "import" ? ("imported session " + sid)
                                             : ("session " + sid));
   UpdateWindowTitle();
-  SyncTerminalProgress();
-  UpdateProgramStatus();
 }
 
 void TuiController::HandleSessionHistoryHydrated() {
@@ -1106,18 +1045,10 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
     base_ = *base;
     pending_prompt_ = PendingPromptFromSnapshot(base_);
     active_tool_started_at_.clear();
-    const auto now = pike::EventLoop::Now();
-    for (const auto& tool : base_.active_tools) {
-      if (tool.tool_name == "bash" && !tool.tool_call_id.empty()) {
-        active_tool_started_at_.emplace(tool.tool_call_id, now);
-      }
-    }
-    port_.SetKeepAwake(base_.status == pike::session::SessionStatus::kRunning);
     OnLiveStateSessionChanged();
     RefreshStartupHeader();
     UpdateWindowTitle();
-    SyncTerminalProgress();
-    UpdateProgramStatus();
+    SyncActivity();
     return Render();
   }
   const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
@@ -1137,6 +1068,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   }
 
   pike::session::ApplyReadModelPatchInPlace(base_, *patch);
+  if (!base_.user_bash) live_user_bash_output_.clear();
 
   const bool coalesced = std::visit(
       pike::Overloaded{
@@ -1146,26 +1078,18 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
               pending_prompt_.clear();
             } else if (std::holds_alternative<pike::session::UserBashRecord>(
                            p.record)) {
-              live_user_bash_ = {};
               SetTransientStatus("shell command finished");
             } else if (std::holds_alternative<
                            pike::session::CompactionBoundaryRecord>(p.record)) {
-              compaction_reason_.clear();
               SetTransientStatus("compaction boundary recorded");
-              SyncTerminalProgress();
-              UpdateProgramStatus();
             } else if (std::holds_alternative<pike::session::SessionInfoRecord>(
                            p.record)) {
               UpdateWindowTitle();
-              UpdateProgramStatus();
             }
             return false;
           },
           [this](const pike::session::BranchSwitched& p) {
-            branch_summarizing_ = false;
-            branch_summary_baseline_err_.reset();
-            active_tool_started_at_.clear();
-            ClearOAuthBlocked();
+            pending_oauth_.reset();
             renderer_.viewport().CloseSearch();
             transcript_.ClearNotices();
             transcript_.ClearRecordOverrides();
@@ -1175,19 +1099,14 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                                    ? "switched to root"
                                    : "switched to " +
                                          ShortSessionId(p.active_cursor));
-            SyncTerminalProgress();
-            UpdateProgramStatus();
             return false;
           },
           [this](const pike::session::PromptAdmitted& p) {
             interrupt_retries_ = 0;
             interrupt_retry_timer_.Cancel();
-            ClearOAuthBlocked();
+            pending_oauth_.reset();
             pending_prompt_ = p.prompt;
             ClearStatus();
-            port_.SetKeepAwake(true);
-            SyncTerminalProgress();
-            UpdateProgramStatus();
             return false;
           },
           [this](const pike::session::InterruptRequested&) {
@@ -1229,15 +1148,14 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           },
           [this](const pike::session::McpStateUpdated& p) {
             if (!p.status_message.empty()) SetTransientStatus(p.status_message);
-            if (oauth_blocked_server_ &&
+            if (pending_oauth_ &&
                 std::none_of(
                     base_.mcp_servers.begin(), base_.mcp_servers.end(),
                     [this](const pike::tools::McpServerSnapshot& s) {
-                      return s.name == *oauth_blocked_server_ &&
+                      return s.name == pending_oauth_->server &&
                              s.state == pike::tools::McpServerState::kNeedsAuth;
                     })) {
-              ClearOAuthBlocked();
-              UpdateProgramStatus();
+              pending_oauth_.reset();
             }
             if (overlays_.ActiveKind() == OverlayKind::kMcp)
               overlays_.RefreshMcp(base_.mcp_servers);
@@ -1254,28 +1172,13 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             return false;
           },
           [this](const pike::session::SessionClosed&) {
-            port_.SetKeepAwake(false);
-            live_user_bash_ = {};
-            compaction_reason_.clear();
-            branch_summarizing_ = false;
-            branch_summary_baseline_err_.reset();
-            active_tool_started_at_.clear();
-            ClearOAuthBlocked();
+            pending_oauth_.reset();
             resting_program_status_ = {.state = ProgramStatusState::kIdle};
             SetPersistentStatus("session closed");
-            SyncTerminalProgress();
-            UpdateProgramStatus();
-            return false;
-          },
-          [this](const pike::session::CompactionStarted& p) {
-            compaction_reason_ = p.reason;
-            SyncTerminalProgress();
-            UpdateProgramStatus();
             return false;
           },
           [](const pike::session::CompactionCompleted&) { return false; },
           [this](const pike::session::CompactionFinished& p) {
-            compaction_reason_.clear();
             if (base_.status != pike::session::SessionStatus::kRunning) {
               if (p.aborted) {
                 resting_program_status_ = {.state = ProgramStatusState::kIdle};
@@ -1288,33 +1191,23 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                         : ProgramStatus{.state = ProgramStatusState::kDone};
               }
             }
-            SyncTerminalProgress();
-            UpdateProgramStatus();
             return false;
           },
           [this](const pike::session::ToolStarted& p) {
-            if (p.tool.tool_name == "bash" && !p.tool.tool_call_id.empty()) {
-              active_tool_started_at_.try_emplace(p.tool.tool_call_id,
-                                                  pike::EventLoop::Now());
-            }
             SetTransientStatus("tool " + p.tool.tool_name + " running");
             return false;
           },
-          [this](const pike::session::ToolCompleted& p) {
-            active_tool_started_at_.erase(p.tool_call_id);
-            return false;
-          },
           [this](const pike::session::UserBashOutputDelta& p) {
-            live_user_bash_.active = true;
-            AppendBoundedUserBashTail(live_user_bash_.output, p.text);
+            AppendBoundedUserBashTail(live_user_bash_output_, p.text);
             return true;
           },
-          [this](const pike::session::InteractionOpened&) {
-            UpdateProgramStatus();
-            return false;
-          },
-          [this](const pike::session::InteractionResolved&) {
-            UpdateProgramStatus();
+          [this](const pike::session::BranchSummaryFinished& p) {
+            if (p.aborted) {
+              SetTransientStatus("branch summarization cancelled");
+            } else if (!p.success) {
+              SetPersistentStatus("branch summary failed: " + p.error_code +
+                                  ": " + p.error_message);
+            }
             return false;
           },
           [this](const pike::session::HookStarted& p) {
@@ -1337,7 +1230,13 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                 std::is_same_v<T, pike::session::RecoveryRetryCountdown>) {
               return true;
             } else if constexpr (
+                std::is_same_v<T, pike::session::UserBashStarted> ||
                 std::is_same_v<T, pike::session::UserBashFinished> ||
+                std::is_same_v<T, pike::session::BranchSummaryStarted> ||
+                std::is_same_v<T, pike::session::ToolCompleted> ||
+                std::is_same_v<T, pike::session::InteractionOpened> ||
+                std::is_same_v<T, pike::session::InteractionResolved> ||
+                std::is_same_v<T, pike::session::CompactionStarted> ||
                 std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
                 std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
                 std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
@@ -1351,7 +1250,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
       },
       patch->payload);
 
-  SyncSpinnerTimer();
+  SyncActivity();
   coalesced ? render_scheduler_.Schedule() : Render();
 }
 
@@ -1682,7 +1581,7 @@ void TuiController::HandleEditorKey(const InputEvent& event,
 }
 
 void TuiController::OnKey(const InputEvent& event) {
-  if (overlays_.IsModalOpen()) {
+  if (approval_.IsOpen() || overlays_.IsModalOpen()) {
     jump_mode_ = JumpMode::kNone;
   } else if (jump_mode_ != JumpMode::kNone) {
     const JumpMode mode = std::exchange(jump_mode_, JumpMode::kNone);
@@ -1703,8 +1602,7 @@ void TuiController::OnKey(const InputEvent& event) {
   }
 
   const std::string key_id = CanonicalKeyId(event);
-  if (!overlays_.IsModalOpen() &&
-      keybindings_.MatchesKeyId(key_id, "tui.input.copy")) {
+  if (!ModalShown() && keybindings_.MatchesKeyId(key_id, "tui.input.copy")) {
     if (auto sel = renderer_.viewport().SelectedText(); sel && !sel->empty()) {
       last_ctrl_c_at_.reset();
       last_escape_at_.reset();
@@ -1736,9 +1634,8 @@ void TuiController::DispatchKey(const InputEvent& event,
                                 std::string_view key_id) {
   const bool is_clear =
       keybindings_.MatchesKeyId(key_id, "app.clear") || event.IsCtrl('c');
-  if (is_clear && overlays_.IsModalOpen() &&
-      base_.status != pike::session::SessionStatus::kRunning &&
-      !HasActiveSpinnerWork() && HandleOverlayKeyEvent(event, key_id)) {
+  if (is_clear && ModalShown() && !Activity().Interruptible() &&
+      HandleOverlayKeyEvent(event, key_id)) {
     last_escape_at_.reset();
     last_ctrl_c_at_.reset();
     return;
@@ -1747,6 +1644,7 @@ void TuiController::DispatchKey(const InputEvent& event,
     last_escape_at_.reset();
     return HandleCtrlC();
   }
+  if (approval_.IsOpen()) return HandleApprovalKey(event, key_id);
   if (overlays_.IsOpen() && HandleOverlayKeyEvent(event, key_id)) {
     last_escape_at_.reset();
     return;
@@ -1758,6 +1656,20 @@ void TuiController::DispatchKey(const InputEvent& event,
     return;
   }
   HandleEditorKey(event, key_id);
+}
+
+void TuiController::HandleApprovalKey(const InputEvent& event,
+                                      std::string_view key_id) {
+  last_escape_at_.reset();
+  if (keybindings_.MatchesKeyId(key_id, "app.tools.expand") ||
+      keybindings_.MatchesKeyId(key_id, "app.suspend")) {
+    (void)HandleAppShortcutKey(key_id);
+    return;
+  }
+  if (auto answer = approval_.HandleKey(event, key_id, keybindings_)) {
+    return SubmitCmdAndRender(std::move(*answer));
+  }
+  Render();
 }
 
 void TuiController::HandleMouseWheel(const MouseEvent& m) {
@@ -1820,7 +1732,7 @@ void TuiController::HandleMouseLeftPress(const MouseEvent& m) {
 void TuiController::HandleMouse(const MouseEvent& m) {
   if (renderer_.mode() != TuiMode::kFullscreen) return;
   if (m.kind == MouseEventKind::kWheel) return HandleMouseWheel(m);
-  if (overlays_.IsModalOpen()) return;
+  if (ModalShown()) return;
   auto& vp = renderer_.viewport();
   if (card_scrollbar_drag_.active) {
     prompt_jump_cursor_.reset();
@@ -2338,7 +2250,7 @@ void TuiController::ResumeFromTerminalHandoff() {
   renderer_.Resume();
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
   UpdateWindowTitle();
-  SyncTerminalProgress();
+  SyncActivity();
   SyncSizeFromPort();
 }
 
@@ -2400,8 +2312,7 @@ void TuiController::RequestExit(int code) {
   if (exit_requested_) return;
   exit_requested_ = true;
   exit_code_ = code;
-  SyncTerminalProgress();
-  port_.SetKeepAwake(false);
+  SyncActivity();
   port_.RequestExit(code);
 }
 
@@ -2415,68 +2326,79 @@ void TuiController::UpdateWindowTitle() {
   renderer_.SetWindowTitle(title);
 }
 
-void TuiController::SyncTerminalProgress() {
-  if (WantTerminalProgress()) {
-    if (!renderer_.terminal_progress_active())
-      renderer_.SetTerminalProgress(true);
-    if (!progress_timer_.Active()) ScheduleTerminalProgressKeepalive();
-    return;
+SessionActivity TuiController::Activity() const {
+  return exit_requested_ ? SessionActivity{}
+                         : CurrentActivity(base_, pending_oauth_.has_value());
+}
+
+void TuiController::SyncToolClocks() {
+  decltype(active_tool_started_at_) clocks;
+  for (const auto& tool : base_.active_tools) {
+    if (tool.tool_name != "bash" || tool.tool_call_id.empty() ||
+        tool.awaiting_interaction_id) {
+      continue;
+    }
+    const auto it = active_tool_started_at_.find(tool.tool_call_id);
+    clocks.emplace(tool.tool_call_id, it != active_tool_started_at_.end()
+                                          ? it->second
+                                          : pike::EventLoop::Now());
   }
-  progress_timer_.Cancel();
-  if (renderer_.terminal_progress_active())
-    renderer_.SetTerminalProgress(false);
+  active_tool_started_at_ = std::move(clocks);
+}
+
+void TuiController::SyncActivity() {
+  SyncToolClocks();
+  const SessionActivity activity = Activity();
+  SetKeepAwake(activity.busy);
+
+  if (!activity.busy) {
+    spinner_timer_.Cancel();
+    spinner_frame_index_ = 0;
+  } else if (!spinner_timer_.Active()) {
+    ScheduleNextSpinnerTick();
+  }
+
+  const bool progress = activity.ShowsProgress() &&
+                        EffectiveSettings().tui.terminal.show_terminal_progress;
+  if (progress != renderer_.terminal_progress_active()) {
+    renderer_.SetTerminalProgress(progress);
+  }
+  if (!progress) {
+    progress_timer_.Cancel();
+  } else if (!progress_timer_.Active()) {
+    ScheduleTerminalProgressKeepalive();
+  }
+
+  if (exit_requested_) return;
+  if (approval_.Follow(base_)) port_.Notify("pike: waiting for approval");
+  const ProgramStatus program = ActivityProgramStatus(
+      activity, base_, resting_program_status_,
+      pending_oauth_ ? "MCP OAuth (" + pending_oauth_->server + ")"
+                     : std::string{});
+  if (last_program_status_report_ != program) {
+    last_program_status_report_ = program;
+    renderer_.SetProgramStatus(program);
+  }
+}
+
+void TuiController::SetKeepAwake(bool active) {
+  if (std::exchange(keep_awake_, active) != active) port_.SetKeepAwake(active);
 }
 
 void TuiController::ScheduleTerminalProgressKeepalive() {
   const auto weak = lifetime_.Weak();
   progress_timer_.ScheduleAfter(kProgressKeepaliveInterval, [weak]() {
-    auto* self = weak.Get();
-    if (!self) return;
-    if (!self->WantTerminalProgress()) {
-      if (self->renderer_.terminal_progress_active())
-        self->renderer_.SetTerminalProgress(false);
-      return;
+    if (auto* self = weak.Get()) {
+      self->renderer_.SetTerminalProgress(true);
+      self->ScheduleTerminalProgressKeepalive();
     }
-    self->renderer_.SetTerminalProgress(true);
-    self->ScheduleTerminalProgressKeepalive();
   });
 }
 
-ProgramStatus TuiController::ComputeProgramStatus() const {
-  ProgramStatus st;
-  if (oauth_blocked_message_) {
-    st = {.state = ProgramStatusState::kBlocked,
-          .kind = ProgramStatusBlockedKind::kAuth,
-          .message = *oauth_blocked_message_};
-  } else if (base_.recovery.phase ==
-             pike::session::RecoveryPhase::kCompacting) {
-    st = {.state = ProgramStatusState::kWorking,
-          .message = "Compacting context"};
-  } else if (branch_summarizing_) {
-    st = {.state = ProgramStatusState::kWorking,
-          .message = "Summarizing branch"};
-  } else if (base_.status == pike::session::SessionStatus::kRunning) {
-    st = {.state = ProgramStatusState::kWorking, .message = base_.session_name};
-  } else {
-    st = resting_program_status_;
-    if (st.state == ProgramStatusState::kDone) st.message = base_.session_name;
-  }
-  st.app = "pike";
-  return st;
-}
-
-void TuiController::UpdateProgramStatus() {
-  const ProgramStatus next = ComputeProgramStatus();
-  if (last_program_status_report_ && *last_program_status_report_ == next)
-    return;
-  last_program_status_report_ = next;
-  renderer_.SetProgramStatus(next);
-}
-
-void TuiController::ClearOAuthBlocked() {
-  oauth_blocked_server_.reset();
-  oauth_blocked_message_.reset();
-  ClearStatusIf(StatusKind::kOAuthRequired);
+std::string_view TuiController::StatusLine() const noexcept {
+  return status_message_.empty() && pending_oauth_
+             ? std::string_view{pending_oauth_->status}
+             : std::string_view{status_message_};
 }
 void TuiController::ClearStatus() noexcept {
   status_timer_.Cancel();
@@ -2516,8 +2438,7 @@ void TuiController::SetTransientStatus(std::string message,
 }
 
 void TuiController::HandleCtrlC() {
-  if (base_.status == pike::session::SessionStatus::kRunning ||
-      HasActiveSpinnerWork()) {
+  if (Activity().Interruptible()) {
     last_ctrl_c_at_.reset();
     return InterruptRun();
   }
@@ -2540,8 +2461,7 @@ void TuiController::HandleCtrlC() {
 }
 
 void TuiController::HandleEscape() {
-  if (base_.status == pike::session::SessionStatus::kRunning ||
-      HasActiveSpinnerWork()) {
+  if (Activity().Interruptible()) {
     last_escape_at_.reset();
     if (!base_.queued_prompts.empty()) {
       RestoreQueuedPromptsToEditor(/*quiet_if_empty=*/true);
@@ -2635,52 +2555,20 @@ void TuiController::OnLiveStateStart() {
   });
   theme_watcher_.emplace(channel_.Loop());
   SyncThemeWatcher();
-  SyncSpinnerTimer();
 }
 
 void TuiController::OnLiveStateStop() noexcept {
   spinner_timer_.Cancel();
   spinner_frame_index_ = 0;
-  live_user_bash_ = {};
-  compaction_reason_.clear();
-  branch_summarizing_ = false;
-  branch_summary_baseline_err_.reset();
+  live_user_bash_output_.clear();
   active_tool_started_at_.clear();
   git_watcher_.reset();
   theme_watcher_.reset();
 }
 
 void TuiController::OnLiveStateSessionChanged() {
-  live_user_bash_ = {};
-  compaction_reason_.clear();
-  branch_summarizing_ = false;
-  branch_summary_baseline_err_.reset();
+  live_user_bash_output_.clear();
   if (git_watcher_) git_watcher_->SetCwd(EffectiveCwd());
-  SyncSpinnerTimer();
-}
-
-void TuiController::OnUserBashStarted(std::string command,
-                                      bool exclude_from_context) {
-  live_user_bash_ = {.active = true,
-                     .command = std::move(command),
-                     .exclude_from_context = exclude_from_context};
-  SyncSpinnerTimer();
-}
-
-bool TuiController::HasActiveSpinnerWork() const noexcept {
-  return base_.status == pike::session::SessionStatus::kRunning ||
-         base_.recovery.phase != pike::session::RecoveryPhase::kIdle ||
-         live_user_bash_.active || branch_summarizing_ ||
-         !active_tool_started_at_.empty();
-}
-
-void TuiController::SyncSpinnerTimer() {
-  if (!HasActiveSpinnerWork() || exit_requested_ || !lifetime_.Alive()) {
-    spinner_timer_.Cancel();
-    spinner_frame_index_ = 0;
-    return;
-  }
-  if (!spinner_timer_.Active()) ScheduleNextSpinnerTick();
 }
 
 void TuiController::ScheduleNextSpinnerTick() {
@@ -2688,34 +2576,10 @@ void TuiController::ScheduleNextSpinnerTick() {
   spinner_timer_.ScheduleAfter(kSpinnerInterval, [weak]() {
     auto* self = weak.Get();
     if (!self) return;
-    if (self->branch_summarizing_) {
-      if (const auto err = self->channel_.LastRunError()) {
-        const auto cur = std::pair{err->code, err->message};
-        if (!self->branch_summary_baseline_err_ ||
-            *self->branch_summary_baseline_err_ != cur) {
-          self->branch_summarizing_ = false;
-          self->branch_summary_baseline_err_.reset();
-          self->SetPersistentStatus("branch summary failed: " +
-                                    ResultMessage(*err));
-          self->SyncSpinnerTimer();
-          self->SyncTerminalProgress();
-          self->UpdateProgramStatus();
-          self->Render();
-          return;
-        }
-      }
-    }
-    if (!self->HasActiveSpinnerWork() || self->exit_requested_) {
-      self->spinner_frame_index_ = 0;
-      return;
-    }
     self->spinner_frame_index_ =
         (self->spinner_frame_index_ + 1) % kSpinnerFrames.size();
+    self->ScheduleNextSpinnerTick();
     self->render_scheduler_.Schedule();
-    if (self->HasActiveSpinnerWork() && !self->exit_requested_ &&
-        !self->spinner_timer_.Active()) {
-      self->ScheduleNextSpinnerTick();
-    }
   });
 }
 
@@ -2725,11 +2589,15 @@ void TuiController::RenderFrameNow() {
   const int content_w =
       renderer_.mode() == TuiMode::kRegular ? std::max(1, width - 1) : width;
 
-  if (live_user_bash_.active) {
-    live_user_bash_.spinner_frame =
-        std::string{kSpinnerFrames[spinner_frame_index_]};
-    live_user_bash_.cancel_key =
-        FormatActionKeyLabel(keybindings_, "app.interrupt", "esc", false);
+  std::optional<LiveUserBashState> live_user_bash;
+  if (base_.user_bash) {
+    live_user_bash = {
+        .command = base_.user_bash->command,
+        .exclude_from_context = base_.user_bash->exclude_from_context,
+        .output = live_user_bash_output_,
+        .spinner_frame = std::string{kSpinnerFrames[spinner_frame_index_]},
+        .cancel_key =
+            FormatActionKeyLabel(keybindings_, "app.interrupt", "esc", false)};
   }
   const auto& s = EffectiveSettings();
   const bool use_tail_only = renderer_.mode() == TuiMode::kFullscreen &&
@@ -2761,7 +2629,7 @@ void TuiController::RenderFrameNow() {
       .code_block_indent = s.tui.markdown.code_block_indent,
       .caps = caps_,
       .cell_dims = cell_dims_,
-      .live_user_bash = live_user_bash_.active ? &live_user_bash_ : nullptr,
+      .live_user_bash = live_user_bash ? &*live_user_bash : nullptr,
       .active_tool_elapsed_ms =
           active_tool_elapsed_ms.empty() ? nullptr : &active_tool_elapsed_ms,
       .inline_media_blobs =
@@ -2770,8 +2638,10 @@ void TuiController::RenderFrameNow() {
       .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
   FrameInput frame{.theme = &theme_};
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
-  frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows,
-                                              &keybindings_, caps_.hyperlinks);
+  if (ModalShown()) {
+    frame.overlay = overlays_.BuildModalOverlay(
+        base_, theme_, content_w, rows, &keybindings_, caps_.hyperlinks);
+  }
   const std::string jump_key = FormatActionKeyLabel(
       keybindings_, "tui.alt_screen.bottom", "Ctrl+End", true);
   const std::string jump_label =
@@ -2798,6 +2668,45 @@ void TuiController::RenderFrameNow() {
   }
 }
 
+void TuiController::AppendQueuedPrompts(std::vector<std::string>& dock,
+                                        int width) const {
+  if (base_.queued_prompts.empty()) return;
+  for (const auto d : {pike::session::PromptDelivery::kSteer,
+                       pike::session::PromptDelivery::kFollowUp}) {
+    for (const auto& qp : base_.queued_prompts) {
+      if (qp.delivery != d) continue;
+      const std::string_view pfx = d == pike::session::PromptDelivery::kSteer
+                                       ? " Steering: "
+                                       : " Follow-up: ";
+      dock.push_back(theme_.Fg(
+          ThemeToken::kDim,
+          TruncateToWidth(
+              std::string{pfx} + OneLine(StripTerminalControls(qp.text)),
+              width)));
+    }
+  }
+  dock.push_back(theme_.Fg(
+      ThemeToken::kDim,
+      TruncateToWidth(
+          " ↳ " +
+              FormatActionKeyLabel(keybindings_, "app.message.dequeue",
+                                   "Alt+Up", true) +
+              " to edit all queued messages",
+          width)));
+}
+
+std::string TuiController::BuildActivityBorder(ThemeToken color, int width,
+                                               int hidden_above) const {
+  const SessionActivity activity = Activity();
+  return BuildTopBorder(
+      theme_, color, width, hidden_above,
+      LabelActivity(
+          activity, base_,
+          FormatActionKeyLabel(keybindings_, "app.interrupt", "esc", false)),
+      activity.ShowsProgress() ? kSpinnerFrames[spinner_frame_index_]
+                               : std::string_view{"●"});
+}
+
 void TuiController::BuildDock(std::vector<std::string>& dock,
                               CursorPosition& cursor_out, int width, int rows) {
   const int pad_x =
@@ -2807,29 +2716,23 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   const int layout_w = std::max(1, content_w - (pad_x > 0 ? 0 : 1));
   editor_wrap_width_ = layout_w;
 
-  if (!base_.queued_prompts.empty()) {
-    for (const auto d : {pike::session::PromptDelivery::kSteer,
-                         pike::session::PromptDelivery::kFollowUp}) {
-      for (const auto& qp : base_.queued_prompts) {
-        if (qp.delivery != d) continue;
-        const std::string_view pfx = d == pike::session::PromptDelivery::kSteer
-                                         ? " Steering: "
-                                         : " Follow-up: ";
-        dock.push_back(theme_.Fg(
-            ThemeToken::kDim,
-            TruncateToWidth(
-                std::string{pfx} + OneLine(StripTerminalControls(qp.text)),
-                width)));
-      }
+  AppendQueuedPrompts(dock, width);
+  if (approval_.IsOpen()) {
+    dock.push_back(BuildActivityBorder(ThemeToken::kWarning, width, 0));
+    auto lines =
+        approval_.Render(theme_, keybindings_, content_w, rows, cursor_out);
+    if (cursor_out.visible) {
+      cursor_out.row += static_cast<int>(dock.size());
+      cursor_out.col += pad_x;
     }
-    dock.push_back(theme_.Fg(
-        ThemeToken::kDim,
-        TruncateToWidth(
-            " ↳ " +
-                FormatActionKeyLabel(keybindings_, "app.message.dequeue",
-                                     "Alt+Up", true) +
-                " to edit all queued messages",
-            width)));
+    for (auto& line : lines) {
+      dock.push_back(std::string(static_cast<std::size_t>(pad_x), ' ') +
+                     std::move(line));
+    }
+    dock.push_back(BuildBottomBorder(theme_, ThemeToken::kWarning, width, 0,
+                                     StatusLine()));
+    for (auto& fl : BuildFooterLines(width)) dock.push_back(std::move(fl));
+    return;
   }
 
   const bool bash_mode = IsBashModeText(editor_.text());
@@ -2843,12 +2746,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   const ThemeToken btok =
       bash_mode ? ThemeToken::kBashMode
                 : theme_.ThinkingBorderToken(base_.thinking_level);
-  dock.push_back(BuildTopBorder(
-      theme_, btok, width, editor_scroll_,
-      BuildEmbeddedStatus(
-          base_, compaction_reason_, branch_summarizing_,
-          FormatActionKeyLabel(keybindings_, "app.interrupt", "esc", false)),
-      kSpinnerFrames[spinner_frame_index_]));
+  dock.push_back(BuildActivityBorder(btok, width, editor_scroll_));
 
   const auto& text = editor_.text();
   const auto caret = editor_.cursor();
@@ -2888,7 +2786,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   }
   dock.push_back(BuildBottomBorder(
       theme_, btok, width,
-      std::max(0, total_lines - (editor_scroll_ + rendered)), status_message_));
+      std::max(0, total_lines - (editor_scroll_ + rendered)), StatusLine()));
 
   std::vector<std::string> comp_lines;
   overlays_.AppendCompletionDock(comp_lines, theme_, content_w, rows,
@@ -3090,30 +2988,10 @@ void TuiController::ApplyOverlayIntent(OverlayIntent intent) {
 }
 
 void TuiController::SwitchBranch(const BranchSwitchRequest& req) {
-  if (req.generate_summary) {
-    if (const auto err = channel_.LastRunError()) {
-      branch_summary_baseline_err_ = std::pair{err->code, err->message};
-    } else {
-      branch_summary_baseline_err_.reset();
-    }
-    branch_summarizing_ = true;
-    SyncSpinnerTimer();
-    SyncTerminalProgress();
-    UpdateProgramStatus();
-    Render();
-  }
-  const bool ok = SubmitCmd(pike::session::SwitchBranch{
+  SubmitCmdAndRender(pike::session::SwitchBranch{
       .record_id = req.record_id,
       .generate_summary = req.generate_summary,
       .summary_instructions = req.summary_instructions});
-  if (!ok && branch_summarizing_) {
-    branch_summarizing_ = false;
-    branch_summary_baseline_err_.reset();
-    SyncSpinnerTimer();
-    SyncTerminalProgress();
-    UpdateProgramStatus();
-  }
-  Render();
 }
 
 void TuiController::SetEntryLabel(const std::string& target_id,

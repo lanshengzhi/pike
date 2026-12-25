@@ -702,9 +702,9 @@ class PosixTerminalPort final : public TerminalPort {
     active ? keep_awake_.Acquire() : keep_awake_.Release();
   }
 
-  void NotifyTurnComplete() override {
+  void Notify(std::string_view message) override {
     if (const auto s =
-            FormatCompletionNotification(::isatty(STDOUT_FILENO) == 1);
+            FormatNotification(message, ::isatty(STDOUT_FILENO) == 1);
         !s.empty()) {
       WriteOutput(s);
     }
@@ -1141,6 +1141,7 @@ int RunTui(const TuiOptions& options) {
   auto rt_opts = options.runtime;
   rt_opts.has_ui = true;
   rt_opts.async_mcp_startup = true;
+  rt_opts.mcp_elicitation = false;
   if (!rt_opts.trust_prompt) {
     rt_opts.trust_prompt =
         [needs_trust, startup_check](

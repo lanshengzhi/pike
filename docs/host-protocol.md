@@ -138,6 +138,14 @@ Routine `daemon_attach` connections can stay lightweight on `metadata_only` and 
   - `compaction_completed`: `{ "kind": "compaction_completed", "status": "completed" | "noop" | "failed", "trigger": "manual" | "proactive" | "reactive", "before_tokens": int, "after_tokens": int, "summary": string, "compacted_record_count": int, "kept_record_count": int, "first_kept_record_id"?: string, "error"?: string }` (`kept_record_count` counts the records the new boundary kept, or for `noop` all records in the **Active Window**; boundaries are never counted)
 - Manual compaction on an already-compact branch returns success with `status: "noop"` and emits `compaction_completed` (`status: "noop"`, `trigger: "manual"`).
 
+### Work Outside a Prompt Run
+
+The **Read Model** also says what a session does besides a **Prompt Run**, so an **External Host** can show it without tracking the commands it sent. The snapshot fields are present only while the work runs:
+
+- `recovery.compaction_reason`: `"manual" | "threshold" | "overflow"`, the `reason` of the `compaction_started` in progress.
+- `user_bash`: `{ "command": string, "exclude_from_context": bool }`, the running operator shell command. It starts with `user_bash_started` (`{ "kind": "user_bash_started", "request_id"?: string, "command": string, "exclude_from_context": bool }`) and ends with `user_bash_finished`; the field already goes with the `record_appended` of its `bash_execution` record.
+- `summarizing_branch`: `true` while `switch_branch` with `generate_summary` summarizes the branch it leaves. It starts with `branch_summary_started` and always ends with `branch_summary_finished` (`{ "kind": "branch_summary_finished", "success": bool, "aborted": bool, "error_code"?: string, "error_message"?: string }`). If the branch was switched, `branch_switched` comes first; `success` is `false` even then if the summary could not be saved.
+
 ## Offline-First JSON Probe and Workspace Snapshot
 
 Pike exposes one unified, trust-free, offline-first `snake_case` **Wire Struct** probe contract across CLI and **Resident Daemon** control RPCs (`ADR-0008`):

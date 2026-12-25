@@ -78,7 +78,8 @@ class TerminalPort {
       std::string_view editor_cmd, std::string_view initial_text) = 0;
 
   virtual void SetKeepAwake(bool active) = 0;
-  virtual void NotifyTurnComplete() = 0;
+  // Asks for the operator's attention with a short message.
+  virtual void Notify(std::string_view message) = 0;
   virtual void SuspendProcess() = 0;
   virtual void RequestExit(int code) = 0;
 };
