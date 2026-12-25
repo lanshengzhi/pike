@@ -404,8 +404,7 @@ pike::Result<pike::frontend::SessionSpec> ResolveRequestSessionSpec(
   }
   // Guessing a base directory here could run an untrusted repo's hooks.
   if (!spec.hooks_config_path.empty() &&
-      !std::filesystem::path{pike::config::ExpandTilde(spec.hooks_config_path)}
-           .is_absolute()) {
+      !std::filesystem::path{spec.hooks_config_path}.is_absolute()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "session_spec.hooks_config_path must be absolute, got '" +
                           spec.hooks_config_path + "'");

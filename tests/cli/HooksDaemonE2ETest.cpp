@@ -230,16 +230,15 @@ TEST_CASE("Hooks daemon: daemon_open_session and daemon_attach hooks drift") {
 
     // The daemon cannot know which directory a relative path was meant for,
     // even when one happens to name the same file under the session's cwd.
-    const auto rel =
-        rig.Call("orel", "daemon_open_session", "k-path", [&](json::Writer& w) {
-          DaemonHookRig::BaseSessionFields(w, rig.cli.Root());
-          w.Field("no_hooks", false);
-          w.Field("hooks_config_path",
-                  std::string{"./"} + p1.substr(rig.cli.Root().size() + 1));
-        });
-    CHECK(rel.GetBool("success") == false);
-    CHECK(rel.GetString("error_code") == "invalid_argument");
-    CheckHas(rel.GetString("error").value_or(""), "must be absolute");
+    for (const std::string& hp : {"./" + p1.substr(rig.cli.Root().size() + 1),
+                                  std::string{"~/hooks-a.json"}}) {
+      CAPTURE(hp);
+      const auto rel = rig.Call("orel", "daemon_open_session", "k-path",
+                                spec_with(false, hp));
+      CHECK(rel.GetBool("success") == false);
+      CHECK(rel.GetString("error_code") == "invalid_argument");
+      CheckHas(rel.GetString("error").value_or(""), "must be absolute");
+    }
   }
 
   SUBCASE("daemon_attach reuse validates hooks drift") {

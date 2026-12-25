@@ -525,16 +525,14 @@ pike::Status CheckSessionReuseCompatibility(const SessionSpec& created,
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       key_prefix + "no_hooks mismatch (--no-hooks)");
   }
-  const std::string hooks_base =
-      !active.cwd.empty() ? std::string{active.cwd} : created.cwd;
   const std::string created_hooks_path =
       created.hooks_config_path.empty()
           ? std::string{}
-          : pike::config::ResolvePath(created.hooks_config_path, hooks_base);
+          : pike::config::ResolvePath(created.hooks_config_path);
   const std::string requested_hooks_path =
       requested.hooks_config_path.empty()
           ? std::string{}
-          : pike::config::ResolvePath(requested.hooks_config_path, hooks_base);
+          : pike::config::ResolvePath(requested.hooks_config_path);
   if (requested_hooks_path != created_hooks_path) {
     return pike::Fail(
         pike::ErrorCode::kInvalidArgument,
