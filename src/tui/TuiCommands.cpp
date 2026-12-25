@@ -1281,9 +1281,9 @@ void TuiController::ShowSessionStats() {
     body += "\nContext: " + FormatCompactCount(*u.context_tokens) +
             " (window unknown)";
   }
-  transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
-                         .title = "Session statistics",
-                         .body = std::move(body)});
+  AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+             .title = "Session statistics",
+             .body = std::move(body)});
   SetTransientStatus("session " + base_.session_id +
                      "  records=" + std::to_string(base_.records.size()));
   Render();

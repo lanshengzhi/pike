@@ -1,16 +1,18 @@
-#include "FullscreenViewport.hpp"
+#include "pike/tui/internal/FullscreenViewport.hpp"
 
 #include "DifferentialRenderer.hpp"
 #include "InlineImage.hpp"
+#include "Scrollbar.hpp"
 #include "TextLayout.hpp"
+#include "Theme.hpp"
 #include "Unicode.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -109,83 +111,6 @@ std::string TailFitToWidth(std::string_view text, int max_width) {
                         : SliceByColumn(text, w - max_width, w).text;
 }
 
-// Preserves the viewport's visible content when rows are inserted above it
-// (e.g. tail-only placeholders expanding to full history, or hydrated
-// pre-compaction history prepended). Without this, scroll_top_ stays in the
-// old coordinate space and teleports hundreds of lines toward the top.
-int ReanchorScrollTop(const std::vector<std::string>& prev,
-                      const std::vector<std::string>& next, int old_top,
-                      int viewport_h) {
-  if (old_top <= 0 || prev.empty() || next.empty() || viewport_h <= 0 ||
-      prev.size() == next.size()) {
-    return old_top;
-  }
-  const int prev_n = static_cast<int>(prev.size());
-  const int next_n = static_cast<int>(next.size());
-
-  auto has_text = [](const std::string& line) {
-    return StripAnsi(line).find_first_not_of(" \t") != std::string::npos;
-  };
-  struct AnchorRow {
-    int row;
-    const std::string* line;
-  };
-  std::array<AnchorRow, 3> anchors{};
-  int anchor_count = 0;
-  for (int y = 0; y < viewport_h && anchor_count < 3; ++y) {
-    const int r = old_top + y;
-    if (r < 0 || r >= prev_n) break;
-    if (has_text(prev[static_cast<std::size_t>(r)])) {
-      anchors[static_cast<std::size_t>(anchor_count++)] = {
-          r, &prev[static_cast<std::size_t>(r)]};
-    }
-  }
-  if (anchor_count == 0) return old_top;
-
-  auto matches_at = [&](int start) {
-    if (start < 0 || start >= next_n) return false;
-    for (int i = 0; i < anchor_count; ++i) {
-      const auto& a = anchors[static_cast<std::size_t>(i)];
-      const int idx = start + (a.row - anchors[0].row);
-      if (idx >= next_n || next[static_cast<std::size_t>(idx)] != *a.line) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  if (matches_at(anchors[0].row)) return old_top;
-
-  // The preserved tail block stays near the end of the transcript (modulo a
-  // small live-tail append), so a bounded backward search is sufficient.
-  const int slack = 4 * viewport_h + 256;
-  const int lower = std::max(0, next_n - prev_n - slack);
-  for (int pos = next_n - 1; pos >= lower; --pos) {
-    if (matches_at(pos)) return pos;
-  }
-  return old_top;
-}
-
-struct ScrollbarThumb {
-  int top{0};
-  int height{0};
-};
-
-ScrollbarThumb ComputeScrollbarThumb(int viewport_h, int total, int scroll_top,
-                                     int max_top) {
-  if (total <= viewport_h || viewport_h <= 0 || max_top <= 0) {
-    return {0, viewport_h};
-  }
-  int h =
-      std::max(1, static_cast<int>(std::lround(
-                      (static_cast<double>(viewport_h) * viewport_h) / total)));
-  if (viewport_h > 1) h = std::min(h, viewport_h - 1);
-  const int range = std::max(1, viewport_h - h);
-  const int top = static_cast<int>(
-      std::lround((static_cast<double>(scroll_top) / max_top) * range));
-  return {top, h};
-}
-
 std::string FormatScrollbarCell(const Theme* theme, bool on_thumb) {
   const char* glyph = on_thumb ? "┃" : "│";
   return theme == nullptr ? std::string{glyph}
@@ -202,19 +127,6 @@ std::string StyleSearchMatch(std::string_view plain, bool current,
   return theme->BgSgr(ThemeToken::kSearchMatchBg) +
          theme->FgSgr(ThemeToken::kSearchMatchText) + open +
          std::string{plain} + close + "\x1b[0m";
-}
-
-struct NormSelection {
-  int r0, c0, r1, c1;
-};
-
-NormSelection NormalizeSelection(const FullscreenViewport::TextSelection& s) {
-  NormSelection n{s.anchor_row, s.anchor_col, s.focus_row, s.focus_col};
-  if (n.r0 > n.r1 || (n.r0 == n.r1 && n.c0 > n.c1)) {
-    std::swap(n.r0, n.r1);
-    std::swap(n.c0, n.c1);
-  }
-  return n;
 }
 
 template <typename StyleFn>
@@ -236,25 +148,17 @@ std::string ApplySelectionHighlight(
     const FullscreenViewport::TextSelection& sel, int max_width,
     const Theme* theme) {
   if (!sel.HasRange()) return std::string{line};
-  const auto n = NormalizeSelection(sel);
-  if (doc_row < n.r0 || doc_row > n.r1) return std::string{line};
-  const int start = doc_row == n.r0 ? std::max(0, n.c0) : 0;
+  const auto [first, last] = std::minmax(sel.anchor, sel.focus);
+  if (doc_row < first.row || doc_row > last.row) return std::string{line};
+  const int start = doc_row == first.row ? std::max(0, first.col) : 0;
   const int end =
-      doc_row == n.r1 ? std::clamp(n.c1, start, max_width) : max_width;
+      doc_row == last.row ? std::min(last.col, max_width) : max_width;
   return SpliceSpan(
       line, start, end, max_width, max_width, true, [&](const std::string& p) {
         return theme != nullptr
                    ? theme->Bg(ThemeToken::kSelectedBg, theme->Inverse(p))
                    : ("\x1b[7m" + p + "\x1b[27m");
       });
-}
-
-std::string MatchKey(const FullscreenViewport::SearchMatch& m) {
-  if (m.segments.empty()) return {};
-  const auto& f = m.segments.front();
-  const auto& l = m.segments.back();
-  return std::to_string(f.row) + ":" + std::to_string(f.start_col) + ":" +
-         std::to_string(l.row) + ":" + std::to_string(l.end_col);
 }
 
 std::string ApplySearchHighlightsForRow(
@@ -265,16 +169,15 @@ std::string ApplySearchHighlightsForRow(
     return std::string{line};
   }
   const auto it = std::lower_bound(
-      matches.begin(), matches.end(), doc_row, [](const auto& m, int row) {
-        return m.segments.empty() || m.segments.back().row < row;
-      });
+      matches.begin(), matches.end(), doc_row,
+      [](const auto& m, int row) { return m.segments.back().row < row; });
   struct Range {
     int start, end;
     bool current;
   };
   std::vector<Range> ranges;
   for (auto cur = it; cur != matches.end(); ++cur) {
-    if (cur->segments.empty() || cur->segments.front().row > doc_row) break;
+    if (cur->segments.front().row > doc_row) break;
     const bool is_cur =
         static_cast<int>(cur - matches.begin()) == selected_index;
     for (const auto& seg : cur->segments) {
@@ -400,59 +303,97 @@ void FullscreenViewport::ResetInteraction() {
   ClearFlashMessage();
   EndScrollbarDrag();
   ClearSelection();
+  jump_ = {};
   wheel_scroll_.Reset();
 }
 
-void FullscreenViewport::ScrollBy(int delta_lines) {
-  if (!enabled_) return;
-  const int max_top = max_scroll_top();
-  scroll_top_ = std::clamp(scroll_top_ + delta_lines, 0, max_top);
-  follow_end_ = scroll_top_ >= max_top;
-}
-
-void FullscreenViewport::ScrollPage(int direction) {
-  ScrollBy(direction * std::max(1, last_transcript_height_ - 2));
-}
-
-void FullscreenViewport::ScrollHalfPage(int direction) {
-  ScrollBy(direction * std::max(1, last_transcript_height_ / 2));
-}
-
-void FullscreenViewport::ScrollTo(int target_row, bool disable_follow) {
-  if (!enabled_) return;
-  const int max_top = max_scroll_top();
-  scroll_top_ = std::clamp(target_row, 0, max_top);
-  follow_end_ = !disable_follow && scroll_top_ >= max_top;
+void FullscreenViewport::Reset() {
+  ResetInteraction();
+  follow_end_ = true;
 }
 
 int FullscreenViewport::max_scroll_top() const noexcept {
-  return std::max(0, static_cast<int>(last_transcript_lines_.size()) -
-                         std::max(1, last_transcript_height_));
+  return std::max(0, layout_.rows() - std::max(1, height_));
 }
 
-std::optional<int> FullscreenViewport::DocumentRowAt(
-    int screen_y) const noexcept {
-  if (!enabled_ || screen_y < 0 || screen_y >= last_transcript_height_) {
+void FullscreenViewport::MoveTo(int row, bool may_follow) {
+  if (!enabled_) return;
+  const int end = max_scroll_top();
+  const int top = std::clamp(row, 0, end);
+  follow_end_ = may_follow && top == end;
+  hold_end_ = !may_follow && top == end;
+  if (follow_end_ || top != scroll_top_) resize_anchor_.reset();
+  scroll_top_ = top;
+  jump_ = {};
+}
+
+void FullscreenViewport::ScrollPage(int direction) {
+  ScrollBy(direction * std::max(1, height_ - 2));
+}
+
+void FullscreenViewport::ScrollHalfPage(int direction) {
+  ScrollBy(direction * std::max(1, height_ / 2));
+}
+
+std::optional<FullscreenViewport::PromptPosition>
+FullscreenViewport::JumpToPrompt(int direction) {
+  std::vector<const TranscriptBlock*> prompts;
+  for (const TranscriptBlock& block : layout_.blocks) {
+    if (block.is_prompt) prompts.push_back(&block);
+  }
+  if (prompts.empty()) return std::nullopt;
+  const auto on_screen = [&](const TranscriptBlock* prompt) {
+    return prompt->first_row >= scroll_top_ &&
+           prompt->first_row < scroll_top_ + height_;
+  };
+  const int end = max_scroll_top();
+  auto found = prompts.end();
+  // Prompts sent since the jump are nearer than the one jumped to.
+  if (const auto last = std::find_if(
+          prompts.begin(), prompts.end(),
+          [&](const TranscriptBlock* p) { return p->id == jump_.to; });
+      last != prompts.end() && on_screen(*last) &&
+      prompts.back()->id == jump_.newest) {
+    if (direction > 0) {
+      found = last + 1;
+    } else if (last != prompts.begin()) {
+      found = last - 1;
+    }
+  } else if (direction > 0) {
+    if (end == 0 || scroll_top_ < end) {
+      found = std::find_if(prompts.begin(), prompts.end(), [&](const auto* p) {
+        return p->first_row > scroll_top_;
+      });
+    }
+  } else if (scroll_top_ >= end && prompts.back()->first_row > scroll_top_) {
+    found = prompts.end() - 1;
+  } else {
+    const auto below = std::find_if(
+        prompts.begin(), prompts.end(),
+        [&](const auto* p) { return p->first_row >= scroll_top_; });
+    if (below != prompts.begin()) found = below - 1;
+  }
+  if (found == prompts.end()) return std::nullopt;
+  MoveTo((*found)->first_row);
+  jump_ = {.to = (*found)->id, .newest = prompts.back()->id};
+  return PromptPosition{.number = static_cast<int>(found - prompts.begin()) + 1,
+                        .count = static_cast<int>(prompts.size())};
+}
+
+std::optional<int> FullscreenViewport::RowAt(int screen_y) const noexcept {
+  if (!enabled_ || screen_y < 0 || screen_y >= height_ ||
+      scroll_top_ + screen_y >= layout_.rows()) {
     return std::nullopt;
   }
-  const int doc_row = scroll_top_ + screen_y;
-  if (doc_row < 0 ||
-      doc_row >= static_cast<int>(last_transcript_lines_.size())) {
-    return std::nullopt;
-  }
-  return doc_row;
+  return scroll_top_ + screen_y;
 }
 
-void FullscreenViewport::ScrollToTop() {
-  if (!enabled_) return;
-  scroll_top_ = 0;
-  follow_end_ = max_scroll_top() == 0;
-}
-
-void FullscreenViewport::ScrollToBottom() {
-  if (!enabled_) return;
-  scroll_top_ = max_scroll_top();
-  follow_end_ = true;
+const TranscriptBlock* FullscreenViewport::BlockAt(int x,
+                                                   int y) const noexcept {
+  const auto row = RowAt(y);
+  return row && !IsOnScrollbar(x, y) && !IsPointInSearchBox(x, y)
+             ? layout_.BlockAt(*row)
+             : nullptr;
 }
 
 bool FullscreenViewport::IsPointOnScrollToEndIndicator(int x,
@@ -463,8 +404,8 @@ bool FullscreenViewport::IsPointOnScrollToEndIndicator(int x,
 }
 
 bool FullscreenViewport::IsOnScrollbar(int x, int y) const noexcept {
-  return enabled_ && last_scrollbar_shown_ && x == width_ - 1 && y >= 0 &&
-         y < last_transcript_height_;
+  return enabled_ && scrollbar_shown_ && x == width_ - 1 && y >= 0 &&
+         y < height_;
 }
 
 bool FullscreenViewport::IsPointInSearchBox(int x, int y) const noexcept {
@@ -485,29 +426,35 @@ int FullscreenViewport::SearchNavDirectionAt(int x, int y) const noexcept {
   return 0;
 }
 
+std::optional<std::string> FullscreenViewport::FoldableCardAt(int x,
+                                                              int y) const {
+  const TranscriptBlock* block = BlockAt(x, y);
+  if (block == nullptr || !block->card) return std::nullopt;
+  const int foldable =
+      block->card->expanded ? block->card->header_rows : block->rows;
+  return scroll_top_ + y < block->first_row + foldable
+             ? std::optional{block->id}
+             : std::nullopt;
+}
+
 void FullscreenViewport::BeginSelection(int x, int y) {
-  if (!enabled_ || y < 0 || y >= last_transcript_height_) {
-    selection_.active = false;
-    return;
-  }
-  const int row = scroll_top_ + y;
-  const int col = std::max(0, x);
-  selection_ = {true, row, col, row, col};
+  ClearSelection();
+  if (!enabled_ || y < 0 || y >= height_) return;
+  const TranscriptPoint at{scroll_top_ + y, std::max(0, x)};
+  selection_ = {.active = true, .anchor = at, .focus = at};
 }
 
 void FullscreenViewport::UpdateSelection(int x, int y) {
   if (!selection_.active) return;
-  selection_.focus_row =
-      scroll_top_ + std::clamp(y, 0, std::max(0, last_transcript_height_ - 1));
-  selection_.focus_col = std::max(0, x);
+  selection_.focus = {scroll_top_ + std::clamp(y, 0, std::max(0, height_ - 1)),
+                      std::max(0, x)};
 }
 
 bool FullscreenViewport::SelectWordAt(int x, int y) {
-  selection_.active = false;
-  const auto doc_row = x >= 0 ? DocumentRowAt(y) : std::nullopt;
+  ClearSelection();
+  const auto doc_row = x >= 0 ? RowAt(y) : std::nullopt;
   if (!doc_row) return false;
-  const std::string& raw =
-      last_transcript_lines_[static_cast<std::size_t>(*doc_row)];
+  const std::string& raw = layout_.lines[static_cast<std::size_t>(*doc_row)];
   if (IsImageLine(raw)) return false;
   const std::string plain = StripAnsi(raw);
   struct CellSpan {
@@ -536,47 +483,69 @@ bool FullscreenViewport::SelectWordAt(int x, int y) {
          cells[static_cast<std::size_t>(r) + 1U].cls == cls) {
     ++r;
   }
-  selection_ = {true, *doc_row, cells[static_cast<std::size_t>(l)].start,
-                *doc_row, cells[static_cast<std::size_t>(r)].end};
+  selection_ = {.active = true,
+                .anchor = {*doc_row, cells[static_cast<std::size_t>(l)].start},
+                .focus = {*doc_row, cells[static_cast<std::size_t>(r)].end}};
   return selection_.HasRange();
 }
 
 bool FullscreenViewport::SelectLineAt(int y) {
-  selection_.active = false;
-  const auto doc_row = DocumentRowAt(y);
+  ClearSelection();
+  const auto doc_row = RowAt(y);
   if (!doc_row) return false;
-  const std::string& raw =
-      last_transcript_lines_[static_cast<std::size_t>(*doc_row)];
+  const std::string& raw = layout_.lines[static_cast<std::size_t>(*doc_row)];
   const int w = IsImageLine(raw) ? 0 : VisibleWidth(raw);
   if (w <= 0) return false;
-  selection_ = {true, *doc_row, 0, *doc_row, w};
+  selection_ = {
+      .active = true, .anchor = {*doc_row, 0}, .focus = {*doc_row, w}};
   return true;
 }
 
 std::optional<std::string> FullscreenViewport::FinishSelection() {
-  if (!selection_.HasRange()) {
-    selection_.active = false;
+  if (!selection_.HasRange() || layout_.lines.empty()) {
+    ClearSelection();
     return std::nullopt;
   }
-  return SelectedText();
+  selection_.finished = true;
+  auto text = SelectedText();
+  if (!text || UnwrappedText(*text).empty()) return text;
+  // From now on it begins and ends at rows with text of it: what is written or
+  // unfolded next to that is not part of it.
+  const bool forward = selection_.anchor < selection_.focus;
+  TranscriptPoint& first = forward ? selection_.anchor : selection_.focus;
+  TranscriptPoint& last = forward ? selection_.focus : selection_.anchor;
+  const auto end_of_row = [&](int row) {
+    const std::string plain =
+        StripAnsi(layout_.lines[static_cast<std::size_t>(row)]);
+    return VisibleWidth(plain.substr(0, plain.find_last_not_of(' ') + 1));
+  };
+  if (last.row >= layout_.rows()) {
+    last = {layout_.rows() - 1, std::numeric_limits<int>::max()};
+  }
+  while (first.row < last.row && first.col >= end_of_row(first.row)) {
+    first = {first.row + 1, 0};
+  }
+  last.col = std::min(last.col, end_of_row(last.row));
+  while (first.row < last.row && last.col == 0) {
+    --last.row;
+    last.col = end_of_row(last.row);
+  }
+  return text;
 }
 
 std::optional<std::string> FullscreenViewport::SelectedText() const {
-  if (!selection_.HasRange() || last_transcript_lines_.empty()) {
-    return std::nullopt;
-  }
-  auto n = NormalizeSelection(selection_);
-  const int last = static_cast<int>(last_transcript_lines_.size()) - 1;
-  n.r0 = std::clamp(n.r0, 0, last);
-  n.r1 = std::clamp(n.r1, 0, last);
+  if (!selection_.HasRange() || layout_.lines.empty()) return std::nullopt;
+  const auto [first, last] = std::minmax(selection_.anchor, selection_.focus);
+  const int bottom = layout_.rows() - 1;
+  const int r0 = std::clamp(first.row, 0, bottom);
+  const int r1 = std::clamp(last.row, 0, bottom);
   std::string out;
-  for (int r = n.r0; r <= n.r1; ++r) {
-    if (r > n.r0) out.push_back('\n');
-    const std::string& raw =
-        last_transcript_lines_[static_cast<std::size_t>(r)];
-    const int sc = r == n.r0 ? std::max(0, n.c0) : 0;
+  for (int r = r0; r <= r1; ++r) {
+    if (r > r0) out.push_back('\n');
+    const std::string& raw = layout_.lines[static_cast<std::size_t>(r)];
+    const int sc = r == r0 ? std::max(0, first.col) : 0;
     const int ec =
-        r == n.r1 ? std::max(sc, n.c1) : std::max(width_, VisibleWidth(raw));
+        r == r1 ? std::max(sc, last.col) : std::max(width_, VisibleWidth(raw));
     const ColumnRange a = ExpandColumnRangeToGraphemes(raw, sc, ec);
     std::string piece =
         StripAnsi(SliceByColumn(raw, a.start_col, a.end_col).text);
@@ -587,44 +556,82 @@ std::optional<std::string> FullscreenViewport::SelectedText() const {
                      : std::optional<std::string>{std::move(out)};
 }
 
-void FullscreenViewport::ScrollScrollbarToPointer(int screen_y) {
-  const int total = static_cast<int>(last_transcript_lines_.size());
-  const int vh = std::max(1, last_transcript_height_);
-  const int max_top = max_scroll_top();
-  if (total <= vh || max_top <= 0) return;
-  const auto thumb = ComputeScrollbarThumb(vh, total, scroll_top_, max_top);
-  const int max_off = std::max(0, vh - thumb.height);
-  const int off = std::clamp(screen_y - scrollbar_grab_offset_, 0, max_off);
-  ScrollTo(max_off == 0 ? 0
-                        : static_cast<int>(std::lround(
-                              (static_cast<double>(off) / max_off) * max_top)));
+void FullscreenViewport::CarrySelection(
+    const TranscriptLayout& prev, const std::optional<std::string>& text) {
+  if (!selection_.active) return;
+  const bool forward = selection_.anchor < selection_.focus;
+  selection_.anchor = CarryPoint(prev, layout_, selection_.anchor, !forward);
+  selection_.focus = CarryPoint(prev, layout_, selection_.focus, forward);
+  // Its card folded, or what it covers was written anew.
+  if (selection_.finished && UnwrappedText(SelectedText().value_or("")) !=
+                                 UnwrappedText(text.value_or(""))) {
+    ClearSelection();
+  }
+}
+
+std::optional<FullscreenViewport::ScrollbarTrack>
+FullscreenViewport::DraggedTrack() const noexcept {
+  if (!drag_) return std::nullopt;
+  if (drag_->card.empty()) {
+    return ScrollbarTrack{
+        .visible = height_, .total = layout_.rows(), .scroll_top = scroll_top_};
+  }
+  const TranscriptBlock* block = layout_.Find(drag_->card);
+  if (block == nullptr || !block->card || block->card->scrollbar_col < 0) {
+    return std::nullopt;
+  }
+  return ScrollbarTrack{
+      .top = block->first_row + block->card->header_rows - scroll_top_,
+      .visible = block->card->body_rows,
+      .total = block->card->total_body_rows,
+      .scroll_top = block->card->scroll_top};
 }
 
 bool FullscreenViewport::BeginScrollbarDrag(int x, int y) {
-  if (!IsOnScrollbar(x, y)) return false;
-  ClearSelection();
-  scrollbar_dragging_ = true;
-  const int total = static_cast<int>(last_transcript_lines_.size());
-  const int vh = std::max(1, last_transcript_height_);
-  const int max_top = max_scroll_top();
-  if (total <= vh || max_top <= 0) {
-    scrollbar_grab_offset_ = 0;
-    return true;
+  ScrollbarDrag drag{};
+  if (!IsOnScrollbar(x, y)) {
+    const TranscriptBlock* block = BlockAt(x, y);
+    if (block == nullptr || !block->card || x != block->card->scrollbar_col) {
+      return false;
+    }
+    const int body_row =
+        scroll_top_ + y - block->first_row - block->card->header_rows;
+    if (body_row < 0 || body_row >= block->card->body_rows) return false;
+    drag.card = block->id;
   }
-  const auto thumb = ComputeScrollbarThumb(vh, total, scroll_top_, max_top);
-  const bool on_thumb = y >= thumb.top && y < thumb.top + thumb.height;
-  scrollbar_grab_offset_ = on_thumb ? (y - thumb.top) : (thumb.height / 2);
-  if (!on_thumb) ScrollScrollbarToPointer(y);
+  ClearSelection();
+  drag_ = drag;
+  if (const auto track = DraggedTrack()) {
+    const auto thumb =
+        ComputeScrollbarThumb(track->visible, track->total, track->scroll_top);
+    const int grab = y - track->top - thumb.top;
+    if (grab >= 0 && grab < thumb.height) {
+      drag.pointer_y = y;
+      drag.grab = grab;
+      drag_ = std::move(drag);
+    }
+  }
   return true;
 }
 
-void FullscreenViewport::UpdateScrollbarDrag(int y) {
-  if (scrollbar_dragging_) ScrollScrollbarToPointer(y);
-}
-
-void FullscreenViewport::EndScrollbarDrag() {
-  scrollbar_dragging_ = false;
-  scrollbar_grab_offset_ = 0;
+std::optional<FullscreenViewport::CardScroll>
+FullscreenViewport::UpdateScrollbarDrag(int y) {
+  const auto track = DraggedTrack();
+  if (!drag_ || !track) return std::nullopt;
+  ScrollbarDrag& drag = *drag_;
+  if (drag.grab && y == drag.pointer_y) return std::nullopt;
+  drag.pointer_y = y;
+  const int grab = drag.grab.value_or(
+      ComputeScrollbarThumb(track->visible, track->total, 0).height / 2);
+  drag.grab = grab;
+  const int target =
+      ScrollTopForThumb(track->visible, track->total, y - track->top - grab);
+  if (drag.card.empty()) {
+    MoveTo(target);
+    return std::nullopt;
+  }
+  if (target == track->scroll_top) return std::nullopt;
+  return CardScroll{.record_id = drag.card, .offset = target};
 }
 
 void FullscreenViewport::OpenSearch(std::string prev_key,
@@ -634,146 +641,86 @@ void FullscreenViewport::OpenSearch(std::string prev_key,
              .prev_key_label = prev_key.empty() ? std::string{"Unbound"}
                                                 : std::move(prev_key),
              .next_key_label = next_key.empty() ? std::string{"Unbound"}
-                                                : std::move(next_key),
-             .anchor_row = scroll_top_};
+                                                : std::move(next_key)};
+}
+
+void FullscreenViewport::CloseSearch() {
+  if (search_.active && hold_end_) {
+    hold_end_ = false;
+    follow_end_ = true;
+  }
+  search_ = {};
 }
 
 void FullscreenViewport::SetSearchQuery(std::string query) {
   if (!search_.active || query == search_.query) return;
-  if (search_.selected_index >= 0 &&
-      search_.selected_index < static_cast<int>(search_.matches.size()) &&
-      !search_.matches[static_cast<std::size_t>(search_.selected_index)]
-           .segments.empty()) {
-    search_.anchor_row =
-        search_.matches[static_cast<std::size_t>(search_.selected_index)]
-            .segments.front()
-            .row;
-  } else {
-    search_.anchor_row = scroll_top_;
-  }
+  search_.at = {search_.selected_index >= 0 ? search_.at.row : scroll_top_, 0};
   search_.query = std::move(query);
-  search_.selection_mode = SearchSelectionMode::kQuery;
-  RefreshSearch();
+  RefreshSearch(SearchStep::kQuery);
 }
 
-void FullscreenViewport::StepSearch(SearchSelectionMode mode) {
-  if (!search_.active || search_.query.empty()) return;
-  search_.selection_mode = mode;
-  RefreshSearch();
-}
-
-bool FullscreenViewport::RebuildSearchCorpusIfNeeded() {
-  if (search_.has_corpus && search_.cached_lines == last_transcript_lines_) {
-    return false;
-  }
-  search_.cached_lines = last_transcript_lines_;
-  search_.corpus = {};
-  bool pending_sep = false;
-  for (int row = 0; row < static_cast<int>(search_.cached_lines.size());
-       ++row) {
-    const std::string& raw =
-        search_.cached_lines[static_cast<std::size_t>(row)];
-    if (!IsImageLine(raw)) {
-      IndexSearchLine(StripAnsi(raw), row, search_.corpus, pending_sep);
-    }
-    if (!search_.corpus.text.empty()) pending_sep = true;
-  }
-  search_.has_corpus = true;
-  return true;
-}
-
-void FullscreenViewport::RefreshSearch() {
+void FullscreenViewport::RefreshSearch(SearchStep step) {
   if (!search_.active) return;
-  const std::string norm = NormalizeSearchQuery(search_.query);
-  if (norm.empty() || last_transcript_lines_.empty()) {
-    if (norm.empty()) search_.normalized_query.clear();
+  const std::string query = NormalizeSearchQuery(search_.query);
+  if (query.empty()) {
+    search_.normalized_query.clear();
     search_.matches.clear();
     search_.selected_index = -1;
-    search_.selected_key.clear();
-    if (norm.empty() && !last_transcript_lines_.empty()) {
-      search_.selection_mode = SearchSelectionMode::kRetain;
+    return;
+  }
+  const bool changed = !search_.corpus || query != search_.normalized_query;
+  if (!changed && step == SearchStep::kStay) return;
+  if (!search_.corpus) {
+    search_.corpus = SearchCorpus{};
+    bool pending_sep = false;
+    for (int row = 0; row < layout_.rows(); ++row) {
+      const std::string& raw = layout_.lines[static_cast<std::size_t>(row)];
+      if (!IsImageLine(raw)) {
+        IndexSearchLine(StripAnsi(raw), row, *search_.corpus, pending_sep);
+      }
+      if (!search_.corpus->text.empty()) pending_sep = true;
     }
-    return;
   }
-  const bool lines_changed = RebuildSearchCorpusIfNeeded();
-  const bool recomputed = lines_changed || norm != search_.normalized_query;
-  if (recomputed) {
-    search_.normalized_query = norm;
-    search_.matches = FindCorpusMatches(search_.corpus, norm);
+  if (changed) {
+    search_.normalized_query = query;
+    search_.matches = FindCorpusMatches(*search_.corpus, query);
+    search_.selected_index = -1;
   }
-  if (!recomputed && search_.selection_mode == SearchSelectionMode::kRetain) {
-    return;
-  }
-  const bool should_reveal =
-      search_.selection_mode != SearchSelectionMode::kRetain;
   const int count = static_cast<int>(search_.matches.size());
-  int exact = search_.selected_index;
-  if (recomputed) {
-    exact = -1;
-    if (!search_.selected_key.empty()) {
-      for (int i = 0; i < count; ++i) {
-        if (MatchKey(search_.matches[static_cast<std::size_t>(i)]) ==
-            search_.selected_key) {
-          exact = i;
-          break;
-        }
-      }
+  if (count == 0) return;
+  if (search_.selected_index < 0) {
+    const auto next = std::lower_bound(
+        search_.matches.begin(), search_.matches.end(), search_.at,
+        [](const SearchMatch& m, TranscriptPoint at) {
+          return m.start() < at;
+        });
+    search_.selected_index = static_cast<int>(next - search_.matches.begin());
+    if (next == search_.matches.end()) {
+      search_.selected_index = step == SearchStep::kQuery ? 0 : count - 1;
     }
   }
-  int next = -1;
-  if (count > 0) {
-    const int base =
-        exact >= 0 ? exact : std::min(search_.selected_index, count - 1);
-    switch (search_.selection_mode) {
-      case SearchSelectionMode::kQuery: {
-        const auto it = std::lower_bound(
-            search_.matches.begin(), search_.matches.end(), search_.anchor_row,
-            [](const SearchMatch& m, int anchor) {
-              return (m.segments.empty() ? 0 : m.segments.front().row) < anchor;
-            });
-        next = it != search_.matches.end()
-                   ? static_cast<int>(it - search_.matches.begin())
-                   : 0;
-        break;
-      }
-      case SearchSelectionMode::kNext:
-        next = base < 0 ? 0 : (base + 1) % count;
-        break;
-      case SearchSelectionMode::kPrevious:
-        next = base < 0 ? (count - 1) : (base - 1 + count) % count;
-        break;
-      case SearchSelectionMode::kRetain:
-        next = exact >= 0 ? exact
-                          : std::clamp(search_.selected_index, 0, count - 1);
-        break;
-    }
+  if (step == SearchStep::kNext) {
+    search_.selected_index = (search_.selected_index + 1) % count;
+  } else if (step == SearchStep::kPrevious) {
+    search_.selected_index = (search_.selected_index + count - 1) % count;
   }
-  search_.selected_index = next;
-  search_.selected_key =
-      next >= 0 ? MatchKey(search_.matches[static_cast<std::size_t>(next)])
-                : std::string{};
-  search_.selection_mode = SearchSelectionMode::kRetain;
-  if (should_reveal) RevealActiveSearchMatch();
+  search_.at =
+      search_.matches[static_cast<std::size_t>(search_.selected_index)].start();
+  if (step != SearchStep::kStay) RevealSearchMatch();
 }
 
-void FullscreenViewport::RevealActiveSearchMatch() {
-  if (!search_.active || search_.selected_index < 0 ||
-      search_.selected_index >= static_cast<int>(search_.matches.size())) {
-    return;
-  }
-  const auto& sel =
-      search_.matches[static_cast<std::size_t>(search_.selected_index)];
-  if (sel.segments.empty()) return;
-  const int vh = std::max(1, last_transcript_height_);
-  const int first = sel.segments.front().row;
-  const int last = sel.segments.back().row;
-  const int target = (first < scroll_top_ || last > scroll_top_ + vh - 1)
-                         ? (first - vh / 3)
-                         : scroll_top_;
-  ScrollTo(target, /*disable_follow=*/true);
+void FullscreenViewport::RevealSearchMatch() {
+  const auto& segments =
+      search_.matches[static_cast<std::size_t>(search_.selected_index)]
+          .segments;
+  const int height = std::max(1, height_);
+  const bool on_screen = segments.front().row >= scroll_top_ &&
+                         segments.back().row < scroll_top_ + height;
+  MoveTo(on_screen ? scroll_top_ : segments.front().row - height / 3,
+         /*may_follow=*/false);
 }
 
-std::vector<std::string> FullscreenViewport::RenderTranscriptLines(
+TranscriptLayout FullscreenViewport::LayOutTranscript(
     int width, int transcript_h,
     const TranscriptRenderCallback& render_transcript) const {
   if (scrollbar_mode_ == ScrollbarMode::kAlways) {
@@ -782,12 +729,68 @@ std::vector<std::string> FullscreenViewport::RenderTranscriptLines(
   if (scrollbar_mode_ == ScrollbarMode::kNever || width <= 1) {
     return render_transcript(width);
   }
-  const bool pred = last_scrollbar_shown_;
-  auto lines = render_transcript(pred ? (width - 1) : width);
-  const bool need =
-      transcript_h > 0 && static_cast<int>(lines.size()) > transcript_h;
+  const bool pred = scrollbar_shown_;
+  auto layout = render_transcript(pred ? (width - 1) : width);
+  const bool need = transcript_h > 0 && layout.rows() > transcript_h;
   return need != pred ? render_transcript(need ? (width - 1) : width)
-                      : std::move(lines);
+                      : std::move(layout);
+}
+
+TranscriptLayout FullscreenViewport::TakeLayout(TranscriptLayout next,
+                                                int width, int transcript_h) {
+  const auto selected = SelectedText();
+  const auto track = DraggedTrack();
+  const bool resized = width != width_;
+  const bool showed_all = max_scroll_top() == 0;
+  TranscriptLayout prev = std::exchange(layout_, std::move(next));
+  width_ = width;
+  height_ = transcript_h;
+
+  CarrySelection(prev, selected);
+  if (search_.active) {
+    search_.at = CarryPoint(prev, layout_, search_.at);
+    if (prev.lines != layout_.lines) search_.corpus.reset();
+    RefreshSearch(SearchStep::kStay);
+  }
+
+  const int end = max_scroll_top();
+  if (hold_end_ && showed_all && end > 0 && !resized && !search_.active) {
+    follow_end_ = true;
+  }
+  if (follow_end_) {
+    hold_end_ = false;
+    scroll_top_ = end;
+  } else {
+    const auto top_for = [&](TranscriptPoint at) {
+      return std::clamp(at.row, 0, end);
+    };
+    const TranscriptPoint top{scroll_top_, 0};
+    const auto anchor =
+        resize_anchor_ ? FindTextPlace(layout_, *resize_anchor_) : std::nullopt;
+    scroll_top_ = top_for(CarryPoint(prev, layout_, top));
+    if (prev.width == layout_.width) {
+      // Its text folded away, or more of the transcript got below it.
+      if (!anchor || top_for(*anchor) != scroll_top_) resize_anchor_.reset();
+    } else if (anchor) {
+      scroll_top_ = top_for(*anchor);
+    } else {
+      resize_anchor_ = TextPlaceAt(prev, top);
+    }
+    hold_end_ = scroll_top_ == end && (hold_end_ || resized || search_.active);
+    follow_end_ = scroll_top_ == end && !hold_end_;
+  }
+  if (follow_end_) resize_anchor_.reset();
+
+  // Whatever moved under the pointer, the next step of a drag starts from what
+  // is on screen now.
+  if (const auto moved = DraggedTrack();
+      drag_ && drag_->grab && track && moved && !track->SameSize(*moved)) {
+    drag_->grab =
+        drag_->pointer_y - moved->top -
+        ComputeScrollbarThumb(moved->visible, moved->total, moved->scroll_top)
+            .top;
+  }
+  return prev;
 }
 
 namespace {
@@ -805,35 +808,23 @@ void AppendScrollbarCell(std::string& line, int vis_w, int cw, bool in_thumb,
 
 }  // namespace
 
-int FullscreenViewport::ComposeTranscript(
-    std::vector<std::string> transcript_lines, int width, int transcript_h,
-    const Theme* theme, std::vector<std::string>& screen_out,
-    int* dirty_start_y_out) {
-  std::vector<std::string> prev_transcript = std::move(last_transcript_lines_);
-  last_transcript_lines_ = std::move(transcript_lines);
-  last_transcript_height_ = transcript_h;
-  width_ = width;
-  const int total = static_cast<int>(last_transcript_lines_.size());
-  const int prev_total = static_cast<int>(prev_transcript.size());
-  const int max_top = std::max(0, total - transcript_h);
-  if (follow_end_) {
-    scroll_top_ = max_top;
-  } else {
-    scroll_top_ = ReanchorScrollTop(prev_transcript, last_transcript_lines_,
-                                    scroll_top_, transcript_h);
-    scroll_top_ = std::clamp(scroll_top_, 0, max_top);
-    if (!search_.active) follow_end_ = scroll_top_ >= max_top;
-  }
-  if (search_.active) RefreshSearch();
+int FullscreenViewport::ComposeTranscript(TranscriptLayout layout, int width,
+                                          int transcript_h, const Theme* theme,
+                                          std::vector<std::string>& screen_out,
+                                          int* dirty_start_y_out) {
+  const TranscriptLayout prev =
+      TakeLayout(std::move(layout), width, transcript_h);
+  const int total = layout_.rows();
+  const int prev_total = prev.rows();
 
   const bool show_sb =
       transcript_h > 0 &&
       (scrollbar_mode_ == ScrollbarMode::kAlways ||
        (scrollbar_mode_ == ScrollbarMode::kAuto && total > transcript_h));
-  last_scrollbar_shown_ = show_sb;
+  scrollbar_shown_ = show_sb;
   const int cw = show_sb ? std::max(1, width - 1) : width;
   const auto thumb =
-      show_sb ? ComputeScrollbarThumb(transcript_h, total, scroll_top_, max_top)
+      show_sb ? ComputeScrollbarThumb(transcript_h, total, scroll_top_)
               : ScrollbarThumb{};
   const std::string sb_track =
       show_sb ? FormatScrollbarCell(theme, false) : std::string{};
@@ -863,8 +854,8 @@ int FullscreenViewport::ComposeTranscript(
     const bool doc_matches =
         (doc_row >= total && doc_row >= prev_total) ||
         (doc_row < total && doc_row < prev_total &&
-         last_transcript_lines_[static_cast<std::size_t>(doc_row)] ==
-             prev_transcript[static_cast<std::size_t>(doc_row)]);
+         layout_.lines[static_cast<std::size_t>(doc_row)] ==
+             prev.lines[static_cast<std::size_t>(doc_row)]);
     return doc_matches ? &composed_cache_.lines[static_cast<std::size_t>(old_y)]
                        : nullptr;
   };
@@ -890,7 +881,7 @@ int FullscreenViewport::ComposeTranscript(
     int vis_w = 0;
     bool is_image = false;
     if (doc_row < total) {
-      line = last_transcript_lines_[static_cast<std::size_t>(doc_row)];
+      line = layout_.lines[static_cast<std::size_t>(doc_row)];
       is_image = IsImageLine(line);
       if (!is_image) {
         if (search_.active) {
@@ -936,8 +927,9 @@ int FullscreenViewport::ComposeTranscript(
 void FullscreenViewport::CompositeScrollToEndIndicator(
     std::vector<std::string>& screen, int width, int height, int transcript_h,
     int content_width, bool overlay_active) {
-  if (scroll_to_end_indicator_.empty() || follow_end_ || overlay_active ||
-      transcript_h <= 0 || width <= 0 || content_width <= 0 ||
+  if (scroll_to_end_indicator_.empty() || follow_end_ ||
+      max_scroll_top() == 0 || overlay_active || transcript_h <= 0 ||
+      width <= 0 || content_width <= 0 ||
       static_cast<std::size_t>(transcript_h - 1) >= screen.size() ||
       IsImageLine(screen[static_cast<std::size_t>(transcript_h - 1)])) {
     return;
