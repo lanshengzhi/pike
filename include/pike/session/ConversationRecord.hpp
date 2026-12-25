@@ -226,8 +226,8 @@ struct CompactionBoundaryRecord {
   static constexpr std::string_view kKind = "compaction";
   std::string summary{};
   std::size_t compacted_record_count{0};
+  // Empty when the boundary kept nothing.
   std::string first_kept_record_id{};
-  std::size_t kept_record_count{0};
   std::int64_t tokens_before{0};
   std::optional<pike::ai::TokenUsage> usage{};
   std::string details_json{};

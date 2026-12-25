@@ -268,7 +268,6 @@ TEST_CASE(
         .summary = "compacted summary",
         .compacted_record_count = 4,
         .first_kept_record_id = "r5",
-        .kept_record_count = 2,
         .tokens_before = 12345,
         .usage = u,
         .details_json = R"({"mode":"auto"})",
@@ -386,12 +385,12 @@ TEST_CASE(
       }
       if (entry.id == "r11") {
         CheckContainsAll(
-            line,
-            {R"("type":"compaction")", R"("first_kept_record_id":"r5")",
-             R"("kept_record_count":2)", R"("tokens_before":12345)",
-             R"("provider":"anthropic")", R"("model":"claude-sonnet-4")"});
-        CheckContainsNone(line, {"firstKeptEntryId", "tokensBefore",
-                                 "systemMessage", "_pike"});
+            line, {R"("type":"compaction")", R"("first_kept_record_id":"r5")",
+                   R"("tokens_before":12345)", R"("provider":"anthropic")",
+                   R"("model":"claude-sonnet-4")"});
+        CheckContainsNone(
+            line, {"firstKeptEntryId", "tokensBefore", "kept_record_count",
+                   "systemMessage", "_pike"});
       }
       if (entry.id == "r10") {
         CheckContainsAll(
@@ -677,7 +676,6 @@ TEST_CASE(
                      .summary = "compacted summary",
                      .compacted_record_count = 210,
                      .first_kept_record_id = first_kept_id,
-                     .kept_record_count = 6,
                      .tokens_before = 90000,
                  });
     push("rcd1", RuntimeContextDeltaRecord{.kind = "skill",
@@ -768,7 +766,7 @@ TEST_CASE(
     CHECK(std::holds_alternative<RuntimeContextDeltaRecord>(*rcd_it->record));
 
     std::vector<std::string> lazy_ctx_ids;
-    for (const auto* r : ActiveContextRecords(lazy_snap)) {
+    for (const auto* r : ActiveWindowRecords(lazy_snap)) {
       lazy_ctx_ids.push_back(r->id);
     }
     const std::size_t lazy_count_before = lazy_snap.records.size();
@@ -793,9 +791,9 @@ TEST_CASE(
     REQUIRE(full_snap.labels.size() == 1U);
     CHECK(full_snap.labels[0].label == "genesis-mark");
 
-    // Active context prior to the new prompt must match the prefix of the full
-    // hydrated active context 100% identically.
-    const auto full_ctx = ActiveContextRecords(full_snap);
+    // The Active Window before the new prompt must match the start of the fully
+    // hydrated one exactly.
+    const auto full_ctx = ActiveWindowRecords(full_snap);
     REQUIRE(full_ctx.size() >= lazy_ctx_ids.size() + 2U);
     for (std::size_t i = 0; i < lazy_ctx_ids.size(); ++i) {
       CHECK(full_ctx[i]->id == lazy_ctx_ids[i]);
@@ -1120,7 +1118,6 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
          CompactionBoundaryRecord{.summary = "summary-main",
                                   .compacted_record_count = 210,
                                   .first_kept_record_id = first_kept,
-                                  .kept_record_count = 6,
                                   .tokens_before = 80000,
                                   .provider = "anthropic",
                                   .model = "claude-sonnet-4"},
@@ -1164,103 +1161,6 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
         loaded->Snapshot(), [](const auto& r) { return r.text == "p0"; });
     REQUIRE(u0 != nullptr);
     CHECK(u0->turn_id == std::optional<std::string>{"turn-0"});
-  }
-
-  SUBCASE(
-      "lazy-load indexing reads snake_case kept_record_count fallback when "
-      "first_kept_record_id is empty") {
-    CreateDirectories(sdir.path());
-    const std::string lazy_krc = sdir.path() + "/lazy-kept-record-count.jsonl";
-    std::string body =
-        EncodeSessionHeaderJson("sess-lazy-krc", "2026-01-01T00:00:00.000Z",
-                                ws.Path()) +
-        "\n";
-    std::string prev;
-    auto push = [&](const std::string& id, const ConversationRecord& rec,
-                    std::string_view tid = {}) {
-      body += EncodeSessionEntryJson(id, prev, "2026-01-01T00:00:01.000Z", rec,
-                                     tid);
-      body.push_back('\n');
-      prev = id;
-    };
-    push("g0", SessionGenesisRecord{.content = "sys", .timestamp_ms = 1},
-         "turn-0");
-    const std::string payload(16384U, 'z');
-    for (int i = 0; i < 72; ++i) {
-      const std::string tid = "turn-" + std::to_string(i);
-      push("u" + std::to_string(i),
-           UserPromptRecord{.text = "krc-p" + std::to_string(i),
-                            .timestamp_ms = 10 + i},
-           tid);
-      push("a" + std::to_string(i),
-           AssistantTurnRecord{.text = "krc-r" + std::to_string(i),
-                               .stop_reason = "stop",
-                               .timestamp_ms = 11 + i},
-           tid);
-      push("t" + std::to_string(i),
-           ToolExecutionRecord{.tool_call_id = "c" + std::to_string(i),
-                               .tool_name = "read",
-                               .content = payload,
-                               .timestamp_ms = 12 + i},
-           tid);
-    }
-    // Omit first_kept_record_id so lazy indexing MUST rely on snake_case
-    // kept_record_count = 6 (turns 70 and 71: u70,a70,t70,u71,a71,t71).
-    push("cmp1",
-         CompactionBoundaryRecord{.summary = "summary-krc",
-                                  .compacted_record_count = 210,
-                                  .first_kept_record_id = "",
-                                  .kept_record_count = 6,
-                                  .tokens_before = 80000,
-                                  .provider = "anthropic",
-                                  .model = "claude-sonnet-4"},
-         "turn-cmp");
-    push("u_tail", UserPromptRecord{.text = "tail-q", .timestamp_ms = 900},
-         "turn-tail");
-    push("a_tail", AssistantTurnRecord{.text = "tail-a", .timestamp_ms = 901},
-         "turn-tail");
-    REQUIRE(body.find(R"("kept_record_count":6)") != std::string::npos);
-    WriteFile(lazy_krc, body);
-
-    auto rt = ModelRuntime::CreateMock({});
-    auto loaded = OpenDurableSession(
-        loop, rt, pipe, SessionOpenSpec::Open(lazy_krc, sdir.path()),
-        {.model = "mock-model"});
-    const auto& lazy_snap = loaded->Snapshot();
-    CHECK(lazy_snap.has_deferred_prefix);
-    CHECK(lazy_snap.active_cursor == "a_tail");
-    // Kept suffix (turns 70 & 71) must be loaded immediately; turn 69 must be
-    // deferred.
-    CHECK(FindRecord<UserPromptRecord>(lazy_snap, [](const auto& r) {
-            return r.text == "krc-p70";
-          }) != nullptr);
-    CHECK(FindRecord<UserPromptRecord>(lazy_snap, [](const auto& r) {
-            return r.text == "krc-p71";
-          }) != nullptr);
-    CHECK(FindRecord<UserPromptRecord>(lazy_snap, [](const auto& r) {
-            return r.text == "krc-p69";
-          }) == nullptr);
-    const auto* cmp = FindRecord<CompactionBoundaryRecord>(
-        lazy_snap, [](const auto&) { return true; });
-    REQUIRE(cmp != nullptr);
-    CHECK(std::get<CompactionBoundaryRecord>(*cmp->record).kept_record_count ==
-          6);
-    CHECK(std::get<CompactionBoundaryRecord>(*cmp->record)
-              .compacted_record_count == 210);
-
-    // Full hydration restores all 70 deferred turns (210 records) and preserves
-    // the boundary counts.
-    const std::size_t lazy_count = lazy_snap.records.size();
-    REQUIRE(loaded->EnsureFullHistoryLoaded().has_value());
-    const auto& full_snap = loaded->Snapshot();
-    CHECK_FALSE(full_snap.has_deferred_prefix);
-    CHECK(full_snap.records.size() == lazy_count + 210U);
-    CHECK(FindRecord<UserPromptRecord>(full_snap, [](const auto& r) {
-            return r.text == "krc-p0";
-          }) != nullptr);
-    CHECK(FindRecord<UserPromptRecord>(full_snap, [](const auto& r) {
-            return r.text == "krc-p69";
-          }) != nullptr);
   }
 
   SUBCASE(
@@ -1312,7 +1212,6 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
          CompactionBoundaryRecord{.summary = "summary-main",
                                   .compacted_record_count = 210,
                                   .first_kept_record_id = first_kept,
-                                  .kept_record_count = 6,
                                   .tokens_before = 80000},
          "turn-cmp");
     push("u_main", UserPromptRecord{.text = "main-q", .timestamp_ms = 900},
@@ -1614,7 +1513,6 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
          CompactionBoundaryRecord{.summary = "compaction-1",
                                   .compacted_record_count = 90,
                                   .first_kept_record_id = "u34",
-                                  .kept_record_count = 6,
                                   .tokens_before = 50000},
          "turn-cmp1");
     for (int i = 36; i <= 72; ++i) {
@@ -1639,7 +1537,6 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
          CompactionBoundaryRecord{.summary = "compaction-2",
                                   .compacted_record_count = 100,
                                   .first_kept_record_id = "u71",
-                                  .kept_record_count = 6,
                                   .tokens_before = 60000},
          "turn-cmp2");
     push("u_main", UserPromptRecord{.text = "main-q", .timestamp_ms = 900},
@@ -1778,7 +1675,6 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     push("cmp1", CompactionBoundaryRecord{.summary = "summary-handoff",
                                           .compacted_record_count = 211,
                                           .first_kept_record_id = first_kept,
-                                          .kept_record_count = 6,
                                           .tokens_before = 80000});
     const ContextHandoffRecord post_handoff{
         .handoff_id = std::nullopt,

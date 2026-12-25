@@ -63,8 +63,12 @@ The replacement of an old model-visible prefix with a structured summary while r
 _Avoid_: History deletion, assistant-text copy
 
 **Compaction Boundary**:
-A Conversation Record that carries the replacement summary, the first-kept record identity, and the retained-suffix size so repeated compaction and resume rebuild the same model-visible context.
+A Conversation Record that carries the replacement summary and the first-kept record identity so repeated compaction and resume rebuild the same **Active Window**.
 _Avoid_: Session reset, checkpoints directory
+
+**Active Window**:
+The part of the active branch the model still sees: the latest **Compaction Boundary**'s summary, the records it kept, and everything after it. Without a boundary, the whole branch.
+_Avoid_: Context entries, active transcript, kept span
 
 **Context Handoff**:
 An atomic **Conversation Record** injected by an **External Host** carrying prior cross-session or cross-runtime conversation history and framing context, compiled by the **Context Compiler** into multi-turn model messages after frozen **Session Genesis** without polluting the operator's first prompt.

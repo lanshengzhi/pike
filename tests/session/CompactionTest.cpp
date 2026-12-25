@@ -507,6 +507,7 @@ TEST_CASE(
     CHECK(completed[2].status == "noop");
     CHECK(completed[2].trigger == "manual");
     CHECK(completed[2].compacted_record_count == 0);
+    CHECK(completed[2].kept_record_count == completed[1].kept_record_count);
     CHECK(completed[2].before_tokens == completed[2].after_tokens);
 
     // Native /compact <instructions> via SubmitPrompt.

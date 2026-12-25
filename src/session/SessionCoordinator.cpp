@@ -548,20 +548,11 @@ std::string FormatMcpStartupStatus(
 }
 
 bool HasResumableContext(const ConversationHistory& history) {
-  const auto entries = detail::CollectLineageEntries(history);
-  if (entries.empty()) {
-    return false;
-  }
-  const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
-  if (window.last_boundary < entries.size()) {
-    return true;
-  }
-  for (std::size_t i = window.span_start; i < entries.size(); ++i) {
-    if (detail::IsVisibleContent(*entries[i].record)) {
-      return true;
-    }
-  }
-  return false;
+  const ActiveWindow window = history.ResolveActiveWindow();
+  return window.boundary != nullptr ||
+         std::ranges::any_of(window.records, [](const auto& entry) {
+           return detail::IsVisibleContent(*entry.record);
+         });
 }
 
 Result<std::string> ResolveSwitchBranchTarget(

@@ -461,6 +461,8 @@ struct CompactionCompleted {
   std::int64_t after_tokens{0};
   std::string summary{};
   std::size_t compacted_record_count{0};
+  // Records the new boundary kept, or for "noop" all those in the Active
+  // Window. Never counts a boundary.
   std::size_t kept_record_count{0};
   std::string first_kept_record_id{};
   bool aborted{false};
@@ -685,10 +687,10 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 [[nodiscard]] bool ActiveBranchHasTurn(const ReadModelBase& base,
                                        std::string_view turn_id);
 
-// Returns the active branch's effective model-context entries. With no
-// Compaction Boundary this is the full active lineage. Otherwise it contains
-// only the latest boundary, its retained non-genesis suffix, and later entries.
-[[nodiscard]] std::vector<const ReadRecord*> ActiveContextRecords(
+// Returns the Active Window. With no Compaction Boundary this is the full
+// active lineage. Otherwise it contains the latest boundary first, then the
+// records it kept except Session Genesis, then later records.
+[[nodiscard]] std::vector<const ReadRecord*> ActiveWindowRecords(
     const ReadModelBase& base);
 
 // Cumulative session statistics aggregated over ALL records in `base.records`

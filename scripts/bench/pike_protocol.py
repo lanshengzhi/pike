@@ -740,7 +740,6 @@ def convert_pi_v3_record_to_pike_v4(rec: dict[str, Any]) -> dict[str, Any]:
             "summary": str(rec.get("summary") or ""),
             "compacted_record_count": int(rec.get("compactedRecordCount", 0) or 0),
             "first_kept_record_id": str(rec.get("firstKeptEntryId") or rec.get("first_kept_record_id") or ""),
-            "kept_record_count": int(rec.get("keptRecordCount", 0) or 0),
             "tokens_before": int(rec.get("tokensBefore", rec.get("tokens_before", 0)) or 0),
         }
     if rtype == "branch_summary":
