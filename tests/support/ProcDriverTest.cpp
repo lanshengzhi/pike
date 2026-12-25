@@ -126,28 +126,33 @@ TEST_CASE("ProcDriver: exit/signal, streaming, limits, merged stderr, stdin") {
 
     std::vector<std::string> evs;
     const auto base = EventLoop::Now();
-    (void)loop.ScheduleTimer(base + 60ms, [&] { evs.push_back("timer"); });
     Cap ca, cb;
+    // Each step starts the next, so the order holds however slowly the child
+    // starts: a1 arrives, the timer fires while the child waits, then a2.
+    OpId aop = 0;
     auto sa = procs.Spawn(
-        {"/bin/sh", "-c", "printf 'a1'; sleep 0.15; printf 'a2'"}, {},
-        [&](St, std::string_view d) { evs.push_back("A:" + std::string(d)); },
+        {"/bin/sh", "-c", "printf 'a1'; read -r _; printf 'a2'"},
+        {.stdin_pipe = true},
+        [&](St, std::string_view d) {
+          evs.push_back("A:" + std::string(d));
+          if (d != "a1") return;
+          (void)loop.ScheduleTimerAfter(10ms, [&] {
+            evs.push_back("timer");
+            CHECK(procs.WriteStdin(aop, "\n").has_value());
+          });
+        },
         OnExit(ca));
     auto sb = procs.Spawn({"/bin/sh", "-c", "printf 'b1' >&2; exit 5"}, {}, {},
                           OnExit(cb));
     REQUIRE(sa.has_value());
     REQUIRE(sb.has_value());
+    aop = *sa;
     REQUIRE(loop.RunUntil(*sa, base + 5s).has_value());
     REQUIRE(loop.RunUntil(*sb, base + 5s).has_value());
     CHECK(cb.out.exit_code == 5);
     CHECK(cb.out.stderr_data == "b1");
     CHECK_FALSE(procs.Cancel(*sa));
-    auto idx = [&](std::string_view k) -> long {
-      for (std::size_t i = 0; i < evs.size(); ++i)
-        if (evs[i] == k) return static_cast<long>(i);
-      return -1;
-    };
-    CHECK(idx("timer") > idx("A:a1"));
-    CHECK(idx("timer") < idx("A:a2"));
+    CHECK(evs == std::vector<std::string>{"A:a1", "timer", "A:a2"});
 
     constexpr std::size_t kCap = 4096;
     std::size_t cbo = 0, cbe = 0;
@@ -475,12 +480,19 @@ TEST_CASE(
     }
 
     Cap cc;
-    auto sp =
-        procs.Spawn({"/bin/sh", "-c", "sleep 60 & echo $!; exit 0"},
-                    {.merge_stderr = true, .orphan_pipe_drain_window = 2000ms},
-                    {}, OnExit(cc));
+    OpId cop = 0;
+    // Counted from the child's output, not from the spawn: a slow child would
+    // otherwise be cancelled before it reports the descendant's pid.
+    auto sp = procs.Spawn(
+        {"/bin/sh", "-c", "sleep 60 & echo $!; exit 0"},
+        {.merge_stderr = true, .orphan_pipe_drain_window = 2000ms},
+        [&](St, std::string_view) {
+          (void)loop.ScheduleTimerAfter(60ms,
+                                        [&] { CHECK(procs.Cancel(cop)); });
+        },
+        OnExit(cc));
     REQUIRE(sp.has_value());
-    (void)loop.ScheduleTimerAfter(60ms, [&] { CHECK(procs.Cancel(*sp)); });
+    cop = *sp;
     REQUIRE(loop.RunUntil(*sp, EventLoop::Now() + 5s).has_value());
     REQUIRE(cc.done);
     CHECK(cc.out.reason == ER::kCancelled);
