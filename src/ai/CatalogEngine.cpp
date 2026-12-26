@@ -452,11 +452,17 @@ struct FamilyRule {
   bool supports_document{false};
 };
 
-constexpr std::array<FamilyRule, 25> kFamilyHeuristics = {{
+constexpr std::array<FamilyRule, 28> kFamilyHeuristics = {{
     {"claude-opus-5", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
     {"claude-sonnet-5", false, 200'000, 64'000, ThinkingLevel::kMax, true,
      true},
     {"claude-haiku-5", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
+    {"claude-opus-4-0", false, 200'000, 32'000, ThinkingLevel::kMax, true,
+     true},
+    {"claude-opus-4-1", false, 200'000, 32'000, ThinkingLevel::kMax, true,
+     true},
+    {"claude-opus-4-2025", false, 200'000, 32'000, ThinkingLevel::kMax, true,
+     true},
     {"claude-opus-4", false, 200'000, 64'000, ThinkingLevel::kMax, true, true},
     {"claude-sonnet-4", false, 200'000, 64'000, ThinkingLevel::kMax, true,
      true},

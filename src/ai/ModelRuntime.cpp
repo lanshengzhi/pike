@@ -1598,6 +1598,8 @@ pike::Status PrepareStreamAdapter(
   if (resolved.model_info) {
     req.thinking =
         ClampThinkingLevel(req.thinking, resolved.model_info->reasoning_levels);
+    req.context_window = resolved.model_info->context_window;
+    req.max_output_tokens = resolved.model_info->max_output_tokens;
   }
   adapter = owned.get();
   return pike::Ok();

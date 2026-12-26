@@ -197,6 +197,10 @@ struct InferenceRequest {
   std::string system_suffix{};
   std::vector<ModelMessage> messages{};
   SamplingParameters sampling{};
+  // Caller's estimate of the input size; 0 when it has none. With it, a request
+  // that must state an output limit and has no `sampling.max_tokens` asks for
+  // all the output that the model has and the context window leaves room for.
+  std::size_t input_tokens_estimate{0};
   // Tool descriptors advertised for this request; empty when tool-less.
   std::vector<ToolSchema> tools{};
   // Consecutive suffixes of tools, anchored before the indicated message.
@@ -224,6 +228,9 @@ struct InferenceRequest {
   std::string session_id{};
   // Monotonic prefix cache plan computed by ContextCompiler.
   CachePlan cache{};
+  // Resolved limits of the routed model; 0 when unknown.
+  std::int64_t context_window{0};
+  std::int64_t max_output_tokens{0};
   // Resolved wire-compatibility overrides (provider -> model -> request).
   ProviderCompat compat{};
   // Optional structured JSON Schema output constraint.

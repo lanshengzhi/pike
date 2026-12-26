@@ -1537,6 +1537,40 @@ std::int32_t ResolveAnthropicBudget(ThinkingLevel level,
   return 0;
 }
 
+struct AnthropicOutputLimit {
+  std::int64_t max_tokens{0};
+  std::int64_t thinking_budget{0};  // Part of max_tokens; 0 for no thinking.
+};
+
+// Anthropic requires a limit, rejects one above the model's own, and rejects
+// input plus limit above the context window. The margins for an input counted
+// higher than estimated are Pi's (`clampMaxTokensToContext`).
+AnthropicOutputLimit ResolveAnthropicOutputLimit(const InferenceRequest& req,
+                                                 std::int64_t budget) {
+  constexpr std::int64_t kUnknownModelLimit = 8192;
+  constexpr std::int64_t kSafetyTokens = 4096;
+  constexpr std::int64_t kRoomWithoutWideMargin = 32768;
+  constexpr std::int64_t kMinThinkingBudget = 1024;
+  constexpr std::int64_t kMinAnswerTokens = 1024;
+  const auto input = static_cast<std::int64_t>(req.input_tokens_estimate);
+  const bool use_model_limit = req.max_output_tokens > 0 && input > 0;
+  std::int64_t limit = req.sampling.max_tokens.value_or(
+      use_model_limit ? req.max_output_tokens : kUnknownModelLimit);
+  if (budget > 0) limit = std::max(limit, budget + kSafetyTokens);
+  if (req.max_output_tokens > 0) limit = std::min(limit, req.max_output_tokens);
+  if (req.context_window > 0 && input > 0) {
+    const std::int64_t left = req.context_window - input;
+    std::int64_t room = left - std::max(kSafetyTokens, input * 15 / 100);
+    if (room < kRoomWithoutWideMargin) {
+      room = std::min(kRoomWithoutWideMargin, left - kSafetyTokens);
+    }
+    limit = std::min(limit, std::max<std::int64_t>(1, room));
+  }
+  budget = std::min(budget, limit - kMinAnswerTokens);
+  return {.max_tokens = limit,
+          .thinking_budget = budget >= kMinThinkingBudget ? budget : 0};
+}
+
 bool NativeAnthropicTools(const InferenceRequest& req) {
   if (req.compat.tool_updates != ToolUpdateMode::kChanges) return false;
   if (req.tool_changes.empty()) return !req.tools.empty();
@@ -1658,7 +1692,10 @@ struct AnthropicTraits {
     w.BeginObject();
     w.Field("model", bare);
     w.Field("stream", true);
-    std::int32_t max_tokens = req.sampling.max_tokens.value_or(8192);
+    const AnthropicOutputLimit limit = ResolveAnthropicOutputLimit(
+        req, use_adaptive
+                 ? 0
+                 : ResolveAnthropicBudget(req.thinking, req.thinking_budgets));
     const bool has_output_effort =
         use_adaptive && req.thinking != ThinkingLevel::kOff;
     const bool has_output_schema = req.output_schema.has_value() &&
@@ -1677,13 +1714,10 @@ struct AnthropicTraits {
         }
       }
     } else {
-      const std::int32_t budget =
-          ResolveAnthropicBudget(req.thinking, req.thinking_budgets);
-      if (budget > 0) {
-        max_tokens = std::max(max_tokens, budget + 4096);
+      if (limit.thinking_budget > 0) {
         w.BeginObject("thinking");
         w.Field("type", "enabled");
-        w.Field("budget_tokens", budget);
+        w.Field("budget_tokens", limit.thinking_budget);
         w.EndObject();
       } else if (req.sampling.temperature) {
         w.Field("temperature", *req.sampling.temperature);
@@ -1703,7 +1737,7 @@ struct AnthropicTraits {
       }
       w.EndObject();
     }
-    w.Field("max_tokens", max_tokens);
+    w.Field("max_tokens", limit.max_tokens);
 
     const CacheRetention ret = req.cache.retention;
     const std::set<std::size_t> bps = ValidMessageBreakpoints(req);

@@ -468,6 +468,7 @@ struct SessionCoordinator::Impl::PromptRun
     const std::size_t est_tokens =
         std::max(compaction.EstimateContextTokens(window, req),
                  compaction.EstimateRequestTokens(req));
+    req.input_tokens_estimate = est_tokens;
     const auto mask_res = MaskStaleToolOutputs(
         req, compaction.config().observation_masking,
         compaction.config().context_window_tokens, est_tokens,
