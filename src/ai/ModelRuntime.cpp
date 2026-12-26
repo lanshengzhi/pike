@@ -1637,55 +1637,60 @@ pike::Task<pike::Status> SleepOnLoopTask(
       std::move(token));
 }
 
-pike::Task<pike::Result<pike::HttpResponse>> PostOAuthRefreshTask(
-    pike::WeakHandle<ModelRuntime::Impl> weak_impl, pike::HttpRequest req,
-    pike::CancelToken token) {
-  co_return co_await pike::AwaitAsyncOp<pike::Result<pike::HttpResponse>>(
+// Spends the refresh token and stores its successor. The provider may drop the
+// old token as soon as the request arrives, so only the request's own timeout
+// ends this early; `locked` keeps other processes from spending it twice.
+pike::Task<pike::Result<std::string>> RotateOAuthTokenTask(
+    pike::WeakHandle<ModelRuntime::Impl> weak_impl, std::string provider_name,
+    OAuthCredentialData current,
+    std::optional<pike::config::LockedCredentialStore> locked) {
+  auto resp = co_await pike::AwaitAsyncOp<pike::Result<pike::HttpResponse>>(
       weak_impl,
-      [weak_impl, req = std::move(req)](
+      [weak_impl, req = runtime_detail::BuildOAuthRefreshHttpRequest(
+                      provider_name, current)](
           ModelRuntime::Impl& live, auto on_complete) mutable -> pike::AsyncOp {
-        if (!live.http) {
-          on_complete(pike::Fail(pike::ErrorCode::kInternal,
-                                 "ModelRuntime has no HTTP client"));
-          return {};
-        }
         constexpr std::size_t kMaxOAuthRespBytes = std::size_t{1} << 20;
-        auto op_id = std::make_shared<pike::OpId>(0);
-        auto st = std::make_shared<TrackedOp>();
         auto started = live.http->StartBuffered(
-            std::move(req), kMaxOAuthRespBytes,
-            [weak_impl, st,
-             on_complete](pike::Result<pike::HttpResponse> resp) mutable {
-              if (st->completed) return;
-              st->completed = true;
-              if (auto* owner = weak_impl.Get(); owner && st->op_key != 0) {
-                owner->in_flight_ops.erase(std::exchange(st->op_key, 0));
-              }
-              on_complete(std::move(resp));
-            });
+            std::move(req), kMaxOAuthRespBytes, on_complete);
         if (!started) {
-          st->completed = true;
           on_complete(std::unexpected(std::move(started.error())));
           return {};
         }
-        *op_id = *started;
-        pike::AsyncOp cancel_op{
-            .op = *op_id, .cancel = [weak_impl, op_id]() {
-              if (auto* owner = weak_impl.Get();
-                  owner && owner->http && *op_id != 0) {
-                (void)owner->http->Cancel(std::exchange(*op_id, 0));
-              }
-            }};
-        return AttachTrackedOp(weak_impl, st, std::move(cancel_op), on_complete,
-                               "model runtime destroyed during OAuth refresh");
+        return {.op = *started, .cancel = [weak_impl, op = *started]() {
+                  if (auto* owner = weak_impl.Get(); owner && owner->http) {
+                    (void)owner->http->Cancel(op);
+                  }
+                }};
       },
-      [](pike::AsyncAbortReason r) -> pike::Result<pike::HttpResponse> {
+      [](pike::AsyncAbortReason) -> pike::Result<pike::HttpResponse> {
         return pike::Fail(pike::ErrorCode::kCancelled,
-                          r == pike::AsyncAbortReason::kOwnerDestroyed
-                              ? "model runtime destroyed before OAuth refresh"
-                              : "OAuth token refresh cancelled");
-      },
-      std::move(token));
+                          "model runtime destroyed before OAuth refresh");
+      });
+  if (!resp.has_value()) {
+    co_return std::unexpected(std::move(resp.error()));
+  }
+  auto* live = weak_impl.Get();
+  if (!live) {
+    co_return pike::Fail(pike::ErrorCode::kCancelled,
+                         "model runtime destroyed during OAuth refresh");
+  }
+  const std::int64_t now = live->NowUnixSec();
+  auto parsed = runtime_detail::ParseOAuthRefreshResponse(provider_name,
+                                                          current, *resp, now);
+  if (!parsed.has_value()) {
+    co_return std::unexpected(std::move(parsed.error()));
+  }
+  if (locked.has_value()) {
+    auto cred = runtime_detail::FromOAuthCredentialData(*parsed);
+    cred.updated_at_unix_sec = now;
+    if (auto saved = locked->SetCredential(provider_name, std::move(cred));
+        !saved.has_value()) {
+      co_return std::unexpected(std::move(saved.error()));
+    }
+    locked->Release();
+  }
+  live->ApplyRefreshedOAuth(provider_name, *parsed);
+  co_return parsed->access_token;
 }
 
 pike::Task<pike::Result<std::string>> EnsureFreshOAuthTokenTask(
@@ -1763,35 +1768,37 @@ pike::Task<pike::Result<std::string>> EnsureFreshOAuthTokenTask(
     }
   }
 
-  pike::HttpRequest refresh_req =
-      runtime_detail::BuildOAuthRefreshHttpRequest(provider_name, current);
-  auto resp =
-      co_await PostOAuthRefreshTask(weak_impl, std::move(refresh_req), token);
-  if (!resp.has_value()) {
-    co_return std::unexpected(std::move(resp.error()));
-  }
-  live = weak_impl.Get();
-  if (!live) {
-    co_return pike::Fail(pike::ErrorCode::kCancelled,
-                         "model runtime destroyed during OAuth refresh");
-  }
-  now = live->NowUnixSec();
-  auto parsed = runtime_detail::ParseOAuthRefreshResponse(provider_name,
-                                                          current, *resp, now);
-  if (!parsed.has_value()) {
-    co_return std::unexpected(std::move(parsed.error()));
-  }
-  if (locked.has_value()) {
-    auto cred = runtime_detail::FromOAuthCredentialData(*parsed);
-    cred.updated_at_unix_sec = now;
-    if (auto saved = locked->SetCredential(provider_name, std::move(cred));
-        !saved.has_value()) {
-      co_return std::unexpected(std::move(saved.error()));
-    }
-    locked->Release();
-  }
-  live->ApplyRefreshedOAuth(provider_name, *parsed);
-  co_return parsed->access_token;
+  // `token` ends the wait here, not the refresh.
+  co_return co_await pike::AwaitAsyncOp<pike::Result<std::string>>(
+      weak_impl,
+      [weak_impl, provider_name = std::move(provider_name),
+       current = std::move(current),
+       locked = std::move(locked)](ModelRuntime::Impl& owner,
+                                   auto on_complete) mutable -> pike::AsyncOp {
+        auto st = std::make_shared<TrackedOp>();
+        auto op = pike::StartTask(
+            owner.http->Loop(),
+            RotateOAuthTokenTask(weak_impl, std::move(provider_name),
+                                 std::move(current), std::move(locked)),
+            [weak_impl, st,
+             on_complete](pike::Result<std::string> result) mutable {
+              st->completed = true;
+              if (auto* alive = weak_impl.Get(); alive && st->op_key != 0) {
+                alive->in_flight_ops.erase(std::exchange(st->op_key, 0));
+              }
+              on_complete(std::move(result));
+            });
+        (void)AttachTrackedOp(weak_impl, st, std::move(op), on_complete,
+                              "model runtime destroyed during OAuth refresh");
+        return {};
+      },
+      [](pike::AsyncAbortReason r) -> pike::Result<std::string> {
+        return pike::Fail(pike::ErrorCode::kCancelled,
+                          r == pike::AsyncAbortReason::kOwnerDestroyed
+                              ? "model runtime destroyed before OAuth refresh"
+                              : "OAuth token refresh cancelled");
+      },
+      std::move(token));
 }
 
 pike::Task<pike::Status> WarmRouteConfigCommandsTask(
