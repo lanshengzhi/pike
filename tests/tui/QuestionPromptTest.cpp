@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace {
+namespace question_prompt_test {
 
 using namespace std::chrono_literals;
 using namespace pike;
@@ -84,8 +84,6 @@ struct QuestionHarness {
 constexpr std::string_view kTwoFields = R"({"type":"object","properties":{
   "name":{"type":"string","description":"Who it is for"},
   "sure":{"type":"boolean"}},"required":["name"]})";
-
-}  // namespace
 
 TEST_CASE("Question prompt: the operator fills in a form") {
   QuestionHarness q{R"({"type":"object","properties":{
@@ -341,3 +339,5 @@ TEST_CASE(
   CHECK_FALSE(q.h.vt.Contains("typed into the form"));
   CHECK(notified() == 1);
 }
+
+}  // namespace question_prompt_test
