@@ -2,6 +2,7 @@
 
 #include "Theme.hpp"
 #include "pike/tui/internal/SyntaxHighlight.hpp"
+#include "pike/tui/internal/TranscriptLayout.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -93,14 +94,6 @@ ExecutionOutputSummary AppendExecutionOutput(
 
 inline constexpr int kExpandedCardVisibleLines = 12;
 
-struct CardScrollbarThumb {
-  int top{0};
-  int height{0};
-};
-
-[[nodiscard]] CardScrollbarThumb ComputeCardScrollbarThumb(
-    int visible_rows, int total_rows, int scroll_offset) noexcept;
-
 struct PreparedCard {
   std::string header{};
   std::vector<std::string> collapsed_sublines{};
@@ -117,12 +110,7 @@ struct PreparedCard {
 
 struct MaterializedCard {
   std::vector<std::string> lines{};
-  int header_line_count{0};
-  int body_start_offset{0};
-  int body_line_count{0};
-  int total_body_lines{0};
-  int scroll_offset{0};
-  int scrollbar_col{-1};
+  TranscriptCard card{};
 };
 
 enum class ToolCardState : std::uint8_t { kPending = 0, kSuccess, kError };

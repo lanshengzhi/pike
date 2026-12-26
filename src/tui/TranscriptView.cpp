@@ -132,11 +132,15 @@ void AppendMoved(std::vector<std::string>& dst, std::vector<std::string> src) {
              std::make_move_iterator(src.end()));
 }
 
-void AppendBlock(std::vector<std::string>& lines,
-                 std::vector<std::string> block) {
-  if (block.empty()) return;
-  if (!lines.empty()) lines.emplace_back();
-  AppendMoved(lines, std::move(block));
+// Adds a block below a blank row, or right below the last one when `joined`.
+TranscriptBlock& AddBlock(TranscriptLayout& out, std::string id,
+                          std::vector<std::string> lines, bool joined = false) {
+  if (!joined && !out.lines.empty()) out.lines.emplace_back();
+  out.blocks.push_back({.id = std::move(id),
+                        .first_row = out.rows(),
+                        .rows = static_cast<int>(lines.size())});
+  AppendMoved(out.lines, std::move(lines));
+  return out.blocks.back();
 }
 
 template <typename CacheMap>
@@ -325,15 +329,14 @@ std::string FormatGroupedInt(std::int64_t value) {
   return out;
 }
 
-void ApplyOsc133Zone(std::vector<std::string>& lines) {
-  if (lines.empty()) return;
-  lines.front().insert(0, kOsc133ZoneStart);
+void ApplyOsc133Zone(std::string& first_line, std::string& last_line) {
+  first_line.insert(0, kOsc133ZoneStart);
   const std::string end_seq =
       std::string{kOsc133ZoneEnd} + std::string{kOsc133ZoneFinal};
-  if (lines.size() == 1)
-    lines.back() += end_seq;
+  if (&first_line == &last_line)
+    last_line += end_seq;
   else
-    lines.back().insert(0, end_seq);
+    last_line.insert(0, end_seq);
 }
 
 MarkdownRenderOptions MakeMdOpts(const TranscriptRenderOptions& o) {
@@ -968,6 +971,12 @@ std::vector<std::string> RenderStartupHeaderLines(
 
 // ---- TranscriptView Public API --------------------------------------------
 
+// Tells the answers of a turn, while they are written and once they are
+// records.
+static std::string AnswerId(const std::string& turn_id, int number) {
+  return "answer/" + turn_id + "/" + std::to_string(number);
+}
+
 std::string FormatCompactCount(std::int64_t value) {
   std::array<char, 32> buf{};
   if (value >= 1'000'000) {
@@ -983,43 +992,25 @@ std::string FormatCompactCount(std::int64_t value) {
   return std::to_string(value);
 }
 
-void TranscriptView::ToggleRecordExpanded(const std::string& record_id) {
-  if (record_id.empty()) return;
-  card_scroll_offsets_.erase(record_id);
-  if (const auto it = record_overrides_.find(record_id);
-      it != record_overrides_.end()) {
-    record_overrides_.erase(it);
+void TranscriptView::PlaceNotices(const std::string& after) {
+  for (auto it = notices_.rbegin(); it != notices_.rend() && !it->after; ++it) {
+    it->after = after;
     ++prefix_state_generation_;
-    return;
   }
-  OverrideKind kind = OverrideKind::kUnknown;
-  for (const auto& s : last_layout_meta_.card_spans) {
-    if (s.record_id == record_id) {
-      kind = s.is_tool       ? OverrideKind::kTool
-             : s.is_thinking ? OverrideKind::kThinking
-                             : OverrideKind::kUnknown;
-      break;
-    }
+}
+
+void TranscriptView::ToggleRecordExpanded(const std::string& record_id) {
+  card_scroll_offsets_.erase(record_id);
+  if (record_overrides_.erase(record_id) == 0) {
+    record_overrides_.emplace(record_id, OverrideKind::kUnknown);
   }
-  record_overrides_.emplace(record_id, kind);
   ++prefix_state_generation_;
 }
 
-bool TranscriptView::SetCardScrollOffset(const std::string& record_id,
+void TranscriptView::SetCardScrollOffset(const std::string& record_id,
                                          int offset) {
-  if (record_id.empty()) return false;
-  for (const auto& s : last_layout_meta_.card_spans) {
-    if (s.record_id != record_id) continue;
-    const int max_s = s.max_scroll();
-    if (!s.expanded || max_s <= 0) return false;
-    const int next = std::clamp(offset, 0, max_s);
-    const int cur = std::clamp(s.scroll_offset, 0, max_s);
-    if (next == cur) return false;
-    card_scroll_offsets_[record_id] = next;
-    ++prefix_state_generation_;
-    return true;
-  }
-  return false;
+  card_scroll_offsets_[record_id] = offset;
+  ++prefix_state_generation_;
 }
 
 void TranscriptView::ClearToolOverrides() {
@@ -1090,61 +1081,42 @@ const TranscriptView::CachedEntry& TranscriptView::EnsureRecordCached(
 void TranscriptView::AppendRecordEntry(const pike::session::ReadRecord* rec,
                                        const CachedEntry& entry, int width,
                                        const Theme& theme,
-                                       std::vector<std::string>& out,
+                                       const std::string& answer_id,
+                                       TranscriptLayout& out,
                                        bool& last_was_tool) {
-  if (entry.card.has_value()) {
-    int scroll_off = 0;
-    if (const auto sit = card_scroll_offsets_.find(rec->id);
-        sit != card_scroll_offsets_.end()) {
-      scroll_off = sit->second;
-    }
-    MaterializedCard mat =
-        MaterializeCard(*entry.card, scroll_off, width, theme);
-    std::vector<std::string> rec_lines = mat.lines;
-    if (!entry.suffix_lines.empty()) {
-      if (!rec_lines.empty()) rec_lines.emplace_back();
-      rec_lines.insert(rec_lines.end(), entry.suffix_lines.begin(),
-                       entry.suffix_lines.end());
-    }
-    if (rec_lines.empty()) return;
-    if (entry.apply_osc133) ApplyOsc133Zone(rec_lines);
-    if (!out.empty() && !(last_was_tool && entry.is_tool)) {
-      out.emplace_back();
-    }
-    const int sr = static_cast<int>(out.size());
-    out.insert(out.end(), std::make_move_iterator(rec_lines.begin()),
-               std::make_move_iterator(rec_lines.end()));
-    last_layout_meta_.card_spans.push_back({
-        .record_id = rec->id,
-        .start_row = sr,
-        .header_end_row = sr + mat.header_line_count,
-        .end_row = sr + static_cast<int>(mat.lines.size()),
-        .body_start_row = sr + mat.body_start_offset,
-        .body_end_row = sr + mat.body_start_offset + mat.body_line_count,
-        .scrollbar_col = mat.scrollbar_col,
-        .total_body_lines = mat.total_body_lines,
-        .visible_body_lines = mat.body_line_count,
-        .scroll_offset = mat.scroll_offset,
-        .expanded = entry.card->expanded,
-        .is_tool = entry.is_tool,
-        .is_thinking = entry.is_thinking,
-    });
-    last_was_tool = entry.is_tool;
+  if (!entry.card) {
+    if (entry.lines.empty()) return;
+    TranscriptBlock& block = AddBlock(out, rec->id, entry.lines);
+    block.is_prompt =
+        rec->record &&
+        std::holds_alternative<pike::session::UserPromptRecord>(*rec->record);
+    if (!answer_id.empty()) block.live_id = answer_id + "/text";
+    last_was_tool = false;
     return;
   }
-
-  if (entry.lines.empty()) return;
-  if (!out.empty()) out.emplace_back();
-  const int sr = static_cast<int>(out.size());
-  out.insert(out.end(), entry.lines.begin(), entry.lines.end());
-  if (rec->record &&
-      std::holds_alternative<pike::session::UserPromptRecord>(*rec->record)) {
-    last_layout_meta_.prompt_rows.push_back(sr);
+  const auto scrolled = card_scroll_offsets_.find(rec->id);
+  MaterializedCard mat = MaterializeCard(
+      *entry.card,
+      scrolled == card_scroll_offsets_.end() ? 0 : scrolled->second, width,
+      theme);
+  std::vector<std::string> suffix = entry.suffix_lines;
+  if (entry.apply_osc133) {
+    ApplyOsc133Zone(mat.lines.front(),
+                    suffix.empty() ? mat.lines.back() : suffix.back());
   }
-  last_was_tool = false;
+  TranscriptBlock& block = AddBlock(out, rec->id, std::move(mat.lines),
+                                    last_was_tool && entry.is_tool);
+  block.card = mat.card;
+  if (!answer_id.empty()) block.live_id = answer_id + "/thinking";
+  if (!suffix.empty()) {
+    TranscriptBlock& text =
+        AddBlock(out, rec->id + "/suffix", std::move(suffix));
+    if (!answer_id.empty()) text.live_id = answer_id + "/text";
+  }
+  last_was_tool = entry.is_tool;
 }
 
-std::vector<std::string> TranscriptView::Render(
+TranscriptLayout TranscriptView::Render(
     const pike::session::ReadModelBase& base, int width, const Theme& theme,
     const TranscriptRenderOptions& opts) {
   width = std::max(1, width);
@@ -1163,94 +1135,66 @@ std::vector<std::string> TranscriptView::Render(
                           opts.caps.hyperlinks,
                           opts.cell_dims};
   const HistoryFingerprint fp = MakeHistoryFingerprint(base);
-  if (prefix_cache_.valid && prefix_cache_.base_key == base_key &&
-      prefix_cache_.history == fp &&
-      prefix_cache_.prefix_state_generation == prefix_state_generation_ &&
-      prefix_cache_.tail_only_min_rows == opts.tail_only_min_rows) {
-    last_layout_meta_ = prefix_cache_.layout_meta;
-    std::vector<std::string> lines = prefix_cache_.lines;
-    AppendLiveTail(base, width, theme, opts, lines,
-                   prefix_cache_.last_was_tool);
-    return lines;
-  }
-
-  last_layout_meta_ = {};
-  const auto active_records = pike::session::ActiveLineageRecords(base);
-  auto estimate_rows = [](const CachedEntry& entry) -> std::size_t {
-    if (!entry.card.has_value()) return entry.lines.size();
-    const auto& card = *entry.card;
-    std::size_t n = 1U;
-    if (!card.expanded) {
-      n += card.collapsed_sublines.size();
-    } else {
-      const std::size_t body_n = card.body_lines.size();
-      const auto cap =
-          static_cast<std::size_t>(std::max(1, card.max_visible_lines));
-      n += (card.scrollable && body_n > cap) ? cap : body_n;
+  if (!prefix_cache_.valid || !(prefix_cache_.base_key == base_key) ||
+      !(prefix_cache_.history == fp) ||
+      prefix_cache_.prefix_state_generation != prefix_state_generation_) {
+    prefix_cache_ = {.base_key = base_key,
+                     .history = fp,
+                     .prefix_state_generation = prefix_state_generation_,
+                     .layout = {.width = width},
+                     .valid = true};
+    TranscriptLayout& layout = prefix_cache_.layout;
+    if (!startup_header_lines_.empty()) {
+      AddBlock(layout, "header", startup_header_lines_);
     }
-    if (!entry.suffix_lines.empty()) n += 1U + entry.suffix_lines.size();
-    return n;
-  };
-
-  bool last_was_tool = false;
-  std::vector<std::string> lines;
-  if (opts.tail_only_min_rows > 0 && active_records.size() > 24U) {
-    std::vector<std::string> notice_lines;
-    for (const auto& n : notices_) {
-      AppendBlock(notice_lines, RenderNotice(n, width, theme, opts));
-    }
-    std::size_t accum_rows = notice_lines.size();
-    std::size_t first_idx = active_records.size();
-    const auto target_rows = static_cast<std::size_t>(opts.tail_only_min_rows);
-    while (first_idx > 0U && accum_rows < target_rows) {
-      --first_idx;
-      const CachedEntry& entry = EnsureRecordCached(
-          active_records[first_idx], base_key, width, theme, opts, base.cwd);
-      if (const std::size_t n = estimate_rows(entry); n > 0U) {
-        accum_rows += n + 1U;
+    auto notice = notices_.begin();
+    const auto add_notices = [&](std::string_view after) {
+      for (; notice != notices_.end() && notice->after == after; ++notice) {
+        auto lines = RenderNotice(notice->notice, width, theme, opts);
+        if (lines.empty()) continue;
+        AddBlock(layout, notice->id, std::move(lines));
+        prefix_cache_.last_was_tool = false;
       }
-    }
-    if (first_idx > 0U) {
-      const std::size_t placeholder_rows = first_idx * 4U;
-      lines.reserve(placeholder_rows + accum_rows + 8U);
-      lines.resize(placeholder_rows);
-    } else {
-      lines = startup_header_lines_;
-    }
-    for (std::size_t i = first_idx; i < active_records.size(); ++i) {
-      const auto* rec = active_records[i];
+    };
+    add_notices({});
+    for (const auto* rec : pike::session::ActiveLineageRecords(base)) {
+      std::string answer_id;
+      if (rec->turn_id) {
+        if (*rec->turn_id != prefix_cache_.turn_id) {
+          prefix_cache_.turn_id = *rec->turn_id;
+          prefix_cache_.answers = 0;
+        }
+        if (rec->record &&
+            std::holds_alternative<pike::session::AssistantTurnRecord>(
+                *rec->record)) {
+          answer_id = AnswerId(*rec->turn_id, prefix_cache_.answers++);
+        }
+      }
       AppendRecordEntry(
           rec, EnsureRecordCached(rec, base_key, width, theme, opts, base.cwd),
-          width, theme, lines, last_was_tool);
+          width, theme, answer_id, layout, prefix_cache_.last_was_tool);
+      add_notices(rec->id);
     }
-    if (!notice_lines.empty()) {
-      AppendBlock(lines, std::move(notice_lines));
-      last_was_tool = false;
-    }
-  } else {
-    lines = startup_header_lines_;
-    for (const auto* rec : active_records) {
-      AppendRecordEntry(
-          rec, EnsureRecordCached(rec, base_key, width, theme, opts, base.cwd),
-          width, theme, lines, last_was_tool);
-    }
-    for (const auto& n : notices_) {
-      if (auto nl = RenderNotice(n, width, theme, opts); !nl.empty()) {
-        AppendBlock(lines, std::move(nl));
-        last_was_tool = false;
-      }
+    // Notices whose record is not shown go last.
+    while (notice != notices_.end()) {
+      const auto& after = notice->after;
+      if (!after) break;
+      add_notices(*after);
     }
   }
-  prefix_cache_.base_key = base_key;
-  prefix_cache_.history = fp;
-  prefix_cache_.prefix_state_generation = prefix_state_generation_;
-  prefix_cache_.tail_only_min_rows = opts.tail_only_min_rows;
-  prefix_cache_.lines = lines;
-  prefix_cache_.layout_meta = last_layout_meta_;
-  prefix_cache_.last_was_tool = last_was_tool;
-  prefix_cache_.valid = true;
-  AppendLiveTail(base, width, theme, opts, lines, last_was_tool);
-  return lines;
+  TranscriptLayout layout = prefix_cache_.layout;
+  AppendLiveTail(
+      base, width, theme, opts,
+      AnswerId(base.active_turn_id, base.active_turn_id == prefix_cache_.turn_id
+                                        ? prefix_cache_.answers
+                                        : 0),
+      layout, prefix_cache_.last_was_tool);
+  for (const PlacedNotice& notice : notices_) {
+    if (notice.after) continue;
+    auto lines = RenderNotice(notice.notice, width, theme, opts);
+    if (!lines.empty()) AddBlock(layout, notice.id, std::move(lines));
+  }
+  return layout;
 }
 
 std::vector<std::string> RenderAssistantSuffix(
@@ -1290,7 +1234,7 @@ std::vector<std::string> RenderUserPromptBox(
       !md.empty()) {
     out = RenderBoxedLines(md, width, layout.pad, ThemeToken::kUserMessageBg,
                            theme.FgSgr(ThemeToken::kUserMessageText), theme);
-    ApplyOsc133Zone(out);
+    ApplyOsc133Zone(out.front(), out.back());
   }
   return out;
 }
@@ -1334,11 +1278,12 @@ TranscriptView::CachedEntry TranscriptView::BuildRecordEntry(
                  .output_pad = opts.output_pad,
                  .code_block_indent = opts.code_block_indent,
                  .hyperlinks = opts.caps.hyperlinks});
-            entry.is_thinking = true;
             entry.suffix_lines = std::move(suffix);
             entry.apply_osc133 = !has_tc;
           } else {
-            if (!has_tc && !suffix.empty()) ApplyOsc133Zone(suffix);
+            if (!has_tc && !suffix.empty()) {
+              ApplyOsc133Zone(suffix.front(), suffix.back());
+            }
             entry.lines = std::move(suffix);
           }
         } else if constexpr (std::is_same_v<
@@ -1594,8 +1539,8 @@ void TranscriptView::UpdateStreamingMarkdownCache(
 
 bool TranscriptView::AppendLiveReasoningAndText(
     const pike::session::ReadModelBase& base, int width, const Theme& theme,
-    const TranscriptRenderOptions& opts,
-    std::vector<std::string>& lines) const {
+    const TranscriptRenderOptions& opts, const std::string& answer_id,
+    TranscriptLayout& out) const {
   const bool has_raw_reasoning = !TrimAscii(base.streaming_reasoning).empty();
   const auto layout = ComputeOutputLayout(opts.output_pad, width);
   const int rail_w =
@@ -1621,9 +1566,9 @@ bool TranscriptView::AppendLiveReasoningAndText(
                         !live_text_cache_.tail_lines.empty();
   if (!has_raw_reasoning && !has_text) return false;
 
-  if (!lines.empty()) lines.emplace_back();
-  const std::size_t live_start = lines.size();
+  const std::size_t first_block = out.blocks.size();
   if (has_raw_reasoning) {
+    std::vector<std::string> lines;
     if (opts.hide_thinking) {
       const auto card = PrepareThinkingCard(
           {}, width, theme,
@@ -1632,7 +1577,7 @@ bool TranscriptView::AppendLiveReasoningAndText(
            .scrollable = opts.scrollable_expanded_cards,
            .max_visible_lines = opts.expanded_card_max_lines,
            .output_pad = opts.output_pad});
-      AppendMoved(lines, MaterializeCard(card, 0, width, theme).lines);
+      lines = MaterializeCard(card, 0, width, theme).lines;
     } else {
       PreparedCard live_card;
       const std::string fg = theme.FgSgr(ThemeToken::kThinkingText);
@@ -1661,35 +1606,32 @@ bool TranscriptView::AppendLiveReasoningAndText(
       live_card.has_scrollbar =
           can_sb && static_cast<int>(live_card.body_lines.size()) >
                         live_card.max_visible_lines;
-      AppendMoved(lines,
-                  MaterializeCard(live_card, std::numeric_limits<int>::max(),
-                                  width, theme)
-                      .lines);
+      lines = MaterializeCard(live_card, std::numeric_limits<int>::max(), width,
+                              theme)
+                  .lines;
     }
+    AddBlock(out, answer_id + "/thinking", std::move(lines));
   }
   if (has_text) {
-    if (has_raw_reasoning) lines.emplace_back();
-    if (!live_text_cache_.committed_lines.empty()) {
-      lines.insert(lines.end(), live_text_cache_.committed_lines.begin(),
-                   live_text_cache_.committed_lines.end());
-    }
+    std::vector<std::string> lines = live_text_cache_.committed_lines;
     if (!live_text_cache_.tail_lines.empty()) {
-      if (!live_text_cache_.committed_lines.empty()) lines.emplace_back();
+      if (!lines.empty()) lines.emplace_back();
       lines.insert(lines.end(), live_text_cache_.tail_lines.begin(),
                    live_text_cache_.tail_lines.end());
     }
+    AddBlock(out, answer_id + "/text", std::move(lines));
   }
-  if (live_start < lines.size()) {
-    lines[live_start].insert(0, kOsc133ZoneStart);
-  }
+  out.lines[static_cast<std::size_t>(out.blocks[first_block].first_row)].insert(
+      0, kOsc133ZoneStart);
   return true;
 }
 
 void TranscriptView::AppendLiveToolCards(
     const pike::session::ReadModelBase& base, int width, const Theme& theme,
-    const TranscriptRenderOptions& opts, std::vector<std::string>& lines,
+    const TranscriptRenderOptions& opts, TranscriptLayout& out,
     bool& prev_was_tool) const {
-  auto append_live_tool = [&](const ToolCardInput& input, bool scroll_to_tail) {
+  auto append_live_tool = [&](const std::string& call_id,
+                              const ToolCardInput& input, bool scroll_to_tail) {
     const auto card = PrepareToolExecutionCard(
         input, width, theme,
         {.expanded = opts.expand_tools,
@@ -1700,11 +1642,7 @@ void TranscriptView::AppendLiveToolCards(
     auto mat = MaterializeCard(
         card, scroll_to_tail ? std::numeric_limits<int>::max() : 0, width,
         theme);
-    if (mat.lines.empty()) return;
-    if (!lines.empty() && !prev_was_tool) {
-      lines.emplace_back();
-    }
-    AppendMoved(lines, std::move(mat.lines));
+    AddBlock(out, "tool/" + call_id, std::move(mat.lines), prev_was_tool);
     prev_was_tool = true;
   };
   for (const auto& tc : base.streaming_tool_calls) {
@@ -1716,7 +1654,8 @@ void TranscriptView::AppendLiveToolCards(
                       return a.tool_call_id == tc.id;
                     });
     if (already_active) continue;
-    append_live_tool({.tool_name = tc.name,
+    append_live_tool(tc.id,
+                     {.tool_name = tc.name,
                       .arguments_json = tc.arguments_json,
                       .state = ToolCardState::kPending},
                      false);
@@ -1735,7 +1674,8 @@ void TranscriptView::AppendLiveToolCards(
         elapsed_ms = it->second;
       }
     }
-    append_live_tool({.tool_name = tool.tool_name,
+    append_live_tool(tool.tool_call_id,
+                     {.tool_name = tool.tool_name,
                       .arguments_json = tool.arguments_json,
                       .content = combined,
                       .progress_json = tool.progress_json,
@@ -1748,33 +1688,36 @@ void TranscriptView::AppendLiveToolCards(
 void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
                                     int width, const Theme& theme,
                                     const TranscriptRenderOptions& opts,
-                                    std::vector<std::string>& lines,
+                                    const std::string& answer_id,
+                                    TranscriptLayout& out,
                                     bool prev_was_tool) const {
   if (!opts.pending_prompt.empty()) {
-    AppendBlock(lines,
-                RenderUserPromptBox(opts.pending_prompt, width, theme, opts));
+    if (auto box = RenderUserPromptBox(opts.pending_prompt, width, theme, opts);
+        !box.empty()) {
+      AddBlock(out, base.active_cursor + "/prompt", std::move(box));
+    }
     prev_was_tool = false;
   }
-  if (AppendLiveReasoningAndText(base, width, theme, opts, lines)) {
+  if (AppendLiveReasoningAndText(base, width, theme, opts, answer_id, out)) {
     prev_was_tool = false;
   }
-  AppendLiveToolCards(base, width, theme, opts, lines, prev_was_tool);
+  AppendLiveToolCards(base, width, theme, opts, out, prev_was_tool);
   if (opts.live_user_bash) {
     const auto& b = *opts.live_user_bash;
     const ThemeToken tok =
         b.exclude_from_context ? ThemeToken::kDim : ThemeToken::kBashMode;
-    AppendBlock(lines,
-                RenderUserBashCard(
-                    b.command, b.output, b.exclude_from_context, width, theme,
-                    opts, false,
-                    {theme.Fg(tok, b.spinner_frame.empty() ? std::string{"⠋"}
-                                                           : b.spinner_frame) +
-                     " " +
-                     theme.Fg(ThemeToken::kMuted,
-                              "Running... (" +
-                                  (b.cancel_key.empty() ? std::string{"esc"}
-                                                        : b.cancel_key) +
-                                  " to cancel)")}));
+    AddBlock(out, base.active_cursor + "/bash",
+             RenderUserBashCard(
+                 b.command, b.output, b.exclude_from_context, width, theme,
+                 opts, false,
+                 {theme.Fg(tok, b.spinner_frame.empty() ? std::string{"⠋"}
+                                                        : b.spinner_frame) +
+                  " " +
+                  theme.Fg(ThemeToken::kMuted,
+                           "Running... (" +
+                               (b.cancel_key.empty() ? std::string{"esc"}
+                                                     : b.cancel_key) +
+                               " to cancel)")}));
   }
 }
 

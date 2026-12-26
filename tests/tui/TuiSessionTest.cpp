@@ -279,8 +279,7 @@ TEST_CASE("TuiSession: scrolling, selection, CJK snapping, UTF-8 search") {
     REQUIRE(h.vt.Contains("turn-" + last_turn + "-line-40"));
 
     // One isolated wheel notch (-1 line in auto mode) from the bottom must only
-    // move 1 line, not teleport hundreds of lines back when full history
-    // replaces tail-only.
+    // move 1 line, not teleport hundreds of lines back.
     h.Type("\x1b[<64;10;4M");
     CHECK(h.vt.Contains("turn-" + last_turn + "-line-29"));
     CHECK(h.vt.Contains("turn-" + last_turn + "-line-39"));
@@ -295,8 +294,8 @@ TEST_CASE("TuiSession: scrolling, selection, CJK snapping, UTF-8 search") {
     CHECK_FALSE(h.vt.Contains("turn-" + std::to_string(kPreCompactTurns - 2) +
                               "-line-40"));
 
-    // Prompt jump on a >24-record history expands tail-only prompt metadata
-    // and must land on the actual earlier prompt without a huge jump.
+    // Prompt jump on a long history must land on the actual earlier prompt
+    // without a huge jump.
     h.Type("\x1b[1;5F");
     REQUIRE(h.WaitUntil(
         [&] { return h.vt.Contains("turn-" + last_turn + "-line-40"); }));

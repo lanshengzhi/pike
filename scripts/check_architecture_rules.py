@@ -75,7 +75,7 @@ FILE_LINE_BUDGETS = {
     'src/tui/OverlayEngine.cpp': 3200,
     'src/tui/ToolRenderers.cpp': 2300,
     'src/tui/TuiCommands.cpp': 2200,
-    'src/tui/TuiController.cpp': 3300,
+    'src/tui/TuiController.cpp': 3100,
     'tests/ai/ModelRuntimeTest.cpp': 3800,
     'tests/session/SessionCoordinatorTest.cpp': 2200,
     'tests/tools/CodemodeTest.cpp': 2900,
