@@ -851,7 +851,6 @@ void CompositeOverlay(std::vector<std::string>& screen_lines,
 DifferentialRenderer::DifferentialRenderer(OutputSink output_sink, TuiMode mode)
     : output_sink_(std::move(output_sink)), mode_(mode) {
   viewport_.SetEnabled(mode_ == TuiMode::kFullscreen);
-  viewport_.SetWidth(columns_);
 }
 
 void DifferentialRenderer::ResetFrameState() noexcept {
@@ -887,7 +886,6 @@ void DifferentialRenderer::SetSize(int columns, int rows) {
   if (columns != columns_) force_full_redraw_ = true;
   columns_ = columns;
   rows_ = rows;
-  viewport_.SetWidth(columns_);
 }
 
 void DifferentialRenderer::Write(std::string_view text) {
@@ -1019,14 +1017,14 @@ void DifferentialRenderer::RenderFrame(
   if (!started_) Start();
   if (mode_ == TuiMode::kRegular) {
     if (render_transcript) {
-      frame.transcript_lines = render_transcript(std::max(1, columns_ - 1));
+      frame.transcript = render_transcript(std::max(1, columns_ - 1));
     }
     return RenderRegular(frame);
   }
   if (render_transcript) {
     const int dock_h = std::min(static_cast<int>(frame.dock_lines.size()),
                                 std::max(1, rows_ - 1));
-    frame.transcript_lines = viewport_.RenderTranscriptLines(
+    frame.transcript = viewport_.LayOutTranscript(
         columns_, std::max(0, rows_ - dock_h), render_transcript);
   }
   RenderFullscreen(std::move(frame));
@@ -1044,9 +1042,9 @@ void DifferentialRenderer::RenderFullscreen(FrameInput frame) {
   std::vector<std::string> screen;
   screen.reserve(static_cast<std::size_t>(h));
   int dirty_start_y = 0;
-  const int cw = viewport_.ComposeTranscript(std::move(frame.transcript_lines),
-                                             w, transcript_h, frame.theme,
-                                             screen, &dirty_start_y);
+  const int cw =
+      viewport_.ComposeTranscript(std::move(frame.transcript), w, transcript_h,
+                                  frame.theme, screen, &dirty_start_y);
   const int dock_start =
       std::max(0, static_cast<int>(frame.dock_lines.size()) - dock_h);
   for (int y = 0; y < dock_h; ++y) {
@@ -1141,17 +1139,15 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
     ResetRegularCache();
     regular_cache_width_ = w;
   }
-  const std::size_t tc = frame.transcript_lines.size();
+  const std::vector<std::string>& transcript = frame.transcript.lines;
+  const std::size_t tc = transcript.size();
   const std::size_t old_c = regular_raw_transcript_.size();
   regular_raw_transcript_.resize(tc);
   regular_clipped_transcript_.resize(tc);
   for (std::size_t i = 0; i < tc; ++i) {
-    if (i < old_c && regular_raw_transcript_[i] == frame.transcript_lines[i]) {
-      continue;
-    }
-    regular_raw_transcript_[i] = frame.transcript_lines[i];
-    regular_clipped_transcript_[i] =
-        ClipRegularLine(frame.transcript_lines[i], w);
+    if (i < old_c && regular_raw_transcript_[i] == transcript[i]) continue;
+    regular_raw_transcript_[i] = transcript[i];
+    regular_clipped_transcript_[i] = ClipRegularLine(transcript[i], w);
   }
   std::vector<std::string> lines;
   lines.reserve(tc + frame.dock_lines.size() + 1);

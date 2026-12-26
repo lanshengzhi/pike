@@ -114,16 +114,6 @@ class TuiController final {
     bool dragged{false};
     void Reset() noexcept { *this = {}; }
   };
-  struct CardScrollbarDragState {
-    bool active{false};
-    std::string record_id{};
-    int grab_offset{0};
-    void Reset() noexcept {
-      active = false;
-      record_id.clear();
-      grab_offset = 0;
-    }
-  };
   struct PendingMissingCwdResume {
     std::string session_path{};
     std::string missing_cwd{};
@@ -135,12 +125,6 @@ class TuiController final {
   struct PendingOAuth {
     std::string server{};
     std::string status{};
-  };
-  struct PromptJumpCursor {
-    int scroll_top{-1};
-    std::size_t prompt_index{0};
-    std::size_t prompt_count{0};
-    int target_row{0};
   };
 
   bool SubmitCmd(pike::session::SessionCommand cmd);
@@ -180,15 +164,19 @@ class TuiController final {
   bool HandleFullscreenSearchKey(const InputEvent& event,
                                  std::string_view key_id);
   void OpenFullscreenSearch();
-  void JumpToPrompt(int direction);
+  void AddNotice(TranscriptNotice notice) {
+    transcript_.AddNotice(std::move(notice));
+    PlaceNotices();
+  }
+  // Ties the notices to the last record, unless something above them is still
+  // to become one.
+  void PlaceNotices();
   void ShowFlash(std::string message);
   void CancelFlashTimer() {
     flash_timer_.Cancel();
     renderer_.viewport().ClearFlashMessage();
   }
-  bool TryToggleCardAt(int screen_x, int screen_y);
-  bool BeginCardScrollbarDrag(int screen_x, int screen_y);
-  void UpdateCardScrollbarDrag(int screen_y);
+  void DragScrollbar(int screen_y);
   void CopySelectedTextIfEnabled();
   bool HandleAppShortcutKey(std::string_view key_id);
   void HandleEditorKey(const InputEvent& event, std::string_view key_id);
@@ -441,8 +429,6 @@ class TuiController final {
 
   std::optional<MouseClickState> last_left_click_{};
   LeftPressState left_press_{};
-  CardScrollbarDragState card_scrollbar_drag_{};
-  std::optional<PromptJumpCursor> prompt_jump_cursor_{};
 
   std::optional<GitStatusWatcher> git_watcher_{};
   std::optional<ThemeFileWatcher> theme_watcher_{};

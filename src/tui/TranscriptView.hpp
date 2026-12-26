@@ -7,12 +7,12 @@
 #include "Theme.hpp"
 #include "ToolRenderers.hpp"
 #include "pike/tui/internal/SyntaxHighlight.hpp"
+#include "pike/tui/internal/TranscriptLayout.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -66,34 +66,6 @@ struct LiveUserBashState {
   std::string cancel_key{"esc"};
 };
 
-struct CardSpan {
-  std::string record_id{};
-  int start_row{0};
-  int header_end_row{0};
-  int end_row{0};
-  int body_start_row{0};
-  int body_end_row{0};
-  int scrollbar_col{-1};
-  int total_body_lines{0};
-  int visible_body_lines{0};
-  int scroll_offset{0};
-  bool expanded{false};
-  bool is_tool{false};
-  bool is_thinking{false};
-
-  [[nodiscard]] int max_scroll() const noexcept {
-    return std::max(0, total_body_lines - visible_body_lines);
-  }
-  [[nodiscard]] bool is_scrollable() const noexcept {
-    return expanded && scrollbar_col >= 0 && max_scroll() > 0;
-  }
-};
-
-struct TranscriptLayoutMeta {
-  std::vector<int> prompt_rows{};
-  std::vector<CardSpan> card_spans{};
-};
-
 struct TranscriptRenderOptions {
   bool expand_tools{false};
   bool hide_thinking{true};
@@ -111,7 +83,6 @@ struct TranscriptRenderOptions {
   const std::unordered_map<std::string, std::string>* inline_media_blobs{
       nullptr};
   std::string_view pending_prompt{};
-  int tail_only_min_rows{0};
 };
 
 struct HistoryFingerprint {
@@ -141,10 +112,13 @@ class TranscriptView {
     notices_.clear();
     ++prefix_state_generation_;
   }
+  // Shows the notice below everything there is.
   void AddNotice(TranscriptNotice notice) {
-    notices_.push_back(std::move(notice));
-    ++prefix_state_generation_;
+    notices_.push_back({.id = "notice/" + std::to_string(++last_notice_number_),
+                        .notice = std::move(notice)});
   }
+  // Notices so far stay below the record `after`, or on top if that is empty.
+  void PlaceNotices(const std::string& after);
   void SetStartupHeaderLines(std::vector<std::string> lines) {
     startup_header_lines_ = std::move(lines);
     ++prefix_state_generation_;
@@ -157,7 +131,7 @@ class TranscriptView {
     ++generation_;
   }
   void ToggleRecordExpanded(const std::string& record_id);
-  bool SetCardScrollOffset(const std::string& record_id, int offset);
+  void SetCardScrollOffset(const std::string& record_id, int offset);
   void ClearRecordOverrides() {
     record_overrides_.clear();
     card_scroll_offsets_.clear();
@@ -166,12 +140,11 @@ class TranscriptView {
   void ClearToolOverrides();
   void ClearThinkingOverrides();
 
-  [[nodiscard]] std::vector<std::string> Render(
+  // Lays out the whole transcript. A record's card is a block with the id of
+  // the record.
+  [[nodiscard]] TranscriptLayout Render(
       const pike::session::ReadModelBase& base, int width, const Theme& theme,
       const TranscriptRenderOptions& options);
-  [[nodiscard]] const TranscriptLayoutMeta& LastLayoutMeta() const noexcept {
-    return last_layout_meta_;
-  }
   [[nodiscard]] std::uint64_t cache_misses() const noexcept {
     return cache_misses_;
   }
@@ -202,7 +175,6 @@ class TranscriptView {
     std::optional<PreparedCard> card{};
     std::vector<std::string> suffix_lines{};
     bool is_tool{false};
-    bool is_thinking{false};
     bool apply_osc133{false};
   };
   struct StreamingMarkdownCache {
@@ -264,8 +236,8 @@ class TranscriptView {
                                         std::string_view workspace_root);
   void AppendRecordEntry(const pike::session::ReadRecord* rec,
                          const CachedEntry& entry, int width,
-                         const Theme& theme, std::vector<std::string>& out,
-                         bool& last_was_tool);
+                         const Theme& theme, const std::string& answer_id,
+                         TranscriptLayout& out, bool& last_was_tool);
   CachedEntry BuildRecordEntry(const std::string& record_id,
                                const pike::session::ConversationRecord& record,
                                int width, const Theme& theme,
@@ -277,27 +249,35 @@ class TranscriptView {
   bool AppendLiveReasoningAndText(const pike::session::ReadModelBase& base,
                                   int width, const Theme& theme,
                                   const TranscriptRenderOptions& options,
-                                  std::vector<std::string>& lines) const;
+                                  const std::string& answer_id,
+                                  TranscriptLayout& out) const;
   void AppendLiveToolCards(const pike::session::ReadModelBase& base, int width,
                            const Theme& theme,
                            const TranscriptRenderOptions& options,
-                           std::vector<std::string>& lines,
-                           bool& prev_was_tool) const;
+                           TranscriptLayout& out, bool& prev_was_tool) const;
   void AppendLiveTail(const pike::session::ReadModelBase& base, int width,
                       const Theme& theme,
                       const TranscriptRenderOptions& options,
-                      std::vector<std::string>& lines,
+                      const std::string& answer_id, TranscriptLayout& out,
                       bool prev_was_tool) const;
 
   struct PrefixCache {
     CacheKey base_key{};
     HistoryFingerprint history{};
     std::uint64_t prefix_state_generation{0};
-    int tail_only_min_rows{0};
-    std::vector<std::string> lines{};
-    TranscriptLayoutMeta layout_meta{};
+    TranscriptLayout layout{};
+    // The last turn, and how many answers of it are records.
+    std::string turn_id{};
+    int answers{0};
     bool last_was_tool{false};
     bool valid{false};
+  };
+
+  struct PlacedNotice {
+    std::string id{};
+    // Empty until PlaceNotices().
+    std::optional<std::string> after{};
+    TranscriptNotice notice{};
   };
 
   struct KittyPngCacheEntry {
@@ -314,9 +294,9 @@ class TranscriptView {
   std::unordered_map<std::string, std::uint32_t> image_ids_{};
   std::unordered_map<std::string, KittyPngCacheEntry> kitty_png_cache_{};
   std::uint32_t next_kitty_image_id_{1};
-  std::vector<TranscriptNotice> notices_{};
+  std::vector<PlacedNotice> notices_{};
+  std::uint64_t last_notice_number_{0};
   std::vector<std::string> startup_header_lines_{};
-  TranscriptLayoutMeta last_layout_meta_{};
   std::uint64_t generation_{1};
   std::uint64_t prefix_state_generation_{1};
   std::uint64_t cache_misses_{0};

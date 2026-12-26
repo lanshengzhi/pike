@@ -1,8 +1,9 @@
 #pragma once
 
-#include "FullscreenViewport.hpp"
 #include "TerminalCapabilities.hpp"
 #include "Theme.hpp"
+#include "pike/tui/internal/FullscreenViewport.hpp"
+#include "pike/tui/internal/TranscriptLayout.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -33,7 +34,7 @@ struct OverlaySpec {
 };
 
 struct FrameInput {
-  std::vector<std::string> transcript_lines{};
+  TranscriptLayout transcript{};
   std::vector<std::string> dock_lines{};
   std::optional<OverlaySpec> overlay{};
   CursorPosition dock_cursor{};

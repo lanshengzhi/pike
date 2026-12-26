@@ -4,8 +4,10 @@
 #include <pike/tools/CodemodeDetailsWire.hpp>
 
 #include <fstream>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -989,6 +991,38 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
       REQUIRE(msgs.size() == 1U);
       CHECK(msgs[0].content == "fresh root");
     }
+  }
+
+  SUBCASE("A record cut off by a crash costs none of the records around it") {
+    std::string loc;
+    {
+      auto rt = ModelRuntime::CreateMock({.turns = {TextTurn("before")}});
+      auto c = OpenDurableSession(loop, rt, pipe,
+                                  SessionOpenSpec::New("torn", sdir.path()),
+                                  {.model = "mock-model"});
+      REQUIRE(PromptSync(loop, *c, "q1").has_value());
+      loc = c->Snapshot().session_locator;
+    }
+    std::ofstream{loc, std::ios::app} << R"({"type":"user_prompt","id":"cu)";
+    {
+      auto rt = ModelRuntime::CreateMock({.turns = {TextTurn("after")}});
+      auto c = OpenDurableSession(loop, rt, pipe,
+                                  SessionOpenSpec::Open(loc, sdir.path()),
+                                  {.model = "mock-model"});
+      REQUIRE(PromptSync(loop, *c, "q2").has_value());
+    }
+    auto rt = ModelRuntime::CreateMock({.turns = {TextTurn("last")}});
+    auto c = OpenDurableSession(loop, rt, pipe,
+                                SessionOpenSpec::Open(loc, sdir.path()),
+                                {.model = "mock-model"});
+    REQUIRE(PromptSync(loop, *c, "q3").has_value());
+    REQUIRE(rt.Inference().RecordedRequests().size() == 1U);
+    std::vector<std::string> sent;
+    for (const auto& m : rt.Inference().RecordedRequests()[0].messages) {
+      sent.push_back(m.content);
+    }
+    CHECK(sent ==
+          std::vector<std::string>{"q1", "before", "q2", "after", "q3"});
   }
 
   SUBCASE("AdvisoryFileLock fails fast with kBusy on contention and releases") {

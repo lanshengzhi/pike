@@ -11,6 +11,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -386,6 +387,10 @@ class McpStdioClient final : public McpToolSource {
         });
   }
 
+  std::shared_ptr<void> WatchOperatorWait(
+      std::function<void(bool waiting)> observer) override {
+    return request_clock_.Watch(std::move(observer));
+  }
   void Stop() override {
     const auto weak = lifetime_.Weak();
     peer_.MarkEnded();
@@ -815,6 +820,10 @@ class McpHttpClient final : public McpToolSource {
         });
   }
 
+  std::shared_ptr<void> WatchOperatorWait(
+      std::function<void(bool waiting)> observer) override {
+    return request_clock_.Watch(std::move(observer));
+  }
   void Stop() override {
     StopGetStream();
     message_drain_timer_.Cancel();

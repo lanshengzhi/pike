@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace {
+namespace approval_prompt_test {
 
 using namespace std::chrono_literals;
 using namespace pike;
@@ -60,8 +60,6 @@ struct ApprovalHarness {
 std::string Bash(std::string_view command) {
   return BashTurn("c1", R"({"command":")" + std::string{command} + R"("})");
 }
-
-}  // namespace
 
 TEST_CASE("Tool Approval prompt: each key gives its answer") {
   ApprovalHarness a{Bash("echo tool-$((40+2))")};
@@ -283,3 +281,5 @@ TEST_CASE("Tool Approval prompt: it closes when the request goes away") {
   CheckHas(a.Result(), "tool-42");
   CHECK_FALSE(a.Open());
 }
+
+}  // namespace approval_prompt_test

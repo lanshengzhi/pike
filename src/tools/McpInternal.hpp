@@ -384,6 +384,10 @@ class McpToolSource {
   McpToolSource& operator=(McpToolSource&&) = delete;
 
   virtual void Stop() = 0;
+  // Tells `observer` when the server starts and stops waiting for the
+  // operator's answer, until the returned handle is released.
+  [[nodiscard]] virtual std::shared_ptr<void> WatchOperatorWait(
+      std::function<void(bool waiting)> observer) = 0;
 
   [[nodiscard]] bool Running() const noexcept { return peer_.Running(); }
   [[nodiscard]] const std::string& ServerName() const noexcept {
