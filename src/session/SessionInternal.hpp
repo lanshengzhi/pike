@@ -796,6 +796,9 @@ struct SessionCoordinator::Impl {
   pike::ActiveTaskSlot active_reconcile{};
   std::deque<ReconcileMcpServers> pending_reconciles{};
   std::uint64_t next_queued_prompt_id{1};
+  // Set by an interrupt or a failed run. The Prompt Queue then waits until the
+  // operator submits a prompt again; no other activity releases it.
+  bool prompt_queue_held{false};
   InteractionQueue interactions{pipeline, MakeInteractionHooks()};
   bool cached_suffix_initialized{false};
   std::string cached_suffix_cwd{};

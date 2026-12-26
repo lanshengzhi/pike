@@ -153,7 +153,7 @@ A user message submitted while a Prompt Run is active that is injected only when
 _Avoid_: Second prompt run, automatic restart
 
 **Prompt Queue**:
-The ordered, observable holding area for Steering and Follow-Up messages not yet injected into a Prompt Run; it survives an aborted run so a frontend can render and retrieve pending messages.
+The ordered, observable holding area for Steering and Follow-Up messages not yet injected into a Prompt Run; it survives an aborted run so a frontend can render and retrieve pending messages. After an interrupt or a failed run it waits until the operator submits a prompt again; no other activity releases it.
 _Avoid_: Worker queue, thread mailbox
 
 **Settled**:

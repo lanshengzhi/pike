@@ -232,6 +232,7 @@ class TuiController final {
   void ClearTransientStatus() noexcept {
     ClearStatusIf(StatusKind::kTransient);
   }
+  void InterruptAndRestoreQueue();
   void HandleCtrlC();
   void HandleEscape();
 

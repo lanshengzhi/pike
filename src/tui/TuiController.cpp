@@ -2304,10 +2304,15 @@ void TuiController::SetTransientStatus(std::string message,
   });
 }
 
+void TuiController::InterruptAndRestoreQueue() {
+  RestoreQueuedPromptsToEditor(/*quiet_if_empty=*/true);
+  InterruptRun();
+}
+
 void TuiController::HandleCtrlC() {
   if (Activity().Interruptible()) {
     last_ctrl_c_at_.reset();
-    return InterruptRun();
+    return InterruptAndRestoreQueue();
   }
   if (overlays_.IsOpen()) {
     last_ctrl_c_at_.reset();
@@ -2330,10 +2335,7 @@ void TuiController::HandleCtrlC() {
 void TuiController::HandleEscape() {
   if (Activity().Interruptible()) {
     last_escape_at_.reset();
-    if (!base_.queued_prompts.empty()) {
-      RestoreQueuedPromptsToEditor(/*quiet_if_empty=*/true);
-    }
-    return InterruptRun();
+    return InterruptAndRestoreQueue();
   }
   if (renderer_.viewport().SelectedText()) {
     last_escape_at_.reset();

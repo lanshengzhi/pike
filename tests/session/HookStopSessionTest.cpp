@@ -1464,3 +1464,20 @@ TEST_CASE(
           docs[3].Root().GetString("turn_id"));
   }
 }
+
+TEST_CASE("Hook stop: a prompt sent while the hook runs still starts") {
+  using namespace hook_stop_test;
+  StopRig rig;
+  const std::string script =
+      WriteCountingStopScript(rig.root.Path(), "late", "sys.exit(0)\n");
+  rig.WriteHooks({StopHookJson("late", script)});
+  rig.Open({.turns = {TextTurn("first answer"), TextTurn("late answer")}});
+  auto& coord = rig.C();
+
+  auto during = OnFirstPatch<HookStarted>(
+      coord, [&] { REQUIRE(coord.Submit(SubmitPrompt{"late"}).has_value()); });
+  REQUIRE(PromptSync(rig.loop, coord, "first").has_value());
+  REQUIRE(PumpUntil(rig.loop, [&] { return coord.Snapshot().settled(); }, 5s));
+  CHECK(CountPromptRecords(coord.Snapshot()) == 2U);
+  CHECK(LastAssistantText(coord.Snapshot()) == "late answer");
+}

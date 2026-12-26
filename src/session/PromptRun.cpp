@@ -1563,7 +1563,13 @@ struct SessionCoordinator::Impl::PromptRun
         prompt_record.has_value() &&
         std::holds_alternative<UserPromptRecord>(*prompt_record) &&
         !prompt_committed;
+    const auto weak = host.lifetime.Weak();
     host.Publish(finish_patch);
+    // A prompt can arrive after the run's last look at the queue, for example
+    // while a `stop` hook runs.
+    if (Host* live = weak.Get()) {
+      live->MaybeStartNextQueuedPrompt();
+    }
   }
 };
 
