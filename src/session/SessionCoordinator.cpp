@@ -1832,6 +1832,16 @@ void SessionCoordinator::Impl::SyncHooksToPipeline() {
 
 void SessionCoordinator::Impl::ApplyResourceSnapshot(
     pike::config::ResourceSnapshot snapshot) {
+  const auto weak = lifetime.Weak();
+  if (const Status st =
+          models.Providers().SetProject(snapshot.cwd, snapshot.trust.trusted);
+      !st) {
+    snapshot.diagnostics.push_back(
+        {.severity = pike::config::DiagnosticSeverity::kError,
+         .scope = "providers",
+         .message = st.error().message});
+  }
+  if (!weak.Alive()) return;
   const SettingsDelta changed = settings.Apply(
       ConfigLoaded{.merged = snapshot.settings.merged,
                    .branch_has_thinking =
@@ -1844,7 +1854,6 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
       resources, reload_generation, active_disabled_skills);
   coord_detail::SyncUnknownContextWindowDiagnostic(projected,
                                                    settings.Effective());
-  const auto weak = lifetime.Weak();
   Publish(ResourcesReloaded{.resources = std::move(projected)});
   if (weak.Alive()) {
     PublishSettings(changed);

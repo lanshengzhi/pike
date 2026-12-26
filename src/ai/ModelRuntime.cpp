@@ -241,6 +241,96 @@ DeclaredModelEntry ConvertDeclaredModel(
   return out;
 }
 
+std::optional<PromptCacheScope> GlobalPromptCacheScope(
+    const pike::config::Settings& settings) {
+  return settings.prompt_cache_scope
+             ? ParsePromptCacheScope(*settings.prompt_cache_scope)
+             : std::nullopt;
+}
+
+}  // namespace runtime_detail
+
+RuntimeConfig RuntimeConfigFromSettings(
+    const pike::config::Settings& settings,
+    const std::map<std::string, pike::config::ProviderCredential>&
+        credentials) {
+  using namespace runtime_detail;
+  RuntimeConfig cfg{};
+  for (const auto& [name, cred] : credentials) {
+    if (cred.IsOAuth() && !cred.access_token.empty()) {
+      cfg.stored_oauth_credentials.emplace(name, ToOAuthCredentialData(cred));
+      cfg.stored_api_keys.emplace(name, cred.access_token);
+    } else if (!cred.api_key.empty()) {
+      cfg.stored_api_keys.emplace(name, cred.api_key);
+    }
+  }
+  const auto global_cache_scope = GlobalPromptCacheScope(settings);
+  auto default_scope_for = [&](std::optional<ProviderProtocol> proto) {
+    return global_cache_scope.value_or(DefaultPromptCacheScope(proto));
+  };
+  for (const auto& [name, ep] : settings.providers) {
+    const auto proto = ParseProviderProtocol(ep.protocol);
+    const PromptCacheScope proto_default = default_scope_for(proto);
+    const auto scope = ep.prompt_cache_scope
+                           ? ParsePromptCacheScope(*ep.prompt_cache_scope)
+                                 .value_or(proto_default)
+                           : proto_default;
+    ProviderRouteConfig route{
+        .protocol = proto,
+        .protocol_name =
+            proto ? std::string{ProviderProtocolName(*proto)} : ep.protocol,
+        .base_url = ep.base_url,
+        .api_key_env = ep.api_key_env,
+        .extra_headers = ep.extra_headers,
+        .prompt_cache_scope = scope,
+        .prompt_cache_scope_configured =
+            ep.prompt_cache_scope || global_cache_scope,
+        .compat =
+            ep.compat ? ConvertProviderCompat(*ep.compat) : ProviderCompat{}};
+    if (const auto oit = cfg.stored_oauth_credentials.find(name);
+        oit != cfg.stored_oauth_credentials.end()) {
+      route.stored_oauth = oit->second;
+    }
+    cfg.providers.emplace(name, std::move(route));
+    std::vector<DeclaredModelEntry> decls;
+    for (const auto& dm : ep.models) {
+      if (!dm.id.empty()) decls.push_back(ConvertDeclaredModel(dm));
+    }
+    if (!decls.empty()) cfg.declared_models.emplace(name, std::move(decls));
+  }
+  if (const auto gh = cfg.stored_oauth_credentials.find("github-copilot");
+      gh != cfg.stored_oauth_credentials.end() &&
+      !cfg.providers.contains("github-copilot")) {
+    cfg.providers.emplace(
+        "github-copilot",
+        ProviderRouteConfig{
+            .protocol = ProviderProtocol::kOpenAiChatCompletions,
+            .protocol_name = std::string{ProviderProtocolName(
+                ProviderProtocol::kOpenAiChatCompletions)},
+            .base_url = "https://api.individual.githubcopilot.com",
+            .prompt_cache_scope =
+                default_scope_for(ProviderProtocol::kOpenAiChatCompletions),
+            .prompt_cache_scope_configured = global_cache_scope.has_value(),
+            .stored_oauth = gh->second,
+        });
+  }
+
+  if (settings.http_idle_timeout_ms) {
+    cfg.idle_timeout = std::chrono::milliseconds{
+        static_cast<std::int64_t>(*settings.http_idle_timeout_ms)};
+  }
+  if (settings.default_model && !settings.default_model->empty()) {
+    cfg.default_model = *settings.default_model;
+  }
+  if (settings.thinking_budgets) {
+    cfg.thinking_budgets = ConvertThinkingBudgets(*settings.thinking_budgets);
+  }
+  cfg.enabled_models = settings.enabled_models;
+  return cfg;
+}
+
+namespace runtime_detail {
+
 pike::config::LoadedSettings LoadEffectiveSettings(
     const ResolvedDiskDirs& dirs, std::optional<bool> project_trusted,
     std::vector<std::string>* diags = nullptr) {
@@ -340,95 +430,23 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
     if (!d.message.empty()) out.settings_diagnostics.push_back(d.message);
   }
 
-  RuntimeConfig& cfg = out.runtime_config;
-  cfg.credentials_data_dir = dirs.data_dir;
+  std::map<std::string, pike::config::ProviderCredential> credentials;
   if (!dirs.data_dir.empty()) {
     PIKE_ASSIGN_OR_RETURN(
-        const auto creds,
+        credentials,
         pike::config::ProviderCredentialStore{dirs.data_dir}.LoadAll());
-    for (const auto& [name, cred] : creds) {
-      if (cred.IsOAuth() && !cred.access_token.empty()) {
-        cfg.stored_oauth_credentials.emplace(name, ToOAuthCredentialData(cred));
-        cfg.stored_api_keys.emplace(name, cred.access_token);
-      } else if (!cred.api_key.empty()) {
-        cfg.stored_api_keys.emplace(name, cred.api_key);
-      }
-    }
   }
-
-  const std::optional<PromptCacheScope> global_cache_scope =
-      loaded.merged.prompt_cache_scope
-          ? ParsePromptCacheScope(*loaded.merged.prompt_cache_scope)
-          : std::nullopt;
-  auto default_scope_for = [&](std::optional<ProviderProtocol> proto) {
-    return global_cache_scope.value_or(DefaultPromptCacheScope(proto));
-  };
-  for (const auto& [name, ep] : loaded.merged.providers) {
-    const auto proto = ParseProviderProtocol(ep.protocol);
-    const PromptCacheScope proto_default = default_scope_for(proto);
-    const auto scope = ep.prompt_cache_scope
-                           ? ParsePromptCacheScope(*ep.prompt_cache_scope)
-                                 .value_or(proto_default)
-                           : proto_default;
-    ProviderRouteConfig route{
-        .protocol = proto,
-        .protocol_name =
-            proto ? std::string{ProviderProtocolName(*proto)} : ep.protocol,
-        .base_url = ep.base_url,
-        .api_key_env = ep.api_key_env,
-        .extra_headers = ep.extra_headers,
-        .prompt_cache_scope = scope,
-        .prompt_cache_scope_configured =
-            ep.prompt_cache_scope || global_cache_scope,
-        .compat =
-            ep.compat ? ConvertProviderCompat(*ep.compat) : ProviderCompat{}};
-    if (const auto oit = cfg.stored_oauth_credentials.find(name);
-        oit != cfg.stored_oauth_credentials.end()) {
-      route.stored_oauth = oit->second;
-    }
-    cfg.providers.emplace(name, std::move(route));
-    std::vector<DeclaredModelEntry> decls;
-    for (const auto& dm : ep.models) {
-      if (!dm.id.empty()) decls.push_back(ConvertDeclaredModel(dm));
-    }
-    if (!decls.empty()) cfg.declared_models.emplace(name, std::move(decls));
-  }
-  if (const auto gh = cfg.stored_oauth_credentials.find("github-copilot");
-      gh != cfg.stored_oauth_credentials.end() &&
-      !cfg.providers.contains("github-copilot")) {
-    cfg.providers.emplace(
-        "github-copilot",
-        ProviderRouteConfig{
-            .protocol = ProviderProtocol::kOpenAiChatCompletions,
-            .protocol_name = std::string{ProviderProtocolName(
-                ProviderProtocol::kOpenAiChatCompletions)},
-            .base_url = "https://api.individual.githubcopilot.com",
-            .prompt_cache_scope =
-                default_scope_for(ProviderProtocol::kOpenAiChatCompletions),
-            .prompt_cache_scope_configured = global_cache_scope.has_value(),
-            .stored_oauth = gh->second,
-        });
-  }
-
+  RuntimeConfig& cfg = out.runtime_config;
+  cfg = RuntimeConfigFromSettings(loaded.merged, credentials);
+  cfg.credentials_data_dir = dirs.data_dir;
   cfg.cache_path = dirs.state_dir.empty()
                        ? std::string{}
                        : pike::config::ModelCatalogCachePath(dirs.state_dir);
   cfg.cache_ttl = options.cache_ttl;
   cfg.offline = options.offline || IsOfflineEnv();
-  if (loaded.merged.http_idle_timeout_ms) {
-    cfg.idle_timeout = std::chrono::milliseconds{
-        static_cast<std::int64_t>(*loaded.merged.http_idle_timeout_ms)};
+  if (!options.model_scope_patterns.empty()) {
+    cfg.enabled_models = options.model_scope_patterns;
   }
-  if (loaded.merged.default_model && !loaded.merged.default_model->empty()) {
-    cfg.default_model = *loaded.merged.default_model;
-  }
-  if (loaded.merged.thinking_budgets) {
-    cfg.thinking_budgets =
-        ConvertThinkingBudgets(*loaded.merged.thinking_budgets);
-  }
-  cfg.enabled_models = !options.model_scope_patterns.empty()
-                           ? options.model_scope_patterns
-                           : loaded.merged.enabled_models;
 
   if (!eff_prov.empty()) {
     if (!FindProviderPreset(eff_prov) && !cfg.providers.contains(eff_prov)) {
@@ -455,6 +473,7 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
           "<name> or qualify --model/--models as <provider>/<model>");
     }
     out.api_key_override_target = target;
+    const auto global_cache_scope = GlobalPromptCacheScope(loaded.merged);
     if (auto it = cfg.providers.find(target); it != cfg.providers.end()) {
       it->second.api_key = options.api_key_override;
     } else if (const auto* preset = FindProviderPreset(target)) {
@@ -466,7 +485,8 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
                   std::string{ProviderProtocolName(preset->protocol)},
               .base_url = std::string{preset->default_base_url},
               .api_key = options.api_key_override,
-              .prompt_cache_scope = default_scope_for(preset->protocol),
+              .prompt_cache_scope = global_cache_scope.value_or(
+                  DefaultPromptCacheScope(preset->protocol)),
               .prompt_cache_scope_configured = global_cache_scope.has_value()});
     }
   }
@@ -2813,6 +2833,15 @@ ModelRuntime::ProviderAdminView::ResolveApiKey(std::string_view name,
   return impl_ ? runtime_tasks::RunResolveApiKeyTask(
                      impl_->lifetime.Weak(), std::string{name}, std::move(tok))
                : runtime_tasks::NullRuntimeTask<pike::Result<std::string>>();
+}
+pike::Status ModelRuntime::ProviderAdminView::SetProject(
+    std::string cwd, bool project_trusted) const {
+  if (!impl_ || !impl_->disk_backed) return pike::Ok();
+  impl_->disk_dirs.cwd = std::move(cwd);
+  impl_->open_options.project_trusted = project_trusted;
+  PIKE_TRY(impl_->ReloadFromDisk(false));
+  impl_->BroadcastCatalogUpdated();
+  return pike::Ok();
 }
 pike::Result<bool> ModelRuntime::ProviderAdminView::Logout(
     std::string_view name) const {

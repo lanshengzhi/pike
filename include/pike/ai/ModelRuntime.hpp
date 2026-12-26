@@ -27,6 +27,11 @@
 #include <variant>
 #include <vector>
 
+namespace pike::config {
+struct Settings;
+struct ProviderCredential;
+}  // namespace pike::config
+
 namespace pike::ai {
 
 // Controls delivered to a `MockStreamHook` so concurrency and interrupt tests
@@ -180,6 +185,13 @@ struct RuntimeConfig {
   std::chrono::milliseconds total_timeout{300'000};
   std::size_t max_sse_buffer_bytes{pike::SseParser::kDefaultMaxBufferBytes};
 };
+
+// The model access part of `settings`. Everything that opens a `ModelRuntime`
+// from `config.json` goes through here, so all of them see the same providers.
+// Directories, the environment, and command-line overrides are the caller's.
+[[nodiscard]] RuntimeConfig RuntimeConfigFromSettings(
+    const pike::config::Settings& settings,
+    const std::map<std::string, pike::config::ProviderCredential>& credentials);
 
 // Directory and CLI/env overrides for disk-backed `ModelRuntime::Open`.
 struct OpenOptions {
@@ -452,6 +464,12 @@ class ModelRuntime {
     [[nodiscard]] pike::Result<bool> Logout(std::string_view name) const;
     [[nodiscard]] pike::Result<RemoveProviderResult> Remove(
         std::string_view name) const;
+
+    // Reloads the providers for the project at `cwd`. The session calls it when
+    // its directory or the trust decision changes. Does nothing on non-disk
+    // instances.
+    [[nodiscard]] pike::Status SetProject(std::string cwd,
+                                          bool project_trusted) const;
 
     // Resolves a static API key for `name` (evaluating `$VAR` and `!command`
     // values asynchronously and rejecting OAuth-only providers).

@@ -119,65 +119,13 @@ std::string ResolveDefaultCodemode(const pike::config::Settings& settings) {
   return settings.codemode.mode == "only" ? "only" : "on";
 }
 
-pike::ai::DeclaredModelEntry ConvertDeclaredModel(
-    const pike::config::DeclaredModelConfig& src) {
-  pike::ai::DeclaredModelEntry out{
-      .id = src.id,
-      .name = src.name,
-      .context_window = src.context_window,
-      .max_output_tokens = src.max_output_tokens,
-  };
-  for (const std::string& raw_mod : src.input_modalities) {
-    if (const auto parsed = pike::ai::ParseInputModality(raw_mod);
-        parsed.has_value()) {
-      if (std::find(out.input_modalities.begin(), out.input_modalities.end(),
-                    *parsed) == out.input_modalities.end()) {
-        out.input_modalities.push_back(*parsed);
-      }
-    }
-  }
-  if (src.reasoning_levels.has_value()) {
-    std::vector<pike::ai::ThinkingLevel> lvls;
-    for (const std::string& raw_lvl : *src.reasoning_levels) {
-      if (const auto parsed = pike::ai::ParseThinkingLevel(raw_lvl);
-          parsed.has_value()) {
-        if (std::find(lvls.begin(), lvls.end(), *parsed) == lvls.end()) {
-          lvls.push_back(*parsed);
-        }
-      }
-    }
-    std::sort(lvls.begin(), lvls.end(),
-              [](pike::ai::ThinkingLevel a, pike::ai::ThinkingLevel b) {
-                return static_cast<std::uint8_t>(a) <
-                       static_cast<std::uint8_t>(b);
-              });
-    out.reasoning_levels = std::move(lvls);
-  }
-  if (src.pricing.has_value()) {
-    out.pricing = pike::ai::ModelPricing{
-        .input_per_million = src.pricing->input_per_million,
-        .output_per_million = src.pricing->output_per_million,
-        .cache_read_per_million = src.pricing->cache_read_per_million,
-        .cache_write_per_million = src.pricing->cache_write_per_million,
-        .cache_write_1h_per_million = src.pricing->cache_write_1h_per_million,
-    };
-  }
-  if (src.prompt_cache.has_value() &&
-      (src.prompt_cache->short_ttl_seconds.has_value() ||
-       src.prompt_cache->long_ttl_seconds.has_value())) {
-    out.prompt_cache = pike::ai::PromptCacheMetadata{
-        .short_ttl_seconds = src.prompt_cache->short_ttl_seconds,
-        .long_ttl_seconds = src.prompt_cache->long_ttl_seconds,
-    };
-  }
-  return out;
-}
+using StoredCredentials =
+    std::map<std::string, pike::config::ProviderCredential>;
 
-std::map<std::string, std::string> LoadStoredCredentialsSafe(
+StoredCredentials LoadStoredCredentialsSafe(
     std::string_view data_dir, std::vector<ProbeDiagnosticWire>& diagnostics) {
-  std::map<std::string, std::string> keys;
   if (data_dir.empty()) {
-    return keys;
+    return {};
   }
   const pike::config::ProviderCredentialStore store{data_dir};
   auto loaded = store.LoadAll();
@@ -193,14 +141,9 @@ std::map<std::string, std::string> LoadStoredCredentialsSafe(
         .path = store.path(),
         .message = loaded.error().message,
     });
-    return keys;
+    return {};
   }
-  for (const auto& [name, cred] : *loaded) {
-    if (!cred.api_key.empty()) {
-      keys.emplace(name, cred.api_key);
-    }
-  }
-  return keys;
+  return std::move(*loaded);
 }
 
 void AppendConfigDiagnostics(
@@ -229,57 +172,12 @@ void AppendConfigDiagnostics(
 
 pike::ai::RuntimeConfig BuildRuntimeConfig(
     const pike::config::Settings& settings,
-    const std::map<std::string, std::string>& stored_api_keys,
+    const StoredCredentials& credentials, const std::string& data_dir,
     const std::string& cache_path, bool offline) {
-  pike::ai::RuntimeConfig cfg{};
-  cfg.stored_api_keys = stored_api_keys;
+  auto cfg = pike::ai::RuntimeConfigFromSettings(settings, credentials);
+  cfg.credentials_data_dir = data_dir;
   cfg.cache_path = cache_path;
   cfg.offline = offline;
-  if (settings.http_idle_timeout_ms.has_value()) {
-    cfg.idle_timeout = std::chrono::milliseconds{
-        static_cast<std::int64_t>(*settings.http_idle_timeout_ms)};
-  }
-  if (settings.default_model.has_value() && !settings.default_model->empty()) {
-    cfg.default_model = *settings.default_model;
-  }
-  cfg.enabled_models = settings.enabled_models;
-
-  const pike::ai::PromptCacheScope default_scope =
-      settings.prompt_cache_scope.has_value()
-          ? pike::ai::ParsePromptCacheScope(*settings.prompt_cache_scope)
-                .value_or(pike::ai::PromptCacheScope::kPrefix)
-          : pike::ai::PromptCacheScope::kPrefix;
-
-  for (const auto& [name, ep] : settings.providers) {
-    const auto proto = pike::ai::ParseProviderProtocol(ep.protocol);
-    const auto scope =
-        ep.prompt_cache_scope.has_value()
-            ? pike::ai::ParsePromptCacheScope(*ep.prompt_cache_scope)
-                  .value_or(default_scope)
-            : default_scope;
-    cfg.providers.emplace(
-        name, pike::ai::ProviderRouteConfig{
-                  .protocol = proto,
-                  .protocol_name =
-                      proto.has_value()
-                          ? std::string{pike::ai::ProviderProtocolName(*proto)}
-                          : ep.protocol,
-                  .base_url = ep.base_url,
-                  .api_key_env = ep.api_key_env,
-                  .extra_headers = ep.extra_headers,
-                  .prompt_cache_scope = scope,
-              });
-    std::vector<pike::ai::DeclaredModelEntry> decls;
-    for (const auto& dm : ep.models) {
-      if (!dm.id.empty()) {
-        decls.push_back(ConvertDeclaredModel(dm));
-      }
-    }
-    if (!decls.empty()) {
-      cfg.declared_models.emplace(name, std::move(decls));
-    }
-  }
-
   if (const char* pe = std::getenv("PIKE_PROVIDER");
       pe != nullptr && pe[0] != '\0' && std::string_view{pe} != "mock") {
     const std::string env_prov{pe};
@@ -633,21 +531,22 @@ std::optional<std::string> ResolveDefaultModelWire(
 
 pike::Result<pike::ai::ModelRuntime> OpenProbeRuntime(
     pike::HttpClient& http, const pike::config::Settings& settings,
-    const std::map<std::string, std::string>& stored_api_keys,
-    const std::string& cache_path, bool offline) {
+    const StoredCredentials& credentials, const ResolvedProbeDirs& dirs,
+    bool offline) {
   if (IsMockEnvProvider()) {
     PIKE_ASSIGN_OR_RETURN(auto script, pike::ai::MockScriptFromEnv());
     return pike::ai::ModelRuntime::CreateMock(std::move(script));
   }
   return pike::ai::ModelRuntime::FromConfig(
-      http, BuildRuntimeConfig(settings, stored_api_keys, cache_path, offline));
+      http, BuildRuntimeConfig(settings, credentials, dirs.data_dir,
+                               dirs.cache_path, offline));
 }
 
 pike::Task<pike::Result<ProbeWorkspaceWire>> EvaluateWorkspaceSnapshot(
     pike::HttpClient& http, const ResolvedProbeDirs& dirs,
     std::string_view raw_cwd, std::optional<bool> project_trust_override,
     bool refresh, bool offline, std::chrono::milliseconds cold_probe_timeout,
-    const std::map<std::string, std::string>& stored_api_keys,
+    const StoredCredentials& credentials,
     const std::vector<ProbeModelWire>& global_models,
     const std::optional<std::string>& global_default_model,
     const std::vector<std::string>& global_enabled_models,
@@ -729,8 +628,8 @@ pike::Task<pike::Result<ProbeWorkspaceWire>> EvaluateWorkspaceSnapshot(
   // was loaded AND alters the effective model catalog (models, enabled_models,
   // or default_model).
   if (snap.trust.trusted && snap.settings.project_loaded) {
-    auto ws_rt = OpenProbeRuntime(http, snap.settings.merged, stored_api_keys,
-                                  dirs.cache_path, offline);
+    auto ws_rt = OpenProbeRuntime(http, snap.settings.merged, credentials, dirs,
+                                  offline);
     if (!ws_rt.has_value()) {
       co_return std::unexpected(std::move(ws_rt.error()));
     }
@@ -779,11 +678,11 @@ pike::Task<pike::Result<ProbeResultWire>> RunProbeAsync(
                                                  /*project_trusted=*/false);
   std::vector<ProbeDiagnosticWire> diagnostics;
   probe_detail::AppendConfigDiagnostics(loaded.diagnostics, diagnostics);
-  const auto stored_keys =
+  const auto credentials =
       probe_detail::LoadStoredCredentialsSafe(dirs.data_dir, diagnostics);
 
-  auto rt_res = probe_detail::OpenProbeRuntime(http, loaded.user, stored_keys,
-                                               dirs.cache_path, offline);
+  auto rt_res = probe_detail::OpenProbeRuntime(http, loaded.user, credentials,
+                                               dirs, offline);
   if (!rt_res.has_value()) {
     co_return std::unexpected(std::move(rt_res.error()));
   }
@@ -835,7 +734,7 @@ pike::Task<pike::Result<ProbeResultWire>> RunProbeAsync(
   if (!options.cwd.empty()) {
     auto ws_res = co_await probe_detail::EvaluateWorkspaceSnapshot(
         http, dirs, options.cwd, options.project_trust_override,
-        options.refresh, offline, options.cold_probe_timeout, stored_keys,
+        options.refresh, offline, options.cold_probe_timeout, credentials,
         out.models, out.default_model, out.enabled_models, std::move(token));
     if (!ws_res.has_value()) {
       co_return std::unexpected(std::move(ws_res.error()));
@@ -863,10 +762,10 @@ pike::Task<pike::Result<ProbeWorkspaceWire>> RunWorkspaceSnapshotAsync(
   const auto loaded_user = pike::config::LoadSettings(
       /*cwd=*/"", dirs.config_dir, /*project_trusted=*/false);
   std::vector<ProbeDiagnosticWire> ignored_user_diags;
-  const auto stored_keys = probe_detail::LoadStoredCredentialsSafe(
+  const auto credentials = probe_detail::LoadStoredCredentialsSafe(
       dirs.data_dir, ignored_user_diags);
   auto user_rt = probe_detail::OpenProbeRuntime(
-      http, loaded_user.user, stored_keys, dirs.cache_path, /*offline=*/true);
+      http, loaded_user.user, credentials, dirs, /*offline=*/true);
   if (!user_rt.has_value()) {
     co_return std::unexpected(std::move(user_rt.error()));
   }
@@ -884,7 +783,7 @@ pike::Task<pike::Result<ProbeWorkspaceWire>> RunWorkspaceSnapshotAsync(
 
   co_return co_await probe_detail::EvaluateWorkspaceSnapshot(
       http, dirs, options.cwd, options.project_trust_override, options.refresh,
-      offline, options.cold_probe_timeout, stored_keys, user_models,
+      offline, options.cold_probe_timeout, credentials, user_models,
       user_default_model, loaded_user.user.enabled_models, std::move(token));
 }
 

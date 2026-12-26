@@ -69,16 +69,6 @@ pike::Result<std::optional<std::uint32_t>> ParseRecoveryMaxRetriesFromEnv() {
   return std::optional<std::uint32_t>{static_cast<std::uint32_t>(parsed)};
 }
 
-bool HasAnyProxyEnv() noexcept {
-  for (const char* var : {"ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "all_proxy",
-                          "https_proxy", "http_proxy"}) {
-    if (const char* v = std::getenv(var); v != nullptr && v[0] != '\0') {
-      return true;
-    }
-  }
-  return false;
-}
-
 std::vector<std::string> SplitCsvTokens(
     const std::vector<std::string>& inputs) {
   std::vector<std::string> out;
@@ -137,7 +127,6 @@ struct SessionChannel::Impl {
   std::vector<std::string> startup_diagnostics{};
   OAuthPromptCallback on_oauth{};
   bool no_mcp{false};
-  bool set_all_proxy_env{false};
 
   ~Impl() {
     lifetime.Invalidate();
@@ -147,10 +136,6 @@ struct SessionChannel::Impl {
     model_runtime.reset();
     http_client = nullptr;
     owned_http_client.reset();
-    if (set_all_proxy_env) {
-      ::unsetenv("ALL_PROXY");
-      set_all_proxy_env = false;
-    }
   }
 
   pike::Status RunPrepareForExecutionSync(const Options& options) {
@@ -343,14 +328,6 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot initial_resources,
                         loader.Reload());
   impl->config_dir = initial_resources.config_dir;
-
-  if (initial_resources.settings.merged.http_proxy.has_value() &&
-      !initial_resources.settings.merged.http_proxy->empty() &&
-      !HasAnyProxyEnv()) {
-    ::setenv("ALL_PROXY", initial_resources.settings.merged.http_proxy->c_str(),
-             1);
-    impl->set_all_proxy_env = true;
-  }
 
   if (options.shared_http_client != nullptr) {
     if (&options.shared_http_client->Loop() != &impl->loop) {
