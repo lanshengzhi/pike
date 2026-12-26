@@ -1487,6 +1487,11 @@ void SessionCoordinator::Impl::OnPromptRunFinished(
   if (active_run.get() == run_ptr) {
     active_run.reset();
   }
+  // An interrupt already held the queue. A prompt submitted since then has
+  // released it.
+  if (error && !IsInterruptRequested()) {
+    prompt_queue_held = true;
+  }
   last_run_error = std::move(error);
 }
 
@@ -1562,7 +1567,7 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
 void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
   const auto weak = lifetime.Weak();
   if (!weak.Alive() || broker.State().status == SessionStatus::kClosed ||
-      active_run != nullptr || HasActiveWork() ||
+      prompt_queue_held || active_run != nullptr || HasActiveWork() ||
       broker.State().queued_prompts.empty()) {
     return;
   }
@@ -1725,6 +1730,7 @@ Result<void> SessionCoordinator::Impl::EnqueuePrompt(PreparedPrompt prepared,
                     .invoked_skills = std::move(prepared.invoked_skills),
                     .template_name = std::move(prepared.template_name),
                     .attachments = std::move(prepared.attachments)});
+  prompt_queue_held = false;
   PublishQueue(std::move(queued));
   return Ok();
 }
@@ -2802,6 +2808,7 @@ Result<void> SessionCoordinator::Impl::AdmitOrEnqueuePrompt(
     return EnqueuePrompt(std::move(prepared), command.delivery);
   }
   const std::string turn_id = detail::GenerateSessionId();
+  prompt_queue_held = false;
   last_run_error.reset();
   Publish(PromptAdmitted{.prompt = prepared.raw_text, .turn_id = turn_id});
   if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
@@ -3305,6 +3312,7 @@ bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
 Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
     const InterruptRun& command) {
   const auto weak = lifetime.Weak();
+  prompt_queue_held = true;
   if (command.clear_user_queue) {
     ClearAllQueuedPrompts();
     if (!weak.Alive()) {

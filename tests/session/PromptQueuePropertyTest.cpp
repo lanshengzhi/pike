@@ -31,6 +31,7 @@ struct Op {
     kEndTurnTool,  // The model calls a tool, so the run continues.
     kFailTurn,     // A terminal provider error.
     kSetMode,
+    kCompact,  // Another activity that ends at once: nothing to compact.
   };
   Kind kind{Kind::kSubmit};
   PromptDelivery delivery{PromptDelivery::kSteer};
@@ -55,6 +56,8 @@ std::string Print(const Op& op) {
       return "model turn fails";
     case Op::Kind::kSetMode:
       return lane + " mode = " + (op.flag ? "all" : "one_at_a_time");
+    case Op::Kind::kCompact:
+      return "compact";
   }
   return {};
 }
@@ -65,7 +68,7 @@ Op Generate(Rng& rng) {
       Op::Kind::kSubmit,      Op::Kind::kSubmit,      Op::Kind::kEndTurnText,
       Op::Kind::kEndTurnText, Op::Kind::kEndTurnTool, Op::Kind::kEndTurnTool,
       Op::Kind::kClear,       Op::Kind::kInterrupt,   Op::Kind::kFailTurn,
-      Op::Kind::kSetMode};
+      Op::Kind::kSetMode,     Op::Kind::kCompact};
   Op op{.kind = kKinds[rng.Below(std::size(kKinds))]};
   op.delivery =
       rng.Below(2) == 0 ? PromptDelivery::kSteer : PromptDelivery::kFollowUp;
@@ -231,6 +234,10 @@ std::optional<std::string> Run(EventLoop& loop, tools::ToolPipeline& pipeline,
         command = set;
         break;
       }
+      case Op::Kind::kCompact:
+        // It fails, and must neither start nor drop a queued prompt.
+        (void)session->Submit(CompactSession{});
+        break;
       case Op::Kind::kEndTurnText:
       case Op::Kind::kEndTurnTool:
       case Op::Kind::kFailTurn: {
@@ -346,6 +353,7 @@ TEST_CASE("Property: PromptQueue matches its model on every short run") {
       {.kind = K::kEndTurnText},
       {.kind = K::kEndTurnTool},
       {.kind = K::kFailTurn},
+      {.kind = K::kCompact},
       {.kind = K::kSetMode, .delivery = kSteer, .flag = true}};
   EventLoop loop;
   test::TempDir workspace;
