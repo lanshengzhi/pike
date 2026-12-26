@@ -1872,10 +1872,12 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
       .is_read_only = [weak](std::string_view tool_name) -> bool {
         const Impl* cur = weak.Get();
         if (cur == nullptr) {
-          return true;
+          return false;
         }
+        // The tool of an MCP server that is still connecting is unknown here.
+        // It may write, so it runs alone, as in a batch.
         const auto view = ResolveToolView(*cur, tool_name);
-        return !view.has_value() || view->read_only;
+        return view.has_value() && view->read_only;
       },
       .write_target = [weak](std::string_view tool_name,
                              std::string_view arguments_json)
