@@ -38,7 +38,7 @@ struct HostReply {
 
 struct NestedCallHost {
   using NestedCompletionCallback = std::move_only_function<void(HostReply)>;
-  using ApprovalWaitObserver = std::function<void(bool waiting)>;
+  using OperatorWaitObserver = std::function<void(bool waiting)>;
 
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
@@ -54,7 +54,7 @@ struct NestedCallHost {
       write_target{};
   std::function<pike::AsyncOp(
       std::uint64_t call_id, std::string tool_name, std::string arguments_json,
-      pike::CancelToken cancel_token, ApprovalWaitObserver on_approval_wait,
+      pike::CancelToken cancel_token, OperatorWaitObserver on_operator_wait,
       NestedCompletionCallback on_complete)>
       start_call{};
   std::function<HostReply(const WorkerDiscoverWire&)> handle_discover{};

@@ -1468,7 +1468,7 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
     pike::WeakHandle<ImplT> owner, ToolCallRequest req,
     std::string parent_call_id, BashSessionEnv bash_env,
     pike::CancelToken token,
-    codemode::NestedCallHost::ApprovalWaitObserver on_approval_wait) {
+    codemode::NestedCallHost::OperatorWaitObserver on_operator_wait) {
   auto prepared = co_await ImplT::PrepareCallWhenReady(
       owner, std::move(req), detail::ResultFor::kScript, token);
   if (!prepared.has_value()) {
@@ -1486,7 +1486,7 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
       {.result_for = detail::ResultFor::kScript,
        .bash_env = std::move(bash_env),
        .parent_call_id = std::move(parent_call_id),
-       .on_approval_wait = std::move(on_approval_wait)},
+       .on_operator_wait = std::move(on_operator_wait)},
       std::move(token)));
 }
 
@@ -1897,7 +1897,7 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
            bash_env = std::move(bash_env)](
               std::uint64_t call_id, std::string tool_name,
               std::string arguments_json, pike::CancelToken cancel_token,
-              codemode::NestedCallHost::ApprovalWaitObserver on_approval_wait,
+              codemode::NestedCallHost::OperatorWaitObserver on_operator_wait,
               codemode::NestedCallHost::NestedCompletionCallback on_complete)
           -> pike::AsyncOp {
         Impl* cur = weak.Get();
@@ -1918,7 +1918,7 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
                     .arguments = std::move(arguments_json),
                 },
                 parent_call_id, bash_env, std::move(cancel_token),
-                std::move(on_approval_wait)),
+                std::move(on_operator_wait)),
             std::move(on_complete));
       },
       .handle_discover = [weak](const codemode::WorkerDiscoverWire& req)

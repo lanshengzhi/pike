@@ -145,14 +145,14 @@ struct ToolPipeline::Impl {
     std::string feedback{};
     std::string reason_code{};
   };
-  using ApprovalWaitObserver = std::function<void(bool waiting)>;
+  using OperatorWaitObserver = std::function<void(bool waiting)>;
 
   void RecomputeAllowedRoots();
   [[nodiscard]] PolicyDisposition EvaluateApprovalRequest(
       const ToolApprovalRequest& request) const;
   [[nodiscard]] static pike::Task<GateResult> GateAndAuthorizeCall(
       pike::WeakHandle<Impl> owner, ToolApprovalRequest request,
-      pike::CancelToken token, ApprovalWaitObserver on_wait_changed = {});
+      pike::CancelToken token, OperatorWaitObserver on_wait_changed = {});
 
   // Outcome of `pre_tool_use` Lifecycle Hook gating prior to policy approval.
   struct PreToolHookGate {

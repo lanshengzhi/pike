@@ -1,6 +1,7 @@
 // What an MCP server's question to the operator does to the requests around it.
 #include "McpHttpFixtures.hpp"
 #include "TestDsl.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -8,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,22 +22,27 @@ using namespace std::chrono_literals;
 using pike::testing::FakeMcpHttpServer;
 
 constexpr auto kRequestTimeout = 400ms;
+// Enough for a slow machine to start the script's worker.
+constexpr auto kScriptTimeout = 1500ms;
 
 // One server whose questions wait until the test answers them.
 struct AskingServer {
-  ToolHarness h;
+  ToolHarness h{
+      {.selection = {.cli_tools = std::vector<std::string>{"+codemode"}}}};
   FakeMcpHttpServer http{h.loop, {.elicitation_tools = true}};
   std::vector<McpElicitationCallback> questions{};
   int withdrawn{0};
   std::map<std::string, ToolOutcome> outcomes{};
   std::optional<McpHost> host{};  // Last: stopping it withdraws questions.
 
-  explicit AskingServer(bool over_http) {
+  explicit AskingServer(
+      bool over_http,
+      std::chrono::milliseconds request_timeout = kRequestTimeout) {
     McpServerDefinition def = over_http
                                   ? MakeHttpMcpServer("srv", http.McpUrl())
                                   : MakeFakeStdioMcpServer("srv", "questions");
-    def.stdio.request_timeout = kRequestTimeout;
-    def.http.request_timeout = kRequestTimeout;
+    def.stdio.request_timeout = request_timeout;
+    def.http.request_timeout = request_timeout;
     auto started = RunOpSync<Result<McpHost>>(
         h.loop,
         [&](auto done) {
@@ -57,10 +64,19 @@ struct AskingServer {
   }
 
   void Call(const std::string& tool) {
-    const std::vector<ToolCallRequest> calls = {
-        {.id = tool, .name = "mcp__srv__" + tool, .arguments = "{}"}};
-    (void)h.pipeline.StartBatch(calls, [this, tool](auto results) {
-      outcomes[tool] = std::move(results.at(0));
+    Start({.id = tool, .name = "mcp__srv__" + tool, .arguments = "{}"});
+  }
+  void RunScript(std::string_view code) {
+    Start({.id = "script",
+           .name = "codemode",
+           .arguments = R"({"timeout_ms":)" +
+                        std::to_string(kScriptTimeout.count()) + R"(,"code":)" +
+                        json::QuoteString(code) + "}"});
+  }
+  void Start(ToolCallRequest call) {
+    const std::vector<ToolCallRequest> calls = {std::move(call)};
+    (void)h.pipeline.StartBatch(calls, [this, id = calls[0].id](auto results) {
+      outcomes[id] = std::move(results.at(0));
     });
   }
   bool Wait(std::move_only_function<bool()> done,
@@ -171,4 +187,55 @@ TEST_CASE(
       s.Wait([&]() { return !s.outcomes.empty() || !s.questions.empty(); }));
   CHECK(s.questions.empty());
   CheckHas(s.outcomes["ask_by_url"].content, "-32602");
+}
+
+TEST_CASE("MCP elicitation: a script's time limit waits for the answer") {
+  bool over_http = false;
+  std::string call = "mcp__srv__ask({})";
+  SUBCASE("stdio") {}
+  SUBCASE("HTTP") {
+    over_http = true;
+    call = "mcp__srv__protected_action({})";
+  }
+  SUBCASE("reading a resource") {
+    call = R"(read_mcp_resource({server:"srv", uri:"file:///asked"}))";
+  }
+  AskingServer s{over_http};
+  s.RunScript("return await tools." + call + ";");
+  REQUIRE(s.WaitForQuestion());
+  (void)s.Wait([&]() { return !s.outcomes.empty(); }, kScriptTimeout * 2);
+  CHECK(s.outcomes.empty());
+  CHECK(s.withdrawn == 0);
+  if (!s.outcomes.empty()) return;
+  s.Answer();
+  REQUIRE(s.Wait([&]() { return !s.outcomes.empty(); }));
+  CHECK(s.outcomes["script"].success);
+  CheckHas(s.outcomes["script"].content, "decline");
+}
+
+TEST_CASE("MCP elicitation: a script's time limit goes on after the answer") {
+  AskingServer s{false, 60s};
+  s.RunScript("return await tools.mcp__srv__ask_then_hang({});");
+  REQUIRE(s.WaitForQuestion());
+  (void)s.Wait([&]() { return !s.outcomes.empty(); }, kScriptTimeout * 2);
+  REQUIRE(s.outcomes.empty());
+  s.Answer();
+  REQUIRE(s.Wait([&]() { return !s.outcomes.empty(); }, kScriptTimeout * 3));
+  CHECK(s.outcomes["script"].error.code == ErrorCode::kTimeout);
+}
+
+TEST_CASE(
+    "MCP elicitation: a script waits for a question that was open before") {
+  AskingServer s{false, 60s};
+  s.Call("ask");
+  REQUIRE(s.WaitForQuestion());
+  // The server has a question open, so it may not get to this call either.
+  s.RunScript("return await tools.mcp__srv__hang({});");
+  (void)s.Wait([&]() { return !s.outcomes.empty(); }, kScriptTimeout * 2);
+  CHECK(s.outcomes.empty());
+  if (!s.outcomes.empty()) return;
+  s.Answer();
+  REQUIRE(
+      s.Wait([&]() { return s.outcomes.size() == 2U; }, kScriptTimeout * 3));
+  CHECK(s.outcomes["script"].error.code == ErrorCode::kTimeout);
 }

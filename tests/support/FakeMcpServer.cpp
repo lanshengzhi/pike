@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 
@@ -127,8 +128,9 @@ std::string ToolsListResult(const std::string& id, std::string_view mode,
       R"({"tools":[{"name":"echo","description":"Echo the params JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo."}},"required":["text"]}},{"name":"fail_tool","description":"Report a tool error.","inputSchema":{"type":"object"}}]})");
 }
 
-// Mode "questions": every tool but `hang` asks the operator something.
-// Returns the id of the question whose answer the call `id` waits for.
+// Mode "questions": every tool but `hang` asks the operator something, and so
+// does reading a resource. Returns the id of the question whose answer the call
+// `id` waits for.
 std::string AskOperator(const std::string& id, std::string_view line,
                         std::string_view form_params) {
   static int questions = 0;
@@ -155,7 +157,10 @@ std::string AskOperator(const std::string& id, std::string_view line,
         question + R"(","reason":"gave up"}})");
     finish("withdrawn");
   }
-  return Has(line, "\"name\":\"ask\"") ? question : std::string{};
+  return Has(line, "\"name\":\"ask\"") ||
+                 Has(line, "\"method\":\"resources/read\"")
+             ? question
+             : std::string{};
 }
 
 std::string CallToolResponse(const std::string& id, std::string_view mode,
@@ -221,6 +226,7 @@ int main(int argc, char** argv) {
           : R"({"mode":"form","message":"Which one?","requestedSchema":{"type":"object","properties":{}}})";
   std::string pending_call_id;
   std::string pending_elic_id;
+  bool pending_read = false;
   while (true) {
     const ssize_t n = ::read(STDIN_FILENO, chunk, sizeof(chunk));
     if (n < 0) {
@@ -240,9 +246,13 @@ int main(int argc, char** argv) {
         const std::string call_id = pending_call_id;
         pending_call_id.clear();
         pending_elic_id.clear();
-        Respond(RpcResult(call_id, R"({"content":[{"type":"text","text":")" +
-                                       EscapeJson(line) +
-                                       R"("}],"isError":false})"));
+        const std::string reply = EscapeJson(line);
+        Respond(RpcResult(
+            call_id, std::exchange(pending_read, false)
+                         ? R"({"contents":[{"uri":"file:///asked","text":")" +
+                               reply + R"("}]})"
+                         : R"({"content":[{"type":"text","text":")" + reply +
+                               R"("}],"isError":false})"));
         continue;
       }
 
@@ -265,7 +275,8 @@ int main(int argc, char** argv) {
         const std::string_view res =
             mode == "bad-version"
                 ? R"({"protocolVersion":"1999-01-01","capabilities":{"tools":{}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}})"
-            : (mode == "resources" || mode == "annotations")
+            : (mode == "resources" || mode == "annotations" ||
+               mode == "questions")
                 ? R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"},"instructions":"Fake MCP server with resources\nSecond line ignored in summary"})"
                 : R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}})";
         Respond(RpcResult(id, res));
@@ -325,6 +336,11 @@ int main(int argc, char** argv) {
         Respond(RpcResult(
             ExtractNumericId(line),
             R"({"resourceTemplates":[{"uriTemplate":"file:///docs/{name}","name":"doc-template","description":"Docs by name","mimeType":"text/plain"},{"uriTemplate":"ui://app/{id}","name":"ui-tpl","mimeType":"text/html"}]})"));
+      } else if (Has(line, "\"method\":\"resources/read\"") &&
+                 mode == "questions") {
+        pending_call_id = ExtractNumericId(line);
+        pending_elic_id = AskOperator(pending_call_id, line, form_params);
+        pending_read = true;
       } else if (Has(line, "\"method\":\"resources/read\"")) {
         Respond(RpcResult(
             ExtractNumericId(line),
