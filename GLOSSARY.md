@@ -99,7 +99,7 @@ A built-in protocol and default-endpoint template for a well-known model vendor 
 _Avoid_: Built-in provider route, always-on provider
 
 **Provider Credential Store**:
-The private, mode-restricted local store holding operator-supplied provider API keys and gateway tokens separately from shareable configuration files, consulted below explicit environment overrides and above unauthenticated loopback access.
+The private, mode-restricted local store holding operator-supplied provider API keys and gateway tokens separately from shareable configuration files, consulted after an inline key and before environment variables.
 _Avoid_: Inline config secret, shell-only auth
 
 **Metadata Provenance**:
