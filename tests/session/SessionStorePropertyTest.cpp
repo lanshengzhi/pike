@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -25,6 +27,7 @@ struct Op {
     kForkSnapshot,  // Fork at a record and stay.
     kOpen,          // Continue in another of the sessions.
     kReload,
+    kTear,  // Crash halfway through writing a record, then reload.
     kLabel,
     kRename,
   };
@@ -47,6 +50,8 @@ std::string Print(const Op& op) {
       return "open session " + at;
     case Op::Kind::kReload:
       return "close and reload the session";
+    case Op::Kind::kTear:
+      return "crash while writing a record, cut at " + at + ", and reload";
     case Op::Kind::kLabel:
       return "label record " + at;
     case Op::Kind::kRename:
@@ -60,7 +65,7 @@ Op Generate(Rng& rng) {
       Op::Kind::kAppend,       Op::Kind::kAppend, Op::Kind::kAppend,
       Op::Kind::kAppend,       Op::Kind::kRewind, Op::Kind::kFork,
       Op::Kind::kForkSnapshot, Op::Kind::kOpen,   Op::Kind::kReload,
-      Op::Kind::kLabel,        Op::Kind::kRename};
+      Op::Kind::kTear,         Op::Kind::kLabel,  Op::Kind::kRename};
   return {.kind = kKinds[rng.Below(std::size(kKinds))],
           .target = rng.Below(16)};
 }
@@ -294,6 +299,15 @@ class Run {
       case Op::Kind::kReload:
         if (!s.locator.empty()) return Enter(current_);
         break;
+      case Op::Kind::kTear: {
+        if (s.locator.empty()) break;
+        coordinator_.reset();
+        constexpr std::string_view kRecord =
+            R"({"type":"branch_summary","id":"torn","summary":"torn"})";
+        std::ofstream{s.locator, std::ios::app}
+            << kRecord.substr(0, 1 + (op.target * 7) % (kRecord.size() - 1));
+        return Enter(current_);
+      }
       case Op::Kind::kLabel: {
         if (s.order.empty()) break;
         const std::string text = pick();

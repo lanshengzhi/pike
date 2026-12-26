@@ -455,6 +455,7 @@ struct SessionCoordinator::Impl::PromptRun
             [&host](std::string_view sha256) {
               return host.media.ReadBase64(sha256);
             },
+        .provider = host.settings.Effective().provider,
         .active_model =
             host.models.Catalog().ResolveModel(host.settings.Effective().model),
         .active_protocol = host.ActiveProviderProtocol(),
@@ -468,6 +469,7 @@ struct SessionCoordinator::Impl::PromptRun
     const std::size_t est_tokens =
         std::max(compaction.EstimateContextTokens(window, req),
                  compaction.EstimateRequestTokens(req));
+    req.input_tokens_estimate = est_tokens;
     const auto mask_res = MaskStaleToolOutputs(
         req, compaction.config().observation_masking,
         compaction.config().context_window_tokens, est_tokens,

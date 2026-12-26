@@ -337,49 +337,36 @@ std::string FormatTrashOutcomeHint(const pike::ProcDriver::Outcome& o) {
 
 struct ScrollOp {
   std::string_view id;
-  bool reset_jump;
-  void (*run)(DifferentialRenderer&, TuiController&);
+  void (*run)(FullscreenViewport&);
 };
 
-constexpr std::array<ScrollOp, 10> kScrollOps = {{
-    {"tui.alt_screen.page_up", true,
-     [](DifferentialRenderer& r, TuiController&) {
-       r.viewport().ScrollPage(-1);
-     }},
-    {"tui.alt_screen.page_down", true,
-     [](DifferentialRenderer& r, TuiController&) {
-       r.viewport().ScrollPage(1);
-     }},
-    {"tui.alt_screen.half_page_up", true,
-     [](DifferentialRenderer& r, TuiController&) {
-       r.viewport().ScrollHalfPage(-1);
-     }},
-    {"tui.alt_screen.half_page_down", true,
-     [](DifferentialRenderer& r, TuiController&) {
-       r.viewport().ScrollHalfPage(1);
-     }},
-    {"tui.alt_screen.line_up", true,
-     [](DifferentialRenderer& r, TuiController&) {
-       r.viewport().ScrollBy(-1);
-     }},
-    {"tui.alt_screen.line_down", true,
-     [](DifferentialRenderer& r, TuiController&) { r.viewport().ScrollBy(1); }},
-    {"tui.alt_screen.top", true,
-     [](DifferentialRenderer& r, TuiController&) {
-       r.viewport().ScrollToTop();
-     }},
-    {"tui.alt_screen.bottom", true,
-     [](DifferentialRenderer& r, TuiController&) {
-       r.viewport().ScrollToBottom();
-     }},
-    {"tui.alt_screen.previous_prompt", false, nullptr},
-    {"tui.alt_screen.next_prompt", false, nullptr},
+constexpr std::array<ScrollOp, 8> kScrollOps = {{
+    {"tui.alt_screen.page_up", [](FullscreenViewport& v) { v.ScrollPage(-1); }},
+    {"tui.alt_screen.page_down",
+     [](FullscreenViewport& v) { v.ScrollPage(1); }},
+    {"tui.alt_screen.half_page_up",
+     [](FullscreenViewport& v) { v.ScrollHalfPage(-1); }},
+    {"tui.alt_screen.half_page_down",
+     [](FullscreenViewport& v) { v.ScrollHalfPage(1); }},
+    {"tui.alt_screen.line_up", [](FullscreenViewport& v) { v.ScrollBy(-1); }},
+    {"tui.alt_screen.line_down", [](FullscreenViewport& v) { v.ScrollBy(1); }},
+    {"tui.alt_screen.top", [](FullscreenViewport& v) { v.ScrollToTop(); }},
+    {"tui.alt_screen.bottom",
+     [](FullscreenViewport& v) { v.ScrollToBottom(); }},
 }};
 
-bool IsScrollActionKey(std::string_view key_id, const KeybindingsManager& kb) {
-  return std::any_of(
+// The direction of a prompt jump, or 0.
+int PromptJumpDirection(std::string_view key_id, const KeybindingsManager& kb) {
+  if (kb.MatchesKeyId(key_id, "tui.alt_screen.previous_prompt")) return -1;
+  return kb.MatchesKeyId(key_id, "tui.alt_screen.next_prompt") ? 1 : 0;
+}
+
+const ScrollOp* FindScrollOp(std::string_view key_id,
+                             const KeybindingsManager& kb) {
+  const auto* op = std::find_if(
       kScrollOps.begin(), kScrollOps.end(),
-      [&](const ScrollOp& op) { return kb.MatchesKeyId(key_id, op.id); });
+      [&](const ScrollOp& o) { return kb.MatchesKeyId(key_id, o.id); });
+  return op == kScrollOps.end() ? nullptr : op;
 }
 
 std::string FormatFooterLeft(const pike::session::ReadModelBase& base,
@@ -757,8 +744,6 @@ void TuiController::Stop() {
   renderer_.viewport().ResetInteraction();
   last_left_click_.reset();
   left_press_.Reset();
-  card_scrollbar_drag_.Reset();
-  prompt_jump_cursor_.reset();
   renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{});
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
 }
@@ -766,9 +751,9 @@ void TuiController::Stop() {
 void TuiController::ShowOAuthPrompt(std::string_view server_name,
                                     std::string_view url) {
   const std::string srv{server_name};
-  transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
-                         .title = "MCP OAuth (" + srv + ")",
-                         .body = "Open to authorize: " + std::string{url}});
+  AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+             .title = "MCP OAuth (" + srv + ")",
+             .body = "Open to authorize: " + std::string{url}});
   pending_oauth_ = {
       .server = srv,
       .status = "MCP OAuth required for '" + srv + "': " + std::string{url}};
@@ -891,8 +876,8 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
       SetTransientStatus("aborted");
       resting_program_status_ = {.state = ProgramStatusState::kIdle};
       if (!HasTrailingTerminalAssistantRecord(base_, "aborted")) {
-        transcript_.AddNotice({.kind = TranscriptNotice::Kind::kAborted,
-                               .body = p.error_message});
+        AddNotice({.kind = TranscriptNotice::Kind::kAborted,
+                   .body = p.error_message});
       }
       break;
     case pike::session::RunOutcome::kError:
@@ -904,9 +889,9 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
           .state = ProgramStatusState::kError,
           .message = FirstLineOrError(p.error_message, p.error_code)};
       if (!HasTrailingTerminalAssistantRecord(base_, "error")) {
-        transcript_.AddNotice({.kind = TranscriptNotice::Kind::kError,
-                               .title = p.error_code,
-                               .body = p.error_message});
+        AddNotice({.kind = TranscriptNotice::Kind::kError,
+                   .title = p.error_code,
+                   .body = p.error_message});
       }
       break;
   }
@@ -937,13 +922,11 @@ void TuiController::HandleSessionReplaced(
   jump_mode_ = JumpMode::kNone;
   last_left_click_.reset();
   left_press_.Reset();
-  card_scrollbar_drag_.Reset();
-  prompt_jump_cursor_.reset();
   transcript_.ClearNotices();
   transcript_.ClearRecordOverrides();
   transcript_.InvalidateAll();
   RefreshStartupHeader();
-  renderer_.viewport().ResetInteraction();
+  renderer_.viewport().Reset();
   renderer_.RequestFullRedraw();
   history_.SeedFromRecords(base_);
   ResetHistoryCursor(history_cursor_, history_);
@@ -1021,29 +1004,38 @@ void TuiController::HandleHookCompletedPatch(
   ClearTransientStatus();
   for (const auto& entry : p.entries) {
     if (entry.kind == "system_message") {
-      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
-                             .title = p.name,
-                             .body = entry.text});
+      AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+                 .title = p.name,
+                 .body = entry.text});
     } else if (entry.kind == "warning") {
-      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
-                             .title = "hook warning: " + p.name,
-                             .body = entry.text});
+      AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+                 .title = "hook warning: " + p.name,
+                 .body = entry.text});
     } else if (entry.kind == "error") {
-      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kError,
-                             .title = "hook error: " + p.name,
-                             .body = entry.text});
+      AddNotice({.kind = TranscriptNotice::Kind::kError,
+                 .title = "hook error: " + p.name,
+                 .body = entry.text});
     } else if (entry.kind == "feedback" && p.status == "blocked") {
-      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
-                             .title = "hook blocked: " + p.name,
-                             .body = entry.text});
+      AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+                 .title = "hook blocked: " + p.name,
+                 .body = entry.text});
     }
   }
+}
+
+void TuiController::PlaceNotices() {
+  const bool live =
+      !pending_prompt_.empty() || !base_.streaming_reasoning.empty() ||
+      !base_.streaming_text.empty() || !base_.streaming_tool_calls.empty() ||
+      !base_.active_tools.empty() || base_.user_bash;
+  if (!live) transcript_.PlaceNotices(base_.active_cursor);
 }
 
 void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
     pending_prompt_ = PendingPromptFromSnapshot(base_);
+    PlaceNotices();
     active_tool_started_at_.clear();
     OnLiveStateSessionChanged();
     RefreshStartupHeader();
@@ -1057,13 +1049,13 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* rf =
           std::get_if<pike::session::RunFinished>(&patch->payload)) {
     if (!pending_prompt_.empty()) {
-      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kInfo,
-                             .body = std::exchange(pending_prompt_, {})});
+      AddNotice({.kind = TranscriptNotice::Kind::kInfo,
+                 .body = std::exchange(pending_prompt_, {})});
     }
     if (rf->outcome != pike::session::RunOutcome::kCompleted &&
         !base_.streaming_text.empty()) {
-      transcript_.AddNotice({.kind = TranscriptNotice::Kind::kPartialAssistant,
-                             .body = base_.streaming_text});
+      AddNotice({.kind = TranscriptNotice::Kind::kPartialAssistant,
+                 .body = base_.streaming_text});
     }
   }
 
@@ -1250,6 +1242,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
       },
       patch->payload);
 
+  PlaceNotices();
   SyncActivity();
   coalesced ? render_scheduler_.Schedule() : Render();
 }
@@ -1676,7 +1669,6 @@ void TuiController::HandlePromptKey(const InputEvent& event,
 
 void TuiController::HandleMouseWheel(const MouseEvent& m) {
   auto& vp = renderer_.viewport();
-  prompt_jump_cursor_.reset();
   const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           pike::EventLoop::Now().time_since_epoch())
                           .count();
@@ -1697,21 +1689,14 @@ void TuiController::HandleMouseLeftPress(const MouseEvent& m) {
   };
   if (vp.IsPointOnScrollToEndIndicator(m.x, m.y)) {
     clear_clicks();
-    prompt_jump_cursor_.reset();
     vp.ScrollToBottom();
     return Render();
   }
+  const bool whole_transcript = vp.IsOnScrollbar(m.x, m.y);
   if (vp.BeginScrollbarDrag(m.x, m.y)) {
     clear_clicks();
-    prompt_jump_cursor_.reset();
-    if (base_.has_deferred_prefix && !EnsureHistoryHydrated()) return;
-    return Render();
-  }
-  if (BeginCardScrollbarDrag(m.x, m.y)) {
-    clear_clicks();
-    prompt_jump_cursor_.reset();
-    vp.ClearSelection();
-    return Render();
+    if (whole_transcript && !EnsureHistoryHydrated()) return;
+    return DragScrollbar(m.y);
   }
   const auto now = pike::EventLoop::Now();
   const int clicks =
@@ -1736,22 +1721,9 @@ void TuiController::HandleMouse(const MouseEvent& m) {
   if (m.kind == MouseEventKind::kWheel) return HandleMouseWheel(m);
   if (ModalShown()) return;
   auto& vp = renderer_.viewport();
-  if (card_scrollbar_drag_.active) {
-    prompt_jump_cursor_.reset();
-    if (m.kind == MouseEventKind::kDrag) {
-      UpdateCardScrollbarDrag(m.y);
-      Render();
-    } else if (m.kind == MouseEventKind::kRelease) {
-      card_scrollbar_drag_.Reset();
-      Render();
-    }
-    return;
-  }
   if (vp.scrollbar_dragging()) {
-    prompt_jump_cursor_.reset();
     if (m.kind == MouseEventKind::kDrag) {
-      vp.UpdateScrollbarDrag(m.y);
-      Render();
+      DragScrollbar(m.y);
     } else if (m.kind == MouseEventKind::kRelease) {
       vp.EndScrollbarDrag();
       Render();
@@ -1762,7 +1734,6 @@ void TuiController::HandleMouse(const MouseEvent& m) {
     if (const int nav = vp.SearchNavDirectionAt(m.x, m.y); nav != 0) {
       last_left_click_.reset();
       left_press_.Reset();
-      prompt_jump_cursor_.reset();
       nav < 0 ? vp.PreviousSearchMatch() : vp.NextSearchMatch();
       return Render();
     }
@@ -1790,7 +1761,10 @@ void TuiController::HandleMouse(const MouseEvent& m) {
     if (press.click_count == 1 && !press.dragged && m.x == press.x &&
         m.y == press.y) {
       vp.ClearSelection();
-      if (TryToggleCardAt(m.x, m.y)) last_left_click_.reset();
+      if (const auto record_id = vp.FoldableCardAt(m.x, m.y)) {
+        transcript_.ToggleRecordExpanded(*record_id);
+        last_left_click_.reset();
+      }
       return Render();
     }
     CopySelectedTextIfEnabled();
@@ -1807,80 +1781,16 @@ void TuiController::CopySelectedTextIfEnabled() {
   }
 }
 
-bool TuiController::TryToggleCardAt(int screen_x, int screen_y) {
-  const auto& vp = renderer_.viewport();
-  if (vp.IsOnScrollbar(screen_x, screen_y) ||
-      vp.IsPointInSearchBox(screen_x, screen_y)) {
-    return false;
+void TuiController::DragScrollbar(int screen_y) {
+  if (const auto card = renderer_.viewport().UpdateScrollbarDrag(screen_y)) {
+    transcript_.SetCardScrollOffset(card->record_id, card->offset);
   }
-  const auto doc_row = vp.DocumentRowAt(screen_y);
-  if (!doc_row) return false;
-  for (const auto& span : transcript_.LastLayoutMeta().card_spans) {
-    const int hit_end = span.expanded ? span.header_end_row : span.end_row;
-    if (*doc_row >= span.start_row && *doc_row < hit_end) {
-      transcript_.ToggleRecordExpanded(span.record_id);
-      return true;
-    }
-  }
-  return false;
-}
-
-bool TuiController::BeginCardScrollbarDrag(int screen_x, int screen_y) {
-  const auto& vp = renderer_.viewport();
-  if (vp.IsOnScrollbar(screen_x, screen_y) ||
-      vp.IsPointInSearchBox(screen_x, screen_y)) {
-    return false;
-  }
-  const auto doc_row = vp.DocumentRowAt(screen_y);
-  if (!doc_row) return false;
-  for (const auto& span : transcript_.LastLayoutMeta().card_spans) {
-    if (!span.is_scrollable() || screen_x != span.scrollbar_col ||
-        *doc_row < span.body_start_row || *doc_row >= span.body_end_row) {
-      continue;
-    }
-    const auto thumb = ComputeCardScrollbarThumb(
-        span.visible_body_lines, span.total_body_lines, span.scroll_offset);
-    const int local_y = *doc_row - span.body_start_row;
-    const bool on_thumb =
-        local_y >= thumb.top && local_y < thumb.top + thumb.height;
-    card_scrollbar_drag_ = {
-        .active = true,
-        .record_id = span.record_id,
-        .grab_offset = on_thumb ? (local_y - thumb.top) : (thumb.height / 2),
-    };
-    if (!on_thumb) UpdateCardScrollbarDrag(screen_y);
-    return true;
-  }
-  return false;
-}
-
-void TuiController::UpdateCardScrollbarDrag(int screen_y) {
-  if (!card_scrollbar_drag_.active) return;
-  const auto& vp = renderer_.viewport();
-  for (const auto& span : transcript_.LastLayoutMeta().card_spans) {
-    if (span.record_id != card_scrollbar_drag_.record_id) continue;
-    if (!span.is_scrollable()) return;
-    const int doc_row = vp.scroll_top() + screen_y;
-    const int local_y = doc_row - span.body_start_row;
-    const auto thumb = ComputeCardScrollbarThumb(
-        span.visible_body_lines, span.total_body_lines, span.scroll_offset);
-    const int max_off = std::max(0, span.visible_body_lines - thumb.height);
-    const int off =
-        std::clamp(local_y - card_scrollbar_drag_.grab_offset, 0, max_off);
-    const int max_s = span.max_scroll();
-    const int target = max_off == 0
-                           ? 0
-                           : static_cast<int>(std::lround(
-                                 (static_cast<double>(off) / max_off) * max_s));
-    (void)transcript_.SetCardScrollOffset(span.record_id, target);
-    return;
-  }
+  Render();
 }
 
 void TuiController::OpenFullscreenSearch() {
   if (!EnsureHistoryHydrated()) return;
   overlays_.CloseCompletion();
-  prompt_jump_cursor_.reset();
   const auto p = FormatActionKeyLabel(
       keybindings_, "tui.alt_screen.search_previous", "Unbound", true);
   const auto n = FormatActionKeyLabel(
@@ -1896,7 +1806,6 @@ bool TuiController::HandleFullscreenSearchKey(const InputEvent& event,
           keybindings_.MatchesKeyId(key_id, "tui.alt_screen.search_next");
       next ||
       keybindings_.MatchesKeyId(key_id, "tui.alt_screen.search_previous")) {
-    prompt_jump_cursor_.reset();
     next ? vp.NextSearchMatch() : vp.PreviousSearchMatch();
     Render();
     return true;
@@ -1907,9 +1816,11 @@ bool TuiController::HandleFullscreenSearchKey(const InputEvent& event,
     Render();
     return true;
   }
-  if (IsScrollActionKey(key_id, keybindings_)) return false;
+  if (PromptJumpDirection(key_id, keybindings_) != 0 ||
+      FindScrollOp(key_id, keybindings_) != nullptr) {
+    return false;
+  }
   auto set_query = [&](std::string q) {
-    prompt_jump_cursor_.reset();
     vp.SetSearchQuery(std::move(q));
     Render();
   };
@@ -1937,52 +1848,6 @@ bool TuiController::HandleFullscreenSearchKey(const InputEvent& event,
   return true;
 }
 
-void TuiController::JumpToPrompt(int direction) {
-  const auto& rows = transcript_.LastLayoutMeta().prompt_rows;
-  if (rows.empty()) {
-    prompt_jump_cursor_.reset();
-    return ShowFlash(direction < 0 ? "No previous prompt" : "No next prompt");
-  }
-  auto& vp = renderer_.viewport();
-  const int cur = vp.scroll_top(), max_top = vp.max_scroll_top();
-  int found = -1;
-  if (prompt_jump_cursor_ && prompt_jump_cursor_->scroll_top == cur &&
-      prompt_jump_cursor_->prompt_count == rows.size() &&
-      prompt_jump_cursor_->prompt_index < rows.size() &&
-      rows[prompt_jump_cursor_->prompt_index] ==
-          prompt_jump_cursor_->target_row) {
-    const int cand = static_cast<int>(prompt_jump_cursor_->prompt_index) +
-                     (direction < 0 ? -1 : 1);
-    if (cand >= 0 && cand < static_cast<int>(rows.size())) found = cand;
-  } else if (direction < 0) {
-    if (cur >= max_top && rows.back() > cur) {
-      found = static_cast<int>(rows.size()) - 1;
-    } else {
-      for (int i = static_cast<int>(rows.size()) - 1; i >= 0; --i) {
-        if (rows[static_cast<std::size_t>(i)] < cur) {
-          found = i;
-          break;
-        }
-      }
-    }
-  } else if (!(max_top > 0 && cur >= max_top)) {
-    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
-      if (rows[static_cast<std::size_t>(i)] > cur) {
-        found = i;
-        break;
-      }
-    }
-  }
-  if (found < 0)
-    return ShowFlash(direction < 0 ? "No previous prompt" : "No next prompt");
-  const int target = rows[static_cast<std::size_t>(found)];
-  vp.ScrollTo(target);
-  prompt_jump_cursor_ = {vp.scroll_top(), static_cast<std::size_t>(found),
-                         rows.size(), target};
-  ShowFlash("Prompt " + std::to_string(found + 1) + "/" +
-            std::to_string(rows.size()));
-}
-
 void TuiController::ShowFlash(std::string message) {
   CancelFlashTimer();
   renderer_.viewport().SetFlashMessage(std::move(message));
@@ -2008,22 +1873,21 @@ bool TuiController::HandleFullscreenScrollKey(const InputEvent& event,
   }
   if (vp.search_active() && HandleFullscreenSearchKey(event, key_id))
     return true;
-  for (const auto& op : kScrollOps) {
-    if (keybindings_.MatchesKeyId(key_id, op.id)) {
-      if (base_.has_deferred_prefix) {
-        if (!EnsureHistoryHydrated()) return true;
-        if (!op.run) Render();
-      }
-      if (op.reset_jump) prompt_jump_cursor_.reset();
-      if (op.run)
-        op.run(renderer_, *this);
-      else
-        JumpToPrompt(op.id == "tui.alt_screen.previous_prompt" ? -1 : 1);
-      Render();
-      return true;
-    }
+  const int direction = PromptJumpDirection(key_id, keybindings_);
+  const ScrollOp* op = FindScrollOp(key_id, keybindings_);
+  if (direction == 0 && op == nullptr) return false;
+  if (!EnsureHistoryHydrated()) return true;
+  if (direction != 0) {
+    const auto prompt = vp.JumpToPrompt(direction);
+    ShowFlash(prompt ? "Prompt " + std::to_string(prompt->number) + "/" +
+                           std::to_string(prompt->count)
+              : direction < 0 ? "No previous prompt"
+                              : "No next prompt");
+  } else {
+    op->run(vp);
   }
-  return false;
+  Render();
+  return true;
 }
 
 // ---- Editor, Clipboard, External Editor & Terminal Status -----------------
@@ -2603,11 +2467,6 @@ void TuiController::RenderFrameNow() {
             FormatActionKeyLabel(keybindings_, "app.interrupt", "esc", false)};
   }
   const auto& s = EffectiveSettings();
-  const bool use_tail_only = renderer_.mode() == TuiMode::kFullscreen &&
-                             renderer_.viewport().follow_end() &&
-                             !renderer_.viewport().search_active() &&
-                             !renderer_.viewport().has_selection() &&
-                             base_.lineage.size() > 24U;
   std::unordered_map<std::string, std::uint64_t> active_tool_elapsed_ms;
   if (!active_tool_started_at_.empty()) {
     const auto now = pike::EventLoop::Now();
@@ -2637,8 +2496,7 @@ void TuiController::RenderFrameNow() {
           active_tool_elapsed_ms.empty() ? nullptr : &active_tool_elapsed_ms,
       .inline_media_blobs =
           inline_media_blobs_.empty() ? nullptr : &inline_media_blobs_,
-      .pending_prompt = pending_prompt_,
-      .tail_only_min_rows = use_tail_only ? std::max(rows * 2, 64) : 0};
+      .pending_prompt = pending_prompt_};
   FrameInput frame{.theme = &theme_};
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
   if (ModalShown()) {
@@ -2656,12 +2514,12 @@ void TuiController::RenderFrameNow() {
       std::max(1, rows - static_cast<int>(frame.dock_lines.size()));
   bool viewport_underfilled = false;
   renderer_.RenderFrame(std::move(frame), [&](int tw) {
-    auto lines = transcript_.Render(base_, tw, theme_, t_opts);
+    auto layout = transcript_.Render(base_, tw, theme_, t_opts);
     if (renderer_.mode() == TuiMode::kFullscreen && base_.has_deferred_prefix &&
-        static_cast<int>(lines.size()) <= approx_transcript_h) {
+        layout.rows() <= approx_transcript_h) {
       viewport_underfilled = true;
     }
-    return lines;
+    return layout;
   });
   if (viewport_underfilled && base_.has_deferred_prefix) {
     const auto weak = lifetime_.Weak();

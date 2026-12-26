@@ -320,6 +320,11 @@ struct DynamicTool {
   std::optional<std::string> output_schema_json{};
   std::function<pike::AsyncOp(const ToolCallRequest&, CompletionCallback)>
       start{};
+  // Set if a call can wait for the operator while it runs. Tells the observer
+  // when that starts and stops, until the returned handle is released.
+  std::function<std::shared_ptr<void>(const ToolCallRequest&,
+                                      std::function<void(bool waiting)>)>
+      watch_operator_wait{};
 };
 
 enum class ToolOutputStream : std::uint8_t { kStdout = 0, kStderr };

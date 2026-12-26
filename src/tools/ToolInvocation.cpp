@@ -870,7 +870,7 @@ pike::Task<ToolPipeline::Impl::GateResult>
 ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
                                          ToolApprovalRequest request,
                                          pike::CancelToken token,
-                                         ApprovalWaitObserver on_wait_changed) {
+                                         OperatorWaitObserver on_wait_changed) {
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
     co_return GateResult{.kind = GateOutcomeKind::kCancelled,
@@ -913,9 +913,9 @@ ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
   }
 
   struct WaitGuard {
-    ApprovalWaitObserver observer;
+    OperatorWaitObserver observer;
     bool notified{false};
-    explicit WaitGuard(ApprovalWaitObserver obs) : observer(std::move(obs)) {
+    explicit WaitGuard(OperatorWaitObserver obs) : observer(std::move(obs)) {
       if (observer) {
         notified = true;
         observer(true);
@@ -1047,6 +1047,10 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     const auto* dyn = call.dynamic.get();
     auto start_fn = dyn->start;
     const ToolCallRequest req = call.request;
+    const std::shared_ptr<void> watch =
+        ctx.on_operator_wait && dyn->watch_operator_wait
+            ? dyn->watch_operator_wait(req, ctx.on_operator_wait)
+            : nullptr;
     co_return co_await AwaitAsyncTool(
         req,
         [start_fn = std::move(start_fn),
@@ -1341,7 +1345,7 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
   } else {
     gate = co_await GateAndAuthorizeCall(
         owner, std::move(hook_gate.approval_request), gate_cancel.Token(),
-        std::move(ctx.on_approval_wait));
+        ctx.on_operator_wait);
   }
   token_reg.Reset();
   skip_reg.Reset();

@@ -3,7 +3,6 @@
 #include "pike/support/Json.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -34,38 +33,6 @@ std::optional<RequestId> WithdrawnRequest(const McpIncoming& withdrawal) {
 
 }  // namespace
 
-std::uint64_t McpRequestClock::Start(
-    std::chrono::milliseconds timeout,
-    std::move_only_function<void()> on_timeout) {
-  const std::uint64_t key = next_key_++;
-  Request& request = requests_[key];
-  request.timeout = timeout;
-  request.on_timeout = std::move(on_timeout);
-  if (!paused_) Arm(key, request);
-  return key;
-}
-
-void McpRequestClock::SetPaused(bool paused) {
-  if (std::exchange(paused_, paused) == paused) return;
-  for (auto& [key, request] : requests_) {
-    if (paused) {
-      request.timer.Cancel();
-    } else {
-      Arm(key, request);
-    }
-  }
-}
-
-void McpRequestClock::Arm(std::uint64_t key, Request& request) {
-  request.timer.ScheduleAfter(loop_, request.timeout, [this, key]() {
-    const auto it = requests_.find(key);
-    if (it == requests_.end()) return;
-    auto on_timeout = std::move(it->second.on_timeout);
-    requests_.erase(it);
-    on_timeout();  // May destroy the clock.
-  });
-}
-
 std::uint64_t McpServerRequests::Handle(McpIncoming request,
                                         std::string tool_call_id, Send send) {
   const std::uint64_t key = next_key_++;
@@ -92,7 +59,7 @@ std::uint64_t McpServerRequests::Handle(McpIncoming request,
   }
   open_.emplace(key, std::move(open));
   clock_.SetPaused(true);
-  return key;
+  return weak.Alive() ? key : 0;
 }
 
 McpServerRequests::Open McpServerRequests::Take(std::uint64_t key) {
@@ -105,20 +72,30 @@ McpServerRequests::Open McpServerRequests::Take(std::uint64_t key) {
 }
 
 void McpServerRequests::Cancel(const std::vector<std::uint64_t>& keys) {
-  std::vector<Open> taken;
-  taken.reserve(keys.size());
-  for (const std::uint64_t key : keys) taken.push_back(Take(key));
-  for (Open& open : taken) {
-    if (open.settled != nullptr) *open.settled = true;
+  std::vector<Open> dropped;
+  dropped.reserve(keys.size());
+  for (const std::uint64_t key : keys) {
+    if (auto node = open_.extract(key)) {
+      dropped.push_back(std::move(node.mapped()));
+    }
   }
-  for (Open& open : taken) open.op.Cancel();
+  Drop(std::move(dropped));
 }
 
 void McpServerRequests::CancelAll() {
-  auto all = std::exchange(open_, {});
-  clock_.SetPaused(false);
-  for (auto& [key, open] : all) *open.settled = true;
-  for (auto& [key, open] : all) open.op.Cancel();
+  std::vector<Open> dropped;
+  dropped.reserve(open_.size());
+  for (auto& [key, open] : std::exchange(open_, {})) {
+    dropped.push_back(std::move(open));
+  }
+  Drop(std::move(dropped));
+}
+
+void McpServerRequests::Drop(std::vector<Open> dropped) {
+  for (Open& open : dropped) *open.settled = true;
+  // The client may be gone after any of the calls below.
+  if (open_.empty()) clock_.SetPaused(false);
+  for (Open& open : dropped) open.op.Cancel();
 }
 
 void McpServerRequests::Withdraw(const McpIncoming& withdrawal) {

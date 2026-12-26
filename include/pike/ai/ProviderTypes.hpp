@@ -155,8 +155,6 @@ struct ProviderRouteConfig {
   // `prompt_cache_scope` came from `config.json`, not from the protocol.
   bool prompt_cache_scope_configured{false};
   ProviderCompat compat{};
-  RouteAuthMode auth_mode{RouteAuthMode::kStaticApiKey};
-  bool is_subscription{false};
   std::optional<OAuthCredentialData> stored_oauth{};
 };
 
@@ -208,8 +206,8 @@ struct ProviderAuthResolution {
     const std::map<std::string, std::string>& extra_headers) noexcept;
 
 // Resolves credentials uniformly across all four wire protocols in priority
-// order: direct inline override > explicit env var > stored_api_key >
-// explicit auth header in extra_headers > unauthenticated loopback.
+// order (ADR-0015): inline key > stored login > environment variable > explicit
+// auth header in extra_headers > unauthenticated loopback.
 [[nodiscard]] ProviderAuthResolution ResolveProviderAuth(
     std::string_view provider_name, const ProviderRouteConfig& route);
 

@@ -17,7 +17,7 @@ Every NDJSON line is a JSON object carrying `"type"`:
    - `"event":"snapshot"`: initial **Read Model** snapshot scoped by `history_projection` (`"full"` | `"active_window"` | `"metadata_only"`)
    - `"event":"patch"`: monotonically numbered `ReadModelPatch` delta (`revision = previous + 1`)
    - `"event":"interaction_cancelled"`: cancellation notification when an active `host_request` settles via policy change, **Interrupt**, disconnect, or the MCP server withdrawing its question
-4. `host_request` (Pike → External Host): a question for `tool_approval`, `mcp_elicitation`, or `mcp_auth_refresh`. An `mcp_elicitation` can arrive or stay open while no prompt runs; `run_finished` does not close it, and while it is open that server's requests do not time out. Only form mode is forwarded: Pike answers `"mode":"url"` with `-32602`
+4. `host_request` (Pike → External Host): a question for `tool_approval`, `mcp_elicitation`, or `mcp_auth_refresh`. An `mcp_elicitation` can arrive or stay open while no prompt runs; `run_finished` does not close it, and while it is open that server's requests do not time out, nor does a `codemode` script that waits for one. Only form mode is forwarded: Pike answers `"mode":"url"` with `-32602`
 5. `host_response` (External Host → Pike): reply correlated to a `host_request.id`
 
 ## Handshake and Capabilities
@@ -97,6 +97,7 @@ Routine `daemon_attach` connections can stay lightweight on `metadata_only` and 
 
 ## MCP Runtime, Exposure Modes, and Live Transport (`ADR-0005`)
 
+- **Malformed `mcp.json`**: a session that `daemon_run` opens fails with `error_phase: "startup"`, like `pike -p`. A session opened by `daemon_open_session` or `daemon_attach` starts without the configured servers and reports a diagnostic.
 - **Exposure modes**: `McpServerDefinition.exposure` (in `session_spec.explicit_mcp_servers`, `mcp.json`, `manage_mcp` with `action: "set_exposure"`, and `pike mcp add --exposure`) supports:
   - `"codemode"` is the default. Scripts can call these tools. The MCP host requests `codemode` activation when `auto_enable_codemode` is enabled.
   - `"deferred"` requests `tool_search` activation. Scripts can also use these tools.

@@ -21,6 +21,8 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -214,6 +216,22 @@ McpToolSource* FindResourceSource(const std::vector<McpToolSource*>& sources,
   return nullptr;
 }
 
+// The servers a resource tool asks: `server_name`, or all if it is empty.
+std::vector<McpToolSource*> ResourceTargets(
+    const std::vector<McpToolSource*>& sources, std::string_view server_name) {
+  std::vector<McpToolSource*> out;
+  if (!server_name.empty()) {
+    if (auto* src = FindResourceSource(sources, server_name)) {
+      out.push_back(src);
+    }
+    return out;
+  }
+  std::ranges::copy_if(sources, std::back_inserter(out), [](const auto* src) {
+    return src != nullptr && src->Running() && src->HasResources();
+  });
+  return out;
+}
+
 Result<DynamicToolResult> TranslateMcpCallResult(
     const std::string& server_name, const std::string& tool_name,
     std::string_view artifacts_dir, McpResult<McpCallResult> result) {
@@ -279,22 +297,13 @@ pike::AsyncOp StartListFanOutTool(
     on_complete(std::unexpected(std::move(args.error())));
     return {};
   }
-  std::vector<McpToolSource*> targets;
-  if (const std::string server = args->server.value_or(""); !server.empty()) {
-    McpToolSource* src = FindResourceSource(sources, server);
-    if (src == nullptr) {
-      on_complete(Fail(ErrorCode::kNotFound,
-                       "MCP server '" + server +
-                           "' is not connected or does not expose resources"));
-      return {};
-    }
-    targets.push_back(src);
-  } else {
-    for (McpToolSource* src : sources) {
-      if (src != nullptr && src->Running() && src->HasResources()) {
-        targets.push_back(src);
-      }
-    }
+  const std::string server = args->server.value_or("");
+  std::vector<McpToolSource*> targets = ResourceTargets(sources, server);
+  if (targets.empty() && !server.empty()) {
+    on_complete(Fail(ErrorCode::kNotFound,
+                     "MCP server '" + server +
+                         "' is not connected or does not expose resources"));
+    return {};
   }
   if (targets.empty()) {
     DynamicToolResult out{
@@ -554,6 +563,11 @@ Status RegisterServerTools(
                   },
                   req.id);
             },
+        .watch_operator_wait =
+            [&source](const ToolCallRequest&,
+                      std::function<void(bool)> observer) {
+              return source.WatchOperatorWait(std::move(observer));
+            },
     };
     if (const Status reg = pipeline.RegisterTool(std::move(dynamic));
         !reg.has_value()) {
@@ -594,6 +608,17 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
   std::vector<std::string> registered;
   auto reg_one = [&](DynamicTool tool) -> Status {
     std::string name = tool.schema.name;
+    tool.watch_operator_wait = [shared](const ToolCallRequest& req,
+                                        const auto& observer) {
+      const auto args = pike::json::ParseDoc(req.arguments);
+      const auto server =
+          args.has_value() ? args->Root().GetString("server") : std::nullopt;
+      auto handles = std::make_shared<std::vector<std::shared_ptr<void>>>();
+      for (auto* src : ResourceTargets(*shared, server.value_or(""))) {
+        handles->push_back(src->WatchOperatorWait(observer));
+      }
+      return handles;
+    };
     if (const Status st = pipeline.RegisterTool(std::move(tool));
         !st.has_value()) {
       for (const std::string& n : registered) (void)pipeline.UnregisterTool(n);

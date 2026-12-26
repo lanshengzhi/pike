@@ -160,7 +160,7 @@ Status AppendToExistingFile(const std::string& file_path,
   if (data.empty()) {
     return Ok();
   }
-  pike::UniqueFd fd{::open(file_path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC)};
+  pike::UniqueFd fd{::open(file_path.c_str(), O_RDWR | O_APPEND | O_CLOEXEC)};
   if (!fd) {
     const int err = errno;
     return Fail(err == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
@@ -169,6 +169,15 @@ Status AppendToExistingFile(const std::string& file_path,
         .WithSysOrHttpCode(err);
   }
   const off_t initial_size = ::lseek(fd.Get(), 0, SEEK_END);
+  // A crash can leave the last line cut off. Appending to it would make the
+  // next record unreadable too, and with it the way back to all earlier ones.
+  std::string after_torn_line;
+  if (char last = '\n'; initial_size > 0 &&
+                        ::pread(fd.Get(), &last, 1, initial_size - 1) == 1 &&
+                        last != '\n') {
+    after_torn_line.append(1, '\n').append(data);
+    data = after_torn_line;
+  }
   const Status wrote =
       pike::WriteAllFd(fd.Get(), data, "session file '" + file_path + "'");
   if (!wrote.has_value()) {

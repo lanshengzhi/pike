@@ -1,6 +1,7 @@
 #include "ToolRenderers.hpp"
 
 #include "MarkdownRenderer.hpp"
+#include "Scrollbar.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "pike/support/JsonCodec.hpp"
@@ -2019,23 +2020,6 @@ ExecutionOutputSummary AppendExecutionOutput(
   return sum;
 }
 
-CardScrollbarThumb ComputeCardScrollbarThumb(int visible_rows, int total_rows,
-                                             int scroll_offset) noexcept {
-  if (total_rows <= visible_rows || visible_rows <= 0) {
-    return {0, std::max(0, visible_rows)};
-  }
-  const int max_top = total_rows - visible_rows;
-  const int clamped = std::clamp(scroll_offset, 0, max_top);
-  int h = std::max(
-      1, static_cast<int>(std::lround(
-             (static_cast<double>(visible_rows) * visible_rows) / total_rows)));
-  if (visible_rows > 1) h = std::min(h, visible_rows - 1);
-  const int range = std::max(1, visible_rows - h);
-  const int top = static_cast<int>(
-      std::lround((static_cast<double>(clamped) / max_top) * range));
-  return {top, h};
-}
-
 PreparedCard PrepareToolExecutionCard(const ToolCardInput& in, int width,
                                       const Theme& t,
                                       const ToolCardOptions& opts) {
@@ -2187,8 +2171,7 @@ MaterializedCard MaterializeCard(const PreparedCard& card, int scroll_offset,
     for (const auto& w : WrapAnsiText(card.header, content_w)) {
       out.lines.push_back(w.empty() ? std::string{} : (left_pad + w));
     }
-    out.header_line_count = static_cast<int>(out.lines.size());
-    out.body_start_offset = out.header_line_count;
+    out.card.header_rows = static_cast<int>(out.lines.size());
     for (const auto& sub : card.collapsed_sublines) {
       out.lines.push_back(sub.empty() ? std::string{}
                                       : (left_pad + "  " + sub));
@@ -2213,11 +2196,11 @@ MaterializedCard MaterializeCard(const PreparedCard& card, int scroll_offset,
   for (const auto& w : WrapAnsiText(hdr, content_w)) {
     out.lines.push_back(w.empty() ? std::string{} : (left_pad + w));
   }
-  out.header_line_count = static_cast<int>(out.lines.size());
-  out.body_start_offset = out.header_line_count;
-  out.body_line_count = visible;
-  out.total_body_lines = total;
-  out.scroll_offset = clamped;
+  out.card = {.expanded = true,
+              .header_rows = static_cast<int>(out.lines.size()),
+              .body_rows = visible,
+              .total_body_rows = total,
+              .scroll_top = clamped};
   if (visible <= 0) return out;
 
   const std::string rail =
@@ -2228,10 +2211,10 @@ MaterializedCard MaterializeCard(const PreparedCard& card, int scroll_offset,
                        (pad + content_w - 1) >= VisibleWidth(rail) + 1 &&
                        (pad + content_w - 1) < std::max(1, width);
   const int sb_col = show_sb ? (pad + content_w - 1) : -1;
-  out.scrollbar_col = sb_col;
-  const CardScrollbarThumb thumb =
-      show_sb ? ComputeCardScrollbarThumb(visible, total, clamped)
-              : CardScrollbarThumb{};
+  out.card.scrollbar_col = sb_col;
+  const ScrollbarThumb thumb =
+      show_sb ? ComputeScrollbarThumb(visible, total, clamped)
+              : ScrollbarThumb{};
   const std::string sb_thumb =
       show_sb ? theme.Fg(ThemeToken::kScrollbarThumb, "┃") : std::string{};
   const std::string sb_track =
