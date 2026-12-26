@@ -802,14 +802,18 @@ std::optional<ProviderRouteConfig> CatalogEngine::EffectiveRoute(
     route.base_url = std::string{preset->default_base_url};
     route.prompt_cache_scope = DefaultPromptCacheScope(preset->protocol);
   }
+  if (!route.api_key.empty()) {
+    // An inline key replaces the login as a whole: its token, its endpoint, and
+    // its models.
+    route.stored_oauth.reset();
+    route.stored_api_key.clear();
+    return route;
+  }
   if (!route.stored_oauth.has_value()) {
     if (const auto oit = config_.stored_oauth_credentials.find(key);
         oit != config_.stored_oauth_credentials.end() &&
         !oit->second.access_token.empty()) {
       route.stored_oauth = oit->second;
-      route.auth_mode = RouteAuthMode::kOAuthBearer;
-      route.is_subscription =
-          route.is_subscription || oit->second.is_subscription;
     }
   }
   if (route.stored_api_key.empty()) {

@@ -13,6 +13,7 @@
 #include "pike/support/OAuthUtils.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
+#include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
@@ -117,12 +118,19 @@ pike::Result<OAuthCredentialData> ParseOAuthRefreshResponse(
     const pike::HttpResponse& resp, std::int64_t now_unix_sec) {
   if (resp.http_status < 200 || resp.http_status >= 300) {
     const std::string_view excerpt = pike::TrimAscii(resp.body).substr(0, 256);
-    return pike::Fail(pike::ErrorCode::kAuthError,
-                      "OAuth token refresh failed for provider '" +
-                          std::string{provider_name} + "' (HTTP " +
-                          std::to_string(resp.http_status) + ")" +
-                          (excerpt.empty() ? std::string{}
-                                           : (": " + std::string{excerpt})))
+    std::string message =
+        "OAuth token refresh failed for provider '" +
+        std::string{provider_name} + "' (HTTP " +
+        std::to_string(resp.http_status) + ")" +
+        (excerpt.empty() ? std::string{} : (": " + std::string{excerpt}));
+    if (resp.http_status == 400 || resp.http_status == 401 ||
+        resp.http_status == 403) {
+      message = pike::StrCat({message, ". Sign in again with 'pike provider ",
+                              "login ", provider_name, "', or remove the ",
+                              "login with 'pike provider logout ",
+                              provider_name, "' to use another key"});
+    }
+    return pike::Fail(pike::ErrorCode::kAuthError, std::move(message))
         .WithSysOrHttpCode(resp.http_status);
   }
   const auto doc = pike::json::ParseDoc(resp.body);
@@ -377,8 +385,6 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
     if (const auto oit = cfg.stored_oauth_credentials.find(name);
         oit != cfg.stored_oauth_credentials.end()) {
       route.stored_oauth = oit->second;
-      route.auth_mode = RouteAuthMode::kOAuthBearer;
-      route.is_subscription = oit->second.is_subscription;
     }
     cfg.providers.emplace(name, std::move(route));
     std::vector<DeclaredModelEntry> decls;
@@ -400,8 +406,6 @@ pike::Result<LoadedDiskState> LoadDiskRuntimeState(
             .prompt_cache_scope =
                 default_scope_for(ProviderProtocol::kOpenAiChatCompletions),
             .prompt_cache_scope_configured = global_cache_scope.has_value(),
-            .auth_mode = RouteAuthMode::kOAuthBearer,
-            .is_subscription = gh->second.is_subscription,
             .stored_oauth = gh->second,
         });
   }
@@ -756,9 +760,6 @@ struct ModelRuntime::Impl {
       if (const auto pit = providers.find(name); pit != providers.end()) {
         if (!pit->second.stored_oauth.has_value()) {
           pit->second.stored_oauth = oauth;
-          pit->second.auth_mode = RouteAuthMode::kOAuthBearer;
-          pit->second.is_subscription =
-              pit->second.is_subscription || oauth.is_subscription;
         }
       }
     }
@@ -809,9 +810,6 @@ struct ModelRuntime::Impl {
     if (const auto pit = config.providers.find(key);
         pit != config.providers.end()) {
       pit->second.stored_oauth = fresh;
-      pit->second.auth_mode = RouteAuthMode::kOAuthBearer;
-      pit->second.is_subscription =
-          pit->second.is_subscription || fresh.is_subscription;
       if (!pit->second.stored_api_key.empty()) {
         pit->second.stored_api_key = fresh.access_token;
       }
@@ -1194,14 +1192,6 @@ struct ModelRuntime::Impl {
       return pike::Fail(
           pike::ErrorCode::kNotFound,
           "Provider '" + resolved.provider + "' is not configured");
-    }
-    if (!route->stored_oauth.has_value()) {
-      if (auto oauth = FindOAuthCredential(resolved.provider)) {
-        route->stored_oauth = std::move(*oauth);
-        route->auth_mode = RouteAuthMode::kOAuthBearer;
-        route->is_subscription =
-            route->is_subscription || route->stored_oauth->is_subscription;
-      }
     }
     const auto auth = ResolveProviderAuth(resolved.provider, *route);
     if (!route->protocol) {
@@ -1873,12 +1863,6 @@ pike::Task<pike::Result<std::string>> RunResolveApiKeyTask(
     co_return pike::Fail(pike::ErrorCode::kNotFound,
                          "Unknown provider '" + name + "'");
   }
-  if (!route->stored_oauth.has_value()) {
-    if (auto oauth = live->FindOAuthCredential(name)) {
-      route->stored_oauth = std::move(*oauth);
-      route->auth_mode = RouteAuthMode::kOAuthBearer;
-    }
-  }
   const auto auth = ResolveProviderAuth(name, *route);
   if (!auth.IsReady() || auth.api_key.empty()) {
     co_return pike::Fail(
@@ -1915,18 +1899,10 @@ pike::Task<pike::Status> PrepareStreamAuthTask(
     co_return pike::Fail(pike::ErrorCode::kCancelled,
                          "model runtime destroyed before stream");
   }
-  auto oauth = live->FindOAuthCredential(provider);
-  if (!oauth.has_value()) co_return pike::Ok();
-  auto route = live->catalog->EffectiveRoute(provider);
-  if (!route.has_value()) co_return pike::Ok();
-  if (!route->stored_oauth.has_value()) {
-    route->stored_oauth = *oauth;
-    route->auth_mode = RouteAuthMode::kOAuthBearer;
-  }
-  const auto auth = ResolveProviderAuth(provider, *route);
-  if (auth.source == ProviderAuthSource::kStored &&
-      auth.auth_mode == RouteAuthMode::kOAuthBearer &&
-      oauth->NeedsRefresh(live->NowUnixSec(), 300)) {
+  // The route has no login when `--api-key` replaces it.
+  const auto route = live->catalog->EffectiveRoute(provider);
+  if (route.has_value() && route->stored_oauth.has_value() &&
+      route->stored_oauth->NeedsRefresh(live->NowUnixSec(), 300)) {
     auto refreshed =
         co_await EnsureFreshOAuthTokenTask(weak_impl, provider, 300, token);
     if (!refreshed.has_value()) {
