@@ -97,6 +97,7 @@ Routine `daemon_attach` connections can stay lightweight on `metadata_only` and 
 
 ## MCP Runtime, Exposure Modes, and Live Transport (`ADR-0005`)
 
+- **Malformed `mcp.json`**: a session that `daemon_run` opens fails with `error_phase: "startup"`, like `pike -p`. A session opened by `daemon_open_session` or `daemon_attach` starts without the configured servers and reports a diagnostic.
 - **Exposure modes**: `McpServerDefinition.exposure` (in `session_spec.explicit_mcp_servers`, `mcp.json`, `manage_mcp` with `action: "set_exposure"`, and `pike mcp add --exposure`) supports:
   - `"codemode"` is the default. Scripts can call these tools. The MCP host requests `codemode` activation when `auto_enable_codemode` is enabled.
   - `"deferred"` requests `tool_search` activation. Scripts can also use these tools.

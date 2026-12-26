@@ -1489,7 +1489,7 @@ struct DaemonServer::Impl {
 
   pike::Result<ResidentSession*> OpenOrReuseSession(
       const std::string& key, const pike::frontend::SessionSpec& spec,
-      bool ephemeral, bool& out_reused) {
+      bool ephemeral, bool strict_mcp_config, bool& out_reused) {
     if (const auto it = sessions.find(key); it != sessions.end()) {
       out_reused = true;
       return it->second.get();
@@ -1497,6 +1497,7 @@ struct DaemonServer::Impl {
     out_reused = false;
     auto opts = options.runtime;
     opts.spec = spec;
+    opts.strict_mcp_config = strict_mcp_config;
 
     PIKE_TRY(EnsureCapacityForNewSession());
 
@@ -1951,7 +1952,11 @@ struct DaemonServer::Impl {
         ephemeral ? ("__ephemeral_" + std::to_string(++next_ephemeral_id))
                   : req.key;
     bool reused = false;
-    auto sess = OpenOrReuseSession(key, spec, ephemeral, reused);
+    // A one-shot run has nobody to notice that the MCP tools are missing, so it
+    // fails like in-process print mode. An attached host gets a diagnostic.
+    auto sess = OpenOrReuseSession(
+        key, spec, ephemeral,
+        /*strict_mcp_config=*/command == "daemon_run", reused);
     if (!weak.Alive()) return std::nullopt;
     if (!sess.has_value()) {
       const std::string_view phase = sess.error().code == pike::ErrorCode::kBusy
@@ -2409,8 +2414,8 @@ struct DaemonServer::Impl {
       const auto& spec = *spec_res;
       const auto weak = lifetime.Weak();
       bool reused = false;
-      auto sess =
-          OpenOrReuseSession(req.key, spec, /*ephemeral=*/false, reused);
+      auto sess = OpenOrReuseSession(req.key, spec, /*ephemeral=*/false,
+                                     /*strict_mcp_config=*/false, reused);
       if (!weak.Alive()) return;
       if (!sess.has_value()) {
         SendLine(cid, daemon_detail::MakeErrorResponse(
@@ -2858,6 +2863,63 @@ pike::Result<pike::UniqueFd> ConnectAndVerifyDaemonProfile(
   return fd;
 }
 
+// Reports a `daemon_run` response the way in-process print mode reports its own
+// run, and returns the same exit code.
+int InterpretDaemonRunResponse(std::string_view response_json, bool json_mode) {
+  const auto doc = pike::json::ParseDoc(response_json);
+  if (!doc.has_value() || !doc->Root().IsObject()) {
+    detail::EmitErr("Error: invalid JSON response from pike daemon");
+    return 1;
+  }
+  const auto root = doc->Root();
+  if (!root.GetBool("success").value_or(false)) {
+    detail::EmitErr(
+        std::string{root.GetString("error").value_or("daemon request failed")});
+    return root.GetString("error_phase") == "startup" ? 2 : 1;
+  }
+  const auto data = root.Find("data");
+  if (const auto warns = data.Find("warnings"); warns.IsArray()) {
+    for (auto it = warns.ArrayIter(); it.Next();) {
+      if (const auto s = it.Value().AsString(); s.has_value() && !s->empty()) {
+        detail::EmitErr(pike::StrCat({"Warning: ", *s}));
+      }
+    }
+  }
+  const std::string_view status = data.GetString("status").value_or("error");
+  const std::string_view finish_reason =
+      data.GetString("finish_reason").value_or("stop");
+  if (status == "aborted") {
+    const std::string_view err = data.GetString("error").value_or("");
+    detail::EmitErr(err.empty() ? std::string_view{"Request aborted"} : err);
+    return 1;
+  }
+  if (status != "completed") {
+    const std::string_view err = data.GetString("error").value_or("");
+    const std::string_view code =
+        data.GetString("error_code").value_or("Internal");
+    detail::EmitErr(!err.empty()
+                        ? err
+                        : std::string_view{pike::StrCat(
+                              {"Error[", code, "]: prompt run failed"})});
+    return 1;
+  }
+  if (json_mode) {
+    return finish_reason == "length" ? 1 : 0;
+  }
+  if (const auto text = data.GetString("text");
+      text.has_value() && !text->empty()) {
+    detail::EmitOut(*text);
+    std::fflush(stdout);
+  }
+  if (finish_reason == "length") {
+    detail::EmitErr(
+        "Warning: response truncated: the model reached its output token "
+        "limit (finish reason: length)");
+    return 1;
+  }
+  return 0;
+}
+
 class PrintDaemonStreamClient {
  public:
   PrintDaemonStreamClient(pike::EventLoop& l, pike::UniqueFd sock_fd,
@@ -3113,63 +3175,6 @@ class PrintDaemonStreamClient {
       return 1;
     }
     return InterpretDaemonRunResponse(*final_response_, json_mode_);
-  }
-
-  static int InterpretDaemonRunResponse(std::string_view response_json,
-                                        bool json_mode) {
-    const auto doc = pike::json::ParseDoc(response_json);
-    if (!doc.has_value() || !doc->Root().IsObject()) {
-      detail::EmitErr("Error: invalid JSON response from pike daemon");
-      return 1;
-    }
-    const auto root = doc->Root();
-    if (!root.GetBool("success").value_or(false)) {
-      detail::EmitErr(std::string{
-          root.GetString("error").value_or("daemon request failed")});
-      return root.GetString("error_phase") == "startup" ? 2 : 1;
-    }
-    const auto data = root.Find("data");
-    if (const auto warns = data.Find("warnings"); warns.IsArray()) {
-      for (auto it = warns.ArrayIter(); it.Next();) {
-        if (const auto s = it.Value().AsString();
-            s.has_value() && !s->empty()) {
-          detail::EmitErr(pike::StrCat({"Warning: ", *s}));
-        }
-      }
-    }
-    const std::string_view status = data.GetString("status").value_or("error");
-    const std::string_view finish_reason =
-        data.GetString("finish_reason").value_or("stop");
-    if (status == "aborted") {
-      const std::string_view err = data.GetString("error").value_or("");
-      detail::EmitErr(err.empty() ? std::string_view{"Request aborted"} : err);
-      return 1;
-    }
-    if (status != "completed") {
-      const std::string_view err = data.GetString("error").value_or("");
-      const std::string_view code =
-          data.GetString("error_code").value_or("Internal");
-      detail::EmitErr(!err.empty()
-                          ? err
-                          : std::string_view{pike::StrCat(
-                                {"Error[", code, "]: prompt run failed"})});
-      return 1;
-    }
-    if (json_mode) {
-      return finish_reason == "length" ? 1 : 0;
-    }
-    if (const auto text = data.GetString("text");
-        text.has_value() && !text->empty()) {
-      detail::EmitOut(*text);
-      std::fflush(stdout);
-    }
-    if (finish_reason == "length") {
-      detail::EmitErr(
-          "Warning: response truncated: the model reached its output token "
-          "limit (finish reason: length)");
-      return 1;
-    }
-    return 0;
   }
 
   pike::EventLoop& loop_;
@@ -4043,6 +4048,10 @@ int RunDaemonClientCommand(std::string_view sub,
     detail::EmitErr(pike::FormatError(resp.error()));
     return 1;
   }
+  if (sub == "exec") {
+    if (json_output) detail::EmitOut(*resp);
+    return daemon_detail::InterpretDaemonRunResponse(*resp, json_output);
+  }
   const auto doc = pike::json::ParseDoc(*resp);
   if (!doc.has_value() || !doc->Root().IsObject()) {
     detail::EmitErr("Error: invalid JSON response from pike daemon");
@@ -4093,20 +4102,6 @@ int RunDaemonClientCommand(std::string_view sub,
                    static_cast<unsigned long long>(
                        s.GetUint64("message_count").value_or(0)),
                    std::string{s.GetString("cwd").value_or("")}.c_str());
-    }
-    return 0;
-  }
-  if (sub == "exec") {
-    const std::string_view status = data.GetString("status").value_or("error");
-    const std::string_view text = data.GetString("text").value_or("");
-    if (!text.empty()) {
-      detail::EmitOut(text);
-    }
-    if (status != "completed") {
-      if (const auto err = data.GetString("error"); err && !err->empty()) {
-        detail::EmitErr(*err);
-      }
-      return 1;
     }
     return 0;
   }
