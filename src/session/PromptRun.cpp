@@ -1045,7 +1045,9 @@ struct SessionCoordinator::Impl::PromptRun
           .success = outcome.success,
           .content = normalized,
           .content_blocks = outcome.content_blocks,
-          .details_json = outcome.structured_json.value_or(""),
+          .details_json = outcome.record_details_json
+                              .or_else([&] { return outcome.structured_json; })
+                              .value_or(""),
           .spilled_output_path = outcome.spilled_output_path.value_or(""),
           .raw_byte_size = outcome.raw_byte_size > 0 ? outcome.raw_byte_size
                                                      : normalized.size(),
