@@ -1,4 +1,5 @@
 #include "SessionInternal.hpp"
+#include "HistoryReplay.hpp"
 
 #include "pike/session/internal/PromptPrefix.hpp"
 #include "pike/session/ObservationMasking.hpp"
@@ -622,8 +623,22 @@ pike::ai::InferenceRequest CompileWindow(
   }
 
   bool saw_elided_assistant = false;
-  for (const ActiveWindow::Entry& entry : window.records) {
-    const ConversationRecord& rec = *entry.record;
+  bool portable_ids = false;  // For the results of the last assistant turn.
+  std::vector<pike::ai::ModelMessage> missing_results;
+  const auto close_tool_calls = [&]() {
+    for (pike::ai::ModelMessage& result : missing_results) {
+      if (portable_ids) {
+        result.tool_call_id = detail::PortableToolCallId(result.tool_call_id);
+      }
+      req.messages.push_back(std::move(result));
+    }
+    missing_results.clear();
+  };
+  for (std::size_t i = 0; i < window.records.size(); ++i) {
+    const ConversationRecord& rec = *window.records[i].record;
+    if (!detail::IsToolResult(rec)) {
+      close_tool_calls();
+    }
     prefix_replay.StepInWindow(rec, req.messages.size(), req);
     if (!detail::IsVisibleContent(rec)) {
       if (detail::IsAbortedOrErrorAssistant(rec)) {
@@ -649,6 +664,20 @@ pike::ai::InferenceRequest CompileWindow(
       continue;
     }
     pike::ai::ModelMessage compiled = CompileRecord(rec, media_state);
+    if (const auto* turn = std::get_if<AssistantTurnRecord>(&rec)) {
+      missing_results = detail::MissingToolResults(
+          *turn, std::span{window.records}.subspan(i + 1));
+      portable_ids = !detail::ProducedBy(*turn, options.provider, model);
+      if (portable_ids) {
+        detail::DropModelState(compiled);
+        if (compiled.blocks.empty() && compiled.content.empty()) {
+          saw_elided_assistant = true;
+          continue;
+        }
+      }
+    } else if (portable_ids && detail::IsToolResult(rec)) {
+      compiled.tool_call_id = detail::PortableToolCallId(compiled.tool_call_id);
+    }
     const bool coalesce =
         saw_elided_assistant && compiled.role == pike::ai::MessageRole::kUser &&
         !req.messages.empty() &&
@@ -664,6 +693,7 @@ pike::ai::InferenceRequest CompileWindow(
       saw_elided_assistant = false;
     }
   }
+  close_tool_calls();
 
   req.system = prefix_replay.RenderSystem();
   req.tools = prefix_replay.TakeTools();
