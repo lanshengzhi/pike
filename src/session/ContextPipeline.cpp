@@ -1786,6 +1786,7 @@ pike::ai::InferenceRequest BuildSummaryInferenceRequest(
   req.messages.push_back({.role = pike::ai::MessageRole::kUser,
                           .content = std::move(user_prompt)});
   req.sampling.max_tokens = max_summary_tokens;
+  req.input_tokens_estimate = EstimateRequestTokensImpl(req);
   return req;
 }
 
