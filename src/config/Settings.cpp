@@ -985,6 +985,15 @@ void DecodeLoadedSettings(LoadedSettings& out) {
   out.project = DecodeSettingsDoc(proj_doc->Root(), out.project_path, "project",
                                   out.diagnostics);
 
+  if (out.project.http_proxy) {
+    out.diagnostics.push_back(
+        {.severity = DiagnosticSeverity::kWarning,
+         .scope = "settings",
+         .path = out.project_path,
+         .message = "ignoring http_proxy in " + out.project_path +
+                    ": only the user's config.json can set the proxy"});
+  }
+
   const auto base_tools = out.merged.default_tools;
   const auto base_thinking_budgets = out.merged.thinking_budgets;
   const auto base_providers = out.merged.providers;
@@ -994,7 +1003,7 @@ void DecodeLoadedSettings(LoadedSettings& out) {
        .invalid_fields = pike::json::InvalidFieldPolicy::kWarnAndKeepDefault,
        .merge_maps = true,
        .include_root_field = [](std::string_view key) {
-         return key != "default_project_trust";
+         return key != "default_project_trust" && key != "http_proxy";
        }});
 
   if (base_thinking_budgets) {

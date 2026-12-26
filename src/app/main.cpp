@@ -11,6 +11,7 @@
 #include "pike/cli/ProviderCommand.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/config/Settings.hpp"
 #include "pike/frontend/SessionSpec.hpp"
 #include "pike/tools/CodemodeWorker.hpp"
 #include "pike/tui/TuiApp.hpp"
@@ -99,6 +100,28 @@ int DispatchTui(pike::cli::CliPlan& plan) {
   });
 }
 
+bool HasAnyProxyEnv() noexcept {
+  for (const char* var : {"ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "all_proxy",
+                          "https_proxy", "http_proxy"}) {
+    if (const char* v = std::getenv(var); v != nullptr && v[0] != '\0') {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The proxy belongs to the process: every session and every command uses it, so
+// it comes from the user's config.json and is set before anything connects.
+void ApplyUserHttpProxy() {
+  if (HasAnyProxyEnv()) return;
+  const auto config_dir = pike::config::ResolveConfigDir({});
+  if (!config_dir.has_value()) return;
+  const auto user =
+      pike::config::LoadSettings({}, *config_dir, /*project_trusted=*/false)
+          .user;
+  if (user.http_proxy) ::setenv("ALL_PROXY", user.http_proxy->c_str(), 1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -136,6 +159,7 @@ int main(int argc, char** argv) {
   if (plan.offline) {
     ::setenv("PIKE_OFFLINE", "1", 1);
   }
+  ApplyUserHttpProxy();
 
   switch (plan.action) {
     case pike::cli::CliAction::kHelp:
