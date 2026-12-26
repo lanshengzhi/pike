@@ -288,6 +288,9 @@ struct ToolOutcome {
   std::vector<pike::ai::ContentBlock> content_blocks{};
   std::optional<std::string> resolved_arguments_json{};
   std::optional<std::string> structured_json{};
+  // What the session record keeps in place of `structured_json`. Set it when
+  // the structured result repeats `content`.
+  std::optional<std::string> record_details_json{};
   std::optional<std::string> spilled_output_path{};
   std::size_t raw_byte_size{0};
   pike::Error error{};  // Meaningful only when success == false.
@@ -300,6 +303,7 @@ struct DynamicToolResult {
   std::string content{};
   std::vector<pike::ai::ContentBlock> content_blocks{};
   std::optional<std::string> structured_json{};
+  std::optional<std::string> record_details_json{};
   bool is_error{false};
 };
 

@@ -132,7 +132,8 @@ Result<std::string> SaveMcpArtifact(std::string_view configured_dir,
 
 std::string LimitMcpTextOutput(
     std::string text, std::string_view artifacts_dir,
-    std::vector<pike::ai::ContentBlock>* blocks = nullptr) {
+    std::vector<pike::ai::ContentBlock>* blocks = nullptr,
+    std::string* saved_path = nullptr) {
   if (text.size() <= kMaxMcpOutputBytes) return text;
   auto is_boundary = [&text](std::size_t idx) noexcept {
     return idx >= text.size() ||
@@ -163,6 +164,7 @@ std::string LimitMcpTextOutput(
   if (auto saved = SaveMcpArtifact(artifacts_dir, text, ".txt");
       saved.has_value()) {
     where = "\n\n[Full output: " + *saved + " (read it with offset/limit)]";
+    if (saved_path != nullptr) *saved_path = *saved;
   } else {
     where =
         "\n\n[Could not save the full output: " + saved.error().message + "]";
@@ -310,6 +312,22 @@ McpToolSource* FindResourceSource(const std::vector<McpToolSource*>& sources,
   return nullptr;
 }
 
+// Limits `out.content` and describes the call for the session record. The
+// structured result repeats the content, so the record does not store it.
+void FinishMcpResult(DynamicToolResult& out, std::string_view server,
+                     std::string_view tool, std::string_view artifacts_dir) {
+  std::string saved_path;
+  out.content = LimitMcpTextOutput(std::move(out.content), artifacts_dir,
+                                   &out.content_blocks, &saved_path);
+  pike::json::Writer w;
+  w.BeginObject();
+  w.Field("server", server);
+  w.Field("tool", tool);
+  if (!saved_path.empty()) w.Field("spill_path", saved_path);
+  w.EndObject();
+  out.record_details_json = w.Finish();
+}
+
 Result<DynamicToolResult> TranslateMcpCallResult(
     const std::string& server_name, const std::string& tool_name,
     std::string_view artifacts_dir, McpResult<McpCallResult> result) {
@@ -328,18 +346,16 @@ Result<DynamicToolResult> TranslateMcpCallResult(
     out.structured_json = std::move(result->result_without_meta_json);
   }
   if (result->is_error) {
-    out.content = LimitMcpTextOutput(
+    out.content =
         "MCP tool '" + server_name + "__" + tool_name + "' reported an error" +
-            (result->content_text.empty() ? "" : (": " + result->content_text)),
-        artifacts_dir, &out.content_blocks);
+        (result->content_text.empty() ? "" : (": " + result->content_text));
     out.is_error = true;
-    return out;
+  } else {
+    out.content = !result->content_text.empty()
+                      ? std::move(result->content_text)
+                      : std::move(result->structured_json);
   }
-  std::string raw_text = !result->content_text.empty()
-                             ? std::move(result->content_text)
-                             : std::move(result->structured_json);
-  out.content = LimitMcpTextOutput(std::move(raw_text), artifacts_dir,
-                                   &out.content_blocks);
+  FinishMcpResult(out, server_name, tool_name, artifacts_dir);
   return out;
 }
 
@@ -395,16 +411,20 @@ pike::AsyncOp StartListFanOutTool(
     }
   }
   if (targets.empty()) {
-    on_complete(DynamicToolResult{
+    DynamicToolResult out{
         .content = std::string{empty_text},
         .structured_json = R"({")" + std::string{json_array_key} + R"(":[]})",
-    });
+    };
+    FinishMcpResult(out, args->server.value_or(""), request.name,
+                    artifacts_dir);
+    on_complete(std::move(out));
     return {};
   }
 
   auto run = [](std::vector<McpToolSource*> target_list, std::string cursor,
                 std::string array_key, std::string empty_msg,
-                std::string art_dir, StartFn start, ExtractFn extract,
+                std::string server, std::string tool, std::string art_dir,
+                StartFn start, ExtractFn extract,
                 FormatItemFn fmt) -> pike::Task<Result<DynamicToolResult>> {
     const bool single = target_list.size() == 1;
     std::vector<pike::Task<std::pair<std::string, McpResult<PageT>>>> tasks;
@@ -446,17 +466,18 @@ pike::AsyncOp StartListFanOutTool(
     else if (!next_cursor.empty())
       text += "\n\nNext cursor: " + next_cursor;
     for (const std::string& e : errors) text += "\n[error] " + e;
-    co_return DynamicToolResult{
-        .content = LimitMcpTextOutput(std::move(text), art_dir),
-        .structured_json = w.Finish()};
+    DynamicToolResult out{.content = std::move(text),
+                          .structured_json = w.Finish()};
+    FinishMcpResult(out, server, tool, art_dir);
+    co_return out;
   };
 
   return detail::LaunchCancelableTask<Result<DynamicToolResult>>(
       loop,
       run(std::move(targets), std::move(args->cursor).value_or(""),
           std::string{json_array_key}, std::string{empty_text},
-          std::move(artifacts_dir), std::move(start_fn), std::move(extract_fn),
-          std::move(format_item)),
+          args->server.value_or(""), request.name, std::move(artifacts_dir),
+          std::move(start_fn), std::move(extract_fn), std::move(format_item)),
       std::move(on_complete), []() -> Result<DynamicToolResult> {
         return Fail(ErrorCode::kCancelled, "Operation aborted");
       });
@@ -490,7 +511,8 @@ pike::AsyncOp StartReadResourceTool(
   }
   return src->StartReadResource(
       args->uri,
-      [artifacts_dir = std::move(artifacts_dir), cb = std::move(on_complete)](
+      [artifacts_dir = std::move(artifacts_dir), server = args->server,
+       tool = request.name, cb = std::move(on_complete)](
           McpResult<McpReadResourceResult> res) mutable {
         if (!cb) return;
         if (!res.has_value()) {
@@ -538,8 +560,7 @@ pike::AsyncOp StartReadResourceTool(
         w.EndArray();
         w.EndObject();
         out.structured_json = w.Finish();
-        out.content = LimitMcpTextOutput(std::move(out.content), artifacts_dir,
-                                         &out.content_blocks);
+        FinishMcpResult(out, server, tool, artifacts_dir);
         cb(std::move(out));
       });
 }

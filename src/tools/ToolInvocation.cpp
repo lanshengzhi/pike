@@ -84,6 +84,7 @@ ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
                     : detail::OkOutcome(req, std::move(res->content));
   out.content_blocks = std::move(res->content_blocks);
   out.structured_json = std::move(res->structured_json);
+  out.record_details_json = std::move(res->record_details_json);
   return out;
 }
 

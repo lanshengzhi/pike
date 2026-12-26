@@ -150,6 +150,16 @@ void ApplyFinalRewrite(ToolOutcome& outcome, const PostToolChainState& chain) {
   outcome.spilled_output_path.reset();
   outcome.raw_byte_size = chain.current_output.size();
   outcome.structured_json = chain.current_structured_json;
+  if (outcome.record_details_json.has_value()) {
+    // The spilled file holds the output from before the rewrite.
+    auto details = pike::json::Parse(*outcome.record_details_json);
+    if (auto* obj = details.has_value() ? details->AsObject() : nullptr) {
+      obj->erase("spill_path");
+      outcome.record_details_json = pike::json::Write(*details);
+    } else {
+      outcome.record_details_json.reset();
+    }
+  }
   if (!outcome.success) {
     outcome.error_presentation = ToolErrorPresentation::kToolRenderedBody;
     outcome.error.message = chain.current_output;
