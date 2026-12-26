@@ -455,6 +455,7 @@ struct SessionCoordinator::Impl::PromptRun
             [&host](std::string_view sha256) {
               return host.media.ReadBase64(sha256);
             },
+        .provider = host.settings.Effective().provider,
         .active_model =
             host.models.Catalog().ResolveModel(host.settings.Effective().model),
         .active_protocol = host.ActiveProviderProtocol(),

@@ -426,6 +426,8 @@ class ContextCompiler {
         read_media_blob{};
     std::function<pike::Result<std::string>(std::string_view sha256)>
         read_media_blob_base64{};
+    // Provider of the model the request goes to.
+    std::string provider{};
     std::optional<pike::ai::ModelInfo> active_model{};
     std::optional<pike::ai::ProviderProtocol> active_protocol{};
     std::vector<std::string>* media_notices{nullptr};
