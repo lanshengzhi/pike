@@ -421,6 +421,28 @@ class CheckRestartTest(unittest.TestCase):
             out,
         )
 
+    def test_abort_after_counts_budget_across_restarts(self):
+        # case 02 (R) spends 1 failed assertion and exits 86; case 03 (C) spends
+        # 2 more (total 3 == --abort-after=3), so case 04..06 must stay not run.
+        for flag in ('--abort-after=3', '-aa=3'):
+            with self.subTest(flag=flag):
+                res = self.run_check(flag, PIKE_TEST_JOBS='1', SIM_PLAN='PRCCPP')
+                out = res.stdout + '\n' + res.stderr
+                self.assertNotEqual(res.returncode, 0, out)
+                statuses = self.parse_statuses(out)
+                self.assertEqual(
+                    statuses,
+                    {
+                        'case 01': 'passed',
+                        'case 02': 'failed',
+                        'case 03': 'failed',
+                        'case 04': 'not run',
+                        'case 05': 'not run',
+                        'case 06': 'not run',
+                    },
+                    out,
+                )
+
     def _verify_signal_cleanup(self, *, jobs, plan, send_fn, expected_rc):
         pid_file = self.repo / f'waiting-{jobs}-{expected_rc}.pids'
         ext_dir = self.repo / f'signal-ext-{jobs}-{expected_rc}'
@@ -495,6 +517,57 @@ class CheckRestartTest(unittest.TestCase):
             send_fn=lambda p: p.send_signal(signal.SIGTERM),
             expected_rc=143,
         )
+
+    def test_sharded_sigterm_escalates_to_sigkill_for_hung_subreaper(self):
+        pid_file = self.repo / 'waiting-hung-subreaper.pids'
+        ext_dir = self.repo / 'signal-ext-hung-subreaper'
+        env = self._make_env(
+            PIKE_TEST_JOBS='2',
+            SIM_PLAN='W' + 'P' * 15,
+            SIM_WAIT_FOREVER_FILE=str(pid_file),
+            SIM_EXT_TEMP_DIR=str(ext_dir),
+        )
+        proc = subprocess.Popen(
+            [self.scripts / 'check.sh'], cwd=self.repo, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        test_pid, gc_pid, subreaper_pid = 0, 0, 0
+        try:
+            deadline = time.monotonic() + 10
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), 'fixture never started waiting')
+            test_pid, gc_pid = (int(x) for x in pid_file.read_text(encoding='utf-8').split())
+            stat_text = Path(f'/proc/{test_pid}/stat').read_text(encoding='utf-8')
+            subreaper_pid = int(stat_text[stat_text.rfind(')') + 2:].split()[1])
+            self.assertGreater(subreaper_pid, 1)
+
+            # Freeze the subreaper so SIGTERM cannot be handled; sharded worker
+            # must still wake on stop_requested and escalate to SIGKILL.
+            os.kill(subreaper_pid, signal.SIGSTOP)
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=10)
+            self.assertEqual(rc, 143)
+            self.assertFalse(self._is_alive(subreaper_pid), 'hung subreaper survived SIGKILL escalation')
+            self.assertFalse(ext_dir.exists(), 'external temp dir leaked after hung subreaper escalation')
+            self.assertEqual(list(self.tmp_dir.iterdir()), [], 'temp dirs leaked after hung subreaper escalation')
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            for pid in (subreaper_pid, test_pid, gc_pid):
+                if pid > 1:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
     def test_property_random_failure_sequences_match_model_and_start_once(self):
         seed = int(os.environ.get('PIKE_PROPERTY_SEED', '255139'))

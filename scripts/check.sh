@@ -570,7 +570,7 @@ def read_text(path):
     except OSError:
         return ''
 
-work_dir = tempfile.mkdtemp(prefix='pike-test-supervisor-')
+work_dir = None
 base_extra = strip_range_args(extra)
 user_first = max(1, int_option(extra, ('first', 'f'), 1))
 user_last = int_option(extra, ('last', 'l'), 0)
@@ -629,7 +629,14 @@ def run_window(win_id, win_first, win_last, is_shard):
         elif attempt_no == 0:
             cmd = [bin_path, *extra]
         else:
-            cmd = [bin_path, *base_extra, f'--first={cursor}']
+            restart_extra = base_extra
+            if abort_after > 0:
+                remaining_abort = max(1, abort_after - total_failed_asserts)
+                restart_extra = [
+                    a for a in base_extra if flag_name(a) not in ('aa', 'abort-after')
+                ]
+                restart_extra.append(f'--abort-after={remaining_abort}')
+            cmd = [bin_path, *restart_extra, f'--first={cursor}']
             if last_bound is not None:
                 cmd.append(f'--last={last_bound}')
 
@@ -721,6 +728,7 @@ def run_window(win_id, win_first, win_last, is_shard):
     }
 
 try:
+    work_dir = tempfile.mkdtemp(prefix='pike-test-supervisor-')
     shards = jobs > 1 and not sharding_blocked(extra)
     ranges = []
     if shards:
@@ -811,7 +819,8 @@ finally:
         remaining = list(active_procs)
     for p in remaining:
         stop_subreaper(p)
-    rmtree_force(work_dir)
+    if work_dir:
+        rmtree_force(work_dir)
 
 sys.exit(overall_rc)
 PY
