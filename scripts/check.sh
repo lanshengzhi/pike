@@ -24,7 +24,8 @@ if [[ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" && -r /proc/meminfo ]]; then
 fi
 tmp_log="$(mktemp)"
 stats_log="$(mktemp)"
-trap 'rm -f "${tmp_log}" "${stats_log}"' EXIT
+cases_log="$(mktemp)"
+trap 'rm -f "${tmp_log}" "${stats_log}" "${cases_log}"' EXIT
 
 run_quiet_on_pass() {
   if ! "$@" >"${tmp_log}" 2>&1; then
@@ -210,70 +211,277 @@ if [[ "${run_lint}" == "1" ]]; then
   fi
 fi
 
-is_doctest_sharding_blocked() {
-  local arg flag
-  for arg in "$@"; do
-    flag="${arg%%=*}"
-    case "${flag}" in
-      --dt-*) flag="${flag#--dt-}" ;;
-      -dt-*)  flag="${flag#-dt-}" ;;
-      --*)    flag="${flag#--}" ;;
-      -*)     flag="${flag#-}" ;;
-      *)      continue ;;
-    esac
-    case "${flag}" in
-      f|first|l|last|o|out|r|reporters|d|duration|aa|abort-after|ob|order-by|ni|no-intro|nv|no-version)
-        return 0 ;;
-    esac
-  done
-  return 1
-}
-
+# Supervise non-query test processes. Each process runs in its own session with
+# a fresh PIKE_TEST_TMPDIR; when one exits before its window completes (a failed
+# REQUIRE exits with code 86 without unwinding, or a test crashes), kill any
+# remaining processes in its process group, remove its temp directory, and
+# rerun the uncompleted cases in a new process. Every selected case is reported
+# by name as passed, failed, or not run in <report_path>.
 run_pike_tests_once() {
   local bin="$1" jobs="$2"
   shift 2
-  if [[ "${jobs}" -le 1 ]] || ! command -v python3 >/dev/null 2>&1 \
-     || is_doctest_query_only "$@" || is_doctest_sharding_blocked "$@"; then
+  : >"${cases_log}"
+  if ! command -v python3 >/dev/null 2>&1 || is_doctest_query_only "$@"; then
     "${bin}" "$@" >"${tmp_log}" 2>&1
     return $?
   fi
-  python3 - "${bin}" "${jobs}" "$@" >"${tmp_log}" 2>&1 <<'PY'
+  python3 - "${bin}" "${jobs}" "${cases_log}" "$@" >"${tmp_log}" 2>&1 <<'PY'
 from concurrent.futures import ThreadPoolExecutor
-import re, subprocess, sys
+import os, re, shutil, signal, subprocess, sys, tempfile
 
-bin_path, jobs = sys.argv[1], max(1, int(sys.argv[2]))
-extra = sys.argv[3:]
-cnt = subprocess.run([bin_path, *extra, '--count'], capture_output=True, text=True)
-m = re.search(r'unskipped test cases passing the current filters:\s*(\d+)', cnt.stdout) if cnt.returncode == 0 else None
-total = int(m.group(1)) if m else 0
-if total < 16:
-    res = subprocess.run([bin_path, *extra])
-    sys.exit(res.returncode)
+bin_path = sys.argv[1]
+jobs = max(1, int(sys.argv[2]))
+report_path = sys.argv[3]
+extra = sys.argv[4:]
 
-n_chunks = min(total, jobs * 6)
-chunk_size = (total + n_chunks - 1) // n_chunks
-ranges = [(i + 1, min(total, i + chunk_size)) for i in range(0, total, chunk_size)]
+SHARD_BLOCK_FLAGS = {
+    'f', 'first', 'l', 'last', 'o', 'out', 'r', 'reporters', 'd', 'duration',
+    'aa', 'abort-after', 'ob', 'order-by', 'ni', 'no-intro', 'nv', 'no-version',
+}
 
-def run_shard(rng):
-    first, last = rng
-    return subprocess.run([bin_path, *extra, f'--first={first}', f'--last={last}'], capture_output=True, text=True)
+def flag_name(arg):
+    flag = arg.split('=', 1)[0]
+    for prefix in ('--dt-', '-dt-', '--', '-'):
+        if flag.startswith(prefix):
+            return flag[len(prefix):]
+    return None
 
-first_fail_rc = 0
-with ThreadPoolExecutor(max_workers=jobs) as pool:
-    for res in pool.map(run_shard, ranges):
-        if res.returncode != 0:
-            if first_fail_rc == 0:
-                first_fail_rc = res.returncode
-            if res.stdout:
-                sys.stdout.write(res.stdout)
-            if res.stderr:
-                sys.stderr.write(res.stderr)
+def sharding_blocked(args):
+    return any(flag_name(a) in SHARD_BLOCK_FLAGS for a in args)
 
-sys.exit(first_fail_rc)
+def int_option(args, names, default):
+    pattern = re.compile(r'^-+(?:dt-)?(?:' + '|'.join(names) + r')=(\d+)$')
+    found = default
+    for arg in args:
+        m = pattern.match(arg)
+        if m:
+            found = int(m.group(1))
+    return found
+
+def unescape_field(text):
+    out = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '\\' and i + 1 < len(text):
+            nxt = text[i + 1]
+            out.append({'t': '\t', 'n': '\n', 'r': '\r'}.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+def kill_group(pgid):
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+def read_text(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+work_dir = tempfile.mkdtemp(prefix='pike-test-supervisor-')
+
+def parse_journal(path):
+    starts, ends, crashes, run_ended = [], {}, set(), False
+    text = read_text(path)
+    for raw in text.splitlines():
+        parts = raw.split('\t')
+        kind = parts[0]
+        if kind == 'start' and len(parts) >= 3:
+            starts.append((int(parts[1]), unescape_field(parts[2])))
+        elif kind == 'end' and len(parts) >= 3:
+            ends[int(parts[1])] = (parts[2] == '1')
+        elif kind == 'crash' and len(parts) >= 2:
+            crashes.add(int(parts[1]))
+        elif kind == 'run_end':
+            run_ended = True
+    has_journal = bool(starts or ends or crashes or run_ended)
+    return starts, ends, crashes, run_ended, has_journal
+
+def run_window(win_id, win_first, win_last, is_shard):
+    user_last = int_option(extra, ('last', 'l'), 0)
+    last_bound = win_last if is_shard else (user_last if user_last > 0 else None)
+    cursor = win_first
+    completed, names, logs = {}, {}, []
+    no_progress, attempt_no = 0, 0
+    abnormal_seen, failed_seen, gave_up = False, False, False
+    first_rc = 0
+
+    while last_bound is None or cursor <= last_bound:
+        if is_shard:
+            cmd = [bin_path, *extra, f'--first={cursor}', f'--last={win_last}']
+        elif attempt_no == 0:
+            cmd = [bin_path, *extra]
+        else:
+            cmd = [bin_path, *extra, f'--first={cursor}']
+            if last_bound is not None:
+                cmd.append(f'--last={last_bound}')
+
+        stem = os.path.join(work_dir, f'attempt-{win_id}-{attempt_no}')
+        journal_path = stem + '.tsv'
+        out_path, err_path = stem + '.out', stem + '.err'
+        proc_tmp = tempfile.mkdtemp(prefix='pike-test-proc-')
+        env = dict(os.environ)
+        env['PIKE_TEST_TMPDIR'] = proc_tmp
+        env['PIKE_TEST_JOURNAL_FILE'] = journal_path
+        env.pop('PIKE_TEST_CASE_LIST_FILE', None)
+
+        proc = None
+        try:
+            with open(out_path, 'wb') as fout, open(err_path, 'wb') as ferr:
+                proc = subprocess.Popen(cmd, stdout=fout, stderr=ferr, env=env,
+                                        start_new_session=True)
+                rc = proc.wait()
+        finally:
+            if proc is not None and proc.returncode is None:
+                kill_group(proc.pid)
+                proc.wait()
+            elif proc is not None:
+                kill_group(proc.pid)
+            shutil.rmtree(proc_tmp, ignore_errors=True)
+
+        out_text, err_text = read_text(out_path), read_text(err_path)
+        starts, ends, crashes, run_ended, has_journal = parse_journal(journal_path)
+        for idx, name in starts:
+            names[idx] = name
+        for idx, ok in ends.items():
+            if idx not in crashes:
+                completed[idx] = ok
+        # A case that started but never ended cleanly died with this process.
+        for idx, _ in starts:
+            if idx not in completed:
+                completed[idx] = False
+
+        normal = (rc in (0, 1)) and not crashes and (run_ended if has_journal else True)
+        if normal:
+            case_failed = any(not ok for ok in completed.values())
+            if rc != 0 or case_failed:
+                failed_seen = True
+                if first_rc == 0:
+                    first_rc = rc if rc != 0 else 1
+                logs.append(out_text + err_text)
+            break
+
+        abnormal_seen = True
+        if first_rc == 0:
+            first_rc = rc if rc != 0 else 1
+        logs.append(out_text + err_text)
+        old_cursor = cursor
+        while cursor in completed:
+            cursor += 1
+        if last_bound is not None and cursor > last_bound:
+            break
+        no_progress = no_progress + 1 if cursor == old_cursor else 0
+        # Without a journal we cannot tell what ran; with one, stop retrying if
+        # two consecutive launches died before reaching any new test case.
+        if not has_journal or no_progress >= 2 or attempt_no >= 20000:
+            gave_up = True
+            break
+        attempt_no += 1
+
+    failed = failed_seen or abnormal_seen or gave_up or any(not ok for ok in completed.values())
+    return {
+        'completed': completed, 'names': names, 'logs': logs,
+        'first_rc': first_rc, 'failed': failed,
+    }
+
+try:
+    shards = jobs > 1 and not sharding_blocked(extra)
+    ranges = []
+    if shards:
+        cnt = subprocess.run([bin_path, *extra, '--count'], capture_output=True, text=True)
+        m = re.search(r'unskipped test cases passing the current filters:\s*(\d+)', cnt.stdout) if cnt.returncode == 0 else None
+        total = int(m.group(1)) if m else 0
+        if total >= 16:
+            n_chunks = min(total, jobs * 6)
+            chunk_size = (total + n_chunks - 1) // n_chunks
+            ranges = [(i + 1, min(total, i + chunk_size)) for i in range(0, total, chunk_size)]
+
+    if ranges:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(ranges))) as pool:
+            results = list(pool.map(
+                lambda item: run_window(*item),
+                [(i, first, last, True) for i, (first, last) in enumerate(ranges)],
+            ))
+    else:
+        results = [run_window(0, max(1, int_option(extra, ('first', 'f'), 1)), None, False)]
+
+    all_completed, all_names = {}, {}
+    for res in results:
+        all_completed.update(res['completed'])
+        all_names.update(res['names'])
+        for chunk in res['logs']:
+            if chunk and not chunk.endswith('\n'):
+                chunk += '\n'
+            sys.stdout.write(chunk)
+
+    suite_failed = any(r['failed'] for r in results)
+    overall_rc = 0
+    if suite_failed:
+        overall_rc = next((r['first_rc'] for r in results if r['first_rc'] != 0), 1)
+
+    report_lines = []
+    if all_names and suite_failed:
+        list_names = []
+        list_file = os.path.join(work_dir, 'case-list.txt')
+        list_tmp = tempfile.mkdtemp(prefix='pike-test-proc-')
+        lenv = dict(os.environ)
+        lenv['PIKE_TEST_TMPDIR'] = list_tmp
+        lenv['PIKE_TEST_CASE_LIST_FILE'] = list_file
+        lenv.pop('PIKE_TEST_JOURNAL_FILE', None)
+        lp = None
+        try:
+            lp = subprocess.Popen([bin_path, *extra, '--dt-list-test-cases'], env=lenv,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+            lp.wait(timeout=60)
+        except Exception:
+            # Best-effort name lookup for cases that never started; never mask
+            # the test failure that brought us here.
+            pass
+        finally:
+            if lp is not None:
+                kill_group(lp.pid)
+                lp.wait()
+            shutil.rmtree(list_tmp, ignore_errors=True)
+        if os.path.exists(list_file):
+            list_names = [unescape_field(line) for line in read_text(list_file).splitlines()]
+        max_idx = max([0, len(list_names), *all_completed.keys()])
+        for i in range(1, max_idx + 1):
+            name = list_names[i - 1] if i <= len(list_names) else all_names.get(i, f'case {i}')
+            if i in all_completed:
+                status = 'passed' if all_completed[i] else 'failed'
+            else:
+                status = 'not run'
+            report_lines.append(f'{status}: {name}')
+    elif all_names:
+        for i in sorted(all_names):
+            status = 'passed' if all_completed.get(i, False) else 'failed'
+            report_lines.append(f'{status}: {all_names[i]}')
+
+    if report_lines:
+        passed_n = sum(1 for line in report_lines if line.startswith('passed: '))
+        failed_n = sum(1 for line in report_lines if line.startswith('failed: '))
+        notrun_n = len(report_lines) - passed_n - failed_n
+        report_lines.append(f'cases: {len(report_lines)} ({passed_n} passed, {failed_n} failed, {notrun_n} not run)')
+    with open(report_path, 'w', encoding='utf-8') as f:
+        if report_lines:
+            f.write('\n'.join(report_lines) + '\n')
+finally:
+    shutil.rmtree(work_dir, ignore_errors=True)
+
+sys.exit(overall_rc)
 PY
 }
 
-# 5. Run single doctest executable (sharded across physical cores for large suites).
+# 5. Run supervised test executable (sharded across cores for large suites,
+#    restarting remaining cases in new processes after REQUIRE/crash exits).
 progress_log "tests"
 if [[ "${use_sanitize}" == "1" && -z "${ASAN_OPTIONS:-}" ]]; then
   export ASAN_OPTIONS="detect_stack_use_after_return=1:strict_string_checks=1:detect_leaks=1"
@@ -294,8 +502,16 @@ fi
 query_only=0
 is_doctest_query_only "${test_args[@]}" && query_only=1
 
+print_cases_report() {
+  if [[ -s "${cases_log}" ]]; then
+    printf 'Test case statuses:\n' >&2
+    cat "${cases_log}" >&2
+  fi
+}
+
 fail_run() {
   [[ ${repeat_count} -gt 1 ]] && printf 'FAIL: pike_tests failed on repeat %d/%d\n' "${iter}" "${repeat_count}" >&2
+  print_cases_report
   if [[ $# -gt 1 ]]; then
     printf 'FAIL: %s%s\n' "$2" "${filter_label}" >&2
   else
@@ -345,4 +561,5 @@ summary="PASS: pike_tests (${tc_passed}/${tc_total} test cases, ${as_passed}/${a
 summary+="${filter_label}"
 printf '%s\n' "${summary}"
 for note in "${notes[@]}"; do printf '%s\n' "${note}"; done
+print_cases_report
 exit 0

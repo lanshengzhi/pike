@@ -21,7 +21,12 @@ namespace pike::test {
 
 class TempDir {
  public:
-  explicit TempDir(std::string pattern = "/tmp/pike-test-XXXXXX") {
+  explicit TempDir(std::string pattern = {}) {
+    if (pattern.empty()) {
+      const char* base = std::getenv("TMPDIR");
+      pattern = std::string{base != nullptr && *base != '\0' ? base : "/tmp"} +
+                "/pike-test-XXXXXX";
+    }
     if (const char* p = ::mkdtemp(pattern.data())) path_ = p;
   }
   ~TempDir() {
