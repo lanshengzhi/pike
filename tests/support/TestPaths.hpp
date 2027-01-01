@@ -8,5 +8,7 @@ namespace pike::test {
 [[nodiscard]] const char* PikeBin() noexcept;
 [[nodiscard]] const char* TestFixtureDir() noexcept;
 [[nodiscard]] const char* FakeMcpServerBin() noexcept;
+[[nodiscard]] const char* RunnerFixtureBin() noexcept;
+[[nodiscard]] const char* CheckScriptPath() noexcept;
 
 }  // namespace pike::test

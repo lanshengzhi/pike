@@ -298,6 +298,18 @@ add_executable(pike_fake_mcp_http_server tests/support/FakeMcpHttpServer.cpp)
 target_link_libraries(pike_fake_mcp_http_server PRIVATE pike_compile_options)
 pike_enable_fast_build(pike_fake_mcp_http_server STD)
 
+# Standalone deliberately-failing fixture suite driven through scripts/check.sh
+# by TestRunnerTest.cpp (kept out of pike_tests so it never fails the suite).
+add_executable(pike_runner_fixture tests/support/RunnerFixture.cpp)
+target_link_libraries(pike_runner_fixture
+  PRIVATE doctest::doctest pike_compile_options)
+target_compile_definitions(pike_runner_fixture
+  PRIVATE
+    DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
+    DOCTEST_COUNTER=__COUNTER__
+)
+
+
 file(GLOB_RECURSE PIKE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*Test.cpp")
 add_executable(pike_tests
   tests/test_main.cpp
@@ -330,11 +342,15 @@ target_link_libraries(pike_tests
     ${PIKE_UTIL_LIBRARY}
 )
 pike_enable_fast_build(pike_tests TESTS)
+add_dependencies(pike_tests pike_runner_fixture)
 
 # ---- Automated Architecture Boundary Verification ----
 pike_verify_architecture_boundaries(
   OUTPUT_GRAPH "${CMAKE_BINARY_DIR}/pike_target_graph.txt"
 )
+# doctest without exceptions otherwise compiles REQUIRE out to a static_assert;
+# BUT_WITH_ALL_ASSERTS keeps REQUIRE/FAIL enabled while RunnerListener
+# (tests/support/TestRunnerSupport.hpp) ends the process on their failure.
 target_compile_definitions(pike_tests
   PRIVATE
     DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
@@ -344,7 +360,7 @@ target_compile_definitions(pike_tests
 # all test translation units stay path-independent and share ccache across worktrees.
 set_source_files_properties(tests/test_main.cpp PROPERTIES
   COMPILE_DEFINITIONS
-    "PIKE_E2E_PIKE_BIN=\"$<TARGET_FILE:pike>\";PIKE_TEST_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\";PIKE_FAKE_MCP_SERVER_BIN=\"$<TARGET_FILE:pike_fake_mcp_server>\""
+    "PIKE_E2E_PIKE_BIN=\"$<TARGET_FILE:pike>\";PIKE_TEST_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\";PIKE_FAKE_MCP_SERVER_BIN=\"$<TARGET_FILE:pike_fake_mcp_server>\";PIKE_RUNNER_FIXTURE_BIN=\"$<TARGET_FILE:pike_runner_fixture>\";PIKE_CHECK_SH_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/scripts/check.sh\""
 )
 # Keep pike_tests decoupled from pike and the fake MCP fixture servers so
 # `--target pike_tests` skips relinking `pike` during unit-only L1 runs
