@@ -250,16 +250,16 @@ run_pike_tests_once() {
   fi
   local supervisor_pid=""
   _stop_supervisor() {
-    local sig="$1" code="$2"
+    local code="$1"
+    trap '' TERM INT
     if [[ -n "${supervisor_pid}" ]]; then
       kill -TERM "${supervisor_pid}" 2>/dev/null || true
       wait "${supervisor_pid}" 2>/dev/null || true
     fi
-    rm -f "${tmp_log}" "${stats_log}" "${cases_log}"
     exit "${code}"
   }
-  trap '_stop_supervisor TERM 143' TERM
-  trap '_stop_supervisor INT 130' INT
+  trap '_stop_supervisor 143' TERM
+  trap '_stop_supervisor 130' INT
   python3 - "${bin}" "${jobs}" "${cases_log}" "$@" >"${tmp_log}" 2>&1 <<'PY' &
 from concurrent.futures import ThreadPoolExecutor
 import os, re, shutil, signal, subprocess, sys, tempfile, threading
@@ -284,6 +284,8 @@ subreaper_ok = False
 for lib_name in (None, 'libc.so.6'):
     try:
         lib = ctypes.CDLL(lib_name)
+        lib.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        lib.prctl.restype = ctypes.c_int
         if lib.prctl(36, 1, 0, 0, 0) == 0:  # PR_SET_CHILD_SUBREAPER
             subreaper_ok = True
             break
@@ -294,10 +296,15 @@ if not subreaper_ok:
     sys.stderr.flush()
 
 _shutting_down = False
+_in_wait = False
+_pending_sig = 0
 
 def _on_signal(signum, _frame):
-    global _shutting_down
+    global _shutting_down, _pending_sig
     if _shutting_down:
+        return
+    if not _in_wait:
+        _pending_sig = signum
         return
     _shutting_down = True
     raise SystemExit(128 + signum)
@@ -381,12 +388,27 @@ def kill_tree(child_pid):
             break
         time.sleep(0.01)
 
-proc = subprocess.Popen(cmd, start_new_session=True)
+proc = None
 rc = 1
 try:
-    rc = proc.wait()
+    if _pending_sig:
+        _shutting_down = True
+        raise SystemExit(128 + _pending_sig)
+    proc = subprocess.Popen(cmd, start_new_session=True)
+    _in_wait = True
+    try:
+        if _pending_sig:
+            _in_wait = False
+            _shutting_down = True
+            raise SystemExit(128 + _pending_sig)
+        rc = proc.wait()
+    finally:
+        _in_wait = False
+        _shutting_down = True
 finally:
-    kill_tree(proc.pid)
+    _shutting_down = True
+    if proc is not None:
+        kill_tree(proc.pid)
 
 sys.exit((128 + (-rc)) if rc < 0 else rc)
 '''
@@ -439,6 +461,10 @@ def stop_subreaper(proc, timeout=3.0):
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
         return
     try:
         proc.wait(timeout=timeout)
@@ -453,12 +479,17 @@ def stop_subreaper(proc, timeout=3.0):
 
 active_procs_lock = threading.Lock()
 active_procs = set()
-active_pgids = set()
+active_pgids = frozenset()
 stop_requested = threading.Event()
+supervisor_shutting_down = False
 
 def _on_supervisor_signal(signum, _frame):
+    global supervisor_shutting_down
     stop_requested.set()
-    for pgid in list(active_pgids):
+    if supervisor_shutting_down:
+        return
+    supervisor_shutting_down = True
+    for pgid in active_pgids:
         try:
             os.killpg(pgid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -495,6 +526,9 @@ def chmod_tree_writable(root):
 def rmtree_force(path):
     if not path:
         return
+    path = path.rstrip(os.sep)
+    if not path:
+        return
     if os.path.islink(path):
         try:
             os.unlink(path)
@@ -508,7 +542,7 @@ def rmtree_force(path):
     def handle_err(_func, p, _exc):
         try:
             parent = os.path.dirname(p)
-            if parent and not os.path.islink(parent):
+            if p != path and parent and not os.path.islink(parent):
                 os.chmod(parent, 0o700)
             if not os.path.islink(p):
                 os.chmod(p, 0o700)
@@ -525,7 +559,7 @@ def rmtree_force(path):
 
 def cleanup_external_dirs(sidecar_path):
     for raw in read_text(sidecar_path).splitlines():
-        target = raw.strip()
+        target = raw.strip().rstrip(os.sep)
         if target and os.path.isabs(target) and os.path.dirname(target) != target:
             rmtree_force(target)
 
@@ -579,6 +613,7 @@ def parse_journal(path):
     return starts, ends, crashes, run_ended, has_journal, failed_asserts
 
 def run_window(win_id, win_first, win_last, is_shard):
+    global active_pgids
     # doctest v2.5.3 defaults --rand-seed to 0, so --order-by=rand is already
     # deterministic across resumed processes when base_extra preserves flags.
     last_bound = win_last if is_shard else (user_last if user_last > 0 else None)
@@ -610,6 +645,7 @@ def run_window(win_id, win_first, win_last, is_shard):
         env.pop('PIKE_TEST_CASE_LIST_FILE', None)
 
         proc = None
+        rc = 1
         try:
             with open(out_path, 'wb') as fout, open(err_path, 'wb') as ferr:
                 proc = subprocess.Popen(
@@ -618,18 +654,23 @@ def run_window(win_id, win_first, win_last, is_shard):
                 )
                 with active_procs_lock:
                     active_procs.add(proc)
-                    active_pgids.add(proc.pid)
-                if stop_requested.is_set():
-                    stop_subreaper(proc)
-                rc = proc.wait()
+                    active_pgids = frozenset(p.pid for p in active_procs)
+                while not stop_requested.is_set():
+                    try:
+                        rc = proc.wait(timeout=0.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         finally:
             if proc is not None:
+                stop_subreaper(proc)
                 with active_procs_lock:
                     active_procs.discard(proc)
-                    active_pgids.discard(proc.pid)
-                stop_subreaper(proc)
+                    active_pgids = frozenset(p.pid for p in active_procs)
             cleanup_external_dirs(cleanup_dirs_path)
             rmtree_force(proc_tmp)
+        if stop_requested.is_set():
+            break
 
         out_text, err_text = read_text(out_path), read_text(err_path)
         starts, ends, crashes, run_ended, has_journal, failed_asserts = parse_journal(journal_path)
@@ -765,6 +806,7 @@ try:
         if report_lines:
             f.write('\n'.join(report_lines) + '\n')
 finally:
+    supervisor_shutting_down = True
     with active_procs_lock:
         remaining = list(active_procs)
     for p in remaining:
