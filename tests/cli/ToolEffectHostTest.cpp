@@ -50,26 +50,6 @@ std::string MakeTextSse(std::string_view text) {
          "data: [DONE]\n\n";
 }
 
-std::optional<pike::json::Value> FindToolRecordInJsonl(
-    std::string_view jsonl, std::string_view call_id) {
-  std::size_t pos = 0;
-  while (pos < jsonl.size()) {
-    const std::size_t nl = jsonl.find('\n', pos);
-    const std::string_view line = nl == std::string_view::npos
-                                      ? jsonl.substr(pos)
-                                      : jsonl.substr(pos, nl - pos);
-    pos = nl == std::string_view::npos ? jsonl.size() : nl + 1U;
-    if (line.empty()) continue;
-    auto parsed = pike::json::Parse(line);
-    if (!parsed.has_value()) continue;
-    if (parsed->GetString("type") == "tool_result" &&
-        parsed->GetString("tool_call_id") == call_id) {
-      return std::move(*parsed);
-    }
-  }
-  return std::nullopt;
-}
-
 std::optional<std::string> FindToolEffectInSnapshot(
     const pike::json::Value& snapshot, std::string_view call_id) {
   const auto* records = snapshot.Find("records");
@@ -98,8 +78,8 @@ std::optional<pike::json::Value> FindToolMessageInCapture(
 }
 
 TEST_CASE(
-    "Tool effect Host Protocol: all four effect values flow through history, "
-    "Host Protocol, and next request") {
+    "Tool effect Host Protocol: all four effect values persist across reopen "
+    "and flow to next request") {
   IsolatedCliEnv cli;
   EventLoop loop;
   WriteFile(cli.Root() + "/sample.txt", "sample-body\n");
@@ -114,27 +94,21 @@ TEST_CASE(
   CreateDirectories(cap_dir);
   CreateDirectories(sess_dir);
 
-  // Turn 0: read (definitely_no_effect)
   WriteFile(sse_dir + "/turn-0.sse",
             MakeToolCallSse("c_read", "read", R"({"path":"sample.txt"})"));
-  // Turn 1: write (took_effect)
   WriteFile(sse_dir + "/turn-1.sse",
             MakeToolCallSse("c_write", "write",
                             R"({"path":"created.txt","content":"hello"})"));
-  // Turn 2: bash declined at tool approval (not_started)
   WriteFile(
       sse_dir + "/turn-2.sse",
       MakeToolCallSse("c_declined", "bash",
                       R"({"command":"touch ')" + declined_path + R"('"})"));
-  // Turn 3: text end of prompt 1
   WriteFile(sse_dir + "/turn-3.sse", MakeTextSse("first-done"));
-  // Turn 4: bash interrupted while running (unknown)
   WriteFile(
       sse_dir + "/turn-4.sse",
       MakeToolCallSse("c_aborted", "bash",
                       R"({"command":"trap '' TERM; touch ')" + aborted_marker +
                           R"('; echo running-now; exec sleep 60"})"));
-  // Turn 5: next prompt sees all four tool results in its InferenceRequest
   WriteFile(sse_dir + "/turn-5.sse", MakeTextSse("all-seen"));
 
   const auto env = cli.Env({
@@ -142,150 +116,141 @@ TEST_CASE(
       "PIKE_MOCK_CAPTURE_DIR=" + cap_dir,
   });
 
-  HostTestClient client{loop};
-  REQUIRE(client.SpawnStdio(
-      {"--mode", "host", "--session-dir", sess_dir, "--no-mcp", "--no-hooks",
-       "--provider", "mock", "--model", "mock/mock-effect"},
-      env, cli.Root()));
+  std::string session_locator;
+  {
+    HostTestClient client{loop};
+    REQUIRE(client.SpawnStdio(
+        {"--mode", "host", "--session-dir", sess_dir, "--no-mcp", "--no-hooks",
+         "--provider", "mock", "--model", "mock/mock-effect"},
+        env, cli.Root()));
 
-  client.SendRequest("init", "initialize", [](json::Writer& w) {
-    w.Field("protocol_version", kHostProtocolVersion);
-    w.Field("history_projection", "full");
-  });
-  REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
-  const auto init_snap = ParseJson(client.WaitEvent("snapshot"));
-  const std::string session_locator{RequireField(init_snap, "snapshot")
-                                        .GetString("session_locator")
-                                        .value_or("")};
-  REQUIRE_FALSE(session_locator.empty());
+    client.SendRequest("init", "initialize", [](json::Writer& w) {
+      w.Field("protocol_version", kHostProtocolVersion);
+      w.Field("history_projection", "full");
+    });
+    REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
+    const auto init_snap = ParseJson(client.WaitEvent("snapshot"));
+    session_locator = std::string{RequireField(init_snap, "snapshot")
+                                      .GetString("session_locator")
+                                      .value_or("")};
+    REQUIRE_FALSE(session_locator.empty());
 
-  // Require approval only for bash so read/write proceed and c_declined asks.
-  client.SendRequest("pol", "set_execution_policy", [](json::Writer& w) {
-    w.BeginObject("policy");
-    w.Field("preset", "full_access");
-    w.Field("bash", "ask");
-    w.EndObject();
-  });
-  REQUIRE(ParseJson(client.WaitResponse("pol")).GetBool("success") == true);
+    client.SendRequest("pol", "set_execution_policy", [](json::Writer& w) {
+      w.BeginObject("policy");
+      w.Field("preset", "full_access");
+      w.Field("bash", "ask");
+      w.EndObject();
+    });
+    REQUIRE(ParseJson(client.WaitResponse("pol")).GetBool("success") == true);
 
-  // Prompt 1: read -> write -> declined bash -> text
-  client.SendRequest("p1", "submit_prompt",
-                     [](json::Writer& w) { w.Field("prompt", "step 1"); });
-  REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
+    client.SendRequest("p1", "submit_prompt",
+                       [](json::Writer& w) { w.Field("prompt", "step 1"); });
+    REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
 
-  const auto tc_read = ParseJson(client.WaitPatch("tool_completed"));
-  const auto read_rec = RequireField(RequireField(tc_read, "patch"), "record");
-  CHECK(read_rec.GetString("tool_call_id") == "c_read");
-  CHECK(read_rec.GetString("content") == "sample-body\n");
-  CHECK(read_rec.GetString("effect") ==
-        std::optional<std::string_view>{"definitely_no_effect"});
+    const auto tc_read = ParseJson(client.WaitPatch("tool_completed"));
+    const auto read_rec =
+        RequireField(RequireField(tc_read, "patch"), "record");
+    CHECK(read_rec.GetString("tool_call_id") == "c_read");
+    CHECK(read_rec.GetString("content") == "sample-body\n");
+    CHECK(read_rec.GetString("effect") ==
+          std::optional<std::string_view>{"definitely_no_effect"});
 
-  const auto tc_write = ParseJson(client.WaitPatch("tool_completed"));
-  const auto write_rec =
-      RequireField(RequireField(tc_write, "patch"), "record");
-  CHECK(write_rec.GetString("tool_call_id") == "c_write");
-  CHECK(write_rec.GetString("effect") ==
-        std::optional<std::string_view>{"took_effect"});
-  CHECK(ReadFileToString(written_path).value_or("") == "hello");
+    const auto tc_write = ParseJson(client.WaitPatch("tool_completed"));
+    const auto write_rec =
+        RequireField(RequireField(tc_write, "patch"), "record");
+    CHECK(write_rec.GetString("tool_call_id") == "c_write");
+    CHECK(write_rec.GetString("effect") ==
+          std::optional<std::string_view>{"took_effect"});
+    CHECK(ReadFileToString(written_path).value_or("") == "hello");
 
-  const auto hr = ParseJson(client.WaitHostRequest("tool_approval"));
-  const std::string hr_id{hr.GetString("id").value_or("")};
-  REQUIRE_FALSE(hr_id.empty());
-  client.SendHostResponseOk(hr_id, [](json::Writer& w) {
-    w.Field("decision", "decline");
-    w.Field("feedback", "do not run");
-  });
+    const auto hr = ParseJson(client.WaitHostRequest("tool_approval"));
+    const std::string hr_id{hr.GetString("id").value_or("")};
+    REQUIRE_FALSE(hr_id.empty());
+    client.SendHostResponseOk(hr_id, [](json::Writer& w) {
+      w.Field("decision", "decline");
+      w.Field("feedback", "do not run");
+    });
 
-  const auto tc_declined = ParseJson(client.WaitPatch("tool_completed"));
-  const auto declined_rec =
-      RequireField(RequireField(tc_declined, "patch"), "record");
-  CHECK(declined_rec.GetString("tool_call_id") == "c_declined");
-  CHECK(declined_rec.GetString("effect") ==
-        std::optional<std::string_view>{"not_started"});
-  std::error_code ec;
-  CHECK_FALSE(std::filesystem::exists(declined_path, ec));
+    const auto tc_declined = ParseJson(client.WaitPatch("tool_completed"));
+    const auto declined_rec =
+        RequireField(RequireField(tc_declined, "patch"), "record");
+    CHECK(declined_rec.GetString("tool_call_id") == "c_declined");
+    CHECK(declined_rec.GetString("effect") ==
+          std::optional<std::string_view>{"not_started"});
+    std::error_code ec;
+    CHECK_FALSE(std::filesystem::exists(declined_path, ec));
 
-  (void)client.WaitPatch("run_finished");
+    (void)client.WaitPatch("run_finished");
 
-  // Allow bash for Prompt 2 so the command starts running, then interrupt it.
-  client.SendRequest("pol2", "set_execution_policy", [](json::Writer& w) {
-    w.BeginObject("policy");
-    w.Field("preset", "full_access");
-    w.EndObject();
-  });
-  REQUIRE(ParseJson(client.WaitResponse("pol2")).GetBool("success") == true);
+    client.SendRequest("pol2", "set_execution_policy", [](json::Writer& w) {
+      w.BeginObject("policy");
+      w.Field("preset", "full_access");
+      w.EndObject();
+    });
+    REQUIRE(ParseJson(client.WaitResponse("pol2")).GetBool("success") == true);
 
-  client.SendRequest("p2", "submit_prompt",
-                     [](json::Writer& w) { w.Field("prompt", "step 2"); });
-  REQUIRE(ParseJson(client.WaitResponse("p2")).GetBool("success") == true);
+    client.SendRequest("p2", "submit_prompt",
+                       [](json::Writer& w) { w.Field("prompt", "step 2"); });
+    REQUIRE(ParseJson(client.WaitResponse("p2")).GetBool("success") == true);
 
-  // Wait until the command actually started and emitted output.
-  auto out_line = client.ReadUntil([](pike::json::View root) {
-    if (root.GetString("type") != "event" ||
-        root.GetString("event") != "patch") {
-      return false;
-    }
-    const auto p = root.Find("patch");
-    return p.IsObject() && p.GetString("kind") == "tool_output_delta" &&
-           p.GetString("text").value_or("").contains("running-now");
-  });
-  REQUIRE(out_line.has_value());
-  client.SendRequest("int1", "interrupt_run");
-  REQUIRE(ParseJson(client.WaitResponse("int1")).GetBool("success") == true);
+    auto out_line = client.ReadUntil([](pike::json::View root) {
+      if (root.GetString("type") != "event" ||
+          root.GetString("event") != "patch") {
+        return false;
+      }
+      const auto p = root.Find("patch");
+      return p.IsObject() && p.GetString("kind") == "tool_output_delta" &&
+             p.GetString("text").value_or("").contains("running-now");
+    });
+    REQUIRE(out_line.has_value());
+    client.SendRequest("int1", "interrupt_run");
+    REQUIRE(ParseJson(client.WaitResponse("int1")).GetBool("success") == true);
 
-  const auto tc_aborted = ParseJson(client.WaitPatch("tool_completed"));
-  const auto aborted_rec =
-      RequireField(RequireField(tc_aborted, "patch"), "record");
-  CHECK(aborted_rec.GetString("tool_call_id") == "c_aborted");
-  CHECK(aborted_rec.GetString("content").value_or("").ends_with(
-      "Command aborted"));
-  CHECK(aborted_rec.GetString("effect") ==
-        std::optional<std::string_view>{"unknown"});
-  (void)client.WaitPatch("run_finished");
-  CHECK(std::filesystem::exists(aborted_marker, ec));
+    const auto tc_aborted = ParseJson(client.WaitPatch("tool_completed"));
+    const auto aborted_rec =
+        RequireField(RequireField(tc_aborted, "patch"), "record");
+    CHECK(aborted_rec.GetString("tool_call_id") == "c_aborted");
+    CHECK(aborted_rec.GetString("content").value_or("").ends_with(
+        "Command aborted"));
+    CHECK(aborted_rec.GetString("effect") ==
+          std::optional<std::string_view>{"unknown"});
+    (void)client.WaitPatch("run_finished");
+    CHECK(std::filesystem::exists(aborted_marker, ec));
 
-  // Prompt 3: observe all four tool results in the next InferenceRequest.
-  client.SendRequest("p3", "submit_prompt",
-                     [](json::Writer& w) { w.Field("prompt", "step 3"); });
-  REQUIRE(ParseJson(client.WaitResponse("p3")).GetBool("success") == true);
-  (void)client.WaitPatch("run_finished");
+    client.SendRequest("p3", "submit_prompt",
+                       [](json::Writer& w) { w.Field("prompt", "step 3"); });
+    REQUIRE(ParseJson(client.WaitResponse("p3")).GetBool("success") == true);
+    (void)client.WaitPatch("run_finished");
+    client.Close();
+  }
 
-  // Verify Host Protocol get_snapshot records carry all four effects.
-  client.SendRequest("snap", "get_snapshot");
-  const auto snap_resp = ParseJson(client.WaitResponse("snap"));
-  REQUIRE(snap_resp.GetBool("success") == true);
-  const auto snap_obj =
-      RequireField(RequireField(snap_resp, "data"), "snapshot");
-  CHECK(FindToolEffectInSnapshot(snap_obj, "c_read") ==
-        std::optional<std::string>{"definitely_no_effect"});
-  CHECK(FindToolEffectInSnapshot(snap_obj, "c_write") ==
-        std::optional<std::string>{"took_effect"});
-  CHECK(FindToolEffectInSnapshot(snap_obj, "c_declined") ==
-        std::optional<std::string>{"not_started"});
-  CHECK(FindToolEffectInSnapshot(snap_obj, "c_aborted") ==
-        std::optional<std::string>{"unknown"});
-
-  client.Close();
-
-  // Verify persisted Session JSONL on disk carries all four effects.
-  const std::string jsonl = ReadFileToString(session_locator).value_or("");
-  REQUIRE_FALSE(jsonl.empty());
-  const auto j_read = FindToolRecordInJsonl(jsonl, "c_read");
-  const auto j_write = FindToolRecordInJsonl(jsonl, "c_write");
-  const auto j_declined = FindToolRecordInJsonl(jsonl, "c_declined");
-  const auto j_aborted = FindToolRecordInJsonl(jsonl, "c_aborted");
-  REQUIRE(j_read.has_value());
-  REQUIRE(j_write.has_value());
-  REQUIRE(j_declined.has_value());
-  REQUIRE(j_aborted.has_value());
-  CHECK(j_read->GetString("effect") ==
-        std::optional<std::string_view>{"definitely_no_effect"});
-  CHECK(j_write->GetString("effect") ==
-        std::optional<std::string_view>{"took_effect"});
-  CHECK(j_declined->GetString("effect") ==
-        std::optional<std::string_view>{"not_started"});
-  CHECK(j_aborted->GetString("effect") ==
-        std::optional<std::string_view>{"unknown"});
+  // Reopen the persisted session in a fresh `pike --mode host` process to
+  // verify durable history round-trip via the public Host Protocol snapshot.
+  {
+    HostTestClient client2{loop};
+    REQUIRE(client2.SpawnStdio(
+        {"--mode", "host", "--session", session_locator, "--session-dir",
+         sess_dir, "--no-mcp", "--no-hooks", "--provider", "mock", "--model",
+         "mock/mock-effect"},
+        env, cli.Root()));
+    client2.SendRequest("init2", "initialize", [](json::Writer& w) {
+      w.Field("protocol_version", kHostProtocolVersion);
+      w.Field("history_projection", "full");
+    });
+    REQUIRE(ParseJson(client2.WaitResponse("init2")).GetBool("success") ==
+            true);
+    const auto reopened_snap =
+        RequireField(ParseJson(client2.WaitEvent("snapshot")), "snapshot");
+    CHECK(FindToolEffectInSnapshot(reopened_snap, "c_read") ==
+          std::optional<std::string>{"definitely_no_effect"});
+    CHECK(FindToolEffectInSnapshot(reopened_snap, "c_write") ==
+          std::optional<std::string>{"took_effect"});
+    CHECK(FindToolEffectInSnapshot(reopened_snap, "c_declined") ==
+          std::optional<std::string>{"not_started"});
+    CHECK(FindToolEffectInSnapshot(reopened_snap, "c_aborted") ==
+          std::optional<std::string>{"unknown"});
+    client2.Close();
+  }
 
   // Verify captured next model request carries all four typed effects and
   // projects unknown uncertainty explicitly for the interrupted bash call.
@@ -319,13 +284,13 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Tool effect Host Protocol: reopened crash-missing tool result projects "
+    "Tool effect Host Protocol: interrupted and crash-missing calls project "
     "unknown outcome to real HTTP model") {
   IsolatedCliEnv cli;
   EventLoop loop;
   const std::string sess_dir = cli.Root() + "/sessions";
   CreateDirectories(sess_dir);
-  WriteFile(cli.Root() + "/a.txt", "hello-http\n");
+  const std::string aborted_marker = cli.Root() + "/http-aborted.txt";
 
   std::vector<std::string> post_bodies;
   std::size_t post_count = 0;
@@ -340,6 +305,12 @@ TEST_CASE(
         }
         const std::size_t idx = post_count++;
         if (idx == 0U) {
+          return sse::SseResponse({MakeToolCallSse(
+              "c_http_int", "bash",
+              R"({"command":"trap '' TERM; touch ')" + aborted_marker +
+                  R"('; echo http-started; exec sleep 60"})")});
+        }
+        if (idx == 1U) {
           return sse::SseResponse({MakeToolCallSse(
               "c_http_w", "write", R"({"path":"w.txt","content":"ok"})")});
         }
@@ -367,16 +338,48 @@ TEST_CASE(
         RequireField(s0, "snapshot").GetString("session_locator").value_or("")};
     REQUIRE_FALSE(session_locator.empty());
 
+    // Prompt 1: bash interrupted while running.
     c1.SendRequest("p1", "submit_prompt",
-                   [](json::Writer& w) { w.Field("prompt", "write file"); });
+                   [](json::Writer& w) { w.Field("prompt", "run bash"); });
     REQUIRE(ParseJson(c1.WaitResponse("p1")).GetBool("success") == true);
+    auto out_line = c1.ReadUntil([](pike::json::View root) {
+      if (root.GetString("type") != "event" ||
+          root.GetString("event") != "patch") {
+        return false;
+      }
+      const auto p = root.Find("patch");
+      return p.IsObject() && p.GetString("kind") == "tool_output_delta" &&
+             p.GetString("text").value_or("").contains("http-started");
+    });
+    REQUIRE(out_line.has_value());
+    c1.SendRequest("int1", "interrupt_run");
+    REQUIRE(ParseJson(c1.WaitResponse("int1")).GetBool("success") == true);
+    (void)c1.WaitPatch("run_finished");
+
+    // Prompt 2: inspects interrupted bash in HTTP POST #1, then runs write.
+    c1.SendRequest("p2", "submit_prompt",
+                   [](json::Writer& w) { w.Field("prompt", "write file"); });
+    REQUIRE(ParseJson(c1.WaitResponse("p2")).GetBool("success") == true);
     (void)c1.WaitPatch("run_finished");
     c1.Close();
   }
 
-  // Simulate process death after assistant tool call commit before tool_result.
+  // Real HTTP request #1 must carry both "Command aborted" and unknown-effect
+  // uncertainty for the interrupted bash call.
+  REQUIRE(post_bodies.size() == 3U);
+  {
+    const auto req1 = ParseJson(post_bodies[1]);
+    const auto int_msg = FindToolMessageInCapture(req1, "c_http_int");
+    REQUIRE(int_msg.has_value());
+    const std::string_view content = int_msg->GetString("content").value_or("");
+    CHECK(content.contains("Command aborted"));
+    CHECK(content.contains("may have taken effect"));
+  }
+
+  // Simulate process death after assistant tool call commit before c_http_w's
+  // tool_result line.
   const std::string whole = ReadFileToString(session_locator).value_or("");
-  const std::size_t tr_pos = whole.find(R"("type":"tool_result")");
+  const std::size_t tr_pos = whole.find(R"("tool_call_id":"c_http_w")");
   REQUIRE(tr_pos != std::string::npos);
   WriteFile(session_locator, whole.substr(0, whole.rfind('\n', tr_pos) + 1U));
 
@@ -392,15 +395,15 @@ TEST_CASE(
     REQUIRE(ParseJson(c2.WaitResponse("init2")).GetBool("success") == true);
     (void)c2.WaitEvent("snapshot");
 
-    c2.SendRequest("p2", "submit_prompt",
+    c2.SendRequest("p3", "submit_prompt",
                    [](json::Writer& w) { w.Field("prompt", "recover"); });
-    REQUIRE(ParseJson(c2.WaitResponse("p2")).GetBool("success") == true);
+    REQUIRE(ParseJson(c2.WaitResponse("p3")).GetBool("success") == true);
     (void)c2.WaitPatch("run_finished");
     c2.Close();
   }
 
-  REQUIRE(post_bodies.size() == 3U);
-  const auto req_json = ParseJson(post_bodies[2]);
+  REQUIRE(post_bodies.size() == 4U);
+  const auto req_json = ParseJson(post_bodies[3]);
   const auto tool_msg = FindToolMessageInCapture(req_json, "c_http_w");
   REQUIRE(tool_msg.has_value());
   const std::string_view content = tool_msg->GetString("content").value_or("");

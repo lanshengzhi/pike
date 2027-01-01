@@ -72,7 +72,7 @@ static_assert(pike::json::IsValidWireStruct<NestedBashResultWire>());
 
 ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
                                    pike::Result<DynamicToolResult> res,
-                                   bool is_read_only) {
+                                   bool is_mcp_tool, bool is_read_only) {
   if (!res.has_value()) {
     return res.error().code == pike::ErrorCode::kCancelled
                ? CancelledOutcome(req, ToolEffect::kUnknown)
@@ -80,9 +80,12 @@ ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
                                      ToolEffect::kUnknown);
   }
   const ToolEffect eff = res->effect.value_or(
-      res->is_error ? ToolEffect::kUnknown
-                    : (is_read_only ? ToolEffect::kDefinitelyNoEffect
-                                    : ToolEffect::kTookEffect));
+      res->is_error
+          ? ToolEffect::kUnknown
+          : (is_mcp_tool ? (is_read_only ? ToolEffect::kUnknown
+                                         : ToolEffect::kTookEffect)
+                         : (is_read_only ? ToolEffect::kDefinitelyNoEffect
+                                         : ToolEffect::kTookEffect)));
   ToolOutcome out =
       res->is_error ? detail::FailOutcome(
                           req,
@@ -461,7 +464,8 @@ pike::Task<ToolOutcome> RunBashForScript(pike::WeakHandle<ImplT> owner,
             ImplT* cur = owner.Get();
             if (cur == nullptr) {
               if (done) {
-                done(bash_kernel::BashOutcome{.stop = bash_kernel::Aborted{}});
+                done(pike::Fail(pike::ErrorCode::kCancelled,
+                                "Operation aborted"));
               }
               return {};
             }
@@ -558,11 +562,9 @@ pike::Task<ToolOutcome> RunMultiFileWork(
   ToolOutcome out = std::move(done->outcome);
   if (is_read_only) {
     out.effect = ToolEffect::kDefinitelyNoEffect;
-  } else if (out.success) {
-    out.effect = had_observed ? ToolEffect::kTookEffect
-                              : ToolEffect::kDefinitelyNoEffect;
   } else {
-    out.effect = ToolEffect::kUnknown;
+    out.effect = (out.success && had_observed) ? ToolEffect::kTookEffect
+                                               : ToolEffect::kUnknown;
   }
   co_return out;
 }
@@ -1089,6 +1091,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
   }
   if (call.dynamic) {
     const auto* dyn = call.dynamic.get();
+    const bool is_mcp_tool = dyn->mcp_server.has_value();
     const bool is_read_only = dyn->read_only;
     auto start_fn = dyn->start;
     const ToolCallRequest req = call.request;
@@ -1098,16 +1101,16 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
             : nullptr;
     co_return co_await AwaitAsyncTool(
         req,
-        [start_fn = std::move(start_fn), req,
+        [start_fn = std::move(start_fn), req, is_mcp_tool,
          is_read_only](SingleToolCallback done) mutable -> pike::AsyncOp {
-          return start_fn(req,
-                          [req, is_read_only, done = std::move(done)](
-                              pike::Result<DynamicToolResult> res) mutable {
-                            if (done) {
-                              done(DynamicResultToOutcome(req, std::move(res),
-                                                          is_read_only));
-                            }
-                          });
+          return start_fn(
+              req, [req, is_mcp_tool, is_read_only, done = std::move(done)](
+                       pike::Result<DynamicToolResult> res) mutable {
+                if (done) {
+                  done(DynamicResultToOutcome(req, std::move(res), is_mcp_tool,
+                                              is_read_only));
+                }
+              });
         },
         std::move(token), pike::AsyncCancelMode::kImmediate,
         ToolEffect::kUnknown);
@@ -1185,10 +1188,12 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
             return detail::ExecuteEdit(req, args, target, max_read);
           },
           ToolEffect::kUnknown);
-      out.effect = out.success ? ToolEffect::kTookEffect
-                               : (out.error.code == pike::ErrorCode::kCancelled
-                                      ? ToolEffect::kUnknown
-                                      : ToolEffect::kDefinitelyNoEffect);
+      out.effect = out.success
+                       ? ToolEffect::kTookEffect
+                       : ((out.error.code == pike::ErrorCode::kCancelled ||
+                           out.error.code == pike::ErrorCode::kIoError)
+                              ? ToolEffect::kUnknown
+                              : ToolEffect::kDefinitelyNoEffect);
       RecordOrDeferWrittenFile(owner, call.resolved_path, out.success,
                                deferred_observed);
       co_return out;

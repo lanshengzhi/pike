@@ -446,8 +446,8 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
                   }
                 }
                 if (!appended) {
-                  msg.content_blocks.push_back(pike::ai::TextBlock{
-                      .text = std::string{kUnknownEffectNote}});
+                  msg.content_blocks.push_back(
+                      pike::ai::TextBlock{.text = msg.content});
                 }
               }
             }
@@ -1291,7 +1291,8 @@ std::string RenderRecord(const ConversationRecord& record,
             }
             text =
                 "Tool result " + v.tool_name +
-                (v.success ? " (ok): " : " (error): ") +
+                (v.success ? " (ok, effect=" : " (error, effect=") +
+                std::string{pike::ai::ToolEffectName(v.effect)} + "): " +
                 TruncateToolResultForSummary(v.content, max_tool_result_bytes);
             if (!v.success && !v.error_message.empty()) {
               text += "\nError[" + v.error_code + "]: " + v.error_message;
@@ -2594,7 +2595,8 @@ ObservationMaskingResult MaskStaleToolOutputs(
 
   for (std::size_t i = 0; i < cutoff; ++i) {
     const pike::ai::ModelMessage& msg = request.messages[i];
-    if (msg.role != pike::ai::MessageRole::kTool) {
+    if (msg.role != pike::ai::MessageRole::kTool ||
+        msg.tool_effect == pike::ai::ToolEffect::kUnknown) {
       continue;
     }
 

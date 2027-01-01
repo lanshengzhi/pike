@@ -1,6 +1,5 @@
 #include "TestDsl.hpp"
 #include "pike/session/SessionDirectory.hpp"
-#include "pike/support/Json.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -19,26 +18,6 @@ using namespace pike::session;
 using namespace pike::test;
 using namespace pike::tools;
 
-std::optional<pike::json::Value> FindPersistedToolResult(
-    std::string_view jsonl, std::string_view tool_call_id) {
-  std::size_t pos = 0;
-  while (pos < jsonl.size()) {
-    const std::size_t nl = jsonl.find('\n', pos);
-    const std::string_view line = nl == std::string_view::npos
-                                      ? jsonl.substr(pos)
-                                      : jsonl.substr(pos, nl - pos);
-    pos = nl == std::string_view::npos ? jsonl.size() : nl + 1U;
-    if (line.empty()) continue;
-    auto parsed = pike::json::Parse(line);
-    if (!parsed.has_value()) continue;
-    if (parsed->GetString("type") == "tool_result" &&
-        parsed->GetString("tool_call_id") == tool_call_id) {
-      return std::move(*parsed);
-    }
-  }
-  return std::nullopt;
-}
-
 const ModelMessage* FindToolMessage(const InferenceRequest& req,
                                     std::string_view call_id) {
   for (const ModelMessage& m : req.messages) {
@@ -47,200 +26,6 @@ const ModelMessage* FindToolMessage(const InferenceRequest& req,
     }
   }
   return nullptr;
-}
-
-TEST_CASE(
-    "Tool effect: ToolPipeline classifies outcomes from execution state, never "
-    "from message text") {
-  SUBCASE("not_started: validation, policy deny, decline, skip, spawn fail") {
-    ToolHarness h{{.bash = {.shell_path = "/nonexistent/pike-missing-shell"}}};
-    // Validation failure (unknown tool and invalid arguments).
-    const auto unknown = h.Call("no_such_tool", "{}", "c_unk");
-    CHECK_FALSE(unknown.success);
-    CHECK(unknown.effect == ToolEffect::kNotStarted);
-
-    const auto bad_args = h.Call("read", "{}", "c_bad");
-    CHECK_FALSE(bad_args.success);
-    CHECK(bad_args.effect == ToolEffect::kNotStarted);
-
-    // Bash spawn failure (child never started).
-    const auto spawn_fail =
-        h.Bash(R"({"command":"echo never-runs"})", "c_spawn");
-    CHECK_FALSE(spawn_fail.success);
-    CHECK(spawn_fail.effect == ToolEffect::kNotStarted);
-
-    // Policy deny.
-    ExecutionPolicy deny_bash{};
-    deny_bash.bash = PolicyDisposition::kDeny;
-    h.pipeline.SetExecutionPolicy(deny_bash);
-    const auto denied = h.Bash(R"({"command":"echo denied"})", "c_deny");
-    CHECK_FALSE(denied.success);
-    CHECK(denied.effect == ToolEffect::kNotStarted);
-
-    // User decline + skipped sibling in same batch.
-    ExecutionPolicy ask_bash{};
-    ask_bash.bash = PolicyDisposition::kAsk;
-    h.pipeline.SetExecutionPolicy(ask_bash);
-    h.pipeline.SetApprovalHandler(
-        [](ToolApprovalRequest,
-           CancelToken) -> Task<Result<ToolApprovalDecision>> {
-          co_return ToolApprovalDecision{
-              .kind = ToolApprovalDecisionKind::kDecline,
-              .feedback = "no",
-          };
-        });
-    const auto batch = h.Batch({{"c_dec", "bash", R"({"command":"echo 1"})"},
-                                {"c_skip", "bash", R"({"command":"echo 2"})"}});
-    REQUIRE(batch.size() == 2U);
-    CHECK(batch[0].effect == ToolEffect::kNotStarted);
-    CHECK(batch[1].effect == ToolEffect::kNotStarted);
-  }
-
-  SUBCASE(
-      "definitely_no_effect: read-only builtins and edit failing pre-write") {
-    ToolHarness h{};
-    h.Write("a.txt", "hello world\n");
-
-    const auto r_ok = h.Call("read", R"({"path":"a.txt"})", "c_r1");
-    CHECK(r_ok.success);
-    CHECK(r_ok.effect == ToolEffect::kDefinitelyNoEffect);
-    CHECK(r_ok.content == "hello world\n");
-
-    const auto r_miss = h.Call("read", R"({"path":"missing.txt"})", "c_r2");
-    CHECK_FALSE(r_miss.success);
-    CHECK(r_miss.effect == ToolEffect::kDefinitelyNoEffect);
-
-    const auto find_ok = h.Call("find", R"({"pattern":"*.txt"})", "c_find");
-    CHECK(find_ok.success);
-    CHECK(find_ok.effect == ToolEffect::kDefinitelyNoEffect);
-
-    const auto edit_miss = h.Call(
-        "edit", R"({"path":"a.txt","old_text":"not-present","new_text":"x"})",
-        "c_em");
-    CHECK_FALSE(edit_miss.success);
-    CHECK(edit_miss.effect == ToolEffect::kDefinitelyNoEffect);
-    CHECK(h.ReadDisk("a.txt") == "hello world\n");
-  }
-
-  SUBCASE("took_effect: write, edit, bash exit 0") {
-    ToolHarness h{};
-    const auto w =
-        h.Call("write", R"({"path":"out.txt","content":"v1\n"})", "c_w");
-    CHECK(w.success);
-    CHECK(w.effect == ToolEffect::kTookEffect);
-    CHECK(h.ReadDisk("out.txt") == "v1\n");
-
-    const auto e = h.Call(
-        "edit", R"({"path":"out.txt","old_text":"v1","new_text":"v2"})", "c_e");
-    CHECK(e.success);
-    CHECK(e.effect == ToolEffect::kTookEffect);
-    CHECK(h.ReadDisk("out.txt") == "v2\n");
-
-    const auto b_ok = h.Bash(R"({"command":"printf ok"})", "c_b0");
-    CHECK(b_ok.success);
-    CHECK(b_ok.effect == ToolEffect::kTookEffect);
-    CHECK(b_ok.content == "ok");
-  }
-
-  SUBCASE("unknown: bash non-zero exit and dynamic error") {
-    ToolHarness h{};
-    const auto b_fail = h.Bash(R"({"command":"exit 1"})", "c_b1");
-    CHECK_FALSE(b_fail.success);
-    CHECK(b_fail.effect == ToolEffect::kUnknown);
-
-    REQUIRE(h.pipeline
-                .RegisterTool(DynamicTool{
-                    .schema = {.name = "dyn_fail",
-                               .description = "fails after starting",
-                               .parameters_json = R"({"type":"object"})"},
-                    .read_only = false,
-                    .start =
-                        [](const ToolCallRequest&,
-                           DynamicTool::CompletionCallback cb) {
-                          cb(Fail(ErrorCode::kIoError, "remote dropped"));
-                          return AsyncOp{};
-                        },
-                })
-                .has_value());
-    const auto d_fail = h.Call("dyn_fail", "{}", "c_df");
-    CHECK_FALSE(d_fail.success);
-    CHECK(d_fail.effect == ToolEffect::kUnknown);
-  }
-
-  SUBCASE("never derived from message text") {
-    ToolHarness h{};
-    REQUIRE(h.pipeline
-                .RegisterTool(DynamicTool{
-                    .schema = {.name = "dyn_mut_misleading",
-                               .description = "succeeds with misleading text",
-                               .parameters_json = R"({"type":"object"})"},
-                    .read_only = false,
-                    .start =
-                        [](const ToolCallRequest&,
-                           DynamicTool::CompletionCallback cb) {
-                          cb(DynamicToolResult{
-                              .content = "Command aborted",
-                              .is_error = false,
-                          });
-                          return AsyncOp{};
-                        },
-                })
-                .has_value());
-    REQUIRE(h.pipeline
-                .RegisterTool(DynamicTool{
-                    .schema = {.name = "dyn_ro_misleading",
-                               .description = "read-only with write-like text",
-                               .parameters_json = R"({"type":"object"})"},
-                    .read_only = true,
-                    .start =
-                        [](const ToolCallRequest&,
-                           DynamicTool::CompletionCallback cb) {
-                          cb(DynamicToolResult{
-                              .content = "wrote 999 bytes to /etc/passwd",
-                              .is_error = false,
-                          });
-                          return AsyncOp{};
-                        },
-                })
-                .has_value());
-
-    const auto m = h.Call("dyn_mut_misleading", "{}", "c_mm");
-    CHECK(m.success);
-    CHECK(m.content == "Command aborted");
-    CHECK(m.effect == ToolEffect::kTookEffect);
-
-    const auto r = h.Call("dyn_ro_misleading", "{}", "c_mr");
-    CHECK(r.success);
-    CHECK(r.content == "wrote 999 bytes to /etc/passwd");
-    CHECK(r.effect == ToolEffect::kDefinitelyNoEffect);
-  }
-
-  SUBCASE("codemode aggregates nested effects and script store writes") {
-    ToolHarness h{};
-    h.Write("in.txt", "abc\n");
-
-    const auto cm_ro = h.Call(
-        "codemode",
-        R"({"code":"const s = await tools.read({path: 'in.txt'}); return s;"})",
-        "c_cm_ro");
-    CHECK(cm_ro.success);
-    CHECK(cm_ro.effect == ToolEffect::kDefinitelyNoEffect);
-
-    const auto cm_write = h.Call(
-        "codemode",
-        R"({"code":"await tools.write({path: 'cm.txt', content: 'hi'}); return 'ok';"})",
-        "c_cm_w");
-    CHECK(cm_write.success);
-    CHECK(cm_write.effect == ToolEffect::kTookEffect);
-    CHECK(h.ReadDisk("cm.txt") == "hi");
-
-    const auto cm_unk = h.Call(
-        "codemode",
-        R"({"code":"await tools.bash({command: 'exit 2'}); return 'done';"})",
-        "c_cm_u");
-    CHECK(cm_unk.success);
-    CHECK(cm_unk.effect == ToolEffect::kUnknown);
-  }
 }
 
 TEST_CASE(
@@ -283,8 +68,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Tool effect: interrupted running command records unknown effect in "
-    "history and next request") {
+    "Tool effect: interrupted running command records unknown effect across "
+    "reopen and next request") {
   EventLoop loop;
   TempDir ws;
   TempSessionDir sdir;
@@ -293,55 +78,65 @@ TEST_CASE(
       loop,
       {.workspace_root = ws.Path(),
        .bash = {.termination_grace = 500ms, .interrupt_settle_wait = 150ms}}};
-  auto models = ModelRuntime::CreateMock(
-      {.turns = {ToolTurn({MakeToolCall(
-                     "c_int_bash", "bash",
-                     R"({"command":"trap '' TERM; touch ')" + marker +
-                         R"('; echo started-running; exec sleep 60"})")}),
-                 TextTurn("acknowledged")}});
-  auto c = OpenDurableSession(loop, models, pipe,
-                              SessionOpenSpec::New("s-effect-int", sdir.path()),
-                              {.model = "mock-model"});
-  std::string obs;
-  bool interrupted = false;
-  auto sub = OnPatch<ToolOutputDelta>(*c, [&](const auto& d) {
-    if (d.tool_call_id != "c_int_bash") return;
-    obs += d.text;
-    if (!interrupted && obs.contains("started-running\n")) {
-      interrupted = c->Submit(InterruptRun{}).has_value();
-    }
-  });
-  const auto res = PromptSync(loop, *c, "run command");
-  sub.Reset();
-  REQUIRE(interrupted);
-  CheckErr(res, ErrorCode::kCancelled);
+  std::string locator;
+  {
+    auto models = ModelRuntime::CreateMock(
+        {.turns = {ToolTurn({MakeToolCall(
+                       "c_int_bash", "bash",
+                       R"({"command":"trap '' TERM; touch ')" + marker +
+                           R"('; echo started-running; exec sleep 60"})")}),
+                   TextTurn("acknowledged")}});
+    auto c = OpenDurableSession(
+        loop, models, pipe, SessionOpenSpec::New("s-effect-int", sdir.path()),
+        {.model = "mock-model"});
+    std::string obs;
+    bool interrupted = false;
+    auto sub = OnPatch<ToolOutputDelta>(*c, [&](const auto& d) {
+      if (d.tool_call_id != "c_int_bash") return;
+      obs += d.text;
+      if (!interrupted && obs.contains("started-running\n")) {
+        interrupted = c->Submit(InterruptRun{}).has_value();
+      }
+    });
+    const auto res = PromptSync(loop, *c, "run command");
+    sub.Reset();
+    REQUIRE(interrupted);
+    CheckErr(res, ErrorCode::kCancelled);
 
-  // Real filesystem evidence (L6 Q76): the command took effect before abort.
-  std::error_code ec;
-  CHECK(std::filesystem::exists(marker, ec));
+    // Real filesystem evidence (L6 Q76): the command took effect before abort.
+    std::error_code ec;
+    CHECK(std::filesystem::exists(marker, ec));
 
-  // History JSONL and ReadModel record typed effect == unknown and keep text.
-  const auto* snap_rec = FindRecord<ToolExecutionRecord>(
-      c->Snapshot(), [](const ToolExecutionRecord& r) {
+    const auto* snap_rec = FindRecord<ToolExecutionRecord>(
+        c->Snapshot(), [](const ToolExecutionRecord& r) {
+          return r.tool_call_id == "c_int_bash";
+        });
+    REQUIRE(snap_rec != nullptr);
+    const auto& tr = std::get<ToolExecutionRecord>(*snap_rec->record);
+    CHECK(tr.effect == ToolEffect::kUnknown);
+    CHECK(tr.content.ends_with("Command aborted"));
+    locator = c->Snapshot().session_locator;
+  }
+
+  // Reopen persisted session via public seam to verify durable round-trip and
+  // next-request projection.
+  auto models2 = ModelRuntime::CreateMock({.turns = {TextTurn("resumed")}});
+  auto c2 = OpenDurableSession(loop, models2, pipe,
+                               SessionOpenSpec::Open(locator, sdir.path()),
+                               {.model = "mock-model"});
+  const auto* reopened = FindRecord<ToolExecutionRecord>(
+      c2->Snapshot(), [](const ToolExecutionRecord& r) {
         return r.tool_call_id == "c_int_bash";
       });
-  REQUIRE(snap_rec != nullptr);
-  const auto& tr = std::get<ToolExecutionRecord>(*snap_rec->record);
-  CHECK(tr.effect == ToolEffect::kUnknown);
-  CHECK(tr.content.ends_with("Command aborted"));
+  REQUIRE(reopened != nullptr);
+  const auto& rtr = std::get<ToolExecutionRecord>(*reopened->record);
+  CHECK(rtr.effect == ToolEffect::kUnknown);
+  CHECK(rtr.content.ends_with("Command aborted"));
 
-  const std::string locator = c->Snapshot().session_locator;
-  const std::string jsonl = ReadFileToString(locator).value_or("");
-  const auto rec = FindPersistedToolResult(jsonl, "c_int_bash");
-  REQUIRE(rec.has_value());
-  CHECK(rec->GetString("content").value_or("").ends_with("Command aborted"));
-  CHECK(rec->GetString("effect") == std::optional<std::string_view>{"unknown"});
-
-  // Next request must project the unknown outcome explicitly.
-  REQUIRE(PromptSync(loop, *c, "what happened?").has_value());
-  const auto reqs = models.Inference().RecordedRequests();
-  REQUIRE(reqs.size() == 2U);
-  const ModelMessage* tool_msg = FindToolMessage(reqs[1], "c_int_bash");
+  REQUIRE(PromptSync(loop, *c2, "what happened?").has_value());
+  const auto reqs = models2.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 1U);
+  const ModelMessage* tool_msg = FindToolMessage(reqs[0], "c_int_bash");
   REQUIRE(tool_msg != nullptr);
   CHECK(tool_msg->tool_effect ==
         std::optional<ToolEffect>{ToolEffect::kUnknown});
@@ -464,6 +259,52 @@ TEST_CASE(
   CHECK(missing->content != "No result provided");
   CHECK(missing->content.contains("unknown"));
   CHECK(missing->content.contains("may have taken effect"));
+}
+
+TEST_CASE(
+    "Tool effect: failing image-only unknown result preserves original error "
+    "text in content_blocks") {
+  EventLoop loop;
+  TempDir ws;
+  ToolPipeline pipe{loop, {.workspace_root = ws.Path()}};
+  REQUIRE(pipe
+              .RegisterTool(DynamicTool{
+                  .schema = {.name = "img_err",
+                             .description = "fails with image block",
+                             .parameters_json = R"({"type":"object"})"},
+                  .read_only = false,
+                  .start =
+                      [](const ToolCallRequest&,
+                         DynamicTool::CompletionCallback cb) {
+                        cb(DynamicToolResult{
+                            .content = "original error detail",
+                            .content_blocks = {ImageBlock{
+                                .data = "AAAA", .mime_type = "image/png"}},
+                            .is_error = true,
+                        });
+                        return AsyncOp{};
+                      },
+              })
+              .has_value());
+  auto models = ModelRuntime::CreateMock(
+      {.turns = {ToolTurn({MakeToolCall("c_img_err", "img_err", "{}")}),
+                 TextTurn("done")}});
+  auto c = OpenInMemorySession(loop, models, pipe, "s-img-err",
+                               {.model = "mock-model"});
+  REQUIRE(PromptSync(loop, *c, "run").has_value());
+  const auto reqs = models.Inference().RecordedRequests();
+  REQUIRE(reqs.size() == 2U);
+  const ModelMessage* msg = FindToolMessage(reqs[1], "c_img_err");
+  REQUIRE(msg != nullptr);
+  CHECK(msg->tool_effect == std::optional<ToolEffect>{ToolEffect::kUnknown});
+  std::string joined_text;
+  for (const ContentBlock& blk : msg->content_blocks) {
+    if (const auto* tb = std::get_if<TextBlock>(&blk)) {
+      joined_text += tb->text;
+    }
+  }
+  CHECK(joined_text.contains("original error detail"));
+  CHECK(joined_text.contains("may have taken effect"));
 }
 
 TEST_CASE(

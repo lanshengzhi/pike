@@ -95,6 +95,7 @@ struct ScriptRunResult {
   std::vector<NestedCallSummary> calls{};
   std::map<std::string, std::optional<std::string>> store_writes{};
   bool declined_by_user{false};
+  bool spawn_failed{false};
 };
 
 struct RenderOptions {
@@ -956,18 +957,18 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
     }
   }
 
-  pike::ai::ToolEffect script_effect =
-      committed_store_writes.empty() ? pike::ai::ToolEffect::kDefinitelyNoEffect
-                                     : pike::ai::ToolEffect::kTookEffect;
+  using pike::ai::ToolEffect;
+  ToolEffect script_effect =
+      result.spawn_failed
+          ? ToolEffect::kNotStarted
+          : (committed_store_writes.empty() ? ToolEffect::kDefinitelyNoEffect
+                                            : ToolEffect::kTookEffect);
   for (const NestedCallSummary& c : result.calls) {
-    if (c.status == NestedCallStatus::kRunning ||
-        c.effect == pike::ai::ToolEffect::kUnknown) {
-      script_effect = pike::ai::ToolEffect::kUnknown;
+    if (c.effect == ToolEffect::kUnknown) {
+      script_effect = c.effect;
       break;
     }
-    if (c.effect == pike::ai::ToolEffect::kTookEffect) {
-      script_effect = pike::ai::ToolEffect::kTookEffect;
-    }
+    if (c.effect == ToolEffect::kTookEffect) script_effect = c.effect;
   }
 
   return ToolOutcome{
@@ -1191,6 +1192,7 @@ struct CodemodeExecutor::RunSession
         NestedCallSummary& s = result.calls[it->second];
         if (s.status != NestedCallStatus::kCancelled) {
           s.status = NestedCallStatus::kCancelled;
+          s.effect = pike::ai::ToolEffect::kNotStarted;
           if (!s.duration_ms.has_value()) s.duration_ms = 0U;
           changed = true;
         }
@@ -1327,6 +1329,7 @@ struct CodemodeExecutor::RunSession
              "Script execution timed out after " +
                  std::to_string(result.effective_timeout_ms) + "ms");
     } else if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+      result.spawn_failed = true;
       Finish(ScriptStop::kWorkerFailed,
              outcome.SpawnError("failed to spawn codemode worker").message);
     } else {
@@ -2128,6 +2131,7 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
         });
 
     if (!spawned.has_value()) {
+      session->result.spawn_failed = true;
       session->Finish(
           ScriptStop::kWorkerFailed,
           "failed to spawn codemode worker: " + spawned.error().message);

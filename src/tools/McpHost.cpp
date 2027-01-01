@@ -362,9 +362,11 @@ pike::AsyncOp StartListFanOutTool(
     else if (!next_cursor.empty())
       text += "\n\nNext cursor: " + next_cursor;
     for (const std::string& e : errors) text += "\n[error] " + e;
-    DynamicToolResult out{.content = std::move(text),
-                          .structured_json = w.Finish(),
-                          .effect = pike::ai::ToolEffect::kDefinitelyNoEffect};
+    DynamicToolResult out{
+        .content = std::move(text),
+        .structured_json = w.Finish(),
+        .effect = errors.empty() ? pike::ai::ToolEffect::kDefinitelyNoEffect
+                                 : pike::ai::ToolEffect::kUnknown};
     FinishMcpResult(out, for_server, for_tool, art_dir);
     co_return out;
   };
