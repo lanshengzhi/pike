@@ -182,15 +182,23 @@ void VerifyRequireRestarts(const std::string& jobs) {
   CHECK(pid4 == pid5);
   CHECK(pid4 != pid3);
 
-  // Runner removed the ended test's temporary directory and child processes.
+  // Runner removed the ended test's temporary directories (including read-only
+  // subdirs and explicit external dirs) and all descendant processes (including
+  // orphaned setsid() grandchildren).
   CHECK(state.count("temp_dir") == 1);
+  CHECK(state.count("ext_temp_dir") == 1);
   CHECK(state.count("child_pid") == 1);
+  CHECK(state.count("grandchild_pid") == 1);
   if (state.count("temp_dir") == 1)
     CHECK_FALSE(std::filesystem::exists(state.at("temp_dir")));
+  if (state.count("ext_temp_dir") == 1)
+    CHECK_FALSE(std::filesystem::exists(state.at("ext_temp_dir")));
   if (state.count("tmp_env") == 1)
     CHECK_FALSE(std::filesystem::exists(state.at("tmp_env")));
   if (state.count("child_pid") == 1)
     CHECK(ProcessTerminated(ReadLong(state.at("child_pid"))));
+  if (state.count("grandchild_pid") == 1)
+    CHECK(ProcessTerminated(ReadLong(state.at("grandchild_pid"))));
 }
 
 }  // namespace
@@ -236,11 +244,11 @@ TEST_CASE("Check script reports the same cases on a clean suite") {
             "PASS: pike_tests (3/3 test cases, 3/3 assertions)") !=
         std::string::npos);
 
-  CHECK(HasStatusLine(output, "passed", "runner fixture 01 before"));
-  CHECK(HasStatusLine(output, "passed", "runner fixture 04 after one"));
-  CHECK(HasStatusLine(output, "passed", "runner fixture 05 after two"));
-  CHECK_FALSE(HasStatusLine(output, "failed", "runner fixture"));
-  CHECK_FALSE(HasStatusLine(output, "not run", "runner fixture"));
+  // Clean suites stay quiet: no per-case status dump on stderr.
+  CHECK(run.outcome.stderr_data.find("Test case statuses:") ==
+        std::string::npos);
+  CHECK(run.outcome.stderr_data.find("passed: runner fixture") ==
+        std::string::npos);
 
   const std::string pid1 = run.Observe("case_01_pid");
   const std::string pid4 = run.Observe("case_04_pid");
@@ -248,4 +256,23 @@ TEST_CASE("Check script reports the same cases on a clean suite") {
   CHECK_FALSE(pid1.empty());
   CHECK(pid1 == pid4);
   CHECK(pid4 == pid5);
+}
+
+TEST_CASE("TempDir registers only paths outside PIKE_TEST_TMPDIR") {
+  TempDir root;
+  const std::string sidecar = root.Path() + "/cleanup-dirs";
+  ScopedEnv env_tmp("PIKE_TEST_TMPDIR", root.Path());
+  ScopedEnv env_cleanup("PIKE_TEST_CLEANUP_DIRS_FILE", sidecar);
+  ScopedEnv env_tmpdir("TMPDIR", root.Path());
+
+  std::string ext_path;
+  {
+    TempDir inside;
+    TempDir outside{"/var/tmp/pike-ext-reg-XXXXXX"};
+    REQUIRE_FALSE(inside.Path().empty());
+    REQUIRE_FALSE(outside.Path().empty());
+    ext_path = outside.Path();
+  }
+  const std::string recorded = ReadFileOrEmpty(sidecar);
+  CHECK(recorded == ext_path + "\n");
 }

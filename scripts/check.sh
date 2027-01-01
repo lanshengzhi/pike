@@ -211,12 +211,15 @@ if [[ "${run_lint}" == "1" ]]; then
   fi
 fi
 
-# Supervise non-query test processes. Each process runs in its own session with
-# a fresh PIKE_TEST_TMPDIR; when one exits before its window completes (a failed
-# REQUIRE exits with code 86 without unwinding, or a test crashes), kill any
-# remaining processes in its process group, remove its temp directory, and
-# rerun the uncompleted cases in a new process. Every selected case is reported
-# by name as passed, failed, or not run in <report_path>.
+# Supervise non-query test processes. Each test attempt runs under a dedicated
+# PR_SET_CHILD_SUBREAPER wrapper in its own session with a fresh PIKE_TEST_TMPDIR
+# and PIKE_TEST_CLEANUP_DIRS_FILE sidecar; when a process exits before its window
+# completes (a failed REQUIRE exits with code 86 without unwinding, or a test
+# crashes), kill its entire descendant tree (including setsid() grandchildren),
+# remove its temp directory (even read-only subdirs) and registered external temp
+# dirs, and rerun uncompleted cases in a new process. On failure, every selected
+# case is reported by name as passed, failed, or not run in <report_path>; clean
+# suites stay quiet on stderr.
 run_pike_tests_once() {
   local bin="$1" jobs="$2"
   shift 2
@@ -239,6 +242,103 @@ SHARD_BLOCK_FLAGS = {
     'aa', 'abort-after', 'ob', 'order-by', 'ni', 'no-intro', 'nv', 'no-version',
 }
 
+# Per-attempt subreaper wrapper: because parallel shards run concurrently inside
+# this process, each attempt needs its own PR_SET_CHILD_SUBREAPER parent so
+# waitpid/descendant cleanup never touches a sibling shard's processes.
+SUBREAPER_SCRIPT = r'''
+import ctypes, os, signal, subprocess, sys, time
+
+try:
+    ctypes.CDLL('libc.so.6').prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+except Exception:
+    pass
+
+cmd = sys.argv[1:]
+my_pid = os.getpid()
+my_pgrp = os.getpgrp()
+
+def descendants_of(root_pid):
+    children_by_ppid, pgrp_by_pid, state_by_pid = {}, {}, {}
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f'/proc/{pid}/stat', 'rb') as f:
+                data = f.read()
+        except OSError:
+            continue
+        rparen = data.rfind(b')')
+        if rparen < 0:
+            continue
+        fields = data[rparen + 2:].split()
+        if len(fields) < 3:
+            continue
+        try:
+            state = fields[0]
+            ppid = int(fields[1])
+            pgrp = int(fields[2])
+        except ValueError:
+            continue
+        children_by_ppid.setdefault(ppid, []).append(pid)
+        pgrp_by_pid[pid] = pgrp
+        state_by_pid[pid] = state
+    out, stack, seen = [], list(children_by_ppid.get(root_pid, ())), set()
+    while stack:
+        p = stack.pop()
+        if p in seen or p == root_pid:
+            continue
+        seen.add(p)
+        out.append((p, pgrp_by_pid.get(p, 0), state_by_pid.get(p, b'')))
+        stack.extend(children_by_ppid.get(p, ()))
+    return out
+
+def kill_tree(child_pid):
+    for _ in range(200):
+        try:
+            os.killpg(child_pid, signal.SIGKILL)
+        except OSError:
+            pass
+        live = False
+        for pid, pgrp, state in descendants_of(my_pid):
+            if state != b'Z':
+                live = True
+            if pgrp > 1 and pgrp != my_pgrp:
+                try:
+                    os.killpg(pgrp, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        reaped_all = False
+        while True:
+            try:
+                wpid, _ = os.waitpid(-1, os.WNOHANG)
+                if wpid == 0:
+                    break
+            except ChildProcessError:
+                reaped_all = True
+                break
+        if not live and reaped_all:
+            break
+        time.sleep(0.01)
+
+proc = subprocess.Popen(cmd, start_new_session=True)
+rc = 1
+try:
+    rc = proc.wait()
+finally:
+    kill_tree(proc.pid)
+
+sys.exit((128 + (-rc)) if rc < 0 else rc)
+'''
+
 def flag_name(arg):
     flag = arg.split('=', 1)[0]
     for prefix in ('--dt-', '-dt-', '--', '-'):
@@ -248,6 +348,9 @@ def flag_name(arg):
 
 def sharding_blocked(args):
     return any(flag_name(a) in SHARD_BLOCK_FLAGS for a in args)
+
+def strip_range_args(args):
+    return [a for a in args if flag_name(a) not in ('f', 'first', 'l', 'last')]
 
 def int_option(args, names, default):
     pattern = re.compile(r'^-+(?:dt-)?(?:' + '|'.join(names) + r')=(\d+)$')
@@ -278,6 +381,31 @@ def kill_group(pgid):
     except (ProcessLookupError, PermissionError):
         pass
 
+def rmtree_force(path):
+    if not path or not os.path.exists(path):
+        return
+
+    def handle_err(func, p, _exc):
+        try:
+            parent = os.path.dirname(p)
+            if parent:
+                os.chmod(parent, 0o700)
+            os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=handle_err)
+    else:
+        shutil.rmtree(path, onerror=handle_err)
+
+def cleanup_external_dirs(sidecar_path):
+    for raw in read_text(sidecar_path).splitlines():
+        target = raw.strip()
+        if target and os.path.isabs(target) and os.path.dirname(target) != target:
+            rmtree_force(target)
+
 def read_text(path):
     try:
         with open(path, encoding='utf-8', errors='replace') as f:
@@ -286,9 +414,14 @@ def read_text(path):
         return ''
 
 work_dir = tempfile.mkdtemp(prefix='pike-test-supervisor-')
+base_extra = strip_range_args(extra)
+user_first = max(1, int_option(extra, ('first', 'f'), 1))
+user_last = int_option(extra, ('last', 'l'), 0)
+abort_after = int_option(extra, ('abort-after', 'aa'), 0)
 
 def parse_journal(path):
     starts, ends, crashes, run_ended = [], {}, set(), False
+    end_failed_asserts, require_failed_asserts = {}, {}
     text = read_text(path)
     for raw in text.splitlines():
         parts = raw.split('\t')
@@ -296,58 +429,76 @@ def parse_journal(path):
         if kind == 'start' and len(parts) >= 3:
             starts.append((int(parts[1]), unescape_field(parts[2])))
         elif kind == 'end' and len(parts) >= 3:
-            ends[int(parts[1])] = (parts[2] == '1')
+            idx = int(parts[1])
+            ok = (parts[2] == '1')
+            ends[idx] = ok
+            if len(parts) >= 4:
+                end_failed_asserts[idx] = int(parts[3])
+            elif not ok:
+                end_failed_asserts[idx] = max(end_failed_asserts.get(idx, 0), 1)
+        elif kind == 'require_fail' and len(parts) >= 2:
+            idx = int(parts[1])
+            count = int(parts[2]) if len(parts) >= 3 else 1
+            require_failed_asserts[idx] = max(require_failed_asserts.get(idx, 0), count)
         elif kind == 'crash' and len(parts) >= 2:
             crashes.add(int(parts[1]))
         elif kind == 'run_end':
             run_ended = True
-    has_journal = bool(starts or ends or crashes or run_ended)
-    return starts, ends, crashes, run_ended, has_journal
+    has_journal = bool(starts or ends or crashes or run_ended or require_failed_asserts)
+    failed_asserts = 0
+    for idx in set(end_failed_asserts) | set(require_failed_asserts):
+        failed_asserts += max(end_failed_asserts.get(idx, 0), require_failed_asserts.get(idx, 0))
+    return starts, ends, crashes, run_ended, has_journal, failed_asserts
 
 def run_window(win_id, win_first, win_last, is_shard):
-    user_last = int_option(extra, ('last', 'l'), 0)
+    # doctest v2.5.3 defaults --rand-seed to 0, so --order-by=rand is already
+    # deterministic across resumed processes when base_extra preserves flags.
     last_bound = win_last if is_shard else (user_last if user_last > 0 else None)
     cursor = win_first
     completed, names, logs = {}, {}, []
-    no_progress, attempt_no = 0, 0
+    no_progress, attempt_no, total_failed_asserts = 0, 0, 0
     abnormal_seen, failed_seen, gave_up = False, False, False
     first_rc = 0
 
     while last_bound is None or cursor <= last_bound:
         if is_shard:
-            cmd = [bin_path, *extra, f'--first={cursor}', f'--last={win_last}']
+            cmd = [bin_path, *base_extra, f'--first={cursor}', f'--last={win_last}']
         elif attempt_no == 0:
             cmd = [bin_path, *extra]
         else:
-            cmd = [bin_path, *extra, f'--first={cursor}']
+            cmd = [bin_path, *base_extra, f'--first={cursor}']
             if last_bound is not None:
                 cmd.append(f'--last={last_bound}')
 
         stem = os.path.join(work_dir, f'attempt-{win_id}-{attempt_no}')
         journal_path = stem + '.tsv'
+        cleanup_dirs_path = stem + '.cleanup-dirs'
         out_path, err_path = stem + '.out', stem + '.err'
         proc_tmp = tempfile.mkdtemp(prefix='pike-test-proc-')
         env = dict(os.environ)
         env['PIKE_TEST_TMPDIR'] = proc_tmp
         env['PIKE_TEST_JOURNAL_FILE'] = journal_path
+        env['PIKE_TEST_CLEANUP_DIRS_FILE'] = cleanup_dirs_path
         env.pop('PIKE_TEST_CASE_LIST_FILE', None)
 
         proc = None
         try:
             with open(out_path, 'wb') as fout, open(err_path, 'wb') as ferr:
-                proc = subprocess.Popen(cmd, stdout=fout, stderr=ferr, env=env,
-                                        start_new_session=True)
+                proc = subprocess.Popen(
+                    [sys.executable, '-c', SUBREAPER_SCRIPT, *cmd],
+                    stdout=fout, stderr=ferr, env=env, start_new_session=True,
+                )
                 rc = proc.wait()
         finally:
-            if proc is not None and proc.returncode is None:
+            if proc is not None:
                 kill_group(proc.pid)
                 proc.wait()
-            elif proc is not None:
-                kill_group(proc.pid)
-            shutil.rmtree(proc_tmp, ignore_errors=True)
+            cleanup_external_dirs(cleanup_dirs_path)
+            rmtree_force(proc_tmp)
 
         out_text, err_text = read_text(out_path), read_text(err_path)
-        starts, ends, crashes, run_ended, has_journal = parse_journal(journal_path)
+        starts, ends, crashes, run_ended, has_journal, failed_asserts = parse_journal(journal_path)
+        total_failed_asserts += failed_asserts
         for idx, name in starts:
             names[idx] = name
         for idx, ok in ends.items():
@@ -372,6 +523,8 @@ def run_window(win_id, win_first, win_last, is_shard):
         if first_rc == 0:
             first_rc = rc if rc != 0 else 1
         logs.append(out_text + err_text)
+        if abort_after > 0 and total_failed_asserts >= abort_after:
+            break
         old_cursor = cursor
         while cursor in completed:
             cursor += 1
@@ -410,7 +563,7 @@ try:
                 [(i, first, last, True) for i, (first, last) in enumerate(ranges)],
             ))
     else:
-        results = [run_window(0, max(1, int_option(extra, ('first', 'f'), 1)), None, False)]
+        results = [run_window(0, user_first, None, False)]
 
     all_completed, all_names = {}, {}
     for res in results:
@@ -431,13 +584,15 @@ try:
         list_names = []
         list_file = os.path.join(work_dir, 'case-list.txt')
         list_tmp = tempfile.mkdtemp(prefix='pike-test-proc-')
+        list_cleanup = os.path.join(work_dir, 'case-list.cleanup-dirs')
         lenv = dict(os.environ)
         lenv['PIKE_TEST_TMPDIR'] = list_tmp
         lenv['PIKE_TEST_CASE_LIST_FILE'] = list_file
+        lenv['PIKE_TEST_CLEANUP_DIRS_FILE'] = list_cleanup
         lenv.pop('PIKE_TEST_JOURNAL_FILE', None)
         lp = None
         try:
-            lp = subprocess.Popen([bin_path, *extra, '--dt-list-test-cases'], env=lenv,
+            lp = subprocess.Popen([bin_path, *base_extra, '--dt-list-test-cases'], env=lenv,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                   start_new_session=True)
             lp.wait(timeout=60)
@@ -449,21 +604,22 @@ try:
             if lp is not None:
                 kill_group(lp.pid)
                 lp.wait()
-            shutil.rmtree(list_tmp, ignore_errors=True)
+            cleanup_external_dirs(list_cleanup)
+            rmtree_force(list_tmp)
         if os.path.exists(list_file):
             list_names = [unescape_field(line) for line in read_text(list_file).splitlines()]
-        max_idx = max([0, len(list_names), *all_completed.keys()])
-        for i in range(1, max_idx + 1):
+        max_completed = max([0, *all_completed.keys()])
+        if user_last > 0:
+            report_last = min(len(list_names), user_last) if list_names else max(user_last, max_completed)
+        else:
+            report_last = max(len(list_names), max_completed)
+        for i in range(user_first, report_last + 1):
             name = list_names[i - 1] if i <= len(list_names) else all_names.get(i, f'case {i}')
             if i in all_completed:
                 status = 'passed' if all_completed[i] else 'failed'
             else:
                 status = 'not run'
             report_lines.append(f'{status}: {name}')
-    elif all_names:
-        for i in sorted(all_names):
-            status = 'passed' if all_completed.get(i, False) else 'failed'
-            report_lines.append(f'{status}: {all_names[i]}')
 
     if report_lines:
         passed_n = sum(1 for line in report_lines if line.startswith('passed: '))
@@ -474,7 +630,7 @@ try:
         if report_lines:
             f.write('\n'.join(report_lines) + '\n')
 finally:
-    shutil.rmtree(work_dir, ignore_errors=True)
+    rmtree_force(work_dir)
 
 sys.exit(overall_rc)
 PY
@@ -561,5 +717,4 @@ summary="PASS: pike_tests (${tc_passed}/${tc_total} test cases, ${as_passed}/${a
 summary+="${filter_label}"
 printf '%s\n' "${summary}"
 for note in "${notes[@]}"; do printf '%s\n' "${note}"; done
-print_cases_report
 exit 0

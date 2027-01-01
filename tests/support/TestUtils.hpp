@@ -10,14 +10,35 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unistd.h>
 #include <utility>
 
 namespace pike::test {
+
+inline void RegisterExternalTempDir(const std::string& path) {
+  const char* cleanup_file = std::getenv("PIKE_TEST_CLEANUP_DIRS_FILE");
+  if (cleanup_file == nullptr || *cleanup_file == '\0' || path.empty()) return;
+  if (const char* root_env = std::getenv("PIKE_TEST_TMPDIR");
+      root_env != nullptr && *root_env != '\0') {
+    const std::string_view root{root_env};
+    if (path == root || (path.size() > root.size() && path.starts_with(root) &&
+                         path[root.size()] == '/')) {
+      return;
+    }
+  }
+  const int fd =
+      ::open(cleanup_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  const std::string line = path + "\n";
+  (void)::write(fd, line.data(), line.size());
+  ::close(fd);
+}
 
 class TempDir {
  public:
@@ -27,7 +48,10 @@ class TempDir {
       pattern = std::string{base != nullptr && *base != '\0' ? base : "/tmp"} +
                 "/pike-test-XXXXXX";
     }
-    if (const char* p = ::mkdtemp(pattern.data())) path_ = p;
+    if (const char* p = ::mkdtemp(pattern.data())) {
+      path_ = p;
+      RegisterExternalTempDir(path_);
+    }
   }
   ~TempDir() {
     if (!path_.empty()) {

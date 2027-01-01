@@ -10,8 +10,11 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -60,6 +63,32 @@ TEST_CASE("runner fixture 03 require") {
     base = tmp;
   std::string pattern = base + "/fixture-leaked-tmp-XXXXXX";
   const char* made = ::mkdtemp(pattern.data());
+  if (made != nullptr) {
+    const std::string ro_dir = std::string(made) + "/ro-subdir";
+    if (::mkdir(ro_dir.c_str(), 0700) == 0) {
+      const std::string ro_file = ro_dir + "/locked.txt";
+      if (std::FILE* rf = std::fopen(ro_file.c_str(), "wb")) {
+        std::fputs("locked", rf);
+        std::fclose(rf);
+      }
+      ::chmod(ro_dir.c_str(), 0500);
+    }
+  }
+
+  std::string ext_pattern = "/var/tmp/pike-fixture-ext-XXXXXX";
+  const char* ext_made = ::mkdtemp(ext_pattern.data());
+  if (ext_made != nullptr) {
+    if (const char* cleanup_file = std::getenv("PIKE_TEST_CLEANUP_DIRS_FILE");
+        cleanup_file != nullptr && *cleanup_file != '\0') {
+      const int cfd =
+          ::open(cleanup_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+      if (cfd >= 0) {
+        const std::string line = std::string(ext_made) + "\n";
+        (void)::write(cfd, line.data(), line.size());
+        ::close(cfd);
+      }
+    }
+  }
 
   ::pid_t child = ::fork();
   if (child == 0) {
@@ -67,11 +96,43 @@ TEST_CASE("runner fixture 03 require") {
     _exit(127);
   }
 
+  // Spawn an orphaned grandchild in its own session (setsid) so bare killpg
+  // on the test process group cannot reach it.
+  long long grandchild_pid = 0;
+  int pfd[2]{-1, -1};
+  if (::pipe(pfd) == 0) {
+    const ::pid_t mid = ::fork();
+    if (mid == 0) {
+      ::close(pfd[0]);
+      const ::pid_t gc = ::fork();
+      if (gc == 0) {
+        ::close(pfd[1]);
+        ::setsid();
+        ::execl("/bin/sleep", "sleep", "300", static_cast<char*>(nullptr));
+        _exit(127);
+      }
+      const std::string gc_str =
+          std::to_string(static_cast<long long>(gc)) + "\n";
+      (void)::write(pfd[1], gc_str.data(), gc_str.size());
+      ::close(pfd[1]);
+      _exit(0);
+    }
+    ::close(pfd[1]);
+    char buf[64]{};
+    const ssize_t n = ::read(pfd[0], buf, sizeof(buf) - 1);
+    ::close(pfd[0]);
+    (void)::waitpid(mid, nullptr, 0);
+    if (n > 0) grandchild_pid = std::strtoll(buf, nullptr, 10);
+  }
+
   const int two_plus_two = 2 + 2;
-  std::string state = "temp_dir=" + std::string(made != nullptr ? made : "") +
-                      "\n" + "tmp_env=" + base + "\n" + "child_pid=" +
-                      std::to_string(static_cast<long long>(child)) + "\n" +
-                      "require_file=" + __FILE__ + "\n";
+  std::string state =
+      "temp_dir=" + std::string(made != nullptr ? made : "") + "\n" +
+      "ext_temp_dir=" + std::string(ext_made != nullptr ? ext_made : "") +
+      "\n" + "tmp_env=" + base + "\n" +
+      "child_pid=" + std::to_string(static_cast<long long>(child)) + "\n" +
+      "grandchild_pid=" + std::to_string(grandchild_pid) + "\n" +
+      "require_file=" + __FILE__ + "\n";
   WriteObserved("ended_state", state);
   std::fflush(nullptr);
 

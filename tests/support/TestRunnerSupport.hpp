@@ -151,6 +151,7 @@ class RunnerListener : public doctest::IReporter {
 
   void test_case_start(const doctest::TestCaseData& tc) override {
     ++started_;
+    failed_asserts_in_case_ = 0;
     current_index_ = next_index_++;
     current_name_ = tc.m_name != nullptr ? tc.m_name : "";
     WriteJournal("start\t" + std::to_string(current_index_) + "\t" +
@@ -159,7 +160,8 @@ class RunnerListener : public doctest::IReporter {
 
   void test_case_end(const doctest::CurrentTestCaseStats& st) override {
     WriteJournal("end\t" + std::to_string(current_index_) + "\t" +
-                 (st.testCaseSuccess ? "1" : "0") + "\n");
+                 (st.testCaseSuccess ? "1" : "0") + "\t" +
+                 std::to_string(st.numAssertsFailedCurrentTest) + "\n");
   }
 
   void test_case_exception(const doctest::TestCaseException& e) override {
@@ -169,6 +171,8 @@ class RunnerListener : public doctest::IReporter {
   }
 
   void log_assert(const doctest::AssertData& ad) override {
+    if (ad.m_failed && (ad.m_at & doctest::assertType::is_warn) == 0)
+      ++failed_asserts_in_case_;
     if (!ad.m_failed || (ad.m_at & doctest::assertType::is_require) == 0 ||
         (ad.m_at & doctest::assertType::is_warn) != 0)
       return;
@@ -178,11 +182,17 @@ class RunnerListener : public doctest::IReporter {
         << current_name_ << "\")\n";
     doctest::fulltext_log_assert_to_stream(oss, ad);
     AppendContexts(oss);
-    WriteJournal("require_fail\t" + std::to_string(current_index_) + "\n");
+    WriteJournal("require_fail\t" + std::to_string(current_index_) + "\t" +
+                 std::to_string(failed_asserts_in_case_) + "\n");
     ReportRequireAndExit(oss.str());
   }
 
   void log_message(const doctest::MessageData& md) override {
+    if ((md.m_severity & doctest::assertType::is_warn) == 0 &&
+        (md.m_severity & (doctest::assertType::is_check |
+                          doctest::assertType::is_require)) != 0) {
+      ++failed_asserts_in_case_;
+    }
     if ((md.m_severity & doctest::assertType::is_require) == 0 ||
         (md.m_severity & doctest::assertType::is_warn) != 0)
       return;
@@ -192,7 +202,8 @@ class RunnerListener : public doctest::IReporter {
         << current_name_ << "\")\n  message: "
         << (md.m_string.c_str() != nullptr ? md.m_string.c_str() : "") << "\n";
     AppendContexts(oss);
-    WriteJournal("require_fail\t" + std::to_string(current_index_) + "\n");
+    WriteJournal("require_fail\t" + std::to_string(current_index_) + "\t" +
+                 std::to_string(failed_asserts_in_case_) + "\n");
     ReportRequireAndExit(oss.str());
   }
 
@@ -247,6 +258,7 @@ class RunnerListener : public doctest::IReporter {
   unsigned started_{0};
   unsigned next_index_{1};
   unsigned current_index_{0};
+  int failed_asserts_in_case_{0};
   std::string current_name_{};
   int journal_fd_{-1};
 };
