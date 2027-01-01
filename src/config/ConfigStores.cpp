@@ -238,6 +238,7 @@ constexpr LockedJsonStoreOptions kTrustStoreOpts{
     .label = "trust store",
     .lock_label = "trust lock",
     .dir_label = "trust store directory",
+    .fsync = true,
     .map_busy_to_io_error = true,
 };
 
