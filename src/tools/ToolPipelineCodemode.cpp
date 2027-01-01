@@ -79,7 +79,7 @@ constexpr std::string_view kReadManyReturnType =
     "error_count: number; }";
 constexpr std::string_view kEditManyReturnType =
     "{ edited: Array<{ path: string; edits: number; }>; total_files: number; "
-    "total_edits: number; errors?: Array<{ path: string; error: string; }>; }";
+    "total_edits: number; }";
 
 struct ToolMetadataView {
   std::string_view raw_name{};

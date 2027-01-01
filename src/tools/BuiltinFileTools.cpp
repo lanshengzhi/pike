@@ -2083,11 +2083,9 @@ struct PlannedFileEdit {
   std::string display_path{};
   std::string resolved_path{};
   std::string write_target{};
-  std::string original{};
   std::string updated{};
   std::optional<DeviceInode> identity{};
   std::size_t edit_count{0};
-  bool existed_before{true};
   bool create_parents{false};
 };
 
@@ -2104,18 +2102,17 @@ pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
             pike::ErrorCode::kInvalidArgument,
             "cannot write '" + entry.path + "': not a regular file");
       }
-      PIKE_ASSIGN_OR_RETURN(auto snapshot,
-                            ReadWholeFile(write_target, max_read_bytes,
-                                          target.authorized_identity));
+      if (!target.authorized_identity.has_value() ||
+          !MatchesIdentity(st, *target.authorized_identity)) {
+        return std::unexpected(TargetChanged("write", entry.path));
+      }
       return PlannedFileEdit{
           .display_path = entry.path,
           .resolved_path = target.resolved_path,
           .write_target = write_target,
-          .original = std::move(snapshot.data),
           .updated = *entry.content,
-          .identity = snapshot.identity,
+          .identity = IdentityOf(st),
           .edit_count = 1U,
-          .existed_before = true,
           .create_parents = false,
       };
     }
@@ -2127,11 +2124,9 @@ pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
           .display_path = entry.path,
           .resolved_path = target.resolved_path,
           .write_target = write_target,
-          .original = {},
           .updated = *entry.content,
           .identity = std::nullopt,
           .edit_count = 1U,
-          .existed_before = false,
           .create_parents = true,
       };
     }
@@ -2148,11 +2143,9 @@ pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
       .display_path = entry.path,
       .resolved_path = target.resolved_path,
       .write_target = write_target,
-      .original = std::move(snapshot.data),
       .updated = std::move(planned.updated),
       .identity = snapshot.identity,
       .edit_count = planned.edit_count,
-      .existed_before = true,
       .create_parents = false,
   };
 }
@@ -2175,28 +2168,24 @@ pike::Status CommitPlannedFileEdit(const PlannedFileEdit& p) {
                                          p.identity);
 }
 
-std::string RollbackPlannedFileEdits(std::span<const PlannedFileEdit> plans,
-                                     std::size_t count) {
-  std::string rollback_notes;
-  auto append_note = [&](const std::string& path, const std::string& msg) {
-    if (!rollback_notes.empty()) rollback_notes += "; ";
-    rollback_notes += path + " (" + msg + ")";
-  };
-  for (std::size_t j = count; j > 0U; --j) {
-    const PlannedFileEdit& prev = plans[j - 1U];
-    if (prev.existed_before) {
-      if (const pike::Status rb = WriteFileAtomicallyWithIdentity(
-              prev.write_target, prev.original, 0644, std::nullopt);
-          !rb.has_value()) {
-        append_note(prev.display_path, rb.error().message);
-      }
-    } else {
-      std::error_code rm_ec;
-      std::filesystem::remove(std::filesystem::path{prev.write_target}, rm_ec);
-      if (rm_ec) append_note(prev.display_path, rm_ec.message());
-    }
+std::string JoinPlanPaths(std::span<const PlannedFileEdit> plans) {
+  if (plans.empty()) return "none";
+  std::string out;
+  for (std::size_t i = 0U; i < plans.size(); ++i) {
+    if (i > 0U) out += ", ";
+    out += plans[i].display_path;
   }
-  return rollback_notes;
+  return out;
+}
+
+std::string FormatEditManyPartialFailure(std::span<const PlannedFileEdit> plans,
+                                         std::size_t failed_index,
+                                         std::string_view cause) {
+  return std::string{cause} +
+         "; edit_many stopped without rollback (written: " +
+         JoinPlanPaths(plans.first(failed_index)) +
+         "; unwritten: " + JoinPlanPaths(plans.subspan(failed_index)) +
+         "; unknown: none)";
 }
 
 }  // namespace
@@ -2208,28 +2197,13 @@ MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
   auto fail = [&](pike::Error err) {
     return MultiFileOutcome{.outcome = FailOutcome(request, std::move(err))};
   };
-  if (args.atomic) {
-    for (const ApprovedTarget& target : targets) {
-      if (target.rejected.has_value()) return fail(*target.rejected);
-    }
-  }
   std::vector<PlannedFileEdit> plans;
   plans.reserve(args.files.size());
   std::unordered_set<std::string> seen_targets;
 
-  struct FailedFileEdit {
-    std::string path{};
-    std::string error{};
-  };
-  std::vector<FailedFileEdit> failures;
-
   for (std::size_t i = 0U; i < args.files.size(); ++i) {
     const EditManyFileEntry& entry = args.files[i];
     const ApprovedTarget& target = targets[i];
-    if (target.rejected.has_value()) {
-      failures.push_back({entry.path, target.rejected->message});
-      continue;
-    }
     if (!seen_targets.insert(target.write_target).second) {
       return fail(pike::MakeError(pike::ErrorCode::kToolValidationFailed,
                                   "edit_many: duplicate target path '" +
@@ -2238,9 +2212,7 @@ MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
     }
     auto planned = PlanEditManyEntry(entry, target, max_read_bytes);
     if (!planned.has_value()) {
-      if (args.atomic) return fail(std::move(planned.error()));
-      failures.push_back({entry.path, planned.error().message});
-      continue;
+      return fail(std::move(planned.error()));
     }
     plans.push_back(std::move(*planned));
   }
@@ -2256,19 +2228,10 @@ MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
   for (std::size_t i = 0U; i < plans.size(); ++i) {
     const PlannedFileEdit& p = plans[i];
     if (const pike::Status st = CommitPlannedFileEdit(p); !st.has_value()) {
-      if (args.atomic) {
-        pike::Error err = st.error();
-        if (const std::string notes = RollbackPlannedFileEdits(plans, i);
-            !notes.empty()) {
-          err.message += "; rollback failed for: " + notes;
-        }
-        // Rolled-back files carry content this call planned from, under new
-        // inodes.
-        return {.outcome = FailOutcome(request, std::move(err)),
-                .observed_paths = std::move(observed)};
-      }
-      failures.push_back({p.display_path, st.error().message});
-      continue;
+      pike::Error err = st.error();
+      err.message = FormatEditManyPartialFailure(plans, i, err.message);
+      return {.outcome = FailOutcome(request, std::move(err)),
+              .observed_paths = std::move(observed)};
     }
     ++edited_files;
     observed.push_back(p.resolved_path);
@@ -2281,17 +2244,6 @@ MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
   w.EndArray();
   w.Field("total_files", edited_files);
   w.Field("total_edits", total_edits);
-  if (!failures.empty()) {
-    w.Key("errors");
-    w.BeginArray();
-    for (const FailedFileEdit& f : failures) {
-      w.BeginObject();
-      w.Field("path", f.path);
-      w.Field("error", f.error);
-      w.EndObject();
-    }
-    w.EndArray();
-  }
   w.EndObject();
   return {.outcome = OkOutcome(request, w.Finish()),
           .observed_paths = std::move(observed)};

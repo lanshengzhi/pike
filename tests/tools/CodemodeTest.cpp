@@ -2068,9 +2068,9 @@ TEST_CASE(
     CHECK((*rm_lines->AsArray())[1].AsUint64() == 3U);
   }
 
-  SUBCASE("edit_many is atomic by default and succeeds across multiple files") {
-    // Atomic rollback: second file fails match -> first file stays untouched.
-    const auto fail_atomic = h.Code(R"JS(
+  SUBCASE("edit_many validates upfront and stops without rollback on failure") {
+    // Planning failure: second file fails match -> first file stays untouched.
+    const auto fail_plan = h.Code(R"JS(
       return await tools.edit_many({
         files: [
           { path: "packages/p1/README.md", edits: [{ old_text: "Hello", new_text: "Hello!" }] },
@@ -2078,7 +2078,7 @@ TEST_CASE(
         ],
       });
     )JS");
-    CHECK_FALSE(fail_atomic.success);
+    CHECK_FALSE(fail_plan.success);
     CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello\n");
 
     const auto ok_edit = h.CodeJson(R"JS(
@@ -2094,8 +2094,8 @@ TEST_CASE(
     CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V2\n");
     CHECK(h.ReadDisk("packages/p2/README.md") == "# P2\nWorld_V2\n");
 
-    // Wire Struct validation rejects unknown keys inside edit_many edits[]
-    // and empty paths in read_many.
+    // Wire Struct validation rejects unknown keys (edits[].extra and removed
+    // `atomic`) and empty paths in read_many.
     const auto bad_extra_key = h.Code(R"JS(
       return await tools.edit_many({
         files: [
@@ -2106,13 +2106,22 @@ TEST_CASE(
     CHECK_FALSE(bad_extra_key.success);
     CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V2\n");
 
+    const auto bad_atomic_key = h.Code(R"JS(
+      return await tools.edit_many({
+        atomic: true,
+        files: [{ path: "packages/p1/README.md", edits: [{ old_text: "Hello_V2", new_text: "X" }] }],
+      });
+    )JS");
+    CHECK_FALSE(bad_atomic_key.success);
+    CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V2\n");
+
     const auto bad_empty_paths = h.Code(R"JS(
       return await tools.read_many({ paths: [] });
     )JS");
     CHECK_FALSE(bad_empty_paths.success);
 
-    // Phase-2 atomic rollback: if writing the second file fails after the
-    // first file was already written, the first file is restored.
+    // Phase-2 publication failure: stops without rollback and discloses
+    // written, unwritten, and unknown files (first file remains updated).
     if (::geteuid() != 0) {
       h.Write("ro_dir/second.txt", "before_2\n");
       const std::string ro_dir = h.Path("ro_dir");
@@ -2136,7 +2145,10 @@ TEST_CASE(
         });
       )JS");
       CHECK_FALSE(fail_phase2.success);
-      CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V2\n");
+      CheckContainsAll(fail_phase2.content,
+                       {"written: packages/p1/README.md",
+                        "unwritten: ro_dir/second.txt", "unknown: none"});
+      CHECK(h.ReadDisk("packages/p1/README.md") == "# P1\nHello_V3\n");
       CHECK(h.ReadDisk("ro_dir/second.txt") == "before_2\n");
     }
   }
@@ -2786,7 +2798,7 @@ TEST_CASE(
 
   SUBCASE(
       "codemode single-line >2KB JSON preserved, read_many array/text bridge, "
-      "and edit_many full-file content + atomic rollback") {
+      "and edit_many full-file content + upfront validation") {
     ToolHarness h;
     h.Write("f1.txt", "alpha\nbeta\n");
     h.Write("f2.txt", "gamma\ndelta\n");
@@ -2844,8 +2856,7 @@ TEST_CASE(
           { path: "f1.txt", content: "replaced-f1\n" },
           { path: "nested/dir/created.txt", content: "brand-new\n" },
           { path: "f2.txt", edits: [{ old_text: "gamma", new_text: "GAMMA" }] }
-        ],
-        atomic: true
+        ]
       });
     )JS");
     CHECK(em_mixed.GetInt64("total_files") == 3);
@@ -2869,16 +2880,15 @@ TEST_CASE(
     CheckStop(em_neither, ErrorCode::kToolExecutionFailed, "script_error",
               {"either non-empty 'edits' or 'content'"});
 
-    // 5. edit_many atomic failure leaves existing files untouched and does not
-    //    leave newly created files behind.
+    // 5. edit_many planning failure leaves existing files untouched and does
+    //    not leave newly created files behind.
     const auto em_fail = h.Code(R"JS(
       await tools.edit_many({
         files: [
           { path: "f1.txt", content: "should-not-persist\n" },
           { path: "should_not_exist.txt", content: "temp\n" },
           { path: "f2.txt", edits: [{ old_text: "MISSING_TEXT", new_text: "X" }] }
-        ],
-        atomic: true
+        ]
       });
     )JS");
     CheckStop(em_fail, ErrorCode::kToolExecutionFailed, "script_error");

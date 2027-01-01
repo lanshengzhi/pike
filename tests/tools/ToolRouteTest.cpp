@@ -302,7 +302,8 @@ TEST_CASE("Tool routes: edit_many combines rules and checks per file") {
     }
   }
 
-  SUBCASE("an externally modified file fails per `atomic`") {
+  SUBCASE(
+      "an externally modified file fails the batch and atomic is rejected") {
     REQUIRE(h.Read(R"({"path":"a.txt"})").success);
     h.Write("a.txt", "alpha\nexternal\n");
     constexpr std::string_view kFiles =
@@ -314,11 +315,11 @@ TEST_CASE("Tool routes: edit_many combines rules and checks per file") {
     CheckHas(whole.content, "modified externally");
     CHECK(h.ReadDisk("b.txt") == "beta\n");
 
-    const auto partial = h.Code("return await tools.edit_many({" +
-                                std::string{kFiles} + ",atomic:false});");
-    CHECK(partial.success);
-    CheckHas(partial.content, "modified externally");
-    CHECK(h.ReadDisk("b.txt") == "B\n");
+    const auto rejected_arg = h.Code("return await tools.edit_many({" +
+                                     std::string{kFiles} + ",atomic:false});");
+    CHECK_FALSE(rejected_arg.success);
+    CheckHas(rejected_arg.content, "atomic");
+    CHECK(h.ReadDisk("b.txt") == "beta\n");
     CHECK(h.ReadDisk("a.txt") == "alpha\nexternal\n");
   }
 }
@@ -329,7 +330,7 @@ TEST_CASE("Tool routes: edit_many without write runs only edits") {
   ToolHarness h{std::move(cfg)};
   h.Write("a.txt", "alpha\n");
   const auto mixed =
-      h.Code(R"(return await tools.edit_many({atomic:false,files:[)"
+      h.Code(R"(return await tools.edit_many({files:[)"
              R"({path:"a.txt",edits:[{old_text:"alpha",new_text:"A"}]},)"
              R"({path:"new.txt",content:"n\n"}]});)");
   CHECK_FALSE(mixed.success);

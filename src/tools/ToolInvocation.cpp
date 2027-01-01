@@ -486,24 +486,6 @@ pike::Task<detail::CallResult> RunBodyAndPostToolHooks(
                                .script_json = std::move(script_json)};
 }
 
-// Rejects each target modified externally since the model last saw it.
-template <typename ImplT>
-std::vector<detail::ApprovedTarget> RejectStaleTargets(
-    const ImplT& impl, const detail::EditManyArgs& args,
-    std::vector<detail::ApprovedTarget> targets) {
-  for (std::size_t i = 0U; i < targets.size(); ++i) {
-    if (targets[i].rejected.has_value()) continue;
-    const detail::EditManyFileEntry& entry = args.files[i];
-    if (pike::Status stale = impl.CheckExternalModification(
-            targets[i].resolved_path, entry.path,
-            entry.content.has_value() ? "overwriting" : "editing");
-        !stale.has_value()) {
-      targets[i].rejected = std::move(stale.error());
-    }
-  }
-  return targets;
-}
-
 // Runs an authorized `read_many` / `edit_many` off-thread and records the
 // identity of every file it read or wrote.
 template <typename ImplT, typename WorkFn>
@@ -848,16 +830,9 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
       const auto& args = std::get<detail::EditManyArgs>(call.args);
       for (const detail::EditManyFileEntry& entry : args.files) {
         PIKE_TRY(resolve(entry.path));
-        auto target =
-            detail::InspectWriteTarget(call.resolved_path, entry.path);
-        if (!target.has_value()) {
-          if (args.atomic) return std::unexpected(std::move(target.error()));
-          target = detail::ApprovedTarget{
-              .resolved_path = call.resolved_path,
-              .rejected = std::move(target.error()),
-          };
-        }
-        call.edit_many_targets.push_back(std::move(*target));
+        PIKE_ASSIGN_OR_RETURN(auto target, detail::InspectWriteTarget(
+                                               call.resolved_path, entry.path));
+        call.edit_many_targets.push_back(std::move(target));
       }
       return pike::Ok();
     }
@@ -1221,11 +1196,18 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           });
     case detail::ToolKind::kEditMany: {
       const auto& args = std::get<detail::EditManyArgs>(call.args);
-      std::vector<detail::ApprovedTarget> targets =
-          RejectStaleTargets(*impl, args, call.edit_many_targets);
+      for (std::size_t i = 0U; i < call.edit_many_targets.size(); ++i) {
+        const detail::EditManyFileEntry& entry = args.files[i];
+        if (pike::Status stale = impl->CheckExternalModification(
+                call.edit_many_targets[i].resolved_path, entry.path,
+                entry.content.has_value() ? "overwriting" : "editing");
+            !stale.has_value()) {
+          co_return detail::FailOutcome(call.request, std::move(stale.error()));
+        }
+      }
       co_return co_await RunMultiFileWork(
           std::move(owner), pool, call.request, std::move(token),
-          [req = call.request, args, targets = std::move(targets),
+          [req = call.request, args, targets = call.edit_many_targets,
            max_read = impl->config.max_read_bytes]()
               -> pike::Result<detail::MultiFileOutcome> {
             return detail::ExecuteEditMany(req, args, targets, max_read);

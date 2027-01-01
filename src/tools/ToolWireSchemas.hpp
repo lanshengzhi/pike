@@ -143,7 +143,6 @@ struct EditManyFileEntry {
 
 struct EditManyArgs {
   std::vector<EditManyFileEntry> files{};
-  bool atomic{true};
 };
 
 using ValidatedArgs =
@@ -205,9 +204,6 @@ struct ApprovedTarget {
   std::string write_target{};
   // Identity at approval time; empty when the file did not exist yet.
   std::optional<DeviceInode> authorized_identity{};
-  // Set when the target was rejected before execution. Fails the whole call
-  // when `atomic`, otherwise only this entry.
-  std::optional<pike::Error> rejected{};
 };
 
 struct ValidatedCall {
