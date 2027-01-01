@@ -12,7 +12,7 @@ With no explicit directory, Pike chooses each root independently. The override i
 | Data | `PIKE_DATA_DIR` | `$XDG_DATA_HOME/pike` | `~/.local/share/pike` |
 | State | `PIKE_STATE_DIR` | `$XDG_STATE_HOME/pike` | `~/.local/state/pike` |
 
-Keep the data directory private. It holds sessions, media blobs and separate `provider-credentials.json` and `mcp-credentials.json` stores. The state directory holds artifacts and the model catalog cache. See [session management](sessions.md) before moving or deleting data.
+Keep the data directory private. It holds sessions, media blobs and separate `provider-credentials.json` and `mcp-credentials.json` stores. Stored MCP credentials are written to a `0600` file, synchronized with `fsync` and published by atomic rename. The state directory holds artifacts and the model catalog cache. See [session management](sessions.md) before moving or deleting data.
 
 ## Configure a model provider
 
@@ -32,6 +32,6 @@ Edit `config.json` in the configuration directory. For example, to start with a 
 
 Pike reads user defaults and can merge a trusted workspace's `.pike/config.json`. Project tool modifiers can change the inherited list. Review the resulting [tool selection](tools.md) before use. Explicit startup choices, branch history and live session overrides also affect what a session uses. See [Session Settings](adr/0012-session-settings-precedence.md) for when changes take effect.
 
-The configuration directory also contains `keybindings.json`, `mcp.json`, `hooks.json` and the `skills/`, `prompts/` and `themes/` directories. Project resources under `.pike/` can supply instructions or launch programs. Review them before granting trust. `trust.json` stores saved decisions. For one run, `--approve` trusts project resources and `--no-approve` declines them. With the default prompt policy, a headless invocation cannot ask you to trust an undecided project.
+The configuration directory also contains `keybindings.json`, `mcp.json`, `hooks.json` and the `skills/`, `prompts/` and `themes/` directories. Project resources under `.pike/` can supply instructions or launch programs. Review them before granting trust. `trust.json` stores saved decisions; replacing it synchronizes the staged file with `fsync` before atomic rename. For one run, `--approve` trusts project resources and `--no-approve` declines them. With the default prompt policy, a headless invocation cannot ask you to trust an undecided project.
 
 Project Trust and permission to execute an individual tool are separate decisions. Use `--no-context-files` to disable `AGENTS.md` and `CLAUDE.md` discovery, `--no-hooks` to disable Lifecycle Hooks and `--no-mcp` to disable MCP loading. See [command-line use](usage.md) for inspection and scripting.

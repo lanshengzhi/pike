@@ -4,7 +4,7 @@ A session holds a tree of conversation records. Reopening it restores the active
 
 ## Start a session and find it again
 
-Ordinary [terminal and print runs](usage.md) start a new session by default. Pike creates its JSONL file lazily, so an empty session or an early failure may leave nothing to list. Use `--no-session` for in-memory history.
+Ordinary [terminal and print runs](usage.md) start a new session by default. Pike creates its JSONL file lazily, so an empty session or an early failure may leave nothing to list. Session JSONL files (new sessions, forks, imports and exports) are created with private `0600` permissions. Use `--no-session` for in-memory history.
 
 Try this in a fresh workspace with an unused ID. The mock replies are canned.
 
