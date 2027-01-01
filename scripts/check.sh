@@ -2,11 +2,25 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+orig_args=("$@")
 use_sanitize=0
 [[ "${PIKE_SANITIZE:-0}" == "1" ]] && use_sanitize=1
 if [[ $# -gt 0 && "$1" == "--sanitize" ]]; then
   use_sanitize=1
   shift
+fi
+
+# Serialize full local gates across worktrees on one host so concurrent builds
+# do not thrash ccache or trigger load-sensitive timing flakes (issue #353).
+# --close prevents orphaned child processes from holding the lock after exit;
+# PIKE_CHECK_LOCK_HELD=1 prevents nested sandbox check.sh calls from deadlocking.
+if [[ $# -eq 0 && -z "${CI:-}" && "${PIKE_CHECK_LOCK:-1}" != "0" && "${PIKE_CHECK_LOCK_HELD:-0}" != "1" && "${PIKE_SKIP_LINT:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
+  lock_file="${PIKE_CHECK_LOCK_FILE:-${XDG_RUNTIME_DIR:-/tmp}/pike-check-$(id -u).lock}"
+  if ! flock -n "${lock_file}" true 2>/dev/null; then
+    printf '[check] waiting for another ./scripts/check.sh run to finish (lock: %s)\n' "${lock_file}" >&2
+  fi
+  export PIKE_CHECK_LOCK_HELD=1
+  exec flock --close -x "${lock_file}" "${REPO_ROOT}/scripts/check.sh" "${orig_args[@]}"
 fi
 
 BUILD_DIR="${PIKE_BUILD_DIR:-${REPO_ROOT}/build/$([[ "${use_sanitize}" == "1" ]] && echo sanitize || echo dev)}"
