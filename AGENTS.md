@@ -16,7 +16,7 @@ Linux-native C++23 coding-agent runtime (`-fno-exceptions -fno-rtti`).
 - Expose necessary same-layer test seams in `include/pike/<layer>/internal/`. Each test file must compile standalone and in unity batches under Clang and GCC.
 - Run targeted tests with `./scripts/check.sh "<test-pattern>" ["<subcase-pattern>"]` or add `--sanitize` for ASan/UBSan. Use `./scripts/check_journeys.sh --list` to find offline acceptance cases. The [stop hook](scripts/agent_stop_hook.py) runs journeys after code changes since `main` unless `PIKE_STOP_HOOK=0`.
 - For Worker sandbox changes, run `python3 scripts/audit_worker_syscalls.py --pike build/release/pike`.
-- **Before completion, run `./scripts/check.sh`.** It includes changed-file lint since the merge base with `main`. Install pinned tools with `./scripts/install-lint-tools.sh` if needed. Targeted runs and journeys do not replace this gate.
+- **Before completion, run `./scripts/check.sh`.** It includes changed-file lint since the merge base with `main` (including [check_gcc_release.py](scripts/check_gcc_release.py), which checks changed C++ files under `g++ -O3 -D_FORTIFY_SOURCE=3 -c -o /dev/null` unless `PIKE_SKIP_GCC_CHECK=1`). Install pinned tools with `./scripts/install-lint-tools.sh` if needed. Targeted runs and journeys do not replace this gate.
 - Keep [protected expectations](scripts/check_acceptance_changes.py) independent of the implementation. Only change existing expectations when the required behavior changes. Explain the decision in the PR. Only the maintainer applies `acceptance-change-approved`.
 
 ## Delivering a change
