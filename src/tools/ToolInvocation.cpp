@@ -69,7 +69,7 @@ struct NestedBashResultWire {
 static_assert(pike::json::IsValidWireStruct<NestedBashResultWire>());
 
 ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
-                                   pike::Result<DynamicToolResult> res) {
+                                   pike::Result<DynamicToolResult>& res) {
   if (!res.has_value()) {
     return res.error().code == pike::ErrorCode::kCancelled
                ? CancelledOutcome(req)
@@ -1033,8 +1033,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           return start_fn(req,
                           [req, done = std::move(done)](
                               pike::Result<DynamicToolResult> res) mutable {
-                            if (done)
-                              done(DynamicResultToOutcome(req, std::move(res)));
+                            if (done) done(DynamicResultToOutcome(req, res));
                           });
         },
         std::move(token));
