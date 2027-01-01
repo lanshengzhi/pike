@@ -236,6 +236,20 @@ void ReplaceExternally(const std::string& path, std::string_view content) {
   REQUIRE_FALSE(ec);
 }
 
+void FailTargetRename(const std::string& sub_dir, const std::string& b_path,
+                      bool non_root) {
+  if (non_root) {
+    REQUIRE(::chmod(sub_dir.c_str(), 0555) == 0);
+    return;
+  }
+  std::error_code rm_ec;
+  std::filesystem::remove(b_path, rm_ec);
+  REQUIRE_FALSE(rm_ec);
+  std::error_code mkdir_ec;
+  std::filesystem::create_directory(b_path, mkdir_ec);
+  REQUIRE_FALSE(mkdir_ec);
+}
+
 }  // namespace edit_many_no_rollback_test
 
 TEST_CASE(
@@ -272,14 +286,7 @@ TEST_CASE(
         "/sub/b.txt", [&] {
           observed_updated_a = (ReadFileOrEmpty(a_path) == "updated-A\n");
           ReplaceExternally(a_path, "later-A\n");
-          if (non_root) {
-            REQUIRE(::chmod(sub_dir.c_str(), 0555) == 0);
-          } else {
-            std::error_code rm_ec;
-            std::filesystem::remove(b_path, rm_ec);
-            std::filesystem::create_directory(b_path, rm_ec);
-            REQUIRE_FALSE(rm_ec);
-          }
+          FailTargetRename(sub_dir, b_path, non_root);
         });
 
     REQUIRE(observed_updated_a);
@@ -328,14 +335,7 @@ TEST_CASE(
         "/sub/b.txt", [&] {
           observed_created_a = (ReadFileOrEmpty(a_path) == "created-A\n");
           ReplaceExternally(a_path, "later-A\n");
-          if (non_root) {
-            REQUIRE(::chmod(sub_dir.c_str(), 0555) == 0);
-          } else {
-            std::error_code rm_ec;
-            std::filesystem::remove(b_path, rm_ec);
-            std::filesystem::create_directory(b_path, rm_ec);
-            REQUIRE_FALSE(rm_ec);
-          }
+          FailTargetRename(sub_dir, b_path, non_root);
         });
 
     REQUIRE(observed_created_a);
@@ -346,19 +346,27 @@ TEST_CASE(
     if (non_root) {
       CHECK(ReadFileOrEmpty(b_path) == "before-B\n");
     }
+
+    const std::string output{
+        run.tool_completed->GetString("content").value_or("")};
+    CAPTURE(output);
+    CHECK(output.find("written: a.txt") != std::string::npos);
+    CHECK(output.find("unwritten: sub/b.txt") != std::string::npos);
+    CHECK(output.find("unknown: none") != std::string::npos);
   }
+}
 
-  SUBCASE(
-      "planning failure writes nothing and rejects removed atomic argument") {
-    IsolatedSafetyEnv env;
-    const std::string a_path = env.ws + "/a.txt";
-    const std::string b_path = env.ws + "/b.txt";
-    const std::string new_path = env.ws + "/new.txt";
-    REQUIRE(TryWriteFile(a_path, "before-A\n"));
-    REQUIRE(TryWriteFile(b_path, "before-B\n"));
+TEST_CASE("edit_many validates upfront and rejects removed atomic argument") {
+  using namespace edit_many_no_rollback_test;
+  IsolatedSafetyEnv env;
+  const std::string a_path = env.ws + "/a.txt";
+  const std::string b_path = env.ws + "/b.txt";
+  const std::string new_path = env.ws + "/new.txt";
+  REQUIRE(TryWriteFile(a_path, "before-A\n"));
+  REQUIRE(TryWriteFile(b_path, "before-B\n"));
 
-    const HostRun plan_fail = RunCodemodeHostTurn(env,
-                                                  R"JS(
+  const HostRun plan_fail = RunCodemodeHostTurn(env,
+                                                R"JS(
           return await tools.edit_many({
             files: [
               { path: "a.txt", content: "should-not-write\n" },
@@ -367,15 +375,15 @@ TEST_CASE(
             ],
           });
         )JS");
-    REQUIRE(plan_fail.tool_completed.has_value());
-    CHECK(plan_fail.tool_completed->GetBool("success") ==
-          std::optional<bool>{false});
-    CHECK(ReadFileOrEmpty(a_path) == "before-A\n");
-    std::error_code ec;
-    CHECK_FALSE(std::filesystem::exists(new_path, ec));
+  REQUIRE(plan_fail.tool_completed.has_value());
+  CHECK(plan_fail.tool_completed->GetBool("success") ==
+        std::optional<bool>{false});
+  CHECK(ReadFileOrEmpty(a_path) == "before-A\n");
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(new_path, ec));
 
-    const HostRun removed_arg = RunCodemodeHostTurn(env,
-                                                    R"JS(
+  const HostRun removed_arg = RunCodemodeHostTurn(env,
+                                                  R"JS(
           return await tools.edit_many({
             atomic: false,
             files: [
@@ -383,9 +391,12 @@ TEST_CASE(
             ],
           });
         )JS");
-    REQUIRE(removed_arg.tool_completed.has_value());
-    CHECK(removed_arg.tool_completed->GetBool("success") ==
-          std::optional<bool>{false});
-    CHECK(ReadFileOrEmpty(a_path) == "before-A\n");
-  }
+  REQUIRE(removed_arg.tool_completed.has_value());
+  CHECK(removed_arg.tool_completed->GetBool("success") ==
+        std::optional<bool>{false});
+  const std::string removed_output{
+      removed_arg.tool_completed->GetString("content").value_or("")};
+  CAPTURE(removed_output);
+  CHECK(removed_output.find("atomic") != std::string::npos);
+  CHECK(ReadFileOrEmpty(a_path) == "before-A\n");
 }

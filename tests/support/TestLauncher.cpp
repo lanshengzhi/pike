@@ -15,6 +15,7 @@
 //
 // The target program is then exec'd with the remaining argv unchanged.
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -133,6 +134,20 @@ int InstallRenameNotifyFilter() {
                                     SECCOMP_FILTER_FLAG_NEW_LISTENER, &filter));
 }
 
+struct RenamePauseOptions {
+  bool any_flag_seen{false};
+  std::string suffix{};
+  std::string arrived_file{};
+  std::string release_file{};
+};
+
+void KillAndReapChild(pid_t child) {
+  (void)::kill(child, SIGKILL);
+  int st = 0;
+  while (::waitpid(child, &st, 0) < 0 && errno == EINTR) {
+  }
+}
+
 bool SendFd(int sock, int fd) {
   char byte = 'f';
   struct iovec iov{.iov_base = &byte, .iov_len = 1U};
@@ -150,7 +165,11 @@ bool SendFd(int sock, int fd) {
   cmsg->cmsg_type = SCM_RIGHTS;
   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
   std::memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
-  return ::sendmsg(sock, &msg, 0) == 1;
+  ssize_t n = 0;
+  do {
+    n = ::sendmsg(sock, &msg, MSG_NOSIGNAL);
+  } while (n < 0 && errno == EINTR);
+  return n == 1;
 }
 
 int RecvFd(int sock) {
@@ -165,7 +184,11 @@ int RecvFd(int sock) {
   msg.msg_iovlen = 1U;
   msg.msg_control = cmsg_buf.buf;
   msg.msg_controllen = sizeof(cmsg_buf.buf);
-  if (::recvmsg(sock, &msg, MSG_CMSG_CLOEXEC) != 1) {
+  ssize_t n = 0;
+  do {
+    n = ::recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+  } while (n < 0 && errno == EINTR);
+  if (n != 1) {
     return -1;
   }
   for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
@@ -228,12 +251,13 @@ std::uint64_t RenameNewPathArg(const struct seccomp_notif& req) noexcept {
   return 0U;
 }
 
-void CreateMarkerFile(const std::string& path) {
+bool CreateMarkerFile(const std::string& path) {
   const int fd =
       ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd >= 0) {
-    (void)::close(fd);
+  if (fd < 0) {
+    return false;
   }
+  return ::close(fd) == 0;
 }
 
 void SleepMs(long ms) {
@@ -241,9 +265,8 @@ void SleepMs(long ms) {
   (void)::nanosleep(&ts, nullptr);
 }
 
-int SuperviseRenamePause(int notif_fd, pid_t child_pid, std::string_view suffix,
-                         const std::string& arrived_file,
-                         const std::string& release_file) {
+int SuperviseRenamePause(int notif_fd, pid_t child_pid,
+                         const RenamePauseOptions& opts) {
   bool armed = true;
   int child_status = 0;
   bool child_reaped = false;
@@ -275,25 +298,29 @@ int SuperviseRenamePause(int notif_fd, pid_t child_pid, std::string_view suffix,
         const std::string newpath =
             ReadRemoteCString(static_cast<pid_t>(req.pid), newpath_addr);
         if (::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) == 0 &&
-            std::string_view{newpath}.ends_with(suffix)) {
+            std::string_view{newpath}.ends_with(opts.suffix)) {
           armed = false;
-          CreateMarkerFile(arrived_file);
-          const auto deadline =
-              std::chrono::steady_clock::now() + std::chrono::seconds{10};
-          while (std::chrono::steady_clock::now() < deadline) {
-            struct stat st{};
-            if (::stat(release_file.c_str(), &st) == 0) break;
-            if (::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) != 0) {
-              break;
+          if (CreateMarkerFile(opts.arrived_file)) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds{10};
+            while (std::chrono::steady_clock::now() < deadline) {
+              struct stat st{};
+              if (::stat(opts.release_file.c_str(), &st) == 0) break;
+              if (::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) !=
+                  0) {
+                break;
+              }
+              SleepMs(5);
             }
-            SleepMs(5);
           }
         }
       }
       struct seccomp_notif_resp resp{};
       resp.id = req.id;
       resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-      (void)::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+      while (::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_SEND, &resp) != 0 &&
+             errno == EINTR) {
+      }
     }
     if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
       break;
@@ -330,9 +357,7 @@ bool ParsePrefixedArg(std::string_view arg, std::string_view prefix,
 int main(int argc, char** argv) {
   bool deny_fsync = false;
   bool umask_zero = false;
-  std::string pause_rename_suffix;
-  std::string arrived_file;
-  std::string release_file;
+  RenamePauseOptions pause_opts{};
   int argi = 1;
   while (argi < argc) {
     const std::string_view cur{argv[argi]};
@@ -340,10 +365,15 @@ int main(int argc, char** argv) {
       deny_fsync = true;
     } else if (cur == "--umask-zero") {
       umask_zero = true;
-    } else if (ParsePrefixedArg(
-                   cur, "--pause-rename-suffix=", pause_rename_suffix)) {
-    } else if (ParsePrefixedArg(cur, "--arrived-file=", arrived_file)) {
-    } else if (ParsePrefixedArg(cur, "--release-file=", release_file)) {
+    } else if (ParsePrefixedArg(cur,
+                                "--pause-rename-suffix=", pause_opts.suffix)) {
+      pause_opts.any_flag_seen = true;
+    } else if (ParsePrefixedArg(cur,
+                                "--arrived-file=", pause_opts.arrived_file)) {
+      pause_opts.any_flag_seen = true;
+    } else if (ParsePrefixedArg(cur,
+                                "--release-file=", pause_opts.release_file)) {
+      pause_opts.any_flag_seen = true;
     } else if (cur == "--") {
       ++argi;
       break;
@@ -376,11 +406,12 @@ int main(int argc, char** argv) {
     return 126;
 #endif
   }
-  if (!pause_rename_suffix.empty()) {
-    if (arrived_file.empty() || release_file.empty()) {
+  if (pause_opts.any_flag_seen) {
+    if (pause_opts.suffix.empty() || pause_opts.arrived_file.empty() ||
+        pause_opts.release_file.empty()) {
       std::fputs(
-          "pike_test_launcher: --pause-rename-suffix requires "
-          "--arrived-file and --release-file\n",
+          "pike_test_launcher: --pause-rename-suffix, --arrived-file, and "
+          "--release-file must all be non-empty\n",
           stderr);
       return 2;
     }
@@ -418,7 +449,10 @@ int main(int argc, char** argv) {
         _exit(126);
       }
       char ack = 0;
-      const ssize_t ack_n = ::read(sv[1], &ack, 1U);
+      ssize_t ack_n = 0;
+      do {
+        ack_n = ::read(sv[1], &ack, 1U);
+      } while (ack_n < 0 && errno == EINTR);
       (void)::close(notif_fd);
       (void)::close(sv[1]);
       if (ack_n != 1) {
@@ -433,19 +467,18 @@ int main(int argc, char** argv) {
     const int notif_fd = RecvFd(sv[0]);
     if (notif_fd < 0) {
       (void)::close(sv[0]);
-      (void)::kill(child, SIGKILL);
-      int st = 0;
-      (void)::waitpid(child, &st, 0);
+      KillAndReapChild(child);
       return 126;
     }
     const char ack = 'g';
-    const ssize_t wrote = ::write(sv[0], &ack, 1U);
+    ssize_t wrote = 0;
+    do {
+      wrote = ::send(sv[0], &ack, 1U, MSG_NOSIGNAL);
+    } while (wrote < 0 && errno == EINTR);
     (void)::close(sv[0]);
     if (wrote != 1) {
       (void)::close(notif_fd);
-      (void)::kill(child, SIGKILL);
-      int st = 0;
-      (void)::waitpid(child, &st, 0);
+      KillAndReapChild(child);
       return 126;
     }
     // Detach stdio in the supervisor so the caller's pipes close cleanly when
@@ -459,8 +492,7 @@ int main(int argc, char** argv) {
         (void)::close(devnull);
       }
     }
-    return SuperviseRenamePause(notif_fd, child, pause_rename_suffix,
-                                arrived_file, release_file);
+    return SuperviseRenamePause(notif_fd, child, pause_opts);
 #else
     std::fputs(
         "pike_test_launcher: --pause-rename-suffix is unsupported on this "
