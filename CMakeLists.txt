@@ -298,6 +298,9 @@ add_executable(pike_fake_mcp_http_server tests/support/FakeMcpHttpServer.cpp)
 target_link_libraries(pike_fake_mcp_http_server PRIVATE pike_compile_options)
 pike_enable_fast_build(pike_fake_mcp_http_server STD)
 
+add_executable(pike_test_launcher tests/support/TestLauncher.cpp)
+target_link_libraries(pike_test_launcher PRIVATE pike_compile_options)
+
 # Standalone deliberately-failing fixture suite driven through scripts/check.sh
 # by TestRunnerTest.cpp (kept out of pike_tests so it never fails the suite).
 add_executable(pike_runner_fixture tests/support/RunnerFixture.cpp)
@@ -342,7 +345,7 @@ target_link_libraries(pike_tests
     ${PIKE_UTIL_LIBRARY}
 )
 pike_enable_fast_build(pike_tests TESTS)
-add_dependencies(pike_tests pike_runner_fixture)
+add_dependencies(pike_tests pike_runner_fixture pike_test_launcher)
 
 # ---- Automated Architecture Boundary Verification ----
 pike_verify_architecture_boundaries(
