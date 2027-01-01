@@ -1049,7 +1049,10 @@ void ExtractFileOpsFromRecord(const ConversationRecord& record,
 
 FileLists ComputeFileLists(const FileOperations& ops) {
   FileLists out;
-  out.modified_files.assign(ops.modified.begin(), ops.modified.end());
+  out.modified_files.reserve(ops.modified.size());
+  for (const std::string& path : ops.modified) {
+    out.modified_files.push_back(path);
+  }
   out.read_files.reserve(ops.read.size());
   for (const std::string& path : ops.read) {
     if (!ops.modified.contains(path)) {

@@ -210,7 +210,14 @@ class Result {
     if (has_val_) {
       std::construct_at(&val_, std::move(other.val_));
     } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
       err_ = std::exchange(other.err_, nullptr);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     }
   }
 
