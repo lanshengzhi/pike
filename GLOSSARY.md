@@ -1,359 +1,419 @@
 # Pike
 
-Pike is an autonomous coding-agent runtime for model-driven software engineering in a user's workspace. Domain concepts and canonical names only; implementation details live in source code.
+Pike is a terminal coding agent for Linux. People, shell scripts and applications can use it to work in a software project.
 
 ## Language
 
-### Architecture, Execution, and Presentation
+### Execution
+
+**Invocation**:
+One call to Pike, whether to run the **Agent**, use **Generate**, query state or perform a management operation. The interface and output format are separate choices.
+_Avoid_: Prompt Run, model request
+
+**Agent**:
+The part of Pike that works through a task in a **Session**, using model responses and tools to decide what to do next. The caller defines the task.
+_Avoid_: Message role, terminal interface
+
+**Generate**:
+An operation that returns a text or structured result without keeping a conversation for later use. It can use direct inference or a temporary **Session** for read-only investigation.
+_Avoid_: Output format, Prompt Run
 
 **Headless Core**:
-The conversation, tool orchestration, and session-state capability independent of any user interface or terminal presentation.
-_Avoid_: UI-driven runtime, mixed controller-view engine, owner facade
+The conversation, tool orchestration and session management that Pike provides independently of any user interface.
+_Avoid_: Terminal interface, host application
 
-**Offload Pool**:
-The bounded background execution facility that runs isolated, pure-value computations off the main event reactor and delivers their results back onto the reactor turn.
-_Avoid_: shared-state thread pool, ad-hoc worker thread
+**Session**:
+A conversation with its own identity, **Conversation History** and live state while open. Reopening a saved **Session** restores its history, while resuming generation starts a fresh **Prompt Run** without adding a new user prompt.
+_Avoid_: Invocation, connection
 
-### Configuration, Trust, and Resources
+**Prompt Run**:
+One unit of **Agent** work begun by a prompt or by resuming generation, potentially spanning several **Inference Requests** and **Tool Calls**. The run has its own outcome, distinct from a response’s finish reason and the Pike process’s exit status.
+_Avoid_: Turn, model round trip
 
-**Context File**:
-A Markdown instruction file discovered from the user configuration directory and workspace ancestor directories to guide the agent in the system prompt.
-_Avoid_: Instruction doc, repo rules file
+**Turn ID**:
+The identity of one **Prompt Run**, shared by the records it commits. Several user messages can belong to the same run.
+_Avoid_: Queued message identifier, Entry ID
 
-**Project Trust**:
-The operator's saved or per-run authorization deciding whether a working directory's local configuration and resources may load at startup.
-_Avoid_: Workspace sandbox, tool approval prompt
+**Interrupt**:
+An operator request to stop work in progress. An **Interrupt** can also request that Pike clear the **Prompt Queue**.
+_Avoid_: Kill, Aborted
 
-**Skill**:
-A named capability bundle of instructions and optional supporting files whose summary is advertised in the system prompt and whose full instructions are loaded on demand.
-_Avoid_: Plugin, extension module
+**Aborted**:
+The outcome of a **Prompt Run** that ended by interruption. Pike distinguishes it from a run that failed with an error.
+_Avoid_: Cancelled, soft failure
 
-**Prompt Template**:
-A reusable Markdown prompt exposed as a slash command that expands with positional arguments when invoked.
-_Avoid_: Macro, canned message
-
-**Lifecycle Hook**:
-An out-of-process, non-interactive command configured at user or **Project Trust**-gated project scope that observes or intercepts **Headless Core** lifecycle events without mutating **Session Genesis** or letting project-scoped rules relax **Execution Policy**.
-_Avoid_: callback hook, plugin, extension script, tool hook
-
-### Conversation, Context, and Inference
-
-**Conversation Record**:
-A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, context handoffs, user prompts, assistant turns, tool executions, user shell executions, branch summaries, branch heads, and compaction boundaries.
-_Avoid_: Provider message, wire payload, raw JSON line
-
-**Prompt Prefix**:
-The cacheable context the model already holds on the active branch: system prompt sections, **Tool Selection** declarations, and which skills it may use. **Session Genesis** starts it and later **Runtime Context Deltas** update it. The uncached workspace suffix lives outside it.
-_Avoid_: Prompt cache, system message
-
-**Session Genesis**:
-The first **Conversation Record** that captures the branch’s original structured system prompt sections (or opaque custom prompt), tool declarations, and initial disabled skills. Later **Runtime Context Deltas** leave this record unchanged. The uncached workspace suffix lives outside it.
-_Avoid_: Mutable system message, retroactive header edit
-
-**Runtime Context Delta**:
-An append-only Conversation Record capturing mid-session structured **Prompt Prefix** transitions (updated or removed system prompt sections, **Tool Selection Deltas**, and disabled-skill changes) or external reminders (such as **Lifecycle Hook** context) at the message tail without mutating frozen **Session Genesis**. Per-session uncached suffix context (such as working directory and workspace folders) is instead fixed at session start outside the frozen **Session Genesis** prefix.
-_Avoid_: Retroactive system rewrite, in-place history edit
-
-**Context Compiler**:
-The stateless policy step that selects, orders, formats, and plans cache breakpoints across a branch's Conversation Records into the strictly append-only model-visible window for a single inference call.
-_Avoid_: Session store reader, provider serializer, history mutator
-
-**Context Compaction**:
-The replacement of an old model-visible prefix with a structured summary while retaining the recent suffix and its complete tool-call/tool-result pairs.
-_Avoid_: History deletion, assistant-text copy
-
-**Compaction Boundary**:
-A Conversation Record that carries the replacement summary and the first-kept record identity so repeated compaction and resume rebuild the same **Active Window**.
-_Avoid_: Session reset, checkpoints directory
-
-**Active Window**:
-The part of the active branch the model still sees: the latest **Compaction Boundary**'s summary, the records it kept, and everything after it. Without a boundary, the whole branch.
-_Avoid_: Context entries, active transcript, kept span
-
-**Context Handoff**:
-An atomic **Conversation Record** injected by an **External Host** carrying prior cross-session or cross-runtime conversation history and framing context, compiled by the **Context Compiler** into multi-turn model messages after frozen **Session Genesis** without polluting the operator's first prompt.
-_Avoid_: Inline prompt prefix, synthetic assistant turn, raw transcript dump
-
-**Inference Request**:
-The standardized, product-neutral model input consisting of system instructions, model messages, tool schemas, sampling parameters, session identity, and Cache Plan sent to a Provider Adapter.
-_Avoid_: Session history, conversation record variant
-
-**Cache Plan**:
-The explicit prompt-caching policy on an Inference Request specifying cache retention lifetime, stable prefix breakpoints across directory-independent system instructions, tool declarations, and conversation messages, and the resolved Cache Routing Key. Per-run system suffix context follows the cacheable system prefix and is excluded from prefix routing.
-_Avoid_: Implicit provider heuristic, scattered cache flags
-
-**Cache Routing Key**:
-The deterministic sticky-routing identifier carried on a Cache Plan to align upstream KV-cache replica routing. Scoped per provider route as prefix-shared (reusing cold-start KV cache across fresh sessions and equivalent working directories with identical system instructions and tool declarations in the cacheable prefix), session-isolated (partitioned per session), or disabled (omitted).
-_Avoid_: Hardcoded endpoint URL checks, adapter-side session-id fallback
-
-**Model Runtime**:
-The single concrete runtime module that owns provider configuration, `Provider Credential Store` resolution, live onboarding probes, `Model Catalog` lifecycle, stream idle-timeout enforcement, and direct inference dispatch across headless CLI, live sessions, and offline mock runs.
-_Avoid_: Provider manager, Model Router (as a separate public module), duplicated config bridge, frontend router wrapper
-
-**Model Catalog**:
-The runtime's resolved set of available model identities and capability metadata for active provider routes, assembled inside the Model Runtime from operator declarations, cached and live provider discovery, and family heuristics with explicit provenance and unknown-value semantics.
-_Avoid_: Built-in model table, provider configuration, endpoint list
-
-**Provider Preset**:
-A built-in protocol and default-endpoint template for a well-known model vendor that stays inactive until the operator supplies credentials or configures it explicitly.
-_Avoid_: Built-in provider route, always-on provider
-
-**Provider Credential Store**:
-The private, mode-restricted local store holding operator-supplied provider API keys and gateway tokens separately from shareable configuration files, consulted after an inline key and before environment variables.
-_Avoid_: Inline config secret, shell-only auth
-
-**Metadata Provenance**:
-The recorded origin of a Model Catalog entry's capabilities and limits — declared by the operator, discovered live, loaded from local cache, inferred by model-family heuristic, or explicitly unknown.
-_Avoid_: Confidence score, implicit fallback
-
-**Provider Adapter**:
-The internal pure-streaming wire-protocol seam inside the Model Runtime (implemented by each native protocol and the internal Mock Adapter) that streams an Inference Request and emits normalized events and a terminal outcome without carrying catalog or selection state.
-_Avoid_: External proxy daemon, session manager, catalog-bearing adapter, coding-agent provider
-
-**Mock Adapter**:
-The built-in deterministic internal Provider Adapter mounted via `Model Runtime`'s mock factory to replay recorded streams or scripted turns and errors without network access.
-_Avoid_: External mock server, test-only stub, outer virtual test double
-
-**Session Affinity**:
-The association of inference requests with a session identity for correlation and, when a provider route selects session-scoped cache routing, per-session upstream prompt-cache isolation.
-_Avoid_: Session metadata, auth token
+**Recovery Policy**:
+The rules for deciding whether an inference failure warrants a retry, **Context Compaction** or an end to the **Prompt Run**.
+_Avoid_: Provider retry, error message matching
 
 ### Session Lifecycle and Queuing
 
 **Session Coordinator**:
-The session-lifetime owner responsible for command admission, active branch selection, activity serialization, and coordinated history commits.
+The authority within a live **Session** that admits commands, coordinates work, selects the active branch and commits changes to **Conversation History**.
 _Avoid_: UI controller
 
 **Session Settings**:
-The values in effect for one session's active model, thinking level, prompt-cache policy, automatic compaction, automatic retry, and queue delivery, each resolved from what the user chose for this session, the active branch's history, and `config.json`. The **Read Model** shows exactly the values that inference uses.
-_Avoid_: Runtime config, user settings (the `config.json` file), Execution Policy
-
-**Prompt Run**:
-The single-request lifecycle object governing one admitted user prompt from initial model streaming through tool batches, structured recovery, queued message injection, and terminal completion, anchored by a durable identity for **External Host** turn correlation, rollback, and fork boundaries.
-_Avoid_: raw agent loop, Turn Engine, provider turn
-
-**Aborted**:
-The terminal outcome of a Prompt Run that ended because the operator interrupted it — distinct from Error, which reports a failure. An aborted run is not a failure.
-_Avoid_: cancelled, interrupted (as an outcome), soft failure
-
-**Interrupt**:
-The operator action that requests an in-flight Prompt Run to stop; its terminal result is an Aborted outcome.
-_Avoid_: cancel (as an action), kill
-
-**Recovery Policy**:
-The structured decision rule in a Prompt Run that maps typed inference failures to backoff retries, automatic context compaction, or terminal errors without inspecting error text.
-_Avoid_: Regex error matcher, adapter-level silent retry
+The effective choices for a **Session**, resolved from operator preferences, branch history, configuration and available capabilities. The **Read Model** shows the values Pike uses, which may differ from the values requested.
+_Avoid_: Configuration file, Execution Policy
 
 **Steering Message**:
-A user message submitted while a Prompt Run is active, injected after the current assistant response and all of its tool calls complete, before the next model request.
-_Avoid_: Mid-stream injection, immediate interrupt
+Input intended to guide an active **Prompt Run** after the current assistant response and its tool work finish, before the next **Inference Request**.
+_Avoid_: Interrupt, immediate injection
 
 **Follow-Up Message**:
-A user message submitted while a Prompt Run is active that is injected only when no tool work and no Steering Message remain, i.e. when the run would otherwise settle.
-_Avoid_: Second prompt run, automatic restart
+Input that an active **Prompt Run** takes up when it would otherwise finish and no tool work or **Steering Message** remains. Delivery continues the same run.
+_Avoid_: Separate Prompt Run, automatic restart
 
 **Prompt Queue**:
-The ordered, observable holding area for Steering and Follow-Up messages not yet injected into a Prompt Run; it survives an aborted run so a frontend can render and retrieve pending messages. After an interrupt or a failed run it waits until the operator submits a prompt again; no other activity releases it.
-_Avoid_: Worker queue, thread mailbox
+The ordered set of **Steering Messages** and **Follow-Up Messages** awaiting delivery in a live **Session**. Each queued message has its own identity, and the operator can explicitly clear the queue.
+_Avoid_: Conversation History, worker queue
+
+**Held Input**:
+Input that remains in the **Prompt Queue** after an interruption or failure without automatically starting another **Prompt Run**. Submitting a prompt can release it for delivery.
+_Avoid_: Discarded input, committed prompt
+
+**Idle**:
+The state of an open **Session** with no active **Prompt Run**. The **Prompt Queue** can still contain messages.
+_Avoid_: Settled
 
 **Settled**:
-The session state in which no Prompt Run is active and no queued message remains, keeping interactive input unlocked; distinct from the end of one low-level run that may leave queued messages behind.
-_Avoid_: Idle, finished flag, fully drained
+The condition that no **Prompt Run** is active and the **Prompt Queue** is empty.
+_Avoid_: Idle, end of a single run
 
 **Interaction Request**:
-A cancelable question from **Headless Core** to the operator, projected in the **Read Model**, whose asker waits for a structured response (via an interactive frontend or an **External Host**). A **Tool Approval** pauses its **Prompt Run**; an MCP server may ask at any time, even while the session is idle. One is open at a time, until it is answered or taken back.
-_Avoid_: user prompt, callback hook, extension UI event
+A question from the **Headless Core** that awaits a response from the operator or an **External Host**. A **Tool Approval** can pause a **Prompt Run**, while an MCP server can ask a question even when the **Session** is **Idle**.
+_Avoid_: User prompt, Lifecycle Hook
 
-### Tools and MCP
+### Configuration, Trust and Resources
+
+**Context File**:
+A Markdown file whose instructions Pike includes in the system prompt for a user or workspace.
+_Avoid_: Prompt Template, configuration file
+
+**Project Trust**:
+The operator’s decision about whether Pike may load project-local configuration and resources from a workspace.
+_Avoid_: Workspace sandbox, Tool Approval
+
+**Skill**:
+A named set of instructions and optional supporting files that the operator or model can invoke when available to them.
+_Avoid_: Plugin, extension module
+
+**Prompt Template**:
+A reusable prompt that expands with the arguments supplied to its slash command.
+_Avoid_: Skill, canned message
+
+**Lifecycle Hook**:
+An external command that observes or intervenes in a session event. Project hooks require **Project Trust** and can only tighten **Execution Policy**.
+_Avoid_: Plugin, tool callback
+
+### History and Persistence
+
+**Conversation Record**:
+One fact in a **Session**’s history, such as a submitted prompt, an assistant response or a branch change. Some records describe state that the model never sees.
+_Avoid_: Model message, storage line
+
+**Conversation History**:
+The tree of **Conversation Records** in a **Session**, together with the cursor that selects the active branch. A copy of the history conveys no live **Session Grants**.
+_Avoid_: Transcript, Active Window
+
+**Session ID**:
+The identity of a **Session** across openings, independent of its storage location.
+_Avoid_: Session Locator, daemon key
+
+**Session Locator**:
+The path by which Pike can find a persisted **Session**.
+_Avoid_: Session ID, workspace root
+
+**Entry ID**:
+The identity of one **Conversation Record** within a **Session**.
+_Avoid_: Turn ID, line number
+
+**Branch Head**:
+A **Conversation Record** that preserves a change of the active cursor, including a return to the start of the branch. Earlier branches remain in **Conversation History**.
+_Avoid_: Last record, destructive rollback
+
+**Session Store**:
+The repository of saved **Sessions** and their branched **Conversation Histories**.
+_Avoid_: Active branch, in-memory transcript
+
+**Fork**:
+A new **Session** with its own **Session ID** and the ancestry leading to a selected point in the source history.
+_Avoid_: Clone, branch switch
+
+**Clone**:
+A new **Session** with its own **Session ID** and a copy of the entire **Conversation History**, including the active cursor.
+_Avoid_: Fork, branch switch
+
+**Import**:
+The creation of a local **Session** from externally supplied session data.
+_Avoid_: Context Handoff, resume
+
+### Context and Media
+
+**Session Genesis**:
+The immutable **Conversation Record** of a branch’s initial system instructions, tool declarations and **Skill** visibility.
+_Avoid_: Mutable system message, current settings
+
+**Runtime Context Delta**:
+A **Conversation Record** that adds context to a branch without changing **Session Genesis**. It can record a change to the **Prompt Prefix** or a reminder such as context from a **Lifecycle Hook**.
+_Avoid_: History rewrite, replacement system prompt
+
+**Prompt Prefix**:
+The effective system instructions, tool declarations and **Skill** visibility derived from **Session Genesis** and subsequent **Runtime Context Deltas**, excluding the workspace suffix. Stable ordering helps cache reuse but provides no evidence of what a provider has cached.
+_Avoid_: Prompt cache, entire Inference Request
+
+**Active Window**:
+The part of the active branch available for context compilation. It covers the whole branch until **Context Compaction**, then the latest summary, the records retained with it and subsequent records.
+_Avoid_: Conversation History, literal model input
+
+**Context Compiler**:
+The part of Pike that selects and arranges context for one **Inference Request** from the **Prompt Prefix**, workspace context and **Active Window**.
+_Avoid_: Session Store, Provider Adapter
+
+**Context Compaction**:
+The replacement of older context with a summary while keeping recent exchanges and pairing each retained **Tool Call** with its result. The original records remain in **Conversation History**.
+_Avoid_: History deletion, session reset
+
+**Compaction Boundary**:
+The **Conversation Record** that supplies a compaction summary and identifies where the retained part of the **Active Window** begins.
+_Avoid_: Branch Head, checkpoint
+
+**Context Handoff**:
+A single **Conversation Record** carrying prior dialogue and framing context supplied by an **External Host**. The **Context Compiler** can present that dialogue as several messages without attributing it to native **Prompt Runs**.
+_Avoid_: Import, first user prompt
+
+**Attachment**:
+An item supplied with a prompt or **Generate** request for use as **Media**.
+_Avoid_: Media Reference, tool output
+
+**Media**:
+The image or document content of an **Attachment**. Pike can combine identical **Attachments** within one submission.
+_Avoid_: Filename, Media Reference
+
+**Media Reference**:
+A description of **Media** that lets Pike retrieve the content separately from the **Conversation Record** that refers to it.
+_Avoid_: Inline content, original file path
+
+**Media Blob Store**:
+The shared local store in which identical **Media** can share one saved copy across **Sessions**.
+_Avoid_: Session Store, temporary upload folder
+
+### Model Access and Inference
+
+**Inference Request**:
+The model input and generation instructions Pike prepares for a call through a **Provider Adapter**. A request describes what Pike asks for, while an attempt to send it can end without confirmation of delivery.
+_Avoid_: Conversation History, Prompt Run
+
+**Cache Plan**:
+The prompt caching preferences for an **Inference Request**, including the parts eligible for reuse and any **Cache Routing Key**.
+_Avoid_: Cache hit, reported cache usage
+
+**Cache Routing Key**:
+A hint to a provider to route related **Inference Requests** together for possible cache reuse. Its scope can follow a shared prefix or a single **Session**.
+_Avoid_: Cache guarantee, credential
+
+**Session Affinity**:
+The association of related **Inference Requests** with a **Session** for correlation and, where supported, a routing hint.
+_Avoid_: Authentication, guaranteed cache reuse
+
+**Model Runtime**:
+The part of Pike that resolves provider access, maintains the **Model Catalog** and dispatches **Inference Requests**.
+_Avoid_: Provider Adapter, frontend model picker
+
+**Gateway**:
+An external service that accepts model requests and routes them to upstream models. Pike can use a gateway or connect directly to a provider.
+_Avoid_: Model Runtime, External Host
+
+**Model ID**:
+The identifier of a model on a provider route. The same identifier can occur on several routes.
+_Avoid_: Display name, provider name
+
+**Model Discovery**:
+Learning which models and capabilities a provider advertises. A listing alone establishes neither selection nor permission to use a model.
+_Avoid_: Model Selection, access check
+
+**Model Catalog**:
+Pike’s view of known models and their capabilities, drawn from configuration, live or cached **Model Discovery** and estimates based on model families.
+_Avoid_: Enabled models, endpoint list
+
+**Metadata Provenance**:
+The origin of information about a model in the **Model Catalog**. Different capabilities and limits can have different sources or an unknown origin.
+_Avoid_: Confidence score, implicit fallback
+
+**Model Selection**:
+The choice of a model and provider route for inference.
+_Avoid_: Model Discovery, permission to use a model
+
+**Provider Preset**:
+A built-in starting configuration for a known provider that the operator can activate.
+_Avoid_: Active route, account
+
+**Provider Credential Store**:
+The private local store for provider credentials kept separately from shareable configuration.
+_Avoid_: Environment variable, provider configuration
+
+**Provider Adapter**:
+The part of the **Model Runtime** that translates an **Inference Request** into a provider’s protocol and interprets the response stream.
+_Avoid_: Gateway, session manager
+
+**Mock Adapter**:
+A deterministic **Provider Adapter** that supplies scripted or recorded responses and errors offline.
+_Avoid_: External mock server, live provider
+
+**Usage**:
+Token counts and any associated costs recorded for inference, including reported cache reads and writes. A **Prompt Run** can accumulate usage over many calls.
+_Avoid_: Context Occupancy, spending limit
+
+**Reported Cost**:
+The amount a provider reports for inference, which can be zero. Pike distinguishes it from an estimate based on **Model Catalog** pricing.
+_Avoid_: Estimated cost, list price
+
+**Context Occupancy**:
+The amount of the model’s context window in use, based on the latest applicable assistant response. **Usage** totals can span many such responses.
+_Avoid_: Cumulative token count, billed total
+
+### Tools and Authorization
+
+**Tool Call**:
+A request to use a named tool with particular arguments. Pike can decline the call before **Tool Execution** begins.
+_Avoid_: Tool result, Tool Execution
+
+**Tool Execution**:
+The work a tool performs in response to a **Tool Call**. Changes it makes can persist even if the operation fails or its output is withheld.
+_Avoid_: Tool Call, visible output
 
 **Tool Pipeline**:
-The ordered validation, path-resolution, scheduling, execution, and result-normalization sequence applied identically to every tool call, whether issued directly, through `tool_call`, or nested inside **Script Execution**.
-_Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
+The shared process for evaluating and carrying out **Tool Calls**, whether direct, deferred or nested in **Script Execution**.
+_Avoid_: Tool registry, tool callback
 
 **Execution Policy**:
-The session-scoped authorization rule governing whether each **Tool Pipeline** call (including nested calls inside **Script Execution**) runs automatically, requires **Tool Approval**, or is denied — strictly distinct from startup **Project Trust**.
-_Avoid_: RuntimeMode, permission mode, workspace sandbox, Project Trust
+The rules that determine whether a proposed operation is allowed, requires **Tool Approval** or is denied.
+_Avoid_: Project Trust, workspace sandbox
 
 **Tool Approval**:
-An **Interaction Request** raised by the **Tool Pipeline** before executing a direct or nested **Script Execution** tool call so the operator or an **External Host** can allow or deny that action.
-_Avoid_: Project Trust, workspace trust, sandbox prompt
+An **Interaction Request** for a decision on a proposed operation under **Execution Policy**.
+_Avoid_: Project Trust, tool activation
 
-**Read Projection**:
-The literal, raw un-prefixed text page (without per-line `N→` prefixes or redundant headers on full reads, plus optional truncated symbol jump-maps and continuation footers), directory listing, or validated image produced by a single `read` invocation alongside its structured file metadata and continuation coordinates.
-_Avoid_: Read Model, file dump, cached snippet
-
-**Read Budget**:
-The coordinated line, character, estimated-token, and per-line soft-cap bounds governing how much literal content a single Read Projection may emit.
-_Avoid_: byte cap, hard truncation limit
-
-**Read Cursor**:
-The 1-based `offset` coordinate (positive line or directory entry number, or negative line count from EOF for files) identifying where a Read Projection starts or resumes after a Page Stop.
-_Avoid_: file offset, seek pointer
-
-**Page Stop**:
-The closed terminal outcome of a single paginated Read Projection carrying any continuation Read Cursor, kept distinct from assistant-turn `stop_reason`.
-_Avoid_: stop_reason, truncation flag
-
-**Read Path Recovery**:
-The bounded single-directory lookup performed when a `read` target is not found: silently opening a unique canonical look-alike regular-file sibling in the same directory, or enriching the `NotFound` error with up to three ranked sibling suggestions.
-_Avoid_: fuzzy file opener, blind glob fallback
-
-**File Identity**:
-The filesystem metadata fingerprint attached to a Read Projection to detect concurrent external edits without re-reading file contents.
-_Avoid_: file handle, content hash, inode cache
-
-**Fuzzy Match**:
-The second-chance text match used when an edit target is not present verbatim, folding minor typographic and whitespace differences while preserving untouched bytes on surrounding lines.
-_Avoid_: Approximate match, regex replace, best-effort patch
-
-**Command Execution**:
-A single stateless, process-group-isolated shell invocation and its deterministic terminal outcome, sanitized bounded output projection, and body-free structured metadata, using a synchronous `{ command, timeout? }` contract with no default timeout.
-_Avoid_: persistent shell session, raw subprocess wrapper, detached background job
-
-**Execution Stop**:
-The closed terminal outcome of a single Command Execution, kept distinct from assistant-turn `stop_reason` and Page Stop.
-_Avoid_: stop_reason, raw exit status
-
-**Orphaned Pipe**:
-The condition in which a Command Execution's shell process has exited while descendant processes still hold inherited output descriptors open past the post-exit drain window, resolved by terminating surviving process-group members and disclosing the shell's exit status.
-_Avoid_: zombie hang, lingering pipe timeout
-
-**Output Spill**:
-The single-owner, session-scoped sanitized UTF-8 log file streamed directly to disk when a Command Execution or Script Execution overflows its inline budget, atomically compacted via a sibling file above its watermark without killing the run for `read` continuation.
-_Avoid_: double spillover, leaked temporary log, in-memory tail ring
-
-**Script Execution**:
-A single stateless, process-isolated `codemode` sandbox invocation that orchestrates existing Tool Pipeline tools without direct filesystem, network, timer, or host-state access, returning a bounded output projection and body-free structured metadata.
-_Avoid_: embedded plugin VM, persistent script session, raw eval call
-
-**Script Stop**:
-The closed terminal outcome of a single Script Execution, kept distinct from assistant-turn `stop_reason`, Page Stop, and Execution Stop.
-_Avoid_: stop_reason, execution_stop, generic script failure
-
-**Script Store**:
-The branch-scoped key-value JSON state persisted as **Conversation Records** across **Script Executions**, committed only when a run ends in `completed` and reconstructed along the active branch from its root.
-_Avoid_: VM heap state, global cache, temp file store
+**Session Grant**:
+Permission granted through **Tool Approval** for a specific scope of subsequent operations in the live **Session**. It expires when the session ends or its **Execution Policy** changes.
+_Avoid_: Permanent permission, Project Trust
 
 **Tool Schema**:
-The model-facing declaration of a tool's name, description, and input shape (either a JSON schema derived from a **Wire Struct** or received from a remote server, or a grammar-constrained freeform input for supported **Provider Adapters**), carried in every **Inference Request**.
-_Avoid_: Function signature, JSON blob, tool descriptor
+The model-facing description of a tool and the input it accepts.
+_Avoid_: Tool implementation, function signature
 
 **Registered Tool**:
-A tool known to the **Tool Pipeline**. Registration alone implies neither activation nor callability.
-_Avoid_: Enabled tool, active tool as a synonym for registered
+A tool known to the **Tool Pipeline**. Registration alone establishes neither activation nor callability.
+_Avoid_: Enabled tool, Active Tool
 
 **Tool Selection**:
-The rules that determine which tools the **Tool Pipeline** retains, activates, and makes callable on each route under the current **Tool Exposure**. Automatic and manual activation respect explicit exclusions, preserve the relative order of tools that remain active, and append newly active tools.
+The rules that determine which **Registered Tools** Pike retains and activates and which routes can use them under **Tool Exposure**.
 _Avoid_: Tool Exposure, Execution Policy
 
 **Active Tool**:
-A **Registered Tool** selected for the current model-facing tool set. An active tool can remain callable through **Script Execution** when its direct declaration is suppressed, and changes to the active set leave frozen **Session Genesis** declarations intact.
-_Avoid_: Registered tool as a synonym for active, frozen declaration
+A **Registered Tool** selected for the current model-facing set. Its direct declaration can be suppressed while it remains available through **Script Execution**.
+_Avoid_: Registered Tool, Declared Tool
 
 **Declared Tool**:
-A tool whose **Tool Schema** the model received for a specific **Inference Request**, either in the initial list or through an update. A direct call must match a declaration from that request and remain eligible at execution time.
-_Avoid_: Registered tool, active tool as a synonym for declared
+A tool whose **Tool Schema** Pike includes in a particular **Inference Request**, initially or through an update. A direct call also requires the tool to remain callable when Pike handles the call.
+_Avoid_: Active Tool, approved tool
 
 **Tool Selection Delta**:
-The part of a **Runtime Context Delta** recording added or revised **Tool Schemas**, removed names, ordered active names, and promoted names. Replaying the deltas on the active branch recovers its selection across compaction, resume and fork.
+The part of a **Runtime Context Delta** that records changes in tool declarations, activation and promotion on a branch.
 _Avoid_: Separate record, tool result
 
 **Callable Tool**:
-A **Registered Tool** available on a particular route under **Tool Selection** and **Tool Exposure**. Each invocation remains subject to **Execution Policy** and may require **Tool Approval**.
-_Avoid_: Approved tool, active tool as a synonym for callable
+A **Registered Tool** eligible for a particular route under **Tool Selection** and **Tool Exposure**. Each call still requires authorization under **Execution Policy**.
+_Avoid_: Approved tool, Active Tool
 
 **Tool Exposure**:
-The visibility policy governing whether a **Registered Tool** is eligible for direct declaration (`direct`), restricted to direct model calls (`model-only`), exposed indirectly (`deferred` or `codemode`), or hidden. Both indirect modes allow **Script Execution**. Discovery through `tool_search` or explicit activation can promote either mode for declaration on the next request, subject to **Tool Selection**.
-_Avoid_: Tool filter, MCP visibility
+The policy governing how a tool can be presented to the model and reached through direct calls, discovery or **Script Execution**.
+_Avoid_: Tool Selection, Tool Approval
 
-**Wire Struct**:
-The single declarative source of an external boundary contract (such as a built-in tool's arguments, a configuration file, a machine protocol frame, or a session record), from which parsing, serialization, and schema validation derive without code generation.
-_Avoid_: Hand-synced schema literal, argument DTO, dynamic JSON bag
+### Reading, Editing and Execution
 
-**MCP Peer**:
-The client half of one MCP server conversation — request identity, response matching, the initialize-then-discover sequence, and the handling of messages that break the protocol — written once and shared by every MCP transport.
-_Avoid_: Transport wrapper, per-transport protocol copy, connection object
+**Read Projection**:
+The page of text, directory entries or image returned by a read, together with any information needed to continue.
+_Avoid_: Read Model, cached snippet
 
-**Protocol Violation**:
-A message from an MCP server that the conversation cannot take as an answer, a request, or a notification: one that cannot be decoded, or a response that names no pending request.
-_Avoid_: Malformed frame, transport error
+**Read Budget**:
+The limits on how much content a single **Read Projection** can include.
+_Avoid_: File size limit, byte count
 
-**Violation Policy**:
-How an MCP Peer takes a Protocol Violation: end the whole conversation, or fail only the exchange the message belonged to.
-_Avoid_: Error suppression, per-frame retry mode
+**Read Cursor**:
+The position in a file or directory at which a **Read Projection** starts or resumes.
+_Avoid_: Byte offset, branch cursor
 
-### Persistence, Projection, and Hosting
+**Read Path Recovery**:
+The fallback when a read misses its target. Pike can open a uniquely matching sibling file or suggest likely alternatives in the same directory.
+_Avoid_: Recursive search, blind glob fallback
 
-**Conversation History**:
-The in-memory branched tree of Conversation Records and active cursor for a session, distinct from its persistent storage encoding.
-_Avoid_: Database table, log file handle
+**File Identity**:
+The observed filesystem attributes Pike uses to detect changes to a file between a read or write and a later edit.
+_Avoid_: File handle, content hash
 
-**Branch Head**:
-An append-only **Conversation Record** in the **Session Store** recording the active branch cursor so in-place branch switches and rollbacks survive reload and eviction without creating separate session files.
-_Avoid_: File fork, destructive truncation, implicit EOF leaf
+**Fuzzy Match**:
+A fallback match for an edit when the target text differs only in minor typography or whitespace.
+_Avoid_: Regex replacement, best-effort patch
 
-**Session Store**:
-The append-only JSONL persistence store that commits branched Conversation Histories per workspace and supports session discovery, search, rename, delete, fork, clone, and portable export/import.
-_Avoid_: Caller-drained async channel, scattered queries, embedded SQL database
+**Command Execution**:
+A single foreground shell command whose result includes its outcome and a bounded view of its output.
+_Avoid_: Persistent shell, background job
 
-**Session Locator**:
-The canonical `.jsonl` file path identifying a persisted session across workspaces and session directories.
-_Avoid_: Raw database filename, synthetic hash locator
+**Orphaned Pipe**:
+A pipe that a descendant of a **Command Execution** keeps open after the shell exits, preventing normal completion of output collection.
+_Avoid_: Zombie process, command timeout
 
-**Media Blob Store**:
-The content-addressed local binary store that deduplicates and persists operator-attached image and document bytes separately from the **Session Store** so **Conversation Records** and **Read Model** projections carry only lightweight media references.
-_Avoid_: Inline base64 journal, attachment cache, temp upload folder
+**Output Spill**:
+Output saved separately so it can be read beyond the portion shown inline.
+_Avoid_: Full transcript, discarded output
+
+**Script Execution**:
+One isolated run of a Codemode script that uses **Tool Calls** for access to the workspace and external services.
+_Avoid_: Persistent script session, plugin
+
+**Script Store**:
+Branch-scoped state shared across **Script Executions**. Only a completed script commits its changes to this state, independently of any effects of its **Tool Calls**.
+_Avoid_: Global cache, worker memory
+
+### Projection and Hosting
 
 **Session Command**:
-An explicit intent submitted by a frontend to the Session Coordinator to mutate session state or start/cancel work.
-_Avoid_: Direct state mutation, shared mutable pointer
+A request to the **Session Coordinator** to change session state or control work.
+_Avoid_: Direct state mutation, shell command
 
 **Read Model**:
-The complete, self-sufficient, frontend-independent projection of session state, including active tool execution progress, that allows any client to reconstruct current state deterministically.
-_Avoid_: Multi-channel event stream, push-only tool delta
+The frontend-independent view of a **Session**’s state and work in progress. The history portion of a snapshot can cover the full history, the **Active Window** or metadata alone.
+_Avoid_: Event stream, transcript
 
 **Session Activity**:
-The one thing a session is doing right now: waiting for the operator, retrying, compacting, summarizing a branch, running, running a `!` command, or nothing. An open **Interaction Request** outranks all work; an MCP server waiting for authorization counts only when nothing else goes on. Every status indicator of a frontend shows the same one.
-_Avoid_: Spinner state, busy flag, run status
+The work or wait a frontend presents as the current state of a **Session**, derived from the **Read Model**. An open **Interaction Request** takes priority over the work awaiting its answer.
+_Avoid_: Spinner state, busy flag
 
 **Session Channel**:
-The single in-process frontend seam owning the session runtime lifecycle through which built-in interactive frontends and the **Host Protocol** endpoint observe the **Read Model**, submit **Session Commands**, and manage active model selection.
-_Avoid_: Direct coordinator reference in UI, duplicated client facade, Session Transport
+The in-process interface through which frontends and the **Host Protocol** endpoint manage a live **Session**, submit **Session Commands** and observe the **Read Model**.
+_Avoid_: Host Protocol, direct coordinator access
 
 **Session Spec**:
-The single strongly-typed, pure-data session configuration and declarative **Wire Struct** shared across `SessionChannel::Open`, CLI `--daemon`, `--mode host`, and **Resident Daemon** session RPCs (`daemon_attach`, `daemon_run`, `daemon_open_session`), separating immutable creation settings from hot-swappable keyed reuse overrides.
-_Avoid_: SessionCreationProfile, parallel options DTO, flat daemon shorthand fields
+The choices supplied when opening a **Session** or reusing a **Resident Session**. Some choices are fixed at creation, while others can change on reuse.
+_Avoid_: Session Settings, saved history
 
 **External Host**:
-An out-of-process embedding application (such as a desktop workbench, IDE, or orchestrator) that drives Pike's **Headless Core** over the **Host Protocol**, presents the **Read Model**, and mediates operator responses to **Interaction Requests**.
-_Avoid_: Provider, agent provider, provider host, agent client, bare Host
+An application outside Pike that drives a **Session** over the **Host Protocol** and can present state and mediate **Interaction Requests**.
+_Avoid_: Provider, Gateway, bare Host
 
 **Host Protocol**:
-The out-of-process, transport-agnostic bidirectional protocol connecting an **External Host** to a **Session Channel** (directly or through a **Resident Daemon**) to exchange **Session Commands**, **Read Model** projections, and **Interaction Requests**.
-_Avoid_: RPC mode, provider API, agent protocol, Session Channel
+The bidirectional protocol an **External Host** uses to exchange **Session Commands**, **Read Model** projections and **Interaction Requests** with Pike.
+_Avoid_: Provider API, Session Channel
 
 **Resident Daemon**:
-A long-lived local process that keeps multiple **Session Channels** warm across separate headless invocations.
-_Avoid_: background server, sidecar, daemon proxy
+A long-lived local process that keeps **Session Channels** available across headless invocations.
+_Avoid_: Sidecar, daemon proxy
 
 **Resident Session**:
-A **Session Channel** hosted inside a **Resident Daemon** with single-client exclusive attachment, either keyed (retained across invocations until closed or evicted while **Settled** and detached) or ephemeral (scoped to one invocation and reaped on completion or client disconnect).
-_Avoid_: cached session, warm worker, daemon slot
+A **Session** hosted by a **Resident Daemon** with at most one attached client. A keyed session can outlive its attachment, while an ephemeral one belongs to a single invocation.
+_Avoid_: Cached session, warm worker
 
 **Daemon Routing**:
-The client-side policy deciding whether a headless invocation connects to an already-running **Resident Daemon** or runs in-process, never spawning an implicit background daemon.
-_Avoid_: auto-daemon, transparent proxy, daemon autostart
-
-**Terminal Port**:
-The single terminal and OS host seam beneath an interactive TUI session—shared by the live TTY runtime and virtual test terminals—that emits rendered terminal bytes, reports dimensions, and delegates host OS interactions without exposing POSIX TTY mechanics.
-_Avoid_: Direct TTY handle, UI test hook, renderer callback bag, duplicate TerminalHost
-
-### Repository Engineering
-
-**Agentic Ergonomics**:
-The repository engineering standard measuring how reliably a coding agent can discover contracts, make local changes, run targeted deterministic checks, and act on high-SNR feedback without human rescue.
-_Avoid_: agent-friendly, LLM-friendly, developer experience
-
-**Verification Loop**:
-The closed-loop feedback cycle through which an agent edits, compiles, filters tests, and diagnoses failures with high signal-to-noise ratio.
-_Avoid_: CI pipeline, parity gate, test suite
+The choice between running a headless invocation locally and sending it to an already running **Resident Daemon**.
+_Avoid_: Daemon autostart, transparent proxy

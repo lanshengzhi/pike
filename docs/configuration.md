@@ -1,0 +1,37 @@
+# Configuring Pike
+
+## Choose a profile
+
+Run `pike --agent-dir /path/to/profile` to put Pike's configuration, data and state under one directory. Use the same directory on later invocations to find the same credentials and sessions. A separate profile still has access to the working directory and inherited environment.
+
+With no explicit directory, Pike chooses each root independently. The override in the table takes precedence over `PIKE_AGENT_DIR`, followed by the XDG location and finally the home fallback.
+
+| Root | Override | XDG location | Home fallback |
+| --- | --- | --- | --- |
+| Configuration | `PIKE_CONFIG_DIR` | `$XDG_CONFIG_HOME/pike` | `~/.config/pike` |
+| Data | `PIKE_DATA_DIR` | `$XDG_DATA_HOME/pike` | `~/.local/share/pike` |
+| State | `PIKE_STATE_DIR` | `$XDG_STATE_HOME/pike` | `~/.local/state/pike` |
+
+Keep the data directory private. It holds sessions, media blobs and separate `provider-credentials.json` and `mcp-credentials.json` stores. The state directory holds artifacts and the model catalog cache. See [session management](sessions.md) before moving or deleting data.
+
+## Configure a model provider
+
+Run `pike provider list` to inspect the configured providers. For a built-in provider such as Anthropic, run `pike provider login anthropic` and follow the prompt. Use `--oauth` for OAuth login where supported. For a custom endpoint, `pike provider add` starts the setup wizard. See `pike provider --help` for noninteractive options. Keep secrets out of command arguments, project files and logs.
+
+Use `pike --list-models --offline` to inspect locally available model information. Choose a listed model with `pike --model <provider/model>`. A catalog entry alone cannot establish that the credentials work or the endpoint will accept a request. See [provider credential selection](adr/0015-provider-credential-order.md) when multiple credentials are available. Use `pike provider logout <name>` to remove a stored login.
+
+## Set defaults and review project resources
+
+Edit `config.json` in the configuration directory. For example, to start with a small set of built-in tools, use this JSON object in a fresh profile or add the field to the existing object.
+
+```json
+{
+  "default_tools": ["read", "grep", "find"]
+}
+```
+
+Pike reads user defaults and can merge a trusted workspace's `.pike/config.json`. Project tool modifiers can change the inherited list. Review the resulting [tool selection](tools.md) before use. Explicit startup choices, branch history and live session overrides also affect what a session uses. See [Session Settings](adr/0012-session-settings-precedence.md) for when changes take effect.
+
+The configuration directory also contains `keybindings.json`, `mcp.json`, `hooks.json` and the `skills/`, `prompts/` and `themes/` directories. Project resources under `.pike/` can supply instructions or launch programs. Review them before granting trust. `trust.json` stores saved decisions. For one run, `--approve` trusts project resources and `--no-approve` declines them. With the default prompt policy, a headless invocation cannot ask you to trust an undecided project.
+
+Project Trust and permission to execute an individual tool are separate decisions. Use `--no-context-files` to disable `AGENTS.md` and `CLAUDE.md` discovery, `--no-hooks` to disable Lifecycle Hooks and `--no-mcp` to disable MCP loading. See [command-line use](usage.md) for inspection and scripting.

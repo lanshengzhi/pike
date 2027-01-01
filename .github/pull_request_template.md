@@ -1,7 +1,7 @@
 ## Summary
 
-<!-- The smallest view that makes the change clear: a tree, call flow, state
-     transition, or diff sketch. Link the originating issue when there is one. -->
+<!-- What changes for a caller or maintainer? Why is it needed?
+     Link the originating issue or decision. Include a short example if useful. -->
 
 ## Evidence
 
@@ -26,3 +26,7 @@
 **Blast Radius:** <!-- one word -->
 
 <!-- Which users, modules, sessions, or workflows are affected? -->
+
+## Before merging
+
+- [ ] The person merging has checked that the final commit message preserves what changed and why, including after a squash.
