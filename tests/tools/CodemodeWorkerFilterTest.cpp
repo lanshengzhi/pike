@@ -4,6 +4,7 @@
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/tools/CodemodeWorker.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -94,7 +95,8 @@ pid_t FindWorkerChild() {
     const auto cmdline =
         pike::ReadFileToString("/proc/" + std::to_string(*pid) + "/cmdline");
     if (cmdline.has_value() &&
-        cmdline->find("--internal-codemode-worker") != std::string::npos) {
+        cmdline->find(pike::tools::kInternalCodemodeWorkerFlag) !=
+            std::string::npos) {
       return static_cast<pid_t>(*pid);
     }
   }
@@ -138,7 +140,9 @@ TEST_CASE("Codemode worker runs under its system call filter") {
   cfg.env_unset = {"PIKE_CODEMODE_SECCOMP"};
 
   auto op = procs.Spawn(
-      {pike::test::PikeBin(), "--internal-codemode-worker"}, cfg,
+      {pike::test::PikeBin(),
+       std::string{pike::tools::kInternalCodemodeWorkerFlag}},
+      cfg,
       [&](pike::ProcDriver::Stream stream, std::string_view data) {
         if (stream == pike::ProcDriver::Stream::kStdout) {
           stdout_text.append(data);
@@ -154,7 +158,7 @@ TEST_CASE("Codemode worker runs under its system call filter") {
   // Persistent script: hardening completes before the complete frame, and the
   // worker stays alive afterwards so /proc can be inspected without a race.
   const std::string start_frame =
-      R"({"type":"start","code":"return 1;","timeout_ms":5000,)"
+      R"({"type":"start","code":"return 6 * 7;","timeout_ms":5000,)"
       R"("memory_limit_bytes":16777216,"max_stack_bytes":1048576,)"
       R"("max_output_chars":65536,"max_output_items":64,"max_tool_calls":4,)"
       R"("persistent":true,"callable_tools":[],"initial_store":{},)"
@@ -177,6 +181,8 @@ TEST_CASE("Codemode worker runs under its system call filter") {
   REQUIRE(complete.has_value());
   CHECK(complete->GetString("script_stop") ==
         std::optional<std::string_view>{"completed"});
+  CHECK(complete->GetString("return_value") ==
+        std::optional<std::string_view>{"42"});
   CHECK(complete->GetBool("keep_alive") == std::optional<bool>{true});
 
   pid_t worker_pid = -1;
@@ -187,20 +193,26 @@ TEST_CASE("Codemode worker runs under its system call filter") {
         return worker_pid > 0;
       },
       5s));
+  const auto no_new_privs = ReadStatusInt(worker_pid, "NoNewPrivs");
+  REQUIRE(no_new_privs.has_value());
+  CHECK(*no_new_privs == 1);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   const auto base_filters = ReadStatusInt(::getpid(), "Seccomp_filters");
   const auto worker_filters = ReadStatusInt(worker_pid, "Seccomp_filters");
-  const auto no_new_privs = ReadStatusInt(worker_pid, "NoNewPrivs");
   REQUIRE(base_filters.has_value());
   REQUIRE(worker_filters.has_value());
-  REQUIRE(no_new_privs.has_value());
   CAPTURE(*base_filters);
   CAPTURE(*worker_filters);
   CHECK(*worker_filters == *base_filters + (kAddressSanitizerActive ? 0 : 1));
-  CHECK(*no_new_privs == 1);
   if (!kAddressSanitizerActive &&
       ReadStatusInt(::getpid(), "Seccomp") == std::optional<int>{0}) {
     CHECK(ReadStatusInt(worker_pid, "Seccomp") == std::optional<int>{2});
   }
+#else
+  MESSAGE(
+      "Seccomp worker filter is only installed on Linux x86_64 and aarch64; "
+      "verified ordinary script execution and NoNewPrivs only");
+#endif
 
   REQUIRE(procs.CloseStdin(*op).has_value());
   REQUIRE(pike::test::PumpUntil(loop, [&] { return outcome.has_value(); }, 5s));

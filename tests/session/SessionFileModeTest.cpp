@@ -1,10 +1,12 @@
 #include "ProcTestHelpers.hpp"
 #include "TestLauncher.hpp"
 #include "TestUtils.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
 
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 #include <sys/stat.h>
@@ -36,30 +38,34 @@ pike::ProcDriver::Outcome RunLaunchedPike(const std::vector<std::string>& args,
   return RunCmd(loop, procs, std::move(argv), std::move(cfg), {}, 10s);
 }
 
-std::vector<std::string> JsonlFiles(const std::string& dir) {
-  std::vector<std::string> files;
-  std::error_code ec;
-  std::filesystem::recursive_directory_iterator it(std::filesystem::path{dir},
-                                                   ec);
-  if (ec) {
-    return files;
-  }
-  for (const auto end = std::filesystem::recursive_directory_iterator{};
-       it != end; it.increment(ec)) {
-    if (ec) {
-      break;
-    }
-    if (it->is_regular_file(ec) && !ec && it->path().extension() == ".jsonl") {
-      files.push_back(it->path().string());
-    }
-  }
-  return files;
+void RunLaunchedOk(const std::vector<std::string>& args,
+                   const std::vector<std::string>& env,
+                   const std::string& cwd) {
+  const auto out = RunLaunchedPike(args, env, cwd);
+  CAPTURE(out.stdout_data);
+  CAPTURE(out.stderr_data);
+  REQUIRE(out.reason == pike::ProcDriver::ExitReason::kExited);
+  REQUIRE(out.exit_code == 0);
+  CHECK(out.stderr_data.empty());
 }
 
-mode_t ModeOf(const std::string& path) {
+pike::session::SessionSummary RequireSingleSession(
+    const std::string& session_dir) {
+  const auto listed = pike::session::ListAllPersistedSessions(session_dir);
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1U);
+  return listed->front();
+}
+
+void CheckPrivateMode0600(const std::string& path) {
   struct stat st{};
   REQUIRE(::stat(path.c_str(), &st) == 0);
-  return static_cast<mode_t>(st.st_mode & 0777);
+  char octal[8]{};
+  std::snprintf(octal, sizeof(octal), "%04o",
+                static_cast<unsigned>(st.st_mode & 0777));
+  INFO("Session path: ", path, " mode: ", octal);
+  CHECK(S_ISREG(st.st_mode));
+  CHECK((st.st_mode & 0777) == 0600);
 }
 
 }  // namespace
@@ -67,7 +73,6 @@ mode_t ModeOf(const std::string& path) {
 TEST_CASE("Session files are created with private mode") {
   TempDir root;
   const std::string ws = root.Path() + "/ws";
-  const std::string sessions = root.Path() + "/sessions";
   const std::string home = root.Path() + "/home";
   const std::string config = root.Path() + "/config";
   const std::string data = root.Path() + "/data";
@@ -77,35 +82,55 @@ TEST_CASE("Session files are created with private mode") {
     std::filesystem::create_directories(dir, ec);
     REQUIRE_FALSE(ec);
   }
-  const std::vector<std::string> env{
-      "HOME=" + home,
-      "PIKE_CONFIG_DIR=" + config,
-      "PIKE_DATA_DIR=" + data,
-      "PIKE_STATE_DIR=" + state,
-      "PIKE_SESSION_DIR=" + sessions,
-      "PIKE_PROVIDER=mock",
-      "PIKE_MOCK_SSE=" + HelloFixturePath(),
+  const std::vector<std::string> base_env{
+      "HOME=" + home,          "PIKE_CONFIG_DIR=" + config,
+      "PIKE_DATA_DIR=" + data, "PIKE_STATE_DIR=" + state,
+      "PIKE_PROVIDER=mock",    "PIKE_MOCK_SSE=" + HelloFixturePath(),
   };
 
-  const auto first = RunLaunchedPike(
-      {"-p", "--no-mcp", "--no-hooks", "first session prompt"}, env, ws);
-  CAPTURE(first.stderr_data);
-  REQUIRE(first.reason == pike::ProcDriver::ExitReason::kExited);
-  REQUIRE(first.exit_code == 0);
-  CHECK(first.stderr_data.empty());
-  const auto first_files = JsonlFiles(sessions);
-  REQUIRE(first_files.size() == 1U);
-  CHECK(ModeOf(first_files.front()) == 0600);
+  SUBCASE("session history file stays 0600 on create and resume append") {
+    const std::string sessions = root.Path() + "/sessions";
+    auto env = base_env;
+    env.push_back("PIKE_SESSION_DIR=" + sessions);
 
-  // Ordinary append/reopen keeps working and the existing file stays private.
-  const auto second = RunLaunchedPike(
-      {"-p", "-c", "--no-mcp", "--no-hooks", "second session prompt"}, env, ws);
-  CAPTURE(second.stderr_data);
-  REQUIRE(second.reason == pike::ProcDriver::ExitReason::kExited);
-  REQUIRE(second.exit_code == 0);
-  CHECK(second.stderr_data.empty());
-  const auto second_files = JsonlFiles(sessions);
-  REQUIRE(second_files.size() == 1U);
-  CHECK(second_files.front() == first_files.front());
-  CHECK(ModeOf(second_files.front()) == 0600);
+    RunLaunchedOk({"-p", "--no-mcp", "--no-hooks", "first session prompt"}, env,
+                  ws);
+    const auto initial = RequireSingleSession(sessions);
+    REQUIRE(!initial.path.empty());
+    CheckPrivateMode0600(initial.path);
+
+    // Ordinary append/reopen keeps working and the existing file stays private.
+    RunLaunchedOk(
+        {"-p", "-c", "--no-mcp", "--no-hooks", "second session prompt"}, env,
+        ws);
+    const auto after = RequireSingleSession(sessions);
+    CHECK(after.session_id == initial.session_id);
+    CHECK(after.path == initial.path);
+    CHECK(after.message_count > initial.message_count);
+    CheckPrivateMode0600(after.path);
+  }
+
+  SUBCASE("exported and imported session files are created with 0600 mode") {
+    const std::string src_dir = root.Path() + "/src-sessions";
+    const std::string dst_dir = root.Path() + "/dst-sessions";
+
+    RunLaunchedOk({"-p", "--session-dir", src_dir, "--no-mcp", "--no-hooks",
+                   "prompt to export"},
+                  base_env, ws);
+    const auto source = RequireSingleSession(src_dir);
+    CheckPrivateMode0600(source.path);
+
+    const std::string exported = root.Path() + "/exports/copy.jsonl";
+    RunLaunchedOk({"session", "export", source.session_id, exported,
+                   "--session-dir", src_dir},
+                  base_env, ws);
+    CheckPrivateMode0600(exported);
+
+    RunLaunchedOk({"session", "import", exported, "--session-dir", dst_dir},
+                  base_env, ws);
+    const auto imported = RequireSingleSession(dst_dir);
+    CheckPrivateMode0600(imported.path);
+    CHECK(imported.path != source.path);
+    CHECK(imported.message_count == source.message_count);
+  }
 }

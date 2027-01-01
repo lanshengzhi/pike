@@ -3,18 +3,23 @@
 #include "TestPaths.hpp"
 #include "TestUtils.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/config/ProjectTrust.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/tools/McpConfig.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <chrono>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -29,25 +34,45 @@ using pike::testing::FormValue;
 using pike::testing::ParseFormBody;
 using pike::testing::UrlQueryParam;
 
-pike::ProcDriver::SpawnConfig BaseSpawnConfig(const std::string& home,
-                                              const std::string& config,
-                                              const std::string& data,
-                                              const std::string& state,
-                                              const std::string& ws) {
-  pike::ProcDriver::SpawnConfig cfg;
-  cfg.retain_output = false;
-  cfg.stdin_pipe = true;
-  cfg.termination_grace = 200ms;
-  cfg.working_directory = ws;
-  cfg.env_set = {
-      {"HOME", home},          {"PIKE_CONFIG_DIR", config},
-      {"PIKE_DATA_DIR", data}, {"PIKE_STATE_DIR", state},
-      {"PIKE_WORKSPACE", ws},
-  };
-  cfg.env_unset = {"PIKE_CODEMODE_SECCOMP", "PIKE_MCP_CONFIG",
-                   "PIKE_SESSION_DIR"};
-  return cfg;
-}
+#if defined(__linux__) && defined(__NR_fsync) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+constexpr bool kDenyFsyncSupported = true;
+#else
+constexpr bool kDenyFsyncSupported = false;
+#endif
+
+struct IsolatedEnv {
+  TempDir root;
+  std::string ws{root.Path() + "/ws"};
+  std::string home{root.Path() + "/home"};
+  std::string config{root.Path() + "/config"};
+  std::string data{root.Path() + "/data"};
+  std::string state{root.Path() + "/state"};
+
+  IsolatedEnv() {
+    for (const std::string& dir : {ws, home, config, data, state}) {
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+      REQUIRE_FALSE(ec);
+    }
+  }
+
+  pike::ProcDriver::SpawnConfig SpawnConfig() const {
+    pike::ProcDriver::SpawnConfig cfg;
+    cfg.retain_output = false;
+    cfg.stdin_pipe = true;
+    cfg.termination_grace = 200ms;
+    cfg.working_directory = ws;
+    cfg.env_set = {
+        {"HOME", home},          {"PIKE_CONFIG_DIR", config},
+        {"PIKE_DATA_DIR", data}, {"PIKE_STATE_DIR", state},
+        {"PIKE_WORKSPACE", ws},
+    };
+    cfg.env_unset = {"PIKE_CODEMODE_SECCOMP", "PIKE_MCP_CONFIG",
+                     "PIKE_SESSION_DIR"};
+    return cfg;
+  }
+};
 
 std::optional<pike::json::Value> FindResponse(std::string_view output,
                                               std::string_view id) {
@@ -78,109 +103,188 @@ bool WriteStdinLine(pike::ProcDriver& procs, pike::OpId op,
   return written.has_value() && *written == data.size();
 }
 
+struct TrustRunResult {
+  std::optional<pike::json::Value> response;
+  std::string stdout_text;
+  std::string stderr_text;
+  std::optional<pike::ProcDriver::Outcome> outcome;
+};
+
+TrustRunResult RunSetProjectTrust(const IsolatedEnv& env, bool deny_fsync) {
+  pike::EventLoop loop;
+  pike::ProcDriver procs{loop};
+  TrustRunResult res;
+  auto cfg = env.SpawnConfig();
+  cfg.deadline = pike::EventLoop::Now() + 10s;
+  std::vector<std::string> argv;
+  if (deny_fsync) {
+    argv.push_back(TestLauncherBin());
+    argv.push_back("--deny-fsync");
+  }
+  argv.insert(
+      argv.end(),
+      {pike::test::PikeBin(), "--mode", "host", "--no-session", "--no-mcp",
+       "--no-tools", "--no-hooks", "--provider", "mock", "--model", "mock/x"});
+  auto spawned = procs.Spawn(
+      std::move(argv), cfg,
+      [&](pike::ProcDriver::Stream stream, std::string_view chunk) {
+        if (stream == pike::ProcDriver::Stream::kStdout) {
+          res.stdout_text.append(chunk);
+        } else {
+          res.stderr_text.append(chunk);
+        }
+      },
+      [&](pike::OpId, const pike::ProcDriver::Outcome& result) {
+        res.outcome = result;
+      });
+  REQUIRE(spawned.has_value());
+  const pike::OpId op = *spawned;
+
+  REQUIRE(WriteStdinLine(
+      procs, op,
+      R"({"type":"request","id":"init","command":"initialize","params":{"protocol_version":1}})"));
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return FindResponse(res.stdout_text, "init").has_value() ||
+               res.outcome.has_value();
+      },
+      5s));
+  const auto init = FindResponse(res.stdout_text, "init");
+  REQUIRE(init.has_value());
+  REQUIRE(init->GetBool("success") == std::optional<bool>{true});
+
+  REQUIRE(WriteStdinLine(
+      procs, op,
+      R"({"type":"request","id":"trust","command":"set_project_trust","params":{"action":"trust"}})"));
+  REQUIRE(pike::test::PumpUntil(
+      loop,
+      [&] {
+        return FindResponse(res.stdout_text, "trust").has_value() ||
+               res.outcome.has_value();
+      },
+      5s));
+  res.response = FindResponse(res.stdout_text, "trust");
+
+  CHECK(procs.CloseStdin(op).has_value());
+  REQUIRE(
+      pike::test::PumpUntil(loop, [&] { return res.outcome.has_value(); }, 5s));
+  return res;
+}
+
+struct McpLoginResult {
+  std::string stdout_text;
+  std::string stderr_text;
+  bool pasted{false};
+  bool paste_ok{false};
+  std::optional<pike::ProcDriver::Outcome> outcome;
+};
+
+McpLoginResult RunMcpLogin(const IsolatedEnv& env, pike::EventLoop& loop,
+                           FakeOAuthTokenServer& oauth, bool deny_fsync) {
+  pike::ProcDriver procs{loop};
+  McpLoginResult res;
+  auto cfg = env.SpawnConfig();
+  cfg.deadline = pike::EventLoop::Now() + 15s;
+  std::vector<std::string> argv;
+  if (deny_fsync) {
+    argv.push_back(TestLauncherBin());
+    argv.push_back("--deny-fsync");
+  }
+  argv.insert(argv.end(), {pike::test::PikeBin(), "mcp", "login",
+                           "remote_headless", "--timeout", "10"});
+  pike::OpId op{0};
+  auto spawned = procs.Spawn(
+      std::move(argv), cfg,
+      [&](pike::ProcDriver::Stream stream, std::string_view chunk) {
+        if (stream == pike::ProcDriver::Stream::kStdout) {
+          res.stdout_text.append(chunk);
+          if (!res.pasted) {
+            const std::size_t url_pos =
+                res.stdout_text.find(oauth.AuthorizationEndpoint());
+            if (url_pos != std::string::npos) {
+              const std::size_t eol = res.stdout_text.find('\n', url_pos);
+              if (eol != std::string::npos) {
+                res.pasted = true;
+                const std::string_view auth_url =
+                    std::string_view{res.stdout_text}.substr(url_pos,
+                                                             eol - url_pos);
+                oauth.SetCodeChallenge(
+                    UrlQueryParam(auth_url, "code_challenge"));
+                const std::string redirect_uri =
+                    UrlQueryParam(auth_url, "redirect_uri");
+                const std::string oauth_state =
+                    UrlQueryParam(auth_url, "state");
+                const std::string line =
+                    redirect_uri +
+                    "?code=headless-code-42&state=" + oauth_state + "\n";
+                const auto written = procs.WriteStdin(op, line);
+                res.paste_ok = written.has_value() && *written == line.size();
+              }
+            }
+          }
+        } else {
+          res.stderr_text.append(chunk);
+        }
+      },
+      [&](pike::OpId, const pike::ProcDriver::Outcome& result) {
+        res.outcome = result;
+      });
+  REQUIRE(spawned.has_value());
+  op = *spawned;
+  REQUIRE(pike::test::PumpUntil(
+      loop, [&] { return res.outcome.has_value(); }, 15s));
+  return res;
+}
+
 }  // namespace
 
 TEST_CASE("Project Trust and MCP credentials flush before replacement") {
   SUBCASE("Project Trust write fails before replacement when fsync fails") {
-    TempDir root;
-    const std::string ws = root.Path() + "/ws";
-    const std::string home = root.Path() + "/home";
-    const std::string config = root.Path() + "/config";
-    const std::string data = root.Path() + "/data";
-    const std::string state = root.Path() + "/state";
-    for (const std::string& dir : {ws, home, config, data, state}) {
-      std::error_code ec;
-      std::filesystem::create_directories(dir, ec);
-      REQUIRE_FALSE(ec);
-    }
-    const std::string trust_path = config + "/trust.json";
+    IsolatedEnv env;
+    const std::string trust_path = env.config + "/trust.json";
     const std::string seed = "{}\n";
     REQUIRE(TryWriteFile(trust_path, seed));
 
-    pike::EventLoop loop;
-    pike::ProcDriver procs{loop};
-    std::string output, errors;
-    std::optional<pike::ProcDriver::Outcome> outcome;
-    auto cfg = BaseSpawnConfig(home, config, data, state, ws);
-    cfg.deadline = pike::EventLoop::Now() + 10s;
-    auto spawned = procs.Spawn(
-        {TestLauncherBin(), "--deny-fsync", pike::test::PikeBin(), "--mode",
-         "host", "--no-session", "--no-mcp", "--no-tools", "--no-hooks",
-         "--provider", "mock", "--model", "mock/x"},
-        cfg,
-        [&](pike::ProcDriver::Stream stream, std::string_view chunk) {
-          if (stream == pike::ProcDriver::Stream::kStdout) {
-            output.append(chunk);
-          } else {
-            errors.append(chunk);
-          }
-        },
-        [&](pike::OpId, const pike::ProcDriver::Outcome& result) {
-          outcome = result;
-        });
-    REQUIRE(spawned.has_value());
-    const pike::OpId op = *spawned;
-
-    REQUIRE(WriteStdinLine(
-        procs, op,
-        R"({"type":"request","id":"init","command":"initialize","params":{"protocol_version":1}})"));
-
-    REQUIRE(pike::test::PumpUntil(
-        loop,
-        [&] {
-          return FindResponse(output, "init").has_value() ||
-                 outcome.has_value();
-        },
-        5s));
-    const auto init = FindResponse(output, "init");
-    REQUIRE(init.has_value());
-    REQUIRE(init->GetBool("success") == std::optional<bool>{true});
-
-    REQUIRE(WriteStdinLine(
-        procs, op,
-        R"({"type":"request","id":"trust","command":"set_project_trust","params":{"action":"trust"}})"));
-    REQUIRE(pike::test::PumpUntil(
-        loop,
-        [&] {
-          return FindResponse(output, "trust").has_value() ||
-                 outcome.has_value();
-        },
-        5s));
-    const auto response = FindResponse(output, "trust");
-    CAPTURE(output);
-    CAPTURE(errors);
-    REQUIRE(response.has_value());
-    CHECK(response->GetBool("success") == std::optional<bool>{false});
-    CHECK(response->GetString("error_code") ==
-          std::optional<std::string_view>{"io_error"});
-    const auto error = response->GetString("error");
-    if (error.has_value()) {
-      CHECK(error->find("cannot flush trust store") != std::string_view::npos);
-      CHECK(error->find("Operation not permitted") != std::string_view::npos);
+    if constexpr (kDenyFsyncSupported) {
+      const auto denied = RunSetProjectTrust(env, /*deny_fsync=*/true);
+      CAPTURE(denied.stdout_text);
+      CAPTURE(denied.stderr_text);
+      REQUIRE(denied.response.has_value());
+      CHECK(denied.response->GetBool("success") == std::optional<bool>{false});
+      CHECK(denied.response->GetString("error_code") ==
+            std::optional<std::string_view>{"io_error"});
+      const auto error = denied.response->GetString("error");
+      if (error.has_value()) {
+        CHECK(error->find("cannot flush trust store") !=
+              std::string_view::npos);
+        CHECK(error->find("Operation not permitted") != std::string_view::npos);
+      } else {
+        CHECK(error.has_value());
+      }
+      CHECK(ReadFileOrEmpty(trust_path) == seed);
+      CHECK(denied.outcome->exit_code == 0);
     } else {
-      CHECK(error.has_value());
+      MESSAGE(
+          "--deny-fsync is only supported on Linux x86_64/aarch64; verified "
+          "ordinary trust replacement only");
     }
-    CHECK(ReadFileOrEmpty(trust_path) == seed);
 
-    CHECK(procs.CloseStdin(op).has_value());
-    REQUIRE(
-        pike::test::PumpUntil(loop, [&] { return outcome.has_value(); }, 5s));
-    CHECK(outcome->exit_code == 0);
+    // Ordinary trust updates keep working when fsync is allowed.
+    const auto allowed = RunSetProjectTrust(env, /*deny_fsync=*/false);
+    CAPTURE(allowed.stdout_text);
+    CAPTURE(allowed.stderr_text);
+    REQUIRE(allowed.response.has_value());
+    CHECK(allowed.response->GetBool("success") == std::optional<bool>{true});
+    CHECK(allowed.outcome->exit_code == 0);
+    pike::config::ProjectTrustStore store{env.config};
+    const auto saved = store.Get(env.ws);
+    REQUIRE(saved.has_value());
+    CHECK(*saved == pike::config::TrustDecision::kTrusted);
   }
 
   SUBCASE("stored MCP credentials are not replaced when fsync fails") {
-    TempDir root;
-    const std::string ws = root.Path() + "/ws";
-    const std::string home = root.Path() + "/home";
-    const std::string config = root.Path() + "/config";
-    const std::string data = root.Path() + "/data";
-    const std::string state = root.Path() + "/state";
-    for (const std::string& dir : {ws, home, config, data, state}) {
-      std::error_code ec;
-      std::filesystem::create_directories(dir, ec);
-      REQUIRE_FALSE(ec);
-    }
-
+    IsolatedEnv env;
     pike::EventLoop loop;
     FakeMcpHttpServer srv{loop};
     REQUIRE(srv.ok());
@@ -202,76 +306,50 @@ TEST_CASE("Project Trust and MCP credentials flush before replacement") {
         .authorization_endpoint = oauth.AuthorizationEndpoint(),
         .token_endpoint = oauth.TokenEndpoint(),
     };
-    const std::string mcp_config_path = config + "/mcp.json";
+    const std::string mcp_config_path = env.config + "/mcp.json";
     REQUIRE(pike::tools::AddMcpServerConfig(mcp_config_path, def).has_value());
 
-    const std::string creds = pike::config::McpCredentialsPath(data);
+    const std::string creds = pike::config::McpCredentialsPath(env.data);
     const std::string seed = R"({"credentials":[]})"
                              "\n";
     REQUIRE(TryWriteFile(creds, seed));
 
-    pike::ProcDriver procs{loop};
-    std::string output, errors;
-    bool pasted = false;
-    bool paste_ok = false;
-    std::optional<pike::ProcDriver::Outcome> outcome;
-    auto cfg = BaseSpawnConfig(home, config, data, state, ws);
-    cfg.deadline = pike::EventLoop::Now() + 15s;
-    pike::OpId op{0};
-    auto spawned = procs.Spawn(
-        {TestLauncherBin(), "--deny-fsync", pike::test::PikeBin(), "mcp",
-         "login", "remote_headless", "--timeout", "10"},
-        cfg,
-        [&](pike::ProcDriver::Stream stream, std::string_view chunk) {
-          if (stream == pike::ProcDriver::Stream::kStdout) {
-            output.append(chunk);
-            if (!pasted) {
-              const std::size_t url_pos =
-                  output.find(oauth.AuthorizationEndpoint());
-              if (url_pos != std::string::npos) {
-                const std::size_t eol = output.find('\n', url_pos);
-                if (eol != std::string::npos) {
-                  pasted = true;
-                  const std::string_view auth_url =
-                      std::string_view{output}.substr(url_pos, eol - url_pos);
-                  oauth.SetCodeChallenge(
-                      UrlQueryParam(auth_url, "code_challenge"));
-                  const std::string redirect_uri =
-                      UrlQueryParam(auth_url, "redirect_uri");
-                  const std::string oauth_state =
-                      UrlQueryParam(auth_url, "state");
-                  const std::string line =
-                      redirect_uri +
-                      "?code=headless-code-42&state=" + oauth_state + "\n";
-                  const auto written = procs.WriteStdin(op, line);
-                  paste_ok = written.has_value() && *written == line.size();
-                }
-              }
-            }
-          } else {
-            errors.append(chunk);
-          }
-        },
-        [&](pike::OpId, const pike::ProcDriver::Outcome& result) {
-          outcome = result;
-        });
-    REQUIRE(spawned.has_value());
-    op = *spawned;
+    if constexpr (kDenyFsyncSupported) {
+      const auto denied = RunMcpLogin(env, loop, oauth, /*deny_fsync=*/true);
+      CAPTURE(denied.stdout_text);
+      CAPTURE(denied.stderr_text);
+      REQUIRE(denied.pasted);
+      CHECK(denied.paste_ok);
+      REQUIRE(denied.outcome->reason == pike::ProcDriver::ExitReason::kExited);
+      CHECK(denied.outcome->exit_code == 1);
+      CHECK(denied.stderr_text.find("cannot flush MCP credential store") !=
+            std::string::npos);
+      CHECK(denied.stderr_text.find("Operation not permitted") !=
+            std::string::npos);
+      CHECK(ReadFileOrEmpty(creds) == seed);
+      REQUIRE(oauth.requests().size() == 1U);
+      CHECK(FormValue(ParseFormBody(oauth.requests()[0].body),
+                      "client_secret") == "headless-csec");
+    } else {
+      MESSAGE(
+          "--deny-fsync is only supported on Linux x86_64/aarch64; verified "
+          "ordinary MCP credential persistence only");
+    }
 
-    REQUIRE(
-        pike::test::PumpUntil(loop, [&] { return outcome.has_value(); }, 15s));
-    CAPTURE(output);
-    CAPTURE(errors);
-    REQUIRE(pasted);
-    CHECK(paste_ok);
-    REQUIRE(outcome->reason == pike::ProcDriver::ExitReason::kExited);
-    CHECK(outcome->exit_code == 1);
-    CHECK(errors.find("cannot flush MCP credential store") !=
-          std::string::npos);
-    CHECK(errors.find("Operation not permitted") != std::string::npos);
-    CHECK(ReadFileOrEmpty(creds) == seed);
-    REQUIRE(oauth.requests().size() == 1U);
-    CHECK(FormValue(ParseFormBody(oauth.requests()[0].body), "client_secret") ==
-          "headless-csec");
+    // Ordinary MCP credential updates keep working when fsync is allowed.
+    const auto allowed = RunMcpLogin(env, loop, oauth, /*deny_fsync=*/false);
+    CAPTURE(allowed.stdout_text);
+    CAPTURE(allowed.stderr_text);
+    REQUIRE(allowed.pasted);
+    CHECK(allowed.paste_ok);
+    REQUIRE(allowed.outcome->reason == pike::ProcDriver::ExitReason::kExited);
+    CHECK(allowed.outcome->exit_code == 0);
+    struct stat st{};
+    REQUIRE(::stat(creds.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+    const auto removed =
+        pike::tools::McpHost::RemoveOAuthCredential(srv.McpUrl(), creds);
+    REQUIRE(removed.has_value());
+    CHECK(*removed);
   }
 }
