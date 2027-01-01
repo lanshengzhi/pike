@@ -248,9 +248,21 @@ run_pike_tests_once() {
     "${bin}" "$@" >"${tmp_log}" 2>&1
     return $?
   fi
-  python3 - "${bin}" "${jobs}" "${cases_log}" "$@" >"${tmp_log}" 2>&1 <<'PY'
+  local supervisor_pid=""
+  _stop_supervisor() {
+    local sig="$1" code="$2"
+    if [[ -n "${supervisor_pid}" ]]; then
+      kill -TERM "${supervisor_pid}" 2>/dev/null || true
+      wait "${supervisor_pid}" 2>/dev/null || true
+    fi
+    rm -f "${tmp_log}" "${stats_log}" "${cases_log}"
+    exit "${code}"
+  }
+  trap '_stop_supervisor TERM 143' TERM
+  trap '_stop_supervisor INT 130' INT
+  python3 - "${bin}" "${jobs}" "${cases_log}" "$@" >"${tmp_log}" 2>&1 <<'PY' &
 from concurrent.futures import ThreadPoolExecutor
-import os, re, shutil, signal, subprocess, sys, tempfile
+import os, re, shutil, signal, subprocess, sys, tempfile, threading
 
 bin_path = sys.argv[1]
 jobs = max(1, int(sys.argv[2]))
@@ -268,10 +280,30 @@ SHARD_BLOCK_FLAGS = {
 SUBREAPER_SCRIPT = r'''
 import ctypes, os, signal, subprocess, sys, time
 
-try:
-    ctypes.CDLL('libc.so.6').prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
-except Exception:
-    pass
+subreaper_ok = False
+for lib_name in (None, 'libc.so.6'):
+    try:
+        lib = ctypes.CDLL(lib_name)
+        if lib.prctl(36, 1, 0, 0, 0) == 0:  # PR_SET_CHILD_SUBREAPER
+            subreaper_ok = True
+            break
+    except Exception:
+        continue
+if not subreaper_ok:
+    sys.stderr.write('WARNING: PR_SET_CHILD_SUBREAPER failed; setsid() descendants may not be reaped\n')
+    sys.stderr.flush()
+
+_shutting_down = False
+
+def _on_signal(signum, _frame):
+    global _shutting_down
+    if _shutting_down:
+        return
+    _shutting_down = True
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGTERM, _on_signal)
+signal.signal(signal.SIGINT, _on_signal)
 
 cmd = sys.argv[1:]
 my_pid = os.getpid()
@@ -401,17 +433,85 @@ def kill_group(pgid):
     except (ProcessLookupError, PermissionError):
         pass
 
-def rmtree_force(path):
-    if not path or not os.path.exists(path):
+def stop_subreaper(proc, timeout=3.0):
+    if proc is None or proc.poll() is not None:
         return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        proc.wait(timeout=timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    kill_group(proc.pid)
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
 
-    def handle_err(func, p, _exc):
+active_procs_lock = threading.Lock()
+active_procs = set()
+active_pgids = set()
+stop_requested = threading.Event()
+
+def _on_supervisor_signal(signum, _frame):
+    stop_requested.set()
+    for pgid in list(active_pgids):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGTERM, _on_supervisor_signal)
+signal.signal(signal.SIGINT, _on_supervisor_signal)
+
+def chmod_tree_writable(root):
+    if os.path.islink(root):
+        return
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        return
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            os.chmod(entry.path, 0o700)
+                            stack.append(entry.path)
+                        elif not entry.is_symlink():
+                            os.chmod(entry.path, 0o600)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+def rmtree_force(path):
+    if not path:
+        return
+    if os.path.islink(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    if not os.path.exists(path):
+        return
+    chmod_tree_writable(path)
+
+    def handle_err(_func, p, _exc):
         try:
             parent = os.path.dirname(p)
-            if parent:
+            if parent and not os.path.islink(parent):
                 os.chmod(parent, 0o700)
-            os.chmod(p, 0o700)
-            func(p)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700)
         except OSError:
             pass
 
@@ -419,6 +519,9 @@ def rmtree_force(path):
         shutil.rmtree(path, onexc=handle_err)
     else:
         shutil.rmtree(path, onerror=handle_err)
+    if os.path.exists(path):
+        chmod_tree_writable(path)
+        shutil.rmtree(path, ignore_errors=True)
 
 def cleanup_external_dirs(sidecar_path):
     for raw in read_text(sidecar_path).splitlines():
@@ -465,9 +568,14 @@ def parse_journal(path):
         elif kind == 'run_end':
             run_ended = True
     has_journal = bool(starts or ends or crashes or run_ended or require_failed_asserts)
+    started_set = {idx for idx, _ in starts}
+    failed_ids = set(end_failed_asserts) | set(require_failed_asserts) | crashes | (started_set - set(ends))
     failed_asserts = 0
-    for idx in set(end_failed_asserts) | set(require_failed_asserts):
-        failed_asserts += max(end_failed_asserts.get(idx, 0), require_failed_asserts.get(idx, 0))
+    for idx in failed_ids:
+        count = max(end_failed_asserts.get(idx, 0), require_failed_asserts.get(idx, 0))
+        if idx in crashes or idx not in ends:
+            count = max(count, 1)
+        failed_asserts += count
     return starts, ends, crashes, run_ended, has_journal, failed_asserts
 
 def run_window(win_id, win_first, win_last, is_shard):
@@ -480,7 +588,7 @@ def run_window(win_id, win_first, win_last, is_shard):
     abnormal_seen, failed_seen, gave_up = False, False, False
     first_rc = 0
 
-    while last_bound is None or cursor <= last_bound:
+    while (last_bound is None or cursor <= last_bound) and not stop_requested.is_set():
         if is_shard:
             cmd = [bin_path, *base_extra, f'--first={cursor}', f'--last={win_last}']
         elif attempt_no == 0:
@@ -508,11 +616,18 @@ def run_window(win_id, win_first, win_last, is_shard):
                     [sys.executable, '-c', SUBREAPER_SCRIPT, *cmd],
                     stdout=fout, stderr=ferr, env=env, start_new_session=True,
                 )
+                with active_procs_lock:
+                    active_procs.add(proc)
+                    active_pgids.add(proc.pid)
+                if stop_requested.is_set():
+                    stop_subreaper(proc)
                 rc = proc.wait()
         finally:
             if proc is not None:
-                kill_group(proc.pid)
-                proc.wait()
+                with active_procs_lock:
+                    active_procs.discard(proc)
+                    active_pgids.discard(proc.pid)
+                stop_subreaper(proc)
             cleanup_external_dirs(cleanup_dirs_path)
             rmtree_force(proc_tmp)
 
@@ -551,9 +666,9 @@ def run_window(win_id, win_first, win_last, is_shard):
         if last_bound is not None and cursor > last_bound:
             break
         no_progress = no_progress + 1 if cursor == old_cursor else 0
-        # Without a journal we cannot tell what ran; with one, stop retrying if
-        # two consecutive launches died before reaching any new test case.
-        if not has_journal or no_progress >= 2 or attempt_no >= 20000:
+        # Stop retrying if two consecutive launches made no progress (even if
+        # no journal record was written before the process died).
+        if no_progress >= 2 or attempt_no >= 20000:
             gave_up = True
             break
         attempt_no += 1
@@ -600,7 +715,7 @@ try:
         overall_rc = next((r['first_rc'] for r in results if r['first_rc'] != 0), 1)
 
     report_lines = []
-    if all_names and suite_failed:
+    if suite_failed:
         list_names = []
         list_file = os.path.join(work_dir, 'case-list.txt')
         list_tmp = tempfile.mkdtemp(prefix='pike-test-proc-')
@@ -650,10 +765,20 @@ try:
         if report_lines:
             f.write('\n'.join(report_lines) + '\n')
 finally:
+    with active_procs_lock:
+        remaining = list(active_procs)
+    for p in remaining:
+        stop_subreaper(p)
     rmtree_force(work_dir)
 
 sys.exit(overall_rc)
 PY
+  supervisor_pid=$!
+  wait "${supervisor_pid}"
+  local py_rc=$?
+  supervisor_pid=""
+  trap - TERM INT
+  return "${py_rc}"
 }
 
 # 5. Run supervised test executable (sharded across cores for large suites,
