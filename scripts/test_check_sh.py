@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 CHECK_SH = Path(__file__).resolve().with_name('check.sh')
@@ -368,6 +369,97 @@ printf '%s\n' '[doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped' \
         res_fail, _ = self.run_check(PIKE_TEST_JOBS='2', TEST_CHECK_FAIL_RANGE='--first=1 ')
         self.assertEqual(res_fail.returncode, 3)
         self.assertIn('sharded fixture failure', res_fail.stderr)
+
+    @unittest.skipUnless(shutil.which('flock'), 'flock not installed')
+    def test_full_local_run_serializes_with_flock_and_avoids_nested_deadlock(self):
+        self.stub_lint_scripts()
+        lock_file = self.repo / 'gate.lock'
+        ready_file = self.repo / 'holder.ready'
+        release_file = self.repo / 'holder.release'
+        holder = subprocess.Popen(
+            [
+                'flock', '-x', str(lock_file), 'bash', '-c',
+                f'touch "{ready_file}"; while [ ! -e "{release_file}" ]; do sleep 0.05; done',
+            ],
+        )
+        try:
+            for _ in range(100):
+                if ready_file.exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(ready_file.exists(), 'lock holder did not acquire lock')
+
+            # Nested call inheriting PIKE_CHECK_LOCK_HELD=1 must not deadlock while held.
+            res_nested, _ = self.run_check(
+                PIKE_SKIP_LINT='0', PIKE_CHECK_LOCK_FILE=str(lock_file),
+                PIKE_CHECK_LOCK_HELD='1', CI='',
+            )
+            self.assertEqual(res_nested.returncode, 0, res_nested.stderr)
+            self.assertNotIn('waiting for another', res_nested.stderr)
+
+            # Start full check.sh; it should block until holder releases the lock.
+            env = {k: v for k, v in os.environ.items() if k != 'PIKE_CHECK_LOCK_HELD'} | {
+                'PATH': f"{self.bin}:{os.environ['PATH']}",
+                'PIKE_BUILD_DIR': str(self.build),
+                'TEST_CHECK_LOG': str(self.log),
+                'TEST_CHECK_SUITE': str(self.suite),
+                'PIKE_SKIP_LINT': '0',
+                'PIKE_TEST_JOBS': '1',
+                'PIKE_CHECK_LOCK_FILE': str(lock_file),
+                'CI': '',
+            }
+            waiter = subprocess.Popen(
+                [self.scripts / 'check.sh'], cwd=self.repo, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.2)
+            self.assertIsNone(waiter.poll(), 'full check.sh bypassed held flock')
+
+            # Release holder and confirm waiter finishes cleanly with notice.
+            release_file.touch()
+            out, err = waiter.communicate(timeout=30)
+            self.assertEqual(waiter.returncode, 0, out + err)
+            self.assertIn('[check] waiting for another ./scripts/check.sh run to finish', err)
+            self.assertIn('PASS: pike_tests (1/1 test cases, 2/2 assertions)', out)
+        finally:
+            release_file.touch()
+            holder.wait(timeout=10)
+
+    @unittest.skipUnless(shutil.which('flock'), 'flock not installed')
+    def test_flock_is_skipped_for_filtered_runs_and_when_disabled(self):
+        self.stub_lint_scripts()
+        lock_file = self.repo / 'gate.lock'
+        ready_file = self.repo / 'holder.ready'
+        release_file = self.repo / 'holder.release'
+        holder = subprocess.Popen(
+            [
+                'flock', '-x', str(lock_file), 'bash', '-c',
+                f'touch "{ready_file}"; while [ ! -e "{release_file}" ]; do sleep 0.05; done',
+            ],
+        )
+        try:
+            for _ in range(100):
+                if ready_file.exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(ready_file.exists(), 'lock holder did not acquire lock')
+
+            res_filtered, _ = self.run_check(
+                'Unit*', PIKE_SKIP_LINT='0', PIKE_CHECK_LOCK_FILE=str(lock_file),
+                PIKE_CHECK_LOCK_HELD='0', CI='',
+            )
+            self.assertEqual(res_filtered.returncode, 0, res_filtered.stderr)
+            self.assertNotIn('waiting for another', res_filtered.stderr)
+
+            res_disabled, _ = self.run_check(
+                PIKE_SKIP_LINT='0', PIKE_CHECK_LOCK='0',
+                PIKE_CHECK_LOCK_FILE=str(lock_file), PIKE_CHECK_LOCK_HELD='0', CI='',
+            )
+            self.assertEqual(res_disabled.returncode, 0, res_disabled.stderr)
+            self.assertNotIn('waiting for another', res_disabled.stderr)
+        finally:
+            release_file.touch()
+            holder.wait(timeout=10)
 
 
 if __name__ == '__main__':
