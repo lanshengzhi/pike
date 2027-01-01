@@ -14,6 +14,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -51,6 +52,11 @@ bool ProcessTerminated(long pid) {
   return rp != std::string::npos && rp + 2 < stat.size() && stat[rp + 2] == 'Z';
 }
 
+bool RunnerPathExists(const std::string& path) {
+  std::error_code ec;
+  return std::filesystem::exists(path, ec) && !ec;
+}
+
 bool HasStatusLine(const std::string& output, const std::string& status,
                    const std::string& case_name) {
   const std::string expected = status + ": " + case_name;
@@ -77,8 +83,7 @@ struct FixtureRun {
     return ReadFileOrEmpty(ObserveDir() + "/" + name);
   }
   [[nodiscard]] bool ObservedExists(const std::string& name) const {
-    std::error_code ec;
-    return std::filesystem::exists(ObserveDir() + "/" + name, ec) && !ec;
+    return RunnerPathExists(ObserveDir() + "/" + name);
   }
   [[nodiscard]] std::string CombinedOutput() const {
     return outcome.stdout_data + "\n" + outcome.stderr_data;
@@ -187,16 +192,17 @@ void VerifyRequireRestarts(const std::string& jobs) {
   // Runner removed the ended test's temporary directories (including read-only
   // subdirs and explicit external dirs) and all descendant processes (including
   // orphaned setsid() grandchildren).
+  CHECK_FALSE(run.ObservedExists("chmod_failed"));
   CHECK(state.count("temp_dir") == 1);
   CHECK(state.count("ext_temp_dir") == 1);
   CHECK(state.count("child_pid") == 1);
   CHECK(state.count("grandchild_pid") == 1);
   if (state.count("temp_dir") == 1)
-    CHECK_FALSE(std::filesystem::exists(state.at("temp_dir")));
+    CHECK_FALSE(RunnerPathExists(state.at("temp_dir")));
   if (state.count("ext_temp_dir") == 1)
-    CHECK_FALSE(std::filesystem::exists(state.at("ext_temp_dir")));
+    CHECK_FALSE(RunnerPathExists(state.at("ext_temp_dir")));
   if (state.count("tmp_env") == 1)
-    CHECK_FALSE(std::filesystem::exists(state.at("tmp_env")));
+    CHECK_FALSE(RunnerPathExists(state.at("tmp_env")));
   if (state.count("child_pid") == 1)
     CHECK(ProcessTerminated(ReadLong(state.at("child_pid"))));
   if (state.count("grandchild_pid") == 1)
@@ -289,8 +295,7 @@ TEST_CASE("Out-of-test REQUIRE reports file, line, values and exits 86") {
   CHECK(run.outcome.exit_code == 86);
   const std::string line = run.Observe("oot_require_line");
   REQUIRE_FALSE(line.empty());
-  CHECK(output.find("RunnerFixture.cpp") != std::string::npos);
-  CHECK(output.find(line) != std::string::npos);
+  CHECK(output.find("RunnerFixture.cpp:" + line) != std::string::npos);
   CHECK(output.find("oot_lhs == 7") != std::string::npos);
   CHECK(output.find("6 == 7") != std::string::npos);
 }
