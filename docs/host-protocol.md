@@ -1,175 +1,300 @@
 # Pike Host Protocol
 
-Pike exposes a single versioned, transport-agnostic, strictly `snake_case` NDJSON **Host Protocol** (`protocol_version: 1`) connecting an **External Host** to a **Session Channel**, shared identically by:
+An External Host controls one Pike session per connection. Both stdio and a Resident Daemon socket carry newline-delimited JSON (NDJSON) with `snake_case` protocol fields. Send one UTF-8 JSON object per line, flush each line and keep reading while a command is outstanding. Pike can ask for a decision before the command finishes.
 
-- **Stdio**: `pike --mode host [OPTIONS]`
-- **Resident Daemon (`AF_UNIX`)**: `daemon_attach` on a private Unix domain socket started via `pike daemon start --socket <path>`
+## First exchange
 
-Both transports share the unified **Session Spec** (`session_spec`) **Wire Struct** (also used directly by `SessionChannel::Open`, CLI `--daemon`, `daemon_run`, and `daemon_open_session`; legacy top-level flat session fields are rejected). Omitted fields in `session_spec` inherit `pike daemon start` defaults, and reusing a keyed **Resident Session** hot-applies mutable runtime overrides (`model`, `thinking`, `cache_retention`, `prompt_cache_scope`, `execution_policy`, `session_name`, `history_projection`) while failing fast on any immutable creation-field drift (including `cwd`, `shell_env`, `explicit_mcp_servers`, `disabled_skills`, `offline`, `allow_interactions`, and resource/tool flags). `session_spec.hooks_config_path` must be an absolute path: a relative or `~` path fails with `invalid_argument`.
+Run this from the repository root after building `build/dev/pike`. It uses an isolated home and workspace, the mock provider and an in-memory session. It prints the protocol version, the assistant's text and the outcome of the Prompt Run.
 
-## Frame Envelopes
+```sh
+python3 - <<'PY'
+import json, os, subprocess, tempfile
 
-Every NDJSON line is a JSON object carrying `"type"`:
+args = [os.path.abspath('build/dev/pike'), '--mode', 'host', '--offline',
+        '--no-session', '--no-tools', '--no-mcp', '--no-hooks']
+with tempfile.TemporaryDirectory() as home, subprocess.Popen(
+    args, cwd=home, env={'HOME': home, 'PATH': os.environ['PATH'], 'PIKE_PROVIDER': 'mock'},
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+) as p:
+    def send(request_id, command, **params):
+        frame = dict(type='request', id=request_id, command=command, params=params)
+        print(json.dumps(frame), file=p.stdin, flush=True)
 
-1. `request` (External Host → Pike): `{"type":"request","id":"...","command":"...","params":{...}}`
-2. `response` (Pike → External Host): `{"type":"response","id":"...","command":"...","success":true,"data":{...}}` or `{"type":"response","id":"...","command":"...","success":false,"error_code":"...","error":"..."}`
-3. `event` (Pike → External Host):
-   - `"event":"snapshot"`: initial **Read Model** snapshot scoped by `history_projection` (`"full"` | `"active_window"` | `"metadata_only"`)
-   - `"event":"patch"`: monotonically numbered `ReadModelPatch` delta (`revision = previous + 1`)
-   - `"event":"interaction_cancelled"`: cancellation notification when an active `host_request` settles via policy change, **Interrupt**, disconnect, or the MCP server withdrawing its question
-4. `host_request` (Pike → External Host): a question for `tool_approval`, `mcp_elicitation`, or `mcp_auth_refresh`. An `mcp_elicitation` can arrive or stay open while no prompt runs; `run_finished` does not close it, and while it is open that server's requests do not time out, nor does a `codemode` script that waits for one. Only form mode is forwarded: Pike answers `"mode":"url"` with `-32602`
-5. `host_response` (External Host → Pike): reply correlated to a `host_request.id`
+    send('1', 'initialize', protocol_version=1, history_projection='metadata_only')
+    for line in p.stdout:
+        frame = json.loads(line)
+        if frame['type'] == 'response':
+            if not frame['success']:
+                raise RuntimeError(frame['error'])
+            if frame['id'] == '1':
+                print('Protocol', frame['data']['protocol_version'])
+        elif frame.get('event') == 'snapshot':
+            send('2', 'submit_prompt', prompt='Hello')
+        elif frame.get('event') == 'patch':
+            patch = frame['patch']
+            if patch['kind'] == 'prompt_admitted':
+                turn_id = patch['turn_id']
+            elif patch['kind'] == 'assistant_text_delta':
+                print(patch['text'], end='', flush=True)
+            elif patch['kind'] == 'run_finished' and patch['turn_id'] == turn_id:
+                print('\nOutcome', patch['outcome'])
+                break
+    else:
+        raise RuntimeError('Pike closed the stream before run_finished')
+PY
+```
 
-## Handshake and Capabilities
+## Frames and errors
 
-`initialize` (stdio), `daemon_attach` (**Resident Daemon**), `daemon_ping`, and `pike probe --json` / `daemon_probe` all advertise `pike_version`, `protocol_version: 1`, and the same honest `capabilities[]` feature-flag array. Incompatible major versions fail fast with `error_code: "protocol_error"`.
+| Direction | `type` | Fields |
+| --- | --- | --- |
+| Client → Pike | `request` | `command` and optional string `id` and object `params` (defaults to `{}`). Use a distinct `id` for each outstanding request. |
+| Pike → client | `response` | `command`, echoed `id` if available, boolean `success` and optional object `data`. On failure read `error_code` and `error`. |
+| Pike → client | `event` | `event` is `snapshot`, `patch` or `interaction_cancelled`. Only snapshots and patches carry `revision`. |
+| Pike → client | `host_request` | Pike's own string `id`, `kind` and object `payload`, with interaction details when applicable. |
+| Client → Pike | `host_response` | Echo the `host_request.id` and send `ok` with `result` or `error`. See [Interactions](#interactions). |
 
-- **Milestone 1 capabilities**: `host_protocol_v1`, `scoped_history_projection`, `execution_policy`, `tool_approval`, `mcp_elicitation`, `ephemeral_mcp`, `reconcile_mcp_servers`, `mcp_auth_refresh`, `native_turn_id`, `native_resume`, `active_steering`, `live_tool_call_delta`, `cache_policy`, `dual_scope_telemetry`, `project_trust`.
-- **Milestone 2 additive capabilities (`protocol_version: 1`)**:
-  - `branch_rollback`: durable in-place `switch_branch` rollback by `turn_id` or `null` pre-genesis target with full branch-replay state (`ADR-0007`).
-  - `fork_session`: snapshot-safe concurrent `daemon_fork_session` / `fork_session` supporting `up_to_turn_id`, `up_to_entry_id`, and `target_cwd` (`ADR-0007`).
-  - `context_handoff`: atomic, idempotent `inject_history` **Context Handoff** records (`ADR-0007`).
+Match responses by `id`. Events and replies can interleave. A successful request can admit work that later fails. For example, `submit_prompt` acknowledges submission, while `run_finished` reports the outcome. Keep stderr separate from stdout. Stdio startup can fail before any frame is written.
 
-## Scoped History Projection and On-Demand Hydration
+Send only documented fields. Pike rejects unknown envelope fields and may ignore unknown command parameters. A malformed envelope can produce a `parse` response without an `id`. Handle `protocol_error` for handshake errors, `invalid_argument` for unsupported commands or invalid parameters, `busy` for contention and `not_found` for missing targets. Inspect `error` for details. An idle-only command during active work can also return `invalid_argument`. Preserve unfamiliar error codes. Run errors have their own spelling, for example `Cancelled`.
 
-- `full`: full **Read Model** `records`, `lineage`, and `labels`
-- `active_window`: effective post-compaction active-branch window
-- `metadata_only`: empty `records`/`lineage`/`labels` arrays alongside `record_count`, `retained_turn_ids`, `active_cursor`, `has_committed_genesis`, runtime/MCP/trust state, `pending_interactions`, active tools, and `turn_settled`
+## Initialization
 
-Routine `daemon_attach` connections can stay lightweight on `metadata_only` and call `get_history` on demand to invoke `EnsureFullHistoryLoaded()` and receive the full active-branch **Read Model** snapshot (`history_projection: "full"`, `has_deferred_prefix: false`, complete `records`, `lineage`, `labels`, and open `pending_interactions`) without changing the attachment's default projection mode.
+**Stdio.** Start `pike --mode host` with the desired workspace, model, resources and persistence options. The process opens the session before reading input. Send `initialize` first. Its `params` accept `protocol_version`, `history_projection` and optional `client_name` and `client_version` strings. Sending a `session_spec` to `initialize` has no effect. The first successful response is followed by a `snapshot` event.
 
-## Unified Attachments and Media Blob Store (`ADR-0009`)
+**Daemon.** Connect a Unix stream socket to a private socket created by `pike daemon start --socket <path>`. Use a separate connection for each attachment and another for [daemon control](#daemon-control). Send a request like this on a fresh socket.
 
-- **Prompt submission (`submit_prompt`, `steer_prompt`, `follow_up_prompt`)**:
-  - `params`: `{ "prompt"?: string, "attachments"?: AttachmentInput[], "invoked_skills"?: string[], "delivery"?: "steer" | "follow_up", "reject_if_busy"?: bool }` (with **External Hosts** mapping `startTurn` to `submit_prompt` with `reject_if_busy: true` and `steerTurn` to `steer_prompt`; `daemon_run` and `daemon_generate_text` accept the same `attachments[]` shape).
-  - Each `AttachmentInput` **Wire Struct** carries `{ "path"?: string, "data"?: string, "mime_type"?: string, "filename"?: string }`, where `path` (local regular file) and `data` (inline Base64 or `data:...;base64,...` URL) are mutually exclusive.
-- **Validation and content-addressed storage**:
-  - Magic-byte detection accepts `image/png` (non-APNG), `image/jpeg` (non-JPEG-LS), `image/gif`, `image/webp` (rejecting `image/bmp` and unrecognized formats) and `application/pdf` (`%PDF-`).
-  - Limits enforced per turn: `≤ 10 MiB` per image, `≤ 20 MiB` per PDF, `≤ 100` attachments per turn, `≤ 80 MiB` total image bytes per turn, and SHA-256 deduplication.
-  - Zero inline Base64 in JSONL or **Read Model**: accepted bytes are persisted atomically (mode `0600`) in `<data_dir>/blobs/<sha256>` (**Media Blob Store**, or held in memory for `in_memory` sessions). `UserPromptRecord.attachments[]` in JSONL v4 and **Read Model** snapshots/patches carry only lightweight `MediaRef` metadata (`{ "sha256": string, "mime_type": string, "byte_size": int, "filename"?: string, "page_count"?: int }`), while `queued_prompts[]` project `attachment_count`.
-- **Modality gating and active-window budget downgrade**:
-  - `ModelInfo` tracks explicit `input_modalities_provenance` (`declared`, `discovered`, `cached`, `heuristic`, or `unknown`). On submission, when provenance is known and the active model lacks image or document support, media-only prompts fail fast (`error_code: "invalid_argument"`), whereas mixed text+media prompts strip unsupported inline attachments, append a text reference (`[Image attachment: ...]` / `[PDF attachment: ...]`), and emit a `media` warning diagnostic; `unknown` provenance passes through to upstream.
-  - During **Context Compiler** hydration of active-window `MediaRef` entries, blobs are read lazily from **Media Blob Store** (degrading to `[Attachment unavailable: <filename>]` if missing). On historical replay (e.g., after a model switch) or when targeting `openai_chat_completions` for PDFs, unsupported media blocks degrade to compact text placeholders. Active-window media exceeding `100` PDF pages, `24 MiB` encoded Base64 bytes, or an unparseable uncompressed PDF page count downgrade to text references with a non-blocking notice.
+```json
+{"type":"request","id":"a","command":"daemon_attach","params":{"protocol_version":1,"key":"editor-1","history_projection":"metadata_only","session_spec":{"session_mode":"in_memory","no_mcp":true,"execution_policy":{"preset":"approval_required"}}}}
+```
 
-## Execution Policy and Read-Only `extra_read_roots` (`ADR-0004`, `ADR-0009`)
+A successful `daemon_attach` switches the connection to session commands and starts the event stream. Its `data` adds `key`, `session_id`, `session_locator`, `cwd`, `model`, `reused`, `history_projection` and optional `warnings` to the handshake fields below. With `defer_snapshot_until_initialize: true`, send `initialize` to start the stream and choose its projection. The daemon bridge for stdio uses this option.
 
-- `ExecutionPolicy` (`session_spec.execution_policy` and hot-switchable `set_execution_policy`) governs direct, deferred `tool_call`, and nested `codemode` tool calls via per-category dispositions (`read_workspace`, `read_outside_workspace`, `edit_workspace`, `edit_outside_workspace`, `bash`, `mcp_read_only`, `mcp_mutating`, `other_dynamic`), `mcp_server_rules`, `tool_rules`, `preset`, writable `extra_roots[]`, and read-only `extra_read_roots[]`.
-- `tool_rules` keys are tool names; an explicit rule replaces the per-category disposition for that tool. A multi-file call is also judged as the single-file tools it acts as: `read_many` as `read`, `edit_many` entries with `edits` as `edit`, and `edit_many` entries with `content` as `write`. Rules named `read_many` / `edit_many` still apply, the strictest result wins (`deny` > `ask` > `allow`), and absent rules do not take part. For example, `{"edit": "deny", "edit_many": "allow"}` denies every `edit_many` call that carries `edits`.
-- Every root is canonicalized via `realpath` (invalid roots fail closed). Read tools (`read`, `grep`, `find`, `ls`, `read_many`) targeting paths inside `extra_read_roots` evaluate as `read_workspace`, while write/edit tools (`write`, `edit`, `edit_many`) targeting paths only in `extra_read_roots` (outside `cwd` and `extra_roots`) still evaluate as `edit_outside_workspace`.
+### Capabilities
 
-## Session Settings (`ADR-0012`)
+Send `protocol_version: 1`. A different version fails with `protocol_error` and the supported `min_protocol_version` and `max_protocol_version` in `data`. On success `initialize`, `daemon_attach`, `daemon_ping` and [probes](#probe) report `pike_version`, `protocol_version` and `capabilities`. Check feature names by membership and tolerate additions.
 
-- **One event**: `session_settings_changed` reports every change to `provider`, `model`, `thinking_level`, `cache_retention`, `prompt_cache_scope`, `steering_mode`, `follow_up_mode`, `auto_compaction_enabled`, or `auto_retry_enabled`, except that `branch_switched` and `session_replaced` carry the model and thinking level they move to. It carries only the fields that changed, all in one patch. The `model_change` and `thinking_level_change` records that follow it in history repeat the same values.
-- `resources_reloaded` reports files on disk and no longer carries or implies these values. A host that derived them from `resources_reloaded.resources.settings` must read `session_settings_changed` instead.
-- `set_auto_retry`, `set_auto_compaction`, `set_queue_mode`, and `set_cache_policy` affect this session only. They survive `reload`, outrank `config.json`, and never write to it. They are not stored in history and end with the session: after `new_session`, `resume_session`, `fork_session`, `clone_session`, or `import_session`, the values come from `config.json` again and a `session_settings_changed` patch reports any difference.
-- `thinking_level` is always the level in effect, clamped to the active model. A `thinking_level_change` record adds `requested_level` when the user asked for a different one; the next model that supports it gets it back.
-- When a session is opened with an existing history, `session_spec.model` and `session_spec.thinking` win over that history. Omit them to continue with what the history recorded.
+| Capability | Client behavior |
+| --- | --- |
+| `host_protocol_v1`, `scoped_history_projection` | Read the initial snapshot and follow [revisions](#snapshots-and-history). |
+| `native_turn_id`, `active_steering`, `native_resume` | Correlate [Prompt Runs](#prompt-runs), send input during a run and resume from history. |
+| `live_tool_call_delta`, `dual_scope_telemetry` | Display streaming calls and separate context occupancy from run totals. |
+| `project_trust`, `execution_policy`, `tool_approval` | Control project resources and tool authorization and answer approvals. |
+| `ephemeral_mcp`, `reconcile_mcp_servers`, `mcp_elicitation`, `mcp_auth_refresh` | Supply [MCP servers](#mcp), update connections and handle their questions. |
+| `cache_policy` | Change [Session Settings](#session-settings) for caching. |
+| `branch_rollback`, `fork_session`, `context_handoff` | [Switch branches, fork or inject history](#session-operations). |
 
-## Structured Skills and Headless Slash Command Registry (`ADR-0009`)
+### Session Spec
 
-- Legacy `enable_skill_commands` and `/skill:<name>` prefix expansion are removed.
-- **Structured skill invocation and metadata**:
-  - Explicit skill invocation uses `invoked_skills[]` on `submit_prompt` / `steer_prompt` / `follow_up_prompt`; **Headless Core** expands each named **Skill** into a `<skill name="..." location="...">` block and records raw operator `text`, `invoked_skills[]`, and `template_name` alongside immutable `expanded_text` on `UserPromptRecord` for deterministic KV-cache replay.
-  - Skill entries in `ReadModel.resources.skills[]` and `daemon_workspace_snapshot.skills[]` carry `{ "name": string, "description": string, "display_name"?: string, "short_description"?: string, "file_path": string, "scope": "user" | "project" | "explicit", "disable_model_invocation": bool, "user_invocable": bool }` (parsed from `SKILL.md` frontmatter `display-name`, `short-description`, `disable-model-invocation`, and `user-invocable`).
-- **Disabling skills (`session_spec.disabled_skills`, `set_disabled_skills`)**:
-  - `set_disabled_skills` (`params`: `{ "disabled_skills": string[] }`, response `data`: `{ "disabled_skills": string[] }`) updates `ReadModel.resources.disabled_skills[]` and emits `resources_reloaded`.
-  - Disabled skills are excluded from `<available_skills>` before **Session Genesis**, rejected if passed in future `invoked_skills[]`, and—when changed after **Session Genesis**—recorded lazily on the next inference transition via an atomic tail **Runtime Context Delta** carrying `disabled_skills[]`, a concise note, and `introduced_skills[]` for re-enabled skills whose current entry the model has not seen (without mutating frozen genesis or re-emitting unchanged `<skills>`).
-- **Headless Slash Command Registry**:
-  - `ReadModel.resources.slash_commands[]`, `get_commands` (`data.commands[]`), and `daemon_workspace_snapshot.slash_commands[]` expose one declarative registry of `{ "name": string, "description": string, "input_hint"?: string, "source": "builtin" | "template", "scope"?: "builtin" | "user" | "project" | "explicit", "file_path"?: string }`.
-  - Built-in headless session commands (`compact` with `input_hint: "[instructions]"`, `trust`, `reload`) take strict precedence over same-named **Prompt Templates** (emitting a `command` warning diagnostic), and collisions between **Prompt Templates** and user-invocable **Skills** also emit a `command` warning diagnostic.
+For `daemon_attach`, `daemon_run` and `daemon_open_session`, put session configuration in `params.session_spec`. Missing fields inherit daemon startup defaults. `params.history_projection` can override `session_spec.history_projection`. Use absolute paths on the daemon's machine. A nonempty `hooks_config_path` must be absolute, including when the client normally expands `~`.
 
-## Direct `daemon_generate_text` RPC and `pike generate --json` (`ADR-0009`)
+- `cwd` selects the workspace, `config_dir` the profile and `session_dir` the storage directory. `session_mode` accepts `new`, `continue`, `open`, `fork`, `session_id` and `in_memory`. Use `session_arg` for a path or ID to open or fork, and `session_id` for an explicit session ID. `session_name` sets the display name.
+- `model`, `provider`, `thinking`, `cache_retention`, `prompt_cache_scope` and `codemode` control initial selection. Explicit `model` and `thinking` override recorded choices on open. `host_instructions` contributes to Session Genesis. `host_system_suffix` accompanies the workspace outside that prefix.
+- Review [authority](#execution-policy-and-project-trust) before admitting work. Set `allow_interactions` when the client can answer questions. `shell_env` provides a string map `env_overrides` and a `path_prepend` array for session shell commands. Treat requests containing credentials and tool output as sensitive.
 
-- **Resident Daemon** exposes `daemon_generate_text` (mirrored by standalone `pike generate [--json]`, which reads strict JSON `GenerateTextRequest` from stdin when `--json` is passed without `--prompt`). Single-shot calls execute directly on `ModelRuntime::Inference().Stream(...)` using the daemon's warm `HttpClient` pool with zero session allocation, zero JSONL persistence, and zero `.pike/` config/skill/MCP reads.
-- **Request fields (`GenerateTextRequest`)**:
-  - `model` (optional string; omitted or `"default"` uses Pike's default model; explicit unknown slugs fail fast)
-  - `thinking` (optional string; defaults to `"off"` and clamps via `ModelInfo::ClampThinking`)
-  - `system_prompt` (optional string)
-  - `prompt` (string; required unless `attachments` is non-empty)
-  - `attachments` (optional `AttachmentInput[]`, sharing the same validation, deduplication, and active-budget downgrade rules as `submit_prompt`)
-  - `output_schema` (optional `{ "name"?: string, "json_schema"?: object | string, "schema"?: object | string, "strict"?: bool }`, mapped natively across all four **Provider Adapters** with one automatic prompt-enforced JSON retry on upstream HTTP `400` rejection)
-  - `max_tokens` (optional positive integer), `temperature` (optional number in `[0.0, 2.0]`), `timeout_ms` (optional positive integer; socket EOF, explicit cancellation, or timeout aborts via `CancelToken`)
-  - `investigate` (optional `{ "cwd": string, "extra_read_roots"?: string[], "max_turns"?: int, "timeout_ms"?: int }`)
-  - `daemon_generate_text` also accepts optional `offline: bool` (inheriting daemon startup offline mode when omitted).
-- **Response `data` (`GenerateTextResponse`)**: `{ "text": string, "json"?: any, "provider"?: string, "model"?: string, "response_model"?: string, "usage"?: { "input": int, "output": int, "cache_read": int, "cache_write": int, "total_tokens": int }, "warnings"?: string[] }`. Mixed text+media single-shot requests retry once text-only if upstream rejects inline media (`HTTP 400`).
-- **Error redaction**: Failures return a redacted `GenerateErrorWire` (`{ "code": string, "http_status"?: int, "message": string }`) under `response.data` on `daemon_generate_text` (with matching `error_code` and `error`) or `{"error": ...}` on `pike generate --json`, truncating multiline/HTML/JSON upstream error bodies and redacting echoed credentials (`sk-`, `Bearer `, `AIza`).
-- **Read-only `investigate` mode**: When `investigate` is present, Pike runs an ephemeral `in_memory` **Session Channel** at `investigate.cwd` with `project_trust_override: false`, `mcp_mode: "disabled"`, `allow_interactions: false`, read-only tools `["read", "grep", "find", "ls"]`, and `ExecutionPolicy` preset `"read_only_investigate"` (`read_workspace: "allow"`, optional `extra_read_roots`, all other dispositions `"deny"`), bounded by `max_turns` (default `12`, clamped `1..64`) and `timeout_ms` (default `120000`, falling back from `investigate.timeout_ms` → `timeout_ms` → default). When `output_schema` is also requested, Pike extracts validated JSON directly or runs a final schema-enforced synthesis pass over the investigation notes.
+A nonempty `params.key` allows reuse after detach. Only one client can hold the session at a time. Repeat the creation settings on reuse, including `cwd`, `shell_env`, `explicit_mcp_servers`, `disabled_skills`, `offline`, `allow_interactions` and tool and resource flags. Incompatible changes fail with `invalid_argument`. Reuse can change the model (with a provider hint), thinking, cache settings, `execution_policy`, `session_name` and `history_projection`. A key controls residency independently of persistence. Omitting it makes the resident session ephemeral. Use `in_memory` to avoid session file persistence.
 
-## MCP Runtime, Exposure Modes, and Live Transport (`ADR-0005`)
+See the [Session Spec fields](../include/pike/frontend/SessionSpec.hpp) and [value codecs and reuse rules](../src/frontend/SessionSpec.cpp) for the complete creation options.
 
-- **Malformed `mcp.json`**: a session that `daemon_run` opens fails with `error_phase: "startup"`, like `pike -p`. A session opened by `daemon_open_session` or `daemon_attach` starts without the configured servers and reports a diagnostic.
-- **Exposure modes**: `McpServerDefinition.exposure` (in `session_spec.explicit_mcp_servers`, `mcp.json`, `manage_mcp` with `action: "set_exposure"`, and `pike mcp add --exposure`) supports:
-  - `"codemode"` is the default. Scripts can call these tools. The MCP host requests `codemode` activation when `auto_enable_codemode` is enabled.
-  - `"deferred"` requests `tool_search` activation. Scripts can also use these tools.
-  - `"direct"` declares selected tools directly.
-  - `"hidden"` disables discovery and invocation.
-- **Selection** accepts either names and `*` patterns or a sequence of exact `+name` and `-name` modifiers in `session_spec.tools`. An allowlist restricts helpers, too. Unless it is empty or includes an `mcp__` entry, indirect MCP tools remain available through permitted helpers. `exclude_tools` blocks registration, discovery and calls across routes.
-- **Search** promotes matching indirect tools for the next request. Mode `only` keeps script-callable tools out of direct declarations while `codemode` is active. Explicitly selected `tool_call` remains available for integration testing.
-- **History** stores `session_genesis` with structured `sections[]` (or opaque `content`), `frozen_tools`, `active_tools`, `promoted_tools`, `disabled_skills`, and `listed_skills`. Subsequent prefix changes commit at most one atomic `runtime_context_delta` per inference transition carrying structured `sections[]` (with `listed_skills` when it patches `skills`), `disabled_skills[]`, `introduced_skills[]`, and `tool_selection` (`added`, `removed`, `active`, `promoted`). The original `session_genesis` stays unchanged, and a tool-only delta contributes no `<system_reminder>` message.
-- **Live server notifications**: `McpHost` handles `notifications/tools/list_changed` via debounced live `tools/list` refresh (re-registering updated server tools in **Tool Pipeline** and projecting updated `mcp_servers` via `mcp_state_updated` without mutating frozen **Session Genesis** declarations) and surfaces `notifications/message` entries as diagnostics.
-- **Streamable HTTP GET SSE and OAuth**: Streamable HTTP **MCP Peers** open an optional persistent `GET` SSE stream (with `Last-Event-ID` reconnect backoff) for asynchronous server notifications and requests. OAuth-protected HTTP servers support RFC 9728 Protected Resource Metadata and RFC 8414 Authorization Server Metadata (with OIDC fallback) auto-discovery, RFC 7591 Dynamic Client Registration (when `client_id` is omitted), RFC 8252 loopback PKCE S256 login, and HTTP `403` `insufficient_scope` step-up re-authorization; non-OAuth host-injected HTTP servers continue to use bidirectional `host_request(mcp_auth_refresh)` on `401`/`403`.
-- **CLI inspection**: `pike mcp list` probes live servers by default; pass `--offline` or `--no-connect` to inspect static configuration without opening connections.
+## Snapshots and history
 
-## Command Execution (`bash`, `ADR-0011`)
+The initial `snapshot` event contains `revision`, `history_projection` and `snapshot`. Install it as a baseline. Each `patch` event has the next `revision` and a `patch` object identified by `kind`. Apply patches in order. If a revision is missing, request `get_snapshot`, replace the baseline and apply only patches newer than the returned revision. This also handles a query response that already includes the effect of a pending patch.
 
-- `bash` uses a synchronous contract: `{ "command": string, "timeout"?: number }`. There is no `background` parameter, no `bash_stop` tool, and no default timeout; an explicit positive `timeout` (in seconds) bounds execution before the process group is terminated (`SIGTERM` → grace → `SIGKILL`).
-- Tool results carry bounded sanitized output (spilling overflow to disk) and body-free `BashDetailsWire` metadata (`execution_stop`, `exit_code`/`signal`, `wall_time_ms`, optional `timeout_ms`, and spill metadata).
+| `history_projection` | `records`, `lineage` and `labels` |
+| --- | --- |
+| `full` (default) | All currently loaded records, including other branches, the active lineage in order and the loaded labels. A deferred prefix can still be missing. |
+| `active_window` | Records and IDs from the active branch. After compaction the latest boundary comes first, followed by the retained records and subsequent history. Labels still cover the loaded history. |
+| `metadata_only` | All three arrays are empty. Live state, queue, pending interactions, resources, tools and telemetry remain available. |
 
-## Branch Rollback, Snapshot Fork, Context Handoff, and Compaction (`ADR-0007`)
+`record_count` counts loaded records before filtering. `retained_turn_ids` lists distinct IDs on the loaded active lineage. Check `active_cursor`, `has_committed_genesis`, `has_deferred_prefix` and `unsupported_record_count` separately. Use `lineage` to select records by `id` when displaying the active branch. A record can include `parent_id`, `timestamp` and `turn_id` alongside its type-specific fields. Labels carry `target_id`, `label` and optional `timestamp`.
 
-### Durable In-Place Branch Rollback (`switch_branch`)
+- `get_snapshot` returns `data.revision`, `data.history_projection` and `data.snapshot`. Omitting `history_projection` reuses the initial scope. Explicit `history_projection: "full"` loads any deferred prefix. `ensure_full_history: true` requests the same loading even for a narrower result.
+- `get_history` loads any deferred prefix and returns the same shape with `history_projection: "full"` and `has_deferred_prefix: false`. Neither query changes the default scope.
+- `has_turn_on_active_branch` takes `turn_id` and returns `turn_id` and `present`. It checks deferred history when necessary. Presence means a committed record exists on that lineage, even if the run failed.
 
-- `switch_branch` accepts `record_id` (including explicit `null` or empty string for pre-genesis thread start) or `turn_id` (resolving to the last committed record of that **Prompt Run** on the active lineage) and optional branch-summary parameters.
-- Appends a durable **Branch Head** record (`type: "branch_head"`, `target_id: "<record_id>" | null`) to the same **Session Locator** so rollback survives eviction and restart, and emits `branch_switched` with full branch-replayed state (`active_cursor`, `lineage`, `session_name`, `provider`, `model`, `thinking_level`, `compaction_count`).
+Projection controls snapshot size only. Patches can include full records even after `metadata_only`. On `session_history_hydrated`, replace the history arrays and cursor and clear the deferred flag. On `session_replaced`, install the new identity, history and branch state. A client that cannot apply a patch can fetch another snapshot. See the [Read Model](../include/pike/session/ReadModel.hpp), [patch application](../src/session/ReadModel.cpp) and [record codec](../src/session/SessionCodec.cpp).
 
-### Snapshot-Safe Concurrent Fork (`daemon_fork_session` / `fork_session`)
+## Prompt Runs
 
-- **Resident Daemon** control RPC `daemon_fork_session` (requiring `source_key` or `source_locator`) and attached **Host Protocol** command `fork_session` (defaulting to the attached session when source fields are omitted) accept optional `up_to_turn_id` or `up_to_entry_id` (mutually exclusive) and optional `target_cwd`.
-- Reads the immutable committed prefix from the hosted session's in-memory **Conversation History** (hydrating deferred pre-compaction segments via read-only `pread` without blocking, mutating, or interrupting an active **Prompt Run**) or from disk when unhosted, atomically creates a new JSONL session with `parent_session` and `cwd = target_cwd` while preserving frozen **Session Genesis**, and returns `{ "session_id": string, "session_locator": string, "active_cursor": string | null }`.
+Send `submit_prompt` with a `prompt` string, optional [attachments](#attachments) and `invoked_skills` names. For example, `{"type":"request","id":"p","command":"submit_prompt","params":{"prompt":"Explain this workspace","reject_if_busy":true}}` requests a fresh run. `reject_if_busy: true` rejects active work or an existing queue with `busy`.
 
-### Atomic Context Handoff (`inject_history`)
+The response's `data.queued` reflects whether a Prompt Run was active at submission. A new `turn_id` can be absent from the response, including when a run finishes immediately. Use `prompt_admitted.turn_id` to track the run. Several model calls and tool batches can share that ID. Built-in [slash commands](#skills-and-slash-commands) can complete without starting a run.
 
-- `inject_history` (`params`: `{ "handoff_id"?: string, "context"?: string, "messages": [{ "role": "user" | "assistant", "text": string }] }`) atomically appends a `context_handoff` **Conversation Record** and returns `{ "record_id": string, "deduplicated": bool, "active_cursor": string }`.
-- Re-submitting an existing `handoff_id` on the active lineage succeeds as an idempotent no-op with `deduplicated: true`. **Context Compiler** expands `context_handoff` into ordered multi-turn messages after frozen **Session Genesis** without mutating the operator's first prompt.
+### Streaming and completion
 
-### Unified Context Compaction (`compact_session` / `/compact`)
+- Append `assistant_text_delta.text` and `assistant_reasoning_delta.text` to the current assistant output. For `assistant_tool_call_delta`, group by `index` within the current response, retain `id` and `name` when present and concatenate `arguments_delta`. Fragments can be incomplete JSON.
+- `tool_started.tool` identifies an execution by `tool_call_id`. Use that ID for `tool_output_delta` (`stream` and `text`), `tool_progress_updated` (`progress_json`), `tool_phase_changed` (`running`) and `tool_completed`. Snapshots expose `streaming_text`, `streaming_reasoning`, `streaming_tool_calls` and `active_tools` for work in progress.
+- `record_appended` and `tool_completed` each carry a committed `record`, `record_id`, `parent_id`, `timestamp` and optional `turn_id`. Use the record for history so streamed fragments do not appear twice. `hook_started` and `hook_completed` identify Lifecycle Hooks by `hook_run_id` and report `event`, `name`, `source`, `status`, `duration_ms` and `entries`.
+- `run_finished` ends one `turn_id`. Read `outcome` (`completed`, `aborted` or `error`), optional `error_code` and `error_message`, and `prompt_dropped`. A dropped prompt did not reach its history record. `finish_reason` (`stop`, `length`, `tool_calls` or `content_filter`) describes model termination and can be `stop` even on interruption.
 
-- `compact_session` (`params`: `{ "instructions"?: string }`) and built-in `/compact [instructions]` trigger manual **Context Compaction**; proactive threshold and reactive overflow compactions share the same unified patch stream:
-  - `compaction_started`: `{ "kind": "compaction_started", "reason": "manual" | "threshold" | "overflow", "trigger": "manual" | "proactive" | "reactive", "compaction_attempt": int, "error_code"?: string }`
-  - `compaction_completed`: `{ "kind": "compaction_completed", "status": "completed" | "noop" | "failed", "trigger": "manual" | "proactive" | "reactive", "before_tokens": int, "after_tokens": int, "summary": string, "compacted_record_count": int, "kept_record_count": int, "first_kept_record_id"?: string, "error"?: string }` (`kept_record_count` counts the records the new boundary kept, or for `noop` all records in the **Active Window**; boundaries are never counted)
-- Manual compaction on an already-compact branch returns success with `status: "noop"` and emits `compaction_completed` (`status: "noop"`, `trigger: "manual"`).
+`status` can be `idle`, `running` or `closed`. Snapshots include `active_turn_id`, `last_turn_id`, `last_outcome` and `last_prompt_dropped`. `turn_settled` means no run is active and `queued_prompts` is empty. Check `pending_interactions` and other work independently, including `user_bash`, `summarizing_branch` and `recovery`.
 
-### Work Outside a Prompt Run
+### Queue, interruption and recovery
 
-The **Read Model** also says what a session does besides a **Prompt Run**, so an **External Host** can show it without tracking the commands it sent. The snapshot fields are present only while the work runs:
+`submit_prompt` accepts `delivery` of `steer` (default) or `follow_up`. Use `steer_prompt` or `follow_up_prompt` for the corresponding delivery while a run is active. When idle, either can start a run. Steering waits for the current assistant response and its tools. Follow-up enters the same run when no tool work or steering remains. `set_queue_mode` accepts `steering_mode` and `follow_up_mode`, each `one_at_a_time` or `all`.
 
-- `recovery.compaction_reason`: `"manual" | "threshold" | "overflow"`, the `reason` of the `compaction_started` in progress.
-- `user_bash`: `{ "command": string, "exclude_from_context": bool }`, the running operator shell command. It starts with `user_bash_started` (`{ "kind": "user_bash_started", "request_id"?: string, "command": string, "exclude_from_context": bool }`) and ends with `user_bash_finished`; the field already goes with the `record_appended` of its `bash_execution` record.
-- `summarizing_branch`: `true` while `switch_branch` with `generate_summary` summarizes the branch it leaves. It starts with `branch_summary_started` and always ends with `branch_summary_finished` (`{ "kind": "branch_summary_finished", "success": bool, "aborted": bool, "error_code"?: string, "error_message"?: string }`). If the branch was switched, `branch_switched` comes first; `success` is `false` even then if the summary could not be saved.
+`queued_prompts_changed.prompts` replaces the entire queue. Entries include `id`, `delivery`, `text`, `attachment_count` and optional `invoked_skills`. Other work such as manual compaction can queue input even when `data.queued` is false. Follow the queue patches.
 
-## Offline-First JSON Probe and Workspace Snapshot
+- `interrupt_run` requests cancellation. It can also stop user shell work, compaction, branch summaries and pending interactions. Wait for the active run's `run_finished` after `interrupt_requested`. Cancellation cannot undo an external effect.
+- By default an interruption or failed run can leave uninjected input pending. Held input does not start a run by itself. A new prompt or `resume_run` can consume it. Use `clear_queued_prompts` to discard queued entries or pass `clear_user_queue: true` to `interrupt_run`. Input still awaiting a Hook can arrive after the clear. Recheck the queue before continuing and keep a client copy of anything needed after disconnect.
+- `resume_run` starts a fresh `turn_id` from the active branch without appending a blank prompt. It requires resumable context and no active work. Check committed history and any external effects before repeating a request whose result was lost.
+- During automatic retry, `recovery_retry_scheduled` reports `attempt`, `budget`, `delay_ms`, `remaining_ms` and `error_code`. `recovery_retry_countdown` updates the delay and `recovery_retry_started` reports the attempt. Use `abort_retry` to stop retrying. The snapshot's `recovery.phase` is `idle`, `retry_scheduled` or `compacting`.
 
-Pike exposes one unified, trust-free, offline-first `snake_case` **Wire Struct** probe contract across CLI and **Resident Daemon** control RPCs (`ADR-0008`):
+### Usage
 
-- **CLI**: `pike probe --json [--refresh] [--offline] [--cwd <dir>]`
-- **Daemon global probe**: `daemon_probe` (`params`: `{ "refresh"?: bool, "offline"?: bool, "cwd"?: string, "project_trust_override"?: bool }`) — returns the identical `ProbeResultWire` payload under `response.data` and reloads `config.json`, **Provider Credential Store** (`provider-credentials.json`), local catalog cache, and `trust.json` live without restarting the daemon.
-- **Daemon workspace snapshot**: `daemon_workspace_snapshot` (`params`: `{ "cwd": string, "refresh"?: bool, "offline"?: bool, "project_trust_override"?: bool }`) — evaluates **Project Trust** non-interactively (`has_ui: false`), lists undecided `.pike/` resources without auto-trusting, returns workspace `skills` and `slash_commands` (including built-ins), and populates `workspace_models` only when a trusted `<cwd>/.pike/config.json` alters the effective catalog.
+`turn_telemetry_updated` and `get_session_stats` can supply `context_occupancy` for the latest applicable call and `turn_telemetry.billed_usage` aggregated for `turn_id`. Use `used_tokens`, optional `max_tokens` and `auto_compact_threshold` for context capacity. Use `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` and `total_tokens` for run totals. Optional `cache_write_1h_tokens` is part of cache writes. Check `has_known_cost` and `cost_source` before displaying `total_cost_usd`. `get_session_stats` also returns `data.stats` for the session and can load deferred history.
 
-Default probes run strictly workspace-free (when `cwd` is omitted) with zero network I/O whenever ready providers already have cached or declared models (bounding cold probes for uncached, undeclared ready routes to 1.5 s). Explicit `--refresh` / `refresh: true` performs conditional ETag `If-None-Match` `GET /models` discovery and atomically updates `<state_dir>/model-catalog-cache.json`. Non-`0600` credential store files fail closed on stored keys and emit a structured `credential_store_permissions` warning diagnostic with the `chmod 600` remediation command.
+## Interactions
 
-## Golden Transcripts and Probe Fixtures
+Keep servicing `host_request` even while idle. A Tool Approval or MCP elicitation appears first in `snapshot.pending_interactions` or `interaction_opened.interaction`. Use `interaction_id` to match the same question in the Read Model and `active_tools[].awaiting_interaction_id`. Use **`host_request.id`** for the reply, even when `turn_id` or `tool_call_id` is present.
 
-Deterministic Milestone 1 and Milestone 2 **Mock Adapter** **Host Protocol** transcripts and probe fixtures live under `tests/fixtures/host_protocol/`:
+For example, if Pike asks for Tool Approval with `id: "hr_1"`, a client can decline and supply feedback.
 
-- `01_handshake_and_turn_streaming.jsonl`: stdio `initialize`, `set_cache_policy`, `ToolCallDelta`, and `cache_write_1h` telemetry
-- `02_approvals_and_elicitation.jsonl`: `tool_approval` accept/decline/cancel and `mcp_elicitation` round-trip
-- `03_steering_interrupt_and_resume.jsonl`: pre-commit `prompt_dropped`, `has_turn_on_active_branch`, active `steer_prompt`, and `resume_run`
-- `04_mcp_auth_refresh.jsonl`: **Resident Daemon** `metadata_only` `daemon_attach`, `mcp_auth_refresh`, and `reconcile_mcp_servers`
-- `05_probe_ready_catalog.json`: `pike probe --json` ready multi-provider catalog and full M1 + M2 `capabilities[]`
-- `06_probe_unauthenticated_and_0600_warning.json`: unauthenticated probe and `0600` **Provider Credential Store** warning diagnostic
-- `07_daemon_workspace_snapshot_undecided_and_trusted.jsonl`: `daemon_probe` and undecided → trusted `daemon_workspace_snapshot`
-- `08_branch_rollback_and_restart_durability.jsonl`: durable in-place `switch_branch` rollback by `turn_id` (with full branch-replay `branch_switched`) and `null` pre-genesis rollback persisting across restart
-- `09_concurrent_fork_and_context_handoff.jsonl`: `daemon_ping` + `daemon_attach` M2 capabilities, idempotent `inject_history` **Context Handoff**, and concurrent mid-run `daemon_fork_session` / `fork_session` with `up_to_turn_id` and `target_cwd`
-- `10_compaction_and_full_history_hydration.jsonl`: `metadata_only` `daemon_attach`, manual `noop` and `completed` **Context Compaction** (`compact_session` and `/compact`), and on-demand full history hydration (`get_history`)
+```json
+{"type":"host_response","id":"hr_1","ok":true,"result":{"decision":"decline","feedback":"Show me the proposed edit first."}}
+```
 
-All golden fixtures are verified byte-for-byte against live `pike` output on every `./scripts/check.sh` run. Regenerate them directly from `pike` (or a caller-supplied `PIKE_BIN`) via `./scripts/update_host_golden.sh` (or `PIKE_UPDATE_GOLDEN=1`).
+| `kind` | `payload` and reply `result` |
+| --- | --- |
+| `tool_approval` | Show `tool_name`, `arguments_json`, `category`, `target_paths`, `outside_root_paths` and any `command`, `mcp_server`, `reason` or `parent_tool_call_id`. Send `decision` of `accept`, `accept_for_session`, `decline` or `cancel`. `accept_for_session` uses `proposed_session_grants` unless a nonempty `session_grants` array is supplied. `decline` can include `feedback` and lets the run continue. `cancel` interrupts it. |
+| `mcp_elicitation` | Display `server_name`, `message` and the form described by `requested_schema_json`. Send `action` of `accept`, `decline` or `cancel`. For acceptance provide `content` as an object or `content_json` as a JSON string. Pike rejects URL mode with `-32602`. |
+| `mcp_auth_refresh` | For an injected HTTP server without OAuth, `server_name` and `http_status` identify a 401 or 403. Send `refreshed: true` and a string map `headers` for one retry, or `refreshed: false` with optional `error_message`. This exchange uses just the request ID and can lead to `auth_required`. |
+
+A reply with `ok: false` and `error` declines approval, cancels elicitation or fails refresh. A valid `host_response` gets no success response. Watch `interaction_resolved` for approvals and forms. Alternatively, `resolve_interaction` accepts `interaction_id`, `kind` and the corresponding result fields directly in `params`. Answer each question once.
+
+Dismiss a withdrawn question on `interaction_cancelled`, using `request_id`, `kind`, `reason` and optional `interaction_id`. Discard late answers. For credential refresh, check that the connection still belongs to the intended server before sending new headers. An MCP form can outlive `run_finished`. While it is open, requests to that server and a `codemode` script waiting on them do not time out.
+
+## Execution Policy and Project Trust
+
+The Host connection is privileged. Use a private channel and control which callers can send commands. Project Trust governs loading workspace resources. Execution Policy governs tool calls. Neither provides OS isolation for arbitrary shell commands.
+
+- Inspect `resources.project_trust_state`, `project_trusted`, `has_trust_requiring_resources` and `detected_local_resources`. Headless startup skips trust-requiring resources in an undecided workspace. `session_spec.project_trust_override` is a boolean override. `set_project_trust` accepts `action` of `trust`, `trust_parent`, `untrust`, `clear`, `trust_session_only` or `untrust_session_only`. The last two apply only to this session.
+- Local stdio starts with `full_access`. Supply the complete policy when replacing it. Omitted restrictions can revert to `allow`. To require approvals, send `set_execution_policy` with `params` such as `{"policy":{"preset":"approval_required"}}` before submitting prompts. A daemon client can set `session_spec.execution_policy` at creation. The response and `execution_policy_changed` carry `policy`. Replacing policy clears session grants and re-evaluates pending approvals.
+- A policy starts from `preset` (`full_access` by default, `approval_required` or `auto_accept_edits`). Override categories with `allow`, `ask` or `deny` using `read_workspace`, `read_outside_workspace`, `edit_workspace`, `edit_outside_workspace`, `bash`, `mcp_read_only`, `mcp_mutating` and `other_dynamic`. An `ask` requiring a decision fails closed without an interaction handler. User or explicit hooks can approve a policy `ask`. Project hooks can only tighten policy.
+- `extra_roots` extends workspace classification for reads and writes. `extra_read_roots` extends it only for reads. Pike resolves paths before authorization. `tool_rules` maps names to dispositions. `mcp_server_rules` maps server names to `read_only`, `mutating` and `tool_rules` overrides. Direct operations, targets of `tool_call` and nested `codemode` operations go through the same gate. `read_many` also checks `read`, and `edit_many` checks `edit` for `edits` and `write` for `content`. The strictest applicable rule wins across the batch.
+
+### Shell commands
+
+The model's `bash` tool takes `command` and an optional positive `timeout` in seconds. It runs synchronously without a default timeout. Results carry bounded output with `execution_stop`, exit code or signal, elapsed time and optional timeout and spill details.
+
+For a shell command requested by the operator, `run_user_bash` takes `command`, optional `timeout_ms` and `exclude_from_context` (default `false`). Track `user_bash_started`, `user_bash_output_delta` and `user_bash_finished` by their `request_id`. The snapshot's `user_bash` clears when the `bash_execution` record arrives. The delayed response reports `command`, `output`, `exit_code`, `success`, `cancelled` and `truncated` in `data`. Check `data.success` separately from response success. A persistence failure can return `io_error` after execution. Use `abort_user_bash` to stop the command.
+
+## MCP
+
+`session_spec.mcp_mode` selects `discover_config`, `explicit_only` or `disabled`. Under discovery, `explicit_mcp_servers` overlays user and trusted project definitions by name. Explicit servers can run independently of project trust. Malformed `mcp.json` during `daemon_run` startup fails with `error_phase: "startup"`. `daemon_open_session` and `daemon_attach` can instead start without configured servers and report diagnostics.
+
+Each explicit server requires `name`. Use `transport: "http"` (default) with `url` and optional `headers`, or `transport: "stdio"` with nonempty `argv` and optional `env` and `cwd`. `headers` and `env` are string maps. Other options include `enabled`, `description`, `initialize_timeout_ms`, `request_timeout_ms`, `exposure` and per-tool `tool_exposure`. Server status omits connection credentials.
+
+- `codemode` exposure defaults to script access. `deferred` requests discovery through `tool_search` and also permits script access. Search can promote tools for a later request. `direct` declares selected tools, and `hidden` prevents discovery and calls. `session_spec.tools` selects names and `*` patterns or exact `+name` and `-name` modifiers. `exclude_tools` blocks tools across routes. Selection alone grants no approval.
+- `reconcile_mcp_servers` accepts `operations`, an array of `{"op":"upsert","server":...}`, `{"op":"remove","server_name":"..."}` or `{"op":"reconnect","server_name":"..."}`. Upserts use the explicit server shape. `manage_mcp` takes `action` (`status`, `reconnect`, `enable`, `disable`, `set_exposure` or `logout`), `server` and, for `set_exposure`, `exposure`.
+- Follow `mcp_state_updated.servers` to update `mcp_servers`. Each entry includes `name`, `scope`, `transport`, `exposure`, `status` (`connecting`, `ready`, `disabled`, `error` or `auth_required`), `tool_count` and `tool_names`. Surface optional `error_message` and `authorization_url` to the operator. Live server notifications can change tools or add diagnostics. Handle [authentication refresh and forms](#interactions) independently of prompt completion.
+
+## Skills and slash commands
+
+`resources.skills` and the workspace probe's `skills` expose `name`, `description`, `file_path`, `scope` (`user`, `project` or `explicit`), `disable_model_invocation`, `user_invocable` and optional `display_name` and `short_description`. Send explicit skill names in `invoked_skills`. The prompt record preserves raw `text` and can include `invoked_skills`, `template_name` and `expanded_text`.
+
+Set `session_spec.disabled_skills` initially. `set_disabled_skills` takes and returns `disabled_skills` as an array of names and publishes `resources_reloaded`. Pike rejects disabled skills in later invocations. Changes to skill visibility, prompt sections and tool declarations can appear in a `runtime_context_delta` at a subsequent inference. The original `session_genesis` stays unchanged.
+
+`get_commands` returns `data.commands`. The same registry appears in `resources.slash_commands` and workspace probes. Entries carry `name`, `description`, `source` (`builtin` or `template`) and optional `input_hint`, `scope` and `file_path`. Send `/compact [instructions]`, `/trust` or `/reload` as plain prompts without attachments or invoked skills. Built-ins take precedence over templates. Check `resources.diagnostics` for collisions.
+
+## Session Settings
+
+Read effective settings from the snapshot. `session_settings_changed` carries only changed fields in one patch. `branch_switched` and `session_replaced` carry the model and thinking level they restore. `resources_reloaded` reports resource changes. Use `reload_resources` to reread files.
+
+- `get_available_models` returns `models` with `key`, `id`, `provider`, `name`, `context_window`, `max_output_tokens`, `supports_reasoning` and `reasoning_levels`, plus `active_provider` and `active_model`. When idle, use `switch_model` with `model` or `cycle_model` with optional `backward`.
+- `get_available_thinking_levels` returns `levels` and `active_thinking_level`. Use `set_thinking_level` with `level` or `cycle_thinking_level`. Pike clamps `thinking_level` to the active model. A `thinking_level_change` record can preserve a different `requested_level` for a later model.
+- `set_cache_policy` accepts `cache_retention` (`short`, `long`, `none`), `prompt_cache_scope` (`prefix`, `session`, `off`) and `clear_prompt_cache_scope`. `set_auto_retry` and `set_auto_compaction` each take a boolean `enabled` and report `auto_retry_enabled` or `auto_compaction_enabled`.
+
+Retry, compaction, cache and [queue](#queue-interruption-and-recovery) overrides survive reload and take precedence over `config.json` for the session. They do not write that file or become history. Replacing the session resolves them again. Taking a snapshot fork leaves the source settings intact.
+
+## Session operations
+
+When idle, `new_session` (optional `session_id`, `parent_session`, `name`), `resume_session` (`session_path_or_id`), `clone_session` (copy the tree and cursor) and `import_session` (`input_path`) replace the attached session. Each returns `session_id` and `session_locator`. Opening a session does not start a Prompt Run. `export_session` returns `output_path` and emits `session_exported`. Supply an `output_path` ending in `.jsonl` for portable history. Otherwise Pike exports HTML.
+
+Use `set_session_name` with `name` to rename the session and `set_entry_label` with `target_id` and `label` to label a record. Send a null `label` to remove it.
+
+### Switch branches
+
+`switch_branch` accepts `record_id` or `turn_id`. The latter selects the last committed record of that run on the active lineage. Send `record_id: null` or an empty string for the position before Session Genesis. Pike records the Branch Head in the same session. Switching leaves other branches and workspace files in place.
+
+`branch_switched` reports `active_cursor`, `lineage` and restored state including `session_name`, `provider`, `model`, `thinking_level` and `compaction_count`. Supply `summary` or request `generate_summary: true` with optional `summary_instructions`. Generation can outlast the response. Track `branch_summary_started` and `branch_summary_finished` (`success`, `aborted` and optional `error_code` and `error_message`). A switch can succeed before saving the summary fails.
+
+### Fork a session
+
+**`fork_session` keeps the current session attached.** By default it copies committed ancestry from that session into a new session, even during an active run. The run continues and the fork leaves the source cursor unchanged. Use the returned locator in a separate connection or explicitly `resume_session` when ready to switch.
+
+- Omit the source to fork the attached session. `source_locator` selects a persisted session. `source_key` selects a session in the daemon. The separate `daemon_fork_session` control request requires a source.
+- Omit the cut to use the active cursor. `up_to_turn_id` selects the last committed record for that run on the active lineage. `up_to_entry_id` selects a specific entry. Supply at most one. A mid-run cut excludes later commits and streaming fragments.
+- `target_cwd` sets the copy's workspace. The response contains the new `session_id`, `session_locator` and `active_cursor` (a string or null). The copy retains the selected Session Genesis and records its parent for a persisted source.
+
+### Context handoff
+
+When idle, `inject_history` appends one `context_handoff` record. Supply `context` text, `messages` or both. Each message carries `role` (`user` or `assistant`) and `text`. The Context Compiler presents the messages in order without editing the operator's first prompt. The response contains `record_id`, `deduplicated` and `active_cursor`. Retrying with the same nonempty `handoff_id` on the active lineage returns the existing record with `deduplicated: true`.
+
+### Compaction
+
+`compact_session` accepts optional `instructions` and waits for completion. The `/compact` prompt and automatic compaction share the patch stream. `compaction_started` reports `reason` (`manual`, `threshold`, `overflow`), the corresponding `trigger` (`manual`, `proactive`, `reactive`), `compaction_attempt` and optional `error_code`. The snapshot exposes `recovery.compaction_reason` while active.
+
+`compaction_completed` reports `status` (`completed`, `noop`, `failed`), `trigger`, `before_tokens`, `after_tokens`, `summary`, `compacted_record_count`, `kept_record_count` and optional `first_kept_record_id` and `error`. `noop` succeeds and counts all Active Window records except boundaries as kept. `compaction_finished` includes `success`, `aborted`, `will_retry` and any reported usage.
+
+## Shutdown
+
+Use `close_session` when idle to close the session and receive `session_closed`. End the transport separately. Keep stdin open until desired results arrive, then close it and drain stdout. Stdio EOF and attached socket disconnect request interruption, clear queued user input and cancel pending questions. A broken connection can prevent delivery of the final events.
+
+To keep a keyed session available, detach by closing the connection after work settles. Detached, settled sessions can expire or be evicted. Keep the locator for a persisted session. Use a control connection to retire a key or stop the daemon.
+
+## Daemon control
+
+Use the same `request` envelope on a socket before attachment. The daemon limits incoming control lines to 16 MiB, including encoded attachments. Use local paths for larger inputs.
+
+- `daemon_ping` reports version, capabilities and daemon statistics. `daemon_list_sessions` returns `sessions` with keys, locators, attachment state and `turn_settled`.
+- `daemon_open_session` requires `key` and accepts a [Session Spec](#session-spec) without attaching. `daemon_close_session` takes `key` and refuses an active attachment or run unless `force: true` disconnects or aborts it. `daemon_shutdown` stops the daemon.
+- `daemon_run` submits `prompt` or an ordered `prompts` array with optional `key` and `session_spec`. Only the first prompt receives `attachments`. Use `allow_interactions: false` inside the spec for unattended work. `stream_events: true` sends any `daemon_warning` frames, a snapshot and patches before the final response. Check `data.status` (`completed`, `aborted`, `error`) even when `success` is true. The result includes `key`, `session_id`, `finish_reason`, `turns`, `text`, `usage` and any run errors. A batch stops on a non-completed run.
+
+## Attachments
+
+Session prompts, `daemon_run` and [Generate](#generate-text) share `attachments`, an array of objects. Each takes exactly one nonempty `path` (local regular file) or `data` (Base64 or a Base64 data URL), with optional `mime_type` and `filename`. Use absolute paths. Session-relative paths resolve under the session workspace, while direct generation reads from the process directory.
+
+Pike checks the bytes for PNG (excluding APNG), JPEG (excluding JPEG-LS), GIF, WebP or PDF. The limits are 100 inputs per submission, 10 MiB per image, 20 MiB per PDF and 80 MiB of images total. Pike skips duplicate content by SHA-256 within a submission. See the [media fields and limits](../include/pike/support/MediaBlobStore.hpp).
+
+Session prompt records carry references with `sha256`, `mime_type`, `byte_size` and optional `filename` and `page_count`. The Media Blob Store keeps the bytes separately or in memory for in-memory sessions. Missing historical media becomes a text placeholder. Known unsupported modalities can reject a media-only prompt with `invalid_argument`. Mixed prompts keep a text reference and report a `media` diagnostic. Unknown modality support allows submission. Replay can substitute text after a model switch. The inline budget is 100 PDF pages and 24 MiB of Base64 data. Excess media, PDFs with unknown page counts and PDFs on `openai_chat_completions` can fall back to text references.
+
+## Generate text
+
+`daemon_generate_text` takes the shared [Generate request](../include/pike/cli/GenerateCommand.hpp) in `params` and returns the result in `data`. The standalone JSON interface uses the request and result objects directly. See [CLI usage](usage.md#generate-one-result) for invocation. Only the daemon request accepts an additional `offline` boolean, which defaults to the daemon's startup setting. It controls catalog access. Generation can still contact a provider.
+
+| Field | Meaning |
+| --- | --- |
+| `prompt`, `attachments` | Supply nonblank text or a nonempty [attachment array](#attachments). |
+| `model`, `thinking`, `system_prompt` | Optional strings. Omit `model` or use `default` for the default selection. Thinking defaults to `off` and is clamped to the model. |
+| `max_tokens`, `temperature`, `timeout_ms` | Optional positive token limit, number from 0 through 2 and unsigned timeout in milliseconds. Zero disables the timer. Disconnecting cancels a pending daemon call. |
+| `output_schema` | Supply `json_schema` (alias `schema`) as an object or a string encoding an object. Optional `name` defaults to `response` and `strict` to `true`. |
+| `investigate` | Requires `cwd`. Optional `extra_read_roots`, `max_turns` (default 12, clamped to 1–64) and `timeout_ms` (overrides the outer timeout, default 120000). |
+
+Direct generation uses no session. On an upstream bad request Pike can retry once without inline media for a mixed prompt and once with schema instructions in the prompt in place of native schema forwarding. `investigate` uses a temporary in-memory session with `read`, `grep`, `find` and `ls`, project trust disabled, and no MCP, hooks or interactions. It can make a final synthesis request for structured output.
+
+The result contains `text` and may include `provider`, `model`, `response_model`, `usage` (`input`, `output`, `cache_read`, `cache_write`, `total_tokens`), `warnings` and `json`. With `output_schema`, Pike can extract parseable JSON even from fenced or surrounding text. **Validate `json` against the caller's schema before using it.** Generation errors carry `code`, `message` and optional `http_status` in `data` alongside the daemon's `error_code` and `error`. The CLI wraps the same redacted error object in `error`.
+
+## Probe
+
+`daemon_probe` accepts optional `cwd`, `refresh`, `offline` and `project_trust_override`. The CLI JSON probe emits the same [probe result](../include/pike/cli/ProbeCommand.hpp) directly. The daemon wraps it in `data`, allows the trust override and inherits its startup offline setting when omitted. Both expose versions, capabilities, `providers`, `models`, selection defaults and `diagnostics`. Inspect provider `ready` flags and model `provenance`. A `credential_store_permissions` warning means stored keys were ignored because of file permissions.
+
+Without `cwd`, the global probe skips workspace resources. With `cwd`, it adds `workspace`. `daemon_workspace_snapshot` requires `cwd` and returns the workspace object directly in `data`. Inspect `project_trust`, `project_config_loaded`, [skills and slash commands](#skills-and-slash-commands) and diagnostics. `workspace_models` appears only if trusted project configuration changes the catalog.
+
+Probes reread local settings and credentials. `offline: true` suppresses catalog network calls, including refresh. Otherwise cached or declared models usually suffice. A ready route without either can trigger a cold probe bounded to 1.5 seconds. `refresh: true` requests conditional model discovery and updates the catalog cache.
+
+## Verification
+
+The [Host client](../tests/cli/HostClient.hpp), [stdio tests](../tests/cli/HostProtocolE2ETest.cpp) and [daemon tests](../tests/cli/DaemonHostTest.cpp) show live exchanges and assert their effects. The [version and capabilities](../include/pike/cli/HostProtocol.hpp), [protocol codecs](../src/cli/HostProtocol.cpp) and [daemon handlers](../src/cli/DaemonCommand.cpp) define the frames.
+
+[Golden tests](../tests/cli/HostProtocolGoldenTest.cpp) define the scenarios and ordering. They normalize selected variable values such as generated IDs, paths, timestamps and loopback ports, then compare the serialized records byte for byte with [expected transcripts and probe fixtures](../tests/fixtures/host_protocol/). Transcript lines wrap a frame in `dir` (`c2s` or `s2c`) and `frame` for the test only.
+
+Run the relevant checks from the repository root. A filtered test run checks only matching cases.
+
+```sh
+./scripts/check.sh 'Host Protocol E2E:*'
+./scripts/check.sh 'Resident Daemon Host Protocol:*'
+./scripts/check.sh 'Host Protocol Golden:*'
+```
+
+For an intentional change to expected behavior, regenerate with [`./scripts/update_host_golden.sh`](../scripts/update_host_golden.sh). Review the reason and the full fixture diff. These files are protected acceptance expectations and require maintainer review.

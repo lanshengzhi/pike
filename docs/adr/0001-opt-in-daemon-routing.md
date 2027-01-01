@@ -1,16 +1,9 @@
-# ADR-0001: Opt-In Daemon Routing Without Implicit Auto-Spawn
+# ADR-0001: Opt-In Daemon Routing
 
 - Status: accepted
 
-Headless invocations (`-p`, `--mode json`, `--mode host`, originally `--mode rpc` prior to `ADR-0003`) default to **Daemon Routing** `off`, never implicitly spawn a **Resident Daemon** in `auto` mode, and enforce single-client exclusive attachment on every **Resident Session**. We chose explicit daemon startup and 1:1 session ownership so CLI runs, scripts, and tests never leak orphan background processes or contend over a single-writer **Session Channel**.
+Daemon Routing defaults to running headless invocations in process. An operator or an External Host explicitly starts a Resident Daemon and owns its lifetime and configuration profile. That costs a separate startup step, but lets a script or test finish without leaving a background process tied to its workspace.
 
-## Considered Options
+Automatic routing may reuse an existing daemon with a matching profile. It can fall back locally if connection or profile verification fails, before submitting work. Once work has been sent, retrying locally could duplicate its effects. A routed invocation with a session key requires a live daemon because local fallback would silently lose session continuity.
 
-- **Implicit auto-spawn on `auto` (like Gradle/Watchman)**: Removes the explicit `pike daemon start` step, but creates hidden background processes that outlive scripts, complicate CI/worktree cleanup, and blur profile (`--agent-dir`) ownership.
-- **Multi-client shared attachment on keyed sessions**: Lets multiple processes observe or submit to one keyed **Resident Session** concurrently, but complicates **Prompt Run** ownership, disconnect abort semantics, and backpressure across unequal readers.
-
-## Consequences
-
-- Operators opt into warm routing via `--daemon[=auto|on|off]` or `PIKE_DAEMON`; explicit `--daemon-key` requires a live daemon rather than silently dropping the key and falling back locally.
-- Setting `PIKE_DAEMON` in a shell environment is ignored by non-routed modes (interactive TUI, `--mode agents`, subcommands), while explicit `--daemon=on` or `--daemon-key` with those modes fails fast as a CLI error.
-- Eviction applies only to keyed **Resident Sessions** that are **Settled** (no active **Prompt Run** or queued messages) and detached from any client.
+Each Resident Session admits one attached client at a time. This gives one client responsibility for input, pending questions and interruption on disconnect. Ephemeral sessions end with the invocation or disconnect. Keyed sessions can survive detachment, but only a detached, Settled session is eligible for eviction. A session can be Idle with input still queued.

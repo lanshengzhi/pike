@@ -2,16 +2,8 @@
 
 - Status: accepted
 
-A provider's credential comes from the first of these that exists: the inline key (`--api-key`), the login in the **Provider Credential Store** (OAuth or API key), then the environment variable. The order is Pi's and is the same for every provider.
+For every model provider, an inline key (`--api-key`) takes precedence over a login in the Provider Credential Store (OAuth or API key), which takes precedence over an environment variable. If none supplies a credential, an explicit authentication header can satisfy the route. Pike also permits unauthenticated loopback access when the route names no `api_key_env`.
 
-## Considered Options
+An operator can override a login for one invocation. A variable exported for another program must not silently change the account paying for a request. Naming a variable in `api_key_env` selects where to look for an environment key without promoting it above a login. Explicitly switching a provider to environment authentication with `pike provider add --api-key-env` removes its stored login.
 
-- **Environment variable before the login**, as Pike had it: Rejected. A key exported for another program silently replaced a subscription the operator had logged in to, and `/login` appeared to do nothing.
-- **Let a variable named by `api_key_env` in `config.json` outrank the login**: Rejected. The login is the later and more deliberate choice, and `pike provider add --api-key-env` already removes a stored login.
-- **Fall back to the environment variable when an OAuth refresh fails**: Rejected, as in Pi. It would move the session from a subscription to a metered key without anyone deciding to.
-
-## Consequences
-
-- An operator who relied on a variable overriding a login passes `--api-key`, or removes the login with `pike provider logout <name>`.
-- A refused refresh fails the request and names both commands.
-- The credential that wins also decides how the request is sent. A key never goes out in OAuth form or to a login's own endpoint because an unused login exists.
+A refused OAuth refresh fails the request. Falling back to an environment key could silently move the operator from a subscription to metered billing. The selected credential also determines the authentication scheme and any login-specific endpoint, so an unused login cannot redirect a request made with an inline API key.

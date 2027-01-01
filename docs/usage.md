@@ -1,0 +1,89 @@
+# Use Pike from a terminal or script
+
+Run `pike` in your workspace. For a [development build](../README.md), substitute `./build/dev/pike`. `PIKE_PROVIDER=mock` gives a canned reply without calling a model service. Configured tools, MCP servers and hooks remain available.
+
+## Choose how to run
+
+| Task | Invocation | Input | Output |
+| --- | --- | --- | --- |
+| Work interactively | `pike` | Terminal editor, optional launch prompts | Terminal UI |
+| Get the agent's last answer | `pike -p` or `pike --mode text` | Prompts, `@file`, piped text | Final assistant text |
+| Observe an agent run | `pike --mode json` | Same as text mode | One JSON event per line |
+| Run independent tasks | `pike --mode agents` | One JSON task per line on stdin | One JSON result per task |
+| Drive a session from an application | `pike --mode host` | Host Protocol frames on stdin | Responses, events and interaction requests |
+| Generate text directly | `pike generate` | Text or a JSON request | Text or one JSON result with `--json` |
+
+Without a mode flag, Pike opens the UI when **both stdin and stdout are terminals**. Redirect either stream and Pike uses text mode. With no input, plain noninteractive `pike` prints help. Explicit print modes require input. Both `host` and `agents` reject positional prompts and `-p`.
+
+Agent runs can execute commands and change files. Print mode has no operator to answer approval requests. Review [tool selection and permissions](tools.md) before automating it. `--no-session` keeps [session history](sessions.md) in memory and still allows tool effects.
+
+## Work in the terminal
+
+Run `pike` for the default UI or `pike --tui-mode regular` for the inline UI. Enter submits a prompt. Use `/help` for commands, `/hotkeys` for active bindings, `/settings` for preferences and `/quit` to exit.
+
+- While a run is active, Enter queues a Steering Message for delivery after the current response and tool batch. Alt+Enter queues a Follow-Up Message for when no tool work or steering remains. See [interrupting and recovering](sessions.md#recover-after-an-interruption).
+- Type `@` to complete a file path or `$` to select a Skill. Use `/<name>` to run a Prompt Template. Session commands include `/compact`, `/reload` and `/trust`.
+- While idle, `!pwd` runs a shell command and includes its result in model context. `!!pwd` excludes it from model context. Both leave a session record.
+
+## Pass prompts and files
+
+```sh
+PIKE_PROVIDER=mock pike -p --no-session 'Say hello'
+printf '%s\n' 'Build passed' | PIKE_PROVIDER=mock pike --mode json --no-session 'Summarize this'
+```
+
+Quote each prompt as one shell argument. `pike -p 'Draft a plan' 'Shorten it'` submits two prompts in sequence in the same session and prints only the last answer. Use `--` to end option parsing before text beginning with `-`.
+
+Pike reads piped stdin through EOF. The first prompt combines trimmed stdin, all `@path` arguments in order, then the first text argument. For example, `pike -p @README.md 'List the prerequisites'` includes the file contents. Recognized images and PDFs become [attachments](sessions.md#keep-media-with-a-session). `--` still allows `@path` expansion. To discuss a literal `@name`, use a longer argument such as `'Explain @name'`.
+
+## Check completion in a script
+
+Keep stdout separate from stderr, which carries print diagnostics and warnings. Check the exit status even when stdout contains data.
+
+| Local print exit | Meaning |
+| --- | --- |
+| `0` | Successful completion |
+| `1` | Failed or aborted run, JSON output error or final answer truncated by the model's output limit. Text mode prints any truncated answer. |
+| `2` | Invalid invocation, unreadable input or startup failure |
+
+With `--mode json`, read the initial `snapshot` and subsequent `patch` events through EOF. For each admitted prompt, match `patch.turn_id` and look for `patch.kind` equal to `run_finished`. Its `outcome` is `completed`, `aborted` or `error`. `finish_reason` describes how model generation ended. Even a completed run can report `length`. A text delta alone gives no completion guarantee.
+
+To estimate usage for this invocation, take the latest `turn_telemetry_updated` patch carrying `turn_telemetry.billed_usage` for each new turn ID. Exclude earlier history and repeated totals. Context occupancy describes the latest eligible call. Check `cost_source` for estimates. Missing usage or `has_known_cost: false` leaves the charge unknown.
+
+## Run a batch or connect an application
+
+```sh
+printf '%s\n' '{"id":"a","prompt":"Say hello"}' '{"id":"b","prompt":"Say goodbye"}' |
+  PIKE_PROVIDER=mock pike --mode agents --max-concurrency 2
+```
+
+Use a unique nonempty `id` and a `prompt` per task. Optional `cwd` and `model` override the defaults. Pike reads to EOF, runs separate in-memory sessions and emits `agent_result` lines after the batch drains. Match by `id` and check each `status`, `text`, `usage` and optional `error`. Invalid input exits `2`. Any failed or aborted task makes the batch exit `1`.
+
+For live control, start `pike --mode host`, send `initialize` and follow the [Host Protocol](host-protocol.md). A successful prompt response acknowledges submission. Watch events for completion and answer interaction requests on the same connection.
+
+## Generate one result
+
+```sh
+PIKE_PROVIDER=mock pike generate --prompt 'Suggest a title'
+printf '%s\n' '{"prompt":"Suggest a title","max_tokens":32}' | PIKE_PROVIDER=mock pike generate --json
+```
+
+Plain `generate` uses `--prompt`, space-joined positional text or, if neither is present, piped text. With `--json` and no command-line prompt, send one request object on stdin. Command-line options such as `--model` and `--timeout-ms` override corresponding fields. The default path uses no agent tools and saves no session.
+
+- On success, read `text` and check `provider` and `model` for the selected route. `response_model` is the identity reported upstream when available. Check optional `usage` and `warnings`. JSON errors appear under `error` on stdout. Plain-text errors go to stderr. Check the exit status in both cases.
+- For structured output, include `"output_schema":{"name":"answer","json_schema":{"type":"object"},"strict":true}` in the request. Pike forwards the schema and extracts parseable JSON into `json`, including from surrounding prose. Validate the value against your schema before using it.
+- Use `attachments` for images or PDFs, for example `"attachments":[{"path":"chart.png"}]`. A rejected request can trigger another call with text only or with the schema in the prompt. `"investigate":{"cwd":"."}` enables multiple turns with read-only `read`, `grep`, `find` and `ls` tools. A single result can involve several billable calls.
+
+The standalone command contacts the configured provider directly. Applications using a Resident Daemon can send [`daemon_generate_text`](host-protocol.md#generate-text) over its control socket. Both use the same [Generate request fields](../include/pike/cli/GenerateCommand.hpp).
+
+## Select a model and manage Pike
+
+Use `pike --list-models --offline` to inspect the local Model Catalog. Combine the provider and full model ID as `pike --model 'provider/model-id'`. The agent also accepts model patterns, `--provider NAME` with `--model`, and a thinking suffix such as `:high`. An explicit `--thinking low` overrides that suffix. Use `--models 'provider/a,provider/b'` to limit cycling, or `/model` and `/thinking` in the UI.
+
+- `pike provider list` shows configured providers. `pike probe --json --offline` reports local status and diagnostics. `pike --list-models --refresh` requests live discovery. `--offline` limits discovery and still permits model calls. See [configuration](configuration.md) for credentials and defaults.
+- `pike mcp list --offline` inspects static server definitions. `pike hooks list` shows effective Lifecycle Hooks. `pike session --help` lists [session operations](sessions.md).
+- `pike daemon --help` covers startup, status, sessions, execution and shutdown. Print and Host modes run in-process by default. `--daemon=auto` tries a running daemon without starting one. `--daemon=on` and `--daemon-key KEY` require a live daemon.
+
+## Protect traces
+
+`PIKE_TRACE` can record request bodies and verbatim response bytes, including prompts, file contents, tool results and secrets. Selected credential headers are redacted. Keep the trace and its `.reqN` siblings private. Recording a live request can consume quota. To replay an existing compatible fixture, use `PIKE_PROVIDER=mock` with `PIKE_MOCK_SSE` set to its path.

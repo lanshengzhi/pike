@@ -1,13 +1,13 @@
 # Coding Standards (Judgement Calls)
 
-Consumed during PR and diff review (`/code-review`). Mechanical rules are enforced by `scripts/check_architecture_rules.py`, `scripts/check_tidy.py`, and `scripts/check_test_tus.py`; skip anything those scripts catch and check every judgement call below against the diff.
+Use these judgement calls in PR and diff review. Follow the [verification instructions](AGENTS.md#verification) for mechanical checks.
 
 ## 1. RAII Member Destruction Order
 - **Handles last**: When a type owns a C handle or callback registration (`UniqueCurlEasy`, `UniqueCurlMulti`, subscriptions, timers) alongside state referenced by its cleanup callbacks (`handlers`, `request_headers`, `request_body`, maps), declare the handle **last** so reverse member destruction tears it down before any referenced state.
 - **Null-tolerant `.reset()` deleters**: When calling `.reset()` on a `std::unique_ptr` whose deleter invokes callbacks back into the owner, ensure those callbacks tolerate the pointer already being `nullptr` (`unique_ptr::reset()` clears the pointer before running the deleter).
 
 ## 2. Re-Entrancy Across Synchronous Callbacks
-- **Release owners after the frame unwinds**: An object that observers can destroy from a synchronous callback frees its memory through `EventLoop::ReleaseAfterFrames` (see `~SessionCoordinator`), and its public entry points open an `EventLoop::CallFrame`, so frames still running inside it never touch freed memory. Tear down anything that reaches into sibling objects (pipeline, pools, runtimes) before parking the release. The rules below still apply until a module has migrated.
+- **Release owners after the frame unwinds**: An object that observers can destroy from a synchronous callback frees its memory through `EventLoop::ReleaseAfterFrames` (see `~SessionCoordinator`), and its public entry points open an `EventLoop::CallFrame`, so frames still running inside it never touch freed memory. Tear down anything that reaches into sibling objects (pipeline, pools, runtimes) before parking the release.
 - **Snapshot before invoke**: Copy or move every member or injected `std::function` / `std::move_only_function` (observers, clocks, timer/cancel hooks) into a local before calling it, so re-entrant destruction of `*this` or container erasure cannot destroy the active callable mid-call. For map/vector callables (e.g., `children_[op].on_output`), re-check `weak.Alive()` and re-lookup the entry before moving the callable back.
 - **Re-check `weak.Alive()` after every sync boundary**: Treat any synchronous external callback, subscriber broadcast, or helper wrapping one (e.g., `CurrentTime()`, `CancelPendingTimer()`) as potentially destroying `*this`; read needed fields beforehand, hold return values in locals, and re-check `weak.Alive()` / `weak.Get()` before touching `this` again.
 - **Snapshot broadcast targets**: In subscriber broadcast loops and multi-line emitters (`JsonEventEmitter`, `BroadcastCatalogUpdated`), copy the subscriber list or lines into a local vector first and re-check `weak.Alive()` before each dispatch.
@@ -30,6 +30,6 @@ Consumed during PR and diff review (`/code-review`). Mechanical rules are enforc
 
 ## 6. Public Surface, Error-Code Contracts & Dead Code
 - **Justify every public symbol**: Public types, methods, accessors, and `Config` knobs under `include/pike/` need a live production caller or writer in `src/`, except explicit public test seams (external-boundary doubles like `ModelRuntime::CreateMock`/`OffloadPool::CreateInline`, and numeric/duration scaling knobs such as timeouts, caps, budgets, or spill thresholds). Flag zero-caller or test-only public getters, test-only injection hooks, and speculative tests.
-- **Keep single-layer seams internal**: A header that only its own layer and tests include belongs in `include/pike/<layer>/internal/`, not the cross-layer `include/pike/<layer>/` surface. Flag new cross-layer headers with no includer outside their layer.
+- **Review the audience of a new interface.** Look for a real consumer across the boundary. Keep a module's implementation choices out of its public contract.
 - **Preserve caller-visible `ErrorCode` contracts**: When consolidating duplicate helpers across modules (e.g., lockfiles or readers), verify whether callers depend on a specific `ErrorCode` (`kBusy` vs `kIoError`) and preserve or explicitly document any change.
 - **Remove dead internal code**: When removing or refactoring a public knob or legacy path, verify no write-only or unreferenced internal fields, functions, constants, or policy structs remain under `src/`.
