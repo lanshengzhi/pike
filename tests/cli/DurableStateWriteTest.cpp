@@ -1,4 +1,5 @@
 #include "McpHttpFixtures.hpp"
+#include "TestLauncher.hpp"
 #include "TestPaths.hpp"
 #include "TestUtils.hpp"
 #include "pike/config/AgentPaths.hpp"
@@ -14,25 +15,19 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 namespace {
 
 using namespace std::chrono_literals;
 using pike::test::ReadFileOrEmpty;
 using pike::test::TempDir;
+using pike::test::TestLauncherBin;
 using pike::test::TryWriteFile;
 using pike::testing::FakeMcpHttpServer;
 using pike::testing::FakeOAuthTokenServer;
 using pike::testing::FormValue;
 using pike::testing::ParseFormBody;
 using pike::testing::UrlQueryParam;
-
-std::string TestLauncherBin() {
-  return (std::filesystem::path(pike::test::PikeBin()).parent_path() /
-          "pike_test_launcher")
-      .string();
-}
 
 pike::ProcDriver::SpawnConfig BaseSpawnConfig(const std::string& home,
                                               const std::string& config,

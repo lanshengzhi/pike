@@ -39,7 +39,7 @@ bool InstallFsyncDenyFilter() {
 #elif defined(__aarch64__)
   constexpr std::uint32_t kExpectedArch = AUDIT_ARCH_AARCH64;
 #endif
-  constexpr struct sock_filter kProgram[] = {
+  struct sock_filter program[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                static_cast<std::uint32_t>(offsetof(struct seccomp_data, arch))),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, kExpectedArch, 1, 0),
@@ -53,9 +53,10 @@ bool InstallFsyncDenyFilter() {
                    (static_cast<std::uint32_t>(EPERM) & SECCOMP_RET_DATA)),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
-  struct sock_fprog filter{.len = static_cast<unsigned short>(
-                               sizeof(kProgram) / sizeof(kProgram[0])),
-                           .filter = const_cast<struct sock_filter*>(kProgram)};
+  struct sock_fprog filter{
+      .len = static_cast<unsigned short>(sizeof(program) / sizeof(program[0])),
+      .filter = program};
+
   return ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
 }
 #endif

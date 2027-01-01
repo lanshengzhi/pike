@@ -1,27 +1,40 @@
-#include "PikeE2ERunner.hpp"
+#include "ProcTestHelpers.hpp"
+#include "TestLauncher.hpp"
 #include "TestUtils.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/ProcDriver.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <string>
-#include <string_view>
 #include <sys/stat.h>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
 
+using namespace std::chrono_literals;
 using namespace pike::test;
 
-class UmaskScope {
- public:
-  explicit UmaskScope(mode_t mask) noexcept : previous_(::umask(mask)) {}
-  ~UmaskScope() { (void)::umask(previous_); }
-  UmaskScope(const UmaskScope&) = delete;
-  UmaskScope& operator=(const UmaskScope&) = delete;
-
- private:
-  mode_t previous_{};
-};
+pike::ProcDriver::Outcome RunLaunchedPike(const std::vector<std::string>& args,
+                                          const std::vector<std::string>& env,
+                                          const std::string& cwd) {
+  pike::EventLoop loop;
+  pike::ProcDriver procs{loop};
+  std::vector<std::string> argv{TestLauncherBin(), "--umask-zero", PikeBin()};
+  argv.insert(argv.end(), args.begin(), args.end());
+  pike::ProcDriver::SpawnConfig cfg;
+  cfg.working_directory = cwd;
+  cfg.deadline = pike::EventLoop::Now() + 10s;
+  cfg.termination_grace = 200ms;
+  for (const std::string& entry : env) {
+    const std::size_t eq = entry.find('=');
+    REQUIRE(eq != std::string::npos);
+    cfg.env_set.emplace_back(entry.substr(0, eq), entry.substr(eq + 1U));
+  }
+  return RunCmd(loop, procs, std::move(argv), std::move(cfg), {}, 10s);
+}
 
 std::vector<std::string> JsonlFiles(const std::string& dir) {
   std::vector<std::string> files;
@@ -74,28 +87,23 @@ TEST_CASE("Session files are created with private mode") {
       "PIKE_MOCK_SSE=" + HelloFixturePath(),
   };
 
-  {
-    const UmaskScope zero_umask{0};
-    const auto first = RunPike(
-        {"-p", "--no-mcp", "--no-hooks", "first session prompt"}, env, ws);
-    CAPTURE(first.stderr_text);
-    REQUIRE(first.exit_code == 0);
-    CHECK(first.stderr_text.empty());
-  }
+  const auto first = RunLaunchedPike(
+      {"-p", "--no-mcp", "--no-hooks", "first session prompt"}, env, ws);
+  CAPTURE(first.stderr_data);
+  REQUIRE(first.reason == pike::ProcDriver::ExitReason::kExited);
+  REQUIRE(first.exit_code == 0);
+  CHECK(first.stderr_data.empty());
   const auto first_files = JsonlFiles(sessions);
   REQUIRE(first_files.size() == 1U);
   CHECK(ModeOf(first_files.front()) == 0600);
 
   // Ordinary append/reopen keeps working and the existing file stays private.
-  {
-    const UmaskScope zero_umask{0};
-    const auto second =
-        RunPike({"-p", "-c", "--no-mcp", "--no-hooks", "second session prompt"},
-                env, ws);
-    CAPTURE(second.stderr_text);
-    REQUIRE(second.exit_code == 0);
-    CHECK(second.stderr_text.empty());
-  }
+  const auto second = RunLaunchedPike(
+      {"-p", "-c", "--no-mcp", "--no-hooks", "second session prompt"}, env, ws);
+  CAPTURE(second.stderr_data);
+  REQUIRE(second.reason == pike::ProcDriver::ExitReason::kExited);
+  REQUIRE(second.exit_code == 0);
+  CHECK(second.stderr_data.empty());
   const auto second_files = JsonlFiles(sessions);
   REQUIRE(second_files.size() == 1U);
   CHECK(second_files.front() == first_files.front());
