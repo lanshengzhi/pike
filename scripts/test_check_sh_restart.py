@@ -4,8 +4,10 @@ import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 CHECK_SH = Path(__file__).resolve().with_name('check.sh')
@@ -13,9 +15,10 @@ CHECK_SH = Path(__file__).resolve().with_name('check.sh')
 # Stand-in for pike_tests with Pike's RunnerListener protocol: writes per-case
 # journal records, stats at test_run_end, and case lists for query runs. Each
 # case's scripted outcome comes from SIM_PLAN (P=pass, C=failed CHECK, R=failed
-# REQUIRE exit 86, S=SIGSEGV mid-case after reportFatal bookkeeping).
+# REQUIRE exit 86, S=SIGSEGV mid-case after reportFatal bookkeeping, W=spawn
+# setsid sleeper and wait for signal).
 FAKE_SUITE = r'''#!/usr/bin/env python3
-import os, signal, sys
+import os, signal, sys, time
 
 args = sys.argv[1:]
 plan = list(os.environ.get('SIM_PLAN', 'P' * 24))
@@ -57,7 +60,37 @@ abort_after = max(0, opt_int('--abort-after', 0))
 abort_after = max(abort_after, opt_int('-aa', 0))
 spawn_setsid = os.environ.get('SIM_SPAWN_SETSID_FILE')
 ro_dir_name = os.environ.get('SIM_CREATE_RO_DIR')
+ro_dir_mode = int(os.environ.get('SIM_RO_DIR_MODE', '500'), 8)
 ext_dir_path = os.environ.get('SIM_EXT_TEMP_DIR')
+ext_symlink_path = os.environ.get('SIM_EXT_SYMLINK')
+crash_zero_asserts = os.environ.get('SIM_CRASH_ZERO_ASSERTS') == '1'
+wait_forever = os.environ.get('SIM_WAIT_FOREVER_FILE')
+
+def spawn_setsid_sleeper():
+    rfd, wfd = os.pipe()
+    mid = os.fork()
+    if mid == 0:
+        os.close(rfd)
+        gc = os.fork()
+        if gc == 0:
+            os.close(wfd)
+            os.setsid()
+            os.execl('/bin/sleep', 'sleep', '300')
+            os._exit(127)
+        os.write(wfd, f'{gc}\n'.encode('ascii'))
+        os.close(wfd)
+        os._exit(0)
+    os.close(wfd)
+    data = os.read(rfd, 64).decode('ascii').strip()
+    os.close(rfd)
+    os.waitpid(mid, 0)
+    return data
+
+def append_cleanup_dir(path):
+    cf = os.environ.get('PIKE_TEST_CLEANUP_DIRS_FILE')
+    if cf:
+        with open(cf, 'a', encoding='utf-8') as clf:
+            clf.write(path + '\n')
 
 started, failed, asserts, failed_asserts = 0, 0, 0, 0
 for i in range(first, last + 1):
@@ -74,22 +107,7 @@ for i in range(first, last + 1):
     kind = plan[i - 1]
     if kind in ('R', 'S'):
         if spawn_setsid:
-            rfd, wfd = os.pipe()
-            mid = os.fork()
-            if mid == 0:
-                os.close(rfd)
-                gc = os.fork()
-                if gc == 0:
-                    os.setsid()
-                    os.execl('/bin/sleep', 'sleep', '300')
-                    os._exit(127)
-                os.write(wfd, f'{gc}\n'.encode('ascii'))
-                os.close(wfd)
-                os._exit(0)
-            os.close(wfd)
-            data = os.read(rfd, 64).decode('ascii').strip()
-            os.close(rfd)
-            os.waitpid(mid, 0)
+            data = spawn_setsid_sleeper()
             with open(spawn_setsid, 'w', encoding='utf-8') as gf:
                 gf.write(data + '\n')
         if ro_dir_name:
@@ -98,15 +116,26 @@ for i in range(first, last + 1):
             os.makedirs(ro, exist_ok=True)
             with open(os.path.join(ro, 'locked.txt'), 'w', encoding='utf-8') as rf:
                 rf.write('x')
-            os.chmod(ro, 0o500)
+            os.chmod(ro, ro_dir_mode)
         if ext_dir_path:
             os.makedirs(ext_dir_path, exist_ok=True)
             with open(os.path.join(ext_dir_path, 'item.txt'), 'w', encoding='utf-8') as ef:
                 ef.write('x')
-            cf = os.environ.get('PIKE_TEST_CLEANUP_DIRS_FILE')
-            if cf:
-                with open(cf, 'a', encoding='utf-8') as clf:
-                    clf.write(ext_dir_path + '\n')
+            append_cleanup_dir(ext_dir_path)
+        if ext_symlink_path:
+            append_cleanup_dir(ext_symlink_path)
+    if kind == 'W' and wait_forever:
+        if ext_dir_path:
+            os.makedirs(ext_dir_path, exist_ok=True)
+            with open(os.path.join(ext_dir_path, 'item.txt'), 'w', encoding='utf-8') as ef:
+                ef.write('x')
+            append_cleanup_dir(ext_dir_path)
+        data = spawn_setsid_sleeper()
+        tmp_wf = f'{wait_forever}.{os.getpid()}.tmp'
+        with open(tmp_wf, 'w', encoding='utf-8') as wf:
+            wf.write(f'{os.getpid()} {data}\n')
+        os.replace(tmp_wf, wait_forever)
+        time.sleep(300)
     if kind == 'R':
         failed_asserts += 1
         jwrite(f'require_fail\t{i}\t1')
@@ -116,9 +145,12 @@ for i in range(first, last + 1):
         os._exit(86)
     if kind == 'S':
         jwrite(f'crash\t{i}\tSIGSEGV')
-        jwrite(f'end\t{i}\t0\t1')
+        if crash_zero_asserts:
+            jwrite(f'end\t{i}\t0\t0')
+        else:
+            jwrite(f'end\t{i}\t0\t1')
+            failed_asserts += 1
         failed += 1
-        failed_asserts += 1
         jwrite(f'run_end\t{started}')
         if journal:
             journal.close()
@@ -170,19 +202,32 @@ class CheckRestartTest(unittest.TestCase):
         write_executable(self.bin_dir / 'cmake', '#!/usr/bin/env bash\nexit 0\n')
         write_executable(self.build / 'pike_tests', FAKE_SUITE)
 
-    def run_check(self, *args, **overrides):
-        env = {
+    def _make_env(self, **overrides):
+        return {
             k: v for k, v in os.environ.items()
             if k not in ('PIKE_TEST_STATS_FILE', 'PIKE_TEST_JOURNAL_FILE',
-                         'PIKE_TEST_TMPDIR', 'PIKE_TEST_CASE_LIST_FILE', 'TMPDIR')
+                         'PIKE_TEST_TMPDIR', 'PIKE_TEST_CASE_LIST_FILE',
+                         'PIKE_TEST_CLEANUP_DIRS_FILE', 'TMPDIR')
         } | {
             'PATH': f"{self.bin_dir}:{os.environ['PATH']}",
             'PIKE_BUILD_DIR': str(self.build),
             'PIKE_SKIP_LINT': '1',
             'TMPDIR': str(self.tmp_dir),
         } | overrides
+
+    @staticmethod
+    def _is_alive(pid):
+        stat_path = Path(f'/proc/{pid}/stat')
+        if not stat_path.exists():
+            return False
+        text = stat_path.read_text(encoding='utf-8', errors='replace')
+        rp = text.rfind(')')
+        return rp >= 0 and rp + 2 < len(text) and text[rp + 2] != 'Z'
+
+    def run_check(self, *args, **overrides):
         return subprocess.run(
-            [self.scripts / 'check.sh', *args], cwd=self.repo, env=env,
+            [self.scripts / 'check.sh', *args], cwd=self.repo,
+            env=self._make_env(**overrides),
             capture_output=True, text=True, timeout=60,
         )
 
@@ -292,20 +337,237 @@ class CheckRestartTest(unittest.TestCase):
         out = res.stdout + '\n' + res.stderr
         self.assertNotEqual(res.returncode, 0, out)
         gc_pid = int(gc_file.read_text(encoding='utf-8').strip())
-        stat_path = Path(f'/proc/{gc_pid}/stat')
-        alive = False
-        if stat_path.exists():
-            text = stat_path.read_text(encoding='utf-8', errors='replace')
-            rp = text.rfind(')')
-            alive = rp >= 0 and rp + 2 < len(text) and text[rp + 2] != 'Z'
+        alive = self._is_alive(gc_pid)
         if alive:
             try:
-                os.kill(gc_pid, 9)
+                os.kill(gc_pid, signal.SIGKILL)
             except OSError:
                 pass
         self.assertFalse(alive, f'setsid grandchild {gc_pid} still alive after crash')
         self.assertEqual(list(self.tmp_dir.iterdir()), [], 'readonly temp dir not removed')
         self.assertFalse(ext_dir.exists(), 'external temp dir listed in sidecar not removed')
+
+    def test_crash_before_first_case_reports_all_cases_not_run(self):
+        res = self.run_check(PIKE_TEST_JOBS='1', SIM_PLAN='P' * 24, SIM_CRASH_FROM='1')
+        out = res.stdout + '\n' + res.stderr
+        self.assertNotEqual(res.returncode, 0, out)
+        statuses = self.parse_statuses(out)
+        for i in range(1, 25):
+            self.assertEqual(statuses.get(f'case {i:02d}'), 'not run', out)
+        self.assertIn('cases: 24 (0 passed, 0 failed, 24 not run)', out)
+
+    def test_crash_cleans_unreadable_dir(self):
+        res = self.run_check(
+            PIKE_TEST_JOBS='1',
+            SIM_PLAN='PRPPP',
+            SIM_CREATE_RO_DIR='unreadable-subdir',
+            SIM_RO_DIR_MODE='000',
+        )
+        out = res.stdout + '\n' + res.stderr
+        self.assertNotEqual(res.returncode, 0, out)
+        self.assertNotIn('TypeError', out)
+        statuses = self.parse_statuses(out)
+        self.assertEqual(
+            statuses,
+            {
+                'case 01': 'passed',
+                'case 02': 'failed',
+                'case 03': 'passed',
+                'case 04': 'passed',
+                'case 05': 'passed',
+            },
+            out,
+        )
+        self.assertEqual(list(self.tmp_dir.iterdir()), [], 'unreadable temp dir not removed')
+
+    def test_crash_unlinks_top_level_symlink_without_deleting_target(self):
+        for suffix in ('', '/'):
+            with self.subTest(suffix=suffix):
+                target_dir = self.repo / f'symlink-target-{len(suffix)}'
+                target_dir.mkdir()
+                marker = target_dir / 'keep.txt'
+                marker.write_text('keep', encoding='utf-8')
+                symlink_path = self.repo / f'external-link-{len(suffix)}'
+                symlink_path.symlink_to(target_dir)
+                res = self.run_check(
+                    PIKE_TEST_JOBS='1',
+                    SIM_PLAN='PRPPP',
+                    SIM_EXT_SYMLINK=str(symlink_path) + suffix,
+                )
+                out = res.stdout + '\n' + res.stderr
+                self.assertNotEqual(res.returncode, 0, out)
+                self.assertFalse(symlink_path.is_symlink(), 'top-level symlink not unlinked')
+                self.assertTrue(marker.exists(), 'symlink target must not be deleted')
+
+    def test_abort_after_stops_after_segfault_with_zero_prior_asserts(self):
+        res = self.run_check(
+            '--abort-after=1',
+            PIKE_TEST_JOBS='1',
+            SIM_PLAN='PSPPP',
+            SIM_CRASH_ZERO_ASSERTS='1',
+        )
+        out = res.stdout + '\n' + res.stderr
+        self.assertNotEqual(res.returncode, 0, out)
+        statuses = self.parse_statuses(out)
+        self.assertEqual(
+            statuses,
+            {
+                'case 01': 'passed',
+                'case 02': 'failed',
+                'case 03': 'not run',
+                'case 04': 'not run',
+                'case 05': 'not run',
+            },
+            out,
+        )
+
+    def test_abort_after_counts_budget_across_restarts(self):
+        # case 02 (R) spends 1 failed assertion and exits 86; case 03 (C) spends
+        # 2 more (total 3 == --abort-after=3), so case 04..06 must stay not run.
+        for flag in ('--abort-after=3', '-aa=3'):
+            with self.subTest(flag=flag):
+                res = self.run_check(flag, PIKE_TEST_JOBS='1', SIM_PLAN='PRCCPP')
+                out = res.stdout + '\n' + res.stderr
+                self.assertNotEqual(res.returncode, 0, out)
+                statuses = self.parse_statuses(out)
+                self.assertEqual(
+                    statuses,
+                    {
+                        'case 01': 'passed',
+                        'case 02': 'failed',
+                        'case 03': 'failed',
+                        'case 04': 'not run',
+                        'case 05': 'not run',
+                        'case 06': 'not run',
+                    },
+                    out,
+                )
+
+    def _verify_signal_cleanup(self, *, jobs, plan, send_fn, expected_rc):
+        pid_file = self.repo / f'waiting-{jobs}-{expected_rc}.pids'
+        ext_dir = self.repo / f'signal-ext-{jobs}-{expected_rc}'
+        env = self._make_env(
+            PIKE_TEST_JOBS=jobs,
+            SIM_PLAN=plan,
+            SIM_WAIT_FOREVER_FILE=str(pid_file),
+            SIM_EXT_TEMP_DIR=str(ext_dir),
+        )
+        proc = subprocess.Popen(
+            [self.scripts / 'check.sh'], cwd=self.repo, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        test_pid, gc_pid = 0, 0
+        try:
+            deadline = time.monotonic() + 10
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), 'fixture never started waiting')
+            test_pid, gc_pid = (int(x) for x in pid_file.read_text(encoding='utf-8').split())
+            send_fn(proc)
+            rc = proc.wait(timeout=10)
+            self.assertEqual(rc, expected_rc)
+
+            cleanup_deadline = time.monotonic() + 5
+            while (self._is_alive(test_pid) or self._is_alive(gc_pid)) and time.monotonic() < cleanup_deadline:
+                time.sleep(0.05)
+            self.assertFalse(self._is_alive(test_pid), f'test process {test_pid} survived signal')
+            self.assertFalse(self._is_alive(gc_pid), f'setsid grandchild {gc_pid} survived signal')
+            self.assertFalse(ext_dir.exists(), 'external temp dir leaked after signal')
+            self.assertEqual(list(self.tmp_dir.iterdir()), [], 'temp dirs leaked after signal')
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            for pid in (test_pid, gc_pid):
+                if pid > 1:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    def test_sigterm_to_check_sh_cleans_test_process_and_temp_dir(self):
+        def send_double_term(p):
+            p.send_signal(signal.SIGTERM)
+            time.sleep(0.05)
+            p.send_signal(signal.SIGTERM)
+
+        self._verify_signal_cleanup(
+            jobs='1', plan='W',
+            send_fn=send_double_term,
+            expected_rc=143,
+        )
+
+    def test_sigint_to_process_group_cleans_test_process_and_temp_dir(self):
+        self._verify_signal_cleanup(
+            jobs='1', plan='W',
+            send_fn=lambda p: os.killpg(p.pid, signal.SIGINT),
+            expected_rc=130,
+        )
+
+    def test_sharded_sigterm_cleans_test_process_and_temp_dir(self):
+        self._verify_signal_cleanup(
+            jobs='2', plan='W' + 'P' * 15,
+            send_fn=lambda p: p.send_signal(signal.SIGTERM),
+            expected_rc=143,
+        )
+
+    def test_sharded_sigterm_escalates_to_sigkill_for_hung_subreaper(self):
+        pid_file = self.repo / 'waiting-hung-subreaper.pids'
+        ext_dir = self.repo / 'signal-ext-hung-subreaper'
+        env = self._make_env(
+            PIKE_TEST_JOBS='2',
+            SIM_PLAN='W' + 'P' * 15,
+            SIM_WAIT_FOREVER_FILE=str(pid_file),
+            SIM_EXT_TEMP_DIR=str(ext_dir),
+        )
+        proc = subprocess.Popen(
+            [self.scripts / 'check.sh'], cwd=self.repo, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        test_pid, gc_pid, subreaper_pid = 0, 0, 0
+        try:
+            deadline = time.monotonic() + 10
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), 'fixture never started waiting')
+            test_pid, gc_pid = (int(x) for x in pid_file.read_text(encoding='utf-8').split())
+            stat_text = Path(f'/proc/{test_pid}/stat').read_text(encoding='utf-8')
+            subreaper_pid = int(stat_text[stat_text.rfind(')') + 2:].split()[1])
+            self.assertGreater(subreaper_pid, 1)
+
+            # Freeze the subreaper so SIGTERM cannot be handled; sharded worker
+            # must still wake on stop_requested and escalate to SIGKILL.
+            os.kill(subreaper_pid, signal.SIGSTOP)
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=10)
+            self.assertEqual(rc, 143)
+            self.assertFalse(self._is_alive(subreaper_pid), 'hung subreaper survived SIGKILL escalation')
+            self.assertFalse(ext_dir.exists(), 'external temp dir leaked after hung subreaper escalation')
+            self.assertEqual(list(self.tmp_dir.iterdir()), [], 'temp dirs leaked after hung subreaper escalation')
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            for pid in (subreaper_pid, test_pid, gc_pid):
+                if pid > 1:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
     def test_property_random_failure_sequences_match_model_and_start_once(self):
         seed = int(os.environ.get('PIKE_PROPERTY_SEED', '255139'))

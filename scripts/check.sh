@@ -248,9 +248,21 @@ run_pike_tests_once() {
     "${bin}" "$@" >"${tmp_log}" 2>&1
     return $?
   fi
-  python3 - "${bin}" "${jobs}" "${cases_log}" "$@" >"${tmp_log}" 2>&1 <<'PY'
+  local supervisor_pid=""
+  _stop_supervisor() {
+    local code="$1"
+    trap '' TERM INT
+    if [[ -n "${supervisor_pid}" ]]; then
+      kill -TERM "${supervisor_pid}" 2>/dev/null || true
+      wait "${supervisor_pid}" 2>/dev/null || true
+    fi
+    exit "${code}"
+  }
+  trap '_stop_supervisor 143' TERM
+  trap '_stop_supervisor 130' INT
+  python3 - "${bin}" "${jobs}" "${cases_log}" "$@" >"${tmp_log}" 2>&1 <<'PY' &
 from concurrent.futures import ThreadPoolExecutor
-import os, re, shutil, signal, subprocess, sys, tempfile
+import os, re, shutil, signal, subprocess, sys, tempfile, threading
 
 bin_path = sys.argv[1]
 jobs = max(1, int(sys.argv[2]))
@@ -268,10 +280,37 @@ SHARD_BLOCK_FLAGS = {
 SUBREAPER_SCRIPT = r'''
 import ctypes, os, signal, subprocess, sys, time
 
-try:
-    ctypes.CDLL('libc.so.6').prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
-except Exception:
-    pass
+subreaper_ok = False
+for lib_name in (None, 'libc.so.6'):
+    try:
+        lib = ctypes.CDLL(lib_name)
+        lib.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        lib.prctl.restype = ctypes.c_int
+        if lib.prctl(36, 1, 0, 0, 0) == 0:  # PR_SET_CHILD_SUBREAPER
+            subreaper_ok = True
+            break
+    except Exception:
+        continue
+if not subreaper_ok:
+    sys.stderr.write('WARNING: PR_SET_CHILD_SUBREAPER failed; setsid() descendants may not be reaped\n')
+    sys.stderr.flush()
+
+_shutting_down = False
+_in_wait = False
+_pending_sig = 0
+
+def _on_signal(signum, _frame):
+    global _shutting_down, _pending_sig
+    if _shutting_down:
+        return
+    if not _in_wait:
+        _pending_sig = signum
+        return
+    _shutting_down = True
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGTERM, _on_signal)
+signal.signal(signal.SIGINT, _on_signal)
 
 cmd = sys.argv[1:]
 my_pid = os.getpid()
@@ -349,12 +388,27 @@ def kill_tree(child_pid):
             break
         time.sleep(0.01)
 
-proc = subprocess.Popen(cmd, start_new_session=True)
+proc = None
 rc = 1
 try:
-    rc = proc.wait()
+    if _pending_sig:
+        _shutting_down = True
+        raise SystemExit(128 + _pending_sig)
+    proc = subprocess.Popen(cmd, start_new_session=True)
+    _in_wait = True
+    try:
+        if _pending_sig:
+            _in_wait = False
+            _shutting_down = True
+            raise SystemExit(128 + _pending_sig)
+        rc = proc.wait()
+    finally:
+        _in_wait = False
+        _shutting_down = True
 finally:
-    kill_tree(proc.pid)
+    _shutting_down = True
+    if proc is not None:
+        kill_tree(proc.pid)
 
 sys.exit((128 + (-rc)) if rc < 0 else rc)
 '''
@@ -401,17 +455,97 @@ def kill_group(pgid):
     except (ProcessLookupError, PermissionError):
         pass
 
-def rmtree_force(path):
-    if not path or not os.path.exists(path):
+def stop_subreaper(proc, timeout=3.0):
+    if proc is None or proc.poll() is not None:
         return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    try:
+        proc.wait(timeout=timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    kill_group(proc.pid)
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
 
-    def handle_err(func, p, _exc):
+active_procs_lock = threading.Lock()
+active_procs = set()
+active_pgids = frozenset()
+stop_requested = threading.Event()
+supervisor_shutting_down = False
+
+def _on_supervisor_signal(signum, _frame):
+    global supervisor_shutting_down
+    stop_requested.set()
+    if supervisor_shutting_down:
+        return
+    supervisor_shutting_down = True
+    for pgid in active_pgids:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGTERM, _on_supervisor_signal)
+signal.signal(signal.SIGINT, _on_supervisor_signal)
+
+def chmod_tree_writable(root):
+    if os.path.islink(root):
+        return
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        return
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            os.chmod(entry.path, 0o700)
+                            stack.append(entry.path)
+                        elif not entry.is_symlink():
+                            os.chmod(entry.path, 0o600)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+def rmtree_force(path):
+    if not path:
+        return
+    path = path.rstrip(os.sep)
+    if not path:
+        return
+    if os.path.islink(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    if not os.path.exists(path):
+        return
+    chmod_tree_writable(path)
+
+    def handle_err(_func, p, _exc):
         try:
             parent = os.path.dirname(p)
-            if parent:
+            if p != path and parent and not os.path.islink(parent):
                 os.chmod(parent, 0o700)
-            os.chmod(p, 0o700)
-            func(p)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700)
         except OSError:
             pass
 
@@ -419,10 +553,13 @@ def rmtree_force(path):
         shutil.rmtree(path, onexc=handle_err)
     else:
         shutil.rmtree(path, onerror=handle_err)
+    if os.path.exists(path):
+        chmod_tree_writable(path)
+        shutil.rmtree(path, ignore_errors=True)
 
 def cleanup_external_dirs(sidecar_path):
     for raw in read_text(sidecar_path).splitlines():
-        target = raw.strip()
+        target = raw.strip().rstrip(os.sep)
         if target and os.path.isabs(target) and os.path.dirname(target) != target:
             rmtree_force(target)
 
@@ -433,7 +570,7 @@ def read_text(path):
     except OSError:
         return ''
 
-work_dir = tempfile.mkdtemp(prefix='pike-test-supervisor-')
+work_dir = None
 base_extra = strip_range_args(extra)
 user_first = max(1, int_option(extra, ('first', 'f'), 1))
 user_last = int_option(extra, ('last', 'l'), 0)
@@ -465,12 +602,18 @@ def parse_journal(path):
         elif kind == 'run_end':
             run_ended = True
     has_journal = bool(starts or ends or crashes or run_ended or require_failed_asserts)
+    started_set = {idx for idx, _ in starts}
+    failed_ids = set(end_failed_asserts) | set(require_failed_asserts) | crashes | (started_set - set(ends))
     failed_asserts = 0
-    for idx in set(end_failed_asserts) | set(require_failed_asserts):
-        failed_asserts += max(end_failed_asserts.get(idx, 0), require_failed_asserts.get(idx, 0))
+    for idx in failed_ids:
+        count = max(end_failed_asserts.get(idx, 0), require_failed_asserts.get(idx, 0))
+        if idx in crashes or idx not in ends:
+            count = max(count, 1)
+        failed_asserts += count
     return starts, ends, crashes, run_ended, has_journal, failed_asserts
 
 def run_window(win_id, win_first, win_last, is_shard):
+    global active_pgids
     # doctest v2.5.3 defaults --rand-seed to 0, so --order-by=rand is already
     # deterministic across resumed processes when base_extra preserves flags.
     last_bound = win_last if is_shard else (user_last if user_last > 0 else None)
@@ -480,13 +623,20 @@ def run_window(win_id, win_first, win_last, is_shard):
     abnormal_seen, failed_seen, gave_up = False, False, False
     first_rc = 0
 
-    while last_bound is None or cursor <= last_bound:
+    while (last_bound is None or cursor <= last_bound) and not stop_requested.is_set():
         if is_shard:
             cmd = [bin_path, *base_extra, f'--first={cursor}', f'--last={win_last}']
         elif attempt_no == 0:
             cmd = [bin_path, *extra]
         else:
-            cmd = [bin_path, *base_extra, f'--first={cursor}']
+            restart_extra = base_extra
+            if abort_after > 0:
+                remaining_abort = max(1, abort_after - total_failed_asserts)
+                restart_extra = [
+                    a for a in base_extra if flag_name(a) not in ('aa', 'abort-after')
+                ]
+                restart_extra.append(f'--abort-after={remaining_abort}')
+            cmd = [bin_path, *restart_extra, f'--first={cursor}']
             if last_bound is not None:
                 cmd.append(f'--last={last_bound}')
 
@@ -502,19 +652,32 @@ def run_window(win_id, win_first, win_last, is_shard):
         env.pop('PIKE_TEST_CASE_LIST_FILE', None)
 
         proc = None
+        rc = 1
         try:
             with open(out_path, 'wb') as fout, open(err_path, 'wb') as ferr:
                 proc = subprocess.Popen(
                     [sys.executable, '-c', SUBREAPER_SCRIPT, *cmd],
                     stdout=fout, stderr=ferr, env=env, start_new_session=True,
                 )
-                rc = proc.wait()
+                with active_procs_lock:
+                    active_procs.add(proc)
+                    active_pgids = frozenset(p.pid for p in active_procs)
+                while not stop_requested.is_set():
+                    try:
+                        rc = proc.wait(timeout=0.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         finally:
             if proc is not None:
-                kill_group(proc.pid)
-                proc.wait()
+                stop_subreaper(proc)
+                with active_procs_lock:
+                    active_procs.discard(proc)
+                    active_pgids = frozenset(p.pid for p in active_procs)
             cleanup_external_dirs(cleanup_dirs_path)
             rmtree_force(proc_tmp)
+        if stop_requested.is_set():
+            break
 
         out_text, err_text = read_text(out_path), read_text(err_path)
         starts, ends, crashes, run_ended, has_journal, failed_asserts = parse_journal(journal_path)
@@ -551,9 +714,9 @@ def run_window(win_id, win_first, win_last, is_shard):
         if last_bound is not None and cursor > last_bound:
             break
         no_progress = no_progress + 1 if cursor == old_cursor else 0
-        # Without a journal we cannot tell what ran; with one, stop retrying if
-        # two consecutive launches died before reaching any new test case.
-        if not has_journal or no_progress >= 2 or attempt_no >= 20000:
+        # Stop retrying if two consecutive launches made no progress (even if
+        # no journal record was written before the process died).
+        if no_progress >= 2 or attempt_no >= 20000:
             gave_up = True
             break
         attempt_no += 1
@@ -565,6 +728,7 @@ def run_window(win_id, win_first, win_last, is_shard):
     }
 
 try:
+    work_dir = tempfile.mkdtemp(prefix='pike-test-supervisor-')
     shards = jobs > 1 and not sharding_blocked(extra)
     ranges = []
     if shards:
@@ -600,7 +764,7 @@ try:
         overall_rc = next((r['first_rc'] for r in results if r['first_rc'] != 0), 1)
 
     report_lines = []
-    if all_names and suite_failed:
+    if suite_failed:
         list_names = []
         list_file = os.path.join(work_dir, 'case-list.txt')
         list_tmp = tempfile.mkdtemp(prefix='pike-test-proc-')
@@ -650,10 +814,22 @@ try:
         if report_lines:
             f.write('\n'.join(report_lines) + '\n')
 finally:
-    rmtree_force(work_dir)
+    supervisor_shutting_down = True
+    with active_procs_lock:
+        remaining = list(active_procs)
+    for p in remaining:
+        stop_subreaper(p)
+    if work_dir:
+        rmtree_force(work_dir)
 
 sys.exit(overall_rc)
 PY
+  supervisor_pid=$!
+  wait "${supervisor_pid}"
+  local py_rc=$?
+  supervisor_pid=""
+  trap - TERM INT
+  return "${py_rc}"
 }
 
 # 5. Run supervised test executable (sharded across cores for large suites,

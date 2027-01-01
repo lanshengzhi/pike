@@ -71,7 +71,8 @@ TEST_CASE("runner fixture 03 require") {
         std::fputs("locked", rf);
         std::fclose(rf);
       }
-      ::chmod(ro_dir.c_str(), 0500);
+      if (::chmod(ro_dir.c_str(), 0500) != 0)
+        WriteObserved("chmod_failed", "1");
     }
   }
 
@@ -160,7 +161,14 @@ int main(int argc, char** argv) {
       pike::test::SetupProcessTempDir();
   doctest::Context context;
   context.setAssertHandler(&pike::test::HandleOutOfTestAssert);
+  context.setAsDefaultForAssertsOutOfTestCases();
   context.applyCommandLine(argc, argv);
+  if (const char* oot = std::getenv("PIKE_RUNNER_FIXTURE_OUT_OF_TEST_REQUIRE");
+      oot != nullptr && *oot != '\0') {
+    const int oot_lhs = 6;
+    WriteObserved("oot_require_line", std::to_string(__LINE__ + 1));
+    REQUIRE(oot_lhs == 7);
+  }
   const int rc = context.run();
   pike::test::CleanupProcessTempDir(process_tmp);
   return rc;
