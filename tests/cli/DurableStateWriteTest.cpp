@@ -26,8 +26,8 @@ namespace {
 
 using namespace std::chrono_literals;
 using pike::test::CheckDirectoryHasPersistedFileWithoutTempArtifacts;
+using pike::test::IsolatedSafetyEnv;
 using pike::test::ReadFileOrEmpty;
-using pike::test::TempDir;
 using pike::test::TestLauncherBin;
 using pike::test::TryWriteFile;
 using pike::testing::FakeMcpHttpServer;
@@ -42,40 +42,6 @@ constexpr bool kDenyFsyncSupported = true;
 #else
 constexpr bool kDenyFsyncSupported = false;
 #endif
-
-struct IsolatedEnv {
-  TempDir root;
-  std::string ws{root.Path() + "/ws"};
-  std::string home{root.Path() + "/home"};
-  std::string config{root.Path() + "/config"};
-  std::string data{root.Path() + "/data"};
-  std::string state{root.Path() + "/state"};
-
-  IsolatedEnv() {
-    for (const std::string& dir : {ws, home, config, data, state}) {
-      std::error_code ec;
-      std::filesystem::create_directories(dir, ec);
-      REQUIRE_FALSE(ec);
-    }
-  }
-
-  pike::ProcDriver::SpawnConfig SpawnConfig() const {
-    pike::ProcDriver::SpawnConfig cfg;
-    cfg.retain_output = false;
-    cfg.stdin_pipe = true;
-    cfg.termination_grace = 200ms;
-    cfg.working_directory = ws;
-    cfg.env_set = {
-        {"HOME", home},          {"PIKE_CONFIG_DIR", config},
-        {"PIKE_DATA_DIR", data}, {"PIKE_STATE_DIR", state},
-        {"PIKE_WORKSPACE", ws},
-    };
-    cfg.env_unset = {"PIKE_AGENT_DIR", "PIKE_CODEMODE_SECCOMP",
-                     "PIKE_MCP_CONFIG", "PIKE_MCP_CREDENTIALS",
-                     "PIKE_SESSION_DIR"};
-    return cfg;
-  }
-};
 
 std::optional<pike::json::Value> FindResponse(std::string_view output,
                                               std::string_view id) {
@@ -113,7 +79,8 @@ struct TrustRunResult {
   std::optional<pike::ProcDriver::Outcome> outcome;
 };
 
-TrustRunResult RunSetProjectTrust(const IsolatedEnv& env, bool deny_fsync) {
+TrustRunResult RunSetProjectTrust(const IsolatedSafetyEnv& env,
+                                  bool deny_fsync) {
   pike::EventLoop loop;
   pike::ProcDriver procs{loop};
   TrustRunResult res;
@@ -183,7 +150,7 @@ struct McpLoginResult {
   std::optional<pike::ProcDriver::Outcome> outcome;
 };
 
-McpLoginResult RunMcpLogin(const IsolatedEnv& env, pike::EventLoop& loop,
+McpLoginResult RunMcpLogin(const IsolatedSafetyEnv& env, pike::EventLoop& loop,
                            FakeOAuthTokenServer& oauth, bool deny_fsync) {
   pike::ProcDriver procs{loop};
   McpLoginResult res;
@@ -243,7 +210,7 @@ McpLoginResult RunMcpLogin(const IsolatedEnv& env, pike::EventLoop& loop,
 }  // namespace
 
 TEST_CASE("Project Trust replacement flushes before publication") {
-  IsolatedEnv env;
+  IsolatedSafetyEnv env;
   const std::string trust_path = pike::config::TrustStorePath(env.config);
   const std::string seed = "{}\n";
   REQUIRE(TryWriteFile(trust_path, seed));
@@ -284,7 +251,7 @@ TEST_CASE("Project Trust replacement flushes before publication") {
 }
 
 TEST_CASE("Stored MCP credential replacement flushes before publication") {
-  IsolatedEnv env;
+  IsolatedSafetyEnv env;
   pike::EventLoop loop;
   FakeMcpHttpServer srv{loop};
   REQUIRE(srv.ok());

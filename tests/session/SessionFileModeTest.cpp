@@ -7,10 +7,8 @@
 
 #include <chrono>
 #include <cstdio>
-#include <filesystem>
 #include <string>
 #include <sys/stat.h>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -21,24 +19,27 @@ using namespace pike::test;
 
 using EnvList = std::vector<std::pair<std::string, std::string>>;
 
-pike::ProcDriver::Outcome RunLaunchedPike(const std::vector<std::string>& args,
-                                          EnvList env, const std::string& cwd) {
+pike::ProcDriver::Outcome RunLaunchedPike(const IsolatedSafetyEnv& env,
+                                          const std::vector<std::string>& args,
+                                          const EnvList& extra_env) {
   pike::EventLoop loop;
   pike::ProcDriver procs{loop};
   std::vector<std::string> argv{TestLauncherBin(), "--umask-zero", PikeBin()};
   argv.insert(argv.end(), args.begin(), args.end());
-  pike::ProcDriver::SpawnConfig cfg;
-  cfg.working_directory = cwd;
+  auto cfg = env.SpawnConfig();
+  cfg.retain_output = true;
+  cfg.stdin_pipe = false;
   cfg.deadline = pike::EventLoop::Now() + 10s;
-  cfg.termination_grace = 200ms;
-  cfg.env_set = std::move(env);
-  cfg.env_unset = {"PIKE_AGENT_DIR", "PIKE_SESSION_DIR"};
+  for (const auto& kv : extra_env) {
+    cfg.env_set.push_back(kv);
+  }
   return RunCmd(loop, procs, std::move(argv), std::move(cfg), {}, 10s);
 }
 
-void RunLaunchedOk(const std::vector<std::string>& args, const EnvList& env,
-                   const std::string& cwd) {
-  const auto out = RunLaunchedPike(args, env, cwd);
+void RunLaunchedOk(const IsolatedSafetyEnv& env,
+                   const std::vector<std::string>& args,
+                   const EnvList& extra_env) {
+  const auto out = RunLaunchedPike(env, args, extra_env);
   CAPTURE(out.stdout_data);
   CAPTURE(out.stderr_data);
   REQUIRE(out.reason == pike::ProcDriver::ExitReason::kExited);
@@ -68,42 +69,27 @@ void CheckPrivateMode0600(const std::string& path) {
 }  // namespace
 
 TEST_CASE("Session files are created with private mode") {
-  TempDir root;
-  const std::string ws = root.Path() + "/ws";
-  const std::string home = root.Path() + "/home";
-  const std::string config = root.Path() + "/config";
-  const std::string data = root.Path() + "/data";
-  const std::string state = root.Path() + "/state";
-  for (const std::string& dir : {ws, home, config, data, state}) {
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    REQUIRE_FALSE(ec);
-  }
-  const EnvList base_env{
-      {"HOME", home},
-      {"PIKE_CONFIG_DIR", config},
-      {"PIKE_DATA_DIR", data},
-      {"PIKE_STATE_DIR", state},
-      {"PIKE_WORKSPACE", ws},
+  IsolatedSafetyEnv env;
+  const EnvList mock_env{
       {"PIKE_PROVIDER", "mock"},
       {"PIKE_MOCK_SSE", HelloFixturePath()},
   };
 
   SUBCASE("session history file stays 0600 on create and resume append") {
-    const std::string sessions = root.Path() + "/sessions";
-    EnvList env = base_env;
-    env.emplace_back("PIKE_SESSION_DIR", sessions);
+    const std::string sessions = env.root.Path() + "/sessions";
+    EnvList extra = mock_env;
+    extra.emplace_back("PIKE_SESSION_DIR", sessions);
 
-    RunLaunchedOk({"-p", "--no-mcp", "--no-hooks", "first session prompt"}, env,
-                  ws);
+    RunLaunchedOk(env, {"-p", "--no-mcp", "--no-hooks", "first session prompt"},
+                  extra);
     const auto initial = RequireSingleSession(sessions);
     REQUIRE(!initial.path.empty());
     CheckPrivateMode0600(initial.path);
 
     // Ordinary append/reopen keeps working and the existing file stays private.
     RunLaunchedOk(
-        {"-p", "-c", "--no-mcp", "--no-hooks", "second session prompt"}, env,
-        ws);
+        env, {"-p", "-c", "--no-mcp", "--no-hooks", "second session prompt"},
+        extra);
     const auto after = RequireSingleSession(sessions);
     CHECK(after.session_id == initial.session_id);
     CHECK(after.path == initial.path);
@@ -112,18 +98,20 @@ TEST_CASE("Session files are created with private mode") {
   }
 
   SUBCASE("forked, exported, and imported session files keep 0600 mode") {
-    const std::string src_dir = root.Path() + "/src-sessions";
-    const std::string dst_dir = root.Path() + "/dst-sessions";
+    const std::string src_dir = env.root.Path() + "/src-sessions";
+    const std::string dst_dir = env.root.Path() + "/dst-sessions";
 
-    RunLaunchedOk({"-p", "--session-dir", src_dir, "--no-mcp", "--no-hooks",
+    RunLaunchedOk(env,
+                  {"-p", "--session-dir", src_dir, "--no-mcp", "--no-hooks",
                    "prompt to fork and export"},
-                  base_env, ws);
+                  mock_env);
     const auto source = RequireSingleSession(src_dir);
     CheckPrivateMode0600(source.path);
 
-    RunLaunchedOk({"-p", "--fork", source.session_id, "--session-dir", src_dir,
+    RunLaunchedOk(env,
+                  {"-p", "--fork", source.session_id, "--session-dir", src_dir,
                    "--no-mcp", "--no-hooks", "forked prompt"},
-                  base_env, ws);
+                  mock_env);
     const auto after_fork = pike::session::ListAllPersistedSessions(src_dir);
     REQUIRE(after_fork.has_value());
     REQUIRE(after_fork->size() == 2U);
@@ -131,14 +119,16 @@ TEST_CASE("Session files are created with private mode") {
       CheckPrivateMode0600(summary.path);
     }
 
-    const std::string exported = root.Path() + "/exports/copy.jsonl";
-    RunLaunchedOk({"session", "export", source.session_id, exported,
+    const std::string exported = env.root.Path() + "/exports/copy.jsonl";
+    RunLaunchedOk(env,
+                  {"session", "export", source.session_id, exported,
                    "--session-dir", src_dir},
-                  base_env, ws);
+                  mock_env);
     CheckPrivateMode0600(exported);
 
-    RunLaunchedOk({"session", "import", exported, "--session-dir", dst_dir},
-                  base_env, ws);
+    RunLaunchedOk(env,
+                  {"session", "import", exported, "--session-dir", dst_dir},
+                  mock_env);
     const auto imported = RequireSingleSession(dst_dir);
     CheckPrivateMode0600(imported.path);
     CHECK(imported.path != source.path);
