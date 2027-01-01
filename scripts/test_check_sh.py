@@ -169,7 +169,8 @@ fi
     def stub_lint_scripts(self, *, log_args=False):
         logged = "' '.join([{name!r}, *sys.argv[1:]])" if log_args else '{name!r}'
         for name in ('check_architecture_rules.py', 'check_format.py', 'check_headers.py',
-                     'check_test_tus.py', 'check_tidy.py', 'check_unity_batches.py', 'check_acceptance_changes.py'):
+                     'check_test_tus.py', 'check_tidy.py', 'check_unity_batches.py',
+                     'check_gcc_release.py', 'check_acceptance_changes.py'):
             (self.scripts / name).write_text(
                 f'import sys\nfrom pathlib import Path\nwith Path({str(self.log)!r}).open("a") as log:\n'
                 f'    print({logged.format(name=name)}, file=log)\n', encoding='utf-8',
@@ -181,7 +182,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [
             'check_acceptance_changes.py', 'check_architecture_rules.py', 'check_format.py', f'cmake:--build {self.build}',
-            'check_headers.py', 'check_test_tus.py', 'check_unity_batches.py', 'pike_tests:',
+            'check_headers.py', 'check_test_tus.py', 'check_unity_batches.py', 'check_gcc_release.py', 'pike_tests:',
         ])
         self.assertNotIn('NOTE:', result.stdout)
 
@@ -203,7 +204,8 @@ fi
     def test_lint_steps_are_skipped_only_explicitly_and_reported(self):
         self.stub_lint_scripts()
         result, calls = self.run_check(
-            PIKE_SKIP_LINT='0', PIKE_SKIP_FORMAT_CHECK='1', PIKE_SKIP_HEADERS_CHECK='1', PIKE_SKIP_TIDY_CHECK='1',
+            PIKE_SKIP_LINT='0', PIKE_SKIP_FORMAT_CHECK='1', PIKE_SKIP_HEADERS_CHECK='1',
+            PIKE_SKIP_GCC_CHECK='1', PIKE_SKIP_TIDY_CHECK='1',
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [
@@ -211,6 +213,7 @@ fi
         ])
         for step in ('clang-format (PIKE_SKIP_FORMAT_CHECK=1)',
                      'header, test-file, and unity-batch self-containment (PIKE_SKIP_HEADERS_CHECK=1)',
+                     'GCC Release check (PIKE_SKIP_GCC_CHECK=1)',
                      'clang-tidy (PIKE_SKIP_TIDY_CHECK=1)'):
             self.assertIn(f'NOTE: skipped {step}', result.stdout)
 
@@ -249,6 +252,7 @@ fi
         self.assertIn(f'check_format.py --fix --changed --base {base}', calls)
         self.assertIn(f'check_headers.py -p {self.build} --changed --base {base}', calls)
         self.assertIn(f'check_test_tus.py -p {self.build} --changed --base {base}', calls)
+        self.assertIn(f'check_gcc_release.py -p {self.build} --changed --base {base}', calls)
         self.assertIn(f'check_tidy.py -p {self.build} --changed --base {base}', calls)
 
         # CI lints the whole tree in dedicated jobs; an explicit base still wins.

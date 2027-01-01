@@ -193,6 +193,12 @@ if [[ "${run_lint}" == "1" ]]; then
     progress_log "unity batches under Clang"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_unity_batches.py" -p "${BUILD_DIR}"
   fi
+  if [[ "${PIKE_SKIP_GCC_CHECK:-0}" == "1" ]]; then
+    notes+=("NOTE: skipped GCC Release check (PIKE_SKIP_GCC_CHECK=1)")
+  else
+    progress_log "changed files under GCC Release"
+    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_gcc_release.py" -p "${BUILD_DIR}" --changed --base "${CHANGED_BASE}"
+  fi
   if [[ "${PIKE_SKIP_TIDY_CHECK:-0}" == "1" ]]; then
     notes+=("NOTE: skipped clang-tidy (PIKE_SKIP_TIDY_CHECK=1)")
   elif has_changed_paths "src" || has_changed_paths "include"; then
