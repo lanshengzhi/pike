@@ -7,7 +7,7 @@ Linux-native C++23 coding-agent runtime (`-fno-exceptions -fno-rtti`).
 - Check [architecture rules](scripts/check_architecture_rules.py) for permitted dependencies, header visibility and budgets. Keep [CMake checks](cmake/ArchitectureBoundary.cmake) in sync. File and environment budgets only shrink. Split a responsibility or pass resolved inputs down when a change would exceed a budget.
 - For design, terminology or ADR work, read [domain guidance](docs/agents/domain.md). For behavioral comparisons, follow [ADR-0014](docs/adr/0014-behavioral-references-and-independent-architecture.md).
 - For GitHub issues, read [issue tracker conventions](docs/agents/issue-tracker.md). For triage or workflow labels, also read [triage labels](docs/agents/triage-labels.md).
-- For PR or diff review, use [coding standards](CODING_STANDARDS.md) for judgement calls.
+- For PR or diff review, use [coding standards](CODING_STANDARDS.md) for judgement calls and [review checklist](docs/agents/review-checklist.md) for verification, concurrency, and brief templates. Check [short-lived lessons](docs/agents/lessons.md) for recent pitfalls not yet automated away.
 
 ## Verification
 
