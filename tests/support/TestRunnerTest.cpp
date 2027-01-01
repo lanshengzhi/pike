@@ -53,14 +53,13 @@ bool ProcessTerminated(long pid) {
 
 bool HasStatusLine(const std::string& output, const std::string& status,
                    const std::string& case_name) {
+  const std::string expected = status + ": " + case_name;
   std::size_t pos = 0;
   while (pos <= output.size()) {
     const std::size_t nl = output.find('\n', pos);
     const std::string line = output.substr(
         pos, nl == std::string::npos ? std::string::npos : nl - pos);
-    if (line.find(case_name) != std::string::npos &&
-        line.find(status) != std::string::npos)
-      return true;
+    if (line == expected) return true;
     if (nl == std::string::npos) break;
     pos = nl + 1;
   }
@@ -74,20 +73,21 @@ struct FixtureRun {
   [[nodiscard]] std::string ObserveDir() const {
     return sandbox->Path() + "/observe";
   }
-  [[nodiscard]] std::string TmpDir() const { return sandbox->Path() + "/tmp"; }
   [[nodiscard]] std::string Observe(const std::string& name) const {
     return ReadFileOrEmpty(ObserveDir() + "/" + name);
   }
   [[nodiscard]] bool ObservedExists(const std::string& name) const {
-    return std::filesystem::exists(ObserveDir() + "/" + name);
+    std::error_code ec;
+    return std::filesystem::exists(ObserveDir() + "/" + name, ec) && !ec;
   }
   [[nodiscard]] std::string CombinedOutput() const {
     return outcome.stdout_data + "\n" + outcome.stderr_data;
   }
 };
 
-FixtureRun RunCheckOnFixture(const std::string& jobs,
-                             const std::vector<std::string>& extra_args) {
+FixtureRun RunCheckOnFixture(
+    const std::string& jobs, const std::vector<std::string>& extra_args,
+    const std::vector<std::pair<std::string, std::string>>& extra_env = {}) {
   EventLoop loop;
   ProcDriver driver{loop};
 
@@ -126,8 +126,10 @@ FixtureRun RunCheckOnFixture(const std::string& jobs,
       {"PIKE_RUNNER_FIXTURE_OBSERVE_DIR", observe},
       {"TMPDIR", tmp},
   };
+  for (const auto& [k, v] : extra_env) cfg.env_set.emplace_back(k, v);
   cfg.env_unset = {"PIKE_TEST_TMPDIR", "PIKE_TEST_STATS_FILE",
-                   "PIKE_TEST_JOURNAL_FILE", "PIKE_TEST_CASE_LIST_FILE"};
+                   "PIKE_TEST_JOURNAL_FILE", "PIKE_TEST_CASE_LIST_FILE",
+                   "PIKE_TEST_CLEANUP_DIRS_FILE"};
 
   std::vector<std::string> argv{root + "/scripts/check.sh"};
   for (const auto& a : extra_args) argv.push_back(a);
@@ -275,4 +277,20 @@ TEST_CASE("TempDir registers only paths outside PIKE_TEST_TMPDIR") {
   }
   const std::string recorded = ReadFileOrEmpty(sidecar);
   CHECK(recorded == ext_path + "\n");
+}
+
+TEST_CASE("Out-of-test REQUIRE reports file, line, values and exits 86") {
+  FixtureRun run = RunCheckOnFixture(
+      "1", {}, {{"PIKE_RUNNER_FIXTURE_OUT_OF_TEST_REQUIRE", "1"}});
+  const std::string output = run.CombinedOutput();
+  INFO(output);
+
+  REQUIRE(run.outcome.reason == ProcDriver::ExitReason::kExited);
+  CHECK(run.outcome.exit_code == 86);
+  const std::string line = run.Observe("oot_require_line");
+  REQUIRE_FALSE(line.empty());
+  CHECK(output.find("RunnerFixture.cpp") != std::string::npos);
+  CHECK(output.find(line) != std::string::npos);
+  CHECK(output.find("oot_lhs == 7") != std::string::npos);
+  CHECK(output.find("6 == 7") != std::string::npos);
 }

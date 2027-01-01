@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
   std::signal(SIGHUP, SIG_DFL);
   doctest::Context context;
   context.setAssertHandler(&pike::test::HandleOutOfTestAssert);
+  context.setAsDefaultForAssertsOutOfTestCases();
   context.applyCommandLine(argc, argv);
   const int rc = context.run();
   pike::test::CleanupProcessTempDir(process_tmp);
