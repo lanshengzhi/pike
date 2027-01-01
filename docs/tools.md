@@ -9,7 +9,7 @@ Start with `pike --tools read,grep` to offer only those built-ins, or `pike --to
 - `--exclude-tools` excludes names across routes. Use it when a tool must also be unavailable through helpers.
 - Set `default_tools` in [configuration](configuration.md) to choose a starting list or apply ordered modifiers.
 
-Tool Selection affects declarations and access through helpers. Execution Policy governs an operation at dispatch. Pike starts local headless runs with full access by default. An approval can cover a single call or grant a scope for the session. Inspect the requested operation and its targets before granting access. Recheck grants when the workspace or an MCP service changes. Project Trust controls which project resources Pike loads. None of these controls confines a shell or an external service at the OS level.
+Tool Selection affects declarations and access through helpers. Execution Policy governs an operation at dispatch. Pike starts local headless runs with full access by default. An approval can cover a single call or grant a scope for the session. Inspect the requested operation and its targets before granting access. Recheck grants when the workspace or an MCP service changes. Project Trust controls which project resources Pike loads. None of these controls confines a shell or an external service at the OS level. Each tool result records a typed `effect` (`not_started`, `definitely_no_effect`, `took_effect` or `unknown`) from actual execution state rather than result text.
 
 ## Inspect MCP services
 

@@ -72,6 +72,7 @@ struct NestedCallSummary {
   std::string args_preview{};
   bool read_only{false};
   NestedCallStatus status{NestedCallStatus::kRunning};
+  pike::ai::ToolEffect effect{pike::ai::ToolEffect::kUnknown};
   std::optional<std::uint64_t> duration_ms{};
   std::optional<std::string> error{};
 };
@@ -955,10 +956,25 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
     }
   }
 
+  pike::ai::ToolEffect script_effect =
+      committed_store_writes.empty() ? pike::ai::ToolEffect::kDefinitelyNoEffect
+                                     : pike::ai::ToolEffect::kTookEffect;
+  for (const NestedCallSummary& c : result.calls) {
+    if (c.status == NestedCallStatus::kRunning ||
+        c.effect == pike::ai::ToolEffect::kUnknown) {
+      script_effect = pike::ai::ToolEffect::kUnknown;
+      break;
+    }
+    if (c.effect == pike::ai::ToolEffect::kTookEffect) {
+      script_effect = pike::ai::ToolEffect::kTookEffect;
+    }
+  }
+
   return ToolOutcome{
       .tool_call_id = request.id,
       .name = request.name,
       .success = ok,
+      .effect = script_effect,
       .content = std::move(body),
       .content_blocks = std::move(content_blocks),
       .structured_json = std::move(details_json),
@@ -1539,6 +1555,7 @@ struct CodemodeExecutor::RunSession
       } else if (!s.duration_ms.has_value()) {
         s.duration_ms = 0U;
       }
+      s.effect = res.effect;
       if (res.ok) {
         s.status = NestedCallStatus::kOk;
       } else if (abort_nested_requested && (res.value == "Operation aborted" ||

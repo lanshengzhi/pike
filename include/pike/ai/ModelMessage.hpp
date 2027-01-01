@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pike/ai/ToolEffect.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -71,6 +73,8 @@ struct ModelMessage {
   std::vector<AssistantBlock> blocks{};
   // role == kTool: the tool call id this result answers.
   std::string tool_call_id{};
+  // role == kTool: typed effect fact for this tool result.
+  std::optional<ToolEffect> tool_effect{};
   // kUser and kTool: mixed TextBlock and ImageBlock content array. When
   // non-empty and containing any ImageBlock, gateways encode structured
   // multimodal content arrays rather than a plain string.

@@ -428,8 +428,29 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
           [&](const ToolExecutionRecord& r) {
             msg.role = pike::ai::MessageRole::kTool;
             msg.tool_call_id = r.tool_call_id;
+            msg.tool_effect = r.effect;
             msg.content = r.content;
             msg.content_blocks = r.content_blocks;
+            if (!r.success && r.effect == pike::ai::ToolEffect::kUnknown) {
+              constexpr std::string_view kUnknownEffectNote =
+                  "[Tool effect: unknown — this call may have taken effect.]";
+              AppendLineNote(msg.content, kUnknownEffectNote);
+              if (!msg.content_blocks.empty()) {
+                bool appended = false;
+                for (auto it = msg.content_blocks.rbegin();
+                     it != msg.content_blocks.rend(); ++it) {
+                  if (auto* tb = std::get_if<pike::ai::TextBlock>(&*it)) {
+                    AppendLineNote(tb->text, kUnknownEffectNote);
+                    appended = true;
+                    break;
+                  }
+                }
+                if (!appended) {
+                  msg.content_blocks.push_back(pike::ai::TextBlock{
+                      .text = std::string{kUnknownEffectNote}});
+                }
+              }
+            }
             FilterContentBlocksForModel(msg, media_state);
           },
           [&](const UserBashRecord& r) {

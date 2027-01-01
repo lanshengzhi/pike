@@ -987,19 +987,22 @@ bool IsMcpToolName(std::string_view name) noexcept {
          name == "list_mcp_resource_templates" || name == "read_mcp_resource";
 }
 
-ToolOutcome OkOutcome(const ToolCallRequest& request, std::string content) {
+ToolOutcome OkOutcome(const ToolCallRequest& request, std::string content,
+                      pike::ai::ToolEffect effect) {
   return {.tool_call_id = request.id,
           .name = request.name,
           .success = true,
+          .effect = effect,
           .content = std::move(content),
           .error = {}};
 }
 
 ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
-                        std::string detail) {
+                        std::string detail, pike::ai::ToolEffect effect) {
   return {.tool_call_id = request.id,
           .name = request.name,
           .success = false,
+          .effect = effect,
           .content = std::move(detail),
           .error = std::move(error)};
 }
