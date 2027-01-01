@@ -9,8 +9,39 @@ permissions:
   contents: write
 
 jobs:
+  # Tier 3 release gate: cold FetchContent build (no cache) + 3x flake sentinel
+  # before publishing any RC (v*-rc*) or stable (v*) release.
+  cold-verify:
+    name: gcc · Debug · cold cache (3x flake sentinel)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CC: gcc
+      CXX: g++
+      PIKE_BUILD_TYPE: Debug
+      PIKE_SKIP_LINT: "1"
+      PIKE_TEST_REPEAT: "3"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache lld libcurl4-openssl-dev ripgrep
+
+      - name: Isolate shared dependency cache (cold start)
+        run: |
+          echo "XDG_CACHE_HOME=${RUNNER_TEMP}/fresh-xdg-cache" >> "$GITHUB_ENV"
+          echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
+
+      - name: Build and verify (cold, 3x flake sentinel)
+        run: ./scripts/check.sh
+
   release:
     name: Build & publish Linux x86_64 release
+    needs: cold-verify
     runs-on: ubuntu-24.04
     env:
       CC: clang-23

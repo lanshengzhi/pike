@@ -4,14 +4,89 @@ on:
   push:
     branches: [main, "integration/**"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
+# Cancel superseded PR runs; let main/integration runs finish so there is
+# always a complete green signal after merges.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
+  # Classify changed files so docs-only PRs skip C++ jobs and cold FetchContent
+  # builds run only when build/dependency files change (or on release tags).
+  # Detection fails open: if the diff cannot be resolved, code checks run.
+  changes:
+    name: Changes
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+      cmake: ${{ steps.detect.outputs.cmake }}
+      verify_matrix: ${{ steps.detect.outputs.verify_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect affected jobs
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          code=true
+          cmake=false
+          event="${{ github.event_name }}"
+
+          if [[ "${event}" == "pull_request" ]]; then
+            if changed="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null)" && [[ -n "${changed}" ]]; then
+              code=false
+              while IFS= read -r path; do
+                [[ -z "${path}" ]] && continue
+                case "${path}" in
+                  *.md|docs/*|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md|LICENSE)
+                    ;;
+                  *)
+                    code=true
+                    ;;
+                esac
+                case "${path}" in
+                  CMakeLists.txt|CMakePresets.json|cmake/*)
+                    cmake=true
+                    ;;
+                esac
+              done <<< "${changed}"
+            fi
+          elif [[ "${event}" == "workflow_dispatch" ]]; then
+            cmake=true
+          fi
+
+          # Always emit a non-empty valid matrix JSON; verify's job-level `if:`
+          # skips execution when code == 'false'.
+          if [[ "${event}" == "pull_request" ]]; then
+            if [[ "${cmake}" == "true" ]]; then
+              verify_matrix='[{"compiler":"clang","cache":"warm","build_type":"Debug"},{"compiler":"gcc","cache":"warm","build_type":"Release"},{"compiler":"gcc","cache":"cold","build_type":"Debug"}]'
+            else
+              verify_matrix='[{"compiler":"clang","cache":"warm","build_type":"Debug"},{"compiler":"gcc","cache":"warm","build_type":"Release"}]'
+            fi
+          else
+            verify_matrix='[{"compiler":"clang","cache":"warm","build_type":"Debug"},{"compiler":"gcc","cache":"warm","build_type":"Release"},{"compiler":"gcc","cache":"warm","build_type":"Debug"}]'
+          fi
+
+          {
+            echo "code=${code}"
+            echo "cmake=${cmake}"
+            echo "verify_matrix=${verify_matrix}"
+          } >> "$GITHUB_OUTPUT"
+          echo "code=${code} cmake=${cmake} verify_matrix=${verify_matrix}"
+
   lint:
     name: Lint & format
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     env:
       CXX: g++
@@ -31,6 +106,8 @@ jobs:
 
   static-analysis:
     name: Static analysis (Clang 23)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04
     env:
       CC: clang-23
@@ -75,25 +152,14 @@ jobs:
 
   verify:
     name: ${{ matrix.compiler }} · ${{ matrix.build_type }} · ${{ matrix.cache }} cache
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.code == 'true' }}
     # Pinned (not ubuntu-latest) so the toolchain legs below stay stable.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        compiler: [gcc, clang]
-        cache: [warm]
-        build_type: [Debug]
-        include:
-          # One leg simulates a fresh clone: isolate the shared FetchContent
-          # cache so third-party sources are downloaded and built from scratch.
-          - compiler: gcc
-            cache: cold
-            build_type: Debug
-          # Exercise -O3 optimization and NDEBUG (catches -Wmaybe-uninitialized,
-          # unused-var-under-NDEBUG, and optimizer-exposed UB).
-          - compiler: gcc
-            cache: warm
-            build_type: Release
+        include: ${{ fromJSON(needs.changes.outputs.verify_matrix) }}
     env:
       # libstdc++ guards <expected> behind __cpp_concepts >= 202002L, which
       # clang only reports from version 19 onward — pin clang-23.
@@ -102,8 +168,8 @@ jobs:
       PIKE_BUILD_TYPE: ${{ matrix.build_type }}
       # Static lint/format/tidy checks run once in the dedicated jobs above.
       PIKE_SKIP_LINT: "1"
-      # Flake sentinel: build once, then run the full doctest suite 3x in a row.
-      PIKE_TEST_REPEAT: "3"
+      # Run once on PR/main; release tags run the 3x flake sentinel in release.yml.
+      PIKE_TEST_REPEAT: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -149,7 +215,7 @@ jobs:
         if: matrix.cache != 'cold'
         run: ccache -M 2G -z
 
-      - name: Build and verify (3x flake sentinel)
+      - name: Build and verify
         run: ./scripts/check.sh
 
       - name: Report ccache stats
@@ -175,6 +241,8 @@ jobs:
     # single-threaded by design, so TSan adds nothing. Flags are
     # wired in CMakeLists.txt (PIKE_SANITIZE_ADDRESS / PIKE_SANITIZE_UNDEFINED).
     name: gcc · ASan + UBSan
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04
     env:
       CC: gcc
@@ -221,7 +289,10 @@ jobs:
   release-lto:
     # Clang ThinLTO + -Oz + --strip-all release smoke leg (matches CMakePresets.json
     # "release" preset; release.yml enables -DPIKE_RELEASE_FULL_LTO=ON for final tarballs).
+    # Runs after merge to main/integration (or manual dispatch), not on every PR.
     name: clang · Release (ThinLTO + -Oz)
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04
     env:
       CC: clang-23
@@ -276,3 +347,38 @@ jobs:
           bytes="$(stat -c %s build/release/pike)"
           human="$(ls -lh build/release/pike | awk '{print $5}')"
           echo "Release binary size: ${human} (${bytes} bytes)"
+
+  # Single summary status: passes when every job succeeded or was intentionally
+  # skipped by `changes` (docs-only PR) or by tier (release-lto runs off PRs).
+  check:
+    name: Check
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: [changes, lint, static-analysis, verify, sanitize, release-lto]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify required job outcomes
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq -e '
+            .changes.result == "success" and
+            .lint.result == "success" and
+            (if env.CODE_CHANGED == "true" then
+              .["static-analysis"].result == "success" and
+              .verify.result == "success" and
+              .sanitize.result == "success"
+            else
+              .["static-analysis"].result == "skipped" and
+              .verify.result == "skipped" and
+              .sanitize.result == "skipped"
+            end) and
+            (if env.EVENT_NAME != "pull_request" and env.CODE_CHANGED == "true" then
+              .["release-lto"].result == "success"
+            else
+              .["release-lto"].result == "skipped"
+            end)
+          ' > /dev/null
+          echo "PASS: all applicable verification jobs succeeded"
