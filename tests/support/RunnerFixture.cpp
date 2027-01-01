@@ -84,7 +84,7 @@ TEST_CASE("runner fixture 03 require") {
           ::open(cleanup_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
       if (cfd >= 0) {
         const std::string line = std::string(ext_made) + "\n";
-        (void)::write(cfd, line.data(), line.size());
+        pike::test::WriteFdAll(cfd, line);
         ::close(cfd);
       }
     }
@@ -113,7 +113,7 @@ TEST_CASE("runner fixture 03 require") {
       }
       const std::string gc_str =
           std::to_string(static_cast<long long>(gc)) + "\n";
-      (void)::write(pfd[1], gc_str.data(), gc_str.size());
+      pike::test::WriteFdAll(pfd[1], gc_str);
       ::close(pfd[1]);
       _exit(0);
     }

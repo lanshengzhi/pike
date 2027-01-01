@@ -7,6 +7,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/UniqueFd.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -36,7 +37,17 @@ inline void RegisterExternalTempDir(const std::string& path) {
       ::open(cleanup_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
   if (fd < 0) return;
   const std::string line = path + "\n";
-  (void)::write(fd, line.data(), line.size());
+  std::size_t offset = 0;
+  while (offset < line.size()) {
+    const ssize_t n = ::write(fd, line.data() + offset, line.size() - offset);
+    if (n > 0) {
+      offset += static_cast<std::size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
   ::close(fd);
 }
 
