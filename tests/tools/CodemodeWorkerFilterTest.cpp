@@ -171,8 +171,8 @@ TEST_CASE("Codemode worker runs under its system call filter") {
   REQUIRE(pike::test::PumpUntil(
       loop,
       [&] {
-        return !stdout_text.empty() &&
-               stdout_text.find("\"type\":\"complete\"") != std::string::npos;
+        return FindCompleteFrame(stdout_text).has_value() ||
+               outcome.has_value();
       },
       5s));
   const auto complete = FindCompleteFrame(stdout_text);
@@ -216,5 +216,6 @@ TEST_CASE("Codemode worker runs under its system call filter") {
 
   REQUIRE(procs.CloseStdin(*op).has_value());
   REQUIRE(pike::test::PumpUntil(loop, [&] { return outcome.has_value(); }, 5s));
+  CHECK(outcome->reason == pike::ProcDriver::ExitReason::kExited);
   CHECK(outcome->exit_code == 0);
 }

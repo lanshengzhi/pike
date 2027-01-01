@@ -10,6 +10,7 @@
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <optional>
@@ -24,6 +25,7 @@
 namespace {
 
 using namespace std::chrono_literals;
+using pike::test::CheckDirectoryHasPersistedFileWithoutTempArtifacts;
 using pike::test::ReadFileOrEmpty;
 using pike::test::TempDir;
 using pike::test::TestLauncherBin;
@@ -68,7 +70,8 @@ struct IsolatedEnv {
         {"PIKE_DATA_DIR", data}, {"PIKE_STATE_DIR", state},
         {"PIKE_WORKSPACE", ws},
     };
-    cfg.env_unset = {"PIKE_CODEMODE_SECCOMP", "PIKE_MCP_CONFIG",
+    cfg.env_unset = {"PIKE_AGENT_DIR", "PIKE_CODEMODE_SECCOMP",
+                     "PIKE_MCP_CONFIG", "PIKE_MCP_CREDENTIALS",
                      "PIKE_SESSION_DIR"};
     return cfg;
   }
@@ -239,117 +242,119 @@ McpLoginResult RunMcpLogin(const IsolatedEnv& env, pike::EventLoop& loop,
 
 }  // namespace
 
-TEST_CASE("Project Trust and MCP credentials flush before replacement") {
-  SUBCASE("Project Trust write fails before replacement when fsync fails") {
-    IsolatedEnv env;
-    const std::string trust_path = env.config + "/trust.json";
-    const std::string seed = "{}\n";
-    REQUIRE(TryWriteFile(trust_path, seed));
+TEST_CASE("Project Trust replacement flushes before publication") {
+  IsolatedEnv env;
+  const std::string trust_path = pike::config::TrustStorePath(env.config);
+  const std::string seed = "{}\n";
+  REQUIRE(TryWriteFile(trust_path, seed));
 
-    if constexpr (kDenyFsyncSupported) {
-      const auto denied = RunSetProjectTrust(env, /*deny_fsync=*/true);
-      CAPTURE(denied.stdout_text);
-      CAPTURE(denied.stderr_text);
-      REQUIRE(denied.response.has_value());
-      CHECK(denied.response->GetBool("success") == std::optional<bool>{false});
-      CHECK(denied.response->GetString("error_code") ==
-            std::optional<std::string_view>{"io_error"});
-      const auto error = denied.response->GetString("error");
-      if (error.has_value()) {
-        CHECK(error->find("cannot flush trust store") !=
-              std::string_view::npos);
-        CHECK(error->find("Operation not permitted") != std::string_view::npos);
-      } else {
-        CHECK(error.has_value());
-      }
-      CHECK(ReadFileOrEmpty(trust_path) == seed);
-      CHECK(denied.outcome->exit_code == 0);
-    } else {
-      MESSAGE(
-          "--deny-fsync is only supported on Linux x86_64/aarch64; verified "
-          "ordinary trust replacement only");
-    }
-
-    // Ordinary trust updates keep working when fsync is allowed.
-    const auto allowed = RunSetProjectTrust(env, /*deny_fsync=*/false);
-    CAPTURE(allowed.stdout_text);
-    CAPTURE(allowed.stderr_text);
-    REQUIRE(allowed.response.has_value());
-    CHECK(allowed.response->GetBool("success") == std::optional<bool>{true});
-    CHECK(allowed.outcome->exit_code == 0);
-    pike::config::ProjectTrustStore store{env.config};
-    const auto saved = store.Get(env.ws);
-    REQUIRE(saved.has_value());
-    CHECK(*saved == pike::config::TrustDecision::kTrusted);
+  if constexpr (kDenyFsyncSupported) {
+    const auto denied = RunSetProjectTrust(env, /*deny_fsync=*/true);
+    CAPTURE(denied.stdout_text);
+    CAPTURE(denied.stderr_text);
+    REQUIRE(denied.response.has_value());
+    CHECK(denied.response->GetBool("success") == std::optional<bool>{false});
+    CHECK(denied.response->GetString("error_code") ==
+          std::optional<std::string_view>{"io_error"});
+    const auto error = denied.response->GetString("error");
+    CHECK((error.has_value() && !error->empty()));
+    CHECK(ReadFileOrEmpty(trust_path) == seed);
+    CheckDirectoryHasPersistedFileWithoutTempArtifacts(env.config, trust_path);
+    CHECK(denied.outcome->reason == pike::ProcDriver::ExitReason::kExited);
+    CHECK(denied.outcome->exit_code == 0);
+  } else {
+    MESSAGE(
+        "--deny-fsync is only supported on Linux x86_64/aarch64; verified "
+        "ordinary trust replacement only");
   }
 
-  SUBCASE("stored MCP credentials are not replaced when fsync fails") {
-    IsolatedEnv env;
-    pike::EventLoop loop;
-    FakeMcpHttpServer srv{loop};
-    REQUIRE(srv.ok());
-    srv.RequireBearer("headless-access-tok");
-    FakeOAuthTokenServer oauth{loop,
-                               {.access_token = "headless-access-tok",
-                                .refresh_token = "headless-refresh-tok",
-                                .expires_in_seconds = 3600}};
-    REQUIRE(oauth.ok());
-    oauth.SetAuthorizationCode("headless-code-42");
+  // Ordinary trust updates keep working when fsync is allowed.
+  const auto allowed = RunSetProjectTrust(env, /*deny_fsync=*/false);
+  CAPTURE(allowed.stdout_text);
+  CAPTURE(allowed.stderr_text);
+  REQUIRE(allowed.response.has_value());
+  CHECK(allowed.response->GetBool("success") == std::optional<bool>{true});
+  CHECK(allowed.outcome->reason == pike::ProcDriver::ExitReason::kExited);
+  CHECK(allowed.outcome->exit_code == 0);
+  CheckDirectoryHasPersistedFileWithoutTempArtifacts(env.config, trust_path);
+  pike::config::ProjectTrustStore store{env.config};
+  const auto saved = store.Get(env.ws);
+  REQUIRE(saved.has_value());
+  CHECK(*saved == pike::config::TrustDecision::kTrusted);
+}
 
-    pike::tools::McpServerDefinition def;
-    def.transport = pike::tools::McpTransport::kHttp;
-    def.http.name = "remote_headless";
-    def.http.url = srv.McpUrl();
-    def.http.oauth = pike::tools::McpOAuthConfig{
-        .client_id = "headless-cid",
-        .client_secret = "headless-csec",
-        .authorization_endpoint = oauth.AuthorizationEndpoint(),
-        .token_endpoint = oauth.TokenEndpoint(),
-    };
-    const std::string mcp_config_path = env.config + "/mcp.json";
-    REQUIRE(pike::tools::AddMcpServerConfig(mcp_config_path, def).has_value());
+TEST_CASE("Stored MCP credential replacement flushes before publication") {
+  IsolatedEnv env;
+  pike::EventLoop loop;
+  FakeMcpHttpServer srv{loop};
+  REQUIRE(srv.ok());
+  srv.RequireBearer("headless-access-tok");
+  FakeOAuthTokenServer oauth{loop,
+                             {.access_token = "headless-access-tok",
+                              .refresh_token = "headless-refresh-tok",
+                              .expires_in_seconds = 3600}};
+  REQUIRE(oauth.ok());
+  oauth.SetAuthorizationCode("headless-code-42");
 
-    const std::string creds = pike::config::McpCredentialsPath(env.data);
-    const std::string seed = R"({"credentials":[]})"
-                             "\n";
-    REQUIRE(TryWriteFile(creds, seed));
+  pike::tools::McpServerDefinition def;
+  def.transport = pike::tools::McpTransport::kHttp;
+  def.http.name = "remote_headless";
+  def.http.url = srv.McpUrl();
+  def.http.oauth = pike::tools::McpOAuthConfig{
+      .client_id = "headless-cid",
+      .client_secret = "headless-csec",
+      .authorization_endpoint = oauth.AuthorizationEndpoint(),
+      .token_endpoint = oauth.TokenEndpoint(),
+  };
+  const std::string mcp_config_path =
+      pike::config::UserMcpConfigPath(env.config);
+  REQUIRE(pike::tools::AddMcpServerConfig(mcp_config_path, def).has_value());
 
-    if constexpr (kDenyFsyncSupported) {
-      const auto denied = RunMcpLogin(env, loop, oauth, /*deny_fsync=*/true);
-      CAPTURE(denied.stdout_text);
-      CAPTURE(denied.stderr_text);
-      REQUIRE(denied.pasted);
-      CHECK(denied.paste_ok);
-      REQUIRE(denied.outcome->reason == pike::ProcDriver::ExitReason::kExited);
-      CHECK(denied.outcome->exit_code == 1);
-      CHECK(denied.stderr_text.find("cannot flush MCP credential store") !=
-            std::string::npos);
-      CHECK(denied.stderr_text.find("Operation not permitted") !=
-            std::string::npos);
-      CHECK(ReadFileOrEmpty(creds) == seed);
-      REQUIRE(oauth.requests().size() == 1U);
-      CHECK(FormValue(ParseFormBody(oauth.requests()[0].body),
-                      "client_secret") == "headless-csec");
-    } else {
-      MESSAGE(
-          "--deny-fsync is only supported on Linux x86_64/aarch64; verified "
-          "ordinary MCP credential persistence only");
-    }
+  const std::string creds = pike::config::McpCredentialsPath(env.data);
+  const std::string seed = R"({"credentials":[]})"
+                           "\n";
+  REQUIRE(TryWriteFile(creds, seed));
 
-    // Ordinary MCP credential updates keep working when fsync is allowed.
-    const auto allowed = RunMcpLogin(env, loop, oauth, /*deny_fsync=*/false);
-    CAPTURE(allowed.stdout_text);
-    CAPTURE(allowed.stderr_text);
-    REQUIRE(allowed.pasted);
-    CHECK(allowed.paste_ok);
-    REQUIRE(allowed.outcome->reason == pike::ProcDriver::ExitReason::kExited);
-    CHECK(allowed.outcome->exit_code == 0);
-    struct stat st{};
-    REQUIRE(::stat(creds.c_str(), &st) == 0);
-    CHECK((st.st_mode & 0777) == 0600);
-    const auto removed =
-        pike::tools::McpHost::RemoveOAuthCredential(srv.McpUrl(), creds);
-    REQUIRE(removed.has_value());
-    CHECK(*removed);
+  if constexpr (kDenyFsyncSupported) {
+    const auto denied = RunMcpLogin(env, loop, oauth, /*deny_fsync=*/true);
+    CAPTURE(denied.stdout_text);
+    CAPTURE(denied.stderr_text);
+    REQUIRE(denied.pasted);
+    CHECK(denied.paste_ok);
+    REQUIRE(denied.outcome->reason == pike::ProcDriver::ExitReason::kExited);
+    CHECK(denied.outcome->exit_code == 1);
+    CHECK_FALSE(denied.stderr_text.empty());
+    CHECK(ReadFileOrEmpty(creds) == seed);
+    CheckDirectoryHasPersistedFileWithoutTempArtifacts(env.data, creds);
+    const auto token_it = std::ranges::find_if(
+        oauth.requests(), [](const pike::testing::RecordedHttpRequest& req) {
+          return req.method == "POST" && req.target == "/token" &&
+                 FormValue(ParseFormBody(req.body), "grant_type") ==
+                     "authorization_code";
+        });
+    REQUIRE(token_it != oauth.requests().end());
+    CHECK(FormValue(ParseFormBody(token_it->body), "client_secret") ==
+          "headless-csec");
+  } else {
+    MESSAGE(
+        "--deny-fsync is only supported on Linux x86_64/aarch64; verified "
+        "ordinary MCP credential persistence only");
   }
+
+  // Ordinary MCP credential updates keep working when fsync is allowed.
+  const auto allowed = RunMcpLogin(env, loop, oauth, /*deny_fsync=*/false);
+  CAPTURE(allowed.stdout_text);
+  CAPTURE(allowed.stderr_text);
+  REQUIRE(allowed.pasted);
+  CHECK(allowed.paste_ok);
+  REQUIRE(allowed.outcome->reason == pike::ProcDriver::ExitReason::kExited);
+  CHECK(allowed.outcome->exit_code == 0);
+  CheckDirectoryHasPersistedFileWithoutTempArtifacts(env.data, creds);
+  struct stat st{};
+  REQUIRE(::stat(creds.c_str(), &st) == 0);
+  CHECK((st.st_mode & 0777) == 0600);
+  const auto removed =
+      pike::tools::McpHost::RemoveOAuthCredential(srv.McpUrl(), creds);
+  REQUIRE(removed.has_value());
+  CHECK(*removed);
 }

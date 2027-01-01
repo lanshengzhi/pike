@@ -19,9 +19,10 @@ namespace {
 using namespace std::chrono_literals;
 using namespace pike::test;
 
+using EnvList = std::vector<std::pair<std::string, std::string>>;
+
 pike::ProcDriver::Outcome RunLaunchedPike(const std::vector<std::string>& args,
-                                          const std::vector<std::string>& env,
-                                          const std::string& cwd) {
+                                          EnvList env, const std::string& cwd) {
   pike::EventLoop loop;
   pike::ProcDriver procs{loop};
   std::vector<std::string> argv{TestLauncherBin(), "--umask-zero", PikeBin()};
@@ -30,16 +31,12 @@ pike::ProcDriver::Outcome RunLaunchedPike(const std::vector<std::string>& args,
   cfg.working_directory = cwd;
   cfg.deadline = pike::EventLoop::Now() + 10s;
   cfg.termination_grace = 200ms;
-  for (const std::string& entry : env) {
-    const std::size_t eq = entry.find('=');
-    REQUIRE(eq != std::string::npos);
-    cfg.env_set.emplace_back(entry.substr(0, eq), entry.substr(eq + 1U));
-  }
+  cfg.env_set = std::move(env);
+  cfg.env_unset = {"PIKE_AGENT_DIR", "PIKE_SESSION_DIR"};
   return RunCmd(loop, procs, std::move(argv), std::move(cfg), {}, 10s);
 }
 
-void RunLaunchedOk(const std::vector<std::string>& args,
-                   const std::vector<std::string>& env,
+void RunLaunchedOk(const std::vector<std::string>& args, const EnvList& env,
                    const std::string& cwd) {
   const auto out = RunLaunchedPike(args, env, cwd);
   CAPTURE(out.stdout_data);
@@ -82,16 +79,20 @@ TEST_CASE("Session files are created with private mode") {
     std::filesystem::create_directories(dir, ec);
     REQUIRE_FALSE(ec);
   }
-  const std::vector<std::string> base_env{
-      "HOME=" + home,          "PIKE_CONFIG_DIR=" + config,
-      "PIKE_DATA_DIR=" + data, "PIKE_STATE_DIR=" + state,
-      "PIKE_PROVIDER=mock",    "PIKE_MOCK_SSE=" + HelloFixturePath(),
+  const EnvList base_env{
+      {"HOME", home},
+      {"PIKE_CONFIG_DIR", config},
+      {"PIKE_DATA_DIR", data},
+      {"PIKE_STATE_DIR", state},
+      {"PIKE_WORKSPACE", ws},
+      {"PIKE_PROVIDER", "mock"},
+      {"PIKE_MOCK_SSE", HelloFixturePath()},
   };
 
   SUBCASE("session history file stays 0600 on create and resume append") {
     const std::string sessions = root.Path() + "/sessions";
-    auto env = base_env;
-    env.push_back("PIKE_SESSION_DIR=" + sessions);
+    EnvList env = base_env;
+    env.emplace_back("PIKE_SESSION_DIR", sessions);
 
     RunLaunchedOk({"-p", "--no-mcp", "--no-hooks", "first session prompt"}, env,
                   ws);
@@ -110,15 +111,25 @@ TEST_CASE("Session files are created with private mode") {
     CheckPrivateMode0600(after.path);
   }
 
-  SUBCASE("exported and imported session files are created with 0600 mode") {
+  SUBCASE("forked, exported, and imported session files keep 0600 mode") {
     const std::string src_dir = root.Path() + "/src-sessions";
     const std::string dst_dir = root.Path() + "/dst-sessions";
 
     RunLaunchedOk({"-p", "--session-dir", src_dir, "--no-mcp", "--no-hooks",
-                   "prompt to export"},
+                   "prompt to fork and export"},
                   base_env, ws);
     const auto source = RequireSingleSession(src_dir);
     CheckPrivateMode0600(source.path);
+
+    RunLaunchedOk({"-p", "--fork", source.session_id, "--session-dir", src_dir,
+                   "--no-mcp", "--no-hooks", "forked prompt"},
+                  base_env, ws);
+    const auto after_fork = pike::session::ListAllPersistedSessions(src_dir);
+    REQUIRE(after_fork.has_value());
+    REQUIRE(after_fork->size() == 2U);
+    for (const auto& summary : *after_fork) {
+      CheckPrivateMode0600(summary.path);
+    }
 
     const std::string exported = root.Path() + "/exports/copy.jsonl";
     RunLaunchedOk({"session", "export", source.session_id, exported,
