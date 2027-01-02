@@ -121,6 +121,7 @@ struct SessionChannel::Impl {
   std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
   pike::LifetimeOwner<Impl> lifetime{this};
+  pike::tools::ExecutionPolicy launch_policy{};
   std::string workspace_root{};
   std::string session_dir{};
   std::string config_dir{};
@@ -436,6 +437,9 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
   }
   impl->session_dir = open_spec.session_dir;
 
+  PIKE_TRY(pike::tools::ResolvePolicyRoots(session_config.execution_policy,
+                                           open_spec.cwd));
+  impl->launch_policy = session_config.execution_policy;
   session_config.resources = std::move(resource_opts);
   session_config.resources->cwd = open_spec.cwd;
   session_config.host_instructions = options.spec.host_instructions;
@@ -515,6 +519,15 @@ std::optional<pike::Error> SessionChannel::LastRunError() const {
 
 pike::Result<void> SessionChannel::Submit(
     const pike::session::SessionCommand& command) {
+  if (const auto* update =
+          std::get_if<pike::session::SetExecutionPolicy>(&command)) {
+    auto policy = update->policy;
+    PIKE_TRY(pike::tools::ResolvePolicyRoots(policy, Snapshot().cwd));
+    PIKE_TRY(
+        pike::tools::ValidatePolicyReplacement(impl_->launch_policy, policy));
+    return impl_->coordinator->Submit(
+        pike::session::SetExecutionPolicy{.policy = std::move(policy)});
+  }
   return impl_->coordinator->Submit(command);
 }
 
