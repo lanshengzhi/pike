@@ -744,7 +744,8 @@ void TuiController::Stop() {
   renderer_.viewport().ResetInteraction();
   last_left_click_.reset();
   left_press_.Reset();
-  renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{});
+  renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{},
+                   exit_origin_ == ExitOrigin::kOperator && exit_code_ == 0);
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
 }
 
@@ -1299,17 +1300,17 @@ void TuiController::HandleSuspendSignal() {
   renderer_.Suspend();
   port_.SuspendProcess();
   suspending_ = false;
-  if (exit_requested_) return;
+  if (exit_requested_ || editing_externally_) return;
   ResumeFromTerminalHandoff();
   Render();
 }
 
 void TuiController::HandleInputBytes(std::string_view bytes) {
-  if (bytes.empty() || exit_requested_) return;
+  if (bytes.empty() || exit_requested_ || editing_externally_) return;
   for (const auto& ev :
        input_parser_.Feed(bytes, caps_.escape_timeout_ms > 0)) {
     HandleInputEvent(ev);
-    if (exit_requested_) return;
+    if (exit_requested_ || editing_externally_) return;
   }
   if (input_parser_.HasPendingEscape() && !esc_timer_.Active()) {
     const auto weak = lifetime_.Weak();
@@ -2147,6 +2148,7 @@ void TuiController::CopyLastAssistantMessage() {
 }
 
 void TuiController::OpenExternalEditor() {
+  if (editing_externally_ || exit_requested_) return;
   std::string cmd;
   if (const auto& eff = EffectiveSettings();
       eff.tui.external_editor && !eff.tui.external_editor->empty()) {
@@ -2162,7 +2164,18 @@ void TuiController::OpenExternalEditor() {
   render_scheduler_.FlushIfDirty();
   render_scheduler_.Cancel();
   renderer_.Suspend();
-  auto edited = port_.EditExternally(cmd, editor_.ExpandedText());
+  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
+  editing_externally_ = true;
+  const auto weak = lifetime_.Weak();
+  port_.EditExternallyAsync(cmd, editor_.ExpandedText(),
+                            [weak](pike::Result<std::string> edited) {
+                              if (auto* self = weak.Get())
+                                self->OnExternalEditorDone(std::move(edited));
+                            });
+}
+
+void TuiController::OnExternalEditorDone(pike::Result<std::string> edited) {
+  editing_externally_ = false;
   if (exit_requested_) return;
   ResumeFromTerminalHandoff();
   if (!edited) {
@@ -2174,10 +2187,11 @@ void TuiController::OpenExternalEditor() {
   Render();
 }
 
-void TuiController::RequestExit(int code) {
+void TuiController::RequestExit(int code, ExitOrigin origin) {
   if (exit_requested_) return;
   exit_requested_ = true;
   exit_code_ = code;
+  exit_origin_ = origin;
   SyncActivity();
   port_.RequestExit(code);
 }
@@ -2453,6 +2467,7 @@ void TuiController::ScheduleNextSpinnerTick() {
 }
 
 void TuiController::RenderFrameNow() {
+  if (exit_requested_ || editing_externally_) return;
   ++render_generation_;
   const int width = renderer_.columns(), rows = renderer_.rows();
   const int content_w =
@@ -3049,6 +3064,9 @@ void TuiSession::Resize(int columns, int rows) {
 }
 void TuiSession::HandleEof(int exit_code) {
   impl_->controller.HandleEof(exit_code);
+}
+void TuiSession::HandleTerminateSignal(int signo) {
+  impl_->controller.HandleTerminateSignal(signo);
 }
 void TuiSession::HandleSuspendSignal() {
   impl_->controller.HandleSuspendSignal();

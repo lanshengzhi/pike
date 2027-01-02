@@ -77,8 +77,15 @@ class TuiController final {
   void HandleInputBytes(std::string_view bytes);
   void HandleInputEvent(const InputEvent& event);
   void HandleResize(int columns, int rows);
+  enum class ExitOrigin : std::uint8_t { kOperator = 0, kSignal, kEof };
+
   void HandleSuspendSignal();
-  void HandleEof(int exit_code = 0) { RequestExit(exit_code); }
+  void HandleEof(int exit_code = 0) {
+    RequestExit(exit_code, ExitOrigin::kEof);
+  }
+  void HandleTerminateSignal(int signo) {
+    RequestExit(128 + signo, ExitOrigin::kSignal);
+  }
   void ShowOAuthPrompt(std::string_view server_name, std::string_view url);
 
   [[nodiscard]] bool ExitRequested() const noexcept { return exit_requested_; }
@@ -207,7 +214,8 @@ class TuiController final {
   void StartClipboardPaste();
   void HandleClipboardReadResult(ClipboardPaste result);
   void OpenExternalEditor();
-  void RequestExit(int code);
+  void OnExternalEditorDone(pike::Result<std::string> edited);
+  void RequestExit(int code, ExitOrigin origin = ExitOrigin::kOperator);
 
   void UpdateWindowTitle();
   [[nodiscard]] SessionActivity Activity() const;
@@ -415,6 +423,8 @@ class TuiController final {
   bool prompt_project_trust_on_startup_{false};
   bool has_cli_trust_override_{false};
   bool exit_requested_{false};
+  ExitOrigin exit_origin_{ExitOrigin::kOperator};
+  bool editing_externally_{false};
   bool suspending_{false};
   bool pending_model_refresh_after_reload_{false};
   pike::LifetimeOwner<TuiController> lifetime_{this};

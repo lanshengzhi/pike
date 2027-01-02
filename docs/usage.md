@@ -24,6 +24,16 @@ Run `pike` for the default UI or `pike --tui-mode regular` for the inline UI. En
 - While a run is active, Enter queues a Steering Message for delivery after the current response and tool batch. Alt+Enter queues a Follow-Up Message for when no tool work or steering remains. See [interrupting and recovering](sessions.md#recover-after-an-interruption).
 - Type `@` to complete a file path or `$` to select a Skill. Use `/<name>` to run a Prompt Template. Session commands include `/compact`, `/reload` and `/trust`.
 - While idle, `!pwd` runs a shell command and includes its result in model context. `!!pwd` excludes it from model context. Both leave a session record.
+- `Ctrl+G` opens an external editor on the draft (`tui.external_editor` string, then `$VISUAL`, then `$EDITOR`). Pike hands over the terminal while the editor runs and keeps the agent loop responsive. A normal editor exit loads the saved draft; a non-zero exit or read failure keeps the original draft. Edits are never auto-submitted.
+
+### Keyboard keys versus process signals
+
+Keyboard Ctrl+C and process signals follow separate paths, even while an external editor is open:
+
+- **Keyboard Ctrl+C inside Pike:** copies a selection first when one exists. Otherwise, if a run is active it interrupts the run and holds queued messages; when idle it clears a non-empty draft first, then a second Ctrl+C on an empty draft exits `0`. `Ctrl+D` with an empty editor and no attachments also requests normal exit.
+- **Process signals from outside (`kill`, terminal hangup):** Pike handles `SIGINT`, `SIGTERM` and `SIGHUP` by exiting `130`, `143` and `129` respectively. Before exiting it restores terminal attributes, cursor visibility, keyboard protocol, bracketed paste, mouse and screen modes. This applies whether Pike is idle, running work or holding an external editor open. While an external editor is open, keyboard Ctrl+C typed at the terminal goes to the editor; an external `kill -INT` still exits Pike with `130` at once.
+- **Signals during an external editor:** Pike does not wait for the editor to close. It terminates and reaps the editor child, discards partial editor output so Pike's original draft is not replaced by unsaved editor text, removes the temporary draft directory and exits without resuming raw input. Unsaved text inside the editor itself can be lost.
+- **Exit output in fullscreen:** normal operator exits honor `tui.fullscreen_exit_output`: `"transcript"` (default) prints the transcript on the main screen, and `"resume_hint"` prints `Resume this session with: pike --session <id>` for a durable session (nothing for an in-memory `--no-session` session). Signals, terminal disconnect/EOF and other non-zero exits never replay the conversation. Regular mode (`--tui-mode regular`) always keeps native scrollback without replaying the transcript on exit.
 
 ## Pass prompts and files
 

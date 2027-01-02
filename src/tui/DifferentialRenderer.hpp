@@ -93,7 +93,8 @@ class DifferentialRenderer {
                    const TranscriptRenderCallback& render_transcript = {});
   void RequestFullRedraw() { force_full_redraw_ = true; }
   void WriteRaw(std::string_view bytes) { Write(bytes); }
-  void Finish(std::string_view resume_hint_session_id = {});
+  void Finish(std::string_view resume_hint_session_id = {},
+              bool allow_transcript = true);
 
  private:
   void Write(std::string_view text);
