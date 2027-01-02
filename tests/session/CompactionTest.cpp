@@ -103,6 +103,67 @@ TEST_CASE("Compaction: interrupt, restart, or destroy inside observers") {
   }
 }
 
+TEST_CASE("Compaction: overflow on the first prompt has no safe cut") {
+  SessionTestFixture f;
+  auto rt = ModelRuntime::CreateMock({
+      .turns = {ErrorTurn(ErrorCode::kContextLengthExceeded, "too long"),
+                TextTurn("summary"), TextTurn("unexpected retry")},
+  });
+  auto c = OpenInMemorySession(f.loop, rt, f.pipeline, "first-overflow",
+                               {.model = "mock-model"});
+  const auto result = PromptSync(f.loop, *c, "only question");
+  CHECK(rt.Inference().RecordedRequests().size() == 1);
+  CHECK(Boundaries(c->Snapshot()).empty());
+  REQUIRE_FALSE(result.has_value());
+  CHECK(result.error().code == ErrorCode::kContextLengthExceeded);
+  CHECK_FALSE(result.error().message.empty());
+}
+
+TEST_CASE(
+    "Compaction: a known window too small for the summary stops recovery") {
+  SessionTestFixture f;
+  auto rt = ModelRuntime::CreateMock({
+      .turns = {TextTurn("old answer"),
+                ErrorTurn(ErrorCode::kContextLengthExceeded, "too long"),
+                TextTurn("unexpected summary"), TextTurn("unexpected retry")},
+      .models = {{.id = "small", .provider = "mock", .context_window = 32}},
+  });
+  auto c = OpenInMemorySession(f.loop, rt, f.pipeline, "small-window",
+                               {.model = "small", .provider = "mock"});
+  REQUIRE(PromptSync(f.loop, *c, "old question").has_value());
+  const auto result = PromptSync(f.loop, *c, "new question");
+  CHECK(rt.Inference().RecordedRequests().size() == 2);
+  CHECK(Boundaries(c->Snapshot()).empty());
+  REQUIRE_FALSE(result.has_value());
+  CHECK(result.error().code == ErrorCode::kContextLengthExceeded);
+}
+
+TEST_CASE("Compaction: failed input stays visible across a later prompt") {
+  SessionTestFixture f;
+  auto rt = ModelRuntime::CreateMock({
+      .turns = {TextTurn("old answer"),
+                ErrorTurn(ErrorCode::kInvalidArgument, "bad request"),
+                TextTurn("another answer"), TextTurn("summary"),
+                TextTurn("resumed")},
+  });
+  SessionCoordinator::Config cfg{.model = "mock-model"};
+  cfg.compaction.keep_recent_tokens = 1;
+  auto c = OpenInMemorySession(f.loop, rt, f.pipeline, "failed-input", cfg);
+  REQUIRE(PromptSync(f.loop, *c, "old question").has_value());
+  REQUIRE_FALSE(PromptSync(f.loop, *c, "unanswered input").has_value());
+  REQUIRE(PromptSync(f.loop, *c, "another question").has_value());
+  REQUIRE(c->Submit(CompactSession{}).has_value());
+  REQUIRE(PromptSync(f.loop, *c, "next").has_value());
+  const auto requests = rt.Inference().RecordedRequests();
+  REQUIRE(requests.size() == 5);
+  CheckHas(requests[3].messages.front().content, "old question");
+  CheckLacks(requests[3].messages.front().content, "unanswered input");
+  CHECK(std::ranges::any_of(requests[4].messages, [](const auto& message) {
+    return message.role == MessageRole::kUser &&
+           message.content.contains("unanswered input");
+  }));
+}
+
 TEST_CASE("Compaction: manual, unknown-window diag, reactive, disabled") {
   SessionTestFixture f;
   auto& [loop, ws, pipe] = f;
@@ -172,7 +233,8 @@ TEST_CASE("Compaction: proactive, append-only, usage anchoring, overrides") {
     std::string sid;
     {
       auto rt = ModelRuntime::CreateMock({
-          .turns = {ToolTurn({TextDelta{"working"},
+          .turns = {TextTurn("old answer"),
+                    ToolTurn({TextDelta{"working"},
                               BashCall("c_big", "printf 'tool output'"),
                               TokenUsage{.input = 5'000,
                                          .output = 1'000,
@@ -192,6 +254,7 @@ TEST_CASE("Compaction: proactive, append-only, usage anchoring, overrides") {
       auto c = OpenDurableSession(loop, rt, pipe,
                                   SessionOpenSpec::New("", sdir.path()), cfg);
       sid = c->Snapshot().session_id;
+      REQUIRE(PromptSync(loop, *c, "old question").has_value());
       auto sub = OnFirstPatch<ToolStarted>(*c, [&] {
         CHECK(c->Submit(SubmitPrompt{.prompt = "steer me",
                                      .delivery = PromptDelivery::kSteer})
@@ -204,11 +267,20 @@ TEST_CASE("Compaction: proactive, append-only, usage anchoring, overrides") {
       CHECK(b[0].summary == "PROACTIVE SUMMARY");
       CHECK(b[0].tokens_before >= 85'000);
       const auto reqs = rt.Inference().RecordedRequests();
-      REQUIRE(reqs.size() == 3);
-      REQUIRE(reqs[2].cache.message_breakpoints.size() == 1);
-      CHECK(reqs[2].cache.message_breakpoints[0] ==
-            reqs[2].messages.size() - 1);
-      CHECK(std::ranges::any_of(reqs[2].messages, [](const auto& m) {
+      REQUIRE(reqs.size() == 4);
+      CheckHas(reqs[2].messages.front().content, "old question");
+      CheckLacks(reqs[2].messages.front().content, "steer me");
+      CheckLacks(reqs[2].messages.front().content, "tool output");
+      REQUIRE(reqs[3].cache.message_breakpoints.size() == 1);
+      CHECK(reqs[3].cache.message_breakpoints[0] ==
+            reqs[3].messages.size() - 1);
+      CHECK(std::ranges::any_of(reqs[3].messages, [](const auto& m) {
+        return m.role == MessageRole::kUser && m.content == "start";
+      }));
+      CHECK(std::ranges::any_of(reqs[3].messages, [](const auto& m) {
+        return m.role == MessageRole::kTool && m.content == "tool output";
+      }));
+      CHECK(std::ranges::any_of(reqs[3].messages, [](const auto& m) {
         return m.role == MessageRole::kUser && m.content == "steer me";
       }));
     }

@@ -327,8 +327,9 @@ TEST_CASE(
                                 std::move(script),
                                 "s-length",
                                 {.model = "mock-model"}};
-    REQUIRE(
+    REQUIRE_FALSE(
         PromptSync(fixture.loop, run.coordinator, "write essay").has_value());
+    CHECK(run.coordinator.Snapshot().last_outcome == RunOutcome::kTruncated);
     const auto res = run.coordinator.Submit(ResumeRun{});
     CHECK_FALSE(res.has_value());
     if (!res) CHECK(res.error().code == ErrorCode::kInvalidArgument);
