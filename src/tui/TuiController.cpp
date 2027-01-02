@@ -658,6 +658,7 @@ void TuiController::Start() {
     }
   }
   lifetime_.Reset(this);
+  focus_.Reset();
   progress_timer_.Cancel();
   esc_timer_.Cancel();
   interrupt_retry_timer_.Cancel();
@@ -909,6 +910,7 @@ void TuiController::HandleSessionReplaced(
   initial_msg_timer_.Cancel();
   pending_missing_cwd_resume_.reset();
   open_resume_picker_ = false;
+  focus_.Reset();
   active_tool_started_at_.clear();
   session_cwd_override_ =
       std::exchange(pending_continue_cwd_override_, std::nullopt);
@@ -1254,6 +1256,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
 
 void TuiController::HandleResize(int columns, int rows) {
   renderer_.SetSize(columns, rows);
+  focus_.Reset();
   RefreshStartupHeader();
   // In regular (scrollback) mode with large transcripts, every width change
   // must clear and re-emit the full scrollback buffer. Use leading + trailing
@@ -1300,6 +1303,7 @@ void TuiController::HandleSuspendSignal() {
   render_scheduler_.FlushIfDirty();
   render_scheduler_.Cancel();
   renderer_.Suspend();
+  focus_.Reset();
   port_.SuspendProcess();
   suspending_ = false;
   if (exit_requested_ || editing_externally_) return;
@@ -1309,9 +1313,16 @@ void TuiController::HandleSuspendSignal() {
 
 void TuiController::HandleInputBytes(std::string_view bytes) {
   if (bytes.empty() || exit_requested_ || editing_externally_) return;
-  for (const auto& ev :
-       input_parser_.Feed(bytes, caps_.escape_timeout_ms > 0)) {
-    HandleInputEvent(ev);
+  const auto arrived = pike::EventLoop::Now();
+  auto events = input_parser_.Feed(bytes, caps_.escape_timeout_ms > 0);
+  auto first_arrival = std::exchange(pending_arrival_, std::nullopt);
+  if (input_parser_.HasPendingInput()) {
+    pending_arrival_ =
+        events.empty() ? first_arrival.value_or(arrived) : arrived;
+  }
+  for (const auto& ev : events) {
+    HandleInputEvent(ev, first_arrival.value_or(arrived));
+    first_arrival.reset();
     if (exit_requested_ || editing_externally_) return;
   }
   if (input_parser_.HasPendingEscape() && !esc_timer_.Active()) {
@@ -1321,14 +1332,16 @@ void TuiController::HandleInputBytes(std::string_view bytes) {
           auto* self = weak.Get();
           if (!self || self->exit_requested_) return;
           for (const auto& ev : self->input_parser_.FlushPendingEscape()) {
-            self->HandleInputEvent(ev);
+            const auto at = std::exchange(self->pending_arrival_, std::nullopt);
+            self->HandleInputEvent(ev, at.value_or(pike::EventLoop::Now()));
             if (!weak.Alive() || self->exit_requested_) return;
           }
         });
   }
 }
 
-void TuiController::HandleInputEvent(const InputEvent& event) {
+void TuiController::HandleInputEvent(const InputEvent& event,
+                                     QuestionFocus::Time arrived) {
   switch (event.key) {
     case Key::kTerminalColorReply:
       return HandleTerminalColorReply(event.text);
@@ -1388,7 +1401,7 @@ void TuiController::HandleInputEvent(const InputEvent& event) {
     case Key::kMouse:
       return HandleMouse(event.mouse);
     default:
-      return OnKey(event);
+      return OnKey(event, arrived);
   }
 }
 
@@ -1576,7 +1589,8 @@ void TuiController::HandleEditorKey(const InputEvent& event,
   }
 }
 
-void TuiController::OnKey(const InputEvent& event) {
+void TuiController::OnKey(const InputEvent& event,
+                          QuestionFocus::Time arrived) {
   if (PromptShown() || overlays_.IsModalOpen()) {
     jump_mode_ = JumpMode::kNone;
   } else if (jump_mode_ != JumpMode::kNone) {
@@ -1621,13 +1635,15 @@ void TuiController::OnKey(const InputEvent& event) {
     }
   }
   const auto gen_before = render_generation_;
-  DispatchKey(event, key_id);
+  DispatchKey(event, key_id, arrived);
   if (cleared_hint && !exit_requested_ && render_generation_ == gen_before)
     Render();
 }
 
 void TuiController::DispatchKey(const InputEvent& event,
-                                std::string_view key_id) {
+                                std::string_view key_id,
+                                QuestionFocus::Time arrived) {
+  if (DispatchQuestionKey(event, key_id, arrived)) return;
   const bool is_clear =
       keybindings_.MatchesKeyId(key_id, "app.clear") || event.IsCtrl('c');
   if (is_clear && ModalShown() && !Activity().Interruptible() &&
@@ -1640,7 +1656,6 @@ void TuiController::DispatchKey(const InputEvent& event,
     last_escape_at_.reset();
     return HandleCtrlC();
   }
-  if (PromptShown()) return HandlePromptKey(event, key_id);
   if (overlays_.IsOpen() && HandleOverlayKeyEvent(event, key_id)) {
     last_escape_at_.reset();
     return;
@@ -1652,22 +1667,6 @@ void TuiController::DispatchKey(const InputEvent& event,
     return;
   }
   HandleEditorKey(event, key_id);
-}
-
-void TuiController::HandlePromptKey(const InputEvent& event,
-                                    std::string_view key_id) {
-  last_escape_at_.reset();
-  if (keybindings_.MatchesKeyId(key_id, "app.tools.expand") ||
-      keybindings_.MatchesKeyId(key_id, "app.suspend")) {
-    (void)HandleAppShortcutKey(key_id);
-    return;
-  }
-  if (auto answer = approval_.IsOpen()
-                        ? approval_.HandleKey(event, key_id, keybindings_)
-                        : question_.HandleKey(event, key_id, keybindings_)) {
-    return SubmitCmdAndRender(std::move(*answer));
-  }
-  Render();
 }
 
 void TuiController::HandleMouseWheel(const MouseEvent& m) {
@@ -2252,8 +2251,12 @@ void TuiController::SyncActivity() {
   }
 
   if (exit_requested_) return;
-  if (approval_.Follow(base_)) port_.Notify("pike: waiting for approval");
-  if (question_.Follow(base_)) port_.Notify("pike: waiting for an answer");
+  const bool approval_opened = approval_.Follow(base_);
+  const bool question_opened = question_.Follow(base_);
+  if (approval_opened || question_opened) focus_.Reset();
+  focus_.Track(FocusTarget());
+  if (approval_opened) port_.Notify("pike: waiting for approval");
+  if (question_opened) port_.Notify("pike: waiting for an answer");
   const ProgramStatus program = ActivityProgramStatus(
       activity, base_, resting_program_status_,
       pending_oauth_ ? "MCP OAuth (" + pending_oauth_->server + ")"
@@ -2534,6 +2537,9 @@ void TuiController::RenderFrameNow() {
   const int approx_transcript_h =
       std::max(1, rows - static_cast<int>(frame.dock_lines.size()));
   bool viewport_underfilled = false;
+  focus_.Track(FocusTarget());
+  const auto generation = focus_.Generation();
+  const bool fits = frame.FitsQuestion(content_w, rows, PromptShown());
   renderer_.RenderFrame(std::move(frame), [&](int tw) {
     auto layout = transcript_.Render(base_, tw, theme_, t_opts);
     if (renderer_.mode() == TuiMode::kFullscreen && base_.has_deferred_prefix &&
@@ -2542,6 +2548,8 @@ void TuiController::RenderFrameNow() {
     }
     return layout;
   });
+  if (fits && port_.OutputComplete())
+    focus_.Drawn(generation, pike::EventLoop::Now());
   if (viewport_underfilled && base_.has_deferred_prefix) {
     const auto weak = lifetime_.Weak();
     if (channel_.EnsureFullHistoryLoaded().has_value() && weak.Alive()) {

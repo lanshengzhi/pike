@@ -54,6 +54,7 @@ struct QuestionHarness {
   void Ask() {
     h.SubmitLine("go");
     REQUIRE(h.WaitUntil([&] { return Open(); }));
+    REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
   }
   [[nodiscard]] bool Open() const { return h.vt.Contains("demo asks:"); }
   [[nodiscard]] bool Selected(std::string_view row_text) const {
@@ -332,6 +333,7 @@ TEST_CASE(
   CHECK(notified() == 1);
   CheckContainsAll(q.h.vt.LastOscPrefix("7501;state="),
                    {"state=blocked", "kind=question"});
+  REQUIRE(PumpLoopFor(q.h.channel->Loop(), 510ms).has_value());
   q.h.Type("typed into the form");
   q.h.Type("\x1b");
   CHECK(q.Reply() == "cancel");
