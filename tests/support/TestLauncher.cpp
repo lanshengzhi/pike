@@ -11,8 +11,11 @@
 //                                 renameat2(2) calls via SECCOMP_RET_USER_NOTIF
 //                                 once file <p> exists (never reads tracee
 //                                 memory, so non-dumpable targets work)
-//   --pause-rename-ordinal=<N>    pause on the Nth rename once armed (N >= 1)
-//   --arrived-file=<path>         file created when the matching rename pauses
+//   --pause-fchmod-after-file=<p> pause fchmod(2) calls (workspace staging,
+//                                 before replacement) instead of rename(2)
+//   --pause-rename-ordinal=<N>    pause on the Nth watched syscall once armed
+//                                 (N >= 1); --pause-ordinal=<N> is an alias
+//   --arrived-file=<path>         file created when the matching syscall pauses
 //   --release-file=<path>         file whose appearance resumes the paused
 //                                 rename
 //   --                            end option parsing
@@ -124,20 +127,26 @@ bool InstallPrSetDumpableDenyFilter() {
 #endif
 
 #if PIKE_TEST_LAUNCHER_HAS_USER_NOTIF
-int InstallRenameNotifyFilter() {
+int InstallSyscallNotifyFilter(bool pause_fchmod) {
   if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
     return -1;
   }
   std::vector<std::uint32_t> syscalls;
+  if (pause_fchmod) {
+#ifdef __NR_fchmod
+    syscalls.push_back(static_cast<std::uint32_t>(__NR_fchmod));
+#endif
+  } else {
 #ifdef __NR_rename
-  syscalls.push_back(static_cast<std::uint32_t>(__NR_rename));
+    syscalls.push_back(static_cast<std::uint32_t>(__NR_rename));
 #endif
 #ifdef __NR_renameat
-  syscalls.push_back(static_cast<std::uint32_t>(__NR_renameat));
+    syscalls.push_back(static_cast<std::uint32_t>(__NR_renameat));
 #endif
 #ifdef __NR_renameat2
-  syscalls.push_back(static_cast<std::uint32_t>(__NR_renameat2));
+    syscalls.push_back(static_cast<std::uint32_t>(__NR_renameat2));
 #endif
+  }
   if (syscalls.empty()) {
     return -1;
   }
@@ -167,6 +176,7 @@ int InstallRenameNotifyFilter() {
 
 struct RenamePauseOptions {
   bool any_flag_seen{false};
+  bool pause_fchmod{false};
   std::string after_file{};
   std::size_t ordinal{1};
   std::string arrived_file{};
@@ -359,10 +369,15 @@ int main(int argc, char** argv) {
     } else if (ParsePrefixedArg(
                    cur, "--pause-rename-after-file=", pause_opts.after_file)) {
       pause_opts.any_flag_seen = true;
-    } else if (cur.starts_with("--pause-rename-ordinal=")) {
+    } else if (ParsePrefixedArg(
+                   cur, "--pause-fchmod-after-file=", pause_opts.after_file)) {
       pause_opts.any_flag_seen = true;
-      const std::string_view val =
-          cur.substr(std::string_view{"--pause-rename-ordinal="}.size());
+      pause_opts.pause_fchmod = true;
+    } else if (cur.starts_with("--pause-rename-ordinal=") ||
+               cur.starts_with("--pause-ordinal=")) {
+      pause_opts.any_flag_seen = true;
+      const std::size_t eq = cur.find('=');
+      const std::string_view val = cur.substr(eq + 1U);
       std::size_t ordinal = 0;
       const auto [ptr, ec] =
           std::from_chars(val.data(), val.data() + val.size(), ordinal);
@@ -386,8 +401,9 @@ int main(int argc, char** argv) {
     std::fputs(
         "usage: pike_test_launcher [--deny-fsync] [--deny-pr-set-dumpable] "
         "[--umask-zero] "
-        "[--pause-rename-after-file=<p> --pause-rename-ordinal=<N> "
-        "--arrived-file=<path> --release-file=<path>] [--] "
+        "[--pause-rename-after-file=<p> | --pause-fchmod-after-file=<p>] "
+        "[--pause-rename-ordinal=<N> | --pause-ordinal=<N>] "
+        "[--arrived-file=<path> --release-file=<path>] [--] "
         "<program> [args...]\n",
         stderr);
     return 2;
@@ -429,8 +445,8 @@ int main(int argc, char** argv) {
     if (pause_opts.after_file.empty() || pause_opts.arrived_file.empty() ||
         pause_opts.release_file.empty() || pause_opts.ordinal == 0) {
       std::fputs(
-          "pike_test_launcher: --pause-rename-after-file, --arrived-file, and "
-          "--release-file must be non-empty and --pause-rename-ordinal >= 1\n",
+          "pike_test_launcher: pause after-file, --arrived-file, and "
+          "--release-file must be non-empty and --pause-ordinal >= 1\n",
           stderr);
       return 2;
     }
@@ -456,10 +472,10 @@ int main(int argc, char** argv) {
       if (::getppid() != parent_pid) {
         _exit(126);
       }
-      const int notif_fd = InstallRenameNotifyFilter();
+      const int notif_fd = InstallSyscallNotifyFilter(pause_opts.pause_fchmod);
       if (notif_fd < 0) {
         std::fprintf(stderr,
-                     "pike_test_launcher: failed to install rename notify "
+                     "pike_test_launcher: failed to install syscall notify "
                      "filter: %s\n",
                      std::strerror(errno));
         _exit(126);
@@ -514,7 +530,7 @@ int main(int argc, char** argv) {
     return SuperviseRenamePause(notif_fd, child, pause_opts);
 #else
     std::fputs(
-        "pike_test_launcher: --pause-rename-after-file is unsupported on this "
+        "pike_test_launcher: syscall pause is unsupported on this "
         "host\n",
         stderr);
     return 126;
