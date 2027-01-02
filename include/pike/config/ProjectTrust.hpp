@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/config/Settings.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -43,18 +44,6 @@ struct ProjectTrustOption {
   bool operator==(const ProjectTrustOption&) const = default;
 };
 
-// Returns sorted relative/canonical descriptors of project-local resources
-// gated by Project Trust (empty when none exist):
-//   - `.pike/{config.json, mcp.json, hooks.json, skills, prompts, themes,
-//             SYSTEM.md, APPEND_SYSTEM.md}`
-//   - Context Files and `.agents/skills` in the worktree, excluding
-//     `$HOME/.agents/skills` (a user resource). Outside Git use cwd alone.
-[[nodiscard]] std::vector<std::string> DetectTrustRequiringProjectResources(
-    std::string_view cwd);
-
-// Returns true when `cwd` has project-local resources gated by Project Trust.
-[[nodiscard]] bool HasTrustRequiringProjectResources(std::string_view cwd);
-
 // Returns the canonical parent folder of `cwd`, or std::nullopt at `/`.
 [[nodiscard]] std::optional<std::string> GetProjectTrustParentPath(
     std::string_view cwd);
@@ -96,7 +85,7 @@ struct ResolveProjectTrustOptions {
   DefaultProjectTrust default_project_trust{DefaultProjectTrust::kAsk};
   // Interactive prompt callback invoked only when `default_project_trust ==
   // kAsk`, `has_ui == true`, no override, no saved decision, and
-  // HasTrustRequiringProjectResources(cwd) == true.
+  // project resources are present.
   bool has_ui{false};
   std::function<std::optional<ProjectTrustOption>(
       std::string_view cwd, const std::vector<ProjectTrustOption>& options)>
@@ -114,7 +103,7 @@ struct ResolvedProjectTrust {
   std::string matched_trust_path{};
   // Continuous authorized range, cwd first. Empty when project access is
   // denied.
-  std::vector<std::string> project_dirs{};
+  std::vector<DirectoryIdentity> project_dirs{};
   std::vector<ResourceDiagnostic> diagnostics{};
 };
 

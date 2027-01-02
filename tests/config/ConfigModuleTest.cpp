@@ -581,17 +581,17 @@ TEST_CASE("Project Trust: hierarchy, overrides, lock contention, malformed") {
                     proj = parent + "/app";
   CreateDirectories(proj);
 
-  CHECK_FALSE(HasTrustRequiringProjectResources(proj));
+  CHECK_FALSE(ResolveProjectTrust({.cwd = proj, .config_dir = cdir})
+                  .has_trust_requiring_resources);
   WriteFileWithParents(env.HomeDir() + "/.agents/skills/u/SKILL.md",
                        "---\ndescription: u\n---\nb");
-  CHECK_FALSE(HasTrustRequiringProjectResources(env.HomeDir()));
+  CHECK_FALSE(ResolveProjectTrust({.cwd = env.HomeDir(), .config_dir = cdir})
+                  .has_trust_requiring_resources);
   WriteFileWithParents(proj + "/.pike/config.json",
                        R"({"default_model":"gpt-5"})");
-  CHECK(HasTrustRequiringProjectResources(proj));
-  CHECK(DetectTrustRequiringProjectResources(proj) ==
-        std::vector<std::string>{".pike/config.json"});
   const auto headless_trust =
       ResolveProjectTrust({.cwd = proj, .config_dir = cdir, .has_ui = false});
+  CHECK(headless_trust.has_trust_requiring_resources);
   CHECK_FALSE(headless_trust.trusted);
   CHECK(headless_trust.state == "undecided");
   CHECK(headless_trust.detected_local_resources ==
@@ -649,7 +649,7 @@ TEST_CASE("Project Trust: hierarchy, overrides, lock contention, malformed") {
     auto lock = AdvisoryFileLock::Acquire(
         store.path() + ".lock", {.exclusive = true, .label = "test lock"});
     REQUIRE(lock.has_value());
-    CheckErr(store.Get(proj), ErrorCode::kIoError);
+    CHECK(store.Get(proj) == TrustDecision::kTrusted);
     CheckErr(store.Set(proj, TrustDecision::kUntrusted), ErrorCode::kIoError);
   }
   const auto after = store.Get(proj);
@@ -663,6 +663,12 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
                     sub = repo + "/pkg";
   CreateDirectories(repo + "/.git");
   env.TrustProject(TrustDecision::kTrusted, repo);
+  auto context = [](const std::string& cwd, const std::string& config_dir) {
+    auto result =
+        ResourceLoader({.cwd = cwd, .config_dir = config_dir}).Reload();
+    REQUIRE(result.has_value());
+    return std::move(result->context_files);
+  };
 
   SUBCASE("Context Files nearest overrides and system prompt section diff") {
     WriteFileWithParents(cdir + "/AGENTS.md", "global");
@@ -670,7 +676,7 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     WriteFileWithParents(repo + "/AGENTS.md", "root");
     WriteFileWithParents(sub + "/AGENTS.md", "sub");
     WriteFileWithParents(sub + "/AGENTS.override.md", "sub-override");
-    const auto files = DiscoverContextFiles(sub, cdir);
+    const auto files = context(sub, cdir);
     REQUIRE(files.size() == 3);
     CHECK(files[0].content == "global");
     CHECK(files[1].content == "root");
@@ -748,7 +754,7 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     // 1. Symlinked config dir pointing to real_repo.
     const std::string sym_cfg = env.Root() + "/sym-config-dir";
     REQUIRE(::symlink(real_repo.c_str(), sym_cfg.c_str()) == 0);
-    const auto from_sym_cfg = DiscoverContextFiles(real_sub, sym_cfg);
+    const auto from_sym_cfg = context(real_sub, sym_cfg);
     REQUIRE(from_sym_cfg.size() == 1U);
     CHECK(from_sym_cfg[0].content == "shared-instructions");
 
@@ -760,7 +766,7 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
                       (sep_cfg + "/AGENTS.md").c_str()) == 0);
     REQUIRE(::symlink((real_repo + "/AGENTS.md").c_str(),
                       (real_sub + "/CLAUDE.md").c_str()) == 0);
-    const auto from_sym_files = DiscoverContextFiles(real_sub, sep_cfg);
+    const auto from_sym_files = context(real_sub, sep_cfg);
     REQUIRE(from_sym_files.size() == 1U);
     CHECK(from_sym_files[0].content == "shared-instructions");
   }
@@ -934,19 +940,18 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
                          "---\nname: p\ndescription: P\n---\nPB");
     WriteFileWithParents(repo + "/.agents/skills/a/SKILL.md",
                          "---\nname: a\ndescription: A\n---\nAB");
-    const auto us = LoadSkills({.cwd = sub,
-                                .config_dir = cdir,
-                                .project_trusted = false,
-                                .include_defaults = true});
+    const auto us =
+        LoadSkills({.cwd = sub, .config_dir = cdir, .include_defaults = true});
     CHECK(us.skills.size() == 2);
     const auto catalog = BuildSkillCatalog(
         {.selected_tools = {"read"}, .cwd = sub, .skills = us.skills});
     REQUIRE(catalog.entries.size() == 1);
     CheckLacks(catalog.entries[0].name, "hidden-skill");
     CheckHas(catalog.instructions, "does not need to be loaded again");
+    const auto trust = ResolveProjectTrust({.cwd = sub, .config_dir = cdir});
     const auto ts = LoadSkills({.cwd = sub,
                                 .config_dir = cdir,
-                                .project_trusted = true,
+                                .project_dirs = trust.project_dirs,
                                 .include_defaults = true});
     CHECK(ts.skills.size() == 4);
     const auto p_it = std::ranges::find(ts.skills, "p", &Skill::name);
@@ -1006,10 +1011,14 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     REQUIRE(::symlink((proj + "/.pike/skills/shared/SKILL.md").c_str(),
                       (env.Root() + "/sym-skills/dup.md").c_str()) == 0);
 
+    const auto project_dirs =
+        ResolveProjectTrust(
+            {.cwd = proj, .config_dir = cdir, .trust_override = true})
+            .project_dirs;
     const auto sk =
         LoadSkills({.cwd = proj,
                     .config_dir = cdir,
-                    .project_trusted = true,
+                    .project_dirs = project_dirs,
                     .include_defaults = true,
                     .settings_skill_paths = {env.Root() + "/missing-settings",
                                              env.Root() + "/not-md.txt",
@@ -1028,7 +1037,7 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     const auto exp =
         LoadSkills({.cwd = proj,
                     .config_dir = cdir,
-                    .project_trusted = true,
+                    .project_dirs = project_dirs,
                     .include_defaults = false,
                     .settings_skill_paths = {env.Root() + "/missing-settings"},
                     .explicit_skill_paths = {env.Root() + "/extra"}});

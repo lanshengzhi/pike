@@ -287,7 +287,8 @@ pike::Result<std::optional<HookSandboxConfig>> DecodeTopLevelSandbox(
 // diagnostics, skipping only invalid entries within a valid file.
 pike::Result<HooksFileLoad> ReadHooksFile(
     const std::string& path, HookSource source, bool fail_fast,
-    std::vector<ResourceDiagnostic>& diags) {
+    std::vector<ResourceDiagnostic>& diags,
+    const std::string& project_root = {}) {
   std::error_code ec;
   const bool exists = std::filesystem::exists(std::filesystem::path{path}, ec);
   if (!exists || ec) {
@@ -298,13 +299,10 @@ pike::Result<HooksFileLoad> ReadHooksFile(
     return HooksFileLoad{};
   }
 
-  auto raw = source == HookSource::kProject
-                 ? pike::ReadFileWithin(std::filesystem::path{path}
-                                            .parent_path()
-                                            .parent_path()
-                                            .string(),
-                                        path, 1024U * 1024U)
-                 : pike::ReadFileToString(path);
+  auto raw =
+      project_root.empty()
+          ? pike::ReadFileToString(path)
+          : pike::ReadFileWithin(project_root, path, std::size_t{1024} * 1024U);
   if (!raw.has_value()) {
     return RejectFile(fail_fast, pike::ErrorCode::kNotFound, path,
                       "failed to read hooks file: " + raw.error().message,
@@ -488,7 +486,7 @@ pike::Result<LoadedHooksConfig> LoadHooksConfig(
         PIKE_ASSIGN_OR_RETURN(
             auto proj_file,
             hooks_cfg_detail::ReadHooksFile(project_path, HookSource::kProject,
-                                            false, out.diagnostics));
+                                            false, out.diagnostics, cwd));
         if (proj_file.valid) {
           hooks_cfg_detail::MergeHooksFile(out.config, std::move(proj_file));
         }

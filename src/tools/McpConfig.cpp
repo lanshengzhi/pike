@@ -144,9 +144,10 @@ bool IsLoopbackHost(std::string_view host) noexcept {
 Result<std::string> ReadConfigFile(const std::string& path, bool explicit_path,
                                    const std::string& project_root = {}) {
   if (path.empty()) return std::string{};
-  auto content = project_root.empty()
-                     ? pike::ReadFileToString(path)
-                     : pike::ReadFileWithin(project_root, path, 1024U * 1024U);
+  auto content =
+      project_root.empty()
+          ? pike::ReadFileToString(path)
+          : pike::ReadFileWithin(project_root, path, std::size_t{1024} * 1024U);
   if (!content.has_value()) {
     if (content.error().code == ErrorCode::kNotFound) {
       return explicit_path ? Fail(ErrorCode::kNotFound,

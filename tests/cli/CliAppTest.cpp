@@ -168,7 +168,7 @@ TEST_CASE("ParsePikeCli: version, help, subcommands, flags, modes, errors") {
           std::optional<pike::tools::CodemodePolicy>{
               pike::tools::CodemodePolicy::kOnly});
     CHECK(r->runtime.spec.no_context_files);
-    CHECK(r->runtime.spec.project_trust_override == std::optional<bool>{true});
+    CHECK(r->runtime.spec.project_trust_override == std::optional<bool>{false});
     CHECK(r->runtime.spec.system_prompt == std::optional<std::string>{"sys"});
     CHECK(r->prompt_parts == S{"-dash", "tail"});
 

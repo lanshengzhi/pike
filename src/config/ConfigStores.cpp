@@ -164,7 +164,7 @@ class LockedJsonFileStore {
     } else {
       if (path_.empty()) return std::optional<pike::json::Doc>{std::nullopt};
       auto raw = pike::ReadFileWithin(pike::DirectoryOfPath(path_), path_,
-                                      4U * 1024U * 1024U, false);
+                                      std::size_t{4} * 1024U * 1024U, false);
       if (!raw && raw.error().code == pike::ErrorCode::kNotFound) {
         return std::optional<pike::json::Doc>{std::nullopt};
       }
@@ -277,8 +277,11 @@ std::optional<ProjectTrustEntry> NearestDecision(const TrustMap& data,
                                                  std::string current) {
   while (true) {
     const auto it = data.find(current);
-    if (it != data.end() && it->second.has_value()) {
-      return ProjectTrustEntry{.path = it->first, .decision = *it->second};
+    if (it != data.end()) {
+      const auto& decision = it->second;
+      if (decision.has_value()) {
+        return ProjectTrustEntry{.path = it->first, .decision = *decision};
+      }
     }
     const std::string parent = ParentDir(current);
     if (parent == current) return std::nullopt;
@@ -297,10 +300,12 @@ pike::Result<TrustMap> DecodeTrustMap(const std::string& path,
   for (auto it = root.ObjectIter(); it.Next();) {
     const std::string key{it.Key()};
     const fs::path directory{key};
+    std::error_code ec;
     if (data.size() >= 16384 || key.size() > 4096 ||
         key.find('\0') != std::string::npos || !directory.is_absolute() ||
         directory.lexically_normal().string() != key ||
-        (key.size() > 1 && key.ends_with('/')) || data.contains(key)) {
+        (key.size() > 1 && key.ends_with('/')) || data.contains(key) ||
+        fs::weakly_canonical(directory, ec) != directory || ec) {
       return pike::Fail(pike::ErrorCode::kParseError,
                         "invalid or duplicate trust directory in " + path);
     }
@@ -349,18 +354,19 @@ std::string EncodeCredentials(const CredentialMap& providers) {
 
 namespace stores_detail {
 
-std::vector<std::string> DetectResources(const std::vector<std::string>& dirs) {
+std::vector<std::string> DetectResources(
+    const std::vector<DirectoryIdentity>& dirs) {
   std::vector<std::string> detected;
   const std::string user_agents = CanonicalizePath(UserAgentsSkillsDir());
   std::error_code ec;
-  const std::string config_dir = ProjectConfigDir(dirs.front());
+  const std::string config_dir = ProjectConfigDir(dirs.front().path);
   for (std::string_view entry : kTrustResources) {
     if (fs::exists(fs::path{config_dir} / entry, ec)) {
       detected.push_back(".pike/" + std::string{entry});
     }
   }
   for (const auto& current : dirs) {
-    const fs::path dir{current};
+    const fs::path dir{current.path};
     for (const auto candidate : workspace::kContextCandidates) {
       if (fs::exists(dir / candidate, ec)) {
         detected.push_back((dir / candidate).string());
@@ -370,25 +376,14 @@ std::vector<std::string> DetectResources(const std::vector<std::string>& dirs) {
     const auto skills = dir / ".agents/skills";
     if (fs::exists(skills, ec) &&
         CanonicalizePath(skills.string()) != user_agents) {
-      detected.push_back(current == dirs.front() ? ".agents/skills"
-                                                 : skills.string());
+      detected.push_back(current.path == dirs.front().path ? ".agents/skills"
+                                                           : skills.string());
     }
   }
   return detected;
 }
 
 }  // namespace stores_detail
-
-std::vector<std::string> DetectTrustRequiringProjectResources(
-    std::string_view cwd) {
-  const auto dirs = workspace::Directories(ResolvePath(cwd));
-  return dirs ? stores_detail::DetectResources(*dirs)
-              : std::vector<std::string>{};
-}
-
-bool HasTrustRequiringProjectResources(std::string_view cwd) {
-  return !DetectTrustRequiringProjectResources(cwd).empty();
-}
 
 std::optional<std::string> GetProjectTrustParentPath(std::string_view cwd) {
   const std::string trust_path = stores_detail::NormalizeCwd(cwd);
@@ -436,12 +431,13 @@ ProjectTrustStore::ProjectTrustStore(std::string_view config_dir)
 pike::Result<std::optional<ProjectTrustEntry>> ProjectTrustStore::GetEntry(
     std::string_view cwd) const {
   PIKE_ASSIGN_OR_RETURN(
-      const auto data,
-      stores_detail::LockedJsonFileStore(trust_path_,
-                                         stores_detail::kTrustStoreOpts)
-          .Read(stores_detail::TrustMap{}, [this](pike::json::View root) {
-            return stores_detail::DecodeTrustMap(trust_path_, root);
-          }));
+      const auto data, stores_detail::LockedJsonFileStore(
+                           trust_path_, stores_detail::kTrustStoreOpts)
+                           .ReadSnapshot(stores_detail::TrustMap{},
+                                         [this](pike::json::View root) {
+                                           return stores_detail::DecodeTrustMap(
+                                               trust_path_, root);
+                                         }));
   return stores_detail::NearestDecision(data, stores_detail::NormalizeCwd(cwd));
 }
 
@@ -502,7 +498,7 @@ ResolvedProjectTrust ResolveProjectTrust(
   };
   const auto dirs = workspace::Directories(ResolvePath(options.cwd));
   if (!dirs) return deny(options.cwd, dirs.error());
-  const auto& cwd = dirs->front();
+  const auto& cwd = dirs->front().path;
   const auto data =
       stores_detail::LockedJsonFileStore(store.path(),
                                          stores_detail::kTrustStoreOpts)
@@ -518,10 +514,10 @@ ResolvedProjectTrust ResolveProjectTrust(
   }
 
   if (options.trust_override.has_value()) {
-    if (*options.trust_override) result.project_dirs.push_back(cwd);
+    if (*options.trust_override) result.project_dirs.push_back(dirs->front());
   } else if (saved) {
     for (const auto& dir : *dirs) {
-      const auto decision = stores_detail::NearestDecision(*data, dir);
+      const auto decision = stores_detail::NearestDecision(*data, dir.path);
       if (!decision || !decision->decision) break;
       result.project_dirs.push_back(dir);
     }
@@ -542,19 +538,21 @@ ResolvedProjectTrust ResolveProjectTrust(
       !options.has_ui || !options.prompt)
     return result;
 
-  const auto selected = options.prompt(cwd, GetProjectTrustOptions(cwd, true));
+  const auto prompt = options.prompt;
+  const auto config_dir = options.config_dir;
+  const auto selected = prompt(cwd, GetProjectTrustOptions(cwd, true));
   if (!selected) return result;
   if (!selected->updates.empty()) {
     if (const auto status = store.SetMany(selected->updates); !status) {
       return deny(store.path(), status.error());
     }
     const auto resolved =
-        ResolveProjectTrust({.cwd = cwd, .config_dir = options.config_dir});
+        ResolveProjectTrust({.cwd = cwd, .config_dir = config_dir});
     return resolved;
   }
   result.trusted = selected->trusted;
   result.state = result.trusted ? "trusted" : "untrusted";
-  if (result.trusted) result.project_dirs.push_back(cwd);
+  if (result.trusted) result.project_dirs.push_back(dirs->front());
   return result;
 }
 

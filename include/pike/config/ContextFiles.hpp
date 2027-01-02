@@ -18,16 +18,6 @@ struct ContextFile {
   bool operator==(const ContextFile&) const = default;
 };
 
-// Discovers Context Files:
-//   - Per directory precedence: AGENTS.override.md > AGENTS.md > AGENTS.MD >
-//     CLAUDE.md > CLAUDE.MD (first regular file wins for that directory).
-//   - Order: `<config_dir>` first, then the authorized worktree range down to
-//     `cwd`. Outside Git, only the trusted cwd is eligible.
-//   - Deduplicates by path. The caller skips discovery for
-//   `--no-context-files`.
-[[nodiscard]] std::vector<ContextFile> DiscoverContextFiles(
-    std::string_view cwd, std::string_view config_dir);
-
 // Discovers `SYSTEM.md`: trusted `<cwd>/.pike/SYSTEM.md` wins over
 // `<config_dir>/SYSTEM.md`.
 [[nodiscard]] std::optional<std::string> DiscoverSystemPromptFile(

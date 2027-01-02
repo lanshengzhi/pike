@@ -53,6 +53,7 @@ TEST_CASE("Startup discovery opens only the trusted suffix of the worktree") {
   }
   SUBCASE("the repository grant covers the entire worktree") {
     REQUIRE(store.Set(root.Path(), TrustDecision::kTrusted).has_value());
+    WriteFile(repo + "/.gitignore", "middle/leaf/.agents/skills/leaf-skill/\n");
     first = 1;
   }
   SUBCASE("a linked worktree stops at its own marker") {
@@ -73,6 +74,14 @@ TEST_CASE("Startup discovery opens only the trusted suffix of the worktree") {
   }
   SUBCASE("launch refusal overrides saved trust") {
     REQUIRE(store.Set(repo, TrustDecision::kTrusted).has_value());
+    args.push_back("--no-approve");
+  }
+  SUBCASE("conflicting flags cannot override a refusal") {
+    args.push_back("--no-approve");
+    args.push_back("--approve");
+  }
+  SUBCASE("a later refusal cancels approval") {
+    args.push_back("--approve");
     args.push_back("--no-approve");
   }
   SUBCASE("launch approval is local to cwd") {
@@ -115,6 +124,7 @@ TEST_CASE("Startup discovery opens only the trusted suffix of the worktree") {
   REQUIRE(system.has_value());
   CheckHas(*system, "USER_CONTEXT");
   auto previous = system->find("USER_CONTEXT");
+  auto previous_skill = system->size();
   for (std::size_t i = 0; i < dirs.size(); ++i) {
     CAPTURE(dirs[i]);
     const auto pos = system->find(markers[i]);
@@ -123,6 +133,9 @@ TEST_CASE("Startup discovery opens only the trusted suffix of the worktree") {
     if (i >= first) {
       CHECK(previous < pos);
       previous = pos;
+      const auto skill = system->find(skills[i]);
+      CHECK(skill < previous_skill);
+      previous_skill = skill;
     }
   }
   // Each watched file generates a fixed-size event without a filename.
@@ -134,6 +147,25 @@ TEST_CASE("Startup discovery opens only the trusted suffix of the worktree") {
   const int read_error = errno;
   CHECK(read_error == EAGAIN);
   CHECK(opened == expected);
+}
+
+TEST_CASE("Startup discovery honors refusal when listing models") {
+  IsolatedCliEnv cli;
+  const config::ProjectTrustStore store{cli.ConfigDir()};
+  REQUIRE(store.Set(cli.Root(), config::TrustDecision::kTrusted).has_value());
+  const auto path = cli.Root() + "/.pike/config.json";
+  WriteFileWithParents(path, R"({"default_model":"project-only"})");
+  UniqueFd events{::inotify_init1(IN_CLOEXEC | IN_NONBLOCK)};
+  REQUIRE(events.Valid());
+  REQUIRE(::inotify_add_watch(events.Get(), path.c_str(), IN_OPEN) >= 0);
+  const auto result = RunPike({"--list-models", "--offline", "--no-approve"},
+                              cli.Env({}), cli.Root());
+  REQUIRE(result.exit_code == 0);
+  inotify_event event{};
+  const auto count = ::read(events.Get(), &event, sizeof(event));
+  const int read_error = errno;
+  CHECK(count == -1);
+  CHECK(read_error == EAGAIN);
 }
 
 TEST_CASE("Startup discovery keeps launch refusal across Host trust commands") {

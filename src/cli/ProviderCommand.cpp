@@ -1483,6 +1483,8 @@ int RunListModels(const ListModelsOptions& options) {
       .offline = options.offline,
       .allow_env_mock = true,
   };
+  if (options.project_trust_override == false)
+    open_opts.project_trusted = false;
   if (const char* env_ws = std::getenv("PIKE_WORKSPACE");
       env_ws != nullptr && env_ws[0] != '\0') {
     open_opts.cwd = env_ws;

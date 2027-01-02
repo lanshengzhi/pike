@@ -258,6 +258,7 @@ int main(int argc, char** argv) {
               : std::nullopt;
       return pike::cli::RunListModels(pike::cli::ListModelsOptions{
           .search_pattern = search,
+          .project_trust_override = plan.runtime.spec.project_trust_override,
           .offline = plan.offline,
           .refresh = plan.list_models_refresh,
           .all = plan.list_models_all,

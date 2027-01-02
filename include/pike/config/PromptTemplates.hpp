@@ -26,6 +26,7 @@ struct LoadPromptTemplatesOptions {
   std::string config_dir{};
   bool project_trusted{false};
   bool include_defaults{true};
+  std::vector<std::string> project_prompt_paths{};
   std::vector<std::string> settings_prompt_paths{};
   std::vector<std::string> explicit_prompt_paths{};
 };

@@ -415,16 +415,29 @@ Result<std::string> ReadError(const std::string& path, int error) {
 
 Result<std::string> ReadFileWithin(const std::string& root,
                                    const std::string& path, std::size_t limit,
-                                   bool allow_alias) {
-  const UniqueFd dir{::open(root.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)};
+                                   bool allow_alias,
+                                   const DirectoryIdentity* expected) {
+  const open_how root_how{.flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+                          .mode = 0,
+                          .resolve = RESOLVE_NO_SYMLINKS};
+  const UniqueFd dir{static_cast<int>(::syscall(
+      SYS_openat2, AT_FDCWD, root.c_str(), &root_how, sizeof(root_how)))};
   if (!dir) return ReadError(root, errno);
+  if (expected != nullptr) {
+    struct stat identity{};
+    if (::fstat(dir.Get(), &identity) != 0) return ReadError(root, errno);
+    if (identity.st_dev != expected->device ||
+        identity.st_ino != expected->inode) {
+      return Fail(ErrorCode::kPermissionDenied,
+                  "authorized directory changed: " + root);
+    }
+  }
   auto relative = fs::path{path}.lexically_relative(root);
   if (allow_alias) {
     std::error_code ec;
     const auto target = fs::canonical(path, ec);
     if (ec) return ReadError(path, ec.value());
-    relative = target.lexically_relative(fs::canonical(root, ec));
-    if (ec) return ReadError(root, ec.value());
+    relative = target.lexically_relative(root);
   }
   if (relative.empty())
     return Fail(ErrorCode::kPermissionDenied,

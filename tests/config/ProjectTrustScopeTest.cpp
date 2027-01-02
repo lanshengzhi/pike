@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -46,7 +47,9 @@ TEST_CASE("Project Trust grants only a continuous suffix of the worktree") {
         if (!store.SetMany(updates)) return "failed to persist decisions";
         const auto trust =
             ResolveProjectTrust({.cwd = cwd, .config_dir = agent});
-        if (trust.trusted != authorized || trust.project_dirs != expected) {
+        std::vector<std::string> actual;
+        for (const auto& dir : trust.project_dirs) actual.push_back(dir.path);
+        if (trust.trusted != authorized || actual != expected) {
           return "wrong authorized directories";
         }
         return std::nullopt;
@@ -107,7 +110,47 @@ TEST_CASE("Project Trust rejects invalid saved inputs before approval") {
   CHECK_FALSE(trust.trusted);
   CHECK(trust.state == "untrusted");
   CHECK_FALSE(trust.diagnostics.empty());
-  CHECK(::access((store.path() + ".lock").c_str(), F_OK) != 0);
+  std::error_code ec;
+  std::filesystem::directory_iterator entries{agent, ec};
+  REQUIRE_FALSE(ec);
+  REQUIRE(entries != std::filesystem::directory_iterator{});
+  CHECK(entries->path() == store.path());
+  entries.increment(ec);
+  REQUIRE_FALSE(ec);
+  CHECK(entries == std::filesystem::directory_iterator{});
+}
+
+TEST_CASE("Project Trust binds Skill discovery to the authorized directory") {
+  TempDir base;
+  const auto cwd = base.Path() + "/repo";
+  const auto agent = base.Path() + "/agent";
+  CreateDirectories(cwd);
+  const auto trust = ResolveProjectTrust(
+      {.cwd = cwd, .config_dir = agent, .trust_override = true});
+  REQUIRE(trust.trusted);
+  REQUIRE(::rename(cwd.c_str(), (base.Path() + "/original").c_str()) == 0);
+  WriteFileWithParents(cwd + "/.pike/skills/replaced/SKILL.md",
+                       "---\ndescription: Replaced\n---\nBody");
+  const auto result = LoadSkills(
+      {.cwd = cwd, .config_dir = agent, .project_dirs = trust.project_dirs});
+  CHECK(result.skills.empty());
+  CHECK_FALSE(result.diagnostics.empty());
+}
+
+TEST_CASE("Project Trust refuses a noncanonical decision key") {
+  TempDir base;
+  const auto repo = base.Path() + "/repo";
+  const auto cwd = repo + "/leaf";
+  const auto alias = repo + "/alias";
+  const auto agent = base.Path() + "/agent";
+  CreateDirectories(repo + "/.git");
+  CreateDirectories(cwd);
+  REQUIRE(::symlink(cwd.c_str(), alias.c_str()) == 0);
+  WriteFileWithParents(agent + "/trust.json",
+                       "{\"" + repo + "\":true,\"" + alias + "\":false}");
+  const auto trust = ResolveProjectTrust({.cwd = cwd, .config_dir = agent});
+  CHECK_FALSE(trust.trusted);
+  CHECK_FALSE(trust.diagnostics.empty());
 }
 
 TEST_CASE("Project Trust keeps configured Skill paths inside the grant") {

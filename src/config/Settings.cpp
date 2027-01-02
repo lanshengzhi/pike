@@ -693,9 +693,10 @@ std::optional<std::string> ReadConfigText(
   if (path.empty() || !fs::exists(fs::path{path}, ec) || ec) {
     return std::nullopt;
   }
-  auto raw = project_root.empty()
-                 ? pike::ReadFileToString(path)
-                 : pike::ReadFileWithin(project_root, path, 1024U * 1024U);
+  auto raw =
+      project_root.empty()
+          ? pike::ReadFileToString(path)
+          : pike::ReadFileWithin(project_root, path, std::size_t{1024} * 1024U);
   if (!raw) {
     EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to read " + std::string{scope_label} +

@@ -182,7 +182,7 @@ ArgSpec ApproveSpec(std::optional<bool>* dst) {
   return ArgSpec::FlagCb(
       "--approve",
       [dst](std::string_view) {
-        *dst = true;
+        if (*dst != false) *dst = true;
         return Ok();
       },
       "-a");
