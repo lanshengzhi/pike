@@ -25,24 +25,17 @@ struct ArgumentChainState {
   bool any_rewrite{false};
 };
 
-std::string BuildPreToolContextBlock(
-    const std::vector<HookRunOutcome>& outcomes, std::string_view artifacts_dir,
-    std::string_view workspace_root, std::string_view session_id) {
-  HookOutputSpillContext base_spill{};
-  base_spill.artifacts_dir = std::string{artifacts_dir};
-  base_spill.cwd = std::string{workspace_root};
-  base_spill.session_id = std::string{session_id};
-
+std::string BuildPreToolContextRaw(const std::vector<HookRunOutcome>& outcomes,
+                                   std::string* label) {
   std::string joined;
   for (const auto& o : outcomes) {
     if (o.additional_context.empty()) continue;
-    HookOutputSpillContext sctx = base_spill;
-    sctx.label = o.name + "-" + o.hook_run_id;
-    const std::string piece = BudgetHookAdditionalContext(
-        o.additional_context, o.additional_context_limit, sctx);
-    AppendHookContextPiece(joined, piece);
+    if (label != nullptr && label->empty()) {
+      *label = o.name + "-" + o.hook_run_id;
+    }
+    AppendHookContextPiece(joined, o.additional_context);
   }
-  return WrapHookContextBlock(joined);
+  return joined;
 }
 
 struct FoldedHookDecision {
@@ -123,28 +116,23 @@ std::expected<detail::ValidatedCall, ToolOutcome> RevalidateRewrittenCall(
 
 }  // namespace pre_hook_detail
 
-void ToolPipeline::Impl::ApplyToolHookContext(const detail::CallContext& ctx,
-                                              std::string_view call_id,
-                                              bool is_post_tool,
-                                              const std::string& context_block,
-                                              ToolOutcome& outcome) {
-  if (context_block.empty()) return;
-  if (ctx.result_for == detail::ResultFor::kScript &&
-      !ctx.parent_call_id.empty()) {
-    nested_hook_contexts[ctx.parent_call_id].push_back(NestedHookContextItem{
-        .call_id = std::string{call_id},
-        .is_post_tool = is_post_tool,
-        .block = context_block,
-    });
-    return;
-  }
-  hook_blocks::AppendHookTextBlock(outcome, context_block);
+void ToolPipeline::Impl::StoreNestedHookContext(std::string_view outer_call_id,
+                                                std::string_view call_id,
+                                                bool is_post_tool,
+                                                std::string raw,
+                                                std::string label) {
+  if (raw.empty()) return;
+  nested_hook_contexts[std::string{outer_call_id}].push_back(
+      NestedHookContextItem{.call_id = std::string{call_id},
+                            .is_post_tool = is_post_tool,
+                            .raw = std::move(raw),
+                            .label = std::move(label)});
 }
 
-void ToolPipeline::Impl::DrainNestedHookContexts(std::string_view outer_call_id,
-                                                 ToolOutcome& outcome) {
+std::vector<ToolPipeline::Impl::NestedHookContextItem>
+ToolPipeline::Impl::TakeNestedHookContexts(std::string_view outer_call_id) {
   const auto it = nested_hook_contexts.find(std::string{outer_call_id});
-  if (it == nested_hook_contexts.end()) return;
+  if (it == nested_hook_contexts.end()) return {};
   auto items = std::move(it->second);
   nested_hook_contexts.erase(it);
   std::stable_sort(items.begin(), items.end(),
@@ -152,11 +140,7 @@ void ToolPipeline::Impl::DrainNestedHookContexts(std::string_view outer_call_id,
                      if (a.call_id != b.call_id) return a.call_id < b.call_id;
                      return a.is_post_tool < b.is_post_tool;
                    });
-  std::string joined;
-  for (const auto& item : items) {
-    AppendHookContextPiece(joined, item.block);
-  }
-  hook_blocks::AppendHookTextBlock(outcome, joined);
+  return items;
 }
 
 pike::Task<ToolPipeline::Impl::PreToolHookGate>
@@ -244,9 +228,8 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
     co_return gate;
   }
 
-  gate.additional_context_block = pre_hook_detail::BuildPreToolContextBlock(
-      summary.outcomes, impl->config.artifacts_dir, impl->config.workspace_root,
-      ctx.bash_env.session_id);
+  gate.additional_context_raw = pre_hook_detail::BuildPreToolContextRaw(
+      summary.outcomes, &gate.hook_label);
 
   const pre_hook_detail::FoldedHookDecision fold =
       pre_hook_detail::FoldPreToolOutcomes(summary.outcomes);
@@ -281,7 +264,14 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
       gate.approval_request);
   if (fold.decision == HookDecision::kAsk) {
     gate.approval_request.hook_forced = true;
-    if (!fold.reason.empty()) gate.approval_request.reason = fold.reason;
+    if (!fold.reason.empty()) {
+      HookOutputSpillContext ask_spill{};
+      ask_spill.artifacts_dir = impl->config.artifacts_dir;
+      ask_spill.cwd = impl->config.workspace_root;
+      ask_spill.session_id = ctx.bash_env.session_id;
+      ask_spill.label = "hook_ask";
+      gate.approval_request.reason = BudgetHookText(fold.reason, ask_spill);
+    }
     if (policy_only == PolicyDisposition::kAllow) {
       gate.approval_request.proposed_session_grants.clear();
     }

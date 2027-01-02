@@ -30,14 +30,13 @@ bool HasCancelledStopOutcome(
   return false;
 }
 
-// Concatenates blocking (`deny`) reasons plus each blocking hook's budgeted
-// `additional_context` in user-then-project execution order. Non-blocking
-// outcomes (`pass`/`allow`/`ask`, including `on_error: "warn"` fail-open) do
-// not block settling and their `additional_context` is intentionally not
-// injected on `stop` so passing checks cannot inject stray context loops.
+// Concatenates raw blocking (`deny`) reasons plus each blocking hook's
+// `additional_context` in user-then-project execution order for one aggregate
+// outward budget. Non-blocking outcomes (`pass`/`allow`/`ask`, including
+// `on_error: "warn"` fail-open) do not block settling and their context is
+// intentionally not injected on `stop`.
 std::string FoldStopBlockingText(
-    const std::vector<pike::tools::HookRunOutcome>& outcomes,
-    const pike::tools::HookOutputSpillContext& spill) {
+    const std::vector<pike::tools::HookRunOutcome>& outcomes) {
   std::string combined;
   bool any_blocked = false;
   for (const auto& o : outcomes) {
@@ -45,12 +44,7 @@ std::string FoldStopBlockingText(
     any_blocked = true;
     std::string hook_text;
     pike::tools::AppendHookContextPiece(hook_text, o.reason);
-    if (!o.additional_context.empty()) {
-      pike::tools::AppendHookContextPiece(
-          hook_text,
-          pike::tools::BudgetHookAdditionalContext(
-              o.additional_context, o.additional_context_limit, spill));
-    }
+    pike::tools::AppendHookContextPiece(hook_text, o.additional_context);
     if (hook_text.empty()) hook_text = "blocked by stop hook";
     pike::tools::AppendHookContextPiece(combined, hook_text);
   }
@@ -137,13 +131,11 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
   }
   const pike::tools::HookOutputSpillContext spill =
       MakeStopSpillContext(cwd_copy, sid_copy, input.artifacts_dir);
-  std::string combined = FoldStopBlockingText(summary.outcomes, spill);
+  std::string combined = FoldStopBlockingText(summary.outcomes);
   if (combined.empty()) {
     co_return result;
   }
-  const std::string budgeted = pike::tools::BudgetHookAdditionalContext(
-      combined, kCombinedStopContextLimit, spill);
-  result.context_text = pike::tools::WrapHookContextBlock(budgeted);
+  result.context_text = pike::tools::BudgetHookContextBlock(combined, spill);
   result.blocked = !result.context_text.empty();
   co_return result;
 }

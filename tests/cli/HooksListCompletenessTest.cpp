@@ -54,7 +54,7 @@ TEST_CASE(
   "max_stop_continuations": 7,
   "sandbox": {"enabled": true, "allow_tmp": false, "writable_paths": ["/tmp/w"], "max_memory_bytes": 2048, "max_processes": 12},
   "hooks": {
-    "pre_tool_use": [{"name": "u-pre", "matcher": "read|write", "command": ["/bin/echo", "hi"], "timeout_ms": 1234, "on_error": "deny", "status_message": "checking", "additional_context_limit": 1200, "env": {"HOOK_MODE": "strict"}}],
+    "pre_tool_use": [{"name": "u-pre", "matcher": "read|write", "command": ["/bin/echo", "hi"], "timeout_ms": 1234, "on_error": "deny", "status_message": "checking", "env": {"HOOK_MODE": "strict"}}],
     "post_tool_use": [{"name": "u-post", "command": ["/bin/true"], "async": true, "on_error": "warn"}],
     "user_prompt_submit": [{"name": "u-ups", "command": ["/bin/true"], "sandbox": {"enabled": false}}],
     "pre_compact": [{"name": "u-precompact", "command": ["/bin/true"]}],
@@ -104,7 +104,6 @@ TEST_CASE(
   CHECK(FieldStr(pre[0], "on_error") == "deny");
   CHECK(pre[0].GetBool("async") == false);
   CHECK(FieldStr(pre[0], "status_message") == "checking");
-  CHECK(pre[0].GetUint64("additional_context_limit") == 1200U);
   CHECK(RequireField(pre[0], "sandbox").GetBool("enabled") == true);
   CHECK(RequireField(pre[0], "sandbox").GetUint64("max_memory_bytes") == 2048U);
   CHECK(RequireField(pre[0], "env").IsObject());
@@ -122,11 +121,11 @@ TEST_CASE(
   // Text output lists all events and fields.
   out.clear();
   REQUIRE(run({"list"}, &out, &err) == 0);
-  CheckContainsAll(out, {"pre_tool_use", "post_tool_use", "user_prompt_submit",
-                         "pre_compact", "stop", "max_stop_continuations",
-                         "project_trust_state", "async=true",
-                         "sandbox=", "additional_context_limit=", "timeout_ms=",
-                         "on_error=", "status_message: checking"});
+  CheckContainsAll(
+      out,
+      {"pre_tool_use", "post_tool_use", "user_prompt_submit", "pre_compact",
+       "stop", "max_stop_continuations", "project_trust_state", "async=true",
+       "sandbox=", "timeout_ms=", "on_error=", "status_message: checking"});
 
   // Untrusted project .pike/hooks.json skipped with diagnostic.
   IsolatedCliEnv env2;

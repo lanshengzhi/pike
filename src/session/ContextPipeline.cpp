@@ -2782,11 +2782,9 @@ void AppendAdditionalContext(
   std::string joined;
   for (const auto& o : outcomes) {
     if (o.additional_context.empty()) continue;
-    const std::string piece = pike::tools::BudgetHookAdditionalContext(
-        o.additional_context, o.additional_context_limit, spill);
-    pike::tools::AppendHookContextPiece(joined, piece);
+    pike::tools::AppendHookContextPiece(joined, o.additional_context);
   }
-  const std::string block = pike::tools::WrapHookContextBlock(joined);
+  const std::string block = pike::tools::BudgetHookContextBlock(joined, spill);
   pike::tools::AppendHookContextPiece(spec.custom_instructions, block);
 }
 

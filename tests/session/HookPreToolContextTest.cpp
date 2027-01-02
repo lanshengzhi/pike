@@ -429,7 +429,7 @@ TEST_CASE(
 
 TEST_CASE(
     "Hook pre_tool_use context: Output Spill end-to-end preview, verbatim "
-    "recovery file, and 0 disables spill") {
+    "recovery file, and small context inline") {
   using namespace hook_ctx_test;
   const std::string full_expected = std::string{"HEAD_CTX_MARK\n"} +
                                     std::string(20000, 'x') + "\nTAIL_CTX_MARK";
@@ -443,8 +443,7 @@ TEST_CASE(
         "print(json.dumps({'additional_context': ctx}))\n",
         true);
     env.WriteUserHooks({pike::test::BuildHookJsonConfig(
-        "big-ctx", py, "bash",
-        R"({"additional_context_limit":100,"timeout_ms":10000})")});
+        "big-ctx", py, "bash", R"({"timeout_ms":10000})")});
 
     env.Open(
         {.turns = {pike::test::ToolTurn({BashCall("b_spill", "echo body_out")}),
@@ -464,8 +463,8 @@ TEST_CASE(
     CHECK(r->content.find("body_out") != std::string::npos);
     CHECK(r->content.find("HEAD_CTX_MARK") != std::string::npos);
     CHECK(r->content.find("TAIL_CTX_MARK") != std::string::npos);
-    CHECK(r->content.find(std::string(2000, 'x')) == std::string::npos);
-    CHECK(r->content.size() < 5000U);
+    CHECK(r->content.find(std::string(20000, 'x')) == std::string::npos);
+    CHECK(r->content.size() < 11000U);
 
     const std::size_t bs = r->content.find("<hook_context>\n");
     REQUIRE(bs != std::string::npos);
@@ -476,9 +475,8 @@ TEST_CASE(
     if (bs != std::string::npos && be != std::string::npos) {
       const std::string block = r->content.substr(
           bs, be - bs + std::string_view{"\n</hook_context>"}.size());
-      // Budget includes the <hook_context> wrapper reserve.
-      CHECK(block.size() <= 100U * 4U);
-      CHECK((block.size() + 3U) / 4U <= 100U);
+      // Aggregate Hook text budget includes the <hook_context> wrapper.
+      CHECK(block.size() <= 10000U);
 
       const std::string needle = "full output in ";
       const std::size_t p = block.find(needle);
@@ -502,18 +500,17 @@ TEST_CASE(
     CHECK(HasContextEntry(completed[0], full_expected));
   }
 
-  SUBCASE("limit 0 disables spill and injects full 20k context inline") {
+  SUBCASE("small context stays inline without a recovery file") {
     ContextEnv env;
-    const std::string py = pike::test::WriteHookTestScript(
-        env.root.Path(), "big_ctx0.py",
-        "import json\n"
-        "ctx = 'HEAD_CTX_MARK\\n' + ('x'*20000) + '\\nTAIL_CTX_MARK'\n"
-        "print(json.dumps({'additional_context': ctx}))\n",
-        true);
+    const std::string small_ctx = "SMALL_CTX_UNCHANGED_1000";
+    const std::string py =
+        pike::test::WriteHookTestScript(env.root.Path(), "small_ctx0.py",
+                                        "import json\n"
+                                        "print(json.dumps({'additional_context'"
+                                        ": 'SMALL_CTX_UNCHANGED_1000'}))\n",
+                                        true);
     env.WriteUserHooks({pike::test::BuildHookJsonConfig(
-        "big-ctx0", py, "bash",
-        R"({"additional_context_limit":0,"timeout_ms":10000})")});
-
+        "small-ctx0", py, "bash", R"({"timeout_ms":10000})")});
     env.Open({.turns = {pike::test::ToolTurn(
                             {BashCall("b_spill0", "echo body_out")}),
                         pike::test::TextTurn("ok")}},
@@ -522,32 +519,30 @@ TEST_CASE(
     const auto* r =
         pike::test::MustHookToolRecord(env.C().Snapshot(), "b_spill0");
     if (r != nullptr) {
-      CHECK(r->content.find(full_expected) != std::string::npos);
+      CHECK(r->content.find(small_ctx) != std::string::npos);
       CHECK(r->content.find("full output in") == std::string::npos);
     }
   }
 
-  SUBCASE("each hook budgeted by its own additional_context_limit") {
+  SUBCASE("multiple hooks share one aggregate context budget") {
     ContextEnv env;
     const std::string py0 = pike::test::WriteHookTestScript(
         env.root.Path(), "perhook0.py",
         "import json\n"
-        "ctx = 'KEEP_FULL_' + ('a'*20000)\n"
+        "ctx = 'BATCH_A_HEAD_' + ('a'*20000) + '_BATCH_A_TAIL'\n"
         "print(json.dumps({'additional_context': ctx}))\n",
         true);
     const std::string py100 = pike::test::WriteHookTestScript(
         env.root.Path(), "perhook100.py",
         "import json\n"
-        "ctx = 'SPILL_ME_HEAD\\n' + ('b'*20000) + '\\nSPILL_ME_TAIL'\n"
+        "ctx = 'BATCH_B_HEAD_' + ('b'*20000) + '_BATCH_B_TAIL'\n"
         "print(json.dumps({'additional_context': ctx}))\n",
         true);
     env.WriteUserHooks(
-        {pike::test::BuildHookJsonConfig(
-             "keep-full", py0, "bash",
-             R"({"additional_context_limit":0,"timeout_ms":10000})"),
-         pike::test::BuildHookJsonConfig(
-             "spill-part", py100, "bash",
-             R"({"additional_context_limit":100,"timeout_ms":10000})")});
+        {pike::test::BuildHookJsonConfig("keep-part", py0, "bash",
+                                         R"({"timeout_ms":10000})"),
+         pike::test::BuildHookJsonConfig("spill-part", py100, "bash",
+                                         R"({"timeout_ms":10000})")});
     env.Open(
         {.turns = {pike::test::ToolTurn({BashCall("b_mix", "echo mixed_body")}),
                    pike::test::TextTurn("ok")}},
@@ -555,15 +550,15 @@ TEST_CASE(
     REQUIRE(env.SubmitSettled());
     const auto* r = pike::test::MustHookToolRecord(env.C().Snapshot(), "b_mix");
     if (r != nullptr) {
-      CAPTURE(r->content.size());
-      CHECK(r->content.find(std::string(20000, 'a')) != std::string::npos);
-      CHECK(r->content.find("SPILL_ME_HEAD") != std::string::npos);
-      CHECK(r->content.find("SPILL_ME_TAIL") != std::string::npos);
-      CHECK(r->content.find(std::string(20000, 'b')) == std::string::npos);
+      CAPTURE(r->content);
+      CHECK(r->content.size() < 11000U);
+      CHECK(r->content.find("BATCH_A_HEAD_") != std::string::npos);
+      CHECK(r->content.find("_BATCH_B_TAIL") != std::string::npos);
+      CHECK(r->content.find("full output in ") != std::string::npos);
     }
   }
 
-  SUBCASE("small context under default 2500 limit unchanged") {
+  SUBCASE("small context under aggregate limit unchanged") {
     ContextEnv env;
     const std::string s = pike::test::WriteHookTestScript(
         env.root.Path(), "small_ctx.sh",
@@ -652,4 +647,91 @@ TEST_CASE(
     }
   }
   CHECK(adjacency_verified);
+}
+
+TEST_CASE(
+    "Hook pre_tool_use context: batch total budget spills combined context "
+    "across matching hooks") {
+  using namespace hook_ctx_test;
+  ContextEnv env;
+  std::vector<std::string> hooks;
+  for (int i = 0; i < 3; ++i) {
+    const std::string name = "batch_ctx_" + std::to_string(i) + ".py";
+    const std::string script = pike::test::WriteHookTestScript(
+        env.root.Path(), name,
+        "import json\n"
+        "print(json.dumps({'additional_context': 'HEAD_" +
+            std::to_string(i) + "_' + 'a' * 4000 + '_TAIL_" +
+            std::to_string(i) + "'}))\n",
+        true);
+    hooks.push_back(pike::test::BuildHookJsonConfig(
+        "batch-hook-" + std::to_string(i), script, "bash"));
+  }
+  env.WriteUserHooks(hooks);
+  env.Open({.turns = {pike::test::ToolTurn(
+                          {BashCall("b_batch_ctx", "echo batch_body")}),
+                      pike::test::TextTurn("ok")}},
+           ExecutionPolicy::FullAccess(), true);
+  REQUIRE(env.SubmitSettled());
+  const auto* r =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "b_batch_ctx");
+  REQUIRE(r != nullptr);
+  CAPTURE(r->content);
+  CHECK(r->success);
+  CHECK(r->content.find("batch_body") != std::string::npos);
+
+  const std::size_t block_pos = r->content.find("<hook_context>");
+  REQUIRE(block_pos != std::string::npos);
+  CHECK(r->content.size() - block_pos <= 10000U);
+
+  const std::string anchor = "bytes omitted; full output in ";
+  const std::size_t p = r->content.find(anchor);
+  REQUIRE(p != std::string::npos);
+  const std::size_t start = p + anchor.size();
+  const std::size_t end = r->content.find(']', start);
+  REQUIRE(end != std::string::npos);
+  const std::string spill_path = r->content.substr(start, end - start);
+  CHECK(pike::test::HookFileExists(spill_path));
+  const std::string spilled = ReadFileOrEmpty(spill_path);
+  CHECK(spilled.size() > 11000U);
+  for (int i = 0; i < 3; ++i) {
+    CHECK(spilled.find("HEAD_" + std::to_string(i) + "_") != std::string::npos);
+    CHECK(spilled.find("_TAIL_" + std::to_string(i)) != std::string::npos);
+  }
+  CHECK(r->content.find("HEAD_0_") != std::string::npos);
+  CHECK(r->content.find("_TAIL_2") != std::string::npos);
+}
+
+TEST_CASE(
+    "Hook pre_tool_use context: small batch stays unchanged without a spill") {
+  using namespace hook_ctx_test;
+  ContextEnv env;
+  const std::string script = pike::test::WriteHookTestScript(
+      env.root.Path(), "small_batch_ctx.py",
+      "import json\n"
+      "print(json.dumps({'additional_context': 'SMALL_BATCH_CTX_1'}))\n",
+      true);
+  const std::string script2 = pike::test::WriteHookTestScript(
+      env.root.Path(), "small_batch_ctx2.py",
+      "import json\n"
+      "print(json.dumps({'additional_context': 'SMALL_BATCH_CTX_2'}))\n",
+      true);
+  env.WriteUserHooks(
+      {pike::test::BuildHookJsonConfig("small-1", script, "bash"),
+       pike::test::BuildHookJsonConfig("small-2", script2, "bash")});
+  env.Open({.turns = {pike::test::ToolTurn(
+                          {BashCall("b_small_batch", "echo small_body")}),
+                      pike::test::TextTurn("ok")}},
+           ExecutionPolicy::FullAccess(), true);
+  REQUIRE(env.SubmitSettled());
+  const auto* r =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "b_small_batch");
+  REQUIRE(r != nullptr);
+  CAPTURE(r->content);
+  CHECK(r->success);
+  CHECK(r->content.find("small_body") != std::string::npos);
+  CHECK(r->content.find("SMALL_BATCH_CTX_1") != std::string::npos);
+  CHECK(r->content.find("SMALL_BATCH_CTX_2") != std::string::npos);
+  CHECK(r->content.find("bytes omitted") == std::string::npos);
+  CHECK(r->content.find("full output in") == std::string::npos);
 }

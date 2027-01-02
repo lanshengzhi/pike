@@ -525,8 +525,7 @@ TEST_CASE("Host Hook context spills use Pike-generated exclusive names") {
   pike::test::WriteFile(
       hooks_json,
       R"({"hooks":{"post_tool_use":[{"name":"ctx-hook","command":["python3",)" +
-          pike::json::QuoteString(hook_py) +
-          R"(],"matcher":"bash","additional_context_limit":80}]}})");
+          pike::json::QuoteString(hook_py) + R"(],"matcher":"bash"}]}})");
 
   TempDir scripts;
   WriteTurns(scripts.Path(), std::vector<std::string>{

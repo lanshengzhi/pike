@@ -51,16 +51,14 @@ UserPromptHookFold FoldUserPromptSubmitOutcomes(
       fold.denied = true;
       fold.reason = o.reason.empty()
                         ? std::string{"blocked by user_prompt_submit hook"}
-                        : o.reason;
+                        : pike::tools::BudgetHookText(o.reason, base_spill);
       fold.context_block.clear();
       return fold;
     }
     if (o.additional_context.empty()) continue;
-    const std::string budgeted = pike::tools::BudgetHookAdditionalContext(
-        o.additional_context, o.additional_context_limit, base_spill);
-    pike::tools::AppendHookContextPiece(joined, budgeted);
+    pike::tools::AppendHookContextPiece(joined, o.additional_context);
   }
-  fold.context_block = pike::tools::WrapHookContextBlock(joined);
+  fold.context_block = pike::tools::BudgetHookContextBlock(joined, base_spill);
   return fold;
 }
 

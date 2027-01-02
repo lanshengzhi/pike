@@ -2,6 +2,7 @@
 
 #include "BashSpill.hpp"
 #include "ExecutionPolicyInternal.hpp"
+#include "HookOutcomeBlocks.hpp"
 #include "ToolPipelineImpl.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
@@ -493,15 +494,16 @@ pike::Task<ToolOutcome> RunBashForScript(pike::WeakHandle<ImplT> owner,
 template <typename ImplT>
 pike::Task<detail::CallResult> RunBodyAndPostToolHooks(
     pike::WeakHandle<ImplT> owner, detail::ValidatedCall call,
-    detail::CallContext ctx, pike::CancelToken token) {
+    detail::CallContext ctx, pike::CancelToken token,
+    hook_blocks::HookTextBatch* hook_batch) {
   const bool for_script = ctx.result_for == detail::ResultFor::kScript;
   const bool has_output_schema = HasOutputSchema(call);
   const auto route = RouteFor(call, ctx.result_for);
   std::vector<std::string> deferred_observed{};
   ToolOutcome outcome =
       co_await ImplT::RunToolBody(owner, call, ctx, token, &deferred_observed);
-  outcome = co_await ImplT::RunPostToolUseHooks(owner, call, ctx, route,
-                                                std::move(outcome), token);
+  outcome = co_await ImplT::RunPostToolUseHooks(
+      owner, call, ctx, route, std::move(outcome), token, hook_batch);
   // Write-tool File Identity snapshots refresh after `post_tool_use` (owner
   // liveness re-checked after the hook suspension) so in-place formatters
   // never trigger false external-modification rejections on later edits.
@@ -1357,23 +1359,39 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
       ToolEffect::kNotStarted);
 }
 
-pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
-    pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
-    detail::CallContext ctx, pike::CancelToken token) {
-  const bool for_script = ctx.result_for == detail::ResultFor::kScript;
-  bool arguments_rewritten = false;
-  std::string hook_context_block{};
-  auto finish = [&](ToolOutcome out) {
+struct CallHookState {
+  bool arguments_rewritten{false};
+  bool nested_script{false};
+  hook_blocks::HookTextBatch batch{};
+  std::string pre_context_raw{};
+  std::string pre_hook_label{};
+  HookOutputSpillContext spill{};
+
+  detail::CallResult Finish(ToolOutcome out,
+                            const detail::ValidatedCall& call) {
     if ((arguments_rewritten || call.is_unwrapped_tool_call) &&
         !out.resolved_arguments_json.has_value()) {
       out.resolved_arguments_json = call.request.arguments;
     }
     detail::CallResult res{.outcome = std::move(out)};
-    if (Impl* cur = owner.Get(); cur != nullptr) {
-      cur->ApplyToolHookContext(ctx, call.request.id, /*is_post_tool=*/false,
-                                hook_context_block, res.outcome);
+    if (nested_script) return res;
+    if (!pre_context_raw.empty()) {
+      batch.AddSegment(std::move(pre_context_raw), std::move(pre_hook_label));
     }
+    if (!batch.Empty()) batch.Apply(res.outcome, spill);
     return res;
+  }
+};
+
+pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
+    pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
+    detail::CallContext ctx, pike::CancelToken token) {
+  const bool for_script = ctx.result_for == detail::ResultFor::kScript;
+  CallHookState hooks{};
+  hooks.nested_script = for_script && !ctx.parent_call_id.empty();
+  hooks.spill.session_id = ctx.bash_env.session_id;
+  auto finish = [&](ToolOutcome out) {
+    return hooks.Finish(std::move(out), call);
   };
   // A script's calls are reported as progress of the script itself.
   auto notify = [&](ExecutionPhase phase) {
@@ -1387,6 +1405,8 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
   if (impl == nullptr || token.IsCancelled()) {
     co_return finish(NotStartedCancelledOutcome(call.request));
   }
+  hooks.spill.artifacts_dir = impl->config.artifacts_dir;
+  hooks.spill.cwd = impl->config.workspace_root;
   const auto route = RouteFor(call, ctx.result_for);
   // A queued call has not been approved yet. Revalidate a refreshed definition
   // before authorization, without upgrading a concurrent read to a write.
@@ -1434,11 +1454,20 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
     }
     if (hook_gate.arguments_rewritten) {
       call = std::move(hook_gate.call);
-      arguments_rewritten = true;
+      hooks.arguments_rewritten = true;
     }
-    hook_context_block = std::move(hook_gate.additional_context_block);
+    hooks.pre_context_raw = std::move(hook_gate.additional_context_raw);
+    hooks.pre_hook_label = std::move(hook_gate.hook_label);
+    if (hooks.nested_script && !hooks.pre_context_raw.empty()) {
+      impl->StoreNestedHookContext(ctx.parent_call_id, call.request.id,
+                                   /*is_post_tool=*/false,
+                                   std::move(hooks.pre_context_raw),
+                                   std::move(hooks.pre_hook_label));
+    }
     if (hook_gate.early_outcome.has_value()) {
-      co_return finish(std::move(*hook_gate.early_outcome));
+      ToolOutcome denied = std::move(*hook_gate.early_outcome);
+      if (!hooks.nested_script) hooks.batch.SetReplacement(denied.content);
+      co_return finish(std::move(denied));
     }
   }
 
@@ -1484,8 +1513,9 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
                  gate.kind == GateOutcomeKind::kCancelled) {
         outcome = NotStartedCancelledOutcome(call.request);
       } else {
-        detail::CallResult body_res =
-            co_await RunBodyAndPostToolHooks(owner, call, ctx, token);
+        detail::CallResult body_res = co_await RunBodyAndPostToolHooks(
+            owner, call, ctx, token,
+            hooks.nested_script ? nullptr : &hooks.batch);
         outcome = std::move(body_res.outcome);
         script_json = std::move(body_res.script_json);
       }
@@ -1500,7 +1530,12 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
       break;
   }
   if (Impl* cur = owner.Get(); cur != nullptr) {
-    cur->DrainNestedHookContexts(call.request.id, outcome);
+    auto items = cur->TakeNestedHookContexts(call.request.id);
+    if (!hooks.nested_script) {
+      for (auto& item : items) {
+        hooks.batch.AddSegment(std::move(item.raw), std::move(item.label));
+      }
+    }
   }
   notify(ExecutionPhase::kFinished);
   detail::CallResult result = finish(std::move(outcome));
@@ -1508,5 +1543,4 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
   result.decline_feedback = std::move(decline_feedback);
   co_return result;
 }
-
 }  // namespace pike::tools
