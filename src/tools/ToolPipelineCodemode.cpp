@@ -1877,6 +1877,9 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
   if (auto provider = pending_namespaces_provider) {
     pending_ns = provider();
     if (!weak.Alive()) return {};
+    std::erase_if(pending_ns, [&](const auto& ns) {
+      return !selection.MaySelectMcpNamespace(ns);
+    });
   }
   return codemode::NestedCallHost{
       .callable_tools = std::move(entries),

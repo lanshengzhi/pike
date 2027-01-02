@@ -604,8 +604,8 @@ bool ToolPipeline::CanReachTool(std::string_view name) const {
   if (!tool) return false;
   const auto& selection = impl_->selection;
   return selection.CanDeclareDirectly(name, tool->exposure) ||
-         (selection.Active("codemode") &&
-          selection.Check(name, tool->exposure, detail::CallRoute::kScript)) ||
+         selection.Check(name, tool->exposure, detail::CallRoute::kScript) ||
+         selection.Check(name, tool->exposure, detail::CallRoute::kToolCall) ||
          (selection.Active("tool_search") && selection.Searchable(*tool));
 }
 void ToolPipeline::SuspendTool(std::string_view name) {
@@ -647,6 +647,9 @@ bool ToolPipeline::UnregisterTool(std::string_view name) {
 bool ToolPipeline::UpdateToolExposure(std::string_view name,
                                       ToolExposure exposure) {
   return impl_->selection.Update(name, exposure);
+}
+bool ToolPipeline::MaySelectMcpNamespace(std::string_view server) const {
+  return impl_->selection.MaySelectMcpNamespace(server);
 }
 bool ToolPipeline::MayDeclareMcpTools(const McpServerDefinition& server) const {
   return impl_->selection.MayDeclareMcpTools(server);

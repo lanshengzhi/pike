@@ -941,13 +941,16 @@ struct McpHost::Impl {
                : nullptr;
   }
 
-  [[nodiscard]] static IndirectExposureFlags InspectIndirectExposures(
-      const ServerEntry& e, bool connected) noexcept {
+  [[nodiscard]] IndirectExposureFlags InspectIndirectExposures(
+      const ServerEntry& e, bool connected) const {
     IndirectExposureFlags flags{};
-    if (connected && e.client != nullptr && !e.client->Tools().empty()) {
-      for (const McpToolDescriptor& tool : e.client->Tools()) {
+    if (connected && e.client != nullptr) {
+      const auto& tools = e.client->Tools();
+      for (std::size_t i = 0; i < tools.size() && i < e.registered_tools.size();
+           ++i) {
+        if (!pipeline->HasTool(e.registered_tools[i])) continue;
         const ToolExposure exp = ResolveMcpToolExposure(
-            e.def.exposure, e.def.tool_exposure, tool.name);
+            e.def.exposure, e.def.tool_exposure, tools[i].name);
         if (exp == ToolExposure::kCodemode) flags.has_codemode = true;
         if (exp == ToolExposure::kDeferred) flags.has_deferred = true;
       }
@@ -1013,6 +1016,9 @@ struct McpHost::Impl {
 
       // A reconnecting server is listed as before until it settles.
       const ServerListing* replaced = ReplacedListing(e);
+      if (connecting && !replaced &&
+          !pipeline->MaySelectMcpNamespace(e.def.Name()))
+        continue;
       const IndirectExposureFlags flags =
           replaced ? replaced->exposures
                    : InspectIndirectExposures(e, connected);
@@ -1605,15 +1611,6 @@ struct McpHost::Impl {
         resource_sources.push_back(e.client.get());
         if (ExposureRank(e.def.exposure) > ExposureRank(widest)) {
           widest = e.def.exposure;
-        }
-      }
-      for (const McpToolDescriptor& tool : e.client->Tools()) {
-        const ToolExposure resolved_exp = ResolveMcpToolExposure(
-            e.def.exposure, e.def.tool_exposure, tool.name);
-        if (resolved_exp == ToolExposure::kDeferred) {
-          has_deferred = true;
-        } else if (e.def.enabled && resolved_exp == ToolExposure::kCodemode) {
-          has_codemode = true;
         }
       }
     }

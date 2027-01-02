@@ -324,6 +324,59 @@ TEST_CASE("Tool routes: edit_many combines rules and checks per file") {
   }
 }
 
+TEST_CASE("Tool Selection applies minus modifiers to script-only tools") {
+  using Names = std::vector<std::string>;
+  ToolHarness h{
+      {.selection = {.no_tools = true,
+                     .cli_tools = Names{"+codemode", "+write", "+read",
+                                        "-edit_many", "-read_many"}}}};
+  h.Write("a.txt", "alpha");
+  CHECK_FALSE(
+      h.Code(R"(return await tools.read_many({paths:["a.txt"]});)").success);
+  CHECK_FALSE(
+      h.Code(
+           R"(return await tools.edit_many({files:[{path:"b.txt",content:"new"}]});)")
+          .success);
+  CHECK_FALSE(std::filesystem::exists(h.Path("b.txt")));
+  CHECK(h.Code(R"(return await tools.write({path:"b.txt",content:"new"});)")
+            .success);
+}
+
+TEST_CASE("Tool Selection rechecks edit_many operations after approval") {
+  using Names = std::vector<std::string>;
+  ToolHarness h{{.selection = {.settings_default_tools =
+                                   Names{"codemode", "edit", "write"}},
+                 .execution_policy = ExecutionPolicy::ApprovalRequired()}};
+  std::vector<ToolApprovalRequest> prompts;
+  h.pipeline.SetApprovalHandler(AcceptingHandler(prompts, [&] {
+    h.pipeline.ReloadDefaultTools(Names{"codemode", "edit"});
+    h.pipeline.ResetToolSelection();
+  }));
+  const auto result = h.Code(
+      R"(return await tools.edit_many({files:[{path:"b.txt",content:"new"}]});)");
+  REQUIRE(prompts.size() == 1U);
+  CHECK_FALSE(result.success);
+  CHECK_FALSE(std::filesystem::exists(h.Path("b.txt")));
+}
+
+TEST_CASE("Tool Selection checks each operation in edit_many before writing") {
+  using Names = std::vector<std::string>;
+  ToolHarness writes{{.selection = {.cli_tools = Names{"codemode", "write"}}}};
+  writes.Write("a.txt", "alpha\n");
+  const auto mixed = writes.Code(
+      R"(return await tools.edit_many({files:[{path:"b.txt",content:"new"},)"
+      R"({path:"a.txt",edits:[{old_text:"alpha",new_text:"A"}]}]});)");
+  CHECK_FALSE(mixed.success);
+  CHECK_FALSE(std::filesystem::exists(writes.Path("b.txt")));
+  CHECK(writes.ReadDisk("a.txt") == "alpha\n");
+  REQUIRE(
+      writes
+          .Code(
+              R"(return await tools.edit_many({files:[{path:"b.txt",content:"new"}]});)")
+          .success);
+  CHECK(writes.ReadDisk("b.txt") == "new");
+}
+
 TEST_CASE("Tool routes: edit_many without write runs only edits") {
   auto cfg = AllRoutesConfig();
   cfg.selection.exclude_tools = {"write"};
@@ -560,6 +613,30 @@ struct SlowServer {
 };
 
 }  // namespace
+
+TEST_CASE("Tool Selection skips waits for unselected targets") {
+  using Names = std::vector<std::string>;
+  SlowServer server;
+  ToolHarness h{
+      {.selection = {.cli_tools = Names{"tool_call", "tool_search"}}}};
+  server.Attach(h);
+  const std::vector<ToolCallRequest> calls{
+      {.id = "call",
+       .name = "tool_call",
+       .arguments = R"({"name":"mcp__slow__ping","arguments":{}})"},
+      {.id = "search",
+       .name = "tool_search",
+       .arguments = R"({"query":"ping"})"}};
+  std::vector<ToolOutcome> outcomes;
+  const auto batch = h.pipeline.StartBatch(
+      calls, [&](auto out) { outcomes = std::move(out); });
+  CHECK(server.waiters.empty());
+  server.Settle(false);
+  REQUIRE(h.loop.RunUntil(batch, EventLoop::Now() + std::chrono::seconds{5}));
+  REQUIRE(outcomes.size() == 2U);
+  CheckFail(outcomes[0], ErrorCode::kToolValidationFailed);
+  CHECK(outcomes[1].success);
+}
 
 TEST_CASE("Tool routes: dynamic tool arguments are checked before the call") {
   for (const Route route : kSingleCallRoutes) {

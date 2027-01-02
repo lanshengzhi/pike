@@ -464,6 +464,8 @@ class ToolPipeline {
   std::size_t CancelActive();
 
  private:
+  friend class McpHost;
+  [[nodiscard]] bool MaySelectMcpNamespace(std::string_view server) const;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

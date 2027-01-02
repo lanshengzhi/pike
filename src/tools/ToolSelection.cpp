@@ -61,9 +61,20 @@ using Names = ToolSelection::Names;
 bool Contains(const Names& names, std::string_view name) {
   return std::ranges::find(names, name) != names.end();
 }
-bool MatchesAny(const Names& patterns, std::string_view name) {
-  return std::ranges::any_of(
-      patterns, [&](const auto& p) { return MatchesToolPattern(p, name); });
+bool IsServicePattern(std::string_view pattern) {
+  constexpr std::string_view kPrefix = "mcp__";
+  constexpr std::string_view kSuffix = "__*";
+  return pattern.starts_with(kPrefix) && pattern.ends_with(kSuffix) &&
+         pattern.size() > kPrefix.size() + kSuffix.size() &&
+         pattern.find('*') == pattern.size() - 1;
+}
+bool MatchesAny(const Names& patterns, std::string_view name,
+                const DynamicTool* tool = nullptr) {
+  return std::ranges::any_of(patterns, [&](const auto& pattern) {
+    if (tool && tool->mcp_server && IsServicePattern(pattern))
+      return pattern == McpNamespace(*tool->mcp_server) + "__*";
+    return MatchesToolPattern(pattern, name);
+  });
 }
 bool Indirect(ToolExposure e) {
   return e == ToolExposure::kDeferred || e == ToolExposure::kCodemode;
@@ -93,10 +104,6 @@ ToolSelection::ToolSelection(ToolSelectionOptions options, CodemodeMode mode)
   explicit_additions_ =
       options_.cli_tools ? config::ApplyToolModifiers({}, *options_.cli_tools)
                          : Names{};
-  filter_mcp_ = allow_ && (allow_->empty() ||
-                           std::ranges::any_of(*allow_, [](const auto& e) {
-                             return e.starts_with("mcp__");
-                           }));
   Reset();
 }
 void ToolSelection::Reset() {
@@ -108,7 +115,7 @@ void ToolSelection::Reset() {
   Activate(Defaults());
 }
 bool ToolSelection::Matches(std::string_view name) const {
-  return !allow_ || MatchesAny(*allow_, name);
+  return !allow_ || MatchesAny(*allow_, name, Find(name));
 }
 bool ToolSelection::MayDeclareMcpTools(
     const McpServerDefinition& server) const {
@@ -145,39 +152,62 @@ bool ToolSelection::MayDeclareMcpTools(
     }
   }
   if (!open_ended) return false;
+  if (MayMatchNamespacePattern(prefix)) return true;
+  if (!allow_) return false;
+  for (const auto& entry : *allow_)
+    if (!entry.contains('*') && selected(entry, false)) return true;
+  return server.exposure == ToolExposure::kDirect && MaySelectMcpResources();
+}
+bool ToolSelection::MaySelectMcpResources() const {
+  return Registered("list_mcp_resources") ||
+         Registered("list_mcp_resource_templates") ||
+         Registered("read_mcp_resource");
+}
+bool ToolSelection::MaySelectMcpNamespace(std::string_view server) const {
+  const auto prefix = McpNamespace(server) + "__";
+  if (MayMatchNamespacePattern(prefix)) return true;
+  return allow_ && std::ranges::any_of(*allow_, [&](const auto& name) {
+           return !name.contains('*') && name.starts_with(prefix) &&
+                  Registered(name);
+         });
+}
+bool ToolSelection::MayMatchNamespacePattern(std::string_view prefix) const {
   if (std::ranges::any_of(options_.exclude_tools, [&](const auto& p) {
+        if (IsServicePattern(p)) return p == std::string{prefix} + "*";
         return p.ends_with('*') && MatchesToolPattern(p, prefix);
       }))
     return false;
   if (!allow_) return true;
   return std::ranges::any_of(*allow_, [&](const auto& p) {
-    if (!p.contains('*')) return selected(p, false);
+    if (!p.contains('*')) return false;
     const auto literal = std::string_view{p}.substr(0, p.find('*'));
-    return literal.starts_with(prefix) || prefix.starts_with(literal) ||
-           (server.exposure == ToolExposure::kDirect &&
-            (MatchesToolPattern(p, "list_mcp_resources") ||
-             MatchesToolPattern(p, "list_mcp_resource_templates") ||
-             MatchesToolPattern(p, "read_mcp_resource")));
+    if (IsServicePattern(p)) return literal == prefix;
+    return literal.starts_with(prefix) || prefix.starts_with(literal);
   });
 }
 bool ToolSelection::Excluded(std::string_view name) const {
-  return MatchesAny(options_.exclude_tools, name);
+  return MatchesAny(options_.exclude_tools, name, Find(name)) ||
+         (options_.cli_tools && !Modified(*options_.cli_tools, name, true));
 }
 bool ToolSelection::Registered(std::string_view name) const {
-  return !Excluded(name) &&
-         (Matches(name) || (!filter_mcp_ && IsMcpToolName(name)));
+  if (Excluded(name) || !Matches(name)) return false;
+  if (allow_ || !options_.settings_default_tools || FindTool(name) ||
+      Contains(explicit_additions_, name))
+    return true;
+  // Settings supply built-in defaults. Dynamic tools arrive later, so apply
+  // their name modifiers here, including to deferred tools and promotions.
+  return Modified(*options_.settings_default_tools, name, true);
 }
 bool ToolSelection::Eligible(std::string_view name,
                              ToolExposure exposure) const {
-  return exposure != ToolExposure::kHidden && Registered(name) &&
-         (Matches(name) || (Indirect(exposure) && Registered("tool_search")));
+  return exposure != ToolExposure::kHidden && Registered(name);
 }
 bool ToolSelection::Active(std::string_view name) const {
   return Contains(active_, name);
 }
 bool ToolSelection::CanDeclareDirectly(std::string_view name,
                                        ToolExposure exposure) const {
-  return Active(name) &&
+  return Eligible(name, exposure) && Active(name) &&
          (exposure == ToolExposure::kModelOnly || !ScriptOnlyMode());
 }
 bool ToolSelection::Searchable(const DynamicTool& tool) const {
@@ -207,6 +237,8 @@ Status ToolSelection::Check(std::string_view name, ToolExposure exposure,
     if (message.size() == no_hint) message += ". No call route is available";
     return fail(message);
   }
+  const auto entry = route == CallRoute::kToolCall ? "tool_call" : "codemode";
+  if (!Active(entry)) return fail("requires an active " + std::string{entry});
   if (exposure == ToolExposure::kModelOnly)
     return fail(route == CallRoute::kToolCall
                     ? "is model-only and cannot be invoked via tool_call"
@@ -225,14 +257,8 @@ std::shared_ptr<const DynamicTool> ToolSelection::Pin(
 }
 bool ToolSelection::DefaultDynamic(std::string_view name,
                                    ToolExposure exposure) const {
-  if (!Eligible(name, exposure)) return false;
-  if (Indirect(exposure)) return Contains(explicit_additions_, name);
-  bool enabled = true;
-  if (!allow_ && options_.settings_default_tools)
-    enabled = Modified(*options_.settings_default_tools, name, enabled);
-  if (!allow_ && options_.cli_tools)
-    enabled = Modified(*options_.cli_tools, name, enabled);
-  return enabled;
+  return Eligible(name, exposure) &&
+         (!Indirect(exposure) || Contains(explicit_additions_, name));
 }
 Names ToolSelection::Defaults() const {
   Names names;
@@ -259,6 +285,10 @@ Names ToolSelection::Defaults() const {
 void ToolSelection::Reload(std::optional<Names> defaults) {
   const auto old = Defaults();
   options_.settings_default_tools = std::move(defaults);
+  std::erase_if(pending_promotions_,
+                [&](const auto& n) { return !Registered(n); });
+  for (const auto& tool : catalog_)
+    if (!Registered(tool->schema.name)) Deactivate(tool->schema.name);
   auto added = Defaults();
   std::erase_if(added, [&](const auto& n) { return Contains(old, n); });
   Activate(added);
@@ -314,8 +344,7 @@ void ToolSelection::Restore(const ToolSelectionState& state) {
   for (const auto& n : state.active) {
     if (!Registered(n)) continue;
     const bool promoted =
-        Contains(state.promoted, n) && Eligible(n, ToolExposure::kDeferred) &&
-        (!options_.cli_tools || Modified(*options_.cli_tools, n, true));
+        Contains(state.promoted, n) && Eligible(n, ToolExposure::kDeferred);
     if (!FindTool(n) && !Find(n)) {
       positions_.try_emplace(n, next_position_++);
       if (promoted) pending_promotions_.push_back(n);

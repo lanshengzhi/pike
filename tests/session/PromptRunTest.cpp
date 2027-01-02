@@ -319,8 +319,9 @@ TEST_CASE(
     };
     const ToolPipeline::Config order_config{
         .workspace_root = ws.Path(),
-        .selection = {.cli_tools = std::vector<std::string>{"read", "bash",
-                                                            "tool_search"}}};
+        .selection = {
+            .cli_tools = std::vector<std::string>{
+                "read", "bash", "tool_search", "mcp__t3-code__lookup_order"}}};
     ToolPipeline pipe{loop, order_config};
     REQUIRE(pipe.RegisterTool(mk_ord()).has_value());
     auto rt = ModelRuntime::CreateMock(

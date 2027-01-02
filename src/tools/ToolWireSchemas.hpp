@@ -140,6 +140,9 @@ struct EditManyFileEntry {
   std::string path{};
   std::vector<EditPair> edits{};
   std::optional<std::string> content{};
+  [[nodiscard]] std::string_view Operation() const {
+    return content ? "write" : "edit";
+  }
 };
 
 struct EditManyArgs {

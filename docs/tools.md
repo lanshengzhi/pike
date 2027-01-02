@@ -6,7 +6,7 @@ Start with `pike --tools read,grep` to offer only those built-ins, or `pike --to
 
 - `--no-tools` starts empty before applying explicit additions.
 - `--no-builtin-tools` skips the built-in defaults and keeps dynamic tools such as MCP tools eligible.
-- `--exclude-tools` excludes names across routes. Use it when a tool must also be unavailable through helpers.
+- `--exclude-tools` excludes names across routes, including names matched by a pattern.
 - Set `default_tools` in [configuration](configuration.md) to choose a starting list or apply ordered modifiers.
 
 Tool Selection affects declarations and access through helpers. Execution Policy governs an operation at dispatch. Pike starts local headless runs with full access by default. An approval can cover a single call or grant a scope for the session. Inspect the requested operation and its targets before granting access. Recheck grants when the workspace or an MCP service changes. Project Trust controls which project resources Pike loads. None of these controls confines a shell or an external service at the OS level. Each tool result records a typed `effect` (`not_started`, `definitely_no_effect`, `took_effect` or `unknown`) from actual execution state rather than result text.
@@ -32,7 +32,11 @@ Use the server's exposure setting to choose how its tools reach the model.
 | `deferred` | Discover tools with `tool_search`. Eligible results become available for direct calls on the next inference. |
 | `hidden` | Keep the tools out of model use. |
 
-To restrict discovery to one server, use `pike --tools 'read,tool_search,mcp__docs__*'`. Omitting all `mcp__` entries can still leave indirect calls through selected helpers. An exact addition such as `--tools +mcp__docs__lookup` takes effect when the tool registers, including a deferred one. Hidden tools and explicit exclusions take precedence. On resume, Pike reapplies the current built-in selection and restores eligible MCP promotions in recorded order.
+A fixed `--tools` list limits direct calls, discovery, promotion and calls through helpers. Select both the entry and its target. For example, `pike --tools codemode,read` lets a script read files. `pike --tools tool_call,mcp__docs__lookup` lets the wrapper invoke the selected MCP tool by name. A service can still connect with an empty selection. Use `--no-mcp` to disable MCP loading.
+
+To restrict discovery to one server, use `pike --tools 'read,tool_search,mcp__docs__*'`. An exact addition such as `--tools +mcp__docs__lookup` takes effect when the tool registers, including a deferred one. Hidden tools and explicit exclusions take precedence. On resume, Pike reapplies the current built-in selection and restores eligible MCP promotions in recorded order.
+
+Select resource helpers by their own names. For example, `pike --tools codemode,read_mcp_resource` lets a script request a resource from a visible service.
 
 `list_mcp_resources` and `list_mcp_resource_templates` report each queried server in name order. The structured `servers` array gives the `server`, its `status` (`ok` or `error`) and any `error` or `nextCursor`. A partial list includes the available records and the failures. If every server fails, the tool fails and an awaited Codemode call throws. To continue, pass the corresponding `server` and `cursor` together. A single-server result also includes `nextCursor` at the top level.
 
@@ -50,7 +54,7 @@ A script's public error diagnostic in its tool result is limited to 4 KiB (4096 
 
 A Script Execution may receive at most 64 MiB cumulative logical results from nested tool calls and discovery replies, counting JSON structure and UTF-8 bytes. A plain-text result that would exceed that batch allowance is replaced by a bounded omission summary naming its Output Spill file, which holds the full text; a structured JSON result is never cut mid-value and fails delivery as a catchable script error with the same summary and recovery path. The tool's effect is still reported independently of result delivery. Small batches keep their full results unchanged.
 
-`tools.edit_many` validates every target before the first write, so a planning failure changes nothing. If publishing a later file fails, `edit_many` stops without compensating rollback and reports written, unwritten and unknown files.
+`tools.read_many` requires `read`. `tools.edit_many` requires `edit` for each entry with `edits` and `write` for each entry with `content`. Pike checks the whole selection and validates every target before the first write, so a planning failure changes nothing. If publishing a later file fails, `edit_many` stops without compensating rollback and reports written, unwritten and unknown files.
 
 Use `pike hooks list` to inspect Lifecycle Hooks. `--hooks /absolute/path/to/hooks.json` replaces discovery for a run. `--no-hooks` disables Hooks. Treat Hook programs as trusted code. They can inspect or change inputs and results. See [Lifecycle Hooks](adr/0013-lifecycle-hooks.md) for ordering and failure behavior, and the [Host Protocol](host-protocol.md) for handling approvals, MCP questions and credential renewal.
 

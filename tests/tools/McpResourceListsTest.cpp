@@ -29,6 +29,24 @@ struct ResourceLists {
 };
 }  // namespace
 
+TEST_CASE(
+    "Tool Selection waits for selected resource helpers during discovery") {
+  ToolHarness h{{.selection = {.cli_tools = std::vector<std::string>{
+                                   "tool_search", "read_mcp_resource"}}}};
+  auto host = McpHost::Create(h.loop, h.pipeline);
+  auto startup = host.StartInitialServers(
+      {.servers = {MakeFakeStdioMcpServer("docs", "resources",
+                                          ToolExposure::kDeferred)}},
+      [](Status) {});
+  const auto result = h.Call("tool_search", R"({"query":"read_mcp_resource"})");
+  REQUIRE(result.success);
+  CheckHas(result.content, "read_mcp_resource");
+  CHECK(h.HasActive("read_mcp_resource"));
+  REQUIRE(
+      h.loop.RunUntil(startup.op, EventLoop::Now() + std::chrono::seconds{5})
+          .has_value());
+}
+
 TEST_CASE("MCP resource lists fail when every service fails") {
   ResourceLists lists;
   SUBCASE("stdio") { lists.AddStdio("local", "list-error"); }
