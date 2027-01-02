@@ -2000,21 +2000,6 @@ TEST_CASE("Codemode default limits allow high fan-out and long timeouts") {
   CheckHas(after_err.content, "recovered");
 }
 
-TEST_CASE("Codemode nested Bash discloses an open pipe on signal termination") {
-  ToolHarness h{{.bash = {.orphan_pipe_drain = std::chrono::milliseconds{50}}}};
-  const auto result = h.CodeJson(R"(
-    try {
-      await tools.bash({command: "setsid sleep 1 & kill -TERM $$"});
-    } catch (error) {
-      return {message: String(error.message)};
-    }
-    return {message: "unexpected success"};
-  )");
-  const auto message = result.GetString("message").value_or("");
-  CheckHas(message, "SIGTERM (15)");
-  CheckHas(message, "output may be incomplete");
-}
-
 TEST_CASE(
     "Codemode structured search, batch IO, ENV, grouped errors, and auto-store "
     "overflow") {

@@ -1339,7 +1339,6 @@ void WritePatchFields(pike::json::Writer& w,
   w.Field("stream", host_detail::ReadToolStreamName(p.stream));
   w.Field("text", p.text);
 }
-
 void WriteUserBashResult(pike::json::Writer& w,
                          const pike::session::UserBashRecord& record) {
   w.Field("command", record.command);
@@ -1352,7 +1351,6 @@ void WriteUserBashResult(pike::json::Writer& w,
   w.Field("cancelled", record.cancelled);
   w.Field("truncated", record.truncated);
 }
-
 void WritePatchFields(pike::json::Writer& w,
                       const pike::session::UserBashFinished& p) {
   w.OptField("request_id", p.request_id);
