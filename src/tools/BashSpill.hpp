@@ -16,20 +16,11 @@ namespace pike::tools::bash_kernel {
 
 struct RollingSpillConfig {
   std::string spill_dir{};
-  std::string file_stem{};
   std::uint64_t compact_watermark_bytes{kSpillCompactWatermarkBytes};
   std::uint64_t head_bytes{kSpillHeadBytes};
   std::uint64_t tail_bytes{kSpillTailBytes};
   bool force_copy_fallback{false};
 };
-
-[[nodiscard]] std::string SanitizeSpillSegment(std::string_view raw,
-                                               std::string_view fallback);
-
-[[nodiscard]] std::string ResolveSessionSpillDir(
-    std::string_view artifacts_dir, std::string_view workspace_root,
-    std::string_view session_id, std::string_view fallback_prefix,
-    std::string& fallback_spill_dir);
 
 void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
                           const ToolPipeline::Config& config,
@@ -100,6 +91,7 @@ class OutputShaper {
 
     bool FailErrno(std::string_view prefix, int err_no);
     bool WriteAllToFd(int raw_fd, std::string_view data);
+    void DiscardPartial() noexcept;
     bool FlushBuffer();
     bool Materialize(std::string_view initial_content);
     void Append(std::string_view data);

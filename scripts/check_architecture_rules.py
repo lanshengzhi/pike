@@ -66,7 +66,6 @@ FILE_LINE_BUDGETS = {
     'src/session/SessionCodec.cpp': 2200,
     'src/session/SessionCoordinator.cpp': 4100,
     'src/session/SessionStore.cpp': 2500,
-    'src/tools/BashSpill.cpp': 2100,
     'src/tools/BuiltinFileTools.cpp': 2300,
     'src/tools/BuiltinSearchTools.cpp': 2400,
     'src/tools/CodemodeExecutor.cpp': 2200,

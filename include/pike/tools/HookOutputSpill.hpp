@@ -6,9 +6,10 @@
 
 namespace pike::tools {
 
-// Inputs locating the Output Spill directory and naming spilled hook context
-// files. Pass plain values; reuse across calls with distinct `label` values
-// (a unique per-file suffix is always appended so files never collide).
+// Inputs locating the Output Spill directory and the optional filename prefix
+// for spilled hook context files. Every file gets a Pike-generated random name
+// component and is created exclusively (`0600`, refusing links and existing
+// files), so reusing a context never overwrites an earlier file.
 struct HookOutputSpillContext {
   // Base artifacts directory (e.g. `ToolPipeline::Config::artifacts_dir`).
   // Relative paths resolve against `cwd`. When empty, spilled files go to a
@@ -19,7 +20,8 @@ struct HookOutputSpillContext {
   // Session identifier (sanitized into a per-session subdirectory under
   // `artifacts_dir`).
   std::string session_id{};
-  // Human-readable filename stem prefix (sanitized to `[A-Za-z0-9._-]`).
+  // Optional human-readable prefix (sanitized to at most 64 `[A-Za-z0-9._-]`
+  // bytes) before the Pike-generated random name component.
   std::string label{"hook_context"};
 
   bool operator==(const HookOutputSpillContext&) const = default;

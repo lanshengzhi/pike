@@ -175,7 +175,7 @@ The Host connection is privileged. Use a private channel and control which calle
 
 ### Shell commands
 
-The model's `bash` tool takes `command` and an optional positive `timeout` in seconds. It runs synchronously without a default timeout. Results carry bounded output with `execution_stop`, exit code or signal, elapsed time and optional timeout and spill details.
+The model's `bash` tool takes `command` and an optional positive `timeout` in seconds. It runs synchronously without a default timeout. Results carry bounded output with `execution_stop`, exit code or signal, elapsed time and optional timeout and [spill details](tools.md#output-spill).
 
 For a shell command requested by the operator, `run_user_bash` takes `command`, optional `timeout_ms` and `exclude_from_context` (default `false`). Track `user_bash_started`, `user_bash_output_delta` and `user_bash_finished` by their `request_id`. The snapshot's `user_bash` clears when the `bash_execution` record arrives. The delayed response reports `command`, `output`, `exit_code`, `success`, `cancelled` and `truncated` in `data`. Check `data.success` separately from response success. A persistence failure can return `io_error` after execution. Use `abort_user_bash` to stop the command.
 

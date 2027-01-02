@@ -1,6 +1,7 @@
 #include "BashSpill.hpp"
 
 #include "ReadKernel.hpp"
+#include "SpillDir.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -280,24 +281,6 @@ bool CopyRangeBetweenFds(int src_fd, std::uint64_t src_off, int dst_fd,
     remaining -= got;
   }
   return true;
-}
-
-std::string ResolveNormalizedArtifactsDir(std::string_view artifacts_dir,
-                                          std::string_view workspace_root) {
-  if (artifacts_dir.empty()) {
-    return {};
-  }
-  fs::path base{artifacts_dir};
-  if (base.is_relative() && !workspace_root.empty()) {
-    base = fs::path{workspace_root} / base;
-  }
-  if (base.is_relative()) {
-    std::error_code ec;
-    if (const fs::path abs = fs::absolute(base, ec); !ec && !abs.empty()) {
-      base = abs;
-    }
-  }
-  return base.lexically_normal().generic_string();
 }
 
 read_kernel::CodepointSlice SliceUtf8SuffixToBudget(
@@ -1112,6 +1095,20 @@ bool OutputShaper::RollingSpillSink::WriteAllToFd(int raw_fd,
          FailErrno("failed writing spill file: ", err_no);
 }
 
+void OutputShaper::RollingSpillSink::DiscardPartial() noexcept {
+  write_buf.clear();
+  (void)fd.Close();
+  materialized = false;
+  if (!spill_error.has_value()) {
+    spill_error = "failed writing spill file";
+  }
+  if (spill_path.has_value()) {
+    std::error_code ec;
+    (void)fs::remove(*spill_path, ec);
+    spill_path.reset();
+  }
+}
+
 bool OutputShaper::RollingSpillSink::FlushBuffer() {
   if (write_buf.empty()) return true;
   if (!fd.Valid()) {
@@ -1128,32 +1125,19 @@ bool OutputShaper::RollingSpillSink::Materialize(
   if (binary || spill_error.has_value()) return false;
   if (materialized) return true;
 
-  std::error_code ec;
-  fs::path dir_path = config.spill_dir;
-  if (dir_path.empty()) {
-    dir_path = fs::temp_directory_path(ec);
-    if (ec || dir_path.empty()) {
-      spill_error = "unable to resolve temp spill directory";
-      return false;
-    }
+  if (config.spill_dir.empty()) {
+    spill_error = "unable to resolve spill directory";
+    return false;
   }
-  (void)fs::create_directories(dir_path, ec);
-  if (ec) {
-    spill_error = "failed to create spill directory: " + ec.message();
+  auto created =
+      pike::CreateExclusivePrivateFile(config.spill_dir, ".log", "spill file");
+  if (!created.has_value()) {
+    spill_error = "failed to open spill file: " + created.error().message;
     return false;
   }
 
-  const std::string path_str =
-      (dir_path / (SanitizeSpillSegment(config.file_stem, "call") + ".log"))
-          .generic_string();
-  const int raw_fd =
-      ::open(path_str.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (raw_fd < 0) {
-    return FailErrno("failed to open spill file: ", errno);
-  }
-
-  fd.Reset(raw_fd);
-  spill_path = path_str;
+  fd = std::move(created->fd);
+  spill_path = std::move(created->path);
   materialized = true;
   file_size = 0U;
   if (!initial_content.empty()) {
@@ -1169,15 +1153,13 @@ void OutputShaper::RollingSpillSink::Append(std::string_view data) {
   if (!write_buf.empty() &&
       write_buf.size() + data.size() >= kSpillWriteBufferBytes) {
     if (!FlushBuffer()) {
-      (void)fd.Close();
-      materialized = false;
+      DiscardPartial();
       return;
     }
   }
   if (data.size() >= kSpillWriteBufferBytes) {
     if (!WriteAllToFd(fd.Get(), data)) {
-      (void)fd.Close();
-      materialized = false;
+      DiscardPartial();
       return;
     }
   } else {
@@ -1189,9 +1171,7 @@ void OutputShaper::RollingSpillSink::Append(std::string_view data) {
   file_size += data.size();
   if (config.compact_watermark_bytes > 0U &&
       file_size >= config.compact_watermark_bytes && !Compact()) {
-    write_buf.clear();
-    (void)fd.Close();
-    materialized = false;
+    DiscardPartial();
   }
 }
 
@@ -1212,7 +1192,7 @@ void OutputShaper::RollingSpillSink::Finish() noexcept {
   if (materialized && !binary && !spill_error.has_value() &&
       !write_buf.empty()) {
     if (!FlushBuffer()) {
-      materialized = false;
+      DiscardPartial();
     }
   }
   write_buf.clear();
@@ -1905,46 +1885,6 @@ BashOutputSummary OutputShaper::BuildSummary(bool include_live_pending) const {
   return summary;
 }
 
-std::string SanitizeSpillSegment(std::string_view raw,
-                                 std::string_view fallback) {
-  std::string out;
-  out.reserve(raw.size());
-  for (const char ch : raw) {
-    const auto uc = static_cast<unsigned char>(ch);
-    out.push_back((std::isalnum(uc) != 0 || ch == '-' || ch == '_' || ch == '.')
-                      ? ch
-                      : '_');
-  }
-  return (out.empty() || out == "." || out == "..") ? std::string{fallback}
-                                                    : out;
-}
-
-std::string ResolveSessionSpillDir(std::string_view artifacts_dir,
-                                   std::string_view workspace_root,
-                                   std::string_view session_id,
-                                   std::string_view fallback_prefix,
-                                   std::string& fallback_spill_dir) {
-  const std::string artifacts_root =
-      ResolveNormalizedArtifactsDir(artifacts_dir, workspace_root);
-  if (!artifacts_root.empty()) {
-    return (fs::path{artifacts_root} /
-            SanitizeSpillSegment(session_id, "default"))
-        .generic_string();
-  }
-  if (!fallback_spill_dir.empty()) return fallback_spill_dir;
-
-  std::error_code ec;
-  fs::path tmp_base = fs::temp_directory_path(ec);
-  if (ec || tmp_base.empty()) tmp_base = "/tmp";
-  std::string tmpl =
-      (tmp_base / (std::string{fallback_prefix} + "-XXXXXX")).generic_string();
-  if (char* made = ::mkdtemp(tmpl.data()); made != nullptr) {
-    fallback_spill_dir = made;
-    return fallback_spill_dir;
-  }
-  return {};
-}
-
 void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
                           const ToolPipeline::Config& config,
                           std::string_view session_id) {
@@ -1956,19 +1896,15 @@ void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
     return;
   }
 
-  std::error_code ec;
-  const fs::path session_dir = fs::path{config.artifacts_dir} /
-                               SanitizeSpillSegment(session_id, "default");
-  (void)fs::create_directories(session_dir, ec);
-  if (ec) return;
+  const std::string session_dir = pike::tools::spill::ResolveSessionSpillSubdir(
+      config.artifacts_dir, config.workspace_root, session_id);
+  if (session_dir.empty()) return;
 
-  const fs::path log_file =
-      session_dir /
-      (SanitizeSpillSegment(outcome.tool_call_id, "call") + ".log");
-  pike::UniqueFd fd{
-      ::open(log_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)};
-  if (!fd || !pike::WriteAllFd(fd.Get(), source, "spillover log").has_value() ||
-      fd.Close() != 0) {
+  auto written = pike::WriteExclusivePrivateFile(session_dir, ".log", source,
+                                                 "spillover log");
+  if (!written.has_value()) {
+    outcome.content.append("\n[Full output could not be spilled: " +
+                           written.error().message + "]");
     return;
   }
 
@@ -1992,7 +1928,7 @@ void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
   const std::optional<DiagnosticExcerpt> excerpt = ExtractDiagnosticExcerpt(
       omitted, omitted_start_line, start_aligned, end_aligned);
 
-  const std::string log_path_str = log_file.generic_string();
+  const std::string& log_path_str = *written;
   std::string formatted;
   formatted.reserve(
       head.size() + tail.size() + log_path_str.size() +

@@ -12,7 +12,7 @@ With no explicit directory, Pike chooses each root independently. The override i
 | Data | `PIKE_DATA_DIR` | `$XDG_DATA_HOME/pike` | `~/.local/share/pike` |
 | State | `PIKE_STATE_DIR` | `$XDG_STATE_HOME/pike` | `~/.local/state/pike` |
 
-Keep the data directory private. It holds sessions, media blobs and separate `provider-credentials.json` and `mcp-credentials.json` stores. Stored MCP credentials are written to a `0600` file, synchronized with `fsync` and published by atomic rename. The state directory holds artifacts and the model catalog cache. See [session management](sessions.md) before moving or deleting data.
+Keep the data directory private. It holds sessions, media blobs and separate `provider-credentials.json` and `mcp-credentials.json` stores. Stored MCP credentials are written to a `0600` file, synchronized with `fsync` and published by atomic rename. The state directory holds per-session [Output Spill](tools.md#output-spill) artifacts under `artifacts/` and the model catalog cache. See [session management](sessions.md) before moving or deleting data.
 
 ## Configure a model provider
 

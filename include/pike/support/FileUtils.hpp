@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/Result.hpp"
+#include "pike/support/UniqueFd.hpp"
 
 #include <cstddef>
 #include <string>
@@ -35,6 +36,37 @@ struct AtomicWriteOptions {
                                      mode_t mode = 0755,
                                      bool enforce_mode = false,
                                      std::string_view label = "directory");
+
+// An exclusively created regular file. `Unlink` removes only `path` (unlink
+// never follows a symlink) and closes `fd`.
+struct ExclusivePrivateFile {
+  UniqueFd fd{};
+  std::string path{};
+
+  // Best-effort removal of `path`; also closes `fd`.
+  void Unlink() noexcept;
+};
+
+// Creates missing parents of `dir` at 0700, opens `dir` with
+// O_RDONLY | O_DIRECTORY | O_NOFOLLOW (refusing a symlink at `dir` and
+// non-directories), verifies `dir` is owned by geteuid(), and enforces mode
+// 0700 on `dir`. Then creates a new file named `<random-hex><extension>` (or
+// `<sanitized stem_prefix>-<random-hex><extension>` when `stem_prefix` is
+// non-empty after sanitization to at most 64 `[A-Za-z0-9._-]` bytes) inside
+// that opened directory via openat with
+// O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC at mode 0600, drawing
+// fresh random bytes on EEXIST. Existing files and links at the target name
+// are never opened or overwritten. `extension` must not contain '/'.
+[[nodiscard]] Result<ExclusivePrivateFile> CreateExclusivePrivateFile(
+    const std::string& dir, std::string_view extension = ".log",
+    std::string_view label = "private file", std::string_view stem_prefix = {});
+
+// Writes all of `bytes` to a new file from CreateExclusivePrivateFile, closes
+// it and returns its path. Unlinks the partial file and returns the error on
+// any create, write or close failure.
+[[nodiscard]] Result<std::string> WriteExclusivePrivateFile(
+    const std::string& dir, std::string_view extension, std::string_view bytes,
+    std::string_view label = "private file", std::string_view stem_prefix = {});
 
 // Atomically writes `bytes` to `path` via an exclusive temp file
 // (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) + optional `fchmod` + optional

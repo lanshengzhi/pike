@@ -1,20 +1,13 @@
 #include "pike/tools/HookOutputSpill.hpp"
 
-#include "BashSpill.hpp"
 #include "ReadKernel.hpp"
+#include "SpillDir.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 #include "pike/support/Utf8.hpp"
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#include <cerrno>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
@@ -24,8 +17,6 @@ namespace pike::tools::hook_spill_detail {
 
 constexpr std::uint64_t kWrapperReserveQuarters = 32U;
 constexpr std::uint64_t kWrapperReserveSkipBelow = 64U;
-constexpr std::size_t kMaxLabelStemBytes = 64U;
-
 std::uint64_t EstimateQuarters(std::string_view text) noexcept {
   return read_kernel::MeasureUtf8Segment(text).token_quarters;
 }
@@ -89,47 +80,15 @@ std::string MakeMarker(bool unpersisted, std::size_t omitted_bytes,
 std::optional<std::string> WriteVerbatimSpillFile(
     std::string_view text, const HookOutputSpillContext& spill_ctx) {
   std::string fallback_dir;
-  const std::string dir = bash_kernel::ResolveSessionSpillDir(
+  const std::string dir = pike::tools::spill::ResolveSessionSpillDir(
       spill_ctx.artifacts_dir, spill_ctx.cwd, spill_ctx.session_id,
       "pike-hook-spill", fallback_dir);
   if (dir.empty()) return std::nullopt;
-  if (!pike::MakeDirectories(dir, 0700, false, "hook spill directory")
-           .has_value()) {
-    return std::nullopt;
-  }
 
-  std::string stem =
-      bash_kernel::SanitizeSpillSegment(spill_ctx.label, "hook_context");
-  if (stem.size() > kMaxLabelStemBytes) {
-    stem.resize(kMaxLabelStemBytes);
-  }
-  const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-  const std::string unique_base = stem + "-" + std::to_string(now_ns);
-
-  for (int attempt = 0; attempt < 32; ++attempt) {
-    const std::string name =
-        unique_base + "-" + std::to_string(attempt) + ".log";
-    const std::string full_path =
-        (std::filesystem::path{dir} / name).generic_string();
-    pike::UniqueFd fd{
-        ::open(full_path.c_str(),
-               O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
-    if (!fd) {
-      if (errno == EEXIST) continue;
-      return std::nullopt;
-    }
-    const pike::Status written =
-        pike::WriteAllFd(fd.Get(), text, "hook additional_context spill");
-    const int close_rc = fd.Close();
-    if (!written.has_value() || close_rc != 0) {
-      (void)::unlink(full_path.c_str());
-      return std::nullopt;
-    }
-    return full_path;
-  }
-  return std::nullopt;
+  auto written = pike::WriteExclusivePrivateFile(
+      dir, ".log", text, "hook additional_context spill", spill_ctx.label);
+  if (!written.has_value()) return std::nullopt;
+  return *written;
 }
 
 std::string BuildHeadTailPreview(std::string_view text, std::uint64_t budget_q,

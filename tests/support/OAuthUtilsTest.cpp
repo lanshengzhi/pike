@@ -1,4 +1,5 @@
 #include "pike/support/OAuthUtils.hpp"
+#include "pike/support/Random.hpp"
 #include "pike/support/Sha256.hpp"
 
 #include <doctest/doctest.h>
