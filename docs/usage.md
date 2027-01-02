@@ -48,7 +48,7 @@ Quote each prompt as one shell argument. `pike -p 'Draft a plan' 'Shorten it'` s
 
 In the TUI, press `Esc` or `Ctrl+C` to interrupt loading startup files. Pike reads `@path` arguments in order and attaches recognized images and PDFs to the first prompt.
 
-Pike reads piped stdin through EOF. The first prompt combines trimmed stdin, all `@path` arguments in order, then the first text argument. For example, `pike -p @README.md 'List the prerequisites'` includes the file contents. Recognized images and PDFs become [attachments](sessions.md#keep-media-with-a-session). `--` still allows `@path` expansion. To discuss a literal `@name`, use a longer argument such as `'Explain @name'`.
+Pike reads piped stdin through EOF. The first prompt combines trimmed stdin, all `@path` arguments in order, then the first text argument. When stdin contributes text, Pike treats built-in Session Commands such as `/reload` as ordinary text in that prompt. For example, `pike -p @README.md 'List the prerequisites'` includes the file contents. Recognized images and PDFs become [attachments](sessions.md#keep-media-with-a-session). `--` still allows `@path` expansion. To discuss a literal `@name`, use a longer argument such as `'Explain @name'`.
 
 ## Check completion in a script
 

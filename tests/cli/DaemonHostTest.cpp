@@ -177,6 +177,81 @@ std::string MakeMockMcpCallTurn(std::string_view id, std::string_view tool_name,
 }  // namespace
 
 TEST_CASE(
+    "Resident Daemon Host Protocol: unknown fields reject control requests") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  ScopedTestDaemon daemon{loop, cli};
+  HostTestClient client{loop};
+  REQUIRE(client.ConnectUnix(daemon.sock));
+  SUBCASE("unknown command fields") {
+    for (const auto command :
+         {"daemon_ping", "daemon_list_sessions", "daemon_open_session",
+          "daemon_close_session", "daemon_run", "daemon_attach",
+          "daemon_fork_session", "daemon_probe", "daemon_workspace_snapshot",
+          "daemon_generate_text", "daemon_shutdown"}) {
+      CAPTURE(command);
+      client.SendRequest("bad", command,
+                         [](json::Writer& w) { w.Field("typo", true); });
+      const auto reply = ParseJson(client.WaitResponse("bad"));
+      CHECK(reply.GetBool("success") == false);
+      CheckHas(reply.GetString("error").value_or(""), "typo");
+    }
+  }
+  SUBCASE("nested session spec") {
+    client.SendRequest("bad", "daemon_attach", [](json::Writer& w) {
+      w.BeginObject("session_spec");
+      w.Field("typo", true);
+      w.EndObject();
+    });
+    CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+  }
+  SUBCASE("fields from another command or envelope") {
+    client.SendRequest("bad", "daemon_ping",
+                       [](json::Writer& w) { w.Field("force", true); });
+    CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+    client.SendLine(
+        R"({"type":"request","id":"bad","command":"daemon_ping","key":"unused"})");
+    CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+    client.SendLine(R"({"type":"daemon_ping","id":"bad","params":{}})");
+    CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+  }
+  SUBCASE("invalid wrapped IDs") {
+    for (const auto line :
+         {R"({"type":"request","id":42,"command":"daemon_ping"})",
+          R"({"type":"request","id":{"typo":1},"command":"daemon_ping"})"}) {
+      client.SendLine(line);
+      const auto reply = client.ReadNextLine();
+      REQUIRE(reply.has_value());
+      CHECK(ParseJson(*reply).GetBool("success") == false);
+    }
+  }
+  client.SendRequest("ok", "daemon_ping");
+  CHECK(ParseJson(client.WaitResponse("ok")).GetBool("success") == true);
+}
+
+TEST_CASE("Resident Daemon Host Protocol: EOF rejects an unfinished command") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  ScopedTestDaemon daemon{loop, cli};
+  const auto result = RunPikeOnLoop(
+      loop,
+      {"--mode", "host", "--daemon=on", "--daemon-socket", daemon.sock,
+       "--no-session", "--no-mcp", "--provider", "mock", "--model",
+       "mock/mock-model"},
+      cli.Env(), cli.Root(),
+      R"({"type":"request","id":"init","command":"initialize"})"
+      "\n"
+      R"({"type":"request","id":"tail","command":"get_history"})");
+  const auto frames = ParseJsonLines(result.stdout_text);
+  REQUIRE_FALSE(frames.empty());
+  CHECK(frames.front().GetString("id") == "init");
+  for (const auto& frame : frames) {
+    CHECK(frame.GetString("id") != "tail");
+  }
+  CHECK(result.exit_code == 1);
+}
+
+TEST_CASE(
     "Resident Daemon Host Protocol: private socket, capabilities, "
     "max-sessions, close_session, shutdown, and stdio bridge parity") {
   IsolatedCliEnv cli;
@@ -502,6 +577,12 @@ TEST_CASE(
   CHECK(JsonPath(refresh_req, "payload").GetString("server_name") == "ephem");
   CHECK(JsonPath(refresh_req, "payload").GetInt64("http_status") == 401);
 
+  c_mcp.SendHostResponseOk(refresh_id, [](json::Writer& w) {
+    w.Field("refreshed", true);
+    w.Field("typo", true);
+  });
+  CHECK(ParseJson(c_mcp.WaitResponse(refresh_id)).GetString("error_code") ==
+        "invalid_argument");
   c_mcp.SendHostResponseOk(refresh_id, [](json::Writer& w) {
     w.Field("refreshed", true);
     w.BeginObject("headers");

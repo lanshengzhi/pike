@@ -31,6 +31,8 @@ struct SubmitPrompt {
   // When true, fail with ErrorCode::kBusy if any work is active or any queued
   // prompt remains instead of enqueuing into Prompt Queue.
   bool reject_if_busy{false};
+  // Bypass built-in Session Command dispatch for this prompt.
+  bool literal_text{false};
 };
 
 struct ClearQueuedPrompts {

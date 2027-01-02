@@ -15,6 +15,22 @@ constexpr std::string_view kHelloOut = "Hello, world \xf0\x9f\x8e\x89\n";
 
 }  // namespace
 
+TEST_CASE("Print mode E2E: piped /reload reaches the model as text") {
+  TempDir captures;
+  EventLoop loop;
+  const auto result = RunPikeOnLoop(
+      loop, {"-p", "--no-session"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+       "PIKE_MOCK_CAPTURE_DIR=" + captures.Path()},
+      captures.Path(), "/reload\n");
+  REQUIRE(result.exit_code == 0);
+  CHECK(result.stdout_text == kHelloOut);
+  const auto request = ReadJsonFile(captures.Path() + "/request-0.json");
+  REQUIRE(request.has_value());
+  CHECK(RequireArray(*request, "messages")[0].GetString("content") ==
+        "/reload\n");
+}
+
 TEST_CASE("Print mode E2E: prompts, streams, errors, @files, and truncation") {
   const std::vector<std::string> hello_env{
       "PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()};

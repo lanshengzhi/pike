@@ -1,8 +1,10 @@
 #include "pike/cli/HostProtocol.hpp"
 
 #include "CliUtils.hpp"
+#include "HostInput.hpp"
 #include "StdoutLineWriter.hpp"
 #include "pike/support/PipeFramer.hpp"
+#include "pike/support/StrFormat.hpp"
 
 #include <array>
 #include <cerrno>
@@ -89,23 +91,17 @@ class StdioHostRunner {
       (void)loop_.RunUntil(done_op_,
                            pike::EventLoop::Now() + std::chrono::hours{24});
     }
-    return write_failed_ ? 1 : 0;
+    return (write_failed_ || input_failed_) ? 1 : 0;
   }
 
  private:
-  void FlushTrailing() {
-    std::string_view pending = stdin_framer_.PendingInboundView();
-    if (!pending.empty() && pending.back() == '\r') pending.remove_suffix(1);
-    if (!pending.empty()) {
-      const std::string line{pending};
-      stdin_framer_.ClearInbound();
-      if (!write_failed_) endpoint_->HandleLine(line);
-    }
-  }
-
   void OnStdinEof() {
     if (stdin_eof_) return;
     stdin_eof_ = true;
+    if (!stdin_framer_.PendingInboundView().empty()) {
+      input_failed_ = true;
+      detail::EmitErr(pike::StrCat({"Error: ", host_wire::kIncompleteFrame}));
+    }
     if (stdin_registered_) {
       (void)loop_.RemoveFd(STDIN_FILENO);
       stdin_registered_ = false;
@@ -137,12 +133,14 @@ class StdioHostRunner {
         continue;
       }
       if (n == 0) {
-        FlushTrailing();
         OnStdinEof();
         return;
       }
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+      input_failed_ = true;
+      detail::EmitErr(std::string{"Error: failed to read stdin: "} +
+                      std::strerror(errno));
       OnStdinEof();
       return;
     }
@@ -198,7 +196,6 @@ class StdioHostRunner {
                                      endpoint_->HandleLine(line);
                                    }
                                  });
-        FlushTrailing();
         OnStdinEof();
       } else {
         loop_.Complete(done_op_);
@@ -210,6 +207,7 @@ class StdioHostRunner {
   pike::EventLoop& loop_;
   pike::OpId done_op_{0};
   bool stdin_eof_{false};
+  bool input_failed_{false};
   bool write_failed_{false};
   bool stdin_registered_{false};
   std::string buffered_stdin_{};

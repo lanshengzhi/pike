@@ -406,7 +406,8 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
       (HasActiveWork() || !broker.State().queued_prompts.empty())) {
     return Fail(ErrorCode::kBusy, "Prompt already in progress");
   }
-  if (command.attachments.empty() && command.invoked_skills.empty()) {
+  if (!command.literal_text && command.attachments.empty() &&
+      command.invoked_skills.empty()) {
     if (auto compact_instructions =
             ParseSlashCommandArgs(command.prompt, "/compact");
         compact_instructions.has_value()) {

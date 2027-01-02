@@ -26,6 +26,8 @@ struct PrintOptions {
   PrintOutputMode output_mode{PrintOutputMode::kText};
   // Ordered prompts for one print invocation.
   std::vector<std::string> prompts{};
+  // Treat built-in Session Commands in the first prompt as text.
+  bool literal_first_prompt{false};
   // Image and PDF attachments from `@file` arguments attached to `prompts[0]`.
   std::vector<pike::AttachmentInput> initial_attachments{};
   // Shared runtime/session/resource/model CLI options.

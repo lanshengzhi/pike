@@ -63,6 +63,18 @@ struct Rig {
   }
 };
 
+TEST_CASE("Daemon print parity: piped /reload reaches the model as text") {
+  Rig rig;
+  WriteFile(rig.reply, sse::ChatTurn("answered"));
+  rig.StartDaemon();
+  const auto result = RunPikeOnLoop(
+      rig.loop,
+      {"-p", "--no-session", "--daemon=on", "--daemon-socket", rig.sock},
+      rig.env, rig.cli.Root(), "/reload\n");
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "answered\n");
+}
+
 TEST_CASE("Daemon print parity: a broken mcp.json stops the run") {
   Rig rig;
   WriteFile(rig.reply, sse::ChatTurn("answered without MCP"));
