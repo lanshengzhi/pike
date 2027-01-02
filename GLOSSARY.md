@@ -360,16 +360,20 @@ _Avoid_: File handle, content hash
 A fallback match for an edit when the target text differs only in minor typography or whitespace.
 _Avoid_: Regex replacement, best-effort patch
 
+**Atomic Replacement**:
+Publishing a staged workspace file by an atomic rename, which is the cancellation boundary for workspace writes. Before it, cancellation cleans up staging and reports `definitely_no_effect`; after it, the write reports `took_effect`; a filesystem that stays stuck past the bounded wait reports `unknown`. Ordinary workspace writes use atomic rename without a per-write `fsync`.
+_Avoid_: File version check, fsync barrier
+
 **Command Execution**:
 A single foreground shell command whose result includes its outcome and a bounded view of its output.
 _Avoid_: Persistent shell, background job
 
 **Orphaned Pipe**:
-A pipe that a descendant of a **Command Execution** keeps open after the shell exits, preventing normal completion of output collection.
+An output pipe that stays open beyond the drain window after a **Command Execution** ends. Pike closes its reader and reports that output may be incomplete.
 _Avoid_: Zombie process, command timeout
 
 **Output Spill**:
-Output saved separately so it can be read beyond the portion shown inline. Bash, Codemode, `grep` and **Lifecycle Hook** spill files live in a private `0700` per-**Session** directory (`<state>/artifacts/<session-id>/`, or a private `mkdtemp` fallback when no artifacts directory is configured) as `0600` regular files with Pike-generated names created exclusively, never derived from a **Tool Call** ID, and never overwrite earlier released files. Released spill files stay readable by their own **Session**. MCP temporary artifacts use their own naming.
+Output saved separately so it can be read beyond the portion shown inline. Bash, Codemode, `grep`, **Lifecycle Hook** batch text and overflowed nested script results use spill files in a private `0700` per-**Session** directory (`<state>/artifacts/<session-id>/`, or a private `mkdtemp` fallback when no artifacts directory is configured) as `0600` regular files with Pike-generated names created exclusively, never derived from a **Tool Call** ID, and never overwrite earlier released files. Released spill files stay readable by their own **Session**. MCP temporary artifacts use their own naming.
 _Avoid_: Full transcript, discarded output
 
 **Script Execution**:

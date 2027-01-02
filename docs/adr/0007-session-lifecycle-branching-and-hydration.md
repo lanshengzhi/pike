@@ -12,15 +12,17 @@ A Turn ID ties the records of one Prompt Run together across model calls and too
 
 A branch switch appends a Branch Head so reopening restores the selected ancestry, including a return to the root before Session Genesis. This keeps the Session Locator stable and preserves other branches. Replay recovers branch state such as preferences and the Script Store. Moving the cursor cannot undo file changes or other external effects.
 
+The latest explicit rename supplies the name for the whole session, regardless of the selected ancestry. Listing, search and live views agree even when the cursor returns to the root. On reopening a compacted session, Pike reads the Turn IDs from the active ancestry before deferring older record bodies. This lets a host identify retained Prompt Runs on the first snapshot and request the content later. See [L2 Q39 and Q42](https://github.com/lanshengzhi/pike/issues/224#issuecomment-8193135491).
+
 Context Compaction changes what the model sees while preserving the tree. A Compaction Boundary identifies the first retained record because a count can drift as records arrive during summarization or a fork omits labels. If that ID matches no earlier record, the Active Window keeps nothing before the boundary. A [scoped projection](0003-host-protocol-and-daemon-attachment.md) can omit committed records, so the session resolves cuts against history even when a client requests only metadata.
 
 ## Recovery and pending input
 
-Opening a session restores history. Pike retains the operator's original text alongside any expansion so edits to a Skill or Prompt Template cannot change a past prompt on replay. `resume_run` starts a fresh Prompt Run from the active context, omitting trailing failed or aborted assistant responses from the request without inventing a user prompt. A missing tool result leaves the effects of the call uncertain. Check what actually happened outside Pike before repeating work.
+Opening a session restores history. Pike retains the operator's original text alongside any expansion so edits to a Skill or Prompt Template cannot change a past prompt on replay. `resume_run` starts a fresh Prompt Run only when the active branch has unfinished work (an unanswered user prompt, custom message, completed tool results awaiting a response, unresolved tool calls, blocked stop-hook context, or a failed or aborted attempt with work left), omitting trailing failed or aborted assistant responses from the request without inventing a user prompt. It rejects empty branches, Session Genesis or configuration alone, external context alone, normal completed answers, and text answers cut off by length. A missing tool result leaves the effects of the call uncertain. Check what actually happened outside Pike before repeating work.
 
 The Prompt Queue belongs to the live session. Steering waits for the current response and its tool calls to finish. The same Prompt Run can consume Follow-Up Messages once tool work and steering are exhausted.
 
-After an interrupt or failure, Held Input cannot start a run on its own. Submitting a prompt releases the hold. A run started with `resume_run` can also consume pending messages at its normal delivery points. Callers can explicitly clear the queue, including as part of an interrupt. Reopening history cannot recover uncommitted input.
+After an interrupt or failure, Held Input cannot start a run on its own. Submitting an ordinary prompt releases the hold. `resume_run` never sends Held Input. Callers can explicitly clear the queue, including as part of an interrupt; clearing also discards queued input waiting for a `user_prompt_submit` Lifecycle Hook. Switching branches or models requires deciding on Held Input first (clearing or submitting it). Reopening history cannot recover uncommitted input.
 
 ## Copies and external context
 

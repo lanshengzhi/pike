@@ -1688,13 +1688,10 @@ Status ConversationHistory::Fork(std::string_view record_id) {
 }
 
 std::string ConversationHistory::SessionName() const {
-  const auto lineage = ActiveLineage();
-  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
-    if (*it != nullptr && (*it)->record != nullptr) {
-      if (const auto* info =
-              std::get_if<SessionInfoRecord>((*it)->record.get())) {
-        return detail::SanitizeSessionName(info->name.value_or(""));
-      }
+  // Renames apply in commit order across the whole tree, including at root.
+  for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+    if (const auto* info = std::get_if<SessionInfoRecord>(it->record.get())) {
+      return detail::SanitizeSessionName(info->name.value_or(""));
     }
   }
   return pending_name_;

@@ -628,10 +628,9 @@ TEST_CASE(
   REQUIRE(ParseJson(client.WaitResponse("st-1")).GetBool("success") == true);
   (void)client.WaitPatch("run_finished");
 
-  // 3. Native resume_run.
+  // 3. Post-answer resume_run is rejected (L2 Q153, L6 Q114).
   client.SendRequest("res-1", "resume_run");
-  REQUIRE(ParseJson(client.WaitResponse("res-1")).GetBool("success") == true);
-  (void)client.WaitPatch("run_finished");
+  REQUIRE(ParseJson(client.WaitResponse("res-1")).GetBool("success") == false);
   client.Close();
 
   GoldenNormalizer norm{

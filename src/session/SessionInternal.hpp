@@ -75,6 +75,7 @@ struct DeferredLineRef {
 
 struct DeferredPrefixIndex {
   std::vector<DeferredLineRef> entries{};
+  std::vector<std::string> turn_ids{};
 };
 
 // Folds history records, newest first, into what their branch recorded.
@@ -175,6 +176,7 @@ HydrateDeferredEntriesFromJsonlFile(
     const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsToolResult(const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsVisibleContent(const ConversationRecord& record) noexcept;
+[[nodiscard]] bool HasUnfinishedWork(const ConversationHistory& history);
 
 [[nodiscard]] inline std::int64_t CalculateContextTokens(
     const pike::ai::TokenUsage& u) noexcept {
@@ -355,6 +357,9 @@ class ConversationHistory {
     return store_ != nullptr && store_->is_persisted();
   }
   [[nodiscard]] std::string SessionName() const;
+  [[nodiscard]] const std::vector<std::string>& deferred_turn_ids() const {
+    return deferred_index_.turn_ids;
+  }
   [[nodiscard]] const std::unordered_map<std::string,
                                          std::pair<std::string, std::string>>&
   ResolvedLabels() const noexcept {
@@ -638,6 +643,7 @@ struct SessionCoordinator::Impl {
   void CancelActiveRun();
   void ShutdownActiveRun();
   void AbortActiveRetry();
+  void CancelClearedHookWait(std::uint64_t cleared_through_id);
 
   // Implemented in src/session/SessionCoordinator.cpp.
   void FinishConstruction();
@@ -694,7 +700,7 @@ struct SessionCoordinator::Impl {
                               std::string forked_editor_text = {},
                               bool launching = false);
   void PublishQueue(std::vector<QueuedPrompt> prompts);
-  void ClearAllQueuedPrompts();
+  void ClearAllQueuedPrompts(bool cancel_hook_wait = true);
   Result<void> EnqueuePrompt(PreparedPrompt prepared, PromptDelivery delivery);
   void MaybeStartNextQueuedPrompt();
   void CancelInFlightMcpWork();
@@ -705,7 +711,6 @@ struct SessionCoordinator::Impl {
       bool backward);
   Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel();
   Result<void> EnsureFullHistoryLoaded();
-  Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
   Result<SessionCoordinator::InjectHistoryResult> SubmitInjectHistory(
       const pike::session::InjectHistory& command);
   Result<void> Submit(const SessionCommand& command);
@@ -796,6 +801,9 @@ struct SessionCoordinator::Impl {
   pike::ActiveTaskSlot active_reconcile{};
   std::deque<ReconcileMcpServers> pending_reconciles{};
   std::uint64_t next_queued_prompt_id{1};
+  // Prompt Queue IDs at or below this watermark were explicitly cleared
+  // (including items awaiting a `user_prompt_submit` Hook when cleared).
+  std::uint64_t cleared_through_prompt_id{0};
   // Set by an interrupt or a failed run. The Prompt Queue then waits until the
   // operator submits a prompt again; no other activity releases it.
   bool prompt_queue_held{false};

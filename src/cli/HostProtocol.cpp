@@ -51,7 +51,6 @@
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -845,17 +844,12 @@ void WriteReadLabel(pike::json::Writer& w, const pike::session::ReadLabel& l) {
   w.EndObject();
 }
 
-void WriteRetainedTurnIds(pike::json::Writer& w,
-                          const pike::session::ReadModelBase& snap) {
+template <typename History>
+void WriteRetainedTurnIds(pike::json::Writer& w, const History& history) {
   w.BeginArray("retained_turn_ids");
-  std::unordered_set<std::string_view> seen;
-  for (const pike::session::ReadRecord* rec :
-       pike::session::ActiveLineageRecords(snap)) {
-    if (rec != nullptr && rec->turn_id.has_value() && !rec->turn_id->empty()) {
-      if (seen.insert(*rec->turn_id).second) {
-        w.Elem(*rec->turn_id);
-      }
-    }
+  for (const auto id : pike::session::RetainedTurnIds(
+           history.deferred_turn_ids, history.lineage, history.records)) {
+    w.Elem(id);
   }
   w.EndArray();
 }
@@ -1339,16 +1333,22 @@ void WritePatchFields(pike::json::Writer& w,
   w.Field("stream", host_detail::ReadToolStreamName(p.stream));
   w.Field("text", p.text);
 }
-
+void WriteUserBashResult(pike::json::Writer& w,
+                         const pike::session::UserBashRecord& record) {
+  w.Field("command", record.command);
+  w.Field("output", record.output);
+  w.OptField("exit_code", record.exit_code);
+  w.OptField("signal", record.signal);
+  w.OptField("execution_stop", record.execution_stop);
+  w.OptField("incomplete_output", record.incomplete_output);
+  w.Field("success", record.success);
+  w.Field("cancelled", record.cancelled);
+  w.Field("truncated", record.truncated);
+}
 void WritePatchFields(pike::json::Writer& w,
                       const pike::session::UserBashFinished& p) {
   w.OptField("request_id", p.request_id);
-  w.Field("command", p.record.command);
-  w.Field("output", p.record.output);
-  w.Field("exit_code", p.record.exit_code);
-  w.Field("success", p.record.success);
-  w.Field("cancelled", p.record.cancelled);
-  w.Field("truncated", p.record.truncated);
+  WriteUserBashResult(w, p.record);
   w.Field("exclude_from_context", p.record.exclude_from_context);
   if (!p.persist_error.empty()) {
     w.Field("persist_error", p.persist_error);
@@ -1499,6 +1499,7 @@ void WritePatchFields(pike::json::Writer& w,
   w.EndArray();
   w.Field("unsupported_record_count", p.unsupported_record_count);
   w.Field("has_deferred_prefix", p.has_deferred_prefix);
+  host_detail::WriteRetainedTurnIds(w, p);
   w.BeginArray("labels");
   for (const auto& l : p.labels) host_detail::WriteReadLabel(w, l);
   w.EndArray();
@@ -1984,12 +1985,7 @@ struct HostSessionEndpoint::Impl {
                   } else {
                     out_lines.push_back(host_detail::EncodeHostOkResponse(
                         req.id, req.command, [&](pike::json::Writer& w) {
-                          w.Field("command", fin.record.command);
-                          w.Field("output", fin.record.output);
-                          w.Field("exit_code", fin.record.exit_code);
-                          w.Field("success", fin.record.success);
-                          w.Field("cancelled", fin.record.cancelled);
-                          w.Field("truncated", fin.record.truncated);
+                          host_patch_detail::WriteUserBashResult(w, fin.record);
                         }));
                   }
                 }

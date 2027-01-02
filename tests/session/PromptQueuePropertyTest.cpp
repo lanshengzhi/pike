@@ -32,6 +32,8 @@ struct Op {
     kFailTurn,     // A terminal provider error.
     kSetMode,
     kCompact,  // Another activity that ends at once: nothing to compact.
+    kResume,
+    kSwitchModel,
   };
   Kind kind{Kind::kSubmit};
   PromptDelivery delivery{PromptDelivery::kSteer};
@@ -58,6 +60,10 @@ std::string Print(const Op& op) {
       return lane + " mode = " + (op.flag ? "all" : "one_at_a_time");
     case Op::Kind::kCompact:
       return "compact";
+    case Op::Kind::kResume:
+      return "resume_run";
+    case Op::Kind::kSwitchModel:
+      return "switch_model";
   }
   return {};
 }
@@ -68,7 +74,8 @@ Op Generate(Rng& rng) {
       Op::Kind::kSubmit,      Op::Kind::kSubmit,      Op::Kind::kEndTurnText,
       Op::Kind::kEndTurnText, Op::Kind::kEndTurnTool, Op::Kind::kEndTurnTool,
       Op::Kind::kClear,       Op::Kind::kInterrupt,   Op::Kind::kFailTurn,
-      Op::Kind::kSetMode,     Op::Kind::kCompact};
+      Op::Kind::kSetMode,     Op::Kind::kCompact,     Op::Kind::kResume,
+      Op::Kind::kSwitchModel};
   Op op{.kind = kKinds[rng.Below(std::size(kKinds))]};
   op.delivery =
       rng.Below(2) == 0 ? PromptDelivery::kSteer : PromptDelivery::kFollowUp;
@@ -81,6 +88,9 @@ using Queue = std::vector<std::pair<std::string, PromptDelivery>>;
 // The specification from the Prompt Queue glossary and PromptQueueTest.
 struct Model {
   bool running{false};
+  bool held{false};
+  bool has_unfinished{false};
+  std::string model{"mock-model"};
   Queue queue{};
   std::vector<std::string> delivered{};
   // The run's own prompt is committed when its first turn settles. A run
@@ -107,12 +117,15 @@ struct Model {
     if (op.flag && (running || !queue.empty())) return ErrorCode::kBusy;
     if (!running) {
       // A new prompt starts a run at once; carried-over prompts stay queued.
+      held = false;
       running = true;
       uncommitted = true;
+      has_unfinished = true;
       delivered.push_back(text);
     } else if (queue.size() >= kMaxQueued) {
       return ErrorCode::kInvalidArgument;
     } else {
+      held = false;
       queue.emplace_back(text, op.delivery);
     }
     return std::nullopt;
@@ -121,19 +134,47 @@ struct Model {
   // whether the run's prompt was dropped, which the
   // session must report as `last_prompt_dropped`.
   std::optional<bool> Abandon() {
+    held = true;
     if (!running) return std::nullopt;
     running = false;
     const bool dropped =
         std::exchange(uncommitted, false) && delivered.size() == 1;
-    if (dropped) delivered.pop_back();
+    if (dropped) {
+      delivered.pop_back();
+      has_unfinished = false;
+    }
     return dropped;
+  }
+  std::optional<ErrorCode> Resume() {
+    if (running || !has_unfinished) return ErrorCode::kInvalidArgument;
+    running = true;
+    uncommitted = false;
+    return std::nullopt;
+  }
+  std::optional<ErrorCode> SwitchModel(std::string_view target) {
+    if (running) return ErrorCode::kInvalidArgument;
+    if (target != model && !queue.empty()) return ErrorCode::kBusy;
+    model = target;
+    return std::nullopt;
   }
   void EndTurn(bool tool_call) {
     uncommitted = false;
     // Steering goes in at every turn boundary; Follow-Up only when the run
-    // would otherwise settle.
-    if (Deliver(PromptDelivery::kSteer) || tool_call) return;
-    running = Deliver(PromptDelivery::kFollowUp);
+    // would otherwise settle. Held input is never drained (e.g. ResumeRun).
+    if (!held && Deliver(PromptDelivery::kSteer)) {
+      has_unfinished = true;
+      return;
+    }
+    if (tool_call) {
+      has_unfinished = true;
+      return;
+    }
+    if (!held && Deliver(PromptDelivery::kFollowUp)) {
+      has_unfinished = true;
+      return;
+    }
+    running = false;
+    has_unfinished = false;
   }
 };
 
@@ -159,6 +200,9 @@ struct Provider {
         }
       };
     };
+    script.models = {
+        {.id = "mock-model", .name = "Mock", .provider = "mock"},
+        {.id = "mock-model-b", .name = "Mock B", .provider = "mock"}};
     return ModelRuntime::CreateMock(std::move(script));
   }
 };
@@ -238,6 +282,16 @@ std::optional<std::string> Run(EventLoop& loop, tools::ToolPipeline& pipeline,
         // It fails, and must neither start nor drop a queued prompt.
         (void)session->Submit(CompactSession{});
         break;
+      case Op::Kind::kResume:
+        expected = model.Resume();
+        command = ResumeRun{};
+        break;
+      case Op::Kind::kSwitchModel: {
+        const std::string_view target = op.flag ? "mock-model-b" : "mock-model";
+        expected = model.SwitchModel(target);
+        command = SwitchModel{.model = std::string{target}};
+        break;
+      }
       case Op::Kind::kEndTurnText:
       case Op::Kind::kEndTurnTool:
       case Op::Kind::kFailTurn: {
@@ -354,6 +408,8 @@ TEST_CASE("Property: PromptQueue matches its model on every short run") {
       {.kind = K::kEndTurnTool},
       {.kind = K::kFailTurn},
       {.kind = K::kCompact},
+      {.kind = K::kResume},
+      {.kind = K::kSwitchModel},
       {.kind = K::kSetMode, .delivery = kSteer, .flag = true}};
   EventLoop loop;
   test::TempDir workspace;

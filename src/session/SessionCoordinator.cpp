@@ -1,5 +1,6 @@
 #include "SessionHtmlExport.hpp"
 #include "SessionInternal.hpp"
+#include "UserBashResult.hpp"
 
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
@@ -335,6 +336,7 @@ ReadModelBase BuildInitialReadModel(
   base.records = ProjectRecords(history);
   base.unsupported_record_count = history.unsupported_record_count();
   base.has_deferred_prefix = history.has_deferred_prefix();
+  base.deferred_turn_ids = history.deferred_turn_ids();
   base.has_committed_genesis = prefix.HasGenesis();
   base.labels = ProjectLabels(history);
   const std::vector<std::string> initial_disabled_skills =
@@ -411,23 +413,6 @@ std::vector<StoredRecord> HistoryToStoredRecords(
     });
   }
   return records;
-}
-
-std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
-  if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
-    return outcome.SpawnError("failed to exec subprocess").message;
-  }
-  std::string output = outcome.stdout_data;
-  if (!outcome.stderr_data.empty()) {
-    if (!output.empty() && output.back() != '\n') {
-      output += '\n';
-    }
-    output += "[stderr]\n" + outcome.stderr_data;
-  }
-  if (outcome.stdout_truncated || outcome.stderr_truncated) {
-    output += "\n[output truncated]\n";
-  }
-  return output;
 }
 
 bool IsProviderReadyForModel(
@@ -545,14 +530,6 @@ std::string FormatMcpStartupStatus(
     msg += ", " + std::to_string(failed) + " failed";
   }
   return msg;
-}
-
-bool HasResumableContext(const ConversationHistory& history) {
-  const ActiveWindow window = history.ResolveActiveWindow();
-  return window.boundary != nullptr ||
-         std::ranges::any_of(window.records, [](const auto& entry) {
-           return detail::IsVisibleContent(*entry.record);
-         });
 }
 
 Result<std::string> ResolveSwitchBranchTarget(
@@ -1708,12 +1685,6 @@ void SessionCoordinator::Impl::PublishQueue(std::vector<QueuedPrompt> prompts) {
   Publish(QueuedPromptsChanged{.prompts = std::move(prompts)});
 }
 
-void SessionCoordinator::Impl::ClearAllQueuedPrompts() {
-  if (!broker.State().queued_prompts.empty()) {
-    PublishQueue({});
-  }
-}
-
 Result<void> SessionCoordinator::Impl::EnqueuePrompt(PreparedPrompt prepared,
                                                      PromptDelivery delivery) {
   if (broker.State().queued_prompts.size() >= config.max_queued_prompts) {
@@ -2397,6 +2368,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .records = std::move(next_records),
       .unsupported_record_count = history.unsupported_record_count(),
       .has_deferred_prefix = history.has_deferred_prefix(),
+      .deferred_turn_ids = history.deferred_turn_ids(),
       .labels = coord_detail::ProjectLabels(history),
       .forked_editor_text = std::move(forked_editor_text),
       .context_occupancy = std::move(next_occ),
@@ -2443,26 +2415,6 @@ Result<void> SessionCoordinator::Impl::EnsureFullHistoryLoaded() {
   return Ok();
 }
 
-Result<bool> SessionCoordinator::Impl::HasTurnOnActiveBranch(
-    std::string_view turn_id) {
-  if (turn_id.empty()) {
-    return false;
-  }
-  if (ActiveBranchHasTurn(broker.State(), turn_id)) {
-    return true;
-  }
-  if (!history.has_deferred_prefix()) {
-    return false;
-  }
-  const auto weak = lifetime.Weak();
-  const std::string target{turn_id};
-  PIKE_TRY(EnsureFullHistoryLoaded());
-  if (!weak.Alive()) {
-    return false;
-  }
-  return ActiveBranchHasTurn(broker.State(), target);
-}
-
 Result<SessionCoordinator::InjectHistoryResult>
 SessionCoordinator::Impl::SubmitInjectHistory(
     const pike::session::InjectHistory& command) {
@@ -2472,6 +2424,10 @@ SessionCoordinator::Impl::SubmitInjectHistory(
   if (HasActiveWork()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
+  }
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch model while queued prompts are pending");
   }
   if (command.context.empty() && command.messages.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
@@ -2870,26 +2826,14 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
   return AdmitOrEnqueuePrompt(command);
 }
 
-Result<void> SessionCoordinator::Impl::SubmitResumeRun(
-    const ResumeRun& /*command*/) {
-  if (!coord_detail::HasResumableContext(history)) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "cannot resume run: active branch has no conversation context");
-  }
-  const auto weak = lifetime.Weak();
-  const std::string turn_id = detail::GenerateSessionId();
-  last_run_error.reset();
-  Publish(PromptAdmitted{.prompt = {}, .turn_id = turn_id});
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
-  StartResumeRun(turn_id);
-  return Ok();
-}
-
 Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
     const SwitchModel& command,
     std::optional<pike::ai::ThinkingLevel> scoped_thinking) {
+  if (command.model != settings.Effective().model &&
+      !broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch model while queued prompts are pending");
+  }
   const auto catalog = models.Catalog();
   const auto previous_info = catalog.ResolveModel(settings.Effective().model);
   const auto selected_info = catalog.ResolveModel(command.model);
@@ -2940,7 +2884,7 @@ void SessionCoordinator::Impl::OnCatalogUpdated() {
                             : std::nullopt;
   if ((resolved && coord_detail::IsProviderReadyForModel(
                        catalog, resolved->provider, is_mock)) ||
-      HasActiveWork()) {
+      HasActiveWork() || !broker.State().queued_prompts.empty()) {
     RefreshModelMetadata();
     return;
   }
@@ -2978,6 +2922,10 @@ SessionCoordinator::Impl::CycleModel(bool backward) {
   if (HasActiveWork()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
+  }
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch model while queued prompts are pending");
   }
   const auto& snap = broker.State();
   const std::string_view active_id =
@@ -3195,6 +3143,7 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
                            : config.user_bash_timeout;
   pike::ProcDriver::SpawnConfig spawn{
       .deadline = pike::EventLoop::Now() + timeout,
+      .termination_grace = std::chrono::seconds{2},
       .env_unset = {"PIKE_SESSION_ID", "PIKE_SESSION_LOCATOR", "PIKE_MODEL",
                     "PIKE_REASONING_LEVEL", "PIKE_PROVIDER"},
   };
@@ -3235,27 +3184,27 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
           return;
         }
         self->active_user_bash.Clear(gen);
-        std::string output = coord_detail::UserBashOutput(outcome);
         const bool cancelled =
             outcome.reason == pike::ProcDriver::ExitReason::kCancelled;
-        if (cancelled) {
-          if (!output.empty() && output.back() != '\n') {
-            output += '\n';
-          }
-          output += "Operation aborted";
-        }
         const bool exited =
             outcome.reason == pike::ProcDriver::ExitReason::kExited;
         Impl::FinalizeUserBash(
             weak,
             {.command = cmd,
-             .output = std::move(output),
-             .exit_code = exited ? outcome.exit_code : -1,
+             .output = coord_detail::UserBashOutput(outcome),
+             .exit_code =
+                 exited ? std::optional{outcome.exit_code} : std::nullopt,
              .success = exited && outcome.exit_code == 0,
              .cancelled = cancelled,
              .truncated = outcome.stdout_truncated || outcome.stderr_truncated,
              .exclude_from_context = exclude,
-             .timestamp_ms = detail::NowMs()},
+             .timestamp_ms = detail::NowMs(),
+             .signal = outcome.reason == pike::ProcDriver::ExitReason::kSignaled
+                           ? std::optional{outcome.term_signal}
+                           : std::nullopt,
+             .incomplete_output =
+                 outcome.orphaned_pipe ? std::optional{true} : std::nullopt,
+             .execution_stop = coord_detail::UserBashStop(outcome.reason)},
             req_id);
       });
   if (!spawned) {
@@ -3274,15 +3223,17 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
             return;
           }
           (void)self->user_bash_procs.Cancel(op);
-          Impl::FinalizeUserBash(weak,
-                                 {.command = cmd,
-                                  .output = "Operation aborted",
-                                  .exit_code = -1,
-                                  .success = false,
-                                  .cancelled = true,
-                                  .exclude_from_context = exclude,
-                                  .timestamp_ms = detail::NowMs()},
-                                 req_id);
+          Impl::FinalizeUserBash(
+              weak,
+              {.command = cmd,
+               .output = "Operation aborted. Output may be incomplete",
+               .exit_code = std::nullopt,
+               .success = false,
+               .cancelled = true,
+               .exclude_from_context = exclude,
+               .timestamp_ms = detail::NowMs(),
+               .incomplete_output = true},
+              req_id);
         });
     Publish(UserBashStarted{.request_id = command.request_id,
                             .command = command.command,
@@ -3314,7 +3265,7 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
   const auto weak = lifetime.Weak();
   prompt_queue_held = true;
   if (command.clear_user_queue) {
-    ClearAllQueuedPrompts();
+    ClearAllQueuedPrompts(/*cancel_hook_wait=*/false);
     if (!weak.Alive()) {
       return Ok();
     }
@@ -3358,6 +3309,10 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
     std::string summary, std::optional<pike::ai::TokenUsage> usage,
     std::string details_json) {
   const auto weak = lifetime.Weak();
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch branch while queued prompts are pending");
+  }
   const std::string previous_cursor{history.active_cursor()};
   const HistoryMark mark = MarkHistory();
   if (target_id.empty()) {
@@ -3429,6 +3384,10 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
 
 Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     const SwitchBranch& value) {
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch branch while queued prompts are pending");
+  }
   const auto weak = lifetime.Weak();
   PIKE_TRY(EnsureFullHistoryLoaded());
   if (!weak.Alive()) {
@@ -4035,7 +3994,7 @@ Result<void> SessionCoordinator::EnsureFullHistoryLoaded() {
 Result<bool> SessionCoordinator::HasTurnOnActiveBranch(
     std::string_view turn_id) {
   const pike::EventLoop::CallFrame frame{impl_->loop};
-  return impl_->HasTurnOnActiveBranch(turn_id);
+  return ActiveBranchHasTurn(Snapshot(), turn_id);
 }
 Result<SessionCoordinator::InjectHistoryResult>
 SessionCoordinator::InjectHistory(const session::InjectHistory& command) {

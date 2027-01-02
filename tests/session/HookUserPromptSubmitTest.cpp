@@ -733,12 +733,11 @@ TEST_CASE("Hook user_prompt_submit: Output Spill budgets additional_context") {
     const std::string py = R"PY(
 import json, sys
 sys.stdin.read()
-print(json.dumps({'additional_context': ('a' * 5000) + 'TAIL_MARKER_99'}))
+print(json.dumps({'additional_context': ('a' * 12000) + 'TAIL_MARKER_99'}))
 )PY";
     const std::string script = pike::test::WriteHookTestScript(
         rig.root.Path(), "big.py", py, /*python=*/true);
-    rig.WriteUserHooks({UpsHookJson("big-ctx", script,
-                                    R"({"additional_context_limit":100})")});
+    rig.WriteUserHooks({UpsHookJson("big-ctx", script)});
     rig.Open({.turns = {TextTurn("saw preview")}});
     auto& coord = rig.C();
 
@@ -750,7 +749,7 @@ print(json.dumps({'additional_context': ('a' * 5000) + 'TAIL_MARKER_99'}))
     if (d == nullptr || !d->record) return;
     const auto& content =
         std::get<RuntimeContextDeltaRecord>(*d->record).content;
-    CHECK(content.size() < 1000U);
+    CHECK(content.size() <= 10000U);
     CHECK(content.find("bytes omitted; full output in ") != std::string::npos);
     CHECK(content.starts_with("<hook_context>\n"));
     CHECK(content.ends_with("\n</hook_context>"));
@@ -765,32 +764,31 @@ print(json.dumps({'additional_context': ('a' * 5000) + 'TAIL_MARKER_99'}))
     const std::string spill_file =
         content.substr(p0 + key.size(), p1 - (p0 + key.size()));
     CHECK(pike::test::HookFileExists(spill_file));
-    const std::string expected_full(5000U, 'a');
+    const std::string expected_full(12000U, 'a');
     CHECK(ReadFileOrEmpty(spill_file) == expected_full + "TAIL_MARKER_99");
   }
 
-  SUBCASE("additional_context_limit 0 disables spill and keeps full text") {
+  SUBCASE("small context stays inline verbatim without a spill") {
     UpsRig rig;
     const std::string py = R"PY(
 import json, sys
 sys.stdin.read()
-print(json.dumps({'additional_context': 'b' * 12000}))
+print(json.dumps({'additional_context': 'b' * 400}))
 )PY";
     const std::string script = pike::test::WriteHookTestScript(
-        rig.root.Path(), "nolimit.py", py, /*python=*/true);
-    rig.WriteUserHooks(
-        {UpsHookJson("no-spill", script, R"({"additional_context_limit":0})")});
+        rig.root.Path(), "small.py", py, /*python=*/true);
+    rig.WriteUserHooks({UpsHookJson("small-ctx", script)});
     rig.Open({.turns = {TextTurn("saw full")}});
     auto& coord = rig.C();
 
-    CHECK(PromptSync(rig.loop, coord, "unspilled context").has_value());
+    CHECK(PromptSync(rig.loop, coord, "small context").has_value());
     const auto* d = FindRecord<RuntimeContextDeltaRecord>(
         coord.Snapshot(),
         [](const auto& r) { return r.kind == "hook_context"; });
     CHECK(d != nullptr);
     if (d == nullptr || !d->record) return;
     CHECK(std::get<RuntimeContextDeltaRecord>(*d->record).content ==
-          "<hook_context>\n" + std::string(12000U, 'b') + "\n</hook_context>");
+          "<hook_context>\n" + std::string(400U, 'b') + "\n</hook_context>");
   }
 }
 
@@ -1320,18 +1318,12 @@ TEST_CASE(
     CHECK(FindRecord<pike::session::ContextHandoffRecord>(
               coord.Snapshot(), [](const auto&) { return true; }) != nullptr);
 
-    // ResumeRun.
-    std::vector<RunFinished> fins;
-    auto rf_sub = OnPatch<RunFinished>(
-        coord, [&](const auto& rf) { fins.push_back(rf); });
-    CHECK(coord.Submit(pike::session::ResumeRun{}).has_value());
-    CHECK(PumpUntil(
-        loop, [&] { return fins.size() == 1U && coord.turn_settled(); }, 10s));
-    rf_sub.Reset();
-    CHECK(fins.size() == 1U);
-    if (!fins.empty()) {
-      CHECK(fins[0].outcome == RunOutcome::kCompleted);
-      CHECK_FALSE(fins[0].prompt_dropped);
+    // ResumeRun after completed answer is rejected and never runs hook
+    // (L2 Q153, L6 Q114).
+    const auto post_answer_res = coord.Submit(pike::session::ResumeRun{});
+    CHECK_FALSE(post_answer_res.has_value());
+    if (!post_answer_res) {
+      CHECK(post_answer_res.error().code == pike::ErrorCode::kInvalidArgument);
     }
     CHECK(UpsReadLines(log_path).size() == 1U);
     CHECK(CountUpsPromptRecords(coord.Snapshot()) == 1U);
@@ -1861,4 +1853,108 @@ TEST_CASE(
     }
   }
   CHECK(saw_async_completed);
+}
+
+namespace hook_ups_test {
+
+struct SlowSteerHookFixture {
+  UpsRig rig{};
+  std::string started_marker{};
+  std::optional<pike::session::RunFinished> fin{};
+
+  void Setup(const char* script_name, const char* reply_text) {
+    started_marker = rig.root.Path() + "/steer-started";
+    const std::string body =
+        "import json, sys, time\n"
+        "o = json.loads(sys.stdin.read())\n"
+        "if o['delivery'] == 'steer':\n"
+        "    open('" +
+        started_marker +
+        "', 'w').write('1')\n"
+        "    time.sleep(30)\n";
+    const std::string script = pike::test::WriteHookTestScript(
+        rig.root.Path(), script_name, body, /*python=*/true);
+    rig.WriteUserHooks(
+        {UpsHookJson("slow-steer", script, R"({"timeout_ms":60000})")});
+    rig.Open(
+        {.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn(reply_text)}});
+    auto& coord = rig.C();
+    CHECK(coord
+              .Submit(pike::session::SetQueueMode{
+                  .steering_mode = pike::config::QueueDeliveryMode::kAll})
+              .has_value());
+  }
+
+  void RunUntilSteerInHook() {
+    auto& coord = rig.C();
+    auto sub = OnFirstPatch<pike::session::ToolStarted>(coord, [&] {
+      CHECK(coord
+                .Submit(SubmitPrompt{
+                    .prompt = "steer one",
+                    .delivery = pike::session::PromptDelivery::kSteer})
+                .has_value());
+      CHECK(coord
+                .Submit(SubmitPrompt{
+                    .prompt = "steer two",
+                    .delivery = pike::session::PromptDelivery::kSteer})
+                .has_value());
+    });
+    CHECK(coord.Submit(SubmitPrompt{.prompt = "initial"}).has_value());
+    REQUIRE(PumpUntil(
+        rig.loop, [&] { return pike::test::HookFileExists(started_marker); },
+        5s));
+    sub.Reset();
+    CHECK(coord.Snapshot().queued_prompts.empty());
+  }
+};
+
+}  // namespace hook_ups_test
+
+TEST_CASE(
+    "Hook user_prompt_submit: ClearQueuedPrompts discards input awaiting a "
+    "hook without aborting the run") {
+  using namespace hook_ups_test;
+  SlowSteerHookFixture f;
+  f.Setup("slow-steer-clear.py", "completed without cleared steers");
+  auto& coord = f.rig.C();
+  auto rf_sub =
+      OnPatch<RunFinished>(coord, [&](const auto& rf) { f.fin = rf; });
+  f.RunUntilSteerInHook();
+
+  REQUIRE(coord.Submit(pike::session::ClearQueuedPrompts{}).has_value());
+  REQUIRE(PumpUntil(f.rig.loop, [&] { return f.fin.has_value(); }, 5s));
+  rf_sub.Reset();
+
+  CHECK(f.fin->outcome == RunOutcome::kCompleted);
+  CHECK(coord.turn_settled());
+  CHECK(coord.Snapshot().queued_prompts.empty());
+  CHECK(hook_ups_test::CountUpsPromptRecords(coord.Snapshot()) == 1U);
+  for (const auto& req : f.rig.models->Inference().RecordedRequests()) {
+    for (const auto& m : req.messages) {
+      CHECK(m.content.find("steer one") == std::string::npos);
+      CHECK(m.content.find("steer two") == std::string::npos);
+    }
+  }
+}
+
+TEST_CASE(
+    "Hook user_prompt_submit: interrupt with clear_user_queue drops input "
+    "awaiting a hook") {
+  using namespace hook_ups_test;
+  SlowSteerHookFixture f;
+  f.Setup("slow-steer-int-clear.py", "unused after abort");
+  auto& coord = f.rig.C();
+  auto rf_sub =
+      OnPatch<RunFinished>(coord, [&](const auto& rf) { f.fin = rf; });
+  f.RunUntilSteerInHook();
+
+  REQUIRE(coord.Submit(pike::session::InterruptRun{.clear_user_queue = true})
+              .has_value());
+  REQUIRE(PumpUntil(f.rig.loop, [&] { return f.fin.has_value(); }, 5s));
+  rf_sub.Reset();
+
+  CHECK(f.fin->outcome == RunOutcome::kAborted);
+  CHECK(coord.turn_settled());
+  CHECK(coord.Snapshot().queued_prompts.empty());
+  CHECK(hook_ups_test::CountUpsPromptRecords(coord.Snapshot()) == 1U);
 }

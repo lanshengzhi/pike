@@ -22,7 +22,7 @@ namespace pike {
 // Non-blocking child-process driver running on the single-threaded epoll
 // reactor. Spawns children in their own session (process group), streams
 // stdout/stderr incrementally up to a per-stream byte cap, enforces
-// deadlines by killing the whole process group, and reaps exit statuses via
+// deadlines by killing the whole process group, and observes exit via
 // pidfd readiness on the reactor thread, without worker threads or
 // blocking waits. Failed spawns and destruction hand killed children to the
 // reactor; if pidfd setup fails, timer-driven waitpid retries need no new
@@ -46,6 +46,7 @@ class ProcDriver {
   //               reaped.
   // kCancelled:   Cancel() was requested; the process group was terminated and
   //               reaped.
+  // kUnknown:     the child's exit status was lost.
   // kSpawnFailed: child failed before exec completed (chdir/exec error or
   //               exec-confirmation timeout); `exec_errno` carries the errno
   //               (when non-zero) and `spawn_error` carries the structured
@@ -56,28 +57,35 @@ class ProcDriver {
     kTimeout,
     kCancelled,
     kSpawnFailed,
+    kUnknown,
   };
 
   struct Outcome {
     ExitReason reason{ExitReason::kExited};
-    int exit_code{-1};   // WEXITSTATUS when reason == kExited, -1 otherwise.
-    int term_signal{0};  // WTERMSIG when reason == kSignaled, 0 otherwise.
+    int exit_code{-1};   // Exit status when reason == kExited, -1 otherwise.
+    int term_signal{0};  // Signal when reason == kSignaled, 0 otherwise.
     int exec_errno{0};   // Child chdir/exec errno when reason == kSpawnFailed.
     std::optional<Error> spawn_error{};  // Set when reason == kSpawnFailed.
     std::string stdout_data{};
     std::string stderr_data{};
     bool stdout_truncated{false};
     bool stderr_truncated{false};
-    // True when the child leader exited while descendants still held output
-    // pipes open past SpawnConfig::orphan_pipe_drain_window and were
-    // terminated.
+    // A reader was closed before EOF. Output may be incomplete even when
+    // a writer outside the process group survived the cleanup.
     bool orphaned_pipe{false};
+    // The orphan drain expired and the kernel accepted a group SIGKILL.
+    bool orphaned_group_signaled{false};
+
+    // Human-readable status for helpers without a command-specific renderer.
+    [[nodiscard]] std::string DescribeStatus() const;
 
     // Normalizes a kSpawnFailed outcome into a structured Error, filling in
     // `sys_or_http_code` from `exec_errno` when absent.
     [[nodiscard]] Error SpawnError(
         std::string_view fallback_prefix = "failed to spawn subprocess") const;
   };
+
+  static constexpr EventLoop::Milliseconds kShortHelperGrace{500};
 
   struct SpawnConfig {
     // Per-stream capture cap. Bytes beyond the cap are dropped and the
@@ -108,12 +116,10 @@ class ProcDriver {
     // child times out or is cancelled. Default 0ms preserves immediate
     // SIGKILL semantics.
     EventLoop::Milliseconds termination_grace{0};
-    // Optional post-exit drain window when the child leader has already exited
-    // (observed via pidfd) while descendant processes still hold inherited
-    // output pipes open. Once the window expires without EOF, surviving
-    // process-group members are SIGKILLed, remaining pipe readers are closed,
-    // Outcome::orphaned_pipe is set to true, and the leader's exit status is
-    // preserved. Default nullopt preserves unbounded pipe draining.
+    // Drain after leader exit or final group signal, whichever comes last.
+    // Shorter windows are allowed. The default and maximum are 200 ms.
+    // At expiry, kill the owned group if needed, close outstanding readers
+    // and mark orphaned_pipe while preserving the leader's outcome.
     std::optional<EventLoop::Milliseconds> orphan_pipe_drain_window{};
     // When set, the child chdirs into this directory before exec; a chdir
     // failure surfaces asynchronously through ExitCallback with

@@ -1476,7 +1476,7 @@ TEST_CASE(
 
 TEST_CASE(
     "Hook post_tool_use: <hook_context> Output Spill budgeting spills large "
-    "context and limit 0 disables spill") {
+    "context and keeps small context inline") {
   using namespace hook_post_tool_test;
   std::string big_ctx = "HEAD_HOOK_SPILL_CTX\n";
   for (int i = 0; i < 300; ++i) {
@@ -1493,8 +1493,7 @@ TEST_CASE(
     if (e == std::string::npos) return "";
     return content.substr(start, e - start);
   };
-  const auto setup_big_hook = [&](PostToolEnv& env, std::string_view name,
-                                  std::string_view limit_json) {
+  const auto setup_big_hook = [&](PostToolEnv& env, std::string_view name) {
     const std::string payload_file =
         env.root.Path() + "/" + std::string{name} + "_payload.txt";
     WriteFile(payload_file, big_ctx);
@@ -1507,14 +1506,12 @@ TEST_CASE(
             "    txt = f.read()\n"
             "print(json.dumps({'additional_context': txt}))\n",
         true);
-    env.WritePostHooks(
-        {pike::test::BuildHookJsonConfig(name, py, "bash", limit_json)});
+    env.WritePostHooks({pike::test::BuildHookJsonConfig(name, py, "bash")});
   };
 
-  SUBCASE(
-      "small additional_context_limit spills and references recovery file") {
+  SUBCASE("over-budget context spills and references recovery file") {
     PostToolEnv env;
-    setup_big_hook(env, "big-ctx-spill", R"({"additional_context_limit":80})");
+    setup_big_hook(env, "big-ctx-spill");
     env.Open({.turns = {pike::test::ToolTurn({BashCall("b_spctx", "echo ok")}),
                         pike::test::TextTurn("done")}},
              ExecutionPolicy::FullAccess(), true);
@@ -1526,7 +1523,7 @@ TEST_CASE(
     const std::string inner = inner_block(rec->content);
     CAPTURE(inner);
     REQUIRE_FALSE(inner.empty());
-    CHECK(inner.size() <= 80U * 4U);
+    CHECK(inner.size() <= 10000U);
     CHECK(inner.find("HEAD_HOOK_SPILL_CTX") != std::string::npos);
     CHECK(inner.find("TAIL_HOOK_SPILL_CTX") != std::string::npos);
 
@@ -1542,9 +1539,16 @@ TEST_CASE(
     CHECK(ReadFileOrEmpty(spill_path) == big_ctx);
   }
 
-  SUBCASE("additional_context_limit 0 disables spill and keeps full text") {
+  SUBCASE("small context stays inline verbatim") {
     PostToolEnv env;
-    setup_big_hook(env, "big-ctx-nospill", R"({"additional_context_limit":0})");
+    const std::string small = "SMALL_POST_HOOK_CTX";
+    const std::string py = pike::test::WriteHookTestScript(
+        env.root.Path(), "small_ctx_hook.py",
+        "import json\n"
+        "print(json.dumps({'additional_context': 'SMALL_POST_HOOK_CTX'}))\n",
+        true);
+    env.WritePostHooks(
+        {pike::test::BuildHookJsonConfig("small-post-ctx", py, "bash")});
     env.Open({.turns = {pike::test::ToolTurn({BashCall("b_spctx0", "echo ok")}),
                         pike::test::TextTurn("done")}},
              ExecutionPolicy::FullAccess(), true);
@@ -1553,7 +1557,7 @@ TEST_CASE(
     const auto* rec =
         pike::test::MustHookToolRecord(env.C().Snapshot(), "b_spctx0");
     CHECK(rec->success);
-    CHECK(inner_block(rec->content) == big_ctx);
+    CHECK(inner_block(rec->content) == small);
     CHECK(rec->content.find("bytes omitted") == std::string::npos);
   }
 }
@@ -1638,4 +1642,81 @@ TEST_CASE(
     CHECK_FALSE(HasEntryText(*cd, "error", "deny_cfg_fail_detail"));
   }
   if (cg != nullptr) CHECK(cg->status == "completed");
+}
+
+TEST_CASE(
+    "Hook post_tool_use context: batch total budget caps nested script hook "
+    "contexts and spills combined batch") {
+  using namespace hook_post_tool_test;
+  PostToolEnv env;
+  const std::string inner_py = pike::test::WriteHookTestScript(
+      env.root.Path(), "nested_batch_post.py",
+      "import json, sys\n"
+      "o = json.loads(sys.stdin.read())\n"
+      "cmd = o['tool']['arguments'].get('command', '')\n"
+      "tag = 'TWO' if 'second' in cmd else 'ONE'\n"
+      "print(json.dumps({'additional_context': 'NEST_BATCH_HEAD_' + tag + "
+      "'_' + 'n' * 5200 + '_NEST_BATCH_TAIL_' + tag}))\n",
+      true);
+  env.WritePostHooks(
+      {pike::test::BuildHookJsonConfig("nested-batch-post", inner_py, "bash")});
+  const std::string code =
+      "await tools.bash({command: 'echo first_inner'});"
+      "await tools.bash({command: 'echo second_inner'});"
+      "text('NESTED_BATCH_DONE');";
+  env.Open(
+      {.turns = {pike::test::ToolTurn({CodemodeCall("cm_nested_batch", code)}),
+                 pike::test::TextTurn("done")}},
+      ExecutionPolicy::FullAccess(), true);
+  REQUIRE(env.SubmitSettled());
+  const auto* r =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_nested_batch");
+  REQUIRE(r != nullptr);
+  CAPTURE(r->content);
+  CHECK(r->success);
+  const std::size_t block_pos = r->content.find("<hook_context>");
+  REQUIRE(block_pos != std::string::npos);
+  CHECK(r->content.size() - block_pos <= 10000U);
+  const std::string anchor = "bytes omitted; full output in ";
+  const std::size_t p = r->content.find(anchor);
+  REQUIRE(p != std::string::npos);
+  const std::size_t start = p + anchor.size();
+  const std::size_t end = r->content.find(']', start);
+  REQUIRE(end != std::string::npos);
+  const std::string spill_path = r->content.substr(start, end - start);
+  CHECK(pike::test::HookFileExists(spill_path));
+  const std::string spilled = ReadFileOrEmpty(spill_path);
+  CHECK(spilled.find("NEST_BATCH_HEAD_ONE_") != std::string::npos);
+  CHECK(spilled.find("_NEST_BATCH_TAIL_TWO") != std::string::npos);
+  CHECK(spilled.size() > 10000U);
+}
+
+TEST_CASE(
+    "Hook post_tool_use context: small nested script hook batch stays "
+    "unchanged") {
+  using namespace hook_post_tool_test;
+  PostToolEnv env;
+  const std::string inner_py = pike::test::WriteHookTestScript(
+      env.root.Path(), "nested_small_post.py",
+      "import json, sys\n"
+      "sys.stdin.read()\n"
+      "print(json.dumps({'additional_context': 'NESTED_SMALL_CTX'}))\n",
+      true);
+  env.WritePostHooks(
+      {pike::test::BuildHookJsonConfig("nested-small-post", inner_py, "bash")});
+  env.Open({.turns = {pike::test::ToolTurn({CodemodeCall(
+                          "cm_nested_small",
+                          "await tools.bash({command: 'echo one_inner'});"
+                          "text('SMALL_NESTED_DONE');")}),
+                      pike::test::TextTurn("done")}},
+           ExecutionPolicy::FullAccess(), true);
+  REQUIRE(env.SubmitSettled());
+  const auto* r =
+      pike::test::MustHookToolRecord(env.C().Snapshot(), "cm_nested_small");
+  REQUIRE(r != nullptr);
+  CAPTURE(r->content);
+  CHECK(r->success);
+  CHECK(r->content.find("NESTED_SMALL_CTX") != std::string::npos);
+  CHECK(r->content.find("bytes omitted") == std::string::npos);
+  CHECK(r->content.find("full output in") == std::string::npos);
 }

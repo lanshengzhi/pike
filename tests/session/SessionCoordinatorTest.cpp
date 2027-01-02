@@ -37,6 +37,31 @@ std::optional<RunFinished> RunCapture(EventLoop& loop, SessionCoordinator& c,
 
 }  // namespace
 
+TEST_CASE("Operator shell reports signals and incomplete output") {
+  SessionHarness h{{}, "operator-shell"};
+  auto run = [&](std::string command) {
+    REQUIRE(SubmitUserBashAndWait(h.loop, h.coordinator,
+                                  RunUserBash{.command = std::move(command)})
+                .has_value());
+    return std::get<UserBashRecord>(*h.Snapshot().records.back().record);
+  };
+  SUBCASE("a signal has no exit code") {
+    const auto signaled = run("kill -TERM $$");
+    CHECK_FALSE(signaled.success);
+    CHECK_FALSE(signaled.exit_code.has_value());
+    CHECK(signaled.signal == 15);
+    CheckHas(signaled.output, "signal 15");
+  }
+  SUBCASE("an open pipe leaves a warning and preserves the exit code") {
+    const auto orphan = run("sleep 2 & exit 0");
+    CHECK(orphan.success);
+    CHECK(orphan.exit_code == 0);
+    CHECK(orphan.incomplete_output == true);
+    CHECK_FALSE(orphan.truncated);
+    CheckHas(orphan.output, "output may be incomplete");
+  }
+}
+
 TEST_CASE("SessionCoordinator: patches, interrupts, and shared runtime") {
   SUBCASE("patches replay operator shell output and session close") {
     SessionHarness h{
@@ -1453,7 +1478,7 @@ TEST_CASE(
   const std::string turn1_last_cursor = coord->Snapshot().active_cursor;
   REQUIRE_FALSE(turn1_id.empty());
 
-  // Mutate branch-scoped state before Turn 2: name, model, thinking.
+  // Rename the Session and change branch-scoped model and thinking choices.
   REQUIRE(coord->Submit(SessionCommand{SetSessionName{.name = "Branch Two"}})
               .has_value());
   REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "mock-model-b"}})
@@ -1481,13 +1506,14 @@ TEST_CASE(
   CHECK(switched_patch->active_cursor == turn1_last_cursor);
   CHECK(switched_patch->model == std::optional<std::string>{"mock-model-a"});
   CHECK(switched_patch->thinking_level == std::optional<std::string>{"low"});
-  CHECK(switched_patch->session_name == std::optional<std::string>{""});
+  CHECK(switched_patch->session_name ==
+        std::optional<std::string>{"Branch Two"});
 
   const auto& snap = coord->Snapshot();
   CHECK(snap.active_cursor == turn1_last_cursor);
   CHECK(snap.model == "mock-model-a");
   CHECK(snap.thinking_level == "low");
-  CHECK(snap.session_name.empty());
+  CHECK(snap.session_name == "Branch Two");
 
   // Next turn verifies ScriptStore was replayed from Turn 1 ('from_turn_1')
   // and write tool executes cleanly.

@@ -35,6 +35,7 @@ namespace pike::tools::detail {
 namespace {
 
 using pike::kUtf8Bom;
+using pike::ai::ToolEffect;
 using pike::utf8::AppendCodepoint;
 using pike::utf8::DecodeNext;
 
@@ -173,9 +174,16 @@ mode_t ReadProcessUmask() noexcept {
   return mode_t{0022};
 }
 
+// Atomic `rename` is the cancellation boundary (L3b Q70, L4 Q127): pre-rename
+// errors unlink staging and leave target unchanged; no fsync (L3b Q68, Q77).
 pike::Status WriteFileAtomicallyWithIdentity(
     const std::string& path, std::string_view content, mode_t default_mode,
-    std::optional<DeviceInode> expected_identity) {
+    std::optional<DeviceInode> expected_identity,
+    pike::CancelToken cancel_token) {
+  if (cancel_token.IsCancelled()) {
+    return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
+  }
+
   struct stat before{};
   bool found_regular = false;
   DeviceInode before_identity{};
@@ -243,10 +251,10 @@ pike::Status WriteFileAtomicallyWithIdentity(
                           "': " + std::strerror(saved))
         .WithSysOrHttpCode(saved);
   }
-  PIKE_TRY(pike::WriteAllFd(tmp_fd.Get(), content, "'" + path + "'"));
-  if (::fsync(tmp_fd.Get()) != 0 && errno != EINVAL && errno != EROFS) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot fsync '" + path + "': " + std::strerror(errno));
+  if (pike::Status written =
+          pike::WriteAllFd(tmp_fd.Get(), content, "'" + path + "'");
+      !written.has_value()) {
+    return std::unexpected(std::move(written.error()));
   }
   if (tmp_fd.Close() != 0) {
     return pike::Fail(pike::ErrorCode::kIoError,
@@ -271,6 +279,11 @@ pike::Status WriteFileAtomicallyWithIdentity(
                          : pike::Fail(pike::ErrorCode::kIoError,
                                       "cannot stat '" + path +
                                           "': " + std::strerror(errno));
+  }
+
+  // Recheck cancellation immediately before the atomic replacement boundary.
+  if (cancel_token.IsCancelled()) {
+    return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
   }
 
   if (::rename(tmp_template.c_str(), path.c_str()) != 0) {
@@ -1786,7 +1799,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                                     !options.raw_script_text &&
                                     !options.max_chars.has_value();
   if (is_direct_model_read && !args.limit.has_value() &&
-      (effective_offset == 1 || effective_offset == 0)) {
+      effective_offset == 1) {
     struct stat st{};
     if (::stat(resolved.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_size > 0 &&
@@ -1795,12 +1808,6 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
       effective_limit = read_kernel::kBlindLargeFilePreviewLines;
       effective_max_chars = read_kernel::kBlindLargeFilePreviewMaxChars;
     }
-  }
-  if (args.column_offset.has_value() && effective_offset < 1) {
-    return FailOutcome(
-        request,
-        pike::MakeError(pike::ErrorCode::kInvalidArgument,
-                        "read: column_offset requires a forward offset"));
   }
   const read_kernel::ReadRequest kernel_req{
       .display_path = args.path,
@@ -1870,49 +1877,68 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   return outcome;
 }
 
+ToolOutcome FailUnpublished(const ToolCallRequest& request, pike::Error err) {
+  return FailOutcome(request, std::move(err), {},
+                     ToolEffect::kDefinitelyNoEffect);
+}
+
 ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
-                         const ApprovedTarget& target) {
+                         const ApprovedTarget& target,
+                         pike::CancelToken cancel_token) {
+  if (cancel_token.IsCancelled()) {
+    return FailUnpublished(request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                    "Operation aborted"));
+  }
   if (pike::Status st = CheckStillApproved(target, args.path);
       !st.has_value()) {
-    return FailOutcome(request, std::move(st.error()));
+    return FailUnpublished(request, std::move(st.error()));
   }
-  if (const pike::Status st = pike::MakeDirectories(
+  if (pike::Status st = pike::MakeDirectories(
           pike::DirectoryOfPath(target.write_target), 0755, false, "directory");
       !st.has_value()) {
-    return FailOutcome(request, st.error());
+    return FailUnpublished(request, std::move(st.error()));
   }
-  if (const pike::Status st = WriteFileAtomicallyWithIdentity(
-          target.write_target, args.content, 0644, target.authorized_identity);
+  if (pike::Status st = WriteFileAtomicallyWithIdentity(
+          target.write_target, args.content, 0644, target.authorized_identity,
+          cancel_token);
       !st.has_value()) {
-    return FailOutcome(request, st.error());
+    return FailUnpublished(request, std::move(st.error()));
   }
-  return OkOutcome(request, "wrote " + std::to_string(args.content.size()) +
-                                " bytes to " + args.path);
+  return OkOutcome(
+      request,
+      "wrote " + std::to_string(args.content.size()) + " bytes to " + args.path,
+      ToolEffect::kTookEffect);
 }
 
 ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
                         const ApprovedTarget& target,
-                        std::size_t max_read_bytes) {
+                        std::size_t max_read_bytes,
+                        pike::CancelToken cancel_token) {
+  if (cancel_token.IsCancelled()) {
+    return FailUnpublished(request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                    "Operation aborted"));
+  }
   if (pike::Status st = CheckStillApproved(target, args.path);
       !st.has_value()) {
-    return FailOutcome(request, std::move(st.error()));
+    return FailUnpublished(request, std::move(st.error()));
   }
   auto snapshot = ReadWholeFile(target.write_target, max_read_bytes,
                                 target.authorized_identity);
   if (!snapshot.has_value()) {
-    return FailOutcome(request, std::move(snapshot.error()));
+    return FailUnpublished(request, std::move(snapshot.error()));
   }
   auto planned = !args.line_edits.empty()
                      ? BuildLineEditPlan(snapshot->data, args.line_edits,
                                          args.path, args.snapshot.value_or(""))
                      : BuildEditPlan(snapshot->data, args.edits, args.path);
   if (!planned.has_value()) {
-    return FailOutcome(request, std::move(planned.error()));
+    return FailUnpublished(request, std::move(planned.error()));
   }
-  if (const pike::Status st = WriteFileAtomicallyWithIdentity(
-          target.write_target, planned->updated, 0644, snapshot->identity);
+  if (pike::Status st = WriteFileAtomicallyWithIdentity(
+          target.write_target, planned->updated, 0644, snapshot->identity,
+          cancel_token);
       !st.has_value()) {
-    return FailOutcome(request, st.error());
+    return FailUnpublished(request, std::move(st.error()));
   }
 
   UnifiedDiffResult diff_res = MakeUnifiedDiff(
@@ -1940,7 +1966,8 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
     }
     summary += ")";
   }
-  ToolOutcome outcome = OkOutcome(request, std::move(summary));
+  ToolOutcome outcome =
+      OkOutcome(request, std::move(summary), ToolEffect::kTookEffect);
   if (!diff_res.diff.empty()) {
     pike::json::Writer w;
     w.BeginObject();
@@ -2039,12 +2066,7 @@ MultiFileOutcome ExecuteReadMany(const ToolCallRequest& request,
         }
         w.EndArray();
         w.Field("match_count", match_count);
-        w.Field("truncated",
-                text->has_more ||
-                    std::ranges::any_of(
-                        text->page.lines, [](const read_kernel::LineSlice& l) {
-                          return l.soft_truncated_kept_chars > 0U;
-                        }));
+        w.Field("truncated", text->has_more);
         w.EndObject();
         continue;
       }
@@ -2150,7 +2172,11 @@ pike::Result<PlannedFileEdit> PlanEditManyEntry(const EditManyFileEntry& entry,
   };
 }
 
-pike::Status CommitPlannedFileEdit(const PlannedFileEdit& p) {
+pike::Status CommitPlannedFileEdit(const PlannedFileEdit& p,
+                                   pike::CancelToken cancel_token) {
+  if (cancel_token.IsCancelled()) {
+    return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
+  }
   if (p.create_parents) {
     const std::string parent_dir = pike::DirectoryOfPath(p.write_target);
     if (!parent_dir.empty()) {
@@ -2165,7 +2191,7 @@ pike::Status CommitPlannedFileEdit(const PlannedFileEdit& p) {
     }
   }
   return WriteFileAtomicallyWithIdentity(p.write_target, p.updated, 0644,
-                                         p.identity);
+                                         p.identity, cancel_token);
 }
 
 std::string JoinPlanPaths(std::span<const PlannedFileEdit> plans) {
@@ -2193,9 +2219,12 @@ std::string FormatEditManyPartialFailure(std::span<const PlannedFileEdit> plans,
 MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
                                  const EditManyArgs& args,
                                  std::span<const ApprovedTarget> targets,
-                                 std::size_t max_read_bytes) {
+                                 std::size_t max_read_bytes,
+                                 pike::CancelToken cancel_token) {
   auto fail = [&](pike::Error err) {
-    return MultiFileOutcome{.outcome = FailOutcome(request, std::move(err))};
+    return MultiFileOutcome{.outcome =
+                                FailOutcome(request, std::move(err), {},
+                                            ToolEffect::kDefinitelyNoEffect)};
   };
   std::vector<PlannedFileEdit> plans;
   plans.reserve(args.files.size());
@@ -2227,10 +2256,15 @@ MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
   observed.reserve(plans.size());
   for (std::size_t i = 0U; i < plans.size(); ++i) {
     const PlannedFileEdit& p = plans[i];
-    if (const pike::Status st = CommitPlannedFileEdit(p); !st.has_value()) {
-      pike::Error err = st.error();
-      err.message = FormatEditManyPartialFailure(plans, i, err.message);
-      return {.outcome = FailOutcome(request, std::move(err)),
+    if (pike::Status st = CommitPlannedFileEdit(p, cancel_token);
+        !st.has_value()) {
+      pike::Error err = std::move(st.error());
+      const pike::ai::ToolEffect effect =
+          i > 0U ? ToolEffect::kTookEffect : ToolEffect::kDefinitelyNoEffect;
+      if (!(err.code == pike::ErrorCode::kCancelled && i == 0U)) {
+        err.message = FormatEditManyPartialFailure(plans, i, err.message);
+      }
+      return {.outcome = FailOutcome(request, std::move(err), {}, effect),
               .observed_paths = std::move(observed)};
     }
     ++edited_files;
@@ -2245,7 +2279,7 @@ MultiFileOutcome ExecuteEditMany(const ToolCallRequest& request,
   w.Field("total_files", edited_files);
   w.Field("total_edits", total_edits);
   w.EndObject();
-  return {.outcome = OkOutcome(request, w.Finish()),
+  return {.outcome = OkOutcome(request, w.Finish(), ToolEffect::kTookEffect),
           .observed_paths = std::move(observed)};
 }
 

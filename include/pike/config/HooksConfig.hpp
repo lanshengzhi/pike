@@ -104,17 +104,15 @@ struct HookSandboxConfig {
 // Snake_case Wire Struct for a single Lifecycle Hook entry in `hooks.json`.
 // On `hooks.json` wire input `name`, `matcher`, `env`, `timeout_ms`,
 // `on_error`, `status_message`, `async` (`is_async` in C++),
-// `additional_context_limit`, and `sandbox` are optional (`command` is
-// required). `is_async` marks fire-and-forget background hooks with no
-// control effects and no context injection.
+// and `sandbox` are optional (`command` is required). `is_async` marks
+// fire-and-forget background hooks with no control effects and no context
+// injection.
 // `LoadHooksConfig` returns resolved entries where defaults and normalization
 // have been applied and provenance + compiled matcher populated:
 //   - `name`: non-empty (defaults to basename of `command[0]`)
 //   - `command[0]`: relative paths containing `/` resolved against the owning
 //     `hooks.json` directory; bare names kept for `PATH`; absolute unchanged
 //   - `timeout_ms`: per-event default when omitted (positive when explicit)
-//   - `additional_context_limit`: Output Spill token budget (default `2500`,
-//     `0` disables spilling); non-negative integer only
 //   - `on_error`: downgraded from `deny` to `warn` on
 //   `post_tool_use`/`pre_compact`
 //   - `sandbox`: kept raw (`std::optional`); resolve effective settings via
@@ -130,7 +128,6 @@ struct HookDefinition {
   HookErrorPolicy on_error{HookErrorPolicy::kWarn};
   std::string status_message{};
   bool is_async{false};
-  std::uint64_t additional_context_limit{2500};
   std::optional<HookSandboxConfig> sandbox{};
 
   // Provenance and compiled state populated by `LoadHooksConfig` (excluded
@@ -151,7 +148,6 @@ struct HookDefinition {
         Field("on_error", &T::on_error),
         Field("status_message", &T::status_message, {.omit_empty = true}),
         Field("async", &T::is_async),
-        Field("additional_context_limit", &T::additional_context_limit),
         Field("sandbox", &T::sandbox),
     };
   }

@@ -441,8 +441,11 @@ struct JsonStruct<pike::session::UserBashRecord> {
     using T = pike::session::UserBashRecord;
     return std::make_tuple(
         Field("command", &T::command), Field("output", &T::output),
-        Field("exit_code", &T::exit_code), Field("success", &T::success),
-        Field("cancelled", &T::cancelled), Field("truncated", &T::truncated),
+        Field("exit_code", &T::exit_code), Field("signal", &T::signal),
+        Field("execution_stop", &T::execution_stop),
+        Field("incomplete_output", &T::incomplete_output),
+        Field("success", &T::success), Field("cancelled", &T::cancelled),
+        Field("truncated", &T::truncated),
         Field("full_output_path", &T::full_output_path, {.omit_empty = true}),
         Field("exclude_from_context", &T::exclude_from_context),
         Field("timestamp_ms", &T::timestamp_ms));
@@ -1072,6 +1075,7 @@ struct LazyLineEntry {
   LazyEntryKind kind{LazyEntryKind::kOther};
   std::string id{};
   std::string parent_id{};
+  std::string turn_id{};
 };
 
 struct LazyIndexScan {
@@ -1145,6 +1149,12 @@ bool TryFastIndexLine(std::string_view line, std::uint64_t offset,
   if (!id || id->empty()) return false;
   const auto parent = ExtractFastParentId(prefix);
   if (!parent) return false;
+  // The writer puts the envelope before any nested object or array. A key
+  // inside a body (such as a Script Store write) cannot identify a Prompt Run.
+  const auto envelope = prefix.substr(0, prefix.find_first_of("[{", 1));
+  const auto turn = ExtractUnescapedQuotedField(envelope, "\"turn_id\":\"");
+  // Long, escaped or noncanonical fields need the same JSON decoding as replay.
+  if (!turn && line.contains("\"turn_id\"")) return false;
   if (const auto ts = ExtractUnescapedQuotedField(prefix, "\"timestamp\":\"");
       ts && !ts->empty()) {
     const std::int64_t ms = ParseIsoTimestampMs(*ts).value_or(scan.updated_ms);
@@ -1164,6 +1174,7 @@ bool TryFastIndexLine(std::string_view line, std::uint64_t offset,
       .kind = kind,
       .id = std::string{*id},
       .parent_id = std::move(resolved_parent),
+      .turn_id = std::string{turn.value_or("")},
   });
   return true;
 }
@@ -1227,6 +1238,7 @@ bool IndexLineDomFallback(std::string_view line, std::uint64_t offset,
       .kind = kind,
       .id = std::string{*id},
       .parent_id = std::move(parent_id),
+      .turn_id = std::string{e.GetString("turn_id").value_or("")},
   });
   return true;
 }
@@ -1304,6 +1316,7 @@ struct LazySelectionPlan {
   std::vector<std::size_t> selected_indices{};
   std::vector<std::size_t> pre_window_context_indices{};
   std::vector<std::uint8_t> is_active_lineage{};
+  std::vector<std::string> deferred_turn_ids{};
   std::string active_leaf_id{};
   std::uint64_t deferred_compaction_count{0};
   bool is_lazy{false};
@@ -1314,10 +1327,13 @@ void PopulateLazyCompactionPlan(const LazyIndexScan& scan,
                                 std::size_t kept_start,
                                 LazySelectionPlan& plan) {
   plan.is_lazy = true;
-  std::size_t last_info = lineage.size();
+  std::unordered_set<std::string_view> seen_turns;
   std::vector<std::size_t> pre_window_positions;
   for (std::size_t i = 0; i < kept_start; ++i) {
     const LazyLineEntry& entry = scan.entries[lineage[i]];
+    if (!entry.turn_id.empty() && seen_turns.insert(entry.turn_id).second) {
+      plan.deferred_turn_ids.push_back(entry.turn_id);
+    }
     const LazyEntryKind k = entry.kind;
     if (k == LazyEntryKind::kSessionGenesis ||
         k == LazyEntryKind::kRuntimeDelta ||
@@ -1327,18 +1343,10 @@ void PopulateLazyCompactionPlan(const LazyIndexScan& scan,
                k == LazyEntryKind::kThinkingLevelChange ||
                k == LazyEntryKind::kAssistant) {
       plan.pre_window_context_indices.push_back(lineage[i]);
-    } else if (k == LazyEntryKind::kSessionInfo) {
-      last_info = i;
     } else if (k == LazyEntryKind::kCompaction) {
       ++plan.deferred_compaction_count;
     }
   }
-  if (last_info < kept_start) pre_window_positions.push_back(last_info);
-  std::sort(pre_window_positions.begin(), pre_window_positions.end());
-  pre_window_positions.erase(
-      std::unique(pre_window_positions.begin(), pre_window_positions.end()),
-      pre_window_positions.end());
-
   plan.is_active_lineage.assign(scan.entries.size(), 0U);
   std::vector<std::uint8_t> selected_mask(scan.entries.size(), 0U);
   for (const std::size_t pos : pre_window_positions) {
@@ -1482,7 +1490,7 @@ Result<std::optional<SessionSnapshot>> TryParseLazyPreCompactionFromFd(
     return std::optional<SessionSnapshot>{std::nullopt};
   }
 
-  const LazySelectionPlan plan = PlanLazySelection(scan);
+  LazySelectionPlan plan = PlanLazySelection(scan);
   SessionSnapshot snap;
   snap.header = std::move(scan.header);
   snap.summary.session_id = snap.header.id;
@@ -1567,6 +1575,7 @@ Result<std::optional<SessionSnapshot>> TryParseLazyPreCompactionFromFd(
                                 resolved, line_buf));
     snap.deferred_context_settings = std::move(deferred_ctx);
     snap.deferred_compaction_count = plan.deferred_compaction_count;
+    snap.deferred_index.turn_ids = std::move(plan.deferred_turn_ids);
     snap.deferred_index.entries.reserve(scan.entries.size());
     for (LazyLineEntry& entry : scan.entries) {
       snap.deferred_index.entries.push_back({

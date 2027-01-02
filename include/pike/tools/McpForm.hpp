@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace pike::tui {
+namespace pike::tools {
 
 // One field of the form an MCP server asks the operator to fill in, with the
 // operator's answer so far. Every text in it but `text` as typed by the
@@ -40,8 +40,8 @@ struct ElicitationField {
   std::string pattern{};  // Shown only: the server's regex dialect is unknown.
   std::optional<std::uint64_t> min_size{};  // Characters, or chosen options.
   std::optional<std::uint64_t> max_size{};
-  std::optional<double> minimum{};
-  std::optional<double> maximum{};
+  std::optional<long double> minimum{};
+  std::optional<long double> maximum{};
 
   std::string text{};             // kText, kNumber, kInteger
   std::vector<Option> options{};  // The other kinds; kBoolean has two.
@@ -70,4 +70,8 @@ struct ElicitationField {
 [[nodiscard]] std::string EncodeElicitationContent(
     const std::vector<ElicitationField>& fields);
 
-}  // namespace pike::tui
+// Check the original form before accepting an answer at either boundary.
+[[nodiscard]] Status ValidateElicitationContent(std::string_view schema_json,
+                                                std::string_view content_json);
+
+}  // namespace pike::tools

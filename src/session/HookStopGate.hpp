@@ -17,12 +17,6 @@ class Writer;
 
 namespace pike::session::stop_hook_detail {
 
-// Token budget for the concatenated blocking `stop` feedback (after each
-// blocking hook's own `additional_context` has been budgeted against its
-// `additional_context_limit`). Budgeted through `BudgetHookAdditionalContext`
-// with label `"stop"`; spilling writes the full combined text to recovery file.
-inline constexpr std::uint64_t kCombinedStopContextLimit = 2500;
-
 struct StopHookGateInput {
   std::shared_ptr<pike::tools::HookRunner> hook_runner{};
   std::shared_ptr<const pike::config::HooksConfig> active_hooks{};

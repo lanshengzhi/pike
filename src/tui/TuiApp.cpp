@@ -185,7 +185,9 @@ class KeepAwake {
     argv.insert(argv.end(),
                 {"--what=idle", "--mode=block", "--who=pike",
                  "--why=pike is running a turn", *slp, "2147483647"});
-    pike::ProcDriver::SpawnConfig cfg{.retain_output = false};
+    pike::ProcDriver::SpawnConfig cfg{
+        .retain_output = false,
+        .termination_grace = pike::ProcDriver::kShortHelperGrace};
     auto sp =
         procs_.Spawn(std::move(argv), cfg, {},
                      [this](pike::OpId op, const pike::ProcDriver::Outcome& o) {
@@ -1131,14 +1133,9 @@ class PosixTerminalPort final : public TerminalPort {
 
   static ClipboardPaste MakeOutcomeError(const pike::ProcDriver::Outcome& o,
                                          std::string_view ctx) {
-    if (o.reason == pike::ProcDriver::ExitReason::kTimeout) {
+    if (o.reason != pike::ProcDriver::ExitReason::kExited) {
       return {.kind = ClipboardPaste::Kind::kError,
-              .error_message = std::string{ctx} + " timed out"};
-    }
-    if (o.reason == pike::ProcDriver::ExitReason::kSignaled) {
-      return {.kind = ClipboardPaste::Kind::kError,
-              .error_message = std::string{ctx} + " terminated by signal " +
-                               std::to_string(o.term_signal)};
+              .error_message = std::string{ctx} + " " + o.DescribeStatus()};
     }
     const auto first = FirstLineTrimmed(o.stderr_data);
     return {.kind = ClipboardPaste::Kind::kError,
@@ -1158,7 +1155,7 @@ class PosixTerminalPort final : public TerminalPort {
               .max_output_bytes = max_bytes,
               .retain_output = true,
               .deadline = pike::EventLoop::Now() + timeout,
-              .termination_grace = pike::EventLoop::Milliseconds{0},
+              .termination_grace = pike::ProcDriver::kShortHelperGrace,
               .working_directory = "/",
           };
           auto sp = procs.Spawn(
@@ -1329,7 +1326,7 @@ class PosixTerminalPort final : public TerminalPort {
               .retain_output = false,
               .stdin_pipe = true,
               .deadline = pike::EventLoop::Now() + timeout,
-              .termination_grace = pike::EventLoop::Milliseconds{0},
+              .termination_grace = pike::ProcDriver::kShortHelperGrace,
               .working_directory = "/",
           };
           auto buf = std::make_shared<ClipWriteBuf>(
@@ -1404,9 +1401,8 @@ class PosixTerminalPort final : public TerminalPort {
         last_err =
             pike::Fail(pike::ErrorCode::kNotFound, tool + " unavailable");
       } else {
-        last_err = pike::Fail(
-            pike::ErrorCode::kIoError,
-            tool + " exited with code " + std::to_string(res->exit_code));
+        last_err = pike::Fail(pike::ErrorCode::kIoError,
+                              tool + " " + res->DescribeStatus());
       }
     }
     co_return last_err;

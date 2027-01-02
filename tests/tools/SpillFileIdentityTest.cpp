@@ -29,7 +29,7 @@ namespace spill_file_identity_test {
 using namespace pike;
 using namespace pike::test;
 using namespace pike::test::property;
-using pike::tools::BudgetHookAdditionalContext;
+using pike::tools::BudgetHookText;
 using pike::tools::HookOutputSpillContext;
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolOutcome;
@@ -442,10 +442,8 @@ TEST_CASE("Output Spill assigns names independently of Tool Call IDs") {
         "HOOK_ONE_HEAD\n" + std::string(8000, 'a') + "\nHOOK_ONE_TAIL";
     const std::string text2 =
         "HOOK_TWO_HEAD\n" + std::string(8000, 'b') + "\nHOOK_TWO_TAIL";
-    const auto p1 =
-        ExtractHookSpillPath(BudgetHookAdditionalContext(text1, 100, ctx));
-    const auto p2 =
-        ExtractHookSpillPath(BudgetHookAdditionalContext(text2, 100, ctx));
+    const auto p1 = ExtractHookSpillPath(BudgetHookText(text1, ctx, 400U));
+    const auto p2 = ExtractHookSpillPath(BudgetHookText(text2, ctx, 400U));
     REQUIRE(p1.has_value());
     REQUIRE(p2.has_value());
     CHECK(*p1 != *p2);
@@ -480,8 +478,7 @@ TEST_CASE(
                                .session_id = std::string{kBashSessionId}};
     const std::string hook_text =
         "HOOK_MODE_HEAD\n" + std::string(8000, 'h') + "\nHOOK_MODE_TAIL";
-    const auto hp =
-        ExtractHookSpillPath(BudgetHookAdditionalContext(hook_text, 100, ctx));
+    const auto hp = ExtractHookSpillPath(BudgetHookText(hook_text, ctx, 400U));
     REQUIRE(hp.has_value());
 
     const std::string expected_dir = art + "/" + std::string{kBashSessionId};
