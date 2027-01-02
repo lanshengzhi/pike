@@ -20,8 +20,9 @@ inline constexpr std::size_t kMaxDetailsCalls = 20U;
 [[nodiscard]] constexpr bool IsKnownCodemodeScriptStop(
     std::string_view stop) noexcept {
   return stop == "completed" || stop == "script_error" || stop == "stalled" ||
-         stop == "memory_limit" || stop == "call_limit_exceeded" ||
-         stop == "timed_out" || stop == "aborted" || stop == "worker_failed";
+         stop == "memory_limit" || stop == "cpu_limit" ||
+         stop == "call_limit_exceeded" || stop == "timed_out" ||
+         stop == "aborted" || stop == "worker_failed";
 }
 
 using BudgetUsage = pike::tools::bash_kernel::BudgetUsage;

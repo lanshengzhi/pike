@@ -68,7 +68,7 @@ FILE_LINE_BUDGETS = {
     'src/session/SessionStore.cpp': 2500,
     'src/tools/BuiltinFileTools.cpp': 2300,
     'src/tools/BuiltinSearchTools.cpp': 2400,
-    'src/tools/CodemodeExecutor.cpp': 2200,
+    'src/tools/CodemodeExecutor.cpp': 2100,
     'src/tools/McpHost.cpp': 2500,
     'src/tools/ReadText.cpp': 2600,
     'src/tui/OverlayEngine.cpp': 3200,

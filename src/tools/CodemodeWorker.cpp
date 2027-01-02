@@ -3,6 +3,7 @@
 #include "CodemodeDiagnostic.hpp"
 #include "CodemodePreludeAsset.hpp"
 #include "CodemodeProtocol.hpp"
+#include "CodemodeWorkerRules.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/PipeFramer.hpp"
@@ -23,7 +24,6 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -258,19 +258,14 @@ constexpr JSMallocFunctions kWorkerMallocFuncs{
 struct WorkerState {
   pike::PipeFramer* ipc_framer{nullptr};
   WorkerAllocState alloc_state{};
-  std::optional<std::chrono::steady_clock::time_point> deadline{};
-  std::optional<std::chrono::steady_clock::time_point> timer_paused_at{};
   std::uint64_t memory_limit_bytes{kDefaultMemoryLimitBytes};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
-  std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
   std::uint64_t total_output_chars{0};
   std::uint64_t total_output_items{0};
   std::size_t emitted_image_count{0};
   std::size_t emitted_image_bytes{0};
-  std::uint64_t tool_calls_started{0};
-  std::uint64_t next_call_id{1};
-  std::uint64_t next_discover_id{1};
+  std::uint64_t next_request_id{1};
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_calls{};
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_discovers{};
   std::deque<std::string> pending_host_frames{};
@@ -282,8 +277,6 @@ struct WorkerState {
   bool output_truncated{false};
   bool output_truncated_notified{false};
   bool exited_early{false};
-  bool call_limit_exceeded{false};
-  bool timed_out{false};
   bool cancelled{false};
 };
 
@@ -475,15 +468,7 @@ void PollStdinNonBlocking(WorkerState& state) {
 }
 
 bool ShouldInterrupt(WorkerState& state) {
-  if (state.exited_early || state.call_limit_exceeded || state.cancelled ||
-      state.timed_out) {
-    return true;
-  }
-  if (!state.timer_paused_at.has_value() && state.deadline.has_value() &&
-      std::chrono::steady_clock::now() >= *state.deadline) {
-    state.timed_out = true;
-    return true;
-  }
+  if (state.exited_early || state.cancelled) return true;
   PollStdinNonBlocking(state);
   return state.cancelled;
 }
@@ -646,6 +631,9 @@ JSValue NativeStoreSet(JSContext* ctx, JSValueConst, int argc,
   }
   const std::string_view key_sv = key.View();
   const std::string_view json_sv = json.View();
+  if (!ValidStoreKey(key_sv)) {
+    return JS_ThrowTypeError(ctx, "store: invalid or reserved key");
+  }
   if (json_sv.size() > kMaxStoreValueBytes) {
     const std::string key_preview{
         key_sv.substr(0, std::min<std::size_t>(key_sv.size(), 64U))};
@@ -655,7 +643,16 @@ JSValue NativeStoreSet(JSContext* ctx, JSValueConst, int argc,
         "the %zu byte (256 KiB) per-value limit",
         key_preview.c_str(), json_sv.size(), kMaxStoreValueBytes);
   }
+  if (!ValidStoreValue(json_sv)) {
+    return JS_ThrowTypeError(ctx, "store: invalid JSON value");
+  }
   std::string key_str{key_sv};
+  if ((!state->current_store.contains(key_str) &&
+       state->current_store.size() >= kMaxStoreKeys) ||
+      (!state->touched_store_keys.contains(key_str) &&
+       state->touched_store_keys.size() >= kMaxTouchedStoreKeys)) {
+    return JS_ThrowRangeError(ctx, "store: too many keys");
+  }
   std::size_t prev_bytes = 0U;
   if (const auto it = state->current_store.find(key_str);
       it != state->current_store.end()) {
@@ -693,7 +690,14 @@ JSValue NativeStoreDelete(JSContext* ctx, JSValueConst, int argc,
   if (!key.Valid()) {
     return JS_EXCEPTION;
   }
+  if (!ValidStoreKey(key.View())) {
+    return JS_ThrowTypeError(ctx, "store: invalid or reserved key");
+  }
   std::string key_str{key.View()};
+  if (!state->touched_store_keys.contains(key_str) &&
+      state->touched_store_keys.size() >= kMaxTouchedStoreKeys) {
+    return JS_ThrowRangeError(ctx, "store: too many keys");
+  }
   if (const auto it = state->current_store.find(key_str);
       it != state->current_store.end()) {
     const std::size_t entry_bytes = it->first.size() + it->second.size();
@@ -771,18 +775,12 @@ JSValue NativeCallTool(JSContext* ctx, JSValueConst, int argc,
   if (state == nullptr || argc < 2) {
     return JS_ThrowTypeError(ctx, "invalid nested tool call invocation");
   }
-  if (state->max_tool_calls > 0U &&
-      state->tool_calls_started >= state->max_tool_calls) {
-    state->call_limit_exceeded = true;
-    return ThrowUncatchableError(ctx);
-  }
   const JsCString name{ctx, argv[0]};
   const JsCString args_json{ctx, argv[1]};
   if (!name.Valid() || !args_json.Valid()) {
     return JS_EXCEPTION;
   }
-  const std::uint64_t call_id = state->next_call_id++;
-  ++state->tool_calls_started;
+  const std::uint64_t call_id = state->next_request_id++;
   return DispatchHostRequest(
       ctx, *state, call_id,
       WorkerToolCallWire{.type = "tool_call",
@@ -809,7 +807,7 @@ JSValue NativeDiscover(JSContext* ctx, JSValueConst, int argc,
   if (!parsed.has_value()) {
     return JS_ThrowTypeError(ctx, "invalid discovery arguments");
   }
-  const std::uint64_t request_id = state->next_discover_id++;
+  const std::uint64_t request_id = state->next_request_id++;
   parsed->type = "discover";
   parsed->request_id = request_id;
   parsed->action = action.Copy();
@@ -866,22 +864,6 @@ void ProcessHostFrame(JSContext* ctx, WorkerState& state,
   }
   if (*frame_type == "cancel") {
     state.cancelled = true;
-    return;
-  }
-  if (*frame_type == "pause_timer") {
-    if (state.deadline.has_value() && !state.timer_paused_at.has_value()) {
-      state.timer_paused_at = std::chrono::steady_clock::now();
-    }
-    return;
-  }
-  if (*frame_type == "resume_timer") {
-    if (state.deadline.has_value() && state.timer_paused_at.has_value()) {
-      const auto now = std::chrono::steady_clock::now();
-      if (now > *state.timer_paused_at) {
-        *state.deadline += (now - *state.timer_paused_at);
-      }
-      state.timer_paused_at.reset();
-    }
     return;
   }
   const bool is_discover = *frame_type == "discover_result";
@@ -1158,27 +1140,14 @@ void SetWorkerOrOomError(WorkerCompleteWire& reply, std::string_view prefix,
   }
 }
 
-bool ApplyInterruptStop(WorkerCompleteWire& reply, const WorkerState& state,
-                        std::uint64_t timeout_ms) {
+bool ApplyInterruptStop(WorkerCompleteWire& reply, const WorkerState& state) {
   if (state.exited_early) {
     reply.script_stop = std::string{ScriptStopName(ScriptStop::kCompleted)};
     return true;
   }
-  if (state.call_limit_exceeded) {
-    SetReplyError(reply, ScriptStop::kCallLimitExceeded,
-                  "Script exceeded maximum nested tool call limit (" +
-                      std::to_string(state.max_tool_calls) + ")");
-    return true;
-  }
   if (state.cancelled) {
-    SetReplyError(reply, ScriptStop::kAborted,
-                  "Script execution was interrupted");
-    return true;
-  }
-  if (state.timed_out) {
-    SetReplyError(reply, ScriptStop::kTimedOut,
-                  "Script execution timed out after " +
-                      std::to_string(timeout_ms) + "ms");
+    SetReplyError(reply, ScriptStop::kWorkerFailed,
+                  "codemode worker IPC ended");
     return true;
   }
   return false;
@@ -1282,11 +1251,10 @@ std::optional<ExtractedException> DrainMicrotasks(JSRuntime* rt,
 void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
                          JSValueConst format_return_fn,
                          std::optional<ExtractedException> job_err,
-                         WorkerState& state, std::uint64_t timeout_ms,
-                         WorkerCompleteWire& reply) {
+                         WorkerState& state, WorkerCompleteWire& reply) {
   reply.exited_early = state.exited_early;
   reply.output_truncated_in_worker = state.output_truncated;
-  if (ApplyInterruptStop(reply, state, timeout_ms)) {
+  if (ApplyInterruptStop(reply, state)) {
     return;
   }
   const JSPromiseStateEnum pstate = JS_PromiseState(ctx, root_promise);
@@ -1341,38 +1309,30 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
     SetScriptError(reply, std::move(*job_err));
     return;
   }
-  SetReplyError(reply, ScriptStop::kStalled,
+  SetReplyError(reply, ScriptStop::kScriptError,
                 "Script stalled: top-level promise remained unsettled with no "
                 "pending tool calls");
 }
 
-WorkerCompleteWire ExecuteScript(
-    const HostStartScriptWire& start, pike::PipeFramer& ipc_framer,
-    std::deque<std::string>& pending_frames,
-    std::optional<std::vector<std::uint8_t>>& cached_prelude_bc,
-    rlim_t stack_limit_bytes, bool& clean_for_reuse) {
-  clean_for_reuse = false;
+WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
+                                 pike::PipeFramer& ipc_framer,
+                                 std::deque<std::string> pending_frames,
+                                 rlim_t stack_limit_bytes) {
   WorkerCompleteWire reply{};
   WorkerState state{};
   state.ipc_framer = &ipc_framer;
-  if (start.timeout_ms > 0U) {
-    state.deadline = std::chrono::steady_clock::now() +
-                     std::chrono::milliseconds{start.timeout_ms};
-  }
   state.memory_limit_bytes =
       OrDefault(start.memory_limit_bytes, kDefaultMemoryLimitBytes);
   state.max_output_chars =
       OrDefault(start.max_output_chars, kDefaultWorkerMaxOutputChars);
   state.max_output_items =
       OrDefault(start.max_output_items, kDefaultWorkerMaxOutputItems);
-  state.max_tool_calls = start.max_tool_calls;
   state.initial_store = start.initial_store;
   state.current_store = start.initial_store;
   for (const auto& [k, v] : state.current_store) {
     state.current_store_bytes += k.size() + v.size();
   }
   state.pending_host_frames = std::move(pending_frames);
-  pending_frames.clear();
   state.stdin_nonblocking = SetStdinNonBlocking(true);
 
   const std::string workspace_env_json =
@@ -1417,25 +1377,22 @@ WorkerCompleteWire ExecuteScript(
   JS_SetInterruptHandler(rt.get(), JsInterruptHandler, &state);
 
   ExtractedException compile_err{};
-  if (!cached_prelude_bc.has_value()) {
-    auto prelude_src =
-        pike::ZlibDecompress(codemode_prelude_asset::kPreludeZlib);
-    if (!prelude_src.has_value()) {
-      SetWorkerOrOomError(
-          reply, "failed to decompress codemode prelude: ",
-          ExtractedException{.message = prelude_src.error().message});
-      return reply;
-    }
-    auto compiled = CompileToBytecode(rt.get(), *prelude_src, kPreludeFilename,
-                                      state.alloc_state, compile_err);
-    if (!compiled.has_value()) {
-      SetWorkerOrOomError(reply, "failed to compile codemode prelude: ",
-                          std::move(compile_err));
-      return reply;
-    }
-    cached_prelude_bc = std::move(*compiled);
+  auto prelude_src = pike::ZlibDecompress(codemode_prelude_asset::kPreludeZlib);
+  if (!prelude_src.has_value()) {
+    SetWorkerOrOomError(
+        reply, "failed to decompress codemode prelude: ",
+        ExtractedException{.message = prelude_src.error().message});
+    return reply;
   }
-  const auto& prelude_bc = *cached_prelude_bc;
+  auto compiled = CompileToBytecode(rt.get(), *prelude_src, kPreludeFilename,
+                                    state.alloc_state, compile_err);
+  if (!compiled.has_value()) {
+    SetWorkerOrOomError(
+        reply, "failed to compile codemode prelude: ", std::move(compile_err));
+    return reply;
+  }
+  const auto& prelude_bc = *compiled;
+  prelude_src->clear();
 
   {
     std::string_view trimmed_code{start.code};
@@ -1452,10 +1409,6 @@ WorkerCompleteWire ExecuteScript(
                   "SyntaxError: markdown code fences (```) are not allowed",
               .stack = "    at " + std::string{kScriptFilename} + ":1",
           });
-      clean_for_reuse = state.pending_host_frames.empty() && !state.cancelled &&
-                        !state.timed_out && !state.call_limit_exceeded &&
-                        !state.alloc_state.oom_triggered;
-      pending_frames = std::move(state.pending_host_frames);
       return reply;
     }
   }
@@ -1471,10 +1424,6 @@ WorkerCompleteWire ExecuteScript(
       rt.get(), wrapped_code, kScriptFilename, state.alloc_state, compile_err);
   if (!user_bc.has_value()) {
     SetScriptError(reply, std::move(compile_err));
-    clean_for_reuse = state.pending_host_frames.empty() && !state.cancelled &&
-                      !state.timed_out && !state.call_limit_exceeded &&
-                      !state.alloc_state.oom_triggered;
-    pending_frames = std::move(state.pending_host_frames);
     return reply;
   }
 
@@ -1490,22 +1439,16 @@ WorkerCompleteWire ExecuteScript(
     // Clear pending promise handles before exec_ctx is freed.
     struct Guard {
       WorkerState& st;
-      bool& reusable;
-      Guard(WorkerState& state_ref, bool& clean_ref) noexcept
-          : st(state_ref), reusable(clean_ref) {}
+      explicit Guard(WorkerState& state_ref) noexcept : st(state_ref) {}
       Guard(const Guard&) = delete;
       Guard& operator=(const Guard&) = delete;
       Guard(Guard&&) = delete;
       Guard& operator=(Guard&&) = delete;
       ~Guard() noexcept {
-        reusable = st.pending_calls.empty() && st.pending_discovers.empty() &&
-                   st.pending_host_frames.empty() && !st.cancelled &&
-                   !st.timed_out && !st.call_limit_exceeded &&
-                   !st.alloc_state.oom_triggered;
         st.pending_calls.clear();
         st.pending_discovers.clear();
       }
-    } const pending_guard{state, clean_for_reuse};
+    } const pending_guard{state};
 
     const auto prelude_api = InstallPrelude(
         exec_ctx.get(), prelude_bc, callable_tools_json, workspace_env_json,
@@ -1531,7 +1474,7 @@ WorkerCompleteWire ExecuteScript(
     if (JS_IsException(root_promise.Get())) {
       reply.exited_early = state.exited_early;
       reply.output_truncated_in_worker = state.output_truncated;
-      if (!ApplyInterruptStop(reply, state, start.timeout_ms)) {
+      if (!ApplyInterruptStop(reply, state)) {
         SetScriptError(
             reply, ExtractCurrentException(exec_ctx.get(), state.alloc_state));
       }
@@ -1549,8 +1492,7 @@ WorkerCompleteWire ExecuteScript(
     std::optional<ExtractedException> job_err;
     for (;;) {
       job_err = DrainMicrotasks(rt.get(), state);
-      if (state.exited_early || state.call_limit_exceeded || state.cancelled ||
-          state.timed_out || job_err.has_value()) {
+      if (state.exited_early || state.cancelled || job_err.has_value()) {
         break;
       }
       const JSPromiseStateEnum pstate =
@@ -1576,11 +1518,6 @@ WorkerCompleteWire ExecuteScript(
       if (state.pending_calls.empty() && state.pending_discovers.empty()) {
         break;
       }
-      if (!state.timer_paused_at.has_value() && state.deadline.has_value() &&
-          std::chrono::steady_clock::now() >= *state.deadline) {
-        state.timed_out = true;
-        break;
-      }
       state.stdin_nonblocking = !SetStdinNonBlocking(false);
       const bool got_frame =
           ReadStdinFrames(ipc_framer, state.pending_host_frames,
@@ -1595,10 +1532,9 @@ WorkerCompleteWire ExecuteScript(
 
     FinalizeRootPromise(exec_ctx.get(), root_promise.Get(),
                         format_return_fn.Get(), std::move(job_err), state,
-                        start.timeout_ms, reply);
+                        reply);
     PopulateStoreWritesOnCompleted(state, reply);
   }
-  pending_frames = std::move(state.pending_host_frames);
   return reply;
 }
 
@@ -1612,47 +1548,19 @@ int RunCodemodeWorkerProcess() noexcept {
       .skip_empty_lines = true,
   }};
   std::deque<std::string> pending_frames;
-  std::optional<std::vector<std::uint8_t>> cached_prelude_bc;
-  bool handled_any = false;
-  for (;;) {
-    if (pending_frames.empty()) {
-      (void)SetStdinNonBlocking(false);
-      bool dummy_cancelled = false;
-      if (!ReadStdinFrames(ipc_framer, pending_frames, dummy_cancelled,
-                           /*blocking=*/true, /*check_cancel=*/false) ||
-          pending_frames.empty()) {
-        return handled_any ? 0 : 1;
-      }
-    }
-    const std::string first_line = std::move(pending_frames.front());
-    pending_frames.pop_front();
-
-    const auto start =
-        pike::json::FromJsonString<HostStartScriptWire>(first_line);
-    if (!start.has_value() || start->type != "start") {
-      WorkerCompleteWire err{};
-      SetReplyError(err, ScriptStop::kWorkerFailed,
-                    "codemode worker received invalid start frame");
-      (void)EmitWireFrame(ipc_framer, err);
-      return 2;
-    }
-    handled_any = true;
-    bool clean_for_reuse = false;
-    WorkerCompleteWire result =
-        ExecuteScript(*start, ipc_framer, pending_frames, cached_prelude_bc,
-                      stack_limit_bytes, clean_for_reuse);
-    const ScriptStop stop = ParseScriptStopName(result.script_stop);
-    const bool keep_alive =
-        start->persistent && clean_for_reuse &&
-        (stop == ScriptStop::kCompleted || stop == ScriptStop::kScriptError);
-    result.keep_alive = keep_alive;
-    if (!EmitWireFrame(ipc_framer, result)) {
-      return 0;
-    }
-    if (!keep_alive) {
-      return 0;
-    }
-  }
+  bool cancelled = false;
+  if (!ReadStdinFrames(ipc_framer, pending_frames, cancelled,
+                       /*blocking=*/true, /*check_cancel=*/false) ||
+      pending_frames.empty())
+    return 1;
+  const auto start =
+      pike::json::FromJsonString<HostStartScriptWire>(pending_frames.front());
+  if (!start || start->type != "start") return 2;
+  pending_frames.pop_front();
+  const auto result = ExecuteScript(
+      *start, ipc_framer, std::move(pending_frames), stack_limit_bytes);
+  if (!ValidWorkerStop(ParseScriptStopName(result.script_stop))) return 2;
+  return EmitWireFrame(ipc_framer, result) ? 0 : 1;
 }
 
 }  // namespace pike::tools

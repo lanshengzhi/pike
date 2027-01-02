@@ -7,13 +7,11 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/ProcDriver.hpp"
-#include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -95,19 +93,10 @@ class CodemodeExecutor {
 
   [[nodiscard]] pike::EventLoop& Loop() noexcept { return loop_; }
   [[nodiscard]] pike::ProcDriver& Procs() noexcept { return procs_; }
-  [[nodiscard]] std::uint64_t WarmWorkerReuses() const noexcept {
-    return warm_worker_reuses_;
-  }
 
  private:
   struct RunSession;
-  struct WorkerPipe;
-
-  void ReturnWarmWorker(std::shared_ptr<WorkerPipe> pipe);
-  void ReapIdleWorkers();
   void ReleaseSession(const std::shared_ptr<RunSession>& session);
-
-  static constexpr std::size_t kMaxWarmWorkers = 4U;
 
   pike::EventLoop& loop_;
   pike::ProcDriver& procs_;
@@ -116,9 +105,6 @@ class CodemodeExecutor {
   std::string artifacts_dir_{};
   ToolPipeline::ProgressObserver progress_observer_{};
   std::string fallback_spill_dir_{};
-  std::deque<std::shared_ptr<WorkerPipe>> idle_workers_{};
-  pike::ScopedLoopTimer idle_worker_timer_{};
-  std::uint64_t warm_worker_reuses_{0};
   std::unordered_set<std::shared_ptr<RunSession>> active_sessions_{};
   pike::LifetimeOwner<CodemodeExecutor> lifetime_{this};
 };
