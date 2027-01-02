@@ -11,7 +11,6 @@
 #include <utility>
 
 namespace pike::tui::detail {
-namespace {
 
 std::string ApplySelectedBg(std::string_view fitted, const Theme& theme) {
   const std::string bg = theme.BgSgr(ThemeToken::kSelectedBg);
@@ -31,8 +30,6 @@ std::string ApplySelectedBg(std::string_view fitted, const Theme& theme) {
   out += "\x1b[0m";
   return out;
 }
-
-}  // namespace
 
 ModalFrame::ModalFrame(const Theme& theme, int screen_w, int screen_h,
                        std::string_view title)
