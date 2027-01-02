@@ -760,21 +760,8 @@ McpServerSnapshot MakeBaseSnapshot(const McpServerDefinition& def) {
 bool ServerTransportEqual(const McpServerDefinition& a,
                           const McpServerDefinition& b) noexcept {
   if (a.transport != b.transport || a.enabled != b.enabled) return false;
-  if (a.transport == McpTransport::kStdio) {
-    return a.stdio.name == b.stdio.name && a.stdio.argv == b.stdio.argv &&
-           a.stdio.env == b.stdio.env && a.stdio.cwd == b.stdio.cwd &&
-           a.stdio.initialize_timeout == b.stdio.initialize_timeout &&
-           a.stdio.request_timeout == b.stdio.request_timeout &&
-           a.stdio.max_frame_bytes == b.stdio.max_frame_bytes &&
-           a.stdio.max_stderr_bytes == b.stdio.max_stderr_bytes;
-  }
-  return a.http.name == b.http.name && a.http.url == b.http.url &&
-         a.http.headers == b.http.headers &&
-         a.http.initialize_timeout == b.http.initialize_timeout &&
-         a.http.request_timeout == b.http.request_timeout &&
-         a.http.max_response_bytes == b.http.max_response_bytes &&
-         a.http.oauth == b.http.oauth &&
-         a.http.credential_store_path == b.http.credential_store_path;
+  return a.transport == McpTransport::kStdio ? a.stdio == b.stdio
+                                             : a.http == b.http;
 }
 
 struct TopologyToolSig {
