@@ -4,6 +4,7 @@
 #include "pike/support/UniqueFd.hpp"
 
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -84,9 +85,10 @@ struct ExclusivePrivateFile {
 // Reads a security-sensitive regular file (refusing symlinks, non-regular
 // files, and group/world permissions `(mode & 077) != 0` on both `lstat` and
 // `fstat` after `O_NOFOLLOW`). Returns `ErrorCode::kNotFound` if `path` does
-// not exist.
+// not exist. Rejects files exceeding max_bytes, including growth during read.
 [[nodiscard]] Result<std::string> ReadSecureRegularFile(
-    const std::string& path, std::string_view label = "file");
+    const std::string& path, std::string_view label = "file",
+    std::size_t max_bytes = std::numeric_limits<std::size_t>::max());
 
 struct WorkspaceSnapshot {
   bool readable{false};

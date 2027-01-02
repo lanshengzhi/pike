@@ -1,17 +1,23 @@
 #include <doctest/doctest.h>
 
 #include "ImageTestData.hpp"
+#include "PropertyTest.hpp"
 #include "TestUtils.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Sha256.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <system_error>
+#include <vector>
 
 namespace media_blob_store_test {
 
@@ -136,6 +142,77 @@ TEST_CASE("MediaBlobStore: magic-byte validation and size limits") {
     REQUIRE_FALSE(huge_pdf_res.has_value());
     CHECK(huge_pdf_res.error().code == pike::ErrorCode::kInvalidArgument);
   }
+}
+
+TEST_CASE("MediaBlobStore: reuse and repair preserve content identity") {
+  namespace property = pike::test::property;
+  enum class Action { kStore, kReplace, kTruncate, kRemove };
+  const property::Property<Action> integrity{
+      .generate =
+          [](property::Rng& rng) { return static_cast<Action>(rng.Below(4)); },
+      .run =
+          [](const std::vector<Action>& actions) -> std::optional<std::string> {
+        pike::test::TempDir tmp;
+        pike::MediaBlobStore store{tmp.Path()};
+        const std::string original = MakeSimplePdfWithPagesCount(2);
+        const std::string replacement = MakeSimplePdfWithPagesCount(3);
+        const auto ref = store.StoreBytes(AsBytes(original));
+        if (!ref) return "initial store failed";
+        const auto path = store.BlobPath(ref->sha256);
+        if (!path) return "missing blob path";
+        bool intact = true;
+        for (const Action action : actions) {
+          if (action == Action::kStore) {
+            if (store.StoreBytes(AsBytes(original)) != *ref)
+              return "store failed";
+            intact = true;
+          } else if (action == Action::kRemove) {
+            std::error_code ec;
+            std::filesystem::remove(*path, ec);
+            if (ec) return "remove failed";
+            intact = false;
+          } else {
+            const std::string_view bytes =
+                action == Action::kReplace
+                    ? std::string_view{replacement}
+                    : std::string_view{original}.substr(0, 8);
+            if (!pike::test::TryWriteFile(*path, bytes))
+              return "replacement failed";
+            intact = false;
+          }
+          if (store.Contains(ref->sha256) != intact)
+            return "wrong availability";
+          const auto read = store.ReadBytes(ref->sha256);
+          if (read.has_value() != intact || (read && *read != original)) {
+            return "read did not match the original";
+          }
+        }
+        return std::nullopt;
+      },
+      .print =
+          [](Action action) {
+            return std::string{
+                std::array{"store", "replace", "truncate",
+                           "remove"}[static_cast<std::size_t>(action)]};
+          }};
+  property::Check(integrity);
+  property::CheckExhaustive(integrity, {Action::kStore, Action::kReplace,
+                                        Action::kTruncate, Action::kRemove});
+}
+
+TEST_CASE("MediaBlobStore: oversized stored media is rejected before reading") {
+  pike::test::TempDir tmp;
+  pike::MediaBlobStore store{tmp.Path()};
+  const auto ref = store.StoreBytes(AsBytes(MakeSimplePdfWithPagesCount(1)));
+  REQUIRE(ref.has_value());
+  const auto path = store.BlobPath(ref->sha256);
+  REQUIRE(path.has_value());
+  std::error_code ec;
+  std::filesystem::resize_file(*path, pike::kMaxPdfAttachmentBytes + 1U, ec);
+  REQUIRE_FALSE(ec);
+  const auto read = store.ReadBytes(ref->sha256);
+  REQUIRE_FALSE(read.has_value());
+  CHECK(read.error().code == pike::ErrorCode::kInvalidArgument);
 }
 
 TEST_CASE("MediaBlobStore: EstimatePdfPageCount") {
