@@ -286,6 +286,20 @@ TEST_CASE(
       "may have taken effect"));
 }
 
+void ConfigureHttpModel(const IsolatedCliEnv& cli,
+                        const std::string& base_url) {
+  cli.WriteConfig(
+      R"({"default_model":"oai/test-m","providers":{"oai":{"protocol":"openai_chat_completions","base_url":")" +
+      base_url + R"(","models":[{"id":"test-m","context_window":64000}]}}})");
+}
+
+void CapturePostBody(std::string_view request,
+                     std::vector<std::string>& bodies) {
+  const auto separator = request.find("\r\n\r\n");
+  REQUIRE(separator != std::string_view::npos);
+  bodies.emplace_back(request.substr(separator + 4U));
+}
+
 TEST_CASE(
     "Tool effect Host Protocol: interrupted and crash-missing calls project "
     "unknown outcome to real HTTP model") {
@@ -296,17 +310,13 @@ TEST_CASE(
   const std::string aborted_marker = cli.Root() + "/http-aborted.txt";
 
   std::vector<std::string> post_bodies;
-  std::size_t post_count = 0;
   testing::LoopbackHttpServer srv{
       loop, [&](std::string_view req) -> testing::HttpResponseScript {
         if (req.starts_with("GET ")) {
           return sse::JsonResponse(R"({"data":[]})", 200);
         }
-        if (const std::size_t sep = req.find("\r\n\r\n");
-            sep != std::string_view::npos) {
-          post_bodies.emplace_back(req.substr(sep + 4U));
-        }
-        const std::size_t idx = post_count++;
+        CapturePostBody(req, post_bodies);
+        const std::size_t idx = post_bodies.size() - 1U;
         if (idx == 0U) {
           return sse::SseResponse({MakeToolCallSse(
               "c_http_int", "bash",
@@ -320,10 +330,7 @@ TEST_CASE(
         return sse::SseResponse({MakeTextSse("done-http")});
       }};
   REQUIRE(srv.ok());
-  cli.WriteConfig(
-      R"({"default_model":"oai/test-m","providers":{"oai":{"protocol":"openai_chat_completions","base_url":")" +
-      srv.BaseUrl() +
-      R"(","models":[{"id":"test-m","context_window":64000}]}}})");
+  ConfigureHttpModel(cli, srv.BaseUrl());
 
   std::string session_locator;
   {
@@ -424,7 +431,7 @@ TEST_CASE("Tool effect: SIGKILL during a batch leaves both outcomes unknown") {
         if (req.starts_with("GET ")) {
           return sse::JsonResponse(R"({"data":[]})", 200);
         }
-        requests.emplace_back(req.substr(req.find("\r\n\r\n") + 4U));
+        CapturePostBody(req, requests);
         if (requests.size() == 1U) {
           return sse::SseResponse({sse::ToolCallTurn({
               {.id = "write-1",
@@ -439,10 +446,7 @@ TEST_CASE("Tool effect: SIGKILL during a batch leaves both outcomes unknown") {
         return sse::SseResponse({MakeTextSse("recovered")});
       }};
   REQUIRE(server.ok());
-  cli.WriteConfig(
-      R"({"default_model":"oai/test-m","providers":{"oai":{"protocol":"openai_chat_completions","base_url":")" +
-      server.BaseUrl() +
-      R"(","models":[{"id":"test-m","context_window":64000}]}}})");
+  ConfigureHttpModel(cli, server.BaseUrl());
   const auto env = cli.Env({"PIKE_SESSION_DIR=" + cli.Root() + "/sessions"});
   auto pike = PtyProcess::Spawn({"--mode", "json", "--session-id", "crash",
                                  "--no-mcp", "--no-hooks", "run"},
@@ -452,8 +456,8 @@ TEST_CASE("Tool effect: SIGKILL during a batch leaves both outcomes unknown") {
   REQUIRE(pike->WaitForOnLoop(loop, "command-started", EventLoop::Now() + 10s));
   const std::string written = cli.Root() + "/written.txt";
   const std::string marker = cli.Root() + "/marker";
-  REQUIRE(ReadFileToString(written).value_or("") == "saved");
-  REQUIRE(ReadFileToString(marker).value_or("") == "ran\n");
+  REQUIRE(ReadFileOrEmpty(written) == "saved");
+  REQUIRE(ReadFileOrEmpty(marker) == "ran\n");
   REQUIRE(pike->Signal(SIGKILL));
   REQUIRE(pike->WaitExit(5000));
   // A repeated write would overwrite this change, and a repeated command
@@ -480,8 +484,8 @@ TEST_CASE("Tool effect: SIGKILL during a batch leaves both outcomes unknown") {
     CHECK(content.contains("unknown"));
     CHECK(content.contains("may have taken effect"));
   }
-  CHECK(ReadFileToString(written).value_or("") == "changed after crash");
-  CHECK(ReadFileToString(marker).value_or("") == "ran\n");
+  CHECK(ReadFileOrEmpty(written) == "changed after crash");
+  CHECK(ReadFileOrEmpty(marker) == "ran\n");
 }
 
 }  // namespace tool_effect_host_test
