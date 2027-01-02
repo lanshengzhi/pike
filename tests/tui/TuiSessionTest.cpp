@@ -2402,33 +2402,32 @@ TEST_CASE(
     const std::string pre_clone = h.channel->Snapshot().session_id;
     h.SubmitLine("/clone");
     CHECK(h.channel->Snapshot().session_id != pre_clone);
+    // L2 Q59 retires the HTML viewer.
     const std::string exp = h.workspace.Path() + "/exported.html";
     h.SubmitLine("/export " + exp + " ignored-trailing-token");
     std::error_code ec;
     REQUIRE(
         h.WaitUntil([&] { return std::filesystem::is_regular_file(exp, ec); }));
-    CHECK(ReadFile(exp).starts_with("<!DOCTYPE html>"));
-    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("exported html: "); }));
+    CHECK_FALSE(ReadFile(exp).starts_with("<!DOCTYPE html>"));
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("exported jsonl: "); }));
 
     const std::string quoted_jsonl =
         h.workspace.Path() + "/quoted export.jsonl";
     h.SubmitLine("/export \"" + quoted_jsonl + "\"");
     REQUIRE(h.WaitUntil(
         [&] { return std::filesystem::is_regular_file(quoted_jsonl, ec); }));
-    CHECK(ReadFile(quoted_jsonl).find("\"type\":\"session\"") !=
-          std::string::npos);
-    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("exported jsonl: "); }));
+    const std::string exported = ReadFile(quoted_jsonl);
+    CHECK(exported.find("\"type\":\"session\"") != std::string::npos);
+    CHECK(ReadFile(exp) == exported);
 
+    const auto session = h.channel->Snapshot();
     h.SubmitLine("/export");
-    const std::string stem =
-        std::filesystem::path{h.channel->Snapshot().session_locator}
-            .stem()
-            .string();
-    const std::string default_html =
-        h.workspace.Path() + "/pike-session-" + stem + ".html";
-    REQUIRE(h.WaitUntil(
-        [&] { return std::filesystem::is_regular_file(default_html, ec); }));
-    CHECK(ReadFile(default_html).starts_with("<!DOCTYPE html>"));
+    const std::string prefix = h.workspace.Path() + "/pike-session-";
+    const std::string output = prefix + session.session_id + ".jsonl";
+    REQUIRE(h.channel->Snapshot().last_export_path == output);
+    CHECK(ReadFile(output) == exported);
+    const auto stem = std::filesystem::path{session.session_locator}.stem();
+    CHECK_FALSE(std::filesystem::exists(prefix + stem.string() + ".html", ec));
     h.SubmitLine("/import");
     CHECK(h.vt.Contains("usage: /import"));
     h.SubmitLine("/reload");

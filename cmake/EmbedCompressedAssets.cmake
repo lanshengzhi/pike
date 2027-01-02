@@ -45,23 +45,6 @@ function(_pike_embed_compressed_assets out_source_var out_filename header namesp
   set(${out_source_var} "${_out}" PARENT_SCOPE)
 endfunction()
 
-function(pike_embed_session_export_html out_source_var)
-  set(_asset_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/session/export_html")
-  _pike_embed_compressed_assets(
-    _generated
-    "SessionExportHtmlAssets.cpp"
-    "SessionExportHtmlAssets.hpp"
-    "pike::session::export_html_assets"
-    "kTemplateHtmlZlib|${_asset_dir}/template.html"
-    "kTemplateCssZlib|${_asset_dir}/template.css"
-    "kTemplateJsZlib|${_asset_dir}/template.js"
-    "kMarkedJsZlib|${_asset_dir}/vendor/marked.min.js"
-    "kMarkedCjkFriendlyJsZlib|${_asset_dir}/vendor/marked-cjk-friendly.min.js"
-    "kHighlightJsZlib|${_asset_dir}/vendor/highlight.min.js"
-  )
-  set(${out_source_var} "${_generated}" PARENT_SCOPE)
-endfunction()
-
 function(pike_embed_codemode_prelude out_source_var)
   _pike_embed_compressed_assets(
     _generated

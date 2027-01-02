@@ -1122,11 +1122,8 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
       {"/export",
        [](TuiController& c, const std::string& a) {
          const auto path = ParseSlashPathArgument(a);
-         c.SubmitCmdAndRender(pike::session::ExportSession{
-             .output_path = path.value_or(""),
-             .format = pike::session::ExportSessionFormat::kAuto,
-             .theme = c.theme_.ExportTheme(),
-         });
+         c.SubmitCmdAndRender(
+             pike::session::ExportSession{.output_path = path.value_or("")});
        }},
       {"/compact",
        [](TuiController& c, const std::string& a) {

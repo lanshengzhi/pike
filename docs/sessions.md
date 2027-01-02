@@ -60,7 +60,7 @@ Only import histories you trust. Imported records can influence provider selecti
 
 Choose an unused output path. Export writes the tree as Pike JSONL v4, with a `session` header followed by one record per line. Import preserves the recorded workspace and keeps a valid ID if available in the destination. Pike assigns a new ID on collision. Use the path printed by import to reopen the copy.
 
-In the UI, `/export notes.jsonl` writes the reusable format and `/import notes.jsonl` switches to the imported session. Bare `/export` writes HTML for viewing. Treat both formats as sensitive. They can include prompts, file contents, command output and inactive branches.
+In the UI, `/export` writes `pike-session-<session-id>.jsonl` in the session workspace. Use `/export notes.jsonl` to choose a path. The filename suffix has no effect on the format. `/import notes.jsonl` switches to the imported session. Treat exports as sensitive. They can include prompts, file contents, command output and inactive branches.
 
 `pike session delete ID` removes the saved session file. Use its full path if the ID is ambiguous. Shared media blobs and separately exported files remain.
 
