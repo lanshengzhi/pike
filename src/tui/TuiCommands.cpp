@@ -992,6 +992,10 @@ void TuiController::RefreshCompletion(bool allow_exact) {
 
 void TuiController::SubmitPromptLine(const std::string& line,
                                      pike::session::PromptDelivery delivery) {
+  if (initial_input_.Active()) {
+    SetTransientStatus("Loading initial files. Press Esc to cancel.");
+    return Render();
+  }
   const bool queued = base_.status == pike::session::SessionStatus::kRunning;
   auto attachments = std::move(pending_attachments_);
   auto image_meta = std::move(pending_image_meta_);
@@ -1006,28 +1010,45 @@ void TuiController::SubmitPromptLine(const std::string& line,
     ClearStatus();
   }
   const auto runs_before = base_.prompt_runs;
-  pike::session::SessionCommand cmd{
-      pike::session::SubmitPrompt{.prompt = line,
-                                  .attachments = std::move(attachments),
+  const auto weak = lifetime_.Weak();
+  pike::session::SubmitPrompt cmd{.prompt = line,
+                                  .attachments = attachments,
                                   .invoked_skills = std::move(invoked_skills),
-                                  .delivery = delivery}};
-  if (auto sub = channel_.Submit(cmd); !sub) {
-    editor_.SetText(line, kEditorEnd);
-    const bool aborted =
-        base_.prompt_runs == runs_before + 1 &&
-        base_.last_outcome == pike::session::RunOutcome::kAborted;
-    if (!aborted) {
-      auto& failed = std::get<pike::session::SubmitPrompt>(cmd);
-      pending_attachments_ = std::move(failed.attachments);
-      pending_image_meta_ = std::move(image_meta);
-      SetPersistentStatus(ResultMessage(sub.error()));
-    }
-    RefreshCompletion(/*allow_exact=*/false);
-    return Render();
+                                  .delivery = delivery};
+  channel_.SubmitPromptAsync(
+      std::move(cmd),
+      [weak, line, runs_before, attachments = std::move(attachments),
+       image_meta = std::move(image_meta)](pike::Status sub) mutable {
+        auto* self = weak.Get();
+        if (!self || self->exit_requested_) return;
+        if (!sub) {
+          self->pending_initial_messages_.clear();
+          if (self->editor_.empty()) self->editor_.SetText(line, kEditorEnd);
+          const bool aborted =
+              self->base_.prompt_runs == runs_before + 1 &&
+              self->base_.last_outcome == pike::session::RunOutcome::kAborted;
+          if (!aborted) {
+            self->pending_attachments_.insert(
+                self->pending_attachments_.begin(),
+                std::make_move_iterator(attachments.begin()),
+                std::make_move_iterator(attachments.end()));
+            self->pending_image_meta_.insert(self->pending_image_meta_.begin(),
+                                             image_meta.begin(),
+                                             image_meta.end());
+            self->SetPersistentStatus(ResultMessage(sub.error()));
+          }
+          self->RefreshCompletion(/*allow_exact=*/false);
+        } else {
+          if (!line.empty()) self->history_.Add(line);
+          ResetHistoryCursor(self->history_cursor_, self->history_);
+        }
+        self->SyncActivity();
+        self->Render();
+      });
+  if (weak.Alive() && channel_.HasPendingSubmission()) {
+    SyncActivity();
+    Render();
   }
-  if (!line.empty()) history_.Add(line);
-  ResetHistoryCursor(history_cursor_, history_);
-  Render();
 }
 
 void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
@@ -1315,6 +1336,12 @@ void TuiController::HandleShell(std::string command,
 
 void TuiController::InterruptRun() {
   ClearTransientStatus();
+  if (initial_input_.Active()) {
+    initial_input_.Cancel();
+    pending_initial_messages_.clear();
+    SetTransientStatus("aborted");
+    SyncActivity();
+  }
   SubmitCmdAndRender(pike::session::InterruptRun{});
   if (base_.status == pike::session::SessionStatus::kRunning &&
       interrupt_retries_ < 50) {

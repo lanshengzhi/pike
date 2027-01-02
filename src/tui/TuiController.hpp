@@ -210,7 +210,17 @@ class TuiController final {
     pending_attachments_.clear();
     pending_image_meta_.clear();
   }
-  void StageInitialImages();
+  struct InitialInput {
+    std::vector<std::string> messages{};
+    std::vector<pike::AttachmentInput> attachments{};
+    std::vector<PendingImageMeta> metadata{};
+    std::unordered_map<std::string, std::string> blobs{};
+    bool blocked_images{false};
+  };
+  static pike::Result<InitialInput> PrepareInitialInput(
+      std::vector<std::string> positionals,
+      std::vector<pike::AttachmentInput> attachments, bool block_images,
+      pike::CancelToken token);
   void DispatchNextInitialMessage();
   void CopyToClipboard(std::string text, std::string success_message);
   void SyncSizeFromPort();
@@ -463,6 +473,7 @@ class TuiController final {
   std::vector<pike::AttachmentInput> pending_attachments_{};
   std::vector<PendingImageMeta> pending_image_meta_{};
   std::unordered_map<std::string, std::string> inline_media_blobs_{};
+  std::vector<std::string> initial_positionals_{};
   std::deque<std::string> pending_initial_messages_{};
   std::vector<pike::AttachmentInput> pending_initial_attachments_{};
   bool clipboard_read_in_flight_{false};
@@ -500,6 +511,7 @@ class TuiController final {
   // RAII timers, task slots, and frame scheduler declared last so reverse
   // destruction cancels all pending callbacks before controller state is torn
   // down.
+  pike::ActiveTaskSlot initial_input_{};
   pike::ActiveTaskSlot workspace_scan_slot_{};
   pike::ScopedLoopTimer status_timer_{};
   pike::ScopedLoopTimer esc_timer_{};

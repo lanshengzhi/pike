@@ -689,9 +689,28 @@ struct SessionCoordinator::Impl {
     std::optional<std::string> template_name{};
     std::vector<pike::MediaRef> attachments{};
     std::vector<pike::config::ResourceDiagnostic> media_diagnostics{};
+    SessionMedia staged_media{};
+  };
+  struct PendingSubmission {
+    SubmitPrompt command;
+    std::move_only_function<void(Status)> complete;
+    std::move_only_function<void()> before_admission;
   };
   [[nodiscard]] Result<PreparedPrompt> PreparePromptSubmission(
       const SubmitPrompt& command);
+  [[nodiscard]] static Result<PreparedPrompt> PrepareAttachments(
+      PreparedPrompt out, std::span<const AttachmentInput> attachments,
+      std::string_view cwd,
+      const std::optional<pike::ai::ModelInfo>& model_info, CancelToken token);
+  void SubmitPromptAsync(SubmitPrompt command,
+                         std::move_only_function<void(Status)> complete,
+                         std::move_only_function<void()> before_admission);
+  void DrainSubmissions();
+  void FinishSubmission(Result<PreparedPrompt> prepared);
+  void CancelSubmissions();
+  [[nodiscard]] bool HasPendingSubmission() const noexcept {
+    return !submissions.empty();
+  }
   void PublishMediaDiagnostics(
       const std::vector<pike::config::ResourceDiagnostic>& diagnostics);
   [[nodiscard]] std::optional<pike::ai::ProviderProtocol>
@@ -719,7 +738,8 @@ struct SessionCoordinator::Impl {
       std::function<void(const ReadModelEvent&)> live);
 
   // Command handlers
-  Result<void> AdmitOrEnqueuePrompt(const SubmitPrompt& command);
+  Result<void> AdmitOrEnqueuePrompt(PreparedPrompt prepared,
+                                    PromptDelivery delivery);
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
   Result<void> SubmitInterruptRun(const InterruptRun& command);
   Result<void> SubmitResumeRun(const ResumeRun& command);
@@ -783,6 +803,9 @@ struct SessionCoordinator::Impl {
   std::shared_ptr<const pike::config::HooksConfig> active_hooks{};
   std::vector<std::string> active_disabled_skills{};
   SessionMedia media{};
+  std::deque<PendingSubmission> submissions{};
+  bool draining_submissions{false};
+  pike::ActiveTaskSlot attachment_load{};
   std::optional<bool> session_trust_override{};
   std::uint64_t reload_generation{0};
   std::unique_ptr<McpRuntime> mcp{};

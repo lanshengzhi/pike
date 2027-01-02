@@ -4,6 +4,7 @@
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/Skills.hpp"
 #include "pike/support/ImageUtils.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/PathUtils.hpp"
 #include "pike/support/StringUtils.hpp"
 
@@ -79,9 +80,8 @@ Result<LoadedAttachmentInput> LoadAttachmentBytes(
     }
     out.reference_label = std::move(resolved_path);
   } else {
-    PIKE_ASSIGN_OR_RETURN(
-        out.raw_bytes,
-        pike::Base64Decode(StripDataUrlPrefix(*att.data)));
+    PIKE_ASSIGN_OR_RETURN(out.raw_bytes,
+                          pike::Base64Decode(StripDataUrlPrefix(*att.data)));
     if (out.filename.empty()) {
       out.filename = "attachment-" + std::to_string(idx + 1U);
     }
@@ -190,87 +190,99 @@ SessionCoordinator::Impl::PreparePromptSubmission(const SubmitPrompt& command) {
     compiled_text = std::move(body_text);
   }
 
-  if (!command.attachments.empty()) {
-    if (command.attachments.size() > pike::kMaxAttachmentsPerTurn) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "attachments exceed limit of " +
-                      std::to_string(pike::kMaxAttachmentsPerTurn) +
-                      " per turn");
-    }
+  if (compiled_text != command.prompt) {
+    out.expanded_text = std::move(compiled_text);
+  }
+  return out;
+}
 
-    const auto model_info =
-        models.Catalog().ResolveModel(settings.Effective().model);
-    const bool known_modalities =
-        model_info.has_value() && model_info->input_modalities_provenance !=
-                                      pike::ai::MetadataProvenance::kUnknown;
-    const bool has_text =
-        pike::HasNonWhitespace(command.prompt) || !out.invoked_skills.empty();
-
-    std::unordered_set<std::string> seen_sha256;
-    seen_sha256.reserve(command.attachments.size());
-    std::size_t total_image_bytes = 0U;
-
-    for (std::size_t i = 0; i < command.attachments.size(); ++i) {
-      PIKE_ASSIGN_OR_RETURN(
-          LoadedAttachmentInput loaded,
-          LoadAttachmentBytes(command.attachments[i], i, broker.State().cwd));
-      const std::span<const std::uint8_t> byte_span{
-          reinterpret_cast<const std::uint8_t*>(loaded.raw_bytes.data()),
-          loaded.raw_bytes.size()};
-      PIKE_ASSIGN_OR_RETURN(const pike::ValidatedMedia validated,
-                            pike::ValidateMediaBytes(byte_span));
-
-      if (!seen_sha256.insert(validated.sha256).second) {
-        continue;
-      }
-
-      const bool is_pdf = (validated.mime_type == "application/pdf");
-      if (!is_pdf) {
-        if (total_image_bytes + loaded.raw_bytes.size() >
-            pike::kMaxTotalImageBytesPerTurn) {
-          return Fail(ErrorCode::kInvalidArgument,
-                      "total image attachments exceed 80 MiB per-turn limit");
-        }
-        total_image_bytes += loaded.raw_bytes.size();
-      }
-
-      if (known_modalities) {
-        const bool supported = is_pdf ? model_info->SupportsDocumentInput()
-                                      : model_info->SupportsImageInput();
-        if (!supported) {
-          if (!has_text) {
-            return Fail(ErrorCode::kInvalidArgument,
-                        "Model '" + model_info->id + "' does not support " +
-                            std::string{is_pdf ? "PDF document" : "image"} +
-                            " input");
-          }
-          if (!compiled_text.empty() && !compiled_text.ends_with('\n')) {
-            compiled_text.push_back('\n');
-          }
-          compiled_text += std::string{is_pdf ? "[PDF attachment: "
-                                              : "[Image attachment: "} +
-                           loaded.reference_label + "]";
-          out.media_diagnostics.push_back(pike::config::ResourceDiagnostic{
-              .severity = pike::config::DiagnosticSeverity::kWarning,
-              .scope = "media",
-              .path = loaded.reference_label,
-              .message = "Active model '" + model_info->id +
-                         "' does not support " +
-                         std::string{is_pdf ? "document" : "image"} +
-                         " input; stripped inline attachment '" +
-                         loaded.filename + "' and retained path reference",
-          });
-          continue;
-        }
-      }
-
-      PIKE_ASSIGN_OR_RETURN(pike::MediaRef ref,
-                            media.Store(byte_span, std::move(loaded.filename)));
-      out.attachments.push_back(std::move(ref));
-    }
+Result<SessionCoordinator::Impl::PreparedPrompt>
+SessionCoordinator::Impl::PrepareAttachments(
+    PreparedPrompt out, std::span<const AttachmentInput> attachments,
+    std::string_view cwd, const std::optional<pike::ai::ModelInfo>& model_info,
+    CancelToken token) {
+  std::string compiled_text =
+      out.expanded_text.empty() ? out.raw_text : std::move(out.expanded_text);
+  if (attachments.size() > pike::kMaxAttachmentsPerTurn) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "attachments exceed limit of " +
+                    std::to_string(pike::kMaxAttachmentsPerTurn) + " per turn");
   }
 
-  if (compiled_text != command.prompt) {
+  const bool known_modalities =
+      model_info.has_value() && model_info->input_modalities_provenance !=
+                                    pike::ai::MetadataProvenance::kUnknown;
+  const bool has_text =
+      pike::HasNonWhitespace(out.raw_text) || !out.invoked_skills.empty();
+
+  std::unordered_set<std::string> seen_sha256;
+  seen_sha256.reserve(attachments.size());
+  std::size_t total_image_bytes = 0U;
+
+  for (std::size_t i = 0; i < attachments.size(); ++i) {
+    if (token.IsCancelled())
+      return Fail(ErrorCode::kCancelled, "prompt cancelled");
+    PIKE_ASSIGN_OR_RETURN(LoadedAttachmentInput loaded,
+                          LoadAttachmentBytes(attachments[i], i, cwd));
+    if (token.IsCancelled())
+      return Fail(ErrorCode::kCancelled, "prompt cancelled");
+    const std::span<const std::uint8_t> byte_span{
+        reinterpret_cast<const std::uint8_t*>(loaded.raw_bytes.data()),
+        loaded.raw_bytes.size()};
+    PIKE_ASSIGN_OR_RETURN(const pike::ValidatedMedia validated,
+                          pike::ValidateMediaBytes(byte_span));
+
+    if (!seen_sha256.insert(validated.sha256).second) {
+      continue;
+    }
+
+    const bool is_pdf = (validated.mime_type == "application/pdf");
+    if (!is_pdf) {
+      if (total_image_bytes + loaded.raw_bytes.size() >
+          pike::kMaxTotalImageBytesPerTurn) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "total image attachments exceed 80 MiB per-turn limit");
+      }
+      total_image_bytes += loaded.raw_bytes.size();
+    }
+
+    if (known_modalities) {
+      const bool supported = is_pdf ? model_info->SupportsDocumentInput()
+                                    : model_info->SupportsImageInput();
+      if (!supported) {
+        if (!has_text) {
+          return Fail(ErrorCode::kInvalidArgument,
+                      "Model '" + model_info->id + "' does not support " +
+                          std::string{is_pdf ? "PDF document" : "image"} +
+                          " input");
+        }
+        if (!compiled_text.empty() && !compiled_text.ends_with('\n')) {
+          compiled_text.push_back('\n');
+        }
+        compiled_text +=
+            std::string{is_pdf ? "[PDF attachment: " : "[Image attachment: "} +
+            loaded.reference_label + "]";
+        out.media_diagnostics.push_back(pike::config::ResourceDiagnostic{
+            .severity = pike::config::DiagnosticSeverity::kWarning,
+            .scope = "media",
+            .path = loaded.reference_label,
+            .message = "Active model '" + model_info->id +
+                       "' does not support " +
+                       std::string{is_pdf ? "document" : "image"} +
+                       " input; stripped inline attachment '" +
+                       loaded.filename + "' and retained path reference",
+        });
+        continue;
+      }
+    }
+
+    PIKE_ASSIGN_OR_RETURN(
+        pike::MediaRef ref,
+        out.staged_media.Store(byte_span, std::move(loaded.filename)));
+    out.attachments.push_back(std::move(ref));
+  }
+
+  if (compiled_text != out.raw_text) {
     out.expanded_text = std::move(compiled_text);
   }
   return out;
@@ -309,10 +321,10 @@ std::optional<ProjectTrustAction> ParseHeadlessTrustAction(
 }
 
 }  // namespace
+
 Result<void> SessionCoordinator::Impl::AdmitOrEnqueuePrompt(
-    const SubmitPrompt& command) {
-  PIKE_ASSIGN_OR_RETURN(PreparedPrompt prepared,
-                        PreparePromptSubmission(command));
+    PreparedPrompt prepared, PromptDelivery delivery) {
+  media.Adopt(std::move(prepared.staged_media));
   const auto weak = lifetime.Weak();
   if (!prepared.media_diagnostics.empty()) {
     PublishMediaDiagnostics(prepared.media_diagnostics);
@@ -321,7 +333,7 @@ Result<void> SessionCoordinator::Impl::AdmitOrEnqueuePrompt(
     }
   }
   if (HasActiveWork()) {
-    return EnqueuePrompt(std::move(prepared), command.delivery);
+    return EnqueuePrompt(std::move(prepared), delivery);
   }
   const std::string turn_id = detail::GenerateSessionId();
   prompt_queue_held = false;
@@ -383,7 +395,124 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
       return SubmitSetProjectTrust(SetProjectTrust{.action = *action});
     }
   }
-  return AdmitOrEnqueuePrompt(command);
+  PIKE_ASSIGN_OR_RETURN(PreparedPrompt prepared,
+                        PreparePromptSubmission(command));
+  if (!command.attachments.empty()) {
+    prepared.staged_media = media.ForSubmission();
+    PIKE_ASSIGN_OR_RETURN(
+        prepared,
+        PrepareAttachments(
+            std::move(prepared), command.attachments, broker.State().cwd,
+            models.Catalog().ResolveModel(settings.Effective().model), {}));
+  }
+  return AdmitOrEnqueuePrompt(std::move(prepared), command.delivery);
+}
+
+void SessionCoordinator::Impl::SubmitPromptAsync(
+    SubmitPrompt command, std::move_only_function<void(Status)> complete,
+    std::move_only_function<void()> before_admission) {
+  if (broker.State().status == SessionStatus::kClosed) {
+    complete(Fail(ErrorCode::kInvalidArgument, "session is closed"));
+    return;
+  }
+  if (command.reject_if_busy && (HasPendingSubmission() || HasActiveWork() ||
+                                 !broker.State().queued_prompts.empty())) {
+    complete(Fail(ErrorCode::kBusy, "Prompt already in progress"));
+    return;
+  }
+  if (!HasPendingSubmission() && !draining_submissions &&
+      (command.attachments.empty() || !config.offload_pool)) {
+    complete(SubmitPromptRun(command));
+    return;
+  }
+  if (HasPendingSubmission() &&
+      submissions.size() + broker.State().queued_prompts.size() >
+          config.max_queued_prompts) {
+    complete(Fail(ErrorCode::kInvalidArgument, "prompt queue is full"));
+    return;
+  }
+  submissions.push_back(
+      {std::move(command), std::move(complete), std::move(before_admission)});
+  DrainSubmissions();
+}
+
+void SessionCoordinator::Impl::DrainSubmissions() {
+  if (draining_submissions || attachment_load.Active()) return;
+  const auto weak = lifetime.Weak();
+  draining_submissions = true;
+  while (!submissions.empty()) {
+    auto& command = submissions.front().command;
+    if (command.attachments.empty() || !config.offload_pool) {
+      auto next = std::move(submissions.front());
+      submissions.pop_front();
+      if (next.before_admission) next.before_admission();
+      if (!weak.Alive()) {
+        next.complete(Fail(ErrorCode::kCancelled, "session destroyed"));
+        return;
+      }
+      next.complete(SubmitPromptRun(next.command));
+      if (!weak.Alive()) return;
+      continue;
+    }
+    auto prepared = PreparePromptSubmission(command);
+    if (!prepared) {
+      FinishSubmission(std::move(prepared));
+      if (!weak.Alive()) return;
+      continue;
+    }
+    prepared->staged_media = media.ForSubmission();
+    auto& pool = *config.offload_pool;
+    auto load = [prepared = std::move(*prepared),
+                 inputs = std::move(command.attachments),
+                 cwd = broker.State().cwd,
+                 model = models.Catalog().ResolveModel(
+                     settings.Effective().model)](CancelToken token) mutable {
+      return PrepareAttachments(std::move(prepared), inputs, cwd, model, token);
+    };
+    attachment_load.Start(
+        loop,
+        [&pool, load = std::move(load)](CancelToken token) mutable {
+          return pool.RunOwned(
+              [load = std::move(load), token]() mutable { return load(token); },
+              token);
+        },
+        [weak](Result<PreparedPrompt> result) {
+          if (auto* self = weak.Get())
+            self->FinishSubmission(std::move(result));
+        });
+    if (!weak.Alive()) return;
+    if (attachment_load.Active()) break;
+  }
+  draining_submissions = false;
+}
+
+void SessionCoordinator::Impl::FinishSubmission(
+    Result<PreparedPrompt> prepared) {
+  const auto weak = lifetime.Weak();
+  const bool was_draining = std::exchange(draining_submissions, true);
+  auto next = std::move(submissions.front());
+  submissions.pop_front();
+  if (prepared && next.before_admission) next.before_admission();
+  if (!weak.Alive()) {
+    next.complete(Fail(ErrorCode::kCancelled, "session destroyed"));
+    return;
+  }
+  Status result = prepared ? AdmitOrEnqueuePrompt(std::move(*prepared),
+                                                  next.command.delivery)
+                           : Status{std::unexpected(prepared.error())};
+  next.complete(std::move(result));
+  if (!weak.Alive()) return;
+  draining_submissions = was_draining;
+  DrainSubmissions();
+}
+
+void SessionCoordinator::Impl::CancelSubmissions() {
+  auto pending = std::exchange(submissions, {});
+  attachment_load.Cancel();
+  for (auto& item : pending) {
+    item.complete(
+        Fail(ErrorCode::kCancelled, "prompt cancelled before admission"));
+  }
 }
 
 }  // namespace pike::session

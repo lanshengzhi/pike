@@ -14,6 +14,16 @@ const pike::MediaBlobStore* SessionMedia::DurableStore() const noexcept {
   return durable_.has_value() ? &*durable_ : nullptr;
 }
 
+SessionMedia SessionMedia::ForSubmission() const {
+  SessionMedia staged;
+  staged.durable_ = durable_;
+  return staged;
+}
+
+void SessionMedia::Adopt(SessionMedia staged) {
+  memory_blobs_.merge(staged.memory_blobs_);
+}
+
 Result<pike::MediaRef> SessionMedia::Store(std::span<const std::uint8_t> bytes,
                                            std::string filename) {
   if (durable_.has_value()) {

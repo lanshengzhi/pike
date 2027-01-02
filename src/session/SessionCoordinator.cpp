@@ -2446,8 +2446,8 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
 Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
     const SwitchModel& command,
     std::optional<pike::ai::ThinkingLevel> scoped_thinking) {
-  if (command.model != settings.Effective().model &&
-      !broker.State().queued_prompts.empty()) {
+  if (HasPendingSubmission() || (command.model != settings.Effective().model &&
+                                 !broker.State().queued_prompts.empty())) {
     return Fail(ErrorCode::kBusy,
                 "cannot switch model while queued prompts are pending");
   }
@@ -2501,7 +2501,8 @@ void SessionCoordinator::Impl::OnCatalogUpdated() {
                             : std::nullopt;
   if ((resolved && coord_detail::IsProviderReadyForModel(
                        catalog, resolved->provider, is_mock)) ||
-      HasActiveWork() || !broker.State().queued_prompts.empty()) {
+      HasActiveWork() || HasPendingSubmission() ||
+      !broker.State().queued_prompts.empty()) {
     RefreshModelMetadata();
     return;
   }
@@ -2536,7 +2537,7 @@ SessionCoordinator::Impl::CycleModel(bool backward) {
   if (broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
-  if (HasActiveWork()) {
+  if (HasActiveWork() || HasPendingSubmission()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
   }
@@ -2881,6 +2882,8 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun(
     const InterruptRun& command) {
   const auto weak = lifetime.Weak();
   prompt_queue_held = true;
+  CancelSubmissions();
+  if (!weak.Alive()) return Ok();
   if (command.clear_user_queue) {
     ClearAllQueuedPrompts(/*cancel_hook_wait=*/false);
     if (!weak.Alive()) {
@@ -3361,13 +3364,17 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
   if (admission == coord_detail::CommandAdmission::kIdleOnly &&
-      HasActiveWork()) {
+      (HasActiveWork() || HasPendingSubmission())) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
   }
   return std::visit(
       pike::Overloaded{
-          [&](const SubmitPrompt& c) { return SubmitPromptRun(c); },
+          [&](const SubmitPrompt& c) -> Result<void> {
+            if (HasPendingSubmission())
+              return Fail(ErrorCode::kBusy, "Prompt already in progress");
+            return SubmitPromptRun(c);
+          },
           [&](const InterruptRun& c) { return SubmitInterruptRun(c); },
           [&](const ResumeRun& c) { return SubmitResumeRun(c); },
           [&](const SwitchBranch& c) { return SubmitSwitchBranch(c); },
@@ -3394,7 +3401,9 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
             return Ok();
           },
           [&](const ClearQueuedPrompts&) -> Result<void> {
-            ClearAllQueuedPrompts();
+            const auto weak = lifetime.Weak();
+            CancelSubmissions();
+            if (weak.Alive()) ClearAllQueuedPrompts();
             return Ok();
           },
           [&](const AppendBranchSummary& c) -> Result<void> {
@@ -3542,6 +3551,7 @@ SessionCoordinator::SessionCoordinator(PassKey, std::unique_ptr<Impl> impl)
 SessionCoordinator::~SessionCoordinator() {
   impl_->coordinator_lifetime.Invalidate();
   impl_->lifetime.Invalidate();
+  impl_->CancelSubmissions();
   impl_->interactions.Close();
   impl_->catalog_subscription.Reset();
   if (impl_->hook_runner) {
@@ -3576,11 +3586,21 @@ Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
   const pike::EventLoop::CallFrame frame{impl_->loop};
   return impl_->Submit(command);
 }
+void SessionCoordinator::SubmitPromptAsync(
+    SubmitPrompt command, std::move_only_function<void(Status)> on_complete,
+    std::move_only_function<void()> before_admission) {
+  const pike::EventLoop::CallFrame frame{impl_->loop};
+  impl_->SubmitPromptAsync(std::move(command), std::move(on_complete),
+                           std::move(before_admission));
+}
+bool SessionCoordinator::HasPendingSubmission() const noexcept {
+  return impl_->HasPendingSubmission();
+}
 bool SessionCoordinator::HasActiveWork() const noexcept {
-  return impl_->HasActiveWork();
+  return impl_->HasPendingSubmission() || impl_->HasActiveWork();
 }
 bool SessionCoordinator::turn_settled() const noexcept {
-  return impl_->broker.State().turn_settled();
+  return !impl_->HasPendingSubmission() && impl_->broker.State().turn_settled();
 }
 std::optional<pike::Error> SessionCoordinator::LastRunError() const {
   return impl_->last_run_error;

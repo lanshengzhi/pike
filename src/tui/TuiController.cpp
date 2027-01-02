@@ -581,6 +581,7 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
     editor_.SetText(options.initial_prompt, kEditorEnd);
     ResetHistoryCursor(history_cursor_, history_);
   }
+  initial_positionals_ = options.initial_positionals;
   for (const std::string& msg : options.initial_messages) {
     pending_initial_messages_.push_back(msg);
   }
@@ -606,6 +607,7 @@ void TuiController::CancelTimersAndOps(bool include_flash) noexcept {
   esc_timer_.Cancel();
   progress_timer_.Cancel();
   interrupt_retry_timer_.Cancel();
+  initial_input_.Cancel();
   initial_msg_timer_.Cancel();
   regular_resize_timer_.Cancel();
 }
@@ -902,6 +904,8 @@ void TuiController::HandleRunFinished(const pike::session::RunFinished& p) {
 void TuiController::HandleSessionReplaced(
     const pike::session::SessionReplaced& p) {
   pending_prompt_.clear();
+  initial_input_.Cancel();
+  initial_positionals_.clear();
   pending_initial_messages_.clear();
   pending_initial_attachments_.clear();
   initial_msg_timer_.Cancel();
@@ -1906,73 +1910,6 @@ void TuiController::ClearEditor() {
   overlays_.CloseCompletion();
 }
 
-void TuiController::StageInitialImages() {
-  if (pending_initial_attachments_.empty()) return;
-  auto atts = std::move(pending_initial_attachments_);
-  pending_initial_attachments_.clear();
-  const bool block_images = EffectiveSettings().tui.images.block_images;
-  bool blocked_any = false;
-  for (auto& att : atts) {
-    const std::string mime = att.mime_type.value_or("");
-    const bool is_pdf = (mime == "application/pdf");
-    if (!is_pdf && block_images) {
-      blocked_any = true;
-      continue;
-    }
-    PendingImageMeta meta{};
-    if (!is_pdf) {
-      std::optional<std::string> raw;
-      if (att.data.has_value() && !att.data->empty()) {
-        if (auto dec = pike::Base64Decode(*att.data)) {
-          raw = std::move(*dec);
-        }
-      } else if (att.path.has_value() && !att.path->empty()) {
-        if (auto bytes = pike::ReadMediaFileBounded(
-                *att.path, pike::kMaxImageAttachmentBytes)) {
-          raw = std::move(*bytes);
-        }
-      }
-      if (raw) {
-        meta.byte_size = raw->size();
-        const std::span<const std::uint8_t> bytes{
-            reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size()};
-        if (auto validated = pike::ValidateMediaBytes(bytes);
-            validated.has_value()) {
-          inline_media_blobs_.try_emplace(validated->sha256, *raw);
-        }
-        const std::string eff_mime =
-            !mime.empty()
-                ? mime
-                : pike::DetectSupportedImageMimeType(bytes).value_or("");
-        if (const auto dims = pike::ParseImageDimensions(bytes, eff_mime)) {
-          meta.width = dims->width;
-          meta.height = dims->height;
-        }
-      }
-    }
-    pending_attachments_.push_back(std::move(att));
-    pending_image_meta_.push_back(meta);
-  }
-  if (blocked_any) {
-    SetPersistentStatus(
-        "initial images blocked by settings (tui.images.block_images=true)");
-  }
-}
-
-void TuiController::DispatchNextInitialMessage() {
-  if (pending_initial_messages_.empty()) {
-    if (!pending_initial_attachments_.empty()) {
-      StageInitialImages();
-      Render();
-    }
-    return;
-  }
-  std::string msg = std::move(pending_initial_messages_.front());
-  pending_initial_messages_.pop_front();
-  StageInitialImages();
-  SubmitPromptLine(msg, pike::session::PromptDelivery::kSteer);
-}
-
 void TuiController::StartClipboardPaste() {
   const bool closed = overlays_.IsCompletionOpen();
   overlays_.CloseCompletion();
@@ -2205,8 +2142,11 @@ void TuiController::UpdateWindowTitle() {
 }
 
 SessionActivity TuiController::Activity() const {
-  return exit_requested_ ? SessionActivity{}
-                         : CurrentActivity(base_, pending_oauth_.has_value());
+  if (exit_requested_) return {};
+  if (initial_input_.Active() || channel_.HasPendingSubmission()) {
+    return {.kind = SessionActivity::Kind::kRunning, .busy = true};
+  }
+  return CurrentActivity(base_, pending_oauth_.has_value());
 }
 
 void TuiController::SyncToolClocks() {

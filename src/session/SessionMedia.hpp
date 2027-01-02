@@ -26,6 +26,11 @@ class SessionMedia {
   // Null while attachments live only in memory.
   [[nodiscard]] const pike::MediaBlobStore* DurableStore() const noexcept;
 
+  // Return a worker-owned store with the same durable destination and no
+  // live session caches. Only an admitted result transfers in-memory blobs.
+  [[nodiscard]] SessionMedia ForSubmission() const;
+  void Adopt(SessionMedia staged);
+
   [[nodiscard]] Result<pike::MediaRef> Store(
       std::span<const std::uint8_t> bytes, std::string filename);
   [[nodiscard]] Result<std::string> Read(std::string_view sha256) const;

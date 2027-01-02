@@ -60,7 +60,7 @@ FILE_LINE_BUDGETS = {
     'src/ai/ModelRuntime.cpp': 2900,
     'src/ai/ProtocolAdapters.cpp': 3900,
     'src/cli/DaemonCommand.cpp': 4200,
-    'src/cli/HostProtocol.cpp': 3800,
+    'src/cli/HostProtocol.cpp': 3600,
     'src/session/ContextPipeline.cpp': 3000,
     'src/session/SessionCodec.cpp': 2200,
     'src/session/SessionCoordinator.cpp': 3700,

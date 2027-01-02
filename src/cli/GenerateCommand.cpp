@@ -17,6 +17,7 @@
 #include "pike/support/AsyncOpAwaiter.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/MediaBlobStore.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -171,7 +172,7 @@ struct LoadedAttachments {
 };
 
 pike::Result<LoadedAttachments> LoadAndValidateAttachments(
-    std::span<const pike::AttachmentInput> inputs) {
+    std::span<const pike::AttachmentInput> inputs, pike::CancelToken token) {
   if (inputs.size() > pike::kMaxAttachmentsPerTurn) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "too many attachments (maximum " +
@@ -186,6 +187,8 @@ pike::Result<LoadedAttachments> LoadAndValidateAttachments(
   std::uint32_t active_pdf_pages = 0U;
 
   for (std::size_t i = 0; i < inputs.size(); ++i) {
+    if (token.IsCancelled())
+      return pike::Fail(pike::ErrorCode::kCancelled, "generate_text cancelled");
     const auto& att = inputs[i];
     const bool has_path = att.path.has_value() && !att.path->empty();
     const bool has_data = att.data.has_value() && !att.data->empty();
@@ -218,6 +221,8 @@ pike::Result<LoadedAttachments> LoadAndValidateAttachments(
       }
     }
 
+    if (token.IsCancelled())
+      return pike::Fail(pike::ErrorCode::kCancelled, "generate_text cancelled");
     const std::span<const std::uint8_t> byte_span{
         reinterpret_cast<const std::uint8_t*>(raw_bytes.data()),
         raw_bytes.size()};
@@ -1021,23 +1026,21 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
                   HandleInvestigateEvent(*bridge, event);
                 });
 
-            const auto submitted =
-                bridge->channel->Submit(pike::session::SubmitPrompt{
+            bridge->channel->SubmitPromptAsync(
+                pike::session::SubmitPrompt{
                     .prompt = std::move(prompt_text),
                     .attachments = std::move(initial_attachments),
+                },
+                [bridge](pike::Status submitted) {
+                  if (submitted || !bridge->on_complete) return;
+                  bridge->result.finished = true;
+                  bridge->result.outcome = pike::session::RunOutcome::kError;
+                  bridge->result.error_code =
+                      std::string{ErrorCodeSnakeName(submitted.error().code)};
+                  bridge->result.error_message = submitted.error().message;
+                  auto cb = std::exchange(bridge->on_complete, {});
+                  cb(std::move(bridge->result));
                 });
-            if (!submitted.has_value()) {
-              bridge->result.finished = true;
-              bridge->result.outcome = pike::session::RunOutcome::kError;
-              bridge->result.error_code =
-                  std::string{ErrorCodeSnakeName(submitted.error().code)};
-              bridge->result.error_message = submitted.error().message;
-              auto cb = std::exchange(bridge->on_complete, {});
-              if (cb) {
-                cb(std::move(bridge->result));
-              }
-              return {};
-            }
 
             return pike::AsyncOp{.cancel = [bridge]() {
               bridge->sub = {};
@@ -1186,10 +1189,6 @@ pike::Task<pike::Result<GenerateTextResponse>> RunGenerateTextCoroutine(
         generate_detail::ResolveOutputSchema(*request.output_schema));
   }
 
-  PIKE_CO_ASSIGN_OR_RETURN(
-      const auto loaded_attachments,
-      generate_detail::LoadAndValidateAttachments(request.attachments));
-
   // Combine caller CancelToken and optional timeout_ms into a local
   // CancelSource so either socket EOF, explicit cancellation, or timeout
   // aborts in-flight work cleanly.
@@ -1237,6 +1236,23 @@ pike::Task<pike::Result<GenerateTextResponse>> RunGenerateTextCoroutine(
     }
     return res;
   };
+
+  generate_detail::LoadedAttachments loaded_attachments;
+  if (!request.attachments.empty()) {
+    std::unique_ptr<pike::OffloadPool> owned_pool;
+    auto* pool = options.shared_offload_pool;
+    if (!pool) {
+      PIKE_CO_ASSIGN_OR_RETURN(owned_pool, pike::OffloadPool::Create(loop, 1));
+      pool = owned_pool.get();
+    }
+    auto load = [inputs = std::move(request.attachments), effective_token]() {
+      return generate_detail::LoadAndValidateAttachments(inputs,
+                                                         effective_token);
+    };
+    auto loaded = co_await pool->RunOwned(std::move(load), effective_token);
+    if (!loaded) co_return finalize_cancel(std::unexpected(loaded.error()));
+    loaded_attachments = std::move(*loaded);
+  }
 
   if (request.investigate.has_value()) {
     auto res = co_await generate_detail::RunInvestigateCoroutine(
@@ -1315,8 +1331,9 @@ std::string FormatGenerateHelp() {
   detail::AppendHelpRow(out, "    --temperature <FLOAT>",
                         "Sampling temperature (0.0-2.0)");
   detail::AppendHelpRow(out, "    --timeout-ms <MS>",
-                        "Caller deadline in milliseconds (omitted: no caller "
-                        "deadline; gateway idle/transfer limits still apply)");
+                        "Caller deadline in milliseconds including attachments "
+                        "(omitted: no caller deadline; gateway idle/transfer "
+                        "limits still apply)");
   detail::AppendHelpRow(out, "    --offline", "Disable catalog network calls");
   out +=
       "\nStructured results:\n"

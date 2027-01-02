@@ -48,6 +48,7 @@ namespace detail {
 
 struct OffloadJobTicket {
   std::atomic<bool> abandoned{false};
+  bool owns_inputs{false};
 };
 
 template <typename T>
@@ -112,6 +113,23 @@ class OffloadPool {
                                          std::move(token)};
   }
 
+  // For potentially blocking reads. The closure must own everything it uses
+  // and may outlive the pool after cancellation. Even inline pools run these
+  // jobs on workers, so a stalled filesystem cannot stop the loop.
+  template <typename Fn>
+    requires detail::IsPikeExpected<std::invoke_result_t<Fn&>>::value
+  Task<std::invoke_result_t<Fn&>> RunOwned(Fn work, CancelToken token) {
+    using R = std::invoke_result_t<Fn&>;
+    if (IsInline() && !read_pool_) {
+      auto pool = Create(Loop());
+      if (!pool) co_return std::unexpected(pool.error());
+      read_pool_ = std::move(*pool);
+    }
+    auto& pool = read_pool_ ? *read_pool_ : *this;
+    co_return co_await RunAwaiter<R, Fn>{pool, std::move(work),
+                                         std::move(token), true};
+  }
+
   // Runs `work` for operations whose effect has an atomic publication point
   // (such as file replacement). Unlike Run(), cancelling `token` never
   // abandons the pool job or treats job abandonment as proof of cancellation:
@@ -142,7 +160,7 @@ class OffloadPool {
   };
 
  public:
-  OffloadPool(PassKey, std::unique_ptr<Impl> impl) noexcept;
+  OffloadPool(PassKey, std::shared_ptr<Impl> impl) noexcept;
 
  private:
   [[nodiscard]] EventLoop& Loop() const noexcept;
@@ -167,10 +185,13 @@ class OffloadPool {
       explicit SharedState(Fn&& fn) : work(std::move(fn)) {}
     };
 
-    RunAwaiter(OffloadPool& pool, Fn&& work, CancelToken token)
+    RunAwaiter(OffloadPool& pool, Fn&& work, CancelToken token,
+               bool owns_inputs = false)
         : pool_(pool),
           state_(std::make_shared<SharedState>(std::move(work))),
-          token_(std::move(token)) {}
+          token_(std::move(token)) {
+      state_->ticket->owns_inputs = owns_inputs;
+    }
 
     ~RunAwaiter() {
       cancel_reg_.Reset();
@@ -408,7 +429,8 @@ class OffloadPool {
     EventLoop::Milliseconds settle_timeout_{};
   };
 
-  std::unique_ptr<Impl> impl_{};
+  std::shared_ptr<Impl> impl_{};
+  std::unique_ptr<OffloadPool> read_pool_{};
 };
 
 }  // namespace pike
