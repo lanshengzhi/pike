@@ -745,8 +745,8 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     if (o.resume_picker) return fail_resume("host");
     if (!o.prompt_parts.empty()) {
       return cli_app_detail::BadArg(
-          "Error: --mode host reads tasks from stdin and does not accept "
-          "positional prompts");
+          "Error: --mode host reads Host Protocol frames from stdin and does "
+          "not accept positional prompts");
     }
   } else if (!is_tui && o.resume_picker) {
     return fail_resume(explicit_non_interactive ? "print" : "non-interactive");

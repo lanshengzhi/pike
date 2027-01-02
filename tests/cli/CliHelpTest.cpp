@@ -264,9 +264,18 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
     const RunResult run = RunPike({"--mode", "agents"}, clean_env, cli.Root());
     CHECK(run.exit_code == 2);
     CHECK(run.stdout_text.empty());
-    CHECK(run.stderr_text.find("Invalid --mode") != string::npos);
-    CHECK_FALSE(AnyLineHasBoth(help.stdout_text, "agents", "stdin"));
-    CHECK_FALSE(help.stdout_text.contains("--mode agents"));
+
+    const RunResult unknown =
+        RunPike({"--mode", "unknown"}, clean_env, cli.Root());
+    string expected = unknown.stderr_text;
+    const auto pos = expected.find("unknown");
+    REQUIRE(pos != string::npos);
+    expected.replace(pos, string_view{"unknown"}.size(), "agents");
+    CHECK(run.stderr_text == expected);
+  }
+
+  SUBCASE("help omits the retired mode and its options") {
+    CHECK_FALSE(help.stdout_text.contains("agents"));
     CHECK_FALSE(help.stdout_text.contains("--max-concurrency"));
     CHECK_FALSE(help.stdout_text.contains("--warm-cache"));
   }
