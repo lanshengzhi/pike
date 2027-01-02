@@ -1122,11 +1122,8 @@ const TuiCommandOps::SlashHandler* TuiCommandOps::FindSlashHandler(
       {"/export",
        [](TuiController& c, const std::string& a) {
          const auto path = ParseSlashPathArgument(a);
-         c.SubmitCmdAndRender(pike::session::ExportSession{
-             .output_path = path.value_or(""),
-             .format = pike::session::ExportSessionFormat::kAuto,
-             .theme = c.theme_.ExportTheme(),
-         });
+         c.SubmitCmdAndRender(
+             pike::session::ExportSession{.output_path = path.value_or("")});
        }},
       {"/compact",
        [](TuiController& c, const std::string& a) {
@@ -1698,9 +1695,11 @@ void TuiController::OpenForkSelector() {
   if (!EnsureHistoryHydrated()) return;
   std::vector<SelectorItem> items;
   for (const auto& msg : pike::session::ListForkableUserMessages(base_)) {
-    items.push_back({ShortSessionId(msg.entry_id) + "  " +
-                         TruncateToWidth(OneLine(msg.text), 60),
-                     msg.entry_id, ""});
+    items.push_back(
+        {ShortSessionId(msg.entry_id) + "  " +
+             TruncateToWidth(RevealUntrusted(msg.text, /*keep_newlines=*/false),
+                             60),
+         msg.entry_id, ""});
   }
   if (items.empty()) {
     overlays_.Close();

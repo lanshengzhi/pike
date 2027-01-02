@@ -1,6 +1,7 @@
 #include "DifferentialRenderer.hpp"
 
 #include "InlineImage.hpp"
+#include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "Unicode.hpp"
 
@@ -1229,7 +1230,7 @@ void DifferentialRenderer::Finish(std::string_view resume_hint_session_id,
       }
     } else if (!resume_hint_session_id.empty()) {
       out += "Resume this session with: pike --session ";
-      out.append(resume_hint_session_id);
+      out.append(SanitizeUntrustedOneLine(resume_hint_session_id));
       out += "\r\n";
     }
   } else {

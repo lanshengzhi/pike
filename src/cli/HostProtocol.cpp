@@ -2664,9 +2664,15 @@ struct HostSessionEndpoint::Impl {
     const auto weak = lifetime.Weak();
 
     if (cmd == "set_execution_policy") {
+      const auto params = pike::json::ParseDoc(params_json);
+      if (!params || !params->Root().IsObject() || params->Root().Size() != 1) {
+        SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,
+                  "set_execution_policy requires exactly one policy");
+        return;
+      }
       host_wire::SetExecutionPolicyParamsWire p{};
-      if (const auto st = pike::json::FromJsonString(
-              params_json, p, host_wire::kLenientDecodePolicy);
+      if (const auto st = pike::json::FromJson(params->Root(), p,
+                                               host_wire::kStrictDecodePolicy);
           !st.has_value()) {
         SendError(env.id, cmd, st.error());
         return;
@@ -3235,15 +3241,7 @@ struct HostSessionEndpoint::Impl {
       return;
     }
     SendOk(env.id, cmd, [&](pike::json::Writer& w) {
-      w.Field("session_id", res->session_id);
-      w.Field("session_locator", res->session_locator);
-      if (!res->source_notice.empty())
-        w.Field("source_notice", res->source_notice);
-      if (res->active_cursor.has_value() && !res->active_cursor->empty()) {
-        w.Field("active_cursor", *res->active_cursor);
-      } else {
-        w.NullField("active_cursor");
-      }
+      detail::WriteForkSnapshotFields(w, *res);
     });
   }
 
