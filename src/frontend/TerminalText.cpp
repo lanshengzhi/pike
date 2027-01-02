@@ -3,6 +3,9 @@
 #include "pike/support/Utf8.hpp"
 
 #include <cstddef>
+#include <cstdio>
+#include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -12,7 +15,7 @@ namespace {
 
 // Read valid UTF-8 as a unit so a continuation byte cannot start a sequence.
 // An isolated 8-bit introducer still has its terminal meaning.
-char32_t Next(std::string_view input, std::size_t& at) {
+char32_t DecodeNextOrByte(std::string_view input, std::size_t& at) {
   const auto* bytes = reinterpret_cast<const unsigned char*>(input.data() + at);
   const auto size = utf8::SequenceLength(*bytes);
   char32_t cp{};
@@ -33,7 +36,7 @@ std::size_t SkipSequence(std::string_view input, std::size_t at, char32_t cp) {
   const auto start = at;
   if (cp == 0x1b) {
     if (at == input.size()) return start;
-    cp = Next(input, at);
+    cp = DecodeNextOrByte(input, at);
     if (cp < 0x20 || cp > 0x7e) return start;
     if (cp >= 0x40 && cp <= 0x5f) cp += 0x40;
   }
@@ -45,7 +48,7 @@ std::size_t SkipSequence(std::string_view input, std::size_t at, char32_t cp) {
   if (!control_string && !csi && !intermediate) return at;
   while (at < input.size()) {
     const auto pos = at;
-    cp = Next(input, at);
+    cp = DecodeNextOrByte(input, at);
     if (EndsLine(cp)) return pos;
     if (control_string) {
       if (cp == 0x9c || (osc && cp == 0x07)) return at;
@@ -74,7 +77,7 @@ TerminalText TerminalText::Show(std::string_view outside) {
   result.text_.reserve(outside.size());
   for (std::size_t at = 0; at < outside.size();) {
     const auto start = at;
-    const auto cp = Next(outside, at);
+    const auto cp = DecodeNextOrByte(outside, at);
     if (cp == 0x1b || cp == 0x90 || cp == 0x98 || cp == 0x9b || cp == 0x9d ||
         cp == 0x9e || cp == 0x9f) {
       const auto end = SkipSequence(outside, at, cp);
@@ -92,9 +95,41 @@ TerminalText TerminalText::Show(std::string_view outside) {
   return result;
 }
 
+TerminalText TerminalText::Reveal(std::string_view outside) {
+  TerminalText result;
+  result.text_.reserve(outside.size());
+  for (std::size_t at = 0; at < outside.size();) {
+    const auto start = at;
+    const auto cp = DecodeNextOrByte(outside, at);
+    const auto byte = static_cast<unsigned char>(outside[start]);
+    if (at == start + 1 && (byte >= 0x80 || IsHiddenCharacter(cp))) {
+      result.text_ += std::format("\\x{:02x}", byte);
+    } else if (IsHiddenCharacter(cp)) {
+      result.text_ += std::format("\\u{{{:x}}}", static_cast<unsigned>(cp));
+    } else {
+      result.text_.append(outside.substr(start, at - start));
+    }
+  }
+  return result;
+}
+
+std::optional<TerminalText> ShowIfTerminal(int fd, std::string_view text) {
+  if (::isatty(fd) != 0) return TerminalText::Show(text);
+  return std::nullopt;
+}
+
 std::string TextForOutput(int fd, std::string_view text) {
-  if (::isatty(fd) != 0) return TerminalText::Show(text).Take();
+  if (auto shown = ShowIfTerminal(fd, text)) return std::move(*shown).Take();
   return std::string{text};
 }
+
+void WriteOutputLine(FILE* stream, std::string_view text) {
+  const auto shown = ShowIfTerminal(::fileno(stream), text);
+  if (shown) text = shown->View();
+  std::fwrite(text.data(), 1, text.size(), stream);
+  std::fputc('\n', stream);
+}
+
+void PrintDiagnostic(std::string_view text) { WriteOutputLine(stderr, text); }
 
 }  // namespace pike::frontend

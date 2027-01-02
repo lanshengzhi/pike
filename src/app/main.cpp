@@ -36,10 +36,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
   if (!stdin_tty) {
     auto piped = pike::cli::ReadPipedStdin();
     if (!piped.has_value()) {
-      std::fprintf(
-          stderr, "%s\n",
-          pike::frontend::TextForOutput(STDERR_FILENO, piped.error().Format())
-              .c_str());
+      pike::frontend::PrintDiagnostic(piped.error().Format());
       return 2;
     }
     stdin_content = std::move(*piped);
@@ -47,10 +44,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
 
   auto built = pike::cli::BuildPrintInput(plan.prompt_parts, stdin_content);
   if (!built.has_value()) {
-    std::fprintf(
-        stderr, "%s\n",
-        pike::frontend::TextForOutput(STDERR_FILENO, built.error().Format())
-            .c_str());
+    pike::frontend::PrintDiagnostic(built.error().Format());
     return 2;
   }
 
@@ -96,10 +90,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
 int DispatchTui(pike::cli::CliPlan& plan) {
   auto built = pike::cli::BuildPrintInput(plan.prompt_parts, {});
   if (!built.has_value()) {
-    std::fprintf(
-        stderr, "%s\n",
-        pike::frontend::TextForOutput(STDERR_FILENO, built.error().Format())
-            .c_str());
+    pike::frontend::PrintDiagnostic(built.error().Format());
     return 2;
   }
   return pike::tui::RunTui(pike::tui::TuiOptions{
@@ -183,10 +174,7 @@ int main(int argc, char** argv) {
 
   auto parsed = pike::cli::ParsePikeCli(argc, argv, env);
   if (!parsed.has_value()) {
-    std::fprintf(
-        stderr, "%s\n",
-        pike::frontend::TextForOutput(STDERR_FILENO, parsed.error().message)
-            .c_str());
+    pike::frontend::PrintDiagnostic(parsed.error().message);
     return 2;
   }
 

@@ -1167,7 +1167,8 @@ std::string FormatSessionListRow(const SessionOverlay& s, std::size_t i,
                            : !sum.title.empty() ? sum.title
                                                 : std::string{"(untitled)"};
   const std::string msg = TruncateToWidth(
-      del ? RevealUntrusted(raw, false) : SanitizeUntrustedOneLine(raw),
+      del ? RevealUntrusted(raw, /*keep_newlines=*/false)
+          : SanitizeUntrustedOneLine(raw),
       std::max(8, inner_w - 2 - VisibleWidth(tpref) - VisibleWidth(right) - 2),
       "...");
   const int gap = std::max(
@@ -1538,7 +1539,8 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
         break;
       }
     }
-    frame.Dim("Target: " + RevealUntrusted(target_lbl, false));
+    frame.Dim("Target: " +
+              RevealUntrusted(target_lbl, /*keep_newlines=*/false));
     frame.Blank();
     frame.InputRow("name: ", DisplayTextInput(s.rename_input),
                    ThemeToken::kWarning);
@@ -1760,15 +1762,21 @@ OverlaySpec RenderOverlay(TreeOverlay& t, const OverlayRenderCtx& ctx) {
     frame.Row(
         th.Fg(ThemeToken::kWarning,
               "label: " + SanitizeUntrustedOutput(t.label_input.value) + "_"));
-    frame.Dim("Target: " + t.pending_target_id);
+    frame.Dim("Target: " +
+              RevealUntrusted(t.pending_target_id, /*keep_newlines=*/false));
   } else if (t.sub_mode == TreeOverlay::SubMode::kSummaryChoice) {
     std::string target_lbl =
-        t.pending_target_id.empty() ? "(root)" : t.pending_target_id;
+        t.pending_target_id.empty()
+            ? "(root)"
+            : RevealUntrusted(t.pending_target_id, /*keep_newlines=*/false);
     if (const auto it = t.id_to_index.find(t.pending_target_id);
-        it != t.id_to_index.end() &&
-        !t.nodes[it->second].display_text.empty()) {
-      target_lbl = t.nodes[it->second].role_tag + ": " +
-                   t.nodes[it->second].display_text;
+        it != t.id_to_index.end()) {
+      const auto& node = t.nodes[it->second];
+      if (!node.raw_copy_text.empty()) {
+        target_lbl = node.role_tag + ": " +
+                     RevealUntrusted(BoundedUtf8(node.raw_copy_text, 256),
+                                     /*keep_newlines=*/false);
+      }
     }
     frame.Muted("Target: " + TruncateToWidth(target_lbl, frame.inner_w() - 8));
     frame.Blank();
@@ -1782,7 +1790,8 @@ OverlaySpec RenderOverlay(TreeOverlay& t, const OverlayRenderCtx& ctx) {
   } else if (t.sub_mode == TreeOverlay::SubMode::kSummaryCustomInput) {
     frame.Muted("Focus instructions for branch summary:");
     frame.Row(th.Fg(ThemeToken::kWarning,
-                    "instructions: " + t.summary_input.value + "_"));
+                    "instructions: " +
+                        SanitizeUntrustedOutput(t.summary_input.value) + "_"));
   } else {
     RenderTreeBrowseBody(t, ctx, frame);
   }

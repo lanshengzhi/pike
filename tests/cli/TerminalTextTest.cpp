@@ -41,13 +41,25 @@ struct TerminalFixture : IsolatedCliEnv {
 void CheckOutsideCodes(std::string_view output) {
   CHECK_FALSE(output.contains("\x1b]52;c;YQ=="));
   CHECK_FALSE(output.contains("outside-title"));
-  CHECK_FALSE(output.contains("\x1b[2J"));
   CHECK_FALSE(output.contains("\u202e"));
   CHECK_FALSE(output.contains("\u200b"));
 }
+
+void CheckCliBytes(std::string_view output) {
+  CheckOutsideCodes(output);
+  CHECK_FALSE(output.contains("\x1b[2J"));
+}
+
+void FinishScreen(PtyProcess& p) {
+  REQUIRE(p.Write("\x04"));
+  REQUIRE(p.WaitExit(5000));
+  CHECK(p.exit_code() == 0);
+  CheckOutsideCodes(p.output());
+  CHECK(p.output().contains("\x1b[0m"));
+}
 }  // namespace
 
-TEST_CASE("Terminal text: CLI answers preserve bytes only in a pipe") {
+TEST_CASE("Terminal text: CLI answers follow the output destination") {
   TerminalFixture cli;
   const auto env = cli.Script(kReply);
   SUBCASE("file redirection") {
@@ -68,18 +80,20 @@ TEST_CASE("Terminal text: CLI answers preserve bytes only in a pipe") {
     CHECK_FALSE(bytes.contains('\x1b'));
     CHECK(bytes.contains("\\u001B"));
   }
-  for (const auto& args :
-       {std::vector<std::string>{"-p", "hi"},
-        std::vector<std::string>{"generate", "--prompt", "hi"}}) {
-    CAPTURE(args);
-    const auto pipe = RunPike(args, env, cli.Root());
-    CHECK(pipe.exit_code == 0);
-    CHECK(pipe.stdout_text == kReply + "\n");
-    const auto terminal = cli.Run(args, env);
-    CheckOutsideCodes(terminal);
-    CHECK(
-        terminal.contains("beforeafter???"
-                          "!"));
+  SUBCASE("print and generate") {
+    for (const auto& args :
+         {std::vector<std::string>{"-p", "hi"},
+          std::vector<std::string>{"generate", "--prompt", "hi"}}) {
+      CAPTURE(args);
+      const auto pipe = RunPike(args, env, cli.Root());
+      CHECK(pipe.exit_code == 0);
+      CHECK(pipe.stdout_text == kReply + "\n");
+      const auto terminal = cli.Run(args, env);
+      CheckCliBytes(terminal);
+      CHECK(
+          terminal.contains("beforeafter???"
+                            "!"));
+    }
   }
 }
 
@@ -91,7 +105,7 @@ TEST_CASE("Terminal text: CLI listings clean outside names") {
         RunPike({"-p", "start" + kCodes + "end"}, env, cli.Root()).exit_code ==
         0);
     const auto bytes = cli.Run({"session", "list", "--all"}, env);
-    CheckOutsideCodes(bytes);
+    CheckCliBytes(bytes);
     CHECK(bytes.contains("startend"));
   }
   SUBCASE("model name") {
@@ -100,7 +114,7 @@ TEST_CASE("Terminal text: CLI listings clean outside names") {
         std::string{kJsonCodes} + R"(end"}]}}})");
     const auto bytes =
         cli.Run({"--list-models", "--offline", "--all"}, cli.Env());
-    CheckOutsideCodes(bytes);
+    CheckCliBytes(bytes);
     CHECK(bytes.contains("startend"));
     CHECK(bytes.contains("\x1b[2m"));
   }
@@ -109,7 +123,7 @@ TEST_CASE("Terminal text: CLI listings clean outside names") {
                          R"({"mcp_servers":{"test":{"command":"start)" +
                              std::string{kJsonCodes} + R"(end"}}})");
     const auto bytes = cli.Run({"mcp", "list", "--offline"}, env);
-    CheckOutsideCodes(bytes);
+    CheckCliBytes(bytes);
     CHECK(bytes.contains("startend"));
   }
 }
@@ -125,7 +139,7 @@ TEST_CASE("Terminal text: Gateway errors follow the stderr destination") {
   CHECK(pipe.exit_code == 1);
   CHECK(pipe.stderr_text.contains("start" + kCodes + "end"));
   const auto bytes = cli.Run(args, env, 1);
-  CheckOutsideCodes(bytes);
+  CheckCliBytes(bytes);
   CHECK(bytes.contains("startend"));
 }
 
@@ -143,48 +157,81 @@ TEST_CASE("Terminal text: both screens clean model answers before Markdown") {
     REQUIRE(p.WaitFor("type a prompt", 5000));
     REQUIRE(p.Write("hi\r"));
     REQUIRE(p.WaitFor("finished", 5000));
-    REQUIRE(p.Write("\x04"));
-    REQUIRE(p.WaitExit(5000));
-    CHECK(p.exit_code() == 0);
+    FinishScreen(p);
     const auto& bytes = p.output();
-    CHECK_FALSE(bytes.contains("\x1b]52;c;YQ=="));
     for (const auto* title : {"plain-title", "inline-title", "table-title",
-                              "link-title", "block-title", "outside-title"}) {
+                              "link-title", "block-title"}) {
       CAPTURE(title);
       CHECK_FALSE(bytes.contains(title));
     }
-    CHECK_FALSE(bytes.contains("\u202e"));
-    CHECK_FALSE(bytes.contains("\u200b"));
     CHECK(bytes.contains("plaintext"));
     CHECK(bytes.contains("inlinecode"));
     CHECK(bytes.contains("tablecell"));
     CHECK(bytes.contains("example.org/url"));
     CHECK(bytes.contains("blockend"));
-    CHECK(bytes.contains("\x1b[0m"));
     CHECK(bytes.contains("beforeafter???"));
   }
 }
 
 TEST_CASE("Terminal text: sequences stop at the line boundary") {
   using pike::frontend::TerminalText;
-  const std::string input =
-      "a\x1b]unfinished\nb\x1bPignored\x1b\\c\x1b[31md\x1b[\n"
-      "e\u009dtitle\u009cf\u009b2Jg\x9b"
-      "31mh\x7f\a\x01\r\t"
-      "\u202a\u2069\u200f\u00ad\u034f\ufeff\u061c\u3164\U000e0001"
-      "\xe2\x1b[2J\x82\xac\xff\n\u03db\u96ea";
-  const auto shown = TerminalText::Show(input);
-  CHECK(shown.View() == "a\nbcd\nefgh????\t?????????????\n\u03db\u96ea");
-  CHECK(TerminalText::Show("\xc0\xaf\xed\xa0\x80\xf4\xbf\xbf\xbf").View() ==
-        "?????????");
-  CHECK(TerminalText::Show("A\x1b]x\x1b\\B\x1b[31mC\x1b").View() == "ABC?");
-  CHECK(TerminalText::Show("A\x1b[\x18"
-                           "B\x1b]x\x1a"
-                           "C")
-            .View() == "A?B?C");
+  SUBCASE("unfinished and cancelled sequences") {
+    CHECK(TerminalText::Show("a\x1b]unfinished\nb\x1b[\nc\x1b").View() ==
+          "a\nb\nc?");
+    CHECK(TerminalText::Show("A\x1b[\x18"
+                             "B\x1b]x\x1a"
+                             "C")
+              .View() == "A?B?C");
+  }
+  SUBCASE("7-bit and 8-bit controls") {
+    CHECK(TerminalText::Show(
+              "a\x1bPignored\x1b\\b\x1b[31mc\u009dtitle\u009cd\u009b2Je\x9b"
+              "31mf")
+              .View() == "abcdef");
+  }
 }
 
-TEST_CASE("Terminal text: both screens clean split Gateway replies") {
+TEST_CASE(
+    "Terminal text: individual controls and hidden characters become visible") {
+  using pike::frontend::TerminalText;
+  SUBCASE("controls and direction marks") {
+    CHECK(TerminalText::Show("\x7f\a\x01\r\t\u202a\u2069\u200f\u00ad\u034f"
+                             "\ufeff\u061c\u3164\U000e0001\n\u03db\u96ea")
+              .View() == "????\t?????????\n\u03db\u96ea");
+  }
+  SUBCASE("visible notation in a decision") {
+    CHECK(TerminalText::Reveal("a\x1b[2J\u202e\u200b\x9b").View() ==
+          R"(a\x1b[2J\u{202e}\u{200b}\x9b)");
+  }
+  SUBCASE("malformed UTF-8") {
+    CHECK(TerminalText::Show("\xc0\xaf\xed\xa0\x80\xf4\xbf\xbf\xbf").View() ==
+          "?????????");
+    CHECK(TerminalText::Show("\xe2\x1b[2J\x82\xac\xff").View() == "????");
+  }
+}
+
+TEST_CASE("Terminal text: sequences split at every byte in streaming answers") {
+  TerminalFixture cli;
+  auto env = cli.Script("");
+  sse::StreamBuilder stream;
+  for (std::size_t cut = 0; cut <= kCodes.size(); ++cut) {
+    stream.ChatDelta("before" + kCodes.substr(0, cut));
+    stream.ChatDelta(kCodes.substr(cut) + "after\n\n");
+  }
+  WriteFile(cli.Root() + "/reply.sse",
+            stream.ChatDelta("finished", {}, "stop").ChatDone().Build());
+  for (const auto* mode : {"fullscreen", "regular"}) {
+    CAPTURE(mode);
+    auto p = OpenPtySession({"--tui-mode", mode}, env, cli.Root(), 100, 80);
+    REQUIRE(p.WaitFor("type a prompt", 5000));
+    REQUIRE(p.Write("hi\r"));
+    REQUIRE(p.WaitFor("finished", 5000));
+    REQUIRE(p.WaitForCount("beforeafter", kCodes.size() + 1, 5000));
+    FinishScreen(p);
+  }
+}
+
+TEST_CASE("Terminal text: split Gateway replies are cleaned before display") {
   TerminalFixture cli;
   pike::EventLoop loop;
   int requests = 0;
@@ -209,25 +256,38 @@ TEST_CASE("Terminal text: both screens clean split Gateway replies") {
   cli.WriteConfig(
       R"({"default_model":"gw/local","providers":{"gw":{"protocol":"anthropic_messages","base_url":")" +
       server.BaseUrl() + R"(","models":[{"id":"local"}]}}})");
-  for (const auto* mode : {"fullscreen", "regular"}) {
-    CAPTURE(mode);
-    auto p = OpenPtySession({"--tui-mode", mode, "--offline", "--no-session"},
-                            cli.Env({"TERM=xterm-256color"}), cli.Root());
-    REQUIRE(p.WaitFor("type a prompt", 5000));
-    REQUIRE(p.Write("hi\r"));
-    REQUIRE(p.WaitForOnLoop(loop, "after",
-                            pike::EventLoop::Now() + std::chrono::seconds{5}));
-    REQUIRE(p.Write("\x04"));
-    REQUIRE(p.WaitExit(5000));
-    CHECK(p.exit_code() == 0);
-    CHECK_FALSE(p.output().contains("\x1b]52;c;"));
-    CHECK(p.output().contains("beforeafter"));
+  SUBCASE("print and generate") {
+    for (const auto& args : {std::vector<std::string>{"-p", "--offline", "hi"},
+                             std::vector<std::string>{"generate", "--offline",
+                                                      "--prompt", "hi"}}) {
+      CAPTURE(args);
+      auto p = OpenPtySession(args, cli.Env(), cli.Root());
+      REQUIRE(p.WaitForOnLoop(
+          loop, "after", pike::EventLoop::Now() + std::chrono::seconds{5}));
+      REQUIRE(p.WaitExit(5000));
+      CHECK(p.exit_code() == 0);
+      CheckCliBytes(p.output());
+      CHECK(p.output().contains("beforeafter"));
+    }
+  }
+  SUBCASE("both screens") {
+    for (const auto* mode : {"fullscreen", "regular"}) {
+      CAPTURE(mode);
+      auto p = OpenPtySession({"--tui-mode", mode, "--offline", "--no-session"},
+                              cli.Env({"TERM=xterm-256color"}), cli.Root());
+      REQUIRE(p.WaitFor("type a prompt", 5000));
+      REQUIRE(p.Write("hi\r"));
+      REQUIRE(p.WaitForOnLoop(
+          loop, "after", pike::EventLoop::Now() + std::chrono::seconds{5}));
+      FinishScreen(p);
+      CHECK_FALSE(p.output().contains("\x1b]52;c;"));
+      CHECK(p.output().contains("beforeafter"));
+    }
   }
   CHECK(requests == 2);
 }
 
-TEST_CASE(
-    "Terminal text: both screens clean tool names, arguments and output") {
+TEST_CASE("Terminal text: both screens clean tool cards") {
   TerminalFixture cli;
   WriteFile(cli.Root() + "/contents", "output\x1b]0;output-title\aend\n");
   sse::WriteTurns(
@@ -256,12 +316,8 @@ TEST_CASE(
     REQUIRE(p.WaitFor("finished", 5000));
     REQUIRE(p.Write("\x0f"));
     REQUIRE(p.WaitFor("outputend", 5000));
-    REQUIRE(p.Write("\x04"));
-    REQUIRE(p.WaitExit(5000));
-    CHECK(p.exit_code() == 0);
+    FinishScreen(p);
     const auto& bytes = p.output();
-    CHECK_FALSE(bytes.contains("\x1b]52;c;YQ=="));
-    CHECK_FALSE(bytes.contains("outside-title"));
     CHECK_FALSE(bytes.contains("command-title"));
     CHECK_FALSE(bytes.contains("output-title"));
     CHECK_FALSE(bytes.contains("path-title"));
@@ -271,11 +327,67 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("Terminal text: both screens clean paths and Hook notices") {
+TEST_CASE("Terminal text: both screens clean filenames on attachments") {
+  TerminalFixture cli;
+  const auto env = cli.Script("finished");
+  const std::string name = "pdf\x1b]52;c;YQ==\aend.pdf";
+  WriteFile(cli.Root() + "/" + name,
+            "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n");
+  for (const auto* mode : {"fullscreen", "regular"}) {
+    CAPTURE(mode);
+    auto p = OpenPtySession({"--tui-mode", mode, "@" + name}, env, cli.Root());
+    REQUIRE(p.WaitFor("end.pdf", 5000));
+    CHECK(p.output().contains("pdfend.pdf"));
+    CHECK_FALSE(p.output().contains("\x1b]52;c;YQ=="));
+    REQUIRE(p.Write("hi\r"));
+    REQUIRE(p.WaitFor("finished", 5000));
+    FinishScreen(p);
+    CHECK(p.output().contains("[PDF: pdfend.pdf"));
+  }
+}
+
+TEST_CASE("Terminal text: both screens clean branch and Session names") {
+  TerminalFixture cli;
+  const auto env = cli.Script("finished");
+  WriteFileWithParents(cli.Root() + "/.git/HEAD",
+                       "ref: refs/heads/branch\u202eend\n");
+  for (const auto* mode : {"fullscreen", "regular"}) {
+    CAPTURE(mode);
+    auto p = OpenPtySession({"--tui-mode", mode}, env, cli.Root());
+    REQUIRE(p.WaitFor("branch?end", 5000));
+    REQUIRE(p.Write("/name session\u200bend\r"));
+    REQUIRE(p.WaitFor("session?end", 5000));
+    FinishScreen(p);
+  }
+}
+
+TEST_CASE("Terminal text: both screens clean workspace paths") {
   TerminalFixture cli;
   const auto workspace = cli.Root() + "/cwd" + kCodes + "end";
   CreateDirectories(workspace);
   WriteFile(workspace + "/file\x1b]0;file-title\aend.txt", "content");
+  auto env = cli.Script("finished");
+  for (auto& entry : env) {
+    if (entry.starts_with("PIKE_WORKSPACE="))
+      entry = "PIKE_WORKSPACE=" + workspace;
+  }
+  for (const auto* mode : {"fullscreen", "regular"}) {
+    CAPTURE(mode);
+    auto p = OpenPtySession({"--tui-mode", mode}, env, workspace, 140, 35);
+    REQUIRE(p.WaitFor("type a prompt", 5000));
+    CHECK(p.output().contains("cwdend"));
+    CHECK_FALSE(p.output().contains("outside-title"));
+    REQUIRE(p.Write("@fi"));
+    REQUIRE(p.WaitFor("end.txt", 5000));
+    CHECK(p.output().contains("fileend.txt"));
+    CHECK_FALSE(p.output().contains("file-title"));
+    REQUIRE(p.Write("\x15"));
+    FinishScreen(p);
+  }
+}
+
+TEST_CASE("Terminal text: both screens clean Lifecycle Hook notices") {
+  TerminalFixture cli;
   const auto hook =
       WriteHookTestScript(cli.Root(), "error.sh",
                           "cat >/dev/null\nprintf "
@@ -284,31 +396,18 @@ TEST_CASE("Terminal text: both screens clean paths and Hook notices") {
   WriteFile(hooks, HookConfigFileBody(
                        {BuildHookJsonConfig("guard" + kCodes + "end", hook)},
                        "user_prompt_submit"));
-  auto env = cli.Script("finished");
-  for (auto& entry : env) {
-    if (entry.starts_with("PIKE_WORKSPACE="))
-      entry = "PIKE_WORKSPACE=" + workspace;
-  }
+  const auto env = cli.Script("finished");
   for (const auto* mode : {"fullscreen", "regular"}) {
     CAPTURE(mode);
     auto p = OpenPtySession({"--tui-mode", mode, "--hooks", hooks}, env,
-                            workspace, 140, 35);
+                            cli.Root(), 140, 35);
     REQUIRE(p.WaitFor("type a prompt", 5000));
-    CHECK(p.output().contains("cwdend"));
-    CHECK_FALSE(p.output().contains("outside-title"));
-    REQUIRE(p.Write("@fi"));
-    REQUIRE(p.WaitFor("end.txt", 5000));
-    CHECK(p.output().contains("fileend.txt"));
-    CHECK_FALSE(p.output().contains("file-title"));
-    REQUIRE(p.Write("\x15hi\r"));
+    REQUIRE(p.Write("hi\r"));
     REQUIRE(p.WaitFor("failure", 5000));
     CHECK(p.output().contains("guardend"));
     CHECK(p.output().contains("failureend"));
     CHECK_FALSE(p.output().contains("hook-body"));
-    CHECK_FALSE(p.output().contains("\x1b]52;c;YQ=="));
     REQUIRE(p.WaitFor("finished", 5000));
-    REQUIRE(p.Write("\x04"));
-    REQUIRE(p.WaitExit(5000));
-    CHECK(p.exit_code() == 0);
+    FinishScreen(p);
   }
 }

@@ -244,6 +244,12 @@ std::optional<std::string> PromptLine(std::string_view prompt, bool masked,
   return line;
 }
 
+std::string DecisionText(std::string_view text) {
+  if (::isatty(STDOUT_FILENO) != 0)
+    return frontend::TerminalText::Reveal(text).Take();
+  return std::string{text};
+}
+
 bool PromptYes(std::string_view prompt) {
   auto line = PromptLine(prompt, false);
   if (!line) return false;
@@ -592,7 +598,7 @@ int RunAddWizard() {
       EmitErr(pike::FormatError(ok_url.error()));
       return 2;
     }
-    EmitOut("Warning: '" + insecure->normalized_url +
+    EmitOut("Warning: '" + DecisionText(insecure->normalized_url) +
             "' uses unencrypted plaintext http:// over a non-loopback host.");
     if (!PromptYes("Allow insecure plaintext HTTP? [y/N]: ")) {
       EmitErr("Error: aborted insecure HTTP provider setup.");
@@ -665,7 +671,8 @@ int RunAddWizard() {
   if (shown > 0) {
     EmitOut("Discovered models (choose default or press Enter to skip):");
     for (std::size_t i = 0; i < shown; ++i) {
-      EmitOut("  " + std::to_string(i + 1) + ") " + discovered[i].id);
+      EmitOut("  " + std::to_string(i + 1) + ") " +
+              DecisionText(discovered[i].id));
     }
   }
   if (auto dm_line =

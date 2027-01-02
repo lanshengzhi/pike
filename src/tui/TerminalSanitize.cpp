@@ -46,7 +46,7 @@ std::string SanitizeUntrustedOneLine(std::string_view text) {
   return out;
 }
 
-std::string DisplayDraft(std::string_view text) {
+std::string SanitizeDraftOutput(std::string_view text) {
   constexpr std::string_view kJoiner = "\u200d";
   if (!text.contains(kJoiner)) return SanitizeUntrustedOutput(text);
   std::string out;

@@ -464,8 +464,7 @@ std::string OneLinePreview(std::string_view text, std::size_t max_chars) {
   std::string out;
   out.reserve(std::min(text.size(), max_chars));
   bool prev_space = false;
-  const auto shown = frontend::TextForOutput(STDOUT_FILENO, text);
-  for (const char ch : shown) {
+  for (const char ch : text) {
     if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
       if (!prev_space && !out.empty()) {
         out.push_back(' ');
@@ -873,13 +872,17 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
       std::fprintf(stdout, "%-24s %-6s %-28s %s\n", "SESSION_ID", "MSGS",
                    "WORKSPACE", "TITLE");
       for (const auto& s : *listed) {
-        const std::string ws = cli_app_detail::OneLinePreview(s.cwd, 28);
+        const std::string ws = cli_app_detail::OneLinePreview(
+            frontend::TextForOutput(STDOUT_FILENO, s.cwd), 28);
         const std::string title = cli_app_detail::OneLinePreview(
-            s.title.empty() ? "(untitled)" : s.title, 64);
+            frontend::TextForOutput(STDOUT_FILENO,
+                                    s.title.empty() ? "(untitled)" : s.title),
+            64);
         std::fprintf(
             stdout, "%-24s %-6zu %-28s %s\n",
             frontend::TextForOutput(STDOUT_FILENO, s.session_id).c_str(),
-            s.message_count, ws.c_str(), title.c_str());
+            s.message_count, frontend::TextForOutput(STDOUT_FILENO, ws).c_str(),
+            frontend::TextForOutput(STDOUT_FILENO, title).c_str());
       }
       return 0;
     }
@@ -893,15 +896,18 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
         return 0;
       }
       for (const auto& hit : *hits) {
-        const std::string snippet =
-            cli_app_detail::OneLinePreview(hit.snippet, 96);
+        const std::string snippet = cli_app_detail::OneLinePreview(
+            frontend::TextForOutput(STDOUT_FILENO, hit.snippet), 96);
         const std::string title = cli_app_detail::OneLinePreview(
-            hit.title.empty() ? "(untitled)" : hit.title, 40);
+            frontend::TextForOutput(
+                STDOUT_FILENO, hit.title.empty() ? "(untitled)" : hit.title),
+            40);
         std::fprintf(
             stdout, "%s  [%s]  %s\n  %s\n",
             frontend::TextForOutput(STDOUT_FILENO, hit.session_id).c_str(),
             frontend::TextForOutput(STDOUT_FILENO, hit.kind).c_str(),
-            title.c_str(), snippet.c_str());
+            frontend::TextForOutput(STDOUT_FILENO, title).c_str(),
+            frontend::TextForOutput(STDOUT_FILENO, snippet).c_str());
       }
       return 0;
     }

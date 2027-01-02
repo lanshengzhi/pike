@@ -18,7 +18,6 @@
 #include <string_view>
 #include <sys/epoll.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <utility>
 
 namespace pike::cli::detail {
@@ -81,10 +80,8 @@ class StdoutLineWriter {
 
   void WriteLine(std::string_view line) {
     if (failed_) return;
-    const auto st =
-        ::isatty(fd_) != 0
-            ? framer_.EnqueueLine(frontend::TerminalText::Show(line).View())
-            : framer_.EnqueueLine(line);
+    const auto shown = frontend::ShowIfTerminal(fd_, line);
+    const auto st = framer_.EnqueueLine(shown ? shown->View() : line);
     if (!st.has_value()) {
       Fail(st.error().message);
       return;

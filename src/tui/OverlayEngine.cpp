@@ -389,7 +389,8 @@ TrustMeta ResolveTrustMeta(const pike::session::ReadModelBase& base) {
                        (!m.trust_path.empty() && saved.path != m.trust_path
                             ? " (inherited from "
                             : " (") +
-                       RevealUntrusted(saved.path, false) + ")";
+                       RevealUntrusted(saved.path, /*keep_newlines=*/false) +
+                       ")";
       }
     }
   }
@@ -419,7 +420,7 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
   if (is_trust) {
     const TrustMeta meta = ResolveTrustMeta(ctx.base);
     const bool sp = frame.avail_body() >= static_cast<int>(s.items.size()) + 7;
-    frame.Muted(RevealUntrusted(ctx.base.cwd, false));
+    frame.Muted(RevealUntrusted(ctx.base.cwd, /*keep_newlines=*/false));
     if (sp) frame.Blank();
     frame.Muted("Saved decision: " + meta.saved_text);
     frame.Muted(std::string{"Current session: "} +
@@ -448,7 +449,8 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
   } else if (is_missing_cwd) {
     int reserved = 0;
     if (!s.prompt.empty()) {
-      frame.Row(t.Fg(ThemeToken::kWarning, RevealUntrusted(s.prompt, false)));
+      frame.Row(t.Fg(ThemeToken::kWarning,
+                     RevealUntrusted(s.prompt, /*keep_newlines=*/false)));
       frame.Blank();
       reserved = 2;
     }
@@ -460,12 +462,16 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
           std::max(1, frame.avail_body() - reserved),
           [&](std::size_t i, bool sel) {
             return Cursor(sel, t) +
-                   Label(sel, RevealUntrusted(s.items[i].label, false), t) +
+                   Label(sel,
+                         RevealUntrusted(s.items[i].label,
+                                         /*keep_newlines=*/false),
+                         t) +
                    (s.items[i].detail.empty()
                         ? ""
                         : "  " +
                               t.Fg(ThemeToken::kMuted,
-                                   RevealUntrusted(s.items[i].detail, false)));
+                                   RevealUntrusted(s.items[i].detail,
+                                                   /*keep_newlines=*/false)));
           });
     }
     frame.Footer("↑↓ navigate  Enter select  Esc cancel");
@@ -781,7 +787,7 @@ void RenderSettingsMain(SettingsOverlay& s, ModalFrame& frame, const Theme& t,
                       SanitizeUntrustedOneLine(item.value));
         });
     if (sp > 0) frame.Blank();
-    frame.WrappedBlock(active.description, desc_rows);
+    frame.WrappedBlock(SanitizeUntrustedOutput(active.description), desc_rows);
   }
   frame.Footer("Type to filter · " + confirm + " change · " + cancel +
                " close");
@@ -834,14 +840,16 @@ OverlaySpec RenderOverlay(SettingsOverlay& s, const OverlayRenderCtx& ctx) {
                                     : opt.value == "apply"
                                         ? "save and go back"
                                         : "switch to single theme";
-            row += "  " + t.Fg(ThemeToken::kMuted, tag);
+            row +=
+                "  " + t.Fg(ThemeToken::kMuted, SanitizeUntrustedOutput(tag));
           } else if (s.submenu == SettingsSubmenuKind::kModelThinkingModel &&
                      !opt.description.empty()) {
-            row += "  " + t.Fg(ThemeToken::kMuted, opt.description);
+            row += "  " + t.Fg(ThemeToken::kMuted,
+                               SanitizeUntrustedOutput(opt.description));
           }
           return row;
         });
-    frame.WrappedBlock(active.description, desc_rows);
+    frame.WrappedBlock(SanitizeUntrustedOutput(active.description), desc_rows);
   }
   frame.Footer(confirm + " select · " + cancel + " back");
   return frame.Finish();
@@ -1371,12 +1379,13 @@ OverlaySpec RenderOverlay(ScopedModelsOverlay& s, const OverlayRenderCtx& ctx) {
         std::max(1, avail - 2 - det_rows - st_rows),
         [&](std::size_t i, bool sel) {
           const auto& item = s.items[i];
-          const auto base_id = SanitizeUntrustedOneLine(
-              item.available ? item.model.id : item.full_id);
+          const auto& base_id = item.available ? item.model.id : item.full_id;
           return Cursor(sel, t) + CheckMark(item.available && item.enabled, t) +
                  ((sel || item.available)
                       ? Label(sel, base_id, t)
-                      : t.Strikethrough(t.Fg(ThemeToken::kMuted, base_id))) +
+                      : t.Strikethrough(
+                            t.Fg(ThemeToken::kMuted,
+                                 SanitizeUntrustedOneLine(base_id)))) +
                  t.Fg(ThemeToken::kMuted,
                       item.available ? FormatModelNameSuffix(item.model)
                                      : std::string{" [unavailable]"});
@@ -2168,7 +2177,8 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
                             "  Warning: non-loopback plaintext http://")));
       frame.Row(
           t.Fg(ThemeToken::kText,
-               "  Endpoint: " + RevealUntrusted(p.draft.base_url, false)));
+               "  Endpoint: " +
+                   RevealUntrusted(p.draft.base_url, /*keep_newlines=*/false)));
       frame.Muted(
           "  Requests and credentials will be sent unencrypted over the "
           "network.");

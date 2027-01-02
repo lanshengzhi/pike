@@ -250,7 +250,8 @@ std::vector<std::string> RenderUserAttachmentRefs(
       std::clamp(opts.image_width_cells, 8, std::max(8, width - 2));
   for (std::size_t att_idx = 0; att_idx < attachments.size(); ++att_idx) {
     const pike::MediaRef& att = attachments[att_idx];
-    const std::string label = !att.filename.empty() ? att.filename : att.sha256;
+    const auto label = SanitizeUntrustedOneLine(
+        !att.filename.empty() ? att.filename : att.sha256);
     if (att.mime_type == "application/pdf") {
       std::string badge =
           "[PDF: " + label +

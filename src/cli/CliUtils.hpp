@@ -27,13 +27,7 @@
 namespace pike::cli::detail {
 
 inline void EmitLine(std::string_view text, FILE* stream = stdout) {
-  if (::isatty(::fileno(stream)) != 0) {
-    const auto shown = frontend::TerminalText::Show(text);
-    std::fwrite(shown.View().data(), 1, shown.View().size(), stream);
-  } else {
-    std::fwrite(text.data(), 1, text.size(), stream);
-  }
-  std::fputc('\n', stream);
+  frontend::WriteOutputLine(stream, text);
 }
 
 inline void EmitOut(std::string_view text, std::string* capture = nullptr) {
