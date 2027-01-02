@@ -175,7 +175,7 @@ pike::Result<BenchResult> BenchSettingsLoad(bool quick) {
     "default_tools":["read","edit","write","bash","grep","find"],
     "enabled_models":["anthropic/*","openai/gpt-5*"],
     "default_project_trust":"ask","steering_mode":"one_at_a_time","follow_up_mode":"all",
-    "http_idle_timeout_ms":45000,
+    "gateway":{"idle_timeout_ms":45000},
     "compaction":{"enabled":true,"reserve_tokens":16384,"keep_recent_tokens":20000,
       "model_overrides":{"anthropic/claude-sonnet-4":{"reserve_tokens":24000,"keep_recent_tokens":28000}}},
     "retry":{"enabled":true,"max_retries":4,"base_delay_ms":1500,"max_agent_delay_ms":45000},

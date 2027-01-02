@@ -68,7 +68,7 @@ PIKE_PROVIDER=mock pike generate --prompt 'Suggest a title'
 printf '%s\n' '{"prompt":"Suggest a title","max_tokens":32}' | PIKE_PROVIDER=mock pike generate --json
 ```
 
-Plain `generate` uses `--prompt`, space-joined positional text or, if neither is present, piped text. With `--json` and no command-line prompt, send one request object on stdin. Command-line options such as `--model` and `--timeout-ms` override corresponding fields. The default path uses no agent tools and saves no session.
+Plain `generate` uses `--prompt`, space-joined positional text or, if neither is present, piped text. With `--json` and no command-line prompt, send one request object on stdin. Command-line options such as `--model` and `--timeout-ms` override corresponding fields. `--timeout-ms` adds a caller deadline; omitting it adds none, while the [model request idle and transfer limits](configuration.md#limit-model-request-time) always apply. The default path uses no agent tools and saves no session.
 
 - On success, read `text` and check `provider` and `model` for the selected route. `response_model` is the identity reported upstream when available. Check optional `usage` and `warnings`. JSON errors appear under `error` on stdout. Plain-text errors go to stderr. Check the exit status in both cases.
 - For structured output, include `"output_schema":{"name":"answer","json_schema":{"type":"object"},"strict":true}` in the request. Pike forwards the schema and extracts parseable JSON into `json`, including from surrounding prose. Validate the value against your schema before using it.

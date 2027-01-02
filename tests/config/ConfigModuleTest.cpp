@@ -137,15 +137,18 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
   auto ld = [&](bool trusted) { return LoadSettings(pdir, cdir, trusted); };
 
   SUBCASE("trusted project merge, global-only keys, and diagnostics") {
-    wu(R"({"$schema":"https://example.invalid/s.json","default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","default_project_trust":"never","steering_mode":"all","http_idle_timeout_ms":"disabled","providers":{"anthropic":{"protocol":"anthropic_messages","base_url":"https://api.anthropic.com","api_key_env":"ANTHROPIC_API_KEY"}},"compaction":{"enabled":true,"reserve_tokens":12000,"keep_recent_tokens":15000},"retry":{"max_retries":5,"base_delay_ms":500},"tui":{"theme":"dark","output_pad":2,"quiet_startup":"header","fullscreen_wheel_scroll_lines":250,"terminal":{"hyperlinks":true,"images":false,"true_color":"auto"}},"default_tools":["read","bash","edit","write"]})");
-    wp(R"({"default_model":"openai/gpt-5","default_project_trust":"always","providers":{"openai":{"protocol":"openai_responses","base_url":"https://api.openai.com/v1"}},"compaction":{"reserve_tokens":8000},"tui":{"mode":"regular"},"default_tools":["+grep","-write"]})");
+    wu(R"({"$schema":"https://example.invalid/s.json","default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","default_project_trust":"never","steering_mode":"all","gateway":{"idle_timeout_ms":45000,"request_timeout_ms":600000},"providers":{"anthropic":{"protocol":"anthropic_messages","base_url":"https://api.anthropic.com","api_key_env":"ANTHROPIC_API_KEY"}},"compaction":{"enabled":true,"reserve_tokens":12000,"keep_recent_tokens":15000},"retry":{"max_retries":5,"base_delay_ms":500},"tui":{"theme":"dark","output_pad":2,"quiet_startup":"header","fullscreen_wheel_scroll_lines":250,"terminal":{"hyperlinks":true,"images":false,"true_color":"auto"}},"default_tools":["read","bash","edit","write"]})");
+    wp(R"({"default_model":"openai/gpt-5","default_project_trust":"always","providers":{"openai":{"protocol":"openai_responses","base_url":"https://api.openai.com/v1"}},"compaction":{"reserve_tokens":8000},"gateway":{"request_timeout_ms":90000},"tui":{"mode":"regular"},"default_tools":["+grep","-write"]})");
 
     const auto u = ld(false);
     CHECK(u.diagnostics.empty());
     CHECK_FALSE(u.project_loaded);
     CHECK(u.merged.default_model ==
           std::optional<std::string>{"anthropic/claude-sonnet-4-5"});
-    CHECK(u.merged.http_idle_timeout_ms == std::optional<std::uint64_t>{0});
+    CHECK(u.merged.gateway.idle_timeout_ms ==
+          std::optional<std::uint64_t>{45000});
+    CHECK(u.merged.gateway.request_timeout_ms ==
+          std::optional<std::uint64_t>{600000});
     CHECK(u.merged.tui.fullscreen_wheel_scroll_lines == "100");
     CHECK(u.merged.tui.terminal.hyperlinks ==
           std::optional<std::string>{"true"});
@@ -158,6 +161,10 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     CHECK(t.merged.providers.size() == 2);
     CHECK(t.merged.tui.mode == "regular");
     CHECK(t.merged.tui.theme == std::optional<std::string>{"dark"});
+    CHECK(t.merged.gateway.idle_timeout_ms ==
+          std::optional<std::uint64_t>{45000});
+    CHECK(t.merged.gateway.request_timeout_ms ==
+          std::optional<std::uint64_t>{90000});
     CHECK(t.merged.default_project_trust == DPT::kNever);
     CHECK(ApplyToolModifiers({"read", "bash", "edit", "write"},
                              {"+grep", "-write"}) ==
@@ -439,7 +446,6 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
 
     wu(R"({"top_extra":42,"tui":{"nested_extra":"keep-me","model_thinking_levels":{"a/1":"low"}}})");
     UserSettingsPatch p1;
-    p1.http_idle_timeout_ms = 0;
     p1.quiet_startup = "true";
     p1.fullscreen_wheel_scroll_lines = "auto";
     p1.model_thinking_levels["b/2"] = "high";
@@ -448,7 +454,7 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     REQUIRE(UpdateUserSettings(cdir, p1).has_value());
     auto d1 = ParseJson(ReadFile(ucfg));
     CHECK(d1.GetInt64("top_extra") == 42);
-    CHECK(d1.GetString("http_idle_timeout_ms") == "disabled");
+    CHECK_FALSE(d1.Contains("http_idle_timeout_ms"));
     const auto& t1 = RequireField(d1, "tui");
     CheckStrFields(t1, {{"nested_extra", "keep-me"},
                         {"fullscreen_wheel_scroll_lines", "auto"}});
@@ -484,6 +490,9 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
                   "tui.show_cache_miss_notices"));
     CHECK(HasDiag(removed_keys.diagnostics, Sev::kWarning,
                   "tui.markdown.mermaid"));
+    wu(R"({"http_idle_timeout_ms":"disabled"})");
+    CHECK(
+        HasDiag(ld(false).diagnostics, Sev::kWarning, "http_idle_timeout_ms"));
   }
 
   SUBCASE("persists the complete snake_case configuration contract") {
@@ -492,7 +501,6 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     p.default_model = "anthropic/claude-sonnet-4-5";
     p.theme = "dark";
     p.default_thinking = "medium";
-    p.http_idle_timeout_ms = 60000;
     p.quiet_startup = "header";
     p.default_project_trust = DPT::kAsk;
     p.double_escape_action = "tree";
@@ -540,7 +548,7 @@ TEST_CASE("Settings loads, merges, validates, and updates configuration") {
     const auto saved = ReadFile(ucfg);
     CheckPersistedJson(
         saved,
-        R"({"default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","http_idle_timeout_ms":60000,"default_project_trust":"ask","steering_mode":"one_at_a_time","follow_up_mode":"all","compaction":{"enabled":true},"retry":{"enabled":true},"enabled_models":["anthropic/claude-sonnet-4-5"],"tui":{"default_provider":"anthropic","theme":"dark","quiet_startup":"header","double_escape_action":"tree","tree_filter_mode":"default","mode":"fullscreen","fullscreen_exit_output":"transcript","fullscreen_scrollbar":"auto","fullscreen_copy_on_select":true,"fullscreen_wheel_scroll_lines":3,"hide_thinking_block":false,"editor_padding_x":1,"output_pad":1,"autocomplete_max_visible":5,"show_hardware_cursor":false,"terminal":{"show_images":true,"image_width_cells":60,"clear_on_shrink":false,"show_terminal_progress":true},"images":{"auto_resize":true,"block_images":false}},"providers":{"local_gateway":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4000/v1","api_key_env":"LOCAL_GATEWAY_KEY","extra_headers":{"x_custom_header":"value"},"models":[{"id":"gw-pro","name":"Gateway Pro","context_window":200000,"max_output_tokens":16384,"input_modalities":["text","image"],"reasoning_levels":["low","high","xhigh"],"pricing":{"input_per_million":3.0,"output_per_million":15.0,"cache_read_per_million":0.3,"cache_write_per_million":3.75,"cache_write_1h_per_million":6.0}}]}}})");
+        R"({"default_model":"anthropic/claude-sonnet-4-5","default_thinking":"medium","default_project_trust":"ask","steering_mode":"one_at_a_time","follow_up_mode":"all","compaction":{"enabled":true},"retry":{"enabled":true},"enabled_models":["anthropic/claude-sonnet-4-5"],"tui":{"default_provider":"anthropic","theme":"dark","quiet_startup":"header","double_escape_action":"tree","tree_filter_mode":"default","mode":"fullscreen","fullscreen_exit_output":"transcript","fullscreen_scrollbar":"auto","fullscreen_copy_on_select":true,"fullscreen_wheel_scroll_lines":3,"hide_thinking_block":false,"editor_padding_x":1,"output_pad":1,"autocomplete_max_visible":5,"show_hardware_cursor":false,"terminal":{"show_images":true,"image_width_cells":60,"clear_on_shrink":false,"show_terminal_progress":true},"images":{"auto_resize":true,"block_images":false}},"providers":{"local_gateway":{"protocol":"openai_chat_completions","base_url":"http://127.0.0.1:4000/v1","api_key_env":"LOCAL_GATEWAY_KEY","extra_headers":{"x_custom_header":"value"},"models":[{"id":"gw-pro","name":"Gateway Pro","context_window":200000,"max_output_tokens":16384,"input_modalities":["text","image"],"reasoning_levels":["low","high","xhigh"],"pricing":{"input_per_million":3.0,"output_per_million":15.0,"cache_read_per_million":0.3,"cache_write_per_million":3.75,"cache_write_1h_per_million":6.0}}]}}})");
     AssertJsonSnakeCase("config.json", saved);
   }
 

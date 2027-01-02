@@ -17,6 +17,9 @@ namespace pike {
 // callback provided at construction. SSE structural bytes are strictly ASCII,
 // so framing never depends on chunk boundaries. Call Complete() at end-of-
 // stream to flush a trailing event that lacks a final blank line.
+// When provided, `on_comment` is called once per complete SSE comment line
+// (a `:`-prefixed line terminated by LF, CRLF or CR); partial comment lines
+// and non-comment field lines never trigger it.
 //
 // In-flight buffered bytes across `pending_line_`, `data_buffer_`, and custom
 // `event:` names are capped at `max_buffer_bytes` (default 16 MiB); breaching
@@ -36,9 +39,11 @@ class SseParser {
   };
 
   using EventCallback = std::function<void(const Event&)>;
+  using CommentCallback = std::function<void()>;
 
   explicit SseParser(EventCallback on_event,
-                     std::size_t max_buffer_bytes = kDefaultMaxBufferBytes);
+                     std::size_t max_buffer_bytes = kDefaultMaxBufferBytes,
+                     CommentCallback on_comment = {});
 
   bool Feed(std::string_view bytes);
   bool Complete();
@@ -66,6 +71,7 @@ class SseParser {
   [[nodiscard]] std::size_t BufferedBytes() const noexcept;
 
   EventCallback on_event_;
+  CommentCallback on_comment_;
   std::size_t max_buffer_bytes_{kDefaultMaxBufferBytes};
   std::optional<Error> overflow_error_{};
   std::string pending_line_;

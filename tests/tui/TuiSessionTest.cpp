@@ -2512,6 +2512,10 @@ TEST_CASE(
     CHECK_FALSE(h.vt.Contains("Mermaid diagrams"));
     h.Type(
         "\x15"
+        "HTTP idle");
+    CHECK_FALSE(h.vt.Contains("Maximum idle gap"));
+    h.Type(
+        "\x15"
         "Cache miss");
     CHECK_FALSE(h.vt.Contains("Cache miss notices"));
     // First Escape clears the search filter; second closes /settings.

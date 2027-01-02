@@ -155,6 +155,16 @@ struct RetrySettings {
   bool operator==(const RetrySettings&) const = default;
 };
 
+// Inference stream clocks exposed in `config.json` under `"gateway"` (L4 Q198).
+// Both must be positive, safely representable integer milliseconds; zero,
+// negatives, fractions, overflow and disabled markers are rejected.
+struct GatewaySettings {
+  std::optional<std::uint64_t> idle_timeout_ms{};
+  std::optional<std::uint64_t> request_timeout_ms{};
+
+  bool operator==(const GatewaySettings&) const = default;
+};
+
 struct CodemodeSettings {
   std::string mode{"on"};  // "on" | "only"
   std::size_t inline_budget{
@@ -235,6 +245,7 @@ struct Settings {
   std::map<std::string, ProviderEndpointConfig> providers{};
   CompactionSettings compaction{};
   RetrySettings retry{};
+  GatewaySettings gateway{};
   CodemodeSettings codemode{};
   TuiSettings tui{};
   std::vector<std::string> skill_dirs{};
@@ -245,7 +256,6 @@ struct Settings {
   QueueDeliveryMode steering_mode{QueueDeliveryMode::kOneAtATime};
   QueueDeliveryMode follow_up_mode{QueueDeliveryMode::kOneAtATime};
   std::optional<std::string> http_proxy{};
-  std::optional<std::uint64_t> http_idle_timeout_ms{};
   // Optional custom shell executable path for the `bash` tool.
   std::optional<std::string> shell_path{};
   // Optional command prefix prepended (followed by a newline) to every `bash`
@@ -302,7 +312,6 @@ struct UserSettingsPatch {
   // Maps `"provider/modelId"` -> level string to set, or std::nullopt to
   // erase that model's override from `tui.model_thinking_levels`.
   std::map<std::string, std::optional<std::string>> model_thinking_levels{};
-  std::optional<std::uint64_t> http_idle_timeout_ms{};
   std::optional<std::string> quiet_startup{};
   std::optional<DefaultProjectTrust> default_project_trust{};
   std::optional<std::string> double_escape_action{};

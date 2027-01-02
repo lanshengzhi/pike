@@ -101,4 +101,97 @@ class ScopedLoopTimer {
   std::shared_ptr<OpId> armed_id_{};
 };
 
+// Move-only RAII timer that behaves like ScopedLoopTimer on `EventLoop` by
+// default, or schedules through injected `TimerHooks` when both hooks are
+// enabled. Re-scheduling, Cancel(), Reset(), and destruction cancel any pending
+// timer; when a timer fires, Active() is false before the callback runs.
+class ScopedTimer {
+ public:
+  ScopedTimer() noexcept = default;
+  explicit ScopedTimer(EventLoop& loop) noexcept : loop_timer_(loop) {}
+
+  ~ScopedTimer() noexcept { (void)Cancel(); }
+
+  ScopedTimer(const ScopedTimer&) = delete;
+  ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+  ScopedTimer(ScopedTimer&& other) noexcept
+      : loop_timer_(std::move(other.loop_timer_)),
+        hooks_(std::move(other.hooks_)),
+        hook_slot_(std::move(other.hook_slot_)) {}
+
+  ScopedTimer& operator=(ScopedTimer&& other) noexcept {
+    if (this != &other) {
+      (void)Cancel();
+      loop_timer_ = std::move(other.loop_timer_);
+      hooks_ = std::move(other.hooks_);
+      hook_slot_ = std::move(other.hook_slot_);
+    }
+    return *this;
+  }
+
+  void Schedule(EventLoop& loop, EventLoop::Milliseconds delay,
+                EventLoop::TimerCallback cb, TimerHooks hooks = {}) {
+    (void)Cancel();
+    if (!hooks.Enabled()) {
+      loop_timer_.Schedule(loop, EventLoop::Now() + delay, std::move(cb));
+      return;
+    }
+    hooks_ = std::move(hooks);
+    auto slot = std::make_shared<Slot>();
+    hook_slot_ = slot;
+    EventLoop::TimerCallback wrapped = [slot,
+                                        callback = std::move(cb)]() mutable {
+      slot->id = 0U;
+      slot->fired = true;
+      if (callback) {
+        auto local_cb = std::move(callback);
+        local_cb();
+      }
+    };
+    auto schedule = hooks_.schedule;
+    const OpId id = schedule(delay, std::move(wrapped));
+    // `slot` is held by a local shared_ptr so this touches no member state
+    // after schedule(), even if schedule() re-entered and destroyed the owner.
+    if (!slot->fired) {
+      slot->id = id;
+    }
+  }
+
+  bool Cancel() noexcept {
+    bool cancelled = loop_timer_.Cancel();
+    auto slot = std::exchange(hook_slot_, nullptr);
+    if (slot == nullptr || slot->id == 0U) {
+      return cancelled;
+    }
+    const OpId id = std::exchange(slot->id, 0U);
+    if (hooks_.cancel) {
+      auto cancel = hooks_.cancel;
+      cancel(id);
+      return true;
+    }
+    return cancelled;
+  }
+
+  void Reset() noexcept { (void)Cancel(); }
+
+  [[nodiscard]] OpId Id() const noexcept {
+    if (hook_slot_ != nullptr) return hook_slot_->id;
+    return loop_timer_.Id();
+  }
+
+  [[nodiscard]] bool Active() const noexcept { return Id() != 0U; }
+  [[nodiscard]] explicit operator bool() const noexcept { return Active(); }
+
+ private:
+  struct Slot {
+    OpId id{0};
+    bool fired{false};
+  };
+
+  ScopedLoopTimer loop_timer_{};
+  TimerHooks hooks_{};
+  std::shared_ptr<Slot> hook_slot_{};
+};
+
 }  // namespace pike

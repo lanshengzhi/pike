@@ -201,4 +201,17 @@ class EventLoop {
   std::vector<std::move_only_function<void()>> parked_releases_{};
 };
 
+// Optional timer hooks for deterministic tests: when both `schedule` and
+// `cancel` are set, timers are scheduled with `schedule(delay, cb)` and
+// cancelled with `cancel(id)` instead of EventLoop's timer queue.
+struct TimerHooks {
+  std::function<OpId(EventLoop::Milliseconds, EventLoop::TimerCallback)>
+      schedule{};
+  std::function<void(OpId)> cancel{};
+
+  [[nodiscard]] bool Enabled() const noexcept {
+    return static_cast<bool>(schedule) && static_cast<bool>(cancel);
+  }
+};
+
 }  // namespace pike

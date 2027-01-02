@@ -41,16 +41,17 @@ struct HttpRequest {
   std::string url{};
   std::vector<HttpHeader> headers{};
   std::string body{};
-  // Hard caps enforced by the reactor; breaching one aborts the transfer
-  // promptly with kTimeout and cleans up socket watches and timers.
+  // Hard caps enforced by the reactor/libcurl; breaching total_timeout aborts
+  // the transfer promptly with kTimeout and cleans up socket watches and
+  // timers. total_timeout is nonrenewable by received bytes.
   std::chrono::milliseconds connect_timeout{10'000};
   std::chrono::milliseconds total_timeout{60'000};
-  // Streaming guard: abort with kTimeout when fewer than 1 byte/s flow for
-  // this long (libcurl LOW_SPEED limit). Zero disables the idle guard.
-  std::chrono::milliseconds idle_timeout{0};
   // When false, a traced HttpClient omits this transfer from PIKE_TRACE
   // (neither writing to the primary trace file nor opening a .reqN sibling).
   bool record_trace{true};
+  // Optional timer hooks for the reactor-side transfer deadline (tests);
+  // empty hooks schedule on the EventLoop.
+  TimerHooks timer_hooks{};
 };
 
 // Terminal outcome of one transfer, delivered to on_complete exactly once.

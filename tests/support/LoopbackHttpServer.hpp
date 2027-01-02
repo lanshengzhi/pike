@@ -97,6 +97,22 @@ class LoopbackHttpServer {
     return false;
   }
 
+  // Writes raw HTTP bytes (e.g. a delayed status line + headers) to a live
+  // connection selected by stream_tag, even if its script started with `hang`.
+  bool SendRaw(std::string_view tag, std::string bytes, bool close_after) {
+    for (auto it = conns_.begin(); it != conns_.end(); ++it) {
+      if (it->second.script.stream_tag == tag) {
+        it->second.script.hang = false;
+        it->second.script.keep_open_after_chunks = !close_after;
+        it->second.pending_write += std::move(bytes);
+        if (close_after) it->second.closing = true;
+        PumpWrite(it);
+        return true;
+      }
+    }
+    return false;
+  }
+
  private:
   struct Connection {
     int fd{-1};

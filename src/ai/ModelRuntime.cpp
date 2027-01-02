@@ -315,9 +315,13 @@ RuntimeConfig RuntimeConfigFromSettings(
         });
   }
 
-  if (settings.http_idle_timeout_ms) {
+  if (settings.gateway.idle_timeout_ms) {
     cfg.idle_timeout = std::chrono::milliseconds{
-        static_cast<std::int64_t>(*settings.http_idle_timeout_ms)};
+        static_cast<std::int64_t>(*settings.gateway.idle_timeout_ms)};
+  }
+  if (settings.gateway.request_timeout_ms) {
+    cfg.total_timeout = std::chrono::milliseconds{
+        static_cast<std::int64_t>(*settings.gateway.request_timeout_ms)};
   }
   if (settings.default_model && !settings.default_model->empty()) {
     cfg.default_model = *settings.default_model;
@@ -1246,10 +1250,11 @@ struct ModelRuntime::Impl {
             resolved.model_info ? resolved.model_info->pricing : std::nullopt,
         .allow_prompt_cache_key = effective_scope != PromptCacheScope::kOff,
         .connect_timeout = config.connect_timeout,
-        .total_timeout = config.total_timeout,
-        .idle_timeout = config.idle_timeout.count() > 0
-                            ? std::chrono::milliseconds{0}
-                            : std::chrono::milliseconds{120'000},
+        .total_timeout = config.total_timeout.count() > 0
+                             ? config.total_timeout
+                             : std::chrono::milliseconds{300'000},
+        .idle_timeout = config.idle_timeout,
+        .timer_hooks = config.timer_hooks,
         .max_sse_buffer_bytes = config.max_sse_buffer_bytes,
     };
     return detail::CreateProtocolAdapter(*route->protocol, *http,
@@ -1946,12 +1951,9 @@ pike::Task<pike::Status> RunStreamTask(
     detail::InternalProviderAdapter* adapter{nullptr};
     pike::OpId op{0};
     std::uint64_t op_key{0};
-    pike::ScopedLoopTimer idle_timer{};
-    std::chrono::milliseconds idle_timeout{0};
-    bool emitted_any{false}, timed_out{false}, aborted{false}, completed{false};
+    bool emitted_any{false}, aborted{false}, completed{false};
 
     void ClearTracking() {
-      idle_timer.Cancel();
       if (auto* live = weak.Get(); live && op_key != 0) {
         live->in_flight_ops.erase(std::exchange(op_key, 0));
       } else {
@@ -1974,8 +1976,6 @@ pike::Task<pike::Status> RunStreamTask(
       weak_impl,
       [st, req = std::move(request), ev_cb = std::move(on_event)](
           ModelRuntime::Impl& impl, auto on_complete) mutable -> pike::AsyncOp {
-        st->idle_timeout = impl.is_mock ? std::chrono::milliseconds{0}
-                                        : impl.config.idle_timeout;
         if (auto prep = PrepareStreamAdapter(impl, req, st->owned, st->adapter);
             !prep) {
           st->completed = true;
@@ -1987,40 +1987,17 @@ pike::Task<pike::Status> RunStreamTask(
           if (st->completed) return;
           st->completed = true;
           st->ClearTracking();
-          if (st->timed_out) {
-            return on_complete(std::unexpected(
-                pike::MakeError(pike::ErrorCode::kTimeout,
-                                "HTTP stream idle timeout exceeded")
-                    .WithPartialOutputEmitted(st->emitted_any)));
-          }
           if (!status && st->emitted_any) {
             status.error().partial_output_emitted = true;
           }
           on_complete(std::move(status));
         };
-        auto rearm_idle = [st, finish_once]() mutable {
-          if (st->idle_timeout.count() <= 0 || st->completed || st->aborted) {
-            return;
-          }
-          auto* live = st->weak.Get();
-          if (!live || !live->http) return;
-          st->idle_timer.ScheduleAfter(live->http->Loop(), st->idle_timeout,
-                                       [st, finish_once]() mutable {
-                                         if (st->completed || st->aborted)
-                                           return;
-                                         st->timed_out = true;
-                                         st->CancelUnderlying();
-                                         finish_once(pike::Ok());
-                                       });
-        };
 
         auto started = st->adapter->StartStream(
             req,
-            [st, rearm_idle,
-             ev_cb = std::move(ev_cb)](const StreamEvent& ev) mutable {
+            [st, ev_cb = std::move(ev_cb)](const StreamEvent& ev) mutable {
               if (st->completed || st->aborted) return;
               st->emitted_any = true;
-              rearm_idle();
               if (ev_cb) ev_cb(ev);
             },
             finish_once);
@@ -2038,7 +2015,6 @@ pike::Task<pike::Status> RunStreamTask(
                                        "model runtime destroyed during stream")
                                 .WithPartialOutputEmitted(st->emitted_any));
               }});
-          rearm_idle();
         }
         return {.cancel = [st, finish_once]() mutable {
           st->CancelUnderlying();
