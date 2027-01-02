@@ -322,6 +322,52 @@ std::optional<ProjectTrustAction> ParseHeadlessTrustAction(
 
 }  // namespace
 
+void SessionCoordinator::Impl::PublishQueue(std::vector<QueuedPrompt> prompts) {
+  Publish(QueuedPromptsChanged{.prompts = std::move(prompts)});
+}
+
+Result<void> SessionCoordinator::Impl::EnqueuePrompt(PreparedPrompt prepared,
+                                                     PromptDelivery delivery) {
+  if (broker.State().queued_prompts.size() >= config.max_queued_prompts) {
+    return Fail(ErrorCode::kInvalidArgument, "prompt queue is full");
+  }
+  auto queued = broker.State().queued_prompts;
+  const std::string effective_text = !prepared.expanded_text.empty()
+                                         ? prepared.expanded_text
+                                         : prepared.raw_text;
+  queued.push_back({.id = next_queued_prompt_id++,
+                    .delivery = delivery,
+                    .text = effective_text,
+                    .raw_text = std::move(prepared.raw_text),
+                    .invoked_skills = std::move(prepared.invoked_skills),
+                    .template_name = std::move(prepared.template_name),
+                    .attachments = std::move(prepared.attachments)});
+  prompt_queue_held = false;
+  PublishQueue(std::move(queued));
+  return Ok();
+}
+
+std::vector<QueuedPrompt> SessionCoordinator::Impl::TakeQueuedPrompts(
+    PromptDelivery delivery) {
+  const auto mode = delivery == PromptDelivery::kSteer
+                        ? settings.Effective().steering_mode
+                        : settings.Effective().follow_up_mode;
+  std::vector<QueuedPrompt> taken, remaining;
+  remaining.reserve(broker.State().queued_prompts.size());
+  for (const QueuedPrompt& item : broker.State().queued_prompts) {
+    if (item.delivery == delivery &&
+        (mode == pike::config::QueueDeliveryMode::kAll || taken.empty())) {
+      taken.push_back(item);
+    } else {
+      remaining.push_back(item);
+    }
+  }
+  if (!taken.empty()) {
+    PublishQueue(std::move(remaining));
+  }
+  return taken;
+}
+
 Result<void> SessionCoordinator::Impl::AdmitOrEnqueuePrompt(
     PreparedPrompt prepared, PromptDelivery delivery) {
   media.Adopt(std::move(prepared.staged_media));
