@@ -84,6 +84,29 @@ Use `pike --list-models --offline` to inspect the local Model Catalog. Combine t
 - `pike mcp list --offline` inspects static server definitions. `pike hooks list` shows effective Lifecycle Hooks. `pike session --help` lists [session operations](sessions.md).
 - `pike daemon --help` covers startup, status, sessions, execution and shutdown. Print and Host modes run in-process by default. `--daemon=auto` tries a running daemon without starting one. `--daemon=on` and `--daemon-key KEY` require a live daemon.
 
+## Process memory and environment
+
+Every `pike` build — including Debug and sanitizer builds — marks its own process as not dumpable at startup (`prctl(PR_SET_DUMPABLE, 0)`, decision L5 Q322). Other programs of the same user that lack `CAP_SYS_PTRACE`, including commands run by the model, can then read neither Pike's environment (`/proc/<pid>/environ`) nor its memory (`/proc/<pid>/maps`, `/proc/<pid>/mem`), and cannot attach a debugger to it, whatever the system-wide `ptrace_scope` setting.
+
+Protection runs immediately after the internal Codemode worker check, before argument parsing or any file, thread or network work. If disabling dumping fails, Pike writes an error naming `prctl(PR_SET_DUMPABLE, 0)` and its error string to stderr, writes nothing to stdout, and exits `2` — even for `--help` and `--version`, and before any inference request or session write. The Codemode worker is a separate process with its own [hardening](tools.md#run-a-script-or-a-hook).
+
+Costs and limits:
+
+- A protected `pike` produces no core dump on crash, and the same user cannot attach `gdb`, `lldb` or `strace` to it after startup.
+- This does **not** protect secrets stored in files that the same user can read, such as credential stores, saved sessions, workspace files or logs. Keep secrets out of command arguments, project files and logs, and keep data directories private (see [configuration](configuration.md)).
+- Child processes that Pike starts and `exec` run their own programs under normal Linux process protections; this does not hide a child's own environment or confine child environment variables. Keep unrelated secrets out of the environment you give Pike.
+
+### Debugging with core dumps or an attached debugger
+
+For local development only, configure a separate build directory with the explicit CMake option `-DPIKE_PROCESS_DUMPABLE=ON`:
+
+```sh
+cmake -S . -B build/debuggable -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPIKE_PROCESS_DUMPABLE=ON
+cmake --build build/debuggable --target pike
+```
+
+A binary built with `PIKE_PROCESS_DUMPABLE=ON` leaves its process dumpable: core dumps, same-user debugger/`strace` attach and `/proc` memory and environment reads work as usual. This is a build-time choice only — **no environment variable** turns process protection on or off. Never ship or use a `PIKE_PROCESS_DUMPABLE=ON` build with real credentials.
+
 ## Protect traces
 
 `PIKE_TRACE` can record request bodies and verbatim response bytes, including prompts, file contents, tool results and secrets. Selected credential headers are redacted. Keep the trace and its `.reqN` siblings private. Recording a live request can consume quota. To replay an existing compatible fixture, use `PIKE_PROVIDER=mock` with `PIKE_MOCK_SSE` set to its path.

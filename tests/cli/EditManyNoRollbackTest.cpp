@@ -109,17 +109,30 @@ struct HostRun {
 
 HostRun RunCodemodeHostTurn(const IsolatedSafetyEnv& env,
                             std::string_view js_code,
-                            const std::string& pause_rename_suffix = {},
+                            bool pause_second_rename = false,
                             std::function<void()> on_rename_paused = {}) {
   TempDir scripts;
-  WriteTurns(scripts.Path(), std::array{
-                                 CodemodeTurn("tc_edit_many", js_code),
-                                 ChatTurn("Done."),
-                             });
-
   TempDir sync_dir;
+  const std::string marker = sync_dir.Path() + "/marker";
   const std::string arrived = sync_dir.Path() + "/arrived";
   const std::string release = sync_dir.Path() + "/release";
+
+  std::string script_code{js_code};
+  if (pause_second_rename) {
+    // Arm the rename counter via a marker file before edit_many so pausing the
+    // second rename lands between publishing a.txt and publishing sub/b.txt
+    // without the supervisor reading pike's (non-dumpable) memory.
+    pike::json::Writer bash_w;
+    bash_w.BeginObject();
+    bash_w.Field("command", "touch '" + marker + "'");
+    bash_w.EndObject();
+    script_code =
+        "await tools.bash(" + bash_w.Finish() + ");\n" + std::string{js_code};
+  }
+  WriteTurns(scripts.Path(), std::array{
+                                 CodemodeTurn("tc_edit_many", script_code),
+                                 ChatTurn("Done."),
+                             });
 
   pike::EventLoop loop;
   pike::ProcDriver procs{loop};
@@ -133,9 +146,10 @@ HostRun RunCodemodeHostTurn(const IsolatedSafetyEnv& env,
       R"([{"id":"mock-a","provider":"mock","context_window":128000}])");
 
   std::vector<std::string> argv;
-  if (!pause_rename_suffix.empty()) {
+  if (pause_second_rename) {
     argv.push_back(TestLauncherBin());
-    argv.push_back("--pause-rename-suffix=" + pause_rename_suffix);
+    argv.push_back("--pause-rename-after-file=" + marker);
+    argv.push_back("--pause-rename-ordinal=2");
     argv.push_back("--arrived-file=" + arrived);
     argv.push_back("--release-file=" + release);
     argv.push_back("--");
@@ -188,7 +202,7 @@ HostRun RunCodemodeHostTurn(const IsolatedSafetyEnv& env,
   REQUIRE(submitted.has_value());
   REQUIRE(submitted->GetBool("success") == std::optional<bool>{true});
 
-  if (!pause_rename_suffix.empty()) {
+  if (pause_second_rename) {
     REQUIRE(pike::test::PumpUntil(
         loop,
         [&] {
@@ -283,7 +297,7 @@ TEST_CASE(
             ],
           });
         )JS",
-        "/sub/b.txt", [&] {
+        true, [&] {
           observed_updated_a = (ReadFileOrEmpty(a_path) == "updated-A\n");
           ReplaceExternally(a_path, "later-A\n");
           FailTargetRename(sub_dir, b_path, non_root);
@@ -332,7 +346,7 @@ TEST_CASE(
             ],
           });
         )JS",
-        "/sub/b.txt", [&] {
+        true, [&] {
           observed_created_a = (ReadFileOrEmpty(a_path) == "created-A\n");
           ReplaceExternally(a_path, "later-A\n");
           FailTargetRename(sub_dir, b_path, non_root);

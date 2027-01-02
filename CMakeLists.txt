@@ -276,7 +276,17 @@ target_link_libraries(pike_tui
 )
 pike_enable_fast_build(pike_tui STD)
 
+# Protect Pike's own memory and environment from other same-user processes by
+# disabling dumping at startup (L5 Q322). Explicit development build choice
+# only: never controlled by an environment variable.
+option(PIKE_PROCESS_DUMPABLE
+  "Leave Pike dumpable (allow core dumps and same-user debuggers) instead of protecting its memory and environment"
+  OFF)
+
 add_executable(pike src/app/main.cpp)
+target_compile_definitions(pike
+  PRIVATE PIKE_PROCESS_DUMPABLE=$<BOOL:${PIKE_PROCESS_DUMPABLE}>
+)
 target_link_libraries(pike
   PRIVATE pike_cli pike_tui pike_support pike_compile_options
 )

@@ -18,6 +18,8 @@ PIKE_PROVIDER=mock ./build/dev/pike --no-session --no-approve --no-hooks --no-mc
 
 Expect `Hello from the pike mock adapter.` on stdout.
 
+Every build protects the Pike process's memory and environment from other same-user programs by disabling dumping at startup; if that fails, `pike` exits `2` before doing work. The trade-off is no core dumps or same-user debugger attach on protected builds, and secrets in files readable by the same user are not covered. For local debugging with core dumps or `gdb`/`lldb`/`strace`, configure explicitly with `-DPIKE_PROCESS_DUMPABLE=ON` (a CMake option, never an environment variable). See [process memory and environment](docs/usage.md#process-memory-and-environment).
+
 ## Install
 
 ```sh

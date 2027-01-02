@@ -3,11 +3,15 @@
 // Options are consumed before the target program:
 //   --deny-fsync                  install a seccomp filter returning EPERM for
 //                                 fsync(2)
+//   --deny-pr-set-dumpable        install a seccomp filter returning EPERM for
+//                                 prctl(PR_SET_DUMPABLE, ...) only
 //   --umask-zero                  set umask(0) before exec so created modes
 //                                 match open(2)
-//   --pause-rename-suffix=<sfx>   pause the first rename(2)/renameat(2)/
-//                                 renameat2(2) whose newpath ends with <sfx>
-//                                 using SECCOMP_RET_USER_NOTIF
+//   --pause-rename-after-file=<p> start counting rename(2)/renameat(2)/
+//                                 renameat2(2) calls via SECCOMP_RET_USER_NOTIF
+//                                 once file <p> exists (never reads tracee
+//                                 memory, so non-dumpable targets work)
+//   --pause-rename-ordinal=<N>    pause on the Nth rename once armed (N >= 1)
 //   --arrived-file=<path>         file created when the matching rename pauses
 //   --release-file=<path>         file whose appearance resumes the paused
 //                                 rename
@@ -15,8 +19,8 @@
 //
 // The target program is then exec'd with the remaining argv unchanged.
 
-#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -90,6 +94,35 @@ bool InstallFsyncDenyFilter() {
 
   return ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
 }
+
+bool InstallPrSetDumpableDenyFilter() {
+  if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+    return false;
+  }
+  struct sock_filter program[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+               static_cast<std::uint32_t>(offsetof(struct seccomp_data, arch))),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, kExpectedArch, 1, 0),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+               static_cast<std::uint32_t>(offsetof(struct seccomp_data, nr))),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+               static_cast<std::uint32_t>(__NR_prctl), 0, 3),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+               static_cast<std::uint32_t>(offsetof(struct seccomp_data, args))),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+               static_cast<std::uint32_t>(PR_SET_DUMPABLE), 0, 1),
+      BPF_STMT(BPF_RET | BPF_K,
+               SECCOMP_RET_ERRNO |
+                   (static_cast<std::uint32_t>(EPERM) & SECCOMP_RET_DATA)),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog filter{
+      .len = static_cast<unsigned short>(sizeof(program) / sizeof(program[0])),
+      .filter = program};
+
+  return ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
+}
 #endif
 
 #if PIKE_TEST_LAUNCHER_HAS_USER_NOTIF
@@ -136,7 +169,8 @@ int InstallRenameNotifyFilter() {
 
 struct RenamePauseOptions {
   bool any_flag_seen{false};
-  std::string suffix{};
+  std::string after_file{};
+  std::size_t ordinal{1};
   std::string arrived_file{};
   std::string release_file{};
 };
@@ -203,54 +237,6 @@ int RecvFd(int sock) {
   return -1;
 }
 
-std::string ReadRemoteCString(pid_t pid, std::uint64_t addr) {
-  std::string out;
-  constexpr std::size_t kMaxPath = 4096U;
-  constexpr std::uint64_t kPageSize = 4096U;
-  while (out.size() < kMaxPath && addr != 0U) {
-    const std::size_t page_rem =
-        static_cast<std::size_t>(kPageSize - (addr & (kPageSize - 1U)));
-    const std::size_t chunk = std::min(page_rem, kMaxPath - out.size());
-    char buf[kPageSize];
-    struct iovec local{.iov_base = buf, .iov_len = chunk};
-    struct iovec remote{.iov_base = reinterpret_cast<void*>(addr),
-                        .iov_len = chunk};
-    const ssize_t n = ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
-    if (n <= 0) {
-      break;
-    }
-    const auto got = static_cast<std::size_t>(n);
-    const void* nul = std::memchr(buf, '\0', got);
-    if (nul != nullptr) {
-      out.append(buf,
-                 static_cast<std::size_t>(static_cast<const char*>(nul) - buf));
-      break;
-    }
-    out.append(buf, got);
-    addr += got;
-  }
-  return out;
-}
-
-std::uint64_t RenameNewPathArg(const struct seccomp_notif& req) noexcept {
-#ifdef __NR_rename
-  if (req.data.nr == __NR_rename) {
-    return req.data.args[1];
-  }
-#endif
-#ifdef __NR_renameat
-  if (req.data.nr == __NR_renameat) {
-    return req.data.args[3];
-  }
-#endif
-#ifdef __NR_renameat2
-  if (req.data.nr == __NR_renameat2) {
-    return req.data.args[3];
-  }
-#endif
-  return 0U;
-}
-
 bool CreateMarkerFile(const std::string& path) {
   const int fd =
       ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -267,7 +253,9 @@ void SleepMs(long ms) {
 
 int SuperviseRenamePause(int notif_fd, pid_t child_pid,
                          const RenamePauseOptions& opts) {
-  bool armed = true;
+  bool armed = false;
+  bool pause_pending = true;
+  std::size_t seen_renames = 0;
   int child_status = 0;
   bool child_reaped = false;
   for (;;) {
@@ -293,14 +281,16 @@ int SuperviseRenamePause(int notif_fd, pid_t child_pid,
         if (errno == EINTR || errno == ENOENT) continue;
         break;
       }
-      if (armed) {
-        const std::uint64_t newpath_addr = RenameNewPathArg(req);
-        const std::string newpath =
-            ReadRemoteCString(static_cast<pid_t>(req.pid), newpath_addr);
-        if (::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) == 0 &&
-            std::string_view{newpath}.ends_with(opts.suffix)) {
-          armed = false;
-          if (CreateMarkerFile(opts.arrived_file)) {
+      if (!armed) {
+        struct stat marker_st{};
+        if (::stat(opts.after_file.c_str(), &marker_st) == 0) armed = true;
+      }
+      if (armed && pause_pending) {
+        ++seen_renames;
+        if (seen_renames >= opts.ordinal) {
+          pause_pending = false;
+          if (::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) == 0 &&
+              CreateMarkerFile(opts.arrived_file)) {
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::seconds{10};
             while (std::chrono::steady_clock::now() < deadline) {
@@ -356,6 +346,7 @@ bool ParsePrefixedArg(std::string_view arg, std::string_view prefix,
 
 int main(int argc, char** argv) {
   bool deny_fsync = false;
+  bool deny_pr_set_dumpable = false;
   bool umask_zero = false;
   RenamePauseOptions pause_opts{};
   int argi = 1;
@@ -363,11 +354,22 @@ int main(int argc, char** argv) {
     const std::string_view cur{argv[argi]};
     if (cur == "--deny-fsync") {
       deny_fsync = true;
+    } else if (cur == "--deny-pr-set-dumpable") {
+      deny_pr_set_dumpable = true;
     } else if (cur == "--umask-zero") {
       umask_zero = true;
-    } else if (ParsePrefixedArg(cur,
-                                "--pause-rename-suffix=", pause_opts.suffix)) {
+    } else if (ParsePrefixedArg(
+                   cur, "--pause-rename-after-file=", pause_opts.after_file)) {
       pause_opts.any_flag_seen = true;
+    } else if (cur.starts_with("--pause-rename-ordinal=")) {
+      pause_opts.any_flag_seen = true;
+      const std::string_view val =
+          cur.substr(std::string_view{"--pause-rename-ordinal="}.size());
+      std::size_t ordinal = 0;
+      const auto [ptr, ec] =
+          std::from_chars(val.data(), val.data() + val.size(), ordinal);
+      pause_opts.ordinal =
+          (ec == std::errc{} && ptr == val.data() + val.size()) ? ordinal : 0;
     } else if (ParsePrefixedArg(cur,
                                 "--arrived-file=", pause_opts.arrived_file)) {
       pause_opts.any_flag_seen = true;
@@ -384,9 +386,11 @@ int main(int argc, char** argv) {
   }
   if (argi >= argc || argv[argi] == nullptr || argv[argi][0] == '\0') {
     std::fputs(
-        "usage: pike_test_launcher [--deny-fsync] [--umask-zero] "
-        "[--pause-rename-suffix=<sfx> --arrived-file=<path> "
-        "--release-file=<path>] [--] <program> [args...]\n",
+        "usage: pike_test_launcher [--deny-fsync] [--deny-pr-set-dumpable] "
+        "[--umask-zero] "
+        "[--pause-rename-after-file=<p> --pause-rename-ordinal=<N> "
+        "--arrived-file=<path> --release-file=<path>] [--] "
+        "<program> [args...]\n",
         stderr);
     return 2;
   }
@@ -406,12 +410,29 @@ int main(int argc, char** argv) {
     return 126;
 #endif
   }
-  if (pause_opts.any_flag_seen) {
-    if (pause_opts.suffix.empty() || pause_opts.arrived_file.empty() ||
-        pause_opts.release_file.empty()) {
+  if (deny_pr_set_dumpable) {
+#if PIKE_TEST_LAUNCHER_HAS_SECCOMP
+    if (!InstallPrSetDumpableDenyFilter()) {
       std::fputs(
-          "pike_test_launcher: --pause-rename-suffix, --arrived-file, and "
-          "--release-file must all be non-empty\n",
+          "pike_test_launcher: failed to install PR_SET_DUMPABLE seccomp "
+          "filter\n",
+          stderr);
+      return 126;
+    }
+#else
+    std::fputs(
+        "pike_test_launcher: --deny-pr-set-dumpable is unsupported on this "
+        "host\n",
+        stderr);
+    return 126;
+#endif
+  }
+  if (pause_opts.any_flag_seen) {
+    if (pause_opts.after_file.empty() || pause_opts.arrived_file.empty() ||
+        pause_opts.release_file.empty() || pause_opts.ordinal == 0) {
+      std::fputs(
+          "pike_test_launcher: --pause-rename-after-file, --arrived-file, and "
+          "--release-file must be non-empty and --pause-rename-ordinal >= 1\n",
           stderr);
       return 2;
     }
@@ -495,7 +516,7 @@ int main(int argc, char** argv) {
     return SuperviseRenamePause(notif_fd, child, pause_opts);
 #else
     std::fputs(
-        "pike_test_launcher: --pause-rename-suffix is unsupported on this "
+        "pike_test_launcher: --pause-rename-after-file is unsupported on this "
         "host\n",
         stderr);
     return 126;
