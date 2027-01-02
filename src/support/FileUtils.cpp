@@ -400,10 +400,12 @@ Status VerifySecureRegularFile(const std::string& path,
 }
 
 Result<std::string> ReadSecureRegularFile(const std::string& path,
-                                          std::string_view label) {
+                                          std::string_view label,
+                                          std::size_t max_bytes) {
   PIKE_TRY(VerifySecureRegularFile(path, label));
 
-  const int raw_fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  const int raw_fd =
+      ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (raw_fd < 0) {
     const int saved = errno;
     if (saved == ENOENT) {
@@ -434,11 +436,22 @@ Result<std::string> ReadSecureRegularFile(const std::string& path,
   }
   PIKE_TRY(CheckStatSecurity(path, fst, label));
 
+  const auto too_large = [&] {
+    return Fail(ErrorCode::kInvalidArgument,
+                std::string{label} + " '" + path + "' exceeds " +
+                    std::to_string(max_bytes) + " bytes");
+  };
+  if (fst.st_size > 0 && static_cast<std::uint64_t>(fst.st_size) > max_bytes) {
+    return too_large();
+  }
   std::string content;
   std::array<char, 4096> buffer{};
   while (true) {
     const ssize_t n = ::read(fd.Get(), buffer.data(), buffer.size());
     if (n > 0) {
+      if (static_cast<std::size_t>(n) > max_bytes - content.size()) {
+        return too_large();
+      }
       content.append(buffer.data(), static_cast<std::size_t>(n));
       continue;
     }

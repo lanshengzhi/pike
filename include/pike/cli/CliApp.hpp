@@ -5,7 +5,6 @@
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/support/Result.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -28,7 +27,6 @@ enum class CliAction : std::uint8_t {
   kTui,
   kPrint,
   kHost,
-  kAgents,
   kHooks,
 };
 
@@ -86,12 +84,6 @@ struct CliPlan {
 
   // kTui / kPrint / kHost: validated runtime and session configuration.
   pike::frontend::SessionChannel::Options runtime{};
-
-  // kAgents: maximum number of independent Prompt Runs in flight.
-  std::size_t agent_max_concurrency{4};
-  // kAgents: warm shared model prefix cache with a leader turn before fanning
-  // out sibling tasks in the same model group.
-  bool agent_warm_prefix_cache{false};
 
   // kTui / kPrint: positional prompt tokens (including `@path` arguments).
   std::vector<std::string> prompt_parts{};
