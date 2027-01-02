@@ -1189,11 +1189,11 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
     }
     case detail::ToolKind::kLs: {
       ToolOutcome out = co_await RunMaybeOffloaded(
-          pool, call.request, std::move(token),
-          [req = call.request, resolved = call.resolved_path,
+          pool, call.request, token,
+          [req = call.request, resolved = call.resolved_path, stop = token,
            limit = std::get<detail::LsParams>(call.args).limit]()
               -> pike::Result<ToolOutcome> {
-            auto ls_res = detail::ExecuteLs(resolved, limit);
+            auto ls_res = detail::ExecuteLs(resolved, limit, stop);
             return ls_res.has_value()
                        ? detail::OkOutcome(req, std::move(*ls_res),
                                            ToolEffect::kDefinitelyNoEffect)
@@ -1294,7 +1294,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
               }
             };
             return is_grep ? detail::StartGrep(
-                                 impl->loop, impl->procs,
+                                 impl->loop,
                                  std::get<detail::GrepParams>(call.args),
                                  call.resolved_path, std::move(finish),
                                  impl->config.offload_pool,

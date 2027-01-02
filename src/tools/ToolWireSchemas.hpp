@@ -270,9 +270,10 @@ struct MultiFileOutcome {
     pike::CancelToken cancel_token = {});
 
 [[nodiscard]] pike::Result<std::string> ExecuteLs(
-    const std::string& resolved_dir, std::uint64_t limit);
+    const std::string& resolved_dir, std::uint64_t limit,
+    const pike::CancelToken& stop);
 [[nodiscard]] pike::AsyncOp StartGrep(
-    pike::EventLoop& loop, pike::ProcDriver& procs, const GrepParams& params,
+    pike::EventLoop& loop, const GrepParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete,
     pike::OffloadPool* offload_pool = nullptr, std::string workspace_root = {});

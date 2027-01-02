@@ -19,6 +19,22 @@ A page ends at the first partial line. Follow the displayed continuation or copy
 
 The `page_stop` and `past_eof` fields distinguish an empty file, a page at EOF and an offset beyond EOF. Both EOF positions return zero lines. A large tail read can omit the total and use a negative continuation offset. If the reverse scan cannot locate the requested line, Pike reports an incomplete scan. Choose a narrower tail range or a forward offset.
 
+## Search files and list directories
+
+`grep` counts each matching physical line once. `context` adds up to 32 lines on each side, merges overlaps and uses no match slots. A limit notice means Pike found another matching line. Results follow case-sensitive relative-path byte order and then line number. `find`, `ls` and directory `read` use the same path order before adding any directory suffix.
+
+`grep` accepts single-line PCRE2 patterns or `literal: true`. The first hit anchors an excerpt of up to 500 Unicode code points and 2 KiB. Omission markers show clipped sides. A hit that spans more than the excerpt is marked as partial. In Codemode, `structured: true` includes `byte_offset` (zero-based), `excerpt_clipped` and `partial_match` on clipped hits. `more_matches` or `more_results` signals an additional hit and `records_clipped` signals an output limit. Text previews fit within 50 KiB and structured search results within 1 MiB, including JSON.
+
+| Tool | Default `limit` | Maximum `limit` |
+| --- | ---: | ---: |
+| `grep` | 100 | 1,000 |
+| `find` | 1,000 | 4,096 |
+| `ls` | 500 | 4,096 |
+
+Use a positive integer for `limit`. Patterns and globs take up to 4 KiB. Brace expansion allows four levels and 32 alternatives. `grep` and `find` apply `.gitignore` and `.ignore` plus `.rgignore` or `.fdignore` respectively. Each ignore source may use up to 256 KiB, with 4 MiB and 16,384 rules across a search.
+
+`grep` reads in 64 KiB chunks and searches complete lines up to 8 MiB. It inspects up to 64 MiB per file and 256 MiB per search. Tree traversal allows 131,072 entries, 128 directory levels and 16 MiB of relative paths. A directory can contain up to 65,536 entries. If a scan or listing exceeds these bounds, an ignore source fails or an I/O error prevents complete inspection, Pike reports the failure. A successful empty result means the requested scope was inspected.
+
 ## Inspect MCP services
 
 Run `pike mcp list --offline` to read static configuration without connecting. `pike mcp --help` describes adding a stdio command or Streamable HTTP endpoint, selecting the project file and managing MCP login. A configured stdio service can start a local program. Check the command, endpoint and project source before connecting. `mcp.json` startup validation is covered in [MCP configuration](configuration.md#mcp-configuration); it can refuse Print or `pike --mode host` startup even when server connections would start in the background.

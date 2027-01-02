@@ -143,11 +143,13 @@ struct JsonStruct<pike::tools::detail::GrepParams> {
               {.description =
                    "Number of lines to show before and after each match "
                    "(default: 0)",
-               .minimum = 0}),
+               .minimum = 0,
+               .maximum = 32}),
         Field("limit", &T::limit,
               {.description = "Maximum number of matches to return "
                               "(default: 100)",
-               .minimum = 1}),
+               .minimum = 1,
+               .maximum = 1000}),
         Field("structured", &T::structured,
               {.description =
                    "Return structured JSON with workspace-relative paths and "
@@ -172,7 +174,8 @@ struct JsonStruct<pike::tools::detail::FindParams> {
                    "Directory to search in (default: current directory)"}),
         Field("limit", &T::limit,
               {.description = "Maximum number of results (default: 1000)",
-               .minimum = 1}),
+               .minimum = 1,
+               .maximum = 4096}),
         Field("structured", &T::structured,
               {.description =
                    "Return structured JSON with workspace-relative paths "
@@ -193,7 +196,8 @@ struct JsonStruct<pike::tools::detail::LsParams> {
         Field("limit", &T::limit,
               {.description = "Maximum number of entries to return "
                               "(default: 500)",
-               .minimum = 1}),
+               .minimum = 1,
+               .maximum = 4096}),
     };
   }
 };
@@ -796,10 +800,11 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .prompt_snippet =
               "Search file contents for patterns (respects .gitignore)",
           .description =
-              "Search file contents for a pattern. Returns matching lines with "
-              "file paths and line numbers. Respects .gitignore. Output is "
-              "truncated to 100 matches or 50KB (whichever is hit first). Long "
-              "lines are truncated to 500 chars.",
+              "Search file contents for a single-line pattern. Returns one "
+              "record per matching line, with path, line number and a "
+              "match-centered excerpt of up to 500 code points. Respects "
+              ".gitignore. Defaults to 100 matches. Reports incomplete "
+              "searches and output clipped at 50 KiB.",
           .parameters_schema =
               CachedSchema<GrepParams, ExcludeStructuredField>(),
       },
@@ -812,8 +817,9 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .prompt_snippet = "Find files by glob pattern (respects .gitignore)",
           .description =
               "Search for files by glob pattern. Returns matching file paths "
-              "relative to the search directory. Respects .gitignore. Output "
-              "is truncated to 1000 results or 50KB (whichever is hit first).",
+              "relative to the search directory. Respects .gitignore. Defaults "
+              "to 1000 results. Reports incomplete searches and output clipped "
+              "at 50 KiB.",
           .parameters_schema =
               CachedSchema<FindParams, ExcludeStructuredField>(),
       },
@@ -825,9 +831,10 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .default_active = false,
           .prompt_snippet = "List directory contents",
           .description =
-              "List directory contents. Returns entries sorted alphabetically, "
-              "with '/' suffix for directories. Includes dotfiles. Output is "
-              "truncated to 500 entries or 50KB (whichever is hit first).",
+              "List directory contents in case-sensitive byte order with a "
+              "'/' suffix for directories. Includes dotfiles. Defaults to 500 "
+              "entries. Reports incomplete listings and output clipped at 50 "
+              "KiB.",
           .parameters_schema = CachedSchema<LsParams>(),
       },
       {
@@ -1137,6 +1144,15 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       PIKE_ASSIGN_OR_RETURN(
           auto args, ParseArgs<GrepParams>(call.name, call.arguments, policy));
       PIKE_TRY(CheckNonEmpty(call.name, "pattern", args.pattern));
+      if (args.pattern.size() > 4096U ||
+          (args.glob && args.glob->size() > 4096U)) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "grep: patterns and globs must fit in 4 KiB");
+      }
+      if (args.pattern.find_first_of("\r\n") != std::string::npos) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "grep: pattern must fit on one line");
+      }
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kFind: {
@@ -1147,6 +1163,10 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       PIKE_ASSIGN_OR_RETURN(
           auto args, ParseArgs<FindParams>(call.name, call.arguments, policy));
       PIKE_TRY(CheckNonEmpty(call.name, "pattern", args.pattern));
+      if (args.pattern.size() > 4096U) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "find: glob must fit in 4 KiB");
+      }
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kLs: {

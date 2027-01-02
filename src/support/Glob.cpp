@@ -79,12 +79,13 @@ void StepGlobDoubleStar(std::string_view text, bool followed_by_slash,
   const std::size_t tlen = text.size();
   if (followed_by_slash) {
     // "**/" matches zero or more path segments (including empty).
+    bool reachable = false;
     for (std::size_t j = 0; j <= tlen; ++j) {
-      if (prev[j] == 0) continue;
-      curr[j] = 1;
-      for (std::size_t k = j; k < tlen; ++k) {
-        if (text[k] == '/') curr[k + 1U] = 1;
+      if (prev[j] != 0) {
+        reachable = true;
+        curr[j] = 1;
       }
+      if (reachable && j < tlen && text[j] == '/') curr[j + 1U] = 1;
     }
     return;
   }
@@ -99,11 +100,8 @@ void StepGlobSingleStar(std::string_view text, const std::uint8_t* prev,
                         std::uint8_t* curr) noexcept {
   const std::size_t tlen = text.size();
   for (std::size_t j = 0; j <= tlen; ++j) {
-    if (prev[j] == 0) continue;
-    curr[j] = 1;
-    for (std::size_t k = j; k < tlen && text[k] != '/'; ++k) {
-      curr[k + 1U] = 1;
-    }
+    if (prev[j] != 0) curr[j] = 1;
+    if (curr[j] != 0 && j < tlen && text[j] != '/') curr[j + 1U] = 1;
   }
 }
 

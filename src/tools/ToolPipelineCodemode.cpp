@@ -61,14 +61,16 @@ constexpr std::string_view kNestedReadDescription =
 constexpr std::string_view kNestedFindReturnType =
     "string | { root: string; files: Array<{ path: string; rel_path: string; "
     "is_dir: boolean; size_bytes: number; }>; total: number; "
-    "truncated: boolean; }";
+    "truncated: boolean; more_results: boolean; records_clipped: boolean; }";
 constexpr std::string_view kNestedFindDescription =
     "Find files by glob (respects .gitignore). Use `structured: true` for "
     "workspace-relative `path`s directly usable in read/edit.";
 constexpr std::string_view kNestedGrepReturnType =
     "string | { matches: Array<{ path: string; line: number; text: string; "
-    "is_context?: boolean; }>; files_matched: number; total_matches: number; "
-    "truncated: boolean; }";
+    "is_context?: boolean; byte_offset?: number; partial_match?: boolean; "
+    "excerpt_clipped?: boolean; }>; files_matched: number; total_matches: "
+    "number; "
+    "truncated: boolean; more_matches: boolean; records_clipped: boolean; }";
 constexpr std::string_view kNestedGrepDescription =
     "Search file contents (respects .gitignore). Use `structured: true` for "
     "workspace-relative `{path, line, text}` matches.";

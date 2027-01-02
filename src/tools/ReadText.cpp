@@ -1,3 +1,4 @@
+#include "DirectoryEntries.hpp"
 #include "ReadKernel.hpp"
 
 #include "pike/support/ImageUtils.hpp"
@@ -297,13 +298,6 @@ CodepointSlice SliceUtf8(std::string_view text, std::uint64_t max_cps,
 
 // --- OS File & Directory Acquisition ---
 
-struct DirCloser {
-  void operator()(DIR* d) const noexcept {
-    if (d != nullptr) (void)::closedir(d);
-  }
-};
-using UniqueDir = std::unique_ptr<DIR, DirCloser>;
-
 struct DirectoryEntry {
   std::string name{};
   FileKind kind{FileKind::kUnknown};
@@ -388,74 +382,30 @@ struct OsByteSource {
   std::string canonical_path{};
 };
 
-bool DirEntryLess(const DirectoryEntry& a, const DirectoryEntry& b) noexcept {
-  const bool a_dir = (a.kind == FileKind::kDirectory);
-  const bool b_dir = (b.kind == FileKind::kDirectory);
-  if (a_dir != b_dir) return a_dir;
-  const std::size_t n = std::min(a.name.size(), b.name.size());
-  for (std::size_t i = 0U; i < n; ++i) {
-    const char lc = pike::ToLowerAsciiChar(a.name[i]);
-    const char rc = pike::ToLowerAsciiChar(b.name[i]);
-    if (lc != rc) return lc < rc;
-  }
-  return a.name.size() != b.name.size() ? a.name.size() < b.name.size()
-                                        : a.name < b.name;
-}
-
 struct OsDirectorySource {
   std::expected<std::vector<DirectoryEntry>, ReadError> ListEntries(
-      const StopCheck& stop, std::size_t max_entries = 0U,
-      bool sort_entries = true) const {
-    if (!fd) return std::unexpected(IoError{.err_no = EBADF});
-    if (IsStopped(stop)) return std::unexpected(Cancelled{});
-    const int raw_dup = ::fcntl(fd.Get(), F_DUPFD_CLOEXEC, 0);
-    if (raw_dup < 0) return std::unexpected(IoError{.err_no = errno});
-    pike::UniqueFd dup_fd{raw_dup};
-    if (::lseek(dup_fd.Get(), 0, SEEK_SET) < 0 && errno != ESPIPE) {
-      return std::unexpected(IoError{.err_no = errno});
-    }
-    UniqueDir dir{::fdopendir(dup_fd.Get())};
-    if (!dir) return std::unexpected(IoError{.err_no = errno});
-    (void)dup_fd.Release();
-
-    std::vector<DirectoryEntry> entries;
-    std::size_t seen = 0U;
-    for (;;) {
-      if ((seen & 255U) == 0U && IsStopped(stop)) {
+      const StopCheck& stop, std::size_t sample_size = 0U) const {
+    auto listed = detail::EnumerateDirectory(fd, stop, sample_size);
+    if (!listed) {
+      if (listed.error().err_no == ECANCELED)
         return std::unexpected(Cancelled{});
-      }
-      if (max_entries > 0U && entries.size() >= max_entries) break;
-      errno = 0;
-      const struct dirent* ent = ::readdir(dir.get());
-      if (ent == nullptr) {
-        if (errno != 0) return std::unexpected(IoError{.err_no = errno});
-        break;
-      }
-      ++seen;
-      const std::string_view name{ent->d_name};
-      if (name == "." || name == "..") continue;
-      FileKind kind = FileKind::kUnknown;
-      if (ent->d_type == DT_REG)
-        kind = FileKind::kRegular;
-      else if (ent->d_type == DT_DIR)
-        kind = FileKind::kDirectory;
-      else if (ent->d_type == DT_FIFO)
-        kind = FileKind::kFifo;
-      else if (ent->d_type == DT_SOCK)
-        kind = FileKind::kSocket;
-      else if (ent->d_type == DT_CHR)
-        kind = FileKind::kCharDevice;
-      else if (ent->d_type == DT_BLK)
-        kind = FileKind::kBlockDevice;
-      else {
-        struct stat st{};
-        if (::fstatat(fd.Get(), ent->d_name, &st, 0) == 0) {
-          kind = ClassifyMode(st.st_mode);
-        }
-      }
-      entries.push_back(DirectoryEntry{std::string{name}, kind});
+      if (listed.error().err_no == EOVERFLOW)
+        return std::unexpected(DirectoryTooLarge{});
+      return std::unexpected(IoError{.err_no = listed.error().err_no});
     }
-    if (sort_entries) std::sort(entries.begin(), entries.end(), DirEntryLess);
+    std::vector<DirectoryEntry> entries;
+    entries.reserve(listed->size());
+    for (auto& item : *listed) {
+      mode_t mode = DTTOIF(item.type);
+      if (item.type == DT_LNK) {
+        struct stat st{};
+        if (::fstatat(fd.Get(), item.name.c_str(), &st, 0) != 0) {
+          return std::unexpected(IoError{.err_no = errno});
+        }
+        mode = st.st_mode;
+      }
+      entries.push_back({std::move(item.name), ClassifyMode(mode)});
+    }
     return entries;
   }
 
@@ -600,7 +550,7 @@ std::expected<NotFoundRecovery, ReadError> RecoverNotFoundInParent(
   if (!target.has_value()) return NotFoundRecovery{};
   const auto* dir = std::get_if<OsDirectorySource>(&(*target));
   if (dir == nullptr) return NotFoundRecovery{};
-  auto listed = dir->ListEntries(stop, kMaxRecoveryScanEntries, false);
+  auto listed = dir->ListEntries(stop, kMaxRecoveryScanEntries);
   if (!listed.has_value()) {
     return std::holds_alternative<Cancelled>(listed.error())
                ? std::expected<NotFoundRecovery, ReadError>{std::unexpected(

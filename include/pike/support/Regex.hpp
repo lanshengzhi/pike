@@ -1,9 +1,11 @@
 #pragma once
 
+#include "pike/support/CancelToken.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace pike {
@@ -15,6 +17,12 @@ struct RegexOptions {
   bool multiline{false};
   bool literal{false};
   bool jit{true};
+  bool cancellable{false};
+};
+
+struct RegexHit {
+  std::size_t start{};
+  std::size_t end{};
 };
 
 class Regex;
@@ -63,6 +71,11 @@ class Regex {
   // Creates reusable match state for repeated `FindNext` scans of patterns
   // compiled from this `Regex`.
   [[nodiscard]] RegexMatchContext CreateMatchContext() const noexcept;
+
+  // Reports engine failures separately from a successful search with no hit.
+  [[nodiscard]] Result<std::optional<RegexHit>> SearchLine(
+      std::string_view text, RegexMatchContext& ctx,
+      const CancelToken& stop) const;
 
   // Finds the byte offset of the first match at or after `start` in `text`, or
   // `std::string_view::npos` when there is no match (or `start` is past the end

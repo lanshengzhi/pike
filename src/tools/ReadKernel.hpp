@@ -250,6 +250,7 @@ struct MalformedImage {
   std::string reason{};
 };
 struct ImageMutatedDuringRead {};
+struct DirectoryTooLarge {};
 struct Cancelled {};
 struct IoError {
   int err_no{0};
@@ -258,7 +259,8 @@ struct IoError {
 using ReadError =
     std::variant<InvalidArgument, NotFound, PermissionDenied,
                  UnsupportedFileKind, BinaryFile, PdfTooLarge, ImageTooLarge,
-                 MalformedImage, ImageMutatedDuringRead, Cancelled, IoError>;
+                 MalformedImage, ImageMutatedDuringRead, DirectoryTooLarge,
+                 Cancelled, IoError>;
 
 struct ReadRequest {
   std::string display_path{};

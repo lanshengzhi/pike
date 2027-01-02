@@ -56,6 +56,8 @@ ErrorBuilder MakeCompileError(int err_code, PCRE2_SIZE err_off) {
 
 struct RegexMatchContext::Impl {
   regexdetail::UniquePcre2MatchData data{};
+  std::unique_ptr<pcre2_match_context, decltype(&pcre2_match_context_free)>
+      limits{nullptr, &pcre2_match_context_free};
 };
 
 RegexMatchContext::RegexMatchContext() noexcept = default;
@@ -85,6 +87,7 @@ Result<Regex> Regex::Compile(std::string_view pattern,
   opts |= PCRE2_MATCH_INVALID_UTF;
 #endif
   if (options.ignore_case) opts |= PCRE2_CASELESS;
+  if (options.cancellable && !options.literal) opts |= PCRE2_AUTO_CALLOUT;
   // PCRE2_LITERAL rejects UCP and MULTILINE option bits.
   if (options.literal) {
     opts |= PCRE2_LITERAL;
@@ -99,7 +102,7 @@ Result<Regex> Regex::Compile(std::string_view pattern,
   if (!code) {
     return regexdetail::MakeCompileError(err_code, err_off);
   }
-  if (options.jit) {
+  if (options.jit && !options.cancellable) {
     (void)pcre2_jit_compile(code.get(), PCRE2_JIT_COMPLETE);
   }
   auto impl = std::make_unique<Impl>();
@@ -112,6 +115,52 @@ RegexMatchContext Regex::CreateMatchContext() const noexcept {
   auto ctx_impl = std::make_unique<RegexMatchContext::Impl>();
   ctx_impl->data = regexdetail::NewMatchData(impl_->code.get());
   return RegexMatchContext{std::move(ctx_impl)};
+}
+
+Result<std::optional<RegexHit>> Regex::SearchLine(
+    std::string_view text, RegexMatchContext& ctx,
+    const CancelToken& stop) const {
+  if (!impl_ || !ctx.impl_ || !ctx.impl_->data) {
+    return Fail(ErrorCode::kInternal, "Cannot allocate regex match data");
+  }
+  auto& limits = ctx.impl_->limits;
+  if (!limits) {
+    limits.reset(pcre2_match_context_create(nullptr));
+    if (!limits)
+      return Fail(ErrorCode::kInternal, "Cannot allocate regex match context");
+    pcre2_set_match_limit(limits.get(), 1'000'000U);
+    pcre2_set_depth_limit(limits.get(), 1000U);
+    pcre2_set_heap_limit(limits.get(), 8192U);
+  }
+  auto cancellation = stop;
+  pcre2_set_callout(
+      limits.get(),
+      [](pcre2_callout_block*, void* data) {
+        return static_cast<const CancelToken*>(data)->IsCancelled()
+                   ? PCRE2_ERROR_CALLOUT
+                   : 0;
+      },
+      &cancellation);
+  const int rc = pcre2_match(impl_->code.get(),
+                             regexdetail::SafePcre2Data(text), text.size(), 0,
+                             PCRE2_NO_JIT, ctx.impl_->data.get(), limits.get());
+  pcre2_set_callout(limits.get(), nullptr, nullptr);
+  if (stop.IsCancelled())
+    return Fail(ErrorCode::kCancelled, "Operation aborted");
+  if (rc == PCRE2_ERROR_NOMATCH) return std::nullopt;
+  if (rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT ||
+      rc == PCRE2_ERROR_HEAPLIMIT || rc == PCRE2_ERROR_NOMEMORY) {
+    return Fail(ErrorCode::kToolExecutionFailed,
+                "Incomplete search: regex resource limit reached");
+  }
+  if (rc < 0)
+    return Fail(ErrorCode::kInternal,
+                "Regex engine error " + std::to_string(rc));
+  const auto* offsets = pcre2_get_ovector_pointer(ctx.impl_->data.get());
+  if (offsets[0] > offsets[1] || offsets[1] > text.size()) {
+    return Fail(ErrorCode::kInternal, "Invalid regex match range");
+  }
+  return RegexHit{offsets[0], offsets[1]};
 }
 
 std::size_t Regex::FindNext(std::string_view text, std::size_t start,

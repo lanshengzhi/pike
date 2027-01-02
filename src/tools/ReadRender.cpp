@@ -897,6 +897,11 @@ pike::Error RenderReadError(const ReadError& error,
                     {"cannot read image '", p,
                      "': file was modified concurrently during read"}));
           },
+          [](const DirectoryTooLarge&) {
+            return pike::MakeError(
+                pike::ErrorCode::kToolExecutionFailed,
+                "Incomplete directory listing: more than 65536 entries");
+          },
           [](const Cancelled&) {
             return pike::MakeError(pike::ErrorCode::kCancelled,
                                    "Operation aborted");

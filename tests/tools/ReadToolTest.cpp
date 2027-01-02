@@ -690,12 +690,12 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     f.Write("sub/a.txt", "a\n");
 
     const auto dd = CheckReadOk(f, R"({"path":"sub"})", "Directory: sub (",
-                                "end_of_file", {"\nempty/\na.txt\nb.txt\n"});
+                                "end_of_file", {"\na.txt\nb.txt\nempty/\n"});
     CHECK(RequireField(dd, "range_returned").GetUint64("total_entries") == 3U);
 
     const auto pd = CheckReadOk(f, R"({"path":"sub","offset":2,"limit":1})",
                                 "Directory: sub (", "line_limit_reached",
-                                {"\na.txt\n"}, {"empty/\n", "b.txt\n"});
+                                {"\nb.txt\n"}, {"empty/\n", "a.txt\n"});
     CheckUintFields(
         RequireField(pd, "range_returned"),
         {{"start_entry", 2U}, {"end_entry", 2U}, {"total_entries", 3U}});
