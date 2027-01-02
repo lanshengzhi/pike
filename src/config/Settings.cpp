@@ -687,12 +687,16 @@ void SanitizeSettings(Settings& s, const std::string* path,
 
 std::optional<std::string> ReadConfigText(
     const std::string& path, std::string_view scope_label,
-    std::vector<ResourceDiagnostic>& diags) {
+    std::vector<ResourceDiagnostic>& diags,
+    const std::string& project_root = {}) {
   std::error_code ec;
   if (path.empty() || !fs::exists(fs::path{path}, ec) || ec) {
     return std::nullopt;
   }
-  auto raw = pike::ReadFileToString(path);
+  auto raw =
+      project_root.empty()
+          ? pike::ReadFileToString(path)
+          : pike::ReadFileWithin(project_root, path, std::size_t{1024} * 1024U);
   if (!raw) {
     EmitDiag(diags, DiagnosticSeverity::kError, path,
              "failed to read " + std::string{scope_label} +
@@ -903,8 +907,6 @@ void ApplyPatchToJsonObject(pike::json::Object& root,
 
 std::string_view DefaultProjectTrustName(DefaultProjectTrust trust) noexcept {
   switch (trust) {
-    case DefaultProjectTrust::kAlways:
-      return "always";
     case DefaultProjectTrust::kNever:
       return "never";
     case DefaultProjectTrust::kAsk:
@@ -916,7 +918,6 @@ std::string_view DefaultProjectTrustName(DefaultProjectTrust trust) noexcept {
 std::optional<DefaultProjectTrust> ParseDefaultProjectTrust(
     std::string_view value) noexcept {
   if (value == "ask") return DefaultProjectTrust::kAsk;
-  if (value == "always") return DefaultProjectTrust::kAlways;
   if (value == "never") return DefaultProjectTrust::kNever;
   return std::nullopt;
 }
@@ -1047,8 +1048,8 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
   out.project_path = ProjectConfigPath(ResolvePath(cwd));
   out.user_json = ReadConfigText(out.user_path, "user", out.diagnostics);
   if (project_trusted) {
-    out.project_json =
-        ReadConfigText(out.project_path, "project", out.diagnostics);
+    out.project_json = ReadConfigText(out.project_path, "project",
+                                      out.diagnostics, ResolvePath(cwd));
   }
   DecodeLoadedSettings(out);
   return out;

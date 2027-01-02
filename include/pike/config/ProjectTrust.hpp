@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/config/Settings.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -43,18 +44,6 @@ struct ProjectTrustOption {
   bool operator==(const ProjectTrustOption&) const = default;
 };
 
-// Returns sorted relative/canonical descriptors of project-local resources
-// gated by Project Trust (empty when none exist):
-//   - `.pike/{config.json, mcp.json, hooks.json, skills, prompts, themes,
-//             SYSTEM.md, APPEND_SYSTEM.md}`
-//   - `<dir>/.agents/skills` in `cwd` or any ancestor directory, excluding
-//     `$HOME/.agents/skills` (which is always a trusted user resource).
-[[nodiscard]] std::vector<std::string> DetectTrustRequiringProjectResources(
-    std::string_view cwd);
-
-// Returns true when `cwd` has project-local resources gated by Project Trust.
-[[nodiscard]] bool HasTrustRequiringProjectResources(std::string_view cwd);
-
 // Returns the canonical parent folder of `cwd`, or std::nullopt at `/`.
 [[nodiscard]] std::optional<std::string> GetProjectTrustParentPath(
     std::string_view cwd);
@@ -96,7 +85,7 @@ struct ResolveProjectTrustOptions {
   DefaultProjectTrust default_project_trust{DefaultProjectTrust::kAsk};
   // Interactive prompt callback invoked only when `default_project_trust ==
   // kAsk`, `has_ui == true`, no override, no saved decision, and
-  // HasTrustRequiringProjectResources(cwd) == true.
+  // project resources are present.
   bool has_ui{false};
   std::function<std::optional<ProjectTrustOption>(
       std::string_view cwd, const std::vector<ProjectTrustOption>& options)>
@@ -112,15 +101,15 @@ struct ResolvedProjectTrust {
   std::string state{"undecided"};
   std::vector<std::string> detected_local_resources{};
   std::string matched_trust_path{};
+  // Continuous authorized range, cwd first. Empty when project access is
+  // denied.
+  std::vector<DirectoryIdentity> project_dirs{};
   std::vector<ResourceDiagnostic> diagnostics{};
 };
 
-// Resolves effective Project Trust precedence:
-//   1. CLI override (`--approve` / `--no-approve`)
-//   2. No trust-requiring project resources -> saved decision if set, else true
-//   3. Saved decision in `<config_dir>/trust.json` (nearest ancestor)
-//   4. `default_project_trust`: "always" -> true, "never" -> false, "ask" ->
-//      prompt if `has_ui`, else false.
+// Invalid trust inputs deny project access. A launch or session override
+// applies to cwd. Otherwise use the nearest saved decision, or ask when
+// interactive and configured to do so. Undecided workspaces grant no access.
 [[nodiscard]] ResolvedProjectTrust ResolveProjectTrust(
     const ResolveProjectTrustOptions& options);
 

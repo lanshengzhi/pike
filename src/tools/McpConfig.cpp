@@ -141,10 +141,13 @@ bool IsLoopbackHost(std::string_view host) noexcept {
   return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
 }
 
-Result<std::string> ReadConfigFile(const std::string& path,
-                                   bool explicit_path) {
+Result<std::string> ReadConfigFile(const std::string& path, bool explicit_path,
+                                   const std::string& project_root = {}) {
   if (path.empty()) return std::string{};
-  auto content = pike::ReadFileToString(path);
+  auto content =
+      project_root.empty()
+          ? pike::ReadFileToString(path)
+          : pike::ReadFileWithin(project_root, path, std::size_t{1024} * 1024U);
   if (!content.has_value()) {
     if (content.error().code == ErrorCode::kNotFound) {
       return explicit_path ? Fail(ErrorCode::kNotFound,
@@ -544,13 +547,12 @@ Status DecodeSingleServerEntry(const std::string& name, pike::json::View obj,
   return Ok();
 }
 
-Result<ParsedFileResult> ParseSingleMcpFile(const std::string& path,
-                                            bool explicit_path,
-                                            McpConfigScope scope,
-                                            bool allow_override_only) {
+Result<ParsedFileResult> ParseSingleMcpFile(
+    const std::string& path, bool explicit_path, McpConfigScope scope,
+    bool allow_override_only, const std::string& project_root = {}) {
   ParsedFileResult result;
   PIKE_ASSIGN_OR_RETURN(const std::string content,
-                        ReadConfigFile(path, explicit_path));
+                        ReadConfigFile(path, explicit_path, project_root));
   if (content.empty()) return result;
   result.config.source_path = path;
   auto doc = pike::json::ParseDoc(pike::StripUtf8BomView(content));
@@ -793,7 +795,8 @@ Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
     PIKE_ASSIGN_OR_RETURN(
         ParsedFileResult project_parsed,
         ParseSingleMcpFile(pike::config::ProjectMcpConfigPath(options.cwd),
-                           false, McpConfigScope::kProject, true));
+                           false, McpConfigScope::kProject, true,
+                           pike::config::ResolvePath(options.cwd)));
     if (!project_parsed.config.source_path.empty()) {
       if (merged.source_path.empty()) {
         merged.source_path = project_parsed.config.source_path;

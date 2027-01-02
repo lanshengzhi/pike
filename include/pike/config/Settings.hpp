@@ -15,7 +15,6 @@ namespace pike::config {
 
 enum class DefaultProjectTrust : std::uint8_t {
   kAsk = 0,
-  kAlways,
   kNever,
 };
 

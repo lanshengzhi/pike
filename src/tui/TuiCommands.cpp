@@ -233,8 +233,6 @@ std::string TrustLabel(pike::config::DefaultProjectTrust t) noexcept {
   switch (t) {
     case pike::config::DefaultProjectTrust::kAsk:
       return "Ask";
-    case pike::config::DefaultProjectTrust::kAlways:
-      return "Always trust";
     case pike::config::DefaultProjectTrust::kNever:
       return "Never trust";
   }
@@ -292,9 +290,8 @@ constexpr std::array<std::uint32_t, 4> kEditorPads = {0u, 1u, 2u, 3u};
 constexpr std::array<std::uint32_t, 2> kOutputPads = {0u, 1u};
 constexpr std::array<std::uint32_t, 6> kAutocompleteMaxes = {3u,  5u,  7u,
                                                              10u, 15u, 20u};
-constexpr std::array<pike::config::DefaultProjectTrust, 3> kTrustDefaults = {
+constexpr std::array<pike::config::DefaultProjectTrust, 2> kTrustDefaults = {
     pike::config::DefaultProjectTrust::kAsk,
-    pike::config::DefaultProjectTrust::kAlways,
     pike::config::DefaultProjectTrust::kNever};
 
 }  // namespace
@@ -351,7 +348,7 @@ const std::array<TuiCommandOps::Descriptor, 27>& TuiCommandOps::Descriptors() {
           "quiet_startup", "Quiet startup",
           "Disable verbose printing at startup (header: keep startup header)"),
       {"default_project_trust", "Default project trust",
-       "Fallback behavior when no saved trust decision applies",
+       "Ask about undecided workspaces or leave them untrusted",
        [](const TuiController& c) {
          return TrustLabel(c.EffectiveSettings().default_project_trust);
        },

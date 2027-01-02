@@ -72,7 +72,7 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
   };
   auto trust = [o](bool ok) {
     return [o, ok](std::string_view) -> Status {
-      if (o) o->spec.project_trust_override = ok;
+      if (o) detail::ApplyTrustFlagOverride(o->spec.project_trust_override, ok);
       return Ok();
     };
   };
@@ -194,11 +194,10 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
         o ? &o->use_theme_arg : nullptr),
       b("--no-themes", "", "Disable theme discovery and loading",
         sp ? &sp->no_themes : nullptr),
-      ArgSpec::FlagCb(
-          "--approve", trust(true), "-a",
-          "Trust project-local configuration and resources for this run"),
+      ArgSpec::FlagCb("--approve", trust(true), "-a",
+                      "Trust the current directory for this run"),
       ArgSpec::FlagCb("--no-approve", trust(false), "-na",
-                      "Ignore project-local files for this run"),
+                      "Block project resources for this run, including /trust"),
       ArgSpec{
           .long_name = "--daemon",
           .value_name = "auto|on|off",
@@ -726,6 +725,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                  .list_models_refresh = o.list_models_refresh,
                  .list_models_all = o.list_models_all,
                  .offline = offline};
+    plan.runtime.spec.project_trust_override = o.spec.project_trust_override;
     if (o.list_models_search) {
       plan.list_models_search = std::move(o.list_models_search);
     } else if (!o.prompt_parts.empty()) {

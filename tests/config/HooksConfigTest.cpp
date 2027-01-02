@@ -294,11 +294,9 @@ TEST_CASE("HooksConfig: Project Trust gating and trust-requiring detection") {
   WriteFileWithParents(
       proj_hooks, R"({"hooks":{"pre_tool_use":[{"command":["proj-h"]}]}})");
 
-  CHECK(DetectTrustRequiringProjectResources(ws) ==
-        std::vector<std::string>{".pike/hooks.json"});
-  CHECK(HasTrustRequiringProjectResources(ws));
   const auto trust =
       ResolveProjectTrust({.cwd = ws, .config_dir = cdir, .has_ui = false});
+  CHECK(trust.has_trust_requiring_resources);
   CHECK_FALSE(trust.trusted);
   CHECK(trust.state == "undecided");
   CHECK(trust.detected_local_resources ==
@@ -331,7 +329,8 @@ TEST_CASE("HooksConfig: Project Trust gating and trust-requiring detection") {
 
   SUBCASE("only hooks.json order within kTrustResources is stable") {
     WriteFileWithParents(ws + "/.pike/config.json", R"({"default_model":"m"})");
-    const auto detected = DetectTrustRequiringProjectResources(ws);
+    const auto detected = ResolveProjectTrust({.cwd = ws, .config_dir = cdir})
+                              .detected_local_resources;
     REQUIRE(detected.size() == 2U);
     CHECK(detected[0] == ".pike/config.json");
     CHECK(detected[1] == ".pike/hooks.json");

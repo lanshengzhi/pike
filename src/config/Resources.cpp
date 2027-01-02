@@ -1,13 +1,17 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ContextFiles.hpp"
 #include "Frontmatter.hpp"
+#include "Workspace.hpp"
 #include "pike/config/HooksConfig.hpp"
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/config/Skills.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
+
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
@@ -47,10 +51,15 @@ bool PathExists(const fs::path& p) noexcept {
   return fs::exists(p, ec) && !ec;
 }
 
-std::optional<std::string> ReadTextFile(const std::string& path,
-                                        std::string* error_out = nullptr,
-                                        bool strip_bom = false) {
-  auto content = pike::ReadFileToString(path);
+std::optional<std::string> ReadTextFile(
+    const std::string& path, std::string* error_out = nullptr,
+    bool strip_bom = false, const std::string& project_root = {},
+    const DirectoryIdentity* identity = nullptr) {
+  auto content = project_root.empty()
+                     ? pike::ReadFileToString(path)
+                     : pike::ReadFileWithin(project_root, path,
+                                            std::size_t{4} * 1024U * 1024U,
+                                            true, identity);
   if (!content.has_value()) {
     if (error_out != nullptr) *error_out = content.error().message;
     return std::nullopt;
@@ -164,6 +173,37 @@ std::size_t LeadingSpaces(std::string_view line) noexcept {
   return n == std::string_view::npos ? line.size() : n;
 }
 
+struct ResourceSource {
+  ResourceScope scope{};
+  std::string project_root{};
+  const DirectoryIdentity* identity{};
+  std::string cwd{};
+};
+
+bool MayScanDirectory(const std::string& dir, const ResourceSource& source,
+                      std::string_view kind,
+                      std::vector<ResourceDiagnostic>& diagnostics) {
+  if (source.project_root.empty()) return true;
+  std::error_code ec;
+  const auto actual = fs::canonical(dir, ec);
+  if (ec == std::errc::no_such_file_or_directory) return false;
+  bool authorized = !ec && IsPathWithin(source.project_root, actual.string());
+  if (authorized && source.identity) {
+    struct stat info{};
+    authorized = ::lstat(source.project_root.c_str(), &info) == 0 &&
+                 info.st_dev == source.identity->device &&
+                 info.st_ino == source.identity->inode;
+  }
+  if (!authorized) {
+    diagnostics.push_back(
+        {.severity = DiagnosticSeverity::kWarning,
+         .scope = std::string{kind},
+         .path = dir,
+         .message = "outside authorized project directories"});
+  }
+  return authorized;
+}
+
 struct DiscoverySourceDir {
   std::string path{};
   ResourceScope scope{ResourceScope::kUser};
@@ -171,8 +211,11 @@ struct DiscoverySourceDir {
 
 struct DiscoveryRequest {
   std::string_view cwd{};
+  std::string project_root{};
+  const DirectoryIdentity* identity{};
   bool include_defaults{true};
   std::vector<DiscoverySourceDir> default_dirs{};
+  std::span<const std::string> project_paths{};
   std::span<const std::string> settings_paths{};
   std::span<const std::string> explicit_paths{};
 };
@@ -185,10 +228,10 @@ struct NamedResourceSpec {
   std::string_view invalid_file_message{};
   std::string_view collision_name_prefix{};
   bool dedup_real_paths{false};
-  void (*load_file)(const std::string&, ResourceScope, std::vector<T>&,
+  void (*load_file)(const std::string&, const ResourceSource&, std::vector<T>&,
                     std::vector<ResourceDiagnostic>&){nullptr};
-  void (*scan_dir)(const std::string&, const std::string&, ResourceScope,
-                   std::vector<T>&, std::vector<ResourceDiagnostic>&){nullptr};
+  void (*scan_dir)(const std::string&, const ResourceSource&, std::vector<T>&,
+                   std::vector<ResourceDiagnostic>&){nullptr};
 };
 
 template <typename T>
@@ -231,15 +274,25 @@ void DiscoverNamedResources(const DiscoveryRequest& req,
     }
   };
 
+  auto source_for = [&](ResourceScope scope) {
+    return ResourceSource{
+        .scope = scope,
+        .project_root =
+            scope == ResourceScope::kProject ? req.project_root : std::string{},
+        .identity = scope == ResourceScope::kProject ? req.identity : nullptr,
+        .cwd = resolved_cwd};
+  };
   auto scan_dir = [&](const std::string& dir, ResourceScope scope) {
+    const auto source = source_for(scope);
+    if (!MayScanDirectory(dir, source, spec.scope, diags_out)) return;
     collect([&](std::vector<T>& out, std::vector<ResourceDiagnostic>& diags) {
       if (spec.scan_dir != nullptr) {
-        spec.scan_dir(dir, resolved_cwd, scope, out, diags);
+        spec.scan_dir(dir, source, out, diags);
         return;
       }
       GitIgnoreStack ig;
-      if (!resolved_cwd.empty() && IsPathWithin(resolved_cwd, dir)) {
-        ig.LoadAncestors(dir, resolved_cwd);
+      if (!source.project_root.empty()) {
+        ig.LoadAncestors(dir, source.cwd);
       }
       const std::size_t pushed = ig.PushDirectory(dir, "");
       for (const auto& entry : ReadSortedDirEntries(dir)) {
@@ -248,7 +301,7 @@ void DiscoverNamedResources(const DiscoveryRequest& req,
             fname.ends_with(spec.file_extension) &&
             IsRegularFile(entry.path()) &&
             !ig.IsIgnored(fname, fname, /*is_dir=*/false)) {
-          spec.load_file(entry.path().string(), scope, out, diags);
+          spec.load_file(entry.path().string(), source, out, diags);
         }
       }
       ig.Pop(pushed);
@@ -269,7 +322,7 @@ void DiscoverNamedResources(const DiscoveryRequest& req,
       scan_dir(resolved, scope);
     } else if (IsRegularFile(p) && resolved.ends_with(spec.file_extension)) {
       collect([&](std::vector<T>& out, std::vector<ResourceDiagnostic>& diags) {
-        spec.load_file(resolved, scope, out, diags);
+        spec.load_file(resolved, source_for(scope), out, diags);
       });
     } else {
       diags_out.push_back({.severity = DiagnosticSeverity::kWarning,
@@ -283,6 +336,11 @@ void DiscoverNamedResources(const DiscoveryRequest& req,
     for (const auto& src : req.default_dirs) {
       if (!src.path.empty()) scan_dir(src.path, src.scope);
     }
+    if (!req.project_root.empty()) {
+      for (const auto& raw : req.project_paths) {
+        load_entry(raw, ResourceScope::kProject, DiagnosticSeverity::kWarning);
+      }
+    }
     for (const auto& raw : req.settings_paths) {
       load_entry(raw, ResourceScope::kExplicit, DiagnosticSeverity::kWarning);
     }
@@ -295,25 +353,39 @@ void DiscoverNamedResources(const DiscoveryRequest& req,
 
 // ---- Context file & git worktree helpers ----
 
-constexpr auto kContextCandidates = std::to_array<std::string_view>({
-    "AGENTS.override.md",
-    "AGENTS.md",
-    "AGENTS.MD",
-    "CLAUDE.md",
-    "CLAUDE.MD",
-});
-
-std::optional<ContextFile> LoadContextFileFromDir(const std::string& dir) {
-  for (std::string_view candidate : kContextCandidates) {
-    const fs::path p = fs::path{dir} / candidate;
-    if (IsRegularFile(p)) {
-      if (auto content =
-              ReadTextFile(p.string(), nullptr, /*strip_bom=*/true)) {
-        return ContextFile{.path = p.string(), .content = std::move(*content)};
+std::vector<ContextFile> LoadContextFiles(
+    std::string_view agent_dir,
+    const std::vector<DirectoryIdentity>& project_dirs,
+    std::vector<ResourceDiagnostic>& diagnostics) {
+  std::vector<ContextFile> files;
+  std::set<std::string> seen;
+  auto add = [&](const std::string& dir, const DirectoryIdentity* identity) {
+    for (const auto candidate : workspace::kContextCandidates) {
+      const auto path = (fs::path{dir} / candidate).string();
+      std::error_code ec;
+      const auto status = fs::symlink_status(path, ec);
+      if (status.type() == fs::file_type::not_found) continue;
+      if (!seen.insert(CanonicalizePath(path)).second) return;
+      auto content =
+          identity != nullptr
+              ? pike::ReadFileWithin(identity->path, path,
+                                     std::size_t{64} * 1024U, true, identity)
+              : pike::ReadFileToString(path);
+      if (content) {
+        files.push_back({.path = path, .content = StripUtf8Bom(*content)});
+      } else {
+        diagnostics.push_back({.severity = DiagnosticSeverity::kWarning,
+                               .scope = "context",
+                               .path = path,
+                               .message = content.error().message});
       }
+      return;
     }
-  }
-  return std::nullopt;
+  };
+  if (!agent_dir.empty()) add(ResolvePath(agent_dir), nullptr);
+  for (auto it = project_dirs.rbegin(); it != project_dirs.rend(); ++it)
+    add(it->path, &*it);
+  return files;
 }
 
 std::optional<std::string> DiscoverProjectOrUserFile(
@@ -330,60 +402,13 @@ std::optional<std::string> DiscoverProjectOrUserFile(
   return std::nullopt;
 }
 
-std::optional<std::string> FindShadowedContextFile(std::string_view cwd) {
-  std::string current = ResolvePath(cwd);
-  std::string repo_dir, common_git_dir;
-  while (true) {
-    const fs::path dot_git = fs::path{current} / ".git";
-    if (IsDirectory(dot_git)) {
-      repo_dir = current;
-      common_git_dir = dot_git.string();
-      break;
-    }
-    if (IsRegularFile(dot_git)) {
-      if (const auto text = ReadTextFile(dot_git.string(), nullptr, true)) {
-        const std::string_view t = pike::TrimAscii(*text);
-        if (t.starts_with("gitdir:")) {
-          const std::string git_dir =
-              ResolvePath(pike::TrimAscii(t.substr(7)), current);
-          common_git_dir = git_dir;
-          if (const fs::path cf = fs::path{git_dir} / "commondir";
-              IsRegularFile(cf)) {
-            if (const auto cd = ReadTextFile(cf.string(), nullptr, true)) {
-              if (const auto cdt = pike::TrimAscii(*cd); !cdt.empty()) {
-                common_git_dir = ResolvePath(cdt, git_dir);
-              }
-            }
-          }
-          repo_dir = current;
-          break;
-        }
-      }
-    }
-    auto parent = ParentPath(current);
-    if (!parent) return std::nullopt;
-    current = std::move(*parent);
-  }
-
-  const std::string canon_common = CanonicalizePath(common_git_dir);
-  const std::string wt_root = CanonicalizePath(repo_dir);
-  const std::string main_root = fs::path{canon_common}.parent_path().string();
-  if (!IsPathWithin(main_root, wt_root) || wt_root == main_root ||
-      CanonicalizePath((fs::path{main_root} / ".git").string()) !=
-          canon_common) {
-    return std::nullopt;
-  }
-  const auto wt_ctx = LoadContextFileFromDir(wt_root);
-  if (!wt_ctx) return std::nullopt;
-  return (fs::path{main_root} / fs::path{wt_ctx->path}.filename()).string();
-}
-
 // ---- Skills helpers ----
 
 constexpr std::size_t kMaxSkillNameLen = 64;
 constexpr std::size_t kMaxSkillDescLen = 1024;
 
-void LoadSkillFromFile(const std::string& file_path, ResourceScope scope,
+void LoadSkillFromFile(const std::string& file_path,
+                       const ResourceSource& source,
                        std::vector<Skill>& skills_out,
                        std::vector<ResourceDiagnostic>& diags_out) {
   auto warn = [&](std::string msg) {
@@ -394,7 +419,8 @@ void LoadSkillFromFile(const std::string& file_path, ResourceScope scope,
   };
   const fs::path p{file_path};
   std::string read_err;
-  const auto raw = ReadTextFile(file_path, &read_err);
+  const auto raw = ReadTextFile(file_path, &read_err, false,
+                                source.project_root, source.identity);
   if (!raw) {
     warn("failed to read skill file: " + read_err);
     return;
@@ -444,15 +470,16 @@ void LoadSkillFromFile(const std::string& file_path, ResourceScope scope,
            fm.GetString("short-description").value_or(std::string{}),
        .file_path = file_path,
        .base_dir = p.parent_path().string(),
-       .scope = scope,
+       .scope = source.scope,
        .disable_model_invocation =
            fm.GetBool("disable-model-invocation").value_or(false),
        .user_invocable = fm.GetBool("user-invocable").value_or(true)});
 }
 
 void ScanSkillsDir(const std::string& dir, const std::string& rel_dir,
-                   ResourceScope scope, bool include_root_files, int depth,
-                   GitIgnoreStack& ig, std::vector<Skill>& skills_out,
+                   const ResourceSource& source, bool include_root_files,
+                   int depth, GitIgnoreStack& ig,
+                   std::vector<Skill>& skills_out,
                    std::vector<ResourceDiagnostic>& diags_out) {
   if (depth > 16) return;
   const std::size_t pushed = ig.PushDirectory(dir, rel_dir);
@@ -462,7 +489,7 @@ void ScanSkillsDir(const std::string& dir, const std::string& rel_dir,
       const std::string rel_file =
           rel_dir.empty() ? std::string{"SKILL.md"} : (rel_dir + "/SKILL.md");
       if (!ig.IsIgnored(rel_file, "SKILL.md", /*is_dir=*/false)) {
-        LoadSkillFromFile(entry.path().string(), scope, skills_out, diags_out);
+        LoadSkillFromFile(entry.path().string(), source, skills_out, diags_out);
         ig.Pop(pushed);
         return;
       }
@@ -480,24 +507,44 @@ void ScanSkillsDir(const std::string& dir, const std::string& rel_dir,
       continue;
     }
     if (is_dir) {
-      ScanSkillsDir(entry.path().string(), rel_entry, scope, false, depth + 1,
+      std::error_code ec;
+      if (entry.is_symlink(ec) || ec) {
+        // Independently authorized user/explicit Skill roots keep following
+        // directory symlinks. Project aliases must stay in project scope.
+        if (!source.project_root.empty()) {
+          std::error_code target_ec;
+          const auto target = fs::canonical(entry.path(), target_ec);
+          if (target_ec ||
+              !IsPathWithin(source.project_root, target.string())) {
+            diags_out.push_back(
+                {.severity = DiagnosticSeverity::kWarning,
+                 .scope = "skill",
+                 .path = entry.path().string(),
+                 .message = "skipping linked Skill directory outside scope"});
+            continue;
+          }
+        }
+      }
+      ScanSkillsDir(entry.path().string(), rel_entry, source, false, depth + 1,
                     ig, skills_out, diags_out);
     } else if (include_root_files && fname.ends_with(".md") &&
                IsRegularFile(entry.path())) {
-      LoadSkillFromFile(entry.path().string(), scope, skills_out, diags_out);
+      LoadSkillFromFile(entry.path().string(), source, skills_out, diags_out);
     }
   }
   ig.Pop(pushed);
 }
 
-void ScanSkillsDirRoot(const std::string& dir, const std::string& cwd,
-                       ResourceScope scope, std::vector<Skill>& skills_out,
+void ScanSkillsDirRoot(const std::string& dir, const ResourceSource& source,
+                       std::vector<Skill>& skills_out,
                        std::vector<ResourceDiagnostic>& diags_out) {
   GitIgnoreStack ig;
-  if (!cwd.empty() && IsPathWithin(cwd, dir)) {
-    ig.LoadAncestors(dir, cwd);
+  if (!source.project_root.empty()) {
+    // Preserve the original ignore boundary at cwd for local Skills. Shared
+    // Skills above cwd must never inherit rules from outside their own tree.
+    ig.LoadAncestors(dir, IsPathWithin(source.cwd, dir) ? source.cwd : dir);
   }
-  ScanSkillsDir(dir, "", scope, true, 0, ig, skills_out, diags_out);
+  ScanSkillsDir(dir, "", source, true, 0, ig, skills_out, diags_out);
 }
 
 std::string EscapeXml(std::string_view text) {
@@ -543,11 +590,13 @@ std::string JoinArgs(const std::vector<std::string>& args, std::size_t start,
   return out;
 }
 
-void LoadTemplateFromFile(const std::string& file_path, ResourceScope scope,
+void LoadTemplateFromFile(const std::string& file_path,
+                          const ResourceSource& source,
                           std::vector<PromptTemplate>& out,
                           std::vector<ResourceDiagnostic>& diags) {
   std::string read_err;
-  const auto raw = ReadTextFile(file_path, &read_err);
+  const auto raw = ReadTextFile(file_path, &read_err, false,
+                                source.project_root, source.identity);
   if (!raw) {
     diags.push_back(
         {.severity = DiagnosticSeverity::kWarning,
@@ -577,14 +626,15 @@ void LoadTemplateFromFile(const std::string& file_path, ResourceScope scope,
                  .argument_hint = std::move(hint),
                  .content = fm.body,
                  .file_path = file_path,
-                 .scope = scope});
+                 .scope = source.scope});
 }
 
-void LoadThemeFile(const std::string& file_path, ResourceScope scope,
+void LoadThemeFile(const std::string& file_path, const ResourceSource& source,
                    std::vector<ThemeResource>& themes_out,
                    std::vector<ResourceDiagnostic>& diags) {
   std::string read_err;
-  const auto content = ReadTextFile(file_path, &read_err, /*strip_bom=*/true);
+  const auto content = ReadTextFile(file_path, &read_err, /*strip_bom=*/true,
+                                    source.project_root, source.identity);
   if (!content) {
     diags.push_back({.severity = DiagnosticSeverity::kWarning,
                      .scope = "theme",
@@ -608,23 +658,18 @@ void LoadThemeFile(const std::string& file_path, ResourceScope scope,
     if (name.ends_with(".json")) name.resize(name.size() - 5);
   }
   themes_out.push_back(
-      {.name = std::move(name), .file_path = file_path, .scope = scope});
+      {.name = std::move(name), .file_path = file_path, .scope = source.scope});
 }
 
-std::vector<std::string> MergeSettingsResourcePaths(
-    const std::vector<std::string>& project_paths,
-    const std::vector<std::string>& user_paths, const std::string& cwd,
-    const std::string& agent_dir, bool project_trusted) {
+std::vector<std::string> SettingsResourcePaths(
+    const std::vector<std::string>& paths, std::string_view base) {
   std::vector<std::string> resolved;
-  auto add = [&](const std::vector<std::string>& src, std::string_view base) {
-    for (const std::string& p : src) {
-      if (const auto t = pike::TrimAscii(p); !t.empty()) {
-        resolved.push_back(ResolvePath(t, base));
-      }
+  if (base.empty()) return resolved;
+  for (const auto& path : paths) {
+    if (const auto value = pike::TrimAscii(path); !value.empty()) {
+      resolved.push_back(ResolvePath(value, base));
     }
-  };
-  if (project_trusted) add(project_paths, ProjectConfigDir(cwd));
-  if (!agent_dir.empty()) add(user_paths, agent_dir);
+  }
   return resolved;
 }
 
@@ -638,20 +683,23 @@ constexpr std::array<std::string_view, 3> kIgnoreFileNames = {
 
 template <typename RuleT>
 void AppendIgnoreRulesFromFile(const fs::path& file_path,
-                               std::vector<RuleT>& out) {
+                               std::vector<RuleT>& out,
+                               const std::string& project_root) {
   if (!IsRegularFile(file_path)) return;
   std::error_code ec;
   const auto sz = fs::file_size(file_path, ec);
   if (ec || sz == 0 || sz > kMaxIgnoreFileBytes) return;
-  if (const auto text = ReadTextFile(file_path.string())) {
+  if (const auto text =
+          ReadTextFile(file_path.string(), nullptr, false, project_root)) {
     pike::ParseGitIgnoreContent(*text, out);
   }
 }
 
 template <typename RuleT>
-void AppendIgnoreRulesFromDir(const fs::path& dir, std::vector<RuleT>& out) {
+void AppendIgnoreRulesFromDir(const fs::path& dir, std::vector<RuleT>& out,
+                              const std::string& project_root) {
   for (const std::string_view fname : kIgnoreFileNames) {
-    AppendIgnoreRulesFromFile(dir / fname, out);
+    AppendIgnoreRulesFromFile(dir / fname, out, project_root);
   }
 }
 
@@ -666,6 +714,7 @@ void GitIgnoreStack::LoadAncestors(std::string_view scan_root,
       stop_dir.empty() ? std::string{} : ResolvePath(stop_dir);
   const bool stop_is_ancestor =
       !resolved_stop.empty() && IsPathWithin(resolved_stop, resolved_scan);
+  project_root_ = stop_is_ancestor ? resolved_stop : std::string{};
 
   std::vector<std::string> parents;
   std::string cur = resolved_scan;
@@ -692,9 +741,10 @@ void GitIgnoreStack::LoadAncestors(std::string_view scan_root,
       std::vector<Rule> rules;
       if (!git_root.empty() && anc == git_root) {
         res_detail::AppendIgnoreRulesFromFile(
-            fs::path{git_root} / ".git" / "info" / "exclude", rules);
+            fs::path{git_root} / ".git" / "info" / "exclude", rules,
+            project_root_);
       }
-      res_detail::AppendIgnoreRulesFromDir(fs::path{anc}, rules);
+      res_detail::AppendIgnoreRulesFromDir(fs::path{anc}, rules, project_root_);
       if (!rules.empty()) {
         std::string rel =
             fs::path{resolved_scan}.lexically_relative(anc).generic_string();
@@ -708,7 +758,7 @@ void GitIgnoreStack::LoadAncestors(std::string_view scan_root,
   } else if (git_root == resolved_scan) {
     std::vector<Rule> rules;
     res_detail::AppendIgnoreRulesFromFile(
-        fs::path{git_root} / ".git" / "info" / "exclude", rules);
+        fs::path{git_root} / ".git" / "info" / "exclude", rules, project_root_);
     if (!rules.empty()) {
       layers_.push_back(Layer{
           .sub_prefix = {}, .ancestor_rel = {}, .rules = std::move(rules)});
@@ -719,7 +769,8 @@ void GitIgnoreStack::LoadAncestors(std::string_view scan_root,
 std::size_t GitIgnoreStack::PushDirectory(std::string_view dir,
                                           std::string_view rel_dir) {
   std::vector<Rule> rules;
-  res_detail::AppendIgnoreRulesFromDir(std::filesystem::path{dir}, rules);
+  res_detail::AppendIgnoreRulesFromDir(std::filesystem::path{dir}, rules,
+                                       project_root_);
   if (rules.empty()) return 0U;
   std::string prefix{rel_dir};
   if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
@@ -880,45 +931,6 @@ std::string StripFrontmatter(std::string_view content) {
 }
 
 // ---- Context Files & System Prompt ----
-
-std::vector<ContextFile> DiscoverContextFiles(std::string_view cwd,
-                                              std::string_view agent_dir) {
-  namespace fs = std::filesystem;
-  const std::string resolved_cwd = ResolvePath(cwd);
-  std::vector<ContextFile> out;
-  std::set<std::string> seen;
-
-  if (!agent_dir.empty()) {
-    if (auto ctx = res_detail::LoadContextFileFromDir(ResolvePath(agent_dir))) {
-      seen.insert(CanonicalizePath(ctx->path));
-      out.push_back(std::move(*ctx));
-    }
-  }
-
-  std::vector<ContextFile> ancestors;
-  const auto shadowed = res_detail::FindShadowedContextFile(resolved_cwd);
-  for (std::string cur = resolved_cwd;;) {
-    if (auto ctx = res_detail::LoadContextFileFromDir(cur)) {
-      const std::string canon_dir_file =
-          (fs::path{CanonicalizePath(cur)} / fs::path{ctx->path}.filename())
-              .string();
-      const std::string canon_real_path = CanonicalizePath(ctx->path);
-      if ((!shadowed ||
-           (canon_dir_file != *shadowed && canon_real_path != *shadowed)) &&
-          seen.insert(canon_real_path).second) {
-        ancestors.push_back(std::move(*ctx));
-      }
-    }
-    auto parent = res_detail::ParentPath(cur);
-    if (!parent) break;
-    cur = std::move(*parent);
-  }
-
-  for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) {
-    out.push_back(std::move(*it));
-  }
-  return out;
-}
 
 std::optional<std::string> DiscoverSystemPromptFile(std::string_view cwd,
                                                     std::string_view agent_dir,
@@ -1173,7 +1185,7 @@ std::vector<Skill> EnabledSkills(std::span<const Skill> discovered,
 }
 
 LoadSkillsResult LoadSkills(const LoadSkillsOptions& options) {
-  namespace fs = std::filesystem;
+  const auto project_dirs = options.project_dirs;
   const std::string resolved_cwd = ResolvePath(options.cwd);
   const std::string resolved_cfg = options.config_dir.empty()
                                        ? std::string{}
@@ -1181,28 +1193,14 @@ LoadSkillsResult LoadSkills(const LoadSkillsOptions& options) {
 
   std::vector<res_detail::DiscoverySourceDir> dirs;
   if (options.include_defaults) {
-    if (options.project_trusted) {
+    if (!project_dirs.empty()) {
       dirs.push_back({ProjectSkillsDir(resolved_cwd), ResourceScope::kProject});
-      std::optional<std::string> git_root;
-      for (std::string cur = resolved_cwd;;) {
-        if (res_detail::PathExists(fs::path{cur} / ".git")) {
-          git_root = cur;
-          break;
-        }
-        auto p = res_detail::ParentPath(cur);
-        if (!p) break;
-        cur = std::move(*p);
-      }
       const std::string user_agents = CanonicalizePath(UserAgentsSkillsDir());
-      for (std::string cur = resolved_cwd;;) {
-        const std::string cand = ResolvePath(".agents/skills", cur);
+      for (const auto& dir : project_dirs) {
+        const std::string cand = ResolvePath(".agents/skills", dir.path);
         if (user_agents.empty() || CanonicalizePath(cand) != user_agents) {
           dirs.push_back({cand, ResourceScope::kProject});
         }
-        if (git_root && cur == *git_root) break;
-        auto p = res_detail::ParentPath(cur);
-        if (!p) break;
-        cur = std::move(*p);
       }
     }
     if (!resolved_cfg.empty()) {
@@ -1225,8 +1223,12 @@ LoadSkillsResult LoadSkills(const LoadSkillsOptions& options) {
   LoadSkillsResult out;
   res_detail::DiscoverNamedResources(
       {.cwd = resolved_cwd,
+       .project_root =
+           project_dirs.empty() ? std::string{} : project_dirs.back().path,
+       .identity = project_dirs.empty() ? nullptr : &project_dirs.back(),
        .include_defaults = options.include_defaults,
        .default_dirs = std::move(dirs),
+       .project_paths = options.project_skill_paths,
        .settings_paths = options.settings_skill_paths,
        .explicit_paths = options.explicit_skill_paths},
       kSpec, out.skills, out.diagnostics);
@@ -1484,10 +1486,19 @@ LoadPromptTemplatesResult LoadPromptTemplates(
       .load_file = &res_detail::LoadTemplateFromFile,
   };
   LoadPromptTemplatesResult out;
+  const auto& project_dirs = options.project_dirs;
+  const std::string authorized_root =
+      !project_dirs.empty() ? project_dirs.back().path : resolved_cwd;
   res_detail::DiscoverNamedResources(
       {.cwd = resolved_cwd,
+       .project_root =
+           options.project_trusted ? authorized_root : std::string{},
+       .identity = (options.project_trusted && !project_dirs.empty())
+                       ? &project_dirs.back()
+                       : nullptr,
        .include_defaults = options.include_defaults,
        .default_dirs = std::move(dirs),
+       .project_paths = options.project_prompt_paths,
        .settings_paths = options.settings_prompt_paths,
        .explicit_paths = options.explicit_prompt_paths},
       kSpec, out.templates, out.diagnostics);
@@ -1607,8 +1618,9 @@ void ResourceLoader::SetSessionTrustOverride(std::optional<bool> trusted) {
   session_trust_override_ = trusted;
 }
 
-void ResourceLoader::ClearCliTrustOverride() {
-  options_.project_trust_override.reset();
+void ResourceLoader::ClearCliTrustApproval() {
+  if (options_.project_trust_override == true)
+    options_.project_trust_override.reset();
 }
 
 void ResourceLoader::SetDisabledSkills(
@@ -1628,7 +1640,8 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
   next.trust = ResolveProjectTrust(
       {.cwd = next.cwd,
        .config_dir = next.config_dir,
-       .trust_override = session_trust_override_.has_value()
+       .trust_override = options_.project_trust_override != false &&
+                                 session_trust_override_.has_value()
                              ? session_trust_override_
                              : options_.project_trust_override,
        .default_project_trust = user_only.user.default_project_trust,
@@ -1636,24 +1649,46 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
        .prompt = options_.trust_prompt});
 
   if (project_trusted) *project_trusted = next.trust.trusted;
+  if (next.trust.trusted) next.cwd = next.trust.project_dirs.front().path;
   next.settings = LoadSettings(next.cwd, next.config_dir, next.trust.trusted);
   if (!options_.no_context_files) {
-    next.context_files = DiscoverContextFiles(next.cwd, next.config_dir);
+    next.context_files = res_detail::LoadContextFiles(
+        next.config_dir, next.trust.project_dirs, next.trust.diagnostics);
   }
 
+  const bool explicit_base =
+      options_.system_prompt && !options_.system_prompt->empty();
   const auto sys_input =
-      (options_.system_prompt && !options_.system_prompt->empty())
-          ? options_.system_prompt
-          : DiscoverSystemPromptFile(next.cwd, next.config_dir,
-                                     next.trust.trusted);
+      explicit_base ? options_.system_prompt
+                    : DiscoverSystemPromptFile(next.cwd, next.config_dir,
+                                               next.trust.trusted);
+  auto read_prompt = [&](std::string_view item, bool explicit_input) {
+    if (explicit_input || !next.trust.trusted ||
+        !IsPathWithin(ProjectConfigDir(next.cwd), item)) {
+      return ResolvePromptInput(item, next.cwd);
+    }
+    auto content = pike::ReadFileWithin(next.cwd, std::string{item},
+                                        std::size_t{1024} * 1024U, true,
+                                        &next.trust.project_dirs.front());
+    if (!content) {
+      next.trust.diagnostics.push_back(
+          {.severity = DiagnosticSeverity::kWarning,
+           .scope = "prompt",
+           .path = std::string{item},
+           .message = content.error().message});
+      return ResolvedPromptInput{};
+    }
+    return ResolvedPromptInput{.text = StripUtf8Bom(*content),
+                               .source_path = std::string{item}};
+  };
   if (sys_input) {
-    auto r = ResolvePromptInput(*sys_input, next.cwd);
+    auto r = read_prompt(*sys_input, explicit_base);
     next.system_prompt = std::move(r.text);
     next.system_prompt_source_path = std::move(r.source_path);
   }
 
   auto push_append = [&](std::string_view item) {
-    auto r = ResolvePromptInput(item, next.cwd);
+    auto r = read_prompt(item, !options_.append_system_prompt.empty());
     if (!r.text.empty()) next.append_system_prompt.push_back(std::move(r.text));
     if (r.source_path) {
       next.append_system_prompt_source_paths.push_back(
@@ -1667,15 +1702,18 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
     push_append(*f);
   }
 
-  auto skills_res = LoadSkills(
-      {.cwd = next.cwd,
-       .config_dir = next.config_dir,
-       .project_trusted = next.trust.trusted,
-       .include_defaults = !options_.no_skills,
-       .settings_skill_paths = res_detail::MergeSettingsResourcePaths(
-           next.settings.project.skill_dirs, next.settings.user.skill_dirs,
-           next.cwd, next.config_dir, next.trust.trusted),
-       .explicit_skill_paths = options_.additional_skill_paths});
+  const auto project_base =
+      next.trust.trusted ? ProjectConfigDir(next.cwd) : std::string{};
+  auto skills_res =
+      LoadSkills({.cwd = next.cwd,
+                  .config_dir = next.config_dir,
+                  .project_dirs = next.trust.project_dirs,
+                  .include_defaults = !options_.no_skills,
+                  .project_skill_paths = res_detail::SettingsResourcePaths(
+                      next.settings.project.skill_dirs, project_base),
+                  .settings_skill_paths = res_detail::SettingsResourcePaths(
+                      next.settings.user.skill_dirs, next.config_dir),
+                  .explicit_skill_paths = options_.additional_skill_paths});
   next.discovered_skills = std::move(skills_res.skills);
   next.skills = EnabledSkills(next.discovered_skills,
                               NormalizeSkillNames(options_.disabled_skills));
@@ -1684,10 +1722,12 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
       {.cwd = next.cwd,
        .config_dir = next.config_dir,
        .project_trusted = next.trust.trusted,
+       .project_dirs = next.trust.project_dirs,
        .include_defaults = !options_.no_prompt_templates,
-       .settings_prompt_paths = res_detail::MergeSettingsResourcePaths(
-           next.settings.project.prompt_dirs, next.settings.user.prompt_dirs,
-           next.cwd, next.config_dir, next.trust.trusted),
+       .project_prompt_paths = res_detail::SettingsResourcePaths(
+           next.settings.project.prompt_dirs, project_base),
+       .settings_prompt_paths = res_detail::SettingsResourcePaths(
+           next.settings.user.prompt_dirs, next.config_dir),
        .explicit_prompt_paths = options_.additional_prompt_template_paths});
   next.prompt_templates = std::move(prompts_res.templates);
 
@@ -1706,9 +1746,10 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
           {UserThemesDir(next.config_dir), ResourceScope::kUser});
     }
   }
-  const auto settings_theme_paths = res_detail::MergeSettingsResourcePaths(
-      next.settings.project.theme_dirs, next.settings.user.theme_dirs, next.cwd,
-      next.config_dir, next.trust.trusted);
+  const auto project_theme_paths = res_detail::SettingsResourcePaths(
+      next.settings.project.theme_dirs, project_base);
+  const auto settings_theme_paths = res_detail::SettingsResourcePaths(
+      next.settings.user.theme_dirs, next.config_dir);
   constexpr res_detail::NamedResourceSpec<ThemeResource> kThemeSpec{
       .scope = "theme",
       .file_extension = ".json",
@@ -1719,8 +1760,15 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
   std::vector<ResourceDiagnostic> theme_diags;
   res_detail::DiscoverNamedResources(
       {.cwd = next.cwd,
+       .project_root = (next.trust.trusted && !next.trust.project_dirs.empty())
+                           ? next.trust.project_dirs.back().path
+                           : std::string{},
+       .identity = (next.trust.trusted && !next.trust.project_dirs.empty())
+                       ? &next.trust.project_dirs.back()
+                       : nullptr,
        .include_defaults = !options_.no_themes,
        .default_dirs = std::move(theme_dirs),
+       .project_paths = project_theme_paths,
        .settings_paths = settings_theme_paths,
        .explicit_paths = options_.additional_theme_paths},
       kThemeSpec, next.themes, theme_diags);

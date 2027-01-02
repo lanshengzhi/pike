@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/config/Diagnostics.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -43,10 +44,12 @@ struct SkillEntry {
 struct LoadSkillsOptions {
   std::string cwd{};
   std::string config_dir{};
-  bool project_trusted{false};
+  // Authorized worktree suffix, cwd first. Empty for user-only discovery.
+  std::span<const DirectoryIdentity> project_dirs{};
   bool include_defaults{true};
   // Additional skill paths from config.json `skill_dirs` (user and trusted
   // project).
+  std::vector<std::string> project_skill_paths{};
   std::vector<std::string> settings_skill_paths{};
   // Explicit CLI `--skill <path>` paths (loaded even when include_defaults is
   // false).
@@ -60,8 +63,8 @@ struct LoadSkillsResult {
 
 // Discovers and validates SKILL.md bundles from:
 //   - trusted `<cwd>/.pike/skills`
-//   - trusted ancestor `<dir>/.agents/skills` (up to git repo root or `/`,
-//     excluding `$HOME/.agents/skills`)
+//   - `.agents/skills` from cwd through the continuously trusted range,
+//     excluding `$HOME/.agents/skills`
 //   - `<agent-dir>/skills`
 //   - `$HOME/.agents/skills`
 //   - settings `skills` paths

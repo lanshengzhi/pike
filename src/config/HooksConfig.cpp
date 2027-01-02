@@ -2,6 +2,7 @@
 
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ToolNames.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -283,7 +284,8 @@ pike::Result<std::optional<std::uint64_t>> DecodeMaxStopContinuations(
 
 pike::Result<HooksFileLoad> ReadHooksFile(
     const std::string& path, HookSource source,
-    std::span<const std::string> registered) {
+    std::span<const std::string> registered,
+    const std::string& project_root = {}) {
   const auto reject = [&](pike::ErrorCode code, const std::string& detail) {
     return pike::Fail(code, "hooks config file '" + path + "': " + detail);
   };
@@ -296,13 +298,17 @@ pike::Result<HooksFileLoad> ReadHooksFile(
       source != HookSource::kExplicit) {
     return HooksFileLoad{};
   }
-  if (ec || !std::filesystem::is_regular_file(path, ec)) {
-    return reject(status.type() == std::filesystem::file_type::not_found
-                      ? pike::ErrorCode::kNotFound
-                      : pike::ErrorCode::kIoError,
-                  "file not found, unreadable or not a regular file");
+  if (project_root.empty()) {
+    if (ec || !std::filesystem::is_regular_file(path, ec)) {
+      return reject(status.type() == std::filesystem::file_type::not_found
+                        ? pike::ErrorCode::kNotFound
+                        : pike::ErrorCode::kIoError,
+                    "file not found, unreadable or not a regular file");
+    }
   }
-  auto raw = pike::ReadFileToString(path, 1U << 20);
+  auto raw = project_root.empty() ? pike::ReadFileToString(path, 1U << 20)
+                                  : pike::ReadFileWithin(project_root, path,
+                                                         std::size_t{1} << 20);
   if (!raw) return reject(raw.error().code, raw.error().message);
   std::string text = std::move(*raw);
   if (text.starts_with(kUtf8Bom)) {
@@ -425,9 +431,10 @@ pike::Result<LoadedHooksConfig> LoadHooksConfig(
   const std::string cwd = ResolvePath(options.cwd);
   const auto merge = [&](const std::string& path,
                          HookSource source) -> pike::Status {
-    PIKE_ASSIGN_OR_RETURN(auto file,
-                          hooks_cfg_detail::ReadHooksFile(
-                              path, source, options.registered_tool_names));
+    PIKE_ASSIGN_OR_RETURN(
+        auto file, hooks_cfg_detail::ReadHooksFile(
+                       path, source, options.registered_tool_names,
+                       source == HookSource::kProject ? cwd : std::string{}));
     return hooks_cfg_detail::MergeHooksFile(out.config, std::move(file),
                                             source);
   };

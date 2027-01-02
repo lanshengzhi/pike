@@ -7,6 +7,7 @@ namespace pike::cli {
 
 struct ListModelsOptions {
   std::optional<std::string_view> search_pattern{};
+  std::optional<bool> project_trust_override{};
   bool offline{false};
   bool refresh{false};
   bool all{false};

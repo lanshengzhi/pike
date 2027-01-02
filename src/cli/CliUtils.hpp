@@ -26,6 +26,12 @@
 
 namespace pike::cli::detail {
 
+// Shared CLI trust flag semantics: a refusal is a sticky launch ceiling,
+// while an approval can still be withdrawn by a later refusal.
+inline void ApplyTrustFlagOverride(std::optional<bool>& target, bool approve) {
+  if (target != false) target = approve;
+}
+
 inline void EmitLine(std::string_view text, FILE* stream = stdout) {
   frontend::WriteOutputLine(stream, text);
 }
