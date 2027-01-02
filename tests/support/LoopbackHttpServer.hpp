@@ -86,31 +86,13 @@ class LoopbackHttpServer {
   [[nodiscard]] std::size_t TotalAcceptCount() const { return total_accepts_; }
 
   bool PushToStream(std::string_view tag, std::string chunk, bool close_after) {
-    for (auto it = conns_.begin(); it != conns_.end(); ++it) {
-      if (it->second.script.stream_tag == tag) {
-        it->second.script.keep_open_after_chunks = !close_after;
-        it->second.pending_write += std::move(chunk);
-        PumpWrite(it);
-        return true;
-      }
-    }
-    return false;
+    return WriteTagged(tag, std::move(chunk), close_after, false);
   }
 
   // Writes raw HTTP bytes (e.g. a delayed status line + headers) to a live
   // connection selected by stream_tag, even if its script started with `hang`.
   bool SendRaw(std::string_view tag, std::string bytes, bool close_after) {
-    for (auto it = conns_.begin(); it != conns_.end(); ++it) {
-      if (it->second.script.stream_tag == tag) {
-        it->second.script.hang = false;
-        it->second.script.keep_open_after_chunks = !close_after;
-        it->second.pending_write += std::move(bytes);
-        if (close_after) it->second.closing = true;
-        PumpWrite(it);
-        return true;
-      }
-    }
-    return false;
+    return WriteTagged(tag, std::move(bytes), close_after, true);
   }
 
  private:
@@ -126,6 +108,21 @@ class LoopbackHttpServer {
     std::string pending_write{};
   };
   using ConnIt = std::map<int, Connection>::iterator;
+
+  bool WriteTagged(std::string_view tag, std::string bytes, bool close_after,
+                   bool raw) {
+    for (auto it = conns_.begin(); it != conns_.end(); ++it) {
+      if (it->second.script.stream_tag == tag) {
+        if (raw) it->second.script.hang = false;
+        it->second.script.keep_open_after_chunks = !close_after;
+        it->second.pending_write += std::move(bytes);
+        if (raw && close_after) it->second.closing = true;
+        PumpWrite(it);
+        return true;
+      }
+    }
+    return false;
+  }
 
   void AcceptReady() {
     while (true) {

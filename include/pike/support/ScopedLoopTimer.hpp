@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/TimerHooks.hpp"
 
 #include <memory>
 #include <utility>
@@ -64,7 +65,7 @@ class ScopedLoopTimer {
 
   void ScheduleAfter(EventLoop& loop, EventLoop::Milliseconds delay,
                      EventLoop::TimerCallback cb) {
-    Schedule(loop, EventLoop::Now() + delay, std::move(cb));
+    Schedule(loop, EventLoop::DeadlineAfter(delay), std::move(cb));
   }
 
   void ScheduleAfter(EventLoop::Milliseconds delay,
@@ -73,7 +74,7 @@ class ScopedLoopTimer {
       (void)Cancel();
       return;
     }
-    Schedule(*loop_, EventLoop::Now() + delay, std::move(cb));
+    Schedule(*loop_, EventLoop::DeadlineAfter(delay), std::move(cb));
   }
 
   // Cancels any pending timer without unbinding `loop_`. Returns true if an
@@ -134,7 +135,8 @@ class ScopedTimer {
                 EventLoop::TimerCallback cb, TimerHooks hooks = {}) {
     (void)Cancel();
     if (!hooks.Enabled()) {
-      loop_timer_.Schedule(loop, EventLoop::Now() + delay, std::move(cb));
+      loop_timer_.Schedule(loop, EventLoop::DeadlineAfter(delay),
+                           std::move(cb));
       return;
     }
     hooks_ = std::move(hooks);
@@ -149,11 +151,14 @@ class ScopedTimer {
         local_cb();
       }
     };
+    // Snapshot schedule and cancel before invoking schedule(): schedule() may
+    // re-enter Cancel() or destroy *this, and only locals are touched below.
     auto schedule = hooks_.schedule;
+    auto cancel = hooks_.cancel;
     const OpId id = schedule(delay, std::move(wrapped));
-    // `slot` is held by a local shared_ptr so this touches no member state
-    // after schedule(), even if schedule() re-entered and destroyed the owner.
-    if (!slot->fired) {
+    if (slot->cancelled) {
+      if (id != 0U) cancel(id);
+    } else if (!slot->fired) {
       slot->id = id;
     }
   }
@@ -161,16 +166,17 @@ class ScopedTimer {
   bool Cancel() noexcept {
     bool cancelled = loop_timer_.Cancel();
     auto slot = std::exchange(hook_slot_, nullptr);
-    if (slot == nullptr || slot->id == 0U) {
+    if (slot == nullptr) {
       return cancelled;
     }
+    slot->cancelled = true;
     const OpId id = std::exchange(slot->id, 0U);
-    if (hooks_.cancel) {
-      auto cancel = hooks_.cancel;
-      cancel(id);
-      return true;
+    if (id == 0U || !hooks_.cancel) {
+      return cancelled;
     }
-    return cancelled;
+    auto cancel = hooks_.cancel;
+    cancel(id);
+    return true;
   }
 
   void Reset() noexcept { (void)Cancel(); }
@@ -187,6 +193,7 @@ class ScopedTimer {
   struct Slot {
     OpId id{0};
     bool fired{false};
+    bool cancelled{false};
   };
 
   ScopedLoopTimer loop_timer_{};

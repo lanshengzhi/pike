@@ -2,6 +2,7 @@
 
 #include "AiInternal.hpp"
 #include "pike/ai/OAuthLogin.hpp"
+#include "pike/ai/internal/ModelRuntimeTimerHooks.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
@@ -1254,7 +1255,7 @@ struct ModelRuntime::Impl {
                              ? config.total_timeout
                              : std::chrono::milliseconds{300'000},
         .idle_timeout = config.idle_timeout,
-        .timer_hooks = config.timer_hooks,
+        .timer_hooks = timer_hooks,
         .max_sse_buffer_bytes = config.max_sse_buffer_bytes,
     };
     return detail::CreateProtocolAdapter(*route->protocol, *http,
@@ -1530,6 +1531,7 @@ struct ModelRuntime::Impl {
       active_model{};
   std::vector<std::string> settings_diagnostics{}, diagnostics{};
   RuntimeConfig config{};
+  pike::TimerHooks timer_hooks{};
   std::optional<detail::CatalogEngine> catalog{};
   std::unique_ptr<detail::InternalMockAdapter> mock_adapter{};
   CacheLoadReport last_cache_report{};
@@ -2478,6 +2480,13 @@ pike::Result<ModelRuntime> ModelRuntime::Open(pike::HttpClient& http,
                         runtime_detail::LoadDiskRuntimeState(dirs, options));
   return ModelRuntime{std::make_unique<Impl>(
       http, std::move(dirs), std::move(options), std::move(loaded))};
+}
+
+void SetModelRuntimeTimerHooksForTests(ModelRuntime& runtime,
+                                       pike::TimerHooks hooks) {
+  if (runtime.impl_) {
+    runtime.impl_->timer_hooks = std::move(hooks);
+  }
 }
 
 ModelRuntime ModelRuntime::FromConfig(pike::HttpClient& http,

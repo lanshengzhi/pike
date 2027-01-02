@@ -3,9 +3,13 @@
 #include "pike/config/Diagnostics.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
+#include "pike/ai/internal/ModelRuntimeTimerHooks.hpp"
+#include "pike/support/ScopedLoopTimer.hpp"
+#include "pike/support/internal/HttpClientTimerHooks.hpp"
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -142,8 +146,14 @@ struct FakeStreamFixture {
         RouteFor(ProviderProtocol::kOpenAiResponses, url, "k-resp");
     cfg.providers["gem"] =
         RouteFor(ProviderProtocol::kGeminiGenerateContent, url, "k-gem");
-    cfg.timer_hooks = clock.Hooks();
     return cfg;
+  }
+
+  ModelRuntime MakeRt(RuntimeConfig cfg) {
+    SetHttpClientTimerHooksForTests(http, clock.Hooks());
+    ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+    SetModelRuntimeTimerHooksForTests(rt, clock.Hooks());
+    return rt;
   }
 
   static std::string Tag(std::size_t n = 1) {
@@ -192,110 +202,86 @@ bool HasWarningFor(std::span<const cfgns::ResourceDiagnostic> diags,
   return false;
 }
 
+ModelRuntime OpenRtOrFail(HttpClient& http, const OpenOptions& o) {
+  auto opened = ModelRuntime::Open(http, o);
+  REQUIRE(opened.has_value());
+  return std::move(*opened);
+}
+
+void CheckHeartbeatScenario(ProviderProtocol proto, std::string_view provider,
+                            std::string key, std::string_view model,
+                            std::string_view heartbeat,
+                            std::string_view final_frames,
+                            std::string_view expected_text) {
+  EventLoop loop;
+  HttpClient http = HttpClient::CreateUntraced(loop);
+  std::size_t requests = 0;
+  LoopbackHttpServer srv{
+      loop, [&](std::string_view) -> HttpResponseScript {
+        ++requests;
+        return {.headers = {{"Content-Type", "text/event-stream"}},
+                .keep_open_after_chunks = true,
+                .stream_tag = "hb"};
+      }};
+  REQUIRE(srv.ok());
+
+  RuntimeConfig cfg{};
+  cfg.providers[std::string{provider}] =
+      RouteFor(proto, srv.BaseUrl(), std::move(key));
+  cfg.idle_timeout = Ms{120};
+  ModelRuntime rt = ModelRuntime::FromConfig(http, cfg);
+
+  StreamEventCollector col;
+  std::optional<Status> outcome;
+  auto op = StartTask(
+      loop,
+      rt.Inference().Stream(
+          {.model = std::string{model},
+           .messages = {{.role = MessageRole::kUser, .content = "hi"}}},
+          col.Callback()),
+      [&](Status st) { outcome = std::move(st); });
+
+  REQUIRE(PumpUntil(loop, [&] { return requests == 1; }));
+  for (int i = 0; i < 8 && !outcome.has_value(); ++i) {
+    (void)srv.PushToStream("hb", std::string{heartbeat}, false);
+    PumpFor(loop, Ms{45});
+  }
+  const std::string early_error =
+      outcome.has_value() && !outcome->has_value()
+          ? std::string{ErrorCodeName(outcome->error().code)} + ": " +
+                outcome->error().message
+          : std::string{};
+  CAPTURE(early_error);
+  REQUIRE_FALSE(outcome.has_value());
+  REQUIRE(srv.PushToStream("hb", std::string{final_frames}, true));
+  REQUIRE(PumpUntil(loop, [&] { return outcome.has_value(); }));
+  if (!outcome->has_value()) {
+    FAIL("stream failed: ", outcome->error().message);
+  }
+  CHECK(col.text == expected_text);
+  CHECK(http.InFlightCount() == 0U);
+  op.Cancel();
+}
 }  // namespace
 
 TEST_CASE("Inference stream treats valid heartbeats as activity") {
   IsolatedProviderEnv env;
   SUBCASE("complete SSE comments keep a thinking Chat model alive") {
-    EventLoop loop;
-    HttpClient http = HttpClient::CreateUntraced(loop);
-    std::size_t requests = 0;
-    LoopbackHttpServer srv{
-        loop, [&](std::string_view) -> HttpResponseScript {
-          ++requests;
-          return {.headers = {{"Content-Type", "text/event-stream"}},
-                  .keep_open_after_chunks = true,
-                  .stream_tag = "hb"};
-        }};
-    REQUIRE(srv.ok());
-
-    RuntimeConfig cfg{};
-    cfg.providers["gw"] =
-        RouteFor(ProviderProtocol::kOpenAiChatCompletions, srv.BaseUrl(), "k");
-    cfg.idle_timeout = Ms{120};
-    ModelRuntime rt = ModelRuntime::FromConfig(http, cfg);
-
-    StreamEventCollector col;
-    std::optional<Status> outcome;
-    auto op = StartTask(
-        loop,
-        rt.Inference().Stream(
-            {.model = "gw/m",
-             .messages = {{.role = MessageRole::kUser, .content = "hi"}}},
-            col.Callback()),
-        [&](Status st) { outcome = std::move(st); });
-
-    REQUIRE(PumpUntil(loop, [&] { return requests == 1; }));
-    for (int i = 0; i < 8 && !outcome.has_value(); ++i) {
-      (void)srv.PushToStream("hb", ": keepalive\n\n", false);
-      PumpFor(loop, Ms{45});
-    }
-    const std::string early_error =
-        outcome.has_value() && !outcome->has_value()
-            ? std::string{ErrorCodeName(outcome->error().code)} + ": " +
-                  outcome->error().message
-            : std::string{};
-    CAPTURE(early_error);
-    REQUIRE_FALSE(outcome.has_value());
-    REQUIRE(srv.PushToStream(
-        "hb",
+    CheckHeartbeatScenario(
+        ProviderProtocol::kOpenAiChatCompletions, "gw", "k", "gw/m",
+        ": keepalive\n\n",
         "data: "
         "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"awake\"}}]}\n\n"
         "data: "
         "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"
         "\n\n",
-        true));
-    REQUIRE(PumpUntil(loop, [&] { return outcome.has_value(); }));
-    REQUIRE(outcome->has_value());
-    CHECK(col.text == "awake");
-    CHECK(http.InFlightCount() == 0U);
-    op.Cancel();
+        "awake");
   }
 
   SUBCASE("Anthropic ping events keep a thinking model alive") {
-    EventLoop loop;
-    HttpClient http = HttpClient::CreateUntraced(loop);
-    std::size_t requests = 0;
-    LoopbackHttpServer srv{
-        loop, [&](std::string_view) -> HttpResponseScript {
-          ++requests;
-          return {.headers = {{"Content-Type", "text/event-stream"}},
-                  .keep_open_after_chunks = true,
-                  .stream_tag = "ant-hb"};
-        }};
-    REQUIRE(srv.ok());
-
-    RuntimeConfig cfg{};
-    cfg.providers["ant"] =
-        RouteFor(ProviderProtocol::kAnthropicMessages, srv.BaseUrl(), "sk-ant");
-    cfg.idle_timeout = Ms{120};
-    ModelRuntime rt = ModelRuntime::FromConfig(http, cfg);
-
-    StreamEventCollector col;
-    std::optional<Status> outcome;
-    auto op = StartTask(
-        loop,
-        rt.Inference().Stream(
-            {.model = "ant/m",
-             .messages = {{.role = MessageRole::kUser, .content = "hi"}}},
-            col.Callback()),
-        [&](Status st) { outcome = std::move(st); });
-
-    REQUIRE(PumpUntil(loop, [&] { return requests == 1; }));
-    for (int i = 0; i < 8 && !outcome.has_value(); ++i) {
-      (void)srv.PushToStream(
-          "ant-hb", "event: ping\ndata: {\"type\":\"ping\"}\n\n", false);
-      PumpFor(loop, Ms{45});
-    }
-    const std::string early_error =
-        outcome.has_value() && !outcome->has_value()
-            ? std::string{ErrorCodeName(outcome->error().code)} + ": " +
-                  outcome->error().message
-            : std::string{};
-    CAPTURE(early_error);
-    REQUIRE_FALSE(outcome.has_value());
-    REQUIRE(srv.PushToStream(
-        "ant-hb",
+    CheckHeartbeatScenario(
+        ProviderProtocol::kAnthropicMessages, "ant", "sk-ant", "ant/m",
+        "event: ping\ndata: {\"type\":\"ping\"}\n\n",
         "event: content_block_start\ndata: "
         "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{"
         "\"type\":\"text\",\"text\":\"\"}}\n\n"
@@ -305,19 +291,14 @@ TEST_CASE("Inference stream treats valid heartbeats as activity") {
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{"
         "\"stop_reason\":\"end_turn\"}}\n\n"
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-        true));
-    REQUIRE(PumpUntil(loop, [&] { return outcome.has_value(); }));
-    REQUIRE(outcome->has_value());
-    CHECK(col.text == "awake");
-    CHECK(http.InFlightCount() == 0U);
-    op.Cancel();
+        "awake");
   }
 }
 
 TEST_CASE("Inference stream ends after 120 s of complete silence by default") {
   FakeStreamFixture f;
   REQUIRE(f.ok());
-  ModelRuntime rt = ModelRuntime::FromConfig(f.http, f.MakeCfg());
+  ModelRuntime rt = f.MakeRt(f.MakeCfg());
 
   SUBCASE("silence before origin headers ends on injected clock") {
     StreamRun run;
@@ -364,7 +345,7 @@ TEST_CASE("Inference stream renews idle only on eligible protocol activity") {
   base_cfg.idle_timeout = Ms{120'000};
 
   SUBCASE("delayed origin headers reset valid-activity idle") {
-    ModelRuntime rt = ModelRuntime::FromConfig(f.http, base_cfg);
+    ModelRuntime rt = f.MakeRt(base_cfg);
     StreamRun run;
     f.Start(rt, "gw/m", run);
     REQUIRE(PumpUntil(f.loop, [&] { return f.requests == 1; }));
@@ -386,7 +367,7 @@ TEST_CASE("Inference stream renews idle only on eligible protocol activity") {
       "valid progress events without StreamEvent emission count as activity") {
     RuntimeConfig long_transfer = base_cfg;
     long_transfer.total_timeout = Ms{600'000};
-    ModelRuntime rt = ModelRuntime::FromConfig(f.http, long_transfer);
+    ModelRuntime rt = f.MakeRt(long_transfer);
     StreamRun run;
     f.Start(rt, "ant/m", run);
     REQUIRE(PumpUntil(f.loop, [&] { return f.requests == 1; }));
@@ -412,7 +393,7 @@ TEST_CASE("Inference stream renews idle only on eligible protocol activity") {
   }
 
   SUBCASE("partial data lines and partial comments do not sustain liveness") {
-    ModelRuntime rt = ModelRuntime::FromConfig(f.http, base_cfg);
+    ModelRuntime rt = f.MakeRt(base_cfg);
     StreamRun run;
     f.Start(rt, "gw/m", run);
     REQUIRE(PumpUntil(f.loop, [&] { return f.requests == 1; }));
@@ -437,7 +418,7 @@ TEST_CASE("Inference stream renews idle only on eligible protocol activity") {
   }
 
   SUBCASE("interim 100 Continue headers do not reset valid-activity idle") {
-    ModelRuntime rt = ModelRuntime::FromConfig(f.http, base_cfg);
+    ModelRuntime rt = f.MakeRt(base_cfg);
     StreamRun run;
     f.Start(rt, "gw/m", run);
     REQUIRE(PumpUntil(f.loop, [&] { return f.requests == 1; }));
@@ -455,7 +436,7 @@ TEST_CASE("Inference stream renews idle only on eligible protocol activity") {
   SUBCASE(
       "malformed business events fail with parse error, not masked by "
       "timeout") {
-    ModelRuntime rt = ModelRuntime::FromConfig(f.http, base_cfg);
+    ModelRuntime rt = f.MakeRt(base_cfg);
     StreamRun run;
     f.Start(rt, "gw/m", run);
     REQUIRE(PumpUntil(f.loop, [&] { return f.requests == 1; }));
@@ -480,7 +461,7 @@ TEST_CASE("Inference stream renews idle only on eligible protocol activity") {
 TEST_CASE("Inference stream ends after 300 s per transfer despite activity") {
   FakeStreamFixture f;
   REQUIRE(f.ok());
-  ModelRuntime rt = ModelRuntime::FromConfig(f.http, f.MakeCfg());
+  ModelRuntime rt = f.MakeRt(f.MakeCfg());
 
   SUBCASE(
       "steady content and heartbeats cannot extend the 300 s transfer limit") {
@@ -528,7 +509,7 @@ TEST_CASE("Inference stream applies a nonrenewable 5 s semantic tail") {
   FakeStreamFixture f;
   REQUIRE(f.ok());
   RuntimeConfig cfg = f.MakeCfg();
-  ModelRuntime rt = ModelRuntime::FromConfig(f.http, cfg);
+  ModelRuntime rt = f.MakeRt(cfg);
 
   SUBCASE("first provisional terminal bounds open HTTP body to 5 s") {
     const ProtoCase cases[] = {
@@ -693,7 +674,7 @@ TEST_CASE("Inference stream applies a nonrenewable 5 s semantic tail") {
   SUBCASE("heartbeats during tail cannot extend it past a shorter idle limit") {
     RuntimeConfig short_idle = f.MakeCfg();
     short_idle.idle_timeout = Ms{1'000};
-    ModelRuntime short_rt = ModelRuntime::FromConfig(f.http, short_idle);
+    ModelRuntime short_rt = f.MakeRt(short_idle);
     StreamRun run;
     f.Start(short_rt, "gw/m", run);
     REQUIRE(PumpUntil(f.loop, [&] { return f.requests == 1; }));
@@ -789,6 +770,30 @@ TEST_CASE(
   }
 
   SUBCASE(
+      "maximum representable integer ms is accepted; one above is rejected") {
+    constexpr Ms kMaxSafeMs{std::numeric_limits<std::int64_t>::max() /
+                            1'000'000LL};
+    WriteFileWithParents(
+        ucfg,
+        R"({"gateway":{"idle_timeout_ms":9223372036854,"request_timeout_ms":9223372036854}})");
+    const auto at_max = cfgns::LoadSettings(cwd, cdir, false);
+    CHECK(at_max.diagnostics.empty());
+    const RuntimeConfig mc = RuntimeConfigFromSettings(at_max.merged, {});
+    CHECK(mc.idle_timeout == kMaxSafeMs);
+    CHECK(mc.total_timeout == kMaxSafeMs);
+
+    WriteFileWithParents(
+        ucfg,
+        R"({"gateway":{"idle_timeout_ms":9223372036855,"request_timeout_ms":9223372036855}})");
+    const auto above = cfgns::LoadSettings(cwd, cdir, false);
+    CHECK(HasWarningFor(above.diagnostics, "gateway.idle_timeout_ms"));
+    CHECK(HasWarningFor(above.diagnostics, "gateway.request_timeout_ms"));
+    const RuntimeConfig above_c = RuntimeConfigFromSettings(above.merged, {});
+    CHECK(above_c.idle_timeout == Ms{120'000});
+    CHECK(above_c.total_timeout == Ms{300'000});
+  }
+
+  SUBCASE(
       "removed http_idle_timeout_ms is an unknown key and never configures "
       "idle") {
     WriteFileWithParents(ucfg, R"({"http_idle_timeout_ms":5000})");
@@ -803,6 +808,47 @@ TEST_CASE(
     const auto both = cfgns::LoadSettings(cwd, cdir, false);
     CHECK(HasWarningFor(both.diagnostics, "http_idle_timeout_ms"));
     CHECK(RuntimeConfigFromSettings(both.merged, {}).idle_timeout == Ms{8'000});
+  }
+}
+
+TEST_CASE("Inference timer deadlines saturate without overflow at maximum ms") {
+  const Ms max_ms{std::numeric_limits<std::int64_t>::max() / 1'000'000LL};
+
+  SUBCASE("EventLoop and ScopedLoopTimer deadlines do not wrap into the past") {
+    EventLoop loop;
+    bool fired = false;
+    const OpId id = loop.ScheduleTimerAfter(max_ms, [&] { fired = true; });
+    REQUIRE(id != 0U);
+    ScopedLoopTimer scoped;
+    bool scoped_fired = false;
+    scoped.ScheduleAfter(loop, max_ms, [&] { scoped_fired = true; });
+    REQUIRE(scoped.Active());
+
+    PumpFor(loop, Ms{20});
+    CHECK_FALSE(fired);
+    CHECK_FALSE(scoped_fired);
+    CHECK(loop.CancelTimer(id));
+    CHECK(scoped.Cancel());
+  }
+
+  SUBCASE(
+      "maximum configured idle and transfer timers do not fire immediately") {
+    FakeStreamFixture f;
+    REQUIRE(f.ok());
+    RuntimeConfig cfg = f.MakeCfg();
+    cfg.idle_timeout = max_ms;
+    cfg.total_timeout = max_ms;
+    ModelRuntime rt = f.MakeRt(std::move(cfg));
+    StreamRun run;
+    f.Start(rt, "gw/m", run);
+    REQUIRE(PumpUntil(f.loop, [&] { return f.requests == 1; }));
+    REQUIRE(f.SendHead(FakeStreamFixture::Tag(1)));
+    f.Pump();
+
+    f.Advance(Ms{86'400'000});  // One full day of silence.
+    CHECK_FALSE(run.Settled());
+    run.op.Cancel();
+    f.Pump();
   }
 }
 
@@ -841,11 +887,7 @@ TEST_CASE(
                    srv.BaseUrl() + "/v1")
             .substr(1));
 
-    ModelRuntime rt = [&]() -> ModelRuntime {
-      auto opened = ModelRuntime::Open(http, env.MakeOpenOptions(true));
-      REQUIRE(opened.has_value());
-      return std::move(*opened);
-    }();
+    ModelRuntime rt = OpenRtOrFail(http, env.MakeOpenOptions(true));
 
     const auto t0 = EventLoop::Now();
     const Status st = RunTaskSync(
@@ -878,11 +920,7 @@ TEST_CASE(
     env.WriteUserConfig(
         OpenConfig(R"({"idle_timeout_ms":5000,"request_timeout_ms":250})",
                    srv.BaseUrl() + "/v1"));
-    ModelRuntime rt = [&]() -> ModelRuntime {
-      auto opened = ModelRuntime::Open(http, env.MakeOpenOptions(true));
-      REQUIRE(opened.has_value());
-      return std::move(*opened);
-    }();
+    ModelRuntime rt = OpenRtOrFail(http, env.MakeOpenOptions(true));
 
     StreamEventCollector col;
     std::optional<Status> outcome;

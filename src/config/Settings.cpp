@@ -152,8 +152,10 @@ pike::Status NonNegInt(pike::json::View val, std::size_t& dst) {
   return pike::Ok();
 }
 
-// Positive safely representable millisecond count (L4 Q198). Assigns dst only
-// on success so a rejected override keeps any inherited value unchanged.
+// Positive safely representable millisecond count (L4 Q198): fits int64 ms
+// (and int64 ns when converted via EventLoop::DeadlineAfter, which also
+// saturates Now() + delay without signed overflow). Assigns dst only on
+// success so a rejected override keeps any inherited value unchanged.
 pike::Status PositiveMs(pike::json::View val,
                         std::optional<std::uint64_t>& dst) {
   constexpr std::uint64_t kMaxMs =

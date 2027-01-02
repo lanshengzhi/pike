@@ -143,7 +143,7 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
     }
   });
   const auto weak_live = std::weak_ptr<detail::StreamLiveness>(ctx->liveness);
-  terminal_signal.cb = [weak_live](std::string_view key) {
+  terminal_signal.cb = [weak_live](std::optional<std::string_view> key) {
     if (auto live = weak_live.lock()) live->OnTerminal(key);
   };
 

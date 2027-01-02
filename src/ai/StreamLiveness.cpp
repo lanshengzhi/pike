@@ -32,34 +32,34 @@ void StreamLiveness::OnOriginHeaders() { ArmIdle(); }
 void StreamLiveness::OnSseComment() { ArmIdle(); }
 
 void StreamLiveness::OnDecodedEvent(const pike::SseParser::Event& ev) {
-  // Non-empty payloads accepted by the protocol decoder cover progress, text,
-  // reasoning, tool fragments, usage and heartbeats; `ping` also counts when a
-  // provider sends an empty heartbeat data payload.
+  // Non-empty payloads already accepted by the protocol decoder count, plus
+  // `ping` heartbeat events even when their data payload is empty.
   if (!ev.data.empty() || ev.name == "ping") {
     ArmIdle();
   }
 }
 
-void StreamLiveness::OnTerminal(std::string_view terminal_key) {
+void StreamLiveness::OnTerminal(std::optional<std::string_view> terminal_key) {
   if (stopped_ || timed_out_) return;
   if (tail_started_) {
-    if (!terminal_key.empty() && terminal_key_.empty()) {
-      terminal_key_.assign(terminal_key);
-    } else if (!terminal_key.empty() && terminal_key_ != terminal_key &&
-               !conflict_reported_) {
-      conflict_reported_ = true;
-      auto cb = std::move(on_conflict_);
-      if (cb) cb();
+    if (terminal_key.has_value() && !terminal_key->empty()) {
+      if (!terminal_key_.has_value()) {
+        terminal_key_ = std::string{*terminal_key};
+      } else if (*terminal_key_ != *terminal_key && !conflict_reported_) {
+        conflict_reported_ = true;
+        auto cb = std::move(on_conflict_);
+        if (cb) cb();
+      }
     }
     return;
   }
   tail_started_ = true;
-  terminal_key_.assign(terminal_key);
+  if (terminal_key.has_value()) terminal_key_ = std::string{*terminal_key};
   const auto weak = lifetime_.Weak();
   tail_timer_.Schedule(
       loop_, tail_timeout_,
       [weak]() {
-        if (auto* self = weak.Get()) self->FireTimeout(true);
+        if (auto* self = weak.Get()) self->OnTailTimer();
       },
       timer_hooks_);
 }
@@ -70,21 +70,29 @@ void StreamLiveness::ArmIdle() {
   idle_timer_.Schedule(
       loop_, idle_timeout_,
       [weak]() {
-        if (auto* self = weak.Get()) self->FireTimeout(false);
+        if (auto* self = weak.Get()) self->OnIdleTimer();
       },
       timer_hooks_);
 }
 
-void StreamLiveness::FireTimeout(bool is_tail) {
+void StreamLiveness::OnIdleTimer() {
+  HandleTimeout(pike::MakeError(pike::ErrorCode::kTimeout,
+                                "HTTP stream idle timeout exceeded"));
+}
+
+void StreamLiveness::OnTailTimer() {
+  HandleTimeout(pike::MakeError(pike::ErrorCode::kTimeout,
+                                "HTTP stream semantic tail timeout exceeded"));
+}
+
+void StreamLiveness::HandleTimeout(pike::Error timeout_error) {
   if (stopped_ || timed_out_) return;
   timed_out_ = true;
   idle_timer_.Cancel();
   tail_timer_.Cancel();
   auto cb = std::move(on_timeout_);
   if (cb) {
-    cb(pike::MakeError(pike::ErrorCode::kTimeout,
-                       is_tail ? "HTTP stream semantic tail timeout exceeded"
-                               : "HTTP stream idle timeout exceeded"));
+    cb(std::move(timeout_error));
   }
 }
 

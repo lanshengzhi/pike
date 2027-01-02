@@ -16,6 +16,8 @@
 
 namespace pike {
 
+struct TimerHooks;
+
 // One HTTP header as a name/value pair.
 struct HttpHeader {
   std::string name{};
@@ -49,9 +51,6 @@ struct HttpRequest {
   // When false, a traced HttpClient omits this transfer from PIKE_TRACE
   // (neither writing to the primary trace file nor opening a .reqN sibling).
   bool record_trace{true};
-  // Optional timer hooks for the reactor-side transfer deadline (tests);
-  // empty hooks schedule on the EventLoop.
-  TimerHooks timer_hooks{};
 };
 
 // Terminal outcome of one transfer, delivered to on_complete exactly once.
@@ -154,6 +153,9 @@ class HttpClient {
   [[nodiscard]] EventLoop& Loop() noexcept;
 
  private:
+  friend void SetHttpClientTimerHooksForTests(HttpClient& client,
+                                              TimerHooks hooks);
+
   HttpClient() = default;
 
   struct Impl;

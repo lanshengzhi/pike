@@ -1,6 +1,7 @@
 #include "pike/support/HttpClient.hpp"
 
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/internal/HttpClientTimerHooks.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -772,7 +773,7 @@ struct HttpClient::Impl {
           [weak = lifetime.Weak(), op = raw->op] {
             if (auto* self = weak.Get()) self->OnDeadline(op);
           },
-          request.timer_hooks);
+          timer_hooks);
     }
 
     requests.emplace(raw->op, std::move(ctx));
@@ -810,6 +811,7 @@ struct HttpClient::Impl {
   std::map<curl_socket_t, std::unique_ptr<SockCtx>> socks{};
   std::map<CURL*, OpId> easy_to_op{};
   std::map<OpId, std::unique_ptr<RequestCtx>> requests{};
+  TimerHooks timer_hooks{};
   UniqueCurlMulti multi{};
   LifetimeOwner<Impl> lifetime{this};
 };
@@ -831,6 +833,12 @@ HttpClient HttpClient::CreateUntraced(EventLoop& loop) {
   HttpClient client;
   client.impl_ = std::make_unique<Impl>(loop, std::string{}, nullptr);
   return client;
+}
+
+void SetHttpClientTimerHooksForTests(HttpClient& client, TimerHooks hooks) {
+  if (client.impl_) {
+    client.impl_->timer_hooks = std::move(hooks);
+  }
 }
 
 HttpClient::~HttpClient() = default;

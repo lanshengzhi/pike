@@ -27,6 +27,10 @@
 #include <variant>
 #include <vector>
 
+namespace pike {
+struct TimerHooks;
+}
+
 namespace pike::config {
 struct Settings;
 struct ProviderCredential;
@@ -187,9 +191,6 @@ struct RuntimeConfig {
   std::chrono::milliseconds connect_timeout{10'000};
   std::chrono::milliseconds total_timeout{300'000};
   std::size_t max_sse_buffer_bytes{pike::SseParser::kDefaultMaxBufferBytes};
-  // Optional timer hooks for inference idle and transfer deadline timers
-  // (same-layer tests); empty hooks schedule on the EventLoop.
-  TimerHooks timer_hooks{};
 };
 
 // The model access part of `settings`. Everything that opens a `ModelRuntime`
@@ -524,6 +525,9 @@ class ModelRuntime {
   [[nodiscard]] ProviderAdminView Providers() noexcept PIKE_LIFETIMEBOUND;
 
  private:
+  friend void SetModelRuntimeTimerHooksForTests(ModelRuntime& runtime,
+                                                pike::TimerHooks hooks);
+
   explicit ModelRuntime(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;

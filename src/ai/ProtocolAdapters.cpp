@@ -473,7 +473,6 @@ class StreamingProtocolAdapter final : public detail::InternalProviderAdapter {
     }
     req.connect_timeout = config_.connect_timeout;
     req.total_timeout = config_.total_timeout;
-    req.timer_hooks = config_.timer_hooks;
     const bool use_oauth_bearer =
         config_.auth_mode == RouteAuthMode::kOAuthBearer ||
         (Traits::kProtocol == ProviderProtocol::kAnthropicMessages &&
@@ -681,7 +680,7 @@ class OpenAiChatDecoder {
         if (const auto fr = ch.GetString("finish_reason")) {
           PIKE_ASSIGN_OR_RETURN(const FinishReason reason,
                                 ParseFinishReason(*fr));
-          terminal_.Emit(*fr);
+          terminal_.Emit(fr);
           FlushPendingReasoningDetails();
           PIKE_TRY(FlushToolCalls());
           Emit(StreamFinished{.reason = reason,
@@ -1109,12 +1108,12 @@ class AnthropicDecoder final : public StreamDecoderBase {
                            : *sr == "max_tokens" ? FinishReason::kLength
                            : *sr == "refusal"    ? FinishReason::kContentFilter
                                                  : FinishReason::kStop;
-          terminal_.Emit(*sr);
+          terminal_.Emit(sr);
         }
       }
       if (const auto u = FindObj(obj, "usage")) ApplyUsage(u);
     } else if (type == "message_stop") {
-      terminal_.Emit("");
+      terminal_.Emit(std::nullopt);
       return Finalize();
     }
     return pike::Ok();
@@ -2546,7 +2545,7 @@ class GeminiDecoder final : public StreamDecoderBase {
                *fr == "PROHIBITED_CONTENT" || *fr == "SPII")
                 ? FinishReason::kContentFilter
                 : FinishReason::kStop;
-        terminal_.Emit(*fr);
+        terminal_.Emit(fr);
       }
     }
     return pike::Ok();
