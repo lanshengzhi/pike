@@ -4,6 +4,7 @@
 #include "pike/support/StringUtils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -22,7 +23,7 @@ struct KnownError {
 // Only these literals can cross the diagnostic boundary. In particular, an
 // identifier-shaped string or a substring match is not proof of a safe code.
 KnownError Recognize(json::View error, ErrorCode fallback) {
-  constexpr KnownError known[] = {
+  constexpr std::array<KnownError, 22> kKnown{{
       {"context_length_exceeded", ErrorCode::kContextLengthExceeded},
       {"invalid_api_key", ErrorCode::kAuthError},
       {"authentication_error", ErrorCode::kAuthError},
@@ -45,11 +46,11 @@ KnownError Recognize(json::View error, ErrorCode fallback) {
       {"bad_request", ErrorCode::kInvalidArgument},
       {"server_error", ErrorCode::kUpstreamServerError},
       {"api_error", ErrorCode::kUpstreamServerError},
-  };
+  }};
   for (const auto key : {"code", "type", "status"}) {
     const auto value = error.GetString(key);
     if (!value) continue;
-    for (const auto& entry : known) {
+    for (const auto& entry : kKnown) {
       if (EqualsIgnoreCaseAscii(*value, entry.name)) return entry;
     }
   }
@@ -59,18 +60,18 @@ KnownError Recognize(json::View error, ErrorCode fallback) {
 // Generate's existing HTTP 400 fallback needs a choice of input to retry.
 // Keep the provider's prose local and never put it in the diagnostic.
 Error::RejectedInput InferRejectedInput(json::View error) {
-  constexpr std::string_view media[] = {"image",
-                                        "vision",
-                                        "pdf",
-                                        "document",
-                                        "input_file",
-                                        "file_data",
-                                        "multimodal",
-                                        "media_type",
-                                        "inline_data",
-                                        "inlinedata",
-                                        "unsupported content"};
-  constexpr std::string_view schema[] = {
+  constexpr std::array<std::string_view, 11> kMedia = {"image",
+                                                       "vision",
+                                                       "pdf",
+                                                       "document",
+                                                       "input_file",
+                                                       "file_data",
+                                                       "multimodal",
+                                                       "media_type",
+                                                       "inline_data",
+                                                       "inlinedata",
+                                                       "unsupported content"};
+  constexpr std::array<std::string_view, 9> kSchema = {
       "response_format",  "output_config",         "responsejsonschema",
       "responsemimetype", "text.format",           "structured output",
       "schema",           "unsupported parameter", "unknown field"};
@@ -78,8 +79,8 @@ Error::RejectedInput InferRejectedInput(json::View error) {
   const auto matches = [&](std::string_view hint) {
     return message.contains(hint);
   };
-  if (std::ranges::any_of(media, matches)) return Error::RejectedInput::kMedia;
-  if (std::ranges::any_of(schema, matches))
+  if (std::ranges::any_of(kMedia, matches)) return Error::RejectedInput::kMedia;
+  if (std::ranges::any_of(kSchema, matches))
     return Error::RejectedInput::kSchema;
   return Error::RejectedInput::kUnknown;
 }
@@ -110,14 +111,16 @@ std::uint64_t ParseRetryAfterMs(std::span<const HttpHeader> headers) noexcept {
   if (const auto header = FindHttpHeader(headers, "retry-after-ms")) {
     const auto text = TrimAscii(*header);
     std::uint64_t ms = 0;
-    const auto [end, ec] = std::from_chars(text.data(), text.end(), ms);
+    const auto [end, ec] =
+        std::from_chars(text.data(), text.data() + text.size(), ms);
     if (ec == std::errc{} && end == text.end() && ms <= max_ms) return ms;
   }
   if (const auto header = FindHttpHeader(headers, "retry-after")) {
     const auto text = TrimAscii(*header);
     double seconds = 0;
-    const auto [end, ec] = std::from_chars(text.data(), text.end(), seconds,
-                                           std::chars_format::fixed);
+    const auto [end, ec] =
+        std::from_chars(text.data(), text.data() + text.size(), seconds,
+                        std::chars_format::fixed);
     const double ms = std::ceil(seconds * 1000.0);
     if (ec == std::errc{} && end == text.end() && ms > 0 &&
         ms < static_cast<double>(max_ms)) {
