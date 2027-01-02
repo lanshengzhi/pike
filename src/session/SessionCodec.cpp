@@ -442,6 +442,8 @@ struct JsonStruct<pike::session::UserBashRecord> {
     return std::make_tuple(
         Field("command", &T::command), Field("output", &T::output),
         Field("exit_code", &T::exit_code), Field("signal", &T::signal),
+        Field("execution_stop", &T::execution_stop),
+        Field("incomplete_output", &T::incomplete_output),
         Field("success", &T::success), Field("cancelled", &T::cancelled),
         Field("truncated", &T::truncated),
         Field("full_output_path", &T::full_output_path, {.omit_empty = true}),

@@ -380,7 +380,7 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
   std::string body = outcome.output.body;
   AppendLine(body, outcome.output.truncation_note);
   if (outcome.incomplete_output) {
-    AppendLine(body, "[Note: output may be incomplete]");
+    AppendLine(body, kIncompleteOutput);
   }
   if (outcome.output.spill_error.has_value() &&
       !outcome.output.spill_error->empty()) {
@@ -441,14 +441,12 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
           details.signal = s.signal;
           details.signal_name = sig_name;
           res.effect = pike::ai::ToolEffect::kUnknown;
-          fail_body(pike::ErrorCode::kSubprocessFailed,
-                    "Command terminated by signal " + sig_name + " (" +
-                        std::to_string(s.signal) + ")");
+          fail_body(pike::ErrorCode::kSubprocessFailed, SignalDescription(s));
         } else if constexpr (std::same_as<T, Unknown>) {
           details.execution_stop = "unknown";
           res.effect = pike::ai::ToolEffect::kUnknown;
           fail_body(pike::ErrorCode::kSubprocessFailed,
-                    "Command result is unknown (lost exit status)");
+                    std::string{kUnknownResult});
         } else if constexpr (std::same_as<T, TimedOut>) {
           details.execution_stop = "timed_out";
           if (!details.timeout_ms.has_value() && s.timeout_ms > 0U) {
@@ -636,6 +634,7 @@ BashExecutor::~BashExecutor() {
   executions_.clear();
   for (auto& [op, exec] : active) {
     (void)procs_.Cancel(op);
+    exec->incomplete_output = true;
     Complete(/*cur=*/nullptr, exec, bash_kernel::Aborted{});
   }
   active.clear();

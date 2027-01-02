@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 
 namespace pike::tools::bash_kernel {
@@ -55,6 +56,18 @@ struct OrphanedPipe {
 
 struct Aborted {};
 struct Unknown {};
+
+inline constexpr std::string_view kIncompleteOutput =
+    "[Note: output may be incomplete]";
+inline constexpr std::string_view kUnknownResult =
+    "Command result is unknown (lost exit status)";
+
+inline std::string SignalDescription(const Signaled& stop) {
+  const auto name =
+      stop.signal_name.empty() ? SignalName(stop.signal) : stop.signal_name;
+  return "Command terminated by signal " + name + " (" +
+         std::to_string(stop.signal) + ")";
+}
 
 struct SpawnFailed {
   int err_no{0};

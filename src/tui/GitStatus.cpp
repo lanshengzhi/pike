@@ -271,6 +271,7 @@ void GitStatusWatcher::SpawnGitFallback() {
       .max_output_bytes = 4096,
       .retain_output = true,
       .deadline = pike::EventLoop::Now() + std::chrono::seconds{5},
+      .termination_grace = pike::ProcDriver::kShortHelperGrace,
       .working_directory = git_paths_->repo_dir,
   };
   auto sp = proc_driver_.Spawn(

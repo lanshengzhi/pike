@@ -1340,16 +1340,23 @@ void WritePatchFields(pike::json::Writer& w,
   w.Field("text", p.text);
 }
 
+void WriteUserBashResult(pike::json::Writer& w,
+                         const pike::session::UserBashRecord& record) {
+  w.Field("command", record.command);
+  w.Field("output", record.output);
+  w.OptField("exit_code", record.exit_code);
+  w.OptField("signal", record.signal);
+  w.OptField("execution_stop", record.execution_stop);
+  w.OptField("incomplete_output", record.incomplete_output);
+  w.Field("success", record.success);
+  w.Field("cancelled", record.cancelled);
+  w.Field("truncated", record.truncated);
+}
+
 void WritePatchFields(pike::json::Writer& w,
                       const pike::session::UserBashFinished& p) {
   w.OptField("request_id", p.request_id);
-  w.Field("command", p.record.command);
-  w.Field("output", p.record.output);
-  w.OptField("exit_code", p.record.exit_code);
-  w.OptField("signal", p.record.signal);
-  w.Field("success", p.record.success);
-  w.Field("cancelled", p.record.cancelled);
-  w.Field("truncated", p.record.truncated);
+  WriteUserBashResult(w, p.record);
   w.Field("exclude_from_context", p.record.exclude_from_context);
   if (!p.persist_error.empty()) {
     w.Field("persist_error", p.persist_error);
@@ -1985,13 +1992,7 @@ struct HostSessionEndpoint::Impl {
                   } else {
                     out_lines.push_back(host_detail::EncodeHostOkResponse(
                         req.id, req.command, [&](pike::json::Writer& w) {
-                          w.Field("command", fin.record.command);
-                          w.Field("output", fin.record.output);
-                          w.OptField("exit_code", fin.record.exit_code);
-                          w.OptField("signal", fin.record.signal);
-                          w.Field("success", fin.record.success);
-                          w.Field("cancelled", fin.record.cancelled);
-                          w.Field("truncated", fin.record.truncated);
+                          host_patch_detail::WriteUserBashResult(w, fin.record);
                         }));
                   }
                 }

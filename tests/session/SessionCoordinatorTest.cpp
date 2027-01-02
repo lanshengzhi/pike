@@ -45,14 +45,21 @@ TEST_CASE("Operator shell reports signals and incomplete output") {
                 .has_value());
     return std::get<UserBashRecord>(*h.Snapshot().records.back().record);
   };
-  const auto signaled = run("kill -TERM $$");
-  CHECK_FALSE(signaled.success);
-  CHECK_FALSE(signaled.exit_code.has_value());
-  CHECK(signaled.signal == 15);
-  CheckHas(signaled.output, "signal 15");
-  const auto orphan = run("sleep 2 & exit 0");
-  CHECK(orphan.success);
-  CheckHas(orphan.output, "output may be incomplete");
+  SUBCASE("a signal has no exit code") {
+    const auto signaled = run("kill -TERM $$");
+    CHECK_FALSE(signaled.success);
+    CHECK_FALSE(signaled.exit_code.has_value());
+    CHECK(signaled.signal == 15);
+    CheckHas(signaled.output, "signal 15");
+  }
+  SUBCASE("an open pipe leaves a warning and preserves the exit code") {
+    const auto orphan = run("sleep 2 & exit 0");
+    CHECK(orphan.success);
+    CHECK(orphan.exit_code == 0);
+    CHECK(orphan.incomplete_output == true);
+    CHECK_FALSE(orphan.truncated);
+    CheckHas(orphan.output, "output may be incomplete");
+  }
 }
 
 TEST_CASE("SessionCoordinator: patches, interrupts, and shared runtime") {

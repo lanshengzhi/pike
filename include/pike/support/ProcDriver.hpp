@@ -22,7 +22,7 @@ namespace pike {
 // Non-blocking child-process driver running on the single-threaded epoll
 // reactor. Spawns children in their own session (process group), streams
 // stdout/stderr incrementally up to a per-stream byte cap, enforces
-// deadlines by killing the whole process group, and reaps exit statuses via
+// deadlines by killing the whole process group, and observes exit via
 // pidfd readiness on the reactor thread, without worker threads or
 // blocking waits. Failed spawns and destruction hand killed children to the
 // reactor; if pidfd setup fails, timer-driven waitpid retries need no new
@@ -62,8 +62,8 @@ class ProcDriver {
 
   struct Outcome {
     ExitReason reason{ExitReason::kExited};
-    int exit_code{-1};   // WEXITSTATUS when reason == kExited, -1 otherwise.
-    int term_signal{0};  // WTERMSIG when reason == kSignaled, 0 otherwise.
+    int exit_code{-1};   // Exit status when reason == kExited, -1 otherwise.
+    int term_signal{0};  // Signal when reason == kSignaled, 0 otherwise.
     int exec_errno{0};   // Child chdir/exec errno when reason == kSpawnFailed.
     std::optional<Error> spawn_error{};  // Set when reason == kSpawnFailed.
     std::string stdout_data{};
@@ -76,11 +76,16 @@ class ProcDriver {
     // The orphan drain expired and the kernel accepted a group SIGKILL.
     bool orphaned_group_signaled{false};
 
+    // Human-readable status for helpers without a command-specific renderer.
+    [[nodiscard]] std::string DescribeStatus() const;
+
     // Normalizes a kSpawnFailed outcome into a structured Error, filling in
     // `sys_or_http_code` from `exec_errno` when absent.
     [[nodiscard]] Error SpawnError(
         std::string_view fallback_prefix = "failed to spawn subprocess") const;
   };
+
+  static constexpr EventLoop::Milliseconds kShortHelperGrace{500};
 
   struct SpawnConfig {
     // Per-stream capture cap. Bytes beyond the cap are dropped and the

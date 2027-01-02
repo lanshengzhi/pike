@@ -1321,7 +1321,9 @@ TranscriptView::CachedEntry TranscriptView::BuildRecordEntry(
             st.push_back(
                 theme.Fg(ThemeToken::kError,
                          "(exit " + std::to_string(*v.exit_code) + ")"));
-          } else if (!v.success && v.output.empty()) {
+          } else if (v.execution_stop == "unknown" ||
+                     (v.exit_code && *v.exit_code < 0) ||
+                     (!v.exit_code && !v.execution_stop && !v.success)) {
             st.push_back(theme.Fg(ThemeToken::kError, "(unknown status)"));
           }
           if (v.truncated && !v.full_output_path.empty()) {

@@ -364,11 +364,11 @@ TEST_CASE("ProcDriver closes input and settles the first cancellation once") {
                 std::array{"write", "close", "cancel",
                            "cancel all"}[static_cast<std::size_t>(action)]};
           }};
-  property::Check(lifecycle, {.runs = 24, .max_ops = 12});
+  property::Check(lifecycle, {.max_ops = 12});
   property::CheckExhaustive(
       lifecycle,
       {Action::kWrite, Action::kClose, Action::kCancel, Action::kCancelAll},
-      {.depth = 2});
+      {.depth = 3});
 }
 
 TEST_CASE("ProcDriver retains group escalation after leader exit and EOF") {
@@ -421,7 +421,7 @@ TEST_CASE("ProcDriver bounds pipes held in another session") {
     const bool alive = !NotAlive(pid);
     if (alive) (void)::kill(pid, SIGKILL);
     CHECK(alive);
-    CHECK(elapsed < 650ms);
+    CHECK(elapsed < (timeout ? 450ms : 300ms));
     CHECK(out.orphaned_pipe);
     CHECK(out.reason == (timeout ? ER::kTimeout : ER::kExited));
     CHECK(out.exit_code == (timeout ? -1 : 7));

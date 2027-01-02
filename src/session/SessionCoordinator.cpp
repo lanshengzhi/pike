@@ -413,6 +413,14 @@ std::vector<StoredRecord> HistoryToStoredRecords(
   return records;
 }
 
+std::optional<std::string> UserBashStop(pike::ProcDriver::ExitReason reason) {
+  using Reason = pike::ProcDriver::ExitReason;
+  if (reason == Reason::kUnknown) return "unknown";
+  if (reason == Reason::kTimeout) return "timed_out";
+  if (reason == Reason::kSpawnFailed) return "spawn_failed";
+  return std::nullopt;
+}
+
 std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
   if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
     return outcome.SpawnError("failed to exec subprocess").message;
@@ -3247,13 +3255,15 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
                  exited ? std::optional{outcome.exit_code} : std::nullopt,
              .success = exited && outcome.exit_code == 0,
              .cancelled = cancelled,
-             .truncated = outcome.stdout_truncated ||
-                          outcome.stderr_truncated || outcome.orphaned_pipe,
+             .truncated = outcome.stdout_truncated || outcome.stderr_truncated,
              .exclude_from_context = exclude,
              .timestamp_ms = detail::NowMs(),
              .signal = outcome.reason == pike::ProcDriver::ExitReason::kSignaled
                            ? std::optional{outcome.term_signal}
-                           : std::nullopt},
+                           : std::nullopt,
+             .incomplete_output =
+                 outcome.orphaned_pipe ? std::optional{true} : std::nullopt,
+             .execution_stop = coord_detail::UserBashStop(outcome.reason)},
             req_id);
       });
   if (!spawned) {
@@ -3279,9 +3289,9 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
                .exit_code = std::nullopt,
                .success = false,
                .cancelled = true,
-               .truncated = true,
                .exclude_from_context = exclude,
-               .timestamp_ms = detail::NowMs()},
+               .timestamp_ms = detail::NowMs(),
+               .incomplete_output = true},
               req_id);
         });
     Publish(UserBashStarted{.request_id = command.request_id,

@@ -293,19 +293,20 @@ ToolOutcome MapBashOutcomeForScript(
     return detail::FailOutcome(req, std::move(res.error()), {},
                                ToolEffect::kNotStarted);
   }
+  const bash_kernel::BashOutcome& outcome = *res;
   auto fail = [&](std::string message,
                   pike::ErrorCode code = pike::ErrorCode::kToolExecutionFailed,
                   ToolEffect effect = ToolEffect::kUnknown) {
+    if (outcome.incomplete_output) {
+      message += '\n';
+      message += bash_kernel::kIncompleteOutput;
+    }
     return detail::FailOutcome(req, pike::MakeError(code, std::move(message)),
                                {}, effect);
   };
-  const bash_kernel::BashOutcome& outcome = *res;
   auto serialize_resolved = [&](int exit_code, std::string_view stop_name) {
-    const NestedBashResultWire wire{
-        .output =
-            outcome.incomplete_output
-                ? outcome.output.body + "\n[Note: output may be incomplete]"
-                : outcome.output.body,
+    NestedBashResultWire wire{
+        .output = outcome.output.body,
         .exit_code = exit_code,
         .execution_stop = std::string{stop_name},
         .truncated = outcome.output.truncated,
@@ -315,6 +316,11 @@ ToolOutcome MapBashOutcomeForScript(
                           : std::nullopt,
         .wall_time_ms = outcome.wall_time_ms,
     };
+    if (outcome.incomplete_output) {
+      if (!wire.output.empty() && wire.output.back() != '\n')
+        wire.output += '\n';
+      wire.output += bash_kernel::kIncompleteOutput;
+    }
     const ToolEffect eff =
         exit_code == 0 ? ToolEffect::kTookEffect : ToolEffect::kUnknown;
     std::string json = pike::json::ToJsonString(wire);
@@ -343,28 +349,20 @@ ToolOutcome MapBashOutcomeForScript(
           if (!outcome.output.body.empty()) {
             msg += "\n" + outcome.output.body;
           }
-          if (outcome.incomplete_output)
-            msg += "\n[Note: output may be incomplete]";
           return fail(std::move(msg), pike::ErrorCode::kToolExecutionFailed,
                       ToolEffect::kUnknown);
         } else if constexpr (std::same_as<T, bash_kernel::Unknown>) {
-          return fail("Command result is unknown (lost exit status)");
+          return fail(std::string{bash_kernel::kUnknownResult});
         } else if constexpr (std::same_as<T, bash_kernel::Aborted>) {
-          return fail(outcome.incomplete_output
-                          ? "Command aborted. Output may be incomplete"
-                          : "Command aborted",
-                      pike::ErrorCode::kCancelled, ToolEffect::kUnknown);
+          return fail("Command aborted", pike::ErrorCode::kCancelled,
+                      ToolEffect::kUnknown);
         } else if constexpr (std::same_as<T, bash_kernel::SpawnFailed>) {
           return fail(
               s.detail.empty() ? std::string{"bash: failed to spawn subprocess"}
                                : s.detail,
               pike::ErrorCode::kToolExecutionFailed, ToolEffect::kNotStarted);
         } else if constexpr (std::same_as<T, bash_kernel::Signaled>) {
-          const std::string sig_name = !s.signal_name.empty()
-                                           ? s.signal_name
-                                           : bash_kernel::SignalName(s.signal);
-          return fail("Command terminated by signal " + sig_name + " (" +
-                          std::to_string(s.signal) + ")",
+          return fail(bash_kernel::SignalDescription(s),
                       pike::ErrorCode::kToolExecutionFailed,
                       ToolEffect::kUnknown);
         } else {

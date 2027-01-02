@@ -442,6 +442,7 @@ void WriteUserBashMessage(Writer& w, const UserBashRecord& rec,
   w.Field("output", rec.output);
   w.NullableField("exitCode", rec.exit_code);
   w.OptField("signal", rec.signal);
+  w.OptField("executionStop", rec.execution_stop);
   w.Field("cancelled", rec.cancelled);
   w.Field("truncated", rec.truncated);
   if (!rec.full_output_path.empty()) {
