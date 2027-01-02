@@ -256,14 +256,9 @@ TEST_CASE("Codemode Worker rejects queued work on the first invalid request") {
   CHECK(result.codemode_store_writes.empty());
 }
 
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define PIKE_TEST_WORKER_ASAN 1
-#endif
-#endif
-#if (defined(__x86_64__) || defined(__aarch64__)) && \
-    !defined(__SANITIZE_ADDRESS__) && !defined(PIKE_TEST_WORKER_ASAN)
+#if defined(__x86_64__) || defined(__aarch64__)
 TEST_CASE("Codemode Worker refuses to run when filter installation fails") {
+  if (kAddressSanitizerActive) return;
   ToolHarness h;
   pike::tools::SetWorkerCommandForTests(
       h.pipeline, {TestLauncherBin(), "--deny-pr-set-seccomp", PikeBin(),

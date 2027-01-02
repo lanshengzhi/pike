@@ -42,7 +42,7 @@ Streamable HTTP reconnects use the last accepted, complete GET event for `Last-E
 
 `--codemode-mode only` limits direct declarations while keeping eligible operations available through the selected `codemode` tool. Each nested operation goes through the tool pipeline.
 
-Pike starts each Worker with an empty environment. The only optional entry is `TZ` for JavaScript local dates. Pike passes it when the value is at most 256 bytes, contains no ASCII control characters and the Gateway does not use `TZ` as a credential source. Otherwise the Worker uses the system time zone.
+Pike starts each Worker with an empty environment. The only optional entry is `TZ` for JavaScript local dates. Pike passes it when the value is at most 256 bytes, contains no ASCII control characters and no provider or MCP credential references `TZ`. A provider credential command can read the environment, so Pike also omits `TZ` in that case. When omitted, the Worker uses the system time zone.
 
 Before reading a script, the Worker closes descriptors above standard input, output and error, sets `no_new_privs` and checks its process limits. On Linux x86-64 and aarch64, seccomp-BPF denies file, socket and process creation syscalls. AddressSanitizer builds omit the filter and the address-space and process-count caps. Failed isolation reports `worker_failed`. See [Codemode boundaries](adr/0002-codemode-parity-boundaries.md) and [execution policy](adr/0004-execution-policy-and-tool-approval-gate.md).
 

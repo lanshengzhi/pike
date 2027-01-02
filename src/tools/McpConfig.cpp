@@ -39,7 +39,8 @@ pike::Error ServerConfigErr(std::string_view srv, std::string_view detail) {
       "MCP config server '" + std::string{srv} + "' " + std::string{detail});
 }
 
-std::string ExpandMcpEnvVars(std::string_view text) {
+std::string ExpandMcpEnvVars(
+    std::string_view text, std::vector<std::string>* credential_env = nullptr) {
   std::string out;
   out.reserve(text.size());
   for (std::size_t i = 0; i < text.size();) {
@@ -58,6 +59,7 @@ std::string ExpandMcpEnvVars(std::string_view text) {
         }
         if (valid) {
           const std::string key{var};
+          if (credential_env) credential_env->push_back(key);
           if (const char* val = std::getenv(key.c_str());
               val != nullptr && val[0] != '\0') {
             out += val;
@@ -231,9 +233,9 @@ Result<std::size_t> ParsePositiveSize(double raw, std::string_view srv,
   return static_cast<std::size_t>(raw);
 }
 
-Result<McpOAuthConfig> DecodeOAuthView(pike::json::View obj,
-                                       std::string_view srv,
-                                       const std::string& ctx) {
+Result<McpOAuthConfig> DecodeOAuthView(
+    pike::json::View obj, std::string_view srv, const std::string& ctx,
+    std::vector<std::string>& credential_env) {
   if (!obj.IsObject()) {
     return Fail(ErrorCode::kInvalidArgument,
                 ctx + ": field \"oauth\" must be an object");
@@ -243,7 +245,7 @@ Result<McpOAuthConfig> DecodeOAuthView(pike::json::View obj,
                       bool* present = nullptr) -> Status {
     PIKE_ASSIGN_OR_RETURN(const auto s, ReadOptStr(obj, k, ctx));
     if (present != nullptr) *present = s.has_value();
-    if (s.has_value()) dst = ExpandMcpEnvVars(*s);
+    if (s.has_value()) dst = ExpandMcpEnvVars(*s, &credential_env);
     return Ok();
   };
   bool has_cb_url = false;
@@ -383,7 +385,7 @@ Status DecodeStdioFields(const std::string& name, pike::json::View obj,
   PIKE_ASSIGN_OR_RETURN(const auto env, ReadOptStrMap(obj, "env", ctx));
   if (env.has_value()) {
     for (const auto& [k, v] : *env) {
-      def.stdio.env.emplace_back(k, ExpandMcpEnvVars(v));
+      def.stdio.env.emplace_back(k, ExpandMcpEnvVars(v, &def.credential_env));
     }
   }
   PIKE_ASSIGN_OR_RETURN(const auto cwd, ReadOptStr(obj, "cwd", ctx));
@@ -428,7 +430,8 @@ Status DecodeHttpFields(const std::string& name, pike::json::View obj,
   PIKE_ASSIGN_OR_RETURN(const auto hdrs, ReadOptStrMap(obj, "headers", ctx));
   if (hdrs.has_value()) {
     for (const auto& [k, v] : *hdrs) {
-      def.http.headers.emplace_back(k, ExpandMcpEnvVars(v));
+      def.http.headers.emplace_back(k,
+                                    ExpandMcpEnvVars(v, &def.credential_env));
     }
   }
   PIKE_TRY(ApplySharedTimeouts(obj, name, ctx, def.http.initialize_timeout,
@@ -440,7 +443,8 @@ Status DecodeHttpFields(const std::string& name, pike::json::View obj,
                           ParsePositiveSize(*mr, name, "max_response_bytes"));
   }
   if (const pike::json::View ov = obj.Find("oauth"); ov && !ov.IsNull()) {
-    PIKE_ASSIGN_OR_RETURN(def.http.oauth, DecodeOAuthView(ov, name, ctx));
+    PIKE_ASSIGN_OR_RETURN(def.http.oauth,
+                          DecodeOAuthView(ov, name, ctx, def.credential_env));
   }
   return Ok();
 }

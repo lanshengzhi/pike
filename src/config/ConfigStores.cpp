@@ -1083,7 +1083,9 @@ bool LookupCachedConfigCommand(std::string_view raw_value,
 
 bool ConfigValueReferencesEnv(std::string_view raw_value,
                               std::string_view name) {
-  if (raw_value.starts_with('!') || !raw_value.contains('$')) return false;
+  // A credential command inherits the environment and can depend on any name.
+  if (raw_value.starts_with('!')) return true;
+  if (!raw_value.contains('$')) return false;
   // An absent lookup stops expansion at the first matching reference.
   return !stores_detail::ResolveTemplateValue(
       raw_value, [name](std::string_view key) -> std::optional<std::string> {

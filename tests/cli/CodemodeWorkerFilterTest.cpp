@@ -6,6 +6,7 @@
 #include "pike/support/FileUtils.hpp"
 #include "pike/tools/CodemodeWorker.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -25,18 +27,6 @@ namespace {
 using namespace std::chrono_literals;
 using namespace pike::test;
 using namespace pike::test::sse;
-
-#if defined(__SANITIZE_ADDRESS__)
-constexpr bool kAddressSanitizerActive = true;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-constexpr bool kAddressSanitizerActive = true;
-#else
-constexpr bool kAddressSanitizerActive = false;
-#endif
-#else
-constexpr bool kAddressSanitizerActive = false;
-#endif
 
 std::optional<int> ParseInt(std::string_view text) {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
@@ -142,8 +132,8 @@ std::optional<WorkerProcessPair> FindHostedCodemodeWorker() {
 void RunWorker(std::optional<std::string> zone, std::string_view key_name,
                const std::function<void(const WorkerProcessPair&)>& inspect,
                std::string_view expected_time = {},
-               std::string_view extra_headers = "{}") {
-  const ScopedEnv unset_zone{"TZ"};
+               std::string_view extra_headers = "{}",
+               std::string_view mcp = {}) {
   IsolatedCliEnv cli;
   pike::EventLoop loop;
   std::size_t posts = 0;
@@ -176,16 +166,23 @@ void RunWorker(std::optional<std::string> zone, std::string_view key_name,
       cli.Env({"FIXTURE_INPUT=synthetic-key", "WORKER_MARKER=unrelated",
                "PIKE_CODEMODE_SECCOMP=off"});
   if (zone) child_env.emplace_back("TZ=" + *zone);
+  std::vector<std::string> args{
+      "--mode",    "host",       "--no-session", "--no-hooks", "--tools",
+      "+codemode", "--provider", "gw",           "--model",    "gw/m"};
+  if (mcp.empty()) {
+    args.emplace_back("--no-mcp");
+  } else {
+    WriteFile(cli.ConfigDir() + "/mcp.json", mcp);
+  }
   HostTestClient client{loop};
-  REQUIRE(client.SpawnStdio(
-      {"--mode", "host", "--no-session", "--no-mcp", "--no-hooks", "--tools",
-       "+codemode", "--provider", "gw", "--model", "gw/m"},
-      child_env, cli.Root()));
+  REQUIRE(client.SpawnStdio(args, child_env, cli.Root(),
+                            /*inherit_environment=*/false));
   client.SendRequest("init", "initialize", [](pike::json::Writer& w) {
     w.Field("protocol_version", pike::cli::kHostProtocolVersion);
   });
   REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
-  (void)client.WaitEvent("snapshot");
+  const auto snapshot = client.WaitEvent("snapshot");
+  if (!mcp.empty()) CHECK(snapshot.contains("fixture"));
   client.SendRequest("ep", "set_execution_policy", [](pike::json::Writer& w) {
     w.BeginObject("policy");
     w.Field("preset", "approval_required");
@@ -256,7 +253,7 @@ TEST_CASE("Codemode Worker uses only an eligible time zone") {
         },
         "zone=300,240");
   }
-  SUBCASE("TZ names the Gateway credential") {
+  SUBCASE("TZ names the provider credential") {
     RunWorker(
         "UTC0", "TZ",
         [](const auto& pair) { CHECK(WorkerEnvironment(pair).empty()); },
@@ -267,6 +264,19 @@ TEST_CASE("Codemode Worker uses only an eligible time zone") {
         "UTC0", "FIXTURE_INPUT",
         [](const auto& pair) { CHECK(WorkerEnvironment(pair).empty()); },
         SystemOffsets(), R"({"x-fixture":"prefix-${TZ}"})");
+  }
+  SUBCASE("a credential command can read TZ") {
+    RunWorker(
+        "UTC0", "FIXTURE_INPUT",
+        [](const auto& pair) { CHECK(WorkerEnvironment(pair).empty()); },
+        SystemOffsets(), R"({"x-fixture":"!printf %s \"$TZ\""})");
+  }
+  SUBCASE("a configured MCP service references TZ") {
+    RunWorker(
+        "UTC0", "FIXTURE_INPUT",
+        [](const auto& pair) { CHECK(WorkerEnvironment(pair).empty()); },
+        SystemOffsets(), "{}",
+        R"({"mcp_servers":{"fixture":{"url":"http://127.0.0.1:1/mcp","enabled":false,"headers":{"Authorization":"Bearer ${TZ}"}}}})");
   }
   SUBCASE("escaped reference is a literal") {
     RunWorker(
@@ -279,6 +289,7 @@ TEST_CASE("Codemode Worker uses only an eligible time zone") {
   SUBCASE("absent or invalid zone uses system time") {
     for (const auto& zone : std::vector<std::optional<std::string>>{
              std::nullopt, "UTC+4\n", "UTC+4\x7f", std::string(257, 'A')}) {
+      CAPTURE(zone.value_or("absent"));
       RunWorker(
           zone, "FIXTURE_INPUT",
           [](const auto& pair) { CHECK(WorkerEnvironment(pair).empty()); },
@@ -309,12 +320,25 @@ TEST_CASE("Codemode Worker closes inherited descriptors") {
 }
 
 TEST_CASE("Codemode Worker applies process limits before running scripts") {
+  struct RestoreFilesLimit {
+    struct rlimit saved{};
+    ~RestoreFilesLimit() { (void)::setrlimit(RLIMIT_NOFILE, &saved); }
+  } files;
+  REQUIRE(::getrlimit(RLIMIT_NOFILE, &files.saved) == 0);
+  SUBCASE("ordinary launch") {}
+  SUBCASE("tighter inherited soft limit") {
+    auto limit = files.saved;
+    limit.rlim_cur = std::min<rlim_t>(limit.rlim_cur, 48);
+    REQUIRE(::setrlimit(RLIMIT_NOFILE, &limit) == 0);
+  }
   RunWorker(std::nullopt, "FIXTURE_INPUT", [](const auto& pair) {
     const auto limits = pike::ReadFileToString(
         "/proc/" + std::to_string(pair.worker_pid) + "/limits");
     REQUIRE(limits.has_value());
-    const auto check_limit = [&](std::string_view name, std::string_view soft,
-                                 std::string_view hard) {
+    const auto check_limit = [&](std::string_view name, int resource,
+                                 rlim_t cap) {
+      struct rlimit parent{};
+      REQUIRE(::getrlimit(resource, &parent) == 0);
       const auto pos = limits->find(name);
       REQUIRE(pos != std::string::npos);
       std::istringstream line{limits->substr(pos + name.size())};
@@ -322,14 +346,14 @@ TEST_CASE("Codemode Worker applies process limits before running scripts") {
       std::string actual_hard;
       line >> actual_soft >> actual_hard;
       CAPTURE(name);
-      CHECK(actual_soft == soft);
-      CHECK(actual_hard == hard);
+      CHECK(actual_soft == std::to_string(std::min(parent.rlim_cur, cap)));
+      CHECK(actual_hard == std::to_string(std::min(parent.rlim_max, cap)));
     };
-    check_limit("Max core file size", "0", "0");
-    check_limit("Max open files", "64", "64");
+    check_limit("Max core file size", RLIMIT_CORE, 0);
+    check_limit("Max open files", RLIMIT_NOFILE, 64);
     if (!kAddressSanitizerActive) {
-      check_limit("Max processes", "0", "0");
-      check_limit("Max address space", "536870912", "536870912");
+      check_limit("Max processes", RLIMIT_NPROC, 0);
+      check_limit("Max address space", RLIMIT_AS, 536870912);
     }
   });
 }

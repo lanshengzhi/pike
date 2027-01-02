@@ -389,8 +389,9 @@ std::optional<rlim_t> ApplyWorkerHardening() noexcept {
     return std::nullopt;
   }
   if constexpr (!kAddressSanitizerActive) {
+    constexpr rlim_t kMaxWorkerAddressSpace = rlim_t{512} * 1024 * 1024;
     if (!LimitWorkerResource(RLIMIT_NPROC, 0) ||
-        !LimitWorkerResource(RLIMIT_AS, 512U * 1024U * 1024U)) {
+        !LimitWorkerResource(RLIMIT_AS, kMaxWorkerAddressSpace)) {
       return std::nullopt;
     }
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))

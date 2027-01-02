@@ -1986,8 +1986,8 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   std::vector<std::string> pending_namespaces = host.pending_namespaces;
   pike::ProcDriver::SpawnConfig spawn_cfg{};
   spawn_cfg.inherit_environment = false;
-  if (host.worker_time_zone) {
-    spawn_cfg.env_set.emplace_back("TZ", std::move(*host.worker_time_zone));
+  if (const auto& zone = host.worker_time_zone.Value()) {
+    spawn_cfg.env_set.emplace_back("TZ", *zone);
   }
 
   auto session = std::make_shared<RunSession>(

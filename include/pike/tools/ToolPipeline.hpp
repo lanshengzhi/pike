@@ -215,6 +215,22 @@ struct CodemodeConfig {
   std::uint64_t max_output_est_tokens{kDefaultMaxOutputTokens};
 };
 
+// L5 Q295. A present TZ can be empty (UTC) and must fit in 256 bytes
+// without ASCII control characters. An absent value selects the system zone.
+class WorkerTimeZone {
+ public:
+  WorkerTimeZone() = default;
+  explicit WorkerTimeZone(std::string_view value);
+  [[nodiscard]] bool HasValue() const noexcept { return value_.has_value(); }
+  [[nodiscard]] const std::optional<std::string>& Value() const noexcept {
+    return value_;
+  }
+  bool operator==(const WorkerTimeZone&) const = default;
+
+ private:
+  std::optional<std::string> value_{};
+};
+
 struct ToolBatchContext {
   std::optional<BashSessionEnv> bash_session_env{};
   bool supports_image_input{false};
@@ -222,8 +238,7 @@ struct ToolBatchContext {
   std::optional<std::uint32_t> max_image_dimension{};
   std::optional<std::size_t> max_image_base64_bytes{};
   std::map<std::string, std::string> codemode_store{};
-  // The only optional input to the Worker environment. Empty strings mean UTC.
-  std::optional<std::string> worker_time_zone{};
+  WorkerTimeZone worker_time_zone{};
   // A model response can only use names declared in its own request. Local
   // callers without an inference request use the live selection.
   std::optional<std::vector<std::string>> declared_tools{};

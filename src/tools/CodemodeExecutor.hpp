@@ -41,7 +41,7 @@ struct NestedCallHost {
   using NestedCompletionCallback = std::move_only_function<void(HostReply)>;
   using OperatorWaitObserver = std::function<void(bool waiting)>;
 
-  std::optional<std::string> worker_time_zone{};
+  WorkerTimeZone worker_time_zone{};
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
   std::optional<WorkspaceEnvWire> workspace_env{};

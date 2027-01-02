@@ -117,13 +117,15 @@ class HostTestClient {
   HostTestClient& operator=(const HostTestClient&) = delete;
 
   bool SpawnStdio(const std::vector<std::string>& args,
-                  const std::vector<std::string>& env, const std::string& cwd) {
+                  const std::vector<std::string>& env, const std::string& cwd,
+                  bool inherit_environment = true) {
     std::vector<std::string> argv;
     argv.push_back(ResolveHostTestPikeBin());
     argv.insert(argv.end(), args.begin(), args.end());
 
     pike::ProcDriver::SpawnConfig cfg{};
     cfg.working_directory = cwd;
+    cfg.inherit_environment = inherit_environment;
     cfg.stdin_pipe = true;
     cfg.retain_output = false;
     cfg.termination_grace = std::chrono::milliseconds{200};

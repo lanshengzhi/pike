@@ -80,6 +80,14 @@ pike::ai::ToolSchema BuildDynamicSchema(const ImplT& impl,
 
 }  // namespace
 
+WorkerTimeZone::WorkerTimeZone(std::string_view value) {
+  if (value.size() <= 256U && std::ranges::none_of(value, [](unsigned char c) {
+        return c < 0x20U || c == 0x7fU;
+      })) {
+    value_.emplace(value);
+  }
+}
+
 // ---- ToolPipeline::Impl -----------------------------------------------------
 
 ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)

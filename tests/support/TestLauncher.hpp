@@ -13,6 +13,15 @@
 
 namespace pike::test {
 
+#if defined(__SANITIZE_ADDRESS__)
+inline constexpr bool kAddressSanitizerActive = true;
+#elif defined(__has_feature)
+inline constexpr bool kAddressSanitizerActive =
+    __has_feature(address_sanitizer);
+#else
+inline constexpr bool kAddressSanitizerActive = false;
+#endif
+
 // Sibling executable built alongside pike by CMake (see TestLauncher.cpp).
 [[nodiscard]] inline std::string TestLauncherBin() {
   return (std::filesystem::path{PikeBin()}.parent_path() / "pike_test_launcher")
