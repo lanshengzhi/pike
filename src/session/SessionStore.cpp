@@ -34,14 +34,17 @@
 
 namespace pike::session {
 namespace {
-thread_local bool lose_append_acknowledgement = false;
+bool& LoseAppendAcknowledgement() {
+  static thread_local bool lose = false;
+  return lose;
+}
 }  // namespace
 
 internal::ScopedLostAppendAcknowledgement::ScopedLostAppendAcknowledgement()
-    : previous_(std::exchange(lose_append_acknowledgement, true)) {}
+    : previous_(std::exchange(LoseAppendAcknowledgement(), true)) {}
 
 internal::ScopedLostAppendAcknowledgement::~ScopedLostAppendAcknowledgement() {
-  lose_append_acknowledgement = previous_;
+  LoseAppendAcknowledgement() = previous_;
 }
 
 namespace store_detail {
@@ -211,7 +214,7 @@ AppendResult AppendToExistingFile(const std::string& file_path,
   }
   const int closed = fd.Close();
   if (closed != 0 && rollback_error == 0) rollback_error = errno;
-  if (closed == 0 && std::exchange(lose_append_acknowledgement, false)) {
+  if (closed == 0 && std::exchange(LoseAppendAcknowledgement(), false)) {
     rollback_error = EIO;
   }
   if (rollback_error == 0) return {std::move(wrote)};

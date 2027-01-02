@@ -12,6 +12,9 @@ class ScopedLostAppendAcknowledgement {
       delete;
   ScopedLostAppendAcknowledgement& operator=(
       const ScopedLostAppendAcknowledgement&) = delete;
+  ScopedLostAppendAcknowledgement(ScopedLostAppendAcknowledgement&&) = delete;
+  ScopedLostAppendAcknowledgement& operator=(
+      ScopedLostAppendAcknowledgement&&) = delete;
 
  private:
   bool previous_{};
