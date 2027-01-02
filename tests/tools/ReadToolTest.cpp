@@ -76,15 +76,20 @@ std::optional<std::string> CheckPagedBytes(ToolHarness& f,
       if (end == std::string_view::npos) return "missing displayed line";
       const auto row = rendered.substr(0, end);
       rendered.remove_prefix(end + 1);
-      const auto fragment = row.substr(0, row.find(" ... [line truncated"));
-      if (!remaining.starts_with(fragment)) return "changed bytes";
+      const auto expected = remaining.substr(0, remaining.find('\n'));
+      const auto matched = std::ranges::mismatch(row, expected);
+      const auto fragment =
+          row.substr(0, static_cast<std::size_t>(matched.in1 - row.begin()));
       remaining.remove_prefix(fragment.size());
-      if (fragment.size() != row.size()) {
+      if (fragment.size() != expected.size()) {
         if (i + 1 != count) return "page continued after partial line";
+        if (details.GetString("page_stop") != "line_truncated") {
+          return "partial line without a truncation stop";
+        }
         column += static_cast<std::uint64_t>(std::ranges::count_if(
             fragment, [](unsigned char c) { return (c & 0xC0U) != 0x80U; }));
       } else {
-        if (!remaining.starts_with('\n')) return "missing source bytes";
+        if (row != expected) return "changed bytes";
         remaining.remove_prefix(1);
         ++line;
         column = 0;
@@ -171,24 +176,31 @@ TEST_CASE("ReadTool: wrapper and nested reads stop at the first partial line") {
       ToolPipeline::Config{.selection = {.cli_tools = std::vector<std::string>{
                                              "+codemode", "+tool_call"}}}};
   h.Write("pages.txt", std::string(2001, 'x') + "\nlast\n");
-  const auto wrapped = h.Call(
-      "tool_call", R"({"name":"read","arguments":{"path":"pages.txt"}})");
-  REQUIRE(wrapped.success);
-  CheckLacks(wrapped.content, "last\n");
-  CheckHas(wrapped.content, "Continue with offset=1, column_offset=2000.");
-  const auto raw = h.Code("return await tools.read('pages.txt');");
-  REQUIRE(raw.success);
-  CheckLacks(raw.content, "last\n");
-  CheckHas(raw.content, "Continue with offset=1, column_offset=2000.");
-  const auto batch = h.CodeJson(R"JS(
-    const [file] = await tools.read_many(['pages.txt']);
-    return file;
-  )JS");
-  CHECK(batch.GetBool("truncated") == true);
-  CheckUintFields(batch, {{"next_offset", 1U}, {"next_column_offset", 2000U}});
-  const auto& rows = RequireArray(batch, "lines", 1U);
-  REQUIRE(rows[0].AsString() != nullptr);
-  CHECK(*rows[0].AsString() == std::string(2000, 'x'));
+  SUBCASE("tool_call") {
+    const auto wrapped = h.Call(
+        "tool_call", R"({"name":"read","arguments":{"path":"pages.txt"}})");
+    REQUIRE(wrapped.success);
+    CheckLacks(wrapped.content, "last\n");
+    CheckHas(wrapped.content, "offset=1, column_offset=2000");
+  }
+  SUBCASE("raw script text") {
+    const auto raw = h.Code("return await tools.read('pages.txt');");
+    REQUIRE(raw.success);
+    CheckLacks(raw.content, "last\n");
+    CheckHas(raw.content, "offset=1, column_offset=2000");
+  }
+  SUBCASE("read_many") {
+    const auto batch = h.CodeJson(R"JS(
+      const [file] = await tools.read_many(['pages.txt']);
+      return file;
+    )JS");
+    CHECK(batch.GetBool("truncated") == true);
+    CheckUintFields(batch,
+                    {{"next_offset", 1U}, {"next_column_offset", 2000U}});
+    const auto& rows = RequireArray(batch, "lines", 1U);
+    REQUIRE(rows[0].AsString() != nullptr);
+    CHECK(*rows[0].AsString() == std::string(2000, 'x'));
+  }
 }
 
 TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {

@@ -1669,8 +1669,6 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
           idx -= unit;
           if (idx >= unit && ReadUnit(chunk, idx - unit, tc.encoding) == '\r') {
             idx -= unit;
-          } else if (idx == 0U) {
-            next_starts_lf = true;
           }
         } else if (last == '\r') {
           idx -= unit;
@@ -1713,6 +1711,10 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
   return std::unexpected(InvalidArgument{
       .detail =
           "incomplete reverse scan: could not locate the requested line"});
+}
+
+InvalidArgument ColumnOutsideLine() {
+  return {.detail = "column_offset exceeds the length of the requested line"};
 }
 
 struct ProjectionState {
@@ -2066,10 +2068,7 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
     if (!res.has_value()) return std::unexpected(std::move(res.error()));
   }
 
-  if (st.column_skip > 0U) {
-    return std::unexpected(InvalidArgument{
-        .detail = "column_offset exceeds the length of the requested line"});
-  }
+  if (st.column_skip > 0U) return std::unexpected(ColumnOutsideLine());
   st.proj.lossy = st.decode.lossy;
   st.proj.page_hash = st.hasher.Finalize();
   st.proj.total_lines = known_total;
@@ -2115,10 +2114,7 @@ std::expected<TextProjection, ReadError> RunForwardProjection(
     if (file_offset > peek.size() || !st.stop_scanning) stop_pos = *res;
   }
 
-  if (st.column_skip > 0U) {
-    return std::unexpected(InvalidArgument{
-        .detail = "column_offset exceeds the length of the requested line"});
-  }
+  if (st.column_skip > 0U) return std::unexpected(ColumnOutsideLine());
   st.proj.lossy = st.decode.lossy;
   st.proj.page_hash = st.hasher.Finalize();
   if (!st.stop_scanning) {
@@ -2173,10 +2169,7 @@ std::expected<TextProjection, ReadError> ProjectText(
         InvalidArgument{.detail = "read budget limits must be >= 1"});
   }
   if (initial_peek.empty()) {
-    if (req.column_offset > 0U) {
-      return std::unexpected(InvalidArgument{
-          .detail = "column_offset exceeds the length of the requested line"});
-    }
+    if (req.column_offset > 0U) return std::unexpected(ColumnOutsideLine());
     return MakeEmptyProjection(text_class.encoding, req.offset);
   }
   const FileIdentity& id = source.initial_identity;
