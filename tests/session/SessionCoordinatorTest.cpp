@@ -1453,7 +1453,7 @@ TEST_CASE(
   const std::string turn1_last_cursor = coord->Snapshot().active_cursor;
   REQUIRE_FALSE(turn1_id.empty());
 
-  // Mutate branch-scoped state before Turn 2: name, model, thinking.
+  // Rename the Session and change branch-scoped model and thinking choices.
   REQUIRE(coord->Submit(SessionCommand{SetSessionName{.name = "Branch Two"}})
               .has_value());
   REQUIRE(coord->Submit(SessionCommand{SwitchModel{.model = "mock-model-b"}})
@@ -1481,13 +1481,14 @@ TEST_CASE(
   CHECK(switched_patch->active_cursor == turn1_last_cursor);
   CHECK(switched_patch->model == std::optional<std::string>{"mock-model-a"});
   CHECK(switched_patch->thinking_level == std::optional<std::string>{"low"});
-  CHECK(switched_patch->session_name == std::optional<std::string>{""});
+  CHECK(switched_patch->session_name ==
+        std::optional<std::string>{"Branch Two"});
 
   const auto& snap = coord->Snapshot();
   CHECK(snap.active_cursor == turn1_last_cursor);
   CHECK(snap.model == "mock-model-a");
   CHECK(snap.thinking_level == "low");
-  CHECK(snap.session_name.empty());
+  CHECK(snap.session_name == "Branch Two");
 
   // Next turn verifies ScriptStore was replayed from Turn 1 ('from_turn_1')
   // and write tool executes cleanly.

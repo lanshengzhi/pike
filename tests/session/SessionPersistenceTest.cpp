@@ -685,9 +685,7 @@ TEST_CASE(
     push("rcd1", RuntimeContextDeltaRecord{.kind = "skill",
                                            .content = "post-compaction delta",
                                            .timestamp_ms = 1700000090000});
-    // Off-lineage rename recorded later in file order must NOT overwrite the
-    // active branch's session_name ("initial-title") while keeping a_after as
-    // the active branch leaf.
+    // The latest rename applies across branches while a_after stays active.
     body += EncodeSessionEntryJson("si_off", "off_delta",
                                    "2026-01-01T00:02:00.000Z",
                                    SessionInfoRecord{"lazy-title"}) +
@@ -715,7 +713,7 @@ TEST_CASE(
     const auto& lazy_snap = loaded->Snapshot();
     CHECK(lazy_snap.has_deferred_prefix);
     CHECK(lazy_snap.records.size() < 24U);
-    CHECK(lazy_snap.session_name == "initial-title");
+    CHECK(lazy_snap.session_name == "lazy-title");
     CHECK(lazy_snap.provider == "anthropic");
     CHECK(lazy_snap.model == "claude-sonnet-4");
     // The change record outranks the level a later assistant turn ran at.
@@ -791,7 +789,7 @@ TEST_CASE(
     CHECK(full_snap.records.size() == total_records + appended_count);
     CHECK(full_snap.active_cursor == leaf_after_prompt);
     CHECK(full_snap.records.front().id == "off_delta");
-    CHECK(full_snap.session_name == "initial-title");
+    CHECK(full_snap.session_name == "lazy-title");
     REQUIRE(full_snap.labels.size() == 1U);
     CHECK(full_snap.labels[0].label == "genesis-mark");
 
@@ -1500,7 +1498,7 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
   }
 
   SUBCASE(
-      "branch-scoped session_name, deferred compaction_count, and null "
+      "session-wide name, deferred compaction_count, and null "
       "pre-genesis BranchHeadRecord durability") {
     CreateDirectories(sdir.path());
     const std::string path = sdir.path() + "/branch-replay-durability.jsonl";
@@ -1599,9 +1597,19 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     const auto& lazy_snap = loaded->Snapshot();
     CHECK(lazy_snap.has_deferred_prefix);
     CHECK(lazy_snap.active_cursor == "a_main");
-    // SessionName must come from active lineage ("Root Name"), NOT the
-    // abandoned sibling branch ("Side Name").
-    CHECK(lazy_snap.session_name == "Root Name");
+    CHECK(lazy_snap.session_name == "Side Name");
+    const auto listed = ListPersistedSessions(sdir.path(), ws.Path());
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 1U);
+    CHECK(listed->front().name == lazy_snap.session_name);
+    CHECK(listed->front().title == lazy_snap.session_name);
+    const auto hits =
+        SearchPersistedSessions("main", false, 10, ws.Path(), sdir.path());
+    REQUIRE(hits.has_value());
+    REQUIRE_FALSE(hits->empty());
+    for (const auto& hit : *hits) {
+      CHECK(hit.title == lazy_snap.session_name);
+    }
     // Both compactions on the active lineage must be counted even before full
     // hydration.
     CHECK(lazy_snap.recovery.compaction_count == 2U);
@@ -1610,16 +1618,15 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
     REQUIRE(loaded->Submit(SessionCommand{SwitchBranch{.record_id = "a0"}})
                 .has_value());
     CHECK(loaded->Snapshot().active_cursor == "a0");
-    CHECK(loaded->Snapshot().session_name == "Root Name");
+    CHECK(loaded->Snapshot().session_name == "Side Name");
     CHECK(loaded->Snapshot().recovery.compaction_count == 0U);
 
-    // Switch to null (thread_start before Session Genesis), close, and reopen:
-    // active_cursor stays empty, has_committed_genesis is false, session_name
-    // is empty, and the next turn freezes a fresh SessionGenesisRecord.
+    // Returning to root preserves the name and lets the next turn freeze a
+    // fresh SessionGenesisRecord.
     REQUIRE(loaded->Submit(SessionCommand{SwitchBranch{}}).has_value());
     CHECK(loaded->Snapshot().active_cursor.empty());
     CHECK_FALSE(loaded->Snapshot().has_committed_genesis);
-    CHECK(loaded->Snapshot().session_name.empty());
+    CHECK(loaded->Snapshot().session_name == "Side Name");
     loaded.reset();
 
     auto rt2 = ModelRuntime::CreateMock(
@@ -1629,7 +1636,7 @@ TEST_CASE("JSONL v4: durable turn_id, branch_head, and AdvisoryFileLock") {
                                        {.model = "mock-model"});
     CHECK(reopened->Snapshot().active_cursor.empty());
     CHECK_FALSE(reopened->Snapshot().has_committed_genesis);
-    CHECK(reopened->Snapshot().session_name.empty());
+    CHECK(reopened->Snapshot().session_name == "Side Name");
     CHECK(reopened->Snapshot().recovery.compaction_count == 0U);
 
     REQUIRE(

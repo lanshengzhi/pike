@@ -70,8 +70,7 @@ Op Generate(Rng& rng) {
           .target = rng.Below(16)};
 }
 
-// Each session is a tree with a branch head. Records are named by their text;
-// a rename is a node too, so the name is whatever the active branch last said.
+// A rename is a node in the tree and sets the name for the entire session.
 struct Session {
   struct Node {
     std::string parent{};  // Empty at the root.
@@ -81,6 +80,7 @@ struct Session {
   };
   std::map<std::string, Node> nodes{};
   std::vector<std::string> order{};
+  std::string name{};
   std::string head{};
   std::string locator{};
   std::string file{};  // Bytes on disk when it was last left.
@@ -97,18 +97,15 @@ struct Session {
     std::erase_if(out, [&](const auto& t) { return nodes.at(t).rename; });
     return out;
   }
-  std::string Name() const {
-    std::string name;
-    for (const auto& text : Path(head)) {
-      if (nodes.at(text).rename) name = text;
-    }
-    return name;
-  }
   Session ForkAt(const std::string& leaf) const {
     Session fork;
     for (const auto& text : Path(leaf)) {
       fork.nodes[text] = nodes.at(text);
-      if (!nodes.at(text).rename) fork.order.push_back(text);
+      if (nodes.at(text).rename) {
+        fork.name = text;
+      } else {
+        fork.order.push_back(text);
+      }
     }
     fork.head = leaf;
     return fork;
@@ -172,9 +169,9 @@ std::optional<std::string> Differs(const ReadModelBase& snapshot,
       return "label of " + text + " is '" + label + "'";
     }
   }
-  if (snapshot.session_name != model.Name()) {
+  if (snapshot.session_name != model.name) {
     return "session name is '" + snapshot.session_name + "', expected '" +
-           model.Name() + "'";
+           model.name + "'";
   }
   return std::nullopt;
 }
@@ -325,6 +322,7 @@ class Run {
         const std::string name = "s" + std::to_string(++records_);
         if (auto f = Submit(SetSessionName{name})) return f;
         s.nodes[name] = {.parent = s.head, .rename = true};
+        s.name = name;
         s.head = name;
         break;
       }
@@ -360,22 +358,29 @@ TEST_CASE(
   EventLoop loop;
   test::TempDir workspace;
   tools::ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
-  pike::test::property::Check(
-      Property<Op>{.generate = Generate,
-                   .run =
-                       [&](const std::vector<Op>& ops) {
-                         return Run{loop, pipeline}.Apply(ops);
-                       },
-                   .print = Print,
-                   .simplify =
-                       [](const Op& op) {
-                         std::vector<Op> out;
-                         for (std::uint32_t t = 0; t < op.target; ++t) {
-                           out.push_back({.kind = op.kind, .target = t});
-                         }
-                         return out;
-                       }},
-      {.runs = 100, .max_ops = 25});
+  const Property<Op> property{
+      .generate = Generate,
+      .run =
+          [&](const std::vector<Op>& ops) {
+            return Run{loop, pipeline}.Apply(ops);
+          },
+      .print = Print,
+      .simplify =
+          [](const Op& op) {
+            std::vector<Op> out;
+            for (std::uint32_t t = 0; t < op.target; ++t) {
+              out.push_back({.kind = op.kind, .target = t});
+            }
+            return out;
+          }};
+  pike::test::property::Check(property, {.runs = 100, .max_ops = 25});
+  pike::test::property::CheckExhaustive(
+      property,
+      {{.kind = Op::Kind::kRename},
+       {.kind = Op::Kind::kRewind},
+       {.kind = Op::Kind::kRewind, .target = 1},
+       {.kind = Op::Kind::kReload}},
+      {.depth = 3}, {{.kind = Op::Kind::kAppend}});
 }
 
 }  // namespace session_store_property

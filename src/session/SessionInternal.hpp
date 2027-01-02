@@ -75,6 +75,7 @@ struct DeferredLineRef {
 
 struct DeferredPrefixIndex {
   std::vector<DeferredLineRef> entries{};
+  std::vector<std::string> turn_ids{};
 };
 
 // Folds history records, newest first, into what their branch recorded.
@@ -356,6 +357,9 @@ class ConversationHistory {
     return store_ != nullptr && store_->is_persisted();
   }
   [[nodiscard]] std::string SessionName() const;
+  [[nodiscard]] const std::vector<std::string>& deferred_turn_ids() const {
+    return deferred_index_.turn_ids;
+  }
   [[nodiscard]] const std::unordered_map<std::string,
                                          std::pair<std::string, std::string>>&
   ResolvedLabels() const noexcept {
@@ -707,7 +711,6 @@ struct SessionCoordinator::Impl {
       bool backward);
   Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel();
   Result<void> EnsureFullHistoryLoaded();
-  Result<bool> HasTurnOnActiveBranch(std::string_view turn_id);
   Result<SessionCoordinator::InjectHistoryResult> SubmitInjectHistory(
       const pike::session::InjectHistory& command);
   Result<void> Submit(const SessionCommand& command);

@@ -1184,8 +1184,7 @@ TEST_CASE(
   REQUIRE_FALSE(turn1_cursor.empty());
   REQUIRE_FALSE(locator.empty());
 
-  // Run Turn 2, then mutate branch-scoped state (session_name)
-  // on the future branch.
+  // Rename the Session on the second branch (L2 Q42).
   client.SendRequest("p2", "submit_prompt",
                      [](json::Writer& w) { w.Field("prompt", "turn 2"); });
   REQUIRE(ParseJson(client.WaitResponse("p2")).GetBool("success") == true);
@@ -1218,14 +1217,14 @@ TEST_CASE(
   }
   REQUIRE(bs_patch.has_value());
   CHECK(bs_patch->GetString("active_cursor") == turn1_cursor);
-  CHECK(bs_patch->GetString("session_name") == "");
+  CHECK(bs_patch->GetString("session_name") == "Future Branch");
   CHECK(bs_patch->GetUint64("compaction_count") == 0U);
 
   client.SendRequest("snap2", "get_snapshot");
   const auto snap2 =
       JsonPath(ParseJson(client.WaitResponse("snap2")), "data", "snapshot");
   CHECK(snap2.GetString("active_cursor") == turn1_cursor);
-  CHECK(snap2.GetString("session_name") == "");
+  CHECK(snap2.GetString("session_name") == "Future Branch");
 
   // Roll back to explicit null (thread_start before Session Genesis).
   client.SendRequest("rb0", "switch_branch",
@@ -1256,7 +1255,7 @@ TEST_CASE(
       RequireField(ParseJson(client2.WaitEvent("snapshot")), "snapshot");
   CHECK(snap_reopen.GetString("active_cursor") == "");
   CHECK(snap_reopen.GetBool("has_committed_genesis") == false);
-  CHECK(snap_reopen.GetString("session_name") == "");
+  CHECK(snap_reopen.GetString("session_name") == "Future Branch");
 
   client2.SendRequest("p_fresh", "submit_prompt", [](json::Writer& w) {
     w.Field("prompt", "fresh start after null rollback");
@@ -1268,6 +1267,7 @@ TEST_CASE(
   const auto snap_fresh = JsonPath(
       ParseJson(client2.WaitResponse("snap_fresh")), "data", "snapshot");
   CHECK(snap_fresh.GetBool("has_committed_genesis") == true);
+  CHECK(snap_fresh.GetString("session_name") == "Future Branch");
   client2.Close();
 }
 

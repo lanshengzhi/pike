@@ -51,7 +51,6 @@
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -845,21 +844,6 @@ void WriteReadLabel(pike::json::Writer& w, const pike::session::ReadLabel& l) {
   w.EndObject();
 }
 
-void WriteRetainedTurnIds(pike::json::Writer& w,
-                          const pike::session::ReadModelBase& snap) {
-  w.BeginArray("retained_turn_ids");
-  std::unordered_set<std::string_view> seen;
-  for (const pike::session::ReadRecord* rec :
-       pike::session::ActiveLineageRecords(snap)) {
-    if (rec != nullptr && rec->turn_id.has_value() && !rec->turn_id->empty()) {
-      if (seen.insert(*rec->turn_id).second) {
-        w.Elem(*rec->turn_id);
-      }
-    }
-  }
-  w.EndArray();
-}
-
 void WriteReadModelSnapshot(pike::json::Writer& w,
                             const pike::session::ReadModelBase& snap,
                             pike::frontend::HistoryProjection projection) {
@@ -887,7 +871,9 @@ void WriteReadModelSnapshot(pike::json::Writer& w,
   w.Field("status", SessionStatusName(snap.status));
   w.Field("active_cursor", snap.active_cursor);
   w.Field("record_count", snap.records.size());
-  WriteRetainedTurnIds(w, snap);
+  w.BeginArray("retained_turn_ids");
+  for (const auto id : pike::session::RetainedTurnIds(snap)) w.Elem(id);
+  w.EndArray();
   w.Field("unsupported_record_count", snap.unsupported_record_count);
   w.Field("has_deferred_prefix", snap.has_deferred_prefix);
   w.Field("has_committed_genesis", snap.has_committed_genesis);

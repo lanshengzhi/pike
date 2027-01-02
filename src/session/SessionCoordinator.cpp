@@ -335,6 +335,7 @@ ReadModelBase BuildInitialReadModel(
   base.records = ProjectRecords(history);
   base.unsupported_record_count = history.unsupported_record_count();
   base.has_deferred_prefix = history.has_deferred_prefix();
+  base.deferred_turn_ids = history.deferred_turn_ids();
   base.has_committed_genesis = prefix.HasGenesis();
   base.labels = ProjectLabels(history);
   const std::vector<std::string> initial_disabled_skills =
@@ -2383,6 +2384,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .records = std::move(next_records),
       .unsupported_record_count = history.unsupported_record_count(),
       .has_deferred_prefix = history.has_deferred_prefix(),
+      .deferred_turn_ids = history.deferred_turn_ids(),
       .labels = coord_detail::ProjectLabels(history),
       .forked_editor_text = std::move(forked_editor_text),
       .context_occupancy = std::move(next_occ),
@@ -2427,26 +2429,6 @@ Result<void> SessionCoordinator::Impl::EnsureFullHistoryLoaded() {
       .labels = coord_detail::ProjectLabels(history),
   });
   return Ok();
-}
-
-Result<bool> SessionCoordinator::Impl::HasTurnOnActiveBranch(
-    std::string_view turn_id) {
-  if (turn_id.empty()) {
-    return false;
-  }
-  if (ActiveBranchHasTurn(broker.State(), turn_id)) {
-    return true;
-  }
-  if (!history.has_deferred_prefix()) {
-    return false;
-  }
-  const auto weak = lifetime.Weak();
-  const std::string target{turn_id};
-  PIKE_TRY(EnsureFullHistoryLoaded());
-  if (!weak.Alive()) {
-    return false;
-  }
-  return ActiveBranchHasTurn(broker.State(), target);
 }
 
 Result<SessionCoordinator::InjectHistoryResult>
@@ -4025,7 +4007,7 @@ Result<void> SessionCoordinator::EnsureFullHistoryLoaded() {
 Result<bool> SessionCoordinator::HasTurnOnActiveBranch(
     std::string_view turn_id) {
   const pike::EventLoop::CallFrame frame{impl_->loop};
-  return impl_->HasTurnOnActiveBranch(turn_id);
+  return ActiveBranchHasTurn(Snapshot(), turn_id);
 }
 Result<SessionCoordinator::InjectHistoryResult>
 SessionCoordinator::InjectHistory(const session::InjectHistory& command) {

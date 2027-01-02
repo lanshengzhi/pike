@@ -902,8 +902,8 @@ TEST_CASE("PromptRun: prompt_dropped and active-branch turn_id lookup") {
   }
 
   SUBCASE(
-      "active-branch turn_id lookup distinguishes off-branch and hydrates "
-      "deferred prefix") {
+      "active-branch turn_id lookup distinguishes off-branch turns from "
+      "turns in the deferred prefix") {
     TempSessionDir sdir;
     SessionCoordinator::Config cfg{.model = "mock-model"};
     cfg.compaction.keep_recent_tokens = 1;
@@ -975,7 +975,8 @@ TEST_CASE("PromptRun: prompt_dropped and active-branch turn_id lookup") {
     auto reopened = OpenDurableSession(
         loop, rt2, pipe, SessionOpenSpec::Open(locator, sdir.path()), cfg);
     REQUIRE(reopened->Snapshot().has_deferred_prefix);
-    CHECK_FALSE(ActiveBranchHasTurn(reopened->Snapshot(), t_mid));
+    CHECK(ActiveBranchHasTurn(reopened->Snapshot(), t_mid));
+    CHECK_FALSE(ActiveBranchHasTurn(reopened->Snapshot(), t2));
 
     // Fast path for post-compaction turn does not hydrate deferred prefix.
     const auto has_post = reopened->HasTurnOnActiveBranch(t_post);
@@ -983,10 +984,15 @@ TEST_CASE("PromptRun: prompt_dropped and active-branch turn_id lookup") {
     CHECK(*has_post);
     CHECK(reopened->Snapshot().has_deferred_prefix);
 
-    // Pre-compaction turn hydrates on demand and resolves accurately.
+    // The retained ID answers the lookup while the old records stay deferred.
     const auto has_mid = reopened->HasTurnOnActiveBranch(t_mid);
     REQUIRE(has_mid.has_value());
     CHECK(*has_mid);
+    CHECK(reopened->Snapshot().has_deferred_prefix);
+    CHECK_FALSE(reopened->HasTurnOnActiveBranch(t2).value_or(true));
+    CHECK(reopened->Snapshot().has_deferred_prefix);
+
+    REQUIRE(reopened->EnsureFullHistoryLoaded().has_value());
     CHECK_FALSE(reopened->Snapshot().has_deferred_prefix);
 
     // Off-branch turn remains false even after full hydration.
