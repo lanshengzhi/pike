@@ -292,7 +292,7 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken btok, int width,
 std::string BuildBottomBorder(const Theme& theme, ThemeToken btok, int width,
                               int hidden_below, std::string_view status_msg) {
   if (width <= 0) return {};
-  const std::string clean = OneLine(status_msg);
+  const std::string clean = SanitizeUntrustedOneLine(status_msg);
   if (clean.empty()) return IdleBorder(theme, btok, "↓", hidden_below, width);
   auto try_fit = [&](int max_w, int hidden) -> std::string {
     const std::string fit = TruncateToWidth(clean, max_w, "...");
@@ -2397,15 +2397,17 @@ std::string TuiController::FormatPendingImageChips() const {
     std::string chip;
     if (mime == "application/pdf") {
       chip = "[pdf #" + std::to_string(i + 1) +
-             (att.filename && !att.filename->empty() ? (" " + *att.filename)
-                                                     : std::string{}) +
+             (att.filename && !att.filename->empty()
+                  ? (" " + SanitizeUntrustedOneLine(*att.filename))
+                  : std::string{}) +
              "]";
     } else {
       const std::string fmt = mime.starts_with("image/")
                                   ? std::string{mime.substr(6)}
                               : mime.empty() ? "image"
                                              : std::string{mime};
-      chip = "[image #" + std::to_string(i + 1) + " " + fmt;
+      chip = "[image #" + std::to_string(i + 1) + " " +
+             SanitizeUntrustedOneLine(fmt);
       if (i < pending_image_meta_.size()) {
         const auto& m = pending_image_meta_[i];
         if (m.width > 0 && m.height > 0) {
@@ -2560,9 +2562,8 @@ void TuiController::AppendQueuedPrompts(std::vector<std::string>& dock,
                                        : " Follow-up: ";
       dock.push_back(theme_.Fg(
           ThemeToken::kDim,
-          TruncateToWidth(
-              std::string{pfx} + OneLine(StripTerminalControls(qp.text)),
-              width)));
+          TruncateToWidth(std::string{pfx} + SanitizeUntrustedOneLine(qp.text),
+                          width)));
     }
   }
   dock.push_back(theme_.Fg(
@@ -2649,7 +2650,8 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
     const auto& line = layout.lines[static_cast<std::size_t>(idx)];
     std::string row = lpad;
     if (static_cast<std::size_t>(idx) == layout.cursor_line) {
-      const std::string before = text.substr(line.begin, caret - line.begin);
+      const std::string before =
+          SanitizeDraftOutput(text.substr(line.begin, caret - line.begin));
       row += before;
       cursor_out = {.visible = true,
                     .row = static_cast<int>(dock.size()),
@@ -2660,10 +2662,13 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
         next = NextGrapheme(text, caret).end;
         at = text.substr(caret, next - caret);
       }
-      row += caps_.hardware_cursor ? at : theme_.Inverse(at);
-      if (next < line.end) row += text.substr(next, line.end - next);
+      const auto shown = SanitizeDraftOutput(at);
+      row += caps_.hardware_cursor ? shown : theme_.Inverse(shown);
+      if (next < line.end)
+        row += SanitizeDraftOutput(text.substr(next, line.end - next));
     } else {
-      row += text.substr(line.begin, line.end - line.begin);
+      row +=
+          SanitizeDraftOutput(text.substr(line.begin, line.end - line.begin));
     }
     dock.push_back(std::move(row));
   }
@@ -2681,7 +2686,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
 std::vector<std::string> TuiController::BuildFooterLines(int width) const {
   width = std::max(1, width);
   const std::string eff_cwd = EffectiveCwd();
-  std::string l1 = eff_cwd.empty() ? "" : ShortenHomePath(eff_cwd);
+  std::string l1 = SanitizeUntrustedOneLine(ShortenHomePath(eff_cwd));
   // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
   // track optionals across repeated member calls (git_watcher_->Branch()).
   const auto branch = git_watcher_ ? git_watcher_->Branch() : std::nullopt;
@@ -2762,9 +2767,11 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
                                         : CurrentProviderName();
   const int lw = VisibleWidth(left), min_pad = lw > 0 ? 2 : 0;
   if (multi_prov && !cur_prov.empty()) {
-    const std::string wp = "(" + std::string{cur_prov} + ") " + right;
+    const std::string wp =
+        "(" + SanitizeUntrustedOneLine(cur_prov) + ") " + right;
     if (lw + min_pad + VisibleWidth(wp) <= width) right = wp;
   }
+  right = SanitizeUntrustedOneLine(right);
   std::string line2 = left;
   if (const int rw = VisibleWidth(right); lw + min_pad + rw <= width) {
     line2 += std::string(static_cast<std::size_t>(std::max(0, width - lw - rw)),

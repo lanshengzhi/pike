@@ -483,8 +483,10 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
       }
     }
 
+    // An unsettled promise is a script error with a stall diagnostic.
     CheckStop(h.Code("await new Promise(() => {});"),
-              ErrorCode::kToolExecutionFailed, "stalled");
+              ErrorCode::kToolExecutionFailed, "script_error",
+              {"Script stalled"});
     for (std::string_view code :
          {"while (true) {}", "while (true) { await null; }"}) {
       CAPTURE(code);
@@ -1144,7 +1146,7 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
       for (const auto& c : std::vector<StopCase>{
                {"script_error", "throw new Error('boom-after-write');",
                 "script_error", ErrorCode::kToolExecutionFailed},
-               {"stalled", "await new Promise(()=>{});", "stalled",
+               {"stalled", "await new Promise(()=>{});", "script_error",
                 ErrorCode::kToolExecutionFailed},
                {"memory_limit", "const b=new Uint8Array(16*1024*1024);",
                 "memory_limit", ErrorCode::kToolExecutionFailed},
@@ -1480,7 +1482,7 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     CHECK(p == nullptr);
   }
 
-  SUBCASE("Codemode 2.0: batch/parallel helpers and warm worker isolation") {
+  SUBCASE("Codemode 2.0: batch/parallel helpers and Worker isolation") {
     ToolHarness h;
     for (int i = 0; i < 6; ++i) {
       h.Write("f" + std::to_string(i) + ".txt", "value-" + std::to_string(i));
@@ -1499,8 +1501,7 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     CheckHas(r1.content,
              "0:value-0,1:value-1,2:value-2,3:value-3,4:value-4,5:value-5");
 
-    // Second call reuses the warm worker; verifies parallel() and zero state
-    // leak (local variables / globals do not bleed across scripts).
+    // A fresh Worker runs parallel() with isolated script globals.
     const auto r2 = h.Code(
         "const vals = await parallel(["
         "  () => tools.read({path: 'f0.txt', structured: true}).then(r => "
@@ -1514,7 +1515,7 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
     REQUIRE(r2.success);
     CheckHas(r2.content, "value-0|value-5|literal|names=undefined");
 
-    // Third call after a script error still runs cleanly on the warm worker.
+    // A script error leaves the next script free to run.
     const auto r3 =
         h.Code("throw new Error('expected-script-err');", "cm_err_3");
     CheckStop(r3, ErrorCode::kToolExecutionFailed, "script_error",
@@ -1556,7 +1557,7 @@ TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
 
   SUBCASE(
       "intra-script deep clone, initial_store, null vs undefined delete, "
-      "exit(), and warm worker isolation") {
+      "exit(), and Worker isolation") {
     ToolHarness h;
     ToolBatchContext ctx{};
     ctx.codemode_store = {
@@ -1607,7 +1608,7 @@ TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
           std::optional<std::string>{"null"});
     CHECK_FALSE(r1.codemode_store_writes.at("to_delete").has_value());
 
-    // Warm worker reuse without initial_store must NOT leak previous keys.
+    // A script without initial_store starts with no previous keys.
     const auto r_iso = h.Code(
         "return {existing: load('existing') === undefined, "
         "nullVal: load('null_val') === undefined};",
@@ -1755,7 +1756,8 @@ TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
 
     const auto r_stall =
         h.Code("store('x', 1); await new Promise(() => {});", "cm_s_stall");
-    CheckStop(r_stall, ErrorCode::kToolExecutionFailed, "stalled");
+    CheckStop(r_stall, ErrorCode::kToolExecutionFailed, "script_error",
+              {"Script stalled"});
     CHECK(r_stall.codemode_store_writes.empty());
 
     const auto r_oom =
@@ -1985,9 +1987,7 @@ TEST_CASE("Codemode default limits allow high fan-out and long timeouts") {
   CHECK(long_det.GetBool("timeout_clamped") == false);
 
   // Early Promise.all rejection while many nested tool results are still
-  // arriving must report kScriptError (never clobbering it with kWorkerFailed /
-  // "invalid start frame" on warm-worker loop reuse), and the next script must
-  // run cleanly.
+  // arriving must report kScriptError and the next script must run cleanly.
   const auto fanout_err = h.Code(
       "await Promise.all(Array.from({length: 60}, (_, i) => "
       "tools.read({path: `missing_dir/file_${i}.hpp`})));"

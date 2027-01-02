@@ -670,6 +670,38 @@
     return batchFn(tasks, (task) => (typeof task === "function" ? task() : task), concurrency);
   });
 
+  // JSON.stringify drops unsupported object fields and substitutes null for
+  // invalid array entries. Reject those values before changing the Store.
+  function checkStoreValue(value, ancestors, depth) {
+    if (value === null || typeof value === "string" || typeof value === "boolean") return;
+    if (typeof value === "number" && NumberCtor.isFinite(value) &&
+        (!NumberCtor.isInteger(value) || NumberCtor.isSafeInteger(value))) return;
+    if (typeof value !== "object" || depth >= 64 || ancestors.has(value)) {
+      throw new TypeErrorCtor("invalid Script Store value");
+    }
+    const array = ArrayCtor.isArray(value);
+    const proto = getPrototypeOf(value);
+    if (array ? proto !== ArrayCtor.prototype : proto !== Object.prototype && proto !== null) {
+      throw new TypeErrorCtor("expected a plain object or array");
+    }
+    const keys = ReflectObj.ownKeys(value);
+    if (array && keys.length !== value.length + 1) {
+      throw new TypeErrorCtor("expected a dense array");
+    }
+    ancestors.add(value);
+    for (const key of keys) {
+      if (array && key === "length") continue;
+      const field = getOwnPropertyDescriptor(value, key);
+      if (typeof key !== "string" || !field.enumerable || !hasOwn(field, "value") ||
+          (array && (StringCtor(NumberCtor(key)) !== key || !NumberCtor.isInteger(NumberCtor(key)) ||
+                     NumberCtor(key) < 0 || NumberCtor(key) >= value.length))) {
+        throw new TypeErrorCtor("invalid Script Store property");
+      }
+      checkStoreValue(field.value, ancestors, depth + 1);
+    }
+    ancestors.delete(value);
+  }
+
   const storeFn = freeze(function store(key, value) {
     if (typeof key !== "string" || key.length === 0) {
       throw new TypeErrorCtor("store() key must be a non-empty string");
@@ -680,6 +712,7 @@
     }
     let json;
     try {
+      checkStoreValue(value, new SetCtor(), 0);
       json = stringify(value);
     } catch (err) {
       throw new TypeErrorCtor("store(" + stringify(key) + ") value is not JSON-serializable: " + formatValue(err, false));

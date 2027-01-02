@@ -295,90 +295,20 @@ pike::Result<LoadedAttachments> LoadAndValidateAttachments(
   return out;
 }
 
-std::optional<std::string> TryParseCanonicalJson(std::string_view text) {
-  const auto trimmed = pike::TrimAscii(text);
-  if (trimmed.empty()) {
-    return std::nullopt;
-  }
-  const auto doc = pike::json::ParseDoc(trimmed);
+// Strict structured Generate result syntax (L1 §3, final reconciliation Q57):
+// exactly one complete JSON value of any JSON type, surrounded only by RFC 8259
+// JSON whitespace (space, HTAB, LF, CR). ParseDoc skips only those four bytes
+// and rejects trailing content; do not TrimAscii here because TrimAscii also
+// strips non-JSON \f and \v. Full schema conformance belongs to the caller.
+pike::Result<std::string> ParseSingleJsonValue(std::string_view raw) {
+  const auto doc = pike::json::ParseDoc(raw);
   if (!doc.has_value()) {
-    return std::nullopt;
+    return pike::Fail(
+        pike::ErrorCode::kParseError,
+        "Model response for output_schema must be exactly one complete JSON "
+        "value surrounded only by JSON whitespace");
   }
   return doc->Root().AsRawJson();
-}
-
-std::optional<std::string> ExtractOutermostJsonSpan(std::string_view text,
-                                                    char open_ch,
-                                                    char close_ch) {
-  for (std::size_t start = text.find(open_ch); start != std::string_view::npos;
-       start = text.find(open_ch, start + 1U)) {
-    std::size_t depth = 0U;
-    bool in_str = false;
-    bool escaped = false;
-    for (std::size_t i = start; i < text.size(); ++i) {
-      const char ch = text[i];
-      if (in_str) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch == '\\') {
-          escaped = true;
-        } else if (ch == '"') {
-          in_str = false;
-        }
-        continue;
-      }
-      if (ch == '"') {
-        in_str = true;
-      } else if (ch == open_ch) {
-        ++depth;
-      } else if (ch == close_ch) {
-        if (depth == 0U) {
-          break;
-        }
-        --depth;
-        if (depth == 0U) {
-          if (auto parsed =
-                  TryParseCanonicalJson(text.substr(start, i - start + 1U))) {
-            return parsed;
-          }
-          break;
-        }
-      }
-    }
-  }
-  return std::nullopt;
-}
-
-pike::Result<std::string> ExtractAndValidateJsonReply(std::string_view raw) {
-  if (auto direct = TryParseCanonicalJson(raw)) {
-    return *direct;
-  }
-  // Check fenced markdown code blocks (```json ... ``` or ``` ... ```).
-  std::size_t pos = 0U;
-  while ((pos = raw.find("```", pos)) != std::string_view::npos) {
-    const std::size_t nl = raw.find('\n', pos + 3U);
-    if (nl == std::string_view::npos) {
-      break;
-    }
-    const std::size_t close = raw.find("```", nl + 1U);
-    if (close == std::string_view::npos) {
-      break;
-    }
-    if (auto parsed =
-            TryParseCanonicalJson(raw.substr(nl + 1U, close - nl - 1U))) {
-      return *parsed;
-    }
-    pos = close + 3U;
-  }
-  if (auto obj = ExtractOutermostJsonSpan(raw, '{', '}')) {
-    return *obj;
-  }
-  if (auto arr = ExtractOutermostJsonSpan(raw, '[', ']')) {
-    return *arr;
-  }
-  return pike::Fail(pike::ErrorCode::kParseError,
-                    "Model response did not contain valid JSON matching "
-                    "output_schema");
 }
 
 bool IsHttp400OrBadRequest(const pike::Error& err) noexcept {
@@ -655,10 +585,12 @@ pike::Result<BuiltUserMessage> BuildUserMessage(
 }
 
 struct SingleStreamOutcome {
-  bool truncated{false};
   std::string text{};
   std::string response_model{};
   std::optional<pike::ai::TokenUsage> usage{};
+  pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
+  bool saw_finish{false};
+  bool saw_tool_call{false};
 };
 
 pike::Task<pike::Result<SingleStreamOutcome>> RunSingleStreamOnce(
@@ -671,9 +603,14 @@ pike::Task<pike::Result<SingleStreamOutcome>> RunSingleStreamOnce(
         std::visit(
             pike::Overloaded{
                 [&](const pike::ai::TextDelta& d) { out.text += d.text; },
+                [&](const pike::ai::ToolCallDelta&) {
+                  out.saw_tool_call = true;
+                },
+                [&](const pike::ai::ToolCall&) { out.saw_tool_call = true; },
                 [&](const pike::ai::TokenUsage& u) { out.usage = u; },
                 [&](const pike::ai::StreamFinished& fin) {
-                  out.truncated = fin.reason == pike::ai::FinishReason::kLength;
+                  out.saw_finish = true;
+                  out.finish_reason = fin.reason;
                   if (!fin.response_model.empty()) {
                     out.response_model = fin.response_model;
                   }
@@ -687,6 +624,53 @@ pike::Task<pike::Result<SingleStreamOutcome>> RunSingleStreamOnce(
     co_return std::unexpected(st.error());
   }
   co_return out;
+}
+
+// L1 §3 completion failures shared by direct Generate and investigation:
+// length truncation is incomplete even when partial text parses, and refusal
+// or filtering cannot report success.
+pike::Status FinishReasonFailure(std::string_view label,
+                                 pike::ai::FinishReason reason) {
+  if (reason == pike::ai::FinishReason::kLength) {
+    return pike::Fail(
+        pike::ErrorCode::kProtocolError,
+        std::string{label} +
+            " reply is incomplete: generation hit the output token limit "
+            "(finish reason: length)");
+  }
+  if (reason == pike::ai::FinishReason::kContentFilter) {
+    return pike::Fail(
+        pike::ErrorCode::kProtocolError,
+        std::string{label} +
+            " reply was refused or filtered (finish reason: content_filter)");
+  }
+  return pike::Ok();
+}
+
+// L1 §3 completion contract for Generate (applied to structured results by Q57
+// and #349): refusal/filtering, tool-only or empty replies and missing
+// termination cannot report success. Failures here never trigger another
+// inference.
+pike::Status ValidateGenerateCompletion(const SingleStreamOutcome& out) {
+  if (!out.saw_finish) {
+    return pike::Fail(pike::ErrorCode::kProtocolError,
+                      "generate_text stream ended without a finish reason");
+  }
+  if (const auto st = FinishReasonFailure("generate_text", out.finish_reason);
+      !st) {
+    return std::unexpected(st.error());
+  }
+  if (out.saw_tool_call ||
+      out.finish_reason == pike::ai::FinishReason::kToolCalls) {
+    return pike::Fail(pike::ErrorCode::kProtocolError,
+                      "generate_text reply contained tool calls instead of a "
+                      "text answer");
+  }
+  if (pike::TrimAscii(out.text).empty()) {
+    return pike::Fail(pike::ErrorCode::kProtocolError,
+                      "generate_text reply was empty");
+  }
+  return pike::Ok();
 }
 
 pike::Task<pike::Result<GenerateTextResponse>> RunSingleShotWithRuntime(
@@ -766,6 +750,15 @@ pike::Task<pike::Result<GenerateTextResponse>> RunSingleShotWithRuntime(
       co_return std::unexpected(err);
     }
 
+    const bool truncated =
+        stream_res->finish_reason == pike::ai::FinishReason::kLength;
+    if (!truncated || output_schema.has_value()) {
+      const pike::Status completion = ValidateGenerateCompletion(*stream_res);
+      if (!completion.has_value()) {
+        co_return std::unexpected(completion.error());
+      }
+    }
+
     GenerateTextResponse resp{
         .text = std::move(stream_res->text),
         .provider = target.provider,
@@ -778,13 +771,13 @@ pike::Task<pike::Result<GenerateTextResponse>> RunSingleShotWithRuntime(
     if (stream_res->usage.has_value()) {
       resp.usage = ConvertUsage(*stream_res->usage);
     }
-    if (stream_res->truncated) {
+    if (truncated) {
       resp.outcome = "truncated";
       co_return resp;
     }
     if (output_schema.has_value()) {
       PIKE_CO_ASSIGN_OR_RETURN(std::string canonical_json,
-                               ExtractAndValidateJsonReply(resp.text));
+                               ParseSingleJsonValue(resp.text));
       resp.json = pike::json::RawJson{std::move(canonical_json)};
     }
     co_return resp;
@@ -799,6 +792,7 @@ struct InvestigateRunOutcome {
   bool cancelled{false};
   bool hit_turn_limit{false};
   pike::session::RunOutcome outcome{pike::session::RunOutcome::kCompleted};
+  pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
   std::string error_code{};
   std::string error_message{};
   std::string final_text{};
@@ -905,6 +899,7 @@ void HandleInvestigateEvent(InvestigateBridgeState& bridge,
           [&](const pike::session::RunFinished& fin) {
             bridge.result.finished = true;
             bridge.result.outcome = fin.outcome;
+            bridge.result.finish_reason = fin.finish_reason;
             bridge.result.error_code = fin.error_code;
             bridge.result.error_message = fin.error_message;
             auto cb = std::exchange(bridge.on_complete, {});
@@ -940,7 +935,7 @@ pike::Task<pike::Result<GenerateTextResponse>> SynthesizeInvestigateSchema(
     const pike::ai::OutputSchema& output_schema,
     std::vector<std::string> warnings, pike::CancelToken token) {
   if (!run_out.hit_turn_limit) {
-    if (auto direct_json = ExtractAndValidateJsonReply(run_out.final_text);
+    if (auto direct_json = ParseSingleJsonValue(run_out.final_text);
         direct_json.has_value()) {
       co_return GenerateTextResponse{
           .text = run_out.final_text,
@@ -1086,6 +1081,21 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
     co_return pike::Fail(pike::ErrorCode::kCancelled,
                          "generate_text investigation aborted");
   }
+  // A structured result always requires a complete reply. Unstructured output
+  // can carry the partial text and usage with an explicit truncated outcome.
+  const bool truncated =
+      run_out.outcome == pike::session::RunOutcome::kTruncated;
+  if (!run_out.hit_turn_limit && (!truncated || output_schema.has_value())) {
+    if (const auto st = FinishReasonFailure("generate_text investigation",
+                                            run_out.finish_reason);
+        !st) {
+      co_return std::unexpected(st.error());
+    }
+    if (!pike::HasNonWhitespace(run_out.final_text)) {
+      co_return pike::Fail(pike::ErrorCode::kProtocolError,
+                           "generate_text investigation reply was empty");
+    }
+  }
 
   const auto& snap = channel->Snapshot();
   std::string active_provider = snap.provider;
@@ -1098,9 +1108,7 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
                        std::to_string(max_turns) + ")");
   }
 
-  const bool truncated =
-      run_out.outcome == pike::session::RunOutcome::kTruncated;
-  if (!truncated && output_schema.has_value()) {
+  if (output_schema.has_value()) {
     co_return co_await SynthesizeInvestigateSchema(
         *channel, request, run_out, std::move(active_provider),
         std::move(active_model), thinking, *output_schema, std::move(warnings),
@@ -1307,7 +1315,7 @@ std::string FormatGenerateHelp() {
   detail::AppendHelpRow(out, "-h, --help", "Show this help message and exit");
   detail::AppendHelpRow(
       out, "    --json",
-      "Emit JSON response; read JSON GenerateTextRequest from stdin if "
+      "Emit JSON result envelope; read JSON GenerateTextRequest from stdin if "
       "--prompt is omitted");
   detail::AppendHelpRow(out, "    --prompt <TEXT>", "Prompt text to generate");
   detail::AppendHelpRow(out, "    --model <MODEL>",
@@ -1324,6 +1332,17 @@ std::string FormatGenerateHelp() {
                         "Caller deadline in milliseconds (omitted: no caller "
                         "deadline; gateway idle/transfer limits still apply)");
   detail::AppendHelpRow(out, "    --offline", "Disable catalog network calls");
+  out +=
+      "\nStructured results:\n"
+      "  With \"output_schema\" in a JSON request, the schema is forwarded "
+      "natively and the reply must\n"
+      "  be one complete JSON value (any JSON type) with only JSON whitespace "
+      "around it; fences, prose\n"
+      "  or extra values fail with exit 1. Pike checks syntax only and returns "
+      "the value in \"json\";\n"
+      "  validate full schema conformance yourself. Without \"output_schema\", "
+      "--json only selects the\n"
+      "  JSON output envelope and does not require model text to be JSON.\n";
   return out;
 }
 

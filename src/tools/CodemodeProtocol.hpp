@@ -62,8 +62,8 @@ inline constexpr std::size_t kMaxStoreTotalBytes = std::size_t{1024} * 1024U;
 enum class ScriptStop : std::uint8_t {
   kCompleted = 0,
   kScriptError,
-  kStalled,
   kMemoryLimit,
+  kCpuLimit,
   kCallLimitExceeded,
   kTimedOut,
   kAborted,
@@ -74,8 +74,8 @@ inline constexpr std::array<std::pair<ScriptStop, std::string_view>, 8>
     kScriptStopNames{{
         {ScriptStop::kCompleted, "completed"},
         {ScriptStop::kScriptError, "script_error"},
-        {ScriptStop::kStalled, "stalled"},
         {ScriptStop::kMemoryLimit, "memory_limit"},
+        {ScriptStop::kCpuLimit, "cpu_limit"},
         {ScriptStop::kCallLimitExceeded, "call_limit_exceeded"},
         {ScriptStop::kTimedOut, "timed_out"},
         {ScriptStop::kAborted, "aborted"},
@@ -145,13 +145,10 @@ struct WorkspaceEnvWire {
 struct HostStartScriptWire {
   std::string type{"start"};
   std::string code{};
-  std::uint64_t timeout_ms{kDefaultTimeoutMs};
   std::uint64_t memory_limit_bytes{kDefaultMemoryLimitBytes};
   std::uint64_t max_stack_bytes{kDefaultMaxStackBytes};
   std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
   std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
-  std::uint64_t max_tool_calls{kDefaultMaxToolCalls};
-  bool persistent{false};
   std::vector<CallableToolEntryWire> callable_tools{};
   std::map<std::string, std::string> initial_store{};
   std::optional<WorkspaceEnvWire> workspace_env{};
@@ -163,13 +160,10 @@ struct HostStartScriptWire {
     return std::tuple{
         Field("type", &T::type),
         Field("code", &T::code),
-        Field("timeout_ms", &T::timeout_ms),
         Field("memory_limit_bytes", &T::memory_limit_bytes),
         Field("max_stack_bytes", &T::max_stack_bytes),
         Field("max_output_chars", &T::max_output_chars),
         Field("max_output_items", &T::max_output_items),
-        Field("max_tool_calls", &T::max_tool_calls),
-        Field("persistent", &T::persistent),
         Field("callable_tools", &T::callable_tools),
         Field("initial_store", &T::initial_store, {.omit_empty = true}),
         Field("workspace_env", &T::workspace_env),
@@ -190,9 +184,9 @@ struct WorkerToolCallWire {
     using T = WorkerToolCallWire;
     return std::tuple{
         Field("type", &T::type),
-        Field("call_id", &T::call_id),
-        Field("name", &T::name),
-        Field("arguments_json", &T::arguments_json),
+        Field("call_id", &T::call_id, {.required = true}),
+        Field("name", &T::name, {.required = true}),
+        Field("arguments_json", &T::arguments_json, {.required = true}),
     };
   }
 };
@@ -210,9 +204,9 @@ struct WorkerOutputWire {
     using T = WorkerOutputWire;
     return std::tuple{
         Field("type", &T::type),
-        Field("channel", &T::channel),
+        Field("channel", &T::channel, {.required = true}),
         Field("level", &T::level),
-        Field("text", &T::text),
+        Field("text", &T::text, {.required = true}),
         Field("mime_type", &T::mime_type, {.omit_empty = true}),
         Field("truncated", &T::truncated),
     };
@@ -274,14 +268,6 @@ struct HostCancelScriptWire {
   }
 };
 
-struct HostTimerControlWire {
-  std::string type{};  // "pause_timer" | "resume_timer"
-
-  static constexpr auto JsonFields() noexcept {
-    return std::tuple{pike::json::Field("type", &HostTimerControlWire::type)};
-  }
-};
-
 struct WorkerCompleteWire {
   std::string type{"complete"};
   std::string script_stop{"completed"};
@@ -290,7 +276,6 @@ struct WorkerCompleteWire {
   std::optional<std::string> error_message{};
   std::optional<std::string> error_stack{};
   bool output_truncated_in_worker{false};
-  bool keep_alive{false};
   std::map<std::string, std::optional<std::string>> store_writes{};
 
   static constexpr auto JsonFields() noexcept {
@@ -298,13 +283,12 @@ struct WorkerCompleteWire {
     using T = WorkerCompleteWire;
     return std::tuple{
         Field("type", &T::type),
-        Field("script_stop", &T::script_stop),
+        Field("script_stop", &T::script_stop, {.required = true}),
         Field("return_value", &T::return_value),
         Field("exited_early", &T::exited_early),
         Field("error_message", &T::error_message),
         Field("error_stack", &T::error_stack),
         Field("output_truncated_in_worker", &T::output_truncated_in_worker),
-        Field("keep_alive", &T::keep_alive),
         Field("store_writes", &T::store_writes, {.omit_empty = true}),
     };
   }
@@ -327,7 +311,6 @@ static_assert(pike::json::IsValidWireStruct<WorkerOutputWire>());
 static_assert(pike::json::IsValidWireStruct<HostResultWire>());
 static_assert(pike::json::IsValidWireStruct<WorkerDiscoverWire>());
 static_assert(pike::json::IsValidWireStruct<HostCancelScriptWire>());
-static_assert(pike::json::IsValidWireStruct<HostTimerControlWire>());
 static_assert(pike::json::IsValidWireStruct<WorkerCompleteWire>());
 
 }  // namespace pike::tools::codemode

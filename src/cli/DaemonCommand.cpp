@@ -3072,7 +3072,9 @@ class PrintDaemonStreamClient {
       }
     }
     if (json_mode_) {
-      if (const auto enq = stdout_framer_.EnqueueLine(line); !enq.has_value()) {
+      const auto shown = frontend::TextForOutput(STDOUT_FILENO, line);
+      if (const auto enq = stdout_framer_.EnqueueLine(shown);
+          !enq.has_value()) {
         FailStdout(enq.error().message);
         return;
       }
@@ -3296,6 +3298,27 @@ class HostDaemonBridgeClient {
   }
 
  private:
+  // Host frames may be split between the handshake and later socket reads.
+  // Keep the unfinished line until the next read so a terminal never sees a
+  // split escape or UTF-8 character. Pipes and files retain the byte stream.
+  void AppendOutput(std::string_view chunk) {
+    if (!terminal_output_) {
+      to_stdout_.Append(chunk);
+      return;
+    }
+    pending_line_.append(chunk);
+    const auto end = pending_line_.rfind('\n');
+    if (end != std::string::npos) {
+      to_stdout_.Append(frontend::TerminalText::Show(
+                            std::string_view{pending_line_}.substr(0, end + 1))
+                            .View());
+      pending_line_.erase(0, end + 1);
+    }
+    if (pending_line_.size() > kMaxDaemonOutboundBytes) {
+      FailIo("Error: daemon output line too long");
+    }
+  }
+
   bool ReadHandshakeChunk(std::string& ack_buf,
                           std::optional<std::string>& ack_line,
                           std::optional<pike::Error>& err) {
@@ -3309,7 +3332,7 @@ class HostDaemonBridgeClient {
         std::string line = ack_buf.substr(0, nl);
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (nl + 1U < ack_buf.size()) {
-          to_stdout_.Append(std::string_view{ack_buf}.substr(nl + 1U));
+          AppendOutput(std::string_view{ack_buf}.substr(nl + 1U));
         }
         ack_line = std::move(line);
         return true;
@@ -3661,17 +3684,24 @@ class HostDaemonBridgeClient {
       }
       const ssize_t n = ::read(fd_.Get(), buf.data(), buf.size());
       if (n > 0) {
-        to_stdout_.Append(
-            std::string_view{buf.data(), static_cast<std::size_t>(n)});
+        AppendOutput(std::string_view{buf.data(), static_cast<std::size_t>(n)});
         FlushStdout();
         if (IsDone()) return;
         continue;
       }
       if (n == 0) {
+        if (!pending_line_.empty()) {
+          to_stdout_.Append(frontend::TerminalText::Show(pending_line_).View());
+          pending_line_.clear();
+        }
         sock_read_eof_ = true;
         DisarmStdin();
         CloseSocket();
-        MaybeComplete();
+        if (to_stdout_.Empty()) {
+          MaybeComplete();
+        } else {
+          FlushStdout();
+        }
         return;
       }
       if (errno == EINTR) continue;
@@ -3741,6 +3771,8 @@ class HostDaemonBridgeClient {
   pike::OpId done_op_{0U};
   ByteQueue to_sock_{};
   ByteQueue to_stdout_{};
+  const bool terminal_output_ = ::isatty(STDOUT_FILENO) != 0;
+  std::string pending_line_{};
   std::uint32_t sock_mask_{0U};
   bool stdin_registered_{false};
   bool stdin_paused_{false};
@@ -4080,7 +4112,9 @@ int RunDaemonClientCommand(std::string_view sub,
         static_cast<std::size_t>(data.GetUint64("clients").value_or(0)),
         static_cast<unsigned long long>(
             data.GetUint64("requests_handled").value_or(0)),
-        std::string{data.GetString("socket").value_or(socket_path)}.c_str());
+        frontend::TextForOutput(STDOUT_FILENO,
+                                data.GetString("socket").value_or(socket_path))
+            .c_str());
     return 0;
   }
   if (sub == "stop") {
@@ -4096,11 +4130,17 @@ int RunDaemonClientCommand(std::string_view sub,
     for (auto it = list.ArrayIter(); it.Next();) {
       const auto s = it.Value();
       std::fprintf(stdout, "%-20s %-16s msgs=%-4llu %s\n",
-                   std::string{s.GetString("key").value_or("")}.c_str(),
-                   std::string{s.GetString("model").value_or("")}.c_str(),
+                   frontend::TextForOutput(STDOUT_FILENO,
+                                           s.GetString("key").value_or(""))
+                       .c_str(),
+                   frontend::TextForOutput(STDOUT_FILENO,
+                                           s.GetString("model").value_or(""))
+                       .c_str(),
                    static_cast<unsigned long long>(
                        s.GetUint64("message_count").value_or(0)),
-                   std::string{s.GetString("cwd").value_or("")}.c_str());
+                   frontend::TextForOutput(STDOUT_FILENO,
+                                           s.GetString("cwd").value_or(""))
+                       .c_str());
     }
     return 0;
   }
