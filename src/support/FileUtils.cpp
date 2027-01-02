@@ -406,9 +406,13 @@ namespace {
 namespace fs = std::filesystem;
 
 Result<std::string> ReadError(const std::string& path, int error) {
-  return Fail(
-      error == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
-      "cannot read '" + path + "': " + std::generic_category().message(error));
+  const auto code =
+      error == ENOENT ? ErrorCode::kNotFound
+      : (error == ELOOP || error == EXDEV || error == EACCES || error == EPERM)
+          ? ErrorCode::kPermissionDenied
+          : ErrorCode::kIoError;
+  return Fail(code, "cannot read '" + path +
+                        "': " + std::generic_category().message(error));
 }
 
 }  // namespace
@@ -417,9 +421,12 @@ Result<std::string> ReadFileWithin(const std::string& root,
                                    const std::string& path, std::size_t limit,
                                    bool allow_alias,
                                    const DirectoryIdentity* expected) {
+  // Root itself may be reached through ordinary directory symlinks (such as a
+  // symlinked config or workspace directory); its opened inode is pinned by
+  // `dir` and verified below. Symlinks beneath root are never followed.
   const open_how root_how{.flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
                           .mode = 0,
-                          .resolve = RESOLVE_NO_SYMLINKS};
+                          .resolve = RESOLVE_NO_MAGICLINKS};
   const UniqueFd dir{static_cast<int>(::syscall(
       SYS_openat2, AT_FDCWD, root.c_str(), &root_how, sizeof(root_how)))};
   if (!dir) return ReadError(root, errno);
@@ -432,14 +439,23 @@ Result<std::string> ReadFileWithin(const std::string& root,
                   "authorized directory changed: " + root);
     }
   }
-  auto relative = fs::path{path}.lexically_relative(root);
+  fs::path relative;
   if (allow_alias) {
     std::error_code ec;
+    const auto base = fs::canonical(root, ec);
+    if (ec) return ReadError(root, ec.value());
     const auto target = fs::canonical(path, ec);
     if (ec) return ReadError(path, ec.value());
-    relative = target.lexically_relative(root);
+    relative = target.lexically_relative(base);
+  } else {
+    auto base = fs::path{root}.lexically_normal();
+    if (base.has_relative_path() && base.filename().empty())
+      base = base.parent_path();
+    relative = fs::path{path}.lexically_normal().lexically_relative(base);
   }
-  if (relative.empty())
+  const std::string rel_str = relative.generic_string();
+  if (relative.empty() || relative.is_absolute() || relative == ".." ||
+      rel_str.starts_with("../"))
     return Fail(ErrorCode::kPermissionDenied,
                 "outside resource scope: " + path);
   const open_how how{.flags = O_PATH | O_CLOEXEC,

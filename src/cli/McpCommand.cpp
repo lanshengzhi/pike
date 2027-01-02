@@ -184,7 +184,7 @@ ArgSpec ApproveSpec(std::optional<bool>* dst) {
   return ArgSpec::FlagCb(
       "--approve",
       [dst](std::string_view) {
-        if (*dst != false) *dst = true;
+        detail::ApplyTrustFlagOverride(*dst, true);
         return Ok();
       },
       "-a");
@@ -194,7 +194,7 @@ ArgSpec NoApproveSpec(std::optional<bool>* dst) {
   return ArgSpec::FlagCb(
       "--no-approve",
       [dst](std::string_view) {
-        *dst = false;
+        detail::ApplyTrustFlagOverride(*dst, false);
         return Ok();
       },
       "-na");

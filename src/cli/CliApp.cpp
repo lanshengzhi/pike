@@ -72,9 +72,7 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
   };
   auto trust = [o](bool ok) {
     return [o, ok](std::string_view) -> Status {
-      if (o && o->spec.project_trust_override != false) {
-        o->spec.project_trust_override = ok;
-      }
+      if (o) detail::ApplyTrustFlagOverride(o->spec.project_trust_override, ok);
       return Ok();
     };
   };

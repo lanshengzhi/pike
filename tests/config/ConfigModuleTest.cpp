@@ -749,6 +749,7 @@ TEST_CASE("Context, Skills, Prompts, Themes, and ResourceLoader discovery") {
     const std::string real_repo = env.Root() + "/real-repo";
     const std::string real_sub = real_repo + "/pkg";
     CreateDirectories(real_sub);
+    env.TrustProject(TrustDecision::kTrusted, real_repo);
     WriteFileWithParents(real_repo + "/AGENTS.md", "shared-instructions");
 
     // 1. Symlinked config dir pointing to real_repo.

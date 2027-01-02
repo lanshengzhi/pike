@@ -97,8 +97,10 @@ struct DirectoryIdentity {
 };
 
 // Open a singly linked regular file below root, enforcing the limit during
-// reads. Aliases may resolve inside root only. Private inputs require a direct
-// name without symlinks beneath root.
+// reads. Root itself may be reached via ordinary symlinks and is pinned by
+// `expected` (device/inode) when supplied. Aliases may resolve inside root
+// only. Private inputs (`allow_alias = false`) require no symlinks beneath
+// root.
 [[nodiscard]] Result<std::string> ReadFileWithin(
     const std::string& root, const std::string& path, std::size_t limit,
     bool allow_alias = true, const DirectoryIdentity* expected = nullptr);

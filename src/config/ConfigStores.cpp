@@ -169,7 +169,7 @@ class LockedJsonFileStore {
         return std::optional<pike::json::Doc>{std::nullopt};
       }
       if (!raw.has_value()) {
-        return pike::Fail(pike::ErrorCode::kIoError,
+        return pike::Fail(raw.error().code,
                           "failed to read " + std::string{opts_.label} + " " +
                               path_ + ": " + raw.error().message);
       }
@@ -301,13 +301,20 @@ pike::Result<TrustMap> DecodeTrustMap(const std::string& path,
     const std::string key{it.Key()};
     const fs::path directory{key};
     std::error_code ec;
+    bool canonical_key = directory.lexically_normal().string() == key &&
+                         (key.size() <= 1 || !key.ends_with('/'));
+    // Non-existent (stale) keys cannot match an existing ancestor and are
+    // ignored by lookups; existing keys must already be canonical paths.
+    if (canonical_key && fs::exists(directory, ec) && !ec) {
+      const auto resolved = fs::canonical(directory, ec);
+      canonical_key = !ec && resolved == directory;
+    }
     if (data.size() >= 16384 || key.size() > 4096 ||
         key.find('\0') != std::string::npos || !directory.is_absolute() ||
-        directory.lexically_normal().string() != key ||
-        (key.size() > 1 && key.ends_with('/')) || data.contains(key) ||
-        fs::weakly_canonical(directory, ec) != directory || ec) {
-      return pike::Fail(pike::ErrorCode::kParseError,
-                        "invalid or duplicate trust directory in " + path);
+        data.contains(key) || !canonical_key) {
+      return pike::Fail(
+          pike::ErrorCode::kParseError,
+          "invalid or duplicate trust directory '" + key + "' in " + path);
     }
     if (const auto b = it.Value().AsBool()) {
       data[key] = b;
@@ -513,14 +520,20 @@ ResolvedProjectTrust ResolveProjectTrust(
     result.matched_trust_path = saved->path;
   }
 
-  if (options.trust_override.has_value()) {
-    if (*options.trust_override) result.project_dirs.push_back(dirs->front());
-  } else if (saved) {
-    for (const auto& dir : *dirs) {
-      const auto decision = stores_detail::NearestDecision(*data, dir.path);
-      if (!decision || !decision->decision) break;
-      result.project_dirs.push_back(dir);
+  auto append_continuous = [&](bool grant_cwd) {
+    for (std::size_t i = 0; i < dirs->size(); ++i) {
+      if (i > 0 || !grant_cwd) {
+        const auto decision =
+            stores_detail::NearestDecision(*data, (*dirs)[i].path);
+        if (!decision || !decision->decision) break;
+      }
+      result.project_dirs.push_back((*dirs)[i]);
     }
+  };
+  if (options.trust_override.has_value()) {
+    if (*options.trust_override) append_continuous(true);
+  } else if (saved) {
+    append_continuous(false);
   }
   result.trusted = !result.project_dirs.empty();
   if (options.trust_override || saved ||
@@ -550,9 +563,9 @@ ResolvedProjectTrust ResolveProjectTrust(
         ResolveProjectTrust({.cwd = cwd, .config_dir = config_dir});
     return resolved;
   }
-  result.trusted = selected->trusted;
+  append_continuous(true);
+  result.trusted = !result.project_dirs.empty();
   result.state = result.trusted ? "trusted" : "untrusted";
-  if (result.trusted) result.project_dirs.push_back(dirs->front());
   return result;
 }
 

@@ -187,8 +187,7 @@ bool MayScanDirectory(const std::string& dir, const ResourceSource& source,
   std::error_code ec;
   const auto actual = fs::canonical(dir, ec);
   if (ec == std::errc::no_such_file_or_directory) return false;
-  bool authorized =
-      !ec && actual == fs::path{dir} && IsPathWithin(source.project_root, dir);
+  bool authorized = !ec && IsPathWithin(source.project_root, actual.string());
   if (authorized && source.identity) {
     struct stat info{};
     authorized = ::lstat(source.project_root.c_str(), &info) == 0 &&
@@ -360,18 +359,18 @@ std::vector<ContextFile> LoadContextFiles(
     std::vector<ResourceDiagnostic>& diagnostics) {
   std::vector<ContextFile> files;
   std::set<std::string> seen;
-  auto add = [&](const std::string& dir, bool project) {
+  auto add = [&](const std::string& dir, const DirectoryIdentity* identity) {
     for (const auto candidate : workspace::kContextCandidates) {
       const auto path = (fs::path{dir} / candidate).string();
       std::error_code ec;
       const auto status = fs::symlink_status(path, ec);
       if (status.type() == fs::file_type::not_found) continue;
       if (!seen.insert(CanonicalizePath(path)).second) return;
-      auto content = project
-                         ? pike::ReadFileWithin(project_dirs.back().path, path,
-                                                std::size_t{64} * 1024U, true,
-                                                &project_dirs.back())
-                         : pike::ReadFileToString(path);
+      auto content =
+          identity != nullptr
+              ? pike::ReadFileWithin(identity->path, path,
+                                     std::size_t{64} * 1024U, true, identity)
+              : pike::ReadFileToString(path);
       if (content) {
         files.push_back({.path = path, .content = StripUtf8Bom(*content)});
       } else {
@@ -383,9 +382,9 @@ std::vector<ContextFile> LoadContextFiles(
       return;
     }
   };
-  if (!agent_dir.empty()) add(ResolvePath(agent_dir), false);
+  if (!agent_dir.empty()) add(ResolvePath(agent_dir), nullptr);
   for (auto it = project_dirs.rbegin(); it != project_dirs.rend(); ++it)
-    add(it->path, true);
+    add(it->path, &*it);
   return files;
 }
 
@@ -510,12 +509,21 @@ void ScanSkillsDir(const std::string& dir, const std::string& rel_dir,
     if (is_dir) {
       std::error_code ec;
       if (entry.is_symlink(ec) || ec) {
-        diags_out.push_back(
-            {.severity = DiagnosticSeverity::kWarning,
-             .scope = "skill",
-             .path = entry.path().string(),
-             .message = "skipping linked or unreadable Skill directory"});
-        continue;
+        // Independently authorized user/explicit Skill roots keep following
+        // directory symlinks. Project aliases must stay in project scope.
+        if (!source.project_root.empty()) {
+          std::error_code target_ec;
+          const auto target = fs::canonical(entry.path(), target_ec);
+          if (target_ec ||
+              !IsPathWithin(source.project_root, target.string())) {
+            diags_out.push_back(
+                {.severity = DiagnosticSeverity::kWarning,
+                 .scope = "skill",
+                 .path = entry.path().string(),
+                 .message = "skipping linked Skill directory outside scope"});
+            continue;
+          }
+        }
       }
       ScanSkillsDir(entry.path().string(), rel_entry, source, false, depth + 1,
                     ig, skills_out, diags_out);
@@ -626,7 +634,7 @@ void LoadThemeFile(const std::string& file_path, const ResourceSource& source,
                    std::vector<ResourceDiagnostic>& diags) {
   std::string read_err;
   const auto content = ReadTextFile(file_path, &read_err, /*strip_bom=*/true,
-                                    source.project_root);
+                                    source.project_root, source.identity);
   if (!content) {
     diags.push_back({.severity = DiagnosticSeverity::kWarning,
                      .scope = "theme",
@@ -704,9 +712,9 @@ void GitIgnoreStack::LoadAncestors(std::string_view scan_root,
   if (resolved_scan.empty()) return;
   const std::string resolved_stop =
       stop_dir.empty() ? std::string{} : ResolvePath(stop_dir);
-  project_root_ = resolved_stop;
   const bool stop_is_ancestor =
       !resolved_stop.empty() && IsPathWithin(resolved_stop, resolved_scan);
+  project_root_ = stop_is_ancestor ? resolved_stop : std::string{};
 
   std::vector<std::string> parents;
   std::string cur = resolved_scan;
@@ -1478,9 +1486,16 @@ LoadPromptTemplatesResult LoadPromptTemplates(
       .load_file = &res_detail::LoadTemplateFromFile,
   };
   LoadPromptTemplatesResult out;
+  const auto& project_dirs = options.project_dirs;
+  const std::string authorized_root =
+      !project_dirs.empty() ? project_dirs.back().path : resolved_cwd;
   res_detail::DiscoverNamedResources(
       {.cwd = resolved_cwd,
-       .project_root = options.project_trusted ? resolved_cwd : std::string{},
+       .project_root =
+           options.project_trusted ? authorized_root : std::string{},
+       .identity = (options.project_trusted && !project_dirs.empty())
+                       ? &project_dirs.back()
+                       : nullptr,
        .include_defaults = options.include_defaults,
        .default_dirs = std::move(dirs),
        .project_paths = options.project_prompt_paths,
@@ -1603,7 +1618,7 @@ void ResourceLoader::SetSessionTrustOverride(std::optional<bool> trusted) {
   session_trust_override_ = trusted;
 }
 
-void ResourceLoader::ClearCliTrustOverride() {
+void ResourceLoader::ClearCliTrustApproval() {
   if (options_.project_trust_override == true)
     options_.project_trust_override.reset();
 }
@@ -1707,6 +1722,7 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
       {.cwd = next.cwd,
        .config_dir = next.config_dir,
        .project_trusted = next.trust.trusted,
+       .project_dirs = next.trust.project_dirs,
        .include_defaults = !options_.no_prompt_templates,
        .project_prompt_paths = res_detail::SettingsResourcePaths(
            next.settings.project.prompt_dirs, project_base),
@@ -1744,7 +1760,12 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
   std::vector<ResourceDiagnostic> theme_diags;
   res_detail::DiscoverNamedResources(
       {.cwd = next.cwd,
-       .project_root = next.trust.trusted ? next.cwd : std::string{},
+       .project_root = (next.trust.trusted && !next.trust.project_dirs.empty())
+                           ? next.trust.project_dirs.back().path
+                           : std::string{},
+       .identity = (next.trust.trusted && !next.trust.project_dirs.empty())
+                       ? &next.trust.project_dirs.back()
+                       : nullptr,
        .include_defaults = !options_.no_themes,
        .default_dirs = std::move(theme_dirs),
        .project_paths = project_theme_paths,

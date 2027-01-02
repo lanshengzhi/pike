@@ -24,7 +24,8 @@ class GitIgnoreStack {
  public:
   // Loads ancestor ignore files up to the enclosing git root (or `stop_dir`
   // when `stop_dir` is non-empty and an ancestor of `scan_root`), plus
-  // `.git/info/exclude` when inside a git repository.
+  // `.git/info/exclude` when inside a git repository. When `stop_dir` bounds
+  // the walk, ignore files are read only beneath that root.
   void LoadAncestors(std::string_view scan_root,
                      std::string_view stop_dir = {});
 
@@ -170,7 +171,7 @@ class ResourceLoader {
   void SetSessionTrustOverride(std::optional<bool> trusted);
   // Clear an affirmative CLI override after a saved decision. A launch
   // refusal remains in effect for the lifetime of the process.
-  void ClearCliTrustOverride();
+  void ClearCliTrustApproval();
   void SetDisabledSkills(std::vector<std::string> disabled_skills);
   [[nodiscard]] const ResourceSnapshot& snapshot() const noexcept {
     return snapshot_;

@@ -306,10 +306,9 @@ pike::Result<HooksFileLoad> ReadHooksFile(
                     "file not found, unreadable or not a regular file");
     }
   }
-  auto raw =
-      project_root.empty()
-          ? pike::ReadFileToString(path, 1U << 20)
-          : pike::ReadFileWithin(project_root, path, std::size_t{1} << 20);
+  auto raw = project_root.empty() ? pike::ReadFileToString(path, 1U << 20)
+                                  : pike::ReadFileWithin(project_root, path,
+                                                         std::size_t{1} << 20);
   if (!raw) return reject(raw.error().code, raw.error().message);
   std::string text = std::move(*raw);
   if (text.starts_with(kUtf8Bom)) {
@@ -433,10 +432,9 @@ pike::Result<LoadedHooksConfig> LoadHooksConfig(
   const auto merge = [&](const std::string& path,
                          HookSource source) -> pike::Status {
     PIKE_ASSIGN_OR_RETURN(
-        auto file,
-        hooks_cfg_detail::ReadHooksFile(
-            path, source, options.registered_tool_names,
-            source == HookSource::kProject ? cwd : std::string{}));
+        auto file, hooks_cfg_detail::ReadHooksFile(
+                       path, source, options.registered_tool_names,
+                       source == HookSource::kProject ? cwd : std::string{}));
     return hooks_cfg_detail::MergeHooksFile(out.config, std::move(file),
                                             source);
   };

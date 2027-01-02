@@ -168,6 +168,75 @@ TEST_CASE("Startup discovery honors refusal when listing models") {
   CHECK(read_error == EAGAIN);
 }
 
+TEST_CASE(
+    "Startup discovery resolves workspace aliases under launch approval") {
+  TempDir root;
+  const auto repo = root.Path() + "/repo";
+  const auto agent = root.Path() + "/agent";
+  const auto ws_link = root.Path() + "/ws-link";
+  const auto agent_link = root.Path() + "/agent-link";
+  CreateDirectories(repo + "/.git");
+  CreateDirectories(agent);
+  WriteFile(repo + "/AGENTS.md", "ALIAS_WS_CONTEXT");
+  REQUIRE(::symlink(repo.c_str(), ws_link.c_str()) == 0);
+  REQUIRE(::symlink(agent.c_str(), agent_link.c_str()) == 0);
+
+  auto run_case = [&](const std::string& workspace, const std::string& cfg,
+                      bool approve) {
+    TempDir cap;
+    std::vector<std::string> args{"-p", "--no-session", "hello"};
+    if (approve) args.push_back("--approve");
+    std::vector<std::string> env{
+        "PIKE_PROVIDER=mock",
+        "PIKE_MOCK_CAPTURE_DIR=" + cap.Path(),
+        "PIKE_CONFIG_DIR=" + cfg,
+        "HOME=" + root.Path() + "/home",
+        "PIKE_DATA_DIR=" + root.Path() + "/data",
+        "PIKE_STATE_DIR=" + root.Path() + "/state",
+        "PIKE_SESSION_DIR=" + root.Path() + "/sessions",
+        "PIKE_WORKSPACE=" + workspace};
+    const auto result = RunPike(args, env, repo);
+    INFO(result.stderr_text);
+    REQUIRE(result.exit_code == 0);
+    const auto request = ReadJsonFile(cap.Path() + "/request-0.json");
+    REQUIRE(request.has_value());
+    const auto system = request->GetString("system");
+    REQUIRE(system.has_value());
+    CheckHas(*system, "USER");
+    CHECK(system->contains("ALIAS_WS_CONTEXT"));
+  };
+
+  SUBCASE("symlinked workspace loads without fatal MCP error") {
+    // Give user context so CheckHas USER holds independently of project trust.
+    WriteFile(agent + "/AGENTS.md", "USER_CONTEXT");
+    run_case(ws_link, agent, true);
+  }
+  SUBCASE("trailing slash workspace keeps launch approval") {
+    WriteFile(agent + "/AGENTS.md", "USER_CONTEXT");
+    run_case(repo + "/", agent, true);
+  }
+  SUBCASE("saved trust reads through symlinked config directory") {
+    WriteFile(agent + "/AGENTS.md", "USER_CONTEXT");
+    REQUIRE(config::ProjectTrustStore{agent}.Set(
+        repo, config::TrustDecision::kTrusted));
+    run_case(repo, agent_link, false);
+  }
+}
+
+TEST_CASE("Model listing applies launch trust decisions to project settings") {
+  IsolatedCliEnv cli;
+  const auto path = cli.Root() + "/.pike/config.json";
+  WriteFileWithParents(path, R"({"default_model":"project-only"})");
+  UniqueFd events{::inotify_init1(IN_CLOEXEC | IN_NONBLOCK)};
+  REQUIRE(events.Valid());
+  REQUIRE(::inotify_add_watch(events.Get(), path.c_str(), IN_OPEN) >= 0);
+  const auto result = RunPike({"--list-models", "--offline", "--approve"},
+                              cli.Env({}), cli.Root());
+  REQUIRE(result.exit_code == 0);
+  inotify_event event{};
+  CHECK(::read(events.Get(), &event, sizeof(event)) == sizeof(event));
+}
+
 TEST_CASE("Startup discovery keeps launch refusal across Host trust commands") {
   IsolatedCliEnv cli;
   EventLoop loop;

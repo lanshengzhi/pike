@@ -189,14 +189,14 @@ int CmdList(std::span<const std::string_view> args, std::string_view cwd,
   arg_specs.push_back(ArgSpec::FlagCb(
       "--approve",
       [&trust_override](std::string_view) -> pike::Status {
-        if (trust_override != false) trust_override = true;
+        detail::ApplyTrustFlagOverride(trust_override, true);
         return pike::Ok();
       },
       "-a", "Trust project hooks for this command"));
   arg_specs.push_back(ArgSpec::FlagCb(
       "--no-approve",
       [&trust_override](std::string_view) -> pike::Status {
-        trust_override = false;
+        detail::ApplyTrustFlagOverride(trust_override, false);
         return pike::Ok();
       },
       "-na", "Ignore project hooks for this command"));

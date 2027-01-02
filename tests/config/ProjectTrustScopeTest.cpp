@@ -5,6 +5,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <optional>
@@ -118,6 +119,176 @@ TEST_CASE("Project Trust rejects invalid saved inputs before approval") {
   entries.increment(ec);
   REQUIRE_FALSE(ec);
   CHECK(entries == std::filesystem::directory_iterator{});
+}
+
+TEST_CASE("Project Trust reads through a symlinked config directory") {
+  TempDir base;
+  const auto repo = base.Path() + "/repo";
+  const auto cwd = repo + "/leaf";
+  const auto real_agent = base.Path() + "/agent";
+  const auto link_agent = base.Path() + "/agent-link";
+  CreateDirectories(repo + "/.git");
+  CreateDirectories(cwd);
+  CreateDirectories(real_agent);
+  REQUIRE(::symlink(real_agent.c_str(), link_agent.c_str()) == 0);
+
+  SUBCASE("absent trust file still allows launch approval") {
+    const auto trust = ResolveProjectTrust(
+        {.cwd = cwd, .config_dir = link_agent, .trust_override = true});
+    CHECK(trust.trusted);
+    REQUIRE(trust.project_dirs.size() == 1);
+    CHECK(trust.project_dirs.front().path == cwd);
+  }
+  SUBCASE("saved decision applies through symlinked config directory") {
+    REQUIRE(ProjectTrustStore{real_agent}.Set(cwd, TrustDecision::kTrusted));
+    const auto trust =
+        ResolveProjectTrust({.cwd = cwd, .config_dir = link_agent});
+    CHECK(trust.trusted);
+    CHECK(trust.diagnostics.empty());
+  }
+}
+
+TEST_CASE("Project Trust tolerates stale non-existent decision paths") {
+  TempDir base;
+  const auto repo = base.Path() + "/repo";
+  const auto cwd = repo + "/leaf";
+  const auto agent = base.Path() + "/agent";
+  CreateDirectories(repo + "/.git");
+  CreateDirectories(cwd);
+  CreateDirectories(agent + "/real-parent");
+  REQUIRE(::symlink((agent + "/real-parent").c_str(),
+                    (agent + "/link-parent").c_str()) == 0);
+  WriteFileWithParents(agent + "/trust.json",
+                       "{\"" + base.Path() + "/moved-away\":true,\"" + agent +
+                           "/link-parent/gone\":true,\"" + cwd + "\":true}");
+  const auto trust = ResolveProjectTrust({.cwd = cwd, .config_dir = agent});
+  CHECK(trust.trusted);
+  CHECK(trust.diagnostics.empty());
+}
+
+TEST_CASE("Project Trust approval keeps saved ancestors within limits") {
+  TempDir base;
+  const auto repo = base.Path() + "/repo";
+  const auto leaf = repo + "/leaf";
+  const auto agent = base.Path() + "/agent";
+  CreateDirectories(repo + "/.git");
+  CreateDirectories(leaf);
+  const ProjectTrustStore store{agent};
+
+  SUBCASE("approval does not narrow an existing parent grant") {
+    REQUIRE(store.Set(repo, TrustDecision::kTrusted));
+    const auto plain = ResolveProjectTrust({.cwd = leaf, .config_dir = agent});
+    const auto approved = ResolveProjectTrust(
+        {.cwd = leaf, .config_dir = agent, .trust_override = true});
+    std::vector<std::string> plain_paths, approved_paths;
+    for (const auto& d : plain.project_dirs) plain_paths.push_back(d.path);
+    for (const auto& d : approved.project_dirs)
+      approved_paths.push_back(d.path);
+    CHECK(plain_paths == std::vector<std::string>{leaf, repo});
+    CHECK(approved_paths == plain_paths);
+  }
+  SUBCASE("approval never skips an intervening refusal") {
+    const auto mid = repo + "/mid";
+    const auto deep = mid + "/deep";
+    CreateDirectories(deep);
+    REQUIRE(store.SetMany({{repo, TrustDecision::kTrusted},
+                           {mid, TrustDecision::kUntrusted},
+                           {deep, TrustDecision::kTrusted}}));
+    const auto approved = ResolveProjectTrust(
+        {.cwd = deep, .config_dir = agent, .trust_override = true});
+    REQUIRE(approved.trusted);
+    REQUIRE(approved.project_dirs.size() == 1);
+    CHECK(approved.project_dirs.front().path == deep);
+  }
+}
+
+TEST_CASE("Project Trust recognizes a symlinked git directory marker") {
+  TempDir base;
+  const auto git_admin = base.Path() + "/git-admin";
+  const auto repo = base.Path() + "/repo";
+  const auto cwd = repo + "/leaf";
+  const auto agent = base.Path() + "/agent";
+  CreateDirectories(git_admin);
+  CreateDirectories(cwd);
+  REQUIRE(::symlink(git_admin.c_str(), (repo + "/.git").c_str()) == 0);
+  const ProjectTrustStore store{agent};
+  REQUIRE(store.Set(base.Path(), TrustDecision::kTrusted));
+  REQUIRE(store.Set(repo, TrustDecision::kTrusted));
+  const auto trust = ResolveProjectTrust({.cwd = cwd, .config_dir = agent});
+  REQUIRE(trust.trusted);
+  std::vector<std::string> paths;
+  for (const auto& d : trust.project_dirs) paths.push_back(d.path);
+  CHECK(paths == std::vector<std::string>{cwd, repo});
+}
+
+TEST_CASE("Skill discovery follows aliases within each source's authority") {
+  TempDir base;
+  const auto cwd = base.Path() + "/repo";
+  const auto agent = base.Path() + "/agent";
+  CreateDirectories(cwd + "/.git");
+  WriteFileWithParents(
+      base.Path() + "/external-user/demo/SKILL.md",
+      "---\nname: user-demo\ndescription: External user\n---\nUser body");
+  CreateDirectories(agent + "/skills");
+  REQUIRE(::symlink((base.Path() + "/external-user/demo").c_str(),
+                    (agent + "/skills/linked-user").c_str()) == 0);
+  WriteFileWithParents(
+      cwd + "/real-skills/inner/SKILL.md",
+      "---\nname: project-demo\ndescription: Inside\n---\nInside body");
+  CreateDirectories(cwd + "/.agents/skills");
+  REQUIRE(::symlink((cwd + "/real-skills/inner").c_str(),
+                    (cwd + "/.agents/skills/inner-link").c_str()) == 0);
+  WriteFileWithParents(
+      base.Path() + "/outside-skill/SKILL.md",
+      "---\nname: outside-demo\ndescription: Outside\n---\nOutside body");
+  REQUIRE(::symlink((base.Path() + "/outside-skill").c_str(),
+                    (cwd + "/.agents/skills/outside-link").c_str()) == 0);
+
+  auto has_skill = [](const std::vector<Skill>& skills, std::string_view name) {
+    return std::ranges::any_of(skills,
+                               [&](const Skill& s) { return s.name == name; });
+  };
+
+  SUBCASE("user Skill symlink loads without project trust") {
+    ResourceLoader loader({.cwd = cwd, .config_dir = agent});
+    const auto snapshot = loader.Reload();
+    REQUIRE(snapshot.has_value());
+    CHECK(has_skill(snapshot->skills, "user-demo"));
+    CHECK_FALSE(has_skill(snapshot->skills, "project-demo"));
+    CHECK_FALSE(has_skill(snapshot->skills, "outside-demo"));
+  }
+  SUBCASE("project Skill symlinks stay inside authorized root") {
+    ResourceLoader loader(
+        {.cwd = cwd, .config_dir = agent, .project_trust_override = true});
+    const auto snapshot = loader.Reload();
+    REQUIRE(snapshot.has_value());
+    CHECK(has_skill(snapshot->skills, "user-demo"));
+    CHECK(has_skill(snapshot->skills, "project-demo"));
+    CHECK_FALSE(has_skill(snapshot->skills, "outside-demo"));
+  }
+}
+
+TEST_CASE("Project context rejects aliases into refused sibling paths") {
+  TempDir base;
+  const auto repo = base.Path() + "/repo";
+  const auto app = repo + "/app";
+  const auto vendor = repo + "/vendor";
+  const auto agent = base.Path() + "/agent";
+  CreateDirectories(repo + "/.git");
+  CreateDirectories(app);
+  CreateDirectories(vendor);
+  WriteFile(vendor + "/AGENTS.md", "VENDOR_REFUSED_CONTEXT");
+  REQUIRE(::symlink((vendor + "/AGENTS.md").c_str(),
+                    (app + "/AGENTS.md").c_str()) == 0);
+  const ProjectTrustStore store{agent};
+  REQUIRE(store.SetMany(
+      {{repo, TrustDecision::kTrusted}, {vendor, TrustDecision::kUntrusted}}));
+  ResourceLoader loader({.cwd = app, .config_dir = agent});
+  const auto snapshot = loader.Reload();
+  REQUIRE(snapshot.has_value());
+  CHECK(snapshot->trust.trusted);
+  CHECK(snapshot->context_files.empty());
+  CHECK_FALSE(snapshot->diagnostics.empty());
 }
 
 TEST_CASE("Project Trust binds Skill discovery to the authorized directory") {

@@ -273,7 +273,9 @@ ReadModelBase BuildInitialReadModel(
   prefix.SyncBranch(history.ActiveRecordRefs(), pipeline, false);
   if (config.resources) {
     pike::config::ResourceLoaderOptions opts = *config.resources;
-    if (!history.cwd().empty() && opts.cwd != history.cwd()) {
+    if (!history.cwd().empty() &&
+        pike::config::CanonicalizePath(opts.cwd) !=
+            pike::config::CanonicalizePath(history.cwd())) {
       if (opts.project_trust_override == true)
         opts.project_trust_override.reset();
       opts.cwd = std::string{history.cwd()};
@@ -3459,7 +3461,7 @@ Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
       pike::config::ResolveConfigDir(resource_loader->options().config_dir));
   const pike::config::ProjectTrustStore store{config_dir};
   auto clear_overrides = [&]() {
-    resource_loader->ClearCliTrustOverride();
+    resource_loader->ClearCliTrustApproval();
     resource_loader->SetSessionTrustOverride(std::nullopt);
     session_trust_override.reset();
   };

@@ -4,6 +4,7 @@
 #include "pike/config/Skills.hpp"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +26,8 @@ struct LoadPromptTemplatesOptions {
   std::string cwd{};
   std::string config_dir{};
   bool project_trusted{false};
+  // Continuous authorized project range (cwd first) when resolved by trust.
+  std::span<const DirectoryIdentity> project_dirs{};
   bool include_defaults{true};
   std::vector<std::string> project_prompt_paths{};
   std::vector<std::string> settings_prompt_paths{};
