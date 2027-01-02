@@ -175,7 +175,7 @@ HydrateDeferredEntriesFromJsonlFile(
     const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsToolResult(const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsVisibleContent(const ConversationRecord& record) noexcept;
-[[nodiscard]] bool HasResumableContext(const ConversationHistory& history);
+[[nodiscard]] bool HasUnfinishedWork(const ConversationHistory& history);
 
 [[nodiscard]] inline std::int64_t CalculateContextTokens(
     const pike::ai::TokenUsage& u) noexcept {

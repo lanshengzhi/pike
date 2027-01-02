@@ -1857,75 +1857,81 @@ TEST_CASE(
   CHECK(saw_async_completed);
 }
 
+namespace hook_ups_test {
+
+struct SlowSteerHookFixture {
+  UpsRig rig{};
+  std::string started_marker{};
+  std::optional<pike::session::RunFinished> fin{};
+
+  void Setup(const char* script_name, const char* reply_text) {
+    started_marker = rig.root.Path() + "/steer-started";
+    const std::string body =
+        "import json, sys, time\n"
+        "o = json.loads(sys.stdin.read())\n"
+        "if o['delivery'] == 'steer':\n"
+        "    open('" +
+        started_marker +
+        "', 'w').write('1')\n"
+        "    time.sleep(30)\n";
+    const std::string script = pike::test::WriteHookTestScript(
+        rig.root.Path(), script_name, body, /*python=*/true);
+    rig.WriteUserHooks(
+        {UpsHookJson("slow-steer", script, R"({"timeout_ms":60000})")});
+    rig.Open(
+        {.turns = {ToolTurn({BashCall("c1", "true")}), TextTurn(reply_text)}});
+    auto& coord = rig.C();
+    CHECK(coord
+              .Submit(pike::session::SetQueueMode{
+                  .steering_mode = pike::config::QueueDeliveryMode::kAll})
+              .has_value());
+  }
+
+  void RunUntilSteerInHook() {
+    auto& coord = rig.C();
+    auto sub = OnFirstPatch<pike::session::ToolStarted>(coord, [&] {
+      CHECK(coord
+                .Submit(SubmitPrompt{
+                    .prompt = "steer one",
+                    .delivery = pike::session::PromptDelivery::kSteer})
+                .has_value());
+      CHECK(coord
+                .Submit(SubmitPrompt{
+                    .prompt = "steer two",
+                    .delivery = pike::session::PromptDelivery::kSteer})
+                .has_value());
+    });
+    CHECK(coord.Submit(SubmitPrompt{.prompt = "initial"}).has_value());
+    REQUIRE(PumpUntil(
+        rig.loop, [&] { return pike::test::HookFileExists(started_marker); },
+        5s));
+    sub.Reset();
+    CHECK(coord.Snapshot().queued_prompts.empty());
+  }
+};
+
+}  // namespace hook_ups_test
+
 TEST_CASE(
     "Hook user_prompt_submit: ClearQueuedPrompts discards input awaiting a "
     "hook without aborting the run") {
   using namespace hook_ups_test;
-
-  UpsRig rig;
-  const std::string started_marker = rig.root.Path() + "/steer-started";
-  const std::string log_path = rig.root.Path() + "/deliveries.log";
-  std::string body =
-      "import json, sys, time\n"
-      "o = json.loads(sys.stdin.read())\n"
-      "with open('" +
-      log_path +
-      "', 'a') as f:\n"
-      "    f.write(o['delivery'] + ':' + o['prompt'] + '\\n')\n"
-      "if o['delivery'] == 'steer':\n"
-      "    open('" +
-      started_marker +
-      "', 'w').write('1')\n"
-      "    time.sleep(30)\n";
-  const std::string script = pike::test::WriteHookTestScript(
-      rig.root.Path(), "slow-steer-clear.py", body, /*python=*/true);
-  rig.WriteUserHooks(
-      {UpsHookJson("slow-steer-clear", script, R"({"timeout_ms":60000})")});
-  rig.Open({.turns = {ToolTurn({BashCall("c1", "true")}),
-                      TextTurn("completed without cleared steers")}});
-  auto& coord = rig.C();
-  EventLoop& loop = rig.loop;
-  CHECK(coord
-            .Submit(pike::session::SetQueueMode{
-                .steering_mode = pike::config::QueueDeliveryMode::kAll})
-            .has_value());
-
-  std::optional<RunFinished> fin;
-  auto rf_sub = OnPatch<RunFinished>(coord, [&](const auto& rf) { fin = rf; });
-  auto sub = OnFirstPatch<pike::session::ToolStarted>(coord, [&] {
-    CHECK(coord
-              .Submit(SubmitPrompt{
-                  .prompt = "steer one",
-                  .delivery = pike::session::PromptDelivery::kSteer})
-              .has_value());
-    CHECK(coord
-              .Submit(SubmitPrompt{
-                  .prompt = "steer two",
-                  .delivery = pike::session::PromptDelivery::kSteer})
-              .has_value());
-  });
-
-  CHECK(coord.Submit(SubmitPrompt{.prompt = "initial"}).has_value());
-  REQUIRE(PumpUntil(
-      loop, [&] { return pike::test::HookFileExists(started_marker); }, 5s));
-  sub.Reset();
-  CHECK(coord.Snapshot().queued_prompts.empty());
+  SlowSteerHookFixture f;
+  f.Setup("slow-steer-clear.py", "completed without cleared steers");
+  auto& coord = f.rig.C();
+  auto rf_sub =
+      OnPatch<RunFinished>(coord, [&](const auto& rf) { f.fin = rf; });
+  f.RunUntilSteerInHook();
 
   REQUIRE(coord.Submit(pike::session::ClearQueuedPrompts{}).has_value());
-  REQUIRE(PumpUntil(loop, [&] { return fin.has_value(); }, 5s));
+  REQUIRE(PumpUntil(f.rig.loop, [&] { return f.fin.has_value(); }, 5s));
   rf_sub.Reset();
 
-  CHECK(fin->outcome == RunOutcome::kCompleted);
+  CHECK(f.fin->outcome == RunOutcome::kCompleted);
   CHECK(coord.turn_settled());
   CHECK(coord.Snapshot().queued_prompts.empty());
-  CHECK(CountUpsPromptRecords(coord.Snapshot()) == 1U);
-  CHECK(FindRecord<UserPromptRecord>(coord.Snapshot(), [](const auto& u) {
-          return u.text == "steer one";
-        }) == nullptr);
-  CHECK(FindRecord<UserPromptRecord>(coord.Snapshot(), [](const auto& u) {
-          return u.text == "steer two";
-        }) == nullptr);
-  for (const auto& req : rig.models->Inference().RecordedRequests()) {
+  CHECK(hook_ups_test::CountUpsPromptRecords(coord.Snapshot()) == 1U);
+  for (const auto& req : f.rig.models->Inference().RecordedRequests()) {
     for (const auto& m : req.messages) {
       CHECK(m.content.find("steer one") == std::string::npos);
       CHECK(m.content.find("steer two") == std::string::npos);
@@ -1937,58 +1943,20 @@ TEST_CASE(
     "Hook user_prompt_submit: interrupt with clear_user_queue drops input "
     "awaiting a hook") {
   using namespace hook_ups_test;
-
-  UpsRig rig;
-  const std::string started_marker = rig.root.Path() + "/steer-started";
-  std::string body =
-      "import json, sys, time\n"
-      "o = json.loads(sys.stdin.read())\n"
-      "if o['delivery'] == 'steer':\n"
-      "    open('" +
-      started_marker +
-      "', 'w').write('1')\n"
-      "    time.sleep(30)\n";
-  const std::string script = pike::test::WriteHookTestScript(
-      rig.root.Path(), "slow-steer-int-clear.py", body, /*python=*/true);
-  rig.WriteUserHooks(
-      {UpsHookJson("slow-steer-int-clear", script, R"({"timeout_ms":60000})")});
-  rig.Open({.turns = {ToolTurn({BashCall("c1", "true")}),
-                      TextTurn("unused after abort")}});
-  auto& coord = rig.C();
-  EventLoop& loop = rig.loop;
-  CHECK(coord
-            .Submit(pike::session::SetQueueMode{
-                .steering_mode = pike::config::QueueDeliveryMode::kAll})
-            .has_value());
-
-  std::optional<RunFinished> fin;
-  auto rf_sub = OnPatch<RunFinished>(coord, [&](const auto& rf) { fin = rf; });
-  auto sub = OnFirstPatch<pike::session::ToolStarted>(coord, [&] {
-    CHECK(coord
-              .Submit(SubmitPrompt{
-                  .prompt = "steer one",
-                  .delivery = pike::session::PromptDelivery::kSteer})
-              .has_value());
-    CHECK(coord
-              .Submit(SubmitPrompt{
-                  .prompt = "steer two",
-                  .delivery = pike::session::PromptDelivery::kSteer})
-              .has_value());
-  });
-
-  CHECK(coord.Submit(SubmitPrompt{.prompt = "initial"}).has_value());
-  REQUIRE(PumpUntil(
-      loop, [&] { return pike::test::HookFileExists(started_marker); }, 5s));
-  sub.Reset();
-  CHECK(coord.Snapshot().queued_prompts.empty());
+  SlowSteerHookFixture f;
+  f.Setup("slow-steer-int-clear.py", "unused after abort");
+  auto& coord = f.rig.C();
+  auto rf_sub =
+      OnPatch<RunFinished>(coord, [&](const auto& rf) { f.fin = rf; });
+  f.RunUntilSteerInHook();
 
   REQUIRE(coord.Submit(pike::session::InterruptRun{.clear_user_queue = true})
               .has_value());
-  REQUIRE(PumpUntil(loop, [&] { return fin.has_value(); }, 5s));
+  REQUIRE(PumpUntil(f.rig.loop, [&] { return f.fin.has_value(); }, 5s));
   rf_sub.Reset();
 
-  CHECK(fin->outcome == RunOutcome::kAborted);
+  CHECK(f.fin->outcome == RunOutcome::kAborted);
   CHECK(coord.turn_settled());
   CHECK(coord.Snapshot().queued_prompts.empty());
-  CHECK(CountUpsPromptRecords(coord.Snapshot()) == 1U);
+  CHECK(hook_ups_test::CountUpsPromptRecords(coord.Snapshot()) == 1U);
 }

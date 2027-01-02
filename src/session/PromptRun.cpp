@@ -780,11 +780,14 @@ struct SessionCoordinator::Impl::PromptRun
     return flat;
   }
 
+  static std::string RawPromptText(const QueuedPrompt& item) {
+    return item.raw_text.empty() ? item.text : item.raw_text;
+  }
+
   pike::Task<prompt_hook_detail::UserPromptHookFold> RunQueuedItemHook(
       const QueuedPrompt& item, std::string_view delivery_name) {
-    const std::string raw = item.raw_text.empty() ? item.text : item.raw_text;
     prompt_hook_detail::UserPromptHookInput fields{};
-    fields.prompt = raw;
+    fields.prompt = RawPromptText(item);
     fields.delivery = std::string{delivery_name};
     fields.template_name = item.template_name;
     fields.invoked_skills = item.invoked_skills;
@@ -853,7 +856,10 @@ struct SessionCoordinator::Impl::PromptRun
   pike::Task<bool> TryDrainQueued(PromptDelivery delivery, bool& out_drained) {
     out_drained = false;
     Host* host = host_handle.Get();
-    if (!host || finished || host->prompt_queue_held) {
+    if (!host || finished) {
+      co_return false;
+    }
+    if (host->prompt_queue_held) {
       co_return true;
     }
     const auto queued = host->TakeQueuedPrompts(delivery);
@@ -906,7 +912,7 @@ struct SessionCoordinator::Impl::PromptRun
                                          std::move(fold.reason));
       }
 
-      const std::string raw = item.raw_text.empty() ? item.text : item.raw_text;
+      const std::string raw = RawPromptText(item);
       PendingDrainItem drained{};
       drained.id = item.id;
       drained.records.emplace_back(UserPromptRecord{
@@ -1714,22 +1720,61 @@ void SessionCoordinator::Impl::CancelClearedHookWait(
   }
 }
 
+void SessionCoordinator::Impl::ClearAllQueuedPrompts(bool cancel_hook_wait) {
+  if (next_queued_prompt_id > 1U) {
+    cleared_through_prompt_id =
+        std::max(cleared_through_prompt_id, next_queued_prompt_id - 1U);
+  }
+  const auto weak = lifetime.Weak();
+  if (!broker.State().queued_prompts.empty()) {
+    PublishQueue({});
+  }
+  if (cancel_hook_wait && weak.Alive()) {
+    CancelClearedHookWait(cleared_through_prompt_id);
+  }
+}
+
+Result<void> SessionCoordinator::Impl::SubmitResumeRun(
+    const ResumeRun& /*command*/) {
+  if (!detail::HasUnfinishedWork(history)) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot resume run: active branch has no unfinished work to "
+                "resume");
+  }
+  if (!broker.State().queued_prompts.empty()) prompt_queue_held = true;
+  const auto weak = lifetime.Weak();
+  const std::string turn_id = detail::GenerateSessionId();
+  last_run_error.reset();
+  Publish(PromptAdmitted{.prompt = {}, .turn_id = turn_id});
+  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
+    return Ok();
+  }
+  StartResumeRun(turn_id);
+  return Ok();
+}
+
 namespace detail {
 
-bool HasResumableContext(const ConversationHistory& history) {
+bool HasUnfinishedWork(const ConversationHistory& history) {
   const ActiveWindow window = history.ResolveActiveWindow();
   for (std::size_t i = window.records.size(); i > 0; --i) {
     const auto& record = *window.records[i - 1].record;
     if (std::holds_alternative<UserPromptRecord>(record) ||
-        std::holds_alternative<ToolExecutionRecord>(record) ||
+        detail::IsToolResult(record) ||
         std::holds_alternative<CustomMessageRecord>(record)) {
       return true;
     }
+    if (const auto* delta = std::get_if<RuntimeContextDeltaRecord>(&record)) {
+      if (delta->kind == "hook_context") {
+        return true;
+      }
+      continue;
+    }
     if (const auto* asst = std::get_if<AssistantTurnRecord>(&record)) {
-      if (asst->stop_reason == "aborted" || asst->stop_reason == "error") {
+      if (detail::IsAbortedOrErrorAssistant(record)) {
         continue;
       }
-      return false;
+      return asst->stop_reason == "tool_calls" && !asst->tool_calls.empty();
     }
   }
   return false;

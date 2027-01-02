@@ -90,6 +90,7 @@ struct Model {
   bool running{false};
   bool held{false};
   bool has_unfinished{false};
+  std::string model{"mock-model"};
   Queue queue{};
   std::vector<std::string> delivered{};
   // The run's own prompt is committed when its first turn settles. A run
@@ -150,9 +151,10 @@ struct Model {
     uncommitted = false;
     return std::nullopt;
   }
-  std::optional<ErrorCode> SwitchModel() const {
+  std::optional<ErrorCode> SwitchModel(std::string_view target) {
     if (running) return ErrorCode::kInvalidArgument;
-    if (!queue.empty()) return ErrorCode::kBusy;
+    if (target != model && !queue.empty()) return ErrorCode::kBusy;
+    model = target;
     return std::nullopt;
   }
   void EndTurn(bool tool_call) {
@@ -284,10 +286,12 @@ std::optional<std::string> Run(EventLoop& loop, tools::ToolPipeline& pipeline,
         expected = model.Resume();
         command = ResumeRun{};
         break;
-      case Op::Kind::kSwitchModel:
-        expected = model.SwitchModel();
-        command = SwitchModel{.model = "mock-model-b"};
+      case Op::Kind::kSwitchModel: {
+        const std::string_view target = op.flag ? "mock-model-b" : "mock-model";
+        expected = model.SwitchModel(target);
+        command = SwitchModel{.model = std::string{target}};
         break;
+      }
       case Op::Kind::kEndTurnText:
       case Op::Kind::kEndTurnTool:
       case Op::Kind::kFailTurn: {

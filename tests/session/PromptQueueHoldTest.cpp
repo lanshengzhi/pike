@@ -287,8 +287,6 @@ TEST_CASE("PromptQueue hold: CycleModel requires deciding on held input") {
 TEST_CASE(
     "PromptQueue hold: ResumeRun rejects when active branch has no unfinished "
     "work") {
-  SessionTestFixture fixture;
-
   SUBCASE("empty branch") {
     Rig rig{{TextTurn("unused")}};
     const auto res = rig.session().Submit(ResumeRun{});
@@ -318,6 +316,7 @@ TEST_CASE(
   }
 
   SUBCASE("text answer cut off by length") {
+    SessionTestFixture fixture;
     pike::ai::MockScript script;
     script.turns.push_back({.events = {TextDelta{"truncated"},
                                        pike::ai::StreamFinished{
@@ -334,6 +333,32 @@ TEST_CASE(
     CHECK_FALSE(res.has_value());
     if (!res) CHECK(res.error().code == ErrorCode::kInvalidArgument);
   }
+}
+
+TEST_CASE(
+    "PromptQueue hold: no-op SwitchModel allowed while single-model CycleModel "
+    "fails Busy") {
+  SessionTestFixture fixture;
+  auto models = pike::ai::ModelRuntime::CreateMock({
+      .turns = {FailingTurn(), TextTurn("ok")},
+      .models = {{.id = "only-model", .name = "Only", .provider = "mock"}},
+  });
+  auto session = OpenInMemorySession(fixture.loop, models, fixture.pipeline,
+                                     "s-noop-switch", {.model = "only-model"});
+  {
+    auto during = OnFirstPatch<AssistantTextDelta>(*session, [&] {
+      REQUIRE(session->Submit(SubmitPrompt{"held"}).has_value());
+      REQUIRE(session->Submit(InterruptRun{}).has_value());
+    });
+    REQUIRE_FALSE(PromptSync(fixture.loop, *session, "first").has_value());
+  }
+  REQUIRE(Queued(*session) == Texts{"held"});
+
+  CHECK(session->Submit(SwitchModel{.model = "only-model"}).has_value());
+  const auto cycled = session->CycleModel(false);
+  CHECK_FALSE(cycled.has_value());
+  if (!cycled) CHECK(cycled.error().code == ErrorCode::kBusy);
+  CHECK(Queued(*session) == Texts{"held"});
 }
 
 TEST_CASE(
@@ -374,4 +399,125 @@ TEST_CASE(
   REQUIRE(PromptSync(rig.fixture.loop, session, "D").has_value());
   CHECK(session.Snapshot().settled());
   CHECK(Prompts(session) == Texts{"first", "D", "B", "A", "C"});
+}
+
+TEST_CASE(
+    "PromptQueue hold: ResumeRun accepts blocked stop-hook context after "
+    "error") {
+  SessionTestFixture fixture;
+  auto models = pike::ai::ModelRuntime::CreateMock({
+      .turns = {TextTurn("resumed stop hook")},
+  });
+  const std::string path = fixture.workspace.Path() + "/stop-hook.jsonl";
+  const std::string jsonl =
+      R"({"type":"session","version":4,"id":"s-sh","timestamp":"2026-01-01T00:00:00.000Z","cwd":")" +
+      fixture.workspace.Path() +
+      R"("})"
+      "\n"
+      R"({"type":"user","id":"u1","parent_id":null,"timestamp":"2026-01-01T00:00:01.000Z","text":"task"})"
+      "\n"
+      R"({"type":"assistant","id":"a1","parent_id":"u1","timestamp":"2026-01-01T00:00:02.000Z","text":"done","stop_reason":"stop"})"
+      "\n"
+      R"({"type":"runtime_context_delta","id":"d1","parent_id":"a1","timestamp":"2026-01-01T00:00:03.000Z","kind":"hook_context","content":"keep going"})"
+      "\n"
+      R"({"type":"assistant","id":"a2","parent_id":"d1","timestamp":"2026-01-01T00:00:04.000Z","text":"","stop_reason":"error","error_message":"boom"})"
+      "\n";
+  REQUIRE(TryWriteFile(path, jsonl));
+  auto loaded =
+      OpenDurableSession(fixture.loop, models, fixture.pipeline,
+                         SessionOpenSpec::Open(path, fixture.workspace.Path()),
+                         {.model = "mock-model"});
+  REQUIRE(loaded->Submit(ResumeRun{}).has_value());
+  REQUIRE(PumpUntil(
+      fixture.loop,
+      [&] { return loaded->Snapshot().status == SessionStatus::kIdle; }, 5s));
+  CHECK(loaded->Snapshot().last_outcome == RunOutcome::kCompleted);
+}
+
+TEST_CASE(
+    "PromptQueue hold: ResumeRun accepts unresolved tool_calls with missing "
+    "results") {
+  SessionTestFixture fixture;
+  auto models = pike::ai::ModelRuntime::CreateMock({
+      .turns = {TextTurn("recovered after missing tool result")},
+  });
+  const std::string path = fixture.workspace.Path() + "/missing-tool.jsonl";
+  const std::string jsonl =
+      R"({"type":"session","version":4,"id":"s-mt","timestamp":"2026-01-01T00:00:00.000Z","cwd":")" +
+      fixture.workspace.Path() +
+      R"("})"
+      "\n"
+      R"({"type":"user","id":"u1","parent_id":null,"timestamp":"2026-01-01T00:00:01.000Z","text":"run tool"})"
+      "\n"
+      R"({"type":"assistant","id":"a1","parent_id":"u1","timestamp":"2026-01-01T00:00:02.000Z","text":"","stop_reason":"tool_calls","tool_calls":[{"id":"tc1","name":"bash","arguments":"{\"command\":\"true\"}"}]})"
+      "\n";
+  REQUIRE(TryWriteFile(path, jsonl));
+  auto loaded =
+      OpenDurableSession(fixture.loop, models, fixture.pipeline,
+                         SessionOpenSpec::Open(path, fixture.workspace.Path()),
+                         {.model = "mock-model"});
+  REQUIRE(loaded->Submit(ResumeRun{}).has_value());
+  REQUIRE(PumpUntil(
+      fixture.loop,
+      [&] { return loaded->Snapshot().status == SessionStatus::kIdle; }, 5s));
+  CHECK(loaded->Snapshot().last_outcome == RunOutcome::kCompleted);
+}
+
+TEST_CASE(
+    "PromptQueue hold: SwitchBranch summary aborts Busy when input arrives "
+    "during summary") {
+  SessionTestFixture fixture;
+  pike::ai::MockScript script;
+  script.turns = {TextTurn("first"), TextTurn("second"), TextTurn("summary"),
+                  TextTurn("after summary")};
+  pike::ai::MockStreamControl held_summary;
+  bool summary_started = false;
+  script.hook =
+      [&](const pike::ai::InferenceRequest&,
+          pike::ai::MockStreamControl ctrl) -> pike::ai::MockCancelCallback {
+    if (ctrl.turn_index == 2U) {
+      summary_started = true;
+      held_summary = std::move(ctrl);
+      return {};
+    }
+    ctrl.replay_scripted();
+    return {};
+  };
+  SessionTestFixture::Run run{fixture.loop,
+                              fixture.pipeline,
+                              std::move(script),
+                              "s-sb-race",
+                              {.model = "mock-model"}};
+  auto& session = run.coordinator;
+  REQUIRE(PromptSync(fixture.loop, session, "p1").has_value());
+  REQUIRE(PromptSync(fixture.loop, session, "p2").has_value());
+
+  std::optional<BranchSummaryFinished> finished;
+  auto sub = OnPatch<BranchSummaryFinished>(
+      session, [&](const auto& ev) { finished = ev; });
+  REQUIRE(
+      session.Submit(SwitchBranch{.record_id = "", .generate_summary = true})
+          .has_value());
+  REQUIRE(summary_started);
+  REQUIRE(session.Submit(SubmitPrompt{"arrived during summary"}).has_value());
+  held_summary.emit(TextDelta{"branch summary"});
+  held_summary.emit(pike::ai::StreamFinished{pike::ai::FinishReason::kStop});
+  held_summary.finish(pike::Ok());
+  REQUIRE(PumpUntil(fixture.loop, [&] { return finished.has_value(); }, 5s));
+  sub.Reset();
+
+  CHECK_FALSE(finished->success);
+  CHECK(finished->error_code == "Busy");
+  CHECK_FALSE(session.Snapshot().active_cursor.empty());
+  bool saw_branch_head = false;
+  for (const auto& entry : session.Snapshot().records) {
+    if (entry.record &&
+        std::holds_alternative<BranchHeadRecord>(*entry.record)) {
+      saw_branch_head = true;
+    }
+  }
+  CHECK_FALSE(saw_branch_head);
+  REQUIRE(PumpUntil(
+      fixture.loop, [&] { return session.Snapshot().settled(); }, 5s));
+  CHECK(Prompts(session) == Texts{"p1", "p2", "arrived during summary"});
 }

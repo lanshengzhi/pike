@@ -1700,20 +1700,6 @@ void SessionCoordinator::Impl::PublishQueue(std::vector<QueuedPrompt> prompts) {
   Publish(QueuedPromptsChanged{.prompts = std::move(prompts)});
 }
 
-void SessionCoordinator::Impl::ClearAllQueuedPrompts(bool cancel_hook_wait) {
-  if (next_queued_prompt_id > 1U) {
-    cleared_through_prompt_id =
-        std::max(cleared_through_prompt_id, next_queued_prompt_id - 1U);
-  }
-  const auto weak = lifetime.Weak();
-  if (!broker.State().queued_prompts.empty()) {
-    PublishQueue({});
-  }
-  if (cancel_hook_wait && weak.Alive()) {
-    CancelClearedHookWait(cleared_through_prompt_id);
-  }
-}
-
 Result<void> SessionCoordinator::Impl::EnqueuePrompt(PreparedPrompt prepared,
                                                      PromptDelivery delivery) {
   if (broker.State().queued_prompts.size() >= config.max_queued_prompts) {
@@ -2473,6 +2459,10 @@ SessionCoordinator::Impl::SubmitInjectHistory(
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
   }
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch model while queued prompts are pending");
+  }
   if (command.context.empty() && command.messages.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "inject_history requires non-empty 'context' or 'messages'");
@@ -2870,31 +2860,13 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
   return AdmitOrEnqueuePrompt(command);
 }
 
-Result<void> SessionCoordinator::Impl::SubmitResumeRun(
-    const ResumeRun& /*command*/) {
-  if (!detail::HasResumableContext(history)) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "cannot resume run: active branch has no unfinished work to "
-                "resume");
-  }
-  if (!broker.State().queued_prompts.empty()) prompt_queue_held = true;
-  const auto weak = lifetime.Weak();
-  const std::string turn_id = detail::GenerateSessionId();
-  last_run_error.reset();
-  Publish(PromptAdmitted{.prompt = {}, .turn_id = turn_id});
-  if (!weak.Alive() || broker.State().status == SessionStatus::kClosed) {
-    return Ok();
-  }
-  StartResumeRun(turn_id);
-  return Ok();
-}
-
 Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
     const SwitchModel& command,
     std::optional<pike::ai::ThinkingLevel> scoped_thinking) {
-  if (!broker.State().queued_prompts.empty()) {
+  if (command.model != settings.Effective().model &&
+      !broker.State().queued_prompts.empty()) {
     return Fail(ErrorCode::kBusy,
-                "cannot switch model while queued prompts are held");
+                "cannot switch model while queued prompts are pending");
   }
   const auto catalog = models.Catalog();
   const auto previous_info = catalog.ResolveModel(settings.Effective().model);
@@ -2946,7 +2918,7 @@ void SessionCoordinator::Impl::OnCatalogUpdated() {
                             : std::nullopt;
   if ((resolved && coord_detail::IsProviderReadyForModel(
                        catalog, resolved->provider, is_mock)) ||
-      HasActiveWork()) {
+      HasActiveWork() || !broker.State().queued_prompts.empty()) {
     RefreshModelMetadata();
     return;
   }
@@ -2984,6 +2956,10 @@ SessionCoordinator::Impl::CycleModel(bool backward) {
   if (HasActiveWork()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot execute command while work is active");
+  }
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch model while queued prompts are pending");
   }
   const auto& snap = broker.State();
   const std::string_view active_id =
@@ -3364,6 +3340,10 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
     std::string summary, std::optional<pike::ai::TokenUsage> usage,
     std::string details_json) {
   const auto weak = lifetime.Weak();
+  if (!broker.State().queued_prompts.empty()) {
+    return Fail(ErrorCode::kBusy,
+                "cannot switch branch while queued prompts are pending");
+  }
   const std::string previous_cursor{history.active_cursor()};
   const HistoryMark mark = MarkHistory();
   if (target_id.empty()) {
@@ -3437,7 +3417,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     const SwitchBranch& value) {
   if (!broker.State().queued_prompts.empty()) {
     return Fail(ErrorCode::kBusy,
-                "cannot switch branch while queued prompts are held");
+                "cannot switch branch while queued prompts are pending");
   }
   const auto weak = lifetime.Weak();
   PIKE_TRY(EnsureFullHistoryLoaded());
