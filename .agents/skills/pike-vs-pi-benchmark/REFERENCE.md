@@ -32,7 +32,6 @@ Read this before interpreting a result. The numbers at the bottom are a sanity c
 | C3 | Multi-tool search → batch `edit` → `bash` verify on disposable per-arm fixtures (checks JSON + disk mutations): 7 arms (same Pike/Pi parity matrix as C1) | `scripts/bench/bench_tools.py --only c3` |
 | C4 | Two-turn **Script Store** (`store`/`load`) reuse (`--mode host` / `--mode rpc`) on a deterministic 24-package fixture: Turn 1 scans & persists `pkg_index` with compact output (≤300 chars); Turn 2 derives 6 metrics via `load("pkg_index")` with zero file/shell re-scanning (4 arms: Pike/Pi × `on`/`only`) | `scripts/bench/bench_tools.py --only c4` |
 | F1–F5 | Daily C++ development on FTXUI: source location, feature + hidden GTest, bug fix, 3-turn dev, 42-file aggregation (manual target-repo recipe) | manual Host-RPC driver, FTXUI worktree |
-| AP20 | 20 agent tasks through `--mode agents` vs 20 `--mode host` processes | loopback SSE harness, `pike::agents::AgentPool` |
 
 For live scenarios, pin `pi/magpie/opencode-go/deepseek-v4.1-flash` with thinking `high` (or the active model the user approved), align isolated Pike and Pi configs to the same wire protocol, use byte-identical prompts, and run each arm in its own disposable worktree from the same base commit.
 

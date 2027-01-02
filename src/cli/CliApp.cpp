@@ -11,10 +11,11 @@
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/Version.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -35,16 +36,13 @@ struct RawCliOptions {
       model_arg{}, api_key_arg{}, thinking_arg{}, tui_mode_arg{},
       use_theme_arg{}, list_models_search{}, session_arg{}, session_id{},
       session_dir{}, fork_arg{}, session_name{}, system_prompt_arg{},
-      max_concurrency_arg{}, daemon_socket_arg{}, daemon_key_arg{},
-      codemode_mode_arg{}, hooks_arg{};
+      daemon_socket_arg{}, daemon_key_arg{}, codemode_mode_arg{}, hooks_arg{};
   std::optional<DaemonRoutingMode> explicit_daemon_mode{};
   std::vector<std::string> models_args{}, prompt_parts{};
   bool print_flag{false}, list_models_flag{false}, list_models_refresh{false},
       list_models_all{false}, offline_flag{false}, verbose_flag{false},
-      continue_session{false}, resume_picker{false}, no_session{false},
-      warm_cache_flag{false};
+      continue_session{false}, resume_picker{false}, no_session{false};
   pike::frontend::SessionSpec spec{};
-  std::size_t agent_max_concurrency{4};
 };
 
 std::optional<DaemonRoutingMode> ParseDaemonModeValue(
@@ -107,15 +105,8 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
         o ? &o->thinking_arg : nullptr),
       v("--mode", "", "MODE",
         "Output/interaction mode: text (default) and json take prompts/stdin; "
-        "host and agents read requests on stdin",
+        "host reads requests on stdin",
         o ? &o->mode_arg : nullptr),
-      v("--max-concurrency", "", "N",
-        "Maximum simultaneous tasks for --mode agents (default: 4)",
-        o ? &o->max_concurrency_arg : nullptr),
-      b("--warm-cache", "",
-        "Warm shared prefix cache with leader turn before fanning out (--mode "
-        "agents)",
-        o ? &o->warm_cache_flag : nullptr),
       b("--print", "-p", "Non-interactive mode: process prompt and exit",
         o ? &o->print_flag : nullptr),
       v("--tui-mode", "", "MODE",
@@ -286,27 +277,12 @@ Status ValidateOptions(RawCliOptions& o,
     }
   }
   if (o.mode_arg && *o.mode_arg != "text" && *o.mode_arg != "json" &&
-      *o.mode_arg != "host" && *o.mode_arg != "agents") {
+      *o.mode_arg != "host") {
     return BadArg(StrCat({"Error: Invalid --mode \"", *o.mode_arg,
-                          "\". Valid values: text, json, host, agents"}));
+                          "\". Valid values: text, json, host"}));
   }
-  if (o.print_flag && (o.mode_arg == "host" || o.mode_arg == "agents")) {
-    return BadArg("Error: --print cannot be combined with --mode " +
-                  *o.mode_arg);
-  }
-  if (o.max_concurrency_arg) {
-    if (o.mode_arg != "agents") {
-      return BadArg("Error: --max-concurrency requires --mode agents");
-    }
-    const auto parsed =
-        detail::ParseUnsignedInt<std::uint64_t>(*o.max_concurrency_arg);
-    if (!parsed || *parsed == 0) {
-      return BadArg("Error: --max-concurrency requires a positive integer");
-    }
-    o.agent_max_concurrency = static_cast<std::size_t>(*parsed);
-  }
-  if (o.warm_cache_flag && o.mode_arg != "agents") {
-    return BadArg("Error: --warm-cache requires --mode agents");
+  if (o.print_flag && o.mode_arg == "host") {
+    return BadArg("Error: --print cannot be combined with --mode host");
   }
   if (o.provider_arg && !o.model_arg) {
     return BadArg(
@@ -507,13 +483,13 @@ void PopulateSessionOpenFields(const RawCliOptions& o,
 
 Result<DaemonRoutingMode> ResolveDaemonRouting(const RawCliOptions& o,
                                                const CliEnvironment& env,
-                                               bool is_tui, bool is_agents) {
-  if (is_tui || is_agents) {
+                                               bool is_tui) {
+  if (is_tui) {
     if (o.explicit_daemon_mode == DaemonRoutingMode::kRequire ||
         o.daemon_key_arg.has_value()) {
       return BadArg(
-          StrCat({"Error: --daemon=on and --daemon-key cannot be used in ",
-                  is_tui ? "interactive TUI" : "--mode agents", " mode"}));
+          "Error: --daemon=on and --daemon-key cannot be used in interactive "
+          "TUI mode");
     }
     return DaemonRoutingMode::kOff;
   }
@@ -571,7 +547,6 @@ std::string FormatPikeHelp() {
       "  pike -p [OPTIONS] [--] [@files...] <prompt...>\n"
       "  pike --mode <text|json> [OPTIONS] [--] [@files...] [prompt...]\n"
       "  pike --mode host [OPTIONS]\n"
-      "  pike --mode agents [OPTIONS]\n"
       "  pike --list-models [SEARCH] [--offline] [--refresh] [--all]\n";
   for (const auto& cmd : commands) {
     out += "  pike ";
@@ -594,9 +569,6 @@ std::string FormatPikeHelp() {
                         "prints last answer, json emits events");
   detail::AppendHelpRow(out, "host",
                         "Reads Host Protocol frames on stdin; no positional "
-                        "prompts or -p");
-  detail::AppendHelpRow(out, "agents",
-                        "Reads one JSON task per line on stdin; no positional "
                         "prompts or -p");
   out +=
       "\nOptions:\n"
@@ -760,37 +732,35 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   }
 
   const bool is_host = o.mode_arg == "host";
-  const bool is_agents = o.mode_arg == "agents";
   const bool explicit_non_interactive = o.print_flag || o.mode_arg.has_value();
-  const bool is_tui = !is_host && !is_agents && !explicit_non_interactive &&
-                      env.stdin_tty && env.stdout_tty;
+  const bool is_tui =
+      !explicit_non_interactive && env.stdin_tty && env.stdout_tty;
   auto fail_resume = [](std::string_view label) {
     return cli_app_detail::BadArg(StrCat(
         {"Error: --resume requires an interactive terminal; use --session "
          "<path|id> or --continue in ",
          label, " mode"}));
   };
-  if (is_host || is_agents) {
-    if (o.resume_picker) return fail_resume(is_host ? "host" : "agents");
+  if (is_host) {
+    if (o.resume_picker) return fail_resume("host");
     if (!o.prompt_parts.empty()) {
       return cli_app_detail::BadArg(
-          std::string{"Error: --mode "} + (is_host ? "host" : "agents") +
-          " reads tasks from stdin and does not accept positional prompts");
+          "Error: --mode host reads tasks from stdin and does not accept "
+          "positional prompts");
     }
   } else if (!is_tui && o.resume_picker) {
     return fail_resume(explicit_non_interactive ? "print" : "non-interactive");
   }
 
-  PIKE_ASSIGN_OR_RETURN(
-      const DaemonRoutingMode daemon_mode,
-      cli_app_detail::ResolveDaemonRouting(o, env, is_tui, is_agents));
+  PIKE_ASSIGN_OR_RETURN(const DaemonRoutingMode daemon_mode,
+                        cli_app_detail::ResolveDaemonRouting(o, env, is_tui));
 
   cli_app_detail::PopulateSessionOpenFields(o, o.spec);
   if (o.system_prompt_arg)
     o.spec.system_prompt = std::move(*o.system_prompt_arg);
   if (o.hooks_arg) {
-    // An agent task, a resumed session or PIKE_WORKSPACE can put the session in
-    // another directory, so the path is only correct here.
+    // Resolve relative to the operator's directory before resuming a session
+    // or applying PIKE_WORKSPACE.
     o.spec.hooks_config_path = pike::config::ResolvePath(*o.hooks_arg);
   }
   o.spec.provider = o.provider_arg.value_or("");
@@ -803,13 +773,10 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   o.spec.allow_interactions = is_tui || is_host;
 
   CliPlan plan;
-  plan.action = is_host     ? CliAction::kHost
-                : is_agents ? CliAction::kAgents
-                : is_tui    ? CliAction::kTui
-                            : CliAction::kPrint;
+  plan.action = is_host  ? CliAction::kHost
+                : is_tui ? CliAction::kTui
+                         : CliAction::kPrint;
   plan.agent_dir = std::move(o.agent_dir);
-  plan.agent_max_concurrency = o.agent_max_concurrency;
-  plan.agent_warm_prefix_cache = o.warm_cache_flag;
   plan.runtime = {
       .spec = std::move(o.spec),
       .async_mcp_startup = true,

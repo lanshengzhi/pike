@@ -1,4 +1,3 @@
-#include "pike/cli/AgentsMode.hpp"
 #include "pike/cli/CliApp.hpp"
 #include "pike/cli/DaemonCommand.hpp"
 #include "pike/cli/GenerateCommand.hpp"
@@ -281,12 +280,6 @@ int main(int argc, char** argv) {
       }
       return pike::cli::RunHostMode(host_opts);
     }
-    case pike::cli::CliAction::kAgents:
-      return pike::cli::RunAgentsMode(pike::cli::AgentsOptions{
-          .runtime = std::move(plan.runtime),
-          .max_concurrency = plan.agent_max_concurrency,
-          .warm_prefix_cache = plan.agent_warm_prefix_cache,
-      });
   }
   return 0;
 }
