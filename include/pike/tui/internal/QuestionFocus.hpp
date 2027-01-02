@@ -13,9 +13,15 @@ class QuestionFocus {
  public:
   using Time = EventLoop::Deadline;
 
-  void Follow(bool open, bool replaced = false) noexcept {
-    if (open == open_ && !replaced) return;
-    open_ = open;
+  enum class Target : std::uint8_t { kNone, kInteraction, kChoice, kStartup };
+
+  void Track(Target target) noexcept {
+    if (target == target_) return;
+    target_ = target;
+    Reset();
+  }
+
+  void Reset() noexcept {
     ++generation_;
     ready_at_.reset();
   }
@@ -25,15 +31,15 @@ class QuestionFocus {
   }
 
   void Drawn(std::uint64_t generation, Time now) noexcept {
-    if (open_ && generation == generation_ && !ready_at_) {
+    if (target_ != Target::kNone && generation == generation_ && !ready_at_) {
       ready_at_ = now + kQuiet;
     }
   }
 
   // Use the arrival time for the whole read, even when dispatching a key
   // draws a question or takes long enough for the quiet period to expire.
-  [[nodiscard]] bool TakesKey(Time arrived, Time now) noexcept {
-    if (!open_ || !ready_at_) return false;
+  [[nodiscard]] bool RouteToQuestion(Time arrived, Time now) noexcept {
+    if (target_ == Target::kNone || !ready_at_) return false;
     if (arrived >= *ready_at_) return true;
     ready_at_ = now + kQuiet;
     return false;
@@ -41,7 +47,7 @@ class QuestionFocus {
 
  private:
   static constexpr EventLoop::Milliseconds kQuiet{500};
-  bool open_{false};
+  Target target_{Target::kNone};
   std::uint64_t generation_{0};
   std::optional<Time> ready_at_{};
 };

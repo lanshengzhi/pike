@@ -1702,44 +1702,6 @@ void TuiController::OpenForkSelector() {
   Render();
 }
 
-void TuiController::HandleEarlyKey(const InputEvent& event,
-                                   std::string_view key_id) {
-  if (keybindings_.MatchesKeyId(key_id, "app.interrupt") ||
-      keybindings_.MatchesKeyId(key_id, "tui.select.cancel")) {
-    if (PromptShown()) return HandleEscape();
-    (void)HandleOverlayKeyEvent(event, key_id);
-    return;
-  }
-  // Keep a typed line in the draft. History navigation could replace it
-  // with the prompt that triggered this question.
-  if (keybindings_.MatchesKeyId(key_id, "tui.input.submit")) {
-    editor_.InsertNewline();
-    return AfterEditorEdit();
-  }
-  if (event.key == Key::kUp || event.key == Key::kDown) {
-    event.key == Key::kUp ? editor_.MoveUp(editor_wrap_width_)
-                          : editor_.MoveDown(editor_wrap_width_);
-    return AfterEditorEdit();
-  }
-  HandleEditorKey(event, key_id);
-}
-
-void TuiController::HandlePromptKey(const InputEvent& event,
-                                    std::string_view key_id) {
-  last_escape_at_.reset();
-  if (keybindings_.MatchesKeyId(key_id, "app.tools.expand") ||
-      keybindings_.MatchesKeyId(key_id, "app.suspend")) {
-    (void)HandleAppShortcutKey(key_id);
-    return;
-  }
-  if (auto answer = approval_.IsOpen()
-                        ? approval_.HandleKey(event, key_id, keybindings_)
-                        : question_.HandleKey(event, key_id, keybindings_)) {
-    return SubmitCmdAndRender(std::move(*answer));
-  }
-  Render();
-}
-
 void TuiController::OpenTrustSelector() {
   overlays_.OpenSimpleSelector(
       SimpleSelectorKind::kTrust,

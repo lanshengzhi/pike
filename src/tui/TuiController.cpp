@@ -658,7 +658,7 @@ void TuiController::Start() {
     }
   }
   lifetime_.Reset(this);
-  focus_.Follow(false);
+  focus_.Reset();
   progress_timer_.Cancel();
   esc_timer_.Cancel();
   interrupt_retry_timer_.Cancel();
@@ -907,7 +907,7 @@ void TuiController::HandleSessionReplaced(
   initial_msg_timer_.Cancel();
   pending_missing_cwd_resume_.reset();
   open_resume_picker_ = false;
-  focus_.Follow(false);
+  focus_.Reset();
   active_tool_started_at_.clear();
   session_cwd_override_ =
       std::exchange(pending_continue_cwd_override_, std::nullopt);
@@ -1253,7 +1253,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
 
 void TuiController::HandleResize(int columns, int rows) {
   renderer_.SetSize(columns, rows);
-  focus_.Follow(false);
+  focus_.Reset();
   RefreshStartupHeader();
   // In regular (scrollback) mode with large transcripts, every width change
   // must clear and re-emit the full scrollback buffer. Use leading + trailing
@@ -1300,7 +1300,7 @@ void TuiController::HandleSuspendSignal() {
   render_scheduler_.FlushIfDirty();
   render_scheduler_.Cancel();
   renderer_.Suspend();
-  focus_.Follow(false);
+  focus_.Reset();
   port_.SuspendProcess();
   suspending_ = false;
   if (exit_requested_ || editing_externally_) return;
@@ -1312,13 +1312,14 @@ void TuiController::HandleInputBytes(std::string_view bytes) {
   if (bytes.empty() || exit_requested_ || editing_externally_) return;
   const auto arrived = pike::EventLoop::Now();
   auto events = input_parser_.Feed(bytes, caps_.escape_timeout_ms > 0);
-  auto first = std::exchange(pending_arrival_, std::nullopt);
+  auto first_arrival = std::exchange(pending_arrival_, std::nullopt);
   if (input_parser_.HasPendingInput()) {
-    pending_arrival_ = events.empty() ? first.value_or(arrived) : arrived;
+    pending_arrival_ =
+        events.empty() ? first_arrival.value_or(arrived) : arrived;
   }
   for (const auto& ev : events) {
-    HandleInputEvent(ev, first.value_or(arrived));
-    first.reset();
+    HandleInputEvent(ev, first_arrival.value_or(arrived));
+    first_arrival.reset();
     if (exit_requested_ || editing_externally_) return;
   }
   if (input_parser_.HasPendingEscape() && !esc_timer_.Active()) {
@@ -1639,6 +1640,7 @@ void TuiController::OnKey(const InputEvent& event,
 void TuiController::DispatchKey(const InputEvent& event,
                                 std::string_view key_id,
                                 QuestionFocus::Time arrived) {
+  if (DispatchQuestionKey(event, key_id, arrived)) return;
   const bool is_clear =
       keybindings_.MatchesKeyId(key_id, "app.clear") || event.IsCtrl('c');
   if (is_clear && ModalShown() && !Activity().Interruptible() &&
@@ -1651,14 +1653,6 @@ void TuiController::DispatchKey(const InputEvent& event,
     last_escape_at_.reset();
     return HandleCtrlC();
   }
-  const bool asking = IsQuestion();
-  focus_.Follow(asking);
-  if (PromptShown() && keybindings_.MatchesKeyId(key_id, "app.exit"))
-    return RequestExit(0);
-  if (asking && !focus_.TakesKey(arrived, pike::EventLoop::Now())) {
-    return HandleEarlyKey(event, key_id);
-  }
-  if (PromptShown()) return HandlePromptKey(event, key_id);
   if (overlays_.IsOpen() && HandleOverlayKeyEvent(event, key_id)) {
     last_escape_at_.reset();
     return;
@@ -2256,7 +2250,8 @@ void TuiController::SyncActivity() {
   if (exit_requested_) return;
   const bool approval_opened = approval_.Follow(base_);
   const bool question_opened = question_.Follow(base_);
-  focus_.Follow(IsQuestion(), approval_opened || question_opened);
+  if (approval_opened || question_opened) focus_.Reset();
+  focus_.Track(FocusTarget());
   if (approval_opened) port_.Notify("pike: waiting for approval");
   if (question_opened) port_.Notify("pike: waiting for an answer");
   const ProgramStatus program = ActivityProgramStatus(
@@ -2537,10 +2532,9 @@ void TuiController::RenderFrameNow() {
   const int approx_transcript_h =
       std::max(1, rows - static_cast<int>(frame.dock_lines.size()));
   bool viewport_underfilled = false;
-  focus_.Follow(IsQuestion());
+  focus_.Track(FocusTarget());
   const auto generation = focus_.Generation();
-  const bool fits = !PromptShown() ||
-                    frame.dock_lines.size() < static_cast<std::size_t>(rows);
+  const bool fits = frame.FitsQuestion(content_w, rows, PromptShown());
   renderer_.RenderFrame(std::move(frame), [&](int tw) {
     auto layout = transcript_.Render(base_, tw, theme_, t_opts);
     if (renderer_.mode() == TuiMode::kFullscreen && base_.has_deferred_prefix &&

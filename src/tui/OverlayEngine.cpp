@@ -2759,6 +2759,17 @@ OverlayKind OverlayEngine::ActiveKind() const noexcept {
       active_);
 }
 
+bool OverlayEngine::NeedsQuietFocus() const noexcept {
+  if (std::holds_alternative<SimpleSelectorOverlay>(active_)) return true;
+  if (const auto* provider = std::get_if<ProviderOverlay>(&active_))
+    return provider->mode == ProviderOverlayMode::kAddConfirmHttp;
+  if (const auto* session = std::get_if<SessionOverlay>(&active_))
+    return !session->pending_delete_path.empty();
+  if (const auto* tree = std::get_if<TreeOverlay>(&active_))
+    return tree->sub_mode == TreeOverlay::SubMode::kSummaryChoice;
+  return false;
+}
+
 bool OverlayEngine::IsProviderListActive() const noexcept {
   const auto* p = std::get_if<ProviderOverlay>(&active_);
   return p != nullptr && (p->mode == ProviderOverlayMode::kList ||

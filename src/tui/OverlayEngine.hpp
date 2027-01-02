@@ -614,21 +614,7 @@ class OverlayEngine {
     return kind != OverlayKind::kNone && kind != OverlayKind::kCompletion;
   }
   [[nodiscard]] OverlayKind ActiveKind() const noexcept;
-  [[nodiscard]] bool IsQuestion() const noexcept {
-    const auto* selector =
-        std::get_if<overlay_storage::SimpleSelectorOverlay>(&active_);
-    const auto* provider =
-        std::get_if<overlay_storage::ProviderOverlay>(&active_);
-    const auto* session =
-        std::get_if<overlay_storage::SessionOverlay>(&active_);
-    const auto* tree = std::get_if<overlay_storage::TreeOverlay>(&active_);
-    return selector ||
-           (provider &&
-            provider->mode == ProviderOverlayMode::kAddConfirmHttp) ||
-           (session && !session->pending_delete_path.empty()) ||
-           (tree && tree->sub_mode ==
-                        overlay_storage::TreeOverlay::SubMode::kSummaryChoice);
-  }
+  [[nodiscard]] bool NeedsQuietFocus() const noexcept;
   [[nodiscard]] bool IsProviderListActive() const noexcept;
   [[nodiscard]] std::optional<bool> SessionOverlayAllDirs() const noexcept;
 

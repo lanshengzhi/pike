@@ -66,6 +66,66 @@ std::string Bash(std::string_view command) {
   return BashTurn("c1", R"({"command":")" + std::string{command} + R"("})");
 }
 
+TEST_CASE("Startup Session choice: delete requires a fresh answer") {
+  TempDir sessions, workspace;
+  tui::TuiOptions opts;
+  opts.runtime.spec.cwd = workspace.Path();
+  opts.runtime.spec.session_dir = sessions.Path();
+  opts.runtime.spec.session_name = "previous";
+  {
+    TuiHarness previous{{}, opts};
+    previous.SubmitAndWait("keep this");
+  }
+  opts.runtime.spec.session_name = "current";
+  opts.open_resume_picker = true;
+  TuiHarness h{{}, opts};
+  REQUIRE(h.vt.Contains("Select session"));
+  REQUIRE(h.vt.Contains("previous"));
+  REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
+  h.Type("previous\x04\x04");
+  CHECK(h.vt.Contains("Confirm delete?"));
+  h.Type("\x1b[27u");
+  h.SubmitLine("/resume");
+  CHECK(h.vt.Contains("previous"));
+}
+
+TEST_CASE("Project Trust: a clipped question cannot take an answer") {
+  tui::TuiOptions opts;
+  opts.prompt_project_trust_on_startup = true;
+  TuiHarness h{{}, opts, 100, 10};
+  REQUIRE(h.vt.Contains("Trust this project?"));
+  CHECK_FALSE(h.vt.Contains("Trust (save to trust.json)"));
+  REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
+  h.Type("\r");
+  CHECK(h.vt.Contains("Trust this project?"));
+  h.vt.Resize(100, 30);
+  h.session->Resize(100, 30);
+  REQUIRE(
+      h.WaitUntil([&] { return h.vt.Contains("Trust (save to trust.json)"); }));
+  REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
+  h.Type("\r");
+  CHECK_FALSE(h.vt.Contains("Trust this project?"));
+}
+
+TEST_CASE("Project Trust: closing and interrupting are immediate") {
+  TempDir cfg;
+  WriteFile(cfg.Path() + "/keybindings.json", R"({"app.interrupt":"enter"})");
+  tui::TuiOptions opts;
+  opts.runtime.spec.config_dir = cfg.Path();
+  opts.prompt_project_trust_on_startup = true;
+  TuiHarness h{{}, opts};
+  REQUIRE(h.vt.Contains("Trust this project?"));
+  SUBCASE("close") {
+    h.Type("\x04");
+    CHECK(h.session->ExitRequested());
+  }
+  SUBCASE("interrupt bound to Enter") {
+    h.Type("\r");
+    CHECK_FALSE(h.vt.Contains("Trust this project?"));
+    CHECK(ReadFileOrEmpty(cfg.Path() + "/trust.json").empty());
+  }
+}
+
 TEST_CASE("Tool Approval prompt: a key resets the quiet time") {
   ApprovalHarness a{Bash("echo tool-$((40+2))")};
   a.h.SubmitLine("go");
@@ -78,11 +138,31 @@ TEST_CASE("Tool Approval prompt: a key resets the quiet time") {
   CHECK(a.Selected("Decline"));
   CHECK(a.h.channel->Snapshot().pending_interactions.size() == 1U);
   REQUIRE(PumpLoopFor(a.h.channel->Loop(), 510ms).has_value());
-  a.h.Type("\x1b[200~\x1b[A\r\x1b[201~");
-  CHECK(a.Selected("Decline"));
   a.h.Type("\r");
   CheckLacks(a.Result(), "tool-42");
   CHECK(a.h.vt.Contains("firstsecond"));
+}
+
+TEST_CASE("Tool Approval prompt: pasted keys cannot confirm") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  a.Ask();
+  a.h.Type("\x1b[200~\x1b[A\r\x1b[201~");
+  CHECK(a.Selected("Decline"));
+  CHECK(a.h.channel->Snapshot().pending_interactions.size() == 1U);
+}
+
+TEST_CASE(
+    "Tool Approval prompt: clipboard text stays in the draft before focus") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  a.h.vt.SetNextPaste(
+      {.kind = tui::ClipboardPaste::Kind::kText, .text = "clipboard draft"});
+  a.h.SubmitLine("go");
+  REQUIRE(a.h.WaitUntil([&] { return a.Open(); }));
+  a.h.Type("\x16");
+  REQUIRE(PumpLoopFor(a.h.channel->Loop(), 510ms).has_value());
+  a.h.Type("\r");
+  CheckLacks(a.Result(), "tool-42");
+  CHECK(a.h.vt.Contains("clipboard draft"));
 }
 
 TEST_CASE("Tool Approval prompt: a split key keeps its original arrival time") {
@@ -386,11 +466,12 @@ TEST_CASE(
                 previous_key.reset();
               }
               open = true;
-              focus.Follow(true, op == FocusOp::kReplace);
+              if (op == FocusOp::kReplace) focus.Reset();
+              focus.Track(QuestionFocus::Target::kInteraction);
               break;
             case FocusOp::kWithdraw:
               open = false;
-              focus.Follow(false);
+              focus.Track(QuestionFocus::Target::kNone);
               break;
             case FocusOp::kDraw:
               if (open && !first_draw) first_draw = now;
@@ -406,7 +487,7 @@ TEST_CASE(
               const bool expected =
                   open && first_draw && now - *first_draw >= 500ms &&
                   (!previous_key || now - *previous_key >= 500ms);
-              if (focus.TakesKey(now, now) != expected)
+              if (focus.RouteToQuestion(now, now) != expected)
                 return "wrong keyboard owner";
               if (!expected) previous_key = now;
               break;

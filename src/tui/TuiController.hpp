@@ -195,13 +195,11 @@ class TuiController final {
   [[nodiscard]] bool PromptShown() const noexcept {
     return approval_.IsOpen() || question_.IsOpen();
   }
-  void HandleEarlyKey(const InputEvent& event, std::string_view key_id);
+  void HandlePreFocusKey(const InputEvent& event, std::string_view key_id);
   void HandlePromptKey(const InputEvent& event, std::string_view key_id);
-  [[nodiscard]] bool IsQuestion() const noexcept {
-    return PromptShown() || overlays_.IsQuestion() ||
-           (open_resume_picker_ &&
-            overlays_.ActiveKind() == OverlayKind::kSession);
-  }
+  bool DispatchQuestionKey(const InputEvent& event, std::string_view key_id,
+                           QuestionFocus::Time arrived);
+  [[nodiscard]] QuestionFocus::Target FocusTarget() const noexcept;
   [[nodiscard]] bool ModalShown() const noexcept {
     return overlays_.IsModalOpen() && !PromptShown();
   }
