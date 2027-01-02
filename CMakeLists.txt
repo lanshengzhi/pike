@@ -216,7 +216,7 @@ target_link_libraries(pike_ai
 )
 pike_enable_fast_build(pike_ai STD)
 
-include(cmake/GenerateSessionExportHtmlAssets.cmake)
+include(cmake/EmbedCompressedAssets.cmake)
 pike_embed_codemode_prelude(PIKE_CODEMODE_PRELUDE_ASSET)
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")
 add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES} ${PIKE_CODEMODE_PRELUDE_ASSET})
@@ -230,13 +230,9 @@ target_link_libraries(pike_tools
 )
 pike_enable_fast_build(pike_tools STD)
 
-pike_embed_session_export_html(PIKE_SESSION_EXPORT_HTML_ASSETS)
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
-add_library(pike_session STATIC ${PIKE_SESSION_SOURCES} ${PIKE_SESSION_EXPORT_HTML_ASSETS})
-target_include_directories(pike_session PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/session
-  ${CMAKE_CURRENT_BINARY_DIR}/generated
-)
+add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
+target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
 target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
 )

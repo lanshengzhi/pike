@@ -209,7 +209,9 @@ Retry, compaction, cache and [queue](#queue-interruption-and-recovery) overrides
 
 ## Session operations
 
-When idle, `new_session` (optional `session_id`, `parent_session`, `name`), `resume_session` (`session_path_or_id`), `clone_session` (copy the tree and cursor) and `import_session` (`input_path`) replace the attached session. Each returns `session_id` and `session_locator`. Opening a session does not start a Prompt Run. `export_session` returns `output_path` and emits `session_exported`. Supply an `output_path` ending in `.jsonl` for portable history. Otherwise Pike exports HTML.
+When idle, `new_session` (optional `session_id`, `parent_session`, `name`), `resume_session` (`session_path_or_id`), `clone_session` (copy the tree and cursor) and `import_session` (`input_path`) replace the attached session. Each returns `session_id` and `session_locator`. Opening a session does not start a Prompt Run.
+
+`export_session` writes the entire session tree as JSONL. Omit `output_path` or pass an empty string to use `pike-session-<session-id>.jsonl` in the session workspace. An explicit path can have any suffix. The response returns `output_path` and the `session_exported` patch includes that path and `format` set to `jsonl`.
 
 Use `set_session_name` with `name` to rename the whole session. The latest rename applies to every branch, including the root. Use `set_entry_label` with `target_id` and `label` to label a record. Send a null `label` to remove it.
 
