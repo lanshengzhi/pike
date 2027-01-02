@@ -1455,6 +1455,11 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
               : std::nullopt,
       .max_image_dimension = max_image_dim,
       .codemode_store = history.CollectCodemodeStore(),
+      .worker_time_zone =
+          config.worker_time_zone &&
+                  !models.Providers().UsesCredentialEnvironment("TZ")
+              ? config.worker_time_zone
+              : std::nullopt,
   };
 }
 

@@ -222,6 +222,8 @@ struct ToolBatchContext {
   std::optional<std::uint32_t> max_image_dimension{};
   std::optional<std::size_t> max_image_base64_bytes{};
   std::map<std::string, std::string> codemode_store{};
+  // The only optional input to the Worker environment. Empty strings mean UTC.
+  std::optional<std::string> worker_time_zone{};
   // A model response can only use names declared in its own request. Local
   // callers without an inference request use the live selection.
   std::optional<std::vector<std::string>> declared_tools{};
@@ -464,6 +466,8 @@ class ToolPipeline {
   std::size_t CancelActive();
 
  private:
+  friend void SetWorkerCommandForTests(ToolPipeline& pipeline,
+                                       std::vector<std::string> argv);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

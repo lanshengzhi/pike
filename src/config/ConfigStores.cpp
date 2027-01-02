@@ -744,7 +744,9 @@ pike::Task<std::optional<std::string>> ExecuteSecretCommandAsync(
   co_return std::string{trimmed};
 }
 
-std::optional<std::string> ResolveTemplateValue(std::string_view raw) {
+template <typename Lookup>
+std::optional<std::string> ResolveTemplateValue(std::string_view raw,
+                                                Lookup lookup) {
   std::string out;
   out.reserve(raw.size());
   for (std::size_t i = 0; i < raw.size();) {
@@ -774,7 +776,7 @@ std::optional<std::string> ResolveTemplateValue(std::string_view raw) {
       const std::string_view name =
           raw.substr(dollar + 2, close - (dollar + 2));
       if (IsValidEnvName(name)) {
-        auto val = ReadEnvNonEmpty(name);
+        auto val = lookup(name);
         if (!val.has_value()) return std::nullopt;
         out.append(*val);
       } else {
@@ -787,7 +789,7 @@ std::optional<std::string> ResolveTemplateValue(std::string_view raw) {
       std::size_t end = dollar + 2;
       while (end < raw.size() && IsEnvContChar(raw[end])) ++end;
       const std::string_view name = raw.substr(dollar + 1, end - (dollar + 1));
-      auto val = ReadEnvNonEmpty(name);
+      auto val = lookup(name);
       if (!val.has_value()) return std::nullopt;
       out.append(*val);
       i = end;
@@ -1079,6 +1081,17 @@ bool LookupCachedConfigCommand(std::string_view raw_value,
   return false;
 }
 
+bool ConfigValueReferencesEnv(std::string_view raw_value,
+                              std::string_view name) {
+  if (raw_value.starts_with('!') || !raw_value.contains('$')) return false;
+  // An absent lookup stops expansion at the first matching reference.
+  return !stores_detail::ResolveTemplateValue(
+      raw_value, [name](std::string_view key) -> std::optional<std::string> {
+        if (key == name) return std::nullopt;
+        return std::string{};
+      });
+}
+
 std::optional<std::string> ResolveConfigValue(std::string_view raw_value) {
   if (raw_value.empty()) return std::string{};
   if (raw_value.front() == '!') {
@@ -1086,14 +1099,16 @@ std::optional<std::string> ResolveConfigValue(std::string_view raw_value) {
     if (LookupCachedConfigCommand(raw_value, cached)) return cached;
     return std::nullopt;
   }
-  return stores_detail::ResolveTemplateValue(raw_value);
+  return stores_detail::ResolveTemplateValue(raw_value,
+                                             stores_detail::ReadEnvNonEmpty);
 }
 
 pike::Task<std::optional<std::string>> ResolveConfigValueAsync(
     pike::EventLoop& loop, std::string raw_value, pike::CancelToken token) {
   if (raw_value.empty()) co_return std::string{};
   if (raw_value.front() != '!') {
-    co_return stores_detail::ResolveTemplateValue(raw_value);
+    co_return stores_detail::ResolveTemplateValue(
+        raw_value, stores_detail::ReadEnvNonEmpty);
   }
   std::optional<std::string> cached;
   if (LookupCachedConfigCommand(raw_value, cached)) co_return cached;

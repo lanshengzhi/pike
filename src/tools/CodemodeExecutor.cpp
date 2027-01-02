@@ -1984,6 +1984,11 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
       std::move(host.initial_store);
   std::optional<WorkspaceEnvWire> workspace_env = std::move(host.workspace_env);
   std::vector<std::string> pending_namespaces = host.pending_namespaces;
+  pike::ProcDriver::SpawnConfig spawn_cfg{};
+  spawn_cfg.inherit_environment = false;
+  if (host.worker_time_zone) {
+    spawn_cfg.env_set.emplace_back("TZ", std::move(*host.worker_time_zone));
+  }
 
   auto session = std::make_shared<RunSession>(
       lifetime_.Weak(), request, effective_timeout_ms, args.timeout_ms,
@@ -1992,14 +1997,14 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
   active_sessions_.insert(session);
 
   const std::weak_ptr<RunSession> weak_session{session};
-  pike::ProcDriver::SpawnConfig spawn_cfg{};
   spawn_cfg.retain_output = false;
   spawn_cfg.stdin_pipe = true;
-  spawn_cfg.merge_stderr = false;
   spawn_cfg.termination_grace = std::chrono::milliseconds{200};
-
   auto spawned = procs_.Spawn(
-      {"/proc/self/exe", std::string{kInternalCodemodeWorkerFlag}},
+      worker_command_.empty()
+          ? std::vector<std::string>{"/proc/self/exe",
+                                     std::string{kInternalCodemodeWorkerFlag}}
+          : worker_command_,
       std::move(spawn_cfg),
       [weak_session](pike::ProcDriver::Stream stream, std::string_view data) {
         if (auto active = weak_session.lock()) {

@@ -5,6 +5,7 @@
 //                                 fsync(2)
 //   --deny-pr-set-dumpable        install a seccomp filter returning EPERM for
 //                                 prctl(PR_SET_DUMPABLE, ...) only
+//   --deny-pr-set-seccomp         reject a later PR_SET_SECCOMP call
 //   --umask-zero                  set umask(0) before exec so created modes
 //                                 match open(2)
 //   --pause-rename-after-file=<p> start counting rename(2)/renameat(2)/
@@ -100,7 +101,7 @@ bool InstallFsyncDenyFilter() {
   return ApplySeccompFilter(program, sizeof(program) / sizeof(program[0]));
 }
 
-bool InstallPrSetDumpableDenyFilter() {
+bool InstallPrctlDenyFilter(unsigned operation) {
   if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
     return false;
   }
@@ -115,8 +116,7 @@ bool InstallPrSetDumpableDenyFilter() {
                static_cast<std::uint32_t>(__NR_prctl), 0, 3),
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                static_cast<std::uint32_t>(offsetof(struct seccomp_data, args))),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-               static_cast<std::uint32_t>(PR_SET_DUMPABLE), 0, 1),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, operation, 0, 1),
       BPF_STMT(BPF_RET | BPF_K,
                SECCOMP_RET_ERRNO |
                    (static_cast<std::uint32_t>(EPERM) & SECCOMP_RET_DATA)),
@@ -354,7 +354,7 @@ bool ParsePrefixedArg(std::string_view arg, std::string_view prefix,
 
 int main(int argc, char** argv) {
   bool deny_fsync = false;
-  bool deny_pr_set_dumpable = false;
+  unsigned denied_prctl = 0;
   bool umask_zero = false;
   RenamePauseOptions pause_opts{};
   int argi = 1;
@@ -363,7 +363,9 @@ int main(int argc, char** argv) {
     if (cur == "--deny-fsync") {
       deny_fsync = true;
     } else if (cur == "--deny-pr-set-dumpable") {
-      deny_pr_set_dumpable = true;
+      denied_prctl = PR_SET_DUMPABLE;
+    } else if (cur == "--deny-pr-set-seccomp") {
+      denied_prctl = PR_SET_SECCOMP;
     } else if (cur == "--umask-zero") {
       umask_zero = true;
     } else if (ParsePrefixedArg(
@@ -400,7 +402,7 @@ int main(int argc, char** argv) {
   if (argi >= argc || argv[argi] == nullptr || argv[argi][0] == '\0') {
     std::fputs(
         "usage: pike_test_launcher [--deny-fsync] [--deny-pr-set-dumpable] "
-        "[--umask-zero] "
+        "[--deny-pr-set-seccomp] [--umask-zero] "
         "[--pause-rename-after-file=<p> | --pause-fchmod-after-file=<p>] "
         "[--pause-rename-ordinal=<N> | --pause-ordinal=<N>] "
         "[--arrived-file=<path> --release-file=<path>] [--] "
@@ -424,20 +426,16 @@ int main(int argc, char** argv) {
     return 126;
 #endif
   }
-  if (deny_pr_set_dumpable) {
+  if (denied_prctl != 0) {
 #if PIKE_TEST_LAUNCHER_HAS_SECCOMP
-    if (!InstallPrSetDumpableDenyFilter()) {
-      std::fputs(
-          "pike_test_launcher: failed to install PR_SET_DUMPABLE seccomp "
-          "filter\n",
-          stderr);
+    if (!InstallPrctlDenyFilter(denied_prctl)) {
+      std::fputs("pike_test_launcher: failed to install prctl filter\n",
+                 stderr);
       return 126;
     }
 #else
-    std::fputs(
-        "pike_test_launcher: --deny-pr-set-dumpable is unsupported on this "
-        "host\n",
-        stderr);
+    std::fputs("pike_test_launcher: prctl filter is unsupported on this host\n",
+               stderr);
     return 126;
 #endif
   }

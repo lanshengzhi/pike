@@ -40,7 +40,11 @@ Streamable HTTP reconnects use the last accepted, complete GET event for `Last-E
 
 ## Run a script or a Hook
 
-`--codemode-mode only` limits direct declarations while keeping eligible operations available through the selected `codemode` tool. Each nested operation goes through the tool pipeline. The JavaScript worker runs in a separate process and inherits Pike's environment. On Linux it sets `no_new_privs`, and on x86-64 and aarch64 installs a seccomp-BPF syscall allowlist before reading scripts, denying worker file, socket and process syscalls (except in AddressSanitizer builds, where the filter is disabled). Keep unrelated secrets out of that environment. See [Codemode boundaries](adr/0002-codemode-parity-boundaries.md) and [execution policy](adr/0004-execution-policy-and-tool-approval-gate.md) for the security assumptions.
+`--codemode-mode only` limits direct declarations while keeping eligible operations available through the selected `codemode` tool. Each nested operation goes through the tool pipeline.
+
+Pike starts each Worker with an empty environment. The only optional entry is `TZ` for JavaScript local dates. Pike passes it when the value is at most 256 bytes, contains no ASCII control characters and the Gateway does not use `TZ` as a credential source. Otherwise the Worker uses the system time zone.
+
+Before reading a script, the Worker closes descriptors above standard input, output and error, sets `no_new_privs` and checks its process limits. On Linux x86-64 and aarch64, seccomp-BPF denies file, socket and process creation syscalls. AddressSanitizer builds omit the filter and the address-space and process-count caps. Failed isolation reports `worker_failed`. See [Codemode boundaries](adr/0002-codemode-parity-boundaries.md) and [execution policy](adr/0004-execution-policy-and-tool-approval-gate.md).
 
 Each script gets a fresh Worker. Pike checks text, console output, images and return values against the Worker’s output limits. An invalid Worker message ends the script with `worker_failed` and discards its Script Store changes. Nested calls that already ran can still have effects. A promise left unsettled with no pending calls reports `script_error` with a stalled-script diagnostic.
 

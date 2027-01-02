@@ -8,6 +8,7 @@
 #include "pike/support/PathUtils.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/StringUtils.hpp"
+#include "pike/tools/internal/WorkerCommand.hpp"
 
 #include <limits.h>
 #include <sys/stat.h>
@@ -362,6 +363,7 @@ pike::Task<std::vector<ToolOutcome>> ToolPipeline::Impl::RunBatchCore(
                        .max_image_base64_bytes =
                            context.max_image_base64_bytes},
       .codemode_store = &codemode_store,
+      .worker_time_zone = std::move(context.worker_time_zone),
       .skip_unstarted = declined->Token(),
   };
 
@@ -501,6 +503,11 @@ void ToolPipeline::SetExecutionPolicy(ExecutionPolicy policy) {
   impl_->session_grants.clear();
   impl_->RecomputeAllowedRoots();
 }
+void SetWorkerCommandForTests(ToolPipeline& pipeline,
+                              std::vector<std::string> argv) {
+  pipeline.impl_->codemode_executor.SetWorkerCommandForTests(std::move(argv));
+}
+
 void ToolPipeline::SetHooksConfig(
     std::shared_ptr<const pike::config::HooksConfig> hooks) {
   impl_->hooks_config = std::move(hooks);

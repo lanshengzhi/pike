@@ -103,13 +103,10 @@ def start_frame(code: str) -> dict:
     return {
         "type": "start",
         "code": code,
-        "timeout_ms": 30000,
         "memory_limit_bytes": 64 * 1024 * 1024,
         "max_stack_bytes": 1024 * 1024,
         "max_output_chars": 4 * 1024 * 1024,
         "max_output_items": 256,
-        "max_tool_calls": 64,
-        "persistent": False,
         "callable_tools": [
             {
                 "raw_name": "echo_one",

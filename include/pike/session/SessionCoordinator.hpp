@@ -257,6 +257,8 @@ class SessionCoordinator {
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
     // (takes precedence over config.json retry.max_retries on reload).
     std::optional<std::uint32_t> env_recovery_max_retries{};
+    // Launch time zone for scripts, subject to the Gateway's current sources.
+    std::optional<std::string> worker_time_zone{};
     // Optional worker pool used for pure-value background filesystem work
     // (`/reload` / `/trust` resource scanning).
     pike::OffloadPool* offload_pool{nullptr};

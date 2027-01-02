@@ -15,6 +15,7 @@
 #include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -46,6 +47,19 @@ pike::Result<std::string> ResolveWorkspaceRoot() {
                           std::strerror(errno));
   }
   return std::string{cwd.data()};
+}
+
+// L5 Q295 permits up to 256 bytes without ASCII control characters.
+std::optional<std::string> WorkerTimeZone() {
+  const char* raw = std::getenv("TZ");
+  if (!raw) return std::nullopt;
+  const std::string_view zone{raw};
+  if (zone.size() > 256U || std::ranges::any_of(zone, [](unsigned char c) {
+        return c < 0x20U || c == 0x7fU;
+      })) {
+    return std::nullopt;
+  }
+  return std::string{zone};
 }
 
 pike::Result<std::optional<std::uint32_t>> ParseRecoveryMaxRetriesFromEnv() {
@@ -401,6 +415,7 @@ pike::Result<std::unique_ptr<SessionChannel>> SessionChannel::OpenInternal(
 
   pike::session::SessionCoordinator::Config session_config{};
   session_config.env_recovery_max_retries = max_retries;
+  session_config.worker_time_zone = WorkerTimeZone();
   session_config.recovery.max_retries =
       max_retries.value_or(initial_resources.settings.merged.retry.max_retries);
   if (!selection.model_key.empty() &&

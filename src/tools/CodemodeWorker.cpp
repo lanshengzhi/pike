@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <limits>
 #include <map>
@@ -289,10 +290,7 @@ bool SeccompDisabledByEnv() noexcept {
   return value != nullptr && std::string_view{value} == "off";
 }
 
-void InstallWorkerSeccompFilter() noexcept {
-  if constexpr (kAddressSanitizerActive) {
-    return;
-  }
+bool InstallWorkerSeccompFilter() noexcept {
 #if defined(__x86_64__)
   constexpr std::uint32_t kExpectedArch = AUDIT_ARCH_X86_64;
 #elif defined(__aarch64__)
@@ -354,40 +352,54 @@ void InstallWorkerSeccompFilter() noexcept {
       .len = static_cast<unsigned short>(idx),
       .filter = prog.data(),
   };
-  (void)::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog);
+  return ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog) == 0;
 }
 #endif
 
-// Returns the pre-filter RLIMIT_STACK soft limit so ExecuteScript() never
-// needs prlimit64 after seccomp is installed (allowing prlimit64 without
-// argument filtering would let a compromised worker alter other same-UID
-// processes' rlimits).
-rlim_t ApplyWorkerHardening() noexcept {
-  (void)std::signal(SIGPIPE, SIG_IGN);
-  (void)::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-  rlim_t stack_limit_bytes = RLIM_INFINITY;
-  struct rlimit stack_lim{};
-  if (::getrlimit(RLIMIT_STACK, &stack_lim) == 0) {
-    stack_limit_bytes = stack_lim.rlim_cur;
+bool LimitWorkerResource(int resource, rlim_t cap) noexcept {
+  struct rlimit inherited{};
+  if (::getrlimit(resource, &inherited) != 0) return false;
+  const struct rlimit limit{.rlim_cur = std::min(inherited.rlim_cur, cap),
+                            .rlim_max = std::min(inherited.rlim_max, cap)};
+  struct rlimit actual{};
+  return ::setrlimit(resource, &limit) == 0 &&
+         ::getrlimit(resource, &actual) == 0 &&
+         actual.rlim_cur == limit.rlim_cur && actual.rlim_max == limit.rlim_max;
+}
+
+// Verify limits before installing the filter. Allowing prlimit64 afterward
+// would let a compromised Worker change other same-UID processes' limits.
+std::optional<rlim_t> ApplyWorkerHardening() noexcept {
+  // QuickJS uses localtime_r. Load the zone file before file access is denied.
+  ::tzset();
+  if (::close_range(3, std::numeric_limits<unsigned>::max(), 0) != 0 ||
+      ::fcntl(STDIN_FILENO, F_GETFL) < 0 ||
+      ::fcntl(STDOUT_FILENO, F_GETFL) < 0 ||
+      ::fcntl(STDERR_FILENO, F_GETFL) < 0 ||
+      std::signal(SIGPIPE, SIG_IGN) == SIG_ERR ||
+      ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+      ::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
+    return std::nullopt;
   }
-  const struct rlimit zero{.rlim_cur = 0, .rlim_max = 0};
-  (void)::setrlimit(RLIMIT_CORE, &zero);
-  struct rlimit nofile{};
-  if (::getrlimit(RLIMIT_NOFILE, &nofile) == 0) {
-    constexpr rlim_t kMaxWorkerFds = 64;
-    nofile.rlim_cur = std::min(nofile.rlim_cur, kMaxWorkerFds);
-    nofile.rlim_max = std::min(nofile.rlim_max, kMaxWorkerFds);
-    (void)::setrlimit(RLIMIT_NOFILE, &nofile);
+  struct rlimit stack{};
+  if (::getrlimit(RLIMIT_STACK, &stack) != 0 ||
+      stack.rlim_cur < 2 * kDefaultMaxStackBytes ||
+      !LimitWorkerResource(RLIMIT_CORE, 0) ||
+      !LimitWorkerResource(RLIMIT_NOFILE, 64)) {
+    return std::nullopt;
   }
   if constexpr (!kAddressSanitizerActive) {
-    (void)::setrlimit(RLIMIT_NPROC, &zero);
-  }
+    if (!LimitWorkerResource(RLIMIT_NPROC, 0) ||
+        !LimitWorkerResource(RLIMIT_AS, 512U * 1024U * 1024U)) {
+      return std::nullopt;
+    }
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-  if (!SeccompDisabledByEnv()) {
-    InstallWorkerSeccompFilter();
-  }
+    if (!SeccompDisabledByEnv() && !InstallWorkerSeccompFilter()) {
+      return std::nullopt;
+    }
 #endif
-  return stack_limit_bytes;
+  }
+  return stack.rlim_cur;
 }
 
 bool SetStdinNonBlocking(bool enable) noexcept {
@@ -1521,7 +1533,8 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
 }  // namespace
 
 int RunCodemodeWorkerProcess() noexcept {
-  const rlim_t stack_limit_bytes = ApplyWorkerHardening();
+  const auto stack_limit_bytes = ApplyWorkerHardening();
+  if (!stack_limit_bytes) return 1;
   pike::PipeFramer ipc_framer{pike::PipeFramerLimits{
       .max_inbound_line_bytes = kMaxIpcFrameBytes,
       .max_outbound_bytes = kMaxIpcFrameBytes,
@@ -1538,7 +1551,7 @@ int RunCodemodeWorkerProcess() noexcept {
   if (!start || start->type != "start") return 2;
   pending_frames.pop_front();
   const auto result = ExecuteScript(
-      *start, ipc_framer, std::move(pending_frames), stack_limit_bytes);
+      *start, ipc_framer, std::move(pending_frames), *stack_limit_bytes);
   if (!ValidWorkerStop(ParseScriptStopName(result.script_stop))) return 2;
   return EmitWireFrame(ipc_framer, result) ? 0 : 1;
 }
