@@ -236,6 +236,7 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
   if (fold.decision == HookDecision::kDeny) {
     ToolOutcome denied =
         pre_hook_detail::MakeHookDenyOutcome(call, fold.reason);
+    gate.denial_text = denied.error.message;
     if (chain->any_rewrite) {
       denied.resolved_arguments_json = chain->args_json;
       gate.arguments_rewritten = true;

@@ -3,7 +3,6 @@
 #include "CodemodeExecutor.hpp"
 #include "pike/support/FileUtils.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>

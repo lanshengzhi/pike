@@ -2784,7 +2784,13 @@ void AppendAdditionalContext(
     if (o.additional_context.empty()) continue;
     pike::tools::AppendHookContextPiece(joined, o.additional_context);
   }
-  const std::string block = pike::tools::BudgetHookContextBlock(joined, spill);
+  const std::size_t leading = spec.custom_instructions.empty() ? 0U : 2U;
+  const std::size_t block_limit =
+      pike::tools::kHookTextLimitBytes > leading
+          ? pike::tools::kHookTextLimitBytes - leading
+          : 0U;
+  const std::string block =
+      pike::tools::BudgetHookContextBlock(joined, spill, block_limit);
   pike::tools::AppendHookContextPiece(spec.custom_instructions, block);
 }
 

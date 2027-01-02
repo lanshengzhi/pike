@@ -4,7 +4,6 @@
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Utf8.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -70,17 +69,6 @@ std::string BuildPreview(std::string_view text, std::size_t budget_bytes,
   return out;
 }
 
-std::size_t SaturatedBytes(std::uint64_t tokens) noexcept {
-  constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
-  if (tokens > kMaxU64 / 4U) return std::numeric_limits<std::size_t>::max();
-  const std::uint64_t bytes = tokens * 4U;
-  if (bytes >
-      static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-    return std::numeric_limits<std::size_t>::max();
-  }
-  return static_cast<std::size_t>(bytes);
-}
-
 }  // namespace pike::tools::hook_spill_detail
 
 namespace pike::tools {
@@ -108,14 +96,6 @@ std::string BudgetHookContextBlock(std::string_view raw_text,
   const std::string preview =
       BudgetHookText(raw_text, spill_ctx, limit_bytes - wrapper_bytes);
   return WrapHookContextBlock(preview);
-}
-
-std::string BudgetHookAdditionalContext(
-    std::string_view text, std::uint64_t limit_tokens,
-    const HookOutputSpillContext& spill_ctx) {
-  if (limit_tokens == 0U || text.empty()) return std::string{text};
-  return BudgetHookText(text, spill_ctx,
-                        hook_spill_detail::SaturatedBytes(limit_tokens));
 }
 
 std::string WrapHookContextBlock(std::string_view budgeted_text) {

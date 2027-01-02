@@ -735,3 +735,82 @@ TEST_CASE(
   CHECK(r->content.find("bytes omitted") == std::string::npos);
   CHECK(r->content.find("full output in") == std::string::npos);
 }
+
+TEST_CASE(
+    "Hook pre_tool_use context: denial explanation counts toward the aggregate "
+    "batch budget") {
+  using namespace hook_ctx_test;
+
+  SUBCASE("denial reason and additional_context spill together") {
+    ContextEnv env;
+    const std::string py = pike::test::WriteHookTestScript(
+        env.root.Path(), "deny_batch_ctx.py",
+        "import json\n"
+        "print(json.dumps({'decision': 'deny', "
+        "'reason': 'DENY_HEAD_' + 'r' * 6000 + '_DENY_TAIL', "
+        "'additional_context': 'CTX_HEAD_' + 'c' * 6000 + '_CTX_TAIL'}))\n",
+        true);
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("deny-batch-ctx", py, "bash")});
+    env.Open({.turns = {pike::test::ToolTurn(
+                            {BashCall("b_deny_batch", "echo never_runs")}),
+                        pike::test::TextTurn("ok")}},
+             ExecutionPolicy::FullAccess(), true);
+    REQUIRE(env.SubmitSettled());
+    const auto* r =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_deny_batch");
+    REQUIRE(r != nullptr);
+    CAPTURE(r->content);
+    CHECK_FALSE(r->success);
+    CHECK(r->content.size() <= 10000U);
+    CHECK(r->error_message.size() <= 10000U);
+    const std::string anchor = "bytes omitted; full output in ";
+    const std::size_t p = r->content.find(anchor);
+    REQUIRE(p != std::string::npos);
+    const std::size_t start = p + anchor.size();
+    const std::size_t end = r->content.find(']', start);
+    REQUIRE(end != std::string::npos);
+    const std::string spill_path = r->content.substr(start, end - start);
+    CHECK(pike::test::HookFileExists(spill_path));
+    const std::string spilled = ReadFileOrEmpty(spill_path);
+    CHECK(spilled.find("DENY_HEAD_") != std::string::npos);
+    CHECK(spilled.find("_DENY_TAIL") != std::string::npos);
+    CHECK(spilled.find("CTX_HEAD_") != std::string::npos);
+    CHECK(spilled.find("_CTX_TAIL") != std::string::npos);
+  }
+
+  SUBCASE("oversized denial reason alone spills without a context block") {
+    ContextEnv env;
+    const std::string py = pike::test::WriteHookTestScript(
+        env.root.Path(), "deny_big_reason.py",
+        "import json\n"
+        "print(json.dumps({'decision': 'deny', "
+        "'reason': 'DENY_BIG_HEAD_' + 'z' * 12000 + '_DENY_BIG_TAIL'}))\n",
+        true);
+    env.WriteUserHooks(
+        {pike::test::BuildHookJsonConfig("deny-big-reason", py, "bash")});
+    env.Open({.turns = {pike::test::ToolTurn(
+                            {BashCall("b_deny_big", "echo never_runs")}),
+                        pike::test::TextTurn("ok")}},
+             ExecutionPolicy::FullAccess(), true);
+    REQUIRE(env.SubmitSettled());
+    const auto* r =
+        pike::test::MustHookToolRecord(env.C().Snapshot(), "b_deny_big");
+    REQUIRE(r != nullptr);
+    CAPTURE(r->content);
+    CHECK_FALSE(r->success);
+    CHECK(r->content.size() <= 10000U);
+    CHECK(r->error_message.size() <= 10000U);
+    const std::string anchor = "bytes omitted; full output in ";
+    const std::size_t p = r->content.find(anchor);
+    REQUIRE(p != std::string::npos);
+    const std::size_t start = p + anchor.size();
+    const std::size_t end = r->content.find(']', start);
+    REQUIRE(end != std::string::npos);
+    const std::string spill_path = r->content.substr(start, end - start);
+    CHECK(pike::test::HookFileExists(spill_path));
+    const std::string spilled = ReadFileOrEmpty(spill_path);
+    CHECK(spilled.find("DENY_BIG_HEAD_") != std::string::npos);
+    CHECK(spilled.find("_DENY_BIG_TAIL") != std::string::npos);
+  }
+}

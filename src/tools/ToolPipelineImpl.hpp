@@ -188,6 +188,8 @@ struct ToolPipeline::Impl {
     // Raw combined `additional_context` (unbudgeted) plus its spill label.
     std::string additional_context_raw{};
     std::string hook_label{};
+    // Non-empty when `early_outcome` is a Hook denial; counts as Hook text.
+    std::string denial_text{};
   };
   [[nodiscard]] static pike::Task<PreToolHookGate> RunPreToolUseHooks(
       pike::WeakHandle<Impl> owner, detail::ValidatedCall call,

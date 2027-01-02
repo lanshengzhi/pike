@@ -1465,9 +1465,13 @@ pike::Task<detail::CallResult> ToolPipeline::Impl::ExecuteCall(
                                    std::move(hooks.pre_hook_label));
     }
     if (hook_gate.early_outcome.has_value()) {
-      ToolOutcome denied = std::move(*hook_gate.early_outcome);
-      if (!hooks.nested_script) hooks.batch.SetReplacement(denied.content);
-      co_return finish(std::move(denied));
+      ToolOutcome early = std::move(*hook_gate.early_outcome);
+      if (!hooks.nested_script && !hook_gate.denial_text.empty()) {
+        // Failure text is rendered as `Error[code]: <message>` then `\n` plus
+        // any appended context block; count both against the Hook text budget.
+        hooks.batch.SetReplacement(hook_gate.denial_text, "\n");
+      }
+      co_return finish(std::move(early));
     }
   }
 

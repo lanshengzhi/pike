@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -55,13 +54,6 @@ struct HookOutputSpillContext {
 [[nodiscard]] std::string BudgetHookContextBlock(
     std::string_view raw_text, const HookOutputSpillContext& spill_ctx,
     std::size_t limit_bytes = kHookTextLimitBytes);
-
-// Compatibility seam for callers/tests of the former per-hook token budget.
-// Prefer `BudgetHookText`/`BudgetHookContextBlock`; production Hook events use
-// one aggregate byte allowance per outward business result (L4 Q491).
-[[nodiscard]] std::string BudgetHookAdditionalContext(
-    std::string_view text, std::uint64_t limit_tokens,
-    const HookOutputSpillContext& spill_ctx);
 
 // Wraps budgeted hook context text in the canonical Lifecycle Hook context
 // boundary `<hook_context>\n...\n</hook_context>`. Returns `""` when

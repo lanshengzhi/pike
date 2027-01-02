@@ -53,6 +53,23 @@ inline void AppendHookTextBlock(ToolOutcome& out, std::string_view block) {
   SyncHookOutcomeTextBlocks(out);
 }
 
+// Removes a stale Output Spill reference from record details, resetting the
+// field when it cannot be parsed as an object (matching final rewrite rules).
+inline void ClearRecordDetailsSpillReference(ToolOutcome& out) {
+  if (!out.record_details_json.has_value()) return;
+  auto details = pike::json::Parse(*out.record_details_json);
+  if (auto* obj = details.has_value() ? details->AsObject() : nullptr;
+      obj != nullptr) {
+    obj->erase("spill_path");
+    const std::string written = pike::json::Write(*details);
+    if (!written.empty()) {
+      out.record_details_json = written;
+      return;
+    }
+  }
+  out.record_details_json.reset();
+}
+
 inline std::string_view RouteWireName(detail::CallRoute route) noexcept {
   switch (route) {
     case detail::CallRoute::kDirect:
@@ -82,22 +99,16 @@ inline std::string ValidArgumentsObjectJson(std::string_view args_json) {
 // with the recovery path.
 class HookTextBatch {
  public:
-  struct Segment {
-    std::string raw{};
-    std::string label{};
-  };
-
   void AddSegment(std::string raw, std::string label) {
     if (raw.empty()) return;
-    std::string stored_label = std::move(label);
-    if (label_.empty() && !stored_label.empty()) label_ = stored_label;
-    segments_.push_back(
-        Segment{.raw = std::move(raw), .label = std::move(stored_label)});
+    if (label_.empty() && !label.empty()) label_ = std::move(label);
+    segments_.push_back(std::move(raw));
   }
 
-  void SetReplacement(std::string text) {
+  void SetReplacement(std::string text, std::string_view separator = "\n\n") {
     has_replacement_ = true;
     replacement_ = std::move(text);
+    replacement_separator_ = std::string{separator};
   }
 
   [[nodiscard]] bool Empty() const noexcept {
@@ -109,8 +120,8 @@ class HookTextBatch {
     if (Empty()) return;
     std::vector<std::string> blocks;
     blocks.reserve(segments_.size());
-    for (const Segment& seg : segments_) {
-      blocks.push_back(WrapHookContextBlock(seg.raw));
+    for (const std::string& raw : segments_) {
+      blocks.push_back(WrapHookContextBlock(raw));
     }
     HookOutputSpillContext spill = base_spill;
     if (!label_.empty()) spill.label = label_;
@@ -118,7 +129,7 @@ class HookTextBatch {
     if (has_replacement_) {
       std::string full = replacement_;
       for (const std::string& block : blocks) {
-        if (!full.empty()) full.append("\n\n");
+        if (!full.empty()) full.append(replacement_separator_);
         full.append(block);
       }
       if (full.size() <= kHookTextLimitBytes) {
@@ -132,11 +143,15 @@ class HookTextBatch {
       return;
     }
 
+    const bool framework_prefix =
+        !outcome.success &&
+        outcome.error_presentation == ToolErrorPresentation::kFrameworkPrefix &&
+        !outcome.error.message.empty();
+    const std::size_t first_separator =
+        !outcome.content.empty() ? 2U : (framework_prefix ? 1U : 0U);
     std::size_t added = 0U;
-    bool nonempty = !outcome.content.empty();
-    for (const std::string& block : blocks) {
-      added += (nonempty ? 2U : 0U) + block.size();
-      nonempty = true;
+    for (std::size_t i = 0U; i < blocks.size(); ++i) {
+      added += (i == 0U ? first_separator : 2U) + blocks.at(i).size();
     }
     if (added <= kHookTextLimitBytes) {
       for (const std::string& block : blocks) {
@@ -146,12 +161,13 @@ class HookTextBatch {
     }
 
     std::string combined;
-    for (const Segment& seg : segments_) {
-      AppendHookContextPiece(combined, seg.raw);
+    for (const std::string& raw : segments_) {
+      AppendHookContextPiece(combined, raw);
     }
-    const std::size_t leading = outcome.content.empty() ? 0U : 2U;
     const std::size_t block_limit =
-        kHookTextLimitBytes > leading ? (kHookTextLimitBytes - leading) : 0U;
+        kHookTextLimitBytes > first_separator
+            ? (kHookTextLimitBytes - first_separator)
+            : 0U;
     const std::string block =
         BudgetHookContextBlock(combined, spill, block_limit);
     AppendHookTextBlock(outcome, block);
@@ -177,15 +193,7 @@ class HookTextBatch {
         if (!written.empty()) outcome.structured_json = written;
       }
     }
-    if (outcome.record_details_json.has_value()) {
-      auto details = pike::json::Parse(*outcome.record_details_json);
-      if (auto* obj = details.has_value() ? details->AsObject() : nullptr;
-          obj != nullptr) {
-        obj->erase("spill_path");
-        const std::string written = pike::json::Write(*details);
-        if (!written.empty()) outcome.record_details_json = written;
-      }
-    }
+    ClearRecordDetailsSpillReference(outcome);
     if (!outcome.success) {
       outcome.error.message = preview;
       outcome.error_presentation = ToolErrorPresentation::kToolRenderedBody;
@@ -193,9 +201,10 @@ class HookTextBatch {
     SyncHookOutcomeTextBlocks(outcome);
   }
 
-  std::vector<Segment> segments_{};
+  std::vector<std::string> segments_{};
   bool has_replacement_{false};
   std::string replacement_{};
+  std::string replacement_separator_{"\n\n"};
   std::string label_{};
 };
 
