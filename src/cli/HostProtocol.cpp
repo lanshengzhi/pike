@@ -2323,6 +2323,33 @@ struct HostSessionEndpoint::Impl {
     handled = false;
   }
 
+  static pike::Result<pike::session::SubmitPrompt> DecodePrompt(
+      std::string_view cmd, std::string_view params_json) {
+    host_wire::SubmitPromptParamsWire p{};
+    pike::json::DecodePolicy policy{};
+    if (cmd != "submit_prompt") {
+      policy.include_root_field = [](std::string_view key) {
+        return key != "reject_if_busy" && key != "delivery";
+      };
+    }
+    PIKE_TRY(pike::json::FromJsonString(params_json, p, policy));
+    auto delivery = pike::session::PromptDelivery::kSteer;
+    if (cmd == "follow_up_prompt" || p.delivery == "follow_up") {
+      delivery = pike::session::PromptDelivery::kFollowUp;
+    } else if (p.delivery && *p.delivery != "steer") {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "invalid delivery '" + *p.delivery +
+                            "' (expected steer or follow_up)");
+    }
+    return pike::session::SubmitPrompt{
+        .prompt = std::move(p.prompt),
+        .attachments = std::move(p.attachments),
+        .invoked_skills = std::move(p.invoked_skills),
+        .delivery = delivery,
+        .reject_if_busy = p.reject_if_busy,
+    };
+  }
+
   void HandlePromptCommand(const host_wire::EnvelopeWire& env,
                            std::string_view cmd, std::string_view params_json,
                            bool& handled) {
@@ -2331,32 +2358,10 @@ struct HostSessionEndpoint::Impl {
 
     if (cmd == "submit_prompt" || cmd == "steer_prompt" ||
         cmd == "follow_up_prompt") {
-      host_wire::SubmitPromptParamsWire p{};
-      pike::json::DecodePolicy policy{};
-      if (cmd != "submit_prompt") {
-        policy.include_root_field = [](std::string_view key) {
-          return key != "reject_if_busy" && key != "delivery";
-        };
-      }
-      if (const auto st = pike::json::FromJsonString(params_json, p, policy);
-          !st.has_value()) {
-        SendError(env.id, cmd, st.error());
+      auto prompt = DecodePrompt(cmd, params_json);
+      if (!prompt) {
+        SendError(env.id, cmd, prompt.error());
         return;
-      }
-      auto delivery = pike::session::PromptDelivery::kSteer;
-      if (cmd == "follow_up_prompt") {
-        delivery = pike::session::PromptDelivery::kFollowUp;
-      } else if (p.delivery.has_value()) {
-        if (*p.delivery == "steer") {
-          delivery = pike::session::PromptDelivery::kSteer;
-        } else if (*p.delivery == "follow_up") {
-          delivery = pike::session::PromptDelivery::kFollowUp;
-        } else {
-          SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,
-                    "invalid delivery '" + *p.delivery +
-                        "' (expected steer or follow_up)");
-          return;
-        }
       }
       struct Admission {
         bool was_running{false};
@@ -2367,14 +2372,7 @@ struct HostSessionEndpoint::Impl {
           channel.Snapshot().status == pike::session::SessionStatus::kRunning;
       ++pending_submissions;
       channel.SubmitPromptAsync(
-          pike::session::SubmitPrompt{
-              .prompt = std::move(p.prompt),
-              .attachments = std::move(p.attachments),
-              .invoked_skills = std::move(p.invoked_skills),
-              .delivery = delivery,
-              .reject_if_busy =
-                  (cmd == "submit_prompt") ? p.reject_if_busy : false,
-          },
+          std::move(*prompt),
           [weak, id = env.id, command = std::string{cmd},
            admission](pike::Status st) {
             auto* self = weak.Get();
