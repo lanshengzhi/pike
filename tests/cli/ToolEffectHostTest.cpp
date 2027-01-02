@@ -159,6 +159,13 @@ TEST_CASE("Host rejects invalid Execution Policy updates during approval") {
   SUBCASE("nonexistent extra root") {
     invalid = R"({"preset":"full_access","extra_roots":["missing"]})";
   }
+  SUBCASE("missing path before parent component") {
+    invalid = R"({"preset":"full_access","extra_roots":["missing/.."]})";
+  }
+  SUBCASE("conflicting server and global tool rules") {
+    invalid =
+        R"({"preset":"full_access","tool_rules":{"mcp__srv__write":"deny"},"mcp_server_rules":{"srv":{"tool_rules":{"write":"allow"}}}})";
+  }
   SUBCASE("empty read root") {
     invalid = R"({"preset":"full_access","extra_read_roots":[""]})";
   }
@@ -166,7 +173,17 @@ TEST_CASE("Host rejects invalid Execution Policy updates during approval") {
     invalid =
         R"({"preset":"full_access","tool_rules":{"write":"allow","write":"deny"}})";
   }
-  const auto rejected = ReplacePolicy(client, invalid, &frames);
+  SUBCASE("duplicate policy parameter") { invalid = {}; }
+  if (invalid.empty()) {
+    client.SendRequest("policy", "set_execution_policy", [](json::Writer& w) {
+      w.RawField("policy", R"({"preset":"full_access"})");
+      w.RawField("policy", R"({"preset":"approval_required"})");
+    });
+  } else {
+    client.SendRequest("policy", "set_execution_policy",
+                       [&](json::Writer& w) { w.RawField("policy", invalid); });
+  }
+  const auto rejected = ParseJson(client.WaitResponse("policy", &frames));
   CHECK(rejected.GetBool("success") == false);
   CHECK(rejected.GetString("error_code") == "invalid_argument");
 

@@ -112,8 +112,8 @@ struct ExecutionPolicy {
   PolicyDisposition mcp_mutating{PolicyDisposition::kAllow};
   PolicyDisposition other_dynamic{PolicyDisposition::kAllow};
   // Additional allowed roots beyond the session workspace root
-  // (`[cwd, ...extra_roots]`). Every root is canonicalized via realpath;
-  // invalid roots are ignored (fail closed).
+  // The Session Channel rejects invalid directories before publishing a policy.
+  // The Tool Pipeline ignores roots it cannot resolve at use.
   std::vector<std::string> extra_roots{};
   // Additional read-only allowed roots beyond `[cwd, ...extra_roots]`.
   // Reads (`read`, `grep`, `find`, `ls`, `read_many`) targeting paths inside
@@ -184,7 +184,9 @@ struct ExecutionPolicy {
 [[nodiscard]] Status ResolvePolicyRoots(ExecutionPolicy& policy,
                                         std::string_view cwd);
 
-// A replacement may narrow launch authority or restore it after a restriction.
+// Check that tool and server rules only tighten their categories and that the
+// candidate stays within the supplied preset or launch policy. Resolve roots
+// against the Session cwd before comparing launch authority.
 [[nodiscard]] Status ValidatePolicyReplacement(
     const ExecutionPolicy& launch, const ExecutionPolicy& candidate);
 

@@ -1,4 +1,5 @@
 #include "MockProviderEnvironment.hpp"
+#include "PropertyTest.hpp"
 #include "TestDsl.hpp"
 #include "pike/cli/CliApp.hpp"
 #include "pike/cli/PrintMode.hpp"
@@ -1155,6 +1156,68 @@ TEST_CASE(
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == ErrorCode::kInvalidArgument);
   }
+}
+
+TEST_CASE(
+    "Session Channel keeps launch authority across Execution Policy updates") {
+  TempDir ws;
+  TempDir agent;
+  MockProviderEnvironment env{ws.Path(), agent.Path()};
+  const auto launch = json::FromJsonString<tools::ExecutionPolicy>(
+      R"({"preset":"full_access","tool_rules":{"write":"deny","mcp__srv__write":"deny"},"mcp_server_rules":{"srv":{"mutating":"deny"}}})");
+  REQUIRE(launch.has_value());
+  auto spec = InMemSpec();
+  spec.execution_policy = *launch;
+  spec.no_mcp = true;
+  auto channel = OpenCh({.spec = spec});
+
+  // Each operation specifies the expected result independently of the codec.
+  struct Update {
+    std::string_view policy;
+    bool accepted;
+  };
+  const std::vector<Update> updates{
+      {R"({"preset":"full_access","edit_workspace":"deny","edit_outside_workspace":"deny","mcp_read_only":"deny","mcp_mutating":"deny"})",
+       true},
+      {R"({"preset":"full_access","tool_rules":{"write":"deny","mcp__srv__write":"deny"},"mcp_server_rules":{"srv":{"mutating":"deny"}}})",
+       true},
+      {R"({"preset":"full_access"})", false},
+      {R"({"preset":"full_access","edit_outside_workspace":"deny","mcp_read_only":"deny","mcp_mutating":"deny"})",
+       false},
+      {R"({"preset":"full_access","tool_rules":{"write":"deny","mcp__srv__write":"deny"},"mcp_server_rules":{"srv":{"mutating":"deny","tool_rules":{"write":"allow"}}}})",
+       false},
+      {R"({"bash":"deny"})", false},
+  };
+  const property::Property<Update> transitions{
+      .generate =
+          [&](property::Rng& rng) {
+            return updates[rng.Below(
+                static_cast<std::uint32_t>(updates.size()))];
+          },
+      .run = [&](const std::vector<Update>& sequence)
+          -> std::optional<std::string> {
+        auto expected = *launch;
+        if (!channel->Submit(session::SetExecutionPolicy{.policy = expected})) {
+          return "cannot restore launch policy";
+        }
+        for (const auto& update : sequence) {
+          auto candidate =
+              json::FromJsonString<tools::ExecutionPolicy>(update.policy);
+          const bool accepted =
+              candidate && channel->Submit(session::SetExecutionPolicy{
+                               .policy = *candidate});
+          if (accepted != update.accepted) return "wrong policy response";
+          if (update.accepted) expected = std::move(*candidate);
+          if (channel->Snapshot().execution_policy != expected) {
+            return "wrong published policy";
+          }
+        }
+        return std::nullopt;
+      },
+      .print = [](const Update& update) { return std::string{update.policy}; },
+  };
+  property::Check(transitions);
+  property::CheckExhaustive(transitions, updates, {.depth = 3});
 }
 
 TEST_CASE("SessionSpec: JSON Wire Struct codecs and reuse drift seam") {
