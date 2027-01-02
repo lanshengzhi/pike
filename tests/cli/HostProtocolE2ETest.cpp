@@ -107,6 +107,123 @@ testing::HttpResponseScript Anthropic1hCacheResponse(std::string_view text) {
 
 }  // namespace
 
+TEST_CASE("Host Protocol E2E: unknown fields reject every request") {
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  HostTestClient client{loop};
+  REQUIRE(
+      client.SpawnStdio({"--mode", "host", "--no-session", "--no-mcp",
+                         "--provider", "mock", "--model", "mock/mock-model"},
+                        cli.Env(), cli.Root()));
+  const auto reject = [&](std::string_view command, std::string_view params,
+                          std::string_view unknown = "typo") {
+    CAPTURE(command);
+    CAPTURE(params);
+    client.SendLine(std::string{R"({"type":"request","id":"bad","command":")"} +
+                    std::string{command} + R"(","params":)" +
+                    std::string{params} + "}");
+    const auto reply = ParseJson(client.WaitResponse("bad"));
+    CHECK(reply.GetBool("success") == false);
+    CHECK(reply.GetString("error_code") == "invalid_argument");
+    CheckHas(reply.GetString("error").value_or(""), unknown);
+  };
+  reject("initialize", R"({"protocol_version":1,"typo":true})");
+  client.SendRequest("init", "initialize");
+  REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
+
+  for (const auto command : {"get_snapshot",
+                             "get_history",
+                             "has_turn_on_active_branch",
+                             "get_session_stats",
+                             "get_available_models",
+                             "get_available_thinking_levels",
+                             "get_commands",
+                             "submit_prompt",
+                             "steer_prompt",
+                             "follow_up_prompt",
+                             "interrupt_run",
+                             "resume_run",
+                             "clear_queued_prompts",
+                             "switch_model",
+                             "cycle_model",
+                             "set_thinking_level",
+                             "cycle_thinking_level",
+                             "set_cache_policy",
+                             "set_execution_policy",
+                             "set_disabled_skills",
+                             "resolve_interaction",
+                             "reconcile_mcp_servers",
+                             "manage_mcp",
+                             "set_project_trust",
+                             "reload_resources",
+                             "set_queue_mode",
+                             "set_auto_compaction",
+                             "set_auto_retry",
+                             "abort_retry",
+                             "run_user_bash",
+                             "abort_user_bash",
+                             "compact_session",
+                             "set_session_name",
+                             "set_entry_label",
+                             "new_session",
+                             "resume_session",
+                             "switch_branch",
+                             "fork_session",
+                             "clone_session",
+                             "export_session",
+                             "import_session",
+                             "inject_history",
+                             "close_session"}) {
+    reject(command, R"({"typo":true})");
+  }
+  reject("inject_history",
+         R"({"context":"prior","messages":[{"role":"user","typo":"lost"}]})");
+  reject("submit_prompt",
+         R"({"prompt":"hello","attachments":[{"path":"x","typo":1}]})");
+  reject("set_execution_policy",
+         R"({"policy":{"preset":"approval_required","typo":1}})");
+  reject("reconcile_mcp_servers",
+         R"({"operations":[{"op":"upsert","server":{"name":"s","typo":1}}]})");
+  reject(
+      "resolve_interaction",
+      R"({"kind":"tool_approval","interaction_id":"1","decision":"accept","session_grants":[{"kind":"bash","typo":1}]})");
+  reject(
+      "resolve_interaction",
+      R"({"kind":"tool_approval","interaction_id":"1","decision":"accept","action":"cancel"})",
+      "action");
+  client.SendLine(
+      R"({"type":"request","id":"bad","command":"get_history","ok":true})");
+  CHECK(ParseJson(client.WaitResponse("bad")).GetBool("success") == false);
+  client.SendRequest("history", "get_history");
+  CHECK(ParseJson(client.WaitResponse("history")).GetBool("success") == true);
+}
+
+TEST_CASE("Host Protocol E2E: EOF rejects an unfinished command") {
+  IsolatedCliEnv cli;
+  const std::string init =
+      R"({"type":"request","id":"init","command":"initialize"})"
+      "\r\n";
+  const std::string command =
+      R"({"type":"request","id":"tail","command":"get_history"})";
+  for (const std::string& tail :
+       {command, command + "\r", command.substr(0, 10), std::string{"\r"}}) {
+    CAPTURE(tail);
+    const auto result =
+        RunPike({"--mode", "host", "--no-session", "--no-mcp", "--provider",
+                 "mock", "--model", "mock/mock-model"},
+                cli.Env(), cli.Root(), init + tail);
+    CHECK(result.exit_code == 1);
+    CHECK_FALSE(result.stderr_text.empty());
+    const auto frames = ParseJsonLines(result.stdout_text);
+    REQUIRE_FALSE(frames.empty());
+    CHECK(frames.front().GetString("id") == "init");
+    CHECK(frames.front().GetBool("success") == true);
+    for (const auto& frame : frames) {
+      CHECK(frame.GetString("id") != "tail");
+    }
+  }
+}
+
 TEST_CASE(
     "Host Protocol E2E: handshake, M1 capabilities, streaming ToolCallDelta, "
     "and project trust") {
@@ -485,6 +602,12 @@ TEST_CASE(
     const std::string id1{hr1.GetString("id").value_or("")};
     REQUIRE_FALSE(id1.empty());
     CHECK(JsonPath(hr1, "payload").GetString("tool_name") == "bash");
+    client.SendHostResponseOk(id1, [](json::Writer& w) {
+      w.Field("decision", "accept");
+      w.Field("typo", true);
+    });
+    CHECK(ParseJson(client.WaitResponse(id1)).GetString("error_code") ==
+          "invalid_argument");
     client.SendHostResponseOk(
         id1, [](json::Writer& w) { w.Field("decision", "accept"); });
 
@@ -590,6 +713,12 @@ TEST_CASE(
     const std::string hid{hr.GetString("id").value_or("")};
     REQUIRE_FALSE(hid.empty());
     CHECK(JsonPath(hr, "payload").GetString("server_name") == "elicit_srv");
+    client.SendHostResponseOk(hid, [](json::Writer& w) {
+      w.Field("action", "accept");
+      w.Field("typo", true);
+    });
+    CHECK(ParseJson(client.WaitResponse(hid)).GetString("error_code") ==
+          "invalid_argument");
     client.SendHostResponseOk(hid, [](json::Writer& w) {
       w.Field("action", "accept");
       w.Field("content_json", R"({"confirm":true,"note":"approved-by-host"})");

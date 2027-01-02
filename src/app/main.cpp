@@ -13,6 +13,7 @@
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/SessionSpec.hpp"
 #include "pike/frontend/TerminalText.hpp"
+#include "pike/support/StringUtils.hpp"
 #include "pike/tools/CodemodeWorker.hpp"
 #include "pike/tui/TuiApp.hpp"
 
@@ -69,6 +70,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
       .output_mode = plan.json_mode ? pike::cli::PrintOutputMode::kJson
                                     : pike::cli::PrintOutputMode::kText,
       .prompts = std::move(built->prompts),
+      .literal_first_prompt = pike::HasNonWhitespace(stdin_content),
       .initial_attachments = std::move(built->initial_attachments),
       .runtime = std::move(plan.runtime),
   };

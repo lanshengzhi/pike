@@ -37,6 +37,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -121,9 +122,6 @@ constexpr std::uint64_t kMaxIdleTtlMs =
 struct DaemonRequestWire {
   std::optional<std::string> id{};
   std::string type{};
-  // Host Protocol envelope support (`type == "request"`):
-  std::string command{};
-  std::optional<pike::json::RawJson> params{};
   // Canonical unified SessionSpec Wire Struct (raw JSON decoded in-place onto
   // daemon defaults so omitted fields inherit `pike daemon start` defaults):
   std::optional<pike::json::RawJson> session_spec{};
@@ -137,6 +135,7 @@ struct DaemonRequestWire {
   bool force{false};
   bool refresh{false};
   bool stream_events{false};
+  bool literal_first_prompt{false};
   // Non-session RPC parameters (`daemon_probe`, `daemon_workspace_snapshot`,
   // `daemon_fork_session`):
   std::optional<std::string> cwd{};
@@ -165,8 +164,6 @@ struct DaemonRequestWire {
     return std::tuple{
         Field("id", &T::id),
         Field("type", &T::type),
-        Field("command", &T::command),
-        Field("params", &T::params),
         Field("session_spec", &T::session_spec),
         Field("key", &T::key),
         Field("protocol_version", &T::protocol_version),
@@ -178,6 +175,7 @@ struct DaemonRequestWire {
         Field("force", &T::force),
         Field("refresh", &T::refresh),
         Field("stream_events", &T::stream_events),
+        Field("literal_first_prompt", &T::literal_first_prompt),
         Field("cwd", &T::cwd),
         Field("offline", &T::offline),
         Field("project_trust_override", &T::project_trust_override),
@@ -387,16 +385,6 @@ std::string ResolveCurrentAgentDir(std::string_view override_dir = {}) {
 pike::Result<pike::frontend::SessionSpec> ResolveRequestSessionSpec(
     const DaemonRequestWire& req,
     const pike::frontend::SessionSpec& default_spec) {
-  if (req.cwd.has_value() || req.offline.has_value() ||
-      req.project_trust_override.has_value() || req.session_dir.has_value() ||
-      req.source_locator.has_value() || req.source_key.has_value() ||
-      req.up_to_turn_id.has_value() || req.up_to_entry_id.has_value() ||
-      req.target_cwd.has_value()) {
-    return pike::Fail(
-        pike::ErrorCode::kInvalidArgument,
-        "non-session or legacy top-level fields are not allowed on session "
-        "RPCs; pass session configuration inside 'session_spec'");
-  }
   pike::frontend::SessionSpec spec = default_spec;
   if (req.session_spec.has_value() && !req.session_spec->str.empty()) {
     PIKE_TRY(pike::json::FromJsonString(req.session_spec->str, spec,
@@ -415,21 +403,53 @@ pike::Result<pike::frontend::SessionSpec> ResolveRequestSessionSpec(
   return spec;
 }
 
-pike::Status NormalizeDaemonRequest(DaemonRequestWire& req) {
-  if (req.type == "request") {
-    const std::string cmd = req.command;
-    const std::optional<std::string> id = req.id;
-    if (req.params.has_value() && !req.params->str.empty()) {
-      DaemonRequestWire inner{};
-      PIKE_TRY(pike::json::FromJsonString(req.params->str, inner,
-                                          kDaemonDecodePolicy));
-      req = std::move(inner);
-    } else {
-      req = DaemonRequestWire{};
-    }
-    req.id = id;
-    req.type = cmd;
+// Both forms share the same command fields. Only flat requests carry id and
+// type alongside those fields.
+pike::Status DecodeDaemonRequest(pike::json::View root,
+                                 DaemonRequestWire& req) {
+  const bool wrapped = root.GetString("type") == "request";
+  const auto command =
+      root.GetString(wrapped ? "command" : "type").value_or("");
+  if (wrapped) {
+    constexpr std::array<std::string_view, 4> envelope{"id", "type", "command",
+                                                       "params"};
+    PIKE_TRY(root.RejectUnknownKeys(envelope));
+    root = root.Find("params");
   }
+  std::vector<std::string_view> allowed;
+  if (!wrapped) allowed = {"type", "id"};
+  const auto allow = [&](std::initializer_list<std::string_view> fields) {
+    allowed.insert(allowed.end(), fields.begin(), fields.end());
+  };
+  if (command == "daemon_attach" || command == "daemon_open_session" ||
+      command == "daemon_run") {
+    allow({"key", "session_spec", "history_projection"});
+    if (command == "daemon_attach")
+      allow({"protocol_version", "defer_snapshot_until_initialize"});
+    if (command == "daemon_run")
+      allow({"prompt", "prompts", "attachments", "stream_events",
+             "literal_first_prompt"});
+  } else if (command == "daemon_close_session") {
+    allow({"key", "force"});
+  } else if (command == "daemon_fork_session") {
+    allow({"source_locator", "source_key", "up_to_turn_id", "up_to_entry_id",
+           "target_cwd", "session_dir"});
+  } else if (command == "daemon_probe" ||
+             command == "daemon_workspace_snapshot") {
+    allow({"cwd", "refresh", "offline", "project_trust_override"});
+  } else if (command == "daemon_generate_text") {
+    allow({"offline", "model", "thinking", "system_prompt", "prompt",
+           "attachments", "output_schema", "max_tokens", "temperature",
+           "timeout_ms", "investigate"});
+  }
+  if (root.IsObject()) {
+    PIKE_TRY(root.RejectUnknownKeys(allowed));
+    PIKE_TRY(pike::json::FromJson(root, req, kDaemonDecodePolicy));
+  } else if (!wrapped || root) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "params must be an object");
+  }
+  req.type = command;
   return pike::Ok();
 }
 
@@ -629,6 +649,7 @@ std::string BuildDaemonPrintRunRequest(const PrintOptions& options,
   w.BeginObject("params");
   if (!session_key.empty()) w.Field("key", session_key);
   w.Field("stream_events", json_mode);
+  if (options.literal_first_prompt) w.Field("literal_first_prompt", true);
   w.StrArrayField("prompts", options.prompts);
   if (!options.initial_attachments.empty()) {
     w.Key("attachments");
@@ -1344,24 +1365,17 @@ struct DaemonServer::Impl {
     if (it == clients.end()) return;
     ClientConn& client = *it->second;
     if (client.host_eof_received) return;
-
-    std::string_view pending = client.framer.PendingInboundView();
-    if (!pending.empty() && pending.back() == '\r') pending.remove_suffix(1);
-    if (!pending.empty()) {
-      const std::string trailing{pending};
-      client.framer.ClearInbound();
-      if (client.host_endpoint) {
-        client.host_endpoint->HandleLine(trailing);
-        if (!weak.Alive()) return;
-      }
+    client.host_eof_received = true;
+    UpdateClientInterest(client);
+    if (!client.framer.PendingInboundView().empty()) {
+      SendHostLine(cid, daemon_detail::MakeErrorResponse(
+                            std::nullopt, "parse",
+                            "incomplete Host command at EOF (missing newline)",
+                            {}, "protocol_error"));
+      if (!weak.Alive() || !clients.contains(cid)) return;
     }
-
-    const auto it2 = clients.find(cid);
-    if (it2 == clients.end()) return;
-    it2->second->host_eof_received = true;
-    UpdateClientInterest(*it2->second);
-    if (it2->second->host_endpoint) {
-      it2->second->host_endpoint->RequestShutdown();
+    if (client.host_endpoint) {
+      client.host_endpoint->RequestShutdown();
       if (!weak.Alive()) return;
     }
     MaybeFinishHostClient(cid);
@@ -2093,7 +2107,8 @@ struct DaemonServer::Impl {
     const auto submitted = sess.channel->Submit(pike::session::SessionCommand{
         pike::session::SubmitPrompt{.prompt = first_prompt,
                                     .attachments = req.attachments,
-                                    .reject_if_busy = true}});
+                                    .reject_if_busy = true,
+                                    .literal_text = req.literal_first_prompt}});
     if (!weak.Alive()) return;
     if (!submitted.has_value()) {
       if (const auto post_sit = sessions.find(key);
@@ -2321,18 +2336,20 @@ struct DaemonServer::Impl {
 
   void HandleRequestLine(std::uint64_t cid, std::string_view line) {
     ++requests_handled;
-    daemon_detail::DaemonRequestWire req;
-    const auto decoded = pike::json::FromJsonString(
-        line, req, daemon_detail::kDaemonDecodePolicy);
-    if (!decoded.has_value()) {
+    auto doc = pike::json::ParseDoc(line);
+    if (!doc) {
       SendLine(cid, daemon_detail::MakeErrorResponse(std::nullopt, "parse",
-                                                     decoded.error().message));
+                                                     doc.error().message));
       return;
     }
-    if (const auto norm = daemon_detail::NormalizeDaemonRequest(req);
-        !norm.has_value()) {
+    daemon_detail::DaemonRequestWire req;
+    const auto id = doc->Root().GetString("id");
+    if (id) req.id = *id;
+    if (const auto decoded =
+            daemon_detail::DecodeDaemonRequest(doc->Root(), req);
+        !decoded) {
       SendLine(cid, daemon_detail::MakeErrorResponse(req.id, "parse",
-                                                     norm.error().message));
+                                                     decoded.error().message));
       return;
     }
 
@@ -3497,6 +3514,7 @@ class HostDaemonBridgeClient {
     if (!stdin_registered_) {
       if (auto all = detail::ReadAllFromFd(STDIN_FILENO, "stdin")) {
         to_sock_.Append(*all);
+        unfinished_input_ = !all->empty() && all->back() != '\n';
         stdin_eof_ = true;
       } else {
         detail::EmitErr("Error: " + all.error().message);
@@ -3529,6 +3547,11 @@ class HostDaemonBridgeClient {
     active_op_ = 0U;
 
     if (caught_signal_ != 0) return 128 + caught_signal_;
+    if (stdin_eof_ && unfinished_input_) {
+      detail::EmitErr(
+          "Error: incomplete Host command at EOF (missing newline)");
+      return 1;
+    }
     return io_failed_ ? 1 : 0;
   }
 
@@ -3616,6 +3639,7 @@ class HostDaemonBridgeClient {
       }
       const ssize_t n = ::read(STDIN_FILENO, buf.data(), buf.size());
       if (n > 0) {
+        unfinished_input_ = buf[static_cast<std::size_t>(n) - 1] != '\n';
         to_sock_.Append(
             std::string_view{buf.data(), static_cast<std::size_t>(n)});
         FlushSocketOut();
@@ -3778,6 +3802,7 @@ class HostDaemonBridgeClient {
   bool stdin_registered_{false};
   bool stdin_paused_{false};
   bool stdin_eof_{false};
+  bool unfinished_input_{false};
   bool stdout_watch_armed_{false};
   bool sock_registered_{false};
   bool sock_half_closed_{false};

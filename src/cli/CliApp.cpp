@@ -567,9 +567,10 @@ std::string FormatPikeHelp() {
   detail::AppendHelpRow(out, "text, json",
                         "Agent input (prompts, @files or piped stdin); text "
                         "prints last answer, json emits events");
-  detail::AppendHelpRow(out, "host",
-                        "Reads Host Protocol frames on stdin; no positional "
-                        "prompts or -p");
+  detail::AppendHelpRow(
+      out, "host",
+      "Reads newline-terminated Host Protocol frames on stdin; "
+      "no positional prompts or -p");
   out +=
       "\nPike removes control sequences from terminal text. Pipes and files "
       "receive the original bytes.\n";

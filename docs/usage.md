@@ -46,7 +46,7 @@ printf '%s\n' 'Build passed' | PIKE_PROVIDER=mock pike --mode json --no-session 
 
 Quote each prompt as one shell argument. `pike -p 'Draft a plan' 'Shorten it'` submits two prompts in sequence in the same session and prints only the last answer. Use `--` to end option parsing before text beginning with `-`.
 
-Pike reads piped stdin through EOF. The first prompt combines trimmed stdin, all `@path` arguments in order, then the first text argument. For example, `pike -p @README.md 'List the prerequisites'` includes the file contents. Recognized images and PDFs become [attachments](sessions.md#keep-media-with-a-session). `--` still allows `@path` expansion. To discuss a literal `@name`, use a longer argument such as `'Explain @name'`.
+Pike reads piped stdin through EOF. The first prompt combines trimmed stdin, all `@path` arguments in order, then the first text argument. When stdin contributes text, Pike treats built-in Session Commands such as `/reload` as ordinary text in that prompt. For example, `pike -p @README.md 'List the prerequisites'` includes the file contents. Recognized images and PDFs become [attachments](sessions.md#keep-media-with-a-session). `--` still allows `@path` expansion. To discuss a literal `@name`, use a longer argument such as `'Explain @name'`.
 
 ## Check completion in a script
 

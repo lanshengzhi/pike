@@ -6,6 +6,8 @@ An External Host owns process supervision and orchestration across agents. A sta
 
 The versioned [Host Protocol](../host-protocol.md) exposes the same Session Commands and Read Model that built-in frontends use through the Session Channel. A native contract lets a host observe admission, tool progress, pending questions and completion without reconstructing session state from streamed text or embedding control instructions in prompts. Both transports share a Session Spec. Keyed reuse rejects changes to creation settings so an existing session cannot silently acquire a different workspace or startup configuration.
 
+Both transports require a newline before dispatch. An unfinished frame at EOF can contain valid JSON, so parsing the remainder could execute a command the host never finished sending. Pike rejects unknown fields throughout each request and reply so a misspelled field cannot silently change the meaning of a Context Handoff or an Interaction Request. See [L6 Q108](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8254041895) and [L6 Q133](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8254222313).
+
 ## Projection and interaction
 
 The initial snapshot can include full history, the Active Window or just history metadata. Each subsequent patch advances the revision by one so the host can detect gaps. A host that already displays the history can avoid transferring it again and request full history on demand with `get_history`.

@@ -72,7 +72,9 @@ int RunPrintPromptBatch(pike::frontend::SessionChannel& channel,
   for (std::size_t i = 0; i < options.prompts.size(); ++i) {
     current = {};
     run_done_op = channel.Loop().CreateOp();
-    pike::session::SubmitPrompt cmd{.prompt = options.prompts[i]};
+    pike::session::SubmitPrompt cmd{
+        .prompt = options.prompts[i],
+        .literal_text = i == 0 && options.literal_first_prompt};
     if (i == 0 && !options.initial_attachments.empty()) {
       cmd.attachments = options.initial_attachments;
     }
