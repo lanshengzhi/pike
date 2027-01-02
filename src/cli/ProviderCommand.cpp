@@ -1422,25 +1422,37 @@ int CmdTest(std::span<const std::string_view> args) {
   return 0;
 }
 
+using ProviderSubHandler = int (*)(std::span<const std::string_view>);
+
+constexpr std::array<std::pair<std::string_view, ProviderSubHandler>, 8> kSubs =
+    {{
+        {"list", CmdList},
+        {"add", CmdAdd},
+        {"login", CmdLogin},
+        {"logout", CmdLogout},
+        {"remove", CmdRemove},
+        {"test", CmdTest},
+        {"print-api-key", CmdPrintApiKey},
+        {"print-bearer-token", CmdPrintBearerToken},
+    }};
+
 }  // namespace provider_cmd
+
+std::string FormatProviderSubcommandList() {
+  std::string out;
+  for (const auto& entry : provider_cmd::kSubs) {
+    if (!out.empty()) out.push_back('|');
+    out.append(entry.first);
+  }
+  return out;
+}
 
 int RunProviderCommand(std::span<const std::string_view> args) {
   if (args.empty() || args[0] == "-h" || args[0] == "--help") {
     provider_cmd::EmitOut(provider_cmd::kHelpText);
     return 0;
   }
-  using Handler = int (*)(std::span<const std::string_view>);
-  constexpr std::array<std::pair<std::string_view, Handler>, 8> kSubs = {{
-      {"list", provider_cmd::CmdList},
-      {"add", provider_cmd::CmdAdd},
-      {"login", provider_cmd::CmdLogin},
-      {"logout", provider_cmd::CmdLogout},
-      {"remove", provider_cmd::CmdRemove},
-      {"test", provider_cmd::CmdTest},
-      {"print-api-key", provider_cmd::CmdPrintApiKey},
-      {"print-bearer-token", provider_cmd::CmdPrintBearerToken},
-  }};
-  for (const auto& [name, fn] : kSubs) {
+  for (const auto& [name, fn] : provider_cmd::kSubs) {
     if (args[0] == name) return fn(args.subspan(1));
   }
   provider_cmd::EmitErr(
