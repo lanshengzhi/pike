@@ -648,6 +648,8 @@ struct SessionCoordinator::Impl {
   // Implemented in src/session/SessionCoordinator.cpp.
   void FinishConstruction();
   [[nodiscard]] Status StartInitialMcp();
+  [[nodiscard]] Status ValidateHookSelections(
+      const pike::config::HooksConfig& hooks) const;
   void ShutdownMcp() noexcept;
   [[nodiscard]] bool IsMcpEnabled() const noexcept;
   [[nodiscard]] std::string RenderMcpServersSection() const;

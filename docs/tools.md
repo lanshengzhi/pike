@@ -62,7 +62,7 @@ A `hooks.json` file can contain up to 1 MiB. Across applicable files Pike accept
 }
 ```
 
-For tool events, `match` is a nonempty array of exact tool names, `mcp__service__*` for one MCP service, `mcp__*` for all MCP services, or `*` for all tools. Omitting `match` selects every operation. Host mode requires `--hooks PATH` to activate Hooks. A batch invokes a matching Hook once with all targets. Partial edits match `edit` and `read_many` matches `read`. A synchronous pre-tool check must succeed before execution. Set `on_error` to `warn` for advisory prompt or stop checks. Use `async: true` for observers that cannot affect the operation.
+For tool events, `match` is a nonempty array of exact tool names, `mcp__service__*` for one MCP service, `mcp__*` for all MCP services, or `*` for all tools. Omitting `match` selects every operation. Pike checks exact MCP names against discovered tools and service groups against declared services before the first prompt and on reload. Host mode requires `--hooks PATH` to activate Hooks. A batch invokes a matching Hook once with all targets. Partial edits match `edit` and `read_many` matches `read`. A synchronous pre-tool check must succeed before execution. Set `on_error` to `warn` for advisory prompt or stop checks. Use `async: true` for observers that cannot affect the operation.
 
 Configure Landlock per Hook with `"sandbox": {"writable_paths": ["."]}`. Paths resolve against the event working directory. An empty list allows no ordinary filesystem writes. List a private temporary directory explicitly when needed. If Pike cannot apply the requested isolation, it fails the check before launching the command.
 

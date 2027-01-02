@@ -233,7 +233,7 @@ int RunPrintMode(const PrintOptions& options) {
   for (const auto& d : channel.StartupDiagnostics())
     detail::EmitErr("Warning: " + d);
   for (const auto& d : channel.Snapshot().resources.diagnostics) {
-    if ((d.scope == "compaction" || d.scope == "hooks") && !d.message.empty()) {
+    if (d.scope == "compaction" && !d.message.empty()) {
       detail::EmitErr("Warning: " + d.message);
     }
   }

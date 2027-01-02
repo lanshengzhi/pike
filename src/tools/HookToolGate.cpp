@@ -5,6 +5,7 @@
 #include "pike/support/StringUtils.hpp"
 #include "pike/tools/HookOutputSpill.hpp"
 #include "pike/tools/HookRunner.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <algorithm>
 #include <expected>
@@ -168,7 +169,7 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
   hreq.hooks = impl->hooks_config->pre_tool_use;
   hreq.matcher_subject = call.request.name;
   if (call.dynamic && call.dynamic->mcp_server)
-    hreq.mcp_service = *call.dynamic->mcp_server;
+    hreq.mcp_service = McpNamespace(*call.dynamic->mcp_server).substr(5);
   hreq.batch_operations = hook_blocks::BatchOperations(call);
   hreq.tool_call_id = call.request.id;
   hreq.parent_tool_call_id = ctx.parent_call_id;

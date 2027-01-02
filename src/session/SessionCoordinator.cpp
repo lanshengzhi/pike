@@ -1298,11 +1298,12 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
 SessionCoordinator::Impl::~Impl() = default;
 
 Status SessionCoordinator::Impl::StartInitialMcp() {
-  if (!mcp) {
-    return Ok();
+  if (mcp) {
+    PIKE_TRY(mcp->Start(broker.State().resources.project_trusted,
+                        config.mcp.fail_fast));
+    if (mcp->startup_slot.Active()) return Ok();
   }
-  const bool project_trusted = broker.State().resources.project_trusted;
-  return mcp->Start(project_trusted, config.mcp.fail_fast);
+  return ValidateHookSelections(*active_hooks);
 }
 
 void SessionCoordinator::Impl::ShutdownMcp() noexcept {
@@ -3546,6 +3547,11 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
                             : pike::Result<pike::config::ResourceSnapshot>{
                                   std::unexpected(candidate.error())};
           if (loaded) {
+            if (auto status = self->ValidateHookSelections(loaded->hooks);
+                !status)
+              loaded = std::unexpected(status.error());
+          }
+          if (loaded) {
             if (auto status = pike::tools::HookRunner::Prepare(loaded->hooks);
                 !status) {
               loaded = std::unexpected(status.error());
@@ -3579,6 +3585,7 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
   auto loaded = resource_loader->Reload(&trusted);
   if (!trusted) WithdrawProjectHooks();
   PIKE_ASSIGN_OR_RETURN(auto next, std::move(loaded));
+  PIKE_TRY(ValidateHookSelections(next.hooks));
   PIKE_TRY(pike::tools::HookRunner::Prepare(next.hooks));
   auto reply = command.on_validated;
   FinishReloadWithSnapshot(std::move(next));
@@ -4036,7 +4043,13 @@ Result<ForkSnapshotResult> SessionCoordinator::ForkSnapshot(
 pike::AsyncOp SessionCoordinator::WatchMcpStartup(
     std::move_only_function<void(pike::Status)> on_complete) {
   const pike::EventLoop::CallFrame frame{impl_->loop};
-  return impl_->WatchMcpStartup(std::move(on_complete));
+  return impl_->WatchMcpStartup(
+      [weak = impl_->lifetime.Weak(),
+       done = std::move(on_complete)](Status status) mutable {
+        if (auto* self = weak.Get(); self && status)
+          status = self->ValidateHookSelections(*self->active_hooks);
+        if (done) done(std::move(status));
+      });
 }
 
 ReadModelSubscription SessionCoordinator::Subscribe(

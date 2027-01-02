@@ -186,6 +186,22 @@ TEST_CASE("Hooks CLI: failure policy follows the event and advisory setting") {
   SUBCASE("advisory") { check("user_prompt_submit", true); }
 }
 
+TEST_CASE("Hooks CLI: unknown MCP selectors reject startup") {
+  CliHooksFixture f;
+  for (const std::string name : {"mcp__missing__read", "mcp__missing__*"}) {
+    WriteFileWithParents(
+        f.cli.ConfigDir() + "/hooks.json",
+        R"({"hooks":{"pre_tool_use":[{"command":["true"],"match":[")" + name +
+            R"("]}]}})");
+    const auto r = f.RunPrint({});
+    CAPTURE(name);
+    CAPTURE(r.stderr_text);
+    CHECK(r.exit_code == 2);
+    CHECK(r.stdout_text.empty());
+    CheckHas(r.stderr_text, name);
+  }
+}
+
 TEST_CASE("Hooks CLI: failed reload keeps the live write guard") {
   CliHooksFixture f;
   const std::string hooks = f.cli.ConfigDir() + "/hooks.json";
@@ -433,7 +449,7 @@ TEST_CASE("Hooks CLI: --mode host --no-hooks and --hooks E2E") {
         f.Env(), f.ws));
     const auto out = client.WaitForExit(std::chrono::seconds{10});
     REQUIRE(out.has_value());
-    CHECK(out->exit_code == 2);
+    if (out) CHECK(out->exit_code == 2);
     CheckHas(client.Stderr(), "missing-host-hooks.json");
   }
 }

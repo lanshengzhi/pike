@@ -436,12 +436,13 @@ pike::Result<LoadedHooksConfig> LoadHooksConfig(
         merge(ResolvePath(options.explicit_path, cwd), HookSource::kExplicit));
     return out;
   }
-  std::string config_dir = options.config_dir;
-  if (config_dir.empty()) {
-    PIKE_ASSIGN_OR_RETURN(config_dir, ResolveConfigDir({}));
+  std::string user_path;
+  if (auto config_dir = ResolveConfigDir(options.config_dir); config_dir) {
+    user_path = UserHooksConfigPath(*config_dir);
+    PIKE_TRY(merge(user_path, HookSource::kUser));
+  } else if (config_dir.error().code != pike::ErrorCode::kNotFound) {
+    return std::unexpected(config_dir.error());
   }
-  const std::string user_path = UserHooksConfigPath(ResolvePath(config_dir));
-  PIKE_TRY(merge(user_path, HookSource::kUser));
   const std::string project_path = ProjectHooksConfigPath(cwd);
   if (project_path != user_path) {
     if (options.project_trusted) {

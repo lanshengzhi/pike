@@ -23,6 +23,30 @@
 #include <vector>
 
 namespace pike::session {
+
+Status SessionCoordinator::Impl::ValidateHookSelections(
+    const pike::config::HooksConfig& hooks) const {
+  const auto names = pipeline.AllToolNames();
+  const auto servers = SnapshotMcpServers();
+  for (const auto& slot : pike::config::HookEventSlots()) {
+    for (const auto& def : hooks.*slot.member) {
+      for (const auto& name : def.match) {
+        if (!name.starts_with("mcp__") || name == "mcp__*") continue;
+        if (name.ends_with("__*")) {
+          if (std::ranges::any_of(servers, [&](const auto& server) {
+                return pike::tools::McpNamespace(server.name) + "__*" == name;
+              }))
+            continue;
+        } else if (std::ranges::contains(names, name))
+          continue;
+        return Fail(ErrorCode::kInvalidArgument,
+                    "unknown Hook tool or service: " + name);
+      }
+    }
+  }
+  return Ok();
+}
+
 namespace prun_detail {
 
 enum class RecoveryAction : std::uint8_t { kFail = 0, kRetry, kCompact };
@@ -1242,6 +1266,11 @@ struct SessionCoordinator::Impl::PromptRun
     if (host->IsInterruptRequested() || run_cancel.IsCancelled()) {
       Finish(*host,
              pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+      co_return false;
+    }
+    if (auto status = host->ValidateHookSelections(*host->active_hooks);
+        !status) {
+      Finish(*host, std::unexpected(status.error()));
       co_return false;
     }
     co_return true;
