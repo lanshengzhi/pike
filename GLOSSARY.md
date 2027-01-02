@@ -365,7 +365,7 @@ A single foreground shell command whose result includes its outcome and a bounde
 _Avoid_: Persistent shell, background job
 
 **Orphaned Pipe**:
-A pipe that a descendant of a **Command Execution** keeps open after the shell exits, preventing normal completion of output collection.
+An output pipe that stays open beyond the drain window after a **Command Execution** ends. Pike closes its reader and reports that output may be incomplete.
 _Avoid_: Zombie process, command timeout
 
 **Output Spill**:

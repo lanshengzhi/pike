@@ -302,7 +302,10 @@ ToolOutcome MapBashOutcomeForScript(
   const bash_kernel::BashOutcome& outcome = *res;
   auto serialize_resolved = [&](int exit_code, std::string_view stop_name) {
     const NestedBashResultWire wire{
-        .output = outcome.output.body,
+        .output =
+            outcome.incomplete_output
+                ? outcome.output.body + "\n[Note: output may be incomplete]"
+                : outcome.output.body,
         .exit_code = exit_code,
         .execution_stop = std::string{stop_name},
         .truncated = outcome.output.truncated,
@@ -340,11 +343,17 @@ ToolOutcome MapBashOutcomeForScript(
           if (!outcome.output.body.empty()) {
             msg += "\n" + outcome.output.body;
           }
+          if (outcome.incomplete_output)
+            msg += "\n[Note: output may be incomplete]";
           return fail(std::move(msg), pike::ErrorCode::kToolExecutionFailed,
                       ToolEffect::kUnknown);
+        } else if constexpr (std::same_as<T, bash_kernel::Unknown>) {
+          return fail("Command result is unknown (lost exit status)");
         } else if constexpr (std::same_as<T, bash_kernel::Aborted>) {
-          return fail("Command aborted", pike::ErrorCode::kCancelled,
-                      ToolEffect::kUnknown);
+          return fail(outcome.incomplete_output
+                          ? "Command aborted. Output may be incomplete"
+                          : "Command aborted",
+                      pike::ErrorCode::kCancelled, ToolEffect::kUnknown);
         } else if constexpr (std::same_as<T, bash_kernel::SpawnFailed>) {
           return fail(
               s.detail.empty() ? std::string{"bash: failed to spawn subprocess"}
@@ -355,7 +364,7 @@ ToolOutcome MapBashOutcomeForScript(
                                            ? s.signal_name
                                            : bash_kernel::SignalName(s.signal);
           return fail("Command terminated by signal " + sig_name + " (" +
-                          std::to_string(128 + s.signal) + ")",
+                          std::to_string(s.signal) + ")",
                       pike::ErrorCode::kToolExecutionFailed,
                       ToolEffect::kUnknown);
         } else {

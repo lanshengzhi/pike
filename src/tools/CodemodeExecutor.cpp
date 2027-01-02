@@ -1319,6 +1319,9 @@ struct CodemodeExecutor::RunSession
       result.spawn_failed = true;
       Finish(ScriptStop::kWorkerFailed,
              outcome.SpawnError("failed to spawn codemode worker").message);
+    } else if (outcome.reason == pike::ProcDriver::ExitReason::kUnknown) {
+      Finish(ScriptStop::kWorkerFailed,
+             "codemode worker exit status is unknown");
     } else {
       Finish(ScriptStop::kWorkerFailed,
              outcome.reason == pike::ProcDriver::ExitReason::kSignaled

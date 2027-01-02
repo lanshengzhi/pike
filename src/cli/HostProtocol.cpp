@@ -1345,7 +1345,8 @@ void WritePatchFields(pike::json::Writer& w,
   w.OptField("request_id", p.request_id);
   w.Field("command", p.record.command);
   w.Field("output", p.record.output);
-  w.Field("exit_code", p.record.exit_code);
+  w.OptField("exit_code", p.record.exit_code);
+  w.OptField("signal", p.record.signal);
   w.Field("success", p.record.success);
   w.Field("cancelled", p.record.cancelled);
   w.Field("truncated", p.record.truncated);
@@ -1986,7 +1987,8 @@ struct HostSessionEndpoint::Impl {
                         req.id, req.command, [&](pike::json::Writer& w) {
                           w.Field("command", fin.record.command);
                           w.Field("output", fin.record.output);
-                          w.Field("exit_code", fin.record.exit_code);
+                          w.OptField("exit_code", fin.record.exit_code);
+                          w.OptField("signal", fin.record.signal);
                           w.Field("success", fin.record.success);
                           w.Field("cancelled", fin.record.cancelled);
                           w.Field("truncated", fin.record.truncated);

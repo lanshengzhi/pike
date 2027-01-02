@@ -349,9 +349,12 @@ ExecutionStop MapProcOutcomeToExecutionStop(
   switch (outcome.reason) {
     case pike::ProcDriver::ExitReason::kExited:
       if (outcome.orphaned_pipe) {
-        return OrphanedPipe{.shell_exit_code = outcome.exit_code};
+        return OrphanedPipe{.shell_exit_code = outcome.exit_code,
+                            .group_signaled = outcome.orphaned_group_signaled};
       }
       return Exited{.exit_code = outcome.exit_code};
+    case pike::ProcDriver::ExitReason::kUnknown:
+      return Unknown{};
     case pike::ProcDriver::ExitReason::kSignaled:
       return Signaled{
           .signal = outcome.term_signal,
@@ -376,6 +379,9 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
                                                  const BashOutcome& outcome) {
   std::string body = outcome.output.body;
   AppendLine(body, outcome.output.truncation_note);
+  if (outcome.incomplete_output) {
+    AppendLine(body, "[Note: output may be incomplete]");
+  }
   if (outcome.output.spill_error.has_value() &&
       !outcome.output.spill_error->empty()) {
     AppendLine(body, "[Note: full output could not be saved: " +
@@ -385,6 +391,8 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
   BashDetailsWire details{
       .wall_time_ms = outcome.wall_time_ms,
       .timeout_ms = outcome.timeout_ms,
+      .incomplete_output =
+          outcome.incomplete_output ? std::optional{true} : std::nullopt,
       .truncated = outcome.output.truncated,
       .binary = outcome.output.binary,
       .lossy = outcome.output.lossy,
@@ -435,7 +443,12 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
           res.effect = pike::ai::ToolEffect::kUnknown;
           fail_body(pike::ErrorCode::kSubprocessFailed,
                     "Command terminated by signal " + sig_name + " (" +
-                        std::to_string(128 + s.signal) + ")");
+                        std::to_string(s.signal) + ")");
+        } else if constexpr (std::same_as<T, Unknown>) {
+          details.execution_stop = "unknown";
+          res.effect = pike::ai::ToolEffect::kUnknown;
+          fail_body(pike::ErrorCode::kSubprocessFailed,
+                    "Command result is unknown (lost exit status)");
         } else if constexpr (std::same_as<T, TimedOut>) {
           details.execution_stop = "timed_out";
           if (!details.timeout_ms.has_value() && s.timeout_ms > 0U) {
@@ -459,11 +472,11 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
         } else if constexpr (std::same_as<T, OrphanedPipe>) {
           details.execution_stop = "orphaned_pipe";
           details.exit_code = s.shell_exit_code;
-          details.orphaned_processes_killed = true;
+          details.orphaned_processes_killed = s.group_signaled;
           AppendLine(body, "[Note: shell exited with code " +
                                std::to_string(s.shell_exit_code) +
-                               ", but background child processes kept "
-                               "stdout/stderr open and were terminated]");
+                               ", but a background process kept an output "
+                               "pipe open. Pike closed the reader]");
           if (s.shell_exit_code == 0) {
             res.success = true;
             res.effect = pike::ai::ToolEffect::kTookEffect;
@@ -601,6 +614,7 @@ struct BashExecutor::Execution {
   pike::ScopedLoopTimer settle_timer;
   pike::ScopedLoopTimer hard_timeout_timer;
   bool finished{false};
+  bool incomplete_output{false};
   bool interrupt_requested{false};
   bool hard_timed_out{false};
   std::string timeout_wchan{};
@@ -698,6 +712,7 @@ void BashExecutor::HandleExit(const pike::WeakHandle<BashExecutor>& owner,
                               const pike::ProcDriver::Outcome& outcome) {
   BashExecutor* cur = owner.Get();
   if (cur == nullptr || exec->finished) return;
+  exec->incomplete_output = outcome.orphaned_pipe;
   Complete(cur, exec,
            bash_kernel::MapProcOutcomeToExecutionStop(
                outcome, exec->timeout_ms, exec->hard_timed_out,
@@ -720,6 +735,7 @@ void BashExecutor::RequestInterrupt(const pike::WeakHandle<BashExecutor>& owner,
   const pike::EventLoop::Milliseconds settle_wait = std::max(
       pike::EventLoop::Milliseconds{0}, cur->config_.interrupt_settle_wait);
   exec->settle_timer.ScheduleAfter(settle_wait, [owner, exec]() {
+    exec->incomplete_output = true;
     Complete(owner.Get(), exec, bash_kernel::Aborted{});
   });
 }
@@ -755,6 +771,7 @@ void BashExecutor::Complete(BashExecutor* cur,
                            .wall_time_ms = wall_ms,
                            .timeout_ms = exec->timeout_ms,
                            .output = exec->shaper.Finish(),
+                           .incomplete_output = exec->incomplete_output,
                        });
 }
 

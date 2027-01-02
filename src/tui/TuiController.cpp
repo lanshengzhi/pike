@@ -328,7 +328,10 @@ std::string FormatTrashOutcomeHint(const pike::ProcDriver::Outcome& o) {
     hint = "trash timed out";
   } else if (o.reason == pike::ProcDriver::ExitReason::kSignaled) {
     hint = "trash killed by signal " + std::to_string(o.term_signal);
-  } else if (o.exit_code != 0) {
+  } else if (o.reason == pike::ProcDriver::ExitReason::kUnknown) {
+    hint = "trash exit status is unknown";
+  } else if (o.reason == pike::ProcDriver::ExitReason::kExited &&
+             o.exit_code != 0) {
     hint = "trash exited with status " + std::to_string(o.exit_code);
   }
   if (hint.size() > 160) hint.resize(160);

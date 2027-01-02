@@ -1313,10 +1313,16 @@ TranscriptView::CachedEntry TranscriptView::BuildRecordEntry(
           std::vector<std::string> st{"__record__"};
           if (v.cancelled) {
             st.push_back(theme.Fg(ThemeToken::kWarning, "(cancelled)"));
-          } else if (!v.success || v.exit_code != 0) {
+          } else if (v.signal) {
             st.push_back(
                 theme.Fg(ThemeToken::kError,
-                         "(exit " + std::to_string(v.exit_code) + ")"));
+                         "(signal " + std::to_string(*v.signal) + ")"));
+          } else if (v.exit_code && *v.exit_code > 0) {
+            st.push_back(
+                theme.Fg(ThemeToken::kError,
+                         "(exit " + std::to_string(*v.exit_code) + ")"));
+          } else if (!v.success && v.output.empty()) {
+            st.push_back(theme.Fg(ThemeToken::kError, "(unknown status)"));
           }
           if (v.truncated && !v.full_output_path.empty()) {
             st.push_back(

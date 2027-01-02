@@ -50,9 +50,11 @@ struct TimedOut {
 
 struct OrphanedPipe {
   int shell_exit_code{0};
+  bool group_signaled{false};
 };
 
 struct Aborted {};
+struct Unknown {};
 
 struct SpawnFailed {
   int err_no{0};
@@ -60,7 +62,7 @@ struct SpawnFailed {
 };
 
 using ExecutionStop = std::variant<Exited, Signaled, TimedOut, OrphanedPipe,
-                                   Aborted, SpawnFailed>;
+                                   Aborted, SpawnFailed, Unknown>;
 
 struct BashOutputSummary {
   std::string body{};
@@ -81,6 +83,7 @@ struct BashOutcome {
   std::uint64_t wall_time_ms{0};
   std::optional<std::uint64_t> timeout_ms{};
   BashOutputSummary output{};
+  bool incomplete_output{false};
 };
 
 [[nodiscard]] pike::Status ValidateBashSemantics(const BashArgs& args);

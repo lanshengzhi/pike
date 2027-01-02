@@ -427,6 +427,23 @@ std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
   if (outcome.stdout_truncated || outcome.stderr_truncated) {
     output += "\n[output truncated]\n";
   }
+  auto append = [&](std::string_view note) {
+    if (!output.empty() && output.back() != '\n') output += '\n';
+    output += note;
+  };
+  if (outcome.orphaned_pipe)
+    append("[Orphaned Pipe: output may be incomplete]");
+  using Reason = pike::ProcDriver::ExitReason;
+  if (outcome.reason == Reason::kSignaled) {
+    append("Command terminated by signal " +
+           std::to_string(outcome.term_signal));
+  } else if (outcome.reason == Reason::kUnknown) {
+    append("Command result is unknown (lost exit status)");
+  } else if (outcome.reason == Reason::kTimeout) {
+    append("Command timed out");
+  } else if (outcome.reason == Reason::kCancelled) {
+    append("Operation aborted");
+  }
   return output;
 }
 
@@ -3177,6 +3194,7 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
                            : config.user_bash_timeout;
   pike::ProcDriver::SpawnConfig spawn{
       .deadline = pike::EventLoop::Now() + timeout,
+      .termination_grace = std::chrono::seconds{2},
       .env_unset = {"PIKE_SESSION_ID", "PIKE_SESSION_LOCATOR", "PIKE_MODEL",
                     "PIKE_REASONING_LEVEL", "PIKE_PROVIDER"},
   };
@@ -3217,27 +3235,25 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
           return;
         }
         self->active_user_bash.Clear(gen);
-        std::string output = coord_detail::UserBashOutput(outcome);
         const bool cancelled =
             outcome.reason == pike::ProcDriver::ExitReason::kCancelled;
-        if (cancelled) {
-          if (!output.empty() && output.back() != '\n') {
-            output += '\n';
-          }
-          output += "Operation aborted";
-        }
         const bool exited =
             outcome.reason == pike::ProcDriver::ExitReason::kExited;
         Impl::FinalizeUserBash(
             weak,
             {.command = cmd,
-             .output = std::move(output),
-             .exit_code = exited ? outcome.exit_code : -1,
+             .output = coord_detail::UserBashOutput(outcome),
+             .exit_code =
+                 exited ? std::optional{outcome.exit_code} : std::nullopt,
              .success = exited && outcome.exit_code == 0,
              .cancelled = cancelled,
-             .truncated = outcome.stdout_truncated || outcome.stderr_truncated,
+             .truncated = outcome.stdout_truncated ||
+                          outcome.stderr_truncated || outcome.orphaned_pipe,
              .exclude_from_context = exclude,
-             .timestamp_ms = detail::NowMs()},
+             .timestamp_ms = detail::NowMs(),
+             .signal = outcome.reason == pike::ProcDriver::ExitReason::kSignaled
+                           ? std::optional{outcome.term_signal}
+                           : std::nullopt},
             req_id);
       });
   if (!spawned) {
@@ -3256,15 +3272,17 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
             return;
           }
           (void)self->user_bash_procs.Cancel(op);
-          Impl::FinalizeUserBash(weak,
-                                 {.command = cmd,
-                                  .output = "Operation aborted",
-                                  .exit_code = -1,
-                                  .success = false,
-                                  .cancelled = true,
-                                  .exclude_from_context = exclude,
-                                  .timestamp_ms = detail::NowMs()},
-                                 req_id);
+          Impl::FinalizeUserBash(
+              weak,
+              {.command = cmd,
+               .output = "Operation aborted. Output may be incomplete",
+               .exit_code = std::nullopt,
+               .success = false,
+               .cancelled = true,
+               .truncated = true,
+               .exclude_from_context = exclude,
+               .timestamp_ms = detail::NowMs()},
+              req_id);
         });
     Publish(UserBashStarted{.request_id = command.request_id,
                             .command = command.command,

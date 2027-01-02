@@ -212,6 +212,8 @@ std::string ExitDescription(const ProcDriver::Outcome& outcome) {
   switch (outcome.reason) {
     case ProcDriver::ExitReason::kExited:
       return "server exited with code " + std::to_string(outcome.exit_code);
+    case ProcDriver::ExitReason::kUnknown:
+      return "server exit status is unknown";
     case ProcDriver::ExitReason::kSignaled:
       return "server was killed by signal " +
              std::to_string(outcome.term_signal);

@@ -1463,7 +1463,7 @@ std::string FormatBashErrorTag(
   if (det && (stop == "exited" || stop == "orphaned_pipe") && det->exit_code &&
       *det->exit_code != 0) {
     return "(exit " + std::to_string(*det->exit_code) +
-           (stop == "orphaned_pipe" ? ", orphaned processes killed)" : ")");
+           (stop == "orphaned_pipe" ? ", orphaned pipe)" : ")");
   }
   if (det && stop == "signaled") {
     const std::string sn =
@@ -1471,10 +1471,11 @@ std::string FormatBashErrorTag(
             ? SanitizeUntrustedOneLine(*det->signal_name)
             : (det->signal ? pike::tools::bash_kernel::SignalName(*det->signal)
                            : std::string{"signal"});
-    return det->signal ? ("(signal " + sn + ", " +
-                          std::to_string(128 + *det->signal) + ")")
-                       : ("(signal " + sn + ")");
+    return det->signal
+               ? ("(signal " + sn + ", " + std::to_string(*det->signal) + ")")
+               : ("(signal " + sn + ")");
   }
+  if (det && stop == "unknown") return "(unknown exit status)";
   if (det && stop == "timed_out") {
     return (det->timeout_ms && *det->timeout_ms > 0U)
                ? ("(timed out after " +
@@ -1524,12 +1525,13 @@ PreparedCard BuildBashCard(const ToolCardInput& in, const BuiltinToolCall& call,
       det ? std::string_view{det->execution_stop} : "";
   const bool has_subproc_stop = stop == "exited" || stop == "orphaned_pipe" ||
                                 stop == "signaled" || stop == "timed_out" ||
-                                stop == "aborted";
-  const bool failed_det = det.has_value() && !stop.empty() &&
-                          (((stop == "exited" || stop == "orphaned_pipe") &&
-                            det->exit_code && *det->exit_code != 0) ||
-                           stop == "signaled" || stop == "timed_out" ||
-                           stop == "aborted" || stop == "spawn_failed");
+                                stop == "aborted" || stop == "unknown";
+  const bool failed_det =
+      det.has_value() && !stop.empty() &&
+      (((stop == "exited" || stop == "orphaned_pipe") && det->exit_code &&
+        *det->exit_code != 0) ||
+       stop == "signaled" || stop == "timed_out" || stop == "aborted" ||
+       stop == "unknown" || stop == "spawn_failed");
   const bool is_err = in.state == ToolCardState::kError || failed_det;
   const ToolCardState eff_state = is_err ? ToolCardState::kError : in.state;
 
@@ -1562,6 +1564,9 @@ PreparedCard BuildBashCard(const ToolCardInput& in, const BuiltinToolCall& call,
       is_err ? ThemeToken::kError : ThemeToken::kBorderMuted;
 
   if (!c.exp) {
+    if (det && det->incomplete_output.value_or(false)) {
+      hdr += c.t.Fg(ThemeToken::kWarning, " (output may be incomplete)");
+    }
     if (!is_err && in.state == ToolCardState::kSuccess && !out_lines.empty()) {
       hdr += CompactCountTag(out_lines.size(), "line", "lines", c.t);
     }

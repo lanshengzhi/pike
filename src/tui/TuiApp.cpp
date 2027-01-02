@@ -1135,6 +1135,10 @@ class PosixTerminalPort final : public TerminalPort {
       return {.kind = ClipboardPaste::Kind::kError,
               .error_message = std::string{ctx} + " timed out"};
     }
+    if (o.reason == pike::ProcDriver::ExitReason::kUnknown) {
+      return {.kind = ClipboardPaste::Kind::kError,
+              .error_message = std::string{ctx} + " exit status is unknown"};
+    }
     if (o.reason == pike::ProcDriver::ExitReason::kSignaled) {
       return {.kind = ClipboardPaste::Kind::kError,
               .error_message = std::string{ctx} + " terminated by signal " +
@@ -1403,6 +1407,13 @@ class PosixTerminalPort final : public TerminalPort {
                   res->exit_code == 127)) {
         last_err =
             pike::Fail(pike::ErrorCode::kNotFound, tool + " unavailable");
+      } else if (res->reason == pike::ProcDriver::ExitReason::kSignaled) {
+        last_err = pike::Fail(
+            pike::ErrorCode::kIoError,
+            tool + " terminated by signal " + std::to_string(res->term_signal));
+      } else if (res->reason == pike::ProcDriver::ExitReason::kUnknown) {
+        last_err = pike::Fail(pike::ErrorCode::kIoError,
+                              tool + " exit status is unknown");
       } else {
         last_err = pike::Fail(
             pike::ErrorCode::kIoError,

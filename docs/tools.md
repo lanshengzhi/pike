@@ -58,6 +58,14 @@ For single-target `write` and `edit`, atomic replacement is the cancellation bou
 
 Interrupting a Prompt Run still ends that run with an Aborted (`aborted`) `run_finished` outcome; each direct tool result's own `effect` and `success` record what happened to that file. When a Codemode script is interrupted while a nested call is still running, script teardown aborts the script and conservatively aggregates `effect` `unknown` for that unfinished call rather than claiming no effect, while the worker still honors cancellation before publication. Settling unawaited script calls with bounded script-side waits belongs to follow-up work.
 
+## Command Execution
+
+The `bash` tool runs a foreground command. Its optional `timeout` is in seconds. On timeout or interruption Pike sends `SIGTERM` to the process group and sends `SIGKILL` two seconds later, even if the shell exits first. The operator shell uses the same grace period. An interrupted call can return while cleanup continues.
+
+After normal exit or escalation, Pike waits up to 200 ms for output pipes to close. If a writer keeps a pipe open, Pike closes the reader, targets the owned group for cleanup and warns that output may be incomplete. A fully redirected background program can continue after normal exit. A program that leaves the group can survive cleanup.
+
+A command that exits with code 137 reports that code. A command killed by `SIGKILL` reports signal 9. A lost exit status gives an unknown result. A pre-tool Hook with a lost status blocks the call.
+
 ## Output Spill
 
 When Bash output, Codemode script output, `grep` output or Lifecycle Hook context exceeds its inline budget, Pike can save the overflow to an Output Spill file and return a bounded preview with a recovery path (`spill_path` or a `read` hint). These four writers place spill files in a private `0700` session directory under the state `artifacts/` directory (`<state>/artifacts/<session-id>/`), or in a private `mkdtemp` (`0700`) directory under the system temp directory when no artifacts directory is configured. MCP tools save temporary artifacts separately under `mcp-...` names.

@@ -413,7 +413,7 @@ void WriteToolResultDetails(Writer& w, const ToolExecutionRecord& rec) {
       has_spill_path = true;
     }
   }
-  if (!has_exit_code) {
+  if (!has_exit_code && rec.tool_name != "bash") {
     w.Field("exitCode", rec.success ? 0 : 1);
   }
   if (!has_spill_path && !rec.spilled_output_path.empty()) {
@@ -440,7 +440,8 @@ void WriteUserBashMessage(Writer& w, const UserBashRecord& rec,
   w.Field("role", "bashExecution");
   w.Field("command", rec.command);
   w.Field("output", rec.output);
-  w.Field("exitCode", rec.exit_code);
+  w.NullableField("exitCode", rec.exit_code);
+  w.OptField("signal", rec.signal);
   w.Field("cancelled", rec.cancelled);
   w.Field("truncated", rec.truncated);
   if (!rec.full_output_path.empty()) {

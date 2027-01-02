@@ -479,6 +479,19 @@ TEST_CASE("HookRunner: exit 2 shorthand, hook_error, and on_error policies") {
     CHECK(s.outcomes[0].error_warned);
   }
 
+  SUBCASE("a lost pre-tool status blocks even with the default policy") {
+    const auto script = pike::test::WriteHookTestScript(dir.Path(), "lost.sh",
+                                                        "sleep 0.05\nexit 0\n");
+    const pike::test::ScopedLostChildStatus lost;
+    const auto s = RunSync(loop, runner,
+                           BaseRequest(HookEventKind::kPreToolUse,
+                                       {MakeHook(script)}, dir.Path()));
+    REQUIRE(s.outcomes.size() == 1U);
+    CHECK(s.outcomes[0].hook_error);
+    CHECK(s.outcomes[0].decision == HookDecision::kDeny);
+    CHECK(s.outcomes[0].error_detail.find("unknown") != std::string::npos);
+  }
+
   SUBCASE("non-zero exit, signal, and spawn failure are hook_error") {
     auto ex1 = pike::test::WriteHookTestScript(dir.Path(), "ex1.sh",
                                                "echo out\nexit 1\n");

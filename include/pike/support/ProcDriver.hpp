@@ -46,6 +46,7 @@ class ProcDriver {
   //               reaped.
   // kCancelled:   Cancel() was requested; the process group was terminated and
   //               reaped.
+  // kUnknown:     the child's exit status was lost.
   // kSpawnFailed: child failed before exec completed (chdir/exec error or
   //               exec-confirmation timeout); `exec_errno` carries the errno
   //               (when non-zero) and `spawn_error` carries the structured
@@ -56,6 +57,7 @@ class ProcDriver {
     kTimeout,
     kCancelled,
     kSpawnFailed,
+    kUnknown,
   };
 
   struct Outcome {
@@ -68,10 +70,11 @@ class ProcDriver {
     std::string stderr_data{};
     bool stdout_truncated{false};
     bool stderr_truncated{false};
-    // True when the child leader exited while descendants still held output
-    // pipes open past SpawnConfig::orphan_pipe_drain_window and were
-    // terminated.
+    // A reader was closed before EOF. Output may be incomplete even when
+    // a writer outside the process group survived the cleanup.
     bool orphaned_pipe{false};
+    // The orphan drain expired and the kernel accepted a group SIGKILL.
+    bool orphaned_group_signaled{false};
 
     // Normalizes a kSpawnFailed outcome into a structured Error, filling in
     // `sys_or_http_code` from `exec_errno` when absent.
@@ -108,12 +111,10 @@ class ProcDriver {
     // child times out or is cancelled. Default 0ms preserves immediate
     // SIGKILL semantics.
     EventLoop::Milliseconds termination_grace{0};
-    // Optional post-exit drain window when the child leader has already exited
-    // (observed via pidfd) while descendant processes still hold inherited
-    // output pipes open. Once the window expires without EOF, surviving
-    // process-group members are SIGKILLed, remaining pipe readers are closed,
-    // Outcome::orphaned_pipe is set to true, and the leader's exit status is
-    // preserved. Default nullopt preserves unbounded pipe draining.
+    // Drain after leader exit or final group signal, whichever comes last.
+    // Shorter windows are allowed. The default and maximum are 200 ms.
+    // At expiry, kill the owned group if needed, close outstanding readers
+    // and mark orphaned_pipe while preserving the leader's outcome.
     std::optional<EventLoop::Milliseconds> orphan_pipe_drain_window{};
     // When set, the child chdirs into this directory before exec; a chdir
     // failure surfaces asynchronously through ExitCallback with

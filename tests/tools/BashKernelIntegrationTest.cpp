@@ -1,3 +1,4 @@
+#include "ProcTestHelpers.hpp"
 #include "TestDsl.hpp"
 #include "pike/support/Utf8.hpp"
 
@@ -25,6 +26,18 @@ void CheckBashFail(const ToolOutcome& out, ErrorCode code, TEP pres) {
 }
 
 }  // namespace
+
+TEST_CASE("BashIntegration reports a lost exit status as unknown") {
+  ToolHarness h;
+  const ScopedLostChildStatus lost;
+  const auto out = h.Bash(R"({"command":"echo partial; sleep 0.05; exit 0"})");
+  CHECK_FALSE(out.success);
+  CheckContainsAll(out.content, {"partial", "unknown"});
+  const auto details = ParseBashDetails(out);
+  CHECK(details.execution_stop == "unknown");
+  CHECK_FALSE(details.exit_code.has_value());
+  CHECK_FALSE(details.signal.has_value());
+}
 
 TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
   SUBCASE("Pi-aligned schema, no default timeout, and pre-spawn validation") {
@@ -113,13 +126,16 @@ TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
 
     const auto sig = h.Bash(R"({"command":"echo before-kill; kill -9 $$"})");
     CheckBashFail(sig, ErrorCode::kSubprocessFailed, TEP::kToolRenderedBody);
-    CheckContainsAll(
-        sig.content,
-        {"before-kill\n", "Command terminated by signal SIGKILL (137)"});
+    CheckContainsAll(sig.content, {"before-kill\n",
+                                   "Command terminated by signal SIGKILL (9)"});
     const auto sd = ParseBashDetails(sig);
+    CHECK_FALSE(sd.exit_code.has_value());
     CHECK(sd.execution_stop == "signaled");
     CHECK(sd.signal == std::optional<int>{SIGKILL});
     CHECK(sd.signal_name == std::optional<std::string>{"SIGKILL"});
+    const auto numeric = ParseBashDetails(h.Bash(R"({"command":"exit 137"})"));
+    CHECK(numeric.exit_code == std::optional<int>{137});
+    CHECK_FALSE(numeric.signal.has_value());
 
     const auto to = h.Bash(R"({"command":"sleep 5","timeout":0.1})");
     CheckBashFail(to, ErrorCode::kTimeout, TEP::kToolRenderedBody);
@@ -165,6 +181,7 @@ TEST_CASE("BashIntegration: schema, validation, env, stops, and spill read") {
         CHECK(d.execution_stop == "orphaned_pipe");
         CHECK(d.exit_code == std::optional<int>{code});
         CHECK(d.orphaned_processes_killed);
+        CheckHas(out.content, "output may be incomplete");
         CHECK(out.success == (code == 0));
       }
     }

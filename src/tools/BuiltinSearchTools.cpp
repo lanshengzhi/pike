@@ -2112,6 +2112,15 @@ std::optional<pike::Error> CheckCommonProcError(
     return outcome.SpawnError(std::string{tool_name} + " failed to spawn " +
                               std::string{exe_name});
   }
+  if (outcome.reason == pike::ProcDriver::ExitReason::kUnknown) {
+    return pike::MakeError(pike::ErrorCode::kSubprocessFailed,
+                           std::string{tool_name} + " exit status is unknown");
+  }
+  if (outcome.reason == pike::ProcDriver::ExitReason::kSignaled) {
+    return pike::MakeError(pike::ErrorCode::kSubprocessFailed,
+                           std::string{tool_name} + " terminated by signal " +
+                               std::to_string(outcome.term_signal));
+  }
   if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
     return pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted");
   }

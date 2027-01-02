@@ -37,6 +37,24 @@ std::optional<RunFinished> RunCapture(EventLoop& loop, SessionCoordinator& c,
 
 }  // namespace
 
+TEST_CASE("Operator shell reports signals and incomplete output") {
+  SessionHarness h{{}, "operator-shell"};
+  auto run = [&](std::string command) {
+    REQUIRE(SubmitUserBashAndWait(h.loop, h.coordinator,
+                                  RunUserBash{.command = std::move(command)})
+                .has_value());
+    return std::get<UserBashRecord>(*h.Snapshot().records.back().record);
+  };
+  const auto signaled = run("kill -TERM $$");
+  CHECK_FALSE(signaled.success);
+  CHECK_FALSE(signaled.exit_code.has_value());
+  CHECK(signaled.signal == 15);
+  CheckHas(signaled.output, "signal 15");
+  const auto orphan = run("sleep 2 & exit 0");
+  CHECK(orphan.success);
+  CheckHas(orphan.output, "output may be incomplete");
+}
+
 TEST_CASE("SessionCoordinator: patches, interrupts, and shared runtime") {
   SUBCASE("patches replay operator shell output and session close") {
     SessionHarness h{
