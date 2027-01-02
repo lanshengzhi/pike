@@ -63,7 +63,7 @@ FILE_LINE_BUDGETS = {
     'src/cli/HostProtocol.cpp': 3800,
     'src/session/ContextPipeline.cpp': 3000,
     'src/session/SessionCodec.cpp': 2200,
-    'src/session/SessionCoordinator.cpp': 4100,
+    'src/session/SessionCoordinator.cpp': 3700,
     'src/session/SessionStore.cpp': 2500,
     'src/tools/BuiltinFileTools.cpp': 2300,
     'src/tools/BuiltinSearchTools.cpp': 2400,
