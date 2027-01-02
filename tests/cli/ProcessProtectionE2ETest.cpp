@@ -90,13 +90,13 @@ DumpProtectReadResult ReadProcFromSecondProcess(const std::string& path) {
   if (child == 0) {
     rfd.Reset();
     DumpProtectReadHeader hdr{};
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
+    pike::UniqueFd opened_fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (!opened_fd.Valid()) {
       hdr.open_err = errno;
     } else {
       std::array<char, 16384> chunk{};
       for (;;) {
-        const ssize_t n = ::read(fd, chunk.data(), chunk.size());
+        const ssize_t n = ::read(opened_fd.Get(), chunk.data(), chunk.size());
         if (n > 0) {
           storage.append(chunk.data(), static_cast<std::size_t>(n));
           if (storage.size() >= 65536U) break;
@@ -107,7 +107,7 @@ DumpProtectReadResult ReadProcFromSecondProcess(const std::string& path) {
           break;
         }
       }
-      (void)::close(fd);
+      opened_fd.Reset();
     }
     hdr.size = storage.size();
     bool ok = DumpProtectWriteFull(
@@ -271,16 +271,21 @@ pike::ProcDriver::Outcome RunLauncherWithPike(
   return RunCmd(loop, drv, std::move(argv), std::move(cfg), {}, 10s);
 }
 
-std::vector<std::filesystem::directory_entry> ListDirEntries(
-    const std::filesystem::path& dir) {
-  std::vector<std::filesystem::directory_entry> entries;
+// Returns the entry count, or -1 on a filesystem error so inspection errors
+// fail the emptiness check rather than passing vacuously.
+int CountDirEntries(const std::filesystem::path& dir) {
   std::error_code ec;
-  if (!std::filesystem::exists(dir, ec)) return entries;
-  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
-       it.increment(ec)) {
-    entries.push_back(*it);
+  const bool exists = std::filesystem::exists(dir, ec);
+  if (ec) return -1;
+  if (!exists) return 0;
+  std::size_t count = 0;
+  std::filesystem::directory_iterator it(dir, ec), end;
+  while (!ec && it != end) {
+    ++count;
+    it.increment(ec);
   }
-  return entries;
+  if (ec) return -1;
+  return static_cast<int>(count);
 }
 
 }  // namespace
@@ -370,8 +375,11 @@ TEST_CASE(
     IsolatedSafetyEnv env;
     const std::string capture_dir = env.root.Path() + "/captures";
     const std::string session_dir = env.root.Path() + "/sessions";
-    REQUIRE(std::filesystem::create_directories(capture_dir));
-    REQUIRE(std::filesystem::create_directories(session_dir));
+    std::error_code ec;
+    REQUIRE(std::filesystem::create_directories(capture_dir, ec));
+    REQUIRE_FALSE(ec);
+    REQUIRE(std::filesystem::create_directories(session_dir, ec));
+    REQUIRE_FALSE(ec);
 
     const auto r = RunLauncherWithPike(
         {"--deny-pr-set-dumpable"}, {"-p", "Inspect your environment"},
@@ -387,7 +395,7 @@ TEST_CASE(
     CHECK(r.exit_code == 2);
     CHECK(r.stdout_data.empty());
     CHECK(r.stderr_data.find("dump") != std::string::npos);
-    CHECK(ListDirEntries(capture_dir).empty());
-    CHECK(ListDirEntries(session_dir).empty());
+    CHECK(CountDirEntries(capture_dir) == 0);
+    CHECK(CountDirEntries(session_dir) == 0);
   }
 }

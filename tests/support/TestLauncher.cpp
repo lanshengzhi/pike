@@ -70,6 +70,12 @@ constexpr std::uint32_t kExpectedArch = AUDIT_ARCH_X86_64;
 constexpr std::uint32_t kExpectedArch = AUDIT_ARCH_AARCH64;
 #endif
 
+bool ApplySeccompFilter(struct sock_filter* program, std::size_t count) {
+  struct sock_fprog filter{.len = static_cast<unsigned short>(count),
+                           .filter = program};
+  return ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
+}
+
 bool InstallFsyncDenyFilter() {
   if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
     return false;
@@ -88,11 +94,7 @@ bool InstallFsyncDenyFilter() {
                    (static_cast<std::uint32_t>(EPERM) & SECCOMP_RET_DATA)),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
-  struct sock_fprog filter{
-      .len = static_cast<unsigned short>(sizeof(program) / sizeof(program[0])),
-      .filter = program};
-
-  return ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
+  return ApplySeccompFilter(program, sizeof(program) / sizeof(program[0]));
 }
 
 bool InstallPrSetDumpableDenyFilter() {
@@ -117,11 +119,7 @@ bool InstallPrSetDumpableDenyFilter() {
                    (static_cast<std::uint32_t>(EPERM) & SECCOMP_RET_DATA)),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
-  struct sock_fprog filter{
-      .len = static_cast<unsigned short>(sizeof(program) / sizeof(program[0])),
-      .filter = program};
-
-  return ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
+  return ApplySeccompFilter(program, sizeof(program) / sizeof(program[0]));
 }
 #endif
 

@@ -130,7 +130,7 @@ void ApplyUserHttpProxy() {
 // environment or memory (L5 Q322, #259). Only an explicit CMake build option
 // leaves it dumpable for local debugging, never an environment variable.
 int ProtectOwnProcessAtStartup() {
-#if PIKE_PROCESS_DUMPABLE
+#if defined(PIKE_PROCESS_DUMPABLE) && PIKE_PROCESS_DUMPABLE
   return 0;
 #else
   if (::prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) == 0) {

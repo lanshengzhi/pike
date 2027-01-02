@@ -86,7 +86,7 @@ Use `pike --list-models --offline` to inspect the local Model Catalog. Combine t
 
 ## Process memory and environment
 
-Every `pike` build — including Debug and sanitizer builds — marks its own process as not dumpable at startup (`prctl(PR_SET_DUMPABLE, 0)`, decision L5 Q322). Other programs of the same user that lack `CAP_SYS_PTRACE`, including commands run by the model, can then read neither Pike's environment (`/proc/<pid>/environ`) nor its memory (`/proc/<pid>/maps`, `/proc/<pid>/mem`), and cannot attach a debugger to it, whatever the system-wide `ptrace_scope` setting.
+Every `pike` build by default — including Debug and sanitizer builds, and unless explicitly configured with `-DPIKE_PROCESS_DUMPABLE=ON` — marks its own process as not dumpable at startup (`prctl(PR_SET_DUMPABLE, 0)`, decision L5 Q322). Other programs of the same user that lack `CAP_SYS_PTRACE`, including commands run by the model, can then read neither Pike's environment (`/proc/<pid>/environ`) nor its memory (`/proc/<pid>/maps`, `/proc/<pid>/mem`), and cannot attach a debugger to it, whatever the system-wide `ptrace_scope` setting.
 
 Protection runs immediately after the internal Codemode worker check, before argument parsing or any file, thread or network work. If disabling dumping fails, Pike writes an error naming `prctl(PR_SET_DUMPABLE, 0)` and its error string to stderr, writes nothing to stdout, and exits `2` — even for `--help` and `--version`, and before any inference request or session write. The Codemode worker is a separate process with its own [hardening](tools.md#run-a-script-or-a-hook).
 

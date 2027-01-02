@@ -297,7 +297,7 @@ TEST_CASE(
             ],
           });
         )JS",
-        true, [&] {
+        /*pause_second_rename=*/true, [&] {
           observed_updated_a = (ReadFileOrEmpty(a_path) == "updated-A\n");
           ReplaceExternally(a_path, "later-A\n");
           FailTargetRename(sub_dir, b_path, non_root);
@@ -346,7 +346,7 @@ TEST_CASE(
             ],
           });
         )JS",
-        true, [&] {
+        /*pause_second_rename=*/true, [&] {
           observed_created_a = (ReadFileOrEmpty(a_path) == "created-A\n");
           ReplaceExternally(a_path, "later-A\n");
           FailTargetRename(sub_dir, b_path, non_root);
