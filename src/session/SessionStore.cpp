@@ -155,8 +155,8 @@ Status WriteNewFileExclusive(const std::string& file_path,
   return Ok();
 }
 
-Status AppendToExistingFile(const std::string& file_path,
-                            std::string_view data) {
+Status AppendToExistingFile(const std::string& file_path, std::string_view data,
+                            bool& uncertain) {
   if (data.empty()) {
     return Ok();
   }
@@ -169,6 +169,10 @@ Status AppendToExistingFile(const std::string& file_path,
         .WithSysOrHttpCode(err);
   }
   const off_t initial_size = ::lseek(fd.Get(), 0, SEEK_END);
+  if (initial_size < 0) {
+    return Fail(ErrorCode::kIoError,
+                "Cannot determine session file size before append");
+  }
   // A crash can leave the last line cut off. Appending to it would make the
   // next record unreadable too, and with it the way back to all earlier ones.
   std::string after_torn_line;
@@ -180,20 +184,17 @@ Status AppendToExistingFile(const std::string& file_path,
   }
   const Status wrote =
       pike::WriteAllFd(fd.Get(), data, "session file '" + file_path + "'");
-  if (!wrote.has_value()) {
-    if (initial_size >= 0) {
-      // Assign the result: the _FORTIFY_SOURCE wrapper's warn_unused_result
-      // is not silenced by a (void) cast on GCC 14.
-      const int truncate_rc = ::ftruncate(fd.Get(), initial_size);
-      (void)truncate_rc;
-    }
-    return wrote;
+  if (!wrote && ::lseek(fd.Get(), 0, SEEK_END) != initial_size &&
+      ::ftruncate(fd.Get(), initial_size) != 0) {
+    uncertain = true;
   }
-  if (fd.Close() != 0) {
+  if (fd.Close() != 0) uncertain = true;
+  if (uncertain) {
     return Fail(ErrorCode::kIoError,
-                "Failed to close session file '" + file_path + "'");
+                "Session append outcome is uncertain for '" + file_path +
+                    "'. Close and reopen the session");
   }
-  return Ok();
+  return wrote;
 }
 
 bool WorkspaceMatches(std::string_view session_cwd,
@@ -732,8 +733,18 @@ Result<std::string> JsonlSessionStore::CommitNewSnapshot(
   return file_path;
 }
 
+Status JsonlSessionStore::CheckWritable(std::string_view session_id) const {
+  if (uncertain_sessions_.contains(std::string{session_id})) {
+    return Fail(
+        ErrorCode::kIoError,
+        "Session append outcome is uncertain. Close and reopen the session");
+  }
+  return Ok();
+}
+
 Status JsonlSessionStore::AppendStoredRecords(
     std::string_view session_id, std::span<const StoredRecord> records) {
+  PIKE_TRY(CheckWritable(session_id));
   if (records.empty()) {
     return Ok();
   }
@@ -764,7 +775,11 @@ Status JsonlSessionStore::AppendStoredRecords(
         rec.turn_id ? std::string_view{*rec.turn_id} : std::string_view{});
     payload.push_back('\n');
   }
-  return store_detail::AppendToExistingFile(*file_path, payload);
+  bool uncertain = false;
+  Status result =
+      store_detail::AppendToExistingFile(*file_path, payload, uncertain);
+  if (uncertain) uncertain_sessions_.emplace(session_id);
+  return result;
 }
 
 std::string JsonlSessionStore::BuildSessionFilePath(
@@ -1570,6 +1585,10 @@ std::vector<std::string> AllocateDetachedIds(std::size_t count,
 }
 
 }  // namespace
+
+Status ConversationHistory::CheckWritable() const {
+  return store_ ? store_->CheckWritable(session_id_) : Ok();
+}
 
 Result<std::vector<std::string>> ConversationHistory::AppendBatch(
     std::span<const ConversationRecord> records, std::string_view turn_id) {

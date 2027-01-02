@@ -1544,7 +1544,7 @@ void SessionCoordinator::Impl::MaybeStartNextQueuedPrompt() {
   const auto weak = lifetime.Weak();
   if (!weak.Alive() || broker.State().status == SessionStatus::kClosed ||
       prompt_queue_held || active_run != nullptr || HasActiveWork() ||
-      broker.State().queued_prompts.empty()) {
+      broker.State().queued_prompts.empty() || !history.CheckWritable()) {
     return;
   }
   auto queued = broker.State().queued_prompts;
@@ -2828,34 +2828,46 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
                 "model '" + command.model +
                     "' has no resolvable metadata in the active model catalog");
   }
-  PIKE_TRY(catalog.SelectModel(command.model));
-  const SettingsDelta changed = settings.Apply(ModelSwitched{
+  PIKE_ASSIGN_OR_RETURN(auto model, catalog.PrepareModel(command.model));
+  SessionSettings candidate = settings;
+  const SettingsDelta changed = candidate.Apply(ModelSwitched{
       .model = command.model, .scoped_thinking = scoped_thinking});
   std::vector<ConversationRecord> records;
   if (!history.entries().empty()) {
     records.emplace_back(
-        ModelChangeRecord{.provider = settings.Effective().provider,
-                          .model_id = settings.Effective().model});
+        ModelChangeRecord{.provider = candidate.Effective().provider,
+                          .model_id = candidate.Effective().model});
     if (changed.thinking) {
-      records.emplace_back(settings.ThinkingRecord());
-      settings.MarkThinkingRecorded();
+      records.emplace_back(candidate.ThinkingRecord());
+      candidate.MarkThinkingRecorded();
     }
   }
-  return PublishSettingsThenCommit(changed, records);
+  return CommitSettings(std::move(candidate), changed, records,
+                        std::move(model));
 }
 
-Result<void> SessionCoordinator::Impl::PublishSettingsThenCommit(
-    const SettingsDelta& changed, std::span<const ConversationRecord> records) {
+Result<void> SessionCoordinator::Impl::CommitSettings(
+    SessionSettings candidate, const SettingsDelta& changed,
+    std::span<const ConversationRecord> records,
+    std::optional<pike::ai::ModelRuntime::CatalogView::PreparedModel> model) {
+  const HistoryMark mark = MarkHistory();
+  if (auto saved = history.AppendBatch(records); !saved) {
+    // A thinking change can fail during a run. Stop any pending continuation
+    // if the store could not establish the previous committed position.
+    if (!history.CheckWritable()) CancelActiveRun();
+    return std::unexpected(std::move(saved.error()));
+  }
+  if (model) models.Catalog().ActivateModel(std::move(*model));
+  settings = std::move(candidate);
   const auto weak = lifetime.Weak();
   PublishSettings(changed);
-  if (weak.Alive()) {
-    PIKE_TRY(CommitRecords(records));
-  }
+  if (weak.Alive()) PublishRecordsSince(mark);
   return Ok();
 }
 
 void SessionCoordinator::Impl::OnCatalogUpdated() {
-  if (broker.State().status == SessionStatus::kClosed) {
+  if (broker.State().status == SessionStatus::kClosed ||
+      !history.CheckWritable()) {
     return;
   }
   const auto catalog = models.Catalog();
@@ -2902,6 +2914,7 @@ void SessionCoordinator::Impl::ClearActiveModel() {
 
 Result<std::optional<SessionCoordinator::ModelCycleResult>>
 SessionCoordinator::Impl::CycleModel(bool backward) {
+  PIKE_TRY(history.CheckWritable());
   if (broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
@@ -2934,6 +2947,7 @@ SessionCoordinator::Impl::CycleModel(bool backward) {
 
 Result<std::optional<pike::ai::ThinkingLevel>>
 SessionCoordinator::Impl::CycleThinkingLevel() {
+  PIKE_TRY(history.CheckWritable());
   if (broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
@@ -2951,14 +2965,12 @@ SessionCoordinator::Impl::CycleThinkingLevel() {
 
 Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
     const SetThinkingLevel& command) {
-  const SettingsDelta changed = settings.Apply(command);
-  if (history.entries().empty()) {
-    PublishSettings(changed);
-    return Ok();
-  }
-  const ConversationRecord record = settings.ThinkingRecord();
-  settings.MarkThinkingRecorded();
-  return PublishSettingsThenCommit(changed, {&record, 1});
+  if (history.entries().empty()) return ApplyAndPublish(command);
+  SessionSettings candidate = settings;
+  const SettingsDelta changed = candidate.Apply(command);
+  const ConversationRecord record = candidate.ThinkingRecord();
+  candidate.MarkThinkingRecorded();
+  return CommitSettings(std::move(candidate), changed, {&record, 1});
 }
 
 pike::AsyncOp SessionCoordinator::Impl::StartMcpElicitation(
@@ -3306,16 +3318,29 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
   } else {
     PIKE_TRY(history.Fork(target_id));
   }
+  std::vector<ConversationRecord> records;
   if (!history.entries().empty()) {
-    const ConversationRecord head{BranchHeadRecord{
+    records.emplace_back(BranchHeadRecord{
         .target_id = target_id.empty() ? std::nullopt
                                        : std::optional<std::string>{target_id},
-    }};
-    if (const auto appended = history.AppendBatch({&head, 1}, {}); !appended) {
-      // Stay on the old branch, which all other state still describes.
-      PIKE_TRY(history.MoveCursor(previous_cursor));
-      return std::unexpected(appended.error());
-    }
+    });
+  }
+  if (!summary.empty()) {
+    const bool from_model = usage.has_value();
+    records.emplace_back(BranchSummaryRecord{
+        .summary = std::move(summary),
+        .source_branch_id = std::string{history.session_id()},
+        .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
+        .details_json = std::move(details_json),
+        .usage = std::move(usage),
+        .provider = from_model ? settings.Effective().provider : std::string{},
+        .model = from_model ? settings.Effective().model : std::string{},
+    });
+  }
+  if (const auto appended = history.AppendBatch(records); !appended) {
+    // Stay on the old branch, which all other state still describes.
+    PIKE_TRY(history.MoveCursor(previous_cursor));
+    return std::unexpected(appended.error());
   }
   SettingsDelta changed =
       settings.Apply(BranchEntered{.recorded = history.RecordedSettings()});
@@ -3349,21 +3374,6 @@ Result<void> SessionCoordinator::Impl::CompleteSwitchBranch(
                   : std::optional<std::string_view>{""});
   if (weak.Alive()) {
     PublishSettings(changed);
-  }
-  if (!weak.Alive()) {
-    return Ok();
-  }
-  if (!summary.empty()) {
-    const bool from_model = usage.has_value();
-    PIKE_TRY(CommitRecord(BranchSummaryRecord{
-        .summary = std::move(summary),
-        .source_branch_id = std::string{history.session_id()},
-        .source_record_id = previous_leaf.empty() ? "root" : previous_leaf,
-        .details_json = std::move(details_json),
-        .usage = std::move(usage),
-        .provider = from_model ? settings.Effective().provider : std::string{},
-        .model = from_model ? settings.Effective().model : std::string{},
-    }));
   }
   return Ok();
 }
@@ -3725,6 +3735,11 @@ Result<void> SessionCoordinator::Impl::SubmitUpdateUserSettings(
 
 Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
   const auto admission = coord_detail::AdmissionFor(command);
+  if (admission != coord_detail::CommandAdmission::kAlways &&
+      !std::holds_alternative<CloseSession>(command) &&
+      !std::holds_alternative<ExportSession>(command)) {
+    PIKE_TRY(history.CheckWritable());
+  }
   if (admission != coord_detail::CommandAdmission::kAlways &&
       broker.State().status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");

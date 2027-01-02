@@ -422,6 +422,19 @@ class ModelRuntime {
 
   class CatalogView : public ConstCatalogView {
    public:
+    class PreparedModel {
+     private:
+      friend class CatalogView;
+      std::string provider_;
+      std::string model_;
+      std::optional<ModelInfo> info_;
+    };
+
+    // Resolve a choice without changing the default route. Activate it on the
+    // same catalog after the caller has saved the selection.
+    [[nodiscard]] pike::Result<PreparedModel> PrepareModel(
+        std::string_view spec) const;
+    void ActivateModel(PreparedModel choice) const;
     [[nodiscard]] pike::Result<std::optional<ModelInfo>> SelectModel(
         std::string_view spec) const;
     void SetScopedModels(std::vector<ScopedModel> scoped) const;

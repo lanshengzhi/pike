@@ -2700,25 +2700,40 @@ std::optional<ThinkingLevel> ModelRuntime::ConstCatalogView::PlanThinkingCycle(
   return lvls.front();
 }
 
-pike::Result<std::optional<ModelInfo>> ModelRuntime::CatalogView::SelectModel(
-    std::string_view spec) const {
-  auto* i = MutableImpl();
+pike::Result<ModelRuntime::CatalogView::PreparedModel>
+ModelRuntime::CatalogView::PrepareModel(std::string_view spec) const {
+  const auto* i = ConstImpl();
   if (!i) return pike::Fail(pike::ErrorCode::kInternal, "null ModelRuntime");
+  PreparedModel choice;
   if (i->is_mock) {
     PIKE_TRY(ValidateModel(spec));
-    auto info = i->ResolveModelInfo(spec);
-    if (info) {
-      i->active_provider = info->provider;
-      i->active_model = info->id;
-    } else if (!spec.empty()) {
-      i->active_model = std::string{spec};
-    }
-    return info;
+    choice.info_ = i->ResolveModelInfo(spec);
+    choice.provider_ =
+        choice.info_ ? choice.info_->provider : i->active_provider;
+    choice.model_ = choice.info_   ? choice.info_->id
+                    : spec.empty() ? i->active_model
+                                   : std::string{spec};
+  } else {
+    PIKE_ASSIGN_OR_RETURN(auto route, i->ResolveRoute(spec));
+    choice.provider_ = std::move(route.provider);
+    choice.model_ = std::move(route.bare_model);
+    choice.info_ = std::move(route.model_info);
   }
-  PIKE_ASSIGN_OR_RETURN(const auto r, i->ResolveRoute(spec));
-  i->active_provider = r.provider;
-  i->active_model = r.bare_model;
-  return r.model_info;
+  return choice;
+}
+
+void ModelRuntime::CatalogView::ActivateModel(PreparedModel choice) const {
+  auto* i = MutableImpl();
+  i->active_provider = std::move(choice.provider_);
+  i->active_model = std::move(choice.model_);
+}
+
+pike::Result<std::optional<ModelInfo>> ModelRuntime::CatalogView::SelectModel(
+    std::string_view spec) const {
+  PIKE_ASSIGN_OR_RETURN(auto choice, PrepareModel(spec));
+  auto info = std::move(choice.info_);
+  ActivateModel(std::move(choice));
+  return info;
 }
 void ModelRuntime::CatalogView::SetScopedModels(
     std::vector<ScopedModel> scoped) const {

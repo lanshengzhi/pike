@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <variant>
@@ -196,7 +197,7 @@ class SessionSettings {
   // Recomputes `effective_` from the sources below.
   void Resolve();
 
-  const pike::ai::ModelRuntime& models_;
+  std::reference_wrapper<const pike::ai::ModelRuntime> models_;
   LaunchSettings launch_;
   std::optional<pike::config::Settings> config_{};
   Overrides overrides_{};
