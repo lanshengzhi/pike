@@ -643,7 +643,6 @@ TEST_CASE("Hook stop: config defaults resolve timeout and max continuations") {
   CHECK(loaded->config.stop[0].timeout_ms == 30000U);
   CHECK(loaded->config.stop[0].on_error ==
         pike::config::HookErrorPolicy::kWarn);
-  CHECK(loaded->config.stop[0].additional_context_limit == 2500U);
 }
 
 namespace hook_stop_test {
@@ -788,19 +787,18 @@ TEST_CASE(
     CHECK(!MessagesContainText(reqs[1], "full output in").empty());
   }
 
-  SUBCASE("blocking hook additional_context respects its limit") {
+  SUBCASE("blocking hook additional_context shares the aggregate limit") {
     StopRig rig;
     const std::string dir = rig.root.Path();
     const std::string py = R"PY(
 import json, sys
 o = json.loads(sys.stdin.read())
 if not o['stop_hook_active']:
-    print(json.dumps({'decision': 'deny', 'reason': 'REASON_SHORT', 'additional_context': ('z' * 6000) + 'AC_TAIL_MARK'}))
+    print(json.dumps({'decision': 'deny', 'reason': 'REASON_SHORT', 'additional_context': ('z' * 12000) + 'AC_TAIL_MARK'}))
 )PY";
     const std::string script = pike::test::WriteHookTestScript(
         dir, "ac-limit.py", py, /*python=*/true);
-    rig.WriteHooks({StopHookJson("ac-limit", script,
-                                 R"({"additional_context_limit":120})")});
+    rig.WriteHooks({StopHookJson("ac-limit", script)});
     rig.Open({.turns = {TextTurn("first"), TextTurn("second")}});
     CHECK(PromptSync(rig.loop, rig.C(), "go").has_value());
 
@@ -809,7 +807,7 @@ if not o['stop_hook_active']:
     if (deltas[0] == nullptr || !deltas[0]->record) return;
     const std::string content =
         std::get<RuntimeContextDeltaRecord>(*(*deltas[0]).record).content;
-    CHECK(content.size() < 2000U);
+    CHECK(content.size() <= 10000U);
     CHECK(content.find("REASON_SHORT") != std::string::npos);
     CHECK(content.find("full output in ") != std::string::npos);
   }

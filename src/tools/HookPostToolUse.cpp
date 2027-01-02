@@ -2,7 +2,6 @@
 #include "ToolPipelineImpl.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/StringUtils.hpp"
-#include "pike/tools/HookOutputSpill.hpp"
 #include "pike/tools/HookRunner.hpp"
 
 #include <memory>
@@ -103,33 +102,25 @@ struct PostToolChainState {
   bool output_rewritten{false};
 };
 
-std::string BuildPostToolContextBlock(
-    const std::vector<HookRunOutcome>& outcomes, std::string_view artifacts_dir,
-    std::string_view workspace_root, std::string_view session_id) {
-  HookOutputSpillContext base_spill{};
-  base_spill.artifacts_dir = std::string{artifacts_dir};
-  base_spill.cwd = std::string{workspace_root};
-  base_spill.session_id = std::string{session_id};
-
+std::string BuildPostToolContextRaw(const std::vector<HookRunOutcome>& outcomes,
+                                    std::string* label) {
   std::string joined;
   for (const auto& o : outcomes) {
     if (o.cancelled) continue;
-    HookOutputSpillContext sctx = base_spill;
-    sctx.label = o.name + "-" + o.hook_run_id;
     if (!o.additional_context.empty()) {
-      const std::string piece = BudgetHookAdditionalContext(
-          o.additional_context, o.additional_context_limit, sctx);
-      AppendHookContextPiece(joined, piece);
+      if (label != nullptr && label->empty()) {
+        *label = o.name + "-" + o.hook_run_id;
+      }
+      AppendHookContextPiece(joined, o.additional_context);
     }
     if (!o.feedback.empty()) {
-      HookOutputSpillContext fb_sctx = sctx;
-      fb_sctx.label.append("-feedback");
-      const std::string fb_piece = BudgetHookAdditionalContext(
-          o.feedback, o.additional_context_limit, fb_sctx);
-      AppendHookContextPiece(joined, fb_piece);
+      if (label != nullptr && label->empty()) {
+        *label = o.name + "-" + o.hook_run_id + "-feedback";
+      }
+      AppendHookContextPiece(joined, o.feedback);
     }
   }
-  return WrapHookContextBlock(joined);
+  return joined;
 }
 
 template <typename ImplT>
@@ -150,16 +141,8 @@ void ApplyFinalRewrite(ToolOutcome& outcome, const PostToolChainState& chain) {
   outcome.spilled_output_path.reset();
   outcome.raw_byte_size = chain.current_output.size();
   outcome.structured_json = chain.current_structured_json;
-  if (outcome.record_details_json.has_value()) {
-    // The spilled file holds the output from before the rewrite.
-    auto details = pike::json::Parse(*outcome.record_details_json);
-    if (auto* obj = details.has_value() ? details->AsObject() : nullptr) {
-      obj->erase("spill_path");
-      outcome.record_details_json = pike::json::Write(*details);
-    } else {
-      outcome.record_details_json.reset();
-    }
-  }
+  // The spilled file holds the output from before the rewrite.
+  hook_blocks::ClearRecordDetailsSpillReference(outcome);
   if (!outcome.success) {
     outcome.error_presentation = ToolErrorPresentation::kToolRenderedBody;
     outcome.error.message = chain.current_output;
@@ -172,7 +155,7 @@ void ApplyFinalRewrite(ToolOutcome& outcome, const PostToolChainState& chain) {
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
     pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
     detail::CallContext ctx, detail::CallRoute route, ToolOutcome outcome,
-    pike::CancelToken token) {
+    pike::CancelToken token, hook_blocks::HookTextBatch* hook_batch) {
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled() ||
       outcome.error.code == pike::ErrorCode::kCancelled) {
@@ -261,21 +244,29 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunPostToolUseHooks(
   // all matching synchronous hooks run sequentially in canonical order.
   hreq.stop_when = {};
 
-  const std::string artifacts_dir = impl->config.artifacts_dir;
-  const std::string workspace_root = impl->config.workspace_root;
-  const std::string session_id = ctx.bash_env.session_id;
-
   auto runner = impl->EnsureHookRunner();
   const HookRunSummary summary = co_await runner->RunSync(std::move(hreq));
 
   // Re-check owner liveness across the hook suspension before touching `Impl`.
   // `outcome` and `chain` are owned by this frame / shared_ptr and stay valid.
   post_hook_detail::ApplyFinalRewrite(outcome, *chain);
-  const std::string context_block = post_hook_detail::BuildPostToolContextBlock(
-      summary.outcomes, artifacts_dir, workspace_root, session_id);
-  if (Impl* cur = owner.Get(); cur != nullptr) {
-    cur->ApplyToolHookContext(ctx, call.request.id, /*is_post_tool=*/true,
-                              context_block, outcome);
+  if (hook_batch != nullptr && chain->output_rewritten) {
+    hook_batch->SetReplacement(chain->current_output);
+  }
+  std::string label;
+  std::string raw =
+      post_hook_detail::BuildPostToolContextRaw(summary.outcomes, &label);
+  if (!raw.empty()) {
+    if (hook_batch != nullptr) {
+      hook_batch->AddSegment(std::move(raw), std::move(label));
+    } else if (ctx.result_for == detail::ResultFor::kScript &&
+               !ctx.parent_call_id.empty()) {
+      if (Impl* cur = owner.Get(); cur != nullptr) {
+        cur->StoreNestedHookContext(ctx.parent_call_id, call.request.id,
+                                    /*is_post_tool=*/true, std::move(raw),
+                                    std::move(label));
+      }
+    }
   }
   co_return outcome;
 }

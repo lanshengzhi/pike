@@ -2,6 +2,7 @@
 
 #include "BashSpill.hpp"
 #include "CodemodeDiagnostic.hpp"
+#include "CodemodeResultBudget.hpp"
 #include "SpillDir.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/ImageUtils.hpp"
@@ -1513,6 +1514,8 @@ struct CodemodeExecutor::RunSession
         stdin_closed) {
       return;
     }
+    result_budget::ChargeOrSpillResult(result_budget_state_, res,
+                                       render_options.spill_config.spill_dir);
     SendWire(HostResultWire{.type = std::string{type},
                             .id = id,
                             .ok = res.ok,
@@ -1798,6 +1801,7 @@ struct CodemodeExecutor::RunSession
   std::size_t max_total_calls{kDefaultMaxToolCalls};
   CodemodeExecutor::CompletionCallback on_complete{};
   ScriptRunResult result{};
+  result_budget::ResultBudgetState result_budget_state_{};
   pike::CancelSource nested_cancel{};
   std::shared_ptr<WorkerPipe> worker_pipe{};
   pike::OpId op{0};

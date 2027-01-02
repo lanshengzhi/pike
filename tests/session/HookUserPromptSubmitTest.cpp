@@ -733,12 +733,11 @@ TEST_CASE("Hook user_prompt_submit: Output Spill budgets additional_context") {
     const std::string py = R"PY(
 import json, sys
 sys.stdin.read()
-print(json.dumps({'additional_context': ('a' * 5000) + 'TAIL_MARKER_99'}))
+print(json.dumps({'additional_context': ('a' * 12000) + 'TAIL_MARKER_99'}))
 )PY";
     const std::string script = pike::test::WriteHookTestScript(
         rig.root.Path(), "big.py", py, /*python=*/true);
-    rig.WriteUserHooks({UpsHookJson("big-ctx", script,
-                                    R"({"additional_context_limit":100})")});
+    rig.WriteUserHooks({UpsHookJson("big-ctx", script)});
     rig.Open({.turns = {TextTurn("saw preview")}});
     auto& coord = rig.C();
 
@@ -750,7 +749,7 @@ print(json.dumps({'additional_context': ('a' * 5000) + 'TAIL_MARKER_99'}))
     if (d == nullptr || !d->record) return;
     const auto& content =
         std::get<RuntimeContextDeltaRecord>(*d->record).content;
-    CHECK(content.size() < 1000U);
+    CHECK(content.size() <= 10000U);
     CHECK(content.find("bytes omitted; full output in ") != std::string::npos);
     CHECK(content.starts_with("<hook_context>\n"));
     CHECK(content.ends_with("\n</hook_context>"));
@@ -765,32 +764,31 @@ print(json.dumps({'additional_context': ('a' * 5000) + 'TAIL_MARKER_99'}))
     const std::string spill_file =
         content.substr(p0 + key.size(), p1 - (p0 + key.size()));
     CHECK(pike::test::HookFileExists(spill_file));
-    const std::string expected_full(5000U, 'a');
+    const std::string expected_full(12000U, 'a');
     CHECK(ReadFileOrEmpty(spill_file) == expected_full + "TAIL_MARKER_99");
   }
 
-  SUBCASE("additional_context_limit 0 disables spill and keeps full text") {
+  SUBCASE("small context stays inline verbatim without a spill") {
     UpsRig rig;
     const std::string py = R"PY(
 import json, sys
 sys.stdin.read()
-print(json.dumps({'additional_context': 'b' * 12000}))
+print(json.dumps({'additional_context': 'b' * 400}))
 )PY";
     const std::string script = pike::test::WriteHookTestScript(
-        rig.root.Path(), "nolimit.py", py, /*python=*/true);
-    rig.WriteUserHooks(
-        {UpsHookJson("no-spill", script, R"({"additional_context_limit":0})")});
+        rig.root.Path(), "small.py", py, /*python=*/true);
+    rig.WriteUserHooks({UpsHookJson("small-ctx", script)});
     rig.Open({.turns = {TextTurn("saw full")}});
     auto& coord = rig.C();
 
-    CHECK(PromptSync(rig.loop, coord, "unspilled context").has_value());
+    CHECK(PromptSync(rig.loop, coord, "small context").has_value());
     const auto* d = FindRecord<RuntimeContextDeltaRecord>(
         coord.Snapshot(),
         [](const auto& r) { return r.kind == "hook_context"; });
     CHECK(d != nullptr);
     if (d == nullptr || !d->record) return;
     CHECK(std::get<RuntimeContextDeltaRecord>(*d->record).content ==
-          "<hook_context>\n" + std::string(12000U, 'b') + "\n</hook_context>");
+          "<hook_context>\n" + std::string(400U, 'b') + "\n</hook_context>");
   }
 }
 
