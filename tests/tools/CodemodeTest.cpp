@@ -483,7 +483,7 @@ TEST_CASE("Codemode: schema, selection, validation, pure JS, and lockdown") {
       }
     }
 
-    // Q299 limits Worker stops to script_error for an unsettled promise.
+    // An unsettled promise is a script error with a stall diagnostic.
     CheckStop(h.Code("await new Promise(() => {});"),
               ErrorCode::kToolExecutionFailed, "script_error",
               {"Script stalled"});

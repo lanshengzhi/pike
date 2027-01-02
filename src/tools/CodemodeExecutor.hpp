@@ -45,6 +45,7 @@ struct NestedCallHost {
   std::vector<std::string> pending_namespaces{};
   std::size_t max_concurrent_nested_calls{kDefaultMaxConcurrentNestedCalls};
   std::size_t max_tool_calls{kDefaultMaxToolCalls};
+  std::function<bool(std::string_view tool_name)> is_callable{};
   std::function<bool(std::string_view tool_name)> is_read_only{};
   // The single file a mutating call changes. Calls whose targets do not
   // conflict may run in parallel; a call without one is a global barrier.

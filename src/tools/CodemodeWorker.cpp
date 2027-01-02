@@ -259,12 +259,7 @@ struct WorkerState {
   pike::PipeFramer* ipc_framer{nullptr};
   WorkerAllocState alloc_state{};
   std::uint64_t memory_limit_bytes{kDefaultMemoryLimitBytes};
-  std::uint64_t max_output_chars{kDefaultWorkerMaxOutputChars};
-  std::uint64_t max_output_items{kDefaultWorkerMaxOutputItems};
-  std::uint64_t total_output_chars{0};
-  std::uint64_t total_output_items{0};
-  std::size_t emitted_image_count{0};
-  std::size_t emitted_image_bytes{0};
+  WorkerOutputBudget output_budget{};
   std::uint64_t next_request_id{1};
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_calls{};
   std::unordered_map<std::uint64_t, PendingCallPromise> pending_discovers{};
@@ -273,11 +268,16 @@ struct WorkerState {
   std::map<std::string, std::string> current_store{};
   std::size_t current_store_bytes{0};
   std::set<std::string> touched_store_keys{};
+  [[nodiscard]] bool CanTouch(const std::string& key) const {
+    return touched_store_keys.size() < kMaxTouchedStoreKeys ||
+           touched_store_keys.contains(key);
+  }
+
   bool stdin_nonblocking{false};
   bool output_truncated{false};
   bool output_truncated_notified{false};
   bool exited_early{false};
-  bool cancelled{false};
+  bool ipc_closed{false};
 };
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -459,18 +459,18 @@ bool EmitWireFrame(pike::PipeFramer& framer, const WireT& msg) {
 }
 
 void PollStdinNonBlocking(WorkerState& state) {
-  if (state.stdin_nonblocking && !state.cancelled &&
+  if (state.stdin_nonblocking && !state.ipc_closed &&
       state.ipc_framer != nullptr) {
     (void)ReadStdinFrames(*state.ipc_framer, state.pending_host_frames,
-                          state.cancelled, /*blocking=*/false,
+                          state.ipc_closed, /*blocking=*/false,
                           /*check_cancel=*/true);
   }
 }
 
 bool ShouldInterrupt(WorkerState& state) {
-  if (state.exited_early || state.cancelled) return true;
+  if (state.exited_early || state.ipc_closed) return true;
   PollStdinNonBlocking(state);
-  return state.cancelled;
+  return state.ipc_closed;
 }
 
 int JsInterruptHandler(JSContext* /*ctx*/, void* opaque) {
@@ -479,21 +479,13 @@ int JsInterruptHandler(JSContext* /*ctx*/, void* opaque) {
 }
 
 bool TryRecordOutput(WorkerState& state, std::string_view text) {
-  if (state.total_output_items >= state.max_output_items ||
-      state.total_output_chars >= state.max_output_chars) {
-    state.output_truncated = true;
-    return false;
-  }
-  ++state.total_output_items;
-  state.total_output_chars += text.size();
-  return true;
+  if (state.output_budget.TakeText(text.size())) return true;
+  state.output_truncated = true;
+  return false;
 }
 
 std::string ClampOutputChunk(WorkerState& state, std::string_view raw) {
-  const std::uint64_t remaining =
-      state.max_output_chars > state.total_output_chars
-          ? (state.max_output_chars - state.total_output_chars)
-          : 0U;
+  const auto remaining = state.output_budget.bytes;
   if (raw.size() <= remaining) {
     return std::string{raw};
   }
@@ -526,7 +518,7 @@ JSValue EmitOutputChunk(JSContext* ctx, WorkerState& state,
                                         .level = std::move(level),
                                         .text = std::move(piece),
                                         .truncated = truncated_here})) {
-      state.cancelled = true;
+      state.ipc_closed = true;
       return ThrowUncatchableError(ctx);
     }
   } else if (state.output_truncated && !state.output_truncated_notified &&
@@ -588,12 +580,7 @@ JSValue NativeEmitImage(JSContext* ctx, JSValueConst, int argc,
   if (dv.empty()) {
     return JS_ThrowTypeError(ctx, "image: data must not be empty");
   }
-  constexpr std::size_t kMaxImagesPerScript = 20U;
-  constexpr std::size_t kMaxImageBase64TotalBytes =
-      std::size_t{24} * 1024U * 1024U;
-  if (state->emitted_image_count >= kMaxImagesPerScript ||
-      dv.size() > kMaxImageBase64TotalBytes ||
-      state->emitted_image_bytes > kMaxImageBase64TotalBytes - dv.size()) {
+  if (!state->output_budget.TakeImage(dv.size())) {
     return JS_ThrowRangeError(
         ctx, "image: exceeded per-script image count/size budget");
   }
@@ -603,11 +590,9 @@ JSValue NativeEmitImage(JSContext* ctx, JSValueConst, int argc,
                                       .channel = "image",
                                       .text = std::string{dv},
                                       .mime_type = std::string{mv}})) {
-    state->cancelled = true;
+    state->ipc_closed = true;
     return ThrowUncatchableError(ctx);
   }
-  ++state->emitted_image_count;
-  state->emitted_image_bytes += dv.size();
   return JS_UNDEFINED;
 }
 
@@ -649,8 +634,7 @@ JSValue NativeStoreSet(JSContext* ctx, JSValueConst, int argc,
   std::string key_str{key_sv};
   if ((!state->current_store.contains(key_str) &&
        state->current_store.size() >= kMaxStoreKeys) ||
-      (!state->touched_store_keys.contains(key_str) &&
-       state->touched_store_keys.size() >= kMaxTouchedStoreKeys)) {
+      !state->CanTouch(key_str)) {
     return JS_ThrowRangeError(ctx, "store: too many keys");
   }
   std::size_t prev_bytes = 0U;
@@ -694,8 +678,7 @@ JSValue NativeStoreDelete(JSContext* ctx, JSValueConst, int argc,
     return JS_ThrowTypeError(ctx, "store: invalid or reserved key");
   }
   std::string key_str{key.View()};
-  if (!state->touched_store_keys.contains(key_str) &&
-      state->touched_store_keys.size() >= kMaxTouchedStoreKeys) {
+  if (!state->CanTouch(key_str)) {
     return JS_ThrowRangeError(ctx, "store: too many keys");
   }
   if (const auto it = state->current_store.find(key_str);
@@ -761,7 +744,7 @@ JSValue DispatchHostRequest(
   JsVal reject_fn{ctx, resolving_funcs[1]};
   if (state.ipc_framer == nullptr || !EmitWireFrame(*state.ipc_framer, wire)) {
     JS_FreeValue(ctx, promise);
-    state.cancelled = true;
+    state.ipc_closed = true;
     return ThrowUncatchableError(ctx);
   }
   pending_map.emplace(
@@ -863,7 +846,7 @@ void ProcessHostFrame(JSContext* ctx, WorkerState& state,
     return;
   }
   if (*frame_type == "cancel") {
-    state.cancelled = true;
+    state.ipc_closed = true;
     return;
   }
   const bool is_discover = *frame_type == "discover_result";
@@ -1140,12 +1123,13 @@ void SetWorkerOrOomError(WorkerCompleteWire& reply, std::string_view prefix,
   }
 }
 
-bool ApplyInterruptStop(WorkerCompleteWire& reply, const WorkerState& state) {
+bool ApplyEarlyExitOrIpcStop(WorkerCompleteWire& reply,
+                             const WorkerState& state) {
   if (state.exited_early) {
     reply.script_stop = std::string{ScriptStopName(ScriptStop::kCompleted)};
     return true;
   }
-  if (state.cancelled) {
+  if (state.ipc_closed) {
     SetReplyError(reply, ScriptStop::kWorkerFailed,
                   "codemode worker IPC ended");
     return true;
@@ -1254,7 +1238,7 @@ void FinalizeRootPromise(JSContext* ctx, JSValueConst root_promise,
                          WorkerState& state, WorkerCompleteWire& reply) {
   reply.exited_early = state.exited_early;
   reply.output_truncated_in_worker = state.output_truncated;
-  if (ApplyInterruptStop(reply, state)) {
+  if (ApplyEarlyExitOrIpcStop(reply, state)) {
     return;
   }
   const JSPromiseStateEnum pstate = JS_PromiseState(ctx, root_promise);
@@ -1323,10 +1307,8 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
   state.ipc_framer = &ipc_framer;
   state.memory_limit_bytes =
       OrDefault(start.memory_limit_bytes, kDefaultMemoryLimitBytes);
-  state.max_output_chars =
-      OrDefault(start.max_output_chars, kDefaultWorkerMaxOutputChars);
-  state.max_output_items =
-      OrDefault(start.max_output_items, kDefaultWorkerMaxOutputItems);
+  state.output_budget.bytes = start.max_output_chars;
+  state.output_budget.items = start.max_output_items;
   state.initial_store = start.initial_store;
   state.current_store = start.initial_store;
   for (const auto& [k, v] : state.current_store) {
@@ -1384,15 +1366,13 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
         ExtractedException{.message = prelude_src.error().message});
     return reply;
   }
-  auto compiled = CompileToBytecode(rt.get(), *prelude_src, kPreludeFilename,
-                                    state.alloc_state, compile_err);
-  if (!compiled.has_value()) {
+  auto prelude_bc = CompileToBytecode(rt.get(), *prelude_src, kPreludeFilename,
+                                      state.alloc_state, compile_err);
+  if (!prelude_bc.has_value()) {
     SetWorkerOrOomError(
         reply, "failed to compile codemode prelude: ", std::move(compile_err));
     return reply;
   }
-  const auto& prelude_bc = *compiled;
-  prelude_src->clear();
 
   {
     std::string_view trimmed_code{start.code};
@@ -1451,7 +1431,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
     } const pending_guard{state};
 
     const auto prelude_api = InstallPrelude(
-        exec_ctx.get(), prelude_bc, callable_tools_json, workspace_env_json,
+        exec_ctx.get(), *prelude_bc, callable_tools_json, workspace_env_json,
         pending_namespaces_json, state.alloc_state, reply);
     if (!prelude_api.has_value()) {
       return reply;
@@ -1474,7 +1454,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
     if (JS_IsException(root_promise.Get())) {
       reply.exited_early = state.exited_early;
       reply.output_truncated_in_worker = state.output_truncated;
-      if (!ApplyInterruptStop(reply, state)) {
+      if (!ApplyEarlyExitOrIpcStop(reply, state)) {
         SetScriptError(
             reply, ExtractCurrentException(exec_ctx.get(), state.alloc_state));
       }
@@ -1492,7 +1472,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
     std::optional<ExtractedException> job_err;
     for (;;) {
       job_err = DrainMicrotasks(rt.get(), state);
-      if (state.exited_early || state.cancelled || job_err.has_value()) {
+      if (state.exited_early || state.ipc_closed || job_err.has_value()) {
         break;
       }
       const JSPromiseStateEnum pstate =
@@ -1501,7 +1481,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
         break;
       }
       if (!state.pending_host_frames.empty()) {
-        while (!state.pending_host_frames.empty() && !state.cancelled) {
+        while (!state.pending_host_frames.empty() && !state.ipc_closed) {
           std::string frame = std::move(state.pending_host_frames.front());
           state.pending_host_frames.pop_front();
           ProcessHostFrame(exec_ctx.get(), state, frame);
@@ -1509,7 +1489,7 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
         continue;
       }
       PollStdinNonBlocking(state);
-      if (state.cancelled) {
+      if (state.ipc_closed) {
         break;
       }
       if (!state.pending_host_frames.empty()) {
@@ -1521,11 +1501,11 @@ WorkerCompleteWire ExecuteScript(const HostStartScriptWire& start,
       state.stdin_nonblocking = !SetStdinNonBlocking(false);
       const bool got_frame =
           ReadStdinFrames(ipc_framer, state.pending_host_frames,
-                          state.cancelled, /*blocking=*/true,
+                          state.ipc_closed, /*blocking=*/true,
                           /*check_cancel=*/true);
       state.stdin_nonblocking = SetStdinNonBlocking(true);
       if (!got_frame) {
-        state.cancelled = true;
+        state.ipc_closed = true;
         break;
       }
     }

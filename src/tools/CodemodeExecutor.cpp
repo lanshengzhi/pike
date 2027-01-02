@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -727,7 +728,6 @@ std::string MaybeStoreOverflowReturn(
       if (parsed_overflow.has_value()) {
         const std::string summary =
             SummarizeJsonSchema(parsed_overflow->Root());
-        constexpr std::string_view kOverflowKey = "_overflow";
         std::map<std::string, std::string> projected_store =
             options.initial_store;
         for (const auto& [k, v] : committed_store_writes) {
@@ -737,15 +737,15 @@ std::string MaybeStoreOverflowReturn(
             projected_store.erase(k);
           }
         }
-        projected_store[std::string{kOverflowKey}] = *result.return_value;
+        projected_store[std::string{kOverflowStoreKey}] = *result.return_value;
         std::size_t total_store_bytes = 0U;
         for (const auto& [k, v] : projected_store) {
           total_store_bytes += k.size() + v.size();
         }
         if (projected_store.size() <= kMaxStoreKeys &&
             total_store_bytes <= kMaxStoreTotalBytes &&
-            ValidStoreValue(*result.return_value)) {
-          committed_store_writes[std::string{kOverflowKey}] =
+            ValidStoreJson(parsed_overflow->Root(), *result.return_value)) {
+          committed_store_writes[std::string{kOverflowStoreKey}] =
               *result.return_value;
           return "[Full JSON return (" + std::to_string(sz) +
                  " bytes) saved to Script Store: load(\"_overflow\") | "
@@ -1182,11 +1182,11 @@ struct CodemodeExecutor::RunSession
     }
     pending_queue.clear();
     if (changed && !finished) MarkProgressDirty();
-    auto discoveries = std::move(active_discover_ops);
-    active_discover_ops.clear();
-    for (auto& [id, discovery] : discoveries) {
+    auto waits = std::move(namespace_waits);
+    namespace_waits.clear();
+    for (auto& [id, wait] : waits) {
       (void)id;
-      discovery.Cancel();
+      wait.Cancel();
     }
     nested_cancel.Cancel();
   }
@@ -1375,12 +1375,40 @@ struct CodemodeExecutor::RunSession
     }
   }
 
+  void WaitForNamespace(std::uint64_t id, std::string_view ns,
+                        std::function<void(RunSession&)> ready) {
+    const auto completed = std::make_shared<bool>(false);
+    const auto wait = host.wait_pending_namespace;
+    auto op_wait = wait(ns, [weak = weak_from_this(), id, completed,
+                             ready = std::move(ready)](bool) mutable {
+      *completed = true;
+      auto self = weak.lock();
+      if (!self || self->script_settled) return;
+      auto callback = std::move(ready);
+      self->namespace_waits.erase(id);
+      if (callback) callback(*self);
+    });
+    if (*completed) return;
+    if (script_settled) {
+      op_wait.Cancel();
+      return;
+    }
+    namespace_waits.emplace(id, std::move(op_wait));
+  }
+
   void HandleToolCallFrame(pike::json::View root) {
     auto parsed = pike::json::FromJson<WorkerToolCallWire>(root);
     if (!parsed || !ledger.AcceptRequest(parsed->call_id) ||
-        !ValidToolRequest(*parsed, host.callable_tools,
-                          host.pending_namespaces)) {
+        !pike::json::ParseDoc(parsed->arguments_json)) {
       FailTransport("codemode worker sent invalid tool_call frame");
+      return;
+    }
+    const bool advertised = AdvertisedTool(parsed->name, host.callable_tools);
+    const auto ns = advertised ? std::string_view{}
+                               : PendingToolNamespace(parsed->name,
+                                                      host.pending_namespaces);
+    if (!advertised && (ns.empty() || !host.wait_pending_namespace)) {
+      FailTransport("codemode worker requested an unlisted tool");
       return;
     }
     if (max_total_calls > 0U && total_calls_seen >= max_total_calls) {
@@ -1394,7 +1422,8 @@ struct CodemodeExecutor::RunSession
       return;
     }
     ++total_calls_seen;
-    const bool read_only = host.is_read_only && host.is_read_only(parsed->name);
+    const bool read_only =
+        advertised && host.is_read_only && host.is_read_only(parsed->name);
     std::optional<detail::WriteTarget> write_target;
     if (!read_only && host.write_target) {
       write_target = host.write_target(parsed->name, parsed->arguments_json);
@@ -1414,14 +1443,26 @@ struct CodemodeExecutor::RunSession
         .read_only = read_only,
         .write_target = std::move(write_target),
     });
-    MarkProgressDirty();
-    if (!finished) {
-      DrainQueue();
+    if (!advertised) {
+      // A namespace is only a reason to wait. Require the exact name before
+      // dispatch and keep subsequent requests behind this one until resolved.
+      WaitForNamespace(
+          parsed->call_id, ns,
+          [name = result.calls.back().name](RunSession& self) {
+            if (!self.host.is_callable || !self.host.is_callable(name)) {
+              self.FailTransport("codemode worker requested an unlisted tool");
+              return;
+            }
+            self.DrainQueue();
+          });
     }
+    MarkProgressDirty();
+    DrainQueue();
   }
 
   [[nodiscard]] bool CanStartQueuedCall(const QueuedCall& next) const noexcept {
-    if (global_barrier_in_flight) return false;
+    if (global_barrier_in_flight || namespace_waits.contains(next.call_id))
+      return false;
     if (max_concurrent > 0U && in_flight_calls >= max_concurrent) return false;
     if (next.read_only) {
       return active_write_targets.empty();
@@ -1617,7 +1658,7 @@ struct CodemodeExecutor::RunSession
     const pike::json::View root = doc->Root();
     if (*frame_type == "output") {
       auto parsed = pike::json::FromJson<WorkerOutputWire>(root);
-      if (!parsed || !ValidOutput(*parsed)) {
+      if (!parsed || !worker_output.Accept(*parsed)) {
         FailTransport("codemode worker sent malformed output frame");
         return;
       }
@@ -1628,8 +1669,7 @@ struct CodemodeExecutor::RunSession
       } else if (parsed->channel == "console") {
         result.console_entries.push_back({.level = std::move(parsed->level),
                                           .text = std::move(parsed->text)});
-      } else if (parsed->channel == "image" && !parsed->text.empty() &&
-                 !parsed->mime_type.empty()) {
+      } else if (parsed->channel == "image") {
         result.emitted_images.push_back(pike::ai::ImageBlock{
             .data = std::move(parsed->text),
             .mime_type = std::move(parsed->mime_type),
@@ -1648,43 +1688,24 @@ struct CodemodeExecutor::RunSession
         FailTransport("codemode worker sent malformed discover frame");
         return;
       }
-      if (const auto wait_ns = FindPendingDiscoverNamespace(*parsed);
+      if (const auto wait_ns =
+              PendingDiscoveryNamespace(*parsed, host.pending_namespaces);
           wait_ns.has_value() && host.wait_pending_namespace) {
-        const std::uint64_t rid = parsed->request_id;
-        auto req_copy = std::move(*parsed);
-        auto self = shared_from_this();
-        auto completed_sync = std::make_shared<bool>(false);
-        pike::AsyncOp wait_op = host.wait_pending_namespace(
-            *wait_ns, [self, rid, req_copy = std::move(req_copy),
-                       completed_sync](bool) mutable {
-              *completed_sync = true;
-              self->active_discover_ops.erase(rid);
-              if (self->finished || self->script_settled || self->cancelled) {
-                return;
-              }
-              HostReply res =
-                  self->host.handle_discover
-                      ? self->host.handle_discover(req_copy)
-                      : HostReply{.ok = false,
-                                  .value = "tool discovery is unavailable"};
-              self->SendResult("discover_result", rid, std::move(res));
-            });
-        if (!*completed_sync && wait_op.cancel) {
-          active_discover_ops.emplace(rid, std::move(wait_op));
-        }
+        WaitForNamespace(parsed->request_id, *wait_ns,
+                         [req = std::move(*parsed)](RunSession& self) {
+                           self.ReplyToDiscovery(req);
+                         });
         return;
       }
-      HostReply res = host.handle_discover
-                          ? host.handle_discover(*parsed)
-                          : HostReply{.ok = false,
-                                      .value = "tool discovery is unavailable"};
-      SendResult("discover_result", parsed->request_id, std::move(res));
+      ReplyToDiscovery(*parsed);
       return;
     }
     if (*frame_type == "complete") {
       auto parsed = pike::json::FromJson<WorkerCompleteWire>(root);
       if (!parsed || !UniqueFields(root.Find("store_writes")) ||
           !ValidCompletion(*parsed, render_options.initial_store) ||
+          (parsed->return_value &&
+           !worker_output.TakeText(parsed->return_value->size())) ||
           !ledger.Complete()) {
         FailTransport(
             "codemode worker sent invalid completion or Script Store data");
@@ -1702,7 +1723,8 @@ struct CodemodeExecutor::RunSession
       result.store_writes = std::move(parsed->store_writes);
       // Keep the stdout callback until reaping, including bytes already in the
       // pipe.
-      if (CodemodeExecutor* exec = owner.Get(); exec != nullptr) {
+      if (CodemodeExecutor* exec = owner.Get();
+          exec != nullptr && op != 0 && !exited) {
         stdin_closed = true;
         (void)exec->Procs().CloseStdin(op);
         (void)exec->Procs().Cancel(op);
@@ -1714,6 +1736,14 @@ struct CodemodeExecutor::RunSession
                   std::string{*frame_type} + "'");
   }
 
+  void ReplyToDiscovery(const WorkerDiscoverWire& req) {
+    auto discover = host.handle_discover;
+    HostReply reply = discover
+                          ? discover(req)
+                          : HostReply{.value = "tool discovery is unavailable"};
+    SendResult("discover_result", req.request_id, std::move(reply));
+  }
+
   void OnExit(const pike::ProcDriver::Outcome& outcome) {
     auto keep_alive = shared_from_this();
     exited = true;
@@ -1722,7 +1752,7 @@ struct CodemodeExecutor::RunSession
     timeout_timer.Cancel();
     AbortNestedCalls();
     if (!finished && in_flight_calls > 0U) {
-      // Q300 bounds the wait even for an unawaited call that never replies.
+      // Reuse the cancelled deadline timer to bound the wait for nested calls.
       if (CodemodeExecutor* exec = owner.Get(); exec != nullptr) {
         timeout_timer.ScheduleAfter(exec->Loop(), std::chrono::seconds{3},
                                     [weak = weak_from_this()] {
@@ -1788,6 +1818,7 @@ struct CodemodeExecutor::RunSession
   result_budget::ResultBudgetState result_budget_state_{};
   pike::CancelSource nested_cancel{};
   WorkerMessageLedger ledger{};
+  WorkerOutputBudget worker_output{};
   pike::OpId op{0};
   pike::PipeFramer framer{pike::PipeFramerLimits{
       .max_inbound_line_bytes = kMaxIpcFrameBytes,
@@ -1799,51 +1830,8 @@ struct CodemodeExecutor::RunSession
   std::unordered_map<std::uint64_t, pike::EventLoop::Deadline>
       call_started_at{};
   std::deque<QueuedCall> pending_queue{};
-  std::optional<std::string> FindPendingDiscoverNamespace(
-      const WorkerDiscoverWire& req) const {
-    if (host.pending_namespaces.empty()) return std::nullopt;
-    auto is_pending = [&](std::string_view ns) -> bool {
-      return std::find(host.pending_namespaces.begin(),
-                       host.pending_namespaces.end(),
-                       ns) != host.pending_namespaces.end();
-    };
-    auto match_token =
-        [&](std::string_view token) -> std::optional<std::string> {
-      if (is_pending(token)) return std::string{token};
-      if (token.starts_with("mcp__")) {
-        const std::size_t sep = token.find("__", 5U);
-        if (sep != std::string_view::npos && sep > 5U) {
-          const std::string_view ns = token.substr(5U, sep - 5U);
-          if (is_pending(ns)) return std::string{ns};
-        }
-      }
-      return std::nullopt;
-    };
-    if (!req.name.empty()) {
-      if (auto hit = match_token(req.name)) return hit;
-    }
-    if (req.namespace_filter.has_value()) {
-      if (auto hit = match_token(*req.namespace_filter)) return hit;
-    }
-    if (req.action == "api" && req.args_json.has_value()) {
-      if (auto doc = pike::json::ParseDoc(*req.args_json);
-          doc.has_value() && doc->Root().IsArray()) {
-        for (auto it = doc->Root().ArrayIter(); it.Next();) {
-          if (const auto s = it.Value().AsString()) {
-            if (auto hit = match_token(*s)) return hit;
-          } else if (it.Value().IsObject()) {
-            if (const auto ns = it.Value().GetString("namespace")) {
-              if (auto hit = match_token(*ns)) return hit;
-            }
-          }
-        }
-      }
-    }
-    return std::nullopt;
-  }
-
   std::unordered_map<std::uint64_t, pike::AsyncOp> active_nested_ops{};
-  std::unordered_map<std::uint64_t, pike::AsyncOp> active_discover_ops{};
+  std::unordered_map<std::uint64_t, pike::AsyncOp> namespace_waits{};
   std::size_t in_flight_calls{0};
   std::size_t in_flight_read_only{0};
   std::size_t total_calls_seen{0};
@@ -2060,6 +2048,10 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
         });
   }
 
+  session->worker_output.bytes =
+      OrDefault(config_.worker_max_output_chars, kDefaultWorkerMaxOutputChars);
+  session->worker_output.items =
+      OrDefault(config_.worker_max_output_items, kDefaultWorkerMaxOutputItems);
   session->SendWire(
       HostStartScriptWire{
           .type = "start",
@@ -2068,10 +2060,8 @@ pike::AsyncOp CodemodeExecutor::StartScript(const ToolCallRequest& request,
               OrDefault(config_.memory_limit_bytes, kDefaultMemoryLimitBytes),
           .max_stack_bytes =
               OrDefault(config_.max_stack_bytes, kDefaultMaxStackBytes),
-          .max_output_chars = OrDefault(config_.worker_max_output_chars,
-                                        kDefaultWorkerMaxOutputChars),
-          .max_output_items = OrDefault(config_.worker_max_output_items,
-                                        kDefaultWorkerMaxOutputItems),
+          .max_output_chars = session->worker_output.bytes,
+          .max_output_items = session->worker_output.items,
           .callable_tools = std::move(callable_tools),
           .initial_store = std::move(initial_store),
           .workspace_env = std::move(workspace_env),

@@ -23,6 +23,12 @@ std::string CallFrame(unsigned id, std::string_view path) {
          std::string{path} + R"(\",\"content\":\"ran\"}"})" + "\n";
 }
 
+// Four entries with one-byte keys fill the 1 MiB Store exactly.
+std::map<std::string, std::string> FullStore() {
+  const std::string value = "\"" + std::string(256 * 1024 - 3, 'v') + "\"";
+  return {{"a", value}, {"b", value}, {"c", value}, {"d", value}};
+}
+
 constexpr std::string_view kComplete =
     R"({"type":"complete","script_stop":"completed","store_writes":{"ok":"1"}})"
     "\n";
@@ -66,6 +72,25 @@ TEST_CASE(
         "\n" +
         CallFrame(2, "later") + std::string{kComplete});
   }
+  SUBCASE("unknown tool in a connecting namespace") {
+    ToolHarness h;
+    h.pipeline.SetPendingNamespaceHooks(
+        [] { return std::vector<std::string>{"slow"}; },
+        [](std::string_view, std::move_only_function<void(bool)> done) {
+          done(true);
+          return pike::AsyncOp{};
+        });
+    h.Write(
+        "frames",
+        R"({"type":"tool_call","call_id":1,"name":"mcp__slow__missing","arguments_json":"{}"})"
+        "\n" +
+            CallFrame(2, "later") + std::string{kComplete});
+    const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
+    const auto result = h.Code("return 1", "script", 5000U);
+    CHECK(ToolDetails(result).GetString("script_stop") == "worker_failed");
+    CHECK_FALSE(std::filesystem::exists(h.Path("later")));
+    CHECK(result.codemode_store_writes.empty());
+  }
   SUBCASE("reused discovery number") {
     CheckRejected(
         R"({"type":"discover","request_id":1,"action":"search_tools"})"
@@ -87,7 +112,9 @@ TEST_CASE(
     for (const std::string& entry : std::vector<std::string>{
              R"("":"1")", R"("line\nbreak":"1")", R"("_overflow":"1")",
              R"("key":"1","key":"2")", R"("key":"{\"a\":1,\"a\":2}")",
-             R"("key":"9007199254740992")",
+             R"("key":"9007199254740992")", R"("key":"1e-324")",
+             R"("key":"1.00000000000000001")", R"("key":"0e1001")",
+             "\"key\":\"0." + std::string(128, '0') + "1\"",
              "\"" + std::string(257, 'k') + "\":\"1\"",
              "\"key\":\"" + std::string(65, '[') + "0" + std::string(65, ']') +
                  "\"",
@@ -99,9 +126,7 @@ TEST_CASE(
     }
   }
   SUBCASE("Store total includes existing entries") {
-    const std::string value = "\"" + std::string(256 * 1024 - 3, 'v') + "\"";
-    CheckRejected(std::string{kComplete}, false,
-                  {{"a", value}, {"b", value}, {"c", value}, {"d", value}});
+    CheckRejected(std::string{kComplete}, false, FullStore());
   }
   SUBCASE("Store count includes existing entries") {
     std::map<std::string, std::string> initial;
@@ -139,28 +164,50 @@ TEST_CASE(
           "worker_failed", "unknown"}) {
       CAPTURE(stop);
       CheckRejected(R"({"type":"complete","script_stop":")" +
-                    std::string{stop} + "\"}\n" + CallFrame(1, "later"));
+                    std::string{stop} + "\"}\n");
     }
   }
   SUBCASE("claimed interruption") {
     CheckRejected(R"({"type":"complete","script_stop":"aborted"})"
-                  "\n" +
-                  CallFrame(1, "later"));
+                  "\n");
   }
+}
+
+TEST_CASE("Codemode Worker output must fit the advertised limits") {
+  ToolHarness h{{.codemode = {.worker_max_output_chars = 4U,
+                              .worker_max_output_items = 2U}}};
+  const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
+  constexpr std::string_view output =
+      R"({"type":"output","channel":"text","text":"ab"})"
+      "\n";
+  SUBCASE("too many items") {
+    h.Write("frames", std::string{output} + std::string{output} +
+                          R"({"type":"output","channel":"text","text":""})"
+                          "\n" +
+                          CallFrame(1, "later") + std::string{kComplete});
+  }
+  SUBCASE("return value exceeds remaining bytes") {
+    h.Write(
+        "frames",
+        std::string{output} +
+            R"({"type":"complete","script_stop":"completed","return_value":"abc","store_writes":{"ok":"1"}})"
+            "\n");
+  }
+  const auto result = h.Code("return 1", "script", 5000U);
+  CHECK(ToolDetails(result).GetString("script_stop") == "worker_failed");
+  CHECK_FALSE(std::filesystem::exists(h.Path("later")));
+  CHECK(result.codemode_store_writes.empty());
 }
 
 TEST_CASE("Codemode Worker applies Store deletions before checking the total") {
   ToolHarness h;
-  const std::string value = "\"" + std::string(256 * 1024 - 3, 'v') + "\"";
   h.Write(
       "frames",
       R"({"type":"complete","script_stop":"completed","store_writes":{"ok":"null","a":null}})"
       "\n");
   const ScopedEnv worker{"PIKE_TEST_WORKER_FRAMES", h.Path("frames")};
-  const auto result =
-      h.Call("codemode", MakeCodeArgs("return 1"), "script",
-             {.codemode_store = {
-                  {"a", value}, {"b", value}, {"c", value}, {"d", value}}});
+  const auto result = h.Call("codemode", MakeCodeArgs("return 1"), "script",
+                             {.codemode_store = FullStore()});
   REQUIRE(result.success);
   REQUIRE(result.codemode_store_writes.size() == 2U);
   CHECK_FALSE(result.codemode_store_writes.at("a").has_value());
@@ -205,7 +252,10 @@ TEST_CASE("Codemode Worker validates Script Store changes before mutation") {
   const auto result = h.Code(R"JS(
     store('valid', 1);
     for (const [key, value] of [['', 2], ['a\nb', 2], ['_overflow', 2],
-                              ['valid', 9007199254740992]]) {
+                              ['valid', 9007199254740992], ['valid', Infinity],
+                              ['valid', {bad: undefined}], ['valid', [NaN]],
+                              ['valid', {bad: () => 1}], ['valid', [Symbol('x')]],
+                              ['valid', Array(1)]]) {
       try { store(key, value); } catch (error) { continue; }
       throw new Error('invalid mutation succeeded');
     }
@@ -215,6 +265,18 @@ TEST_CASE("Codemode Worker validates Script Store changes before mutation") {
   CHECK(result.codemode_store_writes.size() == 2U);
   CHECK(result.codemode_store_writes.at("valid") == "1");
   CHECK(result.codemode_store_writes.at("null") == "null");
+}
+
+TEST_CASE("Codemode Worker preserves exact JSON numbers and quoted text") {
+  ToolHarness h;
+  const auto result = h.Code(R"JS(
+    const values = [0.1, 1e-7, 5e-324, 9007199254740991, 'a\"1e-324'];
+    store('values', values);
+  )JS");
+  REQUIRE(result.success);
+  REQUIRE(result.codemode_store_writes.contains("values"));
+  CHECK(result.codemode_store_writes.at("values") ==
+        R"([0.1,1e-7,5e-324,9007199254740991,"a\"1e-324"])");
 }
 
 TEST_CASE("Codemode Worker request ordering agrees with the message history") {
