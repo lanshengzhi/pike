@@ -126,7 +126,7 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
       b("--no-session", "", "Don't save session (ephemeral)",
         o ? &o->no_session : nullptr),
       v("--session", "", "PATH|ID",
-        "Open a session by file path or full/partial ID",
+        "Open a session by file path, full ID or unique ID prefix",
         o ? &o->session_arg : nullptr),
       v("--session-id", "", "ID",
         "Use current directory's existing session with ID, creating it "
@@ -135,7 +135,8 @@ std::vector<ArgSpec> BuildPikeSpecs(RawCliOptions* o) {
       v("--session-dir", "", "DIR", "Directory for session storage and lookup",
         o ? &o->session_dir : nullptr),
       v("--fork", "", "PATH|ID",
-        "Fork a session by file path or full/partial ID into the current "
+        "Fork a session by file path, full ID or unique ID prefix into the "
+        "current "
         "directory",
         o ? &o->fork_arg : nullptr),
       v("--name", "-n", "NAME", "Set session display name",
@@ -824,14 +825,20 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
     detail::EmitErr(pike::FormatError(err));
     return 1;
   };
+  pike::session::SessionDiagnostics diagnostics;
+  const auto report = [&] {
+    for (const auto& message : diagnostics)
+      detail::EmitErr("Warning: " + message);
+  };
   switch (plan.subcommand) {
     case SessionSubcommand::kList: {
-      auto listed =
-          plan.all_workspaces
-              ? pike::session::ListAllPersistedSessions(plan.session_dir)
-              : pike::session::ListPersistedSessions(plan.session_dir,
-                                                     plan.cwd);
+      auto listed = plan.all_workspaces
+                        ? pike::session::ListAllPersistedSessions(
+                              plan.session_dir, &diagnostics)
+                        : pike::session::ListPersistedSessions(
+                              plan.session_dir, plan.cwd, &diagnostics);
       if (!listed) return fail(listed.error());
+      report();
       if (listed->empty()) {
         detail::EmitOut("No persisted sessions found.");
         return 0;
@@ -856,8 +863,9 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
     case SessionSubcommand::kSearch: {
       auto hits = pike::session::SearchPersistedSessions(
           plan.target, plan.all_workspaces, plan.limit, plan.cwd,
-          plan.session_dir);
+          plan.session_dir, &diagnostics);
       if (!hits) return fail(hits.error());
+      report();
       if (hits->empty()) {
         detail::EmitOut("No matching session records found.");
         return 0;
@@ -880,8 +888,10 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
     }
     case SessionSubcommand::kExport: {
       auto exported = pike::session::ExportSessionToJsonl(
-          plan.target, plan.output_path, plan.cwd, plan.session_dir);
+          plan.target, plan.output_path, plan.cwd, plan.session_dir,
+          &diagnostics);
       if (!exported) return fail(exported.error());
+      report();
       detail::EmitOut("Exported to: " + *exported);
       return 0;
     }

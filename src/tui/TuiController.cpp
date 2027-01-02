@@ -2874,9 +2874,7 @@ void TuiController::ApplyOverlayIntent(OverlayIntent intent) {
           [&](SetEntryLabelIntent& i) { SetEntryLabel(i.target_id, i.label); },
           [&](SelectSessionIntent& i) { SelectSession(i.value); },
           [&](ToggleSessionScopeIntent& i) { ToggleSessionScope(i.all_dirs); },
-          [&](RenameSessionIntent& i) {
-            RenameSession(i.path, i.new_name, i.all_dirs);
-          },
+          [&](RenameSessionIntent& i) { RenameSession(i.path, i.new_name); },
           [&](DeleteSessionIntent& i) { DeleteSession(i.path, i.all_dirs); },
       },
       intent);
@@ -2966,25 +2964,25 @@ void TuiController::FinishDeleteSessionFallback(const std::string& path,
 }
 
 void TuiController::RenameSession(const std::string& path,
-                                  const std::string& new_name, bool all_dirs) {
+                                  const std::string& new_name) {
   const std::string trimmed = TrimAscii(new_name);
   if (trimmed.empty()) {
     SetTransientStatus("session name cannot be empty");
     return Render();
   }
   Result<void> res = Ok();
+  pike::session::SessionDiagnostics diagnostics;
   if (SameSessionFile(path, base_.session_locator)) {
     res = channel_.Submit(pike::session::SessionCommand{
         pike::session::SetSessionName{.name = trimmed}});
     if (res) RefreshStartupHeader();
   } else {
-    res = pike::session::RenamePersistedSession(path, trimmed);
+    res =
+        pike::session::RenamePersistedSession(path, trimmed, {}, &diagnostics);
   }
   ReportActionStatus(res, "session named: " + trimmed);
-  if (overlays_.ActiveKind() == OverlayKind::kSession)
-    OpenSessionSelector(all_dirs, /*preserve_view=*/true);
-  else
-    Render();
+  if (!diagnostics.empty()) SetPersistentStatus(diagnostics.front());
+  RefreshSessionOverlayOrRender();
 }
 
 void TuiController::DeleteSession(const std::string& path, bool /*all_dirs*/) {

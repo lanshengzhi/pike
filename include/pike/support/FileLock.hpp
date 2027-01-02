@@ -16,6 +16,7 @@ class AdvisoryFileLock {
     bool exclusive{true};
     bool no_follow{false};
     bool enforce_mode_0600{false};
+    bool create_if_missing{true};
     std::string_view label{"file lock"};
   };
 

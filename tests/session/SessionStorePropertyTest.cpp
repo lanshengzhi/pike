@@ -27,7 +27,8 @@ struct Op {
     kForkSnapshot,  // Fork at a record and stay.
     kOpen,          // Continue in another of the sessions.
     kReload,
-    kTear,  // Crash halfway through writing a record, then reload.
+    kContest,  // A second writer tries the live Session ID.
+    kTear,     // Crash halfway through writing a record, then reload.
     kLabel,
     kRename,
   };
@@ -50,6 +51,8 @@ std::string Print(const Op& op) {
       return "open session " + at;
     case Op::Kind::kReload:
       return "close and reload the session";
+    case Op::Kind::kContest:
+      return "open a second writer for the live ID";
     case Op::Kind::kTear:
       return "crash while writing a record, cut at " + at + ", and reload";
     case Op::Kind::kLabel:
@@ -65,7 +68,8 @@ Op Generate(Rng& rng) {
       Op::Kind::kAppend,       Op::Kind::kAppend, Op::Kind::kAppend,
       Op::Kind::kAppend,       Op::Kind::kRewind, Op::Kind::kFork,
       Op::Kind::kForkSnapshot, Op::Kind::kOpen,   Op::Kind::kReload,
-      Op::Kind::kTear,         Op::Kind::kLabel,  Op::Kind::kRename};
+      Op::Kind::kTear,         Op::Kind::kLabel,  Op::Kind::kRename,
+      Op::Kind::kContest};
   return {.kind = kKinds[rng.Below(std::size(kKinds))],
           .target = rng.Below(16)};
 }
@@ -296,14 +300,29 @@ class Run {
       case Op::Kind::kReload:
         if (!s.locator.empty()) return Enter(current_);
         break;
+      case Op::Kind::kContest: {
+        auto other = pike::ai::ModelRuntime::CreateMock({});
+        const auto opened = SessionCoordinator::Open(
+            loop_, other, pipeline_, {.model = "mock-model"},
+            SessionOpenSpec::WithSessionId(coordinator_->Snapshot().session_id,
+                                           dir_.Path()));
+        if (opened || opened.error().code != ErrorCode::kBusy) {
+          return "a second writer did not get Busy";
+        }
+        break;
+      }
       case Op::Kind::kTear: {
         if (s.locator.empty()) break;
+        const auto prefix = Bytes(s.locator);
         coordinator_.reset();
         constexpr std::string_view kRecord =
             R"({"type":"branch_summary","id":"torn","summary":"torn"})";
         std::ofstream{s.locator, std::ios::app}
             << kRecord.substr(0, 1 + (op.target * 7) % (kRecord.size() - 1));
-        return Enter(current_);
+        if (auto failure = Enter(current_)) return failure;
+        if (Bytes(s.locator) != prefix)
+          return "recovery changed the committed prefix";
+        break;
       }
       case Op::Kind::kLabel: {
         if (s.order.empty()) break;
@@ -379,7 +398,9 @@ TEST_CASE(
       {{.kind = Op::Kind::kRename},
        {.kind = Op::Kind::kRewind},
        {.kind = Op::Kind::kRewind, .target = 1},
-       {.kind = Op::Kind::kReload}},
+       {.kind = Op::Kind::kReload},
+       {.kind = Op::Kind::kContest},
+       {.kind = Op::Kind::kTear}},
       {.depth = 3}, {{.kind = Op::Kind::kAppend}});
 }
 

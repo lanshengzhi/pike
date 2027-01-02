@@ -19,7 +19,8 @@ AdvisoryFileLock& AdvisoryFileLock::operator=(
 
 Result<AdvisoryFileLock> AdvisoryFileLock::Acquire(const std::string& lock_path,
                                                    Options options) {
-  int flags = O_CREAT | O_RDWR | O_CLOEXEC;
+  int flags = O_RDWR | O_CLOEXEC;
+  if (options.create_if_missing) flags |= O_CREAT;
   if (options.no_follow) {
     flags |= O_NOFOLLOW;
   }
@@ -27,9 +28,10 @@ Result<AdvisoryFileLock> AdvisoryFileLock::Acquire(const std::string& lock_path,
   UniqueFd fd{::open(lock_path.c_str(), flags, 0600)};
   if (!fd) {
     const int err = errno;
-    const auto code = (options.no_follow && err == ELOOP)
-                          ? ErrorCode::kPermissionDenied
-                          : ErrorCode::kIoError;
+    auto code = ErrorCode::kIoError;
+    if (err == ENOENT && !options.create_if_missing)
+      code = ErrorCode::kNotFound;
+    if (options.no_follow && err == ELOOP) code = ErrorCode::kPermissionDenied;
     return Fail(code, "cannot open " + std::string{options.label} + " '" +
                           lock_path + "': " + std::strerror(err));
   }

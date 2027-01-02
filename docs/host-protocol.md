@@ -89,6 +89,7 @@ Send `protocol_version: 1`. A different version fails with `protocol_error` and 
 For `daemon_attach`, `daemon_run` and `daemon_open_session`, put session configuration in `params.session_spec`. Missing fields inherit daemon startup defaults. `params.history_projection` can override `session_spec.history_projection`. Use absolute paths on the daemon's machine. A nonempty `hooks_config_path` must be absolute, including when the client normally expands `~`.
 
 - `cwd` selects the workspace, `config_dir` the profile and `session_dir` the storage directory. `session_mode` accepts `new`, `continue`, `open`, `fork`, `session_id` and `in_memory`. Use `session_arg` for a path or ID to open or fork, and `session_id` for an explicit session ID. `session_name` sets the display name.
+- A persisted session reserves its ID before the first request. A second writer in the same Session Store receives `Busy`. A short ID must identify one history. Pike reports matching IDs and paths on ambiguity. A damaged committed record prevents opening and the error gives its line. When the writer trims an incomplete final record, the initial snapshot reports the recovery in `resources.diagnostics`.
 - `model`, `provider`, `thinking`, `cache_retention`, `prompt_cache_scope` and `codemode` control initial selection. Explicit `model` and `thinking` override recorded choices on open. `host_instructions` contributes to Session Genesis. `host_system_suffix` accompanies the workspace outside that prefix.
 - Review [authority](#execution-policy-and-project-trust) before admitting work. Set `allow_interactions` when the client can answer questions. `shell_env` provides a string map `env_overrides` and a `path_prepend` array for session shell commands. Treat requests containing credentials and tool output as sensitive.
 
@@ -234,7 +235,7 @@ Use `set_session_name` with `name` to rename the whole session. The latest renam
 
 - Omit the source to fork the attached session. `source_locator` selects a persisted session. `source_key` selects a session in the daemon. The separate `daemon_fork_session` control request requires a source.
 - Omit the cut to use the active cursor. `up_to_turn_id` selects the last committed record for that run on the active lineage. `up_to_entry_id` selects a specific entry. Supply at most one. A mid-run cut excludes later commits and streaming fragments.
-- `target_cwd` sets the copy's workspace. The response contains the new `session_id`, `session_locator` and `active_cursor` (a string or null). The copy retains the selected Session Genesis and records its parent for a persisted source.
+- `target_cwd` sets the copy's workspace. The response contains the new `session_id`, `session_locator` and `active_cursor` (a string or null). If a saved source has an incomplete final record, `source_notice` identifies the ignored line. The copy retains the selected Session Genesis and records its parent for a persisted source.
 
 ### Context handoff
 

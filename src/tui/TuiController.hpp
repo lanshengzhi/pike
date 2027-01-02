@@ -371,8 +371,7 @@ class TuiController final {
   void ProviderReload();
   void SelectSession(const std::string& value);
   void ToggleSessionScope(bool all_dirs);
-  void RenameSession(const std::string& path, const std::string& new_name,
-                     bool all_dirs);
+  void RenameSession(const std::string& path, const std::string& new_name);
   void DeleteSession(const std::string& path, bool all_dirs);
   void AcceptCompletion(const CompletionRequest& request,
                         const CompletionItem& item, bool submit);

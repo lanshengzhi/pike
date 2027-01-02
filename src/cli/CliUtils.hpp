@@ -1,6 +1,8 @@
 #pragma once
 
 #include "pike/frontend/TerminalText.hpp"
+#include "pike/session/SessionDirectory.hpp"
+#include "pike/support/Json.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -25,6 +27,19 @@
 #include <vector>
 
 namespace pike::cli::detail {
+
+inline void WriteForkSnapshotFields(pike::json::Writer& w,
+                                    const session::ForkSnapshotResult& result) {
+  w.Field("session_id", result.session_id);
+  w.Field("session_locator", result.session_locator);
+  if (!result.source_notice.empty())
+    w.Field("source_notice", result.source_notice);
+  if (result.active_cursor && !result.active_cursor->empty()) {
+    w.Field("active_cursor", *result.active_cursor);
+  } else {
+    w.NullField("active_cursor");
+  }
+}
 
 inline void EmitLine(std::string_view text, FILE* stream = stdout) {
   frontend::WriteOutputLine(stream, text);

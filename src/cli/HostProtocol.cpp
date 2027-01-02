@@ -3241,13 +3241,7 @@ struct HostSessionEndpoint::Impl {
       return;
     }
     SendOk(env.id, cmd, [&](pike::json::Writer& w) {
-      w.Field("session_id", res->session_id);
-      w.Field("session_locator", res->session_locator);
-      if (res->active_cursor.has_value() && !res->active_cursor->empty()) {
-        w.Field("active_cursor", *res->active_cursor);
-      } else {
-        w.NullField("active_cursor");
-      }
+      detail::WriteForkSnapshotFields(w, *res);
     });
   }
 

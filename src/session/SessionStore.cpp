@@ -78,81 +78,41 @@ bool IsDefaultEncodedSessionSubdir(std::string_view dir) {
          detail::PathsEqual(p.parent_path().string(), *root);
 }
 
-std::vector<std::string> ListSessionSubdirs(std::string_view sessions_root) {
-  std::vector<std::string> dirs;
+std::vector<std::string> DirectoryEntries(std::string_view dir, bool subdirs,
+                                          SessionDiagnostics* diagnostics) {
+  std::vector<std::string> paths;
   std::error_code ec;
-  if (!fs::is_directory(fs::path{sessions_root}, ec) || ec) {
-    return dirs;
-  }
-  for (fs::directory_iterator it(fs::path{sessions_root}, ec);
-       !ec && it != fs::directory_iterator{}; it.increment(ec)) {
-    std::error_code st_ec;
-    if (it->is_directory(st_ec) && !st_ec) {
-      dirs.push_back(detail::NormalizePath(it->path().string()));
-    }
-  }
-  std::sort(dirs.begin(), dirs.end());
-  return dirs;
-}
-
-std::vector<std::string> ListJsonlFilesInDir(std::string_view dir) {
-  std::vector<std::string> files;
-  if (dir.empty()) {
-    return files;
-  }
-  std::error_code ec;
-  if (!fs::is_directory(fs::path{dir}, ec) || ec) {
-    return files;
-  }
   for (fs::directory_iterator it(fs::path{dir}, ec);
        !ec && it != fs::directory_iterator{}; it.increment(ec)) {
-    const fs::path p = it->path();
-    if (!p.filename().string().ends_with(".jsonl")) {
-      continue;
-    }
     std::error_code st_ec;
-    if (it->is_regular_file(st_ec) && !st_ec) {
-      files.push_back(detail::NormalizePath(p.string()));
+    const auto& path = it->path();
+    if (subdirs ? it->is_directory(st_ec)
+                : path.filename().string().ends_with(".jsonl") &&
+                      !it->is_directory(st_ec)) {
+      paths.push_back(detail::NormalizePath(path.string()));
+    }
+    if (diagnostics && st_ec && subdirs) {
+      diagnostics->push_back("Cannot inspect '" + path.string() +
+                             "': " + st_ec.message());
     }
   }
-  std::sort(files.begin(), files.end(), std::greater<>{});
-  return files;
+  if (ec && ec != std::errc::no_such_file_or_directory && diagnostics) {
+    diagnostics->push_back("Cannot list session directory '" +
+                           std::string{dir} + "': " + ec.message());
+  }
+  std::sort(paths.begin(), paths.end());
+  if (!subdirs) std::reverse(paths.begin(), paths.end());
+  return paths;
 }
 
-Status WriteNewFileExclusive(const std::string& file_path,
-                             std::string_view data) {
-  if (const fs::path parent = fs::path{file_path}.parent_path();
-      !parent.empty()) {
-    std::error_code ec;
-    fs::create_directories(parent, ec);
-    if (ec) {
-      return Fail(ErrorCode::kIoError, "Failed to create session directory '" +
-                                           parent.string() +
-                                           "': " + ec.message());
-    }
-  }
-  pike::UniqueFd fd{
-      ::open(file_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
-  if (!fd) {
-    const int err = errno;
-    return Fail(err == EEXIST ? ErrorCode::kAlreadyExists : ErrorCode::kIoError,
-                "Failed to create session file '" + file_path +
-                    "': " + std::strerror(err))
-        .WithSysOrHttpCode(err);
-  }
-  const Status wrote =
-      pike::WriteAllFd(fd.Get(), data, "session file '" + file_path + "'");
-  const int closed = fd.Close();
-  if (!wrote.has_value() || closed != 0) {
-    std::error_code rm_ec;
-    fs::remove(fs::path{file_path}, rm_ec);
-    if (!wrote.has_value()) {
-      return wrote;
-    }
-    return Fail(ErrorCode::kIoError,
-                "Failed to close session file '" + file_path + "'");
-  }
-  return Ok();
+std::vector<std::string> ListSessionSubdirs(
+    std::string_view root, SessionDiagnostics* diagnostics = nullptr) {
+  return DirectoryEntries(root, true, diagnostics);
+}
+
+std::vector<std::string> ListJsonlFilesInDir(
+    std::string_view dir, SessionDiagnostics* diagnostics = nullptr) {
+  return DirectoryEntries(dir, false, diagnostics);
 }
 
 Status AppendToExistingFile(const std::string& file_path,
@@ -169,14 +129,11 @@ Status AppendToExistingFile(const std::string& file_path,
         .WithSysOrHttpCode(err);
   }
   const off_t initial_size = ::lseek(fd.Get(), 0, SEEK_END);
-  // A crash can leave the last line cut off. Appending to it would make the
-  // next record unreadable too, and with it the way back to all earlier ones.
-  std::string after_torn_line;
-  if (char last = '\n'; initial_size > 0 &&
-                        ::pread(fd.Get(), &last, 1, initial_size - 1) == 1 &&
-                        last != '\n') {
-    after_torn_line.append(1, '\n').append(data);
-    data = after_torn_line;
+  char last = 0;
+  if (initial_size <= 0 || ::pread(fd.Get(), &last, 1, initial_size - 1) != 1 ||
+      last != '\n') {
+    return Fail(ErrorCode::kIoError,
+                "Cannot append to incomplete session file '" + file_path + "'");
   }
   const Status wrote =
       pike::WriteAllFd(fd.Get(), data, "session file '" + file_path + "'");
@@ -232,29 +189,6 @@ Result<std::string> ResolveNewSessionId(std::string_view explicit_new_id) {
   return std::string{explicit_new_id};
 }
 
-void UpdateSummaryForRecord(SessionSummary& summary,
-                            const StoredRecord& stored) {
-  ++summary.record_count;
-  summary.updated_ms = std::max(summary.updated_ms, stored.created_at_ms);
-  if (const auto* bh = std::get_if<BranchHeadRecord>(&stored.record)) {
-    summary.active_record_id = bh->target_id.value_or("");
-  } else {
-    summary.active_record_id = stored.id;
-  }
-  if (detail::IsCountedMessageRecord(stored.record)) {
-    ++summary.message_count;
-  }
-  if (summary.first_message.empty()) {
-    if (const auto* u = std::get_if<UserPromptRecord>(&stored.record)) {
-      summary.first_message = detail::SanitizeSessionName(u->text);
-    }
-  }
-  if (const auto* info = std::get_if<SessionInfoRecord>(&stored.record)) {
-    summary.name = detail::SanitizeSessionName(info->name.value_or(""));
-  }
-  summary.title = !summary.name.empty() ? summary.name : summary.first_message;
-}
-
 SessionSnapshot BuildSessionSnapshot(SessionHeader header,
                                      std::vector<StoredRecord> records,
                                      std::int64_t created_ms) {
@@ -268,26 +202,36 @@ SessionSnapshot BuildSessionSnapshot(SessionHeader header,
   std::int64_t seq = 1;
   for (StoredRecord& rec : records) {
     rec.seq = seq++;
-    UpdateSummaryForRecord(snap.summary, rec);
+    detail::UpdateSummaryForRecord(snap.summary, rec);
   }
   snap.records = std::move(records);
   return snap;
 }
 
-std::string SerializeSnapshotBody(const SessionHeader& hdr,
-                                  std::span<const StoredRecord> records) {
-  std::string body = detail::EncodeSessionHeaderLine(hdr);
-  body.push_back('\n');
-  for (const StoredRecord& rec : records) {
-    const std::string rec_ts =
+Result<std::string> SerializeRecords(std::span<const StoredRecord> records,
+                                     std::string body = {}) {
+  for (const auto& rec : records) {
+    const std::string timestamp =
         rec.timestamp.empty() ? detail::FormatIsoTimestampMs(rec.created_at_ms)
                               : rec.timestamp;
-    body += detail::EncodeSessionEntryLine(
-        rec.id, rec.parent_id, rec_ts, rec.record,
+    const auto line = detail::EncodeSessionEntryLine(
+        rec.id, rec.parent_id, timestamp, rec.record,
         rec.turn_id ? std::string_view{*rec.turn_id} : std::string_view{});
-    body.push_back('\n');
+    if (line.empty())
+      return Fail(ErrorCode::kInvalidArgument,
+                  "Cannot encode session record '" + rec.id + "'");
+    body.append(line).push_back('\n');
   }
   return body;
+}
+
+Result<std::string> SerializeSnapshotBody(
+    const SessionHeader& hdr, std::span<const StoredRecord> records) {
+  auto header = detail::EncodeSessionHeaderLine(hdr);
+  if (header.empty())
+    return Fail(ErrorCode::kInvalidArgument, "Cannot encode session header");
+  header.push_back('\n');
+  return SerializeRecords(records, std::move(header));
 }
 
 std::vector<StoredRecord> ActiveLineageRecords(const SessionSnapshot& src) {
@@ -307,31 +251,81 @@ std::vector<StoredRecord> ActiveLineageRecords(const SessionSnapshot& src) {
     cur = it->second->parent_id;
   }
   std::reverse(lineage.begin(), lineage.end());
+  std::unordered_set<std::string> included;
+  std::string parent;
+  std::erase_if(lineage, [&](StoredRecord& record) {
+    const auto* label = std::get_if<LabelRecord>(&record.record);
+    if (label && !included.contains(label->target_id)) return true;
+    record.parent_id = parent;
+    parent = record.id;
+    included.insert(record.id);
+    return false;
+  });
   return lineage;
 }
 
-std::optional<ResolvedSessionPath> MatchSummaryInList(
-    std::span<const SessionSummary> list, std::string_view arg,
-    ResolvedSessionPath::Kind kind) {
-  const SessionSummary* prefix_match = nullptr;
-  for (const SessionSummary& s : list) {
-    if (s.session_id == arg) {
-      return ResolvedSessionPath{.kind = kind,
-                                 .path = s.path,
-                                 .session_id = s.session_id,
-                                 .cwd = s.cwd};
+// Resolve identities from headers so that a damaged body cannot hide an ID
+// from collision checks or prevent a read-only export.
+Result<std::optional<ResolvedSessionPath>> MatchSession(
+    std::span<const std::string> paths, std::string_view arg,
+    std::string_view local_dir, bool allow_prefix) {
+  std::vector<ResolvedSessionPath> matches;
+  bool exact = false;
+  for (const auto& path : paths) {
+    auto header = detail::ReadSessionHeaderOnly(path);
+    std::string id;
+    if (header) {
+      id = header->id;
+    } else {
+      // A damaged header cannot authorize replay. Its native filename can
+      // still identify the file for collision checks and inspection.
+      const auto stem = fs::path{path}.stem().string();
+      if (stem.size() <= 25 || stem[24] != '_' || stem[23] != 'Z') continue;
+      id = stem.substr(25);
+      if (!IsValidSessionId(id)) continue;
     }
-    if (prefix_match == nullptr && s.session_id.starts_with(arg)) {
-      prefix_match = &s;
+    if (id == arg) {
+      if (!exact) matches.clear();
+      exact = true;
+    } else if (exact || !allow_prefix || !id.starts_with(arg)) {
+      continue;
     }
+    const auto kind =
+        detail::PathsEqual(fs::path{path}.parent_path().string(), local_dir)
+            ? ResolvedSessionPath::Kind::kLocal
+            : ResolvedSessionPath::Kind::kGlobal;
+    matches.push_back({.kind = kind,
+                       .path = path,
+                       .session_id = std::move(id),
+                       .cwd = header ? header->cwd : std::string{}});
   }
-  if (prefix_match != nullptr) {
-    return ResolvedSessionPath{.kind = kind,
-                               .path = prefix_match->path,
-                               .session_id = prefix_match->session_id,
-                               .cwd = prefix_match->cwd};
+  if (matches.size() > 1) {
+    std::string message =
+        "Ambiguous session ID '" + std::string{arg} + "'. Candidates";
+    for (const auto& match : matches) {
+      message += "\n  " + match.session_id + " (" + match.path + ")";
+    }
+    return Fail(ErrorCode::kInvalidArgument, std::move(message));
   }
-  return std::nullopt;
+  if (matches.empty()) return std::nullopt;
+  return std::move(matches.front());
+}
+
+void CollectSearchResults(std::vector<SessionSnapshot>& out,
+                          std::string_view dir, std::string_view cwd,
+                          std::string_view workspace_filter,
+                          SessionDiagnostics* diagnostics) {
+  for (const auto& path : ListJsonlFilesInDir(dir, diagnostics)) {
+    auto snap = detail::ParseSnapshotFromJsonlFile(path, cwd);
+    if (!snap) {
+      if (diagnostics) diagnostics->push_back(snap.error().message);
+      continue;
+    }
+    if (!WorkspaceMatches(snap->header.cwd, workspace_filter)) continue;
+    if (diagnostics && !snap->tail_diagnostic.empty())
+      diagnostics->push_back(snap->tail_diagnostic);
+    out.push_back(std::move(*snap));
+  }
 }
 
 Result<std::pair<JsonlSessionStore, std::string>> OpenStoreForResolvedSession(
@@ -655,43 +649,33 @@ std::string JsonlSessionStore::MakeNewFilePath(
       .string();
 }
 
-std::optional<std::string> JsonlSessionStore::ResolvePersistedFilePath(
+Result<std::optional<std::string>> JsonlSessionStore::ResolvePersistedFilePath(
     std::string_view session_id_or_path, bool allow_prefix) const {
-  if (session_id_or_path.empty()) {
+  if (session_id_or_path.empty()) return std::nullopt;
+  if (allow_prefix && store_detail::LooksLikeSessionPath(session_id_or_path)) {
+    const auto path = detail::NormalizePath(session_id_or_path, cwd_);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(path, ec)) return path;
     return std::nullopt;
   }
-  std::error_code ec;
-  if (store_detail::LooksLikeSessionPath(session_id_or_path)) {
-    const std::string norm = detail::NormalizePath(session_id_or_path, cwd_);
-    if (std::filesystem::is_regular_file(norm, ec) && !ec) {
-      return norm;
-    }
-    return std::nullopt;
-  }
-  if (const auto it = file_by_session_id_.find(std::string{session_id_or_path});
-      it != file_by_session_id_.end()) {
-    if (std::filesystem::is_regular_file(it->second, ec) && !ec) {
-      return it->second;
-    }
-    file_by_session_id_.erase(it);
-  }
-  std::optional<std::string> prefix_match;
-  for (const std::string& path :
-       store_detail::ListJsonlFilesInDir(session_dir_)) {
-    auto hdr = detail::ReadSessionHeaderOnly(path);
-    if (!hdr) {
-      continue;
-    }
-    file_by_session_id_[hdr->id] = path;
-    if (hdr->id == session_id_or_path) {
-      return path;
-    }
-    if (allow_prefix && !prefix_match &&
-        hdr->id.starts_with(session_id_or_path)) {
-      prefix_match = path;
-    }
-  }
-  return prefix_match;
+  PIKE_ASSIGN_OR_RETURN(auto match,
+                        store_detail::MatchSession(
+                            store_detail::ListJsonlFilesInDir(session_dir_),
+                            session_id_or_path, session_dir_, allow_prefix));
+  if (!match) return std::nullopt;
+  return std::move(match->path);
+}
+
+Result<SessionWriter> JsonlSessionStore::ReserveNew(std::string_view id) const {
+  SessionWriter writer;
+  if (!persisted_) return writer;
+  PIKE_ASSIGN_OR_RETURN(writer, SessionWriter::Reserve(session_dir_, id));
+  PIKE_ASSIGN_OR_RETURN(auto existing,
+                        FindSessionByExactId(id, cwd_, session_dir_));
+  if (existing)
+    return Fail(ErrorCode::kAlreadyExists,
+                "session already exists with id '" + std::string{id} + "'");
+  return writer;
 }
 
 std::unordered_set<std::string>& JsonlSessionStore::UsedIdsFor(
@@ -711,8 +695,8 @@ void JsonlSessionStore::SeedUsedIds(const SessionSnapshot& snap) const {
   }
 }
 
-Result<std::string> JsonlSessionStore::CommitNewSnapshot(
-    SessionSnapshot snap, std::string_view file_path_override) {
+Result<std::string> JsonlSessionStore::CommitNewSnapshot(SessionSnapshot snap,
+                                                         SessionWriter* owner) {
   const std::string sid = snap.header.id;
   if (!persisted_) {
     snap.summary.path.clear();
@@ -720,13 +704,15 @@ Result<std::string> JsonlSessionStore::CommitNewSnapshot(
     memory_sessions_.insert_or_assign(sid, std::move(snap));
     return sid;
   }
-  const std::string file_path =
-      file_path_override.empty()
-          ? MakeNewFilePath(sid, snap.header.timestamp)
-          : detail::NormalizePath(file_path_override, cwd_);
-  PIKE_TRY(store_detail::WriteNewFileExclusive(
-      file_path,
-      store_detail::SerializeSnapshotBody(snap.header, snap.records)));
+  SessionWriter writer;
+  if (owner == nullptr) owner = &writer;
+  if (!owner->reservation.Held()) {
+    PIKE_ASSIGN_OR_RETURN(*owner, ReserveNew(sid));
+  }
+  const std::string file_path = MakeNewFilePath(sid, snap.header.timestamp);
+  PIKE_ASSIGN_OR_RETURN(auto body, store_detail::SerializeSnapshotBody(
+                                       snap.header, snap.records));
+  PIKE_TRY(owner->Publish(file_path, body));
   file_by_session_id_[sid] = file_path;
   SeedUsedIds(snap);
   return file_path;
@@ -747,35 +733,23 @@ Status JsonlSessionStore::AppendStoredRecords(
     for (const StoredRecord& rec : records) {
       StoredRecord stored = rec;
       stored.seq = static_cast<std::int64_t>(snap.records.size()) + 1;
-      store_detail::UpdateSummaryForRecord(snap.summary, stored);
+      detail::UpdateSummaryForRecord(snap.summary, stored);
       snap.records.push_back(std::move(stored));
     }
     return Ok();
   }
-  const auto file_path = ResolvePersistedFilePath(session_id, false);
-  if (!file_path) {
+  const auto file_path = file_by_session_id_.find(std::string{session_id});
+  if (file_path == file_by_session_id_.end()) {
     return Fail(ErrorCode::kNotFound,
                 "session '" + std::string{session_id} + "' does not exist");
   }
-  std::string payload;
-  for (const StoredRecord& rec : records) {
-    payload += detail::EncodeSessionEntryLine(
-        rec.id, rec.parent_id, rec.timestamp, rec.record,
-        rec.turn_id ? std::string_view{*rec.turn_id} : std::string_view{});
-    payload.push_back('\n');
-  }
-  return store_detail::AppendToExistingFile(*file_path, payload);
+  PIKE_ASSIGN_OR_RETURN(auto payload, store_detail::SerializeRecords(records));
+  return store_detail::AppendToExistingFile(file_path->second, payload);
 }
 
 std::string JsonlSessionStore::BuildSessionFilePath(
     std::string_view session_id, std::string_view iso_timestamp) const {
   return MakeNewFilePath(session_id, iso_timestamp);
-}
-
-std::optional<std::string> JsonlSessionStore::FindFileForSessionId(
-    std::string_view session_id) const {
-  return persisted_ ? ResolvePersistedFilePath(session_id, false)
-                    : std::nullopt;
 }
 
 Result<std::string> JsonlSessionStore::ResolveExistingFilePath(
@@ -784,7 +758,8 @@ Result<std::string> JsonlSessionStore::ResolveExistingFilePath(
     return Fail(ErrorCode::kInvalidArgument,
                 "session id or path must not be empty");
   }
-  const auto file_path = ResolvePersistedFilePath(session_id_or_path, true);
+  PIKE_ASSIGN_OR_RETURN(auto file_path,
+                        ResolvePersistedFilePath(session_id_or_path, true));
   if (!file_path) {
     return Fail(
         ErrorCode::kNotFound,
@@ -793,135 +768,10 @@ Result<std::string> JsonlSessionStore::ResolveExistingFilePath(
   return *file_path;
 }
 
-Result<std::string> JsonlSessionStore::EnsureSessionFile(
-    std::string_view session_id, std::string_view explicit_name,
-    std::string_view parent_session, std::string_view workspace_override,
-    std::string_view timestamp_iso, std::string_view file_path_override) {
-  if (session_id.empty()) {
-    return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
-  }
-  if (!persisted_) {
-    if (memory_sessions_.contains(std::string{session_id})) {
-      return std::string{};
-    }
-  } else if (auto existing = ResolvePersistedFilePath(session_id, false)) {
-    return *existing;
-  }
-
-  const std::int64_t now_ms = detail::NowMs();
-  const std::string ts = timestamp_iso.empty()
-                             ? detail::FormatIsoTimestampMs(now_ms)
-                             : std::string{timestamp_iso};
-  const std::int64_t ts_ms = detail::ParseIsoTimestampMs(ts).value_or(now_ms);
-  const std::string ws = workspace_override.empty()
-                             ? cwd_
-                             : detail::NormalizePath(workspace_override);
-  std::vector<StoredRecord> records;
-  if (const std::string name = detail::SanitizeSessionName(explicit_name);
-      !name.empty()) {
-    records.push_back({
-        .id = store_detail::AllocateUniqueEntryId(UsedIdsFor(session_id)),
-        .timestamp = ts,
-        .created_at_ms = ts_ms,
-        .record = SessionInfoRecord{.name = name},
-    });
-  }
-  PIKE_ASSIGN_OR_RETURN(
-      std::string committed,
-      CommitNewSnapshot(store_detail::BuildSessionSnapshot(
-                            {.version = kCurrentSessionVersion,
-                             .id = std::string{session_id},
-                             .timestamp = ts,
-                             .cwd = ws,
-                             .parent_session = std::string{parent_session}},
-                            std::move(records), ts_ms),
-                        file_path_override));
-  return persisted_ ? committed : std::string{};
-}
-
-Result<std::string> JsonlSessionStore::CreateSessionWithRecord(
-    std::string_view session_id, std::string_view explicit_name,
-    const ConversationRecord& record, std::string_view parent_session,
-    std::string_view record_id_override, std::string_view timestamp_iso,
-    std::string_view workspace_override, std::string_view file_path_override,
-    std::string_view turn_id) {
-  if (session_id.empty()) {
-    return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
-  }
-  const std::int64_t now_ms = detail::NowMs();
-  const std::string ts = timestamp_iso.empty()
-                             ? detail::FormatIsoTimestampMs(now_ms)
-                             : std::string{timestamp_iso};
-  const std::int64_t ts_ms = detail::ParseIsoTimestampMs(ts).value_or(now_ms);
-  const std::string ws = workspace_override.empty()
-                             ? cwd_
-                             : detail::NormalizePath(workspace_override);
-  auto& used_ids = UsedIdsFor(session_id);
-  std::vector<StoredRecord> records;
-  std::string info_id;
-  if (!std::holds_alternative<SessionInfoRecord>(record)) {
-    if (const std::string name = detail::SanitizeSessionName(explicit_name);
-        !name.empty()) {
-      info_id = store_detail::AllocateUniqueEntryId(used_ids);
-      records.push_back({.id = info_id,
-                         .timestamp = ts,
-                         .created_at_ms = ts_ms,
-                         .record = SessionInfoRecord{.name = name}});
-    }
-  }
-  const std::string rec_id =
-      store_detail::AllocateUniqueEntryId(used_ids, record_id_override);
-  std::optional<std::string> opt_turn_id =
-      turn_id.empty() ? std::nullopt : std::optional<std::string>{turn_id};
-  records.push_back({.id = rec_id,
-                     .parent_id = info_id,
-                     .timestamp = ts,
-                     .created_at_ms = ts_ms,
-                     .turn_id = std::move(opt_turn_id),
-                     .record = record});
-  PIKE_TRY(
-      CommitNewSnapshot(store_detail::BuildSessionSnapshot(
-                            {.version = kCurrentSessionVersion,
-                             .id = std::string{session_id},
-                             .timestamp = ts,
-                             .cwd = ws,
-                             .parent_session = std::string{parent_session}},
-                            std::move(records), ts_ms),
-                        file_path_override));
-  return rec_id;
-}
-
-Result<std::string> JsonlSessionStore::Append(
-    std::string_view session_id, std::string_view parent_id,
-    const ConversationRecord& record, std::string_view record_id_override,
-    std::string_view timestamp_iso, std::string_view turn_id) {
-  if (session_id.empty()) {
-    return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
-  }
-  const std::int64_t now_ms = detail::NowMs();
-  const std::string ts = timestamp_iso.empty()
-                             ? detail::FormatIsoTimestampMs(now_ms)
-                             : std::string{timestamp_iso};
-  const std::string rec_id = store_detail::AllocateUniqueEntryId(
-      UsedIdsFor(session_id), record_id_override);
-  std::optional<std::string> opt_turn_id =
-      turn_id.empty() ? std::nullopt : std::optional<std::string>{turn_id};
-  const StoredRecord stored{
-      .id = rec_id,
-      .parent_id = std::string{parent_id},
-      .timestamp = ts,
-      .created_at_ms = detail::ParseIsoTimestampMs(ts).value_or(now_ms),
-      .turn_id = std::move(opt_turn_id),
-      .record = record,
-  };
-  PIKE_TRY(AppendStoredRecords(session_id,
-                               std::span<const StoredRecord>{&stored, 1}));
-  return rec_id;
-}
-
 Result<std::vector<std::string>> JsonlSessionStore::AppendBatch(
     std::string_view session_id, std::string_view initial_parent_id,
-    std::span<const ConversationRecord> records, std::string_view turn_id) {
+    std::span<const ConversationRecord> records, std::string_view turn_id,
+    const SessionHeader* new_header, SessionWriter& owner) {
   std::vector<std::string> ids;
   if (records.empty()) {
     return ids;
@@ -955,7 +805,16 @@ Result<std::vector<std::string>> JsonlSessionStore::AppendBatch(
     }
     ids.push_back(std::move(id));
   }
-  PIKE_TRY(AppendStoredRecords(session_id, batch));
+  if (persisted_ && !owner.reservation.Held()) {
+    return Fail(ErrorCode::kBusy, "Session ID reservation was released");
+  }
+  if (new_header) {
+    PIKE_TRY(CommitNewSnapshot(store_detail::BuildSessionSnapshot(
+                                   *new_header, std::move(batch), now_ms),
+                               &owner));
+  } else {
+    PIKE_TRY(AppendStoredRecords(session_id, batch));
+  }
   return ids;
 }
 
@@ -979,7 +838,8 @@ Result<SessionSnapshot> JsonlSessionStore::LoadSession(
         ErrorCode::kNotFound,
         "session '" + std::string{session_id_or_path} + "' does not exist");
   }
-  const auto file_path = ResolvePersistedFilePath(session_id_or_path, true);
+  PIKE_ASSIGN_OR_RETURN(auto file_path,
+                        ResolvePersistedFilePath(session_id_or_path, true));
   if (!file_path) {
     return Fail(
         ErrorCode::kNotFound,
@@ -994,7 +854,7 @@ Result<SessionSnapshot> JsonlSessionStore::LoadSession(
 }
 
 Result<std::vector<SessionSummary>> JsonlSessionStore::ListSessions(
-    std::string_view workspace_filter) const {
+    std::string_view workspace_filter, SessionDiagnostics* diagnostics) const {
   std::vector<SessionSummary> out;
   if (!persisted_) {
     out.reserve(memory_sessions_.size());
@@ -1006,14 +866,16 @@ Result<std::vector<SessionSummary>> JsonlSessionStore::ListSessions(
     detail::SortSummaries(out);
     return out;
   }
-  const auto files = store_detail::ListJsonlFilesInDir(session_dir_);
+  const auto files =
+      store_detail::ListJsonlFilesInDir(session_dir_, diagnostics);
   out.reserve(files.size());
   for (const std::string& path : files) {
-    auto summary = detail::ReadSessionSummaryFromJsonlFile(path, cwd_);
+    auto summary =
+        detail::ReadSessionSummaryFromJsonlFile(path, cwd_, diagnostics);
     if (!summary) {
+      if (diagnostics) diagnostics->push_back(summary.error().message);
       continue;
     }
-    file_by_session_id_[summary->session_id] = path;
     if (store_detail::WorkspaceMatches(summary->cwd, workspace_filter)) {
       out.push_back(std::move(*summary));
     }
@@ -1024,20 +886,28 @@ Result<std::vector<SessionSummary>> JsonlSessionStore::ListSessions(
 
 Result<std::string> JsonlSessionStore::ForkSession(
     std::string_view source_id_or_path, std::string_view new_cwd,
-    std::string_view explicit_new_id) {
+    std::string_view explicit_new_id, SessionWriter& writer) {
   PIKE_ASSIGN_OR_RETURN(SessionSnapshot src, LoadSession(source_id_or_path));
   PIKE_ASSIGN_OR_RETURN(std::string new_id,
                         store_detail::ResolveNewSessionId(explicit_new_id));
   const std::int64_t now_ms = detail::NowMs();
-  return CommitNewSnapshot(store_detail::BuildSessionSnapshot(
-      {.version = kCurrentSessionVersion,
-       .id = std::move(new_id),
-       .timestamp = detail::FormatIsoTimestampMs(now_ms),
-       .cwd = new_cwd.empty() ? (src.header.cwd.empty() ? cwd_ : src.header.cwd)
-                              : detail::NormalizePath(new_cwd),
-       .parent_session =
-           src.summary.path.empty() ? src.header.id : src.summary.path},
-      store_detail::ActiveLineageRecords(src), now_ms));
+  const auto notice = std::move(src.tail_diagnostic);
+  PIKE_ASSIGN_OR_RETURN(
+      auto path,
+      CommitNewSnapshot(
+          store_detail::BuildSessionSnapshot(
+              {.version = kCurrentSessionVersion,
+               .id = std::move(new_id),
+               .timestamp = detail::FormatIsoTimestampMs(now_ms),
+               .cwd = new_cwd.empty()
+                          ? (src.header.cwd.empty() ? cwd_ : src.header.cwd)
+                          : detail::NormalizePath(new_cwd),
+               .parent_session =
+                   src.summary.path.empty() ? src.header.id : src.summary.path},
+              store_detail::ActiveLineageRecords(src), now_ms),
+          &writer));
+  writer.source_notice = notice;
+  return path;
 }
 
 Result<std::string> JsonlSessionStore::CreateBranchedSession(
@@ -1045,7 +915,7 @@ Result<std::string> JsonlSessionStore::CreateBranchedSession(
     std::span<const StoredRecord> entries,
     const std::unordered_map<std::string, std::pair<std::string, std::string>>&
         labels,
-    std::string_view explicit_new_id) {
+    std::string_view explicit_new_id, SessionWriter& writer) {
   PIKE_ASSIGN_OR_RETURN(std::string new_id,
                         store_detail::ResolveNewSessionId(explicit_new_id));
   const std::int64_t now_ms = detail::NowMs();
@@ -1112,19 +982,21 @@ Result<std::string> JsonlSessionStore::CreateBranchedSession(
     parent_id = lbl_id;
   }
 
-  return CommitNewSnapshot(store_detail::BuildSessionSnapshot(
-      {.version = kCurrentSessionVersion,
-       .id = std::move(new_id),
-       .timestamp = ts,
-       .cwd = source_header.cwd.empty() ? cwd_ : source_header.cwd,
-       .parent_session = std::string{parent_session_path}},
-      std::move(out_records), now_ms));
+  return CommitNewSnapshot(
+      store_detail::BuildSessionSnapshot(
+          {.version = kCurrentSessionVersion,
+           .id = std::move(new_id),
+           .timestamp = ts,
+           .cwd = source_header.cwd.empty() ? cwd_ : source_header.cwd,
+           .parent_session = std::string{parent_session_path}},
+          std::move(out_records), now_ms),
+      &writer);
 }
 
 Result<std::string> JsonlSessionStore::CloneSession(
     const SessionHeader& source_header, std::string_view parent_session_path,
     std::span<const StoredRecord> all_records,
-    std::string_view active_cursor_id) {
+    std::string_view active_cursor_id, SessionWriter& writer) {
   const std::int64_t now_ms = detail::NowMs();
   const std::string ts = detail::FormatIsoTimestampMs(now_ms);
   std::vector<StoredRecord> ordered(all_records.begin(), all_records.end());
@@ -1156,13 +1028,15 @@ Result<std::string> JsonlSessionStore::CloneSession(
             },
     });
   }
-  return CommitNewSnapshot(store_detail::BuildSessionSnapshot(
-      {.version = kCurrentSessionVersion,
-       .id = detail::GenerateSessionId(),
-       .timestamp = ts,
-       .cwd = source_header.cwd.empty() ? cwd_ : source_header.cwd,
-       .parent_session = std::string{parent_session_path}},
-      std::move(ordered), now_ms));
+  return CommitNewSnapshot(
+      store_detail::BuildSessionSnapshot(
+          {.version = kCurrentSessionVersion,
+           .id = detail::GenerateSessionId(),
+           .timestamp = ts,
+           .cwd = source_header.cwd.empty() ? cwd_ : source_header.cwd,
+           .parent_session = std::string{parent_session_path}},
+          std::move(ordered), now_ms),
+      &writer);
 }
 
 Status JsonlSessionStore::DeleteSession(std::string_view session_id_or_path) {
@@ -1179,7 +1053,8 @@ Status JsonlSessionStore::DeleteSession(std::string_view session_id_or_path) {
     used_ids_by_session_.erase(std::string{session_id_or_path});
     return Ok();
   }
-  const auto file_path = ResolvePersistedFilePath(session_id_or_path, true);
+  PIKE_ASSIGN_OR_RETURN(auto file_path,
+                        ResolvePersistedFilePath(session_id_or_path, true));
   if (!file_path) {
     return Fail(
         ErrorCode::kNotFound,
@@ -1189,16 +1064,12 @@ Status JsonlSessionStore::DeleteSession(std::string_view session_id_or_path) {
   if (!hdr) {
     return Fail(
         ErrorCode::kInvalidArgument,
-        "Refusing to delete '" + *file_path + "': not a valid session file");
+        "Refusing to delete '" + *file_path + "': " + hdr.error().message);
   }
-  PIKE_ASSIGN_OR_RETURN(
-      pike::AdvisoryFileLock lock,
-      pike::AdvisoryFileLock::Acquire(
-          *file_path, {.exclusive = true, .label = "session file"}));
+  PIKE_ASSIGN_OR_RETURN(auto writer, SessionWriter::Open(*file_path, hdr->id));
   std::error_code ec;
   const bool removed =
       std::filesystem::remove(std::filesystem::path{*file_path}, ec);
-  lock.Release();
   if (ec) {
     return Fail(ErrorCode::kIoError, "Failed to delete session file '" +
                                          *file_path + "': " + ec.message());
@@ -1208,37 +1079,31 @@ Status JsonlSessionStore::DeleteSession(std::string_view session_id_or_path) {
         ErrorCode::kNotFound,
         "session '" + std::string{session_id_or_path} + "' does not exist");
   }
-  if (!hdr->id.empty()) {
-    file_by_session_id_.erase(hdr->id);
-    used_ids_by_session_.erase(hdr->id);
-  }
+  file_by_session_id_.erase(hdr->id);
+  used_ids_by_session_.erase(hdr->id);
   return Ok();
 }
 
 Status JsonlSessionStore::RenameSession(std::string_view session_id_or_path,
-                                        std::string_view new_name) {
+                                        std::string_view new_name,
+                                        SessionDiagnostics* diagnostics) {
   const std::string sanitized = detail::SanitizeSessionName(new_name);
   if (sanitized.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "session name must not be empty or whitespace");
   }
-  std::optional<pike::AdvisoryFileLock> lock;
-  if (persisted_) {
-    PIKE_ASSIGN_OR_RETURN(std::string file_path,
-                          ResolveExistingFilePath(session_id_or_path));
-    PIKE_ASSIGN_OR_RETURN(
-        lock, pike::AdvisoryFileLock::Acquire(
-                  file_path, {.exclusive = true, .label = "session file"}));
+  PIKE_ASSIGN_OR_RETURN(auto history,
+                        ConversationHistory::Load(*this, session_id_or_path));
+  if (diagnostics && !history.recovery_notice().empty()) {
+    diagnostics->emplace_back(history.recovery_notice());
   }
-  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap, LoadSession(session_id_or_path));
-  PIKE_TRY(Append(snap.header.id, snap.summary.active_record_id,
-                  SessionInfoRecord{.name = sanitized}));
+  PIKE_TRY(history.Append(SessionInfoRecord{.name = sanitized}));
   return Ok();
 }
 
 Result<std::vector<SessionSearchHit>> JsonlSessionStore::SearchSessions(
     std::string_view query, std::string_view workspace_filter,
-    std::size_t limit) const {
+    std::size_t limit, SessionDiagnostics* diagnostics) const {
   if (query.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "search query must not be empty");
   }
@@ -1250,14 +1115,8 @@ Result<std::vector<SessionSearchHit>> JsonlSessionStore::SearchSessions(
       }
     }
   } else {
-    for (const std::string& path :
-         store_detail::ListJsonlFilesInDir(session_dir_)) {
-      if (auto snap = detail::ParseSnapshotFromJsonlFile(path, cwd_);
-          snap &&
-          store_detail::WorkspaceMatches(snap->header.cwd, workspace_filter)) {
-        candidates.push_back(std::move(*snap));
-      }
-    }
+    store_detail::CollectSearchResults(candidates, session_dir_, cwd_,
+                                       workspace_filter, diagnostics);
   }
   return detail::SearchSessionSnapshots(candidates, query, limit);
 }
@@ -1276,13 +1135,19 @@ Result<SessionSnapshot> JsonlSessionStore::ParseJsonlFile(
 }
 
 Result<std::string> JsonlSessionStore::ImportJsonlFile(
-    std::string_view input_path) {
+    std::string_view input_path, SessionWriter* writer) {
   PIKE_ASSIGN_OR_RETURN(SessionSnapshot parsed,
                         detail::ParseSnapshotFromJsonlFile(input_path, cwd_));
   std::string sid = parsed.header.id;
-  if (sid.empty() || !IsValidSessionId(sid) ||
-      (persisted_ ? ResolvePersistedFilePath(sid, false).has_value()
-                  : memory_sessions_.contains(sid))) {
+  if (parsed.incomplete_tail_offset)
+    return Fail(ErrorCode::kParseError, parsed.tail_diagnostic);
+  bool collision = memory_sessions_.contains(sid);
+  if (persisted_) {
+    PIKE_ASSIGN_OR_RETURN(auto found,
+                          FindSessionByExactId(sid, cwd_, session_dir_));
+    collision = found.has_value();
+  }
+  if (collision) {
     sid = detail::GenerateSessionId();
   }
   parsed.header.id = sid;
@@ -1294,7 +1159,7 @@ Result<std::string> JsonlSessionStore::ImportJsonlFile(
     parsed.header.timestamp = detail::FormatIsoTimestampMs(detail::NowMs());
   }
   parsed.summary.session_id = sid;
-  return CommitNewSnapshot(std::move(parsed));
+  return CommitNewSnapshot(std::move(parsed), writer);
 }
 
 // ---- ConversationHistory ----------------------------------------------------
@@ -1315,8 +1180,6 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
       header_(std::move(other.header_)),
       active_cursor_(std::move(other.active_cursor_)),
       entries_(std::move(other.entries_)),
-      unsupported_record_count_(
-          std::exchange(other.unsupported_record_count_, 0)),
       has_deferred_prefix_(std::exchange(other.has_deferred_prefix_, false)),
       deferred_index_(std::move(other.deferred_index_)),
       deferred_context_settings_(std::move(other.deferred_context_settings_)),
@@ -1327,7 +1190,8 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
       store_(std::exchange(other.store_, nullptr)),
       pending_name_(std::move(other.pending_name_)),
       session_committed_(std::exchange(other.session_committed_, false)),
-      file_lock_(std::move(other.file_lock_)) {
+      recovery_notice_(std::move(other.recovery_notice_)),
+      writer_(std::move(other.writer_)) {
   other.session_id_.clear();
   other.session_locator_.clear();
   other.header_ = SessionHeader{};
@@ -1347,7 +1211,6 @@ ConversationHistory& ConversationHistory::operator=(
     std::swap(header_, tmp.header_);
     std::swap(active_cursor_, tmp.active_cursor_);
     std::swap(entries_, tmp.entries_);
-    std::swap(unsupported_record_count_, tmp.unsupported_record_count_);
     std::swap(has_deferred_prefix_, tmp.has_deferred_prefix_);
     std::swap(deferred_index_, tmp.deferred_index_);
     std::swap(deferred_context_settings_, tmp.deferred_context_settings_);
@@ -1357,7 +1220,8 @@ ConversationHistory& ConversationHistory::operator=(
     std::swap(store_, tmp.store_);
     std::swap(pending_name_, tmp.pending_name_);
     std::swap(session_committed_, tmp.session_committed_);
-    std::swap(file_lock_, tmp.file_lock_);
+    std::swap(recovery_notice_, tmp.recovery_notice_);
+    std::swap(writer_, tmp.writer_);
   }
   return *this;
 }
@@ -1376,36 +1240,15 @@ Result<ConversationHistory> ConversationHistory::Create(
   history.header_.parent_session = std::string{parent_session};
   history.pending_name_ = detail::SanitizeSessionName(explicit_name);
   if (store.is_persisted()) {
+    PIKE_ASSIGN_OR_RETURN(history.writer_, store.ReserveNew(id));
     history.session_locator_ =
         store.BuildSessionFilePath(id, history.header_.timestamp);
   }
   return history;
 }
 
-Status ConversationHistory::EnsurePersistedFile() {
-  if (store_ == nullptr || session_committed_) {
-    return Ok();
-  }
-  PIKE_ASSIGN_OR_RETURN(std::string path,
-                        store_->EnsureSessionFile(
-                            session_id_, {}, header_.parent_session,
-                            header_.cwd, header_.timestamp, session_locator_));
-  session_committed_ = true;
-  if (store_->is_persisted() && !path.empty()) {
-    session_locator_ = std::move(path);
-    if (!file_lock_.Held()) {
-      PIKE_ASSIGN_OR_RETURN(
-          file_lock_,
-          pike::AdvisoryFileLock::Acquire(
-              session_locator_, {.exclusive = true, .label = "session file"}));
-    }
-  }
-  return Ok();
-}
-
 void ConversationHistory::PopulateFromSnapshot(SessionSnapshot snapshot) {
   header_ = std::move(snapshot.header);
-  unsupported_record_count_ = snapshot.unsupported_record_count;
   has_deferred_prefix_ = snapshot.has_deferred_prefix;
   deferred_index_ = std::move(snapshot.deferred_index);
   deferred_context_settings_ = std::move(snapshot.deferred_context_settings);
@@ -1429,23 +1272,33 @@ void ConversationHistory::PopulateFromSnapshot(SessionSnapshot snapshot) {
 
 Result<ConversationHistory> ConversationHistory::Load(
     JsonlSessionStore& store, std::string_view session_id_or_path,
-    pike::AdvisoryFileLock* existing_lock) {
-  pike::AdvisoryFileLock acquired_lock;
-  const bool reuse_existing = existing_lock != nullptr && existing_lock->Held();
+    SessionWriter* existing_writer) {
+  SessionWriter acquired;
+  const bool reuse_existing =
+      existing_writer != nullptr && existing_writer->file.Held();
   std::string load_target{session_id_or_path};
+  std::string expected_id;
   if (store.is_persisted()) {
     PIKE_ASSIGN_OR_RETURN(load_target,
                           store.ResolveExistingFilePath(session_id_or_path));
+    PIKE_ASSIGN_OR_RETURN(auto header,
+                          detail::ReadSessionHeaderOnly(load_target));
+    expected_id = std::move(header.id);
     if (!reuse_existing) {
-      PIKE_ASSIGN_OR_RETURN(
-          acquired_lock,
-          pike::AdvisoryFileLock::Acquire(
-              load_target, {.exclusive = true, .label = "session file"}));
+      PIKE_ASSIGN_OR_RETURN(acquired,
+                            SessionWriter::Open(load_target, expected_id));
     }
   }
-  PIKE_ASSIGN_OR_RETURN(
-      SessionSnapshot snapshot,
-      store.LoadSession(load_target, /*lazy_pre_compaction=*/true));
+  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snapshot,
+                        store.LoadSession(load_target, true));
+  if (store.is_persisted()) {
+    if (snapshot.header.id != expected_id)
+      return Fail(
+          ErrorCode::kIoError,
+          "Session identity changed while opening '" + load_target + "'");
+    PIKE_TRY((reuse_existing ? *existing_writer : acquired)
+                 .TrimIncompleteTail(snapshot));
+  }
   ConversationHistory history{snapshot.header.id};
   history.store_ = &store;
   history.session_locator_ =
@@ -1453,8 +1306,13 @@ Result<ConversationHistory> ConversationHistory::Load(
   history.session_committed_ = true;
   history.active_cursor_ = snapshot.summary.active_record_id;
   if (store.is_persisted()) {
-    history.file_lock_ =
-        reuse_existing ? std::move(*existing_lock) : std::move(acquired_lock);
+    history.writer_ =
+        reuse_existing ? std::move(*existing_writer) : std::move(acquired);
+    history.recovery_notice_ = std::move(history.writer_.source_notice);
+    if (!snapshot.tail_diagnostic.empty()) {
+      history.recovery_notice_ =
+          std::move(snapshot.tail_diagnostic) + " was trimmed";
+    }
   }
   history.PopulateFromSnapshot(std::move(snapshot));
   return history;
@@ -1585,7 +1443,6 @@ Result<std::vector<std::string>> ConversationHistory::AppendBatch(
     with_name.emplace_back(SessionInfoRecord{.name = pending_name_});
     with_name.insert(with_name.end(), records.begin(), records.end());
     effective = with_name;
-    pending_name_.clear();
     prepended_name = true;
   }
 
@@ -1595,47 +1452,13 @@ Result<std::vector<std::string>> ConversationHistory::AppendBatch(
     ids = AllocateDetachedIds(effective.size(), [this](std::string_view cand) {
       return index_by_id_.contains(cand);
     });
-  } else if (!session_committed_ && effective.size() == 1) {
-    if (std::holds_alternative<SessionInfoRecord>(effective.front())) {
-      pending_name_.clear();
-    }
-    PIKE_ASSIGN_OR_RETURN(
-        std::string single_id,
-        store_->CreateSessionWithRecord(
-            session_id_, {}, effective.front(), header_.parent_session, {}, ts,
-            header_.cwd, session_locator_,
-            EffectiveTurnIdForRecord(effective.front(), turn_id)));
-    session_committed_ = true;
-    if (store_->is_persisted()) {
-      if (auto p = store_->FindFileForSessionId(session_id_)) {
-        session_locator_ = std::move(*p);
-      }
-      if (!session_locator_.empty() && !file_lock_.Held()) {
-        PIKE_ASSIGN_OR_RETURN(
-            file_lock_, pike::AdvisoryFileLock::Acquire(
-                            session_locator_,
-                            {.exclusive = true, .label = "session file"}));
-      }
-    }
-    ids.push_back(std::move(single_id));
   } else {
-    if (!session_committed_) {
-      if (std::holds_alternative<SessionInfoRecord>(effective.front())) {
-        pending_name_.clear();
-      }
-      PIKE_TRY(EnsurePersistedFile());
-    }
-    if (effective.size() == 1) {
-      PIKE_ASSIGN_OR_RETURN(
-          std::string single_id,
-          store_->Append(session_id_, active_cursor_, effective.front(), {}, ts,
-                         EffectiveTurnIdForRecord(effective.front(), turn_id)));
-      ids.push_back(std::move(single_id));
-    } else {
-      PIKE_ASSIGN_OR_RETURN(
-          ids,
-          store_->AppendBatch(session_id_, active_cursor_, effective, turn_id));
-    }
+    PIKE_ASSIGN_OR_RETURN(
+        ids,
+        store_->AppendBatch(session_id_, active_cursor_, effective, turn_id,
+                            session_committed_ ? nullptr : &header_, writer_));
+    session_committed_ = true;
+    pending_name_.clear();
   }
 
   entries_.reserve(entries_.size() + effective.size());
@@ -1888,7 +1711,8 @@ bool IsValidSessionId(std::string_view id) noexcept {
 }
 
 Result<std::vector<SessionSummary>> ListPersistedSessions(
-    std::string_view session_dir, std::string_view cwd) {
+    std::string_view session_dir, std::string_view cwd,
+    SessionDiagnostics* diagnostics) {
   const bool explicit_dir =
       store_detail::HasExplicitSessionDirOverride(session_dir);
   const std::string eff_cwd = store_detail::EffectiveCwd(cwd);
@@ -1896,27 +1720,28 @@ Result<std::vector<SessionSummary>> ListPersistedSessions(
                         ResolveSessionDir(session_dir, eff_cwd));
   PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
                         JsonlSessionStore::Open(resolved_dir, eff_cwd));
-  return store.ListSessions((!explicit_dir || !cwd.empty()) ? eff_cwd
-                                                            : std::string{});
+  return store.ListSessions(
+      (!explicit_dir || !cwd.empty()) ? eff_cwd : std::string{}, diagnostics);
 }
 
 Result<std::vector<SessionSummary>> ListAllPersistedSessions(
-    std::string_view session_dir) {
+    std::string_view session_dir, SessionDiagnostics* diagnostics) {
   if (store_detail::HasExplicitSessionDirOverride(session_dir)) {
     PIKE_ASSIGN_OR_RETURN(std::string resolved_dir,
                           ResolveSessionDir(session_dir));
     if (!store_detail::IsDefaultEncodedSessionSubdir(resolved_dir)) {
       PIKE_ASSIGN_OR_RETURN(JsonlSessionStore store,
                             JsonlSessionStore::Open(resolved_dir));
-      return store.ListSessions({});
+      return store.ListSessions({}, diagnostics);
     }
   }
   PIKE_ASSIGN_OR_RETURN(std::string root, DefaultSessionsRootDir());
   std::vector<SessionSummary> all;
-  for (const std::string& subdir : store_detail::ListSessionSubdirs(root)) {
+  for (const std::string& subdir :
+       store_detail::ListSessionSubdirs(root, diagnostics)) {
     auto store = JsonlSessionStore::Open(subdir);
-    auto listed =
-        store ? store->ListSessions({}) : Result<std::vector<SessionSummary>>{};
+    auto listed = store ? store->ListSessions({}, diagnostics)
+                        : Result<std::vector<SessionSummary>>{};
     if (store && listed) {
       all.insert(all.end(), std::make_move_iterator(listed->begin()),
                  std::make_move_iterator(listed->end()));
@@ -1926,31 +1751,56 @@ Result<std::vector<SessionSummary>> ListAllPersistedSessions(
   return all;
 }
 
+namespace {
+Result<std::optional<ResolvedSessionPath>> ResolveSessionId(
+    std::string_view id, std::string_view cwd, std::string_view session_dir,
+    bool allow_prefix) {
+  PIKE_ASSIGN_OR_RETURN(auto local, ResolveSessionDir(session_dir, cwd));
+  auto paths = store_detail::ListJsonlFilesInDir(local);
+  if (!store_detail::HasExplicitSessionDirOverride(session_dir) ||
+      store_detail::IsDefaultEncodedSessionSubdir(local)) {
+    PIKE_ASSIGN_OR_RETURN(auto root, DefaultSessionsRootDir());
+    for (const auto& dir : store_detail::ListSessionSubdirs(root)) {
+      if (detail::PathsEqual(local, dir)) continue;
+      auto files = store_detail::ListJsonlFilesInDir(dir);
+      paths.insert(paths.end(), std::make_move_iterator(files.begin()),
+                   std::make_move_iterator(files.end()));
+    }
+  }
+  return store_detail::MatchSession(paths, id, local, allow_prefix);
+}
+}  // namespace
+
 Result<std::optional<std::string>> FindSessionByExactId(
     std::string_view session_id, std::string_view cwd,
     std::string_view session_dir) {
-  auto scan =
-      [&](std::span<const SessionSummary> list) -> std::optional<std::string> {
-    for (const SessionSummary& s : list) {
-      if (s.session_id == session_id) {
-        return s.path;
-      }
-    }
-    return std::nullopt;
-  };
-  PIKE_ASSIGN_OR_RETURN(auto local, ListPersistedSessions(session_dir, cwd));
-  if (auto found = scan(local)) {
-    return found;
-  }
-  PIKE_ASSIGN_OR_RETURN(auto all, ListAllPersistedSessions(session_dir));
-  return scan(all);
+  PIKE_ASSIGN_OR_RETURN(auto match,
+                        ResolveSessionId(session_id, cwd, session_dir, false));
+  if (!match) return std::nullopt;
+  return std::move(match->path);
 }
 
 Result<std::optional<std::string>> FindMostRecentSession(
     std::string_view cwd, std::string_view session_dir) {
-  PIKE_ASSIGN_OR_RETURN(auto sessions, ListPersistedSessions(session_dir, cwd));
-  return sessions.empty() ? std::optional<std::string>{std::nullopt}
-                          : std::optional<std::string>{sessions.front().path};
+  const auto workspace = store_detail::EffectiveCwd(cwd);
+  PIKE_ASSIGN_OR_RETURN(auto dir, ResolveSessionDir(session_dir, workspace));
+  std::vector<SessionSummary> sessions;
+  SessionDiagnostics diagnostics;
+  const auto files = store_detail::ListJsonlFilesInDir(dir, &diagnostics);
+  if (!diagnostics.empty())
+    return Fail(ErrorCode::kIoError, diagnostics.front());
+  for (const auto& path : files) {
+    PIKE_ASSIGN_OR_RETURN(auto header, detail::ReadSessionHeaderOnly(path));
+    if (!store_detail::WorkspaceMatches(header.cwd, workspace)) continue;
+    // Never silently select a different conversation when recency is uncertain.
+    auto summary =
+        detail::ReadSessionSummaryFromJsonlFile(path, workspace, nullptr);
+    if (!summary) return std::unexpected(summary.error());
+    sessions.push_back(std::move(*summary));
+  }
+  detail::SortSummaries(sessions);
+  if (!sessions.empty()) return sessions.front().path;
+  return std::nullopt;
 }
 
 Result<ResolvedSessionPath> ResolveSessionPath(std::string_view arg,
@@ -1965,36 +1815,27 @@ Result<ResolvedSessionPath> ResolveSessionPath(std::string_view arg,
     std::error_code ec;
     if (arg.ends_with(".jsonl") && std::filesystem::is_regular_file(norm, ec) &&
         !ec) {
-      if (auto hdr = detail::ReadSessionHeaderOnly(norm)) {
-        return ResolvedSessionPath{
-            .kind = ResolvedSessionPath::Kind::kPath,
-            .path = norm,
-            .session_id = hdr->id,
-            .cwd = hdr->cwd.empty() ? eff_cwd : hdr->cwd,
-        };
-      }
+      PIKE_ASSIGN_OR_RETURN(auto hdr, detail::ReadSessionHeaderOnly(norm));
+      return ResolvedSessionPath{
+          .kind = ResolvedSessionPath::Kind::kPath,
+          .path = norm,
+          .session_id = hdr.id,
+          .cwd = hdr.cwd.empty() ? eff_cwd : hdr.cwd,
+      };
     }
     return ResolvedSessionPath{.kind = ResolvedSessionPath::Kind::kNotFound};
   }
-  if (auto local = ListPersistedSessions(session_dir, eff_cwd)) {
-    if (auto m = store_detail::MatchSummaryInList(
-            *local, arg, ResolvedSessionPath::Kind::kLocal)) {
-      return *m;
-    }
-  }
-  if (auto all = ListAllPersistedSessions(session_dir)) {
-    if (auto m = store_detail::MatchSummaryInList(
-            *all, arg, ResolvedSessionPath::Kind::kGlobal)) {
-      return *m;
-    }
-  }
+  PIKE_ASSIGN_OR_RETURN(auto match,
+                        ResolveSessionId(arg, eff_cwd, session_dir, true));
+  if (match) return std::move(*match);
   return ResolvedSessionPath{.kind = ResolvedSessionPath::Kind::kNotFound};
 }
 
 Result<std::string> ExportSessionToJsonl(std::string_view session_arg,
                                          std::string_view output_path,
                                          std::string_view cwd,
-                                         std::string_view session_dir) {
+                                         std::string_view session_dir,
+                                         SessionDiagnostics* diagnostics) {
   if (session_arg.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "session export requires a session id or path");
@@ -2013,8 +1854,24 @@ Result<std::string> ExportSessionToJsonl(std::string_view session_arg,
     }
     source_path = std::move(resolved.path);
   }
-  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap, JsonlSessionStore::ParseJsonlFile(
-                                                  source_path, eff_cwd));
+  auto parsed = JsonlSessionStore::ParseJsonlFile(source_path, eff_cwd);
+  if (!parsed) {
+    if (parsed.error().code != ErrorCode::kParseError)
+      return std::unexpected(parsed.error());
+    // Preserve the evidence, including unreadable lines, without replaying it.
+    PIKE_ASSIGN_OR_RETURN(auto bytes, detail::ReadSessionBytes(source_path));
+    const auto header = detail::ReadSessionHeaderOnly(source_path);
+    const auto target = detail::SessionExportPath(
+        eff_cwd, output_path, header ? header->id : "damaged");
+    PIKE_TRY(detail::WriteExclusiveFile(target, bytes, "export file"));
+    if (diagnostics)
+      diagnostics->push_back(parsed.error().message +
+                             ". Exported original bytes for inspection");
+    return target;
+  }
+  const auto& snap = *parsed;
+  if (diagnostics && !snap.tail_diagnostic.empty())
+    diagnostics->push_back(snap.tail_diagnostic);
   return JsonlSessionStore::ExportToJsonlFile(
       snap.header, snap.records, eff_cwd, output_path, source_path);
 }
@@ -2031,7 +1888,8 @@ Result<void> DeletePersistedSession(std::string_view session_path_or_id,
 
 Result<void> RenamePersistedSession(std::string_view session_path_or_id,
                                     std::string_view new_name,
-                                    std::string_view session_dir) {
+                                    std::string_view session_dir,
+                                    SessionDiagnostics* diagnostics) {
   if (session_path_or_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
@@ -2041,12 +1899,13 @@ Result<void> RenamePersistedSession(std::string_view session_path_or_id,
   }
   PIKE_ASSIGN_OR_RETURN(auto opened, store_detail::OpenStoreForResolvedSession(
                                          session_path_or_id, session_dir));
-  return opened.first.RenameSession(opened.second, new_name);
+  return opened.first.RenameSession(opened.second, new_name, diagnostics);
 }
 
 Result<std::vector<SessionSearchHit>> SearchPersistedSessions(
     std::string_view query, bool all_workspaces, std::size_t limit,
-    std::string_view cwd, std::string_view session_dir) {
+    std::string_view cwd, std::string_view session_dir,
+    SessionDiagnostics* diagnostics) {
   if (query.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "search query must not be empty");
   }
@@ -2064,18 +1923,15 @@ Result<std::vector<SessionSearchHit>> SearchPersistedSessions(
       const std::string ws_filter =
           (!all_workspaces && (!explicit_dir || !cwd.empty())) ? eff_cwd
                                                                : std::string{};
-      return store.SearchSessions(query, ws_filter, limit);
+      return store.SearchSessions(query, ws_filter, limit, diagnostics);
     }
   }
 
   PIKE_ASSIGN_OR_RETURN(std::string root, DefaultSessionsRootDir());
   std::vector<SessionSnapshot> snapshots;
-  for (const std::string& subdir : store_detail::ListSessionSubdirs(root)) {
-    for (const std::string& path : store_detail::ListJsonlFilesInDir(subdir)) {
-      if (auto snap = detail::ParseSnapshotFromJsonlFile(path, {})) {
-        snapshots.push_back(std::move(*snap));
-      }
-    }
+  for (const std::string& subdir :
+       store_detail::ListSessionSubdirs(root, diagnostics)) {
+    store_detail::CollectSearchResults(snapshots, subdir, {}, {}, diagnostics);
   }
   return detail::SearchSessionSnapshots(snapshots, query, limit);
 }
@@ -2305,8 +2161,10 @@ using ForkLabelMap =
   };
   const std::string file_path =
       target_store.BuildSessionFilePath(out_header.id, out_header.timestamp);
-  PIKE_TRY(store_detail::WriteNewFileExclusive(
-      file_path, store_detail::SerializeSnapshotBody(out_header, out_records)));
+  PIKE_ASSIGN_OR_RETURN(auto writer, target_store.ReserveNew(new_id));
+  PIKE_ASSIGN_OR_RETURN(
+      auto body, store_detail::SerializeSnapshotBody(out_header, out_records));
+  PIKE_TRY(writer.Publish(file_path, body));
 
   return ForkSnapshotResult{
       .session_id = std::move(new_id),
@@ -2406,9 +2264,12 @@ Result<ForkSnapshotResult> ForkPersistedSessionSnapshot(
       HydrateStoredRecords(std::move(snap.records));
   const std::string default_dir =
       std::filesystem::path{resolved_path}.parent_path().string();
-  return ForkSnapshotFromEntries(snap.header, resolved_path, eff_cwd,
-                                 default_dir, entries,
-                                 snap.summary.active_record_id, request);
+  PIKE_ASSIGN_OR_RETURN(
+      auto result,
+      ForkSnapshotFromEntries(snap.header, resolved_path, eff_cwd, default_dir,
+                              entries, snap.summary.active_record_id, request));
+  result.source_notice = std::move(snap.tail_diagnostic);
+  return result;
 }
 
 }  // namespace pike::session
