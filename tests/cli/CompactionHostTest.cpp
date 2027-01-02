@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace {
+namespace compaction_host_test {
 
 using namespace pike;
 using namespace pike::test;
@@ -133,4 +133,4 @@ TEST_CASE("Compaction: only an explicit overflow code authorizes recovery") {
   }
 }
 
-}  // namespace
+}  // namespace compaction_host_test
