@@ -52,7 +52,11 @@ struct OffloadPool::Impl {
   bool stopping{false};
   std::deque<PendingJob> pending{};
   std::vector<std::move_only_function<void()>> completed{};
-  std::vector<std::thread> workers{};
+  struct Worker {
+    std::shared_ptr<detail::OffloadJobTicket> running{};
+    std::thread thread{};
+  };
+  std::vector<Worker> workers{};
 
   // Accessed exclusively on the EventLoop thread when `inline_mode` is true.
   std::deque<PendingJob> inline_pending{};
@@ -60,8 +64,7 @@ struct OffloadPool::Impl {
   explicit Impl(EventLoop& loop_ref, UniqueFd efd, bool is_inline) noexcept
       : loop(loop_ref), event_fd(std::move(efd)), inline_mode(is_inline) {}
 
-  ~Impl() { Shutdown(); }
-
+  ~Impl() = default;
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
@@ -90,7 +93,7 @@ struct OffloadPool::Impl {
     }
   }
 
-  void WorkerLoop() {
+  void WorkerLoop(std::size_t index) {
     while (true) {
       PendingJob job;
       {
@@ -101,6 +104,7 @@ struct OffloadPool::Impl {
         }
         job = std::move(pending.front());
         pending.pop_front();
+        workers[index].running = job.ticket;
       }
 
       if (!job.ticket ||
@@ -110,17 +114,13 @@ struct OffloadPool::Impl {
         }
       }
 
-      bool should_signal = false;
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!stopping && job.complete_on_loop &&
-            (!job.ticket ||
-             !job.ticket->abandoned.load(std::memory_order_acquire))) {
-          completed.push_back(std::move(job.complete_on_loop));
-          should_signal = true;
-        }
-      }
-      if (should_signal) {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (stopping) return;
+      workers[index].running.reset();
+      if (job.complete_on_loop &&
+          (!job.ticket ||
+           !job.ticket->abandoned.load(std::memory_order_acquire))) {
+        completed.push_back(std::move(job.complete_on_loop));
         SignalEventFd();
       }
     }
@@ -169,12 +169,19 @@ struct OffloadPool::Impl {
       std::lock_guard<std::mutex> lock(mutex);
       stopping = true;
       pending.clear();
+      // A cancelled read can still be inside open(). Its closure owns its
+      // inputs and exits without publishing once it sees stopping.
+      for (auto& worker : workers) {
+        const auto& job = worker.running;
+        if (job && job->owns_inputs &&
+            job->abandoned.load(std::memory_order_acquire)) {
+          worker.thread.detach();
+        }
+      }
     }
     cv.notify_all();
-    for (std::thread& worker : workers) {
-      if (worker.joinable()) {
-        worker.join();
-      }
+    for (auto& worker : workers) {
+      if (worker.thread.joinable()) worker.thread.join();
     }
     workers.clear();
     {
@@ -186,10 +193,10 @@ struct OffloadPool::Impl {
   }
 };
 
-OffloadPool::OffloadPool(PassKey, std::unique_ptr<Impl> impl) noexcept
+OffloadPool::OffloadPool(PassKey, std::shared_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
-OffloadPool::~OffloadPool() = default;
+OffloadPool::~OffloadPool() { impl_->Shutdown(); }
 
 Result<std::unique_ptr<OffloadPool>> OffloadPool::Create(
     EventLoop& loop, std::size_t num_threads) {
@@ -202,7 +209,7 @@ Result<std::unique_ptr<OffloadPool>> OffloadPool::Create(
 
   const int raw_efd = efd.Get();
   const bool is_inline = (num_threads == 0);
-  auto impl = std::make_unique<Impl>(loop, std::move(efd), is_inline);
+  auto impl = std::make_shared<Impl>(loop, std::move(efd), is_inline);
   Impl* raw_impl = impl.get();
 
   const Status reg = loop.RegisterFd(
@@ -221,9 +228,10 @@ Result<std::unique_ptr<OffloadPool>> OffloadPool::Create(
     sigset_t prev_mask{};
     const bool mask_swapped =
         (::pthread_sigmask(SIG_SETMASK, &worker_mask, &prev_mask) == 0);
-    impl->workers.reserve(num_threads);
+    impl->workers.resize(num_threads);
     for (std::size_t i = 0; i < num_threads; ++i) {
-      impl->workers.emplace_back([raw_impl]() { raw_impl->WorkerLoop(); });
+      impl->workers[i].thread =
+          std::thread{[impl, i]() { impl->WorkerLoop(i); }};
     }
     if (mask_swapped) {
       (void)::pthread_sigmask(SIG_SETMASK, &prev_mask, nullptr);

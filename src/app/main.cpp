@@ -88,18 +88,12 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
 }
 
 int DispatchTui(pike::cli::CliPlan& plan) {
-  auto built = pike::cli::BuildPrintInput(plan.prompt_parts, {});
-  if (!built.has_value()) {
-    pike::frontend::PrintDiagnostic(built.error().Format());
-    return 2;
-  }
   return pike::tui::RunTui(pike::tui::TuiOptions{
       .runtime = std::move(plan.runtime),
       .tui_mode = std::move(plan.tui_mode),
       .use_theme = std::move(plan.use_theme),
       .open_resume_picker = plan.open_resume_picker,
-      .initial_messages = std::move(built->prompts),
-      .initial_attachments = std::move(built->initial_attachments),
+      .initial_positionals = std::move(plan.prompt_parts),
       .verbose = plan.verbose,
   });
 }

@@ -24,6 +24,8 @@ struct TuiOptions {
   bool open_resume_picker{false};
   // Prompt text prefilled into the editor when the TUI opens.
   std::string initial_prompt{};
+  // Expand CLI @file arguments after the interactive loop is live.
+  std::vector<std::string> initial_positionals{};
   // Initial prompt messages auto-submitted in order once the TUI starts
   // (populated from CLI positional and expanded `@file` arguments).
   std::vector<std::string> initial_messages{};

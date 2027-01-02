@@ -1,7 +1,5 @@
 #include "pike/cli/HostProtocol.hpp"
 
-#include "CliUtils.hpp"
-#include "StdoutLineWriter.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelMessage.hpp"
@@ -19,7 +17,6 @@
 #include "pike/support/LifetimeGuard.hpp"
 #include "pike/support/MediaBlobStore.hpp"
 #include "pike/support/Overloaded.hpp"
-#include "pike/support/PipeFramer.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/Version.hpp"
@@ -28,28 +25,17 @@
 #include "pike/tools/McpHost.hpp"
 
 #include <algorithm>
-#include <array>
-#include <cerrno>
-#include <chrono>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <cstdio>
-#include <cstring>
-#include <fcntl.h>
 #include <functional>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/epoll.h>
-#include <sys/stat.h>
 #include <tuple>
 #include <type_traits>
-#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -1702,7 +1688,8 @@ struct HostSessionEndpoint::Impl {
     if (channel.Snapshot().status == pike::session::SessionStatus::kRunning) {
       return false;
     }
-    return pending_user_bash.empty() && pending_compacts.empty();
+    return pending_submissions == 0 && pending_user_bash.empty() &&
+           pending_compacts.empty();
   }
 
   void NotifyIfIdle() {
@@ -2403,29 +2390,55 @@ struct HostSessionEndpoint::Impl {
           return;
         }
       }
-      const bool was_running =
+      struct Admission {
+        bool was_running{false};
+        bool flush_after_reply{false};
+      };
+      auto admission = std::make_shared<Admission>();
+      admission->was_running =
           channel.Snapshot().status == pike::session::SessionStatus::kRunning;
-      const auto st = channel.Submit(
-          pike::session::SessionCommand{pike::session::SubmitPrompt{
+      ++pending_submissions;
+      channel.SubmitPromptAsync(
+          pike::session::SubmitPrompt{
               .prompt = std::move(p.prompt),
               .attachments = std::move(p.attachments),
               .invoked_skills = std::move(p.invoked_skills),
               .delivery = delivery,
               .reject_if_busy =
                   (cmd == "submit_prompt") ? p.reject_if_busy : false,
-          }});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      const auto& snap = channel.Snapshot();
-      SendOk(env.id, cmd, [&](pike::json::Writer& w) {
-        w.Field("queued", was_running);
-        if (!was_running && !snap.active_turn_id.empty()) {
-          w.Field("turn_id", snap.active_turn_id);
-        }
-      });
+          },
+          [weak, id = env.id, command = std::string{cmd},
+           admission](pike::Status st) {
+            auto* self = weak.Get();
+            if (!self) return;
+            if (!st) {
+              self->SendError(id, command, st.error());
+            } else {
+              const auto& snap = self->channel.Snapshot();
+              self->SendOk(id, command, [&](pike::json::Writer& w) {
+                w.Field("queued", admission->was_running);
+                if (!admission->was_running && !snap.active_turn_id.empty()) {
+                  w.Field("turn_id", snap.active_turn_id);
+                }
+              });
+            }
+            if (!weak.Alive()) return;
+            if (admission->flush_after_reply) {
+              self->defer_async_emits = false;
+              self->FlushDeferredEmits();
+              if (!weak.Alive()) return;
+            }
+            --self->pending_submissions;
+            self->NotifyIfIdle();
+          },
+          [weak, admission]() {
+            if (auto* self = weak.Get()) {
+              admission->was_running = self->channel.Snapshot().status ==
+                                       pike::session::SessionStatus::kRunning;
+              admission->flush_after_reply =
+                  !std::exchange(self->defer_async_emits, true);
+            }
+          });
       return;
     }
 
@@ -3473,6 +3486,7 @@ struct HostSessionEndpoint::Impl {
       pike::frontend::HistoryProjection::kFull};
   std::uint64_t next_host_request_seq{0};
   std::uint64_t next_async_seq{0};
+  std::size_t pending_submissions{0};
   std::vector<PendingAsyncRequest> pending_user_bash{};
   std::vector<PendingAsyncRequest> pending_compacts{};
   std::unordered_map<std::string, std::shared_ptr<PendingHostRequest>>
@@ -3515,249 +3529,6 @@ void HostSessionEndpoint::SetOnIdle(std::function<void()> cb) {
 
 void HostSessionEndpoint::SetForkSessionHandler(ForkSessionFn handler) {
   impl_->fork_session_handler = std::move(handler);
-}
-
-// ---- `pike --mode host` stdio runner ----
-
-namespace host_detail {
-
-class StdioHostRunner {
- public:
-  explicit StdioHostRunner(pike::frontend::SessionChannel& ch)
-      : channel_(ch),
-        loop_(ch.Loop()),
-        done_op_(loop_.CreateOp()),
-        writer_(
-            loop_, STDOUT_FILENO,
-            [this]() {
-              if (stdin_eof_ && endpoint_ && endpoint_->IsIdle()) {
-                loop_.Complete(done_op_);
-              }
-            },
-            [this](std::string_view msg) {
-              write_failed_ = true;
-              detail::EmitErr("Error: failed to write stdout: " +
-                              std::string{msg});
-              if (endpoint_) endpoint_->RequestShutdown();
-              loop_.Complete(done_op_);
-            }),
-        endpoint_(std::make_unique<HostSessionEndpoint>(
-            channel_, [this](std::string_view line) {
-              if (!write_failed_) writer_.WriteLine(line);
-            })) {
-    endpoint_->SetOnIdle([this]() {
-      if (stdin_eof_ && !writer_.HasPending()) {
-        loop_.Complete(done_op_);
-      }
-    });
-  }
-
-  ~StdioHostRunner() {
-    if (stdin_registered_) {
-      (void)loop_.RemoveFd(STDIN_FILENO);
-      stdin_registered_ = false;
-    }
-    endpoint_.reset();
-  }
-  StdioHostRunner(const StdioHostRunner&) = delete;
-  StdioHostRunner& operator=(const StdioHostRunner&) = delete;
-  StdioHostRunner(StdioHostRunner&&) = delete;
-  StdioHostRunner& operator=(StdioHostRunner&&) = delete;
-
-  [[nodiscard]] HostSessionEndpoint* Endpoint() noexcept {
-    return endpoint_.get();
-  }
-
-  int Run() {
-    if (writer_.Failed()) {
-      detail::EmitErr("Error: failed to initialize stdout: " +
-                      writer_.InitError());
-      return 1;
-    }
-    if (!SetupStdin()) {
-      return 1;
-    }
-    if (!stdin_registered_) {
-      ScheduleBufferedStdin();
-    }
-    if (!loop_.IsComplete(done_op_)) {
-      (void)loop_.RunUntil(done_op_,
-                           pike::EventLoop::Now() + std::chrono::hours{24});
-    }
-    return write_failed_ ? 1 : 0;
-  }
-
- private:
-  void FlushTrailing() {
-    std::string_view pending = stdin_framer_.PendingInboundView();
-    if (!pending.empty() && pending.back() == '\r') pending.remove_suffix(1);
-    if (!pending.empty()) {
-      const std::string line{pending};
-      stdin_framer_.ClearInbound();
-      if (!write_failed_) endpoint_->HandleLine(line);
-    }
-  }
-
-  void OnStdinEof() {
-    if (stdin_eof_) return;
-    stdin_eof_ = true;
-    if (stdin_registered_) {
-      (void)loop_.RemoveFd(STDIN_FILENO);
-      stdin_registered_ = false;
-    }
-    endpoint_->RequestShutdown();
-    if (endpoint_->IsIdle() && !writer_.HasPending()) {
-      loop_.Complete(done_op_);
-    }
-  }
-
-  void PumpStdin() {
-    std::array<char, 16384> buf{};
-    for (;;) {
-      const ssize_t n = ::read(STDIN_FILENO, buf.data(), buf.size());
-      if (n > 0) {
-        const auto st = stdin_framer_.Feed(
-            std::string_view{buf.data(), static_cast<std::size_t>(n)},
-            [this](std::string_view line) {
-              if (!write_failed_) endpoint_->HandleLine(line);
-            });
-        if (!st.has_value()) {
-          write_failed_ = true;
-          detail::EmitErr("Error: stdin framing failed: " + st.error().message);
-          endpoint_->RequestShutdown();
-          loop_.Complete(done_op_);
-          return;
-        }
-        if (write_failed_) return;
-        continue;
-      }
-      if (n == 0) {
-        FlushTrailing();
-        OnStdinEof();
-        return;
-      }
-      if (errno == EINTR) continue;
-      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-      OnStdinEof();
-      return;
-    }
-  }
-
-  bool SetupStdin() {
-    struct stat stdin_st{};
-    if (::fstat(STDIN_FILENO, &stdin_st) != 0) {
-      detail::EmitErr(std::string{"Error: fstat(stdin) failed: "} +
-                      std::strerror(errno));
-      return false;
-    }
-    if (S_ISREG(stdin_st.st_mode)) return true;
-    if (const auto nb = detail::EnableNonBlockingFd(STDIN_FILENO, "stdin");
-        !nb.has_value()) {
-      detail::EmitErr("Error: failed to initialize stdin: " +
-                      nb.error().message);
-      return false;
-    }
-    const auto reg = loop_.RegisterFd(
-        STDIN_FILENO, EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR,
-        [this](std::uint32_t ev) {
-          if ((ev & EPOLLIN) != 0U) {
-            PumpStdin();
-            if (stdin_eof_ || write_failed_) return;
-          }
-          if ((ev & (EPOLLHUP | EPOLLRDHUP | EPOLLERR)) != 0U) {
-            OnStdinEof();
-          }
-        });
-    if (reg.has_value()) {
-      stdin_registered_ = true;
-      return true;
-    }
-    if (reg.error().sys_or_http_code == EPERM) return true;
-    detail::EmitErr("Error: failed to monitor stdin: " + reg.error().message);
-    return false;
-  }
-
-  void ScheduleBufferedStdin() {
-    if (auto all = detail::ReadAllFromFd(STDIN_FILENO, "stdin");
-        all.has_value()) {
-      buffered_stdin_ = std::move(*all);
-    } else {
-      detail::EmitErr("Error: " + all.error().message);
-      write_failed_ = true;
-    }
-    (void)loop_.ScheduleTimer(pike::EventLoop::Now(), [this]() {
-      if (!write_failed_) {
-        (void)stdin_framer_.Feed(buffered_stdin_,
-                                 [this](std::string_view line) {
-                                   if (!write_failed_) {
-                                     endpoint_->HandleLine(line);
-                                   }
-                                 });
-        FlushTrailing();
-        OnStdinEof();
-      } else {
-        loop_.Complete(done_op_);
-      }
-    });
-  }
-
-  pike::frontend::SessionChannel& channel_;
-  pike::EventLoop& loop_;
-  pike::OpId done_op_{0};
-  bool stdin_eof_{false};
-  bool write_failed_{false};
-  bool stdin_registered_{false};
-  std::string buffered_stdin_{};
-  pike::PipeFramer stdin_framer_{pike::PipeFramerLimits{
-      .max_inbound_line_bytes = std::numeric_limits<std::size_t>::max(),
-      .max_outbound_bytes = std::numeric_limits<std::size_t>::max(),
-      .skip_empty_lines = true,
-  }};
-  detail::StdoutLineWriter writer_;
-  std::unique_ptr<HostSessionEndpoint> endpoint_;
-};
-
-}  // namespace host_detail
-
-int RunHostMode(const HostOptions& options) {
-  detail::IgnoreSigpipe();
-
-  struct AuthRouter {
-    HostSessionEndpoint* endpoint{nullptr};
-  };
-  auto router = std::make_shared<AuthRouter>();
-  pike::tools::McpAuthRefreshCallback auth_cb =
-      [router](const pike::tools::McpAuthRefreshRequest& req,
-               std::move_only_function<void(
-                   pike::Result<pike::tools::McpAuthRefreshResponse>)>
-                   cb) -> pike::AsyncOp {
-    if (router->endpoint == nullptr) {
-      if (cb) {
-        cb(pike::Fail(pike::ErrorCode::kCancelled,
-                      "host endpoint not initialized"));
-      }
-      return {};
-    }
-    return router->endpoint->RequestMcpAuthRefresh(req, std::move(cb));
-  };
-
-  pike::frontend::SessionChannel::Options open_opts{
-      .spec = options.spec,
-      .async_mcp_startup = true,
-      .strict_mcp_config = true,
-      .prepare_exec_catalog = false,
-      .on_mcp_auth_refresh = std::move(auth_cb),
-  };
-  auto ch_res = pike::frontend::SessionChannel::Open(std::move(open_opts));
-  if (!ch_res.has_value()) {
-    detail::EmitErr(pike::FormatError(ch_res.error()));
-    return 2;
-  }
-  host_detail::StdioHostRunner runner{**ch_res};
-  router->endpoint = runner.Endpoint();
-  const int rc = runner.Run();
-  router->endpoint = nullptr;
-  return rc;
 }
 
 }  // namespace pike::cli

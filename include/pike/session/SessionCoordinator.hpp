@@ -307,6 +307,15 @@ class SessionCoordinator {
   // prompts fail with ErrorCode::kBusy.
   [[nodiscard]] pike::Result<void> Submit(const SessionCommand& command);
 
+  // Completes once the prompt has been admitted, queued or rejected. The
+  // callback may run inline for text. An interrupt cancels pending submissions.
+  // For deferred prompts only, before_admission brackets synchronous patches
+  // with on_complete. Failed preparation and cancellation skip the hook.
+  void SubmitPromptAsync(SubmitPrompt command,
+                         std::move_only_function<void(Status)> on_complete,
+                         std::move_only_function<void()> before_admission = {});
+  [[nodiscard]] bool HasPendingSubmission() const noexcept;
+
   // True while a Prompt Run, UserBash subprocess, or manual compaction is in
   // flight on the reactor.
   [[nodiscard]] bool HasActiveWork() const noexcept;

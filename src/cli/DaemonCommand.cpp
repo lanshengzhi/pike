@@ -19,6 +19,7 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/LifetimeGuard.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/PipeFramer.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -984,6 +985,7 @@ struct DaemonServer::Impl {
     clients.clear();
     CancelAllPendingProbes();
     sessions.clear();
+    generate_pool.reset();
     shared_model_runtime.reset();
     shared_http.reset();
     if (socket_bound) {
@@ -1201,8 +1203,9 @@ struct DaemonServer::Impl {
       sess.active_run.reset();
       sess.attached_client_id.reset();
       TouchSession(sess);
-      if (sess.channel->Snapshot().status ==
-          pike::session::SessionStatus::kRunning) {
+      if (sess.channel->HasPendingSubmission() ||
+          sess.channel->Snapshot().status ==
+              pike::session::SessionStatus::kRunning) {
         (void)sess.channel->Submit(pike::session::SessionCommand{
             pike::session::InterruptRun{.clear_user_queue = true}});
         if (!weak.Alive()) return;
@@ -1695,7 +1698,6 @@ struct DaemonServer::Impl {
   }
 
   void SubmitNextBatchPrompt(const std::string& key) {
-    const auto weak = lifetime.Weak();
     const auto it = sessions.find(key);
     if (it == sessions.end()) return;
     ResidentSession& sess = *it->second;
@@ -1705,28 +1707,36 @@ struct DaemonServer::Impl {
     }
     const std::string prompt =
         sess.active_run->prompts[sess.active_run->next_prompt_index++];
-    const auto submitted = sess.channel->Submit(pike::session::SessionCommand{
-        pike::session::SubmitPrompt{.prompt = prompt, .reject_if_busy = true}});
-    if (!weak.Alive()) return;
-    if (!submitted.has_value()) {
-      const auto it2 = sessions.find(key);
-      if (it2 == sessions.end()) return;
-      auto& active = it2->second->active_run;
-      if (!active.has_value()) return;
-      PendingRun run = std::move(*active);
-      active.reset();
-      it2->second->attached_client_id.reset();
-      TouchSession(*it2->second);
-      SendLine(run.client_id,
-               daemon_detail::MakeErrorResponse(run.request_id, "daemon_run",
-                                                submitted.error().Format()));
-      if (!weak.Alive()) return;
-      if (run.close_after_run) {
-        EraseSession(key);
-        if (!weak.Alive()) return;
-      }
-      ScheduleIdleSweep();
-    }
+    SubmitBatchPrompt(sess, key, {.prompt = prompt, .reject_if_busy = true});
+  }
+
+  void SubmitBatchPrompt(ResidentSession& sess, const std::string& key,
+                         pike::session::SubmitPrompt prompt) {
+    if (!sess.active_run) return;
+    const auto weak = lifetime.Weak();
+    const auto cid = sess.active_run->client_id;
+    sess.channel->SubmitPromptAsync(
+        std::move(prompt), [weak, key, cid](pike::Status submitted) {
+          auto* self = weak.Get();
+          if (!self || submitted) return;
+          const auto it = self->sessions.find(key);
+          if (it == self->sessions.end()) return;
+          auto& active = it->second->active_run;
+          if (!active || active->client_id != cid) return;
+          PendingRun run = std::move(*active);
+          active.reset();
+          it->second->attached_client_id.reset();
+          self->TouchSession(*it->second);
+          self->SendLine(cid, daemon_detail::MakeErrorResponse(
+                                  run.request_id, "daemon_run",
+                                  submitted.error().Format()));
+          if (!weak.Alive()) return;
+          if (run.close_after_run) {
+            self->EraseSession(key);
+            if (!weak.Alive()) return;
+          }
+          self->ScheduleIdleSweep();
+        });
   }
 
   void OnSessionEvent(const std::string& key,
@@ -2090,27 +2100,10 @@ struct DaemonServer::Impl {
         .warnings = std::move(warnings),
     };
     ScheduleIdleSweep();
-    const auto submitted = sess.channel->Submit(pike::session::SessionCommand{
-        pike::session::SubmitPrompt{.prompt = first_prompt,
-                                    .attachments = req.attachments,
-                                    .reject_if_busy = true}});
-    if (!weak.Alive()) return;
-    if (!submitted.has_value()) {
-      if (const auto post_sit = sessions.find(key);
-          post_sit != sessions.end()) {
-        post_sit->second->active_run.reset();
-        post_sit->second->attached_client_id.reset();
-        if (ephemeral) {
-          EraseSession(key);
-          if (!weak.Alive()) return;
-        } else {
-          TouchSession(*post_sit->second);
-        }
-      }
-      ScheduleIdleSweep();
-      SendLine(cid, daemon_detail::MakeErrorResponse(
-                        req.id, "daemon_run", submitted.error().Format()));
-    }
+    SubmitBatchPrompt(sess, key,
+                      {.prompt = first_prompt,
+                       .attachments = req.attachments,
+                       .reject_if_busy = true});
   }
 
   void HandleDaemonAttach(std::uint64_t cid,
@@ -2690,6 +2683,14 @@ struct DaemonServer::Impl {
       return;
     }
 
+    if (!req.attachments.empty() && !generate_pool) {
+      auto pool = pike::OffloadPool::Create(loop);
+      if (!pool) {
+        send_redacted_err(pool.error());
+        return;
+      }
+      generate_pool = std::move(*pool);
+    }
     GenerateTextRequest gen_req{
         .model = req.model,
         .thinking = req.thinking,
@@ -2709,6 +2710,7 @@ struct DaemonServer::Impl {
         .allow_env_mock = true,
         .shared_runtime = shared_model_runtime.get(),
         .shared_http_client = shared_http.get(),
+        .shared_offload_pool = generate_pool.get(),
     };
 
     const std::uint64_t op_id = ++next_probe_op_id;
@@ -2788,6 +2790,7 @@ struct DaemonServer::Impl {
   // shared_model_runtime -> shared_http.
   std::unique_ptr<pike::HttpClient> shared_http{};
   std::unique_ptr<pike::ai::ModelRuntime> shared_model_runtime{};
+  std::unique_ptr<pike::OffloadPool> generate_pool{};
   std::unordered_map<std::string, std::unique_ptr<ResidentSession>> sessions{};
   std::unordered_map<std::uint64_t, PendingProbeOp> pending_probes{};
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientConn>> clients{};

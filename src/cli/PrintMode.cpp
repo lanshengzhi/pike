@@ -3,21 +3,17 @@
 #include "CliUtils.hpp"
 #include "StdoutLineWriter.hpp"
 #include "pike/cli/HostProtocol.hpp"
-#include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/frontend/SessionSpec.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/session/SessionCommand.hpp"
-#include "pike/support/FileUtils.hpp"
-#include "pike/support/ImageUtils.hpp"
-#include "pike/support/MediaBlobStore.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/PipeFramer.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
-#include "pike/support/Utf8.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -28,7 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <filesystem>
+#include <optional>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -44,10 +40,6 @@
 
 namespace pike::cli {
 namespace print_detail {
-
-void AppendLineBreak(std::string& text) {
-  if (!text.empty() && text.back() != '\n') text.push_back('\n');
-}
 
 void PrintHookMessages(const pike::session::HookCompleted& hook) {
   for (const auto& entry : hook.entries) {
@@ -76,23 +68,28 @@ int RunPrintPromptBatch(pike::frontend::SessionChannel& channel,
     if (i == 0 && !options.initial_attachments.empty()) {
       cmd.attachments = options.initial_attachments;
     }
-    if (const auto admitted =
-            channel.Submit(pike::session::SessionCommand{std::move(cmd)});
-        !admitted) {
-      channel.Loop().Complete(run_done_op);
-      run_done_op = 0;
-      detail::EmitErr(pike::FormatError(admitted.error()));
-      return 1;
-    }
-    if (!current.finished) {
+    std::optional<pike::Error> admission_error;
+    channel.SubmitPromptAsync(std::move(cmd), [&](pike::Status admitted) {
+      if (!admitted) {
+        admission_error = std::move(admitted.error());
+        channel.Loop().Complete(run_done_op);
+      }
+    });
+    if (!current.finished && !admission_error) {
       if (const auto pumped = channel.Loop().RunUntil(
               run_done_op, pike::EventLoop::Now() + std::chrono::hours{24});
           !pumped) {
+        (void)channel.Submit(
+            pike::session::InterruptRun{.clear_user_queue = true});
         detail::EmitErr(pike::FormatError(pumped.error()));
         return 1;
       }
     }
     run_done_op = 0;
+    if (admission_error) {
+      detail::EmitErr(pike::FormatError(*admission_error));
+      return 1;
+    }
     if (!current.finished) {
       detail::EmitErr(
           "Error[Internal]: prompt run finished without RunFinished");
@@ -128,83 +125,32 @@ Result<std::string> ReadPipedStdin() {
 
 Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
                                      std::string_view stdin_content) {
-  std::vector<std::string> messages, file_paths;
-  for (const auto& pos : positionals) {
-    if (!pike::HasNonWhitespace(pos)) continue;
-    if (pos.front() == '@') {
-      if (pos.size() == 1) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "empty @file argument; expected @path");
-      }
-      file_paths.push_back(pos.substr(1));
-    } else {
-      messages.push_back(pos);
+  if (!pike::frontend::HasFileArguments(positionals)) {
+    return pike::frontend::BuildPromptInput(positionals, stdin_content, {});
+  }
+  pike::EventLoop loop;
+  PIKE_ASSIGN_OR_RETURN(auto pool, pike::OffloadPool::Create(loop, 1));
+  std::optional<Result<BuiltPrompts>> built;
+  auto load =
+      [args = std::vector<std::string>{positionals.begin(), positionals.end()},
+       input = std::string{stdin_content}] {
+        return pike::frontend::BuildPromptInput(args, input, {});
+      };
+  auto op = pike::StartTask(
+      loop, pool->RunOwned(std::move(load), {}),
+      [&](Result<BuiltPrompts> result) { built = std::move(result); });
+  if (!built) {
+    auto wait =
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::hours{24});
+    if (!wait) {
+      op.Cancel();
+      return std::unexpected(wait.error());
     }
   }
-
-  BuiltPrompts built;
-  std::string first_prompt;
-  if (const auto s = pike::TrimAscii(stdin_content); !s.empty()) {
-    first_prompt.append(s);
-    print_detail::AppendLineBreak(first_prompt);
-  }
-
-  for (const auto& path : file_paths) {
-    const std::string resolved_path = pike::config::ResolvePath(path);
-    auto content = pike::ReadFileToString(resolved_path);
-    if (!content) {
-      return Fail(ErrorCode::kIoError, "cannot read @file '" + path +
-                                           "': " + content.error().message);
-    }
-    if (content->empty()) continue;
-    const auto bytes = std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(content->data()),
-        content->size());
-    if (const auto mime = pike::DetectSupportedMediaMimeType(bytes)) {
-      const std::string filename =
-          std::filesystem::path{resolved_path}.filename().string();
-      built.initial_attachments.push_back(pike::AttachmentInput{
-          .path = resolved_path,
-          .mime_type = mime,
-          .filename = filename.empty() ? path : filename,
-      });
-      if (*mime == "application/pdf") {
-        const auto pages = pike::EstimatePdfPageCount(bytes);
-        first_prompt += pike::StrCat(
-            {"<file name=\"", path, "\">",
-             pages ? pike::StrCat({"[PDF pages: ", std::to_string(*pages), "]"})
-                   : std::string{"[PDF attachment]"},
-             "</file>\n"});
-      } else {
-        const auto dims = pike::ParseImageDimensions(bytes, *mime);
-        first_prompt += pike::StrCat(
-            {"<file name=\"", path, "\">",
-             dims ? pike::StrCat(
-                        {"[Image dimensions: ", std::to_string(dims->width),
-                         "x", std::to_string(dims->height), "]"})
-                  : std::string{},
-             "</file>\n"});
-      }
-      continue;
-    }
-    first_prompt += pike::StrCat(
-        {"<file name=\"", path, "\">\n", pike::StripUtf8BomView(*content)});
-    print_detail::AppendLineBreak(first_prompt);
-    first_prompt += "</file>\n";
-  }
-
-  if (!messages.empty()) {
-    print_detail::AppendLineBreak(first_prompt);
-    first_prompt += messages.front();
-    built.prompts.push_back(std::move(first_prompt));
-    for (std::size_t i = 1; i < messages.size(); ++i) {
-      built.prompts.push_back(std::move(messages[i]));
-    }
-  } else if (pike::HasNonWhitespace(first_prompt) ||
-             !built.initial_attachments.empty()) {
-    built.prompts.push_back(std::move(first_prompt));
-  }
-  return built;
+  if (!built)
+    return Fail(ErrorCode::kInternal,
+                "prompt preparation ended without a result");
+  return std::move(*built);
 }
 
 int RunPrintMode(const PrintOptions& options) {

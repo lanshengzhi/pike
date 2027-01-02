@@ -18,6 +18,10 @@
 #include <tuple>
 #include <vector>
 
+namespace pike {
+class OffloadPool;
+}
+
 namespace pike::cli {
 
 // Optional native JSON Schema wire constraint for `daemon_generate_text` and
@@ -190,6 +194,8 @@ struct GenerateRuntimeOptions {
   // Optional shared HttpClient on `loop` for opening a runtime or running
   // ephemeral `investigate` mode.
   pike::HttpClient* shared_http_client{nullptr};
+  // A daemon shares its file workers across concurrent Generate requests.
+  pike::OffloadPool* shared_offload_pool{nullptr};
 };
 
 // Converts an internal `pike::Error` into a redacted `{ code, http_status?,

@@ -118,7 +118,9 @@ Projection controls snapshot size only. Patches can include full records even af
 
 Send `submit_prompt` with a `prompt` string, optional [attachments](#attachments) and `invoked_skills` names. For example, `{"type":"request","id":"p","command":"submit_prompt","params":{"prompt":"Explain this workspace","reject_if_busy":true}}` requests a fresh run. `reject_if_busy: true` rejects active work or an existing queue with `busy`.
 
-The response's `data.queued` reflects whether a Prompt Run was active at submission. A new `turn_id` can be absent from the response, including when a run finishes immediately. Use `prompt_admitted.turn_id` to track the run. Several model calls and tool batches can share that ID. Built-in [slash commands](#skills-and-slash-commands) can complete without starting a run.
+Pike prepares attachments before admitting a prompt. A slow file can delay its reply and later prompt replies. Queries and `interrupt_run` can finish meanwhile. `reject_if_busy` also checks pending submissions. An interrupt or `clear_queued_prompts` returns `cancelled` for each submission still awaiting admission. These requests have no Turn ID yet. The Prompt Queue rules below apply after admission.
+
+The response's `data.queued` reflects whether a Prompt Run was active at admission. A new `turn_id` can be absent from the response, including when a run finishes immediately. Use `prompt_admitted.turn_id` to track the run. Several model calls and tool batches can share that ID. Built-in [slash commands](#skills-and-slash-commands) can complete without starting a run.
 
 ### Streaming and completion
 

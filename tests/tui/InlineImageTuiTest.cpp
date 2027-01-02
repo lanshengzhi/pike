@@ -203,7 +203,7 @@ TEST_CASE(
     h.vt.SetNextPaste(
         {.kind = ClipboardPaste::Kind::kImage, .bytes = std::move(bmp_vec)});
     h.Type("\x16");
-    CHECK(h.vt.Contains("image/png"));
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("image/png"); }));
 
     h.SubmitAndWait("here is bmp", "received bmp");
     const std::string raw = h.vt.RawOutput();
@@ -221,6 +221,6 @@ TEST_CASE(
     h.vt.SetNextPaste(
         {.kind = ClipboardPaste::Kind::kImage, .bytes = std::move(big_vec)});
     h.Type("\x16");
-    CHECK(h.vt.Contains("2000x333"));
+    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("2000x333"); }));
   }
 }

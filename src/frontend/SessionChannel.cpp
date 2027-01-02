@@ -531,6 +531,18 @@ pike::Result<void> SessionChannel::Submit(
   return impl_->coordinator->Submit(command);
 }
 
+void SessionChannel::SubmitPromptAsync(
+    pike::session::SubmitPrompt command,
+    std::move_only_function<void(pike::Status)> on_complete,
+    std::move_only_function<void()> before_admission) {
+  impl_->coordinator->SubmitPromptAsync(
+      std::move(command), std::move(on_complete), std::move(before_admission));
+}
+
+bool SessionChannel::HasPendingSubmission() const noexcept {
+  return impl_->coordinator->HasPendingSubmission();
+}
+
 pike::Result<void> SessionChannel::EnsureFullHistoryLoaded() {
   if (impl_->coordinator == nullptr) {
     return pike::Ok();
