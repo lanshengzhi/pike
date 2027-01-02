@@ -1670,7 +1670,12 @@ void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
     SetPersistentStatus(ResultMessage(res.error()));
   } else {
     list = std::move(*res);
-    for (const auto& message : diagnostics) SetPersistentStatus(message);
+    for (const auto& message : diagnostics) {
+      AddNotice({.kind = TranscriptNotice::Kind::kError,
+                 .title = "Session directory",
+                 .body = message});
+    }
+    if (!diagnostics.empty()) SetPersistentStatus(diagnostics.front());
   }
   if (preserve_view && overlays_.ActiveKind() == OverlayKind::kSession) {
     overlays_.RefreshSession(std::move(list), all_dirs);

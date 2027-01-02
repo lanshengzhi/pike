@@ -210,6 +210,18 @@ ReadResources ProjectResources(
   };
 }
 
+void SyncRecoveryNotice(ReadResources& resources,
+                        const ConversationHistory& history) {
+  std::erase_if(resources.diagnostics,
+                [](const auto& d) { return d.scope == "session"; });
+  if (!history.recovery_notice().empty()) {
+    resources.diagnostics.push_back(
+        {.severity = pike::config::DiagnosticSeverity::kWarning,
+         .scope = "session",
+         .message = std::string{history.recovery_notice()}});
+  }
+}
+
 void SyncUnknownContextWindowDiagnostic(ReadResources& resources,
                                         const EffectiveSettings& settings) {
   std::erase_if(resources.diagnostics,
@@ -334,7 +346,6 @@ ReadModelBase BuildInitialReadModel(
   base.active_cursor = std::string{history.active_cursor()};
   base.lineage = ProjectLineage(history.LineageIds());
   base.records = ProjectRecords(history);
-  base.unsupported_record_count = history.unsupported_record_count();
   base.has_deferred_prefix = history.has_deferred_prefix();
   base.deferred_turn_ids = history.deferred_turn_ids();
   base.has_committed_genesis = prefix.HasGenesis();
@@ -357,12 +368,7 @@ ReadModelBase BuildInitialReadModel(
         std::make_move_iterator(hook_diags.end()));
   }
   SyncUnknownContextWindowDiagnostic(base.resources, now);
-  if (!history.recovery_notice().empty()) {
-    base.resources.diagnostics.push_back(
-        {.severity = pike::config::DiagnosticSeverity::kWarning,
-         .scope = "session",
-         .message = std::string{history.recovery_notice()} + " was trimmed"});
-  }
+  SyncRecoveryNotice(base.resources, history);
   base.execution_policy = config.execution_policy;
   const TurnTelemetryOptions tel_opts =
       ResolveTelemetryOptions(now, models, std::nullopt);
@@ -598,7 +604,7 @@ void SessionCoordinator::Impl::FinalizeUserBash(
 Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
     std::string_view session_id_or_path,
     std::unique_ptr<JsonlSessionStore>* previous_external_out,
-    SessionWriter* existing_lock) {
+    SessionWriter* existing_writer) {
   if (session_id_or_path.ends_with(".jsonl") ||
       session_id_or_path.find('/') != std::string_view::npos ||
       session_id_or_path.find('\\') != std::string_view::npos) {
@@ -613,7 +619,7 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
       auto staged = std::make_unique<JsonlSessionStore>(std::move(opened));
       PIKE_ASSIGN_OR_RETURN(
           ConversationHistory loaded,
-          ConversationHistory::Load(*staged, norm, existing_lock));
+          ConversationHistory::Load(*staged, norm, existing_writer));
       if (previous_external_out != nullptr) {
         *previous_external_out = std::move(external_store);
       }
@@ -621,9 +627,9 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
       store = external_store.get();
       return loaded;
     }
-    return ConversationHistory::Load(*store, norm, existing_lock);
+    return ConversationHistory::Load(*store, norm, existing_writer);
   }
-  return ConversationHistory::Load(*store, session_id_or_path, existing_lock);
+  return ConversationHistory::Load(*store, session_id_or_path, existing_writer);
 }
 
 Result<ConversationHistory>
@@ -1832,6 +1838,7 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
       resources, reload_generation, active_disabled_skills);
   coord_detail::SyncUnknownContextWindowDiagnostic(projected,
                                                    settings.Effective());
+  coord_detail::SyncRecoveryNotice(projected, history);
   Publish(ResourcesReloaded{.resources = std::move(projected)});
   if (weak.Alive()) {
     PublishSettings(changed);
@@ -2367,7 +2374,6 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .active_cursor = std::string{history.active_cursor()},
       .lineage = std::move(next_lineage),
       .records = std::move(next_records),
-      .unsupported_record_count = history.unsupported_record_count(),
       .has_deferred_prefix = history.has_deferred_prefix(),
       .deferred_turn_ids = history.deferred_turn_ids(),
       .labels = coord_detail::ProjectLabels(history),
@@ -2379,8 +2385,12 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   if (weak.Alive()) {
     PublishSettings(changed);
   }
-  if (!weak.Alive()) {
-    return;
+  if (!weak.Alive()) return;
+  ReadResources resources = broker.State().resources;
+  coord_detail::SyncRecoveryNotice(resources, history);
+  if (resources.diagnostics != broker.State().resources.diagnostics) {
+    Publish(ResourcesReloaded{.resources = std::move(resources)});
+    if (!weak.Alive()) return;
   }
   if (const std::string_view next_cwd = history.cwd();
       next_cwd != previous_cwd) {
@@ -2410,7 +2420,6 @@ Result<void> SessionCoordinator::Impl::EnsureFullHistoryLoaded() {
       .active_cursor = std::string{history.active_cursor()},
       .lineage = coord_detail::ProjectLineage(history.LineageIds()),
       .records = coord_detail::ProjectRecords(history),
-      .unsupported_record_count = history.unsupported_record_count(),
       .labels = coord_detail::ProjectLabels(history),
   });
   return Ok();
@@ -2547,14 +2556,14 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
           ErrorCode::kNotFound,
           "session '" + command.session_path_or_id + "' does not exist");
     }
-    SessionWriter* same_lock =
+    SessionWriter* same_writer =
         (history.is_persisted() && !history.session_locator().empty() &&
          detail::PathsEqual(resolved.path, history.session_locator()))
             ? &history.Writer()
             : nullptr;
     PIKE_ASSIGN_OR_RETURN(
         loaded,
-        owned->LoadHistory(resolved.path, &previous_external, same_lock));
+        owned->LoadHistory(resolved.path, &previous_external, same_writer));
   }
   if (!weak.Alive()) {
     return Ok();
@@ -3602,6 +3611,7 @@ Result<void> SessionCoordinator::Impl::SubmitSetDisabledSkills(
         res, reload_generation, active_disabled_skills);
     coord_detail::SyncUnknownContextWindowDiagnostic(projected,
                                                      settings.Effective());
+    coord_detail::SyncRecoveryNotice(projected, history);
     Publish(ResourcesReloaded{.resources = std::move(projected)});
   } else {
     ReadResources updated = broker.State().resources;

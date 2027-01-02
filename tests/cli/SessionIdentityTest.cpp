@@ -88,8 +88,7 @@ TEST_CASE("Session identity: only a writer trims an incomplete trailing line") {
 }
 
 TEST_CASE(
-    "Session identity: committed damage blocks continuation but permits "
-    "export") {
+    "Session identity: committed damage is reported at the first bad line") {
   TempDir dir, output;
   const std::vector<std::string> env{"PIKE_PROVIDER=mock",
                                      "PIKE_MOCK_SSE=" + HelloFixturePath(),
@@ -104,34 +103,47 @@ TEST_CASE(
           pike::session::UserPromptRecord{.text = "survived"}) +
       "\n";
   WriteFile(path, history);
-  const auto result = RunPike({"-p", "--session", path, "continue"}, env);
-  CHECK(result.exit_code != 0);
-  CheckHas(result.stderr_text, "line 2");
-  CHECK(result.stdout_text.empty());
-  const auto list = RunPike({"session", "list", "--all"}, env);
-  CHECK(list.exit_code == 0);
-  CheckHas(list.stderr_text, "damaged.jsonl");
-  CheckHas(list.stderr_text, "line 2");
-  const auto search = RunPike({"session", "search", "survived", "--all"}, env);
-  CHECK(search.exit_code == 0);
-  CheckHas(search.stderr_text, "damaged.jsonl");
-  CheckHas(search.stderr_text, "line 2");
-  const auto by_id =
-      RunPike({"-p", "--session-id", "damaged", "continue"}, env);
-  CHECK(by_id.exit_code != 0);
-  CheckHas(by_id.stderr_text, "line 2");
-  const auto recent = RunPike({"-p", "--continue", "continue"}, env);
-  CHECK(recent.exit_code != 0);
-  CheckHas(recent.stderr_text, "line 2");
-  const auto exported = output.Path() + "/copy.jsonl";
-  const auto copy = RunPike({"session", "export", "damaged", exported}, env);
-  CHECK(copy.exit_code == 0);
-  CheckHas(copy.stderr_text, "line 2");
-  CHECK(ReadFileOrEmpty(exported) == history);
+  SUBCASE("direct path") {
+    const auto result = RunPike({"-p", "--session", path, "continue"}, env);
+    CHECK(result.exit_code != 0);
+    CheckHas(result.stderr_text, "line 2");
+    CHECK(result.stdout_text.empty());
+  }
+  SUBCASE("list") {
+    const auto list = RunPike({"session", "list", "--all"}, env);
+    CHECK(list.exit_code == 0);
+    CheckHas(list.stderr_text, "damaged.jsonl");
+    CheckHas(list.stderr_text, "line 2");
+  }
+  SUBCASE("search") {
+    const auto search =
+        RunPike({"session", "search", "survived", "--all"}, env);
+    CHECK(search.exit_code == 0);
+    CheckHas(search.stderr_text, "damaged.jsonl");
+    CheckHas(search.stderr_text, "line 2");
+  }
+  SUBCASE("explicit ID") {
+    const auto by_id =
+        RunPike({"-p", "--session-id", "damaged", "continue"}, env);
+    CHECK(by_id.exit_code != 0);
+    CheckHas(by_id.stderr_text, "line 2");
+  }
+  SUBCASE("most recent") {
+    const auto recent = RunPike({"-p", "--continue", "continue"}, env);
+    CHECK(recent.exit_code != 0);
+    CheckHas(recent.stderr_text, "line 2");
+  }
+  SUBCASE("inspection copy") {
+    const auto exported = output.Path() + "/copy.jsonl";
+    const auto copy = RunPike({"session", "export", "damaged", exported}, env);
+    CHECK(copy.exit_code == 0);
+    CheckHas(copy.stderr_text, "line 2");
+    CHECK(ReadFileOrEmpty(exported) == history);
+    CHECK(RunPike({"session", "import", exported}, env).exit_code != 0);
+    CHECK(RunPike({"session", "export", "damaged", exported}, env).exit_code !=
+          0);
+  }
   CHECK(ReadFileOrEmpty(path) == history);
-  CHECK(RunPike({"session", "import", exported}, env).exit_code != 0);
-  CHECK(RunPike({"session", "export", "damaged", exported}, env).exit_code !=
-        0);
 }
 
 TEST_CASE(

@@ -850,19 +850,8 @@ bool PathsAlias(std::string_view a, std::string_view b) {
   return fs::equivalent(fs::path{a}, fs::path{b}, ec) && !ec;
 }
 
-void ApplyActiveCursorUpdate(std::string& active_record_id,
-                             std::string_view entry_id,
-                             const ConversationRecord& record) {
-  if (const auto* bh = std::get_if<BranchHeadRecord>(&record)) {
-    active_record_id = bh->target_id.value_or("");
-  } else {
-    active_record_id = std::string{entry_id};
-  }
-}
-
 enum class LazyEntryKind : std::uint8_t {
   kOther = 0,
-  kUnsupported = 1,
   kCompaction = 2,
   kModelChange = 3,
   kThinkingLevelChange = 4,
@@ -917,7 +906,7 @@ struct LazyIndexScan {
       type == ContextHandoffRecord::kKind) {
     return LazyEntryKind::kOther;
   }
-  return LazyEntryKind::kUnsupported;
+  return LazyEntryKind::kOther;
 }
 
 // All projections validate every committed record. Lazy replay retains offsets
@@ -978,24 +967,21 @@ struct HistoryScan {
       return damaged("invalid label target");
     }
     ids.insert(id);
-    summary.updated_ms = std::max(summary.updated_ms, *ms);
-    if (summary.first_message.empty()) {
-      if (const auto* user = std::get_if<UserPromptRecord>(&*record)) {
-        summary.first_message = SanitizeSessionName(user->text);
-      }
-    }
-    if (const auto* info = std::get_if<SessionInfoRecord>(&*record)) {
-      summary.name = SanitizeSessionName(info->name.value_or(""));
-    }
-    if (IsCountedMessageRecord(*record)) ++summary.message_count;
-    ++summary.record_count;
-    ApplyActiveCursorUpdate(summary.active_record_id, id, *record);
+    StoredRecord stored{
+        .id = id,
+        .parent_id = parent_id,
+        .seq = static_cast<std::int64_t>(summary.record_count + 1),
+        .timestamp = ts,
+        .created_at_ms = *ms,
+        .turn_id = ExtractOptionalTurnId(entry),
+        .record = std::move(*record)};
+    UpdateSummaryForRecord(summary, stored);
     if (index) {
       if (raw.size() > std::numeric_limits<std::uint32_t>::max()) {
         return damaged("record too large to index");
       }
       if (const auto* boundary =
-              std::get_if<CompactionBoundaryRecord>(&*record)) {
+              std::get_if<CompactionBoundaryRecord>(&stored.record)) {
         index->first_kept_ids.emplace(index->entries.size(),
                                       boundary->first_kept_record_id);
       }
@@ -1007,14 +993,7 @@ struct HistoryScan {
            .parent_id = parent_id,
            .turn_id = std::string{entry.GetString("turn_id").value_or("")}});
     } else if (!summary_only) {
-      snapshot.records.push_back(
-          {.id = id,
-           .parent_id = parent_id,
-           .seq = static_cast<std::int64_t>(summary.record_count),
-           .timestamp = ts,
-           .created_at_ms = *ms,
-           .turn_id = ExtractOptionalTurnId(entry),
-           .record = std::move(*record)});
+      snapshot.records.push_back(std::move(stored));
     }
     return Ok();
   }
@@ -1065,7 +1044,7 @@ Result<SessionSnapshot> ScanHistory(int fd, std::string_view resolved,
   }
   if (!partial.empty()) {
     scan.snapshot.incomplete_tail_offset = start;
-    scan.snapshot.recovery_notice = "Incomplete final record in '" +
+    scan.snapshot.tail_diagnostic = "Incomplete final record in '" +
                                     std::string{resolved} + "' at line " +
                                     std::to_string(scan.line_number + 1);
   }
@@ -1334,24 +1313,92 @@ std::string EncodeSessionEntryLine(std::string_view id,
   return writer.Finish();
 }
 
-Result<SessionHeader> ReadSessionHeaderOnly(std::string_view file_path) {
-  const std::string path{file_path};
+void UpdateSummaryForRecord(SessionSummary& summary,
+                            const StoredRecord& stored) {
+  ++summary.record_count;
+  summary.updated_ms = std::max(summary.updated_ms, stored.created_at_ms);
+  if (const auto* head = std::get_if<BranchHeadRecord>(&stored.record)) {
+    summary.active_record_id = head->target_id.value_or("");
+  } else {
+    summary.active_record_id = stored.id;
+  }
+  if (IsCountedMessageRecord(stored.record)) ++summary.message_count;
+  if (summary.first_message.empty()) {
+    if (const auto* user = std::get_if<UserPromptRecord>(&stored.record)) {
+      summary.first_message = SanitizeSessionName(user->text);
+    }
+  }
+  if (const auto* info = std::get_if<SessionInfoRecord>(&stored.record)) {
+    summary.name = SanitizeSessionName(info->name.value_or(""));
+  }
+  summary.title = summary.name.empty() ? summary.first_message : summary.name;
+}
+
+namespace {
+struct SessionReader {
+  UniqueFd fd{};
+  std::uint64_t size{};
+};
+
+Result<SessionReader> OpenSessionReader(const std::string& path) {
   pike::UniqueFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
   if (!fd) {
-    return Fail(errno == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
-                "Failed to open session file '" + path + "'");
+    const int err = errno;
+    return Fail(err == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
+                "Failed to open session file '" + path +
+                    "': " + std::strerror(err))
+        .WithSysOrHttpCode(err);
   }
+  struct stat st{};
+  if (::fstat(fd.Get(), &st) != 0) {
+    const int err = errno;
+    return Fail(ErrorCode::kIoError, "Cannot stat session file '" + path +
+                                         "': " + std::strerror(err))
+        .WithSysOrHttpCode(err);
+  }
+  if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+    return Fail(ErrorCode::kIoError,
+                "Not a regular session file '" + path + "'");
+  }
+  return SessionReader{.fd = std::move(fd),
+                       .size = static_cast<std::uint64_t>(st.st_size)};
+}
+}  // namespace
+
+Result<std::string> ReadSessionBytes(std::string_view path) {
+  PIKE_ASSIGN_OR_RETURN(auto reader, OpenSessionReader(std::string{path}));
+  std::string bytes;
+  std::vector<char> chunk(codec_detail::kStreamReadChunkBytes);
+  while (bytes.size() < reader.size) {
+    const auto count =
+        std::min<std::uint64_t>(chunk.size(), reader.size - bytes.size());
+    const ssize_t n = ::read(reader.fd.Get(), chunk.data(), count);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0)
+      return Fail(ErrorCode::kIoError,
+                  "Cannot read session file '" + std::string{path} + "'");
+    bytes.append(chunk.data(), static_cast<std::size_t>(n));
+  }
+  return bytes;
+}
+
+Result<SessionHeader> ReadSessionHeaderOnly(std::string_view file_path) {
+  const std::string path{file_path};
+  PIKE_ASSIGN_OR_RETURN(auto reader, OpenSessionReader(path));
   std::string line_buf;
   std::array<char, codec_detail::kHeaderReadChunkBytes> chunk{};
   std::size_t scanned = 0;
   while (scanned < codec_detail::kMaxHeaderScanBytes) {
     const ssize_t n = ::read(
-        fd.Get(), chunk.data(),
+        reader.fd.Get(), chunk.data(),
         std::min(chunk.size(), codec_detail::kMaxHeaderScanBytes - scanned));
     if (n < 0 && errno == EINTR) continue;
-    if (n < 0)
-      return Fail(ErrorCode::kIoError,
-                  "Failed to read session header '" + path + "'");
+    if (n < 0) {
+      const int err = errno;
+      return Fail(ErrorCode::kIoError, "Failed to read session header '" +
+                                           path + "': " + std::strerror(err))
+          .WithSysOrHttpCode(err);
+    }
     if (n == 0) break;
     const std::string_view input{chunk.data(), static_cast<std::size_t>(n)};
     const auto nl = input.find('\n');
@@ -1451,32 +1498,23 @@ Result<std::vector<HistoryEntry>> HydrateDeferredEntriesFromJsonlFile(
 }
 
 namespace {
+enum class HistoryProjection { kFull, kDeferred, kSummary };
+
 Result<SessionSnapshot> ReadHistory(std::string_view input_path,
                                     std::string_view fallback_cwd,
-                                    bool lazy_pre_compaction,
-                                    bool summary_only) {
+                                    HistoryProjection projection) {
   const std::string resolved = NormalizePath(input_path, fallback_cwd);
-  pike::UniqueFd fd{
-      ::open(resolved.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
-  if (!fd) {
-    const int err = errno;
-    return Fail(err == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
-                "Failed to open session file '" + resolved +
-                    "': " + std::strerror(err))
-        .WithSysOrHttpCode(err);
-  }
-  struct stat st{};
-  if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-    return Fail(ErrorCode::kIoError,
-                "Cannot read session file '" + resolved + "'");
-  }
-  const auto size = static_cast<std::uint64_t>(st.st_size);
+  PIKE_ASSIGN_OR_RETURN(auto reader, OpenSessionReader(resolved));
+  const auto size = reader.size;
+  const auto& fd = reader.fd;
   codec_detail::LazyIndexScan index;
-  const bool lazy =
-      lazy_pre_compaction && size >= codec_detail::kMinLazyPreCompactionBytes;
-  PIKE_ASSIGN_OR_RETURN(auto snap, codec_detail::ScanHistory(
-                                       fd.Get(), resolved, fallback_cwd, size,
-                                       lazy ? &index : nullptr, summary_only));
+  const bool lazy = projection == HistoryProjection::kDeferred &&
+                    size >= codec_detail::kMinLazyPreCompactionBytes;
+  PIKE_ASSIGN_OR_RETURN(
+      auto snap,
+      codec_detail::ScanHistory(fd.Get(), resolved, fallback_cwd, size,
+                                lazy ? &index : nullptr,
+                                projection == HistoryProjection::kSummary));
   if (lazy)
     return codec_detail::LoadIndexedHistory(fd.Get(), std::move(snap),
                                             std::move(index));
@@ -1487,18 +1525,28 @@ Result<SessionSnapshot> ReadHistory(std::string_view input_path,
 Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
     std::string_view input_path, std::string_view fallback_cwd,
     bool lazy_pre_compaction) {
-  return ReadHistory(input_path, fallback_cwd, lazy_pre_compaction, false);
+  return ReadHistory(input_path, fallback_cwd,
+                     lazy_pre_compaction ? HistoryProjection::kDeferred
+                                         : HistoryProjection::kFull);
 }
 
 Result<SessionSummary> ReadSessionSummaryFromJsonlFile(
     std::string_view input_path, std::string_view fallback_cwd,
     SessionDiagnostics* diagnostics) {
-  PIKE_ASSIGN_OR_RETURN(auto snap,
-                        ReadHistory(input_path, fallback_cwd, false, true));
-  if (diagnostics && !snap.recovery_notice.empty()) {
-    diagnostics->push_back(std::move(snap.recovery_notice));
+  PIKE_ASSIGN_OR_RETURN(auto snap, ReadHistory(input_path, fallback_cwd,
+                                               HistoryProjection::kSummary));
+  if (diagnostics && !snap.tail_diagnostic.empty()) {
+    diagnostics->push_back(std::move(snap.tail_diagnostic));
   }
   return std::move(snap.summary);
+}
+
+std::string SessionExportPath(std::string_view cwd, std::string_view output,
+                              std::string_view id) {
+  if (!output.empty()) return NormalizePath(output, cwd);
+  const std::string sid = id.empty() ? "session" : std::string{id};
+  return (std::filesystem::path{cwd} / ("pike-session-" + sid + ".jsonl"))
+      .string();
 }
 
 Result<std::string> ExportSnapshotToJsonlFile(
@@ -1508,11 +1556,7 @@ Result<std::string> ExportSnapshotToJsonlFile(
   namespace fs = std::filesystem;
   const std::string base_cwd = default_cwd.empty() ? CurrentWorkingDirectory()
                                                    : NormalizePath(default_cwd);
-  const std::string sid = header.id.empty() ? "session" : header.id;
-  const std::string target_path =
-      output_path.empty()
-          ? (fs::path{base_cwd} / ("pike-session-" + sid + ".jsonl")).string()
-          : NormalizePath(output_path, base_cwd);
+  const auto target_path = SessionExportPath(base_cwd, output_path, header.id);
   if (!source_session_path.empty() &&
       codec_detail::PathsAlias(target_path, source_session_path)) {
     return Fail(

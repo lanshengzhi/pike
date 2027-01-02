@@ -107,8 +107,7 @@ struct SessionSnapshot {
   SessionSummary summary{};
   std::vector<StoredRecord> records{};
   std::optional<std::uint64_t> incomplete_tail_offset{};
-  std::string recovery_notice{};
-  std::size_t unsupported_record_count{0};
+  std::string tail_diagnostic{};
   bool has_deferred_prefix{false};
   DeferredPrefixIndex deferred_index{};
   std::optional<BranchSettings> deferred_context_settings{};
@@ -144,6 +143,15 @@ namespace detail {
 [[nodiscard]] std::string SanitizeSessionName(std::string_view name);
 [[nodiscard]] std::string FormatFileTimestamp(std::string_view iso_timestamp);
 void SortSummaries(std::vector<SessionSummary>& summaries);
+void UpdateSummaryForRecord(SessionSummary& summary,
+                            const StoredRecord& record);
+[[nodiscard]] Result<std::string> ReadSessionBytes(std::string_view path);
+[[nodiscard]] Status WriteExclusiveFile(const std::string& path,
+                                        std::string_view bytes,
+                                        std::string_view label);
+[[nodiscard]] std::string SessionExportPath(std::string_view cwd,
+                                            std::string_view output,
+                                            std::string_view id);
 
 [[nodiscard]] std::string EncodeSessionHeaderLine(const SessionHeader& header);
 [[nodiscard]] std::string EncodeSessionEntryLine(
@@ -201,6 +209,7 @@ struct SessionWriter {
   [[nodiscard]] static Result<SessionWriter> Open(std::string_view path,
                                                   std::string_view id);
   [[nodiscard]] Status LockFile(std::string_view path);
+  [[nodiscard]] Status Publish(const std::string& path, std::string_view bytes);
   [[nodiscard]] Status TrimIncompleteTail(const SessionSnapshot& snap) const;
 
   pike::AdvisoryFileLock reservation{};
@@ -234,7 +243,7 @@ class JsonlSessionStore {
   [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
       std::string_view session_id, std::string_view initial_parent_id,
       std::span<const ConversationRecord> records, std::string_view turn_id,
-      const SessionHeader* new_header, const SessionWriter& owner);
+      const SessionHeader* new_header, SessionWriter& owner);
   [[nodiscard]] Result<std::string> ResolveExistingFilePath(
       std::string_view session_id_or_path) const;
   [[nodiscard]] Result<SessionSnapshot> LoadSession(
@@ -281,7 +290,7 @@ class JsonlSessionStore {
       std::string_view session_id) const;
   void SeedUsedIds(const SessionSnapshot& snap) const;
   [[nodiscard]] Result<std::string> CommitNewSnapshot(
-      SessionSnapshot snap, const SessionWriter* owner = nullptr);
+      SessionSnapshot snap, SessionWriter* owner = nullptr);
   [[nodiscard]] Status AppendStoredRecords(
       std::string_view session_id, std::span<const StoredRecord> records);
 
@@ -310,7 +319,7 @@ class ConversationHistory {
       std::string_view cwd_override = {});
   static Result<ConversationHistory> Load(
       JsonlSessionStore& store, std::string_view session_id_or_path,
-      SessionWriter* existing_lock = nullptr);
+      SessionWriter* existing_writer = nullptr);
 
   void ReleaseLock() noexcept {
     writer_.file.Release();
@@ -379,9 +388,6 @@ class ConversationHistory {
   [[nodiscard]] const std::vector<HistoryEntry>& entries() const noexcept {
     return entries_;
   }
-  [[nodiscard]] std::size_t unsupported_record_count() const noexcept {
-    return unsupported_record_count_;
-  }
   [[nodiscard]] const HistoryEntry* Find(std::string_view record_id) const;
 
  private:
@@ -400,7 +406,6 @@ class ConversationHistory {
   SessionHeader header_{};
   std::string active_cursor_{};
   std::vector<HistoryEntry> entries_{};
-  std::size_t unsupported_record_count_{0};
   bool has_deferred_prefix_{false};
   DeferredPrefixIndex deferred_index_{};
   std::optional<BranchSettings> deferred_context_settings_{};
@@ -589,7 +594,7 @@ struct SessionCoordinator::Impl {
     Result<ConversationHistory> LoadHistory(
         std::string_view source,
         std::unique_ptr<JsonlSessionStore>* previous_external_out = nullptr,
-        SessionWriter* existing_lock = nullptr);
+        SessionWriter* existing_writer = nullptr);
     Result<ConversationHistory> OpenHistory(const SessionOpenSpec& spec,
                                             std::string_view session_dir_arg);
     Result<ConversationHistory> OpenExistingHistory(

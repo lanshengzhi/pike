@@ -209,7 +209,8 @@ std::vector<std::string> CollectStartupWarnings(
     if (!d.empty()) warnings.push_back(d);
   }
   for (const auto& d : channel.Snapshot().resources.diagnostics) {
-    if (d.scope == "compaction" && !d.message.empty()) {
+    if ((d.scope == "compaction" || d.scope == "session") &&
+        !d.message.empty()) {
       warnings.push_back(d.message);
     }
   }

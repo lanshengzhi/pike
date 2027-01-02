@@ -301,7 +301,7 @@ class Run {
         if (!s.locator.empty()) return Enter(current_);
         break;
       case Op::Kind::kContest: {
-        auto other = ModelRuntime::CreateMock({});
+        auto other = pike::ai::ModelRuntime::CreateMock({});
         const auto opened = SessionCoordinator::Open(
             loop_, other, pipeline_, {.model = "mock-model"},
             SessionOpenSpec::WithSessionId(coordinator_->Snapshot().session_id,

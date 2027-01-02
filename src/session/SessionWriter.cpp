@@ -1,16 +1,83 @@
 #include "SessionInternal.hpp"
 
+#include "pike/support/FileUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <string_view>
 #include <system_error>
 
 namespace pike::session {
+
+Status detail::WriteExclusiveFile(const std::string& file_path,
+                                  std::string_view data,
+                                  std::string_view label) {
+  if (const std::filesystem::path parent =
+          std::filesystem::path{file_path}.parent_path();
+      !parent.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+      return Fail(ErrorCode::kIoError, "Failed to create session directory '" +
+                                           parent.string() +
+                                           "': " + ec.message());
+    }
+  }
+  pike::UniqueFd fd{
+      ::open(file_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
+  if (!fd) {
+    const int err = errno;
+    return Fail(err == EEXIST ? ErrorCode::kAlreadyExists : ErrorCode::kIoError,
+                "Failed to create " + std::string{label} + " '" + file_path +
+                    "': " + std::strerror(err))
+        .WithSysOrHttpCode(err);
+  }
+  const Status wrote = pike::WriteAllFd(
+      fd.Get(), data, std::string{label} + " '" + file_path + "'");
+  const int closed = fd.Close();
+  if (!wrote.has_value() || closed != 0) {
+    std::error_code rm_ec;
+    std::filesystem::remove(std::filesystem::path{file_path}, rm_ec);
+    if (!wrote.has_value()) {
+      return wrote;
+    }
+    return Fail(ErrorCode::kIoError, "Failed to close " + std::string{label} +
+                                         " '" + file_path + "'");
+  }
+  return Ok();
+}
+
+Status SessionWriter::Publish(const std::string& path, std::string_view bytes) {
+  if (!reservation.Held())
+    return Fail(ErrorCode::kBusy, "Session ID reservation was released");
+  // Readers can discover the history only after its lock and complete body
+  // are ready. Rename preserves the lock on the staged inode.
+  const auto staged =
+      (std::filesystem::path{path}.parent_path() /
+       (".pike-session-" + detail::GenerateSessionId() + ".tmp"))
+          .string();
+  PIKE_TRY(detail::WriteExclusiveFile(staged, bytes, "session file"));
+  auto status = LockFile(staged);
+  if (status && ::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, path.c_str(),
+                            RENAME_NOREPLACE) != 0) {
+    const int err = errno;
+    status = Fail(
+        err == EEXIST ? ErrorCode::kAlreadyExists : ErrorCode::kIoError,
+        "Cannot publish session file '" + path + "': " + std::strerror(err));
+  }
+  if (!status) {
+    file.Release();
+    (void)::unlink(staged.c_str());
+  }
+  return status;
+}
 
 Result<SessionWriter> SessionWriter::Reserve(std::string_view dir,
                                              std::string_view id) {
@@ -74,7 +141,7 @@ Status SessionWriter::TrimIncompleteTail(const SessionSnapshot& snap) const {
       ::ftruncate(fd.Get(), static_cast<off_t>(*snap.incomplete_tail_offset)) !=
           0 ||
       fd.Close() != 0) {
-    return Fail(ErrorCode::kIoError, "Cannot trim " + snap.recovery_notice);
+    return Fail(ErrorCode::kIoError, "Cannot trim " + snap.tail_diagnostic);
   }
   return Ok();
 }
