@@ -6,7 +6,7 @@ Pike recovers a session from committed Conversation Records and their ancestry. 
 
 ## What a commit protects
 
-The Session Coordinator reserves the Session ID in its directory before the first request. A private advisory lock survives publication of the JSONL file and stays held through the last write. Keeping the lock file after release lets later writers contend on the same inode. See [L6 Q97](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8254041895).
+The Session Coordinator reserves the Session ID in the store’s lookup scope before the first request. A private advisory lock survives publication of the JSONL file and stays held through the last write. Keeping the lock file after release lets later writers contend on the same inode. See [L6 Q97](https://github.com/lanshengzhi/pike/issues/229#issuecomment-8254041895).
 
 The Session Coordinator appends related records together before publishing them as history. These are logical commits. A crash can leave a partial batch or a torn line, and a successful append does not guarantee survival of power loss.
 

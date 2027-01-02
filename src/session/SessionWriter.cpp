@@ -93,8 +93,15 @@ Result<SessionWriter> SessionWriter::Reserve(std::string_view dir,
   }
   // Keep the inode after release. Unlinking a lock would let another writer
   // acquire a different inode for the same ID.
-  const auto path =
-      std::filesystem::path{dir} / ("." + std::string{id} + ".lock");
+  const auto storage = std::filesystem::path{dir};
+  auto scope = storage;
+  const auto root = DefaultSessionsRootDir();
+  if (root && detail::PathsEqual(storage.parent_path().string(), *root) &&
+      storage.filename().string().starts_with("--") &&
+      storage.filename().string().ends_with("--")) {
+    scope = storage.parent_path();
+  }
+  const auto path = scope / ("." + std::string{id} + ".lock");
   SessionWriter writer;
   PIKE_ASSIGN_OR_RETURN(
       writer.reservation,

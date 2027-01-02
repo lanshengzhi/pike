@@ -212,6 +212,7 @@ struct SessionWriter {
   [[nodiscard]] Status Publish(const std::string& path, std::string_view bytes);
   [[nodiscard]] Status TrimIncompleteTail(const SessionSnapshot& snap) const;
 
+  std::string source_notice{};
   pike::AdvisoryFileLock reservation{};
   pike::AdvisoryFileLock file{};
 };
@@ -252,21 +253,22 @@ class JsonlSessionStore {
       std::string_view workspace_filter = {},
       SessionDiagnostics* diagnostics = nullptr) const;
   [[nodiscard]] Result<std::string> ForkSession(
-      std::string_view source_id_or_path, std::string_view new_cwd = {},
-      std::string_view explicit_new_id = {});
+      std::string_view source_id_or_path, std::string_view new_cwd,
+      std::string_view explicit_new_id, SessionWriter& writer);
   [[nodiscard]] Result<std::string> CreateBranchedSession(
       const SessionHeader& source_header, std::string_view parent_session_path,
       std::span<const StoredRecord> entries,
       const std::unordered_map<std::string,
                                std::pair<std::string, std::string>>& labels,
-      std::string_view explicit_new_id = {});
+      std::string_view explicit_new_id, SessionWriter& writer);
   [[nodiscard]] Result<std::string> CloneSession(
       const SessionHeader& source_header, std::string_view parent_session_path,
       std::span<const StoredRecord> all_records,
-      std::string_view active_cursor_id);
+      std::string_view active_cursor_id, SessionWriter& writer);
   [[nodiscard]] Status DeleteSession(std::string_view session_id_or_path);
   [[nodiscard]] Status RenameSession(std::string_view session_id_or_path,
-                                     std::string_view new_name);
+                                     std::string_view new_name,
+                                     SessionDiagnostics* diagnostics);
   [[nodiscard]] Result<std::vector<SessionSearchHit>> SearchSessions(
       std::string_view query, std::string_view workspace_filter,
       std::size_t limit, SessionDiagnostics* diagnostics) const;
@@ -277,7 +279,7 @@ class JsonlSessionStore {
   [[nodiscard]] static Result<SessionSnapshot> ParseJsonlFile(
       std::string_view input_path, std::string_view fallback_cwd = {});
   [[nodiscard]] Result<std::string> ImportJsonlFile(
-      std::string_view input_path);
+      std::string_view input_path, SessionWriter* writer = nullptr);
 
  private:
   JsonlSessionStore(bool persisted, std::string session_dir, std::string cwd);
@@ -289,8 +291,8 @@ class JsonlSessionStore {
   [[nodiscard]] std::unordered_set<std::string>& UsedIdsFor(
       std::string_view session_id) const;
   void SeedUsedIds(const SessionSnapshot& snap) const;
-  [[nodiscard]] Result<std::string> CommitNewSnapshot(
-      SessionSnapshot snap, SessionWriter* owner = nullptr);
+  [[nodiscard]] Result<std::string> CommitNewSnapshot(SessionSnapshot snap,
+                                                      SessionWriter* owner);
   [[nodiscard]] Status AppendStoredRecords(
       std::string_view session_id, std::span<const StoredRecord> records);
 

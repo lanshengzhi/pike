@@ -2958,14 +2958,17 @@ void TuiController::RenameSession(const std::string& path,
     return Render();
   }
   Result<void> res = Ok();
+  pike::session::SessionDiagnostics diagnostics;
   if (SameSessionFile(path, base_.session_locator)) {
     res = channel_.Submit(pike::session::SessionCommand{
         pike::session::SetSessionName{.name = trimmed}});
     if (res) RefreshStartupHeader();
   } else {
-    res = pike::session::RenamePersistedSession(path, trimmed);
+    res =
+        pike::session::RenamePersistedSession(path, trimmed, {}, &diagnostics);
   }
   ReportActionStatus(res, "session named: " + trimmed);
+  if (!diagnostics.empty()) SetPersistentStatus(diagnostics.front());
   if (overlays_.ActiveKind() == OverlayKind::kSession)
     OpenSessionSelector(all_dirs, /*preserve_view=*/true);
   else

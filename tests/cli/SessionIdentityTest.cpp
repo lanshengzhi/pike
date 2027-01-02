@@ -41,6 +41,25 @@ TEST_CASE("Session identity: a new ID is busy before the first request") {
   CHECK(RunPike(args, env).exit_code == 0);
 }
 
+TEST_CASE("Session identity: default workspaces share a writer reservation") {
+  TempDir dir;
+  pike::EventLoop loop;
+  HostTestClient owner{loop};
+  const std::vector<std::string> env{
+      "PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+      "PIKE_DATA_DIR=" + dir.Path(), "PIKE_SESSION_DIR="};
+  REQUIRE(owner.SpawnStdio({"--mode", "host", "--session-id", "reserved"}, env,
+                           dir.Path()));
+  owner.SendRequest("init", "initialize", [](pike::json::Writer& w) {
+    w.Field("protocol_version", pike::cli::kHostProtocolVersion);
+  });
+  REQUIRE(ParseJson(owner.WaitResponse("init")).GetBool("success") == true);
+  const auto contender =
+      RunPike({"-p", "--session-id", "reserved", "hello"}, env);
+  CHECK(contender.exit_code != 0);
+  CheckHas(contender.stderr_text, "Busy");
+}
+
 TEST_CASE("Session identity: an ambiguous prefix names every candidate") {
   TempDir dir;
   const std::vector<std::string> env{"PIKE_PROVIDER=mock",
@@ -90,9 +109,9 @@ TEST_CASE("Session identity: only a writer trims an incomplete trailing line") {
 TEST_CASE(
     "Session identity: committed damage is reported at the first bad line") {
   TempDir dir, output;
-  const std::vector<std::string> env{"PIKE_PROVIDER=mock",
-                                     "PIKE_MOCK_SSE=" + HelloFixturePath(),
-                                     "PIKE_SESSION_DIR=" + dir.Path()};
+  const std::vector<std::string> env{
+      "PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+      "PIKE_WORKSPACE=" + dir.Path(), "PIKE_SESSION_DIR=" + dir.Path()};
   const auto path = dir.Path() + "/damaged.jsonl";
   const auto history =
       pike::session::EncodeSessionHeaderJson(
@@ -113,7 +132,7 @@ TEST_CASE(
     CHECK(result.exit_code != 0);
     CheckHas(result.stderr_text, "line 2");
     CHECK(ReadFileOrEmpty(path) == invalid);
-    return;
+    WriteFile(path, history);
   }
   SUBCASE("direct path") {
     const auto result = RunPike({"-p", "--session", path, "continue"}, env);
@@ -140,6 +159,16 @@ TEST_CASE(
     CHECK(by_id.exit_code != 0);
     CheckHas(by_id.stderr_text, "line 2");
   }
+  SUBCASE("most recent with an older healthy session") {
+    const auto older = pike::session::EncodeSessionHeaderJson(
+                           "older", "2025-01-01T00:00:00.000Z", dir.Path()) +
+                       "\n";
+    WriteFile(dir.Path() + "/older.jsonl", older);
+    const auto recent = RunPike({"-p", "--continue", "continue"}, env);
+    CHECK(recent.exit_code != 0);
+    CheckHas(recent.stderr_text, "line 2");
+    CHECK(ReadFileOrEmpty(dir.Path() + "/older.jsonl") == older);
+  }
   SUBCASE("most recent") {
     const auto recent = RunPike({"-p", "--continue", "continue"}, env);
     CHECK(recent.exit_code != 0);
@@ -156,6 +185,43 @@ TEST_CASE(
           0);
   }
   CHECK(ReadFileOrEmpty(path) == history);
+}
+
+TEST_CASE("Session identity: a damaged header cannot free a saved ID") {
+  TempDir dir;
+  const std::vector<std::string> env{"PIKE_PROVIDER=mock",
+                                     "PIKE_MOCK_SSE=" + HelloFixturePath(),
+                                     "PIKE_SESSION_DIR=" + dir.Path()};
+  const std::vector<std::string> args{"-p", "--session-id", "saved", "hello"};
+  REQUIRE(RunPike(args, env).exit_code == 0);
+  const auto saved =
+      pike::session::FindSessionByExactId("saved", {}, dir.Path());
+  REQUIRE(saved.has_value());
+  REQUIRE(saved->has_value());
+  WriteFile(**saved, "broken header\n");
+  const auto result = RunPike(args, env);
+  CHECK(result.exit_code != 0);
+  CheckHas(result.stderr_text, "line 1");
+  CHECK(ReadFileOrEmpty(**saved) == "broken header\n");
+}
+
+TEST_CASE(
+    "Session identity: a failed encoding leaves the committed prefix intact") {
+  TempDir dir;
+  const std::vector<std::string> env{"PIKE_PROVIDER=mock",
+                                     "PIKE_MOCK_SSE=" + HelloFixturePath(),
+                                     "PIKE_SESSION_DIR=" + dir.Path()};
+  REQUIRE(RunPike({"-p", "--session-id", "saved", "hello"}, env).exit_code ==
+          0);
+  const auto saved =
+      pike::session::FindSessionByExactId("saved", {}, dir.Path());
+  REQUIRE(saved.has_value());
+  REQUIRE(saved->has_value());
+  const auto prefix = ReadFileOrEmpty(**saved);
+  const auto result = RunPike({"-p", "--session", "saved", "bad\xff"}, env);
+  CHECK(result.exit_code != 0);
+  CHECK(ReadFileOrEmpty(**saved) == prefix);
+  CHECK(RunPike({"-p", "--session", "saved", "again"}, env).exit_code == 0);
 }
 
 TEST_CASE(

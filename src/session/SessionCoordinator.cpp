@@ -700,11 +700,13 @@ Result<ConversationHistory> SessionCoordinator::Impl::Owned::OpenHistory(
         return Fail(ErrorCode::kNotFound,
                     "no session found matching '" + spec.session_arg + "'");
       }
+      SessionWriter writer;
       PIKE_ASSIGN_OR_RETURN(
           std::string forked_path,
-          store->ForkSession(resolved.path, spec.cwd, spec.session_id));
-      PIKE_ASSIGN_OR_RETURN(ConversationHistory h,
-                            ConversationHistory::Load(*store, forked_path));
+          store->ForkSession(resolved.path, spec.cwd, spec.session_id, writer));
+      PIKE_ASSIGN_OR_RETURN(
+          ConversationHistory h,
+          ConversationHistory::Load(*store, forked_path, &writer));
       return coord_detail::FinishOpenedHistory(std::move(h), spec);
     }
     case SessionOpenSpec::Mode::kSessionId: {
@@ -2628,12 +2630,14 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
         });
       }
     }
+    SessionWriter writer;
     PIKE_ASSIGN_OR_RETURN(std::string forked_ref,
                           owned->store->CreateBranchedSession(
                               history.header(), prev_loc, branch_entries,
-                              history.ResolvedLabels()));
-    PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
-                          ConversationHistory::Load(*owned->store, forked_ref));
+                              history.ResolvedLabels(), {}, writer));
+    PIKE_ASSIGN_OR_RETURN(
+        ConversationHistory loaded,
+        ConversationHistory::Load(*owned->store, forked_ref, &writer));
     owned->history = std::move(loaded);
   }
   PublishSessionReplaced("fork", std::move(forked_editor_text));
@@ -2661,12 +2665,14 @@ Result<void> SessionCoordinator::Impl::SubmitCloneSession(
     owned->history = std::move(next);
   } else {
     const auto all = coord_detail::HistoryToStoredRecords(history);
+    SessionWriter writer;
     PIKE_ASSIGN_OR_RETURN(
         std::string cloned_ref,
         owned->store->CloneSession(history.header(), prev_loc, all,
-                                   history.active_cursor()));
-    PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
-                          ConversationHistory::Load(*owned->store, cloned_ref));
+                                   history.active_cursor(), writer));
+    PIKE_ASSIGN_OR_RETURN(
+        ConversationHistory loaded,
+        ConversationHistory::Load(*owned->store, cloned_ref, &writer));
     owned->history = std::move(loaded);
   }
   PublishSessionReplaced("clone");
@@ -2679,10 +2685,13 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
   if (command.input_path.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "import path must not be empty");
   }
-  PIKE_ASSIGN_OR_RETURN(std::string imported_ref,
-                        owned->store->ImportJsonlFile(command.input_path));
-  PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
-                        ConversationHistory::Load(*owned->store, imported_ref));
+  SessionWriter writer;
+  PIKE_ASSIGN_OR_RETURN(
+      std::string imported_ref,
+      owned->store->ImportJsonlFile(command.input_path, &writer));
+  PIKE_ASSIGN_OR_RETURN(
+      ConversationHistory loaded,
+      ConversationHistory::Load(*owned->store, imported_ref, &writer));
   if (!weak.Alive()) {
     return Ok();
   }

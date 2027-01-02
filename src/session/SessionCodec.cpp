@@ -22,6 +22,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
@@ -69,6 +70,17 @@ struct JsonValueCodec<pike::ai::TokenCost> {
   static Status Decode(View view, pike::ai::TokenCost& out) {
     if (!view.IsObject()) {
       return Fail(ErrorCode::kInvalidArgument, "cost must be an object");
+    }
+    for (const auto* key : {"input", "output", "cache_read", "cache_write",
+                            "total", "list_total"}) {
+      if (view.Contains(key) && !view.Find(key).IsNumber()) {
+        return Fail(ErrorCode::kInvalidArgument, "invalid cost amount");
+      }
+    }
+    if ((view.Contains("source") && !view.Find("source").IsString()) ||
+        (view.Contains("total_from_provider") &&
+         !view.Find("total_from_provider").IsBool())) {
+      return Fail(ErrorCode::kInvalidArgument, "invalid cost source");
     }
     auto finite = [&view](std::string_view key) -> double {
       const double v = view.GetDouble(key).value_or(0.0);
@@ -134,6 +146,18 @@ struct JsonStruct<pike::ai::ToolSchema> {
   }
 };
 
+bool ValidBlockFields(View view,
+                      std::initializer_list<std::string_view> required,
+                      std::initializer_list<std::string_view> optional) {
+  for (const auto key : required) {
+    if (!view.Find(key).IsString()) return false;
+  }
+  for (const auto key : optional) {
+    if (view.Contains(key) && !view.Find(key).IsString()) return false;
+  }
+  return true;
+}
+
 template <>
 struct JsonValueCodec<pike::ai::ContentBlock> {
   static Status Decode(View view, pike::ai::ContentBlock& out) {
@@ -143,6 +167,9 @@ struct JsonValueCodec<pike::ai::ContentBlock> {
     }
     const std::string_view type = view.GetString("type").value_or("");
     if (type == "text") {
+      if (!ValidBlockFields(view, {"text"}, {"signature"})) {
+        return Fail(ErrorCode::kInvalidArgument, "invalid text block");
+      }
       out = pike::ai::TextBlock{
           .text = std::string{view.GetString("text").value_or("")},
           .signature = std::string{view.GetString("signature").value_or("")},
@@ -150,6 +177,9 @@ struct JsonValueCodec<pike::ai::ContentBlock> {
       return Ok();
     }
     if (type == "image") {
+      if (!ValidBlockFields(view, {"data", "mime_type"}, {})) {
+        return Fail(ErrorCode::kInvalidArgument, "invalid image block");
+      }
       out = pike::ai::ImageBlock{
           .data = std::string{view.GetString("data").value_or("")},
           .mime_type = std::string{view.GetString("mime_type").value_or("")},
@@ -157,12 +187,22 @@ struct JsonValueCodec<pike::ai::ContentBlock> {
       return Ok();
     }
     if (type == "document") {
+      if (!ValidBlockFields(view, {"media_type", "data_base64"},
+                            {"filename"})) {
+        return Fail(ErrorCode::kInvalidArgument, "invalid document block");
+      }
       pike::ai::DocumentBlock doc{
           .media_type = std::string{view.GetString("media_type").value_or("")},
           .data_base64 =
               std::string{view.GetString("data_base64").value_or("")},
           .filename = std::string{view.GetString("filename").value_or("")},
       };
+      if (view.Contains("page_count") &&
+          (!view.GetUint64("page_count") ||
+           view.GetUint64("page_count").value_or(0) >
+               std::numeric_limits<std::uint32_t>::max())) {
+        return Fail(ErrorCode::kInvalidArgument, "invalid document page count");
+      }
       if (const auto pc = view.GetUint64("page_count"); pc.has_value()) {
         doc.page_count = static_cast<std::uint32_t>(*pc);
       }
@@ -217,6 +257,9 @@ struct JsonValueCodec<pike::ai::AssistantBlock> {
     }
     const std::string_view type = view.GetString("type").value_or("");
     if (type == "text") {
+      if (!ValidBlockFields(view, {"text"}, {"signature"})) {
+        return Fail(ErrorCode::kInvalidArgument, "invalid text block");
+      }
       out = pike::ai::TextBlock{
           .text = std::string{view.GetString("text").value_or("")},
           .signature = std::string{view.GetString("signature").value_or("")},
@@ -224,6 +267,9 @@ struct JsonValueCodec<pike::ai::AssistantBlock> {
       return Ok();
     }
     if (type == "thinking") {
+      if (!ValidBlockFields(view, {"thinking"}, {"signature"})) {
+        return Fail(ErrorCode::kInvalidArgument, "invalid thinking block");
+      }
       out = pike::ai::ThinkingBlock{
           .thinking = std::string{view.GetString("thinking").value_or("")},
           .signature = std::string{view.GetString("signature").value_or("")},
@@ -231,6 +277,9 @@ struct JsonValueCodec<pike::ai::AssistantBlock> {
       return Ok();
     }
     if (type == "tool_use") {
+      if (!ValidBlockFields(view, {"id", "name"}, {"input_json", "item_id"})) {
+        return Fail(ErrorCode::kInvalidArgument, "invalid tool_use block");
+      }
       out = pike::ai::ToolUseBlock{
           .id = std::string{view.GetString("id").value_or("")},
           .name = std::string{view.GetString("name").value_or("")},

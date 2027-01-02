@@ -130,7 +130,8 @@ using SessionDiagnostics = std::vector<std::string>;
 // `.jsonl` file.
 [[nodiscard]] Result<void> RenamePersistedSession(
     std::string_view session_path_or_id, std::string_view new_name,
-    std::string_view session_dir = {});
+    std::string_view session_dir = {},
+    SessionDiagnostics* diagnostics = nullptr);
 
 // Searches persisted JSONL sessions (workspace-scoped or all workspaces).
 [[nodiscard]] Result<std::vector<SessionSearchHit>> SearchPersistedSessions(
@@ -158,6 +159,7 @@ struct ForkSnapshotResult {
   std::string session_id{};
   std::string session_locator{};
   std::optional<std::string> active_cursor{};
+  std::string source_notice{};
 };
 
 // Snapshot-safe, non-mutating fork of a persisted session `.jsonl` file on disk

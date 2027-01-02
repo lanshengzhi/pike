@@ -4,7 +4,7 @@ A session holds a tree of conversation records. Reopening it restores the active
 
 ## Start a session and find it again
 
-Ordinary [terminal and print runs](usage.md) start a new session by default. Pike reserves the Session ID before the first request. A second writer for that ID in the same session directory gets `Busy` immediately. A private lock file can remain after the writer exits. Pike creates the JSONL history lazily, so an empty session or an early failure may leave nothing to list. Session JSONL files (new sessions, forks, imports and exports) are created with private `0600` permissions. Use `--no-session` for in-memory history.
+Ordinary [terminal and print runs](usage.md) start a new session by default. Pike reserves the Session ID before the first request. A second writer for that ID in the same Session Store gets `Busy` immediately. Default workspace directories share reservations under the sessions root. An explicit session directory has its own reservations. A private lock file can remain after the writer exits. Pike creates the JSONL history lazily, so an empty session or an early failure may leave nothing to list. Session JSONL files (new sessions, forks, imports and exports) are created with private `0600` permissions. Use `--no-session` for in-memory history.
 
 Try this in a fresh workspace with an unused ID. The mock replies are canned.
 
@@ -29,7 +29,7 @@ pike session search 'Draft' --all
 | Reuse an exact ID or create it if absent | `pike --session-id ID` |
 | Continue from a script | `pike -p --session ID 'Next question'` |
 
-An exact ID takes precedence over a prefix. `--session` and `--fork` require a unique match across the lookup directories. If several histories match, Pike lists their IDs and paths and stops. Use the full `.jsonl` path (the Session Locator) to select one. Opening a file directly appends new work to that file.
+An exact ID takes precedence over a prefix. When damaged history makes recency uncertain, `--continue` reports the damage. Use an explicit ID or path to open a healthy session. `--session` and `--fork` require a unique match across the lookup directories. If several histories match, Pike lists their IDs and paths and stops. Use the full `.jsonl` path (the Session Locator) to select one. Opening a file directly appends new work to that file.
 
 A new agent session uses the launch directory unless `PIKE_WORKSPACE` overrides it. Reopening a session uses its recorded `cwd`. Check the workspace before submitting work. If the TUI picker finds that directory missing, it offers to cancel, continue temporarily in the fallback directory or fork there with a new ID. Continuing leaves the saved directory unchanged.
 

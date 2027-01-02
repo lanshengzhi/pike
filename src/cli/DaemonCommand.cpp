@@ -2311,6 +2311,9 @@ struct DaemonServer::Impl {
                  req.id, "daemon_fork_session", [&](pike::json::Writer& w) {
                    w.Field("session_id", res->session_id);
                    w.Field("session_locator", res->session_locator);
+                   if (!res->source_notice.empty()) {
+                     w.Field("source_notice", res->source_notice);
+                   }
                    if (res->active_cursor.has_value() &&
                        !res->active_cursor->empty()) {
                      w.Field("active_cursor", *res->active_cursor);
