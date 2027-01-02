@@ -513,11 +513,10 @@ Result<MediaRef> MediaBlobStore::StoreBytes(std::span<const std::uint8_t> bytes,
                               bytes.size()};
   // Compare the complete stored content with the validated input, including
   // after publication. A matching length alone cannot justify deduplication.
-  const auto matches = [&] {
-    return ReadSecureRegularFile(target_path, "media blob", view.size()) ==
-           view;
+  const auto read_stored = [&] {
+    return ReadSecureRegularFile(target_path, "media blob", view.size());
   };
-  if (!matches()) {
+  if (read_stored() != view) {
     PIKE_TRY(WriteFileAtomically(target_path, view,
                                  AtomicWriteOptions{
                                      .mode = 0600,
@@ -528,9 +527,11 @@ Result<MediaRef> MediaBlobStore::StoreBytes(std::span<const std::uint8_t> bytes,
                                      .fsync = true,
                                      .label = "media blob",
                                  }));
-    if (!matches()) {
-      return Fail(ErrorCode::kIoError,
-                  "cannot verify stored media blob '" + target_path + "'");
+    PIKE_ASSIGN_OR_RETURN(const std::string stored, read_stored());
+    if (stored != view) {
+      return Fail(
+          ErrorCode::kIoError,
+          "media blob content mismatch after writing '" + target_path + "'");
     }
   }
 

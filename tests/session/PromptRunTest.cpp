@@ -1,6 +1,7 @@
 #include "ImageTestData.hpp"
 #include "TestDsl.hpp"
 #include "pike/support/MediaBlobStore.hpp"
+#include "pike/support/Sha256.hpp"
 
 #include <algorithm>
 #include <string>
@@ -101,42 +102,40 @@ TEST_CASE("PromptRun: multi-turn loop, error survival, and bash framing") {
   }
 }
 
-TEST_CASE("PromptRun: a warm cache cannot hide a same-size replacement") {
+TEST_CASE(
+    "PromptRun: a warm cache cannot hide a same-size replacement on retry") {
   SessionTestFixture f;
   auto& [loop, ws, pipe] = f;
   TempSessionDir sessions;
   TempDir data;
   const std::string original = MakeMinimalPng(2, 3);
-  const std::string replacement = MakeMinimalPng(3, 2);
-  REQUIRE(original.size() == replacement.size());
-  REQUIRE(original != replacement);
+  std::string replacement = original;
+  replacement.back() ^= 1;
   const std::string path = ws.Path() + "/pic.png";
   WriteFile(path, original);
 
   auto rt = ModelRuntime::CreateMock(
-      {.turns = {TextTurn("first"), TextTurn("second")}});
-  const SessionCoordinator::Config config{.model = "mock",
-                                          .data_dir = data.Path()};
+      {.turns = {ErrorTurn(ErrorCode::kRateLimited, "retry"),
+                 TextTurn("done")}});
+  const SessionCoordinator::Config config{
+      .model = "mock", .recovery = FastRec(2ms, 1ms), .data_dir = data.Path()};
   auto coord = OpenDurableSession(
       loop, rt, pipe, SessionOpenSpec::New("", sessions.path()), config);
   const SubmitPrompt prompt{.prompt = "inspect",
                             .attachments = {{.path = path}}};
-  REQUIRE(SubmitPromptAndWait(loop, *coord, prompt).has_value());
-  REQUIRE(rt.Inference().RecordedRequests().size() == 1U);
-  REQUIRE(HasImage(rt.Inference().RecordedRequests().back()));
-  const auto* record = FindRecord<UserPromptRecord>(
-      coord->Snapshot(),
-      [](const auto& user) { return !user.attachments.empty(); });
-  REQUIRE(record != nullptr);
-  const std::string digest =
-      std::get<UserPromptRecord>(*record->record).attachments.front().sha256;
-  const auto blob = MediaBlobStore{data.Path()}.BlobPath(digest);
+  const auto blob = MediaBlobStore{data.Path()}.BlobPath(Sha256Hex(original));
   REQUIRE(blob.has_value());
-  WriteFile(*blob, replacement);
-
-  REQUIRE(PromptSync(loop, *coord, "follow up").has_value());
-  REQUIRE(rt.Inference().RecordedRequests().size() == 2U);
-  CHECK_FALSE(HasImage(rt.Inference().RecordedRequests().back()));
+  auto sub = OnFirstPatch<RecoveryRetryScheduled>(
+      *coord, [&] { WriteFile(*blob, replacement); });
+  REQUIRE(SubmitPromptAndWait(loop, *coord, prompt).has_value());
+  const auto requests = rt.Inference().RecordedRequests();
+  REQUIRE(requests.size() == 2U);
+  REQUIRE(HasImage(requests.front()));
+  CHECK_FALSE(HasImage(requests.back()));
+  CHECK(std::ranges::any_of(
+      coord->Snapshot().resources.diagnostics, [](const auto& d) {
+        return d.scope == "media" && d.message.contains("pic.png");
+      }));
 }
 
 TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {

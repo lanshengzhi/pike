@@ -84,8 +84,8 @@ struct ExclusivePrivateFile {
 
 // Reads a security-sensitive regular file (refusing symlinks, non-regular
 // files, and group/world permissions `(mode & 077) != 0` on both `lstat` and
-// `fstat` after `O_NOFOLLOW`). Returns `ErrorCode::kNotFound` if `path` does
-// not exist. Rejects files exceeding max_bytes, including growth during read.
+// `fstat` after `O_NOFOLLOW | O_NONBLOCK`). Returns `kNotFound` for a missing
+// file and `kInvalidArgument` if it exceeds max_bytes, including during read.
 [[nodiscard]] Result<std::string> ReadSecureRegularFile(
     const std::string& path, std::string_view label = "file",
     std::size_t max_bytes = std::numeric_limits<std::size_t>::max());

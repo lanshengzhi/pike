@@ -200,7 +200,7 @@ TEST_CASE("MediaBlobStore: reuse and repair preserve content identity") {
                                         Action::kTruncate, Action::kRemove});
 }
 
-TEST_CASE("MediaBlobStore: oversized stored media is rejected before reading") {
+TEST_CASE("MediaBlobStore: oversized stored media is rejected") {
   pike::test::TempDir tmp;
   pike::MediaBlobStore store{tmp.Path()};
   const auto ref = store.StoreBytes(AsBytes(MakeSimplePdfWithPagesCount(1)));

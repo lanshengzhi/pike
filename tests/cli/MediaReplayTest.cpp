@@ -71,8 +71,12 @@ TEST_CASE("Print mode verifies stored images on replay and resubmission") {
   REQUIRE(send(true) == std::vector<std::string>{original});
   CHECK(send(false) == std::vector<std::string>{original});
   WriteFile(*path, replacement);
-  CHECK(send(false).empty());
-  CheckHas(requests.front(), "[Attachment unavailable: pic.png]");
-  CHECK(send(true) == std::vector<std::string>{original, original});
-  CHECK(send(false) == std::vector<std::string>{original, original});
+  SUBCASE("replay omits the replacement") {
+    CHECK(send(false).empty());
+    CHECK(requests.front().contains("[Attachment unavailable: pic.png]"));
+  }
+  SUBCASE("resubmission restores both references") {
+    CHECK(send(true) == std::vector<std::string>{original, original});
+    CHECK(send(false) == std::vector<std::string>{original, original});
+  }
 }
