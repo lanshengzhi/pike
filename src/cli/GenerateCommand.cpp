@@ -625,26 +625,39 @@ pike::Task<pike::Result<SingleStreamOutcome>> RunSingleStreamOnce(
   co_return out;
 }
 
+// L1 §3 completion failures shared by direct Generate and investigation:
+// length truncation is incomplete even when partial text parses, and refusal
+// or filtering cannot report success.
+pike::Status FinishReasonFailure(std::string_view label,
+                                 pike::ai::FinishReason reason) {
+  if (reason == pike::ai::FinishReason::kLength) {
+    return pike::Fail(
+        pike::ErrorCode::kProtocolError,
+        std::string{label} +
+            " reply is incomplete: generation hit the output token limit "
+            "(finish reason: length)");
+  }
+  if (reason == pike::ai::FinishReason::kContentFilter) {
+    return pike::Fail(
+        pike::ErrorCode::kProtocolError,
+        std::string{label} +
+            " reply was refused or filtered (finish reason: content_filter)");
+  }
+  return pike::Ok();
+}
+
 // L1 §3 completion contract for Generate (applied to structured results by Q57
-// and #349): length truncation is incomplete even when the partial text parses,
-// refusal/filtering, tool-only or empty replies and missing termination cannot
-// report success. Failures here never trigger another inference.
+// and #349): refusal/filtering, tool-only or empty replies and missing
+// termination cannot report success. Failures here never trigger another
+// inference.
 pike::Status ValidateGenerateCompletion(const SingleStreamOutcome& out) {
   if (!out.saw_finish) {
     return pike::Fail(pike::ErrorCode::kProtocolError,
                       "generate_text stream ended without a finish reason");
   }
-  if (out.finish_reason == pike::ai::FinishReason::kLength) {
-    return pike::Fail(
-        pike::ErrorCode::kProtocolError,
-        "generate_text reply is incomplete: generation hit the output token "
-        "limit (finish reason: length)");
-  }
-  if (out.finish_reason == pike::ai::FinishReason::kContentFilter) {
-    return pike::Fail(
-        pike::ErrorCode::kProtocolError,
-        "generate_text reply was refused or filtered (finish reason: "
-        "content_filter)");
+  if (const auto st = FinishReasonFailure("generate_text", out.finish_reason);
+      !st) {
+    return std::unexpected(st.error());
   }
   if (out.saw_tool_call ||
       out.finish_reason == pike::ai::FinishReason::kToolCalls) {
@@ -1060,19 +1073,16 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
   // Session RunOutcome stays kCompleted on length truncation or content
   // filtering; check the final turn's finish reason so a parseable prefix of
   // an incomplete or filtered reply cannot report success (L1 §3, #349).
-  if (!run_out.hit_turn_limit &&
-      run_out.finish_reason == pike::ai::FinishReason::kLength) {
-    co_return pike::Fail(
-        pike::ErrorCode::kProtocolError,
-        "generate_text investigation reply is incomplete: generation hit "
-        "the output token limit (finish reason: length)");
-  }
-  if (!run_out.hit_turn_limit &&
-      run_out.finish_reason == pike::ai::FinishReason::kContentFilter) {
-    co_return pike::Fail(
-        pike::ErrorCode::kProtocolError,
-        "generate_text investigation reply was refused or filtered "
-        "(finish reason: content_filter)");
+  if (!run_out.hit_turn_limit) {
+    if (const auto st = FinishReasonFailure("generate_text investigation",
+                                            run_out.finish_reason);
+        !st) {
+      co_return std::unexpected(st.error());
+    }
+    if (!pike::HasNonWhitespace(run_out.final_text)) {
+      co_return pike::Fail(pike::ErrorCode::kProtocolError,
+                           "generate_text investigation reply was empty");
+    }
   }
 
   const auto& snap = channel->Snapshot();

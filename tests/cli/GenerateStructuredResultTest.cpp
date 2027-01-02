@@ -20,21 +20,42 @@ namespace {
 using pike::testing::HttpResponseScript;
 using pike::testing::LoopbackHttpServer;
 
-enum class LoopProtocol { kChatCompletions, kResponses };
+enum class LoopProtocol {
+  kChatCompletions,
+  kResponses,
+  kAnthropicMessages,
+  kGeminiGenerateContent,
+};
 
 constexpr LoopProtocol kProtocols[] = {LoopProtocol::kChatCompletions,
                                        LoopProtocol::kResponses};
 
 std::string_view ProtocolConfigName(LoopProtocol p) {
-  return p == LoopProtocol::kChatCompletions
-             ? std::string_view{"openai_chat_completions"}
-             : std::string_view{"openai_responses"};
+  switch (p) {
+    case LoopProtocol::kChatCompletions:
+      return "openai_chat_completions";
+    case LoopProtocol::kResponses:
+      return "openai_responses";
+    case LoopProtocol::kAnthropicMessages:
+      return "anthropic_messages";
+    case LoopProtocol::kGeminiGenerateContent:
+      return "gemini_generate_content";
+  }
+  return "";
 }
 
 std::string_view ProtocolLabel(LoopProtocol p) {
-  return p == LoopProtocol::kChatCompletions
-             ? std::string_view{"chat_completions"}
-             : std::string_view{"responses"};
+  switch (p) {
+    case LoopProtocol::kChatCompletions:
+      return "chat_completions";
+    case LoopProtocol::kResponses:
+      return "responses";
+    case LoopProtocol::kAnthropicMessages:
+      return "anthropic_messages";
+    case LoopProtocol::kGeminiGenerateContent:
+      return "gemini_generate_content";
+  }
+  return "";
 }
 
 constexpr std::string_view kObjectSchema =
@@ -134,7 +155,7 @@ HttpResponseScript ChatToolOnlyScript() {
   return SseScript({body});
 }
 
-std::string ResponsesSseEvent(std::string_view type, std::string_view json) {
+std::string SseEvent(std::string_view type, std::string_view json) {
   return "event: " + std::string{type} + "\ndata: " + std::string{json} +
          "\n\n";
 }
@@ -188,7 +209,7 @@ std::string ResponsesCreatedSse() {
   w.Field("status", "in_progress");
   w.EndObject();
   w.EndObject();
-  return ResponsesSseEvent("response.created", w.Finish());
+  return SseEvent("response.created", w.Finish());
 }
 
 HttpResponseScript ResponsesReplyScript(
@@ -198,12 +219,10 @@ HttpResponseScript ResponsesReplyScript(
     std::string_view incomplete_reason = {}) {
   std::string body = ResponsesCreatedSse();
   if (!content.empty()) {
-    body += ResponsesSseEvent("response.output_text.delta",
-                              ResponsesDeltaJson(content));
+    body += SseEvent("response.output_text.delta", ResponsesDeltaJson(content));
   }
-  body += ResponsesSseEvent(
-      terminal_type,
-      ResponsesTerminalJson(terminal_type, status, incomplete_reason));
+  body += SseEvent(terminal_type, ResponsesTerminalJson(terminal_type, status,
+                                                        incomplete_reason));
   return SseScript({body});
 }
 
@@ -212,12 +231,12 @@ HttpResponseScript ResponsesSplitReplyScript(
   std::vector<std::string> frames;
   frames.push_back(ResponsesCreatedSse());
   for (const auto& piece : pieces) {
-    frames.push_back(ResponsesSseEvent("response.output_text.delta",
-                                       ResponsesDeltaJson(piece)));
+    frames.push_back(
+        SseEvent("response.output_text.delta", ResponsesDeltaJson(piece)));
   }
-  frames.push_back(ResponsesSseEvent(
-      "response.completed",
-      ResponsesTerminalJson("response.completed", "completed")));
+  frames.push_back(
+      SseEvent("response.completed",
+               ResponsesTerminalJson("response.completed", "completed")));
   return SseScript(std::move(frames));
 }
 
@@ -235,59 +254,78 @@ HttpResponseScript ResponsesToolOnlyScript() {
   w.EndObject();
   w.EndObject();
   std::string body = ResponsesCreatedSse();
-  body += ResponsesSseEvent("response.output_item.done", w.Finish());
-  body += ResponsesSseEvent(
-      "response.completed",
-      ResponsesTerminalJson("response.completed", "completed"));
+  body += SseEvent("response.output_item.done", w.Finish());
+  body += SseEvent("response.completed",
+                   ResponsesTerminalJson("response.completed", "completed"));
   return SseScript({body});
 }
 
 HttpResponseScript ResponsesUnterminatedEofScript(std::string_view content) {
   std::string body = ResponsesCreatedSse();
-  body += ResponsesSseEvent("response.output_text.delta",
-                            ResponsesDeltaJson(content));
+  body += SseEvent("response.output_text.delta", ResponsesDeltaJson(content));
   return SseScript({body});
 }
 
 HttpResponseScript ResponsesIncompleteReasonScript(
     std::optional<std::string_view> reason) {
-  pike::json::Writer w;
-  w.BeginObject();
-  w.Field("type", "response.incomplete");
-  w.BeginObject("response");
-  w.Field("id", "resp_1");
-  w.Field("model", "gen-1");
-  w.Field("status", "incomplete");
-  if (reason.has_value()) {
-    w.BeginObject("incomplete_details");
-    w.Field("reason", *reason);
-    w.EndObject();
-  }
-  w.EndObject();
-  w.EndObject();
-  std::string body = ResponsesCreatedSse();
-  body += ResponsesSseEvent("response.output_text.delta",
-                            ResponsesDeltaJson(R"({"branch":"x"})"));
-  body += ResponsesSseEvent("response.incomplete", w.Finish());
-  return SseScript({body});
+  return ResponsesReplyScript(R"({"branch":"x"})", "response.incomplete",
+                              "incomplete", reason.value_or(""));
 }
 
 HttpResponseScript ResponsesCompletedStatusScript(
     std::string_view nested_status) {
+  return ResponsesReplyScript(R"({"branch":"x"})", "response.completed",
+                              nested_status);
+}
+
+HttpResponseScript AnthropicReplyScript(std::string_view content,
+                                        bool terminate = true) {
+  pike::json::Writer delta;
+  delta.BeginObject();
+  delta.Field("type", "content_block_delta");
+  delta.Field("index", 0);
+  delta.BeginObject("delta");
+  delta.Field("type", "text_delta");
+  delta.Field("text", content);
+  delta.EndObject();
+  delta.EndObject();
+  std::string body = SseEvent(
+      "message_start",
+      R"({"type":"message_start","message":{"model":"gen-1","usage":{"input_tokens":10,"output_tokens":1}}})");
+  body += SseEvent("content_block_delta", delta.Finish());
+  body += SseEvent(
+      "message_delta",
+      R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}})");
+  if (terminate) {
+    body += SseEvent("message_stop", R"({"type":"message_stop"})");
+  }
+  return SseScript({body});
+}
+
+HttpResponseScript GeminiReplyScript(std::string_view content,
+                                     bool terminate = true) {
   pike::json::Writer w;
   w.BeginObject();
-  w.Field("type", "response.completed");
-  w.BeginObject("response");
-  w.Field("id", "resp_1");
-  w.Field("model", "gen-1");
-  w.Field("status", nested_status);
+  w.Field("modelVersion", "gen-1");
+  w.BeginArray("candidates");
+  w.BeginObject();
+  w.BeginObject("content");
+  w.BeginArray("parts");
+  w.BeginObject();
+  w.Field("text", content);
+  w.EndObject();
+  w.EndArray();
+  w.EndObject();
+  if (terminate) w.Field("finishReason", "STOP");
+  w.EndObject();
+  w.EndArray();
+  w.BeginObject("usageMetadata");
+  w.Field("promptTokenCount", 10);
+  w.Field("candidatesTokenCount", 5);
+  w.Field("totalTokenCount", 15);
   w.EndObject();
   w.EndObject();
-  std::string body = ResponsesCreatedSse();
-  body += ResponsesSseEvent("response.output_text.delta",
-                            ResponsesDeltaJson(R"({"branch":"x"})"));
-  body += ResponsesSseEvent("response.completed", w.Finish());
-  return SseScript({body});
+  return SseScript({"data: " + w.Finish() + "\n\n"});
 }
 
 HttpResponseScript ToolOnlyScript(LoopProtocol p) {
@@ -362,7 +400,10 @@ class LoopbackGatewayFixture {
     cfg.BeginObject("providers");
     cfg.BeginObject("gw");
     cfg.Field("protocol", ProtocolConfigName(protocol_));
-    cfg.Field("base_url", server_.BaseUrl() + "/v1");
+    const bool versioned_base =
+        protocol_ != LoopProtocol::kAnthropicMessages &&
+        protocol_ != LoopProtocol::kGeminiGenerateContent;
+    cfg.Field("base_url", server_.BaseUrl() + (versioned_base ? "/v1" : ""));
     cfg.BeginArray("models");
     cfg.BeginObject();
     cfg.Field("id", "gen-1");
@@ -552,49 +593,52 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Generate structured result rejects fences prose multiple values and "
-    "malformed JSON without repair") {
-  const std::vector<std::string_view> rejected = {
-      "```json\n{\"branch\":\"x\"}\n```",
-      "```\n{\"branch\":\"x\"}\n```",
-      "Here is the JSON: {\"branch\":\"x\"}",
-      "{\"branch\":\"x\"}\nDone.",
-      "Result: {\"branch\":\"x\"} ({note})",
-      "{\"branch\":\"one\"} {\"branch\":\"two\"}",
-      "{\"a\":1}\n[1,2]",
-      "true false",
-      "1 2",
-      "\v{\"branch\":\"x\"}",
-      "{\"branch\":\"x\"}\f",
-      "\xC2\xA0{\"branch\":\"x\"}",
-      "\xEF\xBB\xBF{\"branch\":\"x\"}",
-      "{\"branch\":}",
-      "{branch:\"x\"}",
-      "{'branch':'x'}",
-      "[1, 2,]",
-      "01",
-      "NaN",
-      "Infinity",
-      "hello world",
-      "{\"branch\":\"unterminated",
-      "{\"branch\":",
-      "tru",
-      "",
-      " \n\t ",
+    "Generate structured result rejects replies that are not exactly one JSON "
+    "value") {
+  const auto check_rejected = [](const std::vector<std::string_view>& replies) {
+    for (const LoopProtocol p : kProtocols) {
+      pike::test::TempDir cwd;
+      LoopbackGatewayFixture gw{p, cwd.Path()};
+      CAPTURE(ProtocolLabel(p));
+      for (const auto reply : replies) {
+        CAPTURE(reply);
+        const auto call = gw.RunJson(
+            BuildRequest("Generate structured result", kObjectSchema),
+            ReplyScript(p, reply));
+        CheckRejectedStructured(p, call);
+      }
+    }
   };
 
-  for (const LoopProtocol p : kProtocols) {
-    pike::test::TempDir cwd;
-    LoopbackGatewayFixture gw{p, cwd.Path()};
-    CAPTURE(ProtocolLabel(p));
-    for (const auto reply : rejected) {
-      CAPTURE(reply);
-      const auto call =
-          gw.RunJson(BuildRequest("Generate structured result", kObjectSchema),
-                     ReplyScript(p, reply));
-      CheckRejectedStructured(p, call);
-    }
+  SUBCASE("markdown fences") {
+    check_rejected(
+        {"```json\n{\"branch\":\"x\"}\n```", "```\n{\"branch\":\"x\"}\n```"});
   }
+
+  SUBCASE("prose before or after a value") {
+    check_rejected({"Here is the JSON: {\"branch\":\"x\"}",
+                    "{\"branch\":\"x\"}\nDone.",
+                    "Result: {\"branch\":\"x\"} ({note})"});
+  }
+
+  SUBCASE("multiple JSON values") {
+    check_rejected({"{\"branch\":\"one\"} {\"branch\":\"two\"}",
+                    "{\"a\":1}\n[1,2]", "true false", "1 2"});
+  }
+
+  SUBCASE("non-JSON whitespace") {
+    check_rejected({"\v{\"branch\":\"x\"}", "{\"branch\":\"x\"}\f",
+                    "\xC2\xA0{\"branch\":\"x\"}",
+                    "\xEF\xBB\xBF{\"branch\":\"x\"}"});
+  }
+
+  SUBCASE("malformed or truncated JSON") {
+    check_rejected({"{\"branch\":}", "{branch:\"x\"}", "{'branch':'x'}",
+                    "[1, 2,]", "01", "NaN", "Infinity", "hello world",
+                    "{\"branch\":\"unterminated", "{\"branch\":", "tru"});
+  }
+
+  SUBCASE("empty or whitespace-only reply") { check_rejected({"", " \n\t "}); }
 }
 
 TEST_CASE(
@@ -705,41 +749,104 @@ TEST_CASE("Generate Responses rejects missing or anomalous terminal evidence") {
   }
 }
 
-TEST_CASE(
-    "Investigate structured result rejects length-truncated final reply "
-    "without "
-    "synthesis inference") {
-  for (const LoopProtocol p : kProtocols) {
-    pike::test::TempDir cwd;
-    LoopbackGatewayFixture gw{p, cwd.Path()};
-    CAPTURE(ProtocolLabel(p));
-    const auto call = gw.RunJson(
-        BuildRequest("Inspect and report", kObjectSchema, "branch_name", true,
-                     cwd.Path()),
-        ReplyScript(p, R"({"branch":"ok"})", pike::ai::FinishReason::kLength));
-    CHECK(call.proc.exit_code == 1);
-    CheckSinglePostBoundary(call);
-    const auto parsed = pike::json::Parse(call.proc.stdout_text);
-    if (parsed.has_value()) {
-      CHECK(parsed->Contains("error"));
+TEST_CASE("Investigate rejects incomplete or empty final replies") {
+  const auto check_rejected = [](std::string_view reply,
+                                 pike::ai::FinishReason reason,
+                                 std::optional<std::string_view> schema) {
+    for (const LoopProtocol p : kProtocols) {
+      pike::test::TempDir cwd;
+      LoopbackGatewayFixture gw{p, cwd.Path()};
+      CAPTURE(ProtocolLabel(p));
+      const auto call =
+          gw.RunJson(BuildRequest("Inspect and report", schema, "branch_name",
+                                  true, cwd.Path()),
+                     ReplyScript(p, reply, reason));
+      CheckRejectedStructured(p, call);
+    }
+  };
+
+  SUBCASE("length-truncated final reply with parseable text") {
+    check_rejected(R"({"branch":"ok"})", pike::ai::FinishReason::kLength,
+                   kObjectSchema);
+  }
+
+  SUBCASE("content-filtered final reply with parseable text") {
+    check_rejected(R"({"branch":"ok"})", pike::ai::FinishReason::kContentFilter,
+                   kObjectSchema);
+  }
+
+  SUBCASE("empty final reply with output_schema fails without synthesis") {
+    for (const std::string_view reply :
+         {std::string_view{""}, std::string_view{" \n\t "}}) {
+      CAPTURE(reply);
+      check_rejected(reply, pike::ai::FinishReason::kStop, kObjectSchema);
+    }
+  }
+
+  SUBCASE("empty final reply without output_schema fails") {
+    for (const std::string_view reply :
+         {std::string_view{""}, std::string_view{" \n\t "}}) {
+      CAPTURE(reply);
+      check_rejected(reply, pike::ai::FinishReason::kStop, std::nullopt);
     }
   }
 }
 
 TEST_CASE(
-    "Investigate structured result rejects content-filtered final reply "
-    "without synthesis") {
-  for (const LoopProtocol p : kProtocols) {
+    "Generate rejects Anthropic and Gemini streams without terminal evidence") {
+  const auto check_unterminated = [](LoopProtocol p) {
     pike::test::TempDir cwd;
     LoopbackGatewayFixture gw{p, cwd.Path()};
     CAPTURE(ProtocolLabel(p));
-    const auto call =
-        gw.RunJson(BuildRequest("Inspect and report", kObjectSchema,
-                                "branch_name", true, cwd.Path()),
-                   ReplyScript(p, R"({"branch":"ok"})",
-                               pike::ai::FinishReason::kContentFilter));
-    CHECK(call.proc.exit_code == 1);
+    const auto reply = [p](std::string_view content) {
+      return p == LoopProtocol::kAnthropicMessages
+                 ? AnthropicReplyScript(content, /*terminate=*/false)
+                 : GeminiReplyScript(content, /*terminate=*/false);
+    };
+
+    const auto with_schema = gw.RunJson(BuildRequest("Generate", kObjectSchema),
+                                        reply(R"({"branch":"x"})"));
+    CheckRejectedStructured(p, with_schema);
+
+    const auto plain =
+        gw.RunJson(BuildRequest("Generate", std::nullopt), reply("plain text"));
+    CHECK(plain.proc.exit_code == 1);
+    CheckSinglePostBoundary(plain);
+  };
+
+  SUBCASE("Anthropic stream ends without message_stop") {
+    check_unterminated(LoopProtocol::kAnthropicMessages);
+  }
+
+  SUBCASE("Gemini stream ends without finishReason") {
+    check_unterminated(LoopProtocol::kGeminiGenerateContent);
+  }
+}
+
+TEST_CASE(
+    "Generate accepts terminated Anthropic and Gemini structured replies") {
+  const auto check_terminated = [](LoopProtocol p) {
+    pike::test::TempDir cwd;
+    LoopbackGatewayFixture gw{p, cwd.Path()};
+    CAPTURE(ProtocolLabel(p));
+    const auto script = p == LoopProtocol::kAnthropicMessages
+                            ? AnthropicReplyScript(R"({"branch":"ok"})")
+                            : GeminiReplyScript(R"({"branch":"ok"})");
+    const auto call = gw.RunJson(
+        BuildRequest("Generate structured result", kObjectSchema), script);
+    REQUIRE(call.proc.exit_code == 0);
     CheckSinglePostBoundary(call);
+    const auto env = pike::test::ParseJson(call.proc.stdout_text);
+    CHECK(pike::test::RequireField(env, "json") ==
+          pike::test::ParseJson(R"({"branch":"ok"})"));
+  };
+
+  SUBCASE("Anthropic message_stop") {
+    check_terminated(LoopProtocol::kAnthropicMessages);
+  }
+
+  SUBCASE("Gemini finishReason") {
+    check_terminated(LoopProtocol::kGeminiGenerateContent);
   }
 }
 

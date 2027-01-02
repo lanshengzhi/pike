@@ -289,6 +289,8 @@ TEST_CASE(
                          .reasoning_levels = std::vector<ThinkingLevel>{}},
   };
   ModelRuntime rt = ModelRuntime::FromConfig(http, std::move(cfg));
+  const std::string branch_schema =
+      R"({"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"]})";
 
   SUBCASE(
       "default model, explicit unknown model fail-fast, and thinking "
@@ -372,15 +374,13 @@ TEST_CASE(
   }
 
   SUBCASE("output_schema native success forwards schema natively in one POST") {
-    const std::string schema =
-        R"({"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"]})";
     queue.push_back(MakeOpenAiChatSse(R"({"branch":"feat/native"})"));
 
     GenerateTextRequest req{};
     req.prompt = "Generate a git branch name";
     req.output_schema = GenerateOutputSchemaWire{
         .name = "branch_name",
-        .json_schema = pike::json::RawJson{schema},
+        .json_schema = pike::json::RawJson{branch_schema},
         .strict = true,
     };
 
@@ -406,14 +406,11 @@ TEST_CASE(
     // (decision: final reconciliation Q57 keeps fallback removal separate).
     // However, every structured reply -- including a fallback reply -- must
     // satisfy L1 §3 single-value JSON and normal completion (#349).
-    const std::string schema =
-        R"({"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"]})";
-
     GenerateTextRequest req{};
     req.prompt = "Generate a git branch name";
     req.output_schema = GenerateOutputSchemaWire{
         .name = "branch_name",
-        .json_schema = pike::json::RawJson{schema},
+        .json_schema = pike::json::RawJson{branch_schema},
         .strict = true,
     };
 
