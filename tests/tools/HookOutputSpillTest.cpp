@@ -12,7 +12,7 @@
 namespace hook_spill_test {
 
 using pike::test::TempDir;
-using pike::tools::BudgetHookAdditionalContext;
+using pike::tools::BudgetHookText;
 using pike::tools::HookOutputSpillContext;
 using pike::tools::WrapHookContextBlock;
 
@@ -57,8 +57,8 @@ std::string MakeLargeContext() {
 }  // namespace hook_spill_test
 
 TEST_CASE(
-    "HookOutputSpill: within-budget text and limit 0 pass through without "
-    "writing spill files") {
+    "HookOutputSpill: within-budget text passes through without writing spill "
+    "files") {
   using namespace hook_spill_test;
   TempDir dir;
   HookOutputSpillContext ctx{};
@@ -68,11 +68,11 @@ TEST_CASE(
   ctx.label = "guard-hook";
 
   const std::string small(200, 'x');
-  CHECK(BudgetHookAdditionalContext(small, 2500, ctx) == small);
+  CHECK(BudgetHookText(small, ctx) == small);
 
   const std::string large = MakeLargeContext();
   REQUIRE(large.size() > 20000U);
-  CHECK(BudgetHookAdditionalContext(large, 0, ctx) == large);
+  CHECK(BudgetHookText(large, ctx, large.size()) == large);
 
   std::error_code ec;
   CHECK_FALSE(std::filesystem::exists(ctx.artifacts_dir, ec));
@@ -90,14 +90,13 @@ TEST_CASE(
   ctx.label = "bash/hook_7";
 
   const std::string text = MakeLargeContext();
-  const std::uint64_t limit = 100;
-  const std::string preview = BudgetHookAdditionalContext(text, limit, ctx);
+  const std::size_t limit = 400U;
+  const std::string preview = BudgetHookText(text, ctx, limit);
 
   CAPTURE(preview);
   CHECK(preview != text);
   CHECK(preview.size() < text.size() / 4U);
-  CHECK(preview.size() <= limit * 4U);
-  CHECK((preview.size() + 3U) / 4U <= limit);
+  CHECK(preview.size() <= limit);
   CHECK(preview.find("HEAD_MARKER_BEGIN") != std::string::npos);
   CHECK(preview.find("TAIL_MARKER_END") != std::string::npos);
   CHECK(preview.find("truncated") != std::string::npos);
@@ -112,7 +111,7 @@ TEST_CASE(
   // A second oversized context must get a distinct file and never overwrite
   // the first recovery file referenced earlier in the transcript.
   const std::string text2 = std::string{"SECOND_HEAD\n"} + MakeLargeContext();
-  const std::string preview2 = BudgetHookAdditionalContext(text2, limit, ctx);
+  const std::string preview2 = BudgetHookText(text2, ctx, limit);
   const auto files_after = RegularFilesIn(expected_dir);
   REQUIRE(files_after.size() == 2U);
   CHECK(pike::test::ReadFile(files[0]) == text);
@@ -127,8 +126,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "HookOutputSpill: multibyte UTF-8 stays codepoint-aligned and inside "
-    "token budget") {
+    "HookOutputSpill: multibyte UTF-8 stays codepoint-aligned and inside byte "
+    "budget") {
   using namespace hook_spill_test;
   TempDir dir;
   HookOutputSpillContext ctx{};
@@ -143,12 +142,11 @@ TEST_CASE(
   }
   text += "\nTAIL_终点";
 
-  const std::uint64_t limit = 80;
-  const std::string preview = BudgetHookAdditionalContext(text, limit, ctx);
+  const std::size_t limit = 320U;
+  const std::string preview = BudgetHookText(text, ctx, limit);
   CAPTURE(preview);
   CHECK(preview != text);
-  CHECK(preview.size() <= limit * 4U);
-  CHECK((preview.size() + 3U) / 4U <= limit);
+  CHECK(preview.size() <= limit);
   CHECK(IsValidUtf8(preview));
   CHECK(preview.find("HEAD_起点") != std::string::npos);
   CHECK(preview.find("TAIL_终点") != std::string::npos);
@@ -169,21 +167,21 @@ TEST_CASE(
   ctx.label = "tiny";
 
   const std::string text = MakeLargeContext();
-  for (const std::uint64_t tiny : {std::uint64_t{1}, std::uint64_t{2},
-                                   std::uint64_t{4}, std::uint64_t{8}}) {
-    const std::string out = BudgetHookAdditionalContext(text, tiny, ctx);
-    CHECK(out.size() <= tiny * 4U);
+  for (const std::size_t tiny :
+       {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+    const std::string out = BudgetHookText(text, ctx, tiny);
+    CHECK(out.size() <= tiny);
   }
 
   // Force IO failure: place a regular file where a parent directory is needed.
   const std::string blocking_file = dir.Path() + "/not_a_dir";
   pike::test::WriteFile(blocking_file, "plain file");
   ctx.artifacts_dir = blocking_file + "/nested/artifacts";
-  const std::uint64_t limit = 100;
-  const std::string fallback = BudgetHookAdditionalContext(text, limit, ctx);
+  const std::size_t limit = 400U;
+  const std::string fallback = BudgetHookText(text, ctx, limit);
   CAPTURE(fallback);
   CHECK(fallback != text);
-  CHECK(fallback.size() <= limit * 4U);
+  CHECK(fallback.size() <= limit);
   CHECK(fallback.find("could not be persisted") != std::string::npos);
 }
 

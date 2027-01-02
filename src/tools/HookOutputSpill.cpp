@@ -1,9 +1,7 @@
 #include "pike/tools/HookOutputSpill.hpp"
 
-#include "ReadKernel.hpp"
 #include "SpillDir.hpp"
 #include "pike/support/FileUtils.hpp"
-#include "pike/support/UniqueFd.hpp"
 #include "pike/support/Utf8.hpp"
 
 #include <cstddef>
@@ -15,57 +13,8 @@
 
 namespace pike::tools::hook_spill_detail {
 
-constexpr std::uint64_t kWrapperReserveQuarters = 32U;
-constexpr std::uint64_t kWrapperReserveSkipBelow = 64U;
-std::uint64_t EstimateQuarters(std::string_view text) noexcept {
-  return read_kernel::MeasureUtf8Segment(text).token_quarters;
-}
-
-std::uint64_t SaturatedMul4(std::uint64_t v) noexcept {
-  return v > std::numeric_limits<std::uint64_t>::max() / 4U
-             ? std::numeric_limits<std::uint64_t>::max()
-             : v * 4U;
-}
-
-std::size_t PrefixBytesWithin(std::string_view text, std::uint64_t max_q,
-                              std::size_t max_bytes) noexcept {
-  const auto slice = read_kernel::SliceUtf8ToBudget(
-      text, std::numeric_limits<std::uint64_t>::max(), max_q);
-  const std::string_view prefix = text.substr(0, slice.byte_len);
-  return pike::utf8::SafeCutHead(prefix, max_bytes);
-}
-
-std::size_t SuffixStartWithin(std::string_view text, std::uint64_t max_q,
-                              std::size_t max_bytes) noexcept {
-  std::size_t cur = text.size();
-  const std::size_t min_byte_pos = cur > max_bytes ? cur - max_bytes : 0U;
-  std::uint64_t used_q = 0U;
-  while (cur > min_byte_pos) {
-    std::size_t prev = cur - 1U;
-    std::size_t cont = 0U;
-    while (prev > 0U &&
-           pike::utf8::IsContinuationByte(
-               static_cast<unsigned char>(text[prev])) &&
-           cont < 3U) {
-      --prev;
-      ++cont;
-    }
-    std::size_t next = prev;
-    char32_t cp = 0xFFFDU;
-    if (!pike::utf8::DecodeNext(text, next, cp) || next != cur) {
-      prev = cur - 1U;
-      cp = 0xFFFDU;
-    }
-    const std::uint64_t q = read_kernel::TokenQuarters(cp);
-    if (used_q + q > max_q) break;
-    used_q += q;
-    cur = prev;
-  }
-  if (cur < min_byte_pos) {
-    return pike::utf8::SafeCutTail(text, max_bytes);
-  }
-  return cur;
-}
+constexpr std::string_view kContextPrefix = "<hook_context>\n";
+constexpr std::string_view kContextSuffix = "\n</hook_context>";
 
 std::string MakeMarker(bool unpersisted, std::size_t omitted_bytes,
                        const std::string& spill_path) {
@@ -86,48 +35,35 @@ std::optional<std::string> WriteVerbatimSpillFile(
   if (dir.empty()) return std::nullopt;
 
   auto written = pike::WriteExclusivePrivateFile(
-      dir, ".log", text, "hook additional_context spill", spill_ctx.label);
+      dir, ".log", text, "hook text spill", spill_ctx.label);
   if (!written.has_value()) return std::nullopt;
   return *written;
 }
 
-std::string BuildHeadTailPreview(std::string_view text, std::uint64_t budget_q,
-                                 std::size_t max_bytes,
-                                 const std::string& spill_path) {
+std::string BuildPreview(std::string_view text, std::size_t budget_bytes,
+                         const std::string& spill_path) {
+  if (budget_bytes == 0U) return {};
+  if (text.size() <= budget_bytes) return std::string{text};
   const bool unpersisted = spill_path.empty();
-  const std::uint64_t usable_q = budget_q > kWrapperReserveSkipBelow
-                                     ? budget_q - kWrapperReserveQuarters
-                                     : budget_q;
-  const std::size_t usable_b =
-      max_bytes > kWrapperReserveQuarters
-          ? max_bytes - static_cast<std::size_t>(kWrapperReserveQuarters)
-          : max_bytes;
-
+  // Reserve enough bytes for the longest possible marker (maximum omitted
+  // count) so the final preview never exceeds the byte budget.
   const std::string reserve_marker = MakeMarker(
       unpersisted, std::numeric_limits<std::size_t>::max(), spill_path);
-  const std::uint64_t reserve_q = EstimateQuarters(reserve_marker);
-  const std::size_t reserve_b = reserve_marker.size();
-  if (reserve_q > usable_q || reserve_b > usable_b) {
-    const std::size_t head_only = PrefixBytesWithin(text, budget_q, max_bytes);
-    return std::string{text.substr(0, head_only)};
+  if (budget_bytes <= reserve_marker.size() + 2U) {
+    return std::string{
+        text.substr(0U, pike::utf8::SafeCutHead(text, budget_bytes))};
   }
-
-  const std::uint64_t rem_q = usable_q - reserve_q;
-  const std::size_t rem_b = usable_b - reserve_b;
-  const std::uint64_t head_q = rem_q / 2U;
-  const std::uint64_t tail_q = rem_q - head_q;
-  const std::size_t head_b = rem_b / 2U;
-  const std::size_t tail_b = rem_b - head_b;
-
-  const std::size_t head_end = PrefixBytesWithin(text, head_q, head_b);
-  std::size_t tail_start = SuffixStartWithin(text, tail_q, tail_b);
+  const std::size_t remaining = budget_bytes - reserve_marker.size();
+  const std::size_t head_budget = remaining / 2U;
+  const std::size_t tail_budget = remaining - head_budget;
+  const std::size_t head_end = pike::utf8::SafeCutHead(text, head_budget);
+  std::size_t tail_start = pike::utf8::SafeCutTail(text, tail_budget);
   if (tail_start < head_end) tail_start = head_end;
-
   const std::size_t omitted = tail_start - head_end;
   const std::string marker = MakeMarker(unpersisted, omitted, spill_path);
   std::string out;
   out.reserve(head_end + marker.size() + (text.size() - tail_start));
-  out.append(text.substr(0, head_end));
+  out.append(text.substr(0U, head_end));
   out.append(marker);
   out.append(text.substr(tail_start));
   return out;
@@ -137,34 +73,39 @@ std::string BuildHeadTailPreview(std::string_view text, std::uint64_t budget_q,
 
 namespace pike::tools {
 
-std::string BudgetHookAdditionalContext(
-    std::string_view text, std::uint64_t limit_tokens,
-    const HookOutputSpillContext& spill_ctx) {
-  if (limit_tokens == 0U || text.empty()) return std::string{text};
-  const std::uint64_t budget_q = hook_spill_detail::SaturatedMul4(limit_tokens);
-  if (hook_spill_detail::EstimateQuarters(text) <= budget_q) {
-    return std::string{text};
-  }
-
-  const std::size_t max_bytes =
-      budget_q > static_cast<std::uint64_t>(
-                     std::numeric_limits<std::size_t>::max())
-          ? std::numeric_limits<std::size_t>::max()
-          : static_cast<std::size_t>(budget_q);
-
+std::string BudgetHookText(std::string_view text,
+                           const HookOutputSpillContext& spill_ctx,
+                           std::size_t limit_bytes) {
+  if (text.empty() || text.size() <= limit_bytes) return std::string{text};
   const auto spill_path =
       hook_spill_detail::WriteVerbatimSpillFile(text, spill_ctx);
-  return hook_spill_detail::BuildHeadTailPreview(
-      text, budget_q, max_bytes, spill_path.value_or(std::string{}));
+  return hook_spill_detail::BuildPreview(text, limit_bytes,
+                                         spill_path.value_or(std::string{}));
+}
+
+std::string BudgetHookContextBlock(std::string_view raw_text,
+                                   const HookOutputSpillContext& spill_ctx,
+                                   std::size_t limit_bytes) {
+  if (raw_text.empty()) return {};
+  const std::size_t wrapper_bytes = hook_spill_detail::kContextPrefix.size() +
+                                    hook_spill_detail::kContextSuffix.size();
+  if (wrapper_bytes + raw_text.size() <= limit_bytes) {
+    return WrapHookContextBlock(raw_text);
+  }
+  if (limit_bytes <= wrapper_bytes) return {};
+  const std::string preview =
+      BudgetHookText(raw_text, spill_ctx, limit_bytes - wrapper_bytes);
+  return WrapHookContextBlock(preview);
 }
 
 std::string WrapHookContextBlock(std::string_view budgeted_text) {
   if (budgeted_text.empty()) return {};
   std::string out;
-  out.reserve(budgeted_text.size() + 32U);
-  out.append("<hook_context>\n");
+  out.reserve(hook_spill_detail::kContextPrefix.size() + budgeted_text.size() +
+              hook_spill_detail::kContextSuffix.size());
+  out.append(hook_spill_detail::kContextPrefix);
   out.append(budgeted_text);
-  out.append("\n</hook_context>");
+  out.append(hook_spill_detail::kContextSuffix);
   return out;
 }
 

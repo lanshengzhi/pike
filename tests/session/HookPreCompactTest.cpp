@@ -916,8 +916,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "HookPreCompact: budgets additional_context via Output Spill and honors "
-    "limit 0") {
+    "HookPreCompact: budgets combined additional_context via aggregate Output "
+    "Spill") {
   using namespace pike::session;
   hook_pc_test::Env env;
   const std::string in_a = env.root.Path() + "/spill-a.jsonl";
@@ -928,12 +928,10 @@ TEST_CASE(
   env.WriteUserHooks({
       hook_pc_test::CaptureHookJson(
           "spill-budgeted", env.root.Path(), "spill_a.sh", in_a,
-          hook_pc_test::ContextStdout(huge_ctx), "manual",
-          "{\"additional_context_limit\":60}"),
+          hook_pc_test::ContextStdout(huge_ctx), "manual"),
       hook_pc_test::CaptureHookJson(
           "spill-disabled", env.root.Path(), "spill_b.sh", in_b,
-          hook_pc_test::ContextStdout(verbatim_ctx), "manual",
-          "{\"additional_context_limit\":0}"),
+          hook_pc_test::ContextStdout(verbatim_ctx), "manual"),
   });
   env.Open({.turns = {TextTurn("a1"), TextTurn("a2"), TextTurn("SUM_SPILL")}});
 
@@ -949,7 +947,7 @@ TEST_CASE(
   if (instrs.empty()) return;
   const std::string& s = instrs.back();
   CHECK(s.find(verbatim_ctx) != std::string::npos);
-  CHECK(s.find(std::string(500, 'A')) == std::string::npos);
+  CHECK(s.find(std::string(10000, 'A')) == std::string::npos);
 
   // Spill marker carries recovery path to file holding the FULL verbatim text.
   const std::string path_key = "bytes omitted; full output in ";
@@ -962,7 +960,7 @@ TEST_CASE(
   const std::string spill_path =
       s.substr(p0 + path_key.size(), p1 - (p0 + path_key.size()));
   CHECK(spill_path.find(env.root.Path()) == 0U);
-  CHECK(ReadFileOrEmpty(spill_path) == huge_ctx);
+  CHECK(ReadFileOrEmpty(spill_path).find(huge_ctx) != std::string::npos);
 }
 
 TEST_CASE(

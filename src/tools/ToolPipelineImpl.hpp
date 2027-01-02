@@ -31,6 +31,10 @@
 
 namespace pike::tools {
 
+namespace hook_blocks {
+class HookTextBatch;
+}  // namespace hook_blocks
+
 namespace detail {
 
 [[nodiscard]] inline std::string FirstLine(std::string_view text) {
@@ -167,6 +171,13 @@ struct ToolPipeline::Impl {
       pike::WeakHandle<Impl> owner, ToolApprovalRequest request,
       pike::CancelToken token, OperatorWaitObserver on_wait_changed = {});
 
+  struct NestedHookContextItem {
+    std::string call_id{};
+    bool is_post_tool{false};
+    std::string raw{};
+    std::string label{};
+  };
+
   // Outcome of `pre_tool_use` Lifecycle Hook gating prior to policy approval.
   struct PreToolHookGate {
     std::optional<ToolOutcome> early_outcome{};
@@ -174,35 +185,36 @@ struct ToolPipeline::Impl {
     bool arguments_rewritten{false};
     ToolApprovalRequest approval_request{};
     detail::ValidatedCall call{};
-    std::string additional_context_block{};
+    // Raw combined `additional_context` (unbudgeted) plus its spill label.
+    std::string additional_context_raw{};
+    std::string hook_label{};
+    // Non-empty when `early_outcome` is a Hook denial; counts as Hook text.
+    std::string denial_text{};
   };
   [[nodiscard]] static pike::Task<PreToolHookGate> RunPreToolUseHooks(
       pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
       detail::CallContext ctx, detail::CallRoute route,
       ToolApprovalRequest approval_request, pike::CancelToken token);
-  // Attaches a budgeted `<hook_context>` block to `outcome` text (and text
-  // `content_blocks`) on direct/`tool_call` routes, or accumulates it onto the
-  // enclosing outer `codemode` result for nested Script Execution calls.
-  // Shared by `pre_tool_use` (`is_post_tool == false`) and `post_tool_use`
-  // (`is_post_tool == true`).
-  void ApplyToolHookContext(const detail::CallContext& ctx,
-                            std::string_view call_id, bool is_post_tool,
-                            const std::string& context_block,
-                            ToolOutcome& outcome);
-  // Moves and removes all nested contexts accumulated under `outer_call_id`
-  // (sorted deterministically by inner call id, pre before post per inner
-  // call) and appends them to `outcome` via `AppendHookTextBlock`.
-  void DrainNestedHookContexts(std::string_view outer_call_id,
-                               ToolOutcome& outcome);
+  // Stores raw (unbudgeted) nested-call Hook context onto its enclosing outer
+  // `codemode` result so one aggregate budget applies at the outward result.
+  void StoreNestedHookContext(std::string_view outer_call_id,
+                              std::string_view call_id, bool is_post_tool,
+                              std::string raw, std::string label);
+  // Moves out all nested contexts accumulated under `outer_call_id` (sorted
+  // deterministically by inner call id, pre before post per inner call).
+  [[nodiscard]] std::vector<NestedHookContextItem> TakeNestedHookContexts(
+      std::string_view outer_call_id);
   // Runs matching synchronous `post_tool_use` Lifecycle Hooks after a tool
-  // body actually executed, folding `updated_output` and applying budgeted
-  // `<hook_context>` context (or accumulating it for outer `codemode`).
-  // Never runs for pre-execution denials, declines, or Aborted calls, and
-  // never flips `outcome.success`.
+  // body actually executed, folding `updated_output`. Direct results collect
+  // raw Hook context and replacement text on `hook_batch` for the shared
+  // outward budget; nested Script Execution calls store raw context on their
+  // enclosing outer `<codemode>` result instead. Never runs for pre-execution
+  // denials, declines, or Aborted calls, and never flips `outcome.success`.
   [[nodiscard]] static pike::Task<ToolOutcome> RunPostToolUseHooks(
       pike::WeakHandle<Impl> owner, detail::ValidatedCall call,
       detail::CallContext ctx, detail::CallRoute route, ToolOutcome outcome,
-      pike::CancelToken token);
+      pike::CancelToken token,
+      hook_blocks::HookTextBatch* hook_batch = nullptr);
   [[nodiscard]] std::shared_ptr<HookRunner> EnsureHookRunner();
 
   void RecordObservedFile(const std::string& resolved_path);
@@ -239,13 +251,8 @@ struct ToolPipeline::Impl {
   ExecutionPolicy execution_policy{};
   std::shared_ptr<const pike::config::HooksConfig> hooks_config{};
   std::shared_ptr<HookRunner> hook_runner{};
-  struct NestedHookContextItem {
-    std::string call_id{};
-    bool is_post_tool{false};
-    std::string block{};
-  };
   // Outer `codemode` call id -> nested (`pre_tool_use` and `post_tool_use`)
-  // `<hook_context>` blocks awaiting aggregation onto the outer `codemode`
+  // raw Hook context pieces awaiting aggregation onto the outer `codemode`
   // result. Only touched on the reactor `loop` (`ExecuteCall` frames).
   std::map<std::string, std::vector<NestedHookContextItem>>
       nested_hook_contexts{};

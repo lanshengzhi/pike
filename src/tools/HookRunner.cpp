@@ -540,7 +540,6 @@ HookRunOutcome MakeCancelledHookOutcome(const config::HookDefinition& def,
   out.hook_run_id = std::move(hook_run_id);
   out.name = DefaultHookDisplayName(def);
   out.source = def.source;
-  out.additional_context_limit = def.additional_context_limit;
   out.decision = HookDecision::kPass;
   out.cancelled = true;
   out.duration_ms = duration_ms;
@@ -558,7 +557,6 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
   out.hook_run_id = std::move(hook_run_id);
   out.name = DefaultHookDisplayName(def);
   out.source = def.source;
-  out.additional_context_limit = def.additional_context_limit;
   out.duration_ms = duration_ms;
 
   std::string error_detail;

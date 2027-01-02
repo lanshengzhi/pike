@@ -1,10 +1,15 @@
 #pragma once
 
-#include <cstdint>
+#include <cstddef>
 #include <string>
 #include <string_view>
 
 namespace pike::tools {
+
+// Aggregate Hook text allowance per outward business result (L4 Q491 / L6
+// Q130): one fixed internal 10,000 B budget shared by all Hook contributions,
+// separators and `<hook_context>` wrappers.
+inline constexpr std::size_t kHookTextLimitBytes = 10'000U;
 
 // Inputs locating the Output Spill directory and the optional filename prefix
 // for spilled hook context files. Every file gets a Pike-generated random name
@@ -27,26 +32,28 @@ struct HookOutputSpillContext {
   bool operator==(const HookOutputSpillContext&) const = default;
 };
 
-// Budgets one hook's `additional_context` text against `limit_tokens` using
-// Pike's Output Spill directory/naming facilities and read-kernel token
-// estimation (`read_kernel::TokenQuarters`: ASCII 1/4 token, wide CJK/emoji
-// 1 token, other non-ASCII 1/2 token; estimated tokens = `(quarters + 3) / 4`).
+// Budgets one combined Hook text batch against `limit_bytes` (default
+// `kHookTextLimitBytes`, 10,000 B) using Pike's Output Spill directory/naming
+// facilities.
 //
-// - `limit_tokens == 0` (spilling disabled) or text within budget: returns
-//   `text` unchanged verbatim and writes no file.
-// - Over budget (`limit_tokens > 0`): writes the FULL verbatim `text` bytes
-//   to a new unique spill file and returns a UTF-8-safe head + marker + tail
-//   preview. The marker contains the omitted byte count and the recovery
-//   spill file path. Both returned byte length (`<= limit_tokens * 4`) and
-//   `TokenQuarters` sum (`<= limit_tokens * 4` quarters) stay within budget,
-//   with a small reserve (32 quarters) left so wrapping in
-//   `<hook_context>\n...\n</hook_context>` still fits the budget. Head and
-//   tail are non-empty for reasonable budgets (e.g. >= ~80 tokens).
+// - Text within budget: returns `text` unchanged verbatim and writes no file.
+// - Over budget: writes the FULL verbatim `text` bytes to a new unique spill
+//   file and returns a UTF-8-safe head + marker + tail preview no larger than
+//   `limit_bytes` in UTF-8 bytes. The marker contains the omitted byte count
+//   and the recovery spill file path. Head and tail are non-empty for
+//   reasonable budgets.
 // - Spill write failure: degrades to a bounded head/tail preview stating full
 //   output could not be persisted (still within budget; never throws).
-[[nodiscard]] std::string BudgetHookAdditionalContext(
-    std::string_view text, std::uint64_t limit_tokens,
-    const HookOutputSpillContext& spill_ctx);
+[[nodiscard]] std::string BudgetHookText(
+    std::string_view text, const HookOutputSpillContext& spill_ctx,
+    std::size_t limit_bytes = kHookTextLimitBytes);
+
+// Budgets a combined Hook context payload and wraps it in the canonical
+// `<hook_context>\n...\n</hook_context>` boundary. The wrapper bytes count
+// toward `limit_bytes`; text within budget is returned wrapped verbatim.
+[[nodiscard]] std::string BudgetHookContextBlock(
+    std::string_view raw_text, const HookOutputSpillContext& spill_ctx,
+    std::size_t limit_bytes = kHookTextLimitBytes);
 
 // Wraps budgeted hook context text in the canonical Lifecycle Hook context
 // boundary `<hook_context>\n...\n</hook_context>`. Returns `""` when
