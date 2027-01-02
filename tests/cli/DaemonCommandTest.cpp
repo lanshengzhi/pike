@@ -172,7 +172,7 @@ struct RunningTestDaemon {
 
 }  // namespace
 
-TEST_CASE("Daemon CLI parsing and --warm-cache validation") {
+TEST_CASE("Daemon CLI parsing") {
   const auto parsed = ParsePikeCli(
       std::vector<std::string_view>{"pike", "daemon", "status", "--json"});
   REQUIRE(parsed.has_value());
@@ -185,16 +185,6 @@ TEST_CASE("Daemon CLI parsing and --warm-cache validation") {
   CHECK(with_agent_dir->action == CliAction::kDaemon);
   CHECK(with_agent_dir->agent_dir == "/tmp/custom-agent");
   CHECK(with_agent_dir->daemon_args == std::vector<std::string>{"start"});
-
-  const auto warm_ok = ParsePikeCli(std::vector<std::string_view>{
-      "pike", "--mode", "agents", "--warm-cache"});
-  REQUIRE(warm_ok.has_value());
-  CHECK(warm_ok->action == CliAction::kAgents);
-  CHECK(warm_ok->agent_warm_prefix_cache);
-
-  const auto warm_bad =
-      ParsePikeCli(std::vector<std::string_view>{"pike", "--warm-cache"});
-  CheckErr(warm_bad, ErrorCode::kInvalidArgument);
 }
 
 TEST_CASE("Daemon start CLI parsing: --idle-ttl and --max-sessions") {

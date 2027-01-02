@@ -509,16 +509,14 @@ Result<MediaRef> MediaBlobStore::StoreBytes(std::span<const std::uint8_t> bytes,
   PIKE_ASSIGN_OR_RETURN(const ValidatedMedia meta, ValidateMediaBytes(bytes));
   PIKE_ASSIGN_OR_RETURN(const std::string target_path, BlobPath(meta.sha256));
 
-  // Idempotent deduplication: skip rewriting when an identical secure blob is
-  // already persisted on disk.
-  struct stat st{};
-  const bool already_present =
-      (::lstat(target_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
-       (st.st_mode & 077) == 0 &&
-       static_cast<std::uint64_t>(st.st_size) == meta.byte_size);
-  if (!already_present) {
-    const std::string_view view{reinterpret_cast<const char*>(bytes.data()),
-                                bytes.size()};
+  const std::string_view view{reinterpret_cast<const char*>(bytes.data()),
+                              bytes.size()};
+  // Compare the complete stored content with the validated input, including
+  // after publication. A matching length alone cannot justify deduplication.
+  const auto read_stored = [&] {
+    return ReadSecureRegularFile(target_path, "media blob", view.size());
+  };
+  if (read_stored() != view) {
     PIKE_TRY(WriteFileAtomically(target_path, view,
                                  AtomicWriteOptions{
                                      .mode = 0600,
@@ -529,6 +527,12 @@ Result<MediaRef> MediaBlobStore::StoreBytes(std::span<const std::uint8_t> bytes,
                                      .fsync = true,
                                      .label = "media blob",
                                  }));
+    PIKE_ASSIGN_OR_RETURN(const std::string stored, read_stored());
+    if (stored != view) {
+      return Fail(
+          ErrorCode::kIoError,
+          "media blob content mismatch after writing '" + target_path + "'");
+    }
   }
 
   return MediaRef{
@@ -554,15 +558,18 @@ Result<MediaRef> MediaBlobStore::StoreFile(std::string_view path,
 
 Result<std::string> MediaBlobStore::ReadBytes(std::string_view sha256) const {
   PIKE_ASSIGN_OR_RETURN(const std::string target_path, BlobPath(sha256));
-  return ReadSecureRegularFile(target_path, "media blob");
+  PIKE_ASSIGN_OR_RETURN(
+      std::string bytes,
+      ReadSecureRegularFile(target_path, "media blob", kMaxPdfAttachmentBytes));
+  if (Sha256Hex(bytes) != sha256) {
+    return Fail(ErrorCode::kIoError,
+                "media blob SHA-256 mismatch for '" + target_path + "'");
+  }
+  return bytes;
 }
 
 bool MediaBlobStore::Contains(std::string_view sha256) const {
-  const auto path = BlobPath(sha256);
-  if (!path.has_value()) {
-    return false;
-  }
-  return VerifySecureRegularFile(*path, "media blob").has_value();
+  return ReadBytes(sha256).has_value();
 }
 
 }  // namespace pike

@@ -222,18 +222,6 @@ vector<string> SubcommandRowNames(string_view help) {
   return SortUnique(std::move(names));
 }
 
-bool HasCompletedAgentResult(string_view stdout_text, string_view id) {
-  for (const Value& doc : ParseJsonLines(stdout_text)) {
-    if (doc.GetString("type") != string_view{"agent_result"}) continue;
-    if (doc.GetString("id") != id) continue;
-    if (doc.GetString("status") == string_view{"completed"} &&
-        doc.GetString("text").value_or("").size() > 0U) {
-      return true;
-    }
-  }
-  return false;
-}
-
 bool HasAssistantTextDelta(string_view stdout_text) {
   for (const Value& doc : ParseJsonLines(stdout_text)) {
     if (doc.GetString("type") != string_view{"event"}) continue;
@@ -260,34 +248,42 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
   REQUIRE(help.exit_code == 0);
   REQUIRE(help.stderr_text.empty());
 
-  SUBCASE(
-      "synopsis advertises prompts only for prompt modes and stdin for "
-      "stdin modes") {
+  SUBCASE("synopsis shows host reading stdin without positional prompts") {
     const auto usage_lines = HelpUsageLines(help.stdout_text);
-    REQUIRE_FALSE(usage_lines.empty());
-
-    // Help must show how each stdin-request mode is invoked without implying
-    // positional prompts, and explain that these modes read on stdin.
-    for (const string_view mode :
-         {string_view{"host"}, string_view{"agents"}}) {
-      CAPTURE(mode);
-      int lines_for_mode = 0;
-      for (const auto& line : usage_lines) {
-        if (!UsageLineAdvertisesMode(line, mode)) continue;
-        ++lines_for_mode;
-        CHECK_FALSE(UsageLineHasPromptPlaceholder(line));
-      }
-      CHECK(lines_for_mode > 0);
-      CHECK(AnyLineHasBoth(help.stdout_text, mode, "stdin"));
+    bool found_host = false;
+    for (const auto& line : usage_lines) {
+      if (!UsageLineAdvertisesMode(line, "host")) continue;
+      found_host = true;
+      CHECK_FALSE(UsageLineHasPromptPlaceholder(line));
     }
+    CHECK(found_host);
+    CHECK(AnyLineHasBoth(help.stdout_text, "host", "stdin"));
   }
 
-  SUBCASE("host and agents reject positional prompts and -p with status 2") {
+  SUBCASE("retired agents mode fails as an unknown mode with status 2") {
+    const RunResult run = RunPike({"--mode", "agents"}, clean_env, cli.Root());
+    CHECK(run.exit_code == 2);
+    CHECK(run.stdout_text.empty());
+
+    const RunResult unknown =
+        RunPike({"--mode", "unknown"}, clean_env, cli.Root());
+    string expected = unknown.stderr_text;
+    const auto pos = expected.find("unknown");
+    REQUIRE(pos != string::npos);
+    expected.replace(pos, string_view{"unknown"}.size(), "agents");
+    CHECK(run.stderr_text == expected);
+  }
+
+  SUBCASE("help omits the retired mode and its options") {
+    CHECK_FALSE(help.stdout_text.contains("agents"));
+    CHECK_FALSE(help.stdout_text.contains("--max-concurrency"));
+    CHECK_FALSE(help.stdout_text.contains("--warm-cache"));
+  }
+
+  SUBCASE("host rejects positional prompts and -p with status 2") {
     for (const vector<string>& args :
          {vector<string>{"--mode", "host", "hello"},
-          vector<string>{"--mode", "agents", "hello"},
-          vector<string>{"-p", "--mode", "host"},
-          vector<string>{"-p", "--mode", "agents"}}) {
+          vector<string>{"-p", "--mode", "host"}}) {
       CAPTURE(args);
       const RunResult r = RunPike(args, clean_env, cli.Root());
       CHECK(r.exit_code == 2);
@@ -312,7 +308,7 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
     CHECK(HasAssistantTextDelta(json_run.stdout_text));
   }
 
-  SUBCASE("host and agents succeed on stdin requests without positionals") {
+  SUBCASE("host succeeds on stdin requests without positionals") {
     const vector<string> mock_env = MockEnv(cli);
 
     const RunResult host_run =
@@ -329,12 +325,6 @@ TEST_CASE("CLI help: top-level synopsis matches accepted mode inputs") {
     }
     CHECK(init_ok);
     CHECK(snapshot);
-
-    const RunResult agents_run =
-        RunPike(ModeArgs("agents"), mock_env, cli.Root(),
-                "{\"id\":\"t1\",\"prompt\":\"hi\"}\n");
-    CHECK(agents_run.exit_code == 0);
-    CHECK(HasCompletedAgentResult(agents_run.stdout_text, "t1"));
   }
 }
 

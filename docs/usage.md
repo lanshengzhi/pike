@@ -9,11 +9,10 @@ Run `pike` in your workspace. For a [development build](../README.md), substitut
 | Work interactively | `pike` | Terminal editor, optional launch prompts | Terminal UI |
 | Get the agent's last answer | `pike -p` or `pike --mode text` | Prompts, `@file`, piped text | Final assistant text |
 | Observe an agent run | `pike --mode json` | Same as text mode | One JSON event per line |
-| Run independent tasks | `pike --mode agents` | One JSON task per line on stdin | One JSON result per task |
 | Drive a session from an application | `pike --mode host` | Host Protocol frames on stdin | Responses, events and interaction requests |
 | Generate text directly | `pike generate` | Text or a JSON request | Text or one JSON result with `--json` |
 
-Without a mode flag, Pike opens the UI when **both stdin and stdout are terminals**. Redirect either stream and Pike uses text mode. With no input, plain noninteractive `pike` prints help. Explicit print modes require input. Both `host` and `agents` reject positional prompts and `-p`.
+Without a mode flag, Pike opens the UI when **both stdin and stdout are terminals**. Redirect either stream and Pike uses text mode. With no input, plain noninteractive `pike` prints help. Explicit print modes require input. `host` rejects positional prompts and `-p`.
 
 Agent runs can execute commands and change files. Print mode has no operator to answer approval requests. Review [tool selection and permissions](tools.md) before automating it. `--no-session` keeps [session history](sessions.md) in memory and still allows tool effects.
 
@@ -60,16 +59,9 @@ With `--mode json`, read the initial `snapshot` and subsequent `patch` events th
 
 To estimate usage for this invocation, take the latest `turn_telemetry_updated` patch carrying `turn_telemetry.billed_usage` for each new turn ID. Exclude earlier history and repeated totals. Context occupancy describes the latest eligible call. Check `cost_source` for estimates. Missing usage or `has_known_cost: false` leaves the charge unknown.
 
-## Run a batch or connect an application
+## Connect an application
 
-```sh
-printf '%s\n' '{"id":"a","prompt":"Say hello"}' '{"id":"b","prompt":"Say goodbye"}' |
-  PIKE_PROVIDER=mock pike --mode agents --max-concurrency 2
-```
-
-Use a unique nonempty `id` and a `prompt` per task. Optional `cwd` and `model` override the defaults. Pike reads to EOF, runs separate in-memory sessions and emits `agent_result` lines after the batch drains. Match by `id` and check each `status`, `text`, `usage` and optional `error`. Invalid input exits `2`. Any failed, aborted or truncated task makes the batch exit `1`.
-
-For live control, start `pike --mode host`, send `initialize` and follow the [Host Protocol](host-protocol.md). A successful prompt response acknowledges submission. Watch events for completion and answer interaction requests on the same connection.
+Start one `pike --mode host` process per independent Agent. The application schedules work across processes. Send `initialize` and follow the [Host Protocol](host-protocol.md). A successful prompt response acknowledges submission. Watch events for completion and answer interaction requests on the same connection.
 
 ## Generate one result
 

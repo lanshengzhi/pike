@@ -72,7 +72,7 @@ In the UI, `/export notes.jsonl` writes the reusable format and `/import notes.j
 
 Pike saves attached images and PDFs in the Media Blob Store under `blobs/` in the data directory. JSONL carries references. When moving a session between profiles, copy the referenced blobs too, preserving their digest filenames. `--session-dir` leaves the blob location unchanged.
 
-Missing blobs can appear as `[Attachment unavailable: filename]` on replay. A model change or media budget can also replace an attachment with text. Restore the missing blob or attach the original file again if the next answer depends on it.
+Pike checks the SHA-256 of stored bytes on replay. If a blob is missing or its content differs from the reference, Pike substitutes `[Attachment unavailable: filename]`. Attach the original file again to restore the shared blob for all sessions that reference it. A model change or media budget can also replace an attachment with text.
 
 ## Recover after an interruption
 

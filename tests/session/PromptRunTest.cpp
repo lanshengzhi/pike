@@ -1,7 +1,12 @@
 #include "ImageTestData.hpp"
 #include "TestDsl.hpp"
+#include "pike/support/MediaBlobStore.hpp"
+#include "pike/support/Sha256.hpp"
 
+#include <algorithm>
+#include <string>
 #include <unistd.h>
+#include <variant>
 
 namespace {
 
@@ -11,6 +16,14 @@ using namespace pike::session;
 using namespace pike::test;
 using namespace pike::tools;
 using namespace std::chrono_literals;
+
+bool HasImage(const InferenceRequest& request) {
+  return std::ranges::any_of(request.messages, [](const auto& message) {
+    return std::ranges::any_of(message.content_blocks, [](const auto& block) {
+      return std::holds_alternative<ImageBlock>(block);
+    });
+  });
+}
 
 RecoveryConfig FastRec(std::chrono::milliseconds base,
                        std::chrono::milliseconds tick,
@@ -89,6 +102,42 @@ TEST_CASE("PromptRun: multi-turn loop, error survival, and bash framing") {
   }
 }
 
+TEST_CASE(
+    "PromptRun: a warm cache cannot hide a same-size replacement on retry") {
+  SessionTestFixture f;
+  auto& [loop, ws, pipe] = f;
+  TempSessionDir sessions;
+  TempDir data;
+  const std::string original = MakeMinimalPng(2, 3);
+  std::string replacement = original;
+  replacement.back() ^= 1;
+  const std::string path = ws.Path() + "/pic.png";
+  WriteFile(path, original);
+
+  auto rt = ModelRuntime::CreateMock(
+      {.turns = {ErrorTurn(ErrorCode::kRateLimited, "retry"),
+                 TextTurn("done")}});
+  const SessionCoordinator::Config config{
+      .model = "mock", .recovery = FastRec(2ms, 1ms), .data_dir = data.Path()};
+  auto coord = OpenDurableSession(
+      loop, rt, pipe, SessionOpenSpec::New("", sessions.path()), config);
+  const SubmitPrompt prompt{.prompt = "inspect",
+                            .attachments = {{.path = path}}};
+  const auto blob = MediaBlobStore{data.Path()}.BlobPath(Sha256Hex(original));
+  REQUIRE(blob.has_value());
+  auto sub = OnFirstPatch<RecoveryRetryScheduled>(
+      *coord, [&] { WriteFile(*blob, replacement); });
+  REQUIRE(SubmitPromptAndWait(loop, *coord, prompt).has_value());
+  const auto requests = rt.Inference().RecordedRequests();
+  REQUIRE(requests.size() == 2U);
+  REQUIRE(HasImage(requests.front()));
+  CHECK_FALSE(HasImage(requests.back()));
+  CHECK(std::ranges::any_of(
+      coord->Snapshot().resources.diagnostics, [](const auto& d) {
+        return d.scope == "media" && d.message.contains("pic.png");
+      }));
+}
+
 TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
   SessionTestFixture f;
   auto& [loop, ws, pipe] = f;
@@ -160,13 +209,6 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
   }
 
   SUBCASE("vision gate filters images per-model while persisting tool result") {
-    auto has_img = [](const InferenceRequest& r) {
-      return std::ranges::any_of(r.messages, [](const auto& m) {
-        return std::ranges::any_of(m.content_blocks, [](const auto& b) {
-          return std::holds_alternative<ImageBlock>(b);
-        });
-      });
-    };
     struct Case {
       const char* name;
       std::string model;
@@ -206,7 +248,7 @@ TEST_CASE("PromptRun: interleaved blocks, vision gate, and shell env") {
       REQUIRE(rec != nullptr);
       CHECK(rec->success);
       REQUIRE(run.models.Inference().RecordedRequests().size() == 2);
-      CHECK(has_img(run.models.Inference().RecordedRequests().back()) ==
+      CHECK(HasImage(run.models.Inference().RecordedRequests().back()) ==
             tc.expect_img_in_request);
     }
   }

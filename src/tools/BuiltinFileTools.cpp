@@ -1799,7 +1799,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                                     !options.raw_script_text &&
                                     !options.max_chars.has_value();
   if (is_direct_model_read && !args.limit.has_value() &&
-      (effective_offset == 1 || effective_offset == 0)) {
+      effective_offset == 1) {
     struct stat st{};
     if (::stat(resolved.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_size > 0 &&
@@ -1808,12 +1808,6 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
       effective_limit = read_kernel::kBlindLargeFilePreviewLines;
       effective_max_chars = read_kernel::kBlindLargeFilePreviewMaxChars;
     }
-  }
-  if (args.column_offset.has_value() && effective_offset < 1) {
-    return FailOutcome(
-        request,
-        pike::MakeError(pike::ErrorCode::kInvalidArgument,
-                        "read: column_offset requires a forward offset"));
   }
   const read_kernel::ReadRequest kernel_req{
       .display_path = args.path,
@@ -2072,12 +2066,7 @@ MultiFileOutcome ExecuteReadMany(const ToolCallRequest& request,
         }
         w.EndArray();
         w.Field("match_count", match_count);
-        w.Field("truncated",
-                text->has_more ||
-                    std::ranges::any_of(
-                        text->page.lines, [](const read_kernel::LineSlice& l) {
-                          return l.soft_truncated_kept_chars > 0U;
-                        }));
+        w.Field("truncated", text->has_more);
         w.EndObject();
         continue;
       }

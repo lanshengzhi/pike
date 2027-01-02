@@ -2,6 +2,7 @@
 
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
+#include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 
 #include <array>
@@ -1005,14 +1006,22 @@ ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
 
 namespace {
 
+pike::Result<void> ValidateReadCursor(std::string_view name,
+                                      read_kernel::ReadCursor cursor) {
+  if (!cursor.IsValid()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      pike::StrCat({name,
+                                    ": offset must be nonzero and coordinates "
+                                    "must be within ±2147483647"}));
+  }
+  return {};
+}
+
 pike::Result<ReadManyArgs> ValidateReadManyArguments(
     std::string_view arguments) {
   PIKE_ASSIGN_OR_RETURN(auto args,
                         ParseArgs<ReadManyArgs>("read_many", arguments));
-  if (args.offset.has_value() && *args.offset == 0) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read_many: offset must not be 0");
-  }
+  PIKE_TRY(ValidateReadCursor("read_many", {args.offset.value_or(1)}));
   for (std::size_t i = 0U; i < args.paths.size(); ++i) {
     if (!pike::HasNonWhitespace(args.paths[i])) {
       return pike::Fail(pike::ErrorCode::kToolValidationFailed,
@@ -1069,6 +1078,8 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       PIKE_ASSIGN_OR_RETURN(
           auto args, ParseArgs<ReadArgs>(call.name, call.arguments, policy));
       PIKE_TRY(CheckNonEmpty(call.name, "path", args.path, /*trim=*/true));
+      PIKE_TRY(ValidateReadCursor(call.name, {args.offset.value_or(1),
+                                              args.column_offset.value_or(0)}));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kWrite: {
