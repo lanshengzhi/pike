@@ -45,6 +45,9 @@ class TerminalPort {
   // Emits raw ANSI/terminal output bytes produced by the TUI renderer
   // (including OSC 52 clipboard sequences).
   virtual void WriteOutput(std::string_view bytes) = 0;
+  // False after an incomplete write. A differential frame depends on every
+  // earlier write having reached the terminal.
+  [[nodiscard]] virtual bool OutputComplete() const noexcept { return true; }
 
   // Optional current viewport dimensions queried after an external editor
   // or SuspendProcess() hands the terminal back.

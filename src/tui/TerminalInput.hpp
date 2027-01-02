@@ -97,6 +97,9 @@ class TerminalInputParser {
   }
   [[nodiscard]] std::vector<InputEvent> Feed(std::string_view bytes,
                                              bool hold_trailing_esc = false);
+  [[nodiscard]] bool HasPendingInput() const noexcept {
+    return in_paste_ || !pending_.empty();
+  }
   [[nodiscard]] bool HasPendingEscape() const noexcept {
     return !in_paste_ && pending_ == "\x1b";
   }

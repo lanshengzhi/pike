@@ -2664,9 +2664,15 @@ struct HostSessionEndpoint::Impl {
     const auto weak = lifetime.Weak();
 
     if (cmd == "set_execution_policy") {
+      const auto params = pike::json::ParseDoc(params_json);
+      if (!params || !params->Root().IsObject() || params->Root().Size() != 1) {
+        SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,
+                  "set_execution_policy requires exactly one policy");
+        return;
+      }
       host_wire::SetExecutionPolicyParamsWire p{};
-      if (const auto st = pike::json::FromJsonString(
-              params_json, p, host_wire::kLenientDecodePolicy);
+      if (const auto st = pike::json::FromJson(params->Root(), p,
+                                               host_wire::kStrictDecodePolicy);
           !st.has_value()) {
         SendError(env.id, cmd, st.error());
         return;

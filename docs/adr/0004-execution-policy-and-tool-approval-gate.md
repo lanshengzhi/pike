@@ -14,7 +14,7 @@ A multi-file call presents all targets for one decision. Each underlying read, e
 
 ## Waiting for a decision
 
-Pike serializes Tool Approvals and checks policy again at the front of the queue. A Session Grant can settle later requests in its scope without duplicate prompts. Setting Execution Policy clears those grants and reevaluates the open approval without rewriting Session Genesis. A required approval fails closed when no interaction handler is available. MCP elicitation asks a separate question that policy cannot answer for the operator.
+Pike serializes Tool Approvals and checks policy again at the front of the queue. A Session Grant can settle later requests in its scope without duplicate prompts. The [Host Protocol](../host-protocol.md#execution-policy-and-project-trust) requires a preset or a complete category map for each replacement. The Session Channel checks the candidate against launch authority before publishing it. Rejection preserves grants and the open approval. A successful replacement clears those grants and reevaluates the open approval without rewriting Session Genesis. A required approval fails closed when no interaction handler is available. MCP elicitation asks a separate question that policy cannot answer for the operator.
 
 Declining a tool skips unstarted calls in the same direct batch so the model can adapt to feedback. A decline with feedback inside `codemode` stops the script. The Prompt Run can continue in either case. Cancelling the approval interrupts the run.
 

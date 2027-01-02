@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,7 +28,8 @@ namespace pike {
 // blocking waits. Failed spawns and destruction hand killed children to the
 // reactor; if pidfd setup fails, timer-driven waitpid retries need no new
 // descriptor. The reactor must continue to be pumped for reaping to finish.
-// At reactor teardown only a non-blocking final reap is possible. A child
+// At reactor teardown, detached shutdowns get one shared cleanup deadline.
+// Other children get a non-blocking final reap. A child
 // still exiting can remain a zombie until another owner reaps it or the
 // parent exits; SIGKILL does not guarantee prompt exit.
 //
@@ -161,7 +163,7 @@ class ProcDriver {
   // Kills any in-flight children and closes their pipe descriptors without
   // waiting for exits; the reactor reaps the children asynchronously on
   // later dispatches. Keep pumping the reactor until cleanup completes;
-  // teardown performs only a best-effort non-blocking reap.
+  // normal teardown performs only a best-effort non-blocking reap.
   ~ProcDriver();
 
   ProcDriver(const ProcDriver&) = delete;
@@ -181,6 +183,13 @@ class ProcDriver {
   [[nodiscard]] Result<OpId> Spawn(std::vector<std::string> argv,
                                    SpawnConfig config, OutputCallback on_output,
                                    ExitCallback on_exit);
+
+  // Hand all remaining children over to the reactor for orderly shutdown.
+  // Stop delivering callbacks, close stdin immediately and allow each child
+  // to exit before applying its configured termination grace. The reactor
+  // keeps the driver alive until all operations complete or teardown expires.
+  static void Shutdown(std::unique_ptr<ProcDriver> driver,
+                       EventLoop::Milliseconds input_grace) noexcept;
 
   // Requests termination of an in-flight child: signals its process group
   // (including orphaned group members that survived the leader) with SIGKILL
@@ -223,7 +232,11 @@ class ProcDriver {
       OpId op) const;
 
  private:
+  friend class EventLoop;
   struct Child;
+
+  void CollectCleanupWatches(OpId op, std::unordered_set<int>& fds,
+                             std::unordered_set<OpId>& timers) const;
 
   void DrainStream(OpId op, Stream stream);
   void OnStreamEof(OpId op, Stream stream);

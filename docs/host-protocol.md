@@ -169,9 +169,16 @@ Dismiss a withdrawn question on `interaction_cancelled`, using `request_id`, `ki
 The Host connection is privileged. Use a private channel and control which callers can send commands. Project Trust governs loading workspace resources. Execution Policy governs tool calls. Neither provides OS isolation for arbitrary shell commands.
 
 - Inspect `resources.project_trust_state`, `project_trusted`, `has_trust_requiring_resources` and `detected_local_resources`. Headless startup skips trust-requiring resources in an undecided workspace. A false `session_spec.project_trust_override` prevents later grants through `set_project_trust`. A true override grants the selected directory. See [Project Trust](configuration.md) for the discovery range. `set_project_trust` accepts `action` of `trust`, `trust_parent`, `untrust`, `clear`, `trust_session_only` or `untrust_session_only`. The last two apply only to this session.
-- Local stdio starts with `full_access`. Supply the complete policy when replacing it. Omitted restrictions can revert to `allow`. To require approvals, send `set_execution_policy` with `params` such as `{"policy":{"preset":"approval_required"}}` before submitting prompts. A daemon client can set `session_spec.execution_policy` at creation. The response and `execution_policy_changed` carry `policy`. Replacing policy clears session grants and re-evaluates pending approvals.
-- A policy starts from `preset` (`full_access` by default, `approval_required` or `auto_accept_edits`). Override categories with `allow`, `ask` or `deny` using `read_workspace`, `read_outside_workspace`, `edit_workspace`, `edit_outside_workspace`, `bash`, `mcp_read_only`, `mcp_mutating` and `other_dynamic`. An `ask` requiring a decision fails closed without an interaction handler. User or explicit hooks can approve a policy `ask`. Project hooks can only tighten policy.
-- `extra_roots` extends workspace classification for reads and writes. `extra_read_roots` extends it only for reads. Pike resolves paths before authorization. `tool_rules` maps names to dispositions. `mcp_server_rules` maps server names to `read_only`, `mutating` and `tool_rules` overrides. Direct operations, targets of `tool_call` and nested `codemode` operations go through the same gate. `read_many` also checks `read`, and `edit_many` checks `edit` for `edits` and `write` for `content`. The strictest applicable rule wins across the batch.
+- Local stdio starts with `full_access`. A daemon client can set `session_spec.execution_policy` at creation. The launch policy bounds later replacements, including on reattach. A client can narrow permissions and restore them within that limit. Startup tool exclusions still apply.
+- Send `set_execution_policy` with a complete `policy` object. For example, `{"policy":{"preset":"approval_required"}}` requires approval for workspace edits. Choose `full_access`, `approval_required` or `auto_accept_edits` and optionally tighten its dispositions, or omit `preset` and specify all eight categories. Each takes `allow`, `ask` or `deny`.
+
+  ```json
+  {"policy":{"read_workspace":"allow","read_outside_workspace":"ask","edit_workspace":"deny","edit_outside_workspace":"deny","bash":"deny","mcp_read_only":"ask","mcp_mutating":"deny","other_dynamic":"deny"}}
+  ```
+
+- A successful replacement clears Session Grants and re-evaluates pending Tool Approvals. The response and `execution_policy_changed` carry `policy`. An invalid or incomplete replacement returns `invalid_argument` and preserves the current policy, grants and pending approvals. Examples include `{}`, an empty preset, a partial category map, a duplicate key and an empty rule.
+- `extra_roots` extends workspace classification for reads and writes. `extra_read_roots` extends it only for reads. Supply existing directories. Pike resolves relative paths against the Session working directory. `tool_rules` maps names to dispositions. `mcp_server_rules` maps server names to `read_only`, `mutating` and `tool_rules` restrictions. Direct operations, targets of `tool_call` and nested `codemode` operations go through the same gate. `read_many` also checks `read`, and `edit_many` checks `edit` for `edits` and `write` for `content`. The strictest applicable rule wins across the batch.
+- An `ask` requiring a decision fails closed without an interaction handler. User or explicit hooks can approve a policy `ask`. Project hooks can only tighten policy.
 
 ### Shell commands
 
@@ -209,7 +216,9 @@ Retry, compaction, cache and [queue](#queue-interruption-and-recovery) overrides
 
 ## Session operations
 
-When idle, `new_session` (optional `session_id`, `parent_session`, `name`), `resume_session` (`session_path_or_id`), `clone_session` (copy the tree and cursor) and `import_session` (`input_path`) replace the attached session. Each returns `session_id` and `session_locator`. Opening a session does not start a Prompt Run. `export_session` returns `output_path` and emits `session_exported`. Supply an `output_path` ending in `.jsonl` for portable history. Otherwise Pike exports HTML.
+When idle, `new_session` (optional `session_id`, `parent_session`, `name`), `resume_session` (`session_path_or_id`), `clone_session` (copy the tree and cursor) and `import_session` (`input_path`) replace the attached session. Each returns `session_id` and `session_locator`. Opening a session does not start a Prompt Run.
+
+`export_session` writes the entire session tree as JSONL. Omit `output_path` or pass an empty string to use `pike-session-<session-id>.jsonl` in the session workspace. An explicit path can have any suffix. The response returns `output_path` and the `session_exported` patch includes that path and `format` set to `jsonl`.
 
 Use `set_session_name` with `name` to rename the whole session. The latest rename applies to every branch, including the root. Use `set_entry_label` with `target_id` and `label` to label a record. Send a null `label` to remove it.
 

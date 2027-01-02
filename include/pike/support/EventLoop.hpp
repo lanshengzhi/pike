@@ -37,6 +37,8 @@ struct AsyncOp {
   }
 };
 
+class ProcDriver;
+
 // Single-threaded Linux epoll reactor with monotonic timer deadlines
 // (timerfd) and a non-reentrant event pump (RunUntil) used by outer CLI/test
 // boundaries to drive asynchronous operations to completion on the same
@@ -58,6 +60,8 @@ class EventLoop {
   using Milliseconds = std::chrono::milliseconds;
 
   EventLoop();
+  // Allow detached process cleanup up to three seconds across all drivers.
+  // Only cleanup watches run during teardown.
   ~EventLoop();
   EventLoop(const EventLoop&) = delete;
   EventLoop& operator=(const EventLoop&) = delete;
@@ -161,6 +165,8 @@ class EventLoop {
   [[nodiscard]] std::string DescribePending() const;
 
  private:
+  friend class ProcDriver;
+
   struct TimerEntry {
     Deadline deadline;
     std::uint64_t seq;
@@ -213,6 +219,10 @@ class EventLoop {
 
   std::size_t frame_depth_{0};
   std::vector<std::move_only_function<void()>> parked_releases_{};
+
+  // Keep detached drivers alive through their last group signal and reap.
+  // Destroy drivers before the fd and timer registries they use.
+  std::unordered_map<OpId, std::shared_ptr<ProcDriver>> closing_drivers_;
 };
 
 }  // namespace pike
