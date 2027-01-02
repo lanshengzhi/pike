@@ -1,6 +1,7 @@
 #include "pike/config/HooksConfig.hpp"
 
 #include "pike/config/AgentPaths.hpp"
+#include "pike/config/ToolNames.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/UniqueFd.hpp"
@@ -37,8 +38,6 @@ std::string_view HookErrorPolicyName(HookErrorPolicy policy) noexcept {
       return "warn";
     case HookErrorPolicy::kDeny:
       return "deny";
-    case HookErrorPolicy::kDefault:
-      return "default";
   }
   return "warn";
 }
@@ -88,7 +87,8 @@ pike::Result<HookMatcher> HookMatcher::Compile(std::string_view pattern) {
   impl->literals = hooks_cfg_detail::SplitAlternation(pattern);
   for (const auto& name : impl->literals) {
     const bool group =
-        name.starts_with("mcp__") && name.ends_with("__*") && name.size() > 8;
+        name == "mcp__*" ||
+        (name.starts_with("mcp__") && name.ends_with("__*") && name.size() > 8);
     const auto literal =
         std::string_view{name}.substr(0, name.size() - (group ? 1 : 0));
     if (literal.empty() || !std::ranges::all_of(literal, [](char ch) {
@@ -102,15 +102,19 @@ pike::Result<HookMatcher> HookMatcher::Compile(std::string_view pattern) {
   return HookMatcher{std::move(impl)};
 }
 
-bool HookMatcher::Matches(std::string_view value) const noexcept {
+bool HookMatcher::Matches(std::string_view value,
+                          std::string_view service) const noexcept {
   if (!impl_) {
     return true;
   }
-  return std::ranges::any_of(impl_->literals, [value](const auto& name) {
-    return name == value || (name.ends_with('*') &&
-                             value.starts_with(std::string_view{name}.substr(
-                                 0, name.size() - 1)));
-  });
+  return std::ranges::any_of(
+      impl_->literals, [value, service](const auto& name) {
+        if (name == value) return true;
+        if (service.empty()) return false;
+        if (name == "mcp__*") return true;
+        return name.starts_with("mcp__") && name.ends_with("__*") &&
+               std::string_view{name}.substr(5, name.size() - 8) == service;
+      });
 }
 
 bool HookMatcher::operator==(const HookMatcher& other) const noexcept {
@@ -166,6 +170,14 @@ pike::Result<HookDefinition> DecodeAndNormalizeEntry(
   def.timeout_ms = slot.default_timeout_ms;
   def.source = source;
   def.source_path = path;
+  if (auto unique = elem.RejectDuplicateKeys(); !unique)
+    return reject(unique.error().message);
+  for (auto key : {"sandbox", "env"}) {
+    if (auto object = elem.Find(key); object) {
+      if (auto unique = object.RejectDuplicateKeys(); !unique)
+        return reject(unique.error().message);
+    }
+  }
   const pike::Status st = pike::json::FromJson(
       elem, def,
       {.unknown_keys = pike::json::UnknownKeyPolicy::kReject,
@@ -181,53 +193,54 @@ pike::Result<HookDefinition> DecodeAndNormalizeEntry(
                           [](const auto& arg) { return arg.contains('\0'); })) {
     return reject("command contains NUL");
   }
+  if (def.name.size() > 128 || def.env.size() > 128)
+    return reject("Hook name or environment exceeds its limit");
+  std::size_t bytes = 0;
+  for (const auto& arg : def.command) bytes += arg.size() + 1;
   for (const auto& [key, value] : def.env) {
+    bytes += key.size() + value.size() + 2;
     if (key.empty() || key.contains('=') || key.contains('\0') ||
         value.contains('\0') || key.starts_with("PIKE_")) {
       return reject("invalid or reserved Hook environment variable");
     }
   }
-  if (def.sandbox && def.sandbox->enabled &&
-      !elem.Find("sandbox").Contains("writable_paths")) {
-    return reject("enabled sandbox requires writable_paths");
-  }
+  if (bytes > std::size_t{128} * 1024U || def.command[0].size() > 4096)
+    return reject("Hook command or environment exceeds its limit");
   if (def.sandbox && std::ranges::any_of(def.sandbox->writable_paths,
                                          [](const auto& path_value) {
                                            return path_value.empty() ||
+                                                  path_value.size() > 4096 ||
                                                   path_value.contains('\0');
                                          })) {
     return reject("invalid sandbox writable path");
   }
-  if (!def.matcher.empty() && def.matcher != "*") {
-    constexpr std::array<std::string_view, 15> tools{
-        "read",
-        "bash",
-        "edit",
-        "write",
-        "grep",
-        "find",
-        "ls",
-        "tool_search",
-        "tool_call",
-        "codemode",
-        "read_many",
-        "edit_many",
-        "list_mcp_resources",
-        "list_mcp_resource_templates",
-        "read_mcp_resource"};
-    for (const auto& name : SplitAlternation(def.matcher)) {
-      if (slot.name == "pre_tool_use" || slot.name == "post_tool_use") {
-        if (!std::ranges::contains(tools, name) && !name.starts_with("mcp__") &&
-            !std::ranges::contains(registered, name)) {
-          return reject("unknown Hook tool: " + name);
-        }
-      } else if (slot.name == "pre_compact" && name != "manual" &&
-                 name != "proactive" && name != "overflow") {
-        return reject("unknown compaction trigger: " + name);
+  if (elem.Contains("match") && slot.name != "pre_tool_use" &&
+      slot.name != "post_tool_use") {
+    return reject("match is only available on tool events");
+  }
+  std::string pattern;
+  for (const auto& name : def.match) {
+    if (name == "*" && def.match.size() > 1)
+      return reject("all tools cannot be combined with other names");
+    if (name.starts_with("mcp__") && name != "mcp__*") {
+      const auto suffix = std::string_view{name}.substr(5);
+      const auto separator = suffix.find("__");
+      if (separator == std::string_view::npos || separator == 0 ||
+          separator + 2 == suffix.size()) {
+        return reject("invalid MCP Hook selection: " + name);
       }
     }
+    if (name.empty() || name.contains('|'))
+      return reject("expected an exact name or whole group");
+    if (name != "*" && !std::ranges::contains(tool_names::kKnown, name) &&
+        !std::ranges::contains(registered, name) &&
+        !name.starts_with("mcp__")) {
+      return reject("unknown Hook tool: " + name);
+    }
+    if (!pattern.empty()) pattern += '|';
+    pattern += name;
   }
-  auto matcher = HookMatcher::Compile(def.matcher);
+  auto matcher = HookMatcher::Compile(pattern);
   if (!matcher.has_value()) {
     return reject(matcher.error().message);
   }
@@ -238,17 +251,17 @@ pike::Result<HookDefinition> DecodeAndNormalizeEntry(
   if (def.name.empty()) {
     def.name = BasenameOf(def.command[0]);
   }
+  if (def.name.size() > 128) return reject("Hook name exceeds 128 bytes");
   def.compiled_matcher = std::move(*matcher);
 
   const bool advisory = def.is_async || !slot.allow_deny_on_error;
-  if (advisory && def.on_error == HookErrorPolicy::kDeny) {
-    return reject("on_error deny is unavailable for advisory Hooks");
+  if (elem.Contains("on_error") &&
+      (def.is_async ||
+       (slot.name != "user_prompt_submit" && slot.name != "stop"))) {
+    return reject(
+        "on_error is only available for synchronous prompt and stop checks");
   }
-  if (!advisory && slot.name == "pre_tool_use" &&
-      def.on_error == HookErrorPolicy::kWarn) {
-    return reject("synchronous pre_tool_use requires on_error deny");
-  }
-  if (def.on_error == HookErrorPolicy::kDefault) {
+  if (!elem.Contains("on_error")) {
     def.on_error = advisory ? HookErrorPolicy::kWarn : HookErrorPolicy::kDeny;
   }
   return def;
@@ -261,10 +274,9 @@ pike::Result<std::optional<std::uint64_t>> DecodeMaxStopContinuations(
     return std::optional<std::uint64_t>{};
   }
   const auto value = ms.AsUint64();
-  if (!value.has_value()) {
+  if (!value.has_value() || *value > 32) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "max_stop_continuations must be a non-negative integer "
-                      "(0 = unlimited)");
+                      "max_stop_continuations must be between 0 and 32");
   }
   return value;
 }
@@ -275,6 +287,9 @@ pike::Result<HooksFileLoad> ReadHooksFile(
   const auto reject = [&](pike::ErrorCode code, const std::string& detail) {
     return pike::Fail(code, "hooks config file '" + path + "': " + detail);
   };
+  if (path.size() > 4096 || path.contains('\0'))
+    return reject(pike::ErrorCode::kInvalidArgument,
+                  "invalid Hook config path");
   std::error_code ec;
   const auto status = std::filesystem::symlink_status(path, ec);
   if (status.type() == std::filesystem::file_type::not_found &&
@@ -305,30 +320,23 @@ pike::Result<HooksFileLoad> ReadHooksFile(
   auto ms_res = DecodeMaxStopContinuations(root);
   if (!ms_res) return reject(ms_res.error().code, ms_res.error().message);
   const auto hooks_obj = root.Find("hooks");
-  const auto events_view = hooks_obj ? hooks_obj : root;
-  if (!events_view.IsObject())
+  const auto events_view = hooks_obj;
+  if (hooks_obj && !events_view.IsObject())
     return reject(pike::ErrorCode::kInvalidArgument,
                   "'hooks' must be an object");
-  std::vector<std::string_view> keys;
+  if (auto unique = root.RejectDuplicateKeys(); !unique)
+    return reject(unique.error().code, unique.error().message);
   for (auto it = root.ObjectIter(); it.Next();) {
-    if (std::ranges::contains(keys, it.Key()))
-      return reject(pike::ErrorCode::kInvalidArgument,
-                    "duplicate field '" + std::string{it.Key()} + "'");
-    keys.push_back(it.Key());
     const auto key = it.Key();
-    if (key != "max_stop_continuations" && key != "hooks" &&
-        (hooks_obj || !FindHookEventSlot(key))) {
+    if (key != "max_stop_continuations" && key != "hooks") {
       return reject(pike::ErrorCode::kInvalidArgument,
                     "unknown field '" + std::string{key} + "'");
     }
   }
   if (hooks_obj) {
-    keys.clear();
+    if (auto unique = events_view.RejectDuplicateKeys(); !unique)
+      return reject(unique.error().code, unique.error().message);
     for (auto it = events_view.ObjectIter(); it.Next();) {
-      if (std::ranges::contains(keys, it.Key()))
-        return reject(pike::ErrorCode::kInvalidArgument,
-                      "duplicate hook event '" + std::string{it.Key()} + "'");
-      keys.push_back(it.Key());
       if (!FindHookEventSlot(it.Key()))
         return reject(pike::ErrorCode::kInvalidArgument,
                       "unknown hook event '" + std::string{it.Key()} + "'");
@@ -337,6 +345,7 @@ pike::Result<HooksFileLoad> ReadHooksFile(
   HooksFileLoad out{};
   out.config.max_stop_continuations = 3;
   for (const auto& slot : HookEventSlots()) {
+    if (!events_view) break;
     const pike::json::View arr = events_view.Find(slot.name);
     if (!arr) {
       continue;
@@ -374,10 +383,10 @@ pike::Status MergeHooksFile(HooksConfig& dst, HooksFileLoad src,
   }
   if (src.max_stop_continuations.has_value()) {
     const auto limit = *src.max_stop_continuations;
-    if (source != HookSource::kProject || dst.max_stop_continuations == 0 ||
-        (limit != 0 && limit < dst.max_stop_continuations)) {
-      dst.max_stop_continuations = limit;
-    }
+    dst.max_stop_continuations =
+        source == HookSource::kProject
+            ? std::min(dst.max_stop_continuations, limit)
+            : limit;
   }
   return pike::Ok();
 }

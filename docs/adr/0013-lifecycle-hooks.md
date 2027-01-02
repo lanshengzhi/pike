@@ -6,7 +6,7 @@ Pike runs each Lifecycle Hook as a non-interactive command in a separate process
 
 Project Hooks require Project Trust. An explicit Hook file replaces discovery and carries user authority, so the CLI resolves its path at invocation and the Resident Daemon requires an absolute path. Resolving it inside the session workspace would let a project supply its own privileged Hooks.
 
-Pike validates the entire applicable configuration before opening a Session. Invalid discovery and invalid explicit files both fail startup. Reload validates a candidate before publication. A rejected candidate leaves the previous authorized checks in force. Revoking Project Trust removes project Hooks immediately, even when another file prevents reload. Project Hooks can lower the user’s stop continuation limit. Each Hook owns its sandbox settings.
+Pike validates the entire applicable configuration before opening a Session. Host mode requires an explicit Hook file. A Session binds each command to its executable and checks the file identity again before launch. Invalid discovery and invalid explicit files both fail startup. Reload validates a candidate before publication. A rejected candidate leaves the previous authorized checks in force. Revoking Project Trust removes project Hooks immediately, even when another file prevents reload. Project Hooks can lower the user’s stop continuation limit. Each Hook owns its sandbox settings.
 
 ## Ordering and authority
 
@@ -16,7 +16,7 @@ Before execution, denial takes precedence over a forced question, which takes pr
 
 ## Failure and output
 
-A synchronous `pre_tool_use` failure blocks the operation. A failed `user_prompt_submit` check prevents submission. A failed `stop` check ends the Prompt Run with an error and no continuation. A deliberate stop denial can request a bounded continuation. Prompt and stop Hooks can opt into advisory failures with `on_error: "warn"`. Asynchronous observers, compaction and post-tool failures warn. Hook context travels with tool results or in a Runtime Context Delta so it preserves call and result adjacency and leaves Session Genesis intact.
+A synchronous `pre_tool_use` failure blocks the operation. A failed `user_prompt_submit` check prevents submission. A failed `stop` check ends the Prompt Run with an error and no continuation. A deliberate stop denial can request a bounded continuation. Pike runs the final check at the limit and reports `budget_exhausted` if it still denies. The limit ranges from 0 to 32 and defaults to 3. Prompt and stop Hooks can opt into advisory failures with `on_error: "warn"`. Asynchronous observers, compaction and post-tool failures warn. Hook context travels with tool results or in a Runtime Context Delta so it preserves call and result adjacency and leaves Session Genesis intact.
 
 A missing command, failed isolation, timeout, lost child status, nonzero exit other than the exit-2 shorthand, or invalid event output counts as a failure. Exit 0 with empty stdout passes. Exit 2 with nonempty stderr supplies the reason for a denial on blocking events. Print mode writes Hook failures and system messages to stderr. JSON and Host events carry the Hook status and entries.
 

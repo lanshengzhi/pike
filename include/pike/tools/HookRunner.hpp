@@ -155,6 +155,7 @@ struct HookRunRequest {
   HookEventKind event_kind{HookEventKind::kPreToolUse};
   std::vector<config::HookDefinition> hooks{};
   std::string matcher_subject{};
+  std::string mcp_service{};
   // Constituent operations of a validated batch. Match each Hook once.
   std::vector<std::string_view> batch_operations{};
   HookCommonContext context{};
@@ -217,9 +218,8 @@ class HookRunner {
   // Cancels in-flight hook subprocesses without disabling future runs.
   void CancelAll() noexcept;
 
-  // Reject recursive execution when the effective plan contains Hooks.
-  [[nodiscard]] static pike::Status CheckRecursion(
-      const config::HooksConfig& hooks);
+  // Bind the active plan to its files before publication and reject recursion.
+  [[nodiscard]] static pike::Status Prepare(config::HooksConfig& hooks);
 
   // Runs matching synchronous (`is_async == false`) hooks sequentially on
   // `loop` and schedules matching `is_async` hooks fire-and-forget on the

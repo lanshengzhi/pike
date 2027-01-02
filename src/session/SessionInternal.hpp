@@ -753,6 +753,7 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitExportSession(const ExportSession& command);
   Result<void> SubmitSetProjectTrust(const SetProjectTrust& command);
   Result<void> SubmitReloadResources(const ReloadResources& command);
+  void WithdrawProjectHooks();
   Result<void> SubmitSetDisabledSkills(const SetDisabledSkills& command);
   Result<void> SubmitManageMcp(const ManageMcp& command);
   Result<void> SubmitReconcileMcpServers(const ReconcileMcpServers& command);

@@ -89,15 +89,6 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
   }
 
   const std::uint64_t limit = input.active_hooks->max_stop_continuations;
-  if (limit != 0U && input.stop_continuations_used >= limit) {
-    result.cap_warning = "stop Lifecycle Hooks continued this Prompt Run " +
-                         std::to_string(input.stop_continuations_used) +
-                         " times and reached max_stop_continuations limit (" +
-                         std::to_string(limit) +
-                         "); allowing the run to settle cleanly";
-    co_return result;
-  }
-
   pike::tools::HookRunRequest req{};
   req.event_kind = pike::tools::HookEventKind::kStop;
   req.hooks = input.active_hooks->stop;
@@ -137,6 +128,11 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
       MakeStopSpillContext(cwd_copy, sid_copy, input.artifacts_dir);
   std::string combined = FoldStopBlockingText(summary.outcomes);
   if (combined.empty()) {
+    co_return result;
+  }
+  if (input.stop_continuations_used >= limit) {
+    result.check_failure =
+        "budget_exhausted: stop Hook continuation limit reached";
     co_return result;
   }
   result.context_text = pike::tools::BudgetHookContextBlock(combined, spill);

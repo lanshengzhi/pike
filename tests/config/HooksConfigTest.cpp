@@ -109,8 +109,13 @@ TEST_CASE("HooksConfig: HookMatcher exact names and groups") {
   SUBCASE("MCP group matches only the named service") {
     const auto group = HookMatcher::Compile("mcp__demo__*");
     REQUIRE(group.has_value());
-    CHECK(group->Matches("mcp__demo__read"));
-    CHECK_FALSE(group->Matches("mcp__demo2__read"));
+    CHECK(group->Matches("mcp__demo__read", "demo"));
+    CHECK_FALSE(group->Matches("mcp__demo2__read", "demo2"));
+    CHECK_FALSE(group->Matches("mcp__demo__nested__read", "demo__nested"));
+    const auto all = HookMatcher::Compile("mcp__*");
+    REQUIRE(all.has_value());
+    CHECK(all->Matches("mcp__demo__nested__read", "demo__nested"));
+    CHECK_FALSE(all->Matches("write"));
   }
   SUBCASE("no regular expressions or arbitrary prefixes") {
     for (auto pattern : {"^edit$", "read.*", "[", "write*", "edit||write"}) {
@@ -166,15 +171,15 @@ TEST_CASE("HooksConfig: discovery merging, provenance, and defaults") {
     WriteFileWithParents(
         cdir + "/hooks.json",
         R"({"hooks":{)"
-        R"("pre_tool_use":[{"name":"u1","command":["guard"],"matcher":"edit|write"},{"command":["/bin/audit"]}],)"
-        R"("post_tool_use":[{"command":["post-fmt"],"timeout_ms":1234,"status_message":"Formatting","env":{"FMT_MODE":"fast"}}],)"
+        R"("pre_tool_use":[{"name":"u1","command":["guard"],"match":["edit","write"]},{"command":["/bin/audit"]}],)"
+        R"("post_tool_use":[{"command":["post-fmt"],"timeout_ms":1234,"env":{"FMT_MODE":"fast"}}],)"
         R"("user_prompt_submit":[{"command":["prompt-gate"]}],)"
         R"("pre_compact":[{"command":["compact-guide"]}],)"
         R"("stop":[{"command":["stop-gate"]}]}})");
     WriteFileWithParents(
         ws + "/.pike/hooks.json",
         R"({"max_stop_continuations":7,"hooks":{)"
-        R"("pre_tool_use":[{"name":"p1","command":["p-guard"],"on_error":"deny"}],)"
+        R"("pre_tool_use":[{"name":"p1","command":["p-guard"]}],)"
         R"("stop":[{"command":["p-stop"]}]}})");
 
     const auto res = LoadHooksConfig(
@@ -186,7 +191,8 @@ TEST_CASE("HooksConfig: discovery merging, provenance, and defaults") {
     CHECK(cfg.pre_tool_use[0].name == "u1");
     CHECK(cfg.pre_tool_use[0].source == HookSource::kUser);
     CHECK(cfg.pre_tool_use[0].source_path == cdir + "/hooks.json");
-    CHECK(cfg.pre_tool_use[0].matcher == "edit|write");
+    CHECK(cfg.pre_tool_use[0].match ==
+          std::vector<std::string>{"edit", "write"});
     CHECK(cfg.pre_tool_use[0].command == std::vector<std::string>{"guard"});
     CHECK(cfg.pre_tool_use[0].timeout_ms == 2000U);
     CHECK(cfg.pre_tool_use[0].on_error == HookErrorPolicy::kDeny);
@@ -197,7 +203,7 @@ TEST_CASE("HooksConfig: discovery merging, provenance, and defaults") {
     CHECK(cfg.pre_tool_use[1].name == "audit");
     CHECK(cfg.pre_tool_use[1].command ==
           std::vector<std::string>{"/bin/audit"});
-    CHECK(cfg.pre_tool_use[1].matcher.empty());
+    CHECK(cfg.pre_tool_use[1].match.empty());
     CHECK(cfg.pre_tool_use[1].Matches("bash"));
 
     CHECK(cfg.pre_tool_use[2].name == "p1");
@@ -208,7 +214,6 @@ TEST_CASE("HooksConfig: discovery merging, provenance, and defaults") {
 
     REQUIRE(cfg.post_tool_use.size() == 1U);
     CHECK(cfg.post_tool_use[0].timeout_ms == 1234U);
-    CHECK(cfg.post_tool_use[0].status_message == "Formatting");
     CHECK(cfg.post_tool_use[0].env.at("FMT_MODE") == "fast");
 
     REQUIRE(cfg.user_prompt_submit.size() == 1U);
@@ -224,7 +229,9 @@ TEST_CASE("HooksConfig: discovery merging, provenance, and defaults") {
     CHECK(cfg.max_stop_continuations == 3U);
   }
 
-  SUBCASE("max_stop_continuations default 3, explicit 0 unlimited, user kept") {
+  SUBCASE(
+      "max_stop_continuations default 3, explicit 0 prevents continuations, "
+      "user kept") {
     WriteFileWithParents(cdir + "/hooks.json",
                          R"({"max_stop_continuations":0,"hooks":{}})");
     WriteFileWithParents(ws + "/.pike/hooks.json",
@@ -344,15 +351,26 @@ TEST_CASE("HooksConfig: invalid applicable documents reject the whole load") {
       R"({"hooks":{"pre_tool_use":[{"command":["true"]}]}})";
   for (
       const auto& invalid : std::vector<std::string>{
-          "{", "[]",
-          R"({"hooks":{"pre_tool_use":[{"command":["true"],"matcher":"wriet"}]}})",
+          "{",
+          "[]",
+          R"({"hooks":{"pre_tool_use":[{"command":["true"],"match":["wriet"]}]}})",
           R"({"hooks":{"pre_tool_use":[],"pre_tool_use":[]}})",
-          R"({"hooks":{"pre_tool":[]}})", R"({"typo":true})",
-          R"({"max_stop_continuations":-1})", R"({"hooks":{"stop":{}}})",
+          R"({"hooks":{"pre_tool":[]}})",
+          R"({"typo":true})",
+          R"({"max_stop_continuations":-1})",
+          R"({"hooks":{"stop":{}}})",
+          R"({"max_stop_continuations":33})",
+          R"({"hooks":{"stop":[{"command":["true"],"match":["write"]}]}})",
+          R"({"hooks":{"pre_tool_use":[{"command":["true"],"match":[]}]}})",
+          R"({"hooks":{"pre_tool_use":[{"command":["true"],"matcher":"write"}]}})",
+          R"({"hooks":{"pre_tool_use":[{"command":["true"],"status_message":"check"}]}})",
+          R"({"hooks":{"pre_tool_use":[{"command":["true"],"on_error":"deny"}]}})",
+          R"({"hooks":{"pre_tool_use":[{"command":["true"],"command":["false"]}]}})",
+          R"({"hooks":{"pre_tool_use":[{"command":["true"],"sandbox":{"writable_paths":[],"enabled":false}}]}})",
           R"({"hooks":{"pre_tool_use":[{"command":["ok"]},{"command":[]}]}})",
           R"({"hooks":{"pre_tool_use":[{"command":["x"],"on_error":"ignore"}]}})",
           R"({"hooks":{"pre_tool_use":[{"command":["x"],"on_error":"warn"}]}})",
-          R"({"hooks":{"pre_tool_use":[{"command":["x"],"matcher":"^write$"}]}})",
+          R"({"hooks":{"pre_tool_use":[{"command":["x"],"match":["^write$"]}]}})",
           R"({"hooks":{"stop":[{"command":["x"],"env":{"PIKE_HOOK_DEPTH":"0"}}]}})",
           std::string(1U << 20, ' ') + "{}"}) {
     WriteFileWithParents(user, invalid);
@@ -384,7 +402,7 @@ TEST_CASE("HooksConfig: explicit override fail-fast and no_hooks") {
     const std::string exp_path = env.Root() + "/custom/my-hooks.json";
     WriteFileWithParents(
         exp_path,
-        R"({"max_stop_continuations":5,"hooks":{"pre_tool_use":[{"command":["./rel-tool"]},{"command":["p"],"on_error":"deny"}]}})");
+        R"({"max_stop_continuations":5,"hooks":{"pre_tool_use":[{"command":["./rel-tool"]},{"command":["p"]}]}})");
     const auto res = LoadHooksConfig({
         .cwd = ws,
         .config_dir = cdir,
@@ -427,7 +445,7 @@ TEST_CASE("HooksConfig: explicit override fail-fast and no_hooks") {
         R"({"hooks":{"pre_tool_use":[{"command":[""]}]}})",
         R"({"hooks":{"pre_tool_use":[{"command":["x"],"timeout_ms":0}]}})",
         R"({"hooks":{"pre_tool_use":[{"command":["x"],"timeout_ms":-5}]}})",
-        R"({"hooks":{"pre_tool_use":[{"command":["x"],"matcher":"["}]}})",
+        R"({"hooks":{"pre_tool_use":[{"command":["x"],"match":["["]}]}})",
         R"({"hooks":{"pre_tool_use":[{"command":["x"],"on_error":"bogus"}]}})",
         R"({"hooks":{"pre_tool_use":[{"command":["x"],"extra":1}]}})",
         R"({"hooks":{"pre_tool_use":[{"command":["ok"]},{"command":[]} ]}})",
@@ -485,23 +503,21 @@ TEST_CASE("HooksConfig: Wire Struct JSON round-trip") {
   using namespace pike::config;
   HookDefinition def{};
   def.name = "my-hook";
-  def.matcher = "edit";
+  def.match = {"edit"};
   def.command = {"/bin/echo", "hi"};
   def.env = {{"MY_VAR", "1"}};
   def.timeout_ms = 1500;
   def.on_error = HookErrorPolicy::kDeny;
-  def.status_message = "Checking";
 
   const std::string encoded = pike::json::ToJsonString(def);
   const auto decoded = pike::json::FromJsonString<HookDefinition>(encoded);
   REQUIRE(decoded.has_value());
   CHECK(decoded->name == def.name);
-  CHECK(decoded->matcher == def.matcher);
+  CHECK(decoded->match == def.match);
   CHECK(decoded->command == def.command);
   CHECK(decoded->env == def.env);
   CHECK(decoded->timeout_ms == def.timeout_ms);
   CHECK(decoded->on_error == def.on_error);
-  CHECK(decoded->status_message == def.status_message);
 
   // Provenance and compiled matcher are not wire fields.
   CHECK(encoded.find("source_path") == std::string::npos);

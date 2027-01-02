@@ -628,8 +628,8 @@ TEST_CASE(
       const std::string s = pike::test::WriteHookTestScript(
           env.root.Path(), "nonobj_deny.py",
           "echo '{\"updated_arguments\":[1,2]}'\n", false);
-      env.WriteUserHooks({pike::test::BuildHookJsonConfig(
-          "nonobj-deny", s, "bash", R"({"on_error":"deny"})")});
+      env.WriteUserHooks(
+          {pike::test::BuildHookJsonConfig("nonobj-deny", s, "bash")});
       const std::string mark = env.ws + "/nonobj_deny_ran";
       env.Open({.turns = {pike::test::ToolTurn(
                               {BashCall("b_d", "touch \"" + mark + "\"")}),

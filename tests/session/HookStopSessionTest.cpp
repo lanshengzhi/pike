@@ -395,8 +395,8 @@ TEST_CASE(
                               "if not o['stop_hook_active']:\n"
                               "    sys.stderr.write('lint error: fix me\\n')\n"
                               "    sys.exit(2)\n");
-  rig.WriteHooks({StopHookJson("lint-gate", script,
-                               R"({"matcher":"*","timeout_ms":15000})")});
+  rig.WriteHooks(
+      {StopHookJson("lint-gate", script, R"({"timeout_ms":15000})")});
   rig.Open({.turns = {TextTurn("code written"), TextTurn("lint fixed")}});
   auto& coord = rig.C();
   StreamRecorder rec{coord};
@@ -597,25 +597,6 @@ TEST_CASE(
     CHECK(StopDeltaRecords(rig.C().Snapshot()).empty());
     CHECK(rig.C().Snapshot().last_outcome == RunOutcome::kError);
   }
-
-  SUBCASE("matcher that does not match empty subject skips all patches") {
-    StopRig rig;
-    const std::string dir = rig.root.Path();
-    const std::string marker = dir + "/should_not_exist";
-    const std::string s1 = pike::test::WriteHookTestScript(
-        dir, "nomatch.sh", "cat >/dev/null\ntouch '" + marker + "'\n");
-    rig.WriteHooks({StopHookJson("strict-match", s1, R"({"matcher":"bash"})")});
-    rig.Open({.turns = {TextTurn("no hooks matched")}});
-    StreamRecorder rec{rig.C()};
-    CHECK(PromptSync(rig.loop, rig.C(), "go").has_value());
-    const auto& snap = rig.C().Snapshot();
-    const auto& patches = VerifyPatchesMatchSnapshot(rec, snap);
-    CHECK(rig.models->Inference().RecordedRequests().size() == 1U);
-    CHECK(StopStartedPatches(patches).empty());
-    CHECK(StopCompletedPatches(patches).empty());
-    CHECK(StopDeltaRecords(snap).empty());
-    CHECK_FALSE(StopPathExists(marker));
-  }
 }
 
 TEST_CASE("Hook stop: config defaults resolve timeout and max continuations") {
@@ -639,100 +620,27 @@ TEST_CASE("Hook stop: config defaults resolve timeout and max continuations") {
         pike::config::HookErrorPolicy::kDeny);
 }
 
-namespace hook_stop_test {
-
-bool HasStopCapWarning(
-    const std::vector<pike::config::ResourceDiagnostic>& diags) {
-  return std::ranges::any_of(diags, [](const auto& d) {
-    return d.severity == pike::config::DiagnosticSeverity::kWarning &&
-           d.scope == "stop_hooks" &&
-           d.message.find("stop") != std::string::npos &&
-           d.message.find("max_stop_continuations") != std::string::npos;
-  });
-}
-
-}  // namespace hook_stop_test
-
-TEST_CASE(
-    "Hook stop: max_stop_continuations cap bounds loops and warns publicly") {
+TEST_CASE("Hook stop: final verification respects the continuation budget") {
   using namespace hook_stop_test;
-
-  SUBCASE("default cap 3 runs hook 3 times and model 4 times then warns") {
+  for (auto limit : {0, 1, 3}) {
+    CAPTURE(limit);
     StopRig rig;
-    const std::string dir = rig.root.Path();
-    const std::string script = WriteCountingStopScript(
-        dir, "always",
-        "print(json.dumps({'decision': 'deny', 'reason': "
-        "'keep going'}))\n");
-    rig.WriteHooks({StopHookJson("always-deny", script)});
-    MockScript script_turns;
-    for (int i = 0; i < 6; ++i) {
-      script_turns.turns.push_back(TextTurn("attempt " + std::to_string(i)));
-    }
-    rig.Open(std::move(script_turns));
-    auto& coord = rig.C();
-    StreamRecorder rec{coord};
-
-    const auto res = PromptSync(rig.loop, coord, "start loop");
-    CHECK(res.has_value());
-    const auto& snap = coord.Snapshot();
-    VerifyPatchesMatchSnapshot(rec, snap);
-
-    CHECK(rig.models->Inference().RecordedRequests().size() == 4U);
-    CHECK(ReadFileOrEmpty(dir + "/always.count") == "3");
-    CHECK(snap.last_outcome == RunOutcome::kCompleted);
-    CHECK(coord.turn_settled());
-    CHECK(HasStopCapWarning(snap.resources.diagnostics));
-    CHECK(StopDeltaRecords(snap).size() == 3U);
-
-    const auto started = StopStartedPatches(rec.Captured().patches);
-    CHECK(started.size() == 3U);
-    bool saw_cap_reload = false;
-    for (const auto& p : rec.Captured().patches) {
-      if (const auto* rr =
-              std::get_if<pike::session::ResourcesReloaded>(&p.payload)) {
-        if (HasStopCapWarning(rr->resources.diagnostics)) saw_cap_reload = true;
-      }
-    }
-    CHECK(saw_cap_reload);
-  }
-
-  SUBCASE("explicit max_stop_continuations 1 allows one continuation") {
-    StopRig rig;
-    const std::string dir = rig.root.Path();
-    const std::string script = WriteCountingStopScript(
-        dir, "cap1",
-        "print(json.dumps({'decision': 'deny', 'reason': "
-        "'again'}))\n");
-    rig.WriteHooks({StopHookJson("cap1-hook", script)},
-                   R"("max_stop_continuations":1)");
-    rig.Open({.turns = {TextTurn("t0"), TextTurn("t1"), TextTurn("t2")}});
-    CHECK(PromptSync(rig.loop, rig.C(), "go").has_value());
-    CHECK(rig.models->Inference().RecordedRequests().size() == 2U);
-    CHECK(ReadFileOrEmpty(dir + "/cap1.count") == "1");
-    CHECK(HasStopCapWarning(rig.C().Snapshot().resources.diagnostics));
-  }
-
-  SUBCASE("max_stop_continuations 0 is unlimited and exceeds default cap") {
-    StopRig rig;
-    const std::string dir = rig.root.Path();
-    const std::string script =
-        WriteCountingStopScript(dir, "unlim",
-                                "if n <= 5:\n"
-                                "    print(json.dumps({'decision': 'deny', "
-                                "'reason': 'round %d' % n}))\n");
-    rig.WriteHooks({StopHookJson("unlim-hook", script)},
-                   R"("max_stop_continuations":0)");
-    MockScript turns;
-    for (int i = 0; i < 7; ++i) {
-      turns.turns.push_back(TextTurn("unlim reply " + std::to_string(i)));
-    }
-    rig.Open(std::move(turns));
-    CHECK(PromptSync(rig.loop, rig.C(), "go").has_value());
-    CHECK(rig.models->Inference().RecordedRequests().size() == 6U);
-    CHECK(ReadFileOrEmpty(dir + "/unlim.count") == "6");
-    CHECK(rig.C().Snapshot().last_outcome == RunOutcome::kCompleted);
-    CHECK_FALSE(HasStopCapWarning(rig.C().Snapshot().resources.diagnostics));
+    const auto script = WriteCountingStopScript(
+        rig.root.Path(), "cap",
+        "print(json.dumps({'decision':'deny','reason':'keep going'}))\n");
+    rig.WriteHooks({StopHookJson("guard", script)},
+                   "\"max_stop_continuations\":" + std::to_string(limit));
+    rig.Open({.turns = {TextTurn("one"), TextTurn("two"), TextTurn("three"),
+                        TextTurn("four")}});
+    const auto result = PromptSync(rig.loop, rig.C(), "go");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().message.contains("budget_exhausted"));
+    CHECK(rig.models->Inference().RecordedRequests().size() ==
+          static_cast<std::size_t>(limit + 1));
+    CHECK(ReadFileOrEmpty(rig.root.Path() + "/cap.count") ==
+          std::to_string(limit + 1));
+    CHECK(StopDeltaRecords(rig.C().Snapshot()).size() ==
+          static_cast<std::size_t>(limit));
   }
 }
 

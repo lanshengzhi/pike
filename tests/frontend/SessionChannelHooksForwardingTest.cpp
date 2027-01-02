@@ -184,7 +184,7 @@ TEST_CASE(
   WriteFile(bad_entry, R"({"hooks":{"user_prompt_submit":[{"command":[]}]}})");
   const std::string bad_matcher = e.dir.Path() + "/bad-matcher-hooks.json";
   WriteFile(bad_matcher,
-            R"({"hooks":{"pre_tool_use":[{"command":["x"],"matcher":"("}]}})");
+            R"({"hooks":{"pre_tool_use":[{"command":["x"],"match":["("]}]}})");
 
   for (const auto& [path, code] :
        std::initializer_list<std::pair<std::string, pike::ErrorCode>>{

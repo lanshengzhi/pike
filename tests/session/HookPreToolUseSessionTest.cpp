@@ -190,7 +190,7 @@ TEST_CASE(
     pike::json::Writer w;
     w.BeginObject();
     w.Field("name", "log-all");
-    w.Field("matcher", "*");
+    w.StrArrayField("match", std::vector<std::string>{"*"});
     w.BeginArray("command");
     w.Elem(script);
     w.EndArray();

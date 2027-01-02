@@ -1328,20 +1328,6 @@ struct SessionCoordinator::Impl::PromptRun
     return std::nullopt;
   }
 
-  static void PublishStopCapWarning(Host& host, const std::string& message) {
-    ReadResources updated = host.broker.State().resources;
-    std::erase_if(updated.diagnostics,
-                  [](const pike::config::ResourceDiagnostic& d) {
-                    return d.scope == "stop_hooks";
-                  });
-    updated.diagnostics.push_back(pike::config::ResourceDiagnostic{
-        .severity = pike::config::DiagnosticSeverity::kWarning,
-        .scope = "stop_hooks",
-        .message = message,
-    });
-    host.Publish(ResourcesReloaded{.resources = std::move(updated)});
-  }
-
   pike::Task<stop_hook_detail::StopHookGateResult> RunStopHooks() {
     stop_hook_detail::StopHookGateResult empty{};
     Host* host = host_handle.Get();
@@ -1383,13 +1369,6 @@ struct SessionCoordinator::Impl::PromptRun
       Finish(*host, pike::Fail(pike::ErrorCode::kPermissionDenied,
                                std::move(stop_res.check_failure)));
       co_return false;
-    }
-    if (!stop_res.cap_warning.empty()) {
-      PublishStopCapWarning(*host, stop_res.cap_warning);
-      host = host_handle.Get();
-      if (!host || finished) {
-        co_return false;
-      }
     }
     if (stop_res.blocked) {
       RuntimeContextDeltaRecord delta{

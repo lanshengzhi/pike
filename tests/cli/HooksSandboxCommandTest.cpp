@@ -28,7 +28,7 @@ TEST_CASE(
   };
 
   WriteFileWithParents(cdir + "/hooks.json", R"({"hooks":{"pre_tool_use":[
-      {"command":["true"],"sandbox":{"enabled":true,"writable_paths":["work"]}},
+      {"command":["true"],"sandbox":{"writable_paths":["work"]}},
       {"command":["true"]}]}})");
   std::string out, err;
   REQUIRE(run({"list", "--json"}, &out, &err) == 0);
@@ -36,10 +36,8 @@ TEST_CASE(
   const auto& hooks =
       RequireArray(RequireField(doc, "hooks"), "pre_tool_use", 2);
   const auto& sandbox = RequireField(hooks[0], "sandbox");
-  CHECK(sandbox.GetBool("enabled") == true);
-  CHECK(sandbox.GetBool("allow_tmp") == false);
   CHECK(RequireArray(sandbox, "writable_paths", 1)[0].AsString() != nullptr);
-  CHECK(RequireField(hooks[1], "sandbox").GetBool("enabled") == false);
+  CHECK_FALSE(hooks[1].Contains("sandbox"));
   out.clear();
   REQUIRE(run({"list"}, &out, &err) == 0);
   CheckContainsAll(out, {"sandbox=enabled", "sandbox=disabled", "work"});

@@ -241,21 +241,29 @@ TEST_CASE(
 TEST_CASE("HooksSession: invalid reloads retain the last working guard") {
   using namespace pike::test;
   using namespace pike::session;
-  enum class Op : std::uint8_t { kInstall, kRemove, kCorrupt };
+  enum class Op : std::uint8_t { kInstall, kRemove, kCorrupt, kRevoke };
   property::Property<Op> property;
   property.generate = [](property::Rng& rng) {
-    return static_cast<Op>(rng.Below(3));
+    return static_cast<Op>(rng.Below(4));
   };
   property.print = [](Op op) {
     return std::string{op == Op::kInstall  ? "install"
                        : op == Op::kRemove ? "remove"
+                       : op == Op::kRevoke ? "revoke"
                                            : "corrupt"};
   };
   property.run = [](const std::vector<Op>& ops) -> std::optional<std::string> {
     TempDir root;
     const auto config_dir = root.Path() + "/cfg";
     const auto path = config_dir + "/hooks.json";
+    const auto project = root.Path() + "/.pike/hooks.json";
     CreateDirectories(config_dir);
+    pike::config::ProjectTrustStore trust{config_dir};
+    if (!trust.Set(root.Path(), pike::config::TrustDecision::kTrusted))
+      return "cannot grant trust";
+    WriteFileWithParents(
+        project,
+        R"({"hooks":{"pre_tool_use":[{"match":["write"],"command":["/bin/false"]}]}})");
     pike::EventLoop loop;
     pike::tools::ToolPipeline pipe{loop, {.workspace_root = root.Path()}};
     auto models = pike::ai::ModelRuntime::CreateMock({});
@@ -268,22 +276,29 @@ TEST_CASE("HooksSession: invalid reloads retain the last working guard") {
     auto session = SessionCoordinator::Open(loop, models, pipe,
                                             std::move(config), std::move(spec));
     if (!session) return session.error().message;
-    bool blocked = false;
+    bool user_blocks = false;
+    bool project_blocks = true;
     std::size_t step = 0;
     for (auto op : ops) {
-      if (op == Op::kCorrupt) {
+      if (op == Op::kRevoke) {
+        if (!trust.Set(root.Path(), pike::config::TrustDecision::kUntrusted))
+          return "cannot revoke trust";
+        project_blocks = false;
+      }
+      const bool invalid = op == Op::kCorrupt || op == Op::kRevoke;
+      if (invalid) {
         WriteFile(path, "{");
       } else {
-        blocked = op == Op::kInstall;
+        user_blocks = op == Op::kInstall;
         WriteFile(
             path,
-            blocked
-                ? R"({"hooks":{"pre_tool_use":[{"matcher":"write","command":["/bin/false"]}]}})"
+            user_blocks
+                ? R"({"hooks":{"pre_tool_use":[{"match":["write"],"command":["/bin/false"]}]}})"
                 : "{}");
       }
       const auto result = (*session)->Submit(ReloadResources{});
-      if (result.has_value() != (op != Op::kCorrupt))
-        return "wrong reload result";
+      if (result.has_value() == invalid) return "wrong reload result";
+      const bool blocked = user_blocks || project_blocks;
       const auto name = std::to_string(++step);
       const std::vector<pike::tools::ToolCallRequest> calls{
           {.id = name,
@@ -299,7 +314,8 @@ TEST_CASE("HooksSession: invalid reloads retain the last working guard") {
   };
   property::Check(property, {.runs = 30, .max_ops = 8});
   property::CheckExhaustive<Op>(
-      property, {Op::kInstall, Op::kRemove, Op::kCorrupt}, {.depth = 3});
+      property, {Op::kInstall, Op::kRemove, Op::kCorrupt, Op::kRevoke},
+      {.depth = 3});
 }
 
 TEST_CASE(
@@ -407,7 +423,7 @@ TEST_CASE(
     const std::string bad_file = dir.Path() + "/bad-hooks.json";
     WriteFileWithParents(
         bad_file,
-        R"({"hooks":{"pre_tool_use":[{"command":["x"],"matcher":"("}]}})");
+        R"({"hooks":{"pre_tool_use":[{"command":["x"],"match":["("]}]}})");
     pike::session::SessionCoordinator::Config bad_cfg{};
     bad_cfg.model = "mock-model";
     bad_cfg.hooks_config_path = bad_file;

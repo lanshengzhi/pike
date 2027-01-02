@@ -136,7 +136,6 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
         dir.Path(), "nodec.sh", "echo '{\"reason\":\"only reason\"}'\n");
 
     auto h1 = MakeHook(allow_u, "u-allow", HookSource::kUser);
-    h1.status_message = "checking safety";
     auto h2 = MakeHook(ask_u, "u-ask", HookSource::kUser);
     auto h3 = MakeHook(deny_u, "u-deny", HookSource::kUser);
     auto h4 = MakeHook(pass_explicit, "u-pass", HookSource::kUser);
@@ -161,7 +160,7 @@ TEST_CASE("HookRunner: protocol exit 0 pass, JSON decisions, and trust fold") {
     CHECK(log.completed[0].status == "completed");
     CHECK(log.completed[2].status == "blocked");
     CHECK(log.completed[0].tool_call_id == "tc-42");
-    CHECK(log.completed[0].status_message == "checking safety");
+    CHECK(log.completed[0].status_message.empty());
     CHECK(pike::test::HookHasEntry(log.completed[0].entries, "system_message",
                                    "auto-approved"));
     CHECK(pike::test::HookHasEntry(log.completed[2].entries, "feedback",
@@ -818,7 +817,7 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
         dir.Path(), "edit_hook.sh",
         "touch \"" + marker + "\"\necho '{\"decision\":\"deny\"}'\n");
     auto def = MakeHook(script);
-    def.matcher = "edit";
+    def.match = {"edit"};
     auto m = pike::config::HookMatcher::Compile("edit");
     REQUIRE(m.has_value());
     def.compiled_matcher = *m;
@@ -877,8 +876,8 @@ TEST_CASE("HookRunner: matcher, short-circuit, depth guard, and liveness") {
     CHECK_FALSE(s.cancelled);
     REQUIRE(s.outcomes.size() == 1U);
     CHECK(s.outcomes[0].decision == HookDecision::kDeny);
-    CHECK(log.started.empty());
-    CHECK(log.completed.empty());
+    CHECK(log.started.size() == 1U);
+    CHECK(log.completed.size() == 1U);
     std::error_code ec;
     CHECK_FALSE(std::filesystem::exists(marker, ec));
   }

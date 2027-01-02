@@ -53,9 +53,9 @@ TEST_CASE(
                        R"({
   "max_stop_continuations": 7,
   "hooks": {
-    "pre_tool_use": [{"name": "u-pre", "sandbox":{"enabled":true,"writable_paths":["/tmp/w"]}, "matcher": "read|write", "command": ["/bin/echo", "hi"], "timeout_ms": 1234, "on_error": "deny", "status_message": "checking", "env": {"HOOK_MODE": "strict"}}],
-    "post_tool_use": [{"name": "u-post", "command": ["/bin/true"], "async": true, "on_error": "warn"}],
-    "user_prompt_submit": [{"name": "u-ups", "command": ["/bin/true"], "sandbox": {"enabled": false}}],
+    "pre_tool_use": [{"name": "u-pre", "sandbox":{"writable_paths":["/tmp/w"]}, "match": ["read","write"], "command": ["/bin/echo", "hi"], "timeout_ms": 1234, "env": {"HOOK_MODE": "strict"}}],
+    "post_tool_use": [{"name": "u-post", "command": ["/bin/true"], "async": true}],
+    "user_prompt_submit": [{"name": "u-ups", "command": ["/bin/true"]}],
     "pre_compact": [{"name": "u-precompact", "command": ["/bin/true"]}],
     "stop": [{"name": "u-stop", "command": ["/bin/true"], "timeout_ms": 45678}]
   }
@@ -90,13 +90,11 @@ TEST_CASE(
   CHECK(FieldStr(pre[0], "name") == "u-pre");
   CHECK(FieldStr(pre[0], "source") == "user");
   CHECK(FieldStr(pre[0], "source_path") == cdir + "/hooks.json");
-  CHECK(FieldStr(pre[0], "matcher") == "read|write");
+  CHECK(RequireArray(pre[0], "match", 2).size() == 2U);
   CheckStrElem(RequireArray(pre[0], "command", 2)[0], "/bin/echo");
   CHECK(pre[0].GetUint64("timeout_ms") == 1234U);
   CHECK(FieldStr(pre[0], "on_error") == "deny");
   CHECK(pre[0].GetBool("async") == false);
-  CHECK(FieldStr(pre[0], "status_message") == "checking");
-  CHECK(RequireField(pre[0], "sandbox").GetBool("enabled") == true);
   CheckStrElem(
       RequireArray(RequireField(pre[0], "sandbox"), "writable_paths", 1)[0],
       "/tmp/w");
@@ -105,9 +103,8 @@ TEST_CASE(
   CHECK(FieldStr(pre[1], "source") == "project");
 
   CHECK(RequireArray(groups, "post_tool_use", 1)[0].GetBool("async") == true);
-  CHECK(
-      RequireField(RequireArray(groups, "user_prompt_submit", 1)[0], "sandbox")
-          .GetBool("enabled") == false);
+  CHECK_FALSE(
+      RequireArray(groups, "user_prompt_submit", 1)[0].Contains("sandbox"));
   CHECK(RequireArray(groups, "pre_compact", 1)[0].IsObject());
   CHECK(RequireArray(groups, "stop", 1)[0].GetUint64("timeout_ms") == 45678U);
   CHECK(RequireField(doc, "diagnostics").IsArray());
@@ -115,11 +112,10 @@ TEST_CASE(
   // Text output lists all events and fields.
   out.clear();
   REQUIRE(run({"list"}, &out, &err) == 0);
-  CheckContainsAll(
-      out,
-      {"pre_tool_use", "post_tool_use", "user_prompt_submit", "pre_compact",
-       "stop", "max_stop_continuations", "project_trust_state", "async=true",
-       "sandbox=", "timeout_ms=", "on_error=", "status_message: checking"});
+  CheckContainsAll(out, {"pre_tool_use", "post_tool_use", "user_prompt_submit",
+                         "pre_compact", "stop", "max_stop_continuations",
+                         "project_trust_state", "async=true",
+                         "sandbox=", "timeout_ms=", "on_error="});
 
   // Untrusted project .pike/hooks.json skipped with diagnostic.
   IsolatedCliEnv env2;

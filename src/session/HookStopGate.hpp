@@ -37,13 +37,10 @@ struct StopHookGateResult {
   // without committing context or running another model / stop turn.
   bool cancelled{false};
   std::string context_text{};
-  // Non-empty when `max_stop_continuations` was already reached before this
-  // settle check: caller publishes this warning diagnostic and settles cleanly.
-  std::string cap_warning{};
   std::string check_failure{};
 };
 
-// True when a runner and `stop` config exist, hook depth allows hooks, and at
+// True when a runner and `stop` config exist and at
 // least one configured `stop` entry matches `""` (catch-all subject).
 [[nodiscard]] bool HasMatchingStopHooks(
     const pike::tools::HookRunner* runner,

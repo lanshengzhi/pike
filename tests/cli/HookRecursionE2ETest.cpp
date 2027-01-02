@@ -30,7 +30,8 @@ std::string HookEntryJson(const std::string& script,
   w.BeginArray("command");
   w.Elem(script);
   w.EndArray();
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
+  if (!matcher.empty())
+    w.StrArrayField("match", std::vector<std::string>{std::string{matcher}});
   w.EndObject();
   return w.Finish();
 }

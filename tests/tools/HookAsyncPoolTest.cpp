@@ -130,9 +130,7 @@ TEST_CASE(
 
   auto sync_def = MakeAsyncHook(sync_script, "sync-one", 5000);
   sync_def.is_async = false;
-  sync_def.status_message = "running async audit";
   auto async_def = MakeAsyncHook(async_script, "async-one", 5000);
-  async_def.status_message = "running async audit";
 
   auto req = MakeRequest({async_def, sync_def}, root.Path());
   std::vector<HookRunOutcome> notified;
@@ -162,7 +160,7 @@ TEST_CASE(
   REQUIRE(async_started != nullptr);
   CHECK(FindStartedByName(started, "sync-one") != nullptr);
   CHECK(async_started->status == "running");
-  CHECK(async_started->status_message == "running async audit");
+  CHECK(async_started->status_message.empty());
   CHECK(async_started->duration_ms == 0U);
   CHECK(async_started->entries.empty());
   CHECK(async_started->event == "pre_tool_use");
@@ -188,9 +186,9 @@ TEST_CASE(
   const HookCompleted& c = *async_done_c;
   CHECK(c.hook_run_id == async_started->hook_run_id);
   CHECK(c.tool_call_id == "call-async-1");
-  CHECK(c.status == "completed");
+  CHECK(c.status == "failed");
   CHECK(c.duration_ms > 0U);
-  CHECK(pike::test::HookHasEntry(c.entries, "system_message", "async notice"));
+  CHECK(pike::test::HookHasEntry(c.entries, "warning"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(c.entries, "context"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(c.entries, "feedback"));
   CHECK_FALSE(
@@ -253,8 +251,8 @@ TEST_CASE(
   REQUIRE(ce != nullptr);
   REQUIRE(cw != nullptr);
   CHECK(cs->status == "completed");
-  CHECK(ce->status == "completed");
-  CHECK(ce->entries.empty());
+  CHECK(ce->status == "failed");
+  CHECK(pike::test::HookHasEntry(ce->entries, "warning"));
 
   CHECK(cw->status == "failed");
   CHECK(pike::test::HookHasEntry(cw->entries, "warning"));
@@ -311,7 +309,7 @@ TEST_CASE(
     runner.Shutdown();
   }
 
-  SUBCASE("PIKE_HOOK_DEPTH=1 skips async scheduling too") {
+  SUBCASE("PIKE_HOOK_DEPTH=1 reports failed async checks") {
     ScopedEnv depth_set("PIKE_HOOK_DEPTH", std::string{"1"});
     HookRunner runner(loop);
     std::vector<HookStarted> started;
@@ -328,8 +326,10 @@ TEST_CASE(
                     5s);
     CHECK_FALSE(summary.cancelled);
     CHECK(summary.outcomes.empty());
-    CHECK(started.empty());
-    pike::test::PumpHooksBriefly(loop, 150ms);
+    REQUIRE(PumpUntil(loop, [&] { return completed.size() == 2U; }, 5s));
+    CHECK(started.size() == 2U);
+    CHECK(completed[0].status == "failed");
+    CHECK(completed[1].status == "failed");
     CHECK_FALSE(pike::test::HookFileExists(never1));
     CHECK_FALSE(pike::test::HookFileExists(never2));
     runner.Shutdown();

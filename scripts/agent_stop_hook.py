@@ -4,7 +4,7 @@
 One script for Claude Code (.claude/settings.json), Codex (.codex/hooks.json)
 and Pike (.pike/hooks.json); the hook's JSON arrives on stdin. It blocks the
 stop only for a journey failure, and never twice in a row. When it cannot
-verify, it allows the stop and says verification did NOT run.
+verify, Pike reports a failed check and the other agents receive a warning.
 
 Opt out with PIKE_STOP_HOOK=0.
 """
@@ -29,8 +29,7 @@ IGNORED_DIRS = ('docs/', '.github/', '.agents/', '.agent/', '.gemini/', '.claude
 IGNORED_FILES = ('.gitignore', '.git-blame-ignore-revs', 'LICENSE')
 # Markdown under these may be a fixture or compiled in.
 CODE_DIRS = ('src/', 'include/', 'tests/', 'cmake/', 'scripts/')
-# Pike sets these for its hooks; inherited, they would disable hooks inside the
-# pike processes under test.
+# Remove Hook metadata so the test processes can validate their own Hooks.
 PIKE_HOOK_ENV = ('PIKE_EVENT', 'PIKE_SESSION_ID', 'PIKE_TURN_ID', 'PIKE_CWD', 'PIKE_HOOK_SOURCE',
                  'PIKE_HOOK_DEPTH', 'PIKE_TOOL_NAME')
 
@@ -161,10 +160,13 @@ def main():
         if event.get('stop_hook_active'):
             return 0
         failure = verify()
-    except Exception as error:  # Never trap the agent on a broken hook.
+    except Exception as error:
         message = (f'Stop hook: verification did NOT run: {error}\n'
                    'Run ./scripts/check.sh before treating this work as complete.')
-        print(json.dumps({'system_message' if pike else 'systemMessage': message}))
+        if pike:
+            print(message, file=sys.stderr)
+            return 1
+        print(json.dumps({'systemMessage': message}))
         return 0
     if failure is not None:
         # JSON rather than exit 2: Claude Code ignores an exit 2 whose stderr

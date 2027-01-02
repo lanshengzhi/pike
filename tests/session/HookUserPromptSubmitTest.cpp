@@ -680,28 +680,6 @@ TEST_CASE(
     CHECK(started.size() == 1U);
     CHECK(started[0].name == "d1");
   }
-
-  SUBCASE("matcher literal not matching empty subject is skipped; star runs") {
-    UpsRig rig;
-    const std::string s_match = pike::test::WriteHookTestScript(
-        rig.root.Path(), "m-star.sh", "cat >/dev/null\necho '{}'\n");
-    const std::string s_skip = pike::test::WriteHookTestScript(
-        rig.root.Path(), "m-lit.sh", "cat >/dev/null\necho '{}'\n");
-    std::string star_extra = R"({"matcher":"*"})";
-    std::string lit_extra = R"({"matcher":"specific_tool_only"})";
-    rig.WriteUserHooks({UpsHookJson("skip-lit", s_skip, lit_extra),
-                        UpsHookJson("match-star", s_match, star_extra)});
-    rig.Open({.turns = {TextTurn("done")}});
-    auto& coord = rig.C();
-    std::vector<HookStarted> started;
-    auto hs_sub = OnPatch<HookStarted>(
-        coord, [&](const auto& hs) { started.push_back(hs); });
-
-    CHECK(PromptSync(rig.loop, coord, "matcher test").has_value());
-    CHECK(started.size() == 1U);
-    if (started.empty()) return;
-    CHECK(started[0].name == "match-star");
-  }
 }
 
 TEST_CASE("Hook user_prompt_submit: Output Spill budgets additional_context") {
@@ -1605,8 +1583,7 @@ namespace hook_ups_test {}  // namespace hook_ups_test
 
 TEST_CASE(
     "Hook user_prompt_submit: sandbox stays independent of Execution Policy "
-    "extra_roots "
-    "apply") {
+    "extra_roots") {
   using namespace hook_ups_test;
 
   if (!pike::test::HookLandlockAbiSupported()) {
@@ -1636,9 +1613,8 @@ print(json.dumps({"additional_context": out}))
                std::string("TARGET_FILE_PLACEHOLDER").size(), quoted_target);
   const std::string script = pike::test::WriteHookTestScript(
       rig.root.Path(), "sbprobe.py", body, /*python=*/true);
-  rig.WriteUserHooks(
-      {UpsHookJson("sb-probe", script,
-                   R"({"sandbox":{"enabled":true,"writable_paths":[]}})")});
+  rig.WriteUserHooks({UpsHookJson("sb-probe", script,
+                                  R"({"sandbox":{"writable_paths":[]}})")});
 
   ExecutionPolicy policy = ExecutionPolicy::FullAccess();
   rig.Open({.turns = {TextTurn("t1"), TextTurn("t2")}}, /*trust_project=*/true,

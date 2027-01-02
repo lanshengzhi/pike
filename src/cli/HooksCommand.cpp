@@ -55,16 +55,12 @@ std::string_view SeverityName(
 void WriteSandboxJson(pike::json::Writer& w,
                       const pike::config::HookSandboxConfig& sb) {
   w.BeginObject("sandbox");
-  w.Field("enabled", sb.enabled);
-  w.Field("allow_tmp", sb.allow_tmp);
   w.StrArrayField("writable_paths", sb.writable_paths);
   w.EndObject();
 }
 
 std::string FormatSandboxSummary(const pike::config::HookSandboxConfig& sb) {
-  return pike::StrCat({"enabled=", sb.enabled ? "true" : "false", " allow_tmp=",
-                       sb.allow_tmp ? "true" : "false", " writable_paths=[",
-                       detail::JoinStrings(sb.writable_paths, ","), "]"});
+  return "writable_paths=[" + detail::JoinStrings(sb.writable_paths, ",") + "]";
 }
 
 void WriteHookJson(pike::json::Writer& w,
@@ -73,14 +69,13 @@ void WriteHookJson(pike::json::Writer& w,
   w.Field("name", h.name);
   w.Field("source", pike::config::HookSourceName(h.source));
   w.Field("source_path", h.source_path);
-  w.Field("matcher", h.matcher);
+  if (!h.match.empty()) w.StrArrayField("match", h.match);
   w.StrArrayField("command", h.command);
   w.Field("timeout_ms", h.timeout_ms);
   w.Field("on_error", pike::config::HookErrorPolicyName(h.on_error));
   w.Field("async", h.is_async);
-  w.Field("status_message", h.status_message);
   w.StrMapField("env", h.env);
-  WriteSandboxJson(w, h.sandbox.value_or(pike::config::HookSandboxConfig{}));
+  if (h.sandbox) WriteSandboxJson(w, *h.sandbox);
   w.EndObject();
 }
 
@@ -127,23 +122,19 @@ int EmitHooksJson(const pike::config::HooksConfig& cfg,
 }
 
 void EmitHookText(const pike::config::HookDefinition& h, std::string* out) {
-  const pike::config::HookSandboxConfig sb =
-      h.sandbox.value_or(pike::config::HookSandboxConfig{});
   EmitOut(
       pike::StrCat({"  - name=", h.name,
                     " source=", pike::config::HookSourceName(h.source),
-                    " matcher=", h.matcher,
+                    " match=", detail::JoinStrings(h.match, ","),
                     " timeout_ms=", std::to_string(h.timeout_ms),
                     " on_error=", pike::config::HookErrorPolicyName(h.on_error),
                     " async=", (h.is_async ? "true" : "false"),
-                    " sandbox=", sb.enabled ? "enabled" : "disabled"}),
+                    " sandbox=", h.sandbox ? "enabled" : "disabled"}),
       out);
   EmitOut("    command: " + detail::JoinStrings(h.command, " "), out);
   EmitOut("    source_path: " + h.source_path, out);
-  EmitOut("    sandbox: " + FormatSandboxSummary(sb), out);
-  if (!h.status_message.empty()) {
-    EmitOut("    status_message: " + h.status_message, out);
-  }
+  if (h.sandbox)
+    EmitOut("    sandbox: " + FormatSandboxSummary(*h.sandbox), out);
 }
 
 void EmitHooksText(const pike::config::HooksConfig& cfg,

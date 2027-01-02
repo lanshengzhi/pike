@@ -167,6 +167,8 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
   hreq.event_kind = HookEventKind::kPreToolUse;
   hreq.hooks = impl->hooks_config->pre_tool_use;
   hreq.matcher_subject = call.request.name;
+  if (call.dynamic && call.dynamic->mcp_server)
+    hreq.mcp_service = *call.dynamic->mcp_server;
   hreq.batch_operations = hook_blocks::BatchOperations(call);
   hreq.tool_call_id = call.request.id;
   hreq.parent_tool_call_id = ctx.parent_call_id;

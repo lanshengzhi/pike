@@ -281,8 +281,9 @@ ReadModelBase BuildInitialReadModel(
     *config.resources = opts;
     resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
     current_resources = std::move(config.initial_resources);
-    (void)settings.Apply(
-        ConfigLoaded{.merged = current_resources->settings.merged});
+    if (current_resources)
+      (void)settings.Apply(
+          ConfigLoaded{.merged = current_resources->settings.merged});
   }
 
   (void)settings.Apply(
@@ -343,18 +344,23 @@ ReadModelBase BuildInitialReadModel(
   return base;
 }
 
-pike::Task<pike::Result<pike::config::ResourceSnapshot>>
-RunOffloadedResourceReload(pike::OffloadPool& pool,
-                           pike::config::ResourceLoaderOptions opts,
-                           std::optional<bool> session_trust_override,
-                           pike::CancelToken token) {
+struct ReloadCandidate {
+  bool trusted{false};
+  pike::Result<pike::config::ResourceSnapshot> snapshot;
+};
+
+pike::Task<pike::Result<ReloadCandidate>> RunOffloadedResourceReload(
+    pike::OffloadPool& pool, pike::config::ResourceLoaderOptions opts,
+    std::optional<bool> session_trust_override, pike::CancelToken token) {
   opts.has_ui = false;
   opts.trust_prompt = {};
   co_return co_await pool.Run(
       [opts = std::move(opts), session_trust_override]() mutable {
         pike::config::ResourceLoader loader{std::move(opts)};
         loader.SetSessionTrustOverride(session_trust_override);
-        return loader.Reload();
+        ReloadCandidate candidate;
+        candidate.snapshot = loader.Reload(&candidate.trusted);
+        return pike::Result<ReloadCandidate>{std::move(candidate)};
       },
       std::move(token));
 }
@@ -3494,16 +3500,21 @@ Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
   if (command.action == ProjectTrustAction::kUntrust ||
       command.action == ProjectTrustAction::kUntrustSessionOnly ||
       command.action == ProjectTrustAction::kClear) {
-    auto retained = std::make_shared<pike::config::HooksConfig>(*active_hooks);
-    for (const auto& slot : pike::config::HookEventSlots()) {
-      std::erase_if(retained.get()->*slot.member, [](const auto& def) {
-        return def.source == pike::config::HookSource::kProject;
-      });
-    }
-    active_hooks = std::move(retained);
-    pipeline.SetHooksConfig(active_hooks);
+    WithdrawProjectHooks();
   }
   return SubmitReloadResources({});
+}
+
+void SessionCoordinator::Impl::WithdrawProjectHooks() {
+  if (!active_hooks) return;
+  auto retained = std::make_shared<pike::config::HooksConfig>(*active_hooks);
+  for (const auto& slot : pike::config::HookEventSlots()) {
+    std::erase_if(retained.get()->*slot.member, [](const auto& def) {
+      return def.source == pike::config::HookSource::kProject;
+    });
+  }
+  active_hooks = std::move(retained);
+  pipeline.SetHooksConfig(active_hooks);
 }
 
 Result<void> SessionCoordinator::Impl::SubmitReloadResources(
@@ -3523,15 +3534,19 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
               *config.offload_pool, std::move(opts), session_trust_override,
               std::move(token));
         },
-        [weak](pike::Result<pike::config::ResourceSnapshot> loaded) {
+        [weak](pike::Result<coord_detail::ReloadCandidate> candidate) {
           Impl* self = weak.Get();
           if (!self) {
             return;
           }
           auto reply = std::exchange(self->reload_response, {});
+          if (candidate && !candidate->trusted) self->WithdrawProjectHooks();
+          auto loaded = candidate
+                            ? std::move(candidate->snapshot)
+                            : pike::Result<pike::config::ResourceSnapshot>{
+                                  std::unexpected(candidate.error())};
           if (loaded) {
-            if (auto status =
-                    pike::tools::HookRunner::CheckRecursion(loaded->hooks);
+            if (auto status = pike::tools::HookRunner::Prepare(loaded->hooks);
                 !status) {
               loaded = std::unexpected(status.error());
             }
@@ -3541,6 +3556,16 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
             if (!weak.Alive()) return;
             if (loaded.error().code != ErrorCode::kCancelled) {
               self->last_run_error = loaded.error();
+              auto resources = self->broker.State().resources;
+              std::erase_if(resources.diagnostics,
+                            [](const auto& d) { return d.scope == "reload"; });
+              resources.diagnostics.push_back(
+                  {.severity = pike::config::DiagnosticSeverity::kError,
+                   .scope = "reload",
+                   .message = loaded.error().message});
+              self->Publish(
+                  ResourcesReloaded{.resources = std::move(resources)});
+              if (!weak.Alive()) return;
             }
             self->MaybeStartNextQueuedPrompt();
             return;
@@ -3550,8 +3575,11 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
         });
     return Ok();
   }
-  PIKE_ASSIGN_OR_RETURN(auto next, resource_loader->Reload());
-  PIKE_TRY(pike::tools::HookRunner::CheckRecursion(next.hooks));
+  bool trusted = false;
+  auto loaded = resource_loader->Reload(&trusted);
+  if (!trusted) WithdrawProjectHooks();
+  PIKE_ASSIGN_OR_RETURN(auto next, std::move(loaded));
+  PIKE_TRY(pike::tools::HookRunner::Prepare(next.hooks));
   auto reply = command.on_validated;
   FinishReloadWithSnapshot(std::move(next));
   if (reply) reply(Ok());
@@ -3881,14 +3909,12 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
       pike::config::ResourceLoader loader{opts};
       PIKE_ASSIGN_OR_RETURN(config.initial_resources, loader.Reload());
     }
-    PIKE_TRY(pike::tools::HookRunner::CheckRecursion(
-        config.initial_resources->hooks));
+    PIKE_TRY(pike::tools::HookRunner::Prepare(config.initial_resources->hooks));
   } else {
     PIKE_ASSIGN_OR_RETURN(owned->initial_hooks,
                           coord_detail::LoadCoordinatorInitialHooks(
                               spec.cwd, config, pipeline.AllToolNames()));
-    PIKE_TRY(
-        pike::tools::HookRunner::CheckRecursion(owned->initial_hooks.config));
+    PIKE_TRY(pike::tools::HookRunner::Prepare(owned->initial_hooks.config));
   }
   if (spec.mode == SessionOpenSpec::Mode::kInMemory) {
     owned->owned_store.emplace(JsonlSessionStore::InMemory(spec.cwd));

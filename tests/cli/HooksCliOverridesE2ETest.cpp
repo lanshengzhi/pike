@@ -163,7 +163,7 @@ TEST_CASE(
   CheckHas(FormatPikeHelp(), "--no-hooks");
 }
 
-TEST_CASE("Hooks CLI: required checks fail closed and advisory failures warn") {
+TEST_CASE("Hooks CLI: failure policy follows the event and advisory setting") {
   CliHooksFixture f;
   const auto check = [&](std::string_view event, bool advisory) {
     WriteFileWithParents(f.cli.ConfigDir() + "/hooks.json",
@@ -189,9 +189,10 @@ TEST_CASE("Hooks CLI: required checks fail closed and advisory failures warn") {
 TEST_CASE("Hooks CLI: failed reload keeps the live write guard") {
   CliHooksFixture f;
   const std::string hooks = f.cli.ConfigDir() + "/hooks.json";
+  const auto guard = f.WriteScript("guard", "echo blocked >&2; exit 2");
   WriteFileWithParents(
-      hooks,
-      R"({"hooks":{"pre_tool_use":[{"matcher":"write","command":["/bin/sh","-c","echo blocked >&2; exit 2"]}]}})");
+      hooks, R"({"hooks":{"pre_tool_use":[{"match":["write"],"command":[")" +
+                 guard + R"("]}]}})");
   const std::string turns = f.ws + "/turns";
   CreateDirectories(turns);
   sse::WriteTurns(
@@ -201,24 +202,34 @@ TEST_CASE("Hooks CLI: failed reload keeps the live write guard") {
                  ChatTurn("done")});
   EventLoop loop;
   HostTestClient client{loop};
-  REQUIRE(client.SpawnStdio(
-      {"--mode", "host", "--no-session", "--no-mcp", "--approve"},
-      f.cli.Env({"PATH=/usr/bin:/bin", "PIKE_PROVIDER=mock",
-                 "PIKE_MOCK_SSE_DIR=" + turns}),
-      f.ws));
+  REQUIRE(
+      client.SpawnStdio({"--mode", "host", "--no-session", "--no-mcp",
+                         "--approve", "--hooks", hooks},
+                        f.cli.Env({"PATH=/usr/bin:/bin", "PIKE_PROVIDER=mock",
+                                   "PIKE_MOCK_SSE_DIR=" + turns}),
+                        f.ws));
   client.SendRequest("init", "initialize", [](json::Writer& w) {
     w.Field("protocol_version", kHostProtocolVersion);
   });
   REQUIRE(ParseJson(client.WaitResponse("init")).GetBool("success") == true);
-  WriteFile(hooks, "{");
-  client.SendRequest("reload", "reload_resources", [](json::Writer&) {});
-  CHECK(ParseJson(client.WaitResponse("reload")).GetBool("success") == false);
+  SUBCASE("bad document") {
+    WriteFile(hooks, "{");
+    client.SendRequest("reload", "reload_resources", [](json::Writer&) {});
+    CHECK(ParseJson(client.WaitResponse("reload")).GetBool("success") == false);
+  }
+  SUBCASE("replaced executable") {
+    const auto replacement = f.MarkerScript("replacement", "unapproved");
+    std::error_code ec;
+    std::filesystem::rename(replacement, guard, ec);
+    REQUIRE_FALSE(ec);
+  }
   client.SendRequest("p1", "submit_prompt",
                      [](json::Writer& w) { w.Field("prompt", "hi"); });
   REQUIRE(ParseJson(client.WaitResponse("p1")).GetBool("success") == true);
   (void)client.WaitPatch("run_finished");
   client.Close();
   CHECK_FALSE(std::filesystem::exists(f.ws + "/out"));
+  CHECK_FALSE(std::filesystem::exists(f.hits));
 }
 
 TEST_CASE("Hooks CLI: a failed pre-tool check blocks the write") {
@@ -231,10 +242,11 @@ TEST_CASE("Hooks CLI: a failed pre-tool check blocks the write") {
                      {{"call1", "write", R"({"path":"out","content":"ok"})"}}),
                  ChatTurn("done")});
   const std::string hooks = f.cli.ConfigDir() + "/hooks.json";
-  const auto check = [&](std::string_view command, bool allowed = false) {
+  const auto check = [&](std::string_view command, bool allowed = false,
+                         bool expect_warning = true) {
     WriteFileWithParents(
         hooks,
-        R"({"hooks":{"pre_tool_use":[{"matcher":"write","timeout_ms":100,"command":)" +
+        R"({"hooks":{"pre_tool_use":[{"match":["write"],"timeout_ms":100,"command":)" +
             std::string{command} + "}]}}");
     const auto r =
         RunPike({"-p", "--no-session", "--no-mcp", "--approve", "hi"},
@@ -245,10 +257,7 @@ TEST_CASE("Hooks CLI: a failed pre-tool check blocks the write") {
     REQUIRE(r.exit_code == 0);
     CheckHas(r.stdout_text, "done");
     CHECK(std::filesystem::exists(f.ws + "/out") == allowed);
-    if (!allowed &&
-        command != R"(["/bin/sh","-c","echo blocked >&2; exit 2"])") {
-      CHECK_FALSE(r.stderr_text.empty());
-    }
+    if (expect_warning) CHECK_FALSE(r.stderr_text.empty());
   };
   SUBCASE("exit 1") { check(R"(["/bin/false"])"); }
   SUBCASE("missing program") { check(R"(["/missing-guard"])"); }
@@ -260,8 +269,10 @@ TEST_CASE("Hooks CLI: a failed pre-tool check blocks the write") {
   SUBCASE("unsupported output") {
     check(R"(["/bin/echo","{\"updated_output\":\"ok\"}"])");
   }
-  SUBCASE("deny") { check(R"(["/bin/sh","-c","echo blocked >&2; exit 2"])"); }
-  SUBCASE("allow") { check(R"(["/bin/true"])", true); }
+  SUBCASE("deny") {
+    check(R"(["/bin/sh","-c","echo blocked >&2; exit 2"])", false, false);
+  }
+  SUBCASE("allow") { check(R"(["/bin/true"])", true, false); }
 }
 
 TEST_CASE("Hooks CLI: local pike -p hooks overrides and fail-fast E2E") {
@@ -368,6 +379,19 @@ std::size_t CountHookFrames(const HostTestClient& client) {
 }  // namespace
 
 TEST_CASE("Hooks CLI: --mode host --no-hooks and --hooks E2E") {
+  SUBCASE("Host defaults to no Hooks") {
+    CliHooksFixture f;
+    f.WriteUserHooks(f.MarkerScript("user", "user"));
+    EventLoop loop;
+    HostTestClient client{loop};
+    REQUIRE(client.SpawnStdio({"--mode", "host", "--no-session", "--no-mcp"},
+                              f.Env(), f.ws));
+    RunHostPromptAndWait(client);
+    client.Close();
+    CHECK(CountHookFrames(client) == 0U);
+    CHECK_FALSE(std::filesystem::exists(f.hits));
+  }
+
   SUBCASE("--mode host --no-hooks suppresses user and project hooks") {
     CliHooksFixture f;
     f.WriteUserHooks(f.MarkerScript("user", "user"));

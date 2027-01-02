@@ -32,7 +32,6 @@ enum class HookSource : std::uint8_t {
 enum class HookErrorPolicy : std::uint8_t {
   kWarn = 0,
   kDeny,
-  kDefault,
 };
 
 [[nodiscard]] std::string_view HookErrorPolicyName(
@@ -43,13 +42,14 @@ enum class HookErrorPolicy : std::uint8_t {
 // Exact tool names, MCP service groups, or a catch-all.
 class HookMatcher {
  public:
-  // Default-constructed matcher matches everything (tier 1).
+  // Omission matches every applicable operation.
   HookMatcher() noexcept = default;
 
   [[nodiscard]] static pike::Result<HookMatcher> Compile(
       std::string_view pattern);
 
-  [[nodiscard]] bool Matches(std::string_view value) const noexcept;
+  [[nodiscard]] bool Matches(std::string_view value,
+                             std::string_view service = {}) const noexcept;
 
   bool operator==(const HookMatcher& other) const noexcept;
 
@@ -62,16 +62,13 @@ class HookMatcher {
 
 // An explicitly enabled Landlock write allowlist. Empty paths allow no writes.
 struct HookSandboxConfig {
-  bool enabled{false};
-  bool allow_tmp{false};
   std::vector<std::string> writable_paths{};
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     using T = HookSandboxConfig;
     return std::tuple{
-        Field("enabled", &T::enabled),
-        Field("allow_tmp", &T::allow_tmp),
-        Field("writable_paths", &T::writable_paths),
+        Field("writable_paths", &T::writable_paths,
+              {.required = true, .max_items = 32}),
     };
   }
 
@@ -79,8 +76,8 @@ struct HookSandboxConfig {
 };
 
 // Snake_case Wire Struct for a single Lifecycle Hook entry in `hooks.json`.
-// On `hooks.json` wire input `name`, `matcher`, `env`, `timeout_ms`,
-// `on_error`, `status_message`, `async` (`is_async` in C++),
+// On `hooks.json` wire input `name`, `match`, `env`, `timeout_ms`,
+// `on_error`, `async` (`is_async` in C++),
 // and `sandbox` are optional (`command` is required). `is_async` marks
 // fire-and-forget background hooks with no control effects and no context
 // injection.
@@ -94,13 +91,17 @@ struct HookSandboxConfig {
 //   - `source` and `source_path`: owning file scope and path
 //   - `compiled_matcher`: precompiled matcher (`Matches(target)`)
 struct HookDefinition {
+  struct FileIdentity {
+    std::uint64_t device{};
+    std::uint64_t inode{};
+    bool operator==(const FileIdentity&) const = default;
+  };
   std::string name{};
-  std::string matcher{};
+  std::vector<std::string> match{};
   std::vector<std::string> command{};
   std::map<std::string, std::string> env{};
   std::uint64_t timeout_ms{2000};
-  HookErrorPolicy on_error{HookErrorPolicy::kDefault};
-  std::string status_message{};
+  HookErrorPolicy on_error{HookErrorPolicy::kDeny};
   bool is_async{false};
   std::optional<HookSandboxConfig> sandbox{};
 
@@ -109,25 +110,31 @@ struct HookDefinition {
   HookSource source{HookSource::kUser};
   std::string source_path{};
   HookMatcher compiled_matcher{};
+  // Runtime bindings, excluded from the wire format.
+  std::optional<FileIdentity> source_identity{};
+  std::optional<FileIdentity> directory_identity{};
+  std::optional<FileIdentity> program_identity{};
 
   static constexpr auto JsonFields() noexcept {
     using pike::json::Field;
     using T = HookDefinition;
     return std::tuple{
         Field("name", &T::name, {.omit_empty = true}),
-        Field("matcher", &T::matcher, {.omit_empty = true}),
-        Field("command", &T::command, {.required = true, .min_items = 1}),
+        Field("match", &T::match,
+              {.omit_empty = true, .min_items = 1, .max_items = 128}),
+        Field("command", &T::command,
+              {.required = true, .min_items = 1, .max_items = 128}),
         Field("env", &T::env, {.omit_empty = true}),
         Field("timeout_ms", &T::timeout_ms, {.minimum = 1}),
         Field("on_error", &T::on_error),
-        Field("status_message", &T::status_message, {.omit_empty = true}),
         Field("async", &T::is_async),
         Field("sandbox", &T::sandbox),
     };
   }
 
-  [[nodiscard]] bool Matches(std::string_view target) const noexcept {
-    return compiled_matcher.Matches(target);
+  [[nodiscard]] bool Matches(std::string_view target,
+                             std::string_view service = {}) const noexcept {
+    return compiled_matcher.Matches(target, service);
   }
 
   bool operator==(const HookDefinition&) const = default;
@@ -164,7 +171,7 @@ struct HooksConfig {
 // Single-source descriptor metadata for one of the five v1 Lifecycle Hook
 // events: wire key name, `HooksConfig` vector member pointer, default
 // `timeout_ms` when omitted, and whether `on_error: "deny"` is supported
-// (`false` downgrades to `"warn"`).
+// (advisory events reject an explicit policy).
 struct HookEventSlot {
   std::string_view name{};
   std::vector<HookDefinition> HooksConfig::* member{};

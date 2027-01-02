@@ -56,22 +56,18 @@ using pike::tools::ToolPipeline;
 
 std::string MakeHookJson(std::string_view name, const std::string& script,
                          std::string_view matcher, bool async_flag,
-                         std::uint64_t timeout_ms,
-                         std::string_view on_error = {},
-                         std::string_view status_message = {}) {
+                         std::uint64_t timeout_ms, std::string_view = {},
+                         std::string_view = {}) {
   pike::json::Writer w;
   w.BeginObject();
   w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
+  if (!matcher.empty())
+    w.StrArrayField("match", std::vector<std::string>{std::string{matcher}});
   w.BeginArray("command");
   w.Elem(script);
   w.EndArray();
   w.Field("async", async_flag);
   w.Field("timeout_ms", timeout_ms);
-  if (!on_error.empty()) w.Field("on_error", std::string{on_error});
-  if (!status_message.empty()) {
-    w.Field("status_message", std::string{status_message});
-  }
   w.EndObject();
   return w.Finish();
 }
@@ -232,7 +228,7 @@ TEST_CASE(
   }
   const HookStarted* as = FindStarted(started, "slow-audit");
   REQUIRE(as != nullptr);
-  CHECK(as->status_message == "background audit");
+  CHECK(as->status_message.empty());
   CHECK(FindCompleted(completed, "slow-audit") == nullptr);
 
   // After turn settle, async hook finishes and emits paired HookCompleted.
@@ -336,16 +332,15 @@ TEST_CASE(
   REQUIRE(c_ex2 != nullptr);
   REQUIRE(c_warn != nullptr);
 
-  CHECK(c_deny->status == "completed");
-  CHECK(pike::test::HookHasEntry(c_deny->entries, "system_message",
-                                 "async notice ok"));
+  CHECK(c_deny->status == "failed");
+  CHECK(pike::test::HookHasEntry(c_deny->entries, "warning"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_deny->entries, "context"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_deny->entries, "feedback"));
 
-  CHECK(c_ask->status == "completed");
+  CHECK(c_ask->status == "failed");
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_ask->entries, "feedback"));
 
-  CHECK(c_ex2->status == "completed");
+  CHECK(c_ex2->status == "failed");
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_ex2->entries, "feedback"));
   CHECK_FALSE(pike::test::HookAnyEntryKind(c_ex2->entries, "context"));
 
@@ -727,7 +722,7 @@ TEST_CASE(
   for (int i = 0; i < 12; ++i) {
     hw.BeginObject();
     hw.Field("name", "pre-cap-" + std::to_string(i));
-    hw.Field("matcher", "bash");
+    hw.StrArrayField("match", std::vector<std::string>{"bash"});
     hw.StrArrayField("command",
                      std::vector<std::string>{dir + "/cap_track.py"});
     hw.Field("async", true);

@@ -163,7 +163,8 @@ class ResourceLoader {
   explicit ResourceLoader(ResourceLoaderOptions options);
 
   // Resolves or re-resolves all resources from disk.
-  pike::Result<ResourceSnapshot> Reload();
+  // Reports the observed trust decision even when later validation fails.
+  pike::Result<ResourceSnapshot> Reload(bool* project_trusted = nullptr);
 
   void SetSessionTrustOverride(std::optional<bool> trusted);
   // Clears any CLI `--approve` / `--no-approve` override so an explicit

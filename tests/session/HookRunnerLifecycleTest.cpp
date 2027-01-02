@@ -54,22 +54,19 @@ using pike::tools::ExecutionPolicy;
 using pike::tools::ToolPipeline;
 
 std::string MakeHookJson(std::string_view name, const std::string& script,
-                         std::string_view matcher,
-                         std::string_view on_error = {},
+                         std::string_view matcher, std::string_view = {},
                          std::optional<std::uint64_t> timeout_ms = {},
-                         std::string_view status_message = {}) {
+                         std::string_view = {}) {
   pike::json::Writer w;
   w.BeginObject();
   if (!name.empty()) w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
+  if (!matcher.empty())
+    w.StrArrayField("match", std::vector<std::string>{std::string{matcher}});
   w.BeginArray("command");
   w.Elem(script);
   w.EndArray();
-  if (on_error.size() > 0U) w.Field("on_error", std::string{on_error});
+
   if (timeout_ms.has_value()) w.Field("timeout_ms", *timeout_ms);
-  if (status_message.size() > 0U) {
-    w.Field("status_message", std::string{status_message});
-  }
   w.EndObject();
   return w.Finish();
 }
@@ -299,7 +296,7 @@ TEST_CASE(
     CHECK(started[0].hook_run_id == completed[0].hook_run_id);
     CHECK(started[0].status == "running");
     CHECK(completed[0].status == "completed");
-    CHECK(started[0].status_message == "sys-checking");
+    CHECK(started[0].status_message.empty());
     bool found_sys = false;
     for (const auto& e : completed[0].entries) {
       if (e.kind == "system_message" && e.text == secret_text) found_sys = true;
@@ -534,7 +531,7 @@ TEST_CASE("HookLifecycle: SessionSpec.shell_env never leaks into hooks") {
   pike::json::Writer hw;
   hw.BeginObject();
   hw.Field("name", "env-probe");
-  hw.Field("matcher", "bash");
+  hw.StrArrayField("match", std::vector<std::string>{"bash"});
   hw.BeginArray("command");
   hw.Elem(hook_py);
   hw.EndArray();
@@ -611,7 +608,7 @@ TEST_CASE(
   pike::json::Writer hw;
   hw.BeginObject();
   hw.Field("name", "child-env-dump");
-  hw.Field("matcher", "bash");
+  hw.StrArrayField("match", std::vector<std::string>{"bash"});
   hw.BeginArray("command");
   hw.Elem(env_script);
   hw.EndArray();

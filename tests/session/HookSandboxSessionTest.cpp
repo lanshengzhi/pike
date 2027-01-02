@@ -242,11 +242,10 @@ pike::ai::MockScript OneBashTurn(std::string_view cmd = "echo hook-sb-ok") {
 
 }  // namespace hook_sandbox_sess_test
 
-TEST_CASE("HookSandbox: default and disabled sandbox run hooks unsandboxed") {
+TEST_CASE("HookSandbox: omitting sandbox runs hooks unsandboxed") {
   using namespace hook_sandbox_sess_test;
 
-  for (bool explicit_disabled : {false, true}) {
-    CAPTURE(explicit_disabled);
+  {
     HookSandboxRig rig;
     const std::string probe_out = rig.ws + "/unsandboxed_probe.json";
     const std::string outside_target =
@@ -259,8 +258,7 @@ TEST_CASE("HookSandbox: default and disabled sandbox run hooks unsandboxed") {
         {"T_CWD", cwd_target},
         {"T_OUTSIDE", outside_target},
     };
-    const std::string sb_json =
-        explicit_disabled ? R"({"enabled":false})" : std::string{};
+    const std::string sb_json{};
     rig.WriteUserHooksRaw(HooksFileBody(
         "pre_tool_use", {HookEntryJson("unsb", script, env_map, sb_json)}, ""));
 
@@ -284,9 +282,8 @@ TEST_CASE("HookSandbox: unavailable isolation blocks the guarded operation") {
   const auto script =
       WritePyHook(rig.root.Path(), "probe.py", "open('ran','w').close()\n");
   rig.WriteUserHooksRaw(HooksFileBody(
-      "pre_tool_use",
-      {HookEntryJson("guard", script, {},
-                     R"({"enabled":true,"writable_paths":["missing"]})")}));
+      "pre_tool_use", {HookEntryJson("guard", script, {},
+                                     R"({"writable_paths":["missing"]})")}));
   rig.Open(OneBashTurn("touch out"), FullAccessWithRoots());
   REQUIRE(rig.SubmitAndSettle());
   CHECK_FALSE(pike::test::HookFileExists(marker));
@@ -295,15 +292,12 @@ TEST_CASE("HookSandbox: unavailable isolation blocks the guarded operation") {
       pike::test::MustHookToolRecord(rig.coord->Snapshot(), "b_sb_1")->success);
 }
 
-TEST_CASE(
-    "HookSandbox: per-hook override and explicit writable_paths with "
-    "allow_tmp") {
+TEST_CASE("HookSandbox: explicit writable_paths") {
   using namespace hook_sandbox_sess_test;
   const bool ll = pike::test::HookLandlockAbiSupported();
   INFO("Landlock ABI supported: ", ll);
 
-  SUBCASE(
-      "explicit writable_paths omit cwd and deny /tmp when allow_tmp false") {
+  SUBCASE("explicit writable_paths omit cwd and deny /tmp") {
     HookSandboxRig rig;
     TempDir explicit_dir{"/var/tmp/pike-hook-sb-exp-XXXXXX"};
     REQUIRE(!explicit_dir.Path().empty());
@@ -317,10 +311,8 @@ TEST_CASE(
     // Include one absolute dir and one relative dir ("rel_w" against cwd).
     // Landlock allowlists paths that exist at spawn time, so pre-create rel_w.
     CreateDirectories(rig.ws + "/rel_w");
-    const std::string sb_json =
-        std::string{
-            "{\"enabled\":true,\"allow_tmp\":false,\"writable_paths\":[\""} +
-        explicit_dir.Path() + "\",\"rel_w\"]}";
+    const std::string sb_json = std::string{"{\"writable_paths\":[\""} +
+                                explicit_dir.Path() + "\",\"rel_w\"]}";
     std::map<std::string, std::string> env_map{
         {"PROBE_OUT", probe_out},
         {"T_CUSTOM", explicit_dir.Path() + "/sub/ok.txt"},
@@ -352,7 +344,7 @@ TEST_CASE(
     rig.Close();
   }
 
-  SUBCASE("explicit writable_paths with allow_tmp true also allows /tmp") {
+  SUBCASE("explicitly granting a private temporary directory") {
     HookSandboxRig rig;
     TempDir explicit_dir{"/var/tmp/pike-hook-sb-expt-XXXXXX"};
     TempDir tmp_ok{"/tmp/pike-hook-sb-tmp-XXXXXX"};
@@ -361,10 +353,9 @@ TEST_CASE(
     const std::string script =
         WritePyHook(rig.root.Path(), "probe.py", kWriteProbePy);
     const std::string probe_out = explicit_dir.Path() + "/probe_out.json";
-    const std::string sb_json =
-        std::string{
-            "{\"enabled\":true,\"allow_tmp\":true,\"writable_paths\":[\""} +
-        explicit_dir.Path() + "\"]}";
+    const std::string sb_json = std::string{"{\"writable_paths\":[\""} +
+                                explicit_dir.Path() + "\",\"" + tmp_ok.Path() +
+                                "\"]}";
     std::map<std::string, std::string> env_map{
         {"PROBE_OUT", probe_out},
         {"T_CUSTOM", explicit_dir.Path() + "/c.txt"},
@@ -407,19 +398,17 @@ TEST_CASE("HookSandbox: user and trusted project sources both apply sandbox") {
   const std::string p_target = rig.outside_dir.Path() + "/p_escape.txt";
 
   rig.WriteUserHooksRaw(HooksFileBody(
-      "pre_tool_use",
-      {HookEntryJson("u-guard", script,
-                     {{"PROBE_OUT", u_out},
-                      {"T_CWD", rig.ws + "/u_in.txt"},
-                      {"T_OUTSIDE", u_target}},
-                     R"({"enabled":true,"writable_paths":["."]})")}));
+      "pre_tool_use", {HookEntryJson("u-guard", script,
+                                     {{"PROBE_OUT", u_out},
+                                      {"T_CWD", rig.ws + "/u_in.txt"},
+                                      {"T_OUTSIDE", u_target}},
+                                     R"({"writable_paths":["."]})")}));
   rig.WriteProjectHooksRaw(HooksFileBody(
-      "pre_tool_use",
-      {HookEntryJson("p-guard", script,
-                     {{"PROBE_OUT", p_out},
-                      {"T_CWD", rig.ws + "/p_in.txt"},
-                      {"T_OUTSIDE", p_target}},
-                     R"({"enabled":true,"writable_paths":["."]})")}));
+      "pre_tool_use", {HookEntryJson("p-guard", script,
+                                     {{"PROBE_OUT", p_out},
+                                      {"T_CWD", rig.ws + "/p_in.txt"},
+                                      {"T_OUTSIDE", p_target}},
+                                     R"({"writable_paths":["."]})")}));
 
   rig.Open(OneBashTurn(), FullAccessWithRoots(), /*project_trust=*/true);
   REQUIRE(rig.SubmitAndSettle());

@@ -9,6 +9,7 @@
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StringUtils.hpp"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -79,6 +81,42 @@ std::uint32_t InheritedHookDepth() noexcept {
   const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), depth, 10);
   if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size()) return 0U;
   return std::min(depth, std::uint32_t{1'000'000});
+}
+
+std::optional<config::HookDefinition::FileIdentity> Identify(
+    const std::string& path) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) return std::nullopt;
+  return config::HookDefinition::FileIdentity{.device = st.st_dev,
+                                              .inode = st.st_ino};
+}
+
+std::string FindHookProgram(const config::HookDefinition& def) {
+  const auto& name = def.command.front();
+  if (name.contains('/')) return name;
+  std::string_view path = "/usr/bin:/bin";
+  if (const auto it = def.env.find("PATH"); it != def.env.end()) {
+    path = it->second;
+  } else if (::environ) {
+    for (auto env = ::environ; *env; ++env) {
+      const std::string_view entry{*env};
+      if (entry.starts_with("PATH=")) {
+        path = entry.substr(5);
+        break;
+      }
+    }
+  }
+  while (!path.empty()) {
+    const auto sep = path.find(':');
+    const auto dir = path.substr(0, sep);
+    if (dir.starts_with('/')) {
+      const auto candidate = std::string{dir} + "/" + name;
+      if (::access(candidate.c_str(), X_OK) == 0) return candidate;
+    }
+    if (sep == std::string_view::npos) break;
+    path.remove_prefix(sep + 1);
+  }
+  return {};
 }
 
 bool IsToolHookEvent(HookEventKind kind) noexcept {
@@ -167,7 +205,6 @@ HookStarted MakeHookStarted(std::string_view hook_run_id,
   started.tool_call_id = std::string{progress_tool_id};
   started.name = DefaultHookDisplayName(def);
   started.source = std::string{config::HookSourceName(def.source)};
-  started.status_message = def.status_message;
   started.status = "running";
   started.duration_ms = 0;
   return started;
@@ -213,7 +250,8 @@ pike::Result<std::string> ReadOptionalHookString(pike::json::View root,
 }
 
 pike::Result<ParsedHookStdout> ParseHookStdout(std::string_view raw,
-                                               HookEventKind event) {
+                                               HookEventKind event,
+                                               bool observer) {
   PIKE_ASSIGN_OR_RETURN(auto doc, pike::json::ParseDoc(raw));
   const pike::json::View root = doc.Root();
   if (!root.IsObject()) {
@@ -226,13 +264,10 @@ pike::Result<ParsedHookStdout> ParseHookStdout(std::string_view raw,
                       unknown.error().message);
   }
 
-  std::vector<std::string_view> keys;
-  for (auto it = root.ObjectIter(); it.Next();) {
-    if (std::ranges::contains(keys, it.Key())) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "duplicate hook output field");
-    }
-    keys.push_back(it.Key());
+  PIKE_TRY(root.RejectDuplicateKeys());
+  if (observer) {
+    constexpr std::array<std::string_view, 1> kAllowed{"system_message"};
+    PIKE_TRY(root.RejectUnknownKeys(kAllowed));
   }
   ParsedHookStdout parsed{};
   const pike::json::View dec = root.Find("decision");
@@ -481,15 +516,13 @@ std::string ResolveSandboxPath(std::string_view raw, std::string_view cwd) {
 void ApplyHookSandboxToSpawnConfig(
     const config::HookDefinition& def, const HookRunRequest& request,
     pike::ProcDriver::SpawnConfig::SandboxConfig& sandbox) {
-  if (!def.sandbox || !def.sandbox->enabled) return;
+  if (!def.sandbox) return;
   sandbox.enabled = true;
   sandbox.require_enforcement = true;
   for (const auto& raw : def.sandbox->writable_paths) {
     AddUniqueSandboxPath(sandbox.writable_paths,
                          ResolveSandboxPath(raw, request.context.cwd));
   }
-  if (def.sandbox->allow_tmp)
-    AddUniqueSandboxPath(sandbox.writable_paths, "/tmp");
 }
 
 pike::ProcDriver::SpawnConfig BuildHookSpawnConfig(
@@ -583,7 +616,7 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
       out.decision = HookDecision::kPass;
       return out;
     } else {
-      auto parsed = ParseHookStdout(proc.stdout_data, event_kind);
+      auto parsed = ParseHookStdout(proc.stdout_data, event_kind, def.is_async);
       if (!parsed.has_value()) {
         error_detail = "invalid hook stdout: " + parsed.error().message;
       } else {
@@ -603,7 +636,9 @@ HookRunOutcome ClassifyHookSubprocess(const config::HookDefinition& def,
     }
   } else if (proc.exit_code == 2) {
     const std::string_view trimmed_err = pike::TrimAscii(proc.stderr_data);
-    if (trimmed_err.empty()) {
+    if (def.is_async) {
+      error_detail = "observer exited with code 2";
+    } else if (trimmed_err.empty()) {
       error_detail = "hook exited with code 2 but stderr was blank";
     } else {
       out.reason = std::string{trimmed_err};
@@ -700,14 +735,24 @@ void HookRunner::Shutdown() noexcept { impl_->Stop(); }
 
 void HookRunner::CancelAll() noexcept { (void)impl_->procs.CancelAll(); }
 
-pike::Status HookRunner::CheckRecursion(const config::HooksConfig& hooks) {
-  if (InheritedHookDepth() > 0) {
-    for (const auto& slot : config::HookEventSlots()) {
-      if (!(hooks.*slot.member).empty()) {
+pike::Status HookRunner::Prepare(config::HooksConfig& hooks) {
+  const bool recursive = InheritedHookDepth() > 0;
+  for (const auto& slot : config::HookEventSlots()) {
+    for (auto& def : hooks.*slot.member) {
+      if (recursive) {
         return pike::Fail(pike::ErrorCode::kInvalidArgument,
                           "PIKE_HOOK_DEPTH set with active Hooks. Use "
                           "--no-hooks for recursive Pike runs");
       }
+      if (def.command.empty() || def.command.front().empty()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "empty Hook command");
+      }
+      def.source_identity = Identify(def.source_path);
+      def.directory_identity = Identify(
+          std::filesystem::path{def.source_path}.parent_path().string());
+      def.command.front() = FindHookProgram(def);
+      def.program_identity = Identify(def.command.front());
     }
   }
   return pike::Ok();
@@ -724,6 +769,28 @@ pike::Task<HookRunOutcome> HookRunner::RunOneHookTask(
     co_return MakeCancelledHookOutcome(def, std::move(hook_run_id), 0U);
   }
 
+  const bool recursive = InheritedHookDepth() > 0;
+  const bool changed =
+      !def.source_path.empty() &&
+      (!def.source_identity || !def.directory_identity ||
+       !def.program_identity ||
+       def.source_identity != Identify(def.source_path) ||
+       def.directory_identity !=
+           Identify(
+               std::filesystem::path{def.source_path}.parent_path().string()) ||
+       def.program_identity != Identify(def.command.front()));
+  if (recursive || changed) {
+    HookRunOutcome out{
+        .hook_run_id = std::move(hook_run_id),
+        .name = DefaultHookDisplayName(def),
+        .source = def.source,
+        .hook_error = true,
+        .error_detail =
+            recursive ? "recursive Hook execution requires --no-hooks"
+                      : "Hook source or executable is missing or changed"};
+    ApplyHookFailurePolicy(def, event_kind, out);
+    co_return out;
+  }
   pike::CancelSource linked_cancel{};
   CancelToken::Registration external_reg{};
   CancelToken::Registration session_reg{};
@@ -929,7 +996,7 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
   std::vector<config::HookDefinition> matching;
   std::vector<config::HookDefinition> async_defs;
   for (const auto& def : request.hooks) {
-    if (!def.Matches(request.matcher_subject) &&
+    if (!def.Matches(request.matcher_subject, request.mcp_service) &&
         !std::ranges::any_of(request.batch_operations,
                              [&](auto name) { return def.Matches(name); }))
       continue;
@@ -940,17 +1007,6 @@ pike::Task<HookRunSummary> HookRunner::RunSyncTask(pike::WeakHandle<Impl> owner,
     }
   }
   if (matching.empty() && async_defs.empty()) co_return summary;
-  if (InheritedHookDepth() > 0) {
-    for (const auto& def : matching) {
-      summary.outcomes.push_back(
-          {.name = def.name,
-           .decision = HookDecision::kDeny,
-           .reason = "recursive Hook execution requires --no-hooks",
-           .hook_error = true});
-    }
-    co_return summary;
-  }
-
   std::vector<std::string> extra_env_unset = impl->extra_env_unset;
   for (const auto& key : request.extra_env_unset) {
     extra_env_unset.push_back(key);
