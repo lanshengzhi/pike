@@ -1300,23 +1300,9 @@ struct McpHost::Impl {
     const std::vector<std::string> old_tools = entry.registered_tools;
     SuspendServerTools(entry);
 
-    const Status reg = RegisterServerTools(
-        *pipeline, *entry.client, entry.def, artifacts_dir,
-        entry.registered_tools, MakeCallResultObserver(&entry));
-    ForgetMissingTools(entry);
-    if (!reg.has_value()) {
-      entry.snapshot.state = McpServerState::kFailed;
-      entry.snapshot.error_message = reg.error().message;
-      entry.client.reset();
-      if (RebuildResourceToolsAndAutoActivation()) NotifyStateChanged();
-      return;
-    }
-    entry.snapshot.tool_names = entry.registered_tools;
-    entry.snapshot.tool_count = entry.registered_tools.size();
-    entry.snapshot.has_resources = entry.client->HasResources();
-    entry.snapshot.summary =
-        McpServerSummary(entry.def.description, entry.client->Instructions());
+    const auto reg = RegisterConnectedServer(entry);
     if (!RebuildResourceToolsAndAutoActivation()) return;
+    if (!reg) return NotifyStateChanged();
 
     const TopologySignature after_sig =
         CaptureTopologySignature(RenderMcpServersSection());
@@ -1520,6 +1506,21 @@ struct McpHost::Impl {
       entry.client.reset();
       return reg;
     }
+    entry.client->SetSessionRecoveryHandler(
+        [weak = lifetime.Weak(), ptr = &entry](const McpResult<void>& result) {
+          auto* self = weak.Get();
+          if (!self || !self->ContainsEntry(ptr)) return;
+          // Never keep registrations from the expired session on conflict.
+          if (result) {
+            self->SuspendServerTools(*ptr);
+            (void)self->RegisterConnectedServer(*ptr);
+          } else {
+            self->UnregisterServerTools(*ptr);
+            RecordStartFailure(*ptr, result.error());
+          }
+          if (self->RebuildResourceToolsAndAutoActivation())
+            self->NotifyStateChanged();
+        });
     entry.snapshot.state = McpServerState::kConnected;
     entry.snapshot.tool_names = entry.registered_tools;
     entry.snapshot.tool_count = entry.registered_tools.size();

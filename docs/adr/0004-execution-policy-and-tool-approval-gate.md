@@ -12,6 +12,8 @@ Pike validates arguments and resolves targets before asking. When a direct call 
 
 A multi-file call presents all targets for one decision. Each underlying read, edit or write takes the stricter of its own rule and the batch rule, falling back to category rules when neither applies. The strictest result governs the call. This prevents batching from bypassing a restriction. Approval covers the target set even when execution can succeed on only some entries.
 
+An MCP tool call can take effect before the service returns an error. Under L4 Q437 and L6 Q86, Pike sends it once even when session or credential recovery succeeds. A new call runs through the Tool Pipeline with the current declarations, arguments, targets, policy and approvals.
+
 ## Waiting for a decision
 
 Pike serializes Tool Approvals and checks policy again at the front of the queue. A Session Grant can settle later requests in its scope without duplicate prompts. The [Host Protocol](../host-protocol.md#execution-policy-and-project-trust) requires a preset or a complete category map for each replacement. The Session Channel checks the candidate against launch authority before publishing it. Rejection preserves grants and the open approval. A successful replacement clears those grants and reevaluates the open approval without rewriting Session Genesis. A required approval fails closed when no interaction handler is available. MCP elicitation asks a separate question that policy cannot answer for the operator.
