@@ -2792,7 +2792,7 @@ struct DaemonServer::Impl {
   std::optional<pike::EventLoop::Deadline> idle_sweep_deadline{};
   // Declared in strict RAII teardown order (reverse destruction):
   // idle_sweep_timer -> clients -> pending_probes -> sessions ->
-  // shared_model_runtime -> shared_http.
+  // shared_offload_pool -> shared_model_runtime -> shared_http.
   std::unique_ptr<pike::HttpClient> shared_http{};
   std::unique_ptr<pike::ai::ModelRuntime> shared_model_runtime{};
   std::unique_ptr<pike::OffloadPool> shared_offload_pool{};

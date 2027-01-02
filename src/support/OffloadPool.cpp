@@ -1,5 +1,6 @@
 #include "pike/support/OffloadPool.hpp"
 
+#include "pike/support/Json.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
@@ -16,7 +17,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
-#include <string_view>
+#include <string>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <thread>
@@ -73,7 +74,7 @@ struct OffloadPool::Impl {
     std::shared_ptr<detail::OffloadJobTicket> ticket;
     JobKind kind;
     EventLoop::Deadline deadline;
-    std::string publication;
+    std::vector<std::string> write_paths;
     std::move_only_function<void()> compute;
     std::move_only_function<void()> complete_on_loop;
   };
@@ -89,7 +90,7 @@ struct OffloadPool::Impl {
   std::size_t live_workers{0};
   std::deque<PendingJob> pending{};
   std::vector<std::move_only_function<void()>> completed{};
-  std::vector<std::string> active_publications;
+  std::vector<std::vector<std::string>> active_writes;
   std::vector<std::thread> workers{};
 
   Impl(EventLoop& owner, UniqueFd fd, std::size_t threads,
@@ -99,7 +100,7 @@ struct OffloadPool::Impl {
         thread_count(threads),
         worker_wait(wait),
         live_workers(threads),
-        active_publications(threads) {}
+        active_writes(threads) {}
 
   void SignalEventFd() const noexcept {
     const std::uint64_t one = 1;
@@ -121,8 +122,7 @@ struct OffloadPool::Impl {
     std::unique_lock lock(mutex);
     while (true) {
       cv.wait(lock, [this] { return stopping || NextJob() != pending.end(); });
-      if (stopping || loop.CleanupDeadline() != EventLoop::Deadline::max())
-        break;
+      if (stopping || loop.IsCleaningUp()) break;
       const auto next = NextJob();
       PendingJob job = std::move(*next);
       pending.erase(next);
@@ -132,11 +132,11 @@ struct OffloadPool::Impl {
         job.ticket->expired = true;
       } else {
         if (job.kind == JobKind::kSearch) ++running_searches;
-        active_publications[index] = std::move(job.publication);
+        active_writes[index] = std::move(job.write_paths);
         lock.unlock();
         job.compute();
         lock.lock();
-        active_publications[index].clear();
+        active_writes[index].clear();
         if (job.kind == JobKind::kSearch) {
           --running_searches;
           cv.notify_all();
@@ -203,10 +203,10 @@ struct OffloadPool::Impl {
     discarded.swap(pending);
     callbacks.swap(completed);
     cv.notify_all();
-    const auto deadline = loop.CleanupDeadline();
-    const auto stop_at = deadline == EventLoop::Deadline::max()
-                             ? EventLoop::DeadlineAfter(std::chrono::seconds{3})
-                             : deadline;
+    const auto stop_at =
+        loop.IsCleaningUp()
+            ? loop.CleanupDeadline()
+            : EventLoop::DeadlineAfter(EventLoop::kCleanupTimeout);
     // Never block a dispatch. A late worker owns only its job and this state.
     if (!loop.IsPumping()) {
       (void)cv.wait_until(lock, stop_at, [this] { return live_workers == 0; });
@@ -215,9 +215,13 @@ struct OffloadPool::Impl {
     if (!finished) {
       std::fprintf(stderr, "Pike stopped waiting for %zu worker(s)\n",
                    live_workers);
-      for (const auto& name : active_publications) {
-        if (!name.empty())
-          std::fprintf(stderr, "Unknown write outcome: %s\n", name.c_str());
+      for (const auto& paths : active_writes) {
+        for (const auto& path : paths) {
+          json::Writer escaped;
+          escaped.Elem(path);
+          std::fprintf(stderr, "Unknown write outcome: %s\n",
+                       escaped.Finish().c_str());
+        }
       }
     }
     lock.unlock();
@@ -289,12 +293,13 @@ bool OffloadPool::Withdraw(
 }
 
 bool OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
-                            JobKind kind, bool bounded, std::string publication,
+                            JobKind kind, bool limit_worker_wait,
+                            std::vector<std::string> write_paths,
                             std::move_only_function<void()> compute,
                             std::move_only_function<void()> complete_on_loop) {
-  if (Loop().CleanupDeadline() != EventLoop::Deadline::max()) return false;
+  if (Loop().IsCleaningUp()) return false;
   std::lock_guard lock(impl_->mutex);
-  const auto deadline = bounded && !IsInline()
+  const auto deadline = limit_worker_wait && !IsInline()
                             ? EventLoop::DeadlineAfter(impl_->worker_wait)
                             : EventLoop::Deadline::max();
   if (deadline != EventLoop::Deadline::max()) {
@@ -305,7 +310,7 @@ bool OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
         });
   }
   impl_->pending.push_back(Impl::PendingJob{
-      std::move(ticket), kind, deadline, std::move(publication),
+      std::move(ticket), kind, deadline, std::move(write_paths),
       std::move(compute), std::move(complete_on_loop)});
   if (IsInline())
     impl_->SignalEventFd();

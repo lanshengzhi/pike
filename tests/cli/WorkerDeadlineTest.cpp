@@ -53,7 +53,7 @@ void StartSingleCpuHost(HostTestClient& host, const IsolatedCliEnv& cli) {
 }
 }  // namespace
 
-TEST_CASE("Host bounds worker waits and exit with both file opens held") {
+TEST_CASE("Host stays responsive with held search files") {
   IsolatedCliEnv cli;
   EventLoop loop;
   HostTestClient host{loop};
@@ -105,25 +105,25 @@ TEST_CASE("Host bounds worker waits and exit with both file opens held") {
   host.SendRequest("interrupt", "interrupt_run");
   REQUIRE(ParseJson(host.WaitResponse("interrupt")).GetBool("success") == true);
   (void)host.WaitPatch("run_finished");
-  host.SendRequest("next", "submit_prompt", [](json::Writer& w) {
-    w.Field("prompt", "Read ordinary.txt");
-  });
-  REQUIRE(ParseJson(host.WaitResponse("next")).GetBool("success") == true);
-  const auto ordinary = host.ReadUntil(
-      [](json::View frame) {
-        const auto patch = frame.Find("patch");
-        return patch.GetString("kind") == "tool_completed" &&
-               patch.Find("record").GetString("tool_call_id") == "ordinary";
-      },
-      nullptr, 5s);
-  CHECK(ordinary.has_value());
-  if (ordinary) {
-    CHECK(
-        JsonPath(ParseJson(*ordinary), "patch", "record").GetBool("success") ==
-        true);
+  SUBCASE("an ordinary read can use the reserved worker") {
+    host.SendRequest("next", "submit_prompt", [](json::Writer& w) {
+      w.Field("prompt", "Read ordinary.txt");
+    });
+    REQUIRE(ParseJson(host.WaitResponse("next")).GetBool("success") == true);
+    const auto ordinary = host.ReadUntil(
+        [](json::View frame) {
+          const auto patch = frame.Find("patch");
+          return patch.GetString("kind") == "tool_completed" &&
+                 patch.Find("record").GetString("tool_call_id") == "ordinary";
+        },
+        nullptr, 5s);
+    REQUIRE(ordinary.has_value());
+    const auto result = ParseJson(*ordinary);
+    CHECK(JsonPath(result, "patch", "record").GetBool("success") == true);
   }
-  host.CloseStdin();
-  const auto exited = host.WaitForExit(5s);
-  CHECK(exited.has_value());
+  SUBCASE("closing stdin bounds cleanup even if a worker is still blocked") {
+    host.CloseStdin();
+    CHECK(host.WaitForExit(5s).has_value());
+  }
   REQUIRE(::sigaction(SIGIO, &previous, nullptr) == 0);
 }

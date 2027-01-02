@@ -131,7 +131,7 @@ TEST_CASE("OffloadPool expired and abandoned jobs never execute") {
         struct Request {
           CancelSource stop;
           AsyncOp op;
-          std::vector<ErrorCode> replies;
+          std::vector<std::optional<ErrorCode>> replies;
           std::optional<ErrorCode> expected{ErrorCode::kBusy};
         };
         std::vector<std::unique_ptr<Request>> requests;
@@ -146,18 +146,19 @@ TEST_CASE("OffloadPool expired and abandoned jobs never execute") {
         for (const Action action : actions) {
           if (action == Action::kQueue) {
             auto request = std::make_unique<Request>();
-            request->op = StartTask(
-                loop,
-                (*pool)->Run(
-                    [calls] {
-                      calls->fetch_add(1);
-                      return Ok();
-                    },
-                    request->stop.Token()),
-                [item = request.get()](Status result) {
-                  item->replies.push_back(result ? ErrorCode::kUnknown
-                                                 : result.error().code);
-                });
+            request->op =
+                StartTask(loop,
+                          (*pool)->Run(
+                              [calls] {
+                                calls->fetch_add(1);
+                                return Ok();
+                              },
+                              request->stop.Token()),
+                          [item = request.get()](Status result) {
+                            item->replies.push_back(
+                                result ? std::nullopt
+                                       : std::optional{result.error().code});
+                          });
             requests.push_back(std::move(request));
           } else if (action == Action::kDrain) {
             if (!drain()) return "missing reply";
@@ -179,14 +180,25 @@ TEST_CASE("OffloadPool expired and abandoned jobs never execute") {
         for (const auto& item : requests) {
           if (!item->expected && !item->replies.empty())
             return "abandoned work replied";
-          if (item->expected && item->replies != std::vector{*item->expected})
+          if (item->expected && (item->replies.size() != 1 ||
+                                 item->replies.front() != item->expected))
             return "incorrect reply";
         }
         return std::nullopt;
       },
       .print =
           [](Action action) {
-            return std::to_string(static_cast<int>(action));
+            switch (action) {
+              case Action::kQueue:
+                return "queue";
+              case Action::kCancel:
+                return "cancel";
+              case Action::kAbandon:
+                return "abandon";
+              case Action::kDrain:
+                return "drain";
+            }
+            return "invalid";
           }};
   property::Check(model);
   property::CheckExhaustive(

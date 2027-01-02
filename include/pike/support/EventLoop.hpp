@@ -87,7 +87,11 @@ class EventLoop {
 
   // Final cleanup is idempotent. All later pumps and worker shutdown use
   // this same absolute deadline, including a pump already in progress.
+  static constexpr Milliseconds kCleanupTimeout{3000};
   void BeginCleanup() noexcept;
+  [[nodiscard]] bool IsCleaningUp() const noexcept {
+    return CleanupDeadline() != Deadline::max();
+  }
   // Workers check this before claiming work. All other loop state stays on
   // the reactor thread.
   [[nodiscard]] Deadline CleanupDeadline() const noexcept {

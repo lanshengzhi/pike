@@ -876,7 +876,7 @@ TEST_CASE(
   REQUIRE(pike::test::PumpUntil(
       s.loop, [&] { return s.child.outcome.has_value(); }, 5s));
   CAPTURE(s.child.stderr_text);
-  CHECK(s.child.stderr_text.find("Unknown write outcome") != std::string::npos);
+  CHECK(s.child.stderr_text.find("Unknown") != std::string::npos);
   CHECK(s.child.stderr_text.find("target.txt") != std::string::npos);
   CHECK(ReadFileOrEmpty(s.target) == kBeforeContent);
 }

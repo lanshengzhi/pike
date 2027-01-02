@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace pike {
 namespace detail {
@@ -88,14 +89,14 @@ class OffloadPool {
     requires detail::IsPikeExpected<std::invoke_result_t<Fn&>>::value
   Task<std::invoke_result_t<Fn&>> RunSettled(
       Fn work, CancelToken token, EventLoop::Milliseconds settle_timeout,
-      std::string publication = {}) {
+      std::vector<std::string> write_paths = {}) {
     using R = std::invoke_result_t<Fn&>;
     co_return co_await Awaiter<R, Fn>{*this,
                                       std::move(work),
                                       std::move(token),
                                       JobKind::kGeneral,
                                       settle_timeout,
-                                      std::move(publication)};
+                                      std::move(write_paths)};
   }
 
  private:
@@ -113,7 +114,7 @@ class OffloadPool {
   static bool Withdraw(const std::weak_ptr<Impl>& pool,
                        const std::shared_ptr<detail::OffloadJobTicket>& ticket);
   bool SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket, JobKind kind,
-                 bool bounded, std::string publication,
+                 bool limit_worker_wait, std::vector<std::string> write_paths,
                  std::move_only_function<void()> compute,
                  std::move_only_function<void()> complete_on_loop);
 
@@ -157,13 +158,13 @@ class OffloadPool {
     Awaiter(OffloadPool& pool, Fn&& work, CancelToken token,
             JobKind kind = JobKind::kGeneral,
             std::optional<EventLoop::Milliseconds> settle_timeout = {},
-            std::string publication = {})
+            std::vector<std::string> write_paths = {})
         : pool_(pool),
           state_(std::make_shared<SharedState>(pool.Loop(), std::move(work))),
           token_(std::move(token)),
           kind_(kind),
           settle_timeout_(settle_timeout),
-          publication_(std::move(publication)) {}
+          write_paths_(std::move(write_paths)) {}
 
     ~Awaiter() {
       state_->continuation = {};
@@ -214,7 +215,7 @@ class OffloadPool {
         }
       }
       if (pool_.SubmitJob(
-              st->ticket, kind_, kCanFail, std::move(publication_),
+              st->ticket, kind_, kCanFail, std::move(write_paths_),
               [st] {
                 if constexpr (std::is_void_v<R>) {
                   st->work();
@@ -259,7 +260,7 @@ class OffloadPool {
     CancelToken token_;
     JobKind kind_;
     std::optional<EventLoop::Milliseconds> settle_timeout_;
-    std::string publication_;
+    std::vector<std::string> write_paths_;
   };
 
   std::shared_ptr<Impl> impl_;

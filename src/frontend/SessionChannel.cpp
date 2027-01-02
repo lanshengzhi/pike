@@ -109,7 +109,7 @@ struct SessionChannel::Impl {
   Impl& operator=(Impl&&) = delete;
 
   // Member declaration order enforces safe RAII teardown:
-  //   coordinator -> pipeline -> offload_pool -> model_runtime ->
+  //   coordinator -> pipeline -> owned_pool -> model_runtime ->
   //   http_client -> loop.
   std::unique_ptr<pike::EventLoop> owned_loop{};
   pike::EventLoop& loop;

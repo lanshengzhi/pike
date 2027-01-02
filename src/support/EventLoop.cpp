@@ -356,8 +356,8 @@ int EventLoop::ComputeWaitMs(Deadline deadline) const noexcept {
 }
 
 void EventLoop::BeginCleanup() noexcept {
-  if (CleanupDeadline() == Deadline::max()) {
-    cleanup_deadline_.store(DeadlineAfter(std::chrono::seconds{3}),
+  if (!IsCleaningUp()) {
+    cleanup_deadline_.store(DeadlineAfter(kCleanupTimeout),
                             std::memory_order_release);
   }
 }
