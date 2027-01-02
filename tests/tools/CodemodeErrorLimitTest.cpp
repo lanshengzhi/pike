@@ -1,11 +1,10 @@
+#include "CodemodeErrorTestSupport.hpp"
 #include "TestDsl.hpp"
 
 #include "pike/ai/ToolEffect.hpp"
-#include "pike/support/Utf8.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,63 +16,8 @@ using namespace pike::test;
 using namespace pike::tools;
 using TEP = ToolErrorPresentation;
 
-constexpr std::size_t kSpecErrorDiagnosticLimitBytes = 4U * 1024U;
-constexpr std::string_view kCutNoticeMarker = "cut to fit";
-
-bool IsStrictUtf8(std::string_view text) {
-  for (std::size_t i = 0U; i < text.size();) {
-    const auto b0 = static_cast<unsigned char>(text[i]);
-    if (b0 < 0x80U) {
-      ++i;
-      continue;
-    }
-    const std::size_t len = pike::utf8::SequenceLength(b0);
-    if (len < 2U || len > 4U || i + len > text.size()) {
-      return false;
-    }
-    const auto* bytes = reinterpret_cast<const unsigned char*>(text.data() + i);
-    if (!pike::utf8::IsValidSequence(bytes, len)) {
-      return false;
-    }
-    i += len;
-  }
-  return true;
-}
-
-// Returns the rendered error diagnostic (message + stack + omission notices)
-// between the "[codemode <stop> ...]" header and the following output/call
-// sections, as a non-owning view so an oversized error is never copied.
-std::string_view ExtractScriptDiagnostic(std::string_view content) {
-  const std::size_t header_end = content.find("\n\n");
-  CHECK(header_end != std::string_view::npos);
-  if (header_end == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t start = header_end + 2U;
-  const std::size_t exec_pos =
-      content.find("\n\nExecuted nested tool calls", start);
-  CHECK(exec_pos != std::string_view::npos);
-  if (exec_pos == std::string_view::npos) {
-    return content.substr(start);
-  }
-  return content.substr(start, exec_pos - start);
-}
-
-void CheckBoundedCutNotice(std::string_view content) {
-  const std::string preview{content.substr(0U, 160U)};
-  CAPTURE(preview);
-  const std::string_view diag = ExtractScriptDiagnostic(content);
-  const std::size_t diag_bytes = diag.size();
-  CAPTURE(diag_bytes);
-  CHECK(diag_bytes > 8U);
-  CHECK(diag_bytes <= kSpecErrorDiagnosticLimitBytes);
-  CHECK(IsStrictUtf8(diag));
-  CHECK(diag.find(kCutNoticeMarker) != std::string_view::npos);
-  CHECK(diag.find("truncated") != std::string_view::npos);
-}
-
 void CheckErrorCauseAndPosition(std::string_view content) {
-  const std::string_view diag = ExtractScriptDiagnostic(content);
+  const std::string_view diag = ExtractScriptErrorDiagnostic(content);
   CHECK(diag.find("Error:") != std::string_view::npos);
   CHECK(diag.find("codemode.js:") != std::string_view::npos);
 }
@@ -82,7 +26,8 @@ void CheckShortErrorPosition(std::string_view content,
                              std::string_view expected_pos) {
   CHECK(content.find("Error:") != std::string_view::npos);
   CHECK(content.find(expected_pos) != std::string_view::npos);
-  CHECK(content.find(kCutNoticeMarker) == std::string_view::npos);
+  CHECK(ExtractScriptErrorDiagnostic(content).find("cut") ==
+        std::string_view::npos);
   std::size_t frames = 0U;
   for (std::size_t pos = 0U; pos < content.size();) {
     const std::size_t nl = content.find('\n', pos);
@@ -121,9 +66,13 @@ TEST_CASE(
     CHECK(r.error_presentation == TEP::kToolRenderedBody);
     CHECK(ToolDetails(r).GetString("script_stop") ==
           std::optional<std::string_view>{"script_error"});
-    CheckBoundedCutNotice(r.content);
+    CheckBoundedCutDiagnostic(r.content);
     CheckErrorCauseAndPosition(r.content);
-    CHECK(r.error.message.size() <= kSpecErrorDiagnosticLimitBytes);
+    // Public error summary field is also bounded and never silently cut.
+    CAPTURE(r.error.message.size());
+    CHECK(r.error.message.size() <= kSpecScriptErrorSummaryBytes);
+    CHECK(IsStrictUtf8(r.error.message));
+    CHECK(r.error.message.find("cut") != std::string::npos);
     // Completed nested effects stay visible and on disk independent of error
     // omission.
     CHECK(h.ReadDisk("effect-before-throw.txt") == "side-effect-kept");
@@ -134,15 +83,16 @@ TEST_CASE(
 
   SUBCASE("16 MiB multibyte message cuts on a UTF-8 character boundary") {
     ToolHarness h;
-    // Each unit is 9 UTF-8 bytes: U+1F680 (4), U+6587 (3), U+00E9 (2).
+    // Each character is U+1F680 (4 bytes), U+6587 (3 bytes), or U+00E9 (2
+    // bytes); 9 bytes per repeating group of three code points.
     const std::string code =
         "throw new Error('\xF0\x9F\x9A\x80\xE6\x96\x87\xC3\xA9"
         "'.repeat(2 * 1024 * 1024));";
     const ToolOutcome r = h.Code(code, "cm_huge_utf8");
     CHECK_FALSE(r.success);
-    CheckBoundedCutNotice(r.content);
+    CheckBoundedCutDiagnostic(r.content);
     CheckErrorCauseAndPosition(r.content);
-    const std::string_view diag = ExtractScriptDiagnostic(r.content);
+    const std::string_view diag = ExtractScriptErrorDiagnostic(r.content);
     const std::size_t msg_pos = diag.find("Error: ");
     REQUIRE(msg_pos != std::string_view::npos);
     const std::size_t after_prefix = msg_pos + 7U;
@@ -152,8 +102,8 @@ TEST_CASE(
         diag.substr(after_prefix, stack_pos - after_prefix);
     CAPTURE(msg_slice.size());
     CHECK(msg_slice.size() > 64U);
-    // Only complete code points from the script's alphabet survive the cut
-    // (each of U+1F680, U+6587, U+00E9 is its own character boundary).
+    // Every cut character is one of the three whole code points (cutting after
+    // any complete code point is valid even mid-group).
     constexpr std::string_view kUnits[] = {"\xF0\x9F\x9A\x80", "\xE6\x96\x87",
                                            "\xC3\xA9"};
     std::size_t pos = 0U;
@@ -176,12 +126,9 @@ TEST_CASE(
     const ToolOutcome raw_throw =
         h.Code("throw 'Z'.repeat(16 * 1024 * 1024);", "cm_throw_str");
     CHECK_FALSE(raw_throw.success);
-    const std::string_view raw_diag =
-        ExtractScriptDiagnostic(raw_throw.content);
-    CAPTURE(raw_diag.size());
-    CHECK(raw_diag.size() <= kSpecErrorDiagnosticLimitBytes);
-    CHECK(IsStrictUtf8(raw_diag));
-    CHECK(raw_diag.find(kCutNoticeMarker) != std::string_view::npos);
+    CheckBoundedCutDiagnostic(raw_throw.content);
+    CHECK(ExtractScriptErrorDiagnostic(raw_throw.content).find("ZZZZZZZZZZ") !=
+          std::string_view::npos);
 
     const std::string huge_stack_code =
         "const e = new Error('small-stack-cause');\n"
@@ -189,13 +136,39 @@ TEST_CASE(
         "throw e;";
     const ToolOutcome huge_stack = h.Code(huge_stack_code, "cm_huge_stack");
     CHECK_FALSE(huge_stack.success);
-    const std::string_view hs_diag =
-        ExtractScriptDiagnostic(huge_stack.content);
-    CAPTURE(hs_diag.size());
-    CHECK(hs_diag.size() <= kSpecErrorDiagnosticLimitBytes);
-    CHECK(IsStrictUtf8(hs_diag));
-    CHECK(hs_diag.find("small-stack-cause") != std::string_view::npos);
-    CHECK(hs_diag.find(kCutNoticeMarker) != std::string_view::npos);
+    CheckBoundedCutDiagnostic(huge_stack.content);
+    CHECK(ExtractScriptErrorDiagnostic(huge_stack.content)
+              .find("small-stack-cause") != std::string_view::npos);
+  }
+
+  SUBCASE("stack-only error uses remaining shared budget and says cut") {
+    ToolHarness h;
+    const std::string code =
+        "throw { toString() { return ''; }, "
+        "stack: 'stack-frame-line\\n'.repeat(1000) };";
+    const ToolOutcome r = h.Code(code, "cm_stack_only");
+    CHECK_FALSE(r.success);
+    CheckBoundedCutDiagnostic(r.content);
+    // Without a message competing for budget, stack gets more than 1 KiB.
+    CHECK(ExtractScriptErrorDiagnostic(r.content).size() > 1500U);
+  }
+
+  SUBCASE("long fileName fallback keeps source line number") {
+    ToolHarness h;
+    const std::string code =
+        "const e = new Error('fallback-position-cause');\n"
+        "e.stack = '';\n"
+        "e.fileName = '" +
+        std::string(5000U, 'f') +
+        "';\n"
+        "e.lineNumber = 42;\n"
+        "throw e;";
+    const ToolOutcome r = h.Code(code, "cm_fallback_file");
+    CHECK_FALSE(r.success);
+    CheckBoundedCutDiagnostic(r.content);
+    const std::string_view diag = ExtractScriptErrorDiagnostic(r.content);
+    CHECK(diag.find("fallback-position-cause") != std::string_view::npos);
+    CHECK(diag.find(":42\n") != std::string_view::npos);
   }
 
   SUBCASE("lone JS surrogates still yield valid UTF-8 cut diagnostic") {
@@ -204,7 +177,7 @@ TEST_CASE(
     const ToolOutcome r = h.Code(
         R"JS(throw new Error('\uD800'.repeat(8000));)JS", "cm_surrogates");
     CHECK_FALSE(r.success);
-    CheckBoundedCutNotice(r.content);
+    CheckBoundedCutDiagnostic(r.content);
   }
 
   SUBCASE(
@@ -215,7 +188,7 @@ TEST_CASE(
         "throw { toString() { return 'Q'.repeat(16 * 1024 * 1024); } };";
     const ToolOutcome r = h.Code(code, "cm_custom_tostring");
     CHECK_FALSE(r.success);
-    CheckBoundedCutNotice(r.content);
+    CheckBoundedCutDiagnostic(r.content);
   }
 }
 
@@ -257,6 +230,7 @@ TEST_CASE(
     CHECK_FALSE(r.success);
     CHECK(r.error.message == "Error: " + msg);
     CHECK(r.content.find(msg) != std::string::npos);
-    CHECK(r.content.find(kCutNoticeMarker) == std::string::npos);
+    CHECK(ExtractScriptErrorDiagnostic(r.content).find("cut") ==
+          std::string_view::npos);
   }
 }

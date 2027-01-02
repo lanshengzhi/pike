@@ -1,11 +1,10 @@
+#include "CodemodeErrorTestSupport.hpp"
 #include "HostClient.hpp"
 #include "TestDsl.hpp"
 
 #include "pike/cli/HostProtocol.hpp"
 #include "pike/support/EventLoop.hpp"
-#include "pike/support/FileUtils.hpp"
 #include "pike/support/Json.hpp"
-#include "pike/support/Utf8.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -21,45 +20,6 @@ using namespace std::chrono_literals;
 using namespace pike;
 using namespace pike::cli;
 using namespace pike::test;
-
-constexpr std::size_t kSpecErrorDiagnosticLimitBytes = 4U * 1024U;
-constexpr std::string_view kCutNoticeMarker = "cut to fit";
-
-bool IsStrictUtf8(std::string_view text) {
-  for (std::size_t i = 0U; i < text.size();) {
-    const auto b0 = static_cast<unsigned char>(text[i]);
-    if (b0 < 0x80U) {
-      ++i;
-      continue;
-    }
-    const std::size_t len = pike::utf8::SequenceLength(b0);
-    if (len < 2U || len > 4U || i + len > text.size()) {
-      return false;
-    }
-    const auto* bytes = reinterpret_cast<const unsigned char*>(text.data() + i);
-    if (!pike::utf8::IsValidSequence(bytes, len)) {
-      return false;
-    }
-    i += len;
-  }
-  return true;
-}
-
-std::string_view ExtractToolDiagnostic(std::string_view content) {
-  const std::size_t header_end = content.find("\n\n");
-  CHECK(header_end != std::string_view::npos);
-  if (header_end == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t start = header_end + 2U;
-  const std::size_t exec_pos =
-      content.find("\n\nExecuted nested tool calls", start);
-  CHECK(exec_pos != std::string_view::npos);
-  if (exec_pos == std::string_view::npos) {
-    return content.substr(start);
-  }
-  return content.substr(start, exec_pos - start);
-}
 
 template <typename Pred, typename OnLine>
 bool PumpFrames(HostTestClient& client, Pred pred, OnLine on_line,
@@ -100,6 +60,56 @@ bool WaitForCommandOk(HostTestClient& client, std::string_view id) {
   return found && ok;
 }
 
+void WriteHostProviderConfig(const IsolatedCliEnv& cli,
+                             std::string_view base_url) {
+  // Large context window prevents auto-compaction from inserting a summary
+  // POST between the tool call and the follow-up Inference Request POST.
+  cli.WriteConfig(
+      R"({"default_model":"oai/test-m","providers":{"oai":{"protocol":"openai_chat_completions","base_url":")" +
+      std::string{base_url} +
+      R"(","models":[{"id":"test-m","context_window":10000000}]}}})");
+}
+
+void OpenFullAccessHost(HostTestClient& client, const IsolatedCliEnv& cli,
+                        const std::string& sess_dir) {
+  CreateDirectories(sess_dir);
+  REQUIRE(client.SpawnStdio(
+      {"--mode", "host", "--session-dir", sess_dir, "--no-mcp", "--no-hooks",
+       "--provider", "oai", "--model", "oai/test-m"},
+      cli.Env(), cli.Root()));
+  client.SendRequest("init", "initialize", [](json::Writer& w) {
+    w.Field("protocol_version", kHostProtocolVersion);
+    w.Field("history_projection", "full");
+  });
+  REQUIRE(WaitForCommandOk(client, "init"));
+  bool saw_snapshot = false;
+  REQUIRE(PumpFrames(
+      client, [&] { return saw_snapshot; },
+      [&](std::string_view line) {
+        const auto doc = json::ParseDoc(line);
+        if (doc.has_value() && doc->Root().GetString("event") == "snapshot") {
+          saw_snapshot = true;
+        }
+      },
+      10s));
+
+  client.SendRequest("pol", "set_execution_policy", [](json::Writer& w) {
+    w.BeginObject("policy");
+    w.Field("preset", "full_access");
+    w.EndObject();
+  });
+  REQUIRE(WaitForCommandOk(client, "pol"));
+}
+
+void RequireCleanHostExit(HostTestClient& client) {
+  client.CloseStdin();
+  const auto exited = client.WaitForExit(10s);
+  CAPTURE(client.Stderr());
+  REQUIRE(exited.has_value());
+  CHECK(exited->reason == ProcDriver::ExitReason::kExited);
+  CHECK(exited->exit_code == 0);
+}
+
 std::optional<json::Value> FindToolMessage(const json::Value& req_json,
                                            std::string_view call_id) {
   const auto* msgs = req_json.Find("messages");
@@ -115,16 +125,27 @@ std::optional<json::Value> FindToolMessage(const json::Value& req_json,
   return std::nullopt;
 }
 
-struct RunFramesSummary {
-  std::size_t query_replies{0};
-  std::size_t query_ok{0};
-  std::size_t max_frame_bytes{0};
-  bool saw_codemode_done{false};
-  bool saw_run_finished{false};
-  std::string tool_content{};
-  std::string tool_error_message{};
-  std::string tool_effect{};
-};
+bool SubmitAndWaitRunFinished(HostTestClient& client, std::string_view req_id,
+                              std::string_view prompt) {
+  client.SendRequest(req_id, "submit_prompt",
+                     [&](json::Writer& w) { w.Field("prompt", prompt); });
+  if (!WaitForCommandOk(client, req_id)) {
+    return false;
+  }
+  bool finished = false;
+  return PumpFrames(
+      client, [&] { return finished; },
+      [&](std::string_view line) {
+        const auto doc = json::ParseDoc(line);
+        if (!doc.has_value() || doc->Root().GetString("event") != "patch") {
+          return;
+        }
+        const auto patch = doc->Root().Find("patch");
+        if (patch.IsObject() && patch.GetString("kind") == "run_finished") {
+          finished = true;
+        }
+      });
+}
 
 }  // namespace codemode_error_host_test
 
@@ -135,15 +156,10 @@ TEST_CASE(
 
   IsolatedCliEnv cli;
   EventLoop loop;
-  const std::string sess_dir = cli.Root() + "/sessions";
-  CreateDirectories(sess_dir);
-
   const std::string huge_script =
       "await tools.write({path: 'effect-kept.txt', content: "
       "'effect-kept-body'});\n"
       "throw new Error('A'.repeat(16 * 1024 * 1024));";
-  const std::string short_script =
-      "const x = 1;\nthrow new Error('short-host-boom');";
 
   std::vector<std::string> post_bodies;
   std::size_t post_count = 0U;
@@ -161,57 +177,21 @@ TEST_CASE(
           return sse::SseResponse(
               {sse::CodemodeTurn("cm_huge_err", huge_script)});
         }
-        if (idx == 1U) {
-          return sse::SseResponse({sse::ChatTurn("turn one done")});
-        }
-        if (idx == 2U) {
-          return sse::SseResponse(
-              {sse::CodemodeTurn("cm_short_err", short_script)});
-        }
-        return sse::SseResponse({sse::ChatTurn("all turns done")});
+        return sse::SseResponse({sse::ChatTurn("turn one done")});
       }};
   REQUIRE(srv.ok());
-  cli.WriteConfig(
-      R"({"default_model":"oai/test-m","providers":{"oai":{"protocol":"openai_chat_completions","base_url":")" +
-      srv.BaseUrl() +
-      R"(","models":[{"id":"test-m","context_window":10000000}]}}})");
+  WriteHostProviderConfig(cli, srv.BaseUrl());
 
   {
     HostTestClient client{loop};
-    REQUIRE(client.SpawnStdio(
-        {"--mode", "host", "--session-dir", sess_dir, "--no-mcp", "--no-hooks",
-         "--provider", "oai", "--model", "oai/test-m"},
-        cli.Env(), cli.Root()));
-
-    client.SendRequest("init", "initialize", [](json::Writer& w) {
-      w.Field("protocol_version", kHostProtocolVersion);
-      w.Field("history_projection", "full");
-    });
-    REQUIRE(WaitForCommandOk(client, "init"));
-    bool saw_init_snapshot = false;
-    REQUIRE(PumpFrames(
-        client, [&] { return saw_init_snapshot; },
-        [&](std::string_view line) {
-          const auto doc = json::ParseDoc(line);
-          if (doc.has_value() && doc->Root().GetString("event") == "snapshot") {
-            saw_init_snapshot = true;
-          }
-        },
-        10s));
-
-    client.SendRequest("pol", "set_execution_policy", [](json::Writer& w) {
-      w.BeginObject("policy");
-      w.Field("preset", "full_access");
-      w.EndObject();
-    });
-    REQUIRE(WaitForCommandOk(client, "pol"));
+    OpenFullAccessHost(client, cli, cli.Root() + "/sessions");
 
     client.SendRequest("p1", "submit_prompt", [](json::Writer& w) {
       w.Field("prompt", "run script that throws 16 MiB message");
     });
     REQUIRE(WaitForCommandOk(client, "p1"));
 
-    // Wait until the Codemode script is actively running its nested write so
+    // Wait until the Script Execution is actively running its nested write so
     // queries are in flight while the script works and then throws 16 MiB.
     bool saw_in_flight_progress = false;
     REQUIRE(PumpFrames(
@@ -243,23 +223,28 @@ TEST_CASE(
       w.Field("history_projection", "metadata_only");
     });
 
-    RunFramesSummary s1;
+    std::size_t query_replies = 0U;
+    std::size_t query_ok = 0U;
+    std::size_t max_frame_bytes = 0U;
+    bool saw_run_finished = false;
+    bool saw_codemode_done = false;
+    std::string tool_content{};
+    std::string tool_error_message{};
+    std::string tool_effect{};
     const bool turn1_done = PumpFrames(
         client,
-        [&] {
-          return s1.query_replies == kLiveQueries + 1U && s1.saw_run_finished;
-        },
+        [&] { return query_replies == kLiveQueries + 1U && saw_run_finished; },
         [&](std::string_view line) {
-          s1.max_frame_bytes = std::max(s1.max_frame_bytes, line.size());
+          max_frame_bytes = std::max(max_frame_bytes, line.size());
           const auto doc = json::ParseDoc(line);
           if (!doc.has_value()) return;
           const auto type = doc->Root().GetString("type").value_or("");
           if (type == "response") {
             const auto id = doc->Root().GetString("id").value_or("");
             if (id.starts_with("live_stats_") || id == "live_meta_snap") {
-              ++s1.query_replies;
+              ++query_replies;
               if (doc->Root().GetBool("success").value_or(false)) {
-                ++s1.query_ok;
+                ++query_ok;
               }
             }
             return;
@@ -271,41 +256,42 @@ TEST_CASE(
           if (kind == "tool_completed" &&
               patch.GetString("tool_call_id") == "cm_huge_err") {
             const auto rec = patch.Find("record");
-            s1.saw_codemode_done = true;
-            s1.tool_content =
-                std::string{rec.GetString("content").value_or("")};
-            s1.tool_error_message =
+            saw_codemode_done = true;
+            tool_content = std::string{rec.GetString("content").value_or("")};
+            tool_error_message =
                 std::string{rec.GetString("error_message").value_or("")};
-            s1.tool_effect = std::string{rec.GetString("effect").value_or("")};
+            tool_effect = std::string{rec.GetString("effect").value_or("")};
           } else if (kind == "run_finished") {
-            s1.saw_run_finished = true;
+            saw_run_finished = true;
           }
         });
-    CAPTURE(s1.query_replies);
-    CAPTURE(s1.query_ok);
-    CAPTURE(s1.max_frame_bytes);
-    CAPTURE(s1.tool_content.size());
-    CAPTURE(s1.tool_error_message.size());
-    CAPTURE(s1.tool_content.substr(0U, 80U));
+    CAPTURE(query_replies);
+    CAPTURE(query_ok);
+    CAPTURE(max_frame_bytes);
+    CAPTURE(tool_content.size());
+    CAPTURE(tool_error_message.size());
     CHECK(turn1_done);
-    CHECK(s1.query_replies == kLiveQueries + 1U);
-    CHECK(s1.query_ok == kLiveQueries + 1U);
-    CHECK(s1.saw_run_finished);
-    CHECK(s1.max_frame_bytes < 131072U);
+    CHECK(query_replies == kLiveQueries + 1U);
+    CHECK(query_ok == kLiveQueries + 1U);
+    CHECK(saw_run_finished);
+    // No multi-megabyte Host NDJSON frame (record_appended / snapshot) was
+    // emitted to the External Host for the 16 MiB error.
+    CHECK(max_frame_bytes < 131072U);
 
-    REQUIRE(s1.saw_codemode_done);
-    CHECK(s1.tool_content.size() < 32768U);
-    CHECK(s1.tool_error_message.size() <= kSpecErrorDiagnosticLimitBytes);
-    const std::string_view t1_diag = ExtractToolDiagnostic(s1.tool_content);
-    CAPTURE(t1_diag.size());
-    CHECK(t1_diag.size() <= kSpecErrorDiagnosticLimitBytes);
-    CHECK(IsStrictUtf8(t1_diag));
-    CHECK(t1_diag.find(kCutNoticeMarker) != std::string_view::npos);
+    REQUIRE(saw_codemode_done);
+    CHECK(tool_content.size() < 32768U);
+    CheckBoundedCutDiagnostic(tool_content);
+    const std::string_view t1_diag = ExtractScriptErrorDiagnostic(tool_content);
+    CHECK(t1_diag.find("Error:") != std::string_view::npos);
     CHECK(t1_diag.find("codemode.js:") != std::string_view::npos);
+    CAPTURE(tool_error_message.size());
+    CHECK(tool_error_message.size() <= kSpecScriptErrorSummaryBytes);
+    CHECK(IsStrictUtf8(tool_error_message));
+    CHECK(tool_error_message.find("cut") != std::string::npos);
 
     // Effect evidence is independent of the bounded diagnostic.
-    CHECK(s1.tool_effect == "took_effect");
-    CHECK(s1.tool_content.find("write") != std::string::npos);
+    CHECK(tool_effect == "took_effect");
+    CHECK(tool_content.find("write") != std::string::npos);
     CHECK(ReadFileOrEmpty(cli.Root() + "/effect-kept.txt") ==
           "effect-kept-body");
 
@@ -343,50 +329,62 @@ TEST_CASE(
     const std::string tool_text{msg1->GetString("content").value_or("")};
     CAPTURE(tool_text.size());
     CHECK(tool_text.size() < 32768U);
-    const std::string_view model_diag = ExtractToolDiagnostic(tool_text);
-    CAPTURE(model_diag.size());
-    CHECK(model_diag.size() <= kSpecErrorDiagnosticLimitBytes);
-    CHECK(IsStrictUtf8(model_diag));
-    CHECK(model_diag.find(kCutNoticeMarker) != std::string_view::npos);
+    CheckBoundedCutDiagnostic(tool_text);
+    const std::string_view model_diag = ExtractScriptErrorDiagnostic(tool_text);
+    CHECK(model_diag.find("Error:") != std::string_view::npos);
     CHECK(model_diag.find("codemode.js:") != std::string_view::npos);
 
-    // Short errors through the real program keep message and position.
-    client.SendRequest("p2", "submit_prompt",
-                       [](json::Writer& w) { w.Field("prompt", "short err"); });
-    REQUIRE(WaitForCommandOk(client, "p2"));
-    bool turn2_finished = false;
-    REQUIRE(PumpFrames(
-        client, [&] { return turn2_finished; },
-        [&](std::string_view line) {
-          const auto doc = json::ParseDoc(line);
-          if (!doc.has_value() || doc->Root().GetString("event") != "patch") {
-            return;
-          }
-          const auto patch = doc->Root().Find("patch");
-          if (patch.IsObject() && patch.GetString("kind") == "run_finished") {
-            turn2_finished = true;
-          }
-        }));
-    REQUIRE(turn2_finished);
-    REQUIRE(post_bodies.size() >= 4U);
-    const auto req3 = ParseJson(post_bodies[3]);
-    const auto short_msg = FindToolMessage(req3, "cm_short_err");
+    RequireCleanHostExit(client);
+  }
+}
+
+TEST_CASE(
+    "Host Protocol delivers short Script Execution error with its position "
+    "to the model") {
+  using namespace codemode_error_host_test;
+
+  IsolatedCliEnv cli;
+  EventLoop loop;
+  const std::string short_script =
+      "const x = 1;\nthrow new Error('short-host-boom');";
+
+  std::vector<std::string> post_bodies;
+  std::size_t post_count = 0U;
+  testing::LoopbackHttpServer srv{
+      loop, [&](std::string_view req) -> testing::HttpResponseScript {
+        if (req.starts_with("GET ")) {
+          return sse::JsonResponse(R"({"data":[]})");
+        }
+        if (const std::size_t sep = req.find("\r\n\r\n");
+            sep != std::string_view::npos) {
+          post_bodies.emplace_back(req.substr(sep + 4U));
+        }
+        const std::size_t idx = post_count++;
+        if (idx == 0U) {
+          return sse::SseResponse(
+              {sse::CodemodeTurn("cm_short_err", short_script)});
+        }
+        return sse::SseResponse({sse::ChatTurn("short turn done")});
+      }};
+  REQUIRE(srv.ok());
+  WriteHostProviderConfig(cli, srv.BaseUrl());
+
+  {
+    HostTestClient client{loop};
+    OpenFullAccessHost(client, cli, cli.Root() + "/sessions");
+    REQUIRE(SubmitAndWaitRunFinished(client, "p_short", "short err"));
+
+    REQUIRE(post_bodies.size() >= 2U);
+    const auto req1 = ParseJson(post_bodies[1]);
+    const auto short_msg = FindToolMessage(req1, "cm_short_err");
     REQUIRE(short_msg.has_value());
     const std::string_view short_text =
         short_msg->GetString("content").value_or("");
     CHECK(short_text.find("short-host-boom") != std::string_view::npos);
     CHECK(short_text.find("codemode.js:2") != std::string_view::npos);
-    CHECK(short_text.find(kCutNoticeMarker) == std::string_view::npos);
+    CHECK(ExtractScriptErrorDiagnostic(short_text).find("cut") ==
+          std::string_view::npos);
 
-    // Queries are still answered after both error prompts settle.
-    client.SendRequest("final_stats", "get_session_stats");
-    CHECK(WaitForCommandOk(client, "final_stats"));
-
-    client.CloseStdin();
-    const auto exited = client.WaitForExit(10s);
-    CAPTURE(client.Stderr());
-    REQUIRE(exited.has_value());
-    CHECK(exited->reason == ProcDriver::ExitReason::kExited);
-    CHECK(exited->exit_code == 0);
+    RequireCleanHostExit(client);
   }
 }

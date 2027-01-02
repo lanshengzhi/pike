@@ -1024,12 +1024,13 @@ ExtractedException ExtractFatalException(JSContext* ctx, JSValueConst exc,
       std::int32_t line_no = 0;
       if (!JS_IsUndefined(line_val.Get()) &&
           JS_ToInt32(ctx, &line_no, line_val.Get()) == 0 && line_no > 0) {
+        constexpr std::size_t kMaxFallbackFileNameBytes = 256U;
         std::string fname = kScriptFilename;
         if (JS_IsString(file_val.Get())) {
           if (const JsCString f{ctx, file_val.Get()};
               f.Valid() && !f.View().empty()) {
             BoundedUtf8Text fb =
-                BoundUtf8Prefix(f.View(), kMaxScriptErrorDiagnosticBytes / 4U);
+                BoundUtf8Prefix(f.View(), kMaxFallbackFileNameBytes);
             if (fb.truncated) {
               out.truncated = true;
             }
@@ -1125,8 +1126,8 @@ UniqueJsContext CreateLockedExecutionContext(JSRuntime* rt) {
 void SetReplyError(WorkerCompleteWire& reply, ScriptStop stop,
                    std::string message, std::string stack = {},
                    bool already_truncated = false) {
-  BoundedScriptErrorParts parts = BoundScriptErrorParts(
-      message, stack, kMaxScriptErrorDiagnosticBytes, already_truncated);
+  BoundedScriptErrorParts parts =
+      BoundScriptErrorParts(message, stack, already_truncated);
   reply.script_stop = std::string{ScriptStopName(stop)};
   reply.error_message = std::move(parts.message);
   if (!parts.stack.empty()) {
