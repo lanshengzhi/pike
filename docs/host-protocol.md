@@ -60,6 +60,8 @@ Send only documented fields. Pike rejects unknown fields in envelopes, command p
 
 End every frame with LF, including the last one. Pike accepts CRLF and skips empty lines. A complete frame with an error allows correction on the same connection. EOF with any bytes after the last LF closes the input without executing those bytes. Stdio reports the missing newline on stderr and exits `1`. An attached socket reports a `protocol_error` and closes.
 
+For Gateway failures, use `error_code` for the category and `error` or `error_message` for the failed step and available HTTP status, recognized code and retry delay. These diagnostics follow the same [Gateway error rules](usage.md#gateway-errors) as the CLI and TUI.
+
 ## Initialization
 
 **Stdio.** Start `pike --mode host` with the desired workspace, model, resources and persistence options. The process opens the session before reading input. Broken `mcp.json` content fails this startup with exit `2` before any frame is written (see [MCP](#mcp)). Send `initialize` first. Its `params` accept `protocol_version`, `history_projection` and optional `client_name` and `client_version` strings. Use `session_spec` only with the daemon's session commands. The first successful response is followed by a `snapshot` event.

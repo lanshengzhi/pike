@@ -878,13 +878,10 @@ pike::Result<pike::ai::OAuthCredentialData> ParseTokenEndpointJson(
     std::string_view token_endpoint, std::string_view client_id,
     std::string_view default_scope, bool is_subscription) {
   if (resp.http_status < 200 || resp.http_status >= 300) {
-    const std::string_view excerpt = TrimAscii(resp.body).substr(0, 256);
     return Fail(ErrorCode::kAuthError,
                 "OAuth token exchange failed for '" +
                     std::string{provider_name} + "' (HTTP " +
-                    std::to_string(resp.http_status) + ")" +
-                    (excerpt.empty() ? std::string{}
-                                     : (": " + std::string{excerpt})))
+                    std::to_string(resp.http_status) + ")")
         .WithSysOrHttpCode(resp.http_status);
   }
   const auto doc = pike::json::ParseDoc(resp.body);
