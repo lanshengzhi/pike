@@ -43,8 +43,8 @@ struct TuiOptions {
 };
 
 // Runs the interactive TUI on the current TTY. Returns a process exit code:
-// 0 on a clean exit, 2 for configuration/setup errors, 1 for a terminal or
-// runtime failure.
+// 0 on a clean operator exit, 130/143/129 on external SIGINT/SIGTERM/SIGHUP,
+// 2 for configuration/setup errors, 1 for a terminal or runtime failure.
 [[nodiscard]] int RunTui(const TuiOptions& options);
 
 }  // namespace pike::tui

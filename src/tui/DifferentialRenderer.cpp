@@ -941,12 +941,12 @@ void DifferentialRenderer::AppendTeardownPrelude(std::string& out) {
   kitty_keyboard_active_ = false;
   modify_other_keys_active_ = false;
   pending_keyboard_da_queries_ = 0;
-  if (mode_ == TuiMode::kFullscreen) {
-    out += kDisableMouse;
-    out += kEnableAutowrap;
-    out += "\x1b[?25h\x1b[0m";
-    out += kExitAltScreen;
-  }
+  // Always undo screen modes on teardown: an external editor killed by a
+  // signal may have entered the alternate screen or changed mouse/autowrap.
+  out += kDisableMouse;
+  out += kEnableAutowrap;
+  out += "\x1b[?25h\x1b[0m";
+  out += kExitAltScreen;
 }
 
 void DifferentialRenderer::Suspend() {
@@ -1216,11 +1216,13 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
   previous_height_ = h;
 }
 
-void DifferentialRenderer::Finish(std::string_view resume_hint_session_id) {
+void DifferentialRenderer::Finish(std::string_view resume_hint_session_id,
+                                  ExitTranscriptReplay transcript_replay) {
   std::string out;
   AppendTeardownPrelude(out);
   if (mode_ == TuiMode::kFullscreen) {
-    if (exit_output_ == FullscreenExitOutput::kTranscript) {
+    if (transcript_replay == ExitTranscriptReplay::kAllow &&
+        exit_output_ == FullscreenExitOutput::kTranscript) {
       for (const auto& l : viewport_.transcript_lines()) {
         out += l;
         out += "\x1b[0m\r\n";

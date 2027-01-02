@@ -458,7 +458,7 @@ const std::array<TuiCommandOps::Descriptor, 27>& TuiCommandOps::Descriptors() {
                       r.SetExitOutput(ParseExitOutput(v));
                     }>(
           "fullscreen_exit_output", "Fullscreen exit output",
-          "Print the transcript or resume hint when exiting fullscreen mode"),
+          "Print transcript (normal exits only) or resume hint on exit"),
       CycleStrField<&TuiSettings::fullscreen_scrollbar,
                     &Patch::fullscreen_scrollbar, kScrollbarModes, false, false,
                     [](DifferentialRenderer& r, const std::string& v) {
