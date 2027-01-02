@@ -889,12 +889,8 @@ TEST_CASE("Codemode: structured read lists directory entries and cursors") {
   CreateDirectories(h.Path("tree/nested"));
 
   const auto out = h.CodeJson(R"JS(
-    const first = await tools.read({
-      path: "tree", limit: 2, structured: true
-    });
-    const second = await tools.read({
-      path: "tree", offset: first.next_offset, structured: true
-    });
+    const first = await tools.read({path: "tree", limit: 2, structured: true});
+    const second = await tools.read({path: "tree", offset: first.next_offset, structured: true});
     return { first, second };
   )JS");
 
@@ -952,9 +948,11 @@ TEST_CASE(
       h.Read(R"({"path":"nested/value.txt","structured":true})");
   CHECK_FALSE(top_level.success);
   CHECK(top_level.error.code == ErrorCode::kToolValidationFailed);
-  const auto schema = FindToolSchema(h.pipeline, "read");
-  REQUIRE(schema.has_value());
-  CheckLacks(schema.value_or(ai::ToolSchema{}).parameters_json, "structured");
+  REQUIRE(FindToolSchema(h.pipeline, "read").has_value());
+  CheckLacks(FindToolSchema(h.pipeline, "read")
+                 .value_or(ai::ToolSchema{})
+                 .parameters_json,
+             "structured");
 }
 
 TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
@@ -1723,17 +1721,12 @@ TEST_CASE("Codemode: Script Store globals, delta, deletion, and batch merge") {
     CAPTURE(r.content);
     REQUIRE(r.success);
     const auto v = ParseJson(StripCodemodeHeader(r.content));
-    CheckHas(v.GetString("badEmptyKey").value_or(""), "TypeError:");
-    CheckHas(v.GetString("badNumKey").value_or(""), "TypeError:");
-    CheckHas(v.GetString("badLoadKey").value_or(""), "TypeError:");
-    CheckHas(v.GetString("badFn").value_or(""), "TypeError:");
-    CheckHas(v.GetString("badSym").value_or(""), "TypeError:");
-    CheckHas(v.GetString("badBigInt").value_or(""), "TypeError:");
-    CheckHas(v.GetString("badCyc").value_or(""), "TypeError:");
-    CheckContainsAll(v.GetString("over256k").value_or(""),
-                     {"RangeError:", "256 KiB"});
-    CheckContainsAll(v.GetString("overUtf8").value_or(""),
-                     {"RangeError:", "256 KiB"});
+    for (const char* key : {"badEmptyKey", "badNumKey", "badLoadKey", "badFn",
+                            "badSym", "badBigInt", "badCyc"})
+      CheckHas(v.GetString(key).value_or(""), "TypeError:");
+    for (const char* key : {"over256k", "overUtf8"})
+      CheckContainsAll(v.GetString(key).value_or(""),
+                       {"RangeError:", "256 KiB"});
     CheckContainsAll(v.GetString("overTotal").value_or(""),
                      {"RangeError:", "1 MiB"});
     CHECK(v.GetString("k4Prefix") == "ddd");
