@@ -52,8 +52,9 @@ constexpr std::string_view kHelpText =
     "--no-approve] [--redirect-url <url>] [--timeout <seconds>]\n"
     "  pike mcp logout <name> [-l | --local | --project] [--approve | "
     "--no-approve]\n\n"
-    "HTTP 401 reports auth_required. For OAuth, add an oauth block to "
-    "mcp.json and run pike mcp login <name>.\n\n"
+    "On HTTP 401 Pike refreshes a saved sign-in or reports auth_required. "
+    "For OAuth, add an oauth block to mcp.json and run pike mcp login "
+    "<name>.\n\n"
     "Options:\n"
     "  -l, --local, --project              Use ./.pike/mcp.json "
     "(default: user config-dir)\n"
@@ -357,7 +358,15 @@ int EmitListText(const std::vector<ServerListReport>& reports,
       EmitOut("  resources: available", out);
     }
     if (rep.state == "auth_required") {
-      EmitOut("  sign in with: pike mcp login " + s.Name(), out);
+      if (s.http.oauth) {
+        EmitOut("  sign in with: pike mcp login " + s.Name(), out);
+      } else {
+        EmitOut(
+            "  sign in: add an oauth block to mcp.json, then run "
+            "pike mcp login " +
+                s.Name(),
+            out);
+      }
     }
     if (!rep.error.empty()) {
       EmitOut("  error: " + rep.error, out);

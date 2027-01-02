@@ -90,13 +90,19 @@ std::optional<ParsedSimpleUrl> ParseSimpleHttpUrl(std::string_view raw) {
     return std::nullopt;
   }
   std::string_view host = authority;
+  std::string_view port;
   if (authority.starts_with('[')) {
     const std::size_t close = authority.find(']');
     if (close == std::string_view::npos) return std::nullopt;
     host = authority.substr(0, close + 1U);
+    if (close + 1U < authority.size()) {
+      if (authority[close + 1U] != ':') return std::nullopt;
+      port = authority.substr(close + 2U);
+    }
   } else if (const std::size_t colon = authority.rfind(':');
              colon != std::string_view::npos) {
     host = authority.substr(0, colon);
+    port = authority.substr(colon + 1U);
   }
   if (host.empty()) return std::nullopt;
   std::string path = "/";
@@ -108,7 +114,14 @@ std::optional<ParsedSimpleUrl> ParseSimpleHttpUrl(std::string_view raw) {
   }
   ParsedSimpleUrl out;
   out.scheme = std::move(scheme);
-  out.origin = out.scheme + "://" + std::string{authority};
+  const std::string_view default_port =
+      out.scheme == "https" ? std::string_view{"443"} : std::string_view{"80"};
+  std::string origin = out.scheme + "://" + pike::ToLowerAscii(host);
+  if (!port.empty() && port != default_port) {
+    origin.push_back(':');
+    origin.append(port);
+  }
+  out.origin = std::move(origin);
   out.host = std::string{host};
   out.path = std::move(path);
   out.without_fragment = std::string{no_frag};
@@ -1725,8 +1738,9 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRecoverFromChallenge(
     // cannot select new endpoints or start registration.
     auto& cred = self->credential_;
     if (!self->authorization_.explicit_login &&
-        self->authorization_.presenter && cred && !cred->client_id.empty() &&
-        !cred->authorization_endpoint.empty() &&
+        self->authorization_.presenter && cred &&
+        (!cred->access_token.empty() || !cred->refresh_token.empty()) &&
+        !cred->client_id.empty() && !cred->authorization_endpoint.empty() &&
         !cred->token_endpoint.empty() &&
         cred->authorization_endpoint == self->auth_endpoint_ &&
         cred->token_endpoint == self->token_endpoint_ &&

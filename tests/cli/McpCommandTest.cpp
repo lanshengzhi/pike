@@ -395,12 +395,14 @@ TEST_CASE(
   REQUIRE(oauth.ok());
   std::string settings;
   std::size_t expected_refreshes = 0;
+  bool has_oauth = false;
   SUBCASE("no stored sign-in") {}
   SUBCASE("a stored sign-in without OAuth configuration is ignored") {
     REQUIRE(pike::testing::WriteSeededCredentialStore(
         creds, url, "rejected", "refresh", 0, "client", oauth.TokenEndpoint()));
   }
   SUBCASE("the stored endpoint refuses refresh") {
+    has_oauth = true;
     settings = R"(,"oauth":{})";
     oauth.FailWith(400, "invalid_grant");
     REQUIRE(pike::testing::WriteSeededCredentialStore(
@@ -408,6 +410,7 @@ TEST_CASE(
     expected_refreshes = 1;
   }
   SUBCASE("the configured token endpoint changed") {
+    has_oauth = true;
     REQUIRE(pike::testing::WriteSeededCredentialStore(
         creds, url, "rejected", "refresh", 0, "client", oauth.TokenEndpoint()));
     settings = R"(,"oauth":{"client_id":"client","token_endpoint":")" +
@@ -427,6 +430,20 @@ TEST_CASE(
   const auto report = ParseJson(result.stdout_text);
   CHECK(RequireArray(report, "servers", 1)[0].GetString("state") ==
         "auth_required");
+
+  const auto text = pike::test::RunPikeOnLoop(
+      loop, {"mcp", "list", "--timeout", "5"},
+      {"PIKE_MCP_CONFIG=" + cfg, "PIKE_DATA_DIR=" + dir.Path(),
+       "PIKE_MCP_CREDENTIALS=" + creds},
+      dir.Path());
+  CHECK(text.exit_code == 1);
+  if (has_oauth) {
+    CheckHas(text.stdout_text, "sign in with: pike mcp login remote");
+  } else {
+    CheckHas(text.stdout_text, "add an oauth block to mcp.json");
+    CHECK(text.stdout_text.find("  sign in with: pike mcp login") ==
+          std::string::npos);
+  }
 }
 
 TEST_CASE(

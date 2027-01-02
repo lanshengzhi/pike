@@ -250,6 +250,7 @@ int RunPrintMode(const PrintOptions& options) {
 
   std::set<std::string> reported_auth;
   auto report_auth = [&](const auto& servers) {
+    if (json_mode) return;
     for (const auto& server : servers) {
       if (server.state == pike::tools::McpServerState::kNeedsAuth &&
           reported_auth.insert(server.name).second) {
@@ -272,11 +273,9 @@ int RunPrintMode(const PrintOptions& options) {
             writer->WriteLine(EncodeHostPatchEvent(*patch));
           }
         }
-        if (!json_mode) {
-          if (const auto* base =
-                  std::get_if<pike::session::ReadModelBase>(&event)) {
-            report_auth(base->mcp_servers);
-          }
+        if (const auto* base =
+                std::get_if<pike::session::ReadModelBase>(&event)) {
+          report_auth(base->mcp_servers);
         }
         if (const auto* patch =
                 std::get_if<pike::session::ReadModelPatch>(&event)) {
@@ -291,7 +290,7 @@ int RunPrintMode(const PrintOptions& options) {
                     }
                   },
                   [&](const pike::session::McpStateUpdated& p) {
-                    if (!json_mode) report_auth(p.servers);
+                    report_auth(p.servers);
                   },
                   [&](const pike::session::RunFinished& p) {
                     current.finish_reason = p.finish_reason;

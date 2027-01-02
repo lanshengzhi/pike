@@ -1422,13 +1422,13 @@ class McpHttpClient final : public McpToolSource {
       co_return std::unexpected(std::move(err));
     }
 
-    const McpOAuthChallenge challenge =
-        ParseWwwAuthenticateChallenge(www_authenticate);
     if (auth_retried) {
       co_return std::unexpected(self->oauth_session_->AuthRequiredError(
           "MCP server rejected the access token after re-authentication",
           failed_status));
     }
+    const McpOAuthChallenge challenge =
+        ParseWwwAuthenticateChallenge(www_authenticate);
     auto rec = co_await pike::AwaitAsyncOp<McpResult<void>>(
         [self, failed_status, challenge](McpOAuthSession::RecoverCallback cb) {
           return self->oauth_session_->StartRecoverFromChallenge(

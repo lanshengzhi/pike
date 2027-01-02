@@ -262,6 +262,35 @@ TEST_CASE("McpHost: a tool call cannot trigger OAuth discovery") {
   host->Stop();
 }
 
+TEST_CASE("McpHost: a scope upgrade requires an issued stored sign-in") {
+  ToolHarness h;
+  TempDir dir;
+  FakeOAuthTokenServer oauth{h.loop};
+  FakeMcpHttpServer service{h.loop};
+  REQUIRE(oauth.ok());
+  REQUIRE(service.ok());
+  auto def = MakeHttpMcpServer("remote", service.McpUrl());
+  def.http.oauth = McpOAuthConfig{.authorize_timeout = 300ms};
+  def.http.credential_store_path = dir.Path() + "/c.json";
+  // A registered client saved before token exchange has no issued tokens.
+  REQUIRE(testing::WriteSeededCredentialStore(
+      def.http.credential_store_path, def.http.url, "", "", 0, "cid",
+      oauth.TokenEndpoint(), oauth.AuthorizationEndpoint()));
+  bool prompted = false;
+  auto host = StartMcpHostSync(
+      h.loop, h.pipeline, CfgOf({def}), nullptr,
+      [&](std::string_view, std::string_view) { prompted = true; }, 10s, false);
+  REQUIRE(host.has_value());
+  service.RequireBearer(
+      "tok", 403, R"(Bearer error="insufficient_scope", scope="tools.write")");
+  CHECK_FALSE(h.Call("mcp__remote__echo", "{}", "scope-call").success);
+  CHECK_FALSE(prompted);
+  CHECK(oauth.requests().empty());
+  REQUIRE(host->ServerSnapshots().size() == 1U);
+  CHECK(host->ServerSnapshots()[0].state == McpServerState::kNeedsAuth);
+  host->Stop();
+}
+
 TEST_CASE("McpHost: HTTP SSE, paging, recovery, bearer 401, OAuth PKCE") {
   ToolHarness h;
 
