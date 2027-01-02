@@ -58,24 +58,22 @@ Status SessionWriter::Publish(const std::string& path, std::string_view bytes) {
   if (!reservation.Held())
     return Fail(ErrorCode::kBusy, "Session ID reservation was released");
   // Readers can discover the history only after its lock and complete body
-  // are ready. Rename preserves the lock on the staged inode.
+  // are ready. A hard link publishes the locked inode without replacing an
+  // existing destination. The staging name is private to this writer.
   const auto staged =
       (std::filesystem::path{path}.parent_path() /
        (".pike-session-" + detail::GenerateSessionId() + ".tmp"))
           .string();
   PIKE_TRY(detail::WriteExclusiveFile(staged, bytes, "session file"));
   auto status = LockFile(staged);
-  if (status && ::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, path.c_str(),
-                            RENAME_NOREPLACE) != 0) {
+  if (status && ::link(staged.c_str(), path.c_str()) != 0) {
     const int err = errno;
     status = Fail(
         err == EEXIST ? ErrorCode::kAlreadyExists : ErrorCode::kIoError,
         "Cannot publish session file '" + path + "': " + std::strerror(err));
   }
-  if (!status) {
-    file.Release();
-    (void)::unlink(staged.c_str());
-  }
+  if (!status) file.Release();
+  (void)::unlink(staged.c_str());
   return status;
 }
 
