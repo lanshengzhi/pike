@@ -422,7 +422,6 @@ class ToolPipeline {
   [[nodiscard]] Status RegisterTool(DynamicTool tool);
   bool UnregisterTool(std::string_view name);
   bool UpdateToolExposure(std::string_view name, ToolExposure exposure);
-  [[nodiscard]] bool MaySelectMcpNamespace(std::string_view server) const;
   [[nodiscard]] bool MayDeclareMcpTools(
       const McpServerDefinition& server) const;
   [[nodiscard]] bool HasTool(std::string_view name) const;
@@ -465,6 +464,8 @@ class ToolPipeline {
   std::size_t CancelActive();
 
  private:
+  friend class McpHost;
+  [[nodiscard]] bool MaySelectMcpNamespace(std::string_view server) const;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -30,8 +30,8 @@ class ToolSelection {
   void Activate(std::span<const std::string> names);
   [[nodiscard]] bool MayDeclareMcpTools(
       const McpServerDefinition& server) const;
-  [[nodiscard]] bool MaySelectMcpNamespace(std::string_view server,
-                                           bool patterns_only = false) const;
+  [[nodiscard]] bool MaySelectMcpNamespace(std::string_view server) const;
+  [[nodiscard]] bool MaySelectMcpResources() const;
   [[nodiscard]] bool Excluded(std::string_view name) const;
   [[nodiscard]] bool Registered(std::string_view name) const;
   [[nodiscard]] bool Active(std::string_view name) const;
@@ -51,6 +51,7 @@ class ToolSelection {
   [[nodiscard]] Names Promoted() const;
 
  private:
+  [[nodiscard]] bool MayMatchNamespacePattern(std::string_view prefix) const;
   [[nodiscard]] bool Matches(std::string_view name) const;
   [[nodiscard]] bool Eligible(std::string_view name,
                               ToolExposure exposure) const;

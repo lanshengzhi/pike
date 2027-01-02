@@ -61,9 +61,20 @@ using Names = ToolSelection::Names;
 bool Contains(const Names& names, std::string_view name) {
   return std::ranges::find(names, name) != names.end();
 }
-bool MatchesAny(const Names& patterns, std::string_view name) {
-  return std::ranges::any_of(
-      patterns, [&](const auto& p) { return MatchesToolPattern(p, name); });
+bool IsServicePattern(std::string_view pattern) {
+  constexpr std::string_view prefix = "mcp__";
+  constexpr std::string_view suffix = "__*";
+  return pattern.starts_with(prefix) && pattern.ends_with(suffix) &&
+         pattern.size() > prefix.size() + suffix.size() &&
+         pattern.find('*') == pattern.size() - 1;
+}
+bool MatchesAny(const Names& patterns, std::string_view name,
+                const DynamicTool* tool = nullptr) {
+  return std::ranges::any_of(patterns, [&](const auto& pattern) {
+    if (tool && tool->mcp_server && IsServicePattern(pattern))
+      return pattern == McpNamespace(*tool->mcp_server) + "__*";
+    return MatchesToolPattern(pattern, name);
+  });
 }
 bool Indirect(ToolExposure e) {
   return e == ToolExposure::kDeferred || e == ToolExposure::kCodemode;
@@ -104,7 +115,7 @@ void ToolSelection::Reset() {
   Activate(Defaults());
 }
 bool ToolSelection::Matches(std::string_view name) const {
-  return !allow_ || MatchesAny(*allow_, name);
+  return !allow_ || MatchesAny(*allow_, name, Find(name));
 }
 bool ToolSelection::MayDeclareMcpTools(
     const McpServerDefinition& server) const {
@@ -141,34 +152,42 @@ bool ToolSelection::MayDeclareMcpTools(
     }
   }
   if (!open_ended) return false;
-  if (!allow_) return MaySelectMcpNamespace(server.Name());
+  if (MayMatchNamespacePattern(prefix)) return true;
+  if (!allow_) return false;
   for (const auto& entry : *allow_)
     if (!entry.contains('*') && selected(entry, false)) return true;
-  if (MaySelectMcpNamespace(server.Name(), true)) return true;
-  return server.exposure == ToolExposure::kDirect &&
-         (MatchesAny(*allow_, "list_mcp_resources") ||
-          MatchesAny(*allow_, "list_mcp_resource_templates") ||
-          MatchesAny(*allow_, "read_mcp_resource"));
+  return server.exposure == ToolExposure::kDirect && MaySelectMcpResources();
 }
-bool ToolSelection::MaySelectMcpNamespace(std::string_view server,
-                                          bool patterns_only) const {
+bool ToolSelection::MaySelectMcpResources() const {
+  return Registered("list_mcp_resources") ||
+         Registered("list_mcp_resource_templates") ||
+         Registered("read_mcp_resource");
+}
+bool ToolSelection::MaySelectMcpNamespace(std::string_view server) const {
   const auto prefix = McpNamespace(server) + "__";
+  if (MayMatchNamespacePattern(prefix)) return true;
+  return allow_ && std::ranges::any_of(*allow_, [&](const auto& name) {
+           return !name.contains('*') && name.starts_with(prefix) &&
+                  Registered(name);
+         });
+}
+bool ToolSelection::MayMatchNamespacePattern(std::string_view prefix) const {
   if (std::ranges::any_of(options_.exclude_tools, [&](const auto& p) {
+        if (IsServicePattern(p)) return p == std::string{prefix} + "*";
         return p.ends_with('*') && MatchesToolPattern(p, prefix);
       }))
     return false;
   if (!allow_) return true;
   return std::ranges::any_of(*allow_, [&](const auto& p) {
-    if (!p.contains('*'))
-      return !patterns_only && p.starts_with(prefix) && Registered(p);
+    if (!p.contains('*')) return false;
     const auto literal = std::string_view{p}.substr(0, p.find('*'));
+    if (IsServicePattern(p)) return literal == prefix;
     return literal.starts_with(prefix) || prefix.starts_with(literal);
   });
 }
 bool ToolSelection::Excluded(std::string_view name) const {
-  return MatchesAny(options_.exclude_tools, name) ||
-         (!allow_ && options_.cli_tools &&
-          !Modified(*options_.cli_tools, name, true));
+  return MatchesAny(options_.exclude_tools, name, Find(name)) ||
+         (options_.cli_tools && !Modified(*options_.cli_tools, name, true));
 }
 bool ToolSelection::Registered(std::string_view name) const {
   if (Excluded(name) || !Matches(name)) return false;

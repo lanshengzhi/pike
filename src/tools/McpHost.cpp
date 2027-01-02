@@ -1170,9 +1170,7 @@ struct McpHost::Impl {
   [[nodiscard]] std::vector<std::string> ListConnectingNamespaces() const {
     std::vector<std::string> out;
     for (const auto& ep : entries) {
-      if (ep->snapshot.state != McpServerState::kConnecting ||
-          !pipeline->MaySelectMcpNamespace(ep->def.Name()))
-        continue;
+      if (ep->snapshot.state != McpServerState::kConnecting) continue;
       if (ep->def.exposure == ToolExposure::kHidden &&
           std::ranges::none_of(ep->def.tool_exposure, [](const auto& rule) {
             return rule.second != ToolExposure::kHidden;

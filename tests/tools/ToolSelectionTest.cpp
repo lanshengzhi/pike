@@ -5,6 +5,42 @@
 #include <string>
 #include <vector>
 
+TEST_CASE(
+    "Tool Selection respects dynamic exclusions across search and replay") {
+  using namespace pike::test;
+  using namespace pike::tools;
+  using Names = std::vector<std::string>;
+  const std::string target = "mcp__docs__lookup";
+  const auto saved =
+      ToolSelectionState{.active = {target}, .promoted = {target}};
+  ToolSelectionOptions options{.cli_tools =
+                                   Names{"+tool_search", "+tool_call"}};
+  bool reload = false;
+  SUBCASE("CLI minus") { options.cli_tools->push_back("-" + target); }
+  SUBCASE("settings reload") { reload = true; }
+  ToolHarness h{{.selection = options}};
+  h.Register(MakeStaticDynamicTool(target, "ok", ToolExposure::kDeferred));
+  if (reload) {
+    REQUIRE(h.Call("tool_search", R"({"query":"lookup"})").success);
+    REQUIRE(h.HasActive(target));
+    h.pipeline.ReloadDefaultTools(Names{"-" + target});
+  }
+  CHECK_FALSE(h.HasActive(target));
+  CHECK_FALSE(h.pipeline.CanReachTool(target));
+  const auto search = h.Call("tool_search", R"({"query":"lookup"})");
+  REQUIRE(search.success);
+  CheckLacks(search.content, target);
+  h.pipeline.RestoreToolSelection(saved);
+  CHECK_FALSE(h.HasActive(target));
+  CHECK_FALSE(
+      h.Call("tool_call", R"({"name":"mcp__docs__lookup","arguments":{}})")
+          .success);
+  h.pipeline.SuspendTool(target);
+  h.pipeline.RestoreToolSelection(saved);
+  h.Register(MakeStaticDynamicTool(target, "ok", ToolExposure::kDeferred));
+  CHECK_FALSE(h.HasActive(target));
+}
+
 TEST_CASE("Tool Selection never promotes an unselected MCP target") {
   using namespace pike;
   using namespace pike::test;

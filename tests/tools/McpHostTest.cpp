@@ -2742,6 +2742,38 @@ TEST_CASE("McpHost: a reconnecting server stays listed as before") {
   CHECK_FALSE(host->IsReplacingConnection());
 }
 
+TEST_CASE("Tool Selection matches MCP service groups by owner") {
+  using Names = std::vector<std::string>;
+  ToolSelectionOptions selection{
+      .cli_tools = Names{"tool_search", "tool_call", "codemode"}};
+  SUBCASE("select one service") {
+    selection.cli_tools->push_back("mcp__docs__*");
+  }
+  SUBCASE("exclude the other service") {
+    selection.cli_tools->push_back("mcp__*");
+    selection.exclude_tools = {"mcp__docs__api__*"};
+  }
+  ToolHarness h{{.selection = selection}};
+  auto host = StartMcpHostSync(
+      h.loop, h.pipeline,
+      CfgOf({Stdio("docs", "normal", ToolExposure::kDeferred),
+             Stdio("docs__api", "normal", ToolExposure::kDeferred)}));
+  REQUIRE(host);
+  CHECK_FALSE(h.pipeline.HasTool("mcp__docs__api__echo"));
+  CHECK(h.pipeline.HasTool("mcp__docs__echo"));
+  CheckLacks(host->RenderMcpServersSection(), "mcp__docs__api");
+  const auto search = h.Call("tool_search", R"({"query":"echo"})");
+  REQUIRE(search.success);
+  CheckHas(search.content, "mcp__docs__echo");
+  CheckLacks(search.content, "mcp__docs__api");
+  CHECK_FALSE(
+      h.Call("tool_call",
+             R"({"name":"mcp__docs__api__echo","arguments":{"text":"no"}})")
+          .success);
+  CHECK_FALSE(
+      h.Code("return await tools.mcp__docs__api__echo({text:'no'});").success);
+}
+
 TEST_CASE("Tool Selection limits MCP discovery to selected targets") {
   using Names = std::vector<std::string>;
   ToolHarness h{{.selection = {.cli_tools = Names{"codemode", "tool_search"}}}};

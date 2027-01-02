@@ -699,8 +699,8 @@ pike::Status ToolPipeline::Impl::CheckToolCallable(
           ErrorCode::kToolValidationFailed,
           "tool '" + std::string{name} + "' is excluded by tool selection");
     const auto check = [&](std::string_view operation) {
-      return selection.Check(operation, detail::FindTool(operation)->exposure,
-                             route);
+      return CheckToolCallable(operation, detail::FindTool(operation), nullptr,
+                               route);
     };
     if (spec->kind != detail::ToolKind::kEditMany)
       return check(spec->script_only_parent);
@@ -710,7 +710,10 @@ pike::Status ToolPipeline::Impl::CheckToolCallable(
       auto edit = check("edit");
       return edit ? edit : check("write");
     }
-    for (const auto& file : std::get<detail::EditManyArgs>(*args).files) {
+    const auto* edits = std::get_if<detail::EditManyArgs>(args);
+    if (!edits)
+      return Fail(ErrorCode::kInternal, "missing edit_many arguments");
+    for (const auto& file : edits->files) {
       if (auto status = check(file.Operation()); !status) {
         status.error().message = "edit_many: files[] requires " +
                                  std::string{file.Operation()} + ": " +
@@ -1100,6 +1103,12 @@ pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
     if (impl == nullptr || token.IsCancelled()) {
       co_return NotStartedCancelledOutcome(call.request);
     }
+  }
+  // Resource helpers have shared names and can arrive from any visible server.
+  if (!impl->selection.MaySelectMcpResources()) {
+    std::erase_if(pending, [&](const auto& ns) {
+      return !impl->selection.MaySelectMcpNamespace(ns);
+    });
   }
   const auto wanted =
       ResolveMcpNamespace(TrimAscii(args.query), impl->selection, pending);
