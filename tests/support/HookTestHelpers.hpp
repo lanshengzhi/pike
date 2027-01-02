@@ -83,7 +83,16 @@ inline std::string BuildHookJsonConfig(
   pike::json::Writer w;
   w.BeginObject();
   if (!name.empty()) w.Field("name", std::string{name});
-  if (!matcher.empty()) w.Field("matcher", std::string{matcher});
+  if (!matcher.empty()) {
+    w.BeginArray("match");
+    while (!matcher.empty()) {
+      auto sep = matcher.find('|');
+      w.Elem(matcher.substr(0, sep));
+      if (sep == std::string_view::npos) break;
+      matcher.remove_prefix(sep + 1);
+    }
+    w.EndArray();
+  }
   w.StrArrayField("command", std::vector<std::string>{script});
   if (!env_kv.empty()) {
     w.BeginObject("env");

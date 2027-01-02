@@ -131,6 +131,7 @@ struct ResourceLoaderOptions {
   // explicit override file replacing discovery (fail-fast on error).
   bool no_hooks{false};
   std::string hooks_config_path{};
+  std::vector<std::string> registered_tool_names{};
 };
 
 struct ResourceSnapshot {
@@ -162,7 +163,8 @@ class ResourceLoader {
   explicit ResourceLoader(ResourceLoaderOptions options);
 
   // Resolves or re-resolves all resources from disk.
-  pike::Result<ResourceSnapshot> Reload();
+  // Reports the observed trust decision even when later validation fails.
+  pike::Result<ResourceSnapshot> Reload(bool* project_trusted = nullptr);
 
   void SetSessionTrustOverride(std::optional<bool> trusted);
   // Clears any CLI `--approve` / `--no-approve` override so an explicit

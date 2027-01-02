@@ -58,8 +58,7 @@ std::string WriteCaptureScript(const std::string& dir, std::string_view name,
 std::string CaptureHookJson(std::string_view name, const std::string& dir,
                             std::string_view script_name,
                             std::string_view stdin_path,
-                            std::string_view stdout_json,
-                            std::string_view matcher = {},
+                            std::string_view stdout_json, std::string_view = {},
                             std::string_view extra_json = {},
                             std::string_view prefix_sh = {}) {
   const std::string out_path =
@@ -67,7 +66,7 @@ std::string CaptureHookJson(std::string_view name, const std::string& dir,
   WriteFile(out_path, std::string{stdout_json});
   const std::string script = WriteCaptureScript(dir, script_name, prefix_sh);
   return pike::test::BuildHookJsonConfig(
-      name, script, matcher, extra_json,
+      name, script, {}, extra_json,
       {{"HOOK_IN", std::string{stdin_path}}, {"HOOK_OUT", out_path}});
 }
 
@@ -262,7 +261,7 @@ TEST_CASE(
       "cat > \"$HOOK_IN_FILE\"\n"
       "printf '%s' '{\"additional_context\":\"RETENTION_RULE_MANUAL\"}'\n");
   env.WriteUserHooks({pike::test::BuildHookJsonConfig(
-      "pc-user", script, "*", "", {{"HOOK_IN_FILE", in_file}})});
+      "pc-user", script, "", "", {{"HOOK_IN_FILE", in_file}})});
 
   auto cfg = pike::session::SessionCoordinator::Config{.model = "mock-model",
                                                        .provider = "mock"};
@@ -405,169 +404,9 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "HookPreCompact: matcher filtering, sequential user-project order, and "
+    "HookPreCompact: sequential user-project order, and "
     "operator instructions ordering") {
   using namespace pike::session;
-
-  SUBCASE(
-      "manual matcher vs proactive vs regex and operator instructions "
-      "ordering across compact commands") {
-    hook_pc_test::Env env;
-    const std::string in_manual = env.root.Path() + "/m.jsonl";
-    const std::string in_pro = env.root.Path() + "/p.jsonl";
-    const std::string in_re = env.root.Path() + "/r.jsonl";
-    env.WriteUserHooks({
-        hook_pc_test::CaptureHookJson(
-            "m-only", env.root.Path(), "m.sh", in_manual,
-            hook_pc_test::ContextStdout("ONLY_MANUAL_CTX"), "manual"),
-        hook_pc_test::CaptureHookJson(
-            "p-only", env.root.Path(), "p.sh", in_pro,
-            hook_pc_test::ContextStdout("ONLY_PROACTIVE_CTX"), "proactive"),
-        hook_pc_test::CaptureHookJson(
-            "re-mo", env.root.Path(), "r.sh", in_re,
-            hook_pc_test::ContextStdout("REGEX_MO_CTX"), "^(manual|overflow)$"),
-    });
-    env.Open(
-        {.turns = {TextTurn("a1"), TextTurn("a2"), TextTurn("S1"),
-                   TextTurn("a3"), TextTurn("S2"), TextTurn("a4"),
-                   TextTurn("a5"), TextTurn("S3"), TextTurn("final reply")}});
-
-    // 1. Manual /compact without operator instructions (no hooks match
-    // proactive). Also verify normal post-compact turn keeps frozen genesis.
-    REQUIRE(PromptSync(env.loop, env.C(), "r1").has_value());
-    REQUIRE(PromptSync(env.loop, env.C(), "r2").has_value());
-    const auto genesis_frozen =
-        hook_pc_test::GenesisRecords(env.C().Snapshot());
-    REQUIRE(genesis_frozen.size() == 1U);
-    if (genesis_frozen.size() != 1U) return;
-
-    std::size_t req0 = env.models->Inference().RecordedRequests().size();
-    const auto fin1 = env.CompactWait(CompactSession{});
-    CHECK(fin1.success);
-    CHECK_FALSE(Boundaries(env.C().Snapshot()).empty());
-    CHECK(hook_pc_test::GenesisRecords(env.C().Snapshot()) == genesis_frozen);
-
-    CHECK(pike::test::ReadHookJsonLines(in_manual).size() == 1U);
-    CHECK(pike::test::ReadHookJsonLines(in_pro).empty());
-    CHECK(pike::test::ReadHookJsonLines(in_re).size() == 1U);
-    {
-      const auto instrs = hook_pc_test::SummaryCustomInstructions(
-          env.models->Inference().RecordedRequests(), req0);
-      CHECK_FALSE(instrs.empty());
-      if (!instrs.empty()) {
-        const std::string& s = instrs.back();
-        CHECK(s.find("ONLY_MANUAL_CTX") != std::string::npos);
-        CHECK(s.find("REGEX_MO_CTX") != std::string::npos);
-        CHECK(s.find("ONLY_PROACTIVE_CTX") == std::string::npos);
-      }
-    }
-
-    // 2. CompactSession with operator instructions -> operator text first.
-    REQUIRE(PromptSync(env.loop, env.C(), "r3").has_value());
-    req0 = env.models->Inference().RecordedRequests().size();
-    const auto fin2 =
-        env.CompactWait(CompactSession{.instructions = "KEEP_ONLY_FOO"});
-    CHECK(fin2.success);
-    {
-      const auto instrs = hook_pc_test::SummaryCustomInstructions(
-          env.models->Inference().RecordedRequests(), req0);
-      CHECK_FALSE(instrs.empty());
-      if (!instrs.empty()) {
-        const std::string& s = instrs.back();
-        const std::size_t op = s.find("KEEP_ONLY_FOO");
-        const std::size_t hc = s.find("ONLY_MANUAL_CTX");
-        REQUIRE(op != std::string::npos);
-        REQUIRE(hc != std::string::npos);
-        CHECK(op < hc);
-        CHECK(s.find("Additional focus") == std::string::npos);
-      }
-    }
-
-    // 3. Built-in `/compact <instructions>` via SubmitPrompt -> operator first.
-    REQUIRE(PromptSync(env.loop, env.C(), "r4").has_value());
-    REQUIRE(PromptSync(env.loop, env.C(), "r5").has_value());
-    req0 = env.models->Inference().RecordedRequests().size();
-    std::optional<CompactionFinished> fin3;
-    auto sub3 = OnPatch<CompactionFinished>(
-        env.C(), [&](const CompactionFinished& f) { fin3 = f; });
-    REQUIRE(env.C()
-                .Submit(SubmitPrompt{.prompt = "/compact KEEP_SLASH_BAR"})
-                .has_value());
-    REQUIRE(PumpUntil(env.loop, [&] { return fin3.has_value(); }, 15s));
-    CHECK(fin3.has_value());
-    if (fin3.has_value()) CHECK(fin3->success);
-    {
-      const auto instrs = hook_pc_test::SummaryCustomInstructions(
-          env.models->Inference().RecordedRequests(), req0);
-      CHECK_FALSE(instrs.empty());
-      if (!instrs.empty()) {
-        const std::string& s = instrs.back();
-        const std::size_t op = s.find("KEEP_SLASH_BAR");
-        const std::size_t hc = s.find("ONLY_MANUAL_CTX");
-        REQUIRE(op != std::string::npos);
-        REQUIRE(hc != std::string::npos);
-        CHECK(op < hc);
-      }
-    }
-
-    // Genesis stays frozen and normal model turn system prompt is untouched.
-    CHECK(hook_pc_test::GenesisRecords(env.C().Snapshot()) == genesis_frozen);
-    const std::size_t before_normal_turn =
-        env.models->Inference().RecordedRequests().size();
-    REQUIRE(PromptSync(env.loop, env.C(), "after compacts").has_value());
-    const auto reqs_after = env.models->Inference().RecordedRequests();
-    REQUIRE(reqs_after.size() > before_normal_turn);
-    if (reqs_after.size() > before_normal_turn) {
-      CHECK(reqs_after.back().system ==
-            pike::test::RenderGenesis(genesis_frozen[0]));
-    }
-  }
-
-  SUBCASE("proactive excludes manual-only and regex ^(manual|overflow)$") {
-    hook_pc_test::Env env;
-    const std::string in_manual = env.root.Path() + "/m2.jsonl";
-    const std::string in_pro = env.root.Path() + "/p2.jsonl";
-    const std::string in_re = env.root.Path() + "/r2.jsonl";
-    env.WriteUserHooks({
-        hook_pc_test::CaptureHookJson(
-            "m-only", env.root.Path(), "m2.sh", in_manual,
-            hook_pc_test::ContextStdout("ONLY_MANUAL_CTX"), "manual"),
-        hook_pc_test::CaptureHookJson(
-            "p-only", env.root.Path(), "p2.sh", in_pro,
-            hook_pc_test::ContextStdout("ONLY_PROACTIVE_CTX"), "proactive"),
-        hook_pc_test::CaptureHookJson(
-            "re-mo", env.root.Path(), "r2.sh", in_re,
-            hook_pc_test::ContextStdout("REGEX_MO_CTX"), "^(manual|overflow)$"),
-    });
-    env.Open({.turns = {UsageTurn("r1", {.input = 5000,
-                                         .output = 1000,
-                                         .cache_read = 79000,
-                                         .total_tokens = 85000}),
-                        TextTurn("PSUM"), TextTurn("after")},
-              .models = {{.id = "mock-model",
-                          .provider = "mock",
-                          .context_window = 100000}}},
-             {}, true, /*keep_recent_tokens=*/1, /*reserve_tokens=*/16000);
-    REQUIRE(PromptSync(env.loop, env.C(), "t1").has_value());
-    const std::size_t req0 = env.models->Inference().RecordedRequests().size();
-    REQUIRE(PromptSync(env.loop, env.C(), "t2").has_value());
-
-    CHECK(pike::test::ReadHookJsonLines(in_manual).empty());
-    CHECK(pike::test::ReadHookJsonLines(in_re).empty());
-    const auto plines = pike::test::ReadHookJsonLines(in_pro);
-    REQUIRE(plines.size() == 1U);
-    if (!plines.empty()) {
-      CHECK(hook_pc_test::RequireStr(plines[0], "trigger") == "proactive");
-    }
-    const auto instrs = hook_pc_test::SummaryCustomInstructions(
-        env.models->Inference().RecordedRequests(), req0);
-    CHECK_FALSE(instrs.empty());
-    if (!instrs.empty()) {
-      CHECK(instrs.back().find("ONLY_PROACTIVE_CTX") != std::string::npos);
-      CHECK(instrs.back().find("ONLY_MANUAL_CTX") == std::string::npos);
-      CHECK(instrs.back().find("REGEX_MO_CTX") == std::string::npos);
-    }
-  }
 
   SUBCASE("user hooks run sequentially before trusted project hooks") {
     hook_pc_test::Env env;
@@ -582,7 +421,7 @@ TEST_CASE(
           "cat >> '" + in_path + "'\n" + "printf '%s\\n' '" + std::string{tag} +
               "' >> '" + order_file + "'\n" + "printf '%s' '" + out_json +
               "'\n");
-      return pike::test::BuildHookJsonConfig(tag, script, "manual");
+      return pike::test::BuildHookJsonConfig(tag, script);
     };
     env.WriteUserHooks(
         {tagged("U1", "USER_CTX_A"), tagged("U2", "USER_CTX_B")});
@@ -633,11 +472,13 @@ TEST_CASE(
        .script_body =
            "printf '%s' '{\"decision\":\"deny\",\"reason\":\"please do "
            "not compact\"}'\n",
-       .warning_needle = "please do not compact"},
+       .expect_failed_status = true,
+       .warning_needle = "unsupported hook output"},
       {.name = "json_deny_with_ctx",
        .script_body = "printf '%s' '{\"decision\":\"deny\",\"reason\":\"stop\","
                       "\"additional_context\":\"CTX_FROM_DENIED_HOOK\"}'\n",
-       .warning_needle = "deny is not supported"},
+       .expect_failed_status = true,
+       .warning_needle = "unsupported hook output"},
       {.name = "exit2_stderr",
        .script_body = "echo 'exit2 compact block' >&2\nexit 2\n",
        .warning_needle = "exit2 compact block"},
@@ -649,11 +490,6 @@ TEST_CASE(
        .script_body = "printf 'this is not json'\n",
        .expect_failed_status = true,
        .warning_needle = "invalid hook stdout"},
-      {.name = "on_error_deny_downgraded",
-       .script_body = "echo 'on error deny still open' >&2\nexit 1\n",
-       .extra_fields_json = "{\"on_error\":\"deny\"}",
-       .expect_failed_status = true,
-       .warning_needle = "hook exited with code 1"},
   };
 
   for (const auto& c : cases) {
@@ -662,7 +498,7 @@ TEST_CASE(
     const std::string script = pike::test::WriteHookTestScript(
         env.root.Path(), c.name + ".sh", c.script_body);
     env.WriteUserHooks({pike::test::BuildHookJsonConfig(
-        "guard-" + c.name, script, "manual", c.extra_fields_json)});
+        "guard-" + c.name, script, "", c.extra_fields_json)});
     env.Open({.turns = {TextTurn("a1"), TextTurn("a2"),
                         TextTurn("SUM_AFTER_GUARD_" + c.name)}});
 
@@ -691,14 +527,6 @@ TEST_CASE(
     CHECK_FALSE(pike::test::HookAnyEntryKind(completed[0].entries, "error"));
     CHECK_FALSE(pike::test::HookAnyEntryKind(completed[0].entries, "feedback"));
 
-    if (c.name == "on_error_deny_downgraded") {
-      const auto& diags = env.C().Snapshot().resources.diagnostics;
-      CHECK(std::ranges::any_of(diags, [](const auto& d) {
-        return d.scope == "hooks" &&
-               d.message.find("downgraded to 'warn'") != std::string::npos;
-      }));
-    }
-
     const auto instrs = hook_pc_test::SummaryCustomInstructions(
         env.models->Inference().RecordedRequests(), req0);
     for (const auto& s : instrs) {
@@ -713,8 +541,7 @@ TEST_CASE(
         env.root.Path(), "ov_deny.sh",
         "printf '%s' '{\"decision\":\"deny\",\"reason\":\"never block "
         "overflow\"}'\n");
-    env.WriteUserHooks(
-        {pike::test::BuildHookJsonConfig("ov-deny", script, "overflow")});
+    env.WriteUserHooks({pike::test::BuildHookJsonConfig("ov-deny", script)});
     env.Open(
         {.turns = {TextTurn("a1"), TextTurn("a2"),
                    ErrorTurn(ErrorCode::kContextLengthExceeded, "too long"),
@@ -745,7 +572,7 @@ TEST_CASE(
           finished_marker + "'\n" +
           "printf '%s' '{\"additional_context\":\"NEVER_APPLIES\"}'\n");
   env.WriteUserHooks({pike::test::BuildHookJsonConfig(
-      "pc-slow", script, "manual", "{\"timeout_ms\":60000}")});
+      "pc-slow", script, "", "{\"timeout_ms\":60000}")});
 
   env.Open({.turns = {TextTurn("a1"), TextTurn("a2"),
                       TextTurn("SHOULD_NOT_SUMMARIZE")}});
@@ -813,7 +640,7 @@ TEST_CASE(
     const std::string script2 = pike::test::WriteHookTestScript(
         root2, "pc_slow2.sh", "touch '" + started2 + "'\nsleep 30\n");
     env2.WriteUserHooks({pike::test::BuildHookJsonConfig(
-        "pc-slow2", script2, "overflow", "{\"timeout_ms\":60000}")});
+        "pc-slow2", script2, "", "{\"timeout_ms\":60000}")});
     env2.Open(
         {.turns = {TextTurn("x1"), TextTurn("x2"),
                    ErrorTurn(ErrorCode::kContextLengthExceeded, "too long")}});
@@ -848,7 +675,7 @@ TEST_CASE(
   env.WriteUserHooks({hook_pc_test::CaptureHookJson(
       "pc-rm", env.root.Path(), "pc_rm.sh", in_file,
       hook_pc_test::ContextStdout("CTX_RM_RULE", "USER_ONLY_COMPACT_NOTE"),
-      "manual", "{\"status_message\":\"Building summary guide\"}")});
+      "manual")});
 
   env.Open({.turns = {TextTurn("a1"), TextTurn("a2"),
                       ErrorTurn(ErrorCode::kContextLengthExceeded, "too long"),
@@ -867,20 +694,14 @@ TEST_CASE(
       env.C(), [&](const HookCompleted& c) { completed.push_back(c); });
   StreamRecorder rec{env.C()};
 
-  // Overflow compaction trigger does not match matcher "manual": zero hook
-  // subprocesses and zero HookStarted/HookCompleted patches.
   REQUIRE(PromptSync(env.loop, env.C(), "r1").has_value());
   REQUIRE(PromptSync(env.loop, env.C(), "r2").has_value());
-  const std::size_t req0 = env.models->Inference().RecordedRequests().size();
   REQUIRE(PromptSync(env.loop, env.C(), "overflow now").has_value());
-  CHECK(started.empty());
-  CHECK(completed.empty());
-  CHECK(pike::test::ReadHookJsonLines(in_file).empty());
-  CHECK(hook_pc_test::SummaryCustomInstructions(
-            env.models->Inference().RecordedRequests(), req0)
-            .empty());
-
-  // Manual /compact matches -> running then completed patches for the run.
+  REQUIRE(started.size() == 1U);
+  REQUIRE(completed.size() == 1U);
+  started.clear();
+  completed.clear();
+  WriteFile(in_file, "");
   REQUIRE(PromptSync(env.loop, env.C(), "r3").has_value());
   REQUIRE(PromptSync(env.loop, env.C(), "r4").has_value());
   const std::size_t req1 = env.models->Inference().RecordedRequests().size();
@@ -896,7 +717,7 @@ TEST_CASE(
   CHECK(started[0].name == "pc-rm");
   CHECK(started[0].source == "user");
   CHECK(started[0].tool_call_id.empty());
-  CHECK(started[0].status_message == "Building summary guide");
+  CHECK(started[0].status_message.empty());
 
   CHECK(completed[0].hook_run_id == started[0].hook_run_id);
   CHECK(completed[0].event == "pre_compact");
@@ -982,7 +803,7 @@ TEST_CASE(
         hook_pc_test::CaptureHookJson(
             "pc-sync", env.root.Path(), "pc_sync.sh", in_sync,
             hook_pc_test::ContextStdout("SYNC_CTX_OK"), "manual"),
-        pike::test::BuildHookJsonConfig("pc-async", async_script, "manual",
+        pike::test::BuildHookJsonConfig("pc-async", async_script, "",
                                         "{\"async\":true}"),
     });
     env.Open({.turns = {TextTurn("a1"), TextTurn("a2"), TextTurn("SUM_A")}});
@@ -1023,7 +844,7 @@ TEST_CASE(
     const auto fin = env.CompactWait(CompactSession{});
     CHECK(fin.success);
     CHECK(Boundaries(env.C().Snapshot()).size() == 1U);
-    CHECK(started.empty());
+    CHECK(started.size() == 1U);
     CHECK(pike::test::ReadHookJsonLines(in_file).empty());
     const auto instrs = hook_pc_test::SummaryCustomInstructions(
         env.models->Inference().RecordedRequests(), req0);
@@ -1032,7 +853,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "HookPreCompact: applies sandbox defaults, Execution Policy writable "
+    "HookPreCompact: applies explicit sandbox paths, Execution Policy writable "
     "roots, and live preset label") {
   using namespace pike::session;
   using pike::tools::ExecutionPolicy;
@@ -1049,12 +870,13 @@ TEST_CASE(
                                       "cat >> \"$HOOK_IN\"\n"
                                       "cat \"$HOOK_OUT\"\n");
   const std::string hook_entry = pike::test::BuildHookJsonConfig(
-      "pc-sandbox", script, "manual", "",
+      "pc-sandbox", script, "", "",
       {{"EXTRA_DIR", extra_dir}, {"HOOK_IN", in_file}, {"HOOK_OUT", out_file}});
   WriteFileWithParents(env.cdir + "/hooks.json",
-                       "{\"sandbox\":{\"enabled\":true,\"allow_tmp\":false},"
-                       "\"hooks\":{\"pre_compact\":[" +
-                           hook_entry + "]}}");
+                       "{\"hooks\":{\"pre_compact\":[" +
+                           hook_entry.substr(0, hook_entry.size() - 1) +
+                           ",\"sandbox\":{\"writable_paths\":[\"" + extra_dir +
+                           "\"]}}]}}");
 
   SessionCoordinator::Config cfg{.model = "mock-model", .provider = "mock"};
   cfg.execution_policy = ExecutionPolicy::FullAccess({extra_dir});
@@ -1116,7 +938,7 @@ TEST_CASE(
       agent + "/hooks.json",
       EventHooksBody("pre_compact",
                      {pike::test::BuildHookJsonConfig(
-                         "ch-pc", script, "manual", "",
+                         "ch-pc", script, "", "",
                          {{"HOOK_IN", in_file}, {"HOOK_OUT", out_file}})}));
 
   const std::vector<std::string> turns{sse::ChatTurn("ch ans 1"),

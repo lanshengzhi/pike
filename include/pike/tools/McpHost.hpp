@@ -49,6 +49,9 @@ enum class McpServerState : std::uint8_t {
   return "error";
 }
 
+// Canonical tool namespace for a service, including the mcp__ prefix.
+[[nodiscard]] std::string McpNamespace(std::string_view server);
+
 struct McpServerSnapshot {
   std::string name{};
   McpConfigScope scope{McpConfigScope::kUser};
@@ -142,9 +145,9 @@ struct McpAuthRefreshRequest {
 
 // Host response to an `mcp_auth_refresh` request.
 struct McpAuthRefreshResponse {
-  // When true, replaces the server's custom HTTP headers with `headers` and
-  // retries the failed HTTP request once transparently. When false (declined /
-  // sign-in required), projects `auth_required` without retrying.
+  // A successful refresh replaces the server's custom HTTP headers. Pike can
+  // retry connection setup once. A tool call requires a new authorization.
+  // A declined refresh projects `auth_required`.
   bool refreshed{false};
   std::vector<std::pair<std::string, std::string>> headers{};
   std::string error_message{};

@@ -1616,7 +1616,7 @@ void ResourceLoader::SetDisabledSkills(
   options_.disabled_skills = std::move(disabled_skills);
 }
 
-pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
+pike::Result<ResourceSnapshot> ResourceLoader::Reload(bool* project_trusted) {
   ResourceSnapshot next;
   next.cwd = ResolvePath(options_.cwd);
   if (auto cfg = ResolveConfigDir(options_.config_dir); cfg.has_value()) {
@@ -1635,6 +1635,7 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
        .has_ui = options_.has_ui,
        .prompt = options_.trust_prompt});
 
+  if (project_trusted) *project_trusted = next.trust.trusted;
   next.settings = LoadSettings(next.cwd, next.config_dir, next.trust.trusted);
   if (!options_.no_context_files) {
     next.context_files = DiscoverContextFiles(next.cwd, next.config_dir);
@@ -1758,6 +1759,7 @@ pike::Result<ResourceSnapshot> ResourceLoader::Reload() {
       .project_trusted = next.trust.trusted,
       .no_hooks = options_.no_hooks,
       .explicit_path = options_.hooks_config_path,
+      .registered_tool_names = options_.registered_tool_names,
   });
   if (!hooks_res.has_value()) {
     return pike::Fail(hooks_res.error().code, hooks_res.error().message);

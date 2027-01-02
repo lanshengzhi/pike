@@ -221,6 +221,7 @@ class View {
   [[nodiscard]] ArrayCursor ArrayIter() const noexcept;
   [[nodiscard]] ObjectCursor ObjectIter() const noexcept;
 
+  [[nodiscard]] Status RejectDuplicateKeys() const;
   // Rejects keys outside `allowed` with ErrorCode::kInvalidArgument.
   [[nodiscard]] Status RejectUnknownKeys(
       std::span<const std::string_view> allowed) const;

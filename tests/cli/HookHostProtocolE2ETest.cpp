@@ -87,7 +87,7 @@ void CheckCommonFields(const HookFrameInfo& info, std::string_view want_event) {
   CHECK_FALSE(info.hook_run_id.empty());
   CHECK(info.event == want_event);
   CHECK_FALSE(info.name.empty());
-  CHECK((info.source == "user" || info.source == "project"));
+  CHECK((info.source == "explicit"));
   CHECK(info.has_duration);
 }
 
@@ -120,20 +120,16 @@ TEST_CASE(
   WriteFileWithParents(
       cli.ConfigDir() + "/hooks.json",
       R"({"hooks":{"user_prompt_submit":[{"name":"user-ups","command":[")" +
+          ws + R"(/ups.sh"],"timeout_ms":5000}]}})");
+  const std::string explicit_file = ws + "/combined-hooks.json";
+  WriteFile(
+      explicit_file,
+      R"({"hooks":{"user_prompt_submit":[{"name":"user-ups","command":[")" +
           ws +
-          R"(/ups.sh"],"status_message":"submitting prompt","timeout_ms":5000}]}})");
-  WriteFileWithParents(
-      ws + "/.pike/hooks.json",
-      R"({"hooks":{"pre_tool_use":[
-          {"name":"proj-read-allow","command":[")" +
+          R"(/ups.sh"]}],"pre_tool_use":[{"name":"proj-read-allow","command":[")" +
           ws +
-          R"(/allow-read.sh"],"matcher":"read","status_message":"guarding read"},
-          {"name":"proj-read-block","command":[")" +
-          ws + R"(/block-read.sh"],"matcher":"read"}]}})");
-  REQUIRE(pike::config::ProjectTrustStore{cli.ConfigDir()}
-              .Set(ws, pike::config::TrustDecision::kTrusted)
-              .has_value());
-
+          R"(/allow-read.sh"],"match":["read"]},{"name":"proj-read-block","command":[")" +
+          ws + R"(/block-read.sh"],"match":["read"]}]}})");
   const std::string sse_dir = ws + "/mock-sse";
   CreateDirectories(sse_dir);
   pike::test::sse::WriteTurns(
@@ -145,8 +141,8 @@ TEST_CASE(
   EventLoop loop;
   HostTestClient client{loop};
   REQUIRE(client.SpawnStdio(
-      {"--mode", "host", "--no-session", "--no-mcp", "--provider", "mock",
-       "--model", "mock/mock-a"},
+      {"--mode", "host", "--hooks", explicit_file, "--no-session", "--no-mcp",
+       "--provider", "mock", "--model", "mock/mock-a"},
       cli.Env({"PATH=/usr/bin:/bin", "PIKE_MOCK_SSE_DIR=" + sse_dir}), ws));
 
   client.SendRequest("init", "initialize", [](json::Writer& w) {
@@ -178,21 +174,19 @@ TEST_CASE(
   REQUIRE(started_by_name.size() == 3U);
   REQUIRE(completed_by_name.size() == 3U);
 
-  // 1. user_prompt_submit: no tool_call_id, status_message present, entries.
+  // 1. user_prompt_submit: no tool_call_id, entries.
   {
     const auto& s = started_by_name.at("user-ups");
     const auto& c = completed_by_name.at("user-ups");
     CheckCommonFields(s, "user_prompt_submit");
     CheckCommonFields(c, "user_prompt_submit");
-    CHECK(s.source == "user");
-    CHECK(c.source == "user");
+    CHECK(s.source == "explicit");
+    CHECK(c.source == "explicit");
     CHECK(s.hook_run_id == c.hook_run_id);
     CHECK_FALSE(s.has_tool_call_id);
     CHECK_FALSE(c.has_tool_call_id);
-    REQUIRE(s.has_status_message);
-    CHECK(s.status_message == "submitting prompt");
-    REQUIRE(c.has_status_message);
-    CHECK(c.status_message == "submitting prompt");
+    CHECK_FALSE(s.has_status_message);
+    CHECK_FALSE(c.has_status_message);
     CHECK(s.status == "running");
     CHECK(c.status == "completed");
     CHECK(HasEntry(c, "system_message", "ups system note"));
@@ -205,16 +199,15 @@ TEST_CASE(
     const auto& c = completed_by_name.at("proj-read-allow");
     CheckCommonFields(s, "pre_tool_use");
     CheckCommonFields(c, "pre_tool_use");
-    CHECK(s.source == "project");
-    CHECK(c.source == "project");
+    CHECK(s.source == "explicit");
+    CHECK(c.source == "explicit");
     CHECK(s.hook_run_id == c.hook_run_id);
     REQUIRE(s.has_tool_call_id);
     CHECK(s.tool_call_id == "call_read_1");
     REQUIRE(c.has_tool_call_id);
     CHECK(c.tool_call_id == "call_read_1");
-    CHECK(s.has_status_message);
-    CHECK(s.status_message == "guarding read");
-    CHECK(c.status_message == "guarding read");
+    CHECK_FALSE(s.has_status_message);
+    CHECK_FALSE(c.has_status_message);
     CHECK(s.status == "running");
     CHECK(c.status == "completed");
     CHECK(HasEntry(c, "system_message", "read checked"));

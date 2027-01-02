@@ -25,18 +25,6 @@ const pike::config::HookDefinition* FindNamed(
   return nullptr;
 }
 
-std::size_t CountHookWarnings(
-    const std::vector<pike::config::ResourceDiagnostic>& diags) {
-  std::size_t count = 0;
-  for (const auto& d : diags) {
-    if (d.scope == "hooks" &&
-        d.severity == pike::config::DiagnosticSeverity::kWarning) {
-      ++count;
-    }
-  }
-  return count;
-}
-
 }  // namespace hooks_async_cfg_test
 
 TEST_CASE(
@@ -71,8 +59,7 @@ TEST_CASE(
     CHECK_FALSE(fg->is_async);
   }
 
-  SUBCASE(
-      "wrong async type skips only bad entry with diagnostic in default mode") {
+  SUBCASE("wrong async type rejects the document in default mode") {
     for (std::string_view bad_value :
          {std::string_view{R"("yes")"}, std::string_view{"1"},
           std::string_view{"null"}}) {
@@ -89,13 +76,8 @@ TEST_CASE(
 
       auto loaded = LoadHooksConfig(LoadHooksConfigOptions{
           .cwd = root.Path(), .config_dir = cdir, .project_trusted = false});
-      REQUIRE(loaded.has_value());
       INFO("bad_value=" << bad_value);
-      const auto& pre = loaded->config.pre_tool_use;
-      REQUIRE(pre.size() == 1U);
-      CHECK(pre[0].name == "good");
-      CHECK(pre[0].is_async);
-      CHECK(CountHookWarnings(loaded->diagnostics) == 1U);
+      REQUIRE_FALSE(loaded.has_value());
     }
   }
 

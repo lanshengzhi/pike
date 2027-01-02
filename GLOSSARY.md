@@ -46,6 +46,10 @@ _Avoid_: Kill, Aborted
 The outcome of a **Prompt Run** that ended by interruption. Pike distinguishes it from a run that failed with an error.
 _Avoid_: Cancelled, soft failure
 
+**Truncated**:
+The outcome of a **Prompt Run** that reached the model's output limit. Pike retains the partial reply and usage, skips tool execution and holds queued input.
+_Avoid_: Completed, overflow
+
 **Recovery Policy**:
 The rules for deciding whether an inference failure warrants a retry, **Context Compaction** or an end to the **Prompt Run**.
 _Avoid_: Provider retry, error message matching
@@ -175,7 +179,7 @@ The part of Pike that selects and arranges context for one **Inference Request**
 _Avoid_: Session Store, Provider Adapter
 
 **Context Compaction**:
-The replacement of older context with a summary while keeping recent exchanges and pairing each retained **Tool Call** with its result. The original records remain in **Conversation History**.
+The replacement of older context with a summary while keeping the current task, unanswered inputs, recent exchanges and the results of retained **Tool Calls**. The original records remain in **Conversation History**.
 _Avoid_: History deletion, session reset
 
 **Compaction Boundary**:
@@ -352,6 +356,10 @@ _Avoid_: Byte offset, branch cursor
 The fallback when a read misses its target. Pike can open a uniquely matching sibling file or suggest likely alternatives in the same directory.
 _Avoid_: Recursive search, blind glob fallback
 
+**File Version**:
+The device, inode, size, modification time (mtime) and status change time (ctime) of a file at authorization. Pike compares these attributes before **Atomic Replacement**. A missing target authorizes creation only.
+_Avoid_: Read snapshot, File Identity
+
 **File Identity**:
 The observed filesystem attributes Pike uses to detect changes to a file between a read or write and a later edit.
 _Avoid_: File handle, content hash
@@ -362,7 +370,7 @@ _Avoid_: Regex replacement, best-effort patch
 
 **Atomic Replacement**:
 Publishing a staged workspace file by an atomic rename, which is the cancellation boundary for workspace writes. Before it, cancellation cleans up staging and reports `definitely_no_effect`; after it, the write reports `took_effect`; a filesystem that stays stuck past the bounded wait reports `unknown`. Ordinary workspace writes use atomic rename without a per-write `fsync`.
-_Avoid_: File version check, fsync barrier
+_Avoid_: fsync barrier
 
 **Command Execution**:
 A single foreground shell command whose result includes its outcome and a bounded view of its output.

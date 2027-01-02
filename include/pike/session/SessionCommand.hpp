@@ -12,6 +12,7 @@
 #include "pike/tools/McpHost.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -148,6 +149,8 @@ struct SetProjectTrust {
 
 struct ReloadResources {
   static constexpr std::string_view kKind = "reload_resources";
+  // Called once for an admitted reload after validation or cancellation.
+  std::function<void(pike::Status)> on_validated{};
 };
 
 // Updates the active set of disabled skill names mid-session. Rejects disabled

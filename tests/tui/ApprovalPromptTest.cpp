@@ -1,9 +1,13 @@
 // The operator answers Tool Approvals in the editor's place.
 #include "HookTestHelpers.hpp"
+#include "PropertyTest.hpp"
+#include "pike/tui/internal/QuestionFocus.hpp"
 #include "TestDsl.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,6 +40,7 @@ struct ApprovalHarness {
   void Ask(std::string_view needle = "Decline with feedback") {
     h.SubmitLine("go");
     REQUIRE(h.WaitUntil([&] { return h.vt.Contains(needle); }));
+    REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
   }
   // The result the model got for the only tool call.
   std::string Result() {
@@ -59,6 +64,150 @@ struct ApprovalHarness {
 
 std::string Bash(std::string_view command) {
   return BashTurn("c1", R"({"command":")" + std::string{command} + R"("})");
+}
+
+TEST_CASE("Startup Session choice: delete requires a fresh answer") {
+  TempDir sessions, workspace;
+  tui::TuiOptions opts;
+  opts.runtime.spec.cwd = workspace.Path();
+  opts.runtime.spec.session_dir = sessions.Path();
+  opts.runtime.spec.session_name = "previous";
+  {
+    TuiHarness previous{{}, opts};
+    previous.SubmitAndWait("keep this");
+  }
+  opts.runtime.spec.session_name = "current";
+  opts.open_resume_picker = true;
+  TuiHarness h{{}, opts};
+  REQUIRE(h.vt.Contains("Select session"));
+  REQUIRE(h.vt.Contains("previous"));
+  REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
+  h.Type("previous\x04\x04");
+  CHECK(h.vt.Contains("Confirm delete?"));
+  h.Type("\x1b[27u");
+  h.SubmitLine("/resume");
+  CHECK(h.vt.Contains("previous"));
+}
+
+TEST_CASE("Project Trust: a clipped question cannot take an answer") {
+  tui::TuiOptions opts;
+  opts.prompt_project_trust_on_startup = true;
+  TuiHarness h{{}, opts, 100, 10};
+  REQUIRE(h.vt.Contains("Trust this project?"));
+  CHECK_FALSE(h.vt.Contains("Trust (save to trust.json)"));
+  REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
+  h.Type("\r");
+  CHECK(h.vt.Contains("Trust this project?"));
+  h.vt.Resize(100, 30);
+  h.session->Resize(100, 30);
+  REQUIRE(
+      h.WaitUntil([&] { return h.vt.Contains("Trust (save to trust.json)"); }));
+  REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
+  h.Type("\r");
+  CHECK_FALSE(h.vt.Contains("Trust this project?"));
+}
+
+TEST_CASE("Project Trust: closing and interrupting are immediate") {
+  TempDir cfg;
+  WriteFile(cfg.Path() + "/keybindings.json", R"({"app.interrupt":"enter"})");
+  tui::TuiOptions opts;
+  opts.runtime.spec.config_dir = cfg.Path();
+  opts.prompt_project_trust_on_startup = true;
+  TuiHarness h{{}, opts};
+  REQUIRE(h.vt.Contains("Trust this project?"));
+  SUBCASE("close") {
+    h.Type("\x04");
+    CHECK(h.session->ExitRequested());
+  }
+  SUBCASE("interrupt bound to Enter") {
+    h.Type("\r");
+    CHECK_FALSE(h.vt.Contains("Trust this project?"));
+    CHECK(ReadFileOrEmpty(cfg.Path() + "/trust.json").empty());
+  }
+}
+
+TEST_CASE("Tool Approval prompt: a key resets the quiet time") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  a.h.SubmitLine("go");
+  REQUIRE(a.h.WaitUntil([&] { return a.Open(); }));
+  a.h.Type("first");
+  REQUIRE(PumpLoopFor(a.h.channel->Loop(), 300ms).has_value());
+  a.h.Type("second");
+  REQUIRE(PumpLoopFor(a.h.channel->Loop(), 250ms).has_value());
+  a.h.Type("\x1b[A\r");
+  CHECK(a.Selected("Decline"));
+  CHECK(a.h.channel->Snapshot().pending_interactions.size() == 1U);
+  REQUIRE(PumpLoopFor(a.h.channel->Loop(), 510ms).has_value());
+  a.h.Type("\r");
+  CheckLacks(a.Result(), "tool-42");
+  CHECK(a.h.vt.Contains("firstsecond"));
+}
+
+TEST_CASE("Tool Approval prompt: pasted keys cannot confirm") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  a.Ask();
+  a.h.Type("\x1b[200~\x1b[A\r\x1b[201~");
+  CHECK(a.Selected("Decline"));
+  CHECK(a.h.channel->Snapshot().pending_interactions.size() == 1U);
+}
+
+TEST_CASE(
+    "Tool Approval prompt: clipboard text stays in the draft before focus") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  a.h.vt.SetNextPaste(
+      {.kind = tui::ClipboardPaste::Kind::kText, .text = "clipboard draft"});
+  a.h.SubmitLine("go");
+  REQUIRE(a.h.WaitUntil([&] { return a.Open(); }));
+  a.h.Type("\x16");
+  REQUIRE(PumpLoopFor(a.h.channel->Loop(), 510ms).has_value());
+  a.h.Type("\r");
+  CheckLacks(a.Result(), "tool-42");
+  CHECK(a.h.vt.Contains("clipboard draft"));
+}
+
+TEST_CASE("Tool Approval prompt: a split key keeps its original arrival time") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  a.h.SubmitLine("go");
+  REQUIRE(a.h.WaitUntil([&] { return a.Open(); }));
+  a.h.Type("\x1b[");
+  REQUIRE(PumpLoopFor(a.h.channel->Loop(), 510ms).has_value());
+  a.h.Type("A\r");
+  CHECK(a.Selected("Decline"));
+  CHECK(a.h.channel->Snapshot().pending_interactions.size() == 1U);
+}
+
+TEST_CASE("Tool Approval prompt: each request must earn focus") {
+  ApprovalHarness a{ToolCallTurn(
+      {{.id = "c0", .name = "bash", .arguments = R"({"command":"echo first"})"},
+       {.id = "c1",
+        .name = "bash",
+        .arguments = R"({"command":"echo second"})"}})};
+  a.Ask();
+  a.h.Type("\x1b[A\x1b[A\r");
+  REQUIRE(a.h.WaitUntil([&] { return a.h.vt.Contains("$ echo second"); }));
+  a.h.Type("\x1b[A\x1b[A\r");
+  CHECK(a.Selected("Decline"));
+  REQUIRE(PumpLoopFor(a.h.channel->Loop(), 510ms).has_value());
+  a.h.Type("\r");
+  CheckLacks(a.Result(), "second");
+  const auto snap = a.h.channel->Snapshot();
+  const auto* first = FindToolRecord(snap, "c0");
+  REQUIRE(first != nullptr);
+  CheckHas(first->content, "first");
+}
+
+TEST_CASE("Tool Approval prompt: interrupt and exit work before focus") {
+  ApprovalHarness a{Bash("echo tool-$((40+2))")};
+  a.h.SubmitLine("go");
+  REQUIRE(a.h.WaitUntil([&] { return a.Open(); }));
+  SUBCASE("interrupt") {
+    a.h.Type("\x03");
+    CHECK((a.h.channel->Snapshot().interrupt_requested || !a.Open()));
+  }
+  SUBCASE("exit") {
+    a.h.Type("\x04");
+    CHECK(a.h.session->ExitRequested());
+  }
 }
 
 TEST_CASE("Tool Approval prompt: each key gives its answer") {
@@ -164,6 +313,7 @@ TEST_CASE("Tool Approval prompt: it shows everything the answer depends on") {
     h.SubmitLine("go");
     REQUIRE(h.WaitUntil([&] { return h.vt.Contains("touches prod"); }));
     CHECK_FALSE(h.vt.Contains("for this session"));
+    REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
     h.Type(std::string{kUp} + "\r");
     h.WaitSettled("final answer");
     const auto snap = h.channel->Snapshot();
@@ -245,6 +395,7 @@ TEST_CASE("Tool Approval prompt: the draft and an open modal come back") {
   REQUIRE(a.h.WaitUntil([&] { return a.Open(); }));
   CHECK_FALSE(a.h.vt.Contains("draft text"));
   CHECK_FALSE(a.h.vt.Contains("Select model"));
+  REQUIRE(PumpLoopFor(a.h.channel->Loop(), 510ms).has_value());
   a.h.Type("typed while waiting");
   a.h.Type("\r");
   a.h.WaitSettled();
@@ -280,6 +431,80 @@ TEST_CASE("Tool Approval prompt: it closes when the request goes away") {
               .has_value());
   CheckHas(a.Result(), "tool-42");
   CHECK_FALSE(a.Open());
+}
+
+enum class FocusOp : std::uint8_t {
+  kOpen,
+  kDraw,
+  kKey,
+  kWithdraw,
+  kReplace,
+  kWait,
+  kAlmost
+};
+
+TEST_CASE(
+    "Question focus: the first complete frame and every early key count") {
+  using tui::detail::QuestionFocus;
+  const std::vector<FocusOp> alphabet{
+      FocusOp::kOpen,    FocusOp::kDraw, FocusOp::kKey,   FocusOp::kWithdraw,
+      FocusOp::kReplace, FocusOp::kWait, FocusOp::kAlmost};
+  const property::Property<FocusOp> checks{
+      .generate = [&](property::Rng& rng) { return alphabet[rng.Below(7)]; },
+      .run = [](const std::vector<FocusOp>& ops) -> std::optional<std::string> {
+        QuestionFocus focus;
+        QuestionFocus::Time now{};
+        bool open = false;
+        std::optional<QuestionFocus::Time> first_draw;
+        std::optional<QuestionFocus::Time> previous_key;
+        for (const auto op : ops) {
+          switch (op) {
+            case FocusOp::kOpen:
+            case FocusOp::kReplace:
+              if (!open || op == FocusOp::kReplace) {
+                first_draw.reset();
+                previous_key.reset();
+              }
+              open = true;
+              if (op == FocusOp::kReplace) focus.Reset();
+              focus.Track(QuestionFocus::Target::kInteraction);
+              break;
+            case FocusOp::kWithdraw:
+              open = false;
+              focus.Track(QuestionFocus::Target::kNone);
+              break;
+            case FocusOp::kDraw:
+              if (open && !first_draw) first_draw = now;
+              focus.Drawn(focus.Generation(), now);
+              break;
+            case FocusOp::kWait:
+              now += 500ms;
+              break;
+            case FocusOp::kAlmost:
+              now += 499ms;
+              break;
+            case FocusOp::kKey: {
+              const bool expected =
+                  open && first_draw && now - *first_draw >= 500ms &&
+                  (!previous_key || now - *previous_key >= 500ms);
+              if (focus.RouteToQuestion(now, now) != expected)
+                return "wrong keyboard owner";
+              if (!expected) previous_key = now;
+              break;
+            }
+          }
+        }
+        return std::nullopt;
+      },
+      .print =
+          [](FocusOp op) {
+            constexpr std::string_view names[]{"open",     "draw",    "key",
+                                               "withdraw", "replace", "500 ms",
+                                               "499 ms"};
+            return std::string{names[static_cast<std::size_t>(op)]};
+          }};
+  property::Check(checks);
+  property::CheckExhaustive(checks, alphabet, {.depth = 5});
 }
 
 }  // namespace approval_prompt_test

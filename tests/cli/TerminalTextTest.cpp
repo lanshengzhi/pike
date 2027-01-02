@@ -449,7 +449,8 @@ TEST_CASE("Terminal text: both screens clean Lifecycle Hook notices") {
                           "'failure\\033]0;hook-body\\007end' >&2\nexit 1\n");
   const auto hooks = cli.Root() + "/hooks.json";
   WriteFile(hooks, HookConfigFileBody(
-                       {BuildHookJsonConfig("guard" + kCodes + "end", hook)},
+                       {BuildHookJsonConfig("guard" + kCodes + "end", hook, {},
+                                            R"({"on_error":"warn"})")},
                        "user_prompt_submit"));
   const auto env = cli.Script("finished");
   for (const auto* mode : {"fullscreen", "regular"}) {

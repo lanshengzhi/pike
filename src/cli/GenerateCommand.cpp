@@ -313,7 +313,8 @@ pike::Result<std::string> ParseSingleJsonValue(std::string_view raw) {
 
 bool IsHttp400OrBadRequest(const pike::Error& err) noexcept {
   return err.sys_or_http_code == 400 ||
-         err.code == pike::ErrorCode::kUpstreamBadRequest;
+         (err.sys_or_http_code == 0 &&
+          err.code == pike::ErrorCode::kUpstreamBadRequest);
 }
 
 bool LooksLikeMediaRejection(const pike::Error& err) {
@@ -749,9 +750,13 @@ pike::Task<pike::Result<GenerateTextResponse>> RunSingleShotWithRuntime(
       co_return std::unexpected(err);
     }
 
-    const pike::Status completion = ValidateGenerateCompletion(*stream_res);
-    if (!completion.has_value()) {
-      co_return std::unexpected(completion.error());
+    const bool truncated =
+        stream_res->finish_reason == pike::ai::FinishReason::kLength;
+    if (!truncated || output_schema.has_value()) {
+      const pike::Status completion = ValidateGenerateCompletion(*stream_res);
+      if (!completion.has_value()) {
+        co_return std::unexpected(completion.error());
+      }
     }
 
     GenerateTextResponse resp{
@@ -765,6 +770,10 @@ pike::Task<pike::Result<GenerateTextResponse>> RunSingleShotWithRuntime(
     }
     if (stream_res->usage.has_value()) {
       resp.usage = ConvertUsage(*stream_res->usage);
+    }
+    if (truncated) {
+      resp.outcome = "truncated";
+      co_return resp;
     }
     if (output_schema.has_value()) {
       PIKE_CO_ASSIGN_OR_RETURN(std::string canonical_json,
@@ -878,8 +887,10 @@ void HandleInvestigateEvent(InvestigateBridgeState& bridge,
             if (asst->usage.has_value()) {
               AccumulateUsage(bridge.result.usage, *asst->usage);
             }
-            if (bridge.assistant_turns >= bridge.max_turns &&
-                !asst->tool_calls.empty()) {
+            if (asst->stop_reason == "length") {
+              bridge.result.final_text = asst->text;
+            } else if (bridge.assistant_turns >= bridge.max_turns &&
+                       !asst->tool_calls.empty()) {
               bridge.result.hit_turn_limit = true;
               (void)bridge.channel->Submit(
                   pike::session::InterruptRun{.clear_user_queue = true});
@@ -1070,10 +1081,11 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
     co_return pike::Fail(pike::ErrorCode::kCancelled,
                          "generate_text investigation aborted");
   }
-  // Session RunOutcome stays kCompleted on length truncation or content
-  // filtering; check the final turn's finish reason so a parseable prefix of
-  // an incomplete or filtered reply cannot report success (L1 §3, #349).
-  if (!run_out.hit_turn_limit) {
+  // A structured result always requires a complete reply. Unstructured output
+  // can carry the partial text and usage with an explicit truncated outcome.
+  const bool truncated =
+      run_out.outcome == pike::session::RunOutcome::kTruncated;
+  if (!run_out.hit_turn_limit && (!truncated || output_schema.has_value())) {
     if (const auto st = FinishReasonFailure("generate_text investigation",
                                             run_out.finish_reason);
         !st) {
@@ -1109,6 +1121,8 @@ pike::Task<pike::Result<GenerateTextResponse>> RunInvestigateCoroutine(
       .model = std::move(active_model),
       .usage = run_out.usage,
       .warnings = std::move(warnings),
+      .outcome =
+          truncated ? std::optional<std::string>{"truncated"} : std::nullopt,
   };
 }
 
@@ -1488,6 +1502,11 @@ int RunGenerateCommand(std::span<const std::string_view> args) {
     detail::EmitOut(pike::json::ToJsonString(**result));
   } else {
     detail::EmitOut((*result)->text);
+  }
+  if ((*result)->outcome == "truncated") {
+    if (!cli.json_mode)
+      detail::EmitErr("Warning: response truncated at the output token limit");
+    return 1;
   }
   return 0;
 }

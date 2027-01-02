@@ -1,3 +1,4 @@
+#include "PropertyTest.hpp"
 #include "TestDsl.hpp"
 #include "pike/frontend/SessionSpec.hpp"
 #include "pike/support/Json.hpp"
@@ -5,9 +6,13 @@
 #include "pike/tools/ExecutionPolicy.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,7 +53,207 @@ ToolPipeline::ToolApprovalHandler RecordingHandler(
   };
 }
 
+enum class ExternalChange : std::uint8_t { kReplace, kRemove, kExtend };
+
+std::optional<std::string> CheckApprovalSequence(
+    bool initially_present, const std::vector<ExternalChange>& changes) {
+  TempDir ws;
+  const std::string path = ws.Path() + "/target.txt";
+  const std::string replacement = ws.Path() + "/replacement";
+  std::string bytes = initially_present ? "original" : "";
+  // Keep the original inode alive across unlink and recreation.
+  if (initially_present &&
+      (!TryWriteFile(path, bytes) ||
+       ::link(path.c_str(), (ws.Path() + "/original").c_str()) != 0)) {
+    return "setup failed";
+  }
+
+  EventLoop loop;
+  std::vector<ToolApprovalRequest> prompts;
+  bool changed = false;
+  bool io_failed = false;
+  ToolPipeline pipe{
+      loop,
+      {.workspace_root = ws.Path(),
+       .execution_policy = ExecutionPolicy::ApprovalRequired(),
+       .approval_handler = RecordingHandler(prompts, [&](const auto&) {
+         for (const auto change : changes) {
+           switch (change) {
+             case ExternalChange::kReplace:
+               bytes = "original";
+               io_failed = !TryWriteFile(replacement, bytes) ||
+                           ::rename(replacement.c_str(), path.c_str()) != 0;
+               break;
+             case ExternalChange::kRemove:
+               if (bytes.empty()) continue;
+               io_failed = ::unlink(path.c_str()) != 0;
+               bytes.clear();
+               break;
+             case ExternalChange::kExtend:
+               bytes += "more";
+               io_failed = !TryWriteFile(path, bytes);
+               break;
+           }
+           changed = true;
+           if (io_failed) break;
+         }
+         return ToolApprovalDecision{.kind = ToolApprovalDecisionKind::kAccept};
+       })}};
+  const auto results = ExecuteBatchSync(
+      loop, pipe,
+      Reqs{EpReq("w", "write", R"({"path":"target.txt","content":"pike"})")});
+  if (io_failed || prompts.size() != 1U || results.size() != 1U) {
+    return "approval scenario failed";
+  }
+  // A missing target may be created if it is still absent. An existing
+  // target must survive the entire approval without any external change.
+  const bool publish = initially_present ? !changed : bytes.empty();
+  if (results[0].success != publish ||
+      results[0].effect != (publish ? ai::ToolEffect::kTookEffect
+                                    : ai::ToolEffect::kDefinitelyNoEffect)) {
+    return "wrong publication result";
+  }
+  if (ReadFileOrEmpty(path) != (publish ? "pike" : bytes)) {
+    return "wrong final file content";
+  }
+  if (!publish && bytes.empty() && PathExists(path)) {
+    return "expected missing file, found empty file";
+  }
+  return std::nullopt;
+}
+
 }  // namespace
+
+TEST_CASE("Property: publication respects changes during Tool Approval") {
+  using namespace pike::test::property;
+  const std::vector alphabet{ExternalChange::kReplace, ExternalChange::kRemove,
+                             ExternalChange::kExtend};
+  for (const bool initially_present : {false, true}) {
+    CAPTURE(initially_present);
+    const Property<ExternalChange> property{
+        .generate =
+            [](Rng& rng) { return static_cast<ExternalChange>(rng.Below(3U)); },
+        .run =
+            [initially_present](const auto& changes) {
+              return CheckApprovalSequence(initially_present, changes);
+            },
+        .print = [](ExternalChange change) -> std::string {
+          switch (change) {
+            case ExternalChange::kReplace:
+              return "replace";
+            case ExternalChange::kRemove:
+              return "remove";
+            case ExternalChange::kExtend:
+              return "extend";
+          }
+          return "unknown";
+        }};
+    Check(property, Budget{.runs = 24, .max_ops = 8});
+    CheckExhaustive(property, alphabet, Bound{.depth = 3});
+  }
+}
+
+TEST_CASE("Tool Approval binds each write to the authorized file version") {
+  TempDir ws;
+  const std::string path = ws.Path() + "/target.txt";
+  const std::string sibling = ws.Path() + "/sibling.txt";
+  WriteFile(sibling, "original");
+  auto call = EpReq("w", "write", R"({"path":"target.txt","content":"pike"})");
+  std::function<void()> change;
+  bool direct_call = true;
+  SUBCASE("size") {
+    WriteFile(path, "original");
+    change = [&] { WriteFile(path, "longer external content"); };
+  }
+  SUBCASE("mtime") {
+    WriteFile(path, "original");
+    change = [&] {
+      const timespec times[]{{0, UTIME_OMIT}, {1, 0}};
+      REQUIRE(::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0);
+    };
+  }
+  SUBCASE("identity") {
+    WriteFile(path, "original");
+    WriteFile(ws.Path() + "/replacement", "external");
+    change = [&] {
+      REQUIRE(::rename((ws.Path() + "/replacement").c_str(), path.c_str()) ==
+              0);
+    };
+  }
+  SUBCASE("creation") {
+    change = [&] { WriteFile(path, "external"); };
+  }
+  SUBCASE("edit still matches original text") {
+    WriteFile(path, "original");
+    call = EpReq(
+        "e", "edit",
+        R"({"path":"target.txt","old_text":"original","new_text":"pike"})");
+    change = [&] { WriteFile(path, "original plus external content"); };
+  }
+  SUBCASE("edit_many validates all entries before publishing") {
+    WriteFile(path, "original");
+    const std::string code =
+        "return await "
+        "tools.edit_many({files:[{path:'sibling.txt',content:'pike'},"
+        "{path:'target.txt',content:'pike'}]})";
+    call = EpReq("m", "codemode",
+                 R"({"code":)" + pike::json::QuoteString(code) + "}");
+    direct_call = false;
+    change = [&] { WriteFile(path, "external changes"); };
+  }
+
+  EventLoop loop;
+  std::vector<ToolApprovalRequest> prompts;
+  std::string external;
+  ToolPipeline pipe{
+      loop,
+      {.workspace_root = ws.Path(),
+       .selection = {.cli_tools = std::vector<std::string>{"+codemode"}},
+       .execution_policy = ExecutionPolicy::ApprovalRequired(),
+       .approval_handler = RecordingHandler(prompts, [&](const auto&) {
+         change();
+         external = ReadFileOrEmpty(path);
+         return ToolApprovalDecision{.kind = ToolApprovalDecisionKind::kAccept};
+       })}};
+  const auto results = ExecuteBatchSync(loop, pipe, Reqs{call});
+  REQUIRE(prompts.size() == 1U);
+  REQUIRE(results.size() == 1U);
+  CHECK_FALSE(results[0].success);
+  if (direct_call) {
+    CHECK(results[0].error.code == ErrorCode::kInvalidArgument);
+    CHECK(results[0].effect == ai::ToolEffect::kDefinitelyNoEffect);
+  }
+  CHECK(ReadFile(path) == external);
+  CHECK(ReadFile(sibling) == "original");
+}
+
+TEST_CASE("An edit target removed during approval is not recreated") {
+  TempDir ws;
+  const std::string path = ws.Path() + "/target.txt";
+  WriteFile(path, "original");
+
+  EventLoop loop;
+  std::vector<ToolApprovalRequest> prompts;
+  ToolPipeline pipe{
+      loop,
+      {.workspace_root = ws.Path(),
+       .execution_policy = ExecutionPolicy::ApprovalRequired(),
+       .approval_handler = RecordingHandler(prompts, [&](const auto&) {
+         REQUIRE(::unlink(path.c_str()) == 0);
+         return ToolApprovalDecision{.kind = ToolApprovalDecisionKind::kAccept};
+       })}};
+  const auto results = ExecuteBatchSync(
+      loop, pipe,
+      Reqs{EpReq(
+          "e", "edit",
+          R"({"path":"target.txt","old_text":"original","new_text":"pike"})")});
+  REQUIRE(prompts.size() == 1U);
+  REQUIRE(results.size() == 1U);
+  CHECK_FALSE(results[0].success);
+  CHECK(results[0].error.code == ErrorCode::kNotFound);
+  CHECK(results[0].effect == ai::ToolEffect::kDefinitelyNoEffect);
+  CHECK_FALSE(PathExists(path));
+}
 
 TEST_CASE(
     "ExecutionPolicy: declarative categories, canonical roots, and symlink "

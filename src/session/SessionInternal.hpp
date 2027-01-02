@@ -451,17 +451,6 @@ struct RetryPolicy {
 };
 using RetryPolicySource = std::function<RetryPolicy()>;
 
-struct CompactionRequest {
-  std::string provider{};
-  std::string model{};
-  std::string system_prompt{};
-  std::vector<pike::ai::ToolSchema> fallback_tools{};
-  std::string custom_instructions{};
-  bool force{false};
-  pike::EventLoop* loop{nullptr};
-  RetryPolicySource retry_policy{};
-};
-
 struct BranchSummaryRequest {
   std::string model{};
   std::string old_leaf_id{};
@@ -483,10 +472,6 @@ class ContextCompaction {
   ContextCompaction() = default;
   explicit ContextCompaction(CompactionConfig config);
 
-  [[nodiscard]] pike::Task<Result<std::optional<CompactionBoundaryRecord>>>
-  Compact(const ConversationHistory& history,
-          pike::ai::ModelRuntime::InferenceView inference,
-          CompactionRequest request = {}, pike::CancelToken token = {}) const;
   [[nodiscard]] pike::Task<Result<std::optional<BranchSummaryResult>>>
   SummarizeBranch(const ConversationHistory& history,
                   pike::ai::ModelRuntime::InferenceView inference,
@@ -520,7 +505,6 @@ struct CompactionRunSpec {
   std::string custom_instructions{};
   bool force{false};
   bool will_retry_on_success{false};
-  std::string nothing_to_compact_error{};
   pike::EventLoop* loop{nullptr};
   RetryPolicySource retry_policy{};
   // Lifecycle Hook `pre_compact` inputs (populated by
@@ -528,7 +512,6 @@ struct CompactionRunSpec {
   std::shared_ptr<pike::tools::HookRunner> hook_runner{};
   std::shared_ptr<const pike::config::HooksConfig> active_hooks{};
   pike::tools::HookCommonContext hook_context{};
-  std::vector<std::string> hook_sandbox_writable_roots{};
   std::string hook_artifacts_dir{};
 };
 
@@ -582,6 +565,7 @@ class ReadModelBroker {
 
 struct SessionCoordinator::Impl {
   struct Owned {
+    pike::config::LoadedHooksConfig initial_hooks{};
     std::optional<JsonlSessionStore> owned_store{};
     std::unique_ptr<JsonlSessionStore> external_store{};
     JsonlSessionStore* store{nullptr};
@@ -631,7 +615,7 @@ struct SessionCoordinator::Impl {
       PromptDelivery delivery);
   [[nodiscard]] PrefixInput BuildPrefixInput() const;
   [[nodiscard]] pike::tools::ToolBatchContext BeginToolBatch();
-  void OnPromptRunFinished(const void* run_ptr,
+  void OnPromptRunFinished(const void* run_ptr, RunOutcome outcome,
                            std::optional<pike::Error> error);
 
   // Implemented in src/session/PromptRun.cpp.
@@ -648,6 +632,8 @@ struct SessionCoordinator::Impl {
   // Implemented in src/session/SessionCoordinator.cpp.
   void FinishConstruction();
   [[nodiscard]] Status StartInitialMcp();
+  [[nodiscard]] Status ValidateHookSelections(
+      const pike::config::HooksConfig& hooks) const;
   void ShutdownMcp() noexcept;
   [[nodiscard]] bool IsMcpEnabled() const noexcept;
   [[nodiscard]] std::string RenderMcpServersSection() const;
@@ -665,8 +651,6 @@ struct SessionCoordinator::Impl {
   void SyncHooksToPipeline();
   [[nodiscard]] pike::tools::HookCommonContext BuildHookCommonContext(
       std::string_view turn_id = {}) const;
-  [[nodiscard]] std::vector<std::string> BuildHookSandboxWritableRoots(
-      std::string_view cwd) const;
   void PopulateCompactionHooks(CompactionRunSpec& spec,
                                std::string_view turn_id) const;
   [[nodiscard]] RetryPolicySource LiveRetryPolicy() const;
@@ -755,6 +739,7 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitExportSession(const ExportSession& command);
   Result<void> SubmitSetProjectTrust(const SetProjectTrust& command);
   Result<void> SubmitReloadResources(const ReloadResources& command);
+  void WithdrawProjectHooks();
   Result<void> SubmitSetDisabledSkills(const SetDisabledSkills& command);
   Result<void> SubmitManageMcp(const ManageMcp& command);
   Result<void> SubmitReconcileMcpServers(const ReconcileMcpServers& command);
@@ -797,6 +782,7 @@ struct SessionCoordinator::Impl {
   // Cancels a running branch summary and publishes its end.
   void AbortBranchSummary();
   pike::ActiveTaskSlot active_reload{};
+  std::function<void(pike::Status)> reload_response{};
   pike::ActiveTaskSlot active_mcp{};
   pike::ActiveTaskSlot active_reconcile{};
   std::deque<ReconcileMcpServers> pending_reconciles{};

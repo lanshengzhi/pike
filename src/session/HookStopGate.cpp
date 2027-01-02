@@ -55,8 +55,7 @@ std::string FoldStopBlockingText(
 
 bool HasMatchingStopHooks(const pike::tools::HookRunner* runner,
                           const pike::config::HooksConfig* hooks) noexcept {
-  if (runner == nullptr || hooks == nullptr || hooks->stop.empty() ||
-      pike::tools::HookRunner::HooksDisabledByDepth()) {
+  if (runner == nullptr || hooks == nullptr || hooks->stop.empty()) {
     return false;
   }
   for (const auto& def : hooks->stop) {
@@ -90,15 +89,6 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
   }
 
   const std::uint64_t limit = input.active_hooks->max_stop_continuations;
-  if (limit != 0U && input.stop_continuations_used >= limit) {
-    result.cap_warning = "stop Lifecycle Hooks continued this Prompt Run " +
-                         std::to_string(input.stop_continuations_used) +
-                         " times and reached max_stop_continuations limit (" +
-                         std::to_string(limit) +
-                         "); allowing the run to settle cleanly";
-    co_return result;
-  }
-
   pike::tools::HookRunRequest req{};
   req.event_kind = pike::tools::HookEventKind::kStop;
   req.hooks = input.active_hooks->stop;
@@ -106,8 +96,6 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
   req.matcher_subject = "";
   req.context = input.common;
   req.cancel_token = input.cancel_token;
-  req.default_sandbox = std::move(input.default_sandbox);
-  req.sandbox_writable_roots = std::move(input.sandbox_writable_roots);
   const bool active_flag = input.stop_hook_active;
   const auto last_msg = input.last_assistant_message;
   req.write_event_fields = [active_flag, last_msg](pike::json::Writer& w) {
@@ -129,10 +117,22 @@ pike::Task<StopHookGateResult> RunStopHookGate(StopHookGateInput input) {
     result.cancelled = true;
     co_return result;
   }
+  for (const auto& outcome : summary.outcomes) {
+    if (outcome.hook_error &&
+        outcome.decision == pike::tools::HookDecision::kDeny) {
+      result.check_failure = "stop check not completed: " + outcome.reason;
+      co_return result;
+    }
+  }
   const pike::tools::HookOutputSpillContext spill =
       MakeStopSpillContext(cwd_copy, sid_copy, input.artifacts_dir);
   std::string combined = FoldStopBlockingText(summary.outcomes);
   if (combined.empty()) {
+    co_return result;
+  }
+  if (input.stop_continuations_used >= limit) {
+    result.check_failure =
+        "budget_exhausted: stop Hook continuation limit reached";
     co_return result;
   }
   result.context_text = pike::tools::BudgetHookContextBlock(combined, spill);

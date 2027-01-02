@@ -164,13 +164,14 @@ int WaitForExit(int pidfd, siginfo_t& info, int flags) noexcept {
   return result;
 }
 
+// Linux 6.9 added PIDFD_SIGNAL_PROCESS_GROUP. It continues to address
+// the original group after reaping its leader, even if the PID is reused.
+constexpr unsigned int kProcessGroup = 1U << 2;
+
 bool SignalProcessGroup(pid_t pid, int sig, int pidfd = -1) noexcept {
   siginfo_t info{};
   if (pidfd >= 0) {
     if (WaitForExit(pidfd, info, WNOWAIT) != 0 && errno != EAGAIN) return false;
-    // Linux 6.9 added PIDFD_SIGNAL_PROCESS_GROUP. This targets the original
-    // group even if another waiter races with the ownership check.
-    constexpr unsigned int kProcessGroup = 1U << 2;
     if (::syscall(SYS_pidfd_send_signal, pidfd, sig, nullptr, kProcessGroup) ==
         0) {
       return true;
@@ -330,8 +331,26 @@ class ReapEntry {
 
   [[nodiscard]] bool Observed() const noexcept { return observed_; }
 
+  [[nodiscard]] int PidFd() const noexcept { return pidfd_.Get(); }
+
   bool SignalGroup(int sig) const noexcept {
-    return !reaped_ && SignalProcessGroup(pid_, sig, pidfd_.Get());
+    if (!reaped_) return SignalProcessGroup(pid_, sig, pidfd_.Get());
+    // Never use a numeric PID after releasing the leader's wait status.
+    return ::syscall(SYS_pidfd_send_signal, pidfd_.Get(), sig, nullptr,
+                     kProcessGroup) == 0;
+  }
+
+  // A zombie leader alone makes a group probe succeed. On kernels with
+  // pidfd group signaling, reap it and probe the same group again. Older
+  // kernels need the unreaped leader to reserve the numeric group ID.
+  bool GroupGone() noexcept {
+    if (!reaped_) {
+      if (::syscall(SYS_pidfd_send_signal, pidfd_.Get(), 0, nullptr,
+                    kProcessGroup) != 0)
+        return false;
+      ReapBestEffort();
+    }
+    return reaped_ && !SignalGroup(0) && errno == ESRCH;
   }
 
   siginfo_t Reap() noexcept {
@@ -514,6 +533,7 @@ struct ProcDriver::Child {
   bool err_truncated{false};
   bool out_eof{false};
   bool err_eof{false};
+  bool closing{false};
   bool termination_started{false};
   bool sigkill_sent{false};
   bool orphaned_pipe{false};
@@ -546,14 +566,15 @@ namespace {
 
 struct PreparedSandbox {
   bool enabled{false};
+  bool require_enforcement{false};
   const char* const* writable_paths{nullptr};
   std::size_t writable_count{0};
   std::uint64_t max_memory_bytes{0};
   std::uint64_t max_processes{0};
 };
 
-void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
-  if (!sb.enabled) return;
+bool ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
+  if (!sb.enabled) return true;
   if (sb.max_memory_bytes > 0U) {
     struct rlimit rl{};
     rl.rlim_cur = static_cast<rlim_t>(sb.max_memory_bytes);
@@ -571,11 +592,11 @@ void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
     defined(SYS_landlock_restrict_self)
   const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr,
                              std::size_t{0}, LANDLOCK_CREATE_RULESET_VERSION);
-  if (abi < 1) {
-    return;
+  if (abi < 1 || (sb.require_enforcement && abi < 3)) {
+    return false;
   }
   if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-    return;
+    return false;
   }
   constexpr std::uint64_t kReadAccess = LANDLOCK_ACCESS_FS_EXECUTE |
                                         LANDLOCK_ACCESS_FS_READ_FILE |
@@ -603,34 +624,44 @@ void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
   const int ruleset_fd = static_cast<int>(
       ::syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0U));
   if (ruleset_fd < 0) {
-    return;
+    return false;
   }
   auto add_path_rule = [ruleset_fd](const char* path,
                                     std::uint64_t allowed) noexcept {
-    if (path == nullptr || path[0] == '\0') return;
+    if (path == nullptr || path[0] == '\0') return false;
     const int pfd = ::open(path, O_PATH | O_CLOEXEC);
-    if (pfd < 0) return;
+    if (pfd < 0) return false;
     struct landlock_path_beneath_attr rule{};
     rule.allowed_access = allowed;
     rule.parent_fd = pfd;
-    (void)::syscall(SYS_landlock_add_rule, ruleset_fd,
-                    LANDLOCK_RULE_PATH_BENEATH, &rule, 0U);
+    const bool added = ::syscall(SYS_landlock_add_rule, ruleset_fd,
+                                 LANDLOCK_RULE_PATH_BENEATH, &rule, 0U) == 0;
     ::close(pfd);
+    return added;
   };
-  add_path_rule("/", kReadAccess);
+  bool complete = add_path_rule("/", kReadAccess);
   for (std::size_t i = 0; i < sb.writable_count; ++i) {
     const char* p = sb.writable_paths[i];
     if (p == nullptr || p[0] == '\0') continue;
     struct stat st{};
-    if (::stat(p, &st) != 0) continue;
+    if (::stat(p, &st) != 0 ||
+        (sb.require_enforcement && !S_ISDIR(st.st_mode))) {
+      complete = false;
+      continue;
+    }
     if (S_ISDIR(st.st_mode)) {
-      add_path_rule(p, kReadAccess | write_dir_access);
+      complete &= add_path_rule(p, kReadAccess | write_dir_access);
     } else {
-      add_path_rule(p, LANDLOCK_ACCESS_FS_READ_FILE | write_file_access);
+      complete &=
+          add_path_rule(p, LANDLOCK_ACCESS_FS_READ_FILE | write_file_access);
     }
   }
-  (void)::syscall(SYS_landlock_restrict_self, ruleset_fd, 0U);
+  const bool restricted =
+      ::syscall(SYS_landlock_restrict_self, ruleset_fd, 0U) == 0;
   ::close(ruleset_fd);
+  return complete && restricted;
+#else
+  return false;
 #endif
 }
 
@@ -696,7 +727,13 @@ void ApplyChildSandbox(const PreparedSandbox& sb) noexcept {
   if (envp_ptrs != nullptr) {
     ::environ = envp_ptrs;
   }
-  ApplyChildSandbox(sandbox);
+  if (!ApplyChildSandbox(sandbox) && sandbox.require_enforcement) {
+    const int sandbox_error = EPERM;
+    const ssize_t ignored =
+        write(exec_write_fd, &sandbox_error, sizeof(sandbox_error));
+    (void)ignored;
+    _exit(127);
+  }
   ResetCaughtSignalsToDefault(caught_signals);
   // Start every child with an empty signal mask so parent signalfd masks
   // (e.g., SIGTERM/SIGHUP/SIGTSTP/SIGWINCH/SIGPIPE in TUI mode) never block
@@ -842,6 +879,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
       }
     }
     prepared_sandbox.enabled = true;
+    prepared_sandbox.require_enforcement = config.sandbox.require_enforcement;
     prepared_sandbox.writable_paths = sandbox_writable_ptrs.data();
     prepared_sandbox.writable_count = sandbox_writable_ptrs.size();
     prepared_sandbox.max_memory_bytes =
@@ -1077,11 +1115,10 @@ void ProcDriver::OnStdinWritable(OpId op) {
   if (!weak.Alive()) {
     return;
   }
-  // Restore it unless the callback replaced or cleared it (or finalized the
-  // child, in which case there is nothing left to restore).
+  // A re-entrant close removes the pipe and its callback together.
   const auto again = children_.find(op);
-  if (again != children_.end() && !again->second->on_stdin_writable &&
-      callback) {
+  if (again != children_.end() && again->second->in_write.Valid() &&
+      !again->second->on_stdin_writable && callback) {
     again->second->on_stdin_writable = std::move(callback);
   }
 }
@@ -1094,6 +1131,35 @@ void ProcDriver::CloseChildStdin(OpId op) {
   Child& child = *it->second;
   child.in_write.Close();
   child.on_stdin_writable = nullptr;
+}
+
+void ProcDriver::Shutdown(std::unique_ptr<ProcDriver> driver,
+                          EventLoop::Milliseconds input_grace) noexcept {
+  if (!driver) return;
+  std::shared_ptr<ProcDriver> owner{std::move(driver)};
+  for (const auto& [op, child] : owner->children_) {
+    child->closing = true;
+    child->on_output = nullptr;
+    child->on_exit = nullptr;
+    owner->CloseChildStdin(op);
+    if (!child->termination_started && !child->spawn_failed) {
+      child->deadline_timer.Reset();
+      child->exec_confirm_timer.Reset();
+      child->orphan_drain_timer.Reset();
+      child->grace_timer.ScheduleAfter(
+          input_grace, [self = owner.get(), op] { (void)self->Cancel(op); });
+    }
+    owner->loop_.closing_drivers_.emplace(op, owner);
+  }
+}
+
+void ProcDriver::CollectCleanupWatches(OpId op, std::unordered_set<int>& fds,
+                                       std::unordered_set<OpId>& timers) const {
+  const Child& child = *children_.at(op);
+  fds.insert({child.exec_read.Get(), child.out_read.Get(), child.err_read.Get(),
+              child.reaper->PidFd()});
+  timers.insert({child.grace_timer.Id(), child.orphan_drain_timer.Id(),
+                 child.deferred_finish_timer.Id()});
 }
 
 std::size_t ProcDriver::CancelAll() noexcept {
@@ -1273,7 +1339,7 @@ void ProcDriver::OnOrphanPipeDrainExpired(OpId op) {
 
   Child& child = *it->second;
   // A callback may have started a new grace period during this drain.
-  if ((child.termination_started && !child.sigkill_sent) ||
+  if (((child.closing || child.termination_started) && !child.sigkill_sent) ||
       (child.out_eof && child.err_eof)) {
     return;
   }
@@ -1427,7 +1493,8 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
         return false;
       }
       const auto again = children_.find(op);
-      if (again != children_.end() && !again->second->on_output) {
+      if (again != children_.end() && !again->second->on_output &&
+          !again->second->closing) {
         again->second->on_output = std::move(cb);
       }
       return true;
@@ -1517,9 +1584,14 @@ void ProcDriver::TryFinish(OpId op) {
     return;
   }
   if (child.out_eof && child.err_eof) {
+    if (child.closing && !child.sigkill_sent && !child.reaper->GroupGone())
+      return;
     Finalize(op);
     return;
   }
+  // A descendant holding a pipe open must get the same grace periods as
+  // the leader. Defer the normal orphan drain until the last group signal.
+  if (child.closing && !child.sigkill_sent) return;
   if (!child.orphan_drain_timer.Active()) {
     const auto delay = std::clamp(
         child.config.orphan_pipe_drain_window.value_or(kMaxPipeDrain),

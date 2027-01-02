@@ -34,16 +34,8 @@ TEST_CASE(
 
   auto loaded =
       pike::config::LoadHooksConfig(hooks_ctx_limit_test::DefaultOpts(ws, cfg));
-  REQUIRE(loaded.has_value());
-  REQUIRE(loaded->config.pre_tool_use.size() == 1U);
-  CHECK(loaded->config.pre_tool_use[0].name == "good");
-  bool saw_unknown = false;
-  for (const auto& d : loaded->diagnostics) {
-    if (d.scope == "hooks" && d.message.find("unknown") != std::string::npos) {
-      saw_unknown = true;
-    }
-  }
-  CHECK(saw_unknown);
+  REQUIRE_FALSE(loaded.has_value());
+  CHECK(loaded.error().message.contains("additional_context_limit"));
 }
 
 TEST_CASE(

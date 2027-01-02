@@ -209,8 +209,13 @@ TEST_CASE("McpHost: HTTP SSE, paging, recovery, bearer 401, OAuth PKCE") {
     CheckContainsAll(out.content, {"echo_page2:", "page-two payload"});
     srv.ExpireSession();
     const auto rec = h.Call("mcp__sse__echo", R"({"k":"after-reinit"})", "c2");
-    CHECK(rec.success);
-    CheckHas(rec.content, "after-reinit");
+    // L4 Q437 requires a fresh call after session recovery.
+    CHECK_FALSE(rec.success);
+    CHECK(rec.effect == ai::ToolEffect::kUnknown);
+    const auto later =
+        h.Call("mcp__sse__echo", R"({"k":"after-reinit"})", "c3");
+    CHECK(later.success);
+    CheckHas(later.content, "after-reinit");
     host->Stop();
 
     FakeMcpHttpServer sec{h.loop};
@@ -2481,7 +2486,7 @@ TEST_CASE(
 
     // 1. Interactive step-up: initial login gets tools.read; calling write_op
     //    hits 403 insufficient_scope -> skips refresh, re-authorizes with
-    //    merged scope "tools.read tools.write" reusing DCR client_id, retries!
+    //    merged scope "tools.read tools.write" reusing DCR client_id.
     LoopbackBrowser br{h.loop};
     auto host = StartMcpHostSync(
         h.loop, h.pipeline, CfgOf({def}), nullptr,
@@ -2501,8 +2506,12 @@ TEST_CASE(
 
     const auto write_out = h.Call("mcp__stepup_srv__write_op", "{}", "w1");
     CHECK(br.WaitAll(2000ms));
-    REQUIRE(write_out.success);
-    CHECK(write_out.content == "wrote-ok");
+    // L4 Q437 requires a fresh call even after successful step-up.
+    CHECK_FALSE(write_out.success);
+    CHECK(write_out.effect == ai::ToolEffect::kUnknown);
+    const auto later = h.Call("mcp__stepup_srv__write_op", "{}", "w3");
+    REQUIRE(later.success);
+    CHECK(later.content == "wrote-ok");
     REQUIRE(requested_scopes.size() == 2U);
     CHECK(requested_scopes[1] == "tools.read tools.write");
     CHECK(dcr_calls == 1);

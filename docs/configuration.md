@@ -36,11 +36,15 @@ The configuration directory also contains `keybindings.json`, `mcp.json`, `hooks
 
 Project Trust and permission to execute an individual tool are separate decisions. Use `--no-context-files` to disable `AGENTS.md` and `CLAUDE.md` discovery, `--no-hooks` to disable Lifecycle Hooks and `--no-mcp` to disable MCP loading. See [command-line use](usage.md) for inspection and scripting.
 
+Set `compaction.enabled` to `false` in `config.json` to disable automatic compaction, including recovery from a structured context overflow. Manual `/compact` remains available. See [session recovery](sessions.md#branch-or-copy-a-conversation).
+
 TUI preferences live under `"tui"` in `config.json` (and `/settings` in the UI). `"mode"` selects `"fullscreen"` (default) or `"regular"`. `"external_editor"` sets the command for `Ctrl+G` (falling back to `$VISUAL` then `$EDITOR` when unset). `"fullscreen_exit_output"` selects `"transcript"` (default) or `"resume_hint"`; transcript output applies only to normal operator exits, never to process signals (`SIGINT`/`SIGTERM`/`SIGHUP`), disconnects or other abnormal exits (see [keyboard keys versus process signals](usage.md#keyboard-keys-versus-process-signals)).
 
 ## MCP configuration
 
 Pike discovers MCP servers from `mcp.json` in the configuration directory and, with Project Trust, from `.pike/mcp.json` in the workspace. `PIKE_MCP_CONFIG` selects one explicit file instead, and that file must exist when set. Print (`-p`, `--mode json`) and stdio `pike --mode host` refuse to start when a loaded `mcp.json` has malformed JSON or invalid server definitions: they write the configuration error to stderr and exit `2`, even though server connections would otherwise start in the background. A missing user or project `mcp.json` is ignored, `--no-mcp` skips loading MCP configuration, and an untrusted project's `.pike/mcp.json` is not read. A configured server failing to connect after a valid load does not stop startup.
+
+When Pike stops local stdio MCP servers, it closes their input in parallel. A server has 500 ms to exit before Pike sends `SIGTERM` to its process group. Pike sends `SIGKILL` after another 2 s if needed. These fixed limits apply separately from the connection timeout. Several unresponsive servers share the same shutdown window (L6 Q113, L4 Q229).
 
 ## Limit inference request time
 

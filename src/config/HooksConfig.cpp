@@ -1,9 +1,9 @@
 #include "pike/config/HooksConfig.hpp"
 
 #include "pike/config/AgentPaths.hpp"
+#include "pike/config/ToolNames.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
-#include "pike/support/Regex.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
@@ -38,8 +38,6 @@ std::string_view HookErrorPolicyName(HookErrorPolicy policy) noexcept {
       return "warn";
     case HookErrorPolicy::kDeny:
       return "deny";
-    case HookErrorPolicy::kIgnore:
-      return "ignore";
   }
   return "warn";
 }
@@ -48,21 +46,12 @@ std::optional<HookErrorPolicy> ParseHookErrorPolicy(
     std::string_view value) noexcept {
   if (value == "warn") return HookErrorPolicy::kWarn;
   if (value == "deny") return HookErrorPolicy::kDeny;
-  if (value == "ignore") return HookErrorPolicy::kIgnore;
   return std::nullopt;
 }
 
 namespace hooks_cfg_detail {
 
 constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
-
-// Character set allowed for tier-2 exact literal alternation.
-bool IsExactAlternationChars(std::string_view pattern) noexcept {
-  return std::ranges::all_of(pattern, [](char ch) {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-           (ch >= '0' && ch <= '9') || ch == '_' || ch == '|';
-  });
-}
 
 std::vector<std::string> SplitAlternation(std::string_view pattern) {
   std::vector<std::string> literals;
@@ -82,12 +71,8 @@ std::vector<std::string> SplitAlternation(std::string_view pattern) {
 }  // namespace hooks_cfg_detail
 
 struct HookMatcher::Impl {
-  enum class Tier : std::uint8_t { kExact = 0, kRegex };
-
-  Tier tier{Tier::kExact};
   std::string pattern{};
   std::vector<std::string> literals{};
-  std::optional<pike::Regex> regex{};
 };
 
 HookMatcher::HookMatcher(std::shared_ptr<const Impl> impl) noexcept
@@ -99,41 +84,44 @@ pike::Result<HookMatcher> HookMatcher::Compile(std::string_view pattern) {
   }
   auto impl = std::make_shared<Impl>();
   impl->pattern = std::string{pattern};
-  if (hooks_cfg_detail::IsExactAlternationChars(pattern)) {
-    impl->tier = Impl::Tier::kExact;
-    impl->literals = hooks_cfg_detail::SplitAlternation(pattern);
-  } else {
-    impl->tier = Impl::Tier::kRegex;
-    auto compiled = pike::Regex::Compile(pattern, {});
-    if (!compiled.has_value()) {
-      return pike::Fail(compiled.error().code, compiled.error().message);
+  impl->literals = hooks_cfg_detail::SplitAlternation(pattern);
+  for (const auto& name : impl->literals) {
+    const bool group =
+        name == "mcp__*" ||
+        (name.starts_with("mcp__") && name.ends_with("__*") && name.size() > 8);
+    const auto literal =
+        std::string_view{name}.substr(0, name.size() - (group ? 1 : 0));
+    if (literal.empty() || !std::ranges::all_of(literal, [](char ch) {
+          return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                 (ch >= '0' && ch <= '9') || ch == '_';
+        })) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "invalid hook matcher: " + name);
     }
-    impl->regex.emplace(std::move(*compiled));
   }
   return HookMatcher{std::move(impl)};
 }
 
-bool HookMatcher::Matches(std::string_view value) const noexcept {
+bool HookMatcher::Matches(std::string_view value,
+                          std::string_view service) const noexcept {
   if (!impl_) {
     return true;
   }
-  if (impl_->tier == Impl::Tier::kExact) {
-    for (const std::string& lit : impl_->literals) {
-      if (lit == value) {
-        return true;
-      }
-    }
-    return false;
-  }
-  return impl_->regex.has_value() && impl_->regex->IsMatch(value);
+  return std::ranges::any_of(
+      impl_->literals, [value, service](const auto& name) {
+        if (name == value) return true;
+        if (service.empty()) return false;
+        if (name == "mcp__*") return true;
+        return name.starts_with("mcp__") && name.ends_with("__*") &&
+               std::string_view{name}.substr(5, name.size() - 8) == service;
+      });
 }
 
 bool HookMatcher::operator==(const HookMatcher& other) const noexcept {
   if (!impl_ || !other.impl_) {
     return !impl_ && !other.impl_;
   }
-  return impl_->tier == other.impl_->tier &&
-         impl_->pattern == other.impl_->pattern;
+  return impl_->pattern == other.impl_->pattern;
 }
 
 namespace hooks_cfg_detail {
@@ -164,67 +152,97 @@ std::string BasenameOf(const std::string& path) {
 }
 
 struct HooksFileLoad {
-  bool valid{false};
   HooksConfig config{};
   std::optional<std::uint64_t> max_stop_continuations{};
 };
 
-pike::Result<HooksFileLoad> RejectFile(bool fail_fast, pike::ErrorCode code,
-                                       const std::string& path,
-                                       const std::string& detail,
-                                       std::vector<ResourceDiagnostic>& diags) {
-  if (fail_fast) {
-    return pike::Fail(code, "hooks config file '" + path + "': " + detail);
-  }
-  AddHookDiag(diags, DiagnosticSeverity::kError, path, detail);
-  return HooksFileLoad{};
-}
-
-struct EntryDecodeResult {
-  bool keep{false};
-  HookDefinition def{};
-};
-
-pike::Result<EntryDecodeResult> RejectEntry(
-    bool fail_fast, const std::string& path, const std::string& label,
-    const std::string& detail, std::vector<ResourceDiagnostic>& diags) {
-  if (fail_fast) {
-    return pike::Fail(
-        pike::ErrorCode::kInvalidArgument,
-        "invalid hook entry in '" + path + "' (" + label + "): " + detail);
-  }
-  AddHookDiag(diags, DiagnosticSeverity::kWarning, path,
-              "skipping invalid hook entry " + label + ": " + detail);
-  return EntryDecodeResult{};
-}
-
-pike::Result<EntryDecodeResult> DecodeAndNormalizeEntry(
+pike::Result<HookDefinition> DecodeAndNormalizeEntry(
     pike::json::View elem, const HookEventSlot& slot, const std::string& path,
-    HookSource source, std::size_t index, bool fail_fast,
-    std::vector<ResourceDiagnostic>& diags) {
+    HookSource source, std::size_t index,
+    std::span<const std::string> registered) {
+  const auto reject = [&](const std::string& detail) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "invalid hook entry in '" + path + "' (" +
+                          std::string{slot.name} + "[" + std::to_string(index) +
+                          "]): " + detail);
+  };
   HookDefinition def{};
   def.timeout_ms = slot.default_timeout_ms;
   def.source = source;
   def.source_path = path;
-  const std::string label =
-      std::string{slot.name} + "[" + std::to_string(index) + "]";
-
+  if (auto unique = elem.RejectDuplicateKeys(); !unique)
+    return reject(unique.error().message);
+  for (auto key : {"sandbox", "env"}) {
+    if (auto object = elem.Find(key); object) {
+      if (auto unique = object.RejectDuplicateKeys(); !unique)
+        return reject(unique.error().message);
+    }
+  }
   const pike::Status st = pike::json::FromJson(
       elem, def,
       {.unknown_keys = pike::json::UnknownKeyPolicy::kReject,
        .invalid_fields = pike::json::InvalidFieldPolicy::kFail});
   if (!st.has_value()) {
-    return RejectEntry(fail_fast, path, label, st.error().message, diags);
+    return reject(st.error().message);
   }
   if (def.command.empty() || def.command[0].empty()) {
-    return RejectEntry(
-        fail_fast, path, label,
-        "command must be a non-empty string array with non-empty command[0]",
-        diags);
+    return reject(
+        "command must be a non-empty string array with non-empty command[0]");
   }
-  auto matcher = HookMatcher::Compile(def.matcher);
+  if (std::ranges::any_of(def.command,
+                          [](const auto& arg) { return arg.contains('\0'); })) {
+    return reject("command contains NUL");
+  }
+  if (def.name.size() > 128 || def.env.size() > 128)
+    return reject("Hook name or environment exceeds its limit");
+  std::size_t bytes = 0;
+  for (const auto& arg : def.command) bytes += arg.size() + 1;
+  for (const auto& [key, value] : def.env) {
+    bytes += key.size() + value.size() + 2;
+    if (key.empty() || key.contains('=') || key.contains('\0') ||
+        value.contains('\0') || key.starts_with("PIKE_")) {
+      return reject("invalid or reserved Hook environment variable");
+    }
+  }
+  if (bytes > std::size_t{128} * 1024U || def.command[0].size() > 4096)
+    return reject("Hook command or environment exceeds its limit");
+  if (def.sandbox && std::ranges::any_of(def.sandbox->writable_paths,
+                                         [](const auto& path_value) {
+                                           return path_value.empty() ||
+                                                  path_value.size() > 4096 ||
+                                                  path_value.contains('\0');
+                                         })) {
+    return reject("invalid sandbox writable path");
+  }
+  if (elem.Contains("match") && slot.name != "pre_tool_use" &&
+      slot.name != "post_tool_use") {
+    return reject("match is only available on tool events");
+  }
+  std::string pattern;
+  for (const auto& name : def.match) {
+    if (name == "*" && def.match.size() > 1)
+      return reject("all tools cannot be combined with other names");
+    if (name.starts_with("mcp__") && name != "mcp__*") {
+      const auto suffix = std::string_view{name}.substr(5);
+      const auto separator = suffix.find("__");
+      if (separator == std::string_view::npos || separator == 0 ||
+          separator + 2 == suffix.size()) {
+        return reject("invalid MCP Hook selection: " + name);
+      }
+    }
+    if (name.empty() || name.contains('|'))
+      return reject("expected an exact name or whole group");
+    if (name != "*" && !std::ranges::contains(tool_names::kKnown, name) &&
+        !std::ranges::contains(registered, name) &&
+        !name.starts_with("mcp__")) {
+      return reject("unknown Hook tool: " + name);
+    }
+    if (!pattern.empty()) pattern += '|';
+    pattern += name;
+  }
+  auto matcher = HookMatcher::Compile(pattern);
   if (!matcher.has_value()) {
-    return RejectEntry(fail_fast, path, label, matcher.error().message, diags);
+    return reject(matcher.error().message);
   }
 
   const std::string file_dir =
@@ -233,18 +251,20 @@ pike::Result<EntryDecodeResult> DecodeAndNormalizeEntry(
   if (def.name.empty()) {
     def.name = BasenameOf(def.command[0]);
   }
+  if (def.name.size() > 128) return reject("Hook name exceeds 128 bytes");
   def.compiled_matcher = std::move(*matcher);
 
-  if (!slot.allow_deny_on_error && def.on_error == HookErrorPolicy::kDeny) {
-    AddHookDiag(
-        diags, DiagnosticSeverity::kWarning, path,
-        "hook '" + def.name + "' on " + std::string{slot.name} +
-            " specifies on_error 'deny', which is not supported on this "
-            "event; downgraded to 'warn'");
-    def.on_error = HookErrorPolicy::kWarn;
+  const bool advisory = def.is_async || !slot.allow_deny_on_error;
+  if (elem.Contains("on_error") &&
+      (def.is_async ||
+       (slot.name != "user_prompt_submit" && slot.name != "stop"))) {
+    return reject(
+        "on_error is only available for synchronous prompt and stop checks");
   }
-
-  return EntryDecodeResult{.keep = true, .def = std::move(def)};
+  if (!elem.Contains("on_error")) {
+    def.on_error = advisory ? HookErrorPolicy::kWarn : HookErrorPolicy::kDeny;
+  }
+  return def;
 }
 
 pike::Result<std::optional<std::uint64_t>> DecodeMaxStopContinuations(
@@ -254,55 +274,36 @@ pike::Result<std::optional<std::uint64_t>> DecodeMaxStopContinuations(
     return std::optional<std::uint64_t>{};
   }
   const auto value = ms.AsUint64();
-  if (!value.has_value()) {
+  if (!value.has_value() || *value > 32) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "max_stop_continuations must be a non-negative integer "
-                      "(0 = unlimited)");
+                      "max_stop_continuations must be between 0 and 32");
   }
   return value;
 }
 
-pike::Result<std::optional<HookSandboxConfig>> DecodeTopLevelSandbox(
-    pike::json::View root) {
-  const pike::json::View sandbox_view = root.Find("sandbox");
-  if (!sandbox_view) {
-    return std::optional<HookSandboxConfig>{};
-  }
-  HookSandboxConfig sandbox{};
-  const pike::Status st = pike::json::FromJson(
-      sandbox_view, sandbox,
-      {.unknown_keys = pike::json::UnknownKeyPolicy::kReject,
-       .invalid_fields = pike::json::InvalidFieldPolicy::kFail});
-  if (!st.has_value()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "invalid top-level 'sandbox': " + st.error().message);
-  }
-  return sandbox;
-}
-
-// Loads one hooks.json file. In `fail_fast` mode any missing/unreadable or
-// invalid file/entry returns an error immediately. Otherwise returns a
-// non-`valid` `HooksFileLoad` for missing or file-invalid files after recording
-// diagnostics, skipping only invalid entries within a valid file.
 pike::Result<HooksFileLoad> ReadHooksFile(
-    const std::string& path, HookSource source, bool fail_fast,
-    std::vector<ResourceDiagnostic>& diags) {
+    const std::string& path, HookSource source,
+    std::span<const std::string> registered) {
+  const auto reject = [&](pike::ErrorCode code, const std::string& detail) {
+    return pike::Fail(code, "hooks config file '" + path + "': " + detail);
+  };
+  if (path.size() > 4096 || path.contains('\0'))
+    return reject(pike::ErrorCode::kInvalidArgument,
+                  "invalid Hook config path");
   std::error_code ec;
-  const bool exists = std::filesystem::exists(std::filesystem::path{path}, ec);
-  if (!exists || ec) {
-    if (fail_fast) {
-      return RejectFile(true, pike::ErrorCode::kNotFound, path,
-                        "file not found or unreadable", diags);
-    }
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (status.type() == std::filesystem::file_type::not_found &&
+      source != HookSource::kExplicit) {
     return HooksFileLoad{};
   }
-
-  auto raw = pike::ReadFileToString(path);
-  if (!raw.has_value()) {
-    return RejectFile(fail_fast, pike::ErrorCode::kNotFound, path,
-                      "failed to read hooks file: " + raw.error().message,
-                      diags);
+  if (ec || !std::filesystem::is_regular_file(path, ec)) {
+    return reject(status.type() == std::filesystem::file_type::not_found
+                      ? pike::ErrorCode::kNotFound
+                      : pike::ErrorCode::kIoError,
+                  "file not found, unreadable or not a regular file");
   }
+  auto raw = pike::ReadFileToString(path, 1U << 20);
+  if (!raw) return reject(raw.error().code, raw.error().message);
   std::string text = std::move(*raw);
   if (text.starts_with(kUtf8Bom)) {
     text.erase(0, kUtf8Bom.size());
@@ -310,84 +311,84 @@ pike::Result<HooksFileLoad> ReadHooksFile(
 
   auto doc = pike::json::ParseDoc(text);
   if (!doc.has_value()) {
-    return RejectFile(fail_fast, pike::ErrorCode::kParseError, path,
-                      "failed to parse hooks JSON: " + doc.error().message,
-                      diags);
+    return reject(pike::ErrorCode::kParseError, doc.error().message);
   }
-  const pike::json::View root = doc->Root();
-  if (!root.IsObject()) {
-    return RejectFile(fail_fast, pike::ErrorCode::kInvalidArgument, path,
-                      "expected a top-level JSON object", diags);
-  }
-
+  const auto root = doc->Root();
+  if (!root.IsObject())
+    return reject(pike::ErrorCode::kInvalidArgument,
+                  "expected a top-level JSON object");
   auto ms_res = DecodeMaxStopContinuations(root);
-  if (!ms_res.has_value()) {
-    const std::string detail = ms_res.error().message;
-    return RejectFile(fail_fast, pike::ErrorCode::kInvalidArgument, path,
-                      detail, diags);
-  }
-  auto sandbox_res = DecodeTopLevelSandbox(root);
-  if (!sandbox_res.has_value()) {
-    const std::string detail = sandbox_res.error().message;
-    return RejectFile(fail_fast, pike::ErrorCode::kInvalidArgument, path,
-                      detail, diags);
-  }
-
-  pike::json::View events_view = root;
-  const pike::json::View hooks_obj = root.Find("hooks");
-  if (hooks_obj) {
-    if (!hooks_obj.IsObject()) {
-      return RejectFile(fail_fast, pike::ErrorCode::kInvalidArgument, path,
-                        "'hooks' must be a JSON object", diags);
+  if (!ms_res) return reject(ms_res.error().code, ms_res.error().message);
+  const auto hooks_obj = root.Find("hooks");
+  const auto events_view = hooks_obj;
+  if (hooks_obj && !events_view.IsObject())
+    return reject(pike::ErrorCode::kInvalidArgument,
+                  "'hooks' must be an object");
+  if (auto unique = root.RejectDuplicateKeys(); !unique)
+    return reject(unique.error().code, unique.error().message);
+  for (auto it = root.ObjectIter(); it.Next();) {
+    const auto key = it.Key();
+    if (key != "max_stop_continuations" && key != "hooks") {
+      return reject(pike::ErrorCode::kInvalidArgument,
+                    "unknown field '" + std::string{key} + "'");
     }
-    events_view = hooks_obj;
   }
-
+  if (hooks_obj) {
+    if (auto unique = events_view.RejectDuplicateKeys(); !unique)
+      return reject(unique.error().code, unique.error().message);
+    for (auto it = events_view.ObjectIter(); it.Next();) {
+      if (!FindHookEventSlot(it.Key()))
+        return reject(pike::ErrorCode::kInvalidArgument,
+                      "unknown hook event '" + std::string{it.Key()} + "'");
+    }
+  }
   HooksFileLoad out{};
   out.config.max_stop_continuations = 3;
   for (const auto& slot : HookEventSlots()) {
+    if (!events_view) break;
     const pike::json::View arr = events_view.Find(slot.name);
     if (!arr) {
       continue;
     }
-    if (!arr.IsArray()) {
-      return RejectFile(
-          fail_fast, pike::ErrorCode::kInvalidArgument, path,
-          "hook event '" + std::string{slot.name} + "' must be an array",
-          diags);
+    if (!arr.IsArray() || arr.Size() > 64) {
+      return reject(pike::ErrorCode::kInvalidArgument,
+                    "hook event '" + std::string{slot.name} +
+                        "' must be an array of at most 64 entries");
     }
     auto& dest = out.config.*(slot.member);
     for (std::size_t i = 0; i < arr.Size(); ++i) {
-      auto item = DecodeAndNormalizeEntry(arr.At(i), slot, path, source, i,
-                                          fail_fast, diags);
-      if (!item.has_value()) {
-        return std::unexpected(std::move(item).error());
-      }
-      if (item->keep) {
-        dest.push_back(std::move(item->def));
-      }
+      PIKE_ASSIGN_OR_RETURN(
+          auto def, DecodeAndNormalizeEntry(arr.At(i), slot, path, source, i,
+                                            registered));
+      dest.push_back(std::move(def));
     }
   }
-
   out.max_stop_continuations = std::move(*ms_res);
-  out.config.sandbox = std::move(*sandbox_res);
-  out.valid = true;
   return out;
 }
 
-void MergeHooksFile(HooksConfig& dst, HooksFileLoad src) {
+pike::Status MergeHooksFile(HooksConfig& dst, HooksFileLoad src,
+                            HookSource source) {
+  std::size_t total = 0;
   for (const auto& slot : HookEventSlots()) {
     auto& from = src.config.*(slot.member);
     auto& to = dst.*(slot.member);
+    total += from.size() + to.size();
+    if (total > 128 || from.size() + to.size() > 64) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "too many Hook definitions");
+    }
     to.insert(to.end(), std::make_move_iterator(from.begin()),
               std::make_move_iterator(from.end()));
   }
   if (src.max_stop_continuations.has_value()) {
-    dst.max_stop_continuations = *src.max_stop_continuations;
+    const auto limit = *src.max_stop_continuations;
+    dst.max_stop_continuations =
+        source == HookSource::kProject
+            ? std::min(dst.max_stop_continuations, limit)
+            : limit;
   }
-  if (src.config.sandbox.has_value()) {
-    dst.sandbox = std::move(src.config.sandbox);
-  }
+  return pike::Ok();
 }
 
 }  // namespace hooks_cfg_detail
@@ -410,85 +411,53 @@ const HookEventSlot* FindHookEventSlot(std::string_view name) noexcept {
   return nullptr;
 }
 
-HookSandboxConfig EffectiveHookSandbox(
-    const HookDefinition& def,
-    const std::optional<HookSandboxConfig>& top_default) {
-  if (def.sandbox.has_value()) {
-    return *def.sandbox;
-  }
-  if (top_default.has_value()) {
-    return *top_default;
-  }
-  return HookSandboxConfig{};
-}
-
 pike::Result<LoadedHooksConfig> LoadHooksConfig(
     const LoadHooksConfigOptions& options) {
   LoadedHooksConfig out{};
+  if (options.no_hooks && !options.explicit_path.empty()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "--hooks cannot be combined with --no-hooks");
+  }
   if (options.no_hooks) {
     return out;
   }
 
   const std::string cwd = ResolvePath(options.cwd);
-  std::string config_dir;
-  if (!options.config_dir.empty()) {
-    config_dir = ResolvePath(options.config_dir);
-  } else if (auto cfg_dir = ResolveConfigDir({}); cfg_dir.has_value()) {
-    config_dir = std::move(*cfg_dir);
-  } else {
-    hooks_cfg_detail::AddHookDiag(
-        out.diagnostics, DiagnosticSeverity::kWarning, "",
-        "failed to resolve config directory for hooks.json: " +
-            cfg_dir.error().message);
-  }
-
+  const auto merge = [&](const std::string& path,
+                         HookSource source) -> pike::Status {
+    PIKE_ASSIGN_OR_RETURN(auto file,
+                          hooks_cfg_detail::ReadHooksFile(
+                              path, source, options.registered_tool_names));
+    return hooks_cfg_detail::MergeHooksFile(out.config, std::move(file),
+                                            source);
+  };
   if (!options.explicit_path.empty()) {
-    const std::string explicit_path = ResolvePath(options.explicit_path, cwd);
-    PIKE_ASSIGN_OR_RETURN(auto file, hooks_cfg_detail::ReadHooksFile(
-                                         explicit_path, HookSource::kExplicit,
-                                         true, out.diagnostics));
-    if (file.valid) {
-      hooks_cfg_detail::MergeHooksFile(out.config, std::move(file));
-    }
+    PIKE_TRY(
+        merge(ResolvePath(options.explicit_path, cwd), HookSource::kExplicit));
     return out;
   }
-
-  if (!config_dir.empty()) {
-    const std::string user_path = UserHooksConfigPath(config_dir);
-    PIKE_ASSIGN_OR_RETURN(auto user_file, hooks_cfg_detail::ReadHooksFile(
-                                              user_path, HookSource::kUser,
-                                              false, out.diagnostics));
-    if (user_file.valid) {
-      hooks_cfg_detail::MergeHooksFile(out.config, std::move(user_file));
-    }
+  std::string user_path;
+  if (auto config_dir = ResolveConfigDir(options.config_dir); config_dir) {
+    user_path = UserHooksConfigPath(*config_dir);
+    PIKE_TRY(merge(user_path, HookSource::kUser));
+  } else if (config_dir.error().code != pike::ErrorCode::kNotFound) {
+    return std::unexpected(config_dir.error());
   }
-
   const std::string project_path = ProjectHooksConfigPath(cwd);
-  const std::string user_path =
-      config_dir.empty() ? std::string{} : UserHooksConfigPath(config_dir);
   if (project_path != user_path) {
-    std::error_code ec;
-    const bool proj_exists =
-        std::filesystem::exists(std::filesystem::path{project_path}, ec) && !ec;
-    if (proj_exists) {
-      if (!options.project_trusted) {
+    if (options.project_trusted) {
+      PIKE_TRY(merge(project_path, HookSource::kProject));
+    } else {
+      std::error_code ec;
+      if (std::filesystem::exists(project_path, ec)) {
         hooks_cfg_detail::AddHookDiag(
             out.diagnostics, DiagnosticSeverity::kWarning, project_path,
             "skipped project hooks.json because project is not trusted "
             "(Project Trust not granted): " +
                 project_path);
-      } else {
-        PIKE_ASSIGN_OR_RETURN(
-            auto proj_file,
-            hooks_cfg_detail::ReadHooksFile(project_path, HookSource::kProject,
-                                            false, out.diagnostics));
-        if (proj_file.valid) {
-          hooks_cfg_detail::MergeHooksFile(out.config, std::move(proj_file));
-        }
       }
     }
   }
-
   return out;
 }
 
@@ -501,13 +470,13 @@ pike::Status JsonValueCodec<pike::config::HookErrorPolicy>::Decode(
   const auto s = val.AsString();
   if (!s.has_value()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "on_error must be one of 'warn', 'deny', or 'ignore'");
+                      "on_error must be one of 'warn' or 'deny'");
   }
   const auto parsed = pike::config::ParseHookErrorPolicy(*s);
   if (!parsed.has_value()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "invalid on_error value '" + std::string{*s} +
-                          "' (expected 'warn', 'deny', or 'ignore')");
+                          "' (expected 'warn' or 'deny')");
   }
   out = *parsed;
   return pike::Ok();
@@ -525,7 +494,6 @@ void JsonValueCodec<pike::config::HookErrorPolicy>::WriteSchema(
   writer.BeginArray("enum");
   writer.Elem("warn");
   writer.Elem("deny");
-  writer.Elem("ignore");
   writer.EndArray();
   writer.EndObject();
 }
