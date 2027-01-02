@@ -52,8 +52,8 @@ constexpr std::string_view kHelpText =
     "--no-approve] [--redirect-url <url>] [--timeout <seconds>]\n"
     "  pike mcp logout <name> [-l | --local | --project] [--approve | "
     "--no-approve]\n\n"
-    "HTTP 401 reports auth_required. Run pike mcp login <name> to start "
-    "OAuth sign-in.\n\n"
+    "HTTP 401 reports auth_required. For OAuth, add an oauth block to "
+    "mcp.json and run pike mcp login <name>.\n\n"
     "Options:\n"
     "  -l, --local, --project              Use ./.pike/mcp.json "
     "(default: user config-dir)\n"
@@ -870,13 +870,14 @@ int CmdLogin(std::span<const std::string_view> args, std::string_view cwd,
     return 1;
   }
 
+  if (!found->http.oauth) {
+    EmitErr("Error: MCP login requires an oauth block in mcp.json", err);
+    return 1;
+  }
   const auto timeout_ms = parsed->timeout_sec
                               ? detail::SecondsToMs(*parsed->timeout_sec)
                               : std::chrono::milliseconds{300000};
   auto http_cfg = found->http;
-  if (!http_cfg.oauth.has_value()) {
-    http_cfg.oauth.emplace();
-  }
   if (parsed->redirect_url.has_value()) {
     http_cfg.oauth->callback_url = *parsed->redirect_url;
     http_cfg.oauth->callback_port.reset();

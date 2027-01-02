@@ -1470,13 +1470,11 @@ struct McpHost::Impl {
       return std::move(started.op);
     }
     PIKE_ASSIGN_OR_RETURN(pike::HttpClient * http, EnsureHttpClient(loop));
-    const bool allow_host_refresh =
-        entry.def.scope == McpConfigScope::kExplicit &&
-        !entry.def.http.oauth.has_value() && static_cast<bool>(on_auth_refresh);
-    McpAuthRefreshCallback refresh_hook =
-        allow_host_refresh ? on_auth_refresh : McpAuthRefreshCallback{};
+    McpAuthRefreshCallback refresh_hook;
     McpHeadersUpdatedCallback on_hdrs;
-    if (allow_host_refresh) {
+    if (entry.def.scope == McpConfigScope::kExplicit && !entry.def.http.oauth &&
+        on_auth_refresh) {
+      refresh_hook = on_auth_refresh;
       on_hdrs = [weak, entry_ptr](auto headers) {
         if (Impl* self = weak.Get();
             self != nullptr && self->ContainsEntry(entry_ptr)) {
@@ -1484,15 +1482,15 @@ struct McpHost::Impl {
         }
       };
     }
-    McpOAuthInteraction interaction;
+    McpOAuthAuthorization authorization;
     if (on_oauth) {
-      interaction.presenter = [server_name = entry.def.http.name,
-                               cb = on_oauth](std::string_view url) {
+      authorization.presenter = [server_name = entry.def.http.name,
+                                 cb = on_oauth](std::string_view url) {
         cb(server_name, url);
       };
     }
     auto started = StartMcpHttpClient(
-        loop, *http, entry.def.http, std::move(interaction),
+        loop, *http, entry.def.http, std::move(authorization),
         std::move(on_started), on_elicitation, std::move(refresh_hook),
         std::move(on_hdrs), std::move(roots), std::move(on_notif));
     if (Impl* self = weak.Get();
@@ -2257,11 +2255,15 @@ pike::AsyncOp McpHost::StartAuthenticateHttpServer(
     std::move_only_function<void(Status)> on_complete,
     std::function<void(std::string_view)> authorization_presenter,
     McpOAuthRedirectUrlProvider redirect_url_provider) {
+  if (!config.oauth) {
+    return detail::CompleteNow<Status>(
+        loop, on_complete,
+        Fail(ErrorCode::kInvalidArgument, "MCP login requires an oauth block"));
+  }
   auto run =
       [](pike::EventLoop& lp, pike::HttpClient& tr, McpHttpServerConfig cfg,
          std::function<void(std::string_view)> presenter,
          McpOAuthRedirectUrlProvider url_provider) -> pike::Task<Status> {
-    if (!cfg.oauth) cfg.oauth.emplace();
     std::unique_ptr<McpToolSource> client;
     auto res = co_await pike::AwaitAsyncOp<McpResult<void>>(
         [&lp, &tr, &client, cfg = std::move(cfg),

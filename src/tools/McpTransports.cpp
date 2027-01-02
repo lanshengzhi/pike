@@ -36,14 +36,6 @@ constexpr std::chrono::milliseconds kMaxGetReconnectDelay{30000};
 constexpr std::size_t kMaxGetReconnectRetries = 5;
 constexpr std::chrono::seconds kMaxSseFinalization{5};
 
-bool HasStaticAuthorizationHeader(
-    const std::vector<std::pair<std::string, std::string>>& headers) noexcept {
-  return std::ranges::any_of(headers, [](const auto& kv) {
-    return pike::EqualsIgnoreCaseAscii(kv.first, "Authorization") &&
-           !kv.second.empty();
-  });
-}
-
 bool ValidEventId(const McpSseParser::Event& event) {
   if (!event.id) return true;
   return event.id->size() <= 1024U &&
@@ -572,7 +564,7 @@ class McpStdioClient final : public McpToolSource {
 class McpHttpClient final : public McpToolSource {
  public:
   McpHttpClient(pike::EventLoop& loop, pike::HttpClient& transport,
-                McpOAuthInteraction interaction,
+                McpOAuthAuthorization authorization,
                 McpElicitationHandler on_elicitation = {},
                 McpAuthRefreshCallback on_auth_refresh = {},
                 McpHeadersUpdatedCallback on_headers_updated = {},
@@ -580,7 +572,7 @@ class McpHttpClient final : public McpToolSource {
                 McpNotificationHandler on_notification = {})
       : McpToolSource(loop, McpViolationPolicy::kTolerate),
         transport_(transport),
-        interaction_(std::move(interaction)),
+        authorization_(std::move(authorization)),
         elicitation_handler_(std::move(on_elicitation)),
         notification_handler_(std::move(on_notification)),
         auth_refresh_(std::move(on_auth_refresh)),
@@ -1432,12 +1424,6 @@ class McpHttpClient final : public McpToolSource {
 
     const McpOAuthChallenge challenge =
         ParseWwwAuthenticateChallenge(www_authenticate);
-    if (failed_status == 403 &&
-        !(challenge.is_bearer_or_dpop &&
-          pike::EqualsIgnoreCaseAscii(challenge.error, "insufficient_scope"))) {
-      co_return std::unexpected(self->oauth_session_->AuthRequiredError(
-          "MCP server denied access (HTTP 403)", 403));
-    }
     if (auth_retried) {
       co_return std::unexpected(self->oauth_session_->AuthRequiredError(
           "MCP server rejected the access token after re-authentication",
@@ -1638,23 +1624,7 @@ class McpHttpClient final : public McpToolSource {
             return McpOAuthSession::StartOpen(
                 self->loop_, self->config_.name, self->config_.url,
                 *self->config_.oauth, std::move(cb),
-                self->config_.credential_store_path, self->interaction_);
-          });
-      self = owner.Get();
-      if (self == nullptr) co_return std::unexpected(TransportCancelledError());
-      if (!opened.has_value()) {
-        co_return std::unexpected(std::move(opened.error()));
-      }
-      self->oauth_session_ = std::move(*opened);
-    } else if (!self->auth_refresh_ &&
-               !HasStaticAuthorizationHeader(self->config_.headers)) {
-      auto opened = co_await pike::AwaitAsyncOp<
-          McpResult<std::unique_ptr<McpOAuthSession>>>(
-          [self](McpOAuthSession::OpenCallback cb) {
-            return McpOAuthSession::StartOpenIfStored(
-                self->loop_, self->config_.name, self->config_.url,
-                std::move(cb), self->config_.credential_store_path,
-                self->interaction_);
+                self->config_.credential_store_path, self->authorization_);
           });
       self = owner.Get();
       if (self == nullptr) co_return std::unexpected(TransportCancelledError());
@@ -1678,7 +1648,7 @@ class McpHttpClient final : public McpToolSource {
   }
 
   pike::HttpClient& transport_;
-  McpOAuthInteraction interaction_{};
+  McpOAuthAuthorization authorization_{};
   McpElicitationHandler elicitation_handler_{};
   McpNotificationHandler notification_handler_{};
   McpAuthRefreshCallback auth_refresh_{};
@@ -1721,14 +1691,14 @@ StartedMcpClient StartMcpStdioClient(
 
 StartedMcpClient StartMcpHttpClient(
     pike::EventLoop& loop, pike::HttpClient& transport,
-    McpHttpServerConfig config, McpOAuthInteraction interaction,
+    McpHttpServerConfig config, McpOAuthAuthorization authorization,
     std::move_only_function<void(McpResult<void>)> on_complete,
     McpElicitationHandler on_elicitation,
     McpAuthRefreshCallback on_auth_refresh,
     McpHeadersUpdatedCallback on_headers_updated, std::vector<McpRoot> roots,
     McpNotificationHandler on_notification) {
   auto client = std::make_unique<McpHttpClient>(
-      loop, transport, std::move(interaction), std::move(on_elicitation),
+      loop, transport, std::move(authorization), std::move(on_elicitation),
       std::move(on_auth_refresh), std::move(on_headers_updated),
       std::move(roots), std::move(on_notification));
   pike::AsyncOp op = client->Start(std::move(config), std::move(on_complete));

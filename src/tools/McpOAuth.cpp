@@ -764,7 +764,7 @@ pike::AsyncOp StartAuthCodeRace(
     pike::EventLoop& loop, LoopbackListener* listener,
     pike::EventLoop::Deadline deadline, const std::string& redirect_uri,
     const std::string& state_token,
-    const McpOAuthSession::RedirectUrlProvider& redirect_provider,
+    const McpOAuthRedirectUrlProvider& redirect_provider,
     std::move_only_function<void(Result<std::string>)> cb) {
   auto race = std::make_shared<AuthCodeRace>(loop);
   race->listener = listener;
@@ -869,13 +869,13 @@ McpOAuthChallenge ParseWwwAuthenticateChallenge(std::string_view header) {
 McpOAuthSession::McpOAuthSession(pike::EventLoop& lp, std::string srv_name,
                                  std::string srv_url, McpOAuthConfig cfg,
                                  std::string path,
-                                 McpOAuthInteraction interaction)
+                                 McpOAuthAuthorization authorization)
     : loop_(lp),
       server_name_(std::move(srv_name)),
       server_url_(std::move(srv_url)),
       config_(std::move(cfg)),
       store_path_(std::move(path)),
-      interaction_(std::move(interaction)),
+      authorization_(std::move(authorization)),
       http_(pike::HttpClient::CreateUntraced(lp)),
       auth_endpoint_(config_.authorization_endpoint),
       token_endpoint_(config_.token_endpoint),
@@ -1589,14 +1589,10 @@ pike::Task<McpResult<void>> McpOAuthSession::RunAuthorizeInteractive(
   McpOAuthSession* self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
 
-  const AuthorizationPresenter presenter = self->interaction_.presenter;
-  const RedirectUrlProvider redirect_provider =
-      self->interaction_.redirect_provider;
-  if (!presenter && !redirect_provider) {
-    co_return std::unexpected(
-        self->AuthRequired("MCP server requires OAuth sign-in", 401));
-  }
+  const auto presenter = self->authorization_.presenter;
+  const auto redirect_provider = self->authorization_.redirect_provider;
   if (!is_step_up) {
+    self->authorized_once_ = true;
     auto disc = co_await EnsureDiscovered(owner, server,
                                           challenge.resource_metadata_url);
     self = owner.Get();
@@ -1711,11 +1707,25 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRecoverFromChallenge(
   McpOAuthSession* self = owner.Get();
   if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
 
+  const bool can_login = self->authorization_.explicit_login &&
+                         !self->authorized_once_ &&
+                         (self->authorization_.presenter ||
+                          self->authorization_.redirect_provider);
   if (http_status == 403) {
+    if (!challenge.is_bearer_or_dpop ||
+        !pike::EqualsIgnoreCaseAscii(challenge.error, "insufficient_scope")) {
+      co_return std::unexpected(
+          self->AuthRequired("MCP server denied access (HTTP 403)", 403));
+    }
+    if (can_login) {
+      co_return co_await RunAuthorizeInteractive(owner, server,
+                                                 std::move(challenge), false);
+    }
     // An authorized scope upgrade can reuse a saved sign-in. The challenge
     // cannot select new endpoints or start registration.
     auto& cred = self->credential_;
-    if (self->interaction_.presenter && cred && !cred->client_id.empty() &&
+    if (!self->authorization_.explicit_login &&
+        self->authorization_.presenter && cred && !cred->client_id.empty() &&
         !cred->authorization_endpoint.empty() &&
         !cred->token_endpoint.empty() &&
         cred->authorization_endpoint == self->auth_endpoint_ &&
@@ -1740,12 +1750,11 @@ pike::Task<McpResult<void>> McpOAuthSession::RunRecoverFromChallenge(
     if (refreshed.has_value()) co_return McpResult<void>{};
     self = owner.Get();
     if (self == nullptr) co_return std::unexpected(OAuthCancelled(server));
-    if (!self->interaction_.explicit_login ||
-        refreshed.error().kind != McpErrorKind::kAuthRequired) {
+    if (!can_login || refreshed.error().kind != McpErrorKind::kAuthRequired) {
       co_return std::unexpected(std::move(refreshed.error()));
     }
   }
-  if (!self->interaction_.explicit_login) {
+  if (!can_login) {
     co_return std::unexpected(
         self->AuthRequired("MCP server requires OAuth sign-in", 401));
   }
@@ -1773,7 +1782,7 @@ pike::Task<McpResult<std::string>> McpOAuthSession::RunPrepareBearer(
 pike::AsyncOp McpOAuthSession::StartOpen(
     pike::EventLoop& loop, std::string server_name, std::string server_url,
     McpOAuthConfig config, OpenCallback on_complete,
-    std::string credential_store_path, McpOAuthInteraction interaction) {
+    std::string credential_store_path, McpOAuthAuthorization authorization) {
   auto fail_open = [&](std::string msg) {
     return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
         loop, on_complete,
@@ -1788,7 +1797,7 @@ pike::AsyncOp McpOAuthSession::StartOpen(
 
   auto session = std::make_unique<McpOAuthSession>(
       loop, std::move(server_name), std::move(server_url), std::move(config),
-      std::move(*path), std::move(interaction));
+      std::move(*path), std::move(authorization));
   for (McpOAuthCredential& e : *stored) {
     if (e.server_url == session->server_url_) {
       session->SeedFromCredential(e);
@@ -1810,7 +1819,7 @@ pike::AsyncOp McpOAuthSession::StartOpen(
         (void)co_await pike::Sleep(lp, pike::EventLoop::Milliseconds{0});
         if (!refreshed.has_value()) {
           if (refreshed.error().kind == McpErrorKind::kAuthRequired &&
-              sess->interaction_.explicit_login) {
+              sess->authorization_.explicit_login) {
             if (sess->credential_.has_value()) {
               sess->credential_->access_token.clear();
               sess->credential_->refresh_token.clear();
@@ -1831,34 +1840,6 @@ pike::AsyncOp McpOAuthSession::StartOpen(
   }
   return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
       loop, on_complete, std::move(session));
-}
-
-pike::AsyncOp McpOAuthSession::StartOpenIfStored(
-    pike::EventLoop& loop, std::string server_name, std::string server_url,
-    OpenCallback on_complete, std::string credential_store_path,
-    McpOAuthInteraction interaction) {
-  auto path = ResolveCredentialStorePath(std::move(credential_store_path));
-  if (!path.has_value()) {
-    return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
-        loop, on_complete, std::unique_ptr<McpOAuthSession>{});
-  }
-  auto stored = ReadCredentialStore(*path);
-  if (!stored.has_value()) {
-    return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
-        loop, on_complete, std::unique_ptr<McpOAuthSession>{});
-  }
-  const auto it =
-      std::ranges::find_if(*stored, [&](const McpOAuthCredential& e) {
-        return e.server_url == server_url &&
-               (!e.access_token.empty() || !e.refresh_token.empty());
-      });
-  if (it == stored->end()) {
-    return detail::CompleteNow<McpResult<std::unique_ptr<McpOAuthSession>>>(
-        loop, on_complete, std::unique_ptr<McpOAuthSession>{});
-  }
-  return StartOpen(loop, std::move(server_name), std::move(server_url),
-                   McpOAuthConfig{}, std::move(on_complete), std::move(*path),
-                   std::move(interaction));
 }
 
 pike::AsyncOp McpOAuthSession::StartPrepareBearerHeader(

@@ -207,6 +207,25 @@ TEST_CASE("Print mode E2E: prompts, streams, errors, @files, and truncation") {
   }
 }
 
+TEST_CASE("Print mode E2E: an MCP 401 reports the need for authentication") {
+  TempDir dir;
+  EventLoop loop;
+  testing::FakeMcpHttpServer service{loop};
+  REQUIRE(service.ok());
+  service.RequireBearer("token");
+  const std::string cfg = dir.Path() + "/mcp.json";
+  WriteFile(cfg, R"({"mcp_servers":{"remote":{"type":"http","url":")" +
+                     service.McpUrl() +
+                     R"(","exposure":"direct","oauth":{}}}})");
+  const auto result =
+      RunPikeOnLoop(loop, {"-p", "--no-session", "hello"},
+                    {"PIKE_PROVIDER=mock", "PIKE_MCP_CONFIG=" + cfg,
+                     "PIKE_DATA_DIR=" + dir.Path()},
+                    dir.Path());
+  CHECK(result.exit_code == 0);
+  CheckContainsAll(result.stderr_text, {"remote", "requires authentication"});
+}
+
 TEST_CASE("Print mode E2E: tools loop, MCP stdio/HTTP+OAuth, and resources") {
   SUBCASE("multi-turn read/edit/bash loop and --tools / AI_AGENT env") {
     E2eWorkspace fx;

@@ -18,6 +18,7 @@
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/Utf8.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -32,6 +33,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -246,6 +248,16 @@ int RunPrintMode(const PrintOptions& options) {
     }
   }
 
+  std::set<std::string> reported_auth;
+  auto report_auth = [&](const auto& servers) {
+    for (const auto& server : servers) {
+      if (server.state == pike::tools::McpServerState::kNeedsAuth &&
+          reported_auth.insert(server.name).second) {
+        detail::EmitErr("MCP server '" + server.name +
+                        "' requires authentication");
+      }
+    }
+  };
   print_detail::PrintRunView current, final_view;
   pike::OpId run_done_op{0};
   [[maybe_unused]] auto sub =
@@ -260,6 +272,12 @@ int RunPrintMode(const PrintOptions& options) {
             writer->WriteLine(EncodeHostPatchEvent(*patch));
           }
         }
+        if (!json_mode) {
+          if (const auto* base =
+                  std::get_if<pike::session::ReadModelBase>(&event)) {
+            report_auth(base->mcp_servers);
+          }
+        }
         if (const auto* patch =
                 std::get_if<pike::session::ReadModelPatch>(&event)) {
           std::visit(
@@ -271,6 +289,9 @@ int RunPrintMode(const PrintOptions& options) {
                                 &p.record)) {
                       current.final_text = a->text;
                     }
+                  },
+                  [&](const pike::session::McpStateUpdated& p) {
+                    if (!json_mode) report_auth(p.servers);
                   },
                   [&](const pike::session::RunFinished& p) {
                     current.finish_reason = p.finish_reason;

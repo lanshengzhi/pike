@@ -477,7 +477,7 @@ struct McpOAuthCredential {
   }
 };
 
-struct McpOAuthInteraction {
+struct McpOAuthAuthorization {
   std::function<void(std::string_view)> presenter{};
   McpOAuthRedirectUrlProvider redirect_provider{};
   // A presenter alone does not authorize discovery on a connection.
@@ -486,8 +486,6 @@ struct McpOAuthInteraction {
 
 class McpOAuthSession {
  public:
-  using AuthorizationPresenter = std::function<void(std::string_view)>;
-  using RedirectUrlProvider = McpOAuthRedirectUrlProvider;
   using OpenCallback = std::move_only_function<void(
       McpResult<std::unique_ptr<McpOAuthSession>>)>;
   using BearerCallback = std::move_only_function<void(McpResult<std::string>)>;
@@ -495,7 +493,7 @@ class McpOAuthSession {
 
   McpOAuthSession(pike::EventLoop& loop, std::string server_name,
                   std::string server_url, McpOAuthConfig config,
-                  std::string store_path, McpOAuthInteraction interaction);
+                  std::string store_path, McpOAuthAuthorization authorization);
   ~McpOAuthSession();
   McpOAuthSession(const McpOAuthSession&) = delete;
   McpOAuthSession& operator=(const McpOAuthSession&) = delete;
@@ -505,14 +503,7 @@ class McpOAuthSession {
   [[nodiscard]] static pike::AsyncOp StartOpen(
       pike::EventLoop& loop, std::string server_name, std::string server_url,
       McpOAuthConfig config, OpenCallback on_complete,
-      std::string credential_store_path, McpOAuthInteraction interaction);
-  // Opens an OAuth session only if a stored credential already exists for
-  // `server_url`; otherwise completes with `nullptr`. Never fails when the
-  // default credential store path cannot be resolved.
-  [[nodiscard]] static pike::AsyncOp StartOpenIfStored(
-      pike::EventLoop& loop, std::string server_name, std::string server_url,
-      OpenCallback on_complete, std::string credential_store_path,
-      McpOAuthInteraction interaction);
+      std::string credential_store_path, McpOAuthAuthorization authorization);
   [[nodiscard]] pike::AsyncOp StartPrepareBearerHeader(
       BearerCallback on_complete);
   [[nodiscard]] std::string CurrentBearerHeader() const;
@@ -590,7 +581,7 @@ class McpOAuthSession {
   std::string server_name_{}, server_url_{};
   McpOAuthConfig config_{};
   std::string store_path_{};
-  McpOAuthInteraction interaction_{};
+  McpOAuthAuthorization authorization_{};
   pike::HttpClient http_;
   std::optional<McpOAuthCredential> credential_{};
   std::string auth_endpoint_{};
@@ -602,6 +593,7 @@ class McpOAuthSession {
   std::string discovered_scope_{};
   std::string registered_redirect_uri_{};
   std::vector<std::string> token_auth_methods_{};
+  bool authorized_once_{false};
   pike::LifetimeOwner<McpOAuthSession> lifetime_{this};
 };
 
@@ -621,7 +613,7 @@ using McpHeadersUpdatedCallback =
 
 [[nodiscard]] StartedMcpClient StartMcpHttpClient(
     pike::EventLoop& loop, pike::HttpClient& transport,
-    McpHttpServerConfig config, McpOAuthInteraction interaction,
+    McpHttpServerConfig config, McpOAuthAuthorization authorization,
     std::move_only_function<void(McpResult<void>)> on_complete,
     McpElicitationHandler on_elicitation = {},
     McpAuthRefreshCallback on_auth_refresh = {},

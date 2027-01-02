@@ -214,6 +214,7 @@ TEST_CASE("McpHost: an ordinary 401 cannot start OAuth discovery") {
   SUBCASE("without OAuth configuration") {}
   SUBCASE("with OAuth configuration") { def.http.oauth.emplace(); }
   SUBCASE("with a stored refresh token but no token endpoint") {
+    def.http.oauth.emplace();
     REQUIRE(testing::WriteSeededCredentialStore(def.http.credential_store_path,
                                                 def.http.url, "rejected",
                                                 "refresh", 0));
@@ -227,6 +228,35 @@ TEST_CASE("McpHost: an ordinary 401 cannot start OAuth discovery") {
   CHECK(service_requests == 1);
   CHECK(metadata_requests == 0);
   CHECK_FALSE(prompted);
+  REQUIRE(host->ServerSnapshots().size() == 1);
+  CHECK(host->ServerSnapshots()[0].state == McpServerState::kNeedsAuth);
+  host->Stop();
+}
+
+TEST_CASE("McpHost: a tool call cannot trigger OAuth discovery") {
+  ToolHarness h;
+  TempDir dir;
+  testing::LoopbackHttpServer metadata{h.loop, [](std::string_view) {
+                                         return sse::JsonResponse("{}", 404, {},
+                                                                  "Not Found");
+                                       }};
+  REQUIRE(metadata.ok());
+  FakeMcpHttpServer service{h.loop};
+  REQUIRE(service.ok());
+  auto def = MakeHttpMcpServer("remote", service.McpUrl());
+  def.http.credential_store_path = dir.Path() + "/creds.json";
+  SUBCASE("without OAuth configuration") {}
+  SUBCASE("with OAuth configuration") { def.http.oauth.emplace(); }
+  auto host = StartMcpHostSync(h.loop, h.pipeline, CfgOf({def}));
+  REQUIRE(host.has_value());
+  service.RequireBearer(
+      "new-token", 401,
+      "Bearer resource_metadata=\"" + metadata.BaseUrl() + "/metadata\"");
+  const auto result = h.Call("mcp__remote__echo", "{}", "call");
+  CHECK_FALSE(result.success);
+  CHECK(result.error.code == ErrorCode::kAuthError);
+  CHECK(service.CountRpcMethod("tools/call") == 1);
+  CHECK(metadata.TotalAcceptCount() == 0);
   REQUIRE(host->ServerSnapshots().size() == 1);
   CHECK(host->ServerSnapshots()[0].state == McpServerState::kNeedsAuth);
   host->Stop();
@@ -274,7 +304,12 @@ TEST_CASE("McpHost: HTTP SSE, paging, recovery, bearer 401, OAuth PKCE") {
     const std::string creds = dir.Path() + "/creds.json";
     FakeMcpHttpServer srv{h.loop};
     REQUIRE(srv.ok());
-    srv.RequireBearer("oauth-live-token");
+    SUBCASE("initial 401") { srv.RequireBearer("oauth-live-token"); }
+    SUBCASE("initial 403 with insufficient scope") {
+      srv.RequireBearer(
+          "oauth-live-token", 403,
+          R"(Bearer error="insufficient_scope", scope="tools.read")");
+    }
     FakeOAuthTokenServer oauth{h.loop,
                                {.access_token = "oauth-live-token",
                                 .refresh_token = "oauth-refresh-token",
@@ -1945,7 +1980,7 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("McpHost: explicit OAuth login, stored refresh, and 403 step-up") {
+TEST_CASE("McpHost: OAuth sign-in across connections") {
   ToolHarness h;
   auto http = HttpClient::Create(h.loop);
   REQUIRE(http.has_value());
@@ -1970,121 +2005,58 @@ TEST_CASE("McpHost: explicit OAuth login, stored refresh, and 403 step-up") {
     std::string dcr_body_seen;
 
     testing::LoopbackHttpServer* auth_ptr = nullptr;
-    testing::LoopbackHttpServer auth_srv{h.loop,
-                                         [&](std::string_view raw) -> testing::
-                                                                       HttpResponseScript {
-                                                                         const auto req =
-                                                                             testing::ParseRecordedRequest(
-                                                                                 raw);
-                                                                         const std::string
-                                                                             base =
-                                                                                 auth_ptr
-                                                                                     ->BaseUrl();
-                                                                         if (req.method ==
-                                                                                 "GET" &&
-                                                                             req.target ==
-                                                                                 "/.well-known/oauth-authorization-server") {
-                                                                           return sse::JsonResponse(
-                                                                               R"({"issuer":)" +
-                                                                               json::QuoteString(
-                                                                                   base) +
-                                                                               R"(,"authorization_endpoint":)" +
-                                                                               json::QuoteString(
-                                                                                   base +
-                                                                                   "/authorize") +
-                                                                               R"(,"token_endpoint":)" +
-                                                                               json::QuoteString(
-                                                                                   base +
-                                                                                   "/token") +
-                                                                               R"(,"registration_endpoint":)" +
-                                                                               json::QuoteString(
-                                                                                   base +
-                                                                                   "/register") +
-                                                                               R"(,"response_types_supported":["code"],"code_challenge_methods_supported":["S256"]})");
-                                                                         }
-                                                                         if (req.method ==
-                                                                                 "POST" &&
-                                                                             req.target ==
-                                                                                 "/register") {
-                                                                           ++dcr_calls;
-                                                                           dcr_body_seen =
-                                                                               req.body;
-                                                                           return sse::JsonResponse(
-                                                                               R"({"client_id":"dcr-id-77","client_secret":"dcr-sec-88"})",
-                                                                               201,
-                                                                               {},
-                                                                               "Created");
-                                                                         }
-                                                                         if (req.method ==
-                                                                                 "POST" &&
-                                                                             req.target ==
-                                                                                 "/token") {
-                                                                           ++token_calls;
-                                                                           const auto form =
-                                                                               testing::ParseFormBody(
-                                                                                   req.body);
-                                                                           const std::string
-                                                                               grant = testing::
-                                                                                   FormValue(
-                                                                                       form,
-                                                                                       "grant_type");
-                                                                           if (testing::FormValue(
-                                                                                   form,
-                                                                                   "client_id") !=
-                                                                                   "dcr-id-77" ||
-                                                                               testing::FormValue(
-                                                                                   form,
-                                                                                   "client_secret") !=
-                                                                                   "dcr-sec-88") {
-                                                                             return sse::JsonResponse(
-                                                                                 R"({"error":"invalid_client"})",
-                                                                                 401,
-                                                                                 {},
-                                                                                 "Unauthorized");
-                                                                           }
-                                                                           if (grant ==
-                                                                               "authorization_code") {
-                                                                             if (testing::FormValue(
-                                                                                     form,
-                                                                                     "code") !=
-                                                                                     "code-dcr" ||
-                                                                                 testing::FixturePkceS256Challenge(
-                                                                                     testing::FormValue(
-                                                                                         form,
-                                                                                         "code_verifier")) !=
-                                                                                     expected_challenge) {
-                                                                               return sse::JsonResponse(
-                                                                                   R"({"error":"invalid_grant"})",
-                                                                                   400,
-                                                                                   {},
-                                                                                   "Bad Request");
-                                                                             }
-                                                                             return sse::
-                                                                                 JsonResponse(
-                                                                                     R"({"access_token":"tok-v1","token_type":"Bearer","refresh_token":"ref-v1","expires_in":3600,"scope":"mcp.read"})");
-                                                                           }
-                                                                           if (grant ==
-                                                                                   "refresh_token" &&
-                                                                               testing::FormValue(
-                                                                                   form,
-                                                                                   "refresh_token") ==
-                                                                                   "ref-v1") {
-                                                                             return sse::
-                                                                                 JsonResponse(
-                                                                                     R"({"access_token":"tok-v2","token_type":"Bearer","refresh_token":"ref-v2","expires_in":3600})");
-                                                                           }
-                                                                           return sse::JsonResponse(
-                                                                               R"({"error":"invalid_grant"})",
-                                                                               400,
-                                                                               {},
-                                                                               "Bad Request");
-                                                                         }
-                                                                         return {
-                                                                             .status =
-                                                                                 404,
-                                                                             .status_text =
-                                                                                 "Not Found"};
-                                                                       }};
+    auto handle_auth =
+        [&](std::string_view raw) -> testing::HttpResponseScript {
+      const auto req = testing::ParseRecordedRequest(raw);
+      const std::string base = auth_ptr->BaseUrl();
+      if (req.method == "GET" &&
+          req.target == "/.well-known/oauth-authorization-server") {
+        return sse::JsonResponse(
+            R"({"issuer":)" + json::QuoteString(base) +
+            R"(,"authorization_endpoint":)" +
+            json::QuoteString(base + "/authorize") + R"(,"token_endpoint":)" +
+            json::QuoteString(base + "/token") +
+            R"(,"registration_endpoint":)" +
+            json::QuoteString(base + "/register") +
+            R"(,"response_types_supported":["code"],"code_challenge_methods_supported":["S256"]})");
+      }
+      if (req.method == "POST" && req.target == "/register") {
+        ++dcr_calls;
+        dcr_body_seen = req.body;
+        return sse::JsonResponse(
+            R"({"client_id":"dcr-id-77","client_secret":"dcr-sec-88"})", 201,
+            {}, "Created");
+      }
+      if (req.method == "POST" && req.target == "/token") {
+        ++token_calls;
+        const auto form = testing::ParseFormBody(req.body);
+        const std::string grant = testing::FormValue(form, "grant_type");
+        if (testing::FormValue(form, "client_id") != "dcr-id-77" ||
+            testing::FormValue(form, "client_secret") != "dcr-sec-88") {
+          return sse::JsonResponse(R"({"error":"invalid_client"})", 401, {},
+                                   "Unauthorized");
+        }
+        if (grant == "authorization_code") {
+          if (testing::FormValue(form, "code") != "code-dcr" ||
+              testing::FixturePkceS256Challenge(testing::FormValue(
+                  form, "code_verifier")) != expected_challenge) {
+            return sse::JsonResponse(R"({"error":"invalid_grant"})", 400, {},
+                                     "Bad Request");
+          }
+          return sse::JsonResponse(
+              R"({"access_token":"tok-v1","token_type":"Bearer","refresh_token":"ref-v1","expires_in":3600,"scope":"mcp.read"})");
+        }
+        if (grant == "refresh_token" &&
+            testing::FormValue(form, "refresh_token") == "ref-v1") {
+          return sse::JsonResponse(
+              R"({"access_token":"tok-v2","token_type":"Bearer","refresh_token":"ref-v2","expires_in":3600})");
+        }
+        return sse::JsonResponse(R"({"error":"invalid_grant"})", 400, {},
+                                 "Bad Request");
+      }
+      return {.status = 404, .status_text = "Not Found"};
+    };
+    testing::LoopbackHttpServer auth_srv{h.loop, handle_auth};
     auth_ptr = &auth_srv;
     REQUIRE(auth_srv.ok());
 
@@ -2142,6 +2114,7 @@ TEST_CASE("McpHost: explicit OAuth login, stored refresh, and 403 step-up") {
 
     McpServerDefinition def =
         MakeHttpMcpServer("auto_srv", mcp_srv.BaseUrl() + "/mcp");
+    def.http.oauth.emplace();
     def.http.credential_store_path = creds;
     LoopbackBrowser br{h.loop};
     std::string presented_scope;
@@ -2521,6 +2494,7 @@ TEST_CASE("McpHost: explicit OAuth login, stored refresh, and 403 step-up") {
 
     McpServerDefinition def =
         MakeHttpMcpServer("stepup_srv", mcp_srv.BaseUrl() + "/mcp");
+    def.http.oauth.emplace();
     def.http.credential_store_path = creds;
 
     // 1. Interactive step-up: initial login gets tools.read; calling write_op

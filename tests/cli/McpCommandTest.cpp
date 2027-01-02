@@ -163,6 +163,8 @@ TEST_CASE("McpCommand: add/list/remove/logout/login, JSON, and validation") {
   CHECK(run({"list", "--no-connect"}) == 0);
   CheckContainsAll(out,
                    {"local_http", "user_stdio", "[disabled]", "/bin/echo hi"});
+  CHECK(run({"login", "local_http", "-l"}) == 1);
+  CheckHas(err, "oauth");
   CHECK(run({"logout", "local_http", "-l"}) == 0);
   CHECK(run({"logout", "user_stdio", "-l"}) == 1);
   CHECK_FALSE(err.empty());
@@ -394,7 +396,12 @@ TEST_CASE(
   std::string settings;
   std::size_t expected_refreshes = 0;
   SUBCASE("no stored sign-in") {}
+  SUBCASE("a stored sign-in without OAuth configuration is ignored") {
+    REQUIRE(pike::testing::WriteSeededCredentialStore(
+        creds, url, "rejected", "refresh", 0, "client", oauth.TokenEndpoint()));
+  }
   SUBCASE("the stored endpoint refuses refresh") {
+    settings = R"(,"oauth":{})";
     oauth.FailWith(400, "invalid_grant");
     REQUIRE(pike::testing::WriteSeededCredentialStore(
         creds, url, "rejected", "refresh", 0, "client", oauth.TokenEndpoint()));
@@ -581,7 +588,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "McpCommand E2E: login works on bare HTTP server via OAuth discovery and "
+    "McpCommand E2E: explicit login uses OAuth discovery and "
     "DCR") {
   TempDir dir;
   const std::string cfg_dir = dir.Path() + "/cfg";
@@ -857,11 +864,12 @@ TEST_CASE(
   mcp_ptr = &mcp_srv;
   REQUIRE(mcp_srv.ok());
 
-  // Configure bare HTTP server in mcp.json (NO oauth block at all).
+  // An empty oauth block opts into discovery during explicit login.
   pike::tools::McpServerDefinition def;
   def.transport = pike::tools::McpTransport::kHttp;
   def.http.name = "bare_remote";
   def.http.url = mcp_srv.BaseUrl() + "/mcp";
+  def.http.oauth.emplace();
   REQUIRE(
       pike::tools::AddMcpServerConfig(cfg_dir + "/mcp.json", def).has_value());
 
@@ -925,8 +933,7 @@ TEST_CASE(
     CheckHas(out_buf, "Authenticated MCP server 'bare_remote'.");
   }
 
-  // 2. Subsequent `pike mcp list --json` reuses stored DCR credential without
-  //    requiring any oauth block in mcp.json.
+  // 2. Subsequent `pike mcp list --json` reuses the stored DCR credential.
   {
     pike::ProcDriver procs{loop};
     std::string out_buf, err_buf;

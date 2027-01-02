@@ -229,10 +229,12 @@ class FakeMcpHttpServer {
 
   [[nodiscard]] bool ok() const { return srv_.ok(); }
   [[nodiscard]] std::string McpUrl() const { return srv_.BaseUrl() + "/mcp"; }
-  void RequireBearer(std::string tok, int status = 401) {
+  void RequireBearer(std::string tok, int status = 401,
+                     std::string challenge = "Bearer") {
     cfg_.require_bearer = true;
     cfg_.bearer_token = std::move(tok);
     cfg_.auth_error_status = status;
+    challenge_ = std::move(challenge);
   }
   // Takes back the question the last elicitation tool asked.
   bool WithdrawQuestion() {
@@ -272,7 +274,7 @@ class FakeMcpHttpServer {
           cfg_.auth_error_status == 403 ? "Forbidden" : "Unauthorized";
       return pike::test::sse::JsonResponse(
           R"({"error":"invalid_token","error_description":"missing or invalid bearer token"})",
-          cfg_.auth_error_status, {{"WWW-Authenticate", "Bearer"}}, text);
+          cfg_.auth_error_status, {{"WWW-Authenticate", challenge_}}, text);
     }
     if (req.method == "DELETE")
       return (!cfg_.session_id.empty() &&
@@ -429,6 +431,7 @@ class FakeMcpHttpServer {
   Config cfg_{};
   LoopbackHttpServer srv_;
   std::vector<RecordedHttpRequest> reqs_{};
+  std::string challenge_{"Bearer"};
   bool advertised_elicitation_{false};
   std::uint64_t elic_seq_{0};
   std::map<std::string, std::string> pending_elicitations_{};
