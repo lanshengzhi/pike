@@ -86,7 +86,7 @@ TEST_CASE("HooksCommand: RunHooksCommand JSON, text, trust, and diagnostics") {
   SUBCASE("user before project order and full per-hook fields") {
     WriteFileWithParents(
         cdir + "/hooks.json",
-        R"({"hooks":{"pre_tool_use":[{"name":"u-hook","command":["u-guard"],"matcher":"edit","timeout_ms":1500,"on_error":"deny"}],"stop":[{"command":["u-stop"]}]}})");
+        R"({"hooks":{"pre_tool_use":[{"name":"u-hook","command":["u-guard"],"match":["edit"],"timeout_ms":1500}],"stop":[{"command":["u-stop"]}]}})");
     WriteFileWithParents(
         ws + "/.pike/hooks.json",
         R"({"max_stop_continuations":6,"hooks":{"pre_tool_use":[{"name":"p-hook","command":["./scripts/p-guard.sh","--x"]}]}})");
@@ -101,14 +101,14 @@ TEST_CASE("HooksCommand: RunHooksCommand JSON, text, trust, and diagnostics") {
     const auto doc = ParseJson(out);
     CHECK(FieldStr(doc, "project_trust_state") == "trusted");
     CHECK(doc.GetBool("project_trusted") == true);
-    CHECK(doc.GetUint64("max_stop_continuations") == 6U);
+    CHECK(doc.GetUint64("max_stop_continuations") == 3U);
 
     const auto& groups = RequireField(doc, "hooks");
     const auto& pre = RequireArray(groups, "pre_tool_use", 2);
     CHECK(FieldStr(pre[0], "name") == "u-hook");
     CHECK(FieldStr(pre[0], "source") == "user");
     CHECK(FieldStr(pre[0], "source_path") == cdir + "/hooks.json");
-    CHECK(FieldStr(pre[0], "matcher") == "edit");
+    CHECK(RequireArray(pre[0], "match", 1).size() == 1U);
     CHECK(pre[0].GetUint64("timeout_ms") == 1500U);
     CHECK(FieldStr(pre[0], "on_error") == "deny");
     CHECK(StrOf(RequireArray(pre[0], "command", 1)[0]) == "u-guard");
@@ -117,7 +117,7 @@ TEST_CASE("HooksCommand: RunHooksCommand JSON, text, trust, and diagnostics") {
     CHECK(FieldStr(pre[1], "source") == "project");
     CHECK(FieldStr(pre[1], "source_path") == ws + "/.pike/hooks.json");
     CHECK(pre[1].GetUint64("timeout_ms") == 2000U);
-    CHECK(FieldStr(pre[1], "on_error") == "warn");
+    CHECK(FieldStr(pre[1], "on_error") == "deny");
     CHECK(StrOf(RequireArray(pre[1], "command")[0]) ==
           ws + "/.pike/scripts/p-guard.sh");
 
@@ -133,7 +133,7 @@ TEST_CASE("HooksCommand: RunHooksCommand JSON, text, trust, and diagnostics") {
     CHECK(u_pos < p_pos);
     CheckContainsAll(out, {"project_trust_state", "trusted", "source=user",
                            "source=project", "timeout_ms=1500", "on_error=deny",
-                           "matcher=edit", ws + "/.pike/hooks.json"});
+                           "match=edit", ws + "/.pike/hooks.json"});
   }
 
   SUBCASE("untrusted project hooks skipped with diagnostic and exit 0") {
@@ -174,23 +174,18 @@ TEST_CASE("HooksCommand: RunHooksCommand JSON, text, trust, and diagnostics") {
     CheckContainsAll(out, {"diagnostics", proj_path, "not trusted"});
   }
 
-  SUBCASE("invalid entries surface in diagnostics with exit 0") {
+  SUBCASE("invalid entries fail the entire listing") {
     WriteFileWithParents(
         cdir + "/hooks.json",
-        R"({"hooks":{"pre_tool_use":[{"name":"good","command":["g"]},{"name":"bad_to","command":["b"],"timeout_ms":0},{"name":"bad_re","command":["r"],"matcher":"["}]}})");
+        R"({"hooks":{"pre_tool_use":[{"name":"good","command":["g"]},{"name":"bad_to","command":["b"],"timeout_ms":0},{"name":"bad_re","command":["r"],"match":["["]}]}})");
     std::string out, err;
-    REQUIRE(run({"list", "--json"}, &out, &err) == 0);
-    CHECK(err.empty());
-    AssertJsonLineSnakeCase(out);
-    const auto doc = ParseJson(out);
-    CHECK(
-        FieldStr(RequireArray(RequireField(doc, "hooks"), "pre_tool_use", 1)[0],
-                 "name") == "good");
-    CHECK(RequireArray(doc, "diagnostics").size() == 2U);
-
-    out.clear();
-    REQUIRE(run({"list"}, &out, &err) == 0);
-    CheckContainsAll(out, {"good", "diagnostics", "invalid hook entry"});
+    REQUIRE(run({"list", "--json"}, &out, &err) == 1);
+    CHECK(out.empty());
+    CheckHas(err, "invalid hook entry");
+    err.clear();
+    REQUIRE(run({"list"}, &out, &err) == 1);
+    CHECK(out.empty());
+    CheckHas(err, "invalid hook entry");
   }
 
   SUBCASE("explicit --hooks and --no-hooks flags on list") {

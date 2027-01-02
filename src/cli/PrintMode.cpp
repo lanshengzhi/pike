@@ -41,6 +41,15 @@
 namespace pike::cli {
 namespace print_detail {
 
+void PrintHookMessages(const pike::session::HookCompleted& hook) {
+  for (const auto& entry : hook.entries) {
+    if (entry.kind == "warning" || entry.kind == "error" ||
+        entry.kind == "system_message") {
+      detail::EmitErr(entry.text);
+    }
+  }
+}
+
 struct PrintRunView {
   std::string final_text{}, error_code{}, outcome_detail{};
   pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
@@ -222,6 +231,9 @@ int RunPrintMode(const PrintOptions& options) {
                                 &p.record)) {
                       current.final_text = a->text;
                     }
+                  },
+                  [&](const pike::session::HookCompleted& p) {
+                    if (!json_mode) print_detail::PrintHookMessages(p);
                   },
                   [&](const pike::session::RunFinished& p) {
                     current.finish_reason = p.finish_reason;

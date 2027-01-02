@@ -572,7 +572,7 @@ TEST_CASE(
     CHECK(saw_error);
   }
 
-  SUBCASE("default on_error warn allows on exit 1, bad JSON, blank exit 2") {
+  SUBCASE("explicit on_error warn allows on exit 1, bad JSON, blank exit 2") {
     UpsRig rig;
     const std::string e1 = pike::test::WriteHookTestScript(
         rig.root.Path(), "e1.sh", "cat >/dev/null\nexit 1\n");
@@ -580,9 +580,10 @@ TEST_CASE(
         rig.root.Path(), "bad.sh", "cat >/dev/null\necho 'not json'\n");
     const std::string blank2 = pike::test::WriteHookTestScript(
         rig.root.Path(), "blank2.sh", "cat >/dev/null\nexit 2\n");
-    rig.WriteUserHooks({UpsHookJson("warn-1", e1),
-                        UpsHookJson("warn-json", bad),
-                        UpsHookJson("warn-blank2", blank2)});
+    rig.WriteUserHooks(
+        {UpsHookJson("warn-1", e1, R"({"on_error":"warn"})"),
+         UpsHookJson("warn-json", bad, R"({"on_error":"warn"})"),
+         UpsHookJson("warn-blank2", blank2, R"({"on_error":"warn"})")});
     rig.Open({.turns = {TextTurn("survived warnings")}});
     auto& coord = rig.C();
     std::vector<HookCompleted> completed;
@@ -678,50 +679,6 @@ TEST_CASE(
     CHECK(UpsReadLines(order_log) == std::vector<std::string>{"first"});
     CHECK(started.size() == 1U);
     CHECK(started[0].name == "d1");
-  }
-
-  SUBCASE("matcher literal not matching empty subject is skipped; star runs") {
-    UpsRig rig;
-    const std::string s_match = pike::test::WriteHookTestScript(
-        rig.root.Path(), "m-star.sh", "cat >/dev/null\necho '{}'\n");
-    const std::string s_skip = pike::test::WriteHookTestScript(
-        rig.root.Path(), "m-lit.sh", "cat >/dev/null\necho '{}'\n");
-    std::string star_extra = R"({"matcher":"*"})";
-    std::string lit_extra = R"({"matcher":"specific_tool_only"})";
-    rig.WriteUserHooks({UpsHookJson("skip-lit", s_skip, lit_extra),
-                        UpsHookJson("match-star", s_match, star_extra)});
-    rig.Open({.turns = {TextTurn("done")}});
-    auto& coord = rig.C();
-    std::vector<HookStarted> started;
-    auto hs_sub = OnPatch<HookStarted>(
-        coord, [&](const auto& hs) { started.push_back(hs); });
-
-    CHECK(PromptSync(rig.loop, coord, "matcher test").has_value());
-    CHECK(started.size() == 1U);
-    if (started.empty()) return;
-    CHECK(started[0].name == "match-star");
-  }
-
-  SUBCASE("PIKE_HOOK_DEPTH >= 1 skips all user_prompt_submit execution") {
-    UpsRig rig;
-    const std::string marker = rig.root.Path() + "/depth-ran";
-    const std::string script = pike::test::WriteHookTestScript(
-        rig.root.Path(), "depth.sh",
-        "cat >/dev/null\ntouch '" + marker +
-            "'\n"
-            "echo '{\"decision\":\"deny\",\"reason\":\"should never run\"}'\n");
-    rig.WriteUserHooks({UpsHookJson("depth-guard", script)});
-    rig.Open({.turns = {TextTurn("ran without hooks")}});
-    rig.depth_env.Set("1");
-    auto& coord = rig.C();
-    std::vector<HookStarted> started;
-    auto hs_sub = OnPatch<HookStarted>(
-        coord, [&](const auto& hs) { started.push_back(hs); });
-
-    CHECK(PromptSync(rig.loop, coord, "under nested hook depth").has_value());
-    CHECK_FALSE(pike::test::HookFileExists(marker));
-    CHECK(started.empty());
-    CHECK(CountUpsPromptRecords(coord.Snapshot()) == 1U);
   }
 }
 
@@ -1625,8 +1582,8 @@ TEST_CASE(
 namespace hook_ups_test {}  // namespace hook_ups_test
 
 TEST_CASE(
-    "Hook user_prompt_submit: sandbox default and Execution Policy extra_roots "
-    "apply") {
+    "Hook user_prompt_submit: sandbox stays independent of Execution Policy "
+    "extra_roots") {
   using namespace hook_ups_test;
 
   if (!pike::test::HookLandlockAbiSupported()) {
@@ -1656,12 +1613,8 @@ print(json.dumps({"additional_context": out}))
                std::string("TARGET_FILE_PLACEHOLDER").size(), quoted_target);
   const std::string script = pike::test::WriteHookTestScript(
       rig.root.Path(), "sbprobe.py", body, /*python=*/true);
-  const std::string hook_def = UpsHookJson("sb-probe", script);
-  WriteFileWithParents(
-      rig.cdir + "/hooks.json",
-      "{\"sandbox\":{\"enabled\":true,\"allow_tmp\":false},\"hooks\":"
-      "{\"user_prompt_submit\":[" +
-          hook_def + "]}}");
+  rig.WriteUserHooks({UpsHookJson("sb-probe", script,
+                                  R"({"sandbox":{"writable_paths":[]}})")});
 
   ExecutionPolicy policy = ExecutionPolicy::FullAccess();
   rig.Open({.turns = {TextTurn("t1"), TextTurn("t2")}}, /*trust_project=*/true,
@@ -1680,17 +1633,13 @@ print(json.dumps({"additional_context": out}))
           "<hook_context>\nwrite-denied\n</hook_context>");
   }
 
-  // 2. Hot-switch Execution Policy with extra_roots containing outside_rw ->
-  // user_prompt_submit receives updated sandbox_writable_roots and write works.
+  // Widening tool access leaves the Hook allowlist intact.
   ExecutionPolicy widened = ExecutionPolicy::FullAccess();
   widened.extra_roots = {outside_rw};
   CHECK(coord.Submit(pike::session::SetExecutionPolicy{.policy = widened})
             .has_value());
   CHECK(PromptSync(rig.loop, coord, "with extra root").has_value());
-  CHECK(pike::test::HookFileExists(target_file));
-  if (pike::test::HookFileExists(target_file)) {
-    CHECK(ReadFileOrEmpty(target_file) == "landlock-write-ok");
-  }
+  CHECK_FALSE(pike::test::HookFileExists(target_file));
 }
 
 TEST_CASE(

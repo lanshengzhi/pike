@@ -11,8 +11,7 @@ bool HasMatchingUserPromptHooks(
     const pike::tools::HookRunner* runner,
     const pike::config::HooksConfig* hooks) noexcept {
   if (runner == nullptr || hooks == nullptr ||
-      hooks->user_prompt_submit.empty() ||
-      pike::tools::HookRunner::HooksDisabledByDepth()) {
+      hooks->user_prompt_submit.empty()) {
     return false;
   }
   for (const auto& def : hooks->user_prompt_submit) {

@@ -1,5 +1,6 @@
 #include "ToolWireSchemas.hpp"
 
+#include "pike/config/ToolNames.hpp"
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/StrFormat.hpp"
@@ -716,7 +717,7 @@ constexpr std::size_t kScriptOnlyToolCount = 2U;
 std::span<const ToolSpec> AllToolSpecs() noexcept {
   static const std::array<ToolSpec, 10U + kScriptOnlyToolCount> kSpecs{{
       {
-          .name = "read",
+          .name = config::tool_names::kRead,
           .kind = ToolKind::kRead,
           .read_only = true,
           .exposure = ToolExposure::kDirect,
@@ -736,7 +737,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .parameters_schema = CachedSchema<ReadArgs, ExcludeStructuredField>(),
       },
       {
-          .name = "bash",
+          .name = config::tool_names::kBash,
           .kind = ToolKind::kBash,
           .read_only = false,
           .exposure = ToolExposure::kDirect,
@@ -753,7 +754,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .parameters_schema = CachedSchema<BashArgs>(),
       },
       {
-          .name = "edit",
+          .name = config::tool_names::kEdit,
           .kind = ToolKind::kEdit,
           .read_only = false,
           .exposure = ToolExposure::kDirect,
@@ -774,7 +775,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .parameters_schema = CachedSchema<EditArgs>(),
       },
       {
-          .name = "write",
+          .name = config::tool_names::kWrite,
           .kind = ToolKind::kWrite,
           .read_only = false,
           .exposure = ToolExposure::kDirect,
@@ -788,7 +789,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .parameters_schema = CachedSchema<WriteArgs>(),
       },
       {
-          .name = "grep",
+          .name = config::tool_names::kGrep,
           .kind = ToolKind::kGrep,
           .read_only = true,
           .exposure = ToolExposure::kDirect,
@@ -804,7 +805,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
               CachedSchema<GrepParams, ExcludeStructuredField>(),
       },
       {
-          .name = "find",
+          .name = config::tool_names::kFind,
           .kind = ToolKind::kFind,
           .read_only = true,
           .exposure = ToolExposure::kDirect,
@@ -818,7 +819,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
               CachedSchema<FindParams, ExcludeStructuredField>(),
       },
       {
-          .name = "ls",
+          .name = config::tool_names::kLs,
           .kind = ToolKind::kLs,
           .read_only = true,
           .exposure = ToolExposure::kDirect,
@@ -831,7 +832,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .parameters_schema = CachedSchema<LsParams>(),
       },
       {
-          .name = "tool_search",
+          .name = config::tool_names::kToolSearch,
           .kind = ToolKind::kToolSearch,
           .read_only = true,
           .exposure = ToolExposure::kModelOnly,
@@ -843,7 +844,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .parameters_schema = CachedSchema<ToolSearchArgs>(),
       },
       {
-          .name = "tool_call",
+          .name = config::tool_names::kToolCall,
           .kind = ToolKind::kToolCall,
           .read_only = false,
           .exposure = ToolExposure::kModelOnly,
@@ -860,7 +861,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .parameters_schema = CachedSchema<ToolCallArgs>(),
       },
       {
-          .name = "codemode",
+          .name = config::tool_names::kCodemode,
           .kind = ToolKind::kCodemode,
           .read_only = false,
           .exposure = ToolExposure::kModelOnly,
@@ -872,7 +873,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
               CachedSchema<CodemodeArgs, ExcludeCodemodeOptionFields>(),
       },
       {
-          .name = "read_many",
+          .name = config::tool_names::kReadMany,
           .kind = ToolKind::kReadMany,
           .read_only = true,
           .exposure = ToolExposure::kDirect,
@@ -885,7 +886,7 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .script_only_parent = "read",
       },
       {
-          .name = "edit_many",
+          .name = config::tool_names::kEditMany,
           .kind = ToolKind::kEditMany,
           .read_only = false,
           .exposure = ToolExposure::kDirect,
@@ -980,8 +981,10 @@ bool IsCoreBuiltinToolName(std::string_view name) noexcept {
 }
 
 bool IsMcpToolName(std::string_view name) noexcept {
-  return name.starts_with("mcp__") || name == "list_mcp_resources" ||
-         name == "list_mcp_resource_templates" || name == "read_mcp_resource";
+  return name.starts_with("mcp__") ||
+         name == config::tool_names::kListMcpResources ||
+         name == config::tool_names::kListMcpResourceTemplates ||
+         name == config::tool_names::kReadMcpResource;
 }
 
 ToolOutcome OkOutcome(const ToolCallRequest& request, std::string content,

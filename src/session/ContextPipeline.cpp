@@ -2762,8 +2762,7 @@ std::string_view HookTriggerForReason(std::string_view reason) noexcept {
 
 bool ShouldRunHooks(const CompactionRunSpec& spec) {
   if (spec.hook_runner == nullptr || spec.active_hooks == nullptr ||
-      spec.active_hooks->pre_compact.empty() ||
-      pike::tools::HookRunner::HooksDisabledByDepth()) {
+      spec.active_hooks->pre_compact.empty()) {
     return false;
   }
   const std::string_view hook_trigger = HookTriggerForReason(spec.reason);
@@ -2820,8 +2819,6 @@ pike::Task<pike::Status> RunHooks(CompactionRunSpec& spec,
   req.write_event_fields = [hook_trigger](pike::json::Writer& w) {
     w.Field("trigger", hook_trigger);
   };
-  req.default_sandbox = spec.active_hooks->sandbox;
-  req.sandbox_writable_roots = spec.hook_sandbox_writable_roots;
   req.cancel_token = token;
   // Never stop early on a decision: `pre_compact` hooks all run sequentially
   // and `deny` is already normalized to a non-blocking warning by the runner.

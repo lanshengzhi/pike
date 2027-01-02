@@ -136,6 +136,8 @@ class ProcDriver {
     // Optional Linux kernel sandbox (Landlock write allowlist + setrlimit).
     struct SandboxConfig {
       bool enabled{false};
+      // Reject launch if the requested write allowlist cannot be enforced.
+      bool require_enforcement{false};
       std::vector<std::string> writable_paths{};
       std::optional<std::uint64_t> max_memory_bytes{};
       std::optional<std::uint64_t> max_processes{};
