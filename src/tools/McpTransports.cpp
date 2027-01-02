@@ -31,6 +31,8 @@ constexpr std::size_t kHardMaxStderrBytes = std::size_t{1} << 20;
 constexpr std::string_view kProtocolVersionHeader = "MCP-Protocol-Version";
 constexpr std::string_view kSessionHeader = "Mcp-Session-Id";
 constexpr std::size_t kHardMaxHttpResponseBytes = std::size_t{32} << 20;
+constexpr std::chrono::milliseconds kStdioInputGrace{500};
+constexpr std::chrono::seconds kStdioTermGrace{2};
 constexpr std::chrono::milliseconds kDefaultGetReconnectInitialDelay{1000};
 constexpr std::chrono::milliseconds kMaxGetReconnectDelay{30000};
 constexpr std::size_t kMaxGetReconnectRetries = 5;
@@ -103,11 +105,10 @@ class McpStdioClient final : public McpToolSource {
                           std::vector<McpRoot> roots = {},
                           McpNotificationHandler on_notification = {})
       : McpToolSource(loop, McpViolationPolicy::kEnd),
-        procs_(loop),
+        procs_(std::make_unique<ProcDriver>(loop)),
         elicitation_handler_(std::move(on_elicitation)),
         notification_handler_(std::move(on_notification)),
-        roots_(std::move(roots)),
-        stop_timer_(loop) {}
+        roots_(std::move(roots)) {}
   McpStdioClient(const McpStdioClient&) = delete;
   McpStdioClient& operator=(const McpStdioClient&) = delete;
   McpStdioClient(McpStdioClient&&) = delete;
@@ -115,12 +116,11 @@ class McpStdioClient final : public McpToolSource {
 
   ~McpStdioClient() override {
     lifetime_.Invalidate();
-    stop_timer_.Cancel();
+    StopServer();
     peer_.MarkEnded();
     server_requests_.CancelAll();
     FailAllPending(peer_.Error(McpErrorKind::kTransportClosed,
                                "MCP stdio client stopped"));
-    if (server_op_ != 0 && !server_exited_) (void)procs_.Cancel(server_op_);
   }
 
   pike::AsyncOp Start(
@@ -167,7 +167,6 @@ class McpStdioClient final : public McpToolSource {
         .skip_empty_lines = true,
     }};
     server_exited_ = false;
-    stop_started_ = false;
     stderr_lines_.clear();
     stderr_buffer_.clear();
     pending_requests_.clear();
@@ -176,11 +175,12 @@ class McpStdioClient final : public McpToolSource {
     ProcDriver::SpawnConfig spawn{
         .retain_output = false,
         .stdin_pipe = true,
+        .termination_grace = kStdioTermGrace,
         .working_directory = config_.cwd.empty()
                                  ? std::nullopt
                                  : std::optional<std::string>{config_.cwd},
         .env_set = config_.env};
-    auto spawned = procs_.Spawn(
+    auto spawned = procs_->Spawn(
         config_.argv, spawn,
         [this](ProcDriver::Stream s, std::string_view d) {
           if (s == ProcDriver::Stream::kStdout)
@@ -196,7 +196,7 @@ class McpStdioClient final : public McpToolSource {
                                       "': " + spawned.error().message));
     }
     server_op_ = *spawned;
-    if (const pike::Status w = procs_.SetStdinWritableCallback(
+    if (const pike::Status w = procs_->SetStdinWritableCallback(
             server_op_, [this](pike::OpId) { FlushOutbound(); });
         !w.has_value()) {
       FailClient(peer_.Error(
@@ -227,31 +227,12 @@ class McpStdioClient final : public McpToolSource {
   }
   void Stop() override {
     const auto weak = lifetime_.Weak();
+    StopServer();
     peer_.MarkEnded();
     server_requests_.CancelAll();
     if (!weak.Alive()) return;
     FailAllPending(peer_.Error(McpErrorKind::kTransportClosed,
                                "MCP stdio client stopped"));
-    if (!weak.Alive()) return;
-    if (server_op_ == 0 || server_exited_) {
-      server_op_ = 0;
-      return;
-    }
-    const pike::OpId op = server_op_;
-    if (!stop_started_) {
-      stop_started_ = true;
-      (void)procs_.CloseStdin(op);
-    }
-    if (!stop_timer_.Active()) {
-      stop_timer_.ScheduleAfter(std::chrono::milliseconds{200}, [weak, op]() {
-        if (McpStdioClient* self = weak.Get(); self != nullptr &&
-                                               !self->server_exited_ &&
-                                               self->server_op_ == op) {
-          (void)self->procs_.Cancel(op);
-          self->server_op_ = 0;
-        }
-      });
-    }
   }
 
  private:
@@ -344,9 +325,9 @@ class McpStdioClient final : public McpToolSource {
   }
 
   void FlushOutbound() {
-    if (server_op_ == 0) return;
+    if (!procs_ || server_op_ == 0) return;
     auto flushed = framer_.Flush([this](std::string_view chunk) {
-      return procs_.WriteStdin(server_op_, chunk);
+      return procs_->WriteStdin(server_op_, chunk);
     });
     if (!flushed.has_value()) {
       std::string msg =
@@ -390,8 +371,12 @@ class McpStdioClient final : public McpToolSource {
     server_requests_.CancelAll();
     if (!weak.Alive()) return;
     FailAllPending(TerminalErrorOrFallback());
-    if (weak.Alive() && server_op_ != 0 && !server_exited_) {
-      (void)procs_.Cancel(server_op_);
+    if (weak.Alive()) StopServer();
+  }
+
+  void StopServer() noexcept {
+    if (procs_ && server_op_ != 0 && !server_exited_) {
+      ProcDriver::Shutdown(std::move(procs_), kStdioInputGrace);
     }
   }
 
@@ -443,7 +428,6 @@ class McpStdioClient final : public McpToolSource {
   void OnServerExit(const ProcDriver::Outcome& outcome) {
     const auto weak = lifetime_.Weak();
     server_exited_ = true;
-    stop_timer_.Cancel();
     peer_.MarkEnded();
     server_requests_.CancelAll();
     if (!weak.Alive()) return;
@@ -547,7 +531,7 @@ class McpStdioClient final : public McpToolSource {
     co_return McpResult<void>{};
   }
 
-  ProcDriver procs_;
+  std::unique_ptr<ProcDriver> procs_;
   McpServerConfig config_{};
   McpElicitationHandler elicitation_handler_{};
   McpNotificationHandler notification_handler_{};
@@ -556,8 +540,6 @@ class McpStdioClient final : public McpToolSource {
   std::string stderr_buffer_{};
   pike::PipeFramer framer_{};
   pike::OpId server_op_{0};
-  pike::ScopedLoopTimer stop_timer_;
-  bool stop_started_{false};
   bool server_exited_{false};
   std::unordered_map<std::int64_t, std::shared_ptr<PendingRequest>>
       pending_requests_{};
