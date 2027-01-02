@@ -113,7 +113,8 @@ std::expected<detail::ValidatedCall, ToolOutcome> RevalidateRewrittenCall(
         "pre_tool_use updated_arguments target resolution failed: " +
         st.error().message;
     ToolOutcome fail_out = detail::FailOutcome(
-        fresh->request, pike::MakeError(st.error().code, std::move(msg)));
+        fresh->request, pike::MakeError(st.error().code, std::move(msg)), {},
+        pike::ai::ToolEffect::kNotStarted);
     fail_out.resolved_arguments_json = rewritten_json;
     return std::unexpected(std::move(fail_out));
   }
@@ -170,7 +171,7 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
   gate.call = call;
   Impl* impl = owner.Get();
   if (impl == nullptr || token.IsCancelled()) {
-    gate.early_outcome = detail::CancelledOutcome(call.request);
+    gate.early_outcome = detail::NotStartedCancelledOutcome(call.request);
     co_return gate;
   }
   if (HookRunner::HooksDisabledByDepth() || impl->hooks_config == nullptr ||
@@ -235,7 +236,7 @@ ToolPipeline::Impl::RunPreToolUseHooks(pike::WeakHandle<Impl> owner,
 
   impl = owner.Get();
   if (impl == nullptr || token.IsCancelled() || summary.cancelled) {
-    gate.early_outcome = detail::CancelledOutcome(call.request);
+    gate.early_outcome = detail::NotStartedCancelledOutcome(call.request);
     co_return gate;
   }
   if (ctx.skip_unstarted.IsCancelled()) {

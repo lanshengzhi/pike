@@ -45,26 +45,39 @@ namespace detail {
   return std::string{line};
 }
 
-[[nodiscard]] inline ToolOutcome CancelledOutcome(const ToolCallRequest& req) {
+[[nodiscard]] inline ToolOutcome CancelledOutcome(
+    const ToolCallRequest& req,
+    pike::ai::ToolEffect effect = pike::ai::ToolEffect::kUnknown) {
   return FailOutcome(
-      req, pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
+      req, pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"),
+      {}, effect);
+}
+
+[[nodiscard]] inline ToolOutcome NotStartedCancelledOutcome(
+    const ToolCallRequest& req) {
+  return CancelledOutcome(req, pike::ai::ToolEffect::kNotStarted);
 }
 
 [[nodiscard]] inline ToolOutcome UnwrapOffloadedOutcome(
-    const ToolCallRequest& req, pike::Result<ToolOutcome> res) {
+    const ToolCallRequest& req, pike::Result<ToolOutcome> res,
+    pike::ai::ToolEffect cancel_effect = pike::ai::ToolEffect::kUnknown) {
   if (res.has_value()) return std::move(*res);
   return res.error().code == pike::ErrorCode::kCancelled
-             ? CancelledOutcome(req)
+             ? CancelledOutcome(req, cancel_effect)
              : FailOutcome(req, std::move(res.error()));
 }
 
 template <typename WorkFn>
 [[nodiscard]] inline pike::Task<ToolOutcome> RunMaybeOffloaded(
     pike::OffloadPool* pool, ToolCallRequest req, pike::CancelToken token,
-    WorkFn work) {
-  if (pool == nullptr) co_return UnwrapOffloadedOutcome(req, work());
+    WorkFn work,
+    pike::ai::ToolEffect cancel_effect = pike::ai::ToolEffect::kUnknown) {
+  if (pool == nullptr) {
+    co_return UnwrapOffloadedOutcome(req, work(), cancel_effect);
+  }
   co_return UnwrapOffloadedOutcome(
-      req, co_await pool->Run(std::move(work), std::move(token)));
+      req, co_await pool->Run(std::move(work), std::move(token)),
+      cancel_effect);
 }
 
 }  // namespace detail

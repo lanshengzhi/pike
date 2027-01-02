@@ -127,10 +127,17 @@ TEST_CASE("History replay: a call that a crash left open gets a result") {
   REQUIRE(PromptSync(loop, *c, "q3").has_value());
   const std::vector<std::string> first{
       "user text:q1", "assistant call:c1 call:c2", "result c1: alpha\n",
-      "result c2: No result provided", "user text:q2"};
+      "result c2: Tool result missing; outcome unknown — the call may have "
+      "taken effect.",
+      "user text:q2"};
   const auto requests = models.Inference().RecordedRequests();
   REQUIRE(requests.size() == 2U);
   CHECK(Sent(requests[0]) == first);
+  // Typed effect facts are preserved on both answered and missing results.
+  CHECK(requests[0].messages[2].tool_effect ==
+        std::optional<ToolEffect>{ToolEffect::kDefinitelyNoEffect});
+  CHECK(requests[0].messages[3].tool_effect ==
+        std::optional<ToolEffect>{ToolEffect::kUnknown});
   // The same prefix again, so the provider's cache still matches.
   std::vector<std::string> next = Sent(requests[1]);
   REQUIRE(next.size() > first.size());

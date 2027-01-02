@@ -417,8 +417,10 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
           details.exit_code = s.exit_code;
           if (s.exit_code == 0) {
             res.success = true;
+            res.effect = pike::ai::ToolEffect::kTookEffect;
             res.content = body.empty() ? std::string{"(no output)"} : body;
           } else {
+            res.effect = pike::ai::ToolEffect::kUnknown;
             fail_body(
                 pike::ErrorCode::kSubprocessFailed,
                 "Command exited with code " + std::to_string(s.exit_code));
@@ -429,6 +431,7 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
           details.execution_stop = "signaled";
           details.signal = s.signal;
           details.signal_name = sig_name;
+          res.effect = pike::ai::ToolEffect::kUnknown;
           fail_body(pike::ErrorCode::kSubprocessFailed,
                     "Command terminated by signal " + sig_name + " (" +
                         std::to_string(128 + s.signal) + ")");
@@ -450,6 +453,7 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
                 "]; pass non-interactive flags or redirect stdin from "
                 "/dev/null)";
           }
+          res.effect = pike::ai::ToolEffect::kUnknown;
           fail_body(pike::ErrorCode::kTimeout, msg);
         } else if constexpr (std::same_as<T, OrphanedPipe>) {
           details.execution_stop = "orphaned_pipe";
@@ -461,18 +465,22 @@ RenderedBashOutcome RenderBashOutcomeWithDetails(const ToolCallRequest& request,
                                "stdout/stderr open and were terminated]");
           if (s.shell_exit_code == 0) {
             res.success = true;
+            res.effect = pike::ai::ToolEffect::kTookEffect;
             res.content = std::move(body);
           } else {
+            res.effect = pike::ai::ToolEffect::kUnknown;
             fail_body(pike::ErrorCode::kSubprocessFailed,
                       "Command exited with code " +
                           std::to_string(s.shell_exit_code));
           }
         } else if constexpr (std::same_as<T, Aborted>) {
           details.execution_stop = "aborted";
+          res.effect = pike::ai::ToolEffect::kUnknown;
           fail_body(pike::ErrorCode::kCancelled, "Command aborted");
         } else if constexpr (std::same_as<T, SpawnFailed>) {
           details.execution_stop = "spawn_failed";
           res.success = false;
+          res.effect = pike::ai::ToolEffect::kNotStarted;
           res.error_presentation = ToolErrorPresentation::kFrameworkPrefix;
           res.content = std::move(body);
           res.error = pike::MakeError(
@@ -760,7 +768,8 @@ pike::AsyncOp BashExecutor::StartBashInternal(const ToolCallRequest& request,
     if (on_raw_complete) {
       on_raw_complete(std::unexpected(std::move(err)));
     } else if (on_complete) {
-      on_complete(FailOutcome(request, std::move(err)));
+      on_complete(FailOutcome(request, std::move(err), {},
+                              pike::ai::ToolEffect::kNotStarted));
     }
     return {};
   };

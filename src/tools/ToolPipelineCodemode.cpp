@@ -1438,17 +1438,23 @@ std::string AppendCompactSignatureHint(const ImplT& impl,
 }
 
 codemode::HostReply ToHostReply(detail::CallResult result) {
+  const pike::ai::ToolEffect effect = result.outcome.effect;
   if (result.script_json.has_value()) {
-    return {
-        .ok = true, .is_json = true, .value = std::move(*result.script_json)};
+    return {.ok = true,
+            .is_json = true,
+            .value = std::move(*result.script_json),
+            .effect = effect};
   }
   ToolOutcome& out = result.outcome;
-  if (out.success) return {.ok = true, .value = std::move(out.content)};
+  if (out.success) {
+    return {.ok = true, .value = std::move(out.content), .effect = effect};
+  }
   codemode::HostReply reply{
       .ok = false,
       .terminate_script_declined =
           result.decline_feedback.has_value() &&
           !pike::TrimAscii(*result.decline_feedback).empty(),
+      .effect = effect,
   };
   const bool prefer_content =
       out.error_presentation == ToolErrorPresentation::kToolRenderedBody ||
@@ -1479,7 +1485,8 @@ pike::Task<codemode::HostReply> ExecuteNestedCallCoroutine(
           *impl, failed.name, std::move(failed.error.message));
     }
     co_return codemode::HostReply{.ok = false,
-                                  .value = std::move(failed.error.message)};
+                                  .value = std::move(failed.error.message),
+                                  .effect = failed.effect};
   }
   co_return ToHostReply(co_await ImplT::ExecuteCall(
       std::move(owner), std::move(*prepared),
@@ -1905,7 +1912,9 @@ codemode::NestedCallHost ToolPipeline::Impl::BuildCodemodeHost(
         Impl* cur = weak.Get();
         if (cur == nullptr) {
           if (on_complete) {
-            on_complete({.ok = false, .value = "Operation aborted"});
+            on_complete({.ok = false,
+                         .value = "Operation aborted",
+                         .effect = pike::ai::ToolEffect::kNotStarted});
           }
           return {};
         }
