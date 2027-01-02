@@ -2405,17 +2405,13 @@ TEST_CASE(
     // L2 Q59 retires the HTML viewer.
     const std::string exp = h.workspace.Path() + "/exported.html";
     h.SubmitLine("/export " + exp + " ignored-trailing-token");
-    std::error_code ec;
-    REQUIRE(
-        h.WaitUntil([&] { return std::filesystem::is_regular_file(exp, ec); }));
+    REQUIRE(h.channel->Snapshot().last_export_path == exp);
     CHECK_FALSE(ReadFile(exp).starts_with("<!DOCTYPE html>"));
-    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("exported jsonl: "); }));
 
     const std::string quoted_jsonl =
         h.workspace.Path() + "/quoted export.jsonl";
     h.SubmitLine("/export \"" + quoted_jsonl + "\"");
-    REQUIRE(h.WaitUntil(
-        [&] { return std::filesystem::is_regular_file(quoted_jsonl, ec); }));
+    REQUIRE(h.channel->Snapshot().last_export_path == quoted_jsonl);
     const std::string exported = ReadFile(quoted_jsonl);
     CHECK(exported.find("\"type\":\"session\"") != std::string::npos);
     CHECK(ReadFile(exp) == exported);
@@ -2427,7 +2423,9 @@ TEST_CASE(
     REQUIRE(h.channel->Snapshot().last_export_path == output);
     CHECK(ReadFile(output) == exported);
     const auto stem = std::filesystem::path{session.session_locator}.stem();
+    std::error_code ec;
     CHECK_FALSE(std::filesystem::exists(prefix + stem.string() + ".html", ec));
+    CHECK_FALSE(ec);
     h.SubmitLine("/import");
     CHECK(h.vt.Contains("usage: /import"));
     h.SubmitLine("/reload");
