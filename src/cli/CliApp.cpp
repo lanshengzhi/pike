@@ -571,6 +571,9 @@ std::string FormatPikeHelp() {
                         "Reads Host Protocol frames on stdin; no positional "
                         "prompts or -p");
   out +=
+      "\nPike removes control sequences from terminal text. Pipes and files "
+      "receive the original bytes.\n";
+  out +=
       "\nOptions:\n"
       "  -h, --help                 Show this help message and exit\n"
       "  -v, --version              Print version and exit\n";
@@ -838,11 +841,17 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
       std::fprintf(stdout, "%-24s %-6s %-28s %s\n", "SESSION_ID", "MSGS",
                    "WORKSPACE", "TITLE");
       for (const auto& s : *listed) {
-        const std::string ws = cli_app_detail::OneLinePreview(s.cwd, 28);
+        const std::string ws = cli_app_detail::OneLinePreview(
+            frontend::TextForOutput(STDOUT_FILENO, s.cwd), 28);
         const std::string title = cli_app_detail::OneLinePreview(
-            s.title.empty() ? "(untitled)" : s.title, 64);
-        std::fprintf(stdout, "%-24s %-6zu %-28s %s\n", s.session_id.c_str(),
-                     s.message_count, ws.c_str(), title.c_str());
+            frontend::TextForOutput(STDOUT_FILENO,
+                                    s.title.empty() ? "(untitled)" : s.title),
+            64);
+        std::fprintf(
+            stdout, "%-24s %-6zu %-28s %s\n",
+            frontend::TextForOutput(STDOUT_FILENO, s.session_id).c_str(),
+            s.message_count, frontend::TextForOutput(STDOUT_FILENO, ws).c_str(),
+            frontend::TextForOutput(STDOUT_FILENO, title).c_str());
       }
       return 0;
     }
@@ -856,12 +865,18 @@ int RunSessionCliCommand(const SessionCliPlan& plan) {
         return 0;
       }
       for (const auto& hit : *hits) {
-        const std::string snippet =
-            cli_app_detail::OneLinePreview(hit.snippet, 96);
+        const std::string snippet = cli_app_detail::OneLinePreview(
+            frontend::TextForOutput(STDOUT_FILENO, hit.snippet), 96);
         const std::string title = cli_app_detail::OneLinePreview(
-            hit.title.empty() ? "(untitled)" : hit.title, 40);
-        std::fprintf(stdout, "%s  [%s]  %s\n  %s\n", hit.session_id.c_str(),
-                     hit.kind.c_str(), title.c_str(), snippet.c_str());
+            frontend::TextForOutput(
+                STDOUT_FILENO, hit.title.empty() ? "(untitled)" : hit.title),
+            40);
+        std::fprintf(
+            stdout, "%s  [%s]  %s\n  %s\n",
+            frontend::TextForOutput(STDOUT_FILENO, hit.session_id).c_str(),
+            frontend::TextForOutput(STDOUT_FILENO, hit.kind).c_str(),
+            frontend::TextForOutput(STDOUT_FILENO, title).c_str(),
+            frontend::TextForOutput(STDOUT_FILENO, snippet).c_str());
       }
       return 0;
     }

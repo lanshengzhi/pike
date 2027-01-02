@@ -2664,9 +2664,15 @@ struct HostSessionEndpoint::Impl {
     const auto weak = lifetime.Weak();
 
     if (cmd == "set_execution_policy") {
+      const auto params = pike::json::ParseDoc(params_json);
+      if (!params || !params->Root().IsObject() || params->Root().Size() != 1) {
+        SendError(env.id, cmd, pike::ErrorCode::kInvalidArgument,
+                  "set_execution_policy requires exactly one policy");
+        return;
+      }
       host_wire::SetExecutionPolicyParamsWire p{};
-      if (const auto st = pike::json::FromJsonString(
-              params_json, p, host_wire::kLenientDecodePolicy);
+      if (const auto st = pike::json::FromJson(params->Root(), p,
+                                               host_wire::kStrictDecodePolicy);
           !st.has_value()) {
         SendError(env.id, cmd, st.error());
         return;
@@ -2821,6 +2827,15 @@ struct HostSessionEndpoint::Impl {
                                   std::string_view params_json, bool& handled) {
     handled = true;
     const auto weak = lifetime.Weak();
+    const auto reply = [weak, id = env.id, command = std::string{cmd}](
+                           const pike::Status& status) {
+      auto* self = weak.Get();
+      if (!self) return;
+      if (status)
+        self->SendOk(id, command);
+      else
+        self->SendError(id, command, status.error());
+    };
 
     if (cmd == "manage_mcp") {
       host_wire::ManageMcpParamsWire p{};
@@ -2841,12 +2856,7 @@ struct HostSessionEndpoint::Impl {
               .server = std::move(p.server),
               .exposure = std::move(p.exposure),
           }});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+      reply(st);
       return;
     }
 
@@ -2870,27 +2880,14 @@ struct HostSessionEndpoint::Impl {
       }
       const auto st = channel.Submit(pike::session::SessionCommand{
           pike::session::SetProjectTrust{.action = *act}});
-      if (!weak.Alive()) return;
-      if (!st.has_value()) {
-        SendError(env.id, cmd, st.error());
-        return;
-      }
-      SendOk(env.id, cmd);
+      reply(st);
       return;
     }
 
     if (cmd == "reload_resources") {
-      const auto st = channel.Submit(
-          pike::session::SessionCommand{pike::session::ReloadResources{
-              .on_validated = [weak, id = env.id](pike::Status result) {
-                auto* self = weak.Get();
-                if (!self) return;
-                if (result)
-                  self->SendOk(id, "reload_resources");
-                else
-                  self->SendError(id, "reload_resources", result.error());
-              }}});
-      if (weak.Alive() && !st) SendError(env.id, cmd, st.error());
+      const auto st = channel.Submit(pike::session::SessionCommand{
+          pike::session::ReloadResources{.on_validated = reply}});
+      if (!st) reply(st);
       return;
     }
     handled = false;

@@ -1,4 +1,3 @@
-#include "SessionHtmlExport.hpp"
 #include "SessionInternal.hpp"
 #include "UserBashResult.hpp"
 
@@ -2661,24 +2660,11 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
                              : ((owned && owned->store) ? owned->store->cwd()
                                                         : std::string_view{});
   const auto records = coord_detail::HistoryToStoredRecords(history);
-  const bool as_html = command.format == ExportSessionFormat::kHtml ||
-                       (command.format == ExportSessionFormat::kAuto &&
-                        !command.output_path.ends_with(".jsonl"));
-  if (as_html) {
-    PIKE_ASSIGN_OR_RETURN(
-        std::string written,
-        detail::ExportSnapshotToHtmlFile(
-            history.header(), records, history.active_cursor(), export_cwd,
-            command.output_path, history.session_locator(), command.theme,
-            media.DurableStore()));
-    Publish(SessionExported{.format = "html", .output_path = written});
-    return Ok();
-  }
   PIKE_ASSIGN_OR_RETURN(std::string written,
                         JsonlSessionStore::ExportToJsonlFile(
                             history.header(), records, export_cwd,
                             command.output_path, history.session_locator()));
-  Publish(SessionExported{.format = "jsonl", .output_path = written});
+  Publish(SessionExported{.output_path = written});
   return Ok();
 }
 

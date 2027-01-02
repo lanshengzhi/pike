@@ -286,6 +286,14 @@ struct JsonStruct<pike::tools::McpServerPolicyRule> {
 };
 
 template <>
+struct JsonValueCodec<pike::tools::McpServerPolicyRule> {
+  static pike::Status Decode(View val, pike::tools::McpServerPolicyRule& out);
+  static void Encode(Writer& writer,
+                     const pike::tools::McpServerPolicyRule& val);
+  static void WriteSchema(Writer& writer, const FieldOptions& opts);
+};
+
+template <>
 struct JsonValueCodec<pike::tools::ExecutionPolicy> {
   static pike::Status Decode(View val, pike::tools::ExecutionPolicy& out);
   static void Encode(Writer& writer, const pike::tools::ExecutionPolicy& val);

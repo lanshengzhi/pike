@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/frontend/TerminalText.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/StrFormat.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -26,8 +27,7 @@
 namespace pike::cli::detail {
 
 inline void EmitLine(std::string_view text, FILE* stream = stdout) {
-  std::fwrite(text.data(), 1, text.size(), stream);
-  std::fputc('\n', stream);
+  frontend::WriteOutputLine(stream, text);
 }
 
 inline void EmitOut(std::string_view text, std::string* capture = nullptr) {

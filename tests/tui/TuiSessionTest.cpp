@@ -2301,6 +2301,7 @@ TEST_CASE(
 
     h.SubmitLine("/trust");
     Has(h.vt, {"Project trust", "Trust this project?"});
+    REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
     h.Type("jk\x1b[27u");
     CHECK_FALSE(h.vt.Contains("Trust this project?"));
 
@@ -2340,13 +2341,14 @@ TEST_CASE(
     Has(h.vt, {"Session tree", "[mark-1]"});
     h.Type("\r");
     Has(h.vt, {"Summarize abandoned branch?", "No summary"});
+    REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
     h.Type("\r");
     CHECK_FALSE(h.vt.Contains("Session tree"));
     CHECK(h.channel->Snapshot().active_cursor != leaf0);
-
     const std::string pre_fork = h.channel->Snapshot().session_id;
     h.SubmitLine("/fork");
     Has(h.vt, {"Fork from message", "first prompt"});
+    REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
     h.Type("\r");
     CHECK(h.channel->Snapshot().session_id != pre_fork);
     h.Type("\x15");
@@ -2387,6 +2389,7 @@ TEST_CASE(
     CHECK(h.vt.Contains("RenamedAlpha"));
     h.Type("\x04");
     REQUIRE(h.vt.Contains("Confirm delete?"));
+    REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
     h.Type("\x04");
     REQUIRE(h.WaitUntil([&] {
       return !h.vt.Contains("RenamedAlpha") || h.vt.Contains("deleted session");
@@ -2402,33 +2405,30 @@ TEST_CASE(
     const std::string pre_clone = h.channel->Snapshot().session_id;
     h.SubmitLine("/clone");
     CHECK(h.channel->Snapshot().session_id != pre_clone);
+    // L2 Q59 retires the HTML viewer.
     const std::string exp = h.workspace.Path() + "/exported.html";
     h.SubmitLine("/export " + exp + " ignored-trailing-token");
-    std::error_code ec;
-    REQUIRE(
-        h.WaitUntil([&] { return std::filesystem::is_regular_file(exp, ec); }));
-    CHECK(ReadFile(exp).starts_with("<!DOCTYPE html>"));
-    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("exported html: "); }));
+    REQUIRE(h.channel->Snapshot().last_export_path == exp);
+    CHECK_FALSE(ReadFile(exp).starts_with("<!DOCTYPE html>"));
 
     const std::string quoted_jsonl =
         h.workspace.Path() + "/quoted export.jsonl";
     h.SubmitLine("/export \"" + quoted_jsonl + "\"");
-    REQUIRE(h.WaitUntil(
-        [&] { return std::filesystem::is_regular_file(quoted_jsonl, ec); }));
-    CHECK(ReadFile(quoted_jsonl).find("\"type\":\"session\"") !=
-          std::string::npos);
-    REQUIRE(h.WaitUntil([&] { return h.vt.Contains("exported jsonl: "); }));
+    REQUIRE(h.channel->Snapshot().last_export_path == quoted_jsonl);
+    const std::string exported = ReadFile(quoted_jsonl);
+    CHECK(exported.find("\"type\":\"session\"") != std::string::npos);
+    CHECK(ReadFile(exp) == exported);
 
+    const auto session = h.channel->Snapshot();
     h.SubmitLine("/export");
-    const std::string stem =
-        std::filesystem::path{h.channel->Snapshot().session_locator}
-            .stem()
-            .string();
-    const std::string default_html =
-        h.workspace.Path() + "/pike-session-" + stem + ".html";
-    REQUIRE(h.WaitUntil(
-        [&] { return std::filesystem::is_regular_file(default_html, ec); }));
-    CHECK(ReadFile(default_html).starts_with("<!DOCTYPE html>"));
+    const std::string prefix = h.workspace.Path() + "/pike-session-";
+    const std::string output = prefix + session.session_id + ".jsonl";
+    REQUIRE(h.channel->Snapshot().last_export_path == output);
+    CHECK(ReadFile(output) == exported);
+    const auto stem = std::filesystem::path{session.session_locator}.stem();
+    std::error_code ec;
+    CHECK_FALSE(std::filesystem::exists(prefix + stem.string() + ".html", ec));
+    CHECK_FALSE(ec);
     h.SubmitLine("/import");
     CHECK(h.vt.Contains("usage: /import"));
     h.SubmitLine("/reload");
@@ -3235,8 +3235,8 @@ TEST_CASE(
       // "Summarize abandoned branch?", Down -> "Summarize branch", Enter.
       h.Type("\x1b[A\x1b[A\r");
       REQUIRE(h.vt.Contains("Summarize abandoned branch?"));
+      REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
       h.Type("\x1b[B\r");
-
       REQUIRE(h.WaitUntil(
           [&] { return h.vt.Contains("Summarizing branch..."); }, 2s));
       REQUIRE(h.WaitUntil(
@@ -3274,8 +3274,7 @@ TEST_CASE(
     std::filesystem::remove_all(old_ws_path, rm_ec);
     REQUIRE_FALSE(std::filesystem::is_directory(old_ws_path, rm_ec));
 
-    // `pike --resume --model X`: the picked session keeps the launch model,
-    // even through the missing-directory prompt.
+    // The picked session keeps the launch model through recovery.
     {
       TuiOptions pick = ModeOpts("fullscreen");
       pick.runtime.spec.session_dir = shared_sessions.Path();
@@ -3283,49 +3282,46 @@ TEST_CASE(
       pick.open_resume_picker = true;
       TuiHarness h{{ChatTurn("reply")}, pick, 100, 28};
       h.Type("\x1b");
-      h.SubmitLine("/resume " + old_session_path);
-      h.Type("\r");
-      CHECK(h.channel->Snapshot().session_id == old_session_id);
+      const auto resume = [&] {
+        h.SubmitLine("/resume " + old_session_path);
+        REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
+        h.Type("\r");
+        CHECK(h.channel->Snapshot().session_id == old_session_id);
+      };
+      resume();
       CHECK(h.channel->Snapshot().model == "launch-model");
       h.SubmitLine("/new");
-      h.SubmitLine("/resume " + old_session_path);
-      h.Type("\r");
-      CHECK(h.channel->Snapshot().session_id == old_session_id);
+      resume();
       CHECK(h.channel->Snapshot().model == "old-model");
     }
-
-    // 2. Open TUI in a valid workspace sharing the session directory.
     TuiOptions cur_opts = ModeOpts("fullscreen");
     cur_opts.runtime.spec.session_dir = shared_sessions.Path();
     TuiHarness h{{ChatTurn("current reply")}, cur_opts, 100, 28};
     const std::string cur_ws = h.workspace.Path();
     const std::string initial_id = h.channel->Snapshot().session_id;
 
-    // Option 3: Cancel keeps current session untouched.
-    h.SubmitLine("/resume " + old_session_path);
-    Has(h.vt, {"Session directory not found", "Session cwd does not exist:",
-               "Continue in", "Fork into", "Cancel"});
+    auto ask = [&] {
+      h.SubmitLine("/resume " + old_session_path);
+      Has(h.vt, {"Session directory not found", "Session cwd does not exist:",
+                 "Continue in", "Fork into", "Cancel"});
+      REQUIRE(PumpLoopFor(h.channel->Loop(), 510ms).has_value());
+    };
+    ask();
     h.Type("\x1b[B\x1b[B\r");
     CHECK_FALSE(h.vt.Contains("Session directory not found"));
     CHECK(h.channel->Snapshot().session_id == initial_id);
     CHECK(h.vt.Contains("session resume cancelled"));
-
-    // Option 1: Continue in current directory resumes original session ID and
-    // keeps the current directory active in the TUI footer.
-    h.SubmitLine("/resume " + old_session_path);
-    REQUIRE(h.vt.Contains("Session directory not found"));
+    // Continue with the original session ID and the new cwd.
+    ask();
     h.Type("\r");
     CHECK_FALSE(h.vt.Contains("Session directory not found"));
     CHECK(h.channel->Snapshot().session_id == old_session_id);
     Has(h.vt, {"reply from deleted dir",
                std::filesystem::path{cur_ws}.filename().string()});
-
-    // Option 2: Fork into current directory creates a new session with
-    // `cwd == cur_ws`, preserves history, and leaves the original file intact.
+    // Fork into the new cwd and leave the original file intact.
     h.SubmitLine("/new");
     REQUIRE(h.channel->Snapshot().session_id != old_session_id);
-    h.SubmitLine("/resume " + old_session_path);
-    REQUIRE(h.vt.Contains("Session directory not found"));
+    ask();
     h.Type("\x1b[B\r");
     CHECK_FALSE(h.vt.Contains("Session directory not found"));
     CHECK(h.channel->Snapshot().session_id != old_session_id);

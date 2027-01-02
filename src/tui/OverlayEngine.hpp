@@ -614,6 +614,7 @@ class OverlayEngine {
     return kind != OverlayKind::kNone && kind != OverlayKind::kCompletion;
   }
   [[nodiscard]] OverlayKind ActiveKind() const noexcept;
+  [[nodiscard]] bool NeedsQuietFocus() const noexcept;
   [[nodiscard]] bool IsProviderListActive() const noexcept;
   [[nodiscard]] std::optional<bool> SessionOverlayAllDirs() const noexcept;
 

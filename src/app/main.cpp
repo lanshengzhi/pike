@@ -12,6 +12,7 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/SessionSpec.hpp"
+#include "pike/frontend/TerminalText.hpp"
 #include "pike/tools/CodemodeWorker.hpp"
 #include "pike/tui/TuiApp.hpp"
 
@@ -35,7 +36,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
   if (!stdin_tty) {
     auto piped = pike::cli::ReadPipedStdin();
     if (!piped.has_value()) {
-      std::fprintf(stderr, "%s\n", piped.error().Format().c_str());
+      pike::frontend::PrintDiagnostic(piped.error().Format());
       return 2;
     }
     stdin_content = std::move(*piped);
@@ -43,7 +44,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
 
   auto built = pike::cli::BuildPrintInput(plan.prompt_parts, stdin_content);
   if (!built.has_value()) {
-    std::fprintf(stderr, "%s\n", built.error().Format().c_str());
+    pike::frontend::PrintDiagnostic(built.error().Format());
     return 2;
   }
 
@@ -89,7 +90,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
 int DispatchTui(pike::cli::CliPlan& plan) {
   auto built = pike::cli::BuildPrintInput(plan.prompt_parts, {});
   if (!built.has_value()) {
-    std::fprintf(stderr, "%s\n", built.error().Format().c_str());
+    pike::frontend::PrintDiagnostic(built.error().Format());
     return 2;
   }
   return pike::tui::RunTui(pike::tui::TuiOptions{
@@ -183,7 +184,7 @@ int main(int argc, char** argv) {
 
   auto parsed = pike::cli::ParsePikeCli(argc, argv, env);
   if (!parsed.has_value()) {
-    std::fprintf(stderr, "%s\n", parsed.error().message.c_str());
+    pike::frontend::PrintDiagnostic(parsed.error().message);
     return 2;
   }
 
@@ -202,10 +203,14 @@ int main(int argc, char** argv) {
 
   switch (plan.action) {
     case pike::cli::CliAction::kHelp:
-      std::fprintf(stdout, "%s", plan.output.c_str());
+      std::fprintf(
+          stdout, "%s",
+          pike::frontend::TextForOutput(STDOUT_FILENO, plan.output).c_str());
       return 0;
     case pike::cli::CliAction::kVersion:
-      std::fprintf(stdout, "%s\n", plan.output.c_str());
+      std::fprintf(
+          stdout, "%s\n",
+          pike::frontend::TextForOutput(STDOUT_FILENO, plan.output).c_str());
       return 0;
     case pike::cli::CliAction::kMcp: {
       std::vector<std::string_view> mcp_views;
