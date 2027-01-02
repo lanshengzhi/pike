@@ -425,6 +425,8 @@ class ModelRuntime {
     class PreparedModel {
      private:
       friend class CatalogView;
+      explicit PreparedModel(const Impl* owner) : owner_(owner) {}
+      const Impl* owner_;
       std::string provider_;
       std::string model_;
       std::optional<ModelInfo> info_;

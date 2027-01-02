@@ -1,9 +1,9 @@
 #include "PropertyTest.hpp"
+#include "ScopedFileSizeLimit.hpp"
 #include "TestDsl.hpp"
+#include "pike/session/internal/SessionAppendFault.hpp"
 
 #include <filesystem>
-#include <signal.h>
-#include <sys/resource.h>
 
 namespace {
 
@@ -13,27 +13,6 @@ using namespace pike::session;
 using namespace pike::test;
 using namespace pike::testing;
 using namespace pike::tools;
-
-// Make a real append fail, then restore writes for the next prompt.
-class SessionFileLimit {
- public:
-  explicit SessionFileLimit(rlim_t bytes) {
-    REQUIRE(::getrlimit(RLIMIT_FSIZE, &original_) == 0);
-    struct sigaction ignore{};
-    ignore.sa_handler = SIG_IGN;
-    REQUIRE(::sigaction(SIGXFSZ, &ignore, &previous_) == 0);
-    const rlimit limit{bytes, original_.rlim_max};
-    REQUIRE(::setrlimit(RLIMIT_FSIZE, &limit) == 0);
-  }
-  ~SessionFileLimit() {
-    CHECK(::setrlimit(RLIMIT_FSIZE, &original_) == 0);
-    CHECK(::sigaction(SIGXFSZ, &previous_, nullptr) == 0);
-  }
-
- private:
-  rlimit original_{};
-  struct sigaction previous_{};
-};
 
 TEST_CASE("A model switch routes history only after the choice is saved") {
   EventLoop loop;
@@ -76,22 +55,27 @@ TEST_CASE("A model switch routes history only after the choice is saved") {
   bool switched = false;
   SUBCASE("no switch") {}
   SUBCASE("the save fails") {
-    SessionFileLimit limit{0};
+    ScopedFileSizeLimit limit{0};
     CheckErr(session->Submit(SwitchModel{.model = "b/beta"}),
              ErrorCode::kIoError);
   }
-  SUBCASE("only the model record fits") {
+  SUBCASE("only a prefix of the append fits") {
     std::error_code ec;
     const auto bytes = std::filesystem::file_size(before.session_locator, ec);
     REQUIRE_FALSE(ec);
-    // The model record fits, but the following thinking record does not.
-    SessionFileLimit limit{bytes + 220};
+    ScopedFileSizeLimit limit{bytes + 1};
     CheckErr(session->Submit(SwitchModel{.model = "b/beta"}),
              ErrorCode::kIoError);
   }
   SUBCASE("a failed thinking change keeps the original request") {
-    SessionFileLimit limit{0};
+    ScopedFileSizeLimit limit{0};
     CheckErr(session->Submit(SetThinkingLevel{.level = ThinkingLevel::kOff}),
+             ErrorCode::kIoError);
+  }
+  SUBCASE("a combined model and thinking choice fails") {
+    ScopedFileSizeLimit limit{0};
+    CheckErr(session->Submit(SwitchModel{.model = "b/beta",
+                                         .thinking = ThinkingLevel::kOff}),
              ErrorCode::kIoError);
   }
   SUBCASE("the save succeeds") {
@@ -126,6 +110,18 @@ TEST_CASE("A model switch routes history only after the choice is saved") {
   CHECK(reopened->Snapshot().model == expected_model);
   CHECK(reopened->Snapshot().thinking_level == expected_level);
   CHECK(reopened->Snapshot().active_cursor == cursor);
+  const auto* saved = FindRecord<ModelChangeRecord>(
+      reopened->Snapshot(), [](const auto& entry) {
+        return entry.model_id == "b/beta" && entry.provider == "b";
+      });
+  CHECK((saved != nullptr) == switched);
+  if (saved) {
+    const auto* level = FindRecord<ThinkingLevelChangeRecord>(
+        reopened->Snapshot(),
+        [](const auto& entry) { return entry.thinking_level == "low"; });
+    REQUIRE(level != nullptr);
+    CHECK(level->parent_id == saved->id);
+  }
   REQUIRE(PromptSync(loop, *reopened, "after restart"));
   CHECK(first.size() == (switched ? 1U : 3U));
   CHECK(second.size() == (switched ? 2U : 0U));
@@ -133,12 +129,110 @@ TEST_CASE("A model switch routes history only after the choice is saved") {
                    {"private history", "next prompt", "after restart"});
 }
 
+TEST_CASE("An uncertain model save blocks further effects until recovery") {
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  TempSessionDir sessions;
+  auto models = ModelRuntime::CreateMock(
+      {.turns = {TextTurn("reply"), TextTurn("next")}});
+  auto session = OpenDurableSession(
+      loop, models, pipeline,
+      SessionOpenSpec::WithSessionId("uncertain", sessions.path()),
+      {.model = "first"});
+  REQUIRE(PromptSync(loop, *session, "start"));
+  const auto cursor = session->Snapshot().active_cursor;
+  StreamRecorder stream{*session};
+  {
+    pike::session::internal::ScopedLostAppendAcknowledgement lost;
+    CheckErr(session->Submit(SwitchModel{.model = "second"}),
+             ErrorCode::kIoError);
+  }
+  CHECK(stream.Captured().patches.empty());
+  CHECK(session->Snapshot().model == "first");
+  CHECK(session->Snapshot().active_cursor == cursor);
+  CheckErr(session->Submit(SubmitPrompt{"blocked"}), ErrorCode::kIoError);
+  CheckErr(session->Submit(RunUserBash{.command = "touch unexpected"}),
+           ErrorCode::kIoError);
+  CheckErr(session->Submit(SetSessionName{"blocked"}), ErrorCode::kIoError);
+  CheckErr(session->CycleModel(), ErrorCode::kIoError);
+  CheckErr(session->CycleThinkingLevel(), ErrorCode::kIoError);
+  CheckErr(session->ForkSnapshot(), ErrorCode::kIoError);
+  CHECK(models.Inference().RecordedRequests().size() == 1);
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(workspace.Path() + "/unexpected", ec));
+  CHECK_FALSE(ec);
+  REQUIRE(session->Submit(
+      ExportSession{.output_path = workspace.Path() + "/history.jsonl"}));
+  REQUIRE(session->Submit(CloseSession{}));
+  session.reset();
+  auto reopened = OpenDurableSession(
+      loop, models, pipeline,
+      SessionOpenSpec::Open("uncertain", sessions.path()), {.model = "first"});
+  CHECK(reopened->Snapshot().model == "second");
+  REQUIRE(PromptSync(loop, *reopened, "recovered"));
+}
+
+TEST_CASE("An explicit model and thinking choice is one saved transition") {
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  TempSessionDir sessions;
+  auto models = ModelRuntime::CreateMock({.turns = {TextTurn("reply")}});
+  auto session = OpenDurableSession(
+      loop, models, pipeline,
+      SessionOpenSpec::WithSessionId("combined", sessions.path()),
+      {.model = "first", .thinking = ThinkingLevel::kHigh});
+  REQUIRE(PromptSync(loop, *session, "start"));
+  StreamRecorder stream{*session};
+  REQUIRE(session->Submit(
+      SwitchModel{.model = "second", .thinking = ThinkingLevel::kOff}));
+  CHECK(CountPatches<SessionSettingsChanged>(stream.Captured().patches) == 1);
+  CHECK(session->Snapshot().thinking_level == "off");
+  session.reset();
+  auto reopened = OpenDurableSession(
+      loop, models, pipeline,
+      SessionOpenSpec::Open("combined", sessions.path()), {.model = "first"});
+  CHECK(reopened->Snapshot().model == "second");
+  CHECK(reopened->Snapshot().thinking_level == "off");
+}
+
+TEST_CASE(
+    "A model switch publishes each committed record once during a nested "
+    "command") {
+  SessionTestFixture fixture;
+  auto& [loop, workspace, pipeline] = fixture;
+  TempSessionDir sessions;
+  auto models = ModelRuntime::CreateMock({.turns = {TextTurn("reply")}});
+  auto session = OpenDurableSession(
+      loop, models, pipeline,
+      SessionOpenSpec::WithSessionId("nested", sessions.path()),
+      {.model = "first"});
+  REQUIRE(PromptSync(loop, *session, "start"));
+  StreamRecorder stream{*session};
+  auto rename =
+      OnPatch<SessionSettingsChanged>(*session, [&](const auto& patch) {
+        if (patch.model) REQUIRE(session->Submit(SetSessionName{"renamed"}));
+      });
+  REQUIRE(session->Submit(SwitchModel{.model = "second"}));
+  CHECK(CountPatches<RecordAppended>(stream.Captured().patches) == 2);
+  CHECK(session->Snapshot().session_name == "renamed");
+  VerifyPatchesMatchSnapshot(stream, session->Snapshot());
+  const auto cursor = session->Snapshot().active_cursor;
+  session.reset();
+  auto reopened = OpenDurableSession(
+      loop, models, pipeline, SessionOpenSpec::Open("nested", sessions.path()),
+      {.model = "first"});
+  CHECK(reopened->Snapshot().active_cursor == cursor);
+}
+
 TEST_CASE("A failed branch summary save preserves the active branch") {
   SessionTestFixture fixture;
   auto& [loop, workspace, pipeline] = fixture;
   TempSessionDir sessions;
-  auto models =
-      ModelRuntime::CreateMock({.turns = {TextTurn("one"), TextTurn("two")}});
+  const std::string summary(1024, 'x');
+  auto models = ModelRuntime::CreateMock(
+      {.turns = {TextTurn("one"), TextTurn("two"),
+                 UsageTurn(summary,
+                           {.input = 40, .output = 20, .total_tokens = 60})}});
   auto session = OpenDurableSession(
       loop, models, pipeline,
       SessionOpenSpec::WithSessionId("branch", sessions.path()),
@@ -153,12 +247,27 @@ TEST_CASE("A failed branch summary save preserves the active branch") {
       std::filesystem::file_size(session->Snapshot().session_locator, ec);
   REQUIRE_FALSE(ec);
   {
-    SessionFileLimit limit{bytes + 256};
-    CheckErr(session->Submit(SwitchBranch{.record_id = root,
-                                          .summary = std::string(1024, 'x')}),
-             ErrorCode::kIoError);
+    // Allow the head to fit, but leave too little space for the summary.
+    ScopedFileSizeLimit limit{bytes + summary.size() / 2};
+    SUBCASE("supplied summary") {
+      CheckErr(
+          session->Submit(SwitchBranch{.record_id = root, .summary = summary}),
+          ErrorCode::kIoError);
+      CHECK(changes.Captured().patches.empty());
+    }
+    SUBCASE("generated summary") {
+      CheckErr(session->Submit(
+                   SwitchBranch{.record_id = root, .generate_summary = true}),
+               ErrorCode::kIoError);
+      CHECK(CountPatches<BranchSummaryFinished>(changes.Captured().patches) ==
+            1);
+      CHECK(CountPatches<BranchSwitched>(changes.Captured().patches) == 0);
+      CHECK(ComputeSessionStats(session->Snapshot()).total_tokens == 60);
+      REQUIRE(session->Snapshot().uncommitted_summary_usage.size() == 1);
+      CHECK(session->Snapshot().uncommitted_summary_usage.front().model ==
+            "mock-model");
+    }
   }
-  CHECK(changes.Captured().patches.empty());
   CHECK(session->Snapshot().active_cursor == leaf);
   session.reset();
   auto reopened = OpenDurableSession(
@@ -167,7 +276,8 @@ TEST_CASE("A failed branch summary save preserves the active branch") {
   CHECK(reopened->Snapshot().active_cursor == leaf);
 }
 
-TEST_CASE("Session Store restores only accepted model and thinking choices") {
+TEST_CASE(
+    "A reopened Session restores only accepted model and thinking choices") {
   using namespace pike::test::property;
   enum class Action { kSwitch, kThinking, kReopen };
   struct Step {
@@ -201,8 +311,8 @@ TEST_CASE("Session Store restores only accepted model and thinking choices") {
         auto session = open();
         if (!session || !PromptSync(loop, **session, "start"))
           return "setup failed";
-        bool small = false;
-        bool high = true;
+        bool on_model_b = false;
+        bool wants_high = true;
         for (const Step& step : steps) {
           if (step.action == Action::kReopen) {
             session->reset();
@@ -212,27 +322,29 @@ TEST_CASE("Session Store restores only accepted model and thinking choices") {
             const auto change = [&]() -> Status {
               if (step.action == Action::kSwitch) {
                 return (*session)->Submit(
-                    SwitchModel{.model = small ? "a" : "b"});
+                    SwitchModel{.model = on_model_b ? "a" : "b"});
               }
-              return (*session)->Submit(SetThinkingLevel{
-                  .level = high ? ThinkingLevel::kLow : ThinkingLevel::kHigh});
+              return (*session)->Submit(
+                  SetThinkingLevel{.level = wants_high ? ThinkingLevel::kLow
+                                                       : ThinkingLevel::kHigh});
             };
             if (step.fail) {
-              SessionFileLimit limit{0};
+              ScopedFileSizeLimit limit{0};
               const auto result = change();
               if (result || result.error().code != ErrorCode::kIoError)
                 return "expected failed save";
             } else {
               if (!change()) return "expected successful save";
               if (step.action == Action::kSwitch)
-                small = !small;
+                on_model_b = !on_model_b;
               else
-                high = !high;
+                wants_high = !wants_high;
             }
           }
           const auto& state = (*session)->Snapshot();
-          if (state.model != (small ? "b" : "a")) return "model diverged";
-          if (state.thinking_level != (high && !small ? "high" : "low"))
+          if (state.model != (on_model_b ? "b" : "a")) return "model diverged";
+          if (state.thinking_level !=
+              (wants_high && !on_model_b ? "high" : "low"))
             return "thinking diverged";
         }
         return std::nullopt;

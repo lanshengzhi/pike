@@ -1364,6 +1364,12 @@ void WritePatchFields(pike::json::Writer& w,
   w.Field("aborted", p.aborted);
   if (!p.error_code.empty()) w.Field("error_code", p.error_code);
   if (!p.error_message.empty()) w.Field("error_message", p.error_message);
+  if (p.uncommitted_usage) {
+    w.Field("provider", p.uncommitted_usage->provider);
+    w.Field("model", p.uncommitted_usage->model);
+    w.Key("usage");
+    WriteHostTokenUsageJson(w, p.uncommitted_usage->usage);
+  }
 }
 
 void WritePatchFields(pike::json::Writer& w,

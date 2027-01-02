@@ -1,6 +1,7 @@
 #include "SessionInternal.hpp"
 
 #include "pike/config/AgentPaths.hpp"
+#include "pike/session/internal/SessionAppendFault.hpp"
 #include "pike/support/FileUtils.hpp"
 #include "pike/support/Overloaded.hpp"
 #include "pike/support/StringUtils.hpp"
@@ -32,6 +33,17 @@
 #include <vector>
 
 namespace pike::session {
+namespace {
+thread_local bool lose_append_acknowledgement = false;
+}  // namespace
+
+internal::ScopedLostAppendAcknowledgement::ScopedLostAppendAcknowledgement()
+    : previous_(std::exchange(lose_append_acknowledgement, true)) {}
+
+internal::ScopedLostAppendAcknowledgement::~ScopedLostAppendAcknowledgement() {
+  lose_append_acknowledgement = previous_;
+}
+
 namespace store_detail {
 
 namespace fs = std::filesystem;
@@ -155,23 +167,28 @@ Status WriteNewFileExclusive(const std::string& file_path,
   return Ok();
 }
 
-Status AppendToExistingFile(const std::string& file_path, std::string_view data,
-                            bool& uncertain) {
-  if (data.empty()) {
-    return Ok();
-  }
+struct AppendResult {
+  Status status;
+  bool uncertain{false};
+};
+
+AppendResult AppendToExistingFile(const std::string& file_path,
+                                  std::string_view data) {
   pike::UniqueFd fd{::open(file_path.c_str(), O_RDWR | O_APPEND | O_CLOEXEC)};
   if (!fd) {
     const int err = errno;
-    return Fail(err == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
-                "Failed to open session file '" + file_path +
-                    "' for append: " + std::strerror(err))
-        .WithSysOrHttpCode(err);
+    return {Fail(err == ENOENT ? ErrorCode::kNotFound : ErrorCode::kIoError,
+                 "Failed to open session file '" + file_path +
+                     "' for append: " + std::strerror(err))
+                .WithSysOrHttpCode(err)};
   }
   const off_t initial_size = ::lseek(fd.Get(), 0, SEEK_END);
   if (initial_size < 0) {
-    return Fail(ErrorCode::kIoError,
-                "Cannot determine session file size before append");
+    const int err = errno;
+    return {Fail(ErrorCode::kIoError,
+                 "Cannot determine session file size before append: " +
+                     std::string{std::strerror(err)})
+                .WithSysOrHttpCode(err)};
   }
   // A crash can leave the last line cut off. Appending to it would make the
   // next record unreadable too, and with it the way back to all earlier ones.
@@ -182,19 +199,29 @@ Status AppendToExistingFile(const std::string& file_path, std::string_view data,
     after_torn_line.append(1, '\n').append(data);
     data = after_torn_line;
   }
-  const Status wrote =
+  Status wrote =
       pike::WriteAllFd(fd.Get(), data, "session file '" + file_path + "'");
-  if (!wrote && ::lseek(fd.Get(), 0, SEEK_END) != initial_size &&
-      ::ftruncate(fd.Get(), initial_size) != 0) {
-    uncertain = true;
+  int rollback_error = 0;
+  if (!wrote) {
+    const off_t end = ::lseek(fd.Get(), 0, SEEK_END);
+    if (end < 0 ||
+        (end != initial_size && ::ftruncate(fd.Get(), initial_size) != 0)) {
+      rollback_error = errno;
+    }
   }
-  if (fd.Close() != 0) uncertain = true;
-  if (uncertain) {
-    return Fail(ErrorCode::kIoError,
-                "Session append outcome is uncertain for '" + file_path +
-                    "'. Close and reopen the session");
+  const int closed = fd.Close();
+  if (closed != 0 && rollback_error == 0) rollback_error = errno;
+  if (closed == 0 && std::exchange(lose_append_acknowledgement, false)) {
+    rollback_error = EIO;
   }
-  return wrote;
+  if (rollback_error == 0) return {std::move(wrote)};
+  const std::string cause = wrote ? "" : wrote.error().message + ". ";
+  return {.status = Fail(ErrorCode::kIoError,
+                         cause + "Session append outcome is uncertain for '" +
+                             file_path + "': " + std::strerror(rollback_error) +
+                             ". Close and reopen the session")
+                        .WithSysOrHttpCode(rollback_error),
+          .uncertain = true};
 }
 
 bool WorkspaceMatches(std::string_view session_cwd,
@@ -734,7 +761,8 @@ Result<std::string> JsonlSessionStore::CommitNewSnapshot(
 }
 
 Status JsonlSessionStore::CheckWritable(std::string_view session_id) const {
-  if (uncertain_sessions_.contains(std::string{session_id})) {
+  if (!uncertain_sessions_.empty() &&
+      uncertain_sessions_.contains(std::string{session_id})) {
     return Fail(
         ErrorCode::kIoError,
         "Session append outcome is uncertain. Close and reopen the session");
@@ -775,11 +803,9 @@ Status JsonlSessionStore::AppendStoredRecords(
         rec.turn_id ? std::string_view{*rec.turn_id} : std::string_view{});
     payload.push_back('\n');
   }
-  bool uncertain = false;
-  Status result =
-      store_detail::AppendToExistingFile(*file_path, payload, uncertain);
-  if (uncertain) uncertain_sessions_.emplace(session_id);
-  return result;
+  auto result = store_detail::AppendToExistingFile(*file_path, payload);
+  if (result.uncertain) uncertain_sessions_.emplace(session_id);
+  return std::move(result.status);
 }
 
 std::string JsonlSessionStore::BuildSessionFilePath(

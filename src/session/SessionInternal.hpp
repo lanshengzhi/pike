@@ -561,6 +561,8 @@ class ReadModelBroker {
 
   [[nodiscard]] const ReadModelBase& State() const noexcept { return state_; }
   void Publish(ReadModelPatchPayload payload);
+  // Apply all patches for one committed transition before notifying observers.
+  void PublishBatch(const std::function<void()>& publish);
   [[nodiscard]] std::uint64_t Subscribe(
       std::function<void(const ReadModelEvent&)> live);
   void Unsubscribe(std::uint64_t id) noexcept;

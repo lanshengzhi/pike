@@ -143,7 +143,9 @@ class SessionChannel {
   [[nodiscard]] pike::session::ReadModelSubscription Subscribe(
       EventCallback callback);
 
-  [[nodiscard]] pike::Result<void> SwitchModel(std::string_view model);
+  [[nodiscard]] pike::Result<void> SwitchModel(
+      std::string_view model,
+      std::optional<pike::ai::ThinkingLevel> thinking = std::nullopt);
   [[nodiscard]] pike::Result<std::optional<ModelCycleResult>> CycleModel(
       bool backward = false);
   [[nodiscard]] pike::Result<std::optional<pike::ai::ThinkingLevel>>

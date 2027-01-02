@@ -201,7 +201,7 @@ Set `session_spec.disabled_skills` initially. `set_disabled_skills` takes and re
 
 Read effective settings from the snapshot. `session_settings_changed` carries only changed fields in one patch. `branch_switched` and `session_replaced` carry the model and thinking level they restore. `resources_reloaded` reports resource changes. Use `reload_resources` to reread files.
 
-Once history exists, Pike saves a model or thinking change before publishing it. If the save fails and rollback succeeds, the next prompt uses the previous settings. If the append outcome is uncertain, Pike returns `io_error` and blocks further execution and writes. Inspect the snapshot or export the committed records, then close and reopen the session.
+Once history exists, Pike saves a model or thinking change before publishing it. If the save fails and rollback succeeds, the next prompt uses the previous settings. If the append outcome is uncertain, Pike returns `io_error` and blocks further commands except cancellation, queue clearing, export and close. Inspect the snapshot or export the committed records, then close and reopen the session.
 
 - `get_available_models` returns `models` with `key`, `id`, `provider`, `name`, `context_window`, `max_output_tokens`, `supports_reasoning` and `reasoning_levels`, plus `active_provider` and `active_model`. When idle, use `switch_model` with `model` or `cycle_model` with optional `backward`.
 - `get_available_thinking_levels` returns `levels` and `active_thinking_level`. Use `set_thinking_level` with `level` or `cycle_thinking_level`. Pike clamps `thinking_level` to the active model. A `thinking_level_change` record can preserve a different `requested_level` for a later model.
@@ -221,7 +221,7 @@ Use `set_session_name` with `name` to rename the whole session. The latest renam
 
 `switch_branch` accepts `record_id` or `turn_id`. The latter selects the last committed record of that run on the active lineage. Send `record_id: null` or an empty string for the position before Session Genesis. Pike records the Branch Head in the same session. Switching leaves other branches and workspace files in place.
 
-`branch_switched` reports `active_cursor`, `lineage`, the current `session_name` and restored branch settings including `provider`, `model`, `thinking_level` and `compaction_count`. Supply `summary` or request `generate_summary: true` with optional `summary_instructions`. Generation can outlast the response. Track `branch_summary_started` and `branch_summary_finished` (`success`, `aborted` and optional `error_code` and `error_message`). Pike saves the Branch Head and summary together before switching. A failed save leaves the previous branch active.
+`branch_switched` reports `active_cursor`, `lineage`, the current `session_name` and restored branch settings including `provider`, `model`, `thinking_level` and `compaction_count`. Supply `summary` or request `generate_summary: true` with optional `summary_instructions`. Generation can outlast the response. Track `branch_summary_started` and `branch_summary_finished` (`success`, `aborted` and optional `error_code` and `error_message`). Pike saves the Branch Head and summary together before switching. A failed save leaves the previous branch active. When a generated summary reports usage and its save fails, `branch_summary_finished` carries `provider`, `model` and `usage`. The live session totals include that usage until the session closes or is replaced.
 
 ### Fork a session
 

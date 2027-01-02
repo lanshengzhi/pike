@@ -87,6 +87,7 @@ struct ModelSwitched {
   std::string model{};
   // Level named beside the model in the scoped list (`model:level`).
   std::optional<pike::ai::ThinkingLevel> scoped_thinking{};
+  std::optional<pike::ai::ThinkingLevel> thinking{};
 };
 struct ModelCleared {};
 // Model metadata may have changed under the active model.

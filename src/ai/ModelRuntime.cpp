@@ -2704,15 +2704,17 @@ pike::Result<ModelRuntime::CatalogView::PreparedModel>
 ModelRuntime::CatalogView::PrepareModel(std::string_view spec) const {
   const auto* i = ConstImpl();
   if (!i) return pike::Fail(pike::ErrorCode::kInternal, "null ModelRuntime");
-  PreparedModel choice;
+  PreparedModel choice{i};
   if (i->is_mock) {
     PIKE_TRY(ValidateModel(spec));
     choice.info_ = i->ResolveModelInfo(spec);
-    choice.provider_ =
-        choice.info_ ? choice.info_->provider : i->active_provider;
-    choice.model_ = choice.info_   ? choice.info_->id
-                    : spec.empty() ? i->active_model
-                                   : std::string{spec};
+    if (choice.info_) {
+      choice.provider_ = choice.info_->provider;
+      choice.model_ = choice.info_->id;
+    } else {
+      choice.provider_ = i->active_provider;
+      choice.model_ = spec.empty() ? i->active_model : std::string{spec};
+    }
   } else {
     PIKE_ASSIGN_OR_RETURN(auto route, i->ResolveRoute(spec));
     choice.provider_ = std::move(route.provider);
@@ -2724,6 +2726,7 @@ ModelRuntime::CatalogView::PrepareModel(std::string_view spec) const {
 
 void ModelRuntime::CatalogView::ActivateModel(PreparedModel choice) const {
   auto* i = MutableImpl();
+  if (!i || i != choice.owner_) return;
   i->active_provider = std::move(choice.provider_);
   i->active_model = std::move(choice.model_);
 }

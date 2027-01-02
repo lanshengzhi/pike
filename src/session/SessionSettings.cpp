@@ -113,7 +113,9 @@ void SessionSettings::On(const ModelSwitched& change) {
   // so it must not undo a level picked since.
   const bool same_model = IsActiveModel(change.model);
   MoveToModel(change.model, effective_.provider);
-  if (!same_model || change.scoped_thinking) {
+  if (change.thinking) {
+    On(SetThinkingLevel{.level = *change.thinking});
+  } else if (!same_model || change.scoped_thinking) {
     ResolveThinkingForModel(change.scoped_thinking);
   }
 }
