@@ -211,7 +211,7 @@ TEST_CASE("McpHost: HTTP SSE, paging, recovery, bearer 401, OAuth PKCE") {
     const auto rec = h.Call("mcp__sse__echo", R"({"k":"after-reinit"})", "c2");
     // L4 Q437 requires a fresh call after session recovery.
     CHECK_FALSE(rec.success);
-    CheckHas(rec.error.message, "may have arrived");
+    CHECK(rec.effect == ai::ToolEffect::kUnknown);
     const auto later =
         h.Call("mcp__sse__echo", R"({"k":"after-reinit"})", "c3");
     CHECK(later.success);
@@ -2508,7 +2508,7 @@ TEST_CASE(
     CHECK(br.WaitAll(2000ms));
     // L4 Q437 requires a fresh call even after successful step-up.
     CHECK_FALSE(write_out.success);
-    CheckHas(write_out.error.message, "may have arrived");
+    CHECK(write_out.effect == ai::ToolEffect::kUnknown);
     const auto later = h.Call("mcp__stepup_srv__write_op", "{}", "w3");
     REQUIRE(later.success);
     CHECK(later.content == "wrote-ok");

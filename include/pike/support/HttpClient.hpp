@@ -37,6 +37,12 @@ struct HttpResponse {
   bool truncated{false};
 };
 
+// Shared with the caller so cancellation can distinguish an unsent POST from
+// one whose body libcurl has started reading.
+struct HttpUpload {
+  bool started{false};
+};
+
 // A single HTTP/SSE transfer driven to completion on the EventLoop.
 struct HttpRequest {
   std::string method{"POST"};
@@ -52,7 +58,7 @@ struct HttpRequest {
   // (neither writing to the primary trace file nor opening a .reqN sibling).
   bool record_trace{true};
   // Refuse a second upload even if libcurl tries to rewind a failed POST.
-  bool single_send{false};
+  std::shared_ptr<HttpUpload> single_send{};
 };
 
 // Terminal outcome of one transfer, delivered to on_complete exactly once.

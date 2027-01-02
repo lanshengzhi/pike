@@ -181,7 +181,7 @@ For a shell command requested by the operator, `run_user_bash` takes `command`, 
 
 ## MCP
 
-Pike can retry connection setup after credential renewal. An MCP tool call that encounters HTTP 401, 403 or 404 can already have taken effect. Pike reports the uncertain outcome and requires a new authorized call. After a session expires, Pike initializes a new session and checks its tool catalog before accepting later calls. On interruption or timeout, Pike sends a best-effort `notifications/cancelled` for a pending call using its original request ID. The service may still finish the operation.
+Pike can retry connection setup after credential renewal. An MCP tool call that encounters HTTP 401, 403 or 404 can already have taken effect. Pike reports that the call **may have arrived** and requires a new authorized call. After a session expires, Pike initializes a new session and checks its tool catalog before accepting later calls. On those HTTP errors, interruption or timeout, Pike sends a best-effort `notifications/cancelled` for an abandoned call using its original request ID. The service may still finish the operation.
 
 `session_spec.mcp_mode` selects `discover_config`, `explicit_only` or `disabled`. Under discovery, `explicit_mcp_servers` overlays user and trusted project definitions by name. Explicit servers can run independently of project trust. For stdio `pike --mode host`, loaded `mcp.json` startup failures follow [MCP configuration](configuration.md#mcp-configuration) before the Host endpoint opens and before any protocol frame is written. Malformed `mcp.json` during `daemon_run` startup fails with `error_phase: "startup"`. `daemon_open_session` and `daemon_attach` can instead start without configured servers and report diagnostics.
 

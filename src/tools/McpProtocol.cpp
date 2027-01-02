@@ -682,13 +682,11 @@ pike::Error McpProtocolError::ToError() const {
 std::string EncodeCancellation(std::int64_t id) {
   pike::json::Writer w;
   w.BeginObject();
-  w.Field("jsonrpc", "2.0");
-  w.Field("method", "notifications/cancelled");
-  w.BeginObject("params");
   w.Field("requestId", id);
   w.EndObject();
-  w.EndObject();
-  return w.Finish();
+  return EncodeJsonRpcOutbound(std::nullopt, "notifications/cancelled",
+                               w.Finish(), "notification")
+      .value_or("");
 }
 
 McpResult<std::string> EncodeMcpResultResponse(McpIdKind id_kind,
@@ -959,16 +957,15 @@ pike::AsyncOp McpPeer::StartRequest(
   if (!frame.has_value()) {
     return fail(Attribute(std::move(frame.error())));
   }
-  return exchange(id, kind, method, *frame, timeout, tool_call_id,
-                  [this, cb = std::move(on_complete)](
-                      McpResult<McpIncoming> reply) mutable {
-                    if (!cb) return;
-                    if (!reply.has_value()) {
-                      cb(std::unexpected(Attribute(std::move(reply.error()))));
-                    } else {
-                      cb(std::move(reply));
-                    }
-                  });
+  return exchange(
+      id, kind, method, *frame, timeout, tool_call_id,
+      [weak = Weak(),
+       cb = std::move(on_complete)](McpResult<McpIncoming> reply) mutable {
+        if (!cb) return;
+        if (auto* self = weak.Get(); self && !reply)
+          reply = std::unexpected(self->Attribute(std::move(reply.error())));
+        cb(std::move(reply));
+      });
 }
 
 pike::AsyncOp McpPeer::HandleServerRequest(
@@ -1151,15 +1148,12 @@ template <typename T, typename ParseFn>
 pike::AsyncOp McpToolSource::StartParsedOp(
     std::string_view method, std::string_view params, ParseFn&& parse,
     std::move_only_function<void(McpResult<T>)> on_complete,
-    std::string_view tool_call_id) {
+    std::string_view tool_call_id, McpRequestKind kind) {
   const pike::OpId op = loop_.CreateOp();
   const McpExchange exchange = MakeExchange();
   pike::EventLoop& lp = loop_;
   pike::AsyncOp inner = peer_.StartRequest(
-      method, params,
-      method == "tools/call" ? McpRequestKind::kToolCall
-                             : McpRequestKind::kNormal,
-      request_timeout_, exchange,
+      method, params, kind, request_timeout_, exchange,
       [this, &lp, op, parse = std::forward<ParseFn>(parse),
        cb = std::move(on_complete)](McpResult<McpIncoming> reply) mutable {
         if (cb) {
@@ -1208,14 +1202,15 @@ pike::AsyncOp McpToolSource::StartCallTool(std::string_view tool_name,
   return StartParsedOp<McpCallResult>(
       "tools/call", w.Finish(), &ParseCallToolResult,
       [cb = std::move(on_complete)](McpResult<McpCallResult> result) mutable {
-        if (!result && result.error().kind != McpErrorKind::kRemoteError) {
+        if (!result && !result.error().unsent &&
+            result.error().kind != McpErrorKind::kRemoteError) {
           result.error().message +=
               ". The MCP tool call may have arrived and taken effect. "
               "A new authorized call is required to try again.";
         }
         if (cb) cb(std::move(result));
       },
-      tool_call_id);
+      tool_call_id, McpRequestKind::kToolCall);
 }
 
 pike::AsyncOp McpToolSource::StartListResources(

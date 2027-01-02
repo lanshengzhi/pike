@@ -29,6 +29,10 @@ struct StreamServer {
   int sessions{0};
   int listings{0};
   bool withdraw_on_reconnect{false};
+  bool expire_get{false};
+  bool expire_second_page{false};
+  bool delay_reconnect{false};
+  bool reject_reconnect{false};
   int call_status{200};
   std::string received_id{};
   std::vector<std::pair<std::string, std::string>> cancellations{};
@@ -37,6 +41,8 @@ struct StreamServer {
         const auto req = testing::ParseRecordedRequest(raw);
         if (req.method == "GET") {
           get_ids.emplace_back(req.Header("last-event-id"));
+          if (expire_get && get_ids.size() == 1U)
+            return testing::HttpResponseScript{.status = 404};
           if (get_ids.size() == 1U && !get_body.empty())
             return sse::SseResponse({get_body});
           return testing::HttpResponseScript{
@@ -62,10 +68,21 @@ struct StreamServer {
               R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1"}}})");
           response.headers.emplace_back("Mcp-Session-Id",
                                         std::to_string(++sessions));
+          if (sessions == 2 && delay_reconnect)
+            response.chunk_delays_ms = {100};
+          if (sessions == 2 && reject_reconnect)
+            return sse::JsonResponse(
+                prefix + R"(,"error":{"code":-32603,"message":"rejected"}})");
           return response;
         }
         if (method == "tools/list") {
           ++listings;
+          if (expire_second_page && sessions == 1 && listings == 2)
+            return sse::JsonResponse(
+                prefix +
+                R"(,"result":{"tools":[{"name":"old","inputSchema":{"type":"object"}}],"nextCursor":"old-page"}})");
+          if (expire_second_page && sessions == 1 && listings == 3)
+            return testing::HttpResponseScript{.status = 404};
           if (withdraw_on_reconnect && sessions > 1)
             return sse::JsonResponse(prefix + R"(,"result":{"tools":[]}})");
           return sse::JsonResponse(
@@ -90,11 +107,19 @@ struct StreamServer {
         response.keep_open_after_chunks = hold_open;
         return response;
       }};
-  Result<McpHost> Start() {
+  Result<McpHost> Start(McpAuthRefreshCallback refresh = {}) {
     auto def = MakeHttpMcpServer("demo", server.BaseUrl() + "/mcp");
     def.http.request_timeout = request_timeout;
     def.http.max_response_bytes = 4096;
-    return StartMcpHostSync(h.loop, h.pipeline, {.servers = {def}});
+    def.scope = McpConfigScope::kExplicit;
+    return RunOpSync<Result<McpHost>>(
+        h.loop,
+        [&](auto done) {
+          return McpHost::Start(h.loop, h.pipeline, {.servers = {def}},
+                                std::move(done),
+                                {.on_auth_refresh = std::move(refresh)});
+        },
+        5s, Fail(ErrorCode::kTimeout, "setup timed out"));
   }
 };
 }  // namespace
@@ -132,6 +157,62 @@ TEST_CASE("MCP session recovery withdraws a removed tool before later calls") {
   CHECK(peer.calls == 1);
 }
 
+TEST_CASE("MCP session recovery discards the expired catalog") {
+  StreamServer peer;
+  peer.withdraw_on_reconnect = true;
+  SUBCASE("standalone GET") { peer.expire_get = true; }
+  SUBCASE("catalog page") {
+    peer.expire_second_page = true;
+    peer.get_body =
+        R"(data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}
+
+)";
+  }
+  auto host = peer.Start();
+  REQUIRE(host);
+  REQUIRE(PumpUntil(
+      peer.h.loop,
+      [&] {
+        return peer.sessions == 2 &&
+               !peer.h.pipeline.HasTool("mcp__demo__echo");
+      },
+      2s));
+  CHECK_FALSE(peer.h.pipeline.HasTool("mcp__demo__old"));
+  CHECK(peer.listings == (peer.expire_get ? 2 : 4));
+  CHECK(peer.calls == 0);
+}
+
+TEST_CASE("MCP session recovery survives interruption of its initiating tool") {
+  StreamServer peer;
+  peer.call_status = 404;
+  peer.delay_reconnect = true;
+  auto host = peer.Start();
+  REQUIRE(host);
+  const std::vector<ToolCallRequest> calls{
+      {.id = "first", .name = "mcp__demo__echo", .arguments = "{}"}};
+  const auto op = peer.h.pipeline.StartBatch(calls, [](auto) {});
+  REQUIRE(PumpUntil(peer.h.loop, [&] { return peer.sessions == 2; }, 2s));
+  CHECK(peer.h.pipeline.Cancel(op));
+  REQUIRE(PumpUntil(peer.h.loop, [&] { return peer.get_ids.size() == 2; }, 2s));
+  CHECK(peer.calls == 1);
+  CHECK(peer.h.Call("mcp__demo__echo", "{}", "next").success);
+  CHECK(peer.calls == 2);
+}
+
+TEST_CASE("MCP session recovery failure preserves possible delivery") {
+  StreamServer peer;
+  peer.call_status = 404;
+  peer.reject_reconnect = true;
+  auto host = peer.Start();
+  REQUIRE(host);
+  const auto result = peer.h.Call("mcp__demo__echo", "{}");
+  CHECK_FALSE(result.success);
+  CheckHas(result.error.message, "may have arrived");
+  CHECK(result.effect == ai::ToolEffect::kUnknown);
+  CHECK(peer.calls == 1);
+  CHECK_FALSE(peer.h.pipeline.HasTool("mcp__demo__echo"));
+}
+
 TEST_CASE("MCP never repeats a tool effect through an indirect route") {
   StreamServer peer;
   peer.call_status = 404;
@@ -163,9 +244,15 @@ TEST_CASE("MCP cancels a timed-out stdio call once using its RPC ID") {
   CheckHas(result.error.message, "may have arrived");
   const auto witness = h.Call("mcp__demo__echo", R"({"text":"next"})", "next");
   REQUIRE(witness.success);
-  CHECK(
-      witness.content ==
-      R"(3:{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}})");
+  const auto separator = witness.content.find(':');
+  REQUIRE(separator != std::string::npos);
+  const auto notice = ParseJson(witness.content.substr(separator + 1));
+  CHECK(notice.GetString("method") == "notifications/cancelled");
+  const auto* params = notice.Find("params");
+  REQUIRE(params);
+  const auto* id = params->Find("requestId");
+  REQUIRE(id);
+  CHECK(json::Write(*id) == witness.content.substr(0, separator));
 }
 
 TEST_CASE("MCP cancels an abandoned HTTP call once on its original session") {
@@ -196,12 +283,18 @@ TEST_CASE(
     "Property: MCP service effects follow explicit calls across session "
     "changes") {
   property::Property<int> property;
-  property.generate = [](auto& rng) { return rng.Below(2) == 0 ? 200 : 404; };
+  property.generate = [](auto& rng) {
+    return std::array{200, 401, 403, 404}.at(rng.Below(4));
+  };
   property.print = [](int status) { return std::to_string(status); };
   property.run =
       [](const std::vector<int>& statuses) -> std::optional<std::string> {
     StreamServer peer;
-    auto host = peer.Start();
+    auto host = peer.Start([](const McpAuthRefreshRequest&, auto done) {
+      done(McpAuthRefreshResponse{
+          .refreshed = true, .headers = {{"Authorization", "Bearer fresh"}}});
+      return AsyncOp{};
+    });
     if (!host) return "setup failed";
     int expected_sessions = 1;
     int effects = 0;
@@ -219,7 +312,7 @@ TEST_CASE(
     return std::nullopt;
   };
   property::Check(property, {.runs = 12, .max_ops = 5});
-  property::CheckExhaustive<int>(property, {200, 404}, {.depth = 3});
+  property::CheckExhaustive<int>(property, {200, 401, 403, 404}, {.depth = 3});
 }
 
 TEST_CASE("MCP streams resume only from a complete accepted GET event") {

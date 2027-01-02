@@ -131,6 +131,7 @@ struct McpProtocolError {
   long http_status{0};
   std::string authorization_url{};
 
+  bool unsent{false};
   [[nodiscard]] pike::Error ToError() const;
 };
 
@@ -414,8 +415,9 @@ class McpToolSource {
     return peer_.Instructions();
   }
 
-  void SetCatalogChanged(std::function<void()> callback) {
-    catalog_changed_ = std::move(callback);
+  void SetSessionRecoveryHandler(
+      std::function<void(const McpResult<void>&)> callback) {
+    on_session_recovered_ = std::move(callback);
   }
   [[nodiscard]] pike::AsyncOp StartCallTool(std::string_view tool_name,
                                             std::string_view arguments_json,
@@ -436,14 +438,15 @@ class McpToolSource {
   pike::EventLoop& loop_;
   McpPeer peer_;
   std::chrono::milliseconds request_timeout_{60000};
-  std::function<void()> catalog_changed_{};
+  std::function<void(const McpResult<void>&)> on_session_recovered_{};
 
  private:
   template <typename T, typename ParseFn>
   [[nodiscard]] pike::AsyncOp StartParsedOp(
       std::string_view method, std::string_view params, ParseFn&& parse,
       std::move_only_function<void(McpResult<T>)> on_complete,
-      std::string_view tool_call_id = {});
+      std::string_view tool_call_id = {},
+      McpRequestKind kind = McpRequestKind::kNormal);
 };
 
 struct McpOAuthChallenge {

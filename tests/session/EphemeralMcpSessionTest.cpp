@@ -905,7 +905,8 @@ TEST_CASE(
   const auto* tr1 = find_tool_rec("tc-r401");
   REQUIRE(tr1 != nullptr);
   CHECK_FALSE(tr1->success);
-  CheckHas(tr1->content, "may have arrived");
+  CHECK(tr1->effect == ai::ToolEffect::kUnknown);
+  CHECK(srv.CountRpcMethod("tools/call") == 1);
 
   // 2. Live HTTP 403 refreshes the credentials for later calls.
   srv.RequireBearer("tok-3", 403);
@@ -932,7 +933,8 @@ TEST_CASE(
   const auto* tr2 = find_tool_rec("tc-r403");
   REQUIRE(tr2 != nullptr);
   CHECK_FALSE(tr2->success);
-  CheckHas(tr2->content, "may have arrived");
+  CHECK(tr2->effect == ai::ToolEffect::kUnknown);
+  CHECK(srv.CountRpcMethod("tools/call") == 2);
 
   REQUIRE(ch.Submit(SubmitPrompt{.prompt = "new call"}).has_value());
   REQUIRE(PumpUntil(
@@ -993,7 +995,8 @@ TEST_CASE(
   const auto* tr4 = find_tool_rec("tc-stillbad");
   REQUIRE(tr4 != nullptr);
   CHECK_FALSE(tr4->success);
-  CheckHas(tr4->content, "may have arrived");
+  CHECK(tr4->effect == ai::ToolEffect::kUnknown);
+  CHECK(srv.CountRpcMethod("tools/call") == 5);
 
   // 5. Cancellable auth refresh: InterruptRun invokes the AsyncOp::cancel hook.
   bool refresh_cancelled = false;

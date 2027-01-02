@@ -359,6 +359,7 @@ struct HttpClient::Impl {
     OpId op{0};
     UniqueCurlSlist request_headers{};
     std::string request_body{};
+    std::shared_ptr<HttpUpload> upload{};
     std::size_t sent{0};
     Handlers handlers{};
     std::string header_block{};
@@ -622,7 +623,9 @@ struct HttpClient::Impl {
   static size_t ReadOnce(char* ptr, size_t size, size_t nmemb, void* userp) {
     auto& ctx = *static_cast<RequestCtx*>(userp);
     const auto remaining = ctx.request_body.size() - ctx.sent;
-    if (remaining == 0) return CURL_READFUNC_ABORT;
+    if (remaining == 0 || (ctx.sent == 0 && ctx.upload->started))
+      return CURL_READFUNC_ABORT;
+    ctx.upload->started = true;
     const auto count = std::min(remaining, size * nmemb);
     std::memcpy(ptr, ctx.request_body.data() + ctx.sent, count);
     ctx.sent += count;
@@ -718,6 +721,7 @@ struct HttpClient::Impl {
     if (!request.body.empty()) {
       raw->request_body = std::move(request.body);
       if (request.single_send) {
+        raw->upload = std::move(request.single_send);
         curl_easy_setopt(easy_raw, CURLOPT_FRESH_CONNECT, 1L);
         curl_easy_setopt(easy_raw, CURLOPT_READFUNCTION, &Impl::ReadOnce);
         curl_easy_setopt(easy_raw, CURLOPT_READDATA, raw);
