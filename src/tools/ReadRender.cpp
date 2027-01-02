@@ -186,7 +186,7 @@ constexpr std::array<std::string_view, 5> kLineEndingNames = {
 constexpr std::array<std::string_view, 5> kImageMimeNames = {
     "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"};
 constexpr std::array<std::string_view, 3> kPastEofNames = {"none", "at_eof",
-                                                           "tail_fallback"};
+                                                           "beyond_eof"};
 constexpr std::array<std::string_view, 5> kStopNames = {
     "end_of_file", "empty_file", "line_limit_reached", "budget_exhausted",
     "line_truncated"};
@@ -222,14 +222,8 @@ constexpr std::string_view Plural(std::uint64_t n, std::string_view s,
 std::optional<ReadCursor> NextCursorOf(const PageStop& stop) noexcept {
   if (const auto* s = std::get_if<LineLimitReached>(&stop)) return s->next;
   if (const auto* b = std::get_if<BudgetExhausted>(&stop)) return b->next;
+  if (const auto* line = std::get_if<LineTruncated>(&stop)) return line->next;
   return std::nullopt;
-}
-
-std::optional<ReadCursor> NextTextCursor(const TextProjection& text) noexcept {
-  if (text.line_truncated_cursor.has_value()) {
-    return text.line_truncated_cursor;
-  }
-  return NextCursorOf(text.stop);
 }
 
 std::string FormatContinueArgs(const ReadCursor& next, const ReadRequest& req) {
@@ -280,34 +274,19 @@ std::string FormatTextHeader(const ReadOutcome& outcome,
                              const TextProjection& text,
                              std::string_view path) {
   if (std::holds_alternative<EmptyFile>(text.stop)) {
-    return text.past_eof == PastEofKind::kAtEof
+    return text.past_eof == PastEofKind::kBeyondEof
                ? pike::StrCat({"File: ", path, " (offset ",
                                std::to_string(text.requested_offset),
                                " is past EOF; empty file, 0 lines)"})
                : pike::StrCat({"File: ", path, " (empty file, 0 lines)"});
   }
-  if (text.past_eof == PastEofKind::kAtEof) {
+  if (text.past_eof != PastEofKind::kNone) {
     const std::uint64_t total = text.total_lines.value_or(0U);
-    return pike::StrCat({"File: ", path, " (offset ",
-                         std::to_string(text.requested_offset),
-                         " is past EOF; file has ", std::to_string(total), " ",
-                         Plural(total, "line", "lines"), ")"});
-  }
-  if (text.past_eof == PastEofKind::kTailFallback && !text.page.lines.empty()) {
-    const std::uint64_t total = text.total_lines.value_or(0U);
-    std::string prefix = pike::StrCat(
-        {"File: ", path, " (offset ", std::to_string(text.requested_offset),
-         " is past EOF; file has ", std::to_string(total), " ",
-         Plural(total, "line", "lines"), " — showing "});
-    if (text.line_numbers_omitted) {
-      const std::uint64_t c = text.page.lines.size();
-      return pike::StrCat({prefix, "last ", std::to_string(c), " ",
-                           Plural(c, "line", "lines"),
-                           "; line numbers omitted)"});
-    }
     return pike::StrCat(
-        {prefix, "lines ", std::to_string(text.page.lines.front().line_number),
-         "-", std::to_string(text.page.lines.back().line_number), ")"});
+        {"File: ", path, " (offset ", std::to_string(text.requested_offset),
+         text.past_eof == PastEofKind::kAtEof ? " is at EOF; file has "
+                                              : " is past EOF; file has ",
+         std::to_string(total), " ", Plural(total, "line", "lines"), ")"});
   }
   if (text.line_numbers_omitted) {
     const std::uint64_t c = text.page.lines.size();
@@ -342,42 +321,25 @@ std::string FormatTextHeader(const ReadOutcome& outcome,
 std::string FormatRangeFooter(const ReadOutcome& outcome,
                               const TextProjection& text,
                               const ReadRequest& req) {
-  if (text.past_eof == PastEofKind::kTailFallback && !text.page.lines.empty()) {
-    const std::uint64_t total = text.total_lines.value_or(0U);
-    if (text.line_numbers_omitted) {
-      const std::uint64_t c = text.page.lines.size();
-      return pike::StrCat({"[offset ", std::to_string(text.requested_offset),
-                           " is past EOF; file has ", std::to_string(total),
-                           " ", Plural(total, "line", "lines"),
-                           " — showing last ", std::to_string(c), " ",
-                           Plural(c, "line", "lines"),
-                           "; line numbers omitted]"});
-    }
-    return pike::StrCat(
-        {"[offset ", std::to_string(text.requested_offset),
-         " is past EOF; file has ", std::to_string(total), " ",
-         Plural(total, "line", "lines"), " — showing lines ",
-         std::to_string(text.page.lines.front().line_number), "-",
-         std::to_string(text.page.lines.back().line_number), "]"});
-  }
   if (text.line_numbers_omitted) {
     const std::uint64_t c = text.page.lines.size();
     const std::string sz = FormatByteSize(outcome.identity.size);
-    return text.has_more
-               ? pike::StrCat({"[Showing ", std::to_string(c), " ",
-                               Plural(c, "line", "lines"), " from tail of ", sz,
-                               " file; line numbers omitted, truncated]"})
-               : pike::StrCat({"[Last ", std::to_string(c), " ",
-                               Plural(c, "line", "lines"), " of ", sz,
-                               " file; line numbers omitted]"});
+    if (const auto next = NextCursorOf(text.stop); next.has_value()) {
+      return pike::StrCat({"[Showing ", std::to_string(c), " ",
+                           Plural(c, "line", "lines"), " from tail of ", sz,
+                           " file; line numbers omitted. Continue with ",
+                           FormatContinueArgs(*next, req), ".]"});
+    }
+    return pike::StrCat({"[Last ", std::to_string(c), " ",
+                         Plural(c, "line", "lines"), " of ", sz,
+                         " file; line numbers omitted]"});
   }
   if (text.page.lines.empty()) {
     return {};
   }
   const std::int64_t first = text.page.lines.front().line_number;
   const std::int64_t last = text.page.lines.back().line_number;
-  if (text.has_more || text.line_truncated_cursor.has_value()) {
-    const auto next = NextTextCursor(text);
+  if (const auto next = NextCursorOf(text.stop); next.has_value()) {
     std::string range =
         text.total_lines.has_value()
             ? pike::StrCat({"Showing lines ", std::to_string(first), "-",
@@ -389,13 +351,8 @@ std::string FormatRangeFooter(const ReadOutcome& outcome,
                             " file (scanned ",
                             FormatByteSize(text.bytes_scanned), " / ",
                             FormatByteSize(outcome.identity.size), ")"});
-    if (next.has_value()) {
-      return pike::StrCat({"[", range, ". Continue with ",
-                           FormatContinueArgs(*next, req), ".]"});
-    }
-    return pike::StrCat({"[", range,
-                         ". Line exceeded page budget; showing prefix. Inspect "
-                         "full line with bash/jq/python.]"});
+    return pike::StrCat(
+        {"[", range, ". Continue with ", FormatContinueArgs(*next, req), ".]"});
   }
   if (first > 1) {
     return text.total_lines.has_value()
@@ -433,7 +390,10 @@ std::string FormatContinuationFooter(
             return pike::StrCat({"[Truncated at budget limit. Continue with ",
                                  FormatContinueArgs(s.next, req), ".]"});
           },
-          [](const LineTruncated&) -> std::string { return {}; },
+          [&](const LineTruncated& s) {
+            return pike::StrCat(
+                {"[Continue with ", FormatContinueArgs(s.next, req), ".]"});
+          },
       },
       stop);
 }
@@ -452,18 +412,16 @@ void WriteCommonHeader(pike::json::Writer& w, std::string_view canon,
   w.Field("page_hash", pike::FormatHex16(page_hash));
 }
 
-void WriteStopBudgetAndNext(
-    pike::json::Writer& w, const PageStop& stop, const BudgetUsage& budget,
-    std::string_view disp, const ReadRequest& req,
-    const std::optional<ReadCursor>& line_truncated_cursor = std::nullopt) {
+void WriteStopBudgetAndNext(pike::json::Writer& w, const PageStop& stop,
+                            const BudgetUsage& budget, std::string_view disp,
+                            const ReadRequest& req) {
   w.Field("page_stop", kStopNames[stop.index()]);
   w.BeginObject("budget_used");
   w.Field("lines", budget.lines);
   w.Field("chars", budget.chars);
   w.Field("est_tokens", budget.est_tokens);
   w.EndObject();
-  const auto next = line_truncated_cursor.has_value() ? line_truncated_cursor
-                                                      : NextCursorOf(stop);
+  const auto next = NextCursorOf(stop);
   if (next.has_value()) {
     w.BeginObject("next_read");
     w.Field("path", disp);
@@ -481,7 +439,7 @@ pike::Result<std::string> RenderTextModelView(const ReadOutcome& outcome,
                                               const TextProjection& text,
                                               std::string_view path,
                                               const ReadRequest& req) {
-  if (text.past_eof == PastEofKind::kAtEof ||
+  if (text.past_eof != PastEofKind::kNone ||
       std::holds_alternative<EmptyFile>(text.stop)) {
     return FormatTextHeader(outcome, text, path);
   }
@@ -506,14 +464,13 @@ pike::Result<std::string> RenderTextModelView(const ReadOutcome& outcome,
       out.push_back('\n');
     }
   }
-  const bool is_full_from_start =
-      text.past_eof == PastEofKind::kNone && !text.line_numbers_omitted &&
-      !text.has_more && !text.line_truncated_cursor.has_value() &&
-      !text.page.lines.empty() && text.page.lines.front().line_number == 1;
-  const std::string range_footer =
-      is_full_from_start && !std::holds_alternative<LineTruncated>(text.stop)
-          ? std::string{}
-          : FormatRangeFooter(outcome, text, req);
+  const bool is_full_from_start = text.past_eof == PastEofKind::kNone &&
+                                  !text.line_numbers_omitted &&
+                                  !text.has_more && !text.page.lines.empty() &&
+                                  text.page.lines.front().line_number == 1;
+  const std::string range_footer = is_full_from_start
+                                       ? std::string{}
+                                       : FormatRangeFooter(outcome, text, req);
   std::string symbols_footer;
   if (!text.page.lines.empty() && text.page.lines.front().line_number == 1 &&
       text.has_more && !text.line_numbers_omitted &&
@@ -658,7 +615,7 @@ pike::Result<std::string> RenderScriptReadRawText(
             if (std::holds_alternative<EmptyFile>(text.stop)) {
               return std::string{};
             }
-            if (text.past_eof == PastEofKind::kAtEof) {
+            if (text.past_eof != PastEofKind::kNone) {
               return FormatTextHeader(outcome, text, path);
             }
             std::string out;
@@ -732,8 +689,7 @@ pike::Result<std::string> RenderStructuredJson(const ReadOutcome& outcome,
             }
             if (req.anchored) w.Field("anchored", true);
             w.EndObject();
-            WriteStopBudgetAndNext(w, text.stop, text.budget_used, disp, req,
-                                   text.line_truncated_cursor);
+            WriteStopBudgetAndNext(w, text.stop, text.budget_used, disp, req);
           },
           [&](const DirectoryProjection& dir) {
             WriteCommonHeader(w, canon, outcome.file_kind, outcome.identity,
@@ -803,7 +759,7 @@ pike::Result<std::string> RenderScriptReadJson(const ReadOutcome& outcome,
                                                               line.byte_len));
             }
             w.EndArray();
-            if (const auto next = NextTextCursor(text); next.has_value()) {
+            if (const auto next = NextCursorOf(text.stop); next.has_value()) {
               w.Field("next_offset", next->offset);
               if (next->column_offset > 0) {
                 w.Field("next_column_offset", next->column_offset);
@@ -813,12 +769,9 @@ pike::Result<std::string> RenderScriptReadJson(const ReadOutcome& outcome,
               w.Field("snapshot", FormatReadSnapshot(*text.snapshot_hash));
             }
             if (req.anchored) w.Field("anchored", true);
-            w.Field("truncated",
-                    text.has_more ||
-                        std::ranges::any_of(
-                            text.page.lines, [](const LineSlice& line) {
-                              return line.soft_truncated_kept_chars > 0U;
-                            }));
+            w.Field("truncated", text.has_more);
+            w.Field("page_stop", kStopNames[text.stop.index()]);
+            w.Field("past_eof", EnumName(text.past_eof, kPastEofNames, "none"));
             w.EndObject();
             return w.Finish();
           },

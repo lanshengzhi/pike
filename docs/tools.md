@@ -11,6 +11,14 @@ Start with `pike --tools read,grep` to offer only those built-ins, or `pike --to
 
 Tool Selection affects declarations and access through helpers. Execution Policy governs an operation at dispatch. Pike starts local headless runs with full access by default. An approval can cover a single call or grant a scope for the session. Inspect the requested operation and its targets before granting access. Recheck grants when the workspace or an MCP service changes. Project Trust controls which project resources Pike loads. None of these controls confines a shell or an external service at the OS level. Each tool result records a typed `effect` (`not_started`, `definitely_no_effect`, `took_effect` or `unknown`) from actual execution state rather than result text.
 
+## Read text in pages
+
+Use `offset` to select a one-based line or directory entry. For files, `-1` selects the last line. Use `column_offset` to skip Unicode code points on the first selected line, starting at zero. Both coordinates have a maximum magnitude of 2,147,483,647. Pike rejects an explicit zero line offset and a column beyond the line.
+
+A page ends at the first partial line. Follow the displayed continuation or copy `next_read` from the tool details. In Codemode, request `structured: true` and pass `next_offset` and `next_column_offset` as `offset` and `column_offset`. Use zero when the column is absent. Keep the same `limit` and `anchored` options. A nonzero continuation column means the next fragment belongs to the last returned line. Join those fragments without inserting a newline. A cursor at the start of a line means no part of that line was delivered on the previous page.
+
+The `page_stop` and `past_eof` fields distinguish an empty file, a page at EOF and an offset beyond EOF. Both EOF positions return zero lines. A large tail read can omit the total and use a negative continuation offset. If the reverse scan cannot locate the requested line, Pike reports an incomplete scan. Choose a narrower tail range or a forward offset.
+
 ## Inspect MCP services
 
 Run `pike mcp list --offline` to read static configuration without connecting. `pike mcp --help` describes adding a stdio command or Streamable HTTP endpoint, selecting the project file and managing MCP login. A configured stdio service can start a local program. Check the command, endpoint and project source before connecting. `mcp.json` startup validation is covered in [MCP configuration](configuration.md#mcp-configuration); it can refuse Print or `pike --mode host` startup even when server connections would start in the background.

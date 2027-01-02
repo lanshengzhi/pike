@@ -1,4 +1,5 @@
 #include "ImageTestData.hpp"
+#include "PropertyTest.hpp"
 #include "TestDsl.hpp"
 #include "pike/support/ImageUtils.hpp"
 
@@ -48,7 +49,147 @@ json::Value CheckReadOk(ToolHarness& f, std::string_view args,
   return det;
 }
 
+// Compare each delivered fragment with the source, then follow the public
+// cursor. Count columns independently by counting UTF-8 leading bytes.
+std::optional<std::string> CheckPagedBytes(ToolHarness& f,
+                                           const std::string& source,
+                                           std::int64_t limit) {
+  f.Write("pages.txt", source);
+  std::string args = MakeReadArgs("pages.txt", 1, limit);
+  std::string_view remaining{source};
+  std::uint64_t line = 1;
+  std::uint64_t column = 0;
+  while (!remaining.empty()) {
+    const auto out = f.Read(args);
+    if (!out.success) return out.error.message;
+    const auto details = ToolDetails(out);
+    const auto* range = details.Find("range_returned");
+    if (range == nullptr || range->GetUint64("start_line") != line) {
+      return "wrong start line " + std::to_string(line);
+    }
+    const auto* next = details.Find("next_read");
+    std::string_view rendered{out.content};
+    const auto before = remaining.size();
+    const auto count = range->GetUint64("line_count").value_or(0);
+    for (std::uint64_t i = 0; i < count; ++i) {
+      const auto end = rendered.find('\n');
+      if (end == std::string_view::npos) return "missing displayed line";
+      const auto row = rendered.substr(0, end);
+      rendered.remove_prefix(end + 1);
+      const auto fragment = row.substr(0, row.find(" ... [line truncated"));
+      if (!remaining.starts_with(fragment)) return "changed bytes";
+      remaining.remove_prefix(fragment.size());
+      if (fragment.size() != row.size()) {
+        if (i + 1 != count) return "page continued after partial line";
+        column += static_cast<std::uint64_t>(std::ranges::count_if(
+            fragment, [](unsigned char c) { return (c & 0xC0U) != 0x80U; }));
+      } else {
+        if (!remaining.starts_with('\n')) return "missing source bytes";
+        remaining.remove_prefix(1);
+        ++line;
+        column = 0;
+      }
+    }
+    if (before == remaining.size()) return "page made no progress";
+    if (remaining.empty()) {
+      if (next != nullptr) return "cursor after EOF";
+      return std::nullopt;
+    }
+    if (next == nullptr) return "missing cursor";
+    const auto actual = next->GetUint64("offset").value_or(0);
+    const auto actual_column = next->GetUint64("column_offset").value_or(0);
+    if (actual != line || actual_column != column) {
+      return "expected cursor " + std::to_string(line) + ":" +
+             std::to_string(column) + ", got " + std::to_string(actual) + ":" +
+             std::to_string(actual_column);
+    }
+    args = json::Write(*next);
+  }
+  return std::nullopt;
+}
+
 }  // namespace
+
+TEST_CASE("ReadTool: paged reads reconstruct every source byte") {
+  ToolHarness f;
+  using namespace pike::test::property;
+  const Property<unsigned> pages{
+      .generate = [](Rng& rng) { return rng.Below(6); },
+      .run =
+          [&](const std::vector<unsigned>& rows) {
+            std::string source;
+            for (const auto kind : rows) {
+              if (kind != 0) source += std::to_string(source.size());
+              if (kind == 2) source += std::string(2000, 'x');
+              if (kind == 3) source += std::string(5000, 'y');
+              if (kind == 4) {
+                for (int i = 0; i < 2100; ++i) source += "𠮷";
+              }
+              if (kind == 5) source += std::string(1023, 'z');
+              source += '\n';
+            }
+            return CheckPagedBytes(f, source, 4);
+          },
+      .print = [](unsigned kind) { return std::to_string(kind); },
+  };
+  CheckExhaustive(pages, {0, 1, 3}, Bound{.depth = 3});
+  Check(pages, Budget{.max_ops = 8});
+
+  std::string source;
+  for (int i = 0; i < 100; ++i) {
+    source += std::to_string(i) + std::string(1023, 'z') + '\n';
+  }
+  const auto failure = CheckPagedBytes(f, source, 100);
+  CHECK_MESSAGE(!failure, failure.value_or(""));
+}
+
+TEST_CASE("Codemode: structured read resumes each partial line in order") {
+  ToolHarness h;
+  const std::string source =
+      std::string(5000, 'a') + "\n" + std::string(5000, 'b') + "\nend\n";
+  h.Write("pages.txt", source);
+  const auto out = h.CodeJson(R"JS(
+    const args = {path: 'pages.txt', structured: true, limit: 3};
+    let bytes = '';
+    for (let i = 0; i < 8; ++i) {
+      const page = await tools.read(args);
+      bytes += page.lines.join('\n');
+      if (!page.next_column_offset) bytes += '\n';
+      if (page.next_offset === undefined) return {bytes, truncated: page.truncated};
+      if (!page.truncated) throw Error('cursor without truncation');
+      args.offset = page.next_offset;
+      args.column_offset = page.next_column_offset ?? 0;
+    }
+    throw Error('cursor failed to reach EOF');
+  )JS");
+  CHECK(out.GetBool("truncated") == false);
+  CHECK(out.GetString("bytes") == source);
+}
+
+TEST_CASE("ReadTool: wrapper and nested reads stop at the first partial line") {
+  ToolHarness h{
+      ToolPipeline::Config{.selection = {.cli_tools = std::vector<std::string>{
+                                             "+codemode", "+tool_call"}}}};
+  h.Write("pages.txt", std::string(2001, 'x') + "\nlast\n");
+  const auto wrapped = h.Call(
+      "tool_call", R"({"name":"read","arguments":{"path":"pages.txt"}})");
+  REQUIRE(wrapped.success);
+  CheckLacks(wrapped.content, "last\n");
+  CheckHas(wrapped.content, "Continue with offset=1, column_offset=2000.");
+  const auto raw = h.Code("return await tools.read('pages.txt');");
+  REQUIRE(raw.success);
+  CheckLacks(raw.content, "last\n");
+  CheckHas(raw.content, "Continue with offset=1, column_offset=2000.");
+  const auto batch = h.CodeJson(R"JS(
+    const [file] = await tools.read_many(['pages.txt']);
+    return file;
+  )JS");
+  CHECK(batch.GetBool("truncated") == true);
+  CheckUintFields(batch, {{"next_offset", 1U}, {"next_column_offset", 2000U}});
+  const auto& rows = RequireArray(batch, "lines", 1U);
+  REQUIRE(rows[0].AsString() != nullptr);
+  CHECK(*rows[0].AsString() == std::string(2000, 'x'));
+}
 
 TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
   ToolHarness f;
@@ -63,9 +204,23 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
     CHECK_FALSE(bad_zero_limit.success);
     CHECK(bad_zero_limit.error.code == ErrorCode::kToolValidationFailed);
 
-    const auto fd = CheckReadOk(
-        f, R"({"path":"  notes.txt  ","offset":0})", "alpha\n", "end_of_file",
-        {"alpha\nbeta\ngamma\ndelta\n"}, {"File:", "\xE2\x86\x92", "[Note:"});
+    for (const auto args :
+         {R"({"path":"notes.txt","offset":0})",
+          R"({"path":"notes.txt","offset":2147483648})",
+          R"({"path":"notes.txt","offset":-2147483648})",
+          R"({"path":"notes.txt","column_offset":2147483648})"}) {
+      CheckReadFail(f.Read(args), ErrorCode::kToolValidationFailed);
+    }
+    CheckReadFail(f.Read(R"({"path":"notes.txt","column_offset":6})"),
+                  ErrorCode::kToolValidationFailed);
+    CheckReadFail(
+        f.Read(R"({"path":"notes.txt","offset":-1,"column_offset":6})"),
+        ErrorCode::kToolValidationFailed);
+    CHECK(f.Read(R"({"path":"notes.txt","column_offset":5})")
+              .content.starts_with("\nbeta\n"));
+    const auto fd = CheckReadOk(f, R"({"path":"  notes.txt  "})", "alpha\n",
+                                "end_of_file", {"alpha\nbeta\ngamma\ndelta\n"},
+                                {"File:", "\xE2\x86\x92", "[Note:"});
     const auto& id = RequireField(fd, "file_identity");
     REQUIRE(id.IsObject());
     CHECK(id.Contains("dev"));
@@ -116,7 +271,7 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
         {R"({"path":"empty.txt","offset":2})",
          "File: empty.txt (",
          "empty_file",
-         "at_eof",
+         "beyond_eof",
          "",
          true,
          false,
@@ -133,15 +288,9 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
          {}},
         {R"({"path":"notes.txt","offset":5})", "File: notes.txt (",
          "end_of_file", "at_eof", "", true, false, 0U, 4U},
-        {R"({"path":"notes.txt","offset":99})",
-         "alpha\n",
-         "end_of_file",
-         "tail_fallback",
-         "delta\n[offset 99 is past EOF; file has 4 lines",
-         false,
-         false,
-         {},
-         4U},
+        {R"({"path":"notes.txt","offset":99})", "File: notes.txt (",
+         "end_of_file", "beyond_eof", "offset 99 is past EOF; file has 4 lines",
+         true, false, 0U, 4U},
     }};
     for (const auto& tc : cases) {
       CAPTURE(tc.args);
@@ -242,7 +391,7 @@ TEST_CASE("ReadTool: pagination, empty/EOF, negative offset, and budgets") {
     REQUIRE(soft.success);
     CHECK(CountSubstr(soft.content, kR) == 2000U);
     CheckLacks(soft.content, "\xEF\xBF\xBD");
-    CHECK(ToolDetails(soft).GetString("page_stop") == "end_of_file");
+    CHECK(ToolDetails(soft).GetString("page_stop") == "line_truncated");
   }
 }
 
@@ -267,8 +416,9 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
                       "end_of_file", {"caf\xEF\xBF\xBD"})
               .GetBool("lossy") == true);
     f.Write("chunk_utf8.txt", std::string(65534U, 'a') + "\xF0\x9F\x98\x80\n");
-    CHECK(CheckReadOk(f, R"({"path":"chunk_utf8.txt"})", "aaaa", "end_of_file")
-              .GetBool("lossy") == false);
+    CHECK(
+        CheckReadOk(f, R"({"path":"chunk_utf8.txt"})", "aaaa", "line_truncated")
+            .GetBool("lossy") == false);
 
     struct U16 {
       const char *name, *needle, *enc;
@@ -585,7 +735,7 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     CheckReadFail(co[0], ErrorCode::kCancelled);
   }
 
-  SUBCASE("large-offset ASCII skip and mega single-line soft-cap skip") {
+  SUBCASE("large-offset ASCII skip and a partial line crossing chunks") {
     std::string big_log;
     big_log.reserve(400U * 1024U);
     for (int i = 1; i <= 5000; ++i) {
@@ -602,10 +752,38 @@ TEST_CASE("ReadTool: encodings, binary, images, directories, special, cancel") {
     std::string mega(320U * 1024U, 'm');
     mega += "\nsecond-line-ok\n";
     f.Write("mega_line.txt", mega);
-    const auto md = CheckReadOk(f, MakeReadArgs("mega_line.txt", 1, 5), "mmmm",
-                                "end_of_file", {"mmmm", "second-line-ok\n"},
-                                {"\xE2\x86\x92"});
+    const auto md = CheckReadOk(
+        f, MakeReadArgs("mega_line.txt", 1, 5), "mmmm", "line_truncated",
+        {"mmmm", "Continue with offset=1, column_offset=2000"},
+        {"second-line-ok", "\xE2\x86\x92"});
     CHECK(md.GetBool("lossy") == false);
+    const auto rest = f.Read(
+        R"({"path":"mega_line.txt","offset":1,"column_offset":326000,"limit":5})");
+    REQUIRE(rest.success);
+    CHECK(rest.content.starts_with(std::string(1680, 'm') +
+                                   "\nsecond-line-ok\n"));
+  }
+
+  SUBCASE("large tail cursors resume partial lines from EOF") {
+    std::string source(4U * 1024U * 1024U, 'a');
+    source += "\n" + std::string(2001, 'b') + "\nend\n";
+    f.Write("tail.txt", source);
+    const auto page = f.Read(R"({"path":"tail.txt","offset":-2})");
+    REQUIRE(page.success);
+    CheckContainsAll(page.content,
+                     {"Continue with offset=-2, column_offset=2000."});
+    CheckLacks(page.content, "end\n");
+    const auto details = ToolDetails(page);
+    const auto rest = f.Read(json::Write(RequireField(details, "next_read")));
+    REQUIRE(rest.success);
+    CHECK(rest.content.starts_with("b\nend\n"));
+  }
+
+  SUBCASE("reverse scan reports an unresolved line start") {
+    f.Write("tail.txt", std::string(8U * 1024U * 1024U + 1U, 'a'));
+    const auto out = f.Read(R"({"path":"tail.txt","offset":-1})");
+    CheckReadFail(out, ErrorCode::kToolValidationFailed);
+    CheckHas(out.error.message, "incomplete reverse scan");
   }
 
   SUBCASE("column offset resumes a soft-capped line") {

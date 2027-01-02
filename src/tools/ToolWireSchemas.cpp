@@ -1009,9 +1009,11 @@ pike::Result<ReadManyArgs> ValidateReadManyArguments(
     std::string_view arguments) {
   PIKE_ASSIGN_OR_RETURN(auto args,
                         ParseArgs<ReadManyArgs>("read_many", arguments));
-  if (args.offset.has_value() && *args.offset == 0) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "read_many: offset must not be 0");
+  if (args.offset.value_or(1) < -INT32_MAX ||
+      args.offset.value_or(1) > INT32_MAX || args.offset == 0) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "read_many: offset must be nonzero and within ±2147483647");
   }
   for (std::size_t i = 0U; i < args.paths.size(); ++i) {
     if (!pike::HasNonWhitespace(args.paths[i])) {
@@ -1069,6 +1071,13 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
       PIKE_ASSIGN_OR_RETURN(
           auto args, ParseArgs<ReadArgs>(call.name, call.arguments, policy));
       PIKE_TRY(CheckNonEmpty(call.name, "path", args.path, /*trim=*/true));
+      const auto offset = args.offset.value_or(1);
+      if (offset == 0 || offset < -INT32_MAX || offset > INT32_MAX ||
+          args.column_offset.value_or(0) > INT32_MAX) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "read: offset must be nonzero and both coordinates "
+                          "must be within ±2147483647");
+      }
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kWrite: {

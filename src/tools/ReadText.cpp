@@ -1645,9 +1645,7 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
   std::uint64_t cursor = trailing_odd ? (file_size - 1U) : file_size;
 
   std::vector<std::byte> buf(kPeekChunkBytes);
-  std::size_t last_len = 0U;
   std::uint64_t chunks = 0U, lines_found = 0U;
-  std::optional<std::uint64_t> first_nl_after{};
   bool next_starts_lf = false, at_eof = true;
 
   while (cursor > min_off) {
@@ -1660,7 +1658,6 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
     if (!n.has_value()) return std::unexpected(std::move(n.error()));
     if (*n == 0U) break;
     ++chunks;
-    last_len = *n;
 
     const std::span<const std::byte> chunk{buf.data(), *n};
     std::size_t idx = chunk.size() - (chunk.size() % unit);
@@ -1672,6 +1669,8 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
           idx -= unit;
           if (idx >= unit && ReadUnit(chunk, idx - unit, tc.encoding) == '\r') {
             idx -= unit;
+          } else if (idx == 0U) {
+            next_starts_lf = true;
           }
         } else if (last == '\r') {
           idx -= unit;
@@ -1691,7 +1690,6 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
         idx -= unit;
       }
       ++lines_found;
-      first_nl_after = term_end;
       if (lines_found == tail_count) {
         ReverseTailWindow win{term_end, lines_found, file_size - start, {}, 0U};
         if (chunks == 1U && start + *n == file_size) {
@@ -1712,19 +1710,9 @@ std::expected<ReverseTailWindow, ReadError> LocateLargeFileTail(
   if (cursor == 0U) {
     return ReverseTailWindow{0U, lines_found + 1U, scanned, {}, 0U};
   }
-  if (first_nl_after.has_value()) {
-    return ReverseTailWindow{*first_nl_after, lines_found, scanned, {}, 0U};
-  }
-  std::uint64_t start_off = cursor;
-  if (tc.encoding == TextEncoding::kUtf8) {
-    std::size_t skip = 0U;
-    while (skip < 3U && skip < last_len &&
-           pike::utf8::IsContinuationByte(ByteAt(buf, skip))) {
-      ++skip;
-    }
-    start_off += skip;
-  }
-  return ReverseTailWindow{start_off, 1U, scanned, {}, 0U};
+  return std::unexpected(InvalidArgument{
+      .detail =
+          "incomplete reverse scan: could not locate the requested line"});
 }
 
 struct ProjectionState {
@@ -1739,15 +1727,12 @@ struct ProjectionState {
   std::optional<std::int64_t> tail_cursor_start{};
   std::uint64_t column_skip{0};
   std::uint64_t line_column_base{0};
-  std::optional<ReadCursor> line_cursor{};
   std::uint64_t used_q{0};
   std::uint64_t max_q{0};
   bool soft_cap_active{false};
   std::string line_buf{};
   std::uint64_t line_cps{0};
   std::uint64_t line_q{0};
-  bool line_overflowed{false};
-  bool line_soft_truncated{false};
   bool in_line{false};
   bool pending_cr{false};
   bool stop_scanning{false};
@@ -1782,9 +1767,7 @@ struct ProjectionState {
   void AppendSegment(std::string_view seg) {
     if (seg.empty()) return;
     in_line = true;
-    if (current_line < start_line || line_overflowed || line_soft_truncated) {
-      return;
-    }
+    if (current_line < start_line) return;
     std::string_view eff = seg;
     if (column_skip > 0) {
       const CodepointSlice prefix = SliceUtf8(eff, column_skip, UINT64_MAX);
@@ -1813,7 +1796,7 @@ struct ProjectionState {
       line_buf.append(eff);
       line_cps += m.codepoints;
       line_q += m.token_quarters;
-      if (hit_soft) line_soft_truncated = true;
+      if (hit_soft) StopAtPartialLine();
       return;
     }
     const CodepointSlice sl =
@@ -1822,7 +1805,7 @@ struct ProjectionState {
     line_buf.append(eff.substr(0U, sl.byte_len));
     line_cps += sl.codepoints;
     line_q += sl.token_quarters;
-    line_overflowed = true;
+    HandleOverflow(true);
   }
 
   void CommitLine(std::string_view payload, std::uint64_t cps,
@@ -1843,31 +1826,33 @@ struct ProjectionState {
     proj.budget_used.chars += PrefixChars() + cps;
     used_q += PrefixQuarters() + quarters;
     proj.budget_used.est_tokens = (used_q + 3U) / 4U;
-    line_cursor = ReadCursor{CursorOffset(), line_column_base + cps};
+  }
+
+  void StopAtPartialLine() {
+    CommitLine(line_buf, line_cps, line_q, line_cps);
+    proj.stop = LineTruncated{
+        .next = ReadCursor{CursorOffset(), line_column_base + line_cps}};
+    proj.has_more = true;
+    stop_scanning = true;
+    stopped_mid_line = true;
   }
 
   void HandleOverflow(bool mid_line) {
+    if (proj.budget_used.lines == 0U) {
+      StopAtPartialLine();
+      return;
+    }
+    // A buffered prefix on a later line has not been delivered.
+    proj.stop = BudgetExhausted{.next = ReadCursor{CursorOffset()}};
     proj.has_more = true;
     stop_scanning = true;
     stopped_mid_line = mid_line;
-    if (proj.budget_used.lines >= 1U) {
-      proj.stop = BudgetExhausted{
-          .next = ReadCursor{CursorOffset(), line_column_base + line_cps}};
-      return;
-    }
-    const auto [ac, aq] = PayloadRoom();
-    const CodepointSlice sl = SliceUtf8(line_buf, ac, aq);
-    CommitLine(std::string_view{line_buf}.substr(0U, sl.byte_len),
-               sl.codepoints, sl.token_quarters, sl.codepoints);
-    proj.stop = LineTruncated{};
   }
 
   void ResetLine() noexcept {
     line_buf.clear();
     line_cps = 0U;
     line_q = 0U;
-    line_overflowed = false;
-    line_soft_truncated = false;
     in_line = false;
     line_column_base = 0;
     column_skip = 0;
@@ -1881,20 +1866,19 @@ struct ProjectionState {
       in_line = false;
       return;
     }
+    if (column_skip > 0U) {
+      stop_scanning = true;
+      return;
+    }
     const std::uint64_t lq = line_q == 0U ? 1U : line_q;
-    if (line_overflowed ||
-        proj.budget_used.chars + PrefixChars() + line_cps > budget.max_chars ||
+    if (proj.budget_used.chars + PrefixChars() + line_cps > budget.max_chars ||
         used_q + PrefixQuarters() + lq > max_q) {
       HandleOverflow(false);
       ++completed_lines;
       ResetLine();
       return;
     }
-    const bool soft_truncated = line_soft_truncated;
-    CommitLine(line_buf, line_cps, lq, soft_truncated ? line_cps : 0U);
-    if (soft_truncated && line_cursor.has_value()) {
-      proj.line_truncated_cursor = *line_cursor;
-    }
+    CommitLine(line_buf, line_cps, lq);
     ResetLine();
     ++completed_lines;
     ++current_line;
@@ -1924,10 +1908,7 @@ struct ProjectionState {
       const std::size_t seg_end =
           (sep == std::string_view::npos) ? chunk.size() : sep;
       AppendSegment(chunk.substr(pos, seg_end - pos));
-      if (line_overflowed && current_line >= start_line) {
-        HandleOverflow(true);
-        return seg_end;
-      }
+      if (stop_scanning) return seg_end;
       if (sep == std::string_view::npos) return chunk.size();
       pos = sep + 1U;
       if (chunk[sep] == '\n') {
@@ -1997,28 +1978,6 @@ bool TryFastSkipRawUtf8(ProjectionState& st,
     return raw_span.empty();
   }
 
-  // Fast skip 2: once the current line has hit per_line_soft_cap, skip
-  // remaining ASCII bytes until the next line terminator with zero copy.
-  if (st.line_soft_truncated && st.current_line >= st.start_line &&
-      AsciiPrefixLen(raw_ptr, raw_len) == raw_len) {
-    const void* nl = std::memchr(raw_ptr, '\n', raw_len);
-    const void* cr = std::memchr(raw_ptr, '\r', raw_len);
-    if (nl == nullptr && cr == nullptr) {
-      st.in_line = true;
-      return true;
-    }
-    std::size_t sep = raw_len;
-    if (nl != nullptr) {
-      sep = std::min(sep, static_cast<std::size_t>(
-                              static_cast<const char*>(nl) - raw_ptr));
-    }
-    if (cr != nullptr) {
-      sep = std::min(sep, static_cast<std::size_t>(
-                              static_cast<const char*>(cr) - raw_ptr));
-    }
-    st.in_line = true;
-    raw_span = raw_span.subspan(sep);
-  }
   return false;
 }
 
@@ -2072,7 +2031,8 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
 
   ProjectionState st{
       .budget = budget,
-      .tail_cursor_start = -static_cast<std::int64_t>(tail->line_count),
+      .column_skip = req.column_offset,
+      .line_column_base = req.column_offset,
       .max_q = budget.max_est_tokens * 4U,
       .soft_cap_active = budget.per_line_soft_cap > 0U,
   };
@@ -2081,10 +2041,11 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
   st.proj.line_numbers_omitted = !req.anchored;
   st.proj.requested_offset = req.offset;
   st.proj.bytes_scanned = tail->reverse_bytes_scanned;
-  if (req.anchored) {
-    st.start_line =
-        known_total.has_value() ? *known_total - tail->line_count + 1U : 1U;
+  if (known_total.has_value()) {
+    st.start_line = *known_total - tail->line_count + 1U;
     st.current_line = st.start_line;
+  } else {
+    st.tail_cursor_start = -static_cast<std::int64_t>(tail->line_count);
   }
   st.decode = {.encoding = tc.encoding,
                .strip_leading_bom = (tail->start_offset == 0U)};
@@ -2105,6 +2066,10 @@ std::expected<TextProjection, ReadError> ProjectLargeFileTail(
     if (!res.has_value()) return std::unexpected(std::move(res.error()));
   }
 
+  if (st.column_skip > 0U) {
+    return std::unexpected(InvalidArgument{
+        .detail = "column_offset exceeds the length of the requested line"});
+  }
   st.proj.lossy = st.decode.lossy;
   st.proj.page_hash = st.hasher.Finalize();
   st.proj.total_lines = known_total;
@@ -2150,6 +2115,10 @@ std::expected<TextProjection, ReadError> RunForwardProjection(
     if (file_offset > peek.size() || !st.stop_scanning) stop_pos = *res;
   }
 
+  if (st.column_skip > 0U) {
+    return std::unexpected(InvalidArgument{
+        .detail = "column_offset exceeds the length of the requested line"});
+  }
   st.proj.lossy = st.decode.lossy;
   st.proj.page_hash = st.hasher.Finalize();
   if (!st.stop_scanning) {
@@ -2157,7 +2126,6 @@ std::expected<TextProjection, ReadError> RunForwardProjection(
     st.proj.has_more = false;
     if (st.completed_lines == 0U) {
       st.proj.stop = EmptyFile{};
-      if (req_offset > 1) st.proj.past_eof = PastEofKind::kAtEof;
     } else {
       st.proj.stop = EndOfFile{};
     }
@@ -2186,7 +2154,7 @@ TextProjection MakeEmptyProjection(TextEncoding enc, std::int64_t req_offset,
   return TextProjection{
       .encoding = enc,
       .has_bom = has_bom,
-      .past_eof = req_offset > 1 ? PastEofKind::kAtEof : PastEofKind::kNone,
+      .past_eof = req_offset > 1 ? PastEofKind::kBeyondEof : PastEofKind::kNone,
       .requested_offset = req_offset,
       .total_lines = std::uint64_t{0},
       .bytes_scanned = scanned,
@@ -2205,6 +2173,10 @@ std::expected<TextProjection, ReadError> ProjectText(
         InvalidArgument{.detail = "read budget limits must be >= 1"});
   }
   if (initial_peek.empty()) {
+    if (req.column_offset > 0U) {
+      return std::unexpected(InvalidArgument{
+          .detail = "column_offset exceeds the length of the requested line"});
+    }
     return MakeEmptyProjection(text_class.encoding, req.offset);
   }
   const FileIdentity& id = source.initial_identity;
@@ -2226,7 +2198,7 @@ std::expected<TextProjection, ReadError> ProjectText(
     }
     auto total = CountTotalLines(source, initial_peek, text_class, stop);
     if (!total.has_value()) return std::unexpected(std::move(total.error()));
-    if (*total == 0U) {
+    if (*total == 0U && req.column_offset == 0U) {
       return MakeEmptyProjection(text_class.encoding, req.offset,
                                  text_class.has_bom, initial_peek.size());
     }
@@ -2243,28 +2215,11 @@ std::expected<TextProjection, ReadError> ProjectText(
   // Bind a local: clang-tidy-19's bugprone-unchecked-optional-access cannot
   // track optionals through result-> member indirection.
   const auto& total_lines = result->total_lines;
-  if (result->page.lines.empty() && total_lines.has_value() &&
-      *total_lines > 0U && req.offset > 0 && start_line > *total_lines) {
-    const std::uint64_t total = *total_lines;
-    if (start_line == total + 1U) {
-      result->past_eof = PastEofKind::kAtEof;
-      return result;
-    }
-    const std::uint64_t eff_tail = std::min(
-        std::min<std::uint64_t>(budget.max_lines, kPastEofTailLines), total);
-    ReadBudget tail_budget = budget;
-    tail_budget.max_lines = eff_tail;
-    auto fb = (id.size > kSmallFileLineCountThreshold)
-                  ? ProjectLargeFileTail(source, id, text_class, req,
-                                         tail_budget, eff_tail, total, stop)
-                  : RunForwardProjection(source, id, initial_peek, text_class,
-                                         total - eff_tail + 1U, req.offset, 0U,
-                                         tail_budget, total, stop);
-    if (!fb.has_value()) return fb;
-    fb->past_eof = PastEofKind::kTailFallback;
-    fb->requested_offset = req.offset;
-    fb->total_lines = total;
-    return fb;
+  if (result->page.lines.empty() && total_lines.has_value() && req.offset > 0 &&
+      start_line > *total_lines) {
+    result->past_eof = start_line == *total_lines + 1U
+                           ? PastEofKind::kAtEof
+                           : PastEofKind::kBeyondEof;
   }
   return result;
 }

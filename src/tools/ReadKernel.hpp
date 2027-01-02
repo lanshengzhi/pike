@@ -43,8 +43,8 @@ struct ReadArgs {
             "column_offset", &ReadArgs::column_offset,
             {.description =
                  "0-based Unicode codepoint offset within the first line of a "
-                 "forward file read; copy continuation arguments to resume a "
-                 "long line (default: 0)",
+                 "file read; copy continuation arguments to resume a long "
+                 "line (default: 0)",
              .minimum = 0}),
         pike::json::Field(
             "limit", &ReadArgs::limit,
@@ -75,7 +75,6 @@ constexpr std::uint64_t kBlindLargeFileThresholdBytes = 24'000U;
 constexpr std::uint64_t kBlindLargeFilePreviewLines = 500U;
 constexpr std::uint64_t kBlindLargeFilePreviewMaxChars = 20'000U;
 constexpr std::uint64_t kDefaultPerLineSoftCap = 2000U;
-constexpr std::uint64_t kPastEofTailLines = 100U;
 constexpr std::size_t kMaxRecoveryScanEntries = 2048U;
 constexpr std::uint64_t kSmallFileLineCountThreshold =
     std::uint64_t{4} * 1024U * 1024U;
@@ -114,7 +113,7 @@ enum class FileKind : std::uint8_t {
 enum class TextEncoding : std::uint8_t { kUtf8 = 0, kUtf16Le, kUtf16Be };
 enum class LineEndings : std::uint8_t { kNone = 0, kLf, kCrLf, kCr, kMixed };
 enum class ImageMime : std::uint8_t { kPng = 0, kJpeg, kGif, kWebp, kBmp };
-enum class PastEofKind : std::uint8_t { kNone = 0, kAtEof, kTailFallback };
+enum class PastEofKind : std::uint8_t { kNone = 0, kAtEof, kBeyondEof };
 
 struct EndOfFile {};
 struct EmptyFile {};
@@ -124,7 +123,9 @@ struct LineLimitReached {
 struct BudgetExhausted {
   ReadCursor next{};
 };
-struct LineTruncated {};
+struct LineTruncated {
+  ReadCursor next{};
+};
 
 using PageStop = std::variant<EndOfFile, EmptyFile, LineLimitReached,
                               BudgetExhausted, LineTruncated>;
@@ -161,7 +162,6 @@ struct TextProjection {
   std::uint64_t bytes_scanned{0};
   std::uint64_t page_hash{0};
   std::optional<std::uint64_t> snapshot_hash{};
-  std::optional<ReadCursor> line_truncated_cursor{};
   BudgetUsage budget_used{};
   PageStop stop{EndOfFile{}};
 };
@@ -259,7 +259,6 @@ struct ReadRequest {
 [[nodiscard]] inline ReadRequest NormalizeReadRequest(
     const ReadRequest& request) {
   ReadRequest n = request;
-  if (n.offset == 0) n.offset = 1;
   if (n.limit == 0U) n.limit = kDefaultLineLimit;
   return n;
 }
