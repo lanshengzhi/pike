@@ -1376,17 +1376,17 @@ struct CodemodeExecutor::RunSession
   }
 
   void WaitForNamespace(std::uint64_t id, std::string_view ns,
-                        std::function<void(RunSession&)> ready) {
+                        std::function<void(RunSession&, bool)> ready) {
     const auto completed = std::make_shared<bool>(false);
     const auto wait = host.wait_pending_namespace;
     auto op_wait = wait(ns, [weak = weak_from_this(), id, completed,
-                             ready = std::move(ready)](bool) mutable {
+                             ready = std::move(ready)](bool connected) mutable {
       *completed = true;
       auto self = weak.lock();
       if (!self || self->script_settled) return;
       auto callback = std::move(ready);
       self->namespace_waits.erase(id);
-      if (callback) callback(*self);
+      if (callback) callback(*self, connected);
     });
     if (*completed) return;
     if (script_settled) {
@@ -1448,8 +1448,12 @@ struct CodemodeExecutor::RunSession
       // dispatch and keep subsequent requests behind this one until resolved.
       WaitForNamespace(
           parsed->call_id, ns,
-          [name = result.calls.back().name](RunSession& self) {
-            if (!self.host.is_callable || !self.host.is_callable(name)) {
+          [name = result.calls.back().name](RunSession& self, bool connected) {
+            // Failed connections follow the pipeline's ordinary
+            // unavailable-tool path. A connected server must actually advertise
+            // the requested name.
+            if (connected &&
+                (!self.host.is_callable || !self.host.is_callable(name))) {
               self.FailTransport("codemode worker requested an unlisted tool");
               return;
             }
@@ -1692,7 +1696,7 @@ struct CodemodeExecutor::RunSession
               PendingDiscoveryNamespace(*parsed, host.pending_namespaces);
           wait_ns.has_value() && host.wait_pending_namespace) {
         WaitForNamespace(parsed->request_id, *wait_ns,
-                         [req = std::move(*parsed)](RunSession& self) {
+                         [req = std::move(*parsed)](RunSession& self, bool) {
                            self.ReplyToDiscovery(req);
                          });
         return;
