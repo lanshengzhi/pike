@@ -20,9 +20,16 @@
 
 namespace pike::cli {
 
-// Optional structured JSON Schema constraint for `daemon_generate_text` and
+// Optional native JSON Schema wire constraint for `daemon_generate_text` and
 // `pike generate --json`. Accepts either `json_schema` (object or stringified
-// JSON object) or alias `schema`.
+// JSON object) or alias `schema`. When present, success additionally requires
+// normal completion and `text` containing exactly one complete JSON value (any
+// JSON type) surrounded only by RFC 8259 JSON whitespace; Pike checks syntax
+// only and places the parsed value in `GenerateTextResponse::json` (an explicit
+// JSON `null` stays present as `"null"`), leaving full schema conformance to
+// the caller. Fences, prose, multiple values, malformed or truncated text, and
+// length/refusal/filter/tool-only/empty finishes fail without another
+// inference.
 struct GenerateOutputSchemaWire {
   std::string name{};
   std::optional<pike::json::RawJson> json_schema{};
