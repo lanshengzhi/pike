@@ -180,6 +180,9 @@ struct SessionMcpConfig {
   // async terminal failures on `WatchMcpStartup()`). When false, startup
   // degrades non-fatally via `on_diagnostic` and Read Model status updates.
   bool fail_fast{false};
+  // When true, `mcp.json` load/validation errors fail `Open()` even when
+  // `fail_fast` is false. Server connection failures still degrade via
+  // `on_diagnostic` and Read Model status unless `fail_fast` is also true.
   bool strict_config{false};
 };
 

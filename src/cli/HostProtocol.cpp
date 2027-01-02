@@ -3779,6 +3779,7 @@ int RunHostMode(const HostOptions& options) {
   pike::frontend::SessionChannel::Options open_opts{
       .spec = options.spec,
       .async_mcp_startup = true,
+      .strict_mcp_config = true,
       .prepare_exec_catalog = false,
       .on_mcp_auth_refresh = std::move(auth_cb),
   };

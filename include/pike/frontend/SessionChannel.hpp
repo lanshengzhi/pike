@@ -61,6 +61,9 @@ class SessionChannel {
     // inside a bounded cancellable pre-genesis barrier before freezing Session
     // Genesis.
     bool async_mcp_startup{false};
+    // Fail Open() on malformed or invalid `mcp.json` even when MCP startup is
+    // asynchronous. Server connection failures still surface via diagnostics
+    // and Read Model status rather than failing Open().
     bool strict_mcp_config{false};
     // When true (headless print/RPC mode), runs catalog readiness before
     // opening the session: 0ms warm cache (with async background ETag refresh
