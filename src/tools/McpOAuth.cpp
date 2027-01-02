@@ -6,6 +6,7 @@
 #include "pike/support/Json.hpp"
 #include "pike/support/JsonCodec.hpp"
 #include "pike/support/OAuthUtils.hpp"
+#include "pike/support/Random.hpp"
 #include "pike/support/ScopedLoopTimer.hpp"
 #include "pike/support/StringUtils.hpp"
 #include "pike/support/UniqueFd.hpp"

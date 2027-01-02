@@ -1234,6 +1234,7 @@ TEST_CASE("Codemode: cancellation, limits, worker faults, spills, progress") {
                      {"LINE-0001", "LINE-2500", "omitted", "read(path="});
     CheckLacks(r.content, "LINE-0500");
     REQUIRE(r.spilled_output_path.has_value());
+    // L6 Q82 / L5 Q253: Pike-generated spill name, never the call ID.
     CheckContainsAll(*r.spilled_output_path, {"/sess-spill-42/"});
     CHECK(r.spilled_output_path->find("cm_spill_lines") == std::string::npos);
     CHECK(r.raw_byte_size > 20'000U);

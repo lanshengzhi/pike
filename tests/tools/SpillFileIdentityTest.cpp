@@ -1,4 +1,5 @@
 #include "PropertyTest.hpp"
+#include "SpillTestSupport.hpp"
 #include "TestDsl.hpp"
 #include "TestUtils.hpp"
 #include "pike/support/FileUtils.hpp"
@@ -10,9 +11,11 @@
 #include <doctest/doctest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -35,18 +38,10 @@ using pike::tools::ToolPipeline;
 constexpr std::string_view kHookMarkerAnchor = "full output in ";
 constexpr std::string_view kBashSessionId = "sess-bash-identity";
 
-std::string MarkerLine(std::string_view marker) {
-  return "printf '%s\\n' '" + std::string{marker} +
-         "'; "
-         "i=1; while [ $i -le 400 ]; do printf "
-         "'pad-%03d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; "
-         "i=$((i+1)); done";
-}
-
 std::string BashArgs(std::string_view marker) {
   pike::json::Writer w;
   w.BeginObject();
-  w.Field("command", MarkerLine(marker));
+  w.Field("command", pike::test::spill::OverflowCommand(marker));
   w.EndObject();
   return w.Finish();
 }
@@ -64,26 +59,6 @@ std::optional<std::string> ExtractHookSpillPath(std::string_view preview) {
   const std::size_t end = preview.find(']', start);
   if (end == std::string_view::npos || end == start) return std::nullopt;
   return std::string{preview.substr(start, end - start)};
-}
-
-bool LstatOk(const std::string& path, struct stat& st) {
-  return ::lstat(path.c_str(), &st) == 0;
-}
-
-mode_t FileMode(const std::string& path) {
-  struct stat st{};
-  REQUIRE(LstatOk(path, st));
-  return st.st_mode & 0777;
-}
-
-bool IsSymlinkPath(const std::string& path) {
-  struct stat st{};
-  return LstatOk(path, st) && S_ISLNK(st.st_mode);
-}
-
-bool IsRegularFilePath(const std::string& path) {
-  struct stat st{};
-  return LstatOk(path, st) && S_ISREG(st.st_mode);
 }
 
 // Returns 0 when created, 1 when already present, -1 on other failure.
@@ -145,11 +120,13 @@ bool PlantSymlink(const std::string& target, const std::string& link_path) {
 
 void CheckPrivateModes(const std::string& dir,
                        const std::vector<std::string>& files) {
-  CHECK(FileMode(dir) == 0700);
+  using pike::test::spill::FileModeOf;
+  using pike::test::spill::IsRegularFilePath;
+  CHECK(FileModeOf(dir) == 0700);
   for (const std::string& f : files) {
     CAPTURE(f);
     CHECK(IsRegularFilePath(f));
-    CHECK(FileMode(f) == 0600);
+    CHECK(FileModeOf(f) == 0600);
   }
 }
 
@@ -160,9 +137,30 @@ ToolPipeline::Config BaseConfig(const std::string& ws, const std::string& art,
           .bash_session_env = {.session_id = std::string{session_id}}};
 }
 
+enum class SpillOp : std::uint8_t {
+  kRepeatPlain = 0,
+  kRepeatLinkTrap,
+  kSlashLinkTrap,
+  kUnderFileTrap,
+};
+
+std::string DescribeSpillOp(SpillOp op) {
+  switch (op) {
+    case SpillOp::kRepeatPlain:
+      return "spill(id='repeat')";
+    case SpillOp::kRepeatLinkTrap:
+      return "plant-link(repeat.log)+spill(id='repeat')";
+    case SpillOp::kSlashLinkTrap:
+      return "plant-link(same_a.log)+spill(id='same/a')";
+    case SpillOp::kUnderFileTrap:
+      return "plant-file(same_a.log)+spill(id='same_a')";
+  }
+  return "unknown";
+}
+
 // Non-fatal model runner for PropertyTest: returns a violation string instead
 // of asserting fatally so shrinking can replay subsets freely.
-std::optional<std::string> RunSpillSequence(const std::vector<int>& ops) {
+std::optional<std::string> RunSpillSequence(const std::vector<SpillOp>& ops) {
   TempDir root;
   const std::string ws = root.Path() + "/ws";
   const std::string art = root.Path() + "/art";
@@ -181,11 +179,14 @@ std::optional<std::string> RunSpillSequence(const std::vector<int>& ops) {
   std::vector<std::pair<std::string, std::string>> file_traps;
 
   for (std::size_t step = 0; step < ops.size(); ++step) {
-    const int code = ((ops[step] % 4) + 4) % 4;
+    const SpillOp op = ops[step];
     std::string call_id = "repeat";
     std::string legacy_stem = "repeat";
-    if (code == 2 || code == 3) {
-      call_id = code == 2 ? "same/a" : "same_a";
+    if (op == SpillOp::kSlashLinkTrap) {
+      call_id = "same/a";
+      legacy_stem = "same_a";
+    } else if (op == SpillOp::kUnderFileTrap) {
+      call_id = "same_a";
       legacy_stem = "same_a";
     }
     const std::string marker =
@@ -199,7 +200,7 @@ std::optional<std::string> RunSpillSequence(const std::vector<int>& ops) {
     victims.emplace_back(victim_path, victim_text);
 
     const std::string trap_path = session_dir + "/" + legacy_stem + ".log";
-    if (code == 1 || code == 2) {
+    if (op == SpillOp::kRepeatLinkTrap || op == SpillOp::kSlashLinkTrap) {
       std::filesystem::create_directories(session_dir, ec);
       if (ec) return std::string{"could not create session trap directory"};
       if (::symlink(victim_path.c_str(), trap_path.c_str()) != 0 &&
@@ -207,8 +208,9 @@ std::optional<std::string> RunSpillSequence(const std::vector<int>& ops) {
         return std::string{"could not plant symlink trap"};
       }
       // EEXIST may come from an earlier regular-file trap; only track links.
-      if (IsSymlinkPath(trap_path)) link_traps.push_back(trap_path);
-    } else if (code == 3) {
+      if (pike::test::spill::IsSymlinkPath(trap_path))
+        link_traps.push_back(trap_path);
+    } else if (op == SpillOp::kUnderFileTrap) {
       std::filesystem::create_directories(session_dir, ec);
       if (ec) return std::string{"could not create session trap directory"};
       const int rc = CreateFileExclusive(trap_path, victim_text);
@@ -238,7 +240,7 @@ std::optional<std::string> RunSpillSequence(const std::vector<int>& ops) {
   }
 
   for (const std::string& trap : link_traps) {
-    if (!IsSymlinkPath(trap)) {
+    if (!pike::test::spill::IsSymlinkPath(trap)) {
       return std::string{"planted symlink trap was replaced or removed"};
     }
   }
@@ -270,6 +272,35 @@ std::optional<std::string> RunSpillSequence(const std::vector<int>& ops) {
   }
   return std::nullopt;
 }
+
+// Ignores SIGXFSZ and sets only RLIMIT_FSIZE's soft limit so partial
+// regular-file writes fail with EFBIG; restores both on scope exit. Pipes are
+// unaffected.
+class ScopedFileSizeLimit {
+ public:
+  explicit ScopedFileSizeLimit(rlim_t max_bytes) {
+    REQUIRE(::getrlimit(RLIMIT_FSIZE, &old_limit_) == 0);
+    const struct rlimit lim{max_bytes, old_limit_.rlim_max};
+    struct sigaction ign{};
+    ign.sa_handler = SIG_IGN;
+    ::sigemptyset(&ign.sa_mask);
+    REQUIRE(::sigaction(SIGXFSZ, &ign, &old_action_) == 0);
+    REQUIRE(::setrlimit(RLIMIT_FSIZE, &lim) == 0);
+    active_ = true;
+  }
+  ScopedFileSizeLimit(const ScopedFileSizeLimit&) = delete;
+  ScopedFileSizeLimit& operator=(const ScopedFileSizeLimit&) = delete;
+  ~ScopedFileSizeLimit() noexcept {
+    if (!active_) return;
+    (void)::setrlimit(RLIMIT_FSIZE, &old_limit_);
+    (void)::sigaction(SIGXFSZ, &old_action_, nullptr);
+  }
+
+ private:
+  struct rlimit old_limit_{};
+  struct sigaction old_action_{};
+  bool active_{false};
+};
 
 }  // namespace spill_file_identity_test
 
@@ -418,6 +449,8 @@ TEST_CASE("Output Spill assigns names independently of Tool Call IDs") {
     REQUIRE(p1.has_value());
     REQUIRE(p2.has_value());
     CHECK(*p1 != *p2);
+    CHECK(std::filesystem::path{*p1}.filename().string().starts_with(
+        "hook_context-"));
     CHECK(ReadFile(*p1) == text1);
     CHECK(ReadFile(*p2) == text2);
   }
@@ -522,8 +555,8 @@ TEST_CASE(
     const auto d = BashOrFail(pipe, loop, "same_a", "LINK_GUARD_D");
 
     CHECK(ReadFile(sentinel) == "SENTINEL_CONTENT_INTACT");
-    CHECK(IsSymlinkPath(link_path));
-    CHECK(IsSymlinkPath(sim_link_path));
+    CHECK(pike::test::spill::IsSymlinkPath(link_path));
+    CHECK(pike::test::spill::IsSymlinkPath(sim_link_path));
     CHECK(ReadFile(regular_path) == "PREEXISTING_REGULAR_INTACT");
 
     REQUIRE(a.spilled_output_path.has_value());
@@ -537,7 +570,7 @@ TEST_CASE(
       CHECK(p != link_path);
       CHECK(p != regular_path);
       CHECK(p != sim_link_path);
-      CHECK(IsRegularFilePath(p));
+      CHECK(pike::test::spill::IsRegularFilePath(p));
     }
     CheckPrivateModes(session_dir, paths);
 
@@ -581,8 +614,40 @@ TEST_CASE(
     REQUIRE(details.spill_error.has_value());
     CHECK(!details.spill_error->empty());
     CHECK(DirEntries(victim_dir).empty());
-    CHECK(IsSymlinkPath(session_link));
+    CHECK(pike::test::spill::IsSymlinkPath(session_link));
   }
+}
+
+TEST_CASE(
+    "Output Spill partial write failure unlinks partial file and keeps "
+    "status") {
+  using namespace spill_file_identity_test;
+  TempDir root;
+  const std::string ws = root.Path() + "/ws";
+  const std::string art = root.Path() + "/art";
+  std::error_code ec;
+  std::filesystem::create_directories(ws, ec);
+  REQUIRE_FALSE(ec);
+
+  EventLoop loop;
+  ToolPipeline pipe{loop, BaseConfig(ws, art, "sess-fsize-limit")};
+  ToolOutcome o;
+  {
+    // 8 KiB soft file-size cap: 25 KiB spill write hits EFBIG mid-stream.
+    ScopedFileSizeLimit cap{8192};
+    o = BashOrFail(pipe, loop, "fsize1", "FSIZE_LIMIT_MARKER");
+  }
+
+  CHECK(o.success);
+  CHECK_FALSE(o.spilled_output_path.has_value());
+  REQUIRE(o.structured_json.has_value());
+  const auto details = ParseBashDetails(o);
+  CHECK(details.exit_code == std::optional<int>{0});
+  CHECK(details.execution_stop == "exited");
+  CHECK_FALSE(details.spill_path.has_value());
+  REQUIRE(details.spill_error.has_value());
+  CHECK(!details.spill_error->empty());
+  CHECK(DirEntries(art + "/sess-fsize-limit").empty());
 }
 
 TEST_CASE("Released Output Spill files stay readable for their own Session") {
@@ -628,14 +693,17 @@ TEST_CASE("Released Output Spill files stay readable for their own Session") {
 
 TEST_CASE("Property: Output Spill never replaces or removes released files") {
   using namespace spill_file_identity_test;
-  Property<int> prop{
-      .generate = [](Rng& rng) -> int {
-        return static_cast<int>(rng.Below(4U));
+  Property<SpillOp> prop{
+      .generate = [](Rng& rng) -> SpillOp {
+        return static_cast<SpillOp>(rng.Below(4U));
       },
-      .run = [](const std::vector<int>& ops) { return RunSpillSequence(ops); },
-      .print =
-          [](const int& op) { return std::string{"op"} + std::to_string(op); },
+      .run =
+          [](const std::vector<SpillOp>& ops) { return RunSpillSequence(ops); },
+      .print = [](const SpillOp& op) { return DescribeSpillOp(op); },
   };
   Check(prop, Budget{.runs = 12, .max_ops = 8});
-  CheckExhaustive(prop, {0, 1, 2, 3}, Bound{.depth = 3});
+  const std::vector<SpillOp> alphabet{
+      SpillOp::kRepeatPlain, SpillOp::kRepeatLinkTrap, SpillOp::kSlashLinkTrap,
+      SpillOp::kUnderFileTrap};
+  CheckExhaustive(prop, alphabet, Bound{.depth = 3});
 }

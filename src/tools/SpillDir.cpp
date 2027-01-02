@@ -43,17 +43,24 @@ std::string ResolveNormalizedArtifactsDir(std::string_view artifacts_dir,
 
 }  // namespace
 
+std::string ResolveSessionSpillSubdir(std::string_view artifacts_dir,
+                                      std::string_view workspace_root,
+                                      std::string_view session_id) {
+  const std::string artifacts_root =
+      ResolveNormalizedArtifactsDir(artifacts_dir, workspace_root);
+  if (artifacts_root.empty()) return {};
+  return (fs::path{artifacts_root} / SanitizeSegment(session_id, "default"))
+      .generic_string();
+}
+
 std::string ResolveSessionSpillDir(std::string_view artifacts_dir,
                                    std::string_view workspace_root,
                                    std::string_view session_id,
                                    std::string_view fallback_prefix,
                                    std::string& fallback_spill_dir) {
-  const std::string artifacts_root =
-      ResolveNormalizedArtifactsDir(artifacts_dir, workspace_root);
-  if (!artifacts_root.empty()) {
-    return (fs::path{artifacts_root} / SanitizeSegment(session_id, "default"))
-        .generic_string();
-  }
+  const std::string subdir =
+      ResolveSessionSpillSubdir(artifacts_dir, workspace_root, session_id);
+  if (!subdir.empty()) return subdir;
   if (!fallback_spill_dir.empty()) return fallback_spill_dir;
 
   std::error_code ec;

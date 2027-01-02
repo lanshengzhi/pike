@@ -796,17 +796,11 @@ std::optional<std::string> SaveEmittedImage(
   if (!decoded.has_value()) {
     return std::nullopt;
   }
-  auto created = pike::CreateExclusivePrivateFile(
-      spill_config.spill_dir, ImageExtensionForMime(img.mime_type),
+  auto written = pike::WriteExclusivePrivateFile(
+      spill_config.spill_dir, ImageExtensionForMime(img.mime_type), *decoded,
       "codemode image");
-  if (!created.has_value()) return std::nullopt;
-  if (!pike::WriteAllFd(created->fd.Get(), *decoded, "codemode image")
-           .has_value() ||
-      created->fd.Close() != 0) {
-    created->Unlink();
-    return std::nullopt;
-  }
-  return created->path;
+  if (!written.has_value()) return std::nullopt;
+  return *written;
 }
 
 ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
@@ -925,6 +919,12 @@ ToolOutcome RenderScriptOutcome(const ToolCallRequest& request,
     }
     if (const auto& saved0 = saved_image_paths[0]; saved0.has_value()) {
       AppendSection(body, "[image saved to " + *saved0 + "]");
+    }
+    for (const auto& saved : saved_image_paths) {
+      if (!saved.has_value()) {
+        AppendSection(body, "[Note: emitted image could not be saved]");
+        break;
+      }
     }
   }
 

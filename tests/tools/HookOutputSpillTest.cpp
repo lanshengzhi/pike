@@ -65,6 +65,7 @@ TEST_CASE(
   ctx.artifacts_dir = dir.Path() + "/artifacts";
   ctx.cwd = dir.Path();
   ctx.session_id = "sess-spill-passthrough";
+  ctx.label = "guard-hook";
 
   const std::string small(200, 'x');
   CHECK(BudgetHookAdditionalContext(small, 2500, ctx) == small);
@@ -86,6 +87,7 @@ TEST_CASE(
   ctx.artifacts_dir = dir.Path() + "/artifacts";
   ctx.cwd = dir.Path();
   ctx.session_id = "sess-spill-large";
+  ctx.label = "bash/hook_7";
 
   const std::string text = MakeLargeContext();
   const std::uint64_t limit = 100;
@@ -133,6 +135,7 @@ TEST_CASE(
   ctx.artifacts_dir = dir.Path() + "/artifacts";
   ctx.cwd = dir.Path();
   ctx.session_id = "sess-utf8";
+  ctx.label = "utf8-hook";
 
   std::string text = "HEAD_起点\n";
   for (int i = 0; i < 600; ++i) {
@@ -163,6 +166,7 @@ TEST_CASE(
   HookOutputSpillContext ctx{};
   ctx.cwd = dir.Path();
   ctx.session_id = "sess-tiny";
+  ctx.label = "tiny";
 
   const std::string text = MakeLargeContext();
   for (const std::uint64_t tiny : {std::uint64_t{1}, std::uint64_t{2},

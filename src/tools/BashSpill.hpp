@@ -91,6 +91,7 @@ class OutputShaper {
 
     bool FailErrno(std::string_view prefix, int err_no);
     bool WriteAllToFd(int raw_fd, std::string_view data);
+    void DiscardPartial() noexcept;
     bool FlushBuffer();
     bool Materialize(std::string_view initial_content);
     void Append(std::string_view data);

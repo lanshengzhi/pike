@@ -85,17 +85,10 @@ std::optional<std::string> WriteVerbatimSpillFile(
       "pike-hook-spill", fallback_dir);
   if (dir.empty()) return std::nullopt;
 
-  auto created =
-      pike::CreateExclusivePrivateFile(dir, ".log", "hook spill file");
-  if (!created.has_value()) return std::nullopt;
-  const pike::Status written = pike::WriteAllFd(
-      created->fd.Get(), text, "hook additional_context spill");
-  const int close_rc = created->fd.Close();
-  if (!written.has_value() || close_rc != 0) {
-    created->Unlink();
-    return std::nullopt;
-  }
-  return created->path;
+  auto written = pike::WriteExclusivePrivateFile(
+      dir, ".log", text, "hook additional_context spill", spill_ctx.label);
+  if (!written.has_value()) return std::nullopt;
+  return *written;
 }
 
 std::string BuildHeadTailPreview(std::string_view text, std::uint64_t budget_q,

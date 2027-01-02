@@ -1,11 +1,12 @@
 #include "pike/support/FileUtils.hpp"
 
-#include "pike/support/OAuthUtils.hpp"
+#include "pike/support/Random.hpp"
 #include "pike/support/UniqueFd.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -89,13 +90,16 @@ Result<UniqueFd> OpenVerifiedPrivateDir(const std::string& path,
   return dir_fd;
 }
 
+// 64-bit random component; O_EXCL creation and fresh-draw retries own
+// uniqueness (names never substitute for exclusive creation), while 64 bits
+// keep the filename unguessable and compact enough for small preview budgets.
 Result<std::string> RandomHexToken() {
   constexpr std::string_view kHex = "0123456789abcdef";
-  std::array<std::uint8_t, 16> bytes{};
+  std::array<std::uint8_t, 8> bytes{};
   if (const Status filled = pike::FillRandomBytes(bytes); !filled.has_value()) {
     return std::unexpected(filled.error());
   }
-  std::string token(32U, '0');
+  std::string token(16U, '0');
   for (std::size_t i = 0; i < bytes.size(); ++i) {
     token[i * 2U] = kHex[static_cast<std::size_t>((bytes[i] >> 4U) & 0x0FU)];
     token[i * 2U + 1U] = kHex[static_cast<std::size_t>(bytes[i] & 0x0FU)];
@@ -103,19 +107,32 @@ Result<std::string> RandomHexToken() {
   return token;
 }
 
+std::string SanitizeStemPrefix(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (const char ch : raw) {
+    if (out.size() >= 64U) break;
+    const auto uc = static_cast<unsigned char>(ch);
+    out.push_back((std::isalnum(uc) != 0 || ch == '-' || ch == '_' || ch == '.')
+                      ? ch
+                      : '_');
+  }
+  return (out.empty() || out == "." || out == "..") ? std::string{} : out;
+}
+
 }  // namespace
 
 void ExclusivePrivateFile::Unlink() noexcept {
-  if (!name.empty() && dir_fd.Valid()) {
-    (void)::unlinkat(dir_fd.Get(), name.c_str(), 0);
+  if (!path.empty()) {
+    (void)::unlink(path.c_str());
+    path.clear();
   }
-  name.clear();
   (void)fd.Close();
 }
 
 Result<ExclusivePrivateFile> CreateExclusivePrivateFile(
-    const std::string& dir, std::string_view extension,
-    std::string_view label) {
+    const std::string& dir, std::string_view extension, std::string_view label,
+    std::string_view stem_prefix) {
   if (dir.empty() || extension.find('/') != std::string_view::npos ||
       extension.find('\0') != std::string_view::npos) {
     return Fail(ErrorCode::kInvalidArgument,
@@ -125,11 +142,13 @@ Result<ExclusivePrivateFile> CreateExclusivePrivateFile(
 
   std::string base = dir;
   while (base.size() > 1U && base.back() == '/') base.pop_back();
+  const std::string prefix = SanitizeStemPrefix(stem_prefix);
 
   constexpr int kMaxCreateAttempts = 32;
   for (int attempt = 0; attempt < kMaxCreateAttempts; ++attempt) {
     PIKE_ASSIGN_OR_RETURN(std::string token, RandomHexToken());
-    std::string name = std::move(token);
+    std::string name = prefix.empty() ? std::string{} : prefix + "-";
+    name.append(token);
     name.append(extension);
     const int raw =
         ::openat(dir_fd.Get(), name.c_str(),
@@ -169,15 +188,37 @@ Result<ExclusivePrivateFile> CreateExclusivePrivateFile(
 
     ExclusivePrivateFile out{};
     out.path = base + "/" + name;
-    out.name = std::move(name);
     out.fd = std::move(fd);
-    out.dir_fd = std::move(dir_fd);
     return out;
   }
 
   return Fail(ErrorCode::kBusy, "could not create unique private " +
                                     std::string{label} + " in '" + dir +
                                     "' after 32 attempts");
+}
+
+Result<std::string> WriteExclusivePrivateFile(const std::string& dir,
+                                              std::string_view extension,
+                                              std::string_view bytes,
+                                              std::string_view label,
+                                              std::string_view stem_prefix) {
+  auto created = CreateExclusivePrivateFile(dir, extension, label, stem_prefix);
+  if (!created.has_value()) return std::unexpected(created.error());
+
+  const pike::Status written = WriteAllFd(created->fd.Get(), bytes, label);
+  const int close_rc = created->fd.Close();
+  if (!written.has_value()) {
+    created->Unlink();
+    return std::unexpected(written.error());
+  }
+  if (close_rc != 0) {
+    const int saved = errno;
+    created->Unlink();
+    return Fail(ErrorCode::kIoError, "cannot close " + std::string{label} +
+                                         ": " + std::strerror(saved))
+        .WithSysOrHttpCode(saved);
+  }
+  return created->path;
 }
 
 std::string DirectoryOfPath(std::string_view path) {

@@ -52,9 +52,6 @@ ParseQueryPairs(std::string_view query);
 [[nodiscard]] std::string Base64UrlEncode(std::span<const std::uint8_t> bytes);
 [[nodiscard]] Result<std::string> Base64UrlDecode(std::string_view encoded);
 
-// Cryptographically strong random bytes via getrandom(2) with /dev/urandom
-// fallback.
-[[nodiscard]] Result<void> FillRandomBytes(std::span<std::uint8_t> out);
 [[nodiscard]] Result<std::string> GenerateRandomBase64Url(
     std::size_t num_bytes);
 

@@ -669,9 +669,9 @@ TEST_CASE("TuiSession: tool cards, bash errors, and codemode cards/progress") {
       CHECK_FALSE(br->success);
       REQUIRE_FALSE(br->error_message.empty());
       REQUIRE(sr != nullptr);
-      REQUIRE_FALSE(sr->spilled_output_path.empty());
-      const auto sp_base = sr->spilled_output_path.substr(
-          sr->spilled_output_path.rfind('/') + 1);
+      const auto& sp = sr->spilled_output_path;  // L6 Q82
+      REQUIRE_FALSE(sp.empty());
+      const auto sp_base = std::filesystem::path{sp}.filename().string();
       Has(he.vt, {"codemode [script_error]", "1 call (1 ok)",
                   "boom-from-script", "(script_error)", br->error_message,
                   "codemode [completed]", "(truncated; spill:", sp_base});

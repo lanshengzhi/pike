@@ -1095,6 +1095,20 @@ bool OutputShaper::RollingSpillSink::WriteAllToFd(int raw_fd,
          FailErrno("failed writing spill file: ", err_no);
 }
 
+void OutputShaper::RollingSpillSink::DiscardPartial() noexcept {
+  write_buf.clear();
+  (void)fd.Close();
+  materialized = false;
+  if (!spill_error.has_value()) {
+    spill_error = "failed writing spill file";
+  }
+  if (spill_path.has_value()) {
+    std::error_code ec;
+    (void)fs::remove(*spill_path, ec);
+    spill_path.reset();
+  }
+}
+
 bool OutputShaper::RollingSpillSink::FlushBuffer() {
   if (write_buf.empty()) return true;
   if (!fd.Valid()) {
@@ -1139,15 +1153,13 @@ void OutputShaper::RollingSpillSink::Append(std::string_view data) {
   if (!write_buf.empty() &&
       write_buf.size() + data.size() >= kSpillWriteBufferBytes) {
     if (!FlushBuffer()) {
-      (void)fd.Close();
-      materialized = false;
+      DiscardPartial();
       return;
     }
   }
   if (data.size() >= kSpillWriteBufferBytes) {
     if (!WriteAllToFd(fd.Get(), data)) {
-      (void)fd.Close();
-      materialized = false;
+      DiscardPartial();
       return;
     }
   } else {
@@ -1159,9 +1171,7 @@ void OutputShaper::RollingSpillSink::Append(std::string_view data) {
   file_size += data.size();
   if (config.compact_watermark_bytes > 0U &&
       file_size >= config.compact_watermark_bytes && !Compact()) {
-    write_buf.clear();
-    (void)fd.Close();
-    materialized = false;
+    DiscardPartial();
   }
 }
 
@@ -1182,7 +1192,7 @@ void OutputShaper::RollingSpillSink::Finish() noexcept {
   if (materialized && !binary && !spill_error.has_value() &&
       !write_buf.empty()) {
     if (!FlushBuffer()) {
-      materialized = false;
+      DiscardPartial();
     }
   }
   write_buf.clear();
@@ -1886,24 +1896,15 @@ void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
     return;
   }
 
-  std::string unused_fallback;
-  const std::string session_dir = pike::tools::spill::ResolveSessionSpillDir(
-      config.artifacts_dir, config.workspace_root, session_id,
-      "pike-tool-spill", unused_fallback);
+  const std::string session_dir = pike::tools::spill::ResolveSessionSpillSubdir(
+      config.artifacts_dir, config.workspace_root, session_id);
   if (session_dir.empty()) return;
 
-  auto created =
-      pike::CreateExclusivePrivateFile(session_dir, ".log", "spillover log");
-  if (!created.has_value()) {
+  auto written = pike::WriteExclusivePrivateFile(session_dir, ".log", source,
+                                                 "spillover log");
+  if (!written.has_value()) {
     outcome.content.append("\n[Full output could not be spilled: " +
-                           created.error().message + "]");
-    return;
-  }
-  if (!pike::WriteAllFd(created->fd.Get(), source, "spillover log")
-           .has_value() ||
-      created->fd.Close() != 0) {
-    created->Unlink();
-    outcome.content.append("\n[Full output could not be spilled]");
+                           written.error().message + "]");
     return;
   }
 
@@ -1927,7 +1928,7 @@ void MaybeSpillToolOutput(ToolOutcome& outcome, std::string_view raw_output,
   const std::optional<DiagnosticExcerpt> excerpt = ExtractDiagnosticExcerpt(
       omitted, omitted_start_line, start_aligned, end_aligned);
 
-  const std::string& log_path_str = created->path;
+  const std::string& log_path_str = *written;
   std::string formatted;
   formatted.reserve(
       head.size() + tail.size() + log_path_str.size() +

@@ -1,3 +1,4 @@
+#include "SpillTestSupport.hpp"
 #include "TestDsl.hpp"
 #include "TestLauncher.hpp"
 #include "TestUtils.hpp"
@@ -10,6 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -20,6 +22,7 @@
 namespace spill_host_test {
 
 using namespace std::chrono_literals;
+using namespace pike::test::spill;
 using pike::test::IsolatedSafetyEnv;
 using pike::test::PikeBin;
 using pike::test::PumpUntil;
@@ -27,18 +30,20 @@ using pike::test::ReadFile;
 using pike::test::TempDir;
 using pike::test::sse::BashTurn;
 using pike::test::sse::ChatTurn;
+using pike::test::sse::CodemodeTurn;
+using pike::test::sse::ScriptedToolCall;
 using pike::test::sse::ToolCallTurn;
 using pike::test::sse::WriteTurns;
 
 constexpr std::string_view kSessionId = "host-spill-sess-300";
 
-std::string BashJsonArgs(std::string_view marker) {
-  const std::string command =
-      "printf '%s\\n' '" + std::string{marker} +
-      "'; "
-      "i=1; while [ $i -le 400 ]; do printf "
-      "'pad-%03d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; "
-      "i=$((i+1)); done";
+struct ExpectedRead {
+  std::string path{};
+  std::string want{};
+  std::string forbid{};
+};
+
+std::string BashJsonArgs(std::string_view command) {
   pike::json::Writer w;
   w.BeginObject();
   w.Field("command", command);
@@ -46,8 +51,8 @@ std::string BashJsonArgs(std::string_view marker) {
   return w.Finish();
 }
 
-std::string ReadJsonArgs(std::string_view path) {
-  return pike::test::MakeReadArgs(path, 1, 5);
+std::string SpillBashJsonArgs(std::string_view marker) {
+  return BashJsonArgs(OverflowCommand(marker));
 }
 
 std::vector<pike::json::Value> ParseFrames(std::string_view text) {
@@ -110,22 +115,6 @@ bool WriteStdinLine(pike::ProcDriver& procs, pike::OpId op,
   return written.has_value() && *written == data.size();
 }
 
-bool IsSymlinkPath(const std::string& path) {
-  struct stat st{};
-  return ::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
-}
-
-bool IsRegularFilePath(const std::string& path) {
-  struct stat st{};
-  return ::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-
-mode_t ModeOf(const std::string& path) {
-  struct stat st{};
-  REQUIRE(::lstat(path.c_str(), &st) == 0);
-  return st.st_mode & 0777;
-}
-
 struct HostRunResult {
   std::string stderr_text{};
   std::vector<pike::json::Value> records{};
@@ -134,7 +123,8 @@ struct HostRunResult {
 HostRunResult RunHostTurn(const IsolatedSafetyEnv& env,
                           const std::string& session_dir_arg,
                           const std::string& sse_dir,
-                          std::string_view session_id) {
+                          std::string_view session_id,
+                          std::string_view hooks_config_path = {}) {
   pike::EventLoop loop;
   pike::ProcDriver procs{loop};
   HostRunResult run;
@@ -151,11 +141,20 @@ HostRunResult RunHostTurn(const IsolatedSafetyEnv& env,
   cfg.env_unset.emplace_back("PIKE_MOCK_SSE");
   cfg.env_unset.emplace_back("PIKE_MOCK_ERROR");
 
+  std::vector<std::string> argv{
+      PikeBin(),       "--mode",       "host",
+      "--no-mcp",      "--provider",   "mock",
+      "--model",       "mock/mock-a",  "--session-dir",
+      session_dir_arg, "--session-id", std::string{session_id}};
+  if (hooks_config_path.empty()) {
+    argv.emplace_back("--no-hooks");
+  } else {
+    argv.emplace_back("--hooks");
+    argv.emplace_back(hooks_config_path);
+  }
+
   auto spawned = procs.Spawn(
-      {PikeBin(), "--mode", "host", "--no-mcp", "--no-hooks", "--provider",
-       "mock", "--model", "mock/mock-a", "--session-dir", session_dir_arg,
-       "--session-id", std::string{session_id}},
-      std::move(cfg),
+      std::move(argv), std::move(cfg),
       [&](pike::ProcDriver::Stream stream, std::string_view chunk) {
         if (stream == pike::ProcDriver::Stream::kStdout) {
           stdout_text.append(chunk);
@@ -223,18 +222,78 @@ HostRunResult RunHostTurn(const IsolatedSafetyEnv& env,
   return run;
 }
 
-std::vector<std::string> BashSpillPaths(
-    const std::vector<pike::json::Value>& records) {
-  std::vector<std::string> paths;
+std::vector<pike::json::Value> RecordsForTool(
+    const std::vector<pike::json::Value>& records, std::string_view tool_name) {
+  std::vector<pike::json::Value> out;
   for (const auto& rec : records) {
-    if (rec.GetString("tool_name") != std::optional<std::string_view>{"bash"}) {
-      continue;
+    if (rec.GetString("tool_name") ==
+        std::optional<std::string_view>{tool_name}) {
+      out.push_back(rec);
     }
-    CHECK(rec.GetBool("success") == std::optional<bool>{true});
-    paths.emplace_back(
-        std::string{rec.GetString("spilled_output_path").value_or("")});
   }
-  return paths;
+  return out;
+}
+
+std::string ContentOf(const pike::json::Value& rec) {
+  return std::string{rec.GetString("content").value_or("")};
+}
+
+std::string SpillPathOf(const pike::json::Value& rec) {
+  return std::string{rec.GetString("spilled_output_path").value_or("")};
+}
+
+pike::json::Value FindRecordByCallId(
+    const std::vector<pike::json::Value>& records, std::string_view id) {
+  for (const auto& rec : records) {
+    if (rec.GetString("tool_call_id") == std::optional<std::string_view>{id}) {
+      return rec;
+    }
+  }
+  INFO("missing record for tool_call_id: ", id);
+  FAIL("missing tool_completed record for expected call ID");
+  return {};
+}
+
+void CheckPathsReadableAfterResume(const IsolatedSafetyEnv& env,
+                                   const std::string& session_storage,
+                                   const std::vector<ExpectedRead>& expected) {
+  std::vector<ScriptedToolCall> calls;
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    const std::string id = "rd_" + std::to_string(i);
+    calls.push_back(
+        {.id = id,
+         .name = "read",
+         .arguments = pike::test::MakeReadArgs(expected[i].path, 1, 200)});
+  }
+  TempDir scripts;
+  WriteTurns(scripts.Path(), std::vector<std::string>{
+                                 ChatTurn("", calls, "tool_calls"),
+                                 ChatTurn("done"),
+                             });
+  const auto run2 =
+      RunHostTurn(env, session_storage, scripts.Path(), kSessionId);
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    CAPTURE(i);
+    const auto rec =
+        FindRecordByCallId(run2.records, "rd_" + std::to_string(i));
+    CHECK(rec.GetBool("success") == std::optional<bool>{true});
+    const std::string content = ContentOf(rec);
+    pike::test::CheckContainsAll(content, {expected[i].want});
+    if (!expected[i].forbid.empty()) {
+      pike::test::CheckContainsNone(content, {expected[i].forbid});
+    }
+  }
+}
+
+void CheckPrivateSpillFiles(const std::string& session_spill_dir,
+                            const std::vector<std::string>& paths) {
+  for (const auto& p : paths) {
+    CHECK(IsRegularFilePath(p));
+    CHECK(FileModeOf(p) == 0600);
+    CHECK(std::filesystem::path{p}.parent_path() ==
+          std::filesystem::path{session_spill_dir});
+  }
+  CHECK(FileModeOf(session_spill_dir) == 0700);
 }
 
 }  // namespace spill_host_test
@@ -264,24 +323,29 @@ TEST_CASE("Host Session spill files use exclusive Pike-generated names") {
   TempDir scripts;
   WriteTurns(scripts.Path(),
              std::vector<std::string>{
-                 BashTurn("dup", BashJsonArgs("HOST_FIRST_MARKER")),
-                 BashTurn("dup", BashJsonArgs("HOST_SECOND_MARKER")),
-                 BashTurn("same/a", BashJsonArgs("HOST_SLASH_MARKER")),
-                 BashTurn("same_a", BashJsonArgs("HOST_UNDER_MARKER")),
+                 BashTurn("dup", SpillBashJsonArgs("HOST_FIRST_MARKER")),
+                 BashTurn("dup", SpillBashJsonArgs("HOST_SECOND_MARKER")),
+                 BashTurn("same/a", SpillBashJsonArgs("HOST_SLASH_MARKER")),
+                 BashTurn("same_a", SpillBashJsonArgs("HOST_UNDER_MARKER")),
                  ChatTurn("done"),
              });
 
   const auto run =
       RunHostTurn(env, session_storage, scripts.Path(), kSessionId);
 
-  // Prepared links were neither followed nor replaced; sentinels survive.
   CHECK(ReadFile(sentinel_a) == "SENTINEL_A_ORIGINAL");
   CHECK(ReadFile(sentinel_b) == "SENTINEL_B_ORIGINAL");
   CHECK(IsSymlinkPath(link_a));
   CHECK(IsSymlinkPath(link_b));
 
-  const auto paths = BashSpillPaths(run.records);
-  REQUIRE(paths.size() == 4U);
+  const auto bash_records = RecordsForTool(run.records, "bash");
+  REQUIRE(bash_records.size() == 4U);
+  std::vector<std::string> paths;
+  for (const auto& rec : bash_records) {
+    CHECK(rec.GetBool("success") == std::optional<bool>{true});
+    paths.push_back(SpillPathOf(rec));
+    REQUIRE(!paths.back().empty());
+  }
   for (std::size_t i = 0; i < paths.size(); ++i) {
     for (std::size_t j = i + 1U; j < paths.size(); ++j) {
       CAPTURE(i);
@@ -289,20 +353,15 @@ TEST_CASE("Host Session spill files use exclusive Pike-generated names") {
       CHECK(paths[i] != paths[j]);
     }
   }
+  CheckPrivateSpillFiles(session_spill_dir, paths);
 
-  // Pike-generated identity, never the call ID or sanitized call ID.
   const std::string forbidden_stems[] = {"dup", "same_a"};
   for (const auto& p : paths) {
     const auto fname = std::filesystem::path{p}.filename().string();
-    CHECK(IsRegularFilePath(p));
-    CHECK(ModeOf(p) == 0600);
-    CHECK(std::filesystem::path{p}.parent_path() ==
-          std::filesystem::path{session_spill_dir});
     for (const std::string& stem : forbidden_stems) {
       CHECK(fname != stem + ".log");
     }
   }
-  CHECK(ModeOf(session_spill_dir) == 0700);
 }
 
 TEST_CASE(
@@ -318,58 +377,193 @@ TEST_CASE(
   TempDir scripts1;
   WriteTurns(scripts1.Path(),
              std::vector<std::string>{
-                 BashTurn("rel_a", BashJsonArgs("RESUME_MARK_A")),
-                 BashTurn("rel_b", BashJsonArgs("RESUME_MARK_B")),
-                 BashTurn("rel_c", BashJsonArgs("RESUME_MARK_C")),
+                 BashTurn("rel_a", SpillBashJsonArgs("RESUME_MARK_A")),
+                 BashTurn("rel_b", SpillBashJsonArgs("RESUME_MARK_B")),
+                 BashTurn("rel_c", SpillBashJsonArgs("RESUME_MARK_C")),
                  ChatTurn("done"),
              });
   const auto run1 =
       RunHostTurn(env, session_storage, scripts1.Path(), kSessionId);
-  const auto paths = BashSpillPaths(run1.records);
-  REQUIRE(paths.size() == 3U);
-  REQUIRE(paths[0].size() > 1U);
+  const auto bash_records = RecordsForTool(run1.records, "bash");
+  REQUIRE(bash_records.size() == 3U);
+  const std::string p0 = SpillPathOf(bash_records[0]);
+  const std::string p1 = SpillPathOf(bash_records[1]);
+  const std::string p2 = SpillPathOf(bash_records[2]);
+  REQUIRE(!p0.empty());
+  REQUIRE(!p1.empty());
+  REQUIRE(!p2.empty());
 
-  // Second real Pike process resumes the same Session and reads the paths that
-  // were released in the first process.
-  TempDir scripts2;
-  WriteTurns(scripts2.Path(),
+  CheckPathsReadableAfterResume(env, session_storage,
+                                {{p0, "RESUME_MARK_A", "RESUME_MARK_B"},
+                                 {p1, "RESUME_MARK_B", "RESUME_MARK_A"},
+                                 {p2, "RESUME_MARK_C", "RESUME_MARK_A"}});
+}
+
+TEST_CASE("Host Codemode spills use Pike-generated exclusive names") {
+  using namespace spill_host_test;
+  IsolatedSafetyEnv env;
+  const std::string session_storage = env.root.Path() + "/sessions";
+  std::error_code ec;
+  std::filesystem::create_directories(session_storage, ec);
+  REQUIRE_FALSE(ec);
+
+  const auto cm_code = [](std::string_view marker) {
+    return "const a=['" + std::string{marker} +
+           "']; for(let i=0;i<600;++i)a.push('row-'+i+'-'+'x'.repeat(90)); "
+           "return a.join('\\n');";
+  };
+  TempDir scripts;
+  WriteTurns(scripts.Path(),
              std::vector<std::string>{
-                 ToolCallTurn({{.id = "ra",
-                                .name = "read",
-                                .arguments = ReadJsonArgs(paths[0])},
-                               {.id = "rb",
-                                .name = "read",
-                                .arguments = ReadJsonArgs(paths[1])},
-                               {.id = "rc",
-                                .name = "read",
-                                .arguments = ReadJsonArgs(paths[2])}}),
+                 CodemodeTurn("cm_dup", cm_code("CM_HOST_FIRST")),
+                 CodemodeTurn("cm_dup", cm_code("CM_HOST_SECOND")),
                  ChatTurn("done"),
              });
-  const auto run2 =
-      RunHostTurn(env, session_storage, scripts2.Path(), kSessionId);
 
-  const auto find_read = [&](std::string_view id) -> pike::json::Value {
-    for (const auto& rec : run2.records) {
-      if (rec.GetString("tool_call_id") ==
-          std::optional<std::string_view>{id}) {
-        return rec;
-      }
-    }
-    INFO("missing read record: ", id);
-    FAIL("missing read tool_completed record");
-    return {};
+  const auto run =
+      RunHostTurn(env, session_storage, scripts.Path(), kSessionId);
+  const auto records = RecordsForTool(run.records, "codemode");
+  REQUIRE(records.size() == 2U);
+  CHECK(ContentOf(records[0]).find("CM_HOST_FIRST") != std::string::npos);
+  CHECK(ContentOf(records[1]).find("CM_HOST_SECOND") != std::string::npos);
+
+  const std::string p0 = SpillPathOf(records[0]);
+  const std::string p1 = SpillPathOf(records[1]);
+  REQUIRE(!p0.empty());
+  REQUIRE(!p1.empty());
+  CHECK(p0 != p1);
+  const std::string session_spill_dir =
+      env.state + "/artifacts/" + std::string{kSessionId};
+  CheckPrivateSpillFiles(session_spill_dir, {p0, p1});
+  CHECK(std::filesystem::path{p0}.filename() != "cm_dup.log");
+  CHECK(std::filesystem::path{p1}.filename() != "cm_dup.log");
+
+  CheckPathsReadableAfterResume(env, session_storage,
+                                {{p0, "CM_HOST_FIRST", "CM_HOST_SECOND"},
+                                 {p1, "CM_HOST_SECOND", "CM_HOST_FIRST"}});
+}
+
+TEST_CASE("Host grep spills use Pike-generated exclusive names") {
+  using namespace spill_host_test;
+  IsolatedSafetyEnv env;
+  const std::string session_storage = env.root.Path() + "/sessions";
+  std::error_code ec;
+  std::filesystem::create_directories(session_storage, ec);
+  REQUIRE_FALSE(ec);
+
+  std::string alpha;
+  for (int i = 0; i < 200; ++i)
+    alpha += "HOST_GREP_ALPHA row " + std::to_string(i) + " " +
+             std::string(100, 'a') + "\n";
+  std::string beta;
+  for (int i = 0; i < 200; ++i)
+    beta += "HOST_GREP_BETA row " + std::to_string(i) + " " +
+            std::string(100, 'b') + "\n";
+  pike::test::WriteFile(env.ws + "/alpha.txt", alpha);
+  pike::test::WriteFile(env.ws + "/beta.txt", beta);
+
+  const auto grep_args = [](std::string_view file) {
+    pike::json::Writer w;
+    w.BeginObject();
+    w.Field("pattern", "HOST_GREP_");
+    w.Field("path", file);
+    w.Field("limit", 500);
+    w.EndObject();
+    return w.Finish();
   };
+  TempDir scripts;
+  WriteTurns(scripts.Path(),
+             std::vector<std::string>{
+                 ToolCallTurn({{.id = "grep_dup",
+                                .name = "grep",
+                                .arguments = grep_args("alpha.txt")}}),
+                 ToolCallTurn({{.id = "grep_dup",
+                                .name = "grep",
+                                .arguments = grep_args("beta.txt")}}),
+                 ChatTurn("done"),
+             });
 
-  const auto ra = find_read("ra");
-  const auto rb = find_read("rb");
-  const auto rc = find_read("rc");
-  CHECK(ra.GetBool("success") == std::optional<bool>{true});
-  CHECK(rb.GetBool("success") == std::optional<bool>{true});
-  CHECK(rc.GetBool("success") == std::optional<bool>{true});
-  pike::test::CheckContainsAll(
-      std::string{ra.GetString("content").value_or("")}, {"RESUME_MARK_A"});
-  pike::test::CheckContainsAll(
-      std::string{rb.GetString("content").value_or("")}, {"RESUME_MARK_B"});
-  pike::test::CheckContainsAll(
-      std::string{rc.GetString("content").value_or("")}, {"RESUME_MARK_C"});
+  const auto run =
+      RunHostTurn(env, session_storage, scripts.Path(), kSessionId);
+  const auto records = RecordsForTool(run.records, "grep");
+  REQUIRE(records.size() == 2U);
+  CHECK(ContentOf(records[0]).find("HOST_GREP_ALPHA") != std::string::npos);
+  CHECK(ContentOf(records[1]).find("HOST_GREP_BETA") != std::string::npos);
+
+  const std::string p0 = SpillPathOf(records[0]);
+  const std::string p1 = SpillPathOf(records[1]);
+  REQUIRE(!p0.empty());
+  REQUIRE(!p1.empty());
+  CHECK(p0 != p1);
+  const std::string session_spill_dir =
+      env.state + "/artifacts/" + std::string{kSessionId};
+  CheckPrivateSpillFiles(session_spill_dir, {p0, p1});
+  CHECK(std::filesystem::path{p0}.filename() != "grep_dup.log");
+
+  CheckPathsReadableAfterResume(env, session_storage,
+                                {{p0, "HOST_GREP_ALPHA", "HOST_GREP_BETA"},
+                                 {p1, "HOST_GREP_BETA", "HOST_GREP_ALPHA"}});
+}
+
+TEST_CASE("Host Hook context spills use Pike-generated exclusive names") {
+  using namespace spill_host_test;
+  IsolatedSafetyEnv env;
+  const std::string session_storage = env.root.Path() + "/sessions";
+  std::error_code ec;
+  std::filesystem::create_directories(session_storage, ec);
+  REQUIRE_FALSE(ec);
+
+  const std::string hook_py = env.root.Path() + "/hook_ctx.py";
+  pike::test::WriteFile(
+      hook_py,
+      "import json, sys\n"
+      "data = json.load(sys.stdin)\n"
+      "tid = data.get('tool_call_id', '')\n"
+      "txt = 'HOOK_MARK_' + tid + '\\n' + ('hook-padding-block-' * 600)\n"
+      "print(json.dumps({'additional_context': txt}))\n");
+  const std::string hooks_json = env.root.Path() + "/hooks.json";
+  pike::test::WriteFile(
+      hooks_json,
+      R"({"hooks":{"post_tool_use":[{"name":"ctx-hook","command":["python3",)" +
+          pike::json::QuoteString(hook_py) +
+          R"(],"matcher":"bash","additional_context_limit":80}]}})");
+
+  TempDir scripts;
+  WriteTurns(scripts.Path(), std::vector<std::string>{
+                                 BashTurn("hb_one", BashJsonArgs("echo one")),
+                                 BashTurn("hb_two", BashJsonArgs("echo two")),
+                                 ChatTurn("done"),
+                             });
+
+  const auto run1 =
+      RunHostTurn(env, session_storage, scripts.Path(), kSessionId, hooks_json);
+  const auto r1 = FindRecordByCallId(run1.records, "hb_one");
+  const auto r2 = FindRecordByCallId(run1.records, "hb_two");
+  CHECK(r1.GetBool("success") == std::optional<bool>{true});
+  CHECK(r2.GetBool("success") == std::optional<bool>{true});
+
+  const auto extract_spill = [](const std::string& content) -> std::string {
+    constexpr std::string_view anchor = "full output in ";
+    const std::size_t at = content.find(anchor);
+    if (at == std::string::npos) return {};
+    const std::size_t start = at + anchor.size();
+    const std::size_t end = content.find(']', start);
+    if (end == std::string::npos || end == start) return {};
+    return content.substr(start, end - start);
+  };
+  const std::string pa = extract_spill(ContentOf(r1));
+  const std::string pb = extract_spill(ContentOf(r2));
+  REQUIRE(!pa.empty());
+  REQUIRE(!pb.empty());
+  CHECK(pa != pb);
+
+  const std::string session_spill_dir =
+      env.state + "/artifacts/" + std::string{kSessionId};
+  CheckPrivateSpillFiles(session_spill_dir, {pa, pb});
+  CHECK(std::filesystem::path{pa}.filename().string().starts_with("ctx-hook-"));
+  CHECK(std::filesystem::path{pb}.filename().string().starts_with("ctx-hook-"));
+
+  CheckPathsReadableAfterResume(env, session_storage,
+                                {{pa, "HOOK_MARK_hb_one", "HOOK_MARK_hb_two"},
+                                 {pb, "HOOK_MARK_hb_two", "HOOK_MARK_hb_one"}});
 }
