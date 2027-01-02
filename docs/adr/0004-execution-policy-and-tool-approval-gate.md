@@ -14,6 +14,8 @@ A multi-file call presents all targets for one decision. Each underlying read, e
 
 ## Waiting for a decision
 
+An MCP tool call can take effect before the service returns an error. Under L4 Q437 and L6 Q86, Pike sends it once even when session or credential recovery succeeds. A new call runs through the Tool Pipeline with the current declarations, arguments, targets, policy and approvals.
+
 Pike serializes Tool Approvals and checks policy again at the front of the queue. A Session Grant can settle later requests in its scope without duplicate prompts. Setting Execution Policy clears those grants and reevaluates the open approval without rewriting Session Genesis. A required approval fails closed when no interaction handler is available. MCP elicitation asks a separate question that policy cannot answer for the operator.
 
 Declining a tool skips unstarted calls in the same direct batch so the model can adapt to feedback. A decline with feedback inside `codemode` stops the script. The Prompt Run can continue in either case. Cancelling the approval interrupts the run.

@@ -51,6 +51,8 @@ struct HttpRequest {
   // When false, a traced HttpClient omits this transfer from PIKE_TRACE
   // (neither writing to the primary trace file nor opening a .reqN sibling).
   bool record_trace{true};
+  // Refuse a second upload even if libcurl tries to rewind a failed POST.
+  bool single_send{false};
 };
 
 // Terminal outcome of one transfer, delivered to on_complete exactly once.

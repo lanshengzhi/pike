@@ -242,7 +242,14 @@ inline constexpr std::size_t kMaxMcpFormSchemaBytes = std::size_t{64} * 1024U;
 // ---- MCP Peer (Transport-Neutral Conversation State Machine) ---------------
 
 enum class McpViolationPolicy : std::uint8_t { kTolerate = 0, kEnd };
-enum class McpRequestKind : std::uint8_t { kInitialize = 0, kNormal };
+enum class McpRequestKind : std::uint8_t {
+  kInitialize,
+  kDiscover,
+  kNormal,
+  kToolCall
+};
+
+[[nodiscard]] std::string EncodeCancellation(std::int64_t id);
 
 using McpExchangeCallback =
     std::move_only_function<void(McpResult<McpIncoming>)>;
@@ -318,6 +325,7 @@ class McpPeer {
     return terminal_error_;
   }
 
+  void Suspend() noexcept { running_ = false; }
   void MarkRunning() noexcept {
     running_ = true;
     ended_ = false;
@@ -406,6 +414,9 @@ class McpToolSource {
     return peer_.Instructions();
   }
 
+  void SetCatalogChanged(std::function<void()> callback) {
+    catalog_changed_ = std::move(callback);
+  }
   [[nodiscard]] pike::AsyncOp StartCallTool(std::string_view tool_name,
                                             std::string_view arguments_json,
                                             CallToolCallback on_complete,
@@ -425,6 +436,7 @@ class McpToolSource {
   pike::EventLoop& loop_;
   McpPeer peer_;
   std::chrono::milliseconds request_timeout_{60000};
+  std::function<void()> catalog_changed_{};
 
  private:
   template <typename T, typename ParseFn>

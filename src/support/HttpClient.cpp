@@ -359,6 +359,7 @@ struct HttpClient::Impl {
     OpId op{0};
     UniqueCurlSlist request_headers{};
     std::string request_body{};
+    std::size_t sent{0};
     Handlers handlers{};
     std::string header_block{};
     std::vector<HttpHeader> parsed_headers{};
@@ -618,6 +619,16 @@ struct HttpClient::Impl {
 
   // ---- easy-handle callbacks (must not detach the easy handle) ----
 
+  static size_t ReadOnce(char* ptr, size_t size, size_t nmemb, void* userp) {
+    auto& ctx = *static_cast<RequestCtx*>(userp);
+    const auto remaining = ctx.request_body.size() - ctx.sent;
+    if (remaining == 0) return CURL_READFUNC_ABORT;
+    const auto count = std::min(remaining, size * nmemb);
+    std::memcpy(ptr, ctx.request_body.data() + ctx.sent, count);
+    ctx.sent += count;
+    return count;
+  }
+
   static size_t OnBody(void* ptr, size_t size, size_t nmemb, void* userp) {
     auto* req = static_cast<RequestCtx*>(userp);
     const size_t n = size * nmemb;
@@ -706,7 +717,17 @@ struct HttpClient::Impl {
     }
     if (!request.body.empty()) {
       raw->request_body = std::move(request.body);
-      curl_easy_setopt(easy_raw, CURLOPT_POSTFIELDS, raw->request_body.data());
+      if (request.single_send) {
+        curl_easy_setopt(easy_raw, CURLOPT_FRESH_CONNECT, 1L);
+        curl_easy_setopt(easy_raw, CURLOPT_READFUNCTION, &Impl::ReadOnce);
+        curl_easy_setopt(easy_raw, CURLOPT_READDATA, raw);
+        curl_easy_setopt(
+            easy_raw, CURLOPT_SEEKFUNCTION,
+            +[](void*, curl_off_t, int) { return CURL_SEEKFUNC_FAIL; });
+      } else {
+        curl_easy_setopt(easy_raw, CURLOPT_POSTFIELDS,
+                         raw->request_body.data());
+      }
       curl_easy_setopt(easy_raw, CURLOPT_POSTFIELDSIZE,
                        static_cast<long>(raw->request_body.size()));
     }

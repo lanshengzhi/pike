@@ -1410,9 +1410,8 @@ struct McpHost::Impl {
       }
       return;
     }
-    if (frame.method == "notifications/tools/list_changed") {
+    if (frame.method == "notifications/tools/list_changed")
       ScheduleToolsRefresh(entry_ptr);
-    }
   }
 
   void TrackActiveOp(std::uint64_t id, std::move_only_function<void()> cancel) {
@@ -1439,9 +1438,8 @@ struct McpHost::Impl {
         workspace_root.has_value()
             ? *workspace_root
             : (pipeline != nullptr ? pipeline->WorkspaceRoot() : std::string{});
-    if (auto root = MakeMcpWorkspaceRoot(effective); root.has_value()) {
+    if (auto root = MakeMcpWorkspaceRoot(effective); root.has_value())
       return {std::move(*root)};
-    }
     return {};
   }
 
@@ -1453,9 +1451,8 @@ struct McpHost::Impl {
     std::vector<McpRoot> roots = ResolveRoots();
     McpNotificationHandler on_notif = [weak,
                                        entry_ptr](const McpIncoming& frame) {
-      if (Impl* self = weak.Get()) {
+      if (Impl* self = weak.Get())
         self->HandleServerNotification(entry_ptr, frame);
-      }
     };
     if (entry.def.transport == McpTransport::kStdio) {
       auto started = StartMcpStdioClient(loop, entry.def.stdio,
@@ -1520,6 +1517,10 @@ struct McpHost::Impl {
       entry.client.reset();
       return reg;
     }
+    entry.client->SetCatalogChanged([weak = lifetime.Weak(), ptr = &entry] {
+      if (auto* self = weak.Get(); self && self->ContainsEntry(ptr))
+        self->ApplyRefreshedServerTools(*ptr);
+    });
     entry.snapshot.state = McpServerState::kConnected;
     entry.snapshot.tool_names = entry.registered_tools;
     entry.snapshot.tool_count = entry.registered_tools.size();

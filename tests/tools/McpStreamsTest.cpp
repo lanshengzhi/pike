@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -17,13 +18,20 @@ using namespace pike::tools;
 using namespace std::chrono_literals;
 
 struct StreamServer {
-  ToolHarness h{};
+  ToolHarness h{{.selection = {.cli_tools = std::vector<std::string>{
+                                   "+codemode", "+tool_call"}}}};
   std::string get_body{};
   std::vector<std::string> get_ids{};
   std::string tail{};
   bool hold_open{false};
   std::chrono::milliseconds request_timeout{2s};
   int calls{0};
+  int sessions{0};
+  int listings{0};
+  bool withdraw_on_reconnect{false};
+  int call_status{200};
+  std::string received_id{};
+  std::vector<std::pair<std::string, std::string>> cancellations{};
   testing::LoopbackHttpServer server{
       h.loop, [this](std::string_view raw) {
         const auto req = testing::ParseRecordedRequest(raw);
@@ -37,6 +45,11 @@ struct StreamServer {
         if (req.method == "DELETE") return testing::HttpResponseScript{};
         const auto rpc = ParseJson(req.body);
         const auto method = rpc.GetString("method").value_or("");
+        if (method == "notifications/cancelled") {
+          const auto* params = rpc.Find("params");
+          cancellations.emplace_back(req.Header("mcp-session-id"),
+                                     json::Write(*params->Find("requestId")));
+        }
         if (method.starts_with("notifications/")) {
           return testing::HttpResponseScript{.status = 202,
                                              .status_text = "Accepted"};
@@ -44,21 +57,31 @@ struct StreamServer {
         const std::string id = json::Write(*rpc.Find("id"));
         const std::string prefix = R"({"jsonrpc":"2.0","id":)" + id;
         if (method == "initialize") {
-          return sse::JsonResponse(
+          auto response = sse::JsonResponse(
               prefix +
               R"(,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1"}}})");
+          response.headers.emplace_back("Mcp-Session-Id",
+                                        std::to_string(++sessions));
+          return response;
         }
         if (method == "tools/list") {
+          ++listings;
+          if (withdraw_on_reconnect && sessions > 1)
+            return sse::JsonResponse(prefix + R"(,"result":{"tools":[]}})");
           return sse::JsonResponse(
               prefix +
               R"(,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}})");
         }
         ++calls;
+        received_id = id;
+        if (const int status = std::exchange(call_status, 200); status != 200)
+          return testing::HttpResponseScript{.status = status};
         const std::string answer =
             "data: " + prefix +
             R"(,"result":{"content":[{"type":"text","text":"answer"}]}})" +
             "\n\n";
         std::string body = answer + tail;
+        if (tail == "pending") body = ": waiting\n\n";
         if (tail == "duplicate") body = answer + answer;
         if (tail == "conflict")
           body = answer + "data: " + prefix +
@@ -75,6 +98,129 @@ struct StreamServer {
   }
 };
 }  // namespace
+
+TEST_CASE("MCP never repeats a tool effect after HTTP 404") {
+  StreamServer peer;
+  peer.call_status = 404;
+  auto host = peer.Start();
+  REQUIRE(host);
+  const auto result = peer.h.Call("mcp__demo__echo", "{}");
+  CHECK(peer.calls == 1);
+  CHECK_FALSE(result.success);
+  CheckHas(result.error.message, "may have arrived");
+  CHECK(result.effect == ai::ToolEffect::kUnknown);
+  CHECK(peer.sessions == 2);
+  CHECK(peer.listings == 2);
+  REQUIRE(
+      PumpUntil(peer.h.loop, [&] { return !peer.cancellations.empty(); }, 2s));
+  REQUIRE(peer.cancellations.size() == 1);
+  CHECK(peer.cancellations.front().first == "1");
+  CHECK(peer.cancellations.front().second == peer.received_id);
+  CHECK(peer.h.Call("mcp__demo__echo", "{}", "next").success);
+  CHECK(peer.calls == 2);
+}
+
+TEST_CASE("MCP session recovery withdraws a removed tool before later calls") {
+  StreamServer peer;
+  peer.call_status = 404;
+  peer.withdraw_on_reconnect = true;
+  auto host = peer.Start();
+  REQUIRE(host);
+  CHECK_FALSE(peer.h.Call("mcp__demo__echo", "{}").success);
+  CHECK_FALSE(peer.h.pipeline.HasTool("mcp__demo__echo"));
+  CHECK_FALSE(peer.h.Call("mcp__demo__echo", "{}", "next").success);
+  CHECK(peer.calls == 1);
+}
+
+TEST_CASE("MCP never repeats a tool effect through an indirect route") {
+  StreamServer peer;
+  peer.call_status = 404;
+  auto host = peer.Start();
+  REQUIRE(host);
+  SUBCASE("tool_call") {
+    const auto result = peer.h.Call(
+        "tool_call", R"({"name":"mcp__demo__echo","arguments":{}})");
+    CHECK_FALSE(result.success);
+    CheckHas(result.error.message, "may have arrived");
+  }
+  SUBCASE("codemode") {
+    const auto result = peer.h.Code("return await tools.mcp__demo__echo({});");
+    CHECK_FALSE(result.success);
+    CheckHas(result.error.message, "may have arrived");
+  }
+  CHECK(peer.calls == 1);
+}
+
+TEST_CASE("MCP cancels a timed-out stdio call once using its RPC ID") {
+  ToolHarness h;
+  auto def = MakeFakeStdioMcpServer("demo", "cancel-witness");
+  def.stdio.request_timeout = 150ms;
+  auto host = StartMcpHostSync(h.loop, h.pipeline, {.servers = {def}});
+  REQUIRE(host);
+  const auto result = h.Call("mcp__demo__echo", R"({"text":"first"})");
+  CHECK_FALSE(result.success);
+  CHECK(result.error.code == ErrorCode::kTimeout);
+  CheckHas(result.error.message, "may have arrived");
+  const auto witness = h.Call("mcp__demo__echo", R"({"text":"next"})", "next");
+  REQUIRE(witness.success);
+  CHECK(
+      witness.content ==
+      R"(3:{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}})");
+}
+
+TEST_CASE("MCP cancels an abandoned HTTP call once on its original session") {
+  StreamServer peer;
+  peer.hold_open = true;
+  peer.tail = "pending";
+  peer.request_timeout = 150ms;
+  auto host = peer.Start();
+  REQUIRE(host);
+  const std::vector<ToolCallRequest> calls{
+      {.id = "abandon", .name = "mcp__demo__echo", .arguments = "{}"}};
+  std::vector<ToolOutcome> results;
+  auto op = peer.h.pipeline.StartBatch(
+      calls, [&](auto out) { results = std::move(out); });
+  REQUIRE(PumpUntil(peer.h.loop, [&] { return peer.calls == 1; }, 2s));
+  SUBCASE("interrupt") { CHECK(peer.h.pipeline.Cancel(op)); }
+  SUBCASE("timeout") {}
+  REQUIRE(
+      PumpUntil(peer.h.loop, [&] { return !peer.cancellations.empty(); }, 2s));
+  REQUIRE(results.size() == 1);
+  CHECK_FALSE(results.front().success);
+  CHECK(peer.cancellations.size() == 1);
+  CHECK(peer.cancellations.front().first == "1");
+  CHECK(peer.cancellations.front().second == peer.received_id);
+}
+
+TEST_CASE(
+    "Property: MCP service effects follow explicit calls across session "
+    "changes") {
+  property::Property<int> property;
+  property.generate = [](auto& rng) { return rng.Below(2) == 0 ? 200 : 404; };
+  property.print = [](int status) { return std::to_string(status); };
+  property.run =
+      [](const std::vector<int>& statuses) -> std::optional<std::string> {
+    StreamServer peer;
+    auto host = peer.Start();
+    if (!host) return "setup failed";
+    int expected_sessions = 1;
+    int effects = 0;
+    for (const int status : statuses) {
+      peer.call_status = status;
+      const auto result =
+          peer.h.Call("mcp__demo__echo", "{}", std::to_string(++effects));
+      if (status == 404) ++expected_sessions;
+      if (result.success != (status == 200)) return "incorrect outcome";
+      if (peer.calls != effects) return "unexpected service effect count";
+      if (peer.listings != expected_sessions ||
+          peer.sessions != expected_sessions)
+        return "expected one catalog per session";
+    }
+    return std::nullopt;
+  };
+  property::Check(property, {.runs = 12, .max_ops = 5});
+  property::CheckExhaustive<int>(property, {200, 404}, {.depth = 3});
+}
 
 TEST_CASE("MCP streams resume only from a complete accepted GET event") {
   StreamServer peer;
@@ -166,6 +312,7 @@ TEST_CASE("MCP streams require successful finalization after a POST reply") {
   CHECK(result.error.code == ErrorCode::kTimeout);
   CHECK(EventLoop::Now() - started < 9s);
   CHECK(peer.calls == 1);
+  CHECK(peer.cancellations.empty());
 }
 
 TEST_CASE("MCP streams allow notifications and comments after a POST reply") {
