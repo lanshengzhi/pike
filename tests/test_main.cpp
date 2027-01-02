@@ -3,7 +3,10 @@
 
 #include "TestPaths.hpp"
 #include "TestRunnerSupport.hpp"
+#include "pike/support/FileUtils.hpp"
 #include "pike/tools/CodemodeWorker.hpp"
+
+#include <unistd.h>
 
 #include <csignal>
 #include <cstdio>
@@ -38,6 +41,8 @@ void ScrubAmbientEnv() {
       "PIKE_MOCK_MODELS",
       "PIKE_MOCK_ERROR",
       "PIKE_RECOVERY_MAX_RETRIES",
+      "PIKE_TEST_WORKER_FRAMES",
+      "PIKE_TEST_WORKER_LINGER",
       "XDG_CONFIG_HOME",
       "XDG_DATA_HOME",
       "XDG_STATE_HOME",
@@ -59,6 +64,19 @@ const char* CheckScriptPath() noexcept { return PIKE_CHECK_SH_PATH; }
 
 int main(int argc, char** argv) {
   if (pike::tools::IsCodemodeWorkerInvocation(argc, argv)) {
+    if (const char* path = std::getenv("PIKE_TEST_WORKER_FRAMES")) {
+      const auto frames = pike::ReadFileToString(path);
+      if (!frames) return 1;
+      // Consume the start frame before sending the scripted Worker transcript.
+      int byte = std::getchar();
+      while (byte != '\n' && byte != EOF) byte = std::getchar();
+      if (byte == EOF || !pike::WriteAllFd(STDOUT_FILENO, *frames)) return 1;
+      while (std::getchar() != EOF) {
+      }
+      // A completed Worker can remain alive after the parent closes stdin.
+      if (std::getenv("PIKE_TEST_WORKER_LINGER")) (void)::sleep(3);
+      return 0;
+    }
     return pike::tools::RunCodemodeWorkerProcess();
   }
   ScrubAmbientEnv();
