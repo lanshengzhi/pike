@@ -71,7 +71,7 @@ struct NestedBashResultWire {
 static_assert(pike::json::IsValidWireStruct<NestedBashResultWire>());
 
 ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
-                                   pike::Result<DynamicToolResult> res,
+                                   pike::Result<DynamicToolResult>& res,
                                    bool is_mcp_tool, bool is_read_only) {
   if (!res.has_value()) {
     return res.error().code == pike::ErrorCode::kCancelled
@@ -518,24 +518,6 @@ pike::Task<detail::CallResult> RunBodyAndPostToolHooks(
                                .script_json = std::move(script_json)};
 }
 
-// Rejects each target modified externally since the model last saw it.
-template <typename ImplT>
-std::vector<detail::ApprovedTarget> RejectStaleTargets(
-    const ImplT& impl, const detail::EditManyArgs& args,
-    std::vector<detail::ApprovedTarget> targets) {
-  for (std::size_t i = 0U; i < targets.size(); ++i) {
-    if (targets[i].rejected.has_value()) continue;
-    const detail::EditManyFileEntry& entry = args.files[i];
-    if (pike::Status stale = impl.CheckExternalModification(
-            targets[i].resolved_path, entry.path,
-            entry.content.has_value() ? "overwriting" : "editing");
-        !stale.has_value()) {
-      targets[i].rejected = std::move(stale.error());
-    }
-  }
-  return targets;
-}
-
 // Runs an authorized `read_many` / `edit_many` off-thread and records the
 // identity of every file it read or wrote.
 template <typename ImplT, typename WorkFn>
@@ -892,16 +874,9 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
       const auto& args = std::get<detail::EditManyArgs>(call.args);
       for (const detail::EditManyFileEntry& entry : args.files) {
         PIKE_TRY(resolve(entry.path));
-        auto target =
-            detail::InspectWriteTarget(call.resolved_path, entry.path);
-        if (!target.has_value()) {
-          if (args.atomic) return std::unexpected(std::move(target.error()));
-          target = detail::ApprovedTarget{
-              .resolved_path = call.resolved_path,
-              .rejected = std::move(target.error()),
-          };
-        }
-        call.edit_many_targets.push_back(std::move(*target));
+        PIKE_ASSIGN_OR_RETURN(auto target, detail::InspectWriteTarget(
+                                               call.resolved_path, entry.path));
+        call.edit_many_targets.push_back(std::move(target));
       }
       return pike::Ok();
     }
@@ -1028,6 +1003,13 @@ ToolPipeline::Impl::GateAndAuthorizeCall(pike::WeakHandle<Impl> owner,
 namespace {
 
 template <typename ImplT>
+void RecordObservedFileIf(pike::WeakHandle<ImplT> owner,
+                          const std::string& path, bool success) {
+  if (!success) return;
+  if (ImplT* cur = owner.Get(); cur != nullptr) cur->RecordObservedFile(path);
+}
+
+template <typename ImplT>
 pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
                                           const detail::ValidatedCall& call,
                                           pike::CancelToken token) {
@@ -1062,6 +1044,35 @@ pike::Task<ToolOutcome> RunToolSearchBody(pike::WeakHandle<ImplT> owner,
   co_return ExecuteToolSearch(*impl, call.request, args, wanted);
 }
 
+pike::Task<ToolOutcome> RunDynamicToolCall(const detail::ValidatedCall& call,
+                                           const detail::CallContext& ctx,
+                                           pike::CancelToken token) {
+  const auto* dyn = call.dynamic.get();
+  const bool is_mcp_tool = dyn->mcp_server.has_value();
+  const bool is_read_only = dyn->read_only;
+  auto start_fn = dyn->start;
+  const ToolCallRequest req = call.request;
+  const std::shared_ptr<void> watch =
+      ctx.on_operator_wait && dyn->watch_operator_wait
+          ? dyn->watch_operator_wait(req, ctx.on_operator_wait)
+          : nullptr;
+  (void)watch;
+  co_return co_await AwaitAsyncTool(
+      req,
+      [start_fn = std::move(start_fn), req, is_mcp_tool,
+       is_read_only](SingleToolCallback done) mutable -> pike::AsyncOp {
+        return start_fn(req, [req, is_mcp_tool, is_read_only,
+                              done = std::move(done)](
+                                 pike::Result<DynamicToolResult> res) mutable {
+          if (done) {
+            done(DynamicResultToOutcome(req, res, is_mcp_tool, is_read_only));
+          }
+        });
+      },
+      std::move(token), pike::AsyncCancelMode::kImmediate,
+      ToolEffect::kUnknown);
+}
+
 }  // namespace
 
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
@@ -1090,30 +1101,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
                                   ToolEffect::kNotStarted);
   }
   if (call.dynamic) {
-    const auto* dyn = call.dynamic.get();
-    const bool is_mcp_tool = dyn->mcp_server.has_value();
-    const bool is_read_only = dyn->read_only;
-    auto start_fn = dyn->start;
-    const ToolCallRequest req = call.request;
-    const std::shared_ptr<void> watch =
-        ctx.on_operator_wait && dyn->watch_operator_wait
-            ? dyn->watch_operator_wait(req, ctx.on_operator_wait)
-            : nullptr;
-    co_return co_await AwaitAsyncTool(
-        req,
-        [start_fn = std::move(start_fn), req, is_mcp_tool,
-         is_read_only](SingleToolCallback done) mutable -> pike::AsyncOp {
-          return start_fn(
-              req, [req, is_mcp_tool, is_read_only, done = std::move(done)](
-                       pike::Result<DynamicToolResult> res) mutable {
-                if (done) {
-                  done(DynamicResultToOutcome(req, std::move(res), is_mcp_tool,
-                                              is_read_only));
-                }
-              });
-        },
-        std::move(token), pike::AsyncCancelMode::kImmediate,
-        ToolEffect::kUnknown);
+    co_return co_await RunDynamicToolCall(call, ctx, std::move(token));
   }
 
   pike::OffloadPool* pool = impl->config.offload_pool;
@@ -1130,9 +1118,7 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           },
           ToolEffect::kDefinitelyNoEffect);
       out.effect = ToolEffect::kDefinitelyNoEffect;
-      if (Impl* cur = owner.Get(); cur != nullptr && out.success) {
-        cur->RecordObservedFile(call.resolved_path);
-      }
+      RecordObservedFileIf(owner, call.resolved_path, out.success);
       co_return out;
     }
     case detail::ToolKind::kLs: {
@@ -1299,11 +1285,18 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           /*is_read_only=*/true);
     case detail::ToolKind::kEditMany: {
       const auto& args = std::get<detail::EditManyArgs>(call.args);
-      std::vector<detail::ApprovedTarget> targets =
-          RejectStaleTargets(*impl, args, call.edit_many_targets);
+      for (std::size_t i = 0U; i < call.edit_many_targets.size(); ++i) {
+        const detail::EditManyFileEntry& entry = args.files[i];
+        if (pike::Status stale = impl->CheckExternalModification(
+                call.edit_many_targets[i].resolved_path, entry.path,
+                entry.content.has_value() ? "overwriting" : "editing");
+            !stale.has_value()) {
+          co_return detail::FailOutcome(call.request, std::move(stale.error()));
+        }
+      }
       co_return co_await RunMultiFileWork(
           std::move(owner), pool, call.request, std::move(token),
-          [req = call.request, args, targets = std::move(targets),
+          [req = call.request, args, targets = call.edit_many_targets,
            max_read = impl->config.max_read_bytes]()
               -> pike::Result<detail::MultiFileOutcome> {
             return detail::ExecuteEditMany(req, args, targets, max_read);

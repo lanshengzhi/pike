@@ -329,9 +329,6 @@ struct JsonStruct<pike::tools::detail::EditManyArgs> {
               {.description = "Non-empty list of per-file edit entries",
                .required = true,
                .min_items = 1}),
-        Field("atomic", &T::atomic,
-              {.description = "Abort and roll back all files if any edit fails "
-                              "(default: true)"}),
     };
   }
 };
@@ -702,8 +699,7 @@ std::string_view CodemodeBaseDescription() noexcept {
       "tools.grep(pattern | {pattern, path?, glob?, structured?}), "
       "tools.find(pattern | {pattern, path?, structured?}), "
       "tools.edit({path, edits: [{old_text, new_text}]}), "
-      "tools.edit_many(files | {files: [{path, edits} | {path, content}], "
-      "atomic?}), "
+      "tools.edit_many(files | {files: [{path, edits} | {path, content}]}), "
       "tools.write(path, content | {path, content}), "
       "tools.bash(cmd | {command, timeout?}), Promise.all, "
       "batch(items, fn, concurrency?), store(k, v)/load(k), ENV, "
@@ -895,8 +891,8 @@ std::span<const ToolSpec> AllToolSpecs() noexcept {
           .prompt_snippet = {},
           .description =
               "Batch-edit or write multiple files in one call ({path, edits} | "
-              "{path, content}; `atomic: true` by default; validates all files "
-              "before writing any).",
+              "{path, content}); validates all files before writing any, and "
+              "stops without rollback on a write failure.",
           .parameters_schema = CachedSchema<EditManyArgs>(),
           .script_only_parent = "edit",
       },
