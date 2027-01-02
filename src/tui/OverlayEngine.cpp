@@ -29,25 +29,6 @@ namespace pike::tui::detail {
 
 namespace {
 
-std::string ApplySelectedBg(std::string_view fitted, const Theme& theme) {
-  const std::string bg = theme.BgSgr(ThemeToken::kSelectedBg);
-  if (bg.empty()) return std::string{fitted};
-  std::string out = bg;
-  out.reserve(bg.size() * 2 + fitted.size() + 8);
-  for (std::size_t pos = 0; pos < fitted.size();) {
-    const std::size_t reset = fitted.find("\x1b[0m", pos);
-    if (reset == std::string_view::npos) {
-      out.append(fitted.substr(pos));
-      break;
-    }
-    out.append(fitted.substr(pos, reset - pos));
-    out += "\x1b[0m" + bg;
-    pos = reset + 4;
-  }
-  out += "\x1b[0m";
-  return out;
-}
-
 bool ModelsMatch(const pike::ai::ModelInfo& m, std::string_view provider,
                  std::string_view id) {
   return m.id == id &&
@@ -169,8 +150,9 @@ std::string Cursor(bool sel, const Theme& t, std::string_view glyph) {
 }
 
 std::string Label(bool sel, std::string_view text, const Theme& t, bool dim) {
-  return sel ? t.Bold(t.Fg(ThemeToken::kAccent, text))
-             : t.Fg(dim ? ThemeToken::kDim : ThemeToken::kText, text);
+  const auto shown = SanitizeUntrustedOutput(text);
+  return sel ? t.Bold(t.Fg(ThemeToken::kAccent, shown))
+             : t.Fg(dim ? ThemeToken::kDim : ThemeToken::kText, shown);
 }
 
 std::string CheckMark(bool on, const Theme& t) {
@@ -195,78 +177,6 @@ OverlayKeyStep DispatchStandardListKeys(
       return HandledStep(/*needs_render=*/false);
   }
   return HandledStep(/*needs_render=*/false);
-}
-
-ModalFrame::ModalFrame(const Theme& theme, int screen_w, int screen_h,
-                       std::string_view title)
-    : theme_(theme),
-      box_w_(std::clamp(screen_w - 4, 24, 92)),
-      inner_w_(std::max(10, box_w_ - 4)),
-      max_h_(std::clamp(screen_h - 4, 6, 24)) {
-  lines_.push_back(BorderLine("┌", "┐"));
-  Row(theme_.Bold(theme_.Fg(ThemeToken::kAccent, title)));
-}
-
-std::string ModalFrame::BorderLine(const char* left, const char* right) const {
-  return theme_.Fg(ThemeToken::kBorderAccent,
-                   std::string{left} + RepeatRule(box_w_ - 2) + right);
-}
-
-void ModalFrame::ItemRow(bool selected, std::string_view content) {
-  std::string fitted = PadToWidth(TruncateToWidth(content, inner_w_), inner_w_);
-  if (selected) fitted = ApplySelectedBg(fitted, theme_);
-  lines_.push_back(theme_.Fg(ThemeToken::kBorderAccent, "│ ") + fitted +
-                   theme_.Fg(ThemeToken::kBorderAccent, " │"));
-}
-
-void ModalFrame::StatusBanner(std::string_view text, ThemeToken color) {
-  if (!text.empty()) {
-    Row(theme_.Fg(color, "  " + SanitizeUntrustedOneLine(text)));
-  }
-}
-
-void ModalFrame::InputRow(std::string_view label, std::string_view value,
-                          ThemeToken label_color) {
-  Row(theme_.Fg(label_color, label) + theme_.Fg(ThemeToken::kText, value) +
-      theme_.Fg(ThemeToken::kAccent, "_"));
-}
-
-void ModalFrame::WrappedBlock(std::string_view text, int max_lines,
-                              ThemeToken color) {
-  if (text.empty() || max_lines <= 0) return;
-  const auto wrapped = WrapAnsiText(text, std::max(8, inner_w_ - 2));
-  const int count = std::min(static_cast<int>(wrapped.size()), max_lines);
-  for (int i = 0; i < count; ++i) {
-    std::string line = wrapped[static_cast<std::size_t>(i)];
-    if (i == count - 1 && static_cast<int>(wrapped.size()) > count) {
-      line = TruncateToWidth(line, std::max(4, inner_w_ - 5)) + "...";
-    }
-    Row("  " + theme_.Fg(color, line));
-  }
-}
-
-void ModalFrame::Footer(std::string_view text, bool raw_styled, bool wrap) {
-  if (!wrap) {
-    Row(raw_styled ? text : std::string_view{theme_.Dim(text)});
-    return;
-  }
-  for (const std::string& f : WrapAnsiText(text, inner_w_)) {
-    Row(raw_styled ? std::string_view{f} : std::string_view{theme_.Dim(f)});
-  }
-}
-
-OverlaySpec ModalFrame::Finish() {
-  lines_.push_back(BorderLine("└", "┘"));
-  return {.lines = std::move(lines_), .width = box_w_, .max_height = max_h_};
-}
-
-std::string DisplayTextInput(const TextInputState& input) {
-  if (!input.masked) return SanitizeUntrustedOneLine(input.value);
-  const std::size_t n = CountCodepoints(input.value);
-  std::string out;
-  out.reserve(n * 3);
-  for (std::size_t i = 0; i < n; ++i) out += "•";
-  return out;
 }
 
 bool HandleTextInputKey(TextInputState& input, const InputEvent& event,
@@ -479,7 +389,8 @@ TrustMeta ResolveTrustMeta(const pike::session::ReadModelBase& base) {
                        (!m.trust_path.empty() && saved.path != m.trust_path
                             ? " (inherited from "
                             : " (") +
-                       SanitizeUntrustedOneLine(saved.path) + ")";
+                       RevealUntrusted(saved.path, /*keep_newlines=*/false) +
+                       ")";
       }
     }
   }
@@ -509,7 +420,7 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
   if (is_trust) {
     const TrustMeta meta = ResolveTrustMeta(ctx.base);
     const bool sp = frame.avail_body() >= static_cast<int>(s.items.size()) + 7;
-    frame.Muted(SanitizeUntrustedOneLine(ctx.base.cwd));
+    frame.Muted(RevealUntrusted(ctx.base.cwd, /*keep_newlines=*/false));
     if (sp) frame.Blank();
     frame.Muted("Saved decision: " + meta.saved_text);
     frame.Muted(std::string{"Current session: "} +
@@ -538,7 +449,8 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
   } else if (is_missing_cwd) {
     int reserved = 0;
     if (!s.prompt.empty()) {
-      frame.Row(t.Fg(ThemeToken::kWarning, SanitizeUntrustedOneLine(s.prompt)));
+      frame.Row(t.Fg(ThemeToken::kWarning,
+                     RevealUntrusted(s.prompt, /*keep_newlines=*/false)));
       frame.Blank();
       reserved = 2;
     }
@@ -549,10 +461,17 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
           s.list, frame, s.items.size(),
           std::max(1, frame.avail_body() - reserved),
           [&](std::size_t i, bool sel) {
-            return Cursor(sel, t) + Label(sel, s.items[i].label, t) +
+            return Cursor(sel, t) +
+                   Label(sel,
+                         RevealUntrusted(s.items[i].label,
+                                         /*keep_newlines=*/false),
+                         t) +
                    (s.items[i].detail.empty()
                         ? ""
-                        : "  " + t.Fg(ThemeToken::kMuted, s.items[i].detail));
+                        : "  " +
+                              t.Fg(ThemeToken::kMuted,
+                                   RevealUntrusted(s.items[i].detail,
+                                                   /*keep_newlines=*/false)));
           });
     }
     frame.Footer("↑↓ navigate  Enter select  Esc cancel");
@@ -566,7 +485,9 @@ OverlaySpec RenderOverlay(SimpleSelectorOverlay& s,
             return Cursor(sel, t) + Label(sel, s.items[i].label, t) +
                    (s.items[i].detail.empty()
                         ? ""
-                        : "  " + t.Fg(ThemeToken::kMuted, s.items[i].detail));
+                        : "  " +
+                              t.Fg(ThemeToken::kMuted,
+                                   SanitizeUntrustedOutput(s.items[i].detail)));
           });
     }
     frame.Footer("up/down, PageUp/PageDown, Enter, Esc");
@@ -866,7 +787,7 @@ void RenderSettingsMain(SettingsOverlay& s, ModalFrame& frame, const Theme& t,
                       SanitizeUntrustedOneLine(item.value));
         });
     if (sp > 0) frame.Blank();
-    frame.WrappedBlock(active.description, desc_rows);
+    frame.WrappedBlock(SanitizeUntrustedOutput(active.description), desc_rows);
   }
   frame.Footer("Type to filter · " + confirm + " change · " + cancel +
                " close");
@@ -919,14 +840,16 @@ OverlaySpec RenderOverlay(SettingsOverlay& s, const OverlayRenderCtx& ctx) {
                                     : opt.value == "apply"
                                         ? "save and go back"
                                         : "switch to single theme";
-            row += "  " + t.Fg(ThemeToken::kMuted, tag);
+            row +=
+                "  " + t.Fg(ThemeToken::kMuted, SanitizeUntrustedOutput(tag));
           } else if (s.submenu == SettingsSubmenuKind::kModelThinkingModel &&
                      !opt.description.empty()) {
-            row += "  " + t.Fg(ThemeToken::kMuted, opt.description);
+            row += "  " + t.Fg(ThemeToken::kMuted,
+                               SanitizeUntrustedOutput(opt.description));
           }
           return row;
         });
-    frame.WrappedBlock(active.description, desc_rows);
+    frame.WrappedBlock(SanitizeUntrustedOutput(active.description), desc_rows);
   }
   frame.Footer(confirm + " select · " + cancel + " back");
   return frame.Finish();
@@ -1154,7 +1077,8 @@ std::string FormatModelNameSuffix(const pike::ai::ModelInfo& m) {
   if (const auto d = DistinctModelName(m)) {
     meta += " (" + SanitizeUntrustedOneLine(*d) + ")";
   }
-  if (!m.provider.empty()) meta += " [" + m.provider + "]";
+  if (!m.provider.empty())
+    meta += " [" + SanitizeUntrustedOneLine(m.provider) + "]";
   return meta;
 }
 
@@ -1459,7 +1383,9 @@ OverlaySpec RenderOverlay(ScopedModelsOverlay& s, const OverlayRenderCtx& ctx) {
           return Cursor(sel, t) + CheckMark(item.available && item.enabled, t) +
                  ((sel || item.available)
                       ? Label(sel, base_id, t)
-                      : t.Strikethrough(t.Fg(ThemeToken::kMuted, base_id))) +
+                      : t.Strikethrough(
+                            t.Fg(ThemeToken::kMuted,
+                                 SanitizeUntrustedOneLine(base_id)))) +
                  t.Fg(ThemeToken::kMuted,
                       item.available ? FormatModelNameSuffix(item.model)
                                      : std::string{" [unavailable]"});
@@ -2251,7 +2177,8 @@ OverlaySpec RenderOverlay(ProviderOverlay& p, const OverlayRenderCtx& ctx) {
                             "  Warning: non-loopback plaintext http://")));
       frame.Row(
           t.Fg(ThemeToken::kText,
-               "  Endpoint: " + SanitizeUntrustedOneLine(p.draft.base_url)));
+               "  Endpoint: " +
+                   RevealUntrusted(p.draft.base_url, /*keep_newlines=*/false)));
       frame.Muted(
           "  Requests and credentials will be sent unencrypted over the "
           "network.");

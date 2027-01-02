@@ -250,7 +250,8 @@ std::vector<std::string> RenderUserAttachmentRefs(
       std::clamp(opts.image_width_cells, 8, std::max(8, width - 2));
   for (std::size_t att_idx = 0; att_idx < attachments.size(); ++att_idx) {
     const pike::MediaRef& att = attachments[att_idx];
-    const std::string label = !att.filename.empty() ? att.filename : att.sha256;
+    const auto label = SanitizeUntrustedOneLine(
+        !att.filename.empty() ? att.filename : att.sha256);
     if (att.mime_type == "application/pdf") {
       std::string badge =
           "[PDF: " + label +
@@ -1400,11 +1401,13 @@ std::vector<std::string> TranscriptView::RenderNotice(
       break;
     case TranscriptNotice::Kind::kInfo:
       if (!n.title.empty()) {
-        AppendIndented(out, theme.Fg(ThemeToken::kAccent, theme.Bold(n.title)),
+        AppendIndented(out,
+                       theme.Fg(ThemeToken::kAccent,
+                                theme.Bold(SanitizeUntrustedOutput(n.title))),
                        layout);
       }
       if (!n.body.empty()) {
-        for (const auto& r : SplitLines(n.body)) {
+        for (const auto& r : SplitLines(SanitizeUntrustedOutput(n.body))) {
           if (r.empty())
             out.emplace_back();
           else
@@ -1476,7 +1479,8 @@ void TranscriptView::UpdateStreamingMarkdownCache(
     StreamingMarkdownCache& cache, std::string_view raw_text, int width,
     const Theme& theme, const TranscriptRenderOptions& opts,
     bool is_thinking) const {
-  const std::string_view trimmed = TrimAscii(raw_text);
+  const std::string clean = SanitizeUntrustedOutput(raw_text);
+  const std::string_view trimmed = TrimAscii(clean);
   if (trimmed.empty()) {
     cache.Reset();
     return;

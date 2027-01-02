@@ -56,6 +56,8 @@ inline constexpr int kDefaultOverlayPageStep = 10;
 [[nodiscard]] std::string Label(bool sel, std::string_view text, const Theme& t,
                                 bool dim = false);
 [[nodiscard]] std::string CheckMark(bool on, const Theme& t);
+[[nodiscard]] std::string ApplySelectedBg(std::string_view fitted,
+                                          const Theme& theme);
 [[nodiscard]] inline bool IsPlainText(const InputEvent& ev,
                                       std::string_view text) noexcept {
   return ev.key == Key::kText && !ev.ctrl && !ev.alt && ev.text == text;

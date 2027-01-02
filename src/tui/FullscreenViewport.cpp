@@ -3,6 +3,7 @@
 #include "DifferentialRenderer.hpp"
 #include "InlineImage.hpp"
 #include "Scrollbar.hpp"
+#include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "Theme.hpp"
 #include "Unicode.hpp"
@@ -1012,7 +1013,8 @@ void FullscreenViewport::CompositeOverlays(std::vector<std::string>& screen,
           input_part = " " + (ph.empty() ? "" : ("\x1b[2m" + ph + "\x1b[22m"));
         } else {
           input_part =
-              " " + TailFitToWidth(search_.query, std::max(0, input_w - 1));
+              " " + TailFitToWidth(SanitizeUntrustedOutput(search_.query),
+                                   std::max(0, input_w - 1));
         }
       }
       input_part =

@@ -16,6 +16,8 @@ Without a mode flag, Pike opens the UI when **both stdin and stdout are terminal
 
 Agent runs can execute commands and change files. Print mode has no operator to answer approval requests. Review [tool selection and permissions](tools.md) before automating it. `--no-session` keeps [session history](sessions.md) in memory and still allows tool effects.
 
+When stdout or stderr is a terminal, Pike removes control sequences from outside text. An unfinished sequence stops at the end of its line. It replaces other controls and hidden or direction-changing characters with `?`, keeping line breaks and tabs for layout. This applies to model replies, names, paths, Lifecycle Hook messages and errors. Decision prompts show escapes such as `\x1b` and `\u{202e}` so you can inspect the original text. Pike adds its own colors after cleaning the text. Each stream redirected to a pipe or file receives its original bytes.
+
 ## Work in the terminal
 
 Run `pike` for the default UI or `pike --tui-mode regular` for the inline UI. Enter submits a prompt. Use `/help` for commands, `/hotkeys` for active bindings, `/settings` for preferences and `/quit` to exit.

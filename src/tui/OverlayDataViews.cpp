@@ -1167,7 +1167,8 @@ std::string FormatSessionListRow(const SessionOverlay& s, std::size_t i,
                            : !sum.title.empty() ? sum.title
                                                 : std::string{"(untitled)"};
   const std::string msg = TruncateToWidth(
-      SanitizeUntrustedOneLine(raw),
+      del ? RevealUntrusted(raw, /*keep_newlines=*/false)
+          : SanitizeUntrustedOneLine(raw),
       std::max(8, inner_w - 2 - VisibleWidth(tpref) - VisibleWidth(right) - 2),
       "...");
   const int gap = std::max(
@@ -1186,7 +1187,9 @@ void RenderTreeBrowseBody(TreeOverlay& t, const OverlayRenderCtx& ctx,
                           ModalFrame& frame) {
   const auto& th = ctx.theme;
   if (!t.search.Empty()) {
-    frame.Row(th.Fg(ThemeToken::kWarning, "search: " + t.search.value + "_"));
+    frame.Row(
+        th.Fg(ThemeToken::kWarning,
+              "search: " + SanitizeUntrustedOutput(t.search.value) + "_"));
   }
   const auto badge = TreeFilterInfo(t.filter_mode).badge;
   if (t.visible_rows.empty()) {
@@ -1536,7 +1539,8 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
         break;
       }
     }
-    frame.Dim("Target: " + SanitizeUntrustedOneLine(target_lbl));
+    frame.Dim("Target: " +
+              RevealUntrusted(target_lbl, /*keep_newlines=*/false));
     frame.Blank();
     frame.InputRow("name: ", DisplayTextInput(s.rename_input),
                    ThemeToken::kWarning);
@@ -1546,8 +1550,9 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
 
   const std::string safe_q = DisplayTextInput(s.list.filter);
   if (!s.search_error.empty()) {
-    frame.Row(t.Fg(ThemeToken::kWarning, "search: " + safe_q + "_") + "  " +
-              t.Fg(ThemeToken::kError, s.search_error));
+    frame.Row(
+        t.Fg(ThemeToken::kWarning, "search: " + safe_q + "_") + "  " +
+        t.Fg(ThemeToken::kError, SanitizeUntrustedOutput(s.search_error)));
   } else if (s.list.filter.Empty()) {
     frame.Muted("search: _  (fuzzy, \"phrase\", re:<pattern>)");
   } else {
@@ -1561,16 +1566,17 @@ OverlaySpec RenderOverlay(SessionOverlay& s, const OverlayRenderCtx& ctx) {
     ++reserved;
   }
   if (s.rows.empty()) {
-    frame.Dim(!s.search_error.empty() ? ("  Invalid regex: " + s.search_error)
-              : s.named_only
-                  ? (s.all_dirs
-                         ? "  No named sessions found (Ctrl+N to show all)."
-                         : "  No named sessions here (Ctrl+N all, Tab all "
-                           "dirs).")
-              : !s.list.filter.Empty() ? "  No matching sessions."
-              : s.all_dirs ? "  No sessions found."
-                           : "  No sessions in current folder (Tab to view "
-                             "all).");
+    frame.Dim(
+        !s.search_error.empty()
+            ? ("  Invalid regex: " + SanitizeUntrustedOutput(s.search_error))
+        : s.named_only
+            ? (s.all_dirs ? "  No named sessions found (Ctrl+N to show all)."
+                          : "  No named sessions here (Ctrl+N all, Tab all "
+                            "dirs).")
+        : !s.list.filter.Empty() ? "  No matching sessions."
+        : s.all_dirs ? "  No sessions found."
+                     : "  No sessions in current folder (Tab to view "
+                       "all).");
   } else {
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
@@ -1754,16 +1760,23 @@ OverlaySpec RenderOverlay(TreeOverlay& t, const OverlayRenderCtx& ctx) {
 
   if (t.sub_mode == TreeOverlay::SubMode::kLabelInput) {
     frame.Row(
-        th.Fg(ThemeToken::kWarning, "label: " + t.label_input.value + "_"));
-    frame.Dim("Target: " + t.pending_target_id);
+        th.Fg(ThemeToken::kWarning,
+              "label: " + SanitizeUntrustedOutput(t.label_input.value) + "_"));
+    frame.Dim("Target: " +
+              RevealUntrusted(t.pending_target_id, /*keep_newlines=*/false));
   } else if (t.sub_mode == TreeOverlay::SubMode::kSummaryChoice) {
     std::string target_lbl =
-        t.pending_target_id.empty() ? "(root)" : t.pending_target_id;
+        t.pending_target_id.empty()
+            ? "(root)"
+            : RevealUntrusted(t.pending_target_id, /*keep_newlines=*/false);
     if (const auto it = t.id_to_index.find(t.pending_target_id);
-        it != t.id_to_index.end() &&
-        !t.nodes[it->second].display_text.empty()) {
-      target_lbl = t.nodes[it->second].role_tag + ": " +
-                   t.nodes[it->second].display_text;
+        it != t.id_to_index.end()) {
+      const auto& node = t.nodes[it->second];
+      if (!node.raw_copy_text.empty()) {
+        target_lbl = node.role_tag + ": " +
+                     RevealUntrusted(BoundedUtf8(node.raw_copy_text, 256),
+                                     /*keep_newlines=*/false);
+      }
     }
     frame.Muted("Target: " + TruncateToWidth(target_lbl, frame.inner_w() - 8));
     frame.Blank();
@@ -1777,7 +1790,8 @@ OverlaySpec RenderOverlay(TreeOverlay& t, const OverlayRenderCtx& ctx) {
   } else if (t.sub_mode == TreeOverlay::SubMode::kSummaryCustomInput) {
     frame.Muted("Focus instructions for branch summary:");
     frame.Row(th.Fg(ThemeToken::kWarning,
-                    "instructions: " + t.summary_input.value + "_"));
+                    "instructions: " +
+                        SanitizeUntrustedOutput(t.summary_input.value) + "_"));
   } else {
     RenderTreeBrowseBody(t, ctx, frame);
   }
